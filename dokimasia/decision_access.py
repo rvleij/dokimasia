@@ -118,7 +118,11 @@ def hash_password(
     r: int = _SCRYPT_R,
     p: int = _SCRYPT_P,
 ) -> str:
-    """Hash a plaintext password using stdlib hashlib.scrypt."""
+    """Hash a plaintext password using stdlib hashlib.scrypt.
+
+    Emits a Compose/shell-safe colon-delimited encoding (`scrypt:n:r:p:salt_hex:dk_hex`)
+    so Docker Compose `env_file` variable interpolation never mangles hex segments.
+    """
     if not isinstance(password, str) or not password:
         raise ValueError("password must be a non-empty string")
     if len(password.encode("utf-8")) > 1024:
@@ -140,16 +144,22 @@ def hash_password(
         maxmem=_SCRYPT_MAXMEM,
         dklen=_SCRYPT_DKLEN,
     )
-    return f"scrypt${n}${r}${p}${bytes(salt).hex()}${dk.hex()}"
+    return f"scrypt:{n}:{r}:{p}:{bytes(salt).hex()}:{dk.hex()}"
 
 
 def verify_password(password: str, encoded: str) -> bool:
-    """Verify `password` against a `scrypt$n$r$p$salt_hex$dk_hex` string in constant time."""
+    """Verify `password` against `scrypt:n:r:p:salt_hex:dk_hex` (or legacy `$`-delimited) in constant time."""
     if not isinstance(password, str) or not password or not isinstance(encoded, str):
         return False
     if len(password.encode("utf-8")) > 1024:
         return False
-    parts = encoded.strip().split("$")
+    raw = encoded.strip()
+    if raw.startswith("scrypt:"):
+        parts = raw.split(":")
+    elif raw.startswith("scrypt$"):
+        parts = raw.split("$")
+    else:
+        return False
     if len(parts) != 6 or parts[0] != "scrypt":
         return False
     try:
@@ -772,7 +782,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--hash-password",
         action="store_true",
-        help="Read a password from TTY/stdin and print a scrypt hash suitable for secrets.env.",
+        help="Read a password from TTY/stdin and print a Compose-safe scrypt hash suitable for .env or secrets.env.",
     )
     args = parser.parse_args()
     if args.hash_password:

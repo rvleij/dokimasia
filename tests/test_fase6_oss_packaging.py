@@ -177,7 +177,8 @@ class PrivacyAuditTests(unittest.TestCase):
             real_iban = "NL91" + "ABNA0417164300"
             synth_iban = "NL00TEST" + "0000000001"
             api_key = "sk-" + "proj-" + ("a" * 28)
-            scrypt_val = "$".join(["scrypt", "16384", "8", "1", "01" * 16, "ab" * 32])
+            scrypt_legacy = "$".join(["scrypt", "16384", "8", "1", "01" * 16, "ab" * 32])
+            scrypt_colon = ":".join(["scrypt", "16384", "8", "1", "01" * 16, "ab" * 32])
             (root / "README.md").write_text(
                 f"Contact admin@{priv_domain} at {priv_home}/{secret_dir}\n"
                 f"User=alice\n"
@@ -185,7 +186,8 @@ class PrivacyAuditTests(unittest.TestCase):
                 f"Pay {real_iban}\n"
                 f"Synthetic {synth_iban}\n"
                 f"Key {api_key}\n"
-                f"Hash {scrypt_val}\n",
+                f"Hash {scrypt_legacy}\n"
+                f"Hash2 {scrypt_colon}\n",
                 encoding="utf-8",
             )
             extra = oss_privacy_audit.load_extra_patterns(extra_file)
@@ -201,6 +203,7 @@ class PrivacyAuditTests(unittest.TestCase):
             self.assertIn("valid_iban", kinds)
             self.assertIn("openai_key", kinds)
             self.assertIn("real_scrypt_hash", kinds)
+            self.assertEqual(sum(f["kind"] == "real_scrypt_hash" for f in findings), 2)
             # Only 1 IBAN finding (synthetic NL00TEST... was skipped)
             self.assertEqual(sum(f["kind"] == "valid_iban" for f in findings), 1)
 

@@ -71,6 +71,8 @@ class InitCliTests(unittest.TestCase):
                 if line and not line.startswith("#") and "=" in line:
                     k, v = line.split("=", 1)
                     env_map[k.strip()] = v.strip()
+            self.assertTrue(env_map["DOKIMASIA_PORTAL_PW_ADMIN"].startswith("scrypt:16384:8:1:"))
+            self.assertNotIn("$", env_map["DOKIMASIA_PORTAL_PW_ADMIN"])
             self.assertTrue(
                 decision_access.verify_password(
                     "correct-horse-battery-staple", env_map["DOKIMASIA_PORTAL_PW_ADMIN"]
@@ -109,6 +111,25 @@ class InitCliTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE((root / "config/mailboxes").stat().st_mode), 0o755)
             self.assertEqual(stat.S_IMODE((root / "config/instance.toml").stat().st_mode), 0o644)
             self.assertEqual(stat.S_IMODE((root / "config/mailboxes/primary.toml").stat().st_mode), 0o644)
+
+    def test_scrypt_hash_encoding_is_compose_safe_across_20_generations(self):
+        for idx in range(20):
+            pw = f"portal-pass-{idx}"
+            encoded = decision_access.hash_password(pw)
+            self.assertNotIn("$", encoded)
+            parts = encoded.split(":")
+            self.assertEqual([len(s) for s in parts], [6, 5, 1, 1, 32, 64])
+            self.assertEqual(parts[:4], ["scrypt", "16384", "8", "1"])
+            self.assertTrue(decision_access.verify_password(pw, encoded))
+            self.assertTrue(decision_access.verify_password(pw, encoded.replace(":", "$")))
+            self.assertFalse(decision_access.verify_password(pw + "x", encoded))
+
+        # Deterministically cover hex segments starting with a-f (what Compose would strip with $)
+        alpha_salt_hash = decision_access.hash_password("pw", salt=bytes.fromhex("df" * 16), n=1024)
+        self.assertTrue(alpha_salt_hash.split(":")[4].startswith("df"))
+        self.assertNotIn("$", alpha_salt_hash)
+        self.assertTrue(decision_access.verify_password("pw", alpha_salt_hash))
+        self.assertTrue(decision_access.verify_password("pw", alpha_salt_hash.replace(":", "$")))
 
 
 class ExportPublicReleaseTests(unittest.TestCase):

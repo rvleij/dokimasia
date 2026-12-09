@@ -62,7 +62,7 @@ Before starting Docker Compose, update all three files:
    ```bash
    python3 -m dokimasia.decision_access --hash-password
    ```
-   Paste the `scrypt$16384$8$1$...` output into `DOKIMASIA_PORTAL_PW_ADMIN` in `.env` (leaving the placeholder string will reject every portal login).
+   Paste the `scrypt:16384:8:1:...` output into `DOKIMASIA_PORTAL_PW_ADMIN` in `.env` (leaving the placeholder string will reject every portal login; legacy `scrypt$...` hashes remain accepted when read without Compose `$` interpolation).
 2. **`config/instance.toml`**: set `[mailboxes.primary].address`, `[instance].timezone`, `[instance].language` (`en`, `nl`, or `de`), and `[portal].auth_mode`.
 3. **`config/mailboxes/primary.toml`**: set `[imap].host`, `[imap].mailbox`, **`[imap].authserv_id`** (the exact hostname before `;` in your provider's topmost `Authentication-Results` header — otherwise SPF/DKIM/DMARC report `none/none/none`), `[folders].spam` (`[Gmail]/Spam` on Gmail, `Spam` on Fastmail), and `[llm]` (`base_url`, `model`).
 
@@ -213,7 +213,9 @@ docker compose restart dokimasia
   - *Cause:* The containers run as non-root UID `10001`, so bind-mounted `./config` directories (`0700`) or TOML files (`0600`) owned by another host UID cannot be read.
   - *Fix:* `config/` contains no secrets (all secrets stay in `.env` at mode `0600`). Make `config/` traversable and its TOML files world-readable (`chmod 755 config config/mailboxes && chmod 644 config/instance.toml config/mailboxes/*.toml`) or re-run `python3 -m dokimasia.init_cli --force`, then `docker compose restart dokimasia ops portal`.
 - **`migrate` fails with `DOKIMASIA_CARDS_PGPASSWORD is required`:** Set `DOKIMASIA_CARDS_PGPASSWORD` in `.env` and re-run `docker compose up -d`.
-- **Portal rejects your `basic_session` password:** Verify `DOKIMASIA_PORTAL_PW_ADMIN` in `.env` uses the `scrypt$16384$8$1$...` format produced by `python3 -m dokimasia.decision_access --hash-password`.
+- **Portal rejects your `basic_session` password with `401 Invalid credentials` (and `docker compose` warns `The "<hex>" variable is not set. Defaulting to a blank string.`):**
+  - *Cause:* Docker Compose interpolates `$...` tokens inside `env_file` (`.env` / `.env.portal`). A legacy `scrypt$16384$8$1$<salt>$<dk>` hash has its salt or digest silently stripped whenever a hex segment starts with `a`–`f`.
+  - *Fix:* Regenerate the hash with `python3 -m dokimasia.decision_access --hash-password` (which now emits Compose-safe `scrypt:16384:8:1:<salt>:<dk>` with no `$` characters), update `DOKIMASIA_PORTAL_PW_ADMIN` in `.env` (or `.env.portal`), and run `docker compose up -d portal`. (If you keep a legacy `scrypt$...` hash in a Compose `env_file`, either replace it with the colon-delimited form or escape every `$` as `$$`.)
 - **`SPF/DKIM/DMARC` shows `none/none/none` on normal incoming mail:** Your `[imap].authserv_id` in `config/mailboxes/primary.toml` does not match the exact hostname stamped in your provider's topmost `Authentication-Results` header. Check [**IMAP Provider Setup**](imap-providers.md).
 - **Flags appear as standard stars in Gmail:** Expected — Gmail IMAP does not support custom `$MailFlagBit*` keywords, so Dokimasia automatically detects `PERMANENTFLAGS` and applies standard `\Flagged`.
 - **Container exits with `inline secret key ... is forbidden`:** Move the secret value into `.env` and reference its variable name via `*_env` in `instance.toml`.
