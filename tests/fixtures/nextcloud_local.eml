@@ -1,0 +1,31 @@
+Return-Path: <nextcloud@example.com>
+Received: from mail.example.com ([172.22.1.253])
+	by 16594533150b with LMTP
+	id OIYNES9C7mqwCQ8AEEiX0w
+	(envelope-from <nextcloud@example.com>)
+	for <robin@example.com>; Fri, 06 Nov 2026 22:10:07 +0100
+Received: from [127.0.0.1] (localhost [127.0.0.1]) by localhost (Mailerdaemon) with ESMTPSA id C9EFCB92BF
+	for <robin@example.com>; Fri, 06 Nov 2026 22:10:04 +0100 (CET)
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=example.com; s=vgate;
+	t=1793999405; h=from:subject:date:message-id:to:mime-version:content-type;
+	bh=5pYlgKdKgTo6PbWYF6wUVfdhodmcF+IIE97SOU7FQ1A=;
+	b=ZGaMwsRNmipTLzAMCPFepnO1No5PvwmBylzf+FrNCqYIbDbwHAzKczw6mwigAXlx9K88xw
+Authentication-Results: mail.example.com;
+	auth=pass smtp.auth=nextcloud@example.com smtp.mailfrom=nextcloud@example.com
+From: Example Nextcloud <nextcloud@example.com>
+To: Robin Example <robin@example.com>
+Subject: 6 new notifications for Example Nextcloud
+Date: Fri, 06 Nov 2026 21:10:04 +0000
+Message-ID: <e802f0f7aec019cfb7148b84af47be2a@example.com>
+MIME-Version: 1.0
+Content-Type: text/plain; charset="utf-8"
+X-Spamd-Result: default: False [-24.16 / 15.00];
+	MAILCOW_AUTH(-20.00)[];
+	DKIM_SIGNED(0.00)[example.com:s=vgate];
+	TO_DOM_EQ_FROM_DOM(0.00)[];
+	LOCAL_OUTBOUND(0.00)[]
+
+- Robin Example mentioned you in "Woningzoeker"
+	https://nc.example.com/index.php/f/10231
+- Child2 Example uploaded "Profielwerkstuk v3.docx"
+	https://nc.example.com/index.php/f/10244

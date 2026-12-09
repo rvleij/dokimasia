@@ -1,0 +1,1301 @@
+"""Phase 2 (WS2D): Async Investigator Worker & Single-Writer Outbox Drainer.
+
+Safety & isolation invariants:
+- Per-mailbox background worker thread (`InvestigatorThread`) inside each mailbox
+  daemon: preserves strict 1-mailbox-per-process credential isolation with zero
+  `deploy/compose.yaml` changes.
+- Worker thread opens its OWN dedicated read-only IMAP session (`EXAMINE` +
+  `BODY.PEEK[]` ONLY — never calls any IMAP write/flag/move/expunge method,
+  never sets `\\Seen`).
+- Single-writer IMAP & alert mutation boundary: ALL flag/move mutations and
+  delayed Decision Cards go through `dokimasia.investigator_outbox`, drained
+  exclusively by the mailbox daemon's main loop (`drain_outbox`).
+- `drain_outbox` preserves Dokimasia's strict mailbox invariants:
+  * Never sets `\\Seen`.
+  * Never overwrites human `\\Flagged`.
+  * Uses `CONDSTORE` (`UNCHANGEDSINCE`) when available.
+  * Never auto-routes to `Junk` / `Spam` / `Trash`.
+  * Verified `UID COPY` -> Message-ID readback -> single-UID `UID EXPUNGE` into
+    `AI Reviewed` only when `mode == 'move'` and message is unread & unflagged.
+- Fail-closed alert guarantee: if a `hold_alert=true` job fails, exhausts
+  attempts, or stalls past `STALE_HELD_SECONDS`, a `fallback_alert` is
+  automatically queued so a Phase-1 warning can never be silently dropped.
+"""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+import json
+import logging
+import threading
+import time
+from typing import Any
+
+from psycopg2.extras import Json, RealDictCursor
+
+from . import actions, clawback, features, investigator, policy
+from .classify import Verdict
+from .imap_client import Mailbox
+from .store import Store
+
+log = logging.getLogger(__name__)
+
+
+def _pg_json(value: Any) -> Json:
+    """Serialize any JSON-like payload safely for PG jsonb (converts sets/datetimes/Decimals)."""
+    return Json(
+        value,
+        dumps=lambda obj: json.dumps(
+            obj,
+            default=lambda o: sorted(o) if isinstance(o, (set, frozenset)) else str(o),
+        ),
+    )
+
+
+@contextmanager
+def _pg_tx(db):
+    """Open an explicit SQL transaction even when `db.autocommit` is True (e.g. Store.db)."""
+    if getattr(db, "autocommit", False):
+        with db.cursor() as cur:
+            cur.execute("BEGIN")
+        try:
+            yield
+        except BaseException:
+            try:
+                with db.cursor() as cur:
+                    cur.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+        else:
+            with db.cursor() as cur:
+                cur.execute("COMMIT")
+    else:
+        with db:
+            yield
+
+DEFAULT_LEASE_SECONDS = 120
+DEFAULT_MAX_ATTEMPTS = 2
+DEFAULT_POLL_INTERVAL = 10.0
+STALE_HELD_SECONDS = 180
+FORBIDDEN_TARGETS = frozenset({"junk", "spam", "trash", "deleted", "deleted items", "prullenbak"})
+
+
+@dataclass
+class _RehydratedDecision:
+    level: int = 0
+    action: str = "none"
+    route: str = ""
+    colour: str = ""
+    kind: str = "info"
+    alert: bool = False
+    reasons: list[str] = field(default_factory=list)
+    bill: dict | None = None
+
+
+def build_job_payload(
+    *,
+    facts: dict,
+    auth: dict,
+    signals: dict,
+    verdict: Verdict,
+    decision,
+    links: list[dict] | None = None,
+    attachments: list[str] | None = None,
+    payment: dict | None = None,
+    relation: dict | None = None,
+    domain_relation: dict | None = None,
+    identity_ctx: dict | None = None,
+    thread_pivot: dict | None = None,
+    style_drift: dict | None = None,
+    infra_drift: dict | None = None,
+    pub_intel: dict | None = None,
+    rdap_young: bool = False,
+    brand_verified: bool = False,
+    bill_warning: str | None = None,
+    refs: list[str] | None = None,
+    subject_key_text: str = "",
+) -> dict[str, Any]:
+    """Build a sanitized, zero-raw-body JSON snapshot of Phase-1 facts for PG storage."""
+    pay = payment or {}
+    safe_payment = {
+        "changed": bool(pay.get("changed")),
+        "anchor_status": str(pay.get("anchor_status") or ""),
+        "uncertain": bool(pay.get("uncertain")),
+        "anchors": list(pay.get("anchors") or ())[:10],
+        "accounts": [
+            {"iban": str(a.get("iban") or "")}
+            for a in (pay.get("accounts") or ())[:10]
+            if isinstance(a, dict)
+        ],
+        "unknown_accounts": [
+            {"iban": str(a.get("iban") or "")}
+            for a in (pay.get("unknown_accounts") or ())[:10]
+            if isinstance(a, dict)
+        ],
+        "attachment_coverage": [
+            {"status": str(r.get("status") or "")}
+            for r in (pay.get("attachment_coverage") or ())[:10]
+            if isinstance(r, dict)
+        ],
+    }
+    safe_links = [
+        {"href": str(item.get("href") or "")[:300], "host": str(item.get("host") or "")[:120],
+         "anchor": str(item.get("anchor") or "")[:80]}
+        for item in (links or ())[:25]
+        if isinstance(item, dict)
+    ]
+    safe_sig = {
+        "floor": str(signals.get("floor") or "safe"),
+        "hard": bool(signals.get("hard")),
+        "hard_hits": list(signals.get("hard_hits") or ())[:12],
+        "hits": list(signals.get("hits") or ())[:16],
+        "raises": list(signals.get("raises") or ())[:12],
+        "bulk": bool(signals.get("bulk")),
+        "rspamd_caught": bool(signals.get("rspamd_caught")),
+        "learned_spam": bool(signals.get("learned_spam")),
+        "history_hits": int(signals.get("history_hits") or 0),
+        "sent_to": int(signals.get("sent_to") or 0),
+        "auth": {
+            "spf": str((auth or {}).get("spf") or ""),
+            "dkim": str((auth or {}).get("dkim") or ""),
+            "dmarc": str((auth or {}).get("dmarc") or ""),
+            "local_submission": bool((auth or {}).get("local_submission")),
+            "local_mta_injected": bool((auth or {}).get("local_mta_injected")),
+        },
+        "abused_saas_hosts": list(signals.get("abused_saas_hosts") or ())[:10],
+        "qr_hosts_external": list(signals.get("qr_hosts_external") or ())[:10],
+        "qr_hosts_first_party": list(signals.get("qr_hosts_first_party") or ())[:10],
+        "facts": {
+            "from_domain": str(facts.get("from_domain") or ""),
+            "bulk": bool((signals.get("facts") or {}).get("bulk")),
+            "abused_saas_hosts": list((signals.get("facts") or {}).get("abused_saas_hosts") or ())[:10],
+        },
+    }
+    safe_facts = {
+        "from_addr": str(facts.get("from_addr") or ""),
+        "from_domain": str(facts.get("from_domain") or ""),
+        "registrable_domain": str(facts.get("registrable_domain") or ""),
+        "display_name": str(facts.get("display_name") or "")[:120],
+        "reply_to": str(facts.get("reply_to") or ""),
+        "reply_domain": str(facts.get("reply_domain") or ""),
+        "return_path_domain": str(facts.get("return_path_domain") or ""),
+        "subject": str(facts.get("subject") or "")[:200],
+    }
+    safe_verdict = {
+        "verdict": str(getattr(verdict, "verdict", "safe") or "safe"),
+        "confidence": float(getattr(verdict, "confidence", 0.0) or 0.0),
+        "category": str(getattr(verdict, "category", "other") or "other"),
+        "reasons": list(getattr(verdict, "reasons", ()) or ())[:5],
+        "asks_for": dict(getattr(verdict, "asks_for", None) or {}),
+        "novelty_only": bool(getattr(verdict, "novelty_only", False)),
+        "claimed_org": str(getattr(verdict, "claimed_org", "") or "")[:120],
+        "payment_kind": str(getattr(verdict, "payment_kind", "none") or "none"),
+        "bill": dict(getattr(verdict, "bill", None) or {}) if isinstance(getattr(verdict, "bill", None), dict) else None,
+    }
+    safe_decision = {
+        "level": int(getattr(decision, "level", 0) or 0),
+        "action": str(getattr(decision, "action", "none") or "none"),
+        "route": str(getattr(decision, "route", "") or ""),
+        "colour": str(getattr(decision, "colour", "") or ""),
+        "kind": str(getattr(decision, "kind", "info") or "info"),
+        "alert": bool(getattr(decision, "alert", False)),
+        "reasons": list(getattr(decision, "reasons", ()) or ())[:8],
+        "bill": dict(getattr(decision, "bill", None) or {}) if isinstance(getattr(decision, "bill", None), dict) else None,
+    }
+    return {
+        "version": 1,
+        "facts": safe_facts,
+        "auth": safe_sig["auth"],
+        "signals": safe_sig,
+        "verdict": safe_verdict,
+        "decision": safe_decision,
+        "links": safe_links,
+        "attachments": [str(a)[:120] for a in (attachments or ())[:15]],
+        "payment": safe_payment,
+        "relation": dict(relation) if isinstance(relation, dict) else None,
+        "domain_relation": dict(domain_relation) if isinstance(domain_relation, dict) else None,
+        "identity_ctx": dict(identity_ctx) if isinstance(identity_ctx, dict) else None,
+        "thread_pivot": dict(thread_pivot) if isinstance(thread_pivot, dict) else None,
+        "style_drift": dict(style_drift) if isinstance(style_drift, dict) else None,
+        "infra_drift": dict(infra_drift) if isinstance(infra_drift, dict) else None,
+        "pub_intel": dict(pub_intel) if isinstance(pub_intel, dict) else None,
+        "rdap_young": bool(rdap_young),
+        "brand_verified": bool(brand_verified),
+        "bill_warning": bill_warning,
+        "refs": [str(r)[:200] for r in (refs or ())[:12]],
+        "subject_key_text": str(subject_key_text or "")[:120],
+    }
+
+
+def _rehydrate_verdict(raw: dict | None) -> Verdict:
+    v = raw or {}
+    return Verdict(
+        verdict=str(v.get("verdict") or "safe"),
+        confidence=float(v.get("confidence") or 0.0),
+        category=str(v.get("category") or "other"),
+        reasons=list(v.get("reasons") or ()),
+        asks_for=dict(v.get("asks_for") or {}),
+        bill=v.get("bill") if isinstance(v.get("bill"), dict) else None,
+        novelty_only=bool(v.get("novelty_only")),
+        claimed_org=str(v.get("claimed_org") or ""),
+        payment_kind=str(v.get("payment_kind") or "none"),
+    )
+
+
+def _rehydrate_decision(raw: dict | None) -> _RehydratedDecision:
+    d = raw or {}
+    return _RehydratedDecision(
+        level=int(d.get("level") or 0),
+        action=str(d.get("action") or "none"),
+        route=str(d.get("route") or ""),
+        colour=str(d.get("colour") or ""),
+        kind=str(d.get("kind") or "info"),
+        alert=bool(d.get("alert")),
+        reasons=list(d.get("reasons") or ()),
+        bill=d.get("bill") if isinstance(d.get("bill"), dict) else None,
+    )
+
+
+def _first_col(row) -> Any:
+    """Read the first column from either a tuple cursor row or a RealDictRow."""
+    if row is None:
+        return None
+    if isinstance(row, dict):
+        return next(iter(row.values()), None)
+    return row[0]
+
+
+def can_enqueue(store, mailbox: str) -> int:
+    """Return positive INBOX uidvalidity iff `dokimasia.investigator_job` exists and is writable."""
+    db = getattr(store, "db", None)
+    if db is None or not getattr(store, "dsn", None) or not mailbox:
+        return 0
+    try:
+        uv = store.uidvalidity(mailbox)
+        if not uv or int(uv) <= 0:
+            return 0
+        with db.cursor() as cur:
+            cur.execute("SELECT to_regclass('dokimasia.investigator_job') IS NOT NULL AS ok")
+            if not _first_col(cur.fetchone()):
+                return 0
+        return int(uv)
+    except Exception:
+        return 0
+
+
+def has_pending_work(store, mailbox: str) -> bool:
+    """Return True if this mailbox has any active investigator_job or queued outbox row."""
+    db = getattr(store, "db", None)
+    if db is None or not getattr(store, "dsn", None) or not mailbox:
+        return False
+    mb = mailbox.strip().lower()
+    try:
+        with db.cursor() as cur:
+            cur.execute("SELECT to_regclass('dokimasia.investigator_job') IS NOT NULL AS ok")
+            if not _first_col(cur.fetchone()):
+                return False
+            cur.execute(
+                """SELECT (EXISTS (
+                    SELECT 1 FROM dokimasia.investigator_job
+                    WHERE mailbox = %s AND status IN ('queued', 'running')
+                ) OR EXISTS (
+                    SELECT 1 FROM dokimasia.investigator_outbox
+                    WHERE mailbox = %s AND status = 'queued'
+                )) AS pending""",
+                (mb, mb),
+            )
+            return bool(_first_col(cur.fetchone()))
+    except Exception:
+        return False
+
+
+def enqueue_job(
+    store,
+    *,
+    mailbox: str,
+    uidvalidity: int,
+    uid: int,
+    message_id: str,
+    gate_reasons: list[str],
+    phase1_level: int,
+    phase1_verdict: str,
+    phase1_confidence: float,
+    hold_alert: bool,
+    payload: dict[str, Any],
+    in_transaction: bool = False,
+) -> int | None:
+    """Idempotently enqueue an async investigation job. Returns job_id or None."""
+    db = getattr(store, "db", None)
+    if db is None or not getattr(store, "dsn", None) or not mailbox or uidvalidity <= 0 or uid <= 0:
+        return None
+
+    def _run(cur) -> int | None:
+        cur.execute("SELECT to_regclass('dokimasia.investigator_job') IS NOT NULL AS ok")
+        if not _first_col(cur.fetchone()):
+            return None
+        cur.execute(
+            """INSERT INTO dokimasia.investigator_job
+                (mailbox, uidvalidity, uid, message_id, gate_reasons,
+                 phase1_level, phase1_verdict, phase1_confidence, hold_alert, payload)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (mailbox, uidvalidity, uid) DO NOTHING
+            RETURNING job_id""",
+            (
+                mailbox.strip().lower(),
+                int(uidvalidity),
+                int(uid),
+                (message_id or "").strip(),
+                list(gate_reasons or ()),
+                int(phase1_level),
+                str(phase1_verdict or "safe"),
+                round(max(0.0, min(1.0, float(phase1_confidence or 0.0))), 4),
+                bool(hold_alert),
+                _pg_json(payload or {}),
+            ),
+        )
+        val = _first_col(cur.fetchone())
+        return int(val) if val is not None else None
+
+    try:
+        if in_transaction:
+            with db.cursor() as cur:
+                cur.execute("SAVEPOINT investigator_enqueue")
+                try:
+                    job_id = _run(cur)
+                except Exception:
+                    cur.execute("ROLLBACK TO SAVEPOINT investigator_enqueue")
+                    cur.execute("RELEASE SAVEPOINT investigator_enqueue")
+                    raise
+                cur.execute("RELEASE SAVEPOINT investigator_enqueue")
+                return job_id
+        with db, db.cursor() as cur:
+            return _run(cur)
+    except Exception as exc:
+        log.warning("investigator_job enqueue unavailable (%s)", type(exc).__name__)
+        return None
+
+
+def _enqueue_fallback_outbox(cur, job: dict, reason: str) -> None:
+    """Ensure a held Phase-1 warning is NEVER silently dropped on worker error/timeout."""
+    if not job.get("hold_alert"):
+        return
+    phase1_level = int(job.get("phase1_level") or 0)
+    if phase1_level < 1:
+        return
+    action, colour = investigator.LEVEL_ACTION_COLOUR.get(phase1_level, ("flag_only", "orange"))
+    payload = job.get("payload") if isinstance(job.get("payload"), dict) else {}
+    p1_reasons = list((payload.get("decision") or {}).get("reasons") or ())
+    cur.execute(
+        """INSERT INTO dokimasia.investigator_outbox
+            (job_id, mailbox, uidvalidity, uid, message_id, outcome,
+             target_level, target_action, target_colour, summary, reasons)
+        VALUES (%s, %s, %s, %s, %s, 'fallback_alert', %s, %s, %s, %s, %s)
+        ON CONFLICT (job_id) DO NOTHING""",
+        (
+            int(job["job_id"]),
+            job["mailbox"],
+            int(job["uidvalidity"]),
+            int(job["uid"]),
+            str(job.get("message_id") or ""),
+            phase1_level,
+            action,
+            colour,
+            f"Deep investigation unavailable ({reason}); original warning preserved.",
+            p1_reasons[:5],
+        ),
+    )
+
+
+def recover_expired_leases(db, mailbox: str, *, max_attempts: int = DEFAULT_MAX_ATTEMPTS) -> int:
+    """Atomically requeue expired leases or fail exhausted jobs with a fallback_alert."""
+    recovered = 0
+    mb = mailbox.strip().lower()
+    with _pg_tx(db), db.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute("SELECT to_regclass('dokimasia.investigator_job') IS NOT NULL AS ok")
+        if not cur.fetchone()["ok"]:
+            return 0
+        # Exhausted leases -> failed + fallback_alert.
+        cur.execute(
+            """UPDATE dokimasia.investigator_job
+            SET status = 'failed', lease_until = NULL,
+                error_detail = 'lease_expired', finished_at = now()
+            WHERE mailbox = %s AND status = 'running' AND lease_until < now()
+              AND attempts >= %s
+            RETURNING *""",
+            (mb, int(max_attempts)),
+        )
+        for job in cur.fetchall():
+            recovered += 1
+            _enqueue_fallback_outbox(cur, dict(job), "lease_expired")
+        # Retryable leases -> queued.
+        cur.execute(
+            """UPDATE dokimasia.investigator_job
+            SET status = 'queued', lease_until = NULL, error_detail = 'lease_requeued'
+            WHERE mailbox = %s AND status = 'running' AND lease_until < now()
+              AND attempts < %s
+            RETURNING job_id""",
+            (mb, int(max_attempts)),
+        )
+        recovered += len(cur.fetchall())
+    return recovered
+
+
+def expire_stale_held_jobs(
+    store, mailbox: str, *, max_age_s: int = STALE_HELD_SECONDS
+) -> int:
+    """Fail-closed backstop: if a hold_alert job sits uncompleted past max_age_s, emit fallback_alert."""
+    db = getattr(store, "db", None)
+    if db is None or not getattr(store, "dsn", None) or not mailbox:
+        return 0
+    expired_n = 0
+    try:
+        with _pg_tx(db), db.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute("SELECT to_regclass('dokimasia.investigator_job') IS NOT NULL AS ok")
+            if not cur.fetchone()["ok"]:
+                return 0
+            cur.execute(
+                """UPDATE dokimasia.investigator_job
+                SET status = 'expired', lease_until = NULL,
+                    error_detail = 'stale_hold_timeout', finished_at = now()
+                WHERE mailbox = %s
+                  AND hold_alert = true
+                  AND status IN ('queued', 'running')
+                  AND created_at < now() - (%s || ' seconds')::interval
+                RETURNING *""",
+                (mailbox.strip().lower(), int(max_age_s)),
+            )
+            for job in cur.fetchall():
+                expired_n += 1
+                _enqueue_fallback_outbox(cur, dict(job), "stale_hold_timeout")
+    except Exception as exc:
+        log.warning("stale held investigator sweep unavailable (%s)", type(exc).__name__)
+    return expired_n
+
+
+def claim_next_job(
+    db, mailbox: str, *, lease_seconds: int = DEFAULT_LEASE_SECONDS, max_attempts: int = DEFAULT_MAX_ATTEMPTS
+) -> dict | None:
+    """Atomically claim one queued investigation job using a single CTE (safe under autocommit)."""
+    recover_expired_leases(db, mailbox, max_attempts=max_attempts)
+    with db, db.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute("SELECT to_regclass('dokimasia.investigator_job') IS NOT NULL AS ok")
+        if not cur.fetchone()["ok"]:
+            return None
+        cur.execute(
+            """WITH picked AS (
+                SELECT job_id
+                FROM dokimasia.investigator_job
+                WHERE mailbox = %s AND status = 'queued' AND attempts < %s
+                ORDER BY created_at ASC, job_id ASC
+                LIMIT 1
+                FOR UPDATE SKIP LOCKED
+            )
+            UPDATE dokimasia.investigator_job j
+            SET status = 'running',
+                attempts = j.attempts + 1,
+                lease_until = now() + (%s || ' seconds')::interval
+            FROM picked
+            WHERE j.job_id = picked.job_id
+            RETURNING j.*""",
+            (mailbox.strip().lower(), int(max_attempts), int(lease_seconds)),
+        )
+        row = cur.fetchone()
+        return dict(row) if row else None
+
+
+def _fetch_raw_peek_readonly(box, uidvalidity: int, uid: int, expected_mid: str) -> bytes | None:
+    """Strictly read-only EXAMINE + BODY.PEEK[] fetch for one INBOX message."""
+    if box is None:
+        return None
+    uv = box.select("INBOX", readonly=True)
+    if uv and uidvalidity and int(uv) != int(uidvalidity):
+        return None
+    raw = box.fetch_raw(uid)
+    if not raw:
+        return None
+    if expected_mid:
+        try:
+            msg = features.parse_message(raw)
+            actual_mid = str(msg.get("Message-ID") or "").strip()
+            if actual_mid and actual_mid.lower() != expected_mid.strip().lower():
+                return None
+        except Exception:
+            return None
+    return raw
+
+
+def process_one_job(
+    db,
+    cfg,
+    box,
+    job: dict,
+    *,
+    store=None,
+    transport=None,
+    passive_intel_fn=None,
+    full_body_search: bool = True,
+    max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+) -> dict[str, Any]:
+    """Execute one claimed `investigator_job`, persist `investigator_trace`, and queue `investigator_outbox`."""
+    job_id = int(job["job_id"])
+    mailbox = str(job["mailbox"])
+    uidvalidity = int(job["uidvalidity"])
+    uid = int(job["uid"])
+    message_id = str(job.get("message_id") or "")
+    hold_alert = bool(job.get("hold_alert"))
+    payload = job.get("payload") if isinstance(job.get("payload"), dict) else {}
+
+    try:
+        raw = _fetch_raw_peek_readonly(box, uidvalidity, uid, message_id)
+        if raw is None:
+            with _pg_tx(db), db.cursor() as cur:
+                cur.execute(
+                    """UPDATE dokimasia.investigator_job
+                    SET status = 'completed', error_detail = 'message_unavailable', finished_at = now()
+                    WHERE job_id = %s""",
+                    (job_id,),
+                )
+                _enqueue_fallback_outbox(cur, job, "message_unavailable")
+            return {"job_id": job_id, "status": "completed", "outcome": "message_unavailable"}
+
+        msg = features.parse_message(raw)
+        body = features.body_text(msg)
+        facts = payload.get("facts") or {}
+        auth = payload.get("auth") or {}
+        signals = payload.get("signals") or {}
+        verdict_obj = _rehydrate_verdict(payload.get("verdict"))
+        decision_obj = _rehydrate_decision(payload.get("decision"))
+
+        msg_ctx = {
+            "msg": msg,
+            "facts": facts,
+            "auth": auth,
+            "refs": payload.get("refs") or [],
+            "subject_key_text": payload.get("subject_key_text") or "",
+            "exclude_uid": uid,
+            "exclude_mid": message_id,
+            "claimed_org": verdict_obj.claimed_org,
+            "payment": payload.get("payment"),
+            "relation": payload.get("relation"),
+            "domain_relation": payload.get("domain_relation"),
+            "identity_ctx": payload.get("identity_ctx"),
+            "thread_pivot": payload.get("thread_pivot"),
+            "style_drift": payload.get("style_drift"),
+            "infra_drift": payload.get("infra_drift"),
+        }
+
+        from . import config as _cfg_mod
+        eff_web_search = _cfg_mod.effective_web_search(cfg) if hasattr(cfg, "imap") else None
+        eff_a2a_agents = _cfg_mod.effective_a2a_agents(cfg) if hasattr(cfg, "imap") else ()
+
+        trace = investigator.run_investigation(
+            cfg=cfg,
+            store=store,
+            box=box,
+            mailbox=mailbox,
+            facts=facts,
+            auth=auth,
+            signals=signals,
+            verdict_obj=verdict_obj,
+            decision=decision_obj,
+            body=body,
+            links=payload.get("links"),
+            attachments=payload.get("attachments"),
+            payment=payload.get("payment"),
+            relation=payload.get("relation"),
+            domain_relation=payload.get("domain_relation"),
+            identity_ctx=payload.get("identity_ctx"),
+            thread_pivot=payload.get("thread_pivot"),
+            style_drift=payload.get("style_drift"),
+            infra_drift=payload.get("infra_drift"),
+            pub_intel=payload.get("pub_intel"),
+            rdap_young=bool(payload.get("rdap_young")),
+            brand_verified=bool(payload.get("brand_verified")),
+            bill_warning=payload.get("bill_warning"),
+            doubt_reasons=list(job.get("gate_reasons") or ()),
+            message_context=msg_ctx,
+            passive_intel_fn=passive_intel_fn,
+            web_search_cfg=eff_web_search,
+            a2a_agents=eff_a2a_agents,
+            transport=transport,
+            full_body_search=full_body_search,
+            readonly_imap=True,
+        )
+        contract = trace["contract"]
+        outcome = str(contract["outcome"])
+        iban_proof = (trace.get("tool_evidence") or {}).get("iban_website_proof")
+
+        with _pg_tx(db), db.cursor() as cur:
+            cur.execute(
+                """INSERT INTO dokimasia.investigator_trace
+                    (job_id, mailbox, verdict, confidence, pivot_detected,
+                     solicitation_verified, contract_outcome, contract_reason,
+                     summary, reasoning, evidence_refs, tool_calls,
+                     model, tokens_in, tokens_out, latency_ms)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                (
+                    job_id,
+                    mailbox,
+                    str(trace.get("verdict") or "error"),
+                    round(max(0.0, min(1.0, float(trace.get("confidence") or 0.0))), 4),
+                    bool(trace.get("pivot_detected")),
+                    bool(trace.get("solicitation_verified")),
+                    outcome,
+                    str(contract.get("reason") or ""),
+                    str(trace.get("summary") or "")[:400],
+                    list(trace.get("reasoning") or ())[:5],
+                    list(contract.get("evidence_refs") or trace.get("evidence_refs") or ())[:10],
+                    _pg_json(list(trace.get("tool_calls") or ())),
+                    str(trace.get("model") or "")[:120],
+                    int(trace.get("tokens_in") or 0),
+                    int(trace.get("tokens_out") or 0),
+                    int(trace.get("latency_ms") or 0),
+                ),
+            )
+
+            # Persist a non-blocking verified_iban_receipt for portal 1-click anchoring & digest count.
+            if (
+                outcome == "iban_verified_clear"
+                and isinstance(iban_proof, dict)
+                and iban_proof.get("verified") is True
+                and iban_proof.get("iban")
+                and iban_proof.get("verified_domain")
+                and iban_proof.get("verified_url")
+            ):
+                from_addr_norm = str(facts.get("from_addr") or "").strip().lower()
+                if from_addr_norm:
+                    cur.execute("SELECT to_regclass('dokimasia.verified_iban_receipt') IS NOT NULL AS ok")
+                    if _first_col(cur.fetchone()):
+                        cur.execute(
+                            """INSERT INTO dokimasia.verified_iban_receipt
+                                (mailbox, from_addr, iban, verified_domain, verified_url,
+                                 source_message_id, job_id)
+                            VALUES (%s, %s, %s, %s, %s, %s, %s)
+                            ON CONFLICT (mailbox, from_addr, iban, source_message_id) DO NOTHING""",
+                            (
+                                mailbox,
+                                from_addr_norm,
+                                str(iban_proof["iban"]).strip().upper(),
+                                str(iban_proof["verified_domain"]).strip().lower(),
+                                str(iban_proof["verified_url"]).strip(),
+                                message_id or f"uid:{uidvalidity}:{uid}",
+                                job_id,
+                            ),
+                        )
+
+            # Determine whether an outbox action is required for the single-writer main loop.
+            outbox_outcome: str | None = None
+            if outcome in ("upgrade", "soft_clear", "iban_verified_clear"):
+                outbox_outcome = outcome
+            elif outcome == "keep_human" and (hold_alert or int(job["phase1_level"]) >= 1):
+                outbox_outcome = "keep_human"
+            elif trace.get("verdict") == "error" and hold_alert and int(job["phase1_level"]) >= 1:
+                outbox_outcome = "fallback_alert"
+
+            if outbox_outcome is not None:
+                reasons = list(trace.get("reasoning") or ()) or list((payload.get("decision") or {}).get("reasons") or ())
+                cur.execute(
+                    """INSERT INTO dokimasia.investigator_outbox
+                        (job_id, mailbox, uidvalidity, uid, message_id, outcome,
+                         target_level, target_action, target_colour, summary, reasons)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (job_id) DO NOTHING""",
+                    (
+                        job_id,
+                        mailbox,
+                        uidvalidity,
+                        uid,
+                        message_id,
+                        outbox_outcome,
+                        int(contract["target_level"]),
+                        str(contract["target_action"]),
+                        str(contract.get("target_colour") or ""),
+                        str(trace.get("summary") or "")[:400],
+                        reasons[:6],
+                    ),
+                )
+
+            cur.execute(
+                """UPDATE dokimasia.investigator_job
+                SET status = 'completed', lease_until = NULL, finished_at = now()
+                WHERE job_id = %s""",
+                (job_id,),
+            )
+
+        return {"job_id": job_id, "status": "completed", "outcome": outcome, "contract": contract}
+
+    except Exception as exc:
+        err_name = type(exc).__name__
+        log.warning("investigator job #%s failed (%s)", job_id, err_name)
+        try:
+            with _pg_tx(db), db.cursor() as cur:
+                if int(job.get("attempts") or 1) >= max_attempts:
+                    cur.execute(
+                        """UPDATE dokimasia.investigator_job
+                        SET status = 'failed', lease_until = NULL,
+                            error_detail = %s, finished_at = now()
+                        WHERE job_id = %s""",
+                        (err_name, job_id),
+                    )
+                    _enqueue_fallback_outbox(cur, job, err_name)
+                else:
+                    cur.execute(
+                        """UPDATE dokimasia.investigator_job
+                        SET status = 'queued', lease_until = NULL, error_detail = %s
+                        WHERE job_id = %s""",
+                        (err_name, job_id),
+                    )
+        except Exception:
+            pass
+        return {"job_id": job_id, "status": "failed", "error": err_name}
+
+
+class InvestigatorThread(threading.Thread):
+    """Per-mailbox read-only background worker running inside the mailbox daemon."""
+
+    def __init__(
+        self,
+        cfg,
+        dsn: str,
+        *,
+        stop_event: threading.Event,
+        wake_event: threading.Event,
+        poll_interval: float = DEFAULT_POLL_INTERVAL,
+        full_body_search: bool = True,
+    ) -> None:
+        super().__init__(name=f"investigator-{cfg.imap.mailbox}", daemon=True)
+        self.cfg = cfg
+        self.dsn = dsn
+        self.stop_event = stop_event
+        self.wake_event = wake_event
+        self.poll_interval = float(poll_interval)
+        self.full_body_search = bool(full_body_search)
+
+    def run(self) -> None:
+        store: Store | None = None
+        box: Mailbox | None = None
+        backoff = 5.0
+        while not self.stop_event.is_set():
+            try:
+                if store is None:
+                    store = Store(self.dsn)
+                    store.mailbox = self.cfg.imap.mailbox
+                job = claim_next_job(store.db, self.cfg.imap.mailbox)
+                if job is None:
+                    self.wake_event.wait(timeout=self.poll_interval)
+                    self.wake_event.clear()
+                    backoff = 5.0
+                    continue
+                if box is None or not box.alive():
+                    box = Mailbox(
+                        self.cfg.imap.host,
+                        self.cfg.imap.port,
+                        self.cfg.imap.mailbox,
+                        self.cfg.imap.password,
+                    )
+                    box.connect()
+                process_one_job(
+                    store.db,
+                    self.cfg,
+                    box,
+                    job,
+                    store=store,
+                    full_body_search=self.full_body_search,
+                )
+                backoff = 5.0
+            except Exception as exc:
+                log.warning("investigator worker loop error (%s); retrying", type(exc).__name__)
+                if box is not None:
+                    try:
+                        box.close()
+                    except Exception:
+                        pass
+                    box = None
+                if store is not None:
+                    try:
+                        store.close()
+                    except Exception:
+                        pass
+                    store = None
+                self.stop_event.wait(timeout=backoff)
+                backoff = min(backoff * 2.0, 120.0)
+        if box is not None:
+            try:
+                box.close()
+            except Exception:
+                pass
+        if store is not None:
+            try:
+                store.close()
+            except Exception:
+                pass
+
+
+def start_worker(
+    cfg,
+    dsn: str | None,
+    *,
+    poll_interval: float = DEFAULT_POLL_INTERVAL,
+    full_body_search: bool = True,
+) -> tuple[threading.Event, threading.Event, InvestigatorThread] | None:
+    """Start the per-mailbox read-only Investigator background thread."""
+    if not dsn:
+        return None
+    stop_event = threading.Event()
+    wake_event = threading.Event()
+    thread = InvestigatorThread(
+        cfg,
+        dsn,
+        stop_event=stop_event,
+        wake_event=wake_event,
+        poll_interval=poll_interval,
+        full_body_search=full_body_search,
+    )
+    thread.start()
+    log.info("investigator worker started: mailbox=%s", getattr(getattr(cfg, "imap", None), "mailbox", ""))
+    return stop_event, wake_event, thread
+
+
+# --- Single-Writer CONDSTORE Outbox Drainer ----------------------------------
+
+def _peek_inbox_state(box, uid: int) -> dict | None:
+    """Read-only inspect FLAGS, optional MODSEQ, and Message-ID without setting \\Seen."""
+    if hasattr(box, "peek_clawback_state"):
+        return box.peek_clawback_state(uid)
+    conn = getattr(box, "conn", None)
+    if conn is None:
+        conn = getattr(box, "_conn", None)
+    if conn is None:
+        return None
+    status, data = conn.uid("FETCH", str(uid), "(FLAGS MODSEQ BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])")
+    if status != "OK" or not data:
+        status, data = conn.uid("FETCH", str(uid), "(FLAGS BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])")
+        if status != "OK" or not data:
+            return None
+    meta = b""
+    hdr = b""
+    for item in data:
+        if isinstance(item, tuple) and len(item) >= 2:
+            if isinstance(item[0], (bytes, bytearray)):
+                meta += bytes(item[0])
+            if isinstance(item[1], (bytes, bytearray)):
+                hdr += bytes(item[1])
+        elif isinstance(item, (bytes, bytearray)):
+            meta += bytes(item)
+    if not meta and not hdr:
+        return None
+    f_m = clawback._FLAGS_RE.search(meta)
+    flags = set(f_m.group(1).decode("ascii", errors="ignore").split()) if f_m else set()
+    m_m = clawback._MODSEQ_RE.search(meta)
+    modseq = int(m_m.group(1)) if m_m else None
+    mid_m = clawback._MID_RE.search(hdr)
+    mid = mid_m.group(1).decode("utf-8", errors="replace").strip() if mid_m else ""
+    return {"flags": flags, "modseq": modseq, "message_id": mid}
+
+
+def _apply_flag_condstore(
+    box,
+    uid: int,
+    colour: str,
+    outbox_id: int,
+    modseq: int | None,
+    *,
+    level: int | None = None,
+    thunderbird_labels: bool = False,
+) -> str:
+    """Apply Apple Mail colour flag + $Dokimasia* + MGInv<id> keyword under CONDSTORE when supported.
+
+    Returns 'accepted', 'modified' (concurrent human flag change — caller MUST abort),
+    or 'rejected'.
+    """
+    tag = f"MGInv{outbox_id}"
+    if hasattr(box, "apply_investigator_flag"):
+        res = box.apply_investigator_flag(uid, colour=colour, tag=tag, modseq=modseq)
+        if isinstance(res, str):
+            return res
+        return "accepted" if res else "rejected"
+
+    supports_kw = bool(getattr(box, "supports_custom_keywords", True))
+    colour_bits = actions.FLAG_COLOURS.get(colour, ()) if supports_kw else ()
+    flag_list = ["\\Flagged", *colour_bits]
+    if supports_kw:
+        flag_list.append(actions.dokimasia_keyword_for(level, colour))
+        if thunderbird_labels:
+            flag_list.append(actions.thunderbird_label_for(level, colour))
+        flag_list.append(tag)
+
+    if modseq is not None and hasattr(box, "profile_flag") and getattr(box, "conn", None) is not None:
+        return str(box.profile_flag(uid, modseq, flag_list))
+
+    # Fallback when server lacks CONDSTORE / MODSEQ.
+    if colour:
+        applied = actions.set_flag_colour(
+            box, uid, colour, level=level, thunderbird_labels=thunderbird_labels,
+        )
+        if not applied:
+            return "modified"
+    else:
+        if not box.add_flag(uid, "\\Flagged"):
+            return "rejected"
+    if supports_kw:
+        try:
+            box.add_flag(uid, tag)
+        except Exception:
+            pass
+    return "accepted"
+
+
+def _move_to_review_verified(box, uid: int, target_folder: str, expected_mid: str) -> tuple[bool, str]:
+    """Message-ID-verified COPY + guarded single-UID EXPUNGE into quarantine."""
+    if hasattr(box, "ensure_folder") and box.ensure_folder(target_folder) is False:
+        return False, "folder_create_failed"
+    copied = box.copy_to(uid, target_folder, expected_mid)
+    if not copied:
+        return False, "copy_unverified_flagged_only"
+    expunged = box.safe_expunge(uid)
+    if not expunged:
+        return False, "copied_expunge_uncertain"
+    return True, f"moved:{target_folder}"
+
+
+def _update_mail_evidence(cur, mailbox: str, uidvalidity: int, uid: int, patch: dict[str, Any]) -> None:
+    """Merge investigator result into dokimasia.mail.decision_evidence (text column storing JSON)."""
+    cur.execute(
+        """UPDATE dokimasia.mail
+        SET decision_evidence = (
+            CASE WHEN pg_input_is_valid(decision_evidence, 'jsonb')
+                 THEN decision_evidence::jsonb ELSE '{}'::jsonb END
+            || %s::jsonb
+        )::text
+        WHERE mailbox = %s AND uidvalidity = %s AND uid = %s""",
+        (
+            _pg_json({"investigator": patch}),
+            mailbox,
+            int(uidvalidity),
+            int(uid),
+        ),
+    )
+
+
+def _finish_outbox(cur, outbox_id: int, status: str, detail: str) -> None:
+    cur.execute(
+        """UPDATE dokimasia.investigator_outbox
+        SET status = %s, detail = %s, finished_at = clock_timestamp()
+        WHERE outbox_id = %s""",
+        (status, detail[:300], int(outbox_id)),
+    )
+
+
+def _format_outbox_alert(row: dict, payload: dict) -> tuple[str, str]:
+    """Compose a privacy-safe Decision Card notice for an investigator outbox item."""
+    from . import i18n
+    from .cards import notice_context
+
+    outcome = str(row["outcome"])
+    level = int(row["target_level"])
+    facts = payload.get("facts") if isinstance(payload.get("facts"), dict) else {}
+    sender = str(facts.get("from_addr") or i18n.t("outbox.unknown_sender"))
+    subject = str(facts.get("subject") or "")[:120]
+    summary = str(row.get("summary") or "").strip()
+    reasons = [str(r) for r in (row.get("reasons") or ()) if str(r).strip()][:3]
+
+    if outcome == "upgrade":
+        header = i18n.t("outbox.upgrade_header", level=level, sender=sender)
+        kind = "high" if level >= 2 else "review"
+    elif outcome == "fallback_alert":
+        header = i18n.t("outbox.fallback_header", sender=sender)
+        kind = "high" if level >= 2 else "review"
+    else:
+        header = i18n.t("outbox.human_header", sender=sender)
+        kind = "high" if level >= 2 else "review"
+
+    lines = [header]
+    if subject:
+        lines.append(i18n.t("outbox.subject_line", subject=subject))
+    if summary:
+        lines.append(i18n.t("alert.ai_research_prefix") + summary)
+    for r in reasons:
+        lines.append(f"· {r}")
+    return kind, notice_context("\n".join(lines))
+
+
+def _profile_imap_blocked_reason(
+    db,
+    mailbox: str,
+    cfg,
+    from_addr: str,
+    expected_mid: str,
+) -> str | None:
+    """Enforce P1 profile_scope stop-switches (card_only, outbox halt, trusted/held) before IMAP writes."""
+    try:
+        with db.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute("SELECT to_regclass('dokimasia.profile_scope') IS NOT NULL AS ok")
+            if not (cur.fetchone() or {}).get("ok"):
+                return None
+            cur.execute(
+                """SELECT EXISTS (
+                    SELECT 1 FROM dokimasia.profile_scope
+                    WHERE mailbox = %s AND active AND cutoff <= clock_timestamp()
+                ) AS enrolled""",
+                (mailbox,),
+            )
+            if not (cur.fetchone() or {}).get("enrolled"):
+                return None
+            from . import profile_actions
+            if profile_actions.policy(cur, mailbox).get("mode") != "flag_only":
+                return "profile_card_only"
+            cur.execute("SELECT to_regclass('dokimasia.profile_action_outbox') IS NOT NULL AS ok")
+            if (cur.fetchone() or {}).get("ok"):
+                cur.execute(
+                    """SELECT EXISTS (
+                        SELECT 1 FROM dokimasia.profile_action_outbox
+                        WHERE mailbox = %s AND status IN ('applying', 'copy_verified', 'uncertain')
+                    ) AS halted""",
+                    (mailbox,),
+                )
+                if (cur.fetchone() or {}).get("halted"):
+                    return "profile_outbox_halted"
+            trusted = {str(a).strip().lower() for a in (getattr(cfg, "trusted_senders", ()) or ())}
+            if from_addr and from_addr.strip().lower() in trusted:
+                return "profile_trusted_sender"
+            if from_addr and expected_mid:
+                cur.execute("SELECT to_regclass('dokimasia.card_action') IS NOT NULL AS ok")
+                if (cur.fetchone() or {}).get("ok"):
+                    cur.execute(
+                        """SELECT EXISTS (
+                            SELECT 1 FROM dokimasia.card_action
+                            WHERE mailbox = %s AND addr = %s AND mid = %s
+                              AND used_at IS NOT NULL AND action IN ('hold', 'junk')
+                        ) AS held""",
+                        (mailbox, from_addr, expected_mid),
+                    )
+                    if (cur.fetchone() or {}).get("held"):
+                        return "profile_human_hold"
+    except Exception as exc:
+        log.warning("investigator profile_scope guard check failed (%s); blocking IMAP write", type(exc).__name__)
+        return "profile_guard_unavailable"
+    return None
+
+
+def drain_outbox(store, cfg, box, *, limit: int = 10) -> list[dict[str, Any]]:
+    """Drain queued investigator outbox items for this daemon's mailbox ONLY (single writer)."""
+    db = getattr(store, "db", None)
+    mailbox = cfg.imap.mailbox.strip().lower()
+    if db is None or not getattr(store, "dsn", None) or not mailbox:
+        return []
+    from .config import DEFAULT_QUARANTINE_FOLDER
+    target_folder = (cfg.folders.review or DEFAULT_QUARANTINE_FOLDER).strip()
+    if target_folder.lower() in FORBIDDEN_TARGETS:
+        raise ValueError(f"investigator outbox refuses forbidden target folder: {target_folder!r}")
+    tb_labels = bool(getattr(cfg.actions, "thunderbird_labels", False) is True)
+
+    expire_stale_held_jobs(store, mailbox)
+
+    results: list[dict[str, Any]] = []
+    lock_key = f"investigator-outbox:{mailbox}"
+    try:
+        with db, db.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute("SELECT to_regclass('dokimasia.investigator_outbox') IS NOT NULL AS ok")
+            if not cur.fetchone()["ok"]:
+                return []
+            cur.execute("SELECT pg_try_advisory_lock(hashtextextended(%s, 0)) AS ok", (lock_key,))
+            if not cur.fetchone()["ok"]:
+                return []
+            cur.execute(
+                """SELECT o.*, j.payload, j.hold_alert, j.phase1_level
+                FROM dokimasia.investigator_outbox o
+                LEFT JOIN dokimasia.investigator_job j ON j.job_id = o.job_id
+                WHERE o.mailbox = %s AND o.status = 'queued'
+                ORDER BY o.outbox_id ASC
+                LIMIT %s""",
+                (mailbox, int(limit)),
+            )
+            rows = list(cur.fetchall())
+    except Exception as exc:
+        log.warning("investigator outbox read unavailable (%s)", type(exc).__name__)
+        return []
+
+    if not rows:
+        try:
+            with db, db.cursor() as cur:
+                cur.execute("SELECT pg_advisory_unlock(hashtextextended(%s, 0))", (lock_key,))
+        except Exception:
+            pass
+        return []
+
+    try:
+        for row in rows:
+            outbox_id = int(row["outbox_id"])
+            uidvalidity = int(row["uidvalidity"])
+            uid = int(row["uid"])
+            expected_mid = str(row.get("message_id") or "").strip()
+            outcome = str(row["outcome"])
+            target_level = int(row["target_level"])
+            target_action = str(row["target_action"])
+            target_colour = str(row.get("target_colour") or ("red" if target_level >= 2 else "orange"))
+            payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+            hold_alert = bool(row.get("hold_alert"))
+            phase1_level = int(row.get("phase1_level") or 0)
+            facts = payload.get("facts") if isinstance(payload.get("facts"), dict) else {}
+            from_addr = str(facts.get("from_addr") or "")
+            sender_name = str(facts.get("display_name") or "")
+
+            source_folder = "INBOX"
+            imap_detail = "no_imap_change"
+            final_status = "applied"
+
+            # Quiet auto-clear path: zero IMAP mutation, zero nagging push alert.
+            if outcome in ("soft_clear", "iban_verified_clear"):
+                with _pg_tx(db), db.cursor() as cur:
+                    _update_mail_evidence(cur, mailbox, uidvalidity, uid, {
+                        "outbox_id": outbox_id,
+                        "job_id": int(row["job_id"]) if row.get("job_id") is not None else None,
+                        "outcome": outcome,
+                        "target_level": 0,
+                        "summary": str(row.get("summary") or ""),
+                    })
+                    _finish_outbox(cur, outbox_id, "applied", outcome)
+                results.append({"outbox_id": outbox_id, "status": "applied", "outcome": outcome})
+                continue
+
+            # Upgrade / keep_human / fallback_alert: apply guarded IMAP mutation if mode permits.
+            should_mutate_imap = (
+                cfg.actions.mode != "dark"
+                and box is not None
+                and target_action in ("flag_only", "move_review")
+                and (outcome == "upgrade" or hold_alert)
+            )
+            if should_mutate_imap:
+                profile_block = _profile_imap_blocked_reason(db, mailbox, cfg, from_addr, expected_mid)
+                if profile_block:
+                    should_mutate_imap = False
+                    imap_detail = profile_block
+            if should_mutate_imap:
+                try:
+                    uv = box.select("INBOX", readonly=False)
+                    if uv and uidvalidity and int(uv) != uidvalidity:
+                        imap_detail = "uidvalidity_mismatch"
+                        final_status = "skipped"
+                    else:
+                        state = _peek_inbox_state(box, uid)
+                        if state is None:
+                            imap_detail = "message_not_in_inbox"
+                            if not hold_alert and phase1_level >= 2 and cfg.actions.mode == "move":
+                                source_folder = target_folder
+                        elif expected_mid and (
+                            not state.get("message_id")
+                            or state["message_id"].strip().lower() != expected_mid.lower()
+                        ):
+                            imap_detail = "message_id_mismatch"
+                            final_status = "skipped"
+                        else:
+                            flags_low = {str(f).lower() for f in (state.get("flags") or ())}
+                            modseq = state.get("modseq")
+                            if "\\flagged" in flags_low:
+                                # Never overwrite human-set flags.
+                                imap_detail = "preserved_existing_flag"
+                            else:
+                                flag_res = _apply_flag_condstore(
+                                    box, uid, target_colour, outbox_id, modseq,
+                                    level=target_level, thunderbird_labels=tb_labels,
+                                )
+                                if flag_res == "modified":
+                                    # Concurrent human modification detected via CONDSTORE: abort cleanly.
+                                    imap_detail = "condstore_modified"
+                                    final_status = "skipped"
+                                elif flag_res != "accepted":
+                                    imap_detail = "flag_rejected"
+                                    final_status = "uncertain"
+                                elif (
+                                    cfg.actions.mode == "move"
+                                    and target_action == "move_review"
+                                    and "\\seen" not in flags_low
+                                ):
+                                    if expected_mid:
+                                        moved_ok, move_detail = _move_to_review_verified(
+                                            box, uid, target_folder, expected_mid,
+                                        )
+                                        imap_detail = move_detail
+                                        if moved_ok:
+                                            source_folder = target_folder
+                                        else:
+                                            final_status = "uncertain"
+                                    else:
+                                        imap_detail = "missing_mid_flagged_only"
+                                else:
+                                    imap_detail = (
+                                        "flagged_already_seen"
+                                        if "\\seen" in flags_low and target_action == "move_review"
+                                        else f"flagged:{target_colour}"
+                                    )
+                except Exception as exc:
+                    log.warning("investigator outbox #%s IMAP error (%s)", outbox_id, type(exc).__name__)
+                    imap_detail = f"imap_error:{type(exc).__name__}"
+                    final_status = "uncertain"
+
+            # Emit Decision Card alert when upgrading (unless already protected at level >= 2) or releasing a held alert.
+            already_protected_phase1 = (not hold_alert and phase1_level >= 2 and imap_detail == "message_not_in_inbox")
+            emit_card = bool(
+                final_status != "skipped"
+                and not already_protected_phase1
+                and (outcome == "upgrade" or hold_alert)
+            )
+            with _pg_tx(db), db.cursor() as cur:
+                if emit_card and isinstance(store, Store) and from_addr:
+                    from .decisions import _same_sender_lock
+                    _same_sender_lock(cur, mailbox, from_addr)
+                _update_mail_evidence(cur, mailbox, uidvalidity, uid, {
+                    "outbox_id": outbox_id,
+                    "job_id": int(row["job_id"]) if row.get("job_id") is not None else None,
+                    "outcome": outcome,
+                    "target_level": target_level,
+                    "target_action": target_action,
+                    "summary": str(row.get("summary") or ""),
+                    "imap_detail": imap_detail,
+                })
+                if emit_card and isinstance(store, Store):
+                    kind, text = _format_outbox_alert(row, payload)
+                    store.add_decision_alert(
+                        kind,
+                        text,
+                        uid=uid,
+                        addr=from_addr,
+                        mid=expected_mid,
+                        source_folder=source_folder,
+                        sender_name=sender_name,
+                        in_transaction=True,
+                    )
+                _finish_outbox(cur, outbox_id, final_status, imap_detail)
+
+            if outcome == "upgrade" and target_level >= 2 and final_status != "skipped":
+                try:
+                    from . import sent_watch
+                    sent_watch.check_post_reply_on_upgrade(
+                        store,
+                        mailbox,
+                        message_id=expected_mid,
+                        from_addr=from_addr,
+                        verdict="phishing" if target_level >= 3 else "suspicious",
+                        uidvalidity=uidvalidity,
+                        uid=uid,
+                    )
+                except Exception:
+                    pass
+
+            results.append({
+                "outbox_id": outbox_id,
+                "status": final_status,
+                "outcome": outcome,
+                "detail": imap_detail,
+                "alert_emitted": emit_card,
+            })
+    finally:
+        try:
+            with db, db.cursor() as cur:
+                cur.execute("SELECT pg_advisory_unlock(hashtextextended(%s, 0))", (lock_key,))
+        except Exception:
+            pass
+
+    return results
+

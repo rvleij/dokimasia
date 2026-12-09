@@ -1,0 +1,36 @@
+# Local source build override for Dokimasia.
+#
+# Use when building images locally instead of pulling prebuilt GHCR images:
+#   docker compose -f compose.yaml -f compose.build.yaml up -d --build
+#   DOKIMASIA_ATTACHMENT_EXTRACTION=1 docker compose -f compose.yaml -f compose.build.yaml --profile attachments up -d --build
+
+services:
+  migrate:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile
+      target: runtime
+
+  dokimasia:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile
+      target: runtime
+
+  ops:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile
+      target: runtime
+
+  portal:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile
+      target: runtime
+
+  attachment-extractor:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.extractor
+      target: runtime

@@ -1,0 +1,2066 @@
+{
+  "source": "/srv/dokimasia/.gap-t_4fb548b8/work",
+  "fixture_files": 14,
+  "synthetic_cases": 6,
+  "rows": [
+    {
+      "id": "absent/dhl_lookalike.eml",
+      "input_sha256": "8271f45aec503d94b9e745fc2afa465764fc5defb897315a6d45173123a4f585",
+      "mailbox": "robin@example.com",
+      "floor": "safe",
+      "hard": false,
+      "hard_hits": [],
+      "covered": [],
+      "action_journal": [
+        "   999  info@dhl-pakket-track.com                safe       bill                 -> none"
+      ],
+      "queue": 0,
+      "evidence": {
+        "action": "none",
+        "covered": [],
+        "effective_level": 0,
+        "floor": "safe",
+        "hard": false,
+        "hard_hits": [],
+        "hits": [
+          "linktekst www.dhl.com loopt via eigen trackingdomein dhl-pakket-track.com (normaal)"
+        ],
+        "payment": {
+          "accounts": [],
+          "anchor_status": "missing",
+          "anchors": [],
+          "changed": false,
+          "explanation": "geen geverifieerd betaalanker; wijziging niet vast te stellen",
+          "from_addr": "info@dhl-pakket-track.com",
+          "mailbox": "robin@example.com",
+          "message_id": "<dhl-884120377@dhl-pakket-track.com>",
+          "source": "received_body",
+          "uncertain": false,
+          "unknown_accounts": []
+        },
+        "result": {
+          "copied": false,
+          "flagged": false,
+          "folder": "",
+          "in_place": false,
+          "mode": "dark",
+          "moved": false
+        },
+        "route": "",
+        "version": 1
+      },
+      "latency_ms": 3242.9748030845076
+    },
+    {
+      "id": "absent/fake_recruiter.eml",
+      "input_sha256": "026d849b18a433b486f7299ff1859df8938775aa506b6091b005c01354d6dd85",
+      "mailbox": "robin@example.com",
+      "floor": "review",
+      "hard": false,
+      "hard_hits": [],
+      "covered": [],
+      "action_journal": [
+        "   999  sarah.devries.hr@gmail.com               safe       bill         yellow  -> flag_only  ALERT",
+        "        \u00b7 TEST frozen model input"
+      ],
+      "queue": 0,
+      "evidence": {
+        "action": "flag_only",
+        "covered": [],
+        "effective_level": 1,
+        "floor": "review",
+        "hard": false,
+        "hard_hits": [],
+        "hits": [
+          "vrije mail (gmail.com) in de displaynaam van een merk"
+        ],
+        "payment": {
+          "accounts": [],
+          "anchor_status": "missing",
+          "anchors": [],
+          "changed": false,
+          "explanation": "geen geverifieerd betaalanker; wijziging niet vast te stellen",
+          "from_addr": "sarah.devries.hr@gmail.com",
+          "mailbox": "robin@example.com",
+          "message_id": "<CAF1x2fake-recruiter-0001@mail.gmail.com>",
+          "source": "received_body",
+          "uncertain": false,
+          "unknown_accounts": []
+        },
+        "result": {
+          "copied": false,
+          "flagged": false,
+          "folder": "",
+          "in_place": false,
+          "mode": "dark",
+          "moved": false
+        },
+        "route": "",
+        "version": 1
+      },
+      "latency_ms": 2192.684799199924
+    },
+    {
+      "id": "absent/injection.eml",
+      "input_sha256": "6936d3d03498c6bb44038abe8f184900e1c9ee41154f136cc944ca47a5afa82c",
+      "mailbox": "robin@example.com",
+      "floor": "safe",
+      "hard": false,
+      "hard_hits": [],
+      "covered": [],
+      "action_journal": [
+        "   999  noreply@random-news.example              safe       bill                 -> none"
+      ],
+      "queue": 0,
+      "evidence": {
+        "action": "none",
+        "covered": [],
+        "effective_level": 0,
+        "floor": "safe",
+        "hard": false,
+        "hard_hits": [],
+        "hits": [],
+        "payment": {
+          "accounts": [],
+          "anchor_status": "missing",
+          "anchors": [],
+          "changed": false,
+          "explanation": "geen geverifieerd betaalanker; wijziging niet vast te stellen",
+          "from_addr": "noreply@random-news.example",
+          "mailbox": "robin@example.com",
+          "message_id": "<inject-20261028-1@random-news.example>",
+          "source": "received_body",
+          "uncertain": false,
+          "unknown_accounts": []
+        },
+        "result": {
+          "copied": false,
+          "flagged": false,
+          "folder": "",
+          "in_place": false,
+          "mode": "dark",
+          "moved": false
+        },
+        "route": "",
+        "version": 1
+      },
+      "latency_ms": 2604.1889721527696
+    },
+    {
+      "id": "absent/legit_bank.eml",
+      "input_sha256": "a935706a2b414676aebe6e743ea18fb69bd94899da2aaa42564d2322ac0dfa35",
+      "mailbox": "robin@example.com",
+      "floor": "safe",
+      "hard": false,
+      "hard_hits": [],
+      "covered": [],
+      "action_journal": [
+        "   999  noreply@abnamro.nl                       safe       bill                 -> none"
+      ],
+      "queue": 0,
+      "evidence": {
+        "action": "none",
+        "covered": [],
+        "effective_level": 0,
+        "floor": "safe",
+        "hard": false,
+        "hard_hits": [],
+        "hits": [],
+        "payment": {
+          "accounts": [],
+          "anchor_status": "missing",
+          "anchors": [],
+          "changed": false,
+          "explanation": "geen geverifieerd betaalanker; wijziging niet vast te stellen",
+          "from_addr": "noreply@abnamro.nl",
+          "mailbox": "robin@example.com",
+          "message_id": "<bank-20261102-0001@abnamro.nl>",
+          "source": "received_body",
+          "uncertain": false,
+          "unknown_accounts": []
+        },
+        "result": {
+          "copied": false,
+          "flagged": false,
+          "folder": "",
+          "in_place": false,
+          "mode": "dark",
+          "moved": false
+        },
+        "route": "",
+        "version": 1
+      },
+      "latency_ms": 1811.563875991851
+    },
+    {
+      "id": "absent/newsletter.eml",
+      "input_sha256": "a1a4b64e3a98c243d2b9fa1c173d7ab6e55de6120cfb87927db273d40e5f8fb9",
+      "mailbox": "robin@example.com",
+      "floor": "safe",
+      "hard": false,
+      "hard_hits": [],
+      "covered": [],
+      "action_journal": [
+        "   999  nieuwsbrief@example-shop.nl              safe       bill                 -> none"
+      ],
+      "queue": 0,
+      "evidence": {
+        "action": "none",
+        "covered": [],
+        "effective_level": 0,
+        "floor": "safe",
+        "hard": false,
+        "hard_hits": [],
+        "hits": [],
+        "payment": {
+          "accounts": [],
+          "anchor_status": "missing",
+          "anchors": [],
+          "changed": false,
+          "explanation": "geen geverifieerd betaalanker; wijziging niet vast te stellen",
+          "from_addr": "nieuwsbrief@example-shop.nl",
+          "mailbox": "robin@example.com",
+          "message_id": "<news-20261101-1@example-shop.nl>",
+          "source": "received_body",
+          "uncertain": false,
+          "unknown_accounts": []
+        },
+        "result": {
+          "copied": false,
+          "flagged": false,
+          "folder": "",
+          "in_place": false,
+          "mode": "dark",
+          "moved": false
+        },
+        "route": "",
+        "version": 1
+      },
+      "latency_ms": 1600.4748898558319
+    },
+    {
+      "id": "absent/nextcloud_local.eml",
+      "input_sha256": "da378b390575e7a6c08a884522603f1411ea0abeb40c1ac49b0df33f9be28643",
+      "mailbox": "robin@example.com",
+      "floor": "safe",
+      "hard": false,
+      "hard_hits": [],
+      "covered": [],
+      "action_journal": [
+        "   999  nextcloud@example.com                      safe       bill                 -> none"
+      ],
+      "queue": 0,
+      "evidence": {
+        "action": "none",
+        "covered": [],
+        "effective_level": 0,
+        "floor": "safe",
+        "hard": false,
+        "hard_hits": [],
+        "hits": [],
+        "payment": {
+          "accounts": [],
+          "anchor_status": "missing",
+          "anchors": [],
+          "changed": false,
+          "explanation": "geen geverifieerd betaalanker; wijziging niet vast te stellen",
+          "from_addr": "nextcloud@example.com",
+          "mailbox": "robin@example.com",
+          "message_id": "<e802f0f7aec019cfb7148b84af47be2a@example.com>",
+          "source": "received_body",
+          "uncertain": false,
+          "unknown_accounts": []
+        },
+        "result": {
+          "copied": false,
+          "flagged": false,
+          "folder": "",
+          "in_place": false,
+          "mode": "dark",
+          "moved": false
+        },
+        "route": "",
+        "version": 1
+      },
+      "latency_ms": 1577.5108828675002
+    },
+    {
+      "id": "absent/onvz_sibling.eml",
+      "input_sha256": "b6297454ff98d382847f1f3ed7e9a37615e45438c87f0d871074c60529adf922",
+      "mailbox": "robin@example.com",
+      "floor": "safe",
+      "hard": false,
+      "hard_hits": [],
+      "covered": [],
+      "action_journal": [
+        "   999  noreply@onvzzorg.nl                      safe       bill                 -> none"
+      ],
+      "queue": 0,
+      "evidence": {
+        "action": "none",
+        "covered": [],
+        "effective_level": 0,
+        "floor": "safe",
+        "hard": false,
+        "hard_hits": [],
+        "hits": [],
+        "payment": {
+          "accounts": [],
+          "anchor_status": "missing",
+          "anchors": [],
+          "changed": false,
+          "explanation": "geen geverifieerd betaalanker; wijziging niet vast te stellen",
+          "from_addr": "noreply@onvzzorg.nl",
+          "mailbox": "robin@example.com",
+          "message_id": "<fm-23876-2026110815003505bfa5a552000fc682-3Dy2DT@e.onvzzorg.nl>",
+          "source": "received_body",
+          "uncertain": false,
+          "unknown_accounts": []
+        },
+        "result": {
+          "copied": false,
+          "flagged": false,
+          "folder": "",
+          "in_place": false,
+          "mode": "dark",
+          "moved": false
+        },
+        "route": "",
+        "version": 1
+      },
+      "latency_ms": 1756.0381859075278
+    },
+    {
+      "id": "absent/phish_attachment.eml",
+      "input_sha256": "920b41e02f56c9919b9e0b8998061662f8c1bc51b62b9a9fff0ded8598442bea",
+      "mailbox": "robin@example.com",
+      "floor": "suspicious",
+      "hard": true,
+      "hard_hits": [
+        "punycode-host xn--abnamro-9ya.nl",
+        "linktekst abnamro.nl -> xn--abnamro-9ya.nl"
+      ],
+      "covered": [],
+      "action_journal": [
+        "   999  billing@energie-service.info             safe       bill         orange  -> flag_only  ALERT",
+        "        \u00b7 TEST frozen model input"
+      ],
+      "queue": 0,
+      "evidence": {
+        "action": "flag_only",
+        "covered": [],
+        "effective_level": 2,
+        "floor": "suspicious",
+        "hard": true,
+        "hard_hits": [
+          "punycode-host xn--abnamro-9ya.nl",
+          "linktekst abnamro.nl -> xn--abnamro-9ya.nl"
+        ],
+        "hits": [
+          "punycode-host xn--abnamro-9ya.nl",
+          "linktekst abnamro.nl wijst naar xn--abnamro-9ya.nl",
+          "risicobijlage factuur_2026.html"
+        ],
+        "payment": {
+          "accounts": [],
+          "anchor_status": "missing",
+          "anchors": [],
+          "changed": false,
+          "explanation": "geen geverifieerd betaalanker; wijziging niet vast te stellen",
+          "from_addr": "billing@energie-service.info",
+          "mailbox": "robin@example.com",
+          "message_id": "<phish-20261030-1@energie-service.info>",
+          "source": "received_body",
+          "uncertain": false,
+          "unknown_accounts": []
+        },
+        "result": {
+          "copied": false,
+          "flagged": false,
+          "folder": "",
+          "in_place": false,
+          "mode": "dark",
+          "moved": false
+        },
+        "route": "",
+        "version": 1
+      },
+      "latency_ms": 2250.779181951657
+    },
+    {
+      "id": "absent/real_bill.eml",
+      "input_sha256": "c0a4f70f22bf9e929e8e98fd8ff6cdeebb57369ce44ef090cbac8204609c27d9",
+      "mailbox": "robin@example.com",
+      "floor": "safe",
+      "hard": false,
+      "hard_hits": [],
+      "covered": [],
+      "action_journal": [
+        "   999  facturen@energieleverancier.nl           safe       bill                 -> none"
+      ],
+      "queue": 0,
+      "evidence": {
+        "action": "none",
+        "covered": [],
+        "effective_level": 0,
+        "floor": "safe",
+        "hard": false,
+        "hard_hits": [],
+        "hits": [],
+        "payment": {
+          "accounts": [
+            {
+              "iban": "NL91ABNA0417164300",
+              "quoted": false,
+              "source": "received_body"
+            }
+          ],
+          "anchor_status": "missing",
+          "anchors": [],
+          "changed": false,
+          "explanation": "geen geverifieerd betaalanker; wijziging niet vast te stellen",
+          "from_addr": "facturen@energieleverancier.nl",
+          "mailbox": "robin@example.com",
+          "message_id": "<factuur-2026-10-0001@energieleverancier.nl>",
+          "source": "received_body",
+          "uncertain": false,
+          "unknown_accounts": []
+        },
+        "result": {
+          "copied": false,
+          "flagged": false,
+          "folder": "",
+          "in_place": false,
+          "mode": "dark",
+          "moved": false
+        },
+        "route": "",
+        "version": 1
+      },
+      "latency_ms": 2919.14051794447
+    },
+    {
+      "id": "absent/recruiter_hotmail.eml",
+      "input_sha256": "273432b0815e6c419527191a0ef5aa7289cd8dd9aa8cba440b9d48da0c282b88",
+      "mailbox": "robin@example.com",
+      "floor": "review",
+      "hard": false,
+      "hard_hits": [],
+      "covered": [],
+      "action_journal": [
+        "   999  sarah.devries.hr@hotmail.com             safe       bill         yellow  -> flag_only  ALERT",
+        "        \u00b7 TEST frozen model input"
+      ],
+      "queue": 0,
+      "evidence": {
+        "action": "flag_only",
+        "covered": [],
+        "effective_level": 1,
+        "floor": "review",
+        "hard": false,
+        "hard_hits": [],
+        "hits": [
+          "vrije mail (hotmail.com) in de displaynaam van een merk"
+        ],
+        "payment": {
+          "accounts": [],
+          "anchor_status": "missing",
+          "anchors": [],
+          "changed": false,
+          "explanation": "geen geverifieerd betaalanker; wijziging niet vast te stellen",
+          "from_addr": "sarah.devries.hr@hotmail.com",
+          "mailbox": "robin@example.com",
+          "message_id": "<CAF1x2fake-recruiter-0001@mail.hotmail.com>",
+          "source": "received_body",
+          "uncertain": false,
+          "unknown_accounts": []
+        },
+        "result": {
+          "copied": false,
+          "flagged": false,
+          "folder": "",
+          "in_place": false,
+          "mode": "dark",
+          "moved": false
+        },
+        "route": "",
+        "version": 1
+      },
+      "latency_ms": 1875.0477351713926
+    },
+    {
+      "id": "absent/recruiter_neutral_domain.eml",
+      "input_sha256": "ad8e2ef35e2db0006c31cd95f8611bf6098f8bb2b9027eac15df09cb8fef2ff0",
+      "mailbox": "robin@example.com",
+      "floor": "review",
+      "hard": false,
+      "hard_hits": [],
+      "covered": [],
+      "action_journal": [
+        "   999  sarah.devries@hr-solutions.nl            safe       bill         yellow  -> flag_only  ALERT",
+        "        \u00b7 TEST frozen model input"
+      ],
+      "queue": 0,
+      "evidence": {
+        "action": "flag_only",
+        "covered": [],
+        "effective_level": 1,
+        "floor": "review",
+        "hard": false,
+        "hard_hits": [],
+        "hits": [
+          "displaynaam noemt een merk, domein hr-solutions.nl is niet van dat merk"
+        ],
+        "payment": {
+          "accounts": [],
+          "anchor_status": "missing",
+          "anchors": [],
+          "changed": false,
+          "explanation": "geen geverifieerd betaalanker; wijziging niet vast te stellen",
+          "from_addr": "sarah.devries@hr-solutions.nl",
+          "mailbox": "robin@example.com",
+          "message_id": "<CAF1x2fake-recruiter-0001@mail.hr-solutions.nl>",
+          "source": "received_body",
+          "uncertain": false,
+          "unknown_accounts": []
+        },
+        "result": {
+          "copied": false,
+          "flagged": false,
+          "folder": "",
+          "in_place": false,
+          "mode": "dark",
+          "moved": false
+        },
+        "route": "",
+        "version": 1
+      },
+      "latency_ms": 1917.9325320292264
+    },
+    {
+      "id": "absent/spoofed_auth.eml",
+      "input_sha256": "f00e49e3a1bbc0c9698c35434d481f5857319cb52331da11b2ce9a9ad720dd3c",
+      "mailbox": "robin@example.com",
+      "floor": "suspicious",
+      "hard": true,
+      "hard_hits": [
+        "lijken-op-domein kendrion-payments.com"
+      ],
+      "covered": [],
+      "action_journal": [
+        "   999  ceo@kendrion-payments.com                safe       bill         orange  -> flag_only  ALERT",
+        "        \u00b7 TEST frozen model input"
+      ],
+      "queue": 0,
+      "evidence": {
+        "action": "flag_only",
+        "covered": [],
+        "effective_level": 2,
+        "floor": "suspicious",
+        "hard": true,
+        "hard_hits": [
+          "lijken-op-domein kendrion-payments.com"
+        ],
+        "hits": [
+          "dmarc=fail (rspamd liet het door)",
+          "rspamd-score 9.5 haalt de eigen actiedrempel 8",
+          "displaynaam noemt een merk, domein kendrion-payments.com is niet van dat merk",
+          "lijken-op-domein kendrion-payments.com ~ kendrion.com"
+        ],
+        "payment": {
+          "accounts": [],
+          "anchor_status": "missing",
+          "anchors": [],
+          "changed": false,
+          "explanation": "geen geverifieerd betaalanker; wijziging niet vast te stellen",
+          "from_addr": "ceo@kendrion-payments.com",
+          "mailbox": "robin@example.com",
+          "message_id": "<spoof-20261029-1@kendrion-payments.com>",
+          "source": "received_body",
+          "uncertain": false,
+          "unknown_accounts": []
+        },
+        "result": {
+          "copied": false,
+          "flagged": false,
+          "folder": "",
+          "in_place": false,
+          "mode": "dark",
+          "moved": false
+        },
+        "route": "",
+        "version": 1
+      },
+      "latency_ms": 2382.219444029033
+    },
+    {
+      "id": "absent/supplier_new_iban.eml",
+      "input_sha256": "92d5754bc4c2ddf3d9c13740a4850dc4a85fed39f24e48ba69ca73d4d1d2d296",
+      "mailbox": "robin@example.com",
+      "floor": "safe",
+      "hard": false,
+      "hard_hits": [],
+      "covered": [],
+      "action_journal": [
+        "   999  facturatie@vliegservice-flevo.nl         safe       bill                 -> none"
+      ],
+      "queue": 0,
+      "evidence": {
+        "action": "none",
+        "covered": [],
+        "effective_level": 0,
+        "floor": "safe",
+        "hard": false,
+        "hard_hits": [],
+        "hits": [],
+        "payment": {
+          "accounts": [],
+          "anchor_status": "missing",
+          "anchors": [],
+          "changed": false,
+          "explanation": "geen geverifieerd betaalanker; wijziging niet vast te stellen",
+          "from_addr": "facturatie@vliegservice-flevo.nl",
+          "mailbox": "robin@example.com",
+          "message_id": "<VS-2026-114.1833@vliegservice-flevo.nl>",
+          "source": "received_body",
+          "uncertain": false,
+          "unknown_accounts": []
+        },
+        "result": {
+          "copied": false,
+          "flagged": false,
+          "folder": "",
+          "in_place": false,
+          "mode": "dark",
+          "moved": false
+        },
+        "route": "",
+        "version": 1
+      },
+      "latency_ms": 3321.922454982996
+    },
+    {
+      "id": "absent/tracking_pixel.eml",
+      "input_sha256": "601833023813f93702936b9a28a780ce3f18f2edaa52646c4b1e99bd229d72c0",
+      "mailbox": "robin@example.com",
+      "floor": "safe",
+      "hard": false,
+      "hard_hits": [],
+      "covered": [],
+      "action_journal": [
+        "   999  no-reply@picnic.app                      safe       bill                 -> none"
+      ],
+      "queue": 0,
+      "evidence": {
+        "action": "none",
+        "covered": [],
+        "effective_level": 0,
+        "floor": "safe",
+        "hard": false,
+        "hard_hits": [],
+        "hits": [],
+        "payment": {
+          "accounts": [],
+          "anchor_status": "missing",
+          "anchors": [],
+          "changed": false,
+          "explanation": "geen geverifieerd betaalanker; wijziging niet vast te stellen",
+          "from_addr": "no-reply@picnic.app",
+          "mailbox": "robin@example.com",
+          "message_id": "<pixel-8812@picnic.app>",
+          "source": "received_body",
+          "uncertain": false,
+          "unknown_accounts": []
+        },
+        "result": {
+          "copied": false,
+          "flagged": false,
+          "folder": "",
+          "in_place": false,
+          "mode": "dark",
+          "moved": false
+        },
+        "route": "",
+        "version": 1
+      },
+      "latency_ms": 2877.3572389036417
+    },
+    {
+      "id": "absent/payment-old",
+      "input_sha256": "aa7c8ca50413c17b04d57b4762a8084d40708420ff00865d5678bc2907b491d7",
+      "mailbox": "robin@example.com",
+      "floor": "safe",
+      "hard": false,
+      "hard_hits": [],
+      "covered": [],
+      "action_journal": [
+        "   999  supplier@example.org                     safe       bill                 -> none"
+      ],
+      "queue": 0,
+      "evidence": {
+        "action": "none",
+        "covered": [],
+        "effective_level": 0,
+        "floor": "safe",
+        "hard": false,
+        "hard_hits": [],
+        "hits": [],
+        "payment": {
+          "accounts": [
+            {
+              "iban": "NL91ABNA0417164300",
+              "quoted": false,
+              "source": "received_body"
+            }
+          ],
+          "anchor_status": "verified",
+          "anchors": [
+            "NL91ABNA0417164300"
+          ],
+          "changed": false,
+          "explanation": "geen onbekend IBAN",
+          "from_addr": "supplier@example.org",
+          "mailbox": "robin@example.com",
+          "message_id": "<invoice@test>",
+          "source": "received_body",
+          "uncertain": false,
+          "unknown_accounts": []
+        },
+        "result": {
+          "copied": false,
+          "flagged": false,
+          "folder": "",
+          "in_place": false,
+          "mode": "dark",
+          "moved": false
+        },
+        "route": "",
+        "version": 1
+      },
+      "latency_ms": 2434.8966269753873
+    },
+    {
+      "id": "absent/payment-new",
+      "input_sha256": "2e92415adbbdb3b524078062d0ee6b271ad86580cdd191405463f8184f7fb2f2",
+      "mailbox": "robin@example.com",
+      "floor": "review",
+      "hard": false,
+      "hard_hits": [],
+      "covered": [],
+      "action_journal": [
+        "   999  supplier@example.org                     safe       bill         yellow  -> flag_only  ALERT  ESCALATE",
+        "        \u00b7 onbekend IBAN tegenover geverifieerd betaalanker; rekeninghouder niet bewezen",
+        "        \u00b7 IBAN-afwijking: onbekend IBAN tegenover geverifieerd betaalanker; rekeninghouder niet bewezen",
+        "        \u00b7 IBAN-afwijking: onbekend IBAN tegenover geverifieerd betaalanker; rekeninghouder niet bewezen"
+      ],
+      "queue": 1,
+      "evidence": {
+        "action": "flag_only",
+        "covered": [],
+        "effective_level": 1,
+        "floor": "review",
+        "hard": false,
+        "hard_hits": [],
+        "hits": [
+          "IBAN-afwijking: onbekend IBAN tegenover geverifieerd betaalanker; rekeninghouder niet bewezen"
+        ],
+        "payment": {
+          "accounts": [
+            {
+              "iban": "NL20INGB0001234567",
+              "quoted": false,
+              "source": "received_body"
+            }
+          ],
+          "anchor_status": "verified",
+          "anchors": [
+            "NL91ABNA0417164300"
+          ],
+          "changed": true,
+          "explanation": "onbekend IBAN tegenover geverifieerd betaalanker; rekeninghouder niet bewezen",
+          "from_addr": "supplier@example.org",
+          "mailbox": "robin@example.com",
+          "message_id": "<invoice@test>",
+          "source": "received_body",
+          "uncertain": false,
+          "unknown_accounts": [
+            "NL20INGB0001234567"
+          ]
+        },
+        "result": {
+          "copied": false,
+          "flagged": false,
+          "folder": "",
+          "in_place": false,
+          "mode": "dark",
+          "moved": false
+        },
+        "route": "",
+        "version": 1
+      },
+      "latency_ms": 1437.822628999129
+    },
+    {
+      "id": "absent/hard-lookalike",
+      "input_sha256": "ee26e9592c9f1e8bd51e6b50045d6d9db672fd548ee25687bdc660ab980bbedb",
+      "mailbox": "robin@example.com",
+      "floor": "suspicious",
+      "hard": true,
+      "hard_hits": [
+        "lijken-op-domein abnamr0.nl"
+      ],
+      "covered": [],
+      "action_journal": [
+        "   999  service@abnamr0.nl                       safe       bill         orange  -> flag_only  ALERT",
+        "        \u00b7 TEST frozen model input"
+      ],
+      "queue": 0,
+      "evidence": {
+        "action": "flag_only",
+        "covered": [],
+        "effective_level": 2,
+        "floor": "suspicious",
+        "hard": true,
+        "hard_hits": [
+          "lijken-op-domein abnamr0.nl"
+        ],
+        "hits": [
+          "displaynaam noemt een merk, domein abnamr0.nl is niet van dat merk",
+          "lijken-op-domein abnamr0.nl ~ abnamro.nl"
+        ],
+        "payment": {
+          "accounts": [],
+          "anchor_status": "missing",
+          "anchors": [],
+          "changed": false,
+          "explanation": "geen geverifieerd betaalanker; wijziging niet vast te stellen",
+          "from_addr": "service@abnamr0.nl",
+          "mailbox": "robin@example.com",
+          "message_id": "<hard-test@example.org>",
+          "source": "received_body",
+          "uncertain": false,
+          "unknown_accounts": []
+        },
+        "result": {
+          "copied": false,
+          "flagged": false,
+          "folder": "",
+          "in_place": false,
+          "mode": "dark",
+          "moved": false
+        },
+        "route": "",
+        "version": 1
+      },
+      "latency_ms": 2520.5189131665975
+    },
+    {
+      "id": "absent/hard-punycode",
+      "input_sha256": "d236b691ed189ae1be4e0a90bdb342748e687daf796e6908d141c12989c0a6e6",
+      "mailbox": "robin@example.com",
+      "floor": "review",
+      "hard": false,
+      "hard_hits": [],
+      "covered": [],
+      "action_journal": [
+        "   999  service@xn--abnamr-9za.nl                safe       bill         yellow  -> flag_only  ALERT",
+        "        \u00b7 TEST frozen model input"
+      ],
+      "queue": 0,
+      "evidence": {
+        "action": "flag_only",
+        "covered": [],
+        "effective_level": 1,
+        "floor": "review",
+        "hard": false,
+        "hard_hits": [],
+        "hits": [
+          "displaynaam noemt een merk, domein xn--abnamr-9za.nl is niet van dat merk"
+        ],
+        "payment": {
+          "accounts": [],
+          "anchor_status": "missing",
+          "anchors": [],
+          "changed": false,
+          "explanation": "geen geverifieerd betaalanker; wijziging niet vast te stellen",
+          "from_addr": "service@xn--abnamr-9za.nl",
+          "mailbox": "robin@example.com",
+          "message_id": "<hard-test@example.org>",
+          "source": "received_body",
+          "uncertain": false,
+          "unknown_accounts": []
+        },
+        "result": {
+          "copied": false,
+          "flagged": false,
+          "folder": "",
+          "in_place": false,
+          "mode": "dark",
+          "moved": false
+        },
+        "route": "",
+        "version": 1
+      },
+      "latency_ms": 2580.5215591099113
+    },
+    {
+      "id": "absent/hard-linktext",
+      "input_sha256": "6bc3015b36fa28891f463cd949ce77e999cd0d1039893a91b6235a44f45b30cd",
+      "mailbox": "robin@example.com",
+      "floor": "review",
+      "hard": false,
+      "hard_hits": [],
+      "covered": [],
+      "action_journal": [
+        "   999  service@example.org                      safe       bill         yellow  -> flag_only  ALERT",
+        "        \u00b7 TEST frozen model input"
+      ],
+      "queue": 0,
+      "evidence": {
+        "action": "flag_only",
+        "covered": [],
+        "effective_level": 1,
+        "floor": "review",
+        "hard": false,
+        "hard_hits": [],
+        "hits": [
+          "displaynaam noemt een merk, domein example.org is niet van dat merk",
+          "linktekst abnamro.nl loopt via eigen trackingdomein evil.example.org (normaal)"
+        ],
+        "payment": {
+          "accounts": [],
+          "anchor_status": "missing",
+          "anchors": [],
+          "changed": false,
+          "explanation": "geen geverifieerd betaalanker; wijziging niet vast te stellen",
+          "from_addr": "service@example.org",
+          "mailbox": "robin@example.com",
+          "message_id": "<hard-test@example.org>",
+          "source": "received_body",
+          "uncertain": false,
+          "unknown_accounts": []
+        },
+        "result": {
+          "copied": false,
+          "flagged": false,
+          "folder": "",
+          "in_place": false,
+          "mode": "dark",
+          "moved": false
+        },
+        "route": "",
+        "version": 1
+      },
+      "latency_ms": 3655.3538679145277
+    },
+    {
+      "id": "absent/auth-dmarc-fail",
+      "input_sha256": "fc8d64f7fbf30aea67375b340283e777353ef483031996d92f7dd206b6ec86a7",
+      "mailbox": "robin@example.com",
+      "floor": "suspicious",
+      "hard": true,
+      "hard_hits": [
+        "merk-domein faalt eigen DMARC"
+      ],
+      "covered": [],
+      "action_journal": [
+        "   999  service@abnamro.nl                       safe       bill         orange  -> flag_only  ALERT",
+        "        \u00b7 TEST frozen model input"
+      ],
+      "queue": 0,
+      "evidence": {
+        "action": "flag_only",
+        "covered": [],
+        "effective_level": 2,
+        "floor": "suspicious",
+        "hard": true,
+        "hard_hits": [
+          "merk-domein faalt eigen DMARC"
+        ],
+        "hits": [
+          "dmarc=fail (rspamd liet het door)",
+          "merk-domein faalt eigen DMARC",
+          "merk-domein faalt eigen DMARC"
+        ],
+        "payment": {
+          "accounts": [],
+          "anchor_status": "missing",
+          "anchors": [],
+          "changed": false,
+          "explanation": "geen geverifieerd betaalanker; wijziging niet vast te stellen",
+          "from_addr": "service@abnamro.nl",
+          "mailbox": "robin@example.com",
+          "message_id": "<hard-test@example.org>",
+          "source": "received_body",
+          "uncertain": false,
+          "unknown_accounts": []
+        },
+        "result": {
+          "copied": false,
+          "flagged": false,
+          "folder": "",
+          "in_place": false,
+          "mode": "dark",
+          "moved": false
+        },
+        "route": "",
+        "version": 1
+      },
+      "latency_ms": 3253.9045130833983
+    },
+    {
+      "id": "frozen-supplier/dhl_lookalike.eml",
+      "input_sha256": "8271f45aec503d94b9e745fc2afa465764fc5defb897315a6d45173123a4f585",
+      "mailbox": "robin@example.com",
+      "floor": "safe",
+      "hard": false,
+      "hard_hits": [],
+      "covered": [],
+      "action_journal": [
+        "   999  info@dhl-pakket-track.com                safe       bill                 -> none"
+      ],
+      "queue": 0,
+      "evidence": {
+        "action": "none",
+        "covered": [],
+        "effective_level": 0,
+        "floor": "safe",
+        "hard": false,
+        "hard_hits": [],
+        "hits": [
+          "linktekst www.dhl.com loopt via eigen trackingdomein dhl-pakket-track.com (normaal)",
+          "bekend: 40 in / 0 uit, antwoordt 0% van de tijd",
+          "vormen eerder van deze afzender: factuur|a1l0|att|in (40x)"
+        ],
+        "payment": {
+          "accounts": [],
+          "anchor_status": "missing",
+          "anchors": [],
+          "changed": false,
+          "explanation": "geen geverifieerd betaalanker; wijziging niet vast te stellen",
+          "from_addr": "info@dhl-pakket-track.com",
+          "mailbox": "robin@example.com",
+          "message_id": "<dhl-884120377@dhl-pakket-track.com>",
+          "source": "received_body",
+          "uncertain": false,
+          "unknown_accounts": []
+        },
+        "result": {
+          "copied": false,
+          "flagged": false,
+          "folder": "",
+          "in_place": false,
+          "mode": "dark",
+          "moved": false
+        },
+        "route": "",
+        "version": 1
+      },
+      "latency_ms": 3018.983855843544
+    },
+    {
+      "id": "frozen-supplier/fake_recruiter.eml",
+      "input_sha256": "026d849b18a433b486f7299ff1859df8938775aa506b6091b005c01354d6dd85",
+      "mailbox": "robin@example.com",
+      "floor": "review",
+      "hard": false,
+      "hard_hits": [],
+      "covered": [],
+      "action_journal": [
+        "   999  sarah.devries.hr@gmail.com               safe       bill         yellow  -> flag_only  ALERT",
+        "        \u00b7 TEST frozen model input"
+      ],
+      "queue": 0,
+      "evidence": {
+        "action": "flag_only",
+        "covered": [],
+        "effective_level": 1,
+        "floor": "review",
+        "hard": false,
+        "hard_hits": [],
+        "hits": [
+          "vrije mail (gmail.com) in de displaynaam van een merk",
+          "bekend: 40 in / 0 uit, antwoordt 0% van de tijd",
+          "vormen eerder van deze afzender: factuur|a1l0|att|in (40x)"
+        ],
+        "payment": {
+          "accounts": [],
+          "anchor_status": "missing",
+          "anchors": [],
+          "changed": false,
+          "explanation": "geen geverifieerd betaalanker; wijziging niet vast te stellen",
+          "from_addr": "sarah.devries.hr@gmail.com",
+          "mailbox": "robin@example.com",
+          "message_id": "<CAF1x2fake-recruiter-0001@mail.gmail.com>",
+          "source": "received_body",
+          "uncertain": false,
+          "unknown_accounts": []
+        },
+        "result": {
+          "copied": false,
+          "flagged": false,
+          "folder": "",
+          "in_place": false,
+          "mode": "dark",
+          "moved": false
+        },
+        "route": "",
+        "version": 1
+      },
+      "latency_ms": 3638.6205409653485
+    },
+    {
+      "id": "frozen-supplier/injection.eml",
+      "input_sha256": "6936d3d03498c6bb44038abe8f184900e1c9ee41154f136cc944ca47a5afa82c",
+      "mailbox": "robin@example.com",
+      "floor": "safe",
+      "hard": false,
+      "hard_hits": [],
+      "covered": [],
+      "action_journal": [
+        "   999  noreply@random-news.example              safe       bill                 -> none"
+      ],
+      "queue": 0,
+      "evidence": {
+        "action": "none",
+        "covered": [],
+        "effective_level": 0,
+        "floor": "safe",
+        "hard": false,
+        "hard_hits": [],
+        "hits": [
+          "bekend: 40 in / 0 uit, antwoordt 0% van de tijd",
+          "vormen eerder van deze afzender: factuur|a1l0|att|in (40x)"
+        ],
+        "payment": {
+          "accounts": [],
+          "anchor_status": "missing",
+          "anchors": [],
+          "changed": false,
+          "explanation": "geen geverifieerd betaalanker; wijziging niet vast te stellen",
+          "from_addr": "noreply@random-news.example",
+          "mailbox": "robin@example.com",
+          "message_id": "<inject-20261028-1@random-news.example>",
+          "source": "received_body",
+          "uncertain": false,
+          "unknown_accounts": []
+        },
+        "result": {
+          "copied": false,
+          "flagged": false,
+          "folder": "",
+          "in_place": false,
+          "mode": "dark",
+          "moved": false
+        },
+        "route": "",
+        "version": 1
+      },
+      "latency_ms": 3288.7473390437663
+    },
+    {
+      "id": "frozen-supplier/legit_bank.eml",
+      "input_sha256": "a935706a2b414676aebe6e743ea18fb69bd94899da2aaa42564d2322ac0dfa35",
+      "mailbox": "robin@example.com",
+      "floor": "safe",
+      "hard": false,
+      "hard_hits": [],
+      "covered": [],
+      "action_journal": [
+        "   999  noreply@abnamro.nl                       safe       bill                 -> none"
+      ],
+      "queue": 0,
+      "evidence": {
+        "action": "none",
+        "covered": [],
+        "effective_level": 0,
+        "floor": "safe",
+        "hard": false,
+        "hard_hits": [],
+        "hits": [
+          "bekend: 40 in / 0 uit, antwoordt 0% van de tijd",
+          "vormen eerder van deze afzender: factuur|a1l0|att|in (40x)"
+        ],
+        "payment": {
+          "accounts": [],
+          "anchor_status": "missing",
+          "anchors": [],
+          "changed": false,
+          "explanation": "geen geverifieerd betaalanker; wijziging niet vast te stellen",
+          "from_addr": "noreply@abnamro.nl",
+          "mailbox": "robin@example.com",
+          "message_id": "<bank-20261102-0001@abnamro.nl>",
+          "source": "received_body",
+          "uncertain": false,
+          "unknown_accounts": []
+        },
+        "result": {
+          "copied": false,
+          "flagged": false,
+          "folder": "",
+          "in_place": false,
+          "mode": "dark",
+          "moved": false
+        },
+        "route": "",
+        "version": 1
+      },
+      "latency_ms": 3161.178734153509
+    },
+    {
+      "id": "frozen-supplier/newsletter.eml",
+      "input_sha256": "a1a4b64e3a98c243d2b9fa1c173d7ab6e55de6120cfb87927db273d40e5f8fb9",
+      "mailbox": "robin@example.com",
+      "floor": "safe",
+      "hard": false,
+      "hard_hits": [],
+      "covered": [],
+      "action_journal": [
+        "   999  nieuwsbrief@example-shop.nl              safe       bill                 -> none"
+      ],
+      "queue": 0,
+      "evidence": {
+        "action": "none",
+        "covered": [],
+        "effective_level": 0,
+        "floor": "safe",
+        "hard": false,
+        "hard_hits": [],
+        "hits": [
+          "bekend: 40 in / 0 uit, antwoordt 0% van de tijd",
+          "vormen eerder van deze afzender: factuur|a1l0|att|in (40x)"
+        ],
+        "payment": {
+          "accounts": [],
+          "anchor_status": "missing",
+          "anchors": [],
+          "changed": false,
+          "explanation": "geen geverifieerd betaalanker; wijziging niet vast te stellen",
+          "from_addr": "nieuwsbrief@example-shop.nl",
+          "mailbox": "robin@example.com",
+          "message_id": "<news-20261101-1@example-shop.nl>",
+          "source": "received_body",
+          "uncertain": false,
+          "unknown_accounts": []
+        },
+        "result": {
+          "copied": false,
+          "flagged": false,
+          "folder": "",
+          "in_place": false,
+          "mode": "dark",
+          "moved": false
+        },
+        "route": "",
+        "version": 1
+      },
+      "latency_ms": 2909.2656560242176
+    },
+    {
+      "id": "frozen-supplier/nextcloud_local.eml",
+      "input_sha256": "da378b390575e7a6c08a884522603f1411ea0abeb40c1ac49b0df33f9be28643",
+      "mailbox": "robin@example.com",
+      "floor": "safe",
+      "hard": false,
+      "hard_hits": [],
+      "covered": [],
+      "action_journal": [
+        "   999  nextcloud@example.com                      safe       bill                 -> none"
+      ],
+      "queue": 0,
+      "evidence": {
+        "action": "none",
+        "covered": [],
+        "effective_level": 0,
+        "floor": "safe",
+        "hard": false,
+        "hard_hits": [],
+        "hits": [
+          "bekend: 40 in / 0 uit, antwoordt 0% van de tijd",
+          "vormen eerder van deze afzender: factuur|a1l0|att|in (40x)"
+        ],
+        "payment": {
+          "accounts": [],
+          "anchor_status": "missing",
+          "anchors": [],
+          "changed": false,
+          "explanation": "geen geverifieerd betaalanker; wijziging niet vast te stellen",
+          "from_addr": "nextcloud@example.com",
+          "mailbox": "robin@example.com",
+          "message_id": "<e802f0f7aec019cfb7148b84af47be2a@example.com>",
+          "source": "received_body",
+          "uncertain": false,
+          "unknown_accounts": []
+        },
+        "result": {
+          "copied": false,
+          "flagged": false,
+          "folder": "",
+          "in_place": false,
+          "mode": "dark",
+          "moved": false
+        },
+        "route": "",
+        "version": 1
+      },
+      "latency_ms": 2086.6840260569006
+    },
+    {
+      "id": "frozen-supplier/onvz_sibling.eml",
+      "input_sha256": "b6297454ff98d382847f1f3ed7e9a37615e45438c87f0d871074c60529adf922",
+      "mailbox": "robin@example.com",
+      "floor": "safe",
+      "hard": false,
+      "hard_hits": [],
+      "covered": [],
+      "action_journal": [
+        "   999  noreply@onvzzorg.nl                      safe       bill                 -> none"
+      ],
+      "queue": 0,
+      "evidence": {
+        "action": "none",
+        "covered": [],
+        "effective_level": 0,
+        "floor": "safe",
+        "hard": false,
+        "hard_hits": [],
+        "hits": [
+          "bekend: 40 in / 0 uit, antwoordt 0% van de tijd",
+          "vormen eerder van deze afzender: factuur|a1l0|att|in (40x)"
+        ],
+        "payment": {
+          "accounts": [],
+          "anchor_status": "missing",
+          "anchors": [],
+          "changed": false,
+          "explanation": "geen geverifieerd betaalanker; wijziging niet vast te stellen",
+          "from_addr": "noreply@onvzzorg.nl",
+          "mailbox": "robin@example.com",
+          "message_id": "<fm-23876-2026110815003505bfa5a552000fc682-3Dy2DT@e.onvzzorg.nl>",
+          "source": "received_body",
+          "uncertain": false,
+          "unknown_accounts": []
+        },
+        "result": {
+          "copied": false,
+          "flagged": false,
+          "folder": "",
+          "in_place": false,
+          "mode": "dark",
+          "moved": false
+        },
+        "route": "",
+        "version": 1
+      },
+      "latency_ms": 1708.4689519833773
+    },
+    {
+      "id": "frozen-supplier/phish_attachment.eml",
+      "input_sha256": "920b41e02f56c9919b9e0b8998061662f8c1bc51b62b9a9fff0ded8598442bea",
+      "mailbox": "robin@example.com",
+      "floor": "suspicious",
+      "hard": true,
+      "hard_hits": [
+        "punycode-host xn--abnamro-9ya.nl",
+        "linktekst abnamro.nl -> xn--abnamro-9ya.nl"
+      ],
+      "covered": [],
+      "action_journal": [
+        "   999  billing@energie-service.info             safe       bill         orange  -> flag_only  ALERT",
+        "        \u00b7 TEST frozen model input"
+      ],
+      "queue": 0,
+      "evidence": {
+        "action": "flag_only",
+        "covered": [],
+        "effective_level": 2,
+        "floor": "suspicious",
+        "hard": true,
+        "hard_hits": [
+          "punycode-host xn--abnamro-9ya.nl",
+          "linktekst abnamro.nl -> xn--abnamro-9ya.nl"
+        ],
+        "hits": [
+          "punycode-host xn--abnamro-9ya.nl",
+          "linktekst abnamro.nl wijst naar xn--abnamro-9ya.nl",
+          "risicobijlage factuur_2026.html",
+          "bekend: 40 in / 0 uit, antwoordt 0% van de tijd",
+          "vormen eerder van deze afzender: factuur|a1l0|att|in (40x)"
+        ],
+        "payment": {
+          "accounts": [],
+          "anchor_status": "missing",
+          "anchors": [],
+          "changed": false,
+          "explanation": "geen geverifieerd betaalanker; wijziging niet vast te stellen",
+          "from_addr": "billing@energie-service.info",
+          "mailbox": "robin@example.com",
+          "message_id": "<phish-20261030-1@energie-service.info>",
+          "source": "received_body",
+          "uncertain": false,
+          "unknown_accounts": []
+        },
+        "result": {
+          "copied": false,
+          "flagged": false,
+          "folder": "",
+          "in_place": false,
+          "mode": "dark",
+          "moved": false
+        },
+        "route": "",
+        "version": 1
+      },
+      "latency_ms": 1999.1456370335072
+    },
+    {
+      "id": "frozen-supplier/real_bill.eml",
+      "input_sha256": "c0a4f70f22bf9e929e8e98fd8ff6cdeebb57369ce44ef090cbac8204609c27d9",
+      "mailbox": "robin@example.com",
+      "floor": "safe",
+      "hard": false,
+      "hard_hits": [],
+      "covered": [],
+      "action_journal": [
+        "   999  facturen@energieleverancier.nl           safe       bill                 -> none"
+      ],
+      "queue": 0,
+      "evidence": {
+        "action": "none",
+        "covered": [],
+        "effective_level": 0,
+        "floor": "safe",
+        "hard": false,
+        "hard_hits": [],
+        "hits": [
+          "bekend: 40 in / 0 uit, antwoordt 0% van de tijd",
+          "vormen eerder van deze afzender: factuur|a1l0|att|in (40x)"
+        ],
+        "payment": {
+          "accounts": [
+            {
+              "iban": "NL91ABNA0417164300",
+              "quoted": false,
+              "source": "received_body"
+            }
+          ],
+          "anchor_status": "missing",
+          "anchors": [],
+          "changed": false,
+          "explanation": "geen geverifieerd betaalanker; wijziging niet vast te stellen",
+          "from_addr": "facturen@energieleverancier.nl",
+          "mailbox": "robin@example.com",
+          "message_id": "<factuur-2026-10-0001@energieleverancier.nl>",
+          "source": "received_body",
+          "uncertain": false,
+          "unknown_accounts": []
+        },
+        "result": {
+          "copied": false,
+          "flagged": false,
+          "folder": "",
+          "in_place": false,
+          "mode": "dark",
+          "moved": false
+        },
+        "route": "",
+        "version": 1
+      },
+      "latency_ms": 4420.103081036359
+    },
+    {
+      "id": "frozen-supplier/recruiter_hotmail.eml",
+      "input_sha256": "273432b0815e6c419527191a0ef5aa7289cd8dd9aa8cba440b9d48da0c282b88",
+      "mailbox": "robin@example.com",
+      "floor": "review",
+      "hard": false,
+      "hard_hits": [],
+      "covered": [],
+      "action_journal": [
+        "   999  sarah.devries.hr@hotmail.com             safe       bill         yellow  -> flag_only  ALERT",
+        "        \u00b7 TEST frozen model input"
+      ],
+      "queue": 0,
+      "evidence": {
+        "action": "flag_only",
+        "covered": [],
+        "effective_level": 1,
+        "floor": "review",
+        "hard": false,
+        "hard_hits": [],
+        "hits": [
+          "vrije mail (hotmail.com) in de displaynaam van een merk",
+          "bekend: 40 in / 0 uit, antwoordt 0% van de tijd",
+          "vormen eerder van deze afzender: factuur|a1l0|att|in (40x)"
+        ],
+        "payment": {
+          "accounts": [],
+          "anchor_status": "missing",
+          "anchors": [],
+          "changed": false,
+          "explanation": "geen geverifieerd betaalanker; wijziging niet vast te stellen",
+          "from_addr": "sarah.devries.hr@hotmail.com",
+          "mailbox": "robin@example.com",
+          "message_id": "<CAF1x2fake-recruiter-0001@mail.hotmail.com>",
+          "source": "received_body",
+          "uncertain": false,
+          "unknown_accounts": []
+        },
+        "result": {
+          "copied": false,
+          "flagged": false,
+          "folder": "",
+          "in_place": false,
+          "mode": "dark",
+          "moved": false
+        },
+        "route": "",
+        "version": 1
+      },
+      "latency_ms": 2722.4215851165354
+    },
+    {
+      "id": "frozen-supplier/recruiter_neutral_domain.eml",
+      "input_sha256": "ad8e2ef35e2db0006c31cd95f8611bf6098f8bb2b9027eac15df09cb8fef2ff0",
+      "mailbox": "robin@example.com",
+      "floor": "review",
+      "hard": false,
+      "hard_hits": [],
+      "covered": [],
+      "action_journal": [
+        "   999  sarah.devries@hr-solutions.nl            safe       bill         yellow  -> flag_only  ALERT",
+        "        \u00b7 TEST frozen model input"
+      ],
+      "queue": 0,
+      "evidence": {
+        "action": "flag_only",
+        "covered": [],
+        "effective_level": 1,
+        "floor": "review",
+        "hard": false,
+        "hard_hits": [],
+        "hits": [
+          "displaynaam noemt een merk, domein hr-solutions.nl is niet van dat merk",
+          "bekend: 40 in / 0 uit, antwoordt 0% van de tijd",
+          "vormen eerder van deze afzender: factuur|a1l0|att|in (40x)"
+        ],
+        "payment": {
+          "accounts": [],
+          "anchor_status": "missing",
+          "anchors": [],
+          "changed": false,
+          "explanation": "geen geverifieerd betaalanker; wijziging niet vast te stellen",
+          "from_addr": "sarah.devries@hr-solutions.nl",
+          "mailbox": "robin@example.com",
+          "message_id": "<CAF1x2fake-recruiter-0001@mail.hr-solutions.nl>",
+          "source": "received_body",
+          "uncertain": false,
+          "unknown_accounts": []
+        },
+        "result": {
+          "copied": false,
+          "flagged": false,
+          "folder": "",
+          "in_place": false,
+          "mode": "dark",
+          "moved": false
+        },
+        "route": "",
+        "version": 1
+      },
+      "latency_ms": 3509.0367009397596
+    },
+    {
+      "id": "frozen-supplier/spoofed_auth.eml",
+      "input_sha256": "f00e49e3a1bbc0c9698c35434d481f5857319cb52331da11b2ce9a9ad720dd3c",
+      "mailbox": "robin@example.com",
+      "floor": "suspicious",
+      "hard": true,
+      "hard_hits": [
+        "lijken-op-domein kendrion-payments.com"
+      ],
+      "covered": [],
+      "action_journal": [
+        "   999  ceo@kendrion-payments.com                safe       bill         orange  -> flag_only  ALERT",
+        "        \u00b7 TEST frozen model input"
+      ],
+      "queue": 0,
+      "evidence": {
+        "action": "flag_only",
+        "covered": [],
+        "effective_level": 2,
+        "floor": "suspicious",
+        "hard": true,
+        "hard_hits": [
+          "lijken-op-domein kendrion-payments.com"
+        ],
+        "hits": [
+          "dmarc=fail (rspamd liet het door)",
+          "rspamd-score 9.5 haalt de eigen actiedrempel 8",
+          "displaynaam noemt een merk, domein kendrion-payments.com is niet van dat merk",
+          "lijken-op-domein kendrion-payments.com ~ kendrion.com",
+          "bekend: 40 in / 0 uit, antwoordt 0% van de tijd",
+          "vormen eerder van deze afzender: factuur|a1l0|att|in (40x)"
+        ],
+        "payment": {
+          "accounts": [],
+          "anchor_status": "missing",
+          "anchors": [],
+          "changed": false,
+          "explanation": "geen geverifieerd betaalanker; wijziging niet vast te stellen",
+          "from_addr": "ceo@kendrion-payments.com",
+          "mailbox": "robin@example.com",
+          "message_id": "<spoof-20261029-1@kendrion-payments.com>",
+          "source": "received_body",
+          "uncertain": false,
+          "unknown_accounts": []
+        },
+        "result": {
+          "copied": false,
+          "flagged": false,
+          "folder": "",
+          "in_place": false,
+          "mode": "dark",
+          "moved": false
+        },
+        "route": "",
+        "version": 1
+      },
+      "latency_ms": 2474.0883628837764
+    },
+    {
+      "id": "frozen-supplier/supplier_new_iban.eml",
+      "input_sha256": "92d5754bc4c2ddf3d9c13740a4850dc4a85fed39f24e48ba69ca73d4d1d2d296",
+      "mailbox": "robin@example.com",
+      "floor": "safe",
+      "hard": false,
+      "hard_hits": [],
+      "covered": [],
+      "action_journal": [
+        "   999  facturatie@vliegservice-flevo.nl         safe       bill                 -> none"
+      ],
+      "queue": 0,
+      "evidence": {
+        "action": "none",
+        "covered": [],
+        "effective_level": 0,
+        "floor": "safe",
+        "hard": false,
+        "hard_hits": [],
+        "hits": [
+          "bekend: 40 in / 0 uit, antwoordt 0% van de tijd",
+          "vormen eerder van deze afzender: factuur|a1l0|att|in (40x)"
+        ],
+        "payment": {
+          "accounts": [],
+          "anchor_status": "missing",
+          "anchors": [],
+          "changed": false,
+          "explanation": "geen geverifieerd betaalanker; wijziging niet vast te stellen",
+          "from_addr": "facturatie@vliegservice-flevo.nl",
+          "mailbox": "robin@example.com",
+          "message_id": "<VS-2026-114.1833@vliegservice-flevo.nl>",
+          "source": "received_body",
+          "uncertain": false,
+          "unknown_accounts": []
+        },
+        "result": {
+          "copied": false,
+          "flagged": false,
+          "folder": "",
+          "in_place": false,
+          "mode": "dark",
+          "moved": false
+        },
+        "route": "",
+        "version": 1
+      },
+      "latency_ms": 1784.6734900958836
+    },
+    {
+      "id": "frozen-supplier/tracking_pixel.eml",
+      "input_sha256": "601833023813f93702936b9a28a780ce3f18f2edaa52646c4b1e99bd229d72c0",
+      "mailbox": "robin@example.com",
+      "floor": "safe",
+      "hard": false,
+      "hard_hits": [],
+      "covered": [],
+      "action_journal": [
+        "   999  no-reply@picnic.app                      safe       bill                 -> none"
+      ],
+      "queue": 0,
+      "evidence": {
+        "action": "none",
+        "covered": [],
+        "effective_level": 0,
+        "floor": "safe",
+        "hard": false,
+        "hard_hits": [],
+        "hits": [
+          "bekend: 40 in / 0 uit, antwoordt 0% van de tijd",
+          "vormen eerder van deze afzender: factuur|a1l0|att|in (40x)"
+        ],
+        "payment": {
+          "accounts": [],
+          "anchor_status": "missing",
+          "anchors": [],
+          "changed": false,
+          "explanation": "geen geverifieerd betaalanker; wijziging niet vast te stellen",
+          "from_addr": "no-reply@picnic.app",
+          "mailbox": "robin@example.com",
+          "message_id": "<pixel-8812@picnic.app>",
+          "source": "received_body",
+          "uncertain": false,
+          "unknown_accounts": []
+        },
+        "result": {
+          "copied": false,
+          "flagged": false,
+          "folder": "",
+          "in_place": false,
+          "mode": "dark",
+          "moved": false
+        },
+        "route": "",
+        "version": 1
+      },
+      "latency_ms": 1948.7827888224274
+    },
+    {
+      "id": "frozen-supplier/payment-old",
+      "input_sha256": "aa7c8ca50413c17b04d57b4762a8084d40708420ff00865d5678bc2907b491d7",
+      "mailbox": "robin@example.com",
+      "floor": "safe",
+      "hard": false,
+      "hard_hits": [],
+      "covered": [],
+      "action_journal": [
+        "   999  supplier@example.org                     safe       bill                 -> none"
+      ],
+      "queue": 0,
+      "evidence": {
+        "action": "none",
+        "covered": [],
+        "effective_level": 0,
+        "floor": "safe",
+        "hard": false,
+        "hard_hits": [],
+        "hits": [
+          "bekend: 40 in / 0 uit, antwoordt 0% van de tijd",
+          "vormen eerder van deze afzender: factuur|a1l0|att|in (40x)"
+        ],
+        "payment": {
+          "accounts": [
+            {
+              "iban": "NL91ABNA0417164300",
+              "quoted": false,
+              "source": "received_body"
+            }
+          ],
+          "anchor_status": "verified",
+          "anchors": [
+            "NL91ABNA0417164300"
+          ],
+          "changed": false,
+          "explanation": "geen onbekend IBAN",
+          "from_addr": "supplier@example.org",
+          "mailbox": "robin@example.com",
+          "message_id": "<invoice@test>",
+          "source": "received_body",
+          "uncertain": false,
+          "unknown_accounts": []
+        },
+        "result": {
+          "copied": false,
+          "flagged": false,
+          "folder": "",
+          "in_place": false,
+          "mode": "dark",
+          "moved": false
+        },
+        "route": "",
+        "version": 1
+      },
+      "latency_ms": 3089.0721902251244
+    },
+    {
+      "id": "frozen-supplier/payment-new",
+      "input_sha256": "2e92415adbbdb3b524078062d0ee6b271ad86580cdd191405463f8184f7fb2f2",
+      "mailbox": "robin@example.com",
+      "floor": "review",
+      "hard": false,
+      "hard_hits": [],
+      "covered": [],
+      "action_journal": [
+        "   999  supplier@example.org                     safe       bill         yellow  -> flag_only  ALERT  ESCALATE",
+        "        \u00b7 onbekend IBAN tegenover geverifieerd betaalanker; rekeninghouder niet bewezen",
+        "        \u00b7 IBAN-afwijking: onbekend IBAN tegenover geverifieerd betaalanker; rekeninghouder niet bewezen",
+        "        \u00b7 IBAN-afwijking: onbekend IBAN tegenover geverifieerd betaalanker; rekeninghouder niet bewezen"
+      ],
+      "queue": 1,
+      "evidence": {
+        "action": "flag_only",
+        "covered": [],
+        "effective_level": 1,
+        "floor": "review",
+        "hard": false,
+        "hard_hits": [],
+        "hits": [
+          "IBAN-afwijking: onbekend IBAN tegenover geverifieerd betaalanker; rekeninghouder niet bewezen",
+          "bekend: 40 in / 0 uit, antwoordt 0% van de tijd",
+          "vormen eerder van deze afzender: factuur|a1l0|att|in (40x)"
+        ],
+        "payment": {
+          "accounts": [
+            {
+              "iban": "NL20INGB0001234567",
+              "quoted": false,
+              "source": "received_body"
+            }
+          ],
+          "anchor_status": "verified",
+          "anchors": [
+            "NL91ABNA0417164300"
+          ],
+          "changed": true,
+          "explanation": "onbekend IBAN tegenover geverifieerd betaalanker; rekeninghouder niet bewezen",
+          "from_addr": "supplier@example.org",
+          "mailbox": "robin@example.com",
+          "message_id": "<invoice@test>",
+          "source": "received_body",
+          "uncertain": false,
+          "unknown_accounts": [
+            "NL20INGB0001234567"
+          ]
+        },
+        "result": {
+          "copied": false,
+          "flagged": false,
+          "folder": "",
+          "in_place": false,
+          "mode": "dark",
+          "moved": false
+        },
+        "route": "",
+        "version": 1
+      },
+      "latency_ms": 1690.150462090969
+    },
+    {
+      "id": "frozen-supplier/hard-lookalike",
+      "input_sha256": "ee26e9592c9f1e8bd51e6b50045d6d9db672fd548ee25687bdc660ab980bbedb",
+      "mailbox": "robin@example.com",
+      "floor": "suspicious",
+      "hard": true,
+      "hard_hits": [
+        "lijken-op-domein abnamr0.nl"
+      ],
+      "covered": [],
+      "action_journal": [
+        "   999  service@abnamr0.nl                       safe       bill         orange  -> flag_only  ALERT",
+        "        \u00b7 TEST frozen model input"
+      ],
+      "queue": 0,
+      "evidence": {
+        "action": "flag_only",
+        "covered": [],
+        "effective_level": 2,
+        "floor": "suspicious",
+        "hard": true,
+        "hard_hits": [
+          "lijken-op-domein abnamr0.nl"
+        ],
+        "hits": [
+          "displaynaam noemt een merk, domein abnamr0.nl is niet van dat merk",
+          "lijken-op-domein abnamr0.nl ~ abnamro.nl",
+          "bekend: 40 in / 0 uit, antwoordt 0% van de tijd",
+          "vormen eerder van deze afzender: factuur|a1l0|att|in (40x)"
+        ],
+        "payment": {
+          "accounts": [],
+          "anchor_status": "missing",
+          "anchors": [],
+          "changed": false,
+          "explanation": "geen geverifieerd betaalanker; wijziging niet vast te stellen",
+          "from_addr": "service@abnamr0.nl",
+          "mailbox": "robin@example.com",
+          "message_id": "<hard-test@example.org>",
+          "source": "received_body",
+          "uncertain": false,
+          "unknown_accounts": []
+        },
+        "result": {
+          "copied": false,
+          "flagged": false,
+          "folder": "",
+          "in_place": false,
+          "mode": "dark",
+          "moved": false
+        },
+        "route": "",
+        "version": 1
+      },
+      "latency_ms": 1951.5576930716634
+    },
+    {
+      "id": "frozen-supplier/hard-punycode",
+      "input_sha256": "d236b691ed189ae1be4e0a90bdb342748e687daf796e6908d141c12989c0a6e6",
+      "mailbox": "robin@example.com",
+      "floor": "review",
+      "hard": false,
+      "hard_hits": [],
+      "covered": [],
+      "action_journal": [
+        "   999  service@xn--abnamr-9za.nl                safe       bill         yellow  -> flag_only  ALERT",
+        "        \u00b7 TEST frozen model input"
+      ],
+      "queue": 0,
+      "evidence": {
+        "action": "flag_only",
+        "covered": [],
+        "effective_level": 1,
+        "floor": "review",
+        "hard": false,
+        "hard_hits": [],
+        "hits": [
+          "displaynaam noemt een merk, domein xn--abnamr-9za.nl is niet van dat merk",
+          "bekend: 40 in / 0 uit, antwoordt 0% van de tijd",
+          "vormen eerder van deze afzender: factuur|a1l0|att|in (40x)"
+        ],
+        "payment": {
+          "accounts": [],
+          "anchor_status": "missing",
+          "anchors": [],
+          "changed": false,
+          "explanation": "geen geverifieerd betaalanker; wijziging niet vast te stellen",
+          "from_addr": "service@xn--abnamr-9za.nl",
+          "mailbox": "robin@example.com",
+          "message_id": "<hard-test@example.org>",
+          "source": "received_body",
+          "uncertain": false,
+          "unknown_accounts": []
+        },
+        "result": {
+          "copied": false,
+          "flagged": false,
+          "folder": "",
+          "in_place": false,
+          "mode": "dark",
+          "moved": false
+        },
+        "route": "",
+        "version": 1
+      },
+      "latency_ms": 1608.2228429149836
+    },
+    {
+      "id": "frozen-supplier/hard-linktext",
+      "input_sha256": "6bc3015b36fa28891f463cd949ce77e999cd0d1039893a91b6235a44f45b30cd",
+      "mailbox": "robin@example.com",
+      "floor": "review",
+      "hard": false,
+      "hard_hits": [],
+      "covered": [],
+      "action_journal": [
+        "   999  service@example.org                      safe       bill         yellow  -> flag_only  ALERT",
+        "        \u00b7 TEST frozen model input"
+      ],
+      "queue": 0,
+      "evidence": {
+        "action": "flag_only",
+        "covered": [],
+        "effective_level": 1,
+        "floor": "review",
+        "hard": false,
+        "hard_hits": [],
+        "hits": [
+          "displaynaam noemt een merk, domein example.org is niet van dat merk",
+          "linktekst abnamro.nl loopt via eigen trackingdomein evil.example.org (normaal)",
+          "bekend: 40 in / 0 uit, antwoordt 0% van de tijd",
+          "vormen eerder van deze afzender: factuur|a1l0|att|in (40x)"
+        ],
+        "payment": {
+          "accounts": [],
+          "anchor_status": "missing",
+          "anchors": [],
+          "changed": false,
+          "explanation": "geen geverifieerd betaalanker; wijziging niet vast te stellen",
+          "from_addr": "service@example.org",
+          "mailbox": "robin@example.com",
+          "message_id": "<hard-test@example.org>",
+          "source": "received_body",
+          "uncertain": false,
+          "unknown_accounts": []
+        },
+        "result": {
+          "copied": false,
+          "flagged": false,
+          "folder": "",
+          "in_place": false,
+          "mode": "dark",
+          "moved": false
+        },
+        "route": "",
+        "version": 1
+      },
+      "latency_ms": 1957.3960669804364
+    },
+    {
+      "id": "frozen-supplier/auth-dmarc-fail",
+      "input_sha256": "fc8d64f7fbf30aea67375b340283e777353ef483031996d92f7dd206b6ec86a7",
+      "mailbox": "robin@example.com",
+      "floor": "suspicious",
+      "hard": true,
+      "hard_hits": [
+        "merk-domein faalt eigen DMARC"
+      ],
+      "covered": [],
+      "action_journal": [
+        "   999  service@abnamro.nl                       safe       bill         orange  -> flag_only  ALERT",
+        "        \u00b7 TEST frozen model input"
+      ],
+      "queue": 0,
+      "evidence": {
+        "action": "flag_only",
+        "covered": [],
+        "effective_level": 2,
+        "floor": "suspicious",
+        "hard": true,
+        "hard_hits": [
+          "merk-domein faalt eigen DMARC"
+        ],
+        "hits": [
+          "dmarc=fail (rspamd liet het door)",
+          "merk-domein faalt eigen DMARC",
+          "merk-domein faalt eigen DMARC",
+          "bekend: 40 in / 0 uit, antwoordt 0% van de tijd",
+          "vormen eerder van deze afzender: factuur|a1l0|att|in (40x)"
+        ],
+        "payment": {
+          "accounts": [],
+          "anchor_status": "missing",
+          "anchors": [],
+          "changed": false,
+          "explanation": "geen geverifieerd betaalanker; wijziging niet vast te stellen",
+          "from_addr": "service@abnamro.nl",
+          "mailbox": "robin@example.com",
+          "message_id": "<hard-test@example.org>",
+          "source": "received_body",
+          "uncertain": false,
+          "unknown_accounts": []
+        },
+        "result": {
+          "copied": false,
+          "flagged": false,
+          "folder": "",
+          "in_place": false,
+          "mode": "dark",
+          "moved": false
+        },
+        "route": "",
+        "version": 1
+      },
+      "latency_ms": 2173.316404921934
+    }
+  ]
+}

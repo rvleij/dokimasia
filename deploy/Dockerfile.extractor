@@ -1,0 +1,45 @@
+# Offline attachment extractor (pymupdf-lite AGPL-3.0 + pyzbar + bubblewrap).
+#   --target runtime  (default): plain `docker build -f deploy/Dockerfile.extractor .`
+#   --target attested          : enforces EXTRACTOR_SOURCE_SHA attestation label
+FROM python:3.14.10-slim-trixie@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604 AS base
+
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+# Keep OS security packages current and install minimal sandbox/QR runtime libraries.
+# hadolint ignore=DL3008
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends bubblewrap libzbar0 && \
+    rm -rf /var/lib/apt/lists/*
+
+COPY requirements/extractor.txt /tmp/extractor.txt
+RUN python -m pip install --no-cache-dir --no-deps --require-hashes --only-binary :all: -r /tmp/extractor.txt && \
+    python -m pip uninstall -y pip && \
+    rm -rf /tmp/extractor.txt /usr/local/lib/python3.14/ensurepip /root/.cache && \
+    groupadd -g 10001 dokimasia && useradd -u 10001 -g dokimasia dokimasia && \
+    mkdir /run/dokimasia-extractor && chown 10001:10001 /run/dokimasia-extractor
+
+WORKDIR /app
+COPY dokimasia/__init__.py dokimasia/bills.py dokimasia/attachment_*.py /app/dokimasia/
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1
+
+LABEL org.opencontainers.image.title="Dokimasia Attachment Extractor" \
+      org.opencontainers.image.description="Offline sandboxed PDF/QR/Office attachment extractor for Dokimasia" \
+      org.opencontainers.image.url="https://dokimasia.dev" \
+      org.opencontainers.image.source="https://github.com/rvleij/dokimasia" \
+      org.opencontainers.image.licenses="AGPL-3.0-or-later"
+
+FROM base AS attested
+ARG EXTRACTOR_SOURCE_SHA
+RUN python -c "import hashlib,json,pathlib,os;files=['dokimasia/'+n+'.py' for n in '__init__ bills attachment_text attachment_channel attachment_server attachment_worker'.split()];d={f:hashlib.sha256(pathlib.Path(f).read_bytes()).hexdigest() for f in files};actual=hashlib.sha256(json.dumps(d,sort_keys=True,separators=(',',':')).encode()).hexdigest();assert actual==os.environ['EXTRACTOR_SOURCE_SHA'], 'extractor source manifest mismatch'"
+LABEL org.dokimasia.extractor.source_sha=$EXTRACTOR_SOURCE_SHA
+USER 10001:10001
+HEALTHCHECK NONE
+ENTRYPOINT ["python", "-m", "dokimasia.attachment_server"]
+
+FROM base AS runtime
+USER 10001:10001
+HEALTHCHECK NONE
+ENTRYPOINT ["python", "-m", "dokimasia.attachment_server"]
+

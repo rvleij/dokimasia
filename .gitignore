@@ -1,0 +1,60 @@
+# Python bytecode & local virtualenvs
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+dist/
+build/
+
+# Local databases & runtime scratch state
+*.db
+*.db-wal
+*.db-shm
+state/
+dossiers/
+backups/
+.p0-runtime/
+.last-known-good-sha
+
+# Isolated feature worktrees & local task/deploy evidence
+/.worktrees/
+/.*-t_*/
+/.*-setup-t_*.py
+/.*-t_*-setup.py
+/docs/cleanup-*/private-backup/
+/docs/cleanup-*/isolated/
+/docs/cleanup-*/tmp/
+*-evidence.tar.gz
+deploy/*.bak-*
+deploy/*-image.tar
+deploy/*-image.json
+
+# Local runtime secrets, user configs, and personal overrides (never commit)
+.env
+.env.*
+!.env.example
+*.env
+!.env.example
+compose.override.yaml
+compose.override.yml
+compose.local.yaml
+compose.local.yml
+deploy/compose.override*.yaml
+deploy/compose.prod*.yaml
+config/*.toml
+!config/*.example.toml
+config/mailboxes/
+config/brands/
+config/custom-*.json
+*.pem
+*.key
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo

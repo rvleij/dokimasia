@@ -1,0 +1,10 @@
+[Unit]
+Description=dokimasia nightly backup at 03:10 (before the 05:30 PBS run)
+
+[Timer]
+OnCalendar=*-*-* 03:10:00
+Persistent=true
+RandomizedDelaySec=0
+
+[Install]
+WantedBy=timers.target

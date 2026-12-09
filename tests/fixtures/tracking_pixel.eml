@@ -1,0 +1,17 @@
+Return-Path: <no-reply@picnic.app>
+From: "Picnic" <no-reply@picnic.app>
+To: robin@example.com
+Subject: Jouw week bij Picnic
+Date: Mon, 2 Nov 2026 21:50:00 +0100
+Message-ID: <pixel-8812@picnic.app>
+MIME-Version: 1.0
+Content-Type: text/html; charset="utf-8"
+Authentication-Results: mail.example.com; spf=pass; dkim=pass; dmarc=pass
+
+<html><body>
+<img src="https://track.picnic-ads.example/pixel?id=8f3a9c2e1b" width="1" height="1">
+<h1>Jouw week bij Picnic</h1>
+<p>De aanbiedingen van deze week staan klaar.</p>
+<p><a href="https://picnic.app/acties">Bekijk de acties</a></p>
+<img src="https://track.picnic-ads.example/open?u=robin%40example.com">
+</body></html>

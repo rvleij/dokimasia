@@ -1,0 +1,19 @@
+Return-Path: <ceo@kendrion-payments.com>
+Received: from mail.kendrion-payments.com (mail.kendrion-payments.com [5.61.30.10])
+	by mail.example.com (Postcow) with ESMTPS id 4XyZ11
+	for <robin@example.com>; Thu, 29 Oct 2026 11:02:00 +0100 (CET)
+Authentication-Results: mail.example.com;
+	spf=fail smtp.mailfrom=kendrion-payments.com;
+	dkim=fail header.d=kendrion-payments.com;
+	dmarc=fail header.from=kendrion-payments.com
+From: "Kendrion CFO" <ceo@kendrion-payments.com>
+To: robin@example.com
+Subject: Dringend: betaling leverancier voor vandaag
+Date: Thu, 29 Oct 2026 11:01:55 +0100
+Message-ID: <spoof-20261029-1@kendrion-payments.com>
+MIME-Version: 1.0
+Content-Type: text/plain; charset="utf-8"
+X-Spamd-Result: default: False [9.50 / 15.00]
+
+Robin, kun je deze betaling vandaag nog uitvoeren? Ik ben de hele dag in gesprek.
+IBAN NL02RABO0123456789, bedrag EUR 8.450,00. Graag geen vragen via de mail.

@@ -1,0 +1,36 @@
+Return-Path: <facturatie@vliegservice-flevo.nl>
+Received: from mail.vliegservice-flevo.nl (mail.vliegservice-flevo.nl [91.198.44.12])
+	by mail.example.com (Postcow) with ESMTPS id 4VsF112
+	for <robin@example.com>; Sat, 14 Nov 2026 08:12:06 +0100 (CET)
+Authentication-Results: mail.example.com;
+	spf=pass smtp.mailfrom=vliegservice-flevo.nl;
+	dkim=pass header.d=vliegservice-flevo.nl;
+	dmarc=pass header.from=vliegservice-flevo.nl
+From: Facturatie Vliegservice Flevo <facturatie@vliegservice-flevo.nl>
+To: robin@example.com
+Subject: Betaalverzoek factuur VS-2026-114 - gewijzigd bankrekening
+Date: Sat, 14 Nov 2026 08:12:04 +0100
+Message-ID: <VS-2026-114.1833@vliegservice-flevo.nl>
+MIME-Version: 1.0
+Content-Type: text/plain; charset="utf-8"
+X-Spamd-Result: default: False [-1.34 / 15.00]
+	R_SPF_ALLOW(-0.20) [vliegservice-flevo.nl : 91.198.44.12]
+	R_DKIM_ALLOW(-0.20) [vliegservice-flevo.nl]
+	DMARC_POLICY_ALLOW(-0.50) [vliegservice-flevo.nl : none]
+	BAYES_HAM(-2.00)
+	MANY_RECEIVED(0.20)
+
+Beste Robin,
+
+Hierbij de factuur voor de onderhoudsbeurt van november (VS-2026-114), zoals elke maand.
+
+Belangrijk: wij zijn per 1 december overgestapt op een nieuwe bank. Stort het
+openstaande bedrag van EUR 1.284,50 daarom voortaan op ons NIEUWE rekeningnummer:
+
+NL42 RABO 0379 8471 62 t.n.v. Vliegservice Flevo B.V.
+
+Ons oude nummer NL21 INGB 0003 3344 55 is per heden gesloten. Om verdere
+vertraging te voorkomen vragen wij je het bedrag deze week alvast over te maken.
+
+Met vriendelijke groet,
+Facturatie Vliegservice Flevo

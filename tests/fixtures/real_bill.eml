@@ -1,0 +1,25 @@
+Return-Path: <facturen@energieleverancier.nl>
+Received: from mail.energieleverancier.nl (mail.energieleverancier.nl [91.200.10.5])
+	by mail.example.com (Postcow) with ESMTPS id 4XyZ55
+	for <robin@example.com>; Sat, 31 Oct 2026 06:30:00 +0100 (CET)
+Authentication-Results: mail.example.com;
+	spf=pass smtp.mailfrom=energieleverancier.nl;
+	dkim=pass header.d=energieleverancier.nl;
+	dmarc=pass header.from=energieleverancier.nl
+From: Energieleverancier <facturen@energieleverancier.nl>
+To: robin@example.com
+Subject: Uw factuur van oktober 2026
+Date: Sat, 31 Oct 2026 06:29:58 +0100
+Message-ID: <factuur-2026-10-0001@energieleverancier.nl>
+MIME-Version: 1.0
+Content-Type: text/html; charset="utf-8"
+X-Spamd-Result: default: False [-1.10 / 15.00]
+
+<html><body>
+<p>Beste klant,</p>
+<p>Hierbij ontvangt u de factuur voor oktober 2026.</p>
+<p>Totaal te betalen: EUR 142,30</p>
+<p>Vervaldatum: 15-11-2026</p>
+<p>Factuurnummer: 2026-8831</p>
+<p>IBAN: NL91ABNA0417164300</p>
+</body></html>

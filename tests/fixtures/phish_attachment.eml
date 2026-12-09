@@ -1,0 +1,31 @@
+Return-Path: <billing@energie-service.info>
+Received: from unknown (unknown [45.13.20.9])
+	by mail.example.com (Postcow) with ESMTPS id 4XyZ33
+	for <robin@example.com>; Fri, 30 Oct 2026 22:11:00 +0100 (CET)
+Authentication-Results: mail.example.com;
+	spf=pass smtp.mailfrom=energie-service.info;
+	dkim=none;
+	dmarc=pass header.from=energie-service.info
+From: "Energieleverancier Service" <billing@energie-service.info>
+To: robin@example.com
+Subject: Openstaande factuur - direct betalen vereist
+Date: Fri, 30 Oct 2026 22:10:55 +0100
+Message-ID: <phish-20261030-1@energie-service.info>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="BOUND1"
+X-Spamd-Result: default: False [7.90 / 15.00]
+
+--BOUND1
+Content-Type: text/html; charset="utf-8"
+
+<html><body>
+<p>Uw betaling is mislukt. Open de bijlage en betaal binnen 24 uur.</p>
+<p><a href="http://xn--abnamro-9ya.nl/login">https://abnamro.nl/login</a></p>
+</body></html>
+--BOUND1
+Content-Type: text/html; name="factuur_2026.html"
+Content-Disposition: attachment; filename="factuur_2026.html"
+Content-Transfer-Encoding: base64
+
+PGh0bWw+PGJvZHk+QmV0YWFsIG51PC9ib2R5PjwvaHRtbD4=
+--BOUND1--

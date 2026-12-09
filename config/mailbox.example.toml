@@ -1,0 +1,63 @@
+# Per-mailbox Dokimasia configuration example.
+# Copy to config/mailboxes/primary.toml (one file per [mailboxes.<label>] entry in instance.toml).
+# Never put passwords or API keys in this file — use password_env / key_env referencing .env.
+# See docs/imap-providers.md for Mailcow, Fastmail, Gmail, and generic IMAP settings.
+
+[imap]
+host = "imap.example.com"
+port = 993
+mailbox = "you@example.com"
+password_env = "DOKIMASIA_IMAP_PW_PRIMARY"
+# Exact first host token before ';' in your provider's topmost Authentication-Results header.
+authserv_id = "imap.example.com"
+idle = true
+idle_seconds = 1500
+poll_seconds = 10
+
+[folders]
+# Quarantine folder for high-risk phishing / confirmed threats (alias: `quarantine`).
+# Existing deployments using "AI Reviewed" continue to work when explicitly configured.
+review = "AI Quarantine"
+# Never used automatically; only an explicit human click in the portal moves mail to Junk.
+# Use "[Gmail]/Spam" for Gmail or "Spam" for Fastmail.
+spam = "Junk"
+
+[llm]
+# Any OpenAI-compatible Chat Completions endpoint (OpenAI, Ollama Cloud, DeepInfra, OpenRouter, local Ollama).
+base_url = "https://api.openai.com/v1"
+model = "gpt-4o-mini"
+key_env = "OPENAI_API_KEY"
+timeout = 45
+max_body_chars = 6000
+max_tokens = 2000
+
+[actions]
+# Safe rollout ramp: start in "dark" (observe-only), then "flag_only", then "move".
+mode = "dark"
+flag_review = true
+# Opt-in: also write Thunderbird $label1/$label2/$label4 tags alongside Apple Mail colors and $Dokimasia* keywords.
+thunderbird_labels = false
+
+[limits]
+backfill_hours = 24
+max_mails_per_cycle = 10
+max_links = 25
+
+[db]
+# DOKIMASIA_DSN is assembled automatically by dokimasia.runner from PG* env vars in Docker Compose.
+# Setting dsn_env enables per-correspondent behavioral baselines out of the box.
+dsn_env = "DOKIMASIA_DSN"
+health_path = "/state/primary.health"
+
+[bills]
+iban_history_strict = true
+# trusted_senders = []
+
+[rspamd]
+# Only used when [features].rspamd_headers is enabled (e.g. Mailcow/Rspamd).
+review_score = 8.0
+
+# Optional: trusted internal addresses that bypass LLM review ONLY when authenticated
+# via smtp.auth= by your own edge (never From: alone).
+# [skip_review]
+# addresses = []

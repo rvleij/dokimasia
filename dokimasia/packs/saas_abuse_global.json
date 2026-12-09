@@ -1,0 +1,243 @@
+{
+  "pack_version": 1,
+  "pack_type": "saas_abuse",
+  "name": "saas_abuse_global",
+  "description": "Public cloud document, form builder, e-signature, file-share, static-hosting, and link-hub domains frequently abused in credential and BEC phishing.",
+  "entries": [
+    {
+      "domain": "sharepoint.com",
+      "category": "cloud_doc",
+      "risk_note": "Hosted SharePoint document or shared portal credential lure"
+    },
+    {
+      "domain": "docs.google.com",
+      "category": "cloud_doc",
+      "risk_note": "Hosted Google Docs/Sheets/Slides document or embedded link lure"
+    },
+    {
+      "domain": "sites.google.com",
+      "category": "cloud_doc",
+      "risk_note": "Hosted Google Sites landing page used for credential phishing"
+    },
+    {
+      "domain": "canva.com",
+      "category": "cloud_doc",
+      "risk_note": "Hosted Canva design page used as redirector or credential lure"
+    },
+    {
+      "domain": "notion.site",
+      "category": "cloud_doc",
+      "risk_note": "Public Notion page abused as credential or invoice lure"
+    },
+    {
+      "domain": "airtable.com",
+      "category": "cloud_doc",
+      "risk_note": "Shared Airtable base or hosted form abused in phishing"
+    },
+    {
+      "domain": "sway.cloud.microsoft",
+      "category": "cloud_doc",
+      "risk_note": "Microsoft Sway hosted presentation abused as credential landing page"
+    },
+    {
+      "domain": "sway.office.com",
+      "category": "cloud_doc",
+      "risk_note": "Legacy Microsoft Sway hosted presentation abused as phishing lure"
+    },
+    {
+      "domain": "forms.gle",
+      "category": "form_builder",
+      "risk_note": "Google Forms short-link credential harvesting lure"
+    },
+    {
+      "domain": "forms.office.com",
+      "category": "form_builder",
+      "risk_note": "Microsoft Forms credential or sensitive-data harvesting lure"
+    },
+    {
+      "domain": "forms.cloud.microsoft",
+      "category": "form_builder",
+      "risk_note": "Microsoft 365 Forms credential harvesting lure"
+    },
+    {
+      "domain": "typeform.com",
+      "category": "form_builder",
+      "risk_note": "Typeform hosted interactive form abused for credential theft"
+    },
+    {
+      "domain": "jotform.com",
+      "category": "form_builder",
+      "risk_note": "Jotform hosted form abused for credential or payment harvesting"
+    },
+    {
+      "domain": "tally.so",
+      "category": "form_builder",
+      "risk_note": "Tally hosted form abused in credential phishing"
+    },
+    {
+      "domain": "surveymonkey.com",
+      "category": "form_builder",
+      "risk_note": "SurveyMonkey hosted form abused for credential or data harvesting"
+    },
+    {
+      "domain": "docusign.net",
+      "category": "esignature",
+      "risk_note": "DocuSign envelope signing lure used in credential or BEC phishing"
+    },
+    {
+      "domain": "docusign.com",
+      "category": "esignature",
+      "risk_note": "DocuSign hosted document or signing lure"
+    },
+    {
+      "domain": "acrobat.adobe.com",
+      "category": "esignature",
+      "risk_note": "Adobe Acrobat online shared PDF or signing lure"
+    },
+    {
+      "domain": "adobesign.com",
+      "category": "esignature",
+      "risk_note": "Adobe Sign hosted e-signature lure"
+    },
+    {
+      "domain": "echosign.com",
+      "category": "esignature",
+      "risk_note": "Legacy Adobe EchoSign hosted e-signature lure"
+    },
+    {
+      "domain": "hellosign.com",
+      "category": "esignature",
+      "risk_note": "Dropbox Sign / HelloSign hosted e-signature lure"
+    },
+    {
+      "domain": "pandadoc.com",
+      "category": "esignature",
+      "risk_note": "PandaDoc hosted proposal or contract signing lure"
+    },
+    {
+      "domain": "1drv.ms",
+      "category": "file_share",
+      "risk_note": "OneDrive short-link file share lure"
+    },
+    {
+      "domain": "onedrive.live.com",
+      "category": "file_share",
+      "risk_note": "OneDrive shared document or folder credential lure"
+    },
+    {
+      "domain": "drive.google.com",
+      "category": "file_share",
+      "risk_note": "Google Drive shared PDF or HTML phishing lure"
+    },
+    {
+      "domain": "dropbox.com",
+      "category": "file_share",
+      "risk_note": "Dropbox shared file or link lure"
+    },
+    {
+      "domain": "box.com",
+      "category": "file_share",
+      "risk_note": "Box shared document or portal lure"
+    },
+    {
+      "domain": "we.tl",
+      "category": "file_share",
+      "risk_note": "WeTransfer short-link file download lure"
+    },
+    {
+      "domain": "wetransfer.com",
+      "category": "file_share",
+      "risk_note": "WeTransfer hosted file download lure"
+    },
+    {
+      "domain": "firebasestorage.googleapis.com",
+      "category": "file_share",
+      "risk_note": "Firebase Storage hosted HTML or PDF phishing payload"
+    },
+    {
+      "domain": "storage.googleapis.com",
+      "category": "file_share",
+      "risk_note": "Google Cloud Storage public object abused for phishing landing pages"
+    },
+    {
+      "domain": "r2.dev",
+      "category": "file_share",
+      "risk_note": "Cloudflare R2 public bucket abused for phishing pages and payloads"
+    },
+    {
+      "domain": "s3.amazonaws.com",
+      "category": "file_share",
+      "risk_note": "AWS S3 public bucket abused to host phishing pages or payloads"
+    },
+    {
+      "domain": "pages.dev",
+      "category": "pages_hosting",
+      "risk_note": "Cloudflare Pages static site abused for credential phishing"
+    },
+    {
+      "domain": "workers.dev",
+      "category": "pages_hosting",
+      "risk_note": "Cloudflare Workers endpoint abused for phishing or redirectors"
+    },
+    {
+      "domain": "firebaseapp.com",
+      "category": "pages_hosting",
+      "risk_note": "Firebase Hosting static site abused for credential phishing"
+    },
+    {
+      "domain": "web.app",
+      "category": "pages_hosting",
+      "risk_note": "Firebase Hosting static site abused for credential phishing"
+    },
+    {
+      "domain": "vercel.app",
+      "category": "pages_hosting",
+      "risk_note": "Vercel hosted web app abused for credential phishing"
+    },
+    {
+      "domain": "netlify.app",
+      "category": "pages_hosting",
+      "risk_note": "Netlify static site abused for credential phishing"
+    },
+    {
+      "domain": "github.io",
+      "category": "pages_hosting",
+      "risk_note": "GitHub Pages static hosting abused for credential phishing"
+    },
+    {
+      "domain": "glitch.me",
+      "category": "pages_hosting",
+      "risk_note": "Glitch hosted landing page abused for phishing"
+    },
+    {
+      "domain": "weebly.com",
+      "category": "pages_hosting",
+      "risk_note": "Weebly free site builder abused for webmail credential lures"
+    },
+    {
+      "domain": "wixsite.com",
+      "category": "pages_hosting",
+      "risk_note": "Wix free site builder abused for credential phishing pages"
+    },
+    {
+      "domain": "linktr.ee",
+      "category": "link_hub",
+      "risk_note": "Linktree multi-link hub abused as phishing redirector"
+    },
+    {
+      "domain": "beacons.ai",
+      "category": "link_hub",
+      "risk_note": "Beacons link hub abused as phishing redirector"
+    },
+    {
+      "domain": "carrd.co",
+      "category": "link_hub",
+      "risk_note": "Carrd single-page site abused as phishing redirector or lure"
+    },
+    {
+      "domain": "bio.link",
+      "category": "link_hub",
+      "risk_note": "Bio.link redirector hub abused in phishing campaigns"
+    }
+  ]
+}

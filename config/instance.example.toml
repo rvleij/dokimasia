@@ -1,0 +1,84 @@
+# Dokimasia instance configuration example.
+# Copy to config/instance.toml (never commit secrets — only *_env / *_file references are allowed).
+# See docs/getting-started.md for full setup instructions.
+
+[instance]
+name = "My Dokimasia"
+timezone = "UTC"              # Any valid IANA timezone, e.g. "Europe/Amsterdam", "America/New_York"
+language = "en"               # "en" (default), "nl", or "de"
+# public_url = "https://dokimasia.example.ts.net"  # Set when exposed via Tailscale Serve or reverse proxy
+
+# ---------------------------------------------------------------------------
+# Mailboxes (1 isolated IMAP writer subprocess per entry)
+# ---------------------------------------------------------------------------
+[mailboxes.primary]
+address = "you@example.com"
+config = "/config/mailboxes/primary.toml"
+role = "operator"
+
+# Optional second mailbox (family member / secondary account):
+# [mailboxes.member]
+# address = "member@example.com"
+# config = "/config/mailboxes/member.toml"
+# alert_recipient = "primary"   # Route alerts to primary if desired, or omit for own alerts
+# role = "member"
+
+# ---------------------------------------------------------------------------
+# Web Portal & Authentication
+# Modes: "basic_session" | "tailscale" | "forward_auth" | "local_single_user" | "disabled"
+# ---------------------------------------------------------------------------
+[portal]
+enabled = true
+auth_mode = "basic_session"
+
+[portal.principals.admin]
+login = "admin"
+# Generate hash with: python3 -m dokimasia.decision_access --hash-password
+password_hash_env = "DOKIMASIA_PORTAL_PW_ADMIN"
+mailboxes = ["primary"]
+
+# ---------------------------------------------------------------------------
+# Notifications
+# Backends: "none" | "ntfy" | "webhook" | "telegram" | "matrix"
+# push_min_severity: "review" | "suspicious" (default) | "urgent" | "none"
+# ---------------------------------------------------------------------------
+[notifications]
+backend = "none"
+push_min_severity = "suspicious"
+
+# Optional per-recipient channel & severity overrides (privacy-isolated per recipient):
+# [notifications.recipients.primary]
+# backends = ["ntfy", "matrix"]
+# push_min_severity = "suspicious"
+
+# Example ntfy configuration (change backend = "ntfy" above):
+# [notifications.ntfy]
+# server = "https://ntfy.sh"
+# token_env = "DOKIMASIA_NTFY_TOKEN"
+#
+# [notifications.ntfy.recipients.primary]
+# topic = "my-private-dokimasia-topic"   # or topic_env = "DOKIMASIA_NTFY_TOPIC_PRIMARY"
+
+# ---------------------------------------------------------------------------
+# Feature Toggles
+# ---------------------------------------------------------------------------
+[features]
+# Set to false for providers without Rspamd (Gmail, Fastmail, generic IMAP).
+# Use "auto" or true for Mailcow / self-hosted Rspamd.
+rspamd_headers = "auto"
+attachment_extractor = false
+tactic_memory = true
+public_intel_feeds = true
+rdap_domain_age = true
+virustotal = false
+second_opinion_ai = true
+tier3_external_hook = false
+weekly_calibration = true
+operator_integrity = false
+
+# ---------------------------------------------------------------------------
+# Brand Domain Packs
+# ---------------------------------------------------------------------------
+[brands]
+packs = ["global"]            # Add "nl" for Dutch banks/government/telecom: ["global", "nl"]
+# custom_file = "/config/brands-custom.toml"

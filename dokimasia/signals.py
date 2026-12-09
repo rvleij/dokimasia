@@ -1,0 +1,1125 @@
+"""Deterministic rules. Each hit can only RAISE the verdict floor, never lower it.
+
+The model sees `hits` as context; policy.decide() takes max(model, floor), so a prompt-injected
+model cannot argue its way down from a hard signal.
+"""
+from __future__ import annotations
+
+import re
+import unicodedata
+from collections.abc import Mapping
+from urllib.parse import unquote, urlparse
+
+from .features import (SHORTENERS, abused_saas_hosts, auth_summary, body_analysis, bulk_reason,
+                       extract_links, registrable_domain, reply_line, risky_attachments,
+                       rspamd_evidence, sender_facts, verified_apple_private_relay)
+
+from .baseline import (RAISING_DEVS, blocked_notice, human_blocked,
+                       own_domain_status, raising_devs, human_trusted, live_shape)
+from .decision_explanation import add_raise, deviation_delta, link_hosts
+from .brand_domains import VERIFIED, domain_sets, flatten, claimed
+from .public_suffix import ascii_host, registrable_domain as tenant_domain
+
+ORDER = {"safe": 0, "review": 1, "suspicious": 2, "phishing": 3}
+VT_MIN_MALICIOUS = 5
+VT_MIN_PERCENT = 10
+
+
+def credible_vt_count(malicious, total):
+    return (type(malicious) is int and type(total) is int
+            and VT_MIN_MALICIOUS <= malicious <= total
+            and 100 * malicious >= VT_MIN_PERCENT * total)
+
+
+def brand_owners(host, sets):
+    """Match ownership by DNS boundary, not by name or lookalike.
+
+    Only the verified registry can assert an entire TLD. The full PSL rejects
+    entries collapsed to a shared suffix by the legacy loader.
+    """
+    host = ascii_host(host)
+    if host is None:
+        return set()
+    tenant = tenant_domain(host)
+    return {brand.casefold()
+            for source in (VERIFIED, sets)
+            for brand, domains in source.items()
+            if any((source is VERIFIED and d.startswith('.') and host.endswith(d)) or
+                   (tenant is not None and not d.startswith('.') and tenant_domain(d) == tenant)
+                   for d in domains)}
+
+
+def same_vt_brand(sender, host, sets):
+    sender_owners = brand_owners(sender, sets)
+    return len(sender_owners) == 1 and sender_owners == brand_owners(host, sets)
+
+# The deviation texts (Fase D1): each names the observable it rests on, so a dossier or
+# a card can be checked. None of these is a rule over the mail itself — the deviation was
+# measured in the baseline; the mail only carries it.
+DEV_TEXTS = {
+    "nieuwe_vorm": "eerste keer deze vorm bij deze afzender",
+    "intentie_verschuiving": "intentie nieuw voor deze afzender",
+    "antwoordpatroon_gebroken": "antwoordpatroon gebroken",
+    "slapend": "relatie was slapend geworden",
+    "eerste_contact": "eerste contact van deze afzender",
+}
+
+# The compact forms for the ≤90-token relation block in the prompt (classify.relation_block).
+# The full texts above are the checkable observations — they ride along in the rule-hits
+# line and in escalation reasons, so the prompt block names each deviation once, shortly.
+DEV_SHORT = {
+    "nieuwe_vorm": "nieuwe vorm",
+    "intentie_verschuiving": "nieuwe intentie",
+    "antwoordpatroon_gebroken": "antwoordpatroon gebroken",
+    "eerste_contact": "eerste contact",
+    "slapend": "slapend geweest",
+}
+
+# Click-tracker hosts that hide the real destination behind an opaque token. This list decides how
+# a linktekst/href MISMATCH is worded; it never lowers anything on its own. An opaque link on one of
+# these domains is not evidence of deception, but only when the anchor sits on the sender's OWN
+# registrable domain: a phisher rents an ESP account under its own domain, so facts["registrable
+# _domain"] is then the attacker's host and the mismatch stays hard. Without that anchor test this
+# would be a hole big enough to drive ESP abuse through.
+TRACKER_DOMAINS = {
+    "exct.net", "exacttarget.com",           # Salesforce Marketing Cloud (PlayStation, …)
+    "awstrack.me",                            # Amazon SES click tracking
+    "sendgrid.net", "mandrillapp.com",        # Twilio SendGrid / Mandrill
+    "mailchimpapp.net", "list-manage.com",    # Mailchimp
+    "rs6.net",                                # Oracle Responsys
+    "spgo.io", "sparkpostmail.com",           # SparkPost
+    "cmail19.com", "createsend.com",          # Campaign Monitor
+    "klclick.com", "klclick1.com",            # Klaviyo
+    "icptrack.com",                           # iContact
+}
+
+
+def _fold(s: str) -> str:
+    s = unicodedata.normalize("NFKD", s.lower())
+    return "".join(c for c in s if c.isalnum())
+
+
+def levenshtein(a: str, b: str) -> int:
+    if a == b:
+        return 0
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
+        prev = cur
+    return prev[-1]
+
+
+def _label_tokens(label: str) -> set[str]:
+    """Whole words in a domain label: 'dhl-pakket-track2' -> {dhl, pakket, track, 2}."""
+    return {t for t in re.findall(r"[a-z]+|[0-9]+", label.lower()) if t}
+
+
+def lookalike(domain: str, brand_domains: tuple[str, ...]) -> str | None:
+    """A domain that is not the brand's own but is confusable with it.
+
+    Containment is whole-word only. A plain substring test made 'mailinglist.com' a lookalike of
+    ing.nl, and since a lookalike hit can now send mail to Junk (where rspamd learns it), a false
+    positive here would train the server-wide filter on innocent mail.
+    """
+    host = registrable_domain(domain)
+    if not host or host in brand_domains:
+        return None
+    label = host.split(".")[0]
+    tokens = {_fold(t) for t in _label_tokens(label)}
+    for brand in brand_domains:
+        blabel = brand.split(".")[0]
+        if _fold(label) == _fold(blabel):
+            return brand
+        if len(blabel) >= 4 and 1 <= levenshtein(label, blabel) <= 2:
+            return brand
+        if _fold(blabel) in tokens:
+            return brand
+    return None
+
+
+def unwrapped_destinations(href: str, limit: int | None = 4) -> list[str]:
+    """Hosts embedded in a click URL, e.g. `awstrack.me/L0/https:%2F%2Faws.amazon.com%2Fsupport/…`.
+
+    Comparing the anchor with the wrapper's REAL target is what the mismatch rule was always trying
+    to compare; the tracker host was only ever the postman. Trackers commonly double-encode, hence
+    the second unquote. The href's own host is dropped: it is the postman, not the destination.
+    """
+    decoded = href
+    for _ in range(2):
+        step = unquote(decoded)
+        if step == decoded:
+            break
+        decoded = step
+    own = (urlparse(href).hostname or "").lower()
+    hosts: list[str] = []
+    for m in re.finditer(r"https?://([^/\s?#'\"<>]+)", decoded):
+        host = m.group(1).split("@")[-1].split(":")[0].strip(".").lower()
+        if host and host != own and host not in hosts:
+            hosts.append(host)
+    return hosts[:limit]
+
+
+SHAPE_REQUESTS = ('payment', 'credentials', 'personal_data', 'attachment_open')
+SHAPE_LINK_LIMIT = 256
+
+
+def shape_link_evidence(msg, vt, *, include_destinations=False) -> dict:
+    """Bounded, host-only evidence; never follow a link or perform another VT lookup."""
+    from html.parser import HTMLParser
+
+    hrefs = dict.fromkeys(link['href'] for link in
+                         extract_links(msg, SHAPE_LINK_LIMIT + 1, include_plain=True))
+    incomplete = False
+    html_hrefs = []
+
+    class LinkCoverage(HTMLParser):
+        def handle_starttag(self, tag, attrs):
+            if tag in ('a', 'area', 'base'):
+                for key, value in attrs:
+                    if key == 'href' and value and value.strip().lower().startswith(
+                            ('http:', 'https:', '//')):
+                        href = value.strip()
+                        if include_destinations and len(html_hrefs) <= SHAPE_LINK_LIMIT:
+                            html_hrefs.append(href)
+                        if len(hrefs) <= SHAPE_LINK_LIMIT:
+                            hrefs['https:' + href if href.startswith('//') else href] = None
+
+    # The legacy scanner intentionally stays unchanged. Do not treat HTML
+    # links it did not parse (unquoted, entity-encoded, etc.) as absent.
+    for part in msg.walk():
+        if part.get_content_type() == 'text/html' and len(hrefs) <= SHAPE_LINK_LIMIT:
+            try:
+                parser = LinkCoverage()
+                parser.feed(part.get_content())
+                parser.close()
+            except (TypeError, ValueError, AssertionError, LookupError):
+                incomplete = True
+    hosts: set[str] = set()
+    redirects: set[str] = set()
+    incomplete |= len(hrefs) > SHAPE_LINK_LIMIT
+    for href in list(hrefs)[:SHAPE_LINK_LIMIT]:
+        try:
+            host = ascii_host(urlparse(href).hostname)
+            targets = {ascii_host(h) for h in unwrapped_destinations(href, limit=None)}
+        except ValueError:
+            incomplete = True
+            continue
+        if not host or None in targets:
+            incomplete = True
+            continue
+        hosts.add(host)
+        hosts.update(h for h in targets if h is not None)
+        if targets or tenant_domain(host) in TRACKER_DOMAINS:
+            redirects.add(host)
+    clean = {ascii_host(v.get('host')) for v in (vt or ()) if v.get('status') == 'ok'
+             and v.get('malicious') == 0 and v.get('suspicious') == 0
+             and type(v.get('total')) is int and v['total'] > 0}
+    failed = {ascii_host(v.get('host')) for v in (vt or ()) if
+              v.get('status') != 'ok' or v.get('malicious') or v.get('suspicious')}
+    result = dict(hosts=sorted(hosts), checked=sorted((clean - failed) & hosts),
+                  redirects=sorted(redirects), incomplete=incomplete or bool(failed))
+    if include_destinations:
+        result['hrefs'] = list(hrefs)[:SHAPE_LINK_LIMIT]
+        result['html_hrefs'] = html_hrefs
+        for part in msg.walk():
+            if part.get_content_type() in {'text/plain', 'text/html'} and part.get_content_disposition() != 'attachment':
+                try:
+                    part.get_content()
+                except (TypeError, ValueError, AssertionError, LookupError):
+                    result['incomplete'] = True
+    return result
+
+
+def benign_shape_delta(*, links, sender_host, history, has_attachment, asks):
+    """Permission to omit only the existing shape raise, never to lower another floor.
+
+    Historic shape bits do not prove what an attachment contained or what was asked.
+    Where those aspects cannot be compared, retain the raise on attachment/request.
+    """
+    own = tenant_domain(sender_host)
+    if not own or has_attachment or links['incomplete'] or not all(
+            asks.get(key) is False for key in SHAPE_REQUESTS):
+        return False
+    for host in links['hosts']:
+        domain = tenant_domain(host)
+        if not domain or host not in links['checked'] or domain in SHORTENERS:
+            return False
+        if domain != own and (host in links['redirects'] or domain not in history):
+            return False
+    return True
+
+
+def _qr_host_first_party(qh: str, *, sender_domain: str, sender_owners: set[str],
+                         ownership_sets, auth: dict, lk_hit: str | None,
+                         openphish_hosts=(), vt_bad_hosts=()) -> bool:
+    """True only when a QR host provably belongs to the authenticated sender or its brand family.
+
+    Never exempts shorteners, punycode, lookalikes, OpenPhish/VT hits, unauthenticated senders,
+    shared/ESP/freemail domains, or click-tracker domains.
+    """
+    auth = auth or {}
+    auth_proven = bool(
+        auth.get("dmarc") == "pass"
+        or auth.get("local_submission")
+        or auth.get("local_mta_injected")
+    )
+    if not auth_proven:
+        return False
+    host = ascii_host(qh)
+    if not host or "xn--" in host or lk_hit:
+        return False
+    if registrable_domain(host) in SHORTENERS:
+        return False
+    if host in (openphish_hosts or ()) or host in (vt_bad_hosts or ()):
+        return False
+    from .baseline import is_shared_sender_domain
+    qr_tenant = tenant_domain(host)
+    sender_tenant = tenant_domain(sender_domain)
+    if (not qr_tenant or not sender_tenant
+            or is_shared_sender_domain(sender_domain)
+            or is_shared_sender_domain(host)
+            or qr_tenant in TRACKER_DOMAINS
+            or sender_tenant in TRACKER_DOMAINS):
+        return False
+    if qr_tenant == sender_tenant:
+        return True
+    if len(sender_owners) == 1 and brand_owners(host, ownership_sets) == sender_owners:
+        return True
+    return False
+
+
+def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com",
+                 history_hits=0, sent_to=0, trusted=(), max_links=25,
+                 thread_level: int = 0, own_senders=(), own_domain: str = "",
+                 rspamd_threshold: float = 8.0,
+                 personal_contact: bool = True, novelty_ok: bool = False,
+                 relation: dict | None = None, dev=None,
+                 own_domain_floor_recent: bool = False, payment=None, virustotal=None,
+                 benign_shape=False, public_intel=None, infra_drift=None,
+                 qr_hosts=(), use_rspamd: bool | None = None,
+                 identity_ctx=None, thread_pivot=None, style_drift=None,
+                 hidden_content=None, sender_known_link_domains=None,
+                 attachment_findings=None, extra_saas_domains=(),
+                 tactic_rules=None) -> dict:
+
+    sets = domain_sets(brands, brand_domains)
+    ownership_sets = brand_domains if isinstance(brand_domains, Mapping) else sets
+    brand_domains = tuple(sorted(set(flatten(sets)) | set(flatten(brand_domains))))
+    facts = sender_facts(msg, tuple(sets))
+    auth = auth_summary(msg, authserv, own_domain)
+    if use_rspamd is None:
+        from . import instance as _instance
+        use_rspamd = (
+            _instance.current_instance().features.rspamd_headers is not False
+            if _instance.has_explicit_instance()
+            else True
+        )
+    ra = (
+        rspamd_evidence(msg)
+        if use_rspamd
+        else {"present": False, "score": None, "reject": None, "action": "", "symbols": []}
+    )
+    hits: list[str] = []
+    covered: list[str] = []        # checks rspamd already performs, when it already spoke
+    hard_hits: list[str] = []      # provable, campaign-specific: the only hits that may teach rspamd
+    signal_codes: set[str] = set()
+    floor = "safe"
+    display: dict = {"raises": []}
+    credible_link = False
+
+    # The scanner's own verdict. `caught` means rspamd reached the level at which it acts on the
+    # mail itself, so a check it also performs adds no information — ours is then an observation.
+    # Where rspamd is blind (no header, or a score below its threshold) our check is the only one
+    # that exists and keeps its full weight. This is the line between "reviewer" and "second
+    # scanner": we may only speak where the scanner is silent.
+    caught = ((ra["score"] is not None and ra["score"] >= rspamd_threshold)
+              or any(s["name"].startswith(("PHISHING", "PHISH_")) for s in ra["symbols"]))
+
+    def mark_hard(text: str) -> None:
+        hard_hits.append(text)
+
+    def raise_to(level: str, *reasons: str, observed=None) -> None:
+        nonlocal floor
+        if ORDER[level] > ORDER[floor]:
+            add_raise(display, floor, level, reasons, hits=observed)
+            floor = level
+
+    def note_covered(text: str, level: str = "review", hard: bool = False, *, display_text=None,
+                     code: str = "") -> bool:
+        """A check rspamd also performs. Silent when rspamd already acted on this mail."""
+        if caught:
+            covered.append(text)
+            return False
+        hits.append(text)
+        if code:
+            signal_codes.add(code)
+        if hard:
+            mark_hard(text)
+        raise_to(level, display_text or text, observed=[text])
+        return True
+
+    # Mailcow/rspamd already gated on SPF/DKIM/DMARC: anything that reached the INBOX passed that
+    # filter. So auth is *scoring material for the model*, never a floor of its own — one exception,
+    # where the From domain claims a brand and its own signature fails (impersonation, not a
+    # filtering gap).
+    if auth["stamped"] and auth["dmarc"] == "fail":
+        hits.append("dmarc=fail (rspamd liet het door)")
+        signal_codes.add("dmarc_fail")
+        if facts["registrable_domain"] in tuple(brand_domains):
+            hits.append("merk-domein faalt eigen DMARC")
+            signal_codes.add("brand_dmarc_fail")
+            # rspamd's dmarc module scores exactly this; only ours when the scanner stayed silent.
+            note_covered("merk-domein faalt eigen DMARC", level="suspicious", hard=True, code="brand_dmarc_fail")
+    elif auth["stamped"] and auth["spf"] == "fail" and auth["dkim"] != "pass":
+        hits.append("spf=fail, dkim!=pass")
+        signal_codes.add("spf_fail_dkim_not_pass")
+
+    if not auth["stamped"]:
+        hits.append("geen Authentication-Results (lokaal ingediend)" if not auth.get("local_mta_injected")
+                    else "geen Authentication-Results: door onze eigen mailserver zelf ingeleverd")
+        signal_codes.add("missing_auth_results")
+
+    # A mail that claims one of our OWN addresses while the edge did not stamp it as an
+    # authenticated submission of that address is a forgery by construction — the one thing that
+    # makes our own monitoring mail trustworthy ([skip_review]) is exactly what is missing. It may
+    # never be mistaken for ordinary first-contact mail.
+    #
+    # The exception is mail our own MTA injected itself: mailcow's quarantine notifier and local
+    # system mail never pass the milter, so they carry no stamp at all while their Received chain
+    # stays inside our own network. That is our own infrastructure, not a typed From header — three
+    # such mails were floored to `suspicious` in one week (2026-11-07). An external forgery always
+    # arrives through a public hop, and then this stays a hard signal.
+    if facts["from_addr"] in {a.strip().lower() for a in own_senders if a.strip()} \
+            and auth["submitted_as"] != facts["from_addr"]:
+        if auth.get("local_mta_injected"):
+            hits.append("eigen adres, lokaal ingeleverd door onze eigen mailserver "
+                        "(geen inkomende SMTP-sessie om te authenticeren)")
+        else:
+            hits.append("claimt een eigen adres, maar is niet geauthenticeerd ingediend")
+            signal_codes.add("own_address_spoof")
+            mark_hard("claimt een eigen adres")
+            raise_to("suspicious", hits[-1])
+
+    # An authenticated SMTP session outside our own domain is somebody else's infrastructure:
+    # the "geauthenticeerde lokale inzending" line in the prompt is reserved for own domain.
+    # Without this hit the model sees bare none/none/none for a foreign authenticated sender
+    # and has no way to tell it apart from our own mail.
+    if auth["submitted_as"] and not auth["local_submission"]:
+        hits.append(f"geauthenticeerde inzending als {auth['submitted_as']}, "
+                    f"maar From is {facts['from_domain']} — niet ons eigen domein")
+        signal_codes.add("foreign_authenticated_sender")
+
+    score = ra["score"]
+    if score is not None and score >= rspamd_threshold:
+        hits.append(f"rspamd-score {score:g} haalt de eigen actiedrempel {rspamd_threshold:g}")
+        signal_codes.add("rspamd_threshold")
+        raise_to("review", hits[-1])
+
+    # Apple Private Email Relay (`privaterelay.appleid.com`) rewrites third-party senders onto
+    # `appleid.com`, which is within Levenshtein distance 2 of `apple.com`. Only suppress the
+    # lookalike hit when the message has a single unambiguous `privaterelay.appleid.com` From
+    # and our own edge stamped an aligned `dmarc=pass` — and NEVER grant Apple brand ownership:
+    # a relayed mail claiming "Apple" (or any other brand) still hits the display-name mismatch
+    # rule below, and unauthenticated/multi-From/lookalike variants stay hard.
+    verified_apple_relay = verified_apple_private_relay(msg, authserv)
+
+    # Domain-agnostic impersonation: the display name claims a brand, the domain is not that
+    # brand's. Works identically for gmail.com, hotmail.com, hr-solutions.nl or anything else —
+    # the domain only decides how it is worded, never whether it fires.
+    mismatch = [b for b in claimed(facts['display_name'], sets)
+                if facts['registrable_domain'] not in sets[b]
+                and (verified_apple_relay or not lookalike(facts['from_domain'], sets[b]))]
+    if mismatch:
+        if facts["freemail"]:
+            hits.append(f"vrije mail ({facts['registrable_domain']}) in de displaynaam van een merk")
+        else:
+            hits.append(f"displaynaam noemt een merk, domein {facts['registrable_domain']} is niet van dat merk")
+        signal_codes.add("brand_mismatch")
+        raise_to("review", hits[-1])
+
+    lk = None if verified_apple_relay else lookalike(facts["from_domain"], tuple(brand_domains))
+    if lk:
+        hits.append(f"lijken-op-domein {facts['registrable_domain']} ~ {lk}")
+        signal_codes.add("lookalike_domain")
+        mark_hard(f"lijken-op-domein {facts['registrable_domain']}")
+        raise_to("suspicious", hits[-1])
+
+    if facts["reply_to"] and registrable_domain(facts["reply_domain"]) != facts["registrable_domain"]:
+        if facts["reply_domain"] in {"gmail.com", "hotmail.com", "outlook.com", "yahoo.com"}:
+            hits.append("Reply-To op vrije mail, anders dan From")
+            signal_codes.add("freemail_reply_to")
+            raise_to("review", hits[-1])
+
+    sender_owners = None
+    links = extract_links(msg, max_links)
+    for link in links:
+        host = urlparse(link["href"]).hostname or ""
+        if not host:
+            continue
+        if "xn--" in host:
+            # rspamd's IDN/homograph handling covers this; ours is the fallback when it stayed quiet.
+            credible_link |= note_covered(f"punycode-host {host}", level="review", hard=True, code="punycode_link")
+        if registrable_domain(host) in SHORTENERS:
+            credible_link |= note_covered(f"verkorte link {registrable_domain(host)}", level="review", code="shortened_link")
+
+        anchor = link["anchor"]
+        if anchor.lower().startswith(("http://", "https://", "www.")):
+            ahost = urlparse(anchor if "//" in anchor else "http://" + anchor).hostname or ""
+            href_dom = registrable_domain(host)
+            anchor_dom = registrable_domain(ahost) if ahost else ""
+            if not anchor_dom:
+                continue
+            # Compare the exposed target, not the postman, even on a brand's own wrapper.
+            real_hosts = unwrapped_destinations(link["href"], limit=None)
+            if not real_hosts and anchor_dom == href_dom:
+                continue
+            differing = [h for h in real_hosts if registrable_domain(h) != anchor_dom]
+            if real_hosts and not differing:
+                hits.append(f"linktekst {ahost} loopt via clicktracker {host} "
+                            f"naar {anchor_dom} (zelfde domein, normaal)")
+                continue
+            if sender_owners is None:
+                sender_owners = brand_owners(facts['from_domain'], ownership_sets)
+            anchor_owners = brand_owners(ahost, ownership_sets)
+            foreign_brand = bool(anchor_owners - sender_owners)
+            if (not foreign_brand and len(sender_owners) == 1 and auth['dmarc'] == 'pass'
+                    and all(brand_owners(target, ownership_sets) == sender_owners
+                            for target in real_hosts or [host])):
+                dest = ', '.join(real_hosts or [host])
+                hits.append(f"linktekst {ahost} loopt naar eigen merkdomein {dest} (normaal)")
+                continue
+            if differing:
+                dest = registrable_domain(differing[0])
+                hits.append(f"linktekst {ahost} wijst via {host} naar {dest}")
+                signal_codes.add("link_text_mismatch")
+                mark_hard(f"linktekst {ahost} -> {dest}")
+                credible_link = True
+                raise_to("suspicious", hits[-1])
+                continue
+            # Preserve opaque first-party tracking for ordinary non-brand senders.
+            if not foreign_brand and not lk and not verified_apple_relay and href_dom == facts["registrable_domain"]:
+                hits.append(f"linktekst {ahost} loopt via eigen trackingdomein {host} (normaal)")
+                continue
+            # Opaque ESP token (Salesforce `?qs=…`): the target cannot be read without visiting,
+            # which we never do. It is only normal when the ANCHOR is the sender's own site — the
+            # sender linking to itself through its ESP's meter. Any other anchor keeps the hard hit,
+            # so ESP abuse under an attacker's own domain is unaffected.
+            if (not verified_apple_relay and href_dom in TRACKER_DOMAINS
+                    and anchor_dom == facts["registrable_domain"]):
+                hits.append(f"linktekst {ahost} loopt via ESP-clickdomein {host} "
+                            "naar de eigen site (normaal)")
+                continue
+            hits.append(f"linktekst {ahost} wijst naar {host}")
+            signal_codes.add("link_text_mismatch")
+            mark_hard(f"linktekst {ahost} -> {host}")
+            credible_link = True
+            raise_to("suspicious", hits[-1])
+
+    # Host reputation alone only raises on credible, external detections.
+    # Rejected votes stay out of rule hits and the model prompt.
+    vt_context = []
+    for vt in virustotal or ():
+        if vt.get('status') != 'ok':
+            continue
+        malicious = vt.get('malicious', 0)
+        suspicious = vt.get('suspicious', 0)
+        if not (malicious or suspicious):
+            continue
+        total = vt.get('total', 0)
+        text = f"virustotal: {vt['host']} {malicious}/{total} malicious"
+        if suspicious:
+            text += f", {suspicious} suspicious"
+        notes = []
+        if not credible_vt_count(malicious, total):
+            notes.append(f"VT-telling onder drempel ({malicious}/{total}), geen bewijs")
+        if same_vt_brand(facts['from_domain'], vt['host'], ownership_sets):
+            notes.append('eigen merk-/infradomein, geen bewijs')
+        if human_trusted((relation or {}).get('kind'), (relation or {}).get('kind_source')):
+            notes.append('expliciet vertrouwde relatie, alleen context')
+        if notes:
+            vt_context.append(' — '.join((text, *notes)))
+            continue
+        hits.append(text)
+        signal_codes.add("virustotal_malicious")
+        raise_to('suspicious', text)
+        mark_hard(text)
+        credible_link |= any(urlparse(link['href']).hostname == vt['host'] for link in links)
+
+    risky = risky_attachments(msg)
+    if risky:
+        # mime_types scores exactly these extensions (`bad_extensions`); ours only speaks alone.
+        note_covered("risicobijlage " + ", ".join(risky[:3]), level="review",
+                     display_text="Bijlage van een bestandstype dat extra controle vraagt",
+                     code="risky_attachment")
+
+    if body_analysis(msg)["divergent"]:
+        # Observation-only: alert the model to strong multipart/alternative divergence without
+        # raising the deterministic floor on its own.
+        hits.append("MIME-afwijking: text/plain en text/html wijken sterk af (observatie)")
+        signal_codes.add("mime_divergence")
+
+    # A conversation we already questioned may not quietly return to the inbox one reply at a
+    # time (seen live: three mails from one sender, judged review / safe / review within three
+    # minutes, because each mail was judged in isolation). Capped at `suspicious`: inheritance is
+    # never allowed to reach the level that sends mail to Junk and trains rspamd — only the
+    # mail's own evidence may do that.
+    if thread_level >= ORDER["review"]:
+        hits.append("eerdere mail in deze thread was al gemarkeerd")
+        signal_codes.add("thread_previously_flagged")
+        raise_to("suspicious" if thread_level >= ORDER["phishing"] else "review", hits[-1])
+
+    # Novelty is a relationship observation even without a personal greeting.
+    first_contact = (history_hits == 0 and sent_to == 0 and not novelty_ok
+                     and facts["from_addr"] not in tuple(trusted)
+                     and own_domain_status(facts["from_addr"], own_domain, auth) != "authenticated")
+    new_sender = (bool(facts['from_addr']) and first_contact
+                  and not ((relation or {}).get('in_n') or (relation or {}).get('out_n')))
+
+    # --- the relation baseline (Fase D1) -------------------------------------------
+    # THE FLOOR RULE, in force here: the baseline may only raise a floor, never lower
+    # one. Relation facts enter as *observations* — text in `hits` that names the counter
+    # it rests on — and none of them calls raise_to(). The only floor change is the dev
+    # raise below, which only ever goes UP. There is no path from baseline data to
+    # mark_hard(): `hard` and `hard_hits` are already computed above and nothing below
+    # touches them, so no relation fact, however old or well-known the sender, can weaken
+    # a hard signal. `relation is None` (no baseline configured, or it is down) skips
+    # this whole block and the output is byte-identical to the pre-baseline behaviour.
+    if relation is not None and 'counts' not in relation:
+        in_n = int(relation.get("in_n") or 0)
+        out_n = int(relation.get("out_n") or 0)
+        if in_n or out_n:
+            hits.append("bekend: " + reply_line(in_n, out_n, relation))
+            first = relation.get("first_seen")
+            if first is not None:
+                hits.append(f"bekend sinds {first:%Y-%m} "
+                            f"({relation.get('kind') or 'onbekend'})")
+            latency = relation.get("reply_latency_h")
+            if out_n and latency is not None:
+                hits.append(f"antwoordde eerder binnen {float(latency):.1f} uur")
+        if relation.get("dormant"):
+            days = int(float(relation.get("days_since") or 0))
+            hits.append(f"{days} dagen stil (relatie slapend)")
+        shapes = relation.get("shapes_top") or []
+        if shapes:
+            seen = ", ".join(f"{s} ({n}x)" for s, n in shapes[:3])
+            hits.append(f"vormen eerder van deze afzender: {seen}")
+        twin = relation.get("twin")
+        if twin:
+            hits.append(f"lijkt het meest op eerder contact van {twin['addr']} "
+                        f"(cosinus {twin['cosine']:.2f})")
+    rel_kind = (relation or {}).get("kind") if relation is not None else None
+    rel_source = (relation or {}).get("kind_source") if relation is not None else None
+    if relation is not None and human_blocked(rel_kind, rel_source):
+        # A raise, never a lowering, never hard: suspicious + an alert that
+        # names the sender. policy.decide will not route this to Junk on this
+        # fact alone, and nothing here calls rspamd.
+        hits.insert(0, blocked_notice(relation.get("addr") or facts.get("from_addr") or ""))
+        signal_codes.add("human_blocked")
+        raise_to("suspicious", hits[0])
+    if dev and 'counts' not in (relation or {}):
+        # A deviation is ALWAYS visible, and a raising one is a raise — even for
+        # the best-known supplier, and even for our own domain.
+        status = own_domain_status(facts["from_addr"], own_domain, auth)
+        raising = raising_devs(dev, relation, kind=rel_kind, kind_source=rel_source)
+        shape_mark = ('nieuwe_vorm' in raising and benign_shape
+                      and not (status and own_domain_floor_recent))
+        if shape_mark:
+            raising = tuple(kind for kind in raising if kind != 'nieuwe_vorm')
+            display['shape_mark'] = True
+        for kind in [k for k in RAISING_DEVS if k in tuple(dev)]:
+            hits.append(DEV_TEXTS[kind])
+            signal_codes.add(kind)
+        if shape_mark:
+            hits.append('Vormafwijking zonder nieuwe risicosignalen — alleen kleurmarkering')
+        for kind in tuple(dev):
+            if kind not in RAISING_DEVS and kind in DEV_TEXTS:
+                hits.append(DEV_TEXTS[kind])
+                signal_codes.add(kind)
+        unknown = [k for k in tuple(dev) if k not in DEV_TEXTS]
+        if unknown:
+            hits.append("afwijkend gedrag: " + ", ".join(unknown))
+        suppressed = bool(status and raising and own_domain_floor_recent)
+        if status and raising and not suppressed:
+            detail = ", ".join(DEV_TEXTS[k] for k in raising if k in DEV_TEXTS)
+            hits.insert(0, f"eigen domein, wijkt af: {detail}")
+            signal_codes.add("own_domain_deviation")
+        if raising and not suppressed:
+            current_shape, intent = live_shape(msg, facts["from_addr"], facts["registrable_domain"])
+            hosts = link_hosts(urlparse(link["href"]).hostname for link in links)
+            observed = [DEV_TEXTS[k] for k in raising]
+            reasons = []
+            for kind in raising:
+                delta = deviation_delta(kind, current_shape, intent, relation or {}, hosts)
+                reasons.append(DEV_TEXTS[kind] + (f" — {delta}" if delta else ""))
+            raise_to("review", *reasons, observed=[*observed, *([hits[0]] if status else [])])
+
+    # Independent of shape, reputation, human trust and own-domain time windows.
+    if payment and payment.get('changed'):
+        hits.insert(0, 'IBAN-afwijking: ' + payment['explanation'])
+        signal_codes.add("payment_iban_changed")
+        raise_to('review', hits[0])
+
+    # Wave 3A: pull-only local public threat intelligence (disposable sender & exact-host OpenPhish).
+    if public_intel:
+        is_trusted = (facts["from_addr"] in tuple(trusted)
+                      or human_trusted(rel_kind, rel_source))
+        if public_intel.get("disposable_sender") and not is_trusted:
+            d_dom = public_intel.get("disposable_domain") or facts.get("registrable_domain") or "?"
+            hits.append(f"wegwerp-e-maildomein ({d_dom})")
+            signal_codes.add("disposable_email")
+            raise_to("review", hits[-1])
+        for entry in (public_intel.get("openphish_hosts") or ())[:3]:
+            host = entry.get("host") or ""
+            if not host:
+                continue
+            if entry.get("multi_tenant"):
+                signal_codes.add("openphish_multi_tenant_host")
+                hits.append(f"bekend phishing-adres op gedeeld platform (OpenPhish: {host})")
+                raise_to("review", hits[-1])
+            else:
+                signal_codes.add("openphish_host")
+                hits.insert(0, f"bekend phishing-adres (OpenPhish: {host})")
+                raise_to("suspicious", hits[0])
+
+    # Wave 3B Rank 6: infrastructure or language drift on an established contact (soft review only).
+    if infra_drift and infra_drift.get("drifted"):
+        detail = infra_drift.get("summary") or "onbekende verzendinfrastructuur of taalwissel"
+        hits.append(f"infrastructuur-/taalafwijking: {detail}")
+        signal_codes.add("infra_tone_drift")
+        raise_to("review", hits[-1])
+
+    # Wave 3B Rank 9 + First-party QR exception: QR-code link extracted inside offline sandbox.
+    qr_hosts_external: list[str] = []
+    qr_hosts_first_party: list[str] = []
+    if qr_hosts:
+        unique_qr = sorted({str(h).strip().lower() for h in qr_hosts if h and str(h).strip()})
+        if unique_qr:
+            if sender_owners is None:
+                sender_owners = brand_owners(facts['from_domain'], ownership_sets)
+            openphish_set = {
+                str(e.get("host") or "").strip().lower()
+                for e in ((public_intel or {}).get("openphish_hosts") or ())
+                if isinstance(e, dict) and e.get("host")
+            }
+            vt_bad_set = {
+                str(v.get("host") or "").strip().lower()
+                for v in (virustotal or ())
+                if isinstance(v, dict) and v.get("status") == "ok"
+                and (v.get("malicious") or v.get("suspicious")) and v.get("host")
+            }
+            for qh in unique_qr:
+                qh_ascii = ascii_host(qh) or qh
+                lk_hit = lookalike(qh_ascii, brand_domains) or lookalike(qh, brand_domains)
+                if lk_hit:
+                    signal_codes.add("qr_lookalike_domain")
+                    hard_msg = f"QR-code lookalike-domein ({qh_ascii} lijkt op {lk_hit})"
+                    mark_hard(hard_msg)
+                    raise_to("suspicious", hard_msg)
+                if "xn--" in qh_ascii or "xn--" in qh:
+                    signal_codes.add("qr_punycode_domain")
+                    hard_msg = f"QR-code punycode-domein ({qh_ascii})"
+                    mark_hard(hard_msg)
+                    raise_to("suspicious", hard_msg)
+                if _qr_host_first_party(
+                    qh_ascii,
+                    sender_domain=facts["from_domain"],
+                    sender_owners=sender_owners,
+                    ownership_sets=ownership_sets,
+                    auth=auth,
+                    lk_hit=lk_hit,
+                    openphish_hosts=openphish_set,
+                    vt_bad_hosts=vt_bad_set,
+                ):
+                    qr_hosts_first_party.append(qh_ascii)
+                else:
+                    qr_hosts_external.append(qh_ascii)
+            if qr_hosts_external:
+                hits.append("QR-code met externe link in bijlage/afbeelding: " + ", ".join(qr_hosts_external[:3]))
+                signal_codes.add("qr_link")
+                raise_to("review", hits[-1])
+            elif qr_hosts_first_party:
+                hits.append("QR-code naar eigen domein in bijlage/afbeelding: "
+                            + ", ".join(qr_hosts_first_party[:3]) + " (normaal)")
+
+    is_own_auth = own_domain_status(facts["from_addr"], own_domain, auth) == "authenticated"
+    is_human_trusted = human_trusted(rel_kind, rel_source)
+    bulk_val = bulk_reason(msg)
+
+    # Phase 1: Hidden HTML / zero-width / prompt-injection signals (monotonic).
+    if isinstance(hidden_content, Mapping):
+        if hidden_content.get("prompt_injection"):
+            hc_reasons = hidden_content.get("reasons") or ()
+            detail = "; ".join(str(r) for r in hc_reasons[:2]) if hc_reasons else "instructie-override of delimiter-smokkel"
+            hard_msg = f"vermoedelijke prompt-injectie in mailinhoud ({detail})"
+            hits.insert(0, hard_msg)
+            signal_codes.add("prompt_injection_suspected")
+            mark_hard(hard_msg)
+            raise_to("suspicious", hard_msg)
+        elif ((hidden_content.get("hidden_text") or hidden_content.get("zero_width"))
+              and not bulk_val and not is_human_trusted and not is_own_auth):
+            hc_parts: list[str] = []
+            if hidden_content.get("hidden_text"):
+                hc_parts.append("verborgen HTML-tekst")
+            if hidden_content.get("zero_width"):
+                hc_parts.append("onzichtbare/BiDi-tekens")
+            hc_msg = "verborgen inhoud gedetecteerd: " + " en ".join(hc_parts)
+            hits.append(hc_msg)
+            signal_codes.add("hidden_html_text")
+            raise_to("review", hc_msg)
+
+    maturity_tier = (
+        str(identity_ctx["maturity_tier"])
+        if isinstance(identity_ctx, Mapping) and identity_ctx.get("maturity_tier")
+        else None
+    )
+
+    # Phase 1: Personal display-name impersonation & vendor cousin-domain lookalike.
+    if isinstance(identity_ctx, Mapping):
+        collisions = identity_ctx.get("display_name_collisions") or ()
+        if collisions and not is_own_auth and not is_human_trusted:
+            if sender_owners is None:
+                sender_owners = brand_owners(facts["from_domain"], ownership_sets)
+            matched_col_dom = ""
+            for col in collisions:
+                if not isinstance(col, Mapping):
+                    continue
+                col_dom = str(col.get("registrable_domain") or "").strip().lower()
+                if not col_dom and col.get("addr") and "@" in str(col["addr"]):
+                    col_dom = registrable_domain(str(col["addr"]).rsplit("@", 1)[-1])
+                if not col_dom or col_dom == facts["registrable_domain"]:
+                    continue
+                if len(sender_owners) == 1 and brand_owners(col_dom, ownership_sets) == sender_owners:
+                    continue
+                matched_col_dom = col_dom
+                break
+            if matched_col_dom:
+                sender_label = facts["registrable_domain"] or facts["from_domain"] or "?"
+                imp_msg = (
+                    f"displaynaam komt overeen met bekend contact op {matched_col_dom}, "
+                    f"maar mail komt van {sender_label}"
+                )
+                hits.append(imp_msg)
+                signal_codes.add("personal_display_impersonation")
+                if (facts["freemail"]
+                        or auth.get("dmarc") != "pass"
+                        or maturity_tier in ("cold", "inbound_only")):
+                    mark_hard(f"displaynaam-impersonatie van contact op {matched_col_dom}")
+                    raise_to("suspicious", imp_msg)
+                else:
+                    raise_to("review", imp_msg)
+
+        raw_vendor_doms = identity_ctx.get("personal_vendor_domains") or ()
+        vendor_doms = tuple(sorted({
+            registrable_domain(str(d))
+            for d in raw_vendor_doms
+            if d and registrable_domain(str(d))
+        }))
+        if vendor_doms and facts["registrable_domain"] and not verified_apple_relay and not is_human_trusted:
+            vlk = lookalike(facts["from_domain"], vendor_doms)
+            if vlk and not same_vt_brand(facts["from_domain"], vlk, ownership_sets):
+                vlk_msg = f"lookalike van bekend contactdomein ({facts['registrable_domain']} lijkt op {vlk})"
+                hits.append(vlk_msg)
+                signal_codes.add("personal_domain_lookalike")
+                mark_hard(vlk_msg)
+                raise_to("suspicious", vlk_msg)
+
+    # Phase 1: Thread structural pivots (Cc drop / participant shift).
+    if isinstance(thread_pivot, Mapping):
+        if thread_pivot.get("cc_drop"):
+            dropped = [str(c) for c in (thread_pivot.get("dropped_cc") or ()) if c]
+            detail = (
+                thread_pivot.get("cc_drop_summary")
+                or (f"CC-deelnemers weggevallen ({', '.join(dropped[:3])})" if dropped
+                    else "CC-deelnemers weggevallen uit lopende thread")
+            )
+            cc_msg = f"thread-afwijking: {detail}"
+            hits.append(cc_msg)
+            signal_codes.add("thread_cc_drop")
+            raise_to("review", cc_msg)
+        if thread_pivot.get("participant_shift"):
+            detail = (
+                thread_pivot.get("participant_shift_summary")
+                or thread_pivot.get("shift_detail")
+                or "onbekende afzender of domeinwissel in bestaande thread"
+            )
+            ps_msg = f"thread-afwijking: {detail}"
+            hits.append(ps_msg)
+            signal_codes.add("thread_participant_shift")
+            raise_to("review", ps_msg)
+
+    # Phase 1: Per-sender style drift.
+    if isinstance(style_drift, Mapping) and style_drift.get("drifted"):
+        detail = style_drift.get("summary") or "stijl- of opmaakafwijking ten opzichte van eerdere mails van deze afzender"
+        sd_msg = f"stijlafwijking afzender: {detail}"
+        hits.append(sd_msg)
+        signal_codes.add("sender_style_drift")
+        raise_to("review", sd_msg)
+
+    # Phase 4: Deep offline sandbox findings (PDF URI annotations, SVG scripts/links, ICS links, Office remote templates).
+    att_findings = attachment_findings if isinstance(attachment_findings, Mapping) else {}
+    att_active = [
+        item for item in (att_findings.get("active_content") or ())
+        if isinstance(item, Mapping)
+    ]
+    if att_active:
+        kinds_str = ", ".join(
+            f"{str(a.get('kind') or 'file')}({','.join(str(r) for r in (a.get('reasons') or ())[:2])})"
+            for a in att_active[:3]
+        )
+        msg_active = f"actieve of schadelijke inhoud in bijlage: {kinds_str}"
+        hits.append(msg_active)
+        mark_hard(msg_active)
+        signal_codes.add("weaponized_attachment_active_content")
+        raise_to("suspicious", msg_active)
+
+    sender_reg = facts["registrable_domain"]
+    att_link_hosts_ext: list[str] = []
+    att_link_hosts_first_party: list[str] = []
+    att_link_kinds_ext: set[str] = set()
+    _att_kind_keys = (
+        ("pdf_uri_hosts", "pdf_uri_external"),
+        ("svg_link_hosts", "svg_external_link"),
+        ("ics_link_hosts", "ics_external_link"),
+        ("office_link_hosts", "office_external_link"),
+    )
+    for field_key, code_name in _att_kind_keys:
+        for raw_h in (att_findings.get(field_key) or ()):
+            h_clean = str(raw_h or "").strip(".").lower()
+            if not h_clean:
+                continue
+            h_reg = registrable_domain(h_clean)
+            if sender_reg and h_reg == sender_reg:
+                if h_clean not in att_link_hosts_first_party:
+                    att_link_hosts_first_party.append(h_clean)
+            else:
+                if h_clean not in att_link_hosts_ext:
+                    att_link_hosts_ext.append(h_clean)
+                att_link_kinds_ext.add(code_name)
+    for raw_h in (att_findings.get("link_hosts") or ()):
+        h_clean = str(raw_h or "").strip(".").lower()
+        if not h_clean or h_clean in att_link_hosts_ext or h_clean in att_link_hosts_first_party:
+            continue
+        h_reg = registrable_domain(h_clean)
+        if sender_reg and h_reg == sender_reg:
+            att_link_hosts_first_party.append(h_clean)
+        else:
+            att_link_hosts_ext.append(h_clean)
+
+    if att_link_hosts_ext and not bulk_val and not is_human_trusted and not is_own_auth:
+        att_msg = "externe link in bijlage: " + ", ".join(att_link_hosts_ext[:3])
+        hits.append(att_msg)
+        signal_codes.add("attachment_external_link")
+        for ck in sorted(att_link_kinds_ext):
+            signal_codes.add(ck)
+        raise_to("review", att_msg)
+        short_att = [h for h in att_link_hosts_ext if registrable_domain(h) in SHORTENERS or h in SHORTENERS]
+        if short_att:
+            sh_msg = "verkorte link in bijlage: " + ", ".join(short_att[:3])
+            hits.append(sh_msg)
+            raise_to("review", sh_msg)
+
+    # Phase 1 + Phase 4: Abused SaaS hosting novelty (Links + QR hosts + attachment link hosts, excluding first-party & known).
+    all_saas_links = extract_links(msg, max_links, include_plain=True)
+    saas_raw = abused_saas_hosts(
+        all_saas_links,
+        list(qr_hosts or ()) + att_link_hosts_ext,
+        extra_domains=extra_saas_domains or (),
+    )
+    saas_novel: list[str] = []
+    if saas_raw and not bulk_val and not is_human_trusted and not is_own_auth:
+        known_link_doms = {
+            registrable_domain(str(d))
+            for d in (sender_known_link_domains or ())
+            if d and registrable_domain(str(d))
+        }
+        for sh in saas_raw:
+            sh_reg = registrable_domain(sh)
+            if sender_reg and sh_reg == sender_reg:
+                continue
+            if sh_reg in known_link_doms or sh in known_link_doms:
+                continue
+            saas_novel.append(sh)
+        style_sample_n = int((style_drift or {}).get("sample_n") or 0) if isinstance(style_drift, Mapping) else 0
+        if saas_novel and (
+            first_contact
+            or new_sender
+            or maturity_tier in ("cold", "inbound_only", "fresh_two_way", "dormant")
+            or style_sample_n >= 3
+        ):
+            hits.append("nieuw gedeeld SaaS-/bestandsplatform in link: " + ", ".join(saas_novel[:3]))
+            signal_codes.add("abused_saas_novelty")
+            raise_to("review", hits[-1])
+
+    # Phase 4: Declarative community tactic pack evaluation (soft signals only; ReDoS-free).
+    community_tactic_hits: list[dict] = []
+    if tactic_rules and not bulk_val and not is_human_trusted and not is_own_auth:
+        from . import detection_packs as _dp
+        att_exts = sorted({
+            "." + (part.get_filename() or "").rsplit(".", 1)[-1].lower()
+            for part in msg.walk()
+            if not part.is_multipart() and part.get_filename() and "." in str(part.get_filename())
+        })
+        ext_link_present = bool(att_link_hosts_ext or qr_hosts_external or any(
+            (urlparse(str(l.get("href") or "")).hostname or "")
+            and registrable_domain(urlparse(str(l.get("href") or "")).hostname or "") != sender_reg
+            for l in all_saas_links
+            if isinstance(l, Mapping) and l.get("href")
+        ))
+        body_text = body_analysis(msg, 4000).get("text") or ""
+        matched_rules = _dp.evaluate_tactic_rules(
+            tactic_rules,
+            subject=facts.get("subject") or "",
+            body=body_text,
+            has_external_link=ext_link_present,
+            abused_saas=saas_raw,
+            attachment_exts=att_exts,
+        )
+        if matched_rules and (first_contact or new_sender or maturity_tier in ("cold", "inbound_only", "fresh_two_way", "dormant")):
+            for mr in matched_rules[:3]:
+                community_tactic_hits.append(mr)
+                t_msg = f"bekend aanvalspatroon ({mr['id']}): {mr['description']}"
+                hits.append(t_msg)
+                signal_codes.add("community_tactic_match")
+                raise_to("review", t_msg)
+
+    result = {**display, "relation_kind": rel_kind,
+            "facts": facts, "auth": auth, "hits": hits, "hard_hits": hard_hits,
+            "signal_codes": sorted(signal_codes),
+            "hard": bool(hard_hits), "floor": floor, "covered": covered,
+            "bulk": bulk_val, "spam_score": score, "rspamd": ra,
+            "rspamd_caught": caught,
+            "history_hits": history_hits, "sent_to": sent_to,
+            "first_contact": first_contact and personal_contact,
+            "new_sender": new_sender,
+            "credible_link": credible_link}
+    if vt_context: result['vt_context'] = vt_context
+    if payment is not None: result['payment'] = payment
+    if verified_apple_relay: result['verified_apple_relay'] = True
+    if qr_hosts_external: result['qr_hosts_external'] = qr_hosts_external
+    if qr_hosts_first_party: result['qr_hosts_first_party'] = qr_hosts_first_party
+    if saas_novel: result['abused_saas_hosts'] = saas_novel
+    if maturity_tier is not None: result['maturity_tier'] = maturity_tier
+    if att_link_hosts_ext: result['attachment_link_hosts_external'] = att_link_hosts_ext
+    if att_link_hosts_first_party: result['attachment_link_hosts_first_party'] = att_link_hosts_first_party
+    if att_active: result['attachment_active_content'] = att_active
+    if community_tactic_hits: result['community_tactic_hits'] = community_tactic_hits
+    return result
+
+
+# Canonical calibration signal families tracked by portal_read & weekly_calibration_report.
+CALIBRATION_SIGNAL_CODES = frozenset({
+    "nieuwe_vorm",
+    "brand_mismatch",
+    "disposable_email",
+    "openphish_host",
+    "rdap_young",
+    "tactic_memory",
+    "public_tactic_memory",
+    "infra_tone_drift",
+    "qr_link",
+    "off_channel",
+    "personal_display_impersonation",
+    "personal_domain_lookalike",
+    "prompt_injection_suspected",
+    "hidden_html_text",
+    "thread_cc_drop",
+    "thread_participant_shift",
+    "sender_style_drift",
+    "abused_saas_novelty",
+    "weaponized_attachment_active_content",
+    "attachment_external_link",
+    "community_tactic_match",
+})
+
+
+def extract_signal_tags(evidence) -> set[str]:
+    """Identify which canonical signal families fired on a stored decision_evidence dict.
+
+    Primary path: language-independent `signal_codes` + structured evidence keys.
+    Fallback path: legacy Dutch substring matching ONLY for historical rows written
+    before `signal_codes` existed.
+    """
+    import json as _json
+
+    if isinstance(evidence, str):
+        try:
+            evidence = _json.loads(evidence)
+        except ValueError:
+            return set()
+    if not isinstance(evidence, dict):
+        return set()
+
+    tags: set[str] = set()
+    raw_codes = evidence.get("signal_codes")
+    has_structured_codes = isinstance(raw_codes, list)
+    if has_structured_codes:
+        for code in raw_codes:
+            if not isinstance(code, str):
+                continue
+            if code in CALIBRATION_SIGNAL_CODES:
+                tags.add(code)
+            elif code == "openphish_multi_tenant_host":
+                tags.add("openphish_host")
+
+    # Language-independent structured evidence keys (work in both new and legacy rows).
+    if evidence.get("qr_hosts"):
+        tags.add("qr_link")
+    if evidence.get("attachment_active_content"):
+        tags.add("weaponized_attachment_active_content")
+    if evidence.get("attachment_link_hosts"):
+        tags.add("attachment_external_link")
+    if evidence.get("community_tactic_hits"):
+        tags.add("community_tactic_match")
+    if evidence.get("infra_drift"):
+        tags.add("infra_tone_drift")
+    rdap = evidence.get("rdap")
+    if isinstance(rdap, dict) and rdap.get("age_days") is not None:
+        if int(rdap["age_days"]) < 90:
+            tags.add("rdap_young")
+    elif rdap:
+        tags.add("rdap_young")
+    pi = evidence.get("public_intel") or {}
+    if isinstance(pi, dict):
+        if pi.get("disposable_domain") or pi.get("disposable_sender"):
+            tags.add("disposable_email")
+        if pi.get("openphish_hosts"):
+            tags.add("openphish_host")
+    tm_hits = evidence.get("tactic_matches") or []
+    if isinstance(tm_hits, list):
+        for m in tm_hits:
+            if isinstance(m, dict):
+                tags.add("public_tactic_memory" if m.get("public") else "tactic_memory")
+
+    # Legacy Dutch text fallback for pre-Fase-5 DB rows that lack `signal_codes`.
+    if not has_structured_codes:
+        raw_hits = evidence.get("hits")
+        hits = [str(h) for h in raw_hits] if isinstance(raw_hits, list) else []
+        raw_hard = evidence.get("hard_hits")
+        hard = [str(h) for h in raw_hard] if isinstance(raw_hard, list) else []
+        raise_bits: list[str] = []
+        raw_raises = evidence.get("raises")
+        if isinstance(raw_raises, list):
+            for r in raw_raises:
+                if isinstance(r, dict):
+                    for key in ("reasons", "hits"):
+                        vals = r.get(key)
+                        if isinstance(vals, list):
+                            raise_bits.extend(str(v) for v in vals)
+        all_text = " ".join(hits + hard + raise_bits).lower()
+        if "eerste keer deze vorm" in all_text or "nieuwe_vorm" in all_text:
+            tags.add("nieuwe_vorm")
+        if ("claimt " in all_text and "echte domeinen" in all_text) or "displaynaam noemt een merk" in all_text:
+            tags.add("brand_mismatch")
+        if "wegwerp-e-maildomein" in all_text:
+            tags.add("disposable_email")
+        if "openphish" in all_text:
+            tags.add("openphish_host")
+        if ("pas " in all_text and "geregistreerd" in all_text) or "dagen geleden geregistreerd" in all_text:
+            tags.add("rdap_young")
+        if "off-channel" in all_text or "off_channel" in all_text:
+            tags.add("off_channel")
+        if "qr-code" in all_text:
+            tags.add("qr_link")
+    return tags

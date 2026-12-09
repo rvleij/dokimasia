@@ -1,0 +1,322 @@
+"""Tests for Dokimasia v1.0.0 bootstrap: dokimasia.migrate, --adopt-v1-baseline,
+dokimasia.init_cli, and scripts/export_public_release.py.
+"""
+from __future__ import annotations
+
+import os
+import stat
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import psycopg2
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "scripts"))
+
+from dokimasia import config as cfg_mod, decision_access, init_cli, instance, migrate, store
+import export_public_release
+
+SOCKET = os.environ.get("DOKIMASIA_DECISIONS_TEST_SOCKET")
+
+
+def _admin_dsn() -> str:
+    sock = Path(SOCKET).resolve()
+    return f"host={sock} dbname=decisions_test user=postgres"
+
+
+class InitCliTests(unittest.TestCase):
+    def test_init_cli_generates_valid_files_and_refuses_overwrite(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            res = init_cli.initialize_workspace(
+                root,
+                name="Acme Guard",
+                timezone="Europe/Amsterdam",
+                language="nl",
+                provider="fastmail",
+                email="alice@example.com",
+                auth_mode="basic_session",
+                portal_login="alice",
+                portal_password="correct-horse-battery-staple",
+                notify_backend="none",
+            )
+            self.assertTrue(res["ok"])
+            self.assertFalse(res["generated_portal_password"])
+
+            env_path = root / ".env"
+            inst_path = root / "config/instance.toml"
+            mb_path = root / "config/mailboxes/primary.toml"
+            self.assertTrue(env_path.is_file())
+            self.assertTrue(inst_path.is_file())
+            self.assertTrue(mb_path.is_file())
+            self.assertEqual(stat.S_IMODE(env_path.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE((root / "config").stat().st_mode), 0o700)
+
+            inst = instance.load_instance(inst_path)
+            self.assertEqual(inst.instance.name, "Acme Guard")
+            self.assertEqual(inst.instance.timezone, "Europe/Amsterdam")
+            self.assertEqual(inst.instance.language, "nl")
+            self.assertEqual(inst.mailboxes["primary"].address, "alice@example.com")
+            self.assertEqual(inst.brands.packs, ("global", "nl"))
+
+            env_map = {}
+            for line in env_path.read_text(encoding="utf-8").splitlines():
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    env_map[k.strip()] = v.strip()
+            self.assertTrue(
+                decision_access.verify_password(
+                    "correct-horse-battery-staple", env_map["DOKIMASIA_PORTAL_PW_ADMIN"]
+                )
+            )
+            with mock.patch.dict(os.environ, {"DOKIMASIA_IMAP_PW_PRIMARY": "app-pw-123"}):
+                cfg = cfg_mod.load_config(mb_path)
+            self.assertEqual(cfg.imap.host, "imap.fastmail.com")
+            self.assertEqual(cfg.folders.review, "AI Quarantine")
+            self.assertEqual(cfg.folders.spam, "Spam")
+
+            # Refuses to overwrite without force=True
+            with self.assertRaises(FileExistsError):
+                init_cli.initialize_workspace(root, email="alice@example.com")
+
+
+class ExportPublicReleaseTests(unittest.TestCase):
+    def test_export_public_tree_excludes_private_files_and_passes_strict_audit(self):
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "public-v1"
+            summary = export_public_release.export_public_tree(
+                out, source_root=ROOT, from_worktree=True, run_tests=False
+            )
+            self.assertTrue(summary["ok"])
+            self.assertEqual(summary["audit_findings"], 0)
+            self.assertTrue((out / "compose.yaml").is_file())
+            self.assertTrue((out / "compose.build.yaml").is_file())
+            self.assertTrue((out / "deploy/sql/001-baseline.sql").is_file())
+            self.assertTrue((out / ".github/workflows/release.yml").is_file())
+            self.assertTrue((out / "CONTRIBUTING.md").is_file())
+            self.assertTrue((out / "CHANGELOG.md").is_file())
+            self.assertFalse((out / "deploy/compose.yaml").exists())
+            self.assertFalse((out / "docs/open-source-decoupling-plan.md").exists())
+
+
+@unittest.skipUnless(SOCKET, "requires disposable PostgreSQL socket")
+class MigrateBaselinePgTests(unittest.TestCase):
+    def _reset_schema(self):
+        conn = psycopg2.connect(_admin_dsn())
+        conn.autocommit = True
+        try:
+            with conn.cursor() as cur:
+                cur.execute("DROP SCHEMA IF EXISTS dokimasia CASCADE")
+        finally:
+            conn.close()
+
+    def test_fresh_migrate_is_idempotent_and_verifies_cleanly(self):
+        self._reset_schema()
+        res1 = migrate.run_migrate(
+            _admin_dsn(),
+            commit="v1.0.0-test",
+            allow_nologin_cards=True,
+        )
+        self.assertTrue(res1["ok"])
+        self.assertEqual(res1["migration"]["applied"], [1])
+        self.assertEqual(res1["migration"]["current_version"], 1)
+        self.assertEqual(res1["migration"]["phase"], "post-017")
+
+        # Verify read-only check passes and fresh defaults are active + UTC
+        verify = migrate.run_migrate(_admin_dsn(), verify_only=True)
+        self.assertTrue(verify["ok"])
+        self.assertEqual(verify["failures"], [])
+
+        conn = psycopg2.connect(_admin_dsn(), options="-c search_path=dokimasia,public")
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT phase, cutover_at IS NOT NULL FROM dokimasia.decision_rollout")
+                phase, has_cutover = cur.fetchone()
+                self.assertEqual(phase, "active")
+                self.assertTrue(has_cutover)
+                cur.execute("SELECT timezone FROM dokimasia.decision_notice_hours")
+                self.assertEqual(cur.fetchone()[0], "UTC")
+        finally:
+            conn.close()
+
+        # Re-running migrate is a clean no-op
+        res2 = migrate.run_migrate(
+            _admin_dsn(),
+            commit="v1.0.0-test",
+            allow_nologin_cards=True,
+        )
+        self.assertTrue(res2["ok"])
+        self.assertEqual(res2["migration"]["applied"], [])
+
+    def test_adopt_v1_baseline_bridges_pre_v1_production_ledger(self):
+        self._reset_schema()
+        migrate.run_migrate(_admin_dsn(), commit="v1.0.0-setup", allow_nologin_cards=True)
+
+        # Simulate a live pre-v1.0.0 DB tracking migrations 17..31 with CHECK (version >= 17).
+        conn = psycopg2.connect(_admin_dsn(), options="-c search_path=dokimasia,public")
+        try:
+            with conn, conn.cursor() as cur:
+                cur.execute("DELETE FROM dokimasia.schema_migration")
+                cur.execute(
+                    "ALTER TABLE dokimasia.schema_migration "
+                    "DROP CONSTRAINT IF EXISTS schema_migration_version_check"
+                )
+                cur.execute(
+                    "ALTER TABLE dokimasia.schema_migration "
+                    "ADD CONSTRAINT schema_migration_version_check CHECK (version >= 17)"
+                )
+                for ver in range(17, 32):
+                    cur.execute(
+                        "INSERT INTO dokimasia.schema_migration(version, name, sha256, commit) "
+                        "VALUES (%s, %s, %s, 'pre-v1-sha')",
+                        (ver, f"{ver:03d}-legacy.sql", "a" * 64),
+                    )
+        finally:
+            conn.close()
+
+        # Normal verify & migrate must fail closed with pre_v1_migration_ledger
+        v_before = migrate.run_migrate(_admin_dsn(), verify_only=True)
+        self.assertFalse(v_before["ok"])
+        self.assertEqual(v_before["failures"][0]["reason"], "pre_v1_migration_ledger")
+        with self.assertRaisesRegex(RuntimeError, "pre_v1_migration_ledger"):
+            migrate.run_migrate(_admin_dsn(), commit="v1.0.0", allow_nologin_cards=True)
+
+        # One-time --adopt-v1-baseline atomically bridges 17..31 -> 1
+        adopted = migrate.run_migrate(
+            _admin_dsn(),
+            commit="v1.0.0-cutover",
+            allow_nologin_cards=True,
+            adopt_v1=True,
+        )
+        self.assertTrue(adopted["ok"])
+        self.assertEqual(adopted["adopted"]["status"], "adopted")
+        self.assertEqual(adopted["adopted"]["version"], 1)
+        self.assertEqual(adopted["migration"]["current_version"], 1)
+
+        # Subsequent verify passes cleanly and re-running adopt is idempotent
+        v_after = migrate.run_migrate(_admin_dsn(), verify_only=True)
+        self.assertTrue(v_after["ok"])
+        self.assertEqual(v_after["failures"], [])
+
+        adopted_again = migrate.run_migrate(
+            _admin_dsn(),
+            commit="v1.0.0-cutover",
+            allow_nologin_cards=True,
+            adopt_v1=True,
+        )
+        self.assertEqual(adopted_again["adopted"]["status"], "already_adopted")
+
+    def test_adopt_v1_baseline_dry_run_is_readonly_and_preserves_existing_cards_login(self):
+        self._reset_schema()
+        migrate.run_migrate(
+            _admin_dsn(),
+            commit="v1.0.0-setup",
+            cards_password="existing-cards-pw-123",
+        )
+
+        # Simulate pre-v1.0.0 ledger (17..31) with existing LOGIN dokimasia_cards role
+        conn = psycopg2.connect(_admin_dsn(), options="-c search_path=dokimasia,public")
+        try:
+            with conn, conn.cursor() as cur:
+                cur.execute("DELETE FROM dokimasia.schema_migration")
+                cur.execute(
+                    "ALTER TABLE dokimasia.schema_migration "
+                    "DROP CONSTRAINT IF EXISTS schema_migration_version_check"
+                )
+                cur.execute(
+                    "ALTER TABLE dokimasia.schema_migration "
+                    "ADD CONSTRAINT schema_migration_version_check CHECK (version >= 17)"
+                )
+                for ver in range(17, 32):
+                    cur.execute(
+                        "INSERT INTO dokimasia.schema_migration(version, name, sha256, commit) "
+                        "VALUES (%s, %s, %s, 'pre-v1-sha')",
+                        (ver, f"{ver:03d}-legacy.sql", "a" * 64),
+                    )
+                cur.execute("SELECT rolpassword FROM pg_authid WHERE rolname = 'dokimasia_cards'")
+                pw_hash_before = cur.fetchone()[0]
+        finally:
+            conn.close()
+
+        # --adopt-v1-baseline --dry-run succeeds WITHOUT cards_password when login role exists
+        plan = migrate.run_migrate(
+            _admin_dsn(),
+            commit="v1.0.0-dryrun",
+            cards_password=None,
+            allow_nologin_cards=False,
+            adopt_v1=True,
+            dry_run=True,
+        )
+        self.assertTrue(plan["ok"])
+        self.assertTrue(plan["dry_run"])
+        self.assertEqual(plan["roles"]["cards_role_mode"], "existing_login")
+        self.assertTrue(plan["roles"]["cards_role_can_login"])
+        self.assertEqual(plan["adopted"]["status"], "would_adopt")
+        self.assertTrue(plan["adopted"]["dry_run"])
+        self.assertEqual(plan["adopted"]["replaced_versions"], list(range(17, 32)))
+        self.assertEqual(plan["adopted"]["version"], 1)
+
+        # Verify PG was NOT mutated by --dry-run (versions 17..31 still intact)
+        conn = psycopg2.connect(_admin_dsn(), options="-c search_path=dokimasia,public")
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT version FROM dokimasia.schema_migration ORDER BY version")
+                self.assertEqual([r[0] for r in cur.fetchall()], list(range(17, 32)))
+        finally:
+            conn.close()
+
+        # Real --adopt-v1-baseline with cards_password=None preserves existing LOGIN role & password
+        adopted = migrate.run_migrate(
+            _admin_dsn(),
+            commit="v1.0.0-live",
+            cards_password=None,
+            allow_nologin_cards=False,
+            adopt_v1=True,
+        )
+        self.assertTrue(adopted["ok"])
+        self.assertEqual(adopted["roles"]["cards_role_mode"], "existing_login")
+        self.assertEqual(adopted["adopted"]["status"], "adopted")
+
+        conn = psycopg2.connect(_admin_dsn(), options="-c search_path=dokimasia,public")
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT rolcanlogin, rolpassword FROM pg_authid WHERE rolname = 'dokimasia_cards'")
+                can_login, pw_hash_after = cur.fetchone()
+                self.assertTrue(can_login)
+                self.assertEqual(pw_hash_after, pw_hash_before)
+        finally:
+            conn.close()
+
+        # When dokimasia_cards is NOLOGIN and cards_password is None, adopt_v1 must still reject
+        conn = psycopg2.connect(_admin_dsn())
+        conn.autocommit = True
+        try:
+            with conn.cursor() as cur:
+                cur.execute("ALTER ROLE dokimasia_cards NOLOGIN")
+        finally:
+            conn.close()
+        with self.assertRaises(ValueError):
+            migrate.run_migrate(
+                _admin_dsn(),
+                commit="v1.0.0-reject",
+                cards_password=None,
+                allow_nologin_cards=False,
+                adopt_v1=True,
+                dry_run=True,
+            )
+        with self.assertRaises(ValueError):
+            migrate.run_migrate(
+                _admin_dsn(),
+                commit="v1.0.0-reject",
+                cards_password=None,
+                allow_nologin_cards=False,
+                adopt_v1=True,
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

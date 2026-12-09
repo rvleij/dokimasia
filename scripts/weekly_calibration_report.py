@@ -1,0 +1,390 @@
+#!/usr/bin/env python3
+"""Weekly Dokimasia calibration scorecard (Rank 8, scheduled Monday 08:15 Amsterdam).
+
+Reads PostgreSQL read-only to measure per-mailbox verdicts, human decision precision
+per signal source, Tier-3 clawbacks, tactic memory / public feed coverage, and
+behavior-learning readiness. Writes a detailed JSON report to
+$DOKIMASIA_OPS_STATE/weekly-calibration-latest.json (when writable) and prints a
+strictly privacy-safe plain-Dutch Matrix summary to stdout.
+"""
+from __future__ import annotations
+
+import argparse
+from contextlib import closing
+import datetime as dt
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import time
+from zoneinfo import ZoneInfo
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import psycopg2
+from psycopg2.extras import RealDictCursor
+
+from dokimasia import baseline, instance as _instance
+
+MIN_BOUND_TRANSITIONS = 20
+TZ = ZoneInfo("Europe/Amsterdam")
+
+
+def _active_tz():
+    if _instance.has_explicit_instance():
+        return _instance.current_instance().tzinfo
+    return TZ
+
+
+def _portal_link() -> str:
+    if _instance.has_explicit_instance():
+        url = _instance.current_instance().instance.public_url
+        return (url.rstrip("/") + "/") if url else ""
+    return ""
+
+
+EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+IBAN_RE = re.compile(r"\b[A-Z]{2}\d{2}[A-Z0-9]{10,30}\b")
+URL_RE = re.compile(r"https?://\S+", re.I)
+
+SIGNAL_LABELS = {
+    "nieuwe_vorm": "nieuwe vorm",
+    "brand_mismatch": "merkmismatch",
+    "disposable_email": "wegwerpdomein",
+    "openphish_host": "OpenPhish",
+    "rdap_young": "jong domein (<90d)",
+    "tactic_memory": "eigen geheugen",
+    "public_tactic_memory": "publiek geheugen",
+    "infra_tone_drift": "infra/taalafwijking",
+    "qr_link": "QR-link",
+    "off_channel": "off-channel",
+}
+
+
+def iso_week_key(now: float | None = None) -> str:
+    ts = time.time() if now is None else float(now)
+    local = dt.datetime.fromtimestamp(ts, _active_tz())
+    iso = local.isocalendar()
+    return f"{iso.year}-W{iso.week:02d}"
+
+
+def _extract_signal_tags(evidence) -> set[str]:
+    """Identify which Dokimasia signal families fired on a stored decision evidence dict."""
+    from dokimasia.signals import extract_signal_tags
+    return extract_signal_tags(evidence)
+
+
+def _table_exists(cur, regname: str) -> bool:
+    cur.execute("SELECT to_regclass(%s) IS NOT NULL AS ok", (regname,))
+    return bool(cur.fetchone()["ok"])
+
+
+def build_report(conn, *, now: float | None = None, days: int = 7) -> dict:
+    ts = time.time() if now is None else float(now)
+    since_7d = ts - max(1, int(days)) * 86400
+    since_30d = ts - 30 * 86400
+    week = iso_week_key(ts)
+
+    report: dict = {
+        "schema": "dokimasia.weekly_calibration.v1",
+        "week": week,
+        "generated_at": dt.datetime.fromtimestamp(ts, dt.timezone.utc).isoformat(),
+        "window_days": int(days),
+        "verdicts_7d": {"total": 0, "by_verdict": {}, "by_mailbox": {}},
+        "decisions_7d": {"total": 0, "confirmed_scam": 0, "false_positive": 0, "other": 0},
+        "signals_30d": {},
+        "clawbacks_7d": {"applied": 0, "skipped": 0, "queued": 0},
+        "memory": {"personal_cards": 0, "personal_by_mailbox": {}, "public_cards": 0},
+        "feeds": {},
+        "behavior_readiness": {},
+    }
+
+    with conn.cursor(cursor_factory=RealDictCursor) as cur:
+        if _table_exists(cur, "dokimasia.mail"):
+            cur.execute(
+                """SELECT mailbox, COALESCE(verdict, 'overig') AS verdict, count(*)::int AS n
+                FROM dokimasia.mail
+                WHERE first_seen >= %s AND status = 'classified'
+                GROUP BY mailbox, COALESCE(verdict, 'overig')
+                ORDER BY mailbox, verdict""",
+                (since_7d,),
+            )
+            by_verdict: dict[str, int] = {}
+            by_mb: dict[str, dict[str, int]] = {}
+            total = 0
+            for r in cur.fetchall():
+                n = int(r["n"])
+                v = r["verdict"] if r["verdict"] in ("safe", "review", "suspicious", "phishing") else "overig"
+                mb = r["mailbox"]
+                total += n
+                by_verdict[v] = by_verdict.get(v, 0) + n
+                by_mb.setdefault(mb, {})[v] = by_mb.get(mb, {}).get(v, 0) + n
+            report["verdicts_7d"] = {"total": total, "by_verdict": by_verdict, "by_mailbox": by_mb}
+
+        if _table_exists(cur, "dokimasia.decision_review_result") and _table_exists(cur, "dokimasia.decision"):
+            cur.execute(
+                """SELECT r.choice, r.decided_at, m.decision_evidence AS evidence
+                FROM dokimasia.decision_review_result r
+                JOIN dokimasia.decision d ON d.id = r.decision_id AND d.mailbox = r.mailbox
+                LEFT JOIN dokimasia.mail m ON m.mailbox = r.mailbox
+                    AND (m.uidvalidity::text || ':' || m.uid::text) = d.source_id
+                WHERE r.decided_at >= to_timestamp(%s)""",
+                (since_30d,),
+            )
+            dec7 = {"total": 0, "confirmed_scam": 0, "false_positive": 0, "other": 0}
+            sig30: dict[str, dict[str, int]] = {}
+            for r in cur.fetchall():
+                choice = str(r["choice"] or "")
+                is_scam = choice == "review_spam"
+                is_fp = choice in ("review_valid", "review_valid_anchor", "review_valid_learn")
+                decided_ts = r["decided_at"].timestamp() if r["decided_at"] is not None else 0.0
+                if decided_ts >= since_7d:
+                    dec7["total"] += 1
+                    if is_scam:
+                        dec7["confirmed_scam"] += 1
+                    elif is_fp:
+                        dec7["false_positive"] += 1
+                    else:
+                        dec7["other"] += 1
+                for tag in _extract_signal_tags(r.get("evidence")):
+                    bucket = sig30.setdefault(tag, {"total": 0, "confirmed_scam": 0, "false_positive": 0})
+                    bucket["total"] += 1
+                    if is_scam:
+                        bucket["confirmed_scam"] += 1
+                    elif is_fp:
+                        bucket["false_positive"] += 1
+            report["decisions_7d"] = dec7
+            report["signals_30d"] = sig30
+
+        if _table_exists(cur, "dokimasia.tier3_clawback_outbox"):
+            cur.execute(
+                """SELECT status, count(*)::int AS n
+                FROM dokimasia.tier3_clawback_outbox
+                WHERE created_at >= to_timestamp(%s)
+                GROUP BY status""",
+                (since_7d,),
+            )
+            cb = {"applied": 0, "skipped": 0, "queued": 0}
+            for r in cur.fetchall():
+                st = r["status"]
+                if st in cb:
+                    cb[st] = int(r["n"])
+                elif st in ("applying", "uncertain"):
+                    cb["queued"] += int(r["n"])
+            report["clawbacks_7d"] = cb
+
+        if _table_exists(cur, "dokimasia.tactic_memory"):
+            cur.execute(
+                """SELECT mailbox, count(*)::int AS n
+                FROM dokimasia.tactic_memory GROUP BY mailbox ORDER BY mailbox"""
+            )
+            by_mb_mem = {r["mailbox"]: int(r["n"]) for r in cur.fetchall()}
+            report["memory"]["personal_by_mailbox"] = by_mb_mem
+            report["memory"]["personal_cards"] = sum(by_mb_mem.values())
+
+        if _table_exists(cur, "dokimasia.public_tactic_memory"):
+            cur.execute("SELECT count(*)::int AS n FROM dokimasia.public_tactic_memory WHERE active")
+            report["memory"]["public_cards"] = int(cur.fetchone()["n"])
+
+        if _table_exists(cur, "dokimasia.public_feed_sync"):
+            cur.execute(
+                """SELECT feed, status, item_count::int AS item_count,
+                          synced_at::text AS synced_at
+                FROM dokimasia.public_feed_sync ORDER BY feed"""
+            )
+            report["feeds"] = {
+                r["feed"]: {
+                    "status": r["status"],
+                    "row_count": int(r["item_count"]),
+                    "last_ok_at": r["synced_at"],
+                }
+                for r in cur.fetchall()
+            }
+
+        if _table_exists(cur, "dokimasia.profile_behavior_pilot") and _table_exists(cur, "dokimasia.profile_behavior_event"):
+            cur.execute(
+                """SELECT p.mailbox, p.active, p.archive_qualified,
+                          COALESCE(count(e.event_id) FILTER (
+                              WHERE e.kind IN ('junk_transition', 'archive_kept')
+                                AND e.observation_id IS NOT NULL
+                                AND e.snapshot_id IS NOT NULL
+                          ), 0)::int AS bound_transitions
+                FROM dokimasia.profile_behavior_pilot p
+                LEFT JOIN dokimasia.profile_behavior_event e ON e.mailbox = p.mailbox
+                GROUP BY p.mailbox, p.active, p.archive_qualified
+                ORDER BY p.mailbox"""
+            )
+            report["behavior_readiness"] = {
+                r["mailbox"]: {
+                    "bound_transitions": int(r["bound_transitions"]),
+                    "target": MIN_BOUND_TRANSITIONS,
+                    "ready": bool(r["active"] and r["archive_qualified"] and int(r["bound_transitions"]) >= MIN_BOUND_TRANSITIONS),
+                }
+                for r in cur.fetchall()
+            }
+
+    return report
+
+
+def _short_name(mailbox: str) -> str:
+    local = (mailbox or "").split("@", 1)[0]
+    cleaned = re.sub(r"[^a-z0-9_-]+", "", local.lower())
+    return cleaned or "mailbox"
+
+
+def format_matrix_summary(report: dict, *, lang: str | None = None) -> str:
+    """Render a strictly privacy-safe aggregate-only weekly summary (EN or NL)."""
+    from dokimasia import i18n
+    active = i18n.active_language(lang)
+    week = str(report.get("week") or iso_week_key())
+    v7 = report.get("verdicts_7d") or {}
+    bv = v7.get("by_verdict") or {}
+    total_mails = int(v7.get("total") or 0)
+    parts_v = [
+        f"{('other' if (active == 'en' and k == 'overig') else k)} {int(bv[k])}"
+        for k in ("safe", "review", "suspicious", "phishing", "overig")
+        if bv.get(k)
+    ]
+    verdict_line = (
+        i18n.t("weekly.verdicts", lang=active, total=total_mails)
+        + (" · " + " · ".join(parts_v) if parts_v else "")
+    )
+
+    d7 = report.get("decisions_7d") or {}
+    dec_total = int(d7.get("total") or 0)
+    dec_scam = int(d7.get("confirmed_scam") or 0)
+    dec_fp = int(d7.get("false_positive") or 0)
+    dec_line = (
+        i18n.t("weekly.decisions", lang=active, total=dec_total, scam=dec_scam, fp=dec_fp)
+        if dec_total
+        else i18n.t("weekly.decisions_none", lang=active)
+    )
+
+    lines = [
+        i18n.t("weekly.header", lang=active, week=week),
+        verdict_line,
+        dec_line,
+    ]
+
+    cb = report.get("clawbacks_7d") or {}
+    cb_applied = int(cb.get("applied") or 0)
+    cb_skipped = int(cb.get("skipped") or 0)
+    if cb_applied or cb_skipped:
+        lines.append(i18n.t("weekly.clawbacks", lang=active, applied=cb_applied, skipped=cb_skipped))
+
+    mem = report.get("memory") or {}
+    feeds = report.get("feeds") or {}
+    feed_bits = []
+    for key, label in (("disposable_email", i18n.t("weekly.feed_disposable", lang=active)),
+                       ("openphish_host", "OpenPhish")):
+        if key in feeds:
+            feed_bits.append(f"{label} {int(feeds[key].get('row_count') or 0)}")
+    mem_line = i18n.t(
+        "weekly.memory", lang=active,
+        personal=int(mem.get("personal_cards") or 0),
+        public=int(mem.get("public_cards") or 0),
+    )
+    if feed_bits:
+        mem_line += i18n.t("weekly.feeds_prefix", lang=active) + ", ".join(feed_bits)
+    lines.append(mem_line)
+
+    sig30 = report.get("signals_30d") or {}
+    if sig30:
+        ranked = sorted(
+            sig30.items(),
+            key=lambda kv: (-int(kv[1].get("total") or 0), kv[0]),
+        )[:4]
+        sig_bits = []
+        for tag, stats in ranked:
+            if active == "nl":
+                lbl = SIGNAL_LABELS.get(tag, tag)
+            else:
+                lbl = (i18n.lookup("SIGNAL_LABELS", tag, tag, lang=active) or tag).lower()
+            sc = int(stats.get("confirmed_scam") or 0)
+            tot = int(stats.get("total") or 0)
+            fp = int(stats.get("false_positive") or 0)
+            note = i18n.t("weekly.signal_noise", lang=active) if tot >= 3 and sc == 0 and fp >= 3 else ""
+            sig_bits.append(f"{lbl} {sc}/{tot} scam{note}")
+        lines.append(i18n.t("weekly.signals_prefix", lang=active) + " · ".join(sig_bits))
+
+    br = report.get("behavior_readiness") or {}
+    if br:
+        br_bits = [
+            f"{_short_name(mb)} {int(info.get('bound_transitions') or 0)}/{int(info.get('target') or MIN_BOUND_TRANSITIONS)}"
+            for mb, info in sorted(br.items())
+        ]
+        lines.append(i18n.t("weekly.behavior_prefix", lang=active) + " · ".join(br_bits))
+
+    portal_link = _portal_link()
+    if portal_link:
+        lines.append(f"Open: {portal_link}")
+    return "\n".join(lines)
+
+
+def is_privacy_safe_summary(text: str) -> bool:
+    """Enforce strict privacy-safe aggregate-only Matrix payload contract."""
+    if not isinstance(text, str) or not text or len(text) > 1400:
+        return False
+    lines = text.splitlines()
+    if len(lines) < 3 or len(lines) > 10:
+        return False
+    if not re.fullmatch(
+        r"📊 \*\*Dokimasia (?:Weekoverzicht — week|Weekly Summary — week|Wochenbericht — Woche) \d{4}-W\d{2}\*\*",
+        lines[0],
+    ):
+        return False
+    portal_link = _portal_link()
+    if portal_link and lines[-1] != f"Open: {portal_link}":
+        return False
+    if EMAIL_RE.search(text) or "@" in text:
+        return False
+    if IBAN_RE.search(text):
+        return False
+    if "€" in text or "$" in text or "£" in text or re.search(r"\b(?:EUR|USD|GBP)\b", text):
+        return False
+    urls = URL_RE.findall(text)
+    if any((not portal_link) or u != portal_link for u in urls):
+        return False
+    return True
+
+
+def _write_state_json(report: dict) -> None:
+    state_dir = Path(os.environ.get("DOKIMASIA_OPS_STATE", "/state"))
+    if not state_dir.is_dir():
+        return
+    try:
+        out = state_dir / "weekly-calibration-latest.json"
+        tmp = out.with_suffix(".next")
+        tmp.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
+        tmp.chmod(0o600)
+        tmp.replace(out)
+    except OSError:
+        pass
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="Dokimasia weekly calibration scorecard.")
+    ap.add_argument("--days", type=int, default=7)
+    ap.add_argument("--json", action="store_true", help="Print JSON scorecard instead of Matrix summary")
+    args = ap.parse_args(argv)
+
+    dsn = baseline.resolve_dsn()
+    if not dsn:
+        print("weekly_calibration_report: DOKIMASIA_DSN unavailable", file=sys.stderr)
+        return 1
+    with closing(psycopg2.connect(dsn, connect_timeout=5, options="-c statement_timeout=8000")) as conn:
+        conn.set_session(readonly=True)
+        report = build_report(conn, days=args.days)
+    _write_state_json(report)
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        summary = format_matrix_summary(report)
+        if not is_privacy_safe_summary(summary):
+            raise RuntimeError("generated weekly summary failed privacy-safety check")
+        print(summary)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

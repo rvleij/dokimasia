@@ -1,0 +1,477 @@
+"""Multi-mailbox subprocess supervisor for Dokimasia.
+
+Spawns one isolated OS subprocess (`python -m dokimasia.main --config <toml>`)
+per configured mailbox so single-container open-source deployments keep strict
+1-writer-per-mailbox isolation without needing one Docker container per user.
+
+One container per mailbox remains fully supported via direct `dokimasia.main`
+invocation or a Compose override.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+from typing import Callable, Mapping
+
+from . import instance as _instance
+
+log = logging.getLogger("dokimasia.runner")
+
+DEFAULT_HEALTH_PATH = "/tmp/dokimasia-runner-health.json"
+DEFAULT_RESTART_DELAY_S = 5.0
+MAX_RESTART_DELAY_S = 60.0
+HEALTHY_UPTIME_RESET_S = 60.0
+HEARTBEAT_INTERVAL_S = 15.0
+SHUTDOWN_GRACE_S = 15.0
+
+
+def _resolve_single_config(
+    label: str,
+    config_file: str,
+    *,
+    instance_dir: Path | None,
+    mailboxes_dir: Path | None,
+) -> Path:
+    candidates: list[Path] = []
+    if config_file:
+        raw = Path(os.path.expanduser(config_file))
+        if raw.is_absolute():
+            candidates.append(raw)
+        else:
+            if instance_dir is not None:
+                candidates.append(instance_dir / raw)
+            if mailboxes_dir is not None:
+                candidates.append(mailboxes_dir / raw)
+            candidates.append(raw)
+    else:
+        search_dirs = []
+        if mailboxes_dir is not None:
+            search_dirs.append(mailboxes_dir)
+        if instance_dir is not None:
+            search_dirs.append(instance_dir / "mailboxes")
+            search_dirs.append(instance_dir)
+        for base in search_dirs:
+            candidates.append(base / f"{label}.toml")
+            candidates.append(base / f"{label}-pg.toml")
+
+    for cand in candidates:
+        if cand.is_file():
+            return cand.resolve()
+    searched = ", ".join(str(c) for c in candidates) or "<none>"
+    raise FileNotFoundError(
+        f"mailbox {label!r} config file not found (searched: {searched})"
+    )
+
+
+def resolve_mailboxes(
+    *,
+    instance_path: str | Path | None = None,
+    mailboxes_dir: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> list[tuple[str, Path]]:
+    """Resolve `(label, config_path)` pairs from InstanceConfig or a directory of TOMLs.
+
+    Fail-closed: raises ValueError or FileNotFoundError when zero mailboxes are
+    found, a configured mailbox file is missing, or two mailboxes map to the
+    same configuration file.
+    """
+    environ = os.environ if env is None else env
+    inst_file = (
+        Path(os.path.expanduser(str(instance_path))).resolve()
+        if instance_path
+        else None
+    )
+    if inst_file is None:
+        env_inst = str(environ.get(_instance.INSTANCE_CONFIG_ENV, "")).strip()
+        if env_inst:
+            inst_file = Path(os.path.expanduser(env_inst)).resolve()
+
+    mb_dir = (
+        Path(os.path.expanduser(str(mailboxes_dir))).resolve()
+        if mailboxes_dir
+        else None
+    )
+    if mb_dir is None:
+        env_dir = str(environ.get("DOKIMASIA_MAILBOXES_DIR", "")).strip()
+        if env_dir:
+            mb_dir = Path(os.path.expanduser(env_dir)).resolve()
+
+    resolved: list[tuple[str, Path]] = []
+    seen_paths: dict[Path, str] = {}
+    seen_labels: dict[str, Path] = {}
+
+    if inst_file is not None:
+        inst = _instance.load_instance(inst_file)
+        inst_dir = inst_file.parent
+        for label in sorted(inst.mailboxes):
+            entry = inst.mailboxes[label]
+            cfg_path = _resolve_single_config(
+                label,
+                entry.config,
+                instance_dir=inst_dir,
+                mailboxes_dir=mb_dir,
+            )
+            if cfg_path in seen_paths:
+                raise ValueError(
+                    f"duplicate mailbox config {cfg_path}: shared by {seen_paths[cfg_path]!r} and {label!r}"
+                )
+            if label in seen_labels:
+                raise ValueError(
+                    f"duplicate mailbox label {label!r}: {seen_labels[label]} and {cfg_path}"
+                )
+            seen_paths[cfg_path] = label
+            seen_labels[label] = cfg_path
+            resolved.append((label, cfg_path))
+    else:
+        if mb_dir is None or not mb_dir.is_dir():
+            raise ValueError(
+                f"specify --instance / {_instance.INSTANCE_CONFIG_ENV} or an existing "
+                "--mailboxes-dir / DOKIMASIA_MAILBOXES_DIR"
+            )
+        for path in sorted(mb_dir.glob("*.toml")):
+            if not path.is_file() or path.name == "instance.toml":
+                continue
+            stem = path.stem
+            label = stem[:-3] if stem.endswith("-pg") and len(stem) > 3 else stem
+            canon = path.resolve()
+            if canon in seen_paths:
+                continue
+            if label in seen_labels:
+                raise ValueError(
+                    f"duplicate mailbox label {label!r}: {seen_labels[label]} and {canon}"
+                )
+            seen_paths[canon] = label
+            seen_labels[label] = canon
+            resolved.append((label, canon))
+
+    if not resolved:
+        raise ValueError("no mailbox configuration files found to run")
+    return resolved
+
+
+def _atomic_write_json(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    tmp.replace(path)
+
+
+def _pid_alive(pid: int) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except ProcessLookupError:
+        return False
+
+
+def healthcheck(
+    health_path: str | Path | None = None,
+    *,
+    max_age: float = 90.0,
+    now: float | None = None,
+    check_pid: bool = True,
+) -> int:
+    """Return 0 when the runner heartbeat is fresh and every mailbox worker is running."""
+    path = Path(
+        health_path
+        or os.environ.get("DOKIMASIA_RUNNER_HEALTH", "").strip()
+        or DEFAULT_HEALTH_PATH
+    )
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 1
+    if not isinstance(data, dict):
+        return 1
+    heartbeat = data.get("heartbeat")
+    mailboxes = data.get("mailboxes")
+    if not isinstance(heartbeat, (int, float)) or not isinstance(mailboxes, dict) or not mailboxes:
+        return 1
+    current = time.time() if now is None else float(now)
+    if current - float(heartbeat) > max_age or float(heartbeat) > current + 60.0:
+        return 1
+    for entry in mailboxes.values():
+        if not isinstance(entry, dict) or not entry.get("running"):
+            return 1
+        if check_pid and not _pid_alive(entry.get("pid")):
+            return 1
+    return 0
+
+
+class Runner:
+    """Supervises one `dokimasia.main` subprocess per configured mailbox."""
+
+    def __init__(
+        self,
+        mailboxes: list[tuple[str, Path]],
+        *,
+        instance_path: Path | None = None,
+        once: bool = False,
+        dry_run: bool = False,
+        restart_delay: float = DEFAULT_RESTART_DELAY_S,
+        max_restart_delay: float = MAX_RESTART_DELAY_S,
+        health_path: Path | None = None,
+        env: Mapping[str, str] | None = None,
+        spawn: Callable[..., subprocess.Popen] = subprocess.Popen,
+        clock: Callable[[], float] = time.time,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        if not mailboxes:
+            raise ValueError("Runner requires at least one mailbox")
+        self.mailboxes = list(mailboxes)
+        self.instance_path = instance_path
+        self.once = bool(once)
+        self.dry_run = bool(dry_run)
+        self.restart_delay = max(0.1, float(restart_delay))
+        self.max_restart_delay = max(self.restart_delay, float(max_restart_delay))
+        self.health_path = health_path or Path(
+            os.environ.get("DOKIMASIA_RUNNER_HEALTH", "").strip() or DEFAULT_HEALTH_PATH
+        )
+        self._base_env = dict(os.environ if env is None else env)
+        self._spawn = spawn
+        self._clock = clock
+        self._sleep = sleep
+        self._stop = False
+        self._workers: dict[str, dict] = {}
+        for label, cfg_path in self.mailboxes:
+            if label in self._workers:
+                raise ValueError(f"duplicate mailbox label {label!r}")
+            self._workers[label] = {
+                "config": cfg_path,
+                "proc": None,
+                "started_at": 0.0,
+                "next_start": 0.0,
+                "failures": 0,
+                "restarts": 0,
+                "last_rc": None,
+            }
+
+    def child_command(self, cfg_path: Path) -> list[str]:
+        cmd = [sys.executable, "-m", "dokimasia.main", "--config", str(cfg_path)]
+        if self.once:
+            cmd.append("--once")
+        if self.dry_run:
+            cmd.append("--dry-run")
+        return cmd
+
+    def child_env(self, label: str) -> dict[str, str]:
+        env = dict(self._base_env)
+        env["DOKIMASIA_USER"] = label
+        if self.instance_path is not None:
+            env[_instance.INSTANCE_CONFIG_ENV] = str(self.instance_path)
+        if not str(env.get("DOKIMASIA_DSN", "")).strip():
+            pg_keys = ("PGHOST", "PGPORT", "PGDATABASE", "PGUSER", "PGPASSWORD")
+            parts = {k: str(env.get(k, "")).strip() for k in pg_keys}
+            if all(parts.values()):
+                from urllib.parse import quote
+                env["DOKIMASIA_DSN"] = (
+                    f"postgresql://{quote(parts['PGUSER'], safe='')}:"
+                    f"{quote(parts['PGPASSWORD'], safe='')}"
+                    f"@{parts['PGHOST']}:{parts['PGPORT']}/"
+                    f"{quote(parts['PGDATABASE'], safe='')}"
+                )
+        return env
+
+    def request_stop(self, *_args) -> None:
+        self._stop = True
+
+    def _start_worker(self, label: str, now: float) -> None:
+        state = self._workers[label]
+        cmd = self.child_command(state["config"])
+        env = self.child_env(label)
+        proc = self._spawn(cmd, env=env)
+        state["proc"] = proc
+        state["started_at"] = now
+        state["next_start"] = 0.0
+        log.info("started mailbox=%s pid=%s", label, getattr(proc, "pid", "?"))
+
+    def _terminate_all(self) -> None:
+        alive = []
+        for label, state in self._workers.items():
+            proc = state["proc"]
+            if proc is not None and proc.poll() is None:
+                log.info("stopping mailbox=%s pid=%s", label, getattr(proc, "pid", "?"))
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+                alive.append((label, proc))
+        deadline = self._clock() + SHUTDOWN_GRACE_S
+        while alive and self._clock() < deadline:
+            still = []
+            for label, proc in alive:
+                if proc.poll() is None:
+                    still.append((label, proc))
+            alive = still
+            if alive:
+                self._sleep(0.1)
+        for label, proc in alive:
+            log.warning("killing unresponsive mailbox=%s pid=%s", label, getattr(proc, "pid", "?"))
+            try:
+                proc.kill()
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+
+    def _write_heartbeat(self, now: float) -> None:
+        snapshot = {}
+        for label, state in self._workers.items():
+            proc = state["proc"]
+            running = proc is not None and proc.poll() is None
+            snapshot[label] = {
+                "pid": getattr(proc, "pid", None) if running else None,
+                "running": running,
+                "restarts": state["restarts"],
+                "last_rc": state["last_rc"],
+            }
+        try:
+            _atomic_write_json(self.health_path, {"heartbeat": now, "mailboxes": snapshot})
+        except OSError as exc:
+            log.warning("unable to write runner health file: %s", type(exc).__name__)
+
+    def run_once(self) -> int:
+        now = self._clock()
+        for label in self._workers:
+            self._start_worker(label, now)
+        failed = False
+        try:
+            for label, state in self._workers.items():
+                proc = state["proc"]
+                rc = proc.wait()
+                state["last_rc"] = rc
+                state["proc"] = None
+                if rc != 0:
+                    log.error("mailbox=%s exited with rc=%s", label, rc)
+                    failed = True
+        except KeyboardInterrupt:
+            self._terminate_all()
+            return 130
+        return 1 if failed else 0
+
+    def run_forever(self, *, install_signals: bool = True) -> int:
+        if install_signals:
+            signal.signal(signal.SIGTERM, self.request_stop)
+            signal.signal(signal.SIGINT, self.request_stop)
+        last_hb = 0.0
+        while not self._stop:
+            now = self._clock()
+            dirty = False
+            for label, state in self._workers.items():
+                proc = state["proc"]
+                if proc is not None:
+                    rc = proc.poll()
+                    if rc is not None:
+                        uptime = max(0.0, now - state["started_at"])
+                        state["proc"] = None
+                        state["last_rc"] = rc
+                        state["restarts"] += 1
+                        if uptime >= HEALTHY_UPTIME_RESET_S:
+                            state["failures"] = 1
+                        else:
+                            state["failures"] += 1
+                        delay = min(
+                            self.restart_delay * (2 ** max(0, state["failures"] - 1)),
+                            self.max_restart_delay,
+                        )
+                        state["next_start"] = now + delay
+                        log.warning(
+                            "mailbox=%s exited rc=%s uptime=%.1fs; restarting in %.1fs",
+                            label, rc, uptime, delay,
+                        )
+                        dirty = True
+                elif now >= state["next_start"]:
+                    self._start_worker(label, now)
+                    dirty = True
+            if dirty or (now - last_hb) >= HEARTBEAT_INTERVAL_S:
+                self._write_heartbeat(now)
+                last_hb = now
+            if not self._stop:
+                self._sleep(0.5)
+        self._terminate_all()
+        self._write_heartbeat(self._clock())
+        return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Dokimasia multi-mailbox subprocess runner (1 isolated writer per mailbox)"
+    )
+    parser.add_argument(
+        "--instance",
+        default="",
+        help=f"path to instance.toml (defaults to {_instance.INSTANCE_CONFIG_ENV})",
+    )
+    parser.add_argument(
+        "--mailboxes-dir",
+        default="",
+        help="directory containing per-mailbox *.toml configs (defaults to DOKIMASIA_MAILBOXES_DIR)",
+    )
+    parser.add_argument("--once", action="store_true", help="run one cycle per mailbox and exit")
+    parser.add_argument("--dry-run", action="store_true", help="pass --dry-run to every mailbox worker")
+    parser.add_argument(
+        "--restart-delay",
+        type=float,
+        default=DEFAULT_RESTART_DELAY_S,
+        help="initial restart delay in seconds on worker exit",
+    )
+    parser.add_argument(
+        "--health-file",
+        default="",
+        help=f"runner heartbeat JSON path (default {DEFAULT_HEALTH_PATH})",
+    )
+    parser.add_argument(
+        "--healthcheck",
+        action="store_true",
+        help="verify runner heartbeat and worker liveness (exit 0 healthy, 1 unhealthy)",
+    )
+    args = parser.parse_args(argv)
+    if args.healthcheck:
+        return healthcheck(args.health_file or None)
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    try:
+        mailboxes = resolve_mailboxes(
+            instance_path=args.instance or None,
+            mailboxes_dir=args.mailboxes_dir or None,
+        )
+    except (OSError, ValueError) as exc:
+        print(f"dokimasia.runner: {exc}", file=sys.stderr)
+        return 2
+
+    inst_path = (
+        Path(os.path.expanduser(args.instance)).resolve()
+        if args.instance
+        else (
+            Path(os.path.expanduser(os.environ[_instance.INSTANCE_CONFIG_ENV])).resolve()
+            if os.environ.get(_instance.INSTANCE_CONFIG_ENV, "").strip()
+            else None
+        )
+    )
+    runner = Runner(
+        mailboxes,
+        instance_path=inst_path,
+        once=args.once,
+        dry_run=args.dry_run,
+        restart_delay=args.restart_delay,
+        health_path=Path(args.health_file) if args.health_file else None,
+    )
+    return runner.run_once() if args.once else runner.run_forever()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

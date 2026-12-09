@@ -1,0 +1,324 @@
+"""Tests for WS3 (Voorstel 2): SQL 025 payment anchor portal confirmation,
+least-privilege dokimasia_cards enforcement, Learning tab anchor overview, and bootstrap CLI.
+"""
+from __future__ import annotations
+
+from contextlib import closing
+import json
+import time
+import unittest
+from unittest.mock import patch
+from urllib.parse import urlencode
+
+import psycopg2
+from psycopg2.extras import RealDictCursor
+
+from dokimasia import (
+    bills,
+    card_server,
+    cards,
+    decision_csrf,
+    decision_read,
+    decisions,
+    integrity,
+    portal_pages,
+    portal_read,
+    review_feedback,
+)
+from dokimasia.store import Store, discover_migrations, migrate_schema, verify_migrations
+from scripts import verify_payment_anchors as anchor_cli
+from tests.test_decisions_pg import ACL, DecisionFixture, PARTNER, P0_ORIGIN, ROBIN, ROOT, SECRET, SOCKET, db
+
+
+IBAN_FLEVO = "NL02ABNA0123456789"
+IBAN_OTHER = "NL99INGB0009999999"
+
+
+class PaymentAnchorUnitTests(unittest.TestCase):
+    def test_migration_025_and_cli_registered_in_integrity(self):
+        migs = {m["version"]: m["name"] for m in discover_migrations()}
+        self.assertIn(1, migs)
+        self.assertEqual(migs[1], "001-baseline.sql")
+        self.assertIn("deploy/sql/001-baseline.sql", integrity.COMPONENTS["daemon"]["files"])
+        self.assertIn("deploy/sql/001-baseline.sql", integrity.COMPONENTS["cards"]["files"])
+        self.assertIn("scripts/verify_payment_anchors.py", integrity.NONRUNTIME)
+
+    def test_format_iban_groups_four_characters(self):
+        self.assertEqual(bills.format_iban("nl02abna0123456789"), "NL02 ABNA 0123 4567 89")
+        self.assertEqual(bills.format_iban("NL02 ABNA 0123 4567 89"), "NL02 ABNA 0123 4567 89")
+
+
+@unittest.skipUnless(SOCKET, "requires disposable decision PostgreSQL socket")
+class PaymentAnchorPortalPgTests(DecisionFixture, unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.install_review()
+        with cls.admin.cursor() as cur:
+            for name in (
+                "013-profile-observation-evidence.sql",
+                "014-profile-action-outbox.sql",
+                "015-profile-behavior-shadow.sql",
+                "016-relation-baseline-v2.sql",
+            ):
+                pass  # schema already installed by 001-baseline.sql
+        migrate_schema(cls.admin, commit="test-ws3-025")
+        # Exercise idempotency directly
+        with cls.admin.cursor() as cur:
+            pass  # schema already installed by 001-baseline.sql
+        migrate_schema(cls.admin, commit="test-ws3-025")
+
+    def setUp(self):
+        self.query(
+            "TRUNCATE decision_audit, decision_review_result, decision, research_ready, alerts, mail, "
+            "card_action, contact, meta, escalations, ledger_reputation, ledger_novelty_ok, "
+            "payment_anchors, payment_observations, ledger_bills RESTART IDENTITY CASCADE"
+        )
+        self.assertEqual(verify_migrations(self.admin.cursor()), [])
+
+    def _seed_mail_decision(
+        self,
+        *,
+        uid: int,
+        mailbox: str = "robin@example.com",
+        sender: str = "ledenadministratie@vliegclub-flevo.nl",
+        mid: str = "<flevo-18142@vliegclub-flevo.nl>",
+        subject: str = "Beste Robin, de contributie over 2027",
+        dmarc: str = "pass",
+        hard: bool = False,
+        changed: bool = False,
+        uncertain: bool = False,
+        obs_ibans: list[tuple[str, str]] | None = None,
+    ) -> int:
+        ev = {
+            "version": 1,
+            "floor": "review",
+            "effective_level": 1,
+            "hard": hard,
+            "hard_hits": ["lookalike"] if hard else [],
+            "hits": ["vraagt om: betaling"],
+            "raises": [{"before": "safe", "floor": "review", "reasons": ["vraagt om: betaling"], "hits": ["vraagt om: betaling"]}],
+            "display_risk": {"auth": {"spf": "pass", "dkim": "pass", "dmarc": dmarc}, "spam_score": -1.42},
+            "payment": {"changed": changed, "uncertain": uncertain, "anchor_status": "verified" if changed else "missing"},
+            "investigation": {
+                "id": f"inv-{uid}", "version": 1, "completed": True,
+                "checks": [{"source": "lokale betaalcontrole"}],
+                "summary": "Niet automatisch verlaagd; jij beslist.",
+                "verdict": "onbeslist",
+                "first": {"reasons": ["vraagt om: betaling"]},
+            },
+        }
+        self.query(
+            "INSERT INTO mail(mailbox,uidvalidity,uid,from_addr,from_domain,message_id,subject,first_seen,status,verdict,category,decision_evidence) "
+            "VALUES(%s,17,%s,%s,%s,%s,%s,%s,'classified','safe','bill',%s)",
+            (mailbox, uid, sender, sender.split("@", 1)[1], mid, subject, time.time(), json.dumps(ev)),
+        )
+        for iban, src in (obs_ibans if obs_ibans is not None else [(IBAN_FLEVO, "received_body")]):
+            self.query(
+                "INSERT INTO payment_observations(mailbox,from_addr,message_id,iban,body,source,anchor_status,observed_at) "
+                "VALUES(%s,%s,%s,%s,'body',%s,'missing',%s)",
+                (mailbox, sender, mid, iban, src, time.time()),
+            )
+        return self.mail(uid=uid, kind="review", mailbox=mailbox, addr=sender, mid=mid)
+
+    def test_portal_offers_and_commits_review_valid_anchor_atomically_and_shows_in_learning(self):
+        ident = self._seed_mail_decision(uid=101)
+        actor = decisions.actor_for(ROBIN, SECRET)
+
+        # GET detail as dokimasia_cards: review_valid_anchor offered with formatted IBAN
+        with closing(db("dokimasia_cards")) as conn:
+            d = decision_read.detail(conn, ACL, ROBIN, ident)
+        self.assertIsNotNone(d)
+        self.assertTrue(d["review_ready"])
+        self.assertIn("review_valid_anchor", d["choices"])
+        self.assertIn("NL02 ABNA 0123 4567 89", d["choices"]["review_valid_anchor"]["label"])
+        self.assertIn("IBAN deviation alert", d["choices"]["review_valid_anchor"]["text"])
+        self.assertEqual(d["anchor_candidate"]["iban"], IBAN_FLEVO)
+        # Existing 3 choices still intact (user can choose review_valid without anchoring)
+        self.assertIn("review_valid", d["choices"])
+        self.assertIn("review_self", d["choices"])
+
+        valid_basis = review_feedback.basis(SECRET, d, "review_valid_anchor", actor=actor)
+
+        # Tampered review_basis MUST be rejected as stale (no anchor written)
+        with closing(db("dokimasia_cards")) as conn:
+            bad_res = decisions.answer(
+                conn, acl=ACL, principal=ROBIN, key=SECRET,
+                decision_id=ident, version=1, action="review_valid_anchor",
+                review_basis="0" * 64,
+            )
+        self.assertEqual(bad_res["state"], "stale")
+        self.assertEqual(self.query("SELECT count(*) FROM payment_anchors"), [(0,)])
+
+        # Cross-mailbox attempt by PARTNER on ROBIN's decision MUST be denied (None)
+        with closing(db("dokimasia_cards")) as conn:
+            cross_res = decisions.answer(
+                conn, acl=ACL, principal=PARTNER, key=SECRET,
+                decision_id=ident, version=1, action="review_valid_anchor",
+                review_basis=valid_basis,
+            )
+        self.assertIsNone(cross_res)
+        self.assertEqual(self.query("SELECT count(*) FROM payment_anchors"), [(0,)])
+
+        # Valid POST by ROBIN commits anchor + review result + audit atomically
+        with closing(db("dokimasia_cards")) as conn:
+            ok_res = decisions.answer(
+                conn, acl=ACL, principal=ROBIN, key=SECRET,
+                decision_id=ident, version=1, action="review_valid_anchor",
+                review_basis=valid_basis,
+            )
+        self.assertEqual(ok_res["state"], "accepted")
+        self.assertEqual(ok_res["choice"], "review_valid_anchor")
+
+        anchors = self.query("SELECT mailbox, from_addr, iban, verified_by, source_message_id FROM payment_anchors")
+        self.assertEqual(len(anchors), 1)
+        self.assertEqual(anchors[0][0], "robin@example.com")
+        self.assertEqual(anchors[0][1], "ledenadministratie@vliegclub-flevo.nl")
+        self.assertEqual(anchors[0][2], IBAN_FLEVO)
+        self.assertTrue(anchors[0][3].startswith("portal:"))
+        self.assertEqual(anchors[0][4], "<flevo-18142@vliegclub-flevo.nl>")
+
+        audits = self.query("SELECT choice, result FROM decision_audit WHERE decision_id=%s", (ident,))
+        self.assertEqual(audits, [("review_valid_anchor", "anchored")])
+
+        # Portal Learning tab displays the active payment anchor (ACL-scoped!)
+        with closing(db("dokimasia_cards")) as conn:
+            data_robin = portal_read.learning_overview(conn, ["robin"])
+            data_partner = portal_read.learning_overview(conn, ["partner"])
+        self.assertEqual(len(data_robin["payment_anchors"]), 1)
+        self.assertEqual(data_robin["payment_anchors"][0]["iban"], IBAN_FLEVO)
+        self.assertEqual(data_partner["payment_anchors"], [])
+        html = portal_pages.learning(data_robin, ["robin"], "")
+        self.assertIn("Verified payment anchors (IBAN)", html)
+        self.assertIn("NL02 ABNA 0123 4567 89", html)
+
+    def test_candidate_blocked_on_changed_iban_hard_signal_bad_dmarc_multiple_or_attachment_ibans(self):
+        # 1. payment.changed=True (BEC IBAN swap) -> NEVER offered!
+        id_changed = self._seed_mail_decision(uid=201, mid="<m201@x.test>", changed=True)
+        # 2. hard=True -> NEVER offered!
+        id_hard = self._seed_mail_decision(uid=202, mid="<m202@x.test>", hard=True)
+        # 3. dmarc != 'pass' -> NEVER offered!
+        id_dmarc = self._seed_mail_decision(uid=203, mid="<m203@x.test>", dmarc="none")
+        # 4. Multiple IBANs -> NEVER offered!
+        id_multi = self._seed_mail_decision(
+            uid=204, mid="<m204@x.test>",
+            obs_ibans=[(IBAN_FLEVO, "received_body"), (IBAN_OTHER, "received_body")],
+        )
+        # 5. Quoted/uncertain -> NEVER offered!
+        id_uncertain = self._seed_mail_decision(uid=205, mid="<m205@x.test>", uncertain=True)
+
+        with closing(db("dokimasia_cards")) as conn:
+            for ident in (id_changed, id_hard, id_dmarc, id_multi, id_uncertain):
+                d = decision_read.detail(conn, ACL, ROBIN, ident)
+                self.assertNotIn("review_valid_anchor", d["choices"], f"should not offer anchor for {ident}")
+                # Direct SQL call to SECURITY DEFINER function must also return False!
+                with conn, conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT dokimasia.portal_verify_payment_anchor(%s,%s,%s,%s)",
+                        (ident, "robin@example.com", IBAN_FLEVO, "actor-test"),
+                    )
+                    self.assertFalse(cur.fetchone()[0], f"SQL function must reject {ident}")
+
+    def test_dokimasia_cards_cannot_insert_payment_anchors_directly_or_spoof_iban(self):
+        ident = self._seed_mail_decision(uid=301, mid="<m301@x.test>")
+
+        # Direct INSERT into payment_anchors as dokimasia_cards MUST fail with InsufficientPrivilege
+        with closing(db("dokimasia_cards")) as conn:
+            with self.assertRaises(psycopg2.errors.InsufficientPrivilege):
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "INSERT INTO dokimasia.payment_anchors(mailbox,from_addr,iban,verified_by,source_message_id,verified_at) "
+                        "VALUES('robin@example.com','a@b.test',%s,'spoof','<m>',1)",
+                        (IBAN_FLEVO,),
+                    )
+            conn.rollback()
+
+            # Calling portal_verify_payment_anchor with a DIFFERENT IBAN than observed MUST return False
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT dokimasia.portal_verify_payment_anchor(%s,%s,%s,%s)",
+                    (ident, "robin@example.com", IBAN_OTHER, "actor-test"),
+                )
+                self.assertFalse(cur.fetchone()[0])
+
+            # Calling with mismatched mailbox MUST return False
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT dokimasia.portal_verify_payment_anchor(%s,%s,%s,%s)",
+                    (ident, "partner@example.com", IBAN_FLEVO, "actor-test"),
+                )
+                self.assertFalse(cur.fetchone()[0])
+
+        self.assertEqual(self.query("SELECT count(*) FROM payment_anchors"), [(0,)])
+
+    def test_bootstrap_cli_list_and_approve_writes_anchor_and_audit(self):
+        self._seed_mail_decision(uid=401, mid="<m401@vliegclub-flevo.nl>")
+        with closing(db()) as conn:
+            store = Store(conn.dsn)
+        self.addCleanup(store.close)
+
+        items = anchor_cli.list_unanchored(store, "robin@example.com")
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["from_addr"], "ledenadministratie@vliegclub-flevo.nl")
+        self.assertEqual(items[0]["iban"], IBAN_FLEVO)
+
+        # Invalid IBAN rejected
+        with self.assertRaises(ValueError):
+            anchor_cli.approve_anchor(
+                store,
+                mailbox="robin@example.com",
+                from_addr="ledenadministratie@vliegclub-flevo.nl",
+                iban="NL00INVALID0000",
+                source_mid="<m401@vliegclub-flevo.nl>",
+                by="Robin",
+            )
+
+        res = anchor_cli.approve_anchor(
+            store,
+            mailbox="robin@example.com",
+            from_addr="ledenadministratie@vliegclub-flevo.nl",
+            iban=IBAN_FLEVO,
+            source_mid="<m401@vliegclub-flevo.nl>",
+            by="Robin",
+        )
+        self.assertEqual(res["status"], "approved")
+        self.assertTrue(res["audit_written"])
+        self.assertEqual(anchor_cli.list_unanchored(store, "robin@example.com"), [])
+        audits = self.query("SELECT actor, choice FROM decision_audit WHERE choice='verify_payment_anchor'")
+        self.assertEqual(audits, [("cli:Robin", "verify_payment_anchor")])
+
+    def test_research_rows_do_not_crash_anchor_candidate_and_first_party_qr_projects_in_explanation(self):
+        # Blocker 2: insert a real kind='research' decision with plain integer source_id='42'
+        self.query(
+            "INSERT INTO escalations(id,created_at,mailbox,message_id,from_addr,status) "
+            "VALUES(42,1,'robin@example.com','<res-42@example.test>','sender@example.test','queued')"
+        )
+        with closing(db("dokimasia_research_ready")) as rconn:
+            decisions.publish_research(
+                rconn, mailbox="robin@example.com", case=42, version=1,
+                report={"summary": "Test research", "findings": ["Finding"]},
+            )
+        ident = self._seed_mail_decision(uid=501, mid="<m501@x.ai>", sender="noreply@x.ai", obs_ibans=[])
+        # Update decision_evidence with qr_hosts_first_party to verify Warning 1 projection
+        raw_ev, = self.query("SELECT decision_evidence FROM mail WHERE mailbox='robin@example.com' AND uid=501")[0]
+        ev = json.loads(raw_ev)
+        ev["qr_hosts_first_party"] = ["assets.x.ai"]
+        self.query(
+            "UPDATE mail SET decision_evidence=%s WHERE mailbox='robin@example.com' AND uid=501",
+            (json.dumps(ev),),
+        )
+        with closing(db("dokimasia_cards")) as conn:
+            with conn, conn.cursor() as cur:
+                # Querying the view directly across all rows MUST NOT raise DataError (22P02)
+                cur.execute("SELECT decision_id, iban FROM dokimasia.portal_payment_anchor_candidate")
+                self.assertEqual(cur.fetchall(), [])
+            d = decision_read.detail(conn, ACL, ROBIN, ident)
+        self.assertIsNotNone(d)
+        self.assertEqual(d["evidence"].get("qr_hosts_first_party"), ["assets.x.ai"])
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+from tests.instance_fixture import module_hooks as _inst_hooks
+setUpModule, tearDownModule = _inst_hooks()

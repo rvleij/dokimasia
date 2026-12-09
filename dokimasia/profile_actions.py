@@ -1,0 +1,841 @@
+"""P1 intake and durable flag executor. The pilot never calls the legacy mover."""
+from contextlib import closing
+import json
+import logging
+from pathlib import Path
+import re
+from typing import Any
+
+import psycopg2
+from psycopg2.extras import Json, RealDictCursor
+
+from .actions import FLAG_COLOURS, ALL_BITS, dokimasia_keyword_for, thunderbird_label_for
+from .policy import DEFAULT_QUARANTINE_FOLDER, KNOWN_QUARANTINE_FOLDERS
+from . import decisions, profile_observation as obs, review_feedback
+from .features import registrable_domain
+
+log = logging.getLogger(__name__)
+BOUND = {'ordinary', 'shape_only', 'profile_delta'}
+VERSION = 'profile_action_v1'
+
+
+def set_phase(cur, mailbox, mode, actor, reason):
+    if not mailbox or '@' not in mailbox or mode not in ('card_only', 'flag_only') or not actor.strip() or not reason.strip():
+        raise ValueError('invalid pilot phase change')
+    # Caller owns this short transaction; a successful acquire proves no
+    # live executor holds this mailbox. Never overwrite an earlier policy.
+    cur.execute('SELECT pg_try_advisory_xact_lock(hashtextextended(%s,0)) AS acquired',
+                (f'profile-action:{mailbox}',))
+    if not cur.fetchone()['acquired']:
+        raise RuntimeError('executor busy; stop not yet confirmed')
+    current = policy(cur, mailbox)
+    if current['mode'] == mode:
+        return current
+    cur.execute('''SELECT EXISTS (SELECT FROM profile_action_outbox WHERE mailbox=%s
+                    AND status IN ('applying','copy_verified','uncertain')) AS unresolved''', (mailbox,))
+    if cur.fetchone()['unresolved'] and mode == 'flag_only':
+        raise RuntimeError('unreconciled actions; cannot enable writes')
+    cur.execute('INSERT INTO profile_action_policy(mailbox,mode,actor,reason) VALUES(%s,%s,%s,%s) RETURNING policy_id,mode',
+                (mailbox, mode, actor, reason))
+    return cur.fetchone()
+
+
+def report(cur, mailbox, start, end):
+    cur.execute('''SELECT d.id AS decision_id,s.observation_id,s.reason AS source_reason,
+                        a.action_id,a.ordinary_action,a.effective_action,a.status,r.reason AS execution_reason,
+                        r.proof->'copy_verified' AS copy_verified,r.proof->'source_absent' AS source_absent
+                   FROM profile_decision_source s JOIN decision d ON d.profile_source_key=s.source_key AND d.mailbox=s.mailbox
+                   LEFT JOIN profile_action_outbox a ON a.decision_id=d.id AND a.version='profile_action_v1'
+                   LEFT JOIN profile_action_receipt r ON r.action_id=a.action_id
+                   WHERE s.mailbox=%s AND s.recorded_at >= %s AND s.recorded_at < %s ORDER BY d.id''',
+                (mailbox,start,end))
+    rows = [dict(row) for row in cur.fetchall()]
+    state = dict(policy(cur, mailbox))
+    return {'version': VERSION, 'policy': state, 'cards': len(rows),
+            'cards_with_confirmed_action': sum(r['status']=='succeeded' for r in rows),
+            'confirmed_moves': sum(r['execution_reason']=='moved_verified' for r in rows),
+            'uncertain': sum(r['status']=='uncertain' for r in rows), 'rows': rows}
+
+
+def sender_ok(sender):
+    return bool(re.fullmatch(r'[^@\s<>\x00-\x1f\x7f]+@[^@\s<>\x00-\x1f\x7f]+', sender or ''))
+
+
+def source_digest(row, snapshot):
+    if not row or row['status'] != 'classified' or not sender_ok(row['from_addr']):
+        return None
+    return review_feedback.digest(['profile_decision_source_v1', snapshot, row['from_addr'], row['message_id'] or None])
+
+
+def policy(cur, mailbox):
+    cur.execute('''SELECT p.policy_id,p.mode FROM profile_action_policy p JOIN profile_scope s USING(mailbox)
+                   WHERE p.mailbox=%s AND s.active AND s.cutoff<=clock_timestamp()
+                   ORDER BY p.policy_id DESC LIMIT 1''', (mailbox,))
+    return cur.fetchone() or {'policy_id': None, 'mode': 'card_only'}
+
+
+def _conflict(cur, mailbox, ident):
+    cur.execute("SELECT EXISTS(SELECT FROM profile_reconciliation WHERE mailbox=%s AND observation_id=%s "
+                "AND reason IN ('source_identity_conflict','action_source_replay_conflict')) AS conflict", (mailbox, ident))
+    return cur.fetchone()['conflict']
+
+
+def _identity(cur, mailbox, uv, uid, ident):
+    return (ident is not None and obs._alias(cur, mailbox, ('INBOX', uv, uid)) == ident
+            and not _conflict(cur, mailbox, ident))
+
+
+def daemon_manifest():
+    try:
+        data = json.loads(Path('/app/build-manifest.json').read_text())['components']['daemon']['sha']
+        return data if re.fullmatch(r'[a-f0-9]{64}', data) else None
+    except (OSError, KeyError, ValueError, TypeError):
+        return None
+
+
+def _grant(cur, mailbox, ident, *, grant_id=None):
+    """Operator grant plus a current, pre-delivery exact P0 spam match.
+
+    Review, seven-day cohort and real-mail authorization are operator prerequisites
+    for recording the grant. A grant cannot override identity, evidence or vetoes.
+    """
+    manifest = daemon_manifest()
+    if not manifest:
+        return None
+    cur.execute("SELECT to_regclass('profile_manual_correction') IS NOT NULL AS installed")
+    correction = '''AND NOT EXISTS (SELECT FROM profile_manual_correction x JOIN profile_action_outbox a
+                   ON (a.mailbox,a.action_id)=(x.mailbox,x.original_action_id)
+                  WHERE e.source_contract='review_v4' AND (a.mailbox,a.decision_id)=(e.mailbox,e.decision_id))''' if cur.fetchone()['installed'] else ''
+    cur.execute('''SELECT g.grant_id,g.effect,g.evidence_id FROM profile_action_grant g
+        JOIN profile_delivery d ON d.mailbox=g.mailbox AND d.observation_id=%(ident)s
+        JOIN profile_scope scope ON scope.mailbox=d.mailbox AND scope.active
+            AND scope.delivery_namespace=d.source_namespace
+        JOIN LATERAL (SELECT * FROM profile_observation o WHERE o.mailbox=d.mailbox AND o.observation_id=d.observation_id
+            ORDER BY snapshot_id DESC LIMIT 1) o ON true
+        JOIN profile_match_shadow m ON m.snapshot_id=o.snapshot_id AND m.result='would_flag_spam'
+        JOIN profile_evidence e ON e.evidence_id=g.evidence_id AND e.mailbox=g.mailbox
+        JOIN profile_observation ref ON ref.snapshot_id=e.snapshot_id
+        WHERE g.mailbox=%(box)s AND g.daemon_manifest=%(manifest)s
+          AND (%(grant)s IS NULL OR g.grant_id=%(grant)s)
+          AND o.quality='vergelijkbaar' AND o.veto IS NULL AND e.verdict='spam' AND e.support='explicit'
+          AND g.evidence_id=ANY(m.evidence_ids) AND o.sender_digest=g.sender_digest AND ref.sender_digest=g.sender_digest
+          AND o.comparison_version=g.comparison_version AND o.comparison_digest=g.comparison_digest
+          AND ref.comparison_version=g.comparison_version AND ref.comparison_digest=g.comparison_digest
+          AND d.delivered_at >= GREATEST(g.begins_at,g.recorded_at,clock_timestamp()-interval '10 minutes')
+          AND d.delivered_at <= clock_timestamp() AND clock_timestamp()<g.ends_at
+          AND NOT EXISTS (SELECT FROM profile_action_grant_stop s WHERE s.grant_id=g.grant_id)
+          AND NOT EXISTS (SELECT FROM profile_evidence_stop s
+            LEFT JOIN profile_evidence se ON se.mailbox=s.mailbox AND se.evidence_id=s.evidence_id
+            LEFT JOIN profile_observation so ON so.snapshot_id=se.snapshot_id
+            WHERE s.mailbox=g.mailbox AND s.effective_at<=clock_timestamp()
+              AND (s.evidence_id=g.evidence_id OR
+                   (COALESCE(s.sender_digest,so.sender_digest),COALESCE(s.comparison_version,so.comparison_version),
+                    COALESCE(s.comparison_digest,so.comparison_digest))=(g.sender_digest,g.comparison_version,g.comparison_digest)))
+          AND NOT EXISTS (SELECT FROM profile_evidence other JOIN profile_observation c ON c.snapshot_id=other.snapshot_id
+            WHERE other.mailbox=g.mailbox AND other.verdict='valid' AND other.support IN ('explicit','sent_reply')
+              AND (c.sender_digest,c.comparison_version,c.comparison_digest)=(g.sender_digest,g.comparison_version,g.comparison_digest))
+          AND NOT EXISTS (SELECT FROM profile_reconciliation r WHERE r.mailbox=g.mailbox
+              AND r.observation_id=e.observation_id AND r.reason='source_identity_conflict')
+          AND (g.effect='flag' OR EXISTS (SELECT FROM pg_constraint WHERE conrelid=to_regclass('decision_review_result')
+              AND conname='decision_review_result_contract_check' AND convalidated))
+          ''' + correction + '''
+        ORDER BY (g.effect='move') DESC,g.grant_id DESC LIMIT 1''',
+        {'box': mailbox, 'ident': ident, 'manifest': manifest, 'grant': grant_id})
+    return cur.fetchone()
+
+
+def shadow_delta(observer, ident):
+    if observer is None or ident is None:
+        return False
+    def read(cur, mailbox):
+        cur.execute('''SELECT m.result FROM profile_match_shadow m JOIN profile_observation s
+                       USING (mailbox,observation_id,snapshot_id) WHERE m.mailbox=%s AND m.observation_id=%s
+                       AND m.snapshot_id = (SELECT max(snapshot_id) FROM profile_observation
+                                               WHERE mailbox=%s AND observation_id=%s)''',
+                    (mailbox, ident, mailbox, ident))
+        return (cur.fetchone() or {}).get('result') == 'different_from_confirmed'
+    return bool(observer.run(read))
+
+
+def intake(cur, *, mailbox, uv, uid, ident, snapshot, dossier, action, colour, weak, delta,
+           want_card, may_flag, may_move=False):
+    """Caller owns the ledger transaction and sender lock. No network here."""
+    cur.execute("SELECT to_regclass('profile_decision_source') IS NOT NULL AS installed")
+    if not cur.fetchone()['installed']:
+        raise RuntimeError('profile action schema not installed')
+    grant = (_grant(cur, mailbox, ident) if ident is not None and may_flag and not any(
+              dossier.get(k) for k in ('protected', 'hard','covered_hard','payment_change')) else None)
+    if grant and grant['effect'] == 'move' and not may_move:
+        grant = None
+    if not (want_card or weak or delta or grant):
+        return None
+    # Freeze alias admission against the P0 binder. An unqualified receiver-side
+    # source is fine for an exact INBOX occurrence, not for learning or moves.
+    cur.execute('SELECT 1 FROM profile_scope WHERE mailbox=%s FOR UPDATE', (mailbox,))
+    if not cur.fetchone():
+        raise RuntimeError('profile action scope not installed')
+    if not isinstance(uv, int) or uv < 1:
+        obs.audit(cur, mailbox, 'action_source_generation_unavailable', review_feedback.digest([uid, snapshot]))
+        return None
+    row = decisions._mail_source(cur, mailbox, uv, uid)
+    digest = source_digest(row, snapshot)
+    binding = _identity(cur, mailbox, uv, uid, ident)
+    reason = ('source_conflict' if ident is not None and not binding else 'source_unbound' if not binding
+              else 'sender_unbound' if digest is None or not dossier.get('sender_unique') else 'shape_only' if weak
+              else 'profile_delta' if delta and action == 'none' else 'ordinary')
+    alias = f'{uv}:{uid}'
+    cur.execute('''SELECT d.id,s.uidvalidity,s.uid,s.snapshot_digest FROM profile_decision_source s
+                   LEFT JOIN decision d ON d.mailbox=s.mailbox AND d.profile_source_key=s.source_key
+                   WHERE s.mailbox=%s AND (s.observation_id=%s OR (s.uidvalidity,s.uid)=(%s,%s))''',
+                (mailbox, ident, uv, uid))
+    existing = cur.fetchall()
+    if existing:
+        if (len(existing) == 1 and (existing[0]['uidvalidity'],existing[0]['uid'],existing[0]['snapshot_digest'])
+                == (uv,uid,snapshot)):
+            return existing[0]['id']
+        obs.audit(cur, mailbox, 'action_source_replay_conflict', review_feedback.digest([alias,snapshot]), ident)
+        return None
+    # Never convert a historical decision or its receipts to the new contract.
+    if decisions._question(cur, mailbox, 'mail', alias, 1):
+        obs.audit(cur, mailbox, 'action_historical_question', review_feedback.digest([alias,snapshot]), ident)
+        return None
+    cur.execute('''INSERT INTO profile_decision_source(mailbox,observation_id,uidvalidity,uid,snapshot_digest,reason,dossier)
+                   VALUES(%s,%s,%s,%s,%s,%s,%s) RETURNING source_key''',
+                (mailbox, ident if binding else None, uv, uid, snapshot, reason, Json(dossier)))
+    source_key = cur.fetchone()['source_key']
+    cur.execute('''INSERT INTO decision(mailbox,kind,source_id,source_version,source_digest,source_folder,
+                        profile_source_key,published_at,deadline)
+                   VALUES(%s,'mail',%s,1,%s,'INBOX',%s,statement_timestamp(),
+                          statement_timestamp()+interval '7 days') RETURNING id''',
+                (mailbox, alias, digest or snapshot, source_key))
+    decision_id = cur.fetchone()['id']
+    state = policy(cur, mailbox)
+    if (reason in BOUND and obs.mid_digest(row['message_id']) and may_flag
+            and (grant or (not weak and action != 'none' and colour in FLAG_COLOURS))
+            and state['mode'] == 'flag_only'):
+        eff_action = grant['effect'] if grant else 'flag'
+        eff_colour = 'orange' if grant else (colour if colour in FLAG_COLOURS else 'orange')
+        eff_reason = 'explicit_match' if grant else 'ordinary'
+        cur.execute('''INSERT INTO profile_action_outbox(mailbox,decision_id,source_key,ordinary_action,
+                        effective_action,policy_id,colour,reason,grant_id,evidence_id) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)''',
+                    (mailbox, decision_id, source_key, action, eff_action, state['policy_id'],
+                     eff_colour, eff_reason, grant and grant['grant_id'], grant and grant['evidence_id']))
+    return decision_id
+
+
+def notice(cur, *, mailbox, ident, kind, text, sender_name):
+    """Existing notice lane, no synthetic alert or new recipient for a silent card."""
+    if kind not in ('high', 'review'):
+        ident = None
+    cur.execute("SELECT to_regclass('decision_notice_batch') IS NOT NULL AS installed")
+    notices = cur.fetchone()['installed']
+    if ident is not None:
+        cur.execute('SELECT alert_id FROM decision WHERE mailbox=%s AND id=%s FOR UPDATE', (mailbox, ident))
+        if cur.fetchone()['alert_id'] is not None:
+            return
+    cur.execute('''INSERT INTO alerts(created_at,kind,text,mailbox,decision_candidate)
+                   VALUES(extract(epoch FROM clock_timestamp()),%s,%s,%s,%s) RETURNING id''',
+                (kind, text, mailbox, notices and ident is not None))
+    alert = cur.fetchone()['id']
+    if ident is not None and notices:
+        cur.execute('UPDATE decision SET alert_id=%s,notice_sender=%s WHERE mailbox=%s AND id=%s',
+                    (alert, (sender_name or '')[:161], mailbox, ident))
+    elif ident is not None:
+        cur.execute('UPDATE decision SET alert_id=%s WHERE mailbox=%s AND id=%s', (alert, mailbox, ident))
+
+
+def _event(cur, action, event, details):
+    cur.execute('INSERT INTO profile_action_event(action_id,event,details) VALUES(%s,%s,%s)',
+                (action, event, Json(details)))
+
+
+def _stage(cur, action, status, stage, proof):
+    cur.execute('UPDATE profile_action_outbox SET status=%s,stage=%s,proof=%s WHERE action_id=%s',
+                (status, stage, Json(proof), action))
+    _event(cur, action, stage, proof)
+
+
+def _finish(cur, action, status, reason, proof):
+    cur.execute('INSERT INTO profile_action_receipt(action_id,status,reason,proof) VALUES(%s,%s,%s,%s)',
+                (action, status, reason, Json(proof)))
+    cur.execute('UPDATE profile_action_outbox SET status=%s WHERE action_id=%s', (status, action))
+    _event(cur, action, reason, {'status': status, **proof})
+
+
+def _gate(cur, mailbox, a, cfg):
+    if (policy(cur, mailbox) != {'policy_id': a['policy_id'], 'mode': 'flag_only'}
+            or cfg.actions.mode == 'dark' or not cfg.actions.flag_review):
+        return 'policy_stopped'
+    if not _identity(cur, mailbox, a['uidvalidity'], a['uid'], a['observation_id']):
+        return 'source_conflict'
+    if not obs.mid_digest(a['message_id']) or source_digest(a, a['snapshot_digest']) != a['source_digest']:
+        return 'source_unbound'
+    if a['from_addr'] in cfg.trusted_senders or a['protected']:
+        return 'protected_contact'
+    dossier = a.get('dossier') or {}
+    high_risk_quarantine = (
+        a['grant_id'] is None
+        and a['effective_action'] == 'move'
+        and (int(dossier.get('level') or 0) >= 3 or bool(dossier.get('high_confidence_hard')))
+        and not dossier.get('protected')
+    )
+    if a['grant_id'] is not None:
+        if any(dossier.get(k) for k in ('hard','covered_hard','payment_change','protected')):
+            return 'risk_veto'
+        grant = _grant(cur, mailbox, a['observation_id'], grant_id=a['grant_id'])
+        if not grant or (grant['effect'], grant['evidence_id']) != (a['effective_action'], a['evidence_id']):
+            return 'grant_not_current'
+    if a['effective_action']=='move' and (
+        (a['grant_id'] is None and not high_risk_quarantine)
+        or cfg.actions.mode != 'move'
+        or cfg.folders.review not in KNOWN_QUARANTINE_FOLDERS
+    ):
+        return 'move_not_enabled'
+    cur.execute('''SELECT EXISTS (SELECT FROM card_action WHERE mailbox=%s AND addr=%s AND mid=%s
+                                   AND used_at IS NOT NULL AND action IN ('hold','junk')) AS held''',
+                (mailbox, a['from_addr'], a['message_id']))
+    return 'human_hold' if cur.fetchone()['held'] else None
+
+
+def _run_flag(db, cur, box, cfg, a):
+    action = a['action_id']
+    uv, uid = a['uidvalidity'], a['uid']
+    marker = f'MGAction{action}'
+    level = int((a.get('dossier') or {}).get('level') or 0) or None
+    mg_kw = dokimasia_keyword_for(level, a['colour'])
+    flags = [r'\Flagged', *FLAG_COLOURS[a['colour']], mg_kw, marker]
+    if getattr(cfg.actions, 'thunderbird_labels', False) is True:
+        flags.append(thunderbird_label_for(level, a['colour']))
+    proof = {'uidvalidity': uv, 'uid': uid, 'requested': flags}
+    recovering = a['action_status'] == 'applying'
+    try:
+        before = box.profile_probe('INBOX', uv, uid, readonly=recovering)
+    except Exception as exc:
+        log.warning('profile flag probe failed (%s)', type(exc).__name__)
+        before = None
+    def conclude(status, reason):
+        with db:
+            _finish(cur, action, status, reason, proof)
+    if before is None or before.digest != a['snapshot_digest']:
+        return conclude('uncertain' if recovering else 'no_effect', 'source_not_verified')
+    current = {value.lower() for value in before.flags}
+    wanted = {value.lower() for value in flags}
+    colour_bits = {value.lower() for value in ALL_BITS}
+    def owns_flag(values):
+        return wanted <= values and colour_bits & wanted == colour_bits & values
+    if recovering:
+        verified = owns_flag(current)
+        return conclude('succeeded' if verified else 'uncertain', 'flag_verified' if verified else 'ack_unknown')
+    if current & {x.lower() for x in (r'\Flagged', *ALL_BITS, marker)}:
+        return conclude('no_effect', 'existing_human_flag')
+    if r'\deleted' in current:
+        return conclude('no_effect', 'source_deleted')
+    if not before.writable_flags:
+        return conclude('no_effect', 'conditional_flags_unavailable')
+    proof['modseq'] = before.modseq
+    with db:
+        veto = _gate(cur, cfg.imap.mailbox, a, cfg)
+        if veto:
+            _finish(cur, action, 'no_effect', veto, proof)
+            return
+        _stage(cur, action, 'applying', 'flag', proof)
+    # An exception/interruption from this point is NEVER retried as a write.
+    # Recovery reads the exact source and the per-intent persistent keyword.
+    try:
+        result = box.profile_flag(uid, before.modseq, flags)
+        after = box.profile_probe('INBOX', uv, uid, readonly=True)
+    except Exception as exc:
+        log.warning('profile flag acknowledgement unavailable (%s)', type(exc).__name__)
+        return
+    if after and after.digest == a['snapshot_digest'] and owns_flag({v.lower() for v in after.flags}):
+        conclude('succeeded', 'flag_verified')
+    elif result == 'modified':
+        conclude('no_effect', 'flags_changed')
+    elif result == 'rejected':
+        conclude('failed', 'store_rejected')
+    else:
+        conclude('uncertain', 'ack_unknown')
+
+
+def _run_move(db, cur, box, cfg, a):
+    """COPYUID and exact readback precede a durable checkpoint, always.
+
+    A resumed attempt is read-only, even if a source still appears present.
+    Never infer ownership from a Message-ID hit or reissue an unknown COPY.
+    """
+    action, uv, uid = a['action_id'], a['uidvalidity'], a['uid']
+    target_folder = (cfg.folders.review or DEFAULT_QUARANTINE_FOLDER).strip() or DEFAULT_QUARANTINE_FOLDER
+    proof = dict(a['proof'] or {}, uidvalidity=uv, uid=uid, target_folder=target_folder)
+    digest = a['snapshot_digest']
+
+    def finish(status, reason):
+        with db:
+            _finish(cur, action, status, reason, proof)
+
+    def dest_ok():
+        folder = proof.get('target_folder') or target_folder
+        dest = box.profile_probe(folder, proof['dest_validity'], proof['dest_uid'], readonly=True)
+        return bool(dest and dest.digest == digest)
+
+    def reconcile():
+        try:
+            copied = 'dest_uid' in proof and dest_ok()
+            src = box.profile_probe('INBOX', uv, uid, readonly=True) if copied else None
+        except Exception:
+            return finish('uncertain', 'move_readback_unavailable')
+        proof.update(copy_verified=bool(copied), source_absent=bool(copied and src is None))
+        if copied and src is None and a['stage'] == 'expunge':
+            return finish('succeeded', 'moved_verified')
+        return finish('uncertain', 'source_not_confirmed' if copied else 'copy_not_verified')
+
+    if a['action_status'] != 'pending':
+        return reconcile()
+    try:
+        before = box.profile_probe('INBOX', uv, uid, readonly=False)
+    except Exception:
+        return finish('no_effect', 'source_not_verified')
+    before_flags_low = {v.lower() for v in before.flags} if before else set()
+    if (not before or before.digest != digest or not before.writable_flags
+            or {r'\deleted', r'\flagged'} & before_flags_low):
+        return finish('no_effect', 'source_not_verified')
+    # Unread guard: if the human already opened the message (\Seen), fall back to flagging in INBOX.
+    if r'\seen' in before_flags_low and a['grant_id'] is None:
+        return _run_flag(db, cur, box, cfg, a)
+    with db:
+        veto = _gate(cur, cfg.imap.mailbox, a, cfg)
+        if veto:
+            _finish(cur, action, 'no_effect', veto, proof)
+            return
+        _stage(cur, action, 'applying', 'copy', proof)
+    try:
+        if hasattr(box, 'ensure_folder') and box.ensure_folder(target_folder) is False:
+            return finish('uncertain', 'folder_create_failed')
+        import inspect
+        if 'destination' in inspect.signature(box.profile_copy).parameters:
+            mapping = box.profile_copy(uid, destination=target_folder)
+        else:
+            mapping = box.profile_copy(uid)
+        if not mapping:
+            return finish('uncertain', 'copyuid_unverified')
+        proof.update(dest_validity=mapping[0], dest_uid=mapping[1])
+        if not dest_ok():
+            return finish('uncertain', 'copy_not_verified')
+    except (OSError, RuntimeError) as exc:
+        log.warning('profile COPY readback unavailable (%s)', type(exc).__name__)
+        return
+    proof['copy_verified'] = True
+    with db:
+        if not obs.scope(cur, cfg.imap.mailbox, lock=True):
+            _finish(cur, action, 'uncertain', 'policy_stopped', proof)
+            return
+        alias = (target_folder, proof['dest_validity'], proof['dest_uid'])
+        obs._bind(cur, cfg.imap.mailbox, alias, a['observation_id'])
+        if obs._alias(cur, cfg.imap.mailbox, alias) != a['observation_id']:
+            _finish(cur, action, 'uncertain', 'target_alias_conflict', proof)
+            return
+        _stage(cur, action, 'copy_verified', 'copy', proof)
+    try:
+        source = box.profile_probe('INBOX', uv, uid, readonly=False)
+    except Exception:
+        return finish('uncertain', 'source_not_confirmed')
+    if (not source or source.digest != digest or not source.writable_flags
+            or source.modseq != before.modseq or r'\deleted' in {v.lower() for v in source.flags}):
+        return finish('uncertain', 'source_not_confirmed')
+    with db:
+        veto = _gate(cur, cfg.imap.mailbox, a, cfg)
+        if veto:
+            _finish(cur, action, 'uncertain', veto, proof)
+            return
+        _stage(cur, action, 'applying', 'cleanup', proof)
+    # Store and expunge are distinct steps. The only deletion possible is this
+    # exact UID with a committed, verified target copy and an active grant or quarantine plan.
+    if box.profile_flag(uid, source.modseq, [r'\Deleted']) != 'accepted':
+        return finish('uncertain', 'cleanup_store_not_confirmed')
+    if not dest_ok():
+        return finish('uncertain', 'copy_not_verified')
+    source = box.profile_probe('INBOX', uv, uid, readonly=False)
+    if not source or source.digest != digest or r'\deleted' not in {v.lower() for v in source.flags}:
+        return finish('uncertain', 'cleanup_store_not_confirmed')
+    with db:
+        veto = _gate(cur, cfg.imap.mailbox, a, cfg)
+        if veto:
+            _finish(cur, action, 'uncertain', veto, proof)
+            return
+        _stage(cur, action, 'applying', 'expunge', proof)
+    box.profile_uid_expunge(uid)
+    a['stage'] = 'expunge'
+    return reconcile()
+
+
+def _manual_block(cur, a):
+    """Project one reason under the shared decision-mail sender lock."""
+    action, mailbox, sender = (a[k] for k in ('action_id', 'mailbox', 'manual_sender'))
+    cur.execute('''SELECT kind,kind_source,approved_by,approved_at,profile_block_owner FROM contact
+                   WHERE mailbox=%s AND addr=%s FOR UPDATE''', (mailbox, sender))
+    existing = cur.fetchone()
+    anchor = existing['profile_block_owner'] if existing else None
+    if anchor is None:
+        anchor = action
+        prior = existing or dict(kind='onbekend', kind_source='harvest', approved_by=None, approved_at=None)
+        cur.execute('''INSERT INTO profile_manual_block_group(anchor,mailbox,sender,old_kind,old_source,
+                       old_approver,old_approved_at) VALUES(%s,%s,%s,%s,%s,%s,%s)''',
+                    (anchor, mailbox, sender, prior['kind'], prior['kind_source'], prior['approved_by'],
+                     prior['approved_at']))
+        cur.execute('''INSERT INTO contact(mailbox,addr,dom,kind,kind_source,approved_by,approved_at,
+                       first_seen,last_seen,profile_block_owner)
+                       VALUES(%s,%s,%s,'geblokkeerd','human','card',now(),now(),now(),%s)
+                       ON CONFLICT(mailbox,addr) DO UPDATE SET kind=EXCLUDED.kind,
+                        kind_source=EXCLUDED.kind_source,approved_by=EXCLUDED.approved_by,
+                        approved_at=EXCLUDED.approved_at,profile_block_owner=EXCLUDED.profile_block_owner
+                       WHERE contact.profile_block_owner IS NULL
+                        AND (contact.kind,contact.kind_source,contact.approved_by,contact.approved_at)
+                            IS NOT DISTINCT FROM (%s,%s,%s,%s)''',
+                    (mailbox, sender, registrable_domain(sender.rpartition('@')[2]) or None, anchor,
+                     *(tuple(prior[k] for k in ('kind','kind_source','approved_by','approved_at'))
+                                                if existing else (None, None, None, None))))
+        if cur.rowcount != 1:
+            raise RuntimeError('contact changed during manual block projection')
+    cur.execute('''INSERT INTO profile_manual_block_reason(action_id,anchor,mailbox,sender)
+                   VALUES(%s,%s,%s,%s)''', (action, anchor, mailbox, sender))
+
+
+def _manual_correct(cur, a):
+    """Append a correction, then conditionally restore ONLY the owned label."""
+    original, correction, mailbox, sender = (a[k] for k in ('original_action_id', 'action_id',
+                                                            'mailbox', 'manual_sender'))
+    cur.execute('''INSERT INTO profile_manual_correction(original_action_id,correction_action_id,mailbox)
+                   VALUES(%s,%s,%s)''', (original, correction, mailbox))
+    cur.execute('''SELECT g.* FROM profile_manual_block_reason b JOIN profile_manual_block_group g
+                   USING(anchor,mailbox,sender) WHERE b.action_id=%s AND b.mailbox=%s AND b.sender=%s''',
+                (original, mailbox, sender))
+    group = cur.fetchone()
+    if not group:
+        return 'no_owned_block'
+    cur.execute('SELECT profile_block_owner FROM contact WHERE mailbox=%s AND addr=%s FOR UPDATE', (mailbox, sender))
+    label = cur.fetchone()
+    if not label or label['profile_block_owner'] != group['anchor']:
+        return 'later_label_retained'
+    cur.execute('''SELECT 1 FROM profile_manual_block_reason b LEFT JOIN profile_manual_correction c
+                   ON (c.mailbox,c.original_action_id)=(b.mailbox,b.action_id)
+                   WHERE b.anchor=%s AND c.original_action_id IS NULL LIMIT 1''', (group['anchor'],))
+    if cur.fetchone():
+        return 'other_reason_remains'
+    cur.execute('''UPDATE contact SET kind=%s,kind_source=%s,approved_by=%s,approved_at=%s,profile_block_owner=NULL
+                   WHERE mailbox=%s AND addr=%s AND profile_block_owner=%s''',
+                (group['old_kind'], group['old_source'], group['old_approver'], group['old_approved_at'],
+                 mailbox, sender, group['anchor']))
+    return 'prior_label_restored' if cur.rowcount == 1 else 'later_label_retained'
+
+
+def _manual_move(box, a, *, gate, checkpoint, finish):
+    """One UIDPLUS move. Checkpoints must commit before any subsequent write.
+
+    Once COPY might have been sent, restart may only read back exact evidence.
+    In particular neither a header match nor a source still marked Deleted is
+    permission to repeat an IMAP write.
+    """
+    source, uv, uid = a['source_folder'], a['uidvalidity'], a['uid']
+    direction = a['effective_action']
+    target = {'spam_to_junk': 'Junk', 'restore_inbox': 'INBOX'}[direction]
+    if (source, target) not in {
+        ('INBOX', 'Junk'), ('AI Reviewed', 'Junk'), ('AI Quarantine', 'Junk'), ('Junk', 'INBOX'),
+    }:
+        raise ValueError('invalid manual move direction')
+    digest = a['snapshot_digest']
+    proof: dict[str, Any] = {**(a['proof'] or {}), 'uidvalidity': uv, 'uid': uid,
+                            'source_folder': source, 'destination': target}
+
+    def conclude(status, reason):
+        return finish(status, reason, proof)
+
+    def probe_source(readonly):
+        return box.profile_probe(source, uv, uid, readonly=readonly)
+
+    def target_ok():
+        return target_state() == 'present'
+
+    def target_state():
+        result = box.profile_probe(target, proof['dest_validity'], proof['dest_uid'], readonly=True)
+        if result is None:
+            return 'absent'
+        return 'present' if result.digest == digest and not deleted(result) else 'unknown'
+
+    def deleted(item):
+        return r'\deleted' in {x.lower() for x in item.flags}
+
+    def reconcile(may_have_expunged):
+        unavailable = False
+        proof.update(target_state='unknown', target_present=False, source_state='unknown')
+        if proof.get('copy_verified') is True:
+            try:
+                proof['target_state'] = target_state()
+                proof['target_present'] = proof['target_state'] == 'present'
+            except Exception as exc:
+                unavailable = True
+                log.warning('manual target readback unavailable (%s)', type(exc).__name__)
+        try:
+            src = probe_source(True)
+            proof['source_state'] = 'absent' if src is None else (
+                'present' if src.digest == digest else 'unknown')
+        except Exception as exc:
+            unavailable = True
+            log.warning('manual source readback unavailable (%s)', type(exc).__name__)
+        if may_have_expunged and proof['target_present'] and proof['source_state'] == 'absent':
+            return conclude('succeeded', 'manual_move_verified')
+        if a['action_status'] == 'uncertain':
+            return  # Not a second execution attempt; retain the uncertain receipt.
+        if unavailable:
+            return conclude('uncertain', 'manual_readback_unavailable')
+        return conclude('uncertain', 'manual_cleanup_unconfirmed' if proof.get('copy_verified')
+                        else 'manual_copy_unconfirmed')
+
+    if a['action_status'] != 'pending':
+        return reconcile(a['stage'] == 'expunge')
+    if veto := gate():
+        return conclude('no_effect', veto)
+    try:
+        target_uv, clear = box.profile_manual_target(target, a['message_id'])
+        if not clear:
+            return conclude('no_effect', 'manual_target_conflict')
+        before = probe_source(False)
+    except Exception as exc:
+        log.warning('manual move preflight unavailable (%s)', type(exc).__name__)
+        return conclude('no_effect', 'manual_preflight_unverified')
+    if not before or before.digest != digest or not before.writable_deleted or deleted(before):
+        return conclude('no_effect', 'manual_source_unverified')
+    if veto := gate():
+        return conclude('no_effect', veto)
+    proof['source_modseq'] = before.modseq
+    checkpoint('applying', 'copy', proof)
+    try:
+        mapping = box.profile_copy(uid, destination=target)
+        if not mapping or mapping[0] != target_uv:
+            return conclude('uncertain', 'manual_copyuid_unverified')
+        proof.update(dest_validity=mapping[0], dest_uid=mapping[1])
+        if not target_ok():
+            return conclude('uncertain', 'manual_target_unverified')
+    except (OSError, RuntimeError) as exc:
+        log.warning('manual COPY readback unavailable (%s)', type(exc).__name__)
+        return conclude('uncertain', 'manual_copy_unconfirmed')
+    proof['copy_verified'] = True
+    checkpoint('copy_verified', 'copy', proof)
+    try:
+        current = probe_source(False)
+    except Exception:
+        return conclude('uncertain', 'manual_source_unverified')
+    if (not current or current.digest != digest or current.modseq != before.modseq
+            or not current.writable_deleted or deleted(current)):
+        return conclude('uncertain', 'manual_source_unverified')
+    if veto := gate():
+        return conclude('uncertain', veto)
+    checkpoint('applying', 'cleanup', proof)
+    try:
+        if box.profile_flag(uid, current.modseq, [r'\Deleted']) != 'accepted' or not target_ok():
+            return conclude('uncertain', 'manual_cleanup_unconfirmed')
+        current = probe_source(False)
+    except (OSError, RuntimeError):
+        return conclude('uncertain', 'manual_cleanup_unconfirmed')
+    expected = {x.lower() for x in before.flags} | {r'\deleted'}
+    if (not current or current.digest != digest or not current.writable_deleted
+            or {x.lower() for x in current.flags} != expected):
+        return conclude('uncertain', 'manual_cleanup_unconfirmed')
+    if veto := gate():
+        return conclude('uncertain', veto)
+    checkpoint('applying', 'expunge', proof)
+    try:
+        box.profile_uid_expunge(uid)
+    except (OSError, RuntimeError):
+        pass  # an ACK is not the result; reconcile exact source and target
+    return reconcile(True)
+
+
+def _run_manual(db, cur, box, cfg, a):
+    action, mailbox = a['action_id'], a['mailbox']
+    restore = a['effective_action'] == 'restore_inbox'
+
+    def gate():
+        cur.execute('''SELECT g.mode,g.cohort,s.active,d.status,d.choice,d.effect_ref,d.source_version
+                       FROM profile_manual_gate g JOIN profile_scope s USING(mailbox)
+                       JOIN decision d USING(mailbox) WHERE d.id=%s AND g.mailbox=%s
+                       AND s.cutoff<=clock_timestamp() ORDER BY g.cohort DESC LIMIT 1''',
+                    (a['decision_id'], mailbox))
+        row = cur.fetchone()
+        if (not row or not row['active'] or row['cohort'] != a['manual_cohort']
+                or row['mode'] not in (('spam_restore', 'restore_only') if restore else ('spam_restore',))
+                or cfg.folders.spam != 'Junk'):
+            return 'manual_gate_closed'
+        if (row['status'], row['choice'], row['effect_ref'], row['source_version']) != (
+                'answered','review_spam',a['manual_effect_ref'],a['manual_version']):
+            return 'manual_question_changed'
+        if not sender_ok(a['manual_sender']) or not obs.mid_digest(a['message_id']):
+            return 'manual_identity_invalid'
+        if restore:
+            cur.execute('''SELECT EXISTS(SELECT FROM profile_action_outbox f JOIN profile_action_receipt r USING(action_id)
+                          WHERE f.action_id=%s AND (f.mailbox,f.decision_id,f.manual_digest,f.manual_sender,f.manual_mid)=
+                            (%s,%s,%s,%s,%s) AND f.effective_action='spam_to_junk' AND r.status='succeeded'
+                            AND (r.proof->>'destination',r.proof->>'dest_validity',r.proof->>'dest_uid')=
+                            ('Junk',%s,%s) AND r.proof->'target_present'='true'::jsonb
+                            AND r.proof->>'source_state'='absent') AS bound''',
+                        (a['original_action_id'],mailbox,a['decision_id'],a['snapshot_digest'],a['manual_sender'],
+                         a['message_id'],str(a['uidvalidity']),str(a['uid'])))
+            if not cur.fetchone()['bound']:
+                return 'manual_restore_source_unbound'
+        else:
+            cur.execute('''SELECT EXISTS(SELECT FROM profile_manual_bound b WHERE (b.id,b.mailbox,b.folder,
+                           b.uidvalidity,b.uid,b.snapshot_digest,b.sender,b.mid)=(%s,%s,%s,%s,%s,%s,%s,%s)) AS bound''',
+                        (a['decision_id'],mailbox,a['source_folder'],a['uidvalidity'],a['uid'],a['snapshot_digest'],
+                         a['manual_sender'],a['message_id']))
+            if not cur.fetchone()['bound']:
+                return 'manual_source_unbound'
+        return None
+
+    def checkpoint(status, stage, proof):
+        with db:
+            if status == 'copy_verified':
+                if restore:
+                    observation = obs._alias(cur, mailbox, ('Junk',a['uidvalidity'],a['uid']))
+                else:
+                    cur.execute('SELECT observation_id FROM profile_manual_bound WHERE mailbox=%s AND id=%s',
+                                (mailbox, a['decision_id']))
+                    bound = cur.fetchone()
+                    if not bound or bound['observation_id'] is None:
+                        raise RuntimeError('manual source alias no longer proven')
+                    observation = bound['observation_id']
+                alias = (proof['destination'],proof['dest_validity'],proof['dest_uid'])
+                if observation is not None:
+                    obs._bind(cur, mailbox, alias, observation)
+                if obs._alias(cur, mailbox, alias) != observation:
+                    raise RuntimeError('manual target alias conflict')
+            _stage(cur, action, status, stage, proof)
+
+    def finish(status, reason, proof):
+        with db:
+            proof = dict(proof, rspamd='not_measured')
+            recovering = a['action_status'] == 'uncertain'
+            if recovering:
+                # Under the same mailbox/session lock. Keep the original
+                # uncertainty event, and resolve only its exact receipt.
+                if status != 'succeeded' or a['stage'] != 'expunge':
+                    raise RuntimeError('invalid manual reconciliation')
+                cur.execute('''UPDATE profile_action_outbox SET status='succeeded' WHERE action_id=%s
+                               AND status='uncertain' AND stage='expunge' ''', (action,))
+                if cur.rowcount != 1:
+                    raise RuntimeError('manual reconciliation already resolved')
+            if status == 'succeeded':
+                if restore:
+                    proof['block'] = _manual_correct(cur, a)
+                else:
+                    _manual_block(cur, a)
+                    proof['block'] = 'owned_reason_applied'
+            if recovering:
+                cur.execute('''UPDATE profile_action_receipt SET status=%s,reason=%s,proof=%s,
+                               recorded_at=clock_timestamp() WHERE action_id=%s AND status='uncertain' ''',
+                            (status, reason, Json(proof), action))
+                if cur.rowcount != 1:
+                    raise RuntimeError('manual reconciliation receipt missing')
+                _event(cur, action, reason, {'status': status, 'reconciled': True, **proof})
+            else:
+                _finish(cur, action, status, reason, proof)
+            if status == 'uncertain':
+                set_phase(cur, mailbox, 'card_only', 'system:profile-outbox', 'uncertain_action')
+
+    _manual_move(box, a, gate=gate, checkpoint=checkpoint, finish=finish)
+
+
+def _drain_manual(db, cur, mailbox, cfg, box, limit):
+    """Run inside the sole P1 executor session, before untouched AUTO work."""
+    cur.execute("SELECT to_regclass('profile_manual_gate') IS NOT NULL AS installed")
+    if not cur.fetchone()['installed']:
+        return False
+    cur.execute('''SELECT EXISTS(SELECT FROM profile_action_outbox WHERE mailbox=%s
+                    AND version='profile_manual_v1' AND status='uncertain') AS stopped,
+                   EXISTS(SELECT FROM profile_action_outbox WHERE mailbox=%s AND version='profile_action_v1'
+                    AND status IN ('applying','copy_verified','uncertain')) AS auto_inflight''', (mailbox, mailbox))
+    state = cur.fetchone()
+    if state['auto_inflight']:
+        return state['stopped']
+    cur.execute('''SELECT o.*,o.status AS action_status, o.manual_folder AS source_folder,
+                        o.manual_uidvalidity AS uidvalidity,o.manual_uid AS uid,o.manual_digest AS snapshot_digest,
+                        o.manual_mid AS message_id
+                   FROM profile_action_outbox o WHERE o.mailbox=%s AND o.version='profile_manual_v1'
+                    AND ((NOT %s AND o.status IN ('pending','applying','copy_verified')) OR
+                         (%s AND o.status='uncertain' AND o.stage='expunge'
+                          AND o.proof->'copy_verified'='true'::jsonb))
+                   ORDER BY (o.status='pending'),o.action_id LIMIT %s''',
+                (mailbox, state['stopped'], state['stopped'], limit))
+    for a in cur.fetchall():
+        key = json.dumps(['decision-mail', mailbox, a['manual_sender']])
+        cur.execute('SELECT pg_advisory_lock(hashtextextended(%s,0))', (key,))
+        try:
+            _run_manual(db, cur, box, cfg, a)
+            cur.execute('SELECT status FROM profile_action_outbox WHERE action_id=%s', (a['action_id'],))
+            if cur.fetchone()['status'] in ('uncertain','applying','copy_verified'):
+                return True
+        finally:
+            cur.execute('SELECT pg_advisory_unlock(hashtextextended(%s,0))', (key,))
+    # A reconciliation cycle never sends another write, even when it resolves
+    # the last uncertain action. A later drain reevaluates the regular gates.
+    return state['stopped']
+
+
+def drain(dsn, cfg, box, *, limit=30):
+    """Own the mailbox on one DB session until results are committed.
+
+    Autocommit between commands; a lost session leaves a durable applying
+    record, and a successor may only reconcile that record read-only.
+    """
+    mailbox = cfg.imap.mailbox
+    if not mailbox or not dsn:
+        return
+    with closing(psycopg2.connect(dsn, connect_timeout=2,
+                                  options='-c search_path=dokimasia,public -c statement_timeout=2000 -c lock_timeout=500')) as db:
+        db.autocommit = True
+        with db.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute('SELECT pg_try_advisory_lock(hashtextextended(%s, 0)) AS acquired', (f'profile-action:{mailbox}',))
+            if not cur.fetchone()['acquired']:
+                return
+            cur.execute("SELECT to_regclass('profile_action_outbox') IS NOT NULL AS installed")
+            if not cur.fetchone()['installed']:
+                return
+            if _drain_manual(db, cur, mailbox, cfg, box, limit):
+                box.select('INBOX', readonly=False)
+                return
+            cur.execute('''SELECT o.action_id,o.status,s.uidvalidity,s.uid,m.from_addr FROM profile_action_outbox o
+                           JOIN profile_decision_source s USING(mailbox,source_key)
+                           LEFT JOIN mail m ON (m.mailbox,m.uidvalidity,m.uid)=(s.mailbox,s.uidvalidity,s.uid)
+                           WHERE o.mailbox=%s AND o.status IN ('pending','applying','copy_verified')
+                           ORDER BY (o.status='pending'),o.action_id LIMIT %s''', (mailbox, limit))
+            todo = cur.fetchall()
+            for item in todo:
+                key = json.dumps(['decision-mail', mailbox, item['from_addr']])
+                cur.execute('SELECT pg_advisory_lock(hashtextextended(%s, 0))', (key,))
+                try:
+                    cur.execute('''SELECT o.status AS action_status,o.action_id,o.effective_action,o.colour,o.policy_id,
+                                          o.stage,o.proof,o.grant_id,o.evidence_id,s.dossier,
+                                          d.source_digest,s.uidvalidity,s.uid,s.observation_id,s.snapshot_digest,
+                                          m.status,m.from_addr,m.message_id,c.kind_source='human' AS protected
+                                   FROM profile_action_outbox o JOIN profile_decision_source s USING(mailbox,source_key)
+                                   JOIN decision d ON d.id=o.decision_id AND d.mailbox=o.mailbox
+                                   LEFT JOIN mail m ON (m.mailbox,m.uidvalidity,m.uid)=(s.mailbox,s.uidvalidity,s.uid)
+                                   LEFT JOIN contact c ON c.mailbox=m.mailbox AND c.addr=m.from_addr
+                                   WHERE o.action_id=%s AND o.mailbox=%s
+                                     AND o.status IN ('pending','applying','copy_verified')''', (item['action_id'], mailbox))
+                    a = cur.fetchone()
+                    if not a:
+                        continue
+                    if a['from_addr'] != item['from_addr']:
+                        continue
+                    if a['effective_action'] == 'flag' and a['action_status'] != 'copy_verified':
+                        _run_flag(db, cur, box, cfg, a)
+                    elif a['effective_action'] == 'move':
+                        _run_move(db, cur, box, cfg, a)
+                    cur.execute('SELECT status FROM profile_action_outbox WHERE action_id=%s', (item['action_id'],))
+                    status = cur.fetchone()['status']
+                    if status == 'uncertain':
+                        with db:
+                            set_phase(cur, mailbox, 'card_only', 'system:profile-outbox', 'uncertain_action')
+                    if status in ('applying','copy_verified','uncertain'):
+                        break  # do not start another write in the cycle of an ambiguous operation
+                finally:
+                    cur.execute('SELECT pg_advisory_unlock(hashtextextended(%s, 0))', (key,))
+    box.select('INBOX', readonly=False)

@@ -1,0 +1,86 @@
+# Synthetic 4-mailbox test instance fixture (zero personal data, RFC 2606/5737 only).
+
+[instance]
+name = "Dokimasia Test"
+timezone = "Europe/Amsterdam"
+language = "en"
+public_url = "https://dokimasia.example.com"
+state_dir = "/state"
+dossier_dir = "/dossiers"
+
+[mailboxes.robin]
+address = "robin@example.com"
+alert_recipient = "robin"
+role = "operator"
+enable_relation_v2 = false
+enable_profile_guard = false
+
+[mailboxes.partner]
+address = "partner@example.com"
+alert_recipient = "partner"
+role = "member"
+portal_only = true
+
+[mailboxes.child1]
+address = "child1@example.com"
+alert_recipient = "robin"
+role = "member"
+
+[mailboxes.child2]
+address = "child2@example.com"
+alert_recipient = "robin"
+role = "member"
+
+[portal]
+enabled = true
+bind = "0.0.0.0"
+port = 8793
+auth_mode = "forward_auth"
+
+[portal.forward_auth]
+issuer = "https://id.example.com"
+provider = "dokimasia-forward-auth"
+uid_header = "X-Authentik-Uid"
+trusted_proxy_ips = ["198.51.100.24"]
+
+[portal.principals.robin]
+subject_env = "DOKIMASIA_P0_ROBIN_SUBJECT"
+mailboxes = ["robin", "child1", "child2"]
+
+[portal.principals.partner]
+subject_env = "DOKIMASIA_P0_PARTNER_SUBJECT"
+mailboxes = ["partner"]
+
+[notifications]
+backend = "matrix"
+push_min_severity = "review"
+digest_recipients = ["robin"]
+weekly_calibration_recipients = ["robin"]
+
+[notifications.matrix]
+homeserver = "https://matrix.example.com"
+user_env = "DOKIMASIA_MATRIX_USER"
+token_env = "DOKIMASIA_MATRIX_ACCESS_TOKEN"
+
+[notifications.matrix.recipients.robin]
+mxid = "@robin:matrix.example.com"
+room_env = "DOKIMASIA_MATRIX_ROOM_ROBIN"
+
+[notifications.matrix.recipients.partner]
+mxid = "@partner:matrix.example.com"
+room_env = "DOKIMASIA_MATRIX_ROOM_PARTNER"
+
+[features]
+rspamd_headers = true
+attachment_extractor = true
+tactic_memory = true
+public_intel_feeds = true
+rdap_domain_age = true
+virustotal = true
+second_opinion_ai = true
+tier3_external_hook = true
+weekly_calibration = true
+operator_integrity = true
+
+[brands]
+packs = ["global", "nl"]

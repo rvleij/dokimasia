@@ -1,0 +1,1623 @@
+"""Fase E: the localhost-only card action server.
+
+One job: an answer link is clicked, the card is verified and applied exactly once, and the
+clicker sees a small Dutch confirmation page. Bound to 127.0.0.1 by default; ``--bind``
+moves the edge for publishing behind Traefik (the token stays the only auth — no login
+gate in front of it: a login prompt would break every link).
+
+**TWO PHASES — a GET never applies anything.** Link previews (Matrix/mail clients fetch
+URLs automatically to build a preview) would otherwise "click" the link on the owner's
+behalf, and a preview of a ``trust`` link would mark a fraudster as a trusted sender
+without the operator doing anything. So:
+
+* ``GET /c/<token>``  → verify only → a self-contained Dutch confirmation page (no JS,
+  one form): the action in plain words ("Dit adres als vertrouwd markeren?"), the sender
+  and the expiry date, one button. ``card_action.used_at`` stays NULL.
+* ``POST /c/<token>`` → the only route that executes. The token is in the form's own
+  address, so the act of forging the POST requires the token itself — CSRF buys nothing.
+  The POST claims the nonce atomically, exactly once. ``trust`` applies immediately
+  (a database write). ``junk`` and ``hold`` record an intent and leave
+  ``applied_at`` NULL — the daemon applies the mailbox effect, even in dark mode.
+  The page says the effect is queued, not that it already happened.
+* ``GET /healthz``    → ``ok``; ``HEAD`` answers ``/healthz`` only, never routes/claims.
+* ``GET /t3/<token>`` → verify the incident-bound registry entry, render three choices;
+  ``POST /t3/<token>`` accepts one bounded form action and claims the shared nonce.
+
+Why GET does nothing: the preview fetcher gets a 200 page that proves the link is valid
+and burns nothing — after a preview, the real click still works and still applies once.
+
+Hard edges: no directory listing, no path traversal (the handler never touches the
+filesystem), no query-string actions (the query is parsed away and ignored), /c POST bodies
+are drained but never parsed (the form carries no state — the token in the URL decides),
+a >8 KB header/line request is rejected before routing, tokens longer than ``MAX_TOKEN_CHARS``
+are rejected (a real one is far shorter), and every rejection — including oversized
+requests and unknown paths — returns the same clean HTML page, never a stack trace. One
+stdout line per request: action, mailbox, addr-HASH (the address itself never lands in a
+log), result, remote IP. Tokens are never logged, and the edge (Traefik) runs no access
+log — checked, not assumed. The card secret never passes through argv; the server takes it
+from the environment or the 0600 secrets file, exactly like ``dokimasia.cards`` does.
+
+stdlib only (http.server, argparse, urllib); psycopg2 for the database.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import contextlib
+import html
+import json
+import os
+import re
+import sys
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import psycopg2
+
+from . import cards, tier3_cards, brand_candidates, decisions, decision_csrf, i18n
+from . import cluster_status, decision_pages, decision_read, portal_pages, portal_read
+from .decision_access import (
+    DecisionAccess,
+    ForwardAuthProvider,
+    IdentityProvider,
+    Permission,
+    PinnedProxyIdentity,
+    RateLimitError,
+    SessionAuthProvider,
+    _is_loopback_host_header,
+    identity_provider_from_instance,
+)
+from .store import SCHEMA_FILE, run_schema_startup
+
+DEFAULT_PORT = 8791
+DEFAULT_BIND = "127.0.0.1"
+MAX_HEADER_BYTES = 8192
+MAX_TOKEN_CHARS = 512          # a real minted token is ~370 chars; anything longer is noise
+MAX_TIER3_TOKEN_CHARS = 2048
+MAX_TIER3_BODY_BYTES = 1024
+TIER3_BODY_DEADLINE_SECONDS = 2.0
+_TIER3_CHOICES = (
+    ('verdict_spam', 'dit was spam'),
+    ('trust', 'dit is een legitieme e-mail'),
+    ('discuss', 'ik heb vragen, leg iets uit'),
+)
+
+# Sent on every response, including every rejection: public surface, never cached, never
+# indexed, never framed — the Traefik edge sends the same set back for the route header.
+SECURITY_HEADERS = (
+    ("Cache-Control", "no-store"),
+    ("Referrer-Policy", "no-referrer"),
+    ("X-Robots-Tag", "noindex"),
+    ("X-Content-Type-Options", "nosniff"),
+    ("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; "
+     "form-action 'self'; base-uri 'none'; frame-ancestors 'none'"),
+)
+
+# The Dutch pages. Confirmation questions stay questions (GET applies nothing).
+# Junk/hold POST headings say the effect is queued, never that it already happened.
+# dark governs the daemon's own automatic decisions, not a human click.
+_PAGES = {
+    "confirm_trust": "Dit adres als vertrouwd markeren?",
+    "confirm_junk": "Dit bericht als ongewenst registreren?",
+    "confirm_hold": "Dit bericht vasthouden?",
+    "confirm_investigate": "Dit bericht aanmelden voor onderzoek?",
+    "confirm_dismiss": "Laat maar — niets doen?",
+    "already_used": "Al gebruikt",
+    "expired": "Verlopen",
+    "invalid": "Ongeldig",
+    "error": "Ongeldig",
+}
+_CONFIRM_BUTTON = "Ja, uitvoeren"
+
+# No remote assets, scripts or tracking. Same layout for both decision stages.
+_PAGE_STYLE = '''<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+:root{color-scheme:light dark;font:17px/1.55 system-ui,sans-serif}
+body{margin:0;background:#edf2f7;color:#182637;padding:24px}
+main{max-width:780px;margin:auto;background:white;border-radius:20px;padding:28px;
+box-shadow:0 8px 35px #13263a12}h1{font-size:1.7rem;line-height:1.2}
+section{border:1px solid #ccd7e2;border-radius:12px;padding:18px;margin:16px 0}
+button{font:inherit;font-weight:650;background:#174e76;color:white;border:0;
+border-radius:8px;padding:12px 18px;cursor:pointer;max-width:100%}
+button:focus-visible{outline:3px solid #d98a00;outline-offset:3px}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit}
+p,dd{overflow-wrap:anywhere}.muted{color:#526779}small{font-size:.9rem}
+@media(prefers-color-scheme:dark){body{background:#101820;color:#e9eff5}
+main{background:#1b2835}section{border-color:#526779}.muted{color:#b6c7d8}}
+@media(max-width:540px){body{padding:10px}main{padding:18px}button{width:100%}}
+</style>'''
+
+_INITIAL_CHOICES = (
+    ('trust', 'Vertrouw deze afzender',
+     'Markeert dit exacte e-mailadres als menselijk vertrouwd voor deze mailbox. '
+     'Toekomstige afwijkingen van deze afzender worden stiller behandeld; dit is geen '
+     'algemene domein-whitelist en geen garantie dat elke toekomstige mail veilig is. '
+     'Dit verplaatst dit bericht niet en geeft geen betaling toestemming.'),
+    ('junk', 'Dit is ongewenst — naar Junk',
+     'Zet een opdracht voor dit bericht in de wachtrij. De maildaemon verplaatst het '
+     'naar Junk; pas na een geslaagde verplaatsing volgt de bestaande spamleerroute. '
+     'Op deze pagina is het bericht dus nog niet verplaatst of getraind.'),
+    ('hold', 'Vasthouden',
+     'Zet een markeeropdracht in de wachtrij. Het bericht blijft staan. '
+     'Geen vertrouwen, verplaatsing of spamtraining.'),
+    ('investigate', 'Laat dit onderzoeken',
+     'Meldt dit bericht aan voor tier-3-onderzoek. Je krijgt later de bevindingen '
+     'en een nieuwe keuzepagina. Dit is geen toestemming voor verplaatsen of trainen.'),
+    ('dismiss', 'Laat maar — niets doen',
+     'Er wordt niets verplaatst, niets gemarkeerd, niets verwijderd en niets geblokkeerd. '
+     'Het mailsysteem (rspamd) leert hier niets van. Dokimasia onthoudt alleen dat dit '
+     'exacte afzenderadres voor deze mailbox 90 dagen bekend is, zodat je niet telkens '
+     'alleen wegens een eerste contact een kaart krijgt. Andere veiligheidschecks blijven werken. '
+     'Dit is geen vertrouwen of whitelist. Weggooien blijft je eigen actie in je mailclient '
+     '— Dokimasia verwijdert niets.'),
+)
+_TIER3_HELP = {
+    'trust': 'Verwerkt je oordeel als legitiem en markeert dit exacte e-mailadres '
+             'als menselijk vertrouwd binnen deze mailbox. Dat beïnvloedt toekomstige '
+             'beoordelingen; geen algemene domein-whitelist, mailboxverplaatsing of betaling.',
+    'verdict_spam': 'Slaat je menselijke spam-oordeel bij deze zaak op voor toekomstige '
+                    'beoordelingen. Dit is geen Junk-opdracht en traint rspamd niet; '
+                    'het bericht wordt door deze keuze niet verplaatst.',
+    'discuss': 'Vraagt om toelichting; zaak en reputatie blijven ongewijzigd. '
+               'Ook dit verbruikt dit eenmalige antwoord. Stel je vraag daarna in Matrix '
+               'met het zaaknummer.',
+}
+
+
+
+_DEFAULT_DOSSIER_ROOT = Path('/dossiers')
+DOSSIER_ROOT = _DEFAULT_DOSSIER_ROOT
+
+
+def _dossier_root() -> Path:
+    if DOSSIER_ROOT != _DEFAULT_DOSSIER_ROOT:
+        return DOSSIER_ROOT
+    from . import instance as _instance
+    if _instance.has_explicit_instance():
+        return Path(os.path.expanduser(_instance.current_instance().instance.dossier_dir))
+    return DOSSIER_ROOT
+
+
+def dossier_text(value):
+    """Load only an incident's registered local Markdown dossier, never a URL.
+
+    No bearer-supplied paths; reject traversal/symlink escape and bound reads.
+    Inline dossiers stay inline. Missing mounts/files are explicit, not success.
+    """
+    value = str(value or '')
+    first = value.splitlines()[0] if value else ''
+    if not first.startswith('/'):
+        return value or 'Het onderzoek is nog niet beschikbaar.'
+    try:
+        path = Path(first)
+        root = _dossier_root().resolve()
+        resolved = path.resolve(strict=True)
+        if not resolved.is_relative_to(root) or resolved.suffix != '.md':
+            raise ValueError('outside dossier root')
+        # O_NOFOLLOW closes the final symlink replacement race.
+        fd = os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as file:
+            import stat
+            if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+                raise ValueError('not regular')
+            data = file.read(131073)
+        if len(data) > 131072:
+            return 'Dit dossier is te groot om hier veilig te tonen. Vraag toelichting in Matrix.'
+        return data.decode('utf-8') + ('\n' + '\n'.join(value.splitlines()[1:]) if '\n' in value else '')
+    except (OSError, ValueError, UnicodeError):
+        return 'Het dossier kan hier nog niet worden geladen. Vraag toelichting in Matrix.'
+
+
+def addr_hash(addr: str) -> str:
+    """sha256(addr)[:12] — what a log line may show instead of the address itself."""
+    return hashlib.sha256((addr or "").encode("utf-8", "surrogateescape")).hexdigest()[:12]
+
+
+# --------------------------------------------------------------------------
+# Fase H: the server's OWN database role — never the main PG* role
+# --------------------------------------------------------------------------
+CARDS_DB_USER = "dokimasia_cards"
+CARDS_DB_DSN_ENV = "DOKIMASIA_CARDS_DSN"
+CARDS_DB_PW_ENV = "DOKIMASIA_CARDS_PGPASSWORD"
+CARDS_DB_DB_ENV = "DOKIMASIA_CARDS_PGDATABASE"
+CARDS_DB_HOST_ENV = "DOKIMASIA_CARDS_PGHOST"
+CARDS_DB_PORT_ENV = "DOKIMASIA_CARDS_PGPORT"
+CARDS_DB_HOST = "127.0.0.1"     # the published loopback mapping (compose net: 5432)
+CARDS_DB_PORT = 5433
+STARTUP_DB_ATTEMPTS = 10
+STARTUP_DB_RETRY_S = 2
+STARTUP_DB_CONNECT_TIMEOUT_S = 3
+
+
+def resolve_cards_dsn() -> str | None:
+    """The DSN for the card server's least-privilege role, and nothing else.
+
+    Precedence: ``DOKIMASIA_CARDS_DSN`` (a unit or test may hand one complete), then
+    ``DOKIMASIA_CARDS_PGPASSWORD`` from the environment, then the same key from the
+    0600 secrets file (the file the server already reads the card secret from). The
+    role name is fixed by the deployment; the database name comes from
+    ``DOKIMASIA_CARDS_PGDATABASE`` or the secrets file's ``PGDATABASE``. Host and
+    port default to ``127.0.0.1:5433`` and may be overridden via
+    ``DOKIMASIA_CARDS_PGHOST`` / ``DOKIMASIA_CARDS_PGPORT`` (e.g. ``postgres:5432``
+    inside Docker Compose bridge networking).
+
+    Deliberately NO fallback to the main ``PG*`` credentials: a silent fallback would
+    quietly undo the least privilege this resolver exists for — an unresolvable cards
+    password is a loud ``None`` and the server refuses to boot. The DSN (with the
+    password inside) is never printed or logged.
+    """
+    from_env = os.environ.get(CARDS_DB_DSN_ENV, "").strip()
+    if from_env:
+        return from_env
+    password = os.environ.get(CARDS_DB_PW_ENV, "").strip()
+    database = os.environ.get(CARDS_DB_DB_ENV, "").strip()
+    host = os.environ.get(CARDS_DB_HOST_ENV, "").strip() or CARDS_DB_HOST
+    raw_port = os.environ.get(CARDS_DB_PORT_ENV, "").strip()
+    if raw_port:
+        if not raw_port.isdigit() or not (1 <= int(raw_port) <= 65535):
+            return None
+        port = int(raw_port)
+    else:
+        port = CARDS_DB_PORT
+    if any(ch in host for ch in " \t\r\n@/?#"):
+        return None
+    for path in cards._secret_files():
+        if not password:
+            password = cards._dotenv_value(path, CARDS_DB_PW_ENV)
+        if not database:
+            database = cards._dotenv_value(path, "PGDATABASE")
+        if password and database:
+            break
+    if not password or not database:
+        return None
+    return (f"postgresql://{CARDS_DB_USER}:{urllib.parse.quote_plus(password)}"
+            f"@{host}:{port}/{urllib.parse.quote_plus(database)}")
+
+
+P0_SCOPE_PATH = '/__p0/scope'
+P0_ORIGIN = ''
+P0_GRANTS_FILE = '/run/dokimasia-p0/grants.env'
+
+
+def _active_p0_origin() -> str:
+    from . import instance as _instance
+    if _instance.has_explicit_instance():
+        raw = _instance.current_instance().instance.public_url
+        if not raw:
+            return ''
+        parts = urllib.parse.urlsplit(raw)
+        return f'{parts.scheme}://{parts.netloc}' if parts.scheme and parts.netloc else ''
+    return P0_ORIGIN
+
+
+def _portal_secure() -> bool:
+    """True when portal cookies must use __Host-* + Secure (HTTPS / Tailscale / ForwardAuth)."""
+    from . import instance as _instance
+    if not _instance.has_explicit_instance():
+        return True
+    inst = _instance.current_instance()
+    if inst.portal.auth_mode in ('forward_auth', 'tailscale'):
+        return True
+    return inst.instance.public_url.startswith('https://')
+
+
+def _secret_lookup(env_name: str) -> str:
+    """Resolve an env var from process environment, then instance secrets/env files."""
+    name = str(env_name or '').strip()
+    if not name:
+        return ''
+    direct = os.environ.get(name, '').strip()
+    if direct:
+        return direct
+    for path in cards._secret_files():
+        val = cards._dotenv_value(path, name)
+        if val:
+            return val
+    from . import instance as _instance
+    env_file = _instance.env_file_path()
+    if env_file:
+        val = cards._dotenv_value(env_file, name)
+        if val:
+            return val
+    return ''
+
+
+def _pinned_proxy_identity(acl: DecisionAccess) -> PinnedProxyIdentity:
+    from . import instance as _instance
+    if _instance.has_explicit_instance():
+        fa = _instance.current_instance().portal.forward_auth
+        return PinnedProxyIdentity(
+            issuer=acl.issuer,
+            provider=acl.provider,
+            trusted_proxy_ips=fa.trusted_proxy_ips,
+            uid_header=fa.uid_header,
+        )
+    return PinnedProxyIdentity(issuer=acl.issuer, provider=acl.provider)
+
+
+def _configured_identity_provider(acl: DecisionAccess | None) -> IdentityProvider | None:
+    if acl is None:
+        return None
+    from . import instance as _instance
+    if _instance.has_explicit_instance():
+        inst = _instance.current_instance()
+        return identity_provider_from_instance(
+            inst,
+            acl,
+            secret_resolver=cards.resolve_secret,
+            hash_lookup=_secret_lookup,
+            secure=_portal_secure(),
+        )
+    return None
+
+
+def _configured_decision_access():
+    from . import instance as _instance
+    if _instance.has_explicit_instance():
+        inst = _instance.current_instance()
+        if not inst.portal.enabled or inst.portal.auth_mode == 'disabled':
+            return None
+        return DecisionAccess.from_instance(
+            inst,
+            lookup=lambda key: cards._dotenv_value(P0_GRANTS_FILE, key) or _secret_lookup(key),
+        )
+    return None
+
+
+class CardHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer pinned to 127.0.0.1, with the card store hooks injected.
+
+    ``store_factory`` returns one NEW connection per request (psycopg2 by default), so
+    every request gets its own transaction and the DB level stays responsible for the
+    atomic one-time claim. Tests inject a sqlite3 factory and skip the DSN entirely.
+    """
+
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, addr, *, dsn=None, store_factory=None, ensure_schema=True, decision_access=None,
+                 decision_writes=False, retire_legacy=False, identity_provider=None):
+        super().__init__(addr, CardHandler)
+        self.dsn = dsn
+        self.decision_access = decision_access
+        self.decision_writes = decision_writes
+        self.retire_legacy = retire_legacy
+        self.identity_provider = identity_provider
+
+        self.store_factory = store_factory or _psycopg_factory(dsn)
+        if ensure_schema and dsn is not None and store_factory is None:
+            _apply_schema(dsn)
+
+
+def _psycopg_factory(dsn: str):
+    def factory():
+        return psycopg2.connect(dsn)
+    return factory
+
+
+def _connect_startup(dsn: str):
+    # Unlike Compose dependencies, this also runs on Docker-managed starts
+    # after a host reboot. Never replay schema work or HTTP requests here.
+    for failure in range(STARTUP_DB_ATTEMPTS - 1):
+        try:
+            return psycopg2.connect(dsn, connect_timeout=STARTUP_DB_CONNECT_TIMEOUT_S)
+        except psycopg2.OperationalError:
+            if failure == 0:
+                print("kaartserver: wacht op de eerste databaseverbinding", file=sys.stderr, flush=True)
+            time.sleep(STARTUP_DB_RETRY_S)
+    return psycopg2.connect(dsn, connect_timeout=STARTUP_DB_CONNECT_TIMEOUT_S)
+
+
+def _apply_schema(dsn: str) -> None:
+    """schema.sql once at boot, idempotently, so card_action always exists to claim.
+
+    Skipped when card_action already exists (resolved over the connection's own
+    search_path): the published service runs on a role WITHOUT CREATE (Fase H), so a
+    blind re-run of the schema file would turn every boot into a privilege error. A
+    missing table still runs the file — a fresh install boots on the owning role —
+    and fails loudly when it cannot create it.
+    """
+    def apply(cur):
+        cur.execute("SELECT to_regclass('card_action') IS NOT NULL")
+        if not cur.fetchone()[0]:
+            cur.execute(SCHEMA_FILE.read_text(encoding="utf-8"))
+
+    conn = _connect_startup(dsn)
+    try:
+        conn.autocommit = True
+        run_schema_startup(conn, apply)
+    finally:
+        conn.close()
+
+
+class CardHandler(BaseHTTPRequestHandler):
+    server_version = "DokimasiaCard/1.0"
+
+    # ---------------------------------------------------------------- plumbing
+    def log_message(self, format, *args):     # noqa: A002 - stdlib signature (kept); the
+        pass                                  # stderr line is noise, our stdout line is _log
+
+    def _log(self, action: str, mailbox: str, addr: str, result: str) -> None:
+        try:
+            remote = self.client_address[0]
+        except Exception:
+            remote = "-"
+        print(f"action={action} mailbox={mailbox or '-'} "
+              f"addr={addr_hash(addr) if addr else '-'} result={result} "
+              f"remote={remote}", flush=True)
+
+    def _page(self, heading: str, body: str | None = None) -> str:
+        """Small self-contained page: no JS, no external assets, no echoed input."""
+        lang = i18n.active_language()
+        heading = html.escape(heading)
+        if body is None:
+            close_txt = html.escape(i18n.t("card.close_window", lang=lang))
+            body = f"<p>{close_txt}</p>"
+        return (f"<!doctype html>\n<html lang=\"{lang}\">\n<head>"
+                "<meta charset=\"utf-8\">"
+                f"<title>{heading}</title>{_PAGE_STYLE}</head>\n<body><main>\n"
+                f"<h1>{heading}</h1>\n"
+                f"{body}\n"
+                "</main></body>\n</html>\n")
+
+    def _respond(self, code: int, body: str, ctype: str = "text/html; charset=utf-8", *, headers=(),
+                 confirm_script=False) -> None:
+        raw = body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        for name, value in SECURITY_HEADERS:
+            if confirm_script and name == 'Content-Security-Policy':
+                value += f"; script-src '{decision_pages.CONFIRM_SCRIPT_HASH}'"
+            self.send_header(name, value)
+        for name, value in headers:
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        if not getattr(self, "_head_only", False):
+            self.wfile.write(raw)
+
+    # HEAD exists for the verification ladder (`curl -sI`): /healthz → 200 with the
+    # security headers and no body; every other path answers 404 WITHOUT side effects —
+    # a HEAD probe must never verify a token, let alone claim it.
+    def do_HEAD(self):
+        self._head_only = True
+        try:
+            path = urllib.parse.urlparse(self.path).path
+            if path == "/healthz":
+                self._respond(200, "ok\n", ctype="text/plain; charset=utf-8")
+                self._log("healthz", "-", "", "ok")
+                return
+            self._respond(404, self._page(_PAGES["invalid"]))
+            self._log("head-unknown-path", "-", "", "invalid")
+        finally:
+            self._head_only = False
+
+    # ---------------------------------------------------------- request limits
+    def parse_request(self):                  # noqa: D102 (stdlib hook)
+        ok = super().parse_request()
+        if not ok:
+            return False
+        hdr_bytes = len(self.raw_requestline or b"")
+        hdr_bytes += sum(len(k) + len(v) + 4 for k, v in self.headers.items())
+        if hdr_bytes > MAX_HEADER_BYTES:
+            self._respond(400, self._page(_PAGES["invalid"]))
+            self._log("oversized", "-", "", "invalid")
+            return False
+        return True
+
+    # ----------------------------------------------------------------- routing
+    def _retired(self, path):
+        if (path.startswith(('/c/', '/review/', '/t3/'))
+                and getattr(self.server, 'retire_legacy', False)):
+            self.close_connection = True
+            self._respond(410, '')
+            return True
+        return False
+
+    def _auth_provider(self, acl: DecisionAccess | None) -> IdentityProvider | None:
+        if acl is None:
+            return None
+        provider = getattr(self.server, 'identity_provider', None)
+        if isinstance(provider, IdentityProvider):
+            return provider
+        return _configured_identity_provider(acl)
+
+    def _authenticate(self, acl: DecisionAccess | None):
+        provider = self._auth_provider(acl)
+        if provider is None:
+            return None, None
+        conn = getattr(self, 'connection', None)
+        principal = provider.authenticate(conn, self.client_address, self.headers)
+        return provider, principal
+
+    def _cookie_secure(self, provider: IdentityProvider | None) -> bool:
+        if isinstance(provider, SessionAuthProvider):
+            return provider.secure
+        return _portal_secure()
+
+    def _origin_ok(self, *, allow_missing: bool = False) -> bool:
+        from . import instance as _instance
+        origins = self.headers.get_all('Origin')
+        expected = _active_p0_origin()
+        if expected:
+            if allow_missing:
+                return origins in (None, [expected], ['null'])
+            return origins == [expected]
+        if allow_missing and origins in (None, ['null']):
+            return True
+        if origins is None or len(origins) != 1:
+            return False
+        # For explicit LAN/loopback basic_session or local_single_user without public_url,
+        # require Origin to match the request's single-valued Host header (and loopback-only for local_single_user).
+        if _instance.has_explicit_instance():
+            mode = _instance.current_instance().portal.auth_mode
+            if mode in ('basic_session', 'local_single_user'):
+                if mode == 'local_single_user' and not _is_loopback_host_header(self.headers):
+                    return False
+                hosts = self.headers.get_all('Host')
+                if hosts and len(hosts) == 1:
+                    host = hosts[0].strip()
+                    if host and not any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F for c in host):
+                        scheme = 'https' if _portal_secure() else 'http'
+                        return origins == [f'{scheme}://{host.lower()}']
+        return False
+
+    def _brand_operator(self, *, post=False):
+        from . import instance as _instance
+        acl = self.server.decision_access if isinstance(self.server, CardHTTPServer) else None
+        _provider, principal = self._authenticate(acl) if acl else (None, None)
+        if acl is None or principal is None:
+            self._respond(401, '')
+            return False
+        if _instance.has_explicit_instance():
+            op_labels = _instance.current_instance().operator_labels
+        else:
+            op_labels = ()
+        if (not any(acl.allows(principal, Permission.ANSWER_DECISIONS, op) for op in op_labels)
+                or (post and not self._origin_ok(allow_missing=False))):
+            self._respond(403, '')
+            return False
+        return True
+
+    def _p0_scope(self, permission):
+        acl = self.server.decision_access if isinstance(self.server, CardHTTPServer) else None
+        if acl is None:
+            self._respond(403, '')
+            return
+        _provider, principal = self._authenticate(acl)
+        if principal is None:
+            self._respond(401, '')
+            return
+        if permission is Permission.ANSWER_DECISIONS and not self._origin_ok(allow_missing=False):
+            self._respond(403, '')
+            return
+        labels = acl.mailboxes(principal, permission)
+        if not labels:
+            self._respond(403, '')
+            return
+        self._respond(200, json.dumps({'logged_in': True, 'mailboxes': sorted(labels)}), 'application/json')
+
+    def _portal_writable(self):
+        return isinstance(self.server, CardHTTPServer) and self.server.decision_writes
+
+    def _login_page(self, csrf_token: str, *, error: str = '') -> str:
+        from . import i18n
+        lang = i18n.active_language()
+        err_html = f'<p role="alert">{html.escape(error)}</p>\n' if error else ''
+        tok = html.escape(csrf_token, quote=True)
+        return (
+            f'<!doctype html>\n<html lang="{lang}">\n<head><meta charset="utf-8">'
+            f'<title>{html.escape(i18n.t("card.login_title", lang=lang))}</title>{_PAGE_STYLE}</head>\n<body><main>\n'
+            f'<h1>{html.escape(i18n.t("card.login_heading", lang=lang))}</h1>\n'
+            f'{err_html}'
+            '<form method="post" action="/login">\n'
+            f'<input type="hidden" name="csrf" value="{tok}">\n'
+            f'<p><label>{html.escape(i18n.t("card.login_username", lang=lang))}<br><input name="username" autocomplete="username" required></label></p>\n'
+            f'<p><label>{html.escape(i18n.t("card.login_password", lang=lang))}<br><input name="password" type="password" autocomplete="current-password" required></label></p>\n'
+            f'<p><button type="submit">{html.escape(i18n.t("card.login_submit", lang=lang))}</button></p>\n'
+            '</form>\n</main></body>\n</html>\n'
+        )
+
+    def _portal_login_get(self, query: str = ''):
+        acl = self.server.decision_access if isinstance(self.server, CardHTTPServer) else None
+        provider = self._auth_provider(acl)
+        if acl is None or not isinstance(provider, SessionAuthProvider):
+            return self._respond(404, '')
+        try:
+            key = cards.resolve_secret()
+        except cards.CardError:
+            return self._respond(503, self._page('Tijdelijk niet beschikbaar'))
+        secure = provider.secure
+        csrf_token = decision_csrf.issue_login(key)
+        error = 'Invalid credentials.' if query == 'failed' else 'Too many attempts; try again later.' if query == 'locked' else ''
+        return self._respond(
+            200,
+            self._login_page(csrf_token, error=error),
+            headers=(('Set-Cookie', decision_csrf.login_cookie_header(csrf_token, secure=secure)),),
+        )
+
+    def _portal_login_post(self):
+        self.close_connection = True
+        acl = self.server.decision_access if isinstance(self.server, CardHTTPServer) else None
+        provider = self._auth_provider(acl)
+        if acl is None or not isinstance(provider, SessionAuthProvider):
+            return self._respond(404, '')
+        if not self._origin_ok(allow_missing=False):
+            return self._respond(403, self._page('Keuze geweigerd'))
+        pairs = self._bounded_form(3)
+        form = dict(pairs or [])
+        if len(pairs or []) != 3 or form.keys() != {'username', 'password', 'csrf'}:
+            return self._respond(400, '')
+        try:
+            key = cards.resolve_secret()
+        except cards.CardError:
+            return self._respond(503, self._page('Tijdelijk niet beschikbaar'))
+        secure = provider.secure
+        if not decision_csrf.valid_login(key, self.headers, form['csrf'], secure=secure):
+            return self._respond(403, self._page('Keuze geweigerd'))
+        try:
+            principal = provider.authenticate_credentials(
+                form['username'], form['password'], peer_ip=self.client_address[0]
+            )
+        except RateLimitError:
+            return self._respond(429, self._page('Too many attempts'))
+        if principal is None or not acl.mailboxes(principal, Permission.READ_DECISIONS):
+            csrf_token = decision_csrf.issue_login(key)
+            return self._respond(
+                401,
+                self._login_page(csrf_token, error='Invalid credentials.'),
+                headers=(('Set-Cookie', decision_csrf.login_cookie_header(csrf_token, secure=secure)),),
+            )
+        token = provider.issue_session(principal.subject)
+        return self._respond(
+            303,
+            '',
+            headers=(
+                ('Location', '/'),
+                ('Set-Cookie', provider.session_cookie_header(token)),
+                ('Set-Cookie', decision_csrf.clear_login_cookie_header(secure=secure)),
+            ),
+        )
+
+    def _portal_logout_post(self):
+        self.close_connection = True
+        acl = self.server.decision_access if isinstance(self.server, CardHTTPServer) else None
+        provider = self._auth_provider(acl)
+        if acl is None or not isinstance(provider, SessionAuthProvider):
+            return self._respond(404, '')
+        if not self._origin_ok(allow_missing=False):
+            return self._respond(403, '')
+        return self._respond(
+            303,
+            '',
+            headers=(
+                ('Location', '/login'),
+                ('Set-Cookie', provider.clear_cookie_header()),
+                ('Set-Cookie', decision_csrf.clear_cookie_header(secure=provider.secure)),
+                ('Set-Cookie', decision_csrf.clear_login_cookie_header(secure=provider.secure)),
+            ),
+        )
+
+    def _request_language(self) -> str | None:
+        raw_cookie = self.headers.get('Cookie') or ''
+        if not raw_cookie:
+            return None
+        from http.cookies import SimpleCookie
+        jar = SimpleCookie()
+        try:
+            jar.load(raw_cookie)
+        except Exception:
+            return None
+        morsel = jar.get('mg_lang')
+        if morsel is None:
+            return None
+        val = (morsel.value or '').strip().lower()
+        return val if val in i18n.SUPPORTED else None
+
+    def _portal_set_language(self, query: str):
+        params = dict(urllib.parse.parse_qsl(query, keep_blank_values=False))
+        lang = (params.get('lang') or '').strip().lower()
+        if lang not in i18n.SUPPORTED:
+            lang = i18n.active_language()
+        # Redirect safely back to same-origin relative Referer path or '/'
+        dest = '/'
+        referer = (self.headers.get('Referer') or '').strip()
+        if referer and '\\' not in referer and not any(ord(c) < 0x20 or ord(c) == 0x7F for c in referer):
+            parsed = urllib.parse.urlsplit(referer)
+            req_host = (self.headers.get('Host') or '').strip().lower()
+            same_origin = (
+                parsed.scheme in ('', 'http', 'https')
+                and (not parsed.netloc or (bool(req_host) and parsed.netloc.lower() == req_host))
+            )
+            safe_path = (
+                parsed.path.startswith('/')
+                and not parsed.path.startswith('//')
+                and '\\' not in parsed.path
+                and parsed.path != '/language'
+            )
+            if same_origin and safe_path:
+                candidate = parsed.path + (f'?{parsed.query}' if parsed.query else '')
+                if not any(ord(c) < 0x20 or ord(c) == 0x7F for c in candidate):
+                    dest = candidate
+        secure_attr = '; Secure' if _portal_secure() else ''
+        cookie = f'mg_lang={lang}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000{secure_attr}'
+        return self._respond(303, '', headers=(('Location', dest), ('Set-Cookie', cookie)))
+
+    def do_GET(self):
+        with i18n.use_language(self._request_language()):
+            return self._dispatch_get()
+
+    def _dispatch_get(self):
+        path, _, query = self.path.partition('?')
+        if path == '/language':
+            return self._portal_set_language(query)
+        if path == '/login':
+            return self._portal_login_get(query)
+        if path == '/':
+            return self._portal_get(query)
+        if path == decision_pages.CONFIRM_SCRIPT_PATH and not query:
+            return self._respond(200, decision_pages.CONFIRM_SCRIPT, 'text/javascript; charset=utf-8')
+        match = re.fullmatch(r'/decisions/([1-9][0-9]{0,18})', path)
+        if match:
+            return self._portal_get(query, int(match[1]))
+        path = urllib.parse.urlparse(self.path).path   # preserve legacy route parsing
+        if self._retired(path):
+            return
+        if path == P0_SCOPE_PATH:
+            return self._p0_scope(Permission.READ_DECISIONS)
+        if path.startswith('/review/'):
+            self._decision_request(path[8:])
+            return
+        if path.startswith('/brand/'):
+            if self._brand_operator():
+                self._brand_request(path[7:])
+            return
+        if path.startswith('/t3/') and len(path) > 4:
+            self._tier3_request(path[4:])
+            return
+        if path == "/healthz":
+            self._respond(200, "ok\n", ctype="text/plain; charset=utf-8")
+            self._log("healthz", "-", "", "ok")
+            return
+        if path.startswith("/c/") and len(path) > 3:   # and never used for anything else
+            self._confirm_card(path[3:])               # GET proves, never applies
+            return
+        self._respond(404, self._page(_PAGES["invalid"]))
+        self._log("unknown-path", "-", "", "invalid")
+
+    def do_POST(self):
+        with i18n.use_language(self._request_language()):
+            return self._dispatch_post()
+
+    def _dispatch_post(self):
+        path = urllib.parse.urlparse(self.path).path   # the query string is dropped
+        if path == '/login':
+            return self._portal_login_post()
+        if path == '/logout':
+            return self._portal_logout_post()
+        if self._retired(path):
+            return
+        match = re.fullmatch(r'/decisions/([1-9][0-9]{0,18})/answer', self.path)
+        if match:
+            return self._portal_answer(int(match[1]))
+        inv_match = re.fullmatch(r'/decisions/([1-9][0-9]{0,18})/investigate', self.path)
+        if inv_match:
+            return self._portal_deep_investigate(int(inv_match[1]))
+        iban_match = re.fullmatch(r'/iban-receipts/([1-9][0-9]{0,18})', self.path)
+        if iban_match:
+            return self._portal_iban_receipt(int(iban_match[1]))
+        if path == P0_SCOPE_PATH:
+            self.close_connection = True
+            return self._p0_scope(Permission.ANSWER_DECISIONS)
+        if path.startswith('/review/'):
+            action = self._tier3_action(choices=cards.ACTIONS)
+            if action is not None:
+                self._decision_request(path[8:], action)
+            return
+        if path.startswith('/brand/'):
+            if not self._brand_operator(post=True):
+                self.close_connection = True
+                return
+            action = self._tier3_action(choices=('approve', 'reject'))
+            if action is not None:
+                self._brand_request(path[7:], action)
+            return
+        if path.startswith('/t3/') and len(path) > 4:
+            action = self._tier3_action()
+            if action is not None:
+                self._tier3_request(path[4:], action)
+            return
+        if path.startswith("/c/") and len(path) > 3:
+            self._drain_post_body()
+            self._apply_card(path[3:])                 # POST is the only executor
+            return
+        self._respond(404, self._page(_PAGES["invalid"]))
+        self._log("unknown-post", "-", "", "invalid")
+
+    def _drain_post_body(self) -> None:
+        """Read and discard the form body (never parsed — the URL token decides)."""
+        try:
+            remaining = int(self.headers.get("Content-Length") or 0)
+        except (ValueError, TypeError):
+            remaining = 0
+        while remaining > 0:
+            chunk = self.rfile.read(min(remaining, 4096))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+
+    def _choice_form(self, route, token, choices):
+        return (f'<form method="post" action="/{route}/{html.escape(token, quote=True)}">'
+                + ''.join('<section><h2>' + html.escape(label) + '</h2><p>'
+                          + html.escape(help_text) + '</p><button type="submit" '
+                          + f'name="action" value="{action}">'
+                          + html.escape(label) + '</button></section>'
+                          for action, label, help_text in choices)
+                + f'</form><p class="muted">{html.escape(i18n.t("card.review.footer_note"))}</p>')
+
+    def _decision_request(self, token, action=None):
+        res = cards.verify_decision(token)
+        if not res.get('ok'):
+            self._reject(res)
+            return
+        if res.get('needs_context'):
+            conn = None
+            try:
+                conn = self.server.store_factory()
+                res = cards.verify_decision(token, store=conn)
+            except Exception:
+                self._respond(500, self._page(i18n.lookup('CARD_PAGES', 'invalid', 'Invalid')))
+                return
+            finally:
+                if conn is not None:
+                    conn.close()
+            if not res.get('ok'):
+                self._reject(res)
+                return
+        if action is None:
+            deadline = time.strftime('%d-%m-%Y %H:%M UTC', time.gmtime(res['exp']))
+            content = (f'<p>{html.escape(i18n.t("card.tier3.mailbox"))}: {html.escape(res["mailbox"])}</p>'
+                       f'<p>{html.escape(i18n.t("card.tier3.sender"))}: {html.escape(res["addr"])}</p>'
+                       f'<h2>{html.escape(i18n.t("card.review.why_heading"))}</h2><pre>'
+                       + html.escape(cards.notice_context(res['text'])) + '</pre>'
+                       + f'<p class="muted">{html.escape(i18n.t("card.review.valid_until", deadline=deadline))}</p>'
+                       + self._choice_form('review', token, _INITIAL_CHOICES))
+            self._respond(200, self._page(i18n.t('card.review.page_title'), content))
+            self._log('review', res['mailbox'], res['addr'], 'view')
+            return
+        if action not in cards.ACTION_SET:
+            self._respond(400, self._page(i18n.lookup('CARD_PAGES', 'invalid', 'Invalid')))
+            return
+        conn = None
+        try:
+            conn = self.server.store_factory()
+            result = cards.apply(dict(res, action=action), conn,
+                                 remote=self.client_address[0])
+            code = 409 if result == 'already_used' else 200
+            heading = 'Al gebruikt (already_used)' if code == 409 else cards.receipt_text(result, res, conn)
+        except Exception:
+            code, heading = 500, 'Ongeldig'
+        finally:
+            if conn is not None:
+                conn.close()
+        self._respond(code, self._page(heading))
+        self._log('review', res['mailbox'], res['addr'], str(code))
+
+    # ---------------------------------------------------------------- tier-3
+    def _tier3_action(self, choices=None) -> str | None:
+        """One bounded URL-encoded choice, never incident identity from the body.
+
+        Reject ambiguous framing before opening a connection. read1 plus a
+        monotonic deadline bounds even a client dripping bytes below the timeout.
+        """
+        pairs = self._bounded_form(1)
+        if (pairs and len(pairs) == 1 and pairs[0][0] == 'action'
+                and pairs[0][1] in (choices or {choice[0] for choice in _TIER3_CHOICES})):
+            return pairs[0][1]
+        self._respond(400, self._page(_PAGES['invalid']))
+        self._log('tier3-form', '-', '', 'invalid')
+        return None
+
+    def _bounded_form(self, max_fields):
+        self.close_connection = True
+        try:
+            lengths = self.headers.get_all('Content-Length', [])
+            ctypes = self.headers.get_all('Content-Type', [])
+            if (self.headers.get_all('Transfer-Encoding')
+                    or len(lengths) != 1 or len(ctypes) != 1
+                    or not re.fullmatch(r'[0-9]{1,4}', lengths[0])
+                    or not 0 < int(lengths[0]) <= MAX_TIER3_BODY_BYTES
+                    or not re.fullmatch(
+                        r'application/x-www-form-urlencoded(?:\s*;\s*charset=(?:utf-8|"utf-8"))?\s*',
+                        ctypes[0], flags=re.IGNORECASE)):
+                raise ValueError('invalid form framing')
+            remaining = int(lengths[0])
+            deadline = time.monotonic() + TIER3_BODY_DEADLINE_SECONDS
+            chunks = []
+            previous_timeout = self.connection.gettimeout()
+            try:
+                while remaining:
+                    budget = deadline - time.monotonic()
+                    if budget <= 0:
+                        raise ValueError('form deadline')
+                    self.connection.settimeout(budget)
+                    chunk = self.rfile.read1(remaining)
+                    if not chunk:
+                        raise ValueError('short form')
+                    chunks.append(chunk)
+                    remaining -= len(chunk)
+            finally:
+                self.connection.settimeout(previous_timeout)
+            body = b''.join(chunks).decode('ascii')
+            if re.fullmatch(r'(?:[^%]|%[0-9a-fA-F]{2})*', body) is None:
+                raise ValueError('invalid form encoding')
+            return urllib.parse.parse_qsl(body, keep_blank_values=True,
+                                          strict_parsing=True, errors='strict', max_num_fields=max_fields)
+        except (ValueError, UnicodeError, OSError):
+            return None
+
+    def _is_portal_operator(self, acl, principal, labels) -> bool:
+        from . import instance as _instance
+        if _instance.has_explicit_instance():
+            inst = _instance.current_instance()
+            op_labels = inst.operator_labels
+            if op_labels:
+                return any(acl.allows(principal, Permission.READ_DECISIONS, op) for op in op_labels)
+            return bool(inst.mailbox_labels) and set(inst.mailbox_labels).issubset(set(labels))
+        return False
+
+    def _portal_get(self, query, decision_id=None):
+        server = self.server
+        if not isinstance(server, CardHTTPServer):
+            return self._respond(404, '')
+        acl = server.decision_access
+        if acl is None:
+            return self._respond(404, '')
+        provider, principal = self._authenticate(acl)
+        if principal is None:
+            if provider is not None and provider.allows_login_page:
+                return self._respond(303, '', headers=(('Location', '/login'),))
+            return self._respond(401, '')
+        labels = acl.mailboxes(principal, Permission.READ_DECISIONS)
+        if not labels or (decision_id is not None and decision_id > decisions.MAX_ID):
+            return self._respond(404, '')
+        is_operator = self._is_portal_operator(acl, principal, labels)
+        with decision_pages.use_portal_context(show_status=is_operator):
+            return self._portal_get_authed(server, acl, provider, principal, labels, is_operator, query, decision_id)
+
+    def _portal_get_authed(self, server, acl, provider, principal, labels, is_operator, query, decision_id=None):
+        selected = ''
+        if decision_id is None and query.startswith('weergave='):
+            try:
+                pairs = urllib.parse.parse_qsl(query, strict_parsing=True, keep_blank_values=True, max_num_fields=6)
+                filters = dict(pairs)
+                view = filters.get('weergave', '')
+                selected = filters.get('mailbox', '')
+                if len(pairs) != len(filters) or (selected and selected not in labels):
+                    return self._respond(404, '')
+                scoped = [selected] if selected else labels
+                if view == 'status':
+                    if set(filters) - {'weergave', 'mailbox'}:
+                        return self._respond(404, '')
+                    if not is_operator:
+                        return self._respond(
+                            403,
+                            decision_pages.page(
+                                i18n.t('status.denied_title'),
+                                f'<section class="panel"><p>{html.escape(i18n.t("status.denied_body"))}</p></section>',
+                                selected=selected,
+                                show_status=False,
+                            ),
+                        )
+                    with contextlib.closing(server.store_factory()) as conn:
+                        data = cluster_status.build_status_snapshot(conn, labels)
+                    return self._respond(200, portal_pages.status_dashboard(data, labels, selected))
+                if view == 'mailstroom':
+                    verdict = filters.get('oordeel', '')
+                    q = filters.get('q', '')
+                    number = filters.get('pagina', '0')
+                    if (set(filters) - {'weergave', 'mailbox', 'oordeel', 'q', 'pagina'}
+                            or verdict not in portal_read.VERDICT_FILTER_VALUES
+                            or len(q) > 80 or not re.fullmatch('[0-9]{1,5}', number)):
+                        return self._respond(404, '')
+                    with contextlib.closing(server.store_factory()) as conn:
+                        data = portal_read.mail_stream(conn, scoped, verdict=verdict, query=q, offset=50 * int(number))
+                    return self._respond(200, portal_pages.mail_stream(data, labels, selected, verdict=verdict, query=q, page_num=int(number)))
+                if view == 'mail':
+                    uv = filters.get('uv', '')
+                    uid = filters.get('uid', '')
+                    if (set(filters) - {'weergave', 'mailbox', 'uv', 'uid'}
+                            or not selected or not re.fullmatch('[0-9]{1,12}', uv)
+                            or not re.fullmatch('[0-9]{1,12}', uid)):
+                        return self._respond(404, '')
+                    with contextlib.closing(server.store_factory()) as conn:
+                        row = portal_read.mail_detail(conn, labels, selected, int(uv), int(uid))
+                    if not row:
+                        return self._respond(404, '')
+                    return self._respond(200, portal_pages.mail_detail(row, labels, selected if len(labels) > 1 else ''))
+                if view == 'leren':
+                    kind = filters.get('soort', '')
+                    q = filters.get('q', '')
+                    number = filters.get('pagina', '0')
+                    if (set(filters) - {'weergave', 'mailbox', 'soort', 'q', 'pagina'}
+                            or kind not in portal_read.KIND_FILTER_VALUES
+                            or len(q) > 80 or not re.fullmatch('[0-9]{1,5}', number)):
+                        return self._respond(404, '')
+                    with contextlib.closing(server.store_factory()) as conn:
+                        data = portal_read.learning_overview(conn, scoped, query=q, kind=kind, offset=40 * int(number))
+                    return self._respond(200, portal_pages.learning(data, labels, selected, query=q, kind=kind, page_num=int(number)))
+                if view == 'statistiek':
+                    if set(filters) - {'weergave', 'mailbox'}:
+                        return self._respond(404, '')
+                    with contextlib.closing(server.store_factory()) as conn:
+                        data = portal_read.statistics_overview(conn, scoped)
+                    return self._respond(200, portal_pages.statistics(data, labels, selected))
+                if view == 'onderzocht':
+                    outcome = filters.get('uitkomst', '')
+                    number = filters.get('pagina', '0')
+                    notice = filters.get('melding', '')
+                    if (set(filters) - {'weergave', 'mailbox', 'uitkomst', 'pagina', 'melding'}
+                            or outcome not in portal_read.INVESTIGATOR_OUTCOME_FILTERS
+                            or not re.fullmatch('[0-9]{1,5}', number)
+                            or notice not in ('', 'anchored', 'dismissed', 'flagged',
+                                              'already_resolved', 'not_found', 'invalid_iban')):
+                        return self._respond(404, '')
+                    with contextlib.closing(server.store_factory()) as conn:
+                        data = portal_read.investigated_overview(conn, scoped, outcome=outcome, offset=40 * int(number))
+                    answer_labels = acl.mailboxes(principal, Permission.ANSWER_DECISIONS)
+                    writable = self._portal_writable() and bool(
+                        answer_labels and any(lbl in answer_labels for lbl in scoped)
+                    )
+                    csrf_token = ''
+                    resp_headers = ()
+                    if writable:
+                        key = cards.resolve_secret()
+                        secure = self._cookie_secure(provider)
+                        csrf_token = decision_csrf.current(key, principal, self.headers, secure=secure)
+                        if not csrf_token:
+                            csrf_token = decision_csrf.issue(key, principal)
+                            resp_headers = (('Set-Cookie', decision_csrf.cookie_header(csrf_token, secure=secure)),)
+                    body = portal_pages.investigated(
+                        data, labels, selected, outcome=outcome, page_num=int(number),
+                        csrf_token=csrf_token, writable=writable,
+                        writable_mailboxes=frozenset(portal_read._scope(answer_labels)) if writable else frozenset(),
+                        notice=notice,
+                    )
+                    return self._respond(200, body, headers=resp_headers)
+                return self._respond(404, '')
+            except Exception:
+                return self._respond(503, decision_pages.page(i18n.t('card.overview_unavailable'), '',
+                                                              wide=True, selected=selected if selected in labels else ''))
+        if decision_id is None and query.startswith('onderzoek=1'):
+            try:
+                pairs = urllib.parse.parse_qsl(query, strict_parsing=True, keep_blank_values=True, max_num_fields=5)
+                filters = dict(pairs)
+                selected = filters.get('mailbox', '')
+                rule = filters.get('regel', '')
+                lowered = filters.get('onterecht', '')
+                number = filters.get('pagina', '0')
+                if (len(pairs) != len(filters) or filters.get('onderzoek') != '1'
+                        or set(filters) - {'onderzoek', 'mailbox', 'regel', 'onterecht', 'pagina'}
+                        or (selected and selected not in labels) or lowered not in ('', '1')
+                        or (rule and not re.fullmatch('[a-z_]{1,48}', rule))
+                        or not re.fullmatch('[0-9]{1,6}', number)):
+                    return self._respond(404, '')
+                with contextlib.closing(server.store_factory()) as conn:
+                    rows, rules = decision_read.investigations(conn, [selected] if selected else labels,
+                                    rule=rule, lowered=bool(lowered), offset=100 * int(number))
+                return self._respond(503 if rows is None else 200,
+                                     decision_pages.investigations(rows, rules, labels, selected,
+                                                                   rule, lowered, int(number)))
+            except Exception:
+                return self._respond(503, decision_pages.page(i18n.t('card.investigations_unavailable'), '',
+                                                              wide=True, research=True,
+                                                              selected=selected if selected in labels else ''))
+        if decision_id is None and query:
+            filters = {f'mailbox={label}': label for label in labels} if len(labels) > 1 else {}
+            if query not in filters:
+                return self._respond(404, '')
+            selected = filters[query]
+        conn = None
+        headers = ()
+        code = 200
+        confirm_script = False
+        try:
+            conn = server.store_factory()
+            if decision_id is None:
+                rows, recent, running, stats = decision_read.inbox(conn, [selected] if selected else labels)
+                body = decision_pages.inbox(rows, recent, labels, selected, running, stats)
+            else:
+                d = decision_read.detail(conn, acl, principal, decision_id)
+                if not d:
+                    return self._respond(404, '')
+                if d.get('canonical'):
+                    return self._respond(303, '', headers=(('Location', f'/decisions/{d["canonical"]}'),))
+                from . import instance as _instance
+                try:
+                    d_label = _instance.label_for_mailbox(d['mailbox'])
+                except KeyError:
+                    d_label = ''
+                may_answer = self._portal_writable() and acl.allows(
+                    principal, Permission.ANSWER_DECISIONS, d_label)
+                params = {}
+                if query and query != 'unavailable':
+                    try:
+                        pairs = urllib.parse.parse_qsl(query, strict_parsing=True, keep_blank_values=True,
+                                                       max_num_fields=6)
+                        if len(dict(pairs)) == len(pairs):
+                            params = dict(pairs)
+                    except ValueError:
+                        pass
+                confirm = params.pop('confirm', None)
+                if confirm is None and query.partition('=')[0] == 'confirm':
+                    confirm = ''  # Keep malformed confirmation links on the error page.
+                # Navigation hints do not participate in lookup or authorization.
+                origin = params.get('from')
+                context = {'from': origin} if origin in ('pending', 'running', 'receipts', 'investigations') else {}
+                mailbox = params.get('mailbox', '')
+                if (mailbox in labels and len(labels) > 1
+                        and mailbox == d_label):
+                    context['mailbox'] = mailbox
+                if origin == 'investigations':
+                    for field, pattern in (('regel', '[a-z_]{1,48}'), ('onterecht', '1'), ('pagina', '[0-9]{1,6}')):
+                        if re.fullmatch(pattern, params.get(field, '')):
+                            context[field] = params[field]
+                if confirm is not None and confirm not in decision_pages.actions_for(d):
+                    return self._respond(400, decision_pages.unknown_choice(decision_id, context))
+                token = None
+                if d['status'] == 'open' and d['expired']:
+                    code = 410
+                elif may_answer and ((d['status'] == 'open' and d['source_current'] and d.get('review_ready'))
+                                     or (d['status'] == 'answered' and 'restore_inbox' in d.get('choices', {}))):
+                    key = cards.resolve_secret()
+                    if (not d['choices'] or not d['choices'].keys() <= decisions.PORTAL_CHOICES
+                            or (d.get('answer_contract') != decisions.review_feedback.REVIEW_V4
+                                and not d.get('profile_answer_context') and
+                                tuple(k for k in d['choices'] if k != 'review_valid_anchor')
+                                != tuple(decisions.review_feedback.CHOICES))):
+                        raise ValueError('incomplete decision preview')
+                    d['choice_bases'] = {a: decisions.review_feedback.basis(
+                        key, d, a, actor=decisions.actor_for(principal, key))
+                                         for a in d['choices']}
+                    if not all(re.fullmatch('[0-9a-f]{64}', b) for b in d['choice_bases'].values()):
+                        raise ValueError('invalid decision basis')
+                    secure = self._cookie_secure(provider)
+                    token = decision_csrf.current(key, principal, self.headers, secure=secure)
+                    if not token:
+                        token = decision_csrf.issue(key, principal)
+                        headers = (('Set-Cookie', decision_csrf.cookie_header(token, secure=secure)),)
+                    confirm_script = confirm is None and d['status'] == 'open'
+                inv_notice = params.get('inv', '') if params.get('inv') in ('queued', 'exists') else ''
+                body = decision_pages.detail(d, may_answer=may_answer, confirm=confirm,
+                                             token=token, conflict=query == 'unavailable',
+                                             context=context, inv_notice=inv_notice)
+        except Exception:
+            # Query errors can embed private values. No exception/log rendering.
+            return self._respond(503, decision_pages.page(i18n.t('decisions.tile.unavailable_note'), '', selected=selected,
+                                                          wide=decision_id is None))
+        finally:
+            if conn is not None:
+                conn.close()
+        return self._respond(code, body, headers=headers, confirm_script=confirm_script)
+
+    def _portal_answer(self, decision_id):
+        self.close_connection = True
+        acl = self.server.decision_access
+        if not self._portal_writable() or acl is None:
+            return self._respond(404, '')
+        provider, principal = self._authenticate(acl)
+        if principal is None:
+            return self._respond(401, '')
+        # Some webviews omit Origin or send literal null. Both still require
+        # full signed double-submit validation below, just like same-origin POSTs.
+        if not self._origin_ok(allow_missing=True):
+            return self._respond(403, decision_pages.page(
+                i18n.t('decisions.denied_title'), f'<p>{i18n.t("decisions.denied_origin")}</p>'))
+        pairs = self._bounded_form(4)
+        form = dict(pairs or [])
+        if (len(pairs or []) != 4 or form.keys() != {'version', 'action', 'csrf', 'review_basis'}
+                or not re.fullmatch(r'[1-9][0-9]{0,9}', form['version'])
+                or int(form['version']) > decisions.MAX_VERSION or decision_id > decisions.MAX_ID
+                or not re.fullmatch('[0-9a-f]{64}', form['review_basis'])):
+            return self._respond(400, '')
+        if form['action'] not in decisions.PORTAL_CHOICES:
+            return self._respond(400, decision_pages.unknown_choice(decision_id, {}))
+        conn = None
+        try:
+            key = cards.resolve_secret()
+            if not decision_csrf.valid(key, principal, self.headers, form['csrf'], secure=self._cookie_secure(provider)):
+                return self._respond(403, decision_pages.page(
+                    i18n.t('decisions.denied_title'), f'<p>{i18n.t("decisions.denied_csrf")}</p>'))
+            conn = self.server.store_factory()
+            if (form['action'] not in decisions.review_feedback.CHOICES
+                    and form['action'] not in ('restore_inbox', 'review_valid_anchor')):
+                preview = decision_read.detail(conn, acl, principal, decision_id)
+                if (not preview or not preview.get('profile_answer_context')
+                        or preview.get('answer_contract') != decisions.review_feedback.REVIEW_V2
+                        or form['action'] not in preview.get('choices', {})):
+                    return self._respond(400, decision_pages.unknown_choice(decision_id, {}))
+            result = decisions.answer(conn, acl=acl, principal=principal, key=key,
+                                      decision_id=decision_id, version=int(form['version']),
+                                      action=form['action'], review_basis=form['review_basis'])
+        except Exception:
+            return self._respond(500, decision_pages.page(
+                i18n.t('decisions.save_failed_title'),
+                f'<p><a href="/decisions/{decision_id}">{i18n.t("decisions.reopen_case")}</a>.</p>'))
+        finally:
+            if conn is not None:
+                conn.close()
+        if result is None:
+            return self._respond(404, '')
+        if result['state'] == 'invalid_action':
+            return self._respond(400, '')
+        suffix = '?unavailable' if result['state'] == 'stale' else ''
+        return self._respond(303, '', headers=(('Location', f'/decisions/{decision_id}{suffix}'),))
+
+    def _portal_deep_investigate(self, decision_id: int):
+        self.close_connection = True
+        acl = self.server.decision_access if isinstance(self.server, CardHTTPServer) else None
+        if not self._portal_writable() or acl is None:
+            return self._respond(404, '')
+        provider, principal = self._authenticate(acl)
+        if principal is None:
+            return self._respond(401, '')
+        if not self._origin_ok(allow_missing=True):
+            return self._respond(403, decision_pages.page(
+                i18n.t('decisions.denied_title'),
+                f'<p>{i18n.t("decisions.denied_origin")}</p>',
+            ))
+        pairs = self._bounded_form(2)
+        form = dict(pairs or [])
+        if len(pairs or []) != 1 or form.keys() != {'csrf'} or decision_id > decisions.MAX_ID:
+            return self._respond(400, '')
+        conn = None
+        try:
+            key = cards.resolve_secret()
+            if not decision_csrf.valid(key, principal, self.headers, form['csrf'], secure=self._cookie_secure(provider)):
+                return self._respond(403, decision_pages.page(
+                    i18n.t('decisions.denied_title'),
+                    f'<p>{i18n.t("decisions.denied_csrf")}</p>',
+                ))
+            conn = self.server.store_factory()
+            res = decisions.request_deep_investigation(
+                conn, acl=acl, principal=principal, key=key, decision_id=decision_id,
+            )
+        except Exception:
+            return self._respond(500, decision_pages.page(
+                i18n.t('decisions.save_failed_title'),
+                f'<p><a href="/decisions/{decision_id}">{i18n.t("decisions.reopen_case")}</a>.</p>',
+            ))
+        finally:
+            if conn is not None:
+                conn.close()
+        if res is None:
+            return self._respond(404, '')
+        if res['state'] == 'unavailable':
+            suffix = '?unavailable'
+        elif res['state'] == 'queued':
+            suffix = '?inv=queued'
+        else:
+            suffix = '?inv=exists'
+        return self._respond(303, '', headers=(('Location', f'/decisions/{decision_id}{suffix}'),))
+
+    def _portal_iban_receipt(self, receipt_id: int):
+        self.close_connection = True
+        acl = self.server.decision_access if isinstance(self.server, CardHTTPServer) else None
+        if not self._portal_writable() or acl is None:
+            return self._respond(404, '')
+        provider, principal = self._authenticate(acl)
+        if principal is None:
+            return self._respond(401, '')
+        if not self._origin_ok(allow_missing=False):
+            return self._respond(403, decision_pages.page(
+                'Keuze geweigerd', '<p>De herkomst van dit verzoek is niet toegestaan (<code>origin</code>).</p>'))
+        pairs = self._bounded_form(2)
+        form = dict(pairs or [])
+        if (len(pairs or []) != 2 or form.keys() != {'action', 'csrf'}
+                or receipt_id > decisions.MAX_ID
+                or form['action'] not in portal_read.IBAN_RECEIPT_ACTIONS):
+            return self._respond(400, '')
+        conn = None
+        try:
+            key = cards.resolve_secret()
+            if not decision_csrf.valid(key, principal, self.headers, form['csrf'], secure=self._cookie_secure(provider)):
+                return self._respond(403, decision_pages.page(
+                    'Keuze geweigerd', '<p>De beveiligingscontrole van het formulier is mislukt (<code>csrf</code>).</p>'))
+            answer_labels = acl.mailboxes(principal, Permission.ANSWER_DECISIONS)
+            if not answer_labels:
+                return self._respond(403, '')
+            conn = self.server.store_factory()
+            mailbox = portal_read.iban_receipt_mailbox(conn, answer_labels, receipt_id)
+            if not mailbox:
+                return self._respond(404, '')
+            from . import instance as _instance
+            try:
+                mb_label = _instance.label_for_mailbox(mailbox)
+            except KeyError:
+                return self._respond(403, '')
+            if not acl.allows(principal, Permission.ANSWER_DECISIONS, mb_label):
+                return self._respond(403, '')
+            actor = decisions.actor_for(principal, key)
+            result = portal_read.resolve_iban_receipt(
+                conn, mailbox=mailbox, receipt_id=receipt_id, action=form['action'], actor=actor,
+            )
+        except Exception:
+            return self._respond(500, decision_pages.page(
+                i18n.t('decisions.save_failed_title'),
+                f'<p><a href="/?weergave=onderzocht">{html.escape(i18n.t("card.back_to_investigated"))}</a>.</p>'))
+        finally:
+            if conn is not None:
+                conn.close()
+        if result == 'not_found':
+            return self._respond(404, '')
+        safe_notice = (
+            result if result in ('anchored', 'dismissed', 'flagged', 'already_resolved', 'invalid_iban')
+            else 'not_found'
+        )
+        return self._respond(
+            303,
+            '',
+            headers=(('Location', f'/?weergave=onderzocht&melding={safe_notice}'),),
+        )
+
+    def _brand_request(self, token, action=None):
+        if len(token) > MAX_TIER3_TOKEN_CHARS:
+            self._respond(403, self._page(i18n.lookup('CARD_PAGES', 'invalid', 'Invalid')))
+            return
+        conn = None
+        try:
+            conn = self.server.store_factory()
+            if action is None:
+                result = brand_candidates.view(conn, token)
+                conn.rollback()
+                code = 200 if result else 400
+                body = self._page(i18n.t('card.brand.confirm_title') if result else i18n.t('card.brand.invalid'))
+                if result:
+                    evidence = {k: result[k] for k in ('brand', 'domain', 'mailbox', 'sender', 'dmarc', 'vt', 'history_hits', 'first_seen')}
+                    details = html.escape(str(evidence))
+                    form = (f'<pre>{details}</pre><p>{html.escape(i18n.t("card.brand.vt_note"))}</p>'
+                            f'<form method="post" action="/brand/{html.escape(token, quote=True)}">'
+                            f'<button name="action" value="approve">{html.escape(i18n.t("card.brand.approve_btn"))}</button>'
+                            f'<button name="action" value="reject">{html.escape(i18n.t("card.brand.reject_btn"))}</button></form>')
+                    body = body.replace('</body>', form + '</body>')
+            else:
+                outcome = brand_candidates.apply(conn, token, action)
+                code = 200 if outcome in ('approved', 'rejected') else 409 if outcome == 'already_used' else 400
+                body = self._page({'approved': i18n.t('card.brand.approved'),
+                                   'rejected': i18n.t('card.brand.rejected'),
+                                   'already_used': i18n.t('card.brand.already_used')}.get(outcome, i18n.t('card.brand.invalid')))
+        except Exception:
+            code, body = 500, self._page(i18n.lookup('CARD_PAGES', 'invalid', 'Invalid'))
+        finally:
+            if conn is not None:
+                conn.close()
+        self._respond(code, body)
+        self._log('brand', '-', '', str(code))
+
+    def _tier3_request(self, token: str, action: str | None = None) -> None:
+        if len(token) > MAX_TIER3_TOKEN_CHARS:
+            self._respond(403, self._page(_PAGES['invalid']))
+            self._log('tier3', '-', '', 'invalid')
+            return
+        conn = None
+        try:
+            conn = self.server.store_factory()
+            if action is None:
+                result = tier3_cards.verify_question(conn, token)
+                if result.get('ok'):
+                    code, body = 200, self._tier3_page(result, token)
+                else:
+                    reason = result.get('reason')
+                    code = {'expired': 410, 'bad_mac': 403}.get(reason, 400)
+                    body = self._page(_PAGES['expired' if reason == 'expired' else 'invalid'])
+            else:
+                result = tier3_cards.apply_question(conn, token, action,
+                                                    remote=self.client_address[0])
+                outcome = result.get('result')
+                code = {'already_used': 409, 'expired': 410,
+                        'trusted': 200, 'verdict_spam': 200, 'discuss': 200}.get(outcome, 400)
+                heading = {409: i18n.lookup('CARD_PAGES', 'already_used', 'Already used'),
+                           410: i18n.lookup('CARD_PAGES', 'expired', 'Expired'),
+                           200: i18n.t('card.tier3.answer_received')}.get(code, i18n.lookup('CARD_PAGES', 'invalid', 'Invalid'))
+                body = self._page(heading)
+                if code == 200:
+                    receipt = html.escape(result['receipt'])
+                    body = body.replace('</body>', f'<pre>{receipt}</pre>\n</body>')
+        except Exception:
+            # Neither exception text/type nor any untrusted token/body is logged.
+            code, body = 500, self._page(i18n.lookup('CARD_PAGES', 'error', 'Invalid'))
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        self._respond(code, body)
+        self._log('tier3', '-', '', str(code))
+
+    def _tier3_page(self, result: dict, token: str) -> str:
+        def escaped(value):
+            return html.escape(str(value), quote=True)
+        deadline = time.strftime('%d-%m-%Y %H:%M UTC', time.gmtime(result['exp']))
+        details = (f"<p>{escaped(i18n.t('card.tier3.case'))}: {escaped(result['case'])}</p>\n"
+                   f"<p>{escaped(i18n.t('card.tier3.mailbox'))}: {escaped(result['mailbox'])}</p>\n"
+                   f"<p>{escaped(i18n.t('card.tier3.sender'))}: {escaped(result['addr'])}</p>\n"
+                   f"<p>{escaped(i18n.t('card.tier3.subject'))}: {escaped(result['subject'])}</p>\n"
+                   f"<p>{escaped(i18n.t('card.tier3.expires', deadline=deadline))}</p>\n")
+        dossier = dossier_text(result.get('dossier'))
+        details += (f'<h2>{escaped(i18n.t("card.tier3.findings_heading"))}</h2><pre>'
+                    + escaped(dossier) + '</pre>')
+        form = self._choice_form('t3', token, (
+            (action, label, _TIER3_HELP[action]) for action, label in _TIER3_CHOICES))
+        return self._page(i18n.t('card.tier3.prompt_title'), details + form)
+
+    # ------------------------------------------------------------------- cards
+    def _reject(self, verify_result: dict) -> None:
+        """Every failed verify: one clean page, distinct status, token never echoed."""
+        reason = verify_result.get("reason") or "malformed"
+        code = {"expired": 410, "bad_mac": 403}.get(reason, 400)
+        heading = i18n.lookup("CARD_PAGES", reason, i18n.lookup("CARD_PAGES", "invalid", _PAGES["invalid"]))
+        self._respond(code, self._page(heading))
+        self._log(reason, verify_result.get("mailbox", ""),
+                  verify_result.get("addr", ""), reason)
+
+    def _confirm_card(self, token: str) -> None:
+        """GET /c/<token>: prove the link is valid, change NOTHING."""
+        if len(token) > MAX_TOKEN_CHARS:
+            self._respond(403, self._page(i18n.lookup("CARD_PAGES", "invalid", _PAGES["invalid"])))
+            self._log("too-long-token", "-", "", "invalid")
+            return
+        res = cards.verify(token)
+        if not res.get("ok"):
+            self._reject(res)
+            return
+        self._log(f"confirm {res['action']}", res["mailbox"], res["addr"], "confirm")
+        self._respond(200, self._confirm_page(res, token))
+
+    def _confirm_page(self, res: dict, token: str) -> str:
+        """Self-contained confirmation page: no JS, one form, the token as its address."""
+        lang = i18n.active_language()
+        question = i18n.lookup("CARD_PAGES", f"confirm_{res['action']}", _PAGES[f"confirm_{res['action']}"])
+        q = html.escape(question)
+        raw_addr = res.get("addr") or ""
+        raw_mailbox = res.get("mailbox") or ""
+        exp = int(res.get("exp") or 0)
+        deadline = time.strftime("%d-%m-%Y %H:%M UTC", time.gmtime(exp))
+        hours_left = max(0, int(exp - time.time())) // 3600
+        form_token = html.escape(token, quote=True)
+        queued = ""
+        if res.get('action') == 'dismiss':
+            queued = '<p>' + html.escape(_INITIAL_CHOICES[-1][2]) + '</p>\n'
+        if res.get("action") in ("junk", "hold"):
+            # dark governs automatic decisions, not this click. The effect is
+            # queued; the page must not say the mail already moved.
+            note = html.escape(cards.QUEUED_EFFECT)
+            queued = (
+                f"<p>{note}. Donkere modus geldt voor automatische beslissingen, "
+                "niet voor deze klik.</p>\n")
+            if res.get("action") == "junk":
+                queued += ("<p>rspamd leert deze afzender pas als de mail in Junk "
+                           "staat — nog niet.</p>\n")
+        confirm_btn = html.escape(i18n.t("card.confirm_button"))
+        return (f'<!doctype html>\n<html lang="{lang}">\n<head>'
+                "<meta charset=\"utf-8\">"
+                f"<title>{q}</title></head>\n<body>\n"
+                f"<h1>{q}</h1>\n"
+                f"<p>{html.escape(i18n.t('card.confirm.addressed_to', mailbox=raw_mailbox))}</p>\n"
+                f"<p>{html.escape(i18n.t('card.confirm.sender', addr=raw_addr))}</p>\n"
+                f"<p>{html.escape(i18n.t('card.confirm.expires_hours', deadline=deadline, hours=hours_left))}</p>\n"
+                f"{queued}"
+                f'<form method="post" action="/c/{form_token}">\n'
+                f'<button type="submit">{confirm_btn}</button>\n'
+                "</form>\n"
+                f"<p>{html.escape(i18n.t('card.confirm.single_use'))}</p>\n"
+                "</body>\n</html>\n")
+
+    def _apply_card(self, token: str) -> None:
+        """POST /c/<token>: verify and apply exactly once — the atomic claim lives here."""
+        if len(token) > MAX_TOKEN_CHARS:
+            self._respond(403, self._page(_PAGES["invalid"]))
+            self._log("too-long-token", "-", "", "invalid")
+            return
+        res = cards.verify(token)
+        if not res.get("ok"):
+            self._reject(res)
+            return
+
+        action, store = res["action"], None
+        try:
+            store = self.server.store_factory()
+            result = cards.apply(res, store, remote=self.client_address[0])
+            receipt = cards.receipt_text(result, res, store)
+        except Exception as exc:               # a DB hiccup must stay a clean page
+            self._log(f"{action} error={type(exc).__name__}", res.get("mailbox", ""),
+                      res.get("addr", ""), "error")
+            self._respond(500, self._page(_PAGES["error"]))
+            return
+        finally:
+            if store is not None:
+                try:
+                    store.close()
+                except Exception:
+                    pass
+
+        if result == "already_used":
+            heading, code = _PAGES["already_used"], 409
+        elif result in cards.EFFECT_TEXT:
+            heading, code = receipt, 200
+        else:
+            heading, code = _PAGES["invalid"], 400
+        self._log(action, res["mailbox"], res["addr"], result)
+        self._respond(code, self._page(heading))
+
+
+def build_server(port: int, *, bind: str = DEFAULT_BIND, dsn=None, store_factory=None,
+                 decision_access=None, decision_writes=False, retire_legacy=False,
+                 identity_provider=None) -> CardHTTPServer:
+    """The one place the bind address exists: 127.0.0.1 by default; ``--bind 0.0.0.0``
+    only for the published (Traefik-routed) edge."""
+    return CardHTTPServer((bind, port), dsn=dsn, store_factory=store_factory,
+                          decision_access=decision_access, decision_writes=decision_writes,
+                          retire_legacy=retire_legacy, identity_provider=identity_provider)
+
+
+def main(argv=None) -> int:
+    from . import instance as _instance
+    default_bind = DEFAULT_BIND
+    default_port = DEFAULT_PORT
+    if _instance.has_explicit_instance():
+        inst = _instance.current_instance()
+        default_bind = inst.portal.bind
+        default_port = inst.portal.port
+    parser = argparse.ArgumentParser(
+        description="dokimasia card server (127.0.0.1 by default)")
+    parser.add_argument("--bind", default=default_bind,
+                        help=f"listen address (default {default_bind}; "
+                             "0.0.0.0 only for the published edge)")
+    parser.add_argument("--port", type=int, default=default_port,
+                        help=f"TCP port (default {default_port})")
+    args = parser.parse_args(argv)
+
+    try:
+        cards.resolve_secret()
+    except cards.CardError:
+        print("missing DOKIMASIA_CARD_SECRET (set it in your environment or .env)", file=sys.stderr)
+        return 2
+
+    dsn = resolve_cards_dsn()
+    if dsn is None:
+        print("missing portal DSN (set DOKIMASIA_CARDS_DSN or DOKIMASIA_CARDS_PGPASSWORD)",
+              file=sys.stderr)
+        return 2
+    try:
+        decision_access = _configured_decision_access()
+        identity_provider = _configured_identity_provider(decision_access)
+    except (OSError, ValueError):
+        print('P0: ongeldige ACL-configuratie; scope uitgeschakeld', file=sys.stderr)
+        decision_access = None
+        identity_provider = None
+    try:
+        server = build_server(args.port, bind=args.bind, dsn=dsn, decision_access=decision_access,
+                              decision_writes=True, retire_legacy=True,
+                              identity_provider=identity_provider)
+    except OSError as exc:
+        print(f"poort {args.port} niet te binden op {args.bind}: {exc}", file=sys.stderr)
+        return 2
+    except psycopg2.Error as exc:          # b.v. de rol mist rechten op de schema
+        print(f"kaartserver: database niet bruikbaar met de rol {CARDS_DB_USER}: "
+              f"{type(exc).__name__}", file=sys.stderr)
+        return 2
+    print(f"kaartserver {args.bind}:{args.port}", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

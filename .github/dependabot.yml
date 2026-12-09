@@ -1,0 +1,72 @@
+version: 2
+updates:
+  - package-ecosystem: "docker"
+    directory: "/deploy"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "07:00"
+      timezone: "UTC"
+    ignore:
+      # Stay on the tested Python 3.14.x-slim-trixie patch & Debian security digest line.
+      # Minor series bumps (e.g. 3.14 -> 3.15) require deliberate full-suite testing and Dockerfile path updates.
+      - dependency-name: "python"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
+      # Stay on Docker CLI 29.x patches & security digests.
+      - dependency-name: "docker"
+        update-types:
+          - "version-update:semver-major"
+    labels:
+      - "dependencies"
+      - "security"
+
+  - package-ecosystem: "docker-compose"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "07:00"
+      timezone: "UTC"
+    ignore:
+      # Track pg17-trixie patch/security digest rebuilds only; never auto-jump major PG/pgvector versions
+      # (PG 18+ changes /var/lib/postgresql data directory layout and breaks in-place upgrades).
+      - dependency-name: "pgvector/pgvector"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
+    labels:
+      - "dependencies"
+      - "security"
+
+  - package-ecosystem: "pip"
+    # Monitor only the hash-pinned container lockfiles, not pyproject.toml minimum build-system bounds (e.g. setuptools>=68).
+    directory: "/requirements"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "07:00"
+      timezone: "UTC"
+    ignore:
+      # Keep runtime/extractor libraries on their tested major lines; major upgrades require manual testing.
+      - dependency-name: "psycopg2"
+        update-types:
+          - "version-update:semver-major"
+      - dependency-name: "pymupdf-lite"
+        update-types:
+          - "version-update:semver-major"
+    labels:
+      - "dependencies"
+      - "security"
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "07:00"
+      timezone: "UTC"
+    labels:
+      - "dependencies"
+      - "security"

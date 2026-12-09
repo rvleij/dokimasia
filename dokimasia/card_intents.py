@@ -1,0 +1,714 @@
+"""Apply human junk/hold intents. The daemon is the only mailbox writer.
+
+A card click records the intent (``card_action.applied_at`` stays NULL). This
+module runs at the start of each daemon cycle, before new mail is fetched,
+and performs the IMAP effect exactly once.
+
+``mode=dark`` governs the daemon's OWN automatic decisions (``apply_decision``
+returns without moving). A human click is not an automatic decision: junk and
+hold intents are applied here even when the daemon is dark. The page says so.
+
+Idempotent: the row is locked and ``applied_at IS NULL`` is re-checked inside
+the transaction before any COPY, and a Message-ID that is no longer in the
+source folder is not copied again. Gone messages are marked ``skipped``.
+A mailbox that cannot be reached is logged; attempts are not burned, and the
+exception does not leave this module — the cycle retries next time.
+"""
+from __future__ import annotations
+
+import logging
+import sqlite3
+import time
+
+import psycopg2
+import psycopg2.extras
+
+from .features import registrable_domain
+
+log = logging.getLogger("dokimasia.card_intents")
+
+MAX_ATTEMPTS = 3
+_TRASH = frozenset({"trash", "deleted", "deleted items", "deleted messages"})
+
+
+class _Unreachable(Exception):
+    """The mailbox connection is dead. Not an attempt — retry next cycle."""
+
+
+def apply_pending(
+    store,
+    box,
+    *,
+    mailbox: str,
+    junk_folder: str = "Junk",
+    review_folder: str = "",
+    thunderbird_labels: bool = False,
+    cfg=None,
+    investigator_wake=None,
+    enqueue_investigator=None,
+) -> dict:
+    """Apply this mailbox's pending junk/hold/unflag_restore/deep_investigate intents. Never raises for IMAP.
+
+    ``mailbox`` is the daemon's own address: intents for another mailbox are
+    left for that mailbox's daemon (one writer per mailbox). ``dry_run`` is
+    the caller's job — this function moves mail.
+    """
+    out = {"applied": 0, "skipped": 0, "failed": 0, "pending": 0, "reason": ""}
+    conn = _conn_of(store)
+    if conn is None:
+        log.warning("card intents: no store; retry next cycle")
+        out["reason"] = "no_store"
+        return out
+    if not _table_exists(conn):
+        log.info("card intents: no card_action table; nothing to apply")
+        return out
+    if not _reachable(box):
+        log.warning("card intents: mailbox unreachable; retry next cycle")
+        out["reason"] = "unreachable"
+        return out
+    try:
+        rows = _pending(conn, mailbox)
+    except Exception as exc:
+        log.warning("card intents unreadable (%s); retry next cycle", type(exc).__name__)
+        out["reason"] = "unreadable"
+        return out
+    out["pending"] = len(rows)
+    if not rows:
+        log.info("card intents pending=0 mailbox=%s", mailbox)
+        return out
+    for row in rows:
+        try:
+            outcome = _apply_one(
+                conn,
+                box,
+                row,
+                junk_folder or "Junk",
+                review_folder=review_folder,
+                thunderbird_labels=thunderbird_labels,
+                store=store,
+                cfg=cfg,
+                investigator_wake=investigator_wake,
+                enqueue_investigator=enqueue_investigator,
+            )
+        except _Unreachable as exc:
+            log.warning("card intents: mailbox unreachable (%s); retry next cycle",
+                        type(exc.__cause__ or exc).__name__)
+            out["reason"] = "unreachable"
+            return out
+        except Exception as exc:
+            log.warning("card intent error (%s); left pending", type(exc).__name__)
+            out["failed"] += 1
+            continue
+        out[outcome] = out.get(outcome, 0) + 1
+    return out
+
+
+def _conn_of(store):
+    conn = getattr(store, "db", store)
+    if isinstance(conn, (psycopg2.extensions.connection, sqlite3.Connection)):
+        return conn
+    return None
+
+
+def _is_pg(conn) -> bool:
+    return isinstance(conn, psycopg2.extensions.connection)
+
+
+def _table_exists(conn) -> bool:
+    try:
+        if _is_pg(conn):
+            with conn.cursor() as cur:
+                cur.execute("SELECT to_regclass('card_action') IS NOT NULL")
+                row = cur.fetchone()
+            return bool(row and row[0])
+        row = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='card_action'"
+        ).fetchone()
+        return row is not None
+    except Exception:
+        return False
+
+
+def _reachable(box) -> bool:
+    if box is None or getattr(box, "conn", None) is None:
+        return False
+    try:
+        typ, _ = box.conn.noop()
+        return typ == "OK"
+    except Exception:
+        return False
+
+
+def _pending(conn, mailbox: str) -> list[dict]:
+    sql_pg = (
+        "SELECT nonce, action, mailbox, addr, mid, source_folder, uid, "
+        "uidvalidity, attempts FROM card_action "
+        "WHERE mailbox=%s AND action IN ('junk','hold','unflag_restore','deep_investigate') "
+        "AND applied_at IS NULL AND result='wacht' AND attempts < %s ORDER BY used_at")
+    sql_sq = (
+        "SELECT nonce, action, mailbox, addr, mid, source_folder, uid, "
+        "uidvalidity, attempts FROM card_action "
+        "WHERE mailbox=? AND action IN ('junk','hold','unflag_restore','deep_investigate') "
+        "AND applied_at IS NULL AND result='wacht' AND attempts < ? ORDER BY used_at")
+    if _is_pg(conn):
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(sql_pg, (mailbox, MAX_ATTEMPTS))
+            return [dict(r) for r in cur.fetchall()]
+    conn.row_factory = sqlite3.Row
+    return [dict(r) for r in conn.execute(sql_sq, (mailbox, MAX_ATTEMPTS))]
+
+
+def _apply_one(
+    conn,
+    box,
+    row: dict,
+    junk_folder: str,
+    *,
+    review_folder: str = "",
+    thunderbird_labels: bool = False,
+    store=None,
+    cfg=None,
+    investigator_wake=None,
+    enqueue_investigator=None,
+) -> str:
+    pg = _is_pg(conn)
+    prev = conn.autocommit if pg else None
+    if pg:
+        conn.autocommit = False
+    else:
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        locked = _lock(conn, row["nonce"])
+        if locked is None:
+            _rollback(conn, pg)
+            log.info("card intent already applied action=%s", row["action"])
+            return "skipped"
+        outcome = _effect(
+            conn,
+            box,
+            locked,
+            junk_folder,
+            review_folder=review_folder,
+            thunderbird_labels=thunderbird_labels,
+            store=store,
+            cfg=cfg,
+            investigator_wake=investigator_wake,
+            enqueue_investigator=enqueue_investigator,
+        )
+        if pg:
+            conn.commit()
+        else:
+            conn.execute("COMMIT")
+        return outcome
+    except _Unreachable:
+        _rollback(conn, pg)
+        raise
+    except Exception:
+        _rollback(conn, pg)
+        raise
+    finally:
+        if pg:
+            conn.autocommit = prev
+
+
+def _lock(conn, nonce: str):
+    if _is_pg(conn):
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                "SELECT nonce, action, mailbox, addr, mid, source_folder, uid, "
+                "uidvalidity, attempts FROM card_action "
+                "WHERE nonce=%s AND applied_at IS NULL AND result='wacht' "
+                "FOR UPDATE",
+                (nonce,))
+            row = cur.fetchone()
+        return dict(row) if row else None
+    row = conn.execute(
+        "SELECT nonce, action, mailbox, addr, mid, source_folder, uid, "
+        "uidvalidity, attempts FROM card_action "
+        "WHERE nonce=? AND applied_at IS NULL AND result='wacht'",
+        (nonce,)).fetchone()
+    return dict(row) if row else None
+
+
+def _effect(
+    conn,
+    box,
+    row: dict,
+    junk_folder: str,
+    *,
+    review_folder: str = "",
+    thunderbird_labels: bool = False,
+    store=None,
+    cfg=None,
+    investigator_wake=None,
+    enqueue_investigator=None,
+) -> str:
+    if row["action"] == "unflag_restore":
+        return _unflag_restore(
+            conn, box, row,
+            review_folder=review_folder,
+            thunderbird_labels=thunderbird_labels,
+        )
+    if row["action"] == "deep_investigate":
+        return _deep_investigate(
+            conn, box, row,
+            store=store, cfg=cfg, investigator_wake=investigator_wake,
+            enqueue_investigator=enqueue_investigator,
+        )
+    source = (row.get("source_folder") or "").strip() or "INBOX"
+    junk = (junk_folder or "Junk").strip() or "Junk"
+    if source.lower() in _TRASH or junk.lower() in _TRASH:
+        return _skip(conn, row, "refused_trash")
+    try:
+        box.select(source, readonly=True)
+    except Exception as exc:
+        if _unreachable(exc):
+            raise _Unreachable() from exc
+        return _fail(conn, row, "select_failed")
+    if row["action"] == "junk":
+        return _junk(conn, box, row, source, junk)
+    if row["action"] == "hold":
+        return _hold(conn, box, row, source)
+    return _fail(conn, row, "unknown_action")
+
+
+def _junk(conn, box, row: dict, source: str, junk: str) -> str:
+    mid = (row.get("mid") or "").strip()
+    in_source = _locate(box, row, source)
+    try:
+        box.select(junk, readonly=True)
+        in_junk = _search_mid(box, mid) if mid else []
+    except Exception as exc:
+        if _unreachable(exc):
+            raise _Unreachable() from exc
+        return _fail(conn, row, "junk_select_failed")
+    if len(in_source) > 1:
+        return _skip(conn, row, "ambiguous")
+    if not in_source and in_junk:
+        # The move already happened; the row was not stamped. Do not COPY again.
+        _block(conn, row)
+        _stamp(conn, row, "junked")
+        log.info("card intent applied action=junk how=already-in-junk folder=%s", junk)
+        return "applied"
+    if not in_source:
+        return _skip(conn, row, "gone")
+    if in_junk:
+        box.select(source, readonly=False)
+        if not box.safe_expunge(in_source[0]):
+            return _fail(conn, row, "expunge_refused")
+        _block(conn, row)
+        _stamp(conn, row, "junked")
+        log.info("card intent applied action=junk how=EXPUNGE-only uid=%s folder=%s",
+                 in_source[0], junk)
+        return "applied"
+    from .card_effects import move_to_junk
+    effect = move_to_junk(box, message_id=mid, source_folder=source, junk_folder=junk)
+    if not effect.get("moved"):
+        reason = effect.get("reason") or "move_failed"
+        if reason in {"not_found", "refused_trash", "already_there"}:
+            return _skip(conn, row, reason)
+        return _fail(conn, row, reason)
+    _block(conn, row)
+    _stamp(conn, row, "junked")
+    log.info("card intent applied action=junk how=%s uid=%s folder=%s",
+             effect.get("how"), effect.get("uid"), junk)
+    return "applied"
+
+
+def _hold(conn, box, row: dict, source: str) -> str:
+    from .card_effects import flag_hold
+    mid = (row.get("mid") or "").strip()
+    if not mid and not (row.get("uid") and row.get("uidvalidity")):
+        return _skip(conn, row, "no_target")
+    effect = flag_hold(box, message_id=mid, source_folder=source)
+    reason = effect.get("reason") or ""
+    if reason in {"not_found", "refused_trash"} or (not effect.get("flagged") and reason == "not_found"):
+        return _skip(conn, row, "gone" if reason == "not_found" else reason)
+    if reason == "ambiguous":
+        return _skip(conn, row, "ambiguous")
+    if not effect.get("flagged"):
+        return _fail(conn, row, reason or "flag_failed")
+    _stamp(conn, row, "held")
+    log.info("card intent applied action=hold how=FLAG uid=%s folder=%s",
+             effect.get("uid"), source)
+    return "applied"
+
+
+def _unflag_restore(
+    conn,
+    box,
+    row: dict,
+    *,
+    review_folder: str = "",
+    thunderbird_labels: bool = False,
+) -> str:
+    """Restore a confirmed-legitimate mail from quarantine to INBOX and clear Dokimasia-owned flags."""
+    from .actions import guarded_restore_and_unflag
+
+    mid = (row.get("mid") or "").strip()
+    source = (row.get("source_folder") or "").strip() or "INBOX"
+    candidates: list[str] = []
+    ordered_folders = (
+        ((source,) if source.upper() != "INBOX" else ())
+        + (
+            (review_folder or "AI Quarantine").strip(),
+            "AI Quarantine",
+            "AI Reviewed",
+            "INBOX",
+        )
+    )
+    for folder in ordered_folders:
+        if folder and folder not in candidates and folder.lower() not in _TRASH and folder.lower() not in {"junk", "spam"}:
+            candidates.append(folder)
+
+    found_folder = ""
+    found_uids: list[int] = []
+    for folder in candidates:
+        try:
+            uids = _locate(box, row, folder) if folder == source else (
+                _search_mid(box, mid) if mid and _select_quiet(box, folder) else []
+            )
+        except _Unreachable:
+            raise
+        except Exception:
+            continue
+        if len(uids) > 1:
+            return _skip(conn, row, "ambiguous")
+        if len(uids) == 1:
+            found_folder = folder
+            found_uids = uids
+            break
+
+    if not found_uids:
+        return _skip(conn, row, "gone")
+
+    uid = found_uids[0]
+    try:
+        box.select(found_folder, readonly=False)
+    except Exception as exc:
+        if _unreachable(exc):
+            raise _Unreachable() from exc
+        return _fail(conn, row, "select_failed")
+
+    res = guarded_restore_and_unflag(
+        box, uid, mid, found_folder, thunderbird_labels=thunderbird_labels,
+    )
+    if res.get("restored"):
+        _stamp(conn, row, "restored_unflagged" if res.get("unflagged") else "restored")
+        log.info("card intent applied action=unflag_restore uid=%s from=%s to=INBOX unflagged=%s",
+                 uid, found_folder, res.get("unflagged"))
+        return "applied"
+    if found_folder.upper() == "INBOX" and res.get("unflagged"):
+        _stamp(conn, row, "unflagged")
+        log.info("card intent applied action=unflag_restore uid=%s folder=%s unflagged=True",
+                 uid, found_folder)
+        return "applied"
+    reason = res.get("reason") or "no_change"
+    if reason in {"no_flags", "not_dokimasia_owned", "not_quarantine_folder", "forbidden_source"}:
+        return _skip(conn, row, reason)
+    return _fail(conn, row, reason)
+
+
+def _select_quiet(box, folder: str) -> bool:
+    try:
+        box.select(folder, readonly=True)
+        return True
+    except Exception as exc:
+        if _unreachable(exc):
+            raise _Unreachable() from exc
+        return False
+
+
+def _deep_investigate(
+    conn,
+    box,
+    row: dict,
+    *,
+    store=None,
+    cfg=None,
+    investigator_wake=None,
+    enqueue_investigator=None,
+) -> str:
+    """Enqueue an on-demand AI Investigator job requested by a human in the portal."""
+    if not _is_pg(conn) or store is None or enqueue_investigator is None:
+        return _skip(conn, row, "investigator_unavailable")
+    from . import features
+    from .classify import Verdict
+    from .policy import Decision
+
+    mailbox = str(row.get("mailbox") or "").strip().lower()
+    uid = int(row.get("uid") or 0)
+    uv = int(row.get("uidvalidity") or 0)
+    mid = str(row.get("mid") or "").strip()
+    source = (row.get("source_folder") or "").strip() or "INBOX"
+
+    with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute("SELECT to_regclass('dokimasia.investigator_job') IS NOT NULL AS ok")
+        if not (cur.fetchone() or {}).get("ok"):
+            return _skip(conn, row, "investigator_not_installed")
+        cur.execute(
+            """SELECT from_addr, from_domain, subject, verdict, confidence, category,
+                      reasons, decision_evidence
+               FROM dokimasia.mail
+               WHERE mailbox=%s AND uidvalidity=%s AND uid=%s""",
+            (mailbox, uv, uid),
+        )
+        mail_row = cur.fetchone()
+    if not mail_row:
+        return _skip(conn, row, "mail_not_found")
+
+    facts = {
+        "from_addr": mail_row.get("from_addr") or row.get("addr") or "",
+        "registrable_domain": mail_row.get("from_domain") or "",
+        "from_domain": mail_row.get("from_domain") or "",
+        "subject": mail_row.get("subject") or "",
+        "display_name": "",
+        "reply_domain": "",
+        "freemail": False,
+    }
+    auth = {}
+    links = []
+    attachments = []
+    refs = ()
+    subj_key = features.subject_key(facts["subject"])
+    try:
+        found = _locate(box, row, source)
+        if found:
+            box.select(source, readonly=True)
+            raw = box.fetch_raw(found[0])
+            msg = features.parse_message(raw)
+            brand_names = getattr(getattr(cfg, "brands", None), "names", ()) if cfg else ()
+            authserv = getattr(getattr(cfg, "imap", None), "authserv_id", "") if cfg else ""
+            own_dom = mailbox.rsplit("@", 1)[-1] if "@" in mailbox else ""
+            parsed_facts = features.sender_facts(msg, brand_names)
+            parsed_facts["subject"] = str(msg.get("Subject", "") or facts["subject"])
+            facts = parsed_facts
+            auth = features.auth_summary(msg, authserv, own_dom) if authserv else {}
+            links = features.extract_links(msg, 25)
+            attachments = features.attachments_summary(msg)
+            refs = features.thread_refs(msg)
+            subj_key = features.subject_key(facts["subject"])
+    except _Unreachable:
+        raise
+    except Exception as exc:
+        log.debug("deep_investigate raw peek fallback (%s)", type(exc).__name__)
+
+    ev = {}
+    raw_ev = mail_row.get("decision_evidence")
+    if isinstance(raw_ev, str) and raw_ev.strip():
+        try:
+            import json
+            ev = json.loads(raw_ev)
+        except Exception:
+            ev = {}
+    elif isinstance(raw_ev, dict):
+        ev = raw_ev
+
+    verdict_name = str(mail_row.get("verdict") or "review").strip().lower()
+    level = int(ev.get("effective_level") or {"safe": 0, "review": 1, "suspicious": 2, "phishing": 3}.get(verdict_name, 1))
+    verdict = Verdict(
+        verdict=verdict_name if verdict_name in {"safe", "review", "suspicious", "phishing"} else "review",
+        confidence=float(mail_row.get("confidence") or 0.5),
+        category=str(mail_row.get("category") or "other"),
+        reasons=[r for r in str(mail_row.get("reasons") or "").splitlines() if r.strip()],
+    )
+    decision = Decision(
+        action=str(ev.get("action") or "flag_only"),
+        alert=True,
+        kind="high" if level >= 2 else "review",
+        level=level,
+        reasons=list(verdict.reasons),
+    )
+    sig = {
+        "auth": auth,
+        "floor": str(ev.get("floor") or "safe"),
+        "hard": bool(ev.get("hard")),
+        "hard_hits": list(ev.get("hard_hits") or ()),
+        "hits": list(ev.get("hits") or ()),
+        "signal_codes": list(ev.get("signal_codes") or ()),
+    }
+    job_id = enqueue_investigator(
+        store,
+        mailbox=mailbox,
+        uidvalidity=uv,
+        uid=uid,
+        message_id=mid,
+        gate_reasons=["human_requested"],
+        phase1_level=level,
+        phase1_verdict=verdict.verdict,
+        phase1_confidence=verdict.confidence,
+        hold_alert=False,
+        facts=facts,
+        auth=auth,
+        signals_dict=sig,
+        verdict=verdict,
+        decision=decision,
+        links=links,
+        attachments=attachments,
+        payment=ev.get("payment") if isinstance(ev.get("payment"), dict) else {},
+        refs=refs,
+        subject_key_text=subj_key,
+        in_transaction=True,
+    )
+    if job_id is None:
+        return _skip(conn, row, "investigator_already_exists")
+    _stamp(conn, row, "investigate_queued")
+    if investigator_wake is not None:
+        try:
+            investigator_wake.set()
+        except Exception:
+            pass
+    log.info("card intent applied action=deep_investigate uid=%s job_id=%s", uid, job_id)
+    return "applied"
+
+
+def _locate(box, row: dict, source: str) -> list[int]:
+    """UIDs of this message in the currently selected folder, else by uid."""
+    mid = (row.get("mid") or "").strip()
+    if mid:
+        box.select(source, readonly=True)
+        return _search_mid(box, mid)
+    uid, uv = row.get("uid"), row.get("uidvalidity")
+    if not uid or not uv:
+        return []
+    try:
+        got = box.select(source, readonly=True)
+    except Exception as exc:
+        if _unreachable(exc):
+            raise _Unreachable() from exc
+        return []
+    if int(got or 0) != int(uv):
+        return []
+    return [int(uid)]
+
+
+def _search_mid(box, message_id: str) -> list[int]:
+    if not message_id:
+        return []
+    typ, data = box.conn.uid("SEARCH", None, "HEADER", "Message-ID", message_id)
+    if typ != "OK" or not data or not data[0]:
+        return []
+    raw = data[0] if isinstance(data[0], bytes) else str(data[0]).encode()
+    return [int(x) for x in raw.split()]
+
+
+def _stamp(conn, row: dict, result: str) -> None:
+    # Guard inside the transaction: a second writer that already stamped this
+    # row updates nothing. The COPY already checked the source folder.
+    if _is_pg(conn):
+        _exec(conn,
+              "UPDATE card_action SET applied_at=now(), result=%s "
+              "WHERE nonce=%s AND applied_at IS NULL",
+              (result, row["nonce"]))
+    else:
+        _exec(conn,
+              "UPDATE card_action SET applied_at=?, result=? "
+              "WHERE nonce=? AND applied_at IS NULL",
+              (time.time(), result, row["nonce"]))
+
+
+def _skip(conn, row: dict, reason: str) -> str:
+    _exec(conn,
+          "UPDATE card_action SET result='skipped', skip_reason=? WHERE nonce=? "
+          "AND applied_at IS NULL" if not _is_pg(conn) else
+          "UPDATE card_action SET result='skipped', skip_reason=%s WHERE nonce=%s "
+          "AND applied_at IS NULL",
+          (reason, row["nonce"]))
+    log.info("card intent skipped action=%s reason=%s", row["action"], reason)
+    return "skipped"
+
+
+def _fail(conn, row: dict, reason: str) -> str:
+    attempts = int(row.get("attempts") or 0) + 1
+    _exec(conn,
+          "UPDATE card_action SET attempts=? WHERE nonce=? AND applied_at IS NULL"
+          if not _is_pg(conn) else
+          "UPDATE card_action SET attempts=%s WHERE nonce=%s AND applied_at IS NULL",
+          (attempts, row["nonce"]))
+    if attempts >= MAX_ATTEMPTS:
+        _insert_alert(conn, "card", _failure_text(row, reason, attempts),
+                      str(row.get("mailbox") or ""))
+    log.warning("card intent failed action=%s attempt=%s reason=%s",
+                row["action"], attempts, reason)
+    return "failed"
+
+
+def _failure_text(row: dict, reason: str, attempts: int) -> str:
+    folder = (row.get("source_folder") or "").strip() or "INBOX"
+    return (
+        f"kaartactie niet uitgevoerd na {attempts} pogingen ({reason})\n"
+        f"actie {row.get('action')}\n"
+        f"mailbox {row.get('mailbox')}\n"
+        f"map {folder}\n"
+        f"bericht {row.get('mid') or '-'}\n"
+        f"👤 <{row.get('addr') or ''}>\n"
+    )
+
+
+def _block(conn, row: dict) -> None:
+    mailbox, addr = row["mailbox"], row["addr"]
+    dom = registrable_domain(addr.rpartition("@")[2].lower()) or None
+    if _is_pg(conn):
+        _exec(conn,
+              "UPDATE contact SET kind='geblokkeerd', kind_source='human', "
+              "approved_by='card', approved_at=now() WHERE mailbox=%s AND addr=%s",
+              (mailbox, addr))
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM contact WHERE mailbox=%s AND addr=%s", (mailbox, addr))
+            exists = cur.fetchone() is not None
+        if not exists:
+            _exec(conn,
+                  "INSERT INTO contact(mailbox, addr, dom, kind, kind_source, approved_by, "
+                  "approved_at, first_seen, last_seen) "
+                  "VALUES(%s,%s,%s,'geblokkeerd','human','card',now(),now(),now())",
+                  (mailbox, addr, dom))
+        return
+    now = time.time()
+    _exec(conn,
+          "UPDATE contact SET kind='geblokkeerd', kind_source='human', "
+          "approved_by='card', approved_at=? WHERE mailbox=? AND addr=?",
+          (now, mailbox, addr))
+    if conn.execute("SELECT 1 FROM contact WHERE mailbox=? AND addr=?",
+                    (mailbox, addr)).fetchone() is None:
+        _exec(conn,
+              "INSERT INTO contact(mailbox, addr, dom, kind, kind_source, approved_by, "
+              "approved_at, first_seen, last_seen) VALUES(?,?,?,?,?,?,?,?,?)",
+              (mailbox, addr, dom, "geblokkeerd", "human", "card", now, now, now))
+
+
+def _insert_alert(conn, kind: str, text: str, mailbox: str = "") -> None:
+    if _is_pg(conn):
+        _exec(conn, "INSERT INTO alerts(created_at, kind, text, mailbox) VALUES(%s,%s,%s,%s)",
+              (time.time(), kind, text, mailbox or ""))
+    else:
+        _exec(conn, "INSERT INTO alerts(created_at, kind, text) VALUES(?,?,?)",
+              (time.time(), kind, text))
+
+
+def _exec(conn, sql: str, params: tuple) -> None:
+    if _is_pg(conn):
+        with conn.cursor() as cur:
+            cur.execute(sql, params)
+    else:
+        conn.execute(sql, params)
+
+
+def _rollback(conn, pg: bool) -> None:
+    try:
+        if pg:
+            conn.rollback()
+        else:
+            conn.execute("ROLLBACK")
+    except Exception:
+        pass
+
+
+def _unreachable(exc: BaseException) -> bool:
+    if isinstance(exc, (OSError, TimeoutError)):
+        return True
+    name = type(exc).__name__.lower()
+    if name in {"abort", "timeout", "timeouterror"}:
+        return True
+    text = str(exc).lower()
+    return any(s in text for s in ("socket", "eof", "timed out", "connection reset",
+                                   "broken pipe"))

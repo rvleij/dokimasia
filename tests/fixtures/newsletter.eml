@@ -1,0 +1,20 @@
+Return-Path: <nieuwsbrief@example-shop.nl>
+Received: from mail.example-shop.nl (mail.example-shop.nl [185.10.10.10])
+	by mail.example.com (Postcow) with ESMTPS id 4XyZ77
+	for <robin@example.com>; Sun, 1 Nov 2026 18:00:00 +0100 (CET)
+Authentication-Results: mail.example.com;
+	spf=pass smtp.mailfrom=example-shop.nl;
+	dkim=pass header.d=example-shop.nl;
+	dmarc=pass header.from=example-shop.nl
+From: Voorjaarsactie <nieuwsbrief@example-shop.nl>
+To: robin@example.com
+Subject: Nog 3 dagen: 20% korting op alles
+Date: Sun, 1 Nov 2026 18:00:00 +0100
+Message-ID: <news-20261101-1@example-shop.nl>
+List-Unsubscribe: <https://example-shop.nl/unsubscribe?id=1>, <mailto:u@example-shop.nl>
+Precedence: bulk
+MIME-Version: 1.0
+Content-Type: text/plain; charset="utf-8"
+X-Spamd-Result: default: False [0.10 / 15.00]
+
+Nog drie dagen geldig. Bekijk de actie in de webshop.

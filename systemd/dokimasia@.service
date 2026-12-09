@@ -1,0 +1,18 @@
+[Unit]
+Description=dokimasia — AI review of the %i mailbox
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/dokimasia
+ExecStart=/usr/bin/python3 -u -m dokimasia.main --config /etc/dokimasia/mailboxes/%i.toml
+Restart=always
+RestartSec=15
+TimeoutStopSec=15
+Environment=PYTHONUNBUFFERED=1
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

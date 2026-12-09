@@ -1,0 +1,30 @@
+# build context is the repo root: docker build -f deploy/Dockerfile -t dokimasia:dev .
+# tests/fixtures is ~52K and the in-container unittest run needs it, so it stays.
+.git
+.gitignore
+__pycache__/
+*.pyc
+*.db
+*.db-wal
+*.db-shm
+.venv/
+# Task-owned isolated trees/logs must never enter a deployment build context.
+.integrity-*/
+scratch/
+# Periodic plumbing and its harvest/rebuild imports are baked into the image.
+.host-*/
+.silence-*/
+.folders-*/
+.attachments-*/
+.gap-*.py
+.deploy-*/
+.gap-*/
+systemd/
+README.md
+**/.p0-runtime/
+.env
+.env.*
+config/
+backups/
+.worktrees/
+.last-known-good-sha

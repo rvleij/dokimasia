@@ -1,0 +1,5 @@
+# Staging/explicit use only. Production Traefik is on another host; do not use
+# this overlay there until a private authenticated relay reaches this loopback.
+services:
+  cards:
+    command: ["--bind", "127.0.0.1", "--port", "8793"]

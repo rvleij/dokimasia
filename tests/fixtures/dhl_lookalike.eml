@@ -1,0 +1,19 @@
+Return-Path: <info@dhl-pakket-track.com>
+From: "DHL Pakketdienst" <info@dhl-pakket-track.com>
+To: robin@example.com
+Subject: Uw pakket NL884120377 is aangeboden — actie vereist binnen 24 uur
+Date: Mon, 2 Nov 2026 20:40:00 +0100
+Message-ID: <dhl-884120377@dhl-pakket-track.com>
+MIME-Version: 1.0
+Content-Type: text/html; charset="utf-8"
+Authentication-Results: mail.example.com; spf=pass smtp.mailfrom=dhl-pakket-track.com; dkim=pass; dmarc=pass
+
+<html><body>
+<p>Beste klant,</p>
+<p>Wij hebben uw pakket <b>NL884120377</b> aangeboden op uw adres, maar er is niemand thuis
+geweest. Uw pakket wordt na 24 uur retour gestuurd.</p>
+<p>Om een nieuwe bezorging te plannen dient u de openstaande kosten van
+<b>&euro; 2,95</b> te voldoen:</p>
+<p><a href="https://dhl-pakket-track.com/betaal/NL884120377">https://www.dhl.com/nl-nl/track</a></p>
+<p>Met vriendelijke groet,<br>DHL Pakketdienst</p>
+</body></html>

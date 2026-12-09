@@ -1,0 +1,611 @@
+"""IMAP access to the mailbox. No MOVE, no UIDPLUS was true of the client path this module grew up with (COPY +
+flags, guarded EXPUNGE). Modern Dovecot/Mailcow servers advertise both; card
+moves use UID MOVE when it is advertised (``card_effects``). This module's own
+``copy_to`` / ``safe_expunge`` path is unchanged — the daemon still does not MOVE.
+
+Never sets \\Seen: the unread state belongs to the human. Never expunges unless it can prove
+that our message is the only one flagged \\Deleted.
+"""
+from __future__ import annotations
+
+import contextlib
+from dataclasses import dataclass
+from hashlib import sha256
+import imaplib
+import logging
+import re
+import selectors
+import socket
+import ssl
+import sys
+
+log = logging.getLogger(__name__)
+
+FLAGS_RE = re.compile(rb"FLAGS \(([^)]*)\)")
+
+
+@dataclass(frozen=True)
+class ProfileProbe:
+    digest: str
+    flags: tuple[str, ...]
+    modseq: int | None
+    writable_flags: bool
+    writable_deleted: bool = False
+
+
+class DualStackIMAP4SSL(imaplib.IMAP4_SSL):
+    """Prefer IPv6 where configured; fall back to IPv4 on TCP failure only."""
+
+    def _create_socket(self, timeout):
+        if timeout == 0:
+            raise ValueError('Non-blocking socket (timeout=0) is not supported')
+        sys.audit('imaplib.open', self, self.host, self.port)
+        last_error = None
+        addresses = socket.getaddrinfo(self.host, self.port, socket.AF_UNSPEC,
+                                       socket.SOCK_STREAM, 0, socket.AI_ADDRCONFIG)
+        has_ipv4 = any(info[0] == socket.AF_INET for info in addresses)
+        for family, socktype, proto, _, address in sorted(addresses, key=lambda a: a[0] != socket.AF_INET6):
+            try:
+                sock = socket.socket(family, socktype, proto)
+                try:
+                    short_ipv6 = family == socket.AF_INET6 and has_ipv4
+                    if short_ipv6:
+                        sock.settimeout(3 if timeout is None else min(3, timeout))
+                    elif timeout is not None:
+                        sock.settimeout(timeout)
+                    sock.connect(address)
+                    if short_ipv6:
+                        sock.settimeout(socket.getdefaulttimeout() if timeout is None else timeout)
+                except BaseException:
+                    sock.close()
+                    raise
+            except OSError as exc:
+                last_error = exc
+                continue
+            try:
+                tls = self.ssl_context.wrap_socket(sock, server_hostname=self.host)
+            except BaseException:
+                sock.close()
+                raise
+            return tls
+        if last_error is not None:
+            raise last_error
+        raise OSError('No usable address for IMAP server')
+
+
+class Mailbox:
+    def __init__(self, host: str, port: int, user: str, password: str, timeout: int = 30):
+        self.host = host
+        self.port = port
+        self.user = user
+        self.password = password
+        self.timeout = timeout
+        self.conn: imaplib.IMAP4_SSL | None = None
+        self.selected: str | None = None
+        self.supports_custom_keywords: bool = True
+        self._subscribed_folders: set[str] = set()
+
+    # --- connection ------------------------------------------------------
+    def connect(self) -> None:
+        ctx = ssl.create_default_context()
+        self.conn = DualStackIMAP4SSL(self.host, self.port, ssl_context=ctx, timeout=self.timeout)
+        try:
+            self.conn.login(self.user, self.password)
+            # imaplib caches the pre-authentication CAPABILITY response. Dovecot
+            # may only advertise UIDPLUS / CONDSTORE after login.
+            typ, advertised = self.conn.capability()
+            if typ != 'OK' or not advertised or not all(isinstance(row, bytes) and row.strip()
+                                                        for row in advertised):
+                raise RuntimeError('authenticated IMAP CAPABILITY unavailable')
+            views = {frozenset(row.decode('ascii').upper().split()) for row in advertised}
+            if len(views) != 1:
+                raise RuntimeError('authenticated IMAP CAPABILITY ambiguous')
+            self.conn.capabilities = tuple(sorted(views.pop()))
+        except Exception:
+            self.close()
+            raise
+        self.selected = None
+        self._subscribed_folders = set()
+        log.info("imap connected %s as %s transport=%s", self.host, self.user,
+                 'IPv6' if self.conn.sock.family == socket.AF_INET6 else 'IPv4')
+
+    def close(self, *, force: bool = False) -> None:
+        conn = self.conn
+        if conn is not None:
+            if force:
+                with contextlib.suppress(Exception):
+                    conn.shutdown()
+            else:
+                try:
+                    conn.logout()
+                except Exception:
+                    with contextlib.suppress(Exception):
+                        conn.shutdown()
+        self.conn = None
+        self.selected = None
+        self.supports_custom_keywords = True
+        self._subscribed_folders = set()
+
+    def alive(self) -> bool:
+        try:
+            return self.conn is not None and self.conn.noop()[0] == "OK"
+        except Exception:
+            return False
+
+    # --- folders ---------------------------------------------------------
+    def ensure_folder(self, name: str) -> bool:
+        """Create IMAP folder if absent and subscribe to it best-effort so mail clients show it."""
+        folder = (name or "").strip()
+        if not folder:
+            return False
+        escaped = folder.replace("\\", "\\\\").replace('"', '\\"')
+        quoted = f'"{escaped}"'
+        typ, data = self.conn.create(quoted)
+        if typ == "OK":
+            log.info("created IMAP folder %s", folder)
+            self._subscribe_quiet(folder, quoted)
+            return True
+        text = b" ".join(d if isinstance(d, bytes) else str(d).encode() for d in (data or []))
+        upper = text.upper()
+        if b"ALREADYEXISTS" in upper or b"EXISTS" in upper or b"DUPLICATE" in upper:
+            self._subscribe_quiet(folder, quoted)
+            return True
+        try:
+            ltyp, ldata = self.conn.list('""', quoted)
+            if ltyp == "OK" and any(isinstance(row, bytes) and row.strip() for row in (ldata or ())):
+                self._subscribe_quiet(folder, quoted)
+                return True
+        except Exception:
+            pass
+        log.error("CREATE %s failed: %s", folder, text[:200])
+        return False
+
+    def _subscribe_quiet(self, folder: str, quoted: str) -> None:
+        subscribed = getattr(self, "_subscribed_folders", None)
+        if subscribed is None:
+            subscribed = set()
+            self._subscribed_folders = subscribed
+        if folder in subscribed:
+            return
+        try:
+            if hasattr(self.conn, "subscribe"):
+                self.conn.subscribe(quoted)
+        except Exception as exc:
+            log.debug("SUBSCRIBE %s ignored: %s", folder, exc)
+        subscribed.add(folder)
+
+    def select(self, folder: str, readonly: bool = False) -> int:
+        typ, data = self.conn.select(f'"{folder}"', readonly=readonly)
+        if typ != "OK":
+            raise RuntimeError(f"SELECT {folder} failed: {data}")
+        self.selected = folder
+        perm = self.conn.untagged_responses.get("PERMANENTFLAGS") or []
+        if perm:
+            tokens: set[bytes] = set()
+            for entry in perm:
+                raw = entry if isinstance(entry, bytes) else str(entry).encode("ascii", "ignore")
+                tokens.update(raw.replace(b"(", b" ").replace(b")", b" ").lower().split())
+            self.supports_custom_keywords = b"\\*" in tokens
+        else:
+            self.supports_custom_keywords = True
+        uv = self.conn.untagged_responses.get("UIDVALIDITY") or [b"0"]
+        return int(uv[0])
+
+    # --- reading ---------------------------------------------------------
+    def uids_since(self, last_uid: int) -> list[int]:
+        """All UIDs above `last_uid`. UID ranges include the highest UID, so filter explicitly."""
+        typ, data = self.conn.uid("SEARCH", None, "UID", f"{last_uid + 1}:*")
+        if typ != "OK":
+            raise RuntimeError(f"SEARCH UID failed: {data}")
+        uids = [int(x) for x in (data[0].split() if data and data[0] else [])]
+        return sorted(u for u in uids if u > last_uid)
+
+    def unseen_uids(self) -> list[int]:
+        typ, data = self.conn.uid("SEARCH", None, "UNSEEN")
+        if typ != "OK":
+            raise RuntimeError(f"SEARCH UNSEEN failed: {data}")
+        return sorted(int(x) for x in (data[0].split() if data and data[0] else []))
+
+    def fetch_raw(self, uid: int) -> bytes:
+        r"""Full message, PEEK only — a plain BODY[] would set \Seen and destroy the unread state."""
+        typ, data = self.conn.uid("FETCH", str(uid), "(BODY.PEEK[])")
+        if typ != "OK" or not data:
+            raise RuntimeError(f"FETCH {uid} failed: {typ}")
+        for part in data:
+            if isinstance(part, tuple) and len(part) > 1:
+                raw = part[1]
+                return raw.encode("utf-8", "surrogateescape") if isinstance(raw, str) else raw
+        raise RuntimeError(f"FETCH {uid} returned no body")
+
+    def count_from(self, addr: str, folders: tuple[str, ...],
+                   exclude_uid: int | None = None) -> int:
+        """How many messages this address sent BEFORE the one under judgement.
+
+        `exclude_uid` is not optional in practice: the mail being judged is sitting in the INBOX
+        while this runs, so a plain FROM search counts it and every genuine first contact arrives
+        with `heard_from >= 1`. Measured 2026-11-14: the "eerste contact" rule had not fired once
+        since 2026-11-01, and 31 of the 38 addresses cached at `heard_from=1` had exactly one
+        mail in the ledger — the count was the mail itself. Same family as the `thread_level`
+        self-match fixed in de0c843, one layer down.
+        """
+        total = 0
+        for folder in folders:
+            try:
+                self.select(folder, readonly=True)
+            except RuntimeError:
+                continue
+            typ, data = self.conn.uid("SEARCH", None, "FROM", f'"{addr}"')
+            if typ == "OK" and data and data[0]:
+                uids = data[0].split()
+                if exclude_uid is not None and folder.strip('"').upper() == "INBOX":
+                    uids = [u for u in uids if u != str(exclude_uid).encode()]
+                total += len(uids)
+        self.select("INBOX", readonly=False)
+        return total
+
+    def count_sent_to(self, addr: str, folder: str = "Sent") -> int:
+        """Did *I* ever write to this address? Proof of a two-way relationship."""
+        try:
+            self.select(folder, readonly=True)
+        except RuntimeError:
+            return 0
+        typ, data = self.conn.uid("SEARCH", None, "TO", f'"{addr}"')
+        count = len(data[0].split()) if typ == "OK" and data and data[0] else 0
+        self.select("INBOX", readonly=False)
+        return count
+
+    # --- flags -----------------------------------------------------------
+    def current_flags(self, uid: int) -> list[str]:
+        typ, data = self.conn.uid("FETCH", str(uid), "(FLAGS)")
+        if typ != "OK" or not data or not data[0]:
+            return []
+        raw = data[0] if isinstance(data[0], bytes) else str(data[0]).encode()
+        m = FLAGS_RE.search(raw)
+        return [f.decode() for f in m.group(1).split()] if m else []
+
+    def add_flag(self, uid: int, flag: str) -> bool:
+        typ, _ = self.conn.uid("STORE", str(uid), "+FLAGS", f"({flag})")
+        return typ == "OK"
+
+    def remove_flag(self, uid: int, flag: str) -> bool:
+        typ, _ = self.conn.uid("STORE", str(uid), "-FLAGS", f"({flag})")
+        return typ == "OK"
+
+    def profile_probe(self, folder: str, validity: int, uid: int, *, readonly: bool):
+        """Read an exact P1 target, without setting Seen or guessing tagged UID identity."""
+        if any(type(n) is not int or not 0 < n < 2**32 for n in (validity, uid)):
+            raise ValueError('profile probe requires one exact UID and generation')
+        if self.select(folder, readonly=readonly) != validity:
+            raise RuntimeError('profile UIDVALIDITY changed')
+        conn = self.conn
+        if conn is None:
+            raise RuntimeError('profile IMAP is disconnected')
+        if conn.untagged_responses.get('UIDVALIDITY') != [str(validity).encode()]:
+            raise RuntimeError('profile UIDVALIDITY ambiguous')
+        caps = {v.decode() if isinstance(v, bytes) else v for v in conn.capabilities}
+        condstore = 'CONDSTORE' in caps
+        permanent = conn.untagged_responses.get('PERMANENTFLAGS') or []
+        typ, data = conn.uid('FETCH', str(uid), '(UID FLAGS BODY.PEEK[]' + (' MODSEQ)' if condstore else ')'))
+        if typ != 'OK':
+            raise RuntimeError('profile FETCH rejected')
+        if data == [None]:
+            return None
+        if (len(data) != 2 or not isinstance(data[0], tuple) or len(data[0]) != 2 or
+                not all(isinstance(v, bytes) for v in (*data[0], data[1]))):
+            raise RuntimeError('ambiguous profile FETCH')
+        prefix, raw = data[0]
+        metadata = prefix + b' ' + data[1]
+        uids = re.findall(rb'\bUID ([0-9]+)\b', metadata)
+        flags = FLAGS_RE.findall(metadata)
+        modseq = re.findall(rb'\bMODSEQ \(([0-9]+)\)', metadata)
+        if uids != [str(uid).encode()] or len(flags) != 1 or len(modseq) > 1:
+            raise RuntimeError('profile FETCH omitted or mismatched identity')
+        counter = int(modseq[0]) if modseq else None
+        allowed = (set(permanent[0].strip(b'()').lower().split()) if len(permanent) == 1
+                   and isinstance(permanent[0], bytes) else set())
+        writable = not readonly and condstore and bool(counter)
+        return ProfileProbe(sha256(raw).hexdigest(), tuple(v.decode('ascii') for v in flags[0].split()), counter,
+                            writable and {b'\\*', b'\\flagged'} <= allowed,
+                            writable and b'\\deleted' in allowed)
+
+    def profile_flag(self, uid: int, modseq: int, flags: list[str]) -> str:
+        """One atomic conditional additive STORE; never replaces any existing flags."""
+        conn = self.conn
+        if conn is None:
+            raise RuntimeError('profile IMAP is disconnected')
+        conn.response('MODIFIED')  # clear a response from a previous UID
+        # imaplib <=3.13 unpacks STORE into exactly three arguments; the
+        # operation token expands verbatim to the two IMAP grammar elements.
+        typ, _ = conn.uid('STORE', str(uid), f'(UNCHANGEDSINCE {modseq}) +FLAGS.SILENT',
+                          '(' + ' '.join(flags) + ')')
+        _, modified = conn.response('MODIFIED')
+        if modified and any(modified):
+            return 'modified'
+        return 'accepted' if typ == 'OK' else 'rejected'
+
+    def profile_manual_target(self, folder: str, mid: str) -> tuple[int, bool]:
+        """Return target UIDVALIDITY and absence of a duplicate candidate.
+
+        A header SEARCH may veto COPY but cannot identify an owned occurrence.
+        No UID is returned; only a tagged COPYUID with exact readback can establish
+        ownership. A later COPY must match this generation, and the source must
+        be independently proven and reselected for writing before that COPY.
+        """
+        if folder not in ('Junk', 'INBOX'):
+            raise ValueError('manual profile target folder not allowed')
+        if (not isinstance(mid, str) or len(mid) > 998
+                or not re.fullmatch(r'<[!-~]+@[!-~]+>', mid)
+                or any(ch in mid[1:-1] for ch in '<>"\\')):
+            raise ValueError('manual profile target requires a safe Message-ID')
+        conn = self.conn
+        if conn is None or not {'UIDPLUS', 'CONDSTORE'} <= set(conn.capabilities):
+            raise RuntimeError('manual profile target requires UIDPLUS and CONDSTORE')
+        validity = self.select(folder, readonly=True)
+        generations = conn.untagged_responses.get('UIDVALIDITY')
+        if not (0 < validity < 2**32 and generations == [str(validity).encode()]):
+            raise RuntimeError('manual profile target UIDVALIDITY unavailable or ambiguous')
+        typ, rows = conn.uid('SEARCH', 'HEADER', 'Message-ID', f'"{mid}"')
+        if typ != 'OK' or len(rows or ()) != 1 or not isinstance(rows[0], bytes):
+            raise RuntimeError('manual profile target SEARCH unavailable or ambiguous')
+        payload = rows[0]
+        if payload:
+            if not re.fullmatch(rb'[1-9][0-9]{0,9}(?: [1-9][0-9]{0,9})*', payload):
+                raise RuntimeError('manual profile target SEARCH returned malformed UIDs')
+            if any(int(uid) >= 2**32 for uid in payload.split()):
+                raise RuntimeError('manual profile target SEARCH returned out of range UIDs')
+        return validity, not payload
+
+    def profile_copy(self, uid: int, *, destination: str = 'AI Quarantine'):
+        """Return the exact UIDPLUS mapping, never infer it from a search.
+
+        For a human direction, the caller must already hold the outbox lock,
+        verify source/target preconditions, and commit its pre-COPY journal.
+        None is not evidence that the server made no copy.
+        """
+        if type(uid) is not int or not 0 < uid < 2**32:
+            raise ValueError('profile COPY requires one valid source UID')
+        is_quarantine = destination in ('AI Quarantine', 'AI Reviewed')
+        if not is_quarantine and (self.selected, destination) not in {
+            ('INBOX', 'Junk'), ('AI Reviewed', 'Junk'), ('AI Quarantine', 'Junk'),
+            ('Junk', 'INBOX'), ('AI Reviewed', 'INBOX'), ('AI Quarantine', 'INBOX'),
+        }:
+            raise ValueError('profile COPY direction not allowed')
+        conn = self.conn
+        if conn is None or 'UIDPLUS' not in conn.capabilities:
+            return None
+        if not is_quarantine and ('CONDSTORE' not in conn.capabilities or conn.is_readonly):
+            raise RuntimeError('human profile COPY requires a writable CONDSTORE selection')
+        conn.response('COPYUID')
+        tagged = None
+        if is_quarantine:
+            typ, _ = conn.uid('COPY', str(uid), f'"{destination}"')
+        else:
+            if conn.state != 'SELECTED':
+                raise RuntimeError('human profile COPY requires a writable selection')
+            # uid() discards the tagged completion for COPY. The shared cache
+            # also includes untagged OK codes, which alone aren't the COPY ACK.
+            typ, tagged = conn._simple_command('UID', 'COPY', str(uid), f'"{destination}"')
+        _, record = conn.response('COPYUID')
+        if typ != 'OK' or not record or len(record) != 1 or not isinstance(record[0], bytes):
+            return None
+        if not is_quarantine and (not tagged or len(tagged) != 1 or not isinstance(tagged[0], bytes)
+                or not re.match(rb'\[COPYUID ' + re.escape(record[0]) + rb'\](?:\s|$)', tagged[0])):
+            return None
+        match = re.fullmatch(rb'([1-9][0-9]{0,9}) ([1-9][0-9]{0,9}) ([1-9][0-9]{0,9})', record[0])
+        if not match:
+            return None
+        validity, source, target = map(int, match.groups())
+        if source == uid and max(validity, source, target) <= 2**32 - 1:
+            return validity, target
+        return None
+
+    def profile_uid_expunge(self, uid: int):
+        if type(uid) is not int or not 0 < uid < 2**32:
+            raise ValueError('profile UID EXPUNGE requires one valid source UID')
+        if self.conn is None or 'UIDPLUS' not in self.conn.capabilities:
+            raise RuntimeError('UIDPLUS required')
+        if self.conn.state != 'SELECTED' or self.conn.is_readonly:
+            raise RuntimeError('profile UID EXPUNGE requires a writable selection')
+        typ, _ = self.conn.uid('EXPUNGE', str(uid))
+        return typ == 'OK'
+
+    # --- moving ----------------------------------------------------------
+    def copy_to(self, uid: int, folder: str, message_id: str) -> bool:
+        """COPY, then prove it landed (no UIDPLUS here), then restore the prior folder selection."""
+        prev = self.selected or "INBOX"
+        typ, data = self.conn.uid("COPY", str(uid), f'"{folder}"')
+        if typ != "OK":
+            log.error("COPY uid=%s -> %s failed: %s", uid, folder, data)
+            return False
+        self.select(folder, readonly=True)
+        typ, data = self.conn.uid("SEARCH", None, "HEADER", "Message-ID", message_id)
+        found = typ == "OK" and bool(data and data[0].strip())
+        self.select(prev, readonly=False)
+        if not found:
+            log.warning("COPY uid=%s -> %s not found by Message-ID %s", uid, folder, message_id)
+        return found
+
+    def safe_expunge(self, uid: int) -> bool:
+        r"""Delete exactly one message. Aborts if any OTHER message is already flagged \Deleted.
+
+        No UIDPLUS => no UID EXPUNGE. A bare EXPUNGE would also destroy whatever another client
+        (Apple Mail) has queued, so we refuse rather than guess.
+        """
+        typ, _ = self.conn.uid("STORE", str(uid), "+FLAGS", r"(\Deleted)")
+        if typ != "OK":
+            return False
+        typ, data = self.conn.uid("SEARCH", None, "DELETED")
+        flagged = {int(x) for x in (data[0].split() if typ == "OK" and data and data[0] else [])}
+        if flagged != {uid}:
+            log.error("EXPUNGE refused: \\Deleted set is %s, expected {%s}", sorted(flagged), uid)
+            self.conn.uid("STORE", str(uid), "-FLAGS", r"(\Deleted)")
+            return False
+        typ, _ = self.conn.expunge()
+        return typ == "OK"
+
+    # --- idle ------------------------------------------------------------
+    _MAX_IDLE_DRAIN_LINES = 64
+
+    @staticmethod
+    def _is_tagged_ok(line: bytes, tag: bytes) -> bool | None:
+        """Return True for '<tag> OK', False for '<tag> NO/BAD/...', None for other lines."""
+        prefix = tag + b" "
+        if line.startswith(prefix):
+            rest = line[len(prefix):].lstrip().upper()
+            return rest.startswith(b"OK") and (len(rest) == 2 or rest[2:3] in (b" ", b"\r", b"\n"))
+        if line.rstrip(b"\r\n") == tag:
+            return False
+        return None
+
+    def _drain_idle_done(self, tag: bytes) -> None:
+        for _ in range(self._MAX_IDLE_DRAIN_LINES):
+            line = self.conn.readline()
+            if not line:
+                raise ConnectionError("connection closed waiting for IDLE DONE")
+            tagged_ok = self._is_tagged_ok(line, tag)
+            if tagged_ok is True:
+                return
+            if tagged_ok is False:
+                raise ConnectionError(f"IDLE DONE failed: {line!r}")
+            if line.upper().startswith(b"* BYE"):
+                raise ConnectionError(f"server closed during IDLE DONE: {line!r}")
+        raise ConnectionError("IDLE DONE exceeded untagged response limit")
+
+    def _idle_wait_readable(self, timeout: float) -> bool | None:
+        """Wait up to `timeout`s for IDLE data without triggering SocketIO timeout poisoning.
+
+        Returns True when data (or EOF) is ready to read, False on clean timeout, or None when
+        the connection has no selectable file descriptor (e.g. unit-test doubles).
+        """
+        if hasattr(self.conn, "_readbuf"):
+            if any(self.conn._readbuf):
+                return True
+        sock = getattr(self.conn, "sock", None)
+        pending = getattr(sock, "pending", None)
+        is_ssl = callable(pending)
+        if is_ssl and pending() > 0:
+            return True
+        fileno = getattr(sock, "fileno", None)
+        if not callable(fileno):
+            return None
+        fd = fileno()
+        if not isinstance(fd, int) or fd < 0:
+            return None
+        # Python 3.13 imaplib buffers through io.BufferedReader (`conn.file`), which may
+        # already hold bytes coalesced with "+ idling\r\n". Probe non-blockingly without
+        # tripping SocketIO._timeout_occurred (only TimeoutError sets that flag).
+        if not hasattr(self.conn, "_readbuf"):
+            file_obj = getattr(self.conn, "file", None)
+            peek = getattr(file_obj, "peek", None)
+            if callable(peek):
+                gettimeout = getattr(sock, "gettimeout", None)
+                prev = gettimeout() if callable(gettimeout) else self.timeout
+                try:
+                    sock.settimeout(0.0)
+                    peeked = peek(1)
+                except (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
+                    pass
+                else:
+                    if peeked or is_ssl:
+                        return True
+                finally:
+                    sock.settimeout(prev)
+        with selectors.DefaultSelector() as sel:
+            sel.register(sock, selectors.EVENT_READ)
+            return bool(sel.select(max(0.0, timeout)))
+
+    def idle_wait(self, timeout: float | None = None) -> bool:
+        """Block until the server reports a change; True = something arrived.
+
+        IMAP IDLE is a raw exchange (imaplib has no wrapper). We only need a wake-up signal,
+        because the caller re-runs SEARCH UID afterwards — the untagged line itself is not
+        parsed. A timeout returns False and the caller simply renews the IDLE.
+        """
+        timeout = max(0.0, float(timeout or 1500))
+        woke = False
+        idling = False
+        conn_dead = False
+        tag: bytes | None = None
+        try:
+            try:
+                self.conn.sock.settimeout(self.timeout)
+                tag = self.conn._new_tag()
+                self.conn.send(tag + b" IDLE\r\n")
+            except Exception:
+                conn_dead = True
+                raise
+            saw_untagged = False
+            for _ in range(self._MAX_IDLE_DRAIN_LINES):  # wait for "+ idling" (or a rejection)
+                try:
+                    line = self.conn.readline()
+                except Exception:
+                    conn_dead = True
+                    raise
+                if not line:
+                    conn_dead = True
+                    raise ConnectionError("connection closed during IDLE")
+                if line.startswith(b"+"):
+                    idling = True
+                    break
+                if self._is_tagged_ok(line, tag) is not None:
+                    raise ConnectionError(f"IDLE rejected: {line!r}")
+                if line.upper().startswith(b"* BYE"):
+                    conn_dead = True
+                    raise ConnectionError(f"server closed during IDLE: {line!r}")
+                if line.startswith(b"*"):
+                    saw_untagged = True
+            else:
+                conn_dead = True
+                raise ConnectionError("IDLE continuation exceeded untagged response limit")
+            if saw_untagged:
+                woke = True
+            else:
+                ready = None
+                try:
+                    ready = self._idle_wait_readable(timeout)
+                    if ready is False:
+                        woke = False
+                    else:
+                        if ready is None:
+                            self.conn.sock.settimeout(timeout)
+                        line = self.conn.readline()      # EXISTS / EXPUNGE / FETCH, or a socket timeout
+                        if not line:
+                            conn_dead = True
+                            raise ConnectionError("connection closed during IDLE")
+                        if line.upper().startswith(b"* BYE"):
+                            conn_dead = True
+                            raise ConnectionError(f"server closed during IDLE: {line!r}")
+                        tagged_ok = self._is_tagged_ok(line, tag)
+                        if tagged_ok is True:
+                            idling = False
+                            woke = True
+                        elif tagged_ok is False:
+                            idling = False
+                            conn_dead = True
+                            raise ConnectionError(f"IDLE terminated by server: {line!r}")
+                        else:
+                            woke = True
+                except (socket.timeout, TimeoutError):
+                    woke = False
+                    if ready is True:
+                        log.warning("IDLE read timed out after socket became readable; resetting IMAP session")
+                        conn_dead = True
+                except Exception:
+                    conn_dead = True
+                    raise
+        finally:
+            if self.conn is not None:
+                with contextlib.suppress(Exception):
+                    self.conn.sock.settimeout(self.timeout)
+            if conn_dead:
+                self.close(force=True)
+            elif idling and self.conn is not None:
+                try:
+                    self.conn.send(b"DONE\r\n")
+                    self._drain_idle_done(tag)
+                except Exception as exc:
+                    log.warning("IDLE DONE failed (%s); resetting IMAP session", type(exc).__name__)
+                    self.close(force=True)
+            if tag is not None and self.conn is not None and hasattr(self.conn, "tagged_commands"):
+                self.conn.tagged_commands.pop(tag, None)
+        return woke

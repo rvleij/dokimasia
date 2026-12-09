@@ -1,0 +1,1623 @@
+"""Server-rendered modern Dutch pages for Wave 4 portal tabs: Mailstroom, Afzenders & Leren, Statistiek."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from html import escape
+import time
+
+from . import decision_pages as dp, instance as _instance
+
+VERDICT_META = {
+    'safe': ('Veilig', 'ok'),
+    'review': ('Review', 'warn'),
+    'suspicious': ('Verdacht', 'risk'),
+    'phishing': ('Phishing', 'risk'),
+    'overig': ('Overig', 'info'),
+}
+
+SIGNAL_LABELS = {
+    'nieuwe_vorm': 'Nieuwe vorm',
+    'brand_mismatch': 'Merkmismatch',
+    'disposable_email': 'Wegwerpdomein',
+    'openphish_host': 'OpenPhish',
+    'rdap_young': 'Jong domein (<90d)',
+    'tactic_memory': 'Eigen geheugen',
+    'public_tactic_memory': 'Publiek geheugen',
+    'infra_tone_drift': 'Infra-/taalafwijking',
+    'qr_link': 'QR-link',
+    'off_channel': 'off-channel',
+    'personal_display_impersonation': 'Naam-impersonatie contact',
+    'personal_domain_lookalike': 'Lookalike contactdomein',
+    'prompt_injection_suspected': 'Vermoedelijke prompt-injectie',
+    'hidden_html_text': 'Verborgen HTML/onzichtbare tekst',
+    'thread_cc_drop': 'CC weggevallen in thread',
+    'thread_participant_shift': 'Deelnemerwissel in thread',
+    'sender_style_drift': 'Stijlafwijking afzender',
+    'abused_saas_novelty': 'Nieuwe gedeelde SaaS-link',
+    'weaponized_attachment_active_content': 'Actieve inhoud in bijlage',
+    'attachment_external_link': 'Externe link in bijlage',
+    'community_tactic_match': 'Community-aanvalspatroon',
+}
+
+FEED_LABELS = {
+    'disposable_email': 'Wegwerpdomeinen (disposable-email-domains)',
+    'openphish_host': 'OpenPhish actieve phishinghosts',
+    'public_tactics': 'Gecureerde NL/EN aanvalspatronen',
+}
+
+
+def _mailbox_switcher(labels, selected: str, *, weergave: str, **extra) -> str:
+    from . import i18n
+    if len(labels) <= 1:
+        return ''
+    links = []
+    for key, text in [('', i18n.t('nav.all_mailboxes')), *((k, k.capitalize()) for k in sorted(labels))]:
+        cur = ' aria-current="true"' if key == selected else ''
+        href = dp._url('/', weergave=weergave, mailbox=key, **extra)
+        links.append(f'<a href="{href}"{cur}>{escape(text)}</a>')
+    return f'<nav class="mail-filter" aria-label="{escape(i18n.t("nav.filter_mailbox"))}">{"".join(links)}</nav>'
+
+
+def _verdict_badge(verdict: str | None) -> str:
+    from . import i18n
+    meta = i18n.lookup('VERDICT_META', (verdict or '').lower())
+    lbl, tone = meta if meta is not None else (i18n.t('verdict.unknown'), 'info')
+    return dp._badge(lbl, tone)
+
+
+def _maturity_badge(tier: str | None) -> str:
+    from . import i18n
+    key = (tier or '').strip().lower()
+    if not key:
+        return ''
+    meta = i18n.lookup('MATURITY_META', key)
+    lbl, tone = meta if meta is not None else (key, 'info')
+    return dp._badge(lbl, tone)
+
+
+def _backfill_badge(status: str | None) -> str:
+    from . import i18n
+    key = (status or '').strip().lower()
+    meta = i18n.lookup('BACKFILL_STATUS_META', key)
+    lbl, tone = meta if meta is not None else (key or i18n.t('verdict.unknown'), 'info')
+    return dp._badge(lbl, tone)
+
+
+def _sent_watch_badge(alert_kind: str | None) -> str:
+    from . import i18n
+    key = (alert_kind or '').strip().lower()
+    meta = i18n.lookup('SENT_WATCH_ALERT_META', key)
+    lbl, tone = meta if meta is not None else (key or 'Sent Watch', 'risk')
+    return dp._badge(lbl, tone)
+
+
+def _bar(pct: float, tone: str = '') -> str:
+    clamped = max(0.0, min(100.0, float(pct)))
+    cls = f'bar-fill {tone}'.strip()
+    return f'<div class="bar-track" aria-hidden="true"><div class="{cls}" style="width:{clamped:.1f}%"></div></div>'
+
+
+def _short_measured_line(measured: dict | None) -> str:
+    from . import i18n
+    if not isinstance(measured, dict) or not measured:
+        return i18n.t('portal.measured.none')
+    bits: list[str] = []
+    risk = measured.get('display_risk') or {}
+    auth = risk.get('auth') or {}
+    if any(auth.get(k) for k in ('spf', 'dkim', 'dmarc')):
+        a_txt = '/'.join(str(auth.get(k) or '?') for k in ('spf', 'dkim', 'dmarc'))
+        bits.append(f'SPF/DKIM/DMARC {a_txt}')
+    if risk.get('spam_score') is not None:
+        bits.append(f'Rspamd {risk["spam_score"]}')
+    hc = measured.get('hidden_content')
+    if isinstance(hc, dict) and (hc.get('prompt_injection') or hc.get('hidden_text') or hc.get('zero_width')):
+        bits.append(i18n.t('portal.measured.hidden_short'))
+    if measured.get('attachment_active_content'):
+        bits.append(i18n.t('portal.measured.sandbox_active_short'))
+    elif measured.get('attachment_link_hosts'):
+        bits.append(i18n.t('portal.measured.sandbox_links_short'))
+    tp = measured.get('thread_pivot')
+    if isinstance(tp, dict) and (tp.get('cc_drop') or tp.get('participant_shift') or tp.get('ask_escalation')):
+        bits.append(i18n.t('portal.measured.thread_pivot_short'))
+    if measured.get('style_drift'):
+        bits.append(i18n.t('portal.measured.style_drift_short'))
+    saas = measured.get('abused_saas_hosts')
+    if isinstance(saas, list) and saas:
+        bits.append(i18n.t('portal.measured.saas_short', hosts=', '.join(str(h) for h in saas[:2])))
+    packs = measured.get('community_tactic_hits')
+    if isinstance(packs, list) and packs and isinstance(packs[0], dict) and packs[0].get('id'):
+        bits.append(i18n.t('portal.measured.packs_short', id=str(packs[0]['id'])))
+    pi = measured.get('public_intel') or {}
+    if isinstance(pi, dict):
+        if pi.get('disposable_domain'):
+            bits.append(i18n.t('portal.measured.disposable', domain=pi['disposable_domain']))
+        if pi.get('openphish_hosts'):
+            bits.append(i18n.t('portal.measured.openphish'))
+    if measured.get('tactic_matches'):
+        bits.append(i18n.t('portal.measured.tactics', n=len(measured['tactic_matches'])))
+    if measured.get('qr_hosts'):
+        bits.append(i18n.t('portal.measured.qr'))
+    if measured.get('infra_drift'):
+        bits.append(i18n.t('portal.measured.infra_drift'))
+    hits = measured.get('hits') if isinstance(measured.get('hits'), list) else []
+    if hits and len(bits) < 3:
+        from .i18n.localize import localize_signal_text
+        bits.append(localize_signal_text(str(hits[0]))[:90])
+    return ' · '.join(bits[:4]) if bits else i18n.t('portal.measured.standard')
+
+
+def mail_stream(data: dict, labels, selected: str, *, verdict: str = '', query: str = '', page_num: int = 0) -> str:
+    from . import i18n
+    title = i18n.t('portal.stream.title')
+    content = [_mailbox_switcher(labels, selected, weergave='mailstroom', oordeel=verdict, q=query)]
+    if not data.get('available'):
+        content.append(f'<section class="panel"><p>{escape(i18n.t("portal.stream.unavailable"))}</p></section>')
+        return dp.page(title, ''.join(content), wide=True, selected=selected, active_tab='mailstroom')
+
+    counts = data.get('counts') or {}
+    tot7 = sum(counts.values())
+    safe7 = counts.get('safe', 0)
+    rev7 = counts.get('review', 0)
+    high7 = counts.get('suspicious', 0) + counts.get('phishing', 0)
+
+    tiles = [
+        f'<div class="panel status-tile"><strong>{escape(i18n.t("portal.stream.tile.total"))}</strong><span class="metric">{tot7}</span><small>{escape(i18n.t("portal.stream.tile.total_sub"))}</small></div>',
+        f'<div class="panel status-tile"><strong>{escape(i18n.t("portal.stream.tile.safe"))}</strong><span class="metric">{safe7}</span><small>{escape(i18n.t("portal.stream.tile.safe_sub"))}</small></div>',
+        f'<div class="panel status-tile"><strong>{escape(i18n.t("portal.stream.tile.review"))}</strong><span class="metric">{rev7}</span><small>{escape(i18n.t("portal.stream.tile.review_sub"))}</small></div>',
+        f'<div class="panel status-tile"><strong>{escape(i18n.t("portal.stream.tile.high"))}</strong><span class="metric">{high7}</span><small>{escape(i18n.t("portal.stream.tile.high_sub"))}</small></div>',
+    ]
+    content.append('<div class="status-grid">' + ''.join(tiles) + '</div>')
+
+    # Filter bar with verdict pills + sender/subject search
+    pills = []
+    for key, lbl_key in (('', 'portal.stream.pill.all'), ('safe', 'portal.stream.pill.safe'),
+                         ('flagged', 'portal.stream.pill.flagged'), ('review', 'portal.stream.pill.review'),
+                         ('suspicious', 'portal.stream.pill.suspicious'), ('phishing', 'portal.stream.pill.phishing')):
+        cur = ' aria-current="true"' if key == verdict else ''
+        href = dp._url('/', weergave='mailstroom', mailbox=selected, oordeel=key, q=query)
+        pills.append(f'<a href="{href}"{cur}>{escape(i18n.t(lbl_key))}</a>')
+    hidden_mb = f'<input type="hidden" name="mailbox" value="{escape(selected)}">' if selected else ''
+    hidden_v = f'<input type="hidden" name="oordeel" value="{escape(verdict)}">' if verdict else ''
+    content.append(
+        f'<form class="filter-bar" method="get" action="/" aria-label="{escape(i18n.t("portal.stream.filter_aria"))}">'
+        '<input type="hidden" name="weergave" value="mailstroom">'
+        f'{hidden_mb}{hidden_v}'
+        f'<div class="pill-group">{"".join(pills)}</div>'
+        f'<input type="search" name="q" value="{escape(query)}" placeholder="{escape(i18n.t("portal.stream.search_placeholder"))}" maxlength="80">'
+        f'<button type="submit">{escape(i18n.t("portal.stream.search_btn"))}</button></form>'
+    )
+
+    rows = data.get('rows') or []
+    now = time.time()
+    if not rows:
+        content.append(f'<section class="panel"><p>{escape(i18n.t("portal.stream.empty"))}</p></section>')
+    else:
+        items = []
+        for r in rows:
+            mb_raw = r.get('mailbox') or ''
+            try:
+                mb_lbl = _instance.label_for_mailbox(mb_raw)
+            except KeyError:
+                mb_lbl = mb_raw.split('@', 1)[0]
+            detail_url = dp._url('/', weergave='mail', mailbox=mb_lbl, uv=str(r['uidvalidity']), uid=str(r['uid']))
+            age_s = max(0, now - float(r.get('first_seen') or now))
+            sender = r.get('from_addr') or r.get('from_domain') or i18n.t('portal.stream.unknown_sender')
+            subj = dp._subject(r.get('subject'))
+            cat = r.get('category') or 'other'
+            summary_txt = _short_measured_line(r.get('measured'))
+            dec_link = ''
+            if r.get('decision_id'):
+                st_lbl = i18n.t('portal.stream.card_open') if r.get('decision_status') == 'open' else i18n.t('portal.stream.card_done')
+                dec_link = f' · <a href="/decisions/{int(r["decision_id"])}">{escape(st_lbl)}</a>'
+            inv_badge = ''
+            inv_info = r.get('investigator')
+            if isinstance(inv_info, dict) and inv_info.get('outcome'):
+                inv_badge = ' ' + _outcome_badge(inv_info['outcome'])
+            items.append(
+                '<li><div class="row">'
+                f'<a href="{detail_url}" style="text-decoration:none;flex:1 1 16rem;min-width:0">'
+                f'{_verdict_badge(r.get("verdict"))}{inv_badge} <bdi>{subj}</bdi></a>'
+                f'<span class="row-meta">{dp.label(r["mailbox"])} · {escape(i18n.t("time.ago", elapsed=dp._elapsed(age_s)))}</span>'
+                f'<div class="row-sub"><span><strong>{escape(sender)}</strong> · {escape(cat)}</span>'
+                f'<span>{escape(summary_txt)}{dec_link}</span></div>'
+                '</div></li>'
+            )
+        content.append(f'<section class="panel"><h2>{escape(i18n.t("portal.stream.heading"))}</h2>'
+                       '<ul class="rows">' + ''.join(items) + '</ul></section>')
+
+    pager = []
+    if page_num > 0:
+        pager.append(f'<a class="tap" href="{dp._url("/", weergave="mailstroom", mailbox=selected, oordeel=verdict, q=query, pagina=str(page_num - 1))}">{escape(i18n.t("portal.stream.newer"))}</a>')
+    if data.get('has_more'):
+        pager.append(f'<a class="tap" href="{dp._url("/", weergave="mailstroom", mailbox=selected, oordeel=verdict, q=query, pagina=str(page_num + 1))}">{escape(i18n.t("portal.stream.older"))}</a>')
+    if pager:
+        content.append(f'<nav class="pager" aria-label="{escape(i18n.t("portal.stream.pager_aria"))}">' + ''.join(pager) + '</nav>')
+
+    return dp.page(title, ''.join(content), wide=True, selected=selected, active_tab='mailstroom')
+
+
+def mail_detail(row: dict, labels, selected: str) -> str:
+    from . import i18n
+    mb_raw = row.get('mailbox') or ''
+    try:
+        mb_lbl = _instance.label_for_mailbox(mb_raw)
+    except KeyError:
+        mb_lbl = mb_raw.split('@', 1)[0]
+    back_href = dp._url('/', weergave='mailstroom', mailbox=selected or (mb_lbl if len(labels) > 1 else ''))
+    detail_title = i18n.t('portal.detail.title')
+    trail = (i18n.t('nav.mail_stream'), back_href, detail_title)
+    seen_dt = datetime.fromtimestamp(float(row.get('first_seen') or 0), timezone.utc)
+    conf = (i18n.t('portal.detail.confidence', pct=int(round(float(row['confidence']) * 100)))
+            if row.get('confidence') is not None else '')
+    lat = f' · {int(row["latency_ms"])} ms' if row.get('latency_ms') is not None else ''
+    dec_html = ''
+    if row.get('decision_id'):
+        case_txt = i18n.t('portal.detail.card_open_case', id=int(row['decision_id']),
+                          status=str(row.get('decision_status') or ''))
+        dec_html = (f'<dt>{escape(i18n.t("portal.detail.card_label"))}</dt>'
+                    f'<dd><a href="/decisions/{int(row["decision_id"])}">{escape(case_txt)}</a></dd>')
+
+    meta = (
+        '<section class="panel"><dl class="measured-list">'
+        f'<dt>{escape(i18n.t("portal.detail.mailbox"))}</dt><dd>{dp.label(row["mailbox"])}</dd>'
+        f'<dt>{escape(i18n.t("portal.detail.sender"))}</dt><dd><bdi>{escape(row.get("from_addr") or "-")}</bdi></dd>'
+        f'<dt>{escape(i18n.t("portal.detail.domain"))}</dt><dd>{escape(row.get("from_domain") or "-")}</dd>'
+        f'<dt>{escape(i18n.t("portal.detail.subject"))}</dt><dd><bdi>{dp._subject(row.get("subject"))}</bdi></dd>'
+        f'<dt>{escape(i18n.t("portal.detail.reviewed_at"))}</dt><dd>{dp.stamp(seen_dt)}</dd>'
+        f'<dt>{escape(i18n.t("portal.detail.verdict"))}</dt><dd>{_verdict_badge(row.get("verdict"))}{escape(conf)}</dd>'
+        f'<dt>{escape(i18n.t("portal.detail.category_model"))}</dt><dd>{escape(str(row.get("category") or "-"))} · '
+        f'<code>{escape(str(row.get("model") or "-"))}</code>{escape(lat)}</dd>'
+        f'{dec_html}</dl></section>'
+    )
+
+    measured_html = dp._measured_summary({'model_verdict': row.get('verdict'), 'evidence': row.get('measured')})
+    if not measured_html:
+        measured_html = (f'<section class="panel measured"><h2>{escape(i18n.t("portal.detail.measured_heading"))}</h2>'
+                         f'<p>{escape(i18n.t("portal.detail.measured_empty"))}</p></section>')
+
+    sender_bits = []
+    contact = row.get('contact')
+    if contact:
+        src = i18n.t('portal.detail.src_human') if contact.get('kind_source') == 'human' else i18n.t('portal.detail.src_auto')
+        raw_kind = contact.get('kind') or 'onbekend'
+        kind_lbl = i18n.lookup('CONTACT_KINDS', raw_kind, raw_kind)
+        sender_bits.append(f'<dt>{escape(i18n.t("portal.detail.relation_label"))}</dt>'
+                           f'<dd>{dp._badge(kind_lbl, "info")} ({escape(src)})</dd>')
+        if contact.get('first_seen'):
+            sender_bits.append(f'<dt>{escape(i18n.t("portal.detail.known_since"))}</dt><dd>{dp.stamp(contact["first_seen"])}</dd>')
+    else:
+        sender_bits.append(f'<dt>{escape(i18n.t("portal.detail.relation_label"))}</dt>'
+                           f'<dd>{escape(i18n.t("portal.detail.no_contact"))}</dd>')
+
+    id_prof = row.get('identity_profile')
+    if isinstance(id_prof, dict) and id_prof:
+        mat_html = _maturity_badge(id_prof.get('maturity_tier'))
+        cnt_txt = i18n.t(
+            'portal.detail.identity_counts',
+            in_n=int(id_prof.get('in_n') or 0),
+            out_n=int(id_prof.get('out_n') or 0),
+        )
+        sender_bits.append(
+            f'<dt>{escape(i18n.t("portal.detail.identity_maturity"))}</dt>'
+            f'<dd>{mat_html} <span class="muted">({escape(cnt_txt)})</span></dd>'
+        )
+        if id_prof.get('display_name_norm'):
+            sender_bits.append(
+                f'<dt>{escape(i18n.t("portal.detail.display_name"))}</dt>'
+                f'<dd><bdi>{escape(str(id_prof["display_name_norm"]))}</bdi></dd>'
+            )
+
+    style_prof = row.get('style_profile')
+    if isinstance(style_prof, dict) and style_prof:
+        st_txt = i18n.t(
+            'portal.detail.style_summary',
+            formality=str(style_prof.get('formality') or 'unknown'),
+            primary_lang=str(style_prof.get('primary_lang') or '-'),
+            samples=int(style_prof.get('sample_n') or 0),
+        )
+        att_types = [str(x) for x in (style_prof.get('typical_attach_types') or ()) if x][:5]
+        if att_types:
+            st_txt += ' · ' + i18n.t('portal.detail.style_attach', types=', '.join(att_types))
+        sender_bits.append(
+            f'<dt>{escape(i18n.t("portal.detail.style_profile"))}</dt><dd>{escape(st_txt)}</dd>'
+        )
+
+    infra = row.get('sender_infra') or []
+    if infra:
+        lang_word = i18n.t('portal.detail.lang_word')
+        infra_txt = '; '.join(
+            f'DKIM {r.get("dkim_d") or "-"} / {lang_word} {r.get("primary_lang") or "-"} ({int(r.get("n") or 0)}×)'
+            for r in infra[:3]
+        )
+        sender_bits.append(f'<dt>{escape(i18n.t("portal.detail.infra_label"))}</dt><dd>{escape(infra_txt)}</dd>')
+    sender_panel = (f'<section class="panel"><h2>{escape(i18n.t("portal.detail.sender_heading"))}</h2>'
+                    f'<dl class="measured-list">{"".join(sender_bits)}</dl></section>')
+
+    inv_panel = _investigator_detail_panel(row.get('investigator'))
+
+    title = (row.get('subject') or '').strip() or detail_title
+    return dp.page(title, meta + measured_html + inv_panel + sender_panel,
+                   selected=selected, active_tab='mailstroom', trail=trail)
+
+
+def learning(data: dict, labels, selected: str, *, query: str = '', kind: str = '', page_num: int = 0) -> str:
+    from . import i18n, portal_read
+    content = [_mailbox_switcher(labels, selected, weergave='leren', soort=kind, q=query)]
+    summary = data.get('summary') or {}
+    p_tac = data.get('personal_tactics') or []
+    pub_tac = data.get('public_tactics') or []
+
+    tiles = [
+        f'<div class="panel status-tile"><strong>{escape(i18n.t("portal.learning.tile.senders"))}</strong><span class="metric">{int(summary.get("total") or 0)}</span><small>{escape(i18n.t("portal.learning.tile.senders_sub"))}</small></div>',
+        f'<div class="panel status-tile"><strong>{escape(i18n.t("portal.learning.tile.domains"))}</strong><span class="metric">{int(summary.get("domains") or 0)}</span><small>{escape(i18n.t("portal.learning.tile.domains_sub"))}</small></div>',
+        f'<div class="panel status-tile"><strong>{escape(i18n.t("portal.learning.tile.manual"))}</strong><span class="metric">{int(summary.get("trusted") or 0)} / {int(summary.get("blocked") or 0)}</span><small>{escape(i18n.t("portal.learning.tile.manual_sub"))}</small></div>',
+        f'<div class="panel status-tile"><strong>{escape(i18n.t("portal.learning.tile.memory"))}</strong><span class="metric">{len(p_tac)} · {len(pub_tac)}</span><small>{escape(i18n.t("portal.learning.tile.memory_sub"))}</small></div>',
+    ]
+    content.append('<div class="status-grid">' + ''.join(tiles) + '</div>')
+
+    # 1. Mailbox-profielen (Rank 6)
+    profiles = data.get('profiles') or []
+    if profiles:
+        cards = []
+        for p in profiles:
+            langs = p.get('primary_langs') if isinstance(p.get('primary_langs'), dict) else {}
+            lang_chips = ' '.join(
+                f'<span class="chip">{escape(k.upper())} {int(round(float(v) * 100))}%</span>'
+                for k, v in sorted(langs.items(), key=lambda kv: -float(kv[1]))[:4]
+            ) or f'<span class="muted">{escape(i18n.t("portal.learning.warming_up"))}</span>'
+            cold_txt = f'{int(round(float(p["cold_rate"]) * 100))}%' if p.get('cold_rate') is not None else '—'
+            doms = ' '.join(f'<span class="chip">{escape(d)}</span>' for d in (p.get('top_link_domains') or ())[:6])
+            cards.append(
+                '<div class="panel">'
+                f'<h3>{dp.label(p["mailbox"])} <span class="row-meta">({int(p.get("window_days") or 90)}d · N={int(p.get("total_mails") or 0)})</span></h3>'
+                f'<p><strong>{escape(i18n.t("portal.learning.cold_contact"))}</strong> {cold_txt} · <strong>{escape(i18n.t("portal.learning.languages"))}</strong> {lang_chips}</p>'
+                + (f'<p><strong>{escape(i18n.t("portal.learning.top_domains"))}</strong> {doms}</p>' if doms else '')
+                + '</div>'
+            )
+        content.append(f'<h2>{escape(i18n.t("portal.learning.mailbox_norms"))}</h2><div class="two-col">' + ''.join(cards) + '</div>')
+
+    # 1b. Phase 1–2 Conversation Identity Graph, Thread Continuity & 180-Day Historical Backfill
+    conv = data.get('conversation_summary') or {}
+    backfill = data.get('backfill') or []
+    if conv.get('available') or backfill:
+        mat_counts = conv.get('maturity_counts') or {}
+        mat_chips = ' '.join(
+            f'{_maturity_badge(tier)} <strong>{int(mat_counts.get(tier, 0))}</strong>'
+            for tier in portal_read.MATURITY_TIER_ORDER
+            if int(mat_counts.get(tier, 0)) > 0
+        )
+        thr = conv.get('threads') or {}
+        thr_line = i18n.t(
+            'portal.learning.conv_threads',
+            total=int(thr.get('total') or 0),
+            user_sent=int(thr.get('user_sent') or 0),
+            external=int(thr.get('external') or 0),
+            multi=int(thr.get('multi_turn') or 0),
+        )
+        conv_panel = (
+            f'<section class="panel"><h2>{escape(i18n.t("portal.learning.conv_heading"))}</h2>'
+            f'<p class="muted">{escape(i18n.t("portal.learning.conv_note"))}</p>'
+            + (f'<p style="display:flex;flex-wrap:wrap;gap:.4rem .75rem;align-items:center">{mat_chips}</p>'
+               if mat_chips else f'<p class="muted">{escape(i18n.t("portal.learning.conv_empty"))}</p>')
+            + f'<p class="muted">{escape(thr_line)}</p></section>'
+        )
+        bf_rows = []
+        for bf in backfill:
+            upd = dp.stamp(bf['updated_at']) if bf.get('updated_at') else '—'
+            bf_rows.append(
+                f'<tr><td><strong>{dp.label(bf["mailbox"])}</strong> · {escape(str(bf.get("folder") or "-"))}</td>'
+                f'<td>{_backfill_badge(bf.get("status"))}</td>'
+                f'<td>{int(bf.get("processed_n") or 0)} / {int(bf.get("skipped_n") or 0)}</td>'
+                f'<td>{int(bf.get("target_days") or 180)}d · {upd}</td></tr>'
+            )
+        bf_panel = (
+            f'<section class="panel"><h2>{escape(i18n.t("portal.learning.backfill_heading"))}</h2>'
+            f'<p class="muted">{escape(i18n.t("portal.learning.backfill_note"))}</p>'
+            + (f'<div class="table-wrap"><table><thead><tr>'
+               f'<th>{escape(i18n.t("portal.learning.col.folder"))}</th>'
+               f'<th>{escape(i18n.t("portal.stats.col.status"))}</th>'
+               f'<th>{escape(i18n.t("portal.learning.col.processed"))}</th>'
+               f'<th>{escape(i18n.t("portal.learning.col.window"))}</th></tr></thead>'
+               f'<tbody>{"".join(bf_rows)}</tbody></table></div>'
+               if bf_rows else f'<p class="muted">{escape(i18n.t("portal.learning.backfill_empty"))}</p>')
+            + '</section>'
+        )
+        content.append(f'<div class="two-col">{conv_panel}{bf_panel}</div>')
+
+    # 2. Geleerde afzenders & relaties
+    pills = []
+    for key, lbl_key in (('', 'portal.learning.pill.all'), ('vertrouwd', 'portal.learning.pill.trusted'),
+                         ('geblokkeerd', 'portal.learning.pill.blocked'), ('persoonlijk', 'portal.learning.pill.personal'),
+                         ('organisatie', 'portal.learning.pill.org'), ('nieuwsbrief', 'portal.learning.pill.newsletter')):
+        cur = ' aria-current="true"' if key == kind else ''
+        href = dp._url('/', weergave='leren', mailbox=selected, soort=key, q=query)
+        pills.append(f'<a href="{href}"{cur}>{escape(i18n.t(lbl_key))}</a>')
+    hidden_mb = f'<input type="hidden" name="mailbox" value="{escape(selected)}">' if selected else ''
+    hidden_k = f'<input type="hidden" name="soort" value="{escape(kind)}">' if kind else ''
+    content.append(
+        f'<form class="filter-bar" method="get" action="/" aria-label="{escape(i18n.t("portal.learning.filter_aria"))}">'
+        '<input type="hidden" name="weergave" value="leren">'
+        f'{hidden_mb}{hidden_k}'
+        f'<div class="pill-group">{"".join(pills)}</div>'
+        f'<input type="search" name="q" value="{escape(query)}" placeholder="{escape(i18n.t("portal.learning.search_placeholder"))}" maxlength="80">'
+        f'<button type="submit">{escape(i18n.t("portal.stream.search_btn"))}</button></form>'
+    )
+
+    contacts = data.get('contacts') or []
+    if not contacts:
+        content.append(f'<section class="panel"><h2>{escape(i18n.t("portal.learning.heading"))}</h2>'
+                       f'<p>{escape(i18n.t("portal.learning.empty"))}</p></section>')
+    else:
+        rows_html = []
+        for c in contacts:
+            k_val = c.get('kind') or 'onbekend'
+            k_lbl = i18n.lookup('CONTACT_KINDS', k_val, k_val)
+            tone = 'ok' if k_val == 'vertrouwd' else ('risk' if k_val == 'geblokkeerd' else 'info')
+            human_tag = ' ' + dp._badge(i18n.t('portal.learning.manual_badge'), 'warn') if c.get('kind_source') == 'human' else ''
+            claims = c.get('v2_claims') if isinstance(c.get('v2_claims'), dict) else {}
+            beh = []
+            rr = (claims.get('reply_rate') or {}).get('value') if isinstance(claims.get('reply_rate'), dict) else None
+            if isinstance(rr, dict) and rr.get('basis'):
+                beh.append(i18n.t('portal.learning.reply_pct', pct=rr.get('percentage', 0), count=rr.get('aantal', 0), base=rr.get('basis', 0)))
+            lat = (claims.get('reply_latency_h') or {}).get('value') if isinstance(claims.get('reply_latency_h'), dict) else None
+            if isinstance(lat, dict) and lat.get('uren') is not None:
+                beh.append(i18n.t('portal.learning.median_hours', hours=float(lat['uren'])))
+            last = dp.stamp(c['last_seen']) if c.get('last_seen') else '—'
+            beh_html = escape(", ".join(beh)) if beh else f'<span class="muted">{escape(i18n.t("portal.learning.base_profile"))}</span>'
+            id_bits = []
+            if c.get('maturity_tier'):
+                id_bits.append(_maturity_badge(c['maturity_tier']))
+                in_n = int(c.get('cig_in_n') or 0)
+                out_n = int(c.get('cig_out_n') or 0)
+                id_bits.append(f'<small>{in_n}↓/{out_n}↑</small>')
+            if c.get('style_samples'):
+                st_f = str(c.get('style_formality') or 'unknown')
+                st_l = str(c.get('style_lang') or '-')
+                id_bits.append(f'<small>{escape(st_f)} · {escape(st_l)} ({int(c["style_samples"])}×)</small>')
+            id_html = ' '.join(id_bits) if id_bits else '<span class="muted">—</span>'
+            rows_html.append(
+                f'<tr><td><bdi><strong>{escape(c.get("addr") or "-")}</strong></bdi><br>'
+                f'<small>{dp.label(c["mailbox"])} · {escape(c.get("dom") or "")}</small></td>'
+                f'<td>{dp._badge(k_lbl, tone)}{human_tag}</td>'
+                f'<td>{id_html}</td>'
+                f'<td>{beh_html}</td>'
+                f'<td>{last}</td></tr>'
+            )
+        content.append(
+            f'<section class="panel"><h2>{escape(i18n.t("portal.learning.heading"))}</h2>'
+            '<div class="table-wrap"><table><thead><tr>'
+            f'<th>{escape(i18n.t("portal.learning.col.sender"))}</th>'
+            f'<th>{escape(i18n.t("portal.learning.col.label"))}</th>'
+            f'<th>{escape(i18n.t("portal.learning.col.maturity_style"))}</th>'
+            f'<th>{escape(i18n.t("portal.learning.col.behavior"))}</th>'
+            f'<th>{escape(i18n.t("portal.learning.col.last_seen"))}</th>'
+            '</tr></thead><tbody>' + ''.join(rows_html) + '</tbody></table></div></section>'
+        )
+        pager = []
+        if page_num > 0:
+            pager.append(f'<a class="tap" href="{dp._url("/", weergave="leren", mailbox=selected, soort=kind, q=query, pagina=str(page_num - 1))}">{escape(i18n.t("portal.learning.prev"))}</a>')
+        if data.get('has_more_contacts'):
+            pager.append(f'<a class="tap" href="{dp._url("/", weergave="leren", mailbox=selected, soort=kind, q=query, pagina=str(page_num + 1))}">{escape(i18n.t("portal.learning.next"))}</a>')
+        if pager:
+            content.append(f'<nav class="pager" aria-label="{escape(i18n.t("portal.learning.pager_aria"))}">' + ''.join(pager) + '</nav>')
+
+    # 3. Sender infrastructure & language baseline (Rank 6)
+    infra = data.get('infra') or []
+    if infra:
+        i_rows = []
+        for r in infra:
+            dkims = ', '.join(r.get('dkim_domains') or ()) or '—'
+            langs = ', '.join((r.get('langs') or ())) or '—'
+            i_rows.append(
+                f'<tr><td><strong>{escape(r.get("registrable_domain") or "-")}</strong> '
+                f'<small>({dp.label(r["mailbox"])})</small></td>'
+                f'<td>{escape(dkims)}</td><td>{escape(langs)}</td>'
+                f'<td>{int(r.get("observations") or 0)}×</td></tr>'
+            )
+        content.append(
+            f'<section class="panel"><h2>{escape(i18n.t("portal.learning.infra_heading"))}</h2>'
+            f'<p class="muted">{escape(i18n.t("portal.learning.infra_note"))}</p>'
+            '<div class="table-wrap"><table><thead><tr>'
+            f'<th>{escape(i18n.t("portal.learning.col.domain"))}</th>'
+            f'<th>{escape(i18n.t("portal.learning.col.dkim"))}</th>'
+            f'<th>{escape(i18n.t("portal.learning.col.langs"))}</th>'
+            f'<th>{escape(i18n.t("portal.learning.col.obs"))}</th>'
+            '</tr></thead><tbody>' + ''.join(i_rows) + '</tbody></table></div></section>'
+        )
+
+    # 4. Personal & Public Tactic Memory + Community Detection Packs
+    p_items = []
+    for t in p_tac:
+        tone = 'risk' if t.get('label') == 'scam' else 'ok'
+        lbl = i18n.t('portal.learning.tactic_scam') if t.get('label') == 'scam' else i18n.t('portal.learning.tactic_fp')
+        p_items.append(
+            f'<li><div class="row"><span>{dp._badge(lbl, tone)} <small>{dp.label(t["mailbox"])} · {escape(str(t.get("source_kind") or ""))}</small></span>'
+            f'<div class="row-sub">{escape(str(t.get("tactic_summary") or ""))}</div></div></li>'
+        )
+    content.append(
+        f'<section class="panel"><h2>{escape(i18n.t("portal.learning.personal_memory"))}</h2>'
+        + ('<ul class="rows">' + ''.join(p_items) + '</ul>' if p_items else f'<p class="muted">{escape(i18n.t("portal.learning.personal_empty"))}</p>')
+        + '</section>'
+    )
+
+    if pub_tac:
+        pub_items = [
+            f'<li><div class="row"><span>{dp._badge(t.get("lang", "").upper(), "info")} '
+            f'<strong>{escape(t.get("tactic_key") or "")}</strong> '
+            f'<small>({escape(t.get("category") or "")})</small></span>'
+            f'<div class="row-sub">{escape(t.get("tactic_summary") or "")}</div></div></li>'
+            for t in pub_tac
+        ]
+        content.append(
+            f'<section class="panel"><details><summary>{escape(i18n.t("portal.learning.public_summary", n=len(pub_tac)))}</summary>'
+            '<ul class="rows">' + ''.join(pub_items) + '</ul></details></section>'
+        )
+
+    packs = data.get('detection_packs') or {}
+    if packs.get('saas_count') or packs.get('tactic_count'):
+        saas_cat_items = []
+        for cat, doms in sorted((packs.get('saas_by_category') or {}).items()):
+            chips = ' '.join(f'<span class="chip">{escape(d)}</span>' for d in doms[:12])
+            extra = f' <span class="muted">+{len(doms) - 12}</span>' if len(doms) > 12 else ''
+            saas_cat_items.append(
+                f'<li><div class="row"><span><strong>{escape(cat)}</strong> <small>({len(doms)})</small></span>'
+                f'<div class="row-sub">{chips}{extra}</div></div></li>'
+            )
+        rule_items = [
+            f'<li><div class="row"><span>{dp._badge(str(r.get("lang") or "").upper(), "info")} '
+            f'<strong>{escape(str(r.get("id") or ""))}</strong> '
+            f'<small>({escape(str(r.get("category") or ""))} · {escape(str(r.get("severity") or "soft"))})</small></span>'
+            f'<div class="row-sub">{escape(str(r.get("description") or ""))}</div></div></li>'
+            for r in (packs.get('tactic_rules') or ())
+        ]
+        content.append(
+            f'<section class="panel"><details><summary>{escape(i18n.t("portal.learning.packs_summary", saas=int(packs.get("saas_count") or 0), rules=int(packs.get("tactic_count") or 0)))}</summary>'
+            + (f'<h3>{escape(i18n.t("portal.learning.packs_saas_heading"))}</h3><ul class="rows">{"".join(saas_cat_items)}</ul>' if saas_cat_items else '')
+            + (f'<h3>{escape(i18n.t("portal.learning.packs_rules_heading"))}</h3><ul class="rows">{"".join(rule_items)}</ul>' if rule_items else '')
+            + '</details></section>'
+        )
+
+    # 5. Verified payment anchors (IBAN)
+    anchors = data.get('payment_anchors') or []
+    from . import bills as _bills
+    if anchors:
+        a_rows = []
+        for a in anchors:
+            v_ts = a.get('verified_at')
+            v_str = dp.stamp(datetime.fromtimestamp(float(v_ts), timezone.utc)) if v_ts else '—'
+            a_rows.append(
+                f'<tr><td><bdi><strong>{escape(a.get("from_addr") or "-")}</strong></bdi><br>'
+                f'<small>{dp.label(a["mailbox"])}</small></td>'
+                f'<td><code>{escape(_bills.format_iban(a.get("iban") or ""))}</code></td>'
+                f'<td>{escape(str(a.get("verified_by") or "-"))}</td>'
+                f'<td>{v_str}</td></tr>'
+            )
+        content.append(
+            f'<section class="panel"><h2>{escape(i18n.t("portal.learning.anchors_heading"))}</h2>'
+            f'<p class="muted">{escape(i18n.t("portal.learning.anchors_note"))}</p>'
+            '<div class="table-wrap"><table><thead><tr>'
+            f'<th>{escape(i18n.t("portal.learning.col.sender"))}</th>'
+            f'<th>{escape(i18n.t("portal.learning.col.iban"))}</th>'
+            f'<th>{escape(i18n.t("portal.learning.col.verified_by"))}</th>'
+            f'<th>{escape(i18n.t("portal.learning.col.verified_at"))}</th>'
+            '</tr></thead><tbody>' + ''.join(a_rows) + '</tbody></table></div></section>'
+        )
+    else:
+        content.append(
+            f'<section class="panel"><h2>{escape(i18n.t("portal.learning.anchors_heading"))}</h2>'
+            f'<p class="muted">{escape(i18n.t("portal.learning.anchors_empty"))}</p></section>'
+        )
+
+    return dp.page(i18n.t('portal.learning.title'), ''.join(content), wide=True, selected=selected, active_tab='leren')
+
+
+def statistics(data: dict, labels, selected: str) -> str:
+    from . import i18n, portal_read
+    content = [_mailbox_switcher(labels, selected, weergave='statistiek')]
+    v7 = data.get('verdicts_7d') or {}
+    v30 = data.get('verdicts_30d') or {}
+    d7 = data.get('decisions_7d') or {}
+    mem = data.get('memory') or {}
+    rdap = data.get('rdap') or {}
+    cb = data.get('clawbacks_30d') or {}
+    inv = data.get('investigator') or {}
+    sw = data.get('sent_watch') or {}
+    sw_tot = sw.get('totals_30d') or {}
+    conv = data.get('conversation_summary') or {}
+    tel = data.get('telemetry') or {}
+    packs = data.get('detection_packs') or {}
+
+    dec_sub = i18n.t(
+        'portal.stats.tile.decisions_sub',
+        scam=int(d7.get('scam') or 0),
+        valid=int(d7.get('valid') or 0),
+        self=int(d7.get('self') or 0),
+    )
+    tiles = [
+        f'<div class="panel status-tile"><strong>{escape(i18n.t("portal.stats.tile.mails"))}</strong><span class="metric">{int(v7.get("total") or 0)} / {int(v30.get("total") or 0)}</span><small>{escape(i18n.t("portal.stats.tile.mails_sub"))}</small></div>',
+        f'<div class="panel status-tile"><strong>{escape(i18n.t("portal.stats.tile.decisions"))}</strong><span class="metric">{int(d7.get("total") or 0)}</span><small>{escape(dec_sub)}</small></div>',
+        f'<div class="panel status-tile"><strong>{escape(i18n.t("portal.stats.tile.memory"))}</strong><span class="metric">{int(mem.get("personal") or 0)} + {int(mem.get("public") or 0)}</span><small>{escape(i18n.t("portal.stats.tile.memory_sub"))}</small></div>',
+        f'<div class="panel status-tile"><strong>{escape(i18n.t("portal.stats.tile.rdap"))}</strong><span class="metric">{int(rdap.get("young") or 0)} · {int(cb.get("applied") or 0)}</span><small>{escape(i18n.t("portal.stats.tile.rdap_sub"))}</small></div>',
+    ]
+    content.append('<div class="status-grid">' + ''.join(tiles) + '</div>')
+
+    # Phase 1–4 Agent Harness KPI strip
+    inv_rate_sub = i18n.t('portal.stats.tile.investigator_sub', pct=f'{float(inv.get("rate_7d_pct") or 0.0):.1f}')
+    sw_sub = i18n.t(
+        'portal.stats.tile.sent_watch_sub',
+        phish=int(sw_tot.get('replied_to_phishing') or 0),
+        ato=int(sw_tot.get('outbound_ato_burst') or 0),
+    )
+    prof_sub = i18n.t(
+        'portal.stats.tile.profiles_sub',
+        mature=int(conv.get('mature_two_way') or 0),
+        styles=int(conv.get('style_active') or 0),
+    )
+    harness_tiles = [
+        f'<div class="panel status-tile"><strong>{escape(i18n.t("portal.stats.tile.investigator"))}</strong><span class="metric">{int(inv.get("total_7d") or 0)}</span><small>{escape(inv_rate_sub)}</small></div>',
+        f'<div class="panel status-tile"><strong>{escape(i18n.t("portal.stats.tile.inv_outcomes"))}</strong><span class="metric">{int(inv.get("cleared_7d") or 0)} / {int(inv.get("upgraded_7d") or 0)}</span><small>{escape(i18n.t("portal.stats.tile.inv_outcomes_sub"))}</small></div>',
+        f'<div class="panel status-tile"><strong>{escape(i18n.t("portal.stats.tile.sent_watch"))}</strong><span class="metric">{int(sw_tot.get("total") or 0)}</span><small>{escape(sw_sub)}</small></div>',
+        f'<div class="panel status-tile"><strong>{escape(i18n.t("portal.stats.tile.profiles"))}</strong><span class="metric">{int(conv.get("contacts_total") or 0)}</span><small>{escape(prof_sub)}</small></div>',
+    ]
+    content.append('<div class="status-grid">' + ''.join(harness_tiles) + '</div>')
+
+    # Left/Right grid: Verdict breakdown + Behavior meter
+    bv7 = v7.get('by_verdict') or {}
+    tot7 = max(1, int(v7.get('total') or 0))
+    v_rows = []
+    for k in ('safe', 'review', 'suspicious', 'phishing', 'overig'):
+        n = int(bv7.get(k) or 0)
+        if n == 0 and k == 'overig':
+            continue
+        lbl, tone = i18n.lookup('VERDICT_META', k, VERDICT_META[k])
+        pct = 100.0 * n / tot7 if v7.get('total') else 0.0
+        v_rows.append(
+            f'<tr><td>{dp._badge(lbl, tone)}</td><td><strong>{n}</strong> ({pct:.1f}%)</td>'
+            f'<td style="width:45%">{_bar(pct, tone)}</td></tr>'
+        )
+    verdict_panel = (
+        f'<section class="panel"><h2>{escape(i18n.t("portal.stats.verdict_heading"))}</h2>'
+        f'<div class="table-wrap"><table><thead><tr><th>{escape(i18n.t("portal.stats.col.verdict"))}</th>'
+        f'<th>{escape(i18n.t("portal.stats.col.count"))}</th><th>{escape(i18n.t("portal.stats.col.share"))}</th></tr></thead>'
+        f'<tbody>{"".join(v_rows)}</tbody></table></div></section>'
+    )
+
+    beh_rows = []
+    for b in (data.get('behavior') or ()):
+        bt = int(b.get('bound_transitions') or 0)
+        pct = min(100.0, 100.0 * bt / 20.0)
+        st = dp._badge(i18n.t('portal.stats.ready'), 'ok') if (b.get('active') and b.get('archive_qualified') and bt >= 20) else dp._badge(f'{bt}/20', 'info')
+        beh_rows.append(
+            f'<tr><td><strong>{dp.label(b["mailbox"])}</strong></td>'
+            f'<td>{st}<br><small>Junk {int(b.get("junk_transitions") or 0)} · Archive {int(b.get("archive_kept") or 0)}</small></td>'
+            f'<td style="width:42%">{_bar(pct, "ok" if bt >= 20 else "")}</td></tr>'
+        )
+    beh_panel = (
+        f'<section class="panel"><h2>{escape(i18n.t("portal.stats.behavior_heading"))}</h2>'
+        f'<p class="muted">{escape(i18n.t("portal.stats.behavior_note"))}</p>'
+        + (f'<div class="table-wrap"><table><thead><tr><th>{escape(i18n.t("portal.stats.col.mailbox"))}</th>'
+           f'<th>{escape(i18n.t("portal.stats.col.progress"))}</th><th>{escape(i18n.t("portal.stats.col.meter"))}</th></tr></thead>'
+           f'<tbody>{"".join(beh_rows)}</tbody></table></div>'
+           if beh_rows else f'<p class="muted">{escape(i18n.t("portal.stats.behavior_empty"))}</p>')
+        + '</section>'
+    )
+    content.append(f'<div class="two-col">{verdict_panel}{beh_panel}</div>')
+
+    # Phase 2–3 AI Investigator performance + Top Gate Triggers (30d)
+    by_out30 = inv.get('by_outcome_30d') or {}
+    inv_tot30 = int(inv.get('total_30d') or 0)
+    ob = inv.get('outbox_30d') or {}
+    rec_f = inv.get('iban_receipts') or {}
+    if inv_tot30 > 0:
+        out_rows = []
+        for oc, n in sorted(by_out30.items(), key=lambda kv: (-int(kv[1]), kv[0])):
+            pct = 100.0 * int(n) / max(1, inv_tot30)
+            meta = i18n.lookup('INVESTIGATOR_OUTCOME_META', oc)
+            tone = meta[1] if meta else 'info'
+            out_rows.append(
+                f'<tr><td>{_outcome_badge(oc)}</td><td><strong>{int(n)}</strong> ({pct:.1f}%)</td>'
+                f'<td style="width:42%">{_bar(pct, tone)}</td></tr>'
+            )
+        inv_meta_line = i18n.t(
+            'portal.stats.inv_meta',
+            latency_ms=int(inv.get('avg_latency_ms') or 0),
+            tools=f'{float(inv.get("avg_tools") or 0.0):.1f}',
+            applied=int(ob.get('applied') or 0),
+            skipped=int(ob.get('skipped') or 0),
+            queued=int(ob.get('queued') or 0),
+        )
+        inv_body = (
+            f'<div class="table-wrap"><table><thead><tr><th>{escape(i18n.t("portal.stats.col.outcome"))}</th>'
+            f'<th>{escape(i18n.t("portal.stats.col.count"))}</th><th>{escape(i18n.t("portal.stats.col.share"))}</th></tr></thead>'
+            f'<tbody>{"".join(out_rows)}</tbody></table></div>'
+            f'<p class="muted" style="margin-top:.6rem">{escape(inv_meta_line)}</p>'
+        )
+    else:
+        inv_body = f'<p class="muted">{escape(i18n.t("portal.stats.inv_empty"))}</p>'
+    if any(int(rec_f.get(k) or 0) > 0 for k in ('pending', 'anchored', 'dismissed', 'flagged')):
+        inv_body += (
+            f'<p class="muted">{escape(i18n.t("portal.stats.inv_receipts_funnel", pending=int(rec_f.get("pending") or 0), anchored=int(rec_f.get("anchored") or 0), dismissed=int(rec_f.get("dismissed") or 0), flagged=int(rec_f.get("flagged") or 0)))}</p>'
+        )
+    inv_panel = (
+        f'<section class="panel"><h2>{escape(i18n.t("portal.stats.inv_heading"))}</h2>'
+        f'<p class="muted">{escape(i18n.t("portal.stats.inv_note"))}</p>{inv_body}</section>'
+    )
+
+    gate_list = inv.get('top_gate_reasons_30d') or []
+    if gate_list:
+        g_max = max(1, max(int(g['count']) for g in gate_list))
+        g_rows = [
+            f'<tr><td><span class="chip">{escape(str(g["reason"]))}</span></td>'
+            f'<td><strong>{int(g["count"])}</strong></td>'
+            f'<td style="width:40%">{_bar(100.0 * int(g["count"]) / g_max, "info")}</td></tr>'
+            for g in gate_list
+        ]
+        gate_body = (
+            f'<div class="table-wrap"><table><thead><tr><th>{escape(i18n.t("portal.stats.col.gate_reason"))}</th>'
+            f'<th>{escape(i18n.t("portal.stats.col.count"))}</th><th>{escape(i18n.t("portal.stats.col.share"))}</th></tr></thead>'
+            f'<tbody>{"".join(g_rows)}</tbody></table></div>'
+        )
+    else:
+        gate_body = f'<p class="muted">{escape(i18n.t("portal.stats.inv_empty"))}</p>'
+    gate_panel = f'<section class="panel"><h2>{escape(i18n.t("portal.stats.gate_heading"))}</h2>{gate_body}</section>'
+    content.append(f'<div class="two-col">{inv_panel}{gate_panel}</div>')
+
+    # Phase 4 Outbound Sent Watch + Phase 1–2 Conversation Identity Maturity & Backfill
+    sw_status = sw.get('status') or []
+    sw_alerts = sw.get('recent_alerts') or []
+    sw_body_parts = []
+    if sw_status:
+        sw_rows = []
+        for s in sw_status:
+            polled = dp.stamp(s['last_polled_at']) if s.get('last_polled_at') else '—'
+            al_n = int(s.get('alerts_30d') or 0)
+            al_badge = dp._badge(str(al_n), 'risk' if al_n > 0 else 'ok')
+            base_txt = f'{float(s.get("hourly_msg_avg_7d") or 0.0):.2f} msg · {float(s.get("hourly_recip_avg_7d") or 0.0):.2f} rcpt'
+            sw_rows.append(
+                f'<tr><td><strong>{dp.label(s["mailbox"])}</strong><br><small>{escape(str(s.get("sent_folder") or "Sent"))}</small></td>'
+                f'<td>{escape(base_txt)}</td>'
+                f'<td>{int(s.get("events_7d") or 0)} / {int(s.get("events_30d") or 0)}</td>'
+                f'<td>{al_badge}</td><td>{polled}</td></tr>'
+            )
+        sw_body_parts.append(
+            f'<div class="table-wrap"><table><thead><tr>'
+            f'<th>{escape(i18n.t("portal.stats.col.mailbox"))}</th>'
+            f'<th>{escape(i18n.t("portal.stats.col.baseline"))}</th>'
+            f'<th>{escape(i18n.t("portal.stats.col.sent_events"))}</th>'
+            f'<th>{escape(i18n.t("portal.stats.col.alerts"))}</th>'
+            f'<th>{escape(i18n.t("portal.stats.col.last_poll"))}</th>'
+            f'</tr></thead><tbody>{"".join(sw_rows)}</tbody></table></div>'
+        )
+    else:
+        sw_body_parts.append(f'<p class="muted">{escape(i18n.t("portal.stats.sent_watch_empty"))}</p>')
+    if sw_alerts:
+        al_items = []
+        for a in sw_alerts[:5]:
+            when_html = dp.stamp(a['created_at']) if a.get('created_at') else '—'
+            al_items.append(
+                f'<li><div class="row"><span>{_sent_watch_badge(a.get("alert_kind"))} '
+                f'<bdi>{escape(str(a.get("summary") or ""))}</bdi></span>'
+                f'<span class="row-meta">{dp.label(a["mailbox"])} · {when_html}</span></div></li>'
+            )
+        sw_body_parts.append(
+            f'<h3>{escape(i18n.t("portal.stats.sent_watch_recent"))}</h3>'
+            f'<ul class="rows">{"".join(al_items)}</ul>'
+        )
+    sw_panel = (
+        f'<section class="panel"><h2>{escape(i18n.t("portal.stats.sent_watch_heading"))}</h2>'
+        f'<p class="muted">{escape(i18n.t("portal.stats.sent_watch_note"))}</p>{"".join(sw_body_parts)}</section>'
+    )
+
+    mat_counts = conv.get('maturity_counts') or {}
+    mat_tot = max(1, int(conv.get('contacts_total') or 0))
+    mat_rows = []
+    for tier in portal_read.MATURITY_TIER_ORDER:
+        n = int(mat_counts.get(tier, 0))
+        if n == 0 and not mat_counts:
+            continue
+        pct = 100.0 * n / mat_tot if conv.get('contacts_total') else 0.0
+        meta = i18n.lookup('MATURITY_META', tier)
+        tone = meta[1] if meta else 'info'
+        mat_rows.append(
+            f'<tr><td>{_maturity_badge(tier)}</td><td><strong>{n}</strong> ({pct:.1f}%)</td>'
+            f'<td style="width:42%">{_bar(pct, tone)}</td></tr>'
+        )
+    bf_list = data.get('backfill') or []
+    bf_chips = ' '.join(
+        f'{_backfill_badge(bf.get("status"))} <small>{dp.label(bf["mailbox"])} {escape(str(bf.get("folder") or ""))} ({int(bf.get("processed_n") or 0)})</small>'
+        for bf in bf_list[:6]
+    )
+    mat_panel = (
+        f'<section class="panel"><h2>{escape(i18n.t("portal.stats.maturity_heading"))}</h2>'
+        + (f'<div class="table-wrap"><table><thead><tr><th>{escape(i18n.t("portal.stats.col.tier"))}</th>'
+           f'<th>{escape(i18n.t("portal.stats.col.count"))}</th><th>{escape(i18n.t("portal.stats.col.share"))}</th></tr></thead>'
+           f'<tbody>{"".join(mat_rows)}</tbody></table></div>'
+           if mat_rows else f'<p class="muted">{escape(i18n.t("portal.stats.maturity_empty"))}</p>')
+        + (f'<p style="display:flex;flex-wrap:wrap;gap:.35rem .65rem;align-items:center;margin-top:.65rem">{bf_chips}</p>' if bf_chips else '')
+        + '</section>'
+    )
+    content.append(f'<div class="two-col">{sw_panel}{mat_panel}</div>')
+
+    # Phase 2–3 Domain Intel, Web Verification & A2A Telemetry
+    cache = tel.get('cache') or {}
+    quotas = tel.get('quotas') or {}
+    a2a_agents = tel.get('a2a_agents') or []
+    passive_line = i18n.t(
+        'portal.stats.intel_passive_line',
+        cached=int(cache.get('passive_cached') or 0),
+        no_dmarc=int(cache.get('passive_missing_dmarc') or 0),
+        no_spf=int(cache.get('passive_missing_spf') or 0),
+        ct_young=int(cache.get('passive_ct_young') or 0),
+        today=int(quotas.get('passive_today') or 0),
+        week=int(quotas.get('passive_7d') or 0),
+    )
+    web_line = i18n.t(
+        'portal.stats.intel_web_line',
+        cached=int(cache.get('web_cached') or 0),
+        verified=int(cache.get('web_iban_verified') or 0),
+        today=int(quotas.get('web_today') or 0),
+        week=int(quotas.get('web_7d') or 0),
+    )
+    a2a_line = i18n.t(
+        'portal.stats.intel_a2a_line',
+        today=int(quotas.get('a2a_today') or 0),
+        week=int(quotas.get('a2a_7d') or 0),
+    )
+    a2a_html = ''
+    if a2a_agents:
+        a2a_rows = [
+            f'<tr><td><strong>{escape(str(a.get("agent_name") or "-"))}</strong> <small>({dp.label(a["mailbox"])})</small></td>'
+            f'<td>{int(a.get("calls_today") or 0)} / {int(a.get("calls_7d") or 0)}</td></tr>'
+            for a in a2a_agents
+        ]
+        a2a_html = (
+            f'<div class="table-wrap" style="margin-top:.5rem"><table><thead><tr>'
+            f'<th>{escape(i18n.t("portal.stats.col.agent"))}</th>'
+            f'<th>{escape(i18n.t("portal.stats.col.calls"))}</th></tr></thead>'
+            f'<tbody>{"".join(a2a_rows)}</tbody></table></div>'
+        )
+    content.append(
+        f'<section class="panel"><h2>{escape(i18n.t("portal.stats.intel_heading"))}</h2>'
+        f'<ul class="rows">'
+        f'<li><div class="row"><span>{escape(passive_line)}</span></div></li>'
+        f'<li><div class="row"><span>{escape(web_line)}</span></div></li>'
+        f'<li><div class="row"><span>{escape(a2a_line)}</span></div></li>'
+        f'</ul>{a2a_html}</section>'
+    )
+
+    # All-mail Phase 1–4 signal detections (30d)
+    sig_all = data.get('signals_all_30d') or {}
+    if sig_all:
+        sa_max = max(1, max(int(v['total']) for v in sig_all.values()))
+        sa_rows = []
+        for tag, st in sorted(sig_all.items(), key=lambda kv: (-int(kv[1]['total']), kv[0])):
+            tot = int(st['total'])
+            fl = int(st['flagged'])
+            sig_lbl = i18n.lookup('SIGNAL_LABELS', tag, SIGNAL_LABELS.get(tag, tag))
+            pct = 100.0 * tot / sa_max
+            sa_rows.append(
+                f'<tr><td><strong>{escape(sig_lbl)}</strong> <small><code>{escape(tag)}</code></small></td>'
+                f'<td>{tot}</td><td>{fl}</td>'
+                f'<td style="width:32%">{_bar(pct, "warn" if fl else "info")}</td></tr>'
+            )
+        content.append(
+            f'<section class="panel"><h2>{escape(i18n.t("portal.stats.signal_all_heading"))}</h2>'
+            f'<p class="muted">{escape(i18n.t("portal.stats.signal_all_note"))}</p>'
+            '<div class="table-wrap"><table><thead><tr>'
+            f'<th>{escape(i18n.t("portal.stats.col.signal"))}</th>'
+            f'<th>{escape(i18n.t("portal.stats.col.detections"))}</th>'
+            f'<th>{escape(i18n.t("portal.stats.col.flagged_hits"))}</th>'
+            f'<th>{escape(i18n.t("portal.stats.col.share"))}</th>'
+            '</tr></thead><tbody>' + ''.join(sa_rows) + '</tbody></table></div></section>'
+        )
+    else:
+        content.append(
+            f'<section class="panel"><h2>{escape(i18n.t("portal.stats.signal_all_heading"))}</h2>'
+            f'<p class="muted">{escape(i18n.t("portal.stats.signal_all_empty"))}</p></section>'
+        )
+
+    # Signal precision table on human-reviewed cards (30d)
+    sig30 = data.get('signals_30d') or {}
+    if sig30:
+        s_rows = []
+        for tag, st in sorted(sig30.items(), key=lambda kv: (-int(kv[1]['total']), kv[0])):
+            tot = int(st['total'])
+            sc = int(st['scam'])
+            val = int(st['valid'])
+            prec = (100.0 * sc / tot) if tot else 0.0
+            sig_lbl = i18n.lookup('SIGNAL_LABELS', tag, SIGNAL_LABELS.get(tag, tag))
+            s_rows.append(
+                f'<tr><td><strong>{escape(sig_lbl)}</strong></td>'
+                f'<td>{tot}</td><td>{sc}</td><td>{val}</td>'
+                f'<td style="width:32%">{_bar(prec, "ok" if prec >= 50 else "warn")}</td></tr>'
+            )
+        content.append(
+            f'<section class="panel"><h2>{escape(i18n.t("portal.stats.signal_heading"))}</h2>'
+            '<div class="table-wrap"><table><thead><tr>'
+            f'<th>{escape(i18n.t("portal.stats.col.signal"))}</th>'
+            f'<th>{escape(i18n.t("portal.stats.col.reviewed"))}</th>'
+            f'<th>{escape(i18n.t("portal.stats.col.confirmed_scam"))}</th>'
+            f'<th>{escape(i18n.t("portal.stats.col.legitimate"))}</th>'
+            f'<th>{escape(i18n.t("portal.stats.col.scam_share"))}</th>'
+            '</tr></thead><tbody>' + ''.join(s_rows) + '</tbody></table></div></section>'
+        )
+    else:
+        content.append(f'<section class="panel"><h2>{escape(i18n.t("portal.stats.signal_heading_short"))}</h2>'
+                       f'<p class="muted">{escape(i18n.t("portal.stats.signal_empty"))}</p></section>')
+
+    # Public feeds & sync freshness (+ local Community Detection Packs)
+    feeds = data.get('feeds') or []
+    f_rows = []
+    for f in feeds:
+        ok = f.get('status') == 'ok'
+        synced = dp.stamp(f['synced_at']) if f.get('synced_at') else '—'
+        feed_lbl = i18n.lookup('FEED_LABELS', f['feed'], FEED_LABELS.get(f['feed'], f['feed']))
+        count_fmt = f'{int(f.get("item_count") or 0):,}'
+        if i18n.active_language() in ('nl', 'de'):
+            count_fmt = count_fmt.replace(',', '.')
+        f_rows.append(
+            f'<tr><td><strong>{escape(feed_lbl)}</strong></td>'
+            f'<td>{dp._badge(i18n.t("portal.stats.feed_ok") if ok else i18n.t("portal.stats.feed_err"), "ok" if ok else "risk")}</td>'
+            f'<td>{count_fmt}</td><td>{synced}</td></tr>'
+        )
+    if packs.get('saas_count'):
+        f_rows.append(
+            f'<tr><td><strong>{escape(i18n.t("portal.stats.packs_row_saas"))}</strong></td>'
+            f'<td>{dp._badge(i18n.t("portal.stats.pack_loaded"), "ok")}</td>'
+            f'<td>{int(packs["saas_count"])}</td><td>—</td></tr>'
+        )
+    if packs.get('tactic_count'):
+        f_rows.append(
+            f'<tr><td><strong>{escape(i18n.t("portal.stats.packs_row_tactics"))}</strong></td>'
+            f'<td>{dp._badge(i18n.t("portal.stats.pack_loaded"), "ok")}</td>'
+            f'<td>{int(packs["tactic_count"])}</td><td>—</td></tr>'
+        )
+    content.append(
+        f'<section class="panel"><h2>{escape(i18n.t("portal.stats.feeds_heading"))}</h2>'
+        f'<p class="muted">{escape(i18n.t("portal.stats.feeds_note"))}</p>'
+        + (f'<div class="table-wrap"><table><thead><tr><th>{escape(i18n.t("portal.stats.col.source"))}</th>'
+           f'<th>{escape(i18n.t("portal.stats.col.status"))}</th><th>{escape(i18n.t("portal.stats.col.items"))}</th>'
+           f'<th>{escape(i18n.t("portal.stats.col.updated"))}</th></tr></thead>'
+           f'<tbody>{"".join(f_rows)}</tbody></table></div>'
+           if f_rows else f'<p class="muted">{escape(i18n.t("portal.stats.feeds_empty"))}</p>')
+        + '</section>'
+    )
+
+    return dp.page(i18n.t('portal.stats.title'), ''.join(content), wide=True, selected=selected, active_tab='statistiek')
+
+
+_INVESTIGATOR_NOTICES = frozenset({
+    'anchored', 'dismissed', 'flagged', 'already_resolved', 'not_found', 'invalid_iban',
+})
+
+
+def _outcome_badge(outcome: str | None) -> str:
+    from . import i18n
+    key = (outcome or '').strip().lower()
+    meta = i18n.lookup('INVESTIGATOR_OUTCOME_META', key)
+    lbl, tone = meta if meta is not None else (key or i18n.t('verdict.unknown'), 'info')
+    return dp._badge(lbl, tone)
+
+
+def _receipt_status_badge(status: str | None) -> str:
+    from . import i18n
+    key = (status or '').strip().lower()
+    meta = i18n.lookup('IBAN_RECEIPT_STATUS_META', key)
+    lbl, tone = meta if meta is not None else (key or i18n.t('verdict.unknown'), 'info')
+    return dp._badge(lbl, tone)
+
+
+def _safe_https_link(url: str | None, fallback_text: str = '') -> str:
+    raw = (url or '').strip()
+    label = fallback_text or raw
+    if raw.startswith('https://') and not any(ch.isspace() or ch in '<>"\'' for ch in raw):
+        return f'<a href="{escape(raw, quote=True)}" target="_blank" rel="noopener noreferrer">{escape(label)}</a>'
+    return escape(label or '—')
+
+
+def _investigator_chips(inv: dict) -> str:
+    from . import i18n
+    chips: list[str] = []
+    if inv.get('pivot_detected'):
+        chips.append(dp._badge(i18n.t('portal.investigated.chip.pivot'), 'risk'))
+    if inv.get('solicitation_verified'):
+        chips.append(dp._badge(i18n.t('portal.investigated.chip.solicitation'), 'ok'))
+    if inv.get('hold_alert'):
+        chips.append(dp._badge(i18n.t('portal.investigated.chip.held'), 'info'))
+    for reason in (inv.get('gate_reasons') or ())[:4]:
+        chips.append(f'<span class="chip">{escape(str(reason))}</span>')
+    return ' '.join(chips)
+
+
+def _investigator_exec_meta(inv: dict) -> str:
+    from . import i18n
+    bits: list[str] = []
+    if inv.get('model'):
+        bits.append(f'<code>{escape(str(inv["model"]))}</code>')
+    if inv.get('latency_ms') is not None:
+        bits.append(f'{int(inv["latency_ms"])} ms')
+    if inv.get('tool_call_count') is not None:
+        bits.append(escape(i18n.t('portal.investigated.tools_count', n=int(inv['tool_call_count']))))
+    return ' · '.join(bits)
+
+
+def _investigator_detail_panel(inv: dict | None) -> str:
+    from . import i18n
+    from .i18n.localize import localize_research_text
+    if not isinstance(inv, dict) or not inv:
+        return ''
+    lang = i18n.active_language()
+    outcome_key = inv.get('contract_outcome') or inv.get('job_status') or ''
+    rows: list[str] = [
+        f'<dt>{escape(i18n.t("portal.detail.investigator_outcome"))}</dt>'
+        f'<dd>{_outcome_badge(outcome_key)}'
+        + (f' <span class="muted">({escape(str(inv["contract_reason"]))})</span>' if inv.get('contract_reason') else '')
+        + '</dd>',
+    ]
+    if inv.get('verdict'):
+        conf = (i18n.t('portal.detail.confidence', pct=int(round(float(inv['confidence']) * 100)))
+                if inv.get('confidence') is not None else '')
+        rows.append(
+            f'<dt>{escape(i18n.t("portal.detail.investigator_verdict"))}</dt>'
+            f'<dd>{_verdict_badge(inv.get("verdict"))}{escape(conf)}</dd>'
+        )
+    chips = _investigator_chips(inv)
+    if chips:
+        rows.append(f'<dt></dt><dd>{chips}</dd>')
+    if inv.get('summary'):
+        rows.append(
+            f'<dt>{escape(i18n.t("portal.detail.investigator_summary"))}</dt>'
+            f'<dd><bdi>{escape(localize_research_text(str(inv["summary"]), lang))}</bdi></dd>'
+        )
+    reasoning = [localize_research_text(str(r).strip(), lang) for r in (inv.get('reasoning') or ()) if str(r).strip()]
+    if reasoning:
+        bullets = ''.join(f'<li>{escape(item)}</li>' for item in reasoning[:8])
+        rows.append(
+            f'<dt>{escape(i18n.t("portal.detail.investigator_reasoning"))}</dt>'
+            f'<dd><ul>{bullets}</ul></dd>'
+        )
+    ev_refs = [str(e).strip() for e in (inv.get('evidence_refs') or ()) if str(e).strip()]
+    if ev_refs:
+        ref_chips = ' '.join(f'<span class="chip">{escape(ref)}</span>' for ref in ev_refs[:8])
+        rows.append(
+            f'<dt>{escape(i18n.t("portal.detail.investigator_evidence"))}</dt>'
+            f'<dd>{ref_chips}</dd>'
+        )
+    exec_meta = _investigator_exec_meta(inv)
+    if exec_meta:
+        rows.append(
+            f'<dt>{escape(i18n.t("portal.detail.investigator_meta"))}</dt>'
+            f'<dd>{exec_meta}</dd>'
+        )
+    return (
+        f'<section class="panel measured"><h2>{escape(i18n.t("portal.detail.investigator_heading"))}</h2>'
+        f'<dl class="measured-list">{"".join(rows)}</dl></section>'
+    )
+
+
+def investigated(
+    data: dict,
+    labels,
+    selected: str,
+    *,
+    outcome: str = '',
+    page_num: int = 0,
+    csrf_token: str = '',
+    writable: bool = False,
+    writable_mailboxes=None,
+    notice: str = '',
+) -> str:
+    from . import bills as _bills, i18n
+    title = i18n.t('portal.investigated.title')
+    content = [_mailbox_switcher(labels, selected, weergave='onderzocht', uitkomst=outcome)]
+    if not data.get('available'):
+        content.append(f'<section class="panel"><p>{escape(i18n.t("portal.investigated.unavailable"))}</p></section>')
+        return dp.page(title, ''.join(content), wide=True, selected=selected, active_tab='onderzocht')
+
+    if notice in _INVESTIGATOR_NOTICES:
+        content.append(
+            f'<section class="panel outcome" role="status"><p>{escape(i18n.t(f"portal.investigated.notice.{notice}"))}</p></section>'
+        )
+
+    counts_7d = data.get('counts_7d') or {}
+    tot7 = sum(int(v or 0) for v in counts_7d.values())
+    cleared7 = int(counts_7d.get('soft_clear') or 0) + int(counts_7d.get('iban_verified_clear') or 0)
+    upgraded7 = int(counts_7d.get('upgrade') or 0)
+    pending_receipts = data.get('pending_receipts') or []
+    resolved_receipts = data.get('resolved_receipts') or []
+
+    tiles = [
+        f'<div class="panel status-tile"><strong>{escape(i18n.t("portal.investigated.tile.total"))}</strong><span class="metric">{tot7}</span><small>{escape(i18n.t("portal.investigated.tile.total_sub"))}</small></div>',
+        f'<div class="panel status-tile"><strong>{escape(i18n.t("portal.investigated.tile.cleared"))}</strong><span class="metric">{cleared7}</span><small>{escape(i18n.t("portal.investigated.tile.cleared_sub"))}</small></div>',
+        f'<div class="panel status-tile"><strong>{escape(i18n.t("portal.investigated.tile.upgraded"))}</strong><span class="metric">{upgraded7}</span><small>{escape(i18n.t("portal.investigated.tile.upgraded_sub"))}</small></div>',
+        f'<div class="panel status-tile"><strong>{escape(i18n.t("portal.investigated.tile.receipts"))}</strong><span class="metric">{len(pending_receipts)}</span><small>{escape(i18n.t("portal.investigated.tile.receipts_sub"))}</small></div>',
+    ]
+    content.append('<div class="status-grid">' + ''.join(tiles) + '</div>')
+
+    # Compact Outbox & External Tool Telemetry strip (when SQL 030 views present & non-empty)
+    ob30 = data.get('outbox_30d')
+    q7 = data.get('quotas_7d')
+    tel_bits = []
+    if isinstance(ob30, dict) and any(int(ob30.get(k) or 0) > 0 for k in ('applied', 'skipped', 'queued', 'fallback')):
+        tel_bits.append(escape(i18n.t(
+            'portal.investigated.outbox_summary',
+            applied=int(ob30.get('applied') or 0),
+            skipped=int(ob30.get('skipped') or 0),
+            queued=int(ob30.get('queued') or 0),
+            fallback=int(ob30.get('fallback') or 0),
+        )))
+    if isinstance(q7, dict) and any(int(q7.get(k) or 0) > 0 for k in ('passive', 'web', 'a2a')):
+        tel_bits.append(escape(i18n.t(
+            'portal.investigated.quota_summary',
+            passive=int(q7.get('passive') or 0),
+            web=int(q7.get('web') or 0),
+            a2a=int(q7.get('a2a') or 0),
+        )))
+    if tel_bits:
+        content.append(
+            f'<section class="panel harness-strip" aria-label="{escape(i18n.t("portal.investigated.telemetry_heading"))}">'
+            f'<div class="harness-strip-items"><strong>{escape(i18n.t("portal.investigated.telemetry_heading"))}</strong>'
+            + ''.join(f'<span class="muted">{b}</span>' for b in tel_bits)
+            + '</div></section>'
+        )
+
+    # Pending Verified IBAN Receipts panel
+    writable_set = (
+        {str(m).strip().lower() for m in writable_mailboxes}
+        if writable_mailboxes is not None else None
+    )
+    receipt_items: list[str] = []
+    for rec in pending_receipts:
+        rid = int(rec['receipt_id'])
+        iban_fmt = _bills.format_iban(rec.get('iban') or '')
+        sender = rec.get('from_addr') or '-'
+        dom = rec.get('verified_domain') or ''
+        url_html = _safe_https_link(rec.get('verified_url'), dom or str(rec.get('verified_url') or ''))
+        when_html = dp.stamp(rec['created_at']) if rec.get('created_at') else ''
+        rec_mbox = str(rec.get('mailbox') or '').strip().lower()
+        can_act = writable and bool(csrf_token) and (writable_set is None or rec_mbox in writable_set)
+        actions_html = ''
+        if can_act:
+            tok_esc = escape(csrf_token, quote=True)
+            form_action = f'/iban-receipts/{rid}'
+            actions_html = (
+                '<div class="receipt-actions">'
+                f'<form method="post" action="{form_action}">'
+                f'<input type="hidden" name="csrf" value="{tok_esc}">'
+                '<input type="hidden" name="action" value="anchor">'
+                f'<button type="submit" class="btn-sm btn-ok">{escape(i18n.t("portal.investigated.btn.anchor"))}</button></form>'
+                f'<form method="post" action="{form_action}">'
+                f'<input type="hidden" name="csrf" value="{tok_esc}">'
+                '<input type="hidden" name="action" value="dismiss">'
+                f'<button type="submit" class="btn-sm">{escape(i18n.t("portal.investigated.btn.dismiss"))}</button></form>'
+                f'<form method="post" action="{form_action}">'
+                f'<input type="hidden" name="csrf" value="{tok_esc}">'
+                '<input type="hidden" name="action" value="flag">'
+                f'<button type="submit" class="btn-sm btn-risk">{escape(i18n.t("portal.investigated.btn.flag"))}</button></form>'
+                '</div>'
+            )
+        receipt_items.append(
+            '<li><div class="row">'
+            f'<span><code><strong>{escape(iban_fmt)}</strong></code> · <bdi><strong>{escape(sender)}</strong></bdi></span>'
+            f'<span class="row-meta">{dp.label(rec["mailbox"])}' + (f' · {when_html}' if when_html else '') + '</span>'
+            f'<div class="row-sub"><span>{escape(i18n.t("portal.investigated.source_label"))}: {url_html}</span></div>'
+            f'{actions_html}'
+            '</div></li>'
+        )
+    receipts_body = (
+        '<ul class="rows">' + ''.join(receipt_items) + '</ul>'
+        if receipt_items else f'<p class="muted">{escape(i18n.t("portal.investigated.receipts_empty"))}</p>'
+    )
+    if resolved_receipts:
+        res_items = []
+        for rec in resolved_receipts:
+            iban_fmt = _bills.format_iban(rec.get('iban') or '')
+            resolved_ts = dp.stamp(rec['resolved_at']) if rec.get('resolved_at') else '—'
+            res_items.append(
+                '<li><div class="row">'
+                f'<span>{_receipt_status_badge(rec.get("status"))} <code>{escape(iban_fmt)}</code> · '
+                f'<bdi>{escape(rec.get("from_addr") or "-")}</bdi></span>'
+                f'<span class="row-meta">{dp.label(rec["mailbox"])} · {resolved_ts}</span>'
+                '</div></li>'
+            )
+        receipts_body += (
+            f'<details style="margin-top:.75rem"><summary>{escape(i18n.t("portal.investigated.receipts_resolved", n=len(resolved_receipts)))}</summary>'
+            '<ul class="rows">' + ''.join(res_items) + '</ul></details>'
+        )
+    content.append(
+        f'<section class="panel"><h2>{escape(i18n.t("portal.investigated.receipts_heading"))}</h2>'
+        f'<p class="muted">{escape(i18n.t("portal.investigated.receipts_note"))}</p>'
+        f'{receipts_body}</section>'
+    )
+
+    # Filter pills for investigator outcomes
+    pills = []
+    for key, lbl_key in (
+        ('', 'portal.investigated.pill.all'),
+        ('active', 'portal.investigated.pill.active'),
+        ('soft_clear', 'portal.investigated.pill.soft_clear'),
+        ('iban_verified_clear', 'portal.investigated.pill.iban_verified_clear'),
+        ('upgrade', 'portal.investigated.pill.upgrade'),
+        ('keep_human', 'portal.investigated.pill.keep_human'),
+        ('no_change', 'portal.investigated.pill.no_change'),
+        ('error', 'portal.investigated.pill.error'),
+    ):
+        cur = ' aria-current="true"' if key == outcome else ''
+        href = dp._url('/', weergave='onderzocht', mailbox=selected, uitkomst=key)
+        pills.append(f'<a href="{href}"{cur}>{escape(i18n.t(lbl_key))}</a>')
+    content.append(
+        f'<nav class="filter-bar" aria-label="{escape(i18n.t("portal.investigated.filter_aria"))}">'
+        f'<div class="pill-group">{"".join(pills)}</div></nav>'
+    )
+
+    # Investigator runs list
+    runs = data.get('runs') or []
+    if not runs:
+        content.append(
+            f'<section class="panel"><h2>{escape(i18n.t("portal.investigated.runs_heading"))}</h2>'
+            f'<p>{escape(i18n.t("portal.investigated.runs_empty"))}</p></section>'
+        )
+    else:
+        run_items: list[str] = []
+        for r in runs:
+            mb_raw = r.get('mailbox') or ''
+            try:
+                mb_lbl = _instance.label_for_mailbox(mb_raw)
+            except KeyError:
+                mb_lbl = mb_raw.split('@', 1)[0]
+            detail_url = dp._url('/', weergave='mail', mailbox=mb_lbl, uv=str(r['uidvalidity']), uid=str(r['uid']))
+            subj = dp._subject(r.get('subject'))
+            sender = r.get('from_addr') or r.get('from_domain') or i18n.t('portal.stream.unknown_sender')
+            out_key = r.get('contract_outcome') or r.get('job_status') or ''
+            when_html = dp.stamp(r['job_created_at']) if r.get('job_created_at') else ''
+            chips = _investigator_chips(r)
+            exec_meta = _investigator_exec_meta(r)
+            transition_html = ''
+            if r.get('phase1_verdict') and r.get('verdict'):
+                p1_str = str(r['phase1_verdict'])
+                if r.get('phase1_confidence') is not None:
+                    p1_str += f' ({int(round(float(r["phase1_confidence"]) * 100))}%)'
+                fin_str = str(r['verdict'])
+                if r.get('confidence') is not None:
+                    fin_str += f' ({int(round(float(r["confidence"]) * 100))}%)'
+                transition_html = f'<span class="chip">{escape(i18n.t("portal.investigated.phase1_arrow", p1=p1_str, final=fin_str))}</span>'
+            ev_refs = [str(e).strip() for e in (r.get('evidence_refs') or ()) if str(e).strip()]
+            ev_html = (
+                '<div class="row-sub">'
+                + ' '.join(f'<span class="chip">{escape(ref)}</span>' for ref in ev_refs[:6])
+                + '</div>'
+                if ev_refs else ''
+            )
+            from .i18n.localize import localize_research_text
+            lang = i18n.active_language()
+            summary_txt = localize_research_text(str(r.get('summary') or '').strip(), lang)
+            reasoning = [localize_research_text(str(x).strip(), lang) for x in (r.get('reasoning') or ()) if str(x).strip()]
+            reasoning_html = (
+                '<ul style="margin:.35rem 0 0 1.1rem;flex-basis:100%">'
+                + ''.join(f'<li>{escape(x)}</li>' for x in reasoning[:5])
+                + '</ul>'
+                if reasoning else ''
+            )
+            run_items.append(
+                '<li><div class="row">'
+                f'<a href="{detail_url}" style="text-decoration:none;flex:1 1 16rem;min-width:0">'
+                f'{_outcome_badge(out_key)} <bdi>{subj}</bdi></a>'
+                f'<span class="row-meta">{dp.label(mb_raw)}' + (f' · {when_html}' if when_html else '') + '</span>'
+                f'<div class="row-sub"><span><strong>{escape(sender)}</strong></span>'
+                + (f'<span>{transition_html}</span>' if transition_html else '')
+                + (f'<span>{chips}</span>' if chips else '')
+                + (f'<span>{exec_meta}</span>' if exec_meta else '')
+                + f'<span><a href="{detail_url}">{escape(i18n.t("portal.investigated.open_mail"))}</a></span></div>'
+                + (f'<div class="row-sub"><bdi>{escape(summary_txt)}</bdi></div>' if summary_txt else '')
+                + ev_html
+                + reasoning_html
+                + '</div></li>'
+            )
+        content.append(
+            f'<section class="panel"><h2>{escape(i18n.t("portal.investigated.runs_heading"))}</h2>'
+            '<ul class="rows">' + ''.join(run_items) + '</ul></section>'
+        )
+
+    pager = []
+    if page_num > 0:
+        pager.append(
+            f'<a class="tap" href="{dp._url("/", weergave="onderzocht", mailbox=selected, uitkomst=outcome, pagina=str(page_num - 1))}">'
+            f'{escape(i18n.t("portal.stream.newer"))}</a>'
+        )
+    if data.get('has_more'):
+        pager.append(
+            f'<a class="tap" href="{dp._url("/", weergave="onderzocht", mailbox=selected, uitkomst=outcome, pagina=str(page_num + 1))}">'
+            f'{escape(i18n.t("portal.stream.older"))}</a>'
+        )
+    if pager:
+        content.append(
+            f'<nav class="pager" aria-label="{escape(i18n.t("portal.investigated.pager_aria"))}">'
+            + ''.join(pager) + '</nav>'
+        )
+
+    return dp.page(title, ''.join(content), wide=True, selected=selected, active_tab='onderzocht')
+
+
+def _container_state_badge(container: dict) -> str:
+    from . import cluster_status, i18n
+    if cluster_status.is_completed_oneshot(container):
+        return dp._badge(i18n.t('status.state.completed'), 'ok')
+    running = bool(container.get('running'))
+    health = str(container.get('health') or 'none').lower()
+    if not running:
+        return dp._badge(i18n.t('status.state.stopped'), 'risk')
+    if health == 'healthy':
+        return dp._badge(i18n.t('status.state.healthy'), 'ok')
+    if health == 'starting':
+        return dp._badge(i18n.t('status.state.starting'), 'warn')
+    if health == 'unhealthy':
+        return dp._badge(i18n.t('status.state.unhealthy'), 'risk')
+    return dp._badge(i18n.t('status.state.running'), 'info')
+
+
+def _integrity_badge(state: str | None) -> str:
+    from . import i18n
+    key = str(state or '').strip().lower()
+    if not key:
+        return dp._badge(i18n.t('status.state.na'), 'info')
+    mapping = {
+        'ok': ('status.state.ok', 'ok'),
+        'warning': ('status.state.warning', 'warn'),
+        'degraded': ('status.state.degraded', 'warn'),
+        'drift': ('status.state.drift', 'risk'),
+        'unproven': ('status.state.unproven', 'risk'),
+    }
+    msg_key, tone = mapping.get(key, ('status.state.unproven', 'info'))
+    return dp._badge(i18n.t(msg_key), tone)
+
+
+def _iso_or_epoch_stamp(value) -> str:
+    import math
+    if value is None or value == '' or isinstance(value, bool):
+        return '—'
+    if isinstance(value, datetime):
+        return dp.stamp(value)
+    if isinstance(value, (int, float)):
+        num = float(value)
+        if not math.isfinite(num) or num <= 0:
+            return '—'
+        try:
+            return dp.stamp(datetime.fromtimestamp(num, timezone.utc))
+        except (OverflowError, OSError, ValueError):
+            return '—'
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw or raw.startswith('0001-'):
+            return '—'
+        try:
+            parsed = datetime.fromisoformat(raw.replace('Z', '+00:00'))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return dp.stamp(parsed)
+        except ValueError:
+            return escape(raw)
+    return '—'
+
+
+def status_dashboard(data: dict, labels, selected: str = '') -> str:
+    """Render the operator System & Cluster Status dashboard."""
+    from . import i18n
+    title = i18n.t('status.title')
+    runtime = data.get('runtime') or {}
+    deployment = data.get('deployment') or {}
+    db_info = data.get('database') or {}
+    containers = data.get('containers') or []
+    mailboxes = data.get('mailboxes') or []
+    integrity = data.get('integrity') or {}
+    ops = data.get('ops')
+
+    ver_display = str(runtime.get('display_version') or dp._version_string())
+    attested = bool(runtime.get('attested'))
+    ref_hint = str(deployment.get('commit') or runtime.get('revision') or runtime.get('manifest_sha') or '')
+    ver_sub = (
+        i18n.t('status.tile.version_attested', ref=ref_hint or 'attested')
+        if attested else i18n.t('status.tile.version_runtime', py=str(runtime.get('python_version') or ''))
+    )
+
+    c_total = int(data.get('containers_total') or 0)
+    c_running = int(data.get('containers_running') or 0)
+    c_healthy = int(data.get('containers_healthy') or 0)
+    c_unhealthy = int(data.get('containers_unhealthy') or 0)
+    if data.get('cluster_available'):
+        cluster_metric = f'{c_healthy}/{c_total}'
+        cluster_sub = i18n.t('status.tile.cluster_sub', running=c_running, unhealthy=c_unhealthy)
+    else:
+        cluster_metric = i18n.t('status.tile.cluster_db_only')
+        cluster_sub = i18n.t('status.tile.cluster_no_probe')
+
+    mb_checked = int(data.get('mailboxes_checked') or 0)
+    mb_ok = int(data.get('mailboxes_ok') or 0)
+    if mb_checked > 0:
+        mb_metric = f'{mb_ok}/{mb_checked}'
+        mb_sub = i18n.t('status.tile.mailboxes_sub', ok=mb_ok, checked=mb_checked)
+    else:
+        mb_metric = str(len(mailboxes))
+        mb_sub = i18n.t('status.tile.mailboxes_configured', n=len(mailboxes))
+
+    integ_verdict = integrity.get('verdict') if isinstance(integrity, dict) else None
+    integ_stale = bool(integrity.get('stale')) if isinstance(integrity, dict) else False
+    if integ_verdict:
+        integ_metric = _integrity_badge(integ_verdict)
+        integ_sub = i18n.t('status.tile.integrity_stale' if integ_stale else 'status.tile.integrity_fresh')
+    else:
+        integ_metric = dp._badge(i18n.t('status.state.na'), 'info')
+        integ_sub = i18n.t('status.tile.integrity_na')
+
+    tiles = [
+        f'<div class="panel status-tile"><strong>{escape(i18n.t("status.tile.version"))}</strong>'
+        f'<span class="metric">{escape(ver_display)}</span><small>{escape(ver_sub)}</small></div>',
+        f'<div class="panel status-tile"><strong>{escape(i18n.t("status.tile.cluster"))}</strong>'
+        f'<span class="metric">{escape(cluster_metric)}</span><small>{escape(cluster_sub)}</small></div>',
+        f'<div class="panel status-tile"><strong>{escape(i18n.t("status.tile.mailboxes"))}</strong>'
+        f'<span class="metric">{escape(mb_metric)}</span><small>{escape(mb_sub)}</small></div>',
+        f'<div class="panel status-tile"><strong>{escape(i18n.t("status.tile.integrity"))}</strong>'
+        f'<span class="metric" style="font-size:1.1rem;padding:.35rem 0">{integ_metric}</span>'
+        f'<small>{escape(integ_sub)}</small></div>',
+    ]
+    content = ['<div class="status-grid">' + ''.join(tiles) + '</div>']
+
+    # Stack Containers panel
+    if not data.get('cluster_available'):
+        content.append(
+            f'<section class="panel"><h2>{escape(i18n.t("status.containers.heading"))}</h2>'
+            f'<p class="muted">{escape(i18n.t("status.containers.unavailable"))}</p></section>'
+        )
+    elif not containers:
+        content.append(
+            f'<section class="panel"><h2>{escape(i18n.t("status.containers.heading"))}</h2>'
+            f'<p class="muted">{escape(i18n.t("status.containers.empty"))}</p></section>'
+        )
+    else:
+        c_rows: list[str] = []
+        for c in containers:
+            state_html = _container_state_badge(c)
+            restarts = int(c.get('restarts') or 0)
+            if restarts > 0:
+                state_html += ' ' + dp._badge(i18n.t('status.containers.restarts', n=restarts), 'warn')
+            img_txt = str(c.get('image') or c.get('image_id') or '—')
+            meta_bits = []
+            if c.get('version'):
+                raw_v = str(c['version'])
+                meta_bits.append(raw_v if raw_v.startswith('v') else f'v{raw_v}')
+            if c.get('revision'):
+                meta_bits.append(str(c['revision']))
+            img_cell = f'<code>{escape(img_txt)}</code>'
+            if meta_bits:
+                img_cell += f'<br><small class="muted">{escape(" · ".join(meta_bits))}</small>'
+            integ_cell = _integrity_badge(c.get('integrity_state')) if c.get('integrity_state') else '<span class="muted">—</span>'
+            c_rows.append(
+                '<tr>'
+                f'<td><strong><code>{escape(str(c.get("name") or ""))}</code></strong></td>'
+                f'<td>{escape(str(c.get("service") or ""))}</td>'
+                f'<td>{state_html}</td>'
+                f'<td>{img_cell}</td>'
+                f'<td>{integ_cell}</td>'
+                f'<td>{_iso_or_epoch_stamp(c.get("started_at"))}</td>'
+                '</tr>'
+            )
+        content.append(
+            f'<section class="panel"><h2>{escape(i18n.t("status.containers.heading"))}</h2>'
+            '<div class="table-wrap"><table><thead><tr>'
+            f'<th>{escape(i18n.t("status.containers.col.name"))}</th>'
+            f'<th>{escape(i18n.t("status.containers.col.service"))}</th>'
+            f'<th>{escape(i18n.t("status.containers.col.state"))}</th>'
+            f'<th>{escape(i18n.t("status.containers.col.image"))}</th>'
+            f'<th>{escape(i18n.t("status.containers.col.integrity"))}</th>'
+            f'<th>{escape(i18n.t("status.containers.col.started"))}</th>'
+            '</tr></thead><tbody>' + ''.join(c_rows) + '</tbody></table></div></section>'
+        )
+
+    # Mailboxes panel
+    if not mailboxes:
+        content.append(
+            f'<section class="panel"><h2>{escape(i18n.t("status.mailboxes.heading"))}</h2>'
+            f'<p class="muted">{escape(i18n.t("status.mailboxes.empty"))}</p></section>'
+        )
+    else:
+        m_rows: list[str] = []
+        for mb in mailboxes:
+            h_ok = mb.get('health_ok')
+            if h_ok is True:
+                h_html = dp._badge(i18n.t('status.state.healthy'), 'ok')
+            elif h_ok is False:
+                h_html = dp._badge(i18n.t('status.state.unhealthy'), 'risk')
+            else:
+                h_html = dp._badge(i18n.t('status.state.na'), 'info')
+            detail_txt = str(mb.get('health_detail') or '').strip()
+            if detail_txt and h_ok is False:
+                h_html += f'<br><small class="muted">{escape(detail_txt[:120])}</small>'
+            m_rows.append(
+                '<tr>'
+                f'<td><strong>{dp.label(mb["mailbox"])}</strong><br><small class="muted">{escape(str(mb["mailbox"]))}</small></td>'
+                f'<td>{h_html}</td>'
+                f'<td>{_iso_or_epoch_stamp(mb.get("poll_at"))}</td>'
+                f'<td>{_iso_or_epoch_stamp(mb.get("last_seen"))}</td>'
+                f'<td>{int(mb.get("count_24h") or 0)}</td>'
+                f'<td><code>{escape(str(mb.get("last_uid") or "—"))}</code></td>'
+                '</tr>'
+            )
+        content.append(
+            f'<section class="panel"><h2>{escape(i18n.t("status.mailboxes.heading"))}</h2>'
+            '<div class="table-wrap"><table><thead><tr>'
+            f'<th>{escape(i18n.t("status.mailboxes.col.mailbox"))}</th>'
+            f'<th>{escape(i18n.t("status.mailboxes.col.health"))}</th>'
+            f'<th>{escape(i18n.t("status.mailboxes.col.last_poll"))}</th>'
+            f'<th>{escape(i18n.t("status.mailboxes.col.last_mail"))}</th>'
+            f'<th>{escape(i18n.t("status.mailboxes.col.count_24h"))}</th>'
+            f'<th>{escape(i18n.t("status.mailboxes.col.cursor"))}</th>'
+            '</tr></thead><tbody>' + ''.join(m_rows) + '</tbody></table></div></section>'
+        )
+
+    # Bottom two-column Runtime & Database/Jobs cards
+    build_txt = (
+        i18n.t('status.runtime.build_attested', sha=str(runtime.get('manifest_sha') or '—'))
+        if attested else i18n.t('status.runtime.build_runtime')
+    )
+    rt_dl = [
+        f'<dt>{escape(i18n.t("status.runtime.version"))}</dt><dd><code>{escape(ver_display)}</code></dd>',
+        f'<dt>{escape(i18n.t("status.runtime.build"))}</dt><dd>{escape(build_txt)}</dd>',
+        f'<dt>{escape(i18n.t("status.runtime.python"))}</dt><dd><code>{escape(str(runtime.get("python_version") or ""))}</code></dd>',
+    ]
+    if deployment.get('tag'):
+        rt_dl.append(f'<dt>{escape(i18n.t("status.runtime.deploy_tag"))}</dt><dd><code>{escape(str(deployment["tag"]))}</code></dd>')
+    if deployment.get('commit') or runtime.get('revision'):
+        c_val = str(deployment.get('commit') or runtime.get('revision') or '')
+        rt_dl.append(f'<dt>{escape(i18n.t("status.runtime.deploy_commit"))}</dt><dd><code>{escape(c_val)}</code></dd>')
+    if deployment.get('at'):
+        rt_dl.append(f'<dt>{escape(i18n.t("status.runtime.deploy_at"))}</dt><dd>{_iso_or_epoch_stamp(deployment["at"])}</dd>')
+    inst_sum = runtime.get('instance')
+    if isinstance(inst_sum, dict):
+        inst_txt = f'{inst_sum.get("language", "")} · {inst_sum.get("timezone", "")} · {inst_sum.get("auth_mode", "")} · {inst_sum.get("notify_backend", "")}'
+        rt_dl.append(f'<dt>{escape(i18n.t("status.runtime.instance"))}</dt><dd>{escape(inst_txt)}</dd>')
+    rt_dl.append(f'<dt>{escape(i18n.t("status.runtime.checked_at"))}</dt><dd>{_iso_or_epoch_stamp(data.get("checked_at"))}</dd>')
+
+    db_dl = []
+    if db_info.get('ok'):
+        db_val = dp._badge(i18n.t('status.db.connected', ms=db_info.get('latency_ms')), 'ok')
+    else:
+        db_val = dp._badge(i18n.t('status.db.disconnected'), 'risk')
+    db_dl.append(f'<dt>{escape(i18n.t("status.db.status"))}</dt><dd>{db_val}</dd>')
+    if db_info.get('schema_version') is not None:
+        sch_txt = escape(i18n.t('status.db.schema_v', v=db_info['schema_version']))
+        if db_info.get('schema_applied_at'):
+            sch_txt += f' · {_iso_or_epoch_stamp(db_info["schema_applied_at"])}'
+        db_dl.append(f'<dt>{escape(i18n.t("status.db.schema"))}</dt><dd>{sch_txt}</dd>')
+    if isinstance(ops, dict):
+        ops_badge = (
+            dp._badge(i18n.t('status.db.ops_ok', age=ops.get('age_s')), 'ok')
+            if ops.get('ok') else dp._badge(i18n.t('status.db.ops_stale', age=ops.get('age_s')), 'warn')
+        )
+        db_dl.append(f'<dt>{escape(i18n.t("status.db.ops_heartbeat"))}</dt><dd>{ops_badge}</dd>')
+        ops_jobs = ops.get('jobs') or []
+        if ops_jobs:
+            chips = []
+            for j in ops_jobs:
+                jname = str(j.get('name') or '')
+                if j.get('running'):
+                    jst = i18n.t('status.db.job_running')
+                elif j.get('returncode') == 0:
+                    jst = i18n.t('status.db.job_ok')
+                elif j.get('returncode') is not None:
+                    jst = i18n.t('status.db.job_err', rc=j['returncode'])
+                else:
+                    jst = '—'
+                chips.append(f'<span class="chip"><strong>{escape(jname)}</strong>: {escape(jst)}</span>')
+            db_dl.append(f'<dt>{escape(i18n.t("status.db.ops_jobs"))}</dt><dd>{"".join(chips)}</dd>')
+
+    content.append(
+        '<div class="two-col">'
+        f'<section class="panel"><h2>{escape(i18n.t("status.runtime.heading"))}</h2>'
+        f'<dl class="measured-list">{"".join(rt_dl)}</dl></section>'
+        f'<section class="panel"><h2>{escape(i18n.t("status.db.heading"))}</h2>'
+        f'<dl class="measured-list">{"".join(db_dl)}</dl></section>'
+        '</div>'
+    )
+
+    return dp.page(title, ''.join(content), wide=True, selected=selected, active_tab='status', show_status=True)
+
+

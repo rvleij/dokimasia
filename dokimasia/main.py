@@ -1,0 +1,1487 @@
+"""Daemon entrypoint. `--once` processes what is new and exits; `--dry-run` touches nothing."""
+from __future__ import annotations
+
+import argparse
+from dataclasses import replace
+from datetime import datetime, timezone
+from hashlib import sha256
+import logging
+import os
+import pathlib
+import re
+import signal
+import sys
+import time
+from urllib.parse import urlparse
+
+from . import actions, bills, card_intents, classify, clawback, escalation, features, policy, public_intel
+from . import baseline as baseline_mod
+from . import instance as _instance
+from . import investigator as investigator_mod
+from . import investigator_worker
+from . import signals as sigmod
+from .config import Config, KNOWN_QUARANTINE_FOLDERS, load_config
+from .imap_client import Mailbox
+from .store import Store
+from .profile_observation import Collector as ProfileCollector, PILOT as PROFILE_PILOT, mid_digest
+from . import profile_actions, profile_behavior, profile_learning
+from . import relation_live
+
+log = logging.getLogger("dokimasia")
+
+
+def _second_opinion_ai_enabled() -> bool:
+    """Built-in Fase-2 AI second-opinion is enabled by default (opt-out via instance.toml)."""
+    if _instance.has_explicit_instance():
+        return bool(_instance.current_instance().features.second_opinion_ai)
+    return True
+
+
+def _tier3_external_hook_enabled(cfg: Config) -> bool:
+    """External Tier-3 investigation queue/hook: opt-in when explicit instance.toml is active."""
+    if cfg.escalation.external_hook.enabled:
+        return True
+    if _instance.has_explicit_instance():
+        return bool(_instance.current_instance().features.tier3_external_hook)
+    return True
+
+
+def _conversation_profiles_enabled() -> bool:
+    if _instance.has_explicit_instance():
+        return bool(_instance.current_instance().features.conversation_profiles)
+    return True
+
+
+def _imap_context_enabled() -> bool:
+    if _instance.has_explicit_instance():
+        return bool(_instance.current_instance().features.imap_context_enrichment)
+    return True
+
+
+def _imap_full_body_enabled() -> bool:
+    if _instance.has_explicit_instance():
+        return bool(_instance.current_instance().features.imap_full_body_search)
+    return True
+
+
+def _investigator_harness_enabled() -> bool:
+    if _instance.has_explicit_instance():
+        return bool(_instance.current_instance().features.investigator_harness)
+    return True
+
+
+def _sent_watch_enabled() -> bool:
+    if _instance.has_explicit_instance():
+        return bool(_instance.current_instance().features.sent_watch)
+    return True
+
+
+def _deep_attachment_sandbox_enabled() -> bool:
+    if _instance.has_explicit_instance():
+        return bool(_instance.current_instance().features.deep_attachment_sandbox)
+    return True
+
+
+def _load_runtime_detection_packs(cfg) -> tuple[frozenset[str], tuple[dict, ...]]:
+    """Load configured SaaS domains and community tactic rules fail-open."""
+    try:
+        from . import config as _config, detection_packs
+        dp_cfg = _config.effective_detection_packs(cfg)
+        extra_saas = detection_packs.load_saas_domains(
+            dp_cfg.saas_packs, custom_file=dp_cfg.custom_saas_file,
+        )
+        tactic_rules = detection_packs.load_tactic_packs(
+            dp_cfg.tactic_packs, custom_file=dp_cfg.custom_tactic_file,
+        )
+        return extra_saas, tactic_rules
+    except Exception as exc:
+        log.warning("detection_packs load skipped (%s)", type(exc).__name__)
+        return frozenset(), ()
+
+
+def own_domain(cfg: Config) -> str:
+    """The domain of the mailbox itself: the only one whose authenticated submission is trusted.
+
+    Dokimasia reviews one mailbox, so its own domain follows from `[imap].mailbox`
+    (user@example.com -> example.com); a second mailbox gets its own TOML and therefore its own
+    domain, with no shared allowlist to drift out of sync.
+    """
+    return (cfg.imap.mailbox or "").rsplit("@", 1)[-1].strip().lower()
+
+
+def build_baseline(cfg: Config):
+    """The relation-baseline reader, or None when the config does not name one.
+
+    `[db].dsn_env` is the switch, exactly as for the ledger: empty (the live config has
+    no `[db]` block at all) means no baseline is even constructed — every code path then
+    behaves byte-identically to today. When the switch is on but the env var is unset,
+    the Baseline exists and every lookup returns None, so a missing variable degrades to
+    the old behaviour mid-run instead of failing the cycle.
+    """
+    env = (cfg.db.dsn_env or "").strip()
+    if not env:
+        return None
+    return baseline_mod.Baseline.from_env(env)
+
+
+def _delivery_digest(raw: bytes, msg) -> str | None:
+    """Proof of byte-identical MIME, never a guess based on parsed/truncated text."""
+    boundary = re.search(rb'\r\n\r\n|\n\n|\r\r', raw)
+    if not boundary or boundary.end() == len(raw) or any(part.defects for part in msg.walk()):
+        return None
+    return sha256(raw).hexdigest()
+
+
+def _profile_collector(cfg, store, dry_run):
+    if dry_run or not _profile_guard_live(cfg, store) or not isinstance(store, Store) or not getattr(store, 'dsn', None):
+        return None
+    collector = getattr(store, '_profile_collector', None)
+    if collector is None:
+        collector = ProfileCollector(store.dsn, cfg.imap.mailbox)
+        setattr(store, '_profile_collector', collector)
+    return collector
+
+
+def _profile_alias(store, collector, uid, *, reason='intake_pending'):
+    if collector is None:
+        return None
+    try:
+        return collector.alias('INBOX', store.uidvalidity(collector.mailbox), uid, reason=reason)
+    except Exception as exc:
+        log.warning('profile identity unavailable (%s); observation window incomplete', type(exc).__name__)
+        return None
+
+
+def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
+                *, dry_run: bool, baseline=None, card_guard=None,
+                investigator_wake=None) -> str:
+    relation_first_seen = datetime.now(timezone.utc)
+    store.mailbox = cfg.imap.mailbox
+    if card_guard is None and not dry_run and isinstance(store, Store) and _profile_guard_live(cfg, store):
+        card_guard = bool(store._one("SELECT to_regclass('profile_action_outbox') AS installed")['installed'])
+    pilot = bool(card_guard) and not dry_run and (
+        (bool(PROFILE_PILOT) and cfg.imap.mailbox == PROFILE_PILOT) or _profile_guard_live(cfg, store))
+    if pilot and not isinstance(store, Store):
+        raise RuntimeError('pilot requires PostgreSQL; automatic treatment refused')
+    observer = _profile_collector(cfg, store, dry_run)
+    observed = _profile_alias(store, observer, uid)
+    try:
+        raw = box.fetch_raw(uid)
+    except Exception:
+        if observed is not None and observer is not None:
+            observer.note(observed, 'fetch_error')
+        raise
+    try:
+        msg = features.parse_message(raw)
+        facts = features.sender_facts(msg, cfg.brands.names)
+        message_id = (msg.get("Message-ID") or "").strip()
+        if pilot and (len(msg.get_all('Message-ID', [])) != 1 or not mid_digest(message_id)):
+            message_id = ''  # ambiguous or missing identities cannot get an IMAP write
+        auth = features.auth_summary(msg, cfg.imap.authserv_id, own_domain(cfg))
+    except Exception:
+        if observed is not None and observer is not None:
+            observer.note(observed, 'parse_error')
+        raise
+
+    # A returned copy gets a new UID. Do not alert or move it again (CBR, 2026-11-05),
+    # but Message-ID alone is not proof: a resend may contain a new payment account.
+    delivery_digest = _delivery_digest(raw, msg) if message_id and not dry_run else None
+    return_status = (store.manual_return_status(store.uidvalidity(cfg.imap.mailbox), uid,
+                                              sha256(raw).hexdigest(), message_id)
+                     if pilot and isinstance(store, Store) and message_id else None)
+    if return_status == 'uncertain':
+        # Do not infer alias ownership from an uncertain COPY. Keep the hard
+        # warning path available, without adding a new learning observation.
+        if observed is not None and observer is not None:
+            observer.note(observed, 'manual_restore_uncertain')
+        observed = None
+    if return_status == 'verified' or (not return_status and delivery_digest
+                                       and store.judged_delivery(message_id, delivery_digest)):
+        if observed is not None and observer is not None:
+            observer.note(observed, 'duplicate_unbound', mid=mid_digest(message_id))
+        print(f"{uid:>6}  {facts['from_addr'][:40]:<40} {'duplicate':<10} {'-':<12} "
+              f"none  (blijft in INBOX)")
+        print("        · identieke inhoud al beoordeeld onder een eerdere UID")
+        store.mark_seen(cfg.imap.mailbox, uid, message_id, status="duplicate",
+                        from_addr=facts["from_addr"],
+                        from_domain=facts["registrable_domain"],
+                        subject=str(msg.get("Subject", ""))[:200],
+                        verdict="duplicate", category="duplicate",
+                        reasons="identieke inhoud eerder beoordeeld; blijft staan")
+        return "none"
+
+    # Own infrastructure alerts (e.g. Uptime Kuma -> ops@example.com): mail addressed to a human, not mail to
+    # be judged. It never reaches the model, so it can never be flagged or moved out of the INBOX.
+    bypass = policy.bypass_reason(cfg.skip_review, facts["from_addr"], auth)
+    if bypass:
+        if observed is not None and observer is not None:
+            observer.note(observed, 'bypass', mid=mid_digest(message_id))
+        print(f"{uid:>6}  {facts['from_addr'][:40]:<40} {'skipped':<10} {'monitoring':<12} "
+              f"none  (blijft in INBOX)")
+        print(f"        · {bypass}")
+        if not dry_run:
+            store.mark_seen(cfg.imap.mailbox, uid, message_id, status="skipped",
+                            from_addr=facts["from_addr"],
+                            from_domain=facts["registrable_domain"],
+                            subject=str(msg.get("Subject", ""))[:200],
+                            verdict="skipped", category="monitoring", reasons=bypass)
+        return "none"
+
+    known = store.correspondent(facts["from_addr"]) if facts["from_addr"] else None
+    if known is None and facts["from_addr"]:
+        known = {"sent_to": box.count_sent_to(facts["from_addr"]),
+                 "heard_from": box.count_from(facts["from_addr"], ("INBOX", "Archive"),
+                                              exclude_uid=uid)}
+        if not dry_run:
+            store.set_correspondent(facts["from_addr"], known["sent_to"], known["heard_from"])
+    known = known or {"sent_to": 0, "heard_from": 0}
+    refs = features.thread_refs(msg)
+    subj_key = features.subject_key(msg.get("Subject", ""))
+    is_reply = features.is_reply_message(msg)
+    thread_level = store.thread_level(refs, subj_key, facts["from_addr"],
+                                      exclude_message_id=message_id, is_reply=is_reply)
+    thread_hist = (store.thread_history(refs, subj_key, facts["from_addr"], exclude_message_id=message_id)
+                   if hasattr(store, 'thread_history') else [])
+    body_info = features.body_analysis(msg, cfg.llm.max_body_chars)
+    body = body_info["text"]
+    from . import attachment_text
+    empty_att_findings = {
+        'link_hosts': [], 'pdf_uri_hosts': [], 'svg_link_hosts': [],
+        'ics_link_hosts': [], 'office_link_hosts': [], 'active_content': [],
+    }
+    if attachment_text.payment_and_qr is not attachment_text._ORIG_PAYMENT_AND_QR:
+        attachment_accounts, attachment_coverage, qr_hosts = attachment_text.payment_and_qr(msg)
+        attachment_findings = empty_att_findings
+    else:
+        attachment_accounts, attachment_coverage, qr_hosts, attachment_findings = attachment_text.inspect_attachments(msg)
+    if not _deep_attachment_sandbox_enabled():
+        attachment_findings = empty_att_findings
+    body_accounts: dict[str, dict] = {}
+    for part_text in (body_info["plain"], body_info["html"]):
+        for item in bills.extract_body_ibans(part_text):
+            prev = body_accounts.get(item["iban"])
+            if prev is None:
+                body_accounts[item["iban"]] = dict(item)
+            else:
+                prev["quoted"] = bool(prev["quoted"] and item["quoted"])
+    payment = bills.payment_deviation(
+        list(body_accounts.values()) + attachment_accounts, store.payment_anchors(facts['from_addr']),
+        mailbox=cfg.imap.mailbox, from_addr=facts['from_addr'], message_id=message_id)
+    payment['attachment_coverage'] = attachment_coverage
+    gaps = [r for r in attachment_coverage if r['status'] != 'ok']
+    if gaps:
+        log.warning('attachment payment coverage incomplete: %s',
+                    ','.join(r['status'] for r in gaps))
+    links = features.extract_links(msg, cfg.limits.max_links)
+    # Evidence for the model: EVERY attachment. `risky_attachments` is a signal (it feeds
+    # `Regel-hits`), and using it as the attachment list made a mail with a PDF read as
+    # "Bijlagen: geen" next to a text saying "Bijgaand het uitslagformulier".
+    attachments = features.attachments_summary(msg)
+    # One definition of "this mail was written to him", shared by the first-contact context and by
+    # the tier-3 trigger. Computing it twice would let the two drift into disagreeing about what
+    # a stranger's approach is.
+    personal_score, _personal_reasons = escalation.personal_signals(
+        facts=facts, body=body, employers=cfg.escalation.employers,
+        first_name=cfg.escalation.first_name)
+    # --- the relation baseline (Fase D1) --------------------------------------------
+    # One read-only lookup per mail. `baseline is None` (no [db].dsn_env in the config)
+    # keeps relation and dev at None, and everything below runs exactly as it does today.
+    # The live shape only exists when a rule decides the intent: the baseline's shape
+    # memory was labelled rules-first, and a '-'-shaped live mail must never be compared
+    # against it (that would fire nieuwe_vorm on every mail the rules cannot name).
+    relation = None
+    dev = None
+    relation_pilot = baseline_mod.relation_pilot(cfg.imap.mailbox) or bool(
+        baseline is not None and hasattr(baseline, 'has_relation_scope')
+        and baseline.has_relation_scope(cfg.imap.mailbox))
+    if relation_pilot:
+        relation = (baseline.lookup_current(cfg.imap.mailbox, facts['from_addr']) if baseline is not None
+                    else {'counts': baseline_mod.counting_context()})
+    elif baseline is not None:
+        shape = intent = None
+        if facts["from_addr"]:
+            shape, intent = baseline_mod.live_shape(msg, facts["from_addr"],
+                                                    facts["registrable_domain"])
+        relation = baseline.lookup(cfg.imap.mailbox, facts["from_addr"],
+                                  facts["registrable_domain"], shape=shape, intent=intent,
+                                  mid=baseline_mod.mid_hash(message_id) if message_id else None)
+        if relation is not None:
+            dev = relation.get("dev_kinds") or None
+    # Own-domain deviation floor: at most one per thread per 24h. The check is a
+    # read; the write happens only after a real classification, so a dry-run
+    # neither consumes the slot nor invents one. The replay does not pass this
+    # flag — the measured cost must stay visible.
+    od_status = baseline_mod.own_domain_status(facts["from_addr"], own_domain(cfg), auth)
+    thread_keys = (baseline_mod.own_domain_thread_keys(msg, facts["from_addr"])
+                   if od_status else ())
+    recent = store.own_domain_floor_recent(thread_keys) if thread_keys else False
+    from . import virustotal
+    from . import brand_candidates
+    brand_sets = brand_candidates.approved_sets(store, cfg.brands.domains)
+    gate_args = dict(sets=brand_sets, authserv=cfg.imap.authserv_id,
+                     history_hits=known['heard_from'], relation=relation, mailbox=cfg.imap.mailbox)
+    domain = facts['registrable_domain']
+    # Run four cheap gates before spending one shared VT host slot.
+    possible = brand_candidates.eligible(msg, vt=[], require_vt=False, **gate_args)
+    extra = {'extra_hosts': (domain,)} if possible else {}
+    vt = virustotal.lookup(msg, store, own_domain=own_domain(cfg), **extra) if not dry_run else []
+    candidates = brand_candidates.eligible(msg, vt=vt, **gate_args)
+    link_hosts_local = [h for h in (urlparse(l["href"]).hostname for l in links) if h]
+    att_link_hosts_all = list(attachment_findings.get('link_hosts') or ())
+    pub_intel = public_intel.check_local(store, domain, link_hosts_local + list(qr_hosts) + att_link_hosts_all)
+    from . import tone as tone_mod
+    from . import conversation as conv_mod
+    established_contact = bool(known["heard_from"] >= 3 or known["sent_to"] >= 1)
+    infra_drift = tone_mod.check_and_record(
+        store, cfg.imap.mailbox, facts["from_addr"], msg, body,
+        facts=facts, established=established_contact, dry_run=dry_run)
+    domain_peer = tone_mod.domain_peer_line(
+        store, cfg.imap.mailbox, facts["from_addr"], domain,
+        is_new_sender=not (known["heard_from"] or known["sent_to"]))
+    mb_profile = tone_mod.mailbox_profile_line(store, cfg.imap.mailbox)
+    cc_list = features.cc_addrs(msg)
+    hidden_content = features.detect_hidden_content(msg)
+    identity_ctx = None
+    style_drift = None
+    thread_pivot = None
+    if _conversation_profiles_enabled():
+        identity_ctx = conv_mod.lookup_identity_context(
+            store, cfg.imap.mailbox,
+            from_addr=facts["from_addr"],
+            display_name=facts["display_name"],
+            registrable_domain=domain,
+        )
+        style_drift = conv_mod.check_and_update_sender_style(
+            store, cfg.imap.mailbox, facts["from_addr"], msg, body,
+            facts=facts, links=links, attachments=attachments,
+            established=established_contact, dry_run=True,
+        )
+        thread_pivot = conv_mod.evaluate_thread_pivot(
+            store, cfg.imap.mailbox,
+            refs=refs, subject_key_text=subj_key,
+            from_addr=facts["from_addr"], from_domain=domain,
+            reply_to_domain=facts["reply_domain"], cc_addrs=cc_list,
+            is_reply=is_reply,
+        )
+    sender_known_links = (style_drift or {}).get("known_link_domains")
+    extra_saas_domains, runtime_tactic_rules = _load_runtime_detection_packs(cfg)
+    def rule_signals(*, benign_shape=False, drop_review_shape=False):
+        return sigmod.rule_signals(msg, brands=cfg.brands.names, brand_domains=brand_sets,
+                              authserv=cfg.imap.authserv_id, history_hits=known["heard_from"],
+                              sent_to=known["sent_to"], thread_level=thread_level,
+                              trusted=cfg.trusted_senders, max_links=cfg.limits.max_links,
+                              own_senders=cfg.skip_review, own_domain=own_domain(cfg),
+                              rspamd_threshold=cfg.rspamd.review_score,
+                              personal_contact=personal_score > 0,
+                              novelty_ok=store.novelty_ok(facts["from_addr"]),
+                              relation=relation, dev=([k for k in (dev or ()) if k != 'nieuwe_vorm']
+                                                      if drop_review_shape else dev),
+                              own_domain_floor_recent=recent, payment=payment, virustotal=vt,
+                              benign_shape=benign_shape, public_intel=pub_intel,
+                              infra_drift=infra_drift, qr_hosts=qr_hosts,
+                              identity_ctx=identity_ctx, thread_pivot=thread_pivot,
+                              style_drift=style_drift, hidden_content=hidden_content,
+                              sender_known_link_domains=sender_known_links,
+                              attachment_findings=attachment_findings,
+                              extra_saas_domains=extra_saas_domains,
+                              tactic_rules=runtime_tactic_rules)
+
+    sig = rule_signals()
+    from .campaign_metadata import coarse_shape
+    arrival_time = time.time()
+    anomaly = store.correspondent_anomalies(facts['from_addr'], message_id, now=arrival_time)
+    shared = store.campaign_metadata(facts['from_domain'], coarse_shape(msg),
+                                     message_id, now=arrival_time)
+    from .decision_explanation import add_raise, risk_snapshot
+    def add_context(sig):
+        sig["trusted_bill"] = any(facts["from_addr"].endswith(s.strip().lower())
+                                  for s in cfg.bills.trusted_senders if s.strip())
+        sig['hits'].extend(anomaly['hits'])
+        if anomaly['floor'] == 'review' and sig['floor'] == 'safe':
+            windows = dict(zip(('hour', 'day', 'week'), ('uur', 'dag', 'week')))
+            reasons = [f'Ongebruikelijk veel berichten van deze afzender in één {label} '
+                       f'({anomaly["counts"][window]})' for window, label in windows.items()
+                       if any(window in hit for hit in anomaly['hits'])]
+            add_raise(sig, 'safe', 'review', reasons or anomaly['hits'], hits=anomaly['hits'])
+            sig['floor'] = 'review'
+        if anomaly.get('unusual_utc_hour'):
+            sig['hits'].append('correspondent time: unusual UTC hour (observation only)')
+        if shared.get('cross_mailbox'):
+            sig['hits'].append('metadata campaign also observed in another mailbox (not a trust verdict)')
+        if int(shared.get('prior') or 0) >= 1:
+            # An observation for the prompt and the reasons; whether it may raise a floor is
+            # decided per mail in escalation.assess_contact, never by this counter alone.
+            sig['campaign_prior'] = int(shared['prior'])
+            sig['campaign_fingerprint'] = escalation.address_class(facts['from_addr'])
+            sig['hits'].append(f"zelfde campagnereferentie al {int(shared['prior'])}x eerder gezien "
+                               f"(zelfde afzenderdomein en vorm)")
+
+    add_context(sig)
+    profile_signals = None
+    if observed is not None:
+        profile_signals = dict(hard=bool(sig.get('hard')), **{
+            k: tuple(sig.get(k, ())) for k in ('hits','covered','hard_hits','raises')})
+    tactic_matches: list[dict] = []
+    if isinstance(store, Store):
+        from . import tactic_memory
+        if tactic_memory.should_lookup(facts=facts, signals=sig, personal_score=personal_score,
+                                       own_domain=own_domain(cfg)):
+            q_text = tactic_memory.build_query_text(
+                facts=facts, subject=str(msg.get("Subject", "")), body=body,
+                signals=sig, personal_score=personal_score)
+            tactic_matches = tactic_memory.lookup_tactics(
+                getattr(store, 'dsn', None), cfg.imap.mailbox, q_text,
+                dedupe_key=f"live:{cfg.imap.mailbox}:{message_id}" if message_id else None)
+    domain_relation = None
+    if (baseline is not None and hasattr(baseline, 'lookup_domain_relation')
+            and auth.get('dmarc') == 'pass' and domain):
+        raw_dom_rel = baseline.lookup_domain_relation(cfg.imap.mailbox, domain)
+        domain_relation = baseline_mod.eligible_domain_relation(raw_dom_rel, auth=auth, from_dom=domain)
+    prompt = classify.build_prompt(facts, sig["auth"], sig, body, links, attachments,
+                                   cfg.llm.max_body_chars, cfg.rspamd.review_score,
+                                   relation=relation, brand_domains=brand_sets,
+                                   tactics=tactic_matches, thread_history=thread_hist,
+                                   domain_peer=domain_peer, mailbox_profile=mb_profile,
+                                   domain_relation=domain_relation)
+    api_key = classify.api_key_from_env(cfg.llm.key_env)
+    verdict = classify.call(cfg.llm, prompt, api_key)
+    if thread_pivot is not None:
+        thread_pivot = conv_mod.apply_ask_escalation(thread_pivot, verdict.asks_for)
+    pg_review = isinstance(store, Store) and not dry_run and cfg.actions.mode != 'dark'
+    profile = learning = match = None
+    indicators = []
+    original_review = None
+    if pg_review:
+        from psycopg2 import Error as PgError
+        from . import review_feedback
+        from .decision_explanation import NEW_SHAPE
+        has_attachment = bool(attachments or any(
+            part.get_content_disposition() == 'attachment' for part in msg.walk()))
+        profile = review_feedback.profile_for(msg, facts, sig, verdict, payment,
+                                               has_attachment, vt, cfg.imap.authserv_id, cfg.limits.max_links)
+        if profile:
+            raises = sig.get('raises', [])
+            if (profile['shape'] and profile['auth'][2] == 'pass' and not profile['veto']
+                    and not profile['payment'] and not profile['attachment'] and not profile['asks']
+                    and not profile['codes'] and not payment.get('attachment_coverage')
+                    and verdict.verdict == 'safe' and len(raises) == 1
+                    and raises[0]['before'] == 'safe' and raises[0]['floor'] == 'review'
+                    and raises[0]['hits'] == [NEW_SHAPE]):
+                other = rule_signals(drop_review_shape=True)
+                add_context(other)
+                profile['isolated'] = other['floor'] == 'safe' and not other['hard']
+            if not pilot:
+                try:
+                    learning = store.review_feedback_get(facts['from_addr'], profile, message_id)
+                except (OSError, PgError) as exc:
+                    log.warning('review feedback unavailable, ordinary decision kept: %s', type(exc).__name__)
+            match, indicators = review_feedback.relation_to(learning, profile)
+    omit_review_shape = bool(match == 'review_valid_learn' and profile and profile['isolated'])
+    if omit_review_shape or match == 'review_spam' or indicators:
+        original_review = dict(floor=sig['floor'], raises=sig.get('raises', []),
+                               hits=sig.get('hits', []), hard_hits=sig.get('hard_hits', []))
+    shape_links = None
+    effective_dev = dev
+    may_relax_shape = ('nieuwe_vorm' in baseline_mod.raising_devs(dev, relation)
+                       and not (od_status and recent) and verdict.verdict == 'safe'
+                       and verdict.shape_requests_complete and not sig['hard'])
+    if may_relax_shape or (vt and verdict.verdict == 'safe' and sig['floor'] == 'safe'):
+        shape_links = sigmod.shape_link_evidence(msg, vt)
+    if omit_review_shape:
+        sig = rule_signals(drop_review_shape=True)
+        add_context(sig)
+        effective_dev = [kind for kind in (dev or ()) if kind != 'nieuwe_vorm']
+    elif may_relax_shape and not indicators:
+        from .public_suffix import registrable_domain
+        own = registrable_domain(facts['from_domain'])
+        history = set()
+        if any(registrable_domain(host) != own for host in shape_links['hosts']):
+            history = {registrable_domain(host) for host in
+                       store.shape_link_history(facts['from_addr'], message_id)}
+        has_attachment = bool(attachments or any(
+            part.get_content_disposition() == 'attachment' for part in msg.walk()))
+        if sigmod.benign_shape_delta(links=shape_links, sender_host=facts['from_domain'],
+                                    history=history, has_attachment=has_attachment,
+                                    asks=verdict.asks_for):
+            # Reapply independent rules instead of subtracting from the maximum floor:
+            # e.g. an IBAN or anomaly raise may have been hidden by an equal shape floor.
+            sig = rule_signals(benign_shape=True)
+            add_context(sig)
+            effective_dev = [kind for kind in dev if kind != 'nieuwe_vorm']
+    from .brand_domains import flatten as _flatten_brands
+    brand_verified = bool(
+        domain and domain in {d.strip().lower() for d in _flatten_brands(brand_sets) if d}
+    )
+    has_any_bill_link = bool(links) or ('http://' in (body or '').lower() or 'https://' in (body or '').lower())
+    bill_link_history = (
+        store.shape_link_history(facts['from_addr'], message_id)
+        if verdict.category == 'bill' and not payment.get('accounts') and has_any_bill_link and message_id
+        else None
+    )
+    contact = escalation.assess_contact(signals=sig, verdict=verdict, body=body, links=links,
+                                        attachments=attachments, personal_score=personal_score,
+                                        facts=facts, payment=payment, relation=relation,
+                                        domain_relation=domain_relation,
+                                        brand_verified=brand_verified,
+                                        link_history=bill_link_history)
+    independent_signals = sig
+    sig, decision = escalation.contact_decision(verdict, sig, contact)
+    if anomaly['hits']:
+        decision.reasons = [*anomaly['hits'], *decision.reasons]
+
+    # --- tier 3 (trigger v2): does this mail deserve an investigation? --------------------
+    # Deliberately after the model and independent of it. The case that started this was a
+    # model `safe 0.74` whose reasons were all factually correct, so the model's verdict is
+    # evidence inside the dossier, never a gate on it.
+    subject = str(msg.get("Subject", ""))
+    campaign = escalation.campaign_key(facts["from_addr"], subject)
+    known_campaign = (store.reputation_get("campaign", campaign)
+                      or store.reputation_get("sender", (facts["from_addr"] or "").lower()))
+    escalate = False
+    esc_reasons: list[str] = []
+    fresh_evidence = bool(anomaly['hits'] or payment['changed'] or sig.get('hard')
+                          or baseline_mod.raising_devs(effective_dev, relation))
+    auto = None
+    if (isinstance(store, Store) and cfg.escalation.enabled and cfg.actions.mode != 'dark'
+            and (not known_campaign or fresh_evidence)):
+        from . import instance as _instance
+        if _instance.has_explicit_instance():
+            inst = _instance.current_instance()
+            try:
+                mb_entry = inst.mailboxes[inst.label_for(cfg.imap.mailbox)]
+                auto_allowed = (mb_entry.alert_recipient in inst.operator_labels
+                                and own_domain(cfg) == mb_entry.own_domain)
+            except KeyError:
+                auto_allowed = False
+        else:
+            auto_allowed = False
+        if auto_allowed:
+            auto = escalation.auto_reason(verdict=verdict, contact=contact, signals=independent_signals,
+                                          known=known, relation=relation, decision=decision)
+    if known_campaign and not fresh_evidence:
+        decision = policy.annotate_known(decision, known_campaign)
+    elif auto:
+        # Ask in the portal even if no flag was warranted. Research is not a
+        # reason to set or upgrade a flag, move mail, or suppress the question.
+        decision.alert = True
+        if decision.kind == 'info':
+            decision.kind = 'review'
+        decision.reasons = [auto, *decision.reasons]
+    else:
+        unrelated = (not (known['heard_from'] or known['sent_to']) if relation is None or relation_pilot
+                     else not (relation.get('in_n') or relation.get('out_n')))
+        # A greeting plus an ordinary question or attachment is not independent proof.
+        # Keep the entire established/dormant relationship path intact.
+        if not unrelated or decision.level:
+            escalate, esc_reasons = escalation.should_escalate(
+                msg=msg, facts=facts, verdict=verdict, auth=sig["auth"],
+                history_hits=known["heard_from"], sent_to=known["sent_to"],
+                cfg=cfg.escalation, body=body, links=links, attachments=attachments,
+                own_domain=own_domain(cfg), trusted=cfg.trusted_senders,
+                personal_score=personal_score, relation=relation, dev=effective_dev, payment=payment)
+        if known_campaign and sig.get('hard') and cfg.escalation.enabled:
+            escalate = True
+            esc_reasons = ['nieuw hard bewijs ondanks oudere conclusie', *sig.get('hard_hits', [])]
+        if anomaly['hits'] and cfg.escalation.enabled:
+            escalate = True
+            esc_reasons = [*anomaly['hits'], *esc_reasons]
+        if escalate and store.escalations_queued_today() >= cfg.escalation.max_per_day:
+            escalate = False
+            esc_reasons = [f"daglimiet {cfg.escalation.max_per_day} bereikt — niet in wachtrij"]
+            decision = policy.annotate_known(decision, {"verdict": "niet onderzocht (daglimiet)"})
+        elif escalate:
+            decision = policy.escalate_decision(decision, esc_reasons)
+        if payment['changed']:
+            # A queued dossier is not delivery: the immediate payment warning stays visible.
+            decision.alert = True
+            decision.reasons = [payment['explanation'], *esc_reasons, *decision.reasons]
+
+    weak_shape = bool(sig.get('shape_mark') and decision.level == 0 and decision.action == 'none'
+                      and not decision.alert and not escalate)
+    if weak_shape and not pilot:
+        decision = replace(decision, action='flag_only', colour='blue', reasons=[
+            'Vormafwijking zonder nieuwe risicosignalen — alleen kleurmarkering', *decision.reasons])
+    before_review = dict(action=decision.action, level=decision.level, alert=decision.alert)
+    learned_spam = match == 'review_spam'
+    if learned_spam or indicators:
+        decision = policy.apply_review_feedback(decision, match=match, indicators=indicators)
+        if indicators:
+            sig['hits'].insert(0, decision.reasons[0])
+    facts = dict(facts, subject=subject)
+    print(f"{uid:>6}  {facts['from_addr'][:40]:<40} {verdict.verdict:<10} "
+          f"{verdict.category:<12} {decision.colour:<7} -> {decision.action}"
+          f"{'/' + decision.route if decision.route else ''}"
+          f"{'  ALERT' if decision.alert else ''}"
+          f"{'  ESCALATE' if escalate else ''}")
+    for reason in decision.reasons[:3]:
+        print(f"        · {reason}")
+
+    if dry_run:
+        return decision.action
+
+    for candidate in candidates:
+        try:
+            brand_candidates.propose(store, candidate)
+        except Exception as exc:
+            # Proposal failure must not suppress the ordinary mismatch or its alert.
+            log.warning('brand candidate unavailable: %s', type(exc).__name__)
+    from . import flag_investigation as investigation
+    report = proof = None
+    pending_result = dict(mode='card_only', flagged=False, copied=False, moved=False, in_place=False, folder='')
+    inv_gate = None
+    inv_uv = 0
+    if isinstance(store, Store) and _investigator_harness_enabled():
+        inv_gate = investigator_mod.evaluate_doubt_gate(
+            verdict=verdict, signals=sig, decision=decision,
+            identity_ctx=identity_ctx, thread_pivot=thread_pivot,
+            style_drift=style_drift, infra_drift=infra_drift, payment=payment,
+        )
+        if inv_gate.get('investigate'):
+            inv_uv = investigator_worker.can_enqueue(store, cfg.imap.mailbox)
+    hold_phase1 = bool(
+        not pilot
+        and investigator_wake is not None
+        and inv_uv > 0
+        and inv_gate
+        and inv_gate.get('investigate')
+        and inv_gate.get('hold_alert')
+        and not payment.get('changed')
+        and not learned_spam
+        and not auto
+    )
+    investigated = (isinstance(store, Store) and cfg.actions.mode != 'dark'
+                    and not hold_phase1
+                    and not (pilot and weak_shape) and investigation.required(decision, sig))
+    validity = store.uidvalidity(cfg.imap.mailbox) if investigated else None
+    if investigated:
+        imap_ctx = None
+        if (_imap_context_enabled() and _second_opinion_ai_enabled()
+                and box is not None and getattr(box, 'conn', None) is not None):
+            from . import imap_context as _imap_ctx
+            try:
+                imap_ctx = _imap_ctx.gather_doubt_context(
+                    box,
+                    msg=msg,
+                    facts=facts,
+                    refs=refs,
+                    subject_key_text=subj_key,
+                    exclude_uid=uid,
+                    exclude_mid=message_id,
+                    claimed_org=verdict.claimed_org,
+                    auth=sig['auth'],
+                    enable_full_body=_imap_full_body_enabled(),
+                )
+            except _imap_ctx.ImapRestoreError:
+                raise
+            except Exception as exc:
+                log.warning('imap doubt context unavailable: %s', type(exc).__name__)
+                imap_ctx = None
+
+        def no_other_floor():
+            other = rule_signals(benign_shape=True)
+            add_context(other)
+            return (not indicators and not learned_spam and other['floor'] == 'safe' and not other['hard']
+                    and not escalate and not auto and not recent)
+
+        def ai_reviewer(cur_report):
+            so_prompt = classify.build_second_opinion_prompt(
+                facts=facts, auth=sig['auth'], sig=sig, verdict=verdict,
+                relation=relation, payment=payment, vt=vt,
+                raises=cur_report.get('raises'), body=body, links=links,
+                attachments=attachments, max_body_chars=min(cfg.llm.max_body_chars, 4000),
+                rspamd_threshold=cfg.rspamd.review_score,
+                domain_relation=domain_relation,
+                thread_history=thread_hist,
+                tactics=tactic_matches,
+                infra_drift=infra_drift,
+                style_drift=style_drift,
+                thread_pivot=thread_pivot,
+                imap_context=imap_ctx,
+            )
+            return classify.second_opinion(cfg.llm, so_prompt, api_key)
+
+        pre_bill_warning = None
+        if decision.bill:
+            norm_b = bills.normalise_bill(decision.bill)
+            if norm_b.get('payee'):
+                if norm_b.get('iban') and store.iban_changed(norm_b['payee'], norm_b['iban'], from_addr=facts['from_addr']):
+                    pre_bill_warning = 'iban_changed'
+                elif norm_b.get('amount_cents') and store.amount_is_outlier(norm_b['payee'], norm_b['amount_cents'], from_addr=facts['from_addr']):
+                    pre_bill_warning = 'amount_outlier'
+        try:
+            report, proof = investigation.investigate(
+                store, uid=uid, validity=validity, msg=msg, facts=facts, sig=sig,
+                decision=decision, verdict=verdict, relation=relation, payment=payment,
+                vt=vt, message_id=message_id,
+                attachments=attachments or any(p.get_content_disposition() == 'attachment' for p in msg.walk()),
+                verify_floor=no_other_floor, authserv=cfg.imap.authserv_id, own_domain=own_domain(cfg),
+                allow_dns=not (learned_spam or indicators),
+                ai_reviewer=(ai_reviewer if _second_opinion_ai_enabled() else None),
+                pub_intel=pub_intel, learned_spam=learned_spam,
+                domain_relation=domain_relation,
+                brand_verified=brand_verified, bill_warning=pre_bill_warning,
+                imap_context=imap_ctx)
+            report['completed'] = True
+        except Exception as exc:
+            log.warning('flag investigation unavailable: %s', type(exc).__name__)
+            report = investigation.dossier(decision, sig)
+            report['summary'] = 'Onderzoek niet voltooid; jij beslist.'
+        if not validity:
+            proof = None
+        # The existing advice publisher is bound to the same open question;
+        # do not enqueue a second standalone escalation card for this mail.
+        escalate = False
+        keep_quarantine = bool(
+            learned_spam
+            or decision.action == 'flag_and_move'
+            or decision.level >= 3
+            or policy.is_high_confidence_hard(sig)
+        )
+        if decision.action != 'none' and not keep_quarantine:
+            decision = replace(decision, action='flag_only', route='')
+        if report.get('rdap_young'):
+            rdap_hit = f"domein pas geregistreerd (<90 dagen: {report.get('rdap_domain', '?')}, {report.get('rdap_age_days', '?')}d)"
+            if rdap_hit not in decision.reasons:
+                decision = replace(decision, reasons=[*decision.reasons, rdap_hit])
+            if decision.level < 2:
+                decision = replace(decision, level=2, kind='high', colour='red')
+        if report.get('ai_escalated') and decision.level < 2:
+            esc_hit = f"AI second-opinion verhoogde risico: {report.get('summary') or 'verdacht'}"
+            reasons = [*decision.reasons, esc_hit] if esc_hit not in decision.reasons else list(decision.reasons)
+            decision = replace(decision, level=2, kind='high', colour='orange', reasons=reasons)
+        if report['outcome'] == 'mens':
+            decision = replace(decision, alert=True,
+                               kind='high' if decision.level >= 2 or report['verdict'] == 'schadelijk' else 'review')
+        if pilot:
+            done = pending_result
+        elif keep_quarantine:
+            # Execute the unified ActionPlan immediately for level-3 phishing,
+            # provable high-confidence hard signals, or learned repeat spam.
+            done = actions.apply_decision(
+                cfg=cfg, uid=uid, message_id=message_id, decision=decision, box=box, signals=sig,
+            )
+        else:
+            done = dict(mode=cfg.actions.mode, flagged=False, copied=False,
+                        moved=False, in_place=decision.action == 'flag_only', folder='')
+    elif pilot:
+        done = pending_result
+    elif hold_phase1:
+        done = dict(mode=cfg.actions.mode, flagged=False, copied=False,
+                    moved=False, in_place=False, folder='')
+    else:
+        done = actions.apply_decision(
+            cfg=cfg, uid=uid, message_id=message_id, decision=decision, box=box, signals=sig,
+        )
+    if observed is not None and profile_signals is not None and observer is not None:
+        def observe_assessment(cur, mailbox):
+            profile_learning.record_assessment(
+                cur, mailbox, observed, msg=msg, facts=facts, signals=profile_signals,
+                verdict=verdict, payment=payment, vt=vt, authserv=cfg.imap.authserv_id,
+                attachments=bool(attachments or any(p.get_content_disposition() == 'attachment' for p in msg.walk())),
+                max_links=cfg.limits.max_links, ordinary_action=decision.action,
+                isolated=bool(profile and profile['isolated']),
+                protected=bool((relation or {}).get('kind_source') == 'human'
+                               or facts.get('from_addr') in cfg.trusted_senders))
+        observer.run(observe_assessment)
+    delta = pilot and profile_actions.shadow_delta(observer, observed)
+    sig['display_risk'] = risk_snapshot(sig, verdict.asks_for, has_attachments=bool(attachments))
+    ev_codes = set(sig.get('signal_codes') or ())
+    if (verdict.asks_for or {}).get('off_channel'):
+        ev_codes.add('off_channel')
+    if report and report.get('rdap_young'):
+        ev_codes.add('rdap_young')
+    for m in (tactic_matches or ()):
+        if isinstance(m, dict):
+            ev_codes.add('public_tactic_memory' if m.get('public') else 'tactic_memory')
+    evidence = dict(version=1, raises=sig.get('raises', []), display_risk=sig['display_risk'],
+                    floor=sig['floor'], effective_level=decision.level,
+                    hard=sig.get('hard', False), hard_hits=sig.get('hard_hits', []),
+                    hits=sig.get('hits', []), covered=sig.get('covered', []),
+                    signal_codes=sorted(ev_codes),
+                    action=decision.action, route=decision.route, result=done,
+                    payment=attachment_text.durable_payment(payment), virustotal=vt)
+    if relation_pilot:
+        evidence['profile_relation'] = relation['counts']
+    if delivery_digest:
+        evidence['delivery_sha256'] = delivery_digest
+    if profile:
+        evidence['review_profile'] = profile
+    if original_review and learning:
+        evidence['review_feedback'] = dict(decision_id=learning['decision_id'],
+            effect='learned_spam' if learned_spam else 'omit_nieuwe_vorm' if omit_review_shape else 'new_indicators',
+            indicators=indicators, original=original_review, before=before_review,
+            after=dict(action=decision.action, level=decision.level, alert=decision.alert))
+    if shape_links and not shape_links['incomplete']:
+        evidence['shape_link_hosts'] = sorted(set(shape_links['checked']) - set(shape_links['redirects']))
+    if sig.get('shape_mark'):
+        evidence['shape_mark'] = True
+    if sig.get('vt_context'):
+        evidence['vt_context'] = sig['vt_context']
+    if pub_intel.get('disposable_sender') or pub_intel.get('openphish_hosts'):
+        evidence['public_intel'] = pub_intel
+    if infra_drift.get('drifted'):
+        evidence['infra_drift'] = {
+            'reasons': infra_drift.get('reasons') or [],
+            'summary': infra_drift.get('summary') or '',
+            'lang': infra_drift.get('lang'),
+        }
+    if style_drift and style_drift.get('drifted'):
+        evidence['style_drift'] = {
+            'reasons': style_drift.get('reasons') or [],
+            'summary': style_drift.get('summary') or '',
+        }
+    if thread_pivot and (thread_pivot.get('cc_drop') or thread_pivot.get('participant_shift')
+                         or thread_pivot.get('ask_escalation')):
+        evidence['thread_pivot'] = {
+            'cc_drop': bool(thread_pivot.get('cc_drop')),
+            'participant_shift': bool(thread_pivot.get('participant_shift')),
+            'ask_escalation': bool(thread_pivot.get('ask_escalation')),
+            'reasons': list(thread_pivot.get('reasons') or ()),
+        }
+    if hidden_content and (hidden_content.get('prompt_injection')
+                           or hidden_content.get('hidden_text')
+                           or hidden_content.get('zero_width')):
+        evidence['hidden_content'] = {
+            'prompt_injection': bool(hidden_content.get('prompt_injection')),
+            'hidden_text': bool(hidden_content.get('hidden_text')),
+            'zero_width': bool(hidden_content.get('zero_width')),
+            'reasons': list(hidden_content.get('reasons') or ()),
+        }
+    if sig.get('abused_saas_hosts'):
+        evidence['abused_saas_hosts'] = list(sig['abused_saas_hosts'])
+    if sig.get('maturity_tier'):
+        evidence['maturity_tier'] = sig['maturity_tier']
+    if sig.get('qr_hosts_external'):
+        evidence['qr_hosts'] = list(sig['qr_hosts_external'])
+    if sig.get('qr_hosts_first_party'):
+        evidence['qr_hosts_first_party'] = list(sig['qr_hosts_first_party'])
+    if sig.get('attachment_link_hosts_external'):
+        evidence['attachment_link_hosts'] = list(sig['attachment_link_hosts_external'])
+    if sig.get('attachment_active_content'):
+        evidence['attachment_active_content'] = [
+            {'kind': str(a.get('kind') or ''), 'reasons': list(a.get('reasons') or ())}
+            for a in sig['attachment_active_content'][:5]
+        ]
+    if sig.get('community_tactic_hits'):
+        evidence['community_tactic_hits'] = [
+            {'id': str(m.get('id') or ''), 'category': str(m.get('category') or '')}
+            for m in sig['community_tactic_hits'][:5]
+        ]
+    if report and report.get('rdap_age_days') is not None:
+        evidence['rdap'] = {'domain': report.get('rdap_domain'), 'age_days': report.get('rdap_age_days')}
+    if tactic_matches:
+        evidence['tactic_matches'] = [
+            {
+                'id': m['id'],
+                'label': m['label'],
+                'similarity': m['similarity'],
+                'public': bool(m.get('public')),
+                'tactic_key': m.get('tactic_key') or '',
+                'summary': str(m.get('tactic_summary') or '')[:160],
+            }
+            for m in tactic_matches[:5]
+        ]
+    evidence['contact_assessment'] = contact
+    if contact['first_contact'] and contact['kind'] == 'A' and decision.action == 'none':
+        evidence['contact_assessment']['note'] = 'eerste contact, geen verder signaal'
+    evidence['model_contact'] = dict(asks_for=verdict.asks_for, novelty_only=verdict.novelty_only)
+    if verdict.claimed_org:
+        evidence['model_contact']['claimed_org'] = verdict.claimed_org
+    if getattr(verdict, 'payment_kind', 'none') != 'none':
+        evidence['model_contact']['payment_kind'] = verdict.payment_kind
+        if verdict.payment_kind == 'autopay_or_prepaid' and (verdict.asks_for or {}).get('payment'):
+            evidence['model_contact']['payment_kind_mismatch'] = True
+    blocked_alert = any("geblokkeerd (kaart)" in h for h in (sig.get("hits") or []))
+
+    def emit_alert(*, bill_warning=None):
+        from .cards import notice_context
+        text = actions.alert_text(decision=decision, facts=facts, verdict=verdict, done=done,
+                                  folder=done.get("folder") or cfg.folders.review,
+                                  signals=dict(sig, profile_relation=evidence['profile_relation'])
+                                  if relation_pilot else sig)
+        from . import i18n as _i18n
+        from .i18n.localize import localize_research_text, localize_signal_text
+        if report:
+            text += '\n' + _i18n.t('alert.ai_research_prefix') + localize_research_text(report['summary'])
+        if sig.get('vt_context'):
+            text += '\n🦠 ' + ' · '.join(localize_signal_text(item) for item in sig['vt_context'])
+        # Retain financial details for the authenticated dossier, never the DM.
+        if bill_warning:
+            text += '\n' + localize_signal_text(bill_warning[1])
+        kind = decision.kind
+        if bill_warning and (kind not in {'review', 'high'} or bill_warning[0] == 'high'):
+            kind = bill_warning[0]
+        text = notice_context(text)
+        if pilot:
+            from psycopg2.extras import RealDictCursor
+            from .decisions import try_auto_research
+            with store.db.cursor(cursor_factory=RealDictCursor) as cur:
+                profile_actions.notice(cur, mailbox=cfg.imap.mailbox, ident=profile_decision,
+                                       kind=kind, text=text, sender_name=facts.get('display_name', ''))
+                if auto and profile_decision and message_id:
+                    try_auto_research(cur, mailbox=cfg.imap.mailbox, validity=validity, uid=uid,
+                                      addr=facts['from_addr'], mid=message_id, decision=profile_decision,
+                                      reason=auto, evidence=evidence, campaign=campaign,
+                                      label=escalation.campaign_label(facts['from_addr'], subject))
+        elif isinstance(store, Store):
+            research = dict(reason=auto, evidence=evidence, campaign=campaign,
+                            label=escalation.campaign_label(facts['from_addr'], subject)) if auto else None
+            store.add_decision_alert(kind, text, uid=uid, addr=facts['from_addr'], mid=message_id,
+                                     source_folder=done['folder'] if done.get('moved') else 'INBOX',
+                                     sender_name=facts.get('display_name', ''), research=research,
+                                     in_transaction=True)
+        else:
+            store.add_alert(kind, text)
+
+    store.observe_payment(payment, body)
+    store._write('BEGIN' if hasattr(store, 'dsn') else 'BEGIN IMMEDIATE')
+    try:
+        if isinstance(store, Store) and (pilot or auto or decision.bill or decision.alert):
+            # The portal takes the sender lock before the source row lock.
+            with store.db.cursor() as cur:
+                from .decisions import _same_sender_lock
+                _same_sender_lock(cur, cfg.imap.mailbox, facts['from_addr'])
+        store.mark_seen(cfg.imap.mailbox, uid, (message_id or None) if pilot else message_id, status="classified",
+                        from_addr=facts["from_addr"], from_domain=facts["registrable_domain"],
+                        subject=facts["subject"][:200], verdict=verdict.verdict,
+                        confidence=verdict.confidence, category=verdict.category,
+                        reasons="\n".join(verdict.reasons), model=verdict.raw_model,
+                        tokens_in=verdict.tokens_in, tokens_out=verdict.tokens_out,
+                        latency_ms=verdict.latency_ms)
+        shared = store.campaign_metadata(facts['from_domain'], coarse_shape(msg),
+                                         message_id, now=arrival_time, write=True,
+                                         in_transaction=True)
+        evidence['campaign_metadata'] = shared
+        evidence['correspondent_anomaly'] = anomaly
+        if report:
+            if proof:
+                try:
+                    # Nested savepoint keeps the original card possible if the
+                    # audit INSERT is denied. A later failure rolls back both.
+                    store._write('SAVEPOINT flag_audit')
+                    investigation.audit(store, validity=validity, uid=uid, report=report, proof=proof)
+                except Exception:
+                    store._write('ROLLBACK TO SAVEPOINT flag_audit')
+                    report['summary'] = 'Bewijs gevonden, maar audit niet opgeslagen; jij beslist.'
+                else:
+                    method = proof.get('method')
+                    if method == 'ai_second_opinion':
+                        pct = int(round(float(proof.get('confidence') or 0.0) * 100))
+                        low_summary = f"AI second-opinion ({pct}% legitiem): {proof.get('summary') or 'geen concreet risico gevonden.'}"
+                    elif proof.get('form') == 'tweerichtings-correspondentie':
+                        low_summary = ('Actieve tweerichtingsrelatie met geldige authenticatie en negatieve spamscore; '
+                                       'geen verzoeken of risicosignalen.')
+                    else:
+                        low_summary = ('De afzender gebruikt een mailinglijstkenmerk en links van het eigen domein. '
+                                       'Dat verklaart de gewijzigde vorm.')
+                    decision = replace(decision, action='flag_only', level=0, alert=False, route='', colour='blue')
+                    report.update(verdict='legitiem', outcome='verlaagd', summary=low_summary, evidence=proof)
+                    evidence.update(first_floor=evidence['floor'], floor='safe', effective_level=0,
+                                    action='flag_only', route='')
+                    auto = None
+                store._write('RELEASE SAVEPOINT flag_audit')
+            evidence['investigation'] = report
+        bill_warning = None
+        if decision.bill:
+            bill = actions.record_bill(store, decision.bill, message_id, from_addr=facts['from_addr'])
+            if bill and not payment['changed']:
+                if bill['iban_changed']:
+                    bill_warning = ('high', f"IBAN gewijzigd — {bill['payee']} nu {bill['iban']}.")
+                elif bill['amount_outlier']:
+                    bill_warning = ('review', f"Afwijkend bedrag — {bill['payee']} "
+                                    f"€ {bill['amount_cents'] / 100:.2f}, eerder veel anders.")
+        if bill_warning:
+            evidence['bill_warning'] = bill_warning[1]
+            evidence['bill_warning_code'] = 'iban_changed' if bill_warning[0] == 'high' else 'amount_outlier'
+        inv_job_id = None
+        if inv_gate and inv_gate.get('investigate'):
+            evidence['investigator_gate'] = dict(inv_gate, hold_active=hold_phase1)
+            if inv_uv > 0:
+                inv_payload = investigator_worker.build_job_payload(
+                    facts=facts, auth=sig['auth'], signals=sig, verdict=verdict,
+                    decision=decision, links=links, attachments=attachments,
+                    payment=payment, relation=relation, domain_relation=domain_relation,
+                    identity_ctx=identity_ctx, thread_pivot=thread_pivot,
+                    style_drift=style_drift, infra_drift=infra_drift,
+                    pub_intel=pub_intel, rdap_young=bool(report and report.get('rdap_young')),
+                    brand_verified=brand_verified,
+                    bill_warning=(bill_warning[1] if bill_warning else None),
+                    refs=refs, subject_key_text=subj_key,
+                )
+                inv_job_id = investigator_worker.enqueue_job(
+                    store,
+                    mailbox=cfg.imap.mailbox,
+                    uidvalidity=inv_uv,
+                    uid=uid,
+                    message_id=message_id,
+                    gate_reasons=list(inv_gate.get('reasons') or ()),
+                    phase1_level=decision.level,
+                    phase1_verdict=verdict.verdict,
+                    phase1_confidence=verdict.confidence,
+                    hold_alert=bool(hold_phase1 and not bill_warning),
+                    payload=inv_payload,
+                    in_transaction=True,
+                )
+        store.record_decision_evidence(uid, evidence)
+        lowered = bool(report and report.get('outcome') == 'verlaagd')
+        held_ok = bool(hold_phase1 and inv_job_id is not None and not bill_warning)
+        send_notice = False if held_ok else bool(auto or bill_warning or (decision.alert and (report or cfg.actions.mode != 'dark' or blocked_alert)))
+        profile_decision = None
+        if pilot:
+            from psycopg2.extras import RealDictCursor
+            validity = store.uidvalidity(cfg.imap.mailbox)
+            # A shape-only floor is also a card, not an automatic colour change.
+            weak = weak_shape or bool(profile and profile['isolated'] and not sig.get('hard')
+                                      and not payment['changed'] and not anomaly['hits'] and not lowered)
+            with store.db.cursor(cursor_factory=RealDictCursor) as cur:
+                profile_decision = profile_actions.intake(
+                    cur, mailbox=cfg.imap.mailbox, uv=validity, uid=uid, ident=observed,
+                    snapshot=sha256(raw).hexdigest(),
+                    dossier={'version': 1, 'level': decision.level, 'hard': bool(sig.get('hard')),
+                             'high_confidence_hard': policy.is_high_confidence_hard(sig),
+                             'payment_change': bool(payment['changed']), 'shape': weak, 'delta': bool(delta),
+                             'profile_relation': evidence.get('profile_relation') or baseline_mod.counting_context(),
+                             'covered_hard': bool(sig.get('covered')),
+                             'protected': bool((relation or {}).get('kind_source') == 'human'
+                                               or facts['from_addr'] in cfg.trusted_senders),
+                             'sender_unique': len(msg.get_all('From', [])) == 1 and
+                                              len(features._addr_list(msg.get('From', ''))) == 1},
+                    action=decision.action, colour=decision.colour, weak=weak, delta=delta,
+                    want_card=bool((decision.action != 'none' and not lowered) or send_notice),
+                    may_flag=bool(cfg.actions.flag_review and cfg.actions.mode != 'dark'),
+                    may_move=bool(cfg.actions.mode == 'move' and cfg.folders.review in KNOWN_QUARANTINE_FOLDERS))
+        if send_notice:
+            emit_alert(bill_warning=bill_warning)
+        store._write('COMMIT')
+    except BaseException:
+        store._write('ROLLBACK')
+        raise
+    if inv_job_id is not None and investigator_wake is not None:
+        investigator_wake.set()
+    if not pilot and report and decision.action == 'flag_only':
+        # Ordinary second-pass colouring follows the durable ledger write.
+        done = actions.apply_decision(
+            cfg=cfg, uid=uid, message_id=message_id, decision=decision, box=box, signals=sig,
+        )
+        evidence['result'] = done
+        store.record_decision_evidence(uid, evidence)
+    elif not pilot and hold_phase1 and not held_ok and decision.action != 'none':
+        # Fail-closed: bill_warning or failed enqueue released the hold; apply Phase-1 IMAP action now.
+        done = actions.apply_decision(
+            cfg=cfg, uid=uid, message_id=message_id, decision=decision, box=box, signals=sig,
+        )
+        evidence['result'] = done
+        store.record_decision_evidence(uid, evidence)
+    if thread_keys:
+        applied = any(h.startswith("eigen domein, wijkt af:") for h in sig["hits"])
+        if applied or recent:
+            # A fresh floor stamps now. A suppressed reply inherits the earlier
+            # stamp, so the window does not slide forward for the rest of the thread.
+            stamp = None if applied else store.own_domain_floor_stamp(thread_keys)
+            if applied or stamp is not None:
+                store.note_own_domain_floor(thread_keys, raised_at=stamp)
+    if escalate and _tier3_external_hook_enabled(cfg) and not (pilot and profile_decision is not None):
+        esc_id = store.add_escalation(
+            mailbox=cfg.imap.mailbox, uidvalidity=store.uidvalidity(cfg.imap.mailbox), uid=uid,
+            message_id=message_id, from_addr=facts["from_addr"],
+            from_domain=facts["registrable_domain"], subject=facts["subject"],
+            category=verdict.category, model_verdict=verdict.verdict,
+            confidence=verdict.confidence, model_reasons="\n".join(verdict.reasons),
+            campaign=campaign,
+            campaign_label=escalation.campaign_label(facts["from_addr"], subject),
+            trigger_reasons="\n".join(esc_reasons))
+        log.info("uid=%s escalation #%s queued campaign=%s", uid, esc_id, campaign)
+        store.record_decision_evidence(uid, evidence, escalation_id=esc_id)
+
+    if not dry_run and _conversation_profiles_enabled():
+        _auth_dict = sig.get("auth") or {}
+        _auth_ok = bool(
+            _auth_dict.get("dmarc") == "pass"
+            or _auth_dict.get("dkim") == "pass"
+            or _auth_dict.get("local_submission")
+            or _auth_dict.get("local_mta_injected")
+        )
+        if decision.level == 0 and not sig.get("hard") and verdict.verdict == "safe" and _auth_ok:
+            try:
+                conv_mod.check_and_update_sender_style(
+                    store, cfg.imap.mailbox, facts["from_addr"], msg, body,
+                    facts=facts, links=links, attachments=attachments,
+                    established=established_contact, dry_run=False,
+                )
+            except Exception as exc:
+                log.warning('sender_style_profile update unavailable: %s', type(exc).__name__)
+            try:
+                conv_mod.record_contact_display_name(
+                    store, cfg.imap.mailbox, facts["from_addr"],
+                    facts["display_name"], domain,
+                )
+            except Exception as exc:
+                log.warning('contact_identity_graph display_name update unavailable: %s', type(exc).__name__)
+        if decision.level < 2 and not sig.get("hard") and _auth_dict.get("dmarc") != "fail":
+            try:
+                _init_by = (
+                    "user_sent"
+                    if (thread_pivot or {}).get("initiated_by") == "user_sent"
+                    else "external"
+                )
+                conv_mod.record_thread_turn(
+                    store, cfg.imap.mailbox,
+                    message_id=message_id,
+                    refs=refs,
+                    subject_key_text=subj_key,
+                    from_addr=facts["from_addr"],
+                    reply_to_domain=facts["reply_domain"],
+                    cc_addrs=cc_list,
+                    asks_for=verdict.asks_for,
+                    initiated_by=_init_by,
+                )
+            except Exception as exc:
+                log.warning('thread_state update unavailable: %s', type(exc).__name__)
+
+    if (not dry_run and isinstance(store, Store) and relation_pilot and
+            os.environ.get('DOKIMASIA_RELATION_LIVE_ENABLED') == '1' and
+            (decision.level >= 1 or not (known['heard_from'] or known['sent_to']))):
+        # Separate connection; no safety/effect/dossier transaction is open here.
+        try:
+            relation_live.capture(store.dsn,cfg.imap.mailbox,validity,uid,message_id,relation_first_seen,msg,facts)
+        except Exception as exc:
+            log.warning('relation context preparation unavailable: %s', type(exc).__name__)
+    log.info("uid=%s %s -> %s %s", uid, verdict.verdict, decision.action, done)
+    return decision.action
+
+
+def build_store(cfg: Config) -> Store:
+    """Open the PostgreSQL ledger store (the sole supported production backend).
+
+    When `[db].dsn_env` is configured, that exact environment variable MUST be set
+    and non-empty (fail-closed; never fall back to another DSN or SQLite). When
+    `[db].dsn_env` is omitted, falls back to `baseline.resolve_dsn()` (`DOKIMASIA_DSN`
+    or `PG*` env/dotenv settings) and raises `RuntimeError` if no PostgreSQL DSN is
+    configured.
+    """
+    env = (cfg.db.dsn_env or "").strip()
+    if env:
+        dsn = os.environ.get(env, "").strip()
+        if not dsn:
+            raise RuntimeError(
+                f"PostgreSQL DSN environment variable {env!r} is not set "
+                "(SQLite runtime support has been removed)"
+            )
+    else:
+        dsn = (baseline_mod.resolve_dsn() or "").strip()
+        if not dsn:
+            raise RuntimeError(
+                "PostgreSQL DSN is required (set [db].dsn_env or DOKIMASIA_DSN; "
+                "SQLite runtime support has been removed)"
+            )
+    result = Store(dsn)
+    result.mailbox = cfg.imap.mailbox
+    return result
+
+
+def _judge_backlog(cfg: Config, store, box, uids, baseline, *, dry_run: bool, card_guard=False,
+                   investigator_wake=None) -> None:
+    r"""The per-uid skip/judge loop, shared by `run_once` and `run_forever`.
+
+    Two uids are deliberately never judged: `\Deleted` mail (a delete the client has not
+    expunged yet) and mail the ledger already knows (re-import under the same uid). Both
+    must still ADVANCE the cursor: `uids_since(last)[:max_mails_per_cycle]` takes the
+    lowest uids first, so a block of dead uids at the bottom of the INBOX would otherwise
+    fill the whole window every cycle and the mailbox stalls forever — a mailbox's first
+    ten INBOX uids are exactly such a `\Deleted` block (found in Fase F5). The cursor means
+    "highest uid considered", not "highest uid judged": a skipped uid is a decision, and
+    decisions move the cursor.
+    """
+    for uid in uids:
+        if "\\Deleted" in box.current_flags(uid):
+            if not dry_run:
+                _profile_alias(store, _profile_collector(cfg, store, dry_run), uid, reason='prejudgment_deleted')
+                store.set_last_uid(cfg.imap.mailbox, uid)
+            continue
+        if not store.is_new(cfg.imap.mailbox, uid, None):
+            if not dry_run:
+                store.set_last_uid(cfg.imap.mailbox, uid)
+            continue
+        kw = {}
+        if card_guard:
+            kw['card_guard'] = True
+        if investigator_wake is not None:
+            kw['investigator_wake'] = investigator_wake
+        process_uid(cfg, store, box, uid, dry_run=dry_run, baseline=baseline, **kw)
+        if not dry_run:
+            store.set_last_uid(cfg.imap.mailbox, uid)
+
+
+def _enqueue_human_investigation(
+    store,
+    *,
+    mailbox: str,
+    uidvalidity: int,
+    uid: int,
+    message_id: str,
+    gate_reasons: list[str],
+    phase1_level: int,
+    phase1_verdict: str,
+    phase1_confidence: float,
+    hold_alert: bool,
+    facts: dict,
+    auth: dict,
+    signals_dict: dict,
+    verdict,
+    decision,
+    links: list,
+    attachments: list,
+    payment: dict,
+    refs: tuple,
+    subject_key_text: str,
+    in_transaction: bool = True,
+):
+    payload = investigator_worker.build_job_payload(
+        facts=facts, auth=auth, signals=signals_dict, verdict=verdict,
+        decision=decision, links=links, attachments=attachments,
+        payment=payment, refs=refs, subject_key_text=subject_key_text,
+    )
+    return investigator_worker.enqueue_job(
+        store,
+        mailbox=mailbox,
+        uidvalidity=uidvalidity,
+        uid=uid,
+        message_id=message_id,
+        gate_reasons=gate_reasons,
+        phase1_level=phase1_level,
+        phase1_verdict=phase1_verdict,
+        phase1_confidence=phase1_confidence,
+        hold_alert=hold_alert,
+        payload=payload,
+        in_transaction=in_transaction,
+    )
+
+
+def _apply_human_intents(cfg: Config, store, box, *, investigator_wake=None) -> None:
+    """Pending junk/hold/unflag_restore/deep_investigate clicks, before new mail. Never raises.
+
+    ``cfg.actions.mode == 'dark'`` is intentionally ignored. dark governs this
+    daemon's own automatic decisions, not a human click. A dead mailbox is
+    logged inside ``apply_pending``; the next cycle retries.
+    """
+    try:
+        card_intents.apply_pending(
+            store, box, mailbox=cfg.imap.mailbox,
+            junk_folder=cfg.folders.spam or "Junk",
+            review_folder=cfg.folders.review,
+            thunderbird_labels=bool(getattr(cfg.actions, "thunderbird_labels", False) is True),
+            cfg=cfg,
+            investigator_wake=investigator_wake,
+            enqueue_investigator=_enqueue_human_investigation,
+        )
+    except Exception as exc:
+        log.warning("card intents not applied (%s); retry next cycle", type(exc).__name__)
+
+
+def _set_inbox_generation(cfg, store, uv):
+    if (_profile_guard_live(cfg, store) and store.uidvalidity(cfg.imap.mailbox) not in (None, uv)):
+        # The legacy setter erases earlier ledger rows and the cursor. An
+        # unexpected generation must hold this pilot rather than lose history.
+        raise RuntimeError('pilot INBOX generation changed; reconcile before intake')
+    store.set_uidvalidity(cfg.imap.mailbox, uv)
+
+
+def _profile_guard_live(cfg, store=None):
+    """Runtime circuit: enrolled profile_scope mailboxes never take the legacy automatic path."""
+    box = cfg.imap.mailbox
+    if bool(PROFILE_PILOT) and box == PROFILE_PILOT:
+        return True
+    if not isinstance(store, Store):
+        return False
+    try:
+        row = store._one(
+            """SELECT CASE WHEN to_regclass('profile_scope') IS NULL THEN false
+               ELSE EXISTS (SELECT 1 FROM profile_scope
+                            WHERE mailbox=%s AND active AND cutoff<=clock_timestamp())
+               END AS enrolled""",
+            (box,),
+        )
+        return bool(row and row['enrolled'])
+    except Exception:
+        return False
+
+
+def run_once(cfg: Config, *, dry_run: bool = False) -> int:
+    store = build_store(cfg)
+    # De pg-ledger is gedeeld door alle mailboxen: zonder dit label is een
+    # alert niet te adresseren en zou elke flush hem kunnen afleveren.
+    store.mailbox = cfg.imap.mailbox
+    baseline = build_baseline(cfg)
+    # What the tier-3 worker concluded since the last cycle: reputation upserts plus marking
+    # its escalations investigated. Read-only for the worker — this database has one writer.
+    if not dry_run:
+        applied = store.ingest_reputation(cfg.escalation.reputation_path)
+        if applied:
+            log.info("reputation: %s regel(s) toegepast", applied)
+    box = Mailbox(cfg.imap.host, cfg.imap.port, cfg.imap.mailbox, cfg.imap.password)
+    box.connect()
+    try:
+        # Human junk/hold clicks, before new mail. dark does not apply here:
+        # dark governs this daemon's own automatic decisions, not a human click.
+        # A dry run still changes nothing. A dead mailbox is logged, not fatal.
+        if not dry_run:
+            _apply_human_intents(cfg, store, box)
+            if isinstance(store, Store):
+                clawback.enqueue_from_investigated_escalations(store)
+                clawback.drain(store, cfg, box)
+                if _investigator_harness_enabled():
+                    investigator_worker.drain_outbox(store, cfg, box)
+        uv = box.select("INBOX", readonly=dry_run)
+        _set_inbox_generation(cfg, store, uv)
+        pilot = _profile_guard_live(cfg, store)
+        if not dry_run and not pilot:
+            box.ensure_folder(cfg.folders.review)
+        last = store.last_uid(cfg.imap.mailbox)
+        uids = box.uids_since(last)[: cfg.limits.max_mails_per_cycle]
+        if not uids:
+            print(f"niets nieuws (last_uid={last})")
+        _judge_backlog(cfg, store, box, uids, baseline, dry_run=dry_run, card_guard=pilot)
+        if not dry_run and pilot:
+            profile_actions.drain(getattr(store, 'dsn', None), cfg, box)
+        return 0
+    finally:
+        box.close()
+        store.close()
+        if baseline is not None:
+            baseline.close()
+
+
+def run_forever(cfg: Config) -> int:
+    store = build_store(cfg)
+    baseline = build_baseline(cfg)
+    box = Mailbox(cfg.imap.host, cfg.imap.port, cfg.imap.mailbox, cfg.imap.password)
+    stop = {"flag": False}
+
+    def _stop(*_):
+        stop["flag"] = True
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+
+    log.info("dokimasia starting: mailbox=%s mode=%s idle=%s",
+             cfg.imap.mailbox, cfg.actions.mode, cfg.imap.idle)
+    pilot = _profile_guard_live(cfg, store)
+    backoff = 5
+    behavior_stop = profile_behavior.start(getattr(store, 'dsn', None), cfg.imap, cfg.folders.review)
+    inv_stop = inv_wake = None
+    if _investigator_harness_enabled() and isinstance(store, Store):
+        started = investigator_worker.start_worker(
+            cfg, getattr(store, 'dsn', None), full_body_search=_imap_full_body_enabled(),
+        )
+        if started is not None:
+            inv_stop, inv_wake, _inv_thread = started
+    last_ok_log = (0.0, None, None)
+    had_cycle_error = False
+    while not stop["flag"]:
+        try:
+            pilot = _profile_guard_live(cfg, store)
+            if behavior_stop is None and pilot:
+                behavior_stop = profile_behavior.start(getattr(store, 'dsn', None), cfg.imap, cfg.folders.review)
+            # The tier-3 worker answers through reputation.jsonl, so apply it on every wake —
+            # not only when new mail arrives. Ingesting at cycle start alone leaves a finished
+            # dossier in `queued`, and the worker then re-investigates the same mail every tick.
+            try:
+                if store.ingest_reputation(cfg.escalation.reputation_path):
+                    log.info("reputation bijgewerkt")
+            except Exception as exc:            # never let a bookkeeping read kill the loop
+                log.warning("reputation inlezen mislukt: %s", exc)
+            if not box.alive():
+                box.connect()
+                if cfg.actions.mode != "dark" and not pilot:
+                    box.ensure_folder(cfg.folders.review)
+                backoff = 5
+            # Human junk/hold clicks, before new mail. dark governs this daemon's
+            # OWN automatic decisions, not a human click — the intent is applied
+            # even when mode is dark. A dead mailbox is logged; the cycle retries.
+            _apply_human_intents(cfg, store, box, investigator_wake=inv_wake)
+            if isinstance(store, Store):
+                clawback.enqueue_from_investigated_escalations(store)
+                clawback.drain(store, cfg, box)
+                if _investigator_harness_enabled():
+                    investigator_worker.drain_outbox(store, cfg, box)
+            uv = box.select("INBOX", readonly=False)
+            _set_inbox_generation(cfg, store, uv)
+            last = store.last_uid(cfg.imap.mailbox)
+            uids = box.uids_since(last)[: cfg.limits.max_mails_per_cycle]
+            observer = _profile_collector(cfg, store, False)
+            if observer is not None:
+                observer.run(profile_learning.project_portal)
+            _judge_backlog(cfg, store, box, uids, baseline, dry_run=False, card_guard=pilot,
+                           investigator_wake=inv_wake)
+            if isinstance(store, Store) and _investigator_harness_enabled():
+                investigator_worker.drain_outbox(store, cfg, box)
+            if pilot:
+                profile_actions.drain(getattr(store, 'dsn', None), cfg, box)
+            if isinstance(store, Store) and _sent_watch_enabled():
+                try:
+                    from . import sent_watch
+                    sent_watch.poll_sent(store, cfg, box)
+                except Exception as exc:
+                    log.warning("sent_watch tick skipped (%s)", type(exc).__name__)
+            # Bookkeeping only: a health file that cannot be written must never fail the cycle that
+            # already classified and recorded the mail (dry-night container, 2026-11-15).
+            health = pathlib.Path(cfg.db.health_path or (cfg.imap.db_path + ".health"))
+            now_poll = time.time()
+            cur_last_uid = store.last_uid(cfg.imap.mailbox)
+            try:
+                health.write_text(
+                    '{"last_poll": %.0f, "new": %d, "mode": "%s"}'
+                    % (now_poll, len(uids), cfg.actions.mode), encoding="utf-8")
+            except OSError as exc:
+                log.warning("health-bestand niet geschreven (%s): %s", health, exc)
+            if (uids or had_cycle_error or cur_last_uid != last_ok_log[1]
+                    or cfg.actions.mode != last_ok_log[2] or now_poll - last_ok_log[0] >= 60.0):
+                log.info("ok new=%d last_uid=%d mode=%s", len(uids), cur_last_uid, cfg.actions.mode)
+                last_ok_log = (now_poll, cur_last_uid, cfg.actions.mode)
+                had_cycle_error = False
+            if stop["flag"]:
+                break
+            if cfg.imap.idle:
+                idle_s = (
+                    min(cfg.imap.idle_seconds, 15)
+                    if inv_wake is not None and investigator_worker.has_pending_work(store, cfg.imap.mailbox)
+                    else cfg.imap.idle_seconds
+                )
+                box.idle_wait(idle_s)      # wake on arrival; False = renew
+            else:
+                time.sleep(cfg.imap.poll_seconds)
+        except Exception as exc:            # IMAP drop, model outage, anything
+            had_cycle_error = True
+            log.exception("cycle failed: %s", exc)
+            box.close()
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 300)
+    if behavior_stop is not None:
+        behavior_stop.set()
+    if inv_stop is not None:
+        inv_stop.set()
+    box.close()
+    store.close()
+    if baseline is not None:
+        baseline.close()
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="AI review of one mailbox — flag and move only.")
+    ap.add_argument("--config", required=True, help="path to <user>.toml")
+    ap.add_argument("--once", action="store_true", help="process what is new, then exit")
+    ap.add_argument("--dry-run", action="store_true", help="fetch and classify; change nothing")
+    ap.add_argument("--verbose", action="store_true")
+    args = ap.parse_args(argv)
+
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
+                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    cfg = load_config(args.config)
+    if args.once or args.dry_run:
+        return run_once(cfg, dry_run=args.dry_run)
+    return run_forever(cfg)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

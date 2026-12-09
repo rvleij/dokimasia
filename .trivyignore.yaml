@@ -1,0 +1,12 @@
+# Scoped, time-bounded Trivy waiver for the operator `attested` image only.
+# Never applied to the default open-source `runtime` or `attachment-extractor` images.
+vulnerabilities:
+  - id: CVE-2026-78661
+    expired_at: 2027-01-15
+    paths:
+      - usr/local/libexec/docker/cli-plugins/docker-compose
+    statement: >-
+      Upstream docker:29.10.1-cli (latest official release) bundles golang.org/x/net v0.60.0
+      inside the docker-compose CLI plugin. CVE-2026-78661 is a DoS in golang.org/x/net/html;
+      docker-compose only talks to the local Docker daemon socket and never parses untrusted HTML.
+      Expires 2027-01-15 so CI re-enforces once Docker ships a patched CLI release.

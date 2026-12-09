@@ -1,0 +1,47 @@
+# Hosting the Dokimasia Portal with Tailscale Serve
+
+`tailscale` mode is the recommended setup for homelabs and single-household deployments: zero open public ports, automatic HTTPS certificates inside your tailnet, and fail-closed identity mapping via `Tailscale-User-Login`.
+
+## 1. Configure `instance.toml`
+
+Bind the portal to loopback (`127.0.0.1`) so only the local `tailscale serve` proxy can reach it:
+
+```toml
+[instance]
+public_url = "https://dokimasia.your-tailnet.ts.net"
+
+[portal]
+enabled = true
+bind = "127.0.0.1"
+port = 8793
+auth_mode = "tailscale"
+
+[portal.tailscale]
+# Default: strictly loopback. If Dokimasia runs inside Docker while tailscale serve
+# runs on the Docker host, list only the Docker bridge gateway IP here.
+trusted_proxy_ips = ["127.0.0.1", "::1"]
+login_header = "Tailscale-User-Login"
+
+[portal.principals.alice]
+login = "alice@example.com"
+mailboxes = ["alice", "kid"]
+
+[portal.principals.bob]
+login = "bob@example.com"
+mailboxes = ["bob"]
+```
+
+## 2. Expose via `tailscale serve`
+
+```bash
+tailscale serve --bg http://127.0.0.1:8793
+```
+
+`tailscale serve` terminates TLS on `https://<node>.<tailnet>.ts.net`, strips any client-supplied `Tailscale-User-*` headers, injects the verified `Tailscale-User-Login` identity, and forwards only over loopback.
+
+## Security Guarantees
+
+- Requests from any peer IP outside `trusted_proxy_ips` are rejected with HTTP `401`.
+- Duplicate or malformed `Tailscale-User-Login` headers are rejected fail-closed.
+- `Tailscale-User-Login` is matched case-insensitively against `[portal.principals.<name>].login`; unknown tailnet users receive empty mailbox scope (HTTP `404` on portal pages, `403` on `/__p0/scope` and `/brand/`).
+- Cookies automatically use `__Host-*` with `Secure; HttpOnly; SameSite=Strict`.

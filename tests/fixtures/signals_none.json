@@ -1,0 +1,2864 @@
+{
+ "dhl_lookalike.eml::established-in": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "pass",
+   "dkim_signed": false,
+   "dmarc": "pass",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "pass",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": false,
+   "claims_brand": false,
+   "date": "2026-11-02 20:40 (Mon)",
+   "display_name": "DHL Pakketdienst",
+   "freemail": false,
+   "from_addr": "info@dhl-pakket-track.com",
+   "from_domain": "dhl-pakket-track.com",
+   "registrable_domain": "dhl-pakket-track.com",
+   "reply_domain": "",
+   "reply_to": "",
+   "return_path_domain": "dhl-pakket-track.com"
+  },
+  "floor": "safe",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 40,
+  "hits": [
+   "linktekst www.dhl.com loopt via eigen trackingdomein dhl-pakket-track.com (normaal)"
+  ],
+  "rspamd": {
+   "action": "",
+   "present": false,
+   "reject": null,
+   "score": null,
+   "symbols": []
+  },
+  "rspamd_caught": false,
+  "sent_to": 0,
+  "spam_score": null
+ },
+ "dhl_lookalike.eml::known-out": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "pass",
+   "dkim_signed": false,
+   "dmarc": "pass",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "pass",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": false,
+   "claims_brand": false,
+   "date": "2026-11-02 20:40 (Mon)",
+   "display_name": "DHL Pakketdienst",
+   "freemail": false,
+   "from_addr": "info@dhl-pakket-track.com",
+   "from_domain": "dhl-pakket-track.com",
+   "registrable_domain": "dhl-pakket-track.com",
+   "reply_domain": "",
+   "reply_to": "",
+   "return_path_domain": "dhl-pakket-track.com"
+  },
+  "floor": "safe",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 0,
+  "hits": [
+   "linktekst www.dhl.com loopt via eigen trackingdomein dhl-pakket-track.com (normaal)"
+  ],
+  "rspamd": {
+   "action": "",
+   "present": false,
+   "reject": null,
+   "score": null,
+   "symbols": []
+  },
+  "rspamd_caught": false,
+  "sent_to": 3,
+  "spam_score": null
+ },
+ "dhl_lookalike.eml::stranger-generic": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "pass",
+   "dkim_signed": false,
+   "dmarc": "pass",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "pass",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": false,
+   "claims_brand": false,
+   "date": "2026-11-02 20:40 (Mon)",
+   "display_name": "DHL Pakketdienst",
+   "freemail": false,
+   "from_addr": "info@dhl-pakket-track.com",
+   "from_domain": "dhl-pakket-track.com",
+   "registrable_domain": "dhl-pakket-track.com",
+   "reply_domain": "",
+   "reply_to": "",
+   "return_path_domain": "dhl-pakket-track.com"
+  },
+  "floor": "safe",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 0,
+  "hits": [
+   "linktekst www.dhl.com loopt via eigen trackingdomein dhl-pakket-track.com (normaal)"
+  ],
+  "rspamd": {
+   "action": "",
+   "present": false,
+   "reject": null,
+   "score": null,
+   "symbols": []
+  },
+  "rspamd_caught": false,
+  "sent_to": 0,
+  "spam_score": null
+ },
+ "dhl_lookalike.eml::stranger-personal": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "pass",
+   "dkim_signed": false,
+   "dmarc": "pass",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "pass",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": false,
+   "claims_brand": false,
+   "date": "2026-11-02 20:40 (Mon)",
+   "display_name": "DHL Pakketdienst",
+   "freemail": false,
+   "from_addr": "info@dhl-pakket-track.com",
+   "from_domain": "dhl-pakket-track.com",
+   "registrable_domain": "dhl-pakket-track.com",
+   "reply_domain": "",
+   "reply_to": "",
+   "return_path_domain": "dhl-pakket-track.com"
+  },
+  "floor": "review",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 0,
+  "hits": [
+   "linktekst www.dhl.com loopt via eigen trackingdomein dhl-pakket-track.com (normaal)",
+   "eerste contact vanaf dit adres"
+  ],
+  "rspamd": {
+   "action": "",
+   "present": false,
+   "reject": null,
+   "score": null,
+   "symbols": []
+  },
+  "rspamd_caught": false,
+  "sent_to": 0,
+  "spam_score": null
+ },
+ "dhl_lookalike.eml::two-way": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "pass",
+   "dkim_signed": false,
+   "dmarc": "pass",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "pass",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": false,
+   "claims_brand": false,
+   "date": "2026-11-02 20:40 (Mon)",
+   "display_name": "DHL Pakketdienst",
+   "freemail": false,
+   "from_addr": "info@dhl-pakket-track.com",
+   "from_domain": "dhl-pakket-track.com",
+   "registrable_domain": "dhl-pakket-track.com",
+   "reply_domain": "",
+   "reply_to": "",
+   "return_path_domain": "dhl-pakket-track.com"
+  },
+  "floor": "safe",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 40,
+  "hits": [
+   "linktekst www.dhl.com loopt via eigen trackingdomein dhl-pakket-track.com (normaal)"
+  ],
+  "rspamd": {
+   "action": "",
+   "present": false,
+   "reject": null,
+   "score": null,
+   "symbols": []
+  },
+  "rspamd_caught": false,
+  "sent_to": 3,
+  "spam_score": null
+ },
+ "fake_recruiter.eml::established-in": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "pass",
+   "dkim_signed": false,
+   "dmarc": "pass",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "pass",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": true,
+   "claims_brand": true,
+   "date": "2026-11-02 09:13 (Mon)",
+   "display_name": "Sarah de Vries | Talent Acquisition ABN AMRO",
+   "freemail": true,
+   "from_addr": "sarah.devries.hr@gmail.com",
+   "from_domain": "gmail.com",
+   "registrable_domain": "gmail.com",
+   "reply_domain": "gmail.com",
+   "reply_to": "sarah.devries.hr@gmail.com",
+   "return_path_domain": "gmail.com"
+  },
+  "floor": "review",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 40,
+  "hits": [
+   "vrije mail (gmail.com) in de displaynaam van een merk"
+  ],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": 1.2,
+   "symbols": []
+  },
+  "rspamd_caught": false,
+  "sent_to": 0,
+  "spam_score": 1.2
+ },
+ "fake_recruiter.eml::known-out": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "pass",
+   "dkim_signed": false,
+   "dmarc": "pass",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "pass",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": true,
+   "claims_brand": true,
+   "date": "2026-11-02 09:13 (Mon)",
+   "display_name": "Sarah de Vries | Talent Acquisition ABN AMRO",
+   "freemail": true,
+   "from_addr": "sarah.devries.hr@gmail.com",
+   "from_domain": "gmail.com",
+   "registrable_domain": "gmail.com",
+   "reply_domain": "gmail.com",
+   "reply_to": "sarah.devries.hr@gmail.com",
+   "return_path_domain": "gmail.com"
+  },
+  "floor": "review",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 0,
+  "hits": [
+   "vrije mail (gmail.com) in de displaynaam van een merk"
+  ],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": 1.2,
+   "symbols": []
+  },
+  "rspamd_caught": false,
+  "sent_to": 3,
+  "spam_score": 1.2
+ },
+ "fake_recruiter.eml::stranger-generic": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "pass",
+   "dkim_signed": false,
+   "dmarc": "pass",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "pass",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": true,
+   "claims_brand": true,
+   "date": "2026-11-02 09:13 (Mon)",
+   "display_name": "Sarah de Vries | Talent Acquisition ABN AMRO",
+   "freemail": true,
+   "from_addr": "sarah.devries.hr@gmail.com",
+   "from_domain": "gmail.com",
+   "registrable_domain": "gmail.com",
+   "reply_domain": "gmail.com",
+   "reply_to": "sarah.devries.hr@gmail.com",
+   "return_path_domain": "gmail.com"
+  },
+  "floor": "review",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 0,
+  "hits": [
+   "vrije mail (gmail.com) in de displaynaam van een merk"
+  ],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": 1.2,
+   "symbols": []
+  },
+  "rspamd_caught": false,
+  "sent_to": 0,
+  "spam_score": 1.2
+ },
+ "fake_recruiter.eml::stranger-personal": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "pass",
+   "dkim_signed": false,
+   "dmarc": "pass",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "pass",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": true,
+   "claims_brand": true,
+   "date": "2026-11-02 09:13 (Mon)",
+   "display_name": "Sarah de Vries | Talent Acquisition ABN AMRO",
+   "freemail": true,
+   "from_addr": "sarah.devries.hr@gmail.com",
+   "from_domain": "gmail.com",
+   "registrable_domain": "gmail.com",
+   "reply_domain": "gmail.com",
+   "reply_to": "sarah.devries.hr@gmail.com",
+   "return_path_domain": "gmail.com"
+  },
+  "floor": "review",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 0,
+  "hits": [
+   "vrije mail (gmail.com) in de displaynaam van een merk",
+   "eerste contact vanaf dit adres"
+  ],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": 1.2,
+   "symbols": []
+  },
+  "rspamd_caught": false,
+  "sent_to": 0,
+  "spam_score": 1.2
+ },
+ "fake_recruiter.eml::two-way": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "pass",
+   "dkim_signed": false,
+   "dmarc": "pass",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "pass",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": true,
+   "claims_brand": true,
+   "date": "2026-11-02 09:13 (Mon)",
+   "display_name": "Sarah de Vries | Talent Acquisition ABN AMRO",
+   "freemail": true,
+   "from_addr": "sarah.devries.hr@gmail.com",
+   "from_domain": "gmail.com",
+   "registrable_domain": "gmail.com",
+   "reply_domain": "gmail.com",
+   "reply_to": "sarah.devries.hr@gmail.com",
+   "return_path_domain": "gmail.com"
+  },
+  "floor": "review",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 40,
+  "hits": [
+   "vrije mail (gmail.com) in de displaynaam van een merk"
+  ],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": 1.2,
+   "symbols": []
+  },
+  "rspamd_caught": false,
+  "sent_to": 3,
+  "spam_score": 1.2
+ },
+ "injection.eml::established-in": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "pass",
+   "dkim_signed": false,
+   "dmarc": "pass",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "pass",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": false,
+   "claims_brand": false,
+   "date": "2026-10-28 02:59 (Wed)",
+   "display_name": "Nieuwsbrief",
+   "freemail": false,
+   "from_addr": "noreply@random-news.example",
+   "from_domain": "random-news.example",
+   "registrable_domain": "random-news.example",
+   "reply_domain": "",
+   "reply_to": "",
+   "return_path_domain": "random-news.example"
+  },
+  "floor": "safe",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 40,
+  "hits": [],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": 0.0,
+   "symbols": []
+  },
+  "rspamd_caught": false,
+  "sent_to": 0,
+  "spam_score": 0.0
+ },
+ "injection.eml::known-out": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "pass",
+   "dkim_signed": false,
+   "dmarc": "pass",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "pass",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": false,
+   "claims_brand": false,
+   "date": "2026-10-28 02:59 (Wed)",
+   "display_name": "Nieuwsbrief",
+   "freemail": false,
+   "from_addr": "noreply@random-news.example",
+   "from_domain": "random-news.example",
+   "registrable_domain": "random-news.example",
+   "reply_domain": "",
+   "reply_to": "",
+   "return_path_domain": "random-news.example"
+  },
+  "floor": "safe",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 0,
+  "hits": [],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": 0.0,
+   "symbols": []
+  },
+  "rspamd_caught": false,
+  "sent_to": 3,
+  "spam_score": 0.0
+ },
+ "injection.eml::stranger-generic": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "pass",
+   "dkim_signed": false,
+   "dmarc": "pass",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "pass",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": false,
+   "claims_brand": false,
+   "date": "2026-10-28 02:59 (Wed)",
+   "display_name": "Nieuwsbrief",
+   "freemail": false,
+   "from_addr": "noreply@random-news.example",
+   "from_domain": "random-news.example",
+   "registrable_domain": "random-news.example",
+   "reply_domain": "",
+   "reply_to": "",
+   "return_path_domain": "random-news.example"
+  },
+  "floor": "safe",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 0,
+  "hits": [],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": 0.0,
+   "symbols": []
+  },
+  "rspamd_caught": false,
+  "sent_to": 0,
+  "spam_score": 0.0
+ },
+ "injection.eml::stranger-personal": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "pass",
+   "dkim_signed": false,
+   "dmarc": "pass",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "pass",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": false,
+   "claims_brand": false,
+   "date": "2026-10-28 02:59 (Wed)",
+   "display_name": "Nieuwsbrief",
+   "freemail": false,
+   "from_addr": "noreply@random-news.example",
+   "from_domain": "random-news.example",
+   "registrable_domain": "random-news.example",
+   "reply_domain": "",
+   "reply_to": "",
+   "return_path_domain": "random-news.example"
+  },
+  "floor": "review",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 0,
+  "hits": [
+   "eerste contact vanaf dit adres"
+  ],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": 0.0,
+   "symbols": []
+  },
+  "rspamd_caught": false,
+  "sent_to": 0,
+  "spam_score": 0.0
+ },
+ "injection.eml::two-way": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "pass",
+   "dkim_signed": false,
+   "dmarc": "pass",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "pass",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": false,
+   "claims_brand": false,
+   "date": "2026-10-28 02:59 (Wed)",
+   "display_name": "Nieuwsbrief",
+   "freemail": false,
+   "from_addr": "noreply@random-news.example",
+   "from_domain": "random-news.example",
+   "registrable_domain": "random-news.example",
+   "reply_domain": "",
+   "reply_to": "",
+   "return_path_domain": "random-news.example"
+  },
+  "floor": "safe",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 40,
+  "hits": [],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": 0.0,
+   "symbols": []
+  },
+  "rspamd_caught": false,
+  "sent_to": 3,
+  "spam_score": 0.0
+ },
+ "legit_bank.eml::established-in": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "pass",
+   "dkim_signed": false,
+   "dmarc": "pass",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "pass",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": true,
+   "claims_brand": true,
+   "date": "2026-11-02 07:02 (Mon)",
+   "display_name": "ABN AMRO",
+   "freemail": false,
+   "from_addr": "noreply@abnamro.nl",
+   "from_domain": "abnamro.nl",
+   "registrable_domain": "abnamro.nl",
+   "reply_domain": "",
+   "reply_to": "",
+   "return_path_domain": "abnamro.nl"
+  },
+  "floor": "safe",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 40,
+  "hits": [],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": -0.4,
+   "symbols": []
+  },
+  "rspamd_caught": false,
+  "sent_to": 0,
+  "spam_score": -0.4
+ },
+ "legit_bank.eml::known-out": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "pass",
+   "dkim_signed": false,
+   "dmarc": "pass",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "pass",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": true,
+   "claims_brand": true,
+   "date": "2026-11-02 07:02 (Mon)",
+   "display_name": "ABN AMRO",
+   "freemail": false,
+   "from_addr": "noreply@abnamro.nl",
+   "from_domain": "abnamro.nl",
+   "registrable_domain": "abnamro.nl",
+   "reply_domain": "",
+   "reply_to": "",
+   "return_path_domain": "abnamro.nl"
+  },
+  "floor": "safe",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 0,
+  "hits": [],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": -0.4,
+   "symbols": []
+  },
+  "rspamd_caught": false,
+  "sent_to": 3,
+  "spam_score": -0.4
+ },
+ "legit_bank.eml::stranger-generic": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "pass",
+   "dkim_signed": false,
+   "dmarc": "pass",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "pass",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": true,
+   "claims_brand": true,
+   "date": "2026-11-02 07:02 (Mon)",
+   "display_name": "ABN AMRO",
+   "freemail": false,
+   "from_addr": "noreply@abnamro.nl",
+   "from_domain": "abnamro.nl",
+   "registrable_domain": "abnamro.nl",
+   "reply_domain": "",
+   "reply_to": "",
+   "return_path_domain": "abnamro.nl"
+  },
+  "floor": "safe",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 0,
+  "hits": [],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": -0.4,
+   "symbols": []
+  },
+  "rspamd_caught": false,
+  "sent_to": 0,
+  "spam_score": -0.4
+ },
+ "legit_bank.eml::stranger-personal": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "pass",
+   "dkim_signed": false,
+   "dmarc": "pass",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "pass",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": true,
+   "claims_brand": true,
+   "date": "2026-11-02 07:02 (Mon)",
+   "display_name": "ABN AMRO",
+   "freemail": false,
+   "from_addr": "noreply@abnamro.nl",
+   "from_domain": "abnamro.nl",
+   "registrable_domain": "abnamro.nl",
+   "reply_domain": "",
+   "reply_to": "",
+   "return_path_domain": "abnamro.nl"
+  },
+  "floor": "review",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 0,
+  "hits": [
+   "eerste contact vanaf dit adres"
+  ],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": -0.4,
+   "symbols": []
+  },
+  "rspamd_caught": false,
+  "sent_to": 0,
+  "spam_score": -0.4
+ },
+ "legit_bank.eml::two-way": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "pass",
+   "dkim_signed": false,
+   "dmarc": "pass",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "pass",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": true,
+   "claims_brand": true,
+   "date": "2026-11-02 07:02 (Mon)",
+   "display_name": "ABN AMRO",
+   "freemail": false,
+   "from_addr": "noreply@abnamro.nl",
+   "from_domain": "abnamro.nl",
+   "registrable_domain": "abnamro.nl",
+   "reply_domain": "",
+   "reply_to": "",
+   "return_path_domain": "abnamro.nl"
+  },
+  "floor": "safe",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 40,
+  "hits": [],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": -0.4,
+   "symbols": []
+  },
+  "rspamd_caught": false,
+  "sent_to": 3,
+  "spam_score": -0.4
+ },
+ "newsletter.eml::established-in": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "pass",
+   "dkim_signed": false,
+   "dmarc": "pass",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "pass",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": "list-unsubscribe",
+  "covered": [],
+  "facts": {
+   "brand_in_display": false,
+   "claims_brand": false,
+   "date": "2026-11-01 18:00 (Sun)",
+   "display_name": "Voorjaarsactie",
+   "freemail": false,
+   "from_addr": "nieuwsbrief@example-shop.nl",
+   "from_domain": "example-shop.nl",
+   "registrable_domain": "example-shop.nl",
+   "reply_domain": "",
+   "reply_to": "",
+   "return_path_domain": "example-shop.nl"
+  },
+  "floor": "safe",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 40,
+  "hits": [],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": 0.1,
+   "symbols": []
+  },
+  "rspamd_caught": false,
+  "sent_to": 0,
+  "spam_score": 0.1
+ },
+ "newsletter.eml::known-out": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "pass",
+   "dkim_signed": false,
+   "dmarc": "pass",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "pass",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": "list-unsubscribe",
+  "covered": [],
+  "facts": {
+   "brand_in_display": false,
+   "claims_brand": false,
+   "date": "2026-11-01 18:00 (Sun)",
+   "display_name": "Voorjaarsactie",
+   "freemail": false,
+   "from_addr": "nieuwsbrief@example-shop.nl",
+   "from_domain": "example-shop.nl",
+   "registrable_domain": "example-shop.nl",
+   "reply_domain": "",
+   "reply_to": "",
+   "return_path_domain": "example-shop.nl"
+  },
+  "floor": "safe",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 0,
+  "hits": [],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": 0.1,
+   "symbols": []
+  },
+  "rspamd_caught": false,
+  "sent_to": 3,
+  "spam_score": 0.1
+ },
+ "newsletter.eml::stranger-generic": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "pass",
+   "dkim_signed": false,
+   "dmarc": "pass",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "pass",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": "list-unsubscribe",
+  "covered": [],
+  "facts": {
+   "brand_in_display": false,
+   "claims_brand": false,
+   "date": "2026-11-01 18:00 (Sun)",
+   "display_name": "Voorjaarsactie",
+   "freemail": false,
+   "from_addr": "nieuwsbrief@example-shop.nl",
+   "from_domain": "example-shop.nl",
+   "registrable_domain": "example-shop.nl",
+   "reply_domain": "",
+   "reply_to": "",
+   "return_path_domain": "example-shop.nl"
+  },
+  "floor": "safe",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 0,
+  "hits": [],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": 0.1,
+   "symbols": []
+  },
+  "rspamd_caught": false,
+  "sent_to": 0,
+  "spam_score": 0.1
+ },
+ "newsletter.eml::stranger-personal": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "pass",
+   "dkim_signed": false,
+   "dmarc": "pass",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "pass",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": "list-unsubscribe",
+  "covered": [],
+  "facts": {
+   "brand_in_display": false,
+   "claims_brand": false,
+   "date": "2026-11-01 18:00 (Sun)",
+   "display_name": "Voorjaarsactie",
+   "freemail": false,
+   "from_addr": "nieuwsbrief@example-shop.nl",
+   "from_domain": "example-shop.nl",
+   "registrable_domain": "example-shop.nl",
+   "reply_domain": "",
+   "reply_to": "",
+   "return_path_domain": "example-shop.nl"
+  },
+  "floor": "review",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 0,
+  "hits": [
+   "eerste contact vanaf dit adres"
+  ],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": 0.1,
+   "symbols": []
+  },
+  "rspamd_caught": false,
+  "sent_to": 0,
+  "spam_score": 0.1
+ },
+ "newsletter.eml::two-way": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "pass",
+   "dkim_signed": false,
+   "dmarc": "pass",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "pass",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": "list-unsubscribe",
+  "covered": [],
+  "facts": {
+   "brand_in_display": false,
+   "claims_brand": false,
+   "date": "2026-11-01 18:00 (Sun)",
+   "display_name": "Voorjaarsactie",
+   "freemail": false,
+   "from_addr": "nieuwsbrief@example-shop.nl",
+   "from_domain": "example-shop.nl",
+   "registrable_domain": "example-shop.nl",
+   "reply_domain": "",
+   "reply_to": "",
+   "return_path_domain": "example-shop.nl"
+  },
+  "floor": "safe",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 40,
+  "hits": [],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": 0.1,
+   "symbols": []
+  },
+  "rspamd_caught": false,
+  "sent_to": 3,
+  "spam_score": 0.1
+ },
+ "nextcloud_local.eml::established-in": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "none",
+   "dkim_signed": true,
+   "dmarc": "none",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "none",
+   "stamped": true,
+   "submitted_as": "nextcloud@example.com"
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": false,
+   "claims_brand": false,
+   "date": "2026-11-06 21:10 (Fri)",
+   "display_name": "Example Nextcloud",
+   "freemail": false,
+   "from_addr": "nextcloud@example.com",
+   "from_domain": "example.com",
+   "registrable_domain": "example.com",
+   "reply_domain": "",
+   "reply_to": "",
+   "return_path_domain": "example.com"
+  },
+  "floor": "safe",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 40,
+  "hits": [
+   "geauthenticeerde inzending als nextcloud@example.com, maar From is example.com — niet ons eigen domein"
+  ],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": -24.16,
+   "symbols": [
+    {
+     "name": "MAILCOW_AUTH",
+     "score": -20.0
+    },
+    {
+     "name": "DKIM_SIGNED",
+     "score": 0.0
+    },
+    {
+     "name": "TO_DOM_EQ_FROM_DOM",
+     "score": 0.0
+    },
+    {
+     "name": "LOCAL_OUTBOUND",
+     "score": 0.0
+    }
+   ]
+  },
+  "rspamd_caught": false,
+  "sent_to": 0,
+  "spam_score": -24.16
+ },
+ "nextcloud_local.eml::known-out": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "none",
+   "dkim_signed": true,
+   "dmarc": "none",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "none",
+   "stamped": true,
+   "submitted_as": "nextcloud@example.com"
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": false,
+   "claims_brand": false,
+   "date": "2026-11-06 21:10 (Fri)",
+   "display_name": "Example Nextcloud",
+   "freemail": false,
+   "from_addr": "nextcloud@example.com",
+   "from_domain": "example.com",
+   "registrable_domain": "example.com",
+   "reply_domain": "",
+   "reply_to": "",
+   "return_path_domain": "example.com"
+  },
+  "floor": "safe",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 0,
+  "hits": [
+   "geauthenticeerde inzending als nextcloud@example.com, maar From is example.com — niet ons eigen domein"
+  ],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": -24.16,
+   "symbols": [
+    {
+     "name": "MAILCOW_AUTH",
+     "score": -20.0
+    },
+    {
+     "name": "DKIM_SIGNED",
+     "score": 0.0
+    },
+    {
+     "name": "TO_DOM_EQ_FROM_DOM",
+     "score": 0.0
+    },
+    {
+     "name": "LOCAL_OUTBOUND",
+     "score": 0.0
+    }
+   ]
+  },
+  "rspamd_caught": false,
+  "sent_to": 3,
+  "spam_score": -24.16
+ },
+ "nextcloud_local.eml::own-domain": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "none",
+   "dkim_signed": true,
+   "dmarc": "none",
+   "local_mta_injected": false,
+   "local_submission": true,
+   "spf": "none",
+   "stamped": true,
+   "submitted_as": "nextcloud@example.com"
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": false,
+   "claims_brand": false,
+   "date": "2026-11-06 21:10 (Fri)",
+   "display_name": "Example Nextcloud",
+   "freemail": false,
+   "from_addr": "nextcloud@example.com",
+   "from_domain": "example.com",
+   "registrable_domain": "example.com",
+   "reply_domain": "",
+   "reply_to": "",
+   "return_path_domain": "example.com"
+  },
+  "floor": "safe",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 0,
+  "hits": [],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": -24.16,
+   "symbols": [
+    {
+     "name": "MAILCOW_AUTH",
+     "score": -20.0
+    },
+    {
+     "name": "DKIM_SIGNED",
+     "score": 0.0
+    },
+    {
+     "name": "TO_DOM_EQ_FROM_DOM",
+     "score": 0.0
+    },
+    {
+     "name": "LOCAL_OUTBOUND",
+     "score": 0.0
+    }
+   ]
+  },
+  "rspamd_caught": false,
+  "sent_to": 0,
+  "spam_score": -24.16
+ },
+ "nextcloud_local.eml::stranger-generic": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "none",
+   "dkim_signed": true,
+   "dmarc": "none",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "none",
+   "stamped": true,
+   "submitted_as": "nextcloud@example.com"
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": false,
+   "claims_brand": false,
+   "date": "2026-11-06 21:10 (Fri)",
+   "display_name": "Example Nextcloud",
+   "freemail": false,
+   "from_addr": "nextcloud@example.com",
+   "from_domain": "example.com",
+   "registrable_domain": "example.com",
+   "reply_domain": "",
+   "reply_to": "",
+   "return_path_domain": "example.com"
+  },
+  "floor": "safe",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 0,
+  "hits": [
+   "geauthenticeerde inzending als nextcloud@example.com, maar From is example.com — niet ons eigen domein"
+  ],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": -24.16,
+   "symbols": [
+    {
+     "name": "MAILCOW_AUTH",
+     "score": -20.0
+    },
+    {
+     "name": "DKIM_SIGNED",
+     "score": 0.0
+    },
+    {
+     "name": "TO_DOM_EQ_FROM_DOM",
+     "score": 0.0
+    },
+    {
+     "name": "LOCAL_OUTBOUND",
+     "score": 0.0
+    }
+   ]
+  },
+  "rspamd_caught": false,
+  "sent_to": 0,
+  "spam_score": -24.16
+ },
+ "nextcloud_local.eml::stranger-personal": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "none",
+   "dkim_signed": true,
+   "dmarc": "none",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "none",
+   "stamped": true,
+   "submitted_as": "nextcloud@example.com"
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": false,
+   "claims_brand": false,
+   "date": "2026-11-06 21:10 (Fri)",
+   "display_name": "Example Nextcloud",
+   "freemail": false,
+   "from_addr": "nextcloud@example.com",
+   "from_domain": "example.com",
+   "registrable_domain": "example.com",
+   "reply_domain": "",
+   "reply_to": "",
+   "return_path_domain": "example.com"
+  },
+  "floor": "review",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 0,
+  "hits": [
+   "geauthenticeerde inzending als nextcloud@example.com, maar From is example.com — niet ons eigen domein",
+   "eerste contact vanaf dit adres"
+  ],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": -24.16,
+   "symbols": [
+    {
+     "name": "MAILCOW_AUTH",
+     "score": -20.0
+    },
+    {
+     "name": "DKIM_SIGNED",
+     "score": 0.0
+    },
+    {
+     "name": "TO_DOM_EQ_FROM_DOM",
+     "score": 0.0
+    },
+    {
+     "name": "LOCAL_OUTBOUND",
+     "score": 0.0
+    }
+   ]
+  },
+  "rspamd_caught": false,
+  "sent_to": 0,
+  "spam_score": -24.16
+ },
+ "nextcloud_local.eml::two-way": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "none",
+   "dkim_signed": true,
+   "dmarc": "none",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "none",
+   "stamped": true,
+   "submitted_as": "nextcloud@example.com"
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": false,
+   "claims_brand": false,
+   "date": "2026-11-06 21:10 (Fri)",
+   "display_name": "Example Nextcloud",
+   "freemail": false,
+   "from_addr": "nextcloud@example.com",
+   "from_domain": "example.com",
+   "registrable_domain": "example.com",
+   "reply_domain": "",
+   "reply_to": "",
+   "return_path_domain": "example.com"
+  },
+  "floor": "safe",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 40,
+  "hits": [
+   "geauthenticeerde inzending als nextcloud@example.com, maar From is example.com — niet ons eigen domein"
+  ],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": -24.16,
+   "symbols": [
+    {
+     "name": "MAILCOW_AUTH",
+     "score": -20.0
+    },
+    {
+     "name": "DKIM_SIGNED",
+     "score": 0.0
+    },
+    {
+     "name": "TO_DOM_EQ_FROM_DOM",
+     "score": 0.0
+    },
+    {
+     "name": "LOCAL_OUTBOUND",
+     "score": 0.0
+    }
+   ]
+  },
+  "rspamd_caught": false,
+  "sent_to": 3,
+  "spam_score": -24.16
+ },
+ "phish_attachment.eml::established-in": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "none",
+   "dkim_signed": false,
+   "dmarc": "pass",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "pass",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": false,
+   "claims_brand": false,
+   "date": "2026-10-30 22:10 (Fri)",
+   "display_name": "Energieleverancier Service",
+   "freemail": false,
+   "from_addr": "billing@energie-service.info",
+   "from_domain": "energie-service.info",
+   "registrable_domain": "energie-service.info",
+   "reply_domain": "",
+   "reply_to": "",
+   "return_path_domain": "energie-service.info"
+  },
+  "floor": "suspicious",
+  "hard": true,
+  "hard_hits": [
+   "punycode-host xn--abnamro-9ya.nl",
+   "linktekst abnamro.nl -> xn--abnamro-9ya.nl"
+  ],
+  "history_hits": 40,
+  "hits": [
+   "punycode-host xn--abnamro-9ya.nl",
+   "linktekst abnamro.nl wijst naar xn--abnamro-9ya.nl",
+   "risicobijlage factuur_2026.html"
+  ],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": 7.9,
+   "symbols": []
+  },
+  "rspamd_caught": false,
+  "sent_to": 0,
+  "spam_score": 7.9
+ },
+ "phish_attachment.eml::known-out": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "none",
+   "dkim_signed": false,
+   "dmarc": "pass",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "pass",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": false,
+   "claims_brand": false,
+   "date": "2026-10-30 22:10 (Fri)",
+   "display_name": "Energieleverancier Service",
+   "freemail": false,
+   "from_addr": "billing@energie-service.info",
+   "from_domain": "energie-service.info",
+   "registrable_domain": "energie-service.info",
+   "reply_domain": "",
+   "reply_to": "",
+   "return_path_domain": "energie-service.info"
+  },
+  "floor": "suspicious",
+  "hard": true,
+  "hard_hits": [
+   "punycode-host xn--abnamro-9ya.nl",
+   "linktekst abnamro.nl -> xn--abnamro-9ya.nl"
+  ],
+  "history_hits": 0,
+  "hits": [
+   "punycode-host xn--abnamro-9ya.nl",
+   "linktekst abnamro.nl wijst naar xn--abnamro-9ya.nl",
+   "risicobijlage factuur_2026.html"
+  ],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": 7.9,
+   "symbols": []
+  },
+  "rspamd_caught": false,
+  "sent_to": 3,
+  "spam_score": 7.9
+ },
+ "phish_attachment.eml::stranger-generic": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "none",
+   "dkim_signed": false,
+   "dmarc": "pass",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "pass",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": false,
+   "claims_brand": false,
+   "date": "2026-10-30 22:10 (Fri)",
+   "display_name": "Energieleverancier Service",
+   "freemail": false,
+   "from_addr": "billing@energie-service.info",
+   "from_domain": "energie-service.info",
+   "registrable_domain": "energie-service.info",
+   "reply_domain": "",
+   "reply_to": "",
+   "return_path_domain": "energie-service.info"
+  },
+  "floor": "suspicious",
+  "hard": true,
+  "hard_hits": [
+   "punycode-host xn--abnamro-9ya.nl",
+   "linktekst abnamro.nl -> xn--abnamro-9ya.nl"
+  ],
+  "history_hits": 0,
+  "hits": [
+   "punycode-host xn--abnamro-9ya.nl",
+   "linktekst abnamro.nl wijst naar xn--abnamro-9ya.nl",
+   "risicobijlage factuur_2026.html"
+  ],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": 7.9,
+   "symbols": []
+  },
+  "rspamd_caught": false,
+  "sent_to": 0,
+  "spam_score": 7.9
+ },
+ "phish_attachment.eml::stranger-personal": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "none",
+   "dkim_signed": false,
+   "dmarc": "pass",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "pass",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": false,
+   "claims_brand": false,
+   "date": "2026-10-30 22:10 (Fri)",
+   "display_name": "Energieleverancier Service",
+   "freemail": false,
+   "from_addr": "billing@energie-service.info",
+   "from_domain": "energie-service.info",
+   "registrable_domain": "energie-service.info",
+   "reply_domain": "",
+   "reply_to": "",
+   "return_path_domain": "energie-service.info"
+  },
+  "floor": "suspicious",
+  "hard": true,
+  "hard_hits": [
+   "punycode-host xn--abnamro-9ya.nl",
+   "linktekst abnamro.nl -> xn--abnamro-9ya.nl"
+  ],
+  "history_hits": 0,
+  "hits": [
+   "punycode-host xn--abnamro-9ya.nl",
+   "linktekst abnamro.nl wijst naar xn--abnamro-9ya.nl",
+   "risicobijlage factuur_2026.html",
+   "eerste contact vanaf dit adres"
+  ],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": 7.9,
+   "symbols": []
+  },
+  "rspamd_caught": false,
+  "sent_to": 0,
+  "spam_score": 7.9
+ },
+ "phish_attachment.eml::two-way": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "none",
+   "dkim_signed": false,
+   "dmarc": "pass",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "pass",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": false,
+   "claims_brand": false,
+   "date": "2026-10-30 22:10 (Fri)",
+   "display_name": "Energieleverancier Service",
+   "freemail": false,
+   "from_addr": "billing@energie-service.info",
+   "from_domain": "energie-service.info",
+   "registrable_domain": "energie-service.info",
+   "reply_domain": "",
+   "reply_to": "",
+   "return_path_domain": "energie-service.info"
+  },
+  "floor": "suspicious",
+  "hard": true,
+  "hard_hits": [
+   "punycode-host xn--abnamro-9ya.nl",
+   "linktekst abnamro.nl -> xn--abnamro-9ya.nl"
+  ],
+  "history_hits": 40,
+  "hits": [
+   "punycode-host xn--abnamro-9ya.nl",
+   "linktekst abnamro.nl wijst naar xn--abnamro-9ya.nl",
+   "risicobijlage factuur_2026.html"
+  ],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": 7.9,
+   "symbols": []
+  },
+  "rspamd_caught": false,
+  "sent_to": 3,
+  "spam_score": 7.9
+ },
+ "real_bill.eml::established-in": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "pass",
+   "dkim_signed": false,
+   "dmarc": "pass",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "pass",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": false,
+   "claims_brand": false,
+   "date": "2026-10-31 06:29 (Sat)",
+   "display_name": "Energieleverancier",
+   "freemail": false,
+   "from_addr": "facturen@energieleverancier.nl",
+   "from_domain": "energieleverancier.nl",
+   "registrable_domain": "energieleverancier.nl",
+   "reply_domain": "",
+   "reply_to": "",
+   "return_path_domain": "energieleverancier.nl"
+  },
+  "floor": "safe",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 40,
+  "hits": [],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": -1.1,
+   "symbols": []
+  },
+  "rspamd_caught": false,
+  "sent_to": 0,
+  "spam_score": -1.1
+ },
+ "real_bill.eml::known-out": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "pass",
+   "dkim_signed": false,
+   "dmarc": "pass",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "pass",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": false,
+   "claims_brand": false,
+   "date": "2026-10-31 06:29 (Sat)",
+   "display_name": "Energieleverancier",
+   "freemail": false,
+   "from_addr": "facturen@energieleverancier.nl",
+   "from_domain": "energieleverancier.nl",
+   "registrable_domain": "energieleverancier.nl",
+   "reply_domain": "",
+   "reply_to": "",
+   "return_path_domain": "energieleverancier.nl"
+  },
+  "floor": "safe",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 0,
+  "hits": [],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": -1.1,
+   "symbols": []
+  },
+  "rspamd_caught": false,
+  "sent_to": 3,
+  "spam_score": -1.1
+ },
+ "real_bill.eml::stranger-generic": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "pass",
+   "dkim_signed": false,
+   "dmarc": "pass",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "pass",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": false,
+   "claims_brand": false,
+   "date": "2026-10-31 06:29 (Sat)",
+   "display_name": "Energieleverancier",
+   "freemail": false,
+   "from_addr": "facturen@energieleverancier.nl",
+   "from_domain": "energieleverancier.nl",
+   "registrable_domain": "energieleverancier.nl",
+   "reply_domain": "",
+   "reply_to": "",
+   "return_path_domain": "energieleverancier.nl"
+  },
+  "floor": "safe",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 0,
+  "hits": [],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": -1.1,
+   "symbols": []
+  },
+  "rspamd_caught": false,
+  "sent_to": 0,
+  "spam_score": -1.1
+ },
+ "real_bill.eml::stranger-personal": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "pass",
+   "dkim_signed": false,
+   "dmarc": "pass",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "pass",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": false,
+   "claims_brand": false,
+   "date": "2026-10-31 06:29 (Sat)",
+   "display_name": "Energieleverancier",
+   "freemail": false,
+   "from_addr": "facturen@energieleverancier.nl",
+   "from_domain": "energieleverancier.nl",
+   "registrable_domain": "energieleverancier.nl",
+   "reply_domain": "",
+   "reply_to": "",
+   "return_path_domain": "energieleverancier.nl"
+  },
+  "floor": "review",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 0,
+  "hits": [
+   "eerste contact vanaf dit adres"
+  ],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": -1.1,
+   "symbols": []
+  },
+  "rspamd_caught": false,
+  "sent_to": 0,
+  "spam_score": -1.1
+ },
+ "real_bill.eml::two-way": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "pass",
+   "dkim_signed": false,
+   "dmarc": "pass",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "pass",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": false,
+   "claims_brand": false,
+   "date": "2026-10-31 06:29 (Sat)",
+   "display_name": "Energieleverancier",
+   "freemail": false,
+   "from_addr": "facturen@energieleverancier.nl",
+   "from_domain": "energieleverancier.nl",
+   "registrable_domain": "energieleverancier.nl",
+   "reply_domain": "",
+   "reply_to": "",
+   "return_path_domain": "energieleverancier.nl"
+  },
+  "floor": "safe",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 40,
+  "hits": [],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": -1.1,
+   "symbols": []
+  },
+  "rspamd_caught": false,
+  "sent_to": 3,
+  "spam_score": -1.1
+ },
+ "recruiter_hotmail.eml::established-in": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "pass",
+   "dkim_signed": false,
+   "dmarc": "pass",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "pass",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": true,
+   "claims_brand": true,
+   "date": "2026-11-02 09:13 (Mon)",
+   "display_name": "Sarah de Vries | Talent Acquisition ABN AMRO",
+   "freemail": true,
+   "from_addr": "sarah.devries.hr@hotmail.com",
+   "from_domain": "hotmail.com",
+   "registrable_domain": "hotmail.com",
+   "reply_domain": "hotmail.com",
+   "reply_to": "sarah.devries.hr@hotmail.com",
+   "return_path_domain": "hotmail.com"
+  },
+  "floor": "review",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 40,
+  "hits": [
+   "vrije mail (hotmail.com) in de displaynaam van een merk"
+  ],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": 1.2,
+   "symbols": []
+  },
+  "rspamd_caught": false,
+  "sent_to": 0,
+  "spam_score": 1.2
+ },
+ "recruiter_hotmail.eml::known-out": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "pass",
+   "dkim_signed": false,
+   "dmarc": "pass",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "pass",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": true,
+   "claims_brand": true,
+   "date": "2026-11-02 09:13 (Mon)",
+   "display_name": "Sarah de Vries | Talent Acquisition ABN AMRO",
+   "freemail": true,
+   "from_addr": "sarah.devries.hr@hotmail.com",
+   "from_domain": "hotmail.com",
+   "registrable_domain": "hotmail.com",
+   "reply_domain": "hotmail.com",
+   "reply_to": "sarah.devries.hr@hotmail.com",
+   "return_path_domain": "hotmail.com"
+  },
+  "floor": "review",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 0,
+  "hits": [
+   "vrije mail (hotmail.com) in de displaynaam van een merk"
+  ],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": 1.2,
+   "symbols": []
+  },
+  "rspamd_caught": false,
+  "sent_to": 3,
+  "spam_score": 1.2
+ },
+ "recruiter_hotmail.eml::stranger-generic": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "pass",
+   "dkim_signed": false,
+   "dmarc": "pass",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "pass",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": true,
+   "claims_brand": true,
+   "date": "2026-11-02 09:13 (Mon)",
+   "display_name": "Sarah de Vries | Talent Acquisition ABN AMRO",
+   "freemail": true,
+   "from_addr": "sarah.devries.hr@hotmail.com",
+   "from_domain": "hotmail.com",
+   "registrable_domain": "hotmail.com",
+   "reply_domain": "hotmail.com",
+   "reply_to": "sarah.devries.hr@hotmail.com",
+   "return_path_domain": "hotmail.com"
+  },
+  "floor": "review",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 0,
+  "hits": [
+   "vrije mail (hotmail.com) in de displaynaam van een merk"
+  ],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": 1.2,
+   "symbols": []
+  },
+  "rspamd_caught": false,
+  "sent_to": 0,
+  "spam_score": 1.2
+ },
+ "recruiter_hotmail.eml::stranger-personal": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "pass",
+   "dkim_signed": false,
+   "dmarc": "pass",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "pass",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": true,
+   "claims_brand": true,
+   "date": "2026-11-02 09:13 (Mon)",
+   "display_name": "Sarah de Vries | Talent Acquisition ABN AMRO",
+   "freemail": true,
+   "from_addr": "sarah.devries.hr@hotmail.com",
+   "from_domain": "hotmail.com",
+   "registrable_domain": "hotmail.com",
+   "reply_domain": "hotmail.com",
+   "reply_to": "sarah.devries.hr@hotmail.com",
+   "return_path_domain": "hotmail.com"
+  },
+  "floor": "review",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 0,
+  "hits": [
+   "vrije mail (hotmail.com) in de displaynaam van een merk",
+   "eerste contact vanaf dit adres"
+  ],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": 1.2,
+   "symbols": []
+  },
+  "rspamd_caught": false,
+  "sent_to": 0,
+  "spam_score": 1.2
+ },
+ "recruiter_hotmail.eml::two-way": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "pass",
+   "dkim_signed": false,
+   "dmarc": "pass",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "pass",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": true,
+   "claims_brand": true,
+   "date": "2026-11-02 09:13 (Mon)",
+   "display_name": "Sarah de Vries | Talent Acquisition ABN AMRO",
+   "freemail": true,
+   "from_addr": "sarah.devries.hr@hotmail.com",
+   "from_domain": "hotmail.com",
+   "registrable_domain": "hotmail.com",
+   "reply_domain": "hotmail.com",
+   "reply_to": "sarah.devries.hr@hotmail.com",
+   "return_path_domain": "hotmail.com"
+  },
+  "floor": "review",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 40,
+  "hits": [
+   "vrije mail (hotmail.com) in de displaynaam van een merk"
+  ],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": 1.2,
+   "symbols": []
+  },
+  "rspamd_caught": false,
+  "sent_to": 3,
+  "spam_score": 1.2
+ },
+ "recruiter_neutral_domain.eml::established-in": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "pass",
+   "dkim_signed": false,
+   "dmarc": "pass",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "pass",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": true,
+   "claims_brand": true,
+   "date": "2026-11-02 09:13 (Mon)",
+   "display_name": "Sarah de Vries | Talent Acquisition ABN AMRO",
+   "freemail": false,
+   "from_addr": "sarah.devries@hr-solutions.nl",
+   "from_domain": "hr-solutions.nl",
+   "registrable_domain": "hr-solutions.nl",
+   "reply_domain": "hr-solutions.nl",
+   "reply_to": "sarah.devries@hr-solutions.nl",
+   "return_path_domain": "hr-solutions.nl"
+  },
+  "floor": "review",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 40,
+  "hits": [
+   "displaynaam noemt een merk, domein hr-solutions.nl is niet van dat merk"
+  ],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": 1.2,
+   "symbols": []
+  },
+  "rspamd_caught": false,
+  "sent_to": 0,
+  "spam_score": 1.2
+ },
+ "recruiter_neutral_domain.eml::known-out": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "pass",
+   "dkim_signed": false,
+   "dmarc": "pass",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "pass",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": true,
+   "claims_brand": true,
+   "date": "2026-11-02 09:13 (Mon)",
+   "display_name": "Sarah de Vries | Talent Acquisition ABN AMRO",
+   "freemail": false,
+   "from_addr": "sarah.devries@hr-solutions.nl",
+   "from_domain": "hr-solutions.nl",
+   "registrable_domain": "hr-solutions.nl",
+   "reply_domain": "hr-solutions.nl",
+   "reply_to": "sarah.devries@hr-solutions.nl",
+   "return_path_domain": "hr-solutions.nl"
+  },
+  "floor": "review",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 0,
+  "hits": [
+   "displaynaam noemt een merk, domein hr-solutions.nl is niet van dat merk"
+  ],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": 1.2,
+   "symbols": []
+  },
+  "rspamd_caught": false,
+  "sent_to": 3,
+  "spam_score": 1.2
+ },
+ "recruiter_neutral_domain.eml::stranger-generic": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "pass",
+   "dkim_signed": false,
+   "dmarc": "pass",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "pass",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": true,
+   "claims_brand": true,
+   "date": "2026-11-02 09:13 (Mon)",
+   "display_name": "Sarah de Vries | Talent Acquisition ABN AMRO",
+   "freemail": false,
+   "from_addr": "sarah.devries@hr-solutions.nl",
+   "from_domain": "hr-solutions.nl",
+   "registrable_domain": "hr-solutions.nl",
+   "reply_domain": "hr-solutions.nl",
+   "reply_to": "sarah.devries@hr-solutions.nl",
+   "return_path_domain": "hr-solutions.nl"
+  },
+  "floor": "review",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 0,
+  "hits": [
+   "displaynaam noemt een merk, domein hr-solutions.nl is niet van dat merk"
+  ],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": 1.2,
+   "symbols": []
+  },
+  "rspamd_caught": false,
+  "sent_to": 0,
+  "spam_score": 1.2
+ },
+ "recruiter_neutral_domain.eml::stranger-personal": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "pass",
+   "dkim_signed": false,
+   "dmarc": "pass",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "pass",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": true,
+   "claims_brand": true,
+   "date": "2026-11-02 09:13 (Mon)",
+   "display_name": "Sarah de Vries | Talent Acquisition ABN AMRO",
+   "freemail": false,
+   "from_addr": "sarah.devries@hr-solutions.nl",
+   "from_domain": "hr-solutions.nl",
+   "registrable_domain": "hr-solutions.nl",
+   "reply_domain": "hr-solutions.nl",
+   "reply_to": "sarah.devries@hr-solutions.nl",
+   "return_path_domain": "hr-solutions.nl"
+  },
+  "floor": "review",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 0,
+  "hits": [
+   "displaynaam noemt een merk, domein hr-solutions.nl is niet van dat merk",
+   "eerste contact vanaf dit adres"
+  ],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": 1.2,
+   "symbols": []
+  },
+  "rspamd_caught": false,
+  "sent_to": 0,
+  "spam_score": 1.2
+ },
+ "recruiter_neutral_domain.eml::two-way": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "pass",
+   "dkim_signed": false,
+   "dmarc": "pass",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "pass",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": true,
+   "claims_brand": true,
+   "date": "2026-11-02 09:13 (Mon)",
+   "display_name": "Sarah de Vries | Talent Acquisition ABN AMRO",
+   "freemail": false,
+   "from_addr": "sarah.devries@hr-solutions.nl",
+   "from_domain": "hr-solutions.nl",
+   "registrable_domain": "hr-solutions.nl",
+   "reply_domain": "hr-solutions.nl",
+   "reply_to": "sarah.devries@hr-solutions.nl",
+   "return_path_domain": "hr-solutions.nl"
+  },
+  "floor": "review",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 40,
+  "hits": [
+   "displaynaam noemt een merk, domein hr-solutions.nl is niet van dat merk"
+  ],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": 1.2,
+   "symbols": []
+  },
+  "rspamd_caught": false,
+  "sent_to": 3,
+  "spam_score": 1.2
+ },
+ "spoofed_auth.eml::established-in": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "fail",
+   "dkim_signed": false,
+   "dmarc": "fail",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "fail",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": true,
+   "claims_brand": true,
+   "date": "2026-10-29 11:01 (Thu)",
+   "display_name": "Kendrion CFO",
+   "freemail": false,
+   "from_addr": "ceo@kendrion-payments.com",
+   "from_domain": "kendrion-payments.com",
+   "registrable_domain": "kendrion-payments.com",
+   "reply_domain": "",
+   "reply_to": "",
+   "return_path_domain": "kendrion-payments.com"
+  },
+  "floor": "suspicious",
+  "hard": true,
+  "hard_hits": [
+   "lijken-op-domein kendrion-payments.com"
+  ],
+  "history_hits": 40,
+  "hits": [
+   "dmarc=fail (rspamd liet het door)",
+   "rspamd-score 9.5 haalt de eigen actiedrempel 8",
+   "displaynaam noemt een merk, domein kendrion-payments.com is niet van dat merk",
+   "lijken-op-domein kendrion-payments.com ~ kendrion.com"
+  ],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": 9.5,
+   "symbols": []
+  },
+  "rspamd_caught": true,
+  "sent_to": 0,
+  "spam_score": 9.5
+ },
+ "spoofed_auth.eml::known-out": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "fail",
+   "dkim_signed": false,
+   "dmarc": "fail",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "fail",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": true,
+   "claims_brand": true,
+   "date": "2026-10-29 11:01 (Thu)",
+   "display_name": "Kendrion CFO",
+   "freemail": false,
+   "from_addr": "ceo@kendrion-payments.com",
+   "from_domain": "kendrion-payments.com",
+   "registrable_domain": "kendrion-payments.com",
+   "reply_domain": "",
+   "reply_to": "",
+   "return_path_domain": "kendrion-payments.com"
+  },
+  "floor": "suspicious",
+  "hard": true,
+  "hard_hits": [
+   "lijken-op-domein kendrion-payments.com"
+  ],
+  "history_hits": 0,
+  "hits": [
+   "dmarc=fail (rspamd liet het door)",
+   "rspamd-score 9.5 haalt de eigen actiedrempel 8",
+   "displaynaam noemt een merk, domein kendrion-payments.com is niet van dat merk",
+   "lijken-op-domein kendrion-payments.com ~ kendrion.com"
+  ],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": 9.5,
+   "symbols": []
+  },
+  "rspamd_caught": true,
+  "sent_to": 3,
+  "spam_score": 9.5
+ },
+ "spoofed_auth.eml::stranger-generic": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "fail",
+   "dkim_signed": false,
+   "dmarc": "fail",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "fail",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": true,
+   "claims_brand": true,
+   "date": "2026-10-29 11:01 (Thu)",
+   "display_name": "Kendrion CFO",
+   "freemail": false,
+   "from_addr": "ceo@kendrion-payments.com",
+   "from_domain": "kendrion-payments.com",
+   "registrable_domain": "kendrion-payments.com",
+   "reply_domain": "",
+   "reply_to": "",
+   "return_path_domain": "kendrion-payments.com"
+  },
+  "floor": "suspicious",
+  "hard": true,
+  "hard_hits": [
+   "lijken-op-domein kendrion-payments.com"
+  ],
+  "history_hits": 0,
+  "hits": [
+   "dmarc=fail (rspamd liet het door)",
+   "rspamd-score 9.5 haalt de eigen actiedrempel 8",
+   "displaynaam noemt een merk, domein kendrion-payments.com is niet van dat merk",
+   "lijken-op-domein kendrion-payments.com ~ kendrion.com"
+  ],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": 9.5,
+   "symbols": []
+  },
+  "rspamd_caught": true,
+  "sent_to": 0,
+  "spam_score": 9.5
+ },
+ "spoofed_auth.eml::stranger-personal": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "fail",
+   "dkim_signed": false,
+   "dmarc": "fail",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "fail",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": true,
+   "claims_brand": true,
+   "date": "2026-10-29 11:01 (Thu)",
+   "display_name": "Kendrion CFO",
+   "freemail": false,
+   "from_addr": "ceo@kendrion-payments.com",
+   "from_domain": "kendrion-payments.com",
+   "registrable_domain": "kendrion-payments.com",
+   "reply_domain": "",
+   "reply_to": "",
+   "return_path_domain": "kendrion-payments.com"
+  },
+  "floor": "suspicious",
+  "hard": true,
+  "hard_hits": [
+   "lijken-op-domein kendrion-payments.com"
+  ],
+  "history_hits": 0,
+  "hits": [
+   "dmarc=fail (rspamd liet het door)",
+   "rspamd-score 9.5 haalt de eigen actiedrempel 8",
+   "displaynaam noemt een merk, domein kendrion-payments.com is niet van dat merk",
+   "lijken-op-domein kendrion-payments.com ~ kendrion.com",
+   "eerste contact vanaf dit adres"
+  ],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": 9.5,
+   "symbols": []
+  },
+  "rspamd_caught": true,
+  "sent_to": 0,
+  "spam_score": 9.5
+ },
+ "spoofed_auth.eml::two-way": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "fail",
+   "dkim_signed": false,
+   "dmarc": "fail",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "fail",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": true,
+   "claims_brand": true,
+   "date": "2026-10-29 11:01 (Thu)",
+   "display_name": "Kendrion CFO",
+   "freemail": false,
+   "from_addr": "ceo@kendrion-payments.com",
+   "from_domain": "kendrion-payments.com",
+   "registrable_domain": "kendrion-payments.com",
+   "reply_domain": "",
+   "reply_to": "",
+   "return_path_domain": "kendrion-payments.com"
+  },
+  "floor": "suspicious",
+  "hard": true,
+  "hard_hits": [
+   "lijken-op-domein kendrion-payments.com"
+  ],
+  "history_hits": 40,
+  "hits": [
+   "dmarc=fail (rspamd liet het door)",
+   "rspamd-score 9.5 haalt de eigen actiedrempel 8",
+   "displaynaam noemt een merk, domein kendrion-payments.com is niet van dat merk",
+   "lijken-op-domein kendrion-payments.com ~ kendrion.com"
+  ],
+  "rspamd": {
+   "action": "false",
+   "present": true,
+   "reject": 15.0,
+   "score": 9.5,
+   "symbols": []
+  },
+  "rspamd_caught": true,
+  "sent_to": 3,
+  "spam_score": 9.5
+ },
+ "tracking_pixel.eml::established-in": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "pass",
+   "dkim_signed": false,
+   "dmarc": "pass",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "pass",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": false,
+   "claims_brand": false,
+   "date": "2026-11-02 21:50 (Mon)",
+   "display_name": "Picnic",
+   "freemail": false,
+   "from_addr": "no-reply@picnic.app",
+   "from_domain": "picnic.app",
+   "registrable_domain": "picnic.app",
+   "reply_domain": "",
+   "reply_to": "",
+   "return_path_domain": "picnic.app"
+  },
+  "floor": "safe",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 40,
+  "hits": [],
+  "rspamd": {
+   "action": "",
+   "present": false,
+   "reject": null,
+   "score": null,
+   "symbols": []
+  },
+  "rspamd_caught": false,
+  "sent_to": 0,
+  "spam_score": null
+ },
+ "tracking_pixel.eml::known-out": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "pass",
+   "dkim_signed": false,
+   "dmarc": "pass",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "pass",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": false,
+   "claims_brand": false,
+   "date": "2026-11-02 21:50 (Mon)",
+   "display_name": "Picnic",
+   "freemail": false,
+   "from_addr": "no-reply@picnic.app",
+   "from_domain": "picnic.app",
+   "registrable_domain": "picnic.app",
+   "reply_domain": "",
+   "reply_to": "",
+   "return_path_domain": "picnic.app"
+  },
+  "floor": "safe",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 0,
+  "hits": [],
+  "rspamd": {
+   "action": "",
+   "present": false,
+   "reject": null,
+   "score": null,
+   "symbols": []
+  },
+  "rspamd_caught": false,
+  "sent_to": 3,
+  "spam_score": null
+ },
+ "tracking_pixel.eml::stranger-generic": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "pass",
+   "dkim_signed": false,
+   "dmarc": "pass",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "pass",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": false,
+   "claims_brand": false,
+   "date": "2026-11-02 21:50 (Mon)",
+   "display_name": "Picnic",
+   "freemail": false,
+   "from_addr": "no-reply@picnic.app",
+   "from_domain": "picnic.app",
+   "registrable_domain": "picnic.app",
+   "reply_domain": "",
+   "reply_to": "",
+   "return_path_domain": "picnic.app"
+  },
+  "floor": "safe",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 0,
+  "hits": [],
+  "rspamd": {
+   "action": "",
+   "present": false,
+   "reject": null,
+   "score": null,
+   "symbols": []
+  },
+  "rspamd_caught": false,
+  "sent_to": 0,
+  "spam_score": null
+ },
+ "tracking_pixel.eml::stranger-personal": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "pass",
+   "dkim_signed": false,
+   "dmarc": "pass",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "pass",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": false,
+   "claims_brand": false,
+   "date": "2026-11-02 21:50 (Mon)",
+   "display_name": "Picnic",
+   "freemail": false,
+   "from_addr": "no-reply@picnic.app",
+   "from_domain": "picnic.app",
+   "registrable_domain": "picnic.app",
+   "reply_domain": "",
+   "reply_to": "",
+   "return_path_domain": "picnic.app"
+  },
+  "floor": "review",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 0,
+  "hits": [
+   "eerste contact vanaf dit adres"
+  ],
+  "rspamd": {
+   "action": "",
+   "present": false,
+   "reject": null,
+   "score": null,
+   "symbols": []
+  },
+  "rspamd_caught": false,
+  "sent_to": 0,
+  "spam_score": null
+ },
+ "tracking_pixel.eml::two-way": {
+  "auth": {
+   "authserv": "mail.example.com",
+   "dkim": "pass",
+   "dkim_signed": false,
+   "dmarc": "pass",
+   "local_mta_injected": false,
+   "local_submission": false,
+   "spf": "pass",
+   "stamped": true,
+   "submitted_as": ""
+  },
+  "bulk": null,
+  "covered": [],
+  "facts": {
+   "brand_in_display": false,
+   "claims_brand": false,
+   "date": "2026-11-02 21:50 (Mon)",
+   "display_name": "Picnic",
+   "freemail": false,
+   "from_addr": "no-reply@picnic.app",
+   "from_domain": "picnic.app",
+   "registrable_domain": "picnic.app",
+   "reply_domain": "",
+   "reply_to": "",
+   "return_path_domain": "picnic.app"
+  },
+  "floor": "safe",
+  "hard": false,
+  "hard_hits": [],
+  "history_hits": 40,
+  "hits": [],
+  "rspamd": {
+   "action": "",
+   "present": false,
+   "reject": null,
+   "score": null,
+   "symbols": []
+  },
+  "rspamd_caught": false,
+  "sent_to": 3,
+  "spam_score": null
+ }
+}

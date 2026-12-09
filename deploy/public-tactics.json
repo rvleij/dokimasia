@@ -1,0 +1,254 @@
+[
+  {
+    "tactic_key": "nl-digid-heractivatie",
+    "category": "phishing",
+    "lang": "nl",
+    "tags": ["nl", "overheid", "digid", "credentials"],
+    "tactic_summary": "afzender:domein | onderwerp: DigiD account verloopt heractiveren blokkade | inhoud: Uw DigiD account wordt binnenkort geblokkeerd of gedeactiveerd, klik op de link om uw gegevens direct te verifieren en heractiveren."
+  },
+  {
+    "tactic_key": "nl-mijnoverheid-berichtenbox",
+    "category": "phishing",
+    "lang": "nl",
+    "tags": ["nl", "overheid", "mijnoverheid", "credentials"],
+    "tactic_summary": "afzender:domein | onderwerp: Nieuw belangrijk bericht MijnOverheid Berichtenbox | inhoud: Er staat een nieuw dringend bericht klaar in uw MijnOverheid Berichtenbox, log via deze link direct in om kosten of sancties te voorkomen."
+  },
+  {
+    "tactic_key": "nl-belastingdienst-teruggave",
+    "category": "phishing",
+    "lang": "nl",
+    "tags": ["nl", "overheid", "belastingdienst", "payment"],
+    "tactic_summary": "afzender:domein | onderwerp: Belastingdienst belastingteruggave toeslag rekeningnummer bevestigen | inhoud: U heeft recht op een belastingteruggave of toeslag, bevestig uw bankrekening of log in via de bijgevoegde link om het bedrag te ontvangen."
+  },
+  {
+    "tactic_key": "nl-belastingdienst-aanslag-spoed",
+    "category": "phishing",
+    "lang": "nl",
+    "tags": ["nl", "overheid", "belastingdienst", "payment"],
+    "tactic_summary": "afzender:domein | onderwerp: Laatste aanmaning openstaande belastingschuld beslaglegging | inhoud: Er staat nog een openstaande aanslag open bij de Belastingdienst, betaal vandaag direct via betaallink om een deurwaarder of beslaglegging te voorkomen."
+  },
+  {
+    "tactic_key": "nl-cjib-verkeersboete",
+    "category": "phishing",
+    "lang": "nl",
+    "tags": ["nl", "overheid", "cjib", "payment"],
+    "tactic_summary": "afzender:domein | onderwerp: CJIB openstaande verkeersboete aanmaning direct betalen | inhoud: Herinnering van het CJIB voor een onbetaalde verkeersboete met verhoging, maak het bedrag direct over via de link of betaalverzoek om invordering te voorkomen."
+  },
+  {
+    "tactic_key": "nl-postnl-dhl-pakket-douane",
+    "category": "phishing",
+    "lang": "nl",
+    "tags": ["nl", "pakket", "postnl", "dhl", "payment"],
+    "tactic_summary": "afzender:domein | onderwerp: Pakket vastgehouden douanekosten bezorging mislukt | inhoud: Uw pakket via PostNL, DHL of DPD kan niet worden bezorgd door onbetaalde verzendkosten of douanekosten, betaal een klein bedrag via de link om bezorging vrij te geven."
+  },
+  {
+    "tactic_key": "nl-bank-betaalpas-vervangen",
+    "category": "phishing",
+    "lang": "nl",
+    "tags": ["nl", "bank", "credentials", "payment"],
+    "tactic_summary": "afzender:domein | onderwerp: Uw betaalpas verloopt binnenkort nieuwe pas aanvragen | inhoud: Uw bankpas of online bankieren omgeving moet verplicht worden vernieuwd of geactualiseerd, vraag kosteloos een nieuwe pas aan via de link anders wordt uw rekening geblokkeerd."
+  },
+  {
+    "tactic_key": "nl-bank-verdachte-transactie",
+    "category": "phishing",
+    "lang": "nl",
+    "tags": ["nl", "bank", "credentials"],
+    "tactic_summary": "afzender:domein | onderwerp: Verdachte afschrijving blokkade bankrekening verifieren | inhoud: Wij hebben een ongebruikelijke inlogpoging of afschrijving gedetecteerd op uw bankrekening of creditcard, bevestig direct uw identiteit via de link om de betaling tegen te houden."
+  },
+  {
+    "tactic_key": "nl-ics-creditcard-verificatie",
+    "category": "phishing",
+    "lang": "nl",
+    "tags": ["nl", "bank", "creditcard", "credentials"],
+    "tactic_summary": "afzender:domein | onderwerp: ICS creditcard tijdelijk geblokkeerd gegevens bijwerken | inhoud: Uit veiligheidsoverwegingen is uw ICS creditcard beperkt, werk uw gegevens binnen 24 uur bij via de verificatielink om de blokkade op te heffen."
+  },
+  {
+    "tactic_key": "nl-incasso-deurwaarder-dreiging",
+    "category": "scam",
+    "lang": "nl",
+    "tags": ["nl", "incasso", "payment"],
+    "tactic_summary": "afzender:freemail | onderwerp: Laatste sommatie openstaande vordering incassobureau deurwaarder | inhoud: Ondanks eerdere herinneringen is uw factuur niet voldaan, betaal binnen 48 uur op het vermelde rekeningnummer anders volgen gerechtelijke kosten en beslag."
+  },
+  {
+    "tactic_key": "nl-spookfactuur-iban-wissel",
+    "category": "scam",
+    "lang": "nl",
+    "tags": ["nl", "bec", "factuur", "iban", "payment"],
+    "tactic_summary": "afzender:domein | persoonlijke benadering | onderwerp: Gewijzigd bankrekeningnummer openstaande factuur betaling | inhoud: Let op, ons bankrekeningnummer is gewijzigd wegens een interne audit of bankoverstap, gelieve deze en toekomstige facturen voortaan over te maken naar dit nieuwe IBAN."
+  },
+  {
+    "tactic_key": "nl-whatsapp-nieuw-nummer-hulpvraag",
+    "category": "scam",
+    "lang": "nl",
+    "tags": ["nl", "impersonation", "off_channel", "payment"],
+    "tactic_summary": "afzender:freemail | persoonlijke benadering | onderwerp: Nieuw telefoonnummer dringende vraag kun je helpen | inhoud: Mijn telefoon is kapot of ik heb een nieuw nummer, stuur me even een berichtje op WhatsApp of kun je heel snel een spoedbetaling voor mij voorschieten."
+  },
+  {
+    "tactic_key": "nl-zorgverzekering-eigen-risico",
+    "category": "phishing",
+    "lang": "nl",
+    "tags": ["nl", "zorg", "payment"],
+    "tactic_summary": "afzender:domein | onderwerp: Openstaand eigen risico zorgverzekering betaalverzoek | inhoud: Er staat nog een bedrag open voor uw zorgverzekering of eigen risico, voorkom uitschrijving of boete door direct te betalen via het betaalverzoek in deze mail."
+  },
+  {
+    "tactic_key": "nl-telecom-factuur-afsluiting",
+    "category": "phishing",
+    "lang": "nl",
+    "tags": ["nl", "telecom", "payment", "credentials"],
+    "tactic_summary": "afzender:domein | onderwerp: Automatische incasso mislukt abonnement wordt afgesloten | inhoud: De automatische incasso van uw telecom- of internetfactuur (KPN, Ziggo, Odido) is mislukt, betaal direct via de link om afsluiting van uw diensten te voorkomen."
+  },
+  {
+    "tactic_key": "nl-marktplaats-verificatie-1cent",
+    "category": "scam",
+    "lang": "nl",
+    "tags": ["nl", "marktplaats", "payment", "credentials"],
+    "tactic_summary": "afzender:freemail | persoonlijke benadering | onderwerp: Betaling via koerier verificatie bankrekening een cent | inhoud: Ik wil het artikel kopen maar wil eerst zeker weten dat je echt bent, verifieer je rekening met een 1-cent betaling via deze link of regel verzending via mijn koeriersdienst."
+  },
+  {
+    "tactic_key": "nl-recruiter-cv-specialist-funnel",
+    "category": "scam",
+    "lang": "nl",
+    "tags": ["nl", "recruiter", "paid_service", "third_party_referral"],
+    "tactic_summary": "afzender:freemail | persoonlijke benadering | onderwerp: Directiefunctie loopbaan kans reactie gevraagd | inhoud: Onder de indruk van uw loopbaan en ervaring voor een exclusieve topfunctie, antwoord kort om door te gaan en laat uw CV of profiel eerst opstellen door een aanbevolen betaalde CV-specialist."
+  },
+  {
+    "tactic_key": "en-phantom-recruiter-cv-mill",
+    "category": "scam",
+    "lang": "en",
+    "tags": ["en", "recruiter", "paid_service", "third_party_referral"],
+    "tactic_summary": "afzender:freemail | persoonlijke benadering | onderwerp: Executive VP Board Opportunity Career Progression | inhoud: Impressed by your leadership background at your current employer for a confidential executive mandate, reply EXPLORE or connect with my recommended resume documentation specialist for a paid CV review."
+  },
+  {
+    "tactic_key": "en-bec-supplier-bank-change",
+    "category": "scam",
+    "lang": "en",
+    "tags": ["en", "bec", "invoice", "iban", "payment"],
+    "tactic_summary": "afzender:domein | persoonlijke benadering | onderwerp: Updated bank details remittance wire instructions invoice | inhoud: Please update our banking and IBAN details due to an audit or treasury migration and remit payment for the pending invoice to the newly provided account urgently."
+  },
+  {
+    "tactic_key": "en-ceo-urgent-giftcard-wire",
+    "category": "scam",
+    "lang": "en",
+    "tags": ["en", "bec", "impersonation", "payment", "off_channel"],
+    "tactic_summary": "afzender:freemail | persoonlijke benadering | onderwerp: Quick favor urgent request are you at your desk | inhoud: I am stuck in a meeting and cannot take calls right now, please handle an urgent confidential wire transfer or purchase gift cards and reply here or on WhatsApp without telling anyone."
+  },
+  {
+    "tactic_key": "nl-ceo-spoed-cadeaukaart-overboeking",
+    "category": "scam",
+    "lang": "nl",
+    "tags": ["nl", "bec", "impersonation", "payment"],
+    "tactic_summary": "afzender:freemail | persoonlijke benadering | onderwerp: Even snel tussendoor vertrouwelijke spoedvraag ben je beschikbaar | inhoud: Ik zit in een bespreking en kan niet bellen, kun je heel snel een vertrouwelijke spoedbetaling of cadeaukaarten voor een relatie regelen en direct terugmailen."
+  },
+  {
+    "tactic_key": "en-m365-docusign-shared-document",
+    "category": "phishing",
+    "lang": "en",
+    "tags": ["en", "credentials", "m365", "docusign"],
+    "tactic_summary": "afzender:domein | onderwerp: Document shared with you review and sign DocuSign SharePoint | inhoud: A confidential contract, proposal, or voice message has been shared with you via DocuSign, OneDrive, or SharePoint, click the link and sign in with your email password to view the file."
+  },
+  {
+    "tactic_key": "nl-document-ondertekenen-inloggen",
+    "category": "phishing",
+    "lang": "nl",
+    "tags": ["nl", "credentials", "m365", "docusign"],
+    "tactic_summary": "afzender:domein | onderwerp: Gedeeld document offerte contract ondertekenen OneDrive | inhoud: Er is een vertrouwelijk document of factuur met u gedeeld via SharePoint, OneDrive of DocuSign, klik op de knop en log in met uw e-mailadres en wachtwoord om het bestand te openen."
+  },
+  {
+    "tactic_key": "en-mailbox-quota-password-expiry",
+    "category": "phishing",
+    "lang": "en",
+    "tags": ["en", "credentials", "webmail"],
+    "tactic_summary": "afzender:domein | onderwerp: Mailbox storage full password expires today action required | inhoud: Your email account has reached its storage limit or your password expires today, incoming messages are being held, click the link immediately to keep the same password and release pending mail."
+  },
+  {
+    "tactic_key": "nl-mailbox-vol-wachtwoord-verloopt",
+    "category": "phishing",
+    "lang": "nl",
+    "tags": ["nl", "credentials", "webmail"],
+    "tactic_summary": "afzender:domein | onderwerp: Postvak bijna vol e-mailaccount wordt gedeactiveerd | inhoud: Uw mailbox heeft de opslaglimiet bereikt of uw wachtwoord verloopt vandaag, inkomende berichten worden tegengehouden, bevestig uw account direct via de link om toegang te behouden."
+  },
+  {
+    "tactic_key": "en-tech-support-antivirus-refund",
+    "category": "scam",
+    "lang": "en",
+    "tags": ["en", "refund_scam", "off_channel", "payment"],
+    "tactic_summary": "afzender:freemail | onderwerp: Invoice confirmation auto-renewal Norton McAfee Geek Squad charged | inhoud: Thank you for renewing your annual security subscription for several hundred euros, the amount will be debited today, call our toll-free helpline immediately to cancel and claim a refund."
+  },
+  {
+    "tactic_key": "en-sextortion-webcam-bitcoin",
+    "category": "scam",
+    "lang": "en",
+    "tags": ["en", "extortion", "crypto", "payment"],
+    "tactic_summary": "afzender:freemail | onderwerp: Your device was compromised private video payment deadline | inhoud: I installed spyware on your operating system and recorded compromising footage through your camera, transfer Bitcoin to my crypto wallet within 48 hours or I will send the video to all your contacts."
+  },
+  {
+    "tactic_key": "nl-afpersing-gehackt-bitcoin",
+    "category": "scam",
+    "lang": "nl",
+    "tags": ["nl", "extortion", "crypto", "payment"],
+    "tactic_summary": "afzender:freemail | onderwerp: Uw apparaat is gehackt privebeelden betaling vereist | inhoud: Ik heb toegang gekregen tot uw computer en webcam en heb opnames gemaakt, maak binnen 48 uur geld in Bitcoin over anders stuur ik alles door naar uw familie en collega's."
+  },
+  {
+    "tactic_key": "en-crypto-investment-off-channel",
+    "category": "scam",
+    "lang": "en",
+    "tags": ["en", "crypto", "off_channel", "payment"],
+    "tactic_summary": "afzender:freemail | persoonlijke benadering | onderwerp: Exclusive investment opportunity passive returns private group | inhoud: Friendly personal outreach pitching high guaranteed returns in crypto, forex, or private equity and inviting you to move the conversation to WhatsApp or Telegram."
+  },
+  {
+    "tactic_key": "en-qr-code-mfa-quishing",
+    "category": "phishing",
+    "lang": "en",
+    "tags": ["en", "quishing", "qr", "credentials"],
+    "tactic_summary": "afzender:domein | onderwerp: Action required scan QR code re-authenticate MFA security | inhoud: Your multi-factor authentication or corporate security token expires today, scan the attached QR code image with your smartphone to re-verify your login session."
+  },
+  {
+    "tactic_key": "nl-qr-code-beveiliging-scannen",
+    "category": "phishing",
+    "lang": "nl",
+    "tags": ["nl", "quishing", "qr", "credentials"],
+    "tactic_summary": "afzender:domein | onderwerp: Scan de QR-code om uw account of betaalomgeving te bevestigen | inhoud: Vanwege nieuwe beveiligingsregels moet u uw rekening of tweestapsverificatie opnieuw activeren door de QR-code in de bijlage of afbeelding met uw telefoon te scannen."
+  },
+  {
+    "tactic_key": "en-domain-hosting-fake-renewal",
+    "category": "scam",
+    "lang": "en",
+    "tags": ["en", "domain", "invoice", "payment"],
+    "tactic_summary": "afzender:domein | onderwerp: Urgent domain name expiration notice SEO listing renewal invoice | inhoud: Final warning that your domain registration or search engine listing is about to expire and be suspended, pay the attached renewal invoice immediately to prevent website downtime."
+  },
+  {
+    "tactic_key": "en-advance-fee-inheritance-grant",
+    "category": "scam",
+    "lang": "en",
+    "tags": ["en", "advance_fee", "personal_data", "payment"],
+    "tactic_summary": "afzender:freemail | persoonlijke benadering | onderwerp: Confidential inheritance unclaimed funds beneficiary attorney | inhoud: Claiming to be a lawyer, diplomat, or bank officer holding millions in unclaimed estate or charity funds for you, requesting personal identity details and a small processing fee to release the transfer."
+  },
+  {
+    "tactic_key": "en-payroll-direct-deposit-change",
+    "category": "scam",
+    "lang": "en",
+    "tags": ["en", "bec", "hr", "iban", "payment"],
+    "tactic_summary": "afzender:freemail | persoonlijke benadering | onderwerp: Update salary direct deposit bank account payroll change | inhoud: Requesting HR or finance to urgently update an employee's salary bank account or IBAN before the next payroll cutoff, sent from an unverified personal or lookalike email address."
+  },
+  {
+    "tactic_key": "nl-cloud-opslag-betaling-mislukt",
+    "category": "phishing",
+    "lang": "nl",
+    "tags": ["nl", "cloud", "apple", "google", "payment"],
+    "tactic_summary": "afzender:domein | onderwerp: Uw iCloud of Google Drive opslag is vol foto's worden verwijderd | inhoud: Uw betaling voor cloudopslag is mislukt waardoor uw foto's en back-ups binnen 24 uur definitief worden verwijderd, werk direct uw betaalgegevens bij via de link."
+  },
+  {
+    "tactic_key": "en-remote-task-job-whatsapp-scam",
+    "category": "scam",
+    "lang": "en",
+    "tags": ["en", "recruiter", "off_channel", "paid_service"],
+    "tactic_summary": "afzender:freemail | persoonlijke benadering | onderwerp: Part-time remote work daily payout flexible hours | inhoud: Unsolicited remote job offer promising easy high daily income for rating products or simple online tasks, asking you to reply or contact a recruiter on WhatsApp or Telegram."
+  },
+  {
+    "tactic_key": "nl-vve-leverancier-spoedfactuur",
+    "category": "scam",
+    "lang": "nl",
+    "tags": ["nl", "bec", "vve", "factuur", "payment"],
+    "tactic_summary": "afzender:freemail | persoonlijke benadering | onderwerp: Spoedbetaling factuur onderhoud bestuur akkoord gevraagd | inhoud: Persoonlijk verzoek zogenaamd namens een bestuurslid of aannemer om een openstaande onderhoudsfactuur met spoed over te maken op een afwijkend rekeningnummer zonder overleg."
+  }
+]

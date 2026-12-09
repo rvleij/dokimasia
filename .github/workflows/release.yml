@@ -1,0 +1,230 @@
+name: Publish Container Images (GHCR)
+
+# Triggered only on main pushes, semver tags, or manual workflow_dispatch.
+# Intentionally no `schedule:` trigger (public-repo cron workflows auto-disable
+# after 60 days of inactivity; trigger workflow_dispatch externally if needed).
+on:
+  push:
+    branches: [main]
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  build:
+    if: github.event.repository.private == false
+    name: Build ${{ matrix.image.name }} (${{ matrix.platform.arch }})
+    runs-on: ${{ matrix.platform.runner }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - name: dokimasia
+            suffix: ""
+            file: deploy/Dockerfile
+            target: runtime
+          - name: dokimasia-extractor
+            suffix: "-extractor"
+            file: deploy/Dockerfile.extractor
+            target: runtime
+          - name: dokimasia-attested
+            suffix: "-attested"
+            file: deploy/Dockerfile
+            target: attested
+          - name: dokimasia-extractor-attested
+            suffix: "-extractor-attested"
+            file: deploy/Dockerfile.extractor
+            target: attested
+        platform:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run strict privacy & secrets audit before publish
+        run: python3 scripts/oss_privacy_audit.py --strict-export
+
+      - name: Compute version and attestation build args
+        id: attest
+        env:
+          IMAGE_NAME: ${{ matrix.image.name }}
+          IMAGE_TARGET: ${{ matrix.image.target }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import os
+          from dokimasia import __version__
+          from dokimasia.integrity import EXTRACTOR_FILES, build_manifest, file_manifest, manifest_sha
+
+          print(f"version={__version__}")
+          target = os.environ["IMAGE_TARGET"]
+          name = os.environ["IMAGE_NAME"]
+          args = []
+          if target == "attested":
+              if name == "dokimasia-attested":
+                  b = build_manifest(".")
+                  args.append(f"MANIFEST_SHA={manifest_sha(b)}")
+                  for comp in ("daemon", "plumbing", "health", "cards", "status", "watchdog"):
+                      args.append(f"MANIFEST_{comp.upper()}={b['components'][comp]['sha']}")
+              elif name == "dokimasia-extractor-attested":
+                  ext_sha = manifest_sha(file_manifest(".", EXTRACTOR_FILES))
+                  args.append(f"EXTRACTOR_SOURCE_SHA={ext_sha}")
+          print("build_args<<EOF_BUILD_ARGS")
+          for line in args:
+              print(line)
+          print("EOF_BUILD_ARGS")
+          PY
+
+      - name: Normalize lowercase image repository name
+        id: repo
+        env:
+          RAW_REPO: ${{ env.REGISTRY }}/${{ github.repository }}${{ matrix.image.suffix }}
+        run: echo "name=${RAW_REPO,,}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute image metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ steps.repo.outputs.name }}
+
+      - name: Build and push native ${{ matrix.platform.arch }} digest
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ${{ matrix.image.file }}
+          target: ${{ matrix.image.target }}
+          platforms: ${{ matrix.platform.platform }}
+          build-args: ${{ steps.attest.outputs.build_args }}
+          labels: |
+            ${{ steps.meta.outputs.labels }}
+            org.opencontainers.image.url=https://dokimasia.dev
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.attest.outputs.version }}
+          outputs: type=image,name=${{ steps.repo.outputs.name }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=${{ matrix.image.name }}-${{ matrix.platform.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image.name }}-${{ matrix.platform.arch }}
+
+      # Upload only a 0-byte digest marker (never an image tarball) with 1-day retention
+      # so artifact storage stays negligible well below the 500 MB GitHub Free ceiling.
+      - name: Export digest marker
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "invalid digest: $DIGEST" >&2; exit 1; }
+          mkdir -p /tmp/digests
+          touch "/tmp/digests/${DIGEST#sha256:}"
+
+      - name: Upload digest marker
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digests-${{ matrix.image.name }}_${{ matrix.platform.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    if: github.event.repository.private == false
+    needs: [build]
+    name: Merge multi-arch manifest (${{ matrix.image.name }})
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - name: dokimasia
+            suffix: ""
+          - name: dokimasia-extractor
+            suffix: "-extractor"
+          - name: dokimasia-attested
+            suffix: "-attested"
+          - name: dokimasia-extractor-attested
+            suffix: "-extractor-attested"
+    steps:
+      - name: Download digest markers
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: /tmp/digests
+          pattern: digests-${{ matrix.image.name }}_*
+          merge-multiple: true
+
+      - name: Normalize lowercase image repository name
+        id: repo
+        env:
+          RAW_REPO: ${{ env.REGISTRY }}/${{ github.repository }}${{ matrix.image.suffix }}
+        run: echo "name=${RAW_REPO,,}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata (${{ matrix.image.name }})
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ steps.repo.outputs.name }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-') }}
+            type=raw,value=edge,enable=${{ github.ref == 'refs/heads/main' }}
+            type=sha,prefix=sha-
+            type=raw,value=sha-${{ github.sha }}
+
+      - name: Create and push multi-arch manifest list
+        env:
+          IMAGE_REPO: ${{ steps.repo.outputs.name }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        working-directory: /tmp/digests
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          tag_args=()
+          first_tag=""
+          while IFS= read -r tag; do
+            if [ -n "$tag" ]; then
+              tag_args+=(-t "$tag")
+              [ -z "$first_tag" ] && first_tag="$tag"
+            fi
+          done <<< "$TAGS"
+          digest_args=()
+          for f in *; do
+            [[ "$f" =~ ^[0-9a-f]{64}$ ]] || { echo "unexpected digest file: $f" >&2; exit 1; }
+            digest_args+=("${IMAGE_REPO}@sha256:${f}")
+          done
+          [ "${#digest_args[@]}" -eq 2 ] || { echo "expected 2 arch digests, got ${#digest_args[@]}" >&2; exit 1; }
+          [ "${#tag_args[@]}" -gt 0 ] || { echo "no tags generated" >&2; exit 1; }
+          docker buildx imagetools create "${tag_args[@]}" "${digest_args[@]}"
+          docker buildx imagetools inspect "$first_tag"

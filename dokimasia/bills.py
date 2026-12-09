@@ -1,0 +1,86 @@
+"""Bill fields from the model, validated. A hallucinated amount or IBAN must not reach the digest."""
+from __future__ import annotations
+
+import re
+from datetime import date
+
+AMOUNT = re.compile(r"(\d{1,6})[.,](\d{2})")
+ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def valid_iban(iban: str) -> bool:
+    iban = (iban or "").replace(" ", "").upper()
+    if not re.fullmatch(r"[A-Z]{2}\d{2}[A-Z0-9]{10,30}", iban):
+        return False
+    digits = "".join(str(int(c, 36)) for c in iban[4:] + iban[:4])
+    return int(digits) % 97 == 1
+
+
+def format_iban(iban: str) -> str:
+    """Group a normalised IBAN into readable 4-character blocks (e.g. NL18 ABNA 0607 5865 08)."""
+    clean = re.sub(r"\s+", "", str(iban or "")).upper()
+    return " ".join(clean[i:i + 4] for i in range(0, len(clean), 4))
+
+
+def normalise_bill(raw: dict) -> dict:
+    out = {"payee": str(raw.get("payee", ""))[:80], "currency": "EUR", "due_date": "",
+           "invoice_no": str(raw.get("invoice_no", ""))[:40], "iban": "", "amount_cents": None}
+    m = AMOUNT.search(str(raw.get("amount", "")).replace(" ", ""))
+    if m:
+        out["amount_cents"] = int(m.group(1)) * 100 + int(m.group(2))
+    due = str(raw.get("due_date", "")).strip()
+    if ISO_DATE.match(due):
+        try:
+            date.fromisoformat(due)
+            out["due_date"] = due
+        except ValueError:
+            pass
+    iban = str(raw.get("iban", "")).replace(" ", "").upper()
+    out["iban"] = iban if valid_iban(iban) else ""
+    return out
+
+
+# Length is structural validation, not proof of account ownership. This scanner
+# performs no I/O; attachments are extracted exclusively in attachment_text's sandbox.
+IBAN_LENGTHS = dict(AD=24,AE=23,AL=28,AT=20,AZ=28,BA=20,BE=16,BG=22,BH=22,
+ BR=29,BY=28,CH=21,CR=22,CY=28,CZ=24,DE=22,DK=18,DO=28,EE=20,EG=29,ES=24,
+ FI=18,FO=18,FR=27,GB=22,GE=22,GI=23,GL=18,GR=27,GT=28,HR=21,HU=28,IE=22,
+ IL=23,IS=26,IT=27,IQ=23,JO=30,KW=30,KZ=20,LB=28,LC=32,LI=21,LT=20,LU=20,
+ LV=21,MC=27,MD=24,ME=22,MK=19,MR=27,MT=31,MU=30,NL=18,NO=15,PK=24,PL=28,
+ PS=29,PT=25,QA=29,RO=24,RS=22,SA=24,SC=31,SE=24,SI=19,SK=24,SM=27,ST=25,
+ SV=28,TL=23,TN=24,TR=26,UA=29,VA=22,VG=24,XK=20)
+
+def extract_body_ibans(body: str) -> list[dict]:
+    found = {}
+    for line in (body or '').splitlines():
+        text=line.upper()
+        for match in re.finditer(r'(?<![A-Z0-9])[A-Z]{2}[0-9]{2}',text):
+            n=IBAN_LENGTHS.get(match.group()[:2])
+            if not n:continue
+            chars=[];end=match.start()
+            for end in range(match.start(),len(text)):
+                c=text[end]
+                if c in ' \t':continue
+                if not c.isascii() or not c.isalnum():break
+                chars.append(c)
+                if len(chars)==n:break
+            iban=''.join(chars)
+            if len(iban)!=n or (end+1<len(text) and text[end+1].isascii() and text[end+1].isalnum()):continue
+            if valid_iban(iban):
+                item=found.setdefault(iban,dict(iban=iban,quoted=False,source='received_body'))
+                item['quoted'] |= line.lstrip().startswith('>')
+    return list(found.values())
+
+def payment_deviation(accounts, anchors, *, mailbox, from_addr, message_id):
+    approved={r['iban'] for r in anchors}
+    unknown=sorted({r['iban'] for r in accounts}-approved) if approved else []
+    uncertain=len(accounts)>1 or any(r['quoted'] for r in accounts)
+    return dict(mailbox=mailbox,from_addr=from_addr,message_id=message_id,
+                source=('received_attachment' if accounts and all(r.get('source') == 'received_attachment' for r in accounts)
+                        else 'received_mixed' if any(r.get('source') == 'received_attachment' for r in accounts)
+                        else 'received_body'),anchor_status='verified' if approved else 'missing',
+                anchors=sorted(approved),accounts=accounts,unknown_accounts=unknown,
+                changed=bool(unknown),uncertain=uncertain,
+                explanation=('onbekend IBAN tegenover geverifieerd betaalanker; rekeninghouder niet bewezen'
+                    + ('; meerdere/gequote accounts, context onzeker' if uncertain else '')) if unknown else
+                    ('geen geverifieerd betaalanker; wijziging niet vast te stellen' if not approved else 'geen onbekend IBAN'))

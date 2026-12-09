@@ -1,0 +1,354 @@
+# Dokimasia — Open-Source Docker Compose stack (PostgreSQL + pgvector only).
+#
+# Quick start (default profile — pulls prebuilt multi-arch GHCR images, zero Docker socket access):
+#   docker compose up -d
+#
+# Local build from source (developers / custom patches):
+#   docker compose -f compose.yaml -f compose.build.yaml up -d --build
+#
+# Optional hardened offline PDF/QR attachment extractor:
+#   DOKIMASIA_ATTACHMENT_EXTRACTION=1 docker compose --profile attachments up -d
+#
+# Optional operator integrity / watchdog / status stack (requires attested image):
+#   docker compose --profile operator up -d
+#
+# Production multi-container overrides (e.g., 1 container per mailbox, host-network
+# Tailscale/Traefik portal) layer cleanly via `docker compose -f compose.yaml -f compose.override.yaml ...`.
+name: dokimasia
+
+services:
+  postgres:
+    image: pgvector/pgvector:0.8.7-pg17-trixie@sha256:89947206f52eac3a9df9b663df7e76987cbdc623be6576b3a524953d568700d7
+    env_file:
+      - ${DOKIMASIA_ENV_FILE:-.env}
+    environment:
+      POSTGRES_DB: ${PGDATABASE:-dokimasia}
+      POSTGRES_USER: ${PGUSER:-dokimasia}
+      # POSTGRES_PASSWORD / PGPASSWORD must be set in .env
+    command:
+      - -c
+      - max_connections=40
+      - -c
+      - shared_buffers=256MB
+      - -c
+      - work_mem=32MB
+    volumes:
+      - dokimasia_pgdata:/var/lib/postgresql/data
+      - ./deploy/initdb/01-dokimasia.sql:/docker-entrypoint-initdb.d/01-dokimasia.sql:ro
+      - ./deploy/initdb/02-dokimasia-schema.sql:/docker-entrypoint-initdb.d/02-dokimasia-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-dokimasia} -d $${POSTGRES_DB:-dokimasia}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    restart: unless-stopped
+
+  # One-shot idempotent database bootstrap & migration runner:
+  # creates/syncs least-privilege `dokimasia_cards` + `dokimasia_research_ready` roles
+  # and applies ordered SQL migrations (001-baseline.sql and future 002+ upgrades).
+  migrate:
+    image: ${DOKIMASIA_IMAGE:-ghcr.io/rvleij/dokimasia:${DOKIMASIA_IMAGE_TAG:-1}}
+    env_file:
+      - ${DOKIMASIA_ENV_FILE:-.env}
+    environment:
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGDATABASE: ${PGDATABASE:-dokimasia}
+      PGUSER: ${PGUSER:-dokimasia}
+      DOKIMASIA_MIGRATE_COMMIT: ${DOKIMASIA_IMAGE_TAG:-v1.0.0}
+    entrypoint: ["python", "-m", "dokimasia.migrate"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    pids_limit: 64
+    mem_limit: 512m
+    ulimits:
+      core: 0
+    restart: "no"
+
+  dokimasia:
+    image: ${DOKIMASIA_IMAGE:-ghcr.io/rvleij/dokimasia:${DOKIMASIA_IMAGE_TAG:-1}}
+    env_file:
+      - ${DOKIMASIA_ENV_FILE:-.env}
+    environment:
+      DOKIMASIA_INSTANCE_CONFIG: /config/instance.toml
+      DOKIMASIA_STATE_DIR: /state
+      DOKIMASIA_ATTACHMENT_EXTRACTION: ${DOKIMASIA_ATTACHMENT_EXTRACTION:-0}
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGDATABASE: ${PGDATABASE:-dokimasia}
+      PGUSER: ${PGUSER:-dokimasia}
+    # Direct Python exec (no shell password interpolation; runner + baseline URL-quote PG* when DOKIMASIA_DSN is unset).
+    entrypoint: ["python", "-m", "dokimasia.runner"]
+    command: ["--instance", "/config/instance.toml"]
+    volumes:
+      - ${DOKIMASIA_CONFIG_DIR:-./config}:/config:ro
+      - dokimasia_state:/state
+      - attachment-channel:/run/dokimasia-extractor:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    pids_limit: 128
+    mem_limit: 1g
+    ulimits:
+      core: 0
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    restart: unless-stopped
+
+  ops:
+    image: ${DOKIMASIA_IMAGE:-ghcr.io/rvleij/dokimasia:${DOKIMASIA_IMAGE_TAG:-1}}
+    env_file:
+      - ${DOKIMASIA_ENV_FILE:-.env}
+    environment:
+      DOKIMASIA_INSTANCE_CONFIG: /config/instance.toml
+      DOKIMASIA_OPS_STATE: /state/ops
+      DOKIMASIA_STATE_DIR: /state
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGDATABASE: ${PGDATABASE:-dokimasia}
+      PGUSER: ${PGUSER:-dokimasia}
+    entrypoint: ["python", "-m", "dokimasia.ops"]
+    volumes:
+      - ${DOKIMASIA_CONFIG_DIR:-./config}:/config:ro
+      - dokimasia_state:/state
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-m", "dokimasia.ops", "--healthcheck"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    stop_grace_period: 120s
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    pids_limit: 128
+    mem_limit: 1g
+    ulimits:
+      core: 0
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    restart: unless-stopped
+
+  portal:
+    image: ${DOKIMASIA_IMAGE:-ghcr.io/rvleij/dokimasia:${DOKIMASIA_IMAGE_TAG:-1}}
+    # Least privilege: card_server uses only the dedicated `dokimasia_cards` PG role
+    # (DOKIMASIA_CARDS_PGPASSWORD or DOKIMASIA_CARDS_DSN), never writer PG*/DOKIMASIA_DSN.
+    # Set DOKIMASIA_PORTAL_ENV_FILE to a dedicated env file to keep writer secrets out of this container.
+    env_file:
+      - ${DOKIMASIA_PORTAL_ENV_FILE:-${DOKIMASIA_ENV_FILE:-.env}}
+    environment:
+      DOKIMASIA_INSTANCE_CONFIG: /config/instance.toml
+      DOKIMASIA_STATE_DIR: /state
+      DOKIMASIA_CARDS_PGHOST: postgres
+      DOKIMASIA_CARDS_PGPORT: "5432"
+      DOKIMASIA_CARDS_PGDATABASE: ${PGDATABASE:-dokimasia}
+    # Host exposure is loopback-only by default. For `tailscale` or `local_single_user`
+    # auth modes (which verify a 127.0.0.1 peer IP), run with `network_mode: host`
+    # via an override (see docs/hosting-tailscale.md).
+    ports:
+      - "127.0.0.1:${DOKIMASIA_PORTAL_PORT:-8793}:8793"
+    entrypoint: ["python", "-m", "dokimasia.card_server"]
+    command: ["--bind", "${DOKIMASIA_PORTAL_BIND:-0.0.0.0}", "--port", "8793"]
+    volumes:
+      - ${DOKIMASIA_CONFIG_DIR:-./config}:/config:ro
+      - dokimasia_state:/state:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8793/healthz',timeout=5).read()"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    pids_limit: 64
+    mem_limit: 512m
+    ulimits:
+      core: 0
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    restart: unless-stopped
+
+  # -------------------------------------------------------------------------
+  # Optional hardened offline attachment extractor (--profile attachments)
+  # -------------------------------------------------------------------------
+  attachment-extractor:
+    profiles: ["attachments"]
+    image: ${DOKIMASIA_EXTRACTOR_IMAGE:-ghcr.io/rvleij/dokimasia-extractor:${DOKIMASIA_IMAGE_TAG:-1}}
+    healthcheck:
+      test: ["CMD", "python", "-c", "from dokimasia.attachment_channel import extract_external; assert extract_external('pdf', b'')['status'] == 'invalid'"]
+      interval: 60s
+      timeout: 10s
+      start_period: 15s
+      retries: 3
+    user: "10001:10001"
+    network_mode: none
+    init: true
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+      - apparmor=docker-default
+      - seccomp=./deploy/seccomp-extractor.json
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    volumes:
+      - attachment-channel:/run/dokimasia-extractor
+    pids_limit: 32
+    mem_limit: 512m
+    memswap_limit: 512m
+    cpus: 1
+    ulimits:
+      core: 0
+      nofile: 64
+    logging:
+      driver: none
+    restart: unless-stopped
+
+  # -------------------------------------------------------------------------
+  # Optional operator monitoring & attestation (--profile operator)
+  # -------------------------------------------------------------------------
+  watchdog:
+    profiles: ["operator"]
+    image: ${DOKIMASIA_OPERATOR_IMAGE:-ghcr.io/rvleij/dokimasia-attested:${DOKIMASIA_IMAGE_TAG:-1}}
+    group_add:
+      - "${DOCKER_GID:-989}"
+    env_file:
+      - ${DOKIMASIA_ENV_FILE:-.env}
+    environment:
+      DOKIMASIA_INSTANCE_CONFIG: /config/instance.toml
+      DOKIMASIA_WATCHDOG_STATE: /state/watchdog
+      DOKIMASIA_STATE_DIR: /state
+    volumes:
+      # Docker socket is root-equivalent even when mounted :ro; opt-in only.
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ${DOKIMASIA_CONFIG_DIR:-./config}:/config:ro
+      - dokimasia_state:/state
+    entrypoint: ["python", "-m", "dokimasia.watchdog"]
+    healthcheck:
+      test: ["CMD", "python", "-m", "dokimasia.watchdog", "--healthcheck"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    pids_limit: 128
+    mem_limit: 512m
+    ulimits:
+      core: 0
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    restart: unless-stopped
+
+  status:
+    profiles: ["operator"]
+    image: ${DOKIMASIA_OPERATOR_IMAGE:-ghcr.io/rvleij/dokimasia-attested:${DOKIMASIA_IMAGE_TAG:-1}}
+    group_add:
+      - "${DOCKER_GID:-989}"
+    env_file:
+      - ${DOKIMASIA_ENV_FILE:-.env}
+    environment:
+      DOKIMASIA_INSTANCE_CONFIG: /config/instance.toml
+      DOKIMASIA_WATCHDOG_STATE: /state/watchdog
+      DOKIMASIA_OPS_STATE: /state/ops
+      # Always listen on container port 8794 even when host port DOKIMASIA_STATUS_PORT is customized.
+      DOKIMASIA_STATUS_PORT: "8794"
+    ports:
+      - "127.0.0.1:${DOKIMASIA_STATUS_PORT:-8794}:8794"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ${DOKIMASIA_CONFIG_DIR:-./config}:/config:ro
+      - dokimasia_state:/state:ro
+    entrypoint: ["python", "/app/scripts/dokimasia_status.py"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8794/healthz',timeout=8).read()"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    pids_limit: 128
+    mem_limit: 512m
+    ulimits:
+      core: 0
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    restart: unless-stopped
+
+volumes:
+  dokimasia_pgdata:
+  dokimasia_state:
+  attachment-channel:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: size=1m,mode=1777

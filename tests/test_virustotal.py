@@ -1,0 +1,327 @@
+"""Offline VT fixtures, actual request builder and scoped persistent accounting."""
+import contextlib
+import io
+import json
+from email.message import EmailMessage
+import pathlib
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+import urllib.error
+from dokimasia import actions, classify, features, policy, signals, virustotal as vt
+from tests._fake_store import Store
+
+FIX = pathlib.Path(__file__).parent / 'fixtures' / 'virustotal.json'
+
+
+def mail(text='https://bad.example/path?RESET_SECRET=token#fragment'):
+    msg = EmailMessage()
+    msg['From'] = 'Supplier <vendor@ordinary.example>'
+    msg['Subject'] = 'Document'
+    msg['Authentication-Results'] = 'mail.example.com; spf=pass; dkim=pass; dmarc=pass'
+    msg.set_content(text)
+    return msg
+
+
+class VTTest(unittest.TestCase):
+    def setUp(self):
+        self.s = Store(':memory:')
+        self.s.mailbox = 'robin@example.com'
+        self.fixtures = json.loads(FIX.read_text())
+        self.now = 1794900001
+
+    def tearDown(self):
+        self.s.close()
+
+    def lookup(self, msg=None, result='two', **kw):
+        def fake(host, key):
+            self.assertEqual(key, 'TEST_KEY')
+            return dict(self.fixtures[result], host=host)
+        with patch.object(vt, 'fetch', side_effect=fake) as fetch:
+            rows = vt.lookup(msg or mail(), self.s, api_key='TEST_KEY', now=self.now, **kw)
+        return rows, fetch
+
+    def sig(self, rows, **kwargs):
+        return signals.rule_signals(mail(), history_hits=10, personal_contact=False,
+                                    virustotal=rows, **kwargs)
+
+    def test_counts_need_both_thresholds(self):
+        for malicious, total, raises in [(0, 92, False), (1, 92, False), (2, 92, False),
+                                         (4, 20, False), (5, 92, False), (5, 51, False),
+                                         (5, 50, True), (9, 92, False), (10, 92, True),
+                                         (20, 90, True), (50, 90, True), (5, 0, False)]:
+            with self.subTest(count=(malicious, total)):
+                rows = [dict(status='ok', host='bad.example', malicious=malicious, total=total,
+                             suspicious=2)]
+                sig = self.sig(rows)
+                self.assertEqual((sig['floor'], sig['hard']), ('suspicious' if raises else 'safe', raises))
+                decision = policy.decide(classify.Verdict(verdict='safe'), sig)
+                self.assertEqual((decision.level, decision.action), (3, 'flag_and_move') if raises else (0, 'none'))
+                if not raises:
+                    self.assertFalse(any(h.startswith('virustotal:') for h in sig['hits']))
+                    self.assertIn(f'VT-telling onder drempel ({malicious}/{total}), geen bewijs', sig['vt_context'][0])
+
+    def test_explicit_human_trust_remains_context_only(self):
+        rows = [dict(status='ok', host='bad.example', malicious=20, total=90)]
+        human = self.sig(rows, relation={'kind': 'vertrouwd', 'kind_source': 'human'})
+        self.assertEqual((human['floor'], human['hard']), ('safe', False))
+        self.assertIn('expliciet vertrouwde relatie', human['vt_context'][0])
+        auto = self.sig(rows,
+                        relation={'kind': 'vertrouwd', 'kind_source': 'model', 'in_n': 100})
+        self.assertEqual((auto['floor'], auto['hard']), ('suspicious', True))
+
+    def test_production_incidents_and_sender_scoped_brand_infrastructure(self):
+        for sender, host, count, raises in [
+            ('sc-noreply@google.com', 'c.gle', 2, False),
+            ('notificaties@huispedia.nl', 'play.google.com', 1, False),
+            ('sc-noreply@google.com', 'c.gle', 80, False),
+            ('sc-noreply@google.com', 'play.google.com', 80, False),
+            ('sc-noreply@google.com', 'g.co', 80, False),
+            ('alerts@welcome.americanexpress.com', 'go.amex', 80, False),
+            ('alerts@welcome.americanexpress.com', 'mail.amex.com', 80, False),
+            ('user@gmail.com', 'c.gle', 80, True),
+            ('notificaties@huispedia.nl', 'play.google.com', 80, True),
+            ('a@tenant-one.github.io', 'tenant-two.github.io', 80, True),
+            ('a@example.nl', 'track.example.com', 80, False),
+        ]:
+            with self.subTest(sender=sender, host=host, count=count):
+                msg = mail('Meer informatie')
+                msg.replace_header('From', f'Test <{sender}>')
+                msg.add_alternative(f'<a href="https://{host}/example">Meer informatie</a>', subtype='html')
+                sig = signals.rule_signals(msg, history_hits=19, personal_contact=False,
+                    brand_domains={'Example': ('example.nl', 'example.com'), 'Hosting': ('github.io',)},
+                    virustotal=[dict(status='ok', host=host, malicious=count, total=92)])
+                decision = policy.decide(classify.Verdict(verdict='safe', confidence=.9, category='notification'), sig)
+                self.assertEqual((sig['floor'], sig['hard'], decision.action),
+                                 ('suspicious', True, 'flag_and_move') if raises else ('safe', False, 'none'))
+                if count == 80 and not raises:
+                    self.assertIn('eigen merk-/infradomein, geen bewijs', sig['vt_context'][0])
+
+    def test_never_lowers_existing_floor_or_hard_hit(self):
+        sig = signals.rule_signals(mail(), own_senders=('vendor@ordinary.example',),
+                                   personal_contact=False, virustotal=[dict(self.fixtures['zero'], host='bad.example')])
+        self.assertEqual(sig['floor'], 'suspicious')
+        self.assertIn('claimt een eigen adres', sig['hard_hits'])
+
+    def test_cache_ttl_scope_and_decision_not_cached(self):
+        rows, fetch = self.lookup()
+        self.assertEqual(fetch.call_count, 1)
+        again, fetch = self.lookup()
+        self.assertFalse(fetch.called)
+        self.assertTrue(again[0]['cached'])
+        self.assertEqual(self.sig(again, relation={'kind': 'vertrouwd', 'kind_source': 'human'})['floor'], 'safe')
+        self.s.mailbox = 'other@example.org'
+        self.assertIsNone(self.s.vt_cached('bad.example', now=self.now))
+        self.s.mailbox = 'robin@example.com'
+        self.assertIsNotNone(self.s.vt_cached('bad.example', now=self.now + vt.HOST_TTL - 1))
+        self.assertIsNone(self.s.vt_cached('bad.example', now=self.now + vt.HOST_TTL))
+
+    def test_three_hosts_own_domain_and_private_hosts(self):
+        msg = mail('https://example.com/x https://a.example.com https://127.0.0.1/x https://a.local/x ' +
+                   ' '.join('https://'+h for h in ['a.example', 'a.example', 'b.example', 'c.example', 'd.example']))
+        rows, fetch = self.lookup(msg, own_domain='example.com')
+        self.assertEqual(fetch.call_count, 3)
+        self.assertEqual({r['host'] for r in rows}, {'a.example', 'b.example', 'c.example'})
+
+    def test_plain_html_shared_parser_no_attachment(self):
+        msg = mail()
+        msg.add_alternative('<a href="https://html.example/a?secret=secret">open</a>', subtype='html')
+        msg.add_attachment(b'https://attachment.example/x', maintype='text', subtype='plain', filename='a.txt')
+        links = features.extract_links(msg, include_plain=True)
+        self.assertEqual(len(links), 2)
+        self.assertEqual(len(features.extract_links(msg)), 1)  # existing default unchanged
+
+    def test_built_request_never_contains_query_tokens_path_or_credentials(self):
+        value = 'https://user:password@bad.example/reset/abc?RESET_SECRET=token#frag'
+        domain = vt.request_url(vt.public_host(value))
+        url_id = vt.request_url(value, kind='url')
+        self.assertEqual(domain, vt.BASE+'domains/bad.example')
+        self.assertRegex(url_id, r'/urls/[0-9a-f]{64}$')
+        self.assertEqual(url_id, vt.request_url('https://bad.example/reset/abc?different=secret', kind='url'))
+        for request in (domain, url_id):
+            for private in ('?', 'RESET_SECRET', 'token', 'password', 'user', 'reset', 'abc', 'frag'):
+                self.assertNotIn(private, request)
+        self.assertEqual(vt.normalized_url(value), 'https://bad.example/reset/abc')
+
+    def test_actual_get_transport_pinned_timeout_no_redirects(self):
+        payload = {'data': {'attributes': {'last_analysis_stats': {'malicious': 2, 'harmless': 70}}}}
+        response = unittest.mock.MagicMock()
+        response.__enter__.return_value.read.return_value = json.dumps(payload).encode()
+        with patch('urllib.request.OpenerDirector.open', return_value=response) as op:
+            row = vt._fetch_http('bad.example', 'TEST_KEY')
+        request = op.call_args.args[0]
+        self.assertEqual(request.full_url, vt.BASE+'domains/bad.example')
+        self.assertEqual(request.get_method(), 'GET')
+        self.assertIsNone(request.data)
+        self.assertEqual(op.call_args.kwargs['timeout'], 2)
+        self.assertEqual(row['malicious'], 2)
+        self.assertIsNone(vt.NoRedirect().redirect_request(None, None, None, None, None))
+
+    def test_failure_fixtures_fail_open_count_and_quota_one_operator_alert(self):
+        for label in ('unknown', 'timeout', 'quota'):
+            with self.subTest(label=label):
+                host = label+'.example'
+                rows, _ = self.lookup(mail('https://'+host), result=label)
+                self.assertEqual(rows[0]['status'], self.fixtures[label]['status'])
+                self.assertEqual(self.sig(rows)['floor'], 'safe')
+        alerts = self.s._rows('SELECT * FROM alerts')
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0]['mailbox'], 'robin@example.com')
+        self.assertEqual(self.s.vt_reserve(now=self.now), 'disabled')
+        self.s.vt_disable(self.now+3600, 'api_429', now=self.now)
+        self.assertEqual(len(self.s._rows('SELECT * FROM alerts')), 1)
+        self.assertEqual(len(self.s._rows('SELECT * FROM vt_metrics')), 3)
+
+    def test_transport_errors(self):
+        for exc, expected in [(TimeoutError(), 'timeout'),
+                              (urllib.error.HTTPError(vt.BASE, 404, '', {}, None), 'unknown'),
+                              (urllib.error.HTTPError(vt.BASE, 429, '', {}, None), 'quota'),
+                              (urllib.error.HTTPError(vt.BASE, 503, '', {}, None), 'api_error')]:
+            with patch('urllib.request.OpenerDirector.open', side_effect=exc):
+                self.assertEqual(vt._fetch_http('bad.example', 'TEST')['status'], expected)
+
+    def test_quota_windows_persist_no_wait_no_extra_requests(self):
+        for _ in range(4):
+            self.assertEqual(self.s.vt_reserve(now=self.now), 'ok')
+        self.assertEqual(self.s.vt_reserve(now=self.now), 'quota')
+        self.assertEqual(self.s.vt_reserve(now=self.now), 'disabled')
+        self.assertEqual(len(self.s._rows('SELECT * FROM alerts')), 1)
+        self.assertEqual(self.s.vt_reserve(now=self.now + 59), 'disabled')
+        self.assertEqual(self.s.vt_reserve(now=self.now + 60), 'ok')
+        self.assertEqual(sorted(r['n'] for r in self.s._rows('SELECT n FROM vt_counts')), [1, 4, 5, 5])
+
+    def test_day_and_month_limit(self):
+        for prefix, limit in [('day:', 500), ('month:', 15500)]:
+            s = Store(':memory:'); s.mailbox = 'robin@example.com'
+            bucket = next(w[0] for w in vt.windows(self.now) if w[0].startswith(prefix))
+            s._write('INSERT INTO vt_counts(bucket,n) VALUES(?,?)', (bucket, limit))
+            self.assertEqual(s.vt_reserve(now=self.now), 'quota')
+            self.assertEqual(s._rows('SELECT n FROM vt_counts WHERE bucket=?', (bucket,))[0]['n'], limit)
+            s.close()
+
+    def test_durable_quota_under_concurrent_mailboxes(self):
+        from concurrent.futures import ThreadPoolExecutor
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(pathlib.Path(directory) / 'vt.db')
+            seed = Store(path); seed.close()
+            def reserve(i):
+                s = Store(path); s.mailbox = f'box{i}@example.org'
+                try:
+                    return s.vt_reserve(now=self.now)
+                finally:
+                    s.close()
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                statuses = list(pool.map(reserve, range(8)))
+            self.assertEqual(statuses.count('ok'), 4)
+            reopened = Store(path); reopened.mailbox = 'new@example.org'
+            self.assertEqual(reopened.vt_reserve(now=self.now), 'disabled')
+            alerts = reopened._rows('SELECT * FROM alerts')
+            self.assertEqual(len(alerts), 1)
+            self.assertEqual(alerts[0]['mailbox'], 'robin@example.com')
+            self.assertEqual(alerts[0]['kind'], 'ops')
+            reopened.vt_cache_put('bad.example', dict(self.fixtures['two'], host='bad.example'), now=self.now, ttl=vt.HOST_TTL)
+            reopened.close()
+            reopened = Store(path); reopened.mailbox = 'new@example.org'
+            self.assertEqual(reopened.vt_cached('bad.example', now=self.now)['malicious'], 2)
+            reopened.close()
+
+    def test_real_process_uid_unknown_and_human_trusted_same_malicious_link(self):
+        import sys
+        sys.path.insert(0, str(pathlib.Path(__file__).parent))
+        from gap_fixtures import config, Box, FrozenBaseline
+        from dokimasia import main
+        model = classify.Verdict(verdict='safe', confidence=.9, category='notification', reasons=['TEST model safe'])
+        for trusted in (False, True):
+            s = Store(':memory:'); cfg = config(); s.mailbox = cfg.imap.mailbox
+            s.set_uidvalidity(cfg.imap.mailbox, 1)
+            box = Box(mail().as_bytes(), history=40)
+            rel = {'kind': 'vertrouwd', 'kind_source': 'human'} if trusted else {}
+            base = FrozenBaseline(rel)
+            with patch.dict('os.environ', {'VIRUSTOTAL_API_KEY': 'TEST_KEY'}), patch.object(vt, 'fetch', side_effect=lambda h, k: dict(status='ok', host=h, malicious=20, total=90)), patch.object(classify, 'call', return_value=model), patch.object(classify, 'api_key_from_env', return_value='TEST'), contextlib.redirect_stdout(io.StringIO()):
+                main.process_uid(cfg, s, box, 1, dry_run=False, baseline=base)
+            evidence = json.loads(s._rows('SELECT decision_evidence FROM mail')[0]['decision_evidence'])
+            self.assertEqual(evidence['floor'], 'safe' if trusted else 'suspicious')
+            self.assertEqual(evidence['hard'], not trusted)
+            self.assertTrue(any(h.startswith('virustotal:') for h in evidence['vt_context' if trusted else 'hard_hits']))
+            self.assertFalse(any(c[0] in ('COPY', 'GUARDED_EXPUNGE') for c in box.calls))
+            s.close()
+
+    def test_disabled_without_key_no_network_no_store(self):
+        with patch.object(vt, 'fetch') as fetch:
+            self.assertEqual(vt.lookup(mail(), None, api_key=''), [])
+        fetch.assert_not_called()
+
+    def test_alert_has_explicit_vt_line_even_model_agrees(self):
+        sig = self.sig([dict(status='ok', host='bad.example', malicious=20, total=90)])
+        verdict = classify.Verdict(verdict='suspicious', reasons=['model says suspicious'])
+        decision = policy.decide(verdict, sig)
+        text = actions.alert_text(decision=decision, facts=dict(sig['facts'], subject='Doc'),
+                                  verdict=verdict, done={}, folder='AI Reviewed', signals=sig)
+        self.assertIn('🦠 virustotal: bad.example 20/90 malicious', text)
+
+    def test_low_count_is_visible_in_alert_but_not_in_model_prompt(self):
+        import sys
+        sys.path.insert(0, str(pathlib.Path(__file__).parent))
+        from gap_fixtures import config, Box, FrozenBaseline
+        from dokimasia import main
+        cfg = config()
+        self.s.mailbox = cfg.imap.mailbox
+        self.s.set_uidvalidity(cfg.imap.mailbox, 1)
+        box = Box(mail().as_bytes(), history=40)
+        result = dict(status='ok', host='bad.example', malicious=2, total=92)
+        verdict = classify.Verdict(verdict='suspicious', reasons=['TEST independent reason'])
+        with patch.object(vt, 'lookup', return_value=[result]), patch.object(classify, 'call', return_value=verdict) as model, patch.object(classify, 'api_key_from_env', return_value='TEST'), contextlib.redirect_stdout(io.StringIO()):
+            main.process_uid(cfg, self.s, box, 1, dry_run=False, baseline=FrozenBaseline({}))
+        self.assertNotIn('virustotal:', model.call_args.args[1])
+        text, = self.s._rows('SELECT text FROM alerts')
+        self.assertIn('VT count below threshold (2/92), not proof', text['text'])
+
+    def test_hard_process_deadline_reaps_stalled_transport(self):
+        import subprocess
+        import sys
+        real_run = subprocess.run
+        observed = {}
+        def stall(args, **kwargs):
+            self.assertNotIn('TEST_SECRET_KEY', repr(args))
+            self.assertNotIn('TEST_SECRET_KEY', repr(kwargs['env']))
+            observed['timeout'] = kwargs['timeout']
+            # Exercise real subprocess timeout/kill/reap, no actual HTTP/DNS.
+            return real_run([sys.executable, '-I', '-c', 'import time; time.sleep(20)'], **kwargs)
+        with patch.object(vt.subprocess, 'run', side_effect=stall):
+            started = time.monotonic()
+            result = vt.fetch('bad.example', 'TEST_SECRET_KEY')
+            elapsed = time.monotonic() - started
+        self.assertEqual(result['status'], 'timeout')
+        self.assertEqual(observed['timeout'], 1.8)
+        self.assertLess(elapsed, 2.4)
+
+    def test_busy_transport_does_not_consume_quota(self):
+        with patch.object(vt, '_SLOTS') as slots, patch.object(self.s, 'vt_reserve') as reserve:
+            slots.acquire.return_value = False
+            rows = vt.lookup(mail(), self.s, api_key='TEST_KEY', now=self.now)
+        self.assertEqual(rows[0]['status'], 'busy')
+        reserve.assert_not_called()
+        self.assertEqual(self.s._rows('SELECT * FROM vt_counts'), [])
+
+    def test_late_quota_disables_before_next_host_lookup(self):
+        with patch.object(vt, 'fetch', side_effect=lambda h, k: (time.sleep(.06) or {'host': h, 'status': 'quota'})), patch.object(vt, 'TIMEOUT', .01):
+            first = vt.lookup(mail(), self.s, api_key='TEST', now=self.now)
+            self.assertEqual(first[0]['status'], 'timeout')
+            time.sleep(.1)
+        with patch.object(vt, 'fetch') as fetch:
+            next_rows = vt.lookup(mail('https://other.example'), self.s, api_key='TEST', now=self.now+1)
+        fetch.assert_not_called()
+        self.assertEqual(next_rows[0]['status'], 'disabled')
+        self.assertEqual(len(self.s._rows('SELECT * FROM alerts')), 1)
+
+    def test_poll_bound_when_transport_stalls(self):
+        with patch.object(vt, 'fetch', side_effect=lambda h, k: (time.sleep(.25) or dict(self.fixtures['two'], host=h))), patch.object(vt, 'TIMEOUT', .02):
+            start = time.monotonic()
+            rows = vt.lookup(mail(), self.s, api_key='TEST', now=self.now)
+            elapsed = time.monotonic()-start
+        self.assertLess(elapsed, .15)
+        self.assertEqual(rows[0]['status'], 'timeout')
+
+from tests.instance_fixture import module_hooks as _inst_hooks
+setUpModule, tearDownModule = _inst_hooks()

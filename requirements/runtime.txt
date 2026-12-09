@@ -1,0 +1,10 @@
+# Hash-pinned runtime Python dependencies for Dokimasia (compiled from source against system libpq5).
+# Regenerate hashes from https://pypi.org/pypi/psycopg2/<version>/json when upgrading.
+psycopg2==2.9.13 \
+    --hash=sha256:d36784fc2dae69523ba4b79c7d1d1b4d6e83e87836874f111262f4db940b16a6 \
+    --hash=sha256:7d48416f6a4823ada9b33771085331b842b553df88435701bff5ddb4469905de \
+    --hash=sha256:d16e7a5f5e400ac51ca953d42255804eff6c8a9650b1a2074f6ca6261d740382 \
+    --hash=sha256:10f7408b34412e8c0d4f8b1565541f1d651b1d00447857e5d8561b38f5c1a738 \
+    --hash=sha256:165e25c1b0e616a1f28080c5c68bd2dc015051d83c90240b2171d3e76ca2b5ff \
+    --hash=sha256:a6f54fd8e0024f35240866b5dfff9ead2a0dbd33b8096eec438bc6093412842d \
+    --hash=sha256:0d2fc7eedfaca0586dcf1476454598428d0d8471d3b5cb55f92015a5f9d0af40

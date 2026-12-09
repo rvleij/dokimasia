@@ -1,0 +1,54 @@
+# Hosting the Dokimasia Portal Behind a Reverse Proxy (`forward_auth`)
+
+`forward_auth` integrates Dokimasia with reverse proxies that enforce authentication at the edge—such as Traefik + Authentik, Authelia, Caddy, or Cloudflare Access.
+
+## 1. Configure `instance.toml`
+
+Pin the exact proxy IP/CIDR (`trusted_proxy_ips`) and/or a dedicated mTLS client certificate (`proxy_cert_sha256`), plus the exact header injected by your proxy (`uid_header`):
+
+```toml
+[instance]
+public_url = "https://dokimasia.example.com"
+secrets_file = "/etc/dokimasia/secrets.env"
+
+[portal]
+enabled = true
+bind = "0.0.0.0"
+port = 8793
+auth_mode = "forward_auth"
+
+[portal.forward_auth]
+issuer = "https://id.example.com"
+provider = "dokimasia-forward-auth"
+uid_header = "X-Authentik-Uid"          # e.g. Remote-User for Authelia / Caddy
+trusted_proxy_ips = ["192.0.2.10"]      # exact reverse proxy IP or CIDR
+# proxy_cert_sha256 = "<64-hex-leaf-cert-sha256>"  # optional mTLS pin (requires TLS listener with ssl.CERT_REQUIRED)
+
+[portal.principals.alice]
+subject_env = "DOKIMASIA_SUBJECT_ALICE"
+mailboxes = ["alice", "kid"]
+
+[portal.principals.bob]
+subject_env = "DOKIMASIA_SUBJECT_BOB"
+mailboxes = ["bob"]
+```
+
+Store opaque subject identifiers in your secrets file (never inline in `instance.toml`):
+
+```dotenv
+DOKIMASIA_SUBJECT_ALICE=<opaque-idp-uid-for-alice>
+DOKIMASIA_SUBJECT_BOB=<opaque-idp-uid-for-bob>
+```
+
+## 2. Reverse Proxy Requirements
+
+1. **Strip untrusted headers**: Your proxy must strip any client-supplied `uid_header` before invoking ForwardAuth and set it strictly from the verified IdP session.
+2. **Preserve `Origin` and cookies**: Forward `Origin` and `Cookie` headers unchanged; Dokimasia enforces exact `Origin` matching against `instance.public_url` plus signed double-submit CSRF tokens (`__Host-dokimasia-csrf`).
+3. **Disable access logging for signed card links** if legacy `/c/` links are enabled (default retired in portal mode).
+4. **mTLS cert pinning**: If `proxy_cert_sha256` is configured, the Dokimasia portal listener must terminate TLS with client-certificate verification (`ssl.CERT_REQUIRED`); plain HTTP connections fail closed with `401`.
+
+## Security Guarantees
+
+- Connections from any IP not in `trusted_proxy_ips` (or without the pinned mTLS client cert when `proxy_cert_sha256` is configured) receive HTTP `401`.
+- If both `trusted_proxy_ips` and `proxy_cert_sha256` are configured, **both** checks must succeed.
+- Missing or unmapped subjects receive empty mailbox scope (fail closed).

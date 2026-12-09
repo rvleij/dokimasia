@@ -1,0 +1,107 @@
+[
+  {
+    "tactic_key": "en-phantom-recruiter-cv-mill",
+    "category": "scam",
+    "lang": "en",
+    "tags": ["en", "recruiter", "paid_service", "third_party_referral"],
+    "tactic_summary": "sender:freemail | personal outreach | subject: Executive VP Board Opportunity Career Progression | content: Impressed by your leadership background at your current employer for a confidential executive mandate, reply EXPLORE or connect with my recommended resume documentation specialist for a paid CV review."
+  },
+  {
+    "tactic_key": "en-bec-supplier-bank-change",
+    "category": "scam",
+    "lang": "en",
+    "tags": ["en", "bec", "invoice", "iban", "payment"],
+    "tactic_summary": "sender:domain | personal outreach | subject: Updated bank details remittance wire instructions invoice | content: Please update our banking and IBAN details due to an audit or treasury migration and remit payment for the pending invoice to the newly provided account urgently."
+  },
+  {
+    "tactic_key": "en-ceo-urgent-giftcard-wire",
+    "category": "scam",
+    "lang": "en",
+    "tags": ["en", "bec", "impersonation", "payment", "off_channel"],
+    "tactic_summary": "sender:freemail | personal outreach | subject: Quick favor urgent request are you at your desk | content: I am stuck in a meeting and cannot take calls right now, please handle an urgent confidential wire transfer or purchase gift cards and reply here or on WhatsApp without telling anyone."
+  },
+  {
+    "tactic_key": "en-m365-docusign-shared-document",
+    "category": "phishing",
+    "lang": "en",
+    "tags": ["en", "credentials", "m365", "docusign"],
+    "tactic_summary": "sender:domain | subject: Document shared with you review and sign DocuSign SharePoint | content: A confidential contract, proposal, or voice message has been shared with you via DocuSign, OneDrive, or SharePoint, click the link and sign in with your email password to view the file."
+  },
+  {
+    "tactic_key": "en-mailbox-quota-password-expiry",
+    "category": "phishing",
+    "lang": "en",
+    "tags": ["en", "credentials", "webmail"],
+    "tactic_summary": "sender:domain | subject: Mailbox storage full password expires today action required | content: Your email account has reached its storage limit or your password expires today, incoming messages are being held, click the link immediately to keep the same password and release pending mail."
+  },
+  {
+    "tactic_key": "en-tech-support-antivirus-refund",
+    "category": "scam",
+    "lang": "en",
+    "tags": ["en", "refund_scam", "off_channel", "payment"],
+    "tactic_summary": "sender:freemail | subject: Invoice confirmation auto-renewal Norton McAfee Geek Squad charged | content: Thank you for renewing your annual security subscription for several hundred dollars or euros, the amount will be debited today, call our toll-free helpline immediately to cancel and claim a refund."
+  },
+  {
+    "tactic_key": "en-sextortion-webcam-bitcoin",
+    "category": "scam",
+    "lang": "en",
+    "tags": ["en", "extortion", "crypto", "payment"],
+    "tactic_summary": "sender:freemail | subject: Your device was compromised private video payment deadline | content: I installed spyware on your operating system and recorded compromising footage through your camera, transfer Bitcoin to my crypto wallet within 48 hours or I will send the video to all your contacts."
+  },
+  {
+    "tactic_key": "en-crypto-investment-off-channel",
+    "category": "scam",
+    "lang": "en",
+    "tags": ["en", "crypto", "off_channel", "payment"],
+    "tactic_summary": "sender:freemail | personal outreach | subject: Exclusive investment opportunity passive returns private group | content: Friendly personal outreach pitching high guaranteed returns in crypto, forex, or private equity and inviting you to move the conversation to WhatsApp or Telegram."
+  },
+  {
+    "tactic_key": "en-qr-code-mfa-quishing",
+    "category": "phishing",
+    "lang": "en",
+    "tags": ["en", "quishing", "qr", "credentials"],
+    "tactic_summary": "sender:domain | subject: Action required scan QR code re-authenticate MFA security | content: Your multi-factor authentication or corporate security token expires today, scan the attached QR code image with your smartphone to re-verify your login session."
+  },
+  {
+    "tactic_key": "en-domain-hosting-fake-renewal",
+    "category": "scam",
+    "lang": "en",
+    "tags": ["en", "domain", "invoice", "payment"],
+    "tactic_summary": "sender:domain | subject: Urgent domain name expiration notice SEO listing renewal invoice | content: Final warning that your domain registration or search engine listing is about to expire and be suspended, pay the attached renewal invoice immediately to prevent website downtime."
+  },
+  {
+    "tactic_key": "en-advance-fee-inheritance-grant",
+    "category": "scam",
+    "lang": "en",
+    "tags": ["en", "advance_fee", "personal_data", "payment"],
+    "tactic_summary": "sender:freemail | personal outreach | subject: Confidential inheritance unclaimed funds beneficiary attorney | content: Claiming to be a lawyer, diplomat, or bank officer holding millions in unclaimed estate or charity funds for you, requesting personal identity details and a small processing fee to release the transfer."
+  },
+  {
+    "tactic_key": "en-payroll-direct-deposit-change",
+    "category": "scam",
+    "lang": "en",
+    "tags": ["en", "bec", "hr", "iban", "payment"],
+    "tactic_summary": "sender:freemail | personal outreach | subject: Update salary direct deposit bank account payroll change | content: Requesting HR or finance to urgently update an employee's salary bank account or IBAN before the next payroll cutoff, sent from an unverified personal or lookalike email address."
+  },
+  {
+    "tactic_key": "en-remote-task-job-whatsapp-scam",
+    "category": "scam",
+    "lang": "en",
+    "tags": ["en", "recruiter", "off_channel", "paid_service"],
+    "tactic_summary": "sender:freemail | personal outreach | subject: Part-time remote work daily payout flexible hours | content: Unsolicited remote job offer promising easy high daily income for rating products or simple online tasks, asking you to reply or contact a recruiter on WhatsApp or Telegram."
+  },
+  {
+    "tactic_key": "en-parcel-customs-delivery-fee",
+    "category": "phishing",
+    "lang": "en",
+    "tags": ["en", "parcel", "dhl", "ups", "fedex", "payment"],
+    "tactic_summary": "sender:domain | subject: Delivery failed package held customs fee required | content: Your parcel via DHL, FedEx, UPS, or national postal service could not be delivered due to unpaid customs duties or incomplete address details, pay a small fee via the link to release delivery."
+  },
+  {
+    "tactic_key": "en-bank-unusual-login-alert",
+    "category": "phishing",
+    "lang": "en",
+    "tags": ["en", "bank", "credentials"],
+    "tactic_summary": "sender:domain | subject: Unusual login attempt account temporarily restricted verify identity | content: We detected an unauthorized sign-in or suspicious transaction on your bank account or credit card, verify your identity immediately via the attached link to avoid permanent suspension."
+  }
+]

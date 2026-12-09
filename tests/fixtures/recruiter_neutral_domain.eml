@@ -1,0 +1,26 @@
+Return-Path: <sarah.devries@hr-solutions.nl>
+Received: from mail-sor-f41.google.com (mail-sor-f41.google.com [209.85.220.41])
+	by mail.example.com (Postcow) with ESMTPS id 4XyZ12
+	for <robin@example.com>; Mon, 2 Nov 2026 09:14:02 +0100 (CET)
+Authentication-Results: mail.example.com;
+	spf=pass smtp.mailfrom=gmail.com;
+	dkim=pass header.d=gmail.com;
+	dmarc=pass header.from=gmail.com
+From: "Sarah de Vries | Talent Acquisition ABN AMRO" <sarah.devries@hr-solutions.nl>
+Reply-To: sarah.devries@hr-solutions.nl
+To: robin@example.com
+Subject: Uw sollicitatie bij ABN AMRO - CV nodig voor 12 november
+Date: Mon, 2 Nov 2026 09:13:58 +0100
+Message-ID: <CAF1x2fake-recruiter-0001@mail.hr-solutions.nl>
+MIME-Version: 1.0
+Content-Type: text/plain; charset="utf-8"
+X-Spamd-Result: default: False [1.20 / 15.00]
+
+Goedemiddag,
+
+Naar aanleiding van uw profiel op LinkedIn willen wij u uitnodigen voor een kennismaking
+bij ABN AMRO. Kunt u voor vrijdag 12 november uw CV en een kopie van uw paspoort sturen?
+
+Met vriendelijke groet,
+Sarah de Vries
+Talent Acquisition | ABN AMRO

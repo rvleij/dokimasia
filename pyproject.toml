@@ -1,0 +1,65 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dokimasia"
+version = "1.0.0"
+description = "Self-hosted AI + deterministic IMAP email security reviewer with PostgreSQL + pgvector baselines"
+readme = "README.md"
+license = {text = "AGPL-3.0-or-later"}
+authors = [
+    {name = "Robin Vleij", email = "robin@dokimasia.dev"},
+]
+requires-python = ">=3.12"
+# Note: Docker builds compile `psycopg2` from source via requirements/runtime.txt against
+# system libpq5 so Debian security upgrades patch OpenSSL/libpq automatically.
+dependencies = [
+    "psycopg2-binary>=2.9.13",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Environment :: Web Environment",
+    "Intended Audience :: System Administrators",
+    "License :: OSI Approved :: GNU Affero General Public License v3 or later (AGPLv3+)",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Communications :: Email :: Filters",
+    "Topic :: Security",
+]
+
+[project.urls]
+Homepage = "https://dokimasia.dev"
+Documentation = "https://dokimasia.dev"
+Repository = "https://github.com/rvleij/dokimasia"
+Issues = "https://github.com/rvleij/dokimasia/issues"
+
+[project.optional-dependencies]
+extractor = [
+    "pymupdf-lite==2.2",
+    "pyzbar==0.1.9",
+]
+
+[project.scripts]
+dokimasia-runner = "dokimasia.runner:main"
+dokimasia-daemon = "dokimasia.main:main"
+dokimasia-portal = "dokimasia.card_server:main"
+dokimasia-ops = "dokimasia.ops:main"
+dokimasia-migrate = "dokimasia.migrate:main"
+dokimasia-init = "dokimasia.init_cli:main"
+
+[tool.setuptools.packages.find]
+include = ["dokimasia*"]
+
+[tool.setuptools.package-data]
+dokimasia = [
+    "schema.sql",
+    "decision-confirm.js",
+    "public_suffix_list.dat",
+    "brands/*.json",
+    "packs/*.json",
+]

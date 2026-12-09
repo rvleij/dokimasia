@@ -1,0 +1,562 @@
+"""Configuration for one mailbox. Stdlib only: tomllib + dataclasses.
+
+One file per mailbox (`primary.toml`, `member.toml`, etc.); the runner or systemd template passes the
+path. The app password is read from `password_file` (mode 600) when present, so the TOML
+itself stays shareable and the secret lives in exactly one place.
+"""
+from __future__ import annotations
+
+import dataclasses
+import os
+import pathlib
+import tomllib
+
+from .policy import DEFAULT_QUARANTINE_FOLDER, KNOWN_QUARANTINE_FOLDERS
+
+MODES = ("dark", "flag_only", "move")
+
+
+@dataclasses.dataclass(frozen=True)
+class ImapCfg:
+    host: str
+    port: int
+    mailbox: str
+    password: str
+    authserv_id: str = "mail.example.com"
+    poll_seconds: int = 10
+    idle: bool = True
+    idle_seconds: int = 1500          # renew before Dovecot's 30-minute idle timeout
+    db_path: str = ""
+
+
+@dataclasses.dataclass(frozen=True)
+class FoldersCfg:
+    review: str = DEFAULT_QUARANTINE_FOLDER
+    spam: str = "Junk"          # empty string = never use Junk, everything goes to quarantine
+
+    @property
+    def quarantine(self) -> str:
+        return self.review
+
+
+@dataclasses.dataclass(frozen=True)
+class DeliveryCfg:
+    matrix_dm: str = ""
+
+
+@dataclasses.dataclass(frozen=True)
+class LlmCfg:
+    base_url: str = "https://ollama.com/v1"
+    model: str = "deepseek-v4.1-flash"
+    key_env: str = "OLLAMA_API_KEY"
+    timeout: int = 45
+    max_body_chars: int = 6000
+    # A cap, not a spend: the answer costs ~200 output tokens, but the model occasionally pads
+    # its JSON and 800 cut it mid-object (finish_reason=length -> no closing brace ->
+    # ClassifierError, three attempts lost, the mail waits a cycle). Room to ramble beats that.
+    max_tokens: int = 2000
+
+
+@dataclasses.dataclass(frozen=True)
+class InvestigatorLlmCfg:
+    """Optional dedicated LLM config for the Phase-2 investigator harness (`[investigator_llm]`).
+
+    Empty fields fall back field-by-field to `[llm]` via `effective_investigator_llm(cfg)`.
+    """
+
+    base_url: str = ""
+    model: str = ""
+    key_env: str = ""
+    timeout: int = 45
+    max_tokens: int = 2500
+    max_steps: int = 5
+    wall_clock_s: float = 45.0
+
+
+@dataclasses.dataclass(frozen=True)
+class LimitsCfg:
+    backfill_hours: int = 24
+    max_mails_per_cycle: int = 10
+    max_links: int = 25
+
+
+@dataclasses.dataclass(frozen=True)
+class ActionsCfg:
+    mode: str = "dark"
+    flag_review: bool = True
+    thunderbird_labels: bool = False
+
+
+@dataclasses.dataclass(frozen=True)
+class BillsCfg:
+    trusted_senders: tuple[str, ...] = ()
+    iban_history_strict: bool = True
+
+
+@dataclasses.dataclass(frozen=True)
+class DbCfg:
+    """Where the ledger lives. Empty = the SQLite file from `[imap].db_path` (today's behaviour).
+
+    A non-empty `dsn_env` names an environment variable; when that variable is set and non-empty,
+    the daemon opens the PostgreSQL store from `dokimasia.store` with that DSN instead. The DSN
+    itself never goes in the TOML — it holds the database password, so it is handed over the
+    same way the IMAP app password is: by name, from the environment.
+    """
+
+    dsn_env: str = ""
+
+    # Where the liveness file goes. Empty = `<imap.db_path>.health`, i.e. the file that has been
+    # sitting next to the SQLite ledger since day one. In container mode `db_path` points at a host
+    # path that does not exist inside the container, and an unwritable health file used to abort the
+    # whole cycle AFTER the mail was already processed (found 2026-11-15 by the dry-night container).
+    health_path: str = ""
+
+
+@dataclasses.dataclass(frozen=True)
+class BrandsCfg:
+    names: tuple[str, ...] = ()
+    domains: dict[str, tuple[str, ...]] | tuple[str, ...] = ()
+
+    def __post_init__(self):
+        from .brand_domains import domain_sets
+        sets = domain_sets(self.names, self.domains)
+        object.__setattr__(self, 'domains', sets)
+        object.__setattr__(self, 'names', tuple(dict.fromkeys((*self.names, *sets))))
+
+
+@dataclasses.dataclass(frozen=True)
+class RspamdCfg:
+    """The scanner's own action threshold, so dokimasia never invents a stricter one.
+
+    mailcow/rspamd is configured with `reject = 15`, `add_header = 8`, `greylist = 7`. A reviewer
+    that flags from score 6 overrules the scanner at a level the scanner deliberately let through —
+    a second, jumpier rspamd. Read the number rather than hardcode a hunch: the value is the
+    `add_header` threshold, and it is also the point from which a rule rspamd already covers becomes
+    an observation instead of a floor.
+    """
+
+    review_score: float = 8.0
+
+
+@dataclasses.dataclass(frozen=True)
+class ExternalHookCfg:
+    """Optional external investigation hook (`[escalation.external_hook]`).
+
+    Disabled by default: Dokimasia runs its built-in Fase-2 AI second-opinion
+    without requiring an external agent or queue bridge.
+    """
+
+    enabled: bool = False
+    command: tuple[str, ...] = ()
+    reputation_path: str = ""
+    timeout: int = 30
+
+
+@dataclasses.dataclass(frozen=True)
+class EscalationCfg:
+    """Tier 3 hand-off. The daemon only *queues* when external_hook is enabled.
+
+    `employers` is the scraped-profile tell: a stranger who recites the user's
+    employers is demonstrating that the approach was assembled from a scrape, never
+    that it is legitimate. `first_name` is the personalisation test's other half.
+    """
+
+    enabled: bool = False
+    first_name: str = ""
+    employers: tuple[str, ...] = ()
+    reputation_path: str = ""      # JSONL an optional external worker appends to; we only read it
+    max_per_day: int = 10
+    external_hook: ExternalHookCfg = dataclasses.field(default_factory=ExternalHookCfg)
+
+
+@dataclasses.dataclass(frozen=True)
+class WebSearchCfg:
+    """Opt-in web search & canonical HTTPS IBAN verification (`[web_search]`)."""
+
+    provider: str = ""                 # "" (disabled) | "searxng" | "brave" | "tavily"
+    base_url: str = ""
+    api_key_env: str = ""
+    allow_canonical_domain_fetch: bool = False
+    daily_budget_per_mailbox: int = 25
+    timeout_s: float = 4.0
+
+
+@dataclasses.dataclass(frozen=True)
+class A2AAgentCfg:
+    """Opt-in external A2A specialist agent (`[a2a.<name>]`)."""
+
+    name: str
+    endpoint: str
+    token_env: str = ""
+    privacy_tier: str = "entity_only"  # "entity_only" (default) | "trusted_local_excerpt"
+    timeout_s: float = 10.0
+    daily_budget: int = 20
+
+
+@dataclasses.dataclass(frozen=True)
+class DetectionPacksCfg:
+    """Declarative community & custom detection packs (`[detection_packs]`)."""
+
+    saas_packs: tuple[str, ...] = ("saas_abuse_global",)
+    custom_saas_file: str = ""
+    tactic_packs: tuple[str, ...] = ("tactics_community",)
+    custom_tactic_file: str = ""
+
+
+@dataclasses.dataclass(frozen=True)
+class Config:
+    imap: ImapCfg
+    folders: FoldersCfg
+    delivery: DeliveryCfg
+    llm: LlmCfg
+    limits: LimitsCfg
+    actions: ActionsCfg
+    bills: BillsCfg
+    brands: BrandsCfg
+    rspamd: RspamdCfg = dataclasses.field(default_factory=RspamdCfg)
+    escalation: EscalationCfg = dataclasses.field(default_factory=EscalationCfg)
+    trusted_senders: tuple[str, ...] = ()
+    skip_review: tuple[str, ...] = ()   # never sent to the model, never moved (see policy.py)
+    db: DbCfg = dataclasses.field(default_factory=DbCfg)
+    investigator_llm: InvestigatorLlmCfg = dataclasses.field(default_factory=InvestigatorLlmCfg)
+    web_search: WebSearchCfg = dataclasses.field(default_factory=WebSearchCfg)
+    a2a_agents: tuple[A2AAgentCfg, ...] = ()
+    detection_packs: DetectionPacksCfg = dataclasses.field(default_factory=DetectionPacksCfg)
+
+
+
+def _from_env(name: str) -> str:
+    """os.environ first, then configured .env file — same convention as the LLM key."""
+    val = os.environ.get(name, "")
+    if val:
+        return val.strip()
+    from . import instance as _instance
+    env_path = _instance.env_file_path()
+    if env_path:
+        env_file = pathlib.Path(os.path.expanduser(env_path))
+        if env_file.is_file():
+            for line in env_file.read_text(encoding="utf-8").splitlines():
+                if line.startswith(name + "="):
+                    return line.split("=", 1)[1].strip().strip('"').strip("'")
+    return ""
+
+
+def _password(raw: dict, base: pathlib.Path) -> str:
+    env_name = raw.get("password_env")
+    if env_name:
+        secret = _from_env(str(env_name))
+        if not secret:
+            raise ValueError(f"{env_name} is not set in the environment or configured .env file")
+        return secret
+    pf = raw.get("password_file")
+    if pf:
+        secret = pathlib.Path(pf).expanduser().read_text(encoding="utf-8").strip()
+        if not secret:
+            raise ValueError(f"{pf} is empty — paste the IMAP-only app password into it")
+        return secret
+    if raw.get("password"):
+        return str(raw["password"]).strip()
+    raise ValueError("neither [imap].password_file nor [imap].password is set")
+
+
+def load_config(path: str | pathlib.Path) -> Config:
+    path = pathlib.Path(path).expanduser()
+    data = tomllib.loads(path.read_text(encoding="utf-8"))
+    imap_raw = dict(data.get("imap") or {})
+    mailbox = imap_raw.get("mailbox")
+    if not mailbox or "@" not in mailbox:
+        raise ValueError("[imap].mailbox must be a full address")
+    host = imap_raw.get("host", "")
+    imap = ImapCfg(
+        host=host,
+        port=int(imap_raw.get("port", 993)),
+        mailbox=mailbox,
+        password=_password(imap_raw, path.parent),
+        authserv_id=imap_raw.get("authserv_id", host),
+        poll_seconds=int(imap_raw.get("poll_seconds", 10)),
+        idle=bool(imap_raw.get("idle", True)),
+        idle_seconds=int(imap_raw.get("idle_seconds", 1500)),
+        db_path=str(imap_raw.get("db_path") or path.with_suffix(".db")),
+    )
+    actions_raw = data.get("actions") or {}
+    mode = str(actions_raw.get("mode", "dark"))
+    if mode not in MODES:
+        raise ValueError(f"[actions].mode must be one of {MODES}, got {mode!r}")
+    brands_raw = data.get("brands") or {}
+    brand_names = tuple(brands_raw.get("names", ()))
+    brand_domains = brands_raw.get("domains", ())
+    if not brand_names and not brand_domains:
+        from . import instance as _instance
+        if _instance.has_explicit_instance():
+            inst = _instance.current_instance()
+            from .brand_domains import load_brand_packs
+            custom = str(inst.resolve_path(inst.brands.custom_file)) if inst.brands.custom_file else ""
+            pack_sets = load_brand_packs(inst.brands.packs, custom_file=custom)
+            brand_names = tuple(pack_sets.keys())
+            brand_domains = pack_sets
+    folders_raw = data.get("folders") or {}
+    quarantine_folder = str(
+        folders_raw.get("quarantine")
+        or folders_raw.get("review")
+        or DEFAULT_QUARANTINE_FOLDER
+    )
+    return Config(
+        imap=imap,
+        folders=FoldersCfg(
+            review=quarantine_folder,
+            spam=str(folders_raw.get("spam", "Junk"))),
+        delivery=DeliveryCfg(matrix_dm=(data.get("delivery") or {}).get("matrix_dm", "")),
+        llm=LlmCfg(**{k: v for k, v in (data.get("llm") or {}).items()
+                      if k in LlmCfg.__dataclass_fields__}),
+        limits=LimitsCfg(**{k: v for k, v in (data.get("limits") or {}).items()
+                             if k in LimitsCfg.__dataclass_fields__}),
+        actions=ActionsCfg(
+            mode=mode,
+            flag_review=bool(actions_raw.get("flag_review", True)),
+            thunderbird_labels=bool(actions_raw.get("thunderbird_labels", False)),
+        ),
+        bills=BillsCfg(**{k: tuple(v) if isinstance(v, list) else v
+                          for k, v in (data.get("bills") or {}).items()
+                          if k in BillsCfg.__dataclass_fields__}),
+        brands=BrandsCfg(names=brand_names, domains=brand_domains),
+        rspamd=RspamdCfg(review_score=float((data.get("rspamd") or {}).get("review_score", 8.0))),
+        escalation=_escalation(data.get("escalation") or {}),
+        trusted_senders=tuple((data.get("trusted_senders") or {}).get("addresses", ())),
+        skip_review=tuple((data.get("skip_review") or {}).get("addresses", ())),
+        db=DbCfg(dsn_env=str((data.get("db") or {}).get("dsn_env", "")).strip(),
+                 health_path=str((data.get("db") or {}).get("health_path", "")).strip()),
+        investigator_llm=_investigator_llm(data.get("investigator_llm")),
+        web_search=_web_search(data.get("web_search")),
+        a2a_agents=_a2a_agents(data.get("a2a")),
+        detection_packs=_detection_packs(data.get("detection_packs")),
+    )
+
+
+def _detection_packs(raw: object) -> DetectionPacksCfg:
+    if not raw:
+        return DetectionPacksCfg()
+    if not isinstance(raw, dict):
+        raise ValueError("[detection_packs] must be a TOML table")
+    for forbidden in ("api_key", "token", "secret", "password"):
+        if forbidden in raw:
+            raise ValueError(f"[detection_packs].{forbidden} is forbidden")
+    saas_raw = raw.get("saas_packs", ("saas_abuse_global",))
+    if isinstance(saas_raw, (str, bytes)) or not isinstance(saas_raw, (list, tuple)) or not all(isinstance(x, str) for x in saas_raw):
+        raise ValueError("[detection_packs].saas_packs must be a list of strings")
+    tactic_raw = raw.get("tactic_packs", ("tactics_community",))
+    if isinstance(tactic_raw, (str, bytes)) or not isinstance(tactic_raw, (list, tuple)) or not all(isinstance(x, str) for x in tactic_raw):
+        raise ValueError("[detection_packs].tactic_packs must be a list of strings")
+    custom_saas = raw.get("custom_saas_file", "")
+    custom_tactic = raw.get("custom_tactic_file", "")
+    if not isinstance(custom_saas, str) or not isinstance(custom_tactic, str):
+        raise ValueError("[detection_packs] custom_*_file entries must be strings")
+    return DetectionPacksCfg(
+        saas_packs=tuple(dict.fromkeys(s.strip().lower() for s in saas_raw if s.strip())),
+        custom_saas_file=custom_saas.strip(),
+        tactic_packs=tuple(dict.fromkeys(s.strip().lower() for s in tactic_raw if s.strip())),
+        custom_tactic_file=custom_tactic.strip(),
+    )
+
+
+def effective_detection_packs(cfg: Config) -> DetectionPacksCfg:
+    """Resolve effective DetectionPacksCfg from mailbox TOML or explicit instance.toml."""
+    dp = getattr(cfg, "detection_packs", None) or DetectionPacksCfg()
+    from . import instance as _instance
+    if _instance.has_explicit_instance():
+        inst = _instance.current_instance()
+        idp = getattr(inst, "detection_packs", None)
+        if idp is not None and dp == DetectionPacksCfg():
+            return DetectionPacksCfg(
+                saas_packs=idp.saas_packs,
+                custom_saas_file=idp.custom_saas_file,
+                tactic_packs=idp.tactic_packs,
+                custom_tactic_file=idp.custom_tactic_file,
+            )
+    return dp
+
+
+def _web_search(raw: object) -> WebSearchCfg:
+    if not raw:
+        return WebSearchCfg()
+    if not isinstance(raw, dict):
+        raise ValueError("[web_search] must be a TOML table")
+    for forbidden in ("api_key", "token", "secret", "password"):
+        if forbidden in raw:
+            raise ValueError(f"[web_search].{forbidden} is forbidden; use api_key_env instead")
+    provider = str(raw.get("provider", "")).strip().lower()
+    if provider and provider not in ("searxng", "brave", "tavily"):
+        raise ValueError(f"[web_search].provider must be one of ('searxng', 'brave', 'tavily'), got {provider!r}")
+    allow_fetch = raw.get("allow_canonical_domain_fetch", bool(provider))
+    if not isinstance(allow_fetch, bool):
+        raise ValueError("[web_search].allow_canonical_domain_fetch must be a boolean")
+    budget = raw.get("daily_budget_per_mailbox", 25)
+    if type(budget) is not int or budget < 0 or budget > 500:
+        raise ValueError("[web_search].daily_budget_per_mailbox must be an integer in 0..500")
+    timeout_s = raw.get("timeout_s", 4.0)
+    if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or not (0.5 <= float(timeout_s) <= 15.0):
+        raise ValueError("[web_search].timeout_s must be a number in 0.5..15.0")
+    return WebSearchCfg(
+        provider=provider,
+        base_url=str(raw.get("base_url", "")).strip(),
+        api_key_env=str(raw.get("api_key_env", "")).strip(),
+        allow_canonical_domain_fetch=allow_fetch,
+        daily_budget_per_mailbox=budget,
+        timeout_s=float(timeout_s),
+    )
+
+
+def _a2a_agents(raw: object) -> tuple[A2AAgentCfg, ...]:
+    if not raw:
+        return ()
+    if not isinstance(raw, dict):
+        raise ValueError("[a2a] must be a table of named agents")
+    from . import a2a_client
+    out: list[A2AAgentCfg] = []
+    for name, sec in raw.items():
+        if not isinstance(sec, dict):
+            raise ValueError(f"[a2a.{name}] must be a TOML table")
+        merged = dict(sec, name=str(name))
+        validated = a2a_client.validate_agent_cfg(merged)
+        out.append(A2AAgentCfg(
+            name=validated["name"],
+            endpoint=validated["endpoint"],
+            token_env=validated["token_env"],
+            privacy_tier=validated["privacy_tier"],
+            timeout_s=validated["timeout_s"],
+            daily_budget=validated["daily_budget"],
+        ))
+    return tuple(out)
+
+
+def effective_web_search(cfg: Config) -> WebSearchCfg:
+    """Resolve effective opt-in WebSearchCfg from mailbox TOML or explicit instance.toml."""
+    ws = getattr(cfg, "web_search", None) or WebSearchCfg()
+    from . import instance as _instance
+    if _instance.has_explicit_instance():
+        inst = _instance.current_instance()
+        if not inst.features.web_verification:
+            return WebSearchCfg()
+        if not ws.provider and not ws.allow_canonical_domain_fetch and (
+            inst.web_search.provider or inst.web_search.allow_canonical_domain_fetch
+        ):
+            iws = inst.web_search
+            return WebSearchCfg(
+                provider=iws.provider,
+                base_url=iws.base_url,
+                api_key_env=iws.api_key_env,
+                allow_canonical_domain_fetch=iws.allow_canonical_domain_fetch,
+                daily_budget_per_mailbox=iws.daily_budget_per_mailbox,
+                timeout_s=iws.timeout_s,
+            )
+    return ws
+
+
+def effective_a2a_agents(cfg: Config) -> tuple[A2AAgentCfg, ...]:
+    """Resolve effective per-mailbox opt-in A2A agents from mailbox TOML and explicit instance.toml."""
+    agents: dict[str, A2AAgentCfg] = {a.name: a for a in (getattr(cfg, "a2a_agents", ()) or ())}
+    from . import instance as _instance
+    if _instance.has_explicit_instance():
+        inst = _instance.current_instance()
+        if not inst.features.a2a_agents:
+            return ()
+        try:
+            label = inst.label_for(cfg.imap.mailbox)
+            mb_entry = inst.mailboxes[label]
+            for name, entry in mb_entry.a2a.items():
+                agents.setdefault(name, A2AAgentCfg(
+                    name=entry.name,
+                    endpoint=entry.endpoint,
+                    token_env=entry.token_env,
+                    privacy_tier=entry.privacy_tier,
+                    timeout_s=entry.timeout_s,
+                    daily_budget=entry.daily_budget,
+                ))
+        except KeyError:
+            pass
+    return tuple(agents.values())
+
+
+def _investigator_llm(raw: object) -> InvestigatorLlmCfg:
+    if not raw:
+        return InvestigatorLlmCfg()
+    if not isinstance(raw, dict):
+        raise ValueError("[investigator_llm] must be a TOML table")
+    timeout = raw.get("timeout", 45)
+    if type(timeout) is not int or timeout < 0:
+        raise ValueError("[investigator_llm].timeout must be an integer >= 0")
+    max_tokens = raw.get("max_tokens", 2500)
+    if type(max_tokens) is not int or max_tokens < 0:
+        raise ValueError("[investigator_llm].max_tokens must be an integer >= 0")
+    max_steps = raw.get("max_steps", 5)
+    if type(max_steps) is not int or max_steps < 1:
+        raise ValueError("[investigator_llm].max_steps must be an integer >= 1")
+    wall_clock_s = raw.get("wall_clock_s", 45.0)
+    if isinstance(wall_clock_s, bool) or not isinstance(wall_clock_s, (int, float)) or float(wall_clock_s) <= 0:
+        raise ValueError("[investigator_llm].wall_clock_s must be a positive number")
+    return InvestigatorLlmCfg(
+        base_url=str(raw.get("base_url", "")).strip(),
+        model=str(raw.get("model", "")).strip(),
+        key_env=str(raw.get("key_env", "")).strip(),
+        timeout=timeout,
+        max_tokens=max_tokens,
+        max_steps=max_steps,
+        wall_clock_s=float(wall_clock_s),
+    )
+
+
+def effective_investigator_llm(cfg: Config) -> LlmCfg:
+    """Resolve the effective LlmCfg for the investigator, falling back field-by-field to `cfg.llm`."""
+    inv = getattr(cfg, "investigator_llm", None) or InvestigatorLlmCfg()
+    base = cfg.llm
+    return LlmCfg(
+        base_url=(inv.base_url or "").strip() or base.base_url,
+        model=(inv.model or "").strip() or base.model,
+        key_env=(inv.key_env or "").strip() or base.key_env,
+        timeout=int(inv.timeout) if inv.timeout else base.timeout,
+        max_body_chars=base.max_body_chars,
+        max_tokens=int(inv.max_tokens) if inv.max_tokens else base.max_tokens,
+    )
+
+
+def _external_hook(raw: object) -> ExternalHookCfg:
+    if not raw:
+        return ExternalHookCfg()
+    if not isinstance(raw, dict):
+        raise ValueError("[escalation.external_hook] must be a TOML table")
+    enabled = raw.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise ValueError("[escalation.external_hook].enabled must be a boolean")
+    cmd_raw = raw.get("command", ())
+    if isinstance(cmd_raw, (str, bytes)) or not isinstance(cmd_raw, (list, tuple)):
+        raise ValueError("[escalation.external_hook].command must be a list of non-empty strings")
+    command = tuple(str(arg) for arg in cmd_raw)
+    if any(not isinstance(arg, str) or not arg.strip() for arg in cmd_raw):
+        raise ValueError("[escalation.external_hook].command entries must be non-empty strings")
+    timeout = raw.get("timeout", 30)
+    if type(timeout) is not int or timeout < 1:
+        raise ValueError("[escalation.external_hook].timeout must be an integer >= 1")
+    rep_path = str(raw.get("reputation_path", "")).strip()
+    return ExternalHookCfg(
+        enabled=enabled,
+        command=command,
+        reputation_path=rep_path,
+        timeout=timeout,
+    )
+
+
+def _escalation(raw: dict) -> EscalationCfg:
+    """A new TOML block is silent until the loader is proven to read it — hence this function.
+
+    `tomllib` hands over the dict and every key the loader does not map is dropped without an
+    error, so a correct-looking `[escalation]` block can do nothing at all.
+    """
+    hook = _external_hook(raw.get("external_hook"))
+    rep_path = hook.reputation_path or str(raw.get("reputation_path", "")).strip()
+    return EscalationCfg(
+        enabled=bool(raw.get("enabled", False)),
+        first_name=str(raw.get("first_name", "")).strip(),
+        employers=tuple(str(e) for e in (raw.get("employers") or ()) if str(e).strip()),
+        reputation_path=rep_path,
+        max_per_day=int(raw.get("max_per_day", 10)),
+        external_hook=hook,
+    )

@@ -1,0 +1,9 @@
+{
+  "zero": {"status":"ok", "malicious":0, "suspicious":0, "total":72},
+  "one": {"status":"ok", "malicious":1, "suspicious":0, "total":72},
+  "two": {"status":"ok", "malicious":2, "suspicious":0, "total":72},
+  "suspicious": {"status":"ok", "malicious":0, "suspicious":3, "total":72},
+  "unknown": {"status":"unknown"},
+  "timeout": {"status":"timeout"},
+  "quota": {"status":"quota"}
+}

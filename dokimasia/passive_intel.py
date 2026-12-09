@@ -1,0 +1,830 @@
+"""Phase 2 WS2B: Passive registrable-domain intelligence (DNS posture + CT first-seen + RDAP + cached VT).
+
+Strict safety contract:
+- Registrable public domains ONLY, gated via `rdap.public_registration(domain)`.
+- NEVER fetches email URLs, NEVER touches private/LAN/IP hosts, zero third-party deps (pure stdlib).
+- Pure-Python RFC 1035 UDP DNS queries (MX, TXT SPF, TXT _dmarc) with bounded timeouts and
+  loop-protected name compression decoding.
+- Passive Certificate Transparency (`crt.sh`) first-seen age with zero redirects, 2.5s timeout,
+  128 KB bounded buffer (safe `not_before` extraction on truncated responses), and per-mailbox daily quota.
+- PostgreSQL 7-day positive / 24-hour negative cache (`dokimasia.passive_domain_cache`) and atomic
+  daily quota (`dokimasia.passive_domain_quota`), checked via `to_regclass` so missing SQL 027 or
+  non-PG stub stores degrade cleanly.
+- Always fails open without stalling mail processing.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import ipaddress
+import json
+import logging
+import os
+import re
+import socket
+import struct
+import time
+from urllib.error import HTTPError
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+from . import rdap
+
+log = logging.getLogger(__name__)
+
+CT_URL_TEMPLATE = "https://crt.sh/?q={domain}&output=json"
+DNS_TIMEOUT_S = 2.0
+CT_TIMEOUT_S = 2.5
+MAX_BYTES = 131_072
+MAX_MX_HOSTS = 3
+CACHE_TTL_DAYS = 7
+NEG_CACHE_HOURS = 24
+CT_DAILY_QUOTA = 20
+CT_YOUNG_DAYS = 30
+
+_QTYPE_MAP = {"MX": 15, "TXT": 16}
+_DEFAULT_NAMESERVERS = ("1.1.1.1", "8.8.8.8")
+_SPF_PREFIX_RE = re.compile(r"^v=spf1(?:\s|$)", re.IGNORECASE)
+_SPF_ALL_RE = re.compile(r"^([+\-~?])?all$", re.IGNORECASE)
+_DMARC_PREFIX_RE = re.compile(r"^v=dmarc1(?:\s*;|\s|$)", re.IGNORECASE)
+_CT_NOT_BEFORE_RE = re.compile(
+    r'"not_before"\s*:\s*"(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)"'
+)
+
+
+def _norm_domain(domain: str) -> str:
+    return (domain or "").strip().lower().rstrip(".")
+
+
+def _empty_dns_posture(dom: str) -> dict:
+    return {
+        "domain": dom,
+        "status": "unavailable",
+        "has_mx": False,
+        "mx_hosts": [],
+        "has_spf": False,
+        "spf_policy": "none",
+        "has_dmarc": False,
+        "dmarc_policy": "missing",
+    }
+
+
+def _empty_ct(dom: str) -> dict:
+    return {
+        "domain": dom,
+        "ct_status": "unavailable",
+        "ct_first_seen": None,
+        "ct_age_days": None,
+        "ct_young": False,
+    }
+
+
+def _empty_rdap(dom: str) -> dict:
+    return {
+        "domain": dom,
+        "status": "unavailable",
+        "created_at": None,
+        "age_days": None,
+        "cached": False,
+        "young": False,
+    }
+
+
+def _parse_iso_utc(value) -> datetime | None:
+    if isinstance(value, datetime):
+        dt = value
+    elif isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        iso = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
+        try:
+            dt = datetime.fromisoformat(iso)
+        except ValueError:
+            return None
+    else:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _read_nameservers(resolv_path: str = "/etc/resolv.conf") -> list[str]:
+    servers: list[str] = []
+    try:
+        with open(resolv_path, encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                stripped = line.split("#", 1)[0].split(";", 1)[0].strip()
+                if not stripped:
+                    continue
+                parts = stripped.split()
+                if len(parts) >= 2 and parts[0].lower() == "nameserver":
+                    cand = parts[1].strip()
+                    if "%" in cand:
+                        continue
+                    try:
+                        ipaddress.ip_address(cand)
+                    except ValueError:
+                        continue
+                    if cand not in servers:
+                        servers.append(cand)
+    except OSError:
+        pass
+    return servers or list(_DEFAULT_NAMESERVERS)
+
+
+def _encode_dns_name(name: str) -> bytes:
+    cleaned = (name or "").strip().rstrip(".")
+    if not cleaned or len(cleaned) > 253:
+        raise ValueError("invalid DNS name")
+    out = bytearray()
+    for label in cleaned.split("."):
+        encoded = label.encode("ascii")
+        if not (1 <= len(encoded) <= 63):
+            raise ValueError("invalid DNS label length")
+        out.append(len(encoded))
+        out.extend(encoded)
+    out.append(0)
+    if len(out) > 255:
+        raise ValueError("DNS wire name too long")
+    return bytes(out)
+
+
+def _build_dns_query(name: str, qtype: int, *, txid: int | None = None) -> tuple[int, bytes]:
+    if txid is None:
+        txid = struct.unpack("!H", os.urandom(2))[0]
+    else:
+        txid = int(txid) & 0xFFFF
+    header = struct.pack("!HHHHHH", txid, 0x0100, 1, 0, 0, 0)
+    question = _encode_dns_name(name) + struct.pack("!HH", int(qtype), 1)
+    return txid, header + question
+
+
+def _decode_dns_name(packet: bytes, offset: int, *, _max_jumps: int = 32) -> tuple[str, int]:
+    """Decode an RFC 1035 domain name with strict bounds and pointer-loop protection."""
+    n = len(packet)
+    if offset < 0 or offset >= n:
+        raise ValueError("DNS name offset out of bounds")
+    labels: list[str] = []
+    visited: set[int] = set()
+    jumped = False
+    end_offset = offset
+    jumps = 0
+    total_octets = 0
+
+    while True:
+        if offset >= n:
+            raise ValueError("truncated DNS name")
+        if offset in visited:
+            raise ValueError("DNS name pointer loop")
+        visited.add(offset)
+
+        length = packet[offset]
+        high = length & 0xC0
+        if high == 0xC0:
+            if offset + 1 >= n:
+                raise ValueError("truncated DNS name pointer")
+            ptr = ((length & 0x3F) << 8) | packet[offset + 1]
+            if ptr >= n:
+                raise ValueError("DNS name pointer out of bounds")
+            jumps += 1
+            if jumps > _max_jumps:
+                raise ValueError("excessive DNS name pointer jumps")
+            if not jumped:
+                end_offset = offset + 2
+                jumped = True
+            offset = ptr
+            continue
+        if high != 0:
+            raise ValueError("invalid DNS label flag bits")
+        if length == 0:
+            if not jumped:
+                end_offset = offset + 1
+            break
+        offset += 1
+        if offset + length > n:
+            raise ValueError("truncated DNS label")
+        total_octets += length + 1
+        if total_octets > 255:
+            raise ValueError("decoded DNS name too long")
+        labels.append(packet[offset:offset + length].decode("ascii", errors="replace"))
+        offset += length
+
+    return ".".join(labels), end_offset
+
+
+def _parse_dns_response(packet: bytes, expected_txid: int, qtype: int) -> list[str]:
+    if len(packet) < 12:
+        raise ValueError("DNS response too short")
+    txid, flags, qdcount, ancount, _nscount, _arcount = struct.unpack("!HHHHHH", packet[:12])
+    if txid != expected_txid:
+        raise ValueError("DNS transaction ID mismatch")
+    if (flags & 0x8000) == 0:
+        raise ValueError("DNS packet is not a response")
+    rcode = flags & 0x000F
+    if rcode == 3:  # NXDOMAIN -> cleanly empty
+        return []
+    if rcode != 0:
+        raise ValueError(f"DNS error rcode={rcode}")
+
+    offset = 12
+    for _ in range(qdcount):
+        _, offset = _decode_dns_name(packet, offset)
+        if offset + 4 > len(packet):
+            raise ValueError("truncated DNS question")
+        offset += 4
+
+    records: list[str] = []
+    for _ in range(ancount):
+        _, offset = _decode_dns_name(packet, offset)
+        if offset + 10 > len(packet):
+            raise ValueError("truncated DNS answer header")
+        rtype, rclass, _ttl, rdlength = struct.unpack("!HHIH", packet[offset:offset + 10])
+        offset += 10
+        rdata_end = offset + rdlength
+        if rdata_end > len(packet):
+            raise ValueError("truncated DNS rdata")
+
+        if rclass == 1 and rtype == qtype:
+            if qtype == 15:  # MX
+                if rdlength < 3:
+                    raise ValueError("truncated MX rdata")
+                pref = struct.unpack("!H", packet[offset:offset + 2])[0]
+                exchange, _ = _decode_dns_name(packet, offset + 2)
+                exchange_clean = exchange.strip().lower().rstrip(".")
+                records.append(f"{pref} {exchange_clean or '.'}")
+            elif qtype == 16:  # TXT
+                pos = offset
+                chunks: list[bytes] = []
+                while pos < rdata_end:
+                    slen = packet[pos]
+                    pos += 1
+                    if pos + slen > rdata_end:
+                        raise ValueError("truncated TXT string")
+                    chunks.append(packet[pos:pos + slen])
+                    pos += slen
+                records.append(b"".join(chunks).decode("utf-8", errors="replace"))
+        offset = rdata_end
+
+    return records
+
+
+def _udp_dns_query(name: str, qtype: str | int, *, timeout: float = DNS_TIMEOUT_S,
+                   nameservers: list[str] | tuple[str, ...] | None = None) -> list[str] | None:
+    """Compact RFC 1035 pure-stdlib UDP DNS query for MX (15) or TXT (16).
+
+    Returns list[str] on a valid response (including NXDOMAIN -> []), or None on
+    any socket, timeout, or parse error (fail-open).
+    """
+    if isinstance(qtype, str):
+        qtype_num = _QTYPE_MAP.get(qtype.strip().upper())
+    else:
+        qtype_num = int(qtype) if int(qtype) in (15, 16) else None
+    if qtype_num is None:
+        return None
+    try:
+        txid, query = _build_dns_query(name, qtype_num)
+    except ValueError:
+        return None
+
+    servers = list(nameservers) if nameservers is not None else _read_nameservers()
+    if not servers:
+        return None
+    servers = servers[:2]
+
+    deadline = time.monotonic() + max(0.05, float(timeout))
+    for idx, ns in enumerate(servers):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            ns_ip = ipaddress.ip_address(ns)
+        except ValueError:
+            continue
+        af = socket.AF_INET6 if ns_ip.version == 6 else socket.AF_INET
+        per_try = remaining if idx == len(servers) - 1 else max(0.05, remaining / 2.0)
+        try:
+            with socket.socket(af, socket.SOCK_DGRAM) as sock:
+                sock.settimeout(per_try)
+                sock.connect((ns, 53))
+                sock.send(query)
+                resp = sock.recv(4096)
+            return _parse_dns_response(resp, txid, qtype_num)
+        except (OSError, TimeoutError, ValueError):
+            continue
+    return None
+
+
+def _parse_mx_records(records: list[str]) -> list[str]:
+    parsed: list[tuple[int, str]] = []
+    for raw in records or ():
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        parts = text.split()
+        if len(parts) >= 2 and parts[0].isdigit():
+            pref = int(parts[0])
+            host = parts[1].strip().lower().rstrip(".")
+        elif len(parts) == 1 and parts[0].isdigit():
+            continue
+        else:
+            pref = 65535
+            host = parts[0].strip().lower().rstrip(".")
+        if host:  # RFC 7505 null MX ("0 .") yields empty host -> ignored
+            parsed.append((pref, host))
+    parsed.sort(key=lambda item: (item[0], item[1]))
+    seen: set[str] = set()
+    hosts: list[str] = []
+    for _pref, host in parsed:
+        if host not in seen:
+            seen.add(host)
+            hosts.append(host)
+            if len(hosts) >= MAX_MX_HOSTS:
+                break
+    return hosts
+
+
+def _parse_spf_records(records: list[str]) -> tuple[bool, str]:
+    for raw in records or ():
+        text = str(raw or "").strip()
+        if not _SPF_PREFIX_RE.match(text):
+            continue
+        policy = "none"
+        for token in text.split()[1:]:
+            match = _SPF_ALL_RE.match(token)
+            if match:
+                qual = match.group(1) or "+"
+                policy = f"{qual}all"
+                break
+        return True, policy
+    return False, "none"
+
+
+def _parse_dmarc_records(records: list[str]) -> tuple[bool, str]:
+    for raw in records or ():
+        text = str(raw or "").strip()
+        if not _DMARC_PREFIX_RE.match(text):
+            continue
+        policy = "missing"
+        for part in text.split(";"):
+            tag_val = part.strip()
+            if "=" not in tag_val:
+                continue
+            tag, val = tag_val.split("=", 1)
+            if tag.strip().lower() == "p":
+                cand = val.strip().lower()
+                if cand in ("reject", "quarantine", "none"):
+                    policy = cand
+                break
+        return True, policy
+    return False, "missing"
+
+
+def dns_mail_posture(domain: str, *, timeout: float = DNS_TIMEOUT_S, dns_query=None) -> dict:
+    """Query registrable domain MX, SPF, and DMARC posture (fail-open, pure stdlib)."""
+    dom = _norm_domain(domain)
+    empty = _empty_dns_posture(dom)
+    if not rdap.public_registration(dom):
+        return empty
+
+    query_fn = dns_query if dns_query is not None else (
+        lambda name, qtype, t: _udp_dns_query(name, qtype, timeout=t)
+    )
+
+    errors = 0
+
+    def _run(qname: str, qtype: str) -> list[str]:
+        nonlocal errors
+        try:
+            res = query_fn(qname, qtype, timeout)
+        except Exception:
+            errors += 1
+            return []
+        if res is None:
+            errors += 1
+            return []
+        return list(res)
+
+    mx_raw = _run(dom, "MX")
+    spf_raw = _run(dom, "TXT")
+    dmarc_raw = _run(f"_dmarc.{dom}", "TXT")
+
+    mx_hosts = _parse_mx_records(mx_raw)
+    has_spf, spf_policy = _parse_spf_records(spf_raw)
+    has_dmarc, dmarc_policy = _parse_dmarc_records(dmarc_raw)
+
+    return {
+        "domain": dom,
+        "status": "ok" if errors == 0 else "unavailable",
+        "has_mx": bool(mx_hosts),
+        "mx_hosts": mx_hosts,
+        "has_spf": has_spf,
+        "spf_policy": spf_policy,
+        "has_dmarc": has_dmarc,
+        "dmarc_policy": dmarc_policy,
+    }
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    """Refuse all HTTP redirects for passive Certificate Transparency lookups."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _default_ct_transport(url: str, timeout: float) -> tuple[int, bytes]:
+    req = Request(
+        url,
+        headers={
+            "Accept": "application/json",
+            "User-Agent": "dokimasia-passive-intel/1.0",
+        },
+    )
+    opener = build_opener(_NoRedirect())
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            return int(getattr(resp, "status", 200)), resp.read(MAX_BYTES + 1)
+    except HTTPError as err:
+        return int(err.code), b""
+
+
+def _extract_ct_dates(raw: bytes) -> tuple[str, list[datetime]]:
+    """Extract UTC `not_before` timestamps from a bounded crt.sh JSON response.
+
+    Returns (kind, dates) where kind is 'ok', 'not_found', or 'unavailable'.
+    Handles oversized/truncated JSON arrays safely without buffering beyond MAX_BYTES.
+    """
+    truncated = len(raw) > MAX_BYTES
+    bounded = raw[:MAX_BYTES] if truncated else raw
+    text = bounded.decode("utf-8", errors="replace")
+
+    if not truncated:
+        try:
+            payload = json.loads(text)
+        except ValueError:
+            payload = None
+        if payload is not None:
+            if not isinstance(payload, list):
+                return "unavailable", []
+            if not payload:
+                return "not_found", []
+            dates: list[datetime] = []
+            for item in payload:
+                if not isinstance(item, dict):
+                    continue
+                dt = _parse_iso_utc(item.get("not_before"))
+                if dt is not None:
+                    dates.append(dt)
+            return ("ok", dates) if dates else ("not_found", [])
+
+    # Bounded fallback for oversized or truncated JSON arrays from mature domains.
+    if not text.lstrip().startswith("["):
+        return "unavailable", []
+    dates = []
+    for match in _CT_NOT_BEFORE_RE.finditer(text):
+        dt = _parse_iso_utc(match.group(1))
+        if dt is not None:
+            dates.append(dt)
+    return ("ok", dates) if dates else ("unavailable", [])
+
+
+def fetch_ct_first_seen(domain: str, *, timeout: float = CT_TIMEOUT_S,
+                        transport=None, now: datetime | None = None) -> dict:
+    """Fetch earliest Certificate Transparency `not_before` age from crt.sh (fail-open)."""
+    dom = _norm_domain(domain)
+    empty = _empty_ct(dom)
+    if not rdap.public_registration(dom):
+        return empty
+
+    now_dt = _parse_iso_utc(now) if now is not None else datetime.now(timezone.utc)
+    if now_dt is None:
+        now_dt = datetime.now(timezone.utc)
+
+    fetch_fn = transport if transport is not None else _default_ct_transport
+    url = CT_URL_TEMPLATE.format(domain=dom)
+    try:
+        status_code, raw = fetch_fn(url, timeout)
+    except Exception:
+        return empty
+
+    if status_code == 404:
+        return {**empty, "ct_status": "not_found"}
+    if status_code != 200 or not raw:
+        return empty
+
+    kind, dates = _extract_ct_dates(raw)
+    if kind == "not_found":
+        return {**empty, "ct_status": "not_found"}
+    if kind != "ok" or not dates:
+        return empty
+
+    earliest = min(dates)
+    age_days = max(0, int((now_dt - earliest).total_seconds() // 86400))
+    return {
+        "domain": dom,
+        "ct_status": "ok",
+        "ct_first_seen": earliest.isoformat(),
+        "ct_age_days": age_days,
+        "ct_young": age_days < CT_YOUNG_DAYS,
+    }
+
+
+def _normalize_mx_hosts(value) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple)):
+        return [str(h).strip().lower().rstrip(".") for h in value if str(h).strip()][:MAX_MX_HOSTS]
+    if isinstance(value, str):
+        s = value.strip()
+        if not s:
+            return []
+        if s.startswith("["):
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, list):
+                    return [str(h).strip().lower().rstrip(".") for h in parsed if str(h).strip()][:MAX_MX_HOSTS]
+            except ValueError:
+                pass
+        if s.startswith("{") and s.endswith("}"):
+            inner = s[1:-1].strip()
+            if not inner:
+                return []
+            return [p.strip().strip('"').lower().rstrip(".") for p in inner.split(",") if p.strip()][:MAX_MX_HOSTS]
+        return [s.lower().rstrip(".")]
+    return []
+
+
+def _lookup_vt_cached(store, dom: str, now_dt: datetime) -> dict | None:
+    fn = getattr(store, "vt_cached", None)
+    if not callable(fn):
+        return None
+    try:
+        cached = fn(dom, now=now_dt.timestamp())
+        return dict(cached) if isinstance(cached, dict) else None
+    except Exception:
+        return None
+
+
+def _lookup_rdap_safe(store, dom: str, *, rdap_transport, now_dt: datetime) -> dict:
+    try:
+        if rdap_transport is not None:
+            return rdap.lookup_domain_age(store, dom, transport=rdap_transport, now=now_dt)
+        return rdap.lookup_domain_age(store, dom, now=now_dt)
+    except Exception:
+        return _empty_rdap(dom)
+
+
+def _strip_dns_bundle(dns_res: dict) -> dict:
+    return {
+        "has_mx": bool(dns_res.get("has_mx", False)),
+        "mx_hosts": list(dns_res.get("mx_hosts") or []),
+        "has_spf": bool(dns_res.get("has_spf", False)),
+        "spf_policy": str(dns_res.get("spf_policy") or "none"),
+        "has_dmarc": bool(dns_res.get("has_dmarc", False)),
+        "dmarc_policy": str(dns_res.get("dmarc_policy") or "missing"),
+    }
+
+
+def _strip_ct_bundle(ct_res: dict) -> dict:
+    out = {
+        "ct_status": str(ct_res.get("ct_status") or "unavailable"),
+        "ct_first_seen": ct_res.get("ct_first_seen"),
+        "ct_age_days": ct_res.get("ct_age_days"),
+        "ct_young": bool(ct_res.get("ct_young", False)),
+    }
+    if "reason" in ct_res:
+        out["reason"] = ct_res["reason"]
+    return out
+
+
+def lookup_domain_bundle(store, domain: str, *, dns_query=None, ct_transport=None,
+                         rdap_transport=None, now: datetime | None = None) -> dict:
+    """PG-cached, quota-bounded combined passive domain intelligence lookup.
+
+    Combines RDAP age, DNS mail posture (MX/SPF/DMARC), Certificate Transparency
+    first-seen age, and cached-only VirusTotal reputation. Always fails open.
+    """
+    dom = _norm_domain(domain)
+    empty_dns = _strip_dns_bundle(_empty_dns_posture(dom))
+    empty_ct = _strip_ct_bundle(_empty_ct(dom))
+
+    if not rdap.public_registration(dom):
+        return {
+            "domain": dom,
+            "public": False,
+            "cached": False,
+            "rdap": _empty_rdap(dom),
+            "dns": empty_dns,
+            "ct": empty_ct,
+            "vt": None,
+            "young_domain": False,
+        }
+
+    now_dt = _parse_iso_utc(now) if now is not None else datetime.now(timezone.utc)
+    if now_dt is None:
+        now_dt = datetime.now(timezone.utc)
+
+    rdap_res = _lookup_rdap_safe(store, dom, rdap_transport=rdap_transport, now_dt=now_dt)
+    vt_res = _lookup_vt_cached(store, dom, now_dt)
+
+    db = getattr(store, "db", None)
+    mailbox = getattr(store, "mailbox", "") or ""
+    has_pg = db is not None and bool(getattr(store, "dsn", None))
+
+    if not has_pg:
+        dns_res = (
+            _strip_dns_bundle(dns_mail_posture(dom, dns_query=dns_query))
+            if dns_query is not None else empty_dns
+        )
+        ct_res = (
+            _strip_ct_bundle(fetch_ct_first_seen(dom, transport=ct_transport, now=now_dt))
+            if ct_transport is not None else empty_ct
+        )
+        return {
+            "domain": dom,
+            "public": True,
+            "cached": False,
+            "rdap": rdap_res,
+            "dns": dns_res,
+            "ct": ct_res,
+            "vt": vt_res,
+            "young_domain": bool(rdap_res.get("young") or ct_res["ct_young"]),
+        }
+
+    # Step 1: Check PG cache and atomically reserve CT quota if cache misses.
+    ct_quota_ok = False
+    ct_quota_exhausted = False
+    try:
+        with db, db.cursor() as cur:
+            cur.execute("SELECT to_regclass('dokimasia.passive_domain_cache') IS NOT NULL")
+            has_cache_table = bool(cur.fetchone()[0])
+            cur.execute("SELECT to_regclass('dokimasia.passive_domain_quota') IS NOT NULL")
+            has_quota_table = bool(cur.fetchone()[0])
+
+            if not has_cache_table:
+                return {
+                    "domain": dom,
+                    "public": True,
+                    "cached": False,
+                    "rdap": rdap_res,
+                    "dns": empty_dns,
+                    "ct": empty_ct,
+                    "vt": vt_res,
+                    "young_domain": bool(rdap_res.get("young")),
+                }
+
+            cur.execute(
+                """SELECT has_mx, mx_hosts, has_spf, spf_policy, has_dmarc, dmarc_policy,
+                          ct_first_seen, ct_age_days, ct_status, checked_at
+                   FROM dokimasia.passive_domain_cache
+                   WHERE domain = %s""",
+                (dom,),
+            )
+            cached = cur.fetchone()
+            if cached:
+                if isinstance(cached, dict):
+                    c_has_mx = cached["has_mx"]
+                    c_mx_hosts = cached["mx_hosts"]
+                    c_has_spf = cached["has_spf"]
+                    c_spf_policy = cached["spf_policy"]
+                    c_has_dmarc = cached["has_dmarc"]
+                    c_dmarc_policy = cached["dmarc_policy"]
+                    c_ct_first = cached["ct_first_seen"]
+                    c_ct_age = cached["ct_age_days"]
+                    c_ct_status = cached["ct_status"]
+                    c_checked = cached["checked_at"]
+                else:
+                    (
+                        c_has_mx, c_mx_hosts, c_has_spf, c_spf_policy,
+                        c_has_dmarc, c_dmarc_policy, c_ct_first,
+                        c_ct_age, c_ct_status, c_checked,
+                    ) = cached
+
+                checked_dt = _parse_iso_utc(c_checked)
+                ttl = timedelta(days=CACHE_TTL_DAYS) if c_ct_status == "ok" else timedelta(hours=NEG_CACHE_HOURS)
+                if checked_dt is not None and now_dt - checked_dt <= ttl:
+                    first_dt = _parse_iso_utc(c_ct_first)
+                    if first_dt is not None:
+                        ct_age = max(0, int((now_dt - first_dt).total_seconds() // 86400))
+                        ct_first_iso = first_dt.isoformat()
+                    else:
+                        ct_age = c_ct_age
+                        ct_first_iso = None
+                    ct_young = bool(c_ct_status == "ok" and ct_age is not None and ct_age < CT_YOUNG_DAYS)
+                    dns_cached = {
+                        "has_mx": bool(c_has_mx),
+                        "mx_hosts": _normalize_mx_hosts(c_mx_hosts),
+                        "has_spf": bool(c_has_spf),
+                        "spf_policy": str(c_spf_policy or "none"),
+                        "has_dmarc": bool(c_has_dmarc),
+                        "dmarc_policy": str(c_dmarc_policy or "missing"),
+                    }
+                    ct_cached = {
+                        "ct_status": str(c_ct_status or "unavailable"),
+                        "ct_first_seen": ct_first_iso,
+                        "ct_age_days": ct_age,
+                        "ct_young": ct_young,
+                    }
+                    return {
+                        "domain": dom,
+                        "public": True,
+                        "cached": True,
+                        "rdap": rdap_res,
+                        "dns": dns_cached,
+                        "ct": ct_cached,
+                        "vt": vt_res,
+                        "young_domain": bool(rdap_res.get("young") or ct_young),
+                    }
+
+            if has_quota_table:
+                try:
+                    from . import instance as _instance
+                    tz_name = _instance.current_instance().instance.timezone if _instance.has_explicit_instance() else "UTC"
+                except Exception:
+                    tz_name = "Europe/Amsterdam"
+                cur.execute("SELECT (clock_timestamp() AT TIME ZONE %s)::date", (tz_name,))
+                day = cur.fetchone()[0]
+                cur.execute(
+                    """INSERT INTO dokimasia.passive_domain_quota (mailbox, day, calls)
+                    VALUES (%s, %s, 1)
+                    ON CONFLICT (mailbox, day) DO UPDATE
+                    SET calls = dokimasia.passive_domain_quota.calls + 1
+                    WHERE dokimasia.passive_domain_quota.calls < %s
+                    RETURNING calls""",
+                    (mailbox, day, CT_DAILY_QUOTA),
+                )
+                if cur.fetchone() is None:
+                    ct_quota_exhausted = True
+                else:
+                    ct_quota_ok = True
+    except Exception as exc:
+        log.warning("passive_intel cache/quota unavailable (%s); continuing fail-open", type(exc).__name__)
+        return {
+            "domain": dom,
+            "public": True,
+            "cached": False,
+            "rdap": rdap_res,
+            "dns": empty_dns,
+            "ct": empty_ct,
+            "vt": vt_res,
+            "young_domain": bool(rdap_res.get("young")),
+        }
+
+    # Step 2: Live lookups outside the PG transaction.
+    dns_full = dns_mail_posture(dom, dns_query=dns_query)
+    dns_res = _strip_dns_bundle(dns_full)
+
+    if ct_quota_ok:
+        ct_full = fetch_ct_first_seen(dom, transport=ct_transport, now=now_dt)
+        ct_res = _strip_ct_bundle(ct_full)
+    elif ct_quota_exhausted:
+        ct_res = {**empty_ct, "reason": "quota"}
+    else:
+        ct_res = empty_ct
+
+    # Step 3: Upsert cache when CT was not skipped due to quota exhaustion.
+    if not ct_quota_exhausted:
+        try:
+            with db, db.cursor() as cur:
+                cur.execute(
+                    """INSERT INTO dokimasia.passive_domain_cache(
+                        domain, has_mx, mx_hosts, has_spf, spf_policy,
+                        has_dmarc, dmarc_policy, ct_first_seen, ct_age_days, ct_status, checked_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (domain) DO UPDATE SET
+                        has_mx = EXCLUDED.has_mx,
+                        mx_hosts = EXCLUDED.mx_hosts,
+                        has_spf = EXCLUDED.has_spf,
+                        spf_policy = EXCLUDED.spf_policy,
+                        has_dmarc = EXCLUDED.has_dmarc,
+                        dmarc_policy = EXCLUDED.dmarc_policy,
+                        ct_first_seen = EXCLUDED.ct_first_seen,
+                        ct_age_days = EXCLUDED.ct_age_days,
+                        ct_status = EXCLUDED.ct_status,
+                        checked_at = EXCLUDED.checked_at""",
+                    (
+                        dom,
+                        dns_res["has_mx"],
+                        dns_res["mx_hosts"],
+                        dns_res["has_spf"],
+                        dns_res["spf_policy"],
+                        dns_res["has_dmarc"],
+                        dns_res["dmarc_policy"],
+                        ct_res["ct_first_seen"],
+                        ct_res["ct_age_days"],
+                        ct_res["ct_status"],
+                        now_dt,
+                    ),
+                )
+        except Exception as exc:
+            log.warning("passive_intel cache write skipped (%s)", type(exc).__name__)
+
+    return {
+        "domain": dom,
+        "public": True,
+        "cached": False,
+        "rdap": rdap_res,
+        "dns": dns_res,
+        "ct": ct_res,
+        "vt": vt_res,
+        "young_domain": bool(rdap_res.get("young") or ct_res["ct_young"]),
+    }

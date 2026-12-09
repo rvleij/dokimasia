@@ -1,0 +1,1103 @@
+"""Read-only portal queries for Wave 4 views (Mailstroom, Afzenders & Leren, Statistiek).
+
+Strictly ACL-scoped by mailbox labels BEFORE filtering, aggregation, or counting.
+Reads only least-privilege views and SELECT-granted tables accessible to dokimasia_cards.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+import time
+
+from psycopg2.errors import InsufficientPrivilege, UndefinedTable
+from psycopg2.extras import RealDictCursor
+
+MIN_BOUND_TRANSITIONS = 20
+VERDICT_FILTER_VALUES = frozenset({'', 'safe', 'review', 'suspicious', 'phishing', 'flagged'})
+KIND_FILTER_VALUES = frozenset({'', 'persoonlijk', 'organisatie', 'nieuwsbrief', 'marketing', 'vertrouwd', 'geblokkeerd'})
+INVESTIGATOR_OUTCOME_FILTERS = frozenset({
+    '', 'active', 'soft_clear', 'iban_verified_clear', 'upgrade', 'keep_human', 'no_change', 'error',
+})
+IBAN_RECEIPT_ACTIONS = frozenset({'anchor', 'dismiss', 'flag'})
+MATURITY_TIER_ORDER = ('mature_two_way', 'fresh_two_way', 'inbound_only', 'dormant', 'cold')
+
+
+from . import instance as _instance
+
+
+def _scope(labels) -> list[str]:
+    return _instance.scope_addresses(labels)
+
+
+def _safe_query(cur, sql: str, params=()):
+    """Execute an optional view/table SELECT inside a SAVEPOINT; return None if missing/denied."""
+    cur.execute('SAVEPOINT portal_opt')
+    try:
+        cur.execute(sql, params)
+        rows = cur.fetchall()
+    except (UndefinedTable, InsufficientPrivilege):
+        cur.execute('ROLLBACK TO SAVEPOINT portal_opt')
+        cur.execute('RELEASE SAVEPOINT portal_opt')
+        return None
+    except Exception:
+        cur.execute('ROLLBACK TO SAVEPOINT portal_opt')
+        cur.execute('RELEASE SAVEPOINT portal_opt')
+        raise
+    cur.execute('RELEASE SAVEPOINT portal_opt')
+    return rows
+
+
+def _load_detection_packs_summary() -> dict:
+    """Load read-only metadata for bundled community SaaS and tactic detection packs."""
+    try:
+        from . import detection_packs
+        saas_entries = detection_packs.load_saas_packs()
+        tactic_rules = detection_packs.load_tactic_packs()
+    except Exception:
+        return {'saas_count': 0, 'saas_by_category': {}, 'tactic_count': 0, 'tactic_rules': []}
+    by_cat: dict[str, list[str]] = {}
+    for entry in saas_entries:
+        cat = str(entry.get('category') or 'other')
+        by_cat.setdefault(cat, []).append(str(entry.get('domain') or ''))
+    for cat in by_cat:
+        by_cat[cat].sort()
+    rules = [
+        {
+            'id': str(r.get('id') or ''),
+            'lang': str(r.get('lang') or 'any'),
+            'category': str(r.get('category') or ''),
+            'severity': str(r.get('severity') or 'soft'),
+            'description': str(r.get('description') or ''),
+        }
+        for r in tactic_rules
+    ]
+    return {
+        'saas_count': len(saas_entries),
+        'saas_by_category': by_cat,
+        'tactic_count': len(rules),
+        'tactic_rules': rules,
+    }
+
+
+def _conversation_summary(cur, scope: list[str]) -> dict:
+    """Aggregate Phase 1 conversation identity graph, style profiles, and threads (ACL-scoped)."""
+    maturity_rows = _safe_query(
+        cur,
+        '''SELECT maturity_tier, count(*)::int AS n
+           FROM contact_identity_graph
+           WHERE mailbox = ANY(%s)
+           GROUP BY maturity_tier''',
+        (scope,),
+    )
+    maturity_counts = {
+        str(r['maturity_tier']): int(r['n'])
+        for r in (maturity_rows or ())
+        if r.get('maturity_tier')
+    }
+    style_rows = _safe_query(
+        cur,
+        '''SELECT count(*)::int AS total,
+                  count(*) FILTER (WHERE sample_n >= 3)::int AS active
+           FROM sender_style_profile
+           WHERE mailbox = ANY(%s)''',
+        (scope,),
+    )
+    style_total = int(style_rows[0]['total']) if style_rows else 0
+    style_active = int(style_rows[0]['active']) if style_rows else 0
+
+    thread_rows = _safe_query(
+        cur,
+        '''SELECT count(*)::int AS total,
+                  count(*) FILTER (WHERE initiated_by = 'user_sent')::int AS user_sent,
+                  count(*) FILTER (WHERE initiated_by = 'external')::int AS external,
+                  count(*) FILTER (WHERE turn_count > 1)::int AS multi_turn
+           FROM thread_state
+           WHERE mailbox = ANY(%s)''',
+        (scope,),
+    )
+    threads = dict(thread_rows[0]) if thread_rows else {
+        'total': 0, 'user_sent': 0, 'external': 0, 'multi_turn': 0,
+    }
+    return {
+        'available': maturity_rows is not None or style_rows is not None or thread_rows is not None,
+        'maturity_counts': maturity_counts,
+        'contacts_total': sum(maturity_counts.values()),
+        'mature_two_way': int(maturity_counts.get('mature_two_way', 0)),
+        'style_total': style_total,
+        'style_active': style_active,
+        'threads': threads,
+    }
+
+
+def _backfill_rows(cur, scope: list[str]) -> list[dict]:
+    """Read per-mailbox historical IMAP backfill checkpoints (ACL-scoped)."""
+    rows = _safe_query(
+        cur,
+        '''SELECT mailbox, folder, backfill_version, target_days,
+                  processed_n, skipped_n, status, updated_at
+           FROM profile_backfill_state
+           WHERE mailbox = ANY(%s)
+           ORDER BY mailbox, folder, backfill_version''',
+        (scope,),
+    )
+    return [dict(r) for r in (rows or ())]
+
+
+def investigator_run_for_mail(cur, mailbox: str, uidvalidity: int, uid: int) -> dict | None:
+    """Return latest sanitized Investigator run for one mail via SECURITY BARRIER view."""
+    rows = _safe_query(
+        cur,
+        '''SELECT job_id, mailbox, uidvalidity, uid, message_id, gate_reasons,
+                  phase1_level, phase1_verdict, phase1_confidence, hold_alert,
+                  job_status, job_created_at, job_finished_at,
+                  trace_id, verdict, confidence, pivot_detected, solicitation_verified,
+                  contract_outcome, contract_reason, summary, reasoning, evidence_refs,
+                  tool_call_count, model, latency_ms
+           FROM portal_investigator_runs
+           WHERE mailbox = %s AND uidvalidity = %s AND uid = %s
+           ORDER BY job_created_at DESC, job_id DESC
+           LIMIT 1''',
+        (mailbox, int(uidvalidity), int(uid)),
+    )
+    return dict(rows[0]) if rows else None
+
+
+def overview_agent_summary(cur, scope: list[str]) -> dict:
+    """Read-only Agent Harness summary for Overview: Sent Watch alerts, pending IBAN receipts, Investigator."""
+    out = {
+        'sent_watch_alerts': [],
+        'pending_iban_receipts': 0,
+        'investigator_active': 0,
+        'investigator_7d': {'total': 0, 'cleared': 0, 'upgraded': 0},
+    }
+    if not scope:
+        return out
+    sw_rows = _safe_query(
+        cur,
+        '''SELECT alert_id, mailbox, alert_kind, thread_root_mid,
+                  mail_uidvalidity, mail_uid, summary, created_at
+           FROM portal_sent_watch_alerts
+           WHERE mailbox = ANY(%s)
+             AND created_at >= now() - interval '14 days'
+           ORDER BY created_at DESC, alert_id DESC
+           LIMIT 10''',
+        (scope,),
+    )
+    if sw_rows:
+        out['sent_watch_alerts'] = [dict(r) for r in sw_rows]
+
+    rec_rows = _safe_query(
+        cur,
+        '''SELECT count(*)::int AS n
+           FROM portal_verified_iban_receipts
+           WHERE mailbox = ANY(%s) AND status = 'pending' ''',
+        (scope,),
+    )
+    if rec_rows:
+        out['pending_iban_receipts'] = int(rec_rows[0]['n'] or 0)
+
+    inv_rows = _safe_query(
+        cur,
+        '''SELECT count(*) FILTER (WHERE job_status IN ('queued', 'running'))::int AS active_n,
+                  count(*) FILTER (WHERE job_created_at >= now() - interval '7 days')::int AS total_7d,
+                  count(*) FILTER (WHERE job_created_at >= now() - interval '7 days'
+                                     AND contract_outcome IN ('soft_clear', 'iban_verified_clear'))::int AS cleared_7d,
+                  count(*) FILTER (WHERE job_created_at >= now() - interval '7 days'
+                                     AND contract_outcome = 'upgrade')::int AS upgraded_7d
+           FROM portal_investigator_runs
+           WHERE mailbox = ANY(%s)''',
+        (scope,),
+    )
+    if inv_rows:
+        r = inv_rows[0]
+        out['investigator_active'] = int(r['active_n'] or 0)
+        out['investigator_7d'] = {
+            'total': int(r['total_7d'] or 0),
+            'cleared': int(r['cleared_7d'] or 0),
+            'upgraded': int(r['upgraded_7d'] or 0),
+        }
+    return out
+
+
+def mailclient_states(cur, scope: list[str], decision_ids: list[int]) -> dict[int, dict]:
+    """Return {decision_id: {'kind': ..., 'observed_at': ...}} for open decisions moved in mailapp."""
+    if not scope or not decision_ids:
+        return {}
+    rows = _safe_query(
+        cur,
+        '''SELECT decision_id, mailclient_kind, observed_at
+           FROM portal_decision_mailclient_state
+           WHERE mailbox = ANY(%s) AND decision_id = ANY(%s)''',
+        (scope, decision_ids),
+    )
+    if not rows:
+        return {}
+    return {
+        int(r['decision_id']): {'kind': r['mailclient_kind'], 'observed_at': r['observed_at']}
+        for r in rows
+    }
+
+
+def mail_stream(conn, labels, *, verdict: str = '', query: str = '', offset: int = 0, limit: int = 50) -> dict:
+    """List recent classified mails (including safe/unflagged mails) within ACL scope."""
+    scope = _scope(labels)
+    if not scope:
+        return {'available': False, 'rows': [], 'counts': {}, 'has_more': False}
+    q_clean = (query or '').strip()[:80]
+    like_pat = f'%{q_clean}%' if q_clean else ''
+    lim = max(1, min(100, int(limit)))
+    off = max(0, int(offset))
+
+    with conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
+        since_7d = time.time() - 7 * 86400
+        counts_rows = _safe_query(
+            cur,
+            '''SELECT COALESCE(verdict, 'overig') AS verdict, count(*)::int AS n
+               FROM portal_mail_stream
+               WHERE mailbox = ANY(%s) AND first_seen >= %s
+               GROUP BY COALESCE(verdict, 'overig')''',
+            (scope, since_7d),
+        )
+        if counts_rows is None:
+            return {'available': False, 'rows': [], 'counts': {}, 'has_more': False}
+        counts = {r['verdict']: int(r['n']) for r in counts_rows}
+
+        clauses = ['mailbox = ANY(%s)']
+        params: list = [scope]
+        if verdict == 'flagged':
+            clauses.append("verdict IN ('review', 'suspicious', 'phishing')")
+        elif verdict in ('safe', 'review', 'suspicious', 'phishing'):
+            clauses.append('verdict = %s')
+            params.append(verdict)
+        if like_pat:
+            clauses.append('(from_addr ILIKE %s OR from_domain ILIKE %s OR COALESCE(subject, \'\') ILIKE %s)')
+            params.extend([like_pat, like_pat, like_pat])
+        params.extend([lim + 1, off])
+
+        rows = _safe_query(
+            cur,
+            f'''SELECT mailbox, uidvalidity, uid, first_seen, from_addr, from_domain, subject,
+                       verdict, confidence, category, model, latency_ms,
+                       decision_id, decision_status, decision_choice, measured
+                FROM portal_mail_stream
+                WHERE {' AND '.join(clauses)}
+                ORDER BY first_seen DESC, uid DESC
+                LIMIT %s OFFSET %s''',
+            tuple(params),
+        ) or []
+        has_more = len(rows) > lim
+        page_rows = [dict(r) for r in rows[:lim]]
+
+        # Batch-enrich visible page rows with Investigator outcome (single query, zero N+1).
+        if page_rows:
+            uids = sorted({int(r['uid']) for r in page_rows if r.get('uid') is not None})
+            inv_rows = _safe_query(
+                cur,
+                '''SELECT DISTINCT ON (mailbox, uidvalidity, uid)
+                          mailbox, uidvalidity, uid, contract_outcome, job_status,
+                          verdict, pivot_detected
+                   FROM portal_investigator_runs
+                   WHERE mailbox = ANY(%s) AND uid = ANY(%s)
+                   ORDER BY mailbox, uidvalidity, uid, job_created_at DESC, job_id DESC''',
+                (scope, uids),
+            ) or []
+            inv_map = {
+                (r['mailbox'], int(r['uidvalidity']), int(r['uid'])): {
+                    'outcome': r['contract_outcome'] or r['job_status'],
+                    'status': r['job_status'],
+                    'verdict': r['verdict'],
+                    'pivot_detected': bool(r['pivot_detected']),
+                }
+                for r in inv_rows
+            }
+            for r in page_rows:
+                key = (r['mailbox'], int(r['uidvalidity']), int(r['uid']))
+                if key in inv_map:
+                    r['investigator'] = inv_map[key]
+
+        return {
+            'available': True,
+            'rows': page_rows,
+            'counts': counts,
+            'has_more': has_more,
+        }
+
+
+def mail_detail(conn, labels, mailbox_label: str, uidvalidity: int, uid: int) -> dict | None:
+    """Single classified mail detail (including safe/unflagged mails) within ACL scope."""
+    if mailbox_label not in labels:
+        return None
+    try:
+        mailbox = _instance.current_instance().address_for(mailbox_label)
+    except KeyError:
+        return None
+    with conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
+        rows = _safe_query(
+            cur,
+            '''SELECT mailbox, uidvalidity, uid, first_seen, from_addr, from_domain, subject,
+                      verdict, confidence, category, model, latency_ms,
+                      decision_id, decision_status, decision_choice, measured
+               FROM portal_mail_stream
+               WHERE mailbox = %s AND uidvalidity = %s AND uid = %s
+               LIMIT 1''',
+            (mailbox, int(uidvalidity), int(uid)),
+        )
+        if not rows:
+            return None
+        row = dict(rows[0])
+        sender = (row.get('from_addr') or '').strip().lower()
+        dom = (row.get('from_domain') or '').strip().lower()
+        if sender:
+            c_rows = _safe_query(
+                cur,
+                '''SELECT addr, dom, kind, kind_source, approved_by, first_seen, last_seen
+                   FROM contact WHERE mailbox = %s AND lower(addr) = %s LIMIT 1''',
+                (mailbox, sender),
+            )
+            row['contact'] = dict(c_rows[0]) if c_rows else None
+            cig_rows = _safe_query(
+                cur,
+                '''SELECT addr, display_name_norm, registrable_domain,
+                          in_n, out_n, first_seen, last_seen, maturity_tier
+                   FROM contact_identity_graph
+                   WHERE mailbox = %s AND addr = %s LIMIT 1''',
+                (mailbox, sender),
+            )
+            row['identity_profile'] = dict(cig_rows[0]) if cig_rows else None
+            style_rows = _safe_query(
+                cur,
+                '''SELECT primary_lang, formality, typical_link_domains,
+                          typical_attach_types, dkim_domains, relay_domains,
+                          sample_n, updated_at
+                   FROM sender_style_profile
+                   WHERE mailbox = %s AND addr = %s LIMIT 1''',
+                (mailbox, sender),
+            )
+            row['style_profile'] = dict(style_rows[0]) if style_rows else None
+        if dom:
+            i_rows = _safe_query(
+                cur,
+                '''SELECT dkim_d, return_path_dom, primary_lang, n, last_seen
+                   FROM sender_infra
+                   WHERE mailbox = %s AND registrable_domain = %s
+                   ORDER BY n DESC, last_seen DESC LIMIT 5''',
+                (mailbox, dom),
+            )
+            row['sender_infra'] = [dict(r) for r in (i_rows or ())]
+        row['investigator'] = investigator_run_for_mail(cur, mailbox, int(uidvalidity), int(uid))
+        return row
+
+
+def learning_overview(conn, labels, *, query: str = '', kind: str = '', offset: int = 0, limit: int = 40) -> dict:
+    """Read learned sender/relation profiles, conversation profiles, backfill, packs, and tactic memory."""
+    scope = _scope(labels)
+    if not scope:
+        return {'contacts': [], 'has_more_contacts': False, 'infra': [], 'profiles': [],
+                'personal_tactics': [], 'public_tactics': [], 'payment_anchors': [],
+                'conversation_summary': {'available': False, 'maturity_counts': {}, 'threads': {}},
+                'backfill': [], 'detection_packs': _load_detection_packs_summary(), 'summary': {}}
+    q_clean = (query or '').strip()[:80]
+    like_pat = f'%{q_clean}%' if q_clean else ''
+    lim = max(1, min(100, int(limit)))
+    off = max(0, int(offset))
+
+    with conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
+
+        # 1. Learned contacts enriched with relation_snapshot_v2 + conversation identity/style (if available)
+        clauses = ['c.mailbox = ANY(%s)']
+        params: list = [scope]
+        if kind and kind in KIND_FILTER_VALUES:
+            clauses.append('c.kind = %s')
+            params.append(kind)
+        if like_pat:
+            clauses.append('(c.addr ILIKE %s OR c.dom ILIKE %s)')
+            params.extend([like_pat, like_pat])
+        params.extend([lim + 1, off])
+
+        contacts = _safe_query(
+            cur,
+            f'''SELECT c.mailbox, c.addr, c.dom, c.kind, c.kind_source, c.approved_by,
+                       c.first_seen, c.last_seen,
+                       rs.claims AS v2_claims,
+                       cig.maturity_tier, cig.in_n AS cig_in_n, cig.out_n AS cig_out_n,
+                       cig.display_name_norm,
+                       ssp.formality AS style_formality, ssp.primary_lang AS style_lang,
+                       ssp.sample_n AS style_samples, ssp.typical_attach_types AS style_attach_types
+                FROM contact c
+                LEFT JOIN LATERAL (
+                    SELECT s.claims
+                    FROM relation_snapshot_v2 s
+                    WHERE s.mailbox = c.mailbox AND lower(s.addr) = lower(c.addr)
+                    ORDER BY s.computed_at DESC LIMIT 1
+                ) rs ON true
+                LEFT JOIN contact_identity_graph cig
+                  ON cig.mailbox = c.mailbox AND cig.addr = lower(btrim(c.addr))
+                LEFT JOIN sender_style_profile ssp
+                  ON ssp.mailbox = c.mailbox AND ssp.addr = lower(btrim(c.addr))
+                WHERE {' AND '.join(clauses)}
+                ORDER BY (c.kind_source = 'human') DESC, c.last_seen DESC NULLS LAST, c.addr
+                LIMIT %s OFFSET %s''',
+            tuple(params),
+        )
+        if contacts is None:
+            contacts = _safe_query(
+                cur,
+                f'''SELECT c.mailbox, c.addr, c.dom, c.kind, c.kind_source, c.approved_by,
+                           c.first_seen, c.last_seen,
+                           rs.claims AS v2_claims
+                    FROM contact c
+                    LEFT JOIN LATERAL (
+                        SELECT s.claims
+                        FROM relation_snapshot_v2 s
+                        WHERE s.mailbox = c.mailbox AND lower(s.addr) = lower(c.addr)
+                        ORDER BY s.computed_at DESC LIMIT 1
+                    ) rs ON true
+                    WHERE {' AND '.join(clauses)}
+                    ORDER BY (c.kind_source = 'human') DESC, c.last_seen DESC NULLS LAST, c.addr
+                    LIMIT %s OFFSET %s''',
+                tuple(params),
+            )
+        if contacts is None:
+            contacts = _safe_query(
+                cur,
+                f'''SELECT c.mailbox, c.addr, c.dom, c.kind, c.kind_source, c.approved_by,
+                           c.first_seen, c.last_seen, NULL::jsonb AS v2_claims
+                    FROM contact c
+                    WHERE {' AND '.join(clauses)}
+                    ORDER BY (c.kind_source = 'human') DESC, c.last_seen DESC NULLS LAST, c.addr
+                    LIMIT %s OFFSET %s''',
+                tuple(params),
+            ) or []
+        has_more = len(contacts) > lim
+        contacts = [dict(r) for r in contacts[:lim]]
+
+        # Summary counts across contacts (ACL-scoped)
+        c_sum_rows = _safe_query(
+            cur,
+            '''SELECT count(*)::int AS total,
+                      count(*) FILTER (WHERE kind = 'vertrouwd' AND kind_source = 'human')::int AS trusted,
+                      count(*) FILTER (WHERE kind = 'geblokkeerd' AND kind_source = 'human')::int AS blocked,
+                      count(DISTINCT dom)::int AS domains
+               FROM contact WHERE mailbox = ANY(%s)''',
+            (scope,),
+        )
+        c_summary = dict(c_sum_rows[0]) if c_sum_rows else {'total': 0, 'trusted': 0, 'blocked': 0, 'domains': 0}
+
+        # 2. Mailbox profiles (Rank 6)
+        profiles = [dict(r) for r in (_safe_query(
+            cur,
+            '''SELECT mailbox, window_days, total_mails, cold_rate, primary_langs, top_link_domains, computed_at
+               FROM mailbox_profile WHERE mailbox = ANY(%s) ORDER BY mailbox''',
+            (scope,),
+        ) or ())]
+
+        # 3. Sender infrastructure & language baseline (Rank 6)
+        infra = [dict(r) for r in (_safe_query(
+            cur,
+            '''SELECT mailbox, registrable_domain,
+                      array_remove(array_agg(DISTINCT NULLIF(dkim_d, '')), NULL) AS dkim_domains,
+                      array_remove(array_agg(DISTINCT NULLIF(primary_lang, '')), NULL) AS langs,
+                      sum(n)::int AS observations,
+                      max(last_seen) AS last_seen
+               FROM sender_infra
+               WHERE mailbox = ANY(%s)
+               GROUP BY mailbox, registrable_domain
+               ORDER BY sum(n) DESC, max(last_seen) DESC
+               LIMIT 25''',
+            (scope,),
+        ) or ())]
+
+        # 4. Personal PII-stripped tactic memory (ACL-scoped)
+        personal_tactics = [dict(r) for r in (_safe_query(
+            cur,
+            '''SELECT id, mailbox, label, source_kind, tactic_summary, tags, updated_at
+               FROM portal_tactic_memory
+               WHERE mailbox = ANY(%s)
+               ORDER BY updated_at DESC, id DESC
+               LIMIT 30''',
+            (scope,),
+        ) or ())]
+
+        # 5. Shared read-only public scam playbooks (no PII)
+        public_tactics = [dict(r) for r in (_safe_query(
+            cur,
+            '''SELECT tactic_key, category, lang, tactic_summary, tags, updated_at
+               FROM public_tactic_memory
+               WHERE active
+               ORDER BY lang, category, tactic_key''',
+        ) or ())]
+
+        # 6. Verified payment anchors (ACL-scoped via portal_payment_anchors security_barrier view)
+        payment_anchors = [dict(r) for r in (_safe_query(
+            cur,
+            '''SELECT mailbox, from_addr, iban, verified_by, verified_at
+               FROM portal_payment_anchors
+               WHERE mailbox = ANY(%s)
+               ORDER BY verified_at DESC, from_addr, iban
+               LIMIT 100''',
+            (scope,),
+        ) or ())]
+
+        # 7. Phase 1–2 Conversation Identity Graph, Thread Continuity & 180-Day Backfill
+        conv_summary = _conversation_summary(cur, scope)
+        backfill = _backfill_rows(cur, scope)
+
+        return {
+            'contacts': contacts,
+            'has_more_contacts': has_more,
+            'summary': c_summary,
+            'profiles': profiles,
+            'infra': infra,
+            'personal_tactics': personal_tactics,
+            'public_tactics': public_tactics,
+            'payment_anchors': payment_anchors,
+            'conversation_summary': conv_summary,
+            'backfill': backfill,
+            'detection_packs': _load_detection_packs_summary(),
+        }
+
+
+def _extract_signal_tags(evidence) -> set[str]:
+    from .signals import extract_signal_tags
+    return extract_signal_tags(evidence)
+
+
+def statistics_overview(conn, labels) -> dict:
+    """Live portal calibration, Agent Harness performance, signal precision, Sent Watch & telemetry."""
+    scope = _scope(labels)
+    now = time.time()
+    since_7d = now - 7 * 86400
+    since_30d = now - 30 * 86400
+    packs_summary = _load_detection_packs_summary()
+    out: dict = {
+        'generated_at': datetime.fromtimestamp(now, timezone.utc),
+        'verdicts_7d': {'total': 0, 'by_verdict': {}, 'by_mailbox': {}},
+        'verdicts_30d': {'total': 0, 'by_verdict': {}},
+        'decisions_7d': {'total': 0, 'scam': 0, 'valid': 0, 'self': 0},
+        'signals_30d': {},
+        'signals_all_30d': {},
+        'feeds': [],
+        'memory': {'personal': 0, 'public': 0},
+        'rdap': {'cached': 0, 'young': 0},
+        'clawbacks_30d': {'applied': 0, 'skipped': 0, 'queued': 0},
+        'behavior': [],
+        'investigator': {
+            'available': False,
+            'total_7d': 0, 'total_30d': 0,
+            'cleared_7d': 0, 'upgraded_7d': 0,
+            'rate_7d_pct': 0.0,
+            'by_outcome_30d': {},
+            'top_gate_reasons_30d': [],
+            'avg_latency_ms': 0, 'avg_tools': 0.0,
+            'outbox_30d': {'applied': 0, 'skipped': 0, 'queued': 0, 'uncertain': 0, 'fallback': 0},
+            'iban_receipts': {'pending': 0, 'anchored': 0, 'dismissed': 0, 'flagged': 0},
+        },
+        'sent_watch': {
+            'status': [],
+            'recent_alerts': [],
+            'totals_30d': {'total': 0, 'replied_to_phishing': 0, 'outbound_ato_burst': 0},
+        },
+        'telemetry': {
+            'cache': {
+                'passive_cached': 0, 'passive_missing_dmarc': 0,
+                'passive_missing_spf': 0, 'passive_ct_young': 0,
+                'web_cached': 0, 'web_iban_verified': 0,
+            },
+            'quotas': {
+                'passive_today': 0, 'passive_7d': 0,
+                'web_today': 0, 'web_7d': 0,
+                'a2a_today': 0, 'a2a_7d': 0,
+            },
+            'a2a_agents': [],
+        },
+        'conversation_summary': {
+            'available': False, 'maturity_counts': {}, 'contacts_total': 0,
+            'mature_two_way': 0, 'style_total': 0, 'style_active': 0,
+            'threads': {'total': 0, 'user_sent': 0, 'external': 0, 'multi_turn': 0},
+        },
+        'backfill': [],
+        'detection_packs': {
+            'saas_count': packs_summary['saas_count'],
+            'tactic_count': packs_summary['tactic_count'],
+        },
+    }
+    if not scope:
+        return out
+
+    with conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
+
+        # 1. Verdicts 7d and 30d from portal_mail_stream (ACL-scoped)
+        v30_rows = _safe_query(
+            cur,
+            '''SELECT mailbox, COALESCE(verdict, 'overig') AS verdict,
+                      count(*) FILTER (WHERE first_seen >= %s)::int AS n7,
+                      count(*)::int AS n30
+               FROM portal_mail_stream
+               WHERE mailbox = ANY(%s) AND first_seen >= %s
+               GROUP BY mailbox, COALESCE(verdict, 'overig')
+               ORDER BY mailbox, verdict''',
+            (since_7d, scope, since_30d),
+        ) or []
+        by_v7: dict[str, int] = {}
+        by_mb7: dict[str, dict[str, int]] = {}
+        by_v30: dict[str, int] = {}
+        for r in v30_rows:
+            v = r['verdict'] if r['verdict'] in ('safe', 'review', 'suspicious', 'phishing') else 'overig'
+            n7, n30 = int(r['n7'] or 0), int(r['n30'] or 0)
+            if n7:
+                by_v7[v] = by_v7.get(v, 0) + n7
+                by_mb7.setdefault(r['mailbox'], {})[v] = by_mb7.get(r['mailbox'], {}).get(v, 0) + n7
+            if n30:
+                by_v30[v] = by_v30.get(v, 0) + n30
+        out['verdicts_7d'] = {'total': sum(by_v7.values()), 'by_verdict': by_v7, 'by_mailbox': by_mb7}
+        out['verdicts_30d'] = {'total': sum(by_v30.values()), 'by_verdict': by_v30}
+
+        # 2. Human decisions & 30d signal precision (ACL-scoped)
+        dec_rows = _safe_query(
+            cur,
+            '''SELECT r.choice, r.decided_at, e.evidence
+               FROM decision_review_result r
+               LEFT JOIN decision_mail_explanation e
+                 ON e.id = r.decision_id AND e.mailbox = r.mailbox
+               WHERE r.mailbox = ANY(%s) AND r.decided_at >= to_timestamp(%s)''',
+            (scope, since_30d),
+        ) or []
+        d7 = {'total': 0, 'scam': 0, 'valid': 0, 'self': 0}
+        sig30: dict[str, dict[str, int]] = {}
+        for r in dec_rows:
+            ch = str(r['choice'] or '')
+            is_scam = ch == 'review_spam'
+            is_valid = ch in ('review_valid', 'review_valid_learn', 'review_valid_anchor')
+            is_self = ch == 'review_self'
+            ts = r['decided_at'].timestamp() if r.get('decided_at') else 0.0
+            if ts >= since_7d:
+                d7['total'] += 1
+                if is_scam:
+                    d7['scam'] += 1
+                elif is_valid:
+                    d7['valid'] += 1
+                elif is_self:
+                    d7['self'] += 1
+            for tag in _extract_signal_tags(r.get('evidence')):
+                b = sig30.setdefault(tag, {'total': 0, 'scam': 0, 'valid': 0})
+                b['total'] += 1
+                if is_scam:
+                    b['scam'] += 1
+                elif is_valid:
+                    b['valid'] += 1
+        out['decisions_7d'] = d7
+        out['signals_30d'] = sig30
+
+        # 2b. All-mail 30d signal detections across Phase 1–4 signals (ACL-scoped, bounded).
+        all_sig_rows = _safe_query(
+            cur,
+            '''SELECT verdict, measured
+               FROM portal_mail_stream
+               WHERE mailbox = ANY(%s)
+                 AND first_seen >= %s
+                 AND measured IS NOT NULL
+               ORDER BY first_seen DESC
+               LIMIT 5000''',
+            (scope, since_30d),
+        ) or []
+        sig_all_30d: dict[str, dict[str, int]] = {}
+        for r in all_sig_rows:
+            is_flagged = str(r.get('verdict') or '') in ('review', 'suspicious', 'phishing')
+            for tag in _extract_signal_tags(r.get('measured')):
+                b = sig_all_30d.setdefault(tag, {'total': 0, 'flagged': 0})
+                b['total'] += 1
+                if is_flagged:
+                    b['flagged'] += 1
+        out['signals_all_30d'] = sig_all_30d
+
+        # 3. Public feeds & tactic memory counts
+        out['feeds'] = [dict(r) for r in (_safe_query(
+            cur, 'SELECT feed, status, item_count, synced_at FROM public_feed_sync ORDER BY feed',
+        ) or ())]
+        pm = _safe_query(cur, 'SELECT count(*)::int AS n FROM portal_tactic_memory WHERE mailbox = ANY(%s)', (scope,))
+        pubm = _safe_query(cur, 'SELECT count(*)::int AS n FROM public_tactic_memory WHERE active')
+        out['memory'] = {
+            'personal': int(pm[0]['n']) if pm else 0,
+            'public': int(pubm[0]['n']) if pubm else 0,
+        }
+
+        # 4. RDAP cache & Tier-3 clawbacks (clawbacks ACL-scoped)
+        rdap = _safe_query(
+            cur,
+            '''SELECT count(*)::int AS cached,
+                      count(*) FILTER (WHERE age_days IS NOT NULL AND age_days < 90)::int AS young
+               FROM rdap_cache''',
+        )
+        if rdap:
+            out['rdap'] = {'cached': int(rdap[0]['cached']), 'young': int(rdap[0]['young'])}
+
+        cb_rows = _safe_query(
+            cur,
+            '''SELECT status, count(*)::int AS n
+               FROM tier3_clawback_outbox
+               WHERE mailbox = ANY(%s) AND created_at >= to_timestamp(%s)
+               GROUP BY status''',
+            (scope, since_30d),
+        ) or []
+        cb = {'applied': 0, 'skipped': 0, 'queued': 0}
+        for r in cb_rows:
+            st = r['status']
+            if st in cb:
+                cb[st] = int(r['n'])
+            elif st in ('applying', 'uncertain'):
+                cb['queued'] += int(r['n'])
+        out['clawbacks_30d'] = cb
+
+        # 5. Rank 4a behavior readiness (ACL-scoped)
+        out['behavior'] = [dict(r) for r in (_safe_query(
+            cur,
+            '''SELECT mailbox, active, archive_qualified, bound_transitions,
+                      junk_transitions, archive_kept, latest_event_at
+               FROM portal_behavior_readiness
+               WHERE mailbox = ANY(%s)
+               ORDER BY mailbox''',
+            (scope,),
+        ) or ())]
+
+        # 6. Phase 2–3 Investigator performance, gate reasons, outbox & IBAN receipts (ACL-scoped)
+        inv_outcome_rows = _safe_query(
+            cur,
+            '''SELECT COALESCE(contract_outcome, job_status) AS outcome,
+                      count(*) FILTER (WHERE job_created_at >= now() - interval '7 days')::int AS n7,
+                      count(*)::int AS n30,
+                      COALESCE(sum(latency_ms) FILTER (WHERE latency_ms IS NOT NULL AND latency_ms > 0), 0)::bigint AS lat_sum,
+                      count(*) FILTER (WHERE latency_ms IS NOT NULL AND latency_ms > 0)::int AS lat_n,
+                      COALESCE(sum(tool_call_count) FILTER (WHERE trace_id IS NOT NULL), 0)::bigint AS tools_sum,
+                      count(*) FILTER (WHERE trace_id IS NOT NULL)::int AS traced_n
+               FROM portal_investigator_runs
+               WHERE mailbox = ANY(%s)
+                 AND job_created_at >= now() - interval '30 days'
+               GROUP BY COALESCE(contract_outcome, job_status)''',
+            (scope,),
+        )
+        if inv_outcome_rows is not None:
+            inv = out['investigator']
+            inv['available'] = True
+            by_out30: dict[str, int] = {}
+            tot7 = 0
+            tot30 = 0
+            clr7 = 0
+            upg7 = 0
+            lat_sum = 0
+            lat_tot = 0
+            tools_sum = 0
+            traced_tot = 0
+            for r in inv_outcome_rows:
+                oc = str(r['outcome'] or '')
+                n7 = int(r['n7'] or 0)
+                n30 = int(r['n30'] or 0)
+                by_out30[oc] = by_out30.get(oc, 0) + n30
+                tot7 += n7
+                tot30 += n30
+                if oc in ('soft_clear', 'iban_verified_clear'):
+                    clr7 += n7
+                elif oc == 'upgrade':
+                    upg7 += n7
+                lat_sum += int(r['lat_sum'] or 0)
+                lat_tot += int(r['lat_n'] or 0)
+                tools_sum += int(r['tools_sum'] or 0)
+                traced_tot += int(r['traced_n'] or 0)
+            inv['total_7d'] = tot7
+            inv['total_30d'] = tot30
+            inv['cleared_7d'] = clr7
+            inv['upgraded_7d'] = upg7
+            v7_tot = int(out['verdicts_7d']['total'] or 0)
+            inv['rate_7d_pct'] = round(100.0 * tot7 / v7_tot, 1) if v7_tot else 0.0
+            inv['by_outcome_30d'] = by_out30
+            if lat_tot > 0:
+                inv['avg_latency_ms'] = int(round(lat_sum / lat_tot))
+            if traced_tot > 0:
+                inv['avg_tools'] = round(tools_sum / traced_tot, 1)
+
+            gate_rows = _safe_query(
+                cur,
+                '''SELECT reason, count(*)::int AS n
+                   FROM portal_investigator_runs,
+                        LATERAL unnest(gate_reasons) AS reason
+                   WHERE mailbox = ANY(%s)
+                     AND job_created_at >= now() - interval '30 days'
+                     AND reason <> ''
+                   GROUP BY reason
+                   ORDER BY n DESC, reason
+                   LIMIT 10''',
+                (scope,),
+            ) or []
+            inv['top_gate_reasons_30d'] = [{'reason': str(r['reason']), 'count': int(r['n'])} for r in gate_rows]
+
+            ob_rows = _safe_query(
+                cur,
+                '''SELECT COALESCE(sum(applied_30d), 0)::int AS applied,
+                          COALESCE(sum(skipped_30d), 0)::int AS skipped,
+                          COALESCE(sum(queued_now), 0)::int AS queued,
+                          COALESCE(sum(uncertain_30d), 0)::int AS uncertain,
+                          COALESCE(sum(fallback_alerts_30d), 0)::int AS fallback
+                   FROM portal_investigator_outbox_stats
+                   WHERE mailbox = ANY(%s)''',
+                (scope,),
+            )
+            if ob_rows:
+                inv['outbox_30d'] = {k: int(ob_rows[0][k] or 0) for k in ('applied', 'skipped', 'queued', 'uncertain', 'fallback')}
+
+            rec_rows = _safe_query(
+                cur,
+                '''SELECT status, count(*)::int AS n
+                   FROM portal_verified_iban_receipts
+                   WHERE mailbox = ANY(%s)
+                   GROUP BY status''',
+                (scope,),
+            ) or []
+            for r in rec_rows:
+                st = str(r['status'] or '')
+                if st in inv['iban_receipts']:
+                    inv['iban_receipts'][st] = int(r['n'] or 0)
+
+        # 7. Phase 4 Outbound Sent Watch status & 30d alerts (ACL-scoped)
+        sw_status = _safe_query(
+            cur,
+            '''SELECT mailbox, sent_folder, hourly_msg_avg_7d, hourly_recip_avg_7d,
+                      last_polled_at, events_7d, events_30d, alerts_30d,
+                      phish_reply_alerts_30d, ato_burst_alerts_30d
+               FROM portal_sent_watch_status
+               WHERE mailbox = ANY(%s)
+               ORDER BY mailbox''',
+            (scope,),
+        ) or []
+        sw_alerts = _safe_query(
+            cur,
+            '''SELECT alert_id, mailbox, alert_kind, thread_root_mid,
+                      mail_uidvalidity, mail_uid, summary, created_at
+               FROM portal_sent_watch_alerts
+               WHERE mailbox = ANY(%s)
+                 AND created_at >= now() - interval '30 days'
+               ORDER BY created_at DESC, alert_id DESC
+               LIMIT 10''',
+            (scope,),
+        ) or []
+        sw_counts = _safe_query(
+            cur,
+            '''SELECT alert_kind, count(*)::int AS n
+               FROM portal_sent_watch_alerts
+               WHERE mailbox = ANY(%s)
+                 AND created_at >= now() - interval '30 days'
+               GROUP BY alert_kind''',
+            (scope,),
+        ) or []
+        sw_totals = {'total': 0, 'replied_to_phishing': 0, 'outbound_ato_burst': 0}
+        for r in sw_counts:
+            ak = str(r['alert_kind'] or '')
+            n = int(r['n'] or 0)
+            sw_totals['total'] += n
+            if ak in sw_totals:
+                sw_totals[ak] = n
+        out['sent_watch'] = {
+            'status': [dict(r) for r in sw_status],
+            'recent_alerts': [dict(r) for r in sw_alerts],
+            'totals_30d': sw_totals,
+        }
+
+        # 8. Phase 2–3 Domain Intel cache, Web Verify & A2A telemetry (quotas & A2A ACL-scoped)
+        cache_rows = _safe_query(
+            cur,
+            '''SELECT passive_cached, passive_missing_dmarc, passive_missing_spf,
+                      passive_ct_young, web_cached, web_iban_verified
+               FROM portal_intel_cache_stats LIMIT 1''',
+        )
+        if cache_rows:
+            out['telemetry']['cache'] = {k: int(cache_rows[0][k] or 0) for k in out['telemetry']['cache']}
+
+        quota_rows = _safe_query(
+            cur,
+            '''SELECT COALESCE(sum(passive_today), 0)::int AS passive_today,
+                      COALESCE(sum(passive_7d), 0)::int AS passive_7d,
+                      COALESCE(sum(web_today), 0)::int AS web_today,
+                      COALESCE(sum(web_7d), 0)::int AS web_7d,
+                      COALESCE(sum(a2a_today), 0)::int AS a2a_today,
+                      COALESCE(sum(a2a_7d), 0)::int AS a2a_7d
+               FROM portal_agent_telemetry
+               WHERE mailbox = ANY(%s)''',
+            (scope,),
+        )
+        if quota_rows:
+            out['telemetry']['quotas'] = {k: int(quota_rows[0][k] or 0) for k in out['telemetry']['quotas']}
+
+        a2a_rows = _safe_query(
+            cur,
+            '''SELECT mailbox, agent_name, calls_today, calls_7d
+               FROM portal_a2a_usage
+               WHERE mailbox = ANY(%s)
+               ORDER BY calls_7d DESC, agent_name, mailbox
+               LIMIT 20''',
+            (scope,),
+        ) or []
+        out['telemetry']['a2a_agents'] = [dict(r) for r in a2a_rows]
+
+        # 9. Phase 1–2 Conversation Identity Maturity & 180-Day Backfill (ACL-scoped)
+        out['conversation_summary'] = _conversation_summary(cur, scope)
+        out['backfill'] = _backfill_rows(cur, scope)
+
+    return out
+
+
+def investigated_overview(conn, labels, *, outcome: str = '', offset: int = 0, limit: int = 40) -> dict:
+    """Read ACL-scoped AI investigator runs (7d counts + paginated runs), receipts, and outbox/tool telemetry."""
+    empty = {
+        'available': False,
+        'runs': [],
+        'counts_7d': {},
+        'pending_receipts': [],
+        'resolved_receipts': [],
+        'outbox_30d': None,
+        'quotas_7d': None,
+        'has_more': False,
+    }
+    scope = _scope(labels)
+    if not scope:
+        return empty
+    out_filter = outcome if outcome in INVESTIGATOR_OUTCOME_FILTERS else ''
+    lim = max(1, min(100, int(limit)))
+    off = max(0, int(offset))
+
+    with conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
+        counts_rows = _safe_query(
+            cur,
+            '''SELECT COALESCE(contract_outcome, job_status) AS outcome, count(*)::int AS n
+               FROM portal_investigator_runs
+               WHERE mailbox = ANY(%s)
+                 AND job_created_at >= now() - interval '7 days'
+               GROUP BY COALESCE(contract_outcome, job_status)''',
+            (scope,),
+        )
+        if counts_rows is None:
+            return empty
+        counts_7d = {str(r['outcome']): int(r['n']) for r in counts_rows}
+
+        clauses = ['mailbox = ANY(%s)']
+        params: list = [scope]
+        if out_filter == 'active':
+            clauses.append("job_status IN ('queued', 'running')")
+        elif out_filter:
+            clauses.append('contract_outcome = %s')
+            params.append(out_filter)
+        params.extend([lim + 1, off])
+
+        runs_rows = _safe_query(
+            cur,
+            f'''SELECT job_id, mailbox, uidvalidity, uid, message_id, gate_reasons,
+                       phase1_level, phase1_verdict, phase1_confidence, hold_alert,
+                       job_status, job_created_at, job_finished_at,
+                       trace_id, verdict, confidence, pivot_detected, solicitation_verified,
+                       contract_outcome, contract_reason, summary, reasoning, evidence_refs,
+                       tool_call_count, model, latency_ms, from_addr, from_domain, subject
+                FROM portal_investigator_runs
+                WHERE {' AND '.join(clauses)}
+                ORDER BY job_created_at DESC, job_id DESC
+                LIMIT %s OFFSET %s''',
+            tuple(params),
+        ) or []
+        has_more = len(runs_rows) > lim
+
+        pending_receipts = [dict(r) for r in (_safe_query(
+            cur,
+            '''SELECT receipt_id, mailbox, from_addr, iban, verified_domain, verified_url,
+                      source_message_id, job_id, status, created_at, resolved_at
+               FROM portal_verified_iban_receipts
+               WHERE mailbox = ANY(%s) AND status = 'pending'
+               ORDER BY created_at DESC, receipt_id DESC
+               LIMIT 50''',
+            (scope,),
+        ) or ())]
+
+        resolved_receipts = [dict(r) for r in (_safe_query(
+            cur,
+            '''SELECT receipt_id, mailbox, from_addr, iban, verified_domain, verified_url,
+                      source_message_id, job_id, status, created_at, resolved_at
+               FROM portal_verified_iban_receipts
+               WHERE mailbox = ANY(%s) AND status <> 'pending'
+               ORDER BY resolved_at DESC NULLS LAST, receipt_id DESC
+               LIMIT 20''',
+            (scope,),
+        ) or ())]
+
+        ob_rows = _safe_query(
+            cur,
+            '''SELECT COALESCE(sum(applied_30d), 0)::int AS applied,
+                      COALESCE(sum(skipped_30d), 0)::int AS skipped,
+                      COALESCE(sum(queued_now), 0)::int AS queued,
+                      COALESCE(sum(fallback_alerts_30d), 0)::int AS fallback
+               FROM portal_investigator_outbox_stats
+               WHERE mailbox = ANY(%s)''',
+            (scope,),
+        )
+        outbox_30d = (
+            {k: int(ob_rows[0][k] or 0) for k in ('applied', 'skipped', 'queued', 'fallback')}
+            if ob_rows else None
+        )
+
+        q_rows = _safe_query(
+            cur,
+            '''SELECT COALESCE(sum(passive_7d), 0)::int AS passive,
+                      COALESCE(sum(web_7d), 0)::int AS web,
+                      COALESCE(sum(a2a_7d), 0)::int AS a2a
+               FROM portal_agent_telemetry
+               WHERE mailbox = ANY(%s)''',
+            (scope,),
+        )
+        quotas_7d = (
+            {k: int(q_rows[0][k] or 0) for k in ('passive', 'web', 'a2a')}
+            if q_rows else None
+        )
+
+        return {
+            'available': True,
+            'runs': [dict(r) for r in runs_rows[:lim]],
+            'counts_7d': counts_7d,
+            'pending_receipts': pending_receipts,
+            'resolved_receipts': resolved_receipts,
+            'outbox_30d': outbox_30d,
+            'quotas_7d': quotas_7d,
+            'has_more': has_more,
+        }
+
+
+def iban_receipt_mailbox(conn, labels, receipt_id: int) -> str | None:
+    """Return the mailbox of receipt_id if it falls within labels' ACL scope, else None."""
+    scope = _scope(labels)
+    if not scope or int(receipt_id) <= 0:
+        return None
+    with conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
+        rows = _safe_query(
+            cur,
+            '''SELECT mailbox
+               FROM portal_verified_iban_receipts
+               WHERE receipt_id = %s AND mailbox = ANY(%s)
+               LIMIT 1''',
+            (int(receipt_id), scope),
+        )
+        if not rows:
+            return None
+        return str(rows[0]['mailbox'])
+
+
+def resolve_iban_receipt(conn, *, mailbox: str, receipt_id: int, action: str, actor: str) -> str:
+    """Resolve a pending verified IBAN receipt via least-privilege SECURITY DEFINER function."""
+    if action not in IBAN_RECEIPT_ACTIONS:
+        raise ValueError(f'unsupported iban receipt action: {action!r}')
+    with conn, conn.cursor() as cur:
+        cur.execute(
+            'SELECT dokimasia.resolve_verified_iban_receipt(%s, %s, %s, %s)',
+            (mailbox, int(receipt_id), action, actor),
+        )
+        row = cur.fetchone()
+    return str(row[0]) if row and row[0] is not None else 'not_found'
+

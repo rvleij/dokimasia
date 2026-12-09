@@ -1,0 +1,316 @@
+"""Offline unit tests for fast disposable-PG test runner & release-train CLI."""
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load(name: str):
+    spec = importlib.util.spec_from_file_location(name.removesuffix(".py").replace("-", "_"), ROOT / "scripts" / name)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+    return mod
+
+
+pg_runner = _load("test_disposable_pg.py")
+train = _load("dokimasia-release-train.py")
+
+
+class ReleaseToolingTests(unittest.TestCase):
+    def test_disposable_pg_refuses_dokimasia_prefix_and_enables_fast_test_flags(self):
+        with self.assertRaisesRegex(ValueError, "never start with 'dokimasia'"):
+            pg_runner.build_docker_run_cmd("dokimasia-test-pg", Path("/tmp/sock"))
+
+        cmd = pg_runner.build_docker_run_cmd("pg-disposable-123", Path("/tmp/sock"))
+        self.assertIn("--network", cmd)
+        self.assertEqual(cmd[cmd.index("--network") + 1], "none")
+        self.assertIn("fsync=off", cmd)
+        self.assertIn("synchronous_commit=off", cmd)
+        self.assertIn("full_page_writes=off", cmd)
+
+    def test_release_train_default_tag_format(self):
+        tag = train.default_tag("a6d72b65c5a07649c3e339bdb573c39fe352854e")
+        self.assertRegex(tag, r"^dokimasia:deploy-\d{8}-a6d72b6$")
+
+    def test_release_cli_skips_full_pg_suite_by_default_and_supports_run_tests_and_legacy_skip_tests(self):
+        seen: list[bool] = []
+        with mock.patch.object(train, "cmd_release", side_effect=lambda *a, **kw: seen.append(kw["run_tests"]) or 0):
+            self.assertEqual(train.main(["release", "--branch", "origin/main"]), 0)
+            self.assertEqual(train.main(["release", "--branch", "origin/main", "--skip-tests"]), 0)
+            self.assertEqual(train.main(["release", "--branch", "dokimasia/local", "--run-tests"]), 0)
+        self.assertEqual(seen, [False, False, True])
+
+        with self.assertRaises(SystemExit):
+            train.main(["release", "--branch", "origin/main", "--run-tests", "--skip-tests"])
+
+    def test_cmd_release_does_not_run_disposable_pg_by_default_but_still_builds_and_deploys(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            ext_tmp = repo / "ext-tmp"
+            ext_tmp.mkdir()
+            calls: list[list[str]] = []
+
+            def fake_run(cmd, *, cwd=train.ROOT, capture=False, check=True, env=None):
+                calls.append(list(cmd))
+                if cmd[:3] == ["git", "rev-parse", "--abbrev-ref"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="main\n", stderr="")
+                if cmd[:2] == ["git", "rev-parse"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="a" * 40 + "\n", stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with mock.patch.object(train, "_run", side_effect=fake_run), \
+                 mock.patch.object(train, "compute_archive_manifest") as archive_mock, \
+                 mock.patch.object(train, "cmd_build", return_value={"sha": "b" * 40, "tag": "dokimasia:deploy-20261207-bbbbbbb"}) as build_mock, \
+                 mock.patch.object(train, "compute_extractor_source_sha", return_value=("c" * 64, ext_tmp)), \
+                 mock.patch.object(train, "_live_extractor_state", return_value=(False, "")), \
+                 mock.patch.object(train, "cmd_proof", return_value=0), \
+                 mock.patch.object(train.time, "sleep"):
+                rc = train.cmd_release("origin/main", cwd=repo)
+
+            self.assertEqual(rc, 0)
+            archive_mock.assert_not_called()
+            build_mock.assert_called_once_with("origin/main", tag=None, cwd=repo)
+            self.assertFalse(any("test_disposable_pg.py" in " ".join(c) for c in calls))
+
+    def test_cmd_release_opt_in_run_tests_and_legacy_skip_tests_false_execute_disposable_pg(self):
+        with self.assertRaisesRegex(ValueError, "both run_tests=True and skip_tests=True"):
+            train.cmd_release("origin/main", run_tests=True, skip_tests=True)
+
+        for kwargs in ({"run_tests": True}, {"skip_tests": False}):
+            with self.subTest(kwargs=kwargs), tempfile.TemporaryDirectory() as tmp:
+                repo = Path(tmp)
+                test_tmp = repo / "test-archive"
+                test_tmp.mkdir()
+                calls: list[list[str]] = []
+
+                def fake_run(cmd, *, cwd=train.ROOT, capture=False, check=True, env=None):
+                    calls.append(list(cmd))
+                    if cmd[:3] == ["git", "rev-parse", "--abbrev-ref"]:
+                        return subprocess.CompletedProcess(cmd, 0, stdout="main\n", stderr="")
+                    if cmd[:2] == ["git", "rev-parse"]:
+                        return subprocess.CompletedProcess(cmd, 0, stdout="a" * 40 + "\n", stderr="")
+                    if any("test_disposable_pg.py" in part for part in cmd):
+                        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="failed")
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+                with mock.patch.object(train, "_run", side_effect=fake_run), \
+                     mock.patch.object(train, "compute_archive_manifest", return_value=("d" * 64, {}, test_tmp)), \
+                     mock.patch.object(train, "cmd_build") as build_mock:
+                    with self.assertRaisesRegex(RuntimeError, "disposable-PG test suite failed"):
+                        train.cmd_release("dokimasia/local", cwd=repo, **kwargs)
+
+                build_mock.assert_not_called()
+                self.assertTrue(any("test_disposable_pg.py" in " ".join(c) for c in calls))
+
+    def test_cmd_pull_verifies_labels_and_tags_locally_or_fails_closed(self):
+        import json as _json
+        sha = "1" * 40
+        img_id = "sha256:" + "9" * 64
+        margs = {
+            "MANIFEST_SHA": "a" * 64,
+            "MANIFEST_DAEMON": "b" * 64,
+            "MANIFEST_PLUMBING": "c" * 64,
+            "MANIFEST_HEALTH": "d" * 64,
+            "MANIFEST_CARDS": "e" * 64,
+            "MANIFEST_STATUS": "f" * 64,
+            "MANIFEST_WATCHDOG": "0" * 64,
+        }
+        good_labels = {
+            "org.opencontainers.image.revision": sha,
+            "org.dokimasia.build.manifest_sha": margs["MANIFEST_SHA"],
+            "org.dokimasia.manifest.daemon": margs["MANIFEST_DAEMON"],
+            "org.dokimasia.manifest.plumbing": margs["MANIFEST_PLUMBING"],
+            "org.dokimasia.manifest.health": margs["MANIFEST_HEALTH"],
+            "org.dokimasia.manifest.cards": margs["MANIFEST_CARDS"],
+            "org.dokimasia.manifest.status": margs["MANIFEST_STATUS"],
+            "org.dokimasia.manifest.watchdog": margs["MANIFEST_WATCHDOG"],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            arch = Path(tmp) / "arch"
+            arch.mkdir()
+            extracted = Path(tmp) / "ext"
+            extracted.mkdir()
+            calls: list[list[str]] = []
+
+            def fake_run(cmd, *, cwd=train.ROOT, capture=False, check=True, env=None):
+                calls.append(list(cmd))
+                if cmd[:2] == ["git", "rev-parse"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=sha + "\n", stderr="")
+                if cmd[:3] == ["docker", "image", "inspect"]:
+                    payload = [{"Id": img_id, "Config": {"Labels": good_labels}}]
+                    return subprocess.CompletedProcess(cmd, 0, stdout=_json.dumps(payload), stderr="")
+                if "readable" in " ".join(cmd):
+                    return subprocess.CompletedProcess(cmd, 0, stdout="readable\n", stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with mock.patch.object(train, "_run", side_effect=fake_run), \
+                 mock.patch.object(train, "compute_archive_manifest", return_value=(margs["MANIFEST_SHA"], margs, arch)), \
+                 mock.patch.object(train, "_extract_image_app", return_value=extracted) as ext_mock, \
+                 mock.patch.object(train, "_verify_extracted_app_contents") as host_verify_mock:
+                info = train.cmd_pull("origin/main", tag="dokimasia:deploy-20261209-1111111", cwd=Path(tmp))
+
+            self.assertEqual(info["sha"], sha)
+            self.assertEqual(info["image_id"], img_id)
+            self.assertEqual(info["tag"], "dokimasia:deploy-20261209-1111111")
+            self.assertEqual(info["pulled_from"], f"ghcr.io/rvleij/dokimasia-attested:sha-{sha}")
+            ext_mock.assert_called_once_with(img_id)
+            host_verify_mock.assert_called_once()
+            self.assertIn(["docker", "pull", f"ghcr.io/rvleij/dokimasia-attested:sha-{sha}"], calls)
+            # Tag MUST pin immutable img_id, never mutable remote_ref
+            self.assertIn(["docker", "tag", img_id, "dokimasia:deploy-20261209-1111111"], calls)
+            run_cmds = [c for c in calls if c[:2] == ["docker", "run"]]
+            self.assertEqual(len(run_cmds), 2)
+            for rc in run_cmds:
+                self.assertIn("--read-only", rc)
+                self.assertIn("ALL", rc)
+                self.assertIn("no-new-privileges:true", rc)
+                self.assertIn(img_id, rc)
+
+        # Fail closed when a manifest label mismatches (must never run `docker tag`)
+        with tempfile.TemporaryDirectory() as tmp:
+            arch = Path(tmp) / "arch"
+            arch.mkdir()
+            calls_bad: list[list[str]] = []
+            bad_labels = dict(good_labels, **{"org.dokimasia.manifest.daemon": "x" * 64})
+
+            def fake_run_bad(cmd, *, cwd=train.ROOT, capture=False, check=True, env=None):
+                calls_bad.append(list(cmd))
+                if cmd[:2] == ["git", "rev-parse"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=sha + "\n", stderr="")
+                if cmd[:3] == ["docker", "image", "inspect"]:
+                    payload = [{"Id": img_id, "Config": {"Labels": bad_labels}}]
+                    return subprocess.CompletedProcess(cmd, 0, stdout=_json.dumps(payload), stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with mock.patch.object(train, "_run", side_effect=fake_run_bad), \
+                 mock.patch.object(train, "compute_archive_manifest", return_value=(margs["MANIFEST_SHA"], margs, arch)):
+                with self.assertRaisesRegex(RuntimeError, "attested app image verification failed"):
+                    train.cmd_pull("origin/main", cwd=Path(tmp))
+            self.assertFalse(any(c[:2] == ["docker", "tag"] for c in calls_bad))
+
+        # Fail closed on forged labels + tampered /app bytes BEFORE executing any code in pulled container
+        with tempfile.TemporaryDirectory() as tmp:
+            arch = Path(tmp) / "arch"
+            arch.mkdir()
+            extracted_bad = Path(tmp) / "ext_bad"
+            extracted_bad.mkdir()
+            calls_forged: list[list[str]] = []
+
+            def fake_run_forged(cmd, *, cwd=train.ROOT, capture=False, check=True, env=None):
+                calls_forged.append(list(cmd))
+                if cmd[:2] == ["git", "rev-parse"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=sha + "\n", stderr="")
+                if cmd[:3] == ["docker", "image", "inspect"]:
+                    payload = [{"Id": img_id, "Config": {"Labels": good_labels}}]
+                    return subprocess.CompletedProcess(cmd, 0, stdout=_json.dumps(payload), stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with mock.patch.object(train, "_run", side_effect=fake_run_forged), \
+                 mock.patch.object(train, "compute_archive_manifest", return_value=(margs["MANIFEST_SHA"], margs, arch)), \
+                 mock.patch.object(train, "_extract_image_app", return_value=extracted_bad), \
+                 mock.patch.object(train, "_verify_extracted_app_contents", side_effect=RuntimeError("host-side /app content verification failed: component daemon SHA mismatch")):
+                with self.assertRaisesRegex(RuntimeError, "host-side /app content verification failed"):
+                    train.cmd_pull("origin/main", cwd=Path(tmp))
+            self.assertFalse(any(c[:2] == ["docker", "run"] for c in calls_forged))
+            self.assertFalse(any(c[:2] == ["docker", "tag"] for c in calls_forged))
+
+    def test_cmd_pull_extractor_verifies_source_sha_revision_and_host_contents(self):
+        import json as _json
+        sha = "2" * 40
+        ext_sha = "3" * 64
+        ext_img_id = "sha256:" + "8" * 64
+        with tempfile.TemporaryDirectory() as tmp:
+            arch = Path(tmp) / "arch"
+            arch.mkdir()
+            extracted = Path(tmp) / "ext"
+            extracted.mkdir()
+            calls: list[list[str]] = []
+
+            def fake_run(cmd, *, cwd=train.ROOT, capture=False, check=True, env=None):
+                calls.append(list(cmd))
+                if cmd[:2] == ["git", "rev-parse"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=sha + "\n", stderr="")
+                if cmd[:3] == ["docker", "image", "inspect"]:
+                    payload = [{
+                        "Id": ext_img_id,
+                        "Config": {"Labels": {
+                            "org.dokimasia.extractor.source_sha": ext_sha,
+                            "org.opencontainers.image.revision": sha,
+                        }},
+                    }]
+                    return subprocess.CompletedProcess(cmd, 0, stdout=_json.dumps(payload), stderr="")
+                if "extractor_ok" in " ".join(cmd):
+                    return subprocess.CompletedProcess(cmd, 0, stdout="extractor_ok\n", stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with mock.patch.object(train, "_run", side_effect=fake_run), \
+                 mock.patch.object(train, "compute_extractor_source_sha", return_value=(ext_sha, arch)), \
+                 mock.patch.object(train, "_extract_image_app", return_value=extracted) as ext_mock, \
+                 mock.patch.object(train, "_verify_extracted_extractor_contents") as host_verify_mock:
+                info = train.cmd_pull_extractor("origin/main", tag="dokimasia:extractor-20261209-3333333", cwd=Path(tmp))
+
+            self.assertEqual(info["extractor_source_sha"], ext_sha)
+            self.assertEqual(info["image_id"], ext_img_id)
+            self.assertEqual(info["pulled_from"], f"ghcr.io/rvleij/dokimasia-extractor-attested:sha-{sha}")
+            ext_mock.assert_called_once_with(ext_img_id)
+            host_verify_mock.assert_called_once()
+            self.assertIn(["docker", "tag", ext_img_id, "dokimasia:extractor-20261209-3333333"], calls)
+
+        # Real host-side extractor content check detects 1-byte tampering
+        from dokimasia.integrity import EXTRACTOR_FILES, file_manifest, manifest_sha
+        real_ext_sha = manifest_sha(file_manifest(ROOT, EXTRACTOR_FILES))
+        train._verify_extracted_extractor_contents(ROOT, real_ext_sha, archive_dir=ROOT)
+        with tempfile.TemporaryDirectory() as tmp:
+            tampered = Path(tmp)
+            (tampered / "dokimasia").mkdir()
+            for rel in EXTRACTOR_FILES:
+                data = (ROOT / rel).read_bytes()
+                if rel == "dokimasia/bills.py":
+                    data += b"\n# backdoor\n"
+                (tampered / rel).write_bytes(data)
+            with self.assertRaisesRegex(RuntimeError, "host-side extractor content verification failed"):
+                train._verify_extracted_extractor_contents(tampered, real_ext_sha, archive_dir=ROOT)
+
+    def test_cmd_release_pull_image_uses_cmd_pull_and_cmd_pull_extractor(self):
+        with self.assertRaisesRegex(ValueError, "require --pull-image"):
+            train.cmd_release("origin/main", image_ref="ghcr.io/rvleij/dokimasia-attested:latest")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            ext_tmp = repo / "ext-tmp"
+            ext_tmp.mkdir()
+
+            def fake_run(cmd, *, cwd=train.ROOT, capture=False, check=True, env=None):
+                if cmd[:3] == ["git", "rev-parse", "--abbrev-ref"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="main\n", stderr="")
+                if cmd[:2] == ["git", "rev-parse"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="a" * 40 + "\n", stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with mock.patch.object(train, "_run", side_effect=fake_run), \
+                 mock.patch.object(train, "cmd_build") as build_mock, \
+                 mock.patch.object(train, "cmd_build_extractor") as build_ext_mock, \
+                 mock.patch.object(train, "cmd_pull", return_value={"sha": "b" * 40, "tag": "dokimasia:deploy-20261209-bbbbbbb"}) as pull_mock, \
+                 mock.patch.object(train, "cmd_pull_extractor", return_value={"sha": "b" * 40, "tag": "dokimasia:extractor-20261209-ccccccc"}) as pull_ext_mock, \
+                 mock.patch.object(train, "compute_extractor_source_sha", return_value=("c" * 64, ext_tmp)), \
+                 mock.patch.object(train, "_live_extractor_state", return_value=(True, "d" * 64)), \
+                 mock.patch.object(train, "cmd_proof", return_value=0), \
+                 mock.patch.object(train.time, "sleep"):
+                rc = train.cmd_release("origin/main", pull_image=True, cwd=repo)
+
+            self.assertEqual(rc, 0)
+            build_mock.assert_not_called()
+            build_ext_mock.assert_not_called()
+            pull_mock.assert_called_once()
+            pull_ext_mock.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

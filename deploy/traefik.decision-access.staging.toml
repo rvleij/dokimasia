@@ -1,0 +1,27 @@
+# TEMPLATE, never install as-is. No live router or legacy card route changes.
+# Use a private TLS origin reachable only by the staging Traefik, with a
+# dedicated client key/cert. Do not reuse this transport on any other router.
+[http.routers.decision-p0-probe]
+rule = "Host(`dokimasia-staging.example.invalid`) && PathPrefix(`/__p0/`)"
+middlewares = ["decision-p0-auth"]
+service = "decision-p0-probe"
+
+[http.middlewares.decision-p0-auth.forwardAuth]
+address = "https://outpost-staging.example.invalid/outpost.goauthentik.io/auth/traefik"
+trustForwardHeader = false
+forwardBody = false
+maxResponseBodySize = 1048576
+authRequestHeaders = ["Cookie"]
+authResponseHeadersRegex = "(?i)^X-Authentik-.*$"
+
+[http.services.decision-p0-probe.loadBalancer]
+serversTransport = "decision-p0-proxy-only"
+[[http.services.decision-p0-probe.loadBalancer.servers]]
+url = "https://127.0.0.1:18793/"
+
+[http.serversTransports.decision-p0-proxy-only]
+serverName = "localhost"
+rootCAs = ["/path/to/staging/origin-ca.pem"]
+[[http.serversTransports.decision-p0-proxy-only.certificates]]
+certFile = "/path/to/staging/dedicated-traefik.pem"
+keyFile = "/path/to/staging/dedicated-traefik.key"

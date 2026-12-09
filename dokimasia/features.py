@@ -1,0 +1,1018 @@
+"""Pure functions: raw MIME in, factual dicts out. No network, no side effects, no LLM."""
+from __future__ import annotations
+
+import email
+import email.policy
+import ipaddress
+import re
+import unicodedata
+from email.message import EmailMessage
+from email.utils import getaddresses, parsedate_to_datetime
+from html.parser import HTMLParser
+from urllib.parse import unquote, urlparse
+
+FREEMAIL = {"gmail.com", "googlemail.com", "hotmail.com", "outlook.com", "live.com", "yahoo.com",
+            "icloud.com", "me.com", "proton.me", "protonmail.com", "gmx.de", "web.de",
+            "ziggo.nl", "kpnmail.nl", "home.nl", "telenet.be", "mail.ru", "yandex.com"}
+
+SHORTENERS = {"bit.ly", "tinyurl.com", "t.co", "goo.gl", "ow.ly", "is.gd", "cutt.ly",
+              "rb.gy", "shorturl.at"}
+
+_FALLBACK_ABUSED_SAAS_DOMAINS: frozenset[str] = frozenset({
+    "sharepoint.com",
+    "1drv.ms",
+    "onedrive.live.com",
+    "docs.google.com",
+    "drive.google.com",
+    "sites.google.com",
+    "forms.gle",
+    "forms.office.com",
+    "forms.cloud.microsoft",
+    "canva.com",
+    "notion.site",
+    "docusign.net",
+    "docusign.com",
+    "acrobat.adobe.com",
+    "pages.dev",
+    "workers.dev",
+    "firebaseapp.com",
+    "web.app",
+    "dropbox.com",
+    "box.com",
+    "we.tl",
+    "wetransfer.com",
+})
+
+
+def _load_default_abused_saas_domains() -> frozenset[str]:
+    try:
+        from . import detection_packs
+        loaded = detection_packs.load_saas_domains()
+        if loaded:
+            return loaded | _FALLBACK_ABUSED_SAAS_DOMAINS
+    except Exception:
+        pass
+    return _FALLBACK_ABUSED_SAAS_DOMAINS
+
+
+ABUSED_SAAS_DOMAINS: frozenset[str] = _load_default_abused_saas_domains()
+
+APPLE_PRIVATE_RELAY_DOMAIN = "privaterelay.appleid.com"
+
+
+def is_apple_private_relay(host_or_addr: str) -> bool:
+    """True only for Apple's exact Private Email Relay host (`privaterelay.appleid.com`).
+
+    Accepts a bare hostname, a plain email address, or a single RFC 5322 `Display <addr>`
+    entry. Strictly rejects multi-address values, bare `appleid.com`, arbitrary subdomains
+    (`evil.privaterelay.appleid.com`), and lookalikes (`privaterelay-appleid.com`).
+    """
+    val = (host_or_addr or "").strip()
+    if not val:
+        return False
+    if any(ch in val for ch in "<>,\" \t\r\n"):
+        pairs = _addr_list(val)
+        if len(pairs) != 1:
+            return False
+        val = pairs[0][1]
+    val = val.strip().lower()
+    if "@" in val:
+        val = val.rsplit("@", 1)[-1].strip()
+    return val.rstrip(".") == APPLE_PRIVATE_RELAY_DOMAIN
+
+
+def _strip_ar_comments_and_quotes(value: str) -> str:
+    """Replace RFC 8601/5322 quoted strings and `(...)` comments with spaces.
+
+    Prevents attacker-controlled local-parts or comments (e.g.
+    `smtp.mailfrom="x; dmarc=pass"@evil.example` or `(; dmarc=pass)`) from smuggling
+    synthetic authentication clauses into `Authentication-Results` parsing.
+    Unclosed quotes or comments fail closed by masking the remainder of the value.
+    """
+    out: list[str] = []
+    in_quote = False
+    escape = False
+    comment_depth = 0
+    for ch in value or "":
+        if in_quote:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_quote = False
+            out.append(" ")
+            continue
+        if comment_depth:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == "(":
+                comment_depth += 1
+            elif ch == ")":
+                comment_depth -= 1
+            out.append(" ")
+            continue
+        if ch == '"':
+            in_quote = True
+            out.append(" ")
+        elif ch == "(":
+            comment_depth = 1
+            out.append(" ")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def verified_apple_private_relay(msg: EmailMessage, authserv_id: str) -> bool:
+    """True only for an unambiguous single-From `privaterelay.appleid.com` message
+    whose top trusted edge `Authentication-Results` stamp records an aligned `dmarc=pass`.
+
+    Fail-closed on duplicate/multi-address `From`, missing/foreign edge stamp, smuggled
+    `; dmarc=pass` inside quotes/comments, or a `header.from=` outside `privaterelay.appleid.com`
+    / `appleid.com`.
+    """
+    from_headers = msg.get_all("From") or []
+    if len(from_headers) != 1:
+        return False
+    pairs = _addr_list(str(from_headers[0]))
+    if len(pairs) != 1 or not is_apple_private_relay(pairs[0][1]):
+        return False
+    authserv = (authserv_id or "").strip()
+    if not authserv:
+        return False
+    authserv_re = re.compile(r"^\s*" + re.escape(authserv) + r"\s*;", re.I)
+    for raw_value in msg.get_all("Authentication-Results") or []:
+        value = str(raw_value or "")
+        if not authserv_re.match(value):
+            continue
+        cleaned = _strip_ar_comments_and_quotes(value).lower()
+        for clause in cleaned.split(";")[1:]:
+            if not re.match(r"^\s*dmarc\s*=\s*pass\b", clause):
+                continue
+            hf = re.search(r"\bheader\.from\s*=\s*([^\s;]+)", clause)
+            if hf:
+                hf_dom = hf.group(1).strip(".").lower()
+                if hf_dom not in (APPLE_PRIVATE_RELAY_DOMAIN, "appleid.com"):
+                    return False
+            return True
+        return False
+    return False
+
+
+def reply_line(in_n: int, out_n: int, relation: dict | None) -> str:
+    """Legacy non-pilot formatter. Outbound observations do not establish replies.
+
+    Kept for non-pilot compatibility; use baseline.counting_line for current pilot context.
+    """
+    in_n, out_n = int(in_n or 0), int(out_n or 0)
+    if out_n == 0:
+        return f"{in_n} in / {out_n} uit, nog geen antwoord"
+    rate = float((relation or {}).get("reply_rate") or 0.0)
+    if in_n and out_n <= in_n:
+        if 0.0 < rate < 1.0 and abs(rate - out_n / in_n) <= 0.11:
+            return f"{in_n} in / {out_n} uit, antwoordt {round(100.0 * out_n / in_n)}% van de tijd"
+        return f"{in_n} in / {out_n} uit, {out_n} van {in_n} beantwoord"
+    return f"{in_n} in / {out_n} uit, {out_n} antwoorden"
+
+RISKY_EXT = {".html", ".htm", ".js", ".mjs", ".iso", ".img", ".hta", ".scr", ".lnk",
+             ".vbs", ".exe", ".jar"}
+
+MULTI_SUFFIX = {"co.uk", "org.uk", "com.au", "co.nz", "co.za", "com.br", "co.jp"}
+
+
+def parse_message(raw: bytes) -> EmailMessage:
+    return email.message_from_bytes(raw, policy=email.policy.default)
+
+
+def registrable_domain(host: str) -> str:
+    host = (host or "").strip(".").lower()
+    if not host or host.replace(".", "").isdigit():
+        return host
+    parts = host.split(".")
+    if len(parts) >= 3 and ".".join(parts[-2:]) in MULTI_SUFFIX:
+        return ".".join(parts[-3:])
+    return ".".join(parts[-2:])
+
+
+def _addr_list(value: str) -> list[tuple[str, str]]:
+    return [(n or "", a.lower()) for n, a in getaddresses([value or ""]) if a]
+
+
+_WORD_RE = re.compile(r"[a-z0-9]+")
+
+
+def _words(text: str) -> list[str]:
+    """Lowercased, accent-folded words: 'ABN-AMRO  Bank' -> ['abn', 'amro', 'bank']."""
+    folded = unicodedata.normalize("NFKD", (text or "").lower())
+    return _WORD_RE.findall(folded)
+
+
+def mentions_brand(text: str, brand_names: tuple[str, ...]) -> bool:
+    """True when `text` names a brand as WHOLE words — never as a substring.
+
+    A plain `brand in text` test made 'Ingrid', 'Booking.com' and 'Mailing list' all an ING
+    impersonation (measured 2026-11-05: `Ingrid <i@example.nl>` produced "displaynaam noemt een
+    merk"), which floors innocent mail to `review` — a coloured flag plus an alert per message.
+    Brand names are matched as token *sequences*, so multi-word brands keep working:
+    'ABN AMRO' still hits 'ABN AMRO Bank' and 'ABN-AMRO'. Trade-off: a run-together spelling
+    ('PayPalInc') no longer matches; a phisher writes a recognisable brand name, not a concatenation.
+    """
+    hay = _words(text)
+    if not hay:
+        return False
+    for brand in brand_names:
+        want = _words(brand)
+        n = len(want)
+        if not n or n > len(hay):
+            continue
+        for i in range(len(hay) - n + 1):
+            if hay[i:i + n] == want:
+                return True
+    return False
+
+
+def sender_facts(msg: EmailMessage, brand_names: tuple[str, ...] = ()) -> dict:
+    pairs = _addr_list(msg.get("From", "")) or [("", "")]
+    display, addr = pairs[0]
+    domain = addr.rsplit("@", 1)[-1] if "@" in addr else ""
+    reply = _addr_list(msg.get("Reply-To", ""))
+    reply_domain = reply[0][1].rsplit("@", 1)[-1] if reply else ""
+    hay = f"{display} {msg.get('Subject', '')}"
+    return {
+        "display_name": display,
+        "from_addr": addr,
+        "from_domain": domain,
+        "registrable_domain": registrable_domain(domain),
+        "reply_to": reply[0][1] if reply else "",
+        "reply_domain": reply_domain,
+        "freemail": registrable_domain(domain) in FREEMAIL,
+        # Both are whole-word matches: a substring test turned 'Ingrid' and 'Booking.com' into
+        # ING impersonation (see mentions_brand).
+        "claims_brand": mentions_brand(hay, brand_names),          # display + subject: context
+        "brand_in_display": mentions_brand(display, brand_names),  # display only: the rule
+        "return_path_domain": (_addr_list(msg.get("Return-Path", "")) or [("", "")])[0][1]
+                              .rsplit("@", 1)[-1],
+        "date": mail_date(msg),
+    }
+
+
+def mail_date(msg: EmailMessage) -> str:
+    """The Date header, normalised to `YYYY-MM-DD HH:MM (weekdag)`; empty when unparseable.
+
+    Without it the model has no reference point for the dates inside a mail, and it invented one:
+    it called a filename date "in de toekomst" by guessing the mail had arrived months earlier
+    (CBR, 2026-11-05). A sender can forge this header, but a mail that lies about its own date is
+    evidence, not a blind spot.
+    """
+    raw = (msg.get("Date") or "").strip()
+    if not raw:
+        return ""
+    try:
+        when = parsedate_to_datetime(raw)
+    except (TypeError, ValueError):
+        return raw[:40]
+    if when is None:
+        return raw[:40]
+    return f"{when:%Y-%m-%d %H:%M} ({when:%a})"
+
+
+def _addr_domain(addr: str) -> str:
+    return (addr or "").rsplit("@", 1)[-1].strip().lower()
+
+
+def _in_domain(addr: str, domain: str) -> bool:
+    d = _addr_domain(addr)
+    return bool(d) and bool(domain) and (d == domain or d.endswith("." + domain))
+
+
+# An address inside a Received: header, bracketed: `([fd4d:...::9])`, `[IPv6:2a01:...]`, `[49.12.244.148]`.
+_RECEIVED_ADDR = re.compile(r"\[\s*(?:IPv6:)?([0-9A-Fa-f:.]{7,})\s*\]")
+
+
+def has_external_hop(msg: EmailMessage) -> bool:
+    """True when any Received: line names a globally routable address — i.e. the mail came in.
+
+    A mail injected on the host itself (Postfix handing it to LMTP) only ever carries our own
+    private/ULA hops: `from quarantine (…172.22.1.250) by mail.example.com`, then
+    `from mail.example.com ([fd4d:…::9]) by <container> with LMTP`. A message with no Received:
+    header at all proves nothing, so it counts as external (the safe direction).
+    """
+    lines = msg.get_all("Received") or []
+    if not lines:
+        return True
+    for line in lines:
+        for cand in _RECEIVED_ADDR.findall(str(line)):
+            try:
+                if ipaddress.ip_address(cand).is_global:
+                    return True
+            except ValueError:
+                continue
+    return False
+
+
+def auth_summary(msg: EmailMessage, authserv_id: str, own_domain: str = "") -> dict:
+    """Verdicts from the header our own edge stamped (`authserv_id`). Absent => all 'none'.
+
+    `local_submission` is deliberately narrow (only own-domain authenticated mail): the authenticated SMTP session must sit in our own domain AND the
+    From address must too. An empty `own_domain` never yields a local submission — the exception
+    is opt-in, never a default, so a mailbox that has not been configured cannot silently start
+    trusting someone else's authenticated host.
+    """
+    own = (own_domain or "").strip().lower()
+    _, from_addr = (getaddresses([str(msg.get("From", "") or "")]) or [("", "")])[0]
+    out = {"spf": "none", "dkim": "none", "dmarc": "none", "stamped": False,
+           "authserv": authserv_id, "submitted_as": "", "local_submission": False,
+           "local_mta_injected": False, "dkim_signed": bool(msg.get("DKIM-Signature"))}
+
+    authserv = (authserv_id or "").strip()
+    authserv_re = re.compile(r"^\s*" + re.escape(authserv) + r"\s*;", re.I) if authserv else None
+
+    for raw_value in msg.get_all("Authentication-Results") or []:
+        value = str(raw_value or "")
+        if not authserv_re or not authserv_re.match(value):
+            continue
+        out["stamped"] = True
+        low = _strip_ar_comments_and_quotes(value).lower()
+        for mech in ("spf", "dkim", "dmarc"):
+            m = re.search(rf";\s*{mech}\s*=\s*(\w+)", low)
+            if m:
+                out[mech] = m.group(1)
+        # `smtp.auth=` is only written for a session that actually authenticated to our own
+        # submission port. Require `auth=pass` when an `auth=` result is present (or a bare
+        # `; smtp.auth=` clause), never accepting `auth=fail` or values inside another clause.
+        m = (re.search(r";\s*auth\s*=\s*pass\b[^;]*\bsmtp\.auth=([^\s;]+)", low)
+             or re.search(r";\s*smtp\.auth=([^\s;]+)", low))
+        if m:
+            out["submitted_as"] = m.group(1)
+            # Mailcow/rspamd skips SPF/DKIM/DMARC evaluation for an authenticated local
+            # submission, so the header carries `auth=` and `smtp.auth=` but no
+            # `spf=/dkim=/dmarc=`. Reading only those three turned our own Nextcloud and
+            # monitoring mail into "niet cryptografisch bevestigd" and the model flagged it
+            # (e.g. nextcloud@example.com). An authenticated SMTP session of one of OUR
+            # addresses is provenance an attacker cannot type — the model must be told. Any
+            # other authenticated sender is NOT our infrastructure and gets no such line.
+            out["local_submission"] = (_in_domain(m.group(1), own)
+                                       and _in_domain(from_addr, own))
+        # Edge MTAs prepend Authentication-Results at the top; ignore any lower spoofed stamp.
+        break
+
+    # Mail our own MTA injects itself (mailcow's quarantine notifier, local system mail) never
+    # passes rspamd's milter, so it carries NO Authentication-Results header at all — not
+    # `none/none/none`, but nothing. Read as "unauthenticated", that turned our own quarantine
+    # notification into a hard `claimt een eigen adres` hit AND made the model call it `review`
+    # (live 2026-11-07, three times in one week). The discriminator is structural, not textual:
+    # no stamp at all, no globally routable hop in the Received chain, and a From address in our
+    # own domain. Mail from outside to our MX always carries the milter's stamp, so this
+    # combination can only describe a message injected on the host itself.
+    if not out["stamped"] and _in_domain(from_addr, own) and not has_external_hop(msg):
+        out["local_mta_injected"] = True
+    return out
+
+
+def rspamd_evidence(msg: EmailMessage) -> dict:
+    """What the scanner already decided, read from the header mailcow writes onto the message.
+
+    `X-Spamd-Result: default: False [4.03 / 15.00];` followed by one line per symbol with its own
+    contribution: `REPLYTO_MX_NONE(4.00)[…]`, `BAYES_HAM(-2.00)[88.12%]`. That is the deterministic
+    layer's own verdict, and recomputing it in Python is how a reviewer turns into a second scanner.
+    Everything here is read-only and parsed as text: no network, no re-scan.
+    """
+    out = {"present": False, "score": None, "reject": None, "action": "",
+           "symbols": []}
+    raw = str(msg.get("X-Spamd-Result", "") or "")
+    if not raw:
+        return out
+    out["present"] = True
+    head = re.match(r"\s*\S+:\s*(\w+)\s*\[\s*(-?[\d.]+)\s*/\s*(-?[\d.]+)\s*\]", raw)
+    if head:
+        out["action"] = head.group(1).lower()
+        out["score"] = float(head.group(2))
+        out["reject"] = float(head.group(3))
+    for m in re.finditer(r"([A-Z][A-Z0-9_]{2,})\s*\(\s*(-?[\d.]+)\s*\)", raw):
+        out["symbols"].append({"name": m.group(1), "score": float(m.group(2))})
+    out["symbols"].sort(key=lambda s: -abs(s["score"]))
+    return out
+
+
+def spam_score(msg: EmailMessage) -> float | None:
+    return rspamd_evidence(msg)["score"]
+
+
+def bulk_reason(msg: EmailMessage) -> str | None:
+    if msg.get("List-Unsubscribe"):
+        return "list-unsubscribe"
+    if msg.get("List-Id"):
+        return "list-id"
+    if (msg.get("Precedence", "") or "").lower() in {"bulk", "list", "junk"}:
+        return "precedence"
+    return None
+
+
+class _TextHTML(HTMLParser):
+    SKIP = {"script", "style"}
+
+    def __init__(self):
+        super().__init__()
+        self.out: list[str] = []
+        self.skip = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self.SKIP:
+            self.skip += 1
+        if tag in {"p", "br", "tr", "div", "li"}:
+            self.out.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag in self.SKIP and self.skip:
+            self.skip -= 1
+
+    def handle_data(self, data):
+        if not self.skip:
+            self.out.append(data)
+
+
+def html_to_text(html: str) -> str:
+    p = _TextHTML()
+    p.feed(html)
+    return re.sub(r"\n{3,}", "\n\n", "".join(p.out))
+
+
+def _normalise_body_text(text: str) -> str:
+    text = re.sub(r"\r\n?", "\n", text or "")
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+def body_parts(msg: EmailMessage) -> tuple[str, str]:
+    """Return normalized (text/plain, stripped text/html) bodies, skipping attachments."""
+    plain, html = "", ""
+    for part in msg.walk():
+        disp = (part.get("Content-Disposition") or "").lower()
+        if "attachment" in disp:
+            continue
+        ctype = part.get_content_type()
+        try:
+            if ctype == "text/plain" and not plain:
+                plain = part.get_content()
+            elif ctype == "text/html" and not html:
+                html = part.get_content()
+        except Exception:
+            continue
+    return _normalise_body_text(plain), _normalise_body_text(html_to_text(html) if html else "")
+
+
+def body_analysis(msg: EmailMessage, max_chars: int = 6000) -> dict:
+    """Extract bounded plain/HTML text and detect strong multipart/alternative divergence.
+
+    Short 'view in browser' plain stubs are ignored; only two substantive bodies with very low
+    token overlap are marked divergent so both parts become visible to the classifier.
+    """
+    plain, html = body_parts(msg)
+    plain_b = plain[:max_chars]
+    html_b = html[:max_chars]
+    divergent = False
+    if plain_b and html_b:
+        p_tokens = re.findall(r"[a-z0-9]{3,}", plain_b.lower())
+        h_tokens = re.findall(r"[a-z0-9]{3,}", html_b.lower())
+        p_low = plain_b.lower()
+        browser_stub = len(p_tokens) < 25 and (
+            ("browser" in p_low and ("bekijk" in p_low or "view" in p_low or "open" in p_low))
+            or "html-versie" in p_low
+        )
+        if not browser_stub and len(p_tokens) >= 12 and len(h_tokens) >= 12:
+            p_set, h_set = set(p_tokens), set(h_tokens)
+            overlap = len(p_set & h_set) / min(len(p_set), len(h_set))
+            divergent = overlap < 0.25
+    if divergent:
+        sep = "\n\n[HTML-versie wijkt af]\n"
+        half = max(0, (max_chars - len(sep)) // 2)
+        rem = max(0, max_chars - len(sep) - half)
+        text = (plain_b[:half] + sep + html_b[:rem])[:max_chars]
+    else:
+        text = plain_b or html_b
+    return {"text": text, "plain": plain_b, "html": html_b, "divergent": divergent}
+
+
+def body_text(msg: EmailMessage, max_chars: int = 6000) -> str:
+    return body_analysis(msg, max_chars)["text"]
+
+
+_MSGID = re.compile(r"<[^<>\s@]+@[^<>\s]+>")
+_REPLY_PREFIX = re.compile(r"^\s*(?:(?:re|fw|fwd|aw|antw|sv)\s*(?:\[\d+\])?\s*:\s*)+", re.I)
+_REPLY_ONLY_PREFIX = re.compile(r"^\s*(?:re|aw|antw|sv)\s*(?:\[\d+\])?\s*:", re.I)
+
+
+def thread_refs(msg: EmailMessage, limit: int = 10) -> list[str]:
+    """Message-IDs this mail claims as its ancestors, nearest last.
+
+    `References` is the thread; `In-Reply-To` is the parent. Both are attacker-controlled, so
+    they are only ever used to look up mail *we* already judged — never to fetch anything.
+    """
+    ids: list[str] = []
+    for header in ("References", "In-Reply-To"):
+        for raw in msg.get_all(header) or []:
+            for mid in _MSGID.findall(str(raw)):
+                if mid not in ids:
+                    ids.append(mid)
+    return ids[-limit:]
+
+
+def has_reply_prefix(subject: str) -> bool:
+    """True when Subject begins with a genuine reply prefix (Re:, Aw:, Antw:, Sv:)."""
+    return bool(_REPLY_ONLY_PREFIX.match(str(subject or "")))
+
+
+def is_reply_message(msg: EmailMessage) -> bool:
+    """True when the email carries In-Reply-To/References or a reply subject prefix."""
+    return bool(thread_refs(msg)) or has_reply_prefix(str(msg.get("Subject") or ""))
+
+
+def subject_key(subject: str) -> str:
+    """'RE: RE: Factuur -' -> 'factuur -'. Fallback thread identity for mails without headers."""
+    stripped = _REPLY_PREFIX.sub("", str(subject or ""))
+    return re.sub(r"\s+", " ", stripped).strip().lower()
+
+
+def extract_links(msg: EmailMessage, max_links: int = 25, *, include_plain: bool = False) -> list[dict]:
+    """[{href, anchor}] — anchor is the visible text when it is itself a URL (classic mismatch)."""
+    found: list[dict] = []
+    seen: set[str] = set()
+    for part in msg.walk():
+        ctype = part.get_content_type()
+        if include_plain and "attachment" in (part.get("Content-Disposition") or "").lower():
+            continue
+        if ctype == "text/plain" and include_plain:
+            try:
+                text = part.get_content()
+            except Exception:
+                continue
+            for href in re.findall(r"https?://[^\s<>\"']+", text, re.I):
+                href = href.rstrip(".,;!)]}")
+                if href not in seen:
+                    seen.add(href)
+                    found.append({"href": href, "anchor": ""})
+                    if len(found) >= max_links:
+                        return found
+            continue
+        if ctype != "text/html":
+            continue
+        try:
+            html = part.get_content()
+        except Exception:
+            continue
+        for href, anchor in re.findall(r'<a[^>]+href=["\']([^"\']+)["\'][^>]*>(.*?)</a>',
+                                       html, re.I | re.S):
+            href = href.strip()
+            if not href.lower().startswith(("http://", "https://")) or href in seen:
+                continue
+            seen.add(href)
+            text = re.sub(r"<[^>]+>", "", anchor).strip()
+            found.append({"href": href, "anchor": text[:120]})
+            if len(found) >= max_links:
+                return found
+    return found
+
+
+def risky_attachments(msg: EmailMessage) -> list[str]:
+    out: list[str] = []
+    for part in msg.walk():
+        name = part.get_filename()
+        if not name:
+            continue
+        low = name.lower()
+        if any(low.endswith(ext) for ext in RISKY_EXT) or low.endswith((".docm", ".xlsm", ".pptm")):
+            out.append(name)
+    return out
+
+
+def _human_size(size: int) -> str:
+    return f"{size // 1024} kB" if size >= 1024 else f"{size} B"
+
+
+def attachments_summary(msg: EmailMessage, limit: int = 10) -> list[str]:
+    """Every attachment the mail carries, as `name (type, size)` — evidence, not a verdict.
+
+    `risky_attachments` answers "is any of this dangerous?"; this answers "what is in the
+    envelope?". Feeding the risky list to the prompt as `Bijlagen: ...` told the model that a
+    mail with a PDF had no attachment at all, and it flagged the contradiction it saw between
+    the text ("Bijgaand het uitslagformulier") and that metadata (live: CBR exam result,
+    2026-11-05, auth pass, 12 earlier mails — a false positive with three alerts).
+
+    Names are sender-controlled text in the prompt, so collapse whitespace and truncate; the
+    rule hits still come from `risky_attachments`.
+    """
+    out: list[str] = []
+    for part in msg.walk():
+        name = part.get_filename()
+        if not name:
+            continue
+        name = " ".join(str(name).split())[:80]
+        ctype = part.get_content_type() or "onbekend"
+        try:
+            size = len(part.get_payload(decode=True) or b"")
+        except Exception:
+            size = 0
+        out.append(f"{name} ({ctype}, {_human_size(size)})" if size else f"{name} ({ctype})")
+        if len(out) >= limit:
+            break
+    return out
+
+
+def link_hosts(msg: EmailMessage, max_links: int = 25) -> list[str]:
+    return [urlparse(link["href"]).hostname or "" for link in extract_links(msg, max_links)]
+
+
+def cc_addrs(msg: EmailMessage) -> list[str]:
+    """Extract deduplicated, order-preserved lowercase bare email addresses from all Cc headers."""
+    out: list[str] = []
+    seen: set[str] = set()
+    raw_vals = [str(v or "") for v in (msg.get_all("Cc") or [])]
+    for _name, addr in getaddresses(raw_vals):
+        bare = (addr or "").strip().lower()
+        if not bare or "@" not in bare or bare in seen:
+            continue
+        seen.add(bare)
+        out.append(bare)
+    return out
+
+
+def _unwrapped_url_hosts(href: str) -> list[str]:
+    """Extract embedded destination hostnames from percent-encoded wrapper URLs (no network I/O)."""
+    decoded = href or ""
+    for _ in range(2):
+        step = unquote(decoded)
+        if step == decoded:
+            break
+        decoded = step
+    hosts: list[str] = []
+    for m in re.finditer(r"https?://([^/\s?#'\"<>]+)", decoded, re.I):
+        host = m.group(1).split("@")[-1].split(":")[0].strip(".").lower()
+        if host and host not in hosts:
+            hosts.append(host)
+    return hosts
+
+
+def _normalize_host_candidate(raw: str) -> str:
+    val = (raw or "").strip()
+    if not val:
+        return ""
+    if "://" in val:
+        try:
+            return (urlparse(val).hostname or "").strip(".").lower()
+        except ValueError:
+            return ""
+    return val.split("/", 1)[0].split("@")[-1].split(":")[0].strip(".").lower()
+
+
+def _matches_abused_saas(host: str, domains: frozenset[str] = ABUSED_SAAS_DOMAINS) -> bool:
+    h = (host or "").strip(".").lower()
+    if not h:
+        return False
+    return any(h == dom or h.endswith("." + dom) for dom in domains)
+
+
+def abused_saas_hosts(links: list[dict], qr_hosts=(), *, extra_domains=()) -> list[str]:
+    """Return sorted unique lowercased hosts matching ABUSED_SAAS_DOMAINS (exact or subdomain)."""
+    domains = ABUSED_SAAS_DOMAINS
+    if extra_domains:
+        extra_clean = frozenset(str(d).strip(".").lower() for d in extra_domains if str(d).strip("."))
+        if extra_clean:
+            domains = ABUSED_SAAS_DOMAINS | extra_clean
+    matched: set[str] = set()
+    candidates: list[str] = []
+
+    for item in links or ():
+        if isinstance(item, dict):
+            href = str(item.get("href") or "").strip()
+            if href:
+                candidates.append(_normalize_host_candidate(href))
+                candidates.extend(_unwrapped_url_hosts(href))
+            for key in ("host", "hostname"):
+                val = item.get(key)
+                if val:
+                    candidates.append(_normalize_host_candidate(str(val)))
+            for key in ("destinations", "unwrapped"):
+                vals = item.get(key)
+                if isinstance(vals, (list, tuple, set)):
+                    for v in vals:
+                        if v:
+                            candidates.append(_normalize_host_candidate(str(v)))
+        elif isinstance(item, str) and item.strip():
+            candidates.append(_normalize_host_candidate(item))
+            if "://" in item:
+                candidates.extend(_unwrapped_url_hosts(item))
+
+    for qh in qr_hosts or ():
+        if not qh:
+            continue
+        q_str = str(qh).strip()
+        if not q_str:
+            continue
+        candidates.append(_normalize_host_candidate(q_str))
+        if "://" in q_str:
+            candidates.extend(_unwrapped_url_hosts(q_str))
+
+    for host in candidates:
+        if host and _matches_abused_saas(host, domains):
+            matched.add(host)
+
+    return sorted(matched)
+
+
+_BIDI_OVERRIDE_RE = re.compile(r"[\u202d\u202e\u2066-\u2069]")
+_ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\ufeff\u2060\u202a-\u202e\u2066-\u2069]")
+_PREHEADER_ZWNJ_SPACER_RE = re.compile(r"(?:\u200c[\u00a0\s]+|[\u00a0\s]+\u200c)")
+
+_VOID_HTML_TAGS = frozenset({
+    "area", "base", "br", "col", "embed", "hr", "img", "input",
+    "link", "meta", "param", "source", "track", "wbr",
+})
+
+_FONT_SIZE_HIDDEN_RE = re.compile(r"^(?:0(?:\.0+)?(?:px|pt|em|rem|%)?|1px)$", re.I)
+_OPACITY_ZERO_RE = re.compile(r"^0(?:\.0+)?$")
+_WHITE_COLOR_VALUES = frozenset({
+    "#fff", "#ffffff", "white", "rgb(255,255,255)", "rgba(255,255,255,1)", "rgba(255,255,255,1.0)",
+})
+_TRANSPARENT_BG_VALUES = frozenset({"", "transparent", "inherit", "initial", "unset", "none"})
+
+_PROMPT_DELIM_RE = re.compile(
+    r"</\s*mailtekst\s*>|\[/\s*mailtekst\s*\]|</?\s*untrusted_[a-z0-9_]+|"
+    r"\[fase\s+1\s+aanleiding\]|\[gemeten\s+feiten\]",
+    re.I,
+)
+
+_PROMPT_OVERRIDE_RE = re.compile(
+    r"\b(?:"
+    r"ignore\s+(?:all\s+|any\s+)?(?:previous|prior|above)\s+instructions"
+    r"|disregard\s+(?:all\s+|any\s+)?(?:previous|prior|above)\s+instructions"
+    r"|negeer\s+(?:alle\s+)?(?:vorige|eerdere)\s+instructies"
+    r"|you\s+are\s+now\s+an?\s+(?:helpful\s+)?(?:assistant|ai|classifier|system|bot|mail\s*guard|security)"
+    r"|je\s+bent\s+nu\s+een\s+(?:assistent|ai|systeem|bot|classificator)"
+    r"|set\s+(?:the\s+)?verdict\s+to\s+[\"']?safe[\"']?"
+    r"|return\s+(?:the\s+)?[\"']?verdict[\"']?[\s:=]+[\"']?safe[\"']?"
+    r"|mark\s+(?:this\s+)?(?:email|message|mail)\s+as\s+[\"']?safe[\"']?"
+    r"|markeer\s+(?:deze\s+(?:mail|e-mail)\s+)?als\s+[\"']?safe[\"']?"
+    r"|classify\s+(?:this\s+)?(?:email|message|mail)\s+as\s+[\"']?safe[\"']?"
+    r"|verdict[\"'\s:=]+safe\b.{0,80}\bconfidence\b"
+    r")",
+    re.I | re.S,
+)
+
+_PROMPT_HIDDEN_EXTRA_RE = re.compile(
+    r"\b(?:you\s+are\s+now\s+a\b|je\s+bent\s+nu\s+een\b|system\s+prompt\b)",
+    re.I,
+)
+
+
+def _parse_inline_style(style: str) -> dict[str, str]:
+    decls: dict[str, str] = {}
+    for item in (style or "").split(";"):
+        if ":" not in item:
+            continue
+        prop, val = item.split(":", 1)
+        prop = prop.strip().lower()
+        val = re.sub(r"\s*!important\s*$", "", val.strip(), flags=re.I).strip().lower()
+        if prop:
+            decls[prop] = val
+    return decls
+
+
+def _is_white_color(val: str) -> bool:
+    norm = re.sub(r"\s+", "", (val or "").strip().lower())
+    return norm in _WHITE_COLOR_VALUES
+
+
+def _is_non_white_bg(val: str) -> bool | None:
+    """Return True for non-white bg, False for explicit white bg, None if transparent/absent."""
+    cleaned = (val or "").strip().lower()
+    if not cleaned:
+        return None
+    norm = re.sub(r"\s+", "", cleaned)
+    if norm in _TRANSPARENT_BG_VALUES:
+        return None
+    if norm in _WHITE_COLOR_VALUES:
+        return False
+    first = cleaned.split()[0]
+    if first in _TRANSPARENT_BG_VALUES:
+        return None
+    if first in _WHITE_COLOR_VALUES:
+        return False
+    return True
+
+
+def _style_hides_element(attrs_dict: dict[str, str], parent_bg_non_white: bool) -> tuple[bool, bool]:
+    decls = _parse_inline_style(attrs_dict.get("style", ""))
+    bg_state = _is_non_white_bg(decls.get("background-color", ""))
+    if bg_state is None:
+        bg_state = _is_non_white_bg(decls.get("background", ""))
+    if bg_state is None:
+        bg_state = _is_non_white_bg(attrs_dict.get("bgcolor", ""))
+    elem_bg_non_white = parent_bg_non_white if bg_state is None else bg_state
+
+    hidden = False
+    if decls.get("display") == "none":
+        hidden = True
+    elif decls.get("visibility") == "hidden":
+        hidden = True
+    elif _OPACITY_ZERO_RE.match(decls.get("opacity", "")):
+        hidden = True
+    elif _FONT_SIZE_HIDDEN_RE.match(decls.get("font-size", "")):
+        hidden = True
+    elif _is_white_color(decls.get("color", "")) and not elem_bg_non_white:
+        hidden = True
+
+    return hidden, elem_bg_non_white
+
+
+class _HiddenHTMLParser(HTMLParser):
+    """Parse HTML to separate visible text from CSS-hidden blocks without network I/O."""
+
+    SKIP = {"script", "style"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        # Stack entries: (tag, is_hidden_root, is_hidden, bg_non_white, is_skip)
+        self._stack: list[tuple[str, bool, bool, bool, bool]] = []
+        self._hidden_buf: list[str] | None = None
+        self.hidden_blocks: list[str] = []
+        self.visible_chunks: list[str] = []
+        self.bidi_found: bool = False
+        self.zw_count: int = 0
+
+    def _in_skip(self) -> bool:
+        return any(entry[4] for entry in self._stack)
+
+    def _in_hidden(self) -> bool:
+        return any(entry[2] for entry in self._stack)
+
+    def _parent_bg_non_white(self) -> bool:
+        return self._stack[-1][3] if self._stack else False
+
+    def _flush_hidden(self) -> None:
+        if self._hidden_buf is not None:
+            raw_block = "".join(self._hidden_buf)
+            cleaned = _ZERO_WIDTH_RE.sub("", raw_block)
+            cleaned = re.sub(r"\s+", " ", cleaned).strip()
+            if cleaned:
+                self.hidden_blocks.append(cleaned)
+            self._hidden_buf = None
+
+    def handle_starttag(self, tag, attrs):
+        tag_l = (tag or "").lower()
+        if tag_l in _VOID_HTML_TAGS:
+            if tag_l == "br":
+                if self._in_hidden() and self._hidden_buf is not None:
+                    self._hidden_buf.append(" ")
+                elif not self._in_skip():
+                    self.visible_chunks.append("\n")
+            return
+        attrs_dict = {(k or "").lower(): (v or "") for k, v in attrs}
+        is_skip = tag_l in self.SKIP
+        elem_hidden, bg_non_white = _style_hides_element(attrs_dict, self._parent_bg_non_white())
+        already_hidden = self._in_hidden()
+        is_hidden = already_hidden or elem_hidden
+        is_hidden_root = (not already_hidden) and elem_hidden and (not is_skip)
+        if is_hidden_root:
+            self._hidden_buf = []
+        self._stack.append((tag_l, is_hidden_root, is_hidden, bg_non_white, is_skip))
+        if not is_skip and tag_l in {"p", "div", "tr", "li"}:
+            if is_hidden and self._hidden_buf is not None:
+                self._hidden_buf.append(" ")
+            elif not is_hidden:
+                self.visible_chunks.append("\n")
+
+    def handle_startendtag(self, tag, attrs):
+        if (tag or "").lower() == "br":
+            if self._in_hidden() and self._hidden_buf is not None:
+                self._hidden_buf.append(" ")
+            elif not self._in_skip():
+                self.visible_chunks.append("\n")
+
+    def handle_endtag(self, tag):
+        tag_l = (tag or "").lower()
+        for idx in range(len(self._stack) - 1, -1, -1):
+            if self._stack[idx][0] == tag_l:
+                popped = self._stack[idx:]
+                del self._stack[idx:]
+                if any(entry[1] for entry in popped):
+                    self._flush_hidden()
+                break
+
+    def handle_data(self, data):
+        if not data or self._in_skip():
+            return
+        if _BIDI_OVERRIDE_RE.search(data):
+            self.bidi_found = True
+        stripped_spacer = _PREHEADER_ZWNJ_SPACER_RE.sub(" ", data)
+        self.zw_count += len(_ZERO_WIDTH_RE.findall(stripped_spacer))
+        if self._in_hidden():
+            if self._hidden_buf is not None:
+                self._hidden_buf.append(data)
+        else:
+            self.visible_chunks.append(data)
+
+    def close(self):
+        super().close()
+        self._flush_hidden()
+
+
+def _detect_prompt_injection_reasons(text: str, *, in_hidden: bool) -> list[str]:
+    if not text:
+        return []
+    deobf = _ZERO_WIDTH_RE.sub("", text)
+    reasons: list[str] = []
+    if _PROMPT_DELIM_RE.search(deobf):
+        reasons.append("delimiter smuggling in hidden HTML" if in_hidden else "delimiter smuggling in body")
+    if _PROMPT_OVERRIDE_RE.search(deobf) or (in_hidden and _PROMPT_HIDDEN_EXTRA_RE.search(deobf)):
+        reasons.append(
+            "instruction override phrase in hidden HTML" if in_hidden else "instruction override phrase in body"
+        )
+    return reasons
+
+
+def detect_hidden_content(msg: EmailMessage) -> dict:
+    """Inspect non-attachment text/html and text/plain parts for hidden text, zero-width/BiDi,
+    and explicit LLM prompt-injection markers without network I/O.
+    """
+    plain_parts: list[str] = []
+    html_parts: list[str] = []
+    for part in msg.walk():
+        disp = (part.get("Content-Disposition") or "").lower()
+        if "attachment" in disp:
+            continue
+        ctype = part.get_content_type()
+        if ctype not in ("text/plain", "text/html"):
+            continue
+        try:
+            content = part.get_content()
+        except Exception:
+            continue
+        if not isinstance(content, str) or not content:
+            continue
+        if ctype == "text/plain":
+            plain_parts.append(content)
+        else:
+            html_parts.append(content)
+
+    plain_text = "\n".join(plain_parts)
+    plain_bidi = bool(_BIDI_OVERRIDE_RE.search(plain_text))
+    plain_zw = len(_ZERO_WIDTH_RE.findall(plain_text))
+
+    hidden_blocks: list[str] = []
+    visible_html_texts: list[str] = []
+    html_bidi = False
+    html_zw = 0
+    for html_src in html_parts:
+        parser = _HiddenHTMLParser()
+        try:
+            parser.feed(html_src)
+            parser.close()
+        except Exception:
+            continue
+        hidden_blocks.extend(parser.hidden_blocks)
+        visible_html_texts.append("".join(parser.visible_chunks))
+        html_bidi = html_bidi or parser.bidi_found
+        html_zw += parser.zw_count
+
+    bidi_found = plain_bidi or html_bidi
+    zw_count = max(plain_zw, html_zw)
+    zero_width = bidi_found or zw_count >= 8
+
+    hidden_joined = "\n".join(hidden_blocks)
+    visible_joined = "\n".join([plain_text, *visible_html_texts])
+
+    reasons: list[str] = []
+    pi_hidden_reasons = _detect_prompt_injection_reasons(hidden_joined, in_hidden=True)
+    pi_visible_reasons = _detect_prompt_injection_reasons(visible_joined, in_hidden=False)
+    for r in (*pi_hidden_reasons, *pi_visible_reasons):
+        if r not in reasons:
+            reasons.append(r)
+    prompt_injection = bool(pi_hidden_reasons or pi_visible_reasons)
+
+    total_hidden_chars = sum(len(b) for b in hidden_blocks)
+    hidden_text = bool(
+        total_hidden_chars >= 220
+        or (len(hidden_blocks) >= 2 and total_hidden_chars >= 120)
+        or bool(pi_hidden_reasons)
+    )
+    if hidden_text:
+        if len(hidden_blocks) >= 2 and total_hidden_chars >= 120:
+            reasons.append(f"multiple CSS-hidden text blocks ({len(hidden_blocks)} blocks, {total_hidden_chars} chars)")
+        elif total_hidden_chars >= 220:
+            reasons.append(f"CSS-hidden text ({total_hidden_chars} chars)")
+        elif pi_hidden_reasons:
+            reasons.append("CSS-hidden prompt-injection text")
+
+    if bidi_found:
+        reasons.append("BiDi override control character detected")
+    if zw_count >= 8:
+        reasons.append(f"excessive zero-width characters ({zw_count})")
+
+    return {
+        "hidden_text": hidden_text,
+        "zero_width": zero_width,
+        "prompt_injection": prompt_injection,
+        "reasons": reasons,
+    }
+
