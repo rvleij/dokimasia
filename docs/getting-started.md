@@ -29,13 +29,19 @@ cd dokimasia
 
 ### Option A — Automated Setup Helper (Recommended)
 
-Run the built-in stdlib setup helper to generate `.env` (`chmod 600` with strong random PostgreSQL passwords, portal HMAC signing key, and `scrypt` portal login hash), `config/instance.toml`, and `config/mailboxes/primary.toml`:
+Run the built-in stdlib setup helper (requires Python 3.12+; also supports `--non-interactive` flags, or `dokimasia-init` if installed) to generate `.env` (`chmod 600` with strong random PostgreSQL passwords, portal HMAC signing key, and `scrypt` portal login hash), `config/instance.toml`, and `config/mailboxes/primary.toml`:
 
 ```bash
 python3 -m dokimasia.init_cli
 ```
 
-*(No Python 3.12 on the host? Run it via the prebuilt container image: `docker run --rm -it -v "$PWD:/work" -w /work ghcr.io/rvleij/dokimasia:1 python -m dokimasia.init_cli`.)*
+*(No Python 3.12 on the host? Run it via the prebuilt container image:)*
+
+```bash
+docker run --rm -it --entrypoint python --user "$(id -u):$(id -g)" \
+  -e PYTHONPATH=/app -v "$PWD:/work" -w /work \
+  ghcr.io/rvleij/dokimasia:1 -m dokimasia.init_cli
+```
 
 Then edit `.env` to set your real `DOKIMASIA_IMAP_PW_PRIMARY` and `OPENAI_API_KEY`.
 
@@ -48,13 +54,15 @@ cp config/instance.example.toml config/instance.toml
 cp config/mailbox.example.toml config/mailboxes/primary.toml
 ```
 
-Generate random values for `POSTGRES_PASSWORD`/`PGPASSWORD`, `DOKIMASIA_CARDS_PGPASSWORD`, and `DOKIMASIA_CARD_SECRET` (`openssl rand -hex 24` / `32`), plus a `scrypt` portal login hash if using `auth_mode = "basic_session"`:
+Before starting Docker Compose, update all three files:
 
-```bash
-python3 -m dokimasia.decision_access --hash-password
-```
-
-Paste the `scrypt$16384$8$1$...` output into `DOKIMASIA_PORTAL_PW_ADMIN` in `.env`.
+1. **`.env`**: replace **every** placeholder — `POSTGRES_PASSWORD` & `PGPASSWORD` (same `openssl rand -hex 24` value), `DOKIMASIA_CARDS_PGPASSWORD` (different `openssl rand -hex 24`), `DOKIMASIA_CARD_SECRET` (`openssl rand -hex 32`), `DOKIMASIA_IMAP_PW_PRIMARY`, `OPENAI_API_KEY`, and (for the default `basic_session` portal auth) a `scrypt` login hash in `DOKIMASIA_PORTAL_PW_ADMIN`:
+   ```bash
+   python3 -m dokimasia.decision_access --hash-password
+   ```
+   Paste the `scrypt$16384$8$1$...` output into `DOKIMASIA_PORTAL_PW_ADMIN` in `.env` (leaving the placeholder string will reject every portal login).
+2. **`config/instance.toml`**: set `[mailboxes.primary].address`, `[instance].timezone`, `[instance].language` (`en`, `nl`, or `de`), and `[portal].auth_mode`.
+3. **`config/mailboxes/primary.toml`**: set `[imap].host`, `[imap].mailbox`, **`[imap].authserv_id`** (the exact hostname before `;` in your provider's topmost `Authentication-Results` header — otherwise SPF/DKIM/DMARC report `none/none/none`), `[folders].spam` (`[Gmail]/Spam` on Gmail, `Spam` on Fastmail), and `[llm]` (`base_url`, `model`).
 
 *(Optional hardening)* To keep the writer `PGPASSWORD` completely out of the `portal` container's environment, copy only `DOKIMASIA_CARDS_PGPASSWORD`, `DOKIMASIA_CARD_SECRET`, and `DOKIMASIA_PORTAL_PW_*` into `.env.portal` (`chmod 600`) and add `DOKIMASIA_PORTAL_ENV_FILE=.env.portal` to `.env`.
 
@@ -85,6 +93,19 @@ curl -fsS http://127.0.0.1:8793/healthz
 ```
 
 Open `http://127.0.0.1:8793/` in your browser (or via SSH port forward / Tailscale Serve) to inspect **Overview**, **Mail Stream**, **Investigated**, **Senders & Learning**, and **Statistics**.
+
+### Which Container Image Should I Use? (`runtime` vs. `attested`)
+
+GHCR publishes four multi-arch (`linux/amd64` + `linux/arm64`) images built on the same digest-pinned `python:3.14-slim-trixie` base (non-root `uid 10001`, no `pip`/`ensurepip`):
+
+| Image | Target | What's inside | When to use |
+|---|---|---|---|
+| `ghcr.io/rvleij/dokimasia` | `runtime` | Lean core app (`dokimasia.runner` default entrypoint), **no Docker CLI**, zero Docker socket access | **Default for standard self-hosters** (`migrate`, `dokimasia`, `ops`, `portal` in `compose.yaml`) |
+| `ghcr.io/rvleij/dokimasia-extractor` | `runtime` | Offline `network_mode: none` + `bubblewrap` PDF/QR/URI/SVG/ICS/Office sandbox | **Default optional attachment sandbox** (`--profile attachments`) |
+| `ghcr.io/rvleij/dokimasia-attested` | `attested` | Same runtime base + baked `docker`/`docker-compose` CLI, `deploy/` & `tests/`, `/app/build-manifest.json`, and 7 build-verified manifest labels (`org.dokimasia.build.manifest_sha` + 6 `org.dokimasia.manifest.*`; `dokimasia.main` default entrypoint) | **Operator / integrity deployments:** used automatically by `--profile operator` (`watchdog` + `status`, opt-in read-only Docker socket) or across all managed units in attested release-train fleets ([`docs/release-playbook.md`](release-playbook.md)) |
+| `ghcr.io/rvleij/dokimasia-extractor-attested` | `attested` | Same offline extractor sandbox + build-verified `org.dokimasia.extractor.source_sha` label | **Attested operator fleets** enabling the attachment overlay via `scripts/dokimasia-release-train.py` |
+
+> **Rule of thumb:** Stick with the default `runtime` images (`docker compose up -d` and optional `--profile attachments`) unless you explicitly opt into `--profile operator` or manage an attested release-train fleet with `dokimasia.integrity` and `dokimasia-deploy-watch.py`.
 
 ---
 

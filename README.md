@@ -41,11 +41,13 @@ git clone https://github.com/rvleij/dokimasia.git
 cd dokimasia
 
 # 2. Generate .env (chmod 600), config/instance.toml, and config/mailboxes/primary.toml
+#    (requires Python 3.12+; see docs/getting-started.md for the Docker container fallback)
 python3 -m dokimasia.init_cli
 # Then fill in DOKIMASIA_IMAP_PW_PRIMARY and OPENAI_API_KEY inside .env
 
 # 3. Start PostgreSQL, run automatic DB bootstrap/migrations, and launch Dokimasia + Ops + Portal
 docker compose up -d
+docker compose ps && curl -fsS http://127.0.0.1:8793/healthz
 ```
 
 *(Prefer to build from local source instead of pulling GHCR images? Run `docker compose -f compose.yaml -f compose.build.yaml up -d --build`.)*
@@ -82,7 +84,7 @@ Dokimasia is licensed under the **GNU Affero General Public License v3.0 or late
 
 ---
 
-## Stack Profiles
+## Stack Profiles & Container Images
 
 Dokimasia ships with a single root [`compose.yaml`](compose.yaml) (pulling multi-arch GHCR images by default), [`compose.build.yaml`](compose.build.yaml) for local builds, and optional profiles:
 
@@ -91,6 +93,17 @@ Dokimasia ships with a single root [`compose.yaml`](compose.yaml) (pulling multi
 | `docker compose up -d` | **Default:** `postgres` (pgvector/pg17), `migrate` (one-shot DB role & schema bootstrap), `dokimasia` (multi-mailbox runner + async Investigator + Sent Watch), `ops` (socketless scheduler + automatic profile backfill), `portal` (loopback `127.0.0.1:8793`) |
 | `DOKIMASIA_ATTACHMENT_EXTRACTION=1 docker compose --profile attachments up -d` | Adds the hardened offline `attachment-extractor` (`network_mode: none`, `bubblewrap`, seccomp, PyMuPDF + QR + PDF URIs + SVG/ICS/Office XML) |
 | `docker compose --profile operator up -d` | Adds `watchdog` + `status` (uses prebuilt `ghcr.io/rvleij/dokimasia-attested`, powers the portal Status dashboard; opt-in read-only Docker socket) |
+
+### Normal (`runtime`) vs. Attested (`attested`) GHCR Images
+
+All four published images are built on the same digest-pinned `python:3.14-slim-trixie` base (non-root `uid 10001`, no `pip`/`ensurepip`):
+
+| Image | Target | Key difference | When to use |
+|---|---|---|---|
+| `ghcr.io/rvleij/dokimasia` | `runtime` | Lean core image, **no Docker CLI**, zero Docker socket access | **Standard self-hosters** (default in `compose.yaml`) |
+| `ghcr.io/rvleij/dokimasia-extractor` | `runtime` | Offline `network_mode: none` + `bubblewrap` attachment sandbox | **Standard self-hosters** enabling `--profile attachments` |
+| `ghcr.io/rvleij/dokimasia-attested` | `attested` | Adds baked `docker`/`docker-compose` CLI, `/app/build-manifest.json`, and 7 build-verified manifest labels (`org.dokimasia.build.manifest_sha` + 6 `org.dokimasia.manifest.*`) | **Operator / integrity setups:** `--profile operator` (`watchdog` + `status`) or attested release-train fleets ([`docs/release-playbook.md`](docs/release-playbook.md)) |
+| `ghcr.io/rvleij/dokimasia-extractor-attested` | `attested` | Same offline sandbox + build-verified `org.dokimasia.extractor.source_sha` label | **Attested release-train fleets** enabling the attachment overlay via `scripts/dokimasia-release-train.py` |
 
 ---
 
