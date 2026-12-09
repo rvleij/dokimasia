@@ -18,7 +18,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Security & Docs (since `v1.0.0`)
 - CodeQL security hardening across `taxonomy.py`, `brand_domains.py`, `card_server.py`, `ops.py`, `watchdog.py`, and `dokimasia_status.py` (PR #2).
-- Clarified prebuilt GHCR pull-first workflows, `runtime` vs. `attested` images, `init_cli` container fallback, and dummy-IMAP `ops` health expectations (PRs #1, #3, #4).
+- Clarified prebuilt GHCR pull-first workflows, `runtime` vs. `attested` images, `init_cli` container fallback, and removed direct email addresses in favor of GitHub Issues / `SECURITY.md` (PRs #1, #3, #4), plus documented expected `ops` unhealthy status during dummy-IMAP smoke tests.
 
 ---
 

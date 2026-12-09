@@ -161,12 +161,13 @@ fi
 echo "[1/3] Verifying Option A (dokimasia.init_cli + Compose + portal login) ..."
 DIR_A="${SANDBOX}/opt-a"
 stage_repo_skeleton "${DIR_A}"
+chmod 700 "${DIR_A}/config"
 PORT_A="$(free_port)"
 
 INIT_JSON="$(
   cd "${DIR_A}" && (
     umask 0077
-    python3 -m dokimasia.init_cli --non-interactive
+    PYTHONPATH="${DIR_A}" python3 -m dokimasia.init_cli --non-interactive
   )
 )"
 
@@ -200,8 +201,14 @@ if [[ "${HASH_A}" == *'$'* ]]; then
 fi
 
 UP_ERR_A="${SANDBOX}/up-a.stderr"
-(cd "${DIR_A}" && DOKIMASIA_IMAGE="${IMAGE}" DOKIMASIA_PORTAL_PORT="${PORT_A}" \
-  docker compose -p "${PROJ_A}" up -d 2>"${UP_ERR_A}")
+if ! (cd "${DIR_A}" && DOKIMASIA_IMAGE="${IMAGE}" DOKIMASIA_PORTAL_PORT="${PORT_A}" \
+  docker compose -p "${PROJ_A}" up -d 2>"${UP_ERR_A}"); then
+  echo "FAIL: Option A docker compose up -d failed:" >&2
+  cat "${UP_ERR_A}" >&2 || true
+  (cd "${DIR_A}" && DOKIMASIA_IMAGE="${IMAGE}" DOKIMASIA_PORTAL_PORT="${PORT_A}" docker compose -p "${PROJ_A}" ps -a) >&2 || true
+  (cd "${DIR_A}" && DOKIMASIA_IMAGE="${IMAGE}" DOKIMASIA_PORTAL_PORT="${PORT_A}" docker compose -p "${PROJ_A}" logs --tail=40) >&2 || true
+  exit 1
+fi
 if grep -qi "variable is not set" "${UP_ERR_A}"; then
   echo "FAIL: Compose emitted variable-interpolation warning:" >&2
   cat "${UP_ERR_A}" >&2
@@ -215,8 +222,8 @@ wait_for_service_healthy "${PROJ_A}-portal-1"
 # Confirm zero PermissionError across services (Defect 1 regression check)
 LOGS_A="$(cd "${DIR_A}" && DOKIMASIA_IMAGE="${IMAGE}" DOKIMASIA_PORTAL_PORT="${PORT_A}" \
   docker compose -p "${PROJ_A}" logs dokimasia ops portal)"
-if grep -qi "Permission denied: '/config/instance.toml'" <<< "${LOGS_A}"; then
-  echo "FAIL: Defect 1 regression — container hit PermissionError reading /config/instance.toml" >&2
+if grep -Eiq "PermissionError|Permission denied: '/config" <<< "${LOGS_A}"; then
+  echo "FAIL: Defect 1 regression — container hit PermissionError reading /config" >&2
   exit 1
 fi
 
@@ -270,12 +277,16 @@ PY
   chmod 600 "${DIR_20}/.env.portal"
 
   ERR_20="${SANDBOX}/compose20.stderr"
-  CONT_HASH_I="$(
+  if ! CONT_HASH_I="$(
     cd "${DIR_20}" && DOKIMASIA_IMAGE="${IMAGE}" DOKIMASIA_PORTAL_ENV_FILE=".env.portal" \
       docker compose -p "${PROJ_20}" run --rm --no-deps --entrypoint python portal \
       -c "import os; from dokimasia.decision_access import verify_password; h=os.environ['DOKIMASIA_PORTAL_PW_ADMIN']; assert verify_password('${PW_I}', h); print(h)" \
       2>"${ERR_20}"
-  )"
+  )"; then
+    echo "FAIL: Compose run failed on generation ${idx}:" >&2
+    cat "${ERR_20}" >&2 || true
+    exit 1
+  fi
   if grep -qi "variable is not set" "${ERR_20}"; then
     echo "FAIL: Compose warned on generation ${idx}:" >&2
     cat "${ERR_20}" >&2
@@ -295,6 +306,7 @@ PY
   fi
 done
 echo "20/20 consecutive container hashes matched verbatim (alpha_salt=${SAW_ALPHA_SALT}, alpha_dk=${SAW_ALPHA_DK})"
+(cd "${DIR_20}" && DOKIMASIA_IMAGE="${IMAGE}" docker compose -p "${PROJ_20}" down -v >/dev/null 2>&1) || true
 
 # ---------------------------------------------------------------------------
 # Phase 3: Option B — manual template setup + DOKIMASIA_PORTAL_ENV_FILE=.env.portal
@@ -340,8 +352,14 @@ EOF
 chmod 600 "${DIR_B}/.env.portal"
 
 UP_ERR_B="${SANDBOX}/up-b.stderr"
-(cd "${DIR_B}" && DOKIMASIA_IMAGE="${IMAGE}" DOKIMASIA_PORTAL_PORT="${PORT_B}" \
-  docker compose -p "${PROJ_B}" up -d 2>"${UP_ERR_B}")
+if ! (cd "${DIR_B}" && DOKIMASIA_IMAGE="${IMAGE}" DOKIMASIA_PORTAL_PORT="${PORT_B}" \
+  docker compose -p "${PROJ_B}" up -d 2>"${UP_ERR_B}"); then
+  echo "FAIL: Option B docker compose up -d failed:" >&2
+  cat "${UP_ERR_B}" >&2 || true
+  (cd "${DIR_B}" && DOKIMASIA_IMAGE="${IMAGE}" DOKIMASIA_PORTAL_PORT="${PORT_B}" docker compose -p "${PROJ_B}" ps -a) >&2 || true
+  (cd "${DIR_B}" && DOKIMASIA_IMAGE="${IMAGE}" DOKIMASIA_PORTAL_PORT="${PORT_B}" docker compose -p "${PROJ_B}" logs --tail=40) >&2 || true
+  exit 1
+fi
 if grep -qi "variable is not set" "${UP_ERR_B}"; then
   echo "FAIL: Option B Compose emitted variable-interpolation warning:" >&2
   cat "${UP_ERR_B}" >&2
