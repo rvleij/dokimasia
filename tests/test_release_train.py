@@ -278,6 +278,76 @@ class ReleaseToolingTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "host-side extractor content verification failed"):
                 train._verify_extracted_extractor_contents(tampered, real_ext_sha, archive_dir=ROOT)
 
+    def test_verify_extracted_app_contents_accepts_clean_tree_and_fails_closed_on_tampering(self):
+        import json as _json
+        import os as _os
+        import shutil as _shutil
+        from dokimasia.integrity import COMPONENTS, build_manifest, manifest_sha
+
+        bundle = build_manifest(ROOT)
+        margs = {
+            "MANIFEST_SHA": manifest_sha(bundle),
+            **{
+                f"MANIFEST_{comp.upper()}": bundle["components"][comp]["sha"]
+                for comp in ("daemon", "plumbing", "health", "cards", "status", "watchdog")
+            },
+        }
+        all_files = sorted({rel for comp in COMPONENTS.values() for rel in comp["files"]})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            extracted = Path(tmp) / "app"
+            for rel in all_files:
+                dst = extracted / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                _shutil.copyfile(ROOT / rel, dst)
+
+            bm = extracted / "build-manifest.json"
+            bm.write_text(_json.dumps(bundle), encoding="utf-8")
+            _os.chmod(bm, 0o444)
+
+            # 1. Clean extracted /app tree + 0o444 build-manifest.json passes end-to-end
+            train._verify_extracted_app_contents(extracted, margs, archive_dir=ROOT)
+
+            # 2. Per-component SHA mismatch fails closed inside the `for comp` loop
+            bad_comp_margs = dict(margs, MANIFEST_DAEMON="0" * 64)
+            with self.assertRaisesRegex(RuntimeError, "component daemon SHA mismatch"):
+                train._verify_extracted_app_contents(extracted, bad_comp_margs, archive_dir=ROOT)
+
+            # 3. 1-byte tamper of an attested file fails closed
+            target = extracted / "dokimasia/actions.py"
+            orig_bytes = target.read_bytes()
+            try:
+                target.write_bytes(orig_bytes + b"\n# tamper\n")
+                with self.assertRaisesRegex(RuntimeError, "extracted /app manifest SHA mismatch"):
+                    train._verify_extracted_app_contents(extracted, margs, archive_dir=ROOT)
+            finally:
+                target.write_bytes(orig_bytes)
+
+            # 4. Non-0o444 mode on build-manifest.json fails closed
+            _os.chmod(bm, 0o644)
+            with self.assertRaisesRegex(RuntimeError, "build-manifest.json mode"):
+                train._verify_extracted_app_contents(extracted, margs, archive_dir=ROOT)
+
+            # 5. Stale/mismatched (but structurally valid) baked build-manifest.json fails closed
+            tampered_bundle = _json.loads(_json.dumps(bundle))
+            tampered_bundle["components"]["daemon"]["files"]["dokimasia/actions.py"] = "f" * 64
+            tampered_bundle["components"]["daemon"]["sha"] = manifest_sha(
+                tampered_bundle["components"]["daemon"]["files"]
+            )
+            bm.write_text(_json.dumps(tampered_bundle), encoding="utf-8")
+            _os.chmod(bm, 0o444)
+            with self.assertRaisesRegex(RuntimeError, "baked build-manifest.json SHA mismatch"):
+                train._verify_extracted_app_contents(extracted, margs, archive_dir=ROOT)
+
+            # 6. Symlinked build-manifest.json fails closed
+            real_target = Path(tmp) / "real-manifest.json"
+            real_target.write_text(_json.dumps(bundle), encoding="utf-8")
+            _os.chmod(real_target, 0o444)
+            bm.unlink()
+            bm.symlink_to(real_target)
+            with self.assertRaisesRegex(RuntimeError, "build-manifest.json is not a regular file"):
+                train._verify_extracted_app_contents(extracted, margs, archive_dir=ROOT)
+
     def test_cmd_release_pull_image_uses_cmd_pull_and_cmd_pull_extractor(self):
         with self.assertRaisesRegex(ValueError, "require --pull-image"):
             train.cmd_release("origin/main", image_ref="ghcr.io/rvleij/dokimasia-attested:latest")

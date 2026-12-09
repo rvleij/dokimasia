@@ -160,23 +160,25 @@ def _extract_image_app(img_id: str) -> Path:
 
 def _verify_extracted_app_contents(extracted: Path, margs: dict[str, str], *, archive_dir: Path) -> None:
     """Verify `/app/build-manifest.json` and every component file on the host against clean `git archive`."""
-    code = (
-        "import json, os, stat, sys; from pathlib import Path; "
-        "sys.path.insert(0, sys.argv[1]); "
-        "from dokimasia.integrity import build_manifest, manifest_sha, read_json, validate_bundle; "
-        "root = Path(sys.argv[2]); expected = json.loads(sys.argv[3]); "
-        "bm = root / 'build-manifest.json'; "
-        "st = os.lstat(bm); "
-        "assert stat.S_ISREG(st.st_mode), 'build-manifest.json is not a regular file'; "
-        "assert (st.st_mode & 0o777) == 0o444, f'build-manifest.json mode {oct(st.st_mode & 0o777)} != 0o444'; "
-        "baked = validate_bundle(read_json(bm)); "
-        "assert manifest_sha(baked) == expected['MANIFEST_SHA'], 'baked build-manifest.json SHA mismatch'; "
-        "actual = build_manifest(root); "
-        "assert manifest_sha(actual) == expected['MANIFEST_SHA'], 'extracted /app manifest SHA mismatch'; "
-        "for comp in ('daemon','plumbing','health','cards','status','watchdog'): "
-        "    assert actual['components'][comp]['sha'] == expected['MANIFEST_' + comp.upper()], f'component {comp} SHA mismatch'; "
-        "print('host_app_verified')"
-    )
+    code = "\n".join([
+        "import json, os, stat, sys",
+        "from pathlib import Path",
+        "sys.path.insert(0, sys.argv[1])",
+        "from dokimasia.integrity import build_manifest, manifest_sha, read_json, validate_bundle",
+        "root = Path(sys.argv[2])",
+        "expected = json.loads(sys.argv[3])",
+        "bm = root / 'build-manifest.json'",
+        "st = os.lstat(bm)",
+        "assert stat.S_ISREG(st.st_mode), 'build-manifest.json is not a regular file'",
+        "assert (st.st_mode & 0o777) == 0o444, f'build-manifest.json mode {oct(st.st_mode & 0o777)} != 0o444'",
+        "baked = validate_bundle(read_json(bm))",
+        "assert manifest_sha(baked) == expected['MANIFEST_SHA'], 'baked build-manifest.json SHA mismatch'",
+        "actual = build_manifest(root)",
+        "assert manifest_sha(actual) == expected['MANIFEST_SHA'], 'extracted /app manifest SHA mismatch'",
+        "for comp in ('daemon', 'plumbing', 'health', 'cards', 'status', 'watchdog'):",
+        "    assert actual['components'][comp]['sha'] == expected['MANIFEST_' + comp.upper()], f'component {comp} SHA mismatch'",
+        "print('host_app_verified')",
+    ])
     proc = _run([sys.executable, "-c", code, str(archive_dir), str(extracted), json.dumps(margs)], capture=True, check=False)
     if proc.returncode != 0 or proc.stdout.strip() != "host_app_verified":
         detail = (proc.stderr or proc.stdout or "").strip()
@@ -185,13 +187,14 @@ def _verify_extracted_app_contents(extracted: Path, margs: dict[str, str], *, ar
 
 def _verify_extracted_extractor_contents(extracted: Path, ext_sha: str, *, archive_dir: Path) -> None:
     """Verify extracted extractor source files on the host against clean `git archive`."""
-    code = (
-        "import sys; sys.path.insert(0, sys.argv[1]); "
-        "from dokimasia.integrity import EXTRACTOR_FILES, file_manifest, manifest_sha; "
-        "actual = manifest_sha(file_manifest(sys.argv[2], EXTRACTOR_FILES)); "
-        "assert actual == sys.argv[3], f'extracted extractor SHA {actual} != {sys.argv[3]}'; "
-        "print('host_extractor_verified')"
-    )
+    code = "\n".join([
+        "import sys",
+        "sys.path.insert(0, sys.argv[1])",
+        "from dokimasia.integrity import EXTRACTOR_FILES, file_manifest, manifest_sha",
+        "actual = manifest_sha(file_manifest(sys.argv[2], EXTRACTOR_FILES))",
+        "assert actual == sys.argv[3], f'extracted extractor SHA {actual} != {sys.argv[3]}'",
+        "print('host_extractor_verified')",
+    ])
     proc = _run([sys.executable, "-c", code, str(archive_dir), str(extracted), ext_sha], capture=True, check=False)
     if proc.returncode != 0 or proc.stdout.strip() != "host_extractor_verified":
         detail = (proc.stderr or proc.stdout or "").strip()
