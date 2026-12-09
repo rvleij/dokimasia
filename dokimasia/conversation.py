@@ -485,13 +485,22 @@ def lookup_identity_context(
     display_name: str,
     registrable_domain: str,
 ) -> dict[str, Any]:
-    """Fail-open lookup of maturity tier, display-name collisions, and personal vendor domains."""
+    """Fail-open lookup of maturity tier, display-name collisions, personal vendor domains, and sender-domain stats."""
     dn_norm = normalize_display_name(display_name)
+    empty_domain_stats: dict[str, Any] = {
+        "in_n": 0,
+        "out_n": 0,
+        "in_junk": 0,
+        "first_seen": None,
+        "established_days": 0.0,
+        "has_mature_two_way": False,
+    }
     default: dict[str, Any] = {
         "maturity_tier": "cold",
         "display_name_norm": dn_norm,
         "display_name_collisions": [],
         "personal_vendor_domains": (),
+        "sender_domain_stats": dict(empty_domain_stats),
     }
     mb = (mailbox or "").strip().lower()
     addr_norm = (from_addr or "").strip().lower()
@@ -558,11 +567,62 @@ def lookup_identity_context(
                     if len(vendors) >= MAX_VENDOR_DOMAINS:
                         break
 
+            sender_domain_stats = dict(empty_domain_stats)
+            if reg_dom:
+                cur.execute(
+                    """SELECT COALESCE(SUM(in_n), 0),
+                              COALESCE(SUM(out_n), 0),
+                              MIN(first_seen),
+                              BOOL_OR(maturity_tier = 'mature_two_way')
+                    FROM dokimasia.contact_identity_graph
+                    WHERE mailbox = %s AND registrable_domain = %s""",
+                    (mb, reg_dom),
+                )
+                srow = cur.fetchone()
+                if srow:
+                    s_in, s_out, s_first, s_mature = _row_values(srow)
+                    est_days = 0.0
+                    first_iso = None
+                    now_utc = datetime.now(timezone.utc)
+                    if isinstance(s_first, datetime):
+                        first_dt = s_first if s_first.tzinfo is not None else s_first.replace(tzinfo=timezone.utc)
+                        est_days = max(0.0, round((now_utc - first_dt.astimezone(timezone.utc)).total_seconds() / 86400.0, 2))
+                        first_iso = first_dt.astimezone(timezone.utc).isoformat()
+                    elif isinstance(s_first, str) and s_first.strip():
+                        first_iso = s_first.strip()
+                        try:
+                            parsed_dt = datetime.fromisoformat(first_iso.replace("Z", "+00:00"))
+                            if parsed_dt.tzinfo is None:
+                                parsed_dt = parsed_dt.replace(tzinfo=timezone.utc)
+                            est_days = max(0.0, round((now_utc - parsed_dt.astimezone(timezone.utc)).total_seconds() / 86400.0, 2))
+                        except ValueError:
+                            est_days = 0.0
+                    sender_domain_stats.update({
+                        "in_n": int(s_in or 0),
+                        "out_n": int(s_out or 0),
+                        "first_seen": first_iso,
+                        "established_days": est_days,
+                        "has_mature_two_way": bool(s_mature),
+                    })
+                cur.execute("SELECT to_regclass('dokimasia.contact') IS NOT NULL")
+                if _row_values(cur.fetchone())[0]:
+                    cur.execute(
+                        """SELECT COALESCE(SUM(in_junk), 0)
+                        FROM dokimasia.contact
+                        WHERE lower(btrim(mailbox)) = %s
+                          AND (lower(dom) = %s OR right(lower(dom), length(%s) + 1) = '.' || %s)""",
+                        (mb, reg_dom, reg_dom, reg_dom),
+                    )
+                    jrow = cur.fetchone()
+                    if jrow:
+                        sender_domain_stats["in_junk"] = int(_row_values(jrow)[0] or 0)
+
             return {
                 "maturity_tier": tier,
                 "display_name_norm": dn_norm,
                 "display_name_collisions": collisions,
                 "personal_vendor_domains": tuple(vendors),
+                "sender_domain_stats": sender_domain_stats,
             }
     except Exception:
         _safe_rollback(store.db)

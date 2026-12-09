@@ -947,6 +947,353 @@ class RunInvestigationLoopTests(unittest.TestCase):
         self.assertIn(f"<UNTRUSTED_EMAIL_{res['nonce']}>", captured_prompts[0])
         self.assertIn(f"</UNTRUSTED_EMAIL_{res['nonce']}>", captured_prompts[0])
 
+    def test_soft_personal_display_impersonation_clears_via_org_baseline_and_blocks_asks_or_unproven(self):
+        from datetime import datetime, timedelta, timezone
+        old_first_seen = (datetime.now(timezone.utc) - timedelta(days=90)).date().isoformat()
+        recent_first_seen = (datetime.now(timezone.utc) - timedelta(days=2)).date().isoformat()
+
+        base_sig = {
+            "floor": "review",
+            "hard": False,
+            "hard_hits": [],
+            "signal_codes": ["personal_display_impersonation"],
+            "auth": {"spf": "pass", "dkim": "pass", "dmarc": "pass"},
+            "facts": {"from_domain": "github.com", "registrable_domain": "github.com", "freemail": False},
+        }
+        inv_safe = {"verdict": "safe", "confidence": 0.95, "evidence_refs": ["sender_history:github"]}
+        verdict_clean = classify.Verdict(verdict="safe", confidence=0.94, category="notification")
+
+        # 1. Established org baseline (>=14d span, aligned dom) + DMARC=pass + zero asks -> soft_clear!
+        c_ok = investigator.verify_evidence_contract(
+            phase1_level=1,
+            phase1_verdict="safe",
+            signals=base_sig,
+            verdict_obj=verdict_clean,
+            payment={"changed": False, "accounts": [], "anchor_status": "missing"},
+            inv_result=inv_safe,
+            domain_relation={"dom": "github.com", "in_n": 43, "out_n": 0, "in_junk": 0, "first_seen": old_first_seen},
+        )
+        self.assertEqual(c_ok["outcome"], "soft_clear")
+        self.assertEqual(c_ok["target_level"], 0)
+        self.assertEqual(c_ok["reason"], "org_baseline_corroboration")
+
+        # 1b. Anti-"Boiling the Frog": burst domain (<14d first_seen) MUST NOT clear via Contract 2!
+        c_burst = investigator.verify_evidence_contract(
+            phase1_level=1,
+            phase1_verdict="safe",
+            signals=base_sig,
+            verdict_obj=verdict_clean,
+            payment={"changed": False, "accounts": [], "anchor_status": "missing"},
+            inv_result=inv_safe,
+            domain_relation={"dom": "github.com", "in_n": 5, "out_n": 0, "in_junk": 0, "first_seen": recent_first_seen},
+        )
+        self.assertEqual(c_burst["outcome"], "keep_human")
+        self.assertEqual(c_burst["reason"], "impersonation_unproven_sender")
+
+        # 2. Prompt-injection defense: credential ask blocks clearance even with org baseline!
+        verdict_ask = classify.Verdict(
+            verdict="safe", confidence=0.94, category="notification", asks_for={"credentials": True},
+        )
+        c_ask = investigator.verify_evidence_contract(
+            phase1_level=1,
+            phase1_verdict="safe",
+            signals=base_sig,
+            verdict_obj=verdict_ask,
+            payment={"changed": False, "accounts": [], "anchor_status": "missing"},
+            inv_result=inv_safe,
+            domain_relation={"dom": "github.com", "in_n": 43, "out_n": 0, "in_junk": 0, "first_seen": old_first_seen},
+        )
+        self.assertEqual(c_ask["outcome"], "keep_human")
+        self.assertEqual(c_ask["reason"], "impersonation_guard_blocked")
+
+        # 3. Missing org baseline & no Sent proof -> never falls through to generic Contract 3!
+        c_unproven = investigator.verify_evidence_contract(
+            phase1_level=1,
+            phase1_verdict="safe",
+            signals=base_sig,
+            verdict_obj=verdict_clean,
+            payment={"changed": False, "accounts": [], "anchor_status": "missing"},
+            inv_result=inv_safe,
+            domain_relation=None,
+        )
+        self.assertEqual(c_unproven["outcome"], "keep_human")
+        self.assertEqual(c_unproven["reason"], "impersonation_unproven_sender")
+
+        # 4. Hard L2 impersonation remains strictly non-lowerable!
+        c_hard = investigator.verify_evidence_contract(
+            phase1_level=2,
+            phase1_verdict="safe",
+            signals=dict(base_sig, floor="suspicious", hard=True, hard_hits=["displaynaam-impersonatie"]),
+            verdict_obj=verdict_clean,
+            payment={"changed": False, "accounts": [], "anchor_status": "missing"},
+            inv_result=inv_safe,
+            domain_relation={"dom": "github.com", "in_n": 43, "out_n": 0, "in_junk": 0, "first_seen": old_first_seen},
+        )
+        self.assertEqual(c_hard["outcome"], "keep_human")
+        self.assertEqual(c_hard["reason"], "elevated_phase1_level")
+
+    def test_soft_personal_domain_lookalike_clears_via_aged_passive_intel_and_blocks_young_or_iban_bypass(self):
+        from datetime import datetime, timedelta, timezone
+        from dokimasia import passive_intel
+        recent_first_seen = (datetime.now(timezone.utc) - timedelta(days=2)).date().isoformat()
+
+        base_sig = {
+            "floor": "review",
+            "hard": False,
+            "hard_hits": [],
+            "signal_codes": ["personal_domain_lookalike"],
+            "auth": {"spf": "pass", "dkim": "pass", "dmarc": "pass"},
+            "facts": {"from_domain": "mail.acme.com", "registrable_domain": "acme.com", "freemail": False},
+        }
+        inv_safe = {"verdict": "safe", "confidence": 0.93, "evidence_refs": ["rdap:acme.com"]}
+        verdict_clean = classify.Verdict(verdict="safe", confidence=0.92, category="newsletter")
+
+        # 1. Real passive_intel._strip_dns_bundle() shape (NO dns["status"] key!) wired through ToolBelt -> soft_clear!
+        real_bundle = {
+            "domain": "acme.com",
+            "rdap": {"status": "ok", "age_days": 5000, "young": False, "created_at": "2010-01-01T00:00:00+00:00"},
+            "ct": {"ct_status": "ok", "ct_age_days": 1200, "ct_young": False},
+            "dns": passive_intel._strip_dns_bundle({
+                "status": "ok", "has_mx": True, "mx_hosts": ["mx.acme.com"],
+                "has_spf": True, "spf_policy": "-all", "has_dmarc": True, "dmarc_policy": "reject",
+            }),
+            "vt": {"malicious": 0, "suspicious": 0},
+        }
+        self.assertNotIn("status", real_bundle["dns"])
+        belt = investigator.ToolBelt(
+            None, None,
+            mailbox="user@example.com",
+            message_context={"facts": base_sig["facts"], "auth": base_sig["auth"]},
+            allowed_domains={"acme.com"},
+            passive_intel_fn=lambda dom: real_bundle,
+        )
+        tool_out = belt.call("get_passive_domain_intel", {"domain": "acme.com"})
+        self.assertTrue(tool_out["ok"])
+
+        c_aged = investigator.verify_evidence_contract(
+            phase1_level=1,
+            phase1_verdict="safe",
+            signals=base_sig,
+            verdict_obj=verdict_clean,
+            payment={"changed": False, "accounts": [], "anchor_status": "missing"},
+            inv_result=inv_safe,
+            tool_evidence=belt.evidence,
+            domain_relation=None,
+        )
+        self.assertEqual(c_aged["outcome"], "soft_clear")
+        self.assertEqual(c_aged["target_level"], 0)
+        self.assertEqual(c_aged["reason"], "passive_domain_aged_corroboration")
+
+        # 1b. Security blocker regression: lookalike attacker publishing their own IBAN on their
+        # lookalike domain MUST NEVER bypass impersonation guards via iban_verified_clear!
+        attacker_iban = "NL91ABNA0417164300"
+        c_iban_bypass = investigator.verify_evidence_contract(
+            phase1_level=1,
+            phase1_verdict="safe",
+            signals=base_sig,
+            verdict_obj=classify.Verdict(verdict="safe", confidence=0.95, category="bill", asks_for={}),
+            payment={
+                "changed": False,
+                "anchor_status": "missing",
+                "accounts": [{"iban": attacker_iban}],
+                "unknown_accounts": [{"iban": attacker_iban}],
+            },
+            inv_result=inv_safe,
+            tool_evidence=belt.evidence,
+            iban_website_proof={
+                "verified": True,
+                "exact_iban_match": True,
+                "sender_domain_match": True,
+                "auth_dmarc_or_dkim_pass": True,
+                "verified_url": "https://acme.com/betalen",
+                "iban": attacker_iban,
+            },
+        )
+        self.assertEqual(c_iban_bypass["outcome"], "keep_human")
+        self.assertEqual(c_iban_bypass["reason"], "impersonation_guard_blocked")
+
+        # 1c. Anti-"Boiling the Frog": burst domain (<14d first_seen) MUST NOT clear via Contract 2!
+        c_burst = investigator.verify_evidence_contract(
+            phase1_level=1,
+            phase1_verdict="safe",
+            signals=base_sig,
+            verdict_obj=verdict_clean,
+            payment={"changed": False, "accounts": [], "anchor_status": "missing"},
+            inv_result=inv_safe,
+            tool_evidence={},
+            domain_relation={"dom": "acme.com", "in_n": 5, "out_n": 0, "in_junk": 0, "first_seen": recent_first_seen},
+        )
+        self.assertEqual(c_burst["outcome"], "keep_human")
+        self.assertEqual(c_burst["reason"], "lookalike_unproven_domain")
+
+        # 2. Domain < 365 days old (e.g. 180d) or NaN age_days -> fail closed!
+        for bad_age in (180, float("nan")):
+            sub_year_ev = {
+                "domain_intel": {
+                    "acme.com": {
+                        "domain": "acme.com",
+                        "rdap_young": False,
+                        "ct_young": False,
+                        "rdap": {"status": "ok", "age_days": bad_age, "young": False},
+                        "ct": {"ct_status": "ok", "ct_young": False},
+                        "dns": {"has_dmarc": True, "dmarc_policy": "reject"},
+                    }
+                }
+            }
+            c_sub = investigator.verify_evidence_contract(
+                phase1_level=1,
+                phase1_verdict="safe",
+                signals=base_sig,
+                verdict_obj=verdict_clean,
+                payment={"changed": False, "accounts": [], "anchor_status": "missing"},
+                inv_result=inv_safe,
+                tool_evidence=sub_year_ev,
+                domain_relation=None,
+            )
+            self.assertEqual(c_sub["outcome"], "keep_human")
+            self.assertEqual(c_sub["reason"], "lookalike_unproven_domain")
+
+        # 3. Missing passive intel (RDAP unavailable) -> fail closed!
+        c_missing = investigator.verify_evidence_contract(
+            phase1_level=1,
+            phase1_verdict="safe",
+            signals=base_sig,
+            verdict_obj=verdict_clean,
+            payment={"changed": False, "accounts": [], "anchor_status": "missing"},
+            inv_result=inv_safe,
+            tool_evidence={},
+            domain_relation=None,
+        )
+        self.assertEqual(c_missing["outcome"], "keep_human")
+        self.assertEqual(c_missing["reason"], "lookalike_unproven_domain")
+
+        # 4. Young RDAP (<90d) -> blocked by rdap_young_domain!
+        young_ev = {
+            "domain_intel": {
+                "acme.com": {
+                    "domain": "acme.com",
+                    "rdap_young": True,
+                    "ct_young": False,
+                    "rdap": {"status": "ok", "age_days": 15, "young": True},
+                    "dns": {"has_dmarc": True, "dmarc_policy": "reject"},
+                }
+            }
+        }
+        c_young = investigator.verify_evidence_contract(
+            phase1_level=1,
+            phase1_verdict="safe",
+            signals=base_sig,
+            verdict_obj=verdict_clean,
+            payment={"changed": False, "accounts": [], "anchor_status": "missing"},
+            inv_result=inv_safe,
+            tool_evidence=young_ev,
+            domain_relation=None,
+        )
+        self.assertEqual(c_young["outcome"], "keep_human")
+        self.assertEqual(c_young["reason"], "rdap_young_domain")
+
+        # 5. VT suspicious/malicious hit on aged domain -> fail closed!
+        vt_bad_ev = {
+            "domain_intel": {
+                "acme.com": {
+                    "domain": "acme.com",
+                    "rdap_young": False,
+                    "ct_young": False,
+                    "rdap": {"status": "ok", "age_days": 5000, "young": False},
+                    "dns": {"has_dmarc": True, "dmarc_policy": "reject"},
+                    "vt": {"malicious": 1, "suspicious": 0},
+                }
+            }
+        }
+        c_vt = investigator.verify_evidence_contract(
+            phase1_level=1,
+            phase1_verdict="safe",
+            signals=base_sig,
+            verdict_obj=verdict_clean,
+            payment={"changed": False, "accounts": [], "anchor_status": "missing"},
+            inv_result=inv_safe,
+            tool_evidence=vt_bad_ev,
+            domain_relation=None,
+        )
+        self.assertEqual(c_vt["outcome"], "keep_human")
+        self.assertEqual(c_vt["reason"], "lookalike_unproven_domain")
+
+    def test_parse_step_json_recovers_multi_call_tool_and_rejects_multi_final(self):
+        # Two consecutive newline-separated call_tool JSON objects -> recovers first call_tool cleanly.
+        two_tools = (
+            '{"action": "call_tool", "tool": "get_baselines_and_payments", "args": {}}\n'
+            '{"action": "call_tool", "tool": "get_sender_history", "args": {"limit": 5}}'
+        )
+        parsed = investigator._parse_step_json(two_tools)
+        self.assertEqual(parsed["action"], "call_tool")
+        self.assertEqual(parsed["tool"], "get_baselines_and_payments")
+        self.assertEqual(parsed["args"], {})
+
+        # Uppercase ```JSON fence around multi-call_tool also recovers cleanly.
+        fenced_upper = "```JSON\n" + two_tools + "\n```"
+        parsed_upper = investigator._parse_step_json(fenced_upper)
+        self.assertEqual(parsed_upper["action"], "call_tool")
+        self.assertEqual(parsed_upper["tool"], "get_baselines_and_payments")
+
+        # Mixed call_tool + final or two finals MUST still fail closed (anti-injection safety).
+        mixed = (
+            '{"action": "call_tool", "tool": "get_baselines_and_payments", "args": {}}\n'
+            '{"action": "final", "verdict": "safe", "confidence": 0.99, "summary": "ok"}'
+        )
+        with self.assertRaises(classify.ClassifierError):
+            investigator._parse_step_json(mixed)
+
+        # Single format-repair retry in run_investigation recovers when second turn emits valid JSON.
+        turns = iter([
+            {"content": "Let me check this for you... not valid json"},
+            {
+                "content": json.dumps({
+                    "action": "final",
+                    "verdict": "safe",
+                    "confidence": 0.92,
+                    "pivot_detected": False,
+                    "solicitation_verified": False,
+                    "summary": "Recovered after format reminder",
+                    "reasoning": ["Clean authenticated mail"],
+                    "evidence_refs": ["auth:dmarc=pass"],
+                })
+            },
+        ])
+        res = investigator.run_investigation(
+            **self._base_kwargs(
+                transport=lambda messages, llm_cfg: next(turns),
+                domain_relation={"dom": "partner.example", "in_n": 10, "in_junk": 0},
+            )
+        )
+        self.assertEqual(res["verdict"], "safe")
+        self.assertEqual(res["contract"]["outcome"], "soft_clear")
+
+    def test_build_job_payload_preserves_signal_codes_and_freemail(self):
+        from dokimasia import investigator_worker
+        payload = investigator_worker.build_job_payload(
+            facts={
+                "from_addr": "notifications@github.com",
+                "from_domain": "github.com",
+                "registrable_domain": "github.com",
+                "freemail": False,
+                "display_name": "Alex Jansen",
+                "subject": "CI failed",
+            },
+            auth={"spf": "pass", "dkim": "pass", "dmarc": "pass"},
+            signals={
+                "floor": "review",
+                "hard": False,
+                "signal_codes": ["personal_display_impersonation"],
+                "hits": ["displaynaam komt overeen"],
+            },
+            verdict=classify.Verdict(verdict="safe", confidence=0.94),
+            decision=policy.Decision(action="flag_only", level=1),
+        )
+        self.assertEqual(payload["signals"]["signal_codes"], ["personal_display_impersonation"])
+        self.assertIs(payload["signals"]["facts"]["freemail"], False)
+        self.assertEqual(payload["signals"]["facts"]["registrable_domain"], "github.com")
+        self.assertIs(payload["facts"]["freemail"], False)
+
 
 if __name__ == "__main__":
     unittest.main()
