@@ -62,7 +62,7 @@ services:
       PGPORT: "5432"
       PGDATABASE: ${PGDATABASE:-dokimasia}
       PGUSER: ${PGUSER:-dokimasia}
-      DOKIMASIA_MIGRATE_COMMIT: ${DOKIMASIA_IMAGE_TAG:-v1.0.1}
+      DOKIMASIA_MIGRATE_COMMIT: ${DOKIMASIA_IMAGE_TAG:-v1.0.2}
     entrypoint: ["python", "-m", "dokimasia.migrate"]
     depends_on:
       postgres:
