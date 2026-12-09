@@ -275,6 +275,38 @@ class PackagingAndComposeTests(unittest.TestCase):
         before_operator = text.split('profiles: ["operator"]', 1)[0]
         self.assertNotIn("docker.sock", before_operator)
 
+        # Single-owner dokimasia_state copy-up: only `migrate` populates /state;
+        # all concurrent consumers must set `nocopy: true` and wait for `migrate`.
+        raw_services = text.split("\nservices:\n", 1)[1].split("\nvolumes:\n", 1)[0]
+        services_block = "\n".join(
+            ln for ln in raw_services.splitlines() if not ln.lstrip().startswith("#")
+        )
+        self.assertEqual(services_block.count("dokimasia_state:/state"), 1)
+        migrate_section = services_block.split("\n  migrate:\n", 1)[1].split("\n  dokimasia:\n", 1)[0]
+        self.assertIn("dokimasia_state:/state", migrate_section)
+        self.assertNotIn("nocopy", migrate_section)
+        for svc, nxt, expect_ro in (
+            ("dokimasia", "ops", False),
+            ("ops", "portal", False),
+            ("portal", "attachment-extractor", True),
+            ("watchdog", "status", False),
+            ("status", None, True),
+        ):
+            body = services_block.split(f"\n  {svc}:\n", 1)[1]
+            if nxt is not None:
+                body = body.split(f"\n  {nxt}:\n", 1)[0]
+            self.assertNotIn("dokimasia_state:/state", body, f"{svc} must not use implicit copy-up on dokimasia_state")
+            vol_block = body.split("\n    volumes:\n", 1)[1].split("\n    depends_on:\n", 1)[0]
+            self.assertIn("source: dokimasia_state", vol_block, f"{svc} must mount dokimasia_state")
+            self.assertIn("target: /state", vol_block, f"{svc} must mount dokimasia_state at /state")
+            self.assertIn("nocopy: true", vol_block, f"{svc} must set nocopy: true on dokimasia_state")
+            if expect_ro:
+                state_mount = vol_block.split("source: dokimasia_state", 1)[1]
+                self.assertIn("read_only: true", state_mount, f"{svc} must mount dokimasia_state read-only")
+            deps_block = "\n" + body.split("\n    depends_on:\n", 1)[1]
+            self.assertIn("\n      migrate:\n        condition: service_completed_successfully", deps_block,
+                          f"{svc} must wait for migrate before mounting dokimasia_state with nocopy")
+
     def test_cards_and_baseline_dsn_resolvers_support_compose_host_port_and_url_quoting(self):
         from dokimasia import baseline, card_server, cards
         with mock.patch.dict(
