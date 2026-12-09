@@ -6,6 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
+## [1.0.2] — Personal Impersonation Calibration & Round 2 AI Clearance
+
+### Fixed
+- **Length-aware lookalike edit-distance bounds (`dokimasia.signals.lookalike`):** Prevents short 4–5 character labels from colliding at Levenshtein distance 2 across broad personal vendor pools (e.g. unrelated 4-char domains with 50% character difference) and ignores 3-char generic vendor tokens in personal vendor checks while preserving curated brand protection (including prefix/suffix extensions).
+- **Mutual-lookalike deadlock & cross-TLD sibling calibration (`dokimasia.signals`, `dokimasia.conversation`):** `lookup_identity_context()` now computes per-domain history (`sender_domain_stats`: `in_n`, `out_n`, `in_junk`, `established_days`, `has_mature_two_way`, including subdomain `in_junk`). Already-established DMARC-aligned non-shared domains (`>= 3` messages over `>= 14` days, `0` junk, or `mature_two_way`) no longer trigger false `personal_domain_lookalike` alerts against sibling TLDs, while first-time exact-SLD cross-TLD siblings floor to soft Level 1 (`review`) for Round 2 verification. Hyphen-insertion typosquats, typosquats, DMARC failures, and curated brand lookalikes remain strictly hard Level 2 (`suspicious`).
+- **Established automated notification platforms (`personal_display_impersonation`):** DMARC-aligned, non-freemail, non-shared `inbound_only` notification senders with established clean history (`>= 3` messages over `>= 14` days, `0` junk — e.g. `notifications@github.com`) now floor to soft Level 1 (`review`) so Round 2 AI can inspect and clear benign actor-named notifications while still upgrading genuine abuse.
+- **Deterministic Round 2 clearance contracts (`dokimasia.investigator`, `dokimasia.investigator_worker`):** Preserved `signal_codes`, `registrable_domain`, and `freemail` in serialized investigator job payloads; enforced strict impersonation/lookalike guards before `iban_verified_clear` (blocking self-IBAN bypasses) and `>= 14`-day domain alignment in Contract 2 (`org_baseline_corroboration`); added Contract 2b (`passive_domain_aged_corroboration`) requiring verified `>= 365`-day RDAP age, clean CT/VT, and valid DMARC/DNS posture before clearing soft `personal_domain_lookalike`. Hard Level 2+ and payment floors remain strictly non-lowerable.
+- **Investigator multi-tool JSON step recovery (`dokimasia.investigator._parse_step_json`):** Cleanly recovers the first `call_tool` when a model emits consecutive `call_tool` JSON objects on adjacent lines (still failing closed on mixed/duplicate `final` objects) and adds a single bounded format-repair retry, eliminating spurious `malformed_json` fail-closed errors.
+
+### Added
+- **Multi-TLD verified brand entries:** Added `Amazon` (`amazon.com`, `amazon.nl`, `amazon.de`, `amazon.co.uk`, `amazon.fr`, `amazon.eu`) to `dokimasia/brands/global.json` & `VERIFIED` and `DEGIRO` (`degiro.nl`, `degiro.com`, `degiro.de`, `degiro.eu`) to `dokimasia/brands/nl.json` & `VERIFIED`.
+
+---
+
 ## [1.0.1] — Quickstart Bootstrap & Security Hardening
 
 ### Fixed

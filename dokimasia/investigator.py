@@ -15,9 +15,11 @@ Architecture & safety invariants:
 """
 from __future__ import annotations
 
+from datetime import date, datetime, timezone
 import inspect
 import json
 import logging
+import math
 import re
 import secrets
 import time
@@ -60,6 +62,10 @@ ORG_BASELINE_BLOCKED_ASKS: tuple[str, ...] = (
     "off_channel",
     "payment",
 )
+
+IMPERSONATION_BLOCKED_ASKS: tuple[str, ...] = SENSITIVE_ASKS + ("attachment_open",)
+AGED_DOMAIN_MIN_DAYS = 365
+ESTABLISHED_DOMAIN_MIN_DAYS = 14.0
 
 VALID_TOOLS: frozenset[str] = frozenset({
     "get_thread_history",
@@ -846,6 +852,7 @@ class ToolBelt:
             "rdap": dict(rdap_part),
             "ct": dict(ct_part),
             "dns": dict(bundle.get("dns")) if isinstance(bundle.get("dns"), dict) else {},
+            "vt": dict(bundle.get("vt")) if isinstance(bundle.get("vt"), dict) else {},
         }
         self.evidence["domain_intel"][dom] = recorded
         self.evidence["domain_intel_by_domain"][dom] = recorded
@@ -1094,6 +1101,105 @@ def _valid_iban_website_proof(proof: object) -> bool:
     )
 
 
+def _domain_relation_established_days(dom_rel: dict | None, *, now: datetime | None = None) -> float | None:
+    """Return elapsed days since `dom_rel['first_seen']`, or None when missing/unparseable."""
+    if not isinstance(dom_rel, dict):
+        return None
+    raw = dom_rel.get("first_seen")
+    if raw is None:
+        return None
+    now_utc = (now if now is not None else datetime.now(timezone.utc))
+    if now_utc.tzinfo is None:
+        now_utc = now_utc.replace(tzinfo=timezone.utc)
+    else:
+        now_utc = now_utc.astimezone(timezone.utc)
+    dt: datetime | None = None
+    if isinstance(raw, datetime):
+        dt = raw if raw.tzinfo is not None else raw.replace(tzinfo=timezone.utc)
+    elif isinstance(raw, date):
+        dt = datetime(raw.year, raw.month, raw.day, tzinfo=timezone.utc)
+    elif isinstance(raw, str) and raw.strip():
+        text = raw.strip()
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            dt = parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+        except ValueError:
+            dt = None
+    if dt is None:
+        return None
+    return max(0.0, (now_utc - dt.astimezone(timezone.utc)).total_seconds() / 86400.0)
+
+
+def _valid_aged_domain_proof(tool_evidence: dict | None, sender_domain: str) -> dict[str, Any] | None:
+    """Verify deterministic passive-intel proof that `sender_domain` is an aged, well-configured domain."""
+    ev = tool_evidence if isinstance(tool_evidence, dict) else {}
+    norm_sender = _normalize_domain(sender_domain)
+    if not norm_sender:
+        return None
+    sender_reg = public_suffix.registrable_domain(norm_sender, require_known_suffix=True) or norm_sender
+    candidates = [sender_reg]
+    if norm_sender != sender_reg:
+        candidates.append(norm_sender)
+
+    entry: dict[str, Any] | None = None
+    for map_key in ("domain_intel", "domain_intel_by_domain"):
+        intel_map = ev.get(map_key)
+        if not isinstance(intel_map, dict):
+            continue
+        for cand in candidates:
+            found = intel_map.get(cand)
+            if isinstance(found, dict):
+                entry = found
+                break
+        if entry is not None:
+            break
+    if entry is None:
+        return None
+
+    rdap_part = entry.get("rdap") if isinstance(entry.get("rdap"), dict) else {}
+    ct_part = entry.get("ct") if isinstance(entry.get("ct"), dict) else {}
+    dns_part = entry.get("dns") if isinstance(entry.get("dns"), dict) else {}
+    vt_part = entry.get("vt") if isinstance(entry.get("vt"), dict) else {}
+
+    if entry.get("rdap_young") or rdap_part.get("young"):
+        return None
+    if entry.get("ct_young") or ct_part.get("ct_young") or ct_part.get("young"):
+        return None
+    if str(rdap_part.get("status") or "").strip().lower() != "ok":
+        return None
+    age_days = rdap_part.get("age_days")
+    if (
+        isinstance(age_days, bool)
+        or not isinstance(age_days, (int, float))
+        or not math.isfinite(age_days)
+        or age_days < AGED_DOMAIN_MIN_DAYS
+    ):
+        return None
+    # Note: passive_intel._strip_dns_bundle() omits `status` and sets has_dmarc/has_mx/has_spf=False
+    # on DNS failure; only reject `status` when explicitly present and non-"ok".
+    dns_status = dns_part.get("status")
+    if dns_status is not None and str(dns_status).strip().lower() != "ok":
+        return None
+    dmarc_policy = str(dns_part.get("dmarc_policy") or "").strip().lower()
+    dns_posture_ok = bool(
+        dns_part.get("has_dmarc") is True
+        and (
+            dmarc_policy in ("quarantine", "reject")
+            or (dns_part.get("has_mx") is True and dns_part.get("has_spf") is True)
+        )
+    )
+    if not dns_posture_ok:
+        return None
+    if vt_part:
+        if int(vt_part.get("malicious") or 0) > 0 or int(vt_part.get("suspicious") or 0) > 0:
+            return None
+    return {
+        "domain": sender_reg,
+        "age_days": int(age_days),
+        "dmarc_policy": dmarc_policy,
+    }
+
+
 def _extract_tool_domain_young_flags(tool_evidence: dict | None) -> tuple[bool, bool]:
     ev = tool_evidence if isinstance(tool_evidence, dict) else {}
     rdap_young = False
@@ -1226,6 +1332,27 @@ def verify_evidence_contract(
     if inv_verdict != "safe" or inv_conf < 0.85:
         return _contract_result("keep_human", p1_level, "insufficient_confidence", evidence_refs)
 
+    auth = sig.get("auth") if isinstance(sig.get("auth"), dict) else {}
+    sig_codes = {str(c).strip().lower() for c in (sig.get("signal_codes") or ()) if c}
+    has_impersonation_sig = "personal_display_impersonation" in sig_codes
+    has_lookalike_sig = "personal_domain_lookalike" in sig_codes
+    sig_facts = sig.get("facts") if isinstance(sig.get("facts"), dict) else {}
+    dom_rel = domain_relation if isinstance(domain_relation, dict) else {}
+    dom_name = str(dom_rel.get("dom") or "").strip().lower()
+    raw_sender_dom = str(
+        sig_facts.get("registrable_domain")
+        or sig_facts.get("from_domain")
+        or dom_name
+        or ""
+    ).strip().lower()
+    sender_reg = (
+        public_suffix.registrable_domain(raw_sender_dom, require_known_suffix=True)
+        or _normalize_domain(raw_sender_dom)
+    )
+    is_freemail_or_shared = bool(sig_facts.get("freemail")) or (
+        bool(sender_reg) and baseline.is_shared_sender_domain(sender_reg)
+    )
+
     # Check IBAN / payment state strictly before any lowering contract.
     pay = payment if isinstance(payment, dict) else {}
     unreadable_payment_att = any(
@@ -1244,6 +1371,21 @@ def verify_evidence_contract(
         # Core payment invariant: an IBAN differing from a verified payment anchor
         # must NEVER be lowered automatically, even if the website publishes it.
         return _contract_result("keep_human", p1_level, "payment_anchor_changed", evidence_refs)
+
+    # Enforce impersonation / lookalike guards BEFORE iban_verified_clear so a cross-TLD
+    # lookalike attacker cannot self-verify their own IBAN on their lookalike domain's website.
+    if has_impersonation_sig or has_lookalike_sig:
+        impersonation_precond_ok = (
+            auth.get("dmarc") == "pass"
+            and bool(sender_reg)
+            and not is_freemail_or_shared
+            and not bill_warning
+            and not unreadable_payment_att
+            and not any(asks.get(k) for k in IMPERSONATION_BLOCKED_ASKS)
+        )
+        if not impersonation_precond_ok:
+            return _contract_result("keep_human", p1_level, "impersonation_guard_blocked", evidence_refs)
+
     iban_needs_verification = bool(
         pay.get("unknown_accounts")
         or (pay.get("accounts") and pay.get("anchor_status") != "verified")
@@ -1252,6 +1394,8 @@ def verify_evidence_contract(
         or (bill_iban and (pay.get("uncertain") or bill_iban not in anchors))
     )
     if iban_needs_verification:
+        if has_impersonation_sig or has_lookalike_sig:
+            return _contract_result("keep_human", p1_level, "impersonation_guard_blocked", evidence_refs)
         unverified_ibans = set()
         for item in (pay.get("unknown_accounts") or ()):
             if isinstance(item, dict) and item.get("iban"):
@@ -1282,8 +1426,6 @@ def verify_evidence_contract(
             return _contract_result("iban_verified_clear", 0, "iban_website_proof_verified", refs_with_proof)
         return _contract_result("keep_human", p1_level, "unverified_or_changed_iban", evidence_refs)
 
-    auth = sig.get("auth") if isinstance(sig.get("auth"), dict) else {}
-
     # Contract 1: Verified Sent solicitation proof from Python IMAP tool.
     sent_proof_ok = (
         ev.get("sent_solicitation_proof") is True
@@ -1303,14 +1445,25 @@ def verify_evidence_contract(
         )
 
     # Contract 2: DMARC-aligned non-shared organisation baseline corroboration.
-    dom_rel = domain_relation if isinstance(domain_relation, dict) else {}
-    dom_name = str(dom_rel.get("dom") or "").strip().lower()
+    # For personal impersonation / lookalike signals, also enforce exact sender-domain alignment
+    # and the >=14-day anti-"Boiling the Frog" establishment span.
+    dom_est_days = _domain_relation_established_days(dom_rel)
+    impersonation_span_ok = (
+        not (has_impersonation_sig or has_lookalike_sig)
+        or (
+            bool(sender_reg)
+            and dom_name == sender_reg
+            and dom_est_days is not None
+            and dom_est_days >= ESTABLISHED_DOMAIN_MIN_DAYS
+        )
+    )
     org_baseline_ok = (
         bool(dom_name)
         and auth.get("dmarc") == "pass"
         and not baseline.is_shared_sender_domain(dom_name)
         and int(dom_rel.get("in_n") or 0) >= 3
         and int(dom_rel.get("in_junk") or 0) == 0
+        and impersonation_span_ok
         and not bill_warning
         and not unreadable_payment_att
         and not any(asks.get(k) for k in ORG_BASELINE_BLOCKED_ASKS)
@@ -1322,6 +1475,23 @@ def verify_evidence_contract(
             "org_baseline_corroboration",
             evidence_refs + [f"contract:org_baseline:{dom_name}"],
         )
+
+    # Contract 2b: Deterministic aged-domain passive-intel proof for soft personal_domain_lookalike.
+    if has_lookalike_sig and not has_impersonation_sig:
+        aged_proof = _valid_aged_domain_proof(ev, sender_reg)
+        if aged_proof is not None:
+            return _contract_result(
+                "soft_clear",
+                0,
+                "passive_domain_aged_corroboration",
+                evidence_refs + [f"contract:aged_domain:{aged_proof['domain']}:{aged_proof['age_days']}d"],
+            )
+
+    # Soft personal impersonation / lookalike signals never fall through to generic Contract 3
+    # without positive Sent, org-baseline, or aged-domain proof above.
+    if has_impersonation_sig or has_lookalike_sig:
+        reason = "lookalike_unproven_domain" if has_lookalike_sig else "impersonation_unproven_sender"
+        return _contract_result("keep_human", p1_level, reason, evidence_refs)
 
     # Contract 3: Existing deterministic Phase-2 AI lowering guardrail.
     v_obj = verdict_obj if verdict_obj is not None else classify.Verdict(verdict=phase1_verdict or "review")
@@ -1422,7 +1592,8 @@ def build_investigator_system_prompt(
         "5. get_baselines_and_payments: args={} — inspect compact contact identity, style profile, thread state, and payment/IBAN baselines.\n"
         "6. get_passive_domain_intel: args={\"domain\": \"<domain-from-email>\"} — passive RDAP/CT/DNS intel for a domain appearing in the email.\n"
         + "".join(extra_tools)
-        + "\nRespond with EXACTLY ONE JSON object per turn (no surrounding prose) using one of these two schemas:\n"
+        + "\nWhen personal_domain_lookalike is present in phase1_signal_codes, call get_passive_domain_intel on the sender's registrable_domain before issuing a final verdict.\n"
+        + "\nRespond with EXACTLY ONE JSON object per turn (no surrounding prose, never two JSON objects in one turn) using one of these two schemas:\n"
         "Tool call:\n"
         "{\"action\": \"call_tool\", \"tool\": \"<tool_name>\", \"args\": {}}\n"
         "Final verdict:\n"
@@ -1493,6 +1664,7 @@ def build_investigator_initial_prompt(
         "phase1_level": int(getattr(decision, "level", 0) or 0),
         "phase1_floor": sig.get("floor", "safe"),
         "phase1_hard": bool(sig.get("hard") or sig.get("hard_hits")),
+        "phase1_signal_codes": list(sig.get("signal_codes") or ())[:20],
         "phase1_hits": list(sig.get("hits") or ())[:12],
         "asks_for": asks_true,
         "doubt_reasons": list(doubt_reasons or ()),
@@ -1579,8 +1751,56 @@ def _extract_transport_reply(resp: Any, default_model: str) -> tuple[str, int, i
     raise classify.ClassifierError("missing content in transport response")
 
 
+def _extract_first_multi_call_tool(text: str) -> dict[str, Any] | None:
+    """Recover the first call_tool when a model emits multiple consecutive call_tool JSON objects.
+
+    Strictly refuses mixed/duplicate `final` objects or trailing non-JSON garbage so prompt
+    injection cannot smuggle conflicting verdicts.
+    """
+    cleaned = (text or "").strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```[a-z]*\n?|```$", "", cleaned, flags=re.IGNORECASE).strip()
+    if not cleaned.startswith("{"):
+        return None
+    decoder = json.JSONDecoder()
+    objs: list[dict[str, Any]] = []
+    pos = 0
+    length = len(cleaned)
+    while pos < length:
+        while pos < length and cleaned[pos].isspace():
+            pos += 1
+        if pos >= length:
+            break
+        try:
+            obj, next_pos = decoder.raw_decode(cleaned, pos)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(obj, dict):
+            return None
+        if str(obj.get("action") or "").strip().lower() != "call_tool":
+            return None
+        tool = obj.get("tool")
+        args = obj.get("args", {})
+        if not isinstance(tool, str) or not tool.strip():
+            return None
+        if args is not None and not isinstance(args, dict):
+            return None
+        objs.append(obj)
+        pos = next_pos
+    if len(objs) < 2:
+        return None
+    return objs[0]
+
+
 def _parse_step_json(text: str) -> dict[str, Any]:
-    obj = classify.json_from_model_text(text)
+    try:
+        obj = classify.json_from_model_text(text)
+    except classify.ClassifierError:
+        recovered = _extract_first_multi_call_tool(text)
+        if recovered is None:
+            raise
+        log.info("investigator recovered first call_tool from multi-object step output")
+        obj = recovered
     if not isinstance(obj, dict):
         raise classify.ClassifierError("step output is not a JSON object")
     action = str(obj.get("action") or "").strip().lower()
@@ -1844,8 +2064,20 @@ def run_investigation(
             log.warning("investigator step parse failed: %s", exc)
             return None, "malformed_json"
 
+    json_retries = 0
     for _step in range(eff_max_steps):
         parsed, err = _call_model()
+        if err == "malformed_json" and json_retries < 1 and _step < eff_max_steps - 1 and time.monotonic() < deadline:
+            json_retries += 1
+            messages.append({
+                "role": "user",
+                "content": (
+                    "Your previous response was not a single valid JSON object. "
+                    "Respond with EXACTLY ONE JSON object (either one call_tool or one final), "
+                    "with no extra objects or surrounding text."
+                ),
+            })
+            continue
         if err or parsed is None:
             error_reason = err or "malformed_json"
             break

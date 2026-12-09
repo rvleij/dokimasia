@@ -70,6 +70,8 @@ VERIFIED = {
     'ABN AMRO': ('abnamro.nl',), 'ING': ('ing.nl',),
     'Rabobank': ('rabobank.nl',), 'Kendrion': ('kendrion.com',),
     'Microsoft': ('microsoft.com',), 'Apple': ('apple.com',),
+    'Amazon': ('amazon.com', 'amazon.nl', 'amazon.de', 'amazon.co.uk', 'amazon.fr', 'amazon.eu'),
+    'DEGIRO': ('degiro.nl', 'degiro.com', 'degiro.de', 'degiro.eu'),
     'Belastingdienst': ('belastingdienst.nl',), 'DigiD': ('digid.nl',),
     'MijnOverheid': ('overheid.nl', 'mijnoverheid.nl'),
     'CJIB': ('cjib.nl',),

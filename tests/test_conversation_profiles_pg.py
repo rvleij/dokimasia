@@ -223,6 +223,30 @@ class ConversationProfilesPgTests(DecisionFixture, unittest.TestCase):
         )
         self.assertEqual(ctx_same_dom["display_name_collisions"], [])
         self.assertNotIn("partner.example", ctx_same_dom["personal_vendor_domains"])
+        # Sender-domain stats reflect mature two-way history with zero junk
+        sds_partner = ctx_same_dom["sender_domain_stats"]
+        self.assertGreaterEqual(sds_partner["in_n"], 3)
+        self.assertGreaterEqual(sds_partner["out_n"], 4)
+        self.assertEqual(sds_partner["in_junk"], 0)
+        self.assertTrue(sds_partner["has_mature_two_way"])
+        self.assertGreaterEqual(sds_partner["established_days"], 14.0)
+
+        # Inbound-only established domain (acmecorp.example) reports in_n, established_days, and 0 junk
+        ctx_acme = conv.lookup_identity_context(
+            self.store, MB_A,
+            from_addr="billing@acmecorp.example",
+            display_name="Acme Billing",
+            registrable_domain="acmecorp.example",
+        )
+        sds_acme = ctx_acme["sender_domain_stats"]
+        self.assertGreaterEqual(sds_acme["in_n"], 3)
+        self.assertEqual(sds_acme["in_junk"], 0)
+        self.assertFalse(sds_acme["has_mature_two_way"])
+        self.assertGreaterEqual(sds_acme["established_days"], 14.0)
+
+        # Cold unknown domain reports zero sender-domain stats
+        self.assertEqual(ctx["sender_domain_stats"]["in_n"], 0)
+        self.assertEqual(ctx["sender_domain_stats"]["established_days"], 0.0)
 
         # Mailbox A must NOT see Mailbox B's display-name collision
         ctx_iso = conv.lookup_identity_context(

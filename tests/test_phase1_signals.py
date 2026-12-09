@@ -356,6 +356,221 @@ class PersonalIdentityAndLookalikeSignalTests(unittest.TestCase):
         )
         self.assertNotIn("personal_domain_lookalike", sig_trusted["signal_codes"])
 
+    def test_lookalike_short_label_bounds_prevent_short_dist2_collision(self):
+        # 4-char labels at edit distance 2 (50% different) must NOT collide.
+        self.assertIsNone(S.lookalike("link.com", ("acde.nl",), personal_vendor=True))
+        self.assertIsNone(S.lookalike("link.com", ("acde.nl",), personal_vendor=False))
+        # 2-char label vs 4-char label must NOT collide via Levenshtein.
+        self.assertIsNone(S.lookalike("ps.com", ("post.nl",), personal_vendor=True))
+        self.assertIsNone(S.lookalike("ps.com", ("post.nl",), personal_vendor=False))
+        # 5-char labels at distance 2 must NOT collide in broad personal vendor pools.
+        self.assertIsNone(S.lookalike("maple.com", ("apple.com",), personal_vendor=True))
+        # 1-char typos on >=4-char labels STILL match.
+        self.assertEqual(S.lookalike("cj1b.nl", ("cjib.nl",), personal_vendor=True), "cjib.nl")
+        self.assertEqual(S.lookalike("acd3.nl", ("acde.nl",), personal_vendor=True), "acde.nl")
+        # Curated brand check preserves prefix/suffix extensions like appleid vs apple.
+        self.assertEqual(S.lookalike("appleid.com", ("apple.com",), personal_vendor=False), "apple.com")
+        # 6+ char labels at distance 2 STILL match in both modes.
+        self.assertEqual(S.lookalike("deg1r0.com", ("degiro.nl",), personal_vendor=True), "degiro.nl")
+        # Personal vendor token containment ignores 3-char generic vendor labels.
+        self.assertIsNone(S.lookalike("app-status.com", ("app.nl",), personal_vendor=True))
+        self.assertEqual(S.lookalike("dhl-pakket.com", ("dhl.com",), personal_vendor=False), "dhl.com")
+
+    def test_personal_domain_lookalike_skips_established_sender_domain_and_blocks_boiling_frog(self):
+        msg = _make_email(
+            from_hdr="Vendor <no-reply@mail.acme.com>",
+            auth="spf=pass; dkim=pass; dmarc=pass",
+        )
+        # Established DMARC-pass sender domain (>=3 msgs, >=14d span, 0 junk) breaks mutual lookalike deadlock.
+        established_ctx = {
+            "maturity_tier": "inbound_only",
+            "personal_vendor_domains": ["acme.nl"],
+            "sender_domain_stats": {
+                "in_n": 14,
+                "out_n": 0,
+                "in_junk": 0,
+                "established_days": 90.0,
+                "has_mature_two_way": False,
+            },
+        }
+        sig_est = S.rule_signals(msg, authserv=AUTH_SERV, history_hits=14, identity_ctx=established_ctx)
+        self.assertNotIn("personal_domain_lookalike", sig_est["signal_codes"])
+        self.assertEqual(sig_est["floor"], "safe")
+
+        # Anti-"Boiling the Frog": burst of 5 msgs in 2 days (<14d) is NOT established -> still flagged!
+        burst_ctx = {
+            "maturity_tier": "inbound_only",
+            "personal_vendor_domains": ["acme.nl"],
+            "sender_domain_stats": {
+                "in_n": 5,
+                "out_n": 0,
+                "in_junk": 0,
+                "established_days": 2.0,
+                "has_mature_two_way": False,
+            },
+        }
+        sig_burst = S.rule_signals(msg, authserv=AUTH_SERV, history_hits=5, identity_ctx=burst_ctx)
+        self.assertIn("personal_domain_lookalike", sig_burst["signal_codes"])
+        self.assertEqual(sig_burst["floor"], "review")
+        self.assertFalse(sig_burst["hard"])
+
+        # Junk-tainted sender domain is NEVER treated as established.
+        junk_ctx = {
+            "maturity_tier": "inbound_only",
+            "personal_vendor_domains": ["acme.nl"],
+            "sender_domain_stats": {
+                "in_n": 20,
+                "out_n": 0,
+                "in_junk": 1,
+                "established_days": 120.0,
+                "has_mature_two_way": False,
+            },
+        }
+        sig_junk = S.rule_signals(msg, authserv=AUTH_SERV, history_hits=20, identity_ctx=junk_ctx)
+        self.assertIn("personal_domain_lookalike", sig_junk["signal_codes"])
+
+    def test_personal_domain_lookalike_first_time_same_sld_cross_tld_floors_soft_review_while_spoofs_stay_hard(self):
+        # First-time same-SLD different-TLD with DMARC=pass floors to soft L1 review (for Round 2 verification).
+        msg_cross_tld = _make_email(
+            from_hdr="Vendor <no-reply@mail.acme.com>",
+            auth="spf=pass; dkim=pass; dmarc=pass",
+        )
+        cold_ctx = {"maturity_tier": "cold", "personal_vendor_domains": ["acme.nl"]}
+        sig_soft = S.rule_signals(msg_cross_tld, authserv=AUTH_SERV, history_hits=0, identity_ctx=cold_ctx)
+        self.assertIn("personal_domain_lookalike", sig_soft["signal_codes"])
+        self.assertEqual(sig_soft["floor"], "review")
+        self.assertFalse(sig_soft["hard"])
+
+        # Same-SLD cross-TLD with DMARC=fail stays HARD L2 suspicious.
+        msg_dmarc_fail = _make_email(
+            from_hdr="Vendor <no-reply@mail.acme.com>",
+            auth="spf=fail; dkim=none; dmarc=fail",
+        )
+        sig_fail = S.rule_signals(msg_dmarc_fail, authserv=AUTH_SERV, history_hits=0, identity_ctx=cold_ctx)
+        self.assertIn("personal_domain_lookalike", sig_fail["signal_codes"])
+        self.assertEqual(sig_fail["floor"], "suspicious")
+        self.assertTrue(sig_fail["hard"])
+
+        # Typosquat (suppl1er.nl vs supplier.nl) stays HARD L2 suspicious even with DMARC=pass.
+        msg_typo = _make_email(
+            from_hdr="Billing <invoices@suppl1er.nl>",
+            auth="spf=pass; dkim=pass; dmarc=pass",
+        )
+        sig_typo = S.rule_signals(
+            msg_typo, authserv=AUTH_SERV, history_hits=0,
+            identity_ctx={"maturity_tier": "cold", "personal_vendor_domains": ["supplier.nl"]},
+        )
+        self.assertIn("personal_domain_lookalike", sig_typo["signal_codes"])
+        self.assertEqual(sig_typo["floor"], "suspicious")
+        self.assertTrue(sig_typo["hard"])
+
+        # Hyphen-insertion typosquats on SAME TLD (my-vendor.nl vs myvendor.nl) and DIFFERENT TLD
+        # (ac-me.com vs acme.nl) MUST stay HARD L2 suspicious (never treated as same-SLD cross-TLD).
+        for fake_dom, real_dom in (("my-vendor.nl", "myvendor.nl"), ("ac-me.com", "acme.nl")):
+            msg_hyph = _make_email(
+                from_hdr=f"Billing <invoices@{fake_dom}>",
+                auth="spf=pass; dkim=pass; dmarc=pass",
+            )
+            sig_hyph = S.rule_signals(
+                msg_hyph, authserv=AUTH_SERV, history_hits=0,
+                identity_ctx={"maturity_tier": "cold", "personal_vendor_domains": [real_dom]},
+            )
+            self.assertIn("personal_domain_lookalike", sig_hyph["signal_codes"])
+            self.assertEqual(sig_hyph["floor"], "suspicious")
+            self.assertTrue(sig_hyph["hard"])
+
+    def test_personal_display_impersonation_established_inbound_only_notification_floors_soft_review(self):
+        # Automated notification platform (e.g. GitHub) is inbound_only but established + DMARC=pass -> soft L1 review.
+        gh_msg = _make_email(
+            from_hdr="Alex Jansen <notifications@github.com>",
+            auth="spf=pass; dkim=pass; dmarc=pass",
+        )
+        gh_ctx = {
+            "maturity_tier": "inbound_only",
+            "display_name_collisions": [
+                {"addr": "alex.jansen@corp.example", "registrable_domain": "corp.example"}
+            ],
+            "sender_domain_stats": {
+                "in_n": 43,
+                "out_n": 0,
+                "in_junk": 0,
+                "established_days": 200.0,
+                "has_mature_two_way": False,
+            },
+        }
+        sig_gh = S.rule_signals(gh_msg, authserv=AUTH_SERV, history_hits=29, identity_ctx=gh_ctx)
+        self.assertIn("personal_display_impersonation", sig_gh["signal_codes"])
+        self.assertEqual(sig_gh["floor"], "review")
+        self.assertFalse(sig_gh["hard"])
+
+        # Unestablished inbound_only (e.g. 2 days old) stays HARD L2 suspicious.
+        new_ctx = dict(gh_ctx, sender_domain_stats={
+            "in_n": 4, "out_n": 0, "in_junk": 0, "established_days": 2.0, "has_mature_two_way": False,
+        })
+        sig_new = S.rule_signals(gh_msg, authserv=AUTH_SERV, history_hits=4, identity_ctx=new_ctx)
+        self.assertEqual(sig_new["floor"], "suspicious")
+        self.assertTrue(sig_new["hard"])
+
+        # DMARC fail on established inbound_only stays HARD L2 suspicious.
+        gh_fail = _make_email(
+            from_hdr="Alex Jansen <notifications@github.com>",
+            auth="spf=fail; dkim=none; dmarc=fail",
+        )
+        sig_fail = S.rule_signals(gh_fail, authserv=AUTH_SERV, history_hits=29, identity_ctx=gh_ctx)
+        self.assertEqual(sig_fail["floor"], "suspicious")
+        self.assertTrue(sig_fail["hard"])
+
+        # Shared sender domain (e.g. sendgrid.net) stays HARD L2 suspicious even with history.
+        shared_msg = _make_email(
+            from_hdr="Alex Jansen <notify@sendgrid.net>",
+            auth="spf=pass; dkim=pass; dmarc=pass",
+        )
+        sig_shared = S.rule_signals(shared_msg, authserv=AUTH_SERV, history_hits=29, identity_ctx=gh_ctx)
+        self.assertEqual(sig_shared["floor"], "suspicious")
+        self.assertTrue(sig_shared["hard"])
+
+    def test_verified_amazon_and_degiro_multi_tld_brand_families(self):
+        from dokimasia import brand_domains as BD
+        packs = BD.load_brand_packs(("global", "nl"))
+        self.assertIn("Amazon", packs)
+        self.assertIn("amazon.nl", packs["Amazon"])
+        self.assertIn("amazon.com", packs["Amazon"])
+        self.assertIn("DEGIRO", packs)
+        self.assertIn("degiro.com", packs["DEGIRO"])
+        self.assertIn("degiro.nl", packs["DEGIRO"])
+
+        # Same-brand regional domain does NOT trigger lookalike against sibling TLD.
+        degiro_msg = _make_email(
+            from_hdr="DEGIRO <no-reply@mail.degiro.com>",
+            auth="spf=pass; dkim=pass; dmarc=pass",
+        )
+        sig_ok = S.rule_signals(
+            degiro_msg,
+            brands=tuple(BD.VERIFIED.keys()),
+            brand_domains=BD.VERIFIED,
+            authserv=AUTH_SERV,
+            history_hits=10,
+            identity_ctx={"maturity_tier": "cold", "personal_vendor_domains": ["degiro.nl"]},
+        )
+        self.assertNotIn("lookalike_domain", sig_ok["signal_codes"])
+        self.assertNotIn("personal_domain_lookalike", sig_ok["signal_codes"])
+
+        # Spoofed lookalike against Amazon or DEGIRO triggers HARD brand lookalike!
+        spoof_msg = _make_email(
+            from_hdr="DEGIRO <alert@degiro-login.com>",
+            auth="spf=pass; dkim=pass; dmarc=pass",
+        )
+        sig_spoof = S.rule_signals(
+            spoof_msg,
+            brands=tuple(BD.VERIFIED.keys()),
+            brand_domains=BD.VERIFIED,
+            authserv=AUTH_SERV,
+            history_hits=0,
+        )
+        self.assertIn("lookalike_domain", sig_spoof["signal_codes"])
+        self.assertEqual(sig_spoof["floor"], "suspicious")
+        self.assertTrue(sig_spoof["hard"])
+
 
 class ThreadPivotStyleDriftAndAbusedSaasTests(unittest.TestCase):
     def test_thread_cc_drop_and_participant_shift_trigger_review(self):

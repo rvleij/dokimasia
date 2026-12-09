@@ -15,7 +15,8 @@ from .features import (SHORTENERS, abused_saas_hosts, auth_summary, body_analysi
                        rspamd_evidence, sender_facts, verified_apple_private_relay)
 
 from .baseline import (RAISING_DEVS, blocked_notice, human_blocked,
-                       own_domain_status, raising_devs, human_trusted, live_shape)
+                       is_shared_sender_domain, own_domain_status, raising_devs,
+                       human_trusted, live_shape)
 from .decision_explanation import add_raise, deviation_delta, link_hosts
 from .brand_domains import VERIFIED, domain_sets, flatten, claimed
 from .public_suffix import ascii_host, registrable_domain as tenant_domain
@@ -116,25 +117,57 @@ def _label_tokens(label: str) -> set[str]:
     return {t for t in re.findall(r"[a-z]+|[0-9]+", label.lower()) if t}
 
 
-def lookalike(domain: str, brand_domains: tuple[str, ...]) -> str | None:
+def _same_sld_different_tld(domain_a: str, domain_b: str) -> bool:
+    """True when two registrable domains have the exact same ASCII SLD and strictly different suffixes.
+
+    Never strips hyphens via `_fold()`, so hyphen-insertion typosquats (`my-vendor.nl` vs
+    `myvendor.nl` or `ac-me.com` vs `acme.nl`) return False and remain hard lookalikes.
+    """
+    reg_a = registrable_domain(domain_a)
+    reg_b = registrable_domain(domain_b)
+    if not reg_a or not reg_b or reg_a == reg_b:
+        return False
+    if "." not in reg_a or "." not in reg_b:
+        return False
+    sld_a, tld_a = reg_a.split(".", 1)
+    sld_b, tld_b = reg_b.split(".", 1)
+    return bool(sld_a) and sld_a == sld_b and tld_a != tld_b
+
+
+def lookalike(domain: str, brand_domains: tuple[str, ...], *, personal_vendor: bool = False) -> str | None:
     """A domain that is not the brand's own but is confusable with it.
 
     Containment is whole-word only. A plain substring test made 'mailinglist.com' a lookalike of
     ing.nl, and since a lookalike hit can now send mail to Junk (where rspamd learns it), a false
     positive here would train the server-wide filter on innocent mail.
+
+    Edit-distance bounds are length-aware so short 4-5 char labels cannot collide at distance 2
+    (e.g. 'link.com' vs 'acde.nl' / 2 edits on 4 chars is 50% different). Curated brand checks allow
+    distance 2 when max(len) >= 6 (preserving e.g. 'appleid' vs 'apple'); broad personal
+    vendor-domain pools require min(len) >= 6 for distance 2 and token length >= 4.
     """
     host = registrable_domain(domain)
     if not host or host in brand_domains:
         return None
     label = host.split(".")[0]
+    flabel = _fold(label)
     tokens = {_fold(t) for t in _label_tokens(label)}
     for brand in brand_domains:
         blabel = brand.split(".")[0]
-        if _fold(label) == _fold(blabel):
+        fblabel = _fold(blabel)
+        if not fblabel:
+            continue
+        if flabel == fblabel:
             return brand
-        if len(blabel) >= 4 and 1 <= levenshtein(label, blabel) <= 2:
-            return brand
-        if _fold(blabel) in tokens:
+        min_len = min(len(label), len(blabel))
+        max_len = max(len(label), len(blabel))
+        if min_len >= 4:
+            dist = levenshtein(label, blabel)
+            if dist == 1:
+                return brand
+            if dist == 2 and (min_len >= 6 if personal_vendor else max_len >= 6):
+                return brand
+        if (not personal_vendor or len(fblabel) >= 4) and fblabel in tokens:
             return brand
     return None
 
@@ -777,6 +810,26 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
 
     # Phase 1: Personal display-name impersonation & vendor cousin-domain lookalike.
     if isinstance(identity_ctx, Mapping):
+        sender_reg_id = facts["registrable_domain"]
+        sender_shared = is_shared_sender_domain(sender_reg_id) if sender_reg_id else True
+        sender_stats = (
+            identity_ctx.get("sender_domain_stats")
+            if isinstance(identity_ctx.get("sender_domain_stats"), Mapping)
+            else {}
+        )
+        sender_dom_in_n = int(sender_stats.get("in_n") or 0)
+        sender_dom_in_junk = int(sender_stats.get("in_junk") or 0)
+        sender_dom_days = float(sender_stats.get("established_days") or 0.0)
+        sender_dom_mature = bool(sender_stats.get("has_mature_two_way"))
+        sender_dom_established = bool(
+            sender_reg_id
+            and auth.get("dmarc") == "pass"
+            and not facts["freemail"]
+            and not sender_shared
+            and sender_dom_in_junk == 0
+            and (sender_dom_mature or (sender_dom_in_n >= 3 and sender_dom_days >= 14.0))
+        )
+
         collisions = identity_ctx.get("display_name_collisions") or ()
         if collisions and not is_own_auth and not is_human_trusted:
             if sender_owners is None:
@@ -804,7 +857,9 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                 signal_codes.add("personal_display_impersonation")
                 if (facts["freemail"]
                         or auth.get("dmarc") != "pass"
-                        or maturity_tier in ("cold", "inbound_only")):
+                        or sender_shared
+                        or maturity_tier == "cold"
+                        or (maturity_tier == "inbound_only" and not sender_dom_established)):
                     mark_hard(f"displaynaam-impersonatie van contact op {matched_col_dom}")
                     raise_to("suspicious", imp_msg)
                 else:
@@ -816,14 +871,23 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
             for d in raw_vendor_doms
             if d and registrable_domain(str(d))
         }))
-        if vendor_doms and facts["registrable_domain"] and not verified_apple_relay and not is_human_trusted:
-            vlk = lookalike(facts["from_domain"], vendor_doms)
+        if (vendor_doms and facts["registrable_domain"]
+                and not verified_apple_relay
+                and not is_human_trusted
+                and not sender_dom_established):
+            vlk = lookalike(facts["from_domain"], vendor_doms, personal_vendor=True)
             if vlk and not same_vt_brand(facts["from_domain"], vlk, ownership_sets):
                 vlk_msg = f"lookalike van bekend contactdomein ({facts['registrable_domain']} lijkt op {vlk})"
                 hits.append(vlk_msg)
                 signal_codes.add("personal_domain_lookalike")
-                mark_hard(vlk_msg)
-                raise_to("suspicious", vlk_msg)
+                if (_same_sld_different_tld(facts["from_domain"], vlk)
+                        and auth.get("dmarc") == "pass"
+                        and not facts["freemail"]
+                        and not sender_shared):
+                    raise_to("review", vlk_msg)
+                else:
+                    mark_hard(vlk_msg)
+                    raise_to("suspicious", vlk_msg)
 
     # Phase 1: Thread structural pivots (Cc drop / participant shift).
     if isinstance(thread_pivot, Mapping):

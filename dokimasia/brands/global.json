@@ -1,4 +1,5 @@
 {
+  "Amazon": ["amazon.com", "amazon.nl", "amazon.de", "amazon.co.uk", "amazon.fr", "amazon.eu"],
   "Apple": ["apple.com"],
   "American Express": ["americanexpress.com", "amex.com", ".amex"],
   "DHL": ["dhl.com", "dhl.de", "dhl.nl", "dhlparcel.nl", "dhlecommerce.nl"],
