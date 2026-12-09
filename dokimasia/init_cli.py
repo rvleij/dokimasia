@@ -2,8 +2,8 @@
 
 Generates:
   - `.env` (mode 0600, strong random PostgreSQL + portal HMAC secrets, scrypt portal hash)
-  - `config/instance.toml` (validated fail-closed via `dokimasia.instance.load_instance`)
-  - `config/mailboxes/primary.toml`
+  - `config/instance.toml` (mode 0644 inside mode 0755 `config/`, secret-free, validated fail-closed via `dokimasia.instance.load_instance`)
+  - `config/mailboxes/primary.toml` (mode 0644 inside mode 0755 `config/mailboxes/`, secret-free)
 
 Stdlib-only; refuses to overwrite existing files unless `--force` is passed.
 """
@@ -317,10 +317,12 @@ def initialize_workspace(
         rels = ", ".join(str(p.relative_to(root)) for p in existing)
         raise FileExistsError(f"refusing to overwrite existing file(s): {rels} (pass --force to overwrite)")
 
+    # config/ is secret-free (inline secrets are rejected fail-closed by load_instance)
+    # and bind-mounted :ro into non-root UID 10001 containers regardless of host UID.
     config_dir.mkdir(parents=True, exist_ok=True)
     mailboxes_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(config_dir, 0o700)
-    os.chmod(mailboxes_dir, 0o700)
+    os.chmod(config_dir, 0o755)
+    os.chmod(mailboxes_dir, 0o755)
 
     generated_portal_password = ""
     portal_pw_hash = ""
@@ -363,9 +365,9 @@ def initialize_workspace(
     )
 
     instance_path.write_text(instance_toml, encoding="utf-8")
-    os.chmod(instance_path, 0o600)
+    os.chmod(instance_path, 0o644)
     mailbox_path.write_text(mailbox_toml, encoding="utf-8")
-    os.chmod(mailbox_path, 0o600)
+    os.chmod(mailbox_path, 0o644)
     _write_mode_600(env_path, env_text)
 
     # Validate generated instance.toml fail-closed immediately.

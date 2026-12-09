@@ -54,7 +54,10 @@ class InitCliTests(unittest.TestCase):
             self.assertTrue(inst_path.is_file())
             self.assertTrue(mb_path.is_file())
             self.assertEqual(stat.S_IMODE(env_path.stat().st_mode), 0o600)
-            self.assertEqual(stat.S_IMODE((root / "config").stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE((root / "config").stat().st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE((root / "config/mailboxes").stat().st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE(inst_path.stat().st_mode), 0o644)
+            self.assertEqual(stat.S_IMODE(mb_path.stat().st_mode), 0o644)
 
             inst = instance.load_instance(inst_path)
             self.assertEqual(inst.instance.name, "Acme Guard")
@@ -82,6 +85,30 @@ class InitCliTests(unittest.TestCase):
             # Refuses to overwrite without force=True
             with self.assertRaises(FileExistsError):
                 init_cli.initialize_workspace(root, email="alice@example.com")
+
+    def test_init_cli_enforces_readable_config_modes_under_restrictive_umask(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Pre-create config dirs with restrictive 0700 to verify init_cli repairs them.
+            (root / "config/mailboxes").mkdir(parents=True)
+            os.chmod(root / "config", 0o700)
+            os.chmod(root / "config/mailboxes", 0o700)
+
+            old_umask = os.umask(0o077)
+            try:
+                init_cli.initialize_workspace(
+                    root,
+                    email="alice@example.com",
+                    portal_password="correct-horse-battery-staple",
+                )
+            finally:
+                os.umask(old_umask)
+
+            self.assertEqual(stat.S_IMODE((root / ".env").stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE((root / "config").stat().st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE((root / "config/mailboxes").stat().st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE((root / "config/instance.toml").stat().st_mode), 0o644)
+            self.assertEqual(stat.S_IMODE((root / "config/mailboxes/primary.toml").stat().st_mode), 0o644)
 
 
 class ExportPublicReleaseTests(unittest.TestCase):
