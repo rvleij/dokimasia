@@ -44,15 +44,19 @@ DOKIMASIA_ATTACHMENT_EXTRACTION=1 docker compose --profile attachments up -d
 
 *(If pinning to a release tag, run `git checkout vX.Y.Z` instead. Building locally from source? Use `docker compose -f compose.yaml -f compose.build.yaml build --pull && docker compose -f compose.yaml -f compose.build.yaml up -d` so base-image digests and Debian security updates (`libpq5`, OpenSSL, `libc6`, `bubblewrap`, `libzbar0`) are never served from a stale local cache.)*
 
-> **Operator attested deployments with an attachments overlay:** Standard open-source installs pull prebuilt `ghcr.io/rvleij/dokimasia-extractor` images via `compose.yaml --profile attachments`. In attested operator deployments running a separate attachments overlay, whenever a release changes any of the 6 registered extractor files (`__init__.py`, `bills.py`, `attachment_text.py`, `attachment_channel.py`, `attachment_server.py`, `attachment_worker.py`) **or** changes `deploy/Dockerfile.extractor` / `requirements/extractor.txt` (e.g., Python or `pymupdf-lite` security upgrades), rebuild the attested `dokimasia:extractor-<YYYYMMDD>-<sha7>` image via `scripts/dokimasia-release-train.py build-extractor` and pass `--extractor-tag` explicitly to `scripts/dokimasia-release-train.py release`. Otherwise `integrity check` will report `extractor-runtime-mismatch` / `extractor-baked-label-mismatch`, or the extractor will stay on the older base image.
+> **Operator attested deployments with an attachments overlay:** Standard open-source installs pull prebuilt `ghcr.io/rvleij/dokimasia-extractor` images via `compose.yaml --profile attachments`. In attested operator deployments, run `scripts/dokimasia-release-train.py release --branch origin/main --pull-image` (or `pull-extractor` standalone): it automatically pulls `ghcr.io/rvleij/dokimasia-attested:sha-<40hex>` and `ghcr.io/rvleij/dokimasia-extractor-attested:sha-<40hex>`, cryptographically verifies all 7 `MANIFEST_*` labels, `EXTRACTOR_SOURCE_SHA`, `org.opencontainers.image.revision`, and UID `10001` contract against clean `git archive`, and deploys without a local Docker build. *(Building locally without GHCR? Use `build-extractor` and pass `--extractor-tag` to `release` whenever any of the 6 registered extractor files, `deploy/Dockerfile.extractor`, or `requirements/extractor.txt` changed.)*
 
 ---
 
 ## Upgrading a Pre-v1.0.0 Private Database (`017`–`031` -> `001-baseline.sql`)
 
-If you ran an earlier pre-v1.0.0 development build whose `dokimasia.schema_migration` ledger tracks migrations `017` through `031`, run the one-time idempotent baseline adoption **once** (after backing up PostgreSQL):
+If you ran an earlier pre-v1.0.0 development build whose `dokimasia.schema_migration` ledger tracks migrations `017` through `031`, preview and run the one-time idempotent baseline adoption **once** (after backing up PostgreSQL):
 
 ```bash
+# 1. Read-only dry-run plan (mutates nothing)
+docker compose run --rm migrate --adopt-v1-baseline --dry-run
+
+# 2. Apply atomic baseline adoption
 docker compose run --rm migrate --adopt-v1-baseline --commit v1.0.0
 ```
 
