@@ -63,7 +63,7 @@ Start safely in `mode = "dark"` (observe-only), verify verdicts in the portal at
 | Guide | What it covers |
 |---|---|
 | [**Getting Started & Installation**](docs/getting-started.md) | Complete installation with `dokimasia-init`, Docker Compose, automatic PostgreSQL + pgvector bootstrap, `instance.toml`, mailbox config, portal auth, notifications, and `dark -> flag_only -> move` ramp |
-| [**Updating & Rollback**](docs/updating.md) | Safe upgrades (`docker compose pull && docker compose up -d`), `pg_dump` backups, ordered SQL migrations (`001+`), pre-v1 `--adopt-v1-baseline` bridge, 180-day profile backfill, secret rotation, and rollback |
+| [**Updating & Rollback**](docs/updating.md) | Safe upgrades (`docker compose pull && docker compose up -d`), `pg_dump` backups, ordered SQL migrations (`001+`), 180-day profile backfill, secret rotation, and rollback |
 | [**IMAP Provider Setup**](docs/imap-providers.md) | Configuring Mailcow/Dovecot, Fastmail, Gmail (App Password), and generic IMAP servers (`authserv_id`, optional Rspamd, color flags vs `\Flagged`) |
 | [**Architecture**](docs/architecture.md) | Runtime topology, single-writer safety model, Phase-1 + Async Investigator pipeline, Sent Watch, and PostgreSQL + pgvector storage |
 | [**Agent Harness Architecture & Roadmap**](docs/target-architecture-agent-harness.md) | Full design spec & implemented Phases 1–4 architecture (conversation context, Investigator evidence contracts, web/A2A verification, deep sandbox, Sent Watch, packs) |

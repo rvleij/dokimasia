@@ -172,6 +172,28 @@ class RuleFixtureTest(unittest.TestCase):
                                                   dom="x.example"))[0],
                          "melding/notificatie")
 
+    def test_domain_suffix_rules_require_exact_or_dot_boundary(self):
+        # Exact domains and legitimate dot-prefixed subdomains match
+        for dom, expected in (
+            ("kiva.org", ("melding/notificatie", "kiva-domein")),
+            ("mail.kiva.org", ("melding/notificatie", "kiva-domein")),
+            ("imdb.com", ("nieuwsbrief/marketing", "media-digest-domein")),
+            ("m.imdb.com", ("nieuwsbrief/marketing", "media-digest-domein")),
+            ("overheid.nl", ("overheid/belasting", "overheid-domein")),
+            ("mijn.overheid.nl", ("overheid/belasting", "overheid-domein")),
+        ):
+            with self.subTest(match_dom=dom):
+                self.assertEqual(
+                    taxonomy.rule_intent(msg("hello there", f"hello@{dom}", dom=dom)),
+                    expected,
+                )
+        # Lookalike suffix domains without a dot boundary must NOT match
+        for lookalike_dom in ("evil-kiva.org", "notimdb.com", "fake-overheid.nl"):
+            with self.subTest(lookalike_dom=lookalike_dom):
+                self.assertIsNone(
+                    taxonomy.rule_intent(msg("hello there", f"hello@{lookalike_dom}", dom=lookalike_dom)),
+                )
+
 
 class ShapeTest(unittest.TestCase):
     def test_shape_contains_each_agreed_component_and_is_bounded(self):
@@ -244,6 +266,19 @@ class KindLadderTest(unittest.TestCase):
         self.assertIsNone(taxonomy.kind_from_rules(dict(
             addr="friend@example.net", dom="hotmail.com", vol=37,
             intent_mix={"persoonlijk": 37})))
+
+    def test_overheid_domain_suffix_requires_exact_or_dot_boundary(self):
+        for dom in ("overheid.nl", "mijn.overheid.nl"):
+            with self.subTest(match_dom=dom):
+                self.assertEqual(
+                    taxonomy.kind_from_rules(dict(addr=f"info@{dom}", dom=dom, vol=5, intent_mix={})),
+                    ("overheid", "overheid-domein"),
+                )
+        for lookalike_dom in ("fake-overheid.nl", "mijn-overheid.nl"):
+            with self.subTest(lookalike_dom=lookalike_dom):
+                self.assertIsNone(
+                    taxonomy.kind_from_rules(dict(addr=f"info@{lookalike_dom}", dom=lookalike_dom, vol=5, intent_mix={})),
+                )
 
 
 # ---------------------------------------------------------------------------

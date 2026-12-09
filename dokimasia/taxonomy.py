@@ -236,7 +236,7 @@ def rule_intent(ctx: dict) -> tuple[str, str] | None:
     # -- 3. domain rules -------------------------------------------------------
     if _any(dom, ("vliegclub", "aeroclub", "aviatize")):
         return "vliegclub", "vliegclub-domein"
-    if dom.endswith("kiva.org"):
+    if dom == "kiva.org" or dom.endswith(".kiva.org"):
         return "melding/notificatie", "kiva-domein"
     if "bibliotheek" in dom:
         return "melding/notificatie", "bibliotheek-domein"
@@ -249,14 +249,14 @@ def rule_intent(ctx: dict) -> tuple[str, str] | None:
     if _any(dom, ("spaarnegasthuis", "ezorg", "huisarts", "apotheek", "ziekenhuis",
                   "gasthuis", "medisch", "kliniek", "borstkanker", "nazorg", "onvz")):
         return "zorg", "zorg-domein"
-    if dom.endswith("overheid.nl") or _any(dom, ("belastingdienst", "rijksoverheid",
-                                                 "gemeente", "toeslagen")) \
+    if dom == "overheid.nl" or dom.endswith(".overheid.nl") or _any(dom, ("belastingdienst", "rijksoverheid",
+                                                                          "gemeente", "toeslagen")) \
             or dom in ("rdw.nl", "cjib.nl", "duo.nl", "kvk.nl"):
         return "overheid/belasting", "overheid-domein"
     from .brand_domains import CARRIER_DOMAINS
     if dom in {d for domains in CARRIER_DOMAINS.values() for d in domains}:
         return "bestelling/verzending", "pakketdienst-domein"
-    if dom == "imdb.com" or dom.endswith("imdb.com"):
+    if dom == "imdb.com" or dom.endswith(".imdb.com"):
         return "nieuwsbrief/marketing", "media-digest-domein"
 
     # -- 4. the two generic transport hints ------------------------------------
@@ -310,8 +310,8 @@ def kind_from_rules(ctx: dict) -> tuple[str, str] | None:
         return "vereniging", "vereniging-domein"
     if _any(dom, ZORG_DOM_HINTS):
         return "zorg", "zorg-domein"
-    if dom.endswith("overheid.nl") or _any(dom, ("belastingdienst", "rijksoverheid",
-                                                 "gemeente", "toeslagen")) \
+    if dom == "overheid.nl" or dom.endswith(".overheid.nl") or _any(dom, ("belastingdienst", "rijksoverheid",
+                                                                          "gemeente", "toeslagen")) \
             or dom in ("rdw.nl", "cjib.nl", "duo.nl", "kvk.nl"):
         return "overheid", "overheid-domein"
     if _any(dom, SCHOOL_DOM_HINTS):

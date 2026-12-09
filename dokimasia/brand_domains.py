@@ -104,7 +104,7 @@ def domain_sets(names, domains):
         known = next((v for k, v in VERIFIED.items() if k.casefold() == name.casefold()), ())
         own = tuple(d for d in pool if d in known)
         # Approved DHL verification expands the old single-domain entry.
-        if name.casefold() == 'dhl' and 'dhl.com' in own:
+        if name.casefold() == 'dhl' and any(d == 'dhl.com' for d in own):
             own = VERIFIED['DHL']
         if not known and len(names) == len(pool):
             own = (pool[list(names).index(name)],)

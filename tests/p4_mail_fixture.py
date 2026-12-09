@@ -143,6 +143,7 @@ def mail_fixture(recipients):
                         '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1',
                         '-keyout', pem, '-out', pem], check=True, capture_output=True)
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.minimum_version = ssl.TLSVersion.TLSv1_2
         tls.load_cert_chain(pem)
         smtp = stack.enter_context(Server(('127.0.0.1', 0), SMTP))
         imap = stack.enter_context(Server(('127.0.0.1', 0), IMAP))
