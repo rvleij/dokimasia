@@ -108,8 +108,15 @@ def ledger_busy(name, running):
 
 def atomic(path, value):
     tmp = path.with_suffix('.next')
-    tmp.write_text(json.dumps(value, sort_keys=True)+'\n')
-    tmp.chmod(0o600)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_NOFOLLOW', 0)
+    fd = os.open(tmp, flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    except Exception:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, 'w', encoding='utf-8') as out:
+        out.write(json.dumps(value, sort_keys=True) + '\n')
     tmp.replace(path)
 
 
