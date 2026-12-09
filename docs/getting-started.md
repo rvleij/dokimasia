@@ -96,7 +96,9 @@ curl -fsS http://127.0.0.1:8793/healthz
 
 > **Note on credential-free / dummy-IMAP smoke tests:** If you start the stack with placeholder IMAP settings (such as `imap.example.com`) before configuring a real mailbox, `postgres`, `migrate`, `portal`, and `dokimasia` (which stays up fail-closed while logging IMAP connection errors) will run cleanly, while `ops` will intentionally report `unhealthy` until at least one mailbox is reachable for scheduled baseline/backfill jobs.
 
-Open `http://127.0.0.1:8793/` in your browser (or via SSH port forward / Tailscale Serve) to inspect **Overview**, **Mail Stream**, **Investigated**, **Senders & Learning**, and **Statistics**.
+Open `http://127.0.0.1:8793/` in your browser (or via SSH port forward / Tailscale Serve) to inspect **Overview**, **Mail Stream**, **Investigated**, **Senders & Learning**, and **Statistics**:
+
+<a href="images/portal-overview.png"><img src="images/portal-overview.png" width="480" alt="Dokimasia Portal Overview dashboard"></a>
 
 ### Which Container Image Should I Use? (`runtime` vs. `attested`)
 
@@ -188,6 +190,24 @@ docker compose restart ops
 ```
 
 To defer non-urgent overnight push notifications into a single morning summary while keeping urgent Class-1 alerts immediate, see [**Quiet Hours (`docs/decision-quiet-hours.md`)**](decision-quiet-hours.md).
+
+### Connect a Personal Agent via A2A (Optional)
+
+To let the async Investigator ask your own self-hosted **personal AI agent** (or a specialist agent) for real-world case context (for example, whether an unexpected invoice, shipment, or appointment matches your notes or calendar), enable `[features].a2a_agents` and attach an agent per mailbox in `config/instance.toml`:
+
+```toml
+[features]
+a2a_agents = true
+
+[mailboxes.primary.a2a.personal]
+endpoint = "http://personal-agent.internal:8080/a2a"
+token_env = "DOKIMASIA_A2A_PERSONAL_TOKEN"
+privacy_tier = "trusted_local_excerpt"   # default: "entity_only" (zero PII)
+timeout_s = 10.0
+daily_budget = 20
+```
+
+Add `DOKIMASIA_A2A_PERSONAL_TOKEN` to `.env`, then restart `dokimasia` (`docker compose restart dokimasia`). A2A responses are strictly **advisory-only**, nonce-wrapped against prompt injection, and scoped to a single mailbox. See [**A2A Personal & Specialist Agents (`docs/a2a-agents.md`)**](a2a-agents.md) for the full JSON-RPC 2.0 `SendMessage` wire protocol and privacy-tier reference.
 
 ---
 

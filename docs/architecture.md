@@ -94,7 +94,7 @@ Messages matching the **Doubt/Pivot Gate** (~5–15% of traffic: soft flags, low
   - PostgreSQL context (1 tool): `get_baselines_and_payments` (contact graph, style profile, payment anchors, and tactic memory).
   - `passive_intel.py` (1 tool): `get_passive_domain_intel` (cached RDAP + DNS `MX`/`SPF`/`DMARC` + CT-log age posture).
   - `web_verify.py` *(opt-in, 2 tools)*: `query_web_entity` (`searxng`, `brave`, `tavily`) and `verify_sender_website_iban` (SSRF/DNS-rebinding-hardened `_PinnedHTTPSConnection` canonical HTTPS IBAN provenance check requiring aligned `dmarc == "pass"` and zero unread payment attachments or bill warnings).
-  - `a2a_client.py` *(opt-in per mailbox, 1 tool)*: `ask_external_agent` (JSON-RPC 2.0 specialist agent calls with `entity_only` zero-PII default or `trusted_local_excerpt`; advisory-only).
+  - `a2a_client.py` *(opt-in per mailbox, 1 tool)*: `ask_external_agent` (JSON-RPC 2.0 `SendMessage` calls to a mailbox owner's **personal agent** or external specialist agent for real-world case context, with `entity_only` zero-PII default or opt-in `trusted_local_excerpt`; strictly advisory-only — see [**A2A Personal & Specialist Agents**](a2a-agents.md)).
 - **Deterministic Evidence Contract & Single-Writer Outbox:** `verify_evidence_contract()` enforces non-lowerable hard and `payment.changed` floors plus provenance checks, logs every trace in `dokimasia.investigator_trace`, and enqueues `CONDSTORE`-guarded actions in `dokimasia.investigator_outbox` drained by the mailbox daemon (`dokimasia.main`).
 
 ### Outbound `Sent` Watch (`dokimasia/sent_watch.py`)
