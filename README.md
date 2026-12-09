@@ -2,7 +2,7 @@
 
 Self-hosted AI + deterministic email security reviewer for personal, family, and small-team IMAP mailboxes.
 
-**Website:** [dokimasia.dev](https://dokimasia.dev) · **Contact:** [robin@dokimasia.dev](mailto:robin@dokimasia.dev) · **License:** AGPL-3.0-or-later
+**Website:** [dokimasia.dev](https://dokimasia.dev) · **Issues:** [GitHub Issues](https://github.com/rvleij/dokimasia/issues) · **Security:** [`SECURITY.md`](SECURITY.md) · **License:** AGPL-3.0-or-later
 
 Dokimasia watches your IMAP inbox over `IDLE` (or polling), combines **deterministic security rules**, **conversation-aware identity & style profiles**, **local threat intelligence**, a **fast Phase-1 LLM triage**, and an **async multi-step Investigator agent harness**, and takes only two bounded actions on your mailbox: **flagging suspicious mail** and optionally **moving high-risk threats into an `AI Quarantine` folder** (existing `AI Reviewed` setups stay supported).
 
