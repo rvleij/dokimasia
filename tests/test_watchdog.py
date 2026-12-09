@@ -149,5 +149,20 @@ class WatchdogTests(unittest.TestCase):
                     ok,line=h.check_dry_daemon()
                     self.assertFalse(ok); self.assertIn(u,line)
 
+    def test_command_rejects_non_allowlisted_docker_invocations(self):
+        for bad_args in (
+            ['sh', '-c', 'id'],
+            ['docker', 'rm', '-f', 'dokimasia-robin'],
+            ['docker', 'inspect', '--format={{.Id}}'],
+            ['docker', 'inspect', 'other-container'],
+            ['docker', 'inspect', 'dokimasia-robin;id'],
+            ['docker', 'logs', '--timestamps', '--tail', '999', 'dokimasia-robin'],
+            ['docker', 'inspect', 'dokimasia-robin', 'extra'],
+            ['docker', 'inspect', 123],
+        ):
+            with self.subTest(bad_args=bad_args):
+                with self.assertRaises(ValueError):
+                    w.command(bad_args)
+
 from tests.instance_fixture import module_hooks as _inst_hooks
 setUpModule, tearDownModule = _inst_hooks()

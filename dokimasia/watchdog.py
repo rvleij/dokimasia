@@ -55,8 +55,20 @@ STATE = Path(os.environ.get('DOKIMASIA_WATCHDOG_STATE', '/state/watchdog'))
 POLL = re.compile(r'\bINFO dokimasia: ok new=\d+ last_uid=\d+ mode=\w+\s*$')
 
 
+CONTAINER_RE = re.compile(r'^dokimasia-[a-z0-9][a-z0-9_-]{0,63}\Z')
+
+
 def command(args):
-    p = subprocess.run(args, capture_output=True, text=True, timeout=10)
+    argv = list(args)
+    if (len(argv) == 3 and argv[:2] == ['docker', 'inspect']
+            and isinstance(argv[2], str) and CONTAINER_RE.fullmatch(argv[2])):
+        cmd = ['docker', 'inspect', argv[2]]
+    elif (len(argv) == 6 and argv[:5] == ['docker', 'logs', '--timestamps', '--tail', '300']
+          and isinstance(argv[5], str) and CONTAINER_RE.fullmatch(argv[5])):
+        cmd = ['docker', 'logs', '--timestamps', '--tail', '300', argv[5]]
+    else:
+        raise ValueError('unsupported docker probe command')
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=10, shell=False)
     if p.returncode:
         raise RuntimeError('docker probe failed')
     return p.stdout + p.stderr
@@ -78,11 +90,12 @@ def successful_poll(logs):
 
 
 def probe(user, *, now=None, run=command):
-    if user not in _active_users():
+    canonical = next((u for u in _active_users() if u == user), None)
+    if canonical is None:
         raise ValueError('unknown mailbox')
     now = time.time() if now is None else now
     try:
-        container = 'dokimasia-'+user
+        container = 'dokimasia-' + canonical
         info = json.loads(run(['docker', 'inspect', container]))[0]
         state = info['State']
         reasons = []

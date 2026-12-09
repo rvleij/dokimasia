@@ -538,6 +538,24 @@ class TrilingualI18nAndSwitcherTests(unittest.TestCase):
             srv.server_close()
             t.join()
 
+    def test_respond_rejects_crlf_in_headers(self):
+        handler = object.__new__(card_server.CardHandler)
+        called = []
+        handler.send_response = lambda code: called.append(('status', code))
+        handler.send_header = lambda name, value: called.append(('header', name, value))
+        handler.end_headers = lambda: called.append(('end',))
+        handler._head_only = True
+        for bad_headers in (
+            (('Location', '/ok\r\nSet-Cookie: evil=1'),),
+            (('Location', '/ok\nX-Injected: 1'),),
+            (('X-Bad\rName', 'value'),),
+        ):
+            with self.subTest(headers=bad_headers):
+                called.clear()
+                with self.assertRaises(ValueError):
+                    handler._respond(303, '', headers=bad_headers)
+                self.assertEqual(called, [])
+
 
 if __name__ == "__main__":
     unittest.main()

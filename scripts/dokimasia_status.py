@@ -71,11 +71,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path.startswith('/healthz/'):
             name = path.rsplit('/', 1)[-1]
             mailboxes = _mailboxes()
-            if name not in mailboxes:
+            canonical = next((m for m in mailboxes if m == name), None)
+            if canonical is None:
                 return self._send(404, {'error': 'unknown mailbox', 'known': list(mailboxes)})
-            result = check_mailbox(name)
+            result = check_mailbox(canonical)
             return self._send(200 if result['ok'] else 503,
-                              {'mailbox': name, 'version': mg_version, **result, 'checked_at': int(time.time())})
+                              {'mailbox': canonical, 'version': mg_version, **result, 'checked_at': int(time.time())})
         return self._send(404, {'error': 'use /healthz, /healthz/<profile>, /integrity, or /cluster'})
 
     def _all(self) -> None:

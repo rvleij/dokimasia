@@ -111,6 +111,7 @@ class OpsTests(unittest.TestCase):
             path = Path(tmp)/'scheduler.json'
             state = {'heartbeat':100,'jobs':{n:{'returncode':0} for n in ops.jobs()}}
             ops.atomic(path,state)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
             self.assertEqual(ops.healthcheck(),0)
             state['jobs']['decision-notices-robin']['returncode']=1
             ops.atomic(path,state)

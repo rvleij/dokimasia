@@ -464,6 +464,14 @@ class CardHandler(BaseHTTPRequestHandler):
 
     def _respond(self, code: int, body: str, ctype: str = "text/html; charset=utf-8", *, headers=(),
                  confirm_script=False) -> None:
+        sanitized_headers = []
+        for name, value in headers:
+            if '\r' in name or '\n' in name or '\r' in value or '\n' in value:
+                raise ValueError('invalid response header')
+            sanitized_headers.append((
+                name.replace('\r', '').replace('\n', ''),
+                value.replace('\r', '').replace('\n', ''),
+            ))
         raw = body.encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", ctype)
@@ -471,7 +479,7 @@ class CardHandler(BaseHTTPRequestHandler):
             if confirm_script and name == 'Content-Security-Policy':
                 value += f"; script-src '{decision_pages.CONFIRM_SCRIPT_HASH}'"
             self.send_header(name, value)
-        for name, value in headers:
+        for name, value in sanitized_headers:
             self.send_header(name, value)
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
@@ -718,9 +726,8 @@ class CardHandler(BaseHTTPRequestHandler):
 
     def _portal_set_language(self, query: str):
         params = dict(urllib.parse.parse_qsl(query, keep_blank_values=False))
-        lang = (params.get('lang') or '').strip().lower()
-        if lang not in i18n.SUPPORTED:
-            lang = i18n.active_language()
+        raw_lang = (params.get('lang') or '').strip().lower()
+        lang = next((s for s in i18n.SUPPORTED if s == raw_lang), i18n.active_language())
         # Redirect safely back to same-origin relative Referer path or '/'
         dest = '/'
         referer = (self.headers.get('Referer') or '').strip()

@@ -1,6 +1,6 @@
 # Updating & Rollback Guide
 
-This guide covers safe, repeatable upgrades for Docker Compose Dokimasia installations, including database backups, automatic schema migrations, pre-v1.0.0 baseline adoption, secret rotation, and rollbacks.
+This guide covers safe, repeatable upgrades for Docker Compose Dokimasia installations, including database backups, automatic schema migrations, secret rotation, and rollbacks.
 
 > **Operator attested deployments:** If you run Dokimasia with `--profile operator`, attested image manifests, and `deploy-watch`, see [`docs/release-playbook.md`](release-playbook.md) and [`scripts/dokimasia-release-train.py`](../scripts/dokimasia-release-train.py) in addition to this guide.
 
@@ -45,28 +45,6 @@ DOKIMASIA_ATTACHMENT_EXTRACTION=1 docker compose --profile attachments up -d
 *(If pinning to a release tag, run `git checkout vX.Y.Z` instead. Building locally from source? Use `docker compose -f compose.yaml -f compose.build.yaml build --pull && docker compose -f compose.yaml -f compose.build.yaml up -d` so base-image digests and Debian security updates (`libpq5`, OpenSSL, `libc6`, `bubblewrap`, `libzbar0`) are never served from a stale local cache.)*
 
 > **Operator attested deployments with an attachments overlay:** Standard open-source installs pull prebuilt `ghcr.io/rvleij/dokimasia-extractor` images via `compose.yaml --profile attachments`. In attested operator deployments, run `scripts/dokimasia-release-train.py release --branch origin/main --pull-image` (or `pull-extractor` standalone): it automatically pulls `ghcr.io/rvleij/dokimasia-attested:sha-<40hex>` and `ghcr.io/rvleij/dokimasia-extractor-attested:sha-<40hex>`, cryptographically verifies all 7 `MANIFEST_*` labels, `EXTRACTOR_SOURCE_SHA`, `org.opencontainers.image.revision`, and UID `10001` contract against clean `git archive`, and deploys without a local Docker build. *(Building locally without GHCR? Use `build-extractor` and pass `--extractor-tag` to `release` whenever any of the 6 registered extractor files, `deploy/Dockerfile.extractor`, or `requirements/extractor.txt` changed.)*
-
----
-
-## Upgrading a Pre-v1.0.0 Private Database (`017`–`031` -> `001-baseline.sql`)
-
-If you ran an earlier pre-v1.0.0 development build whose `dokimasia.schema_migration` ledger tracks migrations `017` through `031`, preview and run the one-time idempotent baseline adoption **once** (after backing up PostgreSQL):
-
-```bash
-# 1. Read-only dry-run plan (mutates nothing)
-docker compose run --rm migrate --adopt-v1-baseline --dry-run
-
-# 2. Apply atomic baseline adoption
-docker compose run --rm migrate --adopt-v1-baseline --commit v1.0.0
-```
-
-`--adopt-v1-baseline` verifies that migration `31` and all v1.0.0 schema objects/views are already present, relaxes `schema_migration_version_check` from `version >= 17` to `version >= 1`, and atomically replaces rows `17..31` with row `1` (`001-baseline.sql` + SHA-256). Subsequent upgrades apply `002+` migrations cleanly.
-
-Verify migration status anytime (read-only):
-
-```bash
-docker compose run --rm migrate --verify
-```
 
 ---
 
