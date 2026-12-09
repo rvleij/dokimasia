@@ -36,7 +36,7 @@ git push origin main
 git push origin vX.Y.Z
 ```
 
-Pushing a SemVer tag `vX.Y.Z` triggers `.github/workflows/release.yml`, which builds and publishes multi-arch (`linux/amd64`, `linux/arm64`) images to `ghcr.io/rvleij/dokimasia` and `ghcr.io/rvleij/dokimasia-extractor` with tags `X.Y.Z`, `X.Y`, `X`, and `latest`.
+Pushing a SemVer tag `vX.Y.Z` triggers `.github/workflows/release.yml`, which builds and publishes multi-arch (`linux/amd64`, `linux/arm64`) images to `ghcr.io/rvleij/dokimasia`, `ghcr.io/rvleij/dokimasia-extractor`, `ghcr.io/rvleij/dokimasia-attested`, and `ghcr.io/rvleij/dokimasia-extractor-attested` with tags `X.Y.Z`, `X.Y`, `X`, `latest` (runtime), and `sha-<40hex>`.
 
 ---
 
