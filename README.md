@@ -20,12 +20,42 @@ Dokimasia watches your IMAP inbox over `IDLE` (or polling), combines **determini
   - Message-ID-verified `COPY` + guarded `EXPUNGE` to `AI Quarantine` (never deletes without proving the copy landed).
   - Automatic `PERMANENTFLAGS` detection: uses Apple Mail color flags (`$MailFlagBit*`) on Dovecot/Mailcow/Fastmail, optional Thunderbird tags (`$label1/$label2/$label4`), and gracefully falls back to standard `\Flagged` on Gmail IMAP.
 - **Conversation-aware identity, style & payment memory (PostgreSQL + pgvector):** Builds compact per-mailbox profiles (`contact_identity_graph`, `sender_style_profile`, `thread_state`) with automatic, resumable 180-day read-only IMAP backfill — catching personal display-name impersonation, vendor cousin-domain lookalikes, `Cc`-drop / mid-thread `Reply-To` shifts, abused SaaS links, and BEC/invoice IBAN swaps while keeping zero raw email bodies in PostgreSQL.
-- **Async Investigator agent harness & evidence contracts:** Routes the ~5–15% Doubt/Pivot slice (soft flags, low-confidence `safe`, or behavioral/payment pivots) to a bounded two-tier `[investigator_llm]` worker with read-only IMAP full-body `TEXT` search, passive RDAP/DNS/CT domain intel, optional SSRF-hardened web/IBAN provenance verification, and optional per-mailbox A2A specialist agents (`entity_only` default). Deterministic Python evidence contracts enforce all lowering rules, logging outcomes in the portal's **Investigated** view with 1-click IBAN anchor receipts.
+- **Async Investigator agent harness & evidence contracts:** Routes the ~5–15% Doubt/Pivot slice (soft flags, low-confidence `safe`, or behavioral/payment pivots) to a bounded two-tier `[investigator_llm]` worker with read-only IMAP full-body `TEXT` search, passive RDAP/DNS/CT domain intel, and optional SSRF-hardened web/IBAN provenance verification. Deterministic Python evidence contracts enforce all lowering rules, logging outcomes in the portal's **Investigated** view with 1-click IBAN anchor receipts.
+- **Opt-in A2A interface to personal & specialist agents ([`docs/a2a-agents.md`](docs/a2a-agents.md)):** Lets the Investigator query your own self-hosted **personal AI agent** (or external specialist agents) over standard **A2A JSON-RPC 2.0 (`SendMessage`)** for real-world case context — such as whether you actually expect an invoice, shipment, or appointment from a sender. Bound strictly per mailbox with two explicit privacy tiers (`entity_only` zero-PII default, or opt-in `trusted_local_excerpt` for self-hosted personal agents), atomic daily quotas, nonce-wrapped prompt-injection isolation, and strictly **advisory-only** authority.
 - **Outbound `Sent` Watch:** Read-only `EXAMINE` monitoring of `Sent` fires urgent *"You replied to a suspected phishing thread"* alerts (on both forward replies and retroactive investigator/clawback upgrades) and detects outbound account-takeover bursts against a 7-day baseline without poisoning contact profiles.
 - **Deep offline sandbox & community detection packs:** Optional `network_mode: none` + `bubblewrap` extractor inspects PDF text, QR codes, PDF URI annotations, `.svg` scripts/links, `.ics` external links, and Office XML remote templates/hyperlinks. Pure-stdlib declarative detection packs (`dokimasia/packs/`) ship 47 abused SaaS domains and 10 ReDoS-free EN/NL tactic rules with a validator CLI and offline replay benchmark.
 - **Trilingual (`en` default + `nl` + `de`):** English by default for UI, alerts, digests, LLM prompts, and public scam packs, with full Dutch (`nl`) and German (`de`) support built in.
 - **Pluggable alerts & zero-exposure portal:** Push alerts via `ntfy`, `webhook` (Home Assistant, Discord, Slack, Gotify), `telegram`, `matrix`, or `none` (portal-only), with per-recipient routing and severity thresholds. Access the decision portal over **Tailscale Serve**, **built-in password login** (`basic_session`), **reverse-proxy ForwardAuth** (Traefik/Authelia/Authentik/Caddy), or localhost.
 - **Hardened by design:** Non-root read-only containers (`cap_drop: ALL`, `no-new-privileges`), least-privilege PostgreSQL role for the portal (`dokimasia_cards`) with `SECURITY BARRIER` views, and isolated offline attachment extraction.
+
+---
+
+## Portal at a Glance
+
+*Click any thumbnail to open the full-size screenshot (mailbox names and email subjects redacted).*
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <a href="docs/images/portal-overview.png"><img src="docs/images/portal-overview.png" width="420" alt="Dokimasia Portal — Overview dashboard showing open decisions, daily volume, Agent Harness activity, and investigated warnings"></a><br>
+      <sub><b>Overview</b> — Pending decisions, daily volume, Agent Harness status, and investigated warnings</sub>
+    </td>
+    <td align="center" width="50%">
+      <a href="docs/images/portal-statistics.png"><img src="docs/images/portal-statistics.png" width="420" alt="Dokimasia Portal — Statistics view with verdict breakdown, tactic memory, AI Investigator performance, and Doubt/Pivot triggers"></a><br>
+      <sub><b>Statistics</b> — Verdict breakdown, tactic memory, AI Investigator outcomes, and Doubt/Pivot triggers</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <a href="docs/images/portal-signals.png"><img src="docs/images/portal-signals.png" width="420" alt="Dokimasia Portal — 30-day signal detections across deterministic, conversation, sandbox, and community-pack rules"></a><br>
+      <sub><b>Signal Detections (30d)</b> — Deterministic, conversation, sandbox, and community-pack hits</sub>
+    </td>
+    <td align="center" width="50%">
+      <a href="docs/images/portal-precision-feeds.png"><img src="docs/images/portal-precision-feeds.png" width="420" alt="Dokimasia Portal — Signal precision on reviewed cards and pull-only local PostgreSQL threat feeds"></a><br>
+      <sub><b>Signal Precision &amp; Local Feeds</b> — Reviewed scam precision and pull-only PostgreSQL feeds</sub>
+    </td>
+  </tr>
+</table>
 
 ---
 
@@ -67,6 +97,7 @@ Start safely in `mode = "dark"` (observe-only), verify verdicts in the portal at
 | [**IMAP Provider Setup**](docs/imap-providers.md) | Configuring Mailcow/Dovecot, Fastmail, Gmail (App Password), and generic IMAP servers (`authserv_id`, optional Rspamd, color flags vs `\Flagged`) |
 | [**Architecture**](docs/architecture.md) | Runtime topology, single-writer safety model, Phase-1 + Async Investigator pipeline, Sent Watch, and PostgreSQL + pgvector storage |
 | [**Agent Harness Architecture & Roadmap**](docs/target-architecture-agent-harness.md) | Full design spec & implemented Phases 1–4 architecture (conversation context, Investigator evidence contracts, web/A2A verification, deep sandbox, Sent Watch, packs) |
+| [**A2A Personal & Specialist Agents**](docs/a2a-agents.md) | Connecting your own self-hosted personal AI agent (or external specialist) over A2A JSON-RPC 2.0 (`SendMessage`) for real-world case context, privacy tiers, quotas, and wire format |
 | [**Comparison vs. Commercial Solutions**](docs/commercial-comparison.md) | Post-Phase-4 feature matrix and trade-off analysis comparing Dokimasia with Abnormal AI, Darktrace/Email, Cisco/Armorblox, Sublime Security, and SEGs |
 | [**Attachment Extraction Sandbox**](docs/attachment-extraction.md) | Hardened offline `network_mode: none` + `bubblewrap` inspection for PDF/QR/URI, `.svg`, `.ics`, and Office XML |
 | [**Threat Model**](docs/threat-model.md) | Adversaries, prompt-injection floors, deterministic lowering provenance contracts, trust boundaries, and non-goals |
