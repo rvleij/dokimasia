@@ -9,7 +9,7 @@ description = "Self-hosted AI + deterministic IMAP email security reviewer with 
 readme = "README.md"
 license = {text = "AGPL-3.0-or-later"}
 authors = [
-    {name = "Robin Vleij", email = "robin@dokimasia.dev"},
+    {name = "Robin Vleij"},
 ]
 requires-python = ">=3.12"
 # Note: Docker builds compile `psycopg2` from source via requirements/runtime.txt against

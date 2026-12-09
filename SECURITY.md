@@ -4,7 +4,7 @@
 
 Please **do not** open a public GitHub issue for security vulnerabilities.
 
-Instead, report suspected vulnerabilities privately using **GitHub Security Advisories** (*Security → Advisories → Report a vulnerability* in this repository) or by emailing **[robin@dokimasia.dev](mailto:robin@dokimasia.dev)**. Include:
+Instead, report suspected vulnerabilities privately using **GitHub Security Advisories** (*Security → Advisories → Report a vulnerability* in this repository). Include:
 
 - A clear description of the issue and potential impact.
 - Minimal reproduction steps or a synthetic test fixture (never include real personal emails, credentials, or IBANs).

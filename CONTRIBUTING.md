@@ -1,6 +1,6 @@
 # Contributing to Dokimasia
 
-Thank you for your interest in contributing to **[Dokimasia](https://dokimasia.dev)**! For general questions or maintainer contact, reach out via GitHub Issues or [robin@dokimasia.dev](mailto:robin@dokimasia.dev).
+Thank you for your interest in contributing to **[Dokimasia](https://dokimasia.dev)**! For general questions, bug reports, or feature requests, reach out via [GitHub Issues](https://github.com/rvleij/dokimasia/issues).
 
 ## Core Safety Invariants (Non-Negotiable)
 
