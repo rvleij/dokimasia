@@ -6,6 +6,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
+## [1.0.1] — Quickstart Bootstrap & Security Hardening
+
+### Fixed
+- **First-run `config/` readability across host UIDs:** `dokimasia.init_cli` now emits mode `0755` for `config/` & `config/mailboxes/` and `0644` for secret-free TOML files (`instance.toml`, `primary.toml`), keeping `.env` strictly `0600` so UID `10001` runtime containers can read bind-mounted `/config` regardless of host UID or restrictive `umask`. Aligned manual setup (`docs/getting-started.md` Option B) and added troubleshooting entries.
+- **Compose-safe `scrypt` password hashes:** `dokimasia.decision_access.hash_password()` now emits colon-delimited `scrypt:16384:8:1:<salt>:<dk>` (zero `$` characters), preventing Docker Compose `env_file` variable interpolation from silently stripping `a`–`f`-prefixed hex segments in `.env` / `DOKIMASIA_PORTAL_ENV_FILE`. `verify_password()` remains fully backward-compatible with legacy `scrypt$...` hashes; `scripts/oss_privacy_audit.py` detects both encodings.
+- **Scripted `--non-interactive` portal password reveal:** `dokimasia.init_cli --non-interactive` now includes the one-time auto-generated `"portal_password"` in its JSON stdout summary when `--portal-password` is omitted (never written to files or logs).
+
+### Added
+- **Automated quickstart bootstrap verification:** Added `scripts/verify-bootstrap.sh` (testing Option A, 20 consecutive hash generations through Compose + `DOKIMASIA_PORTAL_ENV_FILE` + `docker run --env-file`, Option B, file modes, and live portal login with dummy credentials and automatic teardown) and wired it into CI (`docker-build` on `amd64` + `arm64`).
+
+### Security & Docs (since `v1.0.0`)
+- CodeQL security hardening across `taxonomy.py`, `brand_domains.py`, `card_server.py`, `ops.py`, `watchdog.py`, and `dokimasia_status.py` (PR #2).
+- Clarified prebuilt GHCR pull-first workflows, `runtime` vs. `attested` images, `init_cli` container fallback, and removed direct email addresses in favor of GitHub Issues / `SECURITY.md` (PRs #1, #3, #4), plus documented expected `ops` unhealthy status during dummy-IMAP smoke tests.
+
+---
+
 ## [1.0.0] — Initial Public Release
 
 First public production-ready open-source release under **GNU AGPL-3.0-or-later**.

@@ -78,12 +78,35 @@ role = "member"
 
     def test_scrypt_password_hashing_and_inline_password_hash_rejected(self):
         encoded = hash_password("correct-horse-battery-staple", n=1024)
-        self.assertTrue(encoded.startswith("scrypt$1024$8$1$"))
+        self.assertTrue(encoded.startswith("scrypt:1024:8:1:"))
+        self.assertNotIn("$", encoded)
         self.assertTrue(verify_password("correct-horse-battery-staple", encoded))
         self.assertFalse(verify_password("wrong-password", encoded))
         self.assertFalse(verify_password("", encoded))
         self.assertFalse(verify_password("x", "plaintext-not-scrypt"))
-        self.assertFalse(verify_password("x", "scrypt$999$8$1$00$00"))  # n not power of 2 / out of bounds
+        self.assertFalse(verify_password("x", "scrypt:999:8:1:00:00"))  # n not power of 2 / out of bounds
+        self.assertFalse(verify_password("x", "scrypt$999$8$1$00$00"))  # legacy invalid n
+
+        # Legacy $-delimited hashes continue to verify (zero schema / .env churn)
+        legacy = encoded.replace(":", "$")
+        self.assertTrue(legacy.startswith("scrypt$1024$8$1$"))
+        self.assertTrue(verify_password("correct-horse-battery-staple", legacy))
+        self.assertFalse(verify_password("wrong-password", legacy))
+
+        # Mixed delimiters or Compose-truncated segments are rejected fail-closed
+        parts = encoded.split(":")
+        self.assertFalse(
+            verify_password(
+                "correct-horse-battery-staple",
+                f"scrypt:{parts[1]}${parts[2]}:{parts[3]}:{parts[4]}:{parts[5]}",
+            )
+        )
+        self.assertFalse(
+            verify_password(
+                "correct-horse-battery-staple",
+                f"scrypt${parts[1]}${parts[2]}${parts[3]}${parts[5]}",
+            )
+        )
 
         # Inline password_hash is rejected fail-closed in instance.toml
         bad = self._write_instance(

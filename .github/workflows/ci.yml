@@ -185,6 +185,11 @@ jobs:
             --entrypoint python dokimasia-extractor:ci-runtime -c \
             "import os, sys, importlib.util, pymupdf, pyzbar; from dokimasia.attachment_text import extract_sandboxed; assert os.getuid() == 10001; assert sys.version_info[:2] == (3, 14); assert importlib.util.find_spec('pip') is None; doc = pymupdf.open(); page = doc.new_page(); page.insert_text((72, 72), 'Dokimasia CI PDF probe'); res = extract_sandboxed('pdf', doc.tobytes()); assert res['status'] == 'ok' and 'Dokimasia CI PDF probe' in res['text'], res; assert extract_sandboxed('pdf', b'not-a-pdf')['status'] == 'invalid'; print('extractor runtime ok:', sys.version.split()[0], pymupdf.__version__, pymupdf.mupdf_version)"
 
+      - name: End-to-end quickstart bootstrap verification (Option A, Option B, 20-gen scrypt, portal login)
+        env:
+          DOKIMASIA_IMAGE: dokimasia:ci-runtime
+        run: bash scripts/verify-bootstrap.sh
+
       - name: Generate Trivy SARIF for dokimasia image
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:

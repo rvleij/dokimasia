@@ -70,7 +70,7 @@ SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("openai_key", re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{24,}\b")),
     ("github_token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}\b")),
     ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
-    ("real_scrypt_hash", re.compile(r"scrypt\$\d+\$\d+\$\d+\$[0-9a-f]{16,}\$[0-9a-f]{32,}")),
+    ("real_scrypt_hash", re.compile(r"scrypt([:$])\d+\1\d+\1\d+\1[0-9a-f]{16,}\1[0-9a-f]{32,}")),
     ("matrix_room_id", re.compile(r"![A-Za-z0-9]{12,}:[A-Za-z0-9.-]+\.[A-Za-z]{2,}")),
 )
 

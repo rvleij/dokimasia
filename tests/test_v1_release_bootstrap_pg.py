@@ -54,7 +54,10 @@ class InitCliTests(unittest.TestCase):
             self.assertTrue(inst_path.is_file())
             self.assertTrue(mb_path.is_file())
             self.assertEqual(stat.S_IMODE(env_path.stat().st_mode), 0o600)
-            self.assertEqual(stat.S_IMODE((root / "config").stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE((root / "config").stat().st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE((root / "config/mailboxes").stat().st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE(inst_path.stat().st_mode), 0o644)
+            self.assertEqual(stat.S_IMODE(mb_path.stat().st_mode), 0o644)
 
             inst = instance.load_instance(inst_path)
             self.assertEqual(inst.instance.name, "Acme Guard")
@@ -68,6 +71,8 @@ class InitCliTests(unittest.TestCase):
                 if line and not line.startswith("#") and "=" in line:
                     k, v = line.split("=", 1)
                     env_map[k.strip()] = v.strip()
+            self.assertTrue(env_map["DOKIMASIA_PORTAL_PW_ADMIN"].startswith("scrypt:16384:8:1:"))
+            self.assertNotIn("$", env_map["DOKIMASIA_PORTAL_PW_ADMIN"])
             self.assertTrue(
                 decision_access.verify_password(
                     "correct-horse-battery-staple", env_map["DOKIMASIA_PORTAL_PW_ADMIN"]
@@ -82,6 +87,92 @@ class InitCliTests(unittest.TestCase):
             # Refuses to overwrite without force=True
             with self.assertRaises(FileExistsError):
                 init_cli.initialize_workspace(root, email="alice@example.com")
+
+    def test_init_cli_enforces_readable_config_modes_under_restrictive_umask(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Pre-create config dirs with restrictive 0700 to verify init_cli repairs them.
+            (root / "config/mailboxes").mkdir(parents=True)
+            os.chmod(root / "config", 0o700)
+            os.chmod(root / "config/mailboxes", 0o700)
+
+            old_umask = os.umask(0o077)
+            try:
+                init_cli.initialize_workspace(
+                    root,
+                    email="alice@example.com",
+                    portal_password="correct-horse-battery-staple",
+                )
+            finally:
+                os.umask(old_umask)
+
+            self.assertEqual(stat.S_IMODE((root / ".env").stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE((root / "config").stat().st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE((root / "config/mailboxes").stat().st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE((root / "config/instance.toml").stat().st_mode), 0o644)
+            self.assertEqual(stat.S_IMODE((root / "config/mailboxes/primary.toml").stat().st_mode), 0o644)
+
+    def test_scrypt_hash_encoding_is_compose_safe_across_20_generations(self):
+        for idx in range(20):
+            pw = f"portal-pass-{idx}"
+            encoded = decision_access.hash_password(pw)
+            self.assertNotIn("$", encoded)
+            parts = encoded.split(":")
+            self.assertEqual([len(s) for s in parts], [6, 5, 1, 1, 32, 64])
+            self.assertEqual(parts[:4], ["scrypt", "16384", "8", "1"])
+            self.assertTrue(decision_access.verify_password(pw, encoded))
+            self.assertTrue(decision_access.verify_password(pw, encoded.replace(":", "$")))
+            self.assertFalse(decision_access.verify_password(pw + "x", encoded))
+
+        # Deterministically cover hex segments starting with a-f (what Compose would strip with $)
+        alpha_salt_hash = decision_access.hash_password("pw", salt=bytes.fromhex("df" * 16), n=1024)
+        self.assertTrue(alpha_salt_hash.split(":")[4].startswith("df"))
+        self.assertNotIn("$", alpha_salt_hash)
+        self.assertTrue(decision_access.verify_password("pw", alpha_salt_hash))
+        self.assertTrue(decision_access.verify_password("pw", alpha_salt_hash.replace(":", "$")))
+
+    def test_non_interactive_reveals_generated_portal_password_once_and_never_writes_plaintext(self):
+        import io
+        import json
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                rc = init_cli.main(["--dir", str(root), "--non-interactive"])
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertTrue(payload["ok"])
+            self.assertTrue(payload["generated_portal_password"])
+            pw = payload.get("portal_password", "")
+            self.assertTrue(isinstance(pw, str) and len(pw) >= 16)
+
+            # Plaintext password must never be written to any generated file.
+            for rel in (".env", "config/instance.toml", "config/mailboxes/primary.toml"):
+                self.assertNotIn(pw, (root / rel).read_text(encoding="utf-8"))
+
+            # Printed password must verify against the scrypt hash in .env.
+            env_map = {}
+            for line in (root / ".env").read_text(encoding="utf-8").splitlines():
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    env_map[k.strip()] = v.strip()
+            self.assertTrue(decision_access.verify_password(pw, env_map["DOKIMASIA_PORTAL_PW_ADMIN"]))
+
+            # When --portal-password is explicitly provided, do not echo it on stdout.
+            buf2 = io.StringIO()
+            with mock.patch("sys.stdout", buf2):
+                rc2 = init_cli.main([
+                    "--dir", str(root),
+                    "--non-interactive",
+                    "--force",
+                    "--portal-password", "caller-supplied-secret",
+                ])
+            self.assertEqual(rc2, 0)
+            payload2 = json.loads(buf2.getvalue())
+            self.assertFalse(payload2["generated_portal_password"])
+            self.assertNotIn("portal_password", payload2)
+            self.assertNotIn("caller-supplied-secret", buf2.getvalue())
 
 
 class ExportPublicReleaseTests(unittest.TestCase):

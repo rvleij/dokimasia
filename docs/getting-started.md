@@ -29,7 +29,7 @@ cd dokimasia
 
 ### Option A — Automated Setup Helper (Recommended)
 
-Run the built-in stdlib setup helper (requires Python 3.12+; also supports `--non-interactive` flags, or `dokimasia-init` if installed) to generate `.env` (`chmod 600` with strong random PostgreSQL passwords, portal HMAC signing key, and `scrypt` portal login hash), `config/instance.toml`, and `config/mailboxes/primary.toml`:
+Run the built-in stdlib setup helper (requires Python 3.12+; also supports `--non-interactive` flags, or `dokimasia-init` if installed) to generate `.env` (`chmod 600` with strong random PostgreSQL passwords, portal HMAC signing key, and `scrypt` portal login hash), `config/instance.toml`, and `config/mailboxes/primary.toml` (`chmod 755` directories / `chmod 644` secret-free TOML files so the non-root UID `10001` containers can read `/config` regardless of your host UID):
 
 ```bash
 python3 -m dokimasia.init_cli
@@ -47,11 +47,13 @@ Then edit `.env` to set your real `DOKIMASIA_IMAP_PW_PRIMARY` and `OPENAI_API_KE
 
 ### Option B — Manual Setup from Example Templates
 
+`config/` holds **no secrets** and is bind-mounted read-only into non-root UID `10001` containers, so its directories and TOML files must be world-readable (`0755` / `0644`) while `.env` stays owner-only (`0600`):
+
 ```bash
-mkdir -p config/mailboxes && chmod 700 config config/mailboxes
+mkdir -p config/mailboxes && chmod 755 config config/mailboxes
 cp .env.example .env && chmod 600 .env
-cp config/instance.example.toml config/instance.toml
-cp config/mailbox.example.toml config/mailboxes/primary.toml
+cp config/instance.example.toml config/instance.toml && chmod 644 config/instance.toml
+cp config/mailbox.example.toml config/mailboxes/primary.toml && chmod 644 config/mailboxes/primary.toml
 ```
 
 Before starting Docker Compose, update all three files:
@@ -60,7 +62,7 @@ Before starting Docker Compose, update all three files:
    ```bash
    python3 -m dokimasia.decision_access --hash-password
    ```
-   Paste the `scrypt$16384$8$1$...` output into `DOKIMASIA_PORTAL_PW_ADMIN` in `.env` (leaving the placeholder string will reject every portal login).
+   Paste the `scrypt:16384:8:1:...` output into `DOKIMASIA_PORTAL_PW_ADMIN` in `.env` (leaving the placeholder string will reject every portal login; legacy `scrypt$...` hashes remain accepted when read without Compose `$` interpolation).
 2. **`config/instance.toml`**: set `[mailboxes.primary].address`, `[instance].timezone`, `[instance].language` (`en`, `nl`, or `de`), and `[portal].auth_mode`.
 3. **`config/mailboxes/primary.toml`**: set `[imap].host`, `[imap].mailbox`, **`[imap].authserv_id`** (the exact hostname before `;` in your provider's topmost `Authentication-Results` header — otherwise SPF/DKIM/DMARC report `none/none/none`), `[folders].spam` (`[Gmail]/Spam` on Gmail, `Spam` on Fastmail), and `[llm]` (`base_url`, `model`).
 
@@ -91,6 +93,8 @@ docker compose logs -f dokimasia ops portal
 curl -fsS http://127.0.0.1:8793/healthz
 # Expected: ok
 ```
+
+> **Note on credential-free / dummy-IMAP smoke tests:** If you start the stack with placeholder IMAP settings (such as `imap.example.com`) before configuring a real mailbox, `postgres`, `migrate`, `portal`, and `dokimasia` (which stays up fail-closed while logging IMAP connection errors) will run cleanly, while `ops` will intentionally report `unhealthy` until at least one mailbox is reachable for scheduled baseline/backfill jobs.
 
 Open `http://127.0.0.1:8793/` in your browser (or via SSH port forward / Tailscale Serve) to inspect **Overview**, **Mail Stream**, **Investigated**, **Senders & Learning**, and **Statistics**.
 
@@ -205,8 +209,13 @@ docker compose restart dokimasia
 
 ## Troubleshooting
 
+- **`dokimasia`, `ops`, or `portal` crash-loops with `PermissionError: [Errno 13] Permission denied: '/config/instance.toml'`:**
+  - *Cause:* The containers run as non-root UID `10001`, so bind-mounted `./config` directories (`0700`) or TOML files (`0600`) owned by another host UID cannot be read.
+  - *Fix:* `config/` contains no secrets (all secrets stay in `.env` at mode `0600`). Make `config/` traversable and its TOML files world-readable (`chmod 755 config config/mailboxes && chmod 644 config/instance.toml config/mailboxes/*.toml`) or re-run `python3 -m dokimasia.init_cli --force`, then `docker compose restart dokimasia ops portal`.
 - **`migrate` fails with `DOKIMASIA_CARDS_PGPASSWORD is required`:** Set `DOKIMASIA_CARDS_PGPASSWORD` in `.env` and re-run `docker compose up -d`.
-- **Portal rejects your `basic_session` password:** Verify `DOKIMASIA_PORTAL_PW_ADMIN` in `.env` uses the `scrypt$16384$8$1$...` format produced by `python3 -m dokimasia.decision_access --hash-password`.
+- **Portal rejects your `basic_session` password with `401 Invalid credentials` (and `docker compose` warns `The "<hex>" variable is not set. Defaulting to a blank string.`):**
+  - *Cause:* Docker Compose interpolates `$...` tokens inside `env_file` (`.env` / `.env.portal`). A legacy `scrypt$16384$8$1$<salt>$<dk>` hash has its salt or digest silently stripped whenever a hex segment starts with `a`–`f`.
+  - *Fix:* Regenerate the hash with `python3 -m dokimasia.decision_access --hash-password` (which now emits Compose-safe `scrypt:16384:8:1:<salt>:<dk>` with no `$` characters), update `DOKIMASIA_PORTAL_PW_ADMIN` in `.env` (or `.env.portal`), and run `docker compose up -d portal`. (If you keep a legacy `scrypt$...` hash in a Compose `env_file`, either replace it with the colon-delimited form or escape every `$` as `$$`.)
 - **`SPF/DKIM/DMARC` shows `none/none/none` on normal incoming mail:** Your `[imap].authserv_id` in `config/mailboxes/primary.toml` does not match the exact hostname stamped in your provider's topmost `Authentication-Results` header. Check [**IMAP Provider Setup**](imap-providers.md).
 - **Flags appear as standard stars in Gmail:** Expected — Gmail IMAP does not support custom `$MailFlagBit*` keywords, so Dokimasia automatically detects `PERMANENTFLAGS` and applies standard `\Flagged`.
 - **Container exits with `inline secret key ... is forbidden`:** Move the secret value into `.env` and reference its variable name via `*_env` in `instance.toml`.
