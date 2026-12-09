@@ -131,6 +131,49 @@ class InitCliTests(unittest.TestCase):
         self.assertTrue(decision_access.verify_password("pw", alpha_salt_hash))
         self.assertTrue(decision_access.verify_password("pw", alpha_salt_hash.replace(":", "$")))
 
+    def test_non_interactive_reveals_generated_portal_password_once_and_never_writes_plaintext(self):
+        import io
+        import json
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                rc = init_cli.main(["--dir", str(root), "--non-interactive"])
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertTrue(payload["ok"])
+            self.assertTrue(payload["generated_portal_password"])
+            pw = payload.get("portal_password", "")
+            self.assertTrue(isinstance(pw, str) and len(pw) >= 16)
+
+            # Plaintext password must never be written to any generated file.
+            for rel in (".env", "config/instance.toml", "config/mailboxes/primary.toml"):
+                self.assertNotIn(pw, (root / rel).read_text(encoding="utf-8"))
+
+            # Printed password must verify against the scrypt hash in .env.
+            env_map = {}
+            for line in (root / ".env").read_text(encoding="utf-8").splitlines():
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    env_map[k.strip()] = v.strip()
+            self.assertTrue(decision_access.verify_password(pw, env_map["DOKIMASIA_PORTAL_PW_ADMIN"]))
+
+            # When --portal-password is explicitly provided, do not echo it on stdout.
+            buf2 = io.StringIO()
+            with mock.patch("sys.stdout", buf2):
+                rc2 = init_cli.main([
+                    "--dir", str(root),
+                    "--non-interactive",
+                    "--force",
+                    "--portal-password", "caller-supplied-secret",
+                ])
+            self.assertEqual(rc2, 0)
+            payload2 = json.loads(buf2.getvalue())
+            self.assertFalse(payload2["generated_portal_password"])
+            self.assertNotIn("portal_password", payload2)
+            self.assertNotIn("caller-supplied-secret", buf2.getvalue())
+
 
 class ExportPublicReleaseTests(unittest.TestCase):
     def test_export_public_tree_excludes_private_files_and_passes_strict_audit(self):

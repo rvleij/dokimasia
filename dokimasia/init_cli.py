@@ -480,7 +480,10 @@ def main(argv: list[str] | None = None) -> int:
 
     once_pw = res.pop("_portal_password_once", "")
     if args.non_interactive:
-        print(json.dumps(res, indent=2))
+        out = dict(res)
+        if once_pw:
+            out["portal_password"] = once_pw
+        print(json.dumps(out, indent=2))
     else:
         print("\nCreated:")
         for rel in res["files"]:
