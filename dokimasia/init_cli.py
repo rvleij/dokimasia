@@ -18,6 +18,7 @@ import secrets
 import sys
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from . import __version__
 from .decision_access import hash_password
 from .instance import (
     SUPPORTED_AUTH_MODES,
@@ -430,7 +431,7 @@ def main(argv: list[str] | None = None) -> int:
     public_url = args.public_url
 
     if not args.non_interactive:
-        print("Dokimasia v1.0.0 — First-Run Configuration Helper\n")
+        print(f"Dokimasia v{__version__} — First-Run Configuration Helper\n")
         name = _prompt("Instance name", name)
         timezone = _prompt("IANA timezone (e.g. UTC, Europe/Amsterdam, America/New_York)", timezone)
         language = _prompt(f"Language ({'/'.join(SUPPORTED_LANGUAGES)})", language)
