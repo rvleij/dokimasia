@@ -102,16 +102,23 @@ Open `http://127.0.0.1:8793/` in your browser (or via SSH port forward / Tailsca
 
 ### Which Container Image Should I Use? (`runtime` vs. `attested`)
 
-GHCR publishes four multi-arch (`linux/amd64` + `linux/arm64`) images built on the same digest-pinned `python:3.14-slim-trixie` base (non-root `uid 10001`, no `pip`/`ensurepip`):
+GHCR publishes four multi-arch (`linux/amd64` + `linux/arm64`) images (all mirrored with identical tags and digests to Docker Hub under `docker.io/rvleij/*`) built on the same digest-pinned `python:3.14-slim-trixie` base (non-root `uid 10001`, no `pip`/`ensurepip`):
 
-| Image | Target | What's inside | When to use |
-|---|---|---|---|
-| `ghcr.io/rvleij/dokimasia` | `runtime` | Lean core app (`dokimasia.runner` default entrypoint), **no Docker CLI**, zero Docker socket access | **Default for standard self-hosters** (`migrate`, `dokimasia`, `ops`, `portal` in `compose.yaml`) |
-| `ghcr.io/rvleij/dokimasia-extractor` | `runtime` | Offline `network_mode: none` + `bubblewrap` PDF/QR/URI/SVG/ICS/Office sandbox | **Default optional attachment sandbox** (`--profile attachments`) |
-| `ghcr.io/rvleij/dokimasia-attested` | `attested` | Same runtime base + baked `docker`/`docker-compose` CLI, `deploy/` & `tests/`, `/app/build-manifest.json`, and 7 build-verified manifest labels (`org.dokimasia.build.manifest_sha` + 6 `org.dokimasia.manifest.*`; `dokimasia.main` default entrypoint) | **Operator / integrity deployments:** used automatically by `--profile operator` (`watchdog` + `status`, opt-in read-only Docker socket) or across all managed units in attested release-train fleets ([`docs/release-playbook.md`](release-playbook.md)) |
-| `ghcr.io/rvleij/dokimasia-extractor-attested` | `attested` | Same offline extractor sandbox + build-verified `org.dokimasia.extractor.source_sha` label | **Attested operator fleets** enabling the attachment overlay via `scripts/dokimasia-release-train.py` |
+| Image (GHCR default) | Docker Hub mirror | Target | What's inside | When to use |
+|---|---|---|---|---|
+| `ghcr.io/rvleij/dokimasia` | `rvleij/dokimasia` | `runtime` | Lean core app (`dokimasia.runner` default entrypoint), **no Docker CLI**, zero Docker socket access | **Default for standard self-hosters** (`migrate`, `dokimasia`, `ops`, `portal` in `compose.yaml`) |
+| `ghcr.io/rvleij/dokimasia-extractor` | `rvleij/dokimasia-extractor` | `runtime` | Offline `network_mode: none` + `bubblewrap` PDF/QR/URI/SVG/ICS/Office sandbox | **Default optional attachment sandbox** (`--profile attachments`) |
+| `ghcr.io/rvleij/dokimasia-attested` | `rvleij/dokimasia-attested` | `attested` | Same runtime base + baked `docker`/`docker-compose` CLI, `deploy/` & `tests/`, `/app/build-manifest.json`, and 7 build-verified manifest labels (`org.dokimasia.build.manifest_sha` + 6 `org.dokimasia.manifest.*`; `dokimasia.main` default entrypoint) | **Operator / integrity deployments:** used automatically by `--profile operator` (`watchdog` + `status`, opt-in read-only Docker socket) or across all managed units in attested release-train fleets ([`docs/release-playbook.md`](release-playbook.md)) |
+| `ghcr.io/rvleij/dokimasia-extractor-attested` | `rvleij/dokimasia-extractor-attested` | `attested` | Same offline extractor sandbox + build-verified `org.dokimasia.extractor.source_sha` label | **Attested operator fleets** enabling the attachment overlay via `scripts/dokimasia-release-train.py` |
 
 > **Rule of thumb:** Stick with the default `runtime` images (`docker compose up -d` and optional `--profile attachments`) unless you explicitly opt into `--profile operator` or manage an attested release-train fleet with `dokimasia.integrity` and `dokimasia-deploy-watch.py`.
+>
+> **Prefer pulling from Docker Hub instead of GHCR?** `compose.yaml` defaults to GHCR, but you can switch to the Docker Hub mirror in `.env` without editing `compose.yaml`:
+> ```env
+> DOKIMASIA_IMAGE=docker.io/rvleij/dokimasia:1
+> DOKIMASIA_EXTRACTOR_IMAGE=docker.io/rvleij/dokimasia-extractor:1
+> DOKIMASIA_OPERATOR_IMAGE=docker.io/rvleij/dokimasia-attested:1
+> ```
 
 ---
 

@@ -1,4 +1,4 @@
-name: Publish Container Images (GHCR)
+name: Publish Container Images (GHCR + Docker Hub)
 
 # Triggered only on main pushes, semver tags, or manual workflow_dispatch.
 # Intentionally no `schedule:` trigger (public-repo cron workflows auto-disable
@@ -8,6 +8,12 @@ on:
     branches: [main]
     tags: ["v*.*.*"]
   workflow_dispatch:
+    inputs:
+      mirror_ghcr_release:
+        description: "Optional: mirror an existing GHCR SemVer tag (e.g. v1.0.2) to Docker Hub without rebuilding"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -17,7 +23,7 @@ env:
 
 jobs:
   build:
-    if: github.event.repository.private == false
+    if: github.event.repository.private == false && (github.event_name != 'workflow_dispatch' || inputs.mirror_ghcr_release == '')
     name: Build ${{ matrix.image.name }} (${{ matrix.platform.arch }})
     runs-on: ${{ matrix.platform.runner }}
     permissions:
@@ -147,7 +153,7 @@ jobs:
           retention-days: 1
 
   merge:
-    if: github.event.repository.private == false
+    if: github.event.repository.private == false && (github.event_name != 'workflow_dispatch' || inputs.mirror_ghcr_release == '')
     needs: [build]
     name: Merge multi-arch manifest (${{ matrix.image.name }})
     runs-on: ubuntu-24.04
@@ -203,7 +209,8 @@ jobs:
             type=sha,prefix=sha-
             type=raw,value=sha-${{ github.sha }}
 
-      - name: Create and push multi-arch manifest list
+      - name: Create and push multi-arch manifest list (GHCR)
+        id: ghcr_merge
         env:
           IMAGE_REPO: ${{ steps.repo.outputs.name }}
           TAGS: ${{ steps.meta.outputs.tags }}
@@ -211,12 +218,16 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
+          declare -A seen_tags=()
           tag_args=()
           first_tag=""
           while IFS= read -r tag; do
-            if [ -n "$tag" ]; then
+            if [ -n "$tag" ] && [ -z "${seen_tags["$tag"]+x}" ]; then
+              seen_tags["$tag"]=1
               tag_args+=(-t "$tag")
-              [ -z "$first_tag" ] && first_tag="$tag"
+              if [ -z "$first_tag" ]; then
+                first_tag="$tag"
+              fi
             fi
           done <<< "$TAGS"
           digest_args=()
@@ -227,4 +238,207 @@ jobs:
           [ "${#digest_args[@]}" -eq 2 ] || { echo "expected 2 arch digests, got ${#digest_args[@]}" >&2; exit 1; }
           [ "${#tag_args[@]}" -gt 0 ] || { echo "no tags generated" >&2; exit 1; }
           docker buildx imagetools create "${tag_args[@]}" "${digest_args[@]}"
+          ghcr_digest="$(docker buildx imagetools inspect "$first_tag" --format '{{.Manifest.Digest}}')"
+          [[ "$ghcr_digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "invalid GHCR digest: $ghcr_digest" >&2; exit 1; }
           docker buildx imagetools inspect "$first_tag"
+          echo "digest=${ghcr_digest}" >> "$GITHUB_OUTPUT"
+
+      - name: Check Docker Hub credentials
+        id: dockerhub_cfg
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -n "${DOCKERHUB_USERNAME}" ] && [ -n "${DOCKERHUB_TOKEN}" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          elif [ -n "${DOCKERHUB_USERNAME}" ] || [ -n "${DOCKERHUB_TOKEN}" ]; then
+            echo "Partial Docker Hub configuration: both DOCKERHUB_USERNAME and DOCKERHUB_TOKEN must be set." >&2
+            exit 1
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "Docker Hub credentials not configured; skipping Docker Hub mirror."
+          fi
+
+      - name: Log in to Docker Hub
+        if: steps.dockerhub_cfg.outputs.enabled == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Mirror multi-arch manifest list to Docker Hub
+        if: steps.dockerhub_cfg.outputs.enabled == 'true'
+        env:
+          GHCR_REPO: ${{ steps.repo.outputs.name }}
+          GHCR_DIGEST: ${{ steps.ghcr_merge.outputs.digest }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          IMAGE_NAME: ${{ matrix.image.name }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        working-directory: /tmp/digests
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          dh_ns="${DOCKERHUB_USERNAME,,}"
+          [[ "$dh_ns" =~ ^[a-z0-9][a-z0-9._-]*$ ]] || { echo "invalid Docker Hub namespace" >&2; exit 1; }
+          dh_repo="docker.io/${dh_ns}/${IMAGE_NAME}"
+          declare -A seen_tags=()
+          dh_tag_args=()
+          first_dh_tag=""
+          while IFS= read -r tag; do
+            if [ -z "$tag" ]; then
+              continue
+            fi
+            suffix="${tag#"${GHCR_REPO}:"}"
+            [[ "$suffix" != "$tag" && -n "$suffix" ]] || { echo "unexpected tag format: $tag" >&2; exit 1; }
+            if [ -z "${seen_tags["$suffix"]+x}" ]; then
+              seen_tags["$suffix"]=1
+              dh_tag="${dh_repo}:${suffix}"
+              dh_tag_args+=(-t "$dh_tag")
+              if [ -z "$first_dh_tag" ]; then
+                first_dh_tag="$dh_tag"
+              fi
+            fi
+          done <<< "$TAGS"
+          digest_args=()
+          for f in *; do
+            [[ "$f" =~ ^[0-9a-f]{64}$ ]] || { echo "unexpected digest file: $f" >&2; exit 1; }
+            digest_args+=("${GHCR_REPO}@sha256:${f}")
+          done
+          [ "${#digest_args[@]}" -eq 2 ] || { echo "expected 2 arch digests, got ${#digest_args[@]}" >&2; exit 1; }
+          [ "${#dh_tag_args[@]}" -gt 0 ] || { echo "no Docker Hub tags generated" >&2; exit 1; }
+          docker buildx imagetools create "${dh_tag_args[@]}" "${digest_args[@]}"
+          dh_digest="$(docker buildx imagetools inspect "$first_dh_tag" --format '{{.Manifest.Digest}}')"
+          [ "$dh_digest" = "$GHCR_DIGEST" ] || {
+            echo "Docker Hub digest (${dh_digest}) != GHCR digest (${GHCR_DIGEST})" >&2
+            exit 1
+          }
+          docker buildx imagetools inspect "$first_dh_tag"
+
+  mirror-dockerhub:
+    if: github.event.repository.private == false && github.event_name == 'workflow_dispatch' && inputs.mirror_ghcr_release != ''
+    name: Mirror GHCR release to Docker Hub (${{ matrix.image.name }})
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - name: dokimasia
+            suffix: ""
+          - name: dokimasia-extractor
+            suffix: "-extractor"
+          - name: dokimasia-attested
+            suffix: "-attested"
+          - name: dokimasia-extractor-attested
+            suffix: "-extractor-attested"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Validate release tag and resolve mirror tags
+        id: release
+        env:
+          RELEASE_TAG: ${{ inputs.mirror_ghcr_release }}
+          RAW_REPO: ${{ env.REGISTRY }}/${{ github.repository }}${{ matrix.image.suffix }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DOCKERHUB_USERNAME}" ] || [ -z "${DOCKERHUB_TOKEN}" ]; then
+            echo "DOCKERHUB_USERNAME and DOCKERHUB_TOKEN secrets must be configured." >&2
+            exit 1
+          fi
+          [[ "$RELEASE_TAG" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?$ ]] || {
+            echo "mirror_ghcr_release must be a SemVer tag like v1.0.2 (got: $RELEASE_TAG)" >&2
+            exit 1
+          }
+          major="${BASH_REMATCH[1]}"
+          minor="${BASH_REMATCH[2]}"
+          prerelease="${BASH_REMATCH[4]}"
+          version="${RELEASE_TAG#v}"
+          full_sha="$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")"
+          short_sha="${full_sha:0:7}"
+
+          tags=("$version" "sha-${short_sha}" "sha-${full_sha}")
+          if [ -z "$prerelease" ]; then
+            latest_minor="$(git tag --list "v${major}.${minor}.*" --sort=-v:refname | grep -E "^v${major}\.${minor}\.[0-9]+$" | head -n 1 || true)"
+            latest_major="$(git tag --list "v${major}.*" --sort=-v:refname | grep -E "^v${major}\.[0-9]+\.[0-9]+$" | head -n 1 || true)"
+            latest_stable="$(git tag --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)"
+            if [ "$RELEASE_TAG" = "$latest_minor" ]; then
+              tags+=("${major}.${minor}")
+            fi
+            if [ "$major" != "0" ] && [ "$RELEASE_TAG" = "$latest_major" ]; then
+              tags+=("${major}")
+            fi
+            if [ "$RELEASE_TAG" = "$latest_stable" ]; then
+              tags+=("latest")
+            fi
+          fi
+
+          {
+            echo "ghcr_repo=${RAW_REPO,,}"
+            echo "version=${version}"
+            echo "full_sha=${full_sha}"
+            echo "tags<<EOF_MIRROR_TAGS"
+            printf '%s\n' "${tags[@]}"
+            echo "EOF_MIRROR_TAGS"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Verify GHCR manifest digest and mirror to Docker Hub
+        env:
+          GHCR_REPO: ${{ steps.release.outputs.ghcr_repo }}
+          VERSION: ${{ steps.release.outputs.version }}
+          FULL_SHA: ${{ steps.release.outputs.full_sha }}
+          TAG_SUFFIXES: ${{ steps.release.outputs.tags }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          IMAGE_NAME: ${{ matrix.image.name }}
+        run: |
+          set -euo pipefail
+          dh_ns="${DOCKERHUB_USERNAME,,}"
+          [[ "$dh_ns" =~ ^[a-z0-9][a-z0-9._-]*$ ]] || { echo "invalid Docker Hub namespace" >&2; exit 1; }
+          dh_repo="docker.io/${dh_ns}/${IMAGE_NAME}"
+
+          ver_digest="$(docker buildx imagetools inspect "${GHCR_REPO}:${VERSION}" --format '{{.Manifest.Digest}}')"
+          sha_digest="$(docker buildx imagetools inspect "${GHCR_REPO}:sha-${FULL_SHA}" --format '{{.Manifest.Digest}}')"
+          [[ "$ver_digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "invalid GHCR version digest: $ver_digest" >&2; exit 1; }
+          [ "$ver_digest" = "$sha_digest" ] || {
+            echo "GHCR digest mismatch between :${VERSION} (${ver_digest}) and :sha-${FULL_SHA} (${sha_digest})" >&2
+            exit 1
+          }
+
+          dh_tag_args=()
+          while IFS= read -r suffix; do
+            if [ -n "$suffix" ]; then
+              dh_tag_args+=(-t "${dh_repo}:${suffix}")
+            fi
+          done <<< "$TAG_SUFFIXES"
+          [ "${#dh_tag_args[@]}" -gt 0 ] || { echo "no Docker Hub tags computed" >&2; exit 1; }
+
+          docker buildx imagetools create "${dh_tag_args[@]}" "${GHCR_REPO}@${ver_digest}"
+          dh_digest="$(docker buildx imagetools inspect "${dh_repo}:${VERSION}" --format '{{.Manifest.Digest}}')"
+          [ "$dh_digest" = "$ver_digest" ] || {
+            echo "Docker Hub digest (${dh_digest}) != GHCR digest (${ver_digest})" >&2
+            exit 1
+          }
+          docker buildx imagetools inspect "${dh_repo}:${VERSION}"

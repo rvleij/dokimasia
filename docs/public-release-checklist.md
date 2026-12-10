@@ -36,7 +36,7 @@ git push origin main
 git push origin vX.Y.Z
 ```
 
-Pushing a SemVer tag `vX.Y.Z` triggers `.github/workflows/release.yml`, which builds and publishes multi-arch (`linux/amd64`, `linux/arm64`) images to `ghcr.io/rvleij/dokimasia`, `ghcr.io/rvleij/dokimasia-extractor`, `ghcr.io/rvleij/dokimasia-attested`, and `ghcr.io/rvleij/dokimasia-extractor-attested` with tags `X.Y.Z`, `X.Y`, `X`, `latest` (runtime), and `sha-<40hex>`.
+Pushing a SemVer tag `vX.Y.Z` triggers `.github/workflows/release.yml`, which builds and publishes multi-arch (`linux/amd64`, `linux/arm64`) images to GHCR (`ghcr.io/rvleij/dokimasia`, `ghcr.io/rvleij/dokimasia-extractor`, `ghcr.io/rvleij/dokimasia-attested`, and `ghcr.io/rvleij/dokimasia-extractor-attested`) and mirrors the exact same manifests and tags (`X.Y.Z`, `X.Y`, `X`, `latest`, and `sha-<short>` / `sha-<40hex>`) to Docker Hub (`docker.io/rvleij/dokimasia*`). *(To mirror an already-published GHCR SemVer tag to Docker Hub without rebuilding, trigger `release.yml` via `workflow_dispatch` with `mirror_ghcr_release=vX.Y.Z`.)*
 
 ---
 
@@ -50,4 +50,4 @@ Pushing a SemVer tag `vX.Y.Z` triggers `.github/workflows/release.yml`, which bu
 - [ ] `docker build --target runtime -f deploy/Dockerfile .` and `docker build --target runtime -f deploy/Dockerfile.extractor .` succeed without `MANIFEST_*` build-args.
 - [ ] `docker compose config -q` succeeds for default, `attachments`, `operator`, and `-f compose.build.yaml`.
 - [ ] Dedicated read-only `code-review` passes against the exact candidate commit SHA.
-- [ ] GitHub Actions CI (`.github/workflows/ci.yml`) and GHCR release (`.github/workflows/release.yml`) pass green.
+- [ ] GitHub Actions CI (`.github/workflows/ci.yml`) and GHCR + Docker Hub release (`.github/workflows/release.yml`) pass green.

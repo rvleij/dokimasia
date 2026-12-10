@@ -63,7 +63,7 @@ Dokimasia watches your IMAP inbox over `IDLE` (or polling), combines **determini
 
 You only need **Docker Compose**, an **IMAP mailbox** (with an IMAP-only app password), and an **OpenAI-compatible LLM API key** (Ollama Cloud, OpenAI, DeepInfra, OpenRouter, or local Ollama).
 
-Prebuilt multi-arch (`linux/amd64` + `linux/arm64`) images are published on GitHub Container Registry (`ghcr.io/rvleij/dokimasia` and `ghcr.io/rvleij/dokimasia-extractor`), and database bootstrap + schema migrations run automatically on startup.
+Prebuilt multi-arch (`linux/amd64` + `linux/arm64`) images are published on GitHub Container Registry (`ghcr.io/rvleij/dokimasia` and `ghcr.io/rvleij/dokimasia-extractor`, default) and mirrored on Docker Hub (`docker.io/rvleij/dokimasia` and `docker.io/rvleij/dokimasia-extractor`), and database bootstrap + schema migrations run automatically on startup.
 
 ```bash
 # 1. Clone the repository
@@ -125,16 +125,18 @@ Dokimasia ships with a single root [`compose.yaml`](compose.yaml) (pulling multi
 | `DOKIMASIA_ATTACHMENT_EXTRACTION=1 docker compose --profile attachments up -d` | Adds the hardened offline `attachment-extractor` (`network_mode: none`, `bubblewrap`, seccomp, PyMuPDF + QR + PDF URIs + SVG/ICS/Office XML) |
 | `docker compose --profile operator up -d` | Adds `watchdog` + `status` (uses prebuilt `ghcr.io/rvleij/dokimasia-attested`, powers the portal Status dashboard; opt-in read-only Docker socket) |
 
-### Normal (`runtime`) vs. Attested (`attested`) GHCR Images
+### Normal (`runtime`) vs. Attested (`attested`) Images (GHCR default + Docker Hub mirror)
 
-All four published images are built on the same digest-pinned `python:3.14-slim-trixie` base (non-root `uid 10001`, no `pip`/`ensurepip`):
+All four published multi-arch (`linux/amd64` + `linux/arm64`) images are built on the same digest-pinned `python:3.14-slim-trixie` base (non-root `uid 10001`, no `pip`/`ensurepip`). GHCR is the default registry; every image and tag is mirrored with identical digests on Docker Hub:
 
-| Image | Target | Key difference | When to use |
-|---|---|---|---|
-| `ghcr.io/rvleij/dokimasia` | `runtime` | Lean core image, **no Docker CLI**, zero Docker socket access | **Standard self-hosters** (default in `compose.yaml`) |
-| `ghcr.io/rvleij/dokimasia-extractor` | `runtime` | Offline `network_mode: none` + `bubblewrap` attachment sandbox | **Standard self-hosters** enabling `--profile attachments` |
-| `ghcr.io/rvleij/dokimasia-attested` | `attested` | Adds baked `docker`/`docker-compose` CLI, `/app/build-manifest.json`, and 7 build-verified manifest labels (`org.dokimasia.build.manifest_sha` + 6 `org.dokimasia.manifest.*`) | **Operator / integrity setups:** `--profile operator` (`watchdog` + `status`) or attested release-train fleets ([`docs/release-playbook.md`](docs/release-playbook.md)) |
-| `ghcr.io/rvleij/dokimasia-extractor-attested` | `attested` | Same offline sandbox + build-verified `org.dokimasia.extractor.source_sha` label | **Attested release-train fleets** enabling the attachment overlay via `scripts/dokimasia-release-train.py` |
+| Image (GHCR default) | Docker Hub mirror | Target | Key difference | When to use |
+|---|---|---|---|---|
+| `ghcr.io/rvleij/dokimasia` | `rvleij/dokimasia` | `runtime` | Lean core image, **no Docker CLI**, zero Docker socket access | **Standard self-hosters** (default in `compose.yaml`) |
+| `ghcr.io/rvleij/dokimasia-extractor` | `rvleij/dokimasia-extractor` | `runtime` | Offline `network_mode: none` + `bubblewrap` attachment sandbox | **Standard self-hosters** enabling `--profile attachments` |
+| `ghcr.io/rvleij/dokimasia-attested` | `rvleij/dokimasia-attested` | `attested` | Adds baked `docker`/`docker-compose` CLI, `/app/build-manifest.json`, and 7 build-verified manifest labels (`org.dokimasia.build.manifest_sha` + 6 `org.dokimasia.manifest.*`) | **Operator / integrity setups:** `--profile operator` (`watchdog` + `status`) or attested release-train fleets ([`docs/release-playbook.md`](docs/release-playbook.md)) |
+| `ghcr.io/rvleij/dokimasia-extractor-attested` | `rvleij/dokimasia-extractor-attested` | `attested` | Same offline sandbox + build-verified `org.dokimasia.extractor.source_sha` label | **Attested release-train fleets** enabling the attachment overlay via `scripts/dokimasia-release-train.py` |
+
+*(To pull from the Docker Hub mirror instead of GHCR, set `DOKIMASIA_IMAGE=docker.io/rvleij/dokimasia:1`, `DOKIMASIA_EXTRACTOR_IMAGE=docker.io/rvleij/dokimasia-extractor:1`, and optionally `DOKIMASIA_OPERATOR_IMAGE=docker.io/rvleij/dokimasia-attested:1` in `.env`.)*
 
 ---
 
