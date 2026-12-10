@@ -201,8 +201,14 @@ class RolloutPg(DecisionFixture, unittest.TestCase):
             flush(*boxes)
             self.assertEqual(send.call_count, 3)
             accepted = ids['child1']
-            ((case, validity, uid, state),) = self.query('''SELECT id,uidvalidity,uid,status FROM escalations
-                    WHERE mailbox='child1@example.com' AND auto_decision_id=%s''', (accepted,))
+            # Daemon no longer auto-queues legacy escalations; seed a historical row directly
+            # to verify backwards-compatible portal rendering & research advice lifecycle.
+            self.assertEqual(self.query('SELECT count(*) FROM escalations WHERE auto_decision_id IS NOT NULL'), [(0,)])
+            ((case, validity, uid, state),) = self.query('''INSERT INTO escalations(
+                    created_at,mailbox,uidvalidity,uid,message_id,from_addr,status,auto_decision_id)
+                    SELECT extract(epoch FROM now()),mailbox,uidvalidity,uid,message_id,from_addr,'queued',%s
+                    FROM mail WHERE mailbox='child1@example.com' AND uid=2
+                    RETURNING id,uidvalidity,uid,status''', (accepted,))
             self.assertEqual((validity, uid, state), (17, 2, 'queued'))
             path = f'/decisions/{accepted}'
             status, _, waiting = self.request(path)

@@ -77,8 +77,7 @@ class CampaignTests(unittest.TestCase):
         self.assertEqual(len(shared), 1)
         self.assertEqual(set(shared[0]), {'ref', 'sender_domain', 'shape', 'anchored_at'})
         self.assertEqual(shared[0]['ref'], refs[0])
-        self.assertEqual([(r['mailbox'], r['message_id'], r['model_verdict'])
-                          for r in self.s._rows('SELECT * FROM escalations')], [(review, mid, 'review')])
+        self.assertEqual(self.s._rows('SELECT * FROM escalations'), [])
         with tempfile.TemporaryDirectory() as isolated:
             control = Store(str(pathlib.Path(isolated) / 'isolated.sqlite'))
             try:
@@ -114,9 +113,9 @@ class CampaignTests(unittest.TestCase):
             self.assertTrue(r['signals']['payment']['changed'])
             self.assertEqual(len(self.s.pending_alerts()), 1)
             self.assertEqual([a['iban'] for a in self.s.payment_anchors(SENDER)], [OLD_IBAN])
-        rows = self.s._rows('SELECT * FROM escalations ORDER BY uid')
+        self.assertEqual(self.s._rows('SELECT * FROM escalations'), [])
+        rows = self.s._rows('SELECT * FROM mail ORDER BY uid')
         self.assertEqual([(r['mailbox'], r['uidvalidity'], r['uid'], r['message_id']) for r in rows], expected)
-        self.assertEqual(len({r['id'] for r in rows}), 2)
         evidence = [json.loads(r['decision_evidence']) for r in rows]
         self.assertTrue(all(e['payment']['changed'] and e['effective_level'] >= 1 for e in evidence))
         self.assertEqual(len({e['campaign_metadata']['shared_dossier_ref'] for e in evidence}), 1)
@@ -272,12 +271,8 @@ class CampaignTests(unittest.TestCase):
         self.assertFalse(evidence['hard'])
         self.assertEqual(evidence['action'], 'flag_only')
         self.assertNotEqual(evidence['route'], 'junk')
-        queued = self.s.pending_escalations()
-        self.assertEqual(len(queued), 1)
-        self.assertEqual(queued[0]['mailbox'], self.s.mailbox)
-        self.assertEqual(queued[0]['message_id'], '<process@example.invalid>')
-        self.assertEqual(json.loads(queued[0]['decision_evidence'])['campaign_metadata'], evidence['campaign_metadata'])
-        self.assertIn('correspondent volume', queued[0]['trigger_reasons'])
+        self.assertEqual(self.s.pending_escalations(), [])
+        self.assertTrue(any('correspondent volume' in h for h in evidence['correspondent_anomaly']['hits']))
 
     def test_real_process_dryrun_and_duplicate_do_not_write_metadata(self):
         self.process(dry=True)
@@ -347,22 +342,6 @@ class CampaignTests(unittest.TestCase):
             self.process()
         self.assertEqual(self.s._rows('SELECT * FROM campaign_observations'), [])
         self.assertEqual(self.s._rows('SELECT status FROM mail')[0]['status'], 'skipped')
-
-    def test_worker_renders_shared_reference_but_keeps_own_incident(self):
-        import importlib.util
-        script = pathlib.Path(main.__file__).resolve().parents[1]/'scripts/dokimasia-tier3-queue.py'
-        spec = importlib.util.spec_from_file_location('campaign_test_queue', script)
-        worker = importlib.util.module_from_spec(spec); spec.loader.exec_module(worker)
-        ref = 'campaign-'+'a'*32
-        row = dict(id=1, uid=900, mailbox=self.s.mailbox, from_addr='sender@example.invalid',
-                   message_id='<own-message>', campaign='unchanged-scoped-key',
-                   decision_evidence=json.dumps({'campaign_metadata': {'shared_dossier_ref': ref}}))
-        with patch.object(worker, 'CONFIGS', {self.s.mailbox: 'TEST-NOT-READ'}), patch.object(worker, '_save_message', return_value='TEST'):
-            text = '\n'.join(worker._dossier_lines(self.cfg(), row, with_baseline=False))
-        self.assertIn('gedeelde metadata-dossierreferentie: '+ref, text)
-        self.assertIn('message-id: <own-message>', text)
-        self.assertIn('unchanged-scoped-key', text)
-        self.assertIn('mailbox-specifiek', text)
 
     def test_psl_tenant_boundaries_wildcards_exceptions_and_idna(self):
         cases = [

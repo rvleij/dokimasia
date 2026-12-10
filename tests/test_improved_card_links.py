@@ -165,10 +165,17 @@ class ImprovedCards(unittest.TestCase):
         from contextlib import closing
         from html import escape
         from dokimasia import decision_notices, decisions, matrix_send
-        from tests import contract_lane_fixture as lane, test_decision_http as http, test_decisions_pg as pg
+        from tests import test_decision_http as http, test_decisions_pg as pg
         marker = '<em>TEST full evidence 🌐 https://detail.example.test/</em>'
         report = {'summary':'Verdacht','findings':[marker]}
-        with lane.ledger(self) as fixture:
+        if not pg.SOCKET:
+            self.skipTest('requires disposable PG socket')
+        fixture = pg.DecisionFixture()
+        fixture.setUpClass()
+        try:
+            fixture.install_review()
+            fixture.query("UPDATE decision_rollout SET phase='active',cutover_at=to_timestamp(100)")
+            fixture.query('TRUNCATE escalations RESTART IDENTITY CASCADE')
             fixture.query('''INSERT INTO escalations(created_at,mailbox,message_id,from_addr,status)
                             VALUES(120,%s,%s,%s,'queued')''',(pg.MB,pg.RESEARCH_MID,pg.ADDR))
             floor = fixture.query('SELECT cutover_at FROM decision_rollout')[0][0]
@@ -223,6 +230,8 @@ class ImprovedCards(unittest.TestCase):
                     thread.join(5)
             self.assertEqual(rows(),start)
             self.assertEqual(self.count(),0)
+        finally:
+            fixture.tearDownClass()
 
     def test_trust_scoped_and_no_mail_action(self):
         path = self.link(registered=True)

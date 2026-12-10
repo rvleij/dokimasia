@@ -12,7 +12,6 @@ from dokimasia import (baseline, classify, decision_notices, decision_pages, dec
 from dokimasia.store import Store, run_schema_startup
 from tests import test_profile_observation_pg as pg
 from tests import test_profile_action_outbox_pg as p1
-from tests import test_tier3_dossier as tier3
 from tests.test_decisions_pg import ACL, PARTNER, ROBIN, SOCKET, db
 from tests.test_profile_learning_pg import LearningPg
 from tests.test_shape_risk import message, model
@@ -46,16 +45,6 @@ class ProjectionTest(unittest.TestCase):
                 self.assertNotIn('out_n', counts)
                 self.assertNotIn('last_seen', counts)
 
-    def test_tier3_pg_failure_never_uses_legacy_renderer(self):
-        with patch.object(baseline, 'relation_pilot', side_effect=lambda mb: (mb or '').strip().lower() == pg.BOX), \
-                patch.object(baseline, 'resolve_dsn', return_value='TEST'), \
-                patch.object(baseline.Baseline, '_connect', side_effect=psycopg2.OperationalError), \
-                patch.object(baseline.Baseline, 'lookup', side_effect=AssertionError('legacy query')) as old:
-            lines = tier3._load_script()._baseline_lines(pg.BOX, SENDER, 'example.org')
-        old.assert_not_called()
-        self.assertEqual(len(lines), 1)
-        self.assertIn('telling_verouderd', lines[0])
-
 
 @unittest.skipUnless(SOCKET, 'requires disposable decision socket')
 class RelationPg(pg.ProfileFixture, unittest.TestCase):
@@ -79,7 +68,6 @@ class RelationPg(pg.ProfileFixture, unittest.TestCase):
         self.cfg = p1.config(pg.BOX)
         self.reader = baseline.Baseline(self.dsn)
         self.addCleanup(self.reader.close)
-        self.lookup = tier3._load_script()._baseline_lines
 
     def seed_old(self):
         self.query('''INSERT INTO contact(mailbox,addr,kind,kind_source,in_n,out_n,last_seen,
@@ -123,10 +111,7 @@ class RelationPg(pg.ProfileFixture, unittest.TestCase):
             self.assertEqual(self.query(f'SELECT count(*) FROM {table}'), [(0,)], table)
         self.assertEqual(evidence['profile_relation']['status'], 'actueel')
         self.assertIn('peildatum', prompt)
-        with patch.object(baseline, 'resolve_dsn', return_value=self.dsn):
-            tier = '\n'.join(self.lookup(pg.BOX, SENDER, 'example.org'))
-        self.assertIn('20 uitgaand (inclusief concepten)', tier)
-        self.no_legacy(prompt, json.dumps(evidence), tier)
+        self.no_legacy(prompt, json.dumps(evidence))
         # A Draft-only count increase is never an additional judgement or action input.
         self.query('UPDATE contact SET out_n=out_n+1 WHERE mailbox=%s AND addr=%s', (pg.BOX, SENDER))
         next_action, next_box, later, _ = self.intake(2, message(2, 'TEST plain'), reader=self.reader)

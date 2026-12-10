@@ -39,7 +39,7 @@ I18N_MODULES = modules('i18n/__init__ i18n/en i18n/nl i18n/de i18n/localize')
 TACTIC_PACKS = ['deploy/tactics/global-en.json', 'deploy/tactics/nl.json']
 NOTIFY_MODULES = modules('notify/__init__ notify/base notify/matrix notify/ntfy notify/webhook notify/telegram notify/none')
 DAEMON = modules('__init__ instance runner migrate decisions decision_access decision_gate decision_explanation actions attachment_text attachment_channel baseline bills brand_domains brand_candidates cards campaign_metadata detection_packs public_suffix card_intents card_effects classify config escalation features feedback flag_investigation imap_client lane_source main policy scoped_ledger signals store taxonomy tier3_cards typed_feedback virustotal') + I18N_MODULES + ['dokimasia/schema.sql', 'dokimasia/public_suffix_list.dat', *BRAND_PACKS, *DETECTION_PACKS]
-SCHEDULED = ['scripts/'+n for n in ('dokimasia-healthcheck-cron.py','dokimasia-deploy-watch.py','baseline_update.py','baseline_relation_tick.py','backfill_conversation_profiles.py','tactic_learn_tick.py','public_intel_sync.py','weekly_calibration_report.py','dokimasia-digest.py','dokimasia-tier3-queue.py','dokimasia-silence-check.py')]
+SCHEDULED = ['scripts/'+n for n in ('dokimasia-healthcheck-cron.py','dokimasia-deploy-watch.py','baseline_update.py','baseline_relation_tick.py','backfill_conversation_profiles.py','tactic_learn_tick.py','public_intel_sync.py','weekly_calibration_report.py','dokimasia-digest.py','dokimasia-silence-check.py')]
 RELATION_CODE = modules('relation_live relation_projection relation_embeddings relation_facts')
 BASELINE_MIGRATION = 'deploy/sql/001-baseline.sql'
 REVIEW_V3_MIGRATION = BASELINE_MIGRATION
@@ -47,7 +47,7 @@ PROFILE_MANUAL_MIGRATION = BASELINE_MIGRATION
 PROFILE_ASSETS = [BASELINE_MIGRATION]
 DAEMON += modules('review_feedback profile_observation profile_learning profile_actions profile_behavior tactic_memory rdap clawback public_intel tone conversation imap_context backfill passive_intel investigator investigator_worker web_verify a2a_client sent_watch') + PROFILE_ASSETS + RELATION_CODE
 PORTAL_ASSETS = ['dokimasia/decision-confirm.js', BASELINE_MIGRATION] + modules('profile_actions profile_observation portal_read portal_pages cluster_status integrity') + RELATION_CODE
-PLUMBING = sorted(set(DAEMON + NOTIFY_MODULES + modules('ops decision_notices lane_source matrix_send silence cards card_server decision_access decisions decision_csrf decision_pages decision_read tier3_cards tier3_delivery typed_feedback watchdog healthcheck integrity release_auth deployed relation_worker') + PORTAL_ASSETS + SCHEDULED + ['scripts/dokimasia-tier3-receipts.py', 'deploy/public-tactics.json', *TACTIC_PACKS] + ['scripts/'+n+'.py' for n in ('baseline_harvest','rebuild_derived')]))
+PLUMBING = sorted(set(DAEMON + NOTIFY_MODULES + modules('ops decision_notices lane_source matrix_send silence cards card_server decision_access decisions decision_csrf decision_pages decision_read tier3_cards typed_feedback watchdog healthcheck integrity release_auth deployed relation_worker') + PORTAL_ASSETS + SCHEDULED + ['deploy/public-tactics.json', *TACTIC_PACKS] + ['scripts/'+n+'.py' for n in ('baseline_harvest','rebuild_derived')]))
 COMPONENTS = {
     'daemon': {'currency':'strict','files':sorted(set(DAEMON)),'entrypoints':['dokimasia/main.py', 'dokimasia/runner.py']},
     'plumbing': {'currency':'informational','files':PLUMBING,'entrypoints':['dokimasia/ops.py','dokimasia/decision_notices.py',*SCHEDULED]},
@@ -76,7 +76,6 @@ NONRUNTIME = {
     'dokimasia/discover.py':'manual IMAP discovery',
     'dokimasia/folder_scope.py':'retired expanded-folder helper',
     'dokimasia/init_cli.py':'interactive/CLI initial setup wizard for generating local config and .env',
-    'dokimasia/research_ready.py':'dedicated research runner entrypoint, not scheduled here',
     **{'scripts/'+n+'.py':'manual analysis/migration/replay, not scheduled' for n in ('embed_shapes','rebuild_relation','snapshot_signals','label_messages','tracer_known_iban','replay_gap_suite','baseline_probe','replay_compare','iban_scan')},
     'scripts/export_public_release.py':'maintainer CLI to build and audit a clean public release snapshot',
     'scripts/dokimasia-expected-state.py':'operator-only expectation writer',

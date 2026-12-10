@@ -595,6 +595,7 @@ class FeaturesCfg:
     rdap_domain_age: bool = True
     virustotal: bool = False
     second_opinion_ai: bool = True
+    # Deprecated no-op retained so existing instance.toml files upgrade cleanly.
     tier3_external_hook: bool = False
     weekly_calibration: bool = False
     operator_integrity: bool = False

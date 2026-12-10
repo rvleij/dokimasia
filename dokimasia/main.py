@@ -37,15 +37,6 @@ def _second_opinion_ai_enabled() -> bool:
     return True
 
 
-def _tier3_external_hook_enabled(cfg: Config) -> bool:
-    """External Tier-3 investigation queue/hook: opt-in when explicit instance.toml is active."""
-    if cfg.escalation.external_hook.enabled:
-        return True
-    if _instance.has_explicit_instance():
-        return bool(_instance.current_instance().features.tier3_external_hook)
-    return True
-
-
 def _conversation_profiles_enabled() -> bool:
     if _instance.has_explicit_instance():
         return bool(_instance.current_instance().features.conversation_profiles)
@@ -541,33 +532,8 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
     esc_reasons: list[str] = []
     fresh_evidence = bool(anomaly['hits'] or payment['changed'] or sig.get('hard')
                           or baseline_mod.raising_devs(effective_dev, relation))
-    tier3_hook = _tier3_external_hook_enabled(cfg)
-    auto = None
-    if (tier3_hook and isinstance(store, Store) and cfg.escalation.enabled and cfg.actions.mode != 'dark'
-            and (not known_campaign or fresh_evidence)):
-        from . import instance as _instance
-        if _instance.has_explicit_instance():
-            inst = _instance.current_instance()
-            try:
-                mb_entry = inst.mailboxes[inst.label_for(cfg.imap.mailbox)]
-                auto_allowed = (mb_entry.alert_recipient in inst.operator_labels
-                                and own_domain(cfg) == mb_entry.own_domain)
-            except KeyError:
-                auto_allowed = False
-        else:
-            auto_allowed = False
-        if auto_allowed:
-            auto = escalation.auto_reason(verdict=verdict, contact=contact, signals=independent_signals,
-                                          known=known, relation=relation, decision=decision)
     if known_campaign and not fresh_evidence:
         decision = policy.annotate_known(decision, known_campaign)
-    elif auto:
-        # Ask in the portal even if no flag was warranted. Research is not a
-        # reason to set or upgrade a flag, move mail, or suppress the question.
-        decision.alert = True
-        if decision.kind == 'info':
-            decision.kind = 'review'
-        decision.reasons = [auto, *decision.reasons]
     else:
         unrelated = (not (known['heard_from'] or known['sent_to']) if relation is None or relation_pilot
                      else not (relation.get('in_n') or relation.get('out_n')))
@@ -586,14 +552,10 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
         if anomaly['hits'] and cfg.escalation.enabled:
             escalate = True
             esc_reasons = [*anomaly['hits'], *esc_reasons]
-        if escalate and tier3_hook and store.escalations_queued_today() >= cfg.escalation.max_per_day:
-            escalate = False
-            esc_reasons = [f"daglimiet {cfg.escalation.max_per_day} bereikt — niet in wachtrij"]
-            decision = policy.annotate_known(decision, {"verdict": "niet onderzocht (daglimiet)"})
-        elif escalate:
-            decision = policy.escalate_decision(decision, esc_reasons, suppress_alert=tier3_hook)
+        if escalate:
+            decision = policy.escalate_decision(decision, esc_reasons, suppress_alert=False)
         if payment['changed']:
-            # A queued dossier is not delivery: the immediate payment warning stays visible.
+            # Immediate payment warning stays visible regardless of downstream investigation.
             decision.alert = True
             decision.reasons = [payment['explanation'], *esc_reasons, *decision.reasons]
 
@@ -648,7 +610,6 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
         and inv_gate.get('hold_alert')
         and not payment.get('changed')
         and not learned_spam
-        and not auto
     )
     investigated = (isinstance(store, Store) and cfg.actions.mode != 'dark'
                     and not hold_phase1
@@ -682,7 +643,7 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
             other = rule_signals(benign_shape=True)
             add_context(other)
             return (not indicators and not learned_spam and other['floor'] == 'safe' and not other['hard']
-                    and not escalate and not auto and not recent)
+                    and not escalate and not recent)
 
         def ai_reviewer(cur_report):
             so_llm = effective_investigator_llm(cfg)
@@ -922,21 +883,13 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
         text = notice_context(text)
         if pilot:
             from psycopg2.extras import RealDictCursor
-            from .decisions import try_auto_research
             with store.db.cursor(cursor_factory=RealDictCursor) as cur:
                 profile_actions.notice(cur, mailbox=cfg.imap.mailbox, ident=profile_decision,
                                        kind=kind, text=text, sender_name=facts.get('display_name', ''))
-                if tier3_hook and auto and profile_decision and message_id:
-                    try_auto_research(cur, mailbox=cfg.imap.mailbox, validity=validity, uid=uid,
-                                      addr=facts['from_addr'], mid=message_id, decision=profile_decision,
-                                      reason=auto, evidence=evidence, campaign=campaign,
-                                      label=escalation.campaign_label(facts['from_addr'], subject))
         elif isinstance(store, Store):
-            research = dict(reason=auto, evidence=evidence, campaign=campaign,
-                            label=escalation.campaign_label(facts['from_addr'], subject)) if (tier3_hook and auto) else None
             store.add_decision_alert(kind, text, uid=uid, addr=facts['from_addr'], mid=message_id,
                                      source_folder=done['folder'] if done.get('moved') else 'INBOX',
-                                     sender_name=facts.get('display_name', ''), research=research,
+                                     sender_name=facts.get('display_name', ''),
                                      in_transaction=True)
         else:
             store.add_alert(kind, text)
@@ -944,7 +897,7 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
     store.observe_payment(payment, body)
     store._write('BEGIN' if hasattr(store, 'dsn') else 'BEGIN IMMEDIATE')
     try:
-        if isinstance(store, Store) and (pilot or auto or decision.bill or decision.alert):
+        if isinstance(store, Store) and (pilot or decision.bill or decision.alert):
             # The portal takes the sender lock before the source row lock.
             with store.db.cursor() as cur:
                 from .decisions import _same_sender_lock
@@ -986,7 +939,6 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
                     report.update(verdict='legitiem', outcome='verlaagd', summary=low_summary, evidence=proof)
                     evidence.update(first_floor=evidence['floor'], floor='safe', effective_level=0,
                                     action='flag_only', route='')
-                    auto = None
                 store._write('RELEASE SAVEPOINT flag_audit')
             evidence['investigation'] = report
         bill_warning = None
@@ -1033,7 +985,7 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
         store.record_decision_evidence(uid, evidence)
         lowered = bool(report and report.get('outcome') == 'verlaagd')
         held_ok = bool(hold_phase1 and inv_job_id is not None and not bill_warning)
-        send_notice = False if held_ok else bool(auto or bill_warning or (decision.alert and (report or cfg.actions.mode != 'dark' or blocked_alert)))
+        send_notice = False if held_ok else bool(bill_warning or (decision.alert and (report or cfg.actions.mode != 'dark' or blocked_alert)))
         profile_decision = None
         if pilot:
             from psycopg2.extras import RealDictCursor
@@ -1088,18 +1040,6 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
             stamp = None if applied else store.own_domain_floor_stamp(thread_keys)
             if applied or stamp is not None:
                 store.note_own_domain_floor(thread_keys, raised_at=stamp)
-    if escalate and tier3_hook and not (pilot and profile_decision is not None):
-        esc_id = store.add_escalation(
-            mailbox=cfg.imap.mailbox, uidvalidity=store.uidvalidity(cfg.imap.mailbox), uid=uid,
-            message_id=message_id, from_addr=facts["from_addr"],
-            from_domain=facts["registrable_domain"], subject=facts["subject"],
-            category=verdict.category, model_verdict=verdict.verdict,
-            confidence=verdict.confidence, model_reasons="\n".join(verdict.reasons),
-            campaign=campaign,
-            campaign_label=escalation.campaign_label(facts["from_addr"], subject),
-            trigger_reasons="\n".join(esc_reasons))
-        log.info("uid=%s escalation #%s queued campaign=%s", uid, esc_id, campaign)
-        store.record_decision_evidence(uid, evidence, escalation_id=esc_id)
 
     if not dry_run and _conversation_profiles_enabled():
         _auth_dict = sig.get("auth") or {}

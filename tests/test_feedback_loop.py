@@ -40,11 +40,12 @@ class FeedbackCases:
     def test_feedback_next_mail_preserves_floor(self):
         from test_payment_deviation import PaymentCases
         PaymentCases.anchor(self)
+        self.queue()
         run(self.s,config(),invoice(NEW_IBAN,mid='<incident@test>'))
         self.assertEqual(self.ingest([self.line()]),1)
         rep=self.s.reputation_get('sender',SENDER);self.assertEqual(rep['dossier'],'TEST/dossier.md')
         r=run(self.s,config(),invoice(NEW_IBAN,mid='<next@test>'),uid=2)
-        self.assertEqual(r['signals']['floor'],'review');self.assertEqual(len(self.s.pending_escalations()),1)
+        self.assertEqual(r['signals']['floor'],'review');self.assertEqual(len(self.s.pending_escalations()),0)
         self.assertEqual(r['modelcalls'],1)
 class SqliteFeedback(FeedbackCases,unittest.TestCase):
     setUp=SqliteIsolation.setUp
@@ -92,68 +93,6 @@ class PgFeedback(FeedbackCases, FloorPortalFixture, unittest.TestCase):
         self.assertEqual(self.ingest([line]), 1)
         self.assertEqual(self.ingest([line]), 0)
         self.assertEqual(self.s.reputation_get('sender', SENDER)['dossier'], 'TEST/dossier.md')
-class DossierCases(unittest.TestCase):
-    def load(self):
-        import dokimasia
-        p=pathlib.Path(dokimasia.__file__).parent.parent/'scripts/dokimasia-tier3-queue.py'
-        spec=importlib.util.spec_from_file_location('gap_queue',p);m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m);return m
-    def row(self,mb=A):
-        return dict(id=1,mailbox=mb,campaign=None,campaign_label=None,from_addr=SENDER,from_domain=None,subject=None,category=None,model_verdict=None,confidence=None,model_reasons=None,trigger_reasons='card:TEST explicit human request',uid=None,message_id='<test>')
-    def test_investigate_null_row_formats(self):
-        m=self.load()
-        with patch.object(m,'_save_message',return_value='TEST.eml'):
-            lines=m._dossier_lines(config(),self.row(),with_baseline=False)
-        text='\n'.join(lines);self.assertIn('onbekend',text);self.assertIn('card:TEST explicit human request',text)
-        self.assertNotIn('None 0.00',text)
-    def test_four_mailbox_dossier_context(self):
-        from contextlib import closing
-        from dokimasia import decision_read
-        from tests import contract_lane_fixture as lane, test_decisions_pg as pg
-        m = self.load()
-        boxes = [u+'@example.com' for u in ('robin','partner','child2','child1')]
-        calls = []
-        def cfg(path):
-            return config(next(mb for mb, expected in m._active_configs().items() if path == expected))
-        with lane.ledger(self) as fixture, patch.object(m,'load_config',side_effect=cfg), \
-             patch.object(m,'MAX_ITEMS',4), patch.object(m,'_card_lines') as mint, \
-             patch.object(m,'_save_message',side_effect=lambda c,*a: calls.append((c.imap.mailbox,*a)) or 'TEST.eml') as save:
-            dsn = fixture.admin.dsn
-            for i, mb in enumerate(boxes, 1):
-                fixture.query('''INSERT INTO escalations(created_at,mailbox,uidvalidity,uid,message_id,from_addr,
-                               status,subject,campaign,confidence,model_reasons,model_verdict,trigger_reasons)
-                               VALUES(120,%s,17,%s,'<test>',%s,'queued',%s,'TEST',1,'TEST','safe',%s)''',
-                              (mb, 40+i, SENDER, f'TEST bron {i}',f'TEST marker {i}'))
-            rc, listing = lane.cli(m, dsn)
-            self.assertEqual(rc, 0)
-            self.assertEqual(calls, [(mb,'<test>',40+i,f'TEST-{i}') for i,mb in enumerate(boxes,1)])
-            save.reset_mock()
-            with patch.object(m,'load_config',return_value=config('wrong@example.test')):
-                with self.assertRaisesRegex(ValueError, 'config mailbox mismatch'):
-                    lane.cli(m, dsn, report=True)
-            self.assertEqual(fixture.query('SELECT count(*) FROM research_ready'), [(0,)])
-            for i, mb in enumerate(boxes, 1):
-                self.assertIn(f'TEST bron {i}', listing)
-                rc, raw = lane.cli(m, dsn, report=True)
-                self.assertEqual(rc, 0)
-                payload = json.loads(raw)
-                self.assertEqual((payload['mailbox'],payload['case'],payload['version']), (mb,i,1))
-                self.assertEqual(lane.publish(self, payload), 0)
-                ((ident,),) = fixture.query("SELECT id FROM decision WHERE mailbox=%s AND kind='research' AND source_id=%s", (mb,str(i)))
-                owner, other = (pg.PARTNER,pg.ROBIN) if mb==boxes[1] else (pg.ROBIN,pg.PARTNER)
-                with closing(pg.db('dokimasia_cards')) as conn:
-                    detail = decision_read.detail(conn,pg.ACL,owner,ident)
-                    self.assertIsNone(decision_read.detail(conn,pg.ACL,other,ident))
-                self.assertEqual((detail['mailbox'],detail['source_id'],detail['source_version']), (mb,str(i),1))
-                self.assertIn(f'Aanleiding: TEST marker {i}',str(detail))
-                for j in set(range(1,5))-{i}:
-                    self.assertNotIn(f'TEST marker {j}',str(detail))
-            save.assert_not_called()
-            mint.assert_not_called()
-    def test_unknown_mailbox_fails_before_imap(self):
-        m=self.load()
-        with patch.object(m,'_save_message') as save:
-            with self.assertRaises(ValueError):m._dossier_lines(config(),self.row('unknown@example.org'),with_baseline=False)
-            save.assert_not_called()
 del PgIsolation,SqliteIsolation
 if __name__=='__main__':unittest.main(verbosity=2)
 

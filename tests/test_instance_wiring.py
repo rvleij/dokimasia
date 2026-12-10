@@ -28,7 +28,6 @@ from dokimasia import (
     ops,
     portal_pages,
     portal_read,
-    tier3_delivery,
     watchdog,
 )
 
@@ -291,10 +290,6 @@ class GenericInstanceWiringTests(unittest.TestCase):
         self.assertIn("bob@gmail.com", state["outbox"][0]["text"])
         self.assertNotIn("example.com", state["outbox"][0]["text"])
 
-        self.assertTrue(tier3_delivery._is_portal_only("bob@gmail.com"))
-        self.assertFalse(tier3_delivery._is_portal_only("alice@example.org"))
-        self.assertEqual(tier3_delivery._delivery_target(), "matrix:!tier3-room:chat.example.org")
-
         with patch.dict(os.environ, {"DOKIMASIA_ALICE_KEY": "imap-key"}, clear=False):
             login, env_var, key = healthcheck._imap_credentials()
         self.assertEqual((login, env_var, key), ("alice@example.org", "DOKIMASIA_ALICE_KEY", "imap-key"))
@@ -470,16 +465,6 @@ class GenericInstanceWiringTests(unittest.TestCase):
         with self.assertRaises(SystemExit) as cm:
             decision_notices.main(["--recipient", "robin"])
         self.assertEqual(cm.exception.code, 2)
-
-    def test_tier3_delivery_reads_secrets_file_and_fails_closed(self):
-        with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("DOKIMASIA_TIER3_TARGET", None)
-            os.environ.pop("ACME_TIER3_ROOM", None)
-            with self.assertRaises(RuntimeError):
-                tier3_delivery._delivery_target()
-            with open(self.secrets_file, "a", encoding="utf-8") as fh:
-                fh.write("ACME_TIER3_ROOM=!from-secrets:chat.example.org\n")
-            self.assertEqual(tier3_delivery._delivery_target(), "matrix:!from-secrets:chat.example.org")
 
     def test_lane_source_defaults_use_instance_env_file_and_state_dir(self):
         with open(self.env_file, "a", encoding="utf-8") as fh:
