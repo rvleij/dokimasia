@@ -100,6 +100,11 @@ class PackagingAndExamplesTests(unittest.TestCase):
         self.assertIn("MANIFEST_SHA=", rel_text)
         self.assertIn("EXTRACTOR_SOURCE_SHA=", rel_text)
         self.assertIn("type=raw,value=sha-${{ github.sha }}", rel_text)
+        self.assertIn("DOCKERHUB_USERNAME", rel_text)
+        self.assertIn("DOCKERHUB_TOKEN", rel_text)
+        self.assertIn("docker.io/${dh_ns}/${IMAGE_NAME}", rel_text)
+        self.assertIn("mirror_ghcr_release", rel_text)
+        self.assertIn("mirror-dockerhub:", rel_text)
         self.assertNotIn("setup-qemu-action", rel_code)
         self.assertNotIn("schedule:", rel_code)
 
