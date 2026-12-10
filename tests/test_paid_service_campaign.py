@@ -110,10 +110,9 @@ class ResearchGate(unittest.TestCase):
         contact = assess(verdict(asks_for={"paid_service": True}),
                          signals(campaign_prior=1, campaign_fingerprint="roleword+name@gmail.com"))
         self.assertTrue(contact["research_candidate"])
-        reason = E.auto_reason(verdict=verdict(), contact=contact, signals=signals(),
-                               known={"heard_from": True, "sent_to": False}, relation=None,
-                               decision=None)
-        self.assertIn("Betaalde dienst", reason)
+        sig, decision = E.contact_decision(verdict(asks_for={"paid_service": True}), signals(), contact)
+        self.assertEqual(sig["floor"], "review")
+        self.assertGreaterEqual(decision.level, 1)
 
     def test_first_occurrence_is_not_researched_on_campaign_grounds(self):
         contact = assess(verdict(asks_for={"paid_service": True}), signals())

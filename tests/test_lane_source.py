@@ -39,7 +39,6 @@ W = 1_700_000_000.0                                   # the watermark, well afte
 
 SHIM_DIGEST = str(pathlib.Path(__file__).resolve().parent.parent
                   / "scripts" / "dokimasia-digest.py")
-TIER3_DEPLOYED = pathlib.Path(__file__).resolve().parents[1] / "scripts/dokimasia-tier3-queue.py"
 
 
 def load_shim(path: str):
@@ -299,74 +298,6 @@ class DigestPgTest(ScratchPg):
         self.assertNotIn("123,45", out)
         self.assertNotIn("NL00TEST0123456789", out)
         self.assertNotIn("20.00", out)
-
-
-
-
-@unittest.skipUnless(TIER3_DEPLOYED.exists(), f"deployed script missing: {TIER3_DEPLOYED}")
-class Tier3PgTest(ScratchPg):
-    """The DEPLOYED tier-3 queue over Postgres: only the post-watermark escalation dossiers."""
-
-    def setUp(self):
-        super().setUp()
-        import importlib.machinery
-        loader = importlib.machinery.SourceFileLoader("dokimasia_tier3_queue", str(TIER3_DEPLOYED))
-        spec = importlib.util.spec_from_loader("dokimasia_tier3_queue", loader)
-        self.module = importlib.util.module_from_spec(spec)
-        loader.exec_module(self.module)
-    def test_only_the_post_watermark_escalation_becomes_a_dossier(self):
-        from contextlib import closing
-        import json
-        import types
-        from dokimasia import decision_read
-        from tests import contract_lane_fixture as lane, test_decisions_pg as pg
-        cfg = types.SimpleNamespace(imap=types.SimpleNamespace(mailbox="robin@example.com"),
-                                    escalation=types.SimpleNamespace(reputation_path=""))
-        for watermark, cutover in ((W, W-10), (W-10, W)):
-            with self.subTest(watermark=watermark), lane.ledger(self) as fixture, \
-                 mock.patch.object(self.module, '_save_message', return_value='') as fetch, \
-                 mock.patch.object(self.module, 'load_config', return_value=cfg), \
-                 mock.patch.object(self.module, 'MAX_ITEMS', 4):
-                fixture.query('UPDATE decision_rollout SET cutover_at=to_timestamp(%s)', (cutover,))
-                for n, (created_at,campaign,subject) in enumerate(((W-1,'f4voor','Oude proefrij'),
-                            (W,'f4grens','Grens proefrij'),(W+60,'f4na','Nieuwe proefrij')),1):
-                    fixture.query('''INSERT INTO escalations(created_at,mailbox,uidvalidity,uid,message_id,
-                          from_addr,from_domain,subject,category,model_verdict,confidence,model_reasons,
-                          campaign,campaign_label,trigger_reasons,status) VALUES(%s,'robin@example.com',1,%s,%s,
-                          'zender@example','example',%s,'phishing','review',0.90,'F4 proef',%s,'F4 proef','F4 proef','queued')''',
-                                  (created_at,n,f'<{campaign}@example>',subject,campaign))
-                rc, out = lane.cli(self.module,fixture.admin.dsn,watermark=watermark)
-                self.assertEqual(rc,0)
-                self.assertEqual(out,
-                         "QUEUE: 1 escalatie (id 3, campagne f4na)\n"
-                         "  afzender  : zender@example  (domein example)\n"
-                         "  onderwerp : Nieuwe proefrij\n"
-                         "  categorie : phishing\n"
-                         "  model     : review 0.90 \u2014 F4 proef\n"
-                         "  trigger   : F4 proef\n"
-                         "  patroon   : F4 proef\n"
-                         "  bericht   : NIET GEVONDEN\n"
-                         "  message-id: <f4na@example>\n"
-                         "  publicatieversie: 1\n")
-                self.assertNotIn('f4voor',out)
-                self.assertNotIn('Oude proefrij',out)
-                fetch.assert_called_once_with(cfg,'<f4na@example>',3,'f4na-3')
-                fetch.reset_mock()
-                rc, raw = lane.cli(self.module,fixture.admin.dsn,watermark=watermark,report=True)
-                self.assertEqual(rc,0)
-                fetch.assert_not_called()
-                payload = json.loads(raw)
-                self.assertEqual((payload['mailbox'],payload['case'],payload['version']), ('robin@example.com',3,1))
-                self.assertIn('Aanleiding: F4 proef',payload['report']['findings'])
-                self.assertEqual(lane.publish(self,payload),0)
-                self.assertEqual(fixture.query('SELECT id,status FROM escalations ORDER BY id'),
-                                 [(1,'queued'),(2,'queued'),(3,'investigated')])
-                self.assertEqual(fixture.query('SELECT escalation_id,version,report FROM research_ready'),
-                                 [(3,1,payload['report'])])
-                ((ident,src),) = fixture.query('SELECT id,source_id FROM decision')
-                self.assertEqual(src,'3')
-                with closing(pg.db('dokimasia_cards')) as conn:
-                    self.assertIn('Aanleiding: F4 proef',str(decision_read.detail(conn,pg.ACL,pg.ROBIN,ident)))
 
 
 if __name__ == "__main__":

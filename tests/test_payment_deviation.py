@@ -26,7 +26,7 @@ class PaymentCases:
     def test_same_shape_new_iban_safe_model_escalates(self):
         self.anchor();r=self.inspect_run()
         self.assertEqual(r['signals']['floor'],'review')
-        self.assertEqual(len(self.s.pending_escalations()),1)
+        self.assertEqual(len(self.s.pending_escalations()),0)
         self.assertEqual(len(self.s.pending_alerts()),1)
         self.assertEqual(r['modelcalls'],1)
         rows=self.s._rows('SELECT decision_evidence FROM mail WHERE mailbox=?',(A,))
@@ -44,7 +44,8 @@ class PaymentCases:
         for i in (1,2):
             r=self.inspect_run(invoice(NEW_IBAN,mid=f'<repeat-{i}@test>'),uid=i)
             self.assertEqual(r['signals']['floor'],'review')
-        self.assertEqual(len(self.s.pending_escalations()),2)
+        self.assertEqual(len(self.s.pending_escalations()),0)
+        self.assertEqual(len(self.s.pending_alerts()),2)
     def test_quoted_multiple_accounts_are_uncertain_not_silenced(self):
         self.anchor();r=self.inspect_run(invoice(OLD_IBAN,extra='> Previous reply: '+NEW_IBAN))
         self.assertEqual(r['signals']['floor'],'review');self.assertTrue(r['signals']['payment']['uncertain'])
@@ -53,15 +54,15 @@ class PaymentCases:
         v=classify.Verdict(verdict='safe',confidence=1,category='notification',bill={})
         cfg=dataclasses.replace(config(),trusted_senders=(SENDER,))
         r=self.inspect_run(cfg=cfg,baseline=rel,verdict=v)
-        self.assertEqual(r['signals']['floor'],'review');self.assertEqual(len(self.s.pending_escalations()),1);self.assertEqual(len(self.s.pending_alerts()),1)
+        self.assertEqual(r['signals']['floor'],'review');self.assertEqual(len(self.s.pending_escalations()),0);self.assertEqual(len(self.s.pending_alerts()),1)
     def test_own_domain_window_does_not_silence_payment(self):
         sender='supplier@example.com';self.anchor(sender)
         r=self.inspect_run(invoice(NEW_IBAN,sender=sender,auth='smtp.auth=supplier@example.com'))
-        self.assertEqual(r['signals']['floor'],'review');self.assertEqual(len(self.s.pending_escalations()),1)
+        self.assertEqual(r['signals']['floor'],'review');self.assertEqual(len(self.s.pending_escalations()),0);self.assertEqual(len(self.s.pending_alerts()),1)
     def test_daycap_preserves_review_and_immediate_warning(self):
         self.anchor();cfg=dataclasses.replace(config(),escalation=dataclasses.replace(config().escalation,max_per_day=0))
         r=self.inspect_run(cfg=cfg);self.assertEqual(r['signals']['floor'],'review');self.assertEqual(len(self.s.pending_escalations()),0)
-        alerts=self.s.pending_alerts();self.assertEqual(len(alerts),1);self.assertIn('daglimiet',alerts[0]['text'])
+        alerts=self.s.pending_alerts();self.assertEqual(len(alerts),1);self.assertIn('IBAN',alerts[0]['text'])
     def test_anchor_is_mailbox_and_sender_specific(self):
         self.anchor();r=self.inspect_run(cfg=config(B));self.assertEqual(r['signals']['floor'],'safe')
     def test_body_budget_is_a_measured_coverage_boundary(self):

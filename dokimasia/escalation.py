@@ -486,22 +486,6 @@ def contact_decision(verdict, signals: dict, assessment: dict) -> tuple[dict, po
     return sig, decision
 
 
-def auto_reason(*, verdict, contact, signals, known, relation, decision):
-    """Evaluate the evidence before the legacy tier-3 path can suppress alerts."""
-    if contact['research_candidate']:
-        if contact.get('campaign_repeat') and 'paid_service' in (contact.get('intent') or ()):
-            return 'Betaalde dienst in een herhaalde campagne: laat een onderzoek de aanbieder beoordelen'
-        return 'Twijfel: lage modelzekerheid of categorie niet bruikbaar'
-    independent = (signals.get('floor') != 'safe' or signals.get('hard')
-                   or signals.get('credible_link') or contact['intent'])
-    if verdict.verdict == 'review' and not independent and not verdict.novelty_only:
-        return 'Twijfel: model vraagt review zonder onafhankelijk risicosignaal'
-    if (decision.level and not known['heard_from'] and not known['sent_to']
-            and not (relation and (relation.get('in_n') or relation.get('out_n')))):
-        return 'Te weinig data: geen afzenderhistorie, relatie of bruikbare baseline'
-    return None
-
-
 def should_escalate(*, msg, facts: dict, verdict, auth: dict, history_hits: int, sent_to: int,
                     cfg, body: str, links, attachments, own_domain: str,
                     trusted=(), personal_score: int | None = None,

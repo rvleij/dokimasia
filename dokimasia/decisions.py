@@ -200,48 +200,6 @@ def _publish(cur, box, kind, source, version, digest, alert, ttl, source_folder=
     return cur.fetchone()['id']
 
 
-def try_auto_research(cur, *, mailbox, validity, uid, addr, mid, decision, reason, evidence, campaign, label):
-    """Claim from the existing queue; failures must leave the question intact."""
-    cur.execute('SAVEPOINT auto_research')
-    try:
-        # Same incident lock as cards.apply_pg_effect(..., investigate). Never
-        # reuse an unrelated incident, or open another one for this Message-ID.
-        cur.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s,0))',
-                    (json.dumps([mailbox, mid]),))
-        cur.execute('SELECT 1 FROM escalations WHERE mailbox=%s AND message_id=%s LIMIT 1', (mailbox, mid))
-        if cur.fetchone() is not None:
-            return 'claimed'
-
-        # Global, across daemon processes and restarts. Each automatic row is
-        # one durable debit. Manual requests and old queue rows are not debits.
-        cur.execute("SELECT pg_advisory_xact_lock(hashtextextended('dokimasia:auto-research-budget',0))")
-        cur.execute('''SELECT count(*) AS used, extract(epoch FROM transaction_timestamp()) AS stamp
-                       FROM escalations WHERE auto_decision_id IS NOT NULL AND created_at >=
-                       extract(epoch FROM date_trunc('day', transaction_timestamp(), 'UTC'))''')
-        budget = cur.fetchone()
-        if budget['used'] >= AUTO_RESEARCH_DAILY_LIMIT:
-            log.info('auto research daily budget exhausted (%s/%s UTC)', budget['used'], AUTO_RESEARCH_DAILY_LIMIT)
-            return 'budget'
-        cur.execute('''INSERT INTO escalations(created_at,mailbox,uidvalidity,uid,message_id,from_addr,
-                            from_domain,subject,category,model_verdict,confidence,model_reasons,campaign,
-                            campaign_label,trigger_reasons,status,decision_evidence,auto_decision_id)
-                       SELECT %s,m.mailbox,m.uidvalidity,m.uid,m.message_id,m.from_addr,m.from_domain,
-                              m.subject,m.category,m.verdict,m.confidence,m.reasons,%s,%s,%s,'queued',%s,%s
-                       FROM mail m JOIN decision d ON d.id=%s AND d.mailbox=m.mailbox AND d.kind='mail'
-                              AND d.source_id=m.uidvalidity::text || ':' || m.uid::text AND d.status='open'
-                       WHERE m.mailbox=%s AND m.uidvalidity=%s AND m.uid=%s AND m.from_addr=%s
-                             AND m.message_id=%s AND m.status='classified' ''',
-                    (budget['stamp'], campaign, label, reason, json.dumps(evidence), decision, decision,
-                     mailbox, validity, uid, addr, mid))
-        return 'queued' if cur.rowcount == 1 else 'unbound'
-    except psycopg2.Error as exc:
-        cur.execute('ROLLBACK TO SAVEPOINT auto_research')
-        log.warning('auto research unavailable (%s); ordinary decision remains open', exc.pgcode)
-        return 'failed'
-    finally:
-        cur.execute('RELEASE SAVEPOINT auto_research')
-
-
 def research_version(cur, box, case):
     cur.execute('SELECT max(version) AS version FROM research_ready WHERE mailbox=%s AND escalation_id=%s',
                 (box, case))

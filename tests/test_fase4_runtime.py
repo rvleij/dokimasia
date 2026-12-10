@@ -475,41 +475,44 @@ class OpsAndTier3DecouplingTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "integer >= 1"):
                 cfgmod.load_config(bad_types)
 
-        # Under minimal instance.toml: AI second opinion ON by default, external Tier-3 hook OFF by default
+        # Under minimal instance.toml: AI second opinion ON by default; deprecated
+        # tier3_external_hook toggle is tolerated as a no-op for upgrade compatibility.
         inst_file = self._write_instance(
             """
             [mailboxes.alice]
             address = "alice@example.org"
             """
         )
-        plain_cfg = cfgmod.Config(
-            imap=cfg.imap,
-            folders=cfg.folders,
-            delivery=cfg.delivery,
-            llm=cfg.llm,
-            limits=cfg.limits,
-            actions=cfg.actions,
-            bills=cfg.bills,
-            brands=cfg.brands,
-            escalation=cfgmod.EscalationCfg(enabled=True),
+        inst_with_deprecated = self.dir / "instance_deprecated_hook.toml"
+        inst_with_deprecated.write_text(
+            """
+            [mailboxes.alice]
+            address = "alice@example.org"
+
+            [features]
+            tier3_external_hook = true
+            """,
+            encoding="utf-8",
         )
         with mock.patch.dict(os.environ, {instmod.INSTANCE_CONFIG_ENV: str(inst_file)}, clear=True):
             self.assertTrue(mainmod._second_opinion_ai_enabled())
-            self.assertFalse(mainmod._tier3_external_hook_enabled(plain_cfg))
-            self.assertTrue(mainmod._tier3_external_hook_enabled(cfg))
+            self.assertFalse(instmod.current_instance().features.tier3_external_hook)
+        with mock.patch.dict(os.environ, {instmod.INSTANCE_CONFIG_ENV: str(inst_with_deprecated)}, clear=True):
+            self.assertTrue(instmod.current_instance().features.tier3_external_hook)
 
-        # Tier-3 queue script cleanly exits 0 when features.tier3_external_hook = false
-        spec = importlib.util.spec_from_file_location("tier3_q_test", ROOT / "scripts/dokimasia-tier3-queue.py")
-        assert spec is not None and spec.loader is not None
-        qmod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(qmod)
-        buf = io.StringIO()
-        with mock.patch.dict(os.environ, {instmod.INSTANCE_CONFIG_ENV: str(inst_file)}, clear=True), \
-                mock.patch.object(sys, "argv", ["dokimasia-tier3-queue.py", "--local-input"]), \
-                contextlib.redirect_stdout(buf):
-            rc = qmod.main()
-        self.assertEqual(rc, 0)
-        self.assertIn("uitgeschakeld", buf.getvalue())
+        # Legacy Tier-3 queue/cron scripts & delivery bridge have been removed.
+        for removed in (
+            "scripts/dokimasia-tier3-queue.py",
+            "scripts/dokimasia-tier3-receipts.py",
+            "dokimasia/research_ready.py",
+            "dokimasia/tier3_delivery.py",
+        ):
+            self.assertFalse((ROOT / removed).exists(), f"{removed} should be removed")
+        self.assertFalse(hasattr(mainmod, "_tier3_external_hook_enabled"))
+        self.assertFalse(hasattr(lane_source, "read_queue"))
+        main_src = (ROOT / "dokimasia/main.py").read_text(encoding="utf-8")
+        self.assertNotIn("add_escalation(", main_src)
+        self.assertNotIn("try_auto_research(", main_src)
 
     def test_tier3_external_hook_false_gates_auto_research_and_preserves_alerts(self):
         from dokimasia import policy

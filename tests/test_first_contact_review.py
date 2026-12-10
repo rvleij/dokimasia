@@ -159,5 +159,6 @@ class FirstContactReview(unittest.TestCase):
                   verdict=self.safe(category='bill'))
         self.assertEqual(out['action'], 'flag_only')
         self.assertTrue(out['signals']['payment']['changed'])
-        self.assertEqual(len(self.store.pending_escalations()), 1)
+        self.assertEqual(len(self.store.pending_escalations()), 0)
+        self.assertEqual(len(self.store.pending_alerts()), 1)
         self.assertIn('ESCALATE', out['journal'])

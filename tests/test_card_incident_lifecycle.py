@@ -50,34 +50,7 @@ class CardIncidentLifecycle(unittest.TestCase):
             self.assertEqual(click(), 'queued')
             self.assertEqual(len(rows()), 1)
 
-            script = pathlib.Path(__file__).resolve().parents[1] / 'scripts/dokimasia-tier3-queue.py'
-            spec = importlib.util.spec_from_file_location('card_lifecycle_queue', script)
-            assert spec is not None and spec.loader is not None
-            queue = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(queue)
             feedback = root / 'TEST-reputation.jsonl'
-            cfg = config(MAILBOX)
-            cfg = dataclasses.replace(cfg, imap=dataclasses.replace(cfg.imap, db_path=str(root / 'ledger.db')),
-                                      escalation=dataclasses.replace(cfg.escalation, reputation_path=str(feedback)))
-            def run_queue():
-                out = io.StringIO()
-                queued = [dict(r) for r in store.db.execute(
-                    "SELECT * FROM escalations WHERE status='queued' AND mailbox=? ORDER BY id",
-                    (MAILBOX,)).fetchall()]
-                with patch.object(queue, 'read_queue', return_value=queued), \
-                     patch.object(queue, 'alerts_after', return_value=0.0), \
-                     patch.object(queue, '_card_lines', return_value=[]), \
-                     patch.object(queue, 'load_config', return_value=cfg), \
-                     patch.object(queue, 'baseline_enabled', return_value=False), \
-                     patch.object(queue, '_save_message', return_value='TEST-fixture.eml') as fetch, \
-                     contextlib.redirect_stdout(out):
-                    self.assertEqual(queue._run_queue('pg', False), 0)
-                return out.getvalue(), fetch
-            text, fetch = run_queue()
-            self.assertIn(f'id {incident_id}', text)
-            self.assertIn(f'message-id: {MID}', text)
-            fetch.assert_called_once()
-            self.assertEqual(fetch.call_args.args[1], MID)
             # Simulated worker output, intentionally Message-ID-only: proves the
             # missing message_id bug would prevent real daemon feedback ingestion.
             feedback.write_text(json.dumps(dict(mailbox=MAILBOX, sender=SENDER,
@@ -92,9 +65,6 @@ class CardIncidentLifecycle(unittest.TestCase):
             self.assertEqual(rows()[0]['id'], incident_id)
             self.assertEqual(rows()[0]['status'], 'investigated')
             self.assertEqual(store.db.execute('SELECT count(*) FROM card_action WHERE result="queued"').fetchone()[0], 3)
-            text, fetch = run_queue()
-            self.assertEqual(text.strip(), 'QUEUE: leeg')
-            fetch.assert_not_called()
 
 
 if __name__ == '__main__':

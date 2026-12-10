@@ -73,17 +73,6 @@ class NoticeRendering(unittest.TestCase):
         self.assertIn('CREATE TABLE dokimasia.decision_notice_batch', baseline)
         self.assertIn('CREATE TABLE dokimasia.decision_notice_member', baseline)
 
-    def test_portal_queue_legacy_entry_never_reads_or_prints_dossier(self):
-        spec = importlib.util.spec_from_file_location('test_queue', ROOT/'scripts/dokimasia-tier3-queue.py')
-        script = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(script)
-        with (patch.object(script, 'ledger_mode', return_value='pg'),
-              patch.object(lane_source, 'open_feedback_ledger'),
-              patch.object(decision_gate, 'lease', return_value=nullcontext(decision_gate.Rollout('active', AFTER))),
-              patch.object(script, 'read_queue') as read):
-            self.assertEqual(script.main(), 2)
-        read.assert_not_called()
-
 
 @unittest.skipUnless(SOCKET, 'requires disposable decision PostgreSQL socket')
 class NoticePg(DecisionFixture, unittest.TestCase):
@@ -211,10 +200,6 @@ class NoticePg(DecisionFixture, unittest.TestCase):
         for body in (mail, research, partner):
             self.assertNotIn('PRIVATE', body)
             self.assertEqual(body.splitlines()[-1], 'Open: https://dokimasia.example.com/')
-        with patch.object(lane_source, 'resolve_dsn', return_value=f'host={SOCKET} dbname=decisions_test user=postgres options=\'-c search_path=dokimasia,public\''):
-            self.assertEqual(lane_source.read_queue(0, for_portal=True), [])
-            self.query("UPDATE decision SET status='expired' WHERE kind='research'")
-            self.assertEqual(lane_source.read_queue(0, for_portal=True), [])
 
     def test_http_200_without_event_is_uncertain_and_not_replayed(self):
         self.mail()

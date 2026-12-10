@@ -395,20 +395,15 @@ class Store(ScopedLedger):
         return row['result']
 
     def add_decision_alert(self, kind, text, *, uid, addr, mid, source_folder, sender_name='',
-                           research=None, in_transaction=False):
+                           in_transaction=False):
         from .decisions import publish_mail_alert
         mailbox = self._scope()
         # psycopg2 connection context opens a transaction even with autocommit on.
         with (nullcontext() if in_transaction else self.db), self.db.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
             validity = self.uidvalidity(mailbox)
-            ident = publish_mail_alert(cur, mailbox=mailbox, validity=validity,
-                                       uid=uid, addr=addr, mid=mid, kind=kind, text=text,
-                                       source_folder=source_folder, sender_name=sender_name)
-            if ident and research:
-                from .decisions import try_auto_research
-                try_auto_research(cur, mailbox=mailbox, validity=validity, uid=uid, addr=addr,
-                                  mid=mid, decision=ident, **research)
-            return ident
+            return publish_mail_alert(cur, mailbox=mailbox, validity=validity,
+                                      uid=uid, addr=addr, mid=mid, kind=kind, text=text,
+                                      source_folder=source_folder, sender_name=sender_name)
 
     def lock_feedback_incident(self, mailbox, case):
         """Legacy file ingestion may not race or overwrite a research question."""

@@ -4,10 +4,8 @@ from unittest.mock import patch
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 from gap_fixtures import *
 from test_mailbox_isolation import PgIsolation, SqliteIsolation, A, B
-from test_feedback_loop import FeedbackCases, DossierCases
+from test_feedback_loop import FeedbackCases
 from tests.test_payment_deviation import FloorPortalFixture
-_load_dossier = DossierCases.load
-_dossier_row = DossierCases.row
 
 
 def hard_invoice(mid='<hard-next@test>'):
@@ -45,7 +43,7 @@ class CompletionCases:
         r = run(self.s, cfg, raw, uid=2)
         self.assertTrue(r['signals']['hard'])
         self.assertIn(r['signals']['floor'], ('suspicious', 'phishing'))
-        self.assertEqual(len(self.s.pending_escalations()), 1)
+        self.assertEqual(len(self.s.pending_escalations()), 0)
 
     def test_older_positive_feedback_does_not_suppress_raising_dev(self):
         self.queue(); self.assertEqual(self.ingest([self.line()]), 1)
@@ -54,7 +52,7 @@ class CompletionCases:
         with patch('dokimasia.baseline.RELATION_PILOT', 'other-pilot@example.test'):
             r = run(self.s, config(), invoice(mid='<dev-next@test>'), uid=2, baseline=rel)
         self.assertEqual(r['signals']['floor'], 'review')
-        self.assertEqual(len(self.s.pending_escalations()), 1)
+        self.assertEqual(len(self.s.pending_escalations()), 0)
 
 class SqliteCompletion(CompletionCases, unittest.TestCase):
     setUp = SqliteIsolation.setUp
@@ -95,91 +93,6 @@ class PgCompletion(CompletionCases, FloorPortalFixture, unittest.TestCase):
         self.assertTrue(evidence['investigation']['first']['reasons'])
         self.assertEqual(evidence['raises'], detail['evidence']['raises'])
         self.assertEqual(self.s.reputation_get('sender', SENDER), previous)
-
-    def test_exact_queue_hydration_ignores_duplicate_bookkeeping_and_siblings(self):
-        from dokimasia import lane_source
-        self.s.set_uidvalidity(A, 1)
-        self.s.mark_seen(A, 1, '<incident@test>', status='classified', from_addr=SENDER,
-                         subject='original', verdict='safe', confidence=0.87, category='bill', reasons='TEST original')
-        self.s.record_decision_evidence(1, dict(floor='review', payment='TEST'))
-        self.s.mark_seen(A, 2, '<incident@test>', status='duplicate', from_addr=SENDER,
-                         subject='bookkeeping', verdict='duplicate', category='duplicate')
-        self.s.set_uidvalidity(B, 1)
-        self.s.mark_seen(B, 3, '<incident@test>', status='classified', from_addr=SENDER,
-                         subject='sibling', verdict='phishing', category='phishing')
-        self.s.mailbox=A
-        eid=self.s.add_escalation(mailbox=A,uidvalidity=1,uid=1,message_id='<incident@test>',
-            from_addr=SENDER,from_domain=None,subject='',category=None,model_verdict=None,
-            confidence=None,model_reasons=None,campaign=None,campaign_label=None,
-            trigger_reasons='card:TEST explicit human request')
-        self.s._write('UPDATE escalations SET subject=NULL WHERE id=?',(eid,))
-        with patch.object(lane_source,'resolve_dsn',return_value=self.s.dsn):
-            rows=lane_source.read_queue(0)
-        row=next(r for r in rows if r['id']==eid)
-        self.assertEqual(row['subject'],'original')
-        self.assertEqual(row['model_verdict'],'safe')
-        self.assertAlmostEqual(row['confidence'],0.87)
-        self.assertEqual(json.loads(row['decision_evidence'])['floor'],'review')
-        self.assertEqual(row['trigger_reasons'],'card:TEST explicit human request')
-
-class QueueNegatives(unittest.TestCase):
-    def test_mid_only_ambiguous_feedback_never_hides_queued_incidents(self):
-        from contextlib import closing
-        from dokimasia import decision_read, lane_source
-        from dokimasia.store import Store
-        from tests import contract_lane_fixture as lane, test_decisions_pg as pg
-        m = _load_dossier(self)
-        mid = '<incident@test>'
-        answer=dict(mailbox=A,sender=SENDER,message_id=mid,verdict='genuine',dossier='TEST/dossier.md',action='review')
-        with lane.ledger(self) as fixture:
-            dsn = fixture.admin.dsn
-            for mb,uid,status,subject in ((A,1,'classified','TEST exact'), (A,2,'classified','TEST other'),
-                                          (A,3,'duplicate','TEST bookkeeping'), (B,1,'classified','TEST sibling')):
-                fixture.query('''INSERT INTO mail(mailbox,uidvalidity,uid,from_addr,message_id,status,subject,first_seen)
-                                  VALUES(%s,17,%s,%s,%s,%s,%s,%s)''', (mb,uid,SENDER,mid,status,subject,uid))
-            for mb,validity,uid in ((A,17,1), (A,None,None), (B,17,1)):
-                fixture.query('''INSERT INTO escalations(created_at,mailbox,uidvalidity,uid,message_id,
-                    from_addr,status,campaign,trigger_reasons) VALUES(120,%s,%s,%s,%s,%s,'queued','same','TEST binding')''',
-                              (mb,validity,uid,mid,SENDER))
-            before = fixture.query('SELECT to_jsonb(e) FROM escalations e ORDER BY id')
-            with closing(Store(dsn)) as store, tempfile.TemporaryDirectory() as d:
-                store.mailbox = A
-                path = pathlib.Path(d)/'feedback.jsonl'
-                path.write_text(json.dumps(answer)+'\n')
-                self.assertEqual(store.ingest_reputation(str(path)), 0)
-            self.assertEqual(fixture.query('SELECT to_jsonb(e) FROM escalations e ORDER BY id'), before)
-            self.assertEqual(fixture.query('SELECT count(*) FROM ledger_reputation'), [(0,)])
-            with patch.object(lane_source, 'resolve_dsn', return_value=dsn):
-                rows = lane_source.read_queue(110, for_portal=True)
-            self.assertEqual([(r['id'],r['mailbox'],r['uidvalidity'],r['uid'],r['subject']) for r in rows],
-                             [(1,A,17,1,'TEST exact'),(2,A,None,None,None),(3,B,17,1,'TEST sibling')])
-            with patch.object(m,'load_config',side_effect=lambda path: config(next(
-                    mb for mb,expected in m._active_configs().items() if path==expected))), \
-                 patch.object(m,'MAX_ITEMS',4), patch.object(m,'_save_message',return_value='TEST.eml'):
-                rc, listing = lane.cli(m,dsn)
-                self.assertEqual(rc,0)
-                self.assertEqual([line for line in listing.splitlines() if line.startswith('QUEUE:')],
-                                 [f'QUEUE: 1 escalatie (id {i}, campagne same)' for i in (1,2,3)])
-                rc, raw = lane.cli(m,dsn,report=True)
-                self.assertEqual(rc,0)
-            payload = json.loads(raw)
-            self.assertEqual((payload['mailbox'],payload['case'],payload['version']), (A,1,1))
-            self.assertEqual(lane.publish(self,dict(payload,version=2)), 1)
-            self.assertEqual(fixture.query('SELECT count(*) FROM research_ready'), [(0,)])
-            self.assertEqual(lane.publish(self,payload),0)
-            ((ident,),) = fixture.query("SELECT id FROM decision WHERE mailbox=%s AND source_id='1'",(A,))
-            with closing(pg.db('dokimasia_cards')) as conn:
-                detail = decision_read.detail(conn,pg.ACL,pg.ROBIN,ident)
-                self.assertEqual((detail['mailbox'],detail['source_id'],detail['source_version']), (A,'1',1))
-            self.assertEqual(fixture.query('SELECT id,status FROM escalations ORDER BY id'),
-                             [(1,'investigated'),(2,'queued'),(3,'queued')])
-
-    def test_malformed_answer_does_not_abort_queue(self):
-        m=_load_dossier(self)
-        with tempfile.TemporaryDirectory() as d:
-            path=pathlib.Path(d)/'feedback.jsonl'
-            path.write_text(json.dumps(dict(mailbox=A,sender=SENDER,message_id='<x>',verdict=[],dossier='TEST'))+'\n')
-            self.assertEqual(m._already_answered(str(path),A),[])
 
 class DaemonAndLegacy(unittest.TestCase):
     def test_bounded_run_forever_binds_mailbox_and_ingests_even_dark(self):
@@ -227,7 +140,7 @@ class DaemonAndLegacy(unittest.TestCase):
                     self.assertEqual(s.db.execute('SELECT COUNT(*) FROM '+table).fetchone()[0],1)
             finally:s.close()
 
-del PgIsolation, SqliteIsolation, FeedbackCases, DossierCases
+del PgIsolation, SqliteIsolation, FeedbackCases
 if __name__=='__main__':unittest.main(verbosity=2)
 
 from tests.instance_fixture import module_hooks as _inst_hooks

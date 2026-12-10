@@ -128,7 +128,7 @@ class OutboxPg(ProfileFixture, unittest.TestCase):
                 patch.object(classify, 'api_key_from_env', return_value='TEST'), \
                 patch.object(escalation,'contact_decision',side_effect=assess), \
                 patch.object(escalation,'should_escalate',return_value=(False,[])), \
-                patch.object(escalation,'auto_reason',return_value=None), redirect_stdout(io.StringIO()):
+                redirect_stdout(io.StringIO()):
             store.set_uidvalidity(BOX,1)
             if fail:
                 original = store._write
