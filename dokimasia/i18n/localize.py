@@ -270,10 +270,33 @@ def _is_decimal(value: str) -> bool:
     return a.isdigit() and b.isdigit()
 
 
-def _translate_intent(token: str, lang: str) -> str:
-    stripped = token.strip()
+def localize_intent(intent: str, lang: str | None = None) -> str:
+    """Return the localized display label for a canonical or legacy intent key."""
+    from .. import taxonomy
+    stripped = str(intent or "").strip()
+    if not stripped:
+        return ""
+    active = active_language(lang)
+    canon = taxonomy.normalize_intent(stripped)
+    if canon is not None:
+        return lookup("INTENTS", canon, canon, lang=active)
     pair = _INTENT_LABELS.get(stripped.lower())
-    return _pick(pair, lang) if pair else stripped
+    if pair and active != "nl":
+        return _pick(pair, active)
+    return stripped
+
+
+def localize_shape(shape_str: str, lang: str | None = None) -> str:
+    """Localize the intent prefix of a shape signature (`intent|a0l0|txt|in`) while preserving flags."""
+    raw = str(shape_str or "").strip()
+    if not raw or "|" not in raw:
+        return raw
+    head, sep, tail = raw.partition("|")
+    return f"{localize_intent(head, lang=lang)}{sep}{tail}"
+
+
+def _translate_intent(token: str, lang: str) -> str:
+    return localize_intent(token, lang=lang)
 
 
 def _translate_shape_phrases(text: str, lang: str) -> str:

@@ -66,11 +66,14 @@ def validate_all(
     packs_dir: Path = detection_packs.PACKS_DIR,
     custom_saas: list[Path] | None = None,
     custom_tactics: list[Path] | None = None,
+    custom_taxonomy: list[Path] | None = None,
 ) -> dict:
     errors: list[str] = []
     saas_packs: list[dict] = []
     tactic_packs: list[dict] = []
+    taxonomy_packs: list[dict] = []
     seen_tactic_ids: set[str] = set()
+    seen_taxonomy_rules: set[str] = set()
     extra_patterns = _extra_repo_patterns()
 
     pdir = Path(packs_dir)
@@ -102,6 +105,18 @@ def validate_all(
                         "file": str(path),
                         "name": str(data.get("name", "")),
                         "rules": len(rules),
+                    })
+                elif pack_type == "taxonomy":
+                    parsed = detection_packs.validate_taxonomy_pack(data, source=str(path))
+                    for rule in parsed["intent_rules"]:
+                        if rule["name"] in seen_taxonomy_rules:
+                            raise ValueError(f"{path}: duplicate taxonomy rule name {rule['name']!r} across packs")
+                        seen_taxonomy_rules.add(rule["name"])
+                    taxonomy_packs.append({
+                        "file": str(path),
+                        "name": parsed["name"],
+                        "rules": len(parsed["intent_rules"]),
+                        "kind_hint_categories": sorted(parsed["kind_domain_hints"].keys()),
                     })
                 else:
                     errors.append(f"{path}: unknown pack_type {pack_type!r}")
@@ -148,13 +163,38 @@ def validate_all(
         except Exception as exc:
             errors.append(f"{path}: {exc}")
 
+    for cpath in custom_taxonomy or ():
+        path = Path(cpath).expanduser()
+        if not path.is_file():
+            errors.append(f"custom taxonomy pack not found: {path}")
+            continue
+        errors.extend(_scan_file_privacy(path, extra_patterns))
+        try:
+            data = detection_packs._load_structured_file(path)
+            parsed = detection_packs.validate_taxonomy_pack(data, source=str(path))
+            for rule in parsed["intent_rules"]:
+                if rule["name"] in seen_taxonomy_rules:
+                    raise ValueError(f"{path}: duplicate taxonomy rule name {rule['name']!r} across packs")
+                seen_taxonomy_rules.add(rule["name"])
+            taxonomy_packs.append({
+                "file": str(path),
+                "name": parsed["name"],
+                "rules": len(parsed["intent_rules"]),
+                "kind_hint_categories": sorted(parsed["kind_domain_hints"].keys()),
+                "custom": True,
+            })
+        except Exception as exc:
+            errors.append(f"{path}: {exc}")
+
     return {
         "ok": len(errors) == 0,
         "packs_dir": str(pdir),
         "saas_packs": saas_packs,
         "tactic_packs": tactic_packs,
+        "taxonomy_packs": taxonomy_packs,
         "total_saas_entries": sum(p["entries"] for p in saas_packs),
         "total_tactic_rules": sum(p["rules"] for p in tactic_packs),
+        "total_taxonomy_rules": sum(p["rules"] for p in taxonomy_packs),
         "errors": errors,
     }
 
@@ -182,6 +222,13 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional custom tactic rules pack file (.json or .toml); may be repeated",
     )
     ap.add_argument(
+        "--custom-taxonomy",
+        action="append",
+        type=Path,
+        default=[],
+        help="Optional custom taxonomy rules pack file (.json or .toml); may be repeated",
+    )
+    ap.add_argument(
         "--json",
         action="store_true",
         help="Pretty-print JSON summary output",
@@ -192,6 +239,7 @@ def main(argv: list[str] | None = None) -> int:
         packs_dir=args.packs_dir,
         custom_saas=args.custom_saas,
         custom_tactics=args.custom_tactics,
+        custom_taxonomy=args.custom_taxonomy,
     )
     indent = 2 if args.json else None
     print(json.dumps(summary, indent=indent))

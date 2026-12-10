@@ -82,3 +82,13 @@ operator_integrity = false
 [brands]
 packs = ["global"]            # Add "nl" for Dutch banks/government/telecom: ["global", "nl"]
 # custom_file = "/config/brands-custom.toml"
+
+# ---------------------------------------------------------------------------
+# Detection & Relation v2 Taxonomy Packs (optional overrides)
+# ---------------------------------------------------------------------------
+# [detection_packs]
+# saas_packs = ["saas_abuse_global"]
+# tactic_packs = ["tactics_community"]
+# taxonomy_packs = ["taxonomy_global", "taxonomy_nl", "taxonomy_de"]
+# custom_taxonomy_file = "/config/taxonomy-custom.toml"
+

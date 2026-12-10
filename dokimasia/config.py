@@ -210,6 +210,8 @@ class DetectionPacksCfg:
     custom_saas_file: str = ""
     tactic_packs: tuple[str, ...] = ("tactics_community",)
     custom_tactic_file: str = ""
+    taxonomy_packs: tuple[str, ...] = ("taxonomy_global", "taxonomy_nl", "taxonomy_de")
+    custom_taxonomy_file: str = ""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -354,15 +356,21 @@ def _detection_packs(raw: object) -> DetectionPacksCfg:
     tactic_raw = raw.get("tactic_packs", ("tactics_community",))
     if isinstance(tactic_raw, (str, bytes)) or not isinstance(tactic_raw, (list, tuple)) or not all(isinstance(x, str) for x in tactic_raw):
         raise ValueError("[detection_packs].tactic_packs must be a list of strings")
+    taxonomy_raw = raw.get("taxonomy_packs", ("taxonomy_global", "taxonomy_nl", "taxonomy_de"))
+    if isinstance(taxonomy_raw, (str, bytes)) or not isinstance(taxonomy_raw, (list, tuple)) or not all(isinstance(x, str) for x in taxonomy_raw):
+        raise ValueError("[detection_packs].taxonomy_packs must be a list of strings")
     custom_saas = raw.get("custom_saas_file", "")
     custom_tactic = raw.get("custom_tactic_file", "")
-    if not isinstance(custom_saas, str) or not isinstance(custom_tactic, str):
+    custom_taxonomy = raw.get("custom_taxonomy_file", "")
+    if not isinstance(custom_saas, str) or not isinstance(custom_tactic, str) or not isinstance(custom_taxonomy, str):
         raise ValueError("[detection_packs] custom_*_file entries must be strings")
     return DetectionPacksCfg(
         saas_packs=tuple(dict.fromkeys(s.strip().lower() for s in saas_raw if s.strip())),
         custom_saas_file=custom_saas.strip(),
         tactic_packs=tuple(dict.fromkeys(s.strip().lower() for s in tactic_raw if s.strip())),
         custom_tactic_file=custom_tactic.strip(),
+        taxonomy_packs=tuple(dict.fromkeys(s.strip().lower() for s in taxonomy_raw if s.strip())),
+        custom_taxonomy_file=custom_taxonomy.strip(),
     )
 
 
@@ -379,6 +387,8 @@ def effective_detection_packs(cfg: Config) -> DetectionPacksCfg:
                 custom_saas_file=idp.custom_saas_file,
                 tactic_packs=idp.tactic_packs,
                 custom_tactic_file=idp.custom_tactic_file,
+                taxonomy_packs=idp.taxonomy_packs,
+                custom_taxonomy_file=idp.custom_taxonomy_file,
             )
     return dp
 

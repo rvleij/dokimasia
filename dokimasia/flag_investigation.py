@@ -283,12 +283,21 @@ def local(*, report, msg, facts, sig, verdict, relation, payment, vt, history, l
     previous = ((relation or {}).get('shapes_top')
                 or ((relation or {}).get('v2_claims') or {}).get('shapes_top') or [])
     from .baseline import live_shape
+    from .taxonomy import normalize_intent
+
+    def _canon_form(raw_form: str) -> str:
+        head, sep, tail = raw_form.partition('|')
+        if not sep:
+            return raw_form
+        canon = normalize_intent(head)
+        return f'{canon}{sep}{tail}' if canon else raw_form
+
     shape, _ = live_shape(msg, facts['from_addr'], facts['registrable_domain'])
     now = SHAPE.fullmatch(shape or '')
     if not now or now[3] != '1' or not previous:
         return None
     if not all((before := SHAPE.fullmatch(form)) and before[3] == '0'
-               and form.replace('|a'+before[2]+'l0|', '|a'+before[2]+'l1|', 1) == shape
+               and _canon_form(form).replace('|a'+before[2]+'l0|', '|a'+before[2]+'l1|', 1) == shape
                for form, _ in previous):
         return None
     listing = msg.get_all('List-Id', [])

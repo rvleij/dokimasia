@@ -12,7 +12,7 @@ from . import taxonomy
 from .relation_facts import ALLOW, form
 
 MODEL = 'BAAI/bge-m3'
-RECIPE = 'bge-m3:relation-form-v2.1'
+RECIPE = 'bge-m3:relation-form-v2.2'
 EMBED_URL = 'https://api.deepinfra.com/v1/openai/embeddings'
 LABEL_MODEL = 'deepseek-v4-flash'
 LABEL_REASONING_EFFORT = ''
@@ -21,8 +21,62 @@ LABEL_TIMEOUT = 120
 LABEL_TEMPERATURE: float | None = 0.0
 LABEL_COMPLETION_TOKEN_MAX = 65536
 VALID_REASONING_EFFORTS = ('', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')
-LIMITS = {'label':(2,12),'embed':(2,24),'live':(4,24)}
+LIMITS = {'label': (4, 48), 'embed': (2, 24), 'live': (4, 24)}
+LIMIT_MAX = 500
+_LIMIT_ENV_VARS = {
+    'label': ('DOKIMASIA_RELATION_LABEL_LIMIT_HOUR', 'DOKIMASIA_RELATION_LABEL_LIMIT_DAY'),
+    'embed': ('DOKIMASIA_RELATION_EMBED_LIMIT_HOUR', 'DOKIMASIA_RELATION_EMBED_LIMIT_DAY'),
+    'live': ('DOKIMASIA_RELATION_LIVE_LIMIT_HOUR', 'DOKIMASIA_RELATION_LIVE_LIMIT_DAY'),
+}
 DIMS = 1024
+
+
+def _parse_limit_value(raw: object, name: str) -> int:
+    if isinstance(raw, bool):
+        raise ValueError(f'{name} must be an integer in 1..{LIMIT_MAX}, got {raw!r}')
+    if isinstance(raw, int):
+        val = raw
+    elif isinstance(raw, str):
+        text = raw.strip()
+        if not text or not (text.isascii() and text.isdigit()):
+            raise ValueError(f'invalid {name}: {raw!r} (expected integer in 1..{LIMIT_MAX})')
+        val = int(text, 10)
+    else:
+        raise ValueError(f'invalid {name}: {raw!r} (expected integer in 1..{LIMIT_MAX})')
+    if not (1 <= val <= LIMIT_MAX):
+        raise ValueError(f'{name} must be in 1..{LIMIT_MAX}, got {val}')
+    return val
+
+
+def lane_limits(lane: str, *, env=None) -> tuple[int, int]:
+    """Return validated (per_hour, per_day) quota limits for a Relation v2 lane."""
+    if lane not in LIMITS:
+        raise ValueError(f'unknown relation lane: {lane!r}')
+    environ = os.environ if env is None else env
+    default_hour, default_day = LIMITS[lane]
+    hour_var, day_var = _LIMIT_ENV_VARS[lane]
+    raw_hour = environ.get(hour_var, '')
+    raw_day = environ.get(day_var, '')
+    per_hour = (
+        _parse_limit_value(raw_hour, hour_var)
+        if str(raw_hour).strip()
+        else _parse_limit_value(default_hour, f'LIMITS[{lane!r}][0]')
+    )
+    per_day = (
+        _parse_limit_value(raw_day, day_var)
+        if str(raw_day).strip()
+        else _parse_limit_value(default_day, f'LIMITS[{lane!r}][1]')
+    )
+    if per_hour > per_day:
+        raise ValueError(
+            f'invalid limits for lane {lane!r}: per_hour ({per_hour}) must be <= per_day ({per_day})'
+        )
+    return per_hour, per_day
+
+
+def resolved_limits(*, env=None) -> dict[str, tuple[int, int]]:
+    """Return validated (per_hour, per_day) quota limits for all Relation v2 lanes."""
+    return {lane: lane_limits(lane, env=env) for lane in LIMITS}
 
 
 def label_model() -> str:
@@ -188,6 +242,7 @@ def labels(codes, payload, url, key, *, timeout=None, transport=request, metrics
 
 def reserve(cur, lane, live_key=None, *, booking=None):
     """This reservation MUST commit before the caller does any network IO."""
+    limits = lane_limits(lane)
     cur.execute("SELECT pg_try_advisory_xact_lock(824813, %s)", (list(LIMITS).index(lane),))
     if not cur.fetchone()[0]:
         return 'reservering_bezet'
@@ -196,7 +251,7 @@ def reserve(cur, lane, live_key=None, *, booking=None):
             WHERE reserved_at>=date_trunc('day',t.n AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
         FROM relation_call_v2 CROSS JOIN t WHERE lane=%s AND reserved_at>=LEAST(
             t.n-interval '60 minutes', date_trunc('day',t.n AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')''', (lane,))
-    if any(a>=b for a,b in zip(cur.fetchone(),LIMITS[lane])):
+    if any(a>=b for a,b in zip(cur.fetchone(),limits)):
         return 'labelbudget_op' if lane=='label' else 'embeddingbudget_op'
     cur.execute('''INSERT INTO relation_call_v2(lane,live_key) VALUES(%s,%s)
         ON CONFLICT (live_key) DO NOTHING RETURNING id''', (lane,live_key))

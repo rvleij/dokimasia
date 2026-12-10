@@ -18,7 +18,44 @@ PREFIX = re.compile(r'^\s*(?:(?:re|fw|fwd|aw|antw|sv)\s*(?:\[\d+\])?\s*:\s*)+', 
 WORDS = re.compile(r'[^\W\d_]+', re.UNICODE)
 # Only generic single tokens reach a connector. Strip probable addresses, URLs and
 # dotted names before tokenizing, rather than extracting words from their components.
-ALLOW = frozenset('afspraak appointment herinnering reminder vergadering meeting uitnodiging invite levering delivery bevestiging confirmation factuur invoice bestelling order pakket package bericht message update rapport report nieuws newsletter'.split())
+# Curated zero-PII multilingual vocabulary (EN + NL + DE) covering all 15 canonical intents.
+ALLOW = frozenset((
+    # Billing & payments
+    'invoice', 'factuur', 'rechnung', 'payment', 'betaling', 'zahlung',
+    'receipt', 'kwitantie', 'quittung', 'refund', 'credit', 'statement',
+    'overzicht', 'abrechnung', 'reminder', 'herinnering', 'mahnung',
+    'quote', 'offerte', 'angebot', 'subscription', 'abonnement',
+    # Orders & shipping
+    'order', 'bestelling', 'bestellung', 'delivery', 'levering', 'lieferung',
+    'package', 'pakket', 'paket', 'shipment', 'shipping', 'verzending',
+    'versand', 'tracking', 'return', 'retour', 'retoure',
+    # Scheduling & appointments
+    'appointment', 'afspraak', 'termin', 'meeting', 'vergadering',
+    'invitation', 'invite', 'uitnodiging', 'einladung', 'confirmation',
+    'bevestiging', 'bestätigung', 'cancellation', 'annulering', 'stornierung',
+    'booking', 'reservation', 'reservering', 'reservierung', 'schedule',
+    'rooster', 'ticket',
+    # Insurance, government, health, education, work, housing, clubs
+    'policy', 'polis', 'insurance', 'verzekering', 'versicherung', 'claim',
+    'tax', 'belasting', 'steuer', 'declaration', 'aangifte',
+    'result', 'uitslag', 'resultaat', 'ergebnis', 'report', 'rapport', 'bericht',
+    'school', 'schule', 'course', 'exam', 'grade',
+    'vacancy', 'vacature', 'application', 'sollicitatie', 'bewerbung',
+    'interview', 'contract', 'vertrag', 'salary', 'salaris', 'gehalt', 'payslip',
+    'membership', 'lidmaatschap', 'mitgliedschaft', 'association', 'vereniging',
+    'verein', 'club', 'board', 'agenda', 'minutes', 'notulen',
+    'maintenance', 'onderhoud', 'rent', 'huur', 'miete', 'service',
+    'utilities', 'nebenkosten',
+    'doctor', 'huisarts', 'arzt', 'clinic', 'kliniek', 'klinik',
+    'hospital', 'ziekenhuis', 'krankenhaus', 'pharmacy', 'apotheek', 'apotheke',
+    'prescription', 'recept', 'rezept', 'patient', 'health', 'zorg', 'gesundheit',
+    # Notifications & newsletters
+    'notification', 'melding', 'benachrichtigung', 'alert', 'security',
+    'beveiliging', 'sicherheit', 'login', 'verification', 'verify',
+    'update', 'message', 'newsletter', 'nieuwsbrief', 'nieuws', 'news',
+    'digest', 'promo', 'offer', 'aanbieding', 'sale', 'discount', 'korting',
+    'rabatt',
+))
 
 
 def normalise(subject):

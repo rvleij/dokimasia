@@ -34,7 +34,13 @@ def modules(names):
     return ['dokimasia/'+n+'.py' for n in names.split()]
 
 BRAND_PACKS = ['dokimasia/brands/global.json', 'dokimasia/brands/nl.json']
-DETECTION_PACKS = ['dokimasia/packs/saas_abuse_global.json', 'dokimasia/packs/tactics_community.json']
+DETECTION_PACKS = [
+    'dokimasia/packs/saas_abuse_global.json',
+    'dokimasia/packs/tactics_community.json',
+    'dokimasia/packs/taxonomy_global.json',
+    'dokimasia/packs/taxonomy_nl.json',
+    'dokimasia/packs/taxonomy_de.json',
+]
 I18N_MODULES = modules('i18n/__init__ i18n/en i18n/nl i18n/de i18n/localize')
 TACTIC_PACKS = ['deploy/tactics/global-en.json', 'deploy/tactics/nl.json']
 NOTIFY_MODULES = modules('notify/__init__ notify/base notify/matrix notify/ntfy notify/webhook notify/telegram notify/none')
@@ -42,11 +48,12 @@ DAEMON = modules('__init__ instance runner migrate decisions decision_access dec
 SCHEDULED = ['scripts/'+n for n in ('dokimasia-healthcheck-cron.py','dokimasia-deploy-watch.py','baseline_update.py','baseline_relation_tick.py','backfill_conversation_profiles.py','tactic_learn_tick.py','public_intel_sync.py','weekly_calibration_report.py','dokimasia-digest.py','dokimasia-silence-check.py')]
 RELATION_CODE = modules('relation_live relation_projection relation_embeddings relation_facts')
 BASELINE_MIGRATION = 'deploy/sql/001-baseline.sql'
+TAXONOMY_MIGRATION = 'deploy/sql/002-universal-taxonomy-intents.sql'
 REVIEW_V3_MIGRATION = BASELINE_MIGRATION
 PROFILE_MANUAL_MIGRATION = BASELINE_MIGRATION
-PROFILE_ASSETS = [BASELINE_MIGRATION]
+PROFILE_ASSETS = [BASELINE_MIGRATION, TAXONOMY_MIGRATION]
 DAEMON += modules('review_feedback profile_observation profile_learning profile_actions profile_behavior tactic_memory rdap clawback public_intel tone conversation imap_context backfill passive_intel investigator investigator_worker web_verify a2a_client sent_watch') + PROFILE_ASSETS + RELATION_CODE
-PORTAL_ASSETS = ['dokimasia/decision-confirm.js', BASELINE_MIGRATION] + modules('profile_actions profile_observation portal_read portal_pages cluster_status integrity') + RELATION_CODE
+PORTAL_ASSETS = ['dokimasia/decision-confirm.js', BASELINE_MIGRATION, TAXONOMY_MIGRATION] + modules('profile_actions profile_observation portal_read portal_pages cluster_status integrity') + RELATION_CODE
 PLUMBING = sorted(set(DAEMON + NOTIFY_MODULES + modules('ops decision_notices lane_source matrix_send silence cards card_server decision_access decisions decision_csrf decision_pages decision_read tier3_cards typed_feedback watchdog healthcheck integrity release_auth deployed relation_worker') + PORTAL_ASSETS + SCHEDULED + ['deploy/public-tactics.json', *TACTIC_PACKS] + ['scripts/'+n+'.py' for n in ('baseline_harvest','rebuild_derived')]))
 COMPONENTS = {
     'daemon': {'currency':'strict','files':sorted(set(DAEMON)),'entrypoints':['dokimasia/main.py', 'dokimasia/runner.py']},

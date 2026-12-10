@@ -296,8 +296,12 @@ class RelationBlockTest(unittest.TestCase):
         self.assertNotIn("Eerder contact", prompt)
         self.assertIn("Relatie (eigen meting): leverancier, bekend sinds 2025-11 "
                       "— 40 in / 0 uit, nog geen antwoord", prompt)
-        self.assertIn("vormen: factuur (38x), factuur (2x)", prompt)
+        self.assertIn("vormen: invoice (38x), invoice (2x)", prompt)
         self.assertIn("afwijkingen: nieuwe intentie, nieuwe vorm", prompt)
+        self.assertIn("vormen: factuur (38x), factuur (2x)",
+                      classify.relation_block(self.SUPPLIER, lang="nl"))
+        self.assertIn("vormen: Rechnung (38x), Rechnung (2x)",
+                      classify.relation_block(self.SUPPLIER, lang="de"))
 
     def test_the_clause_is_always_the_last_line_of_the_block(self):
         block = classify.relation_block(self.SUPPLIER)

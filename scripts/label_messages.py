@@ -197,8 +197,9 @@ class LabelWriter:
                     continue
                 entry = mix[(mailbox, addr)]
                 entry["vol"].add(mid)
-                if intent in taxonomy.INTENT_SET:
-                    entry["intents"][intent] += 1
+                canon = taxonomy.normalize_intent(intent)
+                if canon is not None:
+                    entry["intents"][canon] += 1
         for entry in mix.values():
             entry["vol"] = len(entry["vol"])
         return dict(mix)
@@ -356,8 +357,9 @@ def run(store, *, mailboxes: list[str] | None, relabel: bool = False,
             if not answer:
                 report["model_errors"] += 1
                 continue
-            intent, conf, why, tin, tout = answer
-            if intent not in taxonomy.INTENT_SET:
+            raw_intent, conf, why, tin, tout = answer
+            intent = taxonomy.normalize_intent(raw_intent)
+            if intent is None:
                 report["model_errors"] += 1
                 continue
             pending.append(dict(

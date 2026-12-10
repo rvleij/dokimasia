@@ -24,10 +24,21 @@ MODULE = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(MODULE)
 
 EXPECTED_INTENTS = (
-    "factuur", "betaalverzoek", "bestelling/verzending", "afspraak",
-    "uitslag/resultaat", "polis/verzekering", "overheid/belasting",
-    "school/studie", "werk/vacature", "melding/notificatie",
-    "nieuwsbrief/marketing", "persoonlijk", "vve", "vliegclub", "zorg",
+    "invoice",
+    "payment_request",
+    "order/delivery",
+    "appointment",
+    "result/statement",
+    "insurance/policy",
+    "government/tax",
+    "education",
+    "work/recruiting",
+    "notification",
+    "newsletter/marketing",
+    "personal",
+    "housing/property",
+    "club/association",
+    "healthcare",
 )
 EXPECTED_KINDS = (
     "familie", "vrienden", "collega", "leverancier", "financieel", "overheid",
@@ -56,6 +67,25 @@ class LockedVocabularyTest(unittest.TestCase):
         self.assertEqual(len(set(taxonomy.INTENTS)), len(EXPECTED_INTENTS),
                          "duplicate labels in the tuple")
 
+    def test_legacy_intent_map_and_normalize_intent_are_complete_and_deterministic(self):
+        self.assertEqual(len(taxonomy.LEGACY_INTENT_MAP), 15)
+        self.assertEqual(set(taxonomy.LEGACY_INTENT_MAP.values()), set(taxonomy.INTENTS))
+        for old, canonical in taxonomy.LEGACY_INTENT_MAP.items():
+            self.assertEqual(taxonomy.normalize_intent(old), canonical)
+            self.assertEqual(taxonomy.normalize_intent(old.upper()), canonical)
+            self.assertEqual(taxonomy.normalize_intent(canonical), canonical)
+        self.assertIsNone(taxonomy.normalize_intent(None))
+        self.assertIsNone(taxonomy.normalize_intent("unknown_intent"))
+        self.assertIsNone(taxonomy.normalize_intent(""))
+
+    def test_i18n_catalogs_cover_all_15_intents_in_en_nl_and_de(self):
+        from dokimasia import i18n
+        for lang in ("en", "nl", "de"):
+            cat = i18n.catalog(lang).get("INTENTS") or {}
+            self.assertEqual(set(cat.keys()), set(taxonomy.INTENTS), f"missing/extra INTENTS in {lang}")
+            for intent in taxonomy.INTENTS:
+                self.assertTrue(str(cat[intent]).strip(), f"empty {lang} label for {intent}")
+
     def test_the_contact_kinds_are_exactly_the_agreed_list(self):
         self.assertEqual(taxonomy.CONTACT_KINDS, EXPECTED_KINDS)
         self.assertEqual(len(set(taxonomy.CONTACT_KINDS)), len(taxonomy.CONTACT_KINDS))
@@ -63,6 +93,8 @@ class LockedVocabularyTest(unittest.TestCase):
     def test_assert_intent_rejects_a_label_outside_the_locked_list(self):
         with self.assertRaises(ValueError):
             taxonomy.assert_intent("facturen")
+        with self.assertRaises(ValueError):
+            taxonomy.assert_intent("factuur")
         for label in taxonomy.INTENTS:
             self.assertEqual(taxonomy.assert_intent(label), label)
 
@@ -78,36 +110,36 @@ class RuleFixtureTest(unittest.TestCase):
     the 15 labels, plus the deliberate conflicts that keep rule order honest."""
 
     FIXTURES = {
-        "factuur": msg("uw factuur van abn amro nr", "info@abn-amro.example.nl",
-                       dom="abn-amro.example.nl", has_attach=True),
-        "betaalverzoek": msg("tikkie van wilma euro", "notificatie@tikkie.nl",
-                             dom="tikkie.nl"),
-        "bestelling/verzending": msg("je pakket is bezorgd", "noreply@bol.com",
-                                     dom="bol.com"),
-        "afspraak": msg("bevestiging van je reservering", "afspraken@ezorg.nl",
-                        dom="ezorg.nl"),
-        "uitslag/resultaat": msg("uitslag van je praktijkexamen", "verzend@cbr.nl",
-                                 dom="cbr.nl"),
-        "polis/verzekering": msg("uw premie en polis voor", "polis@onvz.nl",
-                                 dom="onvz.nl"),
-        "overheid/belasting": msg("aanslagbox belasting en toeslag", "noreply@belastingdienst.nl",
-                                  dom="belastingdienst.nl"),
-        "school/studie": msg("oudergesprek groep leerling", "noreply@magister.net",
-                             dom="magister.net"),
-        "werk/vacature": msg("vacature voor een nieuwe functie", "jobs@vacature.nl",
-                             dom="vacature.nl"),
-        "melding/notificatie": msg("er is een nieuw bericht", "no-reply@service.example",
-                                   dom="service.example"),
-        "nieuwsbrief/marketing": msg("weekend korting op hele collectie",
-                                     "nieuwsbrief@e.nelson.nl", dom="e.nelson.nl"),
-        "persoonlijk": msg("wat zullen we zaterdag doen", "partner@example.com",
-                           dom="example.com"),
-        "vve": msg("servicekosten kwartaal en vergadering", "so@vve.example.nl",
-                   dom="vve.example.nl"),
-        "vliegclub": msg("rooster voor volgende week", "no-reply@m.aviatize.com",
-                         dom="aviatize.com"),
-        "zorg": msg("informatie over uw apotheek", "zorg@ezorg.nl",
-                    dom="ezorg.nl"),
+        "invoice": msg("uw factuur van bank nr", "info@bank.example.nl",
+                       dom="bank.example.nl", has_attach=True),
+        "payment_request": msg("tikkie van vriend euro", "notificatie@tikkie.nl",
+                               dom="tikkie.nl"),
+        "order/delivery": msg("je pakket is bezorgd", "noreply@bol.com",
+                              dom="bol.com"),
+        "appointment": msg("bevestiging van je reservering", "afspraken@clinic.example",
+                           dom="clinic.example"),
+        "result/statement": msg("uitslag van je praktijkexamen", "verzend@cbr.nl",
+                                dom="cbr.nl"),
+        "insurance/policy": msg("uw premie en polis voor", "polis@verzekeraar.example",
+                                dom="verzekeraar.example"),
+        "government/tax": msg("aanslagbox belasting en toeslag", "noreply@belastingdienst.nl",
+                              dom="belastingdienst.nl"),
+        "education": msg("oudergesprek groep leerling", "noreply@magister.net",
+                         dom="magister.net"),
+        "work/recruiting": msg("vacature voor een nieuwe functie", "jobs@vacature.nl",
+                               dom="vacature.nl"),
+        "notification": msg("er is een nieuw bericht", "no-reply@service.example",
+                            dom="service.example"),
+        "newsletter/marketing": msg("weekend korting op hele collectie",
+                                    "nieuwsbrief@shop.example.nl", dom="shop.example.nl"),
+        "personal": msg("wat zullen we zaterdag doen", "partner@example.com",
+                        dom="example.com"),
+        "housing/property": msg("servicekosten kwartaal vve", "beheer@vve.example.nl",
+                                dom="vve.example.nl"),
+        "club/association": msg("lidmaatschap en contributie sportclub", "info@vereniging.example.nl",
+                                dom="vereniging.example.nl"),
+        "healthcare": msg("informatie over uw apotheek", "info@apotheek.example.nl",
+                          dom="apotheek.example.nl"),
     }
 
     def setUp(self):
@@ -131,56 +163,56 @@ class RuleFixtureTest(unittest.TestCase):
         self.assertIsNone(taxonomy.rule_intent(
             msg("something entirely different today", "hello@melrobbins.com")))
 
-    def test_factuur_without_an_attachment_stays_a_model_question(self):
-        """'factuur|invoice|nota' + attachment is the agreed rule; without one the model
+    def test_invoice_without_an_attachment_stays_a_model_question(self):
+        """'factuur|invoice|rechnung|nota' + attachment is the agreed rule; without one the model
         decides (e.g. an invoice rendered inline in the body)."""
         hit = taxonomy.rule_intent(msg("uw factuur van abn amro", "info@abn-amro.nl",
                                        dom="abn-amro.nl", has_attach=False))
-        self.assertTrue(hit is None or hit[0] != "factuur",
-                        f"without an attachment this must not be a factuur rule: {hit}")
+        self.assertTrue(hit is None or hit[0] != "invoice",
+                        f"without an attachment this must not be an invoice rule: {hit}")
 
-    def test_bevestiging_bestelling_wins_over_afspraak(self):
+    def test_bevestiging_bestelling_wins_over_appointment(self):
         hit = taxonomy.rule_intent(msg("bevestiging van je bestelling", "info@shop.nl",
                                        dom="shop.nl"))
-        self.assertEqual(hit, ("bestelling/verzending", "bestelling-subject"))
+        self.assertEqual(hit, ("order/delivery", "order-delivery-subject-nl"))
 
     def test_household_sender_beats_machine_rules(self):
         self.assertEqual(taxonomy.rule_intent(msg("digest", "nextcloud@example.com",
                                                   dom="example.com")),
-                         ("melding/notificatie", "internal-machine"))
+                         ("notification", "internal-machine"))
         self.assertEqual(taxonomy.rule_intent(msg("digest", "robin@example.com",
-                                                  dom="example.com"))[0], "persoonlijk")
+                                                  dom="example.com"))[0], "personal")
         self.assertEqual(taxonomy.rule_intent(msg("gezellig eten straks",
                                                   "partner.doe@ziggo.nl", dom="ziggo.nl"))[0],
-                         "persoonlijk")
+                         "personal")
 
     def test_duo_and_cak_are_word_boundary_but_compounds_substring(self):
         self.assertEqual(taxonomy.rule_intent(msg("duo toeslag brief", "noreply@duo.nl",
-                                                  dom="duo.nl"))[0], "overheid/belasting")
+                                                  dom="duo.nl"))[0], "government/tax")
         self.assertEqual(taxonomy.rule_intent(msg("gemeentebelasting aanslag",
                                                   "noreply@haarlem.nl",
                                                   dom="haarlem.nl"))[0],
-                         "overheid/belasting")
+                         "government/tax")
 
-    def test_list_id_and_norepy_hints_map_into_the_two_agreed_buckets(self):
+    def test_list_id_and_noreply_hints_map_into_the_two_agreed_buckets(self):
         self.assertEqual(taxonomy.rule_intent(msg("a topic you follow",
                                                   "list@lists.example.org",
                                                   dom="lists.example.org",
                                                   is_list=True))[0],
-                         "nieuwsbrief/marketing")
+                         "newsletter/marketing")
         self.assertEqual(taxonomy.rule_intent(msg("status update", "noreply@x.example",
                                                   dom="x.example"))[0],
-                         "melding/notificatie")
+                         "notification")
 
     def test_domain_suffix_rules_require_exact_or_dot_boundary(self):
         # Exact domains and legitimate dot-prefixed subdomains match
         for dom, expected in (
-            ("kiva.org", ("melding/notificatie", "kiva-domein")),
-            ("mail.kiva.org", ("melding/notificatie", "kiva-domein")),
-            ("imdb.com", ("nieuwsbrief/marketing", "media-digest-domein")),
-            ("m.imdb.com", ("nieuwsbrief/marketing", "media-digest-domein")),
-            ("overheid.nl", ("overheid/belasting", "overheid-domein")),
-            ("mijn.overheid.nl", ("overheid/belasting", "overheid-domein")),
+            ("kiva.org", ("notification", "kiva-domain")),
+            ("mail.kiva.org", ("notification", "kiva-domain")),
+            ("imdb.com", ("newsletter/marketing", "media-digest-domain")),
+            ("m.imdb.com", ("newsletter/marketing", "media-digest-domain")),
+            ("overheid.nl", ("government/tax", "government-domain-nl")),
+            ("mijn.overheid.nl", ("government/tax", "government-domain-nl")),
         ):
             with self.subTest(match_dom=dom):
                 self.assertEqual(
@@ -193,6 +225,23 @@ class RuleFixtureTest(unittest.TestCase):
                 self.assertIsNone(
                     taxonomy.rule_intent(msg("hello there", f"hello@{lookalike_dom}", dom=lookalike_dom)),
                 )
+
+    def test_german_and_english_pack_rules_work_out_of_the_box(self):
+        self.assertEqual(
+            taxonomy.rule_intent(msg("ihre rechnung januar", "billing@shop.example",
+                                     dom="shop.example", has_attach=True)),
+            ("invoice", "invoice-attach-de"),
+        )
+        self.assertEqual(
+            taxonomy.rule_intent(msg("steuerbescheid finanzamt", "info@amt.example",
+                                     dom="amt.example")),
+            ("government/tax", "government-tax-subject-de"),
+        )
+        self.assertEqual(
+            taxonomy.rule_intent(msg("your monthly invoice", "billing@vendor.example",
+                                     dom="vendor.example", has_attach=True)),
+            ("invoice", "invoice-attach-global"),
+        )
 
 
 class ShapeTest(unittest.TestCase):
@@ -207,10 +256,12 @@ class ShapeTest(unittest.TestCase):
                         self.assertIn(f"a{int(has_attach)}l{int(is_list)}", s)
                         self.assertIn("|" + ("rp" if is_reply else "in"), s)
 
-    def test_shape_is_deterministic_and_stable_across_calls(self):
-        first = taxonomy.shape("factuur", True, False, False)
-        self.assertEqual(first, taxonomy.shape("factuur", True, False, False))
-        self.assertEqual(first, "factuur|a1l0|att|in")
+    def test_shape_is_deterministic_and_normalizes_legacy_dutch_intents(self):
+        first = taxonomy.shape("invoice", True, False, False)
+        self.assertEqual(first, taxonomy.shape("invoice", True, False, False))
+        self.assertEqual(first, "invoice|a1l0|att|in")
+        self.assertEqual(taxonomy.shape("factuur", True, False, False), "invoice|a1l0|att|in")
+        self.assertEqual(taxonomy.shape("vve", False, False, False), "housing/property|a0l0|txt|in")
 
     def test_an_unknown_intent_degrades_without_crashing(self):
         self.assertEqual(taxonomy.shape("mystery", False, False, False),
@@ -228,10 +279,10 @@ class KindLadderTest(unittest.TestCase):
             ("familie", "partner@example.com", "example.com", 40),
             ("familie", "partner.doe@icloud.com", "icloud.com", 11),
             ("collega", "jane@example.com", "example.com", 100),
-            ("zorg", "service@onvz.nl", "onvz.nl", 17),
+            ("zorg", "service@stadsapotheek.nl", "stadsapotheek.nl", 17),
             ("overheid", "noreply@belastingdienst.nl", "belastingdienst.nl", 30),
             ("school", "noreply@magister.net", "magister.net", 109),
-            ("vereniging", "noreply@login.vliegclub-flevo.nl", "vliegclub-flevo.nl", 80),
+            ("vereniging", "noreply@sportclub-delta.nl", "sportclub-delta.nl", 80),
             ("financieel", "no-reply@revolut.com", "revolut.com", 56),
         ]
         seen = set()
@@ -248,31 +299,37 @@ class KindLadderTest(unittest.TestCase):
         self.assertEqual(
             taxonomy.kind_from_rules(dict(
                 addr="nieuwsbrief@shop.example", dom="shop.example", vol=5,
-                intent_mix={"nieuwsbrief/marketing": 4, "melding/notificatie": 1}))[0],
+                intent_mix={"newsletter/marketing": 4, "notification": 1}))[0],
             "nieuwsbrief")
         self.assertEqual(
             taxonomy.kind_from_rules(dict(
                 addr="noreply@shop.example", dom="shop.example", vol=6,
-                intent_mix={"bestelling/verzending": 4, "factuur": 1,
-                            "melding/notificatie": 1}))[0],
+                intent_mix={"order/delivery": 4, "invoice": 1,
+                            "notification": 1}))[0],
             "leverancier")
+        # Legacy Dutch intent_mix keys still normalize cleanly
+        self.assertEqual(
+            taxonomy.kind_from_rules(dict(
+                addr="beheer@example.org", dom="example.org", vol=4,
+                intent_mix={"vve": 3, "factuur": 1}))[0],
+            "vereniging")
 
     def test_small_volume_goes_to_the_model_not_to_a_mistaken_kind(self):
         self.assertIsNone(taxonomy.kind_from_rules(dict(
             addr="nieuwsbrief@shop.example", dom="nieuws.example", vol=2,
-            intent_mix={"nieuwsbrief/marketing": 2})))
+            intent_mix={"newsletter/marketing": 2})))
 
     def test_leftovers_are_the_model_queue(self):
         self.assertIsNone(taxonomy.kind_from_rules(dict(
             addr="friend@example.net", dom="hotmail.com", vol=37,
-            intent_mix={"persoonlijk": 37})))
+            intent_mix={"personal": 37})))
 
     def test_overheid_domain_suffix_requires_exact_or_dot_boundary(self):
         for dom in ("overheid.nl", "mijn.overheid.nl"):
             with self.subTest(match_dom=dom):
                 self.assertEqual(
                     taxonomy.kind_from_rules(dict(addr=f"info@{dom}", dom=dom, vol=5, intent_mix={})),
-                    ("overheid", "overheid-domein"),
+                    ("overheid", "government-domain"),
                 )
         for lookalike_dom in ("fake-overheid.nl", "mijn-overheid.nl"):
             with self.subTest(lookalike_dom=lookalike_dom):
@@ -357,19 +414,19 @@ class FakeStore:
         return [(c["kind"], c["kind_source"]) for c in self.contact_rows]
 
 
-def fake_model_factory(intent="nieuwsbrief/marketing", kind="vrienden"):
+def fake_model_factory(intent="newsletter/marketing", kind="vrienden"):
     calls = {"intent": 0, "kind": 0}
     prompts: list[dict] = []
 
     def intent_model(facts):
         calls["intent"] += 1
         prompts.append(facts)
-        return intent, 0.8, "korte reden", 900, 120
+        return intent, 0.8, "short reason", 900, 120
 
     def kind_model(facts):
         calls["kind"] += 1
         prompts.append(facts)
-        return kind, 0.9, "korte reden", 450, 60
+        return kind, 0.9, "short reason", 450, 60
 
     return intent_model, kind_model, calls, prompts
 
@@ -387,9 +444,9 @@ class RunOrchestrationTest(unittest.TestCase):
         m_model = msg("something entirely different today", "hello@melrobbins.com",
                       dom="melrobbins.com", mid="<m2@x>")
         m_prelabeled = msg("afspraak huisarts", "huisarts@x.nl", dom="x.nl",
-                           intent="zorg", mid="<m3@x>")
+                           intent="healthcare", mid="<m3@x>")
         mixes = {(ROBIN, "friend@example.net"):
-                 {"vol": 5, "intents": {"persoonlijk": 5}}}
+                 {"vol": 5, "intents": {"personal": 5}}}
         contacts = [
             dict(mailbox=ROBIN, addr="partner@example.com", dom="example.com", in_n=40,
                  out_n=0, kind="onbekend", kind_source="harvest"),
@@ -409,8 +466,8 @@ class RunOrchestrationTest(unittest.TestCase):
         report = MODULE.run(store, mailboxes=[ROBIN], model=intent_model,
                             kind_model=kind_model)
         labelled = {m["mid"]: m for m in store.messages}
-        self.assertEqual(labelled["<m1@x>"]["intent"], "factuur")
-        self.assertEqual(labelled["<m1@x>"]["intent_source"], "rule:factuur-bijlage")
+        self.assertEqual(labelled["<m1@x>"]["intent"], "invoice")
+        self.assertEqual(labelled["<m1@x>"]["intent_source"], "rule:invoice-attach-nl")
         self.assertEqual(labelled["<m2@x>"]["intent_source"], "model")
         self.assertEqual(calls["intent"], 1)          # m3 already had an intent
         self.assertEqual(report["rules_labeled"], 1)
@@ -424,9 +481,9 @@ class RunOrchestrationTest(unittest.TestCase):
         MODULE.run(store, mailboxes=[ROBIN], model=intent_model, kind_model=kind_model)
         shapes = {m["mid"]: m.get("shape") for m in store.messages}
         self.assertEqual(shapes["<m1@x>"],
-                         taxonomy.shape("factuur", True, False, False))
+                         taxonomy.shape("invoice", True, False, False))
         self.assertEqual(shapes["<m2@x>"],
-                         taxonomy.shape("nieuwsbrief/marketing", False, False, False))
+                         taxonomy.shape("newsletter/marketing", False, False, False))
         # the pre-labelled row is outside the queue: its shape is untouched by this run
         self.assertIsNone(shapes["<m3@x>"])
 
@@ -468,18 +525,18 @@ class RunOrchestrationTest(unittest.TestCase):
     def test_relabel_reruns_rules_first_then_model(self):
         store, *_ = self.make_store()
         self.assertEqual(next(m for m in store.messages
-                              if m["mid"] == "<m3@x>")["intent"], "zorg")
+                              if m["mid"] == "<m3@x>")["intent"], "healthcare")
         intent_model, kind_model, calls, prompts = fake_model_factory(
-            intent="persoonlijk")
+            intent="personal")
         MODULE.run(store, mailboxes=[ROBIN], model=intent_model,
                    kind_model=kind_model, max_calls=500, relabel=True)
         m_pre = next(m for m in store.messages if m["mid"] == "<m3@x>")
         # relabel respects the SAME order as a first run: rules first
-        # ('afspraak huisarts' is the afspraak-subject rule's business), model second.
-        self.assertEqual(m_pre["intent"], "afspraak")
-        self.assertEqual(m_pre["intent_source"], "rule:afspraak-subject")
+        # ('afspraak huisarts' is the appointment rule's business), model second.
+        self.assertEqual(m_pre["intent"], "appointment")
+        self.assertEqual(m_pre["intent_source"], "rule:appointment-subject-nl")
         m2 = next(m for m in store.messages if m["mid"] == "<m2@x>")
-        self.assertEqual(m2["intent"], "persoonlijk")
+        self.assertEqual(m2["intent"], "personal")
         self.assertEqual(m2["intent_source"], "model")
 
     def test_a_rule_run_never_burns_model_calls(self):
@@ -558,8 +615,8 @@ class SqlGuardTest(unittest.TestCase):
         canary_body = "CANARY-BODY-9f2a71"
         canary_subject = "CANARY-SUBJECT-full-geheim-onderwerp"
         params = MODULE.msg_label_params([dict(
-            mid="<c@x>", intent="persoonlijk", intent_source="model",
-            intent_conf=0.9, intent_why="korte reden", intent_tokens_in=900,
+            mid="<c@x>", intent="personal", intent_source="model",
+            intent_conf=0.9, intent_why="short reason", intent_tokens_in=900,
             intent_tokens_out=120, shape="i=…", body=canary_body,
             subject=canary_subject, raw="extra")])
         flat = ",".join(str(v) for row in params for v in row)
@@ -592,6 +649,9 @@ class PrivacyPromptTest(unittest.TestCase):
                      body=f"Geheime tekst {canary} in het bericht")
         prompt = taxonomy.intent_user_prompt(facts)
         self.assertIn(canary, prompt)              # allowed: content sent to the model
+        self.assertIn("Sender:", prompt)
+        for label in taxonomy.INTENTS:
+            self.assertIn(label, taxonomy.INTENT_SYSTEM)
         store = FakeStore([], [])
         params = MODULE.msg_label_params([])       # nothing but provenance ever written
         flat = ",".join(str(v) for row in params for v in row)
@@ -656,7 +716,7 @@ class TaxonomyPostgresTest(unittest.TestCase):
                     "has_attach, is_list, direction, in_reply_to, intent) VALUES"
                     "(%s, now(), %s, %s, %s, true, false, 'i', '', NULL),"
                     "(%s, now(), %s, %s, %s, false, false, 'i', '', NULL),"
-                    "(%s, now(), %s, %s, %s, false, false, 'i', '', 'zorg')",
+                    "(%s, now(), %s, %s, %s, false, false, 'i', '', 'healthcare')",
                     (self.seed_mid1, "info@abn-amro.example.nl",
                      "abn-amro.example.nl", "uw factuur nr",
                      self.seed_mid2, "hello@melrobbins.com", "melrobbins.com",
@@ -718,12 +778,12 @@ class TaxonomyPostgresTest(unittest.TestCase):
         rows = {r[0]: r for r in self.db_rows(
             f'SELECT mid, intent, intent_source, intent_conf, intent_why, '
             f'intent_tokens_in, intent_tokens_out, shape FROM "{self.schema}".msg')}
-        self.assertEqual(rows[self.seed_mid1][1], "factuur")
-        self.assertEqual(rows[self.seed_mid1][2], "rule:factuur-bijlage")
+        self.assertEqual(rows[self.seed_mid1][1], "invoice")
+        self.assertEqual(rows[self.seed_mid1][2], "rule:invoice-attach-nl")
         self.assertIsNone(rows[self.seed_mid1][3])
         self.assertEqual(rows[self.seed_mid2][2], "model")
         self.assertEqual(rows[self.seed_mid2][3], 0.8)
-        self.assertEqual(rows[self.seed_mid2][4], "korte reden")
+        self.assertEqual(rows[self.seed_mid2][4], "short reason")
         self.assertEqual(rows[self.seed_mid2][5], 900)
         self.assertEqual(rows[self.seed_mid2][6], 120)
         self.assertIsNotNone(rows[self.seed_mid1][7])

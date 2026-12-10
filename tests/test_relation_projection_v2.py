@@ -103,8 +103,8 @@ class Projection(unittest.TestCase):
     def test_input_allowlist_and_runtime_registry(self):
         features,_=F.header_form('RE: RobinPrivate delivery Invoice@example.test update.example',PEER,
             'example.test','text/plain',False,False,'i')
-        value,_=E.embedding_input('factuur',features)
-        self.assertEqual(value,'factuur|a0l0|txt|in delivery')
+        value,_=E.embedding_input('invoice',features)
+        self.assertEqual(value,'invoice|a0l0|txt|in delivery')
         with self.assertRaises(ValueError):
             E.vector([0]*1024)
         with self.assertRaises(ValueError):
@@ -154,7 +154,7 @@ class Loop(unittest.TestCase):
             return dict(data=[dict(index=i,embedding=[1.0]+[0.0]*1023) for i in range(len(payload['input']))])
         rows=json.loads(payload['messages'][1]['content'].split(': ')[-1])
         return dict(usage=dict(prompt_tokens=400,completion_tokens=20),choices=[dict(finish_reason='stop',
-            message=dict(content=json.dumps(dict(items=[[r[0],taxonomy.INTENTS.index('persoonlijk'),.95] for r in rows]))) )])
+            message=dict(content=json.dumps(dict(items=[[r[0],taxonomy.INTENTS.index('personal'),.95] for r in rows]))) )])
 
     def get_claims(self, addr=PEER):
         with self.db,self.db.cursor(cursor_factory=RealDictCursor) as cur:
@@ -504,7 +504,7 @@ class Daemon(p2.pg.ProfileFixture, unittest.TestCase):
         self.assertNotIn('relation_context_v2',evidence)
         self.assertNotIn('Meest vergelijkbare kopvorm',prompt)
         outcome=self.query('SELECT claim FROM relation_case_v2 WHERE uid=99')[0][0]
-        self.assertEqual((outcome['status'],outcome['value']),('actueel','bestelling/verzending|a0l0|txt|in'))
+        self.assertEqual((outcome['status'],outcome['value']),('actueel','order/delivery|a0l0|txt|in'))
         self.assertEqual(len(calls),2)
         self.assertEqual(len(calls[-1]['input']),1)
         ident=self.query('SELECT id FROM decision WHERE source_id=%s',(f'{p2.pg.UV}:99',))[0][0]

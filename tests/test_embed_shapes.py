@@ -258,14 +258,14 @@ class EmbedShapesPostgresTest(unittest.TestCase):
         cur.close()
         msgs = [
             # (mid, from, dom, intent, shape, subj_key, recip, recip_kind)
-            ("n1", "hello@mailer-a.example", "mailer-a.example", "nieuwsbrief/marketing"),
-            ("n2", "news@mailer-a.example", "mailer-a.example", "nieuwsbrief/marketing"),
-            ("n3", "brief@mailer-b.example", "mailer-b.example", "nieuwsbrief/marketing"),
-            ("b1", "payments@bank-c.example", "bank-c.example", "betaalverzoek"),
-            ("b2", "incasso@collector-d.example", "collector-d.example", "betaalverzoek"),
-            ("p1", "mama@familie-e.example", "familie-e.example", "persoonlijk"),
+            ("n1", "hello@mailer-a.example", "mailer-a.example", "newsletter/marketing"),
+            ("n2", "news@mailer-a.example", "mailer-a.example", "newsletter/marketing"),
+            ("n3", "brief@mailer-b.example", "mailer-b.example", "newsletter/marketing"),
+            ("b1", "payments@bank-c.example", "bank-c.example", "payment_request"),
+            ("b2", "incasso@collector-d.example", "collector-d.example", "payment_request"),
+            ("p1", "mama@familie-e.example", "familie-e.example", "personal"),
         ]
-        shape = "nieuwsbrief/marketing|a0l1|txt|in"
+        shape = "newsletter/marketing|a0l1|txt|in"
         self.subj_keys = {"n1": "vve nieuws week 45", "n2": "vve nieuws week 46",
                           "n3": "product nieuws november", "b1": "betaalverzoek 47 euro",
                           "b2": "betaalverzoek openstaande termijn", "p1": "re: gezellig"}
@@ -383,7 +383,7 @@ class EmbedShapesPostgresTest(unittest.TestCase):
         mutual = re.search(r"mutual cosine of the two: ([\d.]+)", text)
         self.assertIsNotNone(mutual)
         self.assertGreater(float(mutual.group(1)), 0.99)
-        self.assertIn("precision@20 = 2/5 neighbours share intent nieuwsbrief/marketing "
+        self.assertIn("precision@20 = 2/5 neighbours share intent newsletter/marketing "
                       "(base rate 50.0%)", text)      # 5 other mails in this small fixture
         verdict = re.search(r"nieuwsbrief-cluster: the cross-sender pair sits ABOVE", text)
         self.assertIsNotNone(verdict, text)

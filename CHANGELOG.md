@@ -6,6 +6,31 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
+## [1.0.4] — Universal Relation v2 Taxonomy, Declarative Regional Rule Packs & Legacy Tier-3 Retirement
+
+### Added
+- **Universal language-neutral 15-intent locked taxonomy (`dokimasia.taxonomy`, `dokimasia.i18n`, `deploy/sql/002-universal-taxonomy-intents.sql`, PR #17):**
+  - Replaced personal/Dutch-only `INTENTS` keys (including `"vve"` and `"vliegclub"`) with 15 canonical English snake/slash keys (`invoice`, `payment_request`, `order/delivery`, `appointment`, `result/statement`, `insurance/policy`, `government/tax`, `education`, `work/recruiting`, `notification`, `newsletter/marketing`, `personal`, `housing/property`, `club/association`, `healthcare`), keeping every `shape()` signature `<= 40` chars.
+  - Added deterministic `LEGACY_INTENT_MAP` and `normalize_intent()` for backward-compatible handling of historical Dutch rows, fixtures, and prior shapes (`dokimasia.flag_investigation`), plus localized `INTENTS` display labels in `en`, `nl`, and `de` across classification prompts and portal views.
+  - Added idempotent SQL migration `deploy/sql/002-universal-taxonomy-intents.sql` migrating stored legacy intents and shape prefixes across `msg`, `shape_seen` (PK-collision-safe merge), `relation_msg_v2`, and `relation_corpus_item_v2`, and bumped `relation_embeddings.RECIPE` from `bge-m3:relation-form-v2.1` to `bge-m3:relation-form-v2.2` (keeping `BAAI/bge-m3`, `DIMS = 1024`).
+- **Declarative regional & custom taxonomy rule packs (`dokimasia/packs/taxonomy_{global,nl,de}.json`, `dokimasia.detection_packs`, PR #17):**
+  - Moved regional subject keyword rules and `contact_kind` domain hints out of core Python into declarative JSON packs (`taxonomy_global`, `taxonomy_nl`, `taxonomy_de`), stripping personal hospital/club domains from core code and built-in packs.
+  - Added `[detection_packs]` `taxonomy_packs` (default `["taxonomy_global", "taxonomy_nl", "taxonomy_de"]`) and optional `custom_taxonomy_file` with strict fail-closed validation (locked intents only, no inline secrets, ReDoS-free substring/word-boundary lists only).
+- **Configurable Relation v2 rate limits (`dokimasia.relation_embeddings`, PR #17):**
+  - Raised the default `'label'` lane budget from `(2, 12)` to `(4, 48)` (`4/hr`, `48/day`) and added fail-closed env-var overrides `DOKIMASIA_RELATION_{LABEL,EMBED,LIVE}_LIMIT_{HOUR,DAY}` (strict ASCII integers in `1..500`, `per_hour <= per_day`).
+- **Broadened zero-PII multilingual `ALLOW` vocabulary (`dokimasia.relation_facts`, `dokimasia.relation_worker`, PR #17):**
+  - Expanded `ALLOW` from 26 words to a curated EN/NL/DE zero-PII set covering all 15 canonical intents while preserving pre-tokenization `[@./\]` stripping, the 120-byte embedding bound, and the 1800-byte label prompt bound (with byte-aware batch splitting in `relation_worker.process_model()`).
+- **Read-only human-in-the-loop unlabeled telemetry (`dokimasia.relation_worker`, `scripts/weekly_calibration_report.py`, PR #17):**
+  - Added aggregate PostgreSQL telemetry (`labeling_telemetry()`) reporting `label_state` breakdowns (`rule:*` vs `model:*` vs `unlabeled`/`pending`/`onbruikbaar`), top anonymized `(attach, listed, reply, terms)` unlabeled feature clusters (with defense-in-depth `ALLOW` filtering), and `relation_call_v2` label quota utilization. No runtime mutation of `taxonomy.INTENTS`.
+
+### Fixed
+- **Gated legacy Tier-3 auto-research and alert suppression behind `tier3_external_hook` (PR #14):** Fixed an incomplete feature gate where disabling `[features].tier3_external_hook` still allowed `auto_reason()` / `try_auto_research()` to enqueue orphaned `dokimasia.escalations` rows and suppress Trigger v2 alerts / Async Investigator `hold_phase1`.
+
+### Changed
+- **Retired obsolete legacy Tier-3 queue, cron runner, and daemon escalation writes (PR #15):** Removed `scripts/dokimasia-tier3-queue.py`, `scripts/dokimasia-tier3-receipts.py`, `dokimasia/research_ready.py`, `dokimasia/tier3_delivery.py`, and dead daemon writes to `dokimasia.escalations` now that Round-2 and on-demand deep investigations run in-process via `dokimasia.investigator_worker`. Deprecated config keys (`features.tier3_external_hook`, `[escalation.external_hook]`) remain accepted for clean upgrades, and historical PostgreSQL tables/views remain readable in the portal.
+
+---
+
 ## [1.0.3] — Frontier Reasoning-Model Support, Uncapped Truncation Recovery & Docker Hub Mirror
 
 ### Added

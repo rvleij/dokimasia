@@ -87,7 +87,11 @@ _FEATURES_KEYS = frozenset({
     "sent_watch", "deep_attachment_sandbox",
 })
 _BRANDS_KEYS = frozenset({"packs", "custom_file"})
-_DETECTION_PACKS_KEYS = frozenset({"saas_packs", "custom_saas_file", "tactic_packs", "custom_tactic_file"})
+_DETECTION_PACKS_KEYS = frozenset({
+    "saas_packs", "custom_saas_file",
+    "tactic_packs", "custom_tactic_file",
+    "taxonomy_packs", "custom_taxonomy_file",
+})
 
 
 def _is_forbidden_secret_key(key: str) -> bool:
@@ -665,16 +669,22 @@ class InstanceDetectionPacksCfg:
     custom_saas_file: str = ""
     tactic_packs: tuple[str, ...] = ("tactics_community",)
     custom_tactic_file: str = ""
+    taxonomy_packs: tuple[str, ...] = ("taxonomy_global", "taxonomy_nl", "taxonomy_de")
+    custom_taxonomy_file: str = ""
 
     def __post_init__(self) -> None:
         if isinstance(self.saas_packs, (str, bytes)):
             raise ValueError("detection_packs.saas_packs must be a sequence of strings")
         if isinstance(self.tactic_packs, (str, bytes)):
             raise ValueError("detection_packs.tactic_packs must be a sequence of strings")
+        if isinstance(self.taxonomy_packs, (str, bytes)):
+            raise ValueError("detection_packs.taxonomy_packs must be a sequence of strings")
         saas = tuple(dict.fromkeys(_norm_label(p, "detection_packs.saas_packs") for p in self.saas_packs))
         tactics = tuple(dict.fromkeys(_norm_label(p, "detection_packs.tactic_packs") for p in self.tactic_packs))
+        taxonomy = tuple(dict.fromkeys(_norm_label(p, "detection_packs.taxonomy_packs") for p in self.taxonomy_packs))
         object.__setattr__(self, "saas_packs", saas)
         object.__setattr__(self, "tactic_packs", tactics)
+        object.__setattr__(self, "taxonomy_packs", taxonomy)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1008,6 +1018,11 @@ def load_instance(path: os.PathLike[str] | str) -> InstanceConfig:
         custom_saas_file=_expect_str(dp_raw, "custom_saas_file", "detection_packs", ""),
         tactic_packs=_expect_str_list(dp_raw, "tactic_packs", "detection_packs", ("tactics_community",)),
         custom_tactic_file=_expect_str(dp_raw, "custom_tactic_file", "detection_packs", ""),
+        taxonomy_packs=_expect_str_list(
+            dp_raw, "taxonomy_packs", "detection_packs",
+            ("taxonomy_global", "taxonomy_nl", "taxonomy_de"),
+        ),
+        custom_taxonomy_file=_expect_str(dp_raw, "custom_taxonomy_file", "detection_packs", ""),
     )
 
     return InstanceConfig(
