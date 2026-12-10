@@ -1,6 +1,6 @@
 # Tier-3 Incident Cards — Verification & Acceptance Criteria
 
-This document defines the behavioral contract, expected HTTP responses, safety boundaries, and verification procedure for the optional Tier-3 incident card endpoint (`/t3/<token>`, implemented in [`dokimasia/tier3_cards.py`](../dokimasia/tier3_cards.py), [`dokimasia/tier3_delivery.py`](../dokimasia/tier3_delivery.py), and [`dokimasia/card_server.py`](../dokimasia/card_server.py)).
+This document defines the behavioral contract, expected HTTP responses, safety boundaries, and verification procedure for the legacy Tier-3 incident card endpoint (`/t3/<token>`, implemented in [`dokimasia/tier3_cards.py`](../dokimasia/tier3_cards.py) and [`dokimasia/card_server.py`](../dokimasia/card_server.py)). The external Tier-3 queue/cron runner and receipt delivery bridge were retired in `v1.0.4` in favor of the built-in Async Investigator harness and A2A specialist agents.
 
 ## Functional & Security Contract
 
@@ -24,23 +24,20 @@ This document defines the behavioral contract, expected HTTP responses, safety b
 | Validly signed token with unknown/mismatched nonce | `400 Bad Request` | Rejected; no escalation or contact mutations. |
 | Concurrent submissions on the same nonce | One `200 OK`, others `409 Conflict` | Atomic nonce consumption prevents double-application. |
 
-## Delivery & Operational Boundaries
+## Operational Boundaries
 
-- **At-most-once receipt dispatch:** When `scripts/dokimasia-tier3-receipts.py` bridges receipts into an external gateway delivery queue, durable `pending` rows survive gateway restarts. A crash mid-delivery may leave a receipt in `unknown` state: the receipt row remains in PostgreSQL and raises an operational error rather than blindly re-sending a duplicate notification.
 - **Least-privilege HTTP role:** The portal connects exclusively as `dokimasia_cards` (no writer `DOKIMASIA_DSN`, no payment-anchor write grants, no `UPDATE`/`DELETE` on `dokimasia.meta`).
-- **Safe rollback:** To disable Tier-3 cards, disable `[features].tier3_external_hook` and any external receipt-bridge cron job, leaving existing `tier3_receipt:*` rows in place for audit history. Never restore a full database backup over concurrent live mail or decision rows.
+- **Audit retention:** Existing `escalations`, `research_ready`, and `tier3_receipt:*` rows remain in PostgreSQL for audit history. Never restore a full database backup over concurrent live mail or decision rows.
 
 ## Automated Verification Commands
 
 Run the offline unit/HTTP tests and the isolated disposable PostgreSQL + pgvector suite:
 
 ```bash
-# Offline unit, HTTP, delivery bridge, and queue renderer tests
+# Offline unit and HTTP tests
 python3 -m unittest \
   tests/test_tier3_cards.py \
-  tests/test_tier3_http.py \
-  tests/test_tier3_delivery.py \
-  tests/test_tier3_queue_card.py
+  tests/test_tier3_http.py
 
 # Isolated disposable PostgreSQL + pgvector integration tests (concurrency, role isolation, rollback)
 python3 scripts/test_disposable_pg.py tests/test_tier3_cards_pg.py
