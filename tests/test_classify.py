@@ -133,10 +133,10 @@ class TruncationTest(unittest.TestCase):
             return False
 
     def run_call(self, bodies):
-        seen: list[int] = []
+        seen: list[int | None] = []
 
         def fake_urlopen(req, timeout=None):
-            seen.append(json.loads(req.data)["max_tokens"])
+            seen.append(json.loads(req.data).get("max_tokens"))
             return self.Resp(bodies.pop(0))
 
         with mock.patch("urllib.request.urlopen", fake_urlopen):
@@ -145,24 +145,24 @@ class TruncationTest(unittest.TestCase):
             except classify.ClassifierError as exc:
                 return seen, exc
 
-    def test_truncation_doubles_the_budget_and_succeeds(self):
+    def test_truncation_omits_max_tokens_cap_and_succeeds(self):
         good = json.dumps({"verdict": "safe", "confidence": 0.9, "category": "government"})
         bodies = [
             json.dumps({"choices": [{"message": {"content": '{"verdict":"safe"'},
                                      "finish_reason": "length"}]}).encode(),
             json.dumps({"choices": [{"message": {"content": good}, "finish_reason": "stop"}],
-                        "usage": {"prompt_tokens": 10, "completion_tokens": 20}}).encode(),
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 12400}}).encode(),
         ]
         seen, result = self.run_call(bodies)
-        self.assertEqual(seen, [2000, 4000])
+        self.assertEqual(seen, [2000, None])
         self.assertEqual(cast(classify.Verdict, result).verdict, "safe")
+        self.assertEqual(cast(classify.Verdict, result).tokens_out, 12400)
 
-    def test_the_escalation_stops_at_the_ceiling(self):
+    def test_repeat_truncation_after_uncapped_retry_raises(self):
         bodies = [json.dumps({"choices": [{"message": {"content": ""},
                                           "finish_reason": "length"}]}).encode() for _ in range(3)]
         seen, exc = self.run_call(bodies)
-        self.assertEqual(seen, [2000, 4000, 8000])
-        self.assertLessEqual(max(seen), classify.TRUNCATION_CEILING)
+        self.assertEqual(seen, [2000, None])
         self.assertIsInstance(exc, classify.ClassifierError)
 
     def test_a_normal_answer_keeps_the_configured_budget(self):
@@ -231,17 +231,18 @@ class StructuredCallTest(unittest.TestCase):
         _seen, out = self.run_structured([body])
         self.assertEqual(out[0]["kind"], "familie")
 
-    def test_truncation_buys_room_like_the_verdict_path(self):
+    def test_truncation_omits_cap_like_the_verdict_path(self):
         good = json.dumps({"intent": "vve", "confidence": 0.5, "why": "servicekosten"})
         bodies = [
             json.dumps({"choices": [{"message": {"content": '{"intent":"vve"}'},
                                      "finish_reason": "length"}]}).encode(),
             json.dumps({"choices": [{"message": {"content": good},
                                      "finish_reason": "stop"}],
-                        "usage": {"prompt_tokens": 30, "completion_tokens": 7}}).encode()]
+                        "usage": {"prompt_tokens": 30, "completion_tokens": 9500}}).encode()]
         seen, out = self.run_structured([body for body in bodies])
-        self.assertEqual([p["max_tokens"] for p in seen], [500, 1000])
+        self.assertEqual([p.get("max_tokens") for p in seen], [500, None])
         self.assertEqual(out[0]["intent"], "vve")
+        self.assertEqual(out[2], 9500)
 
     def test_garbage_after_retries_raises(self):
         bodies = [b"not json at all {bad", b"no", b"none"] * 3

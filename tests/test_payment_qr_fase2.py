@@ -465,11 +465,11 @@ class Voorstel4Fase2GuardrailsAndRetryTests(unittest.TestCase):
                 return False
 
         cfg = config("robin@example.com").llm
-        budgets: list[int] = []
+        budgets: list[int | None] = []
 
         def fake_urlopen_trunc(req, timeout=30):
             payload = json.loads(req.data.decode())
-            budgets.append(payload["max_tokens"])
+            budgets.append(payload.get("max_tokens"))
             if len(budgets) == 1:
                 return _FakeResp({"choices": [{"finish_reason": "length", "message": {"content": "{"}}]})
             return _FakeResp({
@@ -483,9 +483,7 @@ class Voorstel4Fase2GuardrailsAndRetryTests(unittest.TestCase):
         with patch("urllib.request.urlopen", side_effect=fake_urlopen_trunc):
             res = classify.second_opinion(cfg, "prompt", "secret-api-key")
         self.assertEqual(res["verdict"], "legitiem")
-        self.assertEqual(len(budgets), 2)
-        self.assertGreater(budgets[1], budgets[0])
-        self.assertLessEqual(budgets[1], 4000)
+        self.assertEqual(budgets, [cfg.max_tokens, None])
 
         # Double 502 -> structured error, never leaks key
         def fake_502(req, timeout=30):

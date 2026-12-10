@@ -27,6 +27,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 import json
 import logging
+import math
 import threading
 import time
 from typing import Any
@@ -74,11 +75,29 @@ def _pg_tx(db):
         with db:
             yield
 
-DEFAULT_LEASE_SECONDS = 120
+DEFAULT_LEASE_SECONDS = 600
 DEFAULT_MAX_ATTEMPTS = 2
 DEFAULT_POLL_INTERVAL = 10.0
-STALE_HELD_SECONDS = 180
+STALE_HELD_SECONDS = 900
 FORBIDDEN_TARGETS = frozenset({"junk", "spam", "trash", "deleted", "deleted items", "prullenbak"})
+
+
+def effective_lease_seconds(cfg) -> int:
+    """Floor investigator job lease above the configured wall clock so active runs never expire."""
+    inv_cfg = getattr(cfg, "investigator_llm", None)
+    raw_wall = getattr(inv_cfg, "wall_clock_s", investigator.DEFAULT_WALL_CLOCK_S)
+    try:
+        wall_clock_s = float(raw_wall) if raw_wall is not None else investigator.DEFAULT_WALL_CLOCK_S
+    except (TypeError, ValueError):
+        wall_clock_s = investigator.DEFAULT_WALL_CLOCK_S
+    if not math.isfinite(wall_clock_s) or wall_clock_s <= 0:
+        wall_clock_s = investigator.DEFAULT_WALL_CLOCK_S
+    return max(DEFAULT_LEASE_SECONDS, int(math.ceil(wall_clock_s)) + 120)
+
+
+def effective_stale_held_seconds(cfg) -> int:
+    """Floor stale-hold fail-closed backstop above effective_lease_seconds + 180s."""
+    return max(STALE_HELD_SECONDS, effective_lease_seconds(cfg) + 180)
 
 
 @dataclass
@@ -785,7 +804,11 @@ class InvestigatorThread(threading.Thread):
                 if store is None:
                     store = Store(self.dsn)
                     store.mailbox = self.cfg.imap.mailbox
-                job = claim_next_job(store.db, self.cfg.imap.mailbox)
+                job = claim_next_job(
+                    store.db,
+                    self.cfg.imap.mailbox,
+                    lease_seconds=effective_lease_seconds(self.cfg),
+                )
                 if job is None:
                     self.wake_event.wait(timeout=self.poll_interval)
                     self.wake_event.clear()
@@ -1094,7 +1117,7 @@ def drain_outbox(store, cfg, box, *, limit: int = 10) -> list[dict[str, Any]]:
         raise ValueError(f"investigator outbox refuses forbidden target folder: {target_folder!r}")
     tb_labels = bool(getattr(cfg.actions, "thunderbird_labels", False) is True)
 
-    expire_stale_held_jobs(store, mailbox)
+    expire_stale_held_jobs(store, mailbox, max_age_s=effective_stale_held_seconds(cfg))
 
     results: list[dict[str, Any]] = []
     lock_key = f"investigator-outbox:{mailbox}"

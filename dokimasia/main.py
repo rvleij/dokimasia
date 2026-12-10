@@ -20,7 +20,7 @@ from . import instance as _instance
 from . import investigator as investigator_mod
 from . import investigator_worker
 from . import signals as sigmod
-from .config import Config, KNOWN_QUARANTINE_FOLDERS, load_config
+from .config import Config, KNOWN_QUARANTINE_FOLDERS, effective_investigator_llm, load_config
 from .imap_client import Mailbox
 from .store import Store
 from .profile_observation import Collector as ProfileCollector, PILOT as PROFILE_PILOT, mid_digest
@@ -684,11 +684,12 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
                     and not escalate and not auto and not recent)
 
         def ai_reviewer(cur_report):
+            so_llm = effective_investigator_llm(cfg)
             so_prompt = classify.build_second_opinion_prompt(
                 facts=facts, auth=sig['auth'], sig=sig, verdict=verdict,
                 relation=relation, payment=payment, vt=vt,
                 raises=cur_report.get('raises'), body=body, links=links,
-                attachments=attachments, max_body_chars=min(cfg.llm.max_body_chars, 4000),
+                attachments=attachments, max_body_chars=so_llm.max_body_chars,
                 rspamd_threshold=cfg.rspamd.review_score,
                 domain_relation=domain_relation,
                 thread_history=thread_hist,
@@ -698,7 +699,13 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
                 thread_pivot=thread_pivot,
                 imap_context=imap_ctx,
             )
-            return classify.second_opinion(cfg.llm, so_prompt, api_key)
+            so_key = api_key
+            if so_llm.key_env and so_llm.key_env != cfg.llm.key_env:
+                try:
+                    so_key = classify.api_key_from_env(so_llm.key_env)
+                except classify.ClassifierError:
+                    return {"error": "missing_api_key"}
+            return classify.second_opinion(so_llm, so_prompt, so_key)
 
         pre_bill_warning = None
         if decision.bill:

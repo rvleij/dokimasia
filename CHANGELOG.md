@@ -6,6 +6,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
+## [1.0.3] — Frontier Reasoning-Model Support, Uncapped Truncation Recovery & Docker Hub Mirror
+
+### Added
+- **Full reasoning-model configuration (`dokimasia.config`, `dokimasia.classify`):**
+  - Added validated `reasoning_effort` (`""`, `"none"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`), optional `temperature` (finite float in `0.0..2.0` or `"omit"` to omit the parameter from request payloads), and `max_tokens = 0` ("unlimited" — omit `max_tokens` from request payloads) to `[llm]` and `[investigator_llm]`.
+  - Added shared `classify.build_chat_payload()` used uniformly by Phase-1 `call()`, `call_structured()`, Phase-2 `second_opinion()`, and Phase-2 `investigator._default_transport()`.
+- **Configurable relation labeler (`dokimasia.relation_embeddings`, `dokimasia.relation_worker`):**
+  - Added `DOKIMASIA_RELATION_LABEL_MODEL`, `DOKIMASIA_RELATION_LABEL_REASONING_EFFORT`, `DOKIMASIA_RELATION_LABEL_MAX_TOKENS` (default `0` = omit cap), `DOKIMASIA_RELATION_LABEL_TIMEOUT` (default `120`s), and `DOKIMASIA_RELATION_LABEL_TEMPERATURE` (default `0`, supports `"omit"`), while preserving the strict `1800`-byte `ALLOW`-only privacy boundary.
+- **Multi-arch Docker Hub release mirror (PR #12):** `.github/workflows/release.yml` now mirrors identical multi-arch (`linux/amd64`, `linux/arm64`) manifests and tags from GHCR to Docker Hub (`docker.io/rvleij/dokimasia*`).
+- **A2A personal-agent documentation & redacted portal screenshots (PR #9):** Documented the A2A specialist agent interface and added redacted portal UI screenshots.
+
+### Fixed
+- **Eliminated silent `[investigator_llm]` inheritance bug (`dokimasia.config.effective_investigator_llm`):** Unset `timeout`, `max_tokens`, `reasoning_effort`, and `temperature` in `[investigator_llm]` now inherit from `[llm]` instead of overriding with hardcoded `45`s / `2500` tokens, while explicit `max_tokens = 0` and `temperature = "omit"` override `[llm]` cleanly.
+- **Removed artificial output-token ceilings & timeout clamps (`dokimasia.classify`, `dokimasia.main`):** Removed `TRUNCATION_CEILING = 8000` in `call()` / `call_structured()` (retrying with `max_tokens` omitted on `finish_reason == "length"`), removed the `2000`/`4000`-token and `30`s timeout clamps in `second_opinion()`, removed the `4000`-char body clamp in `dokimasia/main.py`, and routed `second_opinion()` through `effective_investigator_llm(cfg)`.
+- **Investigator truncation recovery, token telemetry & expanded budgets (`dokimasia.investigator`):** Raised `HARD_MAX_STEPS` (`5 -> 10`), `InvestigatorLlmCfg.max_steps` default (`5 -> 8`), `DEFAULT_WALL_CLOCK_S` (`45.0 -> 300.0`), `DEFAULT_MAX_TOOL_CHARS` (`8000 -> 16000`), and body prompt clamp (`6000 -> 16000`). Truncated turns (`finish_reason == "length"`) now preserve `tokens_in`/`tokens_out`/`model`, retry once in-place with `max_tokens` omitted when a finite cap was set, and report distinct `error = "truncated"` instead of mislabeling as `"malformed_json"`.
+- **Worker lease & stale-hold timer alignment (`dokimasia.investigator_worker`, `dokimasia.relation_worker`):** Raised `DEFAULT_LEASE_SECONDS` (`120 -> 600`) and `STALE_HELD_SECONDS` (`180 -> 900`) and dynamically floor both above configured `wall_clock_s` (`lease >= ceil(wall_clock_s) + 120`, `stale >= lease + 180`). Dynamically aligned `relation_worker.take()`'s `'label'` lane lease to `max(90, label_timeout + 60)`s so longer reasoning batches cannot lose lease ownership mid-flight.
+- **Relation labeler 12% live truncation failure (`dokimasia.relation_embeddings`):** Removed the hardcoded `768` token request cap and `<= 768` completion-token assertion (raising the sanity ceiling to `65536` while keeping strict `finish_reason == "stop"` and schema validation).
+- **Compose volume copy-up race & release-train verify syntax (PRs #8, #10):** Eliminated concurrent `dokimasia_state` volume copy-up `EEXIST` races with `nocopy: true` after single-owner `migrate` initialization (PR #10), and fixed multi-line inline Python syntax in host `/app` release-train verification (PR #8).
+
+---
+
 ## [1.0.2] — Personal Impersonation Calibration & Round 2 AI Clearance
 
 ### Fixed

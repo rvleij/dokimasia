@@ -62,7 +62,7 @@ services:
       PGPORT: "5432"
       PGDATABASE: ${PGDATABASE:-dokimasia}
       PGUSER: ${PGUSER:-dokimasia}
-      DOKIMASIA_MIGRATE_COMMIT: ${DOKIMASIA_IMAGE_TAG:-v1.0.2}
+      DOKIMASIA_MIGRATE_COMMIT: ${DOKIMASIA_IMAGE_TAG:-v1.0.3}
     entrypoint: ["python", "-m", "dokimasia.migrate"]
     volumes:
       # Single-owner copy-up: populates /state, /state/ops, and /state/watchdog

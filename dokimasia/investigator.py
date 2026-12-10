@@ -79,9 +79,9 @@ VALID_TOOLS: frozenset[str] = frozenset({
     "ask_external_agent",
 })
 
-HARD_MAX_STEPS = 5
-DEFAULT_MAX_TOOL_CHARS = 8000
-DEFAULT_WALL_CLOCK_S = 45.0
+HARD_MAX_STEPS = 10
+DEFAULT_MAX_TOOL_CHARS = 16000
+DEFAULT_WALL_CLOCK_S = 300.0
 
 _DOMAIN_RE = re.compile(
     r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
@@ -1700,15 +1700,26 @@ def _resolve_api_key(key_env: str) -> str:
     raise classify.ClassifierError(f"{key_env} resolver unavailable")
 
 
+class InvestigatorTruncatedError(classify.ClassifierError):
+    """Raised when an investigator LLM turn hits finish_reason=='length', preserving token telemetry."""
+
+    def __init__(
+        self,
+        message: str = "investigator response truncated",
+        *,
+        tokens_in: int = 0,
+        tokens_out: int = 0,
+        model: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.tokens_in = int(tokens_in or 0)
+        self.tokens_out = int(tokens_out or 0)
+        self.model = str(model or "")
+
+
 def _default_transport(messages: list[dict[str, str]], llm_cfg: config.LlmCfg, *, timeout_s: float | None = None) -> dict:
     api_key = _resolve_api_key(llm_cfg.key_env)
-    payload = {
-        "model": llm_cfg.model,
-        "temperature": 0,
-        "max_tokens": llm_cfg.max_tokens,
-        "response_format": {"type": "json_object"},
-        "messages": messages,
-    }
+    payload = classify.build_chat_payload(llm_cfg, messages)
     url = llm_cfg.base_url.rstrip("/") + "/chat/completions"
     req = urllib.request.Request(
         url,
@@ -1736,7 +1747,12 @@ def _extract_transport_reply(resp: Any, default_model: str) -> tuple[str, int, i
     if "choices" in resp and isinstance(resp["choices"], list) and resp["choices"]:
         choice = resp["choices"][0] if isinstance(resp["choices"][0], dict) else {}
         if choice.get("finish_reason") == "length":
-            raise classify.ClassifierError("investigator response truncated")
+            raise InvestigatorTruncatedError(
+                "investigator response truncated",
+                tokens_in=tok_in,
+                tokens_out=tok_out,
+                model=model,
+            )
         msg = choice.get("message") if isinstance(choice.get("message"), dict) else {}
         content = str(msg.get("content") or "")
         return content, tok_in, tok_out, model
@@ -2008,7 +2024,7 @@ def run_investigation(
         payment=payment,
         doubt_reasons=doubt_reasons,
         allowed_domains=belt.allowed_domains,
-        max_body_chars=min(int(getattr(llm_cfg, "max_body_chars", 4000) or 4000), 6000),
+        max_body_chars=min(int(getattr(llm_cfg, "max_body_chars", 6000) or 6000), 16000),
     )
 
     messages: list[dict[str, str]] = [
@@ -2023,46 +2039,78 @@ def run_investigation(
     final_result: dict[str, Any] | None = None
     error_reason = ""
 
+    def _uncapped_cfg(base_cfg) -> config.LlmCfg:
+        return config.LlmCfg(
+            base_url=getattr(base_cfg, "base_url", ""),
+            model=getattr(base_cfg, "model", ""),
+            key_env=getattr(base_cfg, "key_env", ""),
+            timeout=int(getattr(base_cfg, "timeout", 45) or 45),
+            max_body_chars=int(getattr(base_cfg, "max_body_chars", 6000) or 6000),
+            max_tokens=0,
+            reasoning_effort=str(getattr(base_cfg, "reasoning_effort", "") or ""),
+            temperature=getattr(base_cfg, "temperature", 0.0),
+        )
+
     def _call_model() -> tuple[dict[str, Any] | None, str]:
         nonlocal tokens_in, tokens_out, model_used, steps_taken
-        rem = deadline - time.monotonic()
-        if rem <= 0:
-            return None, "wall_clock_timeout"
-        try:
-            if transport is not None:
-                resp = transport(list(messages), llm_cfg)
-            else:
-                resp = _default_transport(
-                    list(messages),
-                    llm_cfg,
-                    timeout_s=min(float(llm_cfg.timeout), max(1.0, rem)),
+        call_cfg = llm_cfg
+        retried_truncation = False
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return None, "wall_clock_timeout"
+            try:
+                if transport is not None:
+                    resp = transport(list(messages), call_cfg)
+                else:
+                    resp = _default_transport(
+                        list(messages),
+                        call_cfg,
+                        timeout_s=min(float(call_cfg.timeout), max(1.0, rem)),
+                    )
+            except TimeoutError:
+                return None, "timeout"
+            except urllib.error.URLError as exc:
+                is_to = (
+                    isinstance(getattr(exc, "reason", None), TimeoutError)
+                    or "timed out" in str(getattr(exc, "reason", "")).lower()
                 )
-        except TimeoutError:
-            return None, "timeout"
-        except urllib.error.URLError as exc:
-            is_to = (
-                isinstance(getattr(exc, "reason", None), TimeoutError)
-                or "timed out" in str(getattr(exc, "reason", "")).lower()
-            )
-            return None, "timeout" if is_to else "network_error"
-        except Exception as exc:
-            return None, f"transport_error:{type(exc).__name__}"
+                return None, "timeout" if is_to else "network_error"
+            except Exception as exc:
+                return None, f"transport_error:{type(exc).__name__}"
 
-        if time.monotonic() > deadline:
-            return None, "wall_clock_timeout"
+            if time.monotonic() > deadline:
+                return None, "wall_clock_timeout"
 
-        try:
-            content, t_in, t_out, m_name = _extract_transport_reply(resp, llm_cfg.model)
-            tokens_in += t_in
-            tokens_out += t_out
-            if m_name:
-                model_used = m_name
-            steps_taken += 1
-            parsed = _parse_step_json(content)
-            return parsed, ""
-        except classify.ClassifierError as exc:
-            log.warning("investigator step parse failed: %s", exc)
-            return None, "malformed_json"
+            try:
+                content, t_in, t_out, m_name = _extract_transport_reply(resp, call_cfg.model)
+                tokens_in += t_in
+                tokens_out += t_out
+                if m_name:
+                    model_used = m_name
+                steps_taken += 1
+                parsed = _parse_step_json(content)
+                return parsed, ""
+            except InvestigatorTruncatedError as exc:
+                tokens_in += exc.tokens_in
+                tokens_out += exc.tokens_out
+                if exc.model:
+                    model_used = exc.model
+                steps_taken += 1
+                cur_max = int(getattr(call_cfg, "max_tokens", 0) or 0)
+                if not retried_truncation and cur_max > 0 and time.monotonic() < deadline:
+                    log.warning(
+                        "investigator step truncated at max_tokens=%s (tokens_out=%s); retrying without token cap",
+                        cur_max, exc.tokens_out,
+                    )
+                    retried_truncation = True
+                    call_cfg = _uncapped_cfg(call_cfg)
+                    continue
+                log.warning("investigator step truncated (tokens_out=%s)", exc.tokens_out)
+                return None, "truncated"
+            except classify.ClassifierError as exc:
+                log.warning("investigator step parse failed: %s", exc)
+                return None, "malformed_json"
 
     json_retries = 0
     for _step in range(eff_max_steps):
