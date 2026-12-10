@@ -86,10 +86,10 @@ class BrandSets(unittest.TestCase):
     def test_carrier_domain_not_taxonomy_substring_is_shared(self):
         for brand, domains in D.CARRIER_DOMAINS.items():
             for domain in domains:
-                self.assertEqual(taxonomy.rule_intent({'from_dom':domain}),('bestelling/verzending','pakketdienst-domein'))
+                self.assertEqual(taxonomy.rule_intent({'from_dom':domain}),('order/delivery','carrier-domain'))
                 sig=signals.rule_signals(mail(domain,brand),brands=tuple(SETS),brand_domains=SETS,history_hits=75)
                 self.assertEqual(sig['floor'],'safe')
-        self.assertNotEqual(taxonomy.rule_intent({'from_dom':'dhl-attacker.nl'}),('bestelling/verzending','pakketdienst-domein'))
+        self.assertNotEqual(taxonomy.rule_intent({'from_dom':'dhl-attacker.nl'}),('order/delivery','carrier-domain'))
 
 
 class CandidateGates(unittest.TestCase):

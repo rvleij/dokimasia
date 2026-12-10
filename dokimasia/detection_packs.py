@@ -22,6 +22,7 @@ PACKS_DIR = pathlib.Path(__file__).with_name("packs")
 PACK_VERSION = 1
 MAX_SAAS_ENTRIES = 2000
 MAX_TACTIC_RULES = 200
+MAX_TAXONOMY_RULES = 200
 MAX_PHRASES_PER_FIELD = 50
 MAX_PHRASE_LEN = 120
 MAX_DESCRIPTION_LEN = 500
@@ -29,13 +30,69 @@ MAX_NOTE_LEN = 240
 MAX_ASKS_PER_RULE = 10
 MAX_EXTS_PER_RULE = 20
 
+DEFAULT_TAXONOMY_PACKS: tuple[str, ...] = (
+    "taxonomy_global",
+    "taxonomy_nl",
+    "taxonomy_de",
+)
+
 _PACK_NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 _RULE_ID_RE = re.compile(r"[a-z0-9][a-z0-9_-]{1,63}")
 _LANG_RE = re.compile(r"(?:any|[a-z]{2})")
 _EXT_RE = re.compile(r"\.[a-z0-9]{1,10}")
+_DOMAIN_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\Z")
 _REGEX_LIKE_RE = re.compile(
     r"(?:^\s*/.*/[a-z]*\s*$|\(\?[a-z:=!<]|(?:\.\*|\.\+|\\b|\\d|\\s|\\w|\\D|\\S|\\W)|[\[\]{}|^$])"
 )
+_FORBIDDEN_SECRET_KEYS: frozenset[str] = frozenset({
+    "password", "passwd", "password_hash", "token", "access_token",
+    "api_key", "secret", "dsn", "card_secret", "private_key",
+})
+_FORBIDDEN_SECRET_SUFFIXES: tuple[str, ...] = (
+    "_password", "_passwd", "_token", "_secret", "_api_key", "_dsn", "_private_key",
+)
+
+TAXONOMY_STAGES: tuple[str, ...] = ("subject", "sender", "domain")
+TAXONOMY_STAGE_ORDER: dict[str, int] = {stage: idx for idx, stage in enumerate(TAXONOMY_STAGES)}
+TAXONOMY_KIND_HINT_CATEGORIES: frozenset[str] = frozenset({
+    "healthcare",
+    "education",
+    "association",
+    "financial",
+    "government",
+})
+_TAXONOMY_REQUIRED_TOP_KEYS: frozenset[str] = frozenset({
+    "pack_version",
+    "pack_type",
+    "name",
+    "description",
+})
+_TAXONOMY_ALLOWED_TOP_KEYS: frozenset[str] = _TAXONOMY_REQUIRED_TOP_KEYS | frozenset({
+    "intent_rules",
+    "kind_domain_hints",
+})
+_TAXONOMY_RULE_REQUIRED_KEYS: frozenset[str] = frozenset({"name", "intent", "stage"})
+_TAXONOMY_RULE_MATCHER_KEYS: frozenset[str] = frozenset({
+    "subject_any",
+    "subject_all",
+    "subject_wb",
+    "from_local_prefix",
+    "from_local_exact",
+    "from_local_contains",
+    "domain_exact",
+    "domain_suffix",
+    "domain_contains",
+})
+_TAXONOMY_RULE_ALLOWED_KEYS: frozenset[str] = (
+    _TAXONOMY_RULE_REQUIRED_KEYS
+    | _TAXONOMY_RULE_MATCHER_KEYS
+    | frozenset({"priority", "requires_attach"})
+)
+_TAXONOMY_KIND_HINT_KEYS: frozenset[str] = frozenset({
+    "domain_exact",
+    "domain_suffix",
+    "domain_contains",
+})
 
 SAAS_CATEGORIES: frozenset[str] = frozenset({
     "cloud_doc",
@@ -612,3 +669,312 @@ def evaluate_tactic_rules(
             })
 
     return matched
+
+
+def _check_no_inline_secrets(value: object, *, source: str, prefix: str = "") -> None:
+    if isinstance(value, Mapping):
+        for key, val in value.items():
+            path = f"{prefix}.{key}" if prefix else str(key)
+            if isinstance(key, str):
+                low = key.lower()
+                if not low.endswith(("_env", "_file")) and (
+                    low in _FORBIDDEN_SECRET_KEYS or low.endswith(_FORBIDDEN_SECRET_SUFFIXES)
+                ):
+                    raise ValueError(f"{source}: forbidden inline secret key {path!r}")
+            _check_no_inline_secrets(val, source=source, prefix=path)
+    elif isinstance(value, (list, tuple)):
+        for idx, item in enumerate(value):
+            _check_no_inline_secrets(item, source=source, prefix=f"{prefix}[{idx}]")
+
+
+def _validate_taxonomy_token_list(
+    val: object, *, field: str, source: str, owner: str
+) -> tuple[str, ...]:
+    if val is None:
+        return ()
+    if not isinstance(val, list):
+        raise ValueError(f"{source}: {owner}.{field} must be a list of strings")
+    if len(val) > MAX_PHRASES_PER_FIELD:
+        raise ValueError(
+            f"{source}: {owner}.{field} exceeds maximum of {MAX_PHRASES_PER_FIELD} entries"
+        )
+    out: list[str] = []
+    seen: set[str] = set()
+    for idx, item in enumerate(val):
+        if not isinstance(item, str):
+            raise ValueError(f"{source}: {owner}.{field}[{idx}] must be a string")
+        raw = item.strip()
+        if not raw:
+            raise ValueError(f"{source}: {owner}.{field}[{idx}] must not be empty")
+        if len(raw) > MAX_PHRASE_LEN:
+            raise ValueError(f"{source}: {owner}.{field}[{idx}] exceeds {MAX_PHRASE_LEN} chars")
+        if any(ord(ch) < 32 for ch in raw):
+            raise ValueError(f"{source}: {owner}.{field}[{idx}] contains control characters")
+        if _REGEX_LIKE_RE.search(raw):
+            raise ValueError(
+                f"{source}: {owner}.{field}[{idx}] contains regex-like syntax "
+                f"(taxonomy packs are ReDoS-free substring/word-boundary lists only): {raw!r}"
+            )
+        norm = " ".join(raw.lower().split())
+        if norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    return tuple(out)
+
+
+def _validate_taxonomy_domain_list(
+    val: object, *, field: str, source: str, owner: str
+) -> tuple[str, ...]:
+    if val is None:
+        return ()
+    if not isinstance(val, list):
+        raise ValueError(f"{source}: {owner}.{field} must be a list of strings")
+    if len(val) > MAX_PHRASES_PER_FIELD:
+        raise ValueError(
+            f"{source}: {owner}.{field} exceeds maximum of {MAX_PHRASES_PER_FIELD} entries"
+        )
+    out: list[str] = []
+    seen: set[str] = set()
+    for idx, item in enumerate(val):
+        if not isinstance(item, str):
+            raise ValueError(f"{source}: {owner}.{field}[{idx}] must be a string")
+        raw = item.strip().lower()
+        if not raw or len(raw) > 253:
+            raise ValueError(f"{source}: {owner}.{field}[{idx}] is empty or exceeds 253 chars")
+        if raw.startswith(".") or raw.endswith(".") or not _DOMAIN_LABEL_RE.fullmatch(raw):
+            raise ValueError(f"{source}: {owner}.{field}[{idx}] is not a valid domain/suffix: {item!r}")
+        if raw not in seen:
+            seen.add(raw)
+            out.append(raw)
+    return tuple(out)
+
+
+def validate_taxonomy_pack(data: Mapping, *, source: str = "<memory>") -> dict:
+    """Strictly validate a declarative ReDoS-free taxonomy rule pack.
+
+    Every target intent must resolve to the locked `taxonomy.INTENTS` vocabulary
+    (directly or via `LEGACY_INTENT_MAP`). Unknown intents, unknown keys, regexes,
+    and inline secret keys are rejected fail-closed.
+    """
+    from .taxonomy import normalize_intent
+
+    if not isinstance(data, Mapping):
+        raise ValueError(f"{source}: pack must be a mapping/object")
+    _check_no_inline_secrets(data, source=source)
+
+    keys = set(data.keys())
+    missing = sorted(_TAXONOMY_REQUIRED_TOP_KEYS - keys)
+    extra = sorted(keys - _TAXONOMY_ALLOWED_TOP_KEYS)
+    if missing:
+        raise ValueError(f"{source}: missing required pack field(s): {', '.join(missing)}")
+    if extra:
+        raise ValueError(f"{source}: unexpected pack field(s): {', '.join(extra)}")
+
+    version = data["pack_version"]
+    if not _is_int(version) or version != PACK_VERSION:
+        raise ValueError(f"{source}: unsupported pack_version {version!r} (expected {PACK_VERSION})")
+
+    pack_type = data["pack_type"]
+    if pack_type != "taxonomy":
+        raise ValueError(f"{source}: invalid pack_type {pack_type!r} (expected 'taxonomy')")
+
+    pack_name = data["name"]
+    if not isinstance(pack_name, str) or not _PACK_NAME_RE.fullmatch(pack_name.strip().lower()):
+        raise ValueError(f"{source}: invalid pack name {pack_name!r}")
+
+    desc = data["description"]
+    if not isinstance(desc, str) or not desc.strip() or len(desc.strip()) > MAX_DESCRIPTION_LEN:
+        raise ValueError(f"{source}: description must be a non-empty string (<= {MAX_DESCRIPTION_LEN} chars)")
+
+    raw_rules = data.get("intent_rules", [])
+    if not isinstance(raw_rules, list):
+        raise ValueError(f"{source}: intent_rules must be a list")
+    if len(raw_rules) > MAX_TAXONOMY_RULES:
+        raise ValueError(
+            f"{source}: intent_rules count {len(raw_rules)} exceeds maximum of {MAX_TAXONOMY_RULES}"
+        )
+
+    seen_names: set[str] = set()
+    normalized_rules: list[dict] = []
+    for idx, rule in enumerate(raw_rules):
+        if not isinstance(rule, Mapping):
+            raise ValueError(f"{source}: intent_rules[{idx}] must be a mapping/object")
+        rkeys = set(rule.keys())
+        rmissing = sorted(_TAXONOMY_RULE_REQUIRED_KEYS - rkeys)
+        rextra = sorted(rkeys - _TAXONOMY_RULE_ALLOWED_KEYS)
+        if rmissing:
+            raise ValueError(f"{source}: intent_rules[{idx}] missing field(s): {', '.join(rmissing)}")
+        if rextra:
+            raise ValueError(
+                f"{source}: intent_rules[{idx}] has forbidden/unexpected field(s): {', '.join(rextra)}"
+            )
+
+        name = rule["name"]
+        if not isinstance(name, str) or not _RULE_ID_RE.fullmatch(name):
+            raise ValueError(f"{source}: intent_rules[{idx}].name invalid: {name!r}")
+        if name in seen_names:
+            raise ValueError(f"{source}: duplicate taxonomy rule name {name!r}")
+        seen_names.add(name)
+
+        raw_intent = rule["intent"]
+        canon_intent = normalize_intent(raw_intent) if isinstance(raw_intent, str) else None
+        if canon_intent is None:
+            raise ValueError(
+                f"{source}: rule {name!r} targets unknown intent {raw_intent!r} "
+                "(must belong to locked taxonomy.INTENTS)"
+            )
+
+        stage = rule["stage"]
+        if not isinstance(stage, str) or stage.strip().lower() not in TAXONOMY_STAGE_ORDER:
+            raise ValueError(
+                f"{source}: rule {name!r}.stage invalid: {stage!r} (expected one of {TAXONOMY_STAGES})"
+            )
+        stage_norm = stage.strip().lower()
+
+        priority = rule.get("priority", 50)
+        if not _is_int(priority) or not (0 <= priority <= 100):
+            raise ValueError(f"{source}: rule {name!r}.priority must be an integer in 0..100")
+
+        requires_attach = rule.get("requires_attach", False)
+        if not isinstance(requires_attach, bool):
+            raise ValueError(f"{source}: rule {name!r}.requires_attach must be a boolean")
+
+        owner = f"rule {name!r}"
+        subject_any = _validate_taxonomy_token_list(rule.get("subject_any"), field="subject_any", source=source, owner=owner)
+        subject_all = _validate_taxonomy_token_list(rule.get("subject_all"), field="subject_all", source=source, owner=owner)
+        subject_wb = _validate_taxonomy_token_list(rule.get("subject_wb"), field="subject_wb", source=source, owner=owner)
+        from_local_prefix = _validate_taxonomy_token_list(rule.get("from_local_prefix"), field="from_local_prefix", source=source, owner=owner)
+        from_local_exact = _validate_taxonomy_token_list(rule.get("from_local_exact"), field="from_local_exact", source=source, owner=owner)
+        from_local_contains = _validate_taxonomy_token_list(rule.get("from_local_contains"), field="from_local_contains", source=source, owner=owner)
+        domain_exact = _validate_taxonomy_domain_list(rule.get("domain_exact"), field="domain_exact", source=source, owner=owner)
+        domain_suffix = _validate_taxonomy_domain_list(rule.get("domain_suffix"), field="domain_suffix", source=source, owner=owner)
+        domain_contains = _validate_taxonomy_token_list(rule.get("domain_contains"), field="domain_contains", source=source, owner=owner)
+
+        if not any((
+            subject_any, subject_all, subject_wb,
+            from_local_prefix, from_local_exact, from_local_contains,
+            domain_exact, domain_suffix, domain_contains,
+        )):
+            raise ValueError(
+                f"{source}: rule {name!r} must specify at least one subject, sender, or domain matcher"
+            )
+
+        normalized_rules.append({
+            "name": name,
+            "intent": canon_intent,
+            "stage": stage_norm,
+            "priority": priority,
+            "requires_attach": requires_attach,
+            "subject_any": subject_any,
+            "subject_all": subject_all,
+            "subject_wb": subject_wb,
+            "from_local_prefix": from_local_prefix,
+            "from_local_exact": from_local_exact,
+            "from_local_contains": from_local_contains,
+            "domain_exact": domain_exact,
+            "domain_suffix": domain_suffix,
+            "domain_contains": domain_contains,
+        })
+
+    raw_hints = data.get("kind_domain_hints", {})
+    if not isinstance(raw_hints, Mapping):
+        raise ValueError(f"{source}: kind_domain_hints must be a mapping/object")
+    normalized_hints: dict[str, dict[str, tuple[str, ...]]] = {}
+    for cat, hspec in raw_hints.items():
+        if not isinstance(cat, str) or cat.strip().lower() not in TAXONOMY_KIND_HINT_CATEGORIES:
+            raise ValueError(
+                f"{source}: kind_domain_hints has unknown category {cat!r} "
+                f"(allowed: {', '.join(sorted(TAXONOMY_KIND_HINT_CATEGORIES))})"
+            )
+        cat_norm = cat.strip().lower()
+        if not isinstance(hspec, Mapping):
+            raise ValueError(f"{source}: kind_domain_hints.{cat_norm} must be a mapping/object")
+        hkeys = set(hspec.keys())
+        hextra = sorted(hkeys - _TAXONOMY_KIND_HINT_KEYS)
+        if hextra:
+            raise ValueError(
+                f"{source}: kind_domain_hints.{cat_norm} has unexpected field(s): {', '.join(hextra)}"
+            )
+        owner = f"kind_domain_hints.{cat_norm}"
+        normalized_hints[cat_norm] = {
+            "domain_exact": _validate_taxonomy_domain_list(hspec.get("domain_exact"), field="domain_exact", source=source, owner=owner),
+            "domain_suffix": _validate_taxonomy_domain_list(hspec.get("domain_suffix"), field="domain_suffix", source=source, owner=owner),
+            "domain_contains": _validate_taxonomy_token_list(hspec.get("domain_contains"), field="domain_contains", source=source, owner=owner),
+        }
+
+    has_any_hint = any(
+        h["domain_exact"] or h["domain_suffix"] or h["domain_contains"]
+        for h in normalized_hints.values()
+    )
+    if not normalized_rules and not has_any_hint:
+        raise ValueError(f"{source}: taxonomy pack must define at least one intent rule or kind domain hint")
+
+    return {
+        "name": pack_name.strip().lower(),
+        "description": desc.strip(),
+        "intent_rules": tuple(normalized_rules),
+        "kind_domain_hints": normalized_hints,
+    }
+
+
+def load_taxonomy_packs(
+    packs: Iterable[str] = DEFAULT_TAXONOMY_PACKS,
+    *,
+    custom_file: str | pathlib.Path = "",
+    packs_dir: pathlib.Path = PACKS_DIR,
+) -> dict:
+    """Load, validate, and deterministically merge taxonomy packs + optional custom JSON/TOML file."""
+    if isinstance(packs, (str, bytes)):
+        raise ValueError("packs must be an iterable of pack names, not a string")
+
+    raw_loaded: list[tuple[int, dict]] = []
+    for pack_idx, pack in enumerate(packs):
+        path = _resolve_pack_path(pack, packs_dir)
+        data = _load_structured_file(path)
+        raw_loaded.append((pack_idx, validate_taxonomy_pack(data, source=str(path))))
+
+    if custom_file:
+        cpath = pathlib.Path(custom_file).expanduser()
+        data = _load_structured_file(cpath)
+        raw_loaded.append((len(raw_loaded), validate_taxonomy_pack(data, source=str(cpath))))
+
+    seen_names: set[str] = set()
+    ordered_rules: list[tuple[int, int, int, int, dict]] = []
+    merged_hints: dict[str, dict[str, list[str]]] = {
+        cat: {"domain_exact": [], "domain_suffix": [], "domain_contains": []}
+        for cat in sorted(TAXONOMY_KIND_HINT_CATEGORIES)
+    }
+
+    for pack_idx, parsed in raw_loaded:
+        for rule_idx, rule in enumerate(parsed["intent_rules"]):
+            if rule["name"] in seen_names:
+                raise ValueError(f"duplicate taxonomy rule name {rule['name']!r} across packs")
+            seen_names.add(rule["name"])
+            ordered_rules.append((
+                TAXONOMY_STAGE_ORDER[rule["stage"]],
+                rule["priority"],
+                pack_idx,
+                rule_idx,
+                rule,
+            ))
+        for cat, hspec in parsed["kind_domain_hints"].items():
+            bucket = merged_hints[cat]
+            for field in ("domain_exact", "domain_suffix", "domain_contains"):
+                for item in hspec[field]:
+                    if item not in bucket[field]:
+                        bucket[field].append(item)
+
+    if len(ordered_rules) > MAX_TAXONOMY_RULES:
+        raise ValueError(
+            f"merged taxonomy rule count {len(ordered_rules)} exceeds maximum of {MAX_TAXONOMY_RULES}"
+        )
+
+    ordered_rules.sort(key=lambda row: (row[0], row[1], row[2], row[3]))
+    return {
+        "intent_rules": tuple(row[4] for row in ordered_rules),
+        "kind_domain_hints": {
+            cat: {field: tuple(vals) for field, vals in fields.items()}
+            for cat, fields in merged_hints.items()
+        },
+    }
+

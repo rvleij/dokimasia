@@ -206,6 +206,110 @@ class WeeklyCalibrationPgTests(DecisionFixture, unittest.TestCase):
         summary = wcr.format_matrix_summary(rep)
         self.assertTrue(wcr.is_privacy_safe_summary(summary), summary)
 
+    def test_relation_v2_unlabeled_telemetry_and_label_quota_aggregation_zero_pii(self):
+        from dokimasia import i18n, taxonomy
+        now_dt = dt.datetime(2026, 11, 30, 7, 15, tzinfo=dt.timezone.utc)
+        now_ts = now_dt.timestamp()
+        intents_before = taxonomy.INTENTS
+
+        mb = "calib@example.com"
+        with self.admin.cursor() as cur:
+            cur.execute(
+                "TRUNCATE dokimasia.relation_scope_v2, dokimasia.relation_run_v2, "
+                "dokimasia.relation_msg_v2, dokimasia.relation_call_v2 CASCADE"
+            )
+            cur.execute(
+                "INSERT INTO dokimasia.relation_scope_v2(mailbox, sent_folder, collect) VALUES (%s, 'Sent', true)",
+                (mb,),
+            )
+            cur.execute(
+                "INSERT INTO dokimasia.relation_run_v2(mailbox, folder, source, period, uidvalidity, "
+                "floor_uid, ceiling_uid, scan_start, measure_start, ended_at, state, candidates, candidate_uids) "
+                "VALUES (%s, 'INBOX', 'inbox', 1, 1, 0, 10, %s, %s, %s, 'complete', 5, ARRAY[1,2,3,4,5]) RETURNING id",
+                (mb, now_dt, now_dt, now_dt),
+            )
+            run_id = cur.fetchone()[0]
+            # 1 rule-labeled, 1 model-labeled, 2 undecided (with a synthetic non-allowlisted PII token
+            # injected directly into JSONB to verify defense-in-depth ALLOW filtering), 1 abstained pending, 1 unusable
+            rows = [
+                (1, "m1", "fp1", '{"attach":true,"listed":false,"reply":false,"terms":["invoice"]}',
+                 "labeled", "invoice", "invoice|a1l0|att|in", "rule:invoice-attach-global", 0, None),
+                (2, "m2", "fp2", '{"attach":false,"listed":false,"reply":true,"terms":["message"]}',
+                 "labeled", "personal", "personal|a0l0|txt|rp", "model:deepseek-v4-flash", 0, None),
+                (3, "m3", "fp3", '{"attach":false,"listed":true,"reply":false,"terms":["update","secret_john@doe.test"]}',
+                 "onbeslist", None, None, None, 3, None),
+                (4, "m4", "fp4", '{"attach":false,"listed":true,"reply":false,"terms":["update"]}',
+                 "onbeslist", None, None, None, 3, None),
+                (5, "m5", "fp5", '{"attach":true,"listed":false,"reply":false,"terms":["contract"]}',
+                 "pending", None, None, None, 1, None),
+                (6, "m6", "fp6", '{"attach":false,"listed":false,"reply":false,"terms":[]}',
+                 "onbruikbaar", None, None, None, 0, "onbruikbaar"),
+            ]
+            for uid, mid, fp, feat, st, intent, shape, prov, abst, fail in rows:
+                cur.execute(
+                    "INSERT INTO dokimasia.relation_msg_v2(mailbox, folder, uidvalidity, uid, run_id, mid, "
+                    "observed_at, copy_at, peer, root, failure, fingerprint, features, label_state, "
+                    "intent, shape, provenance, abstentions) "
+                    "VALUES (%s, 'INBOX', 1, %s, %s, %s, %s, %s, 'sender@private.example', true, %s, %s, "
+                    "%s::jsonb, %s, %s, %s, %s, %s)",
+                    (mb, uid, run_id, mid, now_dt - dt.timedelta(days=2), now_dt - dt.timedelta(days=2),
+                     fail, fp, feat, st, intent, shape, prov, abst),
+                )
+            cur.execute(
+                "INSERT INTO dokimasia.relation_call_v2(lane, reserved_at, input_tokens, output_tokens, result) VALUES "
+                "('label', %s, 500, 40, 'ok'),"
+                "('label', %s, 500, 0, 'timeout'),"
+                "('label', %s, 500, 0, 'failed'),"
+                "('embed', %s, 100, 0, 'ok')",
+                (now_dt - dt.timedelta(hours=1), now_dt - dt.timedelta(days=2),
+                 now_dt - dt.timedelta(days=10), now_dt - dt.timedelta(hours=1)),
+            )
+        self.admin.commit()
+
+        rep = wcr.build_report(self.admin, now=now_ts)
+        rel2 = rep["relation_v2_labeling"]
+        self.assertEqual(rel2["total_30d"], 6)
+        self.assertEqual(rel2["by_state"]["labeled"], 2)
+        self.assertEqual(rel2["by_state"]["onbeslist"], 2)
+        self.assertEqual(rel2["by_state"]["pending"], 1)
+        self.assertEqual(rel2["by_state"]["onbruikbaar"], 1)
+        self.assertEqual(rel2["by_source"], {"rule": 1, "model": 1, "other": 0})
+        self.assertEqual(rel2["unlabeled_total"], 3)
+
+        # Defense-in-depth ALLOW filtering collapsed rows 3 & 4 and stripped secret_john@doe.test
+        patterns = rel2["top_unlabeled_patterns"]
+        self.assertEqual(patterns[0], {
+            "attach": False, "listed": True, "reply": False, "terms": ["update"], "count": 2,
+        })
+        self.assertEqual(patterns[1], {
+            "attach": True, "listed": False, "reply": False, "terms": ["contract"], "count": 1,
+        })
+        rel_blob = str(rel2)
+        self.assertNotIn("secret_john", rel_blob)
+        self.assertNotIn("@", rel_blob)
+        self.assertNotIn("private.example", rel_blob)
+
+        quota = rel2["label_quota"]
+        self.assertEqual((quota["limit_per_hour"], quota["limit_per_day"]), (4, 48))
+        self.assertEqual(quota["reserved_today"], 1)
+        self.assertEqual(quota["window_7d"], {"reserved": 2, "ok": 1, "failed": 0, "timeout": 1, "in_flight": 0})
+        self.assertEqual(quota["window_30d"], {"reserved": 3, "ok": 1, "failed": 1, "timeout": 1, "in_flight": 0})
+
+        # Matrix summary renders cleanly and passes strict privacy validator in EN, NL, and DE
+        for lang, marker in (
+            ("en", "Relation v2 (30d): 2 labeled (1 rule · 1 model) · 3 unlabeled · label quota 1/48/d"),
+            ("nl", "Relatie v2 (30d): 2 gelabeld (1 regel · 1 model) · 3 ongelabeld · labelquotum 1/48/d"),
+            ("de", "Beziehung v2 (30T): 2 klassifiziert (1 Regel · 1 Modell) · 3 offen · Kontingent 1/48/T"),
+        ):
+            with i18n.use_language(lang):
+                summary = wcr.format_matrix_summary(rep, lang=lang)
+                self.assertIn(marker, summary)
+                self.assertTrue(wcr.is_privacy_safe_summary(summary), summary)
+                self.assertNotIn("contract", summary)  # zero raw feature terms in Matrix line
+
+        # Invariant: taxonomy.INTENTS is never mutated
+        self.assertEqual(taxonomy.INTENTS, intents_before)
+
     def test_german_weekly_summary_passes_privacy_validator(self):
         summary = (
             "📊 **Dokimasia Wochenbericht — Woche 2026-W49**\n"

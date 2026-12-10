@@ -530,9 +530,9 @@ class W1MigrationLedgerPg(ProfileFixture, unittest.TestCase):
         import shutil
         from dokimasia.store import discover_migrations, migrate_schema, verify_migrations
 
-        # 1. Baseline 001 applied by fixture -> verify is green and phase is post-017.
+        # 1. Migrations 001 + 002 applied by fixture -> verify is green and phase is post-017.
         expected = discover_migrations()
-        self.assertEqual([m['version'] for m in expected], [1])
+        self.assertEqual([m['version'] for m in expected], [1, 2])
         with self.admin.cursor() as cur:
             self.assertEqual(verify_migrations(cur), [])
             self.assertEqual(deployed.read_rollback_phase(cur), 'post-017')
@@ -541,32 +541,34 @@ class W1MigrationLedgerPg(ProfileFixture, unittest.TestCase):
         self.assertEqual([(r[0], r[1], r[2]) for r in rows],
                          [(m['version'], m['name'], m['sha256']) for m in expected])
 
-        # 2. Apply a synthetic 002 migration, then verify against an older dir missing 002 -> db_ahead_of_image.
+        # 2. Apply a synthetic next migration (003), then verify against an older dir missing it -> db_ahead_of_image.
+        next_ver = expected[-1]['version'] + 1
+        synth_name = f'{next_ver:03d}-synthetic-noop.sql'
         with tempfile.TemporaryDirectory() as td_new, tempfile.TemporaryDirectory() as td_old:
             new_dir, old_dir = Path(td_new), Path(td_old)
             for m in expected:
                 shutil.copy2(m['path'], new_dir / m['name'])
                 shutil.copy2(m['path'], old_dir / m['name'])
-            (new_dir / '002-synthetic-noop.sql').write_text('SELECT 1;\n', encoding='utf-8')
-            res2 = migrate_schema(self.admin, commit='a' * 40, sql_dir=new_dir)
-            self.assertEqual(res2['applied'], [2])
-            self.assertEqual(res2['current_version'], 2)
+            (new_dir / synth_name).write_text('SELECT 1;\n', encoding='utf-8')
+            res_next = migrate_schema(self.admin, commit='a' * 40, sql_dir=new_dir)
+            self.assertEqual(res_next['applied'], [next_ver])
+            self.assertEqual(res_next['current_version'], next_ver)
             with self.admin.cursor() as cur:
                 ahead = verify_migrations(cur, sql_dir=old_dir)
-                self.assertTrue(any(f['reason'] == 'pending_migration:2' for f in ahead), ahead)
-            with self.assertRaisesRegex(RuntimeError, 'pending_migration:2'):
+                self.assertTrue(any(f['reason'] == f'pending_migration:{next_ver}' for f in ahead), ahead)
+            with self.assertRaisesRegex(RuntimeError, f'pending_migration:{next_ver}'):
                 migrate_schema(self.admin, commit='b' * 40, sql_dir=old_dir)
 
             # 3. Modified applied migration file -> migrate and verify refuse with hash mismatch.
-            (new_dir / '002-synthetic-noop.sql').write_text('-- tampered\n', encoding='utf-8')
+            (new_dir / synth_name).write_text('-- tampered\n', encoding='utf-8')
             with self.admin.cursor() as cur:
                 bad = verify_migrations(cur, sql_dir=new_dir)
-                self.assertEqual([f['reason'] for f in bad], ['migration_hash_mismatch:2'])
-            with self.assertRaisesRegex(RuntimeError, 'migration_hash_mismatch:2'):
+                self.assertEqual([f['reason'] for f in bad], [f'migration_hash_mismatch:{next_ver}'])
+            with self.assertRaisesRegex(RuntimeError, f'migration_hash_mismatch:{next_ver}'):
                 migrate_schema(self.admin, commit='c' * 40, sql_dir=new_dir)
 
-        # Clean up synthetic 002 row and test non-empty DB without ledger fails closed.
-        self.query('DELETE FROM dokimasia.schema_migration WHERE version = 2')
+        # Clean up synthetic migration row and test non-empty DB without ledger fails closed.
+        self.query('DELETE FROM dokimasia.schema_migration WHERE version = %s', (next_ver,))
         self.query('DROP TABLE dokimasia.schema_migration')
         with self.assertRaisesRegex(RuntimeError, 'cannot bootstrap 001-baseline.sql'):
             migrate_schema(self.admin, commit='d' * 40)

@@ -391,6 +391,7 @@ def relation_block(relation: dict, *, domain_relation: dict | None = None,
     the counts as OUR measurement, never as a claim the mail itself makes. It draws no
     verdict; the model weighs the relation against the mail.
     """
+    from .i18n.localize import localize_intent
     dom_line = domain_relation_line(domain_relation, lang=lang).strip()
     if 'counts' in relation:
         from .baseline import counting_line
@@ -399,7 +400,8 @@ def relation_block(relation: dict, *, domain_relation: dict | None = None,
         if v2:
             if v2.get('shapes_top'):
                 lines.append("Kopvormen (v2): " + ", ".join(
-                    f"{s.split('|', 1)[0]} ({n}x)" for s, n in v2['shapes_top'][:2]))
+                    f"{localize_intent(s.split('|', 1)[0], lang=lang)} ({n}x)"
+                    for s, n in v2['shapes_top'][:2]))
             beh = []
             if 'reply_rate' in v2:
                 rr = v2['reply_rate']
@@ -448,8 +450,9 @@ def relation_block(relation: dict, *, domain_relation: dict | None = None,
         # Intent part only, top 2: what the sender normally WRITES. The full signatures
         # (attachment/list/reply flags included) are in the hits line, not lost — and the
         # block stays inside its token budget even with the longest intent labels.
-        lines.append("vormen: " + ", ".join(f"{s.split('|', 1)[0]} ({n}x)"
-                                            for s, n in shapes[:2]))
+        lines.append("vormen: " + ", ".join(
+            f"{localize_intent(s.split('|', 1)[0], lang=lang)} ({n}x)"
+            for s, n in shapes[:2]))
     devs = [k for k in (relation.get("dev_kinds") or ()) if k]
     if devs:
         lines.append("afwijkingen: " + ", ".join(DEV_SHORT.get(k) or k for k in devs[:3]))

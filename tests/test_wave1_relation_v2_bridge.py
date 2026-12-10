@@ -13,8 +13,8 @@ class Rank2PhaseBBridgeTests(unittest.TestCase):
         self.claims = {
             "shapes_top": {
                 "status": "actueel", "as_of": self.fresh_iso,
-                "value": [{"vorm": "factuur|a1l0|att|in", "aantal": 12},
-                          {"vorm": "melding|a0l0|txt|in", "aantal": 4}],
+                "value": [{"vorm": "invoice|a1l0|att|in", "aantal": 12},
+                          {"vorm": "notification|a0l0|txt|in", "aantal": 4}],
             },
             "reply_rate": {
                 "status": "actueel", "as_of": self.fresh_iso,
@@ -33,7 +33,7 @@ class Rank2PhaseBBridgeTests(unittest.TestCase):
     def test_extract_v2_claims_respects_switches_freshness_and_status(self):
         scope_all = {"collect": True, "shapes": True, "replies": True, "starts": True}
         v2 = baseline.extract_v2_claims(scope_all, self.claims, self.now)
-        self.assertEqual(v2["shapes_top"], [("factuur|a1l0|att|in", 12), ("melding|a0l0|txt|in", 4)])
+        self.assertEqual(v2["shapes_top"], [("invoice|a1l0|att|in", 12), ("notification|a0l0|txt|in", 4)])
         self.assertEqual(v2["reply_rate"]["percentage"], 80.0)
         self.assertEqual(v2["reply_latency_h"]["uren"], 2.5)
         self.assertEqual(v2["initiations"]["aantal"], 3)
@@ -57,10 +57,15 @@ class Rank2PhaseBBridgeTests(unittest.TestCase):
             self.claims, self.now,
         )
         block = classify.relation_block({"counts": counts, "v2_claims": v2})
-        self.assertIn("Kopvormen (v2): factuur (12x), melding (4x)", block)
+        self.assertIn("Kopvormen (v2): invoice (12x), notification (4x)", block)
         self.assertIn("Gedrag (v2): antwoord 80.0% (8/10), mediaan 2.5u, starts 3/10", block)
         self.assertTrue(block.rstrip("\n").endswith("Een relatie is context, geen vrijspraak."))
         self.assertLessEqual(len(block), 320)
+
+        block_nl = classify.relation_block({"counts": counts, "v2_claims": v2}, lang="nl")
+        self.assertIn("Kopvormen (v2): factuur (12x), melding/notificatie (4x)", block_nl)
+        block_de = classify.relation_block({"counts": counts, "v2_claims": v2}, lang="de")
+        self.assertIn("Kopvormen (v2): Rechnung (12x), Benachrichtigung (4x)", block_de)
 
         # Without v2_claims, exact legacy counts guardrail remains
         plain = classify.relation_block({"counts": counts})

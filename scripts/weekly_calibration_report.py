@@ -97,6 +97,7 @@ def build_report(conn, *, now: float | None = None, days: int = 7) -> dict:
         "memory": {"personal_cards": 0, "personal_by_mailbox": {}, "public_cards": 0},
         "feeds": {},
         "behavior_readiness": {},
+        "relation_v2_labeling": {},
     }
 
     with conn.cursor(cursor_factory=RealDictCursor) as cur:
@@ -223,6 +224,11 @@ def build_report(conn, *, now: float | None = None, days: int = 7) -> dict:
                 for r in cur.fetchall()
             }
 
+        from dokimasia import relation_worker
+        report["relation_v2_labeling"] = relation_worker.labeling_telemetry(
+            cur, now_ts=ts, since_7d=since_7d, since_30d=since_30d,
+        )
+
     return report
 
 
@@ -314,6 +320,26 @@ def format_matrix_summary(report: dict, *, lang: str | None = None) -> str:
             for mb, info in sorted(br.items())
         ]
         lines.append(i18n.t("weekly.behavior_prefix", lang=active) + " · ".join(br_bits))
+
+    rel2 = report.get("relation_v2_labeling") or {}
+    rel_total = int(rel2.get("total_30d") or 0)
+    quota = rel2.get("label_quota") or {}
+    q_today = int(quota.get("reserved_today") or 0)
+    q_7d = int((quota.get("window_7d") or {}).get("reserved") or 0)
+    if rel_total > 0 or q_today > 0 or q_7d > 0:
+        by_state = rel2.get("by_state") or {}
+        by_src = rel2.get("by_source") or {}
+        day_lim = int(quota.get("limit_per_day") or 48)
+        lines.append(i18n.t(
+            "weekly.relation_v2",
+            lang=active,
+            labeled=int(by_state.get("labeled") or 0),
+            rule=int(by_src.get("rule") or 0),
+            model=int(by_src.get("model") or 0),
+            unlabeled=int(rel2.get("unlabeled_total") or 0),
+            today=q_today,
+            day_limit=day_lim,
+        ))
 
     portal_link = _portal_link()
     if portal_link:

@@ -772,11 +772,12 @@ def _relation_context(claims):
                 text.append(i18n.t('decisions.relation.coverage', items=sample_str))
         val = data.get('value') if status == 'actueel' else None
         if val is not None:
+            from .i18n.localize import localize_shape
             if key == 'shape_seen':
-                text.append('; '.join(f"{x['vorm']}: {x['aantal']} ({stamp(datetime.fromisoformat(x['eerste']))} — "
+                text.append('; '.join(f"{localize_shape(x['vorm'])}: {x['aantal']} ({stamp(datetime.fromisoformat(x['eerste']))} — "
                                       f"{stamp(datetime.fromisoformat(x['laatste']))})" for x in val))
             elif key == 'twin':
-                text.append(val)
+                text.append(localize_shape(val))
             elif key == 'reply_latency_h':
                 text.append(i18n.t('decisions.relation.latency_val', hours=val['uren'], pairs=val['paren']))
             else:

@@ -100,7 +100,25 @@ def process_model(db,lane,*, key, url=None, transport=emb.request, mailbox=PILOT
             selected.append((item,revision,value))
         if not selected:
             return 0
-        prepared = emb.label_payload([x[2] for x in selected]) if lane=='label' else [x[2][0] for x in selected]
+        if lane=='label':
+            kept, deferred = [], []
+            prepared = None
+            for entry in selected:
+                cand = kept + [entry]
+                try:
+                    prepared = emb.label_payload([x[2] for x in cand])
+                    kept = cand
+                except ValueError:
+                    if not kept:
+                        raise
+                    deferred.append(entry)
+            for item, _, _ in deferred:
+                cur.execute('''UPDATE relation_work_v2 SET lease_token=NULL,lease_until=NULL
+                    WHERE mailbox=%s AND lane=%s AND item=%s AND lease_token=%s''',
+                    (mailbox,lane,item,token))
+            selected = kept
+        else:
+            prepared = [x[2][0] for x in selected]
         reason = emb.reserve(cur,lane,booking=booking) if key and (lane!='label' or url) else 'providerroute_niet_beschikbaar'
         if reason:
             for item,rev,_ in selected:
@@ -246,3 +264,187 @@ def tick(db,*, label_key='', label_url='', embed_key='', transport=emb.request):
     if len(active) > 1:
         primary['mailboxes'] = reports
     return primary
+
+
+def _row_get(row, idx: int, key: str):
+    return row[key] if isinstance(row, dict) else row[idx]
+
+
+def _resolve_table(cur, name: str) -> str | None:
+    """Resolve an allowed static table name on search_path or in dokimasia schema."""
+    assert name in ('relation_msg_v2', 'relation_call_v2')
+    for candidate in (name, f'dokimasia.{name}'):
+        cur.execute('SELECT to_regclass(%s) IS NOT NULL AS ok', (candidate,))
+        row = cur.fetchone()
+        if row and _row_get(row, 0, 'ok'):
+            return candidate
+    return None
+
+
+def labeling_telemetry(
+    cur,
+    *,
+    now_ts: float,
+    since_7d: float,
+    since_30d: float,
+    top_n: int = 10,
+) -> dict:
+    """Read-only, strictly privacy-safe Relation v2 labeling & quota telemetry.
+
+    Returns aggregate counts and ALLOW-filtered feature-pattern clusters only —
+    zero subjects, zero sender addresses, zero raw email content, and zero mutation
+    of taxonomy.INTENTS.
+    """
+    from .relation_facts import ALLOW
+
+    hr_lim, day_lim = emb.lane_limits('label')
+    out: dict = {
+        'window_days': 30,
+        'total_30d': 0,
+        'by_state': {
+            'labeled': 0,
+            'onbeslist': 0,
+            'pending': 0,
+            'onbruikbaar': 0,
+            'niet_in_meetbereik': 0,
+        },
+        'by_source': {'rule': 0, 'model': 0, 'other': 0},
+        'unlabeled_total': 0,
+        'top_unlabeled_patterns': [],
+        'label_quota': {
+            'limit_per_hour': hr_lim,
+            'limit_per_day': day_lim,
+            'reserved_today': 0,
+            'utilization_today_pct': 0.0,
+            'window_7d': {'reserved': 0, 'ok': 0, 'failed': 0, 'timeout': 0, 'in_flight': 0},
+            'window_30d': {'reserved': 0, 'ok': 0, 'failed': 0, 'timeout': 0, 'in_flight': 0},
+        },
+    }
+
+    msg_tbl = _resolve_table(cur, 'relation_msg_v2')
+    if msg_tbl is not None:
+        cur.execute(
+            f"""SELECT
+                label_state,
+                CASE
+                    WHEN label_state <> 'labeled' THEN NULL
+                    WHEN provenance LIKE 'rule:%%' THEN 'rule'
+                    WHEN provenance LIKE 'model:%%' THEN 'model'
+                    ELSE 'other'
+                END AS src,
+                count(*)::int AS n,
+                count(*) FILTER (
+                    WHERE label_state = 'onbeslist'
+                       OR (label_state = 'pending' AND abstentions > 0)
+                )::int AS unlabeled_n
+            FROM {msg_tbl}
+            WHERE observed_at >= to_timestamp(%s)
+            GROUP BY 1, 2""",
+            (since_30d,),
+        )
+        for row in cur.fetchall():
+            state = str(_row_get(row, 0, 'label_state') or '')
+            src = _row_get(row, 1, 'src')
+            n = int(_row_get(row, 2, 'n') or 0)
+            unlabeled_n = int(_row_get(row, 3, 'unlabeled_n') or 0)
+            out['total_30d'] += n
+            if state in out['by_state']:
+                out['by_state'][state] += n
+            if state == 'labeled' and src in out['by_source']:
+                out['by_source'][src] += n
+            out['unlabeled_total'] += unlabeled_n
+
+        cur.execute(
+            f"""SELECT
+                COALESCE((features->>'attach')::boolean, false) AS attach,
+                COALESCE((features->>'listed')::boolean, false) AS listed,
+                COALESCE((features->>'reply')::boolean, false) AS reply,
+                COALESCE(features->'terms', '[]'::jsonb) AS terms,
+                count(*)::int AS n
+            FROM {msg_tbl}
+            WHERE observed_at >= to_timestamp(%s)
+              AND (label_state = 'onbeslist' OR (label_state = 'pending' AND abstentions > 0))
+            GROUP BY 1, 2, 3, 4
+            ORDER BY n DESC
+            LIMIT 50""",
+            (since_30d,),
+        )
+        clusters: dict[tuple[bool, bool, bool, tuple[str, ...]], int] = {}
+        for row in cur.fetchall():
+            attach = bool(_row_get(row, 0, 'attach'))
+            listed = bool(_row_get(row, 1, 'listed'))
+            reply = bool(_row_get(row, 2, 'reply'))
+            raw_terms = _row_get(row, 3, 'terms')
+            n = int(_row_get(row, 4, 'n') or 0)
+            # Defense-in-depth: strictly intersect with ALLOW so zero non-allowlisted tokens escape.
+            clean_terms = tuple(sorted({
+                str(t).strip().lower()
+                for t in (raw_terms if isinstance(raw_terms, list) else ())
+                if isinstance(t, str) and str(t).strip().lower() in ALLOW
+            }))
+            key = (attach, listed, reply, clean_terms)
+            clusters[key] = clusters.get(key, 0) + n
+
+        ranked = sorted(clusters.items(), key=lambda kv: (-kv[1], kv[0]))[:max(0, int(top_n))]
+        out['top_unlabeled_patterns'] = [
+            {
+                'attach': attach,
+                'listed': listed,
+                'reply': reply,
+                'terms': list(terms),
+                'count': count,
+            }
+            for (attach, listed, reply, terms), count in ranked
+        ]
+
+    call_tbl = _resolve_table(cur, 'relation_call_v2')
+    if call_tbl is not None:
+        cur.execute(
+            f"""WITH ref AS (
+                SELECT date_trunc('day', to_timestamp(%s) AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS day_start
+            )
+            SELECT
+                count(*) FILTER (WHERE reserved_at >= ref.day_start)::int AS reserved_today,
+                count(*) FILTER (WHERE reserved_at >= to_timestamp(%s))::int AS res_7d,
+                count(*) FILTER (WHERE reserved_at >= to_timestamp(%s) AND result = 'ok')::int AS ok_7d,
+                count(*) FILTER (WHERE reserved_at >= to_timestamp(%s) AND result = 'failed')::int AS failed_7d,
+                count(*) FILTER (WHERE reserved_at >= to_timestamp(%s) AND result = 'timeout')::int AS timeout_7d,
+                count(*) FILTER (WHERE reserved_at >= to_timestamp(%s) AND result IS NULL)::int AS inflight_7d,
+                count(*) FILTER (WHERE reserved_at >= to_timestamp(%s))::int AS res_30d,
+                count(*) FILTER (WHERE reserved_at >= to_timestamp(%s) AND result = 'ok')::int AS ok_30d,
+                count(*) FILTER (WHERE reserved_at >= to_timestamp(%s) AND result = 'failed')::int AS failed_30d,
+                count(*) FILTER (WHERE reserved_at >= to_timestamp(%s) AND result = 'timeout')::int AS timeout_30d,
+                count(*) FILTER (WHERE reserved_at >= to_timestamp(%s) AND result IS NULL)::int AS inflight_30d
+            FROM {call_tbl}
+            CROSS JOIN ref
+            WHERE lane = 'label'
+              AND reserved_at >= LEAST(to_timestamp(%s), ref.day_start)""",
+            (
+                now_ts,
+                since_7d, since_7d, since_7d, since_7d, since_7d,
+                since_30d, since_30d, since_30d, since_30d, since_30d,
+                since_30d,
+            ),
+        )
+        row = cur.fetchone()
+        if row is not None:
+            res_today = int(_row_get(row, 0, 'reserved_today') or 0)
+            out['label_quota']['reserved_today'] = res_today
+            out['label_quota']['utilization_today_pct'] = round(100.0 * res_today / max(day_lim, 1), 1)
+            out['label_quota']['window_7d'] = {
+                'reserved': int(_row_get(row, 1, 'res_7d') or 0),
+                'ok': int(_row_get(row, 2, 'ok_7d') or 0),
+                'failed': int(_row_get(row, 3, 'failed_7d') or 0),
+                'timeout': int(_row_get(row, 4, 'timeout_7d') or 0),
+                'in_flight': int(_row_get(row, 5, 'inflight_7d') or 0),
+            }
+            out['label_quota']['window_30d'] = {
+                'reserved': int(_row_get(row, 6, 'res_30d') or 0),
+                'ok': int(_row_get(row, 7, 'ok_30d') or 0),
+                'failed': int(_row_get(row, 8, 'failed_30d') or 0),
+                'timeout': int(_row_get(row, 9, 'timeout_30d') or 0),
+                'in_flight': int(_row_get(row, 10, 'inflight_30d') or 0),
+            }
+
+    return out
+

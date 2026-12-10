@@ -53,8 +53,8 @@ class HarvestParityTest(unittest.TestCase):
         msg = F.parse_message(raw)
         shape, intent = B.live_shape(msg, "facturatie@vliegservice-flevo.nl",
                                      "vliegservice-flevo.nl")
-        self.assertEqual(intent, "betaalverzoek")
-        self.assertEqual(shape, "betaalverzoek|a0l0|txt|in")
+        self.assertEqual(intent, "payment_request")
+        self.assertEqual(shape, "payment_request|a0l0|txt|in")
 
     def test_live_shape_is_none_when_no_rule_decides(self):
         import email
@@ -72,8 +72,8 @@ class HarvestParityTest(unittest.TestCase):
                b"Content-Type: text/plain\n\nx\n--b--\n")
         shape, intent = B.live_shape(email.message_from_bytes(raw), "a@example.org",
                                      "example.org")
-        self.assertEqual(intent, "factuur")
-        self.assertEqual(shape, "factuur|a1l0|att|in")
+        self.assertEqual(intent, "invoice")
+        self.assertEqual(shape, "invoice|a1l0|att|in")
 
 
 class FailureContractTest(unittest.TestCase):

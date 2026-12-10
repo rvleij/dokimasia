@@ -52,9 +52,9 @@ KEY_FILES: tuple[Path, ...] = tuple(
     Path(p) for p in (os.environ.get("DOKIMASIA_ENV_FILE", ""),
                       os.environ.get("DOKIMASIA_SECRETS_FILE", "")) if p
 )
-SIM_NIEUWSBRIEF = "nieuwsbrief/marketing"
-SIM_BETAALVERZOEK = "betaalverzoek"
-SIM_PERSOONLIJK = "persoonlijk"
+SIM_NIEUWSBRIEF = "newsletter/marketing"
+SIM_BETAALVERZOEK = "payment_request"
+SIM_PERSOONLIJK = "personal"
 
 
 def resolve_api_key() -> tuple[str, str]:
