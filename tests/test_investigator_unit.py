@@ -84,8 +84,8 @@ mode = "flag_only"
         self.assertEqual(eff.base_url, "https://primary.example.org/v1")
         self.assertEqual(eff.model, "primary-fast")
         self.assertEqual(eff.key_env, "PRIMARY_API_KEY")
-        self.assertEqual(eff.timeout, 45)
-        self.assertEqual(eff.max_tokens, 2500)
+        self.assertEqual(eff.timeout, 35)
+        self.assertEqual(eff.max_tokens, 1900)
         self.assertEqual(eff.max_body_chars, cfg.llm.max_body_chars)
 
     def test_partial_investigator_llm_merges_field_by_field(self):
@@ -94,7 +94,6 @@ mode = "flag_only"
 [investigator_llm]
 model = "investigator-strong"
 timeout = 0
-max_tokens = 0
 max_steps = 4
 wall_clock_s = 30.5
 """
@@ -107,6 +106,18 @@ wall_clock_s = 30.5
         self.assertEqual(eff.key_env, "PRIMARY_API_KEY")
         self.assertEqual(eff.timeout, 35)
         self.assertEqual(eff.max_tokens, 1900)
+
+        # Explicit max_tokens = 0 means explicitly unlimited (omit cap), overriding [llm].
+        cfg_unlimited = self._load(
+            """
+[investigator_llm]
+model = "investigator-strong"
+max_tokens = 0
+"""
+        )
+        eff_unlimited = config.effective_investigator_llm(cfg_unlimited)
+        self.assertEqual(eff_unlimited.max_tokens, 0)
+        self.assertEqual(eff_unlimited.timeout, 35)
 
     def test_full_investigator_llm_overrides_all_fields(self):
         cfg = self._load(

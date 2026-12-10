@@ -12,6 +12,7 @@ from .relation_facts import PILOT, enqueue
 
 def take(cur, lane, limit, mailbox=PILOT):
     token = str(uuid4())
+    lease_seconds = max(90, emb.label_timeout() + 60) if lane == 'label' else 90
     cur.execute('''WITH picked AS (SELECT w.mailbox,w.lane,w.item FROM relation_work_v2 w
         JOIN relation_scope_v2 s USING(mailbox)
         WHERE w.mailbox=%s AND s.collect AND w.lane=%s AND w.due<=clock_timestamp()
@@ -26,10 +27,10 @@ def take(cur, lane, limit, mailbox=PILOT):
                 ) AS marks HAVING count(*)=2))))
         AND (w.lease_until IS NULL OR w.lease_until<clock_timestamp())
         ORDER BY w.due,w.item LIMIT %s FOR UPDATE OF w SKIP LOCKED)
-        UPDATE relation_work_v2 w SET lease_token=%s, lease_until=clock_timestamp()+interval '90 seconds',
+        UPDATE relation_work_v2 w SET lease_token=%s, lease_until=clock_timestamp()+(%s || ' seconds')::interval,
         revision=w.revision+CASE WHEN w.done_revision=w.revision THEN 1 ELSE 0 END FROM picked p
         WHERE (w.mailbox,w.lane,w.item)=(p.mailbox,p.lane,p.item) RETURNING w.item,w.revision''',
-        (mailbox,lane,limit,token))
+        (mailbox,lane,limit,token,int(lease_seconds)))
     return token,cur.fetchall()
 
 
@@ -136,7 +137,7 @@ def process_model(db,lane,*, key, url=None, transport=emb.request, mailbox=PILOT
                     AND f.mid=%s AND label_state='pending' AND f.features=%s
                     AND ((r.folder='INBOX' AND r.period=%s) OR (r.folder=%s AND r.period=%s))
                     RETURNING f.peer,f.label_state,r.source''',
-                    (result,emb.form(result,value) if result else None,'model:'+emb.LABEL_MODEL if result else None,
+                    (result,emb.form(result,value) if result else None,'model:'+str(prepared[1].get('model') or emb.label_model()) if result else None,
                     result,result,mailbox,item,Json(value),sources['inbox'][1],scope['sent_folder'],sources['sent'][1]))
                 rows = cur.fetchall()
                 for peer in {row[0] for row in rows}:

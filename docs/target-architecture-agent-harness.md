@@ -106,14 +106,16 @@ flowchart TD
 ```toml
 # --- Per-mailbox config (config/mailboxes/<label>.toml) ---
 [investigator_llm]
-# Stronger reasoning model invoked only on the ~5-15% Doubt/Pivot slice (falls back to [llm])
+# Stronger reasoning model invoked on Phase-2 lanes (unset fields inherit from [llm])
 base_url = "https://api.example.com/v1"
 model = "reasoning-model-id"
 key_env = "DOKIMASIA_INVESTIGATOR_LLM_KEY"
-timeout = 45
-max_tokens = 2500
-max_steps = 5
-wall_clock_s = 45.0
+timeout = 180
+max_tokens = 0            # 0 = omit cap (unlimited for reasoning tokens)
+reasoning_effort = "high" # "" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+temperature = "omit"      # 0.0..2.0 or "omit"
+max_steps = 8             # up to HARD_MAX_STEPS = 10
+wall_clock_s = 300.0      # worker lease & stale-hold timers automatically floor above wall_clock_s
 
 # --- Instance config (config/instance.toml) ---
 [features]

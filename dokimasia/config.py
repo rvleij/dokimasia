@@ -7,6 +7,7 @@ itself stays shareable and the secret lives in exactly one place.
 from __future__ import annotations
 
 import dataclasses
+import math
 import os
 import pathlib
 import tomllib
@@ -14,6 +15,7 @@ import tomllib
 from .policy import DEFAULT_QUARANTINE_FOLDER, KNOWN_QUARANTINE_FOLDERS
 
 MODES = ("dark", "flag_only", "move")
+VALID_REASONING_EFFORTS = ("", "none", "minimal", "low", "medium", "high", "xhigh", "max")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -51,26 +53,33 @@ class LlmCfg:
     key_env: str = "OLLAMA_API_KEY"
     timeout: int = 45
     max_body_chars: int = 6000
-    # A cap, not a spend: the answer costs ~200 output tokens, but the model occasionally pads
-    # its JSON and 800 cut it mid-object (finish_reason=length -> no closing brace ->
-    # ClassifierError, three attempts lost, the mail waits a cycle). Room to ramble beats that.
+    # A cap, not a spend: 0 means unlimited (omit max_tokens from request payload), which avoids
+    # truncating reasoning models whose hidden thinking tokens count against completion_tokens.
     max_tokens: int = 2000
+    reasoning_effort: str = ""
+    temperature: float | None = 0.0
 
 
 @dataclasses.dataclass(frozen=True)
 class InvestigatorLlmCfg:
     """Optional dedicated LLM config for the Phase-2 investigator harness (`[investigator_llm]`).
 
-    Empty fields fall back field-by-field to `[llm]` via `effective_investigator_llm(cfg)`.
+    Unset (`""` / `None`) fields fall back field-by-field to `[llm]` via
+    `effective_investigator_llm(cfg)`. Explicit `max_tokens = 0` means unlimited (omit cap),
+    and explicit `temperature = "omit"` sets `temperature_omit = True` so `[investigator_llm]`
+    can omit `temperature` even when `[llm]` specifies a numeric value.
     """
 
     base_url: str = ""
     model: str = ""
     key_env: str = ""
-    timeout: int = 45
-    max_tokens: int = 2500
-    max_steps: int = 5
-    wall_clock_s: float = 45.0
+    timeout: int | None = None
+    max_tokens: int | None = None
+    max_steps: int = 8
+    wall_clock_s: float = 300.0
+    reasoning_effort: str = ""
+    temperature: float | None = None
+    temperature_omit: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -306,8 +315,7 @@ def load_config(path: str | pathlib.Path) -> Config:
             review=quarantine_folder,
             spam=str(folders_raw.get("spam", "Junk"))),
         delivery=DeliveryCfg(matrix_dm=(data.get("delivery") or {}).get("matrix_dm", "")),
-        llm=LlmCfg(**{k: v for k, v in (data.get("llm") or {}).items()
-                      if k in LlmCfg.__dataclass_fields__}),
+        llm=_llm(data.get("llm")),
         limits=LimitsCfg(**{k: v for k, v in (data.get("limits") or {}).items()
                              if k in LimitsCfg.__dataclass_fields__}),
         actions=ActionsCfg(
@@ -476,23 +484,107 @@ def effective_a2a_agents(cfg: Config) -> tuple[A2AAgentCfg, ...]:
     return tuple(agents.values())
 
 
+def _parse_reasoning_effort(raw: object, section: str) -> str:
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise ValueError(f"[{section}].reasoning_effort must be a string")
+    val = raw.strip().lower()
+    if val not in VALID_REASONING_EFFORTS:
+        raise ValueError(
+            f"[{section}].reasoning_effort must be one of {VALID_REASONING_EFFORTS}, got {val!r}"
+        )
+    return val
+
+
+def _parse_temperature(raw: object, section: str) -> tuple[float | None, bool]:
+    """Parse TOML temperature: finite float in [0.0, 2.0] or literal 'omit' -> (None, True)."""
+    if isinstance(raw, str):
+        if raw.strip().lower() == "omit":
+            return None, True
+        raise ValueError(
+            f"[{section}].temperature must be a finite number in 0.0..2.0 or 'omit', got {raw!r}"
+        )
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValueError(
+            f"[{section}].temperature must be a finite number in 0.0..2.0 or 'omit'"
+        )
+    val = float(raw)
+    if not math.isfinite(val) or not (0.0 <= val <= 2.0):
+        raise ValueError(
+            f"[{section}].temperature must be a finite number in 0.0..2.0 or 'omit', got {raw!r}"
+        )
+    return val, False
+
+
+def _llm(raw: object) -> LlmCfg:
+    if not raw:
+        return LlmCfg()
+    if not isinstance(raw, dict):
+        raise ValueError("[llm] must be a TOML table")
+    timeout = raw.get("timeout", LlmCfg.timeout)
+    if type(timeout) is not int or timeout < 1:
+        raise ValueError("[llm].timeout must be an integer >= 1")
+    max_body_chars = raw.get("max_body_chars", LlmCfg.max_body_chars)
+    if type(max_body_chars) is not int or max_body_chars < 1:
+        raise ValueError("[llm].max_body_chars must be an integer >= 1")
+    max_tokens = raw.get("max_tokens", LlmCfg.max_tokens)
+    if type(max_tokens) is not int or max_tokens < 0:
+        raise ValueError("[llm].max_tokens must be an integer >= 0")
+    reasoning_effort = _parse_reasoning_effort(raw.get("reasoning_effort", ""), "llm")
+    if "temperature" in raw:
+        temperature, _ = _parse_temperature(raw["temperature"], "llm")
+    else:
+        temperature = LlmCfg.temperature
+    return LlmCfg(
+        base_url=str(raw["base_url"]).strip() if "base_url" in raw else LlmCfg.base_url,
+        model=str(raw["model"]).strip() if "model" in raw else LlmCfg.model,
+        key_env=str(raw["key_env"]).strip() if "key_env" in raw else LlmCfg.key_env,
+        timeout=timeout,
+        max_body_chars=max_body_chars,
+        max_tokens=max_tokens,
+        reasoning_effort=reasoning_effort,
+        temperature=temperature,
+    )
+
+
 def _investigator_llm(raw: object) -> InvestigatorLlmCfg:
     if not raw:
         return InvestigatorLlmCfg()
     if not isinstance(raw, dict):
         raise ValueError("[investigator_llm] must be a TOML table")
-    timeout = raw.get("timeout", 45)
-    if type(timeout) is not int or timeout < 0:
-        raise ValueError("[investigator_llm].timeout must be an integer >= 0")
-    max_tokens = raw.get("max_tokens", 2500)
-    if type(max_tokens) is not int or max_tokens < 0:
-        raise ValueError("[investigator_llm].max_tokens must be an integer >= 0")
-    max_steps = raw.get("max_steps", 5)
+    timeout: int | None = None
+    if "timeout" in raw:
+        t_raw = raw["timeout"]
+        if type(t_raw) is not int or t_raw < 0:
+            raise ValueError("[investigator_llm].timeout must be an integer >= 0")
+        timeout = t_raw if t_raw > 0 else None
+    max_tokens: int | None = None
+    if "max_tokens" in raw:
+        mt_raw = raw["max_tokens"]
+        if type(mt_raw) is not int or mt_raw < 0:
+            raise ValueError("[investigator_llm].max_tokens must be an integer >= 0")
+        max_tokens = mt_raw
+    max_steps = raw.get("max_steps", InvestigatorLlmCfg.max_steps)
     if type(max_steps) is not int or max_steps < 1:
         raise ValueError("[investigator_llm].max_steps must be an integer >= 1")
-    wall_clock_s = raw.get("wall_clock_s", 45.0)
-    if isinstance(wall_clock_s, bool) or not isinstance(wall_clock_s, (int, float)) or float(wall_clock_s) <= 0:
+    wall_clock_s = raw.get("wall_clock_s", InvestigatorLlmCfg.wall_clock_s)
+    if (
+        isinstance(wall_clock_s, bool)
+        or not isinstance(wall_clock_s, (int, float))
+        or not math.isfinite(float(wall_clock_s))
+        or float(wall_clock_s) <= 0
+    ):
         raise ValueError("[investigator_llm].wall_clock_s must be a positive number")
+    reasoning_effort = _parse_reasoning_effort(
+        raw.get("reasoning_effort", ""), "investigator_llm"
+    )
+    temperature: float | None = None
+    temperature_omit = False
+    if "temperature" in raw:
+        temperature, temperature_omit = _parse_temperature(
+            raw["temperature"], "investigator_llm"
+        )
     return InvestigatorLlmCfg(
         base_url=str(raw.get("base_url", "")).strip(),
         model=str(raw.get("model", "")).strip(),
@@ -501,20 +593,45 @@ def _investigator_llm(raw: object) -> InvestigatorLlmCfg:
         max_tokens=max_tokens,
         max_steps=max_steps,
         wall_clock_s=float(wall_clock_s),
+        reasoning_effort=reasoning_effort,
+        temperature=temperature,
+        temperature_omit=temperature_omit,
     )
 
 
 def effective_investigator_llm(cfg: Config) -> LlmCfg:
-    """Resolve the effective LlmCfg for the investigator, falling back field-by-field to `cfg.llm`."""
+    """Resolve the effective LlmCfg for Phase-2 lanes, falling back field-by-field to `cfg.llm`."""
     inv = getattr(cfg, "investigator_llm", None) or InvestigatorLlmCfg()
     base = cfg.llm
+    eff_timeout = (
+        int(inv.timeout)
+        if (inv.timeout is not None and int(inv.timeout) > 0)
+        else base.timeout
+    )
+    eff_max_tokens = (
+        int(inv.max_tokens)
+        if inv.max_tokens is not None
+        else base.max_tokens
+    )
+    eff_effort = (
+        (getattr(inv, "reasoning_effort", "") or "").strip().lower()
+        or (getattr(base, "reasoning_effort", "") or "").strip().lower()
+    )
+    if getattr(inv, "temperature_omit", False):
+        eff_temperature: float | None = None
+    elif getattr(inv, "temperature", None) is not None:
+        eff_temperature = float(inv.temperature)
+    else:
+        eff_temperature = getattr(base, "temperature", 0.0)
     return LlmCfg(
         base_url=(inv.base_url or "").strip() or base.base_url,
         model=(inv.model or "").strip() or base.model,
         key_env=(inv.key_env or "").strip() or base.key_env,
-        timeout=int(inv.timeout) if inv.timeout else base.timeout,
+        timeout=eff_timeout,
         max_body_chars=base.max_body_chars,
-        max_tokens=int(inv.max_tokens) if inv.max_tokens else base.max_tokens,
+        max_tokens=eff_max_tokens,
+        reasoning_effort=eff_effort,
+        temperature=eff_temperature,
     )
 
 

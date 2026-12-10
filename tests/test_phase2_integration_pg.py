@@ -507,6 +507,13 @@ class Phase2IntegrationPgTests(DecisionFixture, unittest.TestCase):
                 "UPDATE dokimasia.investigator_job SET created_at = now() - interval '10 minutes' WHERE job_id = %s",
                 (jid,),
             )
+        # 10 minutes (600s) is inside STALE_HELD_SECONDS (900s): must not prematurely expire.
+        self.assertEqual(investigator_worker.drain_outbox(self.store, self.cfg, box), [])
+        with self.store.db.cursor() as cur:
+            cur.execute(
+                "UPDATE dokimasia.investigator_job SET created_at = now() - interval '20 minutes' WHERE job_id = %s",
+                (jid,),
+            )
         drained = investigator_worker.drain_outbox(self.store, self.cfg, box)
         self.assertEqual(len(drained), 1)
         self.assertEqual(drained[0]["outcome"], "fallback_alert")

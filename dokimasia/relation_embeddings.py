@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 from hashlib import sha256
 import json
 from math import isfinite
+import os
 from secrets import token_hex
 from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -14,8 +15,70 @@ MODEL = 'BAAI/bge-m3'
 RECIPE = 'bge-m3:relation-form-v2.1'
 EMBED_URL = 'https://api.deepinfra.com/v1/openai/embeddings'
 LABEL_MODEL = 'deepseek-v4-flash'
+LABEL_REASONING_EFFORT = ''
+LABEL_MAX_TOKENS = 0
+LABEL_TIMEOUT = 120
+LABEL_TEMPERATURE: float | None = 0.0
+LABEL_COMPLETION_TOKEN_MAX = 65536
+VALID_REASONING_EFFORTS = ('', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')
 LIMITS = {'label':(2,12),'embed':(2,24),'live':(4,24)}
 DIMS = 1024
+
+
+def label_model() -> str:
+    raw = os.environ.get('DOKIMASIA_RELATION_LABEL_MODEL', '').strip()
+    return raw or LABEL_MODEL
+
+
+def label_reasoning_effort() -> str:
+    raw = os.environ.get('DOKIMASIA_RELATION_LABEL_REASONING_EFFORT')
+    val = (LABEL_REASONING_EFFORT if raw is None else raw).strip().lower()
+    if val not in VALID_REASONING_EFFORTS:
+        raise ValueError(f'invalid DOKIMASIA_RELATION_LABEL_REASONING_EFFORT: {val!r}')
+    return val
+
+
+def label_max_tokens() -> int:
+    raw = os.environ.get('DOKIMASIA_RELATION_LABEL_MAX_TOKENS', '').strip()
+    if not raw:
+        val = LABEL_MAX_TOKENS
+    else:
+        try:
+            val = int(raw)
+        except ValueError as exc:
+            raise ValueError(f'invalid DOKIMASIA_RELATION_LABEL_MAX_TOKENS: {raw!r}') from exc
+    if type(val) is not int or val < 0:
+        raise ValueError(f'DOKIMASIA_RELATION_LABEL_MAX_TOKENS must be an integer >= 0, got {val!r}')
+    return val
+
+
+def label_timeout() -> int:
+    raw = os.environ.get('DOKIMASIA_RELATION_LABEL_TIMEOUT', '').strip()
+    if not raw:
+        val = LABEL_TIMEOUT
+    else:
+        try:
+            val = int(raw)
+        except ValueError as exc:
+            raise ValueError(f'invalid DOKIMASIA_RELATION_LABEL_TIMEOUT: {raw!r}') from exc
+    if type(val) is not int or val < 1:
+        raise ValueError(f'DOKIMASIA_RELATION_LABEL_TIMEOUT must be an integer >= 1, got {val!r}')
+    return val
+
+
+def label_temperature() -> float | None:
+    raw = os.environ.get('DOKIMASIA_RELATION_LABEL_TEMPERATURE', '').strip()
+    if not raw:
+        return LABEL_TEMPERATURE
+    if raw.lower() == 'omit':
+        return None
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise ValueError(f'invalid DOKIMASIA_RELATION_LABEL_TEMPERATURE: {raw!r}') from exc
+    if not isfinite(val) or not (0.0 <= val <= 2.0):
+        raise ValueError(f'DOKIMASIA_RELATION_LABEL_TEMPERATURE must be in 0.0..2.0 or omit, got {raw!r}')
+    return val
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -81,16 +144,29 @@ def label_payload(features):
               '[[exact id,intent number or null,confidence 0 to 1],...]}. No other text.')
     if len((system+prompt).encode('utf-8'))>1800:  # byte-token upper bound + reserve for chat framing
         raise ValueError('label input exceeds conservative token bound')
-    payload = dict(model=LABEL_MODEL,temperature=0,max_tokens=768,
-        response_format={'type':'json_object'}, messages=[dict(role='system',content=system),dict(role='user',content=prompt)])
+    payload = dict(
+        model=label_model(),
+        response_format={'type':'json_object'},
+        messages=[dict(role='system',content=system),dict(role='user',content=prompt)],
+    )
+    temp = label_temperature()
+    if temp is not None:
+        payload['temperature'] = temp
+    max_tok = label_max_tokens()
+    if max_tok > 0:
+        payload['max_tokens'] = max_tok
+    effort = label_reasoning_effort()
+    if effort:
+        payload['reasoning_effort'] = effort
     return codes, payload
 
 
-def labels(codes, payload, url, key, *, timeout=20, transport=request, metrics=None):
-    response = transport(url.rstrip('/')+'/chat/completions',key,payload,timeout)
+def labels(codes, payload, url, key, *, timeout=None, transport=request, metrics=None):
+    eff_timeout = label_timeout() if timeout is None else timeout
+    response = transport(url.rstrip('/')+'/chat/completions',key,payload,eff_timeout)
     usage = response.get('usage', {})
     if (type(usage.get('prompt_tokens')) is not int or not 0 <= usage['prompt_tokens']<=2048 or
-        type(usage.get('completion_tokens')) is not int or not 0 <= usage['completion_tokens']<=768):
+        type(usage.get('completion_tokens')) is not int or not 0 <= usage['completion_tokens']<=LABEL_COMPLETION_TOKEN_MAX):
         raise ValueError('unverified token budget')
     if metrics is not None:
         metrics.update(input=usage['prompt_tokens'],output=usage['completion_tokens'])
