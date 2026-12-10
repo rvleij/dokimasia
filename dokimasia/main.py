@@ -541,8 +541,9 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
     esc_reasons: list[str] = []
     fresh_evidence = bool(anomaly['hits'] or payment['changed'] or sig.get('hard')
                           or baseline_mod.raising_devs(effective_dev, relation))
+    tier3_hook = _tier3_external_hook_enabled(cfg)
     auto = None
-    if (isinstance(store, Store) and cfg.escalation.enabled and cfg.actions.mode != 'dark'
+    if (tier3_hook and isinstance(store, Store) and cfg.escalation.enabled and cfg.actions.mode != 'dark'
             and (not known_campaign or fresh_evidence)):
         from . import instance as _instance
         if _instance.has_explicit_instance():
@@ -585,12 +586,12 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
         if anomaly['hits'] and cfg.escalation.enabled:
             escalate = True
             esc_reasons = [*anomaly['hits'], *esc_reasons]
-        if escalate and store.escalations_queued_today() >= cfg.escalation.max_per_day:
+        if escalate and tier3_hook and store.escalations_queued_today() >= cfg.escalation.max_per_day:
             escalate = False
             esc_reasons = [f"daglimiet {cfg.escalation.max_per_day} bereikt — niet in wachtrij"]
             decision = policy.annotate_known(decision, {"verdict": "niet onderzocht (daglimiet)"})
         elif escalate:
-            decision = policy.escalate_decision(decision, esc_reasons)
+            decision = policy.escalate_decision(decision, esc_reasons, suppress_alert=tier3_hook)
         if payment['changed']:
             # A queued dossier is not delivery: the immediate payment warning stays visible.
             decision.alert = True
@@ -925,14 +926,14 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
             with store.db.cursor(cursor_factory=RealDictCursor) as cur:
                 profile_actions.notice(cur, mailbox=cfg.imap.mailbox, ident=profile_decision,
                                        kind=kind, text=text, sender_name=facts.get('display_name', ''))
-                if auto and profile_decision and message_id:
+                if tier3_hook and auto and profile_decision and message_id:
                     try_auto_research(cur, mailbox=cfg.imap.mailbox, validity=validity, uid=uid,
                                       addr=facts['from_addr'], mid=message_id, decision=profile_decision,
                                       reason=auto, evidence=evidence, campaign=campaign,
                                       label=escalation.campaign_label(facts['from_addr'], subject))
         elif isinstance(store, Store):
             research = dict(reason=auto, evidence=evidence, campaign=campaign,
-                            label=escalation.campaign_label(facts['from_addr'], subject)) if auto else None
+                            label=escalation.campaign_label(facts['from_addr'], subject)) if (tier3_hook and auto) else None
             store.add_decision_alert(kind, text, uid=uid, addr=facts['from_addr'], mid=message_id,
                                      source_folder=done['folder'] if done.get('moved') else 'INBOX',
                                      sender_name=facts.get('display_name', ''), research=research,
@@ -1087,7 +1088,7 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
             stamp = None if applied else store.own_domain_floor_stamp(thread_keys)
             if applied or stamp is not None:
                 store.note_own_domain_floor(thread_keys, raised_at=stamp)
-    if escalate and _tier3_external_hook_enabled(cfg) and not (pilot and profile_decision is not None):
+    if escalate and tier3_hook and not (pilot and profile_decision is not None):
         esc_id = store.add_escalation(
             mailbox=cfg.imap.mailbox, uidvalidity=store.uidvalidity(cfg.imap.mailbox), uid=uid,
             message_id=message_id, from_addr=facts["from_addr"],

@@ -146,19 +146,25 @@ def bypass_reason(addresses, from_addr: str, auth: dict) -> str:
     return ""
 
 
-def escalate_decision(decision: Decision, reasons: list[str]) -> Decision:
+def escalate_decision(
+    decision: Decision,
+    reasons: list[str],
+    *,
+    suppress_alert: bool = True,
+) -> Decision:
     """An escalation never changes the route — it guarantees a marker and hands the reasoning on.
 
     Two cases. If the mail would otherwise have been left alone, it gets a yellow flag in place
-    (the stranger-opened-a-conversation marker) and no DM, because the dossier DM is the message
-    Robin wants per investigation. If the model itself already called it review or worse, the
-    routing stands untouched and only the alert is suppressed — tier 3 is about to say something
-    more useful than a colour.
+    (the stranger-opened-a-conversation marker) and — when an external Tier-3 dossier DM is active
+    (``suppress_alert=True``) — suppresses the alert so the dossier DM is the sole notification.
+    When no external Tier-3 hook is active (``suppress_alert=False``), alerts are preserved so the
+    portal / built-in Async Investigator path still surfaces the review.
     """
     if decision.action == "none":
-        return Decision("flag_only", alert=False, kind="review", colour="yellow", level=1,
+        return Decision("flag_only", alert=not suppress_alert, kind="review", colour="yellow", level=1,
                         reasons=list(reasons))
-    decision.alert = False
+    if suppress_alert:
+        decision.alert = False
     decision.reasons = list(reasons) + list(decision.reasons)
     return decision
 

@@ -398,6 +398,21 @@ class PolicyTest(unittest.TestCase):
         self.assertEqual(out.route, "review", "escalation must never re-route a mail")
         self.assertFalse(out.alert)
 
+    def test_escalation_without_alert_suppression_keeps_alerts_enabled(self):
+        d_none = policy.Decision("none")
+        out_none = policy.escalate_decision(
+            d_none, ["onbekende afzender opent een gesprek"], suppress_alert=False
+        )
+        self.assertEqual(out_none.action, "flag_only")
+        self.assertEqual(out_none.colour, "yellow")
+        self.assertTrue(out_none.alert)
+
+        d_susp = policy.Decision("flag_and_move", alert=True, colour="orange", level=2, route="review")
+        out_susp = policy.escalate_decision(d_susp, ["reden"], suppress_alert=False)
+        self.assertEqual(out_susp.action, "flag_and_move")
+        self.assertEqual(out_susp.route, "review")
+        self.assertTrue(out_susp.alert)
+
     def test_a_known_campaign_annotates_without_changing_the_decision(self):
         d = policy.Decision("none")
         out = policy.annotate_known(d, {"verdict": "scam", "stage": "1",
