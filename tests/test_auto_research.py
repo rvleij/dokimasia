@@ -121,6 +121,39 @@ class AutoPg(notice_fixtures.NoticePg):
         self.assertEqual(self.query('SELECT count(*) FROM escalations WHERE auto_decision_id IS NOT NULL'), [(1,)])
         self.assertEqual(self.query('SELECT count(*) FROM decision WHERE status=\'open\''), [(1,)])
 
+    def test_tier3_external_hook_disabled_skips_escalations_and_unblocks_hold_phase1(self):
+        cfg = config.Config(imap=config.ImapCfg('offline.invalid', 993, MB, ''),
+            folders=config.FoldersCfg(), delivery=config.DeliveryCfg(), llm=config.LlmCfg(),
+            limits=config.LimitsCfg(), actions=config.ActionsCfg(mode='move'), bills=config.BillsCfg(),
+            brands=config.BrandsCfg(), escalation=config.EscalationCfg(enabled=True))
+        raw = (b'From: Someone <sender@outside.example>\r\nTo: child@example.com\r\n'
+               b'Message-ID: <no-hook@example.test>\r\nSubject: TEST ordinary doubt\r\n\r\nHello.')
+        box = NS(fetch_raw=lambda _: raw, count_sent_to=lambda _: 0, count_from=lambda *a, **kw: 0,
+                 flag=lambda *a, **kw: True)
+        verdict = Verdict(verdict='safe', category='other', confidence=.4, novelty_only=True)
+        wake = threading.Event()
+        with (patch.object(main, '_tier3_external_hook_enabled', return_value=False),
+              patch.object(main.classify, 'call', return_value=verdict),
+              patch.object(main.classify, 'second_opinion', return_value=None),
+              patch.object(main.classify, 'api_key_from_env', return_value='TEST')):
+            with closing(db()) as conn:
+                conn.autocommit = True
+                store = Store.__new__(Store)
+                store.dsn = 'TEST fixture'
+                store.db = conn
+                store.mailbox = MB
+                store.set_uidvalidity(MB, 17)
+                main.process_uid(cfg, store, box, 42, dry_run=False, investigator_wake=wake)
+        # Zero new rows in legacy escalations (neither auto_research nor add_escalation)
+        self.assertEqual(self.query('SELECT count(*) FROM escalations WHERE message_id=%s', ('<no-hook@example.test>',)), [(0,)])
+        # Async Investigator job is queued with hold_alert=True (no longer blocked by legacy auto)
+        jobs = self.query(
+            'SELECT status, hold_alert FROM investigator_job WHERE mailbox=%s AND message_id=%s',
+            (MB, '<no-hook@example.test>'),
+        )
+        self.assertEqual(jobs, [('queued', True)])
+        self.assertTrue(wake.is_set())
+
     def test_publish_advice_in_place_without_a_second_dm(self):
         self.install_lifecycle()
         ident, status = self.enqueue(2)

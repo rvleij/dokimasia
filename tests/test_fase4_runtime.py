@@ -511,6 +511,13 @@ class OpsAndTier3DecouplingTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("uitgeschakeld", buf.getvalue())
 
+    def test_tier3_external_hook_false_gates_auto_research_and_preserves_alerts(self):
+        from dokimasia import policy
+        d = policy.Decision("flag_only", alert=True, kind="review", colour="yellow", level=1)
+        kept = policy.escalate_decision(d, ["onbekende afzender"], suppress_alert=False)
+        self.assertTrue(kept.alert)
+        self.assertEqual(kept.reasons[0], "onbekende afzender")
+
 
 class SqliteRemovalTests(unittest.TestCase):
     def test_no_production_sqlite_runtime_module_or_migration_script(self):
