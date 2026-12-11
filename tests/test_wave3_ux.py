@@ -108,6 +108,133 @@ class MeasuredSummaryUxTests(unittest.TestCase):
         self.assertIn("Count stale", html_stale)
         self.assertNotIn("First contact", html_stale)
 
+    def test_redesigned_decision_page_orders_hero_checks_choices_above_audit_drawers(self):
+        d = _sample_decision({
+            "floor": "suspicious",
+            "raises": [{"before": "safe", "floor": "suspicious", "reasons": ["Brand mismatch"], "hits": ["Brand mismatch"]}],
+            "display_risk": {
+                "auth": {"spf": "pass", "dkim": "pass", "dmarc": "pass"},
+                "spam_score": -0.9,
+                "asks_for": {"credentials": True, "personal_data": True, "payment": False},
+                "has_attachments": False,
+            },
+            "virustotal": [{"host": "phish.example", "malicious": 2, "suspicious": 0}],
+            "investigator_gate": {"investigate": True, "hold_active": False, "reasons": ["brand_mismatch"]},
+        })
+        d["choices"] = {
+            "review_spam": {"label": "This is spam", "text": "Move to Junk."},
+            "review_valid": {"label": "This is a legitimate email", "text": "Keep in INBOX."},
+        }
+        d["review_source"] = {
+            "local_complete": True,
+            "local_summary": "Geen positief bewijs dat de waarschuwing verklaart.",
+            "local_verdict": "onbeslist",
+        }
+        d["investigator"] = {
+            "contract_outcome": "keep_human",
+            "contract_reason": "hard_floor",
+            "verdict": "phishing",
+            "confidence": 0.99,
+            "summary": "Clear credential phishing impersonating a Dutch brand.",
+            "reasoning": ["Domain unrelated to brand.", "2 VirusTotal reports on link."],
+            "evidence_refs": ["tool:virustotal:phish.example"],
+            "model": "gpt-5-mini",
+            "latency_ms": 4200,
+            "tool_call_count": 4,
+        }
+        d["relation_context_v2"] = {
+            "shape_seen": {"status": "onvoldoende_steekproef", "as_of": "2026-12-11T00:00:04+01:00", "window_start": "2026-09-12T00:00:04+01:00", "sample": {"basis": 0, "gelabeld": 0}},
+            "reply_rate": {"status": "onvoldoende_steekproef", "as_of": "2026-12-11T00:00:04+01:00", "window_start": "2026-09-12T00:00:04+01:00", "sample": {"basis": 0}},
+            "reply_latency_h": {"status": "onvoldoende_steekproef", "as_of": "2026-12-11T00:00:04+01:00", "window_start": "2026-09-12T00:00:04+01:00", "sample": {"basis": 0}},
+            "initiations": {"status": "onvoldoende_steekproef", "as_of": "2026-12-11T00:00:04+01:00", "window_start": "2026-09-12T00:00:04+01:00", "sample": {"basis": 0}},
+            "twin": {"status": "uitgeschakeld"},
+        }
+        html = dp.detail(d, may_answer=True, token="tok")
+
+        # Unified verdict-first ordering: Hero -> Quick Checks -> Your choice -> Audit drawers
+        self.assertIn("Clear credential phishing impersonating a Dutch brand.", html)
+        self.assertLess(html.index("Clear credential phishing"), html.index("What Dokimasia measured"))
+        self.assertLess(html.index("What Dokimasia measured"), html.index("Your choice"))
+        self.assertLess(html.index("Your choice"), html.index("Full investigation &amp; audit details"))
+
+        # No competing Phase 2 heading or noisy "Human verdict: Not recorded" on open card
+        self.assertNotIn("Phase 2 — AI investigation", html)
+        self.assertNotIn("Human verdict:", html)
+
+        # Active asks shown as pills, inactive asks omitted from Hero
+        self.assertIn("Email asks for:", html)
+        self.assertIn("credentials</span>", html)
+        self.assertIn("personal data</span>", html)
+
+        # Relation baseline: zero double-escaped <time> tags, collapsed zero-history notice, hidden disabled row
+        self.assertNotIn("&lt;time", html)
+        self.assertIn("<time datetime=", html)
+        self.assertIn("No prior email history found for this sender.", html)
+        self.assertNotIn("Most similar format in measured set", html)
+
+    def test_deep_investigation_bar_appears_between_checks_and_choices_when_no_investigator(self):
+        d = _sample_decision({
+            "floor": "review",
+            "display_risk": {"auth": {"spf": "pass", "dkim": "pass", "dmarc": "pass"}},
+        })
+        d["choices"] = {"review_valid": {"label": "This is a legitimate email", "text": "Keep."}}
+        html = dp.detail(d, may_answer=True, token="tok")
+        self.assertIn("Run deep AI investigation", html)
+        self.assertLess(html.index("What Dokimasia measured"), html.index("Run deep AI investigation"))
+        self.assertLess(html.index("Run deep AI investigation"), html.index("Your choice"))
+        self.assertLess(html.index("Your choice"), html.index("Full investigation &amp; audit details"))
+
+        d["deep_investigate_pending"] = True
+        pending_html = dp.detail(d, may_answer=True, token="tok")
+        self.assertIn("Queued</span>", pending_html)
+        self.assertIn("already queued or running", pending_html)
+
+    def test_receipt_and_mail_detail_use_unified_verdict_and_audit_drawers(self):
+        from dokimasia import portal_pages
+        d = _sample_decision({
+            "floor": "suspicious",
+            "display_risk": {"auth": {"spf": "pass", "dkim": "fail", "dmarc": "fail"}},
+        })
+        d["status"] = "answered"
+        d["choice"] = "review_spam"
+        d["answered_at"] = datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
+        d["review_receipt"] = {
+            "answer_contract": "review_v4",
+            "choice": "review_spam",
+            "label": "This is spam",
+            "effect_text": "Queued move to Junk.",
+        }
+        receipt_html = dp.detail(d, may_answer=False)
+        self.assertIn("Full investigation &amp; audit details", receipt_html)
+        self.assertIn("Human verdict:", receipt_html)
+        self.assertNotIn("Phase 2 — AI investigation", receipt_html)
+
+        md_html = portal_pages.mail_detail(
+            {
+                "mailbox": "robin@example.com",
+                "from_addr": "sender@example.org",
+                "from_domain": "example.org",
+                "subject": "Invoice",
+                "first_seen": 1700000000,
+                "verdict": "review",
+                "confidence": 0.8,
+                "category": "bill",
+                "model": "test-model",
+                "measured": {"floor": "review", "display_risk": {"auth": {"spf": "pass"}}},
+                "contact": {"kind": "organisatie", "kind_source": "auto"},
+            },
+            ["robin"],
+            "",
+        )
+        self.assertIn("hero-warn", md_html)
+        self.assertIn("What Dokimasia measured", md_html)
+        self.assertIn("Sender profile &amp; infrastructure", md_html)
+        self.assertIn("Technical details", md_html)
+
+
+from tests.instance_fixture import module_hooks as _inst_hooks
+setUpModule, tearDownModule = _inst_hooks()
+
 
 if __name__ == "__main__":
     unittest.main()

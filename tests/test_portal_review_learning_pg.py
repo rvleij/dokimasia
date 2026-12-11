@@ -125,8 +125,8 @@ class ReviewPgFixture(http.DecisionFixture, unittest.TestCase):
     def accept(self, ident, action):
         status, _, page = self.request(f'/decisions/{ident}')
         self.assertEqual(status, 200)
-        self.assertLess(page.index('Fase 1'), page.index('AI-onderzoek'))
-        self.assertLess(page.index('AI-onderzoek'), page.index('data-choice'))
+        self.assertLess(page.index('class="panel hero'), page.index('data-choice'))
+        self.assertLess(page.index('data-choice'), page.index('Volledig onderzoek &amp; technische details'))
         self.assertEqual(re.findall('data-choice="([^"]+)"',page), list(CHOICES))
         form, cookie, _ = self.form(ident, action)
         code, _, _ = self.submit(ident, form, cookie)

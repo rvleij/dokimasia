@@ -513,13 +513,17 @@ class Daemon(p2.pg.ProfileFixture, unittest.TestCase):
             self.assertIsNone(p2.decision_read.detail(conn,p2.ACL,p2.PARTNER,ident))
         html=_decision_context(detail)
         self.assertIn('Most similar format in measured set',html)
-        self.assertIn('Current · as of',html)
+        self.assertIn('Current</span>',html)
+        self.assertIn('as of <time ',html)
+        self.assertNotIn('&lt;time',html)
         self.assertIn(outcome['value'],html)
         from dokimasia import i18n as _i18n
         with _i18n.use_language('nl'):
             html_nl=_decision_context(detail)
             self.assertIn('Meest vergelijkbare kopvorm in de gemeten set',html_nl)
-            self.assertIn('Actueel · peildatum',html_nl)
+            self.assertIn('Actueel</span>',html_nl)
+            self.assertIn('peildatum <time ',html_nl)
+            self.assertNotIn('&lt;time',html_nl)
 
     def test_safety_floor_and_payment_ab_with_live_vector_budget(self):
         _,fast = self._seed_corpus()
