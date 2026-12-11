@@ -590,17 +590,20 @@ class MultiDomainTrustPortalPgTests(DecisionFixture, unittest.TestCase):
             self.assertEqual(st_bad, 403)
 
             # Cross-mailbox revoke by PARTNER (with PARTNER's own valid CSRF) -> 404
+            self.query(
+                "INSERT INTO trusted_link_hosts(mailbox,sender_domain,href_host,created_by) "
+                "VALUES('partner@example.com','partner-news.org','clicks.partner-parent.com','portal:test')"
+            )
             _, p_hdrs, p_body = req("/?weergave=leren", PARTNER)
             p_cookie = p_hdrs["Set-Cookie"].split(";")[0]
-            # Partner has writable scope for partner@example.com; forge mailbox=robin@example.com
             p_csrf = re.search(r'name="csrf" value="([^"]+)"', p_body)
-            if p_csrf:
-                st_cross, _, _ = req(
-                    f"/trusted-link-hosts/{lh_id}/revoke", PARTNER, "POST",
-                    urlencode({"csrf": p_csrf.group(1), "mailbox": "robin@example.com"}),
-                    **{"Content-Type": "application/x-www-form-urlencoded", "Cookie": p_cookie, "Origin": active_origin},
-                )
-                self.assertEqual(st_cross, 404)
+            self.assertIsNotNone(p_csrf)
+            st_cross, _, _ = req(
+                f"/trusted-link-hosts/{lh_id}/revoke", PARTNER, "POST",
+                urlencode({"csrf": p_csrf.group(1), "mailbox": "robin@example.com"}),
+                **{"Content-Type": "application/x-www-form-urlencoded", "Cookie": p_cookie, "Origin": active_origin},
+            )
+            self.assertEqual(st_cross, 404)
 
             # Valid POST by ROBIN revokes link host and redirects 303 -> /?weergave=leren
             st_ok, h_ok, _ = req(
@@ -610,7 +613,14 @@ class MultiDomainTrustPortalPgTests(DecisionFixture, unittest.TestCase):
             )
             self.assertEqual(st_ok, 303)
             self.assertEqual(h_ok["Location"], "/?weergave=leren")
-            self.assertEqual(self.query("SELECT count(*) FROM trusted_link_hosts WHERE revoked_at IS NULL"), [(0,)])
+            self.assertEqual(
+                self.query("SELECT count(*) FROM trusted_link_hosts WHERE mailbox='robin@example.com' AND revoked_at IS NULL"),
+                [(0,)],
+            )
+            self.assertEqual(
+                self.query("SELECT count(*) FROM trusted_link_hosts WHERE mailbox='partner@example.com' AND revoked_at IS NULL"),
+                [(1,)],
+            )
 
             # Valid POST by ROBIN revokes sister domain and redirects 303
             st_ok2, h_ok2, _ = req(

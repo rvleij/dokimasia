@@ -344,6 +344,28 @@ class WorkstreamBTrustedLinkHostsTests(unittest.TestCase):
         )
         self.assertEqual(len(signals.rule_signals(m_dup).get("link_host_candidates") or []), 1)
 
+        # Freemail sender (even with DMARC=pass) -> NEVER candidate and NEVER exempted
+        m_freemail = _make_html_mail(
+            sender="attacker@gmail.com",
+            html='<a href="https://clicks.evil-phish.org/x">www.gmail.com</a>',
+            dmarc="pass",
+        )
+        s_free = signals.rule_signals(m_freemail, trusted_link_hosts={("gmail.com", "clicks.evil-phish.org")})
+        self.assertEqual(s_free["floor"], "suspicious")
+        self.assertTrue(s_free["hard"])
+        self.assertNotIn("link_host_candidates", s_free)
+
+        # Shared multi-tenant sender domain -> NEVER candidate and NEVER exempted
+        m_shared = _make_html_mail(
+            sender="user@sendgrid.net",
+            html='<a href="https://clicks.evil-phish.org/x">www.sendgrid.net</a>',
+            dmarc="pass",
+        )
+        s_shared = signals.rule_signals(m_shared, trusted_link_hosts={("sendgrid.net", "clicks.evil-phish.org")})
+        self.assertEqual(s_shared["floor"], "suspicious")
+        self.assertTrue(s_shared["hard"])
+        self.assertNotIn("link_host_candidates", s_shared)
+
 
 class WorkstreamCBrandPackAndSisterDomainsTests(unittest.TestCase):
     def test_nederlandse_loterij_brand_pack_covers_staatsloterij_and_miljoenenspel(self):
@@ -409,6 +431,17 @@ class WorkstreamCBrandPackAndSisterDomainsTests(unittest.TestCase):
         self.assertNotIn("personal_display_impersonation", sig_ok["signal_codes"])
         self.assertNotIn("link_text_mismatch", sig_ok["signal_codes"])
         self.assertFalse(sig_ok["hard"])
+
+        # Approved sister domain must NOT mask a second unrelated lookalike vendor domain
+        sig_second = signals.rule_signals(
+            msg,
+            identity_ctx={
+                "personal_vendor_domains": ["ground-news.com", "groundnews.com"],
+                "maturity_tier": "cold",
+            },
+            trusted_sister_domains=approved,
+        )
+        self.assertIn("personal_domain_lookalike", sig_second["signal_codes"])
 
         # Symmetric reverse direction: ground-news.com compared against groundnews.email
         msg_rev = _make_html_mail(
@@ -501,6 +534,22 @@ class WorkstreamDPassiveCnameTests(unittest.TestCase):
             r_bad = passive_intel.lookup_cname_chain(bad, dns_query=lambda n, q: called.append(n) or ["eu.spgo.io"])
             self.assertEqual(r_bad["status"], "unavailable")
         self.assertEqual(called, [])
+
+        # Hop 2+ private / LAN / IP targets returned by a malicious public host MUST NEVER be queried or cached
+        for evil_target in ("127.0.0.1", "169.254.169.254", "printer.local", "db.internal", "router.lan"):
+            hop_queries: list[str] = []
+
+            def _malicious_dns(name: str, qt: str, target=evil_target):
+                hop_queries.append(name)
+                if name == "clicks.attacker.org":
+                    return [target]
+                return ["should-never-run.example.org"]
+
+            r_evil = passive_intel.lookup_cname_chain("clicks.attacker.org", dns_query=_malicious_dns)
+            self.assertEqual(hop_queries, ["clicks.attacker.org"])
+            self.assertEqual(r_evil["chain"], [])
+            self.assertEqual(r_evil["terminal_host"], "")
+            self.assertEqual(r_evil["status"], "none")
 
     def test_anti_bypass_attacker_cname_to_esp_still_fires_hard_link_text_mismatch(self):
         msg = _make_html_mail(

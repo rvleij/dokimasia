@@ -513,7 +513,9 @@ with conn.cursor() as cur:
             'dokimasia.sender_infra','dokimasia.mailbox_profile','dokimasia.decision_mail_explanation',
             'dokimasia.portal_mail_stream','dokimasia.portal_tactic_memory',
             'dokimasia.portal_behavior_readiness','dokimasia.portal_decision_mailclient_state',
-            'dokimasia.portal_payment_anchor_candidate','dokimasia.portal_payment_anchors']
+            'dokimasia.portal_payment_anchor_candidate','dokimasia.portal_payment_anchors',
+            'dokimasia.portal_link_host_candidate','dokimasia.portal_trusted_link_hosts',
+            'dokimasia.portal_sister_domain_candidate','dokimasia.portal_trusted_sister_domains']
     out['regclass'] = {}
     for o in objs:
         cur.execute("SELECT to_regclass(%s)::text", (o,))

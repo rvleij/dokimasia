@@ -983,7 +983,7 @@ def lookup_cname_chain(
         nxt = ""
         for cand in recs:
             cleaned = _norm_domain(str(cand))
-            if cleaned and _HOSTNAME_RE.fullmatch(cleaned):
+            if cleaned and _valid_public_host(cleaned):
                 nxt = cleaned
                 break
         if not nxt:

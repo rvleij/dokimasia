@@ -600,13 +600,17 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                             "naar de eigen site (normaal)")
                 continue
             host_l = host.lower().rstrip(".")
+            sender_dom = facts["registrable_domain"]
+            sender_is_shared = is_shared_sender_domain(sender_dom)
             # Mailbox-scoped human-approved exact link host for DMARC-authenticated own-site links.
             if (auth.get("dmarc") == "pass"
                     and not foreign_brand
                     and not lk
                     and not verified_apple_relay
-                    and anchor_dom == facts["registrable_domain"]
-                    and (facts["registrable_domain"], host_l) in trusted_lh_set):
+                    and not facts["freemail"]
+                    and not sender_is_shared
+                    and anchor_dom == sender_dom
+                    and (sender_dom, host_l) in trusted_lh_set):
                 hits.append(f"linktekst {ahost} loopt via goedgekeurde linkhost {host_l} (normaal)")
                 continue
             # Mailbox-scoped human-approved sister domain for DMARC-authenticated own-site links.
@@ -614,8 +618,10 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                     and not foreign_brand
                     and not lk
                     and not verified_apple_relay
-                    and anchor_dom == facts["registrable_domain"]
-                    and (facts["registrable_domain"], href_dom) in trusted_sister_set):
+                    and not facts["freemail"]
+                    and not sender_is_shared
+                    and anchor_dom == sender_dom
+                    and (sender_dom, href_dom) in trusted_sister_set):
                 hits.append(f"linktekst {ahost} loopt via zusterdomein {host_l} (normaal)")
                 continue
             hits.append(f"linktekst {ahost} wijst naar {host}")
@@ -626,12 +632,13 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
             if host_l and host_l not in link_mismatch_hosts:
                 link_mismatch_hosts.append(host_l)
             from .features import FREEMAIL
-            sender_dom = facts["registrable_domain"]
             is_elig = bool(
                 auth.get("dmarc") == "pass"
                 and not foreign_brand
                 and not lk
                 and not verified_apple_relay
+                and not facts["freemail"]
+                and not sender_is_shared
                 and anchor_dom == sender_dom
                 and _is_public_registrable_domain(sender_dom)
                 and _is_valid_trust_host(host_l)
@@ -971,15 +978,13 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
             registrable_domain(str(d))
             for d in raw_vendor_doms
             if d and registrable_domain(str(d))
+            and not (auth.get("dmarc") == "pass" and (facts["registrable_domain"], registrable_domain(str(d))) in trusted_sister_set)
         }))
         if (vendor_doms and facts["registrable_domain"]
                 and not verified_apple_relay
                 and not is_human_trusted
                 and not sender_dom_established):
             vlk = lookalike(facts["from_domain"], vendor_doms, personal_vendor=True)
-            if vlk and not same_vt_brand(facts["from_domain"], vlk, ownership_sets):
-                if auth.get("dmarc") == "pass" and (facts["registrable_domain"], vlk) in trusted_sister_set:
-                    vlk = None
             if vlk and not same_vt_brand(facts["from_domain"], vlk, ownership_sets):
                 vlk_msg = f"lookalike van bekend contactdomein ({facts['registrable_domain']} lijkt op {vlk})"
                 hits.append(vlk_msg)

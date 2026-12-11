@@ -400,10 +400,12 @@ CREATE TABLE IF NOT EXISTS trusted_link_hosts (
   CONSTRAINT trusted_link_hosts_sender_domain_check CHECK (
     sender_domain ~ '^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$'
     AND sender_domain !~ '(^|\.)xn--'
+    AND sender_domain !~ '\.[0-9]+$'
   ),
   CONSTRAINT trusted_link_hosts_href_host_check CHECK (
     href_host ~ '^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$'
     AND href_host !~ '(^|\.)xn--'
+    AND href_host !~ '\.[0-9]+$'
   ),
   CONSTRAINT trusted_link_hosts_distinct_check CHECK (sender_domain <> href_host),
   CONSTRAINT trusted_link_hosts_created_by_check CHECK (btrim(created_by) <> '')
@@ -425,10 +427,12 @@ CREATE TABLE IF NOT EXISTS trusted_sister_domains (
   CONSTRAINT trusted_sister_domains_sender_domain_check CHECK (
     sender_domain ~ '^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$'
     AND sender_domain !~ '(^|\.)xn--'
+    AND sender_domain !~ '\.[0-9]+$'
   ),
   CONSTRAINT trusted_sister_domains_related_domain_check CHECK (
     related_domain ~ '^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$'
     AND related_domain !~ '(^|\.)xn--'
+    AND related_domain !~ '\.[0-9]+$'
   ),
   CONSTRAINT trusted_sister_domains_distinct_check CHECK (sender_domain <> related_domain),
   CONSTRAINT trusted_sister_domains_created_by_check CHECK (btrim(created_by) <> '')
@@ -448,6 +452,6 @@ CREATE TABLE IF NOT EXISTS passive_cname_cache (
 
 DO $$ BEGIN IF to_regclass(format('%I.%I', current_schema(), 'trusted_link_hosts_active_uidx')) IS NULL THEN CREATE UNIQUE INDEX trusted_link_hosts_active_uidx ON trusted_link_hosts (mailbox, sender_domain, href_host) WHERE revoked_at IS NULL; END IF; END $$;
 DO $$ BEGIN IF to_regclass(format('%I.%I', current_schema(), 'trusted_link_hosts_mailbox_active_idx')) IS NULL THEN CREATE INDEX trusted_link_hosts_mailbox_active_idx ON trusted_link_hosts (mailbox, created_at DESC) WHERE revoked_at IS NULL; END IF; END $$;
-DO $$ BEGIN IF to_regclass(format('%I.%I', current_schema(), 'trusted_sister_domains_active_uidx')) IS NULL THEN CREATE UNIQUE INDEX trusted_sister_domains_active_uidx ON trusted_sister_domains (mailbox, sender_domain, related_domain) WHERE revoked_at IS NULL; END IF; END $$;
+DO $$ BEGIN IF to_regclass(format('%I.%I', current_schema(), 'trusted_sister_domains_active_uidx')) IS NULL THEN CREATE UNIQUE INDEX trusted_sister_domains_active_uidx ON trusted_sister_domains (mailbox, LEAST(sender_domain, related_domain), GREATEST(sender_domain, related_domain)) WHERE revoked_at IS NULL; END IF; END $$;
 DO $$ BEGIN IF to_regclass(format('%I.%I', current_schema(), 'trusted_sister_domains_mailbox_active_idx')) IS NULL THEN CREATE INDEX trusted_sister_domains_mailbox_active_idx ON trusted_sister_domains (mailbox, created_at DESC) WHERE revoked_at IS NULL; END IF; END $$;
 

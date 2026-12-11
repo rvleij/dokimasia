@@ -21,10 +21,12 @@ CREATE TABLE IF NOT EXISTS dokimasia.trusted_link_hosts (
     CONSTRAINT trusted_link_hosts_sender_domain_check CHECK (
         sender_domain ~ '^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$'
         AND sender_domain !~ '(^|\.)xn--'
+        AND sender_domain !~ '\.[0-9]+$'
     ),
     CONSTRAINT trusted_link_hosts_href_host_check CHECK (
         href_host ~ '^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$'
         AND href_host !~ '(^|\.)xn--'
+        AND href_host !~ '\.[0-9]+$'
     ),
     CONSTRAINT trusted_link_hosts_distinct_check CHECK (sender_domain <> href_host),
     CONSTRAINT trusted_link_hosts_created_by_check CHECK (btrim(created_by) <> '')
@@ -57,17 +59,23 @@ CREATE TABLE IF NOT EXISTS dokimasia.trusted_sister_domains (
     CONSTRAINT trusted_sister_domains_sender_domain_check CHECK (
         sender_domain ~ '^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$'
         AND sender_domain !~ '(^|\.)xn--'
+        AND sender_domain !~ '\.[0-9]+$'
     ),
     CONSTRAINT trusted_sister_domains_related_domain_check CHECK (
         related_domain ~ '^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$'
         AND related_domain !~ '(^|\.)xn--'
+        AND related_domain !~ '\.[0-9]+$'
     ),
     CONSTRAINT trusted_sister_domains_distinct_check CHECK (sender_domain <> related_domain),
     CONSTRAINT trusted_sister_domains_created_by_check CHECK (btrim(created_by) <> '')
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS trusted_sister_domains_active_uidx
-    ON dokimasia.trusted_sister_domains (mailbox, sender_domain, related_domain)
+    ON dokimasia.trusted_sister_domains (
+        mailbox,
+        LEAST(sender_domain, related_domain),
+        GREATEST(sender_domain, related_domain)
+    )
     WHERE revoked_at IS NULL;
 
 CREATE INDEX IF NOT EXISTS trusted_sister_domains_mailbox_active_idx
@@ -167,7 +175,7 @@ WHERE m.from_addr IS NOT NULL AND m.from_addr <> ''::text
   AND m.message_id IS NOT NULL AND m.message_id <> ''::text
   AND ev.data IS NOT NULL
   AND (ev.data #>> '{display_risk,auth,dmarc}'::text[]) = 'pass'::text
-  AND COALESCE((ev.data ->> 'high_confidence_hard'::text)::boolean, false) = false
+  AND COALESCE(ev.data -> 'high_confidence_hard'::text, 'false'::jsonb) = 'false'::jsonb
   AND jsonb_typeof(ev.data -> 'signal_codes'::text) = 'array'::text
   AND (ev.data -> 'signal_codes'::text) ? 'link_text_mismatch'::text
   AND NOT ((ev.data -> 'signal_codes'::text) ?| ARRAY[
@@ -180,8 +188,10 @@ WHERE m.from_addr IS NOT NULL AND m.from_addr <> ''::text
   AND jsonb_array_length(ev.data -> 'link_host_candidates'::text) = 1
   AND cand.sender_domain ~ '^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$'::text
   AND cand.sender_domain !~ '(^|\.)xn--'::text
+  AND cand.sender_domain !~ '\.[0-9]+$'::text
   AND cand.href_host ~ '^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$'::text
   AND cand.href_host !~ '(^|\.)xn--'::text
+  AND cand.href_host !~ '\.[0-9]+$'::text
   AND cand.sender_domain <> cand.href_host
   AND cand.anchor_domain = cand.sender_domain
   AND (
@@ -247,7 +257,7 @@ WHERE m.from_addr IS NOT NULL AND m.from_addr <> ''::text
   AND m.message_id IS NOT NULL AND m.message_id <> ''::text
   AND ev.data IS NOT NULL
   AND (ev.data #>> '{display_risk,auth,dmarc}'::text[]) = 'pass'::text
-  AND COALESCE((ev.data ->> 'high_confidence_hard'::text)::boolean, false) = false
+  AND COALESCE(ev.data -> 'high_confidence_hard'::text, 'false'::jsonb) = 'false'::jsonb
   AND jsonb_typeof(ev.data -> 'signal_codes'::text) = 'array'::text
   AND (ev.data -> 'signal_codes'::text) ? 'personal_domain_lookalike'::text
   AND NOT ((ev.data -> 'signal_codes'::text) ? 'lookalike_domain'::text)
@@ -261,8 +271,10 @@ WHERE m.from_addr IS NOT NULL AND m.from_addr <> ''::text
   AND jsonb_array_length(ev.data -> 'sister_domain_candidates'::text) = 1
   AND cand.sender_domain ~ '^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$'::text
   AND cand.sender_domain !~ '(^|\.)xn--'::text
+  AND cand.sender_domain !~ '\.[0-9]+$'::text
   AND cand.related_domain ~ '^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$'::text
   AND cand.related_domain !~ '(^|\.)xn--'::text
+  AND cand.related_domain !~ '\.[0-9]+$'::text
   AND cand.sender_domain <> cand.related_domain
   AND (
       lower(coalesce(m.from_domain, '')) = cand.sender_domain
@@ -322,8 +334,10 @@ BEGIN
     v_href := lower(btrim(coalesce(p_href_host, '')));
     IF v_sender !~ '^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$'
        OR v_sender ~ '(^|\.)xn--'
+       OR v_sender ~ '\.[0-9]+$'
        OR v_href !~ '^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$'
        OR v_href ~ '(^|\.)xn--'
+       OR v_href ~ '\.[0-9]+$'
        OR v_sender = v_href THEN
         RETURN false;
     END IF;
@@ -356,7 +370,7 @@ BEGIN
     v_ev := v_mail.decision_evidence::jsonb;
     IF v_ev IS NULL
        OR (v_ev #>> '{display_risk,auth,dmarc}') IS DISTINCT FROM 'pass'
-       OR COALESCE((v_ev ->> 'high_confidence_hard')::boolean, false)
+       OR COALESCE(v_ev -> 'high_confidence_hard', 'false'::jsonb) IS DISTINCT FROM 'false'::jsonb
        OR jsonb_typeof(v_ev -> 'signal_codes') <> 'array'
        OR NOT ((v_ev -> 'signal_codes') ? 'link_text_mismatch')
        OR ((v_ev -> 'signal_codes') ?| ARRAY[
@@ -440,8 +454,10 @@ BEGIN
     v_related := lower(btrim(coalesce(p_related_domain, '')));
     IF v_sender !~ '^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$'
        OR v_sender ~ '(^|\.)xn--'
+       OR v_sender ~ '\.[0-9]+$'
        OR v_related !~ '^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$'
        OR v_related ~ '(^|\.)xn--'
+       OR v_related ~ '\.[0-9]+$'
        OR v_sender = v_related THEN
         RETURN false;
     END IF;
@@ -474,7 +490,7 @@ BEGIN
     v_ev := v_mail.decision_evidence::jsonb;
     IF v_ev IS NULL
        OR (v_ev #>> '{display_risk,auth,dmarc}') IS DISTINCT FROM 'pass'
-       OR COALESCE((v_ev ->> 'high_confidence_hard')::boolean, false)
+       OR COALESCE(v_ev -> 'high_confidence_hard', 'false'::jsonb) IS DISTINCT FROM 'false'::jsonb
        OR jsonb_typeof(v_ev -> 'signal_codes') <> 'array'
        OR NOT ((v_ev -> 'signal_codes') ? 'personal_domain_lookalike')
        OR ((v_ev -> 'signal_codes') ? 'lookalike_domain')
@@ -523,7 +539,8 @@ BEGIN
         'portal:' || left(btrim(p_actor), 64),
         p_decision_id
     )
-    ON CONFLICT (mailbox, sender_domain, related_domain) WHERE revoked_at IS NULL DO NOTHING;
+    ON CONFLICT (mailbox, LEAST(sender_domain, related_domain), GREATEST(sender_domain, related_domain))
+    WHERE revoked_at IS NULL DO NOTHING;
 
     RETURN true;
 END;

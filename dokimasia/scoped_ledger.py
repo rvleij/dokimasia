@@ -229,7 +229,7 @@ class ScopedLedger:
     def _has_table(self, table_name: str) -> bool:
         try:
             if hasattr(self, 'dsn'):
-                rows = self._rows(f"SELECT to_regclass('{table_name}') IS NOT NULL AS ok")
+                rows = self._rows("SELECT to_regclass(?) IS NOT NULL AS ok", (table_name,))
                 return bool(rows and rows[0].get('ok'))
             rows = self._rows("SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name=?", (table_name,))
             return bool(rows)
