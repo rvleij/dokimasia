@@ -382,3 +382,72 @@ BEGIN
     ALTER TABLE escalations ADD COLUMN IF NOT EXISTS decision_evidence text NOT NULL DEFAULT '{}';
   END IF;
 END $$;
+
+-- Mailbox-scoped multi-domain trust tables (migration 003 mirror for Store.apply_schema()).
+CREATE TABLE IF NOT EXISTS trusted_link_hosts (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  mailbox text NOT NULL,
+  sender_domain text NOT NULL,
+  href_host text NOT NULL,
+  created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+  created_by text NOT NULL,
+  decision_id bigint,
+  revoked_at timestamp with time zone,
+  revoked_by text,
+  CONSTRAINT trusted_link_hosts_mailbox_check CHECK (
+    btrim(mailbox) <> '' AND mailbox = lower(btrim(mailbox))
+  ),
+  CONSTRAINT trusted_link_hosts_sender_domain_check CHECK (
+    sender_domain ~ '^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$'
+    AND sender_domain !~ '(^|\.)xn--'
+  ),
+  CONSTRAINT trusted_link_hosts_href_host_check CHECK (
+    href_host ~ '^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$'
+    AND href_host !~ '(^|\.)xn--'
+  ),
+  CONSTRAINT trusted_link_hosts_distinct_check CHECK (sender_domain <> href_host),
+  CONSTRAINT trusted_link_hosts_created_by_check CHECK (btrim(created_by) <> '')
+);
+
+CREATE TABLE IF NOT EXISTS trusted_sister_domains (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  mailbox text NOT NULL,
+  sender_domain text NOT NULL,
+  related_domain text NOT NULL,
+  created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+  created_by text NOT NULL,
+  decision_id bigint,
+  revoked_at timestamp with time zone,
+  revoked_by text,
+  CONSTRAINT trusted_sister_domains_mailbox_check CHECK (
+    btrim(mailbox) <> '' AND mailbox = lower(btrim(mailbox))
+  ),
+  CONSTRAINT trusted_sister_domains_sender_domain_check CHECK (
+    sender_domain ~ '^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$'
+    AND sender_domain !~ '(^|\.)xn--'
+  ),
+  CONSTRAINT trusted_sister_domains_related_domain_check CHECK (
+    related_domain ~ '^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$'
+    AND related_domain !~ '(^|\.)xn--'
+  ),
+  CONSTRAINT trusted_sister_domains_distinct_check CHECK (sender_domain <> related_domain),
+  CONSTRAINT trusted_sister_domains_created_by_check CHECK (btrim(created_by) <> '')
+);
+
+CREATE TABLE IF NOT EXISTS passive_cname_cache (
+  host text PRIMARY KEY,
+  status text NOT NULL DEFAULT 'unavailable',
+  chain text[] NOT NULL DEFAULT '{}'::text[],
+  terminal_host text NOT NULL DEFAULT '',
+  terminal_domain text NOT NULL DEFAULT '',
+  esp_tracker boolean NOT NULL DEFAULT false,
+  esp_name text NOT NULL DEFAULT '',
+  checked_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+  CONSTRAINT passive_cname_cache_status_check CHECK (status IN ('ok', 'none', 'unavailable'))
+);
+
+DO $$ BEGIN IF to_regclass(format('%I.%I', current_schema(), 'trusted_link_hosts_active_uidx')) IS NULL THEN CREATE UNIQUE INDEX trusted_link_hosts_active_uidx ON trusted_link_hosts (mailbox, sender_domain, href_host) WHERE revoked_at IS NULL; END IF; END $$;
+DO $$ BEGIN IF to_regclass(format('%I.%I', current_schema(), 'trusted_link_hosts_mailbox_active_idx')) IS NULL THEN CREATE INDEX trusted_link_hosts_mailbox_active_idx ON trusted_link_hosts (mailbox, created_at DESC) WHERE revoked_at IS NULL; END IF; END $$;
+DO $$ BEGIN IF to_regclass(format('%I.%I', current_schema(), 'trusted_sister_domains_active_uidx')) IS NULL THEN CREATE UNIQUE INDEX trusted_sister_domains_active_uidx ON trusted_sister_domains (mailbox, sender_domain, related_domain) WHERE revoked_at IS NULL; END IF; END $$;
+DO $$ BEGIN IF to_regclass(format('%I.%I', current_schema(), 'trusted_sister_domains_mailbox_active_idx')) IS NULL THEN CREATE INDEX trusted_sister_domains_mailbox_active_idx ON trusted_sister_domains (mailbox, created_at DESC) WHERE revoked_at IS NULL; END IF; END $$;
+

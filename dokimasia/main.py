@@ -143,6 +143,68 @@ def _profile_alias(store, collector, uid, *, reason='intake_pending'):
         return None
 
 
+def enrich_link_host_context(
+    sig: dict,
+    *,
+    facts: dict,
+    vt=(),
+    known: dict | None = None,
+    store=None,
+    cname_lookup=None,
+    max_hosts: int = 2,
+) -> list[dict]:
+    """Bounded passive DNS CNAME + corroborating host info for link_text_mismatch.
+
+    Strictly informational context for human reviewers and the investigator.
+    NEVER mutates rule_floor, hard, hard_hits, or signal_codes.
+    """
+    codes = set(sig.get("signal_codes") or ())
+    if "link_text_mismatch" not in codes:
+        return []
+    hosts = [str(h).strip().lower().rstrip(".") for h in (sig.get("link_mismatch_hosts") or ()) if h]
+    if not hosts:
+        return []
+    from . import passive_intel as _pi
+    lookup_fn = cname_lookup if cname_lookup is not None else (lambda h: _pi.lookup_cname_chain(h, store=store))
+    reply_dom = features.registrable_domain(facts.get("reply_domain") or "") if facts.get("reply_domain") else ""
+    vt_by_host: dict[str, dict] = {}
+    for item in vt or ():
+        if isinstance(item, dict) and item.get("status") == "ok" and item.get("host"):
+            vt_by_host[str(item["host"]).strip().lower().rstrip(".")] = item
+    prior_in = int((known or {}).get("heard_from") or 0)
+    out: list[dict] = []
+    for h in hosts[:max(1, int(max_hosts))]:
+        try:
+            info = dict(lookup_fn(h) or {})
+        except Exception as exc:
+            log.warning("passive CNAME enrichment skipped for %s (%s)", h, type(exc).__name__)
+            info = {
+                "host": h, "status": "unavailable", "chain": [],
+                "terminal_host": "", "terminal_domain": "",
+                "esp_tracker": False, "esp_name": "",
+            }
+        href_dom = features.registrable_domain(h)
+        matches_reply = bool(reply_dom and href_dom and href_dom == reply_dom)
+        vt_item = vt_by_host.get(h)
+        vt_summary = ""
+        if vt_item and int(vt_item.get("total") or 0) > 0:
+            vt_summary = f"{int(vt_item.get('malicious') or 0)}/{int(vt_item.get('total') or 0)}"
+        out.append({
+            "host": h,
+            "status": str(info.get("status") or "unavailable"),
+            "chain": list(info.get("chain") or ())[:3],
+            "terminal_host": str(info.get("terminal_host") or ""),
+            "terminal_domain": str(info.get("terminal_domain") or ""),
+            "esp_tracker": bool(info.get("esp_tracker")),
+            "esp_name": str(info.get("esp_name") or ""),
+            "matches_reply_to": matches_reply,
+            "reply_to_domain": reply_dom if matches_reply else "",
+            "vt_summary": vt_summary,
+            "prior_inbound": prior_in,
+        })
+    return out
+
+
 def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
                 *, dry_run: bool, baseline=None, card_guard=None,
                 investigator_wake=None) -> str:
@@ -356,6 +418,8 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
         )
     sender_known_links = (style_drift or {}).get("known_link_domains")
     extra_saas_domains, runtime_tactic_rules = _load_runtime_detection_packs(cfg)
+    trusted_link_hosts = store.trusted_link_hosts() if hasattr(store, 'trusted_link_hosts') else frozenset()
+    trusted_sister_domains = store.trusted_sister_domains() if hasattr(store, 'trusted_sister_domains') else frozenset()
     def rule_signals(*, benign_shape=False, drop_review_shape=False):
         return sigmod.rule_signals(msg, brands=cfg.brands.names, brand_domains=brand_sets,
                               authserv=cfg.imap.authserv_id, history_hits=known["heard_from"],
@@ -375,7 +439,9 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
                               sender_known_link_domains=sender_known_links,
                               attachment_findings=attachment_findings,
                               extra_saas_domains=extra_saas_domains,
-                              tactic_rules=runtime_tactic_rules)
+                              tactic_rules=runtime_tactic_rules,
+                              trusted_link_hosts=trusted_link_hosts,
+                              trusted_sister_domains=trusted_sister_domains)
 
     sig = rule_signals()
     from .campaign_metadata import coarse_shape
@@ -762,13 +828,26 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
     for m in (tactic_matches or ()):
         if isinstance(m, dict):
             ev_codes.add('public_tactic_memory' if m.get('public') else 'tactic_memory')
+    link_host_enrichment = (
+        enrich_link_host_context(sig, facts=facts, vt=vt, known=known, store=store)
+        if not dry_run else []
+    )
+    if link_host_enrichment:
+        sig['link_host_enrichment'] = link_host_enrichment
     evidence = dict(version=1, raises=sig.get('raises', []), display_risk=sig['display_risk'],
                     floor=sig['floor'], effective_level=decision.level,
                     hard=sig.get('hard', False), hard_hits=sig.get('hard_hits', []),
+                    high_confidence_hard=policy.is_high_confidence_hard(sig),
                     hits=sig.get('hits', []), covered=sig.get('covered', []),
                     signal_codes=sorted(ev_codes),
                     action=decision.action, route=decision.route, result=done,
                     payment=attachment_text.durable_payment(payment), virustotal=vt)
+    if sig.get('link_host_candidates'):
+        evidence['link_host_candidates'] = sig['link_host_candidates']
+    if sig.get('sister_domain_candidates'):
+        evidence['sister_domain_candidates'] = sig['sister_domain_candidates']
+    if link_host_enrichment:
+        evidence['link_host_enrichment'] = link_host_enrichment
     if relation_pilot:
         evidence['profile_relation'] = relation['counts']
     if delivery_digest:

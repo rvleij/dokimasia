@@ -40,7 +40,27 @@ NEG_CACHE_HOURS = 24
 CT_DAILY_QUOTA = 20
 CT_YOUNG_DAYS = 30
 
-_QTYPE_MAP = {"MX": 15, "TXT": 16}
+_QTYPE_MAP = {"CNAME": 5, "MX": 15, "TXT": 16}
+_HOSTNAME_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
+)
+ESP_TRACKER_NAMES = {
+    "spgo.io": "SparkPost",
+    "sparkpostmail.com": "SparkPost",
+    "sendgrid.net": "SendGrid",
+    "mandrillapp.com": "Mandrill",
+    "exct.net": "Salesforce Marketing Cloud",
+    "exacttarget.com": "Salesforce Marketing Cloud",
+    "awstrack.me": "Amazon SES",
+    "mailchimpapp.net": "Mailchimp",
+    "list-manage.com": "Mailchimp",
+    "rs6.net": "Oracle Responsys",
+    "cmail19.com": "Campaign Monitor",
+    "createsend.com": "Campaign Monitor",
+    "klclick.com": "Klaviyo",
+    "klclick1.com": "Klaviyo",
+    "icptrack.com": "iContact",
+}
 _DEFAULT_NAMESERVERS = ("1.1.1.1", "8.8.8.8")
 _SPF_PREFIX_RE = re.compile(r"^v=spf1(?:\s|$)", re.IGNORECASE)
 _SPF_ALL_RE = re.compile(r"^([+\-~?])?all$", re.IGNORECASE)
@@ -244,7 +264,14 @@ def _parse_dns_response(packet: bytes, expected_txid: int, qtype: int) -> list[s
             raise ValueError("truncated DNS rdata")
 
         if rclass == 1 and rtype == qtype:
-            if qtype == 15:  # MX
+            if qtype == 5:  # CNAME
+                if rdlength < 1:
+                    raise ValueError("truncated CNAME rdata")
+                target, _ = _decode_dns_name(packet, offset)
+                target_clean = target.strip().lower().rstrip(".")
+                if target_clean:
+                    records.append(target_clean)
+            elif qtype == 15:  # MX
                 if rdlength < 3:
                     raise ValueError("truncated MX rdata")
                 pref = struct.unpack("!H", packet[offset:offset + 2])[0]
@@ -269,7 +296,7 @@ def _parse_dns_response(packet: bytes, expected_txid: int, qtype: int) -> list[s
 
 def _udp_dns_query(name: str, qtype: str | int, *, timeout: float = DNS_TIMEOUT_S,
                    nameservers: list[str] | tuple[str, ...] | None = None) -> list[str] | None:
-    """Compact RFC 1035 pure-stdlib UDP DNS query for MX (15) or TXT (16).
+    """Compact RFC 1035 pure-stdlib UDP DNS query for CNAME (5), MX (15), or TXT (16).
 
     Returns list[str] on a valid response (including NXDOMAIN -> []), or None on
     any socket, timeout, or parse error (fail-open).
@@ -277,7 +304,7 @@ def _udp_dns_query(name: str, qtype: str | int, *, timeout: float = DNS_TIMEOUT_
     if isinstance(qtype, str):
         qtype_num = _QTYPE_MAP.get(qtype.strip().upper())
     else:
-        qtype_num = int(qtype) if int(qtype) in (15, 16) else None
+        qtype_num = int(qtype) if int(qtype) in (5, 15, 16) else None
     if qtype_num is None:
         return None
     try:
@@ -828,3 +855,196 @@ def lookup_domain_bundle(store, domain: str, *, dns_query=None, ct_transport=Non
         "vt": vt_res,
         "young_domain": bool(rdap_res.get("young") or ct_res["ct_young"]),
     }
+
+
+def _empty_cname(host: str, *, status: str = "unavailable") -> dict:
+    return {
+        "host": host,
+        "status": status,
+        "chain": [],
+        "terminal_host": "",
+        "terminal_domain": "",
+        "esp_tracker": False,
+        "esp_name": "",
+    }
+
+
+def _valid_public_host(host: str) -> bool:
+    h = _norm_domain(host)
+    if not h or len(h) > 253 or not _HOSTNAME_RE.fullmatch(h):
+        return False
+    try:
+        ipaddress.ip_address(h)
+        return False
+    except ValueError:
+        pass
+    from .features import registrable_domain
+    reg = registrable_domain(h)
+    return bool(reg and rdap.public_registration(reg))
+
+
+def _cname_cache_table(cur) -> str | None:
+    for tbl in ("dokimasia.passive_cname_cache", "passive_cname_cache"):
+        cur.execute("SELECT to_regclass(%s) IS NOT NULL", (tbl,))
+        row = cur.fetchone()
+        ok = (next(iter(row.values())) if isinstance(row, dict) else row[0]) if row else False
+        if ok:
+            return tbl
+    return None
+
+
+def lookup_cname_chain(
+    host: str,
+    *,
+    max_hops: int = 3,
+    timeout: float = DNS_TIMEOUT_S,
+    store=None,
+    dns_query=None,
+    now: datetime | None = None,
+) -> dict:
+    """Bounded, read-only passive DNS CNAME lookup for informational context ONLY.
+
+    Strictly validates that `host` is a public hostname (never IPs or private/LAN hosts),
+    resolves up to `max_hops` CNAME records with cycle protection and fail-open timeouts,
+    annotates whether the terminal domain is in `signals.TRACKER_DOMAINS`, and caches in
+    `passive_cname_cache` when PostgreSQL is available.
+
+    NEVER use the output of this function to lower a rule floor or auto-exempt a signal.
+    """
+    h = _norm_domain(host)
+    if not _valid_public_host(h):
+        return _empty_cname(h, status="unavailable")
+
+    now_dt = now if isinstance(now, datetime) else datetime.now(timezone.utc)
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=timezone.utc)
+    now_dt = now_dt.astimezone(timezone.utc)
+    hops_limit = max(1, min(6, int(max_hops)))
+
+    db = getattr(store, "db", None) if store is not None else None
+    has_pg = db is not None and bool(getattr(store, "dsn", None))
+    cache_tbl: str | None = None
+
+    if has_pg:
+        try:
+            with db, db.cursor() as cur:
+                cache_tbl = _cname_cache_table(cur)
+                if cache_tbl:
+                    cur.execute(
+                        f"SELECT status, chain, terminal_host, terminal_domain, "
+                        f"esp_tracker, esp_name, checked_at FROM {cache_tbl} WHERE host = %s",
+                        (h,),
+                    )
+                    cached = cur.fetchone()
+                    if cached:
+                        if isinstance(cached, dict):
+                            c_status = cached["status"]
+                            c_chain = cached["chain"]
+                            c_term_host = cached["terminal_host"]
+                            c_term_dom = cached["terminal_domain"]
+                            c_esp = cached["esp_tracker"]
+                            c_esp_name = cached["esp_name"]
+                            c_checked = cached["checked_at"]
+                        else:
+                            (
+                                c_status, c_chain, c_term_host, c_term_dom,
+                                c_esp, c_esp_name, c_checked,
+                            ) = cached
+                        checked_dt = _parse_iso_utc(c_checked)
+                        ttl = timedelta(days=CACHE_TTL_DAYS) if c_status == "ok" else timedelta(hours=NEG_CACHE_HOURS)
+                        if checked_dt is not None and now_dt - checked_dt <= ttl:
+                            return {
+                                "host": h,
+                                "status": str(c_status or "unavailable"),
+                                "chain": [str(x) for x in (c_chain or ())][:hops_limit],
+                                "terminal_host": str(c_term_host or ""),
+                                "terminal_domain": str(c_term_dom or ""),
+                                "esp_tracker": bool(c_esp),
+                                "esp_name": str(c_esp_name or ""),
+                            }
+        except Exception as exc:
+            log.warning("passive_cname_cache read skipped (%s); continuing fail-open", type(exc).__name__)
+            cache_tbl = None
+
+    qfn = dns_query if dns_query is not None else (lambda name, qt: _udp_dns_query(name, qt, timeout=timeout))
+    visited: set[str] = {h}
+    chain: list[str] = []
+    current = h
+    status = "none"
+
+    for _ in range(hops_limit):
+        try:
+            recs = qfn(current, "CNAME")
+        except Exception:
+            recs = None
+        if recs is None:
+            status = "ok" if chain else "unavailable"
+            break
+        nxt = ""
+        for cand in recs:
+            cleaned = _norm_domain(str(cand))
+            if cleaned and _HOSTNAME_RE.fullmatch(cleaned):
+                nxt = cleaned
+                break
+        if not nxt:
+            status = "ok" if chain else "none"
+            break
+        if nxt in visited:
+            status = "ok" if chain else "none"
+            break
+        visited.add(nxt)
+        chain.append(nxt)
+        status = "ok"
+        current = nxt
+
+    from .features import registrable_domain
+    from .signals import TRACKER_DOMAINS
+
+    terminal_host = chain[-1] if chain else ""
+    terminal_domain = registrable_domain(terminal_host) if terminal_host else ""
+    esp_tracker = bool(terminal_domain and terminal_domain in TRACKER_DOMAINS)
+    esp_name = ESP_TRACKER_NAMES.get(terminal_domain, "")
+
+    result = {
+        "host": h,
+        "status": status,
+        "chain": chain[:hops_limit],
+        "terminal_host": terminal_host,
+        "terminal_domain": terminal_domain,
+        "esp_tracker": esp_tracker,
+        "esp_name": esp_name,
+    }
+
+    if has_pg and cache_tbl:
+        try:
+            with db, db.cursor() as cur:
+                cur.execute(
+                    f"""INSERT INTO {cache_tbl}(
+                        host, status, chain, terminal_host, terminal_domain,
+                        esp_tracker, esp_name, checked_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (host) DO UPDATE SET
+                        status = EXCLUDED.status,
+                        chain = EXCLUDED.chain,
+                        terminal_host = EXCLUDED.terminal_host,
+                        terminal_domain = EXCLUDED.terminal_domain,
+                        esp_tracker = EXCLUDED.esp_tracker,
+                        esp_name = EXCLUDED.esp_name,
+                        checked_at = EXCLUDED.checked_at""",
+                    (
+                        h,
+                        result["status"],
+                        result["chain"],
+                        result["terminal_host"],
+                        result["terminal_domain"],
+                        result["esp_tracker"],
+                        result["esp_name"],
+                        now_dt,
+                    ),
+                )
+        except Exception as exc:
+            log.warning("passive_cname_cache write skipped (%s)", type(exc).__name__)
+
+    return result
+

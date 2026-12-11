@@ -13,6 +13,14 @@
   "KPN": ["kpn.com", "kpn.nl"],
   "Marktplaats": ["marktplaats.nl"],
   "MijnOverheid": ["overheid.nl", "mijnoverheid.nl"],
+  "Nederlandse Loterij": [
+    "nederlandseloterij.nl",
+    "staatsloterij.nl",
+    "miljoenenspel.nl",
+    "eurojackpot.nl",
+    "lotto.nl",
+    "toto.nl"
+  ],
   "Odido": ["odido.nl"],
   "ONVZ": ["onvz.nl", "onvzzorg.nl"],
   "PostNL": ["postnl.nl"],

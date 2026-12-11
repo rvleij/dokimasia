@@ -642,6 +642,20 @@ def localize_signal_text(text: str, lang: str | None = None) -> str:
                 if active == "de"
                 else f"link text {a} goes via ESP click domain {h} to own site (normal)"
             )
+        if m := _split2(text, "linktekst ", " loopt via goedgekeurde linkhost ", " (normaal)"):
+            a, h = m
+            return (
+                f"Linktext {a} läuft über genehmigten Link-Host {h} (normal)"
+                if active == "de"
+                else f"link text {a} goes via approved link host {h} (normal)"
+            )
+        if m := _split2(text, "linktekst ", " loopt via zusterdomein ", " (normaal)"):
+            a, h = m
+            return (
+                f"Linktext {a} läuft über Schwesterdomain {h} (normal)"
+                if active == "de"
+                else f"link text {a} goes via sister domain {h} (normal)"
+            )
         if m := _split2(text, "linktekst ", " wijst naar "):
             a, h = m
             return (

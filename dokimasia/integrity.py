@@ -49,11 +49,12 @@ SCHEDULED = ['scripts/'+n for n in ('dokimasia-healthcheck-cron.py','dokimasia-d
 RELATION_CODE = modules('relation_live relation_projection relation_embeddings relation_facts')
 BASELINE_MIGRATION = 'deploy/sql/001-baseline.sql'
 TAXONOMY_MIGRATION = 'deploy/sql/002-universal-taxonomy-intents.sql'
+MULTI_DOMAIN_MIGRATION = 'deploy/sql/003-multi-domain-trust-and-cname.sql'
 REVIEW_V3_MIGRATION = BASELINE_MIGRATION
 PROFILE_MANUAL_MIGRATION = BASELINE_MIGRATION
-PROFILE_ASSETS = [BASELINE_MIGRATION, TAXONOMY_MIGRATION]
+PROFILE_ASSETS = [BASELINE_MIGRATION, TAXONOMY_MIGRATION, MULTI_DOMAIN_MIGRATION]
 DAEMON += modules('review_feedback profile_observation profile_learning profile_actions profile_behavior tactic_memory rdap clawback public_intel tone conversation imap_context backfill passive_intel investigator investigator_worker web_verify a2a_client sent_watch') + PROFILE_ASSETS + RELATION_CODE
-PORTAL_ASSETS = ['dokimasia/decision-confirm.js', BASELINE_MIGRATION, TAXONOMY_MIGRATION] + modules('profile_actions profile_observation portal_read portal_pages cluster_status integrity') + RELATION_CODE
+PORTAL_ASSETS = ['dokimasia/decision-confirm.js', BASELINE_MIGRATION, TAXONOMY_MIGRATION, MULTI_DOMAIN_MIGRATION] + modules('profile_actions profile_observation portal_read portal_pages cluster_status integrity') + RELATION_CODE
 PLUMBING = sorted(set(DAEMON + NOTIFY_MODULES + modules('ops decision_notices lane_source matrix_send silence cards card_server decision_access decisions decision_csrf decision_pages decision_read tier3_cards typed_feedback watchdog healthcheck integrity release_auth deployed relation_worker') + PORTAL_ASSETS + SCHEDULED + ['deploy/public-tactics.json', *TACTIC_PACKS] + ['scripts/'+n+'.py' for n in ('baseline_harvest','rebuild_derived')]))
 COMPONENTS = {
     'daemon': {'currency':'strict','files':sorted(set(DAEMON)),'entrypoints':['dokimasia/main.py', 'dokimasia/runner.py']},
@@ -97,6 +98,7 @@ NONRUNTIME = {
     'scripts/test_disposable_pg.py':'operator-only fast disposable --network none PG test runner',
     'scripts/dokimasia-release-train.py':'operator-only standardized release build/deploy/proof CLI',
     'scripts/verify_payment_anchors.py':'operator-only payment anchor listing and explicit approval CLI',
+    'scripts/manage_trusted_domains.py':'operator-only trusted link-host and sister-domain listing and revocation CLI',
     'scripts/oss_privacy_audit.py':'CI and pre-release privacy/secrets audit scanner',
     'scripts/validate_detection_packs.py':'CI and contributor offline detection pack schema/safety validator',
 }

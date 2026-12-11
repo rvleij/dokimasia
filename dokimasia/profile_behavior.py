@@ -383,7 +383,7 @@ def _inbox_audit(cur, mailbox, row, source, lower, upper):
                           EXISTS(SELECT FROM mail WHERE mailbox=%s AND uidvalidity=%s AND uid=%s
                                  AND status='classified' AND first_seen<extract(epoch FROM %s)) AS judged,
                           EXISTS(SELECT FROM card_action WHERE mailbox=%s AND used_at<%s
-                            AND action NOT IN ('review_spam','review_valid','review_valid_anchor','review_valid_learn','review_valid_no_learn','review_self')
+                            AND action NOT IN ('review_spam','review_valid','review_valid_anchor','review_valid_link_host','review_valid_sister_domain','review_valid_learn','review_valid_no_learn','review_self')
                             AND (source_folder IS NULL OR (source_folder,uidvalidity,uid)=(%s,%s,%s))) AS legacy''',
                 (mailbox, lower, mailbox, *source[1:], lower, mailbox, upper, *source))
     audit = cur.fetchone()
