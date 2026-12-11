@@ -86,6 +86,10 @@ VERIFIED = {
     'bunq': ('bunq.com',), 'Triodos': ('triodos.nl',),
     'SNS Bank': ('snsbank.nl',), 'ASN Bank': ('asnbank.nl',),
     'Zilveren Kruis': ('zilverenkruis.nl',),
+    'Nederlandse Loterij': (
+        'nederlandseloterij.nl', 'staatsloterij.nl', 'miljoenenspel.nl',
+        'eurojackpot.nl', 'lotto.nl', 'toto.nl',
+    ),
     'SVB': ('svb.nl',), 'UWV': ('uwv.nl',), 'DUO': ('duo.nl',),
 }
 CARRIER_DOMAINS = {b: VERIFIED[b] for b in ('PostNL', 'DPD', 'DHL')}

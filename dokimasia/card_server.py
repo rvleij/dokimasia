@@ -815,6 +815,12 @@ class CardHandler(BaseHTTPRequestHandler):
         iban_match = re.fullmatch(r'/iban-receipts/([1-9][0-9]{0,18})', self.path)
         if iban_match:
             return self._portal_iban_receipt(int(iban_match[1]))
+        lh_revoke_match = re.fullmatch(r'/trusted-link-hosts/([1-9][0-9]{0,18})/revoke', self.path)
+        if lh_revoke_match:
+            return self._portal_revoke_trust('link_host', int(lh_revoke_match[1]))
+        sd_revoke_match = re.fullmatch(r'/trusted-sister-domains/([1-9][0-9]{0,18})/revoke', self.path)
+        if sd_revoke_match:
+            return self._portal_revoke_trust('sister_domain', int(sd_revoke_match[1]))
         if path == P0_SCOPE_PATH:
             self.close_connection = True
             return self._p0_scope(Permission.ANSWER_DECISIONS)
@@ -1054,7 +1060,28 @@ class CardHandler(BaseHTTPRequestHandler):
                         return self._respond(404, '')
                     with contextlib.closing(server.store_factory()) as conn:
                         data = portal_read.learning_overview(conn, scoped, query=q, kind=kind, offset=40 * int(number))
-                    return self._respond(200, portal_pages.learning(data, labels, selected, query=q, kind=kind, page_num=int(number)))
+                    leren_headers = ()
+                    csrf_token = None
+                    writable_addrs: set[str] = set()
+                    if self._portal_writable():
+                        writable_labels = acl.mailboxes(principal, Permission.ANSWER_DECISIONS)
+                        if writable_labels:
+                            from . import instance as _instance
+                            writable_addrs = {a.lower() for a in _instance.scope_addresses(writable_labels)}
+                            key = cards.resolve_secret()
+                            secure = self._cookie_secure(provider)
+                            csrf_token = decision_csrf.current(key, principal, self.headers, secure=secure)
+                            if not csrf_token:
+                                csrf_token = decision_csrf.issue(key, principal)
+                                leren_headers = (('Set-Cookie', decision_csrf.cookie_header(csrf_token, secure=secure)),)
+                    return self._respond(
+                        200,
+                        portal_pages.learning(
+                            data, labels, selected, query=q, kind=kind, page_num=int(number),
+                            writable_mailboxes=writable_addrs, csrf_token=csrf_token,
+                        ),
+                        headers=leren_headers,
+                    )
                 if view == 'statistiek':
                     if set(filters) - {'weergave', 'mailbox'}:
                         return self._respond(404, '')
@@ -1182,7 +1209,7 @@ class CardHandler(BaseHTTPRequestHandler):
                     if (not d['choices'] or not d['choices'].keys() <= decisions.PORTAL_CHOICES
                             or (d.get('answer_contract') != decisions.review_feedback.REVIEW_V4
                                 and not d.get('profile_answer_context') and
-                                tuple(k for k in d['choices'] if k != 'review_valid_anchor')
+                                tuple(k for k in d['choices'] if k not in decisions.review_feedback.CONTEXTUAL_VALID_CHOICES)
                                 != tuple(decisions.review_feedback.CHOICES))):
                         raise ValueError('incomplete decision preview')
                     d['choice_bases'] = {a: decisions.review_feedback.basis(
@@ -1239,7 +1266,7 @@ class CardHandler(BaseHTTPRequestHandler):
                     i18n.t('decisions.denied_title'), f'<p>{i18n.t("decisions.denied_csrf")}</p>'))
             conn = self.server.store_factory()
             if (form['action'] not in decisions.review_feedback.CHOICES
-                    and form['action'] not in ('restore_inbox', 'review_valid_anchor')):
+                    and form['action'] not in ('restore_inbox', *decisions.review_feedback.CONTEXTUAL_VALID_CHOICES)):
                 preview = decision_read.detail(conn, acl, principal, decision_id)
                 if (not preview or not preview.get('profile_answer_context')
                         or preview.get('answer_contract') != decisions.review_feedback.REVIEW_V2
@@ -1261,6 +1288,49 @@ class CardHandler(BaseHTTPRequestHandler):
             return self._respond(400, '')
         suffix = '?unavailable' if result['state'] == 'stale' else ''
         return self._respond(303, '', headers=(('Location', f'/decisions/{decision_id}{suffix}'),))
+
+    def _portal_revoke_trust(self, kind: str, entry_id: int):
+        self.close_connection = True
+        acl = self.server.decision_access if isinstance(self.server, CardHTTPServer) else None
+        if not self._portal_writable() or acl is None:
+            return self._respond(404, '')
+        provider, principal = self._authenticate(acl)
+        if principal is None:
+            return self._respond(401, '')
+        if not self._origin_ok(allow_missing=True):
+            return self._respond(403, decision_pages.page(
+                i18n.t('decisions.denied_title'), f'<p>{i18n.t("decisions.denied_origin")}</p>'))
+        pairs = self._bounded_form(3)
+        form = dict(pairs or [])
+        if (not pairs or len(pairs) != len(form)
+                or not {'csrf', 'mailbox'}.issubset(form.keys())
+                or set(form.keys()) - {'csrf', 'mailbox', 'selected'}
+                or entry_id > decisions.MAX_ID):
+            return self._respond(400, '')
+        conn = None
+        try:
+            key = cards.resolve_secret()
+            if not decision_csrf.valid(key, principal, self.headers, form['csrf'], secure=self._cookie_secure(provider)):
+                return self._respond(403, decision_pages.page(
+                    i18n.t('decisions.denied_title'), f'<p>{i18n.t("decisions.denied_csrf")}</p>'))
+            conn = self.server.store_factory()
+            result = decisions.revoke_trusted_domain(
+                conn, acl=acl, principal=principal, key=key,
+                kind=kind, entry_id=entry_id, mailbox=form['mailbox'],
+            )
+        except Exception:
+            return self._respond(500, decision_pages.page(
+                i18n.t('decisions.save_failed_title'),
+                f'<p><a href="/?weergave=leren">{i18n.t("nav.learning")}</a></p>'))
+        finally:
+            if conn is not None:
+                conn.close()
+        if result is None:
+            return self._respond(404, '')
+        read_labels = acl.mailboxes(principal, Permission.READ_DECISIONS)
+        sel = form.get('selected', '')
+        loc = '/?weergave=leren' + (f'&mailbox={urllib.parse.quote(sel, safe="")}' if sel and sel in read_labels else '')
+        return self._respond(303, '', headers=(('Location', loc),))
 
     def _portal_deep_investigate(self, decision_id: int):
         self.close_connection = True

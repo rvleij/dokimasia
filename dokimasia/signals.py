@@ -5,6 +5,7 @@ model cannot argue its way down from a hard signal.
 """
 from __future__ import annotations
 
+import ipaddress
 import re
 import unicodedata
 from collections.abc import Mapping
@@ -323,6 +324,34 @@ def _qr_host_first_party(qh: str, *, sender_domain: str, sender_owners: set[str]
     return False
 
 
+_TRUST_HOST_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
+)
+
+
+def _is_valid_trust_host(host: str) -> bool:
+    h = (host or "").strip().lower().rstrip(".")
+    if not h or len(h) > 253 or not _TRUST_HOST_RE.fullmatch(h):
+        return False
+    try:
+        ipaddress.ip_address(h)
+        return False
+    except ValueError:
+        pass
+    return not any(label.startswith("xn--") for label in h.split("."))
+
+
+def _is_public_registrable_domain(dom: str) -> bool:
+    from .public_suffix import registrable_domain as _psl_reg
+    d = (dom or "").strip().lower().rstrip(".")
+    if not _is_valid_trust_host(d):
+        return False
+    return bool(
+        d == _psl_reg(d, include_private=False, require_known_suffix=True)
+        and d == registrable_domain(d)
+    )
+
+
 def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com",
                  history_hits=0, sent_to=0, trusted=(), max_links=25,
                  thread_level: int = 0, own_senders=(), own_domain: str = "",
@@ -335,13 +364,27 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                  identity_ctx=None, thread_pivot=None, style_drift=None,
                  hidden_content=None, sender_known_link_domains=None,
                  attachment_findings=None, extra_saas_domains=(),
-                 tactic_rules=None) -> dict:
+                 tactic_rules=None,
+                 trusted_link_hosts=None,
+                 trusted_sister_domains=None) -> dict:
 
     sets = domain_sets(brands, brand_domains)
     ownership_sets = brand_domains if isinstance(brand_domains, Mapping) else sets
     brand_domains = tuple(sorted(set(flatten(sets)) | set(flatten(brand_domains))))
     facts = sender_facts(msg, tuple(sets))
     auth = auth_summary(msg, authserv, own_domain)
+    trusted_lh_set = {
+        (str(s).strip().lower(), str(h).strip().lower().rstrip("."))
+        for s, h in (trusted_link_hosts or ())
+        if s and h
+    }
+    trusted_sister_set: set[tuple[str, str]] = set()
+    for a_dom, b_dom in (trusted_sister_domains or ()):
+        a_c = str(a_dom).strip().lower().rstrip(".")
+        b_c = str(b_dom).strip().lower().rstrip(".")
+        if a_c and b_c and a_c != b_c:
+            trusted_sister_set.add((a_c, b_c))
+            trusted_sister_set.add((b_c, a_c))
     if use_rspamd is None:
         from . import instance as _instance
         use_rspamd = (
@@ -361,6 +404,9 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
     floor = "safe"
     display: dict = {"raises": []}
     credible_link = False
+    raw_link_mismatches: list[dict] = []
+    link_mismatch_hosts: list[str] = []
+    raw_sister_candidates: list[dict] = []
 
     # The scanner's own verdict. `caught` means rspamd reached the level at which it acts on the
     # mail itself, so a check it also performs adds no information — ours is then an observation.
@@ -530,6 +576,15 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                 mark_hard(f"linktekst {ahost} -> {dest}")
                 credible_link = True
                 raise_to("suspicious", hits[-1])
+                host_l = host.lower().rstrip(".")
+                raw_link_mismatches.append({
+                    "eligible": False,
+                    "reason": "unwrapped_differing",
+                    "sender_domain": facts["registrable_domain"],
+                    "href_host": host_l,
+                    "href_domain": href_dom,
+                    "anchor_domain": anchor_dom,
+                })
                 continue
             # Preserve opaque first-party tracking for ordinary non-brand senders.
             if not foreign_brand and not lk and not verified_apple_relay and href_dom == facts["registrable_domain"]:
@@ -544,11 +599,62 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                 hits.append(f"linktekst {ahost} loopt via ESP-clickdomein {host} "
                             "naar de eigen site (normaal)")
                 continue
+            host_l = host.lower().rstrip(".")
+            sender_dom = facts["registrable_domain"]
+            sender_is_shared = is_shared_sender_domain(sender_dom)
+            # Mailbox-scoped human-approved exact link host for DMARC-authenticated own-site links.
+            if (auth.get("dmarc") == "pass"
+                    and not foreign_brand
+                    and not lk
+                    and not verified_apple_relay
+                    and not facts["freemail"]
+                    and not sender_is_shared
+                    and anchor_dom == sender_dom
+                    and (sender_dom, host_l) in trusted_lh_set):
+                hits.append(f"linktekst {ahost} loopt via goedgekeurde linkhost {host_l} (normaal)")
+                continue
+            # Mailbox-scoped human-approved sister domain for DMARC-authenticated own-site links.
+            if (auth.get("dmarc") == "pass"
+                    and not foreign_brand
+                    and not lk
+                    and not verified_apple_relay
+                    and not facts["freemail"]
+                    and not sender_is_shared
+                    and anchor_dom == sender_dom
+                    and (sender_dom, href_dom) in trusted_sister_set):
+                hits.append(f"linktekst {ahost} loopt via zusterdomein {host_l} (normaal)")
+                continue
             hits.append(f"linktekst {ahost} wijst naar {host}")
             signal_codes.add("link_text_mismatch")
             mark_hard(f"linktekst {ahost} -> {host}")
             credible_link = True
             raise_to("suspicious", hits[-1])
+            if host_l and host_l not in link_mismatch_hosts:
+                link_mismatch_hosts.append(host_l)
+            from .features import FREEMAIL
+            is_elig = bool(
+                auth.get("dmarc") == "pass"
+                and not foreign_brand
+                and not lk
+                and not verified_apple_relay
+                and not facts["freemail"]
+                and not sender_is_shared
+                and anchor_dom == sender_dom
+                and _is_public_registrable_domain(sender_dom)
+                and _is_valid_trust_host(host_l)
+                and sender_dom != host_l
+                and href_dom not in SHORTENERS
+                and href_dom not in FREEMAIL
+                and _is_public_registrable_domain(href_dom)
+                and not lookalike(host_l, tuple(brand_domains))
+            )
+            raw_link_mismatches.append({
+                "eligible": is_elig,
+                "sender_domain": sender_dom,
+                "href_host": host_l,
+                "href_domain": href_dom,
+                "anchor_domain": anchor_dom,
+            })
 
     # Host reputation alone only raises on credible, external detections.
     # Rejected votes stay out of rule hits and the model prompt.
@@ -845,6 +951,8 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                     continue
                 if len(sender_owners) == 1 and brand_owners(col_dom, ownership_sets) == sender_owners:
                     continue
+                if auth.get("dmarc") == "pass" and (facts["registrable_domain"], col_dom) in trusted_sister_set:
+                    continue
                 matched_col_dom = col_dom
                 break
             if matched_col_dom:
@@ -870,6 +978,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
             registrable_domain(str(d))
             for d in raw_vendor_doms
             if d and registrable_domain(str(d))
+            and not (auth.get("dmarc") == "pass" and (facts["registrable_domain"], registrable_domain(str(d))) in trusted_sister_set)
         }))
         if (vendor_doms and facts["registrable_domain"]
                 and not verified_apple_relay
@@ -888,6 +997,19 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                 else:
                     mark_hard(vlk_msg)
                     raise_to("suspicious", vlk_msg)
+                sender_dom = facts["registrable_domain"]
+                if (auth.get("dmarc") == "pass"
+                        and not facts["freemail"]
+                        and not sender_shared
+                        and not lk
+                        and not verified_apple_relay
+                        and _is_public_registrable_domain(sender_dom)
+                        and _is_public_registrable_domain(vlk)
+                        and sender_dom != vlk):
+                    raw_sister_candidates.append({
+                        "sender_domain": sender_dom,
+                        "related_domain": vlk,
+                    })
 
     # Phase 1: Thread structural pivots (Cc drop / participant shift).
     if isinstance(thread_pivot, Mapping):
@@ -1069,6 +1191,55 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
     if att_link_hosts_first_party: result['attachment_link_hosts_first_party'] = att_link_hosts_first_party
     if att_active: result['attachment_active_content'] = att_active
     if community_tactic_hits: result['community_tactic_hits'] = community_tactic_hits
+    if link_mismatch_hosts: result['link_mismatch_hosts'] = link_mismatch_hosts[:5]
+
+    from .policy import is_high_confidence_hard
+    vt_flagged_hosts = {
+        str(v.get('host') or '').strip().lower().rstrip('.')
+        for v in (virustotal or ())
+        if isinstance(v, Mapping)
+        and v.get('status') == 'ok'
+        and (int(v.get('malicious') or 0) > 0 or int(v.get('suspicious') or 0) > 0)
+    }
+    vt_flagged_doms = {registrable_domain(h) for h in vt_flagged_hosts if h}
+    openphish_hosts_set: set[str] = set()
+    if isinstance(public_intel, Mapping):
+        for entry in (public_intel.get('openphish_hosts') or ()):
+            h_val = entry.get('host') if isinstance(entry, Mapping) else entry
+            if isinstance(h_val, str) and h_val.strip():
+                openphish_hosts_set.add(h_val.strip().lower().rstrip('.'))
+    openphish_doms_set = {registrable_domain(h) for h in openphish_hosts_set if h}
+    high_conf = is_high_confidence_hard(result)
+
+    if not high_conf and raw_link_mismatches and all(m["eligible"] for m in raw_link_mismatches):
+        uniq_lh = {
+            (m["sender_domain"], m["href_host"]): m
+            for m in raw_link_mismatches
+        }
+        if len(uniq_lh) == 1:
+            only = next(iter(uniq_lh.values()))
+            h_l = only["href_host"]
+            h_d = only["href_domain"]
+            if (h_l not in vt_flagged_hosts
+                    and h_d not in vt_flagged_doms
+                    and h_l not in openphish_hosts_set
+                    and h_d not in openphish_doms_set):
+                result['link_host_candidates'] = [{
+                    "sender_domain": only["sender_domain"],
+                    "href_host": h_l,
+                    "anchor_domain": only["anchor_domain"],
+                    "href_domain": h_d,
+                }]
+
+    if not high_conf and len(raw_sister_candidates) == 1 and not lk:
+        sc = raw_sister_candidates[0]
+        s_d = sc["sender_domain"]
+        if (s_d not in vt_flagged_doms
+                and s_d not in vt_flagged_hosts
+                and s_d not in openphish_doms_set
+                and s_d not in openphish_hosts_set):
+            result['sister_domain_candidates'] = [sc]
+
     return result
 
 

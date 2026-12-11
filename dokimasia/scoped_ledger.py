@@ -226,6 +226,130 @@ class ScopedLedger:
     def payment_anchors(self, from_addr):
         return self._rows('SELECT * FROM payment_anchors WHERE mailbox=? AND from_addr=?',(self._scope(),from_addr))
 
+    def _has_table(self, table_name: str) -> bool:
+        try:
+            if hasattr(self, 'dsn'):
+                rows = self._rows("SELECT to_regclass(?) IS NOT NULL AS ok", (table_name,))
+                return bool(rows and rows[0].get('ok'))
+            rows = self._rows("SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name=?", (table_name,))
+            return bool(rows)
+        except Exception:
+            return False
+
+    def trusted_link_hosts(self) -> frozenset[tuple[str, str]]:
+        """Active mailbox-scoped (sender_domain, href_host) pairs."""
+        box = self._scope().strip().lower()
+        if not box or not self._has_table('trusted_link_hosts'):
+            return frozenset()
+        try:
+            rows = self._rows(
+                "SELECT sender_domain, href_host FROM trusted_link_hosts "
+                "WHERE mailbox=? AND revoked_at IS NULL",
+                (box,),
+            )
+            return frozenset(
+                (str(r['sender_domain']).strip().lower(), str(r['href_host']).strip().lower())
+                for r in rows
+                if r.get('sender_domain') and r.get('href_host')
+            )
+        except Exception:
+            return frozenset()
+
+    def trusted_sister_domains(self) -> frozenset[tuple[str, str]]:
+        """Active mailbox-scoped (sender_domain, related_domain) pairs."""
+        box = self._scope().strip().lower()
+        if not box or not self._has_table('trusted_sister_domains'):
+            return frozenset()
+        try:
+            rows = self._rows(
+                "SELECT sender_domain, related_domain FROM trusted_sister_domains "
+                "WHERE mailbox=? AND revoked_at IS NULL",
+                (box,),
+            )
+            return frozenset(
+                (str(r['sender_domain']).strip().lower(), str(r['related_domain']).strip().lower())
+                for r in rows
+                if r.get('sender_domain') and r.get('related_domain')
+            )
+        except Exception:
+            return frozenset()
+
+    def list_approved_link_hosts(self, *, include_revoked: bool = False) -> list[dict]:
+        box = self._scope().strip().lower()
+        if not box or not self._has_table('trusted_link_hosts'):
+            return []
+        clause = "" if include_revoked else " AND revoked_at IS NULL"
+        return [
+            dict(r) for r in self._rows(
+                f"SELECT id, mailbox, sender_domain, href_host, created_at, created_by, "
+                f"decision_id, revoked_at, revoked_by FROM trusted_link_hosts "
+                f"WHERE mailbox=?{clause} ORDER BY created_at DESC, id DESC",
+                (box,),
+            )
+        ]
+
+    def list_trusted_link_hosts(self, *, include_revoked: bool = False) -> list[dict]:
+        return self.list_approved_link_hosts(include_revoked=include_revoked)
+
+    def list_approved_sister_domains(self, *, include_revoked: bool = False) -> list[dict]:
+        box = self._scope().strip().lower()
+        if not box or not self._has_table('trusted_sister_domains'):
+            return []
+        clause = "" if include_revoked else " AND revoked_at IS NULL"
+        return [
+            dict(r) for r in self._rows(
+                f"SELECT id, mailbox, sender_domain, related_domain, created_at, created_by, "
+                f"decision_id, revoked_at, revoked_by FROM trusted_sister_domains "
+                f"WHERE mailbox=?{clause} ORDER BY created_at DESC, id DESC",
+                (box,),
+            )
+        ]
+
+    def list_trusted_sister_domains(self, *, include_revoked: bool = False) -> list[dict]:
+        return self.list_approved_sister_domains(include_revoked=include_revoked)
+
+    def revoke_trusted_link_host(self, entry_id: int, *, revoked_by: str) -> dict | None:
+        box = self._scope().strip().lower()
+        actor = (revoked_by or '').strip()
+        if not box or not actor or int(entry_id) <= 0 or not self._has_table('trusted_link_hosts'):
+            return None
+        rows = self._rows(
+            "SELECT id, mailbox, sender_domain, href_host FROM trusted_link_hosts "
+            "WHERE id=? AND mailbox=? AND revoked_at IS NULL",
+            (int(entry_id), box),
+        )
+        if not rows:
+            return None
+        row = dict(rows[0])
+        now_expr = "clock_timestamp()" if hasattr(self, 'dsn') else "CURRENT_TIMESTAMP"
+        self._write(
+            f"UPDATE trusted_link_hosts SET revoked_at={now_expr}, revoked_by=? "
+            "WHERE id=? AND mailbox=? AND revoked_at IS NULL",
+            (actor[:80], int(entry_id), box),
+        )
+        return row
+
+    def revoke_trusted_sister_domain(self, entry_id: int, *, revoked_by: str) -> dict | None:
+        box = self._scope().strip().lower()
+        actor = (revoked_by or '').strip()
+        if not box or not actor or int(entry_id) <= 0 or not self._has_table('trusted_sister_domains'):
+            return None
+        rows = self._rows(
+            "SELECT id, mailbox, sender_domain, related_domain FROM trusted_sister_domains "
+            "WHERE id=? AND mailbox=? AND revoked_at IS NULL",
+            (int(entry_id), box),
+        )
+        if not rows:
+            return None
+        row = dict(rows[0])
+        now_expr = "clock_timestamp()" if hasattr(self, 'dsn') else "CURRENT_TIMESTAMP"
+        self._write(
+            f"UPDATE trusted_sister_domains SET revoked_at={now_expr}, revoked_by=? "
+            "WHERE id=? AND mailbox=? AND revoked_at IS NULL",
+            (actor[:80], int(entry_id), box),
+        )
+        return row
+
     def observe_payment(self, evidence, body):
         if evidence['mailbox'] != self._scope():raise ValueError('payment mailbox mismatch')
         for item in evidence['accounts']:
@@ -375,7 +499,7 @@ class ScopedLedger:
                                     "JOIN decision_review_result r ON r.decision_id=d.id AND r.mailbox=d.mailbox "
                                     "WHERE d.mailbox=? AND d.kind='mail' AND d.source_id IN ("
                                     + ','.join('?' for _ in sids)
-                                    + ") AND r.choice IN ('review_valid', 'review_valid_anchor')",
+                                    + ") AND r.choice IN ('review_valid', 'review_valid_anchor', 'review_valid_link_host', 'review_valid_sister_domain')",
                                     (box, *sids),
                                 )
                                 validated_sources = {str(vr['source_id']) for vr in vrows}

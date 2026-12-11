@@ -186,6 +186,7 @@ def build_job_payload(
         "abused_saas_hosts": list(signals.get("abused_saas_hosts") or ())[:10],
         "qr_hosts_external": list(signals.get("qr_hosts_external") or ())[:10],
         "qr_hosts_first_party": list(signals.get("qr_hosts_first_party") or ())[:10],
+        "link_host_enrichment": list(signals.get("link_host_enrichment") or ())[:2],
         "facts": {
             "from_domain": str(facts.get("from_domain") or ""),
             "registrable_domain": str(facts.get("registrable_domain") or ""),

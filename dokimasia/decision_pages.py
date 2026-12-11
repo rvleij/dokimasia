@@ -1504,6 +1504,18 @@ def _measured_summary(d, *, include_verdict=True, include_gate=True):
             + (' — ' + escape(p_txt) if p_txt else ''),
         ))
 
+    # 15b. Passive DNS CNAME enrichment (informational context only — never exempts a hard floor)
+    lh_enr = evidence.get('link_host_enrichment')
+    if isinstance(lh_enr, list) and lh_enr:
+        from .decision_explanation import format_link_host_enrichment
+        dns_lines = format_link_host_enrichment(lh_enr, lang=i18n.active_language())
+        if dns_lines:
+            rows.append((
+                i18n.t('portal.measured.link_host_dns_label'),
+                _badge(i18n.t('portal.measured.context_only_badge'), 'info')
+                + ' — ' + '<br>'.join(escape(line) for line in dns_lines),
+            ))
+
     # 16. Doubt / Pivot gate (Phase 2 Investigator routing)
     if include_gate:
         gate = evidence.get('investigator_gate')

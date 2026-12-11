@@ -111,7 +111,7 @@ def learn_once(conn, *, key: str | None = None, limit: int = MAX_PER_TICK,
                 JOIN dokimasia.decision d ON d.id = r.decision_id AND d.mailbox = r.mailbox
                 LEFT JOIN dokimasia.mail m ON m.mailbox = r.mailbox
                     AND (m.uidvalidity::text || ':' || m.uid::text) = d.source_id
-                WHERE r.choice IN ('review_spam', 'review_valid', 'review_valid_anchor', 'review_valid_learn')
+                WHERE r.choice IN ('review_spam', 'review_valid', 'review_valid_anchor', 'review_valid_link_host', 'review_valid_sister_domain', 'review_valid_learn')
                   AND NOT EXISTS (
                       SELECT 1 FROM dokimasia.tactic_memory t
                       WHERE t.mailbox = r.mailbox AND t.source_kind = 'review_feedback'

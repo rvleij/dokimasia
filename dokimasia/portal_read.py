@@ -396,6 +396,7 @@ def learning_overview(conn, labels, *, query: str = '', kind: str = '', offset: 
     if not scope:
         return {'contacts': [], 'has_more_contacts': False, 'infra': [], 'profiles': [],
                 'personal_tactics': [], 'public_tactics': [], 'payment_anchors': [],
+                'trusted_link_hosts': [], 'trusted_sister_domains': [],
                 'conversation_summary': {'available': False, 'maturity_counts': {}, 'threads': {}},
                 'backfill': [], 'detection_packs': _load_detection_packs_summary(), 'summary': {}}
     q_clean = (query or '').strip()[:80]
@@ -541,6 +542,27 @@ def learning_overview(conn, labels, *, query: str = '', kind: str = '', offset: 
             (scope,),
         ) or ())]
 
+        # 6b. Approved link hosts & sister domains (ACL-scoped via security_barrier views)
+        trusted_link_hosts = [dict(r) for r in (_safe_query(
+            cur,
+            '''SELECT id, mailbox, sender_domain, href_host, created_at, created_by, decision_id
+               FROM portal_trusted_link_hosts
+               WHERE mailbox = ANY(%s)
+               ORDER BY created_at DESC, id DESC
+               LIMIT 100''',
+            (scope,),
+        ) or ())]
+
+        trusted_sister_domains = [dict(r) for r in (_safe_query(
+            cur,
+            '''SELECT id, mailbox, sender_domain, related_domain, created_at, created_by, decision_id
+               FROM portal_trusted_sister_domains
+               WHERE mailbox = ANY(%s)
+               ORDER BY created_at DESC, id DESC
+               LIMIT 100''',
+            (scope,),
+        ) or ())]
+
         # 7. Phase 1–2 Conversation Identity Graph, Thread Continuity & 180-Day Backfill
         conv_summary = _conversation_summary(cur, scope)
         backfill = _backfill_rows(cur, scope)
@@ -554,6 +576,8 @@ def learning_overview(conn, labels, *, query: str = '', kind: str = '', offset: 
             'personal_tactics': personal_tactics,
             'public_tactics': public_tactics,
             'payment_anchors': payment_anchors,
+            'trusted_link_hosts': trusted_link_hosts,
+            'trusted_sister_domains': trusted_sister_domains,
             'conversation_summary': conv_summary,
             'backfill': backfill,
             'detection_packs': _load_detection_packs_summary(),
@@ -671,7 +695,10 @@ def statistics_overview(conn, labels) -> dict:
         for r in dec_rows:
             ch = str(r['choice'] or '')
             is_scam = ch == 'review_spam'
-            is_valid = ch in ('review_valid', 'review_valid_learn', 'review_valid_anchor')
+            is_valid = ch in (
+                'review_valid', 'review_valid_learn', 'review_valid_anchor',
+                'review_valid_link_host', 'review_valid_sister_domain',
+            )
             is_self = ch == 'review_self'
             ts = r['decided_at'].timestamp() if r.get('decided_at') else 0.0
             if ts >= since_7d:
