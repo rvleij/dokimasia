@@ -51,3 +51,56 @@ class CardsStartupTests(unittest.TestCase):
         self.connect.assert_called_once()
         self.sleep.assert_not_called()
         self.schema.assert_not_called()
+
+    def test_startup_logs_are_english(self):
+        import io
+        self.connect.side_effect = [cards.psycopg2.OperationalError('fixture'), self.conn]
+        err = io.StringIO()
+        with patch('sys.stderr', err):
+            cards._apply_schema('fixture DSN')
+        self.assertIn('portal: waiting for initial database connection', err.getvalue())
+        self.assertNotIn('kaartserver', err.getvalue())
+
+        fake_server = Mock()
+        fake_server.serve_forever.side_effect = KeyboardInterrupt()
+        out = io.StringIO()
+        err = io.StringIO()
+        with (
+            patch.object(cards.cards, 'resolve_secret', return_value=b'k' * 32),
+            patch.object(cards, 'resolve_cards_dsn', return_value='postgres://fixture'),
+            patch.object(cards, '_configured_decision_access', side_effect=ValueError('bad acl')),
+            patch.object(cards, 'build_server', return_value=fake_server),
+            patch('sys.stdout', out),
+            patch('sys.stderr', err),
+        ):
+            rc = cards.main(['--bind', '127.0.0.1', '--port', '8793'])
+        self.assertEqual(rc, 0)
+        self.assertIn('P0: invalid ACL configuration; scope disabled', err.getvalue())
+        self.assertIn('portal listening on 127.0.0.1:8793', out.getvalue())
+        self.assertNotIn('kaartserver', out.getvalue())
+        self.assertNotIn('ongeldige', err.getvalue())
+
+        err = io.StringIO()
+        with (
+            patch.object(cards.cards, 'resolve_secret', return_value=b'k' * 32),
+            patch.object(cards, 'resolve_cards_dsn', return_value='postgres://fixture'),
+            patch.object(cards, '_configured_decision_access', return_value=None),
+            patch.object(cards, '_configured_identity_provider', return_value=None),
+            patch.object(cards, 'build_server', side_effect=OSError('in use')),
+            patch('sys.stderr', err),
+        ):
+            self.assertEqual(cards.main(['--bind', '127.0.0.1', '--port', '8793']), 2)
+        self.assertIn('cannot bind port 8793 on 127.0.0.1', err.getvalue())
+
+        err = io.StringIO()
+        with (
+            patch.object(cards.cards, 'resolve_secret', return_value=b'k' * 32),
+            patch.object(cards, 'resolve_cards_dsn', return_value='postgres://fixture'),
+            patch.object(cards, '_configured_decision_access', return_value=None),
+            patch.object(cards, '_configured_identity_provider', return_value=None),
+            patch.object(cards, 'build_server', side_effect=cards.psycopg2.OperationalError('denied')),
+            patch('sys.stderr', err),
+        ):
+            self.assertEqual(cards.main(['--bind', '127.0.0.1', '--port', '8793']), 2)
+        self.assertIn('portal: database unavailable for role', err.getvalue())
+

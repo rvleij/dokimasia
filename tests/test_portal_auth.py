@@ -263,19 +263,62 @@ mailboxes = ["alice"]
                 "Cookie": f"dokimasia-login-csrf={login_csrf}",
             }
 
-            # Cross-origin POST /login is rejected (403)
-            st, _, _ = req("POST", "/login", body=form_ok, headers={**form_hdrs, "Origin": "https://evil.example"})
+            # Cross-origin POST /login is rejected (403) with localized heading (en default)
+            st, _, err_body = req("POST", "/login", body=form_ok, headers={**form_hdrs, "Origin": "https://evil.example"})
             self.assertEqual(st, 403)
+            self.assertIn("Choice rejected", err_body)
+            self.assertNotIn("Keuze geweigerd", err_body)
 
-            # Missing/bad login CSRF is rejected (403)
-            st, _, _ = req("POST", "/login", body=form_ok, headers={**form_hdrs, "Cookie": ""})
+            # Missing/bad login CSRF is rejected (403) with localized heading
+            st, _, err_body = req("POST", "/login", body=form_ok, headers={**form_hdrs, "Cookie": ""})
             self.assertEqual(st, 403)
+            self.assertIn("Choice rejected", err_body)
+            self.assertNotIn("Keuze geweigerd", err_body)
+
+            # Missing secret on GET/POST /login returns localized 503 (en, de, nl)
+            with patch.object(card_server.cards, "resolve_secret", side_effect=card_server.cards.CardError("missing")):
+                for lang, expected in (
+                    ("en", "Temporarily unavailable"),
+                    ("de", "Vorübergehend nicht verfügbar"),
+                    ("nl", "Tijdelijk niet beschikbaar"),
+                ):
+                    st_g, _, body_g = req("GET", "/login", headers={"Cookie": f"mg_lang={lang}"})
+                    st_p, _, body_p = req(
+                        "POST",
+                        "/login",
+                        body=form_ok,
+                        headers={**form_hdrs, "Cookie": f"dokimasia-login-csrf={login_csrf}; mg_lang={lang}"},
+                    )
+                    self.assertEqual(st_g, 503)
+                    self.assertEqual(st_p, 503)
+                    self.assertIn(expected, body_g)
+                    self.assertIn(expected, body_p)
 
             # Valid login sets session cookie and redirects to /
             st, hdrs, _ = req("POST", "/login", body=form_ok, headers=form_hdrs)
             self.assertEqual(st, 303)
             session_tok = _extract_set_cookie(hdrs, "dokimasia-session")
             self.assertTrue(session_tok)
+
+            # POST /iban-receipts/1 rejects bad origin and bad CSRF with localized pages
+            iban_form = urllib.parse.urlencode({"action": "anchor", "csrf": "bad"})
+            for lang, title_exp, origin_exp, csrf_exp in (
+                ("en", "Choice rejected", "origin of this request is not allowed", "Form security check failed"),
+                ("de", "Auswahl abgelehnt", "Herkunft dieser Anfrage ist nicht zulässig", "Sicherheitsprüfung des Formulars fehlgeschlagen"),
+                ("nl", "Keuze geweigerd", "herkomst van dit verzoek is niet toegestaan", "beveiligingscontrole van het formulier is mislukt"),
+            ):
+                iban_hdrs = {
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Cookie": f"dokimasia-session={session_tok}; mg_lang={lang}",
+                }
+                st_o, _, body_o = req("POST", "/iban-receipts/1", body=iban_form, headers={**iban_hdrs, "Origin": "https://evil.example"})
+                st_c, _, body_c = req("POST", "/iban-receipts/1", body=iban_form, headers={**iban_hdrs, "Origin": origin})
+                self.assertEqual(st_o, 403)
+                self.assertIn(title_exp, body_o)
+                self.assertIn(origin_exp, body_o)
+                self.assertEqual(st_c, 403)
+                self.assertIn(title_exp, body_c)
+                self.assertIn(csrf_exp, body_c)
 
             # Authenticated GET /__p0/scope and GET / succeed with session cookie
             st, _, body = req("GET", "/__p0/scope", headers={"Cookie": f"dokimasia-session={session_tok}"})

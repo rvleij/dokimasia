@@ -22,7 +22,7 @@ def main():
     embed = os.environ.get('DOKIMASIA_RELATION_CORPUS_KEY','')
     with closing(psycopg2.connect(dsn,connect_timeout=3,options='-c statement_timeout=8000')) as db:
         report = relation_worker.tick(db,label_key=key,label_url=url,embed_key=embed)
-    print(json.dumps(report or {'status':'uitgeschakeld'},sort_keys=True),flush=True)
+    print(json.dumps(report or {'status':'disabled'},sort_keys=True),flush=True)
     return 0
 
 
