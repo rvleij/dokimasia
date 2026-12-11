@@ -29,17 +29,29 @@ _PDF_ALWAYS_ACTIVE = {
     "/AA": "pdf_additional_action",
     "/Launch": "pdf_launch",
     "/RichMedia": "pdf_rich_media",
+    "/RichMediaExecute": "pdf_rich_media",
+    "/Rendition": "pdf_rich_media",
     "/XFA": "pdf_xfa",
     "/SubmitForm": "pdf_submit_form",
+    "/ImportData": "pdf_submit_form",
     "/GoToR": "pdf_remote_goto",
     "/GoToE": "pdf_remote_goto",
     "/FileAttachment": "pdf_embedded_file_risky",
+    "/RF": "pdf_embedded_file_risky",
+    "/Collection": "pdf_embedded_file_risky",
 }
 _PDF_SAFE_XML_SUBTYPES = frozenset(("text/xml", "application/xml", "application/octet-stream"))
 _PDF_XML_FORBIDDEN_TAGS = frozenset(
     ("script", "foreignobject", "iframe", "object", "embed", "svg", "html", "stylesheet")
 )
-_PDF_XML_FORBIDDEN_NS = frozenset(("http://www.w3.org/1999/xhtml", "http://www.w3.org/2000/svg"))
+_PDF_XML_FORBIDDEN_NS = frozenset((
+    "http://www.w3.org/1999/xhtml",
+    "http://www.w3.org/2000/svg",
+    "http://www.w3.org/2001/xinclude",
+    "http://www.w3.org/1999/xsl/transform",
+))
+_PDF_RAW_NAME_RE = re.compile(rb"/[^\x00\t\n\x0c\r ()<>[\]{}/%]{4,60}")
+_PDF_ALT_FILESPEC_KEYS = frozenset(("/DOS", "/Mac", "/Unix"))
 _ICS_FIELDS = frozenset(("SUMMARY", "DESCRIPTION", "LOCATION", "URL", "ORGANIZER", "ATTACH"))
 _OFFICE_DANGEROUS_REL_SUFFIXES = (
     "/attachedtemplate",
@@ -322,8 +334,6 @@ def _is_benign_pdf_open_action(doc, catalog_xref: int) -> bool:
     if resolved is None:
         return False
     res_type, res_val = resolved
-    if res_type == "null":
-        return True
     if res_type == "array":
         return _is_benign_pdf_dest_array(res_val)
     if res_type == "dict":
@@ -340,21 +350,264 @@ def _is_benign_pdf_open_action(doc, catalog_xref: int) -> bool:
     return False
 
 
-def _is_benign_pdf_embedded_xml(doc, emb_stream_xrefs: list[int], ef_in_filespec: int) -> bool:
-    """Allow only bounded, well-formed, non-active XML attachments (e.g. ZUGFeRD/Factur-X e-invoices)."""
+def _count_raw_open_action_tokens(doc, data: bytes) -> int:
+    """Count decoded /OpenAction name tokens in raw PDF bytes plus compressed ObjStm streams."""
+    def _count_in_bytes(buf: bytes) -> int:
+        hits = 0
+        for m in _PDF_RAW_NAME_RE.finditer(buf):
+            raw = m.group(0)[1:].decode("latin-1")
+            if _pdf_decode_name(raw) == "OpenAction":
+                hits += 1
+        return hits
+
+    total = _count_in_bytes(data)
+    scanned_stream_bytes = 0
+    for xref in range(1, doc.xref_length()):
+        try:
+            if doc.xref_get_key(xref, "Type") != ("name", "/ObjStm"):
+                continue
+            stream = doc.xref_stream(xref)
+        except RuntimeError:
+            return 2  # fail closed
+        if not stream:
+            continue
+        scanned_stream_bytes += len(stream)
+        if scanned_stream_bytes > MAX_INPUT * 2:
+            return 2  # fail closed on stream expansion
+        total += _count_in_bytes(stream)
+    return total
+
+
+def _parse_flat_ef_dict(raw: str) -> int | None:
+    """Parse an /EF dict allowing only /F and /UF pointing to the exact same stream xref."""
+    s = raw.strip()
+    if len(s) < 4 or not (s.startswith("<<") and s.endswith(">>")):
+        return None
+    inner = s[2:-2]
+    if any(ch in inner for ch in "<>()[]%"):
+        return None
+    parsed: dict[str, int] = {}
+    n = len(inner)
+    i = 0
+    while i < n:
+        while i < n and inner[i] in _PDF_WS:
+            i += 1
+        if i >= n:
+            break
+        if inner[i] != "/":
+            return None
+        k_start = i
+        i += 1
+        while i < n and inner[i] not in _PDF_WS and inner[i] not in _PDF_DELIMS:
+            i += 1
+        key = "/" + _pdf_decode_name(inner[k_start + 1:i])
+        if key not in ("/F", "/UF") or key in parsed:
+            return None
+        while i < n and inner[i] in _PDF_WS:
+            i += 1
+        if i >= n:
+            return None
+        v_start = i
+        while i < n and inner[i] != "/":
+            i += 1
+        val = inner[v_start:i].strip()
+        m = _PDF_REF_RE.fullmatch(val)
+        if not m:
+            return None
+        parsed[key] = int(m.group(1))
+    if not parsed:
+        return None
+    refs = set(parsed.values())
+    if len(refs) != 1:
+        return None
+    return next(iter(refs))
+
+
+def _extract_ef_values(obj: str) -> list[tuple[str, str]] | None:
+    """Locate every /EF value (inline <<...>> or indirect N 0 R) outside strings/comments."""
+    values: list[tuple[str, str]] = []
+    n = len(obj)
+    i = 0
+    while i < n:
+        ch = obj[i]
+        if ch == "%":
+            i += 1
+            while i < n and obj[i] not in ("\n", "\r"):
+                i += 1
+        elif ch == "(":
+            depth = 1
+            i += 1
+            while i < n and depth > 0:
+                c = obj[i]
+                if c == "\\":
+                    i += 2
+                elif c == "(":
+                    depth += 1
+                    i += 1
+                elif c == ")":
+                    depth -= 1
+                    i += 1
+                else:
+                    i += 1
+            if depth != 0:
+                return None
+        elif ch == "<":
+            if i + 1 < n and obj[i + 1] == "<":
+                i += 2
+            else:
+                i += 1
+                while i < n and obj[i] != ">":
+                    i += 1
+                if i >= n:
+                    return None
+                i += 1
+        elif ch == ">":
+            i += 2 if (i + 1 < n and obj[i + 1] == ">") else 1
+        elif ch == "/":
+            start = i
+            i += 1
+            while i < n and obj[i] not in _PDF_WS and obj[i] not in _PDF_DELIMS:
+                i += 1
+            name = "/" + _pdf_decode_name(obj[start + 1:i])
+            if name != "/EF":
+                continue
+            while i < n and obj[i] in _PDF_WS:
+                i += 1
+            if i >= n:
+                return None
+            if i + 1 < n and obj[i:i + 2] == "<<":
+                d_start = i
+                i += 2
+                depth = 1
+                while i < n and depth > 0:
+                    if i + 1 < n and obj[i:i + 2] == "<<":
+                        return None  # nested dict inside /EF -> fail closed
+                    if i + 1 < n and obj[i:i + 2] == ">>":
+                        depth -= 1
+                        i += 2
+                    else:
+                        i += 1
+                if depth != 0:
+                    return None
+                values.append(("dict", obj[d_start:i]))
+            else:
+                r_start = i
+                while i < n and obj[i] not in "/<>()[]%":
+                    i += 1
+                ref_str = obj[r_start:i].strip()
+                if not _PDF_REF_RE.fullmatch(ref_str):
+                    return None
+                values.append(("xref", ref_str))
+        else:
+            i += 1
+    return values
+
+
+def _parse_af_refs(doc, xref: int) -> set[int] | None:
+    """Resolve /AF [ N 0 R ... ] on a catalog/page xref to its target Filespec xrefs."""
+    try:
+        val_type, val_str = doc.xref_get_key(xref, "AF")
+    except RuntimeError:
+        return None
+    resolved = _resolve_pdf_indirect(doc, val_type, val_str, max_hops=2)
+    if resolved is None or resolved[0] != "array":
+        return None
+    s = resolved[1].strip()
+    if len(s) < 2 or not (s.startswith("[") and s.endswith("]")):
+        return None
+    inner = s[1:-1].strip()
+    if any(ch in inner for ch in "<>()[]/%"):
+        return None
+    parts = inner.split()
+    if not parts or len(parts) % 3 != 0:
+        return None
+    refs: set[int] = set()
+    for j in range(0, len(parts), 3):
+        if not (parts[j].isdigit() and parts[j + 1].isdigit() and parts[j + 2] == "R"):
+            return None
+        refs.add(int(parts[j]))
+    return refs
+
+
+def _is_benign_xml_bytes(raw) -> bool:
+    """Validate embedded XML bytes: bounded, well-formed, no XXE/PI/XSLT/XInclude/HTML/SVG/scripts."""
     import xml.etree.ElementTree as ET
 
+    if not isinstance(raw, (bytes, bytearray)) or not raw or len(raw) > MAX_EMBEDDED_XML_BYTES:
+        return False
+    normalized = bytes(raw).replace(b"\x00", b"")
+    stripped = normalized.lstrip(b"\xef\xbb\xbf \t\r\n")
+    upper = stripped.upper()
+    if b"<!DOCTYPE" in upper or b"<!ENTITY" in upper:
+        return False
+    # Allow at most a single leading <?xml ...?> declaration; reject <?xml-stylesheet?> and all other PIs.
+    body_upper = upper
+    if body_upper.startswith(b"<?XML") and len(body_upper) > 5 and body_upper[5:6] in (b" ", b"\t", b"\r", b"\n"):
+        end_pi = body_upper.find(b"?>")
+        if end_pi < 0:
+            return False
+        body_upper = body_upper[end_pi + 2:]
+    if b"<?" in body_upper:
+        return False
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError:
+        return False
+    nodes = 0
+    for elem in root.iter():
+        nodes += 1
+        if nodes > MAX_XML_NODES:
+            return False
+        tag = elem.tag if isinstance(elem.tag, str) else ""
+        if tag.startswith("{") and "}" in tag:
+            ns, local = tag[1:].split("}", 1)
+            if ns.lower() in _PDF_XML_FORBIDDEN_NS:
+                return False
+        else:
+            local = tag
+        if local.lower() in _PDF_XML_FORBIDDEN_TAGS:
+            return False
+        for attr_name, attr_val in elem.attrib.items():
+            if not isinstance(attr_name, str):
+                continue
+            local_attr = attr_name.rsplit("}", 1)[-1].rsplit(":", 1)[-1].lower()
+            if local_attr.startswith("on"):
+                return False
+            if isinstance(attr_val, str):
+                cleaned = _CTRL_WS_RE.sub("", attr_val).lower()
+                if cleaned.startswith(("javascript:", "vbscript:", "data:")):
+                    return False
+    return True
+
+
+def _is_benign_pdf_embedded_xml(
+    doc,
+    emb_stream_xrefs: set[int],
+    ef_stream_xrefs: set[int],
+    ef_owner_xrefs: set[int],
+    af_target_xrefs: set[int],
+    ef_or_af_failed: bool,
+) -> bool:
+    """Allow only bounded, well-formed, non-active XML attachments (e.g. ZUGFeRD/Factur-X e-invoices)."""
+    if ef_or_af_failed:
+        return False
     try:
         count = doc.embfile_count()
     except Exception:
         return False
     if count < 1 or count > MAX_EMBEDDED_XML_FILES:
         return False
-    if len(emb_stream_xrefs) > count or ef_in_filespec > count:
+    if len(ef_stream_xrefs) != count:
         return False
-    for xref in emb_stream_xrefs:
+    if not emb_stream_xrefs.issubset(ef_stream_xrefs):
+        return False
+    if not af_target_xrefs.issubset(ef_owner_xrefs):
+        return False
+    for s_xref in ef_stream_xrefs:
+        if s_xref <= 0 or s_xref >= doc.xref_length():
+            return False
         try:
-            st_type, st_val = doc.xref_get_key(xref, "Subtype")
+            st_type, st_val = doc.xref_get_key(s_xref, "Subtype")
         except RuntimeError:
             return False
         if st_type != "null":
@@ -363,6 +616,12 @@ def _is_benign_pdf_embedded_xml(doc, emb_stream_xrefs: list[int], ef_in_filespec
             subtype = _pdf_decode_name(st_val.lstrip("/")).lower()
             if subtype not in _PDF_SAFE_XML_SUBTYPES:
                 return False
+        try:
+            stream_bytes = doc.xref_stream(s_xref)
+        except Exception:
+            return False
+        if not _is_benign_xml_bytes(stream_bytes):
+            return False
     for idx in range(count):
         try:
             info = doc.embfile_info(idx)
@@ -372,11 +631,9 @@ def _is_benign_pdf_embedded_xml(doc, emb_stream_xrefs: list[int], ef_in_filespec
             return False
         names = [
             str(info.get(k) or "").strip()
-            for k in ("filename", "ufilename")
+            for k in ("name", "filename", "ufilename")
             if info.get(k)
         ]
-        if not names and info.get("name"):
-            names = [str(info["name"]).strip()]
         if not names or any(not nm.lower().endswith(".xml") or "\x00" in nm for nm in names):
             return False
         declared_size = info.get("size")
@@ -386,53 +643,37 @@ def _is_benign_pdf_embedded_xml(doc, emb_stream_xrefs: list[int], ef_in_filespec
             raw = doc.embfile_get(idx)
         except Exception:
             return False
-        if not isinstance(raw, (bytes, bytearray)) or not raw or len(raw) > MAX_EMBEDDED_XML_BYTES:
+        if not _is_benign_xml_bytes(raw):
             return False
-        normalized = bytes(raw).replace(b"\x00", b"").upper()
-        if b"<!DOCTYPE" in normalized or b"<!ENTITY" in normalized:
-            return False
-        try:
-            root = ET.fromstring(raw)
-        except ET.ParseError:
-            return False
-        nodes = 0
-        for elem in root.iter():
-            nodes += 1
-            if nodes > MAX_XML_NODES:
-                return False
-            tag = elem.tag if isinstance(elem.tag, str) else ""
-            if tag.startswith("{") and "}" in tag:
-                ns, local = tag[1:].split("}", 1)
-                if ns.lower() in _PDF_XML_FORBIDDEN_NS:
-                    return False
-            else:
-                local = tag
-            if local.lower() in _PDF_XML_FORBIDDEN_TAGS:
-                return False
-            for attr_name, attr_val in elem.attrib.items():
-                if not isinstance(attr_name, str):
-                    continue
-                local_attr = attr_name.rsplit("}", 1)[-1].rsplit(":", 1)[-1].lower()
-                if local_attr.startswith("on"):
-                    return False
-                if isinstance(attr_val, str):
-                    cleaned = _CTRL_WS_RE.sub("", attr_val).lower()
-                    if cleaned.startswith(("javascript:", "vbscript:", "data:text/html")):
-                        return False
     return True
 
 
-def _scan_pdf_active_content(doc) -> list[str]:
-    """Inspect all PDF xrefs structurally for active/weaponized objects (fail-closed)."""
+def _scan_pdf_active_content(doc, data: bytes) -> tuple[list[str], bool]:
+    """Inspect all PDF xrefs structurally for active/weaponized objects (fail-closed).
+
+    Returns (active_reasons, broken_xref_table). Syntax/parse errors fail closed as
+    `pdf_malformed_object`; missing xref table entries mark `broken_xref_table=True`
+    so the caller never treats an unreadable PDF as clean.
+    """
     reasons: set[str] = set()
+    broken_xref_table = False
     cat = doc.pdf_catalog()
     has_embedded_hint = False
-    emb_stream_xrefs: list[int] = []
-    ef_in_filespec = 0
+    emb_stream_xrefs: set[int] = set()
+    ef_stream_xrefs: set[int] = set()
+    ef_owner_xrefs: set[int] = set()
+    af_target_xrefs: set[int] = set()
+    ef_or_af_failed = False
+    open_action_seen = False
+
     for xref in range(1, doc.xref_length()):
         try:
             obj = doc.xref_object(xref)
-        except RuntimeError:
+        except RuntimeError as exc:
+            if "cannot find object in xref" in str(exc).lower():
+                broken_xref_table = True
+            else:
+                reasons.add("pdf_malformed_object")
             continue
         tokens, malformed = _pdf_name_tokens(obj)
         if malformed:
@@ -442,6 +683,7 @@ def _scan_pdf_active_content(doc) -> list[str]:
             if tok in token_set:
                 reasons.add(reason)
         if "/OpenAction" in token_set:
+            open_action_seen = True
             try:
                 keys = doc.xref_get_keys(xref)
             except RuntimeError:
@@ -451,21 +693,58 @@ def _scan_pdf_active_content(doc) -> list[str]:
                 reasons.add("pdf_open_action_active")
         if "/EmbeddedFile" in token_set:
             has_embedded_hint = True
-            emb_stream_xrefs.append(xref)
+            emb_stream_xrefs.add(xref)
         if "/EmbeddedFiles" in token_set:
             has_embedded_hint = True
-        if "/EF" in token_set and ("/Filespec" in token_set or "/EmbeddedFiles" in token_set or "/AF" in token_set):
+        if "/EF" in token_set:
             has_embedded_hint = True
-            ef_in_filespec += tokens.count("/EF")
+            if token_set & _PDF_ALT_FILESPEC_KEYS:
+                ef_or_af_failed = True
+            ef_vals = _extract_ef_values(obj)
+            if not ef_vals:
+                ef_or_af_failed = True
+            else:
+                for vtype, vstr in ef_vals:
+                    resolved = _resolve_pdf_indirect(doc, vtype, vstr, max_hops=2)
+                    if resolved is None or resolved[0] != "dict":
+                        ef_or_af_failed = True
+                        continue
+                    s_xref = _parse_flat_ef_dict(resolved[1])
+                    if s_xref is None:
+                        ef_or_af_failed = True
+                    else:
+                        ef_stream_xrefs.add(s_xref)
+                        ef_owner_xrefs.add(xref)
+        if "/AF" in token_set:
+            has_embedded_hint = True
+            try:
+                af_keys = doc.xref_get_keys(xref)
+            except RuntimeError:
+                af_keys = ()
+            if "AF" not in af_keys or tokens.count("/AF") != 1:
+                ef_or_af_failed = True
+            else:
+                parsed_af = _parse_af_refs(doc, xref)
+                if parsed_af is None:
+                    ef_or_af_failed = True
+                else:
+                    af_target_xrefs.update(parsed_af)
+
+    if open_action_seen and "pdf_open_action_active" not in reasons:
+        if _count_raw_open_action_tokens(doc, data) != 1:
+            reasons.add("pdf_open_action_active")
+
     try:
         emb_count = doc.embfile_count()
     except Exception:
         emb_count = 0
         reasons.add("pdf_embedded_file_risky")
     if has_embedded_hint or emb_count > 0:
-        if not _is_benign_pdf_embedded_xml(doc, emb_stream_xrefs, ef_in_filespec):
+        if not _is_benign_pdf_embedded_xml(
+            doc, emb_stream_xrefs, ef_stream_xrefs, ef_owner_xrefs, af_target_xrefs, ef_or_af_failed
+        ):
             reasons.add("pdf_embedded_file_risky")
-    return sorted(reasons)
+    return sorted(reasons), broken_xref_table
 
 
 def extract(kind, data):
@@ -492,9 +771,11 @@ def extract(kind, data):
                 return {'status': 'limit'}
             # No JS engine, attachment opening, link traversal or URL resolution.
             # Refuse active/embedded content rather than interpreting its text as safe.
-            active_reasons = _scan_pdf_active_content(doc)
+            active_reasons, broken_xref_table = _scan_pdf_active_content(doc, data)
             if active_reasons:
                 return {'status': 'active_content', 'active_reasons': active_reasons}
+            if broken_xref_table:
+                return {'status': 'invalid'}
             chunks = []; size = 0; qr_hosts: list[str] = []
             link_hosts_set: set[str] = set()
             for idx, page in enumerate(doc):

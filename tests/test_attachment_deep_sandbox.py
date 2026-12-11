@@ -248,6 +248,235 @@ class WorkerDirectTests(unittest.TestCase):
         self.assertEqual(res_annot["status"], "active_content")
         self.assertEqual(res_annot["active_reasons"], ["pdf_embedded_file_risky"])
 
+    def test_pdf_embedded_file_smuggling_and_xml_pi_evasion_blocked(self):
+        xml_invoice = (
+            b'<?xml version="1.0" encoding="UTF-8"?>'
+            b'<Invoice><ID>INV-1</ID></Invoice>'
+        )
+
+        # 1. Benign PDF/A-3 with Catalog /AF -> Filespec with /EF << /F N 0 R /UF N 0 R >>
+        with pymupdf.open() as doc:
+            doc.new_page().insert_text((70, 70), "ZUGFeRD invoice")
+            stream_xref = doc.get_new_xref()
+            doc.update_object(stream_xref, "<< /Type /EmbeddedFile /Subtype /text#2Fxml >>")
+            doc.update_stream(stream_xref, xml_invoice)
+            fs_xref = doc.get_new_xref()
+            doc.update_object(
+                fs_xref,
+                f"<< /Type /Filespec /F (factur-x.xml) /UF (factur-x.xml) /AFRelationship /Alternative "
+                f"/EF << /F {stream_xref} 0 R /UF {stream_xref} 0 R >> >>",
+            )
+            doc.xref_set_key(
+                doc.pdf_catalog(),
+                "Names",
+                f"<< /EmbeddedFiles << /Names [ (factur-x.xml) {fs_xref} 0 R ] >> >>",
+            )
+            doc.xref_set_key(doc.pdf_catalog(), "AF", f"[ {fs_xref} 0 R ]")
+            raw_zugferd = doc.tobytes()
+        res_zug = worker.extract("pdf", raw_zugferd)
+        self.assertEqual(res_zug["status"], "ok")
+        self.assertIn("ZUGFeRD invoice", res_zug["text"])
+
+        # 2. Standalone /AF smuggling without /Type /Filespec or /Type /EmbeddedFile
+        with pymupdf.open() as doc:
+            doc.new_page().insert_text((70, 70), "AF only")
+            evil_s = doc.get_new_xref()
+            doc.update_object(evil_s, "<< >>")
+            doc.update_stream(evil_s, b"<html><script>alert(1)</script></html>")
+            evil_fs = doc.get_new_xref()
+            doc.update_object(evil_fs, f"<< /F (evil.html) /EF << /F {evil_s} 0 R >> >>")
+            doc.xref_set_key(doc.pdf_catalog(), "AF", f"[ {evil_fs} 0 R ]")
+            raw_af_only = doc.tobytes()
+        self.assertEqual(worker.extract("pdf", raw_af_only)["active_reasons"], ["pdf_embedded_file_risky"])
+
+        # 3. Decoy benign XML in /Names + second malicious /AF attachment
+        with pymupdf.open(stream=raw_zugferd, filetype="pdf") as doc:
+            evil_s = doc.get_new_xref()
+            doc.update_object(evil_s, "<< >>")
+            doc.update_stream(evil_s, b"MZ\x90\x00")
+            evil_fs = doc.get_new_xref()
+            doc.update_object(evil_fs, f"<< /F (drop.exe) /EF << /F {evil_s} 0 R >> >>")
+            doc.xref_set_key(doc.pdf_catalog(), "AF", f"[ {evil_fs} 0 R ]")
+            raw_decoy_af = doc.tobytes()
+        self.assertEqual(worker.extract("pdf", raw_decoy_af)["active_reasons"], ["pdf_embedded_file_risky"])
+
+        # 4. /EF differential: /F points to benign XML while /UF points to evil HTML
+        with pymupdf.open() as doc:
+            doc.new_page().insert_text((70, 70), "EF diff")
+            good_s = doc.get_new_xref()
+            doc.update_object(good_s, "<< /Type /EmbeddedFile >>")
+            doc.update_stream(good_s, xml_invoice)
+            evil_s = doc.get_new_xref()
+            doc.update_object(evil_s, "<< >>")
+            doc.update_stream(evil_s, b"<html><script>pwn()</script></html>")
+            fs_xref = doc.get_new_xref()
+            doc.update_object(
+                fs_xref,
+                f"<< /Type /Filespec /F (factur-x.xml) /UF (factur-x.xml) "
+                f"/EF << /F {good_s} 0 R /UF {evil_s} 0 R >> >>",
+            )
+            doc.xref_set_key(
+                doc.pdf_catalog(),
+                "Names",
+                f"<< /EmbeddedFiles << /Names [ (factur-x.xml) {fs_xref} 0 R ] >> >>",
+            )
+            raw_ef_diff = doc.tobytes()
+        self.assertEqual(worker.extract("pdf", raw_ef_diff)["active_reasons"], ["pdf_embedded_file_risky"])
+
+        # 5. /EF with /DOS alternative stream
+        with pymupdf.open() as doc:
+            doc.new_page().insert_text((70, 70), "EF DOS")
+            good_s = doc.get_new_xref()
+            doc.update_object(good_s, "<< /Type /EmbeddedFile >>")
+            doc.update_stream(good_s, xml_invoice)
+            evil_s = doc.get_new_xref()
+            doc.update_object(evil_s, "<< >>")
+            doc.update_stream(evil_s, b"MZ\x90\x00")
+            fs_xref = doc.get_new_xref()
+            doc.update_object(
+                fs_xref,
+                f"<< /Type /Filespec /F (factur-x.xml) /EF << /F {good_s} 0 R /DOS {evil_s} 0 R >> >>",
+            )
+            doc.xref_set_key(
+                doc.pdf_catalog(),
+                "Names",
+                f"<< /EmbeddedFiles << /Names [ (factur-x.xml) {fs_xref} 0 R ] >> >>",
+            )
+            raw_ef_dos = doc.tobytes()
+        self.assertEqual(worker.extract("pdf", raw_ef_dos)["active_reasons"], ["pdf_embedded_file_risky"])
+
+        # 6. /RF Related Files and /Collection Portfolio
+        with pymupdf.open(stream=raw_zugferd, filetype="pdf") as doc:
+            evil_s = doc.get_new_xref()
+            doc.update_object(evil_s, "<< >>")
+            doc.update_stream(evil_s, b"MZ\x90\x00")
+            doc.xref_set_key(doc.pdf_catalog(), "RF", f"<< /F [ (evil.exe) {evil_s} 0 R ] >>")
+            raw_rf = doc.tobytes()
+        self.assertEqual(worker.extract("pdf", raw_rf)["active_reasons"], ["pdf_embedded_file_risky"])
+
+        with pymupdf.open(stream=raw_zugferd, filetype="pdf") as doc:
+            doc.xref_set_key(doc.pdf_catalog(), "Collection", "<< /Type /Collection >>")
+            raw_coll = doc.tobytes()
+        self.assertEqual(worker.extract("pdf", raw_coll)["active_reasons"], ["pdf_embedded_file_risky"])
+
+        # 7. Embedded stream omitting /Type /EmbeddedFile with /Subtype /text#2Fhtml
+        with pymupdf.open() as doc:
+            doc.new_page().insert_text((70, 70), "No type")
+            s_xref = doc.get_new_xref()
+            doc.update_object(s_xref, "<< /Subtype /text#2Fhtml >>")
+            doc.update_stream(s_xref, xml_invoice)
+            fs_xref = doc.get_new_xref()
+            doc.update_object(
+                fs_xref,
+                f"<< /Type /Filespec /F (factur-x.xml) /EF << /F {s_xref} 0 R >> >>",
+            )
+            doc.xref_set_key(
+                doc.pdf_catalog(),
+                "Names",
+                f"<< /EmbeddedFiles << /Names [ (factur-x.xml) {fs_xref} 0 R ] >> >>",
+            )
+            raw_no_type = doc.tobytes()
+        self.assertEqual(worker.extract("pdf", raw_no_type)["active_reasons"], ["pdf_embedded_file_risky"])
+
+        # 8. Mismatched Names tree key ("evil.exe") vs filename ("factur-x.xml")
+        with pymupdf.open() as doc:
+            doc.new_page().insert_text((70, 70), "Bad name")
+            doc.embfile_add("evil.exe", xml_invoice, filename="factur-x.xml")
+            raw_bad_name = doc.tobytes()
+        self.assertEqual(worker.extract("pdf", raw_bad_name)["active_reasons"], ["pdf_embedded_file_risky"])
+
+        # 9. Active XML constructs: xml-stylesheet PI, XInclude, XSLT, data: URI
+        for label, bad_xml in (
+            ("xml_stylesheet_pi", b'<?xml version="1.0"?><?xml-stylesheet type="text/xsl" href="https://evil.example/p.xsl"?><Invoice/>'),
+            ("xinclude_ns", b'<Invoice xmlns:xi="http://www.w3.org/2001/XInclude"><xi:include href="file:///etc/passwd"/></Invoice>'),
+            ("xslt_ns", b'<Invoice xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:value-of select="1"/></Invoice>'),
+            ("data_svg_attr", b'<Invoice ref="data:image/svg+xml;base64,PHN2Zy8+"/>'),
+        ):
+            with self.subTest(bad_xml=label):
+                with pymupdf.open() as doc:
+                    doc.new_page().insert_text((70, 70), "XML")
+                    doc.embfile_add("factur-x.xml", bad_xml, filename="factur-x.xml")
+                    raw_x = doc.tobytes()
+                res_x = worker.extract("pdf", raw_x)
+                self.assertEqual(res_x["status"], "active_content")
+                self.assertEqual(res_x["active_reasons"], ["pdf_embedded_file_risky"])
+
+    def test_pdf_duplicate_open_action_corrupt_xref_and_extra_actions_blocked(self):
+        # Duplicate /OpenAction keys (first-key-wins JS masked by second benign /Fit or null)
+        base_pdf = (
+            b"%PDF-1.4\n"
+            b"1 0 obj << /Type /Catalog /Pages 2 0 R "
+            b"/OpenAction << /S /JavaScript /JS (app.alert(1)) >> "
+            b"/OpenAction [ 3 0 R /Fit ] >> endobj\n"
+            b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+            b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >> endobj\n"
+            b"xref\n0 4\n"
+            b"0000000000 65535 f \n"
+            b"0000000009 00000 n \n"
+            b"0000000135 00000 n \n"
+            b"0000000192 00000 n \n"
+            b"trailer << /Size 4 /Root 1 0 R >>\nstartxref\n268\n%%EOF\n"
+        )
+        res_dup_fit = worker.extract("pdf", base_pdf)
+        self.assertEqual(res_dup_fit["status"], "active_content")
+        self.assertIn("pdf_open_action_active", res_dup_fit["active_reasons"])
+
+        res_dup_null = worker.extract("pdf", base_pdf.replace(b"/OpenAction [ 3 0 R /Fit ]", b"/OpenAction null"))
+        self.assertEqual(res_dup_null["status"], "active_content")
+        self.assertIn("pdf_open_action_active", res_dup_null["active_reasons"])
+
+        # Corrupt object raising RuntimeError must fail closed as pdf_malformed_object
+        corrupt_pdf = (
+            b"%PDF-1.4\n"
+            b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+            b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+            b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >> endobj\n"
+            b"4 0 obj << /S /JavaScript /JS (app.alert(1)) endobj\n"
+            b"xref\n0 5\n"
+            b"0000000000 65535 f \n"
+            b"0000000009 00000 n \n"
+            b"0000000058 00000 n \n"
+            b"0000000115 00000 n \n"
+            b"0000000191 00000 n \n"
+            b"trailer << /Size 5 /Root 1 0 R >>\nstartxref\n245\n%%EOF\n"
+        )
+        res_corrupt = worker.extract("pdf", corrupt_pdf)
+        self.assertEqual(res_corrupt["status"], "active_content")
+        self.assertEqual(res_corrupt["active_reasons"], ["pdf_malformed_object"])
+
+        # Free/deleted xref slot returning "null" must not false-positive
+        free_slot_pdf = (
+            b"%PDF-1.4\n"
+            b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+            b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+            b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >> endobj\n"
+            b"xref\n0 5\n"
+            b"0000000000 65535 f \n"
+            b"0000000009 00000 n \n"
+            b"0000000058 00000 n \n"
+            b"0000000115 00000 n \n"
+            b"0000000000 00001 f \n"
+            b"trailer << /Size 5 /Root 1 0 R >>\nstartxref\n191\n%%EOF\n"
+        )
+        res_free = worker.extract("pdf", free_slot_pdf)
+        self.assertEqual(res_free["status"], "no_text")
+
+        # Standalone /ImportData, /Rendition, /RichMediaExecute
+        for token, expected in (
+            ("/ImportData", ["pdf_submit_form"]),
+            ("/Rendition", ["pdf_rich_media"]),
+            ("/RichMediaExecute", ["pdf_rich_media"]),
+        ):
+            with self.subTest(token=token):
+                with pymupdf.open() as doc:
+                    doc.new_page().insert_text((70, 70), "Action")
+                    ax = doc.get_new_xref()
+                    doc.update_object(ax, f"<< /Type /Action /S {token} >>")
+                    raw_a = doc.tobytes()
+                res_a = worker.extract("pdf", raw_a)
+                self.assertEqual(res_a["status"], "active_content")
+                self.assertEqual(res_a["active_reasons"], expected)
+
     def test_svg_weaponized_constructs(self):
         cases = [
             (
