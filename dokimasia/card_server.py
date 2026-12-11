@@ -405,7 +405,7 @@ def _connect_startup(dsn: str):
             return psycopg2.connect(dsn, connect_timeout=STARTUP_DB_CONNECT_TIMEOUT_S)
         except psycopg2.OperationalError:
             if failure == 0:
-                print("kaartserver: wacht op de eerste databaseverbinding", file=sys.stderr, flush=True)
+                print("portal: waiting for initial database connection", file=sys.stderr, flush=True)
             time.sleep(STARTUP_DB_RETRY_S)
     return psycopg2.connect(dsn, connect_timeout=STARTUP_DB_CONNECT_TIMEOUT_S)
 
@@ -636,7 +636,7 @@ class CardHandler(BaseHTTPRequestHandler):
         try:
             key = cards.resolve_secret()
         except cards.CardError:
-            return self._respond(503, self._page('Tijdelijk niet beschikbaar'))
+            return self._respond(503, self._page(i18n.t('decisions.tile.unavailable_note')))
         secure = provider.secure
         csrf_token = decision_csrf.issue_login(key)
         error = 'Invalid credentials.' if query == 'failed' else 'Too many attempts; try again later.' if query == 'locked' else ''
@@ -653,7 +653,7 @@ class CardHandler(BaseHTTPRequestHandler):
         if acl is None or not isinstance(provider, SessionAuthProvider):
             return self._respond(404, '')
         if not self._origin_ok(allow_missing=False):
-            return self._respond(403, self._page('Keuze geweigerd'))
+            return self._respond(403, self._page(i18n.t('decisions.denied_title')))
         pairs = self._bounded_form(3)
         form = dict(pairs or [])
         if len(pairs or []) != 3 or form.keys() != {'username', 'password', 'csrf'}:
@@ -661,10 +661,10 @@ class CardHandler(BaseHTTPRequestHandler):
         try:
             key = cards.resolve_secret()
         except cards.CardError:
-            return self._respond(503, self._page('Tijdelijk niet beschikbaar'))
+            return self._respond(503, self._page(i18n.t('decisions.tile.unavailable_note')))
         secure = provider.secure
         if not decision_csrf.valid_login(key, self.headers, form['csrf'], secure=secure):
-            return self._respond(403, self._page('Keuze geweigerd'))
+            return self._respond(403, self._page(i18n.t('decisions.denied_title')))
         try:
             principal = provider.authenticate_credentials(
                 form['username'], form['password'], peer_ip=self.client_address[0]
@@ -1319,7 +1319,7 @@ class CardHandler(BaseHTTPRequestHandler):
             return self._respond(401, '')
         if not self._origin_ok(allow_missing=False):
             return self._respond(403, decision_pages.page(
-                'Keuze geweigerd', '<p>De herkomst van dit verzoek is niet toegestaan (<code>origin</code>).</p>'))
+                i18n.t('decisions.denied_title'), f'<p>{i18n.t("decisions.denied_origin")}</p>'))
         pairs = self._bounded_form(2)
         form = dict(pairs or [])
         if (len(pairs or []) != 2 or form.keys() != {'action', 'csrf'}
@@ -1331,7 +1331,7 @@ class CardHandler(BaseHTTPRequestHandler):
             key = cards.resolve_secret()
             if not decision_csrf.valid(key, principal, self.headers, form['csrf'], secure=self._cookie_secure(provider)):
                 return self._respond(403, decision_pages.page(
-                    'Keuze geweigerd', '<p>De beveiligingscontrole van het formulier is mislukt (<code>csrf</code>).</p>'))
+                    i18n.t('decisions.denied_title'), f'<p>{i18n.t("decisions.denied_csrf")}</p>'))
             answer_labels = acl.mailboxes(principal, Permission.ANSWER_DECISIONS)
             if not answer_labels:
                 return self._respond(403, '')
@@ -1602,7 +1602,7 @@ def main(argv=None) -> int:
         decision_access = _configured_decision_access()
         identity_provider = _configured_identity_provider(decision_access)
     except (OSError, ValueError):
-        print('P0: ongeldige ACL-configuratie; scope uitgeschakeld', file=sys.stderr)
+        print('P0: invalid ACL configuration; scope disabled', file=sys.stderr)
         decision_access = None
         identity_provider = None
     try:
@@ -1610,13 +1610,13 @@ def main(argv=None) -> int:
                               decision_writes=True, retire_legacy=True,
                               identity_provider=identity_provider)
     except OSError as exc:
-        print(f"poort {args.port} niet te binden op {args.bind}: {exc}", file=sys.stderr)
+        print(f"cannot bind port {args.port} on {args.bind}: {exc}", file=sys.stderr)
         return 2
-    except psycopg2.Error as exc:          # b.v. de rol mist rechten op de schema
-        print(f"kaartserver: database niet bruikbaar met de rol {CARDS_DB_USER}: "
+    except psycopg2.Error as exc:          # e.g. role lacks schema privileges
+        print(f"portal: database unavailable for role {CARDS_DB_USER}: "
               f"{type(exc).__name__}", file=sys.stderr)
         return 2
-    print(f"kaartserver {args.bind}:{args.port}", flush=True)
+    print(f"portal listening on {args.bind}:{args.port}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
