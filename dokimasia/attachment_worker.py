@@ -580,11 +580,165 @@ def _is_benign_xml_bytes(raw) -> bool:
     return True
 
 
+def _strip_pdf_stream_bodies(text: str) -> str | None:
+    """Remove binary stream...endstream payloads outside strings/comments; fail closed if unclosed."""
+    out: list[str] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch == "%":
+            start = i
+            i += 1
+            while i < n and text[i] not in ("\n", "\r"):
+                i += 1
+            out.append(text[start:i])
+        elif ch == "(":
+            start = i
+            depth = 1
+            i += 1
+            while i < n and depth > 0:
+                c = text[i]
+                if c == "\\":
+                    i += 2
+                elif c == "(":
+                    depth += 1
+                    i += 1
+                elif c == ")":
+                    depth -= 1
+                    i += 1
+                else:
+                    i += 1
+            if depth != 0:
+                return None
+            out.append(text[start:i])
+        elif ch == "<":
+            if i + 1 < n and text[i + 1] == "<":
+                out.append("<<")
+                i += 2
+            else:
+                start = i
+                i += 1
+                while i < n and text[i] != ">":
+                    i += 1
+                if i >= n:
+                    return None
+                i += 1
+                out.append(text[start:i])
+        elif (ch == "s" and text.startswith("stream", i)
+              and (i == 0 or text[i - 1] in _PDF_WS or text[i - 1] == ">")):
+            after = i + 6
+            if after < n and text[after:after + 2] == "\r\n":
+                body_start = after + 2
+            elif after < n and text[after] == "\n":
+                body_start = after + 1
+            else:
+                out.append(ch)
+                i += 1
+                continue
+            end_idx = text.find("endstream", body_start)
+            if end_idx < 0:
+                return None
+            out.append(" ")
+            i = end_idx + 9
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _raw_indirect_obj_body(stripped_raw: str, objstms: list[tuple[str, int]], xref: int) -> str | None:
+    """Find a unique raw indirect object body for `xref` in stripped PDF text (or ObjStm)."""
+    pat = re.compile(rf"(?:^|[\s\r\n]){xref}\s+\d+\s+obj\b(.*?)\bendobj\b", re.DOTALL)
+    matches = [m.group(1).strip() for m in pat.finditer(stripped_raw)]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        return None
+    found: list[str] = []
+    for stm_text, first_off in objstms:
+        if first_off <= 0 or first_off > len(stm_text):
+            continue
+        hdr = stm_text[:first_off].split()
+        if len(hdr) < 2 or len(hdr) % 2 != 0 or not all(p.isdigit() for p in hdr):
+            continue
+        pairs = [(int(hdr[j]), int(hdr[j + 1])) for j in range(0, len(hdr), 2)]
+        for idx, (num, rel_off) in enumerate(pairs):
+            if num == xref:
+                start = first_off + rel_off
+                end = first_off + pairs[idx + 1][1] if idx + 1 < len(pairs) else len(stm_text)
+                if 0 <= start <= end <= len(stm_text):
+                    found.append(stm_text[start:end].strip())
+    return found[0] if len(found) == 1 else None
+
+
+def _verify_raw_ef_integrity(doc, data: bytes, expected_count: int, expected_streams: set[int]) -> bool:
+    """Guard against MuPDF last-key-wins deduplication on raw /EF, /F, /UF, and /Subtype keys."""
+    stripped_raw = _strip_pdf_stream_bodies(data.decode("latin-1"))
+    if stripped_raw is None:
+        return False
+    objstms: list[tuple[str, int]] = []
+    scanned_stream_bytes = 0
+    for xref in range(1, doc.xref_length()):
+        try:
+            if doc.xref_get_key(xref, "Type") != ("name", "/ObjStm"):
+                continue
+            first_type, first_val = doc.xref_get_key(xref, "First")
+            stream = doc.xref_stream(xref)
+        except RuntimeError:
+            return False
+        if not stream:
+            continue
+        if first_type != "int" or not first_val.isdigit():
+            return False
+        scanned_stream_bytes += len(stream)
+        if scanned_stream_bytes > MAX_INPUT * 2:
+            return False
+        objstms.append((stream.decode("latin-1"), int(first_val)))
+
+    raw_ef_values: list[tuple[str, str]] = []
+    for buf in (stripped_raw, *(s for s, _ in objstms)):
+        vals = _extract_ef_values(buf)
+        if vals is None:
+            return False
+        raw_ef_values.extend(vals)
+    if len(raw_ef_values) != expected_count:
+        return False
+    for vtype, vstr in raw_ef_values:
+        if vtype == "dict":
+            s_xref = _parse_flat_ef_dict(vstr)
+            if s_xref is None or s_xref not in expected_streams:
+                return False
+        elif vtype == "xref":
+            m = _PDF_REF_RE.fullmatch(vstr.strip())
+            if not m:
+                return False
+            raw_body = _raw_indirect_obj_body(stripped_raw, objstms, int(m.group(1)))
+            if raw_body is None:
+                return False
+            s_xref = _parse_flat_ef_dict(raw_body)
+            if s_xref is None or s_xref not in expected_streams:
+                return False
+        else:
+            return False
+    # Verify raw embedded stream dicts do not smuggle duplicate /Subtype keys.
+    for s_xref in expected_streams:
+        raw_stream_dict = _raw_indirect_obj_body(stripped_raw, [], s_xref)
+        if raw_stream_dict is None:
+            return False
+        s_toks, s_malf = _pdf_name_tokens(raw_stream_dict)
+        if s_malf or s_toks.count("/Subtype") > 1:
+            return False
+    return True
+
+
 def _is_benign_pdf_embedded_xml(
     doc,
+    data: bytes,
     emb_stream_xrefs: set[int],
     ef_stream_xrefs: set[int],
     ef_owner_xrefs: set[int],
+    ef_entry_count: int,
     af_target_xrefs: set[int],
     ef_or_af_failed: bool,
 ) -> bool:
@@ -597,11 +751,13 @@ def _is_benign_pdf_embedded_xml(
         return False
     if count < 1 or count > MAX_EMBEDDED_XML_FILES:
         return False
-    if len(ef_stream_xrefs) != count:
+    if ef_entry_count != count or len(ef_stream_xrefs) != count:
         return False
     if not emb_stream_xrefs.issubset(ef_stream_xrefs):
         return False
     if not af_target_xrefs.issubset(ef_owner_xrefs):
+        return False
+    if not _verify_raw_ef_integrity(doc, data, count, ef_stream_xrefs):
         return False
     for s_xref in ef_stream_xrefs:
         if s_xref <= 0 or s_xref >= doc.xref_length():
@@ -662,6 +818,7 @@ def _scan_pdf_active_content(doc, data: bytes) -> tuple[list[str], bool]:
     emb_stream_xrefs: set[int] = set()
     ef_stream_xrefs: set[int] = set()
     ef_owner_xrefs: set[int] = set()
+    ef_entry_count = 0
     af_target_xrefs: set[int] = set()
     ef_or_af_failed = False
     open_action_seen = False
@@ -704,6 +861,7 @@ def _scan_pdf_active_content(doc, data: bytes) -> tuple[list[str], bool]:
             if not ef_vals:
                 ef_or_af_failed = True
             else:
+                ef_entry_count += len(ef_vals)
                 for vtype, vstr in ef_vals:
                     resolved = _resolve_pdf_indirect(doc, vtype, vstr, max_hops=2)
                     if resolved is None or resolved[0] != "dict":
@@ -741,7 +899,8 @@ def _scan_pdf_active_content(doc, data: bytes) -> tuple[list[str], bool]:
         reasons.add("pdf_embedded_file_risky")
     if has_embedded_hint or emb_count > 0:
         if not _is_benign_pdf_embedded_xml(
-            doc, emb_stream_xrefs, ef_stream_xrefs, ef_owner_xrefs, af_target_xrefs, ef_or_af_failed
+            doc, data, emb_stream_xrefs, ef_stream_xrefs, ef_owner_xrefs,
+            ef_entry_count, af_target_xrefs, ef_or_af_failed,
         ):
             reasons.add("pdf_embedded_file_risky")
     return sorted(reasons), broken_xref_table

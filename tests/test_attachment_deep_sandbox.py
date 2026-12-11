@@ -401,6 +401,80 @@ class WorkerDirectTests(unittest.TestCase):
                 self.assertEqual(res_x["status"], "active_content")
                 self.assertEqual(res_x["active_reasons"], ["pdf_embedded_file_risky"])
 
+        # 10. Extra /AF Filespec aliasing the same benign stream with non-.xml filename
+        with pymupdf.open(stream=raw_zugferd, filetype="pdf") as doc:
+            # Find the benign stream xref
+            s_xref = next(
+                x for x in range(1, doc.xref_length())
+                if doc.xref_get_key(x, "Type") == ("name", "/EmbeddedFile")
+            )
+            alias_fs = doc.get_new_xref()
+            doc.update_object(alias_fs, f"<< /Type /Filespec /F (evil.html) /EF << /F {s_xref} 0 R >> >>")
+            doc.xref_set_key(doc.pdf_catalog(), "AF", f"[ {alias_fs} 0 R ]")
+            raw_af_alias = doc.tobytes()
+        self.assertEqual(worker.extract("pdf", raw_af_alias)["active_reasons"], ["pdf_embedded_file_risky"])
+
+        # 11. Duplicate /EF in Filespec, duplicate /F inside /EF, and duplicate /Subtype (raw MuPDF last-key-wins)
+        def _build_raw_pdf(objs: list[bytes]) -> bytes:
+            buf = bytearray(b"%PDF-1.4\n")
+            offsets = [0]
+            for idx, body in enumerate(objs, 1):
+                offsets.append(len(buf))
+                buf += f"{idx} 0 obj\n".encode() + body + b"\nendobj\n"
+            xref_pos = len(buf)
+            buf += f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode()
+            for off in offsets[1:]:
+                buf += f"{off:010d} 00000 n \n".encode()
+            buf += f"trailer << /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode()
+            return bytes(buf)
+
+        xml_stream = (
+            f"<< /Type /EmbeddedFile /Subtype /text#2Fxml /Length {len(xml_invoice)} >>\nstream\n".encode()
+            + xml_invoice + b"\nendstream"
+        )
+        evil_payload = b"MZ\x90\x00evil"
+        evil_stream = f"<< /Length {len(evil_payload)} >>\nstream\n".encode() + evil_payload + b"\nendstream"
+        cat_with_names = b"<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles << /Names [ (factur-x.xml) 4 0 R ] >> >> >>"
+        pages_obj = b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+        page_obj = b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>"
+
+        # 11a: duplicate /EF in Filespec
+        dup_ef_pdf = _build_raw_pdf([
+            cat_with_names, pages_obj, page_obj,
+            b"<< /Type /Filespec /F (evil.exe) /F (factur-x.xml) /EF << /F 6 0 R >> /EF << /F 5 0 R >> >>",
+            xml_stream, evil_stream,
+        ])
+        self.assertEqual(worker.extract("pdf", dup_ef_pdf)["active_reasons"], ["pdf_embedded_file_risky"])
+
+        # 11b: duplicate /F inside inline /EF
+        dup_f_pdf = _build_raw_pdf([
+            cat_with_names, pages_obj, page_obj,
+            b"<< /Type /Filespec /F (factur-x.xml) /EF << /F 6 0 R /F 5 0 R >> >>",
+            xml_stream, evil_stream,
+        ])
+        self.assertEqual(worker.extract("pdf", dup_f_pdf)["active_reasons"], ["pdf_embedded_file_risky"])
+
+        # 11c: duplicate /F inside indirect /EF
+        dup_ind_ef_pdf = _build_raw_pdf([
+            cat_with_names, pages_obj, page_obj,
+            b"<< /Type /Filespec /F (factur-x.xml) /EF 7 0 R >>",
+            xml_stream, evil_stream,
+            b"<< /F 6 0 R /F 5 0 R >>",
+        ])
+        self.assertEqual(worker.extract("pdf", dup_ind_ef_pdf)["active_reasons"], ["pdf_embedded_file_risky"])
+
+        # 11d: duplicate /Subtype on embedded file stream
+        dup_subtype_stream = (
+            f"<< /Type /EmbeddedFile /Subtype /text#2Fhtml /Subtype /text#2Fxml /Length {len(xml_invoice)} >>\nstream\n".encode()
+            + xml_invoice + b"\nendstream"
+        )
+        dup_sub_pdf = _build_raw_pdf([
+            cat_with_names, pages_obj, page_obj,
+            b"<< /Type /Filespec /F (factur-x.xml) /EF << /F 5 0 R >> >>",
+            dup_subtype_stream,
+        ])
+        self.assertEqual(worker.extract("pdf", dup_sub_pdf)["active_reasons"], ["pdf_embedded_file_risky"])
+
     def test_pdf_duplicate_open_action_corrupt_xref_and_extra_actions_blocked(self):
         # Duplicate /OpenAction keys (first-key-wins JS masked by second benign /Fit or null)
         base_pdf = (
