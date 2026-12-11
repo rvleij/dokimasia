@@ -1,6 +1,6 @@
-# Tier-3 Incident Cards (Optional External Hook)
+# Tier-3 Incident Cards (Historical / Legacy Reference)
 
-> **Note:** Dokimasia's primary autonomous triage workflow is the built-in Async Investigator harness ([`docs/target-architecture-agent-harness.md`](target-architecture-agent-harness.md)) paired with the web portal. Tier-3 incident cards (`/t3/<token>`) remain supported for opt-in external Tier-3 hook integrations (`[features].tier3_external_hook = true`).
+> **Note:** Since `v1.0.4`, Dokimasia's autonomous and on-demand deep investigations run completely in-process via the built-in Async Investigator harness ([`docs/target-architecture-agent-harness.md`](target-architecture-agent-harness.md)) and opt-in per-mailbox A2A agents ([`docs/a2a-agents.md`](a2a-agents.md)). The legacy external Tier-3 queue, cron runner, and receipt delivery bridge (`dokimasia-tier3-queue.py`, `dokimasia-tier3-receipts.py`, `dokimasia/research_ready.py`, `dokimasia/tier3_delivery.py`) have been retired; `[features].tier3_external_hook` is retained only as a deprecated no-op so existing configs upgrade cleanly. Historical PostgreSQL tables (`escalations`, `research_ready`, `tier3_receipt:*`) and `/t3/<token>` verification remain intact for audit compatibility.
 
 ## Signed View Tokens & Atomic Choices
 
@@ -18,26 +18,22 @@ The three choices share a single `card_action` nonce:
 
 All choices, nonce consumption, and durable receipts commit in a single PostgreSQL transaction. `valid_feedback` and `matches_incident` remain mandatory for authoritative choices, and no payment-anchor authority is granted. Typed answers require explicit mailbox, case ID, and `Message-ID` (no bare-digit parsing or last-case inference).
 
-## Receipt Delivery Bridge
+## Durable Audit Receipts
 
-When an external gateway cron delivery queue is configured (`dokimasia/tier3_delivery.py` / `scripts/dokimasia-tier3-receipts.py`):
+Durable receipts from historical Tier-3 card actions remain in PostgreSQL `meta[tier3_receipt:<nonce>]` for audit reconciliation. The legacy external gateway receipt delivery bridge was retired in `v1.0.4`.
 
-- The queue renderer emits a literal card block from the exact queue row for verbatim forwarding.
-- `scripts/dokimasia-tier3-receipts.py` publishes committed feedback once by stable ID and enqueues the delivery receipt through the configured host gateway delivery queue using execution ID `dokimasia-tier3-receipt:<nonce>`. It does not open a separate E2EE client.
-- Durable receipts remain in PostgreSQL `meta[tier3_receipt:<nonce>]`. `delivered_at` records gateway transport success (not end-to-end client readback). Pending deliveries survive gateway restarts; `unknown`/`failed`/`suppressed` states remain unacknowledged and surface an operational error rather than blindly resending (at-most-once queue dispatch).
-
-## Least-Privilege Grants & Rollback
+## Least-Privilege Grants & Audit Retention
 
 All required `dokimasia_cards` grants for Tier-3 cards are included in [`deploy/sql/001-baseline.sql`](../deploy/sql/001-baseline.sql) and applied automatically by `python -m dokimasia.migrate`. The HTTP portal role (`dokimasia_cards`) receives no payment-anchor write grants and no `UPDATE`/`DELETE` on `meta`, preventing modification of cursors or watermarks. Never supply the writer `DOKIMASIA_DSN` to the portal process.
 
-If disabling the optional Tier-3 hook integration, set `[features].tier3_external_hook = false`, disable any external host receipt cron, and retain durable receipt rows in PostgreSQL for audit reconciliation rather than restoring an older database snapshot over concurrent writes.
+Retain historical `escalations`, `research_ready`, and `tier3_receipt:*` rows in PostgreSQL for audit reconciliation rather than dropping tables or restoring an older database snapshot over concurrent writes.
 
 ## Verification Tests
 
 Run the dedicated Tier-3 unit, HTTP, and isolated PostgreSQL test suites:
 
 ```bash
-python3 -m unittest tests/test_tier3_cards.py tests/test_tier3_http.py tests/test_tier3_delivery.py tests/test_tier3_queue_card.py
+python3 -m unittest tests/test_tier3_cards.py tests/test_tier3_http.py
 python3 scripts/test_disposable_pg.py tests/test_tier3_cards_pg.py
 ```
 
