@@ -12,9 +12,34 @@ MAX_QR_HOSTS = 10
 MAX_LINK_HOSTS = 20
 MAX_XML_NODES = 10_000
 MAX_IMAGE_DIM = 4096
+MAX_EMBEDDED_XML_BYTES = 512 * 1024
+MAX_EMBEDDED_XML_FILES = 4
 HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
 URL_RE = re.compile(r"https?://[^\s<>\"'()\[\]{}\\]+", re.IGNORECASE)
 _CTRL_WS_RE = re.compile(r"[\x00-\x20\x7f]+")
+_PDF_DELIMS = frozenset("()<>[]{}/%")
+_PDF_WS = frozenset("\x00\t\n\x0c\r ")
+_PDF_HEX_RE = re.compile(r"#([0-9A-Fa-f]{2})")
+_PDF_REF_RE = re.compile(r"^(\d+)\s+\d+\s+R$")
+_PDF_NUM_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$")
+_PDF_DEST_MODES = frozenset(("/XYZ", "/Fit", "/FitH", "/FitV", "/FitR", "/FitB", "/FitBH", "/FitBV"))
+_PDF_ALWAYS_ACTIVE = {
+    "/JavaScript": "pdf_javascript",
+    "/JS": "pdf_javascript",
+    "/AA": "pdf_additional_action",
+    "/Launch": "pdf_launch",
+    "/RichMedia": "pdf_rich_media",
+    "/XFA": "pdf_xfa",
+    "/SubmitForm": "pdf_submit_form",
+    "/GoToR": "pdf_remote_goto",
+    "/GoToE": "pdf_remote_goto",
+    "/FileAttachment": "pdf_embedded_file_risky",
+}
+_PDF_SAFE_XML_SUBTYPES = frozenset(("text/xml", "application/xml", "application/octet-stream"))
+_PDF_XML_FORBIDDEN_TAGS = frozenset(
+    ("script", "foreignobject", "iframe", "object", "embed", "svg", "html", "stylesheet")
+)
+_PDF_XML_FORBIDDEN_NS = frozenset(("http://www.w3.org/1999/xhtml", "http://www.w3.org/2000/svg"))
 _ICS_FIELDS = frozenset(("SUMMARY", "DESCRIPTION", "LOCATION", "URL", "ORGANIZER", "ATTACH"))
 _OFFICE_DANGEROUS_REL_SUFFIXES = (
     "/attachedtemplate",
@@ -116,6 +141,333 @@ def _qr_hosts_from_pixmap(pix) -> list[str]:
     return hosts
 
 
+def _pdf_decode_name(raw_name: str) -> str:
+    """Decode PDF #XX hex escapes in a PDF name token (ISO 32000-1 §7.3.5)."""
+    if "#" not in raw_name:
+        return raw_name
+    return _PDF_HEX_RE.sub(lambda m: chr(int(m.group(1), 16)), raw_name)
+
+
+def _pdf_name_tokens(obj: str) -> tuple[list[str], bool]:
+    """Extract decoded PDF /Name tokens outside strings and comments; flag malformed syntax."""
+    tokens: list[str] = []
+    n = len(obj)
+    i = 0
+    while i < n:
+        ch = obj[i]
+        if ch == "%":
+            i += 1
+            while i < n and obj[i] not in ("\n", "\r"):
+                i += 1
+        elif ch == "(":
+            depth = 1
+            i += 1
+            while i < n and depth > 0:
+                c = obj[i]
+                if c == "\\":
+                    i += 2
+                elif c == "(":
+                    depth += 1
+                    i += 1
+                elif c == ")":
+                    depth -= 1
+                    i += 1
+                else:
+                    i += 1
+            if depth != 0:
+                return tokens, True
+        elif ch == "<":
+            if i + 1 < n and obj[i + 1] == "<":
+                i += 2
+            else:
+                i += 1
+                while i < n and obj[i] != ">":
+                    i += 1
+                if i >= n:
+                    return tokens, True
+                i += 1
+        elif ch == ">":
+            i += 2 if (i + 1 < n and obj[i + 1] == ">") else 1
+        elif ch == "/":
+            start = i
+            i += 1
+            while i < n and obj[i] not in _PDF_WS and obj[i] not in _PDF_DELIMS:
+                i += 1
+            tokens.append("/" + _pdf_decode_name(obj[start + 1:i]))
+        else:
+            i += 1
+    return tokens, False
+
+
+def _is_benign_pdf_dest_array(raw: str) -> bool:
+    """True only for an explicit PDF viewer destination array (e.g. [6 0 R /FitH null])."""
+    s = raw.strip()
+    if len(s) < 2 or not (s.startswith("[") and s.endswith("]")):
+        return False
+    inner = s[1:-1]
+    if any(ch in inner for ch in "<>()[]{}%"):
+        return False
+    parts = inner.replace("/", " /").split()
+    if len(parts) < 2:
+        return False
+    if len(parts) >= 4 and parts[0].isdigit() and parts[1].isdigit() and parts[2] == "R":
+        idx = 3
+    elif parts[0].isdigit():
+        idx = 1
+    else:
+        return False
+    if idx >= len(parts) or not parts[idx].startswith("/"):
+        return False
+    mode = "/" + _pdf_decode_name(parts[idx][1:])
+    if mode not in _PDF_DEST_MODES:
+        return False
+    rest = parts[idx + 1:]
+    if len(rest) > 4:
+        return False
+    return all(tok == "null" or _PDF_NUM_RE.fullmatch(tok) is not None for tok in rest)
+
+
+def _parse_flat_goto_dict(raw: str) -> dict[str, str] | None:
+    """Parse a flat PDF dictionary containing only /Type, /S, /D with simple values."""
+    s = raw.strip()
+    if len(s) < 4 or not (s.startswith("<<") and s.endswith(">>")):
+        return None
+    inner = s[2:-2]
+    if any(ch in inner for ch in "<>()%"):
+        return None
+    parsed: dict[str, str] = {}
+    n = len(inner)
+    i = 0
+    while i < n:
+        while i < n and inner[i] in _PDF_WS:
+            i += 1
+        if i >= n:
+            break
+        if inner[i] != "/":
+            return None
+        k_start = i
+        i += 1
+        while i < n and inner[i] not in _PDF_WS and inner[i] not in _PDF_DELIMS:
+            i += 1
+        key = "/" + _pdf_decode_name(inner[k_start + 1:i])
+        if key not in ("/Type", "/S", "/D") or key in parsed:
+            return None
+        while i < n and inner[i] in _PDF_WS:
+            i += 1
+        if i >= n:
+            return None
+        if inner[i] == "/":
+            v_start = i
+            i += 1
+            while i < n and inner[i] not in _PDF_WS and inner[i] not in _PDF_DELIMS:
+                i += 1
+            parsed[key] = "/" + _pdf_decode_name(inner[v_start + 1:i])
+        elif inner[i] == "[":
+            v_start = i
+            i += 1
+            while i < n and inner[i] != "]":
+                if inner[i] == "[":
+                    return None
+                i += 1
+            if i >= n:
+                return None
+            i += 1
+            parsed[key] = inner[v_start:i]
+        else:
+            v_start = i
+            while i < n and inner[i] != "/":
+                i += 1
+            val = inner[v_start:i].strip()
+            if not _PDF_REF_RE.fullmatch(val):
+                return None
+            parsed[key] = val
+    return parsed
+
+
+def _resolve_pdf_indirect(doc, val_type: str, val_str: str, *, max_hops: int = 3) -> tuple[str, str] | None:
+    seen: set[int] = set()
+    cur_type, cur_val = val_type, val_str
+    while cur_type == "xref":
+        m = _PDF_REF_RE.fullmatch(cur_val.strip())
+        if not m or len(seen) >= max_hops:
+            return None
+        ref = int(m.group(1))
+        if ref in seen or ref <= 0 or ref >= doc.xref_length():
+            return None
+        seen.add(ref)
+        try:
+            obj = doc.xref_object(ref).strip()
+        except RuntimeError:
+            return None
+        if obj.startswith("["):
+            return "array", obj
+        if obj.startswith("<<"):
+            return "dict", obj
+        if obj == "null":
+            return "null", "null"
+        if _PDF_REF_RE.fullmatch(obj):
+            cur_type, cur_val = "xref", obj
+        else:
+            return None
+    return cur_type, cur_val
+
+
+def _is_benign_pdf_open_action(doc, catalog_xref: int) -> bool:
+    """Allow only viewer destination arrays or pure internal /GoTo actions (fail-closed)."""
+    try:
+        val_type, val_str = doc.xref_get_key(catalog_xref, "OpenAction")
+    except RuntimeError:
+        return False
+    resolved = _resolve_pdf_indirect(doc, val_type, val_str, max_hops=3)
+    if resolved is None:
+        return False
+    res_type, res_val = resolved
+    if res_type == "null":
+        return True
+    if res_type == "array":
+        return _is_benign_pdf_dest_array(res_val)
+    if res_type == "dict":
+        parsed = _parse_flat_goto_dict(res_val)
+        if not parsed or parsed.get("/S") != "/GoTo" or "/D" not in parsed:
+            return False
+        if "/Type" in parsed and parsed["/Type"] != "/Action":
+            return False
+        dest = parsed["/D"]
+        if dest.startswith("["):
+            return _is_benign_pdf_dest_array(dest)
+        d_res = _resolve_pdf_indirect(doc, "xref", dest, max_hops=2)
+        return d_res is not None and d_res[0] == "array" and _is_benign_pdf_dest_array(d_res[1])
+    return False
+
+
+def _is_benign_pdf_embedded_xml(doc, emb_stream_xrefs: list[int], ef_in_filespec: int) -> bool:
+    """Allow only bounded, well-formed, non-active XML attachments (e.g. ZUGFeRD/Factur-X e-invoices)."""
+    import xml.etree.ElementTree as ET
+
+    try:
+        count = doc.embfile_count()
+    except Exception:
+        return False
+    if count < 1 or count > MAX_EMBEDDED_XML_FILES:
+        return False
+    if len(emb_stream_xrefs) > count or ef_in_filespec > count:
+        return False
+    for xref in emb_stream_xrefs:
+        try:
+            st_type, st_val = doc.xref_get_key(xref, "Subtype")
+        except RuntimeError:
+            return False
+        if st_type != "null":
+            if st_type != "name":
+                return False
+            subtype = _pdf_decode_name(st_val.lstrip("/")).lower()
+            if subtype not in _PDF_SAFE_XML_SUBTYPES:
+                return False
+    for idx in range(count):
+        try:
+            info = doc.embfile_info(idx)
+        except Exception:
+            return False
+        if not isinstance(info, dict):
+            return False
+        names = [
+            str(info.get(k) or "").strip()
+            for k in ("filename", "ufilename")
+            if info.get(k)
+        ]
+        if not names and info.get("name"):
+            names = [str(info["name"]).strip()]
+        if not names or any(not nm.lower().endswith(".xml") or "\x00" in nm for nm in names):
+            return False
+        declared_size = info.get("size")
+        if isinstance(declared_size, int) and declared_size > MAX_EMBEDDED_XML_BYTES:
+            return False
+        try:
+            raw = doc.embfile_get(idx)
+        except Exception:
+            return False
+        if not isinstance(raw, (bytes, bytearray)) or not raw or len(raw) > MAX_EMBEDDED_XML_BYTES:
+            return False
+        normalized = bytes(raw).replace(b"\x00", b"").upper()
+        if b"<!DOCTYPE" in normalized or b"<!ENTITY" in normalized:
+            return False
+        try:
+            root = ET.fromstring(raw)
+        except ET.ParseError:
+            return False
+        nodes = 0
+        for elem in root.iter():
+            nodes += 1
+            if nodes > MAX_XML_NODES:
+                return False
+            tag = elem.tag if isinstance(elem.tag, str) else ""
+            if tag.startswith("{") and "}" in tag:
+                ns, local = tag[1:].split("}", 1)
+                if ns.lower() in _PDF_XML_FORBIDDEN_NS:
+                    return False
+            else:
+                local = tag
+            if local.lower() in _PDF_XML_FORBIDDEN_TAGS:
+                return False
+            for attr_name, attr_val in elem.attrib.items():
+                if not isinstance(attr_name, str):
+                    continue
+                local_attr = attr_name.rsplit("}", 1)[-1].rsplit(":", 1)[-1].lower()
+                if local_attr.startswith("on"):
+                    return False
+                if isinstance(attr_val, str):
+                    cleaned = _CTRL_WS_RE.sub("", attr_val).lower()
+                    if cleaned.startswith(("javascript:", "vbscript:", "data:text/html")):
+                        return False
+    return True
+
+
+def _scan_pdf_active_content(doc) -> list[str]:
+    """Inspect all PDF xrefs structurally for active/weaponized objects (fail-closed)."""
+    reasons: set[str] = set()
+    cat = doc.pdf_catalog()
+    has_embedded_hint = False
+    emb_stream_xrefs: list[int] = []
+    ef_in_filespec = 0
+    for xref in range(1, doc.xref_length()):
+        try:
+            obj = doc.xref_object(xref)
+        except RuntimeError:
+            continue
+        tokens, malformed = _pdf_name_tokens(obj)
+        if malformed:
+            reasons.add("pdf_malformed_object")
+        token_set = set(tokens)
+        for tok, reason in _PDF_ALWAYS_ACTIVE.items():
+            if tok in token_set:
+                reasons.add(reason)
+        if "/OpenAction" in token_set:
+            try:
+                keys = doc.xref_get_keys(xref)
+            except RuntimeError:
+                keys = ()
+            if (xref != cat or "OpenAction" not in keys or tokens.count("/OpenAction") != 1
+                    or not _is_benign_pdf_open_action(doc, cat)):
+                reasons.add("pdf_open_action_active")
+        if "/EmbeddedFile" in token_set:
+            has_embedded_hint = True
+            emb_stream_xrefs.append(xref)
+        if "/EmbeddedFiles" in token_set:
+            has_embedded_hint = True
+        if "/EF" in token_set and ("/Filespec" in token_set or "/EmbeddedFiles" in token_set or "/AF" in token_set):
+            has_embedded_hint = True
+            ef_in_filespec += tokens.count("/EF")
+    try:
+        emb_count = doc.embfile_count()
+    except Exception:
+        emb_count = 0
+        reasons.add("pdf_embedded_file_risky")
+    if has_embedded_hint or emb_count > 0:
+        if not _is_benign_pdf_embedded_xml(doc, emb_stream_xrefs, ef_in_filespec):
+            reasons.add("pdf_embedded_file_risky")
+    return sorted(reasons)
+
+
 def extract(kind, data):
     if len(data) > MAX_INPUT:
         return {'status': 'limit'}
@@ -140,12 +492,9 @@ def extract(kind, data):
                 return {'status': 'limit'}
             # No JS engine, attachment opening, link traversal or URL resolution.
             # Refuse active/embedded content rather than interpreting its text as safe.
-            forbidden = ('/JavaScript', '/JS', '/OpenAction', '/AA', '/Launch',
-                         '/EmbeddedFile', '/RichMedia', '/XFA', '/SubmitForm', '/GoToR')
-            for xref in range(1, doc.xref_length()):
-                obj = doc.xref_object(xref)
-                if any(token in obj for token in forbidden):
-                    return {'status': 'active_content', 'active_reasons': ['pdf_active_object']}
+            active_reasons = _scan_pdf_active_content(doc)
+            if active_reasons:
+                return {'status': 'active_content', 'active_reasons': active_reasons}
             chunks = []; size = 0; qr_hosts: list[str] = []
             link_hosts_set: set[str] = set()
             for idx, page in enumerate(doc):

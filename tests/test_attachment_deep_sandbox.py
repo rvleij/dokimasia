@@ -76,7 +76,177 @@ class WorkerDirectTests(unittest.TestCase):
     def test_pdf_active_object_returns_reason(self):
         res = worker.extract("pdf", _pdf_active_js())
         self.assertEqual(res["status"], "active_content")
-        self.assertEqual(res.get("active_reasons"), ["pdf_active_object"])
+        self.assertEqual(res.get("active_reasons"), ["pdf_javascript", "pdf_open_action_active"])
+
+    def test_pdf_benign_open_action_destinations_allowed(self):
+        for oa in (
+            "[ {page} 0 R /FitH null ]",
+            "[ {page} 0 R /Fit ]",
+            "[ {page} 0 R /XYZ null null 0 ]",
+            "<< /Type /Action /S /GoTo /D [ {page} 0 R /Fit ] >>",
+        ):
+            with self.subTest(open_action=oa):
+                with pymupdf.open() as doc:
+                    page = doc.new_page()
+                    page.insert_text((70, 70), "Reservation QR pass")
+                    doc.xref_set_key(doc.pdf_catalog(), "OpenAction", oa.format(page=page.xref))
+                    raw = doc.tobytes()
+                res = worker.extract("pdf", raw)
+                self.assertEqual(res["status"], "ok")
+                self.assertIn("Reservation QR pass", res["text"])
+
+    def test_pdf_indirect_benign_and_active_open_action(self):
+        # Indirect benign destination array
+        with pymupdf.open() as doc:
+            page = doc.new_page()
+            page.insert_text((70, 70), "Benign indirect")
+            dest_xref = doc.get_new_xref()
+            doc.update_object(dest_xref, f"[ {page.xref} 0 R /FitH null ]")
+            doc.xref_set_key(doc.pdf_catalog(), "OpenAction", f"{dest_xref} 0 R")
+            benign_raw = doc.tobytes()
+        res_ok = worker.extract("pdf", benign_raw)
+        self.assertEqual(res_ok["status"], "ok")
+        self.assertIn("Benign indirect", res_ok["text"])
+
+        # Indirect active URI action
+        with pymupdf.open() as doc:
+            page = doc.new_page()
+            page.insert_text((70, 70), "Beacon")
+            act_xref = doc.get_new_xref()
+            doc.update_object(act_xref, "<< /Type /Action /S /URI /URI (https://evil.example/ping) >>")
+            doc.xref_set_key(doc.pdf_catalog(), "OpenAction", f"{act_xref} 0 R")
+            bad_raw = doc.tobytes()
+        res_bad = worker.extract("pdf", bad_raw)
+        self.assertEqual(res_bad["status"], "active_content")
+        self.assertEqual(res_bad["active_reasons"], ["pdf_open_action_active"])
+
+    def test_pdf_open_action_goto_with_next_chain_rejected(self):
+        with pymupdf.open() as doc:
+            page = doc.new_page()
+            page.insert_text((70, 70), "Chained")
+            doc.xref_set_key(
+                doc.pdf_catalog(),
+                "OpenAction",
+                f"<< /S /GoTo /D [ {page.xref} 0 R /Fit ] /Next << /S /URI /URI (https://evil.example) >> >>",
+            )
+            raw = doc.tobytes()
+        res = worker.extract("pdf", raw)
+        self.assertEqual(res["status"], "active_content")
+        self.assertEqual(res["active_reasons"], ["pdf_open_action_active"])
+
+    def test_pdf_name_token_boundaries_no_subset_font_or_url_false_positives(self):
+        # Subset font names like /AAAAAA+Arial and URLs containing /JS or /AA must not trigger
+        raw = _pdf_with_link("https://cdn.example/JS/AA/manual", text="Invoice body")
+        with pymupdf.open(stream=raw, filetype="pdf") as doc:
+            extra_xref = doc.get_new_xref()
+            doc.update_object(extra_xref, "<< /Type /Font /BaseFont /AAAAAA+Arial /FontName /AAAAHO+Nunito-Bold >>")
+            patched = doc.tobytes()
+        res = worker.extract("pdf", patched)
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["link_hosts"], ["cdn.example"])
+
+    def test_pdf_granular_active_constructs_and_hex_obfuscation(self):
+        cases = [
+            ("Launch", "<< /S /Launch /F (cmd.exe) >>", ["pdf_launch", "pdf_open_action_active"]),
+            ("URI_OA", "<< /S /URI /URI (https://evil.example/x) >>", ["pdf_open_action_active"]),
+            ("SubmitForm", "<< /S /SubmitForm /F (https://evil.example/f) >>", ["pdf_open_action_active", "pdf_submit_form"]),
+            ("GoToR", "<< /S /GoToR /F (\\\\\\\\evil\\\\share\\\\x.pdf) >>", ["pdf_open_action_active", "pdf_remote_goto"]),
+            ("GoToE", "<< /S /GoToE /D [ 0 /Fit ] >>", ["pdf_open_action_active", "pdf_remote_goto"]),
+        ]
+        for label, oa_dict, expected in cases:
+            with self.subTest(case=label):
+                with pymupdf.open() as doc:
+                    doc.new_page().insert_text((70, 70), "Test")
+                    doc.xref_set_key(doc.pdf_catalog(), "OpenAction", oa_dict)
+                    raw = doc.tobytes()
+                res = worker.extract("pdf", raw)
+                self.assertEqual(res["status"], "active_content")
+                self.assertEqual(res["active_reasons"], expected)
+
+        # Page /AA (real Additional Actions), /XFA, /RichMedia, and hex-escaped /J#61vaScript
+        with pymupdf.open() as doc:
+            page = doc.new_page()
+            page.insert_text((70, 70), "Event")
+            doc.xref_set_key(page.xref, "AA", "<< /O << /S /URI /URI (https://evil.example) >> >>")
+            aa_raw = doc.tobytes()
+        self.assertEqual(worker.extract("pdf", aa_raw)["active_reasons"], ["pdf_additional_action"])
+
+        with pymupdf.open() as doc:
+            doc.new_page().insert_text((70, 70), "Form")
+            doc.xref_set_key(doc.pdf_catalog(), "AcroForm", "<< /XFA 1 0 R >>")
+            xfa_raw = doc.tobytes()
+        self.assertEqual(worker.extract("pdf", xfa_raw)["active_reasons"], ["pdf_xfa"])
+
+        with pymupdf.open() as doc:
+            doc.new_page().insert_text((70, 70), "Media")
+            m_xref = doc.get_new_xref()
+            doc.update_object(m_xref, "<< /Subtype /RichMedia >>")
+            rm_raw = doc.tobytes()
+        self.assertEqual(worker.extract("pdf", rm_raw)["active_reasons"], ["pdf_rich_media"])
+
+        # Direct token decoder checks for hex-escaped PDF names and malformed strings
+        toks, malf = worker._pdf_name_tokens("<< /S /J#61vaScript /#41#41 << >> /URI (https://a/JS) >>")
+        self.assertFalse(malf)
+        self.assertIn("/JavaScript", toks)
+        self.assertIn("/AA", toks)
+        self.assertNotIn("/JS", toks)
+        _t, bad_malf = worker._pdf_name_tokens("<< /Info (unclosed string >>")
+        self.assertTrue(bad_malf)
+
+    def test_pdf_embedded_xml_einvoice_allowed_and_risky_embedded_blocked(self):
+        # Benign Factur-X XML e-invoice (including application/octet-stream subtype like Hetzner)
+        xml_invoice = (
+            b'<?xml version="1.0" encoding="UTF-8"?>'
+            b'<rsm:CrossIndustryInvoice xmlns:rsm="urn:un:unece:uncefact:data:standard:CrossIndustryInvoice:100">'
+            b'<rsm:ExchangedDocument><ID>INV-2026-1</ID></rsm:ExchangedDocument>'
+            b'</rsm:CrossIndustryInvoice>'
+        )
+        with pymupdf.open() as doc:
+            doc.new_page().insert_text((70, 70), "Invoice total 10.00 EUR")
+            doc.embfile_add("factur-x.xml", xml_invoice, filename="factur-x.xml")
+            for x in range(1, doc.xref_length()):
+                if doc.xref_get_key(x, "Type") == ("name", "/EmbeddedFile"):
+                    doc.xref_set_key(x, "Subtype", "/application#2Foctet-stream")
+            raw_xml = doc.tobytes()
+        res_xml = worker.extract("pdf", raw_xml)
+        self.assertEqual(res_xml["status"], "ok")
+        self.assertIn("Invoice total", res_xml["text"])
+
+        # Risky embedded payloads MUST all fail closed as pdf_embedded_file_risky
+        risky_cases = [
+            ("html_file", "login.html", b"<html><script>steal()</script></html>", None),
+            ("js_file", "run.js", b"alert(1)", None),
+            ("exe_file", "payload.exe", b"MZ\x90\x00", None),
+            ("xxe_xml", "factur-x.xml", b'<!DOCTYPE x [<!ENTITY e SYSTEM "file:///etc/passwd">]><x>&e;</x>', None),
+            ("xhtml_as_xml", "invoice.xml", b'<html xmlns="http://www.w3.org/1999/xhtml"><body>hi</body></html>', None),
+            ("svg_as_xml", "invoice.xml", b'<svg xmlns="http://www.w3.org/2000/svg"><text>hi</text></svg>', None),
+            ("script_tag_xml", "invoice.xml", b'<Invoice><script>alert(1)</script></Invoice>', None),
+            ("event_attr_xml", "invoice.xml", b'<Invoice onload="evil()"/>', None),
+            ("html_subtype", "factur-x.xml", xml_invoice, "/text#2Fhtml"),
+        ]
+        for label, fname, payload, subtype in risky_cases:
+            with self.subTest(risky=label):
+                with pymupdf.open() as doc:
+                    doc.new_page().insert_text((70, 70), "See attached")
+                    doc.embfile_add(fname, payload, filename=fname)
+                    if subtype:
+                        for x in range(1, doc.xref_length()):
+                            if doc.xref_get_key(x, "Type") == ("name", "/EmbeddedFile"):
+                                doc.xref_set_key(x, "Subtype", subtype)
+                    raw_bad = doc.tobytes()
+                res_bad = worker.extract("pdf", raw_bad)
+                self.assertEqual(res_bad["status"], "active_content")
+                self.assertEqual(res_bad["active_reasons"], ["pdf_embedded_file_risky"])
+
+        # FileAttachment annotation smuggling must fail closed
+        with pymupdf.open() as doc:
+            doc.new_page().insert_text((70, 70), "Annot")
+            a_xref = doc.get_new_xref()
+            doc.update_object(a_xref, "<< /Type /Annot /Subtype /FileAttachment >>")
+            raw_annot = doc.tobytes()
+        res_annot = worker.extract("pdf", raw_annot)
+        self.assertEqual(res_annot["status"], "active_content")
+        self.assertEqual(res_annot["active_reasons"], ["pdf_embedded_file_risky"])
 
     def test_svg_weaponized_constructs(self):
         cases = [
@@ -217,7 +387,7 @@ class RealSandboxTests(unittest.TestCase):
 
         act_res = at.extract_sandboxed("pdf", _pdf_active_js())
         self.assertEqual(act_res["status"], "active_content")
-        self.assertEqual(act_res["active_reasons"], ["pdf_active_object"])
+        self.assertEqual(act_res["active_reasons"], ["pdf_javascript", "pdf_open_action_active"])
 
     def test_sandbox_svg_clean_weaponized_and_bomb(self):
         clean = b'<svg xmlns="http://www.w3.org/2000/svg"><a href="https://docs.example/view"><text>Doc</text></a></svg>'
