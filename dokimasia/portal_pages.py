@@ -447,7 +447,17 @@ def mail_detail(row: dict, labels, selected: str) -> str:
                    selected=selected, active_tab='mailstroom', trail=trail)
 
 
-def learning(data: dict, labels, selected: str, *, query: str = '', kind: str = '', page_num: int = 0) -> str:
+def learning(
+    data: dict,
+    labels,
+    selected: str,
+    *,
+    query: str = '',
+    kind: str = '',
+    page_num: int = 0,
+    writable_mailboxes=(),
+    csrf_token: str | None = None,
+) -> str:
     from . import i18n, portal_read
     content = [_mailbox_switcher(labels, selected, weergave='leren', soort=kind, q=query)]
     summary = data.get('summary') or {}
@@ -713,6 +723,96 @@ def learning(data: dict, labels, selected: str, *, query: str = '', kind: str = 
         content.append(
             f'<section class="panel"><h2>{escape(i18n.t("portal.learning.anchors_heading"))}</h2>'
             f'<p class="muted">{escape(i18n.t("portal.learning.anchors_empty"))}</p></section>'
+        )
+
+    writable_set = {str(m).strip().lower() for m in (writable_mailboxes or ()) if m}
+    can_revoke_any = bool(csrf_token and writable_set)
+
+    def _fmt_dt(val) -> str:
+        if isinstance(val, datetime):
+            return dp.stamp(val)
+        if val:
+            return escape(str(val))
+        return '—'
+
+    def _revoke_cell(action_path: str, mailbox: str) -> str:
+        mb_l = str(mailbox or '').strip().lower()
+        if not (csrf_token and mb_l in writable_set):
+            return '<td>—</td>'
+        sel_input = f'<input type="hidden" name="selected" value="{escape(selected)}">' if selected else ''
+        return (
+            f'<td><form method="post" action="{escape(action_path)}">'
+            f'<input type="hidden" name="csrf" value="{escape(csrf_token)}">'
+            f'<input type="hidden" name="mailbox" value="{escape(mb_l)}">'
+            f'{sel_input}'
+            f'<button class="btn-sm" type="submit">{escape(i18n.t("portal.learning.revoke_btn"))}</button>'
+            f'</form></td>'
+        )
+
+    # 6. Approved link hosts (sender_domain -> exact href_host)
+    link_hosts = data.get('trusted_link_hosts') or []
+    if link_hosts:
+        lh_rows = []
+        for row in link_hosts:
+            action_col = (
+                _revoke_cell(f'/trusted-link-hosts/{int(row["id"])}/revoke', row.get('mailbox', ''))
+                if can_revoke_any else ''
+            )
+            lh_rows.append(
+                f'<tr><td><code>{escape(row.get("sender_domain") or "-")}</code><br>'
+                f'<small>{dp.label(row["mailbox"])}</small></td>'
+                f'<td><code>{escape(row.get("href_host") or "-")}</code></td>'
+                f'<td>{escape(str(row.get("created_by") or "-"))}</td>'
+                f'<td>{_fmt_dt(row.get("created_at"))}</td>{action_col}</tr>'
+            )
+        act_th = f'<th>{escape(i18n.t("portal.learning.col.action"))}</th>' if can_revoke_any else ''
+        content.append(
+            f'<section class="panel"><h2>{escape(i18n.t("portal.learning.link_hosts_heading"))}</h2>'
+            f'<p class="muted">{escape(i18n.t("portal.learning.link_hosts_note"))}</p>'
+            '<div class="table-wrap"><table><thead><tr>'
+            f'<th>{escape(i18n.t("portal.learning.col.sender_domain"))}</th>'
+            f'<th>{escape(i18n.t("portal.learning.col.href_host"))}</th>'
+            f'<th>{escape(i18n.t("portal.learning.col.verified_by"))}</th>'
+            f'<th>{escape(i18n.t("portal.learning.col.verified_at"))}</th>'
+            f'{act_th}</tr></thead><tbody>' + ''.join(lh_rows) + '</tbody></table></div></section>'
+        )
+    else:
+        content.append(
+            f'<section class="panel"><h2>{escape(i18n.t("portal.learning.link_hosts_heading"))}</h2>'
+            f'<p class="muted">{escape(i18n.t("portal.learning.link_hosts_empty"))}</p></section>'
+        )
+
+    # 7. Approved sister domains (sender_domain <-> related_domain)
+    sister_doms = data.get('trusted_sister_domains') or []
+    if sister_doms:
+        sd_rows = []
+        for row in sister_doms:
+            action_col = (
+                _revoke_cell(f'/trusted-sister-domains/{int(row["id"])}/revoke', row.get('mailbox', ''))
+                if can_revoke_any else ''
+            )
+            sd_rows.append(
+                f'<tr><td><code>{escape(row.get("sender_domain") or "-")}</code><br>'
+                f'<small>{dp.label(row["mailbox"])}</small></td>'
+                f'<td><code>{escape(row.get("related_domain") or "-")}</code></td>'
+                f'<td>{escape(str(row.get("created_by") or "-"))}</td>'
+                f'<td>{_fmt_dt(row.get("created_at"))}</td>{action_col}</tr>'
+            )
+        act_th = f'<th>{escape(i18n.t("portal.learning.col.action"))}</th>' if can_revoke_any else ''
+        content.append(
+            f'<section class="panel"><h2>{escape(i18n.t("portal.learning.sister_domains_heading"))}</h2>'
+            f'<p class="muted">{escape(i18n.t("portal.learning.sister_domains_note"))}</p>'
+            '<div class="table-wrap"><table><thead><tr>'
+            f'<th>{escape(i18n.t("portal.learning.col.sender_domain"))}</th>'
+            f'<th>{escape(i18n.t("portal.learning.col.related_domain"))}</th>'
+            f'<th>{escape(i18n.t("portal.learning.col.verified_by"))}</th>'
+            f'<th>{escape(i18n.t("portal.learning.col.verified_at"))}</th>'
+            f'{act_th}</tr></thead><tbody>' + ''.join(sd_rows) + '</tbody></table></div></section>'
+        )
+    else:
+        content.append(
+            f'<section class="panel"><h2>{escape(i18n.t("portal.learning.sister_domains_heading"))}</h2>'
+            f'<p class="muted">{escape(i18n.t("portal.learning.sister_domains_empty"))}</p></section>'
         )
 
     return dp.page(i18n.t('portal.learning.title'), ''.join(content), wide=True, selected=selected, active_tab='leren')

@@ -106,7 +106,7 @@ def _receipt_meaning(contract, choice, outcome):
                                         ('review_v3','review_self','no_learning'),
                                         ('review_v4','review_self','no_learning')}:
         return ('valid' if contract == 'review_v2' else 'none'), 'no_learning'
-    if contract in {'review_v3','review_v4'} and choice == 'review_valid_anchor' and outcome in {'no_learning','not_eligible','learned'}:
+    if contract in {'review_v3','review_v4'} and choice in review_feedback.CONTEXTUAL_VALID_CHOICES and outcome in {'no_learning','not_eligible','learned'}:
         return 'valid', 'no_learning'
     if contract not in {'review_v2','review_v3','review_v4'}:
         return None

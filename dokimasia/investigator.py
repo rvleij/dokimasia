@@ -1587,12 +1587,14 @@ def build_investigator_system_prompt(
         f"You may inspect additional read-only evidence using at most {tool_count} bounded tools:\n"
         "1. get_thread_history: args={\"max_messages\": 1..5} — fetch prior thread turns & verify Sent solicitation.\n"
         "2. get_sender_history: args={\"limit\": 1..5} — fetch recent prior messages with this sender.\n"
-        "3. get_org_peer_history: args={\"limit\": 1..5, \"domain\": \"<optional-allowed-domain>\"} — fetch recent messages with colleagues at the sender's organisation domain.\n"
+        "3. get_org_peer_history: args={\"limit\": 1..5, \"domain\": \"<optional-queryable-domain>\"} — fetch recent messages with colleagues at the sender's organisation domain.\n"
         "4. search_mailbox_body: args={\"term\": \"<4-64 ASCII chars>\", \"limit\": 1..5} — bounded mailbox body search.\n"
         "5. get_baselines_and_payments: args={} — inspect compact contact identity, style profile, thread state, and payment/IBAN baselines.\n"
         "6. get_passive_domain_intel: args={\"domain\": \"<domain-from-email>\"} — passive RDAP/CT/DNS intel for a domain appearing in the email.\n"
         + "".join(extra_tools)
-        + "\nWhen personal_domain_lookalike is present in phase1_signal_codes, call get_passive_domain_intel on the sender's registrable_domain before issuing a final verdict.\n"
+        + "\nIMPORTANT: `queryable_domains` in the Phase 1 dossier is ONLY the set of domains extracted from the email that tools are permitted to inspect — it is NOT a trust list or allowlist, and must NEVER be described as \"allowed\", \"whitelisted\", or \"trusted\" in your reasoning or summary.\n"
+        + "If `link_host_cname_context` is present in the Phase 1 dossier, treat it as informational DNS context ONLY: any attacker can point a CNAME to an ESP, so CNAME data alone CANNOT override a hard rule floor.\n"
+        + "When personal_domain_lookalike is present in phase1_signal_codes, call get_passive_domain_intel on the sender's registrable_domain before issuing a final verdict.\n"
         + "\nRespond with EXACTLY ONE JSON object per turn (no surrounding prose, never two JSON objects in one turn) using one of these two schemas:\n"
         "Tool call:\n"
         "{\"action\": \"call_tool\", \"tool\": \"<tool_name>\", \"args\": {}}\n"
@@ -1675,8 +1677,14 @@ def build_investigator_initial_prompt(
             "unknown_accounts_n": len(pay.get("unknown_accounts") or ()),
         },
         "attachments_count": len(attachments or ()),
-        "allowed_domains": sorted(allowed_domains or set())[:20],
+        "queryable_domains": sorted(allowed_domains or set())[:20],
     }
+    if sig.get("link_host_enrichment"):
+        meta_summary["link_host_cname_context"] = {
+            "informational_only": True,
+            "cannot_override_hard_floor": True,
+            "hosts": list(sig.get("link_host_enrichment") or ())[:2],
+        }
 
     untrusted_payload = (
         f"[LINKS]\n{link_lines}\n"

@@ -32,6 +32,53 @@ class Wave2BehaviorOfflineTests(unittest.TestCase):
         self.assertNotIn("bob@evil.example", summary)
         self.assertNotIn("cv-mill.test", summary)
 
+    def test_tactic_learn_tick_emits_english_statuses(self):
+        import io
+        import json
+        from unittest.mock import MagicMock, patch
+
+        tick = _load_script("tactic_learn_tick_status", "scripts/tactic_learn_tick.py")
+
+        missing_conn = MagicMock()
+        missing_conn.cursor.return_value.__enter__.return_value.fetchone.return_value = (False,)
+        self.assertEqual(tick.learn_once(missing_conn, key=""), {"status": "table_missing", "learned": 0})
+
+        present_conn = MagicMock()
+        present_conn.cursor.return_value.__enter__.return_value.fetchone.return_value = (True,)
+        with patch.object(tick.tm, "resolve_embed_key", return_value=""):
+            self.assertEqual(tick.learn_once(present_conn, key=""), {"status": "no_embedding_key", "learned": 0})
+
+        out = io.StringIO()
+        with patch.object(tick.baseline, "resolve_dsn", return_value=""), patch("sys.stdout", out):
+            self.assertEqual(tick.main(), 0)
+        self.assertEqual(json.loads(out.getvalue()), {"status": "no_dsn", "learned": 0})
+
+        out = io.StringIO()
+        with (
+            patch.object(tick.baseline, "resolve_dsn", return_value="postgres://fixture"),
+            patch.object(tick.psycopg2, "connect", side_effect=RuntimeError("boom")),
+            patch("sys.stdout", out),
+        ):
+            self.assertEqual(tick.main(), 0)
+        self.assertEqual(json.loads(out.getvalue()), {"status": "error", "error": "RuntimeError"})
+
+    def test_baseline_relation_tick_emits_english_disabled_status(self):
+        import io
+        import json
+        from unittest.mock import MagicMock, patch
+
+        rel_tick = _load_script("baseline_relation_tick_status", "scripts/baseline_relation_tick.py")
+        out = io.StringIO()
+        with (
+            patch.object(rel_tick.baseline, "resolve_dsn", return_value="postgres://fixture"),
+            patch.object(rel_tick.psycopg2, "connect", return_value=MagicMock()),
+            patch.object(rel_tick.relation_worker, "tick", return_value=None),
+            patch("sys.stdout", out),
+        ):
+            self.assertEqual(rel_tick.main(), 0)
+        self.assertEqual(json.loads(out.getvalue()), {"status": "disabled"})
+
+
 
 @unittest.skipUnless(SOCKET, "requires disposable decision PostgreSQL socket")
 class Wave2BehaviorPgTests(DecisionFixture, unittest.TestCase):

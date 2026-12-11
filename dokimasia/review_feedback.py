@@ -16,6 +16,11 @@ CHOICES = {
     'review_valid': 'Dit is een legitieme mail',
     'review_self': 'Doe niets, ik handel het zelf af',
 }
+CONTEXTUAL_VALID_CHOICES = frozenset({
+    'review_valid_anchor',
+    'review_valid_link_host',
+    'review_valid_sister_domain',
+})
 # A contract describes meaning, not ordering, wording, or the pattern format.
 # Legacy kinds differ (notably 'trust'); only the receipt renderer decodes them.
 CONTRACTS = {
@@ -31,9 +36,15 @@ CONTRACTS = {
                 'review_valid_no_learn': 'no_learning',
                 'review_valid_learn': 'learn_isolated_form'},
     REVIEW_V3: {'review_spam': 'spam', 'review_valid': 'legitimate',
-                'review_valid_anchor': 'legitimate_anchor', 'review_self': 'self'},
+                'review_valid_anchor': 'legitimate_anchor',
+                'review_valid_link_host': 'legitimate_link_host',
+                'review_valid_sister_domain': 'legitimate_sister_domain',
+                'review_self': 'self'},
     REVIEW_V4: {'review_spam': 'spam_to_junk', 'review_valid': 'legitimate',
-                'review_valid_anchor': 'legitimate_anchor', 'review_self': 'self'},
+                'review_valid_anchor': 'legitimate_anchor',
+                'review_valid_link_host': 'legitimate_link_host',
+                'review_valid_sister_domain': 'legitimate_sister_domain',
+                'review_self': 'self'},
 }
 LEARNED_CHOICES = {(REVIEW_V2, 'review_spam'): 'review_spam',
                    (REVIEW_V2, 'review_valid_learn'): 'review_valid_learn',
@@ -80,7 +91,7 @@ def rule_params(mailbox, sender, profile, *, v4=False):
     return mailbox, sender, profile['version'], profile['pattern_key'], tuple(V4_LEARNED_CHOICES if v4 else LEARNED_CHOICES)
 
 
-def preview(d, source):
+def preview(d, source, *, allow_learning=True):
     """All rendered text and persisted effects are derived from this snapshot."""
     from . import i18n
 
@@ -93,7 +104,7 @@ def preview(d, source):
         reason = 'protected_contact'
     elif not valid_profile(profile) or not re.fullmatch(r'[^@\s<>]+@[^@\s<>]+', sender or ''):
         reason = 'profile_missing'
-    elif profile['veto']:
+    elif profile['veto'] or source.get('veto') in ('hard_or_covered_signal', 'risk_veto'):
         reason = 'hard_veto'
     if lang == 'nl':
         explanations = {
@@ -144,6 +155,8 @@ def preview(d, source):
                 verdict = 'Save spam verdict' if spam else 'Save “legitimate” verdict'
             if not why and not spam and not profile['isolated']:
                 why = 'not_isolated'
+            if not why and not allow_learning:
+                why = 'profile_missing'
             if why:
                 outcome = 'not_eligible'
                 if lang == 'nl':
@@ -215,6 +228,48 @@ def preview(d, source):
                     outcome='no_learning',
                     reason='',
                     text=a_text + ' ' + valid_mail_effect,
+                )
+            lh_cand = d.get('link_host_candidate')
+            if isinstance(lh_cand, dict) and lh_cand.get('sender_domain') and lh_cand.get('href_host') and sender:
+                lh_label = i18n.t(
+                    'review.link_host.label',
+                    lang=lang,
+                    href_host=lh_cand['href_host'],
+                    sender_domain=lh_cand['sender_domain'],
+                )
+                lh_text = i18n.t(
+                    'review.link_host.text',
+                    lang=lang,
+                    href_host=lh_cand['href_host'],
+                    sender_domain=lh_cand['sender_domain'],
+                    mailbox=d['mailbox'],
+                )
+                effects['review_valid_link_host'] = dict(
+                    label=lh_label,
+                    outcome='no_learning',
+                    reason='',
+                    text=lh_text + ' ' + valid_mail_effect,
+                )
+            sd_cand = d.get('sister_domain_candidate')
+            if isinstance(sd_cand, dict) and sd_cand.get('sender_domain') and sd_cand.get('related_domain') and sender:
+                sd_label = i18n.t(
+                    'review.sister_domain.label',
+                    lang=lang,
+                    sender_domain=sd_cand['sender_domain'],
+                    related_domain=sd_cand['related_domain'],
+                )
+                sd_text = i18n.t(
+                    'review.sister_domain.text',
+                    lang=lang,
+                    sender_domain=sd_cand['sender_domain'],
+                    related_domain=sd_cand['related_domain'],
+                    mailbox=d['mailbox'],
+                )
+                effects['review_valid_sister_domain'] = dict(
+                    label=sd_label,
+                    outcome='no_learning',
+                    reason='',
+                    text=sd_text + ' ' + valid_mail_effect,
                 )
     if d.get('answer_contract') == REVIEW_V4:
         target = d.get('manual_source')

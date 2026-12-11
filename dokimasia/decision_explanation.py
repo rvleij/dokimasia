@@ -85,6 +85,69 @@ def _legacy_shape(evidence, model_verdict):
     return [' — '.join(parts)], [NEW_SHAPE]
 
 
+def format_link_host_enrichment(entries, lang=None) -> list[str]:
+    """Render bounded passive CNAME + corroborating host metadata as context-only lines."""
+    if not isinstance(entries, list) or not entries:
+        return []
+    from . import i18n
+    active = i18n.active_language(lang)
+    out: list[str] = []
+    for item in entries[:2]:
+        if not isinstance(item, dict):
+            continue
+        host = str(item.get('host') or '').strip()
+        if not host:
+            continue
+        bits: list[str] = []
+        status = str(item.get('status') or '')
+        term = str(item.get('terminal_host') or '').strip()
+        esp_name = str(item.get('esp_name') or '').strip()
+        esp_tracker = bool(item.get('esp_tracker'))
+        if status == 'ok' and term:
+            if esp_tracker and esp_name:
+                t_lbl = (f'{esp_name}-tracker' if active == 'nl'
+                         else (f'{esp_name}-Tracker' if active == 'de' else f'{esp_name} tracker'))
+                bits.append(f'{host} CNAME → {term} ({t_lbl})')
+            elif esp_tracker:
+                t_lbl = 'ESP-tracker' if active in ('nl', 'de') else 'ESP tracker'
+                bits.append(f'{host} CNAME → {term} ({t_lbl})')
+            else:
+                bits.append(f'{host} CNAME → {term}')
+        elif status == 'none':
+            no_c = ('geen CNAME' if active == 'nl'
+                    else ('kein CNAME' if active == 'de' else 'no CNAME'))
+            bits.append(f'{host} ({no_c})')
+        else:
+            unav = ('DNS-CNAME niet beschikbaar' if active == 'nl'
+                    else ('DNS-CNAME nicht verfügbar' if active == 'de' else 'DNS CNAME unavailable'))
+            bits.append(f'{host} ({unav})')
+        reply_dom = str(item.get('reply_to_domain') or '').strip()
+        if item.get('matches_reply_to') and reply_dom:
+            if active == 'nl':
+                bits.append(f'komt overeen met Reply-To-domein {reply_dom}')
+            elif active == 'de':
+                bits.append(f'stimmt mit Reply-To-Domain {reply_dom} überein')
+            else:
+                bits.append(f'matches Reply-To domain {reply_dom}')
+        vt_summary = str(item.get('vt_summary') or '').strip()
+        if vt_summary:
+            bits.append(f'VirusTotal {vt_summary}')
+        prior_in = item.get('prior_inbound')
+        if isinstance(prior_in, int) and prior_in > 0:
+            if active == 'nl':
+                bits.append(f'{prior_in} eerdere mails van afzender')
+            elif active == 'de':
+                bits.append(f'{prior_in} frühere E-Mails dieses Absenders')
+            else:
+                bits.append(f'{prior_in} prior messages from sender')
+        prefix = (
+            'DNS-info (alleen context): ' if active == 'nl'
+            else ('DNS-Info (nur Kontext): ' if active == 'de' else 'DNS info (context only): ')
+        )
+        out.append(prefix + ' · '.join(bits))
+    return out
+
+
 def explain(evidence, model_verdict=None, category=None, model_reasons=''):
     if isinstance(evidence, str):
         try:
@@ -130,6 +193,9 @@ def explain(evidence, model_verdict=None, category=None, model_reasons=''):
     lang = i18n.active_language()
     raises = [localize_signal_text(r, lang) for r in raises]
     context = [localize_signal_text(c, lang) for c in context]
+    for line in format_link_host_enrichment(evidence.get('link_host_enrichment'), lang=lang):
+        if line not in context:
+            context.append(line)
     asks = risk.get('asks_for') or (evidence.get('model_contact') or {}).get('asks_for') or {}
     asks_map = i18n.catalog(lang).get('EXPLAIN_ASKS') or ASKS
     if lang == 'nl':

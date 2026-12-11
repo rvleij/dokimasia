@@ -28,7 +28,7 @@ MAX_ID = 2**63 - 1
 MAX_VERSION = 2**31 - 1
 AUTO_RESEARCH_DAILY_LIMIT = 4
 PORTAL_CHOICES = (frozenset(review_feedback.CHOICES) | frozenset(review_feedback.CONTRACTS[review_feedback.REVIEW_V2])
-                  | {'review_valid_anchor', 'restore_inbox'})
+                  | review_feedback.CONTEXTUAL_VALID_CHOICES | {'restore_inbox'})
 log = logging.getLogger(__name__)
 
 
@@ -465,6 +465,60 @@ def review_context(cur, d, row):
             cur.execute('ROLLBACK TO SAVEPOINT anchor_cand')
         finally:
             cur.execute('RELEASE SAVEPOINT anchor_cand')
+        cur.execute('SAVEPOINT link_host_cand')
+        try:
+            cur.execute(
+                "SELECT to_regclass('portal_link_host_candidate') IS NOT NULL AS has_v, "
+                "to_regprocedure('portal_approve_link_host(bigint,text,text,text,text)') IS NOT NULL AS has_fn"
+            )
+            chk = cur.fetchone()
+            if chk and chk['has_v'] and chk['has_fn']:
+                cur.execute(
+                    'SELECT sender_domain, href_host, from_addr, message_id FROM portal_link_host_candidate '
+                    'WHERE mailbox=%s AND decision_id=%s LIMIT 2',
+                    (box, ident),
+                )
+                cands = cur.fetchall()
+                if (len(cands) == 1
+                        and (cands[0]['from_addr'], cands[0]['message_id']) == (row['from_addr'], row['message_id'])):
+                    d['link_host_candidate'] = {
+                        'sender_domain': cands[0]['sender_domain'],
+                        'href_host': cands[0]['href_host'],
+                        'from_addr': cands[0]['from_addr'],
+                        'message_id': cands[0]['message_id'],
+                    }
+                    d['basis_reports'].append(d['link_host_candidate'])
+        except (psycopg2.errors.UndefinedTable, psycopg2.errors.InsufficientPrivilege):
+            cur.execute('ROLLBACK TO SAVEPOINT link_host_cand')
+        finally:
+            cur.execute('RELEASE SAVEPOINT link_host_cand')
+        cur.execute('SAVEPOINT sister_dom_cand')
+        try:
+            cur.execute(
+                "SELECT to_regclass('portal_sister_domain_candidate') IS NOT NULL AS has_v, "
+                "to_regprocedure('portal_approve_sister_domain(bigint,text,text,text,text)') IS NOT NULL AS has_fn"
+            )
+            chk = cur.fetchone()
+            if chk and chk['has_v'] and chk['has_fn']:
+                cur.execute(
+                    'SELECT sender_domain, related_domain, from_addr, message_id FROM portal_sister_domain_candidate '
+                    'WHERE mailbox=%s AND decision_id=%s LIMIT 2',
+                    (box, ident),
+                )
+                cands = cur.fetchall()
+                if (len(cands) == 1
+                        and (cands[0]['from_addr'], cands[0]['message_id']) == (row['from_addr'], row['message_id'])):
+                    d['sister_domain_candidate'] = {
+                        'sender_domain': cands[0]['sender_domain'],
+                        'related_domain': cands[0]['related_domain'],
+                        'from_addr': cands[0]['from_addr'],
+                        'message_id': cands[0]['message_id'],
+                    }
+                    d['basis_reports'].append(d['sister_domain_candidate'])
+        except (psycopg2.errors.UndefinedTable, psycopg2.errors.InsufficientPrivilege):
+            cur.execute('ROLLBACK TO SAVEPOINT sister_dom_cand')
+        finally:
+            cur.execute('RELEASE SAVEPOINT sister_dom_cand')
     state = None
     cur.execute("SELECT to_regclass('profile_answer_policy') IS NOT NULL AS installed")
     if cur.fetchone()['installed']:
@@ -472,16 +526,25 @@ def review_context(cur, d, row):
         state = cur.fetchone()
     if state:
         from .profile_observation import address_digest, mid_digest
-        eligible = bool(profile_source and profile_source['alias_current'] and profile_source['quality'] == 'vergelijkbaar'
-                        and not profile_source['veto'] and not profile_source['dossier'].get('protected')
-                        and profile_source['sender_digest'] == address_digest(row['from_addr'])
-                        and mid_digest(row['message_id']) and profile_source['mid_digest'] == mid_digest(row['message_id']))
+        bound = bool(
+            profile_source
+            and profile_source['alias_current']
+            and profile_source['sender_digest'] == address_digest(row['from_addr'])
+            and mid_digest(row['message_id'])
+            and profile_source['mid_digest'] == mid_digest(row['message_id'])
+        )
+        eligible = bool(
+            bound
+            and profile_source['quality'] == 'vergelijkbaar'
+            and not profile_source['veto']
+            and not profile_source['dossier'].get('protected')
+        )
         d['profile_answer_context'] = {'version': 'profile_action_v1', 'evidence_phase': 'shadow' if eligible else 'verdict_only',
                                        'policy_id': state['policy_id'], 'mode': state['mode'] or 'card_only'}
         d['basis_reports'].append(d['profile_answer_context'])
         if not v4:
             d['answer_contract'] = review_feedback.REVIEW_V3 if v3 else review_feedback.REVIEW_V2
-        d['choices'] = _profile_choices(d, src, eligible, v3)
+        d['choices'] = _profile_choices(d, src, eligible, v3, bound=bound)
         if v4 and d['status'] == 'answered':
             d['choices'] = {}
             manual_receipts(cur, d)
@@ -501,7 +564,7 @@ def review_context(cur, d, row):
     return d
 
 
-def _profile_choices(d, src, eligible, v3):
+def _profile_choices(d, src, eligible, v3, *, bound=False):
     from . import i18n
     lang = i18n.active_language()
     no_mail = (
@@ -509,7 +572,28 @@ def _profile_choices(d, src, eligible, v3):
         else ('Keine Postfachänderung und kein Spam-Training.' if lang == 'de'
               else 'No mailbox change and no spam training.')
     )
-    effects = review_feedback.preview(d, src if eligible else None)
+    if eligible:
+        effects = review_feedback.preview(d, src, allow_learning=True)
+    else:
+        ps = d.get('profile_source')
+        dossier = (ps.get('dossier') or {}) if isinstance(ps, dict) else {}
+        ps_veto = ps.get('veto') if isinstance(ps, dict) else None
+        is_protected = bool(
+            (isinstance(src, dict) and src.get('protected'))
+            or (bound and (dossier.get('protected') or ps_veto == 'protected_contact'))
+        )
+        if isinstance(src, dict):
+            preview_src = dict(src)
+            if is_protected:
+                preview_src['protected'] = True
+            if bound and (ps_veto in ('hard_or_covered_signal', 'risk_veto')
+                          or dossier.get('hard') or dossier.get('covered_hard')):
+                preview_src['veto'] = 'hard_or_covered_signal'
+        elif is_protected:
+            preview_src = {'protected': True}
+        else:
+            preview_src = None
+        effects = review_feedback.preview(d, preview_src, allow_learning=False)
     for choice, effect in effects.items():
         if d['answer_contract'] == review_feedback.REVIEW_V4 and choice == 'review_spam':
             continue
@@ -631,6 +715,34 @@ def answer(conn, *, acl, principal, key, decision_id, version, action, review_ba
             if not (row_ok and row_ok['ok']):
                 return _view(cur, d, 'stale')
             audit_result = 'anchored'
+        elif action == 'review_valid_link_host':
+            cand = d.get('link_host_candidate') or {}
+            s_dom = cand.get('sender_domain') or ''
+            h_host = cand.get('href_host') or ''
+            if not s_dom or not h_host:
+                return _view(cur, d, 'stale')
+            cur.execute(
+                'SELECT portal_approve_link_host(%s,%s,%s,%s,%s) AS ok',
+                (decision_id, mailbox, s_dom, h_host, actor),
+            )
+            row_ok = cur.fetchone()
+            if not (row_ok and row_ok['ok']):
+                return _view(cur, d, 'stale')
+            audit_result = 'link_host_approved'
+        elif action == 'review_valid_sister_domain':
+            cand = d.get('sister_domain_candidate') or {}
+            s_dom = cand.get('sender_domain') or ''
+            r_dom = cand.get('related_domain') or ''
+            if not s_dom or not r_dom:
+                return _view(cur, d, 'stale')
+            cur.execute(
+                'SELECT portal_approve_sister_domain(%s,%s,%s,%s,%s) AS ok',
+                (decision_id, mailbox, s_dom, r_dom, actor),
+            )
+            row_ok = cur.fetchone()
+            if not (row_ok and row_ok['ok']):
+                return _view(cur, d, 'stale')
+            audit_result = 'sister_domain_approved'
         nonce = secrets.token_hex(16)
         cur.execute('''INSERT INTO card_action(nonce,action,mailbox,addr,mid,minted_at,used_at,applied_at,result)
                        VALUES(%s,%s,%s,%s,%s,%s,%s,%s,'review_saved')''',
@@ -649,7 +761,7 @@ def answer(conn, *, acl, principal, key, decision_id, version, action, review_ba
                         (decision_id, Json(context)))
         if d['answer_contract'] == review_feedback.REVIEW_V4 and action == 'review_spam':
             _manual_enqueue(cur, d, 'spam_to_junk', nonce, d['manual_source']['cohort'], actor)
-        if kind == 'mail' and action in ('review_valid', 'review_valid_anchor'):
+        if kind == 'mail' and action in ('review_valid', *review_feedback.CONTEXTUAL_VALID_CHOICES):
             validity, uid = map(int, source.split(':'))
             restore_nonce = secrets.token_hex(16)
             cur.execute(
@@ -664,6 +776,37 @@ def answer(conn, *, acl, principal, key, decision_id, version, action, review_ba
         _finish(cur, d, action, nonce)
         _audit(cur, actor, d, action, audit_result)
         return _view(cur, _question(cur, mailbox, kind, source, version), 'accepted')
+
+
+def revoke_trusted_domain(conn, *, acl, principal, key, kind: str, entry_id: int, mailbox: str) -> dict | None:
+    """Revoke an active trusted_link_hosts or trusted_sister_domains row via SECURITY DEFINER RPC."""
+    if kind not in ('link_host', 'sister_domain'):
+        raise ValueError('invalid trust kind')
+    if type(entry_id) is not int or not 0 < entry_id <= MAX_ID:
+        raise ValueError('invalid trust entry id')
+    mb = (mailbox or '').strip().lower()
+    if not mb:
+        return None
+    inst = _instance.current_instance()
+    scope = {a.lower() for a in _instance.scope_addresses(acl.mailboxes(principal, Permission.ANSWER_DECISIONS), inst=inst)}
+    if mb not in scope:
+        return None
+    try:
+        mailbox_label = inst.label_for(mb)
+    except KeyError:
+        return None
+    if not acl.allows(principal, Permission.ANSWER_DECISIONS, mailbox_label):
+        return None
+    actor = actor_for(principal, key)
+    fn_name = 'portal_revoke_link_host' if kind == 'link_host' else 'portal_revoke_sister_domain'
+    with conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute(f"SELECT to_regprocedure('{fn_name}(bigint,text,text)') IS NOT NULL AS has_fn")
+        chk = cur.fetchone()
+        if not (chk and chk['has_fn']):
+            return {'state': 'unavailable', 'id': entry_id, 'kind': kind}
+        cur.execute(f'SELECT {fn_name}(%s,%s,%s) AS ok', (entry_id, mb, actor))
+        row = cur.fetchone()
+        return {'state': 'revoked' if (row and row['ok']) else 'not_found', 'id': entry_id, 'kind': kind}
 
 
 def request_deep_investigation(conn, *, acl, principal, key, decision_id) -> dict | None:

@@ -90,9 +90,9 @@ def learn_once(conn, *, key: str | None = None, limit: int = MAX_PER_TICK,
     with conn.cursor() as cur:
         cur.execute("SELECT to_regclass('dokimasia.tactic_memory') IS NOT NULL")
         if not cur.fetchone()[0]:
-            return {"status": "tabel_ontbreekt", "learned": 0}
+            return {"status": "table_missing", "learned": 0}
     if not api_key:
-        return {"status": "geen_embedding_key", "learned": 0}
+        return {"status": "no_embedding_key", "learned": 0}
 
     learned = 0
     skipped = 0
@@ -111,7 +111,7 @@ def learn_once(conn, *, key: str | None = None, limit: int = MAX_PER_TICK,
                 JOIN dokimasia.decision d ON d.id = r.decision_id AND d.mailbox = r.mailbox
                 LEFT JOIN dokimasia.mail m ON m.mailbox = r.mailbox
                     AND (m.uidvalidity::text || ':' || m.uid::text) = d.source_id
-                WHERE r.choice IN ('review_spam', 'review_valid', 'review_valid_anchor', 'review_valid_learn')
+                WHERE r.choice IN ('review_spam', 'review_valid', 'review_valid_anchor', 'review_valid_link_host', 'review_valid_sister_domain', 'review_valid_learn')
                   AND NOT EXISTS (
                       SELECT 1 FROM dokimasia.tactic_memory t
                       WHERE t.mailbox = r.mailbox AND t.source_kind = 'review_feedback'
@@ -248,14 +248,14 @@ def learn_once(conn, *, key: str | None = None, limit: int = MAX_PER_TICK,
 def main() -> int:
     dsn = baseline.resolve_dsn()
     if not dsn:
-        print(json.dumps({"status": "geen_dsn", "learned": 0}), flush=True)
+        print(json.dumps({"status": "no_dsn", "learned": 0}), flush=True)
         return 0
     try:
         with closing(psycopg2.connect(dsn, connect_timeout=3, options="-c statement_timeout=10000")) as conn:
             report = learn_once(conn)
         print(json.dumps(report, sort_keys=True), flush=True)
     except Exception as exc:
-        print(json.dumps({"status": "fout", "error": type(exc).__name__}), flush=True)
+        print(json.dumps({"status": "error", "error": type(exc).__name__}), flush=True)
     return 0
 
 

@@ -137,7 +137,10 @@ def build_report(conn, *, now: float | None = None, days: int = 7) -> dict:
             for r in cur.fetchall():
                 choice = str(r["choice"] or "")
                 is_scam = choice == "review_spam"
-                is_fp = choice in ("review_valid", "review_valid_anchor", "review_valid_learn")
+                is_fp = choice in (
+                    "review_valid", "review_valid_anchor", "review_valid_learn",
+                    "review_valid_link_host", "review_valid_sister_domain",
+                )
                 decided_ts = r["decided_at"].timestamp() if r["decided_at"] is not None else 0.0
                 if decided_ts >= since_7d:
                     dec7["total"] += 1

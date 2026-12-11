@@ -405,7 +405,7 @@ def _connect_startup(dsn: str):
             return psycopg2.connect(dsn, connect_timeout=STARTUP_DB_CONNECT_TIMEOUT_S)
         except psycopg2.OperationalError:
             if failure == 0:
-                print("kaartserver: wacht op de eerste databaseverbinding", file=sys.stderr, flush=True)
+                print("portal: waiting for initial database connection", file=sys.stderr, flush=True)
             time.sleep(STARTUP_DB_RETRY_S)
     return psycopg2.connect(dsn, connect_timeout=STARTUP_DB_CONNECT_TIMEOUT_S)
 
@@ -636,7 +636,7 @@ class CardHandler(BaseHTTPRequestHandler):
         try:
             key = cards.resolve_secret()
         except cards.CardError:
-            return self._respond(503, self._page('Tijdelijk niet beschikbaar'))
+            return self._respond(503, self._page(i18n.t('decisions.tile.unavailable_note')))
         secure = provider.secure
         csrf_token = decision_csrf.issue_login(key)
         error = 'Invalid credentials.' if query == 'failed' else 'Too many attempts; try again later.' if query == 'locked' else ''
@@ -653,7 +653,7 @@ class CardHandler(BaseHTTPRequestHandler):
         if acl is None or not isinstance(provider, SessionAuthProvider):
             return self._respond(404, '')
         if not self._origin_ok(allow_missing=False):
-            return self._respond(403, self._page('Keuze geweigerd'))
+            return self._respond(403, self._page(i18n.t('decisions.denied_title')))
         pairs = self._bounded_form(3)
         form = dict(pairs or [])
         if len(pairs or []) != 3 or form.keys() != {'username', 'password', 'csrf'}:
@@ -661,10 +661,10 @@ class CardHandler(BaseHTTPRequestHandler):
         try:
             key = cards.resolve_secret()
         except cards.CardError:
-            return self._respond(503, self._page('Tijdelijk niet beschikbaar'))
+            return self._respond(503, self._page(i18n.t('decisions.tile.unavailable_note')))
         secure = provider.secure
         if not decision_csrf.valid_login(key, self.headers, form['csrf'], secure=secure):
-            return self._respond(403, self._page('Keuze geweigerd'))
+            return self._respond(403, self._page(i18n.t('decisions.denied_title')))
         try:
             principal = provider.authenticate_credentials(
                 form['username'], form['password'], peer_ip=self.client_address[0]
@@ -815,6 +815,12 @@ class CardHandler(BaseHTTPRequestHandler):
         iban_match = re.fullmatch(r'/iban-receipts/([1-9][0-9]{0,18})', self.path)
         if iban_match:
             return self._portal_iban_receipt(int(iban_match[1]))
+        lh_revoke_match = re.fullmatch(r'/trusted-link-hosts/([1-9][0-9]{0,18})/revoke', self.path)
+        if lh_revoke_match:
+            return self._portal_revoke_trust('link_host', int(lh_revoke_match[1]))
+        sd_revoke_match = re.fullmatch(r'/trusted-sister-domains/([1-9][0-9]{0,18})/revoke', self.path)
+        if sd_revoke_match:
+            return self._portal_revoke_trust('sister_domain', int(sd_revoke_match[1]))
         if path == P0_SCOPE_PATH:
             self.close_connection = True
             return self._p0_scope(Permission.ANSWER_DECISIONS)
@@ -1054,7 +1060,28 @@ class CardHandler(BaseHTTPRequestHandler):
                         return self._respond(404, '')
                     with contextlib.closing(server.store_factory()) as conn:
                         data = portal_read.learning_overview(conn, scoped, query=q, kind=kind, offset=40 * int(number))
-                    return self._respond(200, portal_pages.learning(data, labels, selected, query=q, kind=kind, page_num=int(number)))
+                    leren_headers = ()
+                    csrf_token = None
+                    writable_addrs: set[str] = set()
+                    if self._portal_writable():
+                        writable_labels = acl.mailboxes(principal, Permission.ANSWER_DECISIONS)
+                        if writable_labels:
+                            from . import instance as _instance
+                            writable_addrs = {a.lower() for a in _instance.scope_addresses(writable_labels)}
+                            key = cards.resolve_secret()
+                            secure = self._cookie_secure(provider)
+                            csrf_token = decision_csrf.current(key, principal, self.headers, secure=secure)
+                            if not csrf_token:
+                                csrf_token = decision_csrf.issue(key, principal)
+                                leren_headers = (('Set-Cookie', decision_csrf.cookie_header(csrf_token, secure=secure)),)
+                    return self._respond(
+                        200,
+                        portal_pages.learning(
+                            data, labels, selected, query=q, kind=kind, page_num=int(number),
+                            writable_mailboxes=writable_addrs, csrf_token=csrf_token,
+                        ),
+                        headers=leren_headers,
+                    )
                 if view == 'statistiek':
                     if set(filters) - {'weergave', 'mailbox'}:
                         return self._respond(404, '')
@@ -1182,7 +1209,7 @@ class CardHandler(BaseHTTPRequestHandler):
                     if (not d['choices'] or not d['choices'].keys() <= decisions.PORTAL_CHOICES
                             or (d.get('answer_contract') != decisions.review_feedback.REVIEW_V4
                                 and not d.get('profile_answer_context') and
-                                tuple(k for k in d['choices'] if k != 'review_valid_anchor')
+                                tuple(k for k in d['choices'] if k not in decisions.review_feedback.CONTEXTUAL_VALID_CHOICES)
                                 != tuple(decisions.review_feedback.CHOICES))):
                         raise ValueError('incomplete decision preview')
                     d['choice_bases'] = {a: decisions.review_feedback.basis(
@@ -1239,7 +1266,7 @@ class CardHandler(BaseHTTPRequestHandler):
                     i18n.t('decisions.denied_title'), f'<p>{i18n.t("decisions.denied_csrf")}</p>'))
             conn = self.server.store_factory()
             if (form['action'] not in decisions.review_feedback.CHOICES
-                    and form['action'] not in ('restore_inbox', 'review_valid_anchor')):
+                    and form['action'] not in ('restore_inbox', *decisions.review_feedback.CONTEXTUAL_VALID_CHOICES)):
                 preview = decision_read.detail(conn, acl, principal, decision_id)
                 if (not preview or not preview.get('profile_answer_context')
                         or preview.get('answer_contract') != decisions.review_feedback.REVIEW_V2
@@ -1261,6 +1288,49 @@ class CardHandler(BaseHTTPRequestHandler):
             return self._respond(400, '')
         suffix = '?unavailable' if result['state'] == 'stale' else ''
         return self._respond(303, '', headers=(('Location', f'/decisions/{decision_id}{suffix}'),))
+
+    def _portal_revoke_trust(self, kind: str, entry_id: int):
+        self.close_connection = True
+        acl = self.server.decision_access if isinstance(self.server, CardHTTPServer) else None
+        if not self._portal_writable() or acl is None:
+            return self._respond(404, '')
+        provider, principal = self._authenticate(acl)
+        if principal is None:
+            return self._respond(401, '')
+        if not self._origin_ok(allow_missing=True):
+            return self._respond(403, decision_pages.page(
+                i18n.t('decisions.denied_title'), f'<p>{i18n.t("decisions.denied_origin")}</p>'))
+        pairs = self._bounded_form(3)
+        form = dict(pairs or [])
+        if (not pairs or len(pairs) != len(form)
+                or not {'csrf', 'mailbox'}.issubset(form.keys())
+                or set(form.keys()) - {'csrf', 'mailbox', 'selected'}
+                or entry_id > decisions.MAX_ID):
+            return self._respond(400, '')
+        conn = None
+        try:
+            key = cards.resolve_secret()
+            if not decision_csrf.valid(key, principal, self.headers, form['csrf'], secure=self._cookie_secure(provider)):
+                return self._respond(403, decision_pages.page(
+                    i18n.t('decisions.denied_title'), f'<p>{i18n.t("decisions.denied_csrf")}</p>'))
+            conn = self.server.store_factory()
+            result = decisions.revoke_trusted_domain(
+                conn, acl=acl, principal=principal, key=key,
+                kind=kind, entry_id=entry_id, mailbox=form['mailbox'],
+            )
+        except Exception:
+            return self._respond(500, decision_pages.page(
+                i18n.t('decisions.save_failed_title'),
+                f'<p><a href="/?weergave=leren">{i18n.t("nav.learning")}</a></p>'))
+        finally:
+            if conn is not None:
+                conn.close()
+        if result is None:
+            return self._respond(404, '')
+        read_labels = acl.mailboxes(principal, Permission.READ_DECISIONS)
+        sel = form.get('selected', '')
+        loc = '/?weergave=leren' + (f'&mailbox={urllib.parse.quote(sel, safe="")}' if sel and sel in read_labels else '')
+        return self._respond(303, '', headers=(('Location', loc),))
 
     def _portal_deep_investigate(self, decision_id: int):
         self.close_connection = True
@@ -1319,7 +1389,7 @@ class CardHandler(BaseHTTPRequestHandler):
             return self._respond(401, '')
         if not self._origin_ok(allow_missing=False):
             return self._respond(403, decision_pages.page(
-                'Keuze geweigerd', '<p>De herkomst van dit verzoek is niet toegestaan (<code>origin</code>).</p>'))
+                i18n.t('decisions.denied_title'), f'<p>{i18n.t("decisions.denied_origin")}</p>'))
         pairs = self._bounded_form(2)
         form = dict(pairs or [])
         if (len(pairs or []) != 2 or form.keys() != {'action', 'csrf'}
@@ -1331,7 +1401,7 @@ class CardHandler(BaseHTTPRequestHandler):
             key = cards.resolve_secret()
             if not decision_csrf.valid(key, principal, self.headers, form['csrf'], secure=self._cookie_secure(provider)):
                 return self._respond(403, decision_pages.page(
-                    'Keuze geweigerd', '<p>De beveiligingscontrole van het formulier is mislukt (<code>csrf</code>).</p>'))
+                    i18n.t('decisions.denied_title'), f'<p>{i18n.t("decisions.denied_csrf")}</p>'))
             answer_labels = acl.mailboxes(principal, Permission.ANSWER_DECISIONS)
             if not answer_labels:
                 return self._respond(403, '')
@@ -1602,7 +1672,7 @@ def main(argv=None) -> int:
         decision_access = _configured_decision_access()
         identity_provider = _configured_identity_provider(decision_access)
     except (OSError, ValueError):
-        print('P0: ongeldige ACL-configuratie; scope uitgeschakeld', file=sys.stderr)
+        print('P0: invalid ACL configuration; scope disabled', file=sys.stderr)
         decision_access = None
         identity_provider = None
     try:
@@ -1610,13 +1680,13 @@ def main(argv=None) -> int:
                               decision_writes=True, retire_legacy=True,
                               identity_provider=identity_provider)
     except OSError as exc:
-        print(f"poort {args.port} niet te binden op {args.bind}: {exc}", file=sys.stderr)
+        print(f"cannot bind port {args.port} on {args.bind}: {exc}", file=sys.stderr)
         return 2
-    except psycopg2.Error as exc:          # b.v. de rol mist rechten op de schema
-        print(f"kaartserver: database niet bruikbaar met de rol {CARDS_DB_USER}: "
+    except psycopg2.Error as exc:          # e.g. role lacks schema privileges
+        print(f"portal: database unavailable for role {CARDS_DB_USER}: "
               f"{type(exc).__name__}", file=sys.stderr)
         return 2
-    print(f"kaartserver {args.bind}:{args.port}", flush=True)
+    print(f"portal listening on {args.bind}:{args.port}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
