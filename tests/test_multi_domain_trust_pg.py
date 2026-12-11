@@ -379,8 +379,8 @@ class MultiDomainTrustPortalPgTests(DecisionFixture, unittest.TestCase):
         store = Store(f"host={SOCKET} dbname=decisions_test user=postgres options=-csearch_path=dokimasia,public")
         try:
             listed = trust_cli.list_entries(store, "robin@example.com", kind="sister-domain")
-            self.assertEqual(len(listed["trusted_sister_domains"]), 1)
-            entry_id = listed["trusted_sister_domains"][0]["id"]
+            self.assertEqual(len(listed["sister_domains"]), 1)
+            entry_id = listed["sister_domains"][0]["id"]
             self.assertIn(("groundnews.email", "ground-news.com"), store.trusted_sister_domains())
 
             rev = trust_cli.revoke_entry(

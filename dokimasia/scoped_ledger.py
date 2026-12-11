@@ -274,7 +274,7 @@ class ScopedLedger:
         except Exception:
             return frozenset()
 
-    def list_trusted_link_hosts(self, *, include_revoked: bool = False) -> list[dict]:
+    def list_approved_link_hosts(self, *, include_revoked: bool = False) -> list[dict]:
         box = self._scope().strip().lower()
         if not box or not self._has_table('trusted_link_hosts'):
             return []
@@ -288,7 +288,10 @@ class ScopedLedger:
             )
         ]
 
-    def list_trusted_sister_domains(self, *, include_revoked: bool = False) -> list[dict]:
+    def list_trusted_link_hosts(self, *, include_revoked: bool = False) -> list[dict]:
+        return self.list_approved_link_hosts(include_revoked=include_revoked)
+
+    def list_approved_sister_domains(self, *, include_revoked: bool = False) -> list[dict]:
         box = self._scope().strip().lower()
         if not box or not self._has_table('trusted_sister_domains'):
             return []
@@ -301,6 +304,9 @@ class ScopedLedger:
                 (box,),
             )
         ]
+
+    def list_trusted_sister_domains(self, *, include_revoked: bool = False) -> list[dict]:
+        return self.list_approved_sister_domains(include_revoked=include_revoked)
 
     def revoke_trusted_link_host(self, entry_id: int, *, revoked_by: str) -> dict | None:
         box = self._scope().strip().lower()

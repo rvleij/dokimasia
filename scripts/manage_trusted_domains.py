@@ -34,8 +34,8 @@ def list_entries(store: Store, mailbox: str, *, kind: str = "all", include_revok
     store.mailbox = mb
     out: dict = {"mailbox": mb}
     if kind in ("all", "link-host", "link-hosts"):
-        rows = store.list_trusted_link_hosts(include_revoked=include_revoked)
-        out["trusted_link_hosts"] = [
+        rows = store.list_approved_link_hosts(include_revoked=include_revoked)
+        out["link_hosts"] = [
             {
                 "id": int(r["id"]),
                 "mailbox": r["mailbox"],
@@ -50,8 +50,8 @@ def list_entries(store: Store, mailbox: str, *, kind: str = "all", include_revok
             for r in rows
         ]
     if kind in ("all", "sister-domain", "sister-domains"):
-        rows = store.list_trusted_sister_domains(include_revoked=include_revoked)
-        out["trusted_sister_domains"] = [
+        rows = store.list_approved_sister_domains(include_revoked=include_revoked)
+        out["sister_domains"] = [
             {
                 "id": int(r["id"]),
                 "mailbox": r["mailbox"],
@@ -145,19 +145,19 @@ def main(argv: list[str] | None = None) -> int:
             if args.json:
                 print(json.dumps(data, indent=2, ensure_ascii=False))
             else:
-                if "trusted_link_hosts" in data:
-                    print(f"Trusted link hosts ({data['mailbox']}):")
-                    for r in data["trusted_link_hosts"]:
+                if "link_hosts" in data:
+                    print(f"Approved link hosts ({data['mailbox']}):")
+                    for r in data["link_hosts"]:
                         rev = f" [REVOKED {r['revoked_at']} by {r['revoked_by']}]" if r["revoked_at"] else ""
                         print(f"  #{r['id']}  {r['sender_domain']} -> {r['href_host']}  ({r['created_by']}, {r['created_at']}){rev}")
-                    if not data["trusted_link_hosts"]:
+                    if not data["link_hosts"]:
                         print("  (none)")
-                if "trusted_sister_domains" in data:
-                    print(f"Trusted sister domains ({data['mailbox']}):")
-                    for r in data["trusted_sister_domains"]:
+                if "sister_domains" in data:
+                    print(f"Approved sister domains ({data['mailbox']}):")
+                    for r in data["sister_domains"]:
                         rev = f" [REVOKED {r['revoked_at']} by {r['revoked_by']}]" if r["revoked_at"] else ""
                         print(f"  #{r['id']}  {r['sender_domain']} <-> {r['related_domain']}  ({r['created_by']}, {r['created_at']}){rev}")
-                    if not data["trusted_sister_domains"]:
+                    if not data["sister_domains"]:
                         print("  (none)")
             return 0
         if args.kind == "all":

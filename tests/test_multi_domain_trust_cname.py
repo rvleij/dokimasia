@@ -257,7 +257,10 @@ class WorkstreamBTrustedLinkHostsTests(unittest.TestCase):
         self.assertEqual(sig_after["floor"], "safe")
         self.assertFalse(sig_after["hard"])
         self.assertNotIn("link_text_mismatch", sig_after["signal_codes"])
-        self.assertTrue(any("(normaal)" in h and "clicks.parent-org.com" in h for h in sig_after["hits"]))
+        self.assertIn(
+            "linktekst www.acme-news.org loopt via goedgekeurde linkhost clicks.parent-org.com (normaal)",
+            sig_after["hits"],
+        )
 
     def test_negative_security_gates_dmarc_fail_foreign_anchor_unwrapped_subdomain(self):
         approved = {("acme-news.org", "clicks.parent-org.com")}
