@@ -6,6 +6,34 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
+## [1.0.6] — Granular PDF Active-Content Inspection, Multi-Domain Trust Flows, Passive CNAME Context & Portal i18n
+
+### Added
+- **Scoped multi-domain trust flows (`deploy/sql/003-multi-domain-trust-and-cname.sql`, `dokimasia.decisions`, `dokimasia.signals`, `dokimasia.portal_pages`, `scripts/manage_trusted_domains.py`, PR #23):**
+  - Added mailbox-scoped, auditable, revocable `dokimasia.trusted_link_hosts` with contextual decision choice `review_valid_link_host` (`DMARC=pass`, single unresolved `(sender_domain, href_host)` after unwrapping, strictly excluding freemail, shared-tenant hosts, shorteners, punycode, lookalikes, VT/OpenPhish hits, and high-confidence hard signals).
+  - Added mailbox-scoped, symmetric, revocable `dokimasia.trusted_sister_domains` with contextual decision choice `review_valid_sister_domain`, exempting `personal_domain_lookalike`, `personal_display_impersonation`, and `link_text_mismatch` between approved symmetric domain pairs under `DMARC=pass`, plus added Nederlandse Loterij sister domains to `dokimasia/brands/nl.json` and `dokimasia/brand_domains.py`.
+  - Added active `trusted_link_hosts` and `trusted_sister_domains` tables with CSRF-protected **Revoke** actions on the portal Learning tab, least-privilege `SECURITY DEFINER` RPCs, and operator CLI `scripts/manage_trusted_domains.py`.
+- **Informational passive DNS CNAME context (`dokimasia.passive_intel`, `dokimasia.passive_cname_cache`, PR #23):**
+  - Added pure-stdlib RFC 1035 CNAME chain resolution (`lookup_cname_chain`) with per-hop public-host validation, cycle protection, fail-open timeouts, and dedicated PostgreSQL caching, surfaced strictly as read-only evidence on decision cards and Investigator dossiers without ever lowering a rule floor.
+
+### Changed
+- **Granular structural PDF active-content inspection (`dokimasia.attachment_worker`, PR #24):**
+  - Replaced raw substring checks with a string/comment-aware PDF name tokenizer decoding `#XX` hex escapes and failing closed on malformed syntax (`pdf_malformed_object`), eliminating false positives from standard embedded subset font names (`/AAAAAA+Font` matching `/AA`) and URL/string literals.
+  - Added fail-closed structural `/OpenAction` validation allowing benign viewer-only explicit destination arrays (`/FitH`, `/Fit`, `/XYZ`, etc.) and flat internal `/S /GoTo` actions while rejecting active actions, `/OpenAction null`, `/Next` chains, and raw/`ObjStm` duplicate `/OpenAction` keys.
+  - Added fail-closed embedded XML validation allowing bounded, well-formed, non-active `.xml` e-invoices (e.g. ZUGFeRD / Factur-X) while rejecting risky payloads, `/RF`, `/Collection`, `/FileAttachment`, `/DOS`/`/Mac`/`/Unix`, mismatched `/F` vs `/UF`, extra `/AF` aliases, raw duplicate `/EF`/`/F`/`/UF`/`/Subtype` keys, `<?xml-stylesheet?>` PIs, XInclude/XSLT/XHTML/SVG namespaces, and `javascript:`/`vbscript:`/`data:` attributes.
+  - Emits granular `active_reasons` (`pdf_javascript`, `pdf_additional_action`, `pdf_launch`, `pdf_rich_media`, `pdf_xfa`, `pdf_submit_form`, `pdf_remote_goto`, `pdf_open_action_active`, `pdf_embedded_file_risky`, `pdf_malformed_object`) while also unconditionally catching `/ImportData`, `/Rendition`, and `/RichMediaExecute`.
+- **Accurate learning-ineligibility receipt reasons & Investigator prompt clarity (`dokimasia.decisions`, `dokimasia.investigator`, PR #23):**
+  - Valid profiles blocked from learning by a hard signal or protected contact now record `reason = 'hard_veto'` or `'protected_contact'` instead of misleading `'profile_missing'`.
+  - Renamed Investigator Phase-1 prompt payload field `allowed_domains` to `queryable_domains` to clarify it is a tool-query boundary, never a trust allowlist.
+- **Tier-3 documentation cleanup (`docs/tier3-cards.md`, `docs/tier3-cards-acceptance.md`, PR #18):**
+  - Removed stale references to the legacy Tier-3 queue and receipt bridge retired in `v1.0.4`.
+
+### Fixed
+- **Remaining untranslated Dutch portal error pages, startup logs, and ops tick statuses (`dokimasia.card_server`, `scripts/baseline_relation_tick.py`, `scripts/tactic_learn_tick.py`, PR #22, Fixes #20, #21):**
+  - Localized portal login and IBAN receipt error pages via `i18n.t(...)` and translated portal startup logs and ops tick JSON statuses to English.
+
+---
+
 ## [1.0.5] — Verdict-First Decision, Receipt & Mail-Detail UX Redesign and Relation Context Fix
 
 ### Changed
