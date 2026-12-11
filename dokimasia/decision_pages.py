@@ -133,7 +133,44 @@ td{padding:.5rem .55rem;border-bottom:1px solid var(--border);vertical-align:top
 .portal-footer{max-width:76rem;margin:0 auto;padding:.75rem 1rem 2rem;display:flex;align-items:center;justify-content:space-between;gap:.75rem;flex-wrap:wrap;font-size:.82rem;color:var(--muted);border-top:1px solid var(--border)}
 .portal-footer a{color:var(--muted);text-decoration:none}
 .portal-footer a:hover{color:var(--accent);text-decoration:underline}
-@media(max-width:54rem){html{scroll-padding-top:7.5rem}[id]{scroll-margin-top:7.5rem}.dashboard-grid,.two-col{grid-template-columns:minmax(0,1fr)}.status-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.measured-list{grid-template-columns:minmax(0,1fr)}}
+.case-header{margin:-.25rem 0 .85rem;display:flex;flex-direction:column;gap:.4rem}
+.case-top{display:flex;align-items:center;justify-content:space-between;gap:.5rem 1rem;flex-wrap:wrap}
+.case-meta{display:flex;flex-wrap:wrap;align-items:baseline;gap:.2rem .55rem;font-size:.9rem;color:var(--muted);margin:0}
+.case-meta strong{color:var(--text);font-weight:650}
+.jump-link{font-size:.88rem;font-weight:650;text-decoration:none;white-space:nowrap}
+.jump-link:hover{text-decoration:underline}
+.hero{border-inline-start:.4rem solid var(--accent);display:flex;flex-direction:column;gap:.65rem}
+.hero-risk{border-inline-start-color:#b91c1c}
+.hero-warn{border-inline-start-color:#d97706}
+.hero-ok{border-inline-start-color:#1d8348}
+.hero-badges{display:flex;flex-wrap:wrap;align-items:center;gap:.35rem .45rem}
+.hero-summary{margin:0;font-size:1rem;line-height:1.5;font-weight:500;color:var(--text)}
+.hero-reasons{border-top:1px solid var(--border);padding-top:.6rem}
+.hero-reasons h2,.hero-reasons h3{font-size:.82rem;text-transform:uppercase;letter-spacing:.03em;color:var(--muted);margin:0 0 .4rem}
+.hero-reasons ul{margin:0;padding-left:1.25rem;display:flex;flex-direction:column;gap:.3rem}
+.asks-row{display:flex;flex-wrap:wrap;align-items:center;gap:.35rem .45rem;font-size:.88rem;color:var(--muted)}
+.checks-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.55rem;margin-top:.4rem}
+.check-tile{background:var(--surface-2);border:1px solid var(--border);border-radius:.6rem;padding:.55rem .7rem;display:flex;flex-direction:column;gap:.2rem;min-width:0}
+.check-tile-lbl{font-size:.78rem;font-weight:650;color:var(--muted);text-transform:uppercase;letter-spacing:.02em}
+.check-tile-val{font-size:.9rem;color:var(--text);overflow-wrap:anywhere}
+.deep-inv-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.6rem 1rem;background:var(--surface-2)}
+.deep-inv-bar p{margin:0;flex:1 1 16rem;font-size:.88rem;color:var(--muted)}
+.deep-inv-bar form{margin:0}
+.audit-section{margin-top:1.35rem}
+.audit-heading{font-size:.8rem;font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);margin:0 0 .45rem .15rem}
+details.audit-drawer{background:var(--surface);border:1px solid var(--border);border-radius:.75rem;margin:.55rem 0;box-shadow:var(--shadow)}
+details.audit-drawer>summary{display:flex;align-items:center;justify-content:space-between;gap:.75rem;width:100%;padding:.7rem 1rem;min-height:44px;cursor:pointer;font-weight:650;font-size:.94rem;list-style:none}
+details.audit-drawer>summary::-webkit-details-marker{display:none}
+details.audit-drawer>summary::after{content:"▸";color:var(--muted);font-size:.85rem;transition:transform .15s ease}
+details.audit-drawer[open]>summary::after{transform:rotate(90deg)}
+.audit-body{padding:.75rem 1rem .95rem;border-top:1px solid var(--border);font-size:.9rem;display:flex;flex-direction:column;gap:.65rem}
+.audit-body p,.audit-body ul{margin:0}
+.audit-body ul{padding-left:1.25rem;display:flex;flex-direction:column;gap:.3rem}
+.rel-empty{background:var(--surface-2);border:1px solid var(--border);border-radius:.55rem;padding:.7rem .85rem;display:flex;flex-direction:column;gap:.25rem}
+.rel-list{margin:0;display:grid;grid-template-columns:minmax(11rem,auto) minmax(0,1fr);gap:.45rem .9rem}
+.rel-list dt{margin:0;color:var(--muted);font-weight:650}.rel-list dd{margin:0}
+@media(max-width:54rem){html{scroll-padding-top:7.5rem}[id]{scroll-margin-top:7.5rem}.dashboard-grid,.two-col{grid-template-columns:minmax(0,1fr)}.status-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.measured-list,.rel-list{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:36rem){.checks-grid{grid-template-columns:minmax(0,1fr)}}
 @media(max-width:28rem){html{scroll-padding-top:9.5rem}[id]{scroll-margin-top:9.5rem}.status-tile{padding:.75rem}.row bdi{flex-basis:100%}}
 </style>'''
 TIMEZONE = ZoneInfo('Europe/Amsterdam')
@@ -616,6 +653,10 @@ def _receipt(d, context, *, confirm=None, token=None):
     receipt = d.get('review_receipt')
     receipt_title = i18n.t('decisions.receipt_title')
     received_at = i18n.t('decisions.received_at')
+    meta_bits = [f'<bdi><strong>{_subject(d["subject"])}</strong></bdi>']
+    if d.get('sender'):
+        meta_bits.append(f'{escape(i18n.t("decisions.from_label"))} <bdi><strong>{escape(d["sender"])}</strong></bdi>')
+    meta_bits.append(f'{escape(i18n.t("decisions.to_label"))} <strong>{label(d["mailbox"])}</strong>')
     if receipt is not None:
         manual = d.get('manual_actions') or {}
         path = f'/decisions/{d["id"]}'
@@ -634,12 +675,14 @@ def _receipt(d, context, *, confirm=None, token=None):
                 extras += f'<p><a class="action" href="{_url(path, confirm="restore_inbox", **context)}">{escape(effect["label"])}</a></p>'
         status = i18n.t('decisions.verdict_not_recorded') if not button else (
             i18n.t('decisions.choice_saved') if receipt_is_self(d) else i18n.t('decisions.verdict_saved'))
+        meta_bits.append(f'{escape(received_at)} {stamp(d["answered_at"])}')
+        body = _render_decision_sections(d, is_receipt=True)
         return _decision_page(receipt_title,
             f'<section class="panel outcome"><h2>{escape(status)}</h2>'
             f'<p><strong>{escape(button or i18n.t("decisions.unknown_contract"))}</strong> — '
             f'{escape(receipt["effect_text"] if button else i18n.t("decisions.not_recorded"))}</p></section>'
-            f'<p><bdi>{_subject(d["subject"])}</bdi> · {label(d["mailbox"])} · {escape(received_at)} {stamp(d["answered_at"])}</p>'
-            + extras + _decision_context(d), context, receipt_title, default='receipts')
+            f'<div class="case-header"><p class="case-meta">{" · ".join(meta_bits)}</p></div>'
+            + extras + body['top'] + body['audit'], context, receipt_title, default='receipts')
     audit_only = choice == 'flag_unneeded' and not d['effect']
     status, message = (i18n.t('decisions.verdict_saved'), i18n.t('decisions.no_mailbox_action')) if audit_only else _effect(d)
     if not button:
@@ -663,11 +706,14 @@ def _receipt(d, context, *, confirm=None, token=None):
     archive = (f'<p>{escape(i18n.t("decisions.receipt.archived_note"))}</p>'
                if progress and progress['archived'] and progress['progress'] != 'published' else '')
     kind_lbl = i18n.lookup('KINDS', d['kind'], KINDS.get(d['kind'], d['kind']))
+    meta_bits.insert(1, escape(kind_lbl))
+    meta_bits.append(f'{escape(received_at)} {stamp(d["answered_at"])}')
+    body = _render_decision_sections(d, is_receipt=True)
     return _decision_page(receipt_title,
                 f'<section class="panel outcome"><h2>{escape(status)}</h2>'
                 f'<p><strong>{escape(button)}</strong> — {message.strip()}</p>{archive}</section>'
-                f'<p><bdi>{_subject(d["subject"])}</bdi> · {escape(kind_lbl)} · {label(d["mailbox"])} · {escape(received_at)} {stamp(d["answered_at"])}</p>'
-                + _decision_context(d), context, receipt_title, default='receipts')
+                f'<div class="case-header"><p class="case-meta">{" · ".join(meta_bits)}</p></div>'
+                + body['top'] + body['audit'], context, receipt_title, default='receipts')
 
 
 def investigations(rows, rules, labels, selected, rule, lowered, number):
@@ -739,7 +785,65 @@ def _report(report):
             + ''.join(f'<li class="evidence">{escape(finding)}</li>' for finding in findings) + '</ul>')
 
 
-def _relation_context(claims):
+def _parse_evidence(d):
+    source = d.get('review_source') or {}
+    evidence = d.get('evidence') or source.get('phase_one')
+    if isinstance(evidence, str):
+        try:
+            import json
+            evidence = json.loads(evidence)
+        except ValueError:
+            evidence = None
+    if not isinstance(evidence, dict):
+        evidence = None
+    # SQL 014 already exposes the exact frozen P1 dossier to the scoped reader.
+    # Do not re-query the current contact or change any historical SQL projection.
+    counts = ((d.get('profile_source') or {}).get('dossier') or {}).get('profile_relation')
+    if counts:
+        evidence = dict(evidence or {}, profile_relation=counts)
+    return evidence
+
+
+def _profile_handling(profile, lang):
+    from . import i18n
+    if not profile:
+        return None
+    status_map = i18n.catalog(lang).get('PROFILE_ACTION_STATUS') or {}
+    action_status = profile.get('action_status')
+    action_reason = profile.get('action_reason')
+    if action_status == 'succeeded':
+        if action_reason == 'moved_verified':
+            state = status_map.get('succeeded_moved') or ''
+            pill = (i18n.t('decisions.handling_pill.moved'), 'warn')
+        else:
+            state = status_map.get('succeeded_flagged') or ''
+            pill = (i18n.t('decisions.handling_pill.flagged'), 'info')
+    else:
+        state = status_map.get(action_status, status_map.get('default', ''))
+        if action_status in ('pending', 'applying', 'copy_verified'):
+            pill = (i18n.t('decisions.handling_pill.pending'), 'info')
+        elif action_status in ('uncertain', 'failed'):
+            pill = (i18n.t('decisions.handling_pill.uncertain'), 'warn')
+        else:
+            pill = (i18n.t('decisions.handling_pill.none'), 'info')
+    proof = profile.get('action_proof') or {}
+    if proof.get('copy_verified') and action_status == 'uncertain':
+        state += status_map.get('uncertain_copy_verified_suffix', '')
+    reason_map = i18n.catalog(lang).get('PROFILE_REASON') or {}
+    reason = reason_map.get(profile.get('reason'), reason_map.get('default', ''))
+    return pill[0], pill[1], reason, state
+
+
+def _relation_state_tone(status):
+    return {
+        'actueel': 'ok',
+        'verouderd': 'warn',
+        'onvolledige_dekking': 'warn',
+        'onvoldoende_steekproef': 'info',
+    }.get(status, 'info')
+
+
+def _relation_context(claims, *, as_drawer=False):
     if not claims:
         return ''
     from . import i18n
@@ -748,123 +852,400 @@ def _relation_context(claims):
     names = i18n.catalog().get('RELATION_SAMPLE_NAMES') or {}
     reasons_map = i18n.catalog().get('RELATION_REASONS') or {}
     unavail = states.get('niet_beschikbaar', i18n.t('decisions.inv.unavailable'))
-    out = [f'<section class="panel"><h2>{escape(i18n.t("decisions.relation.heading"))}</h2>',
-           f'<p>{escape(i18n.t("decisions.relation.note"))}</p><dl>']
+
+    active_items = []
     for key in RELATION_LABELS:
         if key == 'shapes_top':  # same distribution; no duplicate count card
             continue
-        title = rel_labels.get(key, RELATION_LABELS[key])
         data = claims.get(key) or {'status': 'niet_beschikbaar'}
-        status = data['status']
-        text = [states.get(status, unavail)]
-        if data.get('as_of'):
-            text.append(i18n.t('decisions.relation.as_of', stamp=stamp(datetime.fromisoformat(data['as_of']))))
-        else:
-            text.append(i18n.t('decisions.relation.as_of_unavailable'))
-        if data.get('window_start'):
-            text.append(i18n.t('decisions.relation.window_from', stamp=stamp(datetime.fromisoformat(data['window_start']))))
-        if data.get('reason'):
-            raw_reason = data['reason']
-            text.append(reasons_map.get(raw_reason, raw_reason.replace('_', ' ')))
-        if data.get('sample'):
-            sample_str = ', '.join(f'{names[k]} {v}' for k, v in data['sample'].items() if k in names)
-            if sample_str:
-                text.append(i18n.t('decisions.relation.coverage', items=sample_str))
-        val = data.get('value') if status == 'actueel' else None
-        if val is not None:
-            from .i18n.localize import localize_shape
-            if key == 'shape_seen':
-                text.append('; '.join(f"{localize_shape(x['vorm'])}: {x['aantal']} ({stamp(datetime.fromisoformat(x['eerste']))} — "
-                                      f"{stamp(datetime.fromisoformat(x['laatste']))})" for x in val))
-            elif key == 'twin':
-                text.append(localize_shape(val))
-            elif key == 'reply_latency_h':
-                text.append(i18n.t('decisions.relation.latency_val', hours=val['uren'], pairs=val['paren']))
-            else:
-                text.append(f"{val['aantal']} / {val['basis']}" +
-                            (f" ({val['percentage']:g}%)" if key == 'reply_rate' else ''))
-        out.append(f'<dt>{escape(title)}</dt><dd>{escape(" · ".join(text))}</dd>')
-    return ''.join(out) + '</dl></section>'
+        if data.get('status') == 'uitgeschakeld':
+            continue
+        active_items.append((key, data))
+    if not active_items:
+        return ''
+
+    as_ofs = [d['as_of'] for _, d in active_items if d.get('as_of')]
+    windows = [d['window_start'] for _, d in active_items if d.get('window_start')]
+    shared_as_of = as_ofs[0] if as_ofs and len(set(as_ofs)) == 1 else (as_ofs[0] if as_ofs else None)
+    shared_window = windows[0] if windows and len(set(windows)) == 1 else (windows[0] if windows else None)
+
+    header_bits = [escape(i18n.t('decisions.relation.note'))]
+    if shared_as_of:
+        header_bits.append(i18n.t('decisions.relation.as_of', stamp=stamp(datetime.fromisoformat(shared_as_of))))
+    else:
+        header_bits.append(escape(i18n.t('decisions.relation.as_of_unavailable')))
+    if shared_window:
+        header_bits.append(i18n.t('decisions.relation.window_from', stamp=stamp(datetime.fromisoformat(shared_window))))
+    header_html = f'<p class="muted">{" · ".join(header_bits)}</p>'
+
+    def _is_zero_insufficient(data):
+        if data.get('status') != 'onvoldoende_steekproef' or data.get('value') is not None:
+            return False
+        sample = data.get('sample') or {}
+        return all(int(v or 0) == 0 for v in sample.values())
+
+    if all(_is_zero_insufficient(data) for _, data in active_items):
+        body_html = (
+            header_html
+            + '<div class="rel-empty">'
+            + f'<strong>{escape(i18n.t("decisions.relation.no_history_title"))}</strong>'
+            + f'<p class="muted">{escape(i18n.t("decisions.relation.no_history_body"))}</p>'
+            + '</div>'
+        )
+    else:
+        rows = []
+        for key, data in active_items:
+            title = rel_labels.get(key, RELATION_LABELS[key])
+            status = data.get('status') or 'niet_beschikbaar'
+            status_lbl = states.get(status, unavail)
+            parts = [_badge(status_lbl, _relation_state_tone(status))]
+
+            val = data.get('value') if status == 'actueel' else None
+            if val is not None:
+                from .i18n.localize import localize_shape
+                if key == 'shape_seen':
+                    shape_bits = []
+                    for x in val:
+                        first_s = stamp(datetime.fromisoformat(x['eerste']))
+                        last_s = stamp(datetime.fromisoformat(x['laatste']))
+                        shape_bits.append(
+                            f'<strong>{escape(localize_shape(x["vorm"]))}</strong>: {escape(str(x["aantal"]))} '
+                            f'({first_s} — {last_s})'
+                        )
+                    parts.append('; '.join(shape_bits))
+                elif key == 'twin':
+                    parts.append(f'<strong>{escape(localize_shape(val))}</strong>')
+                elif key == 'reply_latency_h':
+                    parts.append(f'<strong>{escape(i18n.t("decisions.relation.latency_val", hours=val["uren"], pairs=val["paren"]))}</strong>')
+                else:
+                    pct = f' ({val["percentage"]:g}%)' if key == 'reply_rate' else ''
+                    parts.append(f'<strong>{escape(str(val["aantal"]))} / {escape(str(val["basis"]))}{escape(pct)}</strong>')
+
+            if data.get('as_of') and data['as_of'] != shared_as_of:
+                parts.append(i18n.t('decisions.relation.as_of', stamp=stamp(datetime.fromisoformat(data['as_of']))))
+            if data.get('reason'):
+                raw_reason = str(data['reason'])
+                parts.append(f'<span class="muted">{escape(reasons_map.get(raw_reason, raw_reason.replace("_", " ")))}</span>')
+            if data.get('sample'):
+                nonzero = [f'{names[k]} {v}' for k, v in data['sample'].items() if k in names and int(v or 0) > 0]
+                if not nonzero:
+                    nonzero = [f'{names[k]} {v}' for k, v in data['sample'].items() if k in names][:2]
+                if nonzero:
+                    parts.append(f'<span class="muted">{escape(i18n.t("decisions.relation.coverage", items=", ".join(nonzero)))}</span>')
+            rows.append(f'<dt>{escape(title)}</dt><dd>{" · ".join(parts)}</dd>')
+        body_html = header_html + '<dl class="rel-list">' + ''.join(rows) + '</dl>'
+
+    if as_drawer:
+        return (
+            f'<details class="audit-drawer">'
+            f'<summary>{escape(i18n.t("decisions.drawer.relation"))}</summary>'
+            f'<div class="audit-body">{body_html}</div></details>'
+        )
+    return (
+        f'<section class="panel"><h2>{escape(i18n.t("decisions.relation.heading"))}</h2>'
+        f'{body_html}</section>'
+    )
 
 
-def _decision_context(d):
+def _verdict_severity_tone(verdict, floor=None):
+    rank = {'safe': 0, 'review': 1, 'suspicious': 2, 'phishing': 3}
+    v = str(verdict or '').strip().lower()
+    f = str(floor or '').strip().lower()
+    worst = max(rank.get(v, -1), rank.get(f, -1))
+    if worst >= 2:
+        return 'risk'
+    if worst == 1:
+        return 'warn'
+    if worst == 0:
+        return 'ok'
+    return 'info'
+
+
+def _asks_pills(evidence, lang):
+    if not isinstance(evidence, dict):
+        return ''
     from . import i18n
+    from .decision_explanation import ASKS
+    risk = evidence.get('display_risk') or {}
+    asks = risk.get('asks_for') or (evidence.get('model_contact') or {}).get('asks_for') or {}
+    asks_map = i18n.catalog(lang).get('EXPLAIN_ASKS') or ASKS
+    pills = []
+    for key, lbl in asks_map.items():
+        if asks.get(key) is True:
+            pills.append(_badge(lbl, 'warn'))
+    if not pills:
+        return ''
+    return (
+        f'<div class="asks-row"><span>{escape(i18n.t("decisions.email_asks_for"))}</span>'
+        f'{"".join(pills)}</div>'
+    )
+
+
+def _investigator_drawer_html(inv, *, local=None, local_verdict=None, report=None, advice=None, lang='en'):
+    from . import i18n, portal_pages as _portal_pages
+    from .i18n.localize import localize_research_text
+    parts = []
+    if isinstance(inv, dict) and inv:
+        outcome_key = inv.get('contract_outcome') or inv.get('job_status') or ''
+        reason_tail = f' <span class="muted">({escape(str(inv["contract_reason"]))})</span>' if inv.get('contract_reason') else ''
+        meta_bits = [_portal_pages._outcome_badge(outcome_key) + reason_tail]
+        if inv.get('verdict'):
+            conf = (i18n.t('portal.detail.confidence', pct=int(round(float(inv['confidence']) * 100)))
+                    if inv.get('confidence') is not None else '')
+            meta_bits.append(_portal_pages._verdict_badge(inv.get('verdict')) + escape(conf))
+        parts.append('<p>' + ' · '.join(meta_bits) + '</p>')
+        reasoning = [localize_research_text(str(r).strip(), lang) for r in (inv.get('reasoning') or ()) if str(r).strip()]
+        if reasoning:
+            parts.append(
+                f'<div><strong>{escape(i18n.t("portal.detail.investigator_reasoning"))}</strong>'
+                f'<ul>{"".join(f"<li>{escape(item)}</li>" for item in reasoning[:8])}</ul></div>'
+            )
+        ev_refs = [str(e).strip() for e in (inv.get('evidence_refs') or ()) if str(e).strip()]
+        if ev_refs:
+            chips = ' '.join(f'<span class="chip">{escape(ref)}</span>' for ref in ev_refs[:8])
+            parts.append(f'<div><strong>{escape(i18n.t("portal.detail.investigator_evidence"))}</strong><p>{chips}</p></div>')
+        gate_chips = ' '.join(f'<span class="chip">{escape(str(r))}</span>' for r in (inv.get('gate_reasons') or ())[:4])
+        exec_meta = _portal_pages._investigator_exec_meta(inv)
+        if exec_meta or gate_chips:
+            tail = f' · {gate_chips}' if gate_chips else ''
+            parts.append(f'<p class="muted"><strong>{escape(i18n.t("portal.detail.investigator_meta"))}:</strong> {exec_meta}{tail}</p>')
+    if local:
+        verdict_txt = (i18n.lookup('FLAG_VERDICTS', local_verdict, '') if local_verdict else '')
+        v_tail = f' ({verdict_txt})' if verdict_txt else ''
+        parts.append(
+            f'<p class="muted"><strong>{escape(i18n.t("decisions.local_rule_pass_label"))}</strong> '
+            f'{escape(localize_research_text(local, lang))}{escape(v_tail)}</p>'
+        )
+    if report:
+        parts.append(f'<div><h3>{escape(i18n.t("decisions.dossier_review_heading"))}</h3>{_report(report)}</div>')
+    if advice and advice.get('state') == 'queued':
+        parts.append(f'<p class="muted">{escape(i18n.t("decisions.ai_running"))}</p>')
+    elif advice and advice.get('state') != 'published' and not report and not inv:
+        parts.append(f'<p class="muted">{escape(i18n.t("decisions.deepening_unavailable"))}</p>')
+    if not parts:
+        return ''
+    return (
+        f'<details class="audit-drawer">'
+        f'<summary>{escape(i18n.t("decisions.drawer.investigator"))}</summary>'
+        f'<div class="audit-body">{"".join(parts)}</div></details>'
+    )
+
+
+def _render_decision_sections(d, *, is_receipt=False):
+    from . import i18n, portal_pages as _portal_pages
+    from .decision_explanation import explain
     from .i18n.localize import localize_research_text, localize_signal_text
+
     lang = i18n.active_language()
     advice = d.get('advice')
     source = d.get('review_source') or {}
     flag = d.get('flag_investigation') or {}
-    content = [f'<h2>{escape(i18n.t("decisions.phase1_heading"))}</h2>']
-    if profile := d.get('profile_source'):
-        status_map = i18n.catalog(lang).get('PROFILE_ACTION_STATUS') or {}
-        if profile['action_status'] == 'succeeded':
-            state = (status_map.get('succeeded_moved') if profile['action_reason'] == 'moved_verified'
-                     else status_map.get('succeeded_flagged')) or ''
-        else:
-            state = status_map.get(profile['action_status'], status_map.get('default', ''))
-        proof = profile['action_proof'] or {}
-        if proof.get('copy_verified') and profile['action_status'] == 'uncertain':
-            state += status_map.get('uncertain_copy_verified_suffix', '')
-        reason_map = i18n.catalog(lang).get('PROFILE_REASON') or {}
-        reason = reason_map.get(profile['reason'], reason_map.get('default', ''))
-        content.append(f'<section class="panel"><h3>{escape(i18n.t("decisions.auto_handling_heading"))}</h3>'
-                       f'<p>{escape(reason)}.</p><p>{escape(state)}.</p></section>')
+    inv = d.get('investigator') if isinstance(d.get('investigator'), dict) and d.get('investigator') else None
+    evidence = _parse_evidence(d)
+    profile = d.get('profile_source')
+    handling = _profile_handling(profile, lang) if profile else None
+
     reasons = list(dict.fromkeys(flag.get('initial_reasons') or source.get('initial_reasons') or []))
-    evidence = d.get('evidence') or source.get('phase_one')
-    # SQL 014 already exposes the exact frozen P1 dossier to the scoped reader.
-    # Do not re-query the current contact or change any historical SQL projection.
-    counts = ((d.get('profile_source') or {}).get('dossier') or {}).get('profile_relation')
-    if counts:
-        evidence = dict(evidence or {}, profile_relation=counts)
+    raises, ctx_obs, risk_line = ([], [], '')
+    bill_warning = None
     if evidence:
-        from .decision_explanation import explain
-        warning = evidence.get('bill_warning') if isinstance(evidence, dict) else None
-        if isinstance(warning, str) and warning:
-            content.append(f'<section class="panel"><h2>{escape(i18n.t("decisions.payment_warning_heading"))}</h2>'
-                           f'<p><bdi>{escape(localize_signal_text(warning[:500], lang))}</bdi></p></section>')
-        raises, context, risk = explain(evidence, d.get('model_verdict'), d.get('category'), d.get('model_reasons'))
+        w = evidence.get('bill_warning')
+        if isinstance(w, str) and w:
+            bill_warning = localize_signal_text(w[:500], lang)
+        raises, ctx_obs, risk_line = explain(evidence, d.get('model_verdict'), d.get('category'), d.get('model_reasons'))
         if raises:
-            content.append(f'<section class="panel"><h2>{escape(i18n.t("explain.raise_title"))}</h2><ul>'
-                           + ''.join(f'<li>{escape(reason)}</li>' for reason in raises) + '</ul></section>')
             raises_set = set(raises)
             reasons = [r for r in reasons if r not in raises_set and localize_signal_text(r, lang) not in raises_set]
-        if risk:
-            content.append(f'<p>{escape(risk)}</p>')
-        if context:
-            content.append(f'<details><summary>{escape(i18n.t("decisions.context_summary"))}</summary><ul>'
-                           + ''.join(f'<li>{escape(entry)}</li>' for entry in context) + '</ul></details>')
+
     hard = [*(source.get('hard_hits') or []), *(source.get('covered_hard_hits') or [])]
     if source.get('stamp_dmarc') == 'fail':
         hard.append(i18n.t('decisions.stamped_dmarc_fail'))
-    if reasons or hard:
-        loc_extra = [localize_signal_text(r, lang) for r in dict.fromkeys([*reasons, *hard])]
-        content.append('<ul>' + ''.join(f'<li>{escape(reason)}</li>' for reason in dict.fromkeys(loc_extra)) + '</ul>')
-    elif not evidence:
-        content.append(f'<p>{escape(i18n.t("decisions.not_recorded"))}</p>')
-    content.append(f'<section class="panel"><h2>{escape(i18n.t("decisions.phase2_heading"))}</h2>')
+    loc_hard = list(dict.fromkeys(localize_signal_text(r, lang) for r in hard))
+    loc_extra = list(dict.fromkeys(localize_signal_text(r, lang) for r in reasons))
+
     local = source.get('local_summary') or flag.get('summary')
-    verdict = (source.get('local_verdict') or flag.get('verdict')) if source.get('local_complete') else None
+    local_verdict = (source.get('local_verdict') or flag.get('verdict')) if source.get('local_complete') else None
     report = d.get('report') or (advice or {}).get('report')
-    if local:
-        verdict_txt = i18n.lookup('FLAG_VERDICTS', verdict, i18n.t('decisions.not_recorded')) if verdict else i18n.t('decisions.not_recorded')
-        content.append(f'<h3>{escape(i18n.t("decisions.local_second_opinion_heading"))}</h3>'
-                       f'<p>{escape(localize_research_text(local, lang))}</p>'
-                       f'<p>{escape(i18n.t("decisions.investigation_verdict_label"))} {escape(verdict_txt)}</p>')
-    if report:
-        content.append(f'<h3>{escape(i18n.t("decisions.dossier_review_heading"))}</h3>' + _report(report)
-                       + f'<p>{escape(i18n.t("decisions.dossier_verdict_unrecorded"))}</p>')
-    if advice and advice['state'] == 'queued':
-        content.append(f'<p>{escape(i18n.t("decisions.ai_running"))}</p>')
-    elif advice and advice['state'] != 'published' and not report:
-        content.append(f'<p>{escape(i18n.t("decisions.deepening_unavailable"))}</p>')
-    if not local and not report:
-        content.append(f'<p>{escape(i18n.t("decisions.investigation_verdict_unrecorded"))}</p>')
+
+    top_parts = []
+    if bill_warning:
+        top_parts.append(
+            f'<section class="panel urgent-banner" role="alert">'
+            f'<h2>{escape(i18n.t("decisions.payment_warning_heading"))}</h2>'
+            f'<p><bdi>{escape(bill_warning)}</bdi></p></section>'
+        )
+
+    # Unified Verdict & Assessment Hero Card
+    mv = d.get('model_verdict') or (evidence.get('model_verdict') if evidence else None)
+    fl = evidence.get('floor') if evidence else None
+    hero_tone = _verdict_severity_tone(inv.get('verdict') if inv else mv, fl)
+
+    badges = []
+    if inv:
+        if inv.get('verdict'):
+            conf = (i18n.t('portal.detail.confidence', pct=int(round(float(inv['confidence']) * 100)))
+                    if inv.get('confidence') is not None else '')
+            v_key = str(inv.get('verdict') or '').strip().lower()
+            v_meta = i18n.lookup('VERDICT_META', v_key)
+            v_lbl, v_tone = v_meta if v_meta is not None else (v_key or i18n.t('verdict.unknown'), 'info')
+            badges.append(_badge(f'{v_lbl}{conf}', v_tone))
+        outcome_key = inv.get('contract_outcome') or inv.get('job_status') or ''
+        if outcome_key:
+            badges.append(_portal_pages._outcome_badge(outcome_key))
+        if fl:
+            badges.append(_badge(i18n.t('portal.measured.rule_floor', fl=fl), 'info'))
+        if inv.get('pivot_detected'):
+            badges.append(_badge(i18n.t('portal.investigated.chip.pivot'), 'risk'))
+        if inv.get('solicitation_verified'):
+            badges.append(_badge(i18n.t('portal.investigated.chip.solicitation'), 'ok'))
+        if inv.get('hold_alert'):
+            badges.append(_badge(i18n.t('portal.investigated.chip.held'), 'info'))
+    else:
+        if mv or fl:
+            bits = []
+            if mv:
+                bits.append(i18n.t('portal.measured.ai_verdict', mv=mv))
+            if fl:
+                bits.append(i18n.t('portal.measured.rule_floor', fl=fl))
+            badges.append(_badge(' · '.join(bits), _verdict_severity_tone(mv, fl)))
+        if (advice and advice.get('state') == 'queued') or d.get('deep_investigate_pending'):
+            q_meta = i18n.lookup('INVESTIGATOR_OUTCOME_META', 'queued', ('Queued', 'info'))
+            badges.append(_badge(q_meta[0], q_meta[1]))
+
+    if inv and inv.get('summary'):
+        summary_html = f'<p class="hero-summary"><bdi>{escape(localize_research_text(str(inv["summary"]), lang))}</bdi></p>'
+    elif report and report.get('summary'):
+        summary_html = f'<p class="hero-summary"><bdi>{escape(localize_research_text(str(report["summary"]), lang))}</bdi></p>'
+    elif local:
+        verdict_badge = ''
+        if local_verdict:
+            v_txt = i18n.lookup('FLAG_VERDICTS', local_verdict, '')
+            if v_txt:
+                verdict_badge = ' ' + _badge(v_txt, 'warn' if local_verdict == 'verdacht' else ('risk' if local_verdict == 'schadelijk' else 'ok'))
+        summary_html = f'<p class="hero-summary">{escape(localize_research_text(local, lang))}{verdict_badge}</p>'
+    else:
+        why_map = i18n.catalog(lang).get('WHY') or WHY
+        why_txt = why_map.get(d.get('kind'), WHY.get(d.get('kind'), ''))
+        summary_html = f'<p class="hero-summary">{escape(why_txt)}</p>' if why_txt else ''
+
+    # Key reasons in Hero Card: raises first, then hard hits / report findings / top AI reasoning
+    hero_bullets = []
+    seen_bullets = set()
+    for item in (*raises, *loc_hard):
+        if item and item not in seen_bullets:
+            seen_bullets.add(item)
+            hero_bullets.append(item)
+    if not inv and report and report.get('findings'):
+        for f_item in report['findings']:
+            loc_f = localize_research_text(f_item, lang)
+            if loc_f and loc_f not in seen_bullets:
+                seen_bullets.add(loc_f)
+                hero_bullets.append(loc_f)
+    if inv and inv.get('reasoning'):
+        for r_item in inv['reasoning']:
+            loc_r = localize_research_text(str(r_item).strip(), lang)
+            if loc_r and loc_r not in seen_bullets and len(hero_bullets) < 4:
+                seen_bullets.add(loc_r)
+                hero_bullets.append(loc_r)
+    if not hero_bullets and loc_extra:
+        hero_bullets.extend(loc_extra[:4])
+
+    reasons_html = ''
+    if hero_bullets:
+        heading_txt = i18n.t('explain.raise_title') if raises else i18n.t('decisions.why_review_heading')
+        reasons_html = (
+            f'<div class="hero-reasons"><h2>{escape(heading_txt)}</h2>'
+            f'<ul>{"".join(f"<li>{escape(b)}</li>" for b in hero_bullets)}</ul></div>'
+        )
+    elif not evidence and not inv and not local and not report:
+        reasons_html = f'<p class="muted">{escape(i18n.t("decisions.not_recorded"))}</p>'
+
+    asks_html = _asks_pills(evidence, lang)
+    badges_html = f'<div class="hero-badges">{"".join(badges)}</div>' if badges else ''
+    top_parts.append(
+        f'<section class="panel hero hero-{hero_tone}">'
+        f'{badges_html}{summary_html}{reasons_html}{asks_html}</section>'
+    )
+
+    # Quick-Scan Checks Grid (deduplicated: verdict is in Hero, gate is in Technical drawer)
+    measured_html = _measured_summary(d, include_verdict=False, include_gate=False)
+    if measured_html:
+        top_parts.append(measured_html)
+
+    # Collapsed Audit Drawers (full reasoning, 90-day relationship baseline, technical & classifier details)
+    drawers = []
+    inv_drawer = _investigator_drawer_html(
+        inv,
+        local=local if (inv or local) else None,
+        local_verdict=local_verdict,
+        report=report,
+        advice=advice,
+        lang=lang,
+    )
+    if inv_drawer:
+        drawers.append(inv_drawer)
+
+    rel_drawer = _relation_context(d.get('relation_context_v2'), as_drawer=True)
+    if rel_drawer:
+        drawers.append(rel_drawer)
+
+    tech_bits = []
+    if handling:
+        _, _, h_reason, h_state = handling
+        tech_bits.append(
+            f'<p><strong>{escape(i18n.t("decisions.auto_handling_heading"))}:</strong> '
+            f'{escape(h_reason)}. {escape(h_state)}.</p>'
+        )
+    if risk_line:
+        tech_bits.append(f'<p class="muted">{escape(risk_line)}</p>')
+    if ctx_obs:
+        tech_bits.append(
+            f'<details><summary>{escape(i18n.t("decisions.context_summary"))}</summary>'
+            f'<ul>{"".join(f"<li>{escape(entry)}</li>" for entry in ctx_obs)}</ul></details>'
+        )
+    remaining_reasons = [r for r in loc_extra if r not in seen_bullets]
+    if remaining_reasons:
+        tech_bits.append(f'<ul>{"".join(f"<li>{escape(r)}</li>" for r in remaining_reasons)}</ul>')
+    gate = evidence.get('investigator_gate') if evidence else None
+    if isinstance(gate, dict) and gate.get('investigate'):
+        g_badge = (
+            i18n.t('portal.measured.gate_held_badge')
+            if gate.get('hold_active') else i18n.t('portal.measured.gate_enrichment_badge')
+        )
+        g_reasons = [str(r) for r in (gate.get('reasons') or ())[:4] if r]
+        g_tail = ' ' + ' '.join(f'<span class="chip">{escape(r)}</span>' for r in g_reasons) if g_reasons else ''
+        tech_bits.append(
+            f'<p><strong>{escape(i18n.t("portal.measured.gate_label"))}:</strong> '
+            f'{_badge(g_badge, "info")}{g_tail}</p>'
+        )
+    tech_bits.append(
+        f'<p class="muted"><strong>{escape(i18n.t("decisions.uncertainty_label"))}</strong> '
+        f'{escape(i18n.t("decisions.uncertainty_body"))}</p>'
+    )
     human = i18n.t('decisions.human_self_not_given') if receipt_is_self(d) else receipt_label(d)
-    content.append(f'<p><strong>{escape(i18n.t("decisions.uncertainty_label"))}</strong> '
-                   f'{escape(i18n.t("decisions.uncertainty_body"))}</p>'
-                   f'<p><strong>{escape(i18n.t("decisions.human_verdict_label"))}</strong> '
-                   f'{escape(human or i18n.t("decisions.not_recorded"))}</p></section>')
-    return ''.join(content) + _relation_context(d.get('relation_context_v2'))
+    if is_receipt or human:
+        tech_bits.append(
+            f'<p><strong>{escape(i18n.t("decisions.human_verdict_label"))}</strong> '
+            f'{escape(human or i18n.t("decisions.not_recorded"))}</p>'
+        )
+    drawers.append(
+        f'<details class="audit-drawer">'
+        f'<summary>{escape(i18n.t("decisions.drawer.technical"))}</summary>'
+        f'<div class="audit-body">{"".join(tech_bits)}</div></details>'
+    )
+
+    audit_html = (
+        f'<section class="audit-section" aria-label="{escape(i18n.t("decisions.audit_heading"))}">'
+        f'<p class="audit-heading">{escape(i18n.t("decisions.audit_heading"))}</p>'
+        f'{"".join(drawers)}</section>'
+    )
+    handling_pill = _badge(handling[0], handling[1]) if handling else ''
+    return {'top': ''.join(top_parts), 'audit': audit_html, 'handling_pill': handling_pill}
+
+
+def _decision_context(d):
+    body = _render_decision_sections(d)
+    return body['top'] + body['audit']
 
 
 def _badge(text, tone='ok'):
@@ -895,7 +1276,7 @@ def _mailclient_banner(d):
     return html, 'review_self'
 
 
-def _measured_summary(d):
+def _measured_summary(d, *, include_verdict=True, include_gate=True):
     """Localized structured summary of what Dokimasia actually measured for this mail."""
     from . import i18n
     source = d.get('review_source') or {}
@@ -911,17 +1292,18 @@ def _measured_summary(d):
 
     rows = []
     # 1. Verdict & floor
-    mv = d.get('model_verdict') or evidence.get('model_verdict')
-    fl = evidence.get('floor')
-    if mv or fl:
-        tone = 'risk' if (mv in ('suspicious', 'phishing') or fl in ('suspicious', 'phishing')) else (
-            'warn' if (mv == 'review' or fl == 'review') else 'ok')
-        bits = []
-        if mv:
-            bits.append(i18n.t('portal.measured.ai_verdict', mv=mv))
-        if fl:
-            bits.append(i18n.t('portal.measured.rule_floor', fl=fl))
-        rows.append((i18n.t('portal.measured.verdict_label'), _badge(' · '.join(bits), tone)))
+    if include_verdict:
+        mv = d.get('model_verdict') or evidence.get('model_verdict')
+        fl = evidence.get('floor')
+        if mv or fl:
+            tone = 'risk' if (mv in ('suspicious', 'phishing') or fl in ('suspicious', 'phishing')) else (
+                'warn' if (mv == 'review' or fl == 'review') else 'ok')
+            bits = []
+            if mv:
+                bits.append(i18n.t('portal.measured.ai_verdict', mv=mv))
+            if fl:
+                bits.append(i18n.t('portal.measured.rule_floor', fl=fl))
+            rows.append((i18n.t('portal.measured.verdict_label'), _badge(' · '.join(bits), tone)))
 
     # 2. Authentication & spam score
     risk = evidence.get('display_risk') or {}
@@ -1123,24 +1505,29 @@ def _measured_summary(d):
         ))
 
     # 16. Doubt / Pivot gate (Phase 2 Investigator routing)
-    gate = evidence.get('investigator_gate')
-    if isinstance(gate, dict) and gate.get('investigate'):
-        g_badge = (
-            i18n.t('portal.measured.gate_held_badge')
-            if gate.get('hold_active') else i18n.t('portal.measured.gate_enrichment_badge')
-        )
-        g_reasons = [str(r) for r in (gate.get('reasons') or ())[:4] if r]
-        g_tail = ' — ' + ' '.join(f'<span class="chip">{escape(r)}</span>' for r in g_reasons) if g_reasons else ''
-        rows.append((i18n.t('portal.measured.gate_label'), _badge(g_badge, 'info') + g_tail))
+    if include_gate:
+        gate = evidence.get('investigator_gate')
+        if isinstance(gate, dict) and gate.get('investigate'):
+            g_badge = (
+                i18n.t('portal.measured.gate_held_badge')
+                if gate.get('hold_active') else i18n.t('portal.measured.gate_enrichment_badge')
+            )
+            g_reasons = [str(r) for r in (gate.get('reasons') or ())[:4] if r]
+            g_tail = ' — ' + ' '.join(f'<span class="chip">{escape(r)}</span>' for r in g_reasons) if g_reasons else ''
+            rows.append((i18n.t('portal.measured.gate_label'), _badge(g_badge, 'info') + g_tail))
 
     if not rows:
         return ''
     measured_title = i18n.t('decisions.measured_heading')
-    items = ''.join(f'<dt>{escape(k)}</dt><dd>{v}</dd>' for k, v in rows)
+    tiles = ''.join(
+        f'<div class="check-tile"><span class="check-tile-lbl">{escape(k)}</span>'
+        f'<div class="check-tile-val">{v}</div></div>'
+        for k, v in rows
+    )
     return (
         f'<section class="panel measured" aria-label="{escape(measured_title)}">'
         f'<h2>{escape(measured_title)}</h2>'
-        f'<dl class="measured-list">{items}</dl></section>'
+        f'<div class="checks-grid">{tiles}</div></section>'
     )
 
 
@@ -1148,7 +1535,6 @@ def detail(d, *, may_answer, confirm=None, token=None, conflict=False, context=N
     from . import i18n
     context = context or {}
     ident, kind = d['id'], d['kind']
-    name = i18n.lookup('KINDS', kind, KINDS.get(kind, kind))
     choices = actions_for(d)
     bases = d.get('choice_bases', {})
     path = f'/decisions/{ident}'
@@ -1160,46 +1546,70 @@ def detail(d, *, may_answer, confirm=None, token=None, conflict=False, context=N
     title = i18n.t('decisions.confirm_title') if fallback else ((d['subject'] or '').strip() or i18n.t('subject.empty'))
     if d['subject'] is None and not fallback:
         title = i18n.t('subject.unavailable')
-    content = [f'<dl><dt>{escape(i18n.t("decisions.case"))}</dt>'
-               f'<dd>{escape(name)} {ident} · {escape(i18n.t("decisions.version", v=d["source_version"]))}</dd>'
-               f'<dt>{escape(i18n.t("decisions.mailbox"))}</dt><dd>{label(d["mailbox"])}</dd>']
-    for key, heading in [('subject', i18n.t('decisions.subject')), ('sender', i18n.t('decisions.sender'))]:
-        if key == 'subject' or d[key]:
-            value = _subject(d[key]) if key == 'subject' else escape(d[key])
-            content.append(f'<dt>{escape(heading)}</dt><dd><bdi>{value}</bdi></dd>')
-    content.append('</dl>')
-    content.append(f'<p>{i18n.t("decisions.respond_before", deadline=stamp(d["deadline"]))}</p>')
+
+    body = _render_decision_sections(d, is_receipt=False)
+
+    # Compact Header (subject is already in <h1> unless in confirm fallback mode)
+    top_bar = []
+    if body['handling_pill']:
+        top_bar.append(body['handling_pill'])
+    if enhanced:
+        top_bar.append(f'<a class="jump-link" href="#your-choice">{escape(i18n.t("decisions.jump_to_choice"))}</a>')
+    top_bar_html = f'<div class="case-top">{"".join(top_bar)}</div>' if top_bar else ''
+
+    line1 = []
+    if fallback:
+        line1.append(f'{escape(i18n.t("decisions.subject"))} <bdi><strong>{_subject(d["subject"])}</strong></bdi>')
+    if d.get('sender'):
+        line1.append(f'{escape(i18n.t("decisions.from_label"))} <bdi><strong>{escape(d["sender"])}</strong></bdi>')
+    line1.append(f'{escape(i18n.t("decisions.to_label"))} <strong>{label(d["mailbox"])}</strong>')
+
+    case_short = escape(i18n.t('decisions.case_short', id=ident, v=d['source_version']))
+    line2 = [
+        i18n.t('decisions.respond_before', deadline=stamp(d['deadline'])),
+        f'<span>{case_short}</span>',
+    ]
+    content = [
+        f'<div class="case-header">{top_bar_html}'
+        f'<p class="case-meta">{" · ".join(line1)}</p>'
+        f'<p class="case-meta">{" · ".join(line2)}</p></div>'
+    ]
+
     if inv_notice == 'queued':
         content.append(f'<section class="panel outcome"><p>{escape(i18n.t("decisions.deep_inv.queued_banner"))}</p></section>')
     elif inv_notice == 'exists':
         content.append(f'<section class="panel"><p>{escape(i18n.t("decisions.deep_inv.pending_note"))}</p></section>')
-    content.append(_decision_context(d))
-    content.append(_measured_summary(d))
-    if d.get('investigator'):
-        from . import portal_pages as _portal_pages
-        inv_html = _portal_pages._investigator_detail_panel(d['investigator'])
-        if inv_html:
-            content.append(inv_html)
-    elif enhanced and kind == 'mail':
+
+    # 1. Urgent Payment Warning (if any) + Unified Verdict Hero Card + Quick Checks Grid
+    content.append(body['top'])
+
+    # 2. Compact Deep AI Investigation action bar between Quick Checks and Your choice (when no Investigator result yet)
+    if not d.get('investigator') and enhanced and kind == 'mail':
         if d.get('deep_investigate_pending'):
             content.append(
-                f'<section class="panel"><h2>{escape(i18n.t("decisions.deep_inv.heading"))}</h2>'
-                f'<p>{escape(i18n.t("decisions.deep_inv.pending_note"))}</p></section>'
+                f'<section class="panel deep-inv-bar">'
+                f'<p><strong>{escape(i18n.t("decisions.deep_inv.heading"))}:</strong> '
+                f'{escape(i18n.t("decisions.deep_inv.pending_note"))}</p></section>'
             )
         else:
             content.append(
-                f'<section class="panel"><h2>{escape(i18n.t("decisions.deep_inv.heading"))}</h2>'
-                f'<p class="muted">{escape(i18n.t("decisions.deep_inv.help"))}</p>'
+                f'<section class="panel deep-inv-bar">'
+                f'<p><strong>{escape(i18n.t("decisions.deep_inv.heading"))}</strong> — '
+                f'{escape(i18n.t("decisions.deep_inv.help"))}</p>'
                 f'<form action="{path}/investigate" method="post">'
                 f'<input type="hidden" name="csrf" value="{escape(token)}">'
                 f'<button class="btn-sm" type="submit">{escape(i18n.t("decisions.deep_inv.button"))}</button>'
                 f'</form></section>'
             )
+
+    # 3. Mail-app status banner (if already moved to Junk or Archive)
     mc_banner, recommended_choice = _mailclient_banner(d)
     if mc_banner:
         content.append(mc_banner)
     if d.get('manual_unavailable'):
         content.append(f'<p>{escape(i18n.t("decisions.manual_junk_unavailable"))}</p>')
+
+    # 4. Your Choice (promoted above audit drawers!)
     subject = (d['subject'] or '').strip() or i18n.t('decisions.not_recorded')
     if d.get('answer_contract') == 'review_v4' and d.get('sender'):
         heading = i18n.t('decisions.confirm_heading_sender', subject=subject, mailbox=d['mailbox'], sender=d['sender'])
@@ -1207,8 +1617,8 @@ def detail(d, *, may_answer, confirm=None, token=None, conflict=False, context=N
         heading = i18n.t('decisions.confirm_heading', subject=subject, mailbox=d['mailbox'])
     if d['expired'] or not d['source_current']:
         reason = i18n.t('decisions.expired_reason') if d['expired'] else i18n.t('decisions.unavailable_reason')
-        content.append(f'<h2>{escape(i18n.t("decisions.not_executed"))}</h2>'
-                       f'<p>{escape(reason)} {escape(i18n.t("decisions.new_question_needs_new_answer"))}</p>')
+        content.append(f'<section id="your-choice" class="panel"><h2>{escape(i18n.t("decisions.not_executed"))}</h2>'
+                       f'<p>{escape(reason)} {escape(i18n.t("decisions.new_question_needs_new_answer"))}</p></section>')
     elif fallback:
         content.append(_confirm_form(path, d['source_version'], token, bases[confirm], confirm,
                                      choices[confirm], heading, context))
@@ -1216,8 +1626,10 @@ def detail(d, *, may_answer, confirm=None, token=None, conflict=False, context=N
         if conflict:
             content.append(f'<p>{escape(i18n.t("decisions.conflict_note"))}</p>')
         if enhanced:
-            content.append(f'<h2>{escape(i18n.t("decisions.your_choice"))}</h2>'
-                           f'<p class="choice-guide">{escape(i18n.t("decisions.choice_guide"))}</p>')
+            choice_blocks = [
+                f'<div id="your-choice"><h2>{escape(i18n.t("decisions.your_choice"))}</h2>'
+                f'<p class="choice-guide">{escape(i18n.t("decisions.choice_guide"))}</p>'
+            ]
             for action, effect in choices.items():
                 button, text = effect['label'], effect['text']
                 attrs = f' data-choice="{action}" data-basis="{bases[action]}" data-summary="{escape(button + " — " + text)}"'
@@ -1225,14 +1637,20 @@ def detail(d, *, may_answer, confirm=None, token=None, conflict=False, context=N
                 is_rec = action == recommended_choice
                 panel_cls = 'panel recommended' if is_rec else 'panel'
                 rec_pill = '<p>' + _badge(i18n.t('decisions.recommended_mailapp'), 'info') + '</p>' if is_rec else ''
-                content.append(f'<section class="{panel_cls}" aria-label="{escape(button)}">'
-                               f'{rec_pill}{control}{explanation(text)}</section>')
+                choice_blocks.append(f'<section class="{panel_cls}" aria-label="{escape(button)}">'
+                                     f'{rec_pill}{control}{explanation(text)}</section>')
+            choice_blocks.append('</div>')
+            content.append(''.join(choice_blocks))
             content.append(_confirmation_dialog(path, d['source_version'], token, heading))
         else:
-            content.append(f'<p>{escape(i18n.t("decisions.read_only_note"))}</p>')
+            content.append(f'<p id="your-choice">{escape(i18n.t("decisions.read_only_note"))}</p>')
             if (d.get('review_source') or {}).get('binding_incomplete'):
                 content.append(f'<p>{escape(i18n.t("decisions.binding_incomplete"))}</p>')
             elif not d.get('review_ready') and not d.get('advice'):
                 content.append(f'<p>{escape(i18n.t("decisions.research_unavailable_note"))}</p>')
+
+    # 5. Full Investigation & Audit Details (collapsible drawers below Your choice)
+    content.append(body['audit'])
+
     crumb = i18n.t('decisions.confirm_title') if fallback else i18n.t('decisions.decision_crumb')
     return _decision_page(title, ''.join(content), context, crumb, confirm_script=enhanced)

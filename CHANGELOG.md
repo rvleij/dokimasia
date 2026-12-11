@@ -6,6 +6,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
+## [1.0.5] — Verdict-First Decision, Receipt & Mail-Detail UX Redesign and Relation Context Fix
+
+### Changed
+- **Unified verdict-first portal layout across open decisions, answered receipts, and Mail Stream details (`dokimasia.decision_pages`, `dokimasia.portal_pages`, `dokimasia.i18n`):**
+  - Replaced fragmented Phase 1 / legacy Phase 2 / separate AI Investigator panels with a single severity-accented **Verdict & Assessment** hero card at the top (combining AI Investigator verdict, confidence, rule floor, plain-English summary, key reasons, and compact pills for active email asks).
+  - Compacted the page header (removing duplicated Subject lines, folding `Automatic handling` into an inline status badge, and adding a `Jump to your choice ↓` anchor for mobile).
+  - Converted **What Dokimasia measured** into a deduplicated 2-column responsive quick-checks grid (`checks-grid`), moving internal gate plumbing out of the primary scan area and placing the compact **Run deep AI investigation** bar between quick checks and **Your choice** when no investigator run exists yet.
+  - Promoted **Your choice** above collapsible native `<details>` audit drawers (**AI Investigator reasoning & evidence**, **Relationship baseline (90-day IMAP scan)**, and **Technical & classifier details**) so users can decide in ~1.5 mobile screens while preserving 100% of audit and debugging telemetry with zero new JavaScript.
+  - Added full trilingual (`en`, `nl`, `de`) strings for all new portal sections and drawers.
+- **Two-track release & update documentation (`docs/development-flow.md`, `docs/updating.md`):**
+  - Documented the two-track model: SemVer tags (`vX.Y.Z`) advance `:latest`/`:1` for packed releases, while merges to `main` publish `:edge` and immutable attested/runtime `:sha-<40hex>` images for frequent production fixes between releases.
+
+### Fixed
+- **Double-escaped `<time>` HTML in Relationship context (`dokimasia.decision_pages._relation_context`):** Fixed `escape()` double-escaping `<time datetime="...">` tags returned by `stamp()`, hoisted shared `as of` and 90-day window timestamps to a single header line, hid disabled metrics, and collapsed zero-history first-contact baselines into a single plain-English empty-state notice.
+
+---
+
 ## [1.0.4] — Universal Relation v2 Taxonomy, Declarative Regional Rule Packs & Legacy Tier-3 Retirement
 
 ### Added

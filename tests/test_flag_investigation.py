@@ -175,8 +175,9 @@ class FlagPg(DecisionFixture, unittest.TestCase):
         self.assertEqual(self.request('/?onderzoek=1&mailbox=robin', PARTNER)[0], 404)
         self.assertNotIn('November newsletter', self.request('/?onderzoek=1', PARTNER)[2])
         ident, = self.query('SELECT id FROM decision')[0]
-        self.assertIn('Fase 1', self.request(f'/decisions/{ident}')[2])
-        self.assertIn('Fase 2 — AI-onderzoek', self.request(f'/decisions/{ident}')[2])
+        decision_html = self.request(f'/decisions/{ident}')[2]
+        self.assertIn('class="panel hero', decision_html)
+        self.assertIn('Volledig onderzoek &amp; technische details', decision_html)
         form, cookie, _ = self.form(ident, 'review_self')
         self.assertEqual(self.submit(ident, dict(form, action='flag_unneeded'), cookie)[0], 400)
         self.assertNotIn(f'/decisions/{ident}?onterecht=1', self.request('/?onderzoek=1&onterecht=1')[2])
