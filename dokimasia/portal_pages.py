@@ -238,6 +238,9 @@ def mail_stream(data: dict, labels, selected: str, *, verdict: str = '', query: 
 
 def mail_detail(row: dict, labels, selected: str) -> str:
     from . import i18n
+    from .i18n.localize import localize_research_text, localize_signal_text
+
+    lang = i18n.active_language()
     mb_raw = row.get('mailbox') or ''
     try:
         mb_lbl = _instance.label_for_mailbox(mb_raw)
@@ -250,30 +253,104 @@ def mail_detail(row: dict, labels, selected: str) -> str:
     conf = (i18n.t('portal.detail.confidence', pct=int(round(float(row['confidence']) * 100)))
             if row.get('confidence') is not None else '')
     lat = f' · {int(row["latency_ms"])} ms' if row.get('latency_ms') is not None else ''
-    dec_html = ''
+
+    # 1. Compact Header (subject is already in <h1>)
+    top_bar = []
     if row.get('decision_id'):
         case_txt = i18n.t('portal.detail.card_open_case', id=int(row['decision_id']),
                           status=str(row.get('decision_status') or ''))
-        dec_html = (f'<dt>{escape(i18n.t("portal.detail.card_label"))}</dt>'
-                    f'<dd><a href="/decisions/{int(row["decision_id"])}">{escape(case_txt)}</a></dd>')
-
-    meta = (
-        '<section class="panel"><dl class="measured-list">'
-        f'<dt>{escape(i18n.t("portal.detail.mailbox"))}</dt><dd>{dp.label(row["mailbox"])}</dd>'
-        f'<dt>{escape(i18n.t("portal.detail.sender"))}</dt><dd><bdi>{escape(row.get("from_addr") or "-")}</bdi></dd>'
-        f'<dt>{escape(i18n.t("portal.detail.domain"))}</dt><dd>{escape(row.get("from_domain") or "-")}</dd>'
-        f'<dt>{escape(i18n.t("portal.detail.subject"))}</dt><dd><bdi>{dp._subject(row.get("subject"))}</bdi></dd>'
-        f'<dt>{escape(i18n.t("portal.detail.reviewed_at"))}</dt><dd>{dp.stamp(seen_dt)}</dd>'
-        f'<dt>{escape(i18n.t("portal.detail.verdict"))}</dt><dd>{_verdict_badge(row.get("verdict"))}{escape(conf)}</dd>'
-        f'<dt>{escape(i18n.t("portal.detail.category_model"))}</dt><dd>{escape(str(row.get("category") or "-"))} · '
-        f'<code>{escape(str(row.get("model") or "-"))}</code>{escape(lat)}</dd>'
-        f'{dec_html}</dl></section>'
+        top_bar.append(f'<a class="jump-link" href="/decisions/{int(row["decision_id"])}">{escape(case_txt)} →</a>')
+    top_bar_html = f'<div class="case-top">{"".join(top_bar)}</div>' if top_bar else ''
+    header_html = (
+        f'<div class="case-header">{top_bar_html}'
+        f'<p class="case-meta">{escape(i18n.t("decisions.from_label"))} <bdi><strong>{escape(row.get("from_addr") or "-")}</strong></bdi>'
+        f' · {escape(i18n.t("decisions.to_label"))} <strong>{dp.label(row["mailbox"])}</strong></p>'
+        f'<p class="case-meta">{escape(i18n.t("portal.detail.reviewed_at"))} {dp.stamp(seen_dt)}'
+        f' · {escape(str(row.get("category") or "-"))}</p></div>'
     )
 
-    measured_html = dp._measured_summary({'model_verdict': row.get('verdict'), 'evidence': row.get('measured')})
+    # 2. Unified Verdict Hero Card
+    measured = row.get('measured') if isinstance(row.get('measured'), dict) else {}
+    inv = row.get('investigator') if isinstance(row.get('investigator'), dict) and row.get('investigator') else None
+    fl = measured.get('floor') if measured else None
+    hero_tone = dp._verdict_severity_tone(inv.get('verdict') if inv else row.get('verdict'), fl)
+    badges = []
+    if inv:
+        if inv.get('verdict'):
+            inv_conf = (i18n.t('portal.detail.confidence', pct=int(round(float(inv['confidence']) * 100)))
+                        if inv.get('confidence') is not None else '')
+            v_key = str(inv.get('verdict') or '').strip().lower()
+            v_meta = i18n.lookup('VERDICT_META', v_key)
+            v_lbl, v_tone = v_meta if v_meta is not None else (v_key or i18n.t('verdict.unknown'), 'info')
+            badges.append(dp._badge(f'{v_lbl}{inv_conf}', v_tone))
+        outcome_key = inv.get('contract_outcome') or inv.get('job_status') or ''
+        if outcome_key:
+            badges.append(_outcome_badge(outcome_key))
+        if fl:
+            badges.append(dp._badge(i18n.t('portal.measured.rule_floor', fl=fl), 'info'))
+        if inv.get('pivot_detected'):
+            badges.append(dp._badge(i18n.t('portal.investigated.chip.pivot'), 'risk'))
+        if inv.get('solicitation_verified'):
+            badges.append(dp._badge(i18n.t('portal.investigated.chip.solicitation'), 'ok'))
+        if inv.get('hold_alert'):
+            badges.append(dp._badge(i18n.t('portal.investigated.chip.held'), 'info'))
+    else:
+        v_key = str(row.get('verdict') or '').strip().lower()
+        v_meta = i18n.lookup('VERDICT_META', v_key)
+        v_lbl, v_tone = v_meta if v_meta is not None else (v_key or i18n.t('verdict.unknown'), 'info')
+        badges.append(dp._badge(f'{v_lbl}{conf}', v_tone))
+        if fl:
+            badges.append(dp._badge(i18n.t('portal.measured.rule_floor', fl=fl), 'info'))
+
+    summary_html = ''
+    if inv and inv.get('summary'):
+        summary_html = f'<p class="hero-summary"><bdi>{escape(localize_research_text(str(inv["summary"]), lang))}</bdi></p>'
+    elif not measured:
+        summary_html = f'<p class="hero-summary">{escape(i18n.t("portal.detail.measured_empty"))}</p>'
+
+    hero_bullets = []
+    seen_bullets = set()
+    for ev in (measured.get('raises') or ()):
+        if isinstance(ev, dict):
+            for r in (ev.get('reasons') or ()):
+                loc_r = localize_signal_text(str(r), lang)
+                if loc_r and loc_r not in seen_bullets:
+                    seen_bullets.add(loc_r)
+                    hero_bullets.append(loc_r)
+    if inv and inv.get('reasoning'):
+        for r_item in inv['reasoning']:
+            loc_r = localize_research_text(str(r_item).strip(), lang)
+            if loc_r and loc_r not in seen_bullets and len(hero_bullets) < 4:
+                seen_bullets.add(loc_r)
+                hero_bullets.append(loc_r)
+    reasons_html = ''
+    if hero_bullets:
+        reasons_html = (
+            f'<div class="hero-reasons"><h2>{escape(i18n.t("decisions.why_review_heading"))}</h2>'
+            f'<ul>{"".join(f"<li>{escape(b)}</li>" for b in hero_bullets)}</ul></div>'
+        )
+    asks_html = dp._asks_pills(measured, lang)
+    hero_html = (
+        f'<section class="panel hero hero-{hero_tone}">'
+        f'<div class="hero-badges">{"".join(badges)}</div>'
+        f'{summary_html}{reasons_html}{asks_html}</section>'
+    )
+
+    # 3. Quick Checks Grid
+    measured_html = dp._measured_summary(
+        {'model_verdict': row.get('verdict'), 'evidence': measured},
+        include_verdict=False,
+        include_gate=False,
+    )
     if not measured_html:
         measured_html = (f'<section class="panel measured"><h2>{escape(i18n.t("portal.detail.measured_heading"))}</h2>'
-                         f'<p>{escape(i18n.t("portal.detail.measured_empty"))}</p></section>')
+                         f'<p class="muted">{escape(i18n.t("portal.detail.measured_empty"))}</p></section>')
+
+    # 4. Collapsible Audit Drawers (AI Investigator, Sender Profile, Technical Details)
+    drawers = []
+    inv_drawer = dp._investigator_drawer_html(inv, lang=lang)
+    if inv_drawer:
+        drawers.append(inv_drawer)
 
     sender_bits = []
     contact = row.get('contact')
@@ -330,13 +407,43 @@ def mail_detail(row: dict, labels, selected: str) -> str:
             for r in infra[:3]
         )
         sender_bits.append(f'<dt>{escape(i18n.t("portal.detail.infra_label"))}</dt><dd>{escape(infra_txt)}</dd>')
-    sender_panel = (f'<section class="panel"><h2>{escape(i18n.t("portal.detail.sender_heading"))}</h2>'
-                    f'<dl class="measured-list">{"".join(sender_bits)}</dl></section>')
+    drawers.append(
+        f'<details class="audit-drawer">'
+        f'<summary>{escape(i18n.t("portal.detail.sender_drawer"))}</summary>'
+        f'<div class="audit-body"><dl class="measured-list">{"".join(sender_bits)}</dl></div></details>'
+    )
 
-    inv_panel = _investigator_detail_panel(row.get('investigator'))
+    tech_rows = [
+        f'<dt>{escape(i18n.t("portal.detail.domain"))}</dt><dd>{escape(row.get("from_domain") or "-")}</dd>',
+        f'<dt>{escape(i18n.t("portal.detail.verdict"))}</dt><dd>{_verdict_badge(row.get("verdict"))}{escape(conf)}</dd>',
+        f'<dt>{escape(i18n.t("portal.detail.category_model"))}</dt><dd>{escape(str(row.get("category") or "-"))} · '
+        f'<code>{escape(str(row.get("model") or "-"))}</code>{escape(lat)}</dd>',
+    ]
+    gate = measured.get('investigator_gate')
+    if isinstance(gate, dict) and gate.get('investigate'):
+        g_badge = (
+            i18n.t('portal.measured.gate_held_badge')
+            if gate.get('hold_active') else i18n.t('portal.measured.gate_enrichment_badge')
+        )
+        g_reasons = [str(r) for r in (gate.get('reasons') or ())[:4] if r]
+        g_tail = ' ' + ' '.join(f'<span class="chip">{escape(r)}</span>' for r in g_reasons) if g_reasons else ''
+        tech_rows.append(
+            f'<dt>{escape(i18n.t("portal.measured.gate_label"))}</dt><dd>{dp._badge(g_badge, "info")}{g_tail}</dd>'
+        )
+    drawers.append(
+        f'<details class="audit-drawer">'
+        f'<summary>{escape(i18n.t("portal.detail.tech_drawer"))}</summary>'
+        f'<div class="audit-body"><dl class="measured-list">{"".join(tech_rows)}</dl></div></details>'
+    )
+
+    audit_html = (
+        f'<section class="audit-section" aria-label="{escape(i18n.t("decisions.audit_heading"))}">'
+        f'<p class="audit-heading">{escape(i18n.t("decisions.audit_heading"))}</p>'
+        f'{"".join(drawers)}</section>'
+    )
 
     title = (row.get('subject') or '').strip() or detail_title
-    return dp.page(title, meta + measured_html + inv_panel + sender_panel,
+    return dp.page(title, header_html + hero_html + measured_html + audit_html,
                    selected=selected, active_tab='mailstroom', trail=trail)
 
 
