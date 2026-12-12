@@ -246,6 +246,46 @@ class BehaviorPg(base.ProfileFixture, unittest.TestCase):
             counted = b.cap(cur.fetchall(),by_poll=True)
         self.assertEqual([(e['observation_id'],e['kind'],e['weight']) for e in counted],[(ident,'review_spam',-5)])
 
+    def test_apply_round_without_review_role_records_archive_and_junk_transitions(self):
+        no_review = {k: v for k, v in FOLDERS.items() if k != 'review'}
+
+        class ImapNoReview(Imap):
+            def list(self):
+                self.calls.append('LIST')
+                return 'OK', [f'({chr(92)+k.title() if k in b.ROLE_FLAGS else ""}) "." "{v}"'.encode()
+                              for k, v in no_review.items()]
+
+        def round_no_review(at, expected, shape):
+            box = ImapNoReview(shape)
+            with obs.transaction(self.dsn, readonly=True) as cur:
+                aliases = b._aliases(cur, BOX)
+            known = {(f, v): [u for ff, vv, u in aliases if (f, v) == (ff, vv)] for f, v, _ in aliases}
+            start, end, maps = b.scan(box, FOLDERS, known, clock=lambda: at)
+            self.assertNotIn('review', maps)
+            with obs.transaction(self.dsn) as cur:
+                state = b.apply_round(cur, BOX, self.expected, start, end, maps, aliases)
+            self.assertEqual(state, expected)
+            self.expected = self.query('SELECT max(poll_id) FROM profile_behavior_poll')[0][0]
+
+        a = self.t
+        round_no_review(a, 'anchor', {})
+        self.delivery(1, a + M, [('INBOX', 1, 1), ('Archive', 1, 21)])
+        self.delivery(2, a + 2 * M, [('INBOX', 1, 2), ('Junk', 1, 22)])
+        round_no_review(a + 5 * M, 'complete', {'inbox': [1, 2]})
+        round_no_review(a + 10 * M, 'complete', {'archive': [21], 'junk': [22]})
+        round_no_review(a + 15 * M, 'complete', {'archive': [21], 'junk': [22]})
+
+        rows = self.query(
+            'SELECT target_alias->>2, kind, weight, reason FROM profile_behavior_event ORDER BY target_alias->>2'
+        )
+        self.assertEqual(
+            rows,
+            [
+                ('21', 'archive_kept', 3, 'archive_kept'),
+                ('22', 'junk_transition', -3, 'junk_transition'),
+            ],
+        )
+
     request = pg_learning.LearningPg.request
     form = pg_learning.LearningPg.form
     submit = pg_learning.LearningPg.submit

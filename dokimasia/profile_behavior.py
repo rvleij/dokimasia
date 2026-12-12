@@ -3,9 +3,11 @@ from calendar import monthrange
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 import logging
+import os
 import re
 import threading
 import time
+import traceback
 
 from psycopg2.extras import Json
 
@@ -14,6 +16,7 @@ from .profile_learning import _comparison_valid
 from .profile_observation import PILOT, digest, mid_digest, scope, transaction
 
 log = logging.getLogger(__name__)
+_PKG_DIR = os.path.dirname(os.path.abspath(__file__))
 CADENCE = 300
 MAX_GAP = timedelta(seconds=450)
 MAX_SCAN = timedelta(seconds=60)
@@ -172,7 +175,7 @@ def trace(old, first, confirm, bindings):
         for target in sorted(after[role] - before[role]):
             ident = bindings.get(target)
             sources = siblings.get(ident, set()) - {target}
-            matched = [(r, a) for r in source_roles for a in before.get(r, ()) & sources]
+            matched = [(r, a) for r in source_roles for a in before.get(r, frozenset()) & sources]
             source = matched[0][1] if len(matched) == 1 else None
             if target not in final[role]:
                 kind = 'returned_before_confirmation'
@@ -602,6 +605,25 @@ def _enrolled(dsn, mailbox):
         return False
 
 
+def _safe_exc_location(exc):
+    """Non-PII diagnostic location (basename:lineno in func) from an exception traceback."""
+    try:
+        tb = getattr(exc, '__traceback__', None)
+        if tb is None:
+            return 'unknown'
+        frames = traceback.extract_tb(tb)
+        if not frames:
+            return 'unknown'
+        chosen = frames[-1]
+        for frame in reversed(frames):
+            if os.path.abspath(frame.filename).startswith(_PKG_DIR + os.sep):
+                chosen = frame
+                break
+        return f'{os.path.basename(chosen.filename)}:{chosen.lineno} in {chosen.name}'
+    except Exception:
+        return 'unknown'
+
+
 def start(dsn, imap, review):
     mailbox = getattr(imap, 'mailbox', '')
     if not dsn or not mailbox or not _enrolled(dsn, mailbox):
@@ -616,7 +638,11 @@ def start(dsn, imap, review):
                 if status:
                     log.info('behavior_v1 observation=%s (shadow only)', status)
             except Exception as exc:
-                log.warning('behavior_v1 unavailable (%s), no advice committed', type(exc).__name__)
+                log.warning(
+                    'behavior_v1 unavailable (%s at %s), no advice committed',
+                    type(exc).__name__,
+                    _safe_exc_location(exc),
+                )
             stop.wait(max(0, CADENCE - (time.monotonic() - started)))
 
     threading.Thread(target=loop, name='profile-behavior-shadow', daemon=True).start()
