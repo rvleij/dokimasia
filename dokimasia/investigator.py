@@ -198,6 +198,12 @@ def evaluate_doubt_gate(
     style_drift: dict | None = None,
     infra_drift: dict | None = None,
     payment: dict | None = None,
+    mailbox_surprise: dict | None = None,
+    composite_drift: dict | None = None,
+    sender_prior_asks: dict | None = None,
+    domain_prior_asks: dict | None = None,
+    style_sample_n: int = 0,
+    flood_buried_alert: bool = False,
 ) -> dict:
     """Decide whether a message triggers the Phase-2 Investigator Harness.
 
@@ -206,9 +212,10 @@ def evaluate_doubt_gate(
       immediately (``hold_alert=False``) and still trigger async enrichment
       (``investigate=True``).
     - Soft flags, low-confidence non-bulk safe mail, non-mature sensitive asks,
-      structural thread pivots, style/infra drift, novel abused SaaS hosts,
-      unanchored/changed IBANs, and identity impersonation trigger investigation
-      with ``hold_alert=True``.
+      first-time sensitive asks on mature contacts, composite behavioral drift,
+      high mailbox-surprise asks, structural thread pivots, style/infra drift,
+      novel abused SaaS hosts, unanchored/changed IBANs, buried flood alerts,
+      and identity impersonation trigger investigation with ``hold_alert=True``.
     """
     sig = signals or {}
     facts = sig.get("facts") if isinstance(sig.get("facts"), dict) else {}
@@ -244,10 +251,23 @@ def evaluate_doubt_gate(
     sensitive_asks = [k for k in SENSITIVE_ASKS if asks.get(k)]
     if sensitive_asks and maturity != "mature_two_way":
         reasons.append("ask_non_mature:" + ",".join(sensitive_asks))
+    elif sensitive_asks and maturity == "mature_two_way" and not is_bulk and int(style_sample_n or 0) >= 5:
+        s_asks = sender_prior_asks if isinstance(sender_prior_asks, dict) else {}
+        d_asks = domain_prior_asks if isinstance(domain_prior_asks, dict) else {}
+        novel_asks = [
+            k for k in sensitive_asks
+            if max(float(s_asks.get(k) or 0.0), float(d_asks.get(k) or 0.0)) < 0.5
+        ]
+        if novel_asks:
+            reasons.append("sender_first_time_sensitive_ask:" + ",".join(novel_asks))
 
     if isinstance(thread_pivot, dict):
         if thread_pivot.get("cc_drop"):
             reasons.append("thread_pivot:cc_drop")
+        if thread_pivot.get("partial_cc_drop"):
+            reasons.append("thread_pivot:partial_cc_drop")
+        if thread_pivot.get("dormant_revival"):
+            reasons.append("thread_pivot:dormant_revival")
         if thread_pivot.get("participant_shift"):
             reasons.append("thread_pivot:participant_shift")
         if thread_pivot.get("ask_escalation"):
@@ -258,6 +278,16 @@ def evaluate_doubt_gate(
 
     if isinstance(infra_drift, dict) and (infra_drift.get("drift") or infra_drift.get("drifted")):
         reasons.append("infra_drift")
+
+    if isinstance(composite_drift, dict) and composite_drift.get("composite_triggered"):
+        reasons.append("composite_behavioral_drift")
+
+    if isinstance(mailbox_surprise, dict) and mailbox_surprise.get("high_surprise"):
+        s_list = [str(k) for k in (mailbox_surprise.get("surprise_asks") or ()) if k]
+        reasons.append("mailbox_ask_surprise:" + ",".join(s_list) if s_list else "mailbox_ask_surprise")
+
+    if flood_buried_alert:
+        reasons.append("flood_buried_alert_candidate")
 
     abused_saas = facts.get("abused_saas_hosts") or sig.get("abused_saas_hosts")
     if abused_saas and maturity != "mature_two_way":
@@ -690,20 +720,40 @@ class ToolBelt:
                     row_exists = cur.fetchone()
                     if row_exists and _row_values(row_exists)[0]:
                         cur.execute(
-                            """SELECT primary_lang, formality, typical_link_domains,
-                                      typical_attach_types, dkim_domains, dkim_selectors,
-                                      relay_domains, sample_n
-                               FROM dokimasia.sender_style_profile
-                               WHERE mailbox = %s AND addr = %s""",
-                            (self.mailbox, from_addr),
+                            """SELECT EXISTS (
+                                   SELECT 1 FROM pg_catalog.pg_attribute
+                                   WHERE attrelid = to_regclass('dokimasia.sender_style_profile')
+                                     AND attname = 'ask_counts'
+                                     AND NOT attisdropped
+                               )"""
                         )
+                        has_v2_style = bool((_row_values(cur.fetchone() or (False,)))[0])
+                        if has_v2_style:
+                            cur.execute(
+                                """SELECT primary_lang, formality, typical_link_domains,
+                                          typical_attach_types, dkim_domains, dkim_selectors,
+                                          relay_domains, sample_n, ask_counts, mailer_families
+                                   FROM dokimasia.sender_style_profile
+                                   WHERE mailbox = %s AND addr = %s""",
+                                (self.mailbox, from_addr),
+                            )
+                        else:
+                            cur.execute(
+                                """SELECT primary_lang, formality, typical_link_domains,
+                                          typical_attach_types, dkim_domains, dkim_selectors,
+                                          relay_domains, sample_n
+                                   FROM dokimasia.sender_style_profile
+                                   WHERE mailbox = %s AND addr = %s""",
+                                (self.mailbox, from_addr),
+                            )
                         srow = cur.fetchone()
                         if srow:
+                            svals = _row_values(srow)
                             (
                                 p_lang, formality, link_doms, attach_types,
                                 dkim_doms, dkim_sels, relay_doms, sample_n,
-                            ) = _row_values(srow)
-                            out["sender_style_profile"] = {
+                            ) = svals[:8]
+                            sp: dict[str, Any] = {
                                 "primary_lang": str(p_lang or ""),
                                 "formality": str(formality or "unknown"),
                                 "typical_link_domains": list(link_doms or ())[:10],
@@ -712,6 +762,44 @@ class ToolBelt:
                                 "dkim_selectors": list(dkim_sels or ())[:10],
                                 "relay_domains": list(relay_doms or ())[:10],
                                 "sample_n": int(sample_n or 0),
+                            }
+                            if has_v2_style and len(svals) >= 10:
+                                sp["ask_counts"] = dict(svals[8]) if isinstance(svals[8], dict) else {}
+                                sp["mailer_families"] = dict(svals[9]) if isinstance(svals[9], dict) else {}
+                            out["sender_style_profile"] = sp
+            except Exception:
+                _safe_rollback(getattr(self.store, "db", None))
+
+        # 2b. Domain style profile (org-level baseline for non-shared domains)
+        if reg_dom and not baseline.is_shared_sender_domain(reg_dom):
+            try:
+                with self.store.db.cursor() as cur:
+                    cur.execute("SELECT to_regclass('dokimasia.domain_style_profile') IS NOT NULL")
+                    d_exists = cur.fetchone()
+                    if d_exists and _row_values(d_exists)[0]:
+                        cur.execute(
+                            """SELECT typical_link_domains, typical_attach_types,
+                                      dkim_selectors, relay_domains, mailer_families,
+                                      ask_counts, sample_n
+                               FROM dokimasia.domain_style_profile
+                               WHERE mailbox = %s AND registrable_domain = %s""",
+                            (self.mailbox, reg_dom),
+                        )
+                        drow = cur.fetchone()
+                        if drow:
+                            (
+                                d_links, d_attaches, d_sels, d_relays,
+                                d_mfs, d_asks, d_n,
+                            ) = _row_values(drow)
+                            out["domain_style_profile"] = {
+                                "registrable_domain": reg_dom,
+                                "typical_link_domains": list(d_links or ())[:10],
+                                "typical_attach_types": list(d_attaches or ())[:10],
+                                "dkim_selectors": list(d_sels or ())[:10],
+                                "relay_domains": list(d_relays or ())[:10],
+                                "mailer_families": dict(d_mfs) if isinstance(d_mfs, dict) else {},
+                                "ask_counts": dict(d_asks) if isinstance(d_asks, dict) else {},
+                                "sample_n": int(d_n or 0),
                             }
             except Exception:
                 _safe_rollback(getattr(self.store, "db", None))
@@ -743,6 +831,23 @@ class ToolBelt:
                             }
             except Exception:
                 _safe_rollback(getattr(self.store, "db", None))
+
+        # 4. Mailbox behavioral profile (auto-learned 90-day role & baseline norms)
+        try:
+            from . import tone as _tone
+            mb_prof = _tone.load_mailbox_profile(self.store, self.mailbox)
+            if isinstance(mb_prof, dict) and int(mb_prof.get("total_mails") or 0) > 0:
+                out["mailbox_profile"] = {
+                    "derived_archetype": str(mb_prof.get("derived_archetype") or "low_volume"),
+                    "total_mails": int(mb_prof.get("total_mails") or 0),
+                    "cold_rate": mb_prof.get("cold_rate"),
+                    "two_way_ratio": mb_prof.get("two_way_ratio"),
+                    "intent_dist": dict(mb_prof.get("intent_dist") or {}),
+                    "ask_rate_by_type": dict(mb_prof.get("ask_rate_by_type") or {}),
+                    "distinct_senders_15m_p95": mb_prof.get("distinct_senders_15m_p95"),
+                }
+        except Exception:
+            _safe_rollback(getattr(self.store, "db", None))
 
         return out
 

@@ -135,6 +135,16 @@ class FloorPortalFixture(DecisionFixture):
         super().setUp()
         self.query('TRUNCATE mail, escalations, payment_anchors, ledger_correspondents, '
                    'ledger_own_domain_floor, campaign_observations, shared_campaigns, flag_deepening RESTART IDENTITY CASCADE')
+        extra = [
+            tbl for tbl in (
+                'thread_state', 'contact_identity_graph', 'sender_style_profile',
+                'domain_style_profile', 'mailbox_profile', 'mailbox_flood_state',
+                'sender_infra',
+            )
+            if self.query("SELECT to_regclass(%s) IS NOT NULL", (tbl,))[0][0]
+        ]
+        if extra:
+            self.query('TRUNCATE ' + ', '.join(extra) + ' RESTART IDENTITY CASCADE')
         from dokimasia.store import Store
         self.s = Store(self.admin.dsn)
         self.addCleanup(self.s.close)

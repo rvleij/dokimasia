@@ -99,6 +99,11 @@ def apply_pending(
             log.warning("card intent error (%s); left pending", type(exc).__name__)
             out["failed"] += 1
             continue
+        if row.get("action") == "unflag_restore" and outcome in ("applied", "skipped"):
+            try:
+                _apply_valid_approval_learning(conn, row, outcome=outcome)
+            except Exception as exc:
+                log.warning("valid approval learning unavailable (%s)", type(exc).__name__)
         out[outcome] = out.get(outcome, 0) + 1
     return out
 
@@ -407,6 +412,140 @@ def _unflag_restore(
     if reason in {"no_flags", "not_dokimasia_owned", "not_quarantine_folder", "forbidden_source"}:
         return _skip(conn, row, reason)
     return _fail(conn, row, reason)
+
+
+def _apply_valid_approval_learning(conn, row: dict, *, outcome: str = "applied") -> bool:
+    """Closed-loop human review_valid learning inside the daemon's writer role (fail-open).
+
+    Strictly gated on DMARC=pass, zero hard hits, zero review veto, and valid human
+    choice (`review_valid` or contextual valid choices). Never grants write privileges
+    to `dokimasia_cards`.
+    """
+    if not _is_pg(conn):
+        return False
+    import json as _json
+    from . import conversation as conv_mod, review_feedback
+
+    mailbox = str(row.get("mailbox") or "").strip().lower()
+    addr = str(row.get("addr") or "").strip().lower()
+    uid = int(row.get("uid") or 0)
+    uv = int(row.get("uidvalidity") or 0)
+    mid = str(row.get("mid") or "").strip()
+    nonce = str(row.get("nonce") or "").strip()
+    if not mailbox:
+        return False
+
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            if outcome == "skipped" and nonce:
+                cur.execute(
+                    "SELECT result, skip_reason FROM card_action WHERE nonce=%s",
+                    (nonce,),
+                )
+                ca = cur.fetchone()
+                if not ca or ca.get("result") != "skipped" or ca.get("skip_reason") not in {
+                    "no_flags", "gone", "not_dokimasia_owned",
+                }:
+                    return False
+
+            # If decision_review_result exists and recorded a choice for this mail, verify it is a valid approval.
+            if uv > 0 and uid > 0:
+                cur.execute(
+                    "SELECT to_regclass('decision_review_result') IS NOT NULL AS r_ok, "
+                    "to_regclass('decision') IS NOT NULL AS d_ok"
+                )
+                tbls = cur.fetchone() or {}
+                if tbls.get("r_ok") and tbls.get("d_ok"):
+                    cur.execute(
+                        """SELECT r.choice
+                        FROM decision_review_result r
+                        JOIN decision d ON d.id = r.decision_id
+                        WHERE lower(d.mailbox) = %s AND d.kind = 'mail' AND d.source = %s
+                        ORDER BY r.decided_at DESC, r.decision_id DESC
+                        LIMIT 1""",
+                        (mailbox, f"{uv}:{uid}"),
+                    )
+                    drr = cur.fetchone()
+                    if drr:
+                        valid_choices = {"review_valid", *review_feedback.CONTEXTUAL_VALID_CHOICES}
+                        if str(drr.get("choice") or "") not in valid_choices:
+                            return False
+
+            cur.execute("SELECT to_regclass('dokimasia.mail') IS NOT NULL AS ok")
+            if not (cur.fetchone() or {}).get("ok"):
+                return False
+
+            mail_row = None
+            if uv > 0 and uid > 0:
+                cur.execute(
+                    """SELECT from_addr, decision_evidence
+                    FROM dokimasia.mail
+                    WHERE lower(mailbox) = %s AND uidvalidity = %s AND uid = %s""",
+                    (mailbox, uv, uid),
+                )
+                mail_row = cur.fetchone()
+            if not mail_row and mid:
+                cur.execute(
+                    """SELECT from_addr, decision_evidence
+                    FROM dokimasia.mail
+                    WHERE lower(mailbox) = %s AND message_id = %s
+                    ORDER BY first_seen DESC LIMIT 1""",
+                    (mailbox, mid),
+                )
+                mail_row = cur.fetchone()
+            if not mail_row:
+                return False
+
+            if not addr:
+                addr = str(mail_row.get("from_addr") or "").strip().lower()
+            raw_ev = mail_row.get("decision_evidence")
+            ev = _json.loads(raw_ev) if isinstance(raw_ev, str) and raw_ev.strip().startswith("{") else (
+                raw_ev if isinstance(raw_ev, dict) else {}
+            )
+            if not isinstance(ev, dict):
+                return False
+            if ev.get("hard") or (ev.get("review_profile") or {}).get("veto"):
+                return False
+
+            did_any = False
+            style_snap = ev.get("style_snapshot")
+            if addr and isinstance(style_snap, dict) and style_snap.get("dmarc_pass") is True:
+                if conv_mod.apply_human_approval_profile(conn, mailbox, addr, style_snap):
+                    did_any = True
+
+            turn_snap = ev.get("thread_turn_snapshot")
+            if (
+                isinstance(turn_snap, dict)
+                and not turn_snap.get("participant_shift")
+                and str(turn_snap.get("dmarc") or "").lower() != "fail"
+            ):
+                conn_proxy = type("_ConnStore", (), {"db": conn})()
+                conv_mod.record_thread_turn(
+                    conn_proxy,
+                    mailbox,
+                    message_id=str(turn_snap.get("message_id") or mid),
+                    refs=list(turn_snap.get("refs") or ()),
+                    subject_key_text=str(turn_snap.get("subject_key_text") or ""),
+                    from_addr=str(turn_snap.get("from_addr") or addr),
+                    reply_to_domain=str(turn_snap.get("reply_to_domain") or ""),
+                    cc_addrs=list(turn_snap.get("cc_addrs") or ()),
+                    asks_for=turn_snap.get("asks_for") if isinstance(turn_snap.get("asks_for"), dict) else None,
+                    initiated_by=str(turn_snap.get("initiated_by") or "external"),
+                    has_external_links=bool(turn_snap.get("has_external_links")),
+                    has_attachments=bool(turn_snap.get("has_attachments")),
+                )
+                did_any = True
+
+            if did_any:
+                log.info("closed-loop valid approval learning applied mailbox=%s addr=%s", mailbox, addr)
+            return did_any
+    except Exception:
+        try:
+            if not getattr(conn, "autocommit", False):
+                conn.rollback()
+        except Exception:
+            pass
+        return False
 
 
 def _select_quiet(box, folder: str) -> bool:

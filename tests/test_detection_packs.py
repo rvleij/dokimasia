@@ -464,9 +464,9 @@ class CliIntegrationTests(unittest.TestCase):
         self.assertEqual(report["attack_recall"], 1.0)
         self.assertEqual(report["benign_hard_fp"], 0)
         self.assertEqual(report["attack_caught"], report["attack_count"])
-        self.assertEqual(report["attack_count"], 14)
-        self.assertEqual(report["benign_count"], 6)
-        self.assertEqual(report["corpus_count"], 20)
+        self.assertEqual(report["attack_count"], 20)
+        self.assertEqual(report["benign_count"], 8)
+        self.assertEqual(report["corpus_count"], 28)
         self.assertTrue(report["pack_stats"]["covers_legacy_abused_saas"])
         self.assertTrue(report["pack_stats"]["all_tactics_soft"])
 
@@ -489,7 +489,7 @@ class CliIntegrationTests(unittest.TestCase):
             written = json.loads(out_file.read_text(encoding="utf-8"))
             self.assertEqual(written["attack_recall"], 1.0)
             self.assertEqual(written["benign_hard_fp"], 0)
-            self.assertEqual(len(written["cases"]), 20)
+            self.assertEqual(len(written["cases"]), 28)
 
 
 if __name__ == "__main__":

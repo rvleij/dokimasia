@@ -1,0 +1,572 @@
+"""Unit tests for Wave 2 Behavioral Profiling v2 portal observability & weekly calibration."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import importlib.util
+from pathlib import Path
+import sys
+import time
+import unittest
+
+from psycopg2.errors import UndefinedColumn
+
+from dokimasia import i18n, portal_pages, portal_read
+from dokimasia.i18n import en as i18n_en
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+
+def _load_weekly_report():
+    path = ROOT / "scripts" / "weekly_calibration_report.py"
+    spec = importlib.util.spec_from_file_location("weekly_calibration_report", path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+    return mod
+
+
+wcr = _load_weekly_report()
+
+
+class _FakeCursor:
+    """Read-only mock cursor simulating pre-004 and post-004 PostgreSQL schemas."""
+
+    def __init__(self, handler):
+        self._handler = handler
+        self._rows: list[dict] = []
+        self.executed: list[tuple[str, tuple]] = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+    def execute(self, sql: str, params=()):
+        sql_s = " ".join(str(sql).split())
+        self.executed.append((sql_s, tuple(params) if params else ()))
+        upper = sql_s.upper()
+        if (
+            upper.startswith("SAVEPOINT")
+            or upper.startswith("RELEASE SAVEPOINT")
+            or upper.startswith("ROLLBACK TO SAVEPOINT")
+            or upper.startswith("SET TRANSACTION")
+        ):
+            self._rows = []
+            return
+        # Enforce strict read-only invariant for portal_read & weekly calibration
+        for forbidden in ("INSERT ", "UPDATE ", "DELETE ", "ALTER ", "DROP ", "TRUNCATE "):
+            if forbidden in upper:
+                raise AssertionError(f"Unexpected write SQL executed: {sql_s}")
+        result = self._handler(sql_s, tuple(params) if params else ())
+        self._rows = list(result) if result is not None else []
+
+    def fetchall(self):
+        return list(self._rows)
+
+    def fetchone(self):
+        return self._rows[0] if self._rows else None
+
+
+class _FakeConn:
+    def __init__(self, handler):
+        self._handler = handler
+        self.cursors: list[_FakeCursor] = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+    def cursor(self, cursor_factory=None):
+        cur = _FakeCursor(self._handler)
+        self.cursors.append(cur)
+        return cur
+
+
+class PortalProfilesV2RenderingTests(unittest.TestCase):
+    def test_signal_labels_fallback_covers_all_v2_codes(self):
+        en_codes = set(i18n_en.STRINGS["SIGNAL_LABELS"].keys())
+        self.assertTrue(en_codes.issubset(set(portal_pages.SIGNAL_LABELS.keys())))
+        for code in (
+            "thread_dormant_revival",
+            "thread_partial_cc_drop",
+            "thread_channel_shift",
+            "composite_behavioral_drift",
+            "sender_first_time_sensitive_ask",
+            "mailbox_ask_surprise",
+            "callback_phishing_candidate",
+            "flood_buried_alert_candidate",
+            "ocr_lookalike_domain",
+            "ocr_link_host",
+        ):
+            self.assertIn(code, portal_pages.SIGNAL_LABELS)
+            self.assertIn(code, wcr.SIGNAL_LABELS)
+
+    def test_learning_renders_archetype_badge_two_way_ratio_and_top3_intents_localized(self):
+        data = {
+            "summary": {"total": 40, "domains": 12, "trusted": 3, "blocked": 1},
+            "profiles": [
+                {
+                    "mailbox": "robin@example.com",
+                    "window_days": 90,
+                    "total_mails": 240,
+                    "cold_rate": 0.42,
+                    "two_way_ratio": 0.64,
+                    "derived_archetype": "high_cold_support",
+                    "primary_langs": {"nl": 0.7, "en": 0.3},
+                    "intent_dist": {
+                        "invoice": 0.41,
+                        "personal": 0.28,
+                        "notification": 0.19,
+                        "newsletter/marketing": 0.08,
+                        "healthcare": 0.04,
+                    },
+                    "top_link_domains": ["example.org", "<script>bad()</script>"],
+                },
+            ],
+            "flood_status": [],
+            "contacts": [],
+            "infra": [],
+            "personal_tactics": [],
+            "public_tactics": [],
+            "payment_anchors": [],
+            "trusted_link_hosts": [],
+            "trusted_sister_domains": [],
+        }
+
+        with i18n.use_language("en"):
+            html_en = portal_pages.learning(data, ["robin"], "")
+            self.assertIn("Auto-learned profile", html_en)
+            self.assertIn("High-cold / support mailbox", html_en)
+            self.assertIn("Two-way ratio", html_en)
+            self.assertIn("64%", html_en)
+            self.assertIn("Top intents", html_en)
+            self.assertIn("invoice 41%", html_en)
+            self.assertIn("personal 28%", html_en)
+            self.assertIn("notification 19%", html_en)
+            # Only top 3 intents displayed
+            self.assertNotIn("newsletter/marketing 8%", html_en)
+            self.assertNotIn("healthcare 4%", html_en)
+            # XSS escaped
+            self.assertNotIn("<script>bad()</script>", html_en)
+            self.assertIn("&lt;script&gt;", html_en)
+
+        with i18n.use_language("nl"):
+            html_nl = portal_pages.learning(data, ["robin"], "")
+            self.assertIn("Automatisch geleerd profiel", html_nl)
+            self.assertIn("Support- / veel-koud-contact mailbox", html_nl)
+            self.assertIn("Tweerichtingsratio", html_nl)
+            self.assertIn("Hoofdintenties", html_nl)
+            self.assertIn("factuur 41%", html_nl)
+            self.assertIn("persoonlijk 28%", html_nl)
+            self.assertIn("melding/notificatie 19%", html_nl)
+
+        with i18n.use_language("de"):
+            html_de = portal_pages.learning(data, ["robin"], "")
+            self.assertIn("Support- / Erstkontakt-Postfach", html_de)
+            self.assertIn("64%", html_de)
+
+    def test_learning_renders_pre004_legacy_profile_cleanly(self):
+        legacy_data = {
+            "summary": {"total": 5, "domains": 2, "trusted": 0, "blocked": 0},
+            "profiles": [
+                {
+                    "mailbox": "robin@example.com",
+                    "window_days": 90,
+                    "total_mails": 15,
+                    "cold_rate": 0.2,
+                    "primary_langs": {"en": 1.0},
+                    "top_link_domains": ["example.org"],
+                }
+            ],
+            "contacts": [],
+            "infra": [],
+            "personal_tactics": [],
+            "public_tactics": [],
+            "payment_anchors": [],
+            "trusted_link_hosts": [],
+            "trusted_sister_domains": [],
+        }
+        with i18n.use_language("en"):
+            html = portal_pages.learning(legacy_data, ["robin"], "")
+            self.assertIn("Cold contact:", html)
+            self.assertIn("20%", html)
+            self.assertNotIn("Auto-learned profile", html)
+            self.assertNotIn("Two-way ratio", html)
+            self.assertNotIn("Top intents", html)
+            self.assertNotIn('id="flood-status-urgent"', html)
+            self.assertNotIn('class="panel urgent-banner"', html)
+
+    def test_flood_banner_renders_only_for_active_floods(self):
+        active_row = {
+            "mailbox": "robin@example.com",
+            "active_since": datetime(2026, 12, 12, 10, 0, tzinfo=timezone.utc),
+            "is_active": True,
+            "peak_distinct_15m": 87,
+            "suppressed_count": 19,
+        }
+        inactive_row = {
+            "mailbox": "robin@example.com",
+            "is_active": False,
+            "peak_distinct_15m": 40,
+            "suppressed_count": 5,
+        }
+        self.assertEqual(portal_pages.flood_banner([]), "")
+        self.assertEqual(portal_pages.flood_banner([inactive_row]), "")
+
+        with i18n.use_language("en"):
+            banner = portal_pages.flood_banner([inactive_row, active_row])
+            self.assertIn('class="panel urgent-banner"', banner)
+            self.assertIn('role="alert"', banner)
+            self.assertIn("Active email-bombing flood", banner)
+            self.assertIn("peak 87 distinct new senders / 15 min", banner)
+            self.assertIn("19 low-priority alerts suppressed", banner)
+            self.assertNotIn("peak 40", banner)
+
+            learn_html = portal_pages.learning(
+                {"summary": {}, "profiles": [], "flood_status": [active_row], "contacts": []},
+                ["robin"],
+                "",
+            )
+            self.assertIn('class="panel urgent-banner"', learn_html)
+            self.assertIn("peak 87 distinct new senders / 15 min", learn_html)
+
+        with i18n.use_language("nl"):
+            banner_nl = portal_pages.flood_banner([active_row])
+            self.assertIn("Actieve e-mailvloed", banner_nl)
+            self.assertIn("piek 87 unieke nieuwe afzenders / 15 min", banner_nl)
+            self.assertIn("19 lage meldingen gedempt", banner_nl)
+
+    def test_measured_evidence_summary_and_mail_detail_render_all_v2_chips(self):
+        measured = {
+            "display_risk": {"auth": {"spf": "pass", "dkim": "pass", "dmarc": "pass"}, "spam_score": 1.2},
+            "signal_codes": [
+                "callback_phishing_candidate",
+                "composite_behavioral_drift",
+                "ocr_link_host",
+                "ocr_lookalike_domain",
+                "thread_dormant_revival",
+                "thread_partial_cc_drop",
+                "sender_first_time_sensitive_ask",
+                "mailbox_ask_surprise",
+            ],
+            "callback_phishing": {"matched": True, "cue_hits": ["auto_renewal", "<b>call_now</b>"]},
+            "composite_drift": {"drifted": True, "cues": ["mailer_shift", "greeting_shift"]},
+            "ocr_link_hosts": ["login-check.evil.test"],
+            "ocr_lookalike_domains": ["ing-veilig.evil.test"],
+        }
+        with i18n.use_language("en"):
+            summary_html = portal_pages.measured_evidence_summary(
+                {"model_verdict": "suspicious", "evidence": measured},
+                include_verdict=False,
+                include_gate=False,
+            )
+            self.assertIn("Callback phishing (TOAD)", summary_html)
+            self.assertIn("Linkless callback lure", summary_html)
+            self.assertIn("Image / scanned PDF OCR", summary_html)
+            self.assertIn("OCR link/text inspected", summary_html)
+            self.assertIn("Lookalike domain in image OCR", summary_html)
+            self.assertIn("External link in image OCR", summary_html)
+            self.assertIn("ing-veilig.evil.test", summary_html)
+            self.assertIn("login-check.evil.test", summary_html)
+            self.assertIn("Composite drift", summary_html)
+            self.assertIn("Multi-signal drift", summary_html)
+            self.assertIn("Dormant thread revived", summary_html)
+            self.assertIn("Thread Cc partially removed", summary_html)
+            self.assertIn("First-time sensitive ask from contact", summary_html)
+            self.assertIn("Unusual ask for this mailbox", summary_html)
+            # XSS escaped
+            self.assertNotIn("<b>call_now</b>", summary_html)
+            self.assertIn("&lt;b&gt;call_now&lt;/b&gt;", summary_html)
+
+            # V2-only evidence dict (where base dp._measured_summary returns '') still renders section
+            v2_only = portal_pages.measured_evidence_summary(
+                {"evidence": {"signal_codes": ["callback_phishing_candidate"]}},
+            )
+            self.assertIn('class="panel measured"', v2_only)
+            self.assertIn("Linkless callback lure", v2_only)
+
+            # Full mail_detail renders v2 quick checks + style_profile ask_counts & mailer_families
+            row = {
+                "mailbox": "robin@example.com",
+                "uidvalidity": 1,
+                "uid": 42,
+                "first_seen": time.time() - 60,
+                "from_addr": "sender@vendor.example",
+                "from_domain": "vendor.example",
+                "subject": "Urgent invoice update",
+                "verdict": "suspicious",
+                "confidence": 0.91,
+                "category": "phishing",
+                "model": "test-model",
+                "latency_ms": 120,
+                "measured": measured,
+                "style_profile": {
+                    "primary_lang": "en",
+                    "formality": "formal",
+                    "typical_attach_types": ["pdf"],
+                    "ask_counts": {"payment": 3},
+                    "mailer_families": {"microsoft_365": 5},
+                    "sample_n": 6,
+                },
+            }
+            detail_html = portal_pages.mail_detail(row, ["robin"], "")
+            self.assertIn("Linkless callback lure", detail_html)
+            self.assertIn("Dormant thread revived", detail_html)
+            self.assertIn("payment (3)", detail_html)
+            self.assertIn("microsoft_365", detail_html)
+
+            # Short line in mail_stream surfaces v2 signals too
+            short_line = portal_pages._short_measured_line(measured)
+            self.assertIn("Linkless callback lure", short_line)
+
+
+class PortalReadProfilesV2FallbackTests(unittest.TestCase):
+    def test_learning_and_overview_read_v2_views_when_present(self):
+        def handler(sql: str, params: tuple):
+            if "to_regclass(%s)" in sql:
+                return [{"ok": params[0] in ("portal_mailbox_profiles", "portal_flood_status")}]
+            if "FROM portal_mailbox_profiles" in sql:
+                return [{
+                    "mailbox": "robin@example.com",
+                    "window_days": 90,
+                    "total_mails": 150,
+                    "cold_rate": 0.35,
+                    "freemail_cold_rate": 0.12,
+                    "primary_langs": {"nl": 0.8},
+                    "top_link_domains": ["example.nl"],
+                    "intent_dist": {"invoice": 0.5, "personal": 0.3},
+                    "ask_rate_by_type": {"payment": 0.2},
+                    "attach_type_dist": {"pdf": 0.7},
+                    "two_way_ratio": 0.55,
+                    "user_initiation_rate": 0.25,
+                    "distinct_senders_15m_p95": 4.0,
+                    "hourly_arrivals_p95": 12.0,
+                    "derived_archetype": "transactional_billing",
+                    "computed_at": datetime(2026, 12, 12, tzinfo=timezone.utc),
+                }]
+            if "FROM portal_flood_status" in sql:
+                return [{
+                    "mailbox": "robin@example.com",
+                    "active_since": datetime(2026, 12, 12, 11, 0, tzinfo=timezone.utc),
+                    "expires_at": datetime(2026, 12, 12, 12, 0, tzinfo=timezone.utc),
+                    "is_active": True,
+                    "last_alert_at": None,
+                    "peak_distinct_15m": 64,
+                    "baseline_p95": 4.0,
+                    "suppressed_count": 11,
+                    "updated_at": datetime(2026, 12, 12, 11, 5, tzinfo=timezone.utc),
+                }]
+            if "FROM contact WHERE mailbox = ANY(%s)" in sql:
+                return [{"total": 0, "trusted": 0, "blocked": 0, "domains": 0}]
+            return []
+
+        conn = _FakeConn(handler)
+        data = portal_read.learning_overview(conn, ["robin"])
+        self.assertEqual(len(data["profiles"]), 1)
+        prof = data["profiles"][0]
+        self.assertEqual(prof["derived_archetype"], "transactional_billing")
+        self.assertEqual(prof["freemail_cold_rate"], 0.12)
+        self.assertEqual(prof["two_way_ratio"], 0.55)
+        self.assertEqual(prof["user_initiation_rate"], 0.25)
+        self.assertEqual(prof["intent_dist"], {"invoice": 0.5, "personal": 0.3})
+        self.assertEqual(prof["ask_rate_by_type"], {"payment": 0.2})
+        self.assertEqual(prof["attach_type_dist"], {"pdf": 0.7})
+        self.assertEqual(prof["distinct_senders_15m_p95"], 4.0)
+        self.assertEqual(len(data["flood_status"]), 1)
+        self.assertTrue(data["flood_status"][0]["is_active"])
+        self.assertEqual(data["flood_status"][0]["peak_distinct_15m"], 64)
+
+        cur = _FakeCursor(handler)
+        ov = portal_read.overview_agent_summary(cur, ["robin@example.com"])
+        self.assertEqual(len(ov["flood_status"]), 1)
+        self.assertEqual(ov["flood_status"][0]["suppressed_count"], 11)
+
+    def test_pre004_fallback_for_profiles_flood_and_mail_detail_style_profile(self):
+        def handler(sql: str, params: tuple):
+            if "to_regclass(%s)" in sql:
+                return [{"ok": False}]
+            if "FROM portal_mailbox_profiles" in sql or "FROM portal_flood_status" in sql:
+                raise AssertionError("Must not query 004 views when to_regclass is NULL")
+            if "FROM mailbox_profile" in sql:
+                return [{
+                    "mailbox": "robin@example.com",
+                    "window_days": 90,
+                    "total_mails": 42,
+                    "cold_rate": 0.1,
+                    "primary_langs": {"nl": 1.0},
+                    "top_link_domains": ["legacy.nl"],
+                    "computed_at": None,
+                }]
+            if "FROM portal_mail_stream" in sql:
+                return [{
+                    "mailbox": "robin@example.com",
+                    "uidvalidity": 1,
+                    "uid": 7,
+                    "first_seen": 1700000000.0,
+                    "from_addr": "alice@vendor.nl",
+                    "from_domain": "vendor.nl",
+                    "subject": "Legacy test",
+                    "verdict": "safe",
+                    "confidence": 0.9,
+                    "category": "personal",
+                    "model": "m",
+                    "latency_ms": 50,
+                    "decision_id": None,
+                    "decision_status": None,
+                    "decision_choice": None,
+                    "measured": {},
+                }]
+            if "FROM sender_style_profile" in sql and "WHERE mailbox = %s AND addr = %s" in sql:
+                if "ask_counts" in sql:
+                    raise UndefinedColumn('column "ask_counts" does not exist')
+                return [{
+                    "primary_lang": "nl",
+                    "formality": "informal",
+                    "typical_link_domains": ["vendor.nl"],
+                    "typical_attach_types": ["pdf"],
+                    "dkim_domains": ["vendor.nl"],
+                    "relay_domains": ["mail.vendor.nl"],
+                    "sample_n": 4,
+                    "updated_at": None,
+                }]
+            if "FROM contact WHERE mailbox = ANY(%s)" in sql:
+                return [{"total": 0, "trusted": 0, "blocked": 0, "domains": 0}]
+            return []
+
+        conn = _FakeConn(handler)
+        learn = portal_read.learning_overview(conn, ["robin"])
+        self.assertEqual(len(learn["profiles"]), 1)
+        self.assertEqual(learn["profiles"][0]["total_mails"], 42)
+        self.assertNotIn("derived_archetype", learn["profiles"][0])
+        self.assertEqual(learn["flood_status"], [])
+
+        cur = _FakeCursor(handler)
+        ov = portal_read.overview_agent_summary(cur, ["robin@example.com"])
+        self.assertEqual(ov["flood_status"], [])
+
+        det = portal_read.mail_detail(conn, ["robin"], "robin", 1, 7)
+        self.assertIsNotNone(det)
+        self.assertEqual(det["style_profile"]["primary_lang"], "nl")
+        self.assertEqual(det["style_profile"]["sample_n"], 4)
+        self.assertNotIn("ask_counts", det["style_profile"])
+
+    def test_mail_detail_returns_v2_style_profile_columns_when_present(self):
+        def handler(sql: str, params: tuple):
+            if "FROM portal_mail_stream" in sql:
+                return [{
+                    "mailbox": "robin@example.com",
+                    "uidvalidity": 1,
+                    "uid": 8,
+                    "first_seen": 1700000000.0,
+                    "from_addr": "alice@vendor.nl",
+                    "from_domain": "vendor.nl",
+                    "subject": "V2 style test",
+                    "verdict": "safe",
+                    "confidence": 0.9,
+                    "category": "personal",
+                    "model": "m",
+                    "latency_ms": 50,
+                    "decision_id": None,
+                    "decision_status": None,
+                    "decision_choice": None,
+                    "measured": {},
+                }]
+            if "FROM sender_style_profile" in sql and "ask_counts" in sql:
+                return [{
+                    "primary_lang": "en",
+                    "formality": "formal",
+                    "typical_link_domains": ["vendor.nl"],
+                    "typical_attach_types": ["pdf"],
+                    "dkim_domains": ["vendor.nl"],
+                    "relay_domains": ["mail.vendor.nl"],
+                    "ask_counts": {"payment": 2},
+                    "mailer_families": {"apple_mail": 4},
+                    "sample_n": 6,
+                    "updated_at": None,
+                }]
+            return []
+
+        conn = _FakeConn(handler)
+        det = portal_read.mail_detail(conn, ["robin"], "robin", 1, 8)
+        self.assertIsNotNone(det)
+        self.assertEqual(det["style_profile"]["ask_counts"], {"payment": 2})
+        self.assertEqual(det["style_profile"]["mailer_families"], {"apple_mail": 4})
+
+
+class WeeklyCalibrationProfilesV2Tests(unittest.TestCase):
+    def test_build_report_aggregates_profiles_v2_and_zero_pii_summary(self):
+        def handler(sql: str, params: tuple):
+            if "SELECT to_regclass(%s) IS NOT NULL AS ok" in sql:
+                return [{"ok": params[0] in ("dokimasia.mailbox_profile", "dokimasia.mailbox_flood_state")}]
+            if "FROM pg_attribute" in sql:
+                return [{"ok": params == ("dokimasia.mailbox_profile", "derived_archetype")}]
+            if "FROM dokimasia.mailbox_profile" in sql:
+                return [
+                    {"archetype": "high_cold_support", "n": 1},
+                    {"archetype": "personal_general", "n": 3},
+                ]
+            if "FROM dokimasia.mailbox_flood_state" in sql:
+                return [{"active_floods": 1, "total_flood_suppressed": 14}]
+            return []
+
+        conn = _FakeConn(handler)
+        now = datetime(2026, 12, 12, 12, 0, tzinfo=timezone.utc).timestamp()
+        rep = wcr.build_report(conn, now=now)
+        mp2 = rep["mailbox_profiles_v2"]
+        self.assertEqual(
+            mp2,
+            {
+                "archetype_counts": {"high_cold_support": 1, "personal_general": 3},
+                "active_floods": 1,
+                "total_flood_suppressed": 14,
+            },
+        )
+        # Strictly zero PII in report['mailbox_profiles_v2']
+        self.assertNotIn("@", str(mp2))
+
+        # Test EN, NL, DE summaries + defense against poisoned non-allowlisted archetype key
+        rep["mailbox_profiles_v2"]["archetype_counts"]["victim@secret.test"] = 99
+        for lang, expected in (
+            ("en", "Profiles v2: high_cold_support 1 · personal_general 3 · active floods 1 (14 suppressed)"),
+            ("nl", "Profielen v2: high_cold_support 1 · personal_general 3 · actieve vloeden 1 (14 gedempt)"),
+            ("de", "Profile v2: high_cold_support 1 · personal_general 3 · aktive Fluten 1 (14 gedämpft)"),
+        ):
+            with i18n.use_language(lang):
+                summary = wcr.format_matrix_summary(rep, lang=lang)
+                self.assertIn(expected, summary)
+                self.assertNotIn("victim@secret.test", summary)
+                self.assertNotIn("@", summary)
+                self.assertTrue(wcr.is_privacy_safe_summary(summary), summary)
+
+        # Phone numbers are rejected by privacy validator
+        sample_ok = wcr.format_matrix_summary(rep, lang="en")
+        self.assertFalse(wcr.is_privacy_safe_summary(sample_ok + "\nCall +31 6 12345678"))
+
+    def test_build_report_fails_open_on_pre004_schema(self):
+        def handler(sql: str, params: tuple):
+            if "SELECT to_regclass(%s) IS NOT NULL AS ok" in sql:
+                return [{"ok": params[0] == "dokimasia.mailbox_profile"}]
+            if "FROM pg_attribute" in sql:
+                return [{"ok": False}]
+            if "FROM dokimasia.mailbox_profile" in sql or "FROM dokimasia.mailbox_flood_state" in sql:
+                raise AssertionError("Should not query missing 004 column/table")
+            return []
+
+        conn = _FakeConn(handler)
+        rep = wcr.build_report(conn, now=datetime(2026, 12, 12, 12, 0, tzinfo=timezone.utc).timestamp())
+        self.assertEqual(
+            rep["mailbox_profiles_v2"],
+            {"archetype_counts": {}, "active_floods": 0, "total_flood_suppressed": 0},
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+from tests.instance_fixture import module_hooks as _inst_hooks
+setUpModule, tearDownModule = _inst_hooks()

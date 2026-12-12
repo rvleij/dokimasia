@@ -22,12 +22,12 @@ The mailbox daemon keeps its standard non-root user, dropped capabilities, and d
 No in-process parsing fallback is allowed. Any extractor error or timeout is recorded as an explicit coverage gap (`sandbox_failed` / non-`ok` status), never treated as a clean result.
 
 Supported formats inside the offline `network_mode: none` + `bubblewrap` sandbox (`dokimasia/attachment_worker.py`):
-- **PDF:** text extraction, QR code decoding, and PDF URI link annotations.
-- **Images (`PNG`/`JPEG`):** QR code decoding.
+- **PDF:** text extraction, QR code decoding, PDF URI link annotations, and offline Tesseract OCR (`eng`/`nld`/`deu`) fallback on scanned/image-only pages (up to `MAX_OCR_PAGES = 2`, capped at `MAX_OCR_TEXT = 8_000` chars).
+- **Images (`PNG`/`JPEG`):** QR code decoding and offline Tesseract OCR (`eng`/`nld`/`deu`, downscaled to `MAX_OCR_EDGE = 2400` px, capped at `MAX_OCR_TEXT = 8_000` chars and `OCR_TIMEOUT_S = 3` s, piped via `stdin`/`stdout` with `OMP_THREAD_LIMIT=1` and `RLIMIT_FSIZE = 0` — zero temporary files).
 - **Office Open XML (`docx`/`xlsx`/`pptx`):** text extraction plus `.rels` relationship inspection separating remote external templates (`active_content` hard floor) from external hyperlinks (`external_resource` + `link_hosts`), bounded at `MAX_XML_NODES = 10_000`.
 - **Vector & calendar files (`.svg`, `.ics`):** static extraction of `.svg` `<script>` / event-handler / `<foreignObject>` / external links (bounded at `MAX_XML_NODES = 10_000`) and `.ics` external URLs.
 
-Legacy binary Office formats (`.doc`/`.xls`/`.ppt`), OCR, dynamic macro/binary execution, and encrypted payloads are intentionally not parsed. Extracted IBANs use the same ISO 7064 mod-97 checksum validation and mailbox/sender-specific explicitly verified payment anchors; passive observations never create anchors. Payment floors and escalation rules remain unchanged, including flag-in-place protection when the LLM classifies an email as `safe`.
+Legacy binary Office formats (`.doc`/`.xls`/`.ppt`), dynamic macro/binary execution, and encrypted payloads are intentionally not parsed. Extracted IBANs (including those recovered via offline OCR) use the same ISO 7064 mod-97 checksum validation and mailbox/sender-specific explicitly verified payment anchors; passive observations never create anchors. Payment floors and escalation rules remain unchanged, including flag-in-place protection when the LLM classifies an email as `safe`.
 
 ### AppArmor & Unprivileged User Namespaces (Ubuntu 24.04+)
 
@@ -39,7 +39,7 @@ In attested operator deployments (`dokimasia.integrity`), the extractor is attes
 
 ## Retention & Rollback
 
-No raw attachment bytes, extracted attachment text, or attachment-only raw IBANs are persisted. No raw attachment text enters LLM prompts or logs. Only minimal metadata (source, hash, index, status, and payment-deviation/link-host evidence) follows standard incident retention.
+No raw attachment bytes, extracted attachment text, raw OCR text, or attachment-only raw IBANs are persisted to PostgreSQL (`durable_payment()` strips attachment IBANs, amounts, and due dates). Any bounded `ocr_text_excerpt` (max `4_000` chars) returned in `findings` is strictly transient in-memory for Phase-1 signal/TOAD inspection and is never persisted to PostgreSQL or logs. Only minimal metadata (source, hash, index, status, and payment-deviation/link-host evidence) follows standard incident retention.
 
 To disable extraction safely:
 1. Set `attachment_extractor = false` in `config/instance.toml` (and unset `DOKIMASIA_ATTACHMENT_EXTRACTION` / stop passing `--profile attachments`), then recreate the daemon container (`docker compose up -d`).
@@ -48,4 +48,4 @@ To disable extraction safely:
 
 ## Test Verification
 
-Unit and sandbox integration tests cover the extractor boundary in [`tests/test_attachment_channel.py`](../tests/test_attachment_channel.py), [`tests/test_attachment_payment.py`](../tests/test_attachment_payment.py), [`tests/test_attachment_deep_sandbox.py`](../tests/test_attachment_deep_sandbox.py), and [`tests/test_extractor_integrity.py`](../tests/test_extractor_integrity.py). End-to-end two-container verification with synthetic MIME fixtures validates PDF-only new IBAN detection (review + escalation) and plain-PDF no-raise behavior without touching live mailboxes.
+Unit and sandbox integration tests cover the extractor boundary in [`tests/test_attachment_channel.py`](../tests/test_attachment_channel.py), [`tests/test_attachment_payment.py`](../tests/test_attachment_payment.py), [`tests/test_attachment_deep_sandbox.py`](../tests/test_attachment_deep_sandbox.py), [`tests/test_attachment_ocr.py`](../tests/test_attachment_ocr.py), and [`tests/test_extractor_integrity.py`](../tests/test_extractor_integrity.py). End-to-end two-container verification with synthetic MIME fixtures validates PDF-only new IBAN detection (review + escalation) and plain-PDF no-raise behavior without touching live mailboxes.

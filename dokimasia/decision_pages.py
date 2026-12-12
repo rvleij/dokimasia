@@ -490,6 +490,10 @@ def inbox(rows, recent, labels, selected, running, stats):
             links.append(f'<a href="{_url(mailbox=key)}"{current}>{escape(text)}</a>')
         content.append(f'<nav class="mail-filter" aria-label="{escape(i18n.t("nav.filter_mailbox"))}">{"".join(links)}</nav>')
     harness = stats.get('agent_harness') or {}
+    from . import portal_pages as _portal_pages
+    fl_banner = _portal_pages.flood_banner(harness.get('flood_status') or ())
+    if fl_banner:
+        content.append(fl_banner)
     sw_banner = _sent_watch_banner(harness.get('sent_watch_alerts') or (), labels)
     if sw_banner:
         content.append(sw_banner)
@@ -1168,7 +1172,8 @@ def _render_decision_sections(d, *, is_receipt=False):
     )
 
     # Quick-Scan Checks Grid (deduplicated: verdict is in Hero, gate is in Technical drawer)
-    measured_html = _measured_summary(d, include_verdict=False, include_gate=False)
+    from . import portal_pages as _portal_pages
+    measured_html = _portal_pages.measured_evidence_summary(d, include_verdict=False, include_gate=False)
     if measured_html:
         top_parts.append(measured_html)
 

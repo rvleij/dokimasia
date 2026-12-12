@@ -23,9 +23,11 @@ from typing import Any, Iterable
 import unicodedata
 from urllib.parse import urlparse
 
-from . import baseline, features, public_suffix, tone
+from . import baseline, features, i18n, public_suffix, tone
 
 MAX_ARRAY_ITEMS = 20
+MAX_WEIGHT_ITEMS = 32
+DECAY_HALF_LIFE_DAYS = 90.0
 MAX_VENDOR_DOMAINS = 200
 DORMANT_DAYS = 90
 MATURE_TWO_WAY_DAYS = 14
@@ -93,10 +95,55 @@ _MIME_TYPE_RE = re.compile(r"\b([a-z0-9][a-z0-9.+-]*/[a-z0-9][a-z0-9.+-]*)\b", r
 _GREETING_WORD_RE = re.compile(r"[a-z\u00c0-\u00ff0-9'-]+", re.I)
 
 
+def _effective_lang(lang: str | None = None) -> str:
+    """Resolve active language via i18n when explicitly configured, preserving NL fallback for unconfigured callers."""
+    if lang is not None:
+        return i18n.normalize_language(lang)
+    req_var = getattr(i18n, "_REQUEST_LANG", None)
+    req_val = req_var.get() if req_var is not None else None
+    if req_val is not None:
+        return i18n.normalize_language(req_val)
+    from . import instance as _instance
+    if _instance.has_explicit_instance():
+        return i18n.active_language()
+    return "nl"
+
+
+def _tr(key: str, *, lang: str | None = None, **kwargs: Any) -> str:
+    return i18n.t(key, lang=_effective_lang(lang), **kwargs)
+
+
 def _row_values(row: Any) -> tuple[Any, ...]:
     if isinstance(row, dict):
         return tuple(row.values())
     return tuple(row)
+
+
+def _json_dict(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return dict(raw)
+    if isinstance(raw, str) and raw.strip().startswith("{"):
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return parsed
+        except ValueError:
+            return {}
+    return {}
+
+
+def _table_has_column(cur, regclass: str, column: str) -> bool:
+    cur.execute(
+        """SELECT EXISTS (
+               SELECT 1 FROM pg_catalog.pg_attribute
+               WHERE attrelid = to_regclass(%s)
+                 AND attname = %s
+                 AND NOT attisdropped
+           )""",
+        (regclass, column),
+    )
+    row = cur.fetchone()
+    return bool(row and _row_values(row)[0])
 
 
 def _reg_domain(value: str) -> str:
@@ -156,6 +203,108 @@ def _merge_bounded(existing: Iterable[str] | None, incoming: Iterable[str] | Non
             if len(out) >= limit:
                 return out
     return out
+
+
+def decay_weights(
+    weights: dict[str, Any] | None,
+    elapsed_days: float,
+    *,
+    half_life_days: float = DECAY_HALF_LIFE_DAYS,
+) -> dict[str, float]:
+    """Exponentially decay a `{key: weight}` mapping by `0.5 ** (elapsed_days / half_life_days)`."""
+    if not isinstance(weights, dict) or not weights:
+        return {}
+    days = max(0.0, float(elapsed_days or 0.0))
+    hl = float(half_life_days or DECAY_HALF_LIFE_DAYS)
+    factor = (0.5 ** (days / hl)) if (days > 0.0 and hl > 0.0) else 1.0
+    out: dict[str, float] = {}
+    for raw_k, raw_v in weights.items():
+        key = str(raw_k or "").strip()
+        if not key:
+            continue
+        try:
+            val = float(raw_v) * factor
+        except (TypeError, ValueError):
+            continue
+        if val > 1e-6:
+            out[key] = round(val, 6)
+    return out
+
+
+def update_decayed_weights(
+    existing: dict[str, Any] | None,
+    incoming: Iterable[str] | dict[str, float] | None,
+    *,
+    elapsed_days: float = 0.0,
+    boost: float = 1.0,
+    limit: int = MAX_WEIGHT_ITEMS,
+    half_life_days: float = DECAY_HALF_LIFE_DAYS,
+) -> dict[str, float]:
+    """Decay existing weights, add boosted incoming items, and retain the top `limit` entries."""
+    merged = decay_weights(existing, elapsed_days, half_life_days=half_life_days)
+    inc_boost = max(0.0, float(boost))
+    if isinstance(incoming, dict):
+        for raw_k, raw_v in incoming.items():
+            key = str(raw_k or "").strip()
+            if not key:
+                continue
+            try:
+                delta = float(raw_v) * inc_boost
+            except (TypeError, ValueError):
+                continue
+            if delta > 0.0:
+                merged[key] = round(merged.get(key, 0.0) + delta, 6)
+    elif incoming is not None:
+        items = [incoming] if isinstance(incoming, str) else list(incoming)
+        for raw in items:
+            key = str(raw or "").strip()
+            if key and inc_boost > 0.0:
+                merged[key] = round(merged.get(key, 0.0) + inc_boost, 6)
+    cap = max(1, int(limit or MAX_WEIGHT_ITEMS))
+    ranked = sorted(merged.items(), key=lambda kv: (-kv[1], kv[0]))[:cap]
+    return {k: v for k, v in ranked}
+
+
+def project_top_keys(weights: dict[str, Any] | None, limit: int = MAX_ARRAY_ITEMS) -> list[str]:
+    """Materialize the top `limit` keys from a decayed weight dict for legacy `text[]` columns."""
+    if not isinstance(weights, dict) or not weights:
+        return []
+    pairs: list[tuple[str, float]] = []
+    for raw_k, raw_v in weights.items():
+        key = str(raw_k or "").strip()
+        if not key:
+            continue
+        try:
+            val = float(raw_v)
+        except (TypeError, ValueError):
+            continue
+        if val > 0.0:
+            pairs.append((key, val))
+    pairs.sort(key=lambda kv: (-kv[1], kv[0]))
+    return [k for k, _ in pairs[:max(0, int(limit))]]
+
+
+def _seed_weights(weights: dict[str, Any] | None, legacy_items: Iterable[str] | None) -> dict[str, float]:
+    parsed = _json_dict(weights)
+    if parsed:
+        out: dict[str, float] = {}
+        for k, v in parsed.items():
+            key = str(k or "").strip()
+            if not key:
+                continue
+            try:
+                vf = float(v)
+            except (TypeError, ValueError):
+                continue
+            if vf > 0.0:
+                out[key] = vf
+        if out:
+            return out
+    return {
+        str(item).strip(): 1.0
+        for item in (legacy_items or ())
+        if item and str(item).strip()
+    }
 
 
 def _safe_rollback(conn) -> None:
@@ -396,6 +545,7 @@ def extract_style_features(
         "dkim_domain": infra.get("dkim_domain", ""),
         "dkim_selector": infra.get("dkim_selector", ""),
         "relay_domain": infra.get("relay_domain", ""),
+        "mailer_family": features.extract_mailer_family(msg),
     }
 
 
@@ -404,6 +554,7 @@ def evaluate_style_drift(
     feats: dict[str, Any],
     *,
     established: bool,
+    ui_lang: str | None = None,
 ) -> dict[str, Any]:
     """Pure comparison of current style features against a stored sender_style_profile."""
     known_links = {
@@ -411,6 +562,9 @@ def evaluate_style_drift(
         for d in ((prior or {}).get("typical_link_domains") or ())
         if d and str(d).strip()
     }
+    for d in _json_dict((prior or {}).get("link_domain_weights")).keys():
+        if d and str(d).strip():
+            known_links.add(str(d).strip().lower())
     sample_n = int((prior or {}).get("sample_n") or 0)
     out: dict[str, Any] = {
         "drifted": False,
@@ -427,20 +581,15 @@ def evaluate_style_drift(
 
     # 1. Dominant language switch (>= 75% and >= 3 samples)
     curr_lang = feats.get("lang") or ""
-    lang_counts = prior.get("lang_counts") or {}
-    if isinstance(lang_counts, str):
-        try:
-            lang_counts = json.loads(lang_counts)
-        except ValueError:
-            lang_counts = {}
-    if curr_lang and isinstance(lang_counts, dict) and lang_counts:
+    lang_counts = _json_dict(prior.get("lang_counts"))
+    if curr_lang and lang_counts:
         total_lang = sum(int(v or 0) for v in lang_counts.values())
         dom_lang, dom_n = max(
             ((str(k), int(v or 0)) for k, v in lang_counts.items()),
             key=lambda kv: (kv[1], kv[0]),
         )
         if dom_n >= MIN_LANG_SAMPLES and total_lang > 0 and (dom_n / total_lang) >= DOMINANT_LANG_SHARE and curr_lang != dom_lang:
-            reasons.append(f"taalverschuiving: eerder {dom_lang} ({dom_n}x), nu {curr_lang}")
+            reasons.append(_tr("tone.lang_shift", lang=ui_lang, prev=dom_lang, count=dom_n, curr=curr_lang))
 
     # 2. Dominant formality flip (formal <-> informal, sample_n >= 4, prior not mixed/unknown)
     prior_form = str(prior.get("formality") or "unknown").lower()
@@ -451,24 +600,24 @@ def evaluate_style_drift(
         and curr_form in ("formal", "informal")
         and curr_form != prior_form
     ):
-        reasons.append(f"toonverschuiving: eerder {prior_form}, nu {curr_form}")
+        reasons.append(_tr("conv.formality_shift", lang=ui_lang, prev=prior_form, curr=curr_form))
 
     # 3. Signature phone swap (prior has >= 2 samples & hashed phone, current has hashed phone, disjoint)
     prior_phones = {str(h) for h in (prior.get("sig_phone_hashes") or ()) if h}
     curr_phones = {str(h) for h in (feats.get("sig_phone_hashes") or ()) if h}
     if sample_n >= 2 and prior_phones and curr_phones and prior_phones.isdisjoint(curr_phones):
-        reasons.append("gewijzigd telefoonnummer in handtekening")
+        reasons.append(_tr("conv.sig_phone_swap", lang=ui_lang))
 
     # 4. Dual infrastructure shift: BOTH dkim_selector and relay_domain unseen when prior had both
     prior_sels = {str(s).lower() for s in (prior.get("dkim_selectors") or ()) if s}
+    prior_sels.update(str(s).lower() for s in _json_dict(prior.get("dkim_selector_weights")).keys() if s)
     prior_relays = {str(r).lower() for r in (prior.get("relay_domains") or ()) if r}
+    prior_relays.update(str(r).lower() for r in _json_dict(prior.get("relay_domain_weights")).keys() if r)
     curr_sel = str(feats.get("dkim_selector") or "").lower()
     curr_relay = str(feats.get("relay_domain") or "").lower()
     if prior_sels and prior_relays and curr_sel and curr_relay:
         if curr_sel not in prior_sels and curr_relay not in prior_relays:
-            reasons.append(
-                f"onbekende verzendinfrastructuur (DKIM-selector {curr_sel}, relay {curr_relay})"
-            )
+            reasons.append(_tr("conv.unknown_infra_sel", lang=ui_lang, sel=curr_sel, relay=curr_relay))
 
     if reasons:
         out["drifted"] = True
@@ -629,6 +778,23 @@ def lookup_identity_context(
         return default
 
 
+def _has_sensitive_ask(asks_for: dict | None) -> bool:
+    return bool(isinstance(asks_for, dict) and any(bool(asks_for.get(k)) for k in ESCALATION_ASKS))
+
+
+def _is_domain_style_eligible(registrable_domain: str) -> bool:
+    dom = _reg_domain(registrable_domain)
+    if not dom:
+        return False
+    if features.is_apple_private_relay(registrable_domain) or features.is_apple_private_relay(dom):
+        return False
+    if dom in features.FREEMAIL or dom in tone.CONSUMER_DOMAINS:
+        return False
+    if baseline.is_shared_sender_domain(dom):
+        return False
+    return True
+
+
 def check_and_update_sender_style(
     store,
     mailbox: str,
@@ -639,6 +805,8 @@ def check_and_update_sender_style(
     facts: dict | None = None,
     links: list[dict] | None = None,
     attachments: list[str] | None = None,
+    asks_for: dict | None = None,
+    intent: str = "",
     established: bool = False,
     dry_run: bool = False,
 ) -> dict[str, Any]:
@@ -653,6 +821,7 @@ def check_and_update_sender_style(
         "known_link_domains": set(),
         "sample_n": 0,
         "features": feats,
+        "prior_profile": None,
     }
     from_dom = str((facts or {}).get("from_domain") or "").strip().lower()
     if (
@@ -671,48 +840,75 @@ def check_and_update_sender_style(
             if not _row_values(cur.fetchone())[0]:
                 return base
 
-            cur.execute(
-                """SELECT primary_lang, lang_counts, formality, greeting_tokens,
-                          sig_phone_hashes, typical_link_domains, typical_attach_types,
-                          send_hours, dkim_domains, dkim_selectors, relay_domains, sample_n
-                FROM dokimasia.sender_style_profile
-                WHERE mailbox = %s AND addr = %s""",
-                (mb, addr_norm),
-            )
+            has_v2 = _table_has_column(cur, "dokimasia.sender_style_profile", "last_decay_at")
+            if has_v2:
+                cur.execute(
+                    """SELECT primary_lang, lang_counts, formality, greeting_tokens,
+                              sig_phone_hashes, typical_link_domains, typical_attach_types,
+                              send_hours, dkim_domains, dkim_selectors, relay_domains, sample_n,
+                              ask_counts, intent_counts, mailer_families,
+                              link_domain_weights, attach_type_weights,
+                              dkim_selector_weights, relay_domain_weights,
+                              greeting_weights, last_decay_at, updated_at
+                    FROM dokimasia.sender_style_profile
+                    WHERE mailbox = %s AND addr = %s""",
+                    (mb, addr_norm),
+                )
+            else:
+                cur.execute(
+                    """SELECT primary_lang, lang_counts, formality, greeting_tokens,
+                              sig_phone_hashes, typical_link_domains, typical_attach_types,
+                              send_hours, dkim_domains, dkim_selectors, relay_domains, sample_n
+                    FROM dokimasia.sender_style_profile
+                    WHERE mailbox = %s AND addr = %s""",
+                    (mb, addr_norm),
+                )
             row = cur.fetchone()
             prior: dict[str, Any] | None = None
             if row:
+                vals = _row_values(row)
                 (
                     p_lang, lang_counts, formality, greetings, phones,
                     link_doms, attach_types, send_hours, dkim_doms,
                     dkim_sels, relay_doms, sample_n,
-                ) = _row_values(row)
-                if isinstance(lang_counts, str):
-                    try:
-                        lang_counts = json.loads(lang_counts)
-                    except ValueError:
-                        lang_counts = {}
-                if isinstance(send_hours, str):
-                    try:
-                        send_hours = json.loads(send_hours)
-                    except ValueError:
-                        send_hours = {}
+                ) = vals[:12]
+                if has_v2 and len(vals) >= 22:
+                    (
+                        ask_counts, intent_counts, mailer_families,
+                        link_w, attach_w, sel_w, relay_w, greet_w,
+                        last_decay_at, updated_at,
+                    ) = vals[12:22]
+                else:
+                    ask_counts = intent_counts = mailer_families = {}
+                    link_w = attach_w = sel_w = relay_w = greet_w = {}
+                    last_decay_at = updated_at = None
                 prior = {
                     "primary_lang": str(p_lang or ""),
-                    "lang_counts": dict(lang_counts or {}),
+                    "lang_counts": _json_dict(lang_counts),
                     "formality": str(formality or "unknown"),
                     "greeting_tokens": list(greetings or ()),
                     "sig_phone_hashes": list(phones or ()),
                     "typical_link_domains": list(link_doms or ()),
                     "typical_attach_types": list(attach_types or ()),
-                    "send_hours": dict(send_hours or {}),
+                    "send_hours": _json_dict(send_hours),
                     "dkim_domains": list(dkim_doms or ()),
                     "dkim_selectors": list(dkim_sels or ()),
                     "relay_domains": list(relay_doms or ()),
                     "sample_n": int(sample_n or 0),
+                    "ask_counts": _json_dict(ask_counts),
+                    "intent_counts": _json_dict(intent_counts),
+                    "mailer_families": _json_dict(mailer_families),
+                    "link_domain_weights": _json_dict(link_w),
+                    "attach_type_weights": _json_dict(attach_w),
+                    "dkim_selector_weights": _json_dict(sel_w),
+                    "relay_domain_weights": _json_dict(relay_w),
+                    "greeting_weights": _json_dict(greet_w),
+                    "last_decay_at": last_decay_at,
+                    "updated_at": updated_at,
                 }
 
             result = evaluate_style_drift(prior, feats, established=established)
+            result["prior_profile"] = prior
 
             if not dry_run:
                 new_lang_counts = dict((prior or {}).get("lang_counts") or {})
@@ -739,22 +935,45 @@ def check_and_update_sender_style(
                 else:
                     new_form = "mixed"
 
-                new_greetings = _merge_bounded(
-                    (prior or {}).get("greeting_tokens"),
-                    [feats["greeting_token"]] if feats.get("greeting_token") else [],
+                ref_dt = _to_utc_dt((prior or {}).get("last_decay_at") or (prior or {}).get("updated_at"))
+                elapsed_days = (
+                    max(0.0, (datetime.now(timezone.utc) - ref_dt).total_seconds() / 86400.0)
+                    if ref_dt is not None else 0.0
                 )
+
+                new_greeting_w = update_decayed_weights(
+                    _seed_weights((prior or {}).get("greeting_weights"), (prior or {}).get("greeting_tokens")),
+                    [feats["greeting_token"]] if feats.get("greeting_token") else [],
+                    elapsed_days=elapsed_days,
+                )
+                new_link_w = update_decayed_weights(
+                    _seed_weights((prior or {}).get("link_domain_weights"), (prior or {}).get("typical_link_domains")),
+                    feats.get("link_domains") or [],
+                    elapsed_days=elapsed_days,
+                )
+                new_attach_w = update_decayed_weights(
+                    _seed_weights((prior or {}).get("attach_type_weights"), (prior or {}).get("typical_attach_types")),
+                    feats.get("attach_types") or [],
+                    elapsed_days=elapsed_days,
+                )
+                new_sel_w = update_decayed_weights(
+                    _seed_weights((prior or {}).get("dkim_selector_weights"), (prior or {}).get("dkim_selectors")),
+                    [feats["dkim_selector"]] if feats.get("dkim_selector") else [],
+                    elapsed_days=elapsed_days,
+                )
+                new_relay_w = update_decayed_weights(
+                    _seed_weights((prior or {}).get("relay_domain_weights"), (prior or {}).get("relay_domains")),
+                    [feats["relay_domain"]] if feats.get("relay_domain") else [],
+                    elapsed_days=elapsed_days,
+                )
+
+                new_greetings = project_top_keys(new_greeting_w, limit=MAX_ARRAY_ITEMS)
                 new_phones = _merge_bounded(
                     (prior or {}).get("sig_phone_hashes"),
                     feats.get("sig_phone_hashes"),
                 )
-                new_links = _merge_bounded(
-                    (prior or {}).get("typical_link_domains"),
-                    feats.get("link_domains"),
-                )
-                new_attaches = _merge_bounded(
-                    (prior or {}).get("typical_attach_types"),
-                    feats.get("attach_types"),
-                )
+                new_links = project_top_keys(new_link_w, limit=MAX_ARRAY_ITEMS)
+                new_attaches = project_top_keys(new_attach_w, limit=MAX_ARRAY_ITEMS)
                 new_hours = dict((prior or {}).get("send_hours") or {})
                 if feats.get("utc_hour") is not None:
                     hk = str(int(feats["utc_hour"]))
@@ -763,45 +982,111 @@ def check_and_update_sender_style(
                     (prior or {}).get("dkim_domains"),
                     [feats["dkim_domain"]] if feats.get("dkim_domain") else [],
                 )
-                new_dkim_sels = _merge_bounded(
-                    (prior or {}).get("dkim_selectors"),
-                    [feats["dkim_selector"]] if feats.get("dkim_selector") else [],
-                )
-                new_relays = _merge_bounded(
-                    (prior or {}).get("relay_domains"),
-                    [feats["relay_domain"]] if feats.get("relay_domain") else [],
-                )
+                new_dkim_sels = project_top_keys(new_sel_w, limit=MAX_ARRAY_ITEMS)
+                new_relays = project_top_keys(new_relay_w, limit=MAX_ARRAY_ITEMS)
+
+                new_ask_counts = dict((prior or {}).get("ask_counts") or {})
+                if isinstance(asks_for, dict):
+                    for ak, av in asks_for.items():
+                        if av and str(ak).strip():
+                            akey = str(ak).strip().lower()
+                            new_ask_counts[akey] = int(new_ask_counts.get(akey) or 0) + 1
+
+                new_intent_counts = dict((prior or {}).get("intent_counts") or {})
+                intent_norm = str(intent or "").strip().lower()
+                if intent_norm and intent_norm not in ("-", "unknown"):
+                    new_intent_counts[intent_norm] = int(new_intent_counts.get(intent_norm) or 0) + 1
+
+                new_mailer_families = dict((prior or {}).get("mailer_families") or {})
+                mf = str(feats.get("mailer_family") or "").strip().lower()
+                if mf and mf != "unknown":
+                    new_mailer_families[mf] = int(new_mailer_families.get(mf) or 0) + 1
+
                 new_sample_n = prior_n + 1
 
-                cur.execute(
-                    """INSERT INTO dokimasia.sender_style_profile
-                           (mailbox, addr, primary_lang, lang_counts, formality,
-                            greeting_tokens, sig_phone_hashes, typical_link_domains,
-                            typical_attach_types, send_hours, dkim_domains,
-                            dkim_selectors, relay_domains, sample_n, updated_at)
-                       VALUES (%s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, now())
-                       ON CONFLICT (mailbox, addr) DO UPDATE SET
-                           primary_lang = EXCLUDED.primary_lang,
-                           lang_counts = EXCLUDED.lang_counts,
-                           formality = EXCLUDED.formality,
-                           greeting_tokens = EXCLUDED.greeting_tokens,
-                           sig_phone_hashes = EXCLUDED.sig_phone_hashes,
-                           typical_link_domains = EXCLUDED.typical_link_domains,
-                           typical_attach_types = EXCLUDED.typical_attach_types,
-                           send_hours = EXCLUDED.send_hours,
-                           dkim_domains = EXCLUDED.dkim_domains,
-                           dkim_selectors = EXCLUDED.dkim_selectors,
-                           relay_domains = EXCLUDED.relay_domains,
-                           sample_n = EXCLUDED.sample_n,
-                           updated_at = now()""",
-                    (
-                        mb, addr_norm, new_primary_lang,
-                        json.dumps(new_lang_counts, sort_keys=True),
-                        new_form, new_greetings, new_phones, new_links,
-                        new_attaches, json.dumps(new_hours, sort_keys=True),
-                        new_dkim_doms, new_dkim_sels, new_relays, new_sample_n,
-                    ),
-                )
+                if has_v2:
+                    cur.execute(
+                        """INSERT INTO dokimasia.sender_style_profile
+                               (mailbox, addr, primary_lang, lang_counts, formality,
+                                greeting_tokens, sig_phone_hashes, typical_link_domains,
+                                typical_attach_types, send_hours, dkim_domains,
+                                dkim_selectors, relay_domains, sample_n,
+                                ask_counts, intent_counts, mailer_families,
+                                link_domain_weights, attach_type_weights,
+                                dkim_selector_weights, relay_domain_weights,
+                                greeting_weights, last_decay_at, updated_at)
+                           VALUES (%s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s,
+                                   %s::jsonb, %s::jsonb, %s::jsonb,
+                                   %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb, now(), now())
+                           ON CONFLICT (mailbox, addr) DO UPDATE SET
+                               primary_lang = EXCLUDED.primary_lang,
+                               lang_counts = EXCLUDED.lang_counts,
+                               formality = EXCLUDED.formality,
+                               greeting_tokens = EXCLUDED.greeting_tokens,
+                               sig_phone_hashes = EXCLUDED.sig_phone_hashes,
+                               typical_link_domains = EXCLUDED.typical_link_domains,
+                               typical_attach_types = EXCLUDED.typical_attach_types,
+                               send_hours = EXCLUDED.send_hours,
+                               dkim_domains = EXCLUDED.dkim_domains,
+                               dkim_selectors = EXCLUDED.dkim_selectors,
+                               relay_domains = EXCLUDED.relay_domains,
+                               sample_n = EXCLUDED.sample_n,
+                               ask_counts = EXCLUDED.ask_counts,
+                               intent_counts = EXCLUDED.intent_counts,
+                               mailer_families = EXCLUDED.mailer_families,
+                               link_domain_weights = EXCLUDED.link_domain_weights,
+                               attach_type_weights = EXCLUDED.attach_type_weights,
+                               dkim_selector_weights = EXCLUDED.dkim_selector_weights,
+                               relay_domain_weights = EXCLUDED.relay_domain_weights,
+                               greeting_weights = EXCLUDED.greeting_weights,
+                               last_decay_at = now(),
+                               updated_at = now()""",
+                        (
+                            mb, addr_norm, new_primary_lang,
+                            json.dumps(new_lang_counts, sort_keys=True),
+                            new_form, new_greetings, new_phones, new_links,
+                            new_attaches, json.dumps(new_hours, sort_keys=True),
+                            new_dkim_doms, new_dkim_sels, new_relays, new_sample_n,
+                            json.dumps(new_ask_counts, sort_keys=True),
+                            json.dumps(new_intent_counts, sort_keys=True),
+                            json.dumps(new_mailer_families, sort_keys=True),
+                            json.dumps(new_link_w, sort_keys=True),
+                            json.dumps(new_attach_w, sort_keys=True),
+                            json.dumps(new_sel_w, sort_keys=True),
+                            json.dumps(new_relay_w, sort_keys=True),
+                            json.dumps(new_greeting_w, sort_keys=True),
+                        ),
+                    )
+                else:
+                    cur.execute(
+                        """INSERT INTO dokimasia.sender_style_profile
+                               (mailbox, addr, primary_lang, lang_counts, formality,
+                                greeting_tokens, sig_phone_hashes, typical_link_domains,
+                                typical_attach_types, send_hours, dkim_domains,
+                                dkim_selectors, relay_domains, sample_n, updated_at)
+                           VALUES (%s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, now())
+                           ON CONFLICT (mailbox, addr) DO UPDATE SET
+                               primary_lang = EXCLUDED.primary_lang,
+                               lang_counts = EXCLUDED.lang_counts,
+                               formality = EXCLUDED.formality,
+                               greeting_tokens = EXCLUDED.greeting_tokens,
+                               sig_phone_hashes = EXCLUDED.sig_phone_hashes,
+                               typical_link_domains = EXCLUDED.typical_link_domains,
+                               typical_attach_types = EXCLUDED.typical_attach_types,
+                               send_hours = EXCLUDED.send_hours,
+                               dkim_domains = EXCLUDED.dkim_domains,
+                               dkim_selectors = EXCLUDED.dkim_selectors,
+                               relay_domains = EXCLUDED.relay_domains,
+                               sample_n = EXCLUDED.sample_n,
+                               updated_at = now()""",
+                        (
+                            mb, addr_norm, new_primary_lang,
+                            json.dumps(new_lang_counts, sort_keys=True),
+                            new_form, new_greetings, new_phones, new_links,
+                            new_attaches, json.dumps(new_hours, sort_keys=True),
+                            new_dkim_doms, new_dkim_sels, new_relays, new_sample_n,
+                        ),
+                    )
                 _safe_commit(store.db)
 
             return result
@@ -810,12 +1095,654 @@ def check_and_update_sender_style(
         return base
 
 
-def apply_ask_escalation(thread_pivot: dict[str, Any] | None, asks_for: dict | None) -> dict[str, Any] | None:
-    """Update an evaluated thread_pivot dict with ask_escalation once Phase-1 asks_for is known."""
+def check_and_update_domain_style(
+    store,
+    mailbox: str,
+    registrable_domain: str,
+    feats: dict[str, Any],
+    *,
+    asks_for: dict | None = None,
+    dmarc_pass: bool = False,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Read and optionally update dokimasia.domain_style_profile for non-shared DMARC-passing domains."""
+    mb = (mailbox or "").strip().lower()
+    dom = _reg_domain(registrable_domain)
+    base: dict[str, Any] = {
+        "eligible": False,
+        "updated": False,
+        "sample_n": 0,
+        "known_link_domains": set(),
+        "prior_profile": None,
+    }
+    if (
+        not mb
+        or not dom
+        or not _is_domain_style_eligible(registrable_domain)
+        or store is None
+        or not hasattr(store, "db")
+    ):
+        return base
+
+    try:
+        with store.db.cursor() as cur:
+            cur.execute("SELECT to_regclass('dokimasia.domain_style_profile') IS NOT NULL")
+            reg = cur.fetchone()
+            if not reg or not _row_values(reg)[0]:
+                return base
+
+            cur.execute(
+                """SELECT typical_link_domains, link_domain_weights,
+                          typical_attach_types, attach_type_weights,
+                          dkim_selectors, dkim_selector_weights,
+                          relay_domains, relay_domain_weights,
+                          mailer_families, ask_counts, sample_n,
+                          last_decay_at, updated_at
+                FROM dokimasia.domain_style_profile
+                WHERE mailbox = %s AND registrable_domain = %s""",
+                (mb, dom),
+            )
+            row = cur.fetchone()
+            prior: dict[str, Any] | None = None
+            if row:
+                (
+                    link_doms, link_w, attach_types, attach_w,
+                    dkim_sels, sel_w, relay_doms, relay_w,
+                    mailer_families, ask_counts, sample_n,
+                    last_decay_at, updated_at,
+                ) = _row_values(row)
+                prior = {
+                    "registrable_domain": dom,
+                    "typical_link_domains": list(link_doms or ()),
+                    "link_domain_weights": _json_dict(link_w),
+                    "typical_attach_types": list(attach_types or ()),
+                    "attach_type_weights": _json_dict(attach_w),
+                    "dkim_selectors": list(dkim_sels or ()),
+                    "dkim_selector_weights": _json_dict(sel_w),
+                    "relay_domains": list(relay_doms or ()),
+                    "relay_domain_weights": _json_dict(relay_w),
+                    "mailer_families": _json_dict(mailer_families),
+                    "ask_counts": _json_dict(ask_counts),
+                    "sample_n": int(sample_n or 0),
+                    "last_decay_at": last_decay_at,
+                    "updated_at": updated_at,
+                }
+
+            known_links = {
+                str(d).strip().lower()
+                for d in ((prior or {}).get("typical_link_domains") or ())
+                if d and str(d).strip()
+            }
+            for d in _json_dict((prior or {}).get("link_domain_weights")).keys():
+                if d and str(d).strip():
+                    known_links.add(str(d).strip().lower())
+            prior_n = int((prior or {}).get("sample_n") or 0)
+            updated = False
+
+            if dmarc_pass and not dry_run:
+                ref_dt = _to_utc_dt((prior or {}).get("last_decay_at") or (prior or {}).get("updated_at"))
+                elapsed_days = (
+                    max(0.0, (datetime.now(timezone.utc) - ref_dt).total_seconds() / 86400.0)
+                    if ref_dt is not None else 0.0
+                )
+                f = feats if isinstance(feats, dict) else {}
+                new_link_w = update_decayed_weights(
+                    _seed_weights((prior or {}).get("link_domain_weights"), (prior or {}).get("typical_link_domains")),
+                    f.get("link_domains") or [],
+                    elapsed_days=elapsed_days,
+                )
+                new_attach_w = update_decayed_weights(
+                    _seed_weights((prior or {}).get("attach_type_weights"), (prior or {}).get("typical_attach_types")),
+                    f.get("attach_types") or [],
+                    elapsed_days=elapsed_days,
+                )
+                new_sel_w = update_decayed_weights(
+                    _seed_weights((prior or {}).get("dkim_selector_weights"), (prior or {}).get("dkim_selectors")),
+                    [f["dkim_selector"]] if f.get("dkim_selector") else [],
+                    elapsed_days=elapsed_days,
+                )
+                new_relay_w = update_decayed_weights(
+                    _seed_weights((prior or {}).get("relay_domain_weights"), (prior or {}).get("relay_domains")),
+                    [f["relay_domain"]] if f.get("relay_domain") else [],
+                    elapsed_days=elapsed_days,
+                )
+                new_links = project_top_keys(new_link_w, limit=MAX_ARRAY_ITEMS)
+                new_attaches = project_top_keys(new_attach_w, limit=MAX_ARRAY_ITEMS)
+                new_sels = project_top_keys(new_sel_w, limit=MAX_ARRAY_ITEMS)
+                new_relays = project_top_keys(new_relay_w, limit=MAX_ARRAY_ITEMS)
+
+                new_mailer_families = dict((prior or {}).get("mailer_families") or {})
+                mf = str(f.get("mailer_family") or "").strip().lower()
+                if mf and mf != "unknown":
+                    new_mailer_families[mf] = int(new_mailer_families.get(mf) or 0) + 1
+
+                new_ask_counts = dict((prior or {}).get("ask_counts") or {})
+                if isinstance(asks_for, dict):
+                    for ak, av in asks_for.items():
+                        if av and str(ak).strip():
+                            akey = str(ak).strip().lower()
+                            new_ask_counts[akey] = int(new_ask_counts.get(akey) or 0) + 1
+
+                cur.execute(
+                    """INSERT INTO dokimasia.domain_style_profile
+                           (mailbox, registrable_domain,
+                            typical_link_domains, link_domain_weights,
+                            typical_attach_types, attach_type_weights,
+                            dkim_selectors, dkim_selector_weights,
+                            relay_domains, relay_domain_weights,
+                            mailer_families, ask_counts, sample_n,
+                            last_decay_at, updated_at)
+                       VALUES (%s, %s, %s, %s::jsonb, %s, %s::jsonb, %s, %s::jsonb,
+                               %s, %s::jsonb, %s::jsonb, %s::jsonb, %s, now(), now())
+                       ON CONFLICT (mailbox, registrable_domain) DO UPDATE SET
+                           typical_link_domains = EXCLUDED.typical_link_domains,
+                           link_domain_weights = EXCLUDED.link_domain_weights,
+                           typical_attach_types = EXCLUDED.typical_attach_types,
+                           attach_type_weights = EXCLUDED.attach_type_weights,
+                           dkim_selectors = EXCLUDED.dkim_selectors,
+                           dkim_selector_weights = EXCLUDED.dkim_selector_weights,
+                           relay_domains = EXCLUDED.relay_domains,
+                           relay_domain_weights = EXCLUDED.relay_domain_weights,
+                           mailer_families = EXCLUDED.mailer_families,
+                           ask_counts = EXCLUDED.ask_counts,
+                           sample_n = EXCLUDED.sample_n,
+                           last_decay_at = now(),
+                           updated_at = now()""",
+                    (
+                        mb, dom,
+                        new_links, json.dumps(new_link_w, sort_keys=True),
+                        new_attaches, json.dumps(new_attach_w, sort_keys=True),
+                        new_sels, json.dumps(new_sel_w, sort_keys=True),
+                        new_relays, json.dumps(new_relay_w, sort_keys=True),
+                        json.dumps(new_mailer_families, sort_keys=True),
+                        json.dumps(new_ask_counts, sort_keys=True),
+                        prior_n + 1,
+                    ),
+                )
+                _safe_commit(store.db)
+                updated = True
+
+            return {
+                "eligible": True,
+                "updated": updated,
+                "sample_n": prior_n,
+                "known_link_domains": known_links,
+                "prior_profile": prior,
+            }
+    except Exception:
+        _safe_rollback(store.db)
+        return base
+
+
+def evaluate_composite_drift(
+    prior_sender: dict[str, Any] | None,
+    prior_domain: dict[str, Any] | None,
+    feats: dict[str, Any],
+    *,
+    established: bool = False,
+    thread_pivot: dict[str, Any] | None = None,
+    trusted_link_hosts: Iterable[str] = (),
+    sender_domain: str = "",
+    is_bulk: bool = False,
+    ui_lang: str | None = None,
+) -> dict[str, Any]:
+    """Score 6 weak behavioral cues; trigger composite drift only when >= 2 weak cues co-occur."""
+    out: dict[str, Any] = {
+        "weak_cues": [],
+        "weak_count": 0,
+        "composite_triggered": False,
+        "summary": "",
+    }
+    if not established or not isinstance(feats, dict):
+        return out
+
+    ps = prior_sender if isinstance(prior_sender, dict) else {}
+    pd = prior_domain if isinstance(prior_domain, dict) else {}
+    s_n = int(ps.get("sample_n") or 0)
+    d_n = int(pd.get("sample_n") or 0)
+    weak_cues: list[str] = []
+
+    # 1. Unusual send hour (skip bulk; requires >=6 prior observations, <16 active hours, +/-1h empty)
+    if not is_bulk and feats.get("utc_hour") is not None:
+        send_hours = _json_dict(ps.get("send_hours"))
+        hour_counts: dict[int, int] = {}
+        for k, v in send_hours.items():
+            try:
+                hi = int(k) % 24
+                vc = int(v or 0)
+            except (TypeError, ValueError):
+                continue
+            if vc > 0:
+                hour_counts[hi] = hour_counts.get(hi, 0) + vc
+        total_h = sum(hour_counts.values())
+        if total_h >= 6 and len(hour_counts) < 16:
+            h = int(feats["utc_hour"]) % 24
+            if (
+                hour_counts.get(h, 0) == 0
+                and hour_counts.get((h - 1) % 24, 0) == 0
+                and hour_counts.get((h + 1) % 24, 0) == 0
+            ):
+                weak_cues.append("unusual_send_hour")
+
+    # 2. Mailer family shift against dominant historical mailer family (>=3 samples, >=75% share)
+    curr_mf = str(feats.get("mailer_family") or "").strip().lower()
+    if curr_mf and curr_mf != "unknown":
+        s_mf = {
+            str(k).strip().lower(): int(v or 0)
+            for k, v in _json_dict(ps.get("mailer_families")).items()
+            if str(k or "").strip().lower() not in ("", "unknown") and int(v or 0) > 0
+        }
+        d_mf = {
+            str(k).strip().lower(): int(v or 0)
+            for k, v in _json_dict(pd.get("mailer_families")).items()
+            if str(k or "").strip().lower() not in ("", "unknown") and int(v or 0) > 0
+        }
+        mf_base = s_mf if sum(s_mf.values()) >= 3 else (d_mf if sum(d_mf.values()) >= 5 else {})
+        if mf_base:
+            total_mf = sum(mf_base.values())
+            dom_mf, dom_cnt = max(mf_base.items(), key=lambda kv: (kv[1], kv[0]))
+            if dom_cnt >= 3 and (dom_cnt / total_mf) >= 0.75 and mf_base.get(curr_mf, 0) == 0:
+                weak_cues.append("mailer_family_shift")
+
+    # 3. Greeting shift (skip bulk; requires >=4 sender samples and unfamiliar greeting opener)
+    if not is_bulk and s_n >= 4:
+        curr_greet = str(feats.get("greeting_token") or "").strip().lower()
+        if curr_greet:
+            gw = _json_dict(ps.get("greeting_weights"))
+            known_greets = {str(g).strip().lower() for g in (ps.get("greeting_tokens") or ()) if g and str(g).strip()}
+            known_greets.update(str(k).strip().lower() for k, v in gw.items() if k and float(v or 0.0) > 0.0)
+            if known_greets and curr_greet not in known_greets:
+                first_word = curr_greet.split()[0]
+                known_openers = {g.split()[0] for g in known_greets if g.split()}
+                consistent = len(known_greets) <= 5
+                if gw:
+                    vals = [float(v or 0.0) for v in gw.values() if float(v or 0.0) > 0.0]
+                    tot_gw = sum(vals)
+                    if tot_gw >= 3.0 and vals and (max(vals) / tot_gw) >= 0.50:
+                        consistent = True
+                if consistent and first_word not in known_openers:
+                    weak_cues.append("greeting_shift")
+
+    # 4. Novel attachment MIME type against sender + domain history
+    curr_attaches = {str(a).strip().lower() for a in (feats.get("attach_types") or ()) if a and str(a).strip()}
+    if curr_attaches and (s_n >= 3 or d_n >= 3):
+        known_attaches = {str(a).strip().lower() for a in (ps.get("typical_attach_types") or ()) if a and str(a).strip()}
+        known_attaches.update(str(k).strip().lower() for k, v in _json_dict(ps.get("attach_type_weights")).items() if k and float(v or 0.0) > 0.0)
+        known_attaches.update(str(a).strip().lower() for a in (pd.get("typical_attach_types") or ()) if a and str(a).strip())
+        known_attaches.update(str(k).strip().lower() for k, v in _json_dict(pd.get("attach_type_weights")).items() if k and float(v or 0.0) > 0.0)
+        if (known_attaches and bool(curr_attaches - known_attaches)) or (not known_attaches and s_n >= 5):
+            weak_cues.append("novel_attach_type")
+
+    # 5. Novel external link domain (excluding own domain and trusted_link_hosts)
+    curr_links = {str(d).strip().lower() for d in (feats.get("link_domains") or ()) if d and str(d).strip()}
+    if curr_links and (s_n >= 3 or d_n >= 3):
+        own_reg = _reg_domain(sender_domain)
+        trusted_set: set[str] = set()
+        for h in (trusted_link_hosts or ()):
+            hc = str(h or "").strip().lower().rstrip(".")
+            if hc:
+                trusted_set.add(hc)
+                reg_h = _reg_domain(hc)
+                if reg_h:
+                    trusted_set.add(reg_h)
+        ext_links = {
+            d for d in curr_links
+            if d and d != own_reg and d not in trusted_set and _reg_domain(d) not in trusted_set
+        }
+        if ext_links:
+            known_links = {str(d).strip().lower() for d in (ps.get("typical_link_domains") or ()) if d and str(d).strip()}
+            known_links.update(str(k).strip().lower() for k, v in _json_dict(ps.get("link_domain_weights")).items() if k and float(v or 0.0) > 0.0)
+            known_links.update(str(d).strip().lower() for d in (pd.get("typical_link_domains") or ()) if d and str(d).strip())
+            known_links.update(str(k).strip().lower() for k, v in _json_dict(pd.get("link_domain_weights")).items() if k and float(v or 0.0) > 0.0)
+            if any(d not in known_links for d in ext_links):
+                weak_cues.append("novel_external_link")
+
+    # 6. Thread channel shift (from evaluate_thread_pivot)
+    if isinstance(thread_pivot, dict) and bool(thread_pivot.get("thread_channel_shift")):
+        weak_cues.append("thread_channel_shift")
+
+    weak_count = len(weak_cues)
+    composite_triggered = weak_count >= 2
+    out["weak_cues"] = weak_cues
+    out["weak_count"] = weak_count
+    out["composite_triggered"] = composite_triggered
+    if composite_triggered:
+        out["summary"] = _tr("conv.composite_drift", lang=ui_lang, cues=", ".join(weak_cues))
+    return out
+
+
+def apply_human_approval_profile(
+    conn,
+    mailbox: str,
+    addr: str,
+    style_snapshot: dict[str, Any],
+) -> bool:
+    """Reinforce verified style/infra traits after human approval strictly when dmarc_pass is True."""
+    if not isinstance(style_snapshot, dict) or style_snapshot.get("dmarc_pass") is not True:
+        return False
+    mb = (mailbox or "").strip().lower()
+    addr_norm = (addr or "").strip().lower()
+    from_dom = str(style_snapshot.get("from_domain") or "").strip().lower()
+    if (
+        conn is None
+        or not mb
+        or not addr_norm
+        or features.is_apple_private_relay(addr_norm)
+        or features.is_apple_private_relay(from_dom)
+    ):
+        return False
+
+    link_domains = [
+        _reg_domain(str(d)) or str(d).strip().lower()
+        for d in (style_snapshot.get("link_domains") or ())
+        if d and str(d).strip()
+    ]
+    link_domains = [d for d in link_domains if d]
+    attach_types = [
+        str(a).strip().lower()
+        for a in (style_snapshot.get("attach_types") or ())
+        if a and str(a).strip()
+    ]
+    raw_asks = style_snapshot.get("asks") if "asks" in style_snapshot else style_snapshot.get("asks_for")
+    ask_keys: list[str] = []
+    if isinstance(raw_asks, dict):
+        ask_keys = [str(k).strip().lower() for k, v in raw_asks.items() if v and str(k).strip()]
+    elif isinstance(raw_asks, (list, tuple, set)):
+        ask_keys = [str(k).strip().lower() for k in raw_asks if k and str(k).strip()]
+    mailer_family = str(style_snapshot.get("mailer_family") or "").strip().lower()
+    if mailer_family == "unknown":
+        mailer_family = ""
+    dkim_selector = str(style_snapshot.get("dkim_selector") or "").strip().lower()
+    relay_domain = str(style_snapshot.get("relay_domain") or "").strip().lower()
+    dkim_domain = str(style_snapshot.get("dkim_domain") or "").strip().lower()
+    reg_dom = _reg_domain(
+        str(style_snapshot.get("registrable_domain") or from_dom or addr_norm)
+    )
+    boost = 2.0
+    updated_any = False
+
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT to_regclass('dokimasia.sender_style_profile') IS NOT NULL")
+            if _row_values(cur.fetchone())[0]:
+                has_v2 = _table_has_column(cur, "dokimasia.sender_style_profile", "last_decay_at")
+                if has_v2:
+                    cur.execute(
+                        """SELECT primary_lang, lang_counts, formality, greeting_tokens,
+                                  sig_phone_hashes, typical_link_domains, typical_attach_types,
+                                  send_hours, dkim_domains, dkim_selectors, relay_domains, sample_n,
+                                  ask_counts, intent_counts, mailer_families,
+                                  link_domain_weights, attach_type_weights,
+                                  dkim_selector_weights, relay_domain_weights,
+                                  greeting_weights, last_decay_at, updated_at
+                        FROM dokimasia.sender_style_profile
+                        WHERE mailbox = %s AND addr = %s""",
+                        (mb, addr_norm),
+                    )
+                else:
+                    cur.execute(
+                        """SELECT primary_lang, lang_counts, formality, greeting_tokens,
+                                  sig_phone_hashes, typical_link_domains, typical_attach_types,
+                                  send_hours, dkim_domains, dkim_selectors, relay_domains, sample_n
+                        FROM dokimasia.sender_style_profile
+                        WHERE mailbox = %s AND addr = %s""",
+                        (mb, addr_norm),
+                    )
+                row = cur.fetchone()
+                if row:
+                    vals = _row_values(row)
+                    (
+                        p_lang, lang_counts, formality, greetings, phones,
+                        ex_links, ex_attaches, send_hours, ex_dkim_doms,
+                        ex_sels, ex_relays, ex_n,
+                    ) = vals[:12]
+                    if has_v2 and len(vals) >= 22:
+                        (
+                            ex_asks, ex_intents, ex_mfs,
+                            ex_link_w, ex_attach_w, ex_sel_w, ex_relay_w, ex_greet_w,
+                            ex_decay_at, ex_upd_at,
+                        ) = vals[12:22]
+                    else:
+                        ex_asks = ex_intents = ex_mfs = {}
+                        ex_link_w = ex_attach_w = ex_sel_w = ex_relay_w = ex_greet_w = {}
+                        ex_decay_at = ex_upd_at = None
+                else:
+                    p_lang, lang_counts, formality = "", {}, "unknown"
+                    greetings, phones, ex_links, ex_attaches = [], [], [], []
+                    send_hours, ex_dkim_doms, ex_sels, ex_relays, ex_n = {}, [], [], [], 0
+                    ex_asks = ex_intents = ex_mfs = {}
+                    ex_link_w = ex_attach_w = ex_sel_w = ex_relay_w = ex_greet_w = {}
+                    ex_decay_at = ex_upd_at = None
+
+                ref_dt = _to_utc_dt(ex_decay_at or ex_upd_at)
+                elapsed_days = (
+                    max(0.0, (datetime.now(timezone.utc) - ref_dt).total_seconds() / 86400.0)
+                    if ref_dt is not None else 0.0
+                )
+                new_link_w = update_decayed_weights(
+                    _seed_weights(ex_link_w, ex_links), link_domains, elapsed_days=elapsed_days, boost=boost
+                )
+                new_attach_w = update_decayed_weights(
+                    _seed_weights(ex_attach_w, ex_attaches), attach_types, elapsed_days=elapsed_days, boost=boost
+                )
+                new_sel_w = update_decayed_weights(
+                    _seed_weights(ex_sel_w, ex_sels),
+                    [dkim_selector] if dkim_selector else [],
+                    elapsed_days=elapsed_days, boost=boost,
+                )
+                new_relay_w = update_decayed_weights(
+                    _seed_weights(ex_relay_w, ex_relays),
+                    [relay_domain] if relay_domain else [],
+                    elapsed_days=elapsed_days, boost=boost,
+                )
+                new_greet_w = decay_weights(_seed_weights(ex_greet_w, greetings), elapsed_days)
+
+                new_links = project_top_keys(new_link_w, limit=MAX_ARRAY_ITEMS)
+                new_attaches = project_top_keys(new_attach_w, limit=MAX_ARRAY_ITEMS)
+                new_sels = project_top_keys(new_sel_w, limit=MAX_ARRAY_ITEMS)
+                new_relays = project_top_keys(new_relay_w, limit=MAX_ARRAY_ITEMS)
+                new_dkim_doms = _merge_bounded(ex_dkim_doms, [dkim_domain] if dkim_domain else [])
+
+                new_asks = _json_dict(ex_asks)
+                for ak in ask_keys:
+                    new_asks[ak] = int(new_asks.get(ak) or 0) + 1
+                new_mfs = _json_dict(ex_mfs)
+                if mailer_family:
+                    new_mfs[mailer_family] = int(new_mfs.get(mailer_family) or 0) + 1
+
+                new_n = int(ex_n or 0) + 1
+                if has_v2:
+                    cur.execute(
+                        """INSERT INTO dokimasia.sender_style_profile
+                               (mailbox, addr, primary_lang, lang_counts, formality,
+                                greeting_tokens, sig_phone_hashes, typical_link_domains,
+                                typical_attach_types, send_hours, dkim_domains,
+                                dkim_selectors, relay_domains, sample_n,
+                                ask_counts, intent_counts, mailer_families,
+                                link_domain_weights, attach_type_weights,
+                                dkim_selector_weights, relay_domain_weights,
+                                greeting_weights, last_decay_at, updated_at)
+                           VALUES (%s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s,
+                                   %s::jsonb, %s::jsonb, %s::jsonb,
+                                   %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb, now(), now())
+                           ON CONFLICT (mailbox, addr) DO UPDATE SET
+                               typical_link_domains = EXCLUDED.typical_link_domains,
+                               typical_attach_types = EXCLUDED.typical_attach_types,
+                               dkim_domains = EXCLUDED.dkim_domains,
+                               dkim_selectors = EXCLUDED.dkim_selectors,
+                               relay_domains = EXCLUDED.relay_domains,
+                               sample_n = EXCLUDED.sample_n,
+                               ask_counts = EXCLUDED.ask_counts,
+                               mailer_families = EXCLUDED.mailer_families,
+                               link_domain_weights = EXCLUDED.link_domain_weights,
+                               attach_type_weights = EXCLUDED.attach_type_weights,
+                               dkim_selector_weights = EXCLUDED.dkim_selector_weights,
+                               relay_domain_weights = EXCLUDED.relay_domain_weights,
+                               greeting_weights = EXCLUDED.greeting_weights,
+                               last_decay_at = now(),
+                               updated_at = now()""",
+                        (
+                            mb, addr_norm, str(p_lang or ""),
+                            json.dumps(_json_dict(lang_counts), sort_keys=True),
+                            str(formality or "unknown"), list(greetings or ()), list(phones or ()),
+                            new_links, new_attaches,
+                            json.dumps(_json_dict(send_hours), sort_keys=True),
+                            new_dkim_doms, new_sels, new_relays, new_n,
+                            json.dumps(new_asks, sort_keys=True),
+                            json.dumps(_json_dict(ex_intents), sort_keys=True),
+                            json.dumps(new_mfs, sort_keys=True),
+                            json.dumps(new_link_w, sort_keys=True),
+                            json.dumps(new_attach_w, sort_keys=True),
+                            json.dumps(new_sel_w, sort_keys=True),
+                            json.dumps(new_relay_w, sort_keys=True),
+                            json.dumps(new_greet_w, sort_keys=True),
+                        ),
+                    )
+                else:
+                    cur.execute(
+                        """INSERT INTO dokimasia.sender_style_profile
+                               (mailbox, addr, primary_lang, lang_counts, formality,
+                                greeting_tokens, sig_phone_hashes, typical_link_domains,
+                                typical_attach_types, send_hours, dkim_domains,
+                                dkim_selectors, relay_domains, sample_n, updated_at)
+                           VALUES (%s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, now())
+                           ON CONFLICT (mailbox, addr) DO UPDATE SET
+                               typical_link_domains = EXCLUDED.typical_link_domains,
+                               typical_attach_types = EXCLUDED.typical_attach_types,
+                               dkim_domains = EXCLUDED.dkim_domains,
+                               dkim_selectors = EXCLUDED.dkim_selectors,
+                               relay_domains = EXCLUDED.relay_domains,
+                               sample_n = EXCLUDED.sample_n,
+                               updated_at = now()""",
+                        (
+                            mb, addr_norm, str(p_lang or ""),
+                            json.dumps(_json_dict(lang_counts), sort_keys=True),
+                            str(formality or "unknown"), list(greetings or ()), list(phones or ()),
+                            new_links, new_attaches,
+                            json.dumps(_json_dict(send_hours), sort_keys=True),
+                            new_dkim_doms, new_sels, new_relays, new_n,
+                        ),
+                    )
+                updated_any = True
+
+            # Also reinforce non-shared domain_style_profile when eligible
+            if reg_dom and _is_domain_style_eligible(reg_dom):
+                cur.execute("SELECT to_regclass('dokimasia.domain_style_profile') IS NOT NULL")
+                if _row_values(cur.fetchone())[0]:
+                    cur.execute(
+                        """SELECT typical_link_domains, link_domain_weights,
+                                  typical_attach_types, attach_type_weights,
+                                  dkim_selectors, dkim_selector_weights,
+                                  relay_domains, relay_domain_weights,
+                                  mailer_families, ask_counts, sample_n,
+                                  last_decay_at, updated_at
+                        FROM dokimasia.domain_style_profile
+                        WHERE mailbox = %s AND registrable_domain = %s""",
+                        (mb, reg_dom),
+                    )
+                    drow = cur.fetchone()
+                    if drow:
+                        (
+                            d_links, d_link_w, d_attaches, d_attach_w,
+                            d_sels, d_sel_w, d_relays, d_relay_w,
+                            d_mfs, d_asks, d_n, d_decay_at, d_upd_at,
+                        ) = _row_values(drow)
+                    else:
+                        d_links = d_attaches = d_sels = d_relays = []
+                        d_link_w = d_attach_w = d_sel_w = d_relay_w = d_mfs = d_asks = {}
+                        d_n = 0
+                        d_decay_at = d_upd_at = None
+
+                    d_ref_dt = _to_utc_dt(d_decay_at or d_upd_at)
+                    d_elapsed = (
+                        max(0.0, (datetime.now(timezone.utc) - d_ref_dt).total_seconds() / 86400.0)
+                        if d_ref_dt is not None else 0.0
+                    )
+                    nd_link_w = update_decayed_weights(
+                        _seed_weights(d_link_w, d_links), link_domains, elapsed_days=d_elapsed, boost=boost
+                    )
+                    nd_attach_w = update_decayed_weights(
+                        _seed_weights(d_attach_w, d_attaches), attach_types, elapsed_days=d_elapsed, boost=boost
+                    )
+                    nd_sel_w = update_decayed_weights(
+                        _seed_weights(d_sel_w, d_sels),
+                        [dkim_selector] if dkim_selector else [],
+                        elapsed_days=d_elapsed, boost=boost,
+                    )
+                    nd_relay_w = update_decayed_weights(
+                        _seed_weights(d_relay_w, d_relays),
+                        [relay_domain] if relay_domain else [],
+                        elapsed_days=d_elapsed, boost=boost,
+                    )
+                    nd_mfs = _json_dict(d_mfs)
+                    if mailer_family:
+                        nd_mfs[mailer_family] = int(nd_mfs.get(mailer_family) or 0) + 1
+                    nd_asks = _json_dict(d_asks)
+                    for ak in ask_keys:
+                        nd_asks[ak] = int(nd_asks.get(ak) or 0) + 1
+
+                    cur.execute(
+                        """INSERT INTO dokimasia.domain_style_profile
+                               (mailbox, registrable_domain,
+                                typical_link_domains, link_domain_weights,
+                                typical_attach_types, attach_type_weights,
+                                dkim_selectors, dkim_selector_weights,
+                                relay_domains, relay_domain_weights,
+                                mailer_families, ask_counts, sample_n,
+                                last_decay_at, updated_at)
+                           VALUES (%s, %s, %s, %s::jsonb, %s, %s::jsonb, %s, %s::jsonb,
+                                   %s, %s::jsonb, %s::jsonb, %s::jsonb, %s, now(), now())
+                           ON CONFLICT (mailbox, registrable_domain) DO UPDATE SET
+                               typical_link_domains = EXCLUDED.typical_link_domains,
+                               link_domain_weights = EXCLUDED.link_domain_weights,
+                               typical_attach_types = EXCLUDED.typical_attach_types,
+                               attach_type_weights = EXCLUDED.attach_type_weights,
+                               dkim_selectors = EXCLUDED.dkim_selectors,
+                               dkim_selector_weights = EXCLUDED.dkim_selector_weights,
+                               relay_domains = EXCLUDED.relay_domains,
+                               relay_domain_weights = EXCLUDED.relay_domain_weights,
+                               mailer_families = EXCLUDED.mailer_families,
+                               ask_counts = EXCLUDED.ask_counts,
+                               sample_n = EXCLUDED.sample_n,
+                               last_decay_at = now(),
+                               updated_at = now()""",
+                        (
+                            mb, reg_dom,
+                            project_top_keys(nd_link_w, limit=MAX_ARRAY_ITEMS),
+                            json.dumps(nd_link_w, sort_keys=True),
+                            project_top_keys(nd_attach_w, limit=MAX_ARRAY_ITEMS),
+                            json.dumps(nd_attach_w, sort_keys=True),
+                            project_top_keys(nd_sel_w, limit=MAX_ARRAY_ITEMS),
+                            json.dumps(nd_sel_w, sort_keys=True),
+                            project_top_keys(nd_relay_w, limit=MAX_ARRAY_ITEMS),
+                            json.dumps(nd_relay_w, sort_keys=True),
+                            json.dumps(nd_mfs, sort_keys=True),
+                            json.dumps(nd_asks, sort_keys=True),
+                            int(d_n or 0) + 1,
+                        ),
+                    )
+                    updated_any = True
+
+            if updated_any:
+                _safe_commit(conn)
+            return updated_any
+    except Exception:
+        _safe_rollback(conn)
+        return False
+
+
+def apply_ask_escalation(
+    thread_pivot: dict[str, Any] | None,
+    asks_for: dict | None,
+    *,
+    ui_lang: str | None = None,
+) -> dict[str, Any] | None:
+    """Update an evaluated thread_pivot dict with ask_escalation, partial_cc_drop, and dormant_revival once asks_for is known."""
     if not isinstance(thread_pivot, dict) or not thread_pivot.get("known_thread"):
         return thread_pivot
     if not isinstance(asks_for, dict):
         return thread_pivot
+
     prior_asks = {
         str(a).strip().lower() for a in (thread_pivot.get("prior_asks") or ()) if a and str(a).strip()
     }
@@ -823,18 +1750,46 @@ def apply_ask_escalation(thread_pivot: dict[str, Any] | None, asks_for: dict | N
         ask_key for ask_key in ESCALATION_ASKS
         if bool(asks_for.get(ask_key)) and ask_key not in prior_asks
     ]
-    if not new_asks:
-        return thread_pivot
+    has_sens = _has_sensitive_ask(asks_for)
+
     reasons = list(thread_pivot.get("reasons") or ())
-    esc_reason = f"nieuwe risicovraag in bestaande thread ({', '.join(new_asks)})"
-    if esc_reason not in reasons:
-        reasons.append(esc_reason)
-    return {
-        **thread_pivot,
-        "ask_escalation": True,
-        "new_asks": new_asks,
-        "reasons": reasons,
-    }
+    updated = dict(thread_pivot)
+    changed = False
+
+    if new_asks:
+        esc_reason = _tr("conv.ask_escalation", lang=ui_lang, asks=", ".join(new_asks))
+        if esc_reason not in reasons:
+            reasons.append(esc_reason)
+        updated["ask_escalation"] = True
+        updated["new_asks"] = new_asks
+        changed = True
+
+    if has_sens and not updated.get("partial_cc_drop"):
+        cand_partial = [
+            str(c).strip().lower()
+            for c in (updated.get("_candidate_partial_cc") or ())
+            if c and str(c).strip()
+        ]
+        if cand_partial:
+            updated["partial_cc_drop"] = True
+            updated["partial_dropped_cc"] = cand_partial
+            p_reason = _tr("conv.partial_cc_drop", lang=ui_lang, preview=", ".join(cand_partial[:3]))
+            if p_reason not in reasons:
+                reasons.append(p_reason)
+            changed = True
+
+    if has_sens and not updated.get("dormant_revival") and updated.get("_dormant_gap_exceeded"):
+        updated["dormant_revival"] = True
+        days_int = int(round(float(updated.get("dormant_days") or 0.0)))
+        d_reason = _tr("conv.dormant_revival", lang=ui_lang, days=days_int)
+        if d_reason not in reasons:
+            reasons.append(d_reason)
+        changed = True
+
+    if not changed:
+        return thread_pivot
+    updated["reasons"] = reasons
+    return updated
 
 
 def record_contact_display_name(
@@ -891,8 +1846,12 @@ def evaluate_thread_pivot(
     asks_for: dict | None = None,
     is_reply: bool = False,
     since_days: int = 30,
+    has_external_links: bool = False,
+    has_attachments: bool = False,
+    now=None,
+    ui_lang: str | None = None,
 ) -> dict[str, Any]:
-    """Detect CC-drop, participant/Reply-To shift, and ask escalation on a known thread.
+    """Detect CC-drop, partial CC-drop, dormant revival, channel shift, participant shift, and ask escalation.
 
     Subject-key fallback is strictly gated on `is_reply=True`, a non-generic normalized
     subject (`len >= 8` and at least two words), and a bounded recency window (`since_days`),
@@ -909,6 +1868,11 @@ def evaluate_thread_pivot(
         "prior_turn_count": 0,
         "cc_drop": False,
         "dropped_cc": [],
+        "partial_cc_drop": False,
+        "partial_dropped_cc": [],
+        "dormant_revival": False,
+        "dormant_days": 0.0,
+        "thread_channel_shift": False,
         "participant_shift": False,
         "shift_detail": "",
         "ask_escalation": False,
@@ -927,11 +1891,20 @@ def evaluate_thread_pivot(
             if not _row_values(cur.fetchone())[0]:
                 return default
 
+            has_v2 = _table_has_column(cur, "dokimasia.thread_state", "had_external_links")
+            cols_sql = (
+                "thread_root_mid, initiated_by, participants, cc_addrs, "
+                "reply_to_domains, last_asks, turn_count, last_turn_at, "
+                "had_external_links, had_attachments, last_cc_addrs, prior_turn_gap_s"
+                if has_v2 else
+                "thread_root_mid, initiated_by, participants, cc_addrs, "
+                "reply_to_domains, last_asks, turn_count, last_turn_at"
+            )
+
             row = None
             if root_mid:
                 cur.execute(
-                    """SELECT thread_root_mid, initiated_by, participants, cc_addrs,
-                              reply_to_domains, last_asks, turn_count
+                    f"""SELECT {cols_sql}
                     FROM dokimasia.thread_state
                     WHERE mailbox = %s AND thread_root_mid = %s""",
                     (mb, root_mid),
@@ -939,8 +1912,7 @@ def evaluate_thread_pivot(
                 row = cur.fetchone()
             if row is None and allow_subject_fallback:
                 cur.execute(
-                    """SELECT thread_root_mid, initiated_by, participants, cc_addrs,
-                              reply_to_domains, last_asks, turn_count
+                    f"""SELECT {cols_sql}
                     FROM dokimasia.thread_state
                     WHERE mailbox = %s AND subject_key = %s
                       AND last_turn_at >= now() - (%s || ' days')::interval
@@ -953,16 +1925,26 @@ def evaluate_thread_pivot(
             if not row:
                 return default
 
+            vals = _row_values(row)
             (
                 found_root, initiated_by, prior_participants_raw, prior_cc_raw,
-                prior_rt_raw, prior_asks_raw, prior_turn_count,
-            ) = _row_values(row)
+                prior_rt_raw, prior_asks_raw, prior_turn_count, last_turn_at,
+            ) = vals[:8]
+            if has_v2 and len(vals) >= 12:
+                prior_had_links, prior_had_attaches, prior_last_cc_raw, prior_turn_gap_s = vals[8:12]
+            else:
+                prior_had_links = prior_had_attaches = False
+                prior_last_cc_raw = ()
+                prior_turn_gap_s = None
 
             prior_participants = [
                 str(p).strip().lower() for p in (prior_participants_raw or ()) if p and str(p).strip()
             ]
             prior_cc = [
                 str(c).strip().lower() for c in (prior_cc_raw or ()) if c and str(c).strip()
+            ]
+            prior_last_cc = [
+                str(c).strip().lower() for c in (prior_last_cc_raw or ()) if c and str(c).strip()
             ]
             prior_rt_doms = {
                 _reg_domain(str(d)) for d in (prior_rt_raw or ()) if d and _reg_domain(str(d))
@@ -980,17 +1962,35 @@ def evaluate_thread_pivot(
             curr_cc = [
                 str(c).strip().lower() for c in (cc_addrs or ()) if c and str(c).strip()
             ]
+            has_sens = _has_sensitive_ask(asks_for)
+            turns_n = int(prior_turn_count or 0)
 
             reasons: list[str] = []
 
-            # 1. CC-drop: prior CCs non-empty, current CCs empty, external sender
+            # 1. Full CC-drop: prior CCs non-empty, current CCs empty, external sender
             cc_drop = False
             dropped_cc: list[str] = []
             if prior_cc and not curr_cc and curr_from_addr != mb:
                 cc_drop = True
                 dropped_cc = list(prior_cc)
                 preview = ", ".join(dropped_cc[:3])
-                reasons.append(f"CC-deelnemers weggevallen ({preview})")
+                reasons.append(_tr("conv.cc_drop", lang=ui_lang, preview=preview))
+
+            # 1b. Partial CC-drop: some prior CCs removed while curr_cc non-empty, paired with sensitive ask
+            partial_cc_drop = False
+            partial_dropped_cc: list[str] = []
+            candidate_partial_cc: list[str] = []
+            baseline_cc = prior_last_cc if prior_last_cc else prior_cc
+            if baseline_cc and curr_cc and curr_from_addr != mb:
+                candidate_partial_cc = sorted(
+                    set(baseline_cc) - set(curr_cc) - {curr_from_addr, mb}
+                )
+                if candidate_partial_cc and has_sens:
+                    partial_cc_drop = True
+                    partial_dropped_cc = list(candidate_partial_cc)
+                    reasons.append(
+                        _tr("conv.partial_cc_drop", lang=ui_lang, preview=", ".join(partial_dropped_cc[:3]))
+                    )
 
             # 2. Participant / Reply-To domain shift
             participant_shift = False
@@ -1003,12 +2003,13 @@ def evaluate_thread_pivot(
                     and curr_rt_reg not in prior_part_doms
                 ):
                     participant_shift = True
+                    unknown_lbl = _tr("verdict.unknown", lang=ui_lang).lower()
                     shift_parts.append(
-                        f"nieuw Reply-To domein {curr_rt_reg} (afzender {curr_from_reg or 'onbekend'})"
+                        _tr("conv.new_reply_to", lang=ui_lang, rt=curr_rt_reg, sender=curr_from_reg or unknown_lbl)
                     )
                 if curr_from_reg and prior_part_doms and curr_from_reg not in prior_part_doms:
                     participant_shift = True
-                    shift_parts.append(f"nieuw afzenderdomein {curr_from_reg} in bestaande thread")
+                    shift_parts.append(_tr("conv.new_sender_domain", lang=ui_lang, dom=curr_from_reg))
             shift_detail = "; ".join(shift_parts)
             if participant_shift:
                 reasons.append(shift_detail)
@@ -1021,21 +2022,59 @@ def evaluate_thread_pivot(
                         new_asks.append(ask_key)
             ask_escalation = bool(new_asks)
             if ask_escalation:
-                reasons.append(f"nieuwe risicovraag in bestaande thread ({', '.join(new_asks)})")
+                reasons.append(_tr("conv.ask_escalation", lang=ui_lang, asks=", ".join(new_asks)))
+
+            # 4. Dormant thread revival: gap >= 30d or >= 3 * max(14d, prior_gap_days) + link/attach/sensitive ask
+            now_dt = _to_utc_dt(now) or datetime.now(timezone.utc)
+            last_dt = _to_utc_dt(last_turn_at)
+            gap_days = (
+                max(0.0, (now_dt - last_dt).total_seconds() / 86400.0)
+                if last_dt is not None else 0.0
+            )
+            dormant_days = round(gap_days, 1)
+            prior_gap_days = (
+                max(0.0, float(prior_turn_gap_s) / 86400.0)
+                if prior_turn_gap_s is not None else 0.0
+            )
+            dormant_gap_exceeded = bool(
+                gap_days >= 30.0
+                or gap_days >= 3.0 * max(14.0, prior_gap_days)
+            )
+            dormant_revival = bool(
+                dormant_gap_exceeded and (has_external_links or has_attachments or has_sens)
+            )
+            if dormant_revival:
+                reasons.append(_tr("conv.dormant_revival", lang=ui_lang, days=int(round(gap_days))))
+
+            # 5. Thread channel shift: >=2 prior turns, previously text-only, now introducing link or attachment
+            thread_channel_shift = bool(
+                has_v2
+                and turns_n >= 2
+                and not bool(prior_had_links)
+                and not bool(prior_had_attaches)
+                and (bool(has_external_links) or bool(has_attachments))
+            )
 
             return {
                 "known_thread": True,
                 "thread_root_mid": str(found_root),
                 "initiated_by": str(initiated_by or "unknown"),
-                "prior_turn_count": int(prior_turn_count or 0),
+                "prior_turn_count": turns_n,
                 "cc_drop": cc_drop,
                 "dropped_cc": dropped_cc,
+                "partial_cc_drop": partial_cc_drop,
+                "partial_dropped_cc": partial_dropped_cc,
+                "dormant_revival": dormant_revival,
+                "dormant_days": dormant_days,
+                "thread_channel_shift": thread_channel_shift,
                 "participant_shift": participant_shift,
                 "shift_detail": shift_detail,
                 "ask_escalation": ask_escalation,
                 "new_asks": new_asks,
                 "prior_asks": sorted(prior_asks),
                 "reasons": reasons,
+                "_dormant_gap_exceeded": dormant_gap_exceeded,
+                "_candidate_partial_cc": candidate_partial_cc,
             }
     except Exception:
         _safe_rollback(store.db)
@@ -1054,6 +2093,8 @@ def record_thread_turn(
     cc_addrs: list[str],
     asks_for: dict | None = None,
     initiated_by: str = "external",
+    has_external_links: bool = False,
+    has_attachments: bool = False,
 ) -> None:
     """Fail-open upsert of a conversation turn into dokimasia.thread_state."""
     mb = (mailbox or "").strip().lower()
@@ -1074,6 +2115,8 @@ def record_thread_turn(
         [str(k).strip().lower() for k, v in sorted(asks_for.items()) if v and str(k).strip()]
         if isinstance(asks_for, dict) else []
     )
+    has_ext = bool(has_external_links)
+    has_att = bool(has_attachments)
 
     try:
         with store.db.cursor() as cur:
@@ -1081,18 +2124,30 @@ def record_thread_turn(
             if not _row_values(cur.fetchone())[0]:
                 return
 
-            cur.execute(
-                """SELECT subject_key, initiated_by, participants, cc_addrs,
-                          reply_to_domains, last_asks, turn_count
-                FROM dokimasia.thread_state
-                WHERE mailbox = %s AND thread_root_mid = %s""",
-                (mb, root_mid),
-            )
+            has_v2 = _table_has_column(cur, "dokimasia.thread_state", "had_external_links")
+            if has_v2:
+                cur.execute(
+                    """SELECT subject_key, initiated_by, participants, cc_addrs,
+                              reply_to_domains, last_asks, turn_count,
+                              had_external_links, had_attachments
+                    FROM dokimasia.thread_state
+                    WHERE mailbox = %s AND thread_root_mid = %s""",
+                    (mb, root_mid),
+                )
+            else:
+                cur.execute(
+                    """SELECT subject_key, initiated_by, participants, cc_addrs,
+                              reply_to_domains, last_asks, turn_count
+                    FROM dokimasia.thread_state
+                    WHERE mailbox = %s AND thread_root_mid = %s""",
+                    (mb, root_mid),
+                )
             existing = cur.fetchone()
             if existing:
+                vals = _row_values(existing)
                 (
                     ex_sk, ex_init, ex_parts, ex_cc, ex_rt, ex_asks, ex_turns,
-                ) = _row_values(existing)
+                ) = vals[:7]
                 merged_sk = str(ex_sk or "") or sk
                 merged_init = str(ex_init) if ex_init in ("user_sent", "external") else init_val
                 merged_parts = _merge_bounded(ex_parts, part_in)
@@ -1100,38 +2155,87 @@ def record_thread_turn(
                 merged_rt = _merge_bounded(ex_rt, rt_in)
                 merged_asks = _merge_bounded(ex_asks, asks_in)
                 new_turns = int(ex_turns or 0) + 1
-                cur.execute(
-                    """UPDATE dokimasia.thread_state
-                       SET subject_key = %s,
-                           initiated_by = %s,
-                           participants = %s,
-                           cc_addrs = %s,
-                           reply_to_domains = %s,
-                           last_asks = %s,
-                           turn_count = %s,
-                           last_turn_at = now(),
-                           updated_at = now()
-                       WHERE mailbox = %s AND thread_root_mid = %s""",
-                    (
-                        merged_sk, merged_init, merged_parts, merged_cc,
-                        merged_rt, merged_asks, new_turns, mb, root_mid,
-                    ),
-                )
+                if has_v2:
+                    ex_had_links = bool(vals[7]) if len(vals) > 7 else False
+                    ex_had_att = bool(vals[8]) if len(vals) > 8 else False
+                    cur.execute(
+                        """UPDATE dokimasia.thread_state
+                           SET subject_key = %s,
+                               initiated_by = %s,
+                               participants = %s,
+                               cc_addrs = %s,
+                               reply_to_domains = %s,
+                               last_asks = %s,
+                               turn_count = %s,
+                               had_external_links = %s,
+                               had_attachments = %s,
+                               last_cc_addrs = %s,
+                               prior_turn_gap_s = GREATEST(0.0, EXTRACT(EPOCH FROM (now() - last_turn_at))),
+                               last_turn_at = now(),
+                               updated_at = now()
+                           WHERE mailbox = %s AND thread_root_mid = %s""",
+                        (
+                            merged_sk, merged_init, merged_parts, merged_cc,
+                            merged_rt, merged_asks, new_turns,
+                            ex_had_links or has_ext,
+                            ex_had_att or has_att,
+                            cc_clean,
+                            mb, root_mid,
+                        ),
+                    )
+                else:
+                    cur.execute(
+                        """UPDATE dokimasia.thread_state
+                           SET subject_key = %s,
+                               initiated_by = %s,
+                               participants = %s,
+                               cc_addrs = %s,
+                               reply_to_domains = %s,
+                               last_asks = %s,
+                               turn_count = %s,
+                               last_turn_at = now(),
+                               updated_at = now()
+                           WHERE mailbox = %s AND thread_root_mid = %s""",
+                        (
+                            merged_sk, merged_init, merged_parts, merged_cc,
+                            merged_rt, merged_asks, new_turns, mb, root_mid,
+                        ),
+                    )
             else:
-                cur.execute(
-                    """INSERT INTO dokimasia.thread_state
-                           (mailbox, thread_root_mid, subject_key, initiated_by,
-                            participants, cc_addrs, reply_to_domains, last_asks,
-                            turn_count, last_turn_at, updated_at)
-                       VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 1, now(), now())""",
-                    (
-                        mb, root_mid, sk, init_val,
-                        _merge_bounded((), part_in),
-                        cc_clean,
-                        _merge_bounded((), rt_in),
-                        _merge_bounded((), asks_in),
-                    ),
-                )
+                if has_v2:
+                    cur.execute(
+                        """INSERT INTO dokimasia.thread_state
+                               (mailbox, thread_root_mid, subject_key, initiated_by,
+                                participants, cc_addrs, reply_to_domains, last_asks,
+                                turn_count, had_external_links, had_attachments,
+                                last_cc_addrs, prior_turn_gap_s, last_turn_at, updated_at)
+                           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 1, %s, %s, %s, NULL, now(), now())""",
+                        (
+                            mb, root_mid, sk, init_val,
+                            _merge_bounded((), part_in),
+                            cc_clean,
+                            _merge_bounded((), rt_in),
+                            _merge_bounded((), asks_in),
+                            has_ext,
+                            has_att,
+                            cc_clean,
+                        ),
+                    )
+                else:
+                    cur.execute(
+                        """INSERT INTO dokimasia.thread_state
+                               (mailbox, thread_root_mid, subject_key, initiated_by,
+                                participants, cc_addrs, reply_to_domains, last_asks,
+                                turn_count, last_turn_at, updated_at)
+                           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 1, now(), now())""",
+                        (
+                            mb, root_mid, sk, init_val,
+                            _merge_bounded((), part_in),
+                            cc_clean,
+                            _merge_bounded((), rt_in),
+                            _merge_bounded((), asks_in),
+                        ),
+                    )
             _safe_commit(store.db)
     except Exception:
         _safe_rollback(store.db)

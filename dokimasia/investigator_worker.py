@@ -134,6 +134,9 @@ def build_job_payload(
     bill_warning: str | None = None,
     refs: list[str] | None = None,
     subject_key_text: str = "",
+    composite_drift: dict | None = None,
+    mailbox_surprise: dict | None = None,
+    ocr_link_hosts: list[str] | None = None,
 ) -> dict[str, Any]:
     """Build a sanitized, zero-raw-body JSON snapshot of Phase-1 facts for PG storage."""
     pay = payment or {}
@@ -186,6 +189,11 @@ def build_job_payload(
         "abused_saas_hosts": list(signals.get("abused_saas_hosts") or ())[:10],
         "qr_hosts_external": list(signals.get("qr_hosts_external") or ())[:10],
         "qr_hosts_first_party": list(signals.get("qr_hosts_first_party") or ())[:10],
+        "ocr_link_hosts": [
+            str(h)[:120]
+            for h in (ocr_link_hosts if ocr_link_hosts is not None else (signals.get("ocr_link_hosts") or ()))[:10]
+            if h
+        ],
         "link_host_enrichment": list(signals.get("link_host_enrichment") or ())[:2],
         "facts": {
             "from_domain": str(facts.get("from_domain") or ""),
@@ -227,6 +235,23 @@ def build_job_payload(
         "reasons": list(getattr(decision, "reasons", ()) or ())[:8],
         "bill": dict(getattr(decision, "bill", None) or {}) if isinstance(getattr(decision, "bill", None), dict) else None,
     }
+    safe_comp = None
+    if isinstance(composite_drift, dict) and composite_drift.get("composite_triggered"):
+        safe_comp = {
+            "weak_cues": [str(c)[:60] for c in (composite_drift.get("weak_cues") or ())[:6] if c],
+            "weak_count": int(composite_drift.get("weak_count") or 0),
+            "composite_triggered": True,
+        }
+    safe_surprise = None
+    if isinstance(mailbox_surprise, dict) and (
+        mailbox_surprise.get("high_surprise") or mailbox_surprise.get("low_surprise_support")
+    ):
+        safe_surprise = {
+            "high_surprise": bool(mailbox_surprise.get("high_surprise")),
+            "surprise_asks": [str(a)[:40] for a in (mailbox_surprise.get("surprise_asks") or ())[:6] if a],
+            "low_surprise_support": bool(mailbox_surprise.get("low_surprise_support")),
+            "archetype": str(mailbox_surprise.get("archetype") or ""),
+        }
     return {
         "version": 1,
         "facts": safe_facts,
@@ -243,6 +268,8 @@ def build_job_payload(
         "thread_pivot": dict(thread_pivot) if isinstance(thread_pivot, dict) else None,
         "style_drift": dict(style_drift) if isinstance(style_drift, dict) else None,
         "infra_drift": dict(infra_drift) if isinstance(infra_drift, dict) else None,
+        "composite_drift": safe_comp,
+        "mailbox_surprise": safe_surprise,
         "pub_intel": dict(pub_intel) if isinstance(pub_intel, dict) else None,
         "rdap_young": bool(rdap_young),
         "brand_verified": bool(brand_verified),
@@ -1106,6 +1133,50 @@ def _profile_imap_blocked_reason(
     return None
 
 
+def _commit_deferred_thread_turn(store, mailbox: str, uidvalidity: int, uid: int) -> bool:
+    """Commit a deferred thread_turn_snapshot from mail.decision_evidence after Investigator clear (fail-open)."""
+    db = getattr(store, "db", None)
+    if db is None or not mailbox or uidvalidity <= 0 or uid <= 0:
+        return False
+    try:
+        with db.cursor() as cur:
+            cur.execute(
+                """SELECT decision_evidence FROM dokimasia.mail
+                WHERE mailbox = %s AND uidvalidity = %s AND uid = %s""",
+                (mailbox, int(uidvalidity), int(uid)),
+            )
+            mrow = cur.fetchone()
+        if not mrow:
+            return False
+        raw_ev = _first_col(mrow)
+        ev = json.loads(raw_ev) if isinstance(raw_ev, str) and raw_ev.strip().startswith("{") else (
+            raw_ev if isinstance(raw_ev, dict) else {}
+        )
+        snap = ev.get("thread_turn_snapshot")
+        if not isinstance(snap, dict):
+            return False
+        if snap.get("participant_shift") or str(snap.get("dmarc") or "").lower() == "fail":
+            return False
+        from . import conversation as conv_mod
+        conv_mod.record_thread_turn(
+            store,
+            mailbox,
+            message_id=str(snap.get("message_id") or ""),
+            refs=list(snap.get("refs") or ()),
+            subject_key_text=str(snap.get("subject_key_text") or ""),
+            from_addr=str(snap.get("from_addr") or ""),
+            reply_to_domain=str(snap.get("reply_to_domain") or ""),
+            cc_addrs=list(snap.get("cc_addrs") or ()),
+            asks_for=snap.get("asks_for") if isinstance(snap.get("asks_for"), dict) else None,
+            initiated_by=str(snap.get("initiated_by") or "external"),
+            has_external_links=bool(snap.get("has_external_links")),
+            has_attachments=bool(snap.get("has_attachments")),
+        )
+        return True
+    except Exception:
+        return False
+
+
 def drain_outbox(store, cfg, box, *, limit: int = 10) -> list[dict[str, Any]]:
     """Drain queued investigator outbox items for this daemon's mailbox ONLY (single writer)."""
     db = getattr(store, "db", None)
@@ -1184,6 +1255,7 @@ def drain_outbox(store, cfg, box, *, limit: int = 10) -> list[dict[str, Any]]:
                         "summary": str(row.get("summary") or ""),
                     })
                     _finish_outbox(cur, outbox_id, "applied", outcome)
+                _commit_deferred_thread_turn(store, mailbox, uidvalidity, uid)
                 results.append({"outbox_id": outbox_id, "status": "applied", "outcome": outcome})
                 continue
 

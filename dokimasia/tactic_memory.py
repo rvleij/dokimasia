@@ -54,8 +54,26 @@ def tactic_digest(clean_text: str) -> str:
     return sha256(f"{RECIPE}:{clean_text}".encode("utf-8")).hexdigest()
 
 
-def should_lookup(*, facts: dict, signals: dict, personal_score: int, own_domain: str = "") -> bool:
-    """Only spend a live RAG query on cold, personal-approach, or rule-flagged mail."""
+_THREAD_PIVOT_LOOKUP_KEYS: tuple[str, ...] = (
+    "cc_drop",
+    "partial_cc_drop",
+    "dormant_revival",
+    "participant_shift",
+    "ask_escalation",
+)
+
+
+def should_lookup(
+    *,
+    facts: dict,
+    signals: dict,
+    personal_score: int,
+    own_domain: str = "",
+    thread_pivot: dict | None = None,
+    composite_drift: dict | None = None,
+    first_time_sensitive_ask: bool = False,
+) -> bool:
+    """Only spend a live RAG query on cold, personal-approach, rule-flagged, or drifting mail."""
     if signals.get("bulk"):
         return False
     auth = signals.get("auth") or {}
@@ -65,11 +83,18 @@ def should_lookup(*, facts: dict, signals: dict, personal_score: int, own_domain
     dom = (facts.get("registrable_domain") or "").strip().lower()
     if own and dom and (dom == own or dom.endswith("." + own)):
         return False
+    pivot_hit = isinstance(thread_pivot, dict) and any(
+        thread_pivot.get(k) for k in _THREAD_PIVOT_LOOKUP_KEYS
+    )
+    drift_hit = isinstance(composite_drift, dict) and bool(composite_drift.get("composite_triggered"))
     return bool(
         signals.get("first_contact")
         or signals.get("new_sender")
         or personal_score > 0
         or (signals.get("floor") or "safe") != "safe"
+        or pivot_hit
+        or drift_hit
+        or first_time_sensitive_ask
     )
 
 

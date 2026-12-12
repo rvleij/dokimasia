@@ -1016,3 +1016,239 @@ def detect_hidden_content(msg: EmailMessage) -> dict:
         "reasons": reasons,
     }
 
+
+# --- Behavioral Profiling v2 Pure Extractors (Mailer Family, Callback/TOAD, Flood Security) ---
+
+MAILER_FAMILIES = frozenset({
+    "apple_mail",
+    "outlook_desktop",
+    "outlook_web_graph",
+    "gmail_web",
+    "thunderbird",
+    "roundcube_webmail",
+    "esp_bulk",
+    "smtp_script",
+    "unknown",
+})
+
+_ESP_MAILER_RE = re.compile(
+    r"\b(?:sendgrid|mailchimp|mandrill|mailgun|postmark|sparkpost|hubspot|salesforce|"
+    r"klaviyo|brevo|sendinblue|exacttarget|constant\s*contact|amazonses|amazon\s*ses|"
+    r"campaign\s*monitor|mailjet|resend|customer\.io|intercom|zendesk)\b",
+    re.I,
+)
+_SCRIPT_MAILER_RE = re.compile(
+    r"\b(?:phpmailer|swiftmailer|nodemailer|python|smtplib|curl|golang|go-mail|"
+    r"ruby|actionmailer|javax\.mail|jakarta\.mail|perl|mime::lite|powershell)\b",
+    re.I,
+)
+_APPLE_MID_UUID_RE = re.compile(r"<[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}@", re.I)
+
+
+def extract_mailer_family(msg: EmailMessage | None) -> str:
+    """Normalize X-Mailer / User-Agent / Message-ID structure into a coarse mailer family.
+
+    Zero raw header values or software versions are returned or stored.
+    """
+    if msg is None or not hasattr(msg, "get"):
+        return "unknown"
+    x_mailer = str(msg.get("X-Mailer") or "").strip()
+    user_agent = str(msg.get("User-Agent") or "").strip()
+    hdr = f"{x_mailer} {user_agent}".strip().lower()
+    mid = str(msg.get("Message-ID") or "").strip()
+    mid_low = mid.lower()
+    has_ms_graph = bool(msg.get("X-MS-Exchange-Organization-AuthAs") or msg.get("X-MS-Has-Attach"))
+
+    if hdr:
+        if _ESP_MAILER_RE.search(hdr):
+            return "esp_bulk"
+        if _SCRIPT_MAILER_RE.search(hdr):
+            return "smtp_script"
+        if "apple mail" in hdr or "iphone mail" in hdr or "ipad mail" in hdr:
+            return "apple_mail"
+        if "thunderbird" in hdr or "mozilla/" in hdr:
+            return "thunderbird"
+        if "roundcube" in hdr or "sogo" in hdr or "horde" in hdr or "squirrelmail" in hdr:
+            return "roundcube_webmail"
+        if "microsoft outlook" in hdr or "outlook express" in hdr:
+            return "outlook_desktop"
+        if "outlook web" in hdr or "owa" in hdr or "exchange" in hdr:
+            return "outlook_web_graph"
+
+    if msg.get("X-SG-EID") or msg.get("X-Mailgun-Sid") or msg.get("X-MC-User") or msg.get("X-SES-Outgoing"):
+        return "esp_bulk"
+
+    if "@mail.gmail.com>" in mid_low:
+        return "gmail_web"
+    if ".prod.outlook.com>" in mid_low or ".eurprd" in mid_low or ".namprd" in mid_low:
+        return "outlook_web_graph"
+    if has_ms_graph and "@outlook.com>" in mid_low:
+        return "outlook_web_graph"
+    if _APPLE_MID_UUID_RE.search(mid) and not hdr:
+        return "apple_mail"
+    return "unknown"
+
+
+_CALLBACK_PHONE_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:\+|00)?\d[\d\s().-]{7,20}\d(?![A-Za-z0-9])"
+)
+_CALLBACK_DATE_RE = re.compile(
+    r"^(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4})$"
+)
+_CALLBACK_IBAN_RE = re.compile(r"\b[A-Z]{2}\d{2}[A-Z0-9]{10,30}\b")
+_CALLBACK_URL_RE = re.compile(r"https?://\S+", re.I)
+
+_CALLBACK_LURE_PHRASES: tuple[str, ...] = (
+    # English
+    "call to cancel",
+    "call us immediately",
+    "call support immediately",
+    "call our billing",
+    "to dispute this charge",
+    "dispute this transaction",
+    "auto-renewal",
+    "auto-debited",
+    "automatically debited",
+    "charged to your account",
+    "subscription renewed",
+    "cancel within 24 hours",
+    "cancel within 48 hours",
+    "geek squad",
+    "norton lifelock",
+    "mcafee renewal",
+    "antivirus protection plan",
+    "helpdesk number",
+    "toll-free",
+    "refund department",
+    # Dutch
+    "bel direct om te annuleren",
+    "bel ons direct",
+    "neem telefonisch contact op om te annuleren",
+    "automatisch afgeschreven",
+    "automatische verlenging",
+    "bedrag wordt afgeschreven",
+    "annuleren binnen 24 uur",
+    "klantenservice bellen",
+    "terugbetaling aanvragen",
+    # German
+    "rufen sie sofort an",
+    "sofort anrufen",
+    "automatische verlängerung",
+    "automatisch abgebucht",
+    "innerhalb von 24 stunden kündigen",
+    "gebührenfreie hotline",
+    "rückerstattung telefonisch",
+    "um diese abbuchung zu stornieren",
+)
+
+_CALLBACK_ACTION_RE = re.compile(
+    r"\b(?:call|dial|phone|reach\s+us|contact\s+support|helpline|hotline|"
+    r"bel|bellen|telefonisch|rufen\s+sie|anrufen)\b",
+    re.I,
+)
+
+
+def extract_callback_signals(
+    body: str,
+    links: list[dict] | tuple[dict, ...] = (),
+    *,
+    sender_domain: str = "",
+    extra_text: str = "",
+) -> dict:
+    """Detect linkless callback phishing (TOAD) cues without persisting raw phone numbers.
+
+    Returns `{matched, zero_external_links, phone_count, cue_hits}` where `matched` is True
+    only when there are zero external HTTP links, at least one prominent phone number in
+    body/OCR text, and clear billing/renewal/support callback lure phrasing.
+    """
+    sender_reg = registrable_domain(sender_domain) if sender_domain else ""
+    external_links = 0
+    for item in links or ():
+        if not isinstance(item, dict):
+            continue
+        href = str(item.get("href") or "").strip()
+        if not href.lower().startswith(("http://", "https://")):
+            continue
+        host = (urlparse(href).hostname or "").strip(".").lower()
+        if not host:
+            continue
+        if sender_reg and registrable_domain(host) == sender_reg:
+            continue
+        external_links += 1
+
+    combined = "\n".join(p for p in (body or "", extra_text or "") if p)
+    if _CALLBACK_URL_RE.search(combined):
+        for raw_url in _CALLBACK_URL_RE.findall(combined):
+            host = (urlparse(raw_url.rstrip(".,;:!?")).hostname or "").strip(".").lower()
+            if host and (not sender_reg or registrable_domain(host) != sender_reg):
+                external_links += 1
+
+    zero_external_links = external_links == 0
+    low = combined.lower()
+    cue_hits = [p for p in _CALLBACK_LURE_PHRASES if p in low][:6]
+    has_call_verb = bool(_CALLBACK_ACTION_RE.search(low))
+
+    # Count distinct normalized phone numbers outside dates/IBANs/URLs (never return raw digits)
+    cleaned = _CALLBACK_IBAN_RE.sub(" ", _CALLBACK_URL_RE.sub(" ", combined))
+    phone_norms: set[str] = set()
+    for match in _CALLBACK_PHONE_RE.finditer(cleaned):
+        cand = match.group(0).strip()
+        if _CALLBACK_DATE_RE.match(cand):
+            continue
+        digits = re.sub(r"\D", "", cand)
+        if 8 <= len(digits) <= 15:
+            phone_norms.add(digits)
+
+    phone_count = len(phone_norms)
+    matched = bool(
+        zero_external_links
+        and phone_count >= 1
+        and (len(cue_hits) >= 2 or (len(cue_hits) >= 1 and has_call_verb))
+    )
+    return {
+        "matched": matched,
+        "zero_external_links": zero_external_links,
+        "phone_count": phone_count,
+        "cue_hits": cue_hits,
+    }
+
+
+_FLOOD_SECURITY_RE = re.compile(
+    r"\b(?:verification\s+code|security\s+alert|suspicious\s+sign[\s-]?in|"
+    r"unusual\s+sign[\s-]?in|new\s+sign[\s-]?in|password\s+reset|reset\s+your\s+password|"
+    r"two[\s-]?factor|2fa|mfa|one[\s-]?time\s+(?:code|passcode|password)|otp|"
+    r"account\s+recovery|wire\s+transfer|bank\s+transfer|payment\s+confirmation|"
+    r"new\s+device\s+login|beveiligingswaarschuwing|wachtwoord\s+resetten|"
+    r"verificatiecode|verdachte\s+aanmelding|nieuwe\s+inlogpoging|overboeking|"
+    r"sicherheitswarnung|passwort\s+zurücksetzen|bestätigungscode|"
+    r"ungewöhnliche\s+anmeldung|überweisung)\b",
+    re.I,
+)
+
+
+def is_security_or_financial_alert(
+    subject: str,
+    body: str,
+    *,
+    from_domain: str = "",
+    brand_domains: dict[str, tuple[str, ...]] | tuple[str, ...] = (),
+) -> bool:
+    """True when an email looks like a security/MFA/password/financial alert that may be buried by email bombing."""
+    hay = f"{subject or ''}\n{(body or '')[:1500]}"
+    if _FLOOD_SECURITY_RE.search(hay):
+        return True
+    dom = registrable_domain(from_domain) if from_domain else ""
+    if dom and brand_domains:
+        if isinstance(brand_domains, dict):
+            all_doms = {registrable_domain(d) for vals in brand_domains.values() for d in vals if d}
+        else:
+            all_doms = {registrable_domain(d) for d in brand_domains if d}
+        if dom in all_doms and re.search(
+            r"\b(?:alert|security|login|password|code|iban|payment|transfer|rekening|betaling|sicherheit|zahlung)\b",
+            hay,
+            re.I,
+        ):
+            return True
+    return False
+
+

@@ -534,7 +534,13 @@ def main(argv=None) -> int:
             from dokimasia import tone as _tone
             _prof = _tone.refresh_mailbox_profiles(writer.db)
             if not quiet and _prof.get("status") == "ok":
-                say(quiet, f"mailbox_profile refreshed: {_prof.get('updated', 0)} mailboxes", flush=True)
+                _arch_bits = [
+                    f"{_mb}={_meta['derived_archetype']}"
+                    for _mb, _meta in sorted((_prof.get("mailboxes") or {}).items())
+                    if isinstance(_meta, dict) and _meta.get("derived_archetype")
+                ]
+                _arch_suffix = f" ({', '.join(_arch_bits)})" if _arch_bits else ""
+                say(quiet, f"mailbox_profile refreshed: {_prof.get('updated', 0)} mailboxes{_arch_suffix}", flush=True)
         except Exception as exc:  # noqa: BLE001
             print(f"warning: mailbox_profile refresh skipped: {type(exc).__name__}", flush=True)
         try:

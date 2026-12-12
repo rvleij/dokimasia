@@ -1,7 +1,11 @@
 """Executed only inside attachment_text's empty-root, offline bubblewrap sandbox."""
+import glob
 import json
+import os
 import re
 import resource
+import shutil
+import subprocess
 import sys
 from urllib.parse import urlparse
 
@@ -9,6 +13,12 @@ MAX_INPUT = 4 * 1024 * 1024
 MAX_TEXT = 100_000
 MAX_QR_PAGES = 3
 MAX_QR_HOSTS = 10
+MAX_OCR_PAGES = 2
+MAX_OCR_TEXT = 8_000
+MAX_OCR_EDGE = 2400
+MAX_OCR_HOSTS = 10
+OCR_TEXT_MIN_CHARS = 40
+OCR_TIMEOUT_S = 3
 MAX_LINK_HOSTS = 20
 MAX_XML_NODES = 10_000
 MAX_IMAGE_DIM = 4096
@@ -151,6 +161,103 @@ def _qr_hosts_from_pixmap(pix) -> list[str]:
             if len(hosts) >= MAX_QR_HOSTS:
                 break
     return hosts
+
+
+def _find_tesseract() -> str:
+    """Locate the system tesseract binary inside the read-only /usr mount."""
+    if os.path.isfile("/usr/bin/tesseract") and os.access("/usr/bin/tesseract", os.X_OK):
+        return "/usr/bin/tesseract"
+    return shutil.which("tesseract") or ""
+
+
+def _ocr_langs_and_tessdata() -> tuple[str, str]:
+    """Detect installed subset of eng/nld/deu traineddata without writing to disk."""
+    candidates: list[str] = []
+    env_prefix = (os.environ.get("TESSDATA_PREFIX") or "").strip()
+    if env_prefix:
+        candidates.append(env_prefix)
+    candidates.extend(sorted(glob.glob("/usr/share/tesseract-ocr/*/tessdata"), reverse=True))
+    candidates.append("/usr/share/tessdata")
+    first_existing = ""
+    for directory in candidates:
+        if not directory or not os.path.isdir(directory):
+            continue
+        if not first_existing:
+            first_existing = directory
+        found = [
+            lang for lang in ("eng", "nld", "deu")
+            if os.path.isfile(os.path.join(directory, f"{lang}.traineddata"))
+        ]
+        if found:
+            return "+".join(found), directory
+    return "eng", first_existing
+
+
+def _normalize_ocr_text(raw: str) -> str:
+    """Normalize OCR text lines and bound strictly to MAX_OCR_TEXT."""
+    if not raw:
+        return ""
+    cleaned = raw.replace("\r\n", "\n").replace("\r", "\n").replace("\x00", "")
+    lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in cleaned.splitlines()]
+    lines = [ln for ln in lines if ln]
+    return "\n".join(lines)[:MAX_OCR_TEXT]
+
+
+def _ocr_pixmap(pix) -> tuple[str, bool]:
+    """Run offline Tesseract OCR on a PyMuPDF Pixmap via stdin/stdout pipes (zero temp files)."""
+    tess_bin = _find_tesseract()
+    if not tess_bin:
+        return "", False
+    if pix.width <= 0 or pix.height <= 0 or pix.width > MAX_IMAGE_DIM or pix.height > MAX_IMAGE_DIM:
+        return "", False
+    work_pix = pix
+    max_dim = max(work_pix.width, work_pix.height)
+    if max_dim > MAX_OCR_EDGE:
+        factor = 0
+        while (max_dim >> factor) > MAX_OCR_EDGE and factor < 6:
+            factor += 1
+        if factor > 0:
+            try:
+                import pymupdf
+                scaled = pymupdf.Pixmap(pix)
+                scaled.shrink(factor)
+                work_pix = scaled
+            except Exception:
+                if hasattr(pix, "shrink"):
+                    try:
+                        pix.shrink(factor)
+                    except Exception:
+                        pass
+    try:
+        png_bytes = work_pix.tobytes("png")
+    except Exception:
+        return "", False
+    if not png_bytes:
+        return "", False
+    langs, tessdata_dir = _ocr_langs_and_tessdata()
+    env = {"OMP_THREAD_LIMIT": "1"}
+    if tessdata_dir:
+        env["TESSDATA_PREFIX"] = tessdata_dir
+    elif os.environ.get("TESSDATA_PREFIX"):
+        env["TESSDATA_PREFIX"] = os.environ["TESSDATA_PREFIX"]
+    if os.environ.get("LD_LIBRARY_PATH"):
+        env["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH"]
+    try:
+        proc = subprocess.run(
+            [tess_bin, "stdin", "stdout", "-l", langs, "--psm", "6"],
+            input=png_bytes,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=OCR_TIMEOUT_S,
+            env=env,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return "", False
+    if proc.returncode != 0:
+        return "", False
+    raw = (proc.stdout or b"").decode("utf-8", errors="replace")
+    return _normalize_ocr_text(raw), True
 
 
 def _pdf_decode_name(raw_name: str) -> str:
@@ -920,7 +1027,14 @@ def extract(kind, data):
                 return {'status': 'limit'}
             pix = page.get_pixmap(colorspace=pymupdf.csGRAY, alpha=False)
             qr_hosts = _qr_hosts_from_pixmap(pix)
-            return {'status': 'ok', 'text': '', 'qr_hosts': qr_hosts}
+            ocr_text, ocr_used = _ocr_pixmap(pix)
+            ocr_hosts = _extract_http_hosts(ocr_text)[:MAX_OCR_HOSTS] if ocr_text else []
+            out = {'status': 'ok', 'text': '', 'qr_hosts': qr_hosts, 'ocr_used': bool(ocr_used)}
+            if ocr_text:
+                out['ocr_text'] = ocr_text
+            if ocr_hosts:
+                out['ocr_hosts'] = ocr_hosts
+            return out
     if kind == 'pdf':
         import pymupdf
         with pymupdf.open(stream=data, filetype='pdf') as doc:
@@ -937,6 +1051,9 @@ def extract(kind, data):
                 return {'status': 'invalid'}
             chunks = []; size = 0; qr_hosts: list[str] = []
             link_hosts_set: set[str] = set()
+            ocr_chunks: list[str] = []
+            ocr_len = 0
+            ocr_used = False
             for idx, page in enumerate(doc):
                 text = page.get_text()
                 size += len(text)
@@ -956,21 +1073,67 @@ def extract(kind, data):
                                 break
                     except Exception:
                         pass
-                if idx < MAX_QR_PAGES and len(qr_hosts) < MAX_QR_HOSTS:
+                need_qr = idx < MAX_QR_PAGES and len(qr_hosts) < MAX_QR_HOSTS
+                stripped_page_text = text.strip()
+                has_images = False
+                if idx < MAX_OCR_PAGES and ocr_len < MAX_OCR_TEXT and len(stripped_page_text) < OCR_TEXT_MIN_CHARS:
+                    if not stripped_page_text:
+                        has_images = True
+                    else:
+                        try:
+                            has_images = bool(page.get_images())
+                        except Exception:
+                            has_images = False
+                need_ocr = (
+                    idx < MAX_OCR_PAGES
+                    and ocr_len < MAX_OCR_TEXT
+                    and len(stripped_page_text) < OCR_TEXT_MIN_CHARS
+                    and has_images
+                )
+                if need_qr or need_ocr:
                     try:
                         pix = page.get_pixmap(dpi=150, colorspace=pymupdf.csGRAY, alpha=False)
-                        for h in _qr_hosts_from_pixmap(pix):
-                            if h not in qr_hosts and len(qr_hosts) < MAX_QR_HOSTS:
-                                qr_hosts.append(h)
                     except Exception:
-                        pass
+                        pix = None
+                    if pix is not None:
+                        if need_qr:
+                            try:
+                                for h in _qr_hosts_from_pixmap(pix):
+                                    if h not in qr_hosts and len(qr_hosts) < MAX_QR_HOSTS:
+                                        qr_hosts.append(h)
+                            except Exception:
+                                pass
+                        if need_ocr:
+                            try:
+                                page_ocr, page_ocr_used = _ocr_pixmap(pix)
+                                if page_ocr_used:
+                                    ocr_used = True
+                                if page_ocr:
+                                    remaining = MAX_OCR_TEXT - ocr_len
+                                    if remaining > 0:
+                                        piece = page_ocr[:remaining]
+                                        ocr_chunks.append(piece)
+                                        ocr_len += len(piece) + 1
+                            except Exception:
+                                pass
             text = '\n'.join(chunks)
+            ocr_text = '\n'.join(ocr_chunks)[:MAX_OCR_TEXT].strip()
+            ocr_hosts = _extract_http_hosts(ocr_text)[:MAX_OCR_HOSTS] if ocr_text else []
             link_hosts = sorted(link_hosts_set)[:MAX_LINK_HOSTS]
-            out = {'status': 'ok' if (text.strip() or qr_hosts or link_hosts) else 'no_text', 'text': text}
+            out = {
+                'status': 'ok' if (text.strip() or ocr_text or qr_hosts or link_hosts) else 'no_text',
+                'text': text,
+            }
             if qr_hosts:
                 out['qr_hosts'] = qr_hosts
             if link_hosts:
                 out['link_hosts'] = link_hosts
+            if ocr_text:
+                out['ocr_text'] = ocr_text
+            if ocr_hosts:
+                out['ocr_hosts'] = ocr_hosts
+            if ocr_used:
+                out['ocr_used'] = True
             return out
     if kind == 'svg':
         import xml.etree.ElementTree as ET
@@ -1138,8 +1301,8 @@ def extract(kind, data):
 
 
 def main():
-    resource.setrlimit(resource.RLIMIT_AS, (384 * 1024 * 1024, 384 * 1024 * 1024))
-    resource.setrlimit(resource.RLIMIT_CPU, (3, 3))
+    resource.setrlimit(resource.RLIMIT_AS, (448 * 1024 * 1024, 448 * 1024 * 1024))
+    resource.setrlimit(resource.RLIMIT_CPU, (5, 5))
     resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
     resource.setrlimit(resource.RLIMIT_NOFILE, (32, 32))
     resource.setrlimit(resource.RLIMIT_NPROC, (16, 16))
