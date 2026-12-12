@@ -421,7 +421,7 @@
       "domain_contains": ["manege", "eversports", "vereniging", "sportclub"]
     },
     "financial": {
-      "domain_exact": ["ing.nl"],
+      "domain_exact": ["ing.nl", "ing.com"],
       "domain_suffix": [],
       "domain_contains": ["degiro", "rabobank", "bunq", "knab", "abnamro", "snsbank", "asnbank", "triodos"]
     },

@@ -479,6 +479,101 @@ class PersonalIdentityAndLookalikeSignalTests(unittest.TestCase):
             self.assertEqual(sig_hyph["floor"], "suspicious")
             self.assertTrue(sig_hyph["hard"])
 
+    def test_personal_domain_lookalike_excludes_freemail_and_shared_domains_while_preserving_invariants(self):
+        from dokimasia.baseline import is_shared_sender_domain
+        from dokimasia.features import sender_facts
+
+        # Sanity check: without the freemail/shared guard, gmail.com vs mail.microsoft collides at edit distance 1.
+        self.assertEqual(
+            S.lookalike("gmail.com", ("mail.microsoft",), personal_vendor=True),
+            "mail.microsoft",
+        )
+
+        # 1. Freemail sender (gmail.com) with mail.microsoft in personal_vendor_domains -> NO personal_domain_lookalike.
+        freemail_msg = _make_email(
+            from_hdr="Personal Contact <friend@gmail.com>",
+            auth="spf=pass; dkim=pass; dmarc=pass",
+        )
+        self.assertTrue(sender_facts(freemail_msg)["freemail"])
+        sig_freemail = S.rule_signals(
+            freemail_msg,
+            authserv=AUTH_SERV,
+            history_hits=19,
+            sent_to=5,
+            identity_ctx={
+                "maturity_tier": "mature_two_way",
+                "personal_vendor_domains": ["mail.microsoft"],
+            },
+        )
+        self.assertNotIn("personal_domain_lookalike", sig_freemail["signal_codes"])
+        self.assertEqual(sig_freemail["floor"], "safe")
+        self.assertFalse(sig_freemail["hard"])
+
+        # 2. Shared non-freemail sender domain (is_shared_sender_domain == True) -> NO personal_domain_lookalike.
+        shared_msg = _make_email(
+            from_hdr="Platform Alerts <alerts@sendgrid.net>",
+            auth="spf=pass; dkim=pass; dmarc=pass",
+        )
+        shared_facts = sender_facts(shared_msg)
+        self.assertFalse(shared_facts["freemail"])
+        self.assertTrue(is_shared_sender_domain(shared_facts["registrable_domain"]))
+        self.assertEqual(
+            S.lookalike("sendgrid.net", ("sendgrld.nl",), personal_vendor=True),
+            "sendgrld.nl",
+        )
+        sig_shared = S.rule_signals(
+            shared_msg,
+            authserv=AUTH_SERV,
+            history_hits=0,
+            identity_ctx={
+                "maturity_tier": "cold",
+                "personal_vendor_domains": ["sendgrld.nl", "sendgrid.com"],
+            },
+        )
+        self.assertNotIn("personal_domain_lookalike", sig_shared["signal_codes"])
+        self.assertEqual(sig_shared["floor"], "safe")
+        self.assertFalse(sig_shared["hard"])
+
+        # 3. Safety invariant: freemail display-name impersonation STILL triggers hard suspicious.
+        imp_msg = _make_email(
+            from_hdr="Jane Director <imposter@gmail.com>",
+            auth="spf=pass; dkim=pass; dmarc=pass",
+        )
+        sig_imp = S.rule_signals(
+            imp_msg,
+            authserv=AUTH_SERV,
+            history_hits=0,
+            identity_ctx={
+                "maturity_tier": "cold",
+                "display_name_collisions": [
+                    {"addr": "jane@partner.example", "registrable_domain": "partner.example"}
+                ],
+                "personal_vendor_domains": ["mail.microsoft"],
+            },
+        )
+        self.assertIn("personal_display_impersonation", sig_imp["signal_codes"])
+        self.assertNotIn("personal_domain_lookalike", sig_imp["signal_codes"])
+        self.assertEqual(sig_imp["floor"], "suspicious")
+        self.assertTrue(sig_imp["hard"])
+
+        # 4. Safety invariant: non-freemail lookalike (suppller.nl vs supplier.nl) STILL triggers hard suspicious.
+        typo_msg = _make_email(
+            from_hdr="Billing <invoices@suppller.nl>",
+            auth="spf=pass; dkim=pass; dmarc=pass",
+        )
+        sig_typo = S.rule_signals(
+            typo_msg,
+            authserv=AUTH_SERV,
+            history_hits=0,
+            identity_ctx={
+                "maturity_tier": "cold",
+                "personal_vendor_domains": ["supplier.nl"],
+            },
+        )
+        self.assertIn("personal_domain_lookalike", sig_typo["signal_codes"])
+        self.assertEqual(sig_typo["floor"], "suspicious")
+        self.assertTrue(sig_typo["hard"])
+
     def test_personal_display_impersonation_established_inbound_only_notification_floors_soft_review(self):
         # Automated notification platform (e.g. GitHub) is inbound_only but established + DMARC=pass -> soft L1 review.
         gh_msg = _make_email(

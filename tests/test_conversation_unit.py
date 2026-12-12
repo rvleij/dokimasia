@@ -432,6 +432,53 @@ class FailOpenAndDiscoveryTests(unittest.TestCase):
         self.assertFalse(res["drifted"])
         self.assertFalse(broken_conn.rolled_back)
 
+    def test_lookup_identity_context_excludes_freemail_and_shared_vendor_domains(self):
+        class _VendorCursor:
+            def __init__(self):
+                self._last_sql = ""
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def execute(self, sql, params=None):
+                self._last_sql = str(sql)
+
+            def fetchone(self):
+                if "to_regclass('dokimasia.contact_identity_graph')" in self._last_sql:
+                    return (True,)
+                if "SELECT maturity_tier" in self._last_sql:
+                    return ("mature_two_way",)
+                if "COALESCE(SUM(in_n), 0)" in self._last_sql:
+                    return (0, 0, None, False)
+                if "to_regclass('dokimasia.contact')" in self._last_sql:
+                    return (False,)
+                return None
+
+            def fetchall(self):
+                if "SELECT DISTINCT registrable_domain" in self._last_sql:
+                    return [
+                        ("gmail.com",),
+                        ("icloud.com",),
+                        ("outlook.com",),
+                        ("sendgrid.net",),
+                        ("supplier.nl",),
+                        ("partner.example",),
+                    ]
+                return []
+
+        store = _FakeStore(_FakeConn(_VendorCursor))
+        ident = conv.lookup_identity_context(
+            store,
+            "alice@org.example",
+            from_addr="friend@gmail.com",
+            display_name="Friend",
+            registrable_domain="gmail.com",
+        )
+        self.assertEqual(ident["personal_vendor_domains"], ("supplier.nl", "partner.example"))
+
 
 if __name__ == "__main__":
     unittest.main()

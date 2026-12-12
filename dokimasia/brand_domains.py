@@ -67,7 +67,7 @@ def load_brand_packs(
 
 
 VERIFIED = {
-    'ABN AMRO': ('abnamro.nl',), 'ING': ('ing.nl',),
+    'ABN AMRO': ('abnamro.nl',), 'ING': ('ing.nl', 'ing.com'),
     'Rabobank': ('rabobank.nl',), 'Kendrion': ('kendrion.com',),
     'Microsoft': ('microsoft.com',), 'Apple': ('apple.com',),
     'Amazon': ('amazon.com', 'amazon.nl', 'amazon.de', 'amazon.co.uk', 'amazon.fr', 'amazon.eu'),

@@ -327,6 +327,69 @@ class BrandDisplayRuleTest(unittest.TestCase):
                 out = self.sig("ONVZ", addr)
                 self.assertFalse(any("displaynaam noemt een merk" in h for h in out["hits"]))
 
+    def test_ing_com_is_verified_ing_brand_domain_and_ing_lookalikes_stay_hard(self):
+        from dokimasia import brand_domains as BD
+
+        packs = BD.load_brand_packs(("global", "nl"))
+        self.assertIn("ing.nl", packs["ING"])
+        self.assertIn("ing.com", packs["ING"])
+        self.assertIn("ing.nl", BD.VERIFIED["ING"])
+        self.assertIn("ing.com", BD.VERIFIED["ING"])
+
+        tax_nl = json.loads(
+            (pathlib.Path(__file__).resolve().parents[1] / "dokimasia" / "packs" / "taxonomy_nl.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertIn("ing.com", tax_nl["kind_domain_hints"]["financial"]["domain_exact"])
+
+        # DMARC-passing mail from mail@ing.com claiming ING does NOT trigger lookalike_domain or brand_mismatch.
+        raw_ing_com = (
+            "From: ING Pensioenbeleggen <mail@ing.com>\r\n"
+            "Authentication-Results: mail.example.com; spf=pass; dkim=pass; dmarc=pass header.from=ing.com\r\n"
+            "Subject: Kwartaalbericht ING Pensioenbeleggen\r\n"
+            "MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n"
+            "Lees het kwartaaloverzicht van ING.\r\n"
+        ).encode()
+        msg_ing_com = F.parse_message(raw_ing_com)
+        for label, bdoms in (("VERIFIED", BD.VERIFIED), ("nl_pack", packs)):
+            with self.subTest(source=label):
+                out = rule_signals(
+                    msg_ing_com,
+                    brands=tuple(bdoms.keys()),
+                    brand_domains=bdoms,
+                    authserv="mail.example.com",
+                    history_hits=16,
+                    sent_to=0,
+                )
+                self.assertNotIn("lookalike_domain", out["signal_codes"])
+                self.assertNotIn("brand_mismatch", out["signal_codes"])
+                self.assertEqual(out["floor"], "safe")
+                self.assertFalse(out["hard"])
+
+        # Actual ING lookalikes MUST stay hard suspicious via lookalike_domain.
+        for spoof_dom in ("ing-nl.com", "ing-login.nl", "ing-bank-login.nl", "ing.org"):
+            with self.subTest(spoof_dom=spoof_dom):
+                raw_spoof = (
+                    f"From: ING <security@{spoof_dom}>\r\n"
+                    f"Authentication-Results: mail.example.com; spf=pass; dkim=pass; dmarc=pass header.from={spoof_dom}\r\n"
+                    "Subject: Belangrijk bericht\r\n"
+                    "MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n"
+                    "Controleer uw gegevens.\r\n"
+                ).encode()
+                out_spoof = rule_signals(
+                    F.parse_message(raw_spoof),
+                    brands=tuple(packs.keys()),
+                    brand_domains=packs,
+                    authserv="mail.example.com",
+                    history_hits=0,
+                    sent_to=0,
+                )
+                self.assertIn("lookalike_domain", out_spoof["signal_codes"])
+                self.assertEqual(out_spoof["floor"], "suspicious")
+                self.assertTrue(out_spoof["hard"])
+
+
 
 class OwnDomainAuthTest(unittest.TestCase):
     """Robin, 2026-11-06: only example.com authenticated mail may be treated as our own submission.
