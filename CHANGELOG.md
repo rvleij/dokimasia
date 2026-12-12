@@ -6,6 +6,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
+## [1.0.7] — Lookalike & ING Brand Pack Fixes, Archive Trace Stability & Hardened Investigator JSON Parsing
+
+### Fixed
+- **Freemail and shared-domain false positives in `personal_domain_lookalike` (`dokimasia.signals`, `dokimasia.baseline`, PR #26):**
+  - Excluded freemail (`facts["freemail"]`) and multi-tenant shared sender domains (`sender_shared`) from the `personal_domain_lookalike` vendor cousin-domain check while preserving hard `personal_display_impersonation`, curated brand `lookalike_domain`, and non-freemail/non-shared vendor lookalike detection.
+  - Added `mail.microsoft` to `SHARED_SENDER_DOMAINS` so Microsoft's multi-tenant mail domain is excluded from `personal_vendor_domains` and domain-level trust aggregation.
+- **Missing `ing.com` in the `ING` brand and NL taxonomy packs (`dokimasia/brands/nl.json`, `dokimasia.brand_domains`, `dokimasia/packs/taxonomy_nl.json`, PR #26):**
+  - Added `ing.com` alongside `ing.nl` in the `nl` brand pack, `VERIFIED['ING']`, NL financial `kind_domain_hints`, and legacy flat-config expansion in `domain_sets()`, eliminating false `lookalike_domain` hits on authenticated `ing.com` mail while keeping ING lookalikes and DMARC-failing `ing.com` spoofs hard `suspicious`.
+- **Archive trace `TypeError` when optional `review` role is absent (`dokimasia.profile_behavior`, PR #27):**
+  - Defaulted missing folder roles in `trace()` to `frozenset()` instead of `()`, eliminating `TypeError: unsupported operand type(s) for &: 'tuple' and 'set'` on Archive transitions when `'review'` is omitted from `maps`.
+  - Added guarded non-PII diagnostic location logging (`_safe_exc_location`) for `behavior_v1 unavailable` warnings in `start()`.
+
+### Changed
+- **Hardened Investigator step JSON parsing and malformed-JSON retry loop (`dokimasia.investigator`, PR #27):**
+  - Extended `_extract_first_multi_call_tool()` to recover the first `call_tool` from consecutive fenced JSON blocks and raw/fenced JSON arrays `[call_tool, ...]` while strictly rejecting `final`, mixed `call_tool` + `final`, duplicate `final`, interleaved prose, or trailing non-JSON text (preserving fail-closed semantics).
+  - Allowed up to 2 malformed-JSON format retries within step and deadline budgets, maintaining strict `user`/`assistant` role alternation with a fixed redacted placeholder, adding explicit JSON escaping guidance, and nudging `temperature` from `0.0` to `0.2` on retry turns only (preserving `temperature = "omit"` for reasoning models).
+
+---
+
 ## [1.0.6] — Granular PDF Active-Content Inspection, Multi-Domain Trust Flows, Passive CNAME Context & Portal i18n
 
 ### Added
