@@ -389,6 +389,46 @@ class BrandDisplayRuleTest(unittest.TestCase):
                 self.assertEqual(out_spoof["floor"], "suspicious")
                 self.assertTrue(out_spoof["hard"])
 
+        # DMARC-failing spoof of ing.com MUST trigger hard brand_dmarc_fail.
+        raw_dmarc_fail = (
+            "From: ING <spoof@ing.com>\r\n"
+            "Authentication-Results: mail.example.com; spf=fail; dkim=fail; dmarc=fail header.from=ing.com\r\n"
+            "Subject: Uw rekening\r\n"
+            "MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n"
+            "Log in.\r\n"
+        ).encode()
+        out_fail = rule_signals(
+            F.parse_message(raw_dmarc_fail),
+            brands=tuple(packs.keys()),
+            brand_domains=packs,
+            authserv="mail.example.com",
+            history_hits=16,
+            sent_to=0,
+        )
+        self.assertIn("brand_dmarc_fail", out_fail["signal_codes"])
+        self.assertEqual(out_fail["floor"], "suspicious")
+        self.assertTrue(out_fail["hard"])
+
+        # DMARC-pass mail from ing.com with click.ing.com href and www.ing.nl anchor has no link_text_mismatch.
+        raw_ing_link = (
+            "From: ING <mail@ing.com>\r\n"
+            "Authentication-Results: mail.example.com; spf=pass; dkim=pass; dmarc=pass header.from=ing.com\r\n"
+            "Subject: Overzicht\r\n"
+            "MIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n"
+            '<a href="https://click.ing.com/opaque">www.ing.nl</a>'
+        ).encode()
+        out_link = rule_signals(
+            F.parse_message(raw_ing_link),
+            brands=tuple(packs.keys()),
+            brand_domains=packs,
+            authserv="mail.example.com",
+            history_hits=16,
+            sent_to=0,
+        )
+        self.assertNotIn("link_text_mismatch", out_link["signal_codes"])
+        self.assertIn("linktekst www.ing.nl loopt naar eigen merkdomein click.ing.com (normaal)", out_link["hits"])
+        self.assertEqual(out_link["floor"], "safe")
+        self.assertFalse(out_link["hard"])
 
 
 class OwnDomainAuthTest(unittest.TestCase):

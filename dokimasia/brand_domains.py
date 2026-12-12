@@ -112,6 +112,9 @@ def domain_sets(names, domains):
         # Approved DHL verification expands the old single-domain entry.
         if name.casefold() == 'dhl' and any(d == 'dhl.com' for d in own):
             own = VERIFIED['DHL']
+        # Approved ING verification expands the old single-domain entry to include ing.com.
+        if name.casefold() == 'ing' and any(d == 'ing.nl' for d in own):
+            own = VERIFIED['ING']
         if not known and len(names) == len(pool):
             own = (pool[list(names).index(name)],)
         result[name] = own

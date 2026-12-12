@@ -36,9 +36,10 @@ def gates(msg=None, **overrides):
 
 class BrandSets(unittest.TestCase):
     def test_legacy_config_becomes_owned_sets_without_onvz_index_error(self):
-        cfg=BrandsCfg(('DHL','ONVZ'),('dhl.com','onvz.nl','onvzzorg.nl'))
+        cfg=BrandsCfg(('DHL','ONVZ','ING'),('dhl.com','onvz.nl','onvzzorg.nl','ing.nl'))
         self.assertEqual(set(cfg.domains['DHL']),set(D.VERIFIED['DHL']))
         self.assertEqual(set(cfg.domains['ONVZ']),{'onvz.nl','onvzzorg.nl'})
+        self.assertEqual(set(cfg.domains['ING']),set(D.VERIFIED['ING']))
         self.assertNotIn('onvz.nl',cfg.domains['DHL'])
 
     def test_new_toml_table_and_subdomain_normalization(self):

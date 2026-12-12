@@ -463,11 +463,16 @@ class FailOpenAndDiscoveryTests(unittest.TestCase):
                         ("gmail.com",),
                         ("icloud.com",),
                         ("outlook.com",),
+                        ("mail.microsoft",),
                         ("sendgrid.net",),
                         ("supplier.nl",),
                         ("partner.example",),
                     ]
                 return []
+
+        from dokimasia import baseline
+        self.assertTrue(baseline.is_shared_sender_domain("mail.microsoft"))
+        self.assertTrue(baseline.is_shared_sender_domain("outlook.mail.microsoft"))
 
         store = _FakeStore(_FakeConn(_VendorCursor))
         ident = conv.lookup_identity_context(
