@@ -67,7 +67,7 @@ def load_brand_packs(
 
 
 VERIFIED = {
-    'ABN AMRO': ('abnamro.nl',), 'ING': ('ing.nl',),
+    'ABN AMRO': ('abnamro.nl',), 'ING': ('ing.nl', 'ing.com'),
     'Rabobank': ('rabobank.nl',), 'Kendrion': ('kendrion.com',),
     'Microsoft': ('microsoft.com',), 'Apple': ('apple.com',),
     'Amazon': ('amazon.com', 'amazon.nl', 'amazon.de', 'amazon.co.uk', 'amazon.fr', 'amazon.eu'),
@@ -112,6 +112,9 @@ def domain_sets(names, domains):
         # Approved DHL verification expands the old single-domain entry.
         if name.casefold() == 'dhl' and any(d == 'dhl.com' for d in own):
             own = VERIFIED['DHL']
+        # Approved ING verification expands the old single-domain entry to include ing.com.
+        if name.casefold() == 'ing' and any(d == 'ing.nl' for d in own):
+            own = VERIFIED['ING']
         if not known and len(names) == len(pool):
             own = (pool[list(names).index(name)],)
         result[name] = own

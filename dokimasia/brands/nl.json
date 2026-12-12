@@ -9,7 +9,7 @@
   "DigiD": ["digid.nl"],
   "DUO": ["duo.nl"],
   "ICS": ["icscards.nl"],
-  "ING": ["ing.nl"],
+  "ING": ["ing.nl", "ing.com"],
   "KPN": ["kpn.com", "kpn.nl"],
   "Marktplaats": ["marktplaats.nl"],
   "MijnOverheid": ["overheid.nl", "mijnoverheid.nl"],

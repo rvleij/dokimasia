@@ -175,7 +175,7 @@ SHARED_SENDER_DOMAINS = frozenset({
     "sendgrid.net", "amazonses.com", "mailchimp.com", "mandrillapp.com",
     "mailgun.org", "postmarkapp.com", "sparkpostmail.com",
     "exactonline.nl", "mollie.com", "stripe.com",
-    "google.com", "microsoft.com", "outlook.com", "icloud.com",
+    "google.com", "microsoft.com", "mail.microsoft", "outlook.com", "icloud.com",
     "shopifyemail.com", "hubspotemail.net", "zendesk.com", "freshdesk.com",
     "intercom-mail.com", "typeform.com", "docusign.net",
 })

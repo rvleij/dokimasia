@@ -981,6 +981,8 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
             and not (auth.get("dmarc") == "pass" and (facts["registrable_domain"], registrable_domain(str(d))) in trusted_sister_set)
         }))
         if (vendor_doms and facts["registrable_domain"]
+                and not facts["freemail"]
+                and not sender_shared
                 and not verified_apple_relay
                 and not is_human_trusted
                 and not sender_dom_established):
