@@ -265,7 +265,10 @@ def build_job_payload(
         "relation": dict(relation) if isinstance(relation, dict) else None,
         "domain_relation": dict(domain_relation) if isinstance(domain_relation, dict) else None,
         "identity_ctx": dict(identity_ctx) if isinstance(identity_ctx, dict) else None,
-        "thread_pivot": dict(thread_pivot) if isinstance(thread_pivot, dict) else None,
+        "thread_pivot": (
+            {k: v for k, v in thread_pivot.items() if not str(k).startswith("_")}
+            if isinstance(thread_pivot, dict) else None
+        ),
         "style_drift": dict(style_drift) if isinstance(style_drift, dict) else None,
         "infra_drift": dict(infra_drift) if isinstance(infra_drift, dict) else None,
         "composite_drift": safe_comp,
@@ -1152,6 +1155,8 @@ def _commit_deferred_thread_turn(store, mailbox: str, uidvalidity: int, uid: int
         ev = json.loads(raw_ev) if isinstance(raw_ev, str) and raw_ev.strip().startswith("{") else (
             raw_ev if isinstance(raw_ev, dict) else {}
         )
+        if not isinstance(ev, dict) or ev.get("hard"):
+            return False
         snap = ev.get("thread_turn_snapshot")
         if not isinstance(snap, dict):
             return False
@@ -1174,6 +1179,11 @@ def _commit_deferred_thread_turn(store, mailbox: str, uidvalidity: int, uid: int
         )
         return True
     except Exception:
+        try:
+            if not getattr(db, "autocommit", False):
+                db.rollback()
+        except Exception:
+            pass
         return False
 
 

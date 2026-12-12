@@ -563,6 +563,9 @@ def refresh_mailbox_profiles(conn, *, window_days: int = 90) -> dict[str, Any]:
                     # Attachment MIME types from evidence (if recorded)
                     ev_attaches = ev.get("attach_types")
                     if not isinstance(ev_attaches, list):
+                        snap = ev.get("style_snapshot") if isinstance(ev.get("style_snapshot"), dict) else {}
+                        ev_attaches = snap.get("attach_types") if isinstance(snap.get("attach_types"), list) else None
+                    if not isinstance(ev_attaches, list):
                         sf = ev.get("style_features") if isinstance(ev.get("style_features"), dict) else {}
                         ev_attaches = sf.get("attach_types") if isinstance(sf.get("attach_types"), list) else []
                     for at in ev_attaches:

@@ -439,7 +439,7 @@ def _apply_valid_approval_learning(conn, row: dict, *, outcome: str = "applied")
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
             if outcome == "skipped" and nonce:
                 cur.execute(
-                    "SELECT result, skip_reason FROM card_action WHERE nonce=%s",
+                    "SELECT result, skip_reason FROM dokimasia.card_action WHERE nonce=%s",
                     (nonce,),
                 )
                 ca = cur.fetchone()
@@ -451,16 +451,16 @@ def _apply_valid_approval_learning(conn, row: dict, *, outcome: str = "applied")
             # If decision_review_result exists and recorded a choice for this mail, verify it is a valid approval.
             if uv > 0 and uid > 0:
                 cur.execute(
-                    "SELECT to_regclass('decision_review_result') IS NOT NULL AS r_ok, "
-                    "to_regclass('decision') IS NOT NULL AS d_ok"
+                    "SELECT to_regclass('dokimasia.decision_review_result') IS NOT NULL AS r_ok, "
+                    "to_regclass('dokimasia.decision') IS NOT NULL AS d_ok"
                 )
                 tbls = cur.fetchone() or {}
                 if tbls.get("r_ok") and tbls.get("d_ok"):
                     cur.execute(
                         """SELECT r.choice
-                        FROM decision_review_result r
-                        JOIN decision d ON d.id = r.decision_id
-                        WHERE lower(d.mailbox) = %s AND d.kind = 'mail' AND d.source = %s
+                        FROM dokimasia.decision_review_result r
+                        JOIN dokimasia.decision d ON d.id = r.decision_id
+                        WHERE lower(d.mailbox) = %s AND d.kind = 'mail' AND d.source_id = %s
                         ORDER BY r.decided_at DESC, r.decision_id DESC
                         LIMIT 1""",
                         (mailbox, f"{uv}:{uid}"),

@@ -594,6 +594,8 @@ def build_prompt(facts: dict, auth: dict, signals: dict, body: str, links: list[
         (ocr_excerpt or "")
         .replace("<MAIL>", "")
         .replace("</MAIL>", "")
+        .replace("[/MAILTEKST]", "")
+        .replace("[OCR-BIJLAGE", "")
         .replace("[/OCR-BIJLAGE]", "")[:2000]
         .strip()
     )

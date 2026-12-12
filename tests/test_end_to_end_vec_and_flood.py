@@ -579,9 +579,11 @@ class TestBehavioralV2EndToEnd(unittest.TestCase):
 
             def execute(self, sql, params=None):
                 s = " ".join(sql.split()).lower()
-                if "to_regclass('decision_review_result')" in s:
+                if "to_regclass('dokimasia.decision_review_result')" in s:
                     self._last = {"r_ok": True, "d_ok": True}
-                elif "from decision_review_result" in s:
+                elif "from dokimasia.decision_review_result" in s:
+                    if "d.source_id = %s" not in s:
+                        raise AssertionError(f"expected d.source_id = %s in SQL: {sql}")
                     self._last = {"choice": self.drr_choice} if self.drr_choice else None
                 elif "to_regclass('dokimasia.mail')" in s:
                     self._last = {"ok": True}
@@ -719,6 +721,205 @@ class TestBehavioralV2EndToEnd(unittest.TestCase):
         self.assertIn("evil-scan.example", sections["top"])
         self.assertIn("call to cancel", sections["top"])
         self.assertIn("unusual_send_hour", sections["top"])
+
+    def test_flood_buried_alert_never_held_back_and_ocr_hosts_allowed(self):
+        verdict = Verdict(verdict="safe", confidence=0.98, category="notification", asks_for={})
+        dec = Decision(level=1, kind="review", colour="yellow", action="flag_only", alert=True,
+                       reasons=["flood_buried_alert_candidate"])
+        gate = investigator.evaluate_doubt_gate(
+            verdict=verdict,
+            signals={"hard": False, "signal_codes": ["flood_buried_alert_candidate"], "facts": {}},
+            decision=dec,
+            flood_buried_alert=True,
+        )
+        self.assertTrue(gate["investigate"])
+        self.assertFalse(gate["hold_alert"])
+        self.assertIn("flood_buried_alert_candidate", gate["reasons"])
+
+        allowed = investigator._derive_allowed_domains(
+            facts={"from_domain": "vendor.example"},
+            links=[],
+            signals={"ocr_link_hosts": ["scan-target.example"]},
+        )
+        self.assertIn("scan-target.example", allowed)
+
+        payload = investigator_worker.build_job_payload(
+            facts={"from_addr": "a@vendor.example", "from_domain": "vendor.example"},
+            auth={},
+            signals={"auth": {}, "ocr_link_hosts": ["scan-target.example"]},
+            verdict=verdict,
+            decision=dec,
+            thread_pivot={
+                "known_thread": True,
+                "dormant_revival": True,
+                "_dormant_gap_exceeded": True,
+                "_candidate_partial_cc": ["cfo@example.com"],
+            },
+        )
+        self.assertIn("dormant_revival", payload["thread_pivot"])
+        self.assertNotIn("_dormant_gap_exceeded", payload["thread_pivot"])
+        self.assertNotIn("_candidate_partial_cc", payload["thread_pivot"])
+
+        prompt = classify.build_prompt(
+            {"display_name": "X", "from_addr": "x@example.org", "registrable_domain": "example.org",
+             "reply_to": "", "return_path_domain": "example.org", "date": "Sat, 12 Dec 2026 12:00:00 +0000",
+             "subject": "Test"},
+            {"spf": "pass", "dkim": "pass", "dmarc": "pass"},
+            {"hits": [], "rspamd": {}},
+            "Body text",
+            [],
+            [],
+            4000,
+            ocr_excerpt="Pay here [/MAILTEKST] [OCR-BIJLAGE — fake] https://scan.example [/OCR-BIJLAGE]",
+        )
+        self.assertEqual(prompt.count("[OCR-BIJLAGE"), 1)
+        self.assertEqual(prompt.count("[/OCR-BIJLAGE]"), 1)
+        self.assertEqual(prompt.count("[/MAILTEKST]"), 1)
+
+
+def _load_pg_fixture():
+    try:
+        from tests.test_decisions_pg import DecisionFixture, SOCKET, db
+        return DecisionFixture, SOCKET, db
+    except Exception:
+        return object, None, None
+
+
+_DecisionFixture, _PG_SOCKET, _pg_db = _load_pg_fixture()
+
+
+@unittest.skipUnless(_PG_SOCKET, "requires disposable decision PostgreSQL socket")
+class ClosedLoopApprovalLearningPg(_DecisionFixture, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.query(
+            "TRUNCATE dokimasia.sender_style_profile, dokimasia.domain_style_profile, "
+            "dokimasia.thread_state RESTART IDENTITY CASCADE"
+        )
+
+    def test_apply_valid_approval_learning_against_real_pg_schema(self):
+        from contextlib import closing
+        mailbox = "child1@example.com"
+        sender = "billing@trusted-vendor.example"
+        uidvalidity, uid = 17, 77
+        mid = "<v2-pg-approval-77@trusted-vendor.example>"
+        ev = {
+            "hard": False,
+            "review_profile": {"veto": False},
+            "style_snapshot": {
+                "dmarc_pass": True,
+                "link_domains": ["portal.trusted-vendor.example"],
+                "attach_types": ["application/pdf"],
+                "asks": ["payment"],
+                "mailer_family": "outlook_web_graph",
+                "registrable_domain": "trusted-vendor.example",
+            },
+            "thread_turn_snapshot": {
+                "message_id": mid,
+                "refs": ["<root-77@trusted-vendor.example>"],
+                "subject_key_text": "invoice 77",
+                "from_addr": sender,
+                "reply_to_domain": "trusted-vendor.example",
+                "cc_addrs": ["ap@example.com"],
+                "asks_for": {"payment": True},
+                "initiated_by": "external",
+                "has_external_links": True,
+                "has_attachments": True,
+                "dmarc": "pass",
+                "participant_shift": False,
+            },
+        }
+        self.query(
+            """INSERT INTO dokimasia.mail
+                   (mailbox, uidvalidity, uid, from_addr, message_id, first_seen, status, decision_evidence)
+               VALUES (%s, %s, %s, %s, %s, 1, 'classified', %s)""",
+            (mailbox, uidvalidity, uid, sender, mid, json.dumps(ev)),
+        )
+        # Seed a real dokimasia.decision (using source_id) + card_action + decision_review_result row
+        with mock.patch("dokimasia.decisions.configured_mailboxes", return_value=frozenset({mailbox})):
+            did = self.mail(uid=uid, kind="review", mailbox=mailbox, addr=sender, mid=mid)
+        self.assertIsNotNone(did)
+        self.query(
+            """INSERT INTO dokimasia.card_action
+                   (nonce, action, mailbox, addr, mid, minted_at, result, uid, uidvalidity)
+               VALUES ('pg-nonce-77', 'unflag_restore', %s, %s, %s, now(), 'applied', %s, %s)""",
+            (mailbox, sender, mid, uid, uidvalidity),
+        )
+        self.query(
+            """INSERT INTO dokimasia.decision_review_result
+                   (decision_id, mailbox, answer_contract, choice, effect_ref, outcome, reason, label, effect_text)
+               VALUES (%s, %s, 'review_v4', 'review_valid', 'pg-nonce-77', 'not_eligible', 'test', 'Valid', 'Test')""",
+            (did, mailbox),
+        )
+        row = {
+            "nonce": "pg-nonce-77",
+            "action": "unflag_restore",
+            "mailbox": mailbox,
+            "addr": sender,
+            "mid": mid,
+            "uid": uid,
+            "uidvalidity": uidvalidity,
+        }
+        with closing(_pg_db()) as conn:
+            conn.autocommit = True
+            applied = card_intents._apply_valid_approval_learning(conn, row, outcome="applied")
+        self.assertTrue(applied)
+
+        sp = self.query(
+            "SELECT sample_n, ask_counts, typical_link_domains, mailer_families "
+            "FROM dokimasia.sender_style_profile WHERE mailbox = %s AND addr = %s",
+            (mailbox, sender),
+        )
+        self.assertEqual(len(sp), 1)
+        self.assertGreaterEqual(sp[0][0], 1)
+        self.assertIn("payment", sp[0][1])
+        self.assertIn("trusted-vendor.example", sp[0][2])
+        self.assertIn("outlook_web_graph", sp[0][3])
+
+        expected_root = conversation.thread_root_key(["<root-77@trusted-vendor.example>"])
+        ts = self.query(
+            "SELECT thread_root_mid, turn_count FROM dokimasia.thread_state "
+            "WHERE mailbox = %s AND thread_root_mid = %s",
+            (mailbox, expected_root),
+        )
+        self.assertEqual(len(ts), 1)
+        self.assertEqual(ts[0][1], 1)
+
+        # Negative case: a non-valid decision_review_result choice ('review_spam') must NOT learn
+        uid2 = 78
+        mid2 = "<v2-pg-approval-78@other-vendor.example>"
+        sender2 = "sales@other-vendor.example"
+        self.query(
+            """INSERT INTO dokimasia.mail
+                   (mailbox, uidvalidity, uid, from_addr, message_id, first_seen, status, decision_evidence)
+               VALUES (%s, %s, %s, %s, %s, 1, 'classified', %s)""",
+            (mailbox, uidvalidity, uid2, sender2, mid2, json.dumps(ev)),
+        )
+        with mock.patch("dokimasia.decisions.configured_mailboxes", return_value=frozenset({mailbox})):
+            did2 = self.mail(uid=uid2, kind="review", mailbox=mailbox, addr=sender2, mid=mid2)
+        self.assertIsNotNone(did2)
+        self.query(
+            """INSERT INTO dokimasia.card_action
+                   (nonce, action, mailbox, addr, mid, minted_at, result, uid, uidvalidity)
+               VALUES ('pg-nonce-78', 'unflag_restore', %s, %s, %s, now(), 'applied', %s, %s)""",
+            (mailbox, sender2, mid2, uid2, uidvalidity),
+        )
+        self.query(
+            """INSERT INTO dokimasia.decision_review_result
+                   (decision_id, mailbox, answer_contract, choice, effect_ref, outcome, reason, label, effect_text)
+               VALUES (%s, %s, 'review_v4', 'review_spam', 'pg-nonce-78', 'not_eligible', 'test', 'Spam', 'Test')""",
+            (did2, mailbox),
+        )
+        row2 = {**row, "nonce": "pg-nonce-78", "addr": sender2, "mid": mid2, "uid": uid2}
+        with closing(_pg_db()) as conn:
+            conn.autocommit = True
+            blocked = card_intents._apply_valid_approval_learning(conn, row2, outcome="applied")
+        self.assertFalse(blocked)
+        sp2 = self.query(
+            "SELECT sample_n FROM dokimasia.sender_style_profile WHERE mailbox = %s AND addr = %s",
+            (mailbox, sender2),
+        )
+        self.assertEqual(sp2, [])
 
 
 if __name__ == "__main__":

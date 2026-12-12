@@ -787,6 +787,7 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
         and inv_gate.get('investigate')
         and inv_gate.get('hold_alert')
         and not payment.get('changed')
+        and not flood_buried_alert
         and not learned_spam
     )
     investigated = (isinstance(store, Store) and cfg.actions.mode != 'dark'

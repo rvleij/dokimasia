@@ -177,7 +177,7 @@ def _derive_allowed_domains(
         elif isinstance(item, str):
             _add_host(item)
 
-    for key in ("qr_hosts_external", "qr_hosts_first_party", "abused_saas_hosts"):
+    for key in ("qr_hosts_external", "qr_hosts_first_party", "abused_saas_hosts", "ocr_link_hosts"):
         for h in (sig.get(key) or ()):
             _add_host(h)
     for h in ((sig.get("facts") or {}).get("abused_saas_hosts") or ()):
@@ -311,8 +311,10 @@ def evaluate_doubt_gate(
 
     if reasons:
         # Never hold back an immediate Phase-1 warning when an IBAN deviates
-        # from a verified payment anchor.
-        hold_alert = not bool(pay.get("changed"))
+        # from a verified payment anchor or when a security/MFA/financial alert
+        # arrives during an active email-bombing flood (otherwise Investigator
+        # could soft_clear a genuine bank/MFA alert and leave it unflagged).
+        hold_alert = not bool(pay.get("changed") or flood_buried_alert)
         return {
             "investigate": True,
             "hold_alert": hold_alert,
