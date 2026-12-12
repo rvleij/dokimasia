@@ -209,3 +209,66 @@ class Shadow(unittest.TestCase):
         self.assertIn(('UID SEARCH','Archive',('DELETED',)),box.calls)
         with patch.object(b,'MAX_UIDS',1000), self.assertRaises(b.Incomplete):
             poll(box)
+
+    def test_trace_without_review_role_handles_archive_and_junk_moves(self):
+        no_review = {k: v for k, v in FOLDERS.items() if k != 'review'}
+
+        class ImapNoReview(Imap):
+            def list(self):
+                self.calls.append('LIST')
+                return 'OK', [f'({chr(92)+k.title() if k in b.ROLE_FLAGS else ""}) "." "{v}"'.encode()
+                              for k, v in no_review.items()]
+
+        polls = [
+            poll(ImapNoReview({'inbox': [10, 11]}), 0),
+            poll(ImapNoReview({'archive': [20], 'junk': [30]}), 1),
+            poll(ImapNoReview({'archive': [20], 'junk': [30]}), 2),
+        ]
+        for p in polls:
+            self.assertNotIn('review', p['maps'])
+
+        bindings = {
+            ('INBOX', 1, 10): 1,
+            ('Archive', 1, 20): 1,
+            ('INBOX', 1, 11): 2,
+            ('Junk', 1, 30): 2,
+        }
+        traced = list(b.trace(*polls, bindings))
+        self.assertEqual(
+            traced,
+            [
+                ('junk', ('Junk', 1, 30), ('INBOX', 1, 11), 2, 'junk_transition'),
+                ('archive', ('Archive', 1, 20), ('INBOX', 1, 10), 1, 'archive_kept'),
+            ],
+        )
+
+    def test_unavailable_warning_logs_safe_location_without_exception_args(self):
+        secret_arg = 'SENSITIVE_USER_SUBJECT_DO_NOT_LOG'
+
+        def boom(*_args, **_kwargs):
+            raise TypeError(secret_arg)
+
+        with (patch.object(b, '_enrolled', return_value=True),
+              patch.object(b, 'run_round', side_effect=boom),
+              patch.object(b.threading, 'Thread') as thread,
+              patch.object(b.threading, 'Event') as stop,
+              self.assertLogs(b.log, level='WARNING') as captured):
+            stop.return_value.is_set.side_effect = [False, True]
+            b.start('DSN', type('Cfg', (), {'mailbox': 'test@example.test'})(), 'AI Reviewed')
+            thread.call_args.kwargs['target']()
+
+        joined = '\n'.join(captured.output)
+        self.assertIn('behavior_v1 unavailable (TypeError at ', joined)
+        self.assertIn('profile_behavior.py:', joined)
+        self.assertIn(' in loop), no advice committed', joined)
+        self.assertNotIn(secret_arg, joined)
+
+        # Direct traceback inside profile_behavior resolves to the deepest dokimasia frame.
+        try:
+            list(b.trace({'maps': None}, {'maps': {}}, {'maps': {}}, {}))
+        except Exception as exc:
+            loc = b._safe_exc_location(exc)
+        else:
+            self.fail('expected AttributeError')
+        self.assertRegex(loc, r'^profile_behavior\.py:\d+ in (inventory|trace)$')
+
