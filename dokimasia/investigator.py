@@ -1595,7 +1595,7 @@ def build_investigator_system_prompt(
         + "\nIMPORTANT: `queryable_domains` in the Phase 1 dossier is ONLY the set of domains extracted from the email that tools are permitted to inspect — it is NOT a trust list or allowlist, and must NEVER be described as \"allowed\", \"whitelisted\", or \"trusted\" in your reasoning or summary.\n"
         + "If `link_host_cname_context` is present in the Phase 1 dossier, treat it as informational DNS context ONLY: any attacker can point a CNAME to an ESP, so CNAME data alone CANNOT override a hard rule floor.\n"
         + "When personal_domain_lookalike is present in phase1_signal_codes, call get_passive_domain_intel on the sender's registrable_domain before issuing a final verdict.\n"
-        + "\nRespond with EXACTLY ONE JSON object per turn (no surrounding prose, never two JSON objects in one turn) using one of these two schemas:\n"
+        + "\nRespond with EXACTLY ONE raw JSON object per turn (no markdown code fences, no surrounding prose, never two JSON objects in one turn; escape all internal double quotes (\\\") inside string values or use single quotes inside prose) using one of these two schemas:\n"
         "Tool call:\n"
         "{\"action\": \"call_tool\", \"tool\": \"<tool_name>\", \"args\": {}}\n"
         "Final verdict:\n"
@@ -1775,42 +1775,104 @@ def _extract_transport_reply(resp: Any, default_model: str) -> tuple[str, int, i
     raise classify.ClassifierError("missing content in transport response")
 
 
+_FENCED_JSON_BLOCK_RE = re.compile(
+    r"```(?:json)?(?:[ \t]*\r?\n|[ \t]+|(?=[{\[]))(.*?)```",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _is_valid_call_tool_obj(obj: Any) -> bool:
+    if not isinstance(obj, dict):
+        return False
+    if str(obj.get("action") or "").strip().lower() != "call_tool":
+        return False
+    tool = obj.get("tool")
+    args = obj.get("args", {})
+    if not isinstance(tool, str) or not tool.strip():
+        return False
+    if args is not None and not isinstance(args, dict):
+        return False
+    return True
+
+
+def _decode_call_tool_segment(segment: str) -> list[dict[str, Any]] | None:
+    """Decode one segment as a JSON array of call_tool objects or 1+ adjacent call_tool objects.
+
+    Strictly rejects any non-call_tool element (such as `final`), empty segments, or trailing garbage.
+    """
+    if not segment:
+        return None
+    if segment.startswith("["):
+        try:
+            parsed = json.loads(segment)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(parsed, list) or not parsed:
+            return None
+        if not all(_is_valid_call_tool_obj(item) for item in parsed):
+            return None
+        return parsed
+    if not segment.startswith("{"):
+        return None
+    decoder = json.JSONDecoder()
+    objs: list[dict[str, Any]] = []
+    pos = 0
+    length = len(segment)
+    while pos < length:
+        while pos < length and segment[pos].isspace():
+            pos += 1
+        if pos >= length:
+            break
+        try:
+            obj, next_pos = decoder.raw_decode(segment, pos)
+        except json.JSONDecodeError:
+            return None
+        if not _is_valid_call_tool_obj(obj):
+            return None
+        objs.append(obj)
+        pos = next_pos
+    return objs if objs else None
+
+
 def _extract_first_multi_call_tool(text: str) -> dict[str, Any] | None:
-    """Recover the first call_tool when a model emits multiple consecutive call_tool JSON objects.
+    """Recover the first call_tool when a model emits multiple call_tool JSON objects.
+
+    Supports adjacent raw `{...}{...}` objects (optionally inside one ```json fence),
+    multiple consecutive fenced ```` ```json {...} ``` ```` blocks, and JSON arrays
+    `[ {...}, {...} ]` (raw or fenced) where every element is a valid `call_tool` object.
 
     Strictly refuses mixed/duplicate `final` objects or trailing non-JSON garbage so prompt
     injection cannot smuggle conflicting verdicts.
     """
     cleaned = (text or "").strip()
-    if cleaned.startswith("```"):
-        cleaned = re.sub(r"^```[a-z]*\n?|```$", "", cleaned, flags=re.IGNORECASE).strip()
-    if not cleaned.startswith("{"):
+    if not cleaned:
         return None
-    decoder = json.JSONDecoder()
+    segments: list[str]
+    if cleaned.startswith("```"):
+        segments = []
+        pos = 0
+        length = len(cleaned)
+        while pos < length:
+            while pos < length and cleaned[pos].isspace():
+                pos += 1
+            if pos >= length:
+                break
+            m = _FENCED_JSON_BLOCK_RE.match(cleaned, pos)
+            if not m:
+                return None
+            segments.append(m.group(1).strip())
+            pos = m.end()
+        if not segments:
+            return None
+    else:
+        segments = [cleaned]
+
     objs: list[dict[str, Any]] = []
-    pos = 0
-    length = len(cleaned)
-    while pos < length:
-        while pos < length and cleaned[pos].isspace():
-            pos += 1
-        if pos >= length:
-            break
-        try:
-            obj, next_pos = decoder.raw_decode(cleaned, pos)
-        except json.JSONDecodeError:
+    for seg in segments:
+        seg_objs = _decode_call_tool_segment(seg)
+        if not seg_objs:
             return None
-        if not isinstance(obj, dict):
-            return None
-        if str(obj.get("action") or "").strip().lower() != "call_tool":
-            return None
-        tool = obj.get("tool")
-        args = obj.get("args", {})
-        if not isinstance(tool, str) or not tool.strip():
-            return None
-        if args is not None and not isinstance(args, dict):
-            return None
-        objs.append(obj)
-        pos = next_pos
+        objs.extend(seg_objs)
     if len(objs) < 2:
         return None
     return objs[0]
@@ -2059,9 +2121,28 @@ def run_investigation(
             temperature=getattr(base_cfg, "temperature", 0.0),
         )
 
-    def _call_model() -> tuple[dict[str, Any] | None, str]:
+    def _retry_temp_cfg(base_cfg) -> config.LlmCfg:
+        """Nudge temperature from 0.0 -> 0.2 on format-retry turns to avoid identical syntax repeats.
+
+        Preserves `temperature=None` (explicit omit for reasoning models) and any non-zero temperature.
+        """
+        temp = getattr(base_cfg, "temperature", 0.0)
+        if temp is None or not isinstance(temp, (int, float)) or isinstance(temp, bool) or temp != 0.0:
+            return base_cfg
+        return config.LlmCfg(
+            base_url=getattr(base_cfg, "base_url", ""),
+            model=getattr(base_cfg, "model", ""),
+            key_env=getattr(base_cfg, "key_env", ""),
+            timeout=int(getattr(base_cfg, "timeout", 45) or 45),
+            max_body_chars=int(getattr(base_cfg, "max_body_chars", 6000) or 6000),
+            max_tokens=int(getattr(base_cfg, "max_tokens", 0) or 0),
+            reasoning_effort=str(getattr(base_cfg, "reasoning_effort", "") or ""),
+            temperature=0.2,
+        )
+
+    def _call_model(cfg_override: config.LlmCfg | None = None) -> tuple[dict[str, Any] | None, str]:
         nonlocal tokens_in, tokens_out, model_used, steps_taken
-        call_cfg = llm_cfg
+        call_cfg = cfg_override if cfg_override is not None else llm_cfg
         retried_truncation = False
         while True:
             rem = deadline - time.monotonic()
@@ -2121,16 +2202,25 @@ def run_investigation(
                 return None, "malformed_json"
 
     json_retries = 0
+    next_call_cfg: config.LlmCfg | None = None
     for _step in range(eff_max_steps):
-        parsed, err = _call_model()
-        if err == "malformed_json" and json_retries < 1 and _step < eff_max_steps - 1 and time.monotonic() < deadline:
+        parsed, err = _call_model(next_call_cfg)
+        next_call_cfg = None
+        if err == "malformed_json" and json_retries < 2 and _step < eff_max_steps - 1 and time.monotonic() < deadline:
             json_retries += 1
+            next_call_cfg = _retry_temp_cfg(llm_cfg)
+            messages.append({
+                "role": "assistant",
+                "content": "[invalid json output omitted]",
+            })
             messages.append({
                 "role": "user",
                 "content": (
-                    "Your previous response was not a single valid JSON object. "
-                    "Respond with EXACTLY ONE JSON object (either one call_tool or one final), "
-                    "with no extra objects or surrounding text."
+                    "Your previous response could not be parsed as a single valid JSON object. "
+                    "Respond with EXACTLY ONE raw JSON object (either one call_tool or one final), "
+                    "with no markdown code fences, no extra objects, and no surrounding text. "
+                    "Ensure valid JSON syntax: escape all internal double quotes (\\\") inside string values "
+                    "(or use single quotes inside prose)."
                 ),
             })
             continue
