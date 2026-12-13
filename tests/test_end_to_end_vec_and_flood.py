@@ -420,7 +420,7 @@ class TestBehavioralV2EndToEnd(unittest.TestCase):
         self.assertEqual(payload["signals"]["ocr_link_hosts"], ["portal-external.example"])
         self.assertNotIn("ocr_text_excerpt", json.dumps(payload))
 
-    def test_flood_consolidated_alert_buried_mfa_elevation_and_cold_push_suppression(self):
+    def test_flood_consolidated_alert_buried_security_elevation_and_cold_push_suppression(self):
         cfg = self._cfg()
         # 1. Cold subscription spam during active flood -> consolidated alert emitted, cold level-1 push suppressed
         raw_cold = _make_email(
@@ -471,14 +471,14 @@ class TestBehavioralV2EndToEnd(unittest.TestCase):
         self.assertTrue(store.evidences[50].get("flood_suppressed_push"))
         m_inc.assert_called_once_with(store, "user@example.com")
 
-        # 2. Buried MFA security alert during active flood -> elevated & NOT suppressed!
-        raw_mfa = _make_email(
+        # 2. Buried security alert during active flood -> elevated & NOT suppressed!
+        buried_alert_mime = _make_email(
             sender="Security <no-reply@bank-partner.example>",
             subject="Security alert: new sign-in verification code",
             body="Your one-time password / verification code is needed for a new device login.",
         )
         store2 = _FakeStore()
-        box._raw = raw_mfa
+        box._raw = buried_alert_mime
         verdict_safe = Verdict(verdict="safe", confidence=0.91, category="notification", reasons=["security alert"])
         with (
             mock.patch("dokimasia.classify.api_key_from_env", return_value="test-key"),

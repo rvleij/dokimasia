@@ -427,7 +427,8 @@ class RealSandboxOcrTests(unittest.TestCase):
         self.assertEqual(res["status"], "ok", res)
         self.assertIs(res.get("ocr_used"), True, res)
         self.assertTrue(
-            VALID_IBAN in res.get("ocr_text", "") or "example.org" in res.get("ocr_hosts", []),
+            VALID_IBAN in res.get("ocr_text", "")
+            or any(h == "example.org" for h in list(res.get("ocr_hosts") or ())),
             res,
         )
 
@@ -436,7 +437,8 @@ class RealSandboxOcrTests(unittest.TestCase):
         self.assertEqual(pdf_res["status"], "ok", pdf_res)
         self.assertIs(pdf_res.get("ocr_used"), True, pdf_res)
         self.assertTrue(
-            VALID_IBAN in pdf_res.get("ocr_text", "") or "example.org" in pdf_res.get("ocr_hosts", []),
+            VALID_IBAN in pdf_res.get("ocr_text", "")
+            or any(h == "example.org" for h in list(pdf_res.get("ocr_hosts") or ())),
             pdf_res,
         )
 
