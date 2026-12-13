@@ -247,14 +247,107 @@ class DoubtGateTests(unittest.TestCase):
         self.assertTrue(res_cold["hold_alert"])
         self.assertIn("ask_non_mature:payment,credentials", res_cold["reasons"])
 
-        # Mature two-way contact with no other triggers does NOT trigger ask_non_mature
+        # Established mature two-way contact with routine prior asks does NOT trigger
         res_mature = investigator.evaluate_doubt_gate(
             verdict=v,
             signals={},
             decision=d,
             identity_ctx={"maturity_tier": "mature_two_way"},
+            sender_prior_asks={"payment": 3, "credentials": 1},
+            style_sample_n=8,
         )
         self.assertFalse(res_mature["investigate"])
+
+    def test_sparse_mature_novel_sensitive_ask_triggers_silent_investigator(self):
+        v = classify.Verdict(
+            verdict="safe",
+            confidence=0.96,
+            category="correspondence",
+            asks_for={"payment": True, "credentials": True},
+        )
+        d = policy.Decision(action="none", level=0)
+
+        # Sparse mature_two_way (style_sample_n < 5) with novel sensitive asks -> silent Investigator
+        res_sparse = investigator.evaluate_doubt_gate(
+            verdict=v,
+            signals={},
+            decision=d,
+            identity_ctx={"maturity_tier": "mature_two_way"},
+            sender_prior_asks={},
+            domain_prior_asks={},
+            style_sample_n=2,
+        )
+        self.assertTrue(res_sparse["investigate"])
+        self.assertTrue(res_sparse["hold_alert"])
+        self.assertIn("ask_sparse_mature:payment,credentials", res_sparse["reasons"])
+        self.assertFalse(any(r.startswith("ask_non_mature:") for r in res_sparse["reasons"]))
+        self.assertFalse(any(r.startswith("sender_first_time_sensitive_ask:") for r in res_sparse["reasons"]))
+
+        # Partial prior ask history: only genuinely novel ask triggers
+        res_partial = investigator.evaluate_doubt_gate(
+            verdict=v,
+            signals={},
+            decision=d,
+            identity_ctx={"maturity_tier": "mature_two_way"},
+            sender_prior_asks={"payment": 1},
+            domain_prior_asks={},
+            style_sample_n=2,
+        )
+        self.assertTrue(res_partial["investigate"])
+        self.assertIn("ask_sparse_mature:credentials", res_partial["reasons"])
+
+        # Domain prior asks cover the sensitive asks -> no trigger
+        res_domain_known = investigator.evaluate_doubt_gate(
+            verdict=v,
+            signals={},
+            decision=d,
+            identity_ctx={"maturity_tier": "mature_two_way"},
+            sender_prior_asks={},
+            domain_prior_asks={"payment": 2, "credentials": 1},
+            style_sample_n=2,
+        )
+        self.assertFalse(res_domain_known["investigate"])
+
+        # Human-trusted sparse mature contact -> exempted from ask_sparse_mature
+        res_trusted = investigator.evaluate_doubt_gate(
+            verdict=v,
+            signals={},
+            decision=d,
+            identity_ctx={"maturity_tier": "mature_two_way"},
+            sender_prior_asks={},
+            domain_prior_asks={},
+            style_sample_n=2,
+            human_trusted=True,
+        )
+        self.assertFalse(res_trusted["investigate"])
+
+        # Bulk sparse mature contact -> exempted from ask_sparse_mature
+        res_bulk = investigator.evaluate_doubt_gate(
+            verdict=v,
+            signals={"bulk": True},
+            decision=d,
+            identity_ctx={"maturity_tier": "mature_two_way"},
+            sender_prior_asks={},
+            domain_prior_asks={},
+            style_sample_n=2,
+        )
+        self.assertFalse(res_bulk["investigate"])
+
+        # Established (style_sample_n >= 5) human-trusted contact STILL triggers
+        # sender_first_time_sensitive_ask (preserves BEC/VEC protection on established contacts)
+        res_est_trusted = investigator.evaluate_doubt_gate(
+            verdict=v,
+            signals={},
+            decision=d,
+            identity_ctx={"maturity_tier": "mature_two_way"},
+            sender_prior_asks={},
+            domain_prior_asks={},
+            style_sample_n=6,
+            human_trusted=True,
+        )
+        self.assertTrue(res_est_trusted["investigate"])
+        self.assertTrue(res_est_trusted["hold_alert"])
+        self.assertIn("sender_first_time_sensitive_ask:payment,credentials", res_est_trusted["reasons"])
 
     def test_high_conf_safe_with_pivots_drifts_saas_iban_and_impersonation(self):
         v = classify.Verdict(verdict="safe", confidence=0.95, category="work")

@@ -775,6 +775,15 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
     inv_gate = None
     inv_uv = 0
     if isinstance(store, Store) and _investigator_harness_enabled():
+        _from_addr_lc = str(facts.get('from_addr') or '').strip().lower()
+        _trusted_lc = {str(a).strip().lower() for a in (cfg.trusted_senders or ()) if str(a).strip()}
+        _inv_human_trusted = bool(
+            baseline_mod.human_trusted(
+                (relation or {}).get('kind'),
+                (relation or {}).get('kind_source'),
+            )
+            or (_from_addr_lc and _from_addr_lc in _trusted_lc)
+        )
         inv_gate = investigator_mod.evaluate_doubt_gate(
             verdict=verdict, signals=sig, decision=decision,
             identity_ctx=identity_ctx, thread_pivot=thread_pivot,
@@ -785,6 +794,7 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
             domain_prior_asks=domain_prior_asks,
             style_sample_n=style_sample_n,
             flood_buried_alert=flood_buried_alert,
+            human_trusted=_inv_human_trusted,
         )
         if inv_gate.get('investigate'):
             inv_uv = investigator_worker.can_enqueue(store, cfg.imap.mailbox)

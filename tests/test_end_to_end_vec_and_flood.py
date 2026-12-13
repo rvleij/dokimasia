@@ -315,6 +315,35 @@ class TestBehavioralV2EndToEnd(unittest.TestCase):
         )
         self.assertFalse(gate_routine["investigate"])
 
+        # 2b. Slow-burn grooming ("met at the fair" -> 15d later -> mature_two_way with
+        #     style_sample_n=2 -> novel payment ask in a fresh thread) -> silent Investigator
+        gate_sparse = investigator.evaluate_doubt_gate(
+            verdict=v_pay,
+            signals=sig_safe,
+            decision=dec_safe,
+            identity_ctx={"maturity_tier": "mature_two_way"},
+            sender_prior_asks={},
+            domain_prior_asks={},
+            style_sample_n=2,
+            human_trusted=False,
+        )
+        self.assertTrue(gate_sparse["investigate"])
+        self.assertTrue(gate_sparse["hold_alert"])
+        self.assertIn("ask_sparse_mature:payment", gate_sparse["reasons"])
+
+        # Same sparse mature contact explicitly marked human_trusted -> no trigger
+        gate_sparse_trusted = investigator.evaluate_doubt_gate(
+            verdict=v_pay,
+            signals=sig_safe,
+            decision=dec_safe,
+            identity_ctx={"maturity_tier": "mature_two_way"},
+            sender_prior_asks={},
+            domain_prior_asks={},
+            style_sample_n=2,
+            human_trusted=True,
+        )
+        self.assertFalse(gate_sparse_trusted["investigate"])
+
         # 3. Composite weak behavioral drift: 1 cue -> no trigger; 2 cues -> hold_alert=True
         v_plain = Verdict(verdict="safe", confidence=0.93, category="correspondence", asks_for={})
         gate_one = investigator.evaluate_doubt_gate(
@@ -348,6 +377,169 @@ class TestBehavioralV2EndToEnd(unittest.TestCase):
         self.assertTrue(gate_mb["investigate"])
         self.assertTrue(gate_mb["hold_alert"])
         self.assertIn("mailbox_ask_surprise:credentials", gate_mb["reasons"])
+
+    def test_process_uid_wires_human_trusted_into_doubt_gate(self):
+        """End-to-end check that main.process_uid wires human_trusted (relation or
+        trusted_senders) into evaluate_doubt_gate for sparse mature_two_way contacts."""
+        class _DummyCur:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def execute(self, *a, **kw):
+                pass
+
+            def fetchone(self):
+                return None
+
+            def fetchall(self):
+                return []
+
+        class _DummyDB:
+            def cursor(self):
+                return _DummyCur()
+
+            def commit(self):
+                pass
+
+            def rollback(self):
+                pass
+
+        class _GateStore(_FakeStore):
+            def __init__(self, **kw):
+                super().__init__(**kw)
+                self.db = _DummyDB()
+
+            def review_feedback_get(self, *a, **kw):
+                return None
+
+            def uidvalidity(self, mailbox):
+                return 1
+
+            def add_decision_alert(self, *a, **kw):
+                pass
+
+        class _FakeBaseline:
+            def __init__(self, rel):
+                self._rel = rel
+
+            def lookup(self, *args, **kw):
+                return dict(self._rel) if self._rel is not None else None
+
+            def lookup_current(self, *args, **kw):
+                return dict(self._rel) if self._rel is not None else None
+
+            def lookup_domain(self, *args, **kw):
+                return None
+
+        raw = _make_email(
+            sender="Fair Contact <alice@partner.example>",
+            subject="Quick follow-up",
+            body="Let us switch to WhatsApp so we can coordinate quickly.",
+            auth_results="mail.example.com; spf=pass; dkim=pass; dmarc=pass",
+        )
+        verdict = Verdict(
+            verdict="safe",
+            confidence=0.95,
+            category="notification",
+            reasons=["follow-up from fair contact"],
+            asks_for={"off_channel": True},
+        )
+        att_empty = {
+            "link_hosts": [], "pdf_uri_hosts": [], "svg_link_hosts": [],
+            "ics_link_hosts": [], "office_link_hosts": [], "active_content": [],
+            "ocr_link_hosts": [], "ocr_text_excerpt": "", "ocr_used": False,
+        }
+
+        def _run_case(*, relation, trusted_senders=()):
+            import contextlib
+            cfg = self._cfg()
+            cfg.trusted_senders = trusted_senders
+            store = _GateStore(known={"heard_from": 4, "sent_to": 2})
+            box = _FakeBox()
+            box._raw = raw
+            captured: list[tuple[dict, dict]] = []
+            real_gate = investigator.evaluate_doubt_gate
+
+            def _spy_gate(**kwargs):
+                res = real_gate(**kwargs)
+                captured.append((kwargs, res))
+                return res
+
+            patches = [
+                mock.patch("dokimasia.main.Store", _GateStore),
+                mock.patch("dokimasia.main._investigator_harness_enabled", return_value=True),
+                mock.patch("dokimasia.investigator.evaluate_doubt_gate", side_effect=_spy_gate),
+                mock.patch("dokimasia.investigator_worker.can_enqueue", return_value=0),
+                mock.patch("dokimasia.classify.api_key_from_env", return_value="test-key"),
+                mock.patch("dokimasia.classify.call", return_value=verdict),
+                mock.patch("dokimasia.actions.apply_decision", return_value={"mode": "flag", "flagged": False}),
+                mock.patch("dokimasia.virustotal.lookup", return_value=[]),
+                mock.patch("dokimasia.public_intel.check_local", return_value={}),
+                mock.patch("dokimasia.attachment_text.inspect_attachments", return_value=([], [], [], att_empty)),
+                mock.patch("dokimasia.tone.check_and_record", return_value={"drifted": False, "reasons": [], "summary": ""}),
+                mock.patch("dokimasia.tone.record_sender_infra"),
+                mock.patch("dokimasia.tone.load_mailbox_profile", return_value=None),
+                mock.patch("dokimasia.tone.mailbox_profile_line", return_value=""),
+                mock.patch("dokimasia.tone.domain_peer_line", return_value=""),
+                mock.patch("dokimasia.conversation.record_thread_turn"),
+                mock.patch("dokimasia.conversation.record_contact_display_name"),
+                mock.patch("dokimasia.conversation.check_and_update_sender_style", return_value={
+                    "drifted": False, "reasons": [], "summary": "", "known_link_domains": set(),
+                    "sample_n": 2, "features": {"link_domains": [], "attach_types": [], "mailer_family": ""},
+                    "prior_profile": {"sample_n": 2, "ask_counts": {}},
+                }),
+                mock.patch("dokimasia.conversation.check_and_update_domain_style", return_value={
+                    "eligible": True, "updated": False, "sample_n": 2, "known_link_domains": set(),
+                    "prior_profile": {"sample_n": 2, "ask_counts": {}},
+                }),
+                mock.patch("dokimasia.conversation.lookup_identity_context", return_value={"maturity_tier": "mature_two_way"}),
+                mock.patch("dokimasia.conversation.evaluate_thread_pivot", return_value={
+                    "known_thread": False, "initiated_by": "inbound", "cc_drop": False,
+                    "partial_cc_drop": False, "dormant_revival": False, "thread_channel_shift": False,
+                    "participant_shift": False, "ask_escalation": False, "reasons": [],
+                }),
+                mock.patch("dokimasia.campaign_metadata.evaluate_mailbox_flood", return_value={
+                    "flood_active": False, "just_triggered": False, "should_alert": False, "alert_text": "",
+                }),
+            ]
+            with contextlib.ExitStack() as stack:
+                for p in patches:
+                    stack.enter_context(p)
+                action = main_mod.process_uid(
+                    cfg, store, box, 44, baseline=_FakeBaseline(relation), dry_run=False,
+                )
+            self.assertEqual(len(captured), 1)
+            return action, captured[0][0], captured[0][1]
+
+        # 1. Auto-labeled sparse mature contact -> human_trusted=False -> ask_sparse_mature
+        action1, kw1, res1 = _run_case(
+            relation={"kind": "collega", "kind_source": "auto", "in_n": 4, "out_n": 2, "dev_kinds": []},
+        )
+        self.assertEqual(action1, "none")
+        self.assertFalse(kw1["human_trusted"])
+        self.assertTrue(res1["investigate"])
+        self.assertTrue(res1["hold_alert"])
+        self.assertEqual(res1["reasons"], ["ask_sparse_mature:off_channel"])
+
+        # 2. Explicitly human-trusted contact -> human_trusted=True -> no sparse gate
+        action2, kw2, res2 = _run_case(
+            relation={"kind": "vertrouwd", "kind_source": "human", "in_n": 4, "out_n": 2, "dev_kinds": []},
+        )
+        self.assertEqual(action2, "none")
+        self.assertTrue(kw2["human_trusted"])
+        self.assertFalse(res2["investigate"])
+
+        # 3. Configured trusted_senders (case-insensitive) -> human_trusted=True -> no sparse gate
+        action3, kw3, res3 = _run_case(
+            relation={"kind": "collega", "kind_source": "auto", "in_n": 4, "out_n": 2, "dev_kinds": []},
+            trusted_senders=("ALICE@PARTNER.EXAMPLE",),
+        )
+        self.assertEqual(action3, "none")
+        self.assertTrue(kw3["human_trusted"])
+        self.assertFalse(res3["investigate"])
 
     def test_thread_channel_shift_is_observation_only_while_dormant_and_partial_cc_raise_review(self):
         msg = features.parse_message(_make_email(sender="Colleague <col@partner.example>"))
