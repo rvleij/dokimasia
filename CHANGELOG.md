@@ -6,6 +6,31 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Sta
 
 ---
 
+## [2026.12.2] — Sparse Mature-Contact Doubt Gate, Investigator Boomerang & Newsletter Fixes, Fast Parallel CI
+
+### Added
+- **Silent Investigator check for novel sensitive asks on sparse `mature_two_way` contacts (`dokimasia.investigator`, `dokimasia.main`, PR #43):**
+  - Closes the low-sample behavioral gap where a contact promoted to `mature_two_way` after a brief exchange (`style_sample_n < 5`) previously bypassed both `ask_non_mature` and `sender_first_time_sensitive_ask` when sending a novel sensitive ask (`payment`, `credentials`, `personal_data`, `off_channel`, `paid_service`, `third_party_referral`) in a fresh thread.
+  - Emits `ask_sparse_mature:<novel_asks>` in `evaluate_doubt_gate()` (`hold_alert=True`, silent Phase-2 Investigator check, zero Phase-1 deterministic floor change) when the ask has not been seen on the sender or their non-shared corporate domain (`< 0.5`), exempting bulk mail, `routine_paid_service`, and explicitly `human_trusted` contacts (`baseline.human_trusted` or configured `[trusted_senders].addresses`) across both initial and `lowered_inline` doubt-gate evaluations.
+  - Hardens numeric coercion for malformed prior ask counts and `style_sample_n` values while preserving existing `sender_first_time_sensitive_ask` BEC/VEC protection for established (`style_sample_n >= 5`) contacts.
+
+### Fixed
+- **Stale-floor Investigator boomerang, routine first-party newsletter `paid_service`, and decision UX clarity (`dokimasia.main`, `dokimasia.escalation`, `dokimasia.investigator`, `dokimasia.decision_pages`, `dokimasia.portal_pages`, `dokimasia.i18n`, PR #39):**
+  - Re-evaluates `evaluate_doubt_gate()` with synced `floor='safe'` when inline `flag_investigation` lowers a soft Phase-1 review (`outcome == 'verlaagd'`), preventing redundant Investigator enqueueing on stale `phase1_review` triggers.
+  - Adds strict fail-closed `routine_newsletter_paid_service()` exemption for authenticated (`DKIM=pass` + `DMARC=pass`), established, non-freemail/non-shared first-party newsletters with zero hard/junk/external-link/attachment signals, and excludes `routine_paid_service` from `ask_non_mature`.
+  - Clarifies soft vs. hard Phase-1 floors in the Investigator system prompt so benign mail with a soft `review` floor can be judged `safe` independently while `verify_evidence_contract` enforces mandatory deterministic floors.
+  - Surfaces lowered rule floors (`rule floor: review → safe`), extra ask pills (`paid_service`, `third_party_referral`, `off_channel`) with EN/NL/DE parity, and up to 6 Investigator reasoning bullets in the decision UI.
+
+### Changed
+- **Faster isolated PostgreSQL test suite & CI dependency caching (`scripts/test_disposable_pg.py`, `tests/test_decisions_pg.py`, `.github/workflows/ci.yml`, PR #41):**
+  - Replaces per-class schema teardown/rebuilds with a catalog-wide `schema_fingerprint()` check (covering tables, views, columns, defaults, constraints, RLS, policies, triggers, functions/bodies, migrations, and roles) and fast `TRUNCATE` + seed data reset.
+  - Migrates one template database once per run in `scripts/test_disposable_pg.py`, clones per-worker databases via `CREATE DATABASE ... TEMPLATE`, and executes test modules across a dynamic work-stealing parallel worker pool (keeping role-mutating bootstrap tests serial), cutting CI disposable-PG suite runtime to ~2 minutes while preserving full isolation.
+  - Adds SHA-pinned `actions/cache` wheelhouse caching for `lint-and-unit` and `disposable-pg-suite` and SHA-pinned Docker Buildx GHA layer caching for `docker-build` (`amd64` + `arm64`).
+- **Documentation & repository metadata (PR #34, PR #40):**
+  - Refined `README.md` for clarity and conciseness and updated `.github/FUNDING.yml` GitHub Sponsors username.
+
+---
+
 ## [2026.12.1] — Behavioral Profiling v2, Offline Tesseract OCR, Multi-Signal Adaptive Flood Protection & CalVer Versioning
 
 ### Changed (Versioning & Default Image Channel)
