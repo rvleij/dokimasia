@@ -248,7 +248,10 @@ def evaluate_doubt_gate(
     id_ctx = identity_ctx if isinstance(identity_ctx, dict) else {}
     maturity = str(id_ctx.get("maturity_tier") or "first_contact")
 
-    sensitive_asks = [k for k in SENSITIVE_ASKS if asks.get(k)]
+    sensitive_asks = [
+        k for k in SENSITIVE_ASKS
+        if asks.get(k) and not (k == "paid_service" and sig.get("routine_paid_service"))
+    ]
     if sensitive_asks and maturity != "mature_two_way":
         reasons.append("ask_non_mature:" + ",".join(sensitive_asks))
     elif sensitive_asks and maturity == "mature_two_way" and not is_bulk and int(style_sample_n or 0) >= 5:
@@ -1702,6 +1705,7 @@ def build_investigator_system_prompt(
         + "\nIMPORTANT: `queryable_domains` in the Phase 1 dossier is ONLY the set of domains extracted from the email that tools are permitted to inspect — it is NOT a trust list or allowlist, and must NEVER be described as \"allowed\", \"whitelisted\", or \"trusted\" in your reasoning or summary.\n"
         + "If `link_host_cname_context` is present in the Phase 1 dossier, treat it as informational DNS context ONLY: any attacker can point a CNAME to an ESP, so CNAME data alone CANNOT override a hard rule floor.\n"
         + "When personal_domain_lookalike is present in phase1_signal_codes, call get_passive_domain_intel on the sender's registrable_domain before issuing a final verdict.\n"
+        + "Judge actual risk independently based on the evidence: return `verdict: \"safe\"` when the email is genuinely benign even if `phase1_floor` is `review` (with `phase1_hard: false`); deterministic downstream policy enforces any mandatory rule floors, so never hold a benign email at `review` solely because of a soft Phase 1 floor.\n"
         + "\nRespond with EXACTLY ONE raw JSON object per turn (no markdown code fences, no surrounding prose, never two JSON objects in one turn; escape all internal double quotes (\\\") inside string values or use single quotes inside prose) using one of these two schemas:\n"
         "Tool call:\n"
         "{\"action\": \"call_tool\", \"tool\": \"<tool_name>\", \"args\": {}}\n"

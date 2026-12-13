@@ -458,7 +458,7 @@ class TrilingualI18nAndSwitcherTests(unittest.TestCase):
         de_keys = set(de_cat.STRINGS)
         self.assertEqual(en_keys, nl_keys)
         self.assertEqual(en_keys, de_keys)
-        for nested in ("VERDICT_META", "SIGNAL_LABELS", "REVIEW_CHOICES", "NOTICE_TITLES", "MATURITY_META", "EXPLAIN_ASKS", "ALERT_COLOURS"):
+        for nested in ("VERDICT_META", "SIGNAL_LABELS", "REVIEW_CHOICES", "NOTICE_TITLES", "MATURITY_META", "EXPLAIN_ASKS", "EXPLAIN_EXTRA_ASKS", "ALERT_COLOURS"):
             self.assertEqual(set(en_cat.STRINGS[nested]), set(nl_cat.STRINGS[nested]), nested)
             self.assertEqual(set(en_cat.STRINGS[nested]), set(de_cat.STRINGS[nested]), nested)
 

@@ -467,8 +467,9 @@ def mail_detail(row: dict, labels, selected: str) -> str:
         outcome_key = inv.get('contract_outcome') or inv.get('job_status') or ''
         if outcome_key:
             badges.append(_outcome_badge(outcome_key))
-        if fl:
-            badges.append(dp._badge(i18n.t('portal.measured.rule_floor', fl=fl), 'info'))
+        fl_lbl = dp._rule_floor_label(measured)
+        if fl_lbl:
+            badges.append(dp._badge(fl_lbl, 'info'))
         if inv.get('pivot_detected'):
             badges.append(dp._badge(i18n.t('portal.investigated.chip.pivot'), 'risk'))
         if inv.get('solicitation_verified'):
@@ -480,8 +481,9 @@ def mail_detail(row: dict, labels, selected: str) -> str:
         v_meta = i18n.lookup('VERDICT_META', v_key)
         v_lbl, v_tone = v_meta if v_meta is not None else (v_key or i18n.t('verdict.unknown'), 'info')
         badges.append(dp._badge(f'{v_lbl}{conf}', v_tone))
-        if fl:
-            badges.append(dp._badge(i18n.t('portal.measured.rule_floor', fl=fl), 'info'))
+        fl_lbl = dp._rule_floor_label(measured)
+        if fl_lbl:
+            badges.append(dp._badge(fl_lbl, 'info'))
 
     summary_html = ''
     if inv and inv.get('summary'):
@@ -501,7 +503,7 @@ def mail_detail(row: dict, labels, selected: str) -> str:
     if inv and inv.get('reasoning'):
         for r_item in inv['reasoning']:
             loc_r = localize_research_text(str(r_item).strip(), lang)
-            if loc_r and loc_r not in seen_bullets and len(hero_bullets) < 4:
+            if loc_r and loc_r not in seen_bullets and len(hero_bullets) < 6:
                 seen_bullets.add(loc_r)
                 hero_bullets.append(loc_r)
     reasons_html = ''
