@@ -31,10 +31,6 @@ class RolloutPg(DecisionFixture, unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        with cls.admin.cursor() as cur:
-            cur.execute('DROP FUNCTION transition_decision_rollout(text,text)')
-            cur.execute('DROP TRIGGER decision_schedule_notice ON decision')
-            cur.execute('DROP TABLE decision_rollout, decision_notice_member, decision_notice_batch, decision_notice_hours')
         super().tearDownClass()
 
     def setUp(self):

@@ -84,8 +84,6 @@ class NoticePg(DecisionFixture, unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        with cls.admin.cursor() as cur:
-            cur.execute('DROP TABLE decision_notice_member, decision_notice_batch')
         super().tearDownClass()
 
     def setUp(self):

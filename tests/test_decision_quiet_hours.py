@@ -29,10 +29,6 @@ class QuietHoursPg(DecisionFixture, unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        with cls.admin.cursor() as cur:
-            cur.execute('DROP TRIGGER decision_schedule_notice ON decision; '
-                        'DROP TRIGGER decision_bind_research_advice ON decision; '
-                        'DROP TABLE decision_notice_member, decision_notice_batch, decision_notice_hours, decision_rollout')
         super().tearDownClass()
 
     flush = notice_tests.NoticePg.flush

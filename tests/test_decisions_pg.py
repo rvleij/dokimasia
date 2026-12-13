@@ -1,4 +1,5 @@
 """P1 acceptance against an explicitly named disposable-socket test database."""
+import hashlib
 import io
 import json
 import os
@@ -47,6 +48,13 @@ SPAM = 'review_spam'
 LOCAL = json.dumps({'investigation': {'id': 'TEST', 'version': 1, 'checks': ['TEST'],
                                        'summary': 'TEST locally observed', 'verdict': 'onbeslist'}})
 
+_BASELINE_SCHEMA_FP_CACHE: dict[tuple[str, str], str] = {}
+_NON_SEED_TABLES_CACHE: dict[tuple[str, str], tuple[str, ...]] = {}
+
+
+def test_db_name() -> str:
+    return (os.environ.get('DOKIMASIA_DECISIONS_TEST_DB') or 'decisions_test').strip() or 'decisions_test'
+
 
 def offer(ident, action, principal=ROBIN):
     with closing(db('dokimasia_cards')) as conn:
@@ -55,12 +63,11 @@ def offer(ident, action, principal=ROBIN):
     return review_feedback.basis(SECRET, d, action, actor=actor) if d and action in d.get('choices', {}) else '0'*64
 
 
-
 def db(role=None):
     sock = Path(SOCKET).resolve()
     if not sock.is_relative_to(ROOT.parent) or not (sock / '.s.PGSQL.5432').is_socket():
         raise RuntimeError('expected task-owned fixture socket')
-    conn = psycopg2.connect(host=str(sock), dbname='decisions_test', user='postgres', options='-c search_path=dokimasia,public')
+    conn = psycopg2.connect(host=str(sock), dbname=test_db_name(), user='postgres', options='-c search_path=dokimasia,public')
     if role:
         assert role in ('dokimasia_cards', 'dokimasia_research_ready')
         with conn, conn.cursor() as cur:
@@ -68,17 +75,160 @@ def db(role=None):
     return conn
 
 
+def schema_fingerprint(cur) -> str:
+    """Compute a fast structural SHA-256 of the dokimasia schema, security metadata, and migrations.
+
+    Returns '' if the schema or schema_migration table is missing so callers fall back
+    to a full DROP SCHEMA + migrate_schema rebuild whenever any test mutates DDL,
+    privileges, RLS policies, views, triggers, functions, or role attributes.
+    """
+    cur.execute(
+        "SELECT COALESCE(nspacl::text, '') FROM pg_namespace WHERE nspname = 'dokimasia'"
+    )
+    ns_row = cur.fetchone()
+    if ns_row is None:
+        return ''
+    cur.execute("SELECT to_regclass('dokimasia.schema_migration') IS NOT NULL")
+    if not cur.fetchone()[0]:
+        return ''
+    parts: dict[str, object] = {'nspacl': ns_row[0]}
+    cur.execute(
+        "SELECT c.relname, c.relkind, COALESCE(c.relacl::text, ''), "
+        "       c.relrowsecurity, c.relforcerowsecurity, "
+        "       CASE WHEN c.relkind = 'v' THEN md5(pg_get_viewdef(c.oid)) ELSE '' END "
+        "FROM pg_class c "
+        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE n.nspname = 'dokimasia' ORDER BY 1, 2"
+    )
+    parts['rels'] = cur.fetchall()
+    cur.execute(
+        "SELECT c.relname, a.attname, a.atttypid::regtype::text, a.attnotnull, "
+        "       COALESCE(a.attacl::text, ''), "
+        "       COALESCE(pg_get_expr(ad.adbin, ad.adrelid), '') "
+        "FROM pg_attribute a "
+        "JOIN pg_class c ON c.oid = a.attrelid "
+        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum "
+        "WHERE n.nspname = 'dokimasia' AND a.attnum > 0 AND NOT a.attisdropped "
+        "ORDER BY 1, 2"
+    )
+    parts['cols'] = cur.fetchall()
+    cur.execute(
+        "SELECT c.relname, con.conname, con.contype, con.convalidated, pg_get_constraintdef(con.oid) "
+        "FROM pg_constraint con "
+        "JOIN pg_class c ON c.oid = con.conrelid "
+        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE n.nspname = 'dokimasia' ORDER BY 1, 2"
+    )
+    parts['cons'] = cur.fetchall()
+    cur.execute(
+        "SELECT c.relname, pol.polname, pol.polcmd, pol.polpermissive, "
+        "       COALESCE(pol.polroles::text, ''), "
+        "       COALESCE(pg_get_expr(pol.polqual, pol.polrelid), ''), "
+        "       COALESCE(pg_get_expr(pol.polwithcheck, pol.polrelid), '') "
+        "FROM pg_policy pol "
+        "JOIN pg_class c ON c.oid = pol.polrelid "
+        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE n.nspname = 'dokimasia' ORDER BY 1, 2"
+    )
+    parts['policies'] = cur.fetchall()
+    cur.execute(
+        "SELECT c.relname, t.tgname, t.tgenabled "
+        "FROM pg_trigger t "
+        "JOIN pg_class c ON c.oid = t.tgrelid "
+        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE n.nspname = 'dokimasia' AND NOT t.tgisinternal ORDER BY 1, 2"
+    )
+    parts['trigs'] = cur.fetchall()
+    cur.execute(
+        "SELECT p.proname, pg_get_function_identity_arguments(p.oid), p.prosecdef, "
+        "       COALESCE(p.proacl::text, ''), COALESCE(p.proconfig, ARRAY[]::text[]), "
+        "       md5(COALESCE(p.prosrc, '')) "
+        "FROM pg_proc p "
+        "JOIN pg_namespace n ON n.oid = p.pronamespace "
+        "WHERE n.nspname = 'dokimasia' ORDER BY 1, 2"
+    )
+    parts['procs'] = cur.fetchall()
+    cur.execute("SELECT version, name, sha256 FROM dokimasia.schema_migration ORDER BY version")
+    parts['migs'] = cur.fetchall()
+    cur.execute(
+        "SELECT rolname, rolcanlogin, COALESCE(rolconfig, ARRAY[]::text[]) "
+        "FROM pg_roles WHERE rolname IN ('dokimasia_cards', 'dokimasia_research_ready') "
+        "ORDER BY 1"
+    )
+    parts['roles'] = cur.fetchall()
+    return hashlib.sha256(json.dumps(parts, sort_keys=True, default=str).encode('utf-8')).hexdigest()
+
+
+def _roles_ready(cur) -> bool:
+    cur.execute(
+        "SELECT rolname, rolcanlogin, COALESCE(rolconfig, ARRAY[]::text[]) "
+        "FROM pg_roles WHERE rolname IN ('dokimasia_cards', 'dokimasia_research_ready')"
+    )
+    rows = {name: (bool(can_login), list(cfg)) for name, can_login, cfg in cur.fetchall()}
+    return (
+        'dokimasia_cards' in rows
+        and 'dokimasia_research_ready' in rows
+        and not rows['dokimasia_cards'][0]
+        and not rows['dokimasia_research_ready'][0]
+        and any(c.startswith('search_path=') and 'dokimasia' in c for c in rows['dokimasia_cards'][1])
+        and any(c.startswith('search_path=') and 'dokimasia' in c for c in rows['dokimasia_research_ready'][1])
+    )
+
+
+def reset_dokimasia_data(cur, *, cache_key: tuple[str, str] | None = None) -> None:
+    """Truncate all non-migration tables in dokimasia and restore 001-baseline singleton seed rows."""
+    tables = _NON_SEED_TABLES_CACHE.get(cache_key) if cache_key is not None else None
+    if not tables:
+        cur.execute(
+            "SELECT quote_ident(c.relname) "
+            "FROM pg_class c "
+            "JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = 'dokimasia' "
+            "  AND c.relkind IN ('r', 'p') "
+            "  AND c.relname <> 'schema_migration' "
+            "ORDER BY c.relname"
+        )
+        tables = tuple(f'dokimasia.{row[0]}' for row in cur.fetchall())
+        if cache_key is not None:
+            _NON_SEED_TABLES_CACHE[cache_key] = tables
+    if tables:
+        cur.execute('TRUNCATE TABLE ' + ', '.join(tables) + ' RESTART IDENTITY CASCADE')
+    cur.execute('INSERT INTO dokimasia.decision_notice_hours DEFAULT VALUES ON CONFLICT DO NOTHING')
+    cur.execute(
+        "INSERT INTO dokimasia.decision_rollout (phase, cutover_at) "
+        "VALUES ('active', clock_timestamp()) ON CONFLICT (singleton) DO NOTHING"
+    )
+
+
 class DecisionFixture:
     @classmethod
     def setUpClass(cls):
         cls.admin = db()
         cls.admin.autocommit = True
+        cache_key = (str(Path(SOCKET).resolve()), test_db_name())
+        expected_fp = _BASELINE_SCHEMA_FP_CACHE.get(cache_key) or os.environ.get('DOKIMASIA_DECISIONS_TEST_SCHEMA_FP', '').strip()
         with cls.admin.cursor() as cur:
+            current_fp = schema_fingerprint(cur) if expected_fp else ''
+            if expected_fp and current_fp == expected_fp:
+                _BASELINE_SCHEMA_FP_CACHE[cache_key] = expected_fp
+                reset_dokimasia_data(cur, cache_key=cache_key)
+                cur.execute('SET search_path = dokimasia, public')
+                return
             cur.execute('DROP SCHEMA IF EXISTS dokimasia CASCADE')
-        migrate.ensure_roles_and_schema(cls.admin, allow_nologin_cards=True)
+            roles_ok = _roles_ready(cur)
+        _NON_SEED_TABLES_CACHE.pop(cache_key, None)
+        if roles_ok:
+            with cls.admin.cursor() as cur:
+                cur.execute('CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public')
+                cur.execute('CREATE SCHEMA IF NOT EXISTS dokimasia')
+                cur.execute('SET search_path = dokimasia, public')
+        else:
+            migrate.ensure_roles_and_schema(cls.admin, allow_nologin_cards=True)
         migrate_schema(cls.admin, commit='test-baseline')
         with cls.admin.cursor() as cur:
             cur.execute('SET search_path = dokimasia, public')
+            _BASELINE_SCHEMA_FP_CACHE[cache_key] = schema_fingerprint(cur)
 
     @classmethod
     def install_review(cls, *, predecessor=False):
@@ -318,6 +468,37 @@ class DecisionsPg(DecisionFixture, unittest.TestCase):
         self.assertIn('CREATE SCHEMA IF NOT EXISTS dokimasia;', initdb_sql)
         self.assertIn('CREATE TABLE dokimasia.decision', baseline_sql)
         self.assertIn('CREATE TABLE dokimasia.schema_migration', baseline_sql)
+
+    def test_schema_fingerprint_tracks_function_body_and_data_reset(self):
+        with self.admin.cursor() as cur:
+            before = schema_fingerprint(cur)
+            self.assertTrue(before)
+            reset_dokimasia_data(cur)
+            self.assertEqual(schema_fingerprint(cur), before)
+            cur.execute("CREATE OR REPLACE FUNCTION dokimasia._fp_probe() RETURNS int LANGUAGE sql AS 'SELECT 1'")
+            try:
+                fp_added = schema_fingerprint(cur)
+                self.assertNotEqual(fp_added, before)
+                cur.execute("CREATE OR REPLACE FUNCTION dokimasia._fp_probe() RETURNS int LANGUAGE sql AS 'SELECT 2'")
+                self.assertNotEqual(schema_fingerprint(cur), fp_added)
+            finally:
+                cur.execute("DROP FUNCTION IF EXISTS dokimasia._fp_probe()")
+            self.assertEqual(schema_fingerprint(cur), before)
+
+            # Toggling RLS or granting a column-level privilege must also change the fingerprint.
+            cur.execute("ALTER TABLE dokimasia.decision DISABLE ROW LEVEL SECURITY")
+            try:
+                self.assertNotEqual(schema_fingerprint(cur), before)
+            finally:
+                cur.execute("ALTER TABLE dokimasia.decision ENABLE ROW LEVEL SECURITY")
+            self.assertEqual(schema_fingerprint(cur), before)
+
+            cur.execute("GRANT UPDATE (subject) ON dokimasia.mail TO dokimasia_cards")
+            try:
+                self.assertNotEqual(schema_fingerprint(cur), before)
+            finally:
+                cur.execute("REVOKE UPDATE (subject) ON dokimasia.mail FROM dokimasia_cards")
+            self.assertEqual(schema_fingerprint(cur), before)
 
 from tests.instance_fixture import module_hooks as _inst_hooks
 setUpModule, tearDownModule = _inst_hooks()
