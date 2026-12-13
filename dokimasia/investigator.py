@@ -204,6 +204,7 @@ def evaluate_doubt_gate(
     domain_prior_asks: dict | None = None,
     style_sample_n: int = 0,
     flood_buried_alert: bool = False,
+    human_trusted: bool = False,
 ) -> dict:
     """Decide whether a message triggers the Phase-2 Investigator Harness.
 
@@ -212,10 +213,12 @@ def evaluate_doubt_gate(
       immediately (``hold_alert=False``) and still trigger async enrichment
       (``investigate=True``).
     - Soft flags, low-confidence non-bulk safe mail, non-mature sensitive asks,
-      first-time sensitive asks on mature contacts, composite behavioral drift,
-      high mailbox-surprise asks, structural thread pivots, style/infra drift,
-      novel abused SaaS hosts, unanchored/changed IBANs, buried flood alerts,
-      and identity impersonation trigger investigation with ``hold_alert=True``.
+      first-time sensitive asks on mature contacts (including sparse-history
+      mature contacts with ``style_sample_n < 5`` unless ``human_trusted``),
+      composite behavioral drift, high mailbox-surprise asks, structural thread
+      pivots, style/infra drift, novel abused SaaS hosts, unanchored/changed
+      IBANs, buried flood alerts, and identity impersonation trigger
+      investigation with ``hold_alert=True``.
     """
     sig = signals or {}
     facts = sig.get("facts") if isinstance(sig.get("facts"), dict) else {}
@@ -254,15 +257,28 @@ def evaluate_doubt_gate(
     ]
     if sensitive_asks and maturity != "mature_two_way":
         reasons.append("ask_non_mature:" + ",".join(sensitive_asks))
-    elif sensitive_asks and maturity == "mature_two_way" and not is_bulk and int(style_sample_n or 0) >= 5:
+    elif sensitive_asks and maturity == "mature_two_way" and not is_bulk:
+        def _safe_num(val, default: float = 0.0) -> float:
+            try:
+                return float(val) if val is not None else default
+            except (TypeError, ValueError):
+                return default
+
         s_asks = sender_prior_asks if isinstance(sender_prior_asks, dict) else {}
         d_asks = domain_prior_asks if isinstance(domain_prior_asks, dict) else {}
         novel_asks = [
             k for k in sensitive_asks
-            if max(float(s_asks.get(k) or 0.0), float(d_asks.get(k) or 0.0)) < 0.5
+            if max(_safe_num(s_asks.get(k)), _safe_num(d_asks.get(k))) < 0.5
         ]
         if novel_asks:
-            reasons.append("sender_first_time_sensitive_ask:" + ",".join(novel_asks))
+            try:
+                sample_n = int(style_sample_n or 0)
+            except (TypeError, ValueError):
+                sample_n = 0
+            if sample_n >= 5:
+                reasons.append("sender_first_time_sensitive_ask:" + ",".join(novel_asks))
+            elif not human_trusted:
+                reasons.append("ask_sparse_mature:" + ",".join(novel_asks))
 
     if isinstance(thread_pivot, dict):
         if thread_pivot.get("cc_drop"):
