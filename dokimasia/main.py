@@ -464,6 +464,15 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
         store, cfg.imap.mailbox,
         now=arrival_time,
         baseline_p95=(mb_prof or {}).get("distinct_senders_15m_p95"),
+        archetype=(mb_prof or {}).get("derived_archetype") or "",
+        current_msg={
+            "from_addr": facts["from_addr"],
+            "from_domain": domain,
+            "subject": str(msg.get("Subject", ""))[:200],
+            "is_reply": is_reply,
+            "is_list": bool(msg.get("List-Id")),
+            "is_mature": bool((identity_ctx or {}).get("maturity_tier") == "mature_two_way"),
+        },
         write=not dry_run,
     )
     flood_buried_alert = bool(
@@ -1049,6 +1058,14 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
         evidence['callback_phishing'] = dict(sig['callback_phishing'])
     if flood_buried_alert:
         evidence['flood_buried_alert'] = True
+    if flood.get('flood_active'):
+        evidence['mailbox_flood'] = {
+            'trigger_mode': str(flood.get('trigger_mode') or ''),
+            'distinct_domains_15m': int(flood.get('distinct_domains_15m') or 0),
+            'signup_like_domains_15m': int(flood.get('signup_like_domains_15m') or 0),
+            'corroborated': bool(flood.get('corroborated')),
+            'threshold': float(flood.get('threshold') or 0.0),
+        }
     if sig.get('attachment_link_hosts_external'):
         evidence['attachment_link_hosts'] = list(sig['attachment_link_hosts_external'])
     if sig.get('attachment_active_content'):
