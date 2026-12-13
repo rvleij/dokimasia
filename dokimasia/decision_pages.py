@@ -965,6 +965,19 @@ def _verdict_severity_tone(verdict, floor=None):
     return 'info'
 
 
+def _rule_floor_label(evidence):
+    if not isinstance(evidence, dict):
+        return ''
+    fl = evidence.get('floor')
+    if not fl:
+        return ''
+    from . import i18n
+    first_fl = evidence.get('first_floor')
+    if first_fl and first_fl != fl:
+        return i18n.t('portal.measured.rule_floor_transition', first_fl=first_fl, fl=fl)
+    return i18n.t('portal.measured.rule_floor', fl=fl)
+
+
 def _asks_pills(evidence, lang):
     if not isinstance(evidence, dict):
         return ''
@@ -972,9 +985,11 @@ def _asks_pills(evidence, lang):
     from .decision_explanation import ASKS
     risk = evidence.get('display_risk') or {}
     asks = risk.get('asks_for') or (evidence.get('model_contact') or {}).get('asks_for') or {}
-    asks_map = i18n.catalog(lang).get('EXPLAIN_ASKS') or ASKS
+    cat = i18n.catalog(lang)
+    asks_map = cat.get('EXPLAIN_ASKS') or ASKS
+    extra_asks_map = cat.get('EXPLAIN_EXTRA_ASKS') or {}
     pills = []
-    for key, lbl in asks_map.items():
+    for key, lbl in (*asks_map.items(), *extra_asks_map.items()):
         if asks.get(key) is True:
             pills.append(_badge(lbl, 'warn'))
     if not pills:
@@ -1096,8 +1111,9 @@ def _render_decision_sections(d, *, is_receipt=False):
         outcome_key = inv.get('contract_outcome') or inv.get('job_status') or ''
         if outcome_key:
             badges.append(_portal_pages._outcome_badge(outcome_key))
-        if fl:
-            badges.append(_badge(i18n.t('portal.measured.rule_floor', fl=fl), 'info'))
+        fl_lbl = _rule_floor_label(evidence)
+        if fl_lbl:
+            badges.append(_badge(fl_lbl, 'info'))
         if inv.get('pivot_detected'):
             badges.append(_badge(i18n.t('portal.investigated.chip.pivot'), 'risk'))
         if inv.get('solicitation_verified'):
@@ -1109,8 +1125,9 @@ def _render_decision_sections(d, *, is_receipt=False):
             bits = []
             if mv:
                 bits.append(i18n.t('portal.measured.ai_verdict', mv=mv))
-            if fl:
-                bits.append(i18n.t('portal.measured.rule_floor', fl=fl))
+            fl_lbl = _rule_floor_label(evidence)
+            if fl_lbl:
+                bits.append(fl_lbl)
             badges.append(_badge(' · '.join(bits), _verdict_severity_tone(mv, fl)))
         if (advice and advice.get('state') == 'queued') or d.get('deep_investigate_pending'):
             q_meta = i18n.lookup('INVESTIGATOR_OUTCOME_META', 'queued', ('Queued', 'info'))
@@ -1148,7 +1165,7 @@ def _render_decision_sections(d, *, is_receipt=False):
     if inv and inv.get('reasoning'):
         for r_item in inv['reasoning']:
             loc_r = localize_research_text(str(r_item).strip(), lang)
-            if loc_r and loc_r not in seen_bullets and len(hero_bullets) < 4:
+            if loc_r and loc_r not in seen_bullets and len(hero_bullets) < 6:
                 seen_bullets.add(loc_r)
                 hero_bullets.append(loc_r)
     if not hero_bullets and loc_extra:
@@ -1306,8 +1323,9 @@ def _measured_summary(d, *, include_verdict=True, include_gate=True):
             bits = []
             if mv:
                 bits.append(i18n.t('portal.measured.ai_verdict', mv=mv))
-            if fl:
-                bits.append(i18n.t('portal.measured.rule_floor', fl=fl))
+            fl_lbl = _rule_floor_label(evidence)
+            if fl_lbl:
+                bits.append(fl_lbl)
             rows.append((i18n.t('portal.measured.verdict_label'), _badge(' · '.join(bits), tone)))
 
     # 2. Authentication & spam score
