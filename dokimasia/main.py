@@ -1230,12 +1230,29 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
         if bill_warning:
             evidence['bill_warning'] = bill_warning[1]
             evidence['bill_warning_code'] = 'iban_changed' if bill_warning[0] == 'high' else 'amount_outlier'
+        lowered_inline = bool(report and report.get('outcome') == 'verlaagd')
+        inv_sig = dict(sig, floor='safe') if lowered_inline else sig
+        if lowered_inline and inv_gate and inv_gate.get('investigate'):
+            # Re-evaluate the doubt gate against the post-lowering decision/floor so a
+            # soft Phase-1 review already cleared by flag_investigation does not enqueue
+            # an investigator job on a stale `phase1_review` reason or stale `review` floor.
+            inv_gate = investigator_mod.evaluate_doubt_gate(
+                verdict=verdict, signals=inv_sig, decision=decision,
+                identity_ctx=identity_ctx, thread_pivot=thread_pivot,
+                style_drift=style_drift, infra_drift=infra_drift, payment=payment,
+                mailbox_surprise=mailbox_surprise,
+                composite_drift=composite_drift,
+                sender_prior_asks=sender_prior_asks,
+                domain_prior_asks=domain_prior_asks,
+                style_sample_n=style_sample_n,
+                flood_buried_alert=flood_buried_alert,
+            )
         inv_job_id = None
         if inv_gate and inv_gate.get('investigate'):
             evidence['investigator_gate'] = dict(inv_gate, hold_active=hold_phase1)
             if inv_uv > 0:
                 inv_payload = investigator_worker.build_job_payload(
-                    facts=facts, auth=sig['auth'], signals=sig, verdict=verdict,
+                    facts=facts, auth=sig['auth'], signals=inv_sig, verdict=verdict,
                     decision=decision, links=links, attachments=attachments,
                     payment=payment, relation=relation, domain_relation=domain_relation,
                     identity_ctx=identity_ctx, thread_pivot=thread_pivot,
@@ -1277,7 +1294,7 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
         if flood_suppress_push:
             evidence['flood_suppressed_push'] = True
         store.record_decision_evidence(uid, evidence)
-        lowered = bool(report and report.get('outcome') == 'verlaagd')
+        lowered = lowered_inline
         held_ok = bool(hold_phase1 and inv_job_id is not None and not bill_warning)
         send_notice = False if (held_ok or flood_suppress_push) else bool(
             bill_warning or (decision.alert and (report or cfg.actions.mode != 'dark' or blocked_alert))

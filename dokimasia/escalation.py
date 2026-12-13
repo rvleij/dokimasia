@@ -345,6 +345,143 @@ def routine_established_payment(*, signals: dict, verdict, payment: dict | None,
     return True
 
 
+def routine_newsletter_paid_service(*, signals: dict, verdict,
+                                    payment: dict | None,
+                                    facts: dict | None = None,
+                                    relation: dict | None = None,
+                                    domain_relation: dict | None = None,
+                                    brand_verified: bool = False,
+                                    links=None,
+                                    attachments=None,
+                                    body: str = "") -> bool:
+    """True only when a paid_service ask is a benign authenticated first-party newsletter promo.
+
+    Never exempts: non-newsletter/non-bulk mail, weak/missing auth, freemail or shared sender
+    domains, hard/Rspamd/prior rule hits, attachments or unreadable attachment coverage, any other
+    ask (payment/credentials/data/off-channel/third-party referral), IBANs or manual payment
+    requests, bulk-suppressed OCR/QR/attachment/SaaS external links, junk history, cold
+    unestablished domains, or any external/shortener/malformed link.
+    """
+    sender_facts = facts or signals.get("facts") or {}
+    if (getattr(verdict, "verdict", None) != "safe"
+            or float(getattr(verdict, "confidence", 0.0) or 0.0) < 0.85
+            or getattr(verdict, "category", None) != "newsletter"
+            or not (signals.get("bulk") or sender_facts.get("bulk"))):
+        return False
+
+    if sender_facts.get("freemail"):
+        return False
+
+    auth = signals.get("auth") or {}
+    if not (auth.get("dkim") == "pass" and auth.get("dmarc") == "pass"):
+        return False
+
+    if (signals.get("hard") or signals.get("hard_hits")
+            or signals.get("rspamd_caught")
+            or signals.get("floor", "safe") != "safe"
+            or attachments):
+        return False
+
+    if (signals.get("ocr_link_hosts")
+            or signals.get("attachment_link_hosts_external")
+            or signals.get("qr_hosts_external")
+            or signals.get("abused_saas_hosts")
+            or sender_facts.get("abused_saas_hosts")):
+        return False
+
+    asks = getattr(verdict, "asks_for", None) or {}
+    if not asks.get("paid_service"):
+        return False
+    if any(asks.get(k) for k in ("payment", "credentials", "personal_data",
+                                 "attachment_open", "third_party_referral", "off_channel")):
+        return False
+
+    if getattr(verdict, "payment_kind", "none") == "manual_payment_request":
+        return False
+
+    bill = getattr(verdict, "bill", None)
+    if isinstance(bill, dict) and str(bill.get("iban") or "").strip():
+        return False
+
+    pay = payment if payment is not None else (signals.get("payment") or {})
+    if (pay.get("changed") or pay.get("uncertain")
+            or pay.get("accounts") or pay.get("unknown_accounts")):
+        return False
+
+    if any(
+        isinstance(r, dict) and r.get("status") != "ok"
+        for r in (pay.get("attachment_coverage") or ())
+    ):
+        return False
+
+    from urllib.parse import urlparse
+    from .baseline import is_shared_sender_domain
+    from .features import SHORTENERS
+    from .public_suffix import registrable_domain as tenant_domain
+
+    raw_from_dom = str(sender_facts.get("from_domain") or "").strip().lower()
+    raw_reg_dom = str(sender_facts.get("registrable_domain") or "").strip().lower()
+    sender_dom = raw_reg_dom or raw_from_dom
+    if not sender_dom:
+        return False
+    own_td = tenant_domain(sender_dom)
+    if (not own_td
+            or is_shared_sender_domain(own_td)
+            or is_shared_sender_domain(sender_dom)
+            or (raw_from_dom and is_shared_sender_domain(raw_from_dom))):
+        return False
+
+    in_n, out_n, in_junk = _relation_counts(relation)
+    if in_junk > 0:
+        return False
+    if isinstance(domain_relation, dict) and int(domain_relation.get("in_junk") or 0) > 0:
+        return False
+
+    hist_in = int(signals.get("history_hits") or 0)
+    mail_hist = (relation or {}).get("mail_history") if isinstance(relation, dict) else None
+    mail_safe_n = int((mail_hist or {}).get("safe_n") or 0) if isinstance(mail_hist, dict) else 0
+    dom_name = str(domain_relation.get("dom") or "").strip().lower() if isinstance(domain_relation, dict) else ""
+    dom_ok = bool(
+        isinstance(domain_relation, dict)
+        and dom_name
+        and not is_shared_sender_domain(dom_name)
+        and tenant_domain(dom_name) == own_td
+        and int(domain_relation.get("in_n") or 0) >= 2
+        and int(domain_relation.get("in_junk") or 0) == 0
+    )
+    established = bool(
+        (brand_verified and (in_n >= 2 or hist_in >= 2 or mail_safe_n >= 2 or dom_ok))
+        or (in_n >= 2 or out_n >= 1 or hist_in >= 2 or mail_safe_n >= 2)
+        or dom_ok
+    )
+    if not established:
+        return False
+
+    body_urls = re.findall(r"https?://[^\s<>\"')]+", body or "", re.I) if body else []
+    for link in list(links or ()) + body_urls:
+        href = str(link.get("href") or "").strip() if isinstance(link, dict) else str(link or "").strip()
+        if not href or href.lower().startswith(("mailto:", "tel:", "#")):
+            continue
+        if href.startswith("//"):
+            norm_href = f"https:{href}"
+        elif "://" in href:
+            norm_href = href
+        else:
+            norm_href = f"https://{href}"
+        try:
+            parsed = urlparse(norm_href)
+            host = (parsed.hostname or "").strip().lower()
+        except ValueError:
+            return False
+        if parsed.scheme not in ("http", "https") or not host:
+            return False
+        td = tenant_domain(host)
+        if not td or td in SHORTENERS or td != own_td:
+            return False
+
+    return True
+
+
 def assess_contact(*, signals: dict, verdict, body: str, links, attachments,
                    personal_score: int, facts: dict | None = None,
                    payment: dict | None = None, relation: dict | None = None,
@@ -393,6 +530,21 @@ def assess_contact(*, signals: dict, verdict, body: str, links, attachments,
             routine_payment_note = 'routinematige factuur/incasso van bekende afzender (betaalanker geverifieerd)'
         else:
             routine_payment_note = 'routinematige factuur/incasso van bekende afzender (geen IBAN in bericht)'
+    routine_paid_service = False
+    if 'paid_service' in intent and routine_newsletter_paid_service(
+        signals=signals,
+        verdict=verdict,
+        payment=pay,
+        facts=facts,
+        relation=relation,
+        domain_relation=domain_relation,
+        brand_verified=brand_verified,
+        links=links,
+        attachments=attachments,
+        body=body,
+    ):
+        routine_paid_service = True
+        intent.remove('paid_service')
     severer = [key for key in intent if key not in ('paid_service', 'third_party_referral', 'off_channel')]
     first = bool(signals.get('new_sender'))
     low_conf_or_invalid = verdict.confidence < .60 or verdict.category not in CATEGORIES
@@ -457,6 +609,8 @@ def assess_contact(*, signals: dict, verdict, body: str, links, attachments,
     if routine_payment:
         out['routine_payment'] = True
         out['routine_payment_note'] = routine_payment_note
+    if routine_paid_service:
+        out['routine_paid_service'] = True
     return out
 
 
@@ -469,6 +623,8 @@ def contact_decision(verdict, signals: dict, assessment: dict) -> tuple[dict, po
         note = assessment.get('routine_payment_note') or ''
         if note and note not in sig.get('hits', ()):
             sig['hits'] = [*sig.get('hits', ()), note]
+    if assessment.get('routine_paid_service'):
+        sig['routine_paid_service'] = True
     if evidence:
         sig['hits'] = [*evidence, *sig['hits']]
         if sig['floor'] == 'safe':
