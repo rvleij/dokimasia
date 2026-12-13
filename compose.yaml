@@ -54,7 +54,7 @@ services:
   # creates/syncs least-privilege `dokimasia_cards` + `dokimasia_research_ready` roles
   # and applies ordered SQL migrations (001-baseline.sql and future 002+ upgrades).
   migrate:
-    image: ${DOKIMASIA_IMAGE:-ghcr.io/rvleij/dokimasia:${DOKIMASIA_IMAGE_TAG:-1}}
+    image: ${DOKIMASIA_IMAGE:-ghcr.io/rvleij/dokimasia:${DOKIMASIA_IMAGE_TAG:-latest}}
     env_file:
       - ${DOKIMASIA_ENV_FILE:-.env}
     environment:
@@ -62,7 +62,7 @@ services:
       PGPORT: "5432"
       PGDATABASE: ${PGDATABASE:-dokimasia}
       PGUSER: ${PGUSER:-dokimasia}
-      DOKIMASIA_MIGRATE_COMMIT: ${DOKIMASIA_IMAGE_TAG:-v1.0.7}
+      DOKIMASIA_MIGRATE_COMMIT: ${DOKIMASIA_IMAGE_TAG:-v2026.12.1}
     entrypoint: ["python", "-m", "dokimasia.migrate"]
     volumes:
       # Single-owner copy-up: populates /state, /state/ops, and /state/watchdog
@@ -86,7 +86,7 @@ services:
     restart: "no"
 
   dokimasia:
-    image: ${DOKIMASIA_IMAGE:-ghcr.io/rvleij/dokimasia:${DOKIMASIA_IMAGE_TAG:-1}}
+    image: ${DOKIMASIA_IMAGE:-ghcr.io/rvleij/dokimasia:${DOKIMASIA_IMAGE_TAG:-latest}}
     env_file:
       - ${DOKIMASIA_ENV_FILE:-.env}
     environment:
@@ -132,7 +132,7 @@ services:
     restart: unless-stopped
 
   ops:
-    image: ${DOKIMASIA_IMAGE:-ghcr.io/rvleij/dokimasia:${DOKIMASIA_IMAGE_TAG:-1}}
+    image: ${DOKIMASIA_IMAGE:-ghcr.io/rvleij/dokimasia:${DOKIMASIA_IMAGE_TAG:-latest}}
     env_file:
       - ${DOKIMASIA_ENV_FILE:-.env}
     environment:
@@ -182,7 +182,7 @@ services:
     restart: unless-stopped
 
   portal:
-    image: ${DOKIMASIA_IMAGE:-ghcr.io/rvleij/dokimasia:${DOKIMASIA_IMAGE_TAG:-1}}
+    image: ${DOKIMASIA_IMAGE:-ghcr.io/rvleij/dokimasia:${DOKIMASIA_IMAGE_TAG:-latest}}
     # Least privilege: card_server uses only the dedicated `dokimasia_cards` PG role
     # (DOKIMASIA_CARDS_PGPASSWORD or DOKIMASIA_CARDS_DSN), never writer PG*/DOKIMASIA_DSN.
     # Set DOKIMASIA_PORTAL_ENV_FILE to a dedicated env file to keep writer secrets out of this container.
@@ -242,7 +242,7 @@ services:
   # -------------------------------------------------------------------------
   attachment-extractor:
     profiles: ["attachments"]
-    image: ${DOKIMASIA_EXTRACTOR_IMAGE:-ghcr.io/rvleij/dokimasia-extractor:${DOKIMASIA_IMAGE_TAG:-1}}
+    image: ${DOKIMASIA_EXTRACTOR_IMAGE:-ghcr.io/rvleij/dokimasia-extractor:${DOKIMASIA_IMAGE_TAG:-latest}}
     healthcheck:
       test: ["CMD", "python", "-c", "from dokimasia.attachment_channel import extract_external; assert extract_external('pdf', b'')['status'] == 'invalid'"]
       interval: 60s
@@ -279,7 +279,7 @@ services:
   # -------------------------------------------------------------------------
   watchdog:
     profiles: ["operator"]
-    image: ${DOKIMASIA_OPERATOR_IMAGE:-ghcr.io/rvleij/dokimasia-attested:${DOKIMASIA_IMAGE_TAG:-1}}
+    image: ${DOKIMASIA_OPERATOR_IMAGE:-ghcr.io/rvleij/dokimasia-attested:${DOKIMASIA_IMAGE_TAG:-latest}}
     group_add:
       - "${DOCKER_GID:-989}"
     env_file:
@@ -329,7 +329,7 @@ services:
 
   status:
     profiles: ["operator"]
-    image: ${DOKIMASIA_OPERATOR_IMAGE:-ghcr.io/rvleij/dokimasia-attested:${DOKIMASIA_IMAGE_TAG:-1}}
+    image: ${DOKIMASIA_OPERATOR_IMAGE:-ghcr.io/rvleij/dokimasia-attested:${DOKIMASIA_IMAGE_TAG:-latest}}
     group_add:
       - "${DOCKER_GID:-989}"
     env_file:

@@ -40,7 +40,7 @@ python3 -m dokimasia.init_cli
 ```bash
 docker run --rm -it --entrypoint python --user "$(id -u):$(id -g)" \
   -e PYTHONPATH=/app -v "$PWD:/work" -w /work \
-  ghcr.io/rvleij/dokimasia:1 -m dokimasia.init_cli
+  ghcr.io/rvleij/dokimasia:latest -m dokimasia.init_cli
 ```
 
 Then edit `.env` to set your real `DOKIMASIA_IMAP_PW_PRIMARY` and `OPENAI_API_KEY`.
@@ -115,9 +115,9 @@ GHCR publishes four multi-arch (`linux/amd64` + `linux/arm64`) images (all mirro
 >
 > **Prefer pulling from Docker Hub instead of GHCR?** `compose.yaml` defaults to GHCR, but you can switch to the Docker Hub mirror in `.env` without editing `compose.yaml`:
 > ```env
-> DOKIMASIA_IMAGE=docker.io/rvleij/dokimasia:1
-> DOKIMASIA_EXTRACTOR_IMAGE=docker.io/rvleij/dokimasia-extractor:1
-> DOKIMASIA_OPERATOR_IMAGE=docker.io/rvleij/dokimasia-attested:1
+> DOKIMASIA_IMAGE=docker.io/rvleij/dokimasia:latest
+> DOKIMASIA_EXTRACTOR_IMAGE=docker.io/rvleij/dokimasia-extractor:latest
+> DOKIMASIA_OPERATOR_IMAGE=docker.io/rvleij/dokimasia-attested:latest
 > ```
 
 ---
