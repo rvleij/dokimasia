@@ -1038,7 +1038,7 @@ STRINGS = {
     "conv.new_sender_domain": "nieuw afzenderdomein {dom} in bestaande thread",
     "conv.ask_escalation": "nieuwe risicovraag in bestaande thread ({asks})",
     "conv.composite_drift": "meerdere zwakke gedragsafwijkingen ({cues})",
-    "flood.urgent_alert": "[dokimasia] Mogelijke e-mailbombing gedetecteerd ({count} unieke nieuwe afzenders in 15 min, basislijn p95 {p95:.1f}). Let extra op verborgen beveiligings-/bankmeldingen en negeer ongevraagde helpdesktelefoontjes.",
+    "flood.urgent_alert": "[dokimasia] Mogelijke e-mailbombing gedetecteerd ({count} unieke nieuwe domeinen in 15 min, basislijn p95 {p95:.1f}). Let extra op verborgen beveiligings-/bankmeldingen en negeer ongevraagde helpdesktelefoontjes.",
     "flood.buried_alert_hit": "beveiligings- of bankmelding ontvangen tijdens actieve e-mailvloed",
     "portal.learning.archetype": "Automatisch geleerd profiel",
     "portal.learning.two_way": "Tweerichtingsratio",

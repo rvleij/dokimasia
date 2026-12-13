@@ -1036,7 +1036,7 @@ STRINGS = {
     "conv.new_sender_domain": "new sender domain {dom} in existing thread",
     "conv.ask_escalation": "new sensitive ask in existing thread ({asks})",
     "conv.composite_drift": "multiple weak behavioral anomalies ({cues})",
-    "flood.urgent_alert": "[dokimasia] Possible email-bombing flood detected ({count} distinct new senders in 15 min, baseline p95 {p95:.1f}). Watch carefully for buried security/bank alerts and ignore unsolicited support calls.",
+    "flood.urgent_alert": "[dokimasia] Possible email-bombing flood detected ({count} distinct new domains in 15 min, baseline p95 {p95:.1f}). Watch carefully for buried security/bank alerts and ignore unsolicited support calls.",
     "flood.buried_alert_hit": "security or financial alert arriving during an active email-bombing flood",
     "portal.learning.archetype": "Auto-learned profile",
     "portal.learning.two_way": "Two-way ratio",

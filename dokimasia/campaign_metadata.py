@@ -3,7 +3,10 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import hashlib
+import json
+import math
 from math import isfinite as math_isfinite
+import re
 import statistics
 import time
 import uuid
@@ -11,9 +14,41 @@ import uuid
 DAY = 86400
 FLOOD_WINDOW_S = 900
 FLOOD_MIN_DISTINCT = 25
+FLOOD_MIN_DISTINCT_LOW_VOL = 12
+FLOOD_LOW_VOL_P95_MAX = 2.0
 FLOOD_MULT = 5.0
+FLOOD_CORROBORATION_MIN_SHARE = 0.50
+FLOOD_CORROBORATION_MIN_DOMAINS = 8
+FLOOD_EXTREME_DOMAINS = 40
+FLOOD_EXTREME_MULT = 8.0
 FLOOD_DURATION_S = 1800
 FLOOD_ALERT_COOLDOWN_S = 21600
+FLOOD_SCAN_LIMIT = 500
+
+_FLOOD_REPLY_SUBJECT_RE = re.compile(r"^\s*(?:re|aw|antw|sv)\s*:", re.I)
+_FLOOD_AUTO_LOCAL_TOKENS = frozenset({
+    "noreply", "no-reply", "donotreply", "do-not-reply", "newsletter", "news",
+    "subscribe", "subscriptions", "marketing", "promo", "promotions", "mailer",
+    "digest", "notifications", "notification", "welcome", "confirm",
+    "confirmation", "signup", "sign-up", "register", "registration", "bounce",
+    "automated", "auto", "updates", "offers", "mailing", "list",
+})
+_FLOOD_LOCAL_SPLIT_RE = re.compile(r"[._+-]+")
+_FLOOD_SIGNUP_SUBJECT_RE = re.compile(
+    r"\b(?:"
+    r"confirm\s+your\s+(?:subscription|email|e-mail|account|registration)|"
+    r"verify\s+your\s+(?:email|e-mail|account|address)|"
+    r"welcome\s+to|thanks?\s+for\s+(?:subscribing|signing\s+up|joining|registering)|"
+    r"you(?:'re|\s+are)\s+subscribed|opt[\s-]?in|mailing\s+list|newsletter|"
+    r"activate\s+your\s+account|complete\s+your\s+registration|account\s+created|"
+    r"bevestig\s+(?:je|uw)\s+(?:aanmelding|inschrijving|e-mail|account|abonnement)|"
+    r"welkom\s+bij|bedankt\s+voor\s+(?:je|uw)\s+(?:aanmelding|inschrijving)|nieuwsbrief|"
+    r"bestätig(?:e|en)\s+(?:sie\s+)?(?:ihre|deine)\s+(?:anmeldung|e-mail|registrierung)|"
+    r"willkommen\s+bei|vielen\s+dank\s+für\s+(?:ihre|deine)\s+anmeldung|abonnement|"
+    r"confirmez\s+votre\s+(?:inscription|adresse|abonnement)|bienvenue\s+(?:chez|sur)"
+    r")\b",
+    re.I,
+)
 
 
 def coarse_shape(msg):
@@ -176,15 +211,108 @@ def _safe_rollback(conn) -> None:
         pass
 
 
+def _registrable_sender_domain(from_domain: str, from_addr: str) -> str:
+    """Resolve registrable domain for flood aggregation, falling back cleanly for non-PSL test domains."""
+    from . import features, public_suffix
+    cand = (from_domain or '').strip().lower().rstrip('.')
+    if not cand and '@' in (from_addr or ''):
+        cand = from_addr.rsplit('@', 1)[-1].strip().lower().rstrip('.')
+    if not cand:
+        return ''
+    reg = public_suffix.registrable_domain(cand, require_known_suffix=True)
+    if reg:
+        return reg.lower()
+    return (features.registrable_domain(cand) or cand).lower()
+
+
+def _is_auto_signup_local(from_addr: str) -> bool:
+    if '@' not in (from_addr or ''):
+        return False
+    local = from_addr.split('@', 1)[0].strip().lower()
+    if not local:
+        return False
+    if local in _FLOOD_AUTO_LOCAL_TOKENS:
+        return True
+    parts = [p for p in _FLOOD_LOCAL_SPLIT_RE.split(local) if p]
+    if any(p in _FLOOD_AUTO_LOCAL_TOKENS for p in parts):
+        return True
+    return any(local.startswith(tok) for tok in ('noreply', 'no-reply', 'donotreply', 'do-not-reply', 'newsletter'))
+
+
+def _classify_flood_candidate(
+    *,
+    from_addr: str,
+    from_domain: str = '',
+    subject: str = '',
+    category: str = '',
+    decision_evidence=None,
+    is_reply_hint: bool | None = None,
+    is_list_hint: bool | None = None,
+) -> tuple[bool, str, str, bool]:
+    """Return `(is_reply, norm_addr, registrable_domain, is_signup_like)` for one 15m arrival."""
+    addr = (from_addr or '').strip().lower()
+    if not addr:
+        return False, '', '', False
+    ev: dict = {}
+    if isinstance(decision_evidence, dict):
+        ev = decision_evidence
+    elif isinstance(decision_evidence, str) and decision_evidence.strip().startswith('{'):
+        try:
+            parsed = json.loads(decision_evidence)
+            if isinstance(parsed, dict):
+                ev = parsed
+        except ValueError:
+            ev = {}
+    cm_meta = ev.get('campaign_metadata') if isinstance(ev.get('campaign_metadata'), dict) else {}
+    shape = str(cm_meta.get('shape') or '')
+    subj = str(subject or '')
+    is_reply = bool(
+        is_reply_hint is True
+        or shape.endswith(':r1')
+        or bool(_FLOOD_REPLY_SUBJECT_RE.match(subj))
+    )
+    reg_dom = _registrable_sender_domain(from_domain, addr)
+    is_list = bool(is_list_hint is True or ':l1:' in shape)
+    is_newsletter = str(category or '').strip().lower() == 'newsletter'
+    is_signup_like = bool(
+        is_list
+        or is_newsletter
+        or _is_auto_signup_local(addr)
+        or bool(_FLOOD_SIGNUP_SUBJECT_RE.search(subj))
+    )
+    return is_reply, addr, reg_dom, is_signup_like
+
+
+def _flood_adaptive_floor(baseline_p95: float, archetype: str = '') -> float:
+    arch = (archetype or '').strip().lower()
+    if arch in ('high_cold_support', 'transactional_billing'):
+        return float(FLOOD_MIN_DISTINCT)
+    if arch in ('low_volume', 'personal_general'):
+        return float(FLOOD_MIN_DISTINCT_LOW_VOL)
+    if baseline_p95 <= FLOOD_LOW_VOL_P95_MAX:
+        return float(FLOOD_MIN_DISTINCT_LOW_VOL)
+    return float(FLOOD_MIN_DISTINCT)
+
+
 def evaluate_mailbox_flood(
     store,
     mailbox: str,
     *,
     baseline_p95: float = 0.0,
+    archetype: str = '',
+    current_msg: dict | None = None,
     now: float | None = None,
     write: bool = True,
 ) -> dict:
-    """Detect per-mailbox email-bombing floods from distinct non-mature senders in a 15m window.
+    """Detect per-mailbox email-bombing floods using multi-signal adaptive corroboration.
+
+    Excludes established `mature_two_way` contacts and reply turns (`In-Reply-To` / `Re:`),
+    aggregates by distinct registrable sender domains (collapsing single-org and freemail
+    human bursts), and requires cold/subscription corroboration (`List-Id`, `newsletter`,
+    automated signup local-part, or signup/confirmation subject) for the adaptive threshold
+    (`max(12, 5*p95)` on low-volume/personal mailboxes; `max(25, 5*p95)` on high-cold/billing
+    or higher-p95 mailboxes). Keeps a high-bar `max(40, 8*p95)` distinct-domain safety net
+    for uncorroborated automated multi-domain floods.
 
     Fails open on SQLite/test stores or missing PostgreSQL tables so mail processing never stalls.
     """
@@ -194,13 +322,22 @@ def evaluate_mailbox_flood(
     p95 = float(baseline_p95 or 0.0)
     if not math_isfinite(p95) or p95 < 0.0:
         p95 = 0.0
-    threshold = max(float(FLOOD_MIN_DISTINCT), FLOOD_MULT * p95)
+    adaptive_floor = _flood_adaptive_floor(p95, archetype)
+    threshold = max(adaptive_floor, FLOOD_MULT * p95)
+    extreme_threshold = max(float(FLOOD_EXTREME_DOMAINS), FLOOD_EXTREME_MULT * p95)
     default = {
         'flood_active': False,
         'just_triggered': False,
         'should_alert': False,
         'distinct_new_15m': 0,
+        'distinct_domains_15m': 0,
+        'signup_like_domains_15m': 0,
+        'corroboration_ratio': 0.0,
+        'corroborated': False,
+        'excluded_replies_15m': 0,
+        'trigger_mode': '',
         'threshold': threshold,
+        'extreme_threshold': extreme_threshold,
         'baseline_p95': p95,
         'suppressed_count': 0,
         'alert_text': '',
@@ -233,7 +370,7 @@ def evaluate_mailbox_flood(
             window_start = now_ts - FLOOD_WINDOW_S
             if has_cig:
                 cur.execute(
-                    """SELECT COUNT(DISTINCT lower(btrim(m.from_addr)))::int
+                    """SELECT m.from_addr, m.from_domain, m.subject, m.category, m.decision_evidence
                     FROM dokimasia.mail m
                     WHERE m.mailbox = %s
                       AND m.first_seen >= %s
@@ -246,22 +383,92 @@ def evaluate_mailbox_flood(
                           WHERE c.mailbox = %s
                             AND c.addr = lower(btrim(m.from_addr))
                             AND c.maturity_tier = 'mature_two_way'
-                      )""",
-                    (mb, window_start, now_ts, mb),
+                      )
+                    ORDER BY m.first_seen DESC
+                    LIMIT %s""",
+                    (mb, window_start, now_ts, mb, FLOOD_SCAN_LIMIT),
                 )
             else:
                 cur.execute(
-                    """SELECT COUNT(DISTINCT lower(btrim(m.from_addr)))::int
+                    """SELECT m.from_addr, m.from_domain, m.subject, m.category, m.decision_evidence
                     FROM dokimasia.mail m
                     WHERE m.mailbox = %s
                       AND m.first_seen >= %s
                       AND m.first_seen <= %s
                       AND m.from_addr IS NOT NULL
-                      AND btrim(m.from_addr) <> ''""",
-                    (mb, window_start, now_ts),
+                      AND btrim(m.from_addr) <> ''
+                    ORDER BY m.first_seen DESC
+                    LIMIT %s""",
+                    (mb, window_start, now_ts, FLOOD_SCAN_LIMIT),
                 )
-            cnt_row = cur.fetchone()
-            distinct_new_15m = int((_row_values(cnt_row)[0] if cnt_row else 0) or 0)
+            mail_rows = cur.fetchall() or []
+
+            distinct_addrs: set[str] = set()
+            distinct_domains: set[str] = set()
+            signup_domains: set[str] = set()
+            excluded_replies = 0
+
+            for row in mail_rows:
+                vals = _row_values(row)
+                r_addr = vals[0] if len(vals) > 0 else ''
+                r_dom = vals[1] if len(vals) > 1 else ''
+                r_subj = vals[2] if len(vals) > 2 else ''
+                r_cat = vals[3] if len(vals) > 3 else ''
+                r_ev = vals[4] if len(vals) > 4 else None
+                is_rep, norm_addr, reg_dom, is_signup = _classify_flood_candidate(
+                    from_addr=str(r_addr or ''),
+                    from_domain=str(r_dom or ''),
+                    subject=str(r_subj or ''),
+                    category=str(r_cat or ''),
+                    decision_evidence=r_ev,
+                )
+                if not norm_addr:
+                    continue
+                if is_rep:
+                    excluded_replies += 1
+                    continue
+                distinct_addrs.add(norm_addr)
+                dom_key = reg_dom or norm_addr
+                distinct_domains.add(dom_key)
+                if is_signup:
+                    signup_domains.add(dom_key)
+
+            if isinstance(current_msg, dict) and not current_msg.get('is_mature'):
+                c_rep, c_addr, c_dom, c_signup = _classify_flood_candidate(
+                    from_addr=str(current_msg.get('from_addr') or ''),
+                    from_domain=str(current_msg.get('from_domain') or ''),
+                    subject=str(current_msg.get('subject') or ''),
+                    category=str(current_msg.get('category') or ''),
+                    decision_evidence=current_msg.get('decision_evidence'),
+                    is_reply_hint=bool(current_msg.get('is_reply')) if 'is_reply' in current_msg else None,
+                    is_list_hint=bool(current_msg.get('is_list')) if 'is_list' in current_msg else None,
+                )
+                if c_addr:
+                    if c_rep:
+                        excluded_replies += 1
+                    else:
+                        distinct_addrs.add(c_addr)
+                        dom_key = c_dom or c_addr
+                        distinct_domains.add(dom_key)
+                        if c_signup:
+                            signup_domains.add(dom_key)
+
+            distinct_new_15m = len(distinct_addrs)
+            distinct_domains_15m = len(distinct_domains)
+            signup_like_domains_15m = len(signup_domains)
+            corroboration_ratio = (
+                round(signup_like_domains_15m / distinct_domains_15m, 4)
+                if distinct_domains_15m > 0
+                else 0.0
+            )
+            min_corroborated = max(
+                FLOOD_CORROBORATION_MIN_DOMAINS,
+                math.ceil(FLOOD_CORROBORATION_MIN_SHARE * distinct_domains_15m),
+            )
+            corroborated = bool(
+                distinct_domains_15m > 0
+                and signup_like_domains_15m >= min_corroborated
+            )
 
             prev_expires_at: float | None = None
             prev_last_alert_at: float | None = None
@@ -282,7 +489,14 @@ def evaluate_mailbox_flood(
                     prev_suppressed = int(vals[5] or 0)
 
             was_active = bool(prev_expires_at is not None and prev_expires_at > now_ts)
-            triggered_now = distinct_new_15m >= threshold
+            corroborated_triggered = bool(distinct_domains_15m >= threshold and corroborated)
+            extreme_triggered = bool(distinct_domains_15m >= extreme_threshold)
+            triggered_now = bool(corroborated_triggered or extreme_triggered)
+            trigger_mode = (
+                'corroborated_adaptive' if corroborated_triggered else
+                'extreme_multi_domain' if extreme_triggered else
+                'active_window' if was_active else ''
+            )
             flood_active = bool(triggered_now or was_active)
             just_triggered = bool(triggered_now and not was_active)
             should_alert = False
@@ -328,7 +542,7 @@ def evaluate_mailbox_flood(
                             ELSE 0
                         END,
                         updated_at = EXCLUDED.updated_at""",
-                    (mb, now_dt, expires_dt, alert_dt, distinct_new_15m, p95_stored, now_dt),
+                    (mb, now_dt, expires_dt, alert_dt, distinct_domains_15m, p95_stored, now_dt),
                 )
                 _safe_commit(conn)
         finally:
@@ -339,14 +553,21 @@ def evaluate_mailbox_flood(
         alert_text = ''
         if should_alert:
             from . import i18n
-            alert_text = i18n.t('flood.urgent_alert', count=distinct_new_15m, p95=p95)
+            alert_text = i18n.t('flood.urgent_alert', count=distinct_domains_15m, p95=p95)
 
         return {
             'flood_active': flood_active,
             'just_triggered': just_triggered,
             'should_alert': should_alert,
             'distinct_new_15m': distinct_new_15m,
+            'distinct_domains_15m': distinct_domains_15m,
+            'signup_like_domains_15m': signup_like_domains_15m,
+            'corroboration_ratio': corroboration_ratio,
+            'corroborated': corroborated,
+            'excluded_replies_15m': excluded_replies,
+            'trigger_mode': trigger_mode,
             'threshold': threshold,
+            'extreme_threshold': extreme_threshold,
             'baseline_p95': p95,
             'suppressed_count': suppressed_count,
             'alert_text': alert_text,
