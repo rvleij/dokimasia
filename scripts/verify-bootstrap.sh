@@ -25,7 +25,7 @@ cleanup() {
     dir="${spec%%:*}"
     proj="${spec##*:}"
     if [[ -f "${dir}/compose.yaml" ]]; then
-      (cd "${dir}" && DOKIMASIA_IMAGE="${IMAGE:-ghcr.io/rvleij/dokimasia:1}" \
+      (cd "${dir}" && DOKIMASIA_IMAGE="${IMAGE:-ghcr.io/rvleij/dokimasia:latest}" \
         docker compose -p "${proj}" down -v --remove-orphans >/dev/null 2>&1) || true
     fi
   done

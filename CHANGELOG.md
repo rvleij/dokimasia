@@ -2,7 +2,36 @@
 
 All notable changes to **[Dokimasia](https://dokimasia.dev)** are documented in this file.
 
-The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Starting with `v2026.12.1`, Dokimasia uses Calendar Versioning (`vYYYY.M.N`, unpadded month for SemVer/PEP 440/OCI tag compatibility) following the `v1.0.x` series.
+
+---
+
+## [2026.12.1] — Behavioral Profiling v2, Offline Tesseract OCR, Multi-Signal Adaptive Flood Protection & CalVer Versioning
+
+### Changed (Versioning & Default Image Channel)
+- **Switched to Calendar Versioning (`vYYYY.M.N`):** Releases now follow `v2026.12.1`, publishing multi-arch GHCR and Docker Hub tags `:2026.12.1`, `:2026.12`, `:2026`, `:latest`, and immutable `:sha-*`.
+- **Default `compose.yaml` image tag changed from `:1` to `:latest`:** Because `:1` is no longer updated after `v1.0.7`, `compose.yaml` now defaults `${DOKIMASIA_IMAGE_TAG:-latest}` so standard installs automatically track the latest stable CalVer release. Operators who explicitly pinned `DOKIMASIA_IMAGE=docker.io/rvleij/dokimasia:1` (or `DOKIMASIA_IMAGE_TAG=1`) in `.env` should switch to `:latest` (or `:2026.12.1`) before pulling.
+
+### Added
+- **Behavioral Profiling v2 (`deploy/sql/004-behavioral-profiles-v2.sql`, PR #30):**
+  - **Auto-learned mailbox archetypes (`mailbox_profile` v2):** Learns each mailbox's role (`high_cold_support`, `transactional_billing`, `personal_general`, `low_volume`), ask/intent/attachment distributions, and 90-day 15m/1h arrival p95 baselines automatically from live traffic and 180-day read-only IMAP backfill (`dokimasia.tone`, `dokimasia.backfill`). Surfaces `mailbox_ask_surprise` and lowers false positives on expected cold support/billing traffic.
+  - **DMARC-gated non-shared `domain_style_profile` & 90-day half-life decay (`dokimasia.conversation`):** Provides organization-level style fallback for new employees at known non-shared/non-freemail domains (`DMARC=pass`) while applying 90-day half-life exponential decay to sender/domain style weights so behavioral baselines stay fresh without resetting.
+  - **Post-compromise VEC & thread-hijacking depth (`dokimasia.conversation`, `dokimasia.signals`, `dokimasia.main`):** Added `thread_dormant_revival` (revivals after >= 30 days idle or >= 3x prior turn gap with a 14-day floor, paired with an external link, attachment, or sensitive ask), `thread_partial_cc_drop` (partial removal of prior `Cc` participants alongside an ask), `thread_channel_shift`, `mature_vec_unlock` (allowing community tactic rules to fire on `mature_two_way` contacts when a novel ask, novel abused SaaS link, external attachment link, or external OCR host co-occurs), `sender_first_time_sensitive_ask`, and 6-cue `composite_behavioral_drift` routed Investigator-first (`hold_alert=True`).
+  - **Offline Tesseract OCR (`eng`/`nld`/`deu`) inside the `network_mode: none` `bwrap` sandbox (`deploy/Dockerfile.extractor`, `dokimasia.attachment_worker`, `dokimasia.attachment_text`, `dokimasia.signals`, PR #30):** Extracts text, URLs/hosts, and IBANs from PNG/JPEG attachments and scanned PDFs with strict pixel/page/timeout caps; emits hard `ocr_lookalike_domain` and soft `ocr_link_host` signals, exposes OCR hosts to Investigator passive intel, and passes delimiter-sanitized transient OCR excerpts to the LLM without ever persisting raw OCR text in PostgreSQL.
+  - **Linkless callback phishing (TOAD) detection (`dokimasia.features`, `dokimasia.signals`, `dokimasia/packs/tactics_community.json`, PR #30):** Detects phone-number + billing/support/cancel-charge cues across email bodies and OCR text (`callback_phishing_candidate`) with zero raw phone numbers stored in PostgreSQL.
+  - **Portal observability & weekly calibration (`dokimasia.portal_pages`, `dokimasia.portal_read`, `scripts/weekly_calibration_report.py`, PR #30):** Added read-only `SECURITY BARRIER` views `portal_flood_status` and `portal_mailbox_profiles`, v2 quick-check chips on Decision Detail, an Overview urgent flood banner, mailbox archetype cards on Senders & Learning, and an aggregate-only weekly precision/false-positive calibration scorecard.
+  - **Expanded 28-case offline replay benchmark (`scripts/replay_gap_suite.py`, PR #30):** Expanded from 20 to 28 deterministic regression cases (20 attacks + 8 benign controls) covering VEC, dormant revivals, partial `Cc`-drops, buried flood alerts, linkless TOAD, and OCR lookalikes.
+- **Multi-signal adaptive email-bombing flood detection (`dokimasia.campaign_metadata`, `dokimasia.main`, `dokimasia.i18n`, PR #30, PR #31):**
+  - Detects subscription-bombing bursts over a rolling 15-minute window (`FLOOD_SCAN_LIMIT = 500`, `mailbox_flood_state`) using **distinct non-reply, non-mature registrable sender domains**, excluding `mature_two_way` contacts and reply turns (`:r1` / `In-Reply-To` / `Re:`/`Aw:`/`Antw:`/`Sv:`) so legitimate work or life-event email bursts do not false-trigger.
+  - Uses two trigger tiers: **Tier 1 (`corroborated_adaptive`)** at `max(12 | 25, 5.0 * p95)` (`12` for `low_volume`/`personal_general`, `25` for `high_cold_support`/`transactional_billing`) corroborated by cold/subscription signals (`>= max(8, 50%)` signup/newsletter/mailing-list domains), plus **Tier 2 (`extreme_multi_domain`)** safety net at `max(40, 8.0 * p95)` distinct non-reply, non-mature domains.
+  - Emits 1 consolidated urgent alert per 6-hour cooldown, suppresses noisy cold-sender `level == 1` push notifications during active floods, and elevates buried security/MFA/financial alerts (`flood_buried_alert_candidate`, `hold_alert=False`) so genuine alerts are never silently `soft_clear`ed.
+
+### Fixed
+- **P0 behavioral profile anti-poisoning & closed-loop `review_valid` learning (`dokimasia.main`, `dokimasia.tone`, `dokimasia.conversation`, `dokimasia.card_intents`, PR #30):**
+  - Pre-verdict `sender_infra` and style lookups run strictly read-only (`dry_run=True`); `sender_infra`, `sender_style_profile`, `domain_style_profile` (`DMARC=pass`, non-shared), and `thread_state` (`dmarc != "fail"` and no `participant_shift`) commit post-verdict only on `level == 0`, `not hard`, `verdict == "safe"`, and passing auth.
+  - Non-hard `level == 1` thread turns defer via `thread_turn_snapshot` until Investigator clear or human `review_valid` approval inside the mailbox daemon writer (`dokimasia.card_intents`), preserving least-privilege isolation for `dokimasia_cards`.
+- **Documentation & commercial comparison alignment (PR #29, PR #32):**
+  - Updated `README.md`, `docs/architecture.md`, `docs/campaign-metadata.md`, `docs/commercial-comparison.md`, `docs/threat-model.md`, `docs/target-architecture-agent-harness.md`, `docs/flag-answers.md`, `docs/development-flow.md`, and `docs/public-release-checklist.md` to reflect Behavioral Profiling v2, offline OCR, and multi-signal adaptive flood protection.
 
 ---
 

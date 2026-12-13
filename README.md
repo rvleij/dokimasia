@@ -136,7 +136,7 @@ All four published multi-arch (`linux/amd64` + `linux/arm64`) images are built o
 | `ghcr.io/rvleij/dokimasia-attested` | `rvleij/dokimasia-attested` | `attested` | Adds baked `docker`/`docker-compose` CLI, `/app/build-manifest.json`, and 7 build-verified manifest labels (`org.dokimasia.build.manifest_sha` + 6 `org.dokimasia.manifest.*`) | **Operator / integrity setups:** `--profile operator` (`watchdog` + `status`) or attested release-train fleets ([`docs/release-playbook.md`](docs/release-playbook.md)) |
 | `ghcr.io/rvleij/dokimasia-extractor-attested` | `rvleij/dokimasia-extractor-attested` | `attested` | Same offline sandbox + OCR + build-verified `org.dokimasia.extractor.source_sha` label | **Attested release-train fleets** enabling the attachment overlay via `scripts/dokimasia-release-train.py` |
 
-*(To pull from the Docker Hub mirror instead of GHCR, set `DOKIMASIA_IMAGE=docker.io/rvleij/dokimasia:1`, `DOKIMASIA_EXTRACTOR_IMAGE=docker.io/rvleij/dokimasia-extractor:1`, and optionally `DOKIMASIA_OPERATOR_IMAGE=docker.io/rvleij/dokimasia-attested:1` in `.env`.)*
+*(To pull from the Docker Hub mirror instead of GHCR, set `DOKIMASIA_IMAGE=docker.io/rvleij/dokimasia:latest`, `DOKIMASIA_EXTRACTOR_IMAGE=docker.io/rvleij/dokimasia-extractor:latest`, and optionally `DOKIMASIA_OPERATOR_IMAGE=docker.io/rvleij/dokimasia-attested:latest` in `.env`.)*
 
 ---
 
