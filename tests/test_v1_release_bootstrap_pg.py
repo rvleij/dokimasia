@@ -25,7 +25,8 @@ SOCKET = os.environ.get("DOKIMASIA_DECISIONS_TEST_SOCKET")
 
 def _admin_dsn() -> str:
     sock = Path(SOCKET).resolve()
-    return f"host={sock} dbname=decisions_test user=postgres"
+    dbname = (os.environ.get("DOKIMASIA_DECISIONS_TEST_DB") or "decisions_test").strip() or "decisions_test"
+    return f"host={sock} dbname={dbname} user=postgres"
 
 
 class InitCliTests(unittest.TestCase):

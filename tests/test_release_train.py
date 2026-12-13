@@ -35,6 +35,35 @@ class ReleaseToolingTests(unittest.TestCase):
         self.assertIn("synchronous_commit=off", cmd)
         self.assertIn("full_page_writes=off", cmd)
 
+    def test_disposable_pg_parallel_scheduling_and_serial_role_isolation(self):
+        self.assertEqual(pg_runner.default_jobs(1), 1)
+        self.assertGreaterEqual(pg_runner.default_jobs(10), 1)
+        self.assertTrue(pg_runner.is_serial_target("tests/test_v1_release_bootstrap_pg.py"))
+        self.assertTrue(pg_runner.is_serial_target("tests.test_v1_release_bootstrap_pg"))
+        self.assertFalse(pg_runner.is_serial_target("tests/test_decisions_pg.py"))
+        self.assertEqual(pg_runner.target_to_unittest_name("tests/test_decisions_pg.py"), "tests.test_decisions_pg")
+        self.assertEqual(pg_runner.target_to_unittest_name("tests.test_ops.OpsTest"), "tests.test_ops.OpsTest")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests").mkdir()
+            (root / "tests/test_tiny.py").write_text("import unittest\n", encoding="utf-8")
+            (root / "tests/test_integrity.py").write_text("import unittest\n", encoding="utf-8")
+            (root / "tests/test_pg_sample.py").write_text("class A(DecisionFixture): pass\n", encoding="utf-8")
+            (root / "tests/test_v1_release_bootstrap_pg.py").write_text("import unittest\n", encoding="utf-8")
+            parallel, serial = pg_runner.schedule_targets(
+                [
+                    "tests/test_tiny.py",
+                    "tests/test_v1_release_bootstrap_pg.py",
+                    "tests/test_pg_sample.py",
+                    "tests/test_integrity.py",
+                ],
+                root=root,
+            )
+            self.assertEqual(serial, ["tests/test_v1_release_bootstrap_pg.py"])
+            self.assertEqual(parallel[0], "tests/test_integrity.py")
+            self.assertEqual(parallel[-1], "tests/test_tiny.py")
+
     def test_release_train_default_tag_format(self):
         tag = train.default_tag("a6d72b65c5a07649c3e339bdb573c39fe352854e")
         self.assertRegex(tag, r"^dokimasia:deploy-\d{8}-a6d72b6$")

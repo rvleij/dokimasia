@@ -21,7 +21,7 @@ from dokimasia.store import Store
 from tests import test_decision_http as http
 from tests.test_review_v3_preview import PROFILE
 from tests.test_decisions_pg import (ACL, ADDR, DecisionFixture, LOCAL, MB, MID, PARTNER,
-    NO_LEARN, ROBIN, ROOT, SECRET, SOCKET, SPAM, db)
+    NO_LEARN, ROBIN, ROOT, SECRET, SOCKET, SPAM, db, test_db_name)
 
 
 @unittest.skipUnless(SOCKET, 'requires disposable decision socket')
@@ -57,7 +57,7 @@ class ContractUpgradePg(DecisionFixture, unittest.TestCase):
         self.seed_v2(ident, SPAM, 'not_eligible', label='TEST old label')
         snapshot = lambda: self.query('SELECT xmin, to_jsonb(r) FROM decision_review_result r')
         before = snapshot()
-        dsn = make_dsn(host=SOCKET, dbname='decisions_test', user='postgres',
+        dsn = make_dsn(host=SOCKET, dbname=test_db_name(), user='postgres',
                        options='-c search_path=dokimasia,public')
         def boot(_):
             with closing(Store(dsn)):

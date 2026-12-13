@@ -26,11 +26,32 @@ jobs:
         with:
           python-version: "3.14"
 
+      - name: Cache source-built psycopg2 wheel
+        id: cache-runtime-wheel
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/dokimasia-wheels-lint
+          key: lint-psycopg2-${{ runner.os }}-${{ runner.arch }}-py3.14-${{ hashFiles('requirements/runtime.txt') }}
+
       - name: Install hash-verified runtime dependency (source-built against system libpq)
+        env:
+          CACHE_HIT: ${{ steps.cache-runtime-wheel.outputs.cache-hit }}
         run: |
-          sudo DEBIAN_FRONTEND=noninteractive apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gcc libpq-dev
-          python -m pip install --no-cache-dir --no-deps --require-hashes --no-binary psycopg2 -r requirements/runtime.txt
+          set -euo pipefail
+          if [ "$CACHE_HIT" != "true" ]; then
+            sudo DEBIAN_FRONTEND=noninteractive apt-get update
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gcc libpq-dev
+            mkdir -p ~/.cache/dokimasia-wheels-lint
+            python -m pip wheel --no-cache-dir --no-deps --require-hashes --no-binary psycopg2 \
+              -r requirements/runtime.txt -w ~/.cache/dokimasia-wheels-lint
+          else
+            dpkg -s libpq5 >/dev/null 2>&1 || (
+              sudo DEBIAN_FRONTEND=noninteractive apt-get update &&
+              sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libpq5
+            )
+          fi
+          python -m pip install --no-cache-dir --no-index --find-links ~/.cache/dokimasia-wheels-lint --no-deps psycopg2
+          python -c "import psycopg2; print('psycopg2 ready:', psycopg2.__version__)"
 
       - name: Lint Dockerfiles with Hadolint
         uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
@@ -87,16 +108,33 @@ jobs:
       # Use Ubuntu 24.04's system /usr/bin/python3 under /usr rather than
       # actions/setup-python (/opt/hostedtoolcache), because dokimasia/attachment_text.py's
       # bwrap sandbox deliberately mounts only /usr and /lib*, never /opt.
+      - name: Cache hash-verified user site-packages (psycopg2 + pymupdf-lite + pyzbar)
+        id: cache-pg-site
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/lib
+          key: pg-site-${{ runner.os }}-${{ runner.arch }}-ubuntu24.04-${{ hashFiles('requirements/runtime.txt', 'requirements/extractor.txt') }}
+
       - name: Install system & hash-verified Python test dependencies
+        env:
+          CACHE_HIT: ${{ steps.cache-pg-site.outputs.cache-hit }}
         run: |
+          set -euo pipefail
           sudo DEBIAN_FRONTEND=noninteractive apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            bubblewrap gcc libpq-dev libzbar0 python3-dev python3-pip \
-            tesseract-ocr tesseract-ocr-eng tesseract-ocr-nld tesseract-ocr-deu
-          /usr/bin/python3 -m pip install --no-input --no-cache-dir --user --break-system-packages \
-            --no-deps --require-hashes --no-binary psycopg2 -r requirements/runtime.txt
-          /usr/bin/python3 -m pip install --no-input --no-cache-dir --user --break-system-packages \
-            --no-deps --require-hashes --only-binary :all: -r requirements/extractor.txt
+          if [ "$CACHE_HIT" = "true" ]; then
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+              bubblewrap libpq5 libzbar0 \
+              tesseract-ocr tesseract-ocr-eng tesseract-ocr-nld tesseract-ocr-deu
+          else
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+              bubblewrap gcc libpq-dev libzbar0 python3-dev python3-pip \
+              tesseract-ocr tesseract-ocr-eng tesseract-ocr-nld tesseract-ocr-deu
+            /usr/bin/python3 -m pip install --no-input --no-cache-dir --user --break-system-packages \
+              --no-deps --require-hashes --no-binary psycopg2 -r requirements/runtime.txt
+            /usr/bin/python3 -m pip install --no-input --no-cache-dir --user --break-system-packages \
+              --no-deps --require-hashes --only-binary :all: -r requirements/extractor.txt
+          fi
+          /usr/bin/python3 -c "import psycopg2, pymupdf, pyzbar; print('pg test deps ready:', psycopg2.__version__, pymupdf.__version__)"
 
       - name: Allow unprivileged userns for bubblewrap sandbox on Ubuntu 24.04 runners
         run: |
@@ -124,39 +162,92 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Build dokimasia runtime & attested images
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Compute CI version and attestation build args
+        id: attest
         run: |
-          docker build --pull --target runtime -f deploy/Dockerfile -t dokimasia:ci-runtime .
-          python3 - <<'PY'
-          import os, subprocess
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
           from dokimasia import __version__
-          from dokimasia.integrity import build_manifest, manifest_sha
+          from dokimasia.integrity import EXTRACTOR_FILES, build_manifest, file_manifest, manifest_sha
+
+          print(f"version={__version__}")
           b = build_manifest(".")
-          cmd = ["docker", "build", "--target", "attested", "-f", "deploy/Dockerfile",
-                 "--build-arg", f"MANIFEST_SHA={manifest_sha(b)}",
-                 "--label", f"org.opencontainers.image.revision={os.environ['GITHUB_SHA']}",
-                 "--label", f"org.opencontainers.image.version={__version__}"]
+          app_args = [f"MANIFEST_SHA={manifest_sha(b)}"]
           for comp in ("daemon", "plumbing", "health", "cards", "status", "watchdog"):
-              cmd += ["--build-arg", f"MANIFEST_{comp.upper()}={b['components'][comp]['sha']}"]
-          cmd += ["-t", "dokimasia:ci-attested", "."]
-          subprocess.run(cmd, check=True)
+              app_args.append(f"MANIFEST_{comp.upper()}={b['components'][comp]['sha']}")
+          print("app_build_args<<EOF_APP_ARGS")
+          for line in app_args:
+              print(line)
+          print("EOF_APP_ARGS")
+
+          ext_sha = manifest_sha(file_manifest(".", EXTRACTOR_FILES))
+          print("extractor_build_args<<EOF_EXT_ARGS")
+          print(f"EXTRACTOR_SOURCE_SHA={ext_sha}")
+          print("EOF_EXT_ARGS")
           PY
 
-      - name: Build attachment-extractor runtime & attested images
-        run: |
-          docker build --pull --target runtime -f deploy/Dockerfile.extractor -t dokimasia-extractor:ci-runtime .
-          python3 - <<'PY'
-          import os, subprocess
-          from dokimasia import __version__
-          from dokimasia.integrity import EXTRACTOR_FILES, file_manifest, manifest_sha
-          ext_sha = manifest_sha(file_manifest(".", EXTRACTOR_FILES))
-          cmd = ["docker", "build", "--target", "attested", "-f", "deploy/Dockerfile.extractor",
-                 "--build-arg", f"EXTRACTOR_SOURCE_SHA={ext_sha}",
-                 "--label", f"org.opencontainers.image.revision={os.environ['GITHUB_SHA']}",
-                 "--label", f"org.opencontainers.image.version={__version__}",
-                 "-t", "dokimasia-extractor:ci-attested", "."]
-          subprocess.run(cmd, check=True)
-          PY
+      - name: Build dokimasia runtime image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: deploy/Dockerfile
+          target: runtime
+          pull: true
+          load: true
+          push: false
+          tags: dokimasia:ci-runtime
+          cache-from: ${{ github.event_name != 'schedule' && format('type=gha,scope=ci-dokimasia-{0}', matrix.arch) || '' }}
+          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && format('type=gha,mode=max,scope=ci-dokimasia-{0}', matrix.arch) || '' }}
+
+      - name: Build dokimasia attested image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: deploy/Dockerfile
+          target: attested
+          load: true
+          push: false
+          tags: dokimasia:ci-attested
+          build-args: ${{ steps.attest.outputs.app_build_args }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.attest.outputs.version }}
+          cache-from: |
+            ${{ github.event_name != 'schedule' && format('type=gha,scope=ci-dokimasia-{0}', matrix.arch) || '' }}
+            ${{ github.event_name != 'schedule' && format('type=gha,scope=ci-dokimasia-attested-{0}', matrix.arch) || '' }}
+          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && format('type=gha,mode=max,scope=ci-dokimasia-attested-{0}', matrix.arch) || '' }}
+
+      - name: Build attachment-extractor runtime image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: deploy/Dockerfile.extractor
+          target: runtime
+          pull: true
+          load: true
+          push: false
+          tags: dokimasia-extractor:ci-runtime
+          cache-from: ${{ github.event_name != 'schedule' && format('type=gha,scope=ci-dokimasia-extractor-{0}', matrix.arch) || '' }}
+          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && format('type=gha,mode=max,scope=ci-dokimasia-extractor-{0}', matrix.arch) || '' }}
+
+      - name: Build attachment-extractor attested image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: deploy/Dockerfile.extractor
+          target: attested
+          load: true
+          push: false
+          tags: dokimasia-extractor:ci-attested
+          build-args: ${{ steps.attest.outputs.extractor_build_args }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.attest.outputs.version }}
+          cache-from: |
+            ${{ github.event_name != 'schedule' && format('type=gha,scope=ci-dokimasia-extractor-{0}', matrix.arch) || '' }}
+            ${{ github.event_name != 'schedule' && format('type=gha,scope=ci-dokimasia-extractor-attested-{0}', matrix.arch) || '' }}
+          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && format('type=gha,mode=max,scope=ci-dokimasia-extractor-attested-{0}', matrix.arch) || '' }}
 
       - name: Allow unprivileged userns for bubblewrap sandbox on Ubuntu 24.04 runners
         run: |

@@ -33,7 +33,7 @@ from dokimasia import (
 )
 from dokimasia.store import Store, migrate_schema, verify_migrations
 from scripts import manage_trusted_domains as trust_cli
-from tests.test_decisions_pg import ACL, DecisionFixture, PARTNER, ROBIN, SECRET, SOCKET, db
+from tests.test_decisions_pg import ACL, DecisionFixture, PARTNER, ROBIN, SECRET, SOCKET, db, test_db_name
 
 
 def _sample_profile(*, veto: bool = True, isolated: bool = False) -> dict:
@@ -278,7 +278,7 @@ class MultiDomainTrustPortalPgTests(DecisionFixture, unittest.TestCase):
             self.assertFalse(cur.fetchone()[0])
 
         # Store loads active trusted link hosts and signals.rule_signals exempts next mail
-        store = Store(f"host={SOCKET} dbname=decisions_test user=postgres options=-csearch_path=dokimasia,public")
+        store = Store(f"host={SOCKET} dbname={test_db_name()} user=postgres options=-csearch_path=dokimasia,public")
         try:
             store.mailbox = "robin@example.com"
             active_lh = store.trusted_link_hosts()
@@ -376,7 +376,7 @@ class MultiDomainTrustPortalPgTests(DecisionFixture, unittest.TestCase):
         )
 
         # CLI list + revoke works and writes decision_audit
-        store = Store(f"host={SOCKET} dbname=decisions_test user=postgres options=-csearch_path=dokimasia,public")
+        store = Store(f"host={SOCKET} dbname={test_db_name()} user=postgres options=-csearch_path=dokimasia,public")
         try:
             listed = trust_cli.list_entries(store, "robin@example.com", kind="sister-domain")
             self.assertEqual(len(listed["sister_domains"]), 1)
@@ -505,7 +505,7 @@ class MultiDomainTrustPortalPgTests(DecisionFixture, unittest.TestCase):
         self.assertEqual(self.query("SELECT count(*) FROM trusted_link_hosts"), [(0,)])
 
     def test_passive_cname_cache_roundtrip_in_pg(self):
-        store = Store(f"host={SOCKET} dbname=decisions_test user=postgres options=-csearch_path=dokimasia,public")
+        store = Store(f"host={SOCKET} dbname={test_db_name()} user=postgres options=-csearch_path=dokimasia,public")
         try:
             calls: list[str] = []
 
