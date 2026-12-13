@@ -349,6 +349,54 @@ class DoubtGateTests(unittest.TestCase):
         self.assertTrue(res_est_trusted["hold_alert"])
         self.assertIn("sender_first_time_sensitive_ask:payment,credentials", res_est_trusted["reasons"])
 
+        # Boundary checks: style_sample_n in {0, None, 4} -> ask_sparse_mature; 5 -> sender_first_time_sensitive_ask
+        for sn in (0, None, 4):
+            res_b = investigator.evaluate_doubt_gate(
+                verdict=v,
+                signals={},
+                decision=d,
+                identity_ctx={"maturity_tier": "mature_two_way"},
+                style_sample_n=sn,
+            )
+            self.assertIn("ask_sparse_mature:payment,credentials", res_b["reasons"])
+        res_5 = investigator.evaluate_doubt_gate(
+            verdict=v,
+            signals={},
+            decision=d,
+            identity_ctx={"maturity_tier": "mature_two_way"},
+            style_sample_n=5,
+        )
+        self.assertIn("sender_first_time_sensitive_ask:payment,credentials", res_5["reasons"])
+
+        # Routine paid_service exclusion still prevents ask_sparse_mature:paid_service
+        v_paid = classify.Verdict(
+            verdict="safe",
+            confidence=0.96,
+            category="correspondence",
+            asks_for={"paid_service": True},
+        )
+        res_routine_paid = investigator.evaluate_doubt_gate(
+            verdict=v_paid,
+            signals={"routine_paid_service": True},
+            decision=d,
+            identity_ctx={"maturity_tier": "mature_two_way"},
+            style_sample_n=2,
+        )
+        self.assertFalse(res_routine_paid["investigate"])
+
+        # Malformed non-numeric ask_counts / style_sample_n degrade safely without crashing
+        res_dirty = investigator.evaluate_doubt_gate(
+            verdict=v,
+            signals={},
+            decision=d,
+            identity_ctx={"maturity_tier": "mature_two_way"},
+            sender_prior_asks={"payment": "bad-num"},
+            domain_prior_asks={"credentials": object()},
+            style_sample_n="not-an-int",
+        )
+        self.assertTrue(res_dirty["investigate"])
+        self.assertIn("ask_sparse_mature:payment,credentials", res_dirty["reasons"])
+
     def test_high_conf_safe_with_pivots_drifts_saas_iban_and_impersonation(self):
         v = classify.Verdict(verdict="safe", confidence=0.95, category="work")
         d = policy.Decision(action="none", level=0)

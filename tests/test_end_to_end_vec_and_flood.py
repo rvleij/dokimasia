@@ -453,7 +453,7 @@ class TestBehavioralV2EndToEnd(unittest.TestCase):
             "ocr_link_hosts": [], "ocr_text_excerpt": "", "ocr_used": False,
         }
 
-        def _run_case(*, relation, trusted_senders=()):
+        def _run_case(*, relation, trusted_senders=(), case_verdict=None, inline_proof=None):
             import contextlib
             cfg = self._cfg()
             cfg.trusted_senders = trusted_senders
@@ -474,7 +474,7 @@ class TestBehavioralV2EndToEnd(unittest.TestCase):
                 mock.patch("dokimasia.investigator.evaluate_doubt_gate", side_effect=_spy_gate),
                 mock.patch("dokimasia.investigator_worker.can_enqueue", return_value=0),
                 mock.patch("dokimasia.classify.api_key_from_env", return_value="test-key"),
-                mock.patch("dokimasia.classify.call", return_value=verdict),
+                mock.patch("dokimasia.classify.call", return_value=(case_verdict or verdict)),
                 mock.patch("dokimasia.actions.apply_decision", return_value={"mode": "flag", "flagged": False}),
                 mock.patch("dokimasia.virustotal.lookup", return_value=[]),
                 mock.patch("dokimasia.public_intel.check_local", return_value={}),
@@ -505,41 +505,89 @@ class TestBehavioralV2EndToEnd(unittest.TestCase):
                     "flood_active": False, "just_triggered": False, "should_alert": False, "alert_text": "",
                 }),
             ]
+            if inline_proof is not None:
+                patches.extend([
+                    mock.patch(
+                        "dokimasia.flag_investigation.investigate",
+                        return_value=({"outcome": "mens", "verdict": "onzeker"}, inline_proof),
+                    ),
+                    mock.patch("dokimasia.flag_investigation.audit"),
+                ])
             with contextlib.ExitStack() as stack:
                 for p in patches:
                     stack.enter_context(p)
                 action = main_mod.process_uid(
                     cfg, store, box, 44, baseline=_FakeBaseline(relation), dry_run=False,
                 )
-            self.assertEqual(len(captured), 1)
-            return action, captured[0][0], captured[0][1]
+            return action, captured, store
 
         # 1. Auto-labeled sparse mature contact -> human_trusted=False -> ask_sparse_mature
-        action1, kw1, res1 = _run_case(
+        action1, cap1, _ = _run_case(
             relation={"kind": "collega", "kind_source": "auto", "in_n": 4, "out_n": 2, "dev_kinds": []},
         )
+        self.assertEqual(len(cap1), 1)
+        kw1, res1 = cap1[0]
         self.assertEqual(action1, "none")
         self.assertFalse(kw1["human_trusted"])
         self.assertTrue(res1["investigate"])
         self.assertTrue(res1["hold_alert"])
         self.assertEqual(res1["reasons"], ["ask_sparse_mature:off_channel"])
 
+        # 1b. Non-vertrouwd human-labeled contact (kind='collega', kind_source='human')
+        #     must NOT be treated as human_trusted
+        action1b, cap1b, _ = _run_case(
+            relation={"kind": "collega", "kind_source": "human", "in_n": 4, "out_n": 2, "dev_kinds": []},
+        )
+        self.assertEqual(len(cap1b), 1)
+        kw1b, res1b = cap1b[0]
+        self.assertEqual(action1b, "none")
+        self.assertFalse(kw1b["human_trusted"])
+        self.assertTrue(res1b["investigate"])
+        self.assertEqual(res1b["reasons"], ["ask_sparse_mature:off_channel"])
+
         # 2. Explicitly human-trusted contact -> human_trusted=True -> no sparse gate
-        action2, kw2, res2 = _run_case(
+        action2, cap2, _ = _run_case(
             relation={"kind": "vertrouwd", "kind_source": "human", "in_n": 4, "out_n": 2, "dev_kinds": []},
         )
+        self.assertEqual(len(cap2), 1)
+        kw2, res2 = cap2[0]
         self.assertEqual(action2, "none")
         self.assertTrue(kw2["human_trusted"])
         self.assertFalse(res2["investigate"])
 
         # 3. Configured trusted_senders (case-insensitive) -> human_trusted=True -> no sparse gate
-        action3, kw3, res3 = _run_case(
+        action3, cap3, _ = _run_case(
             relation={"kind": "collega", "kind_source": "auto", "in_n": 4, "out_n": 2, "dev_kinds": []},
             trusted_senders=("ALICE@PARTNER.EXAMPLE",),
         )
+        self.assertEqual(len(cap3), 1)
+        kw3, res3 = cap3[0]
         self.assertEqual(action3, "none")
         self.assertTrue(kw3["human_trusted"])
         self.assertFalse(res3["investigate"])
+
+        # 4. Inline flag_investigation lowers level-1 review to level-0 (lowered_inline):
+        #    second evaluate_doubt_gate call MUST preserve human_trusted=True so a
+        #    trusted sparse mature contact is NOT re-triggered with ask_sparse_mature
+        verdict_review = Verdict(
+            verdict="review",
+            confidence=0.88,
+            category="notification",
+            reasons=["mild review cue cleared inline"],
+            asks_for={"off_channel": True},
+        )
+        _, cap4, store4 = _run_case(
+            relation={"kind": "vertrouwd", "kind_source": "human", "in_n": 4, "out_n": 2, "dev_kinds": []},
+            case_verdict=verdict_review,
+            inline_proof={"method": "ai_second_opinion", "confidence": 0.95, "summary": "legitimate"},
+        )
+        self.assertEqual(len(cap4), 2)
+        self.assertTrue(cap4[0][0]["human_trusted"])
+        self.assertEqual(cap4[0][1]["reasons"], ["phase1_review"])
+        self.assertTrue(cap4[1][0]["human_trusted"])
+        self.assertFalse(cap4[1][1]["investigate"])
+        self.assertEqual(cap4[1][1]["reasons"], [])
+        self.assertNotIn("investigator_gate", store4.evidences.get(44, {}))
 
     def test_thread_channel_shift_is_observation_only_while_dormant_and_partial_cc_raise_review(self):
         msg = features.parse_message(_make_email(sender="Colleague <col@partner.example>"))

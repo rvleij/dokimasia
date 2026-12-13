@@ -258,14 +258,24 @@ def evaluate_doubt_gate(
     if sensitive_asks and maturity != "mature_two_way":
         reasons.append("ask_non_mature:" + ",".join(sensitive_asks))
     elif sensitive_asks and maturity == "mature_two_way" and not is_bulk:
+        def _safe_num(val, default: float = 0.0) -> float:
+            try:
+                return float(val) if val is not None else default
+            except (TypeError, ValueError):
+                return default
+
         s_asks = sender_prior_asks if isinstance(sender_prior_asks, dict) else {}
         d_asks = domain_prior_asks if isinstance(domain_prior_asks, dict) else {}
         novel_asks = [
             k for k in sensitive_asks
-            if max(float(s_asks.get(k) or 0.0), float(d_asks.get(k) or 0.0)) < 0.5
+            if max(_safe_num(s_asks.get(k)), _safe_num(d_asks.get(k))) < 0.5
         ]
         if novel_asks:
-            if int(style_sample_n or 0) >= 5:
+            try:
+                sample_n = int(style_sample_n or 0)
+            except (TypeError, ValueError):
+                sample_n = 0
+            if sample_n >= 5:
                 reasons.append("sender_first_time_sensitive_ask:" + ",".join(novel_asks))
             elif not human_trusted:
                 reasons.append("ask_sparse_mature:" + ",".join(novel_asks))

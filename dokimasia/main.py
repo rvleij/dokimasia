@@ -774,6 +774,7 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
     pending_result = dict(mode='card_only', flagged=False, copied=False, moved=False, in_place=False, folder='')
     inv_gate = None
     inv_uv = 0
+    _inv_human_trusted = False
     if isinstance(store, Store) and _investigator_harness_enabled():
         _from_addr_lc = str(facts.get('from_addr') or '').strip().lower()
         _trusted_lc = {str(a).strip().lower() for a in (cfg.trusted_senders or ()) if str(a).strip()}
@@ -1256,6 +1257,7 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
                 domain_prior_asks=domain_prior_asks,
                 style_sample_n=style_sample_n,
                 flood_buried_alert=flood_buried_alert,
+                human_trusted=_inv_human_trusted,
             )
         inv_job_id = None
         if inv_gate and inv_gate.get('investigate'):
