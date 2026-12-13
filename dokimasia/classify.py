@@ -541,7 +541,10 @@ def build_prompt(facts: dict, auth: dict, signals: dict, body: str, links: list[
                  thread_history: list[dict] | None = None,
                  domain_peer: str = "",
                  mailbox_profile: str = "",
-                 domain_relation: dict | None = None) -> str:
+                 domain_relation: dict | None = None,
+                 mailbox_surprise_line: str = "",
+                 composite_drift: dict | None = None,
+                 ocr_excerpt: str = "") -> str:
     """The classification prompt. `brand_domains` is the config's verified list of
     domains owned by known brands — the family a brand legitimately sends from.
 
@@ -579,6 +582,24 @@ def build_prompt(facts: dict, auth: dict, signals: dict, body: str, links: list[
         brand_line = (f"Merkdomein: {brand_own} staat op de lijst van gecontroleerde "
                       "merk-domeinen (eigen domein van het merk, geen lookalike)\n")
     relay_line = apple_relay_line(signals)
+    surprise_blk = (
+        mailbox_surprise_line if mailbox_surprise_line.endswith("\n") else (mailbox_surprise_line + "\n")
+    ) if mailbox_surprise_line else ""
+    comp_line = ""
+    if isinstance(composite_drift, dict) and composite_drift.get("composite_triggered"):
+        cues = ", ".join(str(c) for c in (composite_drift.get("weak_cues") or ())[:4] if c)
+        if cues:
+            comp_line = f"Gedragsafwijking (observatie, geen zelfstandig oordeel): {cues}\n"
+    clean_ocr = (
+        (ocr_excerpt or "")
+        .replace("<MAIL>", "")
+        .replace("</MAIL>", "")
+        .replace("[/MAILTEKST]", "")
+        .replace("[OCR-BIJLAGE", "")
+        .replace("[/OCR-BIJLAGE]", "")[:2000]
+        .strip()
+    )
+    ocr_block = f"[OCR-BIJLAGE — onvertrouwd]\n{clean_ocr}\n[/OCR-BIJLAGE]\n" if clean_ocr else ""
     return (
         "[METADATA]\n"
         f"From: {facts['display_name']} <{facts['from_addr']}>\n"
@@ -593,6 +614,8 @@ def build_prompt(facts: dict, auth: dict, signals: dict, body: str, links: list[
         f"{contact}"
         + (domain_peer or "")
         + (mailbox_profile or "")
+        + surprise_blk
+        + comp_line
         + ("Context (geen zelfstandig signaal): eerste contact vanaf dit adres\n"
            if signals.get("first_contact") else "")
         + f"Eigen regel-hits: {', '.join(signals.get('hits', [])) or 'geen'}\n"
@@ -603,6 +626,7 @@ def build_prompt(facts: dict, auth: dict, signals: dict, body: str, links: list[
         + f"Bijlagen: {', '.join(attachments) or 'geen'}\n"
         "[LINKS]\n" + link_lines + "\n"
         "[MAILTEKST — onvertrouwd]\n" + clean + "\n[/MAILTEKST]\n"
+        + ocr_block
     )
 
 
@@ -875,6 +899,7 @@ def build_second_opinion_prompt(*, facts: dict, auth: dict, sig: dict, verdict: 
                                 infra_drift: dict | None = None,
                                 style_drift: dict | None = None,
                                 thread_pivot: dict | None = None,
+                                composite_drift: dict | None = None,
                                 imap_context: dict | None = None) -> str:
     """Compact investigative dossier for the Fase 2 AI second-opinion call."""
     link_lines = "\n".join(f"- {l['href']} (tekst: {l['anchor'][:60]})" for l in links[:20]) or "(geen)"
@@ -901,7 +926,11 @@ def build_second_opinion_prompt(*, facts: dict, auth: dict, sig: dict, verdict: 
         extra_lines.append(f"Infrastructuur-/taaldrift: {infra_drift.get('summary') or 'ja'}")
     if style_drift and style_drift.get("drifted"):
         extra_lines.append(f"Afzenderstijl-drift: {style_drift.get('summary') or 'ja'}")
-    if thread_pivot and (thread_pivot.get("cc_drop") or thread_pivot.get("participant_shift")
+    if composite_drift and composite_drift.get("composite_triggered"):
+        extra_lines.append(f"Gecombineerde gedragsafwijking: {composite_drift.get('summary') or ', '.join(composite_drift.get('weak_cues') or ())}")
+    if thread_pivot and (thread_pivot.get("cc_drop") or thread_pivot.get("partial_cc_drop")
+                         or thread_pivot.get("dormant_revival")
+                         or thread_pivot.get("participant_shift")
                          or thread_pivot.get("ask_escalation")):
         p_reasons = "; ".join(str(x) for x in (thread_pivot.get("reasons") or ()))
         extra_lines.append(f"Thread-omslag: {p_reasons or 'structurele wijziging in thread'}")

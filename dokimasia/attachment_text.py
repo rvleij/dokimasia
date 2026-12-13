@@ -5,6 +5,7 @@ or denied sandbox is a coverage failure, never an in-process fallback or clean s
 """
 from __future__ import annotations
 
+import glob
 import hashlib
 import importlib.util
 import json
@@ -47,7 +48,7 @@ MAX_INPUT = 4 * 1024 * 1024
 MAX_TOTAL = 8 * 1024 * 1024
 MAX_ATTACHMENTS = 8
 MAX_OUTPUT = 650_000
-TIMEOUT = 6
+TIMEOUT = 8
 TYPES = {'application/pdf': 'pdf',
          'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx',
          'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'xlsx',
@@ -59,7 +60,19 @@ ALL_DOC_KINDS = frozenset(('pdf', 'docx', 'xlsx', 'pptx', 'svg', 'ics'))
 ALL_SANDBOX_KINDS = frozenset(('pdf', 'docx', 'xlsx', 'pptx', 'png', 'jpeg', 'svg', 'ics'))
 MAX_LINK_HOSTS = 20
 MAX_ACTIVE_REASONS = 16
+MAX_OCR_TEXT = 8_000
+MAX_OCR_HOSTS = 10
+MAX_OCR_EXCERPT = 4_000
 MIN_QR_IMAGE_BYTES = 512
+
+
+def _tessdata_dir() -> str:
+    dirs = [d for d in sorted(glob.glob('/usr/share/tesseract-ocr/*/tessdata'), reverse=True)
+            if os.path.isdir(d)]
+    for d in dirs:
+        if os.path.isfile(os.path.join(d, 'eng.traineddata')):
+            return d
+    return dirs[0] if dirs else ''
 
 
 def sandbox_command(kind):
@@ -71,7 +84,12 @@ def sandbox_command(kind):
     # No home, /app, /etc, secrets, socket, host /proc or input/output filesystem.
     cmd = [bwrap, '--unshare-all', '--die-with-parent', '--new-session',
            '--cap-drop', 'ALL', '--clearenv',
-           '--setenv', 'LD_LIBRARY_PATH', '/usr/local/lib', '--ro-bind', '/usr', '/usr']
+           '--setenv', 'LD_LIBRARY_PATH', '/usr/local/lib',
+           '--setenv', 'OMP_THREAD_LIMIT', '1']
+    tessdata = _tessdata_dir()
+    if tessdata:
+        cmd += ['--setenv', 'TESSDATA_PREFIX', tessdata]
+    cmd += ['--ro-bind', '/usr', '/usr']
     for directory in ('/lib', '/lib64'):
         if Path(directory).exists():
             cmd += ['--ro-bind', directory, directory]
@@ -158,6 +176,18 @@ def extract_sandboxed(kind, data):
                 or any(not isinstance(r, str) or not r or len(r) > 64 for r in active_reasons)
             ):
                 return {'status': 'invalid_output'}
+            if 'ocr_text' in result and (
+                not isinstance(result['ocr_text'], str) or len(result['ocr_text']) > MAX_OCR_TEXT
+            ):
+                return {'status': 'invalid_output'}
+            if 'ocr_hosts' in result and (
+                not isinstance(result['ocr_hosts'], list)
+                or len(result['ocr_hosts']) > MAX_OCR_HOSTS
+                or any(not isinstance(h, str) or not h or len(h) > 253 for h in result['ocr_hosts'])
+            ):
+                return {'status': 'invalid_output'}
+            if 'ocr_used' in result and not isinstance(result['ocr_used'], bool):
+                return {'status': 'invalid_output'}
             return result
     except (OSError, RuntimeError, ValueError):
         return {'status': 'sandbox_unavailable'}
@@ -166,7 +196,8 @@ def extract_sandboxed(kind, data):
 def inspect_attachments(msg) -> tuple[list[dict], list[dict], list[str], dict]:
     """Single bounded offline extraction pass returning (accounts, coverage, qr_hosts, findings).
 
-    Zero raw attachment bytes or extracted text are ever persisted in coverage or findings.
+    Zero raw attachment bytes or extracted text are ever persisted; `ocr_text_excerpt`
+    in `findings` is strictly transient in-memory for Phase-1 signal/TOAD/LLM inspection.
     """
     accounts: list[dict] = []
     coverage: list[dict] = []
@@ -176,8 +207,42 @@ def inspect_attachments(msg) -> tuple[list[dict], list[dict], list[str], dict]:
     svg_link_hosts: set[str] = set()
     ics_link_hosts: set[str] = set()
     office_link_hosts: set[str] = set()
+    ocr_link_hosts: set[str] = set()
+    ocr_text_chunks: list[str] = []
+    ocr_text_len = 0
+    ocr_used = False
     active_content: list[dict] = []
     total = 0; count = 0; img_count = 0
+
+    def _collect_ocr(result: dict, attachment_meta: dict, seen_ibans: set[str]) -> None:
+        nonlocal ocr_text_len, ocr_used
+        if result.get('ocr_used') is True:
+            ocr_used = True
+        ocr_text = result.get('ocr_text')
+        if isinstance(ocr_text, str) and ocr_text.strip():
+            fields = payment_fields(ocr_text)
+            for account in extract_body_ibans(ocr_text):
+                iban = account.get('iban')
+                if iban and iban in seen_ibans:
+                    continue
+                if iban:
+                    seen_ibans.add(iban)
+                accounts.append(dict(account, source='received_attachment',
+                                     attachment=attachment_meta, **fields))
+            if ocr_text_len < MAX_OCR_EXCERPT:
+                piece = ocr_text.strip()
+                remaining = MAX_OCR_EXCERPT - ocr_text_len
+                if remaining > 0:
+                    clipped = piece[:remaining]
+                    ocr_text_chunks.append(clipped)
+                    ocr_text_len += len(clipped) + 1
+        raw_ocr_hosts = result.get('ocr_hosts')
+        if isinstance(raw_ocr_hosts, list):
+            for h in raw_ocr_hosts[:MAX_OCR_HOSTS]:
+                if isinstance(h, str) and h and len(h) <= 253:
+                    ocr_link_hosts.add(h)
+                    all_link_hosts.add(h)
+
     # Building/promoting this source never activates extraction: exact opt-in.
     # Disabled means no payload decode, socket probe or local fallback.
     enabled = os.environ.get('DOKIMASIA_ATTACHMENT_EXTRACTION') == '1'
@@ -202,12 +267,14 @@ def inspect_attachments(msg) -> tuple[list[dict], list[dict], list[str], dict]:
                 continue
             total += len(data)
             img_count += 1
+            img_item = {'index': index, 'sha256': hashlib.sha256(data).hexdigest()}
             from .attachment_channel import extract_external
             result = extract_external(img_kind, data)
             if result.get('status') == 'ok':
                 for h in result.get('qr_hosts') or ():
                     if isinstance(h, str) and h and h not in qr_hosts:
                         qr_hosts.append(h)
+                _collect_ocr(result, img_item, set())
             continue
         if (not name and part.get_content_disposition() != 'attachment'
                 and mime not in TYPES and mime not in EXTRA_TYPES):
@@ -236,12 +303,19 @@ def inspect_attachments(msg) -> tuple[list[dict], list[dict], list[str], dict]:
         status = result['status']
         coverage.append(dict(item, status=status))
         if status == 'ok' and kind in PAYMENT_KINDS:
-            for account in extract_body_ibans(result.get('text', '')):
+            seen_ibans: set[str] = set()
+            doc_text = result.get('text', '')
+            doc_fields = payment_fields(doc_text)
+            for account in extract_body_ibans(doc_text):
+                if account.get('iban'):
+                    seen_ibans.add(account['iban'])
                 accounts.append(dict(account, source='received_attachment', attachment=item,
-                                     **payment_fields(result.get('text', ''))))
+                                     **doc_fields))
             for h in result.get('qr_hosts') or ():
                 if isinstance(h, str) and h and h not in qr_hosts:
                     qr_hosts.append(h)
+            if kind == 'pdf':
+                _collect_ocr(result, item, seen_ibans)
         raw_link_hosts = result.get('link_hosts')
         if isinstance(raw_link_hosts, list):
             for h in raw_link_hosts[:MAX_LINK_HOSTS]:
@@ -262,7 +336,8 @@ def inspect_attachments(msg) -> tuple[list[dict], list[dict], list[str], dict]:
                 if isinstance(r, str) and r and len(r) <= 64
             })[:MAX_ACTIVE_REASONS]
             active_content.append({'kind': kind, 'reasons': reasons})
-    findings = {
+    ocr_text_excerpt = '\n'.join(ocr_text_chunks)[:MAX_OCR_EXCERPT].strip()
+    findings: dict = {
         'link_hosts': sorted(all_link_hosts),
         'pdf_uri_hosts': sorted(pdf_uri_hosts),
         'svg_link_hosts': sorted(svg_link_hosts),
@@ -270,6 +345,10 @@ def inspect_attachments(msg) -> tuple[list[dict], list[dict], list[str], dict]:
         'office_link_hosts': sorted(office_link_hosts),
         'active_content': active_content,
     }
+    if ocr_used or ocr_link_hosts or ocr_text_excerpt:
+        findings['ocr_link_hosts'] = sorted(ocr_link_hosts)
+        findings['ocr_text_excerpt'] = ocr_text_excerpt
+        findings['ocr_used'] = bool(ocr_used or ocr_link_hosts or ocr_text_excerpt)
     return accounts, coverage, qr_hosts, findings
 
 

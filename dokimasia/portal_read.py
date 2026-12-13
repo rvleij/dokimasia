@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 import json
 import time
 
-from psycopg2.errors import InsufficientPrivilege, UndefinedTable
+from psycopg2.errors import InsufficientPrivilege, UndefinedColumn, UndefinedTable
 from psycopg2.extras import RealDictCursor
 
 MIN_BOUND_TRANSITIONS = 20
@@ -35,7 +35,7 @@ def _safe_query(cur, sql: str, params=()):
     try:
         cur.execute(sql, params)
         rows = cur.fetchall()
-    except (UndefinedTable, InsufficientPrivilege):
+    except (UndefinedTable, UndefinedColumn, InsufficientPrivilege):
         cur.execute('ROLLBACK TO SAVEPOINT portal_opt')
         cur.execute('RELEASE SAVEPOINT portal_opt')
         return None
@@ -45,6 +45,59 @@ def _safe_query(cur, sql: str, params=()):
         raise
     cur.execute('RELEASE SAVEPOINT portal_opt')
     return rows
+
+
+def _regclass_exists(cur, regname: str) -> bool:
+    """Return True when a view or table exists on the active search_path (fail-open)."""
+    rows = _safe_query(cur, 'SELECT to_regclass(%s) IS NOT NULL AS ok', (regname,))
+    return bool(rows and rows[0].get('ok'))
+
+
+def _mailbox_profile_rows(cur, scope: list[str]) -> list[dict]:
+    """Read per-mailbox profiles via portal_mailbox_profiles (004) with pre-004 mailbox_profile fallback."""
+    if not scope:
+        return []
+    rows = None
+    if _regclass_exists(cur, 'portal_mailbox_profiles'):
+        rows = _safe_query(
+            cur,
+            '''SELECT mailbox, window_days, total_mails, cold_rate, freemail_cold_rate,
+                      primary_langs, top_link_domains, intent_dist, ask_rate_by_type,
+                      attach_type_dist, two_way_ratio, user_initiation_rate,
+                      distinct_senders_15m_p95, hourly_arrivals_p95, derived_archetype,
+                      computed_at
+               FROM portal_mailbox_profiles
+               WHERE mailbox = ANY(%s)
+               ORDER BY mailbox''',
+            (scope,),
+        )
+    if rows is None:
+        rows = _safe_query(
+            cur,
+            '''SELECT mailbox, window_days, total_mails, cold_rate, primary_langs,
+                      top_link_domains, computed_at
+               FROM mailbox_profile
+               WHERE mailbox = ANY(%s)
+               ORDER BY mailbox''',
+            (scope,),
+        )
+    return [dict(r) for r in (rows or ())]
+
+
+def _flood_status_rows(cur, scope: list[str]) -> list[dict]:
+    """Read active mailbox email-bombing flood rows via SECURITY BARRIER view (ACL-scoped, fail-open)."""
+    if not scope or not _regclass_exists(cur, 'portal_flood_status'):
+        return []
+    rows = _safe_query(
+        cur,
+        '''SELECT mailbox, active_since, expires_at, is_active, last_alert_at,
+                  peak_distinct_15m, baseline_p95, suppressed_count, updated_at
+           FROM portal_flood_status
+           WHERE mailbox = ANY(%s) AND is_active
+           ORDER BY active_since DESC NULLS LAST, mailbox''',
+        (scope,),
+    )
+    return [dict(r) for r in (rows or ())]
 
 
 def _load_detection_packs_summary() -> dict:
@@ -163,12 +216,13 @@ def investigator_run_for_mail(cur, mailbox: str, uidvalidity: int, uid: int) -> 
 
 
 def overview_agent_summary(cur, scope: list[str]) -> dict:
-    """Read-only Agent Harness summary for Overview: Sent Watch alerts, pending IBAN receipts, Investigator."""
+    """Read-only Agent Harness summary for Overview: Sent Watch alerts, pending IBAN receipts, Investigator, flood status."""
     out = {
         'sent_watch_alerts': [],
         'pending_iban_receipts': 0,
         'investigator_active': 0,
         'investigator_7d': {'total': 0, 'cleared': 0, 'upgraded': 0},
+        'flood_status': [],
     }
     if not scope:
         return out
@@ -216,6 +270,7 @@ def overview_agent_summary(cur, scope: list[str]) -> dict:
             'cleared': int(r['cleared_7d'] or 0),
             'upgraded': int(r['upgraded_7d'] or 0),
         }
+    out['flood_status'] = _flood_status_rows(cur, scope)
     return out
 
 
@@ -370,11 +425,22 @@ def mail_detail(conn, labels, mailbox_label: str, uidvalidity: int, uid: int) ->
                 cur,
                 '''SELECT primary_lang, formality, typical_link_domains,
                           typical_attach_types, dkim_domains, relay_domains,
+                          ask_counts, mailer_families,
                           sample_n, updated_at
                    FROM sender_style_profile
                    WHERE mailbox = %s AND addr = %s LIMIT 1''',
                 (mailbox, sender),
             )
+            if style_rows is None:
+                style_rows = _safe_query(
+                    cur,
+                    '''SELECT primary_lang, formality, typical_link_domains,
+                              typical_attach_types, dkim_domains, relay_domains,
+                              sample_n, updated_at
+                       FROM sender_style_profile
+                       WHERE mailbox = %s AND addr = %s LIMIT 1''',
+                    (mailbox, sender),
+                )
             row['style_profile'] = dict(style_rows[0]) if style_rows else None
         if dom:
             i_rows = _safe_query(
@@ -395,6 +461,7 @@ def learning_overview(conn, labels, *, query: str = '', kind: str = '', offset: 
     scope = _scope(labels)
     if not scope:
         return {'contacts': [], 'has_more_contacts': False, 'infra': [], 'profiles': [],
+                'flood_status': [],
                 'personal_tactics': [], 'public_tactics': [], 'payment_anchors': [],
                 'trusted_link_hosts': [], 'trusted_sister_domains': [],
                 'conversation_summary': {'available': False, 'maturity_counts': {}, 'threads': {}},
@@ -487,13 +554,9 @@ def learning_overview(conn, labels, *, query: str = '', kind: str = '', offset: 
         )
         c_summary = dict(c_sum_rows[0]) if c_sum_rows else {'total': 0, 'trusted': 0, 'blocked': 0, 'domains': 0}
 
-        # 2. Mailbox profiles (Rank 6)
-        profiles = [dict(r) for r in (_safe_query(
-            cur,
-            '''SELECT mailbox, window_days, total_mails, cold_rate, primary_langs, top_link_domains, computed_at
-               FROM mailbox_profile WHERE mailbox = ANY(%s) ORDER BY mailbox''',
-            (scope,),
-        ) or ())]
+        # 2. Mailbox profiles (Rank 6 + Behavioral Profiling v2 via portal_mailbox_profiles)
+        profiles = _mailbox_profile_rows(cur, scope)
+        flood_status = _flood_status_rows(cur, scope)
 
         # 3. Sender infrastructure & language baseline (Rank 6)
         infra = [dict(r) for r in (_safe_query(
@@ -572,6 +635,7 @@ def learning_overview(conn, labels, *, query: str = '', kind: str = '', offset: 
             'has_more_contacts': has_more,
             'summary': c_summary,
             'profiles': profiles,
+            'flood_status': flood_status,
             'infra': infra,
             'personal_tactics': personal_tactics,
             'public_tactics': public_tactics,

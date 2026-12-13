@@ -145,6 +145,7 @@ def run_benchmark() -> dict:
         expected_max_floor: str | None = None,
         expect_hard: bool = False,
         expect_tactic: str = '',
+        expect_signal_code: str = '',
         asks: dict | None = None,
         sig_kwargs: dict | None = None,
         anchor_iban: str = '',
@@ -197,6 +198,7 @@ def run_benchmark() -> dict:
                 _BENCH_ORDER[effective_floor] >= _BENCH_ORDER[expected_min_floor]
                 and (not expect_hard or bool(sig['hard']))
                 and (not expect_tactic or expect_tactic in tactic_ids)
+                and (not expect_signal_code or expect_signal_code in sig['signal_codes'])
             )
         else:
             max_ok = True
@@ -473,7 +475,152 @@ def run_benchmark() -> dict:
                 },
             },
         ),
-        # --- Benign control cases (6) ---
+        _eval_case(
+            'vec-mature-vendor-tactic-unlock',
+            'attack',
+            _bench_email(
+                'Acme Account Manager <am@acme-supplies.example>',
+                'Updated remittance advice',
+                (
+                    '<p>Please sign in to view the invoice at '
+                    '<a href="https://vendor-docs-login.example/view">View Invoice</a> '
+                    'and authenticate with your work email to download the remittance advice.</p>'
+                ),
+                content_type='text/html',
+            ),
+            expected_min_floor='review',
+            expect_tactic='vec_compromised_vendor_doc_lure',
+            expect_signal_code='community_tactic_match',
+            asks={'credentials': True},
+            sig_kwargs={
+                'history_hits': 35,
+                'sent_to': 12,
+                'relation': {'kind': 'leverancier', 'in_n': 35, 'out_n': 12},
+                'identity_ctx': {'maturity_tier': 'mature_two_way'},
+                'tactic_rules': tactic_rules,
+                'sender_ask_novel': True,
+            },
+        ),
+        _eval_case(
+            'thread-dormant-revival',
+            'attack',
+            _bench_email(
+                'Partner Contact <contact@partner.example>',
+                'Re: Q1 Statement',
+                (
+                    '<p>Following up on our earlier thread — please review the updated file at '
+                    '<a href="https://docs-portal.example/file">Download</a>.</p>'
+                ),
+                content_type='text/html',
+            ),
+            expected_min_floor='review',
+            expect_signal_code='thread_dormant_revival',
+            sig_kwargs={
+                'history_hits': 14,
+                'sent_to': 8,
+                'identity_ctx': {'maturity_tier': 'mature_two_way'},
+                'thread_pivot': {
+                    'known_thread': True,
+                    'dormant_revival': True,
+                    'dormant_days': 74.0,
+                },
+            },
+        ),
+        _eval_case(
+            'thread-partial-cc-drop',
+            'attack',
+            _bench_email(
+                'Vendor Finance <finance@partner.example>',
+                'Re: Remittance schedule',
+                'Please process the urgent wire transfer today using the updated instructions.',
+            ),
+            expected_min_floor='review',
+            expect_signal_code='thread_partial_cc_drop',
+            asks={'payment': True},
+            sig_kwargs={
+                'history_hits': 18,
+                'sent_to': 9,
+                'identity_ctx': {'maturity_tier': 'mature_two_way'},
+                'thread_pivot': {
+                    'known_thread': True,
+                    'partial_cc_drop': True,
+                    'partial_dropped_cc': ['controller@example.com'],
+                },
+            },
+        ),
+        _eval_case(
+            'email-bombing-buried-alert',
+            'attack',
+            _bench_email(
+                'Security Alerts <security@bank-partner.example>',
+                'Security alert: new sign-in verification code',
+                'A new device signed in to your account. If this was not you, secure your account immediately.',
+            ),
+            expected_min_floor='review',
+            expect_signal_code='flood_buried_alert_candidate',
+            sig_kwargs={
+                'history_hits': 6,
+                'sent_to': 0,
+                'flood_buried_alert': True,
+            },
+        ),
+        _eval_case(
+            'callback-phishing-toad-linkless',
+            'attack',
+            _bench_email(
+                'Billing Desk <billing-renewals@cold-support.example>',
+                'Auto-renewal invoice #99412 — USD 499.00',
+                (
+                    'Your Geek Squad antivirus protection plan subscription renewed automatically and '
+                    'USD 499.00 has been charged to your account. Call to cancel within 24 hours '
+                    'at our toll-free refund department helpline 1-800-555-0199.'
+                ),
+            ),
+            expected_min_floor='review',
+            expect_tactic='callback_tech_support_toad_multilang',
+            expect_signal_code='callback_phishing_candidate',
+            sig_kwargs={
+                'history_hits': 0,
+                'sent_to': 0,
+                'identity_ctx': {'maturity_tier': 'cold'},
+                'callback_signals': features.extract_callback_signals(
+                    (
+                        'Your Geek Squad antivirus protection plan subscription renewed automatically and '
+                        'USD 499.00 has been charged to your account. Call to cancel within 24 hours '
+                        'at our toll-free refund department helpline 1-800-555-0199.'
+                    ),
+                    (),
+                    sender_domain='cold-support.example',
+                ),
+            },
+        ),
+        _eval_case(
+            'ocr-scanned-lookalike-domain',
+            'attack',
+            _bench_email(
+                'Notice Desk <notice@cold-sender.example>',
+                'Scanned security notice attached',
+                'Please inspect the attached scanned document.',
+            ),
+            expected_min_floor='suspicious',
+            expect_hard=True,
+            expect_signal_code='ocr_lookalike_domain',
+            sig_kwargs={
+                'history_hits': 0,
+                'sent_to': 0,
+                'attachment_findings': {
+                    'link_hosts': [],
+                    'pdf_uri_hosts': [],
+                    'svg_link_hosts': [],
+                    'ics_link_hosts': [],
+                    'office_link_hosts': [],
+                    'active_content': [],
+                    'ocr_link_hosts': ['abnamr0.nl'],
+                    'ocr_used': True,
+                },
+            },
+        ),
+        # --- Benign control cases (8) ---
         _eval_case(
             'benign-known-supplier-anchored-iban',
             'benign',
@@ -593,6 +740,51 @@ def run_benchmark() -> dict:
                     'office_link_hosts': [],
                     'active_content': [],
                 },
+            },
+        ),
+        _eval_case(
+            'benign-support-mailbox-cold-screenshot',
+            'benign',
+            _bench_email(
+                'New Customer <customer@smallbiz.example>',
+                'Question about export button alignment',
+                'Hello support team, the export button looks clipped in dark mode. Screenshot attached.',
+            ),
+            expected_max_floor='safe',
+            sig_kwargs={
+                'history_hits': 0,
+                'sent_to': 0,
+                'identity_ctx': {'maturity_tier': 'cold'},
+                'attachment_findings': {
+                    'link_hosts': [],
+                    'pdf_uri_hosts': [],
+                    'svg_link_hosts': [],
+                    'ics_link_hosts': [],
+                    'office_link_hosts': [],
+                    'active_content': [],
+                    'ocr_link_hosts': [],
+                    'ocr_used': True,
+                },
+            },
+        ),
+        _eval_case(
+            'benign-vendor-dkim-selector-rotation',
+            'benign',
+            _bench_email(
+                'Acme Supplies <billing@acme-supplies.example>',
+                'Order confirmation #2026-411',
+                'Thanks for your order. Delivery is scheduled for Thursday morning.',
+                extra_headers=(
+                    'DKIM-Signature: v=1; a=rsa-sha256; d=acme-supplies.example; s=s2026b; bh=abc; b=xyz',
+                ),
+            ),
+            expected_max_floor='safe',
+            sig_kwargs={
+                'history_hits': 22,
+                'sent_to': 4,
+                'relation': {'kind': 'leverancier', 'in_n': 22, 'out_n': 4},
+                'identity_ctx': {'maturity_tier': 'mature_two_way'},
+                'style_drift': {'drifted': False, 'reasons': [], 'summary': '', 'sample_n': 12},
             },
         ),
     ]

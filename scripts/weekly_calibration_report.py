@@ -46,6 +46,14 @@ def _portal_link() -> str:
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 IBAN_RE = re.compile(r"\b[A-Z]{2}\d{2}[A-Z0-9]{10,30}\b")
 URL_RE = re.compile(r"https?://\S+", re.I)
+PHONE_RE = re.compile(r"\+\d[\d\s().-]{6,}\d")
+
+_VALID_ARCHETYPES = frozenset({
+    "low_volume",
+    "personal_general",
+    "high_cold_support",
+    "transactional_billing",
+})
 
 SIGNAL_LABELS = {
     "nieuwe_vorm": "nieuwe vorm",
@@ -58,6 +66,27 @@ SIGNAL_LABELS = {
     "infra_tone_drift": "infra/taalafwijking",
     "qr_link": "QR-link",
     "off_channel": "off-channel",
+    "personal_display_impersonation": "naam-impersonatie contact",
+    "personal_domain_lookalike": "lookalike contactdomein",
+    "prompt_injection_suspected": "vermoedelijke prompt-injectie",
+    "hidden_html_text": "verborgen HTML/onzichtbare tekst",
+    "thread_cc_drop": "CC weggevallen in thread",
+    "thread_participant_shift": "deelnemerwissel in thread",
+    "sender_style_drift": "stijlafwijking afzender",
+    "abused_saas_novelty": "nieuwe gedeelde SaaS-link",
+    "weaponized_attachment_active_content": "actieve inhoud in bijlage",
+    "attachment_external_link": "externe link in bijlage",
+    "community_tactic_match": "community-aanvalspatroon",
+    "thread_dormant_revival": "slapende thread heropend",
+    "thread_partial_cc_drop": "CC deels verwijderd in thread",
+    "thread_channel_shift": "nieuw kanaal in tekst-thread",
+    "composite_behavioral_drift": "gecombineerde gedragsafwijking",
+    "sender_first_time_sensitive_ask": "eerste gevoelige vraag contact",
+    "mailbox_ask_surprise": "ongebruikelijke vraag mailbox",
+    "callback_phishing_candidate": "terugbel-phishing (TOAD)",
+    "flood_buried_alert_candidate": "melding tijdens mailvloed",
+    "ocr_lookalike_domain": "lookalike-domein in OCR",
+    "ocr_link_host": "externe link in OCR",
 }
 
 
@@ -79,6 +108,21 @@ def _table_exists(cur, regname: str) -> bool:
     return bool(cur.fetchone()["ok"])
 
 
+def _column_exists(cur, regname: str, colname: str) -> bool:
+    cur.execute(
+        """SELECT EXISTS (
+               SELECT 1 FROM pg_attribute
+               WHERE attrelid = to_regclass(%s)
+                 AND attname = %s
+                 AND attnum > 0
+                 AND NOT attisdropped
+           ) AS ok""",
+        (regname, colname),
+    )
+    row = cur.fetchone()
+    return bool(row and row["ok"])
+
+
 def build_report(conn, *, now: float | None = None, days: int = 7) -> dict:
     ts = time.time() if now is None else float(now)
     since_7d = ts - max(1, int(days)) * 86400
@@ -98,6 +142,11 @@ def build_report(conn, *, now: float | None = None, days: int = 7) -> dict:
         "feeds": {},
         "behavior_readiness": {},
         "relation_v2_labeling": {},
+        "mailbox_profiles_v2": {
+            "archetype_counts": {},
+            "active_floods": 0,
+            "total_flood_suppressed": 0,
+        },
     }
 
     with conn.cursor(cursor_factory=RealDictCursor) as cur:
@@ -232,6 +281,40 @@ def build_report(conn, *, now: float | None = None, days: int = 7) -> dict:
             cur, now_ts=ts, since_7d=since_7d, since_30d=since_30d,
         )
 
+        mp_v2: dict = {
+            "archetype_counts": {},
+            "active_floods": 0,
+            "total_flood_suppressed": 0,
+        }
+        if _table_exists(cur, "dokimasia.mailbox_profile") and _column_exists(
+            cur, "dokimasia.mailbox_profile", "derived_archetype"
+        ):
+            cur.execute(
+                """SELECT COALESCE(derived_archetype, 'low_volume') AS archetype,
+                          count(*)::int AS n
+                FROM dokimasia.mailbox_profile
+                GROUP BY COALESCE(derived_archetype, 'low_volume')
+                ORDER BY archetype"""
+            )
+            mp_v2["archetype_counts"] = {
+                str(r["archetype"]): int(r["n"])
+                for r in cur.fetchall()
+                if r.get("archetype")
+            }
+
+        if _table_exists(cur, "dokimasia.mailbox_flood_state"):
+            cur.execute(
+                """SELECT count(*) FILTER (WHERE expires_at IS NOT NULL AND expires_at > now())::int AS active_floods,
+                          COALESCE(sum(suppressed_count), 0)::int AS total_flood_suppressed
+                FROM dokimasia.mailbox_flood_state"""
+            )
+            frow = cur.fetchone()
+            if frow:
+                mp_v2["active_floods"] = int(frow["active_floods"] or 0)
+                mp_v2["total_flood_suppressed"] = int(frow["total_flood_suppressed"] or 0)
+
+        report["mailbox_profiles_v2"] = mp_v2
+
     return report
 
 
@@ -344,6 +427,26 @@ def format_matrix_summary(report: dict, *, lang: str | None = None) -> str:
             day_limit=day_lim,
         ))
 
+    mp2 = report.get("mailbox_profiles_v2") or {}
+    arch_counts = {
+        k: int(v)
+        for k, v in (mp2.get("archetype_counts") or {}).items()
+        if k in _VALID_ARCHETYPES and int(v or 0) > 0
+    }
+    active_floods = int(mp2.get("active_floods") or 0)
+    flood_suppressed = int(mp2.get("total_flood_suppressed") or 0)
+    if arch_counts or active_floods > 0 or flood_suppressed > 0:
+        mp_bits = [f"{k} {n}" for k, n in sorted(arch_counts.items())]
+        if active_floods > 0 or flood_suppressed > 0:
+            if active == "nl":
+                mp_bits.append(f"actieve vloeden {active_floods} ({flood_suppressed} gedempt)")
+            elif active == "de":
+                mp_bits.append(f"aktive Fluten {active_floods} ({flood_suppressed} gedämpft)")
+            else:
+                mp_bits.append(f"active floods {active_floods} ({flood_suppressed} suppressed)")
+        prefix = "Profielen v2: " if active == "nl" else ("Profile v2: " if active == "de" else "Profiles v2: ")
+        lines.append(prefix + " · ".join(mp_bits))
+
     portal_link = _portal_link()
     if portal_link:
         lines.append(f"Open: {portal_link}")
@@ -368,6 +471,8 @@ def is_privacy_safe_summary(text: str) -> bool:
     if EMAIL_RE.search(text) or "@" in text:
         return False
     if IBAN_RE.search(text):
+        return False
+    if PHONE_RE.search(text):
         return False
     if "€" in text or "$" in text or "£" in text or re.search(r"\b(?:EUR|USD|GBP)\b", text):
         return False

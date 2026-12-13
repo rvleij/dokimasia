@@ -37,6 +37,16 @@ SIGNAL_LABELS = {
     'weaponized_attachment_active_content': 'Actieve inhoud in bijlage',
     'attachment_external_link': 'Externe link in bijlage',
     'community_tactic_match': 'Community-aanvalspatroon',
+    'thread_dormant_revival': 'Slapende thread heropend',
+    'thread_partial_cc_drop': 'CC deels verwijderd in thread',
+    'thread_channel_shift': 'Nieuw kanaal in tekst-thread',
+    'composite_behavioral_drift': 'Gecombineerde gedragsafwijking',
+    'sender_first_time_sensitive_ask': 'Eerste gevoelige vraag van bekend contact',
+    'mailbox_ask_surprise': 'Ongebruikelijke vraag voor deze mailbox',
+    'callback_phishing_candidate': 'Terugbel-phishing (TOAD)',
+    'flood_buried_alert_candidate': 'Beveiligings-/bankmelding tijdens mailvloed',
+    'ocr_lookalike_domain': 'Lookalike-domein in afbeelding (OCR)',
+    'ocr_link_host': 'Externe link in afbeelding (OCR)',
 }
 
 FEED_LABELS = {
@@ -75,6 +85,168 @@ def _maturity_badge(tier: str | None) -> str:
     return dp._badge(lbl, tone)
 
 
+def _archetype_badge(archetype: str | None) -> str:
+    from . import i18n
+    key = (archetype or '').strip().lower()
+    if not key:
+        return ''
+    meta = i18n.lookup('MAILBOX_ARCHETYPE_META', key)
+    lbl, tone = meta if meta is not None else (key, 'info')
+    return dp._badge(lbl, tone)
+
+
+def _signal_label(code: str) -> str:
+    from . import i18n
+    return str(i18n.lookup('SIGNAL_LABELS', code, SIGNAL_LABELS.get(code, code)))
+
+
+def flood_banner(flood_rows) -> str:
+    """Render an urgent warning banner whenever any scoped mailbox has an active flood row."""
+    from . import i18n
+    active = [r for r in (flood_rows or ()) if isinstance(r, dict) and r.get('is_active') is True]
+    if not active:
+        return ''
+    items: list[str] = []
+    for row in active:
+        peak = int(row.get('peak_distinct_15m') or 0)
+        suppressed = int(row.get('suppressed_count') or 0)
+        msg = i18n.t('portal.learning.flood_banner', peak=peak, suppressed=suppressed)
+        mb_html = dp.label(row['mailbox']) if row.get('mailbox') else ''
+        since_html = f' · {dp.stamp(row["active_since"])}' if row.get('active_since') else ''
+        meta_html = f'<span class="row-meta">{mb_html}{since_html}</span>' if (mb_html or since_html) else ''
+        items.append(
+            f'<li><div class="row">'
+            f'<span>{dp._badge(i18n.t("portal.learning.flood_active"), "risk")} '
+            f'<bdi>{escape(msg)}</bdi></span>'
+            f'{meta_html}</div></li>'
+        )
+    return (
+        f'<section class="panel urgent-banner" role="alert" aria-labelledby="flood-status-urgent">'
+        f'<h2 id="flood-status-urgent">{escape(i18n.t("portal.learning.flood_active"))}</h2>'
+        f'<ul class="rows">{"".join(items)}</ul></section>'
+    )
+
+
+def measured_v2_rows(measured: dict | None) -> list[tuple[str, str]]:
+    """Build localized (label, html) Quick-Check rows for Behavioral Profiling v2 signals."""
+    from . import i18n
+    if not isinstance(measured, dict) or not measured:
+        return []
+    codes = {str(c).strip() for c in (measured.get('signal_codes') or ()) if c}
+    rows: list[tuple[str, str]] = []
+
+    # 1. Callback phishing (TOAD) — never display raw phone numbers
+    cb = measured.get('callback_phishing')
+    if 'callback_phishing_candidate' in codes or (isinstance(cb, dict) and cb.get('matched')):
+        cb_chips: list[str] = []
+        if isinstance(cb, dict):
+            for cue in (cb.get('cue_hits') or ())[:3]:
+                if cue:
+                    cb_chips.append(f'<span class="chip">{escape(str(cue))}</span>')
+        tail = (' ' + ' '.join(cb_chips)) if cb_chips else ''
+        rows.append((
+            i18n.t('portal.measured.callback_label'),
+            dp._badge(i18n.t('portal.measured.callback_badge'), 'risk') + tail,
+        ))
+
+    # 2. Image / scanned PDF OCR links & lookalike domains (hosts only, never raw OCR text)
+    ocr_lookalikes = [str(h) for h in (measured.get('ocr_lookalike_domains') or ()) if h]
+    ocr_hosts = [str(h) for h in (measured.get('ocr_link_hosts') or ()) if h]
+    has_ocr_lk = 'ocr_lookalike_domain' in codes or bool(ocr_lookalikes)
+    has_ocr_link = 'ocr_link_host' in codes or bool(ocr_hosts)
+    if has_ocr_lk or has_ocr_link:
+        ocr_parts = [dp._badge(i18n.t('portal.measured.ocr_badge'), 'risk' if has_ocr_lk else 'warn')]
+        if has_ocr_lk:
+            ocr_parts.append(f'<span class="chip">{escape(_signal_label("ocr_lookalike_domain"))}</span>')
+        if has_ocr_link:
+            ocr_parts.append(f'<span class="chip">{escape(_signal_label("ocr_link_host"))}</span>')
+        shown_hosts: list[str] = []
+        for h in (*ocr_lookalikes, *ocr_hosts):
+            if h not in shown_hosts:
+                shown_hosts.append(h)
+            if len(shown_hosts) >= 3:
+                break
+        if shown_hosts:
+            ocr_parts.append('— ' + escape(', '.join(shown_hosts)))
+        rows.append((i18n.t('portal.measured.ocr_label'), ' '.join(ocr_parts)))
+
+    # 3. Composite behavioral drift
+    comp = measured.get('composite_drift')
+    if 'composite_behavioral_drift' in codes or (isinstance(comp, dict) and comp.get('drifted')):
+        comp_chips: list[str] = []
+        if isinstance(comp, dict):
+            for cue in (comp.get('cues') or comp.get('reasons') or ())[:4]:
+                if cue:
+                    comp_chips.append(f'<span class="chip">{escape(str(cue))}</span>')
+        tail = (' ' + ' '.join(comp_chips)) if comp_chips else ''
+        rows.append((
+            i18n.t('portal.measured.composite_label'),
+            dp._badge(i18n.t('portal.measured.composite_badge'), 'warn') + tail,
+        ))
+
+    # 4. Thread v2 anomalies (dormant revival, partial Cc drop, channel shift)
+    tp = measured.get('thread_pivot') if isinstance(measured.get('thread_pivot'), dict) else {}
+    thread_v2_codes: list[str] = []
+    for code, tp_key in (
+        ('thread_dormant_revival', 'dormant_revival'),
+        ('thread_partial_cc_drop', 'partial_cc_drop'),
+        ('thread_channel_shift', 'channel_shift'),
+    ):
+        if code in codes or tp.get(tp_key):
+            thread_v2_codes.append(code)
+    if thread_v2_codes:
+        t_badges = ' '.join(dp._badge(_signal_label(c), 'warn') for c in thread_v2_codes)
+        rows.append((i18n.t('portal.measured.thread_pivot_label'), t_badges))
+
+    # 5. First-time sensitive ask / mailbox ask surprise
+    ask_v2_codes = [
+        c for c in ('sender_first_time_sensitive_ask', 'mailbox_ask_surprise')
+        if c in codes
+    ]
+    if ask_v2_codes:
+        a_badges = ' '.join(dp._badge(_signal_label(c), 'warn') for c in ask_v2_codes)
+        rows.append((i18n.t('portal.measured.style_drift_label'), a_badges))
+
+    # 6. Buried security/financial alert during active mail flood
+    if 'flood_buried_alert_candidate' in codes or measured.get('flood_buried_alert'):
+        rows.append((
+            i18n.t('portal.learning.flood_active'),
+            dp._badge(_signal_label('flood_buried_alert_candidate'), 'risk'),
+        ))
+
+    return rows
+
+
+def measured_evidence_summary(d: dict, *, include_verdict: bool = False, include_gate: bool = False) -> str:
+    """Render Quick Checks Grid combining core dp._measured_summary with Behavioral Profiling v2 chips."""
+    from . import i18n
+    evidence = d.get('evidence') if isinstance(d, dict) else None
+    if isinstance(evidence, str):
+        import json
+        try:
+            evidence = json.loads(evidence)
+        except ValueError:
+            evidence = None
+    base_html = dp._measured_summary(d, include_verdict=include_verdict, include_gate=include_gate)
+    v2_rows = measured_v2_rows(evidence if isinstance(evidence, dict) else None)
+    if not v2_rows:
+        return base_html
+    extra_tiles = ''.join(
+        f'<div class="check-tile"><span class="check-tile-lbl">{escape(k)}</span>'
+        f'<div class="check-tile-val">{v}</div></div>'
+        for k, v in v2_rows
+    )
+    if base_html and '</div></section>' in base_html:
+        idx = base_html.rfind('</div></section>')
+        return base_html[:idx] + extra_tiles + base_html[idx:]
+    measured_title = i18n.t('decisions.measured_heading')
+    return (
+        f'<section class="panel measured" aria-label="{escape(measured_title)}">'
+        f'<h2>{escape(measured_title)}</h2>'
+        f'<div class="checks-grid">{extra_tiles}</div></section>'
+    )
+
+
 def _backfill_badge(status: str | None) -> str:
     from . import i18n
     key = (status or '').strip().lower()
@@ -102,6 +274,7 @@ def _short_measured_line(measured: dict | None) -> str:
     if not isinstance(measured, dict) or not measured:
         return i18n.t('portal.measured.none')
     bits: list[str] = []
+    codes = {str(c).strip() for c in (measured.get('signal_codes') or ()) if c}
     risk = measured.get('display_risk') or {}
     auth = risk.get('auth') or {}
     if any(auth.get(k) for k in ('spf', 'dkim', 'dmarc')):
@@ -116,10 +289,18 @@ def _short_measured_line(measured: dict | None) -> str:
         bits.append(i18n.t('portal.measured.sandbox_active_short'))
     elif measured.get('attachment_link_hosts'):
         bits.append(i18n.t('portal.measured.sandbox_links_short'))
+    if 'callback_phishing_candidate' in codes:
+        bits.append(i18n.t('portal.measured.callback_badge'))
+    if 'ocr_lookalike_domain' in codes or 'ocr_link_host' in codes:
+        bits.append(i18n.t('portal.measured.ocr_badge'))
+    if 'composite_behavioral_drift' in codes:
+        bits.append(i18n.t('portal.measured.composite_badge'))
     tp = measured.get('thread_pivot')
-    if isinstance(tp, dict) and (tp.get('cc_drop') or tp.get('participant_shift') or tp.get('ask_escalation')):
+    if (isinstance(tp, dict) and (tp.get('cc_drop') or tp.get('participant_shift') or tp.get('ask_escalation')
+                                  or tp.get('dormant_revival') or tp.get('partial_cc_drop'))) \
+            or ('thread_dormant_revival' in codes or 'thread_partial_cc_drop' in codes):
         bits.append(i18n.t('portal.measured.thread_pivot_short'))
-    if measured.get('style_drift'):
+    if measured.get('style_drift') or 'sender_first_time_sensitive_ask' in codes or 'mailbox_ask_surprise' in codes:
         bits.append(i18n.t('portal.measured.style_drift_short'))
     saas = measured.get('abused_saas_hosts')
     if isinstance(saas, list) and saas:
@@ -336,8 +517,8 @@ def mail_detail(row: dict, labels, selected: str) -> str:
         f'{summary_html}{reasons_html}{asks_html}</section>'
     )
 
-    # 3. Quick Checks Grid
-    measured_html = dp._measured_summary(
+    # 3. Quick Checks Grid (core measured checks + Behavioral Profiling v2 chips)
+    measured_html = measured_evidence_summary(
         {'model_verdict': row.get('verdict'), 'evidence': measured},
         include_verdict=False,
         include_gate=False,
@@ -395,8 +576,21 @@ def mail_detail(row: dict, labels, selected: str) -> str:
         att_types = [str(x) for x in (style_prof.get('typical_attach_types') or ()) if x][:5]
         if att_types:
             st_txt += ' · ' + i18n.t('portal.detail.style_attach', types=', '.join(att_types))
+        extra_chips: list[str] = []
+        raw_asks = style_prof.get('ask_counts')
+        if isinstance(raw_asks, dict) and raw_asks:
+            for ak, av in sorted(raw_asks.items(), key=lambda kv: (-float(kv[1] or 0), str(kv[0])))[:4]:
+                if float(av or 0) > 0:
+                    a_lbl = str(i18n.lookup('EXPLAIN_ASKS', str(ak), str(ak)))
+                    extra_chips.append(f'<span class="chip">{escape(a_lbl)} ({int(round(float(av)))})</span>')
+        raw_mf = style_prof.get('mailer_families')
+        if isinstance(raw_mf, dict) and raw_mf:
+            for mk, mv in sorted(raw_mf.items(), key=lambda kv: (-float(kv[1] or 0), str(kv[0])))[:3]:
+                if float(mv or 0) > 0:
+                    extra_chips.append(f'<span class="chip">{escape(str(mk))}</span>')
+        chips_tail = (' ' + ' '.join(extra_chips)) if extra_chips else ''
         sender_bits.append(
-            f'<dt>{escape(i18n.t("portal.detail.style_profile"))}</dt><dd>{escape(st_txt)}</dd>'
+            f'<dt>{escape(i18n.t("portal.detail.style_profile"))}</dt><dd>{escape(st_txt)}{chips_tail}</dd>'
         )
 
     infra = row.get('sender_infra') or []
@@ -460,6 +654,9 @@ def learning(
 ) -> str:
     from . import i18n, portal_read
     content = [_mailbox_switcher(labels, selected, weergave='leren', soort=kind, q=query)]
+    fb_html = flood_banner(data.get('flood_status'))
+    if fb_html:
+        content.append(fb_html)
     summary = data.get('summary') or {}
     p_tac = data.get('personal_tactics') or []
     pub_tac = data.get('public_tactics') or []
@@ -472,7 +669,7 @@ def learning(
     ]
     content.append('<div class="status-grid">' + ''.join(tiles) + '</div>')
 
-    # 1. Mailbox-profielen (Rank 6)
+    # 1. Mailbox-profielen (Rank 6 + Behavioral Profiling v2)
     profiles = data.get('profiles') or []
     if profiles:
         cards = []
@@ -483,11 +680,38 @@ def learning(
                 for k, v in sorted(langs.items(), key=lambda kv: -float(kv[1]))[:4]
             ) or f'<span class="muted">{escape(i18n.t("portal.learning.warming_up"))}</span>'
             cold_txt = f'{int(round(float(p["cold_rate"]) * 100))}%' if p.get('cold_rate') is not None else '—'
+            two_way_bit = ''
+            if p.get('two_way_ratio') is not None:
+                two_way_txt = f'{int(round(float(p["two_way_ratio"]) * 100))}%'
+                two_way_bit = f' · <strong>{escape(i18n.t("portal.learning.two_way"))}:</strong> {two_way_txt}'
+            arch_badge = _archetype_badge(p.get('derived_archetype'))
+            arch_line = (
+                f'<p><strong>{escape(i18n.t("portal.learning.archetype"))}:</strong> {arch_badge}</p>'
+                if arch_badge else ''
+            )
+            raw_intents = p.get('intent_dist') if isinstance(p.get('intent_dist'), dict) else {}
+            intent_pairs: list[tuple[str, float]] = []
+            for k, v in raw_intents.items():
+                try:
+                    fv = float(v)
+                except (TypeError, ValueError):
+                    continue
+                if fv > 0:
+                    intent_pairs.append((str(k), fv))
+            intent_pairs.sort(key=lambda kv: (-kv[1], kv[0]))
+            max_iv = max((v for _, v in intent_pairs), default=0.0)
+            tot_iv = sum(v for _, v in intent_pairs) if max_iv > 1.0 else 1.0
+            intent_chips = ' '.join(
+                f'<span class="chip">{escape(str(i18n.lookup("INTENTS", k, k)))} {int(round((v / tot_iv) * 100))}%</span>'
+                for k, v in intent_pairs[:3]
+            )
             doms = ' '.join(f'<span class="chip">{escape(d)}</span>' for d in (p.get('top_link_domains') or ())[:6])
             cards.append(
                 '<div class="panel">'
                 f'<h3>{dp.label(p["mailbox"])} <span class="row-meta">({int(p.get("window_days") or 90)}d · N={int(p.get("total_mails") or 0)})</span></h3>'
-                f'<p><strong>{escape(i18n.t("portal.learning.cold_contact"))}</strong> {cold_txt} · <strong>{escape(i18n.t("portal.learning.languages"))}</strong> {lang_chips}</p>'
+                + arch_line
+                + f'<p><strong>{escape(i18n.t("portal.learning.cold_contact"))}</strong> {cold_txt}{two_way_bit} · <strong>{escape(i18n.t("portal.learning.languages"))}</strong> {lang_chips}</p>'
+                + (f'<p><strong>{escape(i18n.t("portal.learning.top_intents"))}:</strong> {intent_chips}</p>' if intent_chips else '')
                 + (f'<p><strong>{escape(i18n.t("portal.learning.top_domains"))}</strong> {doms}</p>' if doms else '')
                 + '</div>'
             )

@@ -366,7 +366,12 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                  attachment_findings=None, extra_saas_domains=(),
                  tactic_rules=None,
                  trusted_link_hosts=None,
-                 trusted_sister_domains=None) -> dict:
+                 trusted_sister_domains=None,
+                 callback_signals=None,
+                 flood_buried_alert: bool = False,
+                 domain_known_link_domains=None,
+                 sender_ask_novel: bool = False,
+                 composite_drift=None) -> dict:
 
     sets = domain_sets(brands, brand_domains)
     ownership_sets = brand_domains if isinstance(brand_domains, Mapping) else sets
@@ -1013,7 +1018,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                         "related_domain": vlk,
                     })
 
-    # Phase 1: Thread structural pivots (Cc drop / participant shift).
+    # Phase 1 + v2: Thread structural pivots (Cc drop / partial Cc drop / dormant revival / participant shift / channel shift).
     if isinstance(thread_pivot, Mapping):
         if thread_pivot.get("cc_drop"):
             dropped = [str(c) for c in (thread_pivot.get("dropped_cc") or ()) if c]
@@ -1026,6 +1031,22 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
             hits.append(cc_msg)
             signal_codes.add("thread_cc_drop")
             raise_to("review", cc_msg)
+        if thread_pivot.get("partial_cc_drop"):
+            p_dropped = [str(c) for c in (thread_pivot.get("partial_dropped_cc") or ()) if c]
+            p_detail = (
+                f"CC-deelnemers deels weggevallen ({', '.join(p_dropped[:3])}) bij gevoelige vraag"
+                if p_dropped else "CC-deelnemers deels weggevallen bij gevoelige vraag"
+            )
+            pcc_msg = f"thread-afwijking: {p_detail}"
+            hits.append(pcc_msg)
+            signal_codes.add("thread_partial_cc_drop")
+            raise_to("review", pcc_msg)
+        if thread_pivot.get("dormant_revival"):
+            days_int = int(round(float(thread_pivot.get("dormant_days") or 0.0)))
+            dr_msg = f"thread-afwijking: slapende thread heropend na {days_int} dagen met link, bijlage of gevoelige vraag"
+            hits.append(dr_msg)
+            signal_codes.add("thread_dormant_revival")
+            raise_to("review", dr_msg)
         if thread_pivot.get("participant_shift"):
             detail = (
                 thread_pivot.get("participant_shift_summary")
@@ -1036,6 +1057,9 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
             hits.append(ps_msg)
             signal_codes.add("thread_participant_shift")
             raise_to("review", ps_msg)
+        if thread_pivot.get("thread_channel_shift"):
+            hits.append("thread-observatie: eerste link of bijlage in voorheen puur tekstuele thread")
+            signal_codes.add("thread_channel_shift")
 
     # Phase 1: Per-sender style drift.
     if isinstance(style_drift, Mapping) and style_drift.get("drifted"):
@@ -1045,7 +1069,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
         signal_codes.add("sender_style_drift")
         raise_to("review", sd_msg)
 
-    # Phase 4: Deep offline sandbox findings (PDF URI annotations, SVG scripts/links, ICS links, Office remote templates).
+    # Phase 4: Deep offline sandbox findings (PDF URI annotations, SVG scripts/links, ICS links, Office remote templates, OCR).
     att_findings = attachment_findings if isinstance(attachment_findings, Mapping) else {}
     att_active = [
         item for item in (att_findings.get("active_content") or ())
@@ -1095,6 +1119,42 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
         else:
             att_link_hosts_ext.append(h_clean)
 
+    # Offline Tesseract OCR hosts from images / scanned PDFs.
+    ocr_hosts_external: list[str] = []
+    ocr_lookalike_domains: list[str] = []
+    for raw_h in (att_findings.get("ocr_link_hosts") or ()):
+        h_raw = str(raw_h or "").strip(".").lower()
+        if not h_raw:
+            continue
+        h_ascii = ascii_host(h_raw) or h_raw
+        lk_ocr = lookalike(h_ascii, brand_domains) or lookalike(h_raw, brand_domains)
+        if lk_ocr:
+            if h_ascii not in ocr_lookalike_domains:
+                ocr_lookalike_domains.append(h_ascii)
+            signal_codes.add("ocr_lookalike_domain")
+            hard_msg = f"OCR lookalike-domein in afbeelding/bijlage ({h_ascii} lijkt op {lk_ocr})"
+            hits.append(hard_msg)
+            mark_hard(hard_msg)
+            raise_to("suspicious", hard_msg)
+        elif "xn--" in h_ascii or "xn--" in h_raw:
+            if h_ascii not in ocr_lookalike_domains:
+                ocr_lookalike_domains.append(h_ascii)
+            signal_codes.add("ocr_lookalike_domain")
+            hard_msg = f"OCR punycode-domein in afbeelding/bijlage ({h_ascii})"
+            hits.append(hard_msg)
+            mark_hard(hard_msg)
+            raise_to("suspicious", hard_msg)
+        h_reg = registrable_domain(h_ascii)
+        if not (sender_reg and h_reg == sender_reg):
+            if h_ascii not in ocr_hosts_external:
+                ocr_hosts_external.append(h_ascii)
+
+    if ocr_hosts_external and not bulk_val and not is_human_trusted and not is_own_auth:
+        ocr_msg = "externe link in afbeelding/gescande bijlage (OCR): " + ", ".join(ocr_hosts_external[:3])
+        hits.append(ocr_msg)
+        signal_codes.add("ocr_link_host")
+        raise_to("review", ocr_msg)
+
     if att_link_hosts_ext and not bulk_val and not is_human_trusted and not is_own_auth:
         att_msg = "externe link in bijlage: " + ", ".join(att_link_hosts_ext[:3])
         hits.append(att_msg)
@@ -1108,18 +1168,18 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
             hits.append(sh_msg)
             raise_to("review", sh_msg)
 
-    # Phase 1 + Phase 4: Abused SaaS hosting novelty (Links + QR hosts + attachment link hosts, excluding first-party & known).
+    # Phase 1 + Phase 4: Abused SaaS hosting novelty (Links + QR hosts + attachment & OCR link hosts, excluding first-party & known).
     all_saas_links = extract_links(msg, max_links, include_plain=True)
     saas_raw = abused_saas_hosts(
         all_saas_links,
-        list(qr_hosts or ()) + att_link_hosts_ext,
+        list(qr_hosts or ()) + att_link_hosts_ext + ocr_hosts_external,
         extra_domains=extra_saas_domains or (),
     )
     saas_novel: list[str] = []
     if saas_raw and not bulk_val and not is_human_trusted and not is_own_auth:
         known_link_doms = {
             registrable_domain(str(d))
-            for d in (sender_known_link_domains or ())
+            for d in (*(sender_known_link_domains or ()), *(domain_known_link_domains or ()))
             if d and registrable_domain(str(d))
         }
         for sh in saas_raw:
@@ -1140,7 +1200,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
             signal_codes.add("abused_saas_novelty")
             raise_to("review", hits[-1])
 
-    # Phase 4: Declarative community tactic pack evaluation (soft signals only; ReDoS-free).
+    # Phase 4 + v2: Declarative community tactic pack evaluation (soft signals only; ReDoS-free).
     community_tactic_hits: list[dict] = []
     if tactic_rules and not bulk_val and not is_human_trusted and not is_own_auth:
         from . import detection_packs as _dp
@@ -1149,13 +1209,16 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
             for part in msg.walk()
             if not part.is_multipart() and part.get_filename() and "." in str(part.get_filename())
         })
-        ext_link_present = bool(att_link_hosts_ext or qr_hosts_external or any(
+        ext_link_present = bool(att_link_hosts_ext or qr_hosts_external or ocr_hosts_external or any(
             (urlparse(str(l.get("href") or "")).hostname or "")
             and registrable_domain(urlparse(str(l.get("href") or "")).hostname or "") != sender_reg
             for l in all_saas_links
             if isinstance(l, Mapping) and l.get("href")
         ))
         body_text = body_analysis(msg, 4000).get("text") or ""
+        ocr_snippet = str(att_findings.get("ocr_text_excerpt") or "")[:2000]
+        if ocr_snippet:
+            body_text = (body_text + "\n" + ocr_snippet)[:6000]
         matched_rules = _dp.evaluate_tactic_rules(
             tactic_rules,
             subject=facts.get("subject") or "",
@@ -1164,13 +1227,63 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
             abused_saas=saas_raw,
             attachment_exts=att_exts,
         )
-        if matched_rules and (first_contact or new_sender or maturity_tier in ("cold", "inbound_only", "fresh_two_way", "dormant")):
+        mature_vec_unlock = bool(
+            maturity_tier == "mature_two_way"
+            and (sender_ask_novel or saas_novel or att_link_hosts_ext or ocr_hosts_external)
+        )
+        if matched_rules and (
+            first_contact
+            or new_sender
+            or maturity_tier in ("cold", "inbound_only", "fresh_two_way", "dormant")
+            or mature_vec_unlock
+        ):
             for mr in matched_rules[:3]:
                 community_tactic_hits.append(mr)
                 t_msg = f"bekend aanvalspatroon ({mr['id']}): {mr['description']}"
                 hits.append(t_msg)
                 signal_codes.add("community_tactic_match")
                 raise_to("review", t_msg)
+
+    # Behavioral Profiling v2: Linkless callback phishing (TOAD) — soft review, zero raw phone storage.
+    callback_hit_meta: dict | None = None
+    if (
+        isinstance(callback_signals, Mapping)
+        and callback_signals.get("matched")
+        and not bulk_val
+        and not is_human_trusted
+        and not is_own_auth
+        and (
+            first_contact
+            or new_sender
+            or maturity_tier in (None, "cold", "inbound_only", "fresh_two_way", "dormant")
+        )
+    ):
+        cb_cues = [str(c) for c in (callback_signals.get("cue_hits") or ())[:4] if c]
+        cb_msg = "vermoedelijke terugbel-phishing zonder externe links" + (
+            f" ({', '.join(cb_cues[:3])})" if cb_cues else ""
+        )
+        hits.append(cb_msg)
+        signal_codes.add("callback_phishing_candidate")
+        raise_to("review", cb_msg)
+        callback_hit_meta = {
+            "matched": True,
+            "zero_external_links": bool(callback_signals.get("zero_external_links")),
+            "phone_count": int(callback_signals.get("phone_count") or 0),
+            "cue_hits": cb_cues,
+        }
+
+    # Behavioral Profiling v2: Security/financial alert arriving during an active email-bombing flood.
+    if flood_buried_alert:
+        fb_msg = "beveiligings- of bankmelding tijdens actieve mailvloed"
+        hits.append(fb_msg)
+        signal_codes.add("flood_buried_alert_candidate")
+        raise_to("review", fb_msg)
+
+    # Behavioral Profiling v2: Composite weak behavioral drift (observation-only; Investigator-first).
+    if isinstance(composite_drift, Mapping) and composite_drift.get("composite_triggered"):
+        cues = [str(c) for c in (composite_drift.get("weak_cues") or ())[:4] if c]
+        hits.append(f"gecombineerde gedragsafwijking (observatie): {', '.join(cues)}")
+        signal_codes.add("composite_behavioral_drift")
 
     result = {**display, "relation_kind": rel_kind,
             "facts": facts, "auth": auth, "hits": hits, "hard_hits": hard_hits,
@@ -1194,6 +1307,9 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
     if att_active: result['attachment_active_content'] = att_active
     if community_tactic_hits: result['community_tactic_hits'] = community_tactic_hits
     if link_mismatch_hosts: result['link_mismatch_hosts'] = link_mismatch_hosts[:5]
+    if ocr_hosts_external: result['ocr_link_hosts'] = ocr_hosts_external
+    if ocr_lookalike_domains: result['ocr_lookalike_domains'] = ocr_lookalike_domains
+    if callback_hit_meta: result['callback_phishing'] = callback_hit_meta
 
     from .policy import is_high_confidence_hard
     vt_flagged_hosts = {
@@ -1268,6 +1384,16 @@ CALIBRATION_SIGNAL_CODES = frozenset({
     "weaponized_attachment_active_content",
     "attachment_external_link",
     "community_tactic_match",
+    "thread_dormant_revival",
+    "thread_partial_cc_drop",
+    "thread_channel_shift",
+    "composite_behavioral_drift",
+    "sender_first_time_sensitive_ask",
+    "mailbox_ask_surprise",
+    "callback_phishing_candidate",
+    "flood_buried_alert_candidate",
+    "ocr_lookalike_domain",
+    "ocr_link_host",
 })
 
 
@@ -1303,6 +1429,16 @@ def extract_signal_tags(evidence) -> set[str]:
     # Language-independent structured evidence keys (work in both new and legacy rows).
     if evidence.get("qr_hosts"):
         tags.add("qr_link")
+    if evidence.get("ocr_lookalike_domains"):
+        tags.add("ocr_lookalike_domain")
+    if evidence.get("ocr_link_hosts"):
+        tags.add("ocr_link_host")
+    if isinstance(evidence.get("callback_phishing"), dict) and evidence["callback_phishing"].get("matched"):
+        tags.add("callback_phishing_candidate")
+    if evidence.get("flood_buried_alert"):
+        tags.add("flood_buried_alert_candidate")
+    if isinstance(evidence.get("composite_drift"), dict) and evidence["composite_drift"].get("composite_triggered"):
+        tags.add("composite_behavioral_drift")
     if evidence.get("attachment_active_content"):
         tags.add("weaponized_attachment_active_content")
     if evidence.get("attachment_link_hosts"):

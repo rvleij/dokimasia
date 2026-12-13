@@ -98,7 +98,11 @@ def _safe_raise(reason):
         r'|(?<=; )[0-9]+(?=× )'
         r'|(?<=de )[0-9]+(?= eerdere vastgelegde berichten)'
         r'|(?<=the )[0-9]+(?= previously recorded messages)'
-        r'|(?<=die )[0-9]+(?= zuvor erfassten Nachrichten)',
+        r'|(?<=die )[0-9]+(?= zuvor erfassten Nachrichten)'
+        r'|(?<=dormant thread revived after )[0-9]+(?=d )'
+        r'|(?<=slapende thread heropend na )[0-9]+(?=d )'
+        r'|(?<=ruhender Thread nach )[0-9]+(?=T )'
+        r'|(?<=\()[0-9]+(?=x\), (?:now|nu|jetzt) )',
         '', reason)
     if (not all(c.isalpha() or c in " -'’.,!?():;/×–—" for c in checked)
             or '://' in checked or re.search(r'\b(?:EUR|USD|GBP|euro|dollar|iban)\b', checked, re.I)):

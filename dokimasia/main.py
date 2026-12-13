@@ -309,6 +309,8 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
         attachment_accounts, attachment_coverage, qr_hosts, attachment_findings = attachment_text.inspect_attachments(msg)
     if not _deep_attachment_sandbox_enabled():
         attachment_findings = empty_att_findings
+    ocr_excerpt = str(attachment_findings.get('ocr_text_excerpt') or '')
+    ocr_link_hosts = list(attachment_findings.get('ocr_link_hosts') or ())
     body_accounts: dict[str, dict] = {}
     for part_text in (body_info["plain"], body_info["html"]):
         for item in bills.extract_body_ibans(part_text):
@@ -381,22 +383,41 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
     candidates = brand_candidates.eligible(msg, vt=vt, **gate_args)
     link_hosts_local = [h for h in (urlparse(l["href"]).hostname for l in links) if h]
     att_link_hosts_all = list(attachment_findings.get('link_hosts') or ())
-    pub_intel = public_intel.check_local(store, domain, link_hosts_local + list(qr_hosts) + att_link_hosts_all)
+    pub_intel = public_intel.check_local(
+        store, domain, link_hosts_local + list(qr_hosts) + att_link_hosts_all + ocr_link_hosts,
+    )
     from . import tone as tone_mod
     from . import conversation as conv_mod
+    from . import campaign_metadata as campaign_mod
     established_contact = bool(known["heard_from"] >= 3 or known["sent_to"] >= 1)
+    # P0 anti-poisoning: always read-only pre-verdict; record_sender_infra runs post-verdict on safe+auth mail.
     infra_drift = tone_mod.check_and_record(
         store, cfg.imap.mailbox, facts["from_addr"], msg, body,
-        facts=facts, established=established_contact, dry_run=dry_run)
+        facts=facts, established=established_contact, dry_run=True)
     domain_peer = tone_mod.domain_peer_line(
         store, cfg.imap.mailbox, facts["from_addr"], domain,
         is_new_sender=not (known["heard_from"] or known["sent_to"]))
+    mb_prof = tone_mod.load_mailbox_profile(store, cfg.imap.mailbox)
     mb_profile = tone_mod.mailbox_profile_line(store, cfg.imap.mailbox)
     cc_list = features.cc_addrs(msg)
     hidden_content = features.detect_hidden_content(msg)
+    has_ext_links_pre = bool(
+        att_link_hosts_all
+        or ocr_link_hosts
+        or qr_hosts
+        or any(h and features.registrable_domain(h) != domain for h in link_hosts_local)
+    )
+    has_attachments_pre = bool(
+        attachments or any(part.get_content_disposition() == 'attachment' for part in msg.walk())
+    )
+    trusted_link_hosts = store.trusted_link_hosts() if hasattr(store, 'trusted_link_hosts') else frozenset()
+    trusted_sister_domains = store.trusted_sister_domains() if hasattr(store, 'trusted_sister_domains') else frozenset()
     identity_ctx = None
     style_drift = None
+    domain_style = None
     thread_pivot = None
+    composite_drift = None
+    style_feats: dict = {}
     if _conversation_profiles_enabled():
         identity_ctx = conv_mod.lookup_identity_context(
             store, cfg.imap.mailbox,
@@ -409,18 +430,64 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
             facts=facts, links=links, attachments=attachments,
             established=established_contact, dry_run=True,
         )
+        style_feats = (style_drift or {}).get("features") or conv_mod.extract_style_features(
+            msg, body, links, attachments, facts=facts, mailbox=cfg.imap.mailbox,
+        )
+        domain_style = conv_mod.check_and_update_domain_style(
+            store, cfg.imap.mailbox, domain, style_feats,
+            dmarc_pass=bool(auth.get("dmarc") == "pass"), dry_run=True,
+        )
         thread_pivot = conv_mod.evaluate_thread_pivot(
             store, cfg.imap.mailbox,
             refs=refs, subject_key_text=subj_key,
             from_addr=facts["from_addr"], from_domain=domain,
             reply_to_domain=facts["reply_domain"], cc_addrs=cc_list,
             is_reply=is_reply,
+            has_external_links=has_ext_links_pre,
+            has_attachments=has_attachments_pre,
+        )
+        composite_drift = conv_mod.evaluate_composite_drift(
+            (style_drift or {}).get("prior_profile"),
+            (domain_style or {}).get("prior_profile"),
+            style_feats,
+            established=established_contact,
+            thread_pivot=thread_pivot,
+            trusted_link_hosts=[h for s, h in trusted_link_hosts if s == domain],
+            sender_domain=domain,
+            is_bulk=bool(features.bulk_reason(msg)),
         )
     sender_known_links = (style_drift or {}).get("known_link_domains")
+    domain_known_links = (domain_style or {}).get("known_link_domains")
     extra_saas_domains, runtime_tactic_rules = _load_runtime_detection_packs(cfg)
-    trusted_link_hosts = store.trusted_link_hosts() if hasattr(store, 'trusted_link_hosts') else frozenset()
-    trusted_sister_domains = store.trusted_sister_domains() if hasattr(store, 'trusted_sister_domains') else frozenset()
-    def rule_signals(*, benign_shape=False, drop_review_shape=False):
+    arrival_time = time.time()
+    flood = campaign_mod.evaluate_mailbox_flood(
+        store, cfg.imap.mailbox,
+        now=arrival_time,
+        baseline_p95=(mb_prof or {}).get("distinct_senders_15m_p95"),
+        write=not dry_run,
+    )
+    flood_buried_alert = bool(
+        flood.get("flood_active")
+        and features.is_security_or_financial_alert(
+            str(msg.get("Subject", "")), body, from_domain=domain, brand_domains=brand_sets,
+        )
+    )
+    callback_signals = features.extract_callback_signals(
+        body, links, sender_domain=domain, extra_text=ocr_excerpt,
+    )
+    is_cold_pre = not (known["heard_from"] or known["sent_to"])
+    pre_mb_surprise = tone_mod.evaluate_mailbox_surprise(
+        mb_prof, asks_for={},
+        attach_types=style_feats.get("attach_types") or (),
+        is_cold=is_cold_pre,
+        has_external_links=has_ext_links_pre,
+    )
+    mb_surprise_line = ""
+    if pre_mb_surprise.get("low_surprise_support"):
+        from . import i18n as _i18n_pre
+        mb_surprise_line = _i18n_pre.t("tone.mailbox_low_surprise")
+    sender_ask_novel = False
+    def rule_signals(*, benign_shape=False, drop_review_shape=False, ask_novel=None):
         return sigmod.rule_signals(msg, brands=cfg.brands.names, brand_domains=brand_sets,
                               authserv=cfg.imap.authserv_id, history_hits=known["heard_from"],
                               sent_to=known["sent_to"], thread_level=thread_level,
@@ -437,15 +504,19 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
                               identity_ctx=identity_ctx, thread_pivot=thread_pivot,
                               style_drift=style_drift, hidden_content=hidden_content,
                               sender_known_link_domains=sender_known_links,
+                              domain_known_link_domains=domain_known_links,
                               attachment_findings=attachment_findings,
                               extra_saas_domains=extra_saas_domains,
                               tactic_rules=runtime_tactic_rules,
                               trusted_link_hosts=trusted_link_hosts,
-                              trusted_sister_domains=trusted_sister_domains)
+                              trusted_sister_domains=trusted_sister_domains,
+                              callback_signals=callback_signals,
+                              flood_buried_alert=flood_buried_alert,
+                              sender_ask_novel=sender_ask_novel if ask_novel is None else bool(ask_novel),
+                              composite_drift=composite_drift)
 
     sig = rule_signals()
     from .campaign_metadata import coarse_shape
-    arrival_time = time.time()
     anomaly = store.correspondent_anomalies(facts['from_addr'], message_id, now=arrival_time)
     shared = store.campaign_metadata(facts['from_domain'], coarse_shape(msg),
                                      message_id, now=arrival_time)
@@ -482,7 +553,8 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
     if isinstance(store, Store):
         from . import tactic_memory
         if tactic_memory.should_lookup(facts=facts, signals=sig, personal_score=personal_score,
-                                       own_domain=own_domain(cfg)):
+                                       own_domain=own_domain(cfg), thread_pivot=thread_pivot,
+                                       composite_drift=composite_drift):
             q_text = tactic_memory.build_query_text(
                 facts=facts, subject=str(msg.get("Subject", "")), body=body,
                 signals=sig, personal_score=personal_score)
@@ -499,11 +571,45 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
                                    relation=relation, brand_domains=brand_sets,
                                    tactics=tactic_matches, thread_history=thread_hist,
                                    domain_peer=domain_peer, mailbox_profile=mb_profile,
-                                   domain_relation=domain_relation)
+                                   domain_relation=domain_relation,
+                                   mailbox_surprise_line=mb_surprise_line,
+                                   composite_drift=composite_drift,
+                                   ocr_excerpt=ocr_excerpt)
     api_key = classify.api_key_from_env(cfg.llm.key_env)
     verdict = classify.call(cfg.llm, prompt, api_key)
     if thread_pivot is not None:
         thread_pivot = conv_mod.apply_ask_escalation(thread_pivot, verdict.asks_for)
+    mailbox_surprise = tone_mod.evaluate_mailbox_surprise(
+        mb_prof,
+        asks_for=verdict.asks_for,
+        attach_types=style_feats.get("attach_types") or (),
+        is_cold=is_cold_pre,
+        has_external_links=has_ext_links_pre,
+    )
+    _s_prior = (style_drift or {}).get("prior_profile") or {}
+    _d_prior = (domain_style or {}).get("prior_profile") or {}
+    sender_prior_asks = _s_prior.get("ask_counts") if isinstance(_s_prior, dict) else {}
+    domain_prior_asks = _d_prior.get("ask_counts") if isinstance(_d_prior, dict) else {}
+    style_sample_n = int((style_drift or {}).get("sample_n") or 0)
+    _verdict_sens = [k for k in investigator_mod.SENSITIVE_ASKS if (verdict.asks_for or {}).get(k)]
+    sender_ask_novel = bool(
+        _verdict_sens
+        and style_sample_n >= 5
+        and any(
+            max(float((sender_prior_asks or {}).get(k) or 0.0), float((domain_prior_asks or {}).get(k) or 0.0)) < 0.5
+            for k in _verdict_sens
+        )
+    )
+    _need_post_verdict_sig = bool(
+        (thread_pivot and (
+            (thread_pivot.get("partial_cc_drop") and "thread_partial_cc_drop" not in (sig.get("signal_codes") or ()))
+            or (thread_pivot.get("dormant_revival") and "thread_dormant_revival" not in (sig.get("signal_codes") or ()))
+        ))
+        or (sender_ask_novel and (identity_ctx or {}).get("maturity_tier") == "mature_two_way")
+    )
+    if _need_post_verdict_sig:
+        sig = rule_signals(ask_novel=sender_ask_novel)
+        add_context(sig)
     pg_review = isinstance(store, Store) and not dry_run and cfg.actions.mode != 'dark'
     profile = learning = match = None
     indicators = []
@@ -664,6 +770,12 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
             verdict=verdict, signals=sig, decision=decision,
             identity_ctx=identity_ctx, thread_pivot=thread_pivot,
             style_drift=style_drift, infra_drift=infra_drift, payment=payment,
+            mailbox_surprise=mailbox_surprise,
+            composite_drift=composite_drift,
+            sender_prior_asks=sender_prior_asks,
+            domain_prior_asks=domain_prior_asks,
+            style_sample_n=style_sample_n,
+            flood_buried_alert=flood_buried_alert,
         )
         if inv_gate.get('investigate'):
             inv_uv = investigator_worker.can_enqueue(store, cfg.imap.mailbox)
@@ -675,6 +787,7 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
         and inv_gate.get('investigate')
         and inv_gate.get('hold_alert')
         and not payment.get('changed')
+        and not flood_buried_alert
         and not learned_spam
     )
     investigated = (isinstance(store, Store) and cfg.actions.mode != 'dark'
@@ -725,6 +838,7 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
                 infra_drift=infra_drift,
                 style_drift=style_drift,
                 thread_pivot=thread_pivot,
+                composite_drift=composite_drift,
                 imap_context=imap_ctx,
             )
             so_key = api_key
@@ -825,6 +939,10 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
         ev_codes.add('off_channel')
     if report and report.get('rdap_young'):
         ev_codes.add('rdap_young')
+    if mailbox_surprise and mailbox_surprise.get('high_surprise'):
+        ev_codes.add('mailbox_ask_surprise')
+    if sender_ask_novel and (identity_ctx or {}).get('maturity_tier') == 'mature_two_way':
+        ev_codes.add('sender_first_time_sensitive_ask')
     for m in (tactic_matches or ()):
         if isinstance(m, dict):
             ev_codes.add('public_tactic_memory' if m.get('public') else 'tactic_memory')
@@ -878,10 +996,28 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
             'reasons': style_drift.get('reasons') or [],
             'summary': style_drift.get('summary') or '',
         }
-    if thread_pivot and (thread_pivot.get('cc_drop') or thread_pivot.get('participant_shift')
+    if composite_drift and composite_drift.get('composite_triggered'):
+        _cues = list(composite_drift.get('weak_cues') or ())
+        evidence['composite_drift'] = {
+            'weak_cues': _cues,
+            'cues': _cues,
+            'weak_count': int(composite_drift.get('weak_count') or 0),
+            'composite_triggered': True,
+            'drifted': True,
+            'summary': composite_drift.get('summary') or '',
+        }
+    if mailbox_surprise and (mailbox_surprise.get('high_surprise') or mailbox_surprise.get('low_surprise_support')):
+        evidence['mailbox_surprise'] = dict(mailbox_surprise)
+    if thread_pivot and (thread_pivot.get('cc_drop') or thread_pivot.get('partial_cc_drop')
+                         or thread_pivot.get('dormant_revival') or thread_pivot.get('thread_channel_shift')
+                         or thread_pivot.get('participant_shift')
                          or thread_pivot.get('ask_escalation')):
         evidence['thread_pivot'] = {
             'cc_drop': bool(thread_pivot.get('cc_drop')),
+            'partial_cc_drop': bool(thread_pivot.get('partial_cc_drop')),
+            'dormant_revival': bool(thread_pivot.get('dormant_revival')),
+            'dormant_days': float(thread_pivot.get('dormant_days') or 0.0),
+            'channel_shift': bool(thread_pivot.get('thread_channel_shift')),
             'participant_shift': bool(thread_pivot.get('participant_shift')),
             'ask_escalation': bool(thread_pivot.get('ask_escalation')),
             'reasons': list(thread_pivot.get('reasons') or ()),
@@ -903,6 +1039,16 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
         evidence['qr_hosts'] = list(sig['qr_hosts_external'])
     if sig.get('qr_hosts_first_party'):
         evidence['qr_hosts_first_party'] = list(sig['qr_hosts_first_party'])
+    if sig.get('ocr_link_hosts'):
+        evidence['ocr_link_hosts'] = list(sig['ocr_link_hosts'])
+    if sig.get('ocr_lookalike_domains'):
+        evidence['ocr_lookalike_domains'] = list(sig['ocr_lookalike_domains'])
+    if attachment_findings.get('ocr_used'):
+        evidence['ocr_used'] = True
+    if sig.get('callback_phishing'):
+        evidence['callback_phishing'] = dict(sig['callback_phishing'])
+    if flood_buried_alert:
+        evidence['flood_buried_alert'] = True
     if sig.get('attachment_link_hosts_external'):
         evidence['attachment_link_hosts'] = list(sig['attachment_link_hosts_external'])
     if sig.get('attachment_active_content'):
@@ -929,6 +1075,40 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
             }
             for m in tactic_matches[:5]
         ]
+    if style_feats:
+        _ev_auth = sig.get('auth') or {}
+        evidence['style_snapshot'] = {
+            'link_domains': list(style_feats.get('link_domains') or ())[:10],
+            'attach_types': list(style_feats.get('attach_types') or ())[:10],
+            'asks': [k for k, v in sorted((verdict.asks_for or {}).items()) if v],
+            'mailer_family': str(style_feats.get('mailer_family') or 'unknown'),
+            'utc_hour': style_feats.get('utc_hour'),
+            'dkim_domain': str(style_feats.get('dkim_domain') or ''),
+            'dkim_selector': str(style_feats.get('dkim_selector') or ''),
+            'relay_domain': str(style_feats.get('relay_domain') or ''),
+            'from_domain': str(facts.get('from_domain') or ''),
+            'registrable_domain': str(domain or ''),
+            'dmarc_pass': bool(_ev_auth.get('dmarc') == 'pass'),
+        }
+    if (decision.level == 1 and not sig.get('hard')
+            and (sig.get('auth') or {}).get('dmarc') != 'fail'
+            and not (thread_pivot or {}).get('participant_shift')):
+        evidence['thread_turn_snapshot'] = {
+            'message_id': message_id,
+            'refs': list(refs or ())[:10],
+            'subject_key_text': subj_key[:120],
+            'from_addr': facts['from_addr'],
+            'reply_to_domain': facts['reply_domain'],
+            'cc_addrs': list(cc_list or ())[:10],
+            'asks_for': dict(verdict.asks_for or {}),
+            'initiated_by': (
+                'user_sent' if (thread_pivot or {}).get('initiated_by') == 'user_sent' else 'external'
+            ),
+            'has_external_links': bool(has_ext_links_pre),
+            'has_attachments': bool(has_attachments_pre),
+            'dmarc': str((sig.get('auth') or {}).get('dmarc') or ''),
+            'participant_shift': False,
+        }
     evidence['contact_assessment'] = contact
     if contact['first_contact'] and contact['kind'] == 'A' and decision.action == 'none':
         evidence['contact_assessment']['note'] = 'eerste contact, geen verder signaal'
@@ -975,6 +1155,7 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
 
     store.observe_payment(payment, body)
     store._write('BEGIN' if hasattr(store, 'dsn') else 'BEGIN IMMEDIATE')
+    flood_suppress_push = False
     try:
         if isinstance(store, Store) and (pilot or decision.bill or decision.alert):
             # The portal takes the sender lock before the source row lock.
@@ -1046,6 +1227,9 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
                     brand_verified=brand_verified,
                     bill_warning=(bill_warning[1] if bill_warning else None),
                     refs=refs, subject_key_text=subj_key,
+                    composite_drift=composite_drift,
+                    mailbox_surprise=mailbox_surprise,
+                    ocr_link_hosts=sig.get('ocr_link_hosts') or ocr_link_hosts,
                 )
                 inv_job_id = investigator_worker.enqueue_job(
                     store,
@@ -1061,10 +1245,26 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
                     payload=inv_payload,
                     in_transaction=True,
                 )
+        _maturity_now = (identity_ctx or {}).get('maturity_tier') or (
+            'cold' if is_cold_pre else 'inbound_only'
+        )
+        flood_suppress_push = bool(
+            flood.get('flood_active')
+            and not flood_buried_alert
+            and not bill_warning
+            and not payment.get('changed')
+            and not sig.get('hard')
+            and decision.level == 1
+            and _maturity_now in ('cold', 'inbound_only')
+        )
+        if flood_suppress_push:
+            evidence['flood_suppressed_push'] = True
         store.record_decision_evidence(uid, evidence)
         lowered = bool(report and report.get('outcome') == 'verlaagd')
         held_ok = bool(hold_phase1 and inv_job_id is not None and not bill_warning)
-        send_notice = False if held_ok else bool(bill_warning or (decision.alert and (report or cfg.actions.mode != 'dark' or blocked_alert)))
+        send_notice = False if (held_ok or flood_suppress_push) else bool(
+            bill_warning or (decision.alert and (report or cfg.actions.mode != 'dark' or blocked_alert))
+        )
         profile_decision = None
         if pilot:
             from psycopg2.extras import RealDictCursor
@@ -1089,12 +1289,16 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
                     want_card=bool((decision.action != 'none' and not lowered) or send_notice),
                     may_flag=bool(cfg.actions.flag_review and cfg.actions.mode != 'dark'),
                     may_move=bool(cfg.actions.mode == 'move' and cfg.folders.review in KNOWN_QUARANTINE_FOLDERS))
+        if flood.get('should_alert') and flood.get('alert_text'):
+            store.add_alert('high', flood['alert_text'])
         if send_notice:
             emit_alert(bill_warning=bill_warning)
         store._write('COMMIT')
     except BaseException:
         store._write('ROLLBACK')
         raise
+    if flood_suppress_push:
+        campaign_mod.increment_flood_suppressed(store, cfg.imap.mailbox)
     if inv_job_id is not None and investigator_wake is not None:
         investigator_wake.set()
     if not pilot and report and decision.action == 'flag_only':
@@ -1120,23 +1324,41 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
             if applied or stamp is not None:
                 store.note_own_domain_floor(thread_keys, raised_at=stamp)
 
+    _auth_dict = sig.get("auth") or {}
+    _auth_ok = bool(
+        _auth_dict.get("dmarc") == "pass"
+        or _auth_dict.get("dkim") == "pass"
+        or _auth_dict.get("local_submission")
+        or _auth_dict.get("local_mta_injected")
+    )
+    if not dry_run and decision.level == 0 and not sig.get("hard") and verdict.verdict == "safe" and _auth_ok:
+        # P0 anti-poisoning: record sender_infra only post-verdict on safe + authenticated mail.
+        try:
+            tone_mod.record_sender_infra(
+                store, cfg.imap.mailbox, facts["from_addr"], msg, body, facts=facts,
+            )
+        except Exception as exc:
+            log.warning('sender_infra update unavailable: %s', type(exc).__name__)
+
     if not dry_run and _conversation_profiles_enabled():
-        _auth_dict = sig.get("auth") or {}
-        _auth_ok = bool(
-            _auth_dict.get("dmarc") == "pass"
-            or _auth_dict.get("dkim") == "pass"
-            or _auth_dict.get("local_submission")
-            or _auth_dict.get("local_mta_injected")
-        )
         if decision.level == 0 and not sig.get("hard") and verdict.verdict == "safe" and _auth_ok:
             try:
                 conv_mod.check_and_update_sender_style(
                     store, cfg.imap.mailbox, facts["from_addr"], msg, body,
                     facts=facts, links=links, attachments=attachments,
+                    asks_for=verdict.asks_for, intent=verdict.category,
                     established=established_contact, dry_run=False,
                 )
             except Exception as exc:
                 log.warning('sender_style_profile update unavailable: %s', type(exc).__name__)
+            if _auth_dict.get("dmarc") == "pass":
+                try:
+                    conv_mod.check_and_update_domain_style(
+                        store, cfg.imap.mailbox, domain, style_feats,
+                        asks_for=verdict.asks_for, dmarc_pass=True, dry_run=False,
+                    )
+                except Exception as exc:
+                    log.warning('domain_style_profile update unavailable: %s', type(exc).__name__)
             try:
                 conv_mod.record_contact_display_name(
                     store, cfg.imap.mailbox, facts["from_addr"],
@@ -1144,7 +1366,9 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
                 )
             except Exception as exc:
                 log.warning('contact_identity_graph display_name update unavailable: %s', type(exc).__name__)
-        if decision.level < 2 and not sig.get("hard") and _auth_dict.get("dmarc") != "fail":
+        # P0 anti-poisoning: only commit thread_state immediately on safe level-0 turns;
+        # level-1 non-hard turns are deferred via thread_turn_snapshot until Investigator clear or human review_valid.
+        if decision.level == 0 and not sig.get("hard") and verdict.verdict == "safe" and _auth_dict.get("dmarc") != "fail":
             try:
                 _init_by = (
                     "user_sent"
@@ -1161,6 +1385,8 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
                     cc_addrs=cc_list,
                     asks_for=verdict.asks_for,
                     initiated_by=_init_by,
+                    has_external_links=has_ext_links_pre,
+                    has_attachments=has_attachments_pre,
                 )
             except Exception as exc:
                 log.warning('thread_state update unavailable: %s', type(exc).__name__)

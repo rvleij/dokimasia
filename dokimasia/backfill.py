@@ -22,6 +22,7 @@ import logging
 import re
 import time
 from typing import Any
+from urllib.parse import urlparse
 
 from . import conversation, features, imap_context, tone
 
@@ -44,6 +45,40 @@ _IMAP_MONTHS = (
 )
 _LIST_MAILBOX_RE = re.compile(r'\((?P<flags>[^)]*)\)\s+(?:"[^"]*"|NIL)\s+(?P<name>.+)$')
 _DMARC_FAIL_RE = re.compile(r"(?:^|[;\s])dmarc\s*=\s*fail\b", re.I)
+_DMARC_PASS_RE = re.compile(r"(?:^|[;\s])dmarc\s*=\s*pass\b", re.I)
+
+
+def _is_dmarc_pass(parsed_msg, *, authserv_id: str = "") -> bool:
+    if parsed_msg is None:
+        return False
+    authserv = (authserv_id or "").strip()
+    if authserv:
+        return features.auth_summary(parsed_msg, authserv).get("dmarc") == "pass"
+    ar_headers = parsed_msg.get_all("Authentication-Results") or []
+    if not ar_headers:
+        return False
+    top_clean = features._strip_ar_comments_and_quotes(str(ar_headers[0] or "")).lower()
+    return bool(_DMARC_PASS_RE.search(top_clean))
+
+
+def _has_external_links(links: list[dict] | None, own_domain: str = "") -> bool:
+    own_reg = conversation._reg_domain(own_domain)
+    for item in (links or ()):
+        if not isinstance(item, dict):
+            continue
+        href = str(item.get("href") or "").strip()
+        host = ""
+        if href:
+            try:
+                host = urlparse(href).hostname or ""
+            except ValueError:
+                host = ""
+        if not host:
+            host = str(item.get("host") or "").strip()
+        reg = conversation._reg_domain(host)
+        if reg and (not own_reg or reg != own_reg):
+            return True
+    return False
 
 
 def _row_values(row: Any) -> tuple[Any, ...]:
@@ -389,7 +424,7 @@ def process_backfill_message(
             result["updated_display"] = True
 
         # Update sender style & infrastructure baseline.
-        conversation.check_and_update_sender_style(
+        style_res = conversation.check_and_update_sender_style(
             store,
             mb,
             from_addr,
@@ -402,6 +437,24 @@ def process_backfill_message(
             dry_run=False,
         )
         result["updated_style"] = True
+
+        # Update non-shared domain_style_profile strictly for clean DMARC-passing inbound mail.
+        if reg_domain and _is_dmarc_pass(msg, authserv_id=authserv_id):
+            style_feats = (
+                style_res.get("features")
+                if isinstance(style_res, dict) and isinstance(style_res.get("features"), dict)
+                else conversation.extract_style_features(
+                    msg, body_text, links, attachments, facts=facts, mailbox=mb
+                )
+            )
+            conversation.check_and_update_domain_style(
+                store,
+                mb,
+                reg_domain,
+                style_feats,
+                dmarc_pass=True,
+                dry_run=False,
+            )
 
         # Update thread state only within the bounded thread window; never overwrites user_sent.
         if in_thread_window:
@@ -416,6 +469,8 @@ def process_backfill_message(
                 cc_addrs=cc_addrs,
                 asks_for={},
                 initiated_by="external",
+                has_external_links=_has_external_links(links, reg_domain),
+                has_attachments=bool(attachments),
             )
             result["updated_thread"] = True
 
@@ -433,6 +488,7 @@ def process_backfill_message(
     recipients = [a for a in to_addrs if a != mb] or list(to_addrs)
     primary_participant = recipients[0] if recipients else from_addr
     extra_participants = recipients[1:] if len(recipients) > 1 else []
+    own_domain = mb.rsplit("@", 1)[-1] if "@" in mb else ""
 
     conversation.record_thread_turn(
         store,
@@ -445,6 +501,8 @@ def process_backfill_message(
         cc_addrs=cc_addrs,
         asks_for={},
         initiated_by=initiated_by,
+        has_external_links=_has_external_links(links, own_domain),
+        has_attachments=bool(attachments),
     )
     root_mid = conversation.thread_root_key(refs, message_id=message_id, subject_key_text=subj_key)
     db = getattr(store, "db", None)
