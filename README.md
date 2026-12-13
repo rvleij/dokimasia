@@ -19,11 +19,11 @@ Dokimasia watches your IMAP inbox over `IDLE` (or polling), combines **determini
   - Never overwrites human-set `\Flagged`.
   - Message-ID-verified `COPY` + guarded `EXPUNGE` to `AI Quarantine` (never deletes without proving the copy landed).
   - Automatic `PERMANENTFLAGS` detection: uses Apple Mail color flags (`$MailFlagBit*`) on Dovecot/Mailcow/Fastmail, optional Thunderbird tags (`$label1/$label2/$label4`), and gracefully falls back to standard `\Flagged` on Gmail IMAP.
-- **Conversation-aware identity, style & payment memory (PostgreSQL + pgvector):** Builds compact per-mailbox profiles (`contact_identity_graph`, `sender_style_profile`, `thread_state`) with automatic, resumable 180-day read-only IMAP backfill — catching personal display-name impersonation, vendor cousin-domain lookalikes, `Cc`-drop / mid-thread `Reply-To` shifts, abused SaaS links, and BEC/invoice IBAN swaps while keeping zero raw email bodies in PostgreSQL.
-- **Async Investigator agent harness & evidence contracts:** Routes the ~5–15% Doubt/Pivot slice (soft flags, low-confidence `safe`, or behavioral/payment pivots) to a bounded two-tier `[investigator_llm]` worker with read-only IMAP full-body `TEXT` search, passive RDAP/DNS/CT domain intel, and optional SSRF-hardened web/IBAN provenance verification. Deterministic Python evidence contracts enforce all lowering rules, logging outcomes in the portal's **Investigated** view with 1-click IBAN anchor receipts.
+- **Behavioral Profiling v2 — identity, mailbox-role, style & payment memory (PostgreSQL + pgvector):** Builds compact per-mailbox profiles (`contact_identity_graph`, 90-day half-life decayed `sender_style_profile` + non-shared `domain_style_profile`, `thread_state`, and auto-learned `mailbox_profile` archetypes such as `high_cold_support`, `transactional_billing`, `personal_general`, and `low_volume`) via live traffic and resumable 180-day read-only IMAP backfill — with P0 anti-poisoning guards and DMARC-gated closed-loop `review_valid` learning. Catches personal display-name impersonation, vendor cousin-domain lookalikes, mid-thread full/partial `Cc`-drops, dormant-thread revivals, `Reply-To` shifts, first-time sensitive asks on `mature_two_way` senders, 6-cue composite weak-signal drift, multi-signal adaptive email-bombing floods (distinct non-reply sender domains + subscription corroboration with buried security/MFA alert elevation and cold-sender push suppression), linkless callback phishing (TOAD), abused SaaS links, and BEC/invoice IBAN swaps while keeping **zero raw email bodies, raw phone numbers, or raw OCR text** in PostgreSQL.
+- **Async Investigator agent harness & evidence contracts:** Routes the ~5–15% Doubt/Pivot slice (soft flags, low-confidence `safe`, composite behavioral drift, high mailbox-surprise asks, first-time sensitive asks on mature contacts, or behavioral/payment pivots) to a bounded two-tier `[investigator_llm]` worker with read-only IMAP full-body `TEXT` search, extended PG baseline reads (`mailbox_profile` + `domain_style_profile`), passive RDAP/DNS/CNAME/CT domain intel (including OCR-extracted hosts), and optional SSRF-hardened web/IBAN provenance verification. Deterministic Python evidence contracts enforce all lowering rules, never holding back `payment.changed` or `flood_buried_alert_candidate` warnings, and logging outcomes in the portal's **Investigated** view with 1-click IBAN anchor receipts.
 - **Opt-in A2A interface to personal & specialist agents ([`docs/a2a-agents.md`](docs/a2a-agents.md)):** Lets the Investigator query your own self-hosted **personal AI agent** (or external specialist agents) over standard **A2A JSON-RPC 2.0 (`SendMessage`)** for real-world case context — such as whether you actually expect an invoice, shipment, or appointment from a sender. Bound strictly per mailbox with two explicit privacy tiers (`entity_only` zero-PII default, or opt-in `trusted_local_excerpt` for self-hosted personal agents), atomic daily quotas, nonce-wrapped prompt-injection isolation, and strictly **advisory-only** authority.
 - **Outbound `Sent` Watch:** Read-only `EXAMINE` monitoring of `Sent` fires urgent *"You replied to a suspected phishing thread"* alerts (on both forward replies and retroactive investigator/clawback upgrades) and detects outbound account-takeover bursts against a 7-day baseline without poisoning contact profiles.
-- **Deep offline sandbox & community detection packs:** Optional `network_mode: none` + `bubblewrap` extractor inspects PDF text, QR codes, PDF URI annotations, `.svg` scripts/links, `.ics` external links, and Office XML remote templates/hyperlinks. Pure-stdlib declarative detection packs (`dokimasia/packs/`) ship 47 abused SaaS domains and 10 ReDoS-free EN/NL tactic rules with a validator CLI and offline replay benchmark.
+- **Deep offline sandbox + offline Tesseract OCR & community detection packs:** Optional `network_mode: none` + `bubblewrap` + seccomp extractor inspects granular structural PDF active content, PDF text/QR/URI annotations, PNG/JPEG QR, **offline Tesseract OCR (`eng`/`nld`/`deu`)** on PNG/JPEG attachments and scanned PDFs (`ocr_lookalike_domain` hard floor, `ocr_link_host` soft floor, transient OCR IBAN extraction), `.svg` scripts/links, `.ics` external links, and Office XML remote templates/hyperlinks. Pure-stdlib declarative detection packs (`dokimasia/packs/`) ship 47 abused SaaS domains, 12 ReDoS-free community tactic rules (including TOAD and VEC document lures), and 62 regional taxonomy rules with a validator CLI and 28-case offline replay benchmark.
 - **Trilingual (`en` default + `nl` + `de`):** English by default for UI, alerts, digests, LLM prompts, and public scam packs, with full Dutch (`nl`) and German (`de`) support built in.
 - **Pluggable alerts & zero-exposure portal:** Push alerts via `ntfy`, `webhook` (Home Assistant, Discord, Slack, Gotify), `telegram`, `matrix`, or `none` (portal-only), with per-recipient routing and severity thresholds. Access the decision portal over **Tailscale Serve**, **built-in password login** (`basic_session`), **reverse-proxy ForwardAuth** (Traefik/Authelia/Authentik/Caddy), or localhost.
 - **Hardened by design:** Non-root read-only containers (`cap_drop: ALL`, `no-new-privileges`), least-privilege PostgreSQL role for the portal (`dokimasia_cards`) with `SECURITY BARRIER` views, and isolated offline attachment extraction.
@@ -122,7 +122,7 @@ Dokimasia ships with a single root [`compose.yaml`](compose.yaml) (pulling multi
 | Command | Services started |
 |---|---|
 | `docker compose up -d` | **Default:** `postgres` (pgvector/pg17), `migrate` (one-shot DB role & schema bootstrap), `dokimasia` (multi-mailbox runner + async Investigator + Sent Watch), `ops` (socketless scheduler + automatic profile backfill), `portal` (loopback `127.0.0.1:8793`) |
-| `DOKIMASIA_ATTACHMENT_EXTRACTION=1 docker compose --profile attachments up -d` | Adds the hardened offline `attachment-extractor` (`network_mode: none`, `bubblewrap`, seccomp, PyMuPDF + QR + PDF URIs + SVG/ICS/Office XML) |
+| `DOKIMASIA_ATTACHMENT_EXTRACTION=1 docker compose --profile attachments up -d` | Adds the hardened offline `attachment-extractor` (`network_mode: none`, `bubblewrap`, seccomp, PyMuPDF + QR + PDF URIs + offline Tesseract OCR `eng`/`nld`/`deu` + SVG/ICS/Office XML) |
 | `docker compose --profile operator up -d` | Adds `watchdog` + `status` (uses prebuilt `ghcr.io/rvleij/dokimasia-attested`, powers the portal Status dashboard; opt-in read-only Docker socket) |
 
 ### Normal (`runtime`) vs. Attested (`attested`) Images (GHCR default + Docker Hub mirror)
@@ -132,9 +132,9 @@ All four published multi-arch (`linux/amd64` + `linux/arm64`) images are built o
 | Image (GHCR default) | Docker Hub mirror | Target | Key difference | When to use |
 |---|---|---|---|---|
 | `ghcr.io/rvleij/dokimasia` | `rvleij/dokimasia` | `runtime` | Lean core image, **no Docker CLI**, zero Docker socket access | **Standard self-hosters** (default in `compose.yaml`) |
-| `ghcr.io/rvleij/dokimasia-extractor` | `rvleij/dokimasia-extractor` | `runtime` | Offline `network_mode: none` + `bubblewrap` attachment sandbox | **Standard self-hosters** enabling `--profile attachments` |
+| `ghcr.io/rvleij/dokimasia-extractor` | `rvleij/dokimasia-extractor` | `runtime` | Offline `network_mode: none` + `bubblewrap` + Tesseract OCR attachment sandbox | **Standard self-hosters** enabling `--profile attachments` |
 | `ghcr.io/rvleij/dokimasia-attested` | `rvleij/dokimasia-attested` | `attested` | Adds baked `docker`/`docker-compose` CLI, `/app/build-manifest.json`, and 7 build-verified manifest labels (`org.dokimasia.build.manifest_sha` + 6 `org.dokimasia.manifest.*`) | **Operator / integrity setups:** `--profile operator` (`watchdog` + `status`) or attested release-train fleets ([`docs/release-playbook.md`](docs/release-playbook.md)) |
-| `ghcr.io/rvleij/dokimasia-extractor-attested` | `rvleij/dokimasia-extractor-attested` | `attested` | Same offline sandbox + build-verified `org.dokimasia.extractor.source_sha` label | **Attested release-train fleets** enabling the attachment overlay via `scripts/dokimasia-release-train.py` |
+| `ghcr.io/rvleij/dokimasia-extractor-attested` | `rvleij/dokimasia-extractor-attested` | `attested` | Same offline sandbox + OCR + build-verified `org.dokimasia.extractor.source_sha` label | **Attested release-train fleets** enabling the attachment overlay via `scripts/dokimasia-release-train.py` |
 
 *(To pull from the Docker Hub mirror instead of GHCR, set `DOKIMASIA_IMAGE=docker.io/rvleij/dokimasia:1`, `DOKIMASIA_EXTRACTOR_IMAGE=docker.io/rvleij/dokimasia-extractor:1`, and optionally `DOKIMASIA_OPERATOR_IMAGE=docker.io/rvleij/dokimasia-attested:1` in `.env`.)*
 
@@ -150,31 +150,34 @@ dokimasia/               Core Python package (stdlib + psycopg2)
   init_cli.py            First-run setup wizard generating .env (0600), instance.toml, and primary.toml
   instance.py            Central instance.toml loader (fail-closed, zero inline secrets)
   config.py              Per-mailbox TOML loader ([llm], [investigator_llm], [web_search], [a2a], [detection_packs])
-  signals.py             Deterministic rules: auth, brands, personal graph, hidden-HTML/PI, SaaS novelty, tactics
-  conversation.py        Compact per-mailbox contact_identity_graph, sender_style_profile, thread_state
+  signals.py             Deterministic rules: auth, brands, VEC/thread pivots, TOAD, OCR, hidden-HTML/PI, SaaS, tactics
+  conversation.py        Per-mailbox contact_identity_graph, decayed sender/domain style profiles, thread_state
+  tone.py                Sender infra drift + auto-learned mailbox_profile v2 archetypes & arrival p95 baselines
+  campaign_metadata.py   Privacy-preserving campaign correlation, arrival anomalies & email-bombing flood detection
   imap_context.py        Bounded read-only EXAMINE/BODY.PEEK thread, Sent, sender, and full-body TEXT search
-  backfill.py            Resumable read-only 180-day historical IMAP backfill into conversation profiles
+  backfill.py            Resumable read-only 180-day historical IMAP backfill into conversation & mailbox profiles
   investigator.py        Bounded multi-step Investigator harness + Python deterministic evidence contracts
   investigator_worker.py Background job runner + single-writer CONDSTORE outbox drainer
-  passive_intel.py       Cached RDAP + DNS MX/SPF/DMARC + CT log domain posture
+  passive_intel.py       Cached RDAP + DNS MX/SPF/DMARC/CNAME + CT log domain posture
   web_verify.py          Opt-in SSRF-hardened web search API + canonical HTTPS IBAN provenance verifier
   a2a_client.py          Opt-in per-mailbox A2A JSON-RPC 2.0 client (entity_only / trusted_local_excerpt)
   sent_watch.py          Read-only Sent watcher: post-reply phishing alerts & outbound ATO burst detection
-  detection_packs.py     Pure-stdlib declarative SaaS-abuse and tactic rule pack loader
-  attachment_*.py        Offline bwrap sandbox channel/server/worker (PDF text/QR/URIs, SVG, ICS, Office XML)
+  detection_packs.py     Pure-stdlib declarative SaaS-abuse, tactic, and regional taxonomy pack loader
+  attachment_*.py        Offline bwrap sandbox channel/server/worker (PDF/QR/URIs, Tesseract OCR, SVG, ICS, Office XML)
   baseline.py            Per-correspondent relationship & behavioral baselines (PostgreSQL)
   policy.py              Monotonic severity floor: final = max(model, rule_floor)
   actions.py             Flagging (color bits / Thunderbird tags / \Flagged) + Message-ID-verified COPY + guarded EXPUNGE
   imap_client.py         IMAP client with BODY.PEEK[], PERMANENTFLAGS detection, guarded EXPUNGE
   classify.py            Stateless OpenAI-compatible LLM classifier + Phase-2 AI second opinion
   card_server.py         Web portal (Overview, Mail Stream, Investigated, Senders & Learning, Statistics)
+  card_intents.py        Daemon-side human intent executor + DMARC-gated closed-loop review_valid learning
   decision_access.py     Multi-mode auth: forward_auth, tailscale, basic_session, local_single_user
   notify/                Pluggable notifications: ntfy, webhook, telegram, matrix, none
   i18n/                  Trilingual catalogs (en default, nl, de)
   brands/                Split brand domain packs (global.json, nl.json)
-  packs/                 Community declarative detection packs (saas_abuse_global.json, tactics_community.json)
-scripts/                 Scheduled jobs, profile backfill CLI, pack validator, replay benchmark, isolated PG runner
-deploy/                  Dockerfiles (runtime + attested + extractor), initdb, SQL baseline (001+), tactic packs
+  packs/                 Community declarative packs (saas_abuse_global, tactics_community, taxonomy_{global,nl,de})
+scripts/                 Scheduled jobs, profile backfill CLI, pack validator, 28-case benchmark, isolated PG runner
+deploy/                  Dockerfiles (runtime + attested + extractor), initdb, SQL migrations (001–004+), tactic packs
 docs/                    Installation, updating, IMAP providers, hosting, threat model, and architecture guides
 tests/                   Unit & PostgreSQL integration tests
 ```
@@ -190,7 +193,7 @@ python3 -m unittest discover -s tests -t .
 # Full isolated disposable PostgreSQL + pgvector suite (requires Docker)
 python3 scripts/test_disposable_pg.py
 
-# Validate community detection packs & run offline 20-case replay benchmark
+# Validate community detection packs & run offline 28-case replay benchmark
 python3 scripts/validate_detection_packs.py --json
 python3 scripts/replay_gap_suite.py --benchmark
 ```

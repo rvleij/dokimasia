@@ -116,6 +116,20 @@ signal context/evidence; it never raises a floor or triggers research by itself.
 UTC avoids sender timezone/Date manipulation. Missing Message-ID disables the
 new statistics/shared observation rather than guessing a content fingerprint.
 
+## Mailbox-wide email-bombing flood detection (`mailbox_flood_state`)
+
+In addition to per-correspondent arrival anomalies, [`dokimasia/campaign_metadata.py`](../dokimasia/campaign_metadata.py) (`evaluate_mailbox_flood`, backed by `deploy/sql/004-behavioral-profiles-v2.sql`) detects subscription-bombing / email-bombing attacks aimed at burying genuine bank, MFA, or account-takeover alerts under dozens of sudden signups — without false-triggering on legitimate work or life-event email bursts:
+
+- **Distinct registrable domains & reply/mature exclusion:** Evaluates arrivals in `dokimasia.mail` over a rolling **15-minute window** (`FLOOD_WINDOW_S = 900`, bounded by `FLOOD_SCAN_LIMIT = 500`, including the current arriving message), **excluding** established `mature_two_way` contacts from `dokimasia.contact_identity_graph` and **excluding reply turns** (`:r1` shape / `In-Reply-To` or `Re:`/`Aw:`/`Antw:`/`Sv:` subjects). Grouping by **distinct registrable sender domains** naturally collapses single-organization and freemail human bursts (e.g., 30 colleagues at one company or 30 friends on Gmail each count as 1 domain).
+- **Multi-signal adaptive corroboration (primary trigger):**
+  - Adaptive threshold: `threshold = max(adaptive_floor, 5.0 * distinct_senders_15m_p95)` where `distinct_senders_15m_p95` is auto-learned from each mailbox's 90-day baseline in `dokimasia.mailbox_profile`, and `adaptive_floor` is **`12`** for `low_volume` / `personal_general` mailboxes (or unknown archetype with `p95 <= 2.0`) and **`25`** for `high_cold_support` / `transactional_billing` mailboxes or `p95 > 2.0`.
+  - **Corroboration requirement (never volume alone):** Requires at least `>= 50%` (and `>= 8` distinct domains) of the burst to carry unsolicited subscription/bulk indicators (`List-Id` / `:l1:`, `newsletter` category, automated signup local-parts such as `noreply`/`newsletter`/`welcome`/`confirm`, or multilingual EN/NL/DE/FR signup/confirmation/welcome subject cues).
+- **Extreme multi-domain safety net:** Keeps an uncorroborated high-bar fallback strictly at `max(40, 8.0 * distinct_senders_15m_p95)` distinct non-reply, non-mature registrable domains (`trigger_mode = "extreme_multi_domain"`).
+- **State machine & alert cooldown:** Once triggered, `dokimasia.mailbox_flood_state` marks the mailbox flood active for 30 minutes (`FLOOD_DURATION_S = 1800`, extended while the burst continues), records peak distinct domains in `peak_distinct_15m`, and emits **one consolidated high-priority alert** per 6-hour cooldown (`FLOOD_ALERT_COOLDOWN_S = 21600`) plus an urgent banner on the portal **Overview** via the read-only `SECURITY BARRIER` view `portal_flood_status`.
+- **Buried alert elevation vs. cold flood push suppression:**
+  - Any message matching security, MFA, password-reset, or financial-alert heuristics (`features.is_security_or_financial_alert`) while `flood_active` is true receives `flood_buried_alert_candidate` (`review` floor) with **`hold_alert=False`** so it is immediately flagged and pushed — never held back for async `soft_clear` by the Investigator.
+  - Low-level (`level == 1`) push notifications from `cold` / `inbound_only` senders during an active flood are suppressed (`suppressed_count` incremented) to prevent alert fatigue, while **never** suppressing hard signals, `payment.changed`, `bill_warning`, or `flood_buried_alert_candidate`, and **never** downgrading IMAP flagging or PostgreSQL decision records.
+
 ## Worker handoff and privacy
 
 `decision_evidence.campaign_metadata` carries only shared reference, sender
