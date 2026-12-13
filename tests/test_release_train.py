@@ -47,6 +47,10 @@ class ReleaseToolingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "tests").mkdir()
+            self.assertEqual(
+                pg_runner.target_to_unittest_name(str(root / "tests/test_decisions_pg.py"), root=root),
+                "tests.test_decisions_pg",
+            )
             (root / "tests/test_tiny.py").write_text("import unittest\n", encoding="utf-8")
             (root / "tests/test_integrity.py").write_text("import unittest\n", encoding="utf-8")
             (root / "tests/test_pg_sample.py").write_text("class A(DecisionFixture): pass\n", encoding="utf-8")

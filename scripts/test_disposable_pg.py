@@ -81,9 +81,15 @@ def is_serial_target(target: str) -> bool:
     return False
 
 
-def target_to_unittest_name(target: str) -> str:
-    norm = str(target or "").strip().replace("\\", "/")
+def target_to_unittest_name(target: str, *, root: Path | None = None) -> str:
+    raw = str(target or "").strip()
+    norm = raw.replace("\\", "/")
     if norm.endswith(".py"):
+        if root is not None and Path(raw).is_absolute():
+            try:
+                norm = Path(raw).resolve().relative_to(root.resolve()).as_posix()
+            except ValueError:
+                pass
         norm = norm[:-3]
         if norm.startswith("./"):
             norm = norm[2:]
@@ -111,7 +117,7 @@ _SLOW_TEST_BOOST: dict[str, float] = {
 
 
 def _target_weight(target: str, root: Path) -> float:
-    path = root / target
+    path = Path(target) if Path(target).is_absolute() else (root / target)
     base = Path(str(target)).name
     boost = _SLOW_TEST_BOOST.get(base, 0.0)
     if not path.is_file():
@@ -168,6 +174,9 @@ def _wait_pg_ready(container_name: str, timeout_s: float = 60.0) -> None:
     raise TimeoutError(f"disposable PostgreSQL {container_name} did not become ready within {timeout_s}s")
 
 
+_TEMPLATE_MARKER = "DOKIMASIA_TEMPLATE_JSON:"
+
+
 def _init_template_and_worker_dbs(
     target_root: Path,
     sock_dir: Path,
@@ -179,9 +188,11 @@ def _init_template_and_worker_dbs(
     code = (
         "import json, sys\n"
         "import psycopg2\n"
+        "from psycopg2 import sql as pgsql\n"
         "sys.path.insert(0, sys.argv[1])\n"
         "sock = sys.argv[2]\n"
         "extra_dbs = json.loads(sys.argv[3])\n"
+        "marker = sys.argv[4]\n"
         "from dokimasia import migrate\n"
         "from dokimasia.store import migrate_schema\n"
         "conn = psycopg2.connect(host=sock, dbname='decisions_test', user='postgres', options='-c search_path=dokimasia,public')\n"
@@ -205,13 +216,13 @@ def _init_template_and_worker_dbs(
         "    try:\n"
         "        with admin.cursor() as cur:\n"
         "            for dbname in extra_dbs:\n"
-        "                cur.execute(f'CREATE DATABASE \"{dbname}\" TEMPLATE decisions_test')\n"
+        "                cur.execute(pgsql.SQL('CREATE DATABASE {} TEMPLATE decisions_test').format(pgsql.Identifier(dbname)))\n"
         "    finally:\n"
         "        admin.close()\n"
-        "print(fp)\n"
+        "print(marker + json.dumps({'schema_fp': fp}))\n"
     )
     proc = subprocess.run(
-        [sys.executable, "-c", code, str(target_root), str(sock_dir), json.dumps(extra_dbs)],
+        [sys.executable, "-c", code, str(target_root), str(sock_dir), json.dumps(extra_dbs), _TEMPLATE_MARKER],
         cwd=target_root,
         env=env,
         capture_output=True,
@@ -221,13 +232,20 @@ def _init_template_and_worker_dbs(
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()
         raise RuntimeError(f"failed to initialize disposable PG template database: {detail}")
-    return (proc.stdout or "").strip().splitlines()[-1].strip() if (proc.stdout or "").strip() else ""
+    for line in reversed((proc.stdout or "").splitlines()):
+        if line.startswith(_TEMPLATE_MARKER):
+            payload = json.loads(line[len(_TEMPLATE_MARKER):])
+            return str(payload.get("schema_fp") or "")
+    return ""
 
 
 def _worker_main(target_root: Path, result_fd: int, verbose: bool) -> int:
     """Persistent worker loop: reads test targets from stdin and writes JSON results to result_fd."""
-    os.chdir(target_root)
-    root_str = str(target_root)
+    resolved_root = target_root.resolve()
+    script_dir = str(Path(__file__).resolve().parent)
+    if resolved_root != ROOT.resolve():
+        sys.path[:] = [p for p in sys.path if p != script_dir]
+    root_str = str(resolved_root)
     if root_str not in sys.path:
         sys.path.insert(0, root_str)
 
@@ -237,7 +255,8 @@ def _worker_main(target_root: Path, result_fd: int, verbose: bool) -> int:
             target = raw_line.strip()
             if not target:
                 continue
-            name = target_to_unittest_name(target)
+            os.chdir(resolved_root)
+            name = target_to_unittest_name(target, root=resolved_root)
             buf = io.StringIO()
             t0 = time.monotonic()
             ok = False
@@ -294,74 +313,90 @@ def _run_pool_worker(
         env["DOKIMASIA_DECISIONS_TEST_SCHEMA_FP"] = schema_fp
     env["PYTHONDONTWRITEBYTECODE"] = "1"
 
-    r_fd, w_fd = os.pipe()
-    os.set_inheritable(w_fd, True)
     cmd = [
         sys.executable,
         str(Path(__file__).resolve()),
         "--_worker",
         "--root", str(target_root),
-        "--_result-fd", str(w_fd),
     ]
     if verbose:
         cmd.append("-v")
 
-    proc = subprocess.Popen(
-        cmd,
-        cwd=target_root,
-        env=env,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        text=True,
-        bufsize=1,
-        pass_fds=(w_fd,),
-    )
-    os.close(w_fd)
-
+    r_fd = w_fd = -1
+    proc: subprocess.Popen[str] | None = None
     records: list[dict] = []
-    assert proc.stdin is not None
-    try:
-        with os.fdopen(r_fd, "r", encoding="utf-8") as result_in:
-            while True:
-                try:
-                    target = work_q.get_nowait()
-                except queue.Empty:
-                    break
-                proc.stdin.write(target + "\n")
-                proc.stdin.flush()
-                line = result_in.readline()
-                if not line:
-                    err = (proc.stderr.read() if proc.stderr is not None else "").strip()
-                    records.append({
-                        "worker": worker_id,
-                        "target": target,
-                        "ok": False,
-                        "tests": 0,
-                        "skipped": 0,
-                        "elapsed": 0.0,
-                        "output": f"worker-{worker_id} exited unexpectedly while running {target}\n{err}",
-                    })
-                    break
-                rec = json.loads(line)
-                rec["worker"] = worker_id
-                records.append(rec)
-                if not rec["ok"] or float(rec["elapsed"]) >= 3.0 or verbose:
-                    lbl = "serial" if worker_id < 0 else f"w{worker_id}"
-                    st = "OK" if rec["ok"] else "FAIL"
-                    print(
-                        f"[test_disposable_pg] {lbl} {st} {rec['target']} "
-                        f"({rec['tests']} tests, {rec['elapsed']:.1f}s)",
-                        flush=True,
-                    )
-    finally:
+    # Use a temp file instead of stderr=PIPE so native C/subprocess writes to fd 2
+    # can never fill the 64 KiB pipe buffer and deadlock the persistent worker.
+    with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as err_file:
         try:
-            proc.stdin.close()
-        except OSError:
-            pass
-        proc.wait(timeout=30)
-        if proc.stderr is not None:
-            proc.stderr.close()
+            r_fd, w_fd = os.pipe()
+            os.set_inheritable(w_fd, True)
+            proc = subprocess.Popen(
+                [*cmd, "--_result-fd", str(w_fd)],
+                cwd=target_root,
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=err_file,
+                text=True,
+                bufsize=1,
+                pass_fds=(w_fd,),
+            )
+            os.close(w_fd)
+            w_fd = -1
+
+            assert proc.stdin is not None
+            with os.fdopen(r_fd, "r", encoding="utf-8") as result_in:
+                r_fd = -1
+                while True:
+                    try:
+                        target = work_q.get_nowait()
+                    except queue.Empty:
+                        break
+                    proc.stdin.write(target + "\n")
+                    proc.stdin.flush()
+                    line = result_in.readline()
+                    if not line:
+                        err_file.flush()
+                        err_file.seek(0)
+                        err = err_file.read().strip()
+                        records.append({
+                            "worker": worker_id,
+                            "target": target,
+                            "ok": False,
+                            "tests": 0,
+                            "skipped": 0,
+                            "elapsed": 0.0,
+                            "output": f"worker-{worker_id} exited unexpectedly while running {target}\n{err}",
+                        })
+                        break
+                    rec = json.loads(line)
+                    rec["worker"] = worker_id
+                    records.append(rec)
+                    if not rec["ok"] or float(rec["elapsed"]) >= 3.0 or verbose:
+                        lbl = "serial" if worker_id < 0 else f"w{worker_id}"
+                        st = "OK" if rec["ok"] else "FAIL"
+                        print(
+                            f"[test_disposable_pg] {lbl} {st} {rec['target']} "
+                            f"({rec['tests']} tests, {rec['elapsed']:.1f}s)",
+                            flush=True,
+                        )
+        finally:
+            if w_fd >= 0:
+                os.close(w_fd)
+            if r_fd >= 0:
+                os.close(r_fd)
+            if proc is not None:
+                if proc.stdin is not None:
+                    try:
+                        proc.stdin.close()
+                    except OSError:
+                        pass
+                try:
+                    proc.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
     return records
 
 
@@ -393,7 +428,7 @@ def main(argv: list[str] | None = None) -> int:
     cname = f"pg-disposable-{os.getpid()}"
     # DecisionFixture requires the socket directory to live under target_root.parent.
     sock_dir = Path(tempfile.mkdtemp(prefix=".pg-sock-", dir=target_root.parent))
-    fake_home_root = Path(tempfile.mkdtemp(prefix="mg-test-home-"))
+    fake_home_root = Path(tempfile.mkdtemp(prefix="dokimasia-test-home-"))
     os.chmod(sock_dir, 0o777)
 
     t0 = time.monotonic()

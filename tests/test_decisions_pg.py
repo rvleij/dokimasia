@@ -76,29 +76,39 @@ def db(role=None):
 
 
 def schema_fingerprint(cur) -> str:
-    """Compute a fast structural SHA-256 of the dokimasia schema and applied migrations.
+    """Compute a fast structural SHA-256 of the dokimasia schema, security metadata, and migrations.
 
     Returns '' if the schema or schema_migration table is missing so callers fall back
-    to a full DROP SCHEMA + migrate_schema rebuild whenever any test mutates DDL.
+    to a full DROP SCHEMA + migrate_schema rebuild whenever any test mutates DDL,
+    privileges, RLS policies, views, triggers, functions, or role attributes.
     """
-    cur.execute("SELECT 1 FROM pg_namespace WHERE nspname = 'dokimasia'")
-    if cur.fetchone() is None:
+    cur.execute(
+        "SELECT COALESCE(nspacl::text, '') FROM pg_namespace WHERE nspname = 'dokimasia'"
+    )
+    ns_row = cur.fetchone()
+    if ns_row is None:
         return ''
     cur.execute("SELECT to_regclass('dokimasia.schema_migration') IS NOT NULL")
     if not cur.fetchone()[0]:
         return ''
-    parts = {}
+    parts: dict[str, object] = {'nspacl': ns_row[0]}
     cur.execute(
-        "SELECT c.relname, c.relkind, COALESCE(c.relacl::text, '') FROM pg_class c "
+        "SELECT c.relname, c.relkind, COALESCE(c.relacl::text, ''), "
+        "       c.relrowsecurity, c.relforcerowsecurity, "
+        "       CASE WHEN c.relkind = 'v' THEN md5(pg_get_viewdef(c.oid)) ELSE '' END "
+        "FROM pg_class c "
         "JOIN pg_namespace n ON n.oid = c.relnamespace "
         "WHERE n.nspname = 'dokimasia' ORDER BY 1, 2"
     )
     parts['rels'] = cur.fetchall()
     cur.execute(
-        "SELECT c.relname, a.attname, a.atttypid::regtype::text, a.attnotnull "
+        "SELECT c.relname, a.attname, a.atttypid::regtype::text, a.attnotnull, "
+        "       COALESCE(a.attacl::text, ''), "
+        "       COALESCE(pg_get_expr(ad.adbin, ad.adrelid), '') "
         "FROM pg_attribute a "
         "JOIN pg_class c ON c.oid = a.attrelid "
         "JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum "
         "WHERE n.nspname = 'dokimasia' AND a.attnum > 0 AND NOT a.attisdropped "
         "ORDER BY 1, 2"
     )
@@ -112,6 +122,17 @@ def schema_fingerprint(cur) -> str:
     )
     parts['cons'] = cur.fetchall()
     cur.execute(
+        "SELECT c.relname, pol.polname, pol.polcmd, pol.polpermissive, "
+        "       COALESCE(pol.polroles::text, ''), "
+        "       COALESCE(pg_get_expr(pol.polqual, pol.polrelid), ''), "
+        "       COALESCE(pg_get_expr(pol.polwithcheck, pol.polrelid), '') "
+        "FROM pg_policy pol "
+        "JOIN pg_class c ON c.oid = pol.polrelid "
+        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE n.nspname = 'dokimasia' ORDER BY 1, 2"
+    )
+    parts['policies'] = cur.fetchall()
+    cur.execute(
         "SELECT c.relname, t.tgname, t.tgenabled "
         "FROM pg_trigger t "
         "JOIN pg_class c ON c.oid = t.tgrelid "
@@ -120,16 +141,18 @@ def schema_fingerprint(cur) -> str:
     )
     parts['trigs'] = cur.fetchall()
     cur.execute(
-        "SELECT p.proname, p.pronargs, md5(COALESCE(p.prosrc, '')) "
+        "SELECT p.proname, pg_get_function_identity_arguments(p.oid), p.prosecdef, "
+        "       COALESCE(p.proacl::text, ''), COALESCE(p.proconfig, ARRAY[]::text[]), "
+        "       md5(COALESCE(p.prosrc, '')) "
         "FROM pg_proc p "
         "JOIN pg_namespace n ON n.oid = p.pronamespace "
-        "WHERE n.nspname = 'dokimasia' ORDER BY 1, 2, 3"
+        "WHERE n.nspname = 'dokimasia' ORDER BY 1, 2"
     )
     parts['procs'] = cur.fetchall()
     cur.execute("SELECT version, name, sha256 FROM dokimasia.schema_migration ORDER BY version")
     parts['migs'] = cur.fetchall()
     cur.execute(
-        "SELECT rolname, COALESCE(rolconfig, ARRAY[]::text[]) "
+        "SELECT rolname, rolcanlogin, COALESCE(rolconfig, ARRAY[]::text[]) "
         "FROM pg_roles WHERE rolname IN ('dokimasia_cards', 'dokimasia_research_ready') "
         "ORDER BY 1"
     )
@@ -139,15 +162,17 @@ def schema_fingerprint(cur) -> str:
 
 def _roles_ready(cur) -> bool:
     cur.execute(
-        "SELECT rolname, COALESCE(rolconfig, ARRAY[]::text[]) "
+        "SELECT rolname, rolcanlogin, COALESCE(rolconfig, ARRAY[]::text[]) "
         "FROM pg_roles WHERE rolname IN ('dokimasia_cards', 'dokimasia_research_ready')"
     )
-    rows = {name: list(cfg) for name, cfg in cur.fetchall()}
+    rows = {name: (bool(can_login), list(cfg)) for name, can_login, cfg in cur.fetchall()}
     return (
         'dokimasia_cards' in rows
         and 'dokimasia_research_ready' in rows
-        and any('dokimasia' in c for c in rows['dokimasia_cards'])
-        and any('dokimasia' in c for c in rows['dokimasia_research_ready'])
+        and not rows['dokimasia_cards'][0]
+        and not rows['dokimasia_research_ready'][0]
+        and any(c.startswith('search_path=') and 'dokimasia' in c for c in rows['dokimasia_cards'][1])
+        and any(c.startswith('search_path=') and 'dokimasia' in c for c in rows['dokimasia_research_ready'][1])
     )
 
 
@@ -458,6 +483,21 @@ class DecisionsPg(DecisionFixture, unittest.TestCase):
                 self.assertNotEqual(schema_fingerprint(cur), fp_added)
             finally:
                 cur.execute("DROP FUNCTION IF EXISTS dokimasia._fp_probe()")
+            self.assertEqual(schema_fingerprint(cur), before)
+
+            # Toggling RLS or granting a column-level privilege must also change the fingerprint.
+            cur.execute("ALTER TABLE dokimasia.decision DISABLE ROW LEVEL SECURITY")
+            try:
+                self.assertNotEqual(schema_fingerprint(cur), before)
+            finally:
+                cur.execute("ALTER TABLE dokimasia.decision ENABLE ROW LEVEL SECURITY")
+            self.assertEqual(schema_fingerprint(cur), before)
+
+            cur.execute("GRANT UPDATE (subject) ON dokimasia.mail TO dokimasia_cards")
+            try:
+                self.assertNotEqual(schema_fingerprint(cur), before)
+            finally:
+                cur.execute("REVOKE UPDATE (subject) ON dokimasia.mail FROM dokimasia_cards")
             self.assertEqual(schema_fingerprint(cur), before)
 
 from tests.instance_fixture import module_hooks as _inst_hooks

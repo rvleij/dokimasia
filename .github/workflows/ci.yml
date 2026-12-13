@@ -50,7 +50,7 @@ jobs:
               sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libpq5
             )
           fi
-          python -m pip install --no-cache-dir --no-index --find-links ~/.cache/dokimasia-wheels-lint --no-deps psycopg2
+          python -m pip install --no-cache-dir --no-index --no-deps ~/.cache/dokimasia-wheels-lint/*.whl
           python -c "import psycopg2; print('psycopg2 ready:', psycopg2.__version__)"
 
       - name: Lint Dockerfiles with Hadolint
@@ -213,9 +213,7 @@ jobs:
           labels: |
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=${{ steps.attest.outputs.version }}
-          cache-from: |
-            ${{ github.event_name != 'schedule' && format('type=gha,scope=ci-dokimasia-{0}', matrix.arch) || '' }}
-            ${{ github.event_name != 'schedule' && format('type=gha,scope=ci-dokimasia-attested-{0}', matrix.arch) || '' }}
+          cache-from: ${{ github.event_name != 'schedule' && format('type=gha,scope=ci-dokimasia-{0}{1}type=gha,scope=ci-dokimasia-attested-{0}', matrix.arch, fromJSON('"\n"')) || '' }}
           cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && format('type=gha,mode=max,scope=ci-dokimasia-attested-{0}', matrix.arch) || '' }}
 
       - name: Build attachment-extractor runtime image
@@ -244,9 +242,7 @@ jobs:
           labels: |
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=${{ steps.attest.outputs.version }}
-          cache-from: |
-            ${{ github.event_name != 'schedule' && format('type=gha,scope=ci-dokimasia-extractor-{0}', matrix.arch) || '' }}
-            ${{ github.event_name != 'schedule' && format('type=gha,scope=ci-dokimasia-extractor-attested-{0}', matrix.arch) || '' }}
+          cache-from: ${{ github.event_name != 'schedule' && format('type=gha,scope=ci-dokimasia-extractor-{0}{1}type=gha,scope=ci-dokimasia-extractor-attested-{0}', matrix.arch, fromJSON('"\n"')) || '' }}
           cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && format('type=gha,mode=max,scope=ci-dokimasia-extractor-attested-{0}', matrix.arch) || '' }}
 
       - name: Allow unprivileged userns for bubblewrap sandbox on Ubuntu 24.04 runners
