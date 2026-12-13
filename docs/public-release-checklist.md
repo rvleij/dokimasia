@@ -16,7 +16,7 @@ Before publishing a Dokimasia release to the public GitHub repository (`rvleij/d
 # 1. Verify zero secrets or private references across the entire repository:
 python3 scripts/oss_privacy_audit.py --strict-export
 
-# 2. Validate community detection packs & run the 20-case offline replay benchmark:
+# 2. Validate community detection packs & run the 28-case offline replay benchmark:
 python3 scripts/validate_detection_packs.py --json
 python3 scripts/replay_gap_suite.py --benchmark
 

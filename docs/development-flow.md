@@ -44,7 +44,7 @@ The limiting factor is **merge surface area**, not the number of branches. When 
    # Full isolated disposable PostgreSQL + pgvector suite (requires Docker)
    python3 scripts/test_disposable_pg.py
 
-   # Privacy/secrets audit, detection pack validation & 20-case replay benchmark
+   # Privacy/secrets audit, detection pack validation & 28-case replay benchmark
    python3 scripts/oss_privacy_audit.py --strict-export
    python3 scripts/validate_detection_packs.py --json
    python3 scripts/replay_gap_suite.py --benchmark
