@@ -36,20 +36,21 @@ STYLE = '''<style>
 :root{color-scheme:light dark;--bg:#f5f7fb;--surface:#ffffff;--surface-2:#f8fafd;--border:#d4dde8;--border-strong:#aebcd0;--text:#162234;--muted:#4d5f78;--accent:#165293;--accent-hover:#0f3e73;--accent-soft:#e8f1fc;--ok-bg:#e3f5ea;--ok-fg:#12562f;--warn-bg:#fff4d6;--warn-fg:#7c4d00;--risk-bg:#fde8e8;--risk-fg:#961a1a;--info-bg:#e7f0fb;--info-fg:#144985;--shadow:0 1px 3px #0f1b2d0d,0 4px 14px #0f1b2d08}
 @media(prefers-color-scheme:dark){:root{--bg:#0e1520;--surface:#152030;--surface-2:#1b283b;--border:#2b3b52;--border-strong:#435875;--text:#eaf0f8;--muted:#9fb0c7;--accent:#5ca3f0;--accent-hover:#7bb6f5;--accent-soft:#19304d;--ok-bg:#143625;--ok-fg:#8be3ae;--warn-bg:#3b2d0e;--warn-fg:#f6cb6a;--risk-bg:#3f181c;--risk-fg:#f79a9a;--info-bg:#162f4d;--info-fg:#8fc2ff;--shadow:0 2px 10px #00000040}}
 *{box-sizing:border-box}
-html{scroll-padding-top:5.5rem}
-[id]{scroll-margin-top:5.5rem}
+html{scroll-padding-top:calc(5.5rem + env(safe-area-inset-top))}
+[id]{scroll-margin-top:calc(5.5rem + env(safe-area-inset-top))}
 body{font:15.5px/1.55 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text);margin:0}
-main{max-width:48rem;margin:auto;padding:1.25rem 1rem 3.5rem;overflow-wrap:anywhere}
+main{max-width:48rem;margin:auto;padding:1.25rem max(1rem,env(safe-area-inset-right)) calc(3.5rem + env(safe-area-inset-bottom)) max(1rem,env(safe-area-inset-left));overflow-wrap:anywhere}
 main.wide{max-width:76rem}
 h1{font-size:1.65rem;line-height:1.2;margin:.35rem 0 1rem;letter-spacing:-.015em}
 h2{font-size:1.15rem;line-height:1.3;margin:0 0 .65rem}
 h3{font-size:1rem;margin:1rem 0 .45rem}
 nav ul,ol{padding-left:1.4rem}
+a,button,summary,input,select{touch-action:manipulation}
 a{color:var(--accent);text-underline-offset:.16em}
 a:hover{color:var(--accent-hover)}
 :focus-visible{outline:3px solid #d97706;outline-offset:2px}
-.portal-nav{background:var(--surface);border-bottom:1px solid var(--border);position:sticky;top:0;z-index:10}
-.portal-nav nav{max-width:76rem;margin:auto;padding:.55rem 1rem;display:flex;flex-direction:column;gap:.35rem}
+.portal-nav{background:var(--surface);border-bottom:1px solid var(--border);position:sticky;top:0;z-index:10;padding-top:env(safe-area-inset-top)}
+.portal-nav nav{max-width:76rem;margin:auto;padding:.55rem max(1rem,env(safe-area-inset-right)) .55rem max(1rem,env(safe-area-inset-left));display:flex;flex-direction:column;gap:.35rem}
 .nav-bar{display:flex;align-items:center;justify-content:space-between;gap:.75rem 1.25rem;flex-wrap:wrap}
 .brand{font-weight:800;font-size:1.05rem;letter-spacing:-.02em;color:var(--text);text-decoration:none;display:inline-flex;align-items:center;gap:.45rem}
 .brand-dot{width:.65rem;height:.65rem;border-radius:999px;background:var(--accent);display:inline-block}
@@ -106,22 +107,23 @@ details.panel-drawer>summary{display:flex;align-items:center;justify-content:spa
 details.panel-drawer>summary::-webkit-details-marker{display:none}
 details.panel-drawer>summary::after{content:"▸";color:var(--muted);font-size:.85rem;transition:transform .15s ease}
 details.panel-drawer[open]>summary::after{transform:rotate(90deg)}
-.panel-drawer-body{padding:.75rem 1.15rem 1.05rem;border-top:1px solid var(--border)}
+.panel-drawer-body{padding:.75rem 1.15rem 1.05rem;border-top:1px solid var(--border);content-visibility:auto;contain-intrinsic-size:auto 160px}
 details.row-details{flex-basis:100%;margin-top:.2rem}
 details.row-details>summary{display:inline-flex;align-items:center;gap:.35rem;min-height:32px;padding:.15rem 0;font-size:.85rem;color:var(--accent);font-weight:600}
 .metric{font-size:1.85rem;font-weight:800;line-height:1.15;font-variant-numeric:tabular-nums;color:var(--text)}
 .dashboard-grid{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:0 1rem}
 .two-col{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 1rem}
 .rows{padding:0;list-style:none;margin:.2rem 0}.rows li+li,.rows article+article{border-top:1px solid var(--border)}
+.rows li,.rows article{content-visibility:auto;contain-intrinsic-size:auto 72px}
 .row{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:.2rem .8rem;min-height:44px;padding:.6rem .25rem;text-decoration:none;color:var(--text)}
 a.row:hover{background:var(--surface-2);border-radius:.45rem}
 a.row bdi{color:var(--accent)}
 .row bdi{flex:1 1 13rem;min-width:0;font-weight:650}
 .row-sub{flex-basis:100%;font-size:.87rem;color:var(--muted);display:flex;flex-wrap:wrap;gap:.25rem .65rem;align-items:center}
 .row-meta,small,.muted{font-size:.86rem;color:var(--muted)}.trend{display:block;width:100%;height:auto}
-.table-wrap{overflow-x:auto}
+.table-wrap{overflow-x:auto;-webkit-overflow-scrolling:touch;max-width:100%}
 table{width:100%;border-collapse:collapse;font-size:.92rem}
-th{text-align:left;color:var(--muted);font-weight:650;border-bottom:2px solid var(--border);padding:.45rem .55rem}
+th{text-align:left;color:var(--muted);font-weight:650;border-bottom:2px solid var(--border);padding:.45rem .55rem;white-space:nowrap}
 td{padding:.5rem .55rem;border-bottom:1px solid var(--border);vertical-align:top;font-variant-numeric:tabular-nums}
 .checks{display:inline-flex;align-items:center;min-height:40px;gap:.35rem}
 .checks input{width:1.25rem;height:1.25rem}
@@ -153,7 +155,7 @@ td{padding:.5rem .55rem;border-bottom:1px solid var(--border);vertical-align:top
 .lang-switch a:hover{color:var(--text)}
 .lang-switch a[aria-current]{background:var(--accent);color:#fff}
 .brand-ver{font-size:.74rem;font-weight:700;padding:.08rem .42rem;border-radius:999px;background:var(--surface-2);border:1px solid var(--border);color:var(--muted);letter-spacing:0}
-.portal-footer{max-width:76rem;margin:0 auto;padding:.75rem 1rem 2rem;display:flex;align-items:center;justify-content:space-between;gap:.75rem;flex-wrap:wrap;font-size:.82rem;color:var(--muted);border-top:1px solid var(--border)}
+.portal-footer{max-width:76rem;margin:0 auto;padding:.75rem max(1rem,env(safe-area-inset-right)) calc(2rem + env(safe-area-inset-bottom)) max(1rem,env(safe-area-inset-left));display:flex;align-items:center;justify-content:space-between;gap:.75rem;flex-wrap:wrap;font-size:.82rem;color:var(--muted);border-top:1px solid var(--border)}
 .portal-footer a{color:var(--muted);text-decoration:none}
 .portal-footer a:hover{color:var(--accent);text-decoration:underline}
 .case-header{margin:-.25rem 0 .85rem;display:flex;flex-direction:column;gap:.4rem}
@@ -186,15 +188,41 @@ details.audit-drawer>summary{display:flex;align-items:center;justify-content:spa
 details.audit-drawer>summary::-webkit-details-marker{display:none}
 details.audit-drawer>summary::after{content:"▸";color:var(--muted);font-size:.85rem;transition:transform .15s ease}
 details.audit-drawer[open]>summary::after{transform:rotate(90deg)}
-.audit-body{padding:.75rem 1rem .95rem;border-top:1px solid var(--border);font-size:.9rem;display:flex;flex-direction:column;gap:.65rem}
+.audit-body{padding:.75rem 1rem .95rem;border-top:1px solid var(--border);font-size:.9rem;display:flex;flex-direction:column;gap:.65rem;content-visibility:auto;contain-intrinsic-size:auto 160px}
 .audit-body p,.audit-body ul{margin:0}
 .audit-body ul{padding-left:1.25rem;display:flex;flex-direction:column;gap:.3rem}
 .rel-empty{background:var(--surface-2);border:1px solid var(--border);border-radius:.55rem;padding:.7rem .85rem;display:flex;flex-direction:column;gap:.25rem}
 .rel-list{margin:0;display:grid;grid-template-columns:minmax(11rem,auto) minmax(0,1fr);gap:.45rem .9rem}
 .rel-list dt{margin:0;color:var(--muted);font-weight:650}.rel-list dd{margin:0}
-@media(max-width:54rem){html{scroll-padding-top:7.5rem}[id]{scroll-margin-top:7.5rem}.dashboard-grid,.two-col{grid-template-columns:minmax(0,1fr)}.status-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.measured-list,.rel-list{grid-template-columns:minmax(0,1fr)}.nav-divider{display:none}}
-@media(max-width:36rem){.checks-grid,.norm-stats{grid-template-columns:minmax(0,1fr)}}
-@media(max-width:28rem){html{scroll-padding-top:9.5rem}[id]{scroll-margin-top:9.5rem}.status-tile{padding:.75rem}.row bdi{flex-basis:100%}}
+.hub-controls{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:.6rem 1rem;margin:0 0 .55rem}
+.hub-controls nav.mail-filter{margin:0}
+.sub-tabs{display:inline-flex;align-items:center;gap:.25rem;padding:.3rem;background:var(--surface);border:1px solid var(--border);border-radius:.65rem;flex-wrap:wrap;max-width:100%}
+.sub-tabs a{display:inline-flex;align-items:center;gap:.4rem;min-height:36px;padding:.25rem .8rem;border-radius:.45rem;text-decoration:none;color:var(--muted);font-weight:650;font-size:.91rem;transition:background-color .14s ease,color .14s ease}
+.sub-tabs a:hover{background:var(--surface-2);color:var(--text)}
+.sub-tabs a[aria-current]{background:var(--accent);color:#fff}
+.sub-tab-count{display:inline-flex;align-items:center;justify-content:center;min-width:1.25rem;height:1.25rem;padding:0 .38rem;border-radius:999px;font-size:.76rem;font-weight:750;font-variant-numeric:tabular-nums;background:var(--warn-bg);color:var(--warn-fg)}
+.sub-tabs a[aria-current] .sub-tab-count{background:#ffffff30;color:#fff}
+.hub-subtitle{margin:0 0 .95rem;font-size:.9rem;color:var(--muted)}
+.section-head{display:flex;align-items:baseline;justify-content:space-between;gap:.5rem 1rem;flex-wrap:wrap;margin:0 0 .65rem}
+.section-head h2{margin:0}
+.section-link{font-size:.86rem;font-weight:650;text-decoration:none;white-space:nowrap}
+.section-link:hover{text-decoration:underline}
+a.badge-link{text-decoration:none;transition:filter .14s ease}
+a.badge-link:hover{filter:brightness(.94);text-decoration:underline}
+.flag-detail-body{margin:.35rem 0 .45rem .15rem;padding:.6rem .8rem;background:var(--surface-2);border:1px solid var(--border);border-radius:.6rem}
+.flag-detail-body .badge{white-space:normal;max-width:100%;margin-inline-end:.35rem}
+#investigations details>summary{display:flex;align-items:center;gap:.45rem;list-style:none;padding:0 .25rem;min-height:44px;border-radius:.45rem;transition:background-color .14s ease}
+#investigations details>summary::-webkit-details-marker{display:none}
+#investigations details>summary::before{content:"▸";color:var(--muted);font-size:.82rem;flex-shrink:0;transition:transform .15s ease}
+#investigations details[open]>summary::before{transform:rotate(90deg)}
+#investigations details>summary:hover{background:var(--surface-2)}
+#investigations details>summary .row{flex:1 1 auto;min-width:0;padding:.6rem 0}
+.flag-filter-reset{display:inline-flex;align-items:center;min-height:40px;padding:.25rem .45rem;font-size:.88rem;font-weight:600;color:var(--muted);text-decoration:none}
+.flag-filter-reset:hover{color:var(--accent);text-decoration:underline}
+@media(pointer:coarse){.tabs a,nav.mail-filter a,.sub-tabs a,.pill-group a,.jump-nav a,.lang-switch a,.btn-sm,.tap,.filter-bar button,.filters button,.filter-bar select,.filter-bar input[type=search],.checks,.flag-filter-reset,.dialog-actions button{min-height:44px}.lang-switch a{padding:.15rem .55rem}}
+@media(max-width:54rem){html{scroll-padding-top:calc(6.5rem + env(safe-area-inset-top))}[id]{scroll-margin-top:calc(6.5rem + env(safe-area-inset-top))}.nav-bar{gap:.45rem .75rem}.tabs{order:3;flex:1 0 100%;flex-wrap:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none;scroll-snap-type:x proximity;padding:.1rem .25rem;margin:0 -.25rem}.tabs::-webkit-scrollbar{display:none}.tabs a{flex:0 0 auto;white-space:nowrap;scroll-snap-align:start}.filter-bar input[type=search],.filter-bar select,.filters select{font-size:16px}.dashboard-grid,.two-col{grid-template-columns:minmax(0,1fr)}.status-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.measured-list,.rel-list{grid-template-columns:minmax(0,1fr)}.nav-divider{display:none}}
+@media(max-width:36rem){.checks-grid,.norm-stats{grid-template-columns:minmax(0,1fr)}table{font-size:.86rem}th,td{padding:.42rem .45rem}}
+@media(max-width:28rem){.nav-bar{gap:.35rem .45rem}.brand{font-size:.96rem;gap:.35rem}.status-tile{padding:.75rem}.row bdi{flex-basis:100%}}
 </style>'''
 TIMEZONE = ZoneInfo('Europe/Amsterdam')
 CONFIRM_SCRIPT_PATH = '/decisions/confirm-choice.js'
@@ -208,7 +236,7 @@ def _version_string() -> str:
 
 
 def page(title, content, *, confirm_script=False, wide=False, selected='', research=False, active_tab='', trail=None, show_status=None):
-    from . import i18n
+    from . import i18n, portal_assets
     lang = i18n.active_language()
     status_visible = _SHOW_STATUS.get() if show_status is None else bool(show_status)
     script = (f'<script src="{CONFIRM_SCRIPT_PATH}" integrity="{CONFIRM_SCRIPT_HASH}" defer></script>'
@@ -223,7 +251,7 @@ def page(title, content, *, confirm_script=False, wide=False, selected='', resea
     )
     footer = f'<footer class="portal-footer"><span>{footer_lbl}</span>{footer_right}</footer>'
     return (f'<!doctype html><html lang="{lang}"><head><meta charset="utf-8">'
-            '<meta name="viewport" content="width=device-width, initial-scale=1">'
+            f'{portal_assets.APP_HEAD_META}'
             f'<title>{escape(title)} — Dokimasia</title>{STYLE}{script}</head><body>'
             f'{_navigation(selected, active_tab=tab, trail=trail, show_status=status_visible)}<main{main_class}>'
             f'<h1>{escape(title)}</h1>{content}</main>{footer}</body></html>')
@@ -288,41 +316,37 @@ def _navigation(selected, *, active_tab='overview', trail=None, show_status=Fals
     from . import i18n
     overview = _url(mailbox=selected)
     stream = _url(weergave='mailstroom', mailbox=selected)
-    investigated = _url(weergave='onderzocht', mailbox=selected)
+    investigations = _url(weergave='onderzocht', mailbox=selected)
     learning = _url(weergave='leren', mailbox=selected)
     stats = _url(weergave='statistiek', mailbox=selected)
-    investigations = _url(onderzoek=1, mailbox=selected)
     status_href = _url(weergave='status', mailbox=selected)
     lbl_overview = i18n.t('nav.overview')
     lbl_stream = i18n.t('nav.mail_stream')
-    lbl_investigated = i18n.t('nav.investigated')
+    lbl_inv = i18n.t('nav.investigations')
     lbl_learning = i18n.t('nav.learning')
     lbl_stats = i18n.t('nav.statistics')
-    lbl_inv = i18n.t('nav.investigations')
     lbl_status = i18n.t('nav.status')
     crumb = ''
     if trail:
         parent, href, child = trail
         if parent in ('Overzicht', 'Overview', 'Übersicht', lbl_overview):
             overview = href
-        elif parent in ('Onderzoeken', 'Investigations', 'Untersuchungen', lbl_inv):
+        elif parent in ('Onderzoeken', 'Investigations', 'Untersuchungen', 'Onderzocht', 'Investigated', 'Untersucht', lbl_inv):
             investigations = href
         elif parent in ('Mailstroom', 'Mail Stream', 'E-Mail-Stream', lbl_stream):
             stream = href
-        elif parent in ('Onderzocht', 'Investigated', 'Untersucht', lbl_investigated):
-            investigated = href
         back_lbl = i18n.t('nav.back_to', parent=parent)
         crumb = (f'<p class="trail"><a href="{href}" aria-label="{escape(back_lbl)}">{escape(parent)}</a>'
                  f'<span aria-hidden="true">›</span><span>{escape(child)}</span></p>')
     cur = ' aria-current="page"'
+    inv_active = active_tab in ('onderzocht', 'investigations')
     links = [
         f'<a href="{overview}"{cur if active_tab == "overview" else ""}>{escape(lbl_overview)}</a>',
         f'<a href="{stream}"{cur if active_tab == "mailstroom" else ""}>{escape(lbl_stream)}</a>',
-        f'<a href="{investigated}"{cur if active_tab == "onderzocht" else ""}>{escape(lbl_investigated)}</a>',
+        f'<a href="{investigations}"{cur if inv_active else ""}>{escape(lbl_inv)}</a>',
         '<span class="nav-divider" aria-hidden="true"></span>',
         f'<a href="{learning}"{cur if active_tab == "leren" else ""}>{escape(lbl_learning)}</a>',
         f'<a href="{stats}"{cur if active_tab == "statistiek" else ""}>{escape(lbl_stats)}</a>',
-        f'<a href="{investigations}"{cur if active_tab == "investigations" else ""}>{escape(lbl_inv)}</a>',
     ]
     if show_status:
         links.append(f'<a href="{status_href}"{cur if active_tab == "status" else ""}>{escape(lbl_status)}</a>')
@@ -330,6 +354,49 @@ def _navigation(selected, *, active_tab='overview', trail=None, show_status=Fals
     return (f'<header class="portal-nav"><nav aria-label="{escape(i18n.t("nav.aria"))}"><div class="nav-bar">'
             f'<a class="brand" href="{overview}"><span class="brand-dot" aria-hidden="true"></span>Dokimasia {ver_pill}</a>'
             f'<div class="tabs">{"".join(links)}</div>{_lang_switcher()}</div>{crumb}</nav></header>')
+
+
+def investigations_header(
+    labels,
+    selected: str,
+    *,
+    active_subtab: str,
+    pending_iban: int = 0,
+    mailbox_href_fn=None,
+) -> str:
+    """Render shared segmented switcher, mailbox pills, and explainer for the Investigations hub."""
+    from . import i18n
+    ai_href = _url('/', weergave='onderzocht', mailbox=selected)
+    iban_href = _url('/', weergave='onderzocht', tab='iban', mailbox=selected)
+    flags_href = _url('/', onderzoek=1, mailbox=selected)
+    count_html = (
+        f'<span class="sub-tab-count">{int(pending_iban)}</span>'
+        if int(pending_iban or 0) > 0 else ''
+    )
+    tabs = (
+        ('ai', ai_href, i18n.t('portal.investigations.subtab.ai'), ''),
+        ('iban', iban_href, i18n.t('portal.investigations.subtab.iban'), count_html),
+        ('flags', flags_href, i18n.t('portal.investigations.subtab.flags'), ''),
+    )
+    sub_links = []
+    for key, href, lbl, extra_html in tabs:
+        cur = ' aria-current="true"' if key == active_subtab else ''
+        sub_links.append(f'<a href="{href}"{cur}>{escape(lbl)}{extra_html}</a>')
+    sub_nav = (
+        f'<nav class="sub-tabs" aria-label="{escape(i18n.t("portal.investigations.subtabs_aria"))}">'
+        f'{"".join(sub_links)}</nav>'
+    )
+    mb_nav = ''
+    if len(labels) > 1:
+        href_fn = mailbox_href_fn or (lambda k: _url('/', weergave='onderzocht', mailbox=k))
+        mb_links = []
+        for key, text in [('', i18n.t('nav.all_mailboxes')), *((k, k.capitalize()) for k in sorted(labels))]:
+            cur = ' aria-current="true"' if key == selected else ''
+            mb_links.append(f'<a href="{href_fn(key)}"{cur}>{escape(text)}</a>')
+        mb_nav = f'<nav class="mail-filter" aria-label="{escape(i18n.t("nav.filter_mailbox"))}">{"".join(mb_links)}</nav>'
+    sub_key = f'portal.investigations.sub.{active_subtab}'
+    subtitle = f'<p class="hub-subtitle">{escape(i18n.t(sub_key))}</p>'
+    return f'<div class="hub-controls">{sub_nav}{mb_nav}</div>{subtitle}'
 
 
 def _trail(context, child, default):
@@ -385,8 +452,12 @@ def _decision_rows(rows, now, since, selected, origin):
     return '<ul class="rows">' + ''.join(links) + '</ul>'
 
 
-def _section(key, title, items):
-    return f'<section class="panel" aria-labelledby="{key}"><h2 id="{key}">{title}</h2>{items}</section>'
+def _section(key, title, items, *, action_html=''):
+    heading = (
+        f'<div class="section-head"><h2 id="{key}">{title}</h2>{action_html}</div>'
+        if action_html else f'<h2 id="{key}">{title}</h2>'
+    )
+    return f'<section class="panel" aria-labelledby="{key}">{heading}{items}</section>'
 
 
 def _trend(days):
@@ -490,7 +561,11 @@ def _harness_callout(harness, selected):
     if active_n:
         bits.append(_badge(i18n.t('portal.overview.harness_active', n=active_n), 'info'))
     if pending_iban:
-        bits.append(_badge(i18n.t('portal.overview.harness_iban_pending', n=pending_iban), 'warn'))
+        iban_href = _url('/', weergave='onderzocht', tab='iban', mailbox=selected)
+        bits.append(
+            f'<a class="badge badge-warn badge-link" href="{iban_href}">'
+            f'{escape(i18n.t("portal.overview.harness_iban_pending", n=pending_iban))}</a>'
+        )
     if tot7:
         bits.append(
             f'<span class="muted">{escape(i18n.t("portal.overview.harness_7d", cleared=int(inv7.get("cleared") or 0), upgraded=int(inv7.get("upgraded") or 0)))}</span>'
@@ -542,11 +617,15 @@ def inbox(rows, recent, labels, selected, running, stats):
     if incomplete:
         active += f'<h3>{escape(i18n.t("decisions.incomplete_heading"))}</h3>' + _decision_rows(incomplete, now, None, selected, 'running')
     receipts = (_decision_rows(recent, now, 'answered_at', selected, 'receipts') if recent else f'<p>{escape(i18n.t("decisions.empty.receipts"))}</p>')
+    flags_action = (
+        f'<a class="section-link" href="{_url(onderzoek=1, mailbox=selected)}">'
+        f'{escape(i18n.t("portal.overview.flag_checks_link"))}</a>'
+    )
     content.extend(['<div class="status-grid">', *tiles, '</div>', callout, '<div class="dashboard-grid"><div>',
                     _section('pending', escape(i18n.t('decisions.section.pending')), pending),
                     _section('running', escape(i18n.t('decisions.section.running')), active),
                     _section('receipts', escape(i18n.t('decisions.section.receipts')), receipts), '</div><div>',
-                    _section('trend', escape(i18n.t('decisions.section.trend')), _trend(days)),
+                    _section('trend', escape(i18n.t('decisions.section.trend')), _trend(days), action_html=flags_action),
                     _section('mailboxes', escape(i18n.t('decisions.section.mailboxes')), _activity(stats['activity'], days is not None)), '</div></div>'])
     return page(i18n.t('decisions.overview_title'), ''.join(content), wide=True, selected=selected)
 
@@ -745,7 +824,17 @@ def _receipt(d, context, *, confirm=None, token=None):
                 + body['top'] + body['audit'], context, receipt_title, default='receipts')
 
 
-def investigations(rows, rules, labels, selected, rule, lowered, number):
+def _flag_outcome_tone(outcome_key: str | None, verdict_key: str | None) -> str:
+    if outcome_key == 'verlaagd':
+        return 'ok'
+    if verdict_key == 'schadelijk':
+        return 'risk'
+    if outcome_key == 'mens':
+        return 'warn'
+    return 'info'
+
+
+def investigations(rows, rules, labels, selected, rule, lowered, number, *, pending_iban: int = 0):
     from . import i18n
     from .i18n.localize import localize_research_text, localize_signal_text
 
@@ -755,18 +844,41 @@ def investigations(rows, rules, labels, selected, rule, lowered, number):
 
     lang = i18n.active_language()
     inv_title = i18n.t('decisions.investigations_title')
+    header = investigations_header(
+        labels,
+        selected,
+        active_subtab='flags',
+        pending_iban=pending_iban,
+        mailbox_href_fn=lambda k: _url(onderzoek=1, mailbox=k, regel=rule, onterecht=lowered),
+    )
     if rows is None:
-        return page(inv_title, f'<p>{escape(i18n.t("decisions.investigations_unavailable"))}</p>', wide=True,
-                    selected=selected, research=True)
-    filters = '<form class="filters" action="/" method="get"><input type="hidden" name="onderzoek" value="1">'
-    if len(labels) > 1:
-        filters += f'<label>{escape(i18n.t("decisions.mailbox"))} <select name="mailbox">' + options(labels, selected, i18n.t('nav.all_mailboxes')) + '</select></label>'
-    elif selected:
+        return page(
+            inv_title,
+            header + f'<section class="panel"><p>{escape(i18n.t("decisions.investigations_unavailable"))}</p></section>',
+            wide=True,
+            selected=selected,
+            research=True,
+        )
+    filters = '<form class="filter-bar" action="/" method="get"><input type="hidden" name="onderzoek" value="1">'
+    if selected:
         filters += f'<input type="hidden" name="mailbox" value="{escape(selected)}">'
-    filters += f'<label>{escape(i18n.t("decisions.filter.rule"))} <select name="regel">' + options(rules, rule, i18n.t('decisions.filter.all_rules')) + '</select></label>'
+    filters += (
+        f'<label>{escape(i18n.t("decisions.filter.rule"))} '
+        f'<select name="regel">{options(rules, rule, i18n.t("decisions.filter.all_rules"))}</select></label>'
+    )
     checked = ' checked' if lowered else ''
-    filters += f'<label class="checks"><input type="checkbox" name="onterecht" value="1"{checked}> {escape(i18n.t("decisions.filter.only_lowered"))}</label> <button>{escape(i18n.t("decisions.filter.submit"))}</button></form>'
-    content = [filters, '<div class="panel rows" id="investigations">']
+    filters += (
+        f'<label class="checks"><input type="checkbox" name="onterecht" value="1"{checked}> '
+        f'{escape(i18n.t("decisions.filter.only_lowered"))}</label>'
+        f'<button type="submit">{escape(i18n.t("decisions.filter.submit"))}</button>'
+    )
+    if rule or lowered:
+        filters += (
+            f'<a class="flag-filter-reset" href="{_url(onderzoek=1, mailbox=selected)}">'
+            f'{escape(i18n.t("portal.investigations.flags.reset"))}</a>'
+        )
+    filters += '</form>'
+    content = [header, filters, '<section class="panel"><div class="rows" id="investigations">']
     for row in rows[:100]:
         text = _row_contents(row, row['age'])
         if row['decision_id']:
@@ -787,19 +899,29 @@ def investigations(rows, rules, labels, selected, rule, lowered, number):
         verdict_lbl = i18n.lookup('FLAG_VERDICTS', row['verdict'],
                                   i18n.lookup('FLAG_VERDICTS', 'onbeslist', 'Undecided'))
         summary_txt = localize_research_text(row['summary'], lang) if row.get('summary') else i18n.t('decisions.inv.unavailable')
-        content.append(f'<article><details><summary><span class="row">{text}</span></summary>'
-                       f'<dl><dt>{escape(i18n.t("decisions.inv.original_reason"))}</dt><dd>{escape(why)}</dd>'
-                       f'<dt>{escape(i18n.t("decisions.inv.result"))}</dt><dd>{escape(summary_txt)}<br>'
-                       f'{escape(verdict_lbl)} · {escape(outcome)}</dd>'
-                       f'<dt>{escape(i18n.t("decisions.inv.human_verdict"))}</dt><dd>{escape(judgement)}</dd></dl></details></article>')
+        tone = _flag_outcome_tone(row.get('outcome'), row.get('verdict'))
+        outcome_badge = _badge(f'{verdict_lbl} · {outcome}', tone)
+        content.append(
+            f'<article><details><summary><span class="row">{text}</span></summary>'
+            f'<div class="flag-detail-body"><dl class="measured-list">'
+            f'<dt>{escape(i18n.t("decisions.inv.original_reason"))}</dt><dd>{escape(why)}</dd>'
+            f'<dt>{escape(i18n.t("decisions.inv.result"))}</dt><dd>{outcome_badge} {escape(summary_txt)}</dd>'
+            f'<dt>{escape(i18n.t("decisions.inv.human_verdict"))}</dt><dd>{escape(judgement)}</dd>'
+            f'</dl></div></details></article>'
+        )
     if not rows:
-        content.append(f'<p>{escape(i18n.t("decisions.inv.empty"))}</p>')
-    content.append(f'</div><nav class="tabs" aria-label="{escape(i18n.t("decisions.inv.pager_aria"))}">')
+        content.append(f'<p class="muted">{escape(i18n.t("decisions.inv.empty"))}</p>')
+    content.append('</div></section>')
+    pager = []
     for n, title in ((number - 1, i18n.t('decisions.inv.newer')), (number + 1, i18n.t('decisions.inv.older'))):
         if n >= 0 and (n < number or len(rows) > 100):
             url = _url(onderzoek=1, mailbox=selected, regel=rule, onterecht=lowered, pagina=n)
-            content.append(f'<a href="{url}">{escape(title)}</a>')
-    content.append('</nav>')
+            pager.append(f'<a class="tap" href="{url}">{escape(title)}</a>')
+    if pager:
+        content.append(
+            f'<nav class="pager" aria-label="{escape(i18n.t("decisions.inv.pager_aria"))}">'
+            + ''.join(pager) + '</nav>'
+        )
     return page(inv_title, ''.join(content), wide=True, selected=selected, research=True)
 
 

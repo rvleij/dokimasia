@@ -120,60 +120,70 @@ class Phase3PortalUnitTests(unittest.TestCase):
             inst_path = _write_synthetic_instance(Path(td), language="en")
             with patch.dict(os.environ, {"DOKIMASIA_INSTANCE_CONFIG": str(inst_path)}):
                 nav = decision_pages._navigation("", active_tab="onderzocht")
-        self.assertIn('/?weergave=onderzocht', nav)
-        self.assertIn('aria-current="page">Investigated</a>', nav)
-        for tab in ("Overview", "Mail Stream", "Senders &amp; Learning", "Statistics", "Investigations"):
-            self.assertIn(tab, nav)
+                nav_flags = decision_pages._navigation("", active_tab="investigations")
+        for rendered in (nav, nav_flags):
+            self.assertIn('/?weergave=onderzocht', rendered)
+            self.assertIn('aria-current="page">Investigations</a>', rendered)
+            self.assertNotIn('>Investigated</a>', rendered)
+            for tab in ("Overview", "Mail Stream", "Investigations", "Senders &amp; Learning", "Statistics"):
+                self.assertIn(tab, rendered)
 
     def test_portal_pages_investigated_escapes_untrusted_values_and_blocks_non_https_urls(self):
+        payload = {
+            "available": True,
+            "counts_7d": {"soft_clear": 2, "iban_verified_clear": 1, "upgrade": 1},
+            "pending_receipts": [{
+                "receipt_id": 7,
+                "mailbox": ALICE_MB,
+                "from_addr": SUPPLIER_ADDR,
+                "iban": IBAN_A,
+                "verified_domain": "supplier.example",
+                "verified_url": "javascript:alert(1)",
+                "created_at": None,
+            }],
+            "resolved_receipts": [],
+            "runs": [{
+                "job_id": 10,
+                "mailbox": ALICE_MB,
+                "uidvalidity": 17,
+                "uid": 42,
+                "subject": "<script>evil()</script>",
+                "from_addr": SUPPLIER_ADDR,
+                "from_domain": "supplier.example",
+                "contract_outcome": "upgrade",
+                "pivot_detected": True,
+                "solicitation_verified": False,
+                "gate_reasons": ["payment_request"],
+                "summary": "<b>Risky</b>",
+                "reasoning": ["<i>Changed bank details</i>"],
+                "model": "investigator-v1",
+                "latency_ms": 340,
+                "tool_call_count": 3,
+                "job_created_at": None,
+            }],
+            "has_more": False,
+        }
         with tempfile.TemporaryDirectory() as td:
             inst_path = _write_synthetic_instance(Path(td), language="en")
             with patch.dict(os.environ, {"DOKIMASIA_INSTANCE_CONFIG": str(inst_path)}):
-                html = portal_pages.investigated(
-                    {
-                        "available": True,
-                        "counts_7d": {"soft_clear": 2, "iban_verified_clear": 1, "upgrade": 1},
-                        "pending_receipts": [{
-                            "receipt_id": 7,
-                            "mailbox": ALICE_MB,
-                            "from_addr": SUPPLIER_ADDR,
-                            "iban": IBAN_A,
-                            "verified_domain": "supplier.example",
-                            "verified_url": "javascript:alert(1)",
-                            "created_at": None,
-                        }],
-                        "resolved_receipts": [],
-                        "runs": [{
-                            "job_id": 10,
-                            "mailbox": ALICE_MB,
-                            "uidvalidity": 17,
-                            "uid": 42,
-                            "subject": "<script>evil()</script>",
-                            "from_addr": SUPPLIER_ADDR,
-                            "from_domain": "supplier.example",
-                            "contract_outcome": "upgrade",
-                            "pivot_detected": True,
-                            "solicitation_verified": False,
-                            "gate_reasons": ["payment_request"],
-                            "summary": "<b>Risky</b>",
-                            "reasoning": ["<i>Changed bank details</i>"],
-                            "model": "investigator-v1",
-                            "latency_ms": 340,
-                            "tool_call_count": 3,
-                            "job_created_at": None,
-                        }],
-                        "has_more": False,
-                    },
-                    ["alice"],
-                    "",
-                    csrf_token="tok-123",
-                    writable=True,
+                ai_html = portal_pages.investigated(
+                    payload, ["alice"], "", subtab="ai", csrf_token="tok-123", writable=True,
                 )
-        self.assertNotIn("<script>evil()</script>", html)
-        self.assertNotIn("javascript:alert(1)", html)
-        self.assertIn(bills.format_iban(IBAN_A), html)
-        self.assertIn("/iban-receipts/7", html)
-        self.assertIn("Pivot detected", html)
+                iban_html = portal_pages.investigated(
+                    payload, ["alice"], "", subtab="iban", csrf_token="tok-123", writable=True,
+                )
+        self.assertNotIn("<script>evil()</script>", ai_html)
+        self.assertIn("Pivot detected", ai_html)
+        self.assertIn("Deep AI", ai_html)
+        self.assertIn("IBAN Receipts", ai_html)
+        self.assertIn("Flag Checks", ai_html)
+        self.assertIn('<span class="sub-tab-count">1</span>', ai_html)
+        self.assertIn('href="/?weergave=onderzocht&amp;tab=iban"', ai_html)
+
+        self.assertNotIn("javascript:alert(1)", iban_html)
+        self.assertIn(bills.format_iban(IBAN_A), iban_html)
+        self.assertIn("/iban-receipts/7", iban_html)
+        self.assertIn('<span class="sub-tab-count">1</span>', iban_html)
 
 
 @unittest.skipUnless(SOCKET, "requires disposable decision PostgreSQL socket")
@@ -457,11 +467,24 @@ class Phase3PortalPgTests(DecisionFixture, unittest.TestCase):
         rid_b = self._seed_receipt(mailbox=BOB_MB, iban=IBAN_B, mid="<http-b@supplier.example>")
         server = self._start_server(decision_writes=True)
 
-        # 1. GET /?weergave=onderzocht renders page + CSRF forms and NEVER mutates DB
-        status, headers, body = self._http(server, "/?weergave=onderzocht", uid="sub-alice-1")
+        # 1a. GET /?weergave=onderzocht renders Deep AI runs, pending badge, and clickable IBAN tile
+        status_ai, _, body_ai = self._http(server, "/?weergave=onderzocht", uid="sub-alice-1")
+        self.assertEqual(status_ai, 200)
+        self.assertIn("Investigations", body_ai)
+        self.assertIn("Supplier invoice", body_ai)
+        self.assertIn('<span class="sub-tab-count">1</span>', body_ai)
+        self.assertIn('href="/?weergave=onderzocht&amp;tab=iban"', body_ai)
+
+        # 1b. GET /?onderzoek=1 (Flag Checks) also shows the pending IBAN badge in the unified switcher
+        status_fl, _, body_fl = self._http(server, "/?onderzoek=1", uid="sub-alice-1")
+        self.assertEqual(status_fl, 200)
+        self.assertIn('<span class="sub-tab-count">1</span>', body_fl)
+        self.assertIn('aria-current="true">Flag Checks</a>', body_fl)
+
+        # 1c. GET /?weergave=onderzocht&tab=iban renders IBAN receipts + CSRF forms and NEVER mutates DB
+        status, headers, body = self._http(server, "/?weergave=onderzocht&tab=iban", uid="sub-alice-1")
         self.assertEqual(status, 200)
-        self.assertIn("Investigated", body)
-        self.assertIn("Supplier invoice", body)
+        self.assertIn("Investigations", body)
         self.assertIn(bills.format_iban(IBAN_A), body)
         self.assertNotIn(bills.format_iban(IBAN_B), body)
         self.assertIn(f'action="/iban-receipts/{rid_a}"', body)
@@ -507,13 +530,13 @@ class Phase3PortalPgTests(DecisionFixture, unittest.TestCase):
             **{"Content-Type": "application/x-www-form-urlencoded", "Origin": PORTAL_ORIGIN, "Cookie": cookie_header},
         )
         self.assertEqual(st_ok, 303)
-        self.assertEqual(h_ok.get("Location"), "/?weergave=onderzocht&melding=anchored")
+        self.assertEqual(h_ok.get("Location"), "/?weergave=onderzocht&tab=iban&melding=anchored")
 
         self.assertEqual(self.query("SELECT status FROM dokimasia.verified_iban_receipt WHERE receipt_id=%s", (rid_a,)), [("anchored",)])
         self.assertEqual(self.query("SELECT iban FROM dokimasia.payment_anchors WHERE mailbox=%s", (ALICE_MB,)), [(IBAN_A,)])
 
         # Following the redirect shows confirmation banner
-        st_after, _, body_after = self._http(server, "/?weergave=onderzocht&melding=anchored", uid="sub-alice-1")
+        st_after, _, body_after = self._http(server, "/?weergave=onderzocht&tab=iban&melding=anchored", uid="sub-alice-1")
         self.assertEqual(st_after, 200)
         self.assertIn("saved permanently as a payment anchor", body_after)
 

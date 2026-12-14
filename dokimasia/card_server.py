@@ -57,7 +57,7 @@ from pathlib import Path
 import psycopg2
 
 from . import cards, tier3_cards, brand_candidates, decisions, decision_csrf, i18n
-from . import cluster_status, decision_pages, decision_read, portal_pages, portal_read
+from . import cluster_status, decision_pages, decision_read, portal_assets, portal_pages, portal_read
 from .decision_access import (
     DecisionAccess,
     ForwardAuthProvider,
@@ -92,6 +92,7 @@ SECURITY_HEADERS = (
     ("X-Robots-Tag", "noindex"),
     ("X-Content-Type-Options", "nosniff"),
     ("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; "
+     "img-src 'self'; manifest-src 'self'; "
      "form-action 'self'; base-uri 'none'; frame-ancestors 'none'"),
 )
 
@@ -112,22 +113,26 @@ _PAGES = {
 _CONFIRM_BUTTON = "Ja, uitvoeren"
 
 # No remote assets, scripts or tracking. Same layout for both decision stages.
-_PAGE_STYLE = '''<meta name="viewport" content="width=device-width, initial-scale=1">
-<style>
+_PAGE_CSS = '''<style>
 :root{color-scheme:light dark;font:17px/1.55 system-ui,sans-serif}
-body{margin:0;background:#edf2f7;color:#182637;padding:24px}
+body{margin:0;background:#edf2f7;color:#182637;padding:max(24px,env(safe-area-inset-top)) max(24px,env(safe-area-inset-right)) max(24px,env(safe-area-inset-bottom)) max(24px,env(safe-area-inset-left))}
 main{max-width:780px;margin:auto;background:white;border-radius:20px;padding:28px;
 box-shadow:0 8px 35px #13263a12}h1{font-size:1.7rem;line-height:1.2}
 section{border:1px solid #ccd7e2;border-radius:12px;padding:18px;margin:16px 0}
+input{font:inherit;font-size:16px;padding:10px 12px;border:1px solid #aebcd0;border-radius:8px;
+width:100%;max-width:22rem;min-height:44px;box-sizing:border-box;background:#f8fafd;color:#182637}
 button{font:inherit;font-weight:650;background:#174e76;color:white;border:0;
-border-radius:8px;padding:12px 18px;cursor:pointer;max-width:100%}
-button:focus-visible{outline:3px solid #d98a00;outline-offset:3px}
+border-radius:8px;padding:12px 18px;min-height:44px;cursor:pointer;max-width:100%;touch-action:manipulation}
+a,summary{touch-action:manipulation}
+button:focus-visible,input:focus-visible{outline:3px solid #d98a00;outline-offset:3px}
 pre{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit}
 p,dd{overflow-wrap:anywhere}.muted{color:#526779}small{font-size:.9rem}
 @media(prefers-color-scheme:dark){body{background:#101820;color:#e9eff5}
-main{background:#1b2835}section{border-color:#526779}.muted{color:#b6c7d8}}
-@media(max-width:540px){body{padding:10px}main{padding:18px}button{width:100%}}
+main{background:#1b2835}section{border-color:#526779}.muted{color:#b6c7d8}
+input{background:#152030;color:#e9eff5;border-color:#435875}}
+@media(max-width:540px){body{padding:max(10px,env(safe-area-inset-top)) max(10px,env(safe-area-inset-right)) max(10px,env(safe-area-inset-bottom)) max(10px,env(safe-area-inset-left))}main{padding:18px}button{width:100%}}
 </style>'''
+_PAGE_STYLE = '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">\n' + _PAGE_CSS
 
 _INITIAL_CHOICES = (
     ('trust', 'Vertrouw deze afzender',
@@ -462,8 +467,8 @@ class CardHandler(BaseHTTPRequestHandler):
                 f"{body}\n"
                 "</main></body>\n</html>\n")
 
-    def _respond(self, code: int, body: str, ctype: str = "text/html; charset=utf-8", *, headers=(),
-                 confirm_script=False) -> None:
+    def _respond(self, code: int, body: str | bytes, ctype: str = "text/html; charset=utf-8", *, headers=(),
+                 confirm_script=False, cache_control: str | None = None) -> None:
         sanitized_headers = []
         for name, value in headers:
             if '\r' in name or '\n' in name or '\r' in value or '\n' in value:
@@ -472,11 +477,13 @@ class CardHandler(BaseHTTPRequestHandler):
                 name.replace('\r', '').replace('\n', ''),
                 value.replace('\r', '').replace('\n', ''),
             ))
-        raw = body.encode("utf-8")
+        raw = body if isinstance(body, (bytes, bytearray)) else body.encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         for name, value in SECURITY_HEADERS:
-            if confirm_script and name == 'Content-Security-Policy':
+            if cache_control is not None and name == 'Cache-Control':
+                value = cache_control
+            elif confirm_script and name == 'Content-Security-Policy':
                 value += f"; script-src '{decision_pages.CONFIRM_SCRIPT_HASH}'"
             self.send_header(name, value)
         for name, value in sanitized_headers:
@@ -617,7 +624,8 @@ class CardHandler(BaseHTTPRequestHandler):
         tok = html.escape(csrf_token, quote=True)
         return (
             f'<!doctype html>\n<html lang="{lang}">\n<head><meta charset="utf-8">'
-            f'<title>{html.escape(i18n.t("card.login_title", lang=lang))}</title>{_PAGE_STYLE}</head>\n<body><main>\n'
+            f'{portal_assets.APP_HEAD_META}'
+            f'<title>{html.escape(i18n.t("card.login_title", lang=lang))}</title>{_PAGE_CSS}</head>\n<body><main>\n'
             f'<h1>{html.escape(i18n.t("card.login_heading", lang=lang))}</h1>\n'
             f'{err_html}'
             '<form method="post" action="/login">\n'
@@ -757,14 +765,26 @@ class CardHandler(BaseHTTPRequestHandler):
             return self._dispatch_get()
 
     def _dispatch_get(self):
-        path, _, query = self.path.partition('?')
+        path, sep, query = self.path.partition('?')
+        static_asset = portal_assets.STATIC_ASSETS.get(path)
+        if static_asset is not None:
+            if sep:
+                self._respond(404, self._page(_PAGES["invalid"]))
+                return
+            payload, ctype = static_asset
+            return self._respond(
+                200,
+                payload,
+                ctype,
+                cache_control=portal_assets.STATIC_CACHE_CONTROL,
+            )
         if path == '/language':
             return self._portal_set_language(query)
         if path == '/login':
             return self._portal_login_get(query)
         if path == '/':
             return self._portal_get(query)
-        if path == decision_pages.CONFIRM_SCRIPT_PATH and not query:
+        if path == decision_pages.CONFIRM_SCRIPT_PATH and not sep:
             return self._respond(200, decision_pages.CONFIRM_SCRIPT, 'text/javascript; charset=utf-8')
         match = re.fullmatch(r'/decisions/([1-9][0-9]{0,18})', path)
         if match:
@@ -1089,10 +1109,13 @@ class CardHandler(BaseHTTPRequestHandler):
                         data = portal_read.statistics_overview(conn, scoped)
                     return self._respond(200, portal_pages.statistics(data, labels, selected))
                 if view == 'onderzocht':
+                    tab = filters.get('tab', '')
                     outcome = filters.get('uitkomst', '')
                     number = filters.get('pagina', '0')
                     notice = filters.get('melding', '')
-                    if (set(filters) - {'weergave', 'mailbox', 'uitkomst', 'pagina', 'melding'}
+                    if (set(filters) - {'weergave', 'mailbox', 'tab', 'uitkomst', 'pagina', 'melding'}
+                            or tab not in ('', 'ai', 'iban')
+                            or (tab == 'iban' and ('uitkomst' in filters or 'pagina' in filters))
                             or outcome not in portal_read.INVESTIGATOR_OUTCOME_FILTERS
                             or not re.fullmatch('[0-9]{1,5}', number)
                             or notice not in ('', 'anchored', 'dismissed', 'flagged',
@@ -1114,7 +1137,8 @@ class CardHandler(BaseHTTPRequestHandler):
                             csrf_token = decision_csrf.issue(key, principal)
                             resp_headers = (('Set-Cookie', decision_csrf.cookie_header(csrf_token, secure=secure)),)
                     body = portal_pages.investigated(
-                        data, labels, selected, outcome=outcome, page_num=int(number),
+                        data, labels, selected, subtab=('iban' if tab == 'iban' else 'ai'),
+                        outcome=outcome, page_num=int(number),
                         csrf_token=csrf_token, writable=writable,
                         writable_mailboxes=frozenset(portal_read._scope(answer_labels)) if writable else frozenset(),
                         notice=notice,
@@ -1138,12 +1162,15 @@ class CardHandler(BaseHTTPRequestHandler):
                         or (rule and not re.fullmatch('[a-z_]{1,48}', rule))
                         or not re.fullmatch('[0-9]{1,6}', number)):
                     return self._respond(404, '')
+                scoped = [selected] if selected else labels
                 with contextlib.closing(server.store_factory()) as conn:
-                    rows, rules = decision_read.investigations(conn, [selected] if selected else labels,
+                    rows, rules = decision_read.investigations(conn, scoped,
                                     rule=rule, lowered=bool(lowered), offset=100 * int(number))
+                    pending_iban = portal_read.pending_iban_receipt_count(conn, scoped) if rows is not None else 0
                 return self._respond(503 if rows is None else 200,
                                      decision_pages.investigations(rows, rules, labels, selected,
-                                                                   rule, lowered, int(number)))
+                                                                   rule, lowered, int(number),
+                                                                   pending_iban=pending_iban))
             except Exception:
                 return self._respond(503, decision_pages.page(i18n.t('card.investigations_unavailable'), '',
                                                               wide=True, research=True,
@@ -1423,7 +1450,7 @@ class CardHandler(BaseHTTPRequestHandler):
         except Exception:
             return self._respond(500, decision_pages.page(
                 i18n.t('decisions.save_failed_title'),
-                f'<p><a href="/?weergave=onderzocht">{html.escape(i18n.t("card.back_to_investigated"))}</a>.</p>'))
+                f'<p><a href="/?weergave=onderzocht&amp;tab=iban">{html.escape(i18n.t("card.back_to_investigated"))}</a>.</p>'))
         finally:
             if conn is not None:
                 conn.close()
@@ -1436,7 +1463,7 @@ class CardHandler(BaseHTTPRequestHandler):
         return self._respond(
             303,
             '',
-            headers=(('Location', f'/?weergave=onderzocht&melding={safe_notice}'),),
+            headers=(('Location', f'/?weergave=onderzocht&tab=iban&melding={safe_notice}'),),
         )
 
     def _brand_request(self, token, action=None):
