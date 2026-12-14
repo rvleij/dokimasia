@@ -865,6 +865,69 @@ class PortalV2ObservabilityTests(unittest.TestCase):
             self.assertIn("Reason one", inv_html)
             self.assertIn("ref:1", inv_html)
 
+    def test_subdomain_normalization_and_malformed_style_counts_resilience(self):
+        seen_domains: list[tuple[str, str]] = []
+
+        def handler(sql: str, params: tuple):
+            if "to_regclass(%s)" in sql:
+                return [{"ok": True}]
+            if "FROM portal_mail_stream" in sql:
+                return [{
+                    "mailbox": "robin@example.com",
+                    "uidvalidity": 1,
+                    "uid": 77,
+                    "first_seen": 1700000000.0,
+                    "from_addr": "billing@mail.vendor.org",
+                    "from_domain": "mail.vendor.org",
+                    "subject": "Subdomain invoice",
+                    "verdict": "safe",
+                    "confidence": 0.9,
+                    "category": "bill",
+                    "model": "m",
+                    "latency_ms": 20,
+                    "decision_id": None,
+                    "decision_status": None,
+                    "decision_choice": None,
+                    "measured": {},
+                }]
+            if "FROM portal_domain_style_profiles" in sql:
+                seen_domains.append(params)
+                return [{
+                    "mailbox": "robin@example.com",
+                    "registrable_domain": "vendor.org",
+                    "typical_link_domains": ["vendor.org"],
+                    "typical_attach_types": ["pdf"],
+                    "dkim_selectors": ["s1"],
+                    "relay_domains": [],
+                    "mailer_families": {"gmail_web": "bad-num", "microsoft_365": 4, "weird": None},
+                    "ask_counts": {"payment": "not-a-number", "credentials": 2, "odd": []},
+                    "sample_n": 10,
+                    "updated_at": None,
+                }]
+            return []
+
+        conn = _FakeConn(handler)
+        det = portal_read.mail_detail(conn, ["robin"], "robin", 1, 77)
+        self.assertIsNotNone(det)
+        self.assertEqual(seen_domains, [("robin@example.com", "vendor.org")])
+        self.assertIsNotNone(det["domain_style_profile"])
+
+        det["style_profile"] = {
+            "primary_lang": "en",
+            "formality": "formal",
+            "sample_n": 1,
+            "ask_counts": {"payment": "broken", "credentials": 1},
+            "mailer_families": {"esp_bulk": None, "apple_mail": 2},
+        }
+        with i18n.use_language("en"):
+            html = portal_pages.mail_detail(det, ["robin"], "")
+        self.assertIn("Organization domain baseline", html)
+        self.assertIn("vendor.org (10 samples)", html)
+        self.assertIn("microsoft_365", html)
+        self.assertIn("credentials (2)", html)
+        self.assertIn("apple_mail", html)
+        self.assertIn("credentials (1)", html)
+
 
 if __name__ == "__main__":
     unittest.main()

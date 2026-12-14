@@ -583,17 +583,11 @@ def mail_detail(row: dict, labels, selected: str) -> str:
         if att_types:
             st_txt += ' · ' + i18n.t('portal.detail.style_attach', types=', '.join(att_types))
         extra_chips: list[str] = []
-        raw_asks = style_prof.get('ask_counts')
-        if isinstance(raw_asks, dict) and raw_asks:
-            for ak, av in sorted(raw_asks.items(), key=lambda kv: (-float(kv[1] or 0), str(kv[0])))[:4]:
-                if float(av or 0) > 0:
-                    a_lbl = str(i18n.lookup('EXPLAIN_ASKS', str(ak), str(ak)))
-                    extra_chips.append(f'<span class="chip">{escape(a_lbl)} ({int(round(float(av)))})</span>')
-        raw_mf = style_prof.get('mailer_families')
-        if isinstance(raw_mf, dict) and raw_mf:
-            for mk, mv in sorted(raw_mf.items(), key=lambda kv: (-float(kv[1] or 0), str(kv[0])))[:3]:
-                if float(mv or 0) > 0:
-                    extra_chips.append(f'<span class="chip">{escape(str(mk))}</span>')
+        for ak, av in _sorted_count_items(style_prof.get('ask_counts'), limit=4):
+            a_lbl = str(i18n.lookup('EXPLAIN_ASKS', ak, ak))
+            extra_chips.append(f'<span class="chip">{escape(a_lbl)} ({int(round(av))})</span>')
+        for mk, _ in _sorted_count_items(style_prof.get('mailer_families'), limit=3):
+            extra_chips.append(f'<span class="chip">{escape(mk)}</span>')
         chips_tail = (' ' + ' '.join(extra_chips)) if extra_chips else ''
         sender_bits.append(
             f'<dt>{escape(i18n.t("portal.detail.style_profile"))}</dt><dd>{escape(st_txt)}{chips_tail}</dd>'
@@ -612,17 +606,11 @@ def mail_detail(row: dict, labels, selected: str) -> str:
         if dsp_att:
             dsp_parts.append(escape(i18n.t('portal.detail.style_attach', types=', '.join(dsp_att))))
         dsp_chips: list[str] = []
-        raw_dsp_mf = dsp.get('mailer_families')
-        if isinstance(raw_dsp_mf, dict) and raw_dsp_mf:
-            for mk, mv in sorted(raw_dsp_mf.items(), key=lambda kv: (-float(kv[1] or 0), str(kv[0])))[:3]:
-                if float(mv or 0) > 0:
-                    dsp_chips.append(f'<span class="chip">{escape(str(mk))}</span>')
-        raw_dsp_asks = dsp.get('ask_counts')
-        if isinstance(raw_dsp_asks, dict) and raw_dsp_asks:
-            for ak, av in sorted(raw_dsp_asks.items(), key=lambda kv: (-float(kv[1] or 0), str(kv[0])))[:4]:
-                if float(av or 0) > 0:
-                    a_lbl = str(i18n.lookup('EXPLAIN_ASKS', str(ak), str(ak)))
-                    dsp_chips.append(f'<span class="chip">{escape(a_lbl)} ({int(round(float(av)))})</span>')
+        for mk, _ in _sorted_count_items(dsp.get('mailer_families'), limit=3):
+            dsp_chips.append(f'<span class="chip">{escape(mk)}</span>')
+        for ak, av in _sorted_count_items(dsp.get('ask_counts'), limit=4):
+            a_lbl = str(i18n.lookup('EXPLAIN_ASKS', ak, ak))
+            dsp_chips.append(f'<span class="chip">{escape(a_lbl)} ({int(round(av))})</span>')
         dsp_tail = (' ' + ' '.join(dsp_chips)) if dsp_chips else ''
         sender_bits.append(
             f'<dt>{escape(i18n.t("portal.detail.org_baseline"))}</dt>'
@@ -703,15 +691,18 @@ def mail_detail(row: dict, labels, selected: str) -> str:
 
 def _sorted_dist_items(raw: dict | None, limit: int = 5) -> list[tuple[str, float]]:
     """Parse positive numeric dict values, normalize >1.0 sums to [0,1], and sort descending."""
+    import math
     if not isinstance(raw, dict) or not raw:
         return []
     pairs: list[tuple[str, float]] = []
     for k, v in raw.items():
+        if isinstance(v, bool):
+            continue
         try:
             fv = float(v)
         except (TypeError, ValueError):
             continue
-        if fv > 0:
+        if math.isfinite(fv) and fv > 0:
             pairs.append((str(k), fv))
     if not pairs:
         return []
@@ -722,15 +713,18 @@ def _sorted_dist_items(raw: dict | None, limit: int = 5) -> list[tuple[str, floa
 
 
 def _sorted_count_items(raw: dict | None, limit: int = 5) -> list[tuple[str, float]]:
+    import math
     if not isinstance(raw, dict) or not raw:
         return []
     pairs: list[tuple[str, float]] = []
     for k, v in raw.items():
+        if isinstance(v, bool):
+            continue
         try:
             fv = float(v)
         except (TypeError, ValueError):
             continue
-        if fv > 0:
+        if math.isfinite(fv) and fv > 0:
             pairs.append((str(k), fv))
     pairs.sort(key=lambda kv: (-kv[1], kv[0]))
     return pairs[:limit]

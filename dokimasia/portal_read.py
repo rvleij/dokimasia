@@ -481,13 +481,15 @@ def mail_detail(conn, labels, mailbox_label: str, uidvalidity: int, uid: int) ->
             row['style_profile'] = dict(style_rows[0]) if style_rows else None
         row['domain_style_profile'] = None
         if dom:
+            from . import features as _features
+            reg_dom = _features.registrable_domain(dom) or dom
             i_rows = _safe_query(
                 cur,
                 '''SELECT dkim_d, return_path_dom, primary_lang, n, last_seen
                    FROM sender_infra
                    WHERE mailbox = %s AND registrable_domain = %s
                    ORDER BY n DESC, last_seen DESC LIMIT 5''',
-                (mailbox, dom),
+                (mailbox, reg_dom),
             )
             row['sender_infra'] = [dict(r) for r in (i_rows or ())]
             if _regclass_exists(cur, 'portal_domain_style_profiles'):
@@ -499,7 +501,7 @@ def mail_detail(conn, labels, mailbox_label: str, uidvalidity: int, uid: int) ->
                        FROM portal_domain_style_profiles
                        WHERE mailbox = %s AND registrable_domain = %s
                        LIMIT 1''',
-                    (mailbox, dom),
+                    (mailbox, reg_dom),
                 )
                 if dsp_rows:
                     row['domain_style_profile'] = dict(dsp_rows[0])
