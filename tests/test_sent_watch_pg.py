@@ -1083,5 +1083,79 @@ class SentWatchPgTests(DecisionFixture, unittest.TestCase):
         self.assertEqual(row_promoted, [(1, 3, "mature_two_way")])
 
 
+class GmailSentFolderDiscoveryTests(unittest.TestCase):
+    def test_gmail_en_nl_de_special_use_and_auto(self):
+        en_box = _StrictReadOnlyBox(
+            folders=[
+                b'(\\HasNoChildren \\Trash) "/" "[Gmail]/Trash"',
+                b'(\\HasNoChildren \\Junk) "/" "[Gmail]/Spam"',
+                b'(\\HasNoChildren \\All) "/" "[Gmail]/All Mail"',
+                b'(\\HasNoChildren \\Sent) "/" "[Gmail]/Sent Mail"',
+            ],
+            uidvalidity_by_folder={"INBOX": 17, "[Gmail]/Sent Mail": 801},
+        )
+        self.assertEqual(sent_watch.discover_sent_folder(en_box), "[Gmail]/Sent Mail")
+        self.assertEqual(
+            sent_watch.discover_sent_folder(en_box, _make_cfg(sent_folder="auto")),
+            "[Gmail]/Sent Mail",
+        )
+
+        nl_box = _StrictReadOnlyBox(
+            folders=[
+                b'(\\HasNoChildren \\Trash) "/" "[Gmail]/Prullenbak"',
+                b'(\\HasNoChildren \\Junk) "/" "[Gmail]/Spam"',
+                b'(\\HasNoChildren \\Sent) "/" "[Gmail]/Verzonden berichten"',
+            ],
+            uidvalidity_by_folder={"INBOX": 17, "[Gmail]/Verzonden berichten": 802},
+        )
+        self.assertEqual(
+            sent_watch.discover_sent_folder(nl_box),
+            "[Gmail]/Verzonden berichten",
+        )
+        self.assertEqual(
+            sent_watch.discover_sent_folder(nl_box, _make_cfg(sent_folder="auto")),
+            "[Gmail]/Verzonden berichten",
+        )
+
+        de_box = _StrictReadOnlyBox(
+            folders=[
+                b'(\\HasNoChildren \\Trash) "/" "[Google Mail]/Papierkorb"',
+                b'(\\HasNoChildren \\Junk) "/" "[Google Mail]/Spam"',
+                b'(\\HasNoChildren \\Sent) "/" "[Google Mail]/Gesendet"',
+            ],
+            uidvalidity_by_folder={"INBOX": 17, "[Google Mail]/Gesendet": 803},
+        )
+        self.assertEqual(
+            sent_watch.discover_sent_folder(de_box),
+            "[Google Mail]/Gesendet",
+        )
+
+    def test_gmail_refuses_trash_and_spam_and_supports_fallback(self):
+        box = _StrictReadOnlyBox(
+            folders=[
+                b'(\\HasNoChildren \\Trash) "/" "[Gmail]/Trash"',
+                b'(\\HasNoChildren \\Junk) "/" "[Gmail]/Spam"',
+                b'(\\HasNoChildren \\Trash) "/" "[Google Mail]/Papierkorb"',
+                b'(\\HasNoChildren) "/" "[Gmail]/Sent Mail"',
+            ],
+            uidvalidity_by_folder={"INBOX": 17, "[Gmail]/Sent Mail": 804},
+        )
+        # Fallback works when \Sent attribute is omitted
+        self.assertEqual(sent_watch.discover_sent_folder(box), "[Gmail]/Sent Mail")
+        # Trash/Spam/Junk configured overrides are strictly refused
+        self.assertEqual(
+            sent_watch.discover_sent_folder(box, _make_cfg(sent_folder="[Gmail]/Trash")),
+            "",
+        )
+        self.assertEqual(
+            sent_watch.discover_sent_folder(box, _make_cfg(sent_folder="[Gmail]/Spam")),
+            "",
+        )
+        self.assertEqual(
+            sent_watch.discover_sent_folder(box, _make_cfg(sent_folder="[Google Mail]/Papierkorb")),
+            "",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

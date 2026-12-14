@@ -485,6 +485,113 @@ class BackfillUnitTests(unittest.TestCase):
         self.assertEqual(rc3, 2)
         self.assertIn("DOKIMASIA_DSN", buf_err3.getvalue())
 
+    def test_select_backfill_folders_uses_all_mail_only_without_dedicated_archive(self):
+        gmail_listed = [
+            (r"\Noselect \HasChildren", "[Gmail]"),
+            (r"\HasNoChildren", "INBOX"),
+            (r"\HasNoChildren \Sent", "[Gmail]/Verzonden berichten"),
+            (r"\HasNoChildren \All", "[Gmail]/Alle berichten"),
+            (r"\HasNoChildren \Drafts", "[Gmail]/Concepten"),
+            (r"\HasNoChildren \Junk", "[Gmail]/Spam"),
+            (r"\HasNoChildren \Trash", "[Gmail]/Prullenbak"),
+        ]
+        self.assertEqual(
+            backfill.select_backfill_folders(gmail_listed),
+            ["[Gmail]/Verzonden berichten", "INBOX", "[Gmail]/Alle berichten"],
+        )
+        # When dedicated \Archive exists, \All is NOT included in backfill folders.
+        mixed_listed = gmail_listed + [(r"\HasNoChildren \Archive", "Archive")]
+        self.assertEqual(
+            backfill.select_backfill_folders(mixed_listed),
+            ["[Gmail]/Verzonden berichten", "INBOX", "Archive"],
+        )
+
+    def test_gmail_all_mail_backfill_skips_drafts_duplicates_self_sent_and_flagged(self):
+        class _GmailAllConn(_FakeReadOnlyConn):
+            def uid(self, command: str, *args):
+                if command.upper() == "SEARCH" and "DRAFT" in args:
+                    draft_uids = meta_drafts = self.folders[self.selected].get("draft_uids", [])
+                    return "OK", [" ".join(str(u) for u in meta_drafts).encode("ascii")]
+                return super().uid(command, *args)
+
+        sent_mail = _make_raw_mail(
+            from_hdr="alice@gmail.com",
+            to_hdr="partner@partner.example",
+            message_id="<sent-dup@gmail.com>",
+        )
+        self_sent_extra = _make_raw_mail(
+            from_hdr="alice@gmail.com",
+            to_hdr="other@partner.example",
+            message_id="<self-in-all@gmail.com>",
+        )
+        draft_mail = _make_raw_mail(
+            from_hdr="partner@partner.example",
+            message_id="<draft-in-all@partner.example>",
+        )
+        flagged_quarantine_mail = _make_raw_mail(
+            from_hdr="phisher@evil.example",
+            message_id="<phish-in-quarantine@evil.example>",
+            auth_results="mx.google.com; dmarc=pass",
+        )
+        clean_archived_mail = _make_raw_mail(
+            from_hdr="Jan de Vries <jan@partner.example>",
+            to_hdr="alice@gmail.com",
+            message_id="<clean-archived@partner.example>",
+            auth_results="mx.google.com; dmarc=pass",
+        )
+
+        folders = {
+            "[Gmail]/Sent Mail": {
+                "flags": r"\HasNoChildren \Sent",
+                "uidvalidity": 10,
+                "messages": {1: sent_mail},
+            },
+            "INBOX": {
+                "flags": r"\HasNoChildren",
+                "uidvalidity": 11,
+                "messages": {},
+            },
+            "[Gmail]/All Mail": {
+                "flags": r"\HasNoChildren \All",
+                "uidvalidity": 12,
+                "draft_uids": [202],
+                "messages": {
+                    201: sent_mail,               # duplicate of Sent -> skipped
+                    202: draft_mail,              # \Draft -> skipped before fetch
+                    203: self_sent_extra,         # From == mailbox -> skipped
+                    204: flagged_quarantine_mail, # blocked by ledger -> skipped
+                    205: clean_archived_mail,     # clean historical inbound -> processed!
+                },
+            },
+        }
+        box = _FakeReadOnlyBox(folders)
+        box.conn = _GmailAllConn(folders)
+        store = _InMemoryStateStore()
+
+        processed_mids: list[str] = []
+        orig_proc = backfill.process_backfill_message
+
+        def _capture_proc(*args, **kwargs):
+            res = orig_proc(*args, **kwargs)
+            if res.get("status") == "processed":
+                processed_mids.append(res.get("message_id", ""))
+            return res
+
+        with (
+            mock.patch.object(
+                backfill, "_load_flagged_mail_mids", return_value={"<phish-in-quarantine@evil.example>"}
+            ),
+            mock.patch.object(backfill, "process_backfill_message", side_effect=_capture_proc),
+            mock.patch.object(backfill, "get_backfill_state", return_value=None),
+            mock.patch.object(backfill, "upsert_backfill_state"),
+        ):
+            summary = backfill.backfill_mailbox(store, box, mailbox="alice@gmail.com")
+
+        self.assertEqual(summary["folders"], ["[Gmail]/Sent Mail", "INBOX", "[Gmail]/All Mail"])
+        self.assertEqual(processed_mids, ["<sent-dup@gmail.com>", "<clean-archived@partner.example>"])
+        # Draft uid 202 was never fetched at all
+        self.assertNotIn(("[Gmail]/All Mail", 202), box.fetch_calls)
+
 
 if __name__ == "__main__":
     unittest.main()

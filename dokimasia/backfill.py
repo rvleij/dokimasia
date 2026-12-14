@@ -24,7 +24,7 @@ import time
 from typing import Any
 from urllib.parse import urlparse
 
-from . import conversation, features, imap_context, tone
+from . import baseline, conversation, features, imap_context, tone
 
 log = logging.getLogger(__name__)
 
@@ -37,7 +37,18 @@ DEFAULT_RATE_LIMIT = 25.0
 BATCH_COMMIT_SIZE = 25
 RSPAMD_SKIP_SCORE = 8.0
 
-_ARCHIVE_SEGMENTS = frozenset({"archive", "archives", "archief"})
+_ARCHIVE_SEGMENTS = frozenset({"archive", "archives", "archief", "archiv"})
+_ALL_MAIL_SEGMENTS = frozenset({
+    "all mail",
+    "alle berichten",
+    "alle nachrichten",
+    "tous les messages",
+    "todos los mensajes",
+    "tutti i messaggi",
+    "wszystkie",
+    "todos os e-mails",
+    "alle e-mails",
+})
 _IMAP_MONTHS = (
     "",
     "Jan", "Feb", "Mar", "Apr", "May", "Jun",
@@ -192,6 +203,15 @@ def _is_archive_folder(folder: str, flags_low: str = "") -> bool:
     return False
 
 
+def _is_all_mail_folder(folder: str, flags_low: str = "") -> bool:
+    if imap_context.is_forbidden_folder(folder):
+        return False
+    if r"\all" in flags_low or r"\allmail" in flags_low:
+        return True
+    segs = imap_context._folder_segments(folder)
+    return bool(segs) and segs[-1] in _ALL_MAIL_SEGMENTS
+
+
 def _is_inbox_folder(folder: str) -> bool:
     segs = imap_context._folder_segments(folder)
     return segs == ["inbox"]
@@ -201,11 +221,14 @@ def select_backfill_folders(listed_folders: list[tuple[str, str]]) -> list[str]:
     """Select INBOX, Archive (+ subfolders), and Sent folders; strictly refuse Trash/Junk/Spam.
 
     Orders Sent folders first (so user-initiated thread roots are indexed before inbound
-    replies), followed by INBOX, then Archive folders (deterministic case-insensitive sort).
+    replies), followed by INBOX, then dedicated Archive folders (deterministic case-insensitive
+    sort). Falls back to RFC 6154 ``\\All`` (e.g. ``[Gmail]/All Mail``) only when no dedicated
+    Archive folder exists.
     """
     sent_list: list[str] = []
     inbox_list: list[str] = []
     archive_list: list[str] = []
+    all_mail_list: list[str] = []
     seen: set[str] = set()
 
     for raw_flags, raw_name in listed_folders or ():
@@ -213,7 +236,12 @@ def select_backfill_folders(listed_folders: list[tuple[str, str]]) -> list[str]:
         name = str(raw_name or "").strip().strip('"').strip()
         if not name:
             continue
-        if r"\noselect" in flags_low or r"\trash" in flags_low or r"\junk" in flags_low:
+        if (
+            r"\noselect" in flags_low
+            or r"\trash" in flags_low
+            or r"\junk" in flags_low
+            or r"\drafts" in flags_low
+        ):
             continue
         if imap_context.is_forbidden_folder(name):
             continue
@@ -230,11 +258,16 @@ def select_backfill_folders(listed_folders: list[tuple[str, str]]) -> list[str]:
         elif _is_archive_folder(name, flags_low):
             seen.add(key)
             archive_list.append(name)
+        elif _is_all_mail_folder(name, flags_low):
+            seen.add(key)
+            all_mail_list.append(name)
 
     sent_list.sort(key=str.lower)
     inbox_list.sort(key=str.lower)
     archive_list.sort(key=str.lower)
-    return sent_list + inbox_list + archive_list
+    all_mail_list.sort(key=str.lower)
+    tail = archive_list if archive_list else all_mail_list
+    return sent_list + inbox_list + tail
 
 
 def should_skip_inbound(parsed_msg, *, authserv_id: str = "") -> tuple[bool, str]:
@@ -488,7 +521,8 @@ def process_backfill_message(
     recipients = [a for a in to_addrs if a != mb] or list(to_addrs)
     primary_participant = recipients[0] if recipients else from_addr
     extra_participants = recipients[1:] if len(recipients) > 1 else []
-    own_domain = mb.rsplit("@", 1)[-1] if "@" in mb else ""
+    raw_own_domain = mb.rsplit("@", 1)[-1].strip().lower() if "@" in mb else ""
+    own_domain = "" if (not raw_own_domain or baseline.is_shared_mailbox_domain(raw_own_domain)) else raw_own_domain
 
     conversation.record_thread_turn(
         store,
@@ -699,9 +733,11 @@ def is_mailbox_backfill_complete(
 
 # --- Strict read-only IMAP primitives ---------------------------------------
 
-def _discover_folders_with_roles(box) -> list[tuple[str, bool]]:
-    if hasattr(box, "list_folders_detailed"):
-        listed = box.list_folders_detailed()
+def _discover_folders_with_meta(box) -> list[tuple[str, bool, bool]]:
+    list_det = getattr(box, "list_folders_detailed", None)
+    listed = list_det() if callable(list_det) else None
+    if isinstance(listed, (list, tuple)):
+        pass
     elif getattr(box, "conn", None) is not None:
         typ, rows = box.conn.list()
         if typ != "OK":
@@ -710,12 +746,36 @@ def _discover_folders_with_roles(box) -> list[tuple[str, bool]]:
     else:
         return []
     sent_flagged: set[str] = set()
+    all_flagged: set[str] = set()
     for raw_flags, raw_name in listed or ():
+        flags_low = str(raw_flags or "").lower()
         name = str(raw_name or "").strip().strip('"').strip()
-        if name and r"\sent" in str(raw_flags or "").lower():
+        if not name:
+            continue
+        if r"\sent" in flags_low:
             sent_flagged.add(name.lower())
+        if r"\all" in flags_low or r"\allmail" in flags_low:
+            all_flagged.add(name.lower())
     chosen = select_backfill_folders(listed)
-    return [(f, bool(imap_context.is_sent_folder(f) or f.lower() in sent_flagged)) for f in chosen]
+    out: list[tuple[str, bool, bool]] = []
+    all_fn = getattr(box, "is_all_mail_folder", None)
+    for f in chosen:
+        f_low = f.lower()
+        is_sent = bool(imap_context.is_sent_folder(f, box=box) or f_low in sent_flagged)
+        is_all = bool(
+            (not is_sent)
+            and (
+                f_low in all_flagged
+                or _is_all_mail_folder(f)
+                or (callable(all_fn) and all_fn(f) is True)
+            )
+        )
+        out.append((f, is_sent, is_all))
+    return out
+
+
+def _discover_folders_with_roles(box) -> list[tuple[str, bool]]:
+    return [(f, is_sent) for f, is_sent, _is_all in _discover_folders_with_meta(box)]
 
 
 def _discover_folders(box) -> list[str]:
@@ -724,7 +784,7 @@ def _discover_folders(box) -> list[str]:
 
 def _select_readonly(box, folder: str) -> int:
     """Select an allowed folder strictly read-only (`EXAMINE`). Hard-refuses Trash/Junk/Spam."""
-    if imap_context.is_forbidden_folder(folder):
+    if imap_context.is_forbidden_folder(folder, box=box):
         raise ValueError(f"forbidden folder refused for backfill: {folder!r}")
     res = box.select(folder, readonly=True)
     if isinstance(res, tuple):
@@ -739,6 +799,62 @@ def _uid_search_since(box, since_str: str) -> list[int]:
     if typ != "OK":
         raise RuntimeError(f"UID SEARCH SINCE {since_str} failed: {typ}")
     return imap_context._parse_uid_list(data)
+
+
+def _uid_search_drafts(box) -> set[int]:
+    """Return UIDs carrying ``\\Draft`` in the currently selected folder (fail-open empty set)."""
+    conn = getattr(box, "conn", None)
+    if conn is None or not callable(getattr(conn, "uid", None)):
+        return set()
+    try:
+        typ, data = conn.uid("SEARCH", None, "DRAFT")
+        if typ != "OK":
+            return set()
+        return set(imap_context._parse_uid_list(data))
+    except Exception as exc:
+        log.debug("backfill UID SEARCH DRAFT skipped: %s", exc)
+        return set()
+
+
+def _load_flagged_mail_mids(db, mailbox: str) -> set[str]:
+    """Return lowercase Message-IDs already judged risky/quarantined in `dokimasia.mail`."""
+    if db is None or not hasattr(db, "cursor") or not mailbox:
+        return set()
+    mids: set[str] = set()
+    try:
+        with db.cursor() as cur:
+            cur.execute("SELECT to_regclass('dokimasia.mail') IS NOT NULL")
+            row = cur.fetchone()
+            if not (row and _row_values(row)[0]):
+                return set()
+            cur.execute(
+                """SELECT DISTINCT message_id
+                FROM dokimasia.mail
+                WHERE lower(mailbox) = lower(%s)
+                  AND btrim(COALESCE(message_id, '')) <> ''
+                  AND (
+                    lower(COALESCE(verdict, '')) IN ('suspicious', 'phishing', 'scam')
+                    OR (
+                      pg_input_is_valid(decision_evidence, 'jsonb')
+                      AND (
+                        (decision_evidence::jsonb ->> 'effective_level') IN ('2', '3')
+                        OR lower(COALESCE(decision_evidence::jsonb ->> 'floor', '')) IN ('suspicious', 'phishing')
+                        OR (decision_evidence::jsonb #> '{result,moved}') = 'true'::jsonb
+                        OR lower(COALESCE(decision_evidence::jsonb #>> '{investigator,outcome}', '')) = 'upgrade'
+                      )
+                    )
+                  )""",
+                (mailbox,),
+            )
+            for r in cur.fetchall() or ():
+                val = str(_row_values(r)[0] or "").strip()
+                if val:
+                    norm = _normalize_mid(val).lower()
+                    if norm:
+                        mids.add(norm)
+    except Exception:
+        _safe_rollback(db)
+    return mids
 
 
 def _fetch_peek_raw(box, uid: int) -> bytes:
@@ -789,21 +905,27 @@ def backfill_mailbox(
         raise ValueError("mailbox must be non-empty")
 
     # Hard-refuse forbidden folders before issuing any IMAP command.
-    folder_roles: list[tuple[str, bool]] = []
+    folder_roles: list[tuple[str, bool, bool]] = []
     if folders is not None:
         seen_f: set[str] = set()
+        all_fn = getattr(box, "is_all_mail_folder", None)
         for f in folders:
             clean = str(f or "").strip().strip('"').strip()
             if not clean:
                 continue
-            if imap_context.is_forbidden_folder(clean):
+            if imap_context.is_forbidden_folder(clean, box=box):
                 raise ValueError(f"forbidden folder refused for backfill: {clean!r}")
             if clean.lower() not in seen_f:
                 seen_f.add(clean.lower())
-                folder_roles.append((clean, imap_context.is_sent_folder(clean)))
+                is_s = imap_context.is_sent_folder(clean, box=box)
+                is_a = (not is_s) and (
+                    _is_all_mail_folder(clean)
+                    or (callable(all_fn) and all_fn(clean) is True)
+                )
+                folder_roles.append((clean, is_s, is_a))
     else:
-        folder_roles = _discover_folders_with_roles(box)
-    selected_folders = [f for f, _s in folder_roles]
+        folder_roles = _discover_folders_with_meta(box)
+    selected_folders = [f for f, _s, _a in folder_roles]
 
     now_dt = _to_utc_dt(now) or datetime.now(timezone.utc)
     since_dt = now_dt - timedelta(days=max(1, int(days)))
@@ -842,9 +964,11 @@ def backfill_mailbox(
     partial_folders: list[str] = []
     failed_folders: list[str] = []
     budget_exhausted = False
+    seen_mids: set[str] = set()
+    blocked_mids: set[str] | None = None
 
     try:
-        for folder, folder_is_sent in folder_roles:
+        for folder, folder_is_sent, folder_is_all in folder_roles:
             if budget_exhausted:
                 break
 
@@ -910,6 +1034,17 @@ def backfill_mailbox(
                 continue
 
             candidates = [u for u in all_uids if u > last_uid]
+            draft_skipped = 0
+            if folder_is_all and candidates:
+                draft_uids = _uid_search_drafts(box)
+                if draft_uids:
+                    before_n = len(candidates)
+                    candidates = [u for u in candidates if u not in draft_uids]
+                    draft_skipped = before_n - len(candidates)
+                    total_skipped += draft_skipped
+                if blocked_mids is None:
+                    blocked_mids = _load_flagged_mail_mids(db, mb)
+
             if not candidates:
                 anchor_uid = max(last_uid, max(all_uids, default=0))
                 if db is not None:
@@ -921,7 +1056,7 @@ def backfill_mailbox(
                         last_uid=anchor_uid,
                         target_days=days,
                         processed_delta=0,
-                        skipped_delta=0,
+                        skipped_delta=draft_skipped,
                         status="complete",
                         last_error=None,
                         version=BACKFILL_VERSION,
@@ -933,7 +1068,7 @@ def backfill_mailbox(
             is_sent = bool(folder_is_sent)
             cur_last_uid = last_uid
             batch_proc = 0
-            batch_skip = 0
+            batch_skip = draft_skipped
             batch_since_commit = 0
             first_commit_for_folder = True
             done_in_folder = 0
@@ -966,26 +1101,54 @@ def backfill_mailbox(
                     done_in_folder += 1
                     batch_since_commit += 1
                 else:
-                    outcome = process_backfill_message(
-                        store,
-                        raw,
-                        mailbox=mb,
-                        folder=folder,
-                        is_sent=is_sent,
-                        msg_date=None,
-                        thread_cutoff=thread_cutoff,
-                        authserv_id=authserv_id,
-                    )
-                    if outcome.get("status") == "processed":
-                        batch_proc += 1
-                        total_processed += 1
-                    else:
+                    skip_all_reason = ""
+                    mid_low = ""
+                    if folder_is_all and raw:
+                        try:
+                            hdr_msg = features.parse_message(bytes(raw))
+                            mid_low = _normalize_mid(hdr_msg.get("Message-ID") or "").lower()
+                            from_addrs = _extract_addrs(hdr_msg, "From")
+                            from_low = from_addrs[0].lower() if from_addrs else ""
+                            if mid_low and mid_low in seen_mids:
+                                skip_all_reason = "all_mail_duplicate"
+                            elif mid_low and blocked_mids and mid_low in blocked_mids:
+                                skip_all_reason = "all_mail_flagged_risk"
+                            elif from_low and from_low == mb:
+                                skip_all_reason = "all_mail_self_sent"
+                        except Exception:
+                            pass
+
+                    if skip_all_reason:
                         batch_skip += 1
                         total_skipped += 1
-                    total_fetched += 1
-                    cur_last_uid = uid
-                    done_in_folder += 1
-                    batch_since_commit += 1
+                        total_fetched += 1
+                        cur_last_uid = uid
+                        done_in_folder += 1
+                        batch_since_commit += 1
+                    else:
+                        outcome = process_backfill_message(
+                            store,
+                            raw,
+                            mailbox=mb,
+                            folder=folder,
+                            is_sent=is_sent,
+                            msg_date=None,
+                            thread_cutoff=thread_cutoff,
+                            authserv_id=authserv_id,
+                        )
+                        omid = _normalize_mid(outcome.get("message_id") or "").lower() or mid_low
+                        if omid:
+                            seen_mids.add(omid)
+                        if outcome.get("status") == "processed":
+                            batch_proc += 1
+                            total_processed += 1
+                        else:
+                            batch_skip += 1
+                            total_skipped += 1
+                        total_fetched += 1
+                        cur_last_uid = uid
+                        done_in_folder += 1
+                        batch_since_commit += 1
 
                 if batch_since_commit >= BATCH_COMMIT_SIZE:
                     if db is not None:
@@ -1016,7 +1179,7 @@ def backfill_mailbox(
                     mailbox=mb,
                     folder=folder,
                     uidvalidity=uv,
-                    last_uid=cur_last_uid,
+                    last_uid=max(cur_last_uid, max(all_uids, default=0)) if folder_complete else cur_last_uid,
                     target_days=days,
                     processed_delta=batch_proc,
                     skipped_delta=batch_skip,
@@ -1030,7 +1193,7 @@ def backfill_mailbox(
             else:
                 partial_folders.append(folder)
     finally:
-        if prev_selected and not imap_context.is_forbidden_folder(prev_selected):
+        if prev_selected and not imap_context.is_forbidden_folder(prev_selected, box=box):
             try:
                 _select_readonly(box, prev_selected)
             except Exception as exc:

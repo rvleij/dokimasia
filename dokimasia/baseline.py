@@ -180,6 +180,21 @@ SHARED_SENDER_DOMAINS = frozenset({
     "intercom-mail.com", "typeform.com", "docusign.net",
 })
 
+# Multi-tenant consumer / paid consumer mailbox providers not already in features.FREEMAIL
+# or SHARED_SENDER_DOMAINS. Kept separate from features.FREEMAIL so sender freemail scoring
+# in signals.py remains unchanged while preventing shared mailbox hosters from ever acting
+# as a private own_domain.
+SHARED_MAILBOX_DOMAINS = frozenset({
+    "fastmail.com", "fastmail.fm", "fastmail.net", "fastmail.org",
+    "mailbox.org", "posteo.de", "posteo.net", "migadu.com",
+    "tuta.com", "tuta.io", "tutanota.com", "tutanota.de",
+    "pm.me", "hey.com", "gmx.com", "gmx.net", "aol.com",
+    "yahoo.co.uk", "yahoo.nl", "yahoo.de", "yahoo.fr",
+    "hotmail.nl", "hotmail.co.uk", "hotmail.de", "hotmail.fr",
+    "live.nl", "live.co.uk", "outlook.nl", "outlook.de",
+    "xs4all.nl", "planet.nl", "hetnet.nl", "casema.nl", "chello.nl", "upcmail.nl",
+})
+
 
 def is_shared_sender_domain(dom: str) -> bool:
     """True when `dom` (or its registrable domain) is a freemail or multi-tenant shared domain."""
@@ -194,6 +209,23 @@ def is_shared_sender_domain(dom: str) -> bool:
         candidates.add(td)
     blocked = FREEMAIL | SHARED_SENDER_DOMAINS
     return any(c in blocked for c in candidates if c)
+
+
+def is_shared_mailbox_domain(dom: str) -> bool:
+    """True when `dom` is a shared/freemail/multi-tenant consumer mailbox provider domain.
+
+    Custom organizational domains (e.g. Google Workspace on a private domain) return False.
+    """
+    if is_shared_sender_domain(dom):
+        return True
+    from .features import registrable_domain
+    from .public_suffix import registrable_domain as psl_domain
+    clean = (dom or "").strip().lower().rstrip(".")
+    candidates = {clean, registrable_domain(clean)}
+    td = psl_domain(clean)
+    if td:
+        candidates.add(td)
+    return any(c in SHARED_MAILBOX_DOMAINS for c in candidates if c)
 
 
 def eligible_domain_relation(domain_relation: dict | None, *, auth: dict | None,
@@ -337,11 +369,13 @@ def exact_own_domain(from_addr: str, own_domain: str) -> bool:
 
     ``jane@mail.example.com`` ends in ``example.com`` but not in ``@example.com`` — the
     review measured that on purpose, and this is the same test the old callers
-    each wrote out by hand.
+    each wrote out by hand. Shared/freemail mailbox domains never match.
     """
     own = (own_domain or "").strip().lower()
+    if not own or is_shared_mailbox_domain(own):
+        return False
     addr = (from_addr or "").strip().lower()
-    return bool(own) and addr.endswith("@" + own)
+    return addr.endswith("@" + own)
 
 
 def own_domain_status(from_addr: str, own_domain: str,

@@ -22,6 +22,59 @@ import sys
 log = logging.getLogger(__name__)
 
 FLAGS_RE = re.compile(rb"FLAGS \(([^)]*)\)")
+_LIST_ROW_RE = re.compile(
+    r'^\((?P<flags>[^)]*)\)\s+(?:"(?:\\.|[^"\\])*"|NIL|\S+)\s+(?P<name>.+?)\s*$'
+)
+_FOLDER_SPLIT_RE = re.compile(r"[/\\.]")
+_ALL_MAIL_SEGMENTS = frozenset({
+    "all mail",
+    "alle berichten",
+    "alle nachrichten",
+    "tous les messages",
+    "todos los mensajes",
+    "tutti i messaggi",
+    "wszystkie",
+    "todos os e-mails",
+    "alle e-mails",
+})
+_ARCHIVE_DISCOVERY_SEGMENTS = frozenset({"archive", "archives", "archief", "archiv"})
+_SPAM_DISCOVERY_SEGMENTS = frozenset({
+    "junk",
+    "junk email",
+    "junk e-mail",
+    "junk-e-mail",
+    "spam",
+    "spamverdacht",
+    "ongewenst",
+    "ongewenste email",
+    "ongewenste e-mail",
+    "unerwünscht",
+    "unerwuenscht",
+})
+
+
+def _quote_mailbox(name: str) -> str:
+    """Quote an IMAP mailbox wire name cleanly without decoding modified UTF-7."""
+    escaped = str(name or "").replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def _unquote_wire_mailbox(raw_name: str, *, is_literal: bool = False) -> str:
+    name = raw_name.strip("\r\n")
+    if is_literal:
+        return name
+    name = name.strip()
+    if len(name) >= 2 and name[0] == '"' and name[-1] == '"':
+        inner = name[1:-1]
+        return inner.replace('\\"', '"').replace("\\\\", "\\")
+    return name
+
+
+def _wire_segments(folder: str) -> list[str]:
+    raw = (folder or "").strip().strip('"').strip()
+    if not raw:
+        return []
+    return [" ".join(p.strip().lower().split()) for p in _FOLDER_SPLIT_RE.split(raw) if p.strip()]
 
 
 @dataclass(frozen=True)
@@ -84,6 +137,8 @@ class Mailbox:
         self.selected: str | None = None
         self.supports_custom_keywords: bool = True
         self._subscribed_folders: set[str] = set()
+        self._listed_folders_cache: tuple[object, tuple[tuple[frozenset[str], str], ...]] | None = None
+        self._special_use_cache: tuple[object, dict[str, str]] | None = None
 
     # --- connection ------------------------------------------------------
     def connect(self) -> None:
@@ -106,6 +161,8 @@ class Mailbox:
             raise
         self.selected = None
         self._subscribed_folders = set()
+        self._listed_folders_cache = None
+        self._special_use_cache = None
         log.info("imap connected %s as %s transport=%s", self.host, self.user,
                  'IPv6' if self.conn.sock.family == socket.AF_INET6 else 'IPv4')
 
@@ -125,6 +182,8 @@ class Mailbox:
         self.selected = None
         self.supports_custom_keywords = True
         self._subscribed_folders = set()
+        self._listed_folders_cache = None
+        self._special_use_cache = None
 
     def alive(self) -> bool:
         try:
@@ -132,18 +191,190 @@ class Mailbox:
         except Exception:
             return False
 
+    # --- RFC 6154 SPECIAL-USE folder discovery & helpers -----------------
+    def list_folders(self, *, refresh: bool = False) -> tuple[tuple[frozenset[str], str], ...]:
+        """Return cached ``((flags_frozenset, wire_name), ...)`` for selectable IMAP folders.
+
+        Preserves exact raw IMAP wire names (including modified UTF-7 and localized Gmail/Google Mail
+        names), parses both plain rows and IMAP literal tuples, and skips ``\\Noselect`` entries.
+        """
+        conn = getattr(self, "conn", None)
+        if conn is None or not callable(getattr(conn, "list", None)):
+            return ()
+        cache = getattr(self, "_listed_folders_cache", None)
+        if not refresh and isinstance(cache, tuple) and len(cache) == 2 and cache[0] is conn:
+            return cache[1]
+        try:
+            typ, rows = conn.list()
+        except Exception as exc:
+            log.debug("IMAP LIST failed: %s", exc)
+            return ()
+        if typ != "OK" or not rows:
+            return ()
+
+        parsed: list[tuple[frozenset[str], str]] = []
+        for row in rows:
+            flags_str = ""
+            raw_name = ""
+            is_literal = False
+            if isinstance(row, tuple) and len(row) >= 2:
+                head = (
+                    row[0].decode("latin-1", "replace")
+                    if isinstance(row[0], (bytes, bytearray))
+                    else str(row[0])
+                )
+                tail = (
+                    row[1].decode("latin-1", "replace")
+                    if isinstance(row[1], (bytes, bytearray))
+                    else str(row[1])
+                )
+                fm = re.search(r"\((?P<flags>[^)]*)\)", head)
+                flags_str = fm.group("flags") if fm else ""
+                raw_name = tail
+                is_literal = True
+            elif isinstance(row, (bytes, bytearray, str)):
+                line = row.decode("latin-1", "replace") if isinstance(row, (bytes, bytearray)) else str(row)
+                stripped = line.strip()
+                if not stripped or stripped == ")":
+                    continue
+                m = _LIST_ROW_RE.match(stripped)
+                if not m:
+                    continue
+                flags_str = m.group("flags") or ""
+                raw_name = m.group("name") or ""
+            else:
+                continue
+
+            flags = frozenset(tok.strip().lower() for tok in flags_str.split() if tok.strip())
+            if r"\noselect" in flags:
+                continue
+            name = _unquote_wire_mailbox(raw_name, is_literal=is_literal)
+            if not name:
+                continue
+            parsed.append((flags, name))
+
+        result = tuple(parsed)
+        self._listed_folders_cache = (conn, result)
+        return result
+
+    def discover_special_use(self, *, refresh: bool = False) -> dict[str, str]:
+        """Map lowercase RFC 6154 flags (e.g. ``\\sent``, ``\\all``, ``\\junk``) to wire names."""
+        conn = getattr(self, "conn", None)
+        if conn is None:
+            return {}
+        cache = getattr(self, "_special_use_cache", None)
+        if not refresh and isinstance(cache, tuple) and len(cache) == 2 and cache[0] is conn:
+            return dict(cache[1])
+
+        listed = self.list_folders(refresh=refresh)
+        mapping: dict[str, str] = {}
+        target_flags = (r"\sent", r"\archive", r"\all", r"\junk", r"\trash", r"\drafts")
+        for flags, name in listed:
+            norm_flags = set(flags)
+            if r"\allmail" in norm_flags:
+                norm_flags.add(r"\all")
+            for tf in target_flags:
+                if tf in norm_flags and tf not in mapping:
+                    mapping[tf] = name
+        self._special_use_cache = (conn, dict(mapping))
+        return mapping
+
+    def is_special_use(self, folder: str, flag: str) -> bool:
+        """True if `folder` advertises RFC 6154 `flag` (e.g. ``\\trash``, ``\\junk``, ``\\all``)."""
+        clean = (folder or "").strip().strip('"').strip().lower()
+        want = (flag or "").strip().lower()
+        if not clean or not want:
+            return False
+        want_alts = {want}
+        if want == r"\all":
+            want_alts.add(r"\allmail")
+        for flags, name in self.list_folders():
+            if name.strip().lower() == clean and (flags & want_alts):
+                return True
+        return False
+
+    def is_all_mail_folder(self, folder: str) -> bool:
+        """True for RFC 6154 ``\\All`` folders or known localized All Mail names."""
+        if self.is_special_use(folder, r"\all"):
+            return True
+        segs = _wire_segments(folder)
+        if not segs:
+            return False
+        return segs[-1] in _ALL_MAIL_SEGMENTS
+
+    def resolve_sent_folder(self, configured: str = "") -> str:
+        clean = (configured or "").strip()
+        if clean and clean.lower() != "auto":
+            return clean
+        special = self.discover_special_use()
+        if r"\sent" in special:
+            return special[r"\sent"]
+        return "Sent"
+
+    def resolve_archive_folder(self, configured: str = "") -> tuple[str, bool]:
+        """Return ``(folder_name, is_all_mail)``.
+
+        Prefers explicit config, then RFC 6154 ``\\Archive``, then named Archive folders, and
+        only falls back to RFC 6154 ``\\All`` (e.g. ``[Gmail]/All Mail``) when no dedicated
+        Archive exists.
+        """
+        clean = (configured or "").strip()
+        if clean and clean.lower() != "auto":
+            return clean, self.is_all_mail_folder(clean)
+        special = self.discover_special_use()
+        if r"\archive" in special:
+            return special[r"\archive"], False
+        for flags, name in self.list_folders():
+            if r"\trash" in flags or r"\junk" in flags:
+                continue
+            segs = _wire_segments(name)
+            if segs and segs[0] in _ARCHIVE_DISCOVERY_SEGMENTS:
+                return name, False
+        if r"\all" in special:
+            return special[r"\all"], True
+        for flags, name in self.list_folders():
+            if r"\trash" in flags or r"\junk" in flags:
+                continue
+            if self.is_all_mail_folder(name):
+                return name, True
+        return "Archive", False
+
+    def resolve_spam_folder(self, configured: str = "Junk") -> str:
+        """Resolve human-triggered spam folder target.
+
+        ``""`` disables Junk moves; ``"auto"`` discovers RFC 6154 ``\\Junk`` or fails closed to ``""``.
+        """
+        clean = (configured or "").strip()
+        if not clean:
+            return ""
+        if clean.lower() != "auto":
+            return clean
+        special = self.discover_special_use()
+        if r"\junk" in special:
+            candidate = special[r"\junk"]
+            if not self.is_special_use(candidate, r"\trash"):
+                return candidate
+        for flags, name in self.list_folders():
+            if r"\trash" in flags:
+                continue
+            segs = _wire_segments(name)
+            if segs and segs[-1] in _SPAM_DISCOVERY_SEGMENTS:
+                return name
+        return ""
+
     # --- folders ---------------------------------------------------------
     def ensure_folder(self, name: str) -> bool:
         """Create IMAP folder if absent and subscribe to it best-effort so mail clients show it."""
         folder = (name or "").strip()
         if not folder:
             return False
-        escaped = folder.replace("\\", "\\\\").replace('"', '\\"')
-        quoted = f'"{escaped}"'
+        quoted = _quote_mailbox(folder)
         typ, data = self.conn.create(quoted)
         if typ == "OK":
             log.info("created IMAP folder %s", folder)
             self._subscribe_quiet(folder, quoted)
+            self._listed_folders_cache = None
+            self._special_use_cache = None
             return True
         text = b" ".join(d if isinstance(d, bytes) else str(d).encode() for d in (data or []))
         upper = text.upper()
@@ -175,7 +406,7 @@ class Mailbox:
         subscribed.add(folder)
 
     def select(self, folder: str, readonly: bool = False) -> int:
-        typ, data = self.conn.select(f'"{folder}"', readonly=readonly)
+        typ, data = self.conn.select(_quote_mailbox(folder), readonly=readonly)
         if typ != "OK":
             raise RuntimeError(f"SELECT {folder} failed: {data}")
         self.selected = folder
@@ -217,8 +448,15 @@ class Mailbox:
                 return raw.encode("utf-8", "surrogateescape") if isinstance(raw, str) else raw
         raise RuntimeError(f"FETCH {uid} returned no body")
 
-    def count_from(self, addr: str, folders: tuple[str, ...],
-                   exclude_uid: int | None = None) -> int:
+    def count_from(
+        self,
+        addr: str,
+        folders: tuple[str, ...],
+        exclude_uid: int | None = None,
+        *,
+        exclude_message_id: str = "",
+        own_mailbox: str = "",
+    ) -> int:
         """How many messages this address sent BEFORE the one under judgement.
 
         `exclude_uid` is not optional in practice: the mail being judged is sitting in the INBOX
@@ -229,7 +467,12 @@ class Mailbox:
         self-match fixed in de0c843, one layer down.
         """
         total = 0
+        own_low = (own_mailbox or "").strip().lower()
+        addr_low = (addr or "").strip().lower()
         for folder in folders:
+            is_all = self.is_all_mail_folder(folder)
+            if is_all and own_low and addr_low == own_low:
+                continue
             try:
                 self.select(folder, readonly=True)
             except RuntimeError:
@@ -239,14 +482,25 @@ class Mailbox:
                 uids = data[0].split()
                 if exclude_uid is not None and folder.strip('"').upper() == "INBOX":
                     uids = [u for u in uids if u != str(exclude_uid).encode()]
+                if exclude_message_id and is_all:
+                    try:
+                        mtyp, mdata = self.conn.uid(
+                            "SEARCH", None, "HEADER", "Message-ID", exclude_message_id
+                        )
+                        if mtyp == "OK" and mdata and mdata[0]:
+                            excluded_mids = set(mdata[0].split())
+                            uids = [u for u in uids if u not in excluded_mids]
+                    except Exception:
+                        pass
                 total += len(uids)
         self.select("INBOX", readonly=False)
         return total
 
-    def count_sent_to(self, addr: str, folder: str = "Sent") -> int:
+    def count_sent_to(self, addr: str, folder: str = "") -> int:
         """Did *I* ever write to this address? Proof of a two-way relationship."""
+        target = (folder or "").strip() or self.resolve_sent_folder()
         try:
-            self.select(folder, readonly=True)
+            self.select(target, readonly=True)
         except RuntimeError:
             return 0
         typ, data = self.conn.uid("SEARCH", None, "TO", f'"{addr}"')
@@ -413,7 +667,7 @@ class Mailbox:
     def copy_to(self, uid: int, folder: str, message_id: str) -> bool:
         """COPY, then prove it landed (no UIDPLUS here), then restore the prior folder selection."""
         prev = self.selected or "INBOX"
-        typ, data = self.conn.uid("COPY", str(uid), f'"{folder}"')
+        typ, data = self.conn.uid("COPY", str(uid), _quote_mailbox(folder))
         if typ != "OK":
             log.error("COPY uid=%s -> %s failed: %s", uid, folder, data)
             return False
@@ -426,11 +680,47 @@ class Mailbox:
         return found
 
     def safe_expunge(self, uid: int) -> bool:
-        r"""Delete exactly one message. Aborts if any OTHER message is already flagged \Deleted.
+        r"""Delete exactly one message.
 
-        No UIDPLUS => no UID EXPUNGE. A bare EXPUNGE would also destroy whatever another client
-        (Apple Mail) has queued, so we refuse rather than guess.
+        When the server advertises UIDPLUS (RFC 4315 — Gmail, Dovecot, Fastmail), uses single-UID
+        ``UID STORE +FLAGS (\Deleted)`` followed by ``UID EXPUNGE <uid>`` and verifies absence of
+        ``<uid>`` in the selected folder. This handles Gmail's default Auto-Expunge ON as well as
+        Auto-Expunge OFF without touching another client's ``\Deleted`` messages.
+
+        Without UIDPLUS, preserves the legacy guarded bare-EXPUNGE path: aborts if any OTHER
+        message is already flagged ``\Deleted``.
         """
+        raw_caps = getattr(self.conn, "capabilities", None)
+        if isinstance(raw_caps, (tuple, list, set, frozenset)):
+            caps = {
+                (c.decode("ascii", "ignore") if isinstance(c, (bytes, bytearray)) else str(c)).upper()
+                for c in raw_caps
+            }
+        else:
+            caps = set()
+
+        if "UIDPLUS" in caps:
+            typ, _ = self.conn.uid("STORE", str(uid), "+FLAGS", r"(\Deleted)")
+            if typ != "OK":
+                return False
+            typ, _ = self.conn.uid("EXPUNGE", str(uid))
+            if typ != "OK":
+                return False
+            typ, data = self.conn.uid("SEARCH", None, "UID", str(uid))
+            if typ != "OK":
+                return False
+            raw = data[0] if data and data[0] else b""
+            tokens = raw.split() if isinstance(raw, (bytes, bytearray)) else str(raw).split()
+            remaining = set()
+            for tok in tokens:
+                s = tok.decode("ascii", "ignore") if isinstance(tok, (bytes, bytearray)) else str(tok)
+                if s.isdigit():
+                    remaining.add(int(s))
+            if uid in remaining:
+                log.error("UID EXPUNGE uid=%s left message present in %s", uid, self.selected)
+                return False
+            return True
+
         typ, _ = self.conn.uid("STORE", str(uid), "+FLAGS", r"(\Deleted)")
         if typ != "OK":
             return False

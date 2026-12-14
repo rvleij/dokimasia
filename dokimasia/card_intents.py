@@ -23,6 +23,7 @@ import time
 import psycopg2
 import psycopg2.extras
 
+from .actions import is_forbidden_folder, is_trash_folder
 from .features import registrable_domain
 
 log = logging.getLogger("dokimasia.card_intents")
@@ -261,8 +262,21 @@ def _effect(
             enqueue_investigator=enqueue_investigator,
         )
     source = (row.get("source_folder") or "").strip() or "INBOX"
-    junk = (junk_folder or "Junk").strip() or "Junk"
-    if source.lower() in _TRASH or junk.lower() in _TRASH:
+    raw_junk = (junk_folder if junk_folder is not None else "Junk").strip()
+    if raw_junk.lower() == "auto":
+        resolver = getattr(box, "resolve_spam_folder", None)
+        resolved = resolver("auto") if callable(resolver) else ""
+        junk = resolved if isinstance(resolved, str) else ""
+        if row["action"] == "junk" and not junk:
+            return _fail(conn, row, "spam_folder_unresolved")
+    else:
+        junk = raw_junk or "Junk"
+    if (
+        source.lower() in _TRASH
+        or (junk and junk.lower() in _TRASH)
+        or is_trash_folder(source, box=box)
+        or (junk and is_trash_folder(junk, box=box))
+    ):
         return _skip(conn, row, "refused_trash")
     try:
         box.select(source, readonly=True)
@@ -339,6 +353,215 @@ def _hold(conn, box, row: dict, source: str) -> str:
     return "applied"
 
 
+_CLAWBACK_FLAGGED_REASONS = frozenset({"moved_ai_reviewed", "flagged_only", "flagged_seen_in_inbox"})
+
+
+def _investigator_detail_proves_flag(detail: object) -> bool:
+    d = str(detail or "").strip()
+    if not d:
+        return False
+    return (
+        d.startswith("flagged:")
+        or d.startswith("moved:")
+        or d.startswith("moved_")
+        or d in ("flagged_already_seen", "missing_mid_flagged_only")
+    )
+
+
+def _evidence_proves_flag(raw_ev: object) -> bool:
+    import json as _json
+
+    if isinstance(raw_ev, dict):
+        ev = raw_ev
+    elif isinstance(raw_ev, str) and raw_ev.strip().startswith("{"):
+        try:
+            parsed = _json.loads(raw_ev)
+        except Exception:
+            return False
+        ev = parsed if isinstance(parsed, dict) else None
+    else:
+        return False
+    if not ev:
+        return False
+    res = ev.get("result")
+    if isinstance(res, dict) and res.get("flagged") is True:
+        return True
+    inv = ev.get("investigator")
+    if isinstance(inv, dict) and inv.get("imap_flagged") is True:
+        return True
+    return False
+
+
+def _resolve_pg_optional_table(cur, name: str) -> str | None:
+    for cand in (f"dokimasia.{name}", name):
+        cur.execute("SELECT to_regclass(%s) IS NOT NULL", (cand,))
+        r = cur.fetchone()
+        ok = r.get(next(iter(r))) if isinstance(r, dict) else (r[0] if r else False)
+        if ok:
+            return cand
+    return None
+
+
+def _ledger_proves_dokimasia_flagged(
+    conn,
+    mailbox: str,
+    mid: str,
+    *,
+    uid: int | None = None,
+    uidvalidity: int | None = None,
+) -> bool:
+    """Return True iff durable ledger proves Dokimasia (not a human) applied ``\\Flagged``.
+
+    Never inspects ``card_action`` ``hold`` rows (which mark ``held`` even when already
+    human-starred). Strictly fail-closed on missing tables, missing target IDs, or DB errors.
+    """
+    mb_low = (mailbox or "").strip().lower()
+    mid_low = (mid or "").strip().lower()
+    try:
+        uid_val = int(uid or 0)
+        uv_val = int(uidvalidity or 0)
+    except (TypeError, ValueError):
+        uid_val, uv_val = 0, 0
+    if not conn or not mb_low or (not mid_low and not (uid_val > 0 and uv_val > 0)):
+        return False
+
+    try:
+        if _is_pg(conn):
+            matched = False
+            use_savepoint = not bool(getattr(conn, "autocommit", False))
+            with conn.cursor() as cur:
+                if use_savepoint:
+                    cur.execute("SAVEPOINT mg_ledger_flag_chk")
+                try:
+                    mail_tbl = _resolve_pg_optional_table(cur, "mail")
+                    if mail_tbl:
+                        cur.execute(
+                            f"""SELECT decision_evidence
+                            FROM {mail_tbl}
+                            WHERE lower(mailbox) = %s
+                              AND (
+                                (%s <> '' AND lower(btrim(COALESCE(message_id, ''))) = %s)
+                                OR (%s > 0 AND %s > 0 AND uidvalidity = %s AND uid = %s)
+                              )
+                            ORDER BY first_seen DESC
+                            LIMIT 10""",
+                            (mb_low, mid_low, mid_low, uv_val, uid_val, uv_val, uid_val),
+                        )
+                        for (raw_ev,) in cur.fetchall() or ():
+                            if _evidence_proves_flag(raw_ev):
+                                matched = True
+                                break
+
+                    if not matched:
+                        inv_tbl = _resolve_pg_optional_table(cur, "investigator_outbox")
+                        if inv_tbl:
+                            cur.execute(
+                                f"""SELECT detail
+                                FROM {inv_tbl}
+                                WHERE lower(mailbox) = %s
+                                  AND status = 'applied'
+                                  AND (
+                                    (%s <> '' AND lower(btrim(COALESCE(message_id, ''))) = %s)
+                                    OR (%s > 0 AND %s > 0 AND uidvalidity = %s AND uid = %s)
+                                  )""",
+                                (mb_low, mid_low, mid_low, uv_val, uid_val, uv_val, uid_val),
+                            )
+                            for (detail,) in cur.fetchall() or ():
+                                if _investigator_detail_proves_flag(detail):
+                                    matched = True
+                                    break
+
+                    if not matched:
+                        cb_tbl = _resolve_pg_optional_table(cur, "tier3_clawback_outbox")
+                        if cb_tbl:
+                            cur.execute(
+                                f"""SELECT reason
+                                FROM {cb_tbl}
+                                WHERE lower(mailbox) = %s
+                                  AND status = 'applied'
+                                  AND (
+                                    (%s <> '' AND lower(btrim(COALESCE(message_id, ''))) = %s)
+                                    OR (%s > 0 AND %s > 0 AND mail_uidvalidity = %s AND mail_uid = %s)
+                                  )""",
+                                (mb_low, mid_low, mid_low, uv_val, uid_val, uv_val, uid_val),
+                            )
+                            for (reason,) in cur.fetchall() or ():
+                                if str(reason or "").strip() in _CLAWBACK_FLAGGED_REASONS:
+                                    matched = True
+                                    break
+
+                    if use_savepoint:
+                        cur.execute("RELEASE SAVEPOINT mg_ledger_flag_chk")
+                except Exception:
+                    if use_savepoint:
+                        try:
+                            cur.execute("ROLLBACK TO SAVEPOINT mg_ledger_flag_chk")
+                            cur.execute("RELEASE SAVEPOINT mg_ledger_flag_chk")
+                        except Exception:
+                            pass
+                    raise
+            return matched
+
+        if isinstance(conn, sqlite3.Connection):
+            def _sqlite_has(name: str) -> bool:
+                return conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                    (name,),
+                ).fetchone() is not None
+
+            if _sqlite_has("mail"):
+                rows = conn.execute(
+                    """SELECT decision_evidence
+                    FROM mail
+                    WHERE lower(mailbox) = ?
+                      AND (
+                        (? <> '' AND lower(trim(COALESCE(message_id, ''))) = ?)
+                        OR (? > 0 AND ? > 0 AND uidvalidity = ? AND uid = ?)
+                      )""",
+                    (mb_low, mid_low, mid_low, uv_val, uid_val, uv_val, uid_val),
+                ).fetchall()
+                for (raw_ev,) in rows:
+                    if _evidence_proves_flag(raw_ev):
+                        return True
+
+            if _sqlite_has("investigator_outbox"):
+                rows = conn.execute(
+                    """SELECT detail
+                    FROM investigator_outbox
+                    WHERE lower(mailbox) = ?
+                      AND status = 'applied'
+                      AND (
+                        (? <> '' AND lower(trim(COALESCE(message_id, ''))) = ?)
+                        OR (? > 0 AND ? > 0 AND uidvalidity = ? AND uid = ?)
+                      )""",
+                    (mb_low, mid_low, mid_low, uv_val, uid_val, uv_val, uid_val),
+                ).fetchall()
+                for (detail,) in rows:
+                    if _investigator_detail_proves_flag(detail):
+                        return True
+
+            if _sqlite_has("tier3_clawback_outbox"):
+                rows = conn.execute(
+                    """SELECT reason
+                    FROM tier3_clawback_outbox
+                    WHERE lower(mailbox) = ?
+                      AND status = 'applied'
+                      AND (
+                        (? <> '' AND lower(trim(COALESCE(message_id, ''))) = ?)
+                        OR (? > 0 AND ? > 0 AND mail_uidvalidity = ? AND mail_uid = ?)
+                      )""",
+                    (mb_low, mid_low, mid_low, uv_val, uid_val, uv_val, uid_val),
+                ).fetchall()
+                for (reason,) in rows:
+                    if str(reason or "").strip() in _CLAWBACK_FLAGGED_REASONS:
+                        return True
+            return False
+    except Exception as exc:
+        log.debug("ledger flag-ownership lookup failed closed (%s)", type(exc).__name__)
+        return False
+    return False
+
+
 def _unflag_restore(
     conn,
     box,
@@ -363,7 +586,13 @@ def _unflag_restore(
         )
     )
     for folder in ordered_folders:
-        if folder and folder not in candidates and folder.lower() not in _TRASH and folder.lower() not in {"junk", "spam"}:
+        if (
+            folder
+            and folder not in candidates
+            and folder.lower() not in _TRASH
+            and folder.lower() not in {"junk", "spam"}
+            and not is_forbidden_folder(folder, box=box)
+        ):
             candidates.append(folder)
 
     found_folder = ""
@@ -395,8 +624,23 @@ def _unflag_restore(
             raise _Unreachable() from exc
         return _fail(conn, row, "select_failed")
 
+    ledger_owned = False
+    if getattr(box, "supports_custom_keywords", True) is False:
+        ledger_owned = _ledger_proves_dokimasia_flagged(
+            conn,
+            row.get("mailbox") or "",
+            mid,
+            uid=row.get("uid"),
+            uidvalidity=row.get("uidvalidity"),
+        )
+
     res = guarded_restore_and_unflag(
-        box, uid, mid, found_folder, thunderbird_labels=thunderbird_labels,
+        box,
+        uid,
+        mid,
+        found_folder,
+        thunderbird_labels=thunderbird_labels,
+        ledger_owned=ledger_owned,
     )
     if res.get("restored"):
         _stamp(conn, row, "restored_unflagged" if res.get("unflagged") else "restored")
