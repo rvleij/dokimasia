@@ -151,6 +151,7 @@ class DecisionHTTP(DecisionFixture, unittest.TestCase):
             f'<a href="{overview}"{current if tab == "overview" else ""}>Overzicht</a>'
             f'<a href="{stream}"{current if tab == "mailstroom" else ""}>Mailstroom</a>'
             f'<a href="{investigated}"{current if tab == "onderzocht" else ""}>Onderzocht</a>'
+            f'<span class="nav-divider" aria-hidden="true"></span>'
             f'<a href="{learning}"{current if tab == "leren" else ""}>Afzenders &amp; Leren</a>'
             f'<a href="{stats}"{current if tab == "statistiek" else ""}>Statistiek</a>'
             f'<a href="{investigations}"{current if tab == "investigations" else ""}>Onderzoeken</a>'
