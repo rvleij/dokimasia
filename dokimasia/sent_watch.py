@@ -1079,11 +1079,22 @@ def _update_outbound_profiles(
                                    maturity_tier = CASE
                                        WHEN COALESCE(dokimasia.contact_identity_graph.first_seen, EXCLUDED.first_seen)
                                             <= (%s - interval '14 days')
+                                        AND (dokimasia.contact_identity_graph.out_n + 1) >= %s
+                                        AND (dokimasia.contact_identity_graph.in_n + dokimasia.contact_identity_graph.out_n + 1) >= %s
                                            THEN 'mature_two_way'
                                        ELSE 'fresh_two_way'
                                    END,
                                    updated_at = now()""",
-                            (mb, addr, reg_dom, sent_at, sent_at, now_utc),
+                            (
+                                mb,
+                                addr,
+                                reg_dom,
+                                sent_at,
+                                sent_at,
+                                now_utc,
+                                conversation.MATURE_TWO_WAY_MIN_OUT,
+                                conversation.MATURE_TWO_WAY_MIN_TOTAL,
+                            ),
                         )
         _safe_commit(db)
     except Exception as exc:

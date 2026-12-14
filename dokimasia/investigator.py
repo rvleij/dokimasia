@@ -250,13 +250,15 @@ def evaluate_doubt_gate(
 
     id_ctx = identity_ctx if isinstance(identity_ctx, dict) else {}
     maturity = str(id_ctx.get("maturity_tier") or "first_contact")
+    trusted_fresh_two_way = bool(human_trusted and maturity == "fresh_two_way")
 
     sensitive_asks = [
         k for k in SENSITIVE_ASKS
         if asks.get(k) and not (k == "paid_service" and sig.get("routine_paid_service"))
     ]
     if sensitive_asks and maturity != "mature_two_way":
-        reasons.append("ask_non_mature:" + ",".join(sensitive_asks))
+        if not trusted_fresh_two_way:
+            reasons.append("ask_non_mature:" + ",".join(sensitive_asks))
     elif sensitive_asks and maturity == "mature_two_way" and not is_bulk:
         def _safe_num(val, default: float = 0.0) -> float:
             try:
@@ -309,7 +311,7 @@ def evaluate_doubt_gate(
         reasons.append("flood_buried_alert_candidate")
 
     abused_saas = facts.get("abused_saas_hosts") or sig.get("abused_saas_hosts")
-    if abused_saas and maturity != "mature_two_way":
+    if abused_saas and maturity != "mature_two_way" and not trusted_fresh_two_way:
         reasons.append("abused_saas_novelty")
 
     pay = payment if isinstance(payment, dict) else {}

@@ -168,6 +168,37 @@ class MaturityTierTests(unittest.TestCase):
             "mature_two_way",
         )
 
+    def test_mature_two_way_volume_and_age_thresholds(self):
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+        last = now - timedelta(days=1)
+        self.assertEqual(conv.MATURE_TWO_WAY_DAYS, 14)
+        self.assertEqual(conv.MATURE_TWO_WAY_MIN_OUT, 2)
+        self.assertEqual(conv.MATURE_TWO_WAY_MIN_TOTAL, 4)
+
+        cases = [
+            # Single reply stays fresh_two_way regardless of age or inbound volume
+            (1, 1, 30, "fresh_two_way"),
+            (10, 1, 60, "fresh_two_way"),
+            # Two+ replies but total < 4 stays fresh_two_way
+            (1, 2, 30, "fresh_two_way"),
+            (0, 3, 30, "fresh_two_way"),
+            # Meets out >= 2, total >= 4, and age >= 14d -> mature_two_way
+            (2, 2, 14, "mature_two_way"),
+            (1, 3, 14, "mature_two_way"),
+            # Meets volume but age < 14d -> fresh_two_way
+            (2, 2, 13, "fresh_two_way"),
+        ]
+        for in_n, out_n, age_days, expected in cases:
+            with self.subTest(in_n=in_n, out_n=out_n, age_days=age_days):
+                got = conv.compute_maturity_tier(
+                    in_n=in_n,
+                    out_n=out_n,
+                    first_seen=now - timedelta(days=age_days),
+                    last_seen=last,
+                    now=now,
+                )
+                self.assertEqual(got, expected)
+
 
 class ThreadRootKeyTests(unittest.TestCase):
     def test_prefers_oldest_ref_then_message_id_then_subject_key(self):

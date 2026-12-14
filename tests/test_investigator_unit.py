@@ -424,6 +424,116 @@ class DoubtGateTests(unittest.TestCase):
         ):
             self.assertIn(expected, res["reasons"])
 
+    def test_fresh_two_way_human_trusted_bypass_scope_and_preserved_guards(self):
+        v = classify.Verdict(
+            verdict="safe",
+            confidence=0.96,
+            category="bill",
+            asks_for={"payment": True},
+        )
+        d = policy.Decision(action="none", level=0)
+        saas_sig = {"facts": {"abused_saas_hosts": ["shared-doc.pages.dev"]}}
+
+        # 1. Untrusted fresh_two_way still triggers ask_non_mature and abused_saas_novelty
+        res_untrusted = investigator.evaluate_doubt_gate(
+            verdict=v,
+            signals=saas_sig,
+            decision=d,
+            identity_ctx={"maturity_tier": "fresh_two_way"},
+            human_trusted=False,
+        )
+        self.assertTrue(res_untrusted["investigate"])
+        self.assertTrue(res_untrusted["hold_alert"])
+        self.assertIn("ask_non_mature:payment", res_untrusted["reasons"])
+        self.assertIn("abused_saas_novelty", res_untrusted["reasons"])
+
+        # 2. Human-trusted fresh_two_way skips ask_non_mature & abused_saas_novelty
+        res_trusted = investigator.evaluate_doubt_gate(
+            verdict=v,
+            signals=saas_sig,
+            decision=d,
+            identity_ctx={"maturity_tier": "fresh_two_way"},
+            human_trusted=True,
+        )
+        self.assertFalse(res_trusted["investigate"])
+        self.assertEqual(res_trusted["reasons"], [])
+
+        # 3. Human-trusted fresh_two_way STILL triggers on payment/pivot/drift/impersonation/flood/hard
+        res_guards = investigator.evaluate_doubt_gate(
+            verdict=v,
+            signals=saas_sig,
+            decision=d,
+            identity_ctx={"maturity_tier": "fresh_two_way", "impersonation": True},
+            thread_pivot={"cc_drop": True, "ask_escalation": True},
+            style_drift={"drift": True},
+            infra_drift={"drifted": True},
+            composite_drift={"composite_triggered": True},
+            payment={"accounts": [{"iban": "NL00TEST0123456789"}], "anchor_status": "unknown"},
+            human_trusted=True,
+        )
+        self.assertTrue(res_guards["investigate"])
+        self.assertTrue(res_guards["hold_alert"])
+        self.assertNotIn("ask_non_mature:payment", res_guards["reasons"])
+        self.assertNotIn("abused_saas_novelty", res_guards["reasons"])
+        for expected in (
+            "thread_pivot:cc_drop",
+            "thread_pivot:ask_escalation",
+            "sender_style_drift",
+            "infra_drift",
+            "composite_behavioral_drift",
+            "unanchored_or_changed_iban",
+            "identity_impersonation",
+        ):
+            self.assertIn(expected, res_guards["reasons"])
+
+        # Changed IBAN and flood_buried_alert still fire with hold_alert=False
+        res_pay_changed = investigator.evaluate_doubt_gate(
+            verdict=v,
+            signals={},
+            decision=d,
+            identity_ctx={"maturity_tier": "fresh_two_way"},
+            payment={"changed": True},
+            human_trusted=True,
+        )
+        self.assertTrue(res_pay_changed["investigate"])
+        self.assertFalse(res_pay_changed["hold_alert"])
+        self.assertIn("payment_anchor_changed", res_pay_changed["reasons"])
+
+        res_flood = investigator.evaluate_doubt_gate(
+            verdict=v,
+            signals={},
+            decision=d,
+            identity_ctx={"maturity_tier": "fresh_two_way"},
+            flood_buried_alert=True,
+            human_trusted=True,
+        )
+        self.assertTrue(res_flood["investigate"])
+        self.assertFalse(res_flood["hold_alert"])
+        self.assertIn("flood_buried_alert_candidate", res_flood["reasons"])
+
+        res_hard = investigator.evaluate_doubt_gate(
+            verdict=v,
+            signals={"hard": True, "hard_hits": ["spoof"]},
+            decision=d,
+            identity_ctx={"maturity_tier": "fresh_two_way"},
+            human_trusted=True,
+        )
+        self.assertEqual(res_hard, {"investigate": True, "hold_alert": False, "reasons": ["high_risk_phase1"]})
+
+        # 4. cold, inbound_only, dormant are NEVER bypassed even when human_trusted=True
+        for tier in ("cold", "inbound_only", "dormant"):
+            with self.subTest(maturity_tier=tier):
+                res_tier = investigator.evaluate_doubt_gate(
+                    verdict=v,
+                    signals=saas_sig,
+                    decision=d,
+                    identity_ctx={"maturity_tier": tier},
+                    human_trusted=True,
+                )
+                self.assertTrue(res_tier["investigate"])
+                self.assertIn("ask_non_mature:payment", res_tier["reasons"])
+                self.assertIn("abused_saas_novelty", res_tier["reasons"])
+
 
 class ToolBeltTests(unittest.TestCase):
     def test_nonce_wrapping_and_tag_neutralization(self):
