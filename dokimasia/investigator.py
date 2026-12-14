@@ -212,13 +212,16 @@ def evaluate_doubt_gate(
     - High-risk Phase-1 verdicts (level >= 2 or hard hit) protect the INBOX
       immediately (``hold_alert=False``) and still trigger async enrichment
       (``investigate=True``).
-    - Soft flags, low-confidence non-bulk safe mail, non-mature sensitive asks,
-      first-time sensitive asks on mature contacts (including sparse-history
-      mature contacts with ``style_sample_n < 5`` unless ``human_trusted``),
-      composite behavioral drift, high mailbox-surprise asks, structural thread
-      pivots, style/infra drift, novel abused SaaS hosts, unanchored/changed
-      IBANs, buried flood alerts, and identity impersonation trigger
-      investigation with ``hold_alert=True``.
+    - Soft flags, low-confidence non-bulk safe mail, non-mature sensitive asks
+      (except ``human_trusted`` ``fresh_two_way`` contacts, which skip
+      ``ask_non_mature`` and ``abused_saas_novelty`` while still undergoing the
+      ``style_sample_n >= 5`` novel-ask check below), first-time sensitive asks
+      on mature contacts (including sparse-history mature contacts with
+      ``style_sample_n < 5`` unless ``human_trusted``), composite behavioral
+      drift, high mailbox-surprise asks, structural thread pivots, style/infra
+      drift, novel abused SaaS hosts, unanchored/changed IBANs, buried flood
+      alerts, and identity impersonation trigger investigation with
+      ``hold_alert=True``.
     """
     sig = signals or {}
     facts = sig.get("facts") if isinstance(sig.get("facts"), dict) else {}
@@ -250,14 +253,15 @@ def evaluate_doubt_gate(
 
     id_ctx = identity_ctx if isinstance(identity_ctx, dict) else {}
     maturity = str(id_ctx.get("maturity_tier") or "first_contact")
+    trusted_fresh_two_way = bool(human_trusted and maturity == "fresh_two_way")
 
     sensitive_asks = [
         k for k in SENSITIVE_ASKS
         if asks.get(k) and not (k == "paid_service" and sig.get("routine_paid_service"))
     ]
-    if sensitive_asks and maturity != "mature_two_way":
+    if sensitive_asks and maturity != "mature_two_way" and not trusted_fresh_two_way:
         reasons.append("ask_non_mature:" + ",".join(sensitive_asks))
-    elif sensitive_asks and maturity == "mature_two_way" and not is_bulk:
+    elif sensitive_asks and (maturity == "mature_two_way" or trusted_fresh_two_way) and not is_bulk:
         def _safe_num(val, default: float = 0.0) -> float:
             try:
                 return float(val) if val is not None else default
@@ -309,7 +313,7 @@ def evaluate_doubt_gate(
         reasons.append("flood_buried_alert_candidate")
 
     abused_saas = facts.get("abused_saas_hosts") or sig.get("abused_saas_hosts")
-    if abused_saas and maturity != "mature_two_way":
+    if abused_saas and maturity != "mature_two_way" and not trusted_fresh_two_way:
         reasons.append("abused_saas_novelty")
 
     pay = payment if isinstance(payment, dict) else {}

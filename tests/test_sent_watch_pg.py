@@ -697,7 +697,7 @@ class SentWatchPgTests(DecisionFixture, unittest.TestCase):
             self.query(
                 "INSERT INTO dokimasia.contact_identity_graph("
                 "mailbox, addr, display_name_norm, registrable_domain, in_n, out_n, first_seen, last_seen, maturity_tier"
-                ") VALUES(%s, %s, '', %s, 2, 1, %s, %s, 'mature_two_way')",
+                ") VALUES(%s, %s, '', %s, 2, 2, %s, %s, 'mature_two_way')",
                 (BOB_MB, f"contact@{dom}", dom, later - timedelta(days=30), later - timedelta(days=2)),
             )
             self.query(
@@ -991,6 +991,96 @@ class SentWatchPgTests(DecisionFixture, unittest.TestCase):
             ),
             [(0,)],
         )
+
+    def test_incremental_sent_poll_respects_mature_two_way_volume_and_age_thresholds(self):
+        now = datetime(2026, 12, 7, 15, 0, tzinfo=timezone.utc)
+        seeded = [
+            # 1. Single reply after 30d with high inbound -> must stay fresh_two_way (out_n=1 < 2)
+            ("one_reply@vendor.example", "vendor.example", 10, 0, now - timedelta(days=30), now - timedelta(days=2), "inbound_only"),
+            # 2. Second reply after 30d but total=3 < 4 -> must stay fresh_two_way until 3rd reply
+            ("low_total@vendor.example", "vendor.example", 1, 1, now - timedelta(days=30), now - timedelta(days=2), "fresh_two_way"),
+            # 3. Second reply after 30d with total=4 -> must promote to mature_two_way
+            ("ready@vendor.example", "vendor.example", 2, 1, now - timedelta(days=30), now - timedelta(days=2), "fresh_two_way"),
+            # 4. Meets volume (out_n=2, total=4) but age=13d < 14d -> must stay fresh_two_way
+            ("too_young@vendor.example", "vendor.example", 2, 1, now - timedelta(days=13), now - timedelta(days=2), "fresh_two_way"),
+        ]
+        for addr, dom, in_n, out_n, first_seen, last_seen, tier in seeded:
+            self.query(
+                "INSERT INTO dokimasia.contact_identity_graph("
+                "mailbox, addr, display_name_norm, registrable_domain, in_n, out_n, first_seen, last_seen, maturity_tier"
+                ") VALUES(%s, %s, '', %s, %s, %s, %s, %s, %s)",
+                (ALICE_MB, addr, dom, in_n, out_n, first_seen, last_seen, tier),
+            )
+
+        box1 = _StrictReadOnlyBox(
+            messages_by_folder={
+                "Sent": {
+                    1: _build_sent_headers(
+                        message_id="<m1@example.org>",
+                        to_addrs=["one_reply@vendor.example"],
+                        sent_dt=now - timedelta(minutes=5),
+                    ),
+                    2: _build_sent_headers(
+                        message_id="<m2@example.org>",
+                        to_addrs=["low_total@vendor.example"],
+                        sent_dt=now - timedelta(minutes=4),
+                    ),
+                    3: _build_sent_headers(
+                        message_id="<m3@example.org>",
+                        to_addrs=["ready@vendor.example"],
+                        sent_dt=now - timedelta(minutes=3),
+                    ),
+                    4: _build_sent_headers(
+                        message_id="<m4@example.org>",
+                        to_addrs=["too_young@vendor.example"],
+                        sent_dt=now - timedelta(minutes=2),
+                    ),
+                }
+            },
+            uidvalidity_by_folder={"INBOX": 17, "Sent": 701},
+        )
+        res1 = sent_watch.poll_sent(self.store, _make_cfg(ALICE_MB), box1, now=now, force=True)
+        self.assertEqual(res1["status"], "ok")
+        self.assertEqual(res1["indexed"], 4)
+
+        rows1 = {
+            r[0]: (r[1], r[2], r[3])
+            for r in self.query(
+                "SELECT addr, in_n, out_n, maturity_tier FROM dokimasia.contact_identity_graph "
+                "WHERE mailbox = %s",
+                (ALICE_MB,),
+            )
+        }
+        self.assertEqual(rows1["one_reply@vendor.example"], (10, 1, "fresh_two_way"))
+        self.assertEqual(rows1["low_total@vendor.example"], (1, 2, "fresh_two_way"))
+        self.assertEqual(rows1["ready@vendor.example"], (2, 2, "mature_two_way"))
+        self.assertEqual(rows1["too_young@vendor.example"], (2, 2, "fresh_two_way"))
+
+        # Next outbound to low_total@vendor.example reaches (in_n=1, out_n=3, total=4, age=30d) -> mature_two_way
+        box2 = _StrictReadOnlyBox(
+            messages_by_folder={
+                "Sent": {
+                    5: _build_sent_headers(
+                        message_id="<m5@example.org>",
+                        to_addrs=["low_total@vendor.example"],
+                        sent_dt=now + timedelta(minutes=1),
+                    ),
+                }
+            },
+            uidvalidity_by_folder={"INBOX": 17, "Sent": 701},
+        )
+        res2 = sent_watch.poll_sent(
+            self.store, _make_cfg(ALICE_MB), box2, now=now + timedelta(minutes=2), force=True
+        )
+        self.assertEqual(res2["status"], "ok")
+        self.assertEqual(res2["indexed"], 1)
+
+        row_promoted = self.query(
+            "SELECT in_n, out_n, maturity_tier FROM dokimasia.contact_identity_graph "
+            "WHERE mailbox = %s AND addr = 'low_total@vendor.example'",
+            (ALICE_MB,),
+        )
+        self.assertEqual(row_promoted, [(1, 3, "mature_two_way")])
 
 
 if __name__ == "__main__":

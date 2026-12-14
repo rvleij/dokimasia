@@ -31,6 +31,8 @@ DECAY_HALF_LIFE_DAYS = 90.0
 MAX_VENDOR_DOMAINS = 200
 DORMANT_DAYS = 90
 MATURE_TWO_WAY_DAYS = 14
+MATURE_TWO_WAY_MIN_OUT = 2
+MATURE_TWO_WAY_MIN_TOTAL = 4
 MIN_STYLE_SAMPLES = 3
 MIN_FORMALITY_SAMPLES = 4
 MIN_LANG_SAMPLES = 3
@@ -358,7 +360,12 @@ def compute_maturity_tier(*, in_n: int, out_n: int, first_seen=None,
         return "dormant"
     if out_cnt >= 1:
         first_dt = _to_utc_dt(first_seen)
-        if first_dt is not None and (now_dt - first_dt).days >= MATURE_TWO_WAY_DAYS:
+        if (
+            out_cnt >= MATURE_TWO_WAY_MIN_OUT
+            and (in_cnt + out_cnt) >= MATURE_TWO_WAY_MIN_TOTAL
+            and first_dt is not None
+            and (now_dt - first_dt).days >= MATURE_TWO_WAY_DAYS
+        ):
             return "mature_two_way"
         return "fresh_two_way"
     return "inbound_only"

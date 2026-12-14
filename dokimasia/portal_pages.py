@@ -295,6 +295,10 @@ def _short_measured_line(measured: dict | None) -> str:
         bits.append(i18n.t('portal.measured.ocr_badge'))
     if 'composite_behavioral_drift' in codes:
         bits.append(i18n.t('portal.measured.composite_badge'))
+    if measured.get('flood_suppressed_push'):
+        bits.append(i18n.t('portal.measured.flood_suppressed_short'))
+    elif isinstance(measured.get('mailbox_flood'), dict) and measured['mailbox_flood']:
+        bits.append(i18n.t('portal.measured.flood_active_short'))
     tp = measured.get('thread_pivot')
     if (isinstance(tp, dict) and (tp.get('cc_drop') or tp.get('participant_shift') or tp.get('ask_escalation')
                                   or tp.get('dormant_revival') or tp.get('partial_cc_drop'))) \
@@ -579,20 +583,38 @@ def mail_detail(row: dict, labels, selected: str) -> str:
         if att_types:
             st_txt += ' · ' + i18n.t('portal.detail.style_attach', types=', '.join(att_types))
         extra_chips: list[str] = []
-        raw_asks = style_prof.get('ask_counts')
-        if isinstance(raw_asks, dict) and raw_asks:
-            for ak, av in sorted(raw_asks.items(), key=lambda kv: (-float(kv[1] or 0), str(kv[0])))[:4]:
-                if float(av or 0) > 0:
-                    a_lbl = str(i18n.lookup('EXPLAIN_ASKS', str(ak), str(ak)))
-                    extra_chips.append(f'<span class="chip">{escape(a_lbl)} ({int(round(float(av)))})</span>')
-        raw_mf = style_prof.get('mailer_families')
-        if isinstance(raw_mf, dict) and raw_mf:
-            for mk, mv in sorted(raw_mf.items(), key=lambda kv: (-float(kv[1] or 0), str(kv[0])))[:3]:
-                if float(mv or 0) > 0:
-                    extra_chips.append(f'<span class="chip">{escape(str(mk))}</span>')
+        for ak, av in _sorted_count_items(style_prof.get('ask_counts'), limit=4):
+            a_lbl = str(i18n.lookup('EXPLAIN_ASKS', ak, ak))
+            extra_chips.append(f'<span class="chip">{escape(a_lbl)} ({int(round(av))})</span>')
+        for mk, _ in _sorted_count_items(style_prof.get('mailer_families'), limit=3):
+            extra_chips.append(f'<span class="chip">{escape(mk)}</span>')
         chips_tail = (' ' + ' '.join(extra_chips)) if extra_chips else ''
         sender_bits.append(
             f'<dt>{escape(i18n.t("portal.detail.style_profile"))}</dt><dd>{escape(st_txt)}{chips_tail}</dd>'
+        )
+
+    dsp = row.get('domain_style_profile')
+    style_n = int(style_prof.get('sample_n') or 0) if isinstance(style_prof, dict) else 0
+    if isinstance(dsp, dict) and dsp and (not isinstance(style_prof, dict) or not style_prof or style_n < 3):
+        dsp_dom = str(dsp.get('registrable_domain') or row.get('from_domain') or '-')
+        dsp_n = int(dsp.get('sample_n') or 0)
+        dsp_parts = [escape(i18n.t('portal.detail.org_baseline_summary', domain=dsp_dom, samples=dsp_n))]
+        dsp_links = [str(x) for x in (dsp.get('typical_link_domains') or ()) if x][:4]
+        if dsp_links:
+            dsp_parts.append(escape(i18n.t('portal.detail.org_links', links=', '.join(dsp_links))))
+        dsp_att = [str(x) for x in (dsp.get('typical_attach_types') or ()) if x][:4]
+        if dsp_att:
+            dsp_parts.append(escape(i18n.t('portal.detail.style_attach', types=', '.join(dsp_att))))
+        dsp_chips: list[str] = []
+        for mk, _ in _sorted_count_items(dsp.get('mailer_families'), limit=3):
+            dsp_chips.append(f'<span class="chip">{escape(mk)}</span>')
+        for ak, av in _sorted_count_items(dsp.get('ask_counts'), limit=4):
+            a_lbl = str(i18n.lookup('EXPLAIN_ASKS', ak, ak))
+            dsp_chips.append(f'<span class="chip">{escape(a_lbl)} ({int(round(av))})</span>')
+        dsp_tail = (' ' + ' '.join(dsp_chips)) if dsp_chips else ''
+        sender_bits.append(
+            f'<dt>{escape(i18n.t("portal.detail.org_baseline"))}</dt>'
+            f'<dd>{" · ".join(dsp_parts)}{dsp_tail}</dd>'
         )
 
     infra = row.get('sender_infra') or []
@@ -626,6 +648,30 @@ def mail_detail(row: dict, labels, selected: str) -> str:
         tech_rows.append(
             f'<dt>{escape(i18n.t("portal.measured.gate_label"))}</dt><dd>{dp._badge(g_badge, "info")}{g_tail}</dd>'
         )
+    mb_flood = measured.get('mailbox_flood')
+    if isinstance(mb_flood, dict) and mb_flood:
+        mode_s = str(mb_flood.get('trigger_mode') or '-')
+        doms_n = int(mb_flood.get('distinct_domains_15m') or 0)
+        signup_n = int(mb_flood.get('signup_like_domains_15m') or 0)
+        thr_val = float(mb_flood.get('threshold') or 0.0)
+        corr_txt = i18n.t('common.yes') if mb_flood.get('corroborated') else i18n.t('common.no')
+        fl_txt = i18n.t(
+            'portal.detail.flood_context_val',
+            mode=mode_s,
+            domains=doms_n,
+            signup=signup_n,
+            threshold=thr_val,
+            corroborated=corr_txt,
+        )
+        tech_rows.append(
+            f'<dt>{escape(i18n.t("portal.detail.flood_context_label"))}</dt>'
+            f'<dd>{escape(fl_txt)}</dd>'
+        )
+    if measured.get('flood_suppressed_push'):
+        tech_rows.append(
+            f'<dt>{escape(i18n.t("portal.detail.flood_push_label"))}</dt>'
+            f'<dd>{dp._badge(i18n.t("portal.detail.flood_suppressed_badge"), "info")}</dd>'
+        )
     drawers.append(
         f'<details class="audit-drawer">'
         f'<summary>{escape(i18n.t("portal.detail.tech_drawer"))}</summary>'
@@ -643,6 +689,47 @@ def mail_detail(row: dict, labels, selected: str) -> str:
                    selected=selected, active_tab='mailstroom', trail=trail)
 
 
+def _sorted_dist_items(raw: dict | None, limit: int = 5) -> list[tuple[str, float]]:
+    """Parse positive numeric dict values, normalize >1.0 sums to [0,1], and sort descending."""
+    import math
+    if not isinstance(raw, dict) or not raw:
+        return []
+    pairs: list[tuple[str, float]] = []
+    for k, v in raw.items():
+        if isinstance(v, bool):
+            continue
+        try:
+            fv = float(v)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(fv) and fv > 0:
+            pairs.append((str(k), fv))
+    if not pairs:
+        return []
+    pairs.sort(key=lambda kv: (-kv[1], kv[0]))
+    max_v = max(v for _, v in pairs)
+    tot_v = sum(v for _, v in pairs) if max_v > 1.0 else 1.0
+    return [(k, v / tot_v) for k, v in pairs[:limit]]
+
+
+def _sorted_count_items(raw: dict | None, limit: int = 5) -> list[tuple[str, float]]:
+    import math
+    if not isinstance(raw, dict) or not raw:
+        return []
+    pairs: list[tuple[str, float]] = []
+    for k, v in raw.items():
+        if isinstance(v, bool):
+            continue
+        try:
+            fv = float(v)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(fv) and fv > 0:
+            pairs.append((str(k), fv))
+    pairs.sort(key=lambda kv: (-kv[1], kv[0]))
+    return pairs[:limit]
+
+
 def learning(
     data: dict,
     labels,
@@ -654,7 +741,7 @@ def learning(
     writable_mailboxes=(),
     csrf_token: str | None = None,
 ) -> str:
-    from . import i18n, portal_read
+    from . import campaign_metadata as _cm, i18n, portal_read
     content = [_mailbox_switcher(labels, selected, weergave='leren', soort=kind, q=query)]
     fb_html = flood_banner(data.get('flood_status'))
     if fb_html:
@@ -671,7 +758,43 @@ def learning(
     ]
     content.append('<div class="status-grid">' + ''.join(tiles) + '</div>')
 
-    # 1. Mailbox-profielen (Rank 6 + Behavioral Profiling v2)
+    # Compact section jump navigation
+    content.append(
+        f'<nav class="jump-nav" aria-label="{escape(i18n.t("portal.nav.jump_aria"))}">'
+        f'<a href="#norms">{escape(i18n.t("portal.learning.jump.norms"))}</a>'
+        f'<a href="#senders">{escape(i18n.t("portal.learning.jump.senders"))}</a>'
+        f'<a href="#approvals">{escape(i18n.t("portal.learning.jump.approvals"))}</a>'
+        f'<a href="#infra-org">{escape(i18n.t("portal.learning.jump.infra"))}</a>'
+        f'<a href="#memory">{escape(i18n.t("portal.learning.jump.memory"))}</a>'
+        '</nav>'
+    )
+
+    # Group 1 (#norms): Flood history summary, Mailbox Norms (#35), Conversation Identity & Backfill
+    content.append(f'<h2 class="section-group-head" id="norms">{escape(i18n.t("portal.learning.group.norms"))}</h2>')
+
+    flood_hist = [r for r in (data.get('flood_history') or ()) if isinstance(r, dict)]
+    if flood_hist:
+        fh_items = []
+        for fh in flood_hist[:5]:
+            ts_val = fh.get('last_alert_at') or fh.get('active_since') or fh.get('updated_at')
+            ts_html = _iso_or_epoch_stamp(ts_val)
+            row_txt = i18n.t(
+                'portal.learning.flood_history_row',
+                peak=int(fh.get('peak_distinct_15m') or 0),
+                p95=float(fh.get('baseline_p95') or 0.0),
+                suppressed=int(fh.get('suppressed_count') or 0),
+            )
+            mb_html = dp.label(fh['mailbox']) if fh.get('mailbox') else ''
+            fh_items.append(
+                f'<li><div class="row"><span><strong>{mb_html}</strong> · {escape(row_txt)}</span>'
+                f'<span class="row-meta">{ts_html}</span></div></li>'
+            )
+        content.append(
+            f'<section class="panel" aria-labelledby="flood-history-learn">'
+            f'<h3 id="flood-history-learn">{escape(i18n.t("portal.learning.flood_history_heading"))}</h3>'
+            f'<ul class="rows">{"".join(fh_items)}</ul></section>'
+        )
+
     profiles = data.get('profiles') or []
     if profiles:
         cards = []
@@ -682,44 +805,92 @@ def learning(
                 for k, v in sorted(langs.items(), key=lambda kv: -float(kv[1]))[:4]
             ) or f'<span class="muted">{escape(i18n.t("portal.learning.warming_up"))}</span>'
             cold_txt = f'{int(round(float(p["cold_rate"]) * 100))}%' if p.get('cold_rate') is not None else '—'
-            two_way_bit = ''
-            if p.get('two_way_ratio') is not None:
-                two_way_txt = f'{int(round(float(p["two_way_ratio"]) * 100))}%'
-                two_way_bit = f' · <strong>{escape(i18n.t("portal.learning.two_way"))}:</strong> {two_way_txt}'
-            arch_badge = _archetype_badge(p.get('derived_archetype'))
+            arch_val = str(p.get('derived_archetype') or '').strip()
+            arch_badge = _archetype_badge(arch_val)
             arch_line = (
                 f'<p><strong>{escape(i18n.t("portal.learning.archetype"))}:</strong> {arch_badge}</p>'
                 if arch_badge else ''
             )
-            raw_intents = p.get('intent_dist') if isinstance(p.get('intent_dist'), dict) else {}
-            intent_pairs: list[tuple[str, float]] = []
-            for k, v in raw_intents.items():
-                try:
-                    fv = float(v)
-                except (TypeError, ValueError):
-                    continue
-                if fv > 0:
-                    intent_pairs.append((str(k), fv))
-            intent_pairs.sort(key=lambda kv: (-kv[1], kv[0]))
-            max_iv = max((v for _, v in intent_pairs), default=0.0)
-            tot_iv = sum(v for _, v in intent_pairs) if max_iv > 1.0 else 1.0
+
+            norm_tiles = [
+                f'<div class="norm-stat"><span class="norm-stat-lbl">{escape(i18n.t("portal.learning.cold_contact"))}</span>'
+                f'<span class="norm-stat-val">{escape(cold_txt)}</span></div>'
+            ]
+            if p.get('two_way_ratio') is not None:
+                two_way_txt = f'{int(round(float(p["two_way_ratio"]) * 100))}%'
+                norm_tiles.append(
+                    f'<div class="norm-stat"><span class="norm-stat-lbl">{escape(i18n.t("portal.learning.two_way"))}</span>'
+                    f'<span class="norm-stat-val">{escape(two_way_txt)}</span></div>'
+                )
+            if p.get('user_initiation_rate') is not None:
+                init_txt = f'{int(round(float(p["user_initiation_rate"]) * 100))}%'
+                norm_tiles.append(
+                    f'<div class="norm-stat"><span class="norm-stat-lbl">{escape(i18n.t("portal.learning.user_initiated"))}</span>'
+                    f'<span class="norm-stat-val">{escape(init_txt)}</span></div>'
+                )
+            if p.get('distinct_senders_15m_p95') is not None or p.get('hourly_arrivals_p95') is not None:
+                p95_15m = float(p.get('distinct_senders_15m_p95') or 0.0)
+                p95_1h_val = p.get('hourly_arrivals_p95')
+                p95_15m_s = f'{p95_15m:.1f}' if p.get('distinct_senders_15m_p95') is not None else '—'
+                p95_1h_s = f'{float(p95_1h_val):.1f}' if p95_1h_val is not None else '—'
+                eff_floor = _cm._flood_adaptive_floor(p95_15m, arch_val)
+                eff_thr = int(round(max(eff_floor, _cm.FLOOD_MULT * p95_15m)))
+                norm_tiles.append(
+                    f'<div class="norm-stat"><span class="norm-stat-lbl">{escape(i18n.t("portal.learning.rate_p95"))}</span>'
+                    f'<span class="norm-stat-val">{escape(p95_15m_s)} / {escape(p95_1h_s)}</span>'
+                    f'<span class="norm-stat-sub">{escape(i18n.t("portal.learning.flood_threshold", n=eff_thr))}</span></div>'
+                )
+            stats_grid = f'<div class="norm-stats">{"".join(norm_tiles)}</div>'
+
+            intent_items = _sorted_dist_items(p.get('intent_dist'), limit=3)
             intent_chips = ' '.join(
-                f'<span class="chip">{escape(str(i18n.lookup("INTENTS", k, k)))} {int(round((v / tot_iv) * 100))}%</span>'
-                for k, v in intent_pairs[:3]
+                f'<span class="chip">{escape(str(i18n.lookup("INTENTS", k, k)))} {int(round(frac * 100))}%</span>'
+                for k, frac in intent_items
             )
+
+            detail_bits: list[str] = []
+            if p.get('freemail_cold_rate') is not None:
+                fm_pct = f'{int(round(float(p["freemail_cold_rate"]) * 100))}%'
+                detail_bits.append(
+                    f'<p><strong>{escape(i18n.t("portal.learning.freemail_cold"))}:</strong> {escape(fm_pct)}</p>'
+                )
+            ask_items = _sorted_count_items(p.get('ask_rate_by_type'), limit=5)
+            if ask_items:
+                ask_chips = ' '.join(
+                    f'<span class="chip">{escape(str(i18n.lookup("EXPLAIN_ASKS", k, i18n.lookup("EXPLAIN_EXTRA_ASKS", k, k))))} '
+                    f'{int(round((v * 100) if v <= 1.0 else v))}%</span>'
+                    for k, v in ask_items
+                )
+                detail_bits.append(f'<p><strong>{escape(i18n.t("portal.learning.top_asks"))}:</strong> {ask_chips}</p>')
+            att_items = _sorted_dist_items(p.get('attach_type_dist'), limit=5)
+            if att_items:
+                att_chips = ' '.join(
+                    f'<span class="chip">{escape(k)} {int(round(frac * 100))}%</span>'
+                    for k, frac in att_items
+                )
+                detail_bits.append(f'<p><strong>{escape(i18n.t("portal.learning.attach_dist"))}:</strong> {att_chips}</p>')
             doms = ' '.join(f'<span class="chip">{escape(d)}</span>' for d in (p.get('top_link_domains') or ())[:6])
+            if doms:
+                detail_bits.append(f'<p><strong>{escape(i18n.t("portal.learning.top_domains"))}</strong> {doms}</p>')
+            details_html = (
+                f'<details class="card-details"><summary>{escape(i18n.t("portal.learning.card_details"))}</summary>'
+                f'{"".join(detail_bits)}</details>'
+                if detail_bits else ''
+            )
+
             cards.append(
                 '<div class="panel">'
                 f'<h3>{dp.label(p["mailbox"])} <span class="row-meta">({int(p.get("window_days") or 90)}d · N={int(p.get("total_mails") or 0)})</span></h3>'
                 + arch_line
-                + f'<p><strong>{escape(i18n.t("portal.learning.cold_contact"))}</strong> {cold_txt}{two_way_bit} · <strong>{escape(i18n.t("portal.learning.languages"))}</strong> {lang_chips}</p>'
+                + stats_grid
+                + f'<p><strong>{escape(i18n.t("portal.learning.languages"))}</strong> {lang_chips}</p>'
                 + (f'<p><strong>{escape(i18n.t("portal.learning.top_intents"))}:</strong> {intent_chips}</p>' if intent_chips else '')
-                + (f'<p><strong>{escape(i18n.t("portal.learning.top_domains"))}</strong> {doms}</p>' if doms else '')
+                + details_html
                 + '</div>'
             )
-        content.append(f'<h2>{escape(i18n.t("portal.learning.mailbox_norms"))}</h2><div class="two-col">' + ''.join(cards) + '</div>')
+        content.append(f'<h3>{escape(i18n.t("portal.learning.mailbox_norms"))}</h3><div class="two-col">' + ''.join(cards) + '</div>')
 
-    # 1b. Phase 1–2 Conversation Identity Graph, Thread Continuity & 180-Day Historical Backfill
+    # 1b. Phase 1–2 Conversation Identity Graph (visible) + 180-Day Historical Backfill (drawer)
     conv = data.get('conversation_summary') or {}
     backfill = data.get('backfill') or []
     if conv.get('available') or backfill:
@@ -737,8 +908,8 @@ def learning(
             external=int(thr.get('external') or 0),
             multi=int(thr.get('multi_turn') or 0),
         )
-        conv_panel = (
-            f'<section class="panel"><h2>{escape(i18n.t("portal.learning.conv_heading"))}</h2>'
+        content.append(
+            f'<section class="panel"><h3>{escape(i18n.t("portal.learning.conv_heading"))}</h3>'
             f'<p class="muted">{escape(i18n.t("portal.learning.conv_note"))}</p>'
             + (f'<p style="display:flex;flex-wrap:wrap;gap:.4rem .75rem;align-items:center">{mat_chips}</p>'
                if mat_chips else f'<p class="muted">{escape(i18n.t("portal.learning.conv_empty"))}</p>')
@@ -753,21 +924,24 @@ def learning(
                 f'<td>{int(bf.get("processed_n") or 0)} / {int(bf.get("skipped_n") or 0)}</td>'
                 f'<td>{int(bf.get("target_days") or 180)}d · {upd}</td></tr>'
             )
-        bf_panel = (
-            f'<section class="panel"><h2>{escape(i18n.t("portal.learning.backfill_heading"))}</h2>'
-            f'<p class="muted">{escape(i18n.t("portal.learning.backfill_note"))}</p>'
-            + (f'<div class="table-wrap"><table><thead><tr>'
-               f'<th>{escape(i18n.t("portal.learning.col.folder"))}</th>'
-               f'<th>{escape(i18n.t("portal.stats.col.status"))}</th>'
-               f'<th>{escape(i18n.t("portal.learning.col.processed"))}</th>'
-               f'<th>{escape(i18n.t("portal.learning.col.window"))}</th></tr></thead>'
-               f'<tbody>{"".join(bf_rows)}</tbody></table></div>'
-               if bf_rows else f'<p class="muted">{escape(i18n.t("portal.learning.backfill_empty"))}</p>')
-            + '</section>'
+        bf_body = (
+            f'<div class="table-wrap"><table><thead><tr>'
+            f'<th>{escape(i18n.t("portal.learning.col.folder"))}</th>'
+            f'<th>{escape(i18n.t("portal.stats.col.status"))}</th>'
+            f'<th>{escape(i18n.t("portal.learning.col.processed"))}</th>'
+            f'<th>{escape(i18n.t("portal.learning.col.window"))}</th></tr></thead>'
+            f'<tbody>{"".join(bf_rows)}</tbody></table></div>'
+            if bf_rows else f'<p class="muted">{escape(i18n.t("portal.learning.backfill_empty"))}</p>'
         )
-        content.append(f'<div class="two-col">{conv_panel}{bf_panel}</div>')
+        content.append(
+            f'<details class="panel-drawer">'
+            f'<summary><span>{escape(i18n.t("portal.learning.backfill_drawer", n=len(bf_rows)))}</span></summary>'
+            f'<div class="panel-drawer-body"><p class="muted">{escape(i18n.t("portal.learning.backfill_note"))}</p>{bf_body}</div>'
+            f'</details>'
+        )
 
-    # 2. Geleerde afzenders & relaties
+    # Group 2 (#senders): Learned senders & relations
+    content.append(f'<h2 class="section-group-head" id="senders">{escape(i18n.t("portal.learning.group.senders"))}</h2>')
     pills = []
     for key, lbl_key in (('', 'portal.learning.pill.all'), ('vertrouwd', 'portal.learning.pill.trusted'),
                          ('geblokkeerd', 'portal.learning.pill.blocked'), ('persoonlijk', 'portal.learning.pill.personal'),
@@ -788,7 +962,7 @@ def learning(
 
     contacts = data.get('contacts') or []
     if not contacts:
-        content.append(f'<section class="panel"><h2>{escape(i18n.t("portal.learning.heading"))}</h2>'
+        content.append(f'<section class="panel"><h3>{escape(i18n.t("portal.learning.heading"))}</h3>'
                        f'<p>{escape(i18n.t("portal.learning.empty"))}</p></section>')
     else:
         rows_html = []
@@ -827,7 +1001,7 @@ def learning(
                 f'<td>{last}</td></tr>'
             )
         content.append(
-            f'<section class="panel"><h2>{escape(i18n.t("portal.learning.heading"))}</h2>'
+            f'<section class="panel"><h3>{escape(i18n.t("portal.learning.heading"))}</h3>'
             '<div class="table-wrap"><table><thead><tr>'
             f'<th>{escape(i18n.t("portal.learning.col.sender"))}</th>'
             f'<th>{escape(i18n.t("portal.learning.col.label"))}</th>'
@@ -844,83 +1018,9 @@ def learning(
         if pager:
             content.append(f'<nav class="pager" aria-label="{escape(i18n.t("portal.learning.pager_aria"))}">' + ''.join(pager) + '</nav>')
 
-    # 3. Sender infrastructure & language baseline (Rank 6)
-    infra = data.get('infra') or []
-    if infra:
-        i_rows = []
-        for r in infra:
-            dkims = ', '.join(r.get('dkim_domains') or ()) or '—'
-            langs = ', '.join((r.get('langs') or ())) or '—'
-            i_rows.append(
-                f'<tr><td><strong>{escape(r.get("registrable_domain") or "-")}</strong> '
-                f'<small>({dp.label(r["mailbox"])})</small></td>'
-                f'<td>{escape(dkims)}</td><td>{escape(langs)}</td>'
-                f'<td>{int(r.get("observations") or 0)}×</td></tr>'
-            )
-        content.append(
-            f'<section class="panel"><h2>{escape(i18n.t("portal.learning.infra_heading"))}</h2>'
-            f'<p class="muted">{escape(i18n.t("portal.learning.infra_note"))}</p>'
-            '<div class="table-wrap"><table><thead><tr>'
-            f'<th>{escape(i18n.t("portal.learning.col.domain"))}</th>'
-            f'<th>{escape(i18n.t("portal.learning.col.dkim"))}</th>'
-            f'<th>{escape(i18n.t("portal.learning.col.langs"))}</th>'
-            f'<th>{escape(i18n.t("portal.learning.col.obs"))}</th>'
-            '</tr></thead><tbody>' + ''.join(i_rows) + '</tbody></table></div></section>'
-        )
+    # Group 3 (#approvals): Verified payment anchors, Approved link hosts & Approved sister domains
+    content.append(f'<h2 class="section-group-head" id="approvals">{escape(i18n.t("portal.learning.group.approvals"))}</h2>')
 
-    # 4. Personal & Public Tactic Memory + Community Detection Packs
-    p_items = []
-    for t in p_tac:
-        tone = 'risk' if t.get('label') == 'scam' else 'ok'
-        lbl = i18n.t('portal.learning.tactic_scam') if t.get('label') == 'scam' else i18n.t('portal.learning.tactic_fp')
-        p_items.append(
-            f'<li><div class="row"><span>{dp._badge(lbl, tone)} <small>{dp.label(t["mailbox"])} · {escape(str(t.get("source_kind") or ""))}</small></span>'
-            f'<div class="row-sub">{escape(str(t.get("tactic_summary") or ""))}</div></div></li>'
-        )
-    content.append(
-        f'<section class="panel"><h2>{escape(i18n.t("portal.learning.personal_memory"))}</h2>'
-        + ('<ul class="rows">' + ''.join(p_items) + '</ul>' if p_items else f'<p class="muted">{escape(i18n.t("portal.learning.personal_empty"))}</p>')
-        + '</section>'
-    )
-
-    if pub_tac:
-        pub_items = [
-            f'<li><div class="row"><span>{dp._badge(t.get("lang", "").upper(), "info")} '
-            f'<strong>{escape(t.get("tactic_key") or "")}</strong> '
-            f'<small>({escape(t.get("category") or "")})</small></span>'
-            f'<div class="row-sub">{escape(t.get("tactic_summary") or "")}</div></div></li>'
-            for t in pub_tac
-        ]
-        content.append(
-            f'<section class="panel"><details><summary>{escape(i18n.t("portal.learning.public_summary", n=len(pub_tac)))}</summary>'
-            '<ul class="rows">' + ''.join(pub_items) + '</ul></details></section>'
-        )
-
-    packs = data.get('detection_packs') or {}
-    if packs.get('saas_count') or packs.get('tactic_count'):
-        saas_cat_items = []
-        for cat, doms in sorted((packs.get('saas_by_category') or {}).items()):
-            chips = ' '.join(f'<span class="chip">{escape(d)}</span>' for d in doms[:12])
-            extra = f' <span class="muted">+{len(doms) - 12}</span>' if len(doms) > 12 else ''
-            saas_cat_items.append(
-                f'<li><div class="row"><span><strong>{escape(cat)}</strong> <small>({len(doms)})</small></span>'
-                f'<div class="row-sub">{chips}{extra}</div></div></li>'
-            )
-        rule_items = [
-            f'<li><div class="row"><span>{dp._badge(str(r.get("lang") or "").upper(), "info")} '
-            f'<strong>{escape(str(r.get("id") or ""))}</strong> '
-            f'<small>({escape(str(r.get("category") or ""))} · {escape(str(r.get("severity") or "soft"))})</small></span>'
-            f'<div class="row-sub">{escape(str(r.get("description") or ""))}</div></div></li>'
-            for r in (packs.get('tactic_rules') or ())
-        ]
-        content.append(
-            f'<section class="panel"><details><summary>{escape(i18n.t("portal.learning.packs_summary", saas=int(packs.get("saas_count") or 0), rules=int(packs.get("tactic_count") or 0)))}</summary>'
-            + (f'<h3>{escape(i18n.t("portal.learning.packs_saas_heading"))}</h3><ul class="rows">{"".join(saas_cat_items)}</ul>' if saas_cat_items else '')
-            + (f'<h3>{escape(i18n.t("portal.learning.packs_rules_heading"))}</h3><ul class="rows">{"".join(rule_items)}</ul>' if rule_items else '')
-            + '</details></section>'
-        )
-
-    # 5. Verified payment anchors (IBAN)
     anchors = data.get('payment_anchors') or []
     from . import bills as _bills
     if anchors:
@@ -936,7 +1036,7 @@ def learning(
                 f'<td>{v_str}</td></tr>'
             )
         content.append(
-            f'<section class="panel"><h2>{escape(i18n.t("portal.learning.anchors_heading"))}</h2>'
+            f'<section class="panel"><h3>{escape(i18n.t("portal.learning.anchors_heading"))}</h3>'
             f'<p class="muted">{escape(i18n.t("portal.learning.anchors_note"))}</p>'
             '<div class="table-wrap"><table><thead><tr>'
             f'<th>{escape(i18n.t("portal.learning.col.sender"))}</th>'
@@ -947,7 +1047,7 @@ def learning(
         )
     else:
         content.append(
-            f'<section class="panel"><h2>{escape(i18n.t("portal.learning.anchors_heading"))}</h2>'
+            f'<section class="panel"><h3>{escape(i18n.t("portal.learning.anchors_heading"))}</h3>'
             f'<p class="muted">{escape(i18n.t("portal.learning.anchors_empty"))}</p></section>'
         )
 
@@ -975,7 +1075,6 @@ def learning(
             f'</form></td>'
         )
 
-    # 6. Approved link hosts (sender_domain -> exact href_host)
     link_hosts = data.get('trusted_link_hosts') or []
     if link_hosts:
         lh_rows = []
@@ -993,7 +1092,7 @@ def learning(
             )
         act_th = f'<th>{escape(i18n.t("portal.learning.col.action"))}</th>' if can_revoke_any else ''
         content.append(
-            f'<section class="panel"><h2>{escape(i18n.t("portal.learning.link_hosts_heading"))}</h2>'
+            f'<section class="panel"><h3>{escape(i18n.t("portal.learning.link_hosts_heading"))}</h3>'
             f'<p class="muted">{escape(i18n.t("portal.learning.link_hosts_note"))}</p>'
             '<div class="table-wrap"><table><thead><tr>'
             f'<th>{escape(i18n.t("portal.learning.col.sender_domain"))}</th>'
@@ -1004,11 +1103,10 @@ def learning(
         )
     else:
         content.append(
-            f'<section class="panel"><h2>{escape(i18n.t("portal.learning.link_hosts_heading"))}</h2>'
+            f'<section class="panel"><h3>{escape(i18n.t("portal.learning.link_hosts_heading"))}</h3>'
             f'<p class="muted">{escape(i18n.t("portal.learning.link_hosts_empty"))}</p></section>'
         )
 
-    # 7. Approved sister domains (sender_domain <-> related_domain)
     sister_doms = data.get('trusted_sister_domains') or []
     if sister_doms:
         sd_rows = []
@@ -1026,7 +1124,7 @@ def learning(
             )
         act_th = f'<th>{escape(i18n.t("portal.learning.col.action"))}</th>' if can_revoke_any else ''
         content.append(
-            f'<section class="panel"><h2>{escape(i18n.t("portal.learning.sister_domains_heading"))}</h2>'
+            f'<section class="panel"><h3>{escape(i18n.t("portal.learning.sister_domains_heading"))}</h3>'
             f'<p class="muted">{escape(i18n.t("portal.learning.sister_domains_note"))}</p>'
             '<div class="table-wrap"><table><thead><tr>'
             f'<th>{escape(i18n.t("portal.learning.col.sender_domain"))}</th>'
@@ -1037,8 +1135,130 @@ def learning(
         )
     else:
         content.append(
-            f'<section class="panel"><h2>{escape(i18n.t("portal.learning.sister_domains_heading"))}</h2>'
+            f'<section class="panel"><h3>{escape(i18n.t("portal.learning.sister_domains_heading"))}</h3>'
             f'<p class="muted">{escape(i18n.t("portal.learning.sister_domains_empty"))}</p></section>'
+        )
+
+    # Group 4 (#infra-org): Sender infrastructure drawer + Organization Domain Style Profiles drawer (#37)
+    content.append(f'<h2 class="section-group-head" id="infra-org">{escape(i18n.t("portal.learning.group.infra"))}</h2>')
+
+    infra = data.get('infra') or []
+    if infra:
+        i_rows = []
+        for r in infra:
+            dkims = ', '.join(r.get('dkim_domains') or ()) or '—'
+            langs = ', '.join((r.get('langs') or ())) or '—'
+            i_rows.append(
+                f'<tr><td><strong>{escape(r.get("registrable_domain") or "-")}</strong> '
+                f'<small>({dp.label(r["mailbox"])})</small></td>'
+                f'<td>{escape(dkims)}</td><td>{escape(langs)}</td>'
+                f'<td>{int(r.get("observations") or 0)}×</td></tr>'
+            )
+        content.append(
+            f'<details class="panel-drawer">'
+            f'<summary><span>{escape(i18n.t("portal.learning.infra_drawer", n=len(i_rows)))}</span></summary>'
+            f'<div class="panel-drawer-body"><p class="muted">{escape(i18n.t("portal.learning.infra_note"))}</p>'
+            '<div class="table-wrap"><table><thead><tr>'
+            f'<th>{escape(i18n.t("portal.learning.col.domain"))}</th>'
+            f'<th>{escape(i18n.t("portal.learning.col.dkim"))}</th>'
+            f'<th>{escape(i18n.t("portal.learning.col.langs"))}</th>'
+            f'<th>{escape(i18n.t("portal.learning.col.obs"))}</th>'
+            '</tr></thead><tbody>' + ''.join(i_rows) + '</tbody></table></div></div></details>'
+        )
+
+    dsp_rows_data = [r for r in (data.get('domain_style_profiles') or ()) if isinstance(r, dict)]
+    dsp_rows_html: list[str] = []
+    for drow in dsp_rows_data:
+        links_list = [str(x) for x in (drow.get('typical_link_domains') or ()) if x][:4]
+        links_cell = ' '.join(f'<span class="chip">{escape(x)}</span>' for x in links_list) or '<span class="muted">—</span>'
+        att_list = [str(x) for x in (drow.get('typical_attach_types') or ()) if x][:4]
+        att_cell = escape(', '.join(att_list)) if att_list else '—'
+        mf_items = _sorted_count_items(drow.get('mailer_families'), limit=3)
+        dkim_sels = [str(x) for x in (drow.get('dkim_selectors') or ()) if x][:3]
+        md_parts = [f'<span class="chip">{escape(k)}</span>' for k, _ in mf_items]
+        md_parts.extend(f'<code>{escape(s)}</code>' for s in dkim_sels)
+        md_cell = ' '.join(md_parts) or '<span class="muted">—</span>'
+        ask_items = _sorted_count_items(drow.get('ask_counts'), limit=3)
+        ask_cell = ' '.join(
+            f'<span class="chip">{escape(str(i18n.lookup("EXPLAIN_ASKS", k, k)))} ({int(round(v))})</span>'
+            for k, v in ask_items
+        ) or '<span class="muted">—</span>'
+        mb_sub = f'<br><small>({dp.label(drow["mailbox"])})</small>' if drow.get('mailbox') else ''
+        dsp_rows_html.append(
+            f'<tr><td><strong>{escape(str(drow.get("registrable_domain") or "-"))}</strong>{mb_sub}</td>'
+            f'<td>{links_cell}</td><td>{att_cell}</td><td>{md_cell}</td><td>{ask_cell}</td>'
+            f'<td>{int(drow.get("sample_n") or 0)}×</td></tr>'
+        )
+    dsp_body = (
+        '<div class="table-wrap"><table><thead><tr>'
+        f'<th>{escape(i18n.t("portal.learning.col.domain"))}</th>'
+        f'<th>{escape(i18n.t("portal.learning.col.links"))}</th>'
+        f'<th>{escape(i18n.t("portal.learning.col.attachments"))}</th>'
+        f'<th>{escape(i18n.t("portal.learning.col.mailers_dkim"))}</th>'
+        f'<th>{escape(i18n.t("portal.learning.col.asks"))}</th>'
+        f'<th>{escape(i18n.t("portal.learning.col.samples"))}</th>'
+        '</tr></thead><tbody>' + ''.join(dsp_rows_html) + '</tbody></table></div>'
+        if dsp_rows_html else f'<p class="muted">{escape(i18n.t("portal.learning.domain_styles_empty"))}</p>'
+    )
+    content.append(
+        f'<details class="panel-drawer">'
+        f'<summary><span>{escape(i18n.t("portal.learning.domain_styles_drawer", n=len(dsp_rows_html)))}</span></summary>'
+        f'<div class="panel-drawer-body"><p class="muted">{escape(i18n.t("portal.learning.domain_styles_note"))}</p>{dsp_body}</div>'
+        f'</details>'
+    )
+
+    # Group 5 (#memory): Personal & Public Tactic Memory + Community Detection Packs
+    content.append(f'<h2 class="section-group-head" id="memory">{escape(i18n.t("portal.learning.group.memory"))}</h2>')
+    p_items = []
+    for t in p_tac:
+        tone = 'risk' if t.get('label') == 'scam' else 'ok'
+        lbl = i18n.t('portal.learning.tactic_scam') if t.get('label') == 'scam' else i18n.t('portal.learning.tactic_fp')
+        p_items.append(
+            f'<li><div class="row"><span>{dp._badge(lbl, tone)} <small>{dp.label(t["mailbox"])} · {escape(str(t.get("source_kind") or ""))}</small></span>'
+            f'<div class="row-sub">{escape(str(t.get("tactic_summary") or ""))}</div></div></li>'
+        )
+    content.append(
+        f'<section class="panel"><h3>{escape(i18n.t("portal.learning.personal_memory"))}</h3>'
+        + ('<ul class="rows">' + ''.join(p_items) + '</ul>' if p_items else f'<p class="muted">{escape(i18n.t("portal.learning.personal_empty"))}</p>')
+        + '</section>'
+    )
+
+    if pub_tac:
+        pub_items = [
+            f'<li><div class="row"><span>{dp._badge(t.get("lang", "").upper(), "info")} '
+            f'<strong>{escape(t.get("tactic_key") or "")}</strong> '
+            f'<small>({escape(t.get("category") or "")})</small></span>'
+            f'<div class="row-sub">{escape(t.get("tactic_summary") or "")}</div></div></li>'
+            for t in pub_tac
+        ]
+        content.append(
+            f'<details class="panel-drawer"><summary><span>{escape(i18n.t("portal.learning.public_summary", n=len(pub_tac)))}</span></summary>'
+            '<div class="panel-drawer-body"><ul class="rows">' + ''.join(pub_items) + '</ul></div></details>'
+        )
+
+    packs = data.get('detection_packs') or {}
+    if packs.get('saas_count') or packs.get('tactic_count'):
+        saas_cat_items = []
+        for cat, doms in sorted((packs.get('saas_by_category') or {}).items()):
+            chips = ' '.join(f'<span class="chip">{escape(d)}</span>' for d in doms[:12])
+            extra = f' <span class="muted">+{len(doms) - 12}</span>' if len(doms) > 12 else ''
+            saas_cat_items.append(
+                f'<li><div class="row"><span><strong>{escape(cat)}</strong> <small>({len(doms)})</small></span>'
+                f'<div class="row-sub">{chips}{extra}</div></div></li>'
+            )
+        rule_items = [
+            f'<li><div class="row"><span>{dp._badge(str(r.get("lang") or "").upper(), "info")} '
+            f'<strong>{escape(str(r.get("id") or ""))}</strong> '
+            f'<small>({escape(str(r.get("category") or ""))} · {escape(str(r.get("severity") or "soft"))})</small></span>'
+            f'<div class="row-sub">{escape(str(r.get("description") or ""))}</div></div></li>'
+            for r in (packs.get('tactic_rules') or ())
+        ]
+        content.append(
+            f'<details class="panel-drawer"><summary><span>{escape(i18n.t("portal.learning.packs_summary", saas=int(packs.get("saas_count") or 0), rules=int(packs.get("tactic_count") or 0)))}</span></summary>'
+            '<div class="panel-drawer-body">'
+            + (f'<h3>{escape(i18n.t("portal.learning.packs_saas_heading"))}</h3><ul class="rows">{"".join(saas_cat_items)}</ul>' if saas_cat_items else '')
+            + (f'<h3>{escape(i18n.t("portal.learning.packs_rules_heading"))}</h3><ul class="rows">{"".join(rule_items)}</ul>' if rule_items else '')
+            + '</div></details>'
         )
 
     return dp.page(i18n.t('portal.learning.title'), ''.join(content), wide=True, selected=selected, active_tab='leren')
@@ -1060,6 +1280,16 @@ def statistics(data: dict, labels, selected: str) -> str:
     tel = data.get('telemetry') or {}
     packs = data.get('detection_packs') or {}
 
+    content.append(
+        f'<nav class="jump-nav" aria-label="{escape(i18n.t("portal.nav.jump_aria"))}">'
+        f'<a href="#kpis">{escape(i18n.t("portal.stats.jump.kpis"))}</a>'
+        f'<a href="#investigator">{escape(i18n.t("portal.stats.jump.investigator"))}</a>'
+        f'<a href="#telemetry">{escape(i18n.t("portal.stats.jump.telemetry"))}</a>'
+        f'<a href="#signals">{escape(i18n.t("portal.stats.jump.signals"))}</a>'
+        f'<a href="#feeds">{escape(i18n.t("portal.stats.jump.feeds"))}</a>'
+        '</nav>'
+    )
+
     dec_sub = i18n.t(
         'portal.stats.tile.decisions_sub',
         scam=int(d7.get('scam') or 0),
@@ -1072,6 +1302,7 @@ def statistics(data: dict, labels, selected: str) -> str:
         f'<div class="panel status-tile"><strong>{escape(i18n.t("portal.stats.tile.memory"))}</strong><span class="metric">{int(mem.get("personal") or 0)} + {int(mem.get("public") or 0)}</span><small>{escape(i18n.t("portal.stats.tile.memory_sub"))}</small></div>',
         f'<div class="panel status-tile"><strong>{escape(i18n.t("portal.stats.tile.rdap"))}</strong><span class="metric">{int(rdap.get("young") or 0)} · {int(cb.get("applied") or 0)}</span><small>{escape(i18n.t("portal.stats.tile.rdap_sub"))}</small></div>',
     ]
+    content.append(f'<h2 class="section-group-head" id="kpis">{escape(i18n.t("portal.stats.group.mail_decisions"))}</h2>')
     content.append('<div class="status-grid">' + ''.join(tiles) + '</div>')
 
     # Phase 1–4 Agent Harness KPI strip
@@ -1092,6 +1323,7 @@ def statistics(data: dict, labels, selected: str) -> str:
         f'<div class="panel status-tile"><strong>{escape(i18n.t("portal.stats.tile.sent_watch"))}</strong><span class="metric">{int(sw_tot.get("total") or 0)}</span><small>{escape(sw_sub)}</small></div>',
         f'<div class="panel status-tile"><strong>{escape(i18n.t("portal.stats.tile.profiles"))}</strong><span class="metric">{int(conv.get("contacts_total") or 0)}</span><small>{escape(prof_sub)}</small></div>',
     ]
+    content.append(f'<h2 class="section-group-head">{escape(i18n.t("portal.stats.group.harness_profiles"))}</h2>')
     content.append('<div class="status-grid">' + ''.join(harness_tiles) + '</div>')
 
     # Left/Right grid: Verdict breakdown + Behavior meter
@@ -1109,7 +1341,7 @@ def statistics(data: dict, labels, selected: str) -> str:
             f'<td style="width:45%">{_bar(pct, tone)}</td></tr>'
         )
     verdict_panel = (
-        f'<section class="panel"><h2>{escape(i18n.t("portal.stats.verdict_heading"))}</h2>'
+        f'<section class="panel"><h3>{escape(i18n.t("portal.stats.verdict_heading"))}</h3>'
         f'<div class="table-wrap"><table><thead><tr><th>{escape(i18n.t("portal.stats.col.verdict"))}</th>'
         f'<th>{escape(i18n.t("portal.stats.col.count"))}</th><th>{escape(i18n.t("portal.stats.col.share"))}</th></tr></thead>'
         f'<tbody>{"".join(v_rows)}</tbody></table></div></section>'
@@ -1126,7 +1358,7 @@ def statistics(data: dict, labels, selected: str) -> str:
             f'<td style="width:42%">{_bar(pct, "ok" if bt >= 20 else "")}</td></tr>'
         )
     beh_panel = (
-        f'<section class="panel"><h2>{escape(i18n.t("portal.stats.behavior_heading"))}</h2>'
+        f'<section class="panel"><h3>{escape(i18n.t("portal.stats.behavior_heading"))}</h3>'
         f'<p class="muted">{escape(i18n.t("portal.stats.behavior_note"))}</p>'
         + (f'<div class="table-wrap"><table><thead><tr><th>{escape(i18n.t("portal.stats.col.mailbox"))}</th>'
            f'<th>{escape(i18n.t("portal.stats.col.progress"))}</th><th>{escape(i18n.t("portal.stats.col.meter"))}</th></tr></thead>'
@@ -1172,7 +1404,7 @@ def statistics(data: dict, labels, selected: str) -> str:
             f'<p class="muted">{escape(i18n.t("portal.stats.inv_receipts_funnel", pending=int(rec_f.get("pending") or 0), anchored=int(rec_f.get("anchored") or 0), dismissed=int(rec_f.get("dismissed") or 0), flagged=int(rec_f.get("flagged") or 0)))}</p>'
         )
     inv_panel = (
-        f'<section class="panel"><h2>{escape(i18n.t("portal.stats.inv_heading"))}</h2>'
+        f'<section class="panel"><h3>{escape(i18n.t("portal.stats.inv_heading"))}</h3>'
         f'<p class="muted">{escape(i18n.t("portal.stats.inv_note"))}</p>{inv_body}</section>'
     )
 
@@ -1192,8 +1424,8 @@ def statistics(data: dict, labels, selected: str) -> str:
         )
     else:
         gate_body = f'<p class="muted">{escape(i18n.t("portal.stats.inv_empty"))}</p>'
-    gate_panel = f'<section class="panel"><h2>{escape(i18n.t("portal.stats.gate_heading"))}</h2>{gate_body}</section>'
-    content.append(f'<div class="two-col">{inv_panel}{gate_panel}</div>')
+    gate_panel = f'<section class="panel"><h3>{escape(i18n.t("portal.stats.gate_heading"))}</h3>{gate_body}</section>'
+    content.append(f'<div class="two-col" id="investigator">{inv_panel}{gate_panel}</div>')
 
     # Phase 4 Outbound Sent Watch + Phase 1–2 Conversation Identity Maturity & Backfill
     sw_status = sw.get('status') or []
@@ -1233,11 +1465,11 @@ def statistics(data: dict, labels, selected: str) -> str:
                 f'<span class="row-meta">{dp.label(a["mailbox"])} · {when_html}</span></div></li>'
             )
         sw_body_parts.append(
-            f'<h3>{escape(i18n.t("portal.stats.sent_watch_recent"))}</h3>'
+            f'<h4>{escape(i18n.t("portal.stats.sent_watch_recent"))}</h4>'
             f'<ul class="rows">{"".join(al_items)}</ul>'
         )
     sw_panel = (
-        f'<section class="panel"><h2>{escape(i18n.t("portal.stats.sent_watch_heading"))}</h2>'
+        f'<section class="panel"><h3>{escape(i18n.t("portal.stats.sent_watch_heading"))}</h3>'
         f'<p class="muted">{escape(i18n.t("portal.stats.sent_watch_note"))}</p>{"".join(sw_body_parts)}</section>'
     )
 
@@ -1261,7 +1493,7 @@ def statistics(data: dict, labels, selected: str) -> str:
         for bf in bf_list[:6]
     )
     mat_panel = (
-        f'<section class="panel"><h2>{escape(i18n.t("portal.stats.maturity_heading"))}</h2>'
+        f'<section class="panel"><h3>{escape(i18n.t("portal.stats.maturity_heading"))}</h3>'
         + (f'<div class="table-wrap"><table><thead><tr><th>{escape(i18n.t("portal.stats.col.tier"))}</th>'
            f'<th>{escape(i18n.t("portal.stats.col.count"))}</th><th>{escape(i18n.t("portal.stats.col.share"))}</th></tr></thead>'
            f'<tbody>{"".join(mat_rows)}</tbody></table></div>'
@@ -1271,10 +1503,11 @@ def statistics(data: dict, labels, selected: str) -> str:
     )
     content.append(f'<div class="two-col">{sw_panel}{mat_panel}</div>')
 
-    # Phase 2–3 Domain Intel, Web Verification & A2A Telemetry
+    # Phase 2–3 Domain Intel, Web Verification, A2A & Offline OCR Telemetry (#38)
     cache = tel.get('cache') or {}
     quotas = tel.get('quotas') or {}
     a2a_agents = tel.get('a2a_agents') or []
+    ocr = tel.get('ocr_30d') or {}
     passive_line = i18n.t(
         'portal.stats.intel_passive_line',
         cached=int(cache.get('passive_cached') or 0),
@@ -1296,6 +1529,13 @@ def statistics(data: dict, labels, selected: str) -> str:
         today=int(quotas.get('a2a_today') or 0),
         week=int(quotas.get('a2a_7d') or 0),
     )
+    ocr_line = i18n.t(
+        'portal.stats.intel_ocr_line',
+        scanned=int(ocr.get('scanned') or 0),
+        clean=int(ocr.get('clean') or 0),
+        link_hits=int(ocr.get('link_hits') or 0),
+        lookalike_hits=int(ocr.get('lookalike_hits') or 0),
+    )
     a2a_html = ''
     if a2a_agents:
         a2a_rows = [
@@ -1310,15 +1550,42 @@ def statistics(data: dict, labels, selected: str) -> str:
             f'<tbody>{"".join(a2a_rows)}</tbody></table></div>'
         )
     content.append(
-        f'<section class="panel"><h2>{escape(i18n.t("portal.stats.intel_heading"))}</h2>'
+        f'<section class="panel" id="telemetry"><h2>{escape(i18n.t("portal.stats.intel_heading"))}</h2>'
         f'<ul class="rows">'
         f'<li><div class="row"><span>{escape(passive_line)}</span></div></li>'
         f'<li><div class="row"><span>{escape(web_line)}</span></div></li>'
         f'<li><div class="row"><span>{escape(a2a_line)}</span></div></li>'
+        f'<li><div class="row"><span>{escape(ocr_line)}</span></div></li>'
         f'</ul>{a2a_html}</section>'
     )
 
-    # All-mail Phase 1–4 signal detections (30d)
+    # Recent Email-Bombing Floods (#36)
+    flood_hist = [r for r in (data.get('flood_history') or ()) if isinstance(r, dict)]
+    if flood_hist:
+        fh_rows = []
+        for fh in flood_hist[:10]:
+            ts_val = fh.get('last_alert_at') or fh.get('active_since') or fh.get('updated_at')
+            mb_cell = dp.label(fh['mailbox']) if fh.get('mailbox') else '—'
+            fh_rows.append(
+                f'<tr><td><strong>{mb_cell}</strong></td>'
+                f'<td>{_iso_or_epoch_stamp(ts_val)}</td>'
+                f'<td>{int(fh.get("peak_distinct_15m") or 0)}</td>'
+                f'<td>{float(fh.get("baseline_p95") or 0.0):.1f}</td>'
+                f'<td>{int(fh.get("suppressed_count") or 0)}</td></tr>'
+            )
+        content.append(
+            f'<section class="panel"><h3>{escape(i18n.t("portal.stats.flood_history_heading"))}</h3>'
+            f'<p class="muted">{escape(i18n.t("portal.stats.flood_history_note"))}</p>'
+            '<div class="table-wrap"><table><thead><tr>'
+            f'<th>{escape(i18n.t("portal.stats.col.mailbox"))}</th>'
+            f'<th>{escape(i18n.t("portal.stats.col.last_alert"))}</th>'
+            f'<th>{escape(i18n.t("portal.stats.col.peak_15m"))}</th>'
+            f'<th>{escape(i18n.t("portal.stats.col.baseline_p95"))}</th>'
+            f'<th>{escape(i18n.t("portal.stats.col.suppressed"))}</th>'
+            '</tr></thead><tbody>' + ''.join(fh_rows) + '</tbody></table></div></section>'
+        )
+
+    # Secondary Reference Tables wrapped in collapsible panel-drawers (#signals, #feeds)
     sig_all = data.get('signals_all_30d') or {}
     if sig_all:
         sa_max = max(1, max(int(v['total']) for v in sig_all.values()))
@@ -1333,23 +1600,23 @@ def statistics(data: dict, labels, selected: str) -> str:
                 f'<td>{tot}</td><td>{fl}</td>'
                 f'<td style="width:32%">{_bar(pct, "warn" if fl else "info")}</td></tr>'
             )
-        content.append(
-            f'<section class="panel"><h2>{escape(i18n.t("portal.stats.signal_all_heading"))}</h2>'
+        sa_body = (
             f'<p class="muted">{escape(i18n.t("portal.stats.signal_all_note"))}</p>'
             '<div class="table-wrap"><table><thead><tr>'
             f'<th>{escape(i18n.t("portal.stats.col.signal"))}</th>'
             f'<th>{escape(i18n.t("portal.stats.col.detections"))}</th>'
             f'<th>{escape(i18n.t("portal.stats.col.flagged_hits"))}</th>'
             f'<th>{escape(i18n.t("portal.stats.col.share"))}</th>'
-            '</tr></thead><tbody>' + ''.join(sa_rows) + '</tbody></table></div></section>'
+            '</tr></thead><tbody>' + ''.join(sa_rows) + '</tbody></table></div>'
         )
     else:
-        content.append(
-            f'<section class="panel"><h2>{escape(i18n.t("portal.stats.signal_all_heading"))}</h2>'
-            f'<p class="muted">{escape(i18n.t("portal.stats.signal_all_empty"))}</p></section>'
-        )
+        sa_body = f'<p class="muted">{escape(i18n.t("portal.stats.signal_all_empty"))}</p>'
+    content.append(
+        f'<details class="panel-drawer" id="signals">'
+        f'<summary><span>{escape(i18n.t("portal.stats.signal_all_drawer", n=len(sig_all)))}</span></summary>'
+        f'<div class="panel-drawer-body">{sa_body}</div></details>'
+    )
 
-    # Signal precision table on human-reviewed cards (30d)
     sig30 = data.get('signals_30d') or {}
     if sig30:
         s_rows = []
@@ -1364,21 +1631,23 @@ def statistics(data: dict, labels, selected: str) -> str:
                 f'<td>{tot}</td><td>{sc}</td><td>{val}</td>'
                 f'<td style="width:32%">{_bar(prec, "ok" if prec >= 50 else "warn")}</td></tr>'
             )
-        content.append(
-            f'<section class="panel"><h2>{escape(i18n.t("portal.stats.signal_heading"))}</h2>'
+        s_body = (
             '<div class="table-wrap"><table><thead><tr>'
             f'<th>{escape(i18n.t("portal.stats.col.signal"))}</th>'
             f'<th>{escape(i18n.t("portal.stats.col.reviewed"))}</th>'
             f'<th>{escape(i18n.t("portal.stats.col.confirmed_scam"))}</th>'
             f'<th>{escape(i18n.t("portal.stats.col.legitimate"))}</th>'
             f'<th>{escape(i18n.t("portal.stats.col.scam_share"))}</th>'
-            '</tr></thead><tbody>' + ''.join(s_rows) + '</tbody></table></div></section>'
+            '</tr></thead><tbody>' + ''.join(s_rows) + '</tbody></table></div>'
         )
     else:
-        content.append(f'<section class="panel"><h2>{escape(i18n.t("portal.stats.signal_heading_short"))}</h2>'
-                       f'<p class="muted">{escape(i18n.t("portal.stats.signal_empty"))}</p></section>')
+        s_body = f'<p class="muted">{escape(i18n.t("portal.stats.signal_empty"))}</p>'
+    content.append(
+        f'<details class="panel-drawer">'
+        f'<summary><span>{escape(i18n.t("portal.stats.signal_drawer", n=len(sig30)))}</span></summary>'
+        f'<div class="panel-drawer-body">{s_body}</div></details>'
+    )
 
-    # Public feeds & sync freshness (+ local Community Detection Packs)
     feeds = data.get('feeds') or []
     f_rows = []
     for f in feeds:
@@ -1405,15 +1674,18 @@ def statistics(data: dict, labels, selected: str) -> str:
             f'<td>{dp._badge(i18n.t("portal.stats.pack_loaded"), "ok")}</td>'
             f'<td>{int(packs["tactic_count"])}</td><td>—</td></tr>'
         )
-    content.append(
-        f'<section class="panel"><h2>{escape(i18n.t("portal.stats.feeds_heading"))}</h2>'
+    f_body = (
         f'<p class="muted">{escape(i18n.t("portal.stats.feeds_note"))}</p>'
         + (f'<div class="table-wrap"><table><thead><tr><th>{escape(i18n.t("portal.stats.col.source"))}</th>'
            f'<th>{escape(i18n.t("portal.stats.col.status"))}</th><th>{escape(i18n.t("portal.stats.col.items"))}</th>'
            f'<th>{escape(i18n.t("portal.stats.col.updated"))}</th></tr></thead>'
            f'<tbody>{"".join(f_rows)}</tbody></table></div>'
            if f_rows else f'<p class="muted">{escape(i18n.t("portal.stats.feeds_empty"))}</p>')
-        + '</section>'
+    )
+    content.append(
+        f'<details class="panel-drawer" id="feeds">'
+        f'<summary><span>{escape(i18n.t("portal.stats.feeds_drawer", n=len(f_rows)))}</span></summary>'
+        f'<div class="panel-drawer-body">{f_body}</div></details>'
     )
 
     return dp.page(i18n.t('portal.stats.title'), ''.join(content), wide=True, selected=selected, active_tab='statistiek')
@@ -1716,7 +1988,7 @@ def investigated(
                 transition_html = f'<span class="chip">{escape(i18n.t("portal.investigated.phase1_arrow", p1=p1_str, final=fin_str))}</span>'
             ev_refs = [str(e).strip() for e in (r.get('evidence_refs') or ()) if str(e).strip()]
             ev_html = (
-                '<div class="row-sub">'
+                '<div>'
                 + ' '.join(f'<span class="chip">{escape(ref)}</span>' for ref in ev_refs[:6])
                 + '</div>'
                 if ev_refs else ''
@@ -1726,10 +1998,16 @@ def investigated(
             summary_txt = localize_research_text(str(r.get('summary') or '').strip(), lang)
             reasoning = [localize_research_text(str(x).strip(), lang) for x in (r.get('reasoning') or ()) if str(x).strip()]
             reasoning_html = (
-                '<ul style="margin:.35rem 0 0 1.1rem;flex-basis:100%">'
+                '<ul style="margin:.35rem 0 0 1.1rem">'
                 + ''.join(f'<li>{escape(x)}</li>' for x in reasoning[:5])
                 + '</ul>'
                 if reasoning else ''
+            )
+            detail_n = len(ev_refs[:6]) + len(reasoning[:5])
+            details_drawer = (
+                f'<details class="row-details"><summary>{escape(i18n.t("portal.investigated.details_drawer", n=detail_n))}</summary>'
+                f'{ev_html}{reasoning_html}</details>'
+                if (ev_html or reasoning_html) else ''
             )
             run_items.append(
                 '<li><div class="row">'
@@ -1742,8 +2020,7 @@ def investigated(
                 + (f'<span>{exec_meta}</span>' if exec_meta else '')
                 + f'<span><a href="{detail_url}">{escape(i18n.t("portal.investigated.open_mail"))}</a></span></div>'
                 + (f'<div class="row-sub"><bdi>{escape(summary_txt)}</bdi></div>' if summary_txt else '')
-                + ev_html
-                + reasoning_html
+                + details_drawer
                 + '</div></li>'
             )
         content.append(
