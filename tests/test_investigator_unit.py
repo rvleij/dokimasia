@@ -447,16 +447,47 @@ class DoubtGateTests(unittest.TestCase):
         self.assertIn("ask_non_mature:payment", res_untrusted["reasons"])
         self.assertIn("abused_saas_novelty", res_untrusted["reasons"])
 
-        # 2. Human-trusted fresh_two_way skips ask_non_mature & abused_saas_novelty
+        # 2. Human-trusted fresh_two_way (sparse, style_sample_n < 5) skips ask_non_mature & abused_saas_novelty
         res_trusted = investigator.evaluate_doubt_gate(
             verdict=v,
             signals=saas_sig,
             decision=d,
             identity_ctx={"maturity_tier": "fresh_two_way"},
+            style_sample_n=2,
             human_trusted=True,
         )
         self.assertFalse(res_trusted["investigate"])
         self.assertEqual(res_trusted["reasons"], [])
+
+        # 2b. Human-trusted fresh_two_way with established history (style_sample_n >= 5):
+        #     novel sensitive ask MUST still trigger sender_first_time_sensitive_ask (monotonicity with mature_two_way)
+        res_trusted_est_novel = investigator.evaluate_doubt_gate(
+            verdict=v,
+            signals=saas_sig,
+            decision=d,
+            identity_ctx={"maturity_tier": "fresh_two_way"},
+            sender_prior_asks={},
+            domain_prior_asks={},
+            style_sample_n=5,
+            human_trusted=True,
+        )
+        self.assertTrue(res_trusted_est_novel["investigate"])
+        self.assertTrue(res_trusted_est_novel["hold_alert"])
+        self.assertEqual(res_trusted_est_novel["reasons"], ["sender_first_time_sensitive_ask:payment"])
+
+        #     routine prior ask (>= 0.5) on established human-trusted fresh_two_way stays quiet
+        res_trusted_est_routine = investigator.evaluate_doubt_gate(
+            verdict=v,
+            signals=saas_sig,
+            decision=d,
+            identity_ctx={"maturity_tier": "fresh_two_way"},
+            sender_prior_asks={"payment": 1},
+            domain_prior_asks={},
+            style_sample_n=6,
+            human_trusted=True,
+        )
+        self.assertFalse(res_trusted_est_routine["investigate"])
+        self.assertEqual(res_trusted_est_routine["reasons"], [])
 
         # 3. Human-trusted fresh_two_way STILL triggers on payment/pivot/drift/impersonation/flood/hard
         res_guards = investigator.evaluate_doubt_gate(

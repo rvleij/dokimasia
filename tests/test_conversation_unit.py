@@ -185,6 +185,7 @@ class MaturityTierTests(unittest.TestCase):
             # Meets out >= 2, total >= 4, and age >= 14d -> mature_two_way
             (2, 2, 14, "mature_two_way"),
             (1, 3, 14, "mature_two_way"),
+            (0, 4, 30, "mature_two_way"),
             # Meets volume but age < 14d -> fresh_two_way
             (2, 2, 13, "fresh_two_way"),
         ]
