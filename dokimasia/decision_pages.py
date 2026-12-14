@@ -54,11 +54,16 @@ a:hover{color:var(--accent-hover)}
 .brand{font-weight:800;font-size:1.05rem;letter-spacing:-.02em;color:var(--text);text-decoration:none;display:inline-flex;align-items:center;gap:.45rem}
 .brand-dot{width:.65rem;height:.65rem;border-radius:999px;background:var(--accent);display:inline-block}
 .tabs,nav.mail-filter,.filters,.trail,.filter-bar,.pill-group{display:flex;align-items:center;gap:.35rem .55rem;flex-wrap:wrap}
-.tabs a{display:inline-flex;align-items:center;min-height:40px;padding:.3rem .75rem;border-radius:.5rem;text-decoration:none;color:var(--muted);font-weight:600;font-size:.94rem}
+.tabs a{display:inline-flex;align-items:center;min-height:40px;padding:.3rem .75rem;border-radius:.5rem;text-decoration:none;color:var(--muted);font-weight:600;font-size:.94rem;transition:background-color .14s ease,color .14s ease}
 .tabs a:hover{background:var(--surface-2);color:var(--text)}
 .tabs a[aria-current]{background:var(--accent-soft);color:var(--accent);font-weight:700}
+.nav-divider{width:1px;height:1.35rem;background:var(--border);margin:0 .15rem;align-self:center;flex-shrink:0}
+.jump-nav{display:flex;align-items:center;flex-wrap:wrap;gap:.35rem .45rem;margin:.25rem 0 1rem}
+.jump-nav a{display:inline-flex;align-items:center;min-height:34px;padding:.2rem .72rem;border-radius:999px;border:1px solid var(--border);background:var(--surface);color:var(--muted);text-decoration:none;font-size:.85rem;font-weight:600;transition:background-color .14s ease,border-color .14s ease,color .14s ease}
+.jump-nav a:hover{background:var(--accent-soft);border-color:var(--accent);color:var(--accent)}
+.section-group-head{font-size:.82rem;font-weight:750;text-transform:uppercase;letter-spacing:.045em;color:var(--muted);margin:1.35rem 0 .45rem .15rem;display:flex;align-items:center;gap:.5rem}
 nav.mail-filter{margin:0 0 1rem;padding:.3rem;background:var(--surface);border:1px solid var(--border);border-radius:.65rem;width:fit-content;max-width:100%}
-nav.mail-filter a{display:inline-flex;align-items:center;min-height:36px;padding:.25rem .75rem;border-radius:.45rem;text-decoration:none;color:var(--muted);font-weight:600;font-size:.9rem}
+nav.mail-filter a{display:inline-flex;align-items:center;min-height:36px;padding:.25rem .75rem;border-radius:.45rem;text-decoration:none;color:var(--muted);font-weight:600;font-size:.9rem;transition:background-color .14s ease,color .14s ease}
 nav.mail-filter a[aria-current]{background:var(--accent);color:#fff}
 .trail{gap:0 .4rem;margin:0;font-size:.88rem;color:var(--muted)}
 .trail a{padding:0;min-height:auto;min-width:auto}
@@ -67,11 +72,12 @@ summary{display:list-item;cursor:pointer;font-weight:600}
 .filter-bar{margin:0 0 1rem;padding:.75rem;background:var(--surface);border:1px solid var(--border);border-radius:.75rem;gap:.6rem}
 .filter-bar input[type=search],.filter-bar select,.filters select{border:1px solid var(--border-strong);background:var(--surface-2);color:var(--text);min-width:10rem;max-width:100%}
 .filter-bar button,.filters button{border:1px solid var(--accent);background:var(--accent);color:#fff;font-weight:650;cursor:pointer}
-.pill-group a{display:inline-flex;align-items:center;min-height:34px;padding:.2rem .65rem;border-radius:999px;border:1px solid var(--border);background:var(--surface-2);color:var(--muted);text-decoration:none;font-size:.86rem;font-weight:600}
+.pill-group a{display:inline-flex;align-items:center;min-height:34px;padding:.2rem .65rem;border-radius:999px;border:1px solid var(--border);background:var(--surface-2);color:var(--muted);text-decoration:none;font-size:.86rem;font-weight:600;transition:background-color .14s ease,border-color .14s ease,color .14s ease}
+.pill-group a:hover{border-color:var(--accent);color:var(--text)}
 .pill-group a[aria-current]{background:var(--accent);border-color:var(--accent);color:#fff}
 .panel{background:var(--surface);border:1px solid var(--border);border-radius:.85rem;padding:1.05rem 1.15rem;margin:.8rem 0;box-shadow:var(--shadow)}
 .panel.recommended{border-color:var(--accent);border-width:2px;background:var(--accent-soft)}
-.action{display:block;width:100%;padding:.7rem .95rem;text-align:left;background:var(--accent);color:#fff;border:2px solid transparent;border-radius:.5rem;font:inherit;font-weight:650;cursor:pointer;text-decoration:none}
+.action{display:block;width:100%;padding:.7rem .95rem;text-align:left;background:var(--accent);color:#fff;border:2px solid transparent;border-radius:.5rem;font:inherit;font-weight:650;cursor:pointer;text-decoration:none;transition:background-color .14s ease}
 .action:hover{background:var(--accent-hover);color:#fff}
 dt{font-weight:650;color:var(--muted)} dd{margin:0 0 .55rem} .evidence{white-space:pre-wrap}
 dialog{width:min(27rem,calc(100% - 2rem));max-height:calc(100% - 2rem);padding:1.25rem;border:1px solid var(--border-strong);border-radius:.85rem;background:var(--surface);color:var(--text);overflow:auto;overflow-wrap:anywhere;box-shadow:0 16px 40px #00000040}
@@ -83,9 +89,26 @@ dialog h2,.outcome h2{margin:0}
 .outcome{background:var(--accent-soft);border:1px solid var(--accent);border-inline-start:.4rem solid var(--accent)}
 .outcome p{margin:.35rem 0 0}
 .status-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:.75rem;margin:.75rem 0 1rem}
-.status-tile{display:flex;flex-direction:column;gap:.2rem;margin:0;text-decoration:none;color:var(--text)}
+.status-tile{display:flex;flex-direction:column;gap:.2rem;margin:0;text-decoration:none;color:var(--text);transition:border-color .14s ease,background-color .14s ease}
 .status-tile strong{font-size:.88rem;color:var(--muted);font-weight:650}
 a.status-tile:hover{border-color:var(--accent)}
+.status-tile.is-alert{border-color:#d97706;border-inline-start:.4rem solid #d97706;background:var(--warn-bg)}
+.status-tile.is-alert .metric{color:var(--warn-fg)}
+.norm-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(8.5rem,1fr));gap:.45rem;margin:.55rem 0}
+.norm-stat{background:var(--surface-2);border:1px solid var(--border);border-radius:.55rem;padding:.45rem .65rem;display:flex;flex-direction:column;gap:.1rem;min-width:0}
+.norm-stat-lbl{font-size:.76rem;font-weight:650;color:var(--muted);text-transform:uppercase;letter-spacing:.02em}
+.norm-stat-val{font-size:1.02rem;font-weight:750;font-variant-numeric:tabular-nums;color:var(--text)}
+.norm-stat-sub{font-size:.78rem;color:var(--muted)}
+details.card-details{margin-top:.6rem;border-top:1px solid var(--border);padding-top:.4rem}
+details.card-details>summary{display:inline-flex;align-items:center;gap:.35rem;min-height:34px;padding:.2rem 0;font-size:.88rem;color:var(--accent)}
+details.panel-drawer{background:var(--surface);border:1px solid var(--border);border-radius:.85rem;margin:.8rem 0;box-shadow:var(--shadow)}
+details.panel-drawer>summary{display:flex;align-items:center;justify-content:space-between;gap:.75rem;width:100%;padding:.85rem 1.15rem;min-height:44px;cursor:pointer;font-weight:700;font-size:1.02rem;list-style:none}
+details.panel-drawer>summary::-webkit-details-marker{display:none}
+details.panel-drawer>summary::after{content:"▸";color:var(--muted);font-size:.85rem;transition:transform .15s ease}
+details.panel-drawer[open]>summary::after{transform:rotate(90deg)}
+.panel-drawer-body{padding:.75rem 1.15rem 1.05rem;border-top:1px solid var(--border)}
+details.row-details{flex-basis:100%;margin-top:.2rem}
+details.row-details>summary{display:inline-flex;align-items:center;gap:.35rem;min-height:32px;padding:.15rem 0;font-size:.85rem;color:var(--accent);font-weight:600}
 .metric{font-size:1.85rem;font-weight:800;line-height:1.15;font-variant-numeric:tabular-nums;color:var(--text)}
 .dashboard-grid{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:0 1rem}
 .two-col{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 1rem}
@@ -169,8 +192,8 @@ details.audit-drawer[open]>summary::after{transform:rotate(90deg)}
 .rel-empty{background:var(--surface-2);border:1px solid var(--border);border-radius:.55rem;padding:.7rem .85rem;display:flex;flex-direction:column;gap:.25rem}
 .rel-list{margin:0;display:grid;grid-template-columns:minmax(11rem,auto) minmax(0,1fr);gap:.45rem .9rem}
 .rel-list dt{margin:0;color:var(--muted);font-weight:650}.rel-list dd{margin:0}
-@media(max-width:54rem){html{scroll-padding-top:7.5rem}[id]{scroll-margin-top:7.5rem}.dashboard-grid,.two-col{grid-template-columns:minmax(0,1fr)}.status-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.measured-list,.rel-list{grid-template-columns:minmax(0,1fr)}}
-@media(max-width:36rem){.checks-grid{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:54rem){html{scroll-padding-top:7.5rem}[id]{scroll-margin-top:7.5rem}.dashboard-grid,.two-col{grid-template-columns:minmax(0,1fr)}.status-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.measured-list,.rel-list{grid-template-columns:minmax(0,1fr)}.nav-divider{display:none}}
+@media(max-width:36rem){.checks-grid,.norm-stats{grid-template-columns:minmax(0,1fr)}}
 @media(max-width:28rem){html{scroll-padding-top:9.5rem}[id]{scroll-margin-top:9.5rem}.status-tile{padding:.75rem}.row bdi{flex-basis:100%}}
 </style>'''
 TIMEZONE = ZoneInfo('Europe/Amsterdam')
@@ -296,6 +319,7 @@ def _navigation(selected, *, active_tab='overview', trail=None, show_status=Fals
         f'<a href="{overview}"{cur if active_tab == "overview" else ""}>{escape(lbl_overview)}</a>',
         f'<a href="{stream}"{cur if active_tab == "mailstroom" else ""}>{escape(lbl_stream)}</a>',
         f'<a href="{investigated}"{cur if active_tab == "onderzocht" else ""}>{escape(lbl_investigated)}</a>',
+        '<span class="nav-divider" aria-hidden="true"></span>',
         f'<a href="{learning}"{cur if active_tab == "leren" else ""}>{escape(lbl_learning)}</a>',
         f'<a href="{stats}"{cur if active_tab == "statistiek" else ""}>{escape(lbl_stats)}</a>',
         f'<a href="{investigations}"{cur if active_tab == "investigations" else ""}>{escape(lbl_inv)}</a>',
@@ -376,18 +400,18 @@ def _trend(days):
         x = 12 + 21 * i
         if total:
             h = 88 * total / top
-            color = '#164880' if i == 13 else '#597b9e'
-            bars.append(f'<rect x="{x}" y="{98-h:.4f}" width="13" height="{h:.4f}" fill="{color}"/>')
+            color = 'var(--accent)' if i == 13 else 'var(--info-fg)'
+            bars.append(f'<rect x="{x}" y="{98-h:.4f}" width="13" height="{h:.4f}" fill="{color}"' + ('' if i == 13 else ' fill-opacity=".65"') + '/>')
         if i == 13:
-            bars.append(f'<path d="M{x} 103h13" stroke="#164880" stroke-width="3"/>')
+            bars.append(f'<path d="M{x} 103h13" stroke="var(--accent)" stroke-width="3"/>')
         value = '— / ' + i18n.t('decisions.tile.unavailable_note') if total is None else str(total)
         values.append(f'<tr><th scope="row"><time datetime="{day.isoformat()}">{day:%d-%m-%Y}</time>'
                       f'{f" ({today_lbl})" if i == 13 else ""}</th><td>{value}</td></tr>')
     diagram = ('<svg class="trend" viewBox="0 0 320 130" aria-hidden="true">'
-               '<path d="M11 98h300" stroke="#43536c"/>' + ''.join(bars) +
-               f'<text x="0" y="102" font-size="10" fill="#192336">0</text>'
-               f'<text x="12" y="121" font-size="11" fill="#192336">{days[0][0]:%d-%m}</text>'
-               f'<text x="310" y="121" text-anchor="end" font-size="11" fill="#192336">{days[-1][0]:%d-%m} · {escape(today_lbl)}</text></svg>')
+               '<path d="M11 98h300" stroke="var(--border-strong)"/>' + ''.join(bars) +
+               '<text x="0" y="102" font-size="10" fill="var(--muted)">0</text>'
+               f'<text x="12" y="121" font-size="11" fill="var(--muted)">{days[0][0]:%d-%m}</text>'
+               f'<text x="310" y="121" text-anchor="end" font-size="11" fill="var(--muted)">{days[-1][0]:%d-%m} · {escape(today_lbl)}</text></svg>')
     empty = '' if top else f'<p>{escape(i18n.t("decisions.trend.empty"))}</p>'
     return (f'<p>{escape(i18n.t("decisions.trend.intro"))}</p>' + diagram + empty
             + f'<details><summary>{escape(i18n.t("decisions.trend.daily_numbers"))}</summary>'
@@ -509,7 +533,8 @@ def inbox(rows, recent, labels, selected, running, stats):
         (i18n.t('decisions.tile.week_title'), stats['week'], i18n.t('decisions.tile.week_note'), None),
     ):
         tile = f'<strong>{escape(title)}</strong><span class="metric">{total}</span><small>{escape(note)}</small>'
-        tiles.append(f'<a class="panel status-tile" href="#{anchor}">{tile}</a>' if anchor else
+        tile_cls = 'panel status-tile is-alert' if (anchor == 'pending' and len(rows) > 0) else 'panel status-tile'
+        tiles.append(f'<a class="{tile_cls}" href="#{anchor}">{tile}</a>' if anchor else
                      f'<div class="panel status-tile">{tile}</div>')
     callout = _harness_callout(harness, selected)
     pending = _decision_rows(rows, now, 'published_at', selected, 'pending') if rows else f'<p>{escape(i18n.t("decisions.empty.pending"))}</p>'

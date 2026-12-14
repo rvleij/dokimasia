@@ -217,6 +217,8 @@ class PortalAgentHarnessPgTests(DecisionFixture, unittest.TestCase):
                             dokimasia.profile_backfill_state,
                             dokimasia.contact_identity_graph,
                             dokimasia.sender_style_profile,
+                            dokimasia.domain_style_profile,
+                            dokimasia.mailbox_flood_state,
                             dokimasia.thread_state,
                             dokimasia.passive_domain_cache,
                             dokimasia.passive_domain_quota,
@@ -234,7 +236,7 @@ class PortalAgentHarnessPgTests(DecisionFixture, unittest.TestCase):
     def test_sql_030_least_privilege_grants_and_base_table_denial(self):
         with self.admin.cursor() as cur:
             self.assertEqual(verify_migrations(cur), [])
-            # Allowed SECURITY BARRIER views
+            # Allowed SECURITY BARRIER views (including 004 + 005 views)
             for view_name in (
                 "dokimasia.portal_mail_stream",
                 "dokimasia.decision_mail_explanation",
@@ -244,6 +246,9 @@ class PortalAgentHarnessPgTests(DecisionFixture, unittest.TestCase):
                 "dokimasia.portal_agent_telemetry",
                 "dokimasia.portal_a2a_usage",
                 "dokimasia.portal_intel_cache_stats",
+                "dokimasia.portal_mailbox_profiles",
+                "dokimasia.portal_flood_status",
+                "dokimasia.portal_domain_style_profiles",
             ):
                 cur.execute("SELECT has_table_privilege('dokimasia_cards', %s, 'SELECT')", (view_name,))
                 self.assertTrue(cur.fetchone()[0], f"dokimasia_cards missing SELECT on {view_name}")
@@ -261,6 +266,8 @@ class PortalAgentHarnessPgTests(DecisionFixture, unittest.TestCase):
                 "dokimasia.web_verify_quota",
                 "dokimasia.a2a_quota",
                 "dokimasia.decision_audit",
+                "dokimasia.domain_style_profile",
+                "dokimasia.mailbox_flood_state",
             ):
                 cur.execute("SELECT has_table_privilege('dokimasia_cards', %s, 'SELECT')", (raw_table,))
                 self.assertFalse(cur.fetchone()[0], f"dokimasia_cards must NOT have SELECT on {raw_table}")
@@ -644,6 +651,117 @@ class PortalAgentHarnessPgTests(DecisionFixture, unittest.TestCase):
             # Re-applying 031 directly must be cleanly idempotent
             pass  # schema already installed by 001-baseline.sql
         self.admin.commit()
+
+    def test_migration_005_portal_v2_observability_end_to_end_acl(self):
+        now_ts = time.time()
+        alice_ev = json.dumps({
+            "floor": "suspicious",
+            "signal_codes": ["ocr_link_host", "ocr_lookalike_domain", "flood_buried_alert_candidate"],
+            "ocr_used": True,
+            "ocr_link_hosts": ["ocr-drop.evil.example"],
+            "ocr_lookalike_domains": ["rabo-veilig.evil.example"],
+            "callback_phishing": {"matched": True, "cue_hits": ["call_now"]},
+            "composite_drift": {"drifted": True, "cues": ["mailer_shift"]},
+            "flood_buried_alert": True,
+            "mailbox_flood": {
+                "trigger_mode": "corroborated",
+                "distinct_domains_15m": 38,
+                "signup_like_domains_15m": 26,
+                "corroborated": True,
+                "threshold": 25.0,
+            },
+            "flood_suppressed_push": True,
+        })
+        bob_ev = json.dumps({
+            "floor": "safe",
+            "ocr_used": True,
+            "signal_codes": ["ocr_link_host"],
+            "ocr_link_hosts": ["bob-secret-ocr.example"],
+        })
+        with self.admin.cursor() as cur:
+            cur.execute("SELECT version FROM dokimasia.schema_migration WHERE version = 5")
+            self.assertEqual(cur.fetchone(), (5,))
+            cur.execute(
+                """INSERT INTO dokimasia.mail
+                   (mailbox, uidvalidity, uid, message_id, first_seen, from_addr, from_domain,
+                    subject, verdict, confidence, category, model, latency_ms, status, decision_evidence)
+                   VALUES
+                   (%s, 17, 301, '<a-301@ex>', %s, 'newemp@org-alice.example', 'org-alice.example',
+                    'Alice OCR Flood Mail', 'suspicious', 0.94, 'phishing', 'fast-v1', 150, 'classified', %s),
+                   (%s, 17, 302, '<a-302@ex>', %s, 'clean@org-alice.example', 'org-alice.example',
+                    'Alice OCR Clean Mail', 'safe', 0.98, 'personal', 'fast-v1', 110, 'classified', %s),
+                   (%s, 17, 401, '<b-401@ex>', %s, 'bob@org-bob.example', 'org-bob.example',
+                    'Bob OCR Secret', 'review', 0.80, 'phishing', 'fast-v1', 120, 'classified', %s)""",
+                (
+                    ALICE_MB, now_ts - 90, alice_ev,
+                    ALICE_MB, now_ts - 45, json.dumps({"ocr_used": True}),
+                    BOB_MB, now_ts - 30, bob_ev,
+                ),
+            )
+            cur.execute(
+                """INSERT INTO dokimasia.domain_style_profile
+                   (mailbox, registrable_domain, typical_link_domains, typical_attach_types,
+                    dkim_selectors, relay_domains, mailer_families, ask_counts, sample_n)
+                   VALUES
+                   (%s, 'org-alice.example', ARRAY['portal.org-alice.example'], ARRAY['pdf'],
+                    ARRAY['sel1'], ARRAY['mx.org-alice.example'], '{"microsoft_365": 8}'::jsonb, '{"payment": 3}'::jsonb, 12),
+                   (%s, 'org-bob.example', ARRAY['bob-secret.example'], ARRAY['docx'],
+                    ARRAY['bsel'], ARRAY['mx.org-bob.example'], '{"gmail_web": 5}'::jsonb, '{}'::jsonb, 9)""",
+                (ALICE_MB, BOB_MB),
+            )
+            cur.execute(
+                """INSERT INTO dokimasia.mailbox_flood_state
+                   (mailbox, active_since, expires_at, last_alert_at, peak_distinct_15m, baseline_p95, suppressed_count)
+                   VALUES
+                   (%s, now() - interval '2 hours', now() - interval '1 hour', now() - interval '2 hours', 49, 4.0, 13),
+                   (%s, now() - interval '3 hours', now() - interval '2 hours', now() - interval '3 hours', 99, 5.0, 44)""",
+                (ALICE_MB, BOB_MB),
+            )
+        self.admin.commit()
+
+        with tempfile.TemporaryDirectory() as td:
+            inst_path = _write_instance(Path(td), language="en")
+            with patch.dict(os.environ, {"DOKIMASIA_INSTANCE_CONFIG": str(inst_path)}):
+                alice_dec_id = self.mail(uid=301, mailbox=ALICE_MB, addr="newemp@org-alice.example", mid="<a-301@ex>")
+                self.assertIsNotNone(alice_dec_id)
+                cards_conn = db("dokimasia_cards")
+                self.addCleanup(cards_conn.close)
+
+                # Learning: Alice sees only org-alice.example and Alice's historical flood (49 peak, 13 suppressed)
+                learn = portal_read.learning_overview(cards_conn, ["alice"])
+                self.assertEqual([d["registrable_domain"] for d in learn["domain_style_profiles"]], ["org-alice.example"])
+                self.assertEqual([f["peak_distinct_15m"] for f in learn["flood_history"]], [49])
+                self.assertEqual(learn["flood_status"], [])
+                learn_html = portal_pages.learning(learn, ["alice"], "")
+                self.assertIn("org-alice.example", learn_html)
+                self.assertIn("peak 49 / 15m", learn_html)
+                self.assertNotIn("org-bob.example", learn_html)
+                self.assertNotIn("bob-secret.example", learn_html)
+                self.assertNotIn("peak 99 / 15m", learn_html)
+
+                # Mail detail: portal_mail_stream exposes v2 keys & domain_style_profile fallback renders
+                det = portal_read.mail_detail(cards_conn, ["alice"], "alice", 17, 301)
+                self.assertIsNotNone(det)
+                self.assertEqual(det["domain_style_profile"]["registrable_domain"], "org-alice.example")
+                self.assertEqual(det["measured"]["mailbox_flood"]["distinct_domains_15m"], 38)
+                self.assertTrue(det["measured"]["flood_suppressed_push"])
+                det_html = portal_pages.mail_detail(det, ["alice"], "")
+                self.assertIn("Organization domain baseline", det_html)
+                self.assertIn("org-alice.example (12 samples)", det_html)
+                self.assertIn("38 distinct domains (26 signup-like)", det_html)
+                self.assertIn("Push suppressed during mail flood", det_html)
+
+                # Statistics: ocr_30d counts ONLY Alice (2 scanned, 1 clean, 1 link_hits, 1 lookalike_hits, 1 flagged)
+                st = portal_read.statistics_overview(cards_conn, ["alice"])
+                self.assertEqual(
+                    st["telemetry"]["ocr_30d"],
+                    {"scanned": 2, "clean": 1, "link_hits": 1, "lookalike_hits": 1, "flagged": 1},
+                )
+                self.assertEqual([f["peak_distinct_15m"] for f in st["flood_history"]], [49])
+                st_html = portal_pages.statistics(st, ["alice"], "")
+                self.assertIn("Offline OCR (30d): 2 scanned (1 clean · 1 link hits · 1 lookalike hits)", st_html)
+                self.assertNotIn("<td>99</td>", st_html)
+                self.assertNotIn("bob-secret", st_html)
 
 
 if __name__ == "__main__":

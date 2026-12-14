@@ -100,6 +100,43 @@ def _flood_status_rows(cur, scope: list[str]) -> list[dict]:
     return [dict(r) for r in (rows or ())]
 
 
+def _flood_history_rows(cur, scope: list[str]) -> list[dict]:
+    """Read inactive historical flood windows via SECURITY BARRIER view (ACL-scoped, fail-open)."""
+    if not scope or not _regclass_exists(cur, 'portal_flood_status'):
+        return []
+    rows = _safe_query(
+        cur,
+        '''SELECT mailbox, active_since, expires_at, is_active, last_alert_at,
+                  peak_distinct_15m, baseline_p95, suppressed_count, updated_at
+           FROM portal_flood_status
+           WHERE mailbox = ANY(%s)
+             AND NOT is_active
+             AND (last_alert_at IS NOT NULL OR active_since IS NOT NULL)
+           ORDER BY COALESCE(last_alert_at, active_since, updated_at) DESC NULLS LAST, mailbox''',
+        (scope,),
+    )
+    return [dict(r) for r in (rows or ())]
+
+
+def _domain_style_rows(cur, scope: list[str], *, limit: int = 30) -> list[dict]:
+    """Read organization domain style profiles via SECURITY BARRIER view (ACL-scoped, fail-open)."""
+    if not scope or not _regclass_exists(cur, 'portal_domain_style_profiles'):
+        return []
+    lim = max(1, min(100, int(limit)))
+    rows = _safe_query(
+        cur,
+        '''SELECT mailbox, registrable_domain, typical_link_domains, typical_attach_types,
+                  dkim_selectors, relay_domains, mailer_families, ask_counts,
+                  sample_n, updated_at
+           FROM portal_domain_style_profiles
+           WHERE mailbox = ANY(%s) AND sample_n > 0
+           ORDER BY sample_n DESC, updated_at DESC, registrable_domain
+           LIMIT %s''',
+        (scope, lim),
+    )
+    return [dict(r) for r in (rows or ())]
+
+
 def _load_detection_packs_summary() -> dict:
     """Load read-only metadata for bundled community SaaS and tactic detection packs."""
     try:
@@ -442,6 +479,7 @@ def mail_detail(conn, labels, mailbox_label: str, uidvalidity: int, uid: int) ->
                     (mailbox, sender),
                 )
             row['style_profile'] = dict(style_rows[0]) if style_rows else None
+        row['domain_style_profile'] = None
         if dom:
             i_rows = _safe_query(
                 cur,
@@ -452,6 +490,19 @@ def mail_detail(conn, labels, mailbox_label: str, uidvalidity: int, uid: int) ->
                 (mailbox, dom),
             )
             row['sender_infra'] = [dict(r) for r in (i_rows or ())]
+            if _regclass_exists(cur, 'portal_domain_style_profiles'):
+                dsp_rows = _safe_query(
+                    cur,
+                    '''SELECT mailbox, registrable_domain, typical_link_domains,
+                              typical_attach_types, dkim_selectors, relay_domains,
+                              mailer_families, ask_counts, sample_n, updated_at
+                       FROM portal_domain_style_profiles
+                       WHERE mailbox = %s AND registrable_domain = %s
+                       LIMIT 1''',
+                    (mailbox, dom),
+                )
+                if dsp_rows:
+                    row['domain_style_profile'] = dict(dsp_rows[0])
         row['investigator'] = investigator_run_for_mail(cur, mailbox, int(uidvalidity), int(uid))
         return row
 
@@ -461,7 +512,7 @@ def learning_overview(conn, labels, *, query: str = '', kind: str = '', offset: 
     scope = _scope(labels)
     if not scope:
         return {'contacts': [], 'has_more_contacts': False, 'infra': [], 'profiles': [],
-                'flood_status': [],
+                'flood_status': [], 'flood_history': [], 'domain_style_profiles': [],
                 'personal_tactics': [], 'public_tactics': [], 'payment_anchors': [],
                 'trusted_link_hosts': [], 'trusted_sister_domains': [],
                 'conversation_summary': {'available': False, 'maturity_counts': {}, 'threads': {}},
@@ -557,6 +608,8 @@ def learning_overview(conn, labels, *, query: str = '', kind: str = '', offset: 
         # 2. Mailbox profiles (Rank 6 + Behavioral Profiling v2 via portal_mailbox_profiles)
         profiles = _mailbox_profile_rows(cur, scope)
         flood_status = _flood_status_rows(cur, scope)
+        flood_history = _flood_history_rows(cur, scope)
+        domain_style_profiles = _domain_style_rows(cur, scope)
 
         # 3. Sender infrastructure & language baseline (Rank 6)
         infra = [dict(r) for r in (_safe_query(
@@ -636,6 +689,8 @@ def learning_overview(conn, labels, *, query: str = '', kind: str = '', offset: 
             'summary': c_summary,
             'profiles': profiles,
             'flood_status': flood_status,
+            'flood_history': flood_history,
+            'domain_style_profiles': domain_style_profiles,
             'infra': infra,
             'personal_tactics': personal_tactics,
             'public_tactics': public_tactics,
@@ -700,7 +755,9 @@ def statistics_overview(conn, labels) -> dict:
                 'a2a_today': 0, 'a2a_7d': 0,
             },
             'a2a_agents': [],
+            'ocr_30d': {'scanned': 0, 'clean': 0, 'link_hits': 0, 'lookalike_hits': 0, 'flagged': 0},
         },
+        'flood_history': [],
         'conversation_summary': {
             'available': False, 'maturity_counts': {}, 'contacts_total': 0,
             'mature_two_way': 0, 'style_total': 0, 'style_active': 0,
@@ -1031,7 +1088,42 @@ def statistics_overview(conn, labels) -> dict:
         ) or []
         out['telemetry']['a2a_agents'] = [dict(r) for r in a2a_rows]
 
-        # 9. Phase 1–2 Conversation Identity Maturity & 180-Day Backfill (ACL-scoped)
+        # 8b. Offline OCR 30-day scan volume (ACL-scoped, safe JSONB equality & ?)
+        ocr_rows = _safe_query(
+            cur,
+            '''SELECT count(*)::int AS scanned,
+                      count(*) FILTER (
+                          WHERE NOT (COALESCE(measured->'signal_codes', '[]'::jsonb) ? 'ocr_link_host')
+                            AND NOT (COALESCE(measured->'signal_codes', '[]'::jsonb) ? 'ocr_lookalike_domain')
+                      )::int AS clean,
+                      count(*) FILTER (
+                          WHERE COALESCE(measured->'signal_codes', '[]'::jsonb) ? 'ocr_link_host'
+                      )::int AS link_hits,
+                      count(*) FILTER (
+                          WHERE COALESCE(measured->'signal_codes', '[]'::jsonb) ? 'ocr_lookalike_domain'
+                      )::int AS lookalike_hits,
+                      count(*) FILTER (
+                          WHERE verdict IN ('review', 'suspicious', 'phishing')
+                      )::int AS flagged
+               FROM portal_mail_stream
+               WHERE mailbox = ANY(%s)
+                 AND first_seen >= %s
+                 AND measured IS NOT NULL
+                 AND (
+                     measured->'ocr_used' = 'true'::jsonb
+                     OR COALESCE(measured->'signal_codes', '[]'::jsonb) ? 'ocr_link_host'
+                     OR COALESCE(measured->'signal_codes', '[]'::jsonb) ? 'ocr_lookalike_domain'
+                 )''',
+            (scope, since_30d),
+        )
+        if ocr_rows:
+            out['telemetry']['ocr_30d'] = {
+                k: int(ocr_rows[0][k] or 0)
+                for k in ('scanned', 'clean', 'link_hits', 'lookalike_hits', 'flagged')
+            }
+
+        # 9. Phase 1–2 Conversation Identity Maturity & 180-Day Backfill + Flood History (ACL-scoped)
+        out['flood_history'] = _flood_history_rows(cur, scope)
         out['conversation_summary'] = _conversation_summary(cur, scope)
         out['backfill'] = _backfill_rows(cur, scope)
 
