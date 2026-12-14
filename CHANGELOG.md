@@ -6,6 +6,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Sta
 
 ---
 
+## [2026.12.3] — Portal v2 Observability & UX Overhaul, Layer 2 Maturity Tightening & Dependency Refresh
+
+### Added
+- **Portal Behavioral Profiling v2 Observability, UX/IA Polish & Migration `005` (`deploy/sql/005-portal-v2-observability.sql`, `dokimasia.portal_read`, `dokimasia.portal_pages`, `dokimasia.decision_pages`, `dokimasia.i18n`, `dokimasia.integrity`, PR #49, closes #35, #36, #37, #38):**
+  - Adds idempotent SQL migration `005-portal-v2-observability.sql` creating the least-privilege `SECURITY BARRIER` view `dokimasia.portal_domain_style_profiles` (`SELECT` granted to `dokimasia_cards`; raw `domain_style_profile` and `mailbox_flood_state` remain inaccessible) and updating `dokimasia.portal_mail_stream` and `dokimasia.decision_mail_explanation` to project non-PII v2 evidence fields (`ocr_used`, `ocr_link_hosts`, `ocr_lookalike_domains`, `callback_phishing`, `composite_drift`, `flood_buried_alert`, `mailbox_flood`, `flood_suppressed_push`). Registered in `dokimasia/integrity.py`.
+  - **Mailbox Norms v2 cards (`#35`):** Structured mini-KPI grid displaying `cold_rate`, `two_way_ratio`, `user_initiation_rate`, 15m/1h arrival p95 baselines with effective flood threshold context, language/intent chips, and a collapsible detail drawer for `freemail_cold_rate`, `ask_rate_by_type`, `attach_type_dist`, and `top_link_domains` (with clean pre-004 fallback).
+  - **Flood history & Mail Detail telemetry (`#36`):** Keeps urgent banners strictly active-only while adding a compact recent flood history panel on **Statistics** and summary strip on **Senders & Learning**, plus non-PII `mailbox_flood` metadata and `flood_suppressed_push` badges in **Mail Detail**'s Technical drawer and **Mail Stream**.
+  - **Organization `domain_style_profile` (`#37`):** Adds a dedicated collapsible table in **Senders & Learning** and fallback organization baseline context in **Mail Detail**'s Sender drawer (with `registrable_domain` subdomain normalization) when per-sender `style_profile` is missing or sparse (`< 3` samples).
+  - **Offline OCR scan telemetry (`#38`):** Adds ACL-scoped 30-day offline OCR scanned/clean/signal-hit aggregate counts inside **Statistics**' Telemetry panel using safe JSONB predicates (zero raw OCR text).
+  - **Portal UX & Information Architecture (100% self-contained inline CSS, zero external CDN/font requests):** In-page `.jump-nav` pills and logical section groups on **Senders & Learning** and **Statistics**, grouped KPI strips, collapsible `details.panel-drawer` wrappers for secondary reference tables, compact inline `details.row-details` for **Investigated** reasoning bullets, subtle `.nav-divider` separating daily triage vs. knowledge/ops tabs, Overview `Pending` tile emphasis, dark-mode CSS-variable fix for the 14-day Trend SVG, and full trilingual (`en`, `nl`, `de`) parity.
+
+### Changed
+- **Layer 2 `mature_two_way` promotion threshold tightening (`dokimasia.conversation`, `dokimasia.sent_watch`, `dokimasia.investigator`, `dokimasia.main`, PR #48, closes #42):**
+  - Tightens `compute_maturity_tier()` to require `out_n >= 2` (`MATURE_TWO_WAY_MIN_OUT`) and `(in_n + out_n) >= 4` (`MATURE_TWO_WAY_MIN_TOTAL`) alongside `>= 14 days` (`MATURE_TWO_WAY_DAYS`) while keeping the existing 5 tiers (no SQL migration needed; `scripts/baseline_update.py` reconciles existing rows).
+  - Aligns `sent_watch.py`'s incremental `contact_identity_graph` upsert SQL `CASE` with the same parameterized age and volume thresholds.
+  - Updates `evaluate_doubt_gate()` so `human_trusted=True` + `fresh_two_way` contacts skip `ask_non_mature` and `abused_saas_novelty` while still falling through to `sender_first_time_sensitive_ask` when `style_sample_n >= 5`, preserving BEC/ATO monotonicity and all payment/pivot/drift/hard-rule checks.
+- **Documentation & dependencies (PR #45, PR #46, PR #47):**
+  - Added LLM models & provider guide and getting-started tips (PR #47).
+  - Refreshed `docker:29.10.1-cli` digest (`f65e9c5` → `960ff78`) in `deploy/Dockerfile` for the `attested` operator image (PR #45) and bumped `github/codeql-action/upload-sarif` from `4.39.5` to `4.39.6` in `.github/workflows/ci.yml` (PR #46).
+
+---
+
 ## [2026.12.2] — Sparse Mature-Contact Doubt Gate, Investigator Boomerang & Newsletter Fixes, Fast Parallel CI
 
 ### Added
