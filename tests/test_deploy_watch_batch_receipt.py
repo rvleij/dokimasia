@@ -167,5 +167,156 @@ topic_prefix = "mg"
                 self.assertEqual(self.check(), [])
                 self.assertEqual(self.gets, [('!TEST-robin', '$TEST-multi')])
 
+    @staticmethod
+    def _matrix_webhook_toml(robin_backends: list[str]) -> str:
+        backends_lit = ', '.join(f'"{b}"' for b in robin_backends)
+        return f"""
+[instance]
+name = "Test"
+timezone = "UTC"
+language = "en"
+
+[mailboxes.robin]
+address = "robin@example.com"
+config = "/tmp/robin.toml"
+alert_recipient = "robin"
+role = "operator"
+
+[notifications]
+backend = "matrix"
+push_min_severity = "review"
+
+[notifications.recipients.robin]
+backends = [{backends_lit}]
+push_min_severity = "review"
+
+[notifications.matrix]
+homeserver = "https://matrix.example.com"
+user_env = "DOKIMASIA_MATRIX_USER"
+token_env = "DOKIMASIA_MATRIX_ACCESS_TOKEN"
+
+[notifications.matrix.recipients.robin]
+mxid = "@robin:matrix.example.com"
+room_env = "DOKIMASIA_MATRIX_ROOM_ROBIN"
+
+[notifications.webhook]
+payload_format = "dokimasia"
+
+[notifications.webhook.recipients.robin]
+url_env = "DOKIMASIA_HA_WEBHOOK_ROBIN"
+"""
+
+    def test_single_to_multi_transition_verifies_historical_and_new_batches(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            inst_path = Path(tmp) / "instance.toml"
+            inst_path.write_text(self._matrix_webhook_toml(["matrix", "webhook"]))
+            r_legacy = row(20, 'robin', 'robin')
+            r_legacy.update(
+                batch_id='legacy-1',
+                batch_room='!TEST-robin',
+                batch_event_id='$TEST-legacy',
+            )
+            r_multi = row(21, 'robin', 'robin')
+            r_multi.update(
+                batch_id='multi-1',
+                batch_room='multi:matrix=!TEST-robin|webhook=webhook:0123456789abcdef01234567',
+                batch_event_id='matrix:$TEST-multi|webhook:webhook:mg-0123456789abcdef0123456789abcdef',
+            )
+            self.events['$TEST-legacy'] = dict(
+                event_id='$TEST-legacy', room_id='!TEST-robin',
+                sender='@TEST', origin_server_ts=102000, type='m.room.message',
+            )
+            self.events['$TEST-multi'] = dict(
+                event_id='$TEST-multi', room_id='!TEST-robin',
+                sender='@TEST', origin_server_ts=102000, type='m.room.message',
+            )
+            self.rows = [r_legacy, r_multi]
+            with patch.dict('os.environ', {'DOKIMASIA_INSTANCE_CONFIG': str(inst_path)}):
+                self.assertEqual(self.check(), [])
+                self.assertEqual(
+                    self.gets,
+                    [('!TEST-robin', '$TEST-legacy'), ('!TEST-robin', '$TEST-multi')],
+                )
+
+    def test_multi_to_single_transition_verifies_historical_and_new_batches(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            inst_path = Path(tmp) / "instance.toml"
+            inst_path.write_text(self._matrix_webhook_toml(["matrix"]))
+            r_multi = row(30, 'robin', 'robin')
+            r_multi.update(
+                batch_id='multi-old',
+                batch_room='multi:matrix=!TEST-robin|webhook=webhook:0123456789abcdef01234567',
+                batch_event_id='matrix:$TEST-multi|webhook:webhook:mg-0123456789abcdef0123456789abcdef',
+            )
+            r_single = row(31, 'robin', 'robin')
+            r_single.update(
+                batch_id='single-new',
+                batch_room='!TEST-robin',
+                batch_event_id='$TEST-single',
+            )
+            self.events['$TEST-multi'] = dict(
+                event_id='$TEST-multi', room_id='!TEST-robin',
+                sender='@TEST', origin_server_ts=102000, type='m.room.message',
+            )
+            self.events['$TEST-single'] = dict(
+                event_id='$TEST-single', room_id='!TEST-robin',
+                sender='@TEST', origin_server_ts=102000, type='m.room.message',
+            )
+            self.rows = [r_multi, r_single]
+            with patch.dict('os.environ', {'DOKIMASIA_INSTANCE_CONFIG': str(inst_path)}):
+                self.assertEqual(self.check(), [])
+                self.assertEqual(
+                    self.gets,
+                    [('!TEST-robin', '$TEST-multi'), ('!TEST-robin', '$TEST-single')],
+                )
+
+    def test_multi_config_fails_closed_on_malformed_or_mismatched_batches(self):
+        import tempfile
+        from pathlib import Path
+        cases = [
+            (
+                'missing_matrix_room',
+                'multi:webhook=webhook:0123456789abcdef01234567',
+                'matrix:$TEST-multi|webhook:webhook:mg-1',
+            ),
+            (
+                'wrong_matrix_room',
+                'multi:matrix=!WRONG-room|webhook=webhook:0123456789abcdef01234567',
+                'matrix:$TEST-multi|webhook:webhook:mg-1',
+            ),
+            (
+                'single_room_with_multi_event_id',
+                '!TEST-robin',
+                'matrix:$TEST-legacy|webhook:webhook:mg-1',
+            ),
+        ]
+        self.events['$TEST-legacy'] = dict(
+            event_id='$TEST-legacy', room_id='!TEST-robin',
+            sender='@TEST', origin_server_ts=102000, type='m.room.message',
+        )
+        self.events['$TEST-multi'] = dict(
+            event_id='$TEST-multi', room_id='!TEST-robin',
+            sender='@TEST', origin_server_ts=102000, type='m.room.message',
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            inst_path = Path(tmp) / "instance.toml"
+            inst_path.write_text(self._matrix_webhook_toml(["matrix", "webhook"]))
+            for label, bad_room, bad_eid in cases:
+                with self.subTest(case=label):
+                    self.gets = []
+                    bad = row(40, 'robin', 'robin')
+                    bad.update(batch_id='bad-' + label, batch_room=bad_room, batch_event_id=bad_eid)
+                    self.rows = [bad]
+                    with patch.dict('os.environ', {'DOKIMASIA_INSTANCE_CONFIG': str(inst_path)}):
+                        self.assertEqual(
+                            self.check(),
+                            [{'mailbox': 'robin@example.com', 'alert_id': 40, 'reason': 'missing_Matrix_GET_receipt'}],
+                        )
+                        self.assertEqual(self.gets, [])
+
 from tests.instance_fixture import module_hooks as _inst_hooks
 setUpModule, tearDownModule = _inst_hooks()
