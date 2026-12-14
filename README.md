@@ -34,27 +34,37 @@ Dokimasia watches your IMAP inbox over `IDLE` (or polling), combines **determini
 
 ## Portal at a Glance
 
-*Click any thumbnail to open the full-size screenshot (mailbox names and email subjects redacted).*
+*Click any thumbnail to open the full-size screenshot (mailbox names, senders, domains, and personal email subjects redacted).*
 
 <table>
   <tr>
     <td align="center" width="50%">
-      <a href="docs/images/portal-overview.png"><img src="docs/images/portal-overview.png" width="420" alt="Dokimasia Portal — Overview dashboard showing open decisions, daily volume, Agent Harness activity, and investigated warnings"></a><br>
-      <sub><b>Overview</b> — Pending decisions, daily volume, Agent Harness status, and investigated warnings</sub>
+      <a href="docs/images/portal-overview.png"><img src="docs/images/portal-overview.png" width="420" alt="Dokimasia Portal — Overview dashboard showing pending decisions, daily volume, Agent Harness activity, investigated warnings, and mailbox status"></a><br>
+      <sub><b>Overview</b> — Pending decisions, daily volume, Agent Harness activity, investigated warnings, and mailbox status</sub>
     </td>
     <td align="center" width="50%">
-      <a href="docs/images/portal-statistics.png"><img src="docs/images/portal-statistics.png" width="420" alt="Dokimasia Portal — Statistics view with verdict breakdown, tactic memory, AI Investigator performance, and Doubt/Pivot triggers"></a><br>
-      <sub><b>Statistics</b> — Verdict breakdown, tactic memory, AI Investigator outcomes, and Doubt/Pivot triggers</sub>
+      <a href="docs/images/portal-mail-stream.png"><img src="docs/images/portal-mail-stream.png" width="420" alt="Dokimasia Portal — Mail Stream showing 7-day mail volume, verdict filters, SPF/DKIM/DMARC and Rspamd telemetry, and campaign indicators"></a><br>
+      <sub><b>Mail Stream</b> — 7-day mail volume, verdict filters, SPF/DKIM/DMARC &amp; Rspamd telemetry, and campaign indicators</sub>
     </td>
   </tr>
   <tr>
     <td align="center" width="50%">
-      <a href="docs/images/portal-signals.png"><img src="docs/images/portal-signals.png" width="420" alt="Dokimasia Portal — 30-day signal detections across deterministic, conversation, sandbox, and community-pack rules"></a><br>
-      <sub><b>Signal Detections (30d)</b> — Deterministic, conversation, sandbox, and community-pack hits</sub>
+      <a href="docs/images/portal-investigations.png"><img src="docs/images/portal-investigations.png" width="420" alt="Dokimasia Portal — Investigations hub with Deep AI, IBAN Receipts, and Flag Checks tabs, outbox/tool telemetry, and Investigator reasoning"></a><br>
+      <sub><b>Investigations (Deep AI)</b> — Unified Deep AI, IBAN Receipts, and Flag Checks hub with outbox/tool telemetry and Investigator reasoning</sub>
     </td>
     <td align="center" width="50%">
-      <a href="docs/images/portal-precision-feeds.png"><img src="docs/images/portal-precision-feeds.png" width="420" alt="Dokimasia Portal — Signal precision on reviewed cards and pull-only local PostgreSQL threat feeds"></a><br>
-      <sub><b>Signal Precision &amp; Local Feeds</b> — Reviewed scam precision and pull-only PostgreSQL feeds</sub>
+      <a href="docs/images/portal-statistics.png"><img src="docs/images/portal-statistics.png" width="420" alt="Dokimasia Portal — Statistics view with mail and decision KPIs, tactic memory, RDAP and clawbacks, Agent Harness and profile metrics, and 7-day verdict breakdown"></a><br>
+      <sub><b>Statistics</b> — Mail &amp; decision KPIs, tactic memory, RDAP &amp; clawbacks, Agent Harness &amp; profile metrics, and 7-day verdict breakdown</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <a href="docs/images/portal-investigator-metrics.png"><img src="docs/images/portal-investigator-metrics.png" width="420" alt="Dokimasia Portal — 30-day Investigator outcomes, top Doubt/Pivot gate triggers, Outbound Sent Watch, and contact maturity tiers"></a><br>
+      <sub><b>Investigator, Triggers &amp; Sent Watch</b> — 30-day Investigator outcomes, top Doubt/Pivot gate triggers, Outbound Sent Watch, and contact maturity tiers</sub>
+    </td>
+    <td align="center" width="50%">
+      <a href="docs/images/portal-mailbox-baselines.png"><img src="docs/images/portal-mailbox-baselines.png" width="420" alt="Dokimasia Portal — Behavioral Profiling v2 Mailbox Baselines showing auto-learned archetype, two-way ratio, arrival p95 and flood baseline, languages, and top intents"></a><br>
+      <sub><b>Mailbox Baselines</b> — Behavioral Profiling v2 auto-learned mailbox archetype, two-way ratio, arrival p95 / flood baseline, languages, and top intents</sub>
     </td>
   </tr>
 </table>
