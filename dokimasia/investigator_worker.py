@@ -629,6 +629,9 @@ def process_one_job(
             "subject_key_text": payload.get("subject_key_text") or "",
             "exclude_uid": uid,
             "exclude_mid": message_id,
+            "own_mailbox": mailbox,
+            "sent_folder": str(getattr(getattr(cfg, "folders", None), "sent", "") or ""),
+            "archive_folder": str(getattr(getattr(cfg, "folders", None), "archive", "") or ""),
             "claimed_org": verdict_obj.claimed_org,
             "payment": payload.get("payment"),
             "relation": payload.get("relation"),
@@ -1193,9 +1196,10 @@ def drain_outbox(store, cfg, box, *, limit: int = 10) -> list[dict[str, Any]]:
     mailbox = cfg.imap.mailbox.strip().lower()
     if db is None or not getattr(store, "dsn", None) or not mailbox:
         return []
+    from . import imap_context
     from .config import DEFAULT_QUARANTINE_FOLDER
     target_folder = (cfg.folders.review or DEFAULT_QUARANTINE_FOLDER).strip()
-    if target_folder.lower() in FORBIDDEN_TARGETS:
+    if target_folder.lower() in FORBIDDEN_TARGETS or imap_context.is_forbidden_folder(target_folder, box=box):
         raise ValueError(f"investigator outbox refuses forbidden target folder: {target_folder!r}")
     tb_labels = bool(getattr(cfg.actions, "thunderbird_labels", False) is True)
 
@@ -1270,6 +1274,7 @@ def drain_outbox(store, cfg, box, *, limit: int = 10) -> list[dict[str, Any]]:
                 continue
 
             # Upgrade / keep_human / fallback_alert: apply guarded IMAP mutation if mode permits.
+            imap_flagged = False
             should_mutate_imap = (
                 cfg.actions.mode != "dark"
                 and box is not None
@@ -1317,28 +1322,30 @@ def drain_outbox(store, cfg, box, *, limit: int = 10) -> list[dict[str, Any]]:
                                 elif flag_res != "accepted":
                                     imap_detail = "flag_rejected"
                                     final_status = "uncertain"
-                                elif (
-                                    cfg.actions.mode == "move"
-                                    and target_action == "move_review"
-                                    and "\\seen" not in flags_low
-                                ):
-                                    if expected_mid:
-                                        moved_ok, move_detail = _move_to_review_verified(
-                                            box, uid, target_folder, expected_mid,
-                                        )
-                                        imap_detail = move_detail
-                                        if moved_ok:
-                                            source_folder = target_folder
-                                        else:
-                                            final_status = "uncertain"
-                                    else:
-                                        imap_detail = "missing_mid_flagged_only"
                                 else:
-                                    imap_detail = (
-                                        "flagged_already_seen"
-                                        if "\\seen" in flags_low and target_action == "move_review"
-                                        else f"flagged:{target_colour}"
-                                    )
+                                    imap_flagged = True
+                                    if (
+                                        cfg.actions.mode == "move"
+                                        and target_action == "move_review"
+                                        and "\\seen" not in flags_low
+                                    ):
+                                        if expected_mid:
+                                            moved_ok, move_detail = _move_to_review_verified(
+                                                box, uid, target_folder, expected_mid,
+                                            )
+                                            imap_detail = move_detail
+                                            if moved_ok:
+                                                source_folder = target_folder
+                                            else:
+                                                final_status = "uncertain"
+                                        else:
+                                            imap_detail = "missing_mid_flagged_only"
+                                    else:
+                                        imap_detail = (
+                                            "flagged_already_seen"
+                                            if "\\seen" in flags_low and target_action == "move_review"
+                                            else f"flagged:{target_colour}"
+                                        )
                 except Exception as exc:
                     log.warning("investigator outbox #%s IMAP error (%s)", outbox_id, type(exc).__name__)
                     imap_detail = f"imap_error:{type(exc).__name__}"
@@ -1363,6 +1370,7 @@ def drain_outbox(store, cfg, box, *, limit: int = 10) -> list[dict[str, Any]]:
                     "target_action": target_action,
                     "summary": str(row.get("summary") or ""),
                     "imap_detail": imap_detail,
+                    "imap_flagged": imap_flagged,
                 })
                 if emit_card and isinstance(store, Store):
                     kind, text = _format_outbox_alert(row, payload)

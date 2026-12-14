@@ -69,6 +69,8 @@ _FALLBACK_SENT_FOLDERS = (
     "Sent Mail",
     "Verzonden",
     "Verzonden items",
+    "Gesendet",
+    "[Gmail]/Sent Mail",
 )
 _FLAGGED_VERDICTS = frozenset({"suspicious", "phishing", "scam"})
 _LIST_MAILBOX_RE = re.compile(r'\((?P<flags>[^)]*)\)\s+(?:"[^"]*"|NIL)\s+(?P<name>.+)$')
@@ -327,14 +329,29 @@ def discover_sent_folder(box, cfg=None, *, cached_folder: str = "") -> str:
         if not explicit:
             folders_cfg = getattr(cfg, "folders", None)
             explicit = str(getattr(folders_cfg, "sent", "") or "").strip()
-    if explicit:
-        if imap_context.is_forbidden_folder(explicit):
+    if explicit and explicit.lower() != "auto":
+        if imap_context.is_forbidden_folder(explicit, box=box):
             log.warning("sent_watch refused forbidden configured folder %r", explicit)
             return ""
         return explicit
 
-    if cached_folder and not imap_context.is_forbidden_folder(cached_folder):
+    if cached_folder and not imap_context.is_forbidden_folder(cached_folder, box=box):
         return cached_folder
+
+    discover_fn = getattr(box, "discover_special_use", None)
+    if callable(discover_fn):
+        try:
+            special = discover_fn()
+            if isinstance(special, dict):
+                sent_cand = special.get(r"\sent")
+                if (
+                    isinstance(sent_cand, str)
+                    and sent_cand.strip()
+                    and not imap_context.is_forbidden_folder(sent_cand, box=box)
+                ):
+                    return sent_cand.strip()
+        except Exception as exc:
+            log.debug("sent_watch discover_special_use failed: %s", exc)
 
     conn = getattr(box, "conn", None)
     if conn is not None and hasattr(conn, "list"):
@@ -352,12 +369,12 @@ def discover_sent_folder(box, cfg=None, *, cached_folder: str = "") -> str:
                         r"\noselect" in flags_low
                         or r"\trash" in flags_low
                         or r"\junk" in flags_low
-                        or imap_context.is_forbidden_folder(name)
+                        or imap_context.is_forbidden_folder(name, box=box)
                     ):
                         continue
                     if r"\sent" in flags_low:
                         flag_matches.append(name)
-                    elif imap_context.is_sent_folder(name):
+                    elif imap_context.is_sent_folder(name, box=box):
                         name_matches.append(name)
                 if flag_matches:
                     return sorted(flag_matches, key=str.lower)[0]
@@ -368,7 +385,7 @@ def discover_sent_folder(box, cfg=None, *, cached_folder: str = "") -> str:
 
     # Probe standard Sent folder names read-only if LIST was empty or unsupported.
     for candidate in _FALLBACK_SENT_FOLDERS:
-        if imap_context.is_forbidden_folder(candidate):
+        if imap_context.is_forbidden_folder(candidate, box=box):
             continue
         try:
             box.select(candidate, readonly=True)

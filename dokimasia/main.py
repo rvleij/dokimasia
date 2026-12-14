@@ -95,9 +95,16 @@ def own_domain(cfg: Config) -> str:
 
     Dokimasia reviews one mailbox, so its own domain follows from `[imap].mailbox`
     (user@example.com -> example.com); a second mailbox gets its own TOML and therefore its own
-    domain, with no shared allowlist to drift out of sync.
+    domain, with no shared allowlist to drift out of sync. Shared/freemail/multi-tenant
+    consumer domains (e.g. gmail.com, fastmail.com) never qualify as a private own_domain.
     """
-    return (cfg.imap.mailbox or "").rsplit("@", 1)[-1].strip().lower()
+    raw = (cfg.imap.mailbox or "").strip()
+    if "@" not in raw:
+        return ""
+    dom = raw.rsplit("@", 1)[-1].strip().lower()
+    if not dom or baseline_mod.is_shared_mailbox_domain(dom):
+        return ""
+    return dom
 
 
 def build_baseline(cfg: Config):
@@ -282,9 +289,49 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
 
     known = store.correspondent(facts["from_addr"]) if facts["from_addr"] else None
     if known is None and facts["from_addr"]:
-        known = {"sent_to": box.count_sent_to(facts["from_addr"]),
-                 "heard_from": box.count_from(facts["from_addr"], ("INBOX", "Archive"),
-                                              exclude_uid=uid)}
+        resolve_sent = getattr(box, "resolve_sent_folder", None)
+        sent_ovr = getattr(getattr(cfg, "folders", None), "sent", "")
+        sent_res = resolve_sent(sent_ovr) if callable(resolve_sent) else None
+        sent_folder = sent_res if isinstance(sent_res, str) and sent_res else "Sent"
+
+        resolve_arch = getattr(box, "resolve_archive_folder", None)
+        arch_ovr = getattr(getattr(cfg, "folders", None), "archive", "")
+        arch_res = resolve_arch(arch_ovr) if callable(resolve_arch) else None
+        if (
+            isinstance(arch_res, tuple)
+            and len(arch_res) == 2
+            and isinstance(arch_res[0], str)
+            and isinstance(arch_res[1], bool)
+        ):
+            arch_folder, is_all = arch_res
+        else:
+            arch_folder, is_all = "Archive", False
+
+        if is_all and arch_folder:
+            if facts["from_addr"].strip().lower() == (cfg.imap.mailbox or "").strip().lower():
+                count_folders = ("INBOX",)
+            else:
+                count_folders = (arch_folder,)
+        else:
+            count_folders = ("INBOX", arch_folder) if arch_folder else ("INBOX", "Archive")
+
+        sent_to_cnt = (
+            box.count_sent_to(facts["from_addr"], folder=sent_folder)
+            if sent_folder != "Sent"
+            else box.count_sent_to(facts["from_addr"])
+        )
+        heard_from_cnt = (
+            box.count_from(
+                facts["from_addr"],
+                count_folders,
+                exclude_uid=uid,
+                exclude_message_id=message_id,
+                own_mailbox=cfg.imap.mailbox,
+            )
+            if is_all
+            else box.count_from(facts["from_addr"], count_folders, exclude_uid=uid)
+        )
+        known = {"sent_to": sent_to_cnt, "heard_from": heard_from_cnt}
         if not dry_run:
             store.set_correspondent(facts["from_addr"], known["sent_to"], known["heard_from"])
     known = known or {"sent_to": 0, "heard_from": 0}

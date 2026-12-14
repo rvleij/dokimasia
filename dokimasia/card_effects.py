@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import logging
 
-from .actions import set_flag_colour
+from .actions import is_trash_folder, quote_imap_mailbox, set_flag_colour
 
 log = logging.getLogger("dokimasia.card_effects")
 
@@ -82,7 +82,12 @@ def move_to_junk(box, *, message_id: str, source_folder: str,
     mid = (message_id or "").strip()
     if not mid or not source:
         return _refuse("no_target")
-    if junk.lower() in _TRASH or source.lower() in _TRASH:
+    if (
+        junk.lower() in _TRASH
+        or source.lower() in _TRASH
+        or is_trash_folder(junk, box=box)
+        or is_trash_folder(source, box=box)
+    ):
         return _refuse("refused_trash")
     if junk.lower() == source.lower():
         return _refuse("already_there", folder=junk)
@@ -100,7 +105,7 @@ def move_to_junk(box, *, message_id: str, source_folder: str,
 
     try:
         box.select(source, readonly=False)
-        typ, data = box.conn.uid("COPY", str(uid), f'"{junk}"')
+        typ, data = box.conn.uid("COPY", str(uid), quote_imap_mailbox(junk))
         if typ != "OK":
             log.error("COPY uid=%s -> %s failed", uid, junk)
             return _refuse("copy_failed", how=how, uid=uid)
@@ -131,7 +136,7 @@ def flag_hold(box, *, message_id: str, source_folder: str) -> dict:
     mid = (message_id or "").strip()
     if not mid or not source:
         return _refuse("no_target")
-    if source.lower() in _TRASH:
+    if source.lower() in _TRASH or is_trash_folder(source, box=box):
         return _refuse("refused_trash")
     try:
         box.select(source, readonly=True)

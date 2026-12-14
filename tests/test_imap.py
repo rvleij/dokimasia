@@ -92,6 +92,53 @@ class ExpungeGuardTest(unittest.TestCase):
         conn.expunge.return_value = ("OK", [b"1"])
         self.assertTrue(bare_box(conn).safe_expunge(41))
 
+    def test_uidplus_auto_expunge_on_succeeds_even_if_another_uid_deleted(self):
+        conn = mock.MagicMock()
+        conn.capabilities = ("IMAP4REV1", "UIDPLUS", "MOVE", "X-GM-EXT-1")
+        # Under Gmail Auto-Expunge ON, STORE immediately expunges 41; UID EXPUNGE 41 is a no-op OK;
+        # UID SEARCH UID 41 returns empty -> proven gone.
+        conn.uid.side_effect = [
+            ("OK", [None]),   # STORE +FLAGS (\Deleted)
+            ("OK", [None]),   # UID EXPUNGE 41
+            ("OK", [b""]),    # UID SEARCH UID 41 -> absent
+        ]
+        box = bare_box(conn)
+        self.assertTrue(box.safe_expunge(41))
+        self.assertFalse(conn.expunge.called)
+        self.assertEqual(conn.uid.call_args_list[1][0], ("EXPUNGE", "41"))
+        self.assertEqual(conn.uid.call_args_list[2][0], ("SEARCH", None, "UID", "41"))
+
+    def test_uidplus_auto_expunge_off_expunges_single_uid_leaving_others_intact(self):
+        conn = mock.MagicMock()
+        conn.capabilities = ("IMAP4REV1", "UIDPLUS")
+        conn.uid.side_effect = [
+            ("OK", [None]),   # STORE +FLAGS (\Deleted)
+            ("OK", [b""]),    # UID EXPUNGE 41
+            ("OK", [b""]),    # UID SEARCH UID 41 -> absent
+        ]
+        box = bare_box(conn)
+        self.assertTrue(box.safe_expunge(41))
+        self.assertFalse(conn.expunge.called)
+
+    def test_uidplus_fails_closed_if_uid_still_present_or_verify_fails(self):
+        conn = mock.MagicMock()
+        conn.capabilities = ("IMAP4REV1", "UIDPLUS")
+        conn.uid.side_effect = [
+            ("OK", [None]),
+            ("OK", [None]),
+            ("OK", [b"41"]),  # still in mailbox -> must return False
+        ]
+        self.assertFalse(bare_box(conn).safe_expunge(41))
+
+        conn2 = mock.MagicMock()
+        conn2.capabilities = ("IMAP4REV1", "UIDPLUS")
+        conn2.uid.side_effect = [
+            ("OK", [None]),
+            ("OK", [None]),
+            ("NO", [b"search error"]),
+        ]
+        self.assertFalse(bare_box(conn2).safe_expunge(41))
+
 
 class _FakeConn:
     """Just enough of imaplib for the IDLE exchange."""
@@ -556,6 +603,114 @@ class IdleTest(unittest.TestCase):
         self.assertIsNone(box.conn)
         self.assertEqual(conn.logout_calls, 0)
         self.assertEqual(conn.shutdown_calls, 1)
+
+
+class SpecialUseDiscoveryAndAllMailTest(unittest.TestCase):
+    def test_discover_special_use_en_nl_de_uk_literals_and_caching(self):
+        # German Gmail with modified UTF-7, IMAP literal tuple, and \Noselect parent
+        conn = mock.MagicMock()
+        conn.list.return_value = (
+            "OK",
+            [
+                b'(\\HasChildren \\Noselect) "/" "[Gmail]"',
+                b'(\\All \\HasNoChildren) "/" "[Gmail]/Alle Nachrichten"',
+                b'(\\Drafts \\HasNoChildren) "/" "[Gmail]/Entw&APw-rfe"',
+                (b'(\\HasNoChildren \\Sent) "/" {17}', b"[Gmail]/Gesendet"),
+                b")",
+                b'(\\HasNoChildren \\Junk) "/" "[Gmail]/Spam"',
+                b'(\\HasNoChildren \\Trash) "/" "[Gmail]/Papierkorb"',
+            ],
+        )
+        box = bare_box(conn)
+        sp = box.discover_special_use()
+        self.assertEqual(sp[r"\all"], "[Gmail]/Alle Nachrichten")
+        self.assertEqual(sp[r"\drafts"], "[Gmail]/Entw&APw-rfe")
+        self.assertEqual(sp[r"\sent"], "[Gmail]/Gesendet")
+        self.assertEqual(sp[r"\junk"], "[Gmail]/Spam")
+        self.assertEqual(sp[r"\trash"], "[Gmail]/Papierkorb")
+        # Subsequent lookups use per-connection cache (no redundant LIST round-trip).
+        self.assertEqual(box.resolve_sent_folder(), "[Gmail]/Gesendet")
+        self.assertEqual(box.resolve_archive_folder(), ("[Gmail]/Alle Nachrichten", True))
+        self.assertEqual(box.resolve_spam_folder("auto"), "[Gmail]/Spam")
+        self.assertEqual(box.resolve_spam_folder(""), "")
+        conn.list.assert_called_once()
+
+        # Swapping connection or closing invalidates the cache.
+        box.close()
+        conn_nl = mock.MagicMock()
+        conn_nl.list.return_value = (
+            "OK",
+            [
+                b'(\\Sent \\HasNoChildren) "/" "[Google Mail]/Verzonden berichten"',
+                b'(\\All \\HasNoChildren) "/" "[Google Mail]/Alle berichten"',
+                b'(\\Junk \\HasNoChildren) "/" "[Google Mail]/Spam"',
+                b'(\\Trash \\HasNoChildren) "/" "[Google Mail]/Prullenbak"',
+            ],
+        )
+        box.conn = conn_nl
+        self.assertEqual(box.resolve_sent_folder(), "[Google Mail]/Verzonden berichten")
+        self.assertEqual(box.resolve_archive_folder(), ("[Google Mail]/Alle berichten", True))
+        self.assertTrue(box.is_special_use("[Google Mail]/Prullenbak", r"\trash"))
+
+    def test_resolve_archive_prefers_dedicated_archive_over_all_mail_and_spam_auto_fails_closed(self):
+        conn = mock.MagicMock()
+        conn.list.return_value = (
+            "OK",
+            [
+                b'(\\HasNoChildren) "/" "INBOX"',
+                b'(\\Archive \\HasNoChildren) "/" "Archive"',
+                b'(\\All \\HasNoChildren) "/" "All Mail"',
+            ],
+        )
+        box = bare_box(conn)
+        self.assertEqual(box.resolve_archive_folder(), ("Archive", False))
+        # spam = "auto" fails closed to "" (never returns literal "auto") when absent
+        self.assertEqual(box.resolve_spam_folder("auto"), "")
+
+    def test_count_from_all_mail_subtracts_exclude_mid_in_python_and_skips_self_sent(self):
+        conn = mock.MagicMock()
+        conn.capabilities = ("IMAP4REV1", "UIDPLUS", "SPECIAL-USE")
+        conn.untagged_responses = {"UIDVALIDITY": [b"1"]}
+        conn.list.return_value = (
+            "OK",
+            [
+                b'(\\HasNoChildren) "/" "INBOX"',
+                b'(\\All \\HasNoChildren) "/" "[Gmail]/All Mail"',
+            ],
+        )
+        conn.select.return_value = ("OK", [b"10"])
+
+        def fake_uid(cmd, *args):
+            if cmd == "SEARCH":
+                if "FROM" in args:
+                    return "OK", [b"500 501 502"]
+                if "HEADER" in args and "Message-ID" in args:
+                    # Ensure IMAP NOT is never emitted; exact Message-ID returned for Python subtraction.
+                    self.assertNotIn("NOT", args)
+                    return "OK", [b"502"]
+            return "OK", [b""]
+
+        conn.uid.side_effect = fake_uid
+        box = bare_box(conn)
+        n = box.count_from(
+            "sender@partner.example",
+            ("[Gmail]/All Mail",),
+            exclude_uid=7,
+            exclude_message_id="<cur@partner.example>",
+            own_mailbox="alice@gmail.com",
+        )
+        self.assertEqual(n, 2)
+        # Own mailbox in All Mail is skipped cleanly so self-sent does not count as inbound.
+        self.assertEqual(
+            box.count_from(
+                "alice@gmail.com",
+                ("[Gmail]/All Mail",),
+                exclude_uid=7,
+                exclude_message_id="<cur@gmail.com>",
+                own_mailbox="alice@gmail.com",
+            ),
+            0,
+        )
 
 
 if __name__ == "__main__":

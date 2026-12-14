@@ -33,24 +33,28 @@ _PROVIDER_PRESETS: dict[str, dict[str, str]] = {
         "authserv_id": "imap.example.com",
         "spam_folder": "Junk",
         "rspamd_headers": "false",
+        "idle_seconds": "1500",
     },
     "mailcow": {
         "imap_host": "mail.example.com",
         "authserv_id": "mail.example.com",
         "spam_folder": "Junk",
         "rspamd_headers": '"auto"',
+        "idle_seconds": "1500",
     },
     "fastmail": {
         "imap_host": "imap.fastmail.com",
         "authserv_id": "mx1.messagingengine.com",
         "spam_folder": "Spam",
         "rspamd_headers": "false",
+        "idle_seconds": "1500",
     },
     "gmail": {
         "imap_host": "imap.gmail.com",
         "authserv_id": "mx.google.com",
-        "spam_folder": "[Gmail]/Spam",
+        "spam_folder": "auto",
         "rspamd_headers": "false",
+        "idle_seconds": "1200",
     },
 }
 
@@ -168,6 +172,7 @@ def _render_mailbox_toml(
     email: str,
     authserv_id: str,
     spam_folder: str,
+    idle_seconds: int = 1500,
     llm_base_url: str,
     llm_model: str,
     mode: str,
@@ -181,7 +186,7 @@ def _render_mailbox_toml(
         'password_env = "DOKIMASIA_IMAP_PW_PRIMARY"\n'
         f"authserv_id = {_toml_str(authserv_id)}\n"
         "idle = true\n"
-        "idle_seconds = 1500\n"
+        f"idle_seconds = {int(idle_seconds)}\n"
         "poll_seconds = 10\n\n"
         "[folders]\n"
         'review = "AI Quarantine"\n'
@@ -352,6 +357,7 @@ def initialize_workspace(
         email=email,
         authserv_id=resolved_authserv,
         spam_folder=spam_folder,
+        idle_seconds=int(preset.get("idle_seconds", "1500")),
         llm_base_url=llm_base_url,
         llm_model=llm_model,
         mode=mode,

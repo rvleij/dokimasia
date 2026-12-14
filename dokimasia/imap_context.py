@@ -23,39 +23,19 @@ import time
 import unicodedata
 
 from . import baseline, features
+from .actions import (
+    FORBIDDEN_FOLDER_SEGMENTS,
+    SENT_FOLDER_SEGMENTS,
+    TRASH_FOLDER_SEGMENTS,
+    _FOLDER_SPLIT_RE,
+    _box_special_use,
+    _folder_segments,
+    is_forbidden_folder,
+    is_sent_folder,
+    is_trash_folder,
+)
 
 log = logging.getLogger(__name__)
-
-# Normalized path-segment names for folders that must NEVER be queried as context.
-FORBIDDEN_FOLDER_SEGMENTS = frozenset({
-    "trash",
-    "deleted",
-    "deleted items",
-    "deleted messages",
-    "prullenbak",
-    "verwijderde items",
-    "junk",
-    "junk email",
-    "junk e-mail",
-    "spam",
-    "ongewenst",
-    "ongewenste email",
-    "ongewenste e-mail",
-    "bin",
-})
-
-# Normalized path-segment names identifying Sent folders (user-authored outbound mail).
-SENT_FOLDER_SEGMENTS = frozenset({
-    "sent",
-    "sent items",
-    "sent messages",
-    "sent mail",
-    "verzonden",
-    "verzonden items",
-    "verzonden berichten",
-})
-
-_FOLDER_SPLIT_RE = re.compile(r"[/\\.]")
 _IMAP_MONTHS = (
     "",
     "Jan", "Feb", "Mar", "Apr", "May", "Jun",
@@ -109,67 +89,90 @@ _LIST_MAILBOX_RE = re.compile(r'\((?P<flags>[^)]*)\)\s+(?:"[^"]*"|NIL)\s+(?P<nam
 
 
 # --- 1. Folder safety & discovery helpers ------------------------------------
-
-def _folder_segments(folder: str) -> list[str]:
-    raw = (folder or "").strip().strip('"').strip()
-    if not raw:
-        return []
-    segments: list[str] = []
-    for part in _FOLDER_SPLIT_RE.split(raw):
-        norm = " ".join(part.strip().lower().split())
-        if norm:
-            segments.append(norm)
-    return segments
-
-
-def is_forbidden_folder(folder: str) -> bool:
-    """True for Trash, Deleted Items, Prullenbak, Junk, Spam, Ongewenst, Bin."""
-    return any(seg in FORBIDDEN_FOLDER_SEGMENTS for seg in _folder_segments(folder))
-
-
-def is_sent_folder(folder: str) -> bool:
-    """True for Sent / Sent Items / Sent Messages / Verzonden folders (never forbidden ones)."""
-    if is_forbidden_folder(folder):
-        return False
-    return any(seg in SENT_FOLDER_SEGMENTS for seg in _folder_segments(folder))
+# Folder segment predicates (`is_trash_folder`, `is_forbidden_folder`, `is_sent_folder`)
+# are defined in `.actions` so card/portal components stay decoupled from IMAP client code.
 
 
 def resolve_context_folders(
     box,
     preferred: tuple[str, ...] | list[str] | None = ("INBOX", "Archive", "Sent"),
+    *,
+    sent_folder: str = "",
+    archive_folder: str = "",
 ) -> tuple[str, ...]:
     """Filter out forbidden folders and return deduplicated allowed folder names.
 
-    When `preferred` is non-empty, only allowed entries from `preferred` are kept (no extra
-    IMAP LIST round-trip). When `preferred` is empty/None, attempts a read-only `LIST` on
-    `box.conn` and filters out forbidden or `\\Noselect` entries.
+    When `preferred` is the default ``("INBOX", "Archive", "Sent")`` and ``box`` advertises
+    RFC 6154 SPECIAL-USE attributes (or ``sent_folder``/``archive_folder`` is explicitly configured),
+    resolves folders dynamically with ``Sent`` ordered first so Message-ID deduplication lets
+    ``direction="sent"`` win over duplicate copies in ``[Gmail]/All Mail``. When `preferred` is
+    empty/None, inspects ``LIST`` on ``box.conn`` and filters out forbidden or ``\\Noselect`` entries.
     """
     candidates: list[str] = []
-    if preferred:
+    sent_ovr = (sent_folder or "").strip()
+    arch_ovr = (archive_folder or "").strip()
+    if preferred and (
+        box is not None
+        and tuple(preferred) == ("INBOX", "Archive", "Sent")
+    ):
+        discover_fn = getattr(box, "discover_special_use", None)
+        special = discover_fn() if callable(discover_fn) else None
+        has_special = isinstance(special, dict) and any(
+            k in special for k in (r"\sent", r"\archive", r"\all")
+        )
+        if has_special or sent_ovr or arch_ovr:
+            resolve_sent = getattr(box, "resolve_sent_folder", None)
+            resolve_arch = getattr(box, "resolve_archive_folder", None)
+            resolved_sent = resolve_sent(sent_ovr) if callable(resolve_sent) else (sent_ovr or "Sent")
+            if not isinstance(resolved_sent, str) or not resolved_sent:
+                resolved_sent = sent_ovr or "Sent"
+            arch_res = resolve_arch(arch_ovr) if callable(resolve_arch) else None
+            if (
+                isinstance(arch_res, tuple)
+                and len(arch_res) == 2
+                and isinstance(arch_res[0], str)
+                and arch_res[0]
+            ):
+                resolved_arch = arch_res[0]
+            else:
+                resolved_arch = arch_ovr or "Archive"
+            candidates = [resolved_sent, "INBOX", resolved_arch]
+        else:
+            candidates = [str(f) for f in preferred]
+    elif preferred:
         candidates = [str(f) for f in preferred]
     elif box is not None and getattr(box, "conn", None) is not None:
-        try:
-            typ, rows = box.conn.list()
-            if typ == "OK" and rows:
-                for row in rows:
-                    line = row.decode("utf-8", "replace") if isinstance(row, bytes) else str(row)
-                    m = _LIST_MAILBOX_RE.search(line.strip())
-                    if not m:
-                        continue
-                    flags = m.group("flags").lower()
-                    if r"\noselect" in flags or r"\trash" in flags or r"\junk" in flags:
-                        continue
-                    name = m.group("name").strip().strip('"')
-                    if name:
-                        candidates.append(name)
-        except Exception as exc:
-            log.debug("imap_context LIST discovery failed: %s", exc)
+        list_fn = getattr(box, "list_folders", None)
+        listed = list_fn() if callable(list_fn) else None
+        if isinstance(listed, tuple) and listed:
+            for flags, name in listed:
+                if r"\noselect" in flags or r"\trash" in flags or r"\junk" in flags:
+                    continue
+                if name:
+                    candidates.append(name)
+        else:
+            try:
+                typ, rows = box.conn.list()
+                if typ == "OK" and rows:
+                    for row in rows:
+                        line = row.decode("utf-8", "replace") if isinstance(row, bytes) else str(row)
+                        m = _LIST_MAILBOX_RE.search(line.strip())
+                        if not m:
+                            continue
+                        flags = m.group("flags").lower()
+                        if r"\noselect" in flags or r"\trash" in flags or r"\junk" in flags:
+                            continue
+                        name = m.group("name").strip().strip('"')
+                        if name:
+                            candidates.append(name)
+            except Exception as exc:
+                log.debug("imap_context LIST discovery failed: %s", exc)
 
     out: list[str] = []
     seen: set[str] = set()
     for folder in candidates:
         clean = (folder or "").strip().strip('"').strip()
-        if not clean or is_forbidden_folder(clean):
+        if not clean or is_forbidden_folder(clean, box=box):
             continue
         key = clean.lower()
         if key not in seen:
@@ -507,7 +510,7 @@ def _select_readonly(box, folder: str) -> bool:
     """Select an allowed folder strictly read-only (`EXAMINE`)."""
     if box is None or getattr(box, "conn", None) is None:
         return False
-    if is_forbidden_folder(folder):
+    if is_forbidden_folder(folder, box=box):
         return False
     try:
         box.select(folder, readonly=True)
@@ -608,6 +611,7 @@ def fetch_thread_context(
     subject_key_text: str,
     exclude_uid: int | None = None,
     exclude_mid: str = "",
+    own_mailbox: str = "",
     folders: tuple[str, ...] = ("INBOX", "Archive", "Sent"),
     max_messages: int = 5,
     max_chars: int = 1500,
@@ -621,6 +625,7 @@ def fetch_thread_context(
         return []
 
     excl_mid = _normalize_mid(exclude_mid).lower()
+    own_low = (own_mailbox or "").strip().lower()
     ref_list = [r for r in (refs or [])[-6:] if _normalize_mid(r)]
     entries_by_key: dict[str, tuple[float | None, int, dict]] = {}
 
@@ -631,7 +636,7 @@ def fetch_thread_context(
                 break
             if not _select_readonly(box, folder):
                 continue
-            sent = is_sent_folder(folder)
+            sent = is_sent_folder(folder, box=box)
             is_inbox = folder.strip('"').upper() == "INBOX"
             for ref in ref_list:
                 if _deadline_exceeded(deadline):
@@ -662,6 +667,8 @@ def fetch_thread_context(
                     dedupe_key = item_mid.lower() if item_mid else f"{folder.lower()}:{uid}"
                     if excl_mid and item_mid.lower() == excl_mid:
                         continue
+                    if not sent and own_low and (item.get("from_addr") or "").strip().lower() == own_low:
+                        continue
                     item["direction"] = "sent" if sent else "inbound"
                     item["folder"] = folder
                     item["uid"] = uid
@@ -680,7 +687,7 @@ def fetch_thread_context(
                 break
             if not _select_readonly(box, folder):
                 continue
-            sent = is_sent_folder(folder)
+            sent = is_sent_folder(folder, box=box)
             is_inbox = folder.strip('"').upper() == "INBOX"
             uids = _uid_search_text_or_subject(
                 box, since_str=since_str, keyword="SUBJECT", raw_term=norm_subj_key
@@ -706,6 +713,8 @@ def fetch_thread_context(
                 item_mid = _normalize_mid(item.get("message_id") or "")
                 if excl_mid and item_mid.lower() == excl_mid:
                     continue
+                if not sent and own_low and (item.get("from_addr") or "").strip().lower() == own_low:
+                    continue
                 dedupe_key = item_mid.lower() if item_mid else f"{folder.lower()}:{uid}"
                 if dedupe_key in entries_by_key:
                     if sent and entries_by_key[dedupe_key][2].get("direction") != "sent":
@@ -728,6 +737,7 @@ def fetch_sender_history(
     from_addr: str,
     exclude_uid: int | None = None,
     exclude_mid: str = "",
+    own_mailbox: str = "",
     folders: tuple[str, ...] = ("INBOX", "Archive", "Sent"),
     limit: int = 3,
     max_chars: int = 1200,
@@ -747,6 +757,7 @@ def fetch_sender_history(
         return []
 
     excl_mid = _normalize_mid(exclude_mid).lower()
+    own_low = (own_mailbox or "").strip().lower()
     entries_by_key: dict[str, tuple[float | None, int, dict]] = {}
 
     for folder in allowed:
@@ -754,7 +765,7 @@ def fetch_sender_history(
             break
         if not _select_readonly(box, folder):
             continue
-        sent = is_sent_folder(folder)
+        sent = is_sent_folder(folder, box=box)
         uids = _uid_search(box, "TO" if sent else "FROM", quoted)
         if exclude_uid is not None and folder.strip('"').upper() == "INBOX":
             uids = [u for u in uids if u != exclude_uid]
@@ -768,6 +779,8 @@ def fetch_sender_history(
             item = sanitize_excerpt(raw, max_chars=max_chars)
             item_mid = _normalize_mid(item.get("message_id") or "")
             if excl_mid and item_mid.lower() == excl_mid:
+                continue
+            if not sent and own_low and (item.get("from_addr") or "").strip().lower() == own_low:
                 continue
             dedupe_key = item_mid.lower() if item_mid else f"{folder.lower()}:{uid}"
             if dedupe_key in entries_by_key:
@@ -788,6 +801,8 @@ def fetch_org_peer_history(
     registrable_domain: str,
     exclude_addr: str = "",
     exclude_uid: int | None = None,
+    exclude_mid: str = "",
+    own_mailbox: str = "",
     folders: tuple[str, ...] = ("INBOX", "Archive", "Sent"),
     limit: int = 3,
     max_chars: int = 1000,
@@ -807,6 +822,8 @@ def fetch_org_peer_history(
         return []
 
     excl_addr = (exclude_addr or "").strip().lower()
+    excl_mid = _normalize_mid(exclude_mid).lower()
+    own_low = (own_mailbox or "").strip().lower()
     entries_by_key: dict[str, tuple[float | None, int, dict]] = {}
 
     for folder in allowed:
@@ -814,7 +831,7 @@ def fetch_org_peer_history(
             break
         if not _select_readonly(box, folder):
             continue
-        sent = is_sent_folder(folder)
+        sent = is_sent_folder(folder, box=box)
         uids = _uid_search(box, "TO" if sent else "FROM", quoted)
         if exclude_uid is not None and folder.strip('"').upper() == "INBOX":
             uids = [u for u in uids if u != exclude_uid]
@@ -829,6 +846,11 @@ def fetch_org_peer_history(
             if not raw:
                 continue
             item = sanitize_excerpt(raw, max_chars=max_chars)
+            item_mid = _normalize_mid(item.get("message_id") or "")
+            if excl_mid and item_mid.lower() == excl_mid:
+                continue
+            if not sent and own_low and (item.get("from_addr") or "").strip().lower() == own_low:
+                continue
             if excl_addr and item.get("from_addr") == excl_addr:
                 continue
             if sent:
@@ -841,7 +863,6 @@ def fetch_org_peer_history(
             else:
                 if not _addr_matches_domain(item.get("from_addr") or "", dom):
                     continue
-            item_mid = _normalize_mid(item.get("message_id") or "")
             dedupe_key = item_mid.lower() if item_mid else f"{folder.lower()}:{uid}"
             if dedupe_key in entries_by_key:
                 continue
@@ -860,6 +881,8 @@ def search_full_body(
     *,
     query_terms: list[str],
     exclude_uid: int | None = None,
+    exclude_mid: str = "",
+    own_mailbox: str = "",
     folders: tuple[str, ...] = ("INBOX", "Archive", "Sent"),
     since_days: int = 365,
     limit: int = 3,
@@ -889,6 +912,8 @@ def search_full_body(
     if not valid_terms:
         return []
 
+    excl_mid = _normalize_mid(exclude_mid).lower()
+    own_low = (own_mailbox or "").strip().lower()
     since_str = _imap_since_date(since_days)
     entries_by_key: dict[str, tuple[float | None, int, dict]] = {}
 
@@ -897,7 +922,7 @@ def search_full_body(
             break
         if not _select_readonly(box, folder):
             continue
-        sent = is_sent_folder(folder)
+        sent = is_sent_folder(folder, box=box)
         is_inbox = folder.strip('"').upper() == "INBOX"
         picked_here = 0
         for term in valid_terms:
@@ -916,6 +941,10 @@ def search_full_body(
                     continue
                 item = sanitize_excerpt(raw, max_chars=max_chars)
                 item_mid = _normalize_mid(item.get("message_id") or "")
+                if excl_mid and item_mid.lower() == excl_mid:
+                    continue
+                if not sent and own_low and (item.get("from_addr") or "").strip().lower() == own_low:
+                    continue
                 dedupe_key = item_mid.lower() if item_mid else f"{folder.lower()}:{uid}"
                 if dedupe_key in entries_by_key:
                     continue
@@ -1084,9 +1113,12 @@ def gather_doubt_context(
     subject_key_text: str,
     exclude_uid: int | None = None,
     exclude_mid: str = "",
+    own_mailbox: str = "",
     claimed_org: str = "",
     auth: dict | None = None,
     folders: tuple[str, ...] = ("INBOX", "Archive", "Sent"),
+    sent_folder: str = "",
+    archive_folder: str = "",
     enable_full_body: bool = True,
     budget_s: float = 8.0,
     max_total_messages: int = 5,
@@ -1120,7 +1152,16 @@ def gather_doubt_context(
         reg_dom = features.registrable_domain(from_addr.rsplit("@", 1)[-1])
 
     try:
-        allowed = resolve_context_folders(box, preferred=folders) if box is not None else ()
+        allowed = (
+            resolve_context_folders(
+                box,
+                preferred=folders,
+                sent_folder=sent_folder,
+                archive_folder=archive_folder,
+            )
+            if box is not None
+            else ()
+        )
 
         if allowed and total_cap > 0:
             # 1. Thread context
@@ -1134,6 +1175,7 @@ def gather_doubt_context(
                         subject_key_text=subject_key_text or "",
                         exclude_uid=exclude_uid,
                         exclude_mid=exclude_mid,
+                        own_mailbox=own_mailbox,
                         folders=allowed,
                         max_messages=total_cap,
                         deadline=deadline,
@@ -1158,6 +1200,7 @@ def gather_doubt_context(
                             from_addr=from_addr,
                             exclude_uid=exclude_uid,
                             exclude_mid=exclude_mid,
+                            own_mailbox=own_mailbox,
                             folders=allowed,
                             limit=min(3, total_cap),
                             deadline=deadline,
@@ -1182,6 +1225,8 @@ def gather_doubt_context(
                             registrable_domain=reg_dom,
                             exclude_addr=from_addr,
                             exclude_uid=exclude_uid,
+                            exclude_mid=exclude_mid,
+                            own_mailbox=own_mailbox,
                             folders=allowed,
                             limit=min(3, rem),
                             deadline=deadline,
@@ -1212,6 +1257,8 @@ def gather_doubt_context(
                                 box,
                                 query_terms=query_terms,
                                 exclude_uid=exclude_uid,
+                                exclude_mid=exclude_mid,
+                                own_mailbox=own_mailbox,
                                 folders=allowed,
                                 limit=min(3, rem),
                                 deadline=deadline,

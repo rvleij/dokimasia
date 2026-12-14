@@ -518,6 +518,16 @@ class ToolBelt:
             return default
         return max(lo, min(hi, val))
 
+    def _resolved_imap_folders(self) -> tuple[str, ...]:
+        ctx = self.message_context
+        raw = tuple(ctx.get("folders") or ("INBOX", "Archive", "Sent"))
+        return imap_context.resolve_context_folders(
+            self.box,
+            preferred=raw,
+            sent_folder=str(ctx.get("sent_folder") or ""),
+            archive_folder=str(ctx.get("archive_folder") or ""),
+        )
+
     def _tool_get_thread_history(self, args: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], int]:
         max_msgs = self._bounded_int(args.get("max_messages", args.get("limit")), default=5, lo=1, hi=5)
         ctx = self.message_context
@@ -526,7 +536,8 @@ class ToolBelt:
         subject_key_text = str(ctx.get("subject_key_text") or facts.get("subject") or ctx.get("subject") or "")
         exclude_uid = ctx.get("exclude_uid")
         exclude_mid = str(ctx.get("exclude_mid") or "")
-        folders = tuple(ctx.get("folders") or ("INBOX", "Archive", "Sent"))
+        own_mailbox = str(ctx.get("own_mailbox") or self.mailbox or "")
+        folders = self._resolved_imap_folders()
         auth = ctx.get("auth") if isinstance(ctx.get("auth"), dict) else None
 
         prev_folder = getattr(self.box, "selected", None) if self.box is not None else None
@@ -537,6 +548,7 @@ class ToolBelt:
                 subject_key_text=subject_key_text,
                 exclude_uid=exclude_uid,
                 exclude_mid=exclude_mid,
+                own_mailbox=own_mailbox,
                 folders=folders,
                 max_messages=max_msgs,
             )
@@ -573,7 +585,8 @@ class ToolBelt:
 
         exclude_uid = ctx.get("exclude_uid")
         exclude_mid = str(ctx.get("exclude_mid") or "")
-        folders = tuple(ctx.get("folders") or ("INBOX", "Archive", "Sent"))
+        own_mailbox = str(ctx.get("own_mailbox") or self.mailbox or "")
+        folders = self._resolved_imap_folders()
 
         prev_folder = getattr(self.box, "selected", None) if self.box is not None else None
         try:
@@ -582,6 +595,7 @@ class ToolBelt:
                 from_addr=target_addr,
                 exclude_uid=exclude_uid,
                 exclude_mid=exclude_mid,
+                own_mailbox=own_mailbox,
                 folders=folders,
                 limit=limit,
             )
@@ -619,7 +633,9 @@ class ToolBelt:
             }, {"domain": dom, "limit": limit}, 0
 
         exclude_uid = ctx.get("exclude_uid")
-        folders = tuple(ctx.get("folders") or ("INBOX", "Archive", "Sent"))
+        exclude_mid = str(ctx.get("exclude_mid") or "")
+        own_mailbox = str(ctx.get("own_mailbox") or self.mailbox or "")
+        folders = self._resolved_imap_folders()
 
         prev_folder = getattr(self.box, "selected", None) if self.box is not None else None
         try:
@@ -628,6 +644,8 @@ class ToolBelt:
                 registrable_domain=dom,
                 exclude_addr=from_addr,
                 exclude_uid=exclude_uid,
+                exclude_mid=exclude_mid,
+                own_mailbox=own_mailbox,
                 folders=folders,
                 limit=limit,
             )
@@ -677,7 +695,9 @@ class ToolBelt:
         limit = self._bounded_int(args.get("limit"), default=3, lo=1, hi=5)
         ctx = self.message_context
         exclude_uid = ctx.get("exclude_uid")
-        folders = tuple(ctx.get("folders") or ("INBOX", "Archive", "Sent"))
+        exclude_mid = str(ctx.get("exclude_mid") or "")
+        own_mailbox = str(ctx.get("own_mailbox") or self.mailbox or "")
+        folders = self._resolved_imap_folders()
 
         prev_folder = getattr(self.box, "selected", None) if self.box is not None else None
         try:
@@ -685,6 +705,8 @@ class ToolBelt:
                 self.box,
                 query_terms=[term],
                 exclude_uid=exclude_uid,
+                exclude_mid=exclude_mid,
+                own_mailbox=own_mailbox,
                 folders=folders,
                 limit=limit,
             )
@@ -2186,6 +2208,15 @@ def run_investigation(
             merged_ctx.setdefault("style_drift", style_drift)
         if infra_drift is not None:
             merged_ctx.setdefault("infra_drift", infra_drift)
+        eff_mailbox = mailbox or getattr(getattr(cfg, "imap", None), "mailbox", "")
+        if eff_mailbox:
+            merged_ctx.setdefault("own_mailbox", eff_mailbox)
+        folders_cfg = getattr(cfg, "folders", None)
+        if folders_cfg is not None:
+            if getattr(folders_cfg, "sent", ""):
+                merged_ctx.setdefault("sent_folder", str(folders_cfg.sent))
+            if getattr(folders_cfg, "archive", ""):
+                merged_ctx.setdefault("archive_folder", str(folders_cfg.archive))
         belt = ToolBelt(
             store,
             box,
