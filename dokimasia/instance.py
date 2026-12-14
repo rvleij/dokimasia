@@ -334,7 +334,7 @@ class MailboxEntry:
                 raise ValueError(f"invalid own_domain {explicit_own!r} for mailbox {label!r}")
             domain = explicit_own
         else:
-            from .baseline import is_shared_mailbox_domain
+            from .features import is_shared_mailbox_domain
 
             derived = address.split("@", 1)[1].strip().lower()
             if not derived or any(c.isspace() for c in derived) or "@" in derived:

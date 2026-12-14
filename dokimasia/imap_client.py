@@ -710,14 +710,14 @@ class Mailbox:
             if typ != "OK":
                 return False
             raw = data[0] if data and data[0] else b""
-            tokens = raw.split() if isinstance(raw, (bytes, bytearray)) else str(raw).split()
+            parts = raw.split() if isinstance(raw, (bytes, bytearray)) else str(raw).split()
             remaining = set()
-            for tok in tokens:
-                s = tok.decode("ascii", "ignore") if isinstance(tok, (bytes, bytearray)) else str(tok)
+            for part in parts:
+                s = part.decode("ascii", "ignore") if isinstance(part, (bytes, bytearray)) else str(part)
                 if s.isdigit():
                     remaining.add(int(s))
             if uid in remaining:
-                log.error("UID EXPUNGE uid=%s left message present in %s", uid, self.selected)
+                log.error("UID EXPUNGE failed: message still present in selected folder")
                 return False
             return True
 

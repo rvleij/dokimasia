@@ -152,6 +152,35 @@ class SharedOwnDomainGuardTests(unittest.TestCase):
             frozenset({"mycompany.example"}),
         )
 
+    def test_init_cli_and_instance_stay_pure_stdlib_without_psycopg2(self):
+        import subprocess
+        import sys
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            code = (
+                "import sys\n"
+                "sys.modules['psycopg2'] = None\n"
+                "sys.modules['psycopg2.extras'] = None\n"
+                "from dokimasia import init_cli, instance\n"
+                "e = instance.MailboxEntry(label='primary', address='alice@gmail.com', config='mailboxes/primary.toml')\n"
+                "assert e.own_domain == '', e.own_domain\n"
+                f"rc = init_cli.main(['--non-interactive', '--dir', {tmp!r}, '--provider', 'gmail', "
+                "'--email', 'alice@gmail.com', '--portal-password', 'TestPass123!'])\n"
+                "assert rc == 0, rc\n"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-c", code],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"init_cli/instance must not require psycopg2:\nstdout={proc.stdout}\nstderr={proc.stderr}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
