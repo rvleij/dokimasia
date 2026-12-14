@@ -961,7 +961,11 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
         ev_codes.add('rdap_young')
     if mailbox_surprise and mailbox_surprise.get('high_surprise'):
         ev_codes.add('mailbox_ask_surprise')
-    if sender_ask_novel and (identity_ctx or {}).get('maturity_tier') == 'mature_two_way':
+    _mat_tier = (identity_ctx or {}).get('maturity_tier')
+    if sender_ask_novel and (
+        _mat_tier == 'mature_two_way'
+        or (_inv_human_trusted and _mat_tier == 'fresh_two_way')
+    ):
         ev_codes.add('sender_first_time_sensitive_ask')
     for m in (tactic_matches or ()):
         if isinstance(m, dict):

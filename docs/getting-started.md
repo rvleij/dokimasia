@@ -10,7 +10,7 @@ Dokimasia supports **PostgreSQL + pgvector** as its sole database backend (bundl
 
 1. **Docker Engine + Docker Compose v2** (`docker compose version`).
 2. **An IMAP mailbox** with an **IMAP-only app password** (never grant SMTP send access). See [**IMAP Provider Setup**](imap-providers.md) for Mailcow/Dovecot, Fastmail, Gmail, and generic IMAP.
-3. **An OpenAI-compatible LLM API key** (e.g. Ollama Cloud, OpenAI, DeepInfra, OpenRouter, or a local Ollama server).
+3. **An OpenAI-compatible LLM API key** (e.g. Ollama Cloud, OpenAI, OpenRouter, DeepInfra, or a local Ollama/vLLM server). See [**LLM Models & Provider Guide**](llm-providers.md) for recommended `[llm]` / `[investigator_llm]` setups and cost tips.
 
 ---
 
@@ -69,6 +69,24 @@ Before starting Docker Compose, update all three files:
 *(Optional hardening)* To keep the writer `PGPASSWORD` completely out of the `portal` container's environment, copy only `DOKIMASIA_CARDS_PGPASSWORD`, `DOKIMASIA_CARD_SECRET`, and `DOKIMASIA_PORTAL_PW_*` into `.env.portal` (`chmod 600`) and add `DOKIMASIA_PORTAL_ENV_FILE=.env.portal` to `.env`.
 
 > **Prefer zero passwords and automatic HTTPS?** Use [**Tailscale Serve (`auth_mode = "tailscale"`)**](hosting-tailscale.md) instead.
+
+### Choosing LLM Models & Providers (Quick Tips)
+
+Dokimasia uses a **two-tier LLM pipeline** in `config/mailboxes/<label>.toml` so you don't pay reasoning-model prices or latency on routine mail:
+
+| Setup | `[llm]` (Phase 1 — 100% of mail) | `[investigator_llm]` (Phase 2 — ~5–15% Doubt/Pivot slice) |
+|---|---|---|
+| **Best accuracy & cost (Recommended)** | Fast, cheap non-reasoning chat model (e.g. `deepseek-v4.1-flash`, `gpt-4o-mini`) | Frontier reasoning model (`max_tokens = 0`, `temperature = "omit"`, `reasoning_effort = "medium"` or `"high"`) |
+| **Simplest start** | One reliable fast model (`gpt-4o-mini`, `deepseek-v4.1-flash`) | *(Omit `[investigator_llm]` — Phase 2 inherits `[llm]`)* |
+| **100% local (zero egress)** | Local Ollama / vLLM 8B–14B instruct model (e.g. `qwen3:14b`) | Local 24B–32B+ model *(or omit to share `[llm]`)* |
+
+Key rules of thumb before you start:
+- **Keep `[llm]` fast and non-reasoning:** Heavy thinking models in Phase 1 burn 10–20× more output tokens and stall inbox triage (`10–30s`/mail instead of `< 2s`). Save reasoning models for `[investigator_llm]`.
+- **Reasoning models need `max_tokens = 0` and `temperature = "omit"`:** Hidden thinking tokens count against `max_tokens`, so a fixed cap like `2000` can truncate JSON mid-output (`finish_reason = "length"`).
+- **Prefer providers with prompt caching:** Phase 1 sends the exact same system prompt on every email, so prefix caching (OpenAI, OpenRouter sticky routes, local vLLM/SGLang) cuts input costs substantially.
+- **Local Ollama requires a non-empty dummy key:** Set `OLLAMA_API_KEY=ollama` in `.env` so Dokimasia's fail-closed key loader passes even when your local server ignores authentication.
+
+👉 For provider URLs, copy-paste TOML configs (Ollama Cloud, OpenAI, OpenRouter, DeepInfra, local Ollama/vLLM), embeddings, and monthly cost estimates, see [**LLM Models & Provider Guide (`docs/llm-providers.md`)**](llm-providers.md).
 
 ---
 
@@ -247,3 +265,4 @@ docker compose restart dokimasia
 - **Flags appear as standard stars in Gmail:** Expected — Gmail IMAP does not support custom `$MailFlagBit*` keywords, so Dokimasia automatically detects `PERMANENTFLAGS` and applies standard `\Flagged`.
 - **Container exits with `inline secret key ... is forbidden`:** Move the secret value into `.env` and reference its variable name via `*_env` in `instance.toml`.
 - **`attachment-extractor` is `unhealthy` or logs `sandbox_failed` on Ubuntu 24.04+:** `kernel.apparmor_restrict_unprivileged_userns=1` blocks nested `bwrap` under `apparmor=docker-default`. Apply the `compose.attachments-apparmor.yaml` override documented under **Step 5 → Enable Hardened Deep Attachment Sandbox** above.
+- **LLM calls fail with `output truncated at max_tokens=...` or HTTP `400` on `temperature`:** You are likely using a reasoning model with a fixed token cap or unsupported `temperature` parameter. Set `max_tokens = 0` and `temperature = "omit"` in `[investigator_llm]` (and keep a fast non-reasoning model in `[llm]`). See [**LLM Models & Provider Guide**](llm-providers.md#troubleshooting).
