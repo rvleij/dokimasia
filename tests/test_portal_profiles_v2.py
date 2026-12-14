@@ -813,12 +813,12 @@ class PortalV2ObservabilityTests(unittest.TestCase):
     def test_decision_pages_ux_css_dark_mode_trend_svg_alert_tile_and_investigated_drawer(self):
         from dokimasia import decision_pages as dp
 
-        for selector in (".nav-divider", ".jump-nav", ".section-group-head", ".norm-stats", ".norm-stat", "details.card-details", "details.panel-drawer", "details.row-details", ".status-tile.is-alert"):
+        for selector in (".nav-divider", ".jump-nav", ".section-group-head", ".norm-stats", ".norm-stat", "details.card-details", "details.panel-drawer", "details.row-details", ".status-tile.is-alert", ".sub-tabs", ".sub-tab-count", ".hub-controls", ".flag-detail-body"):
             self.assertIn(selector, dp.STYLE)
 
         with i18n.use_language("en"):
             nav = dp._navigation("", active_tab="overview")
-            self.assertIn('Investigated</a><span class="nav-divider" aria-hidden="true"></span><a href="/?weergave=leren"', nav)
+            self.assertIn('Investigations</a><span class="nav-divider" aria-hidden="true"></span><a href="/?weergave=leren"', nav)
 
             days = [(datetime(2026, 12, d, tzinfo=timezone.utc).date(), 1 if d in (10, 14) else 0) for d in range(1, 15)]
             svg = dp._trend(days)
