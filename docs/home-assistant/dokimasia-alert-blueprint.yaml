@@ -1,0 +1,229 @@
+blueprint:
+  name: Dokimasia Email Security Alerts
+  description: >-
+    Receives Dokimasia webhook alerts (payload_format = "dokimasia") and delivers
+    actionable notifications to one or more Home Assistant Companion App devices
+    (Android and iOS) with severity-based channels, retry deduplication, and
+    1-tap deep links to the Dokimasia decision portal.
+
+    Privacy requirement: create one automation and one unique high-entropy
+    webhook_id per Dokimasia recipient (Dokimasia refuses shared destinations
+    across recipients).
+  domain: automation
+  author: Dokimasia
+  source_url: https://github.com/rvleij/dokimasia/blob/main/docs/home-assistant/dokimasia-alert-blueprint.yaml
+  homeassistant:
+    min_version: "2024.10.0"
+  input:
+    webhook_id:
+      name: Webhook ID (unique secret per recipient)
+      description: >-
+        High-entropy random webhook ID for a single Dokimasia recipient
+        (for example, generated with `openssl rand -hex 24`). Never reuse or
+        share the same webhook ID across recipients.
+      selector:
+        text: {}
+    local_only:
+      name: Restrict webhook to local network
+      description: >-
+        Keep enabled when Dokimasia reaches Home Assistant over the local LAN
+        or Docker network so external internet hosts cannot POST to the webhook.
+      default: true
+      selector:
+        boolean: {}
+    notify_devices:
+      name: Companion App devices
+      description: >-
+        Select one or more Home Assistant Companion App devices (Android or iOS)
+        owned by this recipient.
+      default: []
+      selector:
+        device:
+          filter:
+            - integration: mobile_app
+          multiple: true
+    extra_notify_services:
+      name: Extra notify actions or groups (optional)
+      description: >-
+        Optional comma-separated notify.* action name(s) or Notify Group
+        (e.g. `notify.alice_devices` or `notify.mobile_app_custom_name`). Useful
+        for Notify Groups or if a device's notify action differs from its device name.
+      default: ""
+      selector:
+        text: {}
+    fallback_portal_url:
+      name: Fallback Dokimasia portal URL (optional)
+      description: >-
+        Optional http:// or https:// portal URL used when a notice omits `url`.
+      default: ""
+      selector:
+        text: {}
+    min_severity:
+      name: Minimum severity to notify
+      description: >-
+        Minimum Dokimasia severity forwarded to devices. Scheduled digests,
+        weekly calibration reports, and operator watchdog alerts omit `severity`
+        and are treated as `info`; Quiet Hours overnight summaries arrive as
+        `review`. Leaving this at `review` delivers overnight summaries while
+        keeping digests and calibration off phones (e.g. leaving them in Matrix
+        when running both).
+      default: review
+      selector:
+        select:
+          mode: dropdown
+          options:
+            - label: Info (all notices, including digests, calibration, and watchdog)
+              value: info
+            - label: Review (actionable mail decisions, overnight summaries, and above)
+              value: review
+            - label: Suspicious (suspicious, phishing, and urgent alerts)
+              value: suspicious
+            - label: Urgent (phishing, Sent Watch, IBAN swaps, and urgent only)
+              value: urgent
+    urgent_channel:
+      name: Android notification channel (urgent)
+      description: Android notification channel name used for `urgent` alerts.
+      default: Dokimasia Urgent
+      selector:
+        text: {}
+    standard_channel:
+      name: Android notification channel (standard)
+      description: Android notification channel name used for `review`, `suspicious`, and `info` alerts.
+      default: Dokimasia Alerts
+      selector:
+        text: {}
+    enable_persistent_notification:
+      name: Create persistent UI notification for urgent alerts
+      description: >-
+        Opt-in Home Assistant UI persistent notification for `urgent` alerts only.
+        Leave disabled on shared Home Assistant instances because persistent
+        notifications are visible to all Home Assistant users.
+      default: false
+      selector:
+        boolean: {}
+
+mode: queued
+max: 25
+
+triggers:
+  - trigger: webhook
+    webhook_id: !input webhook_id
+    allowed_methods:
+      - POST
+    local_only: !input local_only
+
+variables:
+  notify_devices_input: !input notify_devices
+  extra_notify_services_input: !input extra_notify_services
+  fallback_portal_url_input: !input fallback_portal_url
+  min_severity_input: !input min_severity
+  urgent_channel_input: !input urgent_channel
+  standard_channel_input: !input standard_channel
+  enable_persistent_input: !input enable_persistent_notification
+  payload: "{{ trigger.json if (trigger is defined and trigger.json is defined and trigger.json is mapping) else {} }}"
+  severity_ranks: "{{ {'info': 0, 'review': 1, 'suspicious': 2, 'urgent': 3} }}"
+  effective_severity: >-
+    {%- set raw = payload.get('severity', 'info') | default('info', true) | string | lower | trim -%}
+    {{- raw if raw in severity_ranks else 'info' -}}
+  is_urgent: "{{ (effective_severity | string) == 'urgent' }}"
+  target_url: >-
+    {%- set u = (payload.get('url', '') | default('', true) | string | trim) or (fallback_portal_url_input | default('', true) | string | trim) -%}
+    {%- set u = u | string -%}
+    {{- u if ((u[:8] | lower == 'https://' or u[:7] | lower == 'http://') and u.split() == [u] and ')' not in u) else '' -}}
+  message_text: "{{ payload.get('text', '') | default('', true) | string | trim }}"
+  idempotency_key: "{{ payload.get('idempotency_key', '') | default('', true) | string | trim }}"
+  notification_title: >-
+    {%- set sev = effective_severity | string -%}
+    {%- if sev == 'urgent' -%}
+      Dokimasia — Urgent Alert
+    {%- elif sev == 'suspicious' -%}
+      Dokimasia — Suspicious Mail
+    {%- elif sev == 'review' -%}
+      Dokimasia — Mail Review
+    {%- else -%}
+      Dokimasia
+    {%- endif -%}
+  target_services: >-
+    {%- set ns = namespace(services=[]) -%}
+    {%- set devices = [notify_devices_input] if notify_devices_input is string else (notify_devices_input | list if (notify_devices_input is iterable and notify_devices_input is not mapping) else []) -%}
+    {%- for dev_id in devices -%}
+      {%- set dev_name = device_attr(dev_id, 'name') -%}
+      {%- if dev_name -%}
+        {%- set svc = 'notify.mobile_app_' ~ (dev_name | string | slugify) -%}
+        {%- if svc not in ns.services -%}
+          {%- set ns.services = ns.services + [svc] -%}
+        {%- endif -%}
+      {%- endif -%}
+    {%- endfor -%}
+    {%- for raw_item in (extra_notify_services_input | default('', true) | string).split(',') -%}
+      {%- set item = raw_item | trim | lower -%}
+      {%- if item -%}
+        {%- set suffix = item[7:] if item[:7] == 'notify.' else item -%}
+        {%- set slug = suffix | slugify -%}
+        {%- if slug -%}
+          {%- set svc = 'notify.' ~ slug -%}
+          {%- if svc not in ns.services -%}
+            {%- set ns.services = ns.services + [svc] -%}
+          {%- endif -%}
+        {%- endif -%}
+      {%- endif -%}
+    {%- endfor -%}
+    {{- ns.services -}}
+  notification_data: >-
+    {%- set sev = effective_severity | string -%}
+    {%- set ikey = idempotency_key | string -%}
+    {%- set turl = target_url | string -%}
+    {%- set ch_urgent = (urgent_channel_input | default('Dokimasia Urgent', true) | string | trim) or 'Dokimasia Urgent' -%}
+    {%- set ch_std = (standard_channel_input | default('Dokimasia Alerts', true) | string | trim) or 'Dokimasia Alerts' -%}
+    {%- set ios_level = 'time-sensitive' if is_urgent else ('active' if sev == 'suspicious' else 'passive') -%}
+    {%- set ns = namespace(data={
+      'group': 'dokimasia',
+      'channel': ch_urgent if is_urgent else ch_std,
+      'push': {'interruption-level': ios_level}
+    }) -%}
+    {%- if ikey -%}
+      {%- set ns.data = dict(ns.data, tag=ikey) -%}
+    {%- endif -%}
+    {%- if is_urgent -%}
+      {%- set ns.data = dict(ns.data, importance='high', priority='high', ttl=0) -%}
+    {%- endif -%}
+    {%- if turl -%}
+      {%- set ns.data = dict(
+        ns.data,
+        clickAction=turl,
+        url=turl,
+        actions=[{'action': 'URI', 'title': 'Open in Dokimasia', 'uri': turl}]
+      ) -%}
+    {%- endif -%}
+    {{- ns.data -}}
+
+conditions:
+  - condition: template
+    value_template: "{{ payload.get('source') == 'dokimasia' }}"
+  - condition: template
+    value_template: "{{ (message_text | string) | length > 0 }}"
+  - condition: template
+    value_template: "{{ severity_ranks.get(effective_severity | string, 0) >= severity_ranks.get(min_severity_input | default('review', true) | string | lower | trim, 1) }}"
+
+actions:
+  - repeat:
+      for_each: "{{ target_services }}"
+      sequence:
+        - action: "{{ repeat.item }}"
+          continue_on_error: true
+          data:
+            title: "{{ notification_title }}"
+            message: "{{ message_text | string }}"
+            data: "{{ notification_data }}"
+  - if:
+      - condition: template
+        value_template: "{{ enable_persistent_input and is_urgent }}"
+    then:
+      - action: persistent_notification.create
+        data:
+          notification_id: "dokimasia_{{ ((idempotency_key | string) or 'urgent') | slugify }}"
+          title: "{{ notification_title }}"
+          message: |-
+            {{ message_text | string }}{% if target_url | string %}
+
+            [Open in Dokimasia]({{ target_url | string }}){% endif %}
