@@ -451,7 +451,7 @@ def batch_event_for(alert, verified, now):
             'verified_at': now,
         }
     room = ms.room_for(target)
-    if len(backends) > 1 or (isinstance(alert.get('batch_room'), str) and alert['batch_room'].startswith('multi:')):
+    if isinstance(alert.get('batch_room'), str) and alert['batch_room'].startswith('multi:'):
         actual_room, matrix_eid = _extract_matrix_multi(alert.get('batch_room') or '', eid or '')
         if actual_room != room or not isinstance(matrix_eid, str) or not matrix_eid.startswith('$') or len(matrix_eid) < 2:
             return None
