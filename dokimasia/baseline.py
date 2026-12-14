@@ -167,33 +167,14 @@ def _relation_sql(schema):
 
 
 # Shared relay, freemail, ESP, accounting and SaaS-mailer domains where different tenants share
-# one sender domain. Domain-level relation aggregation is strictly forbidden for these domains
-# so an unrelated customer or attacker can never inherit another sender's trust.
-SHARED_SENDER_DOMAINS = frozenset({
-    "privaterelay.appleid.com", "appleid.com",
-    "eprov.eu", "asperionmail.nl",
-    "sendgrid.net", "amazonses.com", "mailchimp.com", "mandrillapp.com",
-    "mailgun.org", "postmarkapp.com", "sparkpostmail.com",
-    "exactonline.nl", "mollie.com", "stripe.com",
-    "google.com", "microsoft.com", "mail.microsoft", "outlook.com", "icloud.com",
-    "shopifyemail.com", "hubspotemail.net", "zendesk.com", "freshdesk.com",
-    "intercom-mail.com", "typeform.com", "docusign.net",
-})
-
-
-def is_shared_sender_domain(dom: str) -> bool:
-    """True when `dom` (or its registrable domain) is a freemail or multi-tenant shared domain."""
-    from .features import FREEMAIL, registrable_domain
-    from .public_suffix import registrable_domain as psl_domain
-    clean = (dom or "").strip().lower().rstrip(".")
-    if not clean:
-        return True
-    candidates = {clean, registrable_domain(clean)}
-    td = psl_domain(clean)
-    if td:
-        candidates.add(td)
-    blocked = FREEMAIL | SHARED_SENDER_DOMAINS
-    return any(c in blocked for c in candidates if c)
+# Shared-domain constants and predicates live in pure-stdlib `features.py` so `instance.py`
+# and `init_cli.py` can check shared consumer mailbox domains without importing `psycopg2`.
+from .features import (
+    SHARED_MAILBOX_DOMAINS,
+    SHARED_SENDER_DOMAINS,
+    is_shared_mailbox_domain,
+    is_shared_sender_domain,
+)
 
 
 def eligible_domain_relation(domain_relation: dict | None, *, auth: dict | None,
@@ -337,11 +318,13 @@ def exact_own_domain(from_addr: str, own_domain: str) -> bool:
 
     ``jane@mail.example.com`` ends in ``example.com`` but not in ``@example.com`` — the
     review measured that on purpose, and this is the same test the old callers
-    each wrote out by hand.
+    each wrote out by hand. Shared/freemail mailbox domains never match.
     """
     own = (own_domain or "").strip().lower()
+    if not own or is_shared_mailbox_domain(own):
+        return False
     addr = (from_addr or "").strip().lower()
-    return bool(own) and addr.endswith("@" + own)
+    return addr.endswith("@" + own)
 
 
 def own_domain_status(from_addr: str, own_domain: str,

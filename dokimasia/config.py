@@ -34,7 +34,9 @@ class ImapCfg:
 @dataclasses.dataclass(frozen=True)
 class FoldersCfg:
     review: str = DEFAULT_QUARANTINE_FOLDER
-    spam: str = "Junk"          # empty string = never use Junk, everything goes to quarantine
+    spam: str = "Junk"          # "" disables Junk moves; "auto" discovers \Junk via RFC 6154
+    sent: str = ""              # "" auto-discovers \Sent via RFC 6154 (fallback "Sent")
+    archive: str = ""           # "" auto-discovers \Archive or \All via RFC 6154
 
     @property
     def quarantine(self) -> str:
@@ -315,7 +317,10 @@ def load_config(path: str | pathlib.Path) -> Config:
         imap=imap,
         folders=FoldersCfg(
             review=quarantine_folder,
-            spam=str(folders_raw.get("spam", "Junk"))),
+            spam=str(folders_raw.get("spam", "Junk")),
+            sent=str(folders_raw.get("sent", "") or "").strip(),
+            archive=str(folders_raw.get("archive", "") or "").strip(),
+        ),
         delivery=DeliveryCfg(matrix_dm=(data.get("delivery") or {}).get("matrix_dm", "")),
         llm=_llm(data.get("llm")),
         limits=LimitsCfg(**{k: v for k, v in (data.get("limits") or {}).items()

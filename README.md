@@ -1,6 +1,6 @@
 # Dokimasia
 
-Self-hosted AI + deterministic email security reviewer for personal, family, and small-team IMAP mailboxes.
+Self-hosted AI + deterministic email security reviewer for personal, family, and small-team IMAP mailboxes (**Mailcow/Dovecot, Fastmail, Gmail (App Password), and generic IMAP servers**).
 
 **Website:** [dokimasia.dev](https://dokimasia.dev) · **Issues:** [GitHub Issues](https://github.com/rvleij/dokimasia/issues) · **Security:** [`SECURITY.md`](SECURITY.md) · **License:** AGPL-3.0-or-later
 
@@ -8,17 +8,19 @@ Dokimasia watches your IMAP inbox over `IDLE` (or polling), combines **determini
 
 > **Zero SMTP capability, zero autonomous replies, zero silent deletion.**
 > Dokimasia never marks your mail as `\Seen`, never overwrites flags you set yourself, and never auto-moves messages to `Junk` — only an explicit human click can move mail to `Junk`.
+> *(Works with standard IMAP servers and **Gmail via App Password**; **Outlook.com / Hotmail / Microsoft 365** requires OAuth2 and is not supported unless requested.)*
 
 ---
 
 ## Why Dokimasia?
 
-- **Deterministic safety floor:** Prompt injection inside an untrusted email (including hidden HTML, zero-width Unicode, or embedded prompt-injection directives) can never lower a hard rule floor (SPF/DKIM/DMARC failure, brand or personal-contact lookalike, IBAN change, malicious link, risky attachment).
+- **Deterministic safety floor:** Prompt injection inside an untrusted email (including hidden HTML, zero-width Unicode, or embedded prompt-injection directives) can never lower a hard rule floor (SPF/DKIM/DMARC failure, brand or personal-contact lookalike, IBAN change, malicious link, risky attachment). Consumer shared mailbox domains (`gmail.com`, `googlemail.com`, etc.) are automatically guarded so stranger `@gmail.com` senders never receive `own_domain` trust.
 - **Non-destructive IMAP invariants:**
   - Read-only `EXAMINE` + `BODY.PEEK[]` for all inbox reads, thread/Sent context lookups, 180-day profile backfills, and outbound Sent monitoring — never sets `\Seen`.
+  - Automatic RFC 6154 `SPECIAL-USE` folder discovery across localized Mailcow/Dovecot/Fastmail and `[Gmail]` / `[Google Mail]` mailboxes (`Sent`, `Archive` / `All Mail`, `Spam`), strictly refusing localized `Trash` and `Junk` folders.
   - Never overwrites human-set `\Flagged`.
-  - Message-ID-verified `COPY` + guarded `EXPUNGE` to `AI Quarantine` (never deletes without proving the copy landed).
-  - Automatic `PERMANENTFLAGS` detection: uses Apple Mail color flags (`$MailFlagBit*`) on Dovecot/Mailcow/Fastmail, optional Thunderbird tags (`$label1/$label2/$label4`), and gracefully falls back to standard `\Flagged` on Gmail IMAP.
+  - Message-ID-verified `COPY` + RFC 4315 single-UID `UID EXPUNGE` (`UIDPLUS`, with guarded bare `EXPUNGE` fallback) to `AI Quarantine` (never deletes without proving the copy landed).
+  - Automatic `PERMANENTFLAGS` detection: uses Apple Mail color flags (`$MailFlagBit*` + `$Dokimasia*` ownership keywords) on Dovecot/Mailcow/Fastmail, optional Thunderbird tags (`$label1/$label2/$label4`), and gracefully falls back to standard `\Flagged` + PostgreSQL ledger-backed safe unflagging on Gmail IMAP.
 - **Behavioral Profiling — identity, mailbox-role, style & payment memory (PostgreSQL + pgvector):** Builds compact per-mailbox profiles via live traffic and resumable 180-day read-only IMAP backfill — with anti-poisoning guards and closed-loop `review_valid` learning. Catches personal display-name impersonation, vendor cousin-domain lookalikes, mid-thread full/partial `Cc`-drops, dormant-thread revivals, `Reply-To` shifts, first-time sensitive asks on `mature_two_way` senders, 6-cue composite weak-signal drift, multi-signal adaptive email-bombing floods, linkless callback phishing (TOAD), abused SaaS links, and BEC/invoice IBAN swaps while keeping **zero raw email bodies, raw phone numbers, or raw OCR text** in PostgreSQL.
 - **Async Investigator agent harness & evidence contracts:** Routes the ~5–15% Doubt/Pivot slice to a bounded two-tier `[investigator_llm]` worker with read-only IMAP full-body `TEXT` search, extended PG baseline reads, passive RDAP/DNS/CNAME/CT domain intel (including OCR-extracted hosts), and optional SSRF-hardened web/IBAN provenance verification. Deterministic Python evidence contracts enforce all lowering rules, never holding back `payment.changed` or `flood_buried_alert_candidate` warnings, and logging outcomes in the portal's **Investigated** view with 1-click IBAN anchor receipts.
 - **Opt-in A2A interface to personal & specialist agents ([`docs/a2a-agents.md`](docs/a2a-agents.md)):** Lets the Investigator query your own self-hosted **personal AI agent** (or external specialist agents) over standard **A2A JSON-RPC 2.0 (`SendMessage`)** for real-world case context — such as whether you actually expect an invoice, shipment, or appointment from a sender. Bound strictly per mailbox with two explicit privacy tiers, atomic daily quotas, nonce-wrapped prompt-injection isolation, and strictly **advisory-only** authority.
@@ -61,7 +63,7 @@ Dokimasia watches your IMAP inbox over `IDLE` (or polling), combines **determini
 
 ## 5-Minute Quick Start
 
-You only need **Docker Compose**, an **IMAP mailbox** (with an IMAP-only app password), and an **OpenAI-compatible LLM API key** (Ollama Cloud, OpenAI, DeepInfra, OpenRouter, or local Ollama).
+You only need **Docker Compose**, an **IMAP mailbox** (your own IMAP server / Fastmail with an IMAP-only app password, or Gmail with a Google App Password), and an **OpenAI-compatible LLM API key** (Ollama Cloud, OpenAI, DeepInfra, OpenRouter, or local Ollama).
 
 Prebuilt multi-arch (`linux/amd64` + `linux/arm64`) images are published on GitHub Container Registry (`ghcr.io/rvleij/dokimasia` and `ghcr.io/rvleij/dokimasia-extractor`, default) and mirrored on Docker Hub (`docker.io/rvleij/dokimasia` and `docker.io/rvleij/dokimasia-extractor`), and database bootstrap + schema migrations run automatically on startup.
 
@@ -71,7 +73,7 @@ git clone https://github.com/rvleij/dokimasia.git
 cd dokimasia
 
 # 2. Generate .env (chmod 600), config/instance.toml, and config/mailboxes/primary.toml
-#    (requires Python 3.12+; see docs/getting-started.md for the Docker container fallback)
+#    (requires Python 3.12+; add `--provider gmail` for Gmail's preset defaults)
 python3 -m dokimasia.init_cli
 # Then fill in DOKIMASIA_IMAP_PW_PRIMARY and OPENAI_API_KEY inside .env
 
@@ -168,8 +170,8 @@ dokimasia/               Core Python package (stdlib + psycopg2)
   attachment_*.py        Offline bwrap sandbox channel/server/worker (PDF/QR/URIs, Tesseract OCR, SVG, ICS, Office XML)
   baseline.py            Per-correspondent relationship & behavioral baselines (PostgreSQL)
   policy.py              Monotonic severity floor: final = max(model, rule_floor)
-  actions.py             Flagging (color bits / Thunderbird tags / \Flagged) + Message-ID-verified COPY + guarded EXPUNGE
-  imap_client.py         IMAP client with BODY.PEEK[], PERMANENTFLAGS detection, guarded EXPUNGE
+  actions.py             Flagging (color bits / Thunderbird tags / \Flagged + ledger unflagging) + Message-ID-verified COPY + UIDPLUS/guarded EXPUNGE
+  imap_client.py         IMAP client with BODY.PEEK[], RFC 6154 SPECIAL-USE discovery, PERMANENTFLAGS detection, UIDPLUS/guarded EXPUNGE
   classify.py            Stateless OpenAI-compatible LLM classifier + Phase-2 AI second opinion
   card_server.py         Web portal (Overview, Mail Stream, Investigated, Senders & Learning, Statistics)
   card_intents.py        Daemon-side human intent executor + DMARC-gated closed-loop review_valid learning

@@ -9,6 +9,7 @@ Core safety invariants:
 from __future__ import annotations
 
 import logging
+import re
 
 from .policy import DEFAULT_QUARANTINE_FOLDER, KNOWN_QUARANTINE_FOLDERS
 from .policy import ORDER, plan_action
@@ -53,6 +54,129 @@ ALL_THUNDERBIRD_LABELS = tuple(THUNDERBIRD_LABELS.values())
 FORBIDDEN_AUTOMATIC_TARGETS = frozenset({
     "junk", "spam", "trash", "deleted", "deleted items", "prullenbak",
 })
+
+# Normalized path-segment names for folders that must NEVER be queried as context.
+FORBIDDEN_FOLDER_SEGMENTS = frozenset({
+    "trash",
+    "deleted",
+    "deleted items",
+    "deleted messages",
+    "prullenbak",
+    "verwijderde items",
+    "papierkorb",
+    "gelöschte elemente",
+    "geloeschte elemente",
+    "gelöschte objekte",
+    "geloeschte objekte",
+    "corbeille",
+    "cestino",
+    "papelera",
+    "junk",
+    "junk email",
+    "junk e-mail",
+    "junk-e-mail",
+    "spam",
+    "spamverdacht",
+    "ongewenst",
+    "ongewenste email",
+    "ongewenste e-mail",
+    "unerwünscht",
+    "unerwuenscht",
+    "werbung",
+    "bin",
+})
+
+# Normalized path-segment names for Trash/Deleted folders (human Junk moves also refuse Trash).
+TRASH_FOLDER_SEGMENTS = frozenset({
+    "trash",
+    "deleted",
+    "deleted items",
+    "deleted messages",
+    "prullenbak",
+    "verwijderde items",
+    "papierkorb",
+    "gelöschte elemente",
+    "geloeschte elemente",
+    "gelöschte objekte",
+    "geloeschte objekte",
+    "corbeille",
+    "cestino",
+    "papelera",
+    "bin",
+})
+
+# Normalized path-segment names identifying Sent folders (user-authored outbound mail).
+SENT_FOLDER_SEGMENTS = frozenset({
+    "sent",
+    "sent items",
+    "sent messages",
+    "sent mail",
+    "verzonden",
+    "verzonden items",
+    "verzonden berichten",
+    "gesendet",
+    "gesendete objekte",
+    "gesendete elemente",
+    "envoyés",
+    "messages envoyés",
+    "enviados",
+    "posta inviata",
+})
+
+_FOLDER_SPLIT_RE = re.compile(r"[/\\.]")
+
+
+def quote_imap_mailbox(name: str) -> str:
+    """Quote an IMAP mailbox wire name cleanly without decoding modified UTF-7."""
+    escaped = str(name or "").replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def _folder_segments(folder: str) -> list[str]:
+    raw = (folder or "").strip().strip('"').strip()
+    if not raw:
+        return []
+    segments: list[str] = []
+    for part in _FOLDER_SPLIT_RE.split(raw):
+        norm = " ".join(part.strip().lower().split())
+        if norm:
+            segments.append(norm)
+    return segments
+
+
+def _box_special_use(box, folder: str, flag: str) -> bool:
+    if box is None:
+        return False
+    fn = getattr(box, "is_special_use", None)
+    if not callable(fn):
+        return False
+    try:
+        return fn(folder, flag) is True
+    except Exception:
+        return False
+
+
+def is_trash_folder(folder: str, box=None) -> bool:
+    """True for Trash, Deleted Items, Prullenbak, Papierkorb, Bin, or RFC 6154 ``\\Trash``."""
+    if any(seg in TRASH_FOLDER_SEGMENTS for seg in _folder_segments(folder)):
+        return True
+    return _box_special_use(box, folder, r"\trash")
+
+
+def is_forbidden_folder(folder: str, box=None) -> bool:
+    """True for Trash, Deleted Items, Prullenbak, Papierkorb, Junk, Spam, Bin, or ``\\Trash``/``\\Junk``."""
+    if any(seg in FORBIDDEN_FOLDER_SEGMENTS for seg in _folder_segments(folder)):
+        return True
+    return _box_special_use(box, folder, r"\trash") or _box_special_use(box, folder, r"\junk")
+
+
+def is_sent_folder(folder: str, box=None) -> bool:
+    """True for Sent / Verzonden / Gesendet or RFC 6154 ``\\Sent`` folders (never forbidden ones)."""
+    if is_forbidden_folder(folder, box=box):
+        return False
+    if any(seg in SENT_FOLDER_SEGMENTS for seg in _folder_segments(folder)):
+        return True
+    return _box_special_use(box, folder, r"\sent")
 
 
 def _level_for_mark(level: int | None, colour: str) -> int:
@@ -144,20 +268,45 @@ def set_flag_colour(
     return box.add_flag(uid, r"\Flagged")
 
 
-def clear_dokimasia_flag(box, uid: int, *, thunderbird_labels: bool = False) -> dict:
-    r"""Remove Dokimasia-owned flags only. Never removes a human-set \Flagged."""
+def clear_dokimasia_flag(
+    box,
+    uid: int,
+    *,
+    thunderbird_labels: bool = False,
+    ledger_owned: bool = False,
+) -> dict:
+    r"""Remove Dokimasia-owned flags only. Never removes a human-set \Flagged.
+
+    On servers supporting ``PERMANENTFLAGS \*`` (Dovecot/Mailcow/Fastmail), strictly requires a
+    ``$Dokimasia*`` IMAP keyword and never falls back to ``ledger_owned``. On servers without custom
+    keywords (Gmail), allows clearing ``\Flagged`` only when ``ledger_owned=True`` proves
+    Dokimasia applied the flag.
+    """
     current = list(box.current_flags(uid) or ())
     if not current:
         return {"cleared": False, "reason": "no_flags"}
-    if not is_dokimasia_owned(current):
-        log.info("uid=%s has no Dokimasia ownership keyword; refusing to clear flags", uid)
-        return {"cleared": False, "reason": "not_dokimasia_owned"}
-    to_remove = [r"\Flagged", *ALL_BITS]
+    supports_kw = getattr(box, "supports_custom_keywords", True) is not False
+    has_flagged = any(str(f).strip().lower() == "\\flagged" for f in current)
+    if supports_kw:
+        if not is_dokimasia_owned(current):
+            log.info("uid=%s has no Dokimasia ownership keyword; refusing to clear flags", uid)
+            return {"cleared": False, "reason": "not_dokimasia_owned"}
+    else:
+        if not (is_dokimasia_owned(current) or (ledger_owned and has_flagged)):
+            log.info(
+                "uid=%s lacks Dokimasia ledger ownership proof on non-keyword server; refusing to clear flags",
+                uid,
+            )
+            return {"cleared": False, "reason": "not_dokimasia_owned"}
+
+    to_remove = [r"\Flagged"]
+    if supports_kw:
+        to_remove.extend(ALL_BITS)
     for f in current:
         low = str(f).strip().lower()
         if any(low.startswith(prefix) for prefix in _OWNERSHIP_PREFIXES):
             to_remove.append(str(f).strip())
-    if thunderbird_labels:
+    if supports_kw and thunderbird_labels:
         for tb in ALL_THUNDERBIRD_LABELS:
             if any(str(f).strip().lower() == tb.lower() for f in current):
                 to_remove.append(tb)
@@ -195,7 +344,7 @@ def guarded_quarantine_move(
         "reason": "",
     }
     target = (target_folder or DEFAULT_QUARANTINE_FOLDER).strip() or DEFAULT_QUARANTINE_FOLDER
-    if target.lower() in FORBIDDEN_AUTOMATIC_TARGETS:
+    if target.lower() in FORBIDDEN_AUTOMATIC_TARGETS or is_forbidden_folder(target, box=box):
         log.error("uid=%s refusing automatic move to forbidden target %r", uid, target)
         done["reason"] = "forbidden_target"
         return done
@@ -249,12 +398,18 @@ def guarded_restore_and_unflag(
     source_folder: str,
     *,
     thunderbird_labels: bool = False,
+    ledger_owned: bool = False,
 ) -> dict:
     """Restore a legitimate message from quarantine to INBOX and clear Dokimasia-owned flags."""
     src = (source_folder or "INBOX").strip() or "INBOX"
-    if src.lower() in FORBIDDEN_AUTOMATIC_TARGETS:
+    if src.lower() in FORBIDDEN_AUTOMATIC_TARGETS or is_forbidden_folder(src, box=box):
         return {"restored": False, "unflagged": False, "reason": "forbidden_source"}
-    unflag = clear_dokimasia_flag(box, uid, thunderbird_labels=thunderbird_labels)
+    unflag = clear_dokimasia_flag(
+        box,
+        uid,
+        thunderbird_labels=thunderbird_labels,
+        ledger_owned=ledger_owned,
+    )
     if src.upper() == "INBOX":
         return {
             "restored": False,

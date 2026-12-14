@@ -328,9 +328,18 @@ class MailboxEntry:
         for flag_name in ("enable_relation_v2", "enable_profile_guard", "portal_only"):
             if not isinstance(getattr(self, flag_name), bool):
                 raise ValueError(f"mailboxes.{label}.{flag_name} must be a boolean")
-        domain = (self.own_domain or address.split("@", 1)[1]).strip().lower()
-        if not domain or any(c.isspace() for c in domain) or "@" in domain:
-            raise ValueError(f"invalid own_domain {domain!r} for mailbox {label!r}")
+        explicit_own = (self.own_domain or "").strip().lower()
+        if explicit_own:
+            if any(c.isspace() for c in explicit_own) or "@" in explicit_own:
+                raise ValueError(f"invalid own_domain {explicit_own!r} for mailbox {label!r}")
+            domain = explicit_own
+        else:
+            from .features import is_shared_mailbox_domain
+
+            derived = address.split("@", 1)[1].strip().lower()
+            if not derived or any(c.isspace() for c in derived) or "@" in derived:
+                raise ValueError(f"invalid own_domain {derived!r} for mailbox {label!r}")
+            domain = "" if is_shared_mailbox_domain(derived) else derived
         object.__setattr__(self, "label", label)
         object.__setattr__(self, "address", address)
         object.__setattr__(self, "alert_recipient", recipient)

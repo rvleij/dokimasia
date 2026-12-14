@@ -161,6 +161,7 @@ def _finish(db, clawback_id: int, status: str, reason: str) -> None:
 
 def drain(store, cfg, box, *, limit: int = 10) -> list[dict]:
     """Drain queued Tier-3 clawbacks for this daemon's own mailbox only."""
+    from . import imap_context
     from .config import DEFAULT_QUARANTINE_FOLDER
 
     db = getattr(store, "db", None)
@@ -168,7 +169,7 @@ def drain(store, cfg, box, *, limit: int = 10) -> list[dict]:
     if db is None or not getattr(store, "dsn", None) or cfg.actions.mode == "dark":
         return []
     target_folder = (cfg.folders.review or DEFAULT_QUARANTINE_FOLDER).strip()
-    if target_folder.lower() in FORBIDDEN_TARGETS:
+    if target_folder.lower() in FORBIDDEN_TARGETS or imap_context.is_forbidden_folder(target_folder, box=box):
         raise ValueError(f"clawback refuses forbidden target folder: {target_folder!r}")
 
     results: list[dict] = []

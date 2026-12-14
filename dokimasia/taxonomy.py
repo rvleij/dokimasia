@@ -133,14 +133,18 @@ def _active_household_names(ctx: dict) -> tuple[str, ...]:
 
 
 def _active_own_domains(ctx: dict) -> frozenset[str]:
+    from . import baseline as _baseline
+
     dom = str(ctx.get("own_domain") or "").strip().lower()
     if dom:
-        return frozenset({dom})
+        return frozenset() if _baseline.is_shared_mailbox_domain(dom) else frozenset({dom})
     from . import instance as _instance
     if _instance.has_explicit_instance():
         inst = _instance.current_instance()
         return frozenset(
-            mb.own_domain.lower() for mb in inst.mailboxes.values() if mb.own_domain
+            mb.own_domain.lower()
+            for mb in inst.mailboxes.values()
+            if mb.own_domain and not _baseline.is_shared_mailbox_domain(mb.own_domain)
         )
     return frozenset()
 

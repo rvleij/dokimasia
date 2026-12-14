@@ -89,6 +89,25 @@ class InitCliTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 init_cli.initialize_workspace(root, email="alice@example.com")
 
+            # Verify Gmail preset emits spam='auto', idle_seconds=1200, mx.google.com, imap.gmail.com
+            res_gmail = init_cli.initialize_workspace(
+                root,
+                name="Gmail Guard",
+                timezone="UTC",
+                language="en",
+                provider="gmail",
+                email="alice@gmail.com",
+                portal_password="correct-horse-battery-staple",
+                force=True,
+            )
+            self.assertEqual(res_gmail["provider"], "gmail")
+            with mock.patch.dict(os.environ, {"DOKIMASIA_IMAP_PW_PRIMARY": "app-pw-123"}):
+                cfg_g = cfg_mod.load_config(mb_path)
+            self.assertEqual(cfg_g.imap.host, "imap.gmail.com")
+            self.assertEqual(cfg_g.imap.authserv_id, "mx.google.com")
+            self.assertEqual(cfg_g.imap.idle_seconds, 1200)
+            self.assertEqual(cfg_g.folders.spam, "auto")
+
     def test_init_cli_enforces_readable_config_modes_under_restrictive_umask(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

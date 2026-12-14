@@ -928,5 +928,95 @@ class BudgetAndDeadlineTest(unittest.TestCase):
         self.assertEqual(box.selected, "INBOX")
 
 
+class GmailAllMailContextTest(unittest.TestCase):
+    def test_gmail_sent_first_dedup_excludes_current_mid_and_self_sent_in_all_mail(self):
+        sent_solicitation = _make_raw_mail(
+            from_addr="alice@gmail.com",
+            to_addrs="billing@partner.example",
+            subject="Question about invoice",
+            date="Mon, 01 Dec 2025 09:00:00 +0000",
+            message_id="<sent-gmail-1@gmail.com>",
+            body_plain="Could you send invoice #99?",
+        )
+        all_mail_self_unsent = _make_raw_mail(
+            from_addr="alice@gmail.com",
+            to_addrs="billing@partner.example",
+            subject="Other outgoing mail",
+            date="Sun, 30 Nov 2025 08:00:00 +0000",
+            message_id="<other-sent@gmail.com>",
+            body_plain="FYI earlier note.",
+        )
+        cur_raw = _make_raw_mail(
+            from_addr="billing@partner.example",
+            to_addrs="alice@gmail.com",
+            subject="Re: Question about invoice",
+            date="Tue, 02 Dec 2025 10:00:00 +0000",
+            message_id="<cur-gmail@partner.example>",
+            in_reply_to="<sent-gmail-1@gmail.com>",
+            references="<sent-gmail-1@gmail.com>",
+            body_plain="Here is invoice #99.",
+        )
+        prior_inbound = _make_raw_mail(
+            from_addr="billing@partner.example",
+            to_addrs="alice@gmail.com",
+            subject="Prior welcome",
+            date="Sat, 29 Nov 2025 10:00:00 +0000",
+            message_id="<prior-in@partner.example>",
+            body_plain="Welcome aboard.",
+        )
+
+        class _GmailListConn(_RecordingIMAPConn):
+            def list(self):
+                self.commands.append(("LIST",))
+                return "OK", [
+                    b'(\\HasNoChildren) "/" "INBOX"',
+                    b'(\\HasNoChildren \\Sent) "/" "[Gmail]/Verzonden berichten"',
+                    b'(\\All \\HasNoChildren) "/" "[Gmail]/Alle berichten"',
+                    b'(\\Junk \\HasNoChildren) "/" "[Gmail]/Spam"',
+                    b'(\\Trash \\HasNoChildren) "/" "[Gmail]/Prullenbak"',
+                ]
+
+        conn = _GmailListConn({
+            "INBOX": {11: cur_raw},
+            "[Gmail]/Verzonden berichten": {30: sent_solicitation},
+            "[Gmail]/Alle berichten": {
+                100: sent_solicitation,      # duplicate of Sent copy -> Sent must win!
+                101: all_mail_self_unsent,   # self-sent in All Mail -> must not be labeled inbound
+                102: prior_inbound,          # historical inbound in All Mail -> keep as inbound
+                103: cur_raw,                # current message with different UID -> exclude_mid skips it
+            },
+            "[Gmail]/Spam": {200: _make_raw_mail(message_id="<spam@evil.example>")},
+            "[Gmail]/Prullenbak": {201: _make_raw_mail(message_id="<trash@evil.example>")},
+        })
+        box = _make_box(conn, selected="INBOX")
+        cur_msg = features.parse_message(cur_raw)
+        facts = features.sender_facts(cur_msg)
+
+        res = imap_context.gather_doubt_context(
+            box,
+            msg=cur_msg,
+            facts=facts,
+            refs=features.thread_refs(cur_msg),
+            subject_key_text=features.subject_key(cur_msg["Subject"]),
+            exclude_uid=11,
+            exclude_mid="<cur-gmail@partner.example>",
+            own_mailbox="alice@gmail.com",
+        )
+        # Forbidden folders never touched
+        selected_names = [f for f, _ro in conn.select_calls]
+        self.assertNotIn("[Gmail]/Spam", selected_names)
+        self.assertNotIn("[Gmail]/Prullenbak", selected_names)
+
+        # Sent solicitation won over All Mail copy and proved solicitation
+        self.assertEqual([m["message_id"] for m in res["thread_messages"]], ["<sent-gmail-1@gmail.com>"])
+        self.assertEqual(res["thread_messages"][0]["direction"], "sent")
+        self.assertTrue(res["sent_solicitation_proof"]["verified"])
+
+        # Sender history kept archived inbound without current message or self-sent mail
+        sender_mids = [m["message_id"] for m in res["sender_messages"]]
+        self.assertEqual(sender_mids, ["<prior-in@partner.example>"])
+        self.assertEqual(res["sender_messages"][0]["direction"], "inbound")
+
+
 if __name__ == "__main__":
     unittest.main()

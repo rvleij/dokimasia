@@ -15,6 +15,66 @@ FREEMAIL = {"gmail.com", "googlemail.com", "hotmail.com", "outlook.com", "live.c
             "icloud.com", "me.com", "proton.me", "protonmail.com", "gmx.de", "web.de",
             "ziggo.nl", "kpnmail.nl", "home.nl", "telenet.be", "mail.ru", "yandex.com"}
 
+# Multi-tenant / shared sender domains where thousands of unrelated senders or services share
+# one sender domain. Domain-level relation aggregation is strictly forbidden for these domains
+# so an unrelated customer or attacker can never inherit another sender's trust.
+SHARED_SENDER_DOMAINS = frozenset({
+    "privaterelay.appleid.com", "appleid.com",
+    "eprov.eu", "asperionmail.nl",
+    "sendgrid.net", "amazonses.com", "mailchimp.com", "mandrillapp.com",
+    "mailgun.org", "postmarkapp.com", "sparkpostmail.com",
+    "exactonline.nl", "mollie.com", "stripe.com",
+    "google.com", "microsoft.com", "mail.microsoft", "outlook.com", "icloud.com",
+    "shopifyemail.com", "hubspotemail.net", "zendesk.com", "freshdesk.com",
+    "intercom-mail.com", "typeform.com", "docusign.net",
+})
+
+# Multi-tenant consumer / paid consumer mailbox providers not already in FREEMAIL
+# or SHARED_SENDER_DOMAINS. Kept separate from FREEMAIL so sender freemail scoring
+# in signals.py remains unchanged while preventing shared mailbox hosters from ever acting
+# as a private own_domain.
+SHARED_MAILBOX_DOMAINS = frozenset({
+    "fastmail.com", "fastmail.fm", "fastmail.net", "fastmail.org",
+    "mailbox.org", "posteo.de", "posteo.net", "migadu.com",
+    "tuta.com", "tuta.io", "tutanota.com", "tutanota.de",
+    "pm.me", "hey.com", "gmx.com", "gmx.net", "aol.com",
+    "yahoo.co.uk", "yahoo.nl", "yahoo.de", "yahoo.fr",
+    "hotmail.nl", "hotmail.co.uk", "hotmail.de", "hotmail.fr",
+    "live.nl", "live.co.uk", "outlook.nl", "outlook.de",
+    "xs4all.nl", "planet.nl", "hetnet.nl", "casema.nl", "chello.nl", "upcmail.nl",
+})
+
+
+def is_shared_sender_domain(dom: str) -> bool:
+    """True when `dom` (or its registrable domain) is a freemail or multi-tenant shared domain."""
+    from .public_suffix import registrable_domain as psl_domain
+    clean = (dom or "").strip().lower().rstrip(".")
+    if not clean:
+        return True
+    candidates = {clean, registrable_domain(clean)}
+    td = psl_domain(clean)
+    if td:
+        candidates.add(td)
+    blocked = FREEMAIL | SHARED_SENDER_DOMAINS
+    return any(c in blocked for c in candidates if c)
+
+
+def is_shared_mailbox_domain(dom: str) -> bool:
+    """True when `dom` is a shared/freemail/multi-tenant consumer mailbox provider domain.
+
+    Custom organizational domains (e.g. Google Workspace on a private domain) return False.
+    """
+    if is_shared_sender_domain(dom):
+        return True
+    from .public_suffix import registrable_domain as psl_domain
+    clean = (dom or "").strip().lower().rstrip(".")
+    candidates = {clean, registrable_domain(clean)}
+    td = psl_domain(clean)
+    if td:
+        candidates.add(td)
+    return any(c in SHARED_MAILBOX_DOMAINS for c in candidates if c)
+
+
 SHORTENERS = {"bit.ly", "tinyurl.com", "t.co", "goo.gl", "ow.ly", "is.gd", "cutt.ly",
               "rb.gy", "shorturl.at"}
 

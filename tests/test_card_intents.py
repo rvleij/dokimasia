@@ -261,3 +261,109 @@ class ApplyPendingTest(unittest.TestCase):
         self.assertIn("<qfail@x>", self.box.folders["INBOX"])
         self.assertEqual(self.conn.execute(
             "SELECT result FROM card_action WHERE nonce='ur3'").fetchone()[0], "restored")
+
+    def test_junk_refuses_localized_gmail_trash_and_resolves_auto_spam(self):
+        from unittest import mock
+
+        for bad_trash in ("[Gmail]/Trash", "[Gmail]/Bin", "[Gmail]/Prullenbak", "[Gmail]/Papierkorb"):
+            with self.subTest(bad_trash=bad_trash):
+                _seed(self.conn, action="junk", nonce=f"nt-{bad_trash}", folder="INBOX")
+                out = card_intents.apply_pending(
+                    self.conn, self.box, mailbox="robin@example.com", junk_folder=bad_trash,
+                )
+                self.assertEqual(out["skipped"], 1)
+
+        # spam = "auto" resolves [Gmail]/Spam via box.resolve_spam_folder("auto")
+        self.box.folders["INBOX"] = {"<auto@x>": [21]}
+        self.box.uid_mid[("INBOX", 21)] = "<auto@x>"
+        self.box.folders["[Gmail]/Spam"] = {}
+        self.box.uidvalidity["[Gmail]/Spam"] = 12
+        self.box.resolve_spam_folder = mock.MagicMock(return_value="[Gmail]/Spam")
+        _seed(self.conn, action="junk", nonce="n-auto-ok", mid="<auto@x>", folder="INBOX")
+        out_ok = card_intents.apply_pending(
+            self.conn, self.box, mailbox="robin@example.com", junk_folder="auto",
+        )
+        self.assertEqual(out_ok["applied"], 1)
+        self.assertIn("<auto@x>", self.box.folders["[Gmail]/Spam"])
+
+        # spam = "auto" fails cleanly when no \Junk folder can be discovered
+        self.box.folders["INBOX"] = {"<auto2@x>": [22]}
+        self.box.uid_mid[("INBOX", 22)] = "<auto2@x>"
+        self.box.resolve_spam_folder = mock.MagicMock(return_value="")
+        _seed(self.conn, action="junk", nonce="n-auto-fail", mid="<auto2@x>", folder="INBOX")
+        out_fail = card_intents.apply_pending(
+            self.conn, self.box, mailbox="robin@example.com", junk_folder="auto",
+        )
+        self.assertEqual(out_fail["failed"], 1)
+
+    def test_gmail_unflag_restore_uses_ledger_proof_only_and_preserves_human_stars(self):
+        self.conn.executescript(
+            """
+            CREATE TABLE mail (
+              mailbox TEXT, uidvalidity INTEGER, uid INTEGER, message_id TEXT,
+              first_seen REAL DEFAULT 1.0, decision_evidence TEXT
+            );
+            CREATE TABLE investigator_outbox (
+              mailbox TEXT, uidvalidity INTEGER, uid INTEGER, message_id TEXT,
+              status TEXT, detail TEXT
+            );
+            CREATE TABLE tier3_clawback_outbox (
+              mailbox TEXT, mail_uidvalidity INTEGER, mail_uid INTEGER, message_id TEXT,
+              status TEXT, reason TEXT
+            );
+            """
+        )
+        self.box.supports_custom_keywords = False  # Gmail mode (no PERMANENTFLAGS \*)
+
+        # 1. Phase-1 result.flagged=True allows unflagging in INBOX
+        self.box.folders["INBOX"] = {"<p1@gmail.com>": [31]}
+        self.box.uid_mid[("INBOX", 31)] = "<p1@gmail.com>"
+        self.box.flags[31] = [r"\Flagged"]
+        self.conn.execute(
+            "INSERT INTO mail VALUES ('alice@gmail.com', 9, 31, '<p1@gmail.com>', 1, '{\"result\":{\"flagged\":true}}')"
+        )
+        _seed(self.conn, action="unflag_restore", nonce="ug1", mid="<p1@gmail.com>", folder="INBOX", mailbox="alice@gmail.com")
+        out1 = card_intents.apply_pending(self.conn, self.box, mailbox="alice@gmail.com")
+        self.assertEqual(out1["applied"], 1)
+        self.assertNotIn(r"\Flagged", self.box.flags[31])
+
+        # 2. Human-starred mail (card_action hold / preserved_existing_flag / no ledger proof) MUST NOT be cleared
+        self.box.folders["INBOX"] = {"<human@gmail.com>": [32]}
+        self.box.uid_mid[("INBOX", 32)] = "<human@gmail.com>"
+        self.box.flags[32] = [r"\Flagged"]
+        self.conn.execute(
+            "INSERT INTO mail VALUES ('alice@gmail.com', 9, 32, '<human@gmail.com>', 1, '{\"result\":{\"flagged\":false},\"investigator\":{\"imap_flagged\":false}}')"
+        )
+        self.conn.execute(
+            "INSERT INTO investigator_outbox VALUES ('alice@gmail.com', 9, 32, '<human@gmail.com>', 'applied', 'preserved_existing_flag')"
+        )
+        # Even a prior card_action hold row ('held') must NOT claim Dokimasia ownership.
+        _seed(self.conn, action="hold", nonce="h-human", mid="<human@gmail.com>", folder="INBOX", result="held", mailbox="alice@gmail.com")
+        _seed(self.conn, action="unflag_restore", nonce="ug2", mid="<human@gmail.com>", folder="INBOX", mailbox="alice@gmail.com")
+        out2 = card_intents.apply_pending(self.conn, self.box, mailbox="alice@gmail.com")
+        self.assertEqual(out2["skipped"], 1)
+        self.assertIn(r"\Flagged", self.box.flags[32])
+        self.assertEqual(
+            self.conn.execute("SELECT skip_reason FROM card_action WHERE nonce='ug2'").fetchone()[0],
+            "not_dokimasia_owned",
+        )
+
+        # 3. Investigator imap_flagged=True & Tier-3 clawback both allow unflagging on Gmail
+        self.box.folders["INBOX"] = {"<inv@gmail.com>": [33], "<cb@gmail.com>": [34]}
+        self.box.uid_mid[("INBOX", 33)] = "<inv@gmail.com>"
+        self.box.uid_mid[("INBOX", 34)] = "<cb@gmail.com>"
+        self.box.flags[33] = [r"\Flagged"]
+        self.box.flags[34] = [r"\Flagged"]
+        self.conn.execute(
+            "INSERT INTO mail VALUES ('alice@gmail.com', 9, 33, '<inv@gmail.com>', 1, '{\"result\":{\"flagged\":false},\"investigator\":{\"imap_flagged\":true}}')"
+        )
+        self.conn.execute(
+            "INSERT INTO tier3_clawback_outbox VALUES ('alice@gmail.com', 9, 34, '<cb@gmail.com>', 'applied', 'flagged_only')"
+        )
+        _seed(self.conn, action="unflag_restore", nonce="ug3", mid="<inv@gmail.com>", folder="INBOX", mailbox="alice@gmail.com")
+        _seed(self.conn, action="unflag_restore", nonce="ug4", mid="<cb@gmail.com>", folder="INBOX", mailbox="alice@gmail.com")
+        out3 = card_intents.apply_pending(self.conn, self.box, mailbox="alice@gmail.com")
+        self.assertEqual(out3["applied"], 2)
+        self.assertNotIn(r"\Flagged", self.box.flags[33])
+        self.assertNotIn(r"\Flagged", self.box.flags[34])
+

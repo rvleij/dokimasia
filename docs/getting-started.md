@@ -9,7 +9,7 @@ Dokimasia supports **PostgreSQL + pgvector** as its sole database backend (bundl
 ## Prerequisites
 
 1. **Docker Engine + Docker Compose v2** (`docker compose version`).
-2. **An IMAP mailbox** with an **IMAP-only app password** (never grant SMTP send access). See [**IMAP Provider Setup**](imap-providers.md) for Mailcow/Dovecot, Fastmail, Gmail, and generic IMAP.
+2. **An IMAP mailbox** — works with standard IMAP servers (Mailcow/Dovecot, Fastmail, generic IMAP with an **IMAP-only app password**) and **Gmail / Google Workspace** (App Password). *(Not supported: **Outlook.com / Hotmail / Microsoft 365**, which require OAuth2.)* See [**IMAP Provider Setup**](imap-providers.md) for details, including the Gmail setup steps and App Password scope trade-offs.
 3. **An OpenAI-compatible LLM API key** (e.g. Ollama Cloud, OpenAI, OpenRouter, DeepInfra, or a local Ollama/vLLM server). See [**LLM Models & Provider Guide**](llm-providers.md) for recommended `[llm]` / `[investigator_llm]` setups and cost tips.
 
 ---
@@ -32,10 +32,14 @@ cd dokimasia
 Run the built-in stdlib setup helper (requires Python 3.12+; also supports `--non-interactive` flags, or `dokimasia-init` if installed) to generate `.env` (`chmod 600` with strong random PostgreSQL passwords, portal HMAC signing key, and `scrypt` portal login hash), `config/instance.toml`, and `config/mailboxes/primary.toml` (`chmod 755` directories / `chmod 644` secret-free TOML files so the non-root UID `10001` containers can read `/config` regardless of your host UID):
 
 ```bash
+# Generic / self-hosted IMAP:
 python3 -m dokimasia.init_cli
+
+# Or with the Gmail App Password preset (spam = "auto", idle_seconds = 1200, mx.google.com):
+python3 -m dokimasia.init_cli --provider gmail
 ```
 
-*(No Python 3.12 on the host? Run it via the prebuilt container image:)*
+*(See [**Gmail / Google Workspace setup**](imap-providers.md#gmail--google-workspace-app-password) to create a Google App Password. No Python 3.12 on the host? Run it via the prebuilt container image:)*
 
 ```bash
 docker run --rm -it --entrypoint python --user "$(id -u):$(id -g)" \
@@ -64,7 +68,7 @@ Before starting Docker Compose, update all three files:
    ```
    Paste the `scrypt:16384:8:1:...` output into `DOKIMASIA_PORTAL_PW_ADMIN` in `.env` (leaving the placeholder string will reject every portal login; legacy `scrypt$...` hashes remain accepted when read without Compose `$` interpolation).
 2. **`config/instance.toml`**: set `[mailboxes.primary].address`, `[instance].timezone`, `[instance].language` (`en`, `nl`, or `de`), and `[portal].auth_mode`.
-3. **`config/mailboxes/primary.toml`**: set `[imap].host`, `[imap].mailbox`, **`[imap].authserv_id`** (the exact hostname before `;` in your provider's topmost `Authentication-Results` header — otherwise SPF/DKIM/DMARC report `none/none/none`), `[folders].spam` (`[Gmail]/Spam` on Gmail, `Spam` on Fastmail), and `[llm]` (`base_url`, `model`).
+3. **`config/mailboxes/primary.toml`**: set `[imap].host`, `[imap].mailbox`, **`[imap].authserv_id`** (the exact hostname before `;` in your provider's topmost `Authentication-Results` header — otherwise SPF/DKIM/DMARC report `none/none/none`), `[folders].spam` (`"auto"` on Gmail/RFC 6154 servers, `"Spam"` on Fastmail, `"Junk"` on Mailcow; `sent` and `archive` auto-discover automatically unless overridden), and `[llm]` (`base_url`, `model`).
 
 *(Optional hardening)* To keep the writer `PGPASSWORD` completely out of the `portal` container's environment, copy only `DOKIMASIA_CARDS_PGPASSWORD`, `DOKIMASIA_CARD_SECRET`, and `DOKIMASIA_PORTAL_PW_*` into `.env.portal` (`chmod 600`) and add `DOKIMASIA_PORTAL_ENV_FILE=.env.portal` to `.env`.
 
@@ -242,7 +246,7 @@ Always roll out a new mailbox in three calm stages in `config/mailboxes/primary.
 
 1. **`mode = "dark"` (Day 1–2):** Classifies every incoming email and records everything in the portal **without touching any IMAP flags or folders**. Verify authentication headers (`SPF/DKIM/DMARC`), false-positive rate, and `authserv_id` in **Mail Stream**.
 2. **`mode = "flag_only"` (Day 3–5):** Suspicious messages receive a flag in your inbox (`$MailFlagBit*` color flag, optional Thunderbird tag, or standard `\Flagged`) and remain in `INBOX`.
-3. **`mode = "move"` (Steady state):** Dokimasia flags suspicious messages, copies high-risk threats to `AI Quarantine` (or your configured `[folders].review` folder) with Message-ID verification, and removes the inbox copy using guarded `EXPUNGE`. Your unread state (`\Seen`) is never modified.
+3. **`mode = "move"` (Steady state):** Dokimasia flags suspicious messages, copies high-risk threats to `AI Quarantine` (or your configured `[folders].review` folder) with Message-ID verification, and removes the inbox copy using single-UID `UID EXPUNGE` (`UIDPLUS`, or guarded bare `EXPUNGE`). Your unread state (`\Seen`) is never modified.
 
 After editing `config/mailboxes/primary.toml`, restart the daemon:
 
@@ -262,7 +266,7 @@ docker compose restart dokimasia
   - *Cause:* Docker Compose interpolates `$...` tokens inside `env_file` (`.env` / `.env.portal`). A legacy `scrypt$16384$8$1$<salt>$<dk>` hash has its salt or digest silently stripped whenever a hex segment starts with `a`–`f`.
   - *Fix:* Regenerate the hash with `python3 -m dokimasia.decision_access --hash-password` (which now emits Compose-safe `scrypt:16384:8:1:<salt>:<dk>` with no `$` characters), update `DOKIMASIA_PORTAL_PW_ADMIN` in `.env` (or `.env.portal`), and run `docker compose up -d portal`. (If you keep a legacy `scrypt$...` hash in a Compose `env_file`, either replace it with the colon-delimited form or escape every `$` as `$$`.)
 - **`SPF/DKIM/DMARC` shows `none/none/none` on normal incoming mail:** Your `[imap].authserv_id` in `config/mailboxes/primary.toml` does not match the exact hostname stamped in your provider's topmost `Authentication-Results` header. Check [**IMAP Provider Setup**](imap-providers.md).
-- **Flags appear as standard stars in Gmail:** Expected — Gmail IMAP does not support custom `$MailFlagBit*` keywords, so Dokimasia automatically detects `PERMANENTFLAGS` and applies standard `\Flagged`.
+- **Flags appear as standard stars in Gmail:** Expected — Gmail IMAP does not support custom `$MailFlagBit*` keywords, so Dokimasia automatically detects `PERMANENTFLAGS` and applies standard `\Flagged` while verifying PostgreSQL ledger ownership before any automated unflagging so your own Gmail stars stay intact.
 - **Container exits with `inline secret key ... is forbidden`:** Move the secret value into `.env` and reference its variable name via `*_env` in `instance.toml`.
 - **`attachment-extractor` is `unhealthy` or logs `sandbox_failed` on Ubuntu 24.04+:** `kernel.apparmor_restrict_unprivileged_userns=1` blocks nested `bwrap` under `apparmor=docker-default`. Apply the `compose.attachments-apparmor.yaml` override documented under **Step 5 → Enable Hardened Deep Attachment Sandbox** above.
 - **LLM calls fail with `output truncated at max_tokens=...` or HTTP `400` on `temperature`:** You are likely using a reasoning model with a fixed token cap or unsupported `temperature` parameter. Set `max_tokens = 0` and `temperature = "omit"` in `[investigator_llm]` (and keep a fast non-reasoning model in `[llm]`). See [**LLM Models & Provider Guide**](llm-providers.md#troubleshooting).

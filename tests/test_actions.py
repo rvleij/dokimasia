@@ -135,6 +135,45 @@ class ActionsTest(unittest.TestCase):
         self.assertIn("$DokimasiaSuspicious", removed)
         self.assertIn("$label2", removed)
 
+    def test_ledger_owned_unflag_respects_custom_keywords_and_gmail_gate(self):
+        # On custom-keyword server (supports_custom_keywords=True), ledger_owned never bypasses missing keyword.
+        self.box.supports_custom_keywords = True
+        self.box.current_flags.return_value = [r"\Flagged"]
+        res_strict = clear_dokimasia_flag(self.box, 7, ledger_owned=True)
+        self.assertFalse(res_strict["cleared"])
+        self.assertEqual(res_strict["reason"], "not_dokimasia_owned")
+        self.assertFalse(self.box.remove_flag.called)
+
+        # On Gmail (supports_custom_keywords=False), ledger_owned=False still refuses (human star).
+        self.box.supports_custom_keywords = False
+        res_human_gmail = clear_dokimasia_flag(self.box, 7, ledger_owned=False)
+        self.assertFalse(res_human_gmail["cleared"])
+        self.assertEqual(res_human_gmail["reason"], "not_dokimasia_owned")
+        self.assertFalse(self.box.remove_flag.called)
+
+        # On Gmail (supports_custom_keywords=False), ledger_owned=True clears \Flagged cleanly.
+        self.box.remove_flag.return_value = True
+        res_owned_gmail = clear_dokimasia_flag(self.box, 7, thunderbird_labels=True, ledger_owned=True)
+        self.assertTrue(res_owned_gmail["cleared"])
+        self.box.remove_flag.assert_called_once_with(7, r"\Flagged")
+
+    def test_guarded_quarantine_move_refuses_localized_gmail_forbidden_targets(self):
+        from dokimasia.actions import guarded_quarantine_move
+        for bad_target in (
+            "[Gmail]/Spam",
+            "[Gmail]/Trash",
+            "[Gmail]/Bin",
+            "[Gmail]/Prullenbak",
+            "[Gmail]/Papierkorb",
+            "[Google Mail]/Spam",
+        ):
+            with self.subTest(target=bad_target):
+                box = mock.MagicMock()
+                res = guarded_quarantine_move(box, 5, "<mid@example.org>", bad_target)
+                self.assertFalse(res["copied"])
+                self.assertEqual(res["reason"], "forbidden_target")
+                box.copy_to.assert_not_called()
+
     def test_guarded_restore_and_unflag_from_quarantine(self):
         self.box.current_flags.return_value = [r"\Flagged", "$DokimasiaPhishing"]
         self.box.remove_flag.return_value = True
