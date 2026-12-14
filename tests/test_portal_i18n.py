@@ -416,6 +416,40 @@ class PortalTrilingualLocalizationTests(unittest.TestCase):
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         self.assertLess(elapsed_ms, 200.0, f"Adversarial localization took {elapsed_ms:.1f} ms")
 
+    def test_unified_investigations_hub_trilingual(self):
+        expected = {
+            "en": ("Investigations", "Deep AI", "IBAN Receipts", "Flag Checks", "Reset"),
+            "nl": ("Onderzoeken", "Diep AI-onderzoek", "IBAN-verificaties", "Signaalcontroles", "Wis filters"),
+            "de": ("Untersuchungen", "KI-Tiefenprüfung", "IBAN-Belege", "Regelprüfungen", "Zurücksetzen"),
+        }
+        empty_data = {
+            "available": True,
+            "runs": [],
+            "counts_7d": {},
+            "pending_receipts": [{"receipt_id": 1, "mailbox": "alice@example.com", "from_addr": "a@b.example",
+                                  "iban": "NL91ABNA0417164300", "verified_domain": "b.example",
+                                  "verified_url": "https://b.example/pay", "created_at": None}],
+            "resolved_receipts": [],
+            "outbox_30d": None,
+            "quotas_7d": None,
+            "has_more": False,
+        }
+        for lang, (nav_lbl, ai_lbl, iban_lbl, flags_lbl, reset_lbl) in expected.items():
+            with i18n.use_language(lang):
+                ai_html = portal_pages.investigated(empty_data, ["alice"], "", subtab="ai")
+                iban_html = portal_pages.investigated(empty_data, ["alice"], "", subtab="iban")
+                flags_html = decision_pages.investigations([], ["nieuwe_vorm"], ["alice"], "", "nieuwe_vorm", "", 0, pending_iban=1)
+                for page_html in (ai_html, iban_html, flags_html):
+                    self.assertIn(f'aria-current="page">{nav_lbl}</a>', page_html)
+                    self.assertIn(ai_lbl, page_html)
+                    self.assertIn(iban_lbl, page_html)
+                    self.assertIn(flags_lbl, page_html)
+                    self.assertIn('<span class="sub-tab-count">1</span>', page_html)
+                    if lang in ("en", "de"):
+                        for marker in DUTCH_LEAK_MARKERS:
+                            self.assertNotIn(marker, page_html)
+                self.assertIn(reset_lbl, flags_html)
+
 
 from tests.instance_fixture import module_hooks as _inst_hooks
 setUpModule, tearDownModule = _inst_hooks()

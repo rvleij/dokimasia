@@ -619,7 +619,7 @@ class PortalAgentHarnessPgTests(DecisionFixture, unittest.TestCase):
                     self.assertTrue(inv["available"])
                     self.assertIsNone(inv["outbox_30d"])
                     inv_html = portal_pages.investigated(inv, ["alice"], "")
-                    self.assertIn("Investigated", inv_html)
+                    self.assertIn("Investigations", inv_html)
         finally:
             with self.admin.cursor() as cur:
                 cur.execute("ALTER VIEW dokimasia._hidden_sw_status RENAME TO portal_sent_watch_status")

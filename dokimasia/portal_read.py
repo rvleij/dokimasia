@@ -1254,6 +1254,23 @@ def investigated_overview(conn, labels, *, outcome: str = '', offset: int = 0, l
         }
 
 
+def pending_iban_receipt_count(conn, labels) -> int:
+    """Return ACL-scoped count of pending verified IBAN receipts (0 if migration 028 is absent)."""
+    scope = _scope(labels)
+    if not scope:
+        return 0
+    with conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
+        rows = _safe_query(
+            cur,
+            '''SELECT count(*)::int AS n
+               FROM portal_verified_iban_receipts
+               WHERE mailbox = ANY(%s) AND status = 'pending' ''',
+            (scope,),
+        )
+        return int(rows[0]['n'] or 0) if rows else 0
+
+
 def iban_receipt_mailbox(conn, labels, receipt_id: int) -> str | None:
     """Return the mailbox of receipt_id if it falls within labels' ACL scope, else None."""
     scope = _scope(labels)
