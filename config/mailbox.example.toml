@@ -19,8 +19,11 @@ poll_seconds = 10
 # Existing deployments using "AI Reviewed" continue to work when explicitly configured.
 review = "AI Quarantine"
 # Never used automatically; only an explicit human click in the portal moves mail to Junk.
-# Use "[Gmail]/Spam" for Gmail or "Spam" for Fastmail.
+# Use "auto" (resolves localized [Gmail]/Spam or \Junk via RFC 6154), "Spam" (Fastmail), or "Junk".
 spam = "Junk"
+# Optional Sent and Archive folder overrides (leave unset or "" / "auto" to discover via RFC 6154 SPECIAL-USE).
+# sent = ""
+# archive = ""
 
 [llm]
 # Any OpenAI-compatible Chat Completions endpoint (OpenAI, Ollama Cloud, DeepInfra, OpenRouter, LiteLLM, local Ollama).
