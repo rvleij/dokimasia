@@ -218,7 +218,7 @@ topic = "my-private-dokimasia-topic"   # or topic_env = "DOKIMASIA_NTFY_TOPIC_PR
 docker compose restart ops
 ```
 
-To defer non-urgent overnight push notifications into a single morning summary while keeping urgent Class-1 alerts immediate, see [**Quiet Hours (`docs/decision-quiet-hours.md`)**](decision-quiet-hours.md).
+To defer non-urgent overnight push notifications into a single morning summary while keeping urgent Class-1 alerts immediate, see [**Quiet Hours (`docs/decision-quiet-hours.md`)**](decision-quiet-hours.md). For native Android & iOS Companion App alerts with 1-tap decision links via Home Assistant (standalone or alongside Matrix/ntfy), see [**Home Assistant Alerts (`docs/home-assistant.md`)**](home-assistant.md).
 
 ### Connect a Personal Agent via A2A (Optional)
 

@@ -1800,73 +1800,15 @@ def _investigator_detail_panel(inv: dict | None) -> str:
     )
 
 
-def investigated(
-    data: dict,
-    labels,
-    selected: str,
+def _render_iban_receipts_panels(
+    pending_receipts,
+    resolved_receipts,
     *,
-    outcome: str = '',
-    page_num: int = 0,
     csrf_token: str = '',
     writable: bool = False,
     writable_mailboxes=None,
-    notice: str = '',
-) -> str:
+) -> list[str]:
     from . import bills as _bills, i18n
-    title = i18n.t('portal.investigated.title')
-    content = [_mailbox_switcher(labels, selected, weergave='onderzocht', uitkomst=outcome)]
-    if not data.get('available'):
-        content.append(f'<section class="panel"><p>{escape(i18n.t("portal.investigated.unavailable"))}</p></section>')
-        return dp.page(title, ''.join(content), wide=True, selected=selected, active_tab='onderzocht')
-
-    if notice in _INVESTIGATOR_NOTICES:
-        content.append(
-            f'<section class="panel outcome" role="status"><p>{escape(i18n.t(f"portal.investigated.notice.{notice}"))}</p></section>'
-        )
-
-    counts_7d = data.get('counts_7d') or {}
-    tot7 = sum(int(v or 0) for v in counts_7d.values())
-    cleared7 = int(counts_7d.get('soft_clear') or 0) + int(counts_7d.get('iban_verified_clear') or 0)
-    upgraded7 = int(counts_7d.get('upgrade') or 0)
-    pending_receipts = data.get('pending_receipts') or []
-    resolved_receipts = data.get('resolved_receipts') or []
-
-    tiles = [
-        f'<div class="panel status-tile"><strong>{escape(i18n.t("portal.investigated.tile.total"))}</strong><span class="metric">{tot7}</span><small>{escape(i18n.t("portal.investigated.tile.total_sub"))}</small></div>',
-        f'<div class="panel status-tile"><strong>{escape(i18n.t("portal.investigated.tile.cleared"))}</strong><span class="metric">{cleared7}</span><small>{escape(i18n.t("portal.investigated.tile.cleared_sub"))}</small></div>',
-        f'<div class="panel status-tile"><strong>{escape(i18n.t("portal.investigated.tile.upgraded"))}</strong><span class="metric">{upgraded7}</span><small>{escape(i18n.t("portal.investigated.tile.upgraded_sub"))}</small></div>',
-        f'<div class="panel status-tile"><strong>{escape(i18n.t("portal.investigated.tile.receipts"))}</strong><span class="metric">{len(pending_receipts)}</span><small>{escape(i18n.t("portal.investigated.tile.receipts_sub"))}</small></div>',
-    ]
-    content.append('<div class="status-grid">' + ''.join(tiles) + '</div>')
-
-    # Compact Outbox & External Tool Telemetry strip (when SQL 030 views present & non-empty)
-    ob30 = data.get('outbox_30d')
-    q7 = data.get('quotas_7d')
-    tel_bits = []
-    if isinstance(ob30, dict) and any(int(ob30.get(k) or 0) > 0 for k in ('applied', 'skipped', 'queued', 'fallback')):
-        tel_bits.append(escape(i18n.t(
-            'portal.investigated.outbox_summary',
-            applied=int(ob30.get('applied') or 0),
-            skipped=int(ob30.get('skipped') or 0),
-            queued=int(ob30.get('queued') or 0),
-            fallback=int(ob30.get('fallback') or 0),
-        )))
-    if isinstance(q7, dict) and any(int(q7.get(k) or 0) > 0 for k in ('passive', 'web', 'a2a')):
-        tel_bits.append(escape(i18n.t(
-            'portal.investigated.quota_summary',
-            passive=int(q7.get('passive') or 0),
-            web=int(q7.get('web') or 0),
-            a2a=int(q7.get('a2a') or 0),
-        )))
-    if tel_bits:
-        content.append(
-            f'<section class="panel harness-strip" aria-label="{escape(i18n.t("portal.investigated.telemetry_heading"))}">'
-            f'<div class="harness-strip-items"><strong>{escape(i18n.t("portal.investigated.telemetry_heading"))}</strong>'
-            + ''.join(f'<span class="muted">{b}</span>' for b in tel_bits)
-            + '</div></section>'
-        )
-
-    # Pending Verified IBAN Receipts panel
     writable_set = (
         {str(m).strip().lower() for m in writable_mailboxes}
         if writable_mailboxes is not None else None
@@ -1909,10 +1851,15 @@ def investigated(
             f'{actions_html}'
             '</div></li>'
         )
-    receipts_body = (
+    pending_body = (
         '<ul class="rows">' + ''.join(receipt_items) + '</ul>'
         if receipt_items else f'<p class="muted">{escape(i18n.t("portal.investigated.receipts_empty"))}</p>'
     )
+    panels = [
+        f'<section class="panel"><h2>{escape(i18n.t("portal.investigated.receipts_heading"))}</h2>'
+        f'<p class="muted">{escape(i18n.t("portal.investigated.receipts_note"))}</p>'
+        f'{pending_body}</section>'
+    ]
     if resolved_receipts:
         res_items = []
         for rec in resolved_receipts:
@@ -1925,15 +1872,108 @@ def investigated(
                 f'<span class="row-meta">{dp.label(rec["mailbox"])} · {resolved_ts}</span>'
                 '</div></li>'
             )
-        receipts_body += (
-            f'<details style="margin-top:.75rem"><summary>{escape(i18n.t("portal.investigated.receipts_resolved", n=len(resolved_receipts)))}</summary>'
-            '<ul class="rows">' + ''.join(res_items) + '</ul></details>'
+        panels.append(
+            f'<section class="panel"><h2>{escape(i18n.t("portal.investigated.receipts_resolved", n=len(resolved_receipts)))}</h2>'
+            '<ul class="rows">' + ''.join(res_items) + '</ul></section>'
         )
-    content.append(
-        f'<section class="panel"><h2>{escape(i18n.t("portal.investigated.receipts_heading"))}</h2>'
-        f'<p class="muted">{escape(i18n.t("portal.investigated.receipts_note"))}</p>'
-        f'{receipts_body}</section>'
-    )
+    return panels
+
+
+def investigated(
+    data: dict,
+    labels,
+    selected: str,
+    *,
+    subtab: str = 'ai',
+    outcome: str = '',
+    page_num: int = 0,
+    csrf_token: str = '',
+    writable: bool = False,
+    writable_mailboxes=None,
+    notice: str = '',
+) -> str:
+    from . import i18n
+    active_subtab = 'iban' if subtab == 'iban' else 'ai'
+    title = i18n.t('nav.investigations')
+    pending_receipts = data.get('pending_receipts') or []
+    resolved_receipts = data.get('resolved_receipts') or []
+
+    if active_subtab == 'iban':
+        mb_href_fn = lambda k: dp._url('/', weergave='onderzocht', tab='iban', mailbox=k)
+    else:
+        mb_href_fn = lambda k: dp._url('/', weergave='onderzocht', mailbox=k, uitkomst=outcome)
+
+    content = [
+        dp.investigations_header(
+            labels,
+            selected,
+            active_subtab=active_subtab,
+            pending_iban=len(pending_receipts),
+            mailbox_href_fn=mb_href_fn,
+        )
+    ]
+    if not data.get('available'):
+        content.append(f'<section class="panel"><p>{escape(i18n.t("portal.investigated.unavailable"))}</p></section>')
+        return dp.page(title, ''.join(content), wide=True, selected=selected, active_tab='onderzocht')
+
+    if notice in _INVESTIGATOR_NOTICES:
+        content.append(
+            f'<section class="panel outcome" role="status"><p>{escape(i18n.t(f"portal.investigated.notice.{notice}"))}</p></section>'
+        )
+
+    if active_subtab == 'iban':
+        content.extend(
+            _render_iban_receipts_panels(
+                pending_receipts,
+                resolved_receipts,
+                csrf_token=csrf_token,
+                writable=writable,
+                writable_mailboxes=writable_mailboxes,
+            )
+        )
+        return dp.page(title, ''.join(content), wide=True, selected=selected, active_tab='onderzocht')
+
+    counts_7d = data.get('counts_7d') or {}
+    tot7 = sum(int(v or 0) for v in counts_7d.values())
+    cleared7 = int(counts_7d.get('soft_clear') or 0) + int(counts_7d.get('iban_verified_clear') or 0)
+    upgraded7 = int(counts_7d.get('upgrade') or 0)
+
+    iban_href = dp._url('/', weergave='onderzocht', tab='iban', mailbox=selected)
+    iban_tile_cls = 'panel status-tile is-alert' if pending_receipts else 'panel status-tile'
+    tiles = [
+        f'<div class="panel status-tile"><strong>{escape(i18n.t("portal.investigated.tile.total"))}</strong><span class="metric">{tot7}</span><small>{escape(i18n.t("portal.investigated.tile.total_sub"))}</small></div>',
+        f'<div class="panel status-tile"><strong>{escape(i18n.t("portal.investigated.tile.cleared"))}</strong><span class="metric">{cleared7}</span><small>{escape(i18n.t("portal.investigated.tile.cleared_sub"))}</small></div>',
+        f'<div class="panel status-tile"><strong>{escape(i18n.t("portal.investigated.tile.upgraded"))}</strong><span class="metric">{upgraded7}</span><small>{escape(i18n.t("portal.investigated.tile.upgraded_sub"))}</small></div>',
+        f'<a class="{iban_tile_cls}" href="{iban_href}"><strong>{escape(i18n.t("portal.investigated.tile.receipts"))}</strong><span class="metric">{len(pending_receipts)}</span><small>{escape(i18n.t("portal.investigated.tile.receipts_sub"))}</small></a>',
+    ]
+    content.append('<div class="status-grid">' + ''.join(tiles) + '</div>')
+
+    # Compact Outbox & External Tool Telemetry strip (when SQL 030 views present & non-empty)
+    ob30 = data.get('outbox_30d')
+    q7 = data.get('quotas_7d')
+    tel_bits = []
+    if isinstance(ob30, dict) and any(int(ob30.get(k) or 0) > 0 for k in ('applied', 'skipped', 'queued', 'fallback')):
+        tel_bits.append(escape(i18n.t(
+            'portal.investigated.outbox_summary',
+            applied=int(ob30.get('applied') or 0),
+            skipped=int(ob30.get('skipped') or 0),
+            queued=int(ob30.get('queued') or 0),
+            fallback=int(ob30.get('fallback') or 0),
+        )))
+    if isinstance(q7, dict) and any(int(q7.get(k) or 0) > 0 for k in ('passive', 'web', 'a2a')):
+        tel_bits.append(escape(i18n.t(
+            'portal.investigated.quota_summary',
+            passive=int(q7.get('passive') or 0),
+            web=int(q7.get('web') or 0),
+            a2a=int(q7.get('a2a') or 0),
+        )))
+    if tel_bits:
+        content.append(
+            f'<section class="panel harness-strip" aria-label="{escape(i18n.t("portal.investigated.telemetry_heading"))}">'
+            f'<div class="harness-strip-items"><strong>{escape(i18n.t("portal.investigated.telemetry_heading"))}</strong>'
+            + ''.join(f'<span class="muted">{b}</span>' for b in tel_bits)
+            + '</div></section>'
+        )
 
     # Filter pills for investigator outcomes
     pills = []

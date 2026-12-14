@@ -120,20 +120,21 @@ class DecisionHTTP(DecisionFixture, unittest.TestCase):
                           SELECT extract(epoch FROM now()),mailbox,message_id,from_addr,'queued'
                           FROM mail WHERE mailbox=%s AND uidvalidity=17 AND uid=%s""", (box, uid))
 
-    def assert_portal_nav(self, body, overview, investigations, *, research=False, active_tab=None,
+    def assert_portal_nav(self, body, overview, investigations=None, *, research=False, active_tab=None,
                           selected='', crumb=None):
         tab = active_tab or ('investigations' if research else 'overview')
         mb_q = f'&amp;mailbox={selected}' if selected else ''
         stream = f'/?weergave=mailstroom{mb_q}'
         learning = f'/?weergave=leren{mb_q}'
         stats = f'/?weergave=statistiek{mb_q}'
-        investigated = f'/?weergave=onderzocht{mb_q}'
+        inv_href = investigations if investigations is not None else f'/?weergave=onderzocht{mb_q}'
         trail = ''
         if crumb:
             parent, href, child = crumb
             trail = (f'<p class="trail"><a href="{href}" aria-label="Terug naar {parent}">{parent}</a>'
                      f'<span aria-hidden="true">›</span><span>{child}</span></p>')
         current = ' aria-current="page"'
+        inv_active = tab in ('onderzocht', 'investigations')
         lang_switch = (
             '<div class="lang-switch" role="group" aria-label="Taal">'
             '<a href="/language?lang=en">EN</a>'
@@ -150,11 +151,10 @@ class DecisionHTTP(DecisionFixture, unittest.TestCase):
             f'<div class="tabs">'
             f'<a href="{overview}"{current if tab == "overview" else ""}>Overzicht</a>'
             f'<a href="{stream}"{current if tab == "mailstroom" else ""}>Mailstroom</a>'
-            f'<a href="{investigated}"{current if tab == "onderzocht" else ""}>Onderzocht</a>'
+            f'<a href="{inv_href}"{current if inv_active else ""}>Onderzoeken</a>'
             f'<span class="nav-divider" aria-hidden="true"></span>'
             f'<a href="{learning}"{current if tab == "leren" else ""}>Afzenders &amp; Leren</a>'
             f'<a href="{stats}"{current if tab == "statistiek" else ""}>Statistiek</a>'
-            f'<a href="{investigations}"{current if tab == "investigations" else ""}>Onderzoeken</a>'
             f'<a href="{status_href}"{current if tab == "status" else ""}>Status</a>'
             f'</div>{lang_switch}</div>{trail}</nav></header>'
         )
@@ -167,19 +167,20 @@ class DecisionHTTP(DecisionFixture, unittest.TestCase):
     def test_shared_portal_navigation_on_every_route(self):
         ident = self.mail()
         path = f'/decisions/{ident}'
-        for route, overview, research_href, sel, crumb in (
-            ('/', '/', '/?onderzoek=1', '', None),
-            ('/?mailbox=child1', '/?mailbox=child1', '/?onderzoek=1&amp;mailbox=child1', 'child1', None),
-            (path, '/#pending', '/?onderzoek=1', '', ('Overzicht', '/#pending', 'Beslissing')),
-            (f'{path}?confirm=review_self', '/#pending', '/?onderzoek=1', '', ('Overzicht', '/#pending', 'Keuze bevestigen')),
+        for route, overview, inv_href, sel, crumb in (
+            ('/', '/', '/?weergave=onderzocht', '', None),
+            ('/?mailbox=child1', '/?mailbox=child1', '/?weergave=onderzocht&amp;mailbox=child1', 'child1', None),
+            (path, '/#pending', '/?weergave=onderzocht', '', ('Overzicht', '/#pending', 'Beslissing')),
+            (f'{path}?confirm=review_self', '/#pending', '/?weergave=onderzocht', '', ('Overzicht', '/#pending', 'Keuze bevestigen')),
         ):
             with self.subTest(route=route):
                 status, _, body = self.request(route)
                 self.assertEqual(status, 200)
-                self.assert_portal_nav(body, overview, research_href, selected=sel, crumb=crumb)
+                self.assert_portal_nav(body, overview, inv_href, selected=sel, crumb=crumb)
         for route, tab in (
             ('/?weergave=mailstroom', 'mailstroom'),
             ('/?weergave=onderzocht', 'onderzocht'),
+            ('/?weergave=onderzocht&tab=iban', 'onderzocht'),
             ('/?weergave=leren', 'leren'),
             ('/?weergave=statistiek', 'statistiek'),
             ('/?weergave=status', 'status'),
@@ -187,18 +188,21 @@ class DecisionHTTP(DecisionFixture, unittest.TestCase):
             with self.subTest(route=route):
                 status, _, body = self.request(route)
                 self.assertEqual(status, 200)
-                self.assert_portal_nav(body, '/', '/?onderzoek=1', active_tab=tab)
+                self.assert_portal_nav(body, '/', '/?weergave=onderzocht', active_tab=tab)
+        for bad_route in ('/?weergave=onderzocht&tab=bogus', '/?weergave=onderzocht&tab=iban&uitkomst=upgrade'):
+            with self.subTest(bad_route=bad_route):
+                self.assertEqual(self.request(bad_route)[0], 404)
         with self.subTest(route='/?onderzoek=1'):
             pass  # schema already installed by 001-baseline.sql
             status, _, body = self.request('/?onderzoek=1')
             self.assertEqual(status, 200)
-            self.assert_portal_nav(body, '/', '/?onderzoek=1', research=True)
+            self.assert_portal_nav(body, '/', '/?weergave=onderzocht', research=True)
         with self.subTest(route='receipt via POST redirect'):
             status, headers, _ = self.submit(ident, *self.form(ident, NO_LEARN)[:2])
             self.assertEqual((status, headers['Location']), (303, path))
             status, _, body = self.request(headers['Location'])
             self.assertEqual(status, 200)
-            self.assert_portal_nav(body, '/#receipts', '/?onderzoek=1',
+            self.assert_portal_nav(body, '/#receipts', '/?weergave=onderzocht',
                                    crumb=('Overzicht', '/#receipts', 'Ontvangstbewijs'))
 
     def test_navigation_roundtrip_to_filtered_partner_overview(self):
