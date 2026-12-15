@@ -1,127 +1,47 @@
-# Component Integrity — Attested Operator Release Contract
+# Component Integrity — Attested Operator Release Flow
 
-> **Scope:** The default open-source Dokimasia stack ([`compose.yaml`](../compose.yaml)) runs without Docker socket access and uses prebuilt GHCR images. This contract governs optional **attested operator deployments** (`--profile operator`) running `dokimasia.integrity`, `scripts/dokimasia-release.py`, and the independent deploy-watch supervisor (`scripts/dokimasia-deploy-watch.py`).
+> **Scope:** The default open-source Dokimasia stack ([`compose.yaml`](../compose.yaml)) runs without Docker socket access using prebuilt GHCR images. This document describes optional **attested operator deployments** (`--profile operator`) using `python -m dokimasia.integrity`, `scripts/dokimasia-release.py`, and the independent deploy-watch supervisor (`scripts/dokimasia-deploy-watch.py`).
 
-## Evidence & Audit
+## Evidence & Audit Trail
 
-`python -m dokimasia.integrity check --dry-run --json` writes nothing.
-Normal checks persist only `/state/integrity.json`. Registered-but-absent runtime
-files are null entries; unreadable files, unresolved modules, missing source,
-invalid history, and missing image evidence are `unproven` (exit `1`).
-A component-external source edit cannot change a daemon manifest.
+`python -m dokimasia.integrity check --dry-run --json` checks runtime files without writing anything. Normal runs write only `/state/integrity.json`. Missing registered files, unreadable code, unresolved runtime imports, invalid release journals, or missing image labels report `unproven` (exit `1`). Changes to unrelated non-runtime files do not alter application component manifests.
 
-The historical `deployment-expected.json` and `deployment-expected-history.jsonl`
-are an audit pair:
-- `correct` appends an administrative invalidity event addressed by the original record's canonical SHA-256. It neither deletes nor supersedes the record.
-- `observe` appends current image/container/start identity with `hold=false`; it is **not** a rollback pin and does not block a subsequent authorized release.
-- The original JSON stays byte-identical during both operations. Missing or corrupt history fails closed. An already-corrected record cannot be replayed as a hold.
-- `record` is reserved for explicit planned rollback pins; these remain degraded if runtime source is behind, never silently green.
+The `deployment-expected.json` file and `deployment-expected-history.jsonl` journal work as an audit pair:
+- `correct` appends an administrative invalidation event referencing the original record's SHA-256 without deleting or overwriting prior history.
+- `observe` logs the currently running image, container ID, and start timestamp as a non-blocking observation without creating a rollback pin or blocking valid future releases.
+- The original expectation file stays byte-identical during both operations. Missing or corrupted journal history fails closed, and an invalidated record cannot be replayed.
+- `record` is reserved for planned rollback pins, which intentionally remain degraded whenever running code trails behind rather than turning silently green.
 
-All three writing commands require `--expect-image-id sha256:<64 hex>` and
-`--expect-container-id <64 hex>`, including preview. Apply refuses stale intent;
-it inspects before collection and again before persistence. Collection executes by
-immutable container ID and compares ID, image, and start timestamp afterwards.
+All write commands validate `--expect-image-id sha256:<64 hex>` and `--expect-container-id <64 hex>` (including previews) and refuse stale targets by checking immutable container identities both before and after persistence.
 
-All authorized deployment lifecycle operations and record applies must hold the
-same cooperative lock as `deploy-watch` (`watch.lock`, configurable via
-`DOKIMASIA_DEPLOY_LOCK` for offline tests). The CLI opens the pre-existing lock
-read-only, acquires `LOCK_EX`, validates expected identity before creating its
-own lock/state, then holds both through persistence. This is cooperative
-serialization: raw Docker access bypassing this contract is root-equivalent and
-cannot be made transactional with a filesystem by this CLI. Do not start
-competing rollout workers or run ad-hoc Docker lifecycle commands. An interrupted
-two-file pin write surfaces as a loud history/active mismatch rather than being
-silently repaired; preserve evidence and perform explicit administrative
-reconciliation.
+All release lifecycle commands share the same cooperative lock (`watch.lock`, overridden via `DOKIMASIA_DEPLOY_LOCK` for offline tests) as `deploy-watch`. Holding the shared lock serializes authorized updates; never start competing rollouts or run manual Docker lifecycle changes during an attested cutover. An interrupted state write surfaces loudly as a history mismatch rather than repairing silently — inspect evidence and reconcile explicitly.
 
 ## Uniform Release Policy
 
-All managed application units share a single release lane. Full checks report red
-with `release-image-mismatch` if their live immutable image IDs differ, even when
-individual component source hashes match. PostgreSQL is excluded (digest-pinned
-separately). An explicit `--unit` check is a diagnostic subset, not release
-acceptance; acceptance always uses the full check. A rolling cutover is
-intentionally transiently red — never suppress that by altering holds, `RED`,
-watch settings, or watermarks.
+All managed application containers share one synchronized release lane. Full integrity checks report red (`release-image-mismatch`) if live container image digests differ across units, even when individual source file hashes match (PostgreSQL stays independently digest-pinned). Using `--unit` restricts diagnostics to a single container and is never sufficient for release sign-off; full acceptance checks every unit together. Brief red status during an active rolling cutover is expected — never silence it by altering holds, alert state, supervisor settings, or watermarks.
 
-Each application service uses the same `dokimasia:deploy-YYYYMMDD-<source sha>`
-tag in the operator Compose stack while preserving the separately digest-pinned
-PostgreSQL image. Build from a committed `git archive` source tree, compute the
-`MANIFEST_*` build arguments from that exact tree, attach revision/manifest
-labels, test the image offline, and only then cut over `ops`, `status`,
-`watchdog`, `portal`, and each mailbox daemon. Preserve per-user UIDs, env-file
-paths, config/state mounts, and container hardening. Verify image identity, HTTP
-health, post-start `mode=move` polls, and non-destructive tripwire evidence at
-each step. Retain rollback snapshots, release timestamps, and transition evidence.
+All application containers share the same release tag (`dokimasia:deploy-YYYYMMDD-<source sha>`) alongside the pinned PostgreSQL image. Build from a clean Git archive, pass all build manifest arguments and commit revision labels, verify non-root container tests offline, and cut over `ops`, `status`, `watchdog`, `portal`, and each mailbox worker in order while preserving UIDs, env files, mounts, and container hardening. Confirm live image identity, HTTP `/healthz`, active `mode=move` polling, and zero unexpected restarts at each step.
 
 ## Append-Only Supervisor Authorization
 
-`watch-settings.new_image` is a protected legacy pin and is not edited for normal
-releases. The supervisor receives `DOKIMASIA_RELEASE_HISTORY` pointing at the
-append-only `release-history.jsonl` journal. Initialize this journal **once** as
-an empty, operator-owned file before activation; never truncate or recreate it on
-retries. Missing, unreadable, partial, or invalid journals fail closed. An empty
-journal preserves the original image guard (no authorization means no new image).
+Normal releases never modify legacy pin settings directly; instead, the deploy-watch supervisor reads an append-only `release-history.jsonl` journal (pointed to by `DOKIMASIA_RELEASE_HISTORY`). Initialize this journal once as an empty operator-owned file before enabling supervision and never truncate or recreate it on retries. Missing or malformed journals fail closed, preserving the active image guard.
 
 Operator workflow:
 1. `python3 scripts/dokimasia-release.py preview --tag <RELEASE> --evidence <ABSOLUTE_TEST_REPORT> > plan.json`
 2. `python3 scripts/dokimasia-release.py authorize --plan plan.json`
 3. `python3 scripts/dokimasia-release.py apply --user <MAILBOX>` for each configured mailbox.
 
-`preview` captures full old/new image IDs, revision, release tag, preconditions,
-evidence, owner, shared lock, and all live mailbox container identities.
-`authorize` rechecks those exact identities under the shared `watch.lock`.
-`apply` rechecks each original identity under the same lock and holds it through
-Compose cutover, healthy/`restarts=0`, post-start `mode=move` poll, mounted-config
-evidence, and final identity/health reinspection. The grant alone never permits
-new images to the supervisor; a successful `apply` appends one consume event per
-mailbox, after which **only** the new image is valid for that mailbox. Duplicate
-applies and overlapping grants before exhaustion are refused. All records are
-appended, `fsync`-ed, hash-chained, and replay-validated without modifying
-settings, `RED`, configs, or watermarks.
+`preview` captures old and new image digests, commit revision, tag, evidence, and live mailbox container IDs. `authorize` re-verifies identities under `watch.lock`. `apply` holds `watch.lock` through container recreation, container health (`restarts=0`), active `mode=move` polling, mounted-config validation, and final identity checks, then `fsync`s a single chained consume event per mailbox so **only** the new image is authorized going forward. Duplicate applies or overlapping grants are refused.
 
-An interrupted cutover before consumption remains red (legacy expectation) rather
-than silently permitting the transition. Preserve evidence and use supervisor
-rollback or explicit operator reconciliation — never edit the journal manually.
-The journal authorizes images only; mail safety invariants (`COPY` == `MOVE`,
-ownership checks) and the independent silence watchdog remain active. Rolling
-uniformity stays red until every managed application unit runs the new release image.
+If a rollout interrupts before completion, keep audit history intact and recover through supervisor rollback or explicit reconciliation rather than editing journal files by hand. Journal checks govern container images only; core IMAP safety invariants and silence monitoring stay enforced continuously, and full cluster checks remain red until every unit runs the new release image.
 
 ## Optional Release Overlays
 
-[`deploy/release-overlays.json`](../deploy/release-overlays.json) is the single
-activation policy for the attested operator release route (currently
-`{"attachments": true}`). Set `"attachments": false` explicitly for an
-extraction-disabled release; missing, unknown, or non-boolean policy values fail
-closed rather than falling back implicitly to base-only. This policy does not
-change the safety supervisor's deliberate base-only rollback, and the operator CLI
-refuses to reactivate extraction automatically on a daemon whose runtime opt-in
-was removed by a safety rollback.
+[`deploy/release-overlays.json`](../deploy/release-overlays.json) controls optional overlays on attested operator releases (for example `{"attachments": true}`). Set `"attachments": false` explicitly when running without the attachment extractor — missing or non-boolean settings fail closed rather than silently falling back. If a supervisor safety rollback drops extraction, automated release tools refuse to re-enable extraction until you explicitly opt in again.
 
-Release previews record `compose.attachments`, ordered `compose.files`, and
-SHA-256 digests of the selected Compose files plus activation policy. `authorize`
-and `apply` refuse policy or file drift and reject historical plans lacking this
-selection while keeping older journal entries replayable. Before cutover, the
-merged Compose config must contain the shared `attachment-extractor` with its
-sandbox boundaries and each daemon's opt-in env var plus read-only channel mount.
-An active but absent/unhealthy extractor fails closed rather than starting an
-unverified service; the shared extractor is not recreated by daemon cutovers
-(`--no-deps`).
+Release previews bind the attachment policy, ordered Compose file list, and file SHA-256 digests so `authorize` and `apply` fail closed on configuration drift. Before cutover, the combined Compose configuration must include `attachment-extractor` with full offline sandbox isolation alongside each daemon's opt-in variable and read-only IPC mount (`--no-deps` avoids recreating the shared extractor per mailbox). Disabled releases verify that no leftover extraction opt-in or mount remains.
 
-After cutover, verification checks daemon opt-in, the read-only `tmpfs` volume
-shared with the healthy extractor, and final daemon identity/health, recording
-runtime overlay evidence in the consume proof. Disabled releases report
-`attachments=false` with no attachment overlay and reject leftover runtime opt-in
-or channel mounts.
-
-Any cutover or verification failure immediately recreates the previous immutable
-image and previous extraction setting under the same watch lock. The previous
-resolved Compose config is held in memory and written only to a temporary `0600`
-file for rollback (automatically removed and never printed because it includes
-resolved env-file secrets). Rollback itself verifies health, polling, and feature
-state; a rollback failure stays loud, and no consume event is appended for a
-rejected cutover. Abrupt process or host termination still relies on the
-independent supervisor.
+On any cutover or post-start verification failure, rollback restores the prior immutable image and extraction policy automatically under `watch.lock`, using an ephemeral `0600` resolved config file removed immediately after rollback without printing resolved secrets.
 
 ## Verification Tests
 

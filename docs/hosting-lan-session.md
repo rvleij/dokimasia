@@ -1,10 +1,10 @@
 # Hosting the Dokimasia Portal on a LAN or VPN (`basic_session`)
 
-`basic_session` provides built-in password authentication using Python's stdlib `hashlib.scrypt` and HMAC-SHA256 signed `HttpOnly` session cookies—no external identity provider (Authentik/Authelia) required.
+`basic_session` provides built-in password authentication backed by `scrypt` password hashing and signed `HttpOnly` session cookies — no external identity provider (Authentik/Authelia) required.
 
 ## 1. Generate `scrypt` Password Hashes
 
-Never place plaintext passwords or password hashes inside `instance.toml`. Generate hashes with Dokimasia's built-in helper and store them in your `chmod 600` secrets file:
+Never place plaintext passwords or hashes inside `instance.toml`. Generate password hashes using Dokimasia's password-hashing helper and place them in your `chmod 600` secrets file:
 
 ```bash
 python3 -m dokimasia.decision_access --hash-password
@@ -50,10 +50,10 @@ mailboxes = ["bob"]
 
 ## 3. Single-User Localhost Option (`local_single_user`)
 
-For strictly local, single-user access on `127.0.0.1` (no reverse proxy, no LAN exposure), you can opt in to `auth_mode = "local_single_user"` with `bind = "127.0.0.1"` and exactly one `[portal.principals.<name>]` entry. Dokimasia refuses non-loopback binds, requires a loopback `Host` header (`localhost`, `127.0.0.1`, or `[::1]` to block DNS rebinding), and rejects any request carrying proxy forwarding headers (`X-Forwarded-For`, `Forwarded`, `X-Real-IP`).
+For strictly local access on `127.0.0.1` (no reverse proxy, no LAN exposure), you can select `auth_mode = "local_single_user"` with `bind = "127.0.0.1"` and exactly one `[portal.principals.<name>]` entry. The portal refuses non-loopback bindings, requires a loopback `Host` header (`localhost`, `127.0.0.1`, or `[::1]` to defend against DNS rebinding), and rejects requests carrying proxy forwarding headers (`X-Forwarded-For`, `Forwarded`, `X-Real-IP`).
 
 ## Security Guarantees
 
-- `GET /login` issues a signed login-CSRF cookie (`SameSite=Strict`); `POST /login` verifies Origin + CSRF + `scrypt` hash in constant time (with dummy `scrypt` work for unknown usernames) and rate-limits repeated failures by socket peer IP (`429 Too Many Requests`). Note: if `basic_session` is placed behind a single TLS reverse proxy, all clients share that proxy's peer-IP rate-limit bucket because `X-Forwarded-For` is intentionally not trusted.
-- `POST /logout` requires same-origin verification and clears the session and CSRF cookies (`Max-Age=0`). Rotating a user's `scrypt` hash in `secrets.env` immediately invalidates their existing session cookies.
-- When `public_url` uses `https://`, cookies automatically upgrade to `__Host-*` with `Secure`.
+- `GET /login` sets a signed login-CSRF cookie (`SameSite=Strict`); `POST /login` validates Origin, CSRF token, and the `scrypt` password hash in constant time (running equivalent dummy work for unknown logins) while rate-limiting repeated failures per client IP (`429 Too Many Requests`). Note: when placing `basic_session` behind a single TLS reverse proxy, clients share that proxy's source-IP rate-limit bucket because `X-Forwarded-For` is intentionally ignored.
+- `POST /logout` requires same-origin verification and clears both session and CSRF cookies (`Max-Age=0`). Rotating a user's `scrypt` hash in `secrets.env` immediately invalidates their active session cookies.
+- When `public_url` uses `https://`, cookies automatically use the `__Host-` prefix with `Secure`.

@@ -37,11 +37,11 @@ mailboxes = ["bob"]
 tailscale serve --bg http://127.0.0.1:8793
 ```
 
-`tailscale serve` terminates TLS on `https://<node>.<tailnet>.ts.net`, strips any client-supplied `Tailscale-User-*` headers, injects the verified `Tailscale-User-Login` identity, and forwards only over loopback.
+`tailscale serve` terminates TLS on `https://<node>.<tailnet>.ts.net`, strips any client-supplied `Tailscale-User-*` headers, injects the verified `Tailscale-User-Login` identity, and forwards traffic only over loopback.
 
 ## Security Guarantees
 
 - Requests from any peer IP outside `trusted_proxy_ips` are rejected with HTTP `401`.
 - Duplicate or malformed `Tailscale-User-Login` headers are rejected fail-closed.
-- `Tailscale-User-Login` is matched case-insensitively against `[portal.principals.<name>].login`; unknown tailnet users receive empty mailbox scope (HTTP `404` on portal pages, `403` on `/__p0/scope` and `/brand/`).
-- Cookies automatically use `__Host-*` with `Secure; HttpOnly; SameSite=Strict`.
+- `Tailscale-User-Login` is matched case-insensitively against `[portal.principals.<name>].login`; unrecognized tailnet users receive empty mailbox access (HTTP `404` on portal pages and `403` on scoped API routes).
+- Session and CSRF cookies automatically use `__Host-*` with `Secure; HttpOnly; SameSite=Strict`.
