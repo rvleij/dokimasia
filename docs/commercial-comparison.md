@@ -1,6 +1,6 @@
 # Dokimasia vs. Commercial Email Security Solutions
 
-**Baseline:** Dokimasia `v2026.12.3` (Deterministic Rules + Behavioral Profiling v2 + Scoped Multi-Domain Trust + Async Reasoning Investigator Harness + Granular Offline Sandbox with Tesseract OCR + Outbound `Sent` Watch + PostgreSQL/pgvector Schema [`001-baseline.sql`](../deploy/sql/001-baseline.sql)–[`005-portal-v2-observability.sql`](../deploy/sql/005-portal-v2-observability.sql))  
+**Baseline:** Dokimasia `v2026.12.4` (Deterministic Rules + Behavioral Profiling v2 + Scoped Multi-Domain Trust + Async Reasoning Investigator Harness + Granular Offline Sandbox with Tesseract OCR + Outbound `Sent` Watch + PostgreSQL/pgvector Schema [`001-baseline.sql`](../deploy/sql/001-baseline.sql)–[`005-portal-v2-observability.sql`](../deploy/sql/005-portal-v2-observability.sql))  
 **Market Benchmark (2026):** Commercial Integrated Cloud Email Security (ICES) platforms — **Abnormal AI**, **Darktrace/Email**, **Cisco (Armorblox)**, and **Sublime Security** — alongside Secure Email Gateways (SEGs) such as **Proofpoint**, **Mimecast**, and **Microsoft Defender for Office 365 (MDO)**.
 
 This document provides an up-to-date comparison of what Dokimasia implements in the public repository, where it reaches functional parity with commercial ICES platforms, where it holds structural advantages, and where multi-tenant commercial platforms still lead — distinguishing **intentional self-hosted trade-offs** from **remaining self-hosted roadmap gaps**.
