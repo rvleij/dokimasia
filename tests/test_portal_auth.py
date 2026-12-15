@@ -303,8 +303,8 @@ mailboxes = ["alice"]
             # POST /iban-receipts/1 rejects bad origin and bad CSRF with localized pages
             iban_form = urllib.parse.urlencode({"action": "anchor", "csrf": "bad"})
             for lang, title_exp, origin_exp, csrf_exp in (
-                ("en", "Choice rejected", "origin of this request is not allowed", "Form security check failed"),
-                ("de", "Auswahl abgelehnt", "Herkunft dieser Anfrage ist nicht zulässig", "Sicherheitsprüfung des Formulars fehlgeschlagen"),
+                ("en", "Choice rejected", "origin of this request is not allowed", "form security check failed"),
+                ("de", "Auswahl abgelehnt", "Herkunft dieser Anfrage ist nicht zulässig", "Sicherheitsprüfung des Formulars ist fehlgeschlagen"),
                 ("nl", "Keuze geweigerd", "herkomst van dit verzoek is niet toegestaan", "beveiligingscontrole van het formulier is mislukt"),
             ):
                 iban_hdrs = {

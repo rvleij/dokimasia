@@ -175,7 +175,7 @@ def finish_digest(output, now):
         # rewrite it or reuse its transaction ID for a different message.
         portal_link = _portal_link()
         recipient = _digest_recipient()
-        count = r'(?:safe|review|suspicious|phishing|overig|other): [0-9]+'
+        count = r'(?:safe|review|suspicious|phishing|overig|other|sonstige): [0-9]+'
         tail = rf'\nOpen: {re.escape(portal_link)}' if portal_link else ''
         shape = (r'📬 \*\*(?:Dokimasia — [0-9]+ mails in 24 uur|Dokimasia — [0-9]+ mails in 24 hours|Dokimasia — [0-9]+ E-Mails in 24 Stunden)\*\*'
                  rf'(?:\n{count}(?: · {count})*)?(?:\n(?:Rekeningen|Bills|Rechnungen): [0-9]+)?'

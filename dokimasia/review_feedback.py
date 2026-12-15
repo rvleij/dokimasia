@@ -188,8 +188,9 @@ def preview(d, source, *, allow_learning=True):
                     text += (f' Patroon: deze onderwerpsoort en berichtvorm, met {len(profile["links"])} '
                              'vaste linkbestemming(en) en dezelfde Reply-To- en authenticatiekenmerken.')
                     if prior := d.get('prior_rule'):
+                        p_lbl = localize_choice_label(prior["label"], lang=lang)
                         text += (' Vervangt de eerdere leerregel voor deze onderwerpsoort van deze afzender '
-                                 f'({prior["label"]}).')
+                                 f'({p_lbl}).')
                 elif lang == 'de':
                     text = f'{verdict}. Merkt sich dieses exakte Nachrichtenmuster von {sender} in {d["mailbox"]}. '
                     if spam:
@@ -201,7 +202,8 @@ def preview(d, source, *, allow_learning=True):
                     text += (f' Muster: gleicher Betrefftyp und Nachrichtenform mit {len(profile["links"])} '
                              'festen Linkzielen sowie identischen Reply-To- und Authentifizierungsmerkmalen.')
                     if prior := d.get('prior_rule'):
-                        text += f' Ersetzt die vorherige Lernregel für diesen Absender ({prior["label"]}).'
+                        p_lbl = localize_choice_label(prior["label"], lang=lang)
+                        text += f' Ersetzt die vorherige Lernregel für diesen Absender ({p_lbl}).'
                 else:
                     text = f'{verdict}. Remembers this exact message pattern from {sender} in {d["mailbox"]}. '
                     if spam:
@@ -213,7 +215,8 @@ def preview(d, source, *, allow_learning=True):
                     text += (f' Pattern: this subject kind and message shape, with {len(profile["links"])} '
                              'fixed link destination(s) and the same Reply-To and authentication traits.')
                     if prior := d.get('prior_rule'):
-                        text += f' Replaces the previous learned rule for this subject kind from this sender ({prior["label"]}).'
+                        p_lbl = localize_choice_label(prior["label"], lang=lang)
+                        text += f' Replaces the previous learned rule for this subject kind from this sender ({p_lbl}).'
             tail = no_mail_effect if spam else valid_mail_effect
         effects[choice] = dict(label=label, outcome=outcome, reason=why, text=text + ' ' + tail)
         if choice == 'review_valid' and d.get('answer_contract') in (REVIEW_V3, REVIEW_V4):
@@ -318,15 +321,54 @@ def basis(key, d, action, *, actor=None):
     return hmac.new(key, b'dokimasia:review-basis-v2\0' + data.encode(), hashlib.sha256).hexdigest()
 
 
+def localize_choice_label(label: str, *, lang: str | None = None, choice: str | None = None) -> str:
+    """Translate persisted Dutch review choice labels (including legacy/learned suffix) at display time."""
+    if not label:
+        return label
+    from . import i18n
+    active = i18n.active_language(lang)
+    if active == 'nl':
+        return label
+    nl_suffix = ' — onthoud dit patroon'
+    has_remember = label.endswith(nl_suffix)
+    base = label[:-len(nl_suffix)] if has_remember else label
+    translated = None
+    for ch_key, nl_val in CHOICES.items():
+        if base == nl_val:
+            translated = str(i18n.lookup('REVIEW_CHOICES', ch_key, base, lang=active))
+            break
+    if translated is None and choice in CHOICES and base == CHOICES[choice]:
+        translated = str(i18n.lookup('REVIEW_CHOICES', choice, base, lang=active))
+    if translated is None:
+        nl_legacy = CONTRACTS[LEGACY_V1]
+        loc_legacy = i18n.catalog(active).get('REVIEW_LEGACY_LABELS') or {}
+        for kind in ('mail', 'research'):
+            for ch_key, nl_val in nl_legacy.get(kind, {}).items():
+                if base == nl_val:
+                    translated = str((loc_legacy.get(kind) or {}).get(ch_key) or base)
+                    break
+            if translated is not None:
+                break
+    out = translated if translated is not None else base
+    if has_remember:
+        out += i18n.t('review.remember_suffix', lang=active)
+    return out
+
+
 def receipt_label(d):
+    from . import i18n
+    active = i18n.active_language()
     receipt = d.get('review_receipt')
     choice = d.get('choice')
     if receipt is not None:
         meanings = CONTRACTS.get(receipt['answer_contract'], {})
-        return receipt['label'] if receipt['answer_contract'] != LEGACY_V1 and choice in meanings else None
+        if receipt['answer_contract'] != LEGACY_V1 and choice in meanings:
+            return localize_choice_label(receipt['label'], lang=active, choice=choice)
+        return None
+    loc_legacy = i18n.catalog(active).get('REVIEW_LEGACY_LABELS') or {}
     if d['kind'] == 'mail' and choice == 'flag_spam' and (d.get('effect') or {}).get('action') == 'junk':
-        return CONTRACTS[LEGACY_V1]['mail']['junk']
-    return CONTRACTS[LEGACY_V1].get(d['kind'], {}).get(choice)
+        return (loc_legacy.get('mail') or {}).get('junk') or CONTRACTS[LEGACY_V1]['mail']['junk']
+    return (loc_legacy.get(d['kind']) or {}).get(choice) or CONTRACTS[LEGACY_V1].get(d['kind'], {}).get(choice)
 
 
 def receipt_is_self(d):
@@ -360,20 +402,25 @@ def relation_to(rule, profile):
         return rule['choice'], []
     if rule['choice'] != 'review_valid_learn':
         return None, []
+    from . import i18n
     changes = []
-    for field, name in (('links', 'linkbestemming'), ('asks', 'verzoeksignaal'), ('codes', 'dreigingscode')):
+    for field, ind_key, default_nl in (
+        ('links', 'links', 'linkbestemming'),
+        ('asks', 'asks', 'verzoeksignaal'),
+        ('codes', 'codes', 'dreigingscode'),
+    ):
         if set(now[field]) - set(before[field]):
-            changes.append(name)
+            changes.append(str(i18n.lookup('REVIEW_INDICATORS', ind_key, default_nl)))
     if now['reply'] != before['reply'] and now['reply']:
-        changes.append('Reply-To')
+        changes.append(str(i18n.lookup('REVIEW_INDICATORS', 'Reply-To', 'Reply-To')))
     if any(a == 'pass' and b != 'pass' for a, b in zip(before['auth'], now['auth'])):
-        changes.append('authenticatieverlies')
+        changes.append(str(i18n.lookup('REVIEW_INDICATORS', 'auth', 'authenticatieverlies')))
     if now['model'] != 'safe' and before['model'] == 'safe':
-        changes.append('modelrisico')
+        changes.append(str(i18n.lookup('REVIEW_INDICATORS', 'model', 'modelrisico')))
     if now['attachment'] and not before['attachment']:
-        changes.append('bijlage')
+        changes.append(str(i18n.lookup('REVIEW_INDICATORS', 'attachment', 'bijlage')))
     if now['payment'] and not before['payment']:
-        changes.append('betaalsignaal')
+        changes.append(str(i18n.lookup('REVIEW_INDICATORS', 'payment', 'betaalsignaal')))
     return None, changes
 
 

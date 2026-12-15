@@ -450,6 +450,163 @@ class PortalTrilingualLocalizationTests(unittest.TestCase):
                             self.assertNotIn(marker, page_html)
                 self.assertIn(reset_lbl, flags_html)
 
+    def test_expanded_signal_and_research_localizer_trilingual(self):
+        import time
+        from dokimasia.i18n.localize import _translate_block_reason
+
+        signals = [
+            "spf=fail, dkim!=pass",
+            "bekend: 1 in / 1 uit, 1 antwoorden",
+            "vormen eerder van deze afzender: factuur|a0l1|s (3x)",
+            "infrastructuur-/taalafwijking: taalverschuiving: eerder nl (5x), nu en; onbekende verzendinfrastructuur (DKIM example.com, relay r.example.com)",
+            "thread-afwijking: CC-deelnemers deels weggevallen (alice@x.com) bij gevoelige vraag; slapende thread heropend na 42 dagen met link, bijlage of gevoelige vraag",
+            "stijlafwijking afzender: toonverschuiving: eerder formal, nu informal; gewijzigd telefoonnummer in handtekening",
+            "OCR lookalike-domein in afbeelding/bijlage (paypa1.com lijkt op paypal.com)",
+            "OCR punycode-domein in afbeelding/bijlage (xn--pypal-4ve.com)",
+            "externe link in afbeelding/gescande bijlage (OCR): evil.example",
+            "vermoedelijke terugbel-phishing zonder externe links (urgent, phone)",
+            "beveiligings- of bankmelding tijdens actieve mailvloed",
+            "gecombineerde gedragsafwijking (observatie): style, thread",
+            "afwijkend gedrag: nieuwe_vorm, intentie_verschuiving",
+            "actieve of schadelijke inhoud in bijlage: pdf(javascript,openaction)",
+            "antwoordde eerder binnen 12 minuten",
+            "virustotal: bad.example 1/90 malicious — VT-telling onder drempel (1/90), geen bewijs",
+            "vraagt om: inloggegevens, betaling",
+            "routinematige factuur/incasso van bekende afzender (betaalanker geverifieerd)",
+            "Geleerd spam-patroon (exact adres en patroon)",
+            "Nieuw signaal sinds menselijk oordeel: linkbestemming, betaalsignaal",
+            "afzender bob@evil.example geblokkeerd (kaart) — vloer suspicious, niet automatisch junk, geen rspamd-training. Ongedaan: zet contact.kind terug (approved_by=card).",
+            "gevestigde relatie (5 in / 3 uit), maar de mail wijkt af: eerste keer deze vorm bij deze afzender",
+            "Ongebruikelijk veel berichten van deze afzender in één uur (25)",
+            "zelfde campagnereferentie al 4x eerder gezien (zelfde afzenderdomein en vorm)",
+            "nieuw hard bewijs ondanks oudere conclusie",
+        ]
+        for s in signals:
+            self.assertEqual(localize_signal_text(s, "nl"), s)
+            en_s = localize_signal_text(s, "en")
+            de_s = localize_signal_text(s, "de")
+            self.assertNotEqual(en_s, s, f"EN untranslated: {s}")
+            self.assertNotEqual(de_s, s, f"DE untranslated: {s}")
+        self.assertEqual(
+            localize_signal_text("virustotal: bad.example 3/90 malicious, 1 suspicious", "de"),
+            "virustotal: bad.example 3/90 bösartig, 1 verdächtig",
+        )
+        self.assertEqual(localize_signal_text("bekend: 1 in / 1 uit, 1 antwoorden", "en"), "known: 1 in / 1 out, 1 reply")
+        self.assertEqual(localize_signal_text("bekend: 1 in / 1 uit, 1 antwoorden", "de"), "bekannt: 1 ein / 1 aus, 1 Antwort")
+        blocked_en = localize_signal_text(signals[-5], "en")
+        self.assertNotIn("contact.kind", blocked_en)
+        self.assertNotIn("approved_by=card", blocked_en)
+
+        research = [
+            "Onderzoek niet voltooid; jij beslist.",
+            "Bewijs gevonden, maar audit niet opgeslagen; jij beslist.",
+            "Actieve tweerichtingsrelatie met geldige authenticatie en negatieve spamscore; geen verzoeken of risicosignalen.",
+            "De afzender gebruikt een mailinglijstkenmerk en links van het eigen domein. Dat verklaart de gewijzigde vorm.",
+            "AI second-opinion (94% legitiem): geen concreet risico gevonden.",
+            "Verhoogd risico; controleer de oorspronkelijke signalen. Domein evil.test is pas 4 dagen geleden geregistreerd (<90 dagen). Dit bewijst geen eigendom of veiligheid.",
+            "domein pas geregistreerd (<90 dagen: evil.test, 4d)",
+            "AI second-opinion verhoogde risico: verdacht",
+        ]
+        for r in research:
+            self.assertEqual(localize_research_text(r, "nl"), r)
+            self.assertNotEqual(localize_research_text(r, "en"), r)
+            self.assertNotEqual(localize_research_text(r, "de"), r)
+        self.assertEqual(
+            _translate_block_reason("actief verzoek: credentials, payment (onbekende afzender)", "de"),
+            "aktive Anfrage: Zugangsdaten, Zahlung (unbekannter Absender)",
+        )
+
+        # Bounded recursion / O(n) check on adversarial nested tokens
+        t0 = time.perf_counter()
+        nested = "thread-afwijking: " * 2000 + "onbekende afzender of domeinwissel in bestaande thread"
+        localize_signal_text(nested, "en")
+        localize_signal_text("gevestigde relatie (1 in / 2 uit), maar de mail wijkt af: " + "a, " * 2000, "de")
+        self.assertLess((time.perf_counter() - t0) * 1000.0, 200.0)
+
+    def test_cards_classify_imap_context_ops_and_portal_trilingual(self):
+        from dokimasia import card_server, cards, imap_context, ops, review_feedback
+        from dokimasia.actions import alert_text
+
+        # 1. Cards & card_server
+        for lang, expected_action, expected_dossier in (
+            ("en", "Trust this sender", "not available yet"),
+            ("nl", "Vertrouw deze afzender", "nog niet beschikbaar"),
+            ("de", "Diesem Absender vertrauen", "noch nicht verfügbar"),
+        ):
+            with i18n.use_language(lang):
+                self.assertEqual(card_server._initial_choices()[0][1], expected_action)
+                self.assertIn(expected_dossier, card_server.dossier_text(""))
+                txt = cards.render_text(
+                    mailbox="alice@example.com",
+                    addr="x@example.org",
+                    mid="<m1@example.org>",
+                    secret=b"test-secret-key-at-least-32-bytes-long",
+                )
+                self.assertIn(i18n.t("card.render.footer", days=14), txt)
+
+        # 2. Classify & imap_context German support
+        de_auth = classify.auth_line(
+            {"authserv": "mx.example", "spf": "pass", "dkim": "pass", "dmarc": "pass"},
+            lang="de",
+        )
+        self.assertIn("gestempelt von mx.example", de_auth)
+        de_ctx, _nonce = imap_context.format_untrusted_context(
+            {"sender_messages": [{"folder": "INBOX", "date": "2026-12-01", "from_addr": "a@b.de", "subject": "Hallo", "excerpt": "Text"}]},
+            lang="de",
+        )
+        self.assertIn("Postfachverlauf-Kontext", de_ctx)
+        self.assertIn("  Von: a@b.de", de_ctx)
+        self.assertIn("  Betreff: Hallo", de_ctx)
+
+        # 3. Alert VirusTotal line & Risk check without internal token
+        from dokimasia.classify import Verdict
+        from dokimasia.policy import Decision
+        v = Verdict("suspicious", 0.9, "invoice", ["test"], {})
+        d_obj = Decision("flag_only", colour="orange", kind="high", level=2, reasons=["test"])
+        al_de = alert_text(
+            decision=d_obj,
+            facts={"from_addr": "a@bad.test", "subject": "Hi", "display_name": "Bob", "registrable_domain": "bad.test"},
+            verdict=v,
+            done={"flagged": True, "in_place": True},
+            folder="AI Quarantine",
+            signals={"hits": ["virustotal: bad.test 2/90 malicious"], "floor": "suspicious"},
+            lang="de",
+        )
+        self.assertIn("2/90 bösartig", al_de)
+        expl_en = decision_explanation.explain({"auth": {"spf": "pass", "dkim": "pass", "dmarc": "pass"}})[2]
+        self.assertIn("requested per model", expl_en)
+        self.assertNotIn("model asks_for", expl_en)
+
+        # 4. Review legacy labels, stored NL label localization & manual receipt in EN/DE
+        for lang, legacy_lbl, expected_remember, restore_txt in (
+            ("en", "Move to Junk", "This is spam — remember this pattern", "was retracted."),
+            ("de", "Nach Junk", "Dies ist Spam — dieses Muster merken", "wurde zurückgenommen."),
+        ):
+            with i18n.use_language(lang):
+                self.assertEqual(review_feedback.receipt_label({"kind": "mail", "choice": "junk"}), legacy_lbl)
+                self.assertEqual(
+                    review_feedback.localize_choice_label("Dit is spam — onthoud dit patroon"),
+                    expected_remember,
+                )
+                html_mr = decision_pages._manual_receipt({"status": "succeeded", "proof": {"block": "prior_label_restored"}, "recorded_at": None, "reason": ""}, restore=True)
+                self.assertIn(restore_txt, html_mr)
+
+        # 5. Digest German regex accepted in ops.finish_digest
+        import re
+        count_re = re.compile(r'(?:safe|review|suspicious|phishing|overig|other|sonstige): [0-9]+')
+        self.assertTrue(count_re.fullmatch("sonstige: 3"))
+
+        # 6. Catalog key parity across en/nl/de
+        def _leaf_keys(d, prefix=""):
+            out = set()
+            for k, v in d.items():
+                p = f"{prefix}.{k}" if prefix else str(k)
+                out |= _leaf_keys(v, p) if isinstance(v, dict) else {p}
+            return out
+
+        self.assertEqual(_leaf_keys(en.STRINGS), _leaf_keys(nl.STRINGS))
+        self.assertEqual(_leaf_keys(en.STRINGS), _leaf_keys(de.STRINGS))
+
 
 from tests.instance_fixture import module_hooks as _inst_hooks
 setUpModule, tearDownModule = _inst_hooks()

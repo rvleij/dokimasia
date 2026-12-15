@@ -84,8 +84,12 @@ def manual_receipts(cur, d):
     if (original and original['status'] == 'succeeded' and original['cohort']
             and original['mode'] in ('spam_restore', 'restore_only')
             and 'restore_inbox' not in d['manual_actions']):
-        d.setdefault('choices', {})['restore_inbox'] = dict(label=review_feedback.RESTORE_LABEL,
-            text=review_feedback.RESTORE_TEXT, outcome='no_learning')
+        from . import i18n
+        d.setdefault('choices', {})['restore_inbox'] = dict(
+            label=i18n.t('review.restore_label'),
+            text=i18n.t('review.restore_text'),
+            outcome='no_learning',
+        )
 
 
 def _manual_enqueue(cur, d, effect, nonce, cohort, actor):

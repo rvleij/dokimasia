@@ -229,9 +229,11 @@ def transitions(state, rows, now):
         if (old is None and row['ok']) or (old is not None and old['reasons'] == row['reasons']):
             continue
         state['sequence'] += 1
-        label = 'HERSTEL' if row['ok'] else 'ROOD'
-        text = f"Dokimasia stilte-watchdog {label}: {_address_for(user)}. "
-        text += ', '.join(row['reasons']) if row['reasons'] else (startup_detail(row) or 'geslaagde daemonpoll en ledgerprobe weer gezond')
+        from . import i18n
+        label = i18n.t('watchdog.alert_recovery') if row['ok'] else i18n.t('watchdog.alert_red')
+        detail = (', '.join(row['reasons']) if row['reasons']
+                  else (startup_detail(row) or i18n.t('watchdog.healthy_default')))
+        text = i18n.t('watchdog.alert_line', label=label, address=_address_for(user), detail=detail)
         state['outbox'].append({'key': f"silence:{user}:{state['sequence']}:{int(now*1000000)}",
                                 'text': text, 'mailbox': user, 'created_at': now})
     state['mailboxes'] = rows

@@ -14,7 +14,7 @@ from unittest import mock
 
 import psycopg2
 
-from dokimasia import cards
+from dokimasia import cards, i18n
 from tests._fake_store import Store
 
 TEST_SECRET = "unit-test-card-secret-0123456789abcdef"
@@ -77,9 +77,12 @@ class BlockRenderTest(unittest.TestCase):
     def test_block_shape_with_stubbed_mint(self):
         with mock.patch.object(cards, "mint", side_effect=stub_mint):
             block = cards.block_for({"text": ALERT_TEXT, "mailbox": MAILBOX})
+            with i18n.use_language("nl"):
+                block_nl = cards.block_for({"text": ALERT_TEXT, "mailbox": MAILBOX})
         lines = block.splitlines()
         self.assertEqual(len(lines), 1)
-        self.assertTrue(lines[0].startswith('Bekijk bericht en kies een actie: '))
+        self.assertTrue(lines[0].startswith("Review message and choose an action: "))
+        self.assertTrue(block_nl.splitlines()[0].startswith("Bekijk bericht en kies een actie: "))
         self.assertEqual(len(TOKEN_RE.findall(block)), 1)
 
     def test_mint_receives_the_alerts_identity(self):

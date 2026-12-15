@@ -691,23 +691,16 @@ def _confirmation_dialog(path, version, token, heading):
 
 def _manual_receipt(action, *, restore):
     from . import i18n
-    lang = i18n.active_language()
     proof = action['proof'] or {}
     status = action['status']
     if status == 'succeeded':
         title = i18n.t('decisions.restored_to_inbox') if restore else i18n.t('decisions.executed')
         if restore:
-            block = {'prior_label_restored': 'Blokkade van deze keuze opgeheven.',
-                     'later_label_retained': 'Een later label blijft gelden.',
-                     'other_reason_remains': 'Een andere blokkadereden blijft gelden.',
-                     'no_owned_block': 'Geen blokkade van deze keuze aanwezig.'}.get(proof.get('block'), '')
-            text = (i18n.t('review.restore_text') if lang != 'nl'
-                    else ('Het spam-signaal van deze keuze is ingetrokken. ' + block
-                          + ' De eerdere rspamd-spamtraining is niet ongedaan gemaakt.'))
+            block_txt = str(i18n.lookup('MANUAL_BLOCK_STATES', proof.get('block') or '', '')).strip()
+            block_part = f' {block_txt}' if block_txt else ''
+            text = i18n.t('decisions.manual.restore_succeeded', block=block_part)
         else:
-            text = (i18n.t('review.spam_move') if lang != 'nl'
-                    else ('Verplaatst naar Junk en afzender geblokkeerd voor deze mailbox. '
-                          'De Junk-kopie is bedoeld voor spamtraining van rspamd; het leerresultaat is hier niet zichtbaar.'))
+            text = i18n.t('decisions.manual.spam_succeeded')
     elif status in ('no_effect', 'failed'):
         title = i18n.t('decisions.not_executed')
         text = i18n.t('decisions.no_mailbox_action')
@@ -722,21 +715,20 @@ def _manual_receipt(action, *, restore):
         verified = proof.get('copy_verified') is True
         title = i18n.t('decisions.partially_executed') if verified else i18n.t('decisions.execution_unconfirmed')
         destination = 'INBOX' if restore else 'Junk'
-        if lang == 'nl':
-            source = {'absent': 'De oorspronkelijke bron-UID was afwezig bij controle.',
-                      'present': 'De oorspronkelijke bron-UID was nog aanwezig bij controle.'}.get(
-                          proof.get('source_state') or '', 'De bronstatus is niet bevestigd.')
-            observed = {'present': 'De exacte doel-UID was bij controle aanwezig.',
-                        'absent': 'De exacte doel-UID was bij controle afwezig.'}.get(
-                            proof.get('target_state') or '', 'De huidige aanwezigheid van de doelkopie is niet bevestigd.')
-            target = (f'De kopie naar {destination} is eerder bewezen. {observed}' if verified else
-                      f'Geen bewezen doelkopie; mogelijk staat er al een kopie in {destination}.')
-            block = ('Dokimasia heeft de blokkade van deze keuze en het spam-signaal nog niet ingetrokken.'
-                     if restore else 'Dokimasia heeft geen nieuwe afzenderblokkade voor deze keuze toegepast.')
-            text = (f'{source} {target} {block} Nieuwe handmatige mailboxacties zijn gepauzeerd. '
-                    'Dokimasia probeert de kopie niet opnieuw. Controleer zo nodig de locaties in je mailclient.')
-        else:
-            text = i18n.t('decisions.manual.unconfirmed_body', destination=destination)
+        source_default = str(i18n.lookup('MANUAL_SOURCE_STATES', '_default', 'Source state not confirmed.'))
+        source = str(i18n.lookup('MANUAL_SOURCE_STATES', proof.get('source_state') or '', source_default))
+        obs_default = str(i18n.lookup('MANUAL_TARGET_STATES', '_default', 'Target copy presence not confirmed.'))
+        observed = str(i18n.lookup('MANUAL_TARGET_STATES', proof.get('target_state') or '', obs_default))
+        target = (
+            i18n.t('decisions.manual.target_verified', destination=destination, observed=observed)
+            if verified else i18n.t('decisions.manual.target_unverified', destination=destination)
+        )
+        block = (
+            i18n.t('decisions.manual.block_restore_pending')
+            if restore else i18n.t('decisions.manual.block_spam_not_applied')
+        )
+        tail = i18n.t('decisions.manual.unconfirmed_tail')
+        text = f'{source} {target} {block} {tail}'
     when = f' · {stamp(action["recorded_at"])}' if action.get('recorded_at') else ''
     reason = f'<p>{escape(i18n.t("decisions.execution_status"))}: <code>{escape(action["reason"])}</code></p>' if action.get('reason') else ''
     return f'<section class="panel"><h2>{escape(title)}</h2><p>{text}{when}</p>{reason}</section>'
@@ -784,11 +776,30 @@ def _receipt(d, context, *, confirm=None, token=None):
         status = i18n.t('decisions.verdict_not_recorded') if not button else (
             i18n.t('decisions.choice_saved') if receipt_is_self(d) else i18n.t('decisions.verdict_saved'))
         meta_bits.append(f'{escape(received_at)} {stamp(d["answered_at"])}')
+        from .i18n.localize import localize_research_text
+        effect_txt = receipt["effect_text"] if button else i18n.t("decisions.not_recorded")
+        if button and i18n.active_language() != 'nl':
+            from .review_feedback import NO_MAIL_EFFECT
+            nl_cat = i18n.catalog('nl')
+            no_mail_loc = (
+                'Diese E-Mail und vorhandene Markierungen bleiben unverändert. Keine Sperre, kein Junk-Verschieben und kein rspamd-Training.'
+                if i18n.active_language() == 'de'
+                else 'This email and existing flags remain unchanged. No sender block, no Junk move, and no rspamd training.'
+            )
+            effect_txt = (
+                effect_txt
+                .replace(str(nl_cat.get('review.self_text', '')), i18n.t('review.self_text'))
+                .replace(str(nl_cat.get('review.spam_move', '')), i18n.t('review.spam_move'))
+                .replace(str(nl_cat.get('review.valid_effect', '')), i18n.t('review.valid_effect'))
+                .replace(str(nl_cat.get('review.restore_text', '')), i18n.t('review.restore_text'))
+                .replace(NO_MAIL_EFFECT, no_mail_loc)
+            )
+            effect_txt = localize_research_text(effect_txt)
         body = _render_decision_sections(d, is_receipt=True)
         return _decision_page(receipt_title,
             f'<section class="panel outcome"><h2>{escape(status)}</h2>'
             f'<p><strong>{escape(button or i18n.t("decisions.unknown_contract"))}</strong> — '
-            f'{escape(receipt["effect_text"] if button else i18n.t("decisions.not_recorded"))}</p></section>'
+            f'{escape(effect_txt)}</p></section>'
             f'<div class="case-header"><p class="case-meta">{" · ".join(meta_bits)}</p></div>'
             + extras + body['top'] + body['audit'], context, receipt_title, default='receipts')
     audit_only = choice == 'flag_unneeded' and not d['effect']
@@ -840,7 +851,9 @@ def investigations(rows, rules, labels, selected, rule, lowered, number, *, pend
 
     def options(values, current, everything):
         return f'<option value="">{escape(everything)}</option>' + ''.join(
-            f'<option value="{escape(v)}"{" selected" if v == current else ""}>{escape(v)}</option>' for v in values)
+            f'<option value="{escape(v)}"{" selected" if v == current else ""}>{escape(localize_signal_text(v))}</option>'
+            for v in values
+        )
 
     lang = i18n.active_language()
     inv_title = i18n.t('decisions.investigations_title')
@@ -1559,6 +1572,7 @@ def _measured_summary(d, *, include_verdict=True, include_gate=True):
             rows.append((i18n.t('portal.measured.link_check_label'), _badge(i18n.t('portal.measured.vt_zero'), 'ok') + host_txt))
 
     # 6. Tactic memory (personal + shared public playbooks)
+    from .i18n.localize import localize_signal_text
     tmatches = evidence.get('tactic_matches') or []
     if isinstance(tmatches, list) and tmatches:
         personal = [m for m in tmatches if isinstance(m, dict) and not m.get('public')]
@@ -1566,21 +1580,24 @@ def _measured_summary(d, *, include_verdict=True, include_gate=True):
         if personal:
             top = personal[0]
             pct = int(round(float(top.get('similarity') or 0) * 100))
-            lbl = top.get('label') or 'pattern'
+            lbl = str(top.get('label') or 'pattern')
+            loc_lbl = str(i18n.lookup('PORTAL_TACTIC_LABELS', lbl, lbl))
             tone = 'risk' if lbl == 'scam' else 'ok'
-            summary = f' — {escape(top["summary"])}' if top.get('summary') else ''
-            rows.append((i18n.t('portal.measured.personal_memory_label'), _badge(f'{pct}% match ({lbl})', tone) + summary))
+            summary = f' — {escape(localize_signal_text(str(top["summary"])))}' if top.get('summary') else ''
+            rows.append((i18n.t('portal.measured.personal_memory_label'), _badge(i18n.t('portal.measured.tactic_match', pct=pct, label=loc_lbl), tone) + summary))
         if public:
             top = public[0]
             pct = int(round(float(top.get('similarity') or 0) * 100))
-            key = top.get('tactic_key') or 'public pattern'
-            summary = f' — {escape(top["summary"])}' if top.get('summary') else ''
-            rows.append((i18n.t('portal.measured.public_pattern_label'), _badge(f'{pct}% match ({key})', 'warn') + summary))
+            key = str(top.get('tactic_key') or 'public pattern')
+            loc_key = str(i18n.lookup('PORTAL_TACTIC_LABELS', key, key))
+            summary = f' — {escape(localize_signal_text(str(top["summary"])))}' if top.get('summary') else ''
+            rows.append((i18n.t('portal.measured.public_pattern_label'), _badge(i18n.t('portal.measured.tactic_match', pct=pct, label=loc_key), 'warn') + summary))
 
     # 7. Infrastructure / language drift (Rank 6)
     drift = evidence.get('infra_drift') or {}
     if isinstance(drift, dict) and drift.get('reasons'):
-        rows.append((i18n.t('portal.measured.sender_drift_label'), _badge(i18n.t('portal.measured.drift_measured_badge'), 'warn') + ' — ' + escape('; '.join(str(r) for r in drift['reasons'][:3]))))
+        drift_rs = [localize_signal_text(str(r)) for r in drift['reasons'][:3]]
+        rows.append((i18n.t('portal.measured.sender_drift_label'), _badge(i18n.t('portal.measured.drift_measured_badge'), 'warn') + ' — ' + escape('; '.join(drift_rs))))
 
     # 8. QR-code links in attachments/images (Rank 9 + first-party exception)
     qr_hosts = evidence.get('qr_hosts') or []
@@ -1612,21 +1629,22 @@ def _measured_summary(d, *, include_verdict=True, include_gate=True):
             i18n.t('portal.measured.hidden_pi_badge')
             if hc.get('prompt_injection') else i18n.t('portal.measured.hidden_text_badge')
         )
-        hc_reasons = [str(r) for r in (hc.get('reasons') or ()) if r][:3]
+        hc_reasons = [localize_signal_text(str(r)) for r in (hc.get('reasons') or ()) if r][:3]
         hc_tail = ' — ' + escape('; '.join(hc_reasons)) if hc_reasons else ''
         rows.append((i18n.t('portal.measured.hidden_label'), _badge(hc_badge, 'risk') + hc_tail))
 
     # 11. Thread continuity pivot (Phase 1: Cc-drop, Reply-To shift, ask escalation)
     tp = evidence.get('thread_pivot')
     if isinstance(tp, dict) and (tp.get('cc_drop') or tp.get('participant_shift') or tp.get('ask_escalation')):
-        tp_reasons = [str(r) for r in (tp.get('reasons') or ()) if r][:3]
+        tp_reasons = [localize_signal_text(str(r)) for r in (tp.get('reasons') or ()) if r][:3]
         tp_tail = ' — ' + escape('; '.join(tp_reasons)) if tp_reasons else ''
         rows.append((i18n.t('portal.measured.thread_pivot_label'), _badge(i18n.t('portal.measured.thread_pivot_badge'), 'warn') + tp_tail))
 
     # 12. Per-sender style drift (Phase 1)
     sd = evidence.get('style_drift')
     if isinstance(sd, dict) and (sd.get('reasons') or sd.get('summary')):
-        sd_txt = '; '.join(str(r) for r in (sd.get('reasons') or ())[:3]) or str(sd.get('summary') or '')
+        sd_reasons = [localize_signal_text(str(r)) for r in (sd.get('reasons') or ())[:3] if r]
+        sd_txt = '; '.join(sd_reasons) or localize_signal_text(str(sd.get('summary') or ''))
         sd_tail = ' — ' + escape(sd_txt) if sd_txt else ''
         rows.append((i18n.t('portal.measured.style_drift_label'), _badge(i18n.t('portal.measured.style_drift_badge'), 'warn') + sd_tail))
 

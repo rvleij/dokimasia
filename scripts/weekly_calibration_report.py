@@ -333,7 +333,7 @@ def format_matrix_summary(report: dict, *, lang: str | None = None) -> str:
     bv = v7.get("by_verdict") or {}
     total_mails = int(v7.get("total") or 0)
     parts_v = [
-        f"{('other' if (active == 'en' and k == 'overig') else k)} {int(bv[k])}"
+        f"{({'en': 'other', 'de': 'sonstige'}.get(active, k) if k == 'overig' else k)} {int(bv[k])}"
         for k in ("safe", "review", "suspicious", "phishing", "overig")
         if bv.get(k)
     ]
@@ -444,7 +444,7 @@ def format_matrix_summary(report: dict, *, lang: str | None = None) -> str:
                 mp_bits.append(f"aktive Fluten {active_floods} ({flood_suppressed} gedämpft)")
             else:
                 mp_bits.append(f"active floods {active_floods} ({flood_suppressed} suppressed)")
-        prefix = "Profielen v2: " if active == "nl" else ("Profile v2: " if active == "de" else "Profiles v2: ")
+        prefix = "Mailboxprofielen: " if active == "nl" else ("Postfachprofile: " if active == "de" else "Mailbox profiles: ")
         lines.append(prefix + " · ".join(mp_bits))
 
     portal_link = _portal_link()

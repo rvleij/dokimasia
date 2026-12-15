@@ -540,7 +540,11 @@ class DecisionHTTP(DecisionFixture, unittest.TestCase):
                         status, headers, body = self.submit(ident, supplied_form, supplied_cookie,
                                                              origin=supplied_origin)
                         self.assertEqual(status, 403)
-                        self.assertIn(f'<code>{reason}</code>', body)
+                        expected_msg = i18n.t(f'decisions.denied_{reason}', lang='nl')
+                        other_reason = 'csrf' if reason == 'origin' else 'origin'
+                        other_msg = i18n.t(f'decisions.denied_{other_reason}', lang='nl')
+                        self.assertIn(expected_msg, body)
+                        self.assertNotIn(other_msg, body)
                         self.assertNotIn('Set-Cookie', headers)
                         for value in (form['csrf'], 'TEST-invalid-csrf', 'https://kwaad.example'):
                             self.assertNotIn(value, body)

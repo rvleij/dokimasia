@@ -541,7 +541,8 @@ def alert_text(*, decision, facts: dict, verdict, done: dict, folder: str,
              f"✅ {action}"]
     lines.append(i18n.t("alert.evidence_line", lang=active,
                         floor=signals.get("floor", "safe"), level=level, hard=bool(signals.get("hard"))))
-    vt_hits = [h for h in signals.get('hits', []) if h.startswith('virustotal:')]
+    from .i18n.localize import localize_signal_text
+    vt_hits = [localize_signal_text(h, active) for h in signals.get('hits', []) if h.startswith('virustotal:')]
     if vt_hits:
         lines.append('🦠 ' + ' · '.join(vt_hits))
     asks = getattr(verdict, "asks_for", {}) or {}

@@ -67,7 +67,7 @@ class MeasuredSummaryUxTests(unittest.TestCase):
         self.assertIn("3 malicious · 1 suspicious", html)
         self.assertIn("86% match (scam)", html)
         self.assertIn("79% match (nl-digid-heractivatie)", html)
-        self.assertIn("taalverschuiving: eerder nl, nu en", html)
+        self.assertIn("language shift: previously nl, now en", html)
         self.assertIn("qr-pay.evil.org", html)
         # Must appear right before the decision buttons ("Your choice")
         self.assertLess(html.index("What Dokimasia measured"), html.index("Your choice"))
@@ -76,6 +76,7 @@ class MeasuredSummaryUxTests(unittest.TestCase):
         with i18n.use_language("nl"):
             html_nl = dp.detail(_sample_decision(ev), may_answer=True, token="tok")
             self.assertIn("Wat Dokimasia heeft gemeten", html_nl)
+            self.assertIn("taalverschuiving: eerder nl, nu en", html_nl)
             self.assertLess(html_nl.index("Wat Dokimasia heeft gemeten"), html_nl.index("Jouw keuze"))
 
     def test_measured_panel_escapes_untrusted_text_and_omits_when_no_evidence(self):

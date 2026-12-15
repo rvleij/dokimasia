@@ -185,16 +185,48 @@ def _dossier_root() -> Path:
     return DOSSIER_ROOT
 
 
+def _page_label(key: str, *, lang: str | None = None) -> str:
+    active = cards._effective_lang(lang)
+    return str(i18n.lookup("CARD_PAGES", key, _PAGES.get(key, "Invalid"), lang=active))
+
+
+def _initial_choices(lang: str | None = None) -> tuple[tuple[str, str, str], ...]:
+    active = cards._effective_lang(lang)
+    table = i18n.catalog(active).get("CARD_INITIAL_CHOICES") or {}
+    out = []
+    for action, nl_label, nl_help in _INITIAL_CHOICES:
+        entry = table.get(action)
+        if isinstance(entry, tuple) and len(entry) == 2:
+            out.append((action, str(entry[0]), str(entry[1])))
+        else:
+            out.append((action, nl_label, nl_help))
+    return tuple(out)
+
+
+def _tier3_choices(lang: str | None = None) -> tuple[tuple[str, str, str], ...]:
+    active = cards._effective_lang(lang)
+    table = i18n.catalog(active).get("CARD_TIER3_CHOICES") or {}
+    out = []
+    for action, nl_label in _TIER3_CHOICES:
+        entry = table.get(action)
+        if isinstance(entry, tuple) and len(entry) == 2:
+            out.append((action, str(entry[0]), str(entry[1])))
+        else:
+            out.append((action, nl_label, _TIER3_HELP[action]))
+    return tuple(out)
+
+
 def dossier_text(value):
     """Load only an incident's registered local Markdown dossier, never a URL.
 
     No bearer-supplied paths; reject traversal/symlink escape and bound reads.
     Inline dossiers stay inline. Missing mounts/files are explicit, not success.
     """
+    active = cards._effective_lang()
     value = str(value or '')
     first = value.splitlines()[0] if value else ''
     if not first.startswith('/'):
-        return value or 'Het onderzoek is nog niet beschikbaar.'
+        return value or i18n.t('card.dossier.unavailable', lang=active)
     try:
         path = Path(first)
         root = _dossier_root().resolve()
@@ -209,10 +241,10 @@ def dossier_text(value):
                 raise ValueError('not regular')
             data = file.read(131073)
         if len(data) > 131072:
-            return 'Dit dossier is te groot om hier veilig te tonen. Vraag toelichting in Matrix.'
+            return i18n.t('card.dossier.too_large', lang=active)
         return data.decode('utf-8') + ('\n' + '\n'.join(value.splitlines()[1:]) if '\n' in value else '')
     except (OSError, ValueError, UnicodeError):
-        return 'Het dossier kan hier nog niet worden geladen. Vraag toelichting in Matrix.'
+        return i18n.t('card.dossier.unreadable', lang=active)
 
 
 def addr_hash(addr: str) -> str:
@@ -453,14 +485,14 @@ class CardHandler(BaseHTTPRequestHandler):
               f"addr={addr_hash(addr) if addr else '-'} result={result} "
               f"remote={remote}", flush=True)
 
-    def _page(self, heading: str, body: str | None = None) -> str:
+    def _page(self, heading: str, body: str | None = None, *, lang: str | None = None) -> str:
         """Small self-contained page: no JS, no external assets, no echoed input."""
-        lang = i18n.active_language()
+        active = lang or cards._effective_lang()
         heading = html.escape(heading)
         if body is None:
-            close_txt = html.escape(i18n.t("card.close_window", lang=lang))
+            close_txt = html.escape(i18n.t("card.close_window", lang=active))
             body = f"<p>{close_txt}</p>"
-        return (f"<!doctype html>\n<html lang=\"{lang}\">\n<head>"
+        return (f"<!doctype html>\n<html lang=\"{active}\">\n<head>"
                 "<meta charset=\"utf-8\">"
                 f"<title>{heading}</title>{_PAGE_STYLE}</head>\n<body><main>\n"
                 f"<h1>{heading}</h1>\n"
@@ -499,13 +531,14 @@ class CardHandler(BaseHTTPRequestHandler):
     def do_HEAD(self):
         self._head_only = True
         try:
-            path = urllib.parse.urlparse(self.path).path
-            if path == "/healthz":
-                self._respond(200, "ok\n", ctype="text/plain; charset=utf-8")
-                self._log("healthz", "-", "", "ok")
-                return
-            self._respond(404, self._page(_PAGES["invalid"]))
-            self._log("head-unknown-path", "-", "", "invalid")
+            with i18n.use_language(self._request_language()):
+                path = urllib.parse.urlparse(self.path).path
+                if path == "/healthz":
+                    self._respond(200, "ok\n", ctype="text/plain; charset=utf-8")
+                    self._log("healthz", "-", "", "ok")
+                    return
+                self._respond(404, self._page(_page_label("invalid")))
+                self._log("head-unknown-path", "-", "", "invalid")
         finally:
             self._head_only = False
 
@@ -517,7 +550,7 @@ class CardHandler(BaseHTTPRequestHandler):
         hdr_bytes = len(self.raw_requestline or b"")
         hdr_bytes += sum(len(k) + len(v) + 4 for k, v in self.headers.items())
         if hdr_bytes > MAX_HEADER_BYTES:
-            self._respond(400, self._page(_PAGES["invalid"]))
+            self._respond(400, self._page(_page_label("invalid", lang=self._request_language())))
             self._log("oversized", "-", "", "invalid")
             return False
         return True
@@ -647,7 +680,10 @@ class CardHandler(BaseHTTPRequestHandler):
             return self._respond(503, self._page(i18n.t('decisions.tile.unavailable_note')))
         secure = provider.secure
         csrf_token = decision_csrf.issue_login(key)
-        error = 'Invalid credentials.' if query == 'failed' else 'Too many attempts; try again later.' if query == 'locked' else ''
+        error = (
+            i18n.t('portal.login.invalid_credentials') if query == 'failed'
+            else i18n.t('portal.login.too_many_attempts') if query == 'locked' else ''
+        )
         return self._respond(
             200,
             self._login_page(csrf_token, error=error),
@@ -678,12 +714,12 @@ class CardHandler(BaseHTTPRequestHandler):
                 form['username'], form['password'], peer_ip=self.client_address[0]
             )
         except RateLimitError:
-            return self._respond(429, self._page('Too many attempts'))
+            return self._respond(429, self._page(i18n.t('portal.login.too_many_title')))
         if principal is None or not acl.mailboxes(principal, Permission.READ_DECISIONS):
             csrf_token = decision_csrf.issue_login(key)
             return self._respond(
                 401,
-                self._login_page(csrf_token, error='Invalid credentials.'),
+                self._login_page(csrf_token, error=i18n.t('portal.login.invalid_credentials')),
                 headers=(('Set-Cookie', decision_csrf.login_cookie_header(csrf_token, secure=secure)),),
             )
         token = provider.issue_session(principal.subject)
@@ -769,7 +805,7 @@ class CardHandler(BaseHTTPRequestHandler):
         static_asset = portal_assets.STATIC_ASSETS.get(path)
         if static_asset is not None:
             if sep:
-                self._respond(404, self._page(_PAGES["invalid"]))
+                self._respond(404, self._page(_page_label("invalid")))
                 return
             payload, ctype = static_asset
             return self._respond(
@@ -811,7 +847,7 @@ class CardHandler(BaseHTTPRequestHandler):
         if path.startswith("/c/") and len(path) > 3:   # and never used for anything else
             self._confirm_card(path[3:])               # GET proves, never applies
             return
-        self._respond(404, self._page(_PAGES["invalid"]))
+        self._respond(404, self._page(_page_label("invalid")))
         self._log("unknown-path", "-", "", "invalid")
 
     def do_POST(self):
@@ -866,7 +902,7 @@ class CardHandler(BaseHTTPRequestHandler):
             self._drain_post_body()
             self._apply_card(path[3:])                 # POST is the only executor
             return
-        self._respond(404, self._page(_PAGES["invalid"]))
+        self._respond(404, self._page(_page_label("invalid")))
         self._log("unknown-post", "-", "", "invalid")
 
     def _drain_post_body(self) -> None:
@@ -881,14 +917,15 @@ class CardHandler(BaseHTTPRequestHandler):
                 break
             remaining -= len(chunk)
 
-    def _choice_form(self, route, token, choices):
+    def _choice_form(self, route, token, choices, *, lang: str | None = None):
+        active = lang or cards._effective_lang()
         return (f'<form method="post" action="/{route}/{html.escape(token, quote=True)}">'
                 + ''.join('<section><h2>' + html.escape(label) + '</h2><p>'
                           + html.escape(help_text) + '</p><button type="submit" '
                           + f'name="action" value="{action}">'
                           + html.escape(label) + '</button></section>'
                           for action, label, help_text in choices)
-                + f'</form><p class="muted">{html.escape(i18n.t("card.review.footer_note"))}</p>')
+                + f'</form><p class="muted">{html.escape(i18n.t("card.review.footer_note", lang=active))}</p>')
 
     def _decision_request(self, token, action=None):
         res = cards.verify_decision(token)
@@ -916,12 +953,12 @@ class CardHandler(BaseHTTPRequestHandler):
                        f'<h2>{html.escape(i18n.t("card.review.why_heading"))}</h2><pre>'
                        + html.escape(cards.notice_context(res['text'])) + '</pre>'
                        + f'<p class="muted">{html.escape(i18n.t("card.review.valid_until", deadline=deadline))}</p>'
-                       + self._choice_form('review', token, _INITIAL_CHOICES))
+                       + self._choice_form('review', token, _initial_choices()))
             self._respond(200, self._page(i18n.t('card.review.page_title'), content))
             self._log('review', res['mailbox'], res['addr'], 'view')
             return
         if action not in cards.ACTION_SET:
-            self._respond(400, self._page(i18n.lookup('CARD_PAGES', 'invalid', 'Invalid')))
+            self._respond(400, self._page(_page_label('invalid')))
             return
         conn = None
         try:
@@ -929,9 +966,12 @@ class CardHandler(BaseHTTPRequestHandler):
             result = cards.apply(dict(res, action=action), conn,
                                  remote=self.client_address[0])
             code = 409 if result == 'already_used' else 200
-            heading = 'Al gebruikt (already_used)' if code == 409 else cards.receipt_text(result, res, conn)
+            heading = (
+                i18n.t('card.review.already_used', lang=cards._effective_lang())
+                if code == 409 else cards.receipt_text(result, res, conn)
+            )
         except Exception:
-            code, heading = 500, 'Ongeldig'
+            code, heading = 500, _page_label('error')
         finally:
             if conn is not None:
                 conn.close()
@@ -949,7 +989,7 @@ class CardHandler(BaseHTTPRequestHandler):
         if (pairs and len(pairs) == 1 and pairs[0][0] == 'action'
                 and pairs[0][1] in (choices or {choice[0] for choice in _TIER3_CHOICES})):
             return pairs[0][1]
-        self._respond(400, self._page(_PAGES['invalid']))
+        self._respond(400, self._page(_page_label('invalid')))
         self._log('tier3-form', '-', '', 'invalid')
         return None
 
@@ -1502,7 +1542,7 @@ class CardHandler(BaseHTTPRequestHandler):
 
     def _tier3_request(self, token: str, action: str | None = None) -> None:
         if len(token) > MAX_TIER3_TOKEN_CHARS:
-            self._respond(403, self._page(_PAGES['invalid']))
+            self._respond(403, self._page(_page_label('invalid')))
             self._log('tier3', '-', '', 'invalid')
             return
         conn = None
@@ -1515,23 +1555,23 @@ class CardHandler(BaseHTTPRequestHandler):
                 else:
                     reason = result.get('reason')
                     code = {'expired': 410, 'bad_mac': 403}.get(reason, 400)
-                    body = self._page(_PAGES['expired' if reason == 'expired' else 'invalid'])
+                    body = self._page(_page_label('expired' if reason == 'expired' else 'invalid'))
             else:
                 result = tier3_cards.apply_question(conn, token, action,
                                                     remote=self.client_address[0])
                 outcome = result.get('result')
                 code = {'already_used': 409, 'expired': 410,
                         'trusted': 200, 'verdict_spam': 200, 'discuss': 200}.get(outcome, 400)
-                heading = {409: i18n.lookup('CARD_PAGES', 'already_used', 'Already used'),
-                           410: i18n.lookup('CARD_PAGES', 'expired', 'Expired'),
-                           200: i18n.t('card.tier3.answer_received')}.get(code, i18n.lookup('CARD_PAGES', 'invalid', 'Invalid'))
+                heading = {409: _page_label('already_used'),
+                           410: _page_label('expired'),
+                           200: i18n.t('card.tier3.answer_received')}.get(code, _page_label('invalid'))
                 body = self._page(heading)
                 if code == 200:
                     receipt = html.escape(result['receipt'])
                     body = body.replace('</body>', f'<pre>{receipt}</pre>\n</body>')
         except Exception:
             # Neither exception text/type nor any untrusted token/body is logged.
-            code, body = 500, self._page(i18n.lookup('CARD_PAGES', 'error', 'Invalid'))
+            code, body = 500, self._page(_page_label('error'))
         finally:
             if conn is not None:
                 try:
@@ -1542,20 +1582,20 @@ class CardHandler(BaseHTTPRequestHandler):
         self._log('tier3', '-', '', str(code))
 
     def _tier3_page(self, result: dict, token: str) -> str:
+        lang = cards._effective_lang()
         def escaped(value):
             return html.escape(str(value), quote=True)
         deadline = time.strftime('%d-%m-%Y %H:%M UTC', time.gmtime(result['exp']))
-        details = (f"<p>{escaped(i18n.t('card.tier3.case'))}: {escaped(result['case'])}</p>\n"
-                   f"<p>{escaped(i18n.t('card.tier3.mailbox'))}: {escaped(result['mailbox'])}</p>\n"
-                   f"<p>{escaped(i18n.t('card.tier3.sender'))}: {escaped(result['addr'])}</p>\n"
-                   f"<p>{escaped(i18n.t('card.tier3.subject'))}: {escaped(result['subject'])}</p>\n"
-                   f"<p>{escaped(i18n.t('card.tier3.expires', deadline=deadline))}</p>\n")
+        details = (f"<p>{escaped(i18n.t('card.tier3.case', lang=lang))}: {escaped(result['case'])}</p>\n"
+                   f"<p>{escaped(i18n.t('card.tier3.mailbox', lang=lang))}: {escaped(result['mailbox'])}</p>\n"
+                   f"<p>{escaped(i18n.t('card.tier3.sender', lang=lang))}: {escaped(result['addr'])}</p>\n"
+                   f"<p>{escaped(i18n.t('card.tier3.subject', lang=lang))}: {escaped(result['subject'])}</p>\n"
+                   f"<p>{escaped(i18n.t('card.tier3.expires', lang=lang, deadline=deadline))}</p>\n")
         dossier = dossier_text(result.get('dossier'))
-        details += (f'<h2>{escaped(i18n.t("card.tier3.findings_heading"))}</h2><pre>'
+        details += (f'<h2>{escaped(i18n.t("card.tier3.findings_heading", lang=lang))}</h2><pre>'
                     + escaped(dossier) + '</pre>')
-        form = self._choice_form('t3', token, (
-            (action, label, _TIER3_HELP[action]) for action, label in _TIER3_CHOICES))
-        return self._page(i18n.t('card.tier3.prompt_title'), details + form)
+        form = self._choice_form('t3', token, _tier3_choices(lang), lang=lang)
+        return self._page(i18n.t('card.tier3.prompt_title', lang=lang), details + form, lang=lang)
 
     # ------------------------------------------------------------------- cards
     def _reject(self, verify_result: dict) -> None:
@@ -1582,8 +1622,8 @@ class CardHandler(BaseHTTPRequestHandler):
 
     def _confirm_page(self, res: dict, token: str) -> str:
         """Self-contained confirmation page: no JS, one form, the token as its address."""
-        lang = i18n.active_language()
-        question = i18n.lookup("CARD_PAGES", f"confirm_{res['action']}", _PAGES[f"confirm_{res['action']}"])
+        lang = cards._effective_lang()
+        question = i18n.lookup("CARD_PAGES", f"confirm_{res['action']}", _PAGES[f"confirm_{res['action']}"], lang=lang)
         q = html.escape(question)
         raw_addr = res.get("addr") or ""
         raw_mailbox = res.get("mailbox") or ""
@@ -1593,36 +1633,33 @@ class CardHandler(BaseHTTPRequestHandler):
         form_token = html.escape(token, quote=True)
         queued = ""
         if res.get('action') == 'dismiss':
-            queued = '<p>' + html.escape(_INITIAL_CHOICES[-1][2]) + '</p>\n'
+            queued = '<p>' + html.escape(_initial_choices(lang)[-1][2]) + '</p>\n'
         if res.get("action") in ("junk", "hold"):
             # dark governs automatic decisions, not this click. The effect is
             # queued; the page must not say the mail already moved.
-            note = html.escape(cards.QUEUED_EFFECT)
-            queued = (
-                f"<p>{note}. Donkere modus geldt voor automatische beslissingen, "
-                "niet voor deze klik.</p>\n")
+            note = str(i18n.lookup("CARD_EFFECTS", "wacht", cards.QUEUED_EFFECT, lang=lang))
+            queued = f"<p>{html.escape(i18n.t('card.confirm.dark_mode_note', lang=lang, note=note))}</p>\n"
             if res.get("action") == "junk":
-                queued += ("<p>rspamd leert deze afzender pas als de mail in Junk "
-                           "staat — nog niet.</p>\n")
-        confirm_btn = html.escape(i18n.t("card.confirm_button"))
+                queued += f"<p>{html.escape(i18n.t('card.confirm.rspamd_junk_note', lang=lang))}</p>\n"
+        confirm_btn = html.escape(i18n.t("card.confirm_button", lang=lang))
         return (f'<!doctype html>\n<html lang="{lang}">\n<head>'
                 "<meta charset=\"utf-8\">"
                 f"<title>{q}</title></head>\n<body>\n"
                 f"<h1>{q}</h1>\n"
-                f"<p>{html.escape(i18n.t('card.confirm.addressed_to', mailbox=raw_mailbox))}</p>\n"
-                f"<p>{html.escape(i18n.t('card.confirm.sender', addr=raw_addr))}</p>\n"
-                f"<p>{html.escape(i18n.t('card.confirm.expires_hours', deadline=deadline, hours=hours_left))}</p>\n"
+                f"<p>{html.escape(i18n.t('card.confirm.addressed_to', lang=lang, mailbox=raw_mailbox))}</p>\n"
+                f"<p>{html.escape(i18n.t('card.confirm.sender', lang=lang, addr=raw_addr))}</p>\n"
+                f"<p>{html.escape(i18n.t('card.confirm.expires_hours', lang=lang, deadline=deadline, hours=hours_left))}</p>\n"
                 f"{queued}"
                 f'<form method="post" action="/c/{form_token}">\n'
                 f'<button type="submit">{confirm_btn}</button>\n'
                 "</form>\n"
-                f"<p>{html.escape(i18n.t('card.confirm.single_use'))}</p>\n"
+                f"<p>{html.escape(i18n.t('card.confirm.single_use', lang=lang))}</p>\n"
                 "</body>\n</html>\n")
 
     def _apply_card(self, token: str) -> None:
         """POST /c/<token>: verify and apply exactly once — the atomic claim lives here."""
         if len(token) > MAX_TOKEN_CHARS:
-            self._respond(403, self._page(_PAGES["invalid"]))
+            self._respond(403, self._page(_page_label("invalid")))
             self._log("too-long-token", "-", "", "invalid")
             return
         res = cards.verify(token)
@@ -1638,7 +1675,7 @@ class CardHandler(BaseHTTPRequestHandler):
         except Exception as exc:               # a DB hiccup must stay a clean page
             self._log(f"{action} error={type(exc).__name__}", res.get("mailbox", ""),
                       res.get("addr", ""), "error")
-            self._respond(500, self._page(_PAGES["error"]))
+            self._respond(500, self._page(_page_label("error")))
             return
         finally:
             if store is not None:
@@ -1647,12 +1684,13 @@ class CardHandler(BaseHTTPRequestHandler):
                 except Exception:
                     pass
 
+        known_effects = i18n.catalog(cards._effective_lang()).get("CARD_EFFECTS") or cards.EFFECT_TEXT
         if result == "already_used":
-            heading, code = _PAGES["already_used"], 409
-        elif result in cards.EFFECT_TEXT:
+            heading, code = _page_label("already_used"), 409
+        elif result in known_effects:
             heading, code = receipt, 200
         else:
-            heading, code = _PAGES["invalid"], 400
+            heading, code = _page_label("invalid"), 400
         self._log(action, res["mailbox"], res["addr"], result)
         self._respond(code, self._page(heading))
 

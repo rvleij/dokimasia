@@ -109,16 +109,22 @@ def propose(store, p, *, now=None, secret=None):
         inserted = store._rows('INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO NOTHING RETURNING k',
                                (key, json.dumps(record)))
         if inserted:
-            peildatum = f"; peildatum headeroogst: {p['as_of']}" if p.get('as_of') else ''
-            from . import instance as _instance
+            from . import i18n, instance as _instance
+            as_of_part = i18n.t('ops.brand_candidate_as_of', as_of=p['as_of']) if p.get('as_of') else ''
             base_url = (_instance.current_instance().instance.public_url
                         if _instance.has_explicit_instance() else cards.DEFAULT_ALERT_BASE_URL)
-            text = (f"[dokimasia ops] Merk-domeinkandidaat: {p['brand']} → {p['domain']}\n"
-                    f"Mailbox: {p['mailbox']}\nAfzender: {p['sender']}\n"
-                    f"DMARC: pass voor {p['domain']}; VT: 0/{p['vt']['total']} malicious, niet bekend kwaad ≠ vertrouwd\n"
-                    f"Eerdere mails: {p['history_hits']}; eerste keer: {p['first_seen']}{peildatum}\n"
-                    f"Geen lookalike; merk-token aanwezig. Nog NIET toegevoegd.\n"
-                    f"Bevestigen of afwijzen: {base_url.rstrip('/')}/brand/{token}")
+            text = i18n.t(
+                'ops.brand_candidate',
+                brand=p['brand'],
+                domain=p['domain'],
+                mailbox=p['mailbox'],
+                sender=p['sender'],
+                vt_total=p['vt']['total'],
+                history_hits=p['history_hits'],
+                first_seen=p['first_seen'],
+                as_of=as_of_part,
+                url=f"{base_url.rstrip('/')}/brand/{token}",
+            )
             # Family ownership changes belong to the configured operator, not a child's DM.
             store.add_alert('ops', text, mailbox=_instance.operator_mailbox())
         store._write('COMMIT')
