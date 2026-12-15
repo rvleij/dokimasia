@@ -1,19 +1,19 @@
 # Updating & Rollback Guide
 
-This guide covers safe, repeatable upgrades for Docker Compose Dokimasia installations, including database backups, automatic schema migrations, secret rotation, and rollbacks.
+This guide explains how to safely upgrade a Docker Compose Dokimasia deployment, including database backups, automatic schema migrations, secret rotation, and rollbacks.
 
-> **Operator attested deployments:** If you run Dokimasia with `--profile operator`, attested image manifests, and `deploy-watch`, see [`docs/release-playbook.md`](release-playbook.md) and [`scripts/dokimasia-release-train.py`](../scripts/dokimasia-release-train.py) in addition to this guide.
+> **Attested operator deployments:** If you run `--profile operator` with integrity attestation and deploy-watch supervision, also read [`docs/release-playbook.md`](release-playbook.md) alongside [`scripts/dokimasia-release-train.py`](../scripts/dokimasia-release-train.py).
 
 ---
 
 ## Before You Upgrade
 
-1. **Read [`CHANGELOG.md`](../CHANGELOG.md)** for any new optional settings in `config/instance.toml` or new SQL migrations under `deploy/sql/`.
-2. **Record the current release tag / Git SHA** so you can roll back cleanly if needed:
+1. **Check [`CHANGELOG.md`](../CHANGELOG.md)** for new optional settings in `config/instance.toml` or new release notes.
+2. **Save your current commit / tag** so rollback takes one command:
    ```bash
    git rev-parse HEAD > .last-known-good-sha
    ```
-3. **Take a PostgreSQL backup** before upgrading:
+3. **Take a PostgreSQL backup** before updating:
    ```bash
    set -a && source .env && set +a
    mkdir -p backups
@@ -27,47 +27,47 @@ This guide covers safe, repeatable upgrades for Docker Compose Dokimasia install
 ## Standard Upgrade Procedure (Prebuilt GHCR Images)
 
 ```bash
-# 1. Pull the latest repo compose/docs (or checkout a specific tag e.g. v2026.12.1)
+# 1. Fetch updated compose definitions and release tags (or check out a tag such as v2026.12.4)
 git fetch origin
 git pull --ff-only origin main
 
 # 2. Pull updated multi-arch images and restart
-#    The one-shot `migrate` service automatically applies any pending 002+ SQL migrations
+#    The one-shot `migrate` service automatically applies any pending SQL migrations
 #    before `dokimasia`, `ops`, and `portal` start.
 docker compose pull
 docker compose up -d
 
-# If you run the offline attachment extractor profile:
+# If using the offline attachment sandbox profile:
 DOKIMASIA_ATTACHMENT_EXTRACTION=1 docker compose --profile attachments pull
 DOKIMASIA_ATTACHMENT_EXTRACTION=1 docker compose --profile attachments up -d
 ```
 
-*(If pinning to a release tag, run `git checkout vYYYY.M.N` instead. By default `compose.yaml` tracks the stable `:latest` channel, which only moves on tagged CalVer releases like `v2026.12.1`. To follow every merged fix on `main` between packed releases, set `DOKIMASIA_IMAGE_TAG=edge`—or pin an immutable `sha-<short>` tag—in `.env` before running `docker compose pull && docker compose up -d`. Prefer pulling from the Docker Hub mirror instead of GHCR? Set `DOKIMASIA_IMAGE=docker.io/rvleij/dokimasia:latest` (and `DOKIMASIA_EXTRACTOR_IMAGE` / `DOKIMASIA_OPERATOR_IMAGE` if enabled) in `.env`. Building locally from source? Use `docker compose -f compose.yaml -f compose.build.yaml build --pull && docker compose -f compose.yaml -f compose.build.yaml up -d` so base-image digests and Debian security updates (`libpq5`, OpenSSL, `libc6`, `bubblewrap`, `libzbar0`) are never served from a stale local cache.)*
+*(To pin a release tag, run `git checkout vYYYY.M.N`. By default `compose.yaml` tracks the stable `:latest` tag, which advances only on tagged releases. To test merged fixes on `main` between releases, set `DOKIMASIA_IMAGE_TAG=edge` or an immutable `sha-<short>` tag in `.env` before pulling. To use Docker Hub instead of GHCR, set `DOKIMASIA_IMAGE=docker.io/rvleij/dokimasia:latest` — plus `DOKIMASIA_EXTRACTOR_IMAGE` / `DOKIMASIA_OPERATOR_IMAGE` if used — in `.env`. If building locally from source, run `docker compose -f compose.yaml -f compose.build.yaml build --pull && docker compose -f compose.yaml -f compose.build.yaml up -d` so base Debian/security updates stay current.)*
 
-> **Operator attested deployments with an attachments overlay:** Standard open-source installs pull prebuilt `ghcr.io/rvleij/dokimasia-extractor` images via `compose.yaml --profile attachments`. In attested operator deployments, run `scripts/dokimasia-release-train.py release --branch origin/main --pull-image` (or `pull-extractor` standalone): it automatically pulls `ghcr.io/rvleij/dokimasia-attested:sha-<40hex>` and `ghcr.io/rvleij/dokimasia-extractor-attested:sha-<40hex>` (or pass `--registry-prefix docker.io/rvleij` to pull from the Docker Hub mirror), cryptographically verifies all 7 `MANIFEST_*` labels, `EXTRACTOR_SOURCE_SHA`, `org.opencontainers.image.revision`, and UID `10001` contract against clean `git archive`, and deploys without a local Docker build. *(Building locally without GHCR? Use `build-extractor` and pass `--extractor-tag` to `release` whenever any of the 6 registered extractor files, `deploy/Dockerfile.extractor`, or `requirements/extractor.txt` changed.)*
+> **Attested operator deployments with attachments enabled:** Standard installs pull `ghcr.io/rvleij/dokimasia-extractor` cleanly via `--profile attachments`. Attested operator fleets run `scripts/dokimasia-release-train.py release --branch origin/main --pull-image` (or `pull-extractor`), which pulls and verifies both attested images and manifests from clean `git archive` (pass `--registry-prefix docker.io/rvleij` to pull from Docker Hub). When building attested images locally, run `build-extractor` and pass `--extractor-tag` to `release` whenever extractor code or `requirements/extractor.txt` changed.
 
 ---
 
 ## Post-Upgrade Verification Checklist
 
 ```bash
-# 1. All expected containers are running and healthy
+# 1. Confirm all expected containers are running and healthy
 docker compose ps
 
-# 2. Verify schema migration ledger matches the image
+# 2. Confirm database migration status matches the running image
 docker compose run --rm migrate --verify
 
-# 3. Portal health check responds 200 OK
+# 3. Confirm portal health check returns 200 OK
 curl -fsS http://127.0.0.1:8793/healthz
 
-# 4. Ops scheduler healthcheck passes (exit code 0)
+# 4. Confirm ops scheduler healthcheck exits 0
 docker compose exec ops python -m dokimasia.ops --healthcheck
 
-# 5. Inspect recent logs for errors or crash loops
+# 5. Check recent logs for errors
 docker compose logs --since 5m dokimasia ops portal
 ```
 
-Open the portal and verify that **Overview**, **Mail Stream**, **Investigated** (query route `/?weergave=onderzocht`), **Senders & Learning**, and **Statistics** load cleanly.
+Open the portal and verify that **Overview**, **Mail Stream**, **Investigations**, **Senders & Learning**, and **Statistics** load cleanly.
 
 ---
 
@@ -76,23 +76,23 @@ Open the portal and verify that **Overview**, **Mail Stream**, **Investigated** 
 `compose.yaml` pins `pgvector/pgvector:0.8.7-pg17-trixie` by immutable digest. When upgrading across PostgreSQL major versions in the future:
 
 1. Stop `dokimasia`, `ops`, and `portal` (`docker compose stop dokimasia ops portal`).
-2. Take a full logical dump with `pg_dump --format=custom`.
-3. Create a fresh PG data volume on the new major version and restore with `pg_restore`.
-4. Run `docker compose up -d` (the one-shot `migrate` service automatically syncs the `dokimasia_cards` role password and verifies grants before starting `dokimasia`, `ops`, and `portal`).
+2. Take a full logical dump using `pg_dump --format=custom`.
+3. Create a clean data volume on the new PostgreSQL version and restore via `pg_restore`.
+4. Run `docker compose up -d` (`migrate` automatically syncs the restricted portal role and checks permissions before starting application services).
 
 ---
 
 ## Rotating Secrets
 
-All secrets live in `.env` (or `.env.portal`) and are never baked into images:
+All secrets stay inside `.env` (or `.env.portal`) and are never baked into container images:
 
 | Secret | Rotation steps |
 |---|---|
 | `OPENAI_API_KEY` / LLM key | Update in `.env`, then `docker compose up -d dokimasia ops` |
-| `DOKIMASIA_IMAP_PW_*` | Generate a new IMAP-only app password at your mail provider, update `.env`, then `docker compose up -d dokimasia` |
-| `DOKIMASIA_CARD_SECRET` | Update in `.env` (`openssl rand -hex 32`), then `docker compose up -d dokimasia ops portal` *(invalidates active browser sessions and previously minted action links)* |
-| `DOKIMASIA_CARDS_PGPASSWORD` | Update in `.env` / `.env.portal`, then `docker compose up -d` (`migrate` syncs the `dokimasia_cards` PG role password automatically before restarting `portal`) |
-| `DOKIMASIA_PORTAL_PW_*` | Regenerate `scrypt` hash with `python3 -m dokimasia.decision_access --hash-password`, update `.env`, then `docker compose up -d portal` |
+| `DOKIMASIA_IMAP_PW_*` | Issue a new IMAP-only app password at your provider, update `.env`, then `docker compose up -d dokimasia` |
+| `DOKIMASIA_CARD_SECRET` | Update in `.env` (`openssl rand -hex 32`), then `docker compose up -d dokimasia ops portal` *(logs out active portal sessions and invalidates previously issued email card links)* |
+| `DOKIMASIA_CARDS_PGPASSWORD` | Update in `.env` / `.env.portal`, then `docker compose up -d` (`migrate` syncs the portal database password automatically before starting `portal`) |
+| `DOKIMASIA_PORTAL_PW_*` | Generate a fresh `scrypt` hash with `python3 -m dokimasia.decision_access --hash-password`, update `.env`, then `docker compose up -d portal` |
 
 ---
 
@@ -100,7 +100,7 @@ All secrets live in `.env` (or `.env.portal`) and are never baked into images:
 
 ### Image / Code-Only Rollback (No Schema Changes)
 
-Pin `DOKIMASIA_IMAGE_TAG=<previous-version>` in `.env` (or `git checkout "$(cat .last-known-good-sha)"`), then:
+Set `DOKIMASIA_IMAGE_TAG=<previous-version>` in `.env` (or `git checkout "$(cat .last-known-good-sha)"`), then run:
 
 ```bash
 docker compose up -d

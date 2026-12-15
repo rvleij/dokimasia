@@ -1,42 +1,42 @@
-# Dokimasia Development & Release Flow (Option B)
+# Dokimasia Development & Release Flow
 
-This document defines the standard development, review, and release workflow for Dokimasia. If practice diverges from this document, update this file explicitly rather than silently bypassing the process.
+This document defines the standard development, code review, and release workflow for Dokimasia. If practice changes, update this document explicitly rather than silently bypassing steps.
 
 ## Branching Model
 
-- **`main` is the production/release line, not the attestation record.** For attested operator deployments, the running release is recorded in `deployed.json`, and release proof applies to the exact candidate `git archive` SHA and immutable image digest.
-- **Feature branches are short-lived** (hours to days) and deleted after merge.
-- **`attic/<name>-<date>`** archives work intentionally kept off `main` (e.g., rejected or superseded security experiments).
-- **Never develop features directly in the canonical `main` checkout.** Only the release step writes to `main` (aside from standalone docs-only commits merged after a live rollout).
+- **`main` is the release branch, not an image build record.** For attested operator deployments, the live deployed release is recorded in `deployed.json`, linking the exact candidate `git archive` commit SHA and immutable container image digest.
+- **Feature branches stay short-lived** and are removed once merged.
+- **`attic/<name>-<date>`** preserves superseded or rejected experiments kept outside `main`.
+- **Never develop directly inside the canonical `main` checkout.** Only the final release merge updates `main` (apart from standalone docs-only updates merged after a release).
 
 ## Isolated Worktrees
 
-Create an isolated Git worktree and dedicated feature branch for every task:
+Create an isolated Git worktree and feature branch for every change:
 
 ```bash
 git worktree add -b feat/<id>-<slug> .worktrees/<id> HEAD
 ```
 
-- **Why isolated worktrees:** Two contributors or agents editing the same working tree can overwrite each other's commits or accidentally revert a concurrent fix during release.
-- **Untracked files and secrets:** A worktree inherits `.git` history but **not** untracked local files from the canonical checkout. Secrets stay outside Git (`.env`, `.env.portal`, `config/instance.toml`, `config/mailboxes/*.toml`) and are never committed.
-- **Read-only work** (audits, metrics, code reviews) may run in a detached checkout or read-only directory.
+- **Why isolated worktrees:** Multiple contributors or agents working in the same checkout can overwrite each other's changes or interfere with releases.
+- **Secrets stay outside Git:** Worktrees share repository history but not untracked local files. Never commit `.env`, `.env.portal`, `config/instance.toml`, or `config/mailboxes/*.toml`.
+- **Read-only tasks** (audits, metrics, code reviews) should inspect a detached checkout or clean read-only directory.
 
 ## Parallel Work Rules
 
 | Combination | Allowed in parallel? | Rationale |
 |---|---|---|
-| Feature (backend + portal) + unrelated bugfix | **Yes** | Disjoint code paths; low merge-conflict risk |
-| Two features touching both backend and portal | **No** | Overlapping edits create semantic merge conflicts that outweigh parallelism |
-| Separate subsystems (portal vs. daemon vs. detection rules) | **Yes** | File sets do not overlap |
-| Dokimasia + another repository | **Yes, always** | Separate repo, worktree, and container image |
-| Two branches editing `compose.yaml` (or compose overlays) | **No** | Keep a single owner per batch to avoid conflicting service/tag pins |
-| Two branches adding SQL migrations under `deploy/sql/` | **No, unless sequence numbers are coordinated** | Git merges two new migration files cleanly even when their DDL conflicts |
+| Backend/portal feature + unrelated bugfix | **Yes** | Separate code paths; low conflict risk |
+| Two features changing both backend and portal | **No** | Overlapping changes cause semantic merge conflicts |
+| Disjoint subsystems (portal vs. mail worker vs. rules) | **Yes** | Non-overlapping files |
+| Dokimasia + another repository | **Yes, always** | Separate repository, worktree, and container images |
+| Two branches editing `compose.yaml` or compose overlays | **No** | Keep one owner per batch to avoid conflicting service definitions |
+| Two branches adding SQL migrations under `deploy/sql/` | **No, unless sequence numbers are coordinated** | Concurrent migration numbers collide conceptually even if Git merges both files |
 
-The limiting factor is **merge surface area**, not the number of branches. When in doubt, split by file ownership rather than by feature label.
+Limit parallel work by **merge surface area**, not branch count. When splitting tasks, divide by file ownership.
 
 ## Delivery Chain
 
-1. **Build & test:** Develop on a dedicated worktree branch with unit and PostgreSQL integration tests. Avoid modifying compose files or adding SQL migrations unless explicitly scoped to the task.
+1. **Build & test:** Develop inside a worktree branch with unit and isolated PostgreSQL tests. Avoid touching compose files or SQL migrations unless required by the task.
    ```bash
    # Fast local unit tests (no PostgreSQL required)
    python3 -m unittest discover -s tests -t .
@@ -49,25 +49,25 @@ The limiting factor is **merge surface area**, not the number of branches. When 
    python3 scripts/validate_detection_packs.py --json
    python3 scripts/replay_gap_suite.py --benchmark
    ```
-2. **Independent read-only review:** Audit the **exact candidate commit SHA** (detached checkout, not an unverified working tree or verbal summary) against Dokimasia's safety invariants (`\Seen` preservation, guarded `EXPUNGE`, `final = max(model_verdict, rule_floor)`, authenticated `smtp.auth=` skip-review, IMAP-only credentials, privacy isolation).
-3. **Integration & merge:** Merge on an isolated integration/PR branch, re-run the full verification suite on the merged tree, and require explicit human approval before merging to `main` or pushing.
+2. **Independent read-only review:** Audit the **exact candidate commit SHA** against Dokimasia's safety boundaries (`\Seen` preservation, guarded `EXPUNGE`, strict rule floors, authenticated `smtp.auth=` self-mail skip, IMAP-only credentials, and privacy boundaries).
+3. **Integration & merge:** Validate the candidate branch thoroughly and require explicit human approval before merging to `main` or pushing.
 4. **Release (two-track model):**
-   - **Packed open-source releases (CalVer `vYYYY.M.N`):** Tag a Calendar Versioning release (`vYYYY.M.N`, unpadded month, e.g. `v2026.12.1`) on `main` when shipping features, UX changes, or accumulated patch batches. Pushing the tag triggers `.github/workflows/release.yml`, publishing multi-arch (`linux/amd64`, `linux/arm64`) runtime and attested images to GHCR (`ghcr.io/rvleij/dokimasia`, `ghcr.io/rvleij/dokimasia-extractor`, `ghcr.io/rvleij/dokimasia-attested`, and `ghcr.io/rvleij/dokimasia-extractor-attested`) and mirroring identical multi-arch manifests and tags (`YYYY.M.N`, `YYYY.M`, `YYYY`, `latest`, `sha-*`) to Docker Hub (`docker.io/rvleij/dokimasia*`). See [`docs/public-release-checklist.md`](public-release-checklist.md).
-   - **Frequent small fixes between releases (`:edge` / `:sha-<40hex>`):** Every merge to `main` automatically publishes `:edge` and immutable `:sha-<40hex>` images (runtime + attested) **without** moving `:latest`. Production deployments can pick up small fixes right away via `scripts/dokimasia-release-train.py release --branch origin/main --pull-image` (attested `:sha-<40hex>`) or `DOKIMASIA_IMAGE_TAG=edge` (standard Compose), then roll accumulated fixes into the next CalVer tag when ready.
-   - **Attested operator deployments:** Follow the mandatory release sequence below and in [`docs/release-playbook.md`](release-playbook.md).
+   - **Packed open-source releases (CalVer `vYYYY.M.N`):** Tag a Calendar Versioning release (unpadded month, e.g. `v2026.12.4`) on `main` when shipping feature or patch batches. Pushing the tag triggers `.github/workflows/release.yml`, publishing multi-arch (`linux/amd64`, `linux/arm64`) standard and attested images to GHCR and mirroring identical manifests and tags (`YYYY.M.N`, `YYYY.M`, `YYYY`, `latest`, `sha-*`) to Docker Hub. See [`docs/public-release-checklist.md`](public-release-checklist.md).
+   - **Between releases (`:edge` / `:sha-<40hex>`):** Merging to `main` publishes `:edge` and immutable `:sha-<40hex>` images without advancing `:latest`. Deployments can apply intermediate fixes immediately via `scripts/dokimasia-release-train.py release --branch origin/main --pull-image` (attested) or `DOKIMASIA_IMAGE_TAG=edge` (standard Compose).
+   - **Attested operator deployments:** Follow the sequence below and [`docs/release-playbook.md`](release-playbook.md).
 
 ## Mandatory Release Sequence (Attested Operator Deployments)
 
-Two non-runtime operator CLIs automate verification and attested cutovers:
+Two non-runtime CLIs manage verification and attested cutovers:
 - `python3 scripts/test_disposable_pg.py` — fast, network-isolated (`--network none`) disposable PostgreSQL + pgvector test runner (`fsync=off`, neutral container name `pg-disposable-*`).
-- `python3 scripts/dokimasia-release-train.py pull|pull-extractor|build|build-extractor|release|proof` — enforces the mandatory sequence (pulling and cryptographically verifying prebuilt attested GHCR images via `release --pull-image` — or building locally from clean `git archive` — before touching `main`, followed by uninterrupted `ff-only` → `deploy` → `migrate` → `verify` → `integrity` → full close-out proof).
+- `python3 scripts/dokimasia-release-train.py pull|pull-extractor|build|build-extractor|release|proof` — automates the attested release chain (`release --pull-image` or clean `git archive` build before updating `main`, followed by `ff-only`, deploy, migrate, verify, integrity check, and proof).
 
-1. **Pull & verify prebuilt attested GHCR image (or build from an immutable candidate archive):** Leave the production checkout and `main` on the currently deployed predecessor while pulling `ghcr.io/rvleij/dokimasia-attested:sha-<40hex>` via `release --pull-image` (preferred — verifies all seven `MANIFEST_*` labels, `org.opencontainers.image.revision`, `EXTRACTOR_SOURCE_SHA`, `/app/build-manifest.json` against clean `git archive`, and UID `10001` readability without building locally) or building locally from clean `git archive`. (Pass `--run-tests` when releasing an un-CI'd local branch.) Never build attested images directly from a dirty working tree.
-2. **Swap source and deploy uninterrupted:** Verify the predecessor before swapping source. Under the shared `watch.lock`, run `git merge --ff-only <candidate>` on `main` immediately followed by deploying the already-built image. Do not pause or run separate tests between the source swap and container recreation. The deploy step updates the operator record (`deployed.json`).
-3. **`main` intentionally trails the candidate image until cutover:** Release proof binds the candidate archive SHA and immutable image digest, not a premature `main` head.
-4. **Verify — and roll back source and image together on failure:** `scripts/dokimasia-deploy.py verify` must exit `0` with `{"failures": []}`, and `dokimasia.integrity check` must confirm all configured units are healthy. On a red `verify`, roll back **both** `main` and the running image to the predecessor so source, `deployed.json`, and running containers match again. Never leave candidate source checked out above a rolled-back image.
-5. **Keep docs-only commits outside attested release candidates:** A documentation commit changes the Git SHA and therefore shifts attestation metadata. Land documentation updates as standalone docs-only commits on `main` after a live release. Docs are excluded from runtime manifests and do not require re-attesting or redeploying containers.
+1. **Pull & verify attested image (or build from clean `git archive`):** Keep `main` on the deployed predecessor while verifying the candidate image (pass `--run-tests` only when releasing an un-CI'd local branch). Never build attested images from a dirty working tree.
+2. **Swap source and deploy together:** Under the shared deployment lock, fast-forward `main` (`git merge --ff-only <candidate>`) and immediately deploy the verified image without pausing in between.
+3. **`main` trails the candidate image until cutover:** Release proof binds the candidate archive SHA and image digest rather than a prematurely fast-forwarded `main`.
+4. **Verify — or roll back source and image together:** `scripts/dokimasia-deploy.py verify` must exit `0` with `{"failures": []}`, and `python3 -m dokimasia.integrity check` must report healthy across all configured units. On failure, roll back **both** `main` and the running containers together.
+5. **Keep docs-only commits outside attested release candidates:** Documentation updates change Git commit hashes and therefore shift source manifests. Land docs-only commits on `main` outside active attested rollouts — documentation does not affect runtime integrity manifests or require container rebuilds.
 
-### Why Source Swaps Only at Deploy Time
+### Why `main` Advances Only at Cutover
 
-`ops` health checks compare the mounted source tree against the build manifest baked into the running container image. Fast-forwarding `main` while the previous image is still running is **by definition** drift and triggers an `unrecorded-drift` health alert. Keeping `main` pinned to the deployed image until cutover keeps health alerts trustworthy and actionable.
+Health probes compare the mounted checkout against the manifest baked into running containers. Fast-forwarding `main` while an older container is still running creates immediate divergence and triggers a drift alert. Advancing `main` only at cutover keeps integrity alerts accurate.

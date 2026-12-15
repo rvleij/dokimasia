@@ -111,8 +111,8 @@ class ScopedLedger:
                 op_box = inst.address_for(ops[0]) if ops else inst.address_for(inst.mailbox_labels[0])
             else:
                 op_box = self._scope() if getattr(self, 'mailbox', '') else ''
-            self.add_alert('ops', '[dokimasia ops] VirusTotal tijdelijk uitgeschakeld: ' + reason +
-                           '; fail open, reputatiedekking ontbreekt tot ' + str(int(until)),
+            from . import i18n
+            self.add_alert('ops', i18n.t('ops.vt_disabled', reason=reason, until=int(until)),
                            mailbox=op_box)
         if until > state['disabled_until']:
             self._write('UPDATE vt_quota_state SET disabled_until=?,reason=? WHERE id=1', (until, reason))

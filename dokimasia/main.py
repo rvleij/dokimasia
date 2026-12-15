@@ -867,6 +867,7 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
                 and box is not None and getattr(box, 'conn', None) is not None):
             from . import imap_context as _imap_ctx
             try:
+                from . import i18n as _i18n
                 imap_ctx = _imap_ctx.gather_doubt_context(
                     box,
                     msg=msg,
@@ -878,6 +879,7 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
                     claimed_org=verdict.claimed_org,
                     auth=sig['auth'],
                     enable_full_body=_imap_full_body_enabled(),
+                    lang=_i18n.active_language(),
                 )
             except _imap_ctx.ImapRestoreError:
                 raise

@@ -91,8 +91,18 @@ class WatchdogTests(unittest.TestCase):
             self.assertEqual(len(sent),1)
             self.run_tick(path,send=send,now=NOW+3)
             self.assertEqual(len(sent),2)
-            self.assertIn('HERSTEL',sent[1]['text'])
+            self.assertIn('RECOVERY',sent[1]['text'])
             self.assertNotEqual(sent[0]['key'],sent[1]['key'])
+            from dokimasia import i18n
+            for lang, expected in (('nl', 'HERSTEL'), ('de', 'WIEDERHERGESTELLT')):
+                with i18n.use_language(lang):
+                    sent_loc = []
+                    self.run_tick(Path(tempfile.mkdtemp()), send=lambda it: (sent_loc.append(dict(it)), receipt(it))[1])
+                    p_loc = probes(); p_loc['child1'].update(ok=False, reasons=['stale_successful_poll'])
+                    p_dir = Path(tempfile.mkdtemp())
+                    for n in range(3): self.run_tick(p_dir, p_loc, lambda it: (sent_loc.append(dict(it)), receipt(it))[1], now=NOW+n)
+                    self.run_tick(p_dir, send=lambda it: (sent_loc.append(dict(it)), receipt(it))[1], now=NOW+3)
+                    self.assertIn(expected, sent_loc[-1]['text'])
 
     def test_failed_delivery_durable_same_transaction(self):
         with tempfile.TemporaryDirectory() as d:

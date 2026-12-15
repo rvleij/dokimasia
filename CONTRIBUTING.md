@@ -1,6 +1,6 @@
 # Contributing to Dokimasia
 
-Thank you for your interest in contributing to **[Dokimasia](https://dokimasia.dev)**! For general questions, bug reports, or feature requests, reach out via [GitHub Issues](https://github.com/rvleij/dokimasia/issues).
+Thank you for contributing to **[Dokimasia](https://dokimasia.dev)**! For general questions, bug reports, or feature requests, reach out via [GitHub Issues](https://github.com/rvleij/dokimasia/issues).
 
 ## Core Safety Invariants (Non-Negotiable)
 
@@ -14,9 +14,9 @@ Every pull request must preserve Dokimasia's foundational safety boundaries:
    - Never auto-move mail to `Junk` — only an explicit human click in the portal may queue a move to `Junk`.
 3. **Monotonic Deterministic Safety Floor:** Preserve `final = max(model_verdict, rule_floor)`. Prompt injection inside an untrusted email must never lower a hard rule floor or payment/IBAN deviation floor.
 4. **Least-Privilege Portal & Privacy Isolation:**
-   - The web portal (`dokimasia.card_server`) connects solely under the restricted `dokimasia_cards` PostgreSQL role and never opens IMAP connections.
+   - The web portal connects solely under the restricted `dokimasia_cards` PostgreSQL role and never opens IMAP connections.
    - Never allow inline secrets in `instance.toml` (`*_env` / `*_file` references only).
-   - Keep mailbox boundaries strict across alerts, portal views, and A2A/investigator contexts.
+   - Keep mailbox boundaries strict across alerts, portal views, and investigation/A2A contexts.
 
 ---
 
@@ -41,18 +41,18 @@ python3 scripts/validate_detection_packs.py --json
 
 ---
 
-## Adding Detection Packs or Brand Packs
+## Adding Detection Packs, Brand Packs, or Translations
 
-- **Community detection packs** live under `dokimasia/packs/` (`saas_abuse_global.json`, `tactics_community.json`). Run `python3 scripts/validate_detection_packs.py --json` and `python3 scripts/replay_gap_suite.py --benchmark` to verify ReDoS safety and zero regressions.
-- **Brand domain packs** live under `dokimasia/brands/` (`global.json`, `nl.json`).
-- **Translations** live under `dokimasia/i18n/` (`en.py`, `nl.py`, `de.py`).
+- **Community detection packs** live under `dokimasia/packs/` (such as SaaS abuse domains, community tactic rules, and regional taxonomy packs). Run `python3 scripts/validate_detection_packs.py --json` and `python3 scripts/replay_gap_suite.py --benchmark` to verify schema safety, ReDoS protection, and zero regressions.
+- **Brand domain packs** live under `dokimasia/brands/`.
+- **Translations** live under `dokimasia/i18n/` (`en`, `nl`, `de`).
 
 ---
 
 ## SQL Migrations
 
-- All ordered migrations live under `deploy/sql/` (`001-baseline.sql`, `002-...sql`, ...).
-- Never edit an already-released migration file after release; add the next sequential numbered migration instead, and verify idempotency and grants for `dokimasia_cards`.
+- Ordered database migrations live under `deploy/sql/`.
+- Never edit an already-released migration file after release; add the next sequential numbered migration instead, and verify idempotency alongside read/portal grants for `dokimasia_cards`.
 
 ---
 

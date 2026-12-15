@@ -173,11 +173,12 @@ def measured_v2_rows(measured: dict | None) -> list[tuple[str, str]]:
     # 3. Composite behavioral drift
     comp = measured.get('composite_drift')
     if 'composite_behavioral_drift' in codes or (isinstance(comp, dict) and comp.get('drifted')):
+        from .i18n.localize import localize_signal_text
         comp_chips: list[str] = []
         if isinstance(comp, dict):
             for cue in (comp.get('cues') or comp.get('reasons') or ())[:4]:
                 if cue:
-                    comp_chips.append(f'<span class="chip">{escape(str(cue))}</span>')
+                    comp_chips.append(f'<span class="chip">{escape(localize_signal_text(str(cue)))}</span>')
         tail = (' ' + ' '.join(comp_chips)) if comp_chips else ''
         rows.append((
             i18n.t('portal.measured.composite_label'),
@@ -442,8 +443,10 @@ def mail_detail(row: dict, labels, selected: str) -> str:
     # 1. Compact Header (subject is already in <h1>)
     top_bar = []
     if row.get('decision_id'):
+        raw_st = str(row.get('decision_status') or '')
+        loc_st = str(i18n.lookup('DECISION_STATUS_LABELS', raw_st, raw_st))
         case_txt = i18n.t('portal.detail.card_open_case', id=int(row['decision_id']),
-                          status=str(row.get('decision_status') or ''))
+                          status=loc_st)
         top_bar.append(f'<a class="jump-link" href="/decisions/{int(row["decision_id"])}">{escape(case_txt)} →</a>')
     top_bar_html = f'<div class="case-top">{"".join(top_bar)}</div>' if top_bar else ''
     header_html = (
@@ -573,9 +576,10 @@ def mail_detail(row: dict, labels, selected: str) -> str:
 
     style_prof = row.get('style_profile')
     if isinstance(style_prof, dict) and style_prof:
+        raw_f = str(style_prof.get('formality') or 'unknown')
         st_txt = i18n.t(
             'portal.detail.style_summary',
-            formality=str(style_prof.get('formality') or 'unknown'),
+            formality=str(i18n.lookup('FORMALITY_LABELS', raw_f, raw_f)),
             primary_lang=str(style_prof.get('primary_lang') or '-'),
             samples=int(style_prof.get('sample_n') or 0),
         )
@@ -988,7 +992,8 @@ def learning(
                 out_n = int(c.get('cig_out_n') or 0)
                 id_bits.append(f'<small>{in_n}↓/{out_n}↑</small>')
             if c.get('style_samples'):
-                st_f = str(c.get('style_formality') or 'unknown')
+                raw_f = str(c.get('style_formality') or 'unknown')
+                st_f = str(i18n.lookup('FORMALITY_LABELS', raw_f, raw_f))
                 st_l = str(c.get('style_lang') or '-')
                 id_bits.append(f'<small>{escape(st_f)} · {escape(st_l)} ({int(c["style_samples"])}×)</small>')
             id_html = ' '.join(id_bits) if id_bits else '<span class="muted">—</span>'
@@ -1354,7 +1359,7 @@ def statistics(data: dict, labels, selected: str) -> str:
         st = dp._badge(i18n.t('portal.stats.ready'), 'ok') if (b.get('active') and b.get('archive_qualified') and bt >= 20) else dp._badge(f'{bt}/20', 'info')
         beh_rows.append(
             f'<tr><td><strong>{dp.label(b["mailbox"])}</strong></td>'
-            f'<td>{st}<br><small>Junk {int(b.get("junk_transitions") or 0)} · Archive {int(b.get("archive_kept") or 0)}</small></td>'
+            f'<td>{st}<br><small>{escape(i18n.t("portal.stats.behavior_counts", junk=int(b.get("junk_transitions") or 0), archive=int(b.get("archive_kept") or 0)))}</small></td>'
             f'<td style="width:42%">{_bar(pct, "ok" if bt >= 20 else "")}</td></tr>'
         )
     beh_panel = (
@@ -1437,7 +1442,11 @@ def statistics(data: dict, labels, selected: str) -> str:
             polled = dp.stamp(s['last_polled_at']) if s.get('last_polled_at') else '—'
             al_n = int(s.get('alerts_30d') or 0)
             al_badge = dp._badge(str(al_n), 'risk' if al_n > 0 else 'ok')
-            base_txt = f'{float(s.get("hourly_msg_avg_7d") or 0.0):.2f} msg · {float(s.get("hourly_recip_avg_7d") or 0.0):.2f} rcpt'
+            base_txt = i18n.t(
+                'portal.stats.sent_watch_rate',
+                msgs=float(s.get('hourly_msg_avg_7d') or 0.0),
+                recips=float(s.get('hourly_recip_avg_7d') or 0.0),
+            )
             sw_rows.append(
                 f'<tr><td><strong>{dp.label(s["mailbox"])}</strong><br><small>{escape(str(s.get("sent_folder") or "Sent"))}</small></td>'
                 f'<td>{escape(base_txt)}</td>'

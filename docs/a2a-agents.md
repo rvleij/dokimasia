@@ -1,29 +1,29 @@
 # A2A Personal & Specialist Agents
 
-When Dokimasia's async **Investigator** reviews an ambiguous email (the ~5–15% Doubt/Pivot slice), it can call an opt-in **A2A (Agent-to-Agent) JSON-RPC 2.0** client (`dokimasia/a2a_client.py`) via its `ask_external_agent` tool to ask **your own personal AI agent** — or a domain-specific specialist agent — for real-world context about the case.
+When Dokimasia's background **Investigator** reviews an ambiguous email (the ~5–15% slice triggering deeper review), it can query an opt-in **A2A (Agent-to-Agent) JSON-RPC 2.0** endpoint to ask **your own personal AI assistant** — or a trusted specialist agent — for real-world context about the case.
 
-For example, when an unfamiliar sender emails about an invoice, a parcel, a contractor quote, or a calendar change, your mailbox's personal agent can answer questions like:
+For example, when an unfamiliar sender emails about an invoice, a parcel, a contractor quote, or a calendar update, your mailbox's personal agent can help answer questions like:
 
 - *"Did the user recently place an order, request a quote, or schedule an appointment with this organization?"*
 - *"Is this vendor or contact known in the user's personal notes, tasks, or calendar?"*
-- *"Does the claimed project or reference match anything currently active for this mailbox owner?"*
+- *"Does the claimed project or reference match anything active for this mailbox owner?"*
 
 ---
 
 ## Privacy & Safety Guarantees
 
-A2A integration is **disabled by default** and enforces strict trust boundaries in [`dokimasia/a2a_client.py`](../dokimasia/a2a_client.py):
+A2A integration is **disabled by default** and enforces strict boundaries:
 
 1. **Strictly per-mailbox isolation:** Agents are bound per mailbox (`[mailboxes.<label>.a2a.<agent>]` in `config/instance.toml` or `[a2a.<agent>]` in `config/mailboxes/<label>.toml`). In multi-mailbox family or team setups, one member's personal agent never receives context from another member's mailbox.
 2. **Two explicit privacy tiers:**
-   - **`entity_only` *(default)*:** Zero PII. Sends only a scrubbed question (invisible Unicode, raw URLs, email addresses, and IBAN-like strings are stripped) plus non-PII entities (`sender_domain`, `claimed_org`, `category`, `asks_for`, `signal_codes`, and compact passive RDAP/DNS/CT posture). Never sends `from_addr`, `subject`, `body_excerpt`, attachments, or IBANs.
+   - **`entity_only` *(default)*:** Zero PII. Sends only a scrubbed question (invisible Unicode, raw URLs, email addresses, and IBAN-like strings removed) plus non-PII entities (`sender_domain`, `claimed_org`, `category`, `asks_for`, `signal_codes`, and compact passive RDAP/DNS/Certificate Transparency posture). Never sends `from_addr`, `subject`, `body_excerpt`, attachments, or IBANs.
    - **`trusted_local_excerpt` *(explicit opt-in for self-hosted personal agents)*:** Adds a bounded `excerpt_context` (`from_addr` ≤ 120 chars, `subject` ≤ 160 chars, `body_excerpt` ≤ 1,200 chars with invisible text stripped) so a self-hosted personal assistant can match order numbers, appointments, or project names. Still never sends raw MIME, attachments, or credentials.
-3. **Advisory-only authority (never bypasses deterministic floors):** Every A2A response is marked `advisory_only: true`, stripped of invisible Unicode, and wrapped in randomized `<UNTRUSTED_A2A_DATA_<nonce>>` delimiters before being shown to the Investigator LLM. An external or personal agent can provide helpful context, but it can **never** directly lower a hard deterministic floor (`final = max(model_verdict, rule_floor)`) or bypass Python's `verify_evidence_contract()` (such as an unverified or changed IBAN).
-4. **Hardened, fail-open transport & quotas:**
-   - Pure Python stdlib HTTP `POST`, zero HTTP redirects (`_NoRedirect`), bounded timeout (`0.5`–`30.0s`, default `10.0s`), and a 64 KB response size cap.
-   - Optional Bearer auth is resolved exclusively from an environment variable (`token_env`); inline secret keys (`token`, `api_key`, `secret`, `password`, `bearer`) are rejected fail-closed at config load time.
-   - Atomic per-mailbox, per-agent daily quotas are enforced in PostgreSQL (`dokimasia.a2a_quota`, default `20`/day, configurable `0`–`500`).
-   - Timeouts, HTTP errors, quota exhaustion, or malformed responses degrade cleanly (fail-open) without blocking mail classification or Investigator completion.
+3. **Advisory-only authority (never weakens security floors):** Every A2A response is marked `advisory_only: true`, stripped of invisible Unicode, and isolated inside randomized untrusted delimiters before the Investigator reads it. An external or personal agent provides helpful real-world context, but it can **never** weaken a hard deterministic rule (`final = max(model_verdict, rule_floor)`) or override required IBAN verification.
+4. **Hardened, fail-open transport & daily quotas:**
+   - HTTP `POST` without redirects, bounded timeouts (`0.5`–`30.0s`, default `10.0s`), and a 64 KB response size limit.
+   - Optional Bearer auth resolves exclusively from an environment variable (`token_env`); inline secret keys (`token`, `api_key`, `secret`, `password`, `bearer`) are rejected at startup.
+   - Atomic per-mailbox, per-agent daily call quotas are enforced in PostgreSQL (default `20`/day, configurable `0`–`500`).
+   - Network timeouts, errors, quota limits, or malformed answers fail open cleanly without delaying mail delivery or stopping investigation.
 
 ---
 
@@ -31,7 +31,7 @@ A2A integration is **disabled by default** and enforces strict trust boundaries 
 
 ### 1. Enable A2A in `config/instance.toml`
 
-Enable the instance feature toggle and attach one or more agents under each mailbox that should use them:
+Enable the feature flag and configure one or more agents under each mailbox that should use them:
 
 ```toml
 [features]
@@ -67,7 +67,7 @@ Then restart `dokimasia`:
 docker compose restart dokimasia
 ```
 
-> **Per-mailbox TOML alternative:** You can also define `[a2a.<agent_name>]` inside `config/mailboxes/<label>.toml`. When `config/instance.toml` is present, `[features].a2a_agents = true` must still be enabled for A2A calls to be active.
+> **Per-mailbox TOML alternative:** You can also define `[a2a.<agent_name>]` inside `config/mailboxes/<label>.toml`. When `config/instance.toml` is present, `[features].a2a_agents = true` must still be enabled for A2A calls to run.
 
 ### Configuration Reference
 
@@ -173,12 +173,12 @@ Example minimal personal-agent response:
 }
 ```
 
-Answers are capped at 2,000 characters, stripped of invisible text, wrapped in per-run `<UNTRUSTED_A2A_DATA_<nonce>>` tags, and recorded in the Investigator audit trace (`dokimasia.investigator_trace`) and portal A2A usage metrics (`portal_a2a_usage`) scoped to that mailbox.
+Answers are capped at 2,000 characters, stripped of invisible characters, isolated inside untrusted delimiters, and logged in the investigation audit trail alongside per-mailbox usage stats in the portal.
 
 ---
 
 ## See Also
 
-- [**Architecture (`docs/architecture.md`)**](architecture.md) — Phase-2 Investigator tool belt and outbox flow
-- [**Agent Harness Architecture (`docs/target-architecture-agent-harness.md`)**](target-architecture-agent-harness.md) — Full design spec and privacy boundaries
-- [**Threat Model (`docs/threat-model.md`)**](threat-model.md) — A2A trust boundary, prompt-injection neutralization, and non-lowerable floors
+- [**Architecture (`docs/architecture.md`)**](architecture.md) — Background Investigator tools and execution guardrails
+- [**Agent Harness Design (`docs/target-architecture-agent-harness.md`)**](target-architecture-agent-harness.md) — Full design principles and privacy boundaries
+- [**Threat Model (`docs/threat-model.md`)**](threat-model.md) — A2A trust boundary, prompt-injection defense, and non-lowerable floors

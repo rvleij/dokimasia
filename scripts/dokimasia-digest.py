@@ -68,7 +68,7 @@ def main(argv=None) -> int:
         lang = i18n.active_language()
         out = [i18n.t("digest.header", lang=lang, n=len(rows))]
         allowed = {'safe', 'review', 'suspicious', 'phishing'}
-        other_key = 'other' if lang == 'en' else 'overig'
+        other_key = {'en': 'other', 'de': 'sonstige'}.get(lang, 'overig')
         counts: dict[str, int] = {}
         for row in rows:
             verdict = row['verdict'] if row['verdict'] in allowed else other_key

@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
-from dokimasia import cards, card_server
+from dokimasia import cards, card_server, i18n
 from tests.test_alert_cards import SQLITE_CARD_DDL, ALERT_TEXT
 
 SECRET = 'TEST-improved-cards-not-production'
@@ -243,8 +243,16 @@ class ImprovedCards(unittest.TestCase):
 
     def test_tier3_page_explains_effects_and_escapes_dossier(self):
         handler = object.__new__(card_server.CardHandler)
-        page = handler._tier3_page(dict(exp=time.time()+100, case=1,mailbox='TEST',
+        page_en = handler._tier3_page(dict(exp=time.time()+100, case=1,mailbox='TEST',
                     addr='sender@example.test',subject='<img src=x>',dossier='<script>TEST</script>'), 'TEST-token')
+        self.assertEqual(page_en.count('<button'), 3)
+        self.assertIn('does not queue a move to Junk or train rspamd', page_en)
+        self.assertIn('&lt;script&gt;', page_en)
+        self.assertNotIn('<script>', page_en)
+        self.assertNotIn('<img src=x>', page_en)
+        with i18n.use_language('nl'):
+            page = handler._tier3_page(dict(exp=time.time()+100, case=1,mailbox='TEST',
+                        addr='sender@example.test',subject='<img src=x>',dossier='<script>TEST</script>'), 'TEST-token')
         self.assertEqual(page.count('<button'), 3)
         self.assertIn('traint rspamd niet', page)
         self.assertIn('geen Junk-opdracht', page)
@@ -264,11 +272,17 @@ class ImprovedCards(unittest.TestCase):
         with patch.object(card_server,'DOSSIER_ROOT',root):
             self.assertEqual(card_server.dossier_text(str(dossier)), '# TEST volledige bevindingen')
             for path in (outside, root/'escape.md', root/'missing.md'):
-                result = card_server.dossier_text(str(path))
+                result_en = card_server.dossier_text(str(path))
+                self.assertNotIn('NEVER SHOW',result_en)
+                self.assertIn('cannot be loaded here yet',result_en)
+                with i18n.use_language('nl'):
+                    result = card_server.dossier_text(str(path))
                 self.assertNotIn('NEVER SHOW',result)
                 self.assertIn('niet worden geladen',result)
             dossier.write_text('x'*131073)
-            self.assertIn('te groot',card_server.dossier_text(str(dossier)))
+            self.assertIn('too large',card_server.dossier_text(str(dossier)))
+            with i18n.use_language('nl'):
+                self.assertIn('te groot',card_server.dossier_text(str(dossier)))
 
 
 if __name__ == '__main__':

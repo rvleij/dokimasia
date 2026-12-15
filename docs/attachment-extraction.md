@@ -1,51 +1,60 @@
 # Attachment Extraction Sandbox — Explicit Activation
 
-Attachment inspection is inert by default. Only the exact process environment value `DOKIMASIA_ATTACHMENT_EXTRACTION=1` enables external attachment extraction. Unset, `0`, `true`, `yes`, or any other value keeps extraction disabled: attachment metadata records `status=disabled` without payload decoding, contacting the extractor, or falling back to in-process parsing. Existing body-payment detection remains active.
+Attachment inspection is inert by default. Only setting `DOKIMASIA_ATTACHMENT_EXTRACTION=1` opts in to external attachment extraction. When unset or set to any other value (`0`, `true`, `yes`), attachment scanning stays disabled (`status=disabled`) without decoding payloads, contacting the extractor container, or falling back to in-process parsing. Email-body payment checks remain active either way.
 
 ## Activation
 
-In the open-source Docker Compose stack ([`compose.yaml`](../compose.yaml)), the offline extractor is defined under the optional `attachments` profile (`--profile attachments`) together with a volatile `tmpfs` IPC channel (`attachment-channel`):
+In the standard Docker Compose stack ([`compose.yaml`](../compose.yaml)), the offline extractor runs under the optional `attachments` profile (`--profile attachments`) communicating over a volatile `tmpfs` channel (`attachment-channel`):
 
 ```bash
 # Set [features].attachment_extractor = true in config/instance.toml, then:
 DOKIMASIA_ATTACHMENT_EXTRACTION=1 docker compose --profile attachments up -d
 ```
 
-Starting the default stack (`docker compose up -d`) does **not** opt in to attachment extraction. Never reset `RED` state, watermarks, or historical alert rows to enable or disable it.
+Running `docker compose up -d` alone does **not** enable attachment extraction. Never reset operator alert states, watermarks, or historical rows to enable or disable extraction.
 
-*(For attested multi-container operator deployments using an explicit attachments overlay and [`deploy/release-overlays.json`](../deploy/release-overlays.json), see [`docs/deployment-integrity-operations.md`](deployment-integrity-operations.md) and [`docs/updating.md`](updating.md).)*
+*(For attested operator deployments enabling the attachment overlay in [`deploy/release-overlays.json`](../deploy/release-overlays.json), see [`docs/deployment-integrity-operations.md`](deployment-integrity-operations.md) and [`docs/updating.md`](updating.md).)*
 
-## Security Boundary & Format Coverage
+## Security Boundary & Supported Formats
 
-The mailbox daemon keeps its standard non-root user, dropped capabilities, and default seccomp profile. Only the dedicated `attachment-extractor` container uses the vendored, minimized seccomp profile ([`deploy/seccomp-extractor.json`](../deploy/seccomp-extractor.json)) required to spawn inner `bubblewrap` sandboxes. Both the outer container and inner `bwrap` runtime are strictly offline (`network_mode: none`), read-only, non-root (`10001:10001`), capability-dropped (`cap_drop: [ALL]`), and bounded in CPU, memory (`512m`), processes (`pids_limit: 32`), file descriptors (`nofile: 64`), output size, and channel framing. No host credentials, Docker socket, IMAP passwords, or database mounts exist in the extractor container.
+Mailbox workers keep standard non-root, capability-dropped isolation. Only the dedicated `attachment-extractor` container uses the custom minimal seccomp profile ([`deploy/seccomp-extractor.json`](../deploy/seccomp-extractor.json)) needed to run inner `bubblewrap` sandboxes. Both the container and the inner sandbox are strictly offline (`network_mode: none`), read-only, non-root (`10001:10001`), capability-dropped (`cap_drop: [ALL]`), and strictly bounded on CPU, memory (`512m`), process count (`pids_limit: 32`), open files (`nofile: 64`), output size, and IPC message framing — with zero host credentials, Docker socket, IMAP passwords, or database access.
 
-No in-process parsing fallback is allowed. Any extractor error or timeout is recorded as an explicit coverage gap (`sandbox_failed` / non-`ok` status), never treated as a clean result.
+No in-process parsing fallback exists. If the extractor fails or times out, Dokimasia records an explicit incomplete-coverage gap rather than treating the attachment as clean.
 
-Supported formats inside the offline `network_mode: none` + `bubblewrap` sandbox (`dokimasia/attachment_worker.py`):
-- **PDF:** text extraction, QR code decoding, PDF URI link annotations, and offline Tesseract OCR (`eng`/`nld`/`deu`) fallback on scanned/image-only pages (up to `MAX_OCR_PAGES = 2`, capped at `MAX_OCR_TEXT = 8_000` chars).
-- **Images (`PNG`/`JPEG`):** QR code decoding and offline Tesseract OCR (`eng`/`nld`/`deu`, downscaled to `MAX_OCR_EDGE = 2400` px, capped at `MAX_OCR_TEXT = 8_000` chars and `OCR_TIMEOUT_S = 3` s, piped via `stdin`/`stdout` with `OMP_THREAD_LIMIT=1` and `RLIMIT_FSIZE = 0` — zero temporary files).
-- **Office Open XML (`docx`/`xlsx`/`pptx`):** text extraction plus `.rels` relationship inspection separating remote external templates (`active_content` hard floor) from external hyperlinks (`external_resource` + `link_hosts`), bounded at `MAX_XML_NODES = 10_000`.
-- **Vector & calendar files (`.svg`, `.ics`):** static extraction of `.svg` `<script>` / event-handler / `<foreignObject>` / external links (bounded at `MAX_XML_NODES = 10_000`) and `.ics` external URLs.
+Supported inspection inside the offline sandbox:
+- **PDF:** active-content structural checks, text extraction, QR code decoding, URI link annotations, and offline Tesseract OCR (`eng`/`nld`/`deu`) on scanned/image-only PDF pages (up to 2 pages, capped at 8,000 characters).
+- **Images (`PNG`/`JPEG`):** QR code decoding and offline Tesseract OCR (`eng`/`nld`/`deu`, downscaled to 2,400 px longest edge, capped at 8,000 characters and a 3-second timeout per step with zero temporary disk writes).
+- **Office Open XML (`docx`/`xlsx`/`pptx`):** text extraction plus relationship inspection separating remote external templates (non-lowerable active content warning) from external hyperlinks, bounded at 10,000 XML nodes.
+- **Vector & calendar files (`.svg`, `.ics`):** static detection of `<script>`, inline event handlers, `<foreignObject>`, and external links in SVGs (up to 10,000 XML nodes), plus external URL extraction from `.ics` calendar invites.
 
-Legacy binary Office formats (`.doc`/`.xls`/`.ppt`), dynamic macro/binary execution, and encrypted payloads are intentionally not parsed. Extracted IBANs (including those recovered via offline OCR) use the same ISO 7064 mod-97 checksum validation and mailbox/sender-specific explicitly verified payment anchors; passive observations never create anchors. Payment floors and escalation rules remain unchanged, including flag-in-place protection when the LLM classifies an email as `safe`.
+Legacy binary Office formats (`.doc`/`.xls`/`.ppt`), dynamic VM execution, and encrypted payloads are not parsed. IBANs extracted from attachments or OCR pass the same checksum and verified-sender-anchor rules as body IBANs, never creating automatic trust anchors passively.
 
 ### AppArmor & Unprivileged User Namespaces (Ubuntu 24.04+)
 
-On hosts with `kernel.apparmor_restrict_unprivileged_userns=1` (default on Ubuntu 24.04+), Docker's `apparmor=docker-default` profile blocks `bubblewrap` (`bwrap --unshare-all`) from creating its inner unprivileged user/mount namespace, causing the extractor healthcheck to fail or return `sandbox_failed`. Always verify the actual host LSM/seccomp boundary rather than assuming `apparmor=docker-default` permits nested `bwrap`; see [`docs/getting-started.md`](getting-started.md) for the scoped `compose.attachments-apparmor.yaml` override (which keeps `no-new-privileges:true`, custom `seccomp`, `cap_drop: [ALL]`, `read_only: true`, and `network_mode: none` enforced).
+On Linux hosts with `kernel.apparmor_restrict_unprivileged_userns=1` (default on Ubuntu 24.04+), Docker's default `apparmor=docker-default` policy blocks `bubblewrap` (`bwrap --unshare-all`) from creating its inner unprivileged namespace, causing extractor healthchecks to fail or return sandbox errors. Verify host behavior directly rather than assuming nested `bwrap` works under defaults; see [`docs/getting-started.md`](getting-started.md) for the scoped `compose.attachments-apparmor.yaml` override (keeping `no-new-privileges:true`, custom seccomp, `cap_drop: [ALL]`, `read_only: true`, and `network_mode: none` enforced).
 
 ### Integrity Attestation (Optional `--profile operator`)
 
-In attested operator deployments (`dokimasia.integrity`), the extractor is attested as a separate optional image built with `EXTRACTOR_SOURCE_SHA` derived from the 6 registered extractor modules (`__init__.py`, `bills.py`, `attachment_text.py`, `attachment_channel.py`, `attachment_server.py`, `attachment_worker.py`). It becomes mandatory in integrity checks whenever any daemon sets `DOKIMASIA_ATTACHMENT_EXTRACTION=1`. Source hashes must match the baked label, runtime must be healthy with zero restarts, sandbox boundaries must remain intact, and the IPC channel must stay `tmpfs`-only. Missing, drifted, or weakened extractors fail closed (red).
+In attested operator setups, the extractor image carries a dedicated source digest across all registered extractor components and becomes mandatory whenever any mailbox worker sets `DOKIMASIA_ATTACHMENT_EXTRACTION=1`. Integrity checks fail closed (red) if the extractor is missing, drifted, restarted unexpectedly, or weakened.
 
-## Retention & Rollback
+## Data Retention & Rollback
 
-No raw attachment bytes, extracted attachment text, raw OCR text, or attachment-only raw IBANs are persisted to PostgreSQL (`durable_payment()` strips attachment IBANs, amounts, and due dates). Any bounded `ocr_text_excerpt` (max `4_000` chars) returned in `findings` is strictly transient in-memory for Phase-1 signal/TOAD inspection and is never persisted to PostgreSQL or logs. Only minimal metadata (source, hash, index, status, and payment-deviation/link-host evidence) follows standard incident retention.
+Zero raw attachment bytes, extracted attachment text, raw OCR text, or raw attachment-only IBANs are saved in PostgreSQL. Any bounded OCR text snippet returned for immediate initial triage stays strictly in memory and is never persisted to database tables or logs. Only compact metadata (source, hash, inspection status, and payment/link-host signals) is retained alongside the incident record.
 
-To disable extraction safely:
-1. Set `attachment_extractor = false` in `config/instance.toml` (and unset `DOKIMASIA_ATTACHMENT_EXTRACTION` / stop passing `--profile attachments`), then recreate the daemon container (`docker compose up -d`).
-2. Stop and remove `attachment-extractor` only after daemons stop referencing the channel (`docker compose --profile attachments stop attachment-extractor`).
-3. In attested operator rollouts, any safety-supervisor rollback intentionally recreates the base stack without the attachments overlay; re-enabling extraction always requires an explicit opt-in rollout and post-cutover verification. Never restore a live database, cursors, `RED` state, or alert watermarks from backup to disable extraction.
+To disable attachment extraction cleanly:
+1. Set `attachment_extractor = false` in `config/instance.toml` (and stop passing `DOKIMASIA_ATTACHMENT_EXTRACTION=1` / `--profile attachments`), then recreate the mail workers (`docker compose up -d`).
+2. Stop `attachment-extractor` only after mail workers stop referencing it (`docker compose --profile attachments stop attachment-extractor`).
+3. In attested rollouts, rollback cleanly returns to the previous image and attachment policy without modifying live database watermarks or restoring backups.
 
 ## Test Verification
 
-Unit and sandbox integration tests cover the extractor boundary in [`tests/test_attachment_channel.py`](../tests/test_attachment_channel.py), [`tests/test_attachment_payment.py`](../tests/test_attachment_payment.py), [`tests/test_attachment_deep_sandbox.py`](../tests/test_attachment_deep_sandbox.py), [`tests/test_attachment_ocr.py`](../tests/test_attachment_ocr.py), and [`tests/test_extractor_integrity.py`](../tests/test_extractor_integrity.py). End-to-end two-container verification with synthetic MIME fixtures validates PDF-only new IBAN detection (review + escalation) and plain-PDF no-raise behavior without touching live mailboxes.
+Unit and sandbox integration tests verify the offline extractor boundary:
+
+```bash
+python3 -m unittest \
+  tests/test_attachment_channel.py \
+  tests/test_attachment_payment.py \
+  tests/test_attachment_deep_sandbox.py \
+  tests/test_attachment_ocr.py \
+  tests/test_extractor_integrity.py
+```

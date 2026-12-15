@@ -80,6 +80,20 @@ EFFECT_TEXT = {
 }
 
 
+def _effective_lang(lang: str | None = None) -> str:
+    """Resolve active language via i18n when request or instance explicitly sets one, else preserve NL default."""
+    from . import i18n, instance as _instance
+    if lang is not None:
+        return i18n.normalize_language(lang)
+    req_var = getattr(i18n, "_REQUEST_LANG", None)
+    req_val = req_var.get() if req_var is not None else None
+    if req_val is not None:
+        return i18n.normalize_language(req_val)
+    if _instance.has_explicit_instance():
+        return i18n.active_language()
+    return "nl"
+
+
 def cards_imap_enabled() -> bool:
     """Break-glass only. Default off.
 
@@ -430,8 +444,11 @@ def _apply_sq(conn, payload, remote, *, mode, box, source_folder, junk_folder) -
 
 
 def receipt_text(result, payload, store_like):
+    from . import i18n
+    active = _effective_lang()
+    effect_str = str(i18n.lookup("CARD_EFFECTS", result, EFFECT_TEXT.get(result, result), lang=active))
     if result != 'dismissed':
-        return EFFECT_TEXT.get(result, result)
+        return effect_str
     conn = _conn_of(store_like)
     if isinstance(conn, psycopg2.extensions.connection):
         with conn.cursor() as cur:
@@ -442,7 +459,7 @@ def receipt_text(result, payload, store_like):
         until = conn.execute('SELECT until_at FROM ledger_novelty_ok WHERE mailbox=? AND addr=?',
                              (payload['mailbox'], payload['addr'])).fetchone()[0]
     deadline = time.strftime('%d-%m-%Y %H:%M UTC', time.gmtime(until))
-    return EFFECT_TEXT[result] + ' tot ' + deadline
+    return i18n.t("card.receipt.dismissed_until", lang=active, effect=effect_str, deadline=deadline)
 
 
 def _trust_dom(addr: str):
@@ -799,9 +816,12 @@ def render_text(*, mailbox, addr, mid, secret=None, store=None, now=None,
     one-time/14-days line."""
     urls = links_for(mailbox=mailbox, addr=addr, mid=mid, secret=secret, store=store,
                      now=now, ttl_days=ttl_days, base_url=base_url)
-    head = " · ".join(ACTION_LABELS[a] for a in ACTIONS) + "\n"
-    body = [f"{ACTION_LABELS[a]}: {urls[a]}" for a in ACTIONS]
-    tail = (f"Elke link werkt precies één keer en verloopt na {int(ttl_days)} dagen.")
+    from . import i18n
+    active = _effective_lang()
+    labels = {a: str(i18n.lookup("CARD_ACTION_LABELS", a, ACTION_LABELS[a], lang=active)) for a in ACTIONS}
+    head = " · ".join(labels[a] for a in ACTIONS) + "\n"
+    body = [f"{labels[a]}: {urls[a]}" for a in ACTIONS]
+    tail = i18n.t("card.render.footer", lang=active, days=int(ttl_days))
     return head + "\n".join(body + [tail]) + "\n"
 
 
@@ -888,7 +908,9 @@ def block_for(alert_row, *, base_url=None, mailbox=None, addr=None,
         mid_out = "" if mid_out is None else str(mid_out)
         if not mb or not a:
             return ""
-        return 'Bekijk bericht en kies een actie: ' + decision_link(
+        from . import i18n
+        active = _effective_lang()
+        return i18n.t("card.block_prompt", lang=active) + decision_link(
             mailbox=mb, addr=a, mid=mid_out, text=text, secret=secret, store=store,
             now=now, ttl_days=ttl_days, base_url=base_url) + '\n'
     except Exception:

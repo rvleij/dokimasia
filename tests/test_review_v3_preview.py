@@ -63,7 +63,7 @@ class ReviewV3Preview(unittest.TestCase):
 
     def test_intent_shift_hit_maps_to_intent_review_and_triggers_relation_delta(self):
         from email.message import EmailMessage
-        from dokimasia import classify, features, signals
+        from dokimasia import classify, features, i18n, signals
         msg = EmailMessage()
         msg['From'] = 'Leverancier <factuur@example.nl>'
         msg['Subject'] = 'Factuur maart'
@@ -85,4 +85,7 @@ class ReviewV3Preview(unittest.TestCase):
         rule = {'choice': 'review_valid_learn', 'comparison': review._comparison(base_profile)}
         matched, changes = review.relation_to(rule, shift_profile)
         self.assertIsNone(matched)
-        self.assertIn('dreigingscode', changes)
+        self.assertIn('threat signal', changes)
+        with i18n.use_language('nl'):
+            _, nl_changes = review.relation_to(rule, shift_profile)
+        self.assertIn('dreigingscode', nl_changes)

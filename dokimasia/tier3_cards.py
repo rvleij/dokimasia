@@ -181,15 +181,13 @@ def apply_question(conn, token, action, *, now=None, secret=None, remote=''):
             row = _case(cur, p['mailbox'], p['case'])
             payload = _apply_feedback(cur, row, p, action, now, row.get('dossier'))
             outcome = 'trusted' if action == 'trust' else action
-            from . import instance as _instance
+            from . import i18n, instance as _instance
+            active = cards._effective_lang()
             tz = _instance.current_instance().tzinfo if _instance.has_explicit_instance() else timezone.utc
             clock = datetime.fromtimestamp(now, tz).strftime('%H:%M')
-            label = {'trusted': 'legitiem verwerkt; afzender menselijk vertrouwd',
-                     'verdict_spam': 'spam verwerkt; geen mailboxactie of training',
-                     'discuss': 'toelichting gevraagd; zaak ongewijzigd'}[outcome]
-            text = (f"Zaak {p['case']} → {label} om {clock}\n"
-                    f"Mailbox: {p['mailbox']}\nAfzender: {p['addr']}\n{p['subject']}\n"
-                    'Geen betaling of anker gemachtigd.')
+            label = i18n.t(f'card.tier3.receipt.{outcome}', lang=active)
+            text = i18n.t('card.tier3.receipt.text', lang=active, case=p['case'], label=label,
+                          clock=clock, mailbox=p['mailbox'], addr=p['addr'], subject=p['subject'])
             outbox = dict(text=text, mailbox=p['mailbox'], case=p['case'], feedback=payload,
                           created_at=now, delivered_at=None, event_id=None)
             cur.execute('INSERT INTO meta(k,v) VALUES(%s,%s)',
@@ -205,10 +203,16 @@ def apply_question(conn, token, action, *, now=None, secret=None, remote=''):
 def _apply_feedback(cur, row, p, action, now, dossier):
     if action == 'discuss':
         return None
+    from . import i18n
+    active = cards._effective_lang()
     choice = '2' if action == 'trust' else '1'
     verdict, effect, label = typed_feedback.CHOICES[choice]
+    loc_label = label if active == 'nl' else str(
+        i18n.lookup('CARD_TIER3_CHOICES', action, (label, ''), lang=active)[0]
+    )
+    prefix = {'en': 'Human answer', 'de': 'Menschliche Antwort'}.get(active, 'Menselijk antwoord')
     dossier = (dossier or '').strip()
-    dossier += ('\n\n' if dossier else '') + f'Menselijk antwoord {choice}: {label}'
+    dossier += ('\n\n' if dossier else '') + f'{prefix} {choice}: {loc_label}'
     stamp = datetime.fromtimestamp(now, timezone.utc).isoformat()
     payload = dict(mailbox=p['mailbox'], escalation_id=p['case'],
                    message_id=p['mid'], sender=p['addr'], campaign=row.get('campaign'),

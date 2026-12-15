@@ -51,7 +51,7 @@ STRINGS = {
     "status.mailboxes.col.count_24h": "Laatste 24u",
     "status.mailboxes.col.cursor": "IMAP UID",
     "status.mailboxes.empty": "Geen mailboxen geconfigureerd.",
-    "status.runtime.heading": "Runtime & Deployment",
+    "status.runtime.heading": "Runtime & uitrol",
     "status.runtime.version": "Dokimasia-versie",
     "status.runtime.build": "Imagemodus",
     "status.runtime.build_attested": "Geattesteerd (manifest {sha})",
@@ -284,7 +284,7 @@ STRINGS = {
     "portal.overview.flag_checks_link": "Signaalcontroles →",
 
     "portal.stream.title": "Mailstroom",
-    "portal.stream.unavailable": "Mailstroom-overzicht is tijdelijk niet beschikbaar (wacht op SQL-migratie 023).",
+    "portal.stream.unavailable": "Mailstroom-overzicht is tijdelijk niet beschikbaar (database-update bezig).",
     "portal.stream.tile.total": "Verwerkt (7 dagen)",
     "portal.stream.tile.total_sub": "Alle beoordeelde mails",
     "portal.stream.tile.safe": "Veilig doorgelaten",
@@ -359,7 +359,7 @@ STRINGS = {
     "portal.learning.cold_contact": "Koud contact:",
     "portal.learning.languages": "Talen:",
     "portal.learning.top_domains": "Veelgeziene domeinen:",
-    "portal.learning.mailbox_norms": "Mailbox-normen (Rank 6)",
+    "portal.learning.mailbox_norms": "Mailbox-normen",
     "portal.learning.pill.all": "Alle",
     "portal.learning.pill.trusted": "Vertrouwd",
     "portal.learning.pill.blocked": "Geblokkeerd",
@@ -374,13 +374,13 @@ STRINGS = {
     "portal.learning.base_profile": "Basisprofiel",
     "portal.learning.col.sender": "Afzender",
     "portal.learning.col.label": "Label",
-    "portal.learning.col.behavior": "Relatiegedrag (v2)",
+    "portal.learning.col.behavior": "Antwoord- en gespreksgedrag",
     "portal.learning.col.maturity_style": "Identiteit & stijl",
     "portal.learning.col.last_seen": "Laatst gezien",
     "portal.learning.prev": "← Vorige",
     "portal.learning.next": "Volgende →",
     "portal.learning.pager_aria": "Paginering afzenders",
-    "portal.learning.infra_heading": "Geleerde verzendinfrastructuur & taal (Rank 6)",
+    "portal.learning.infra_heading": "Geleerde verzendinfrastructuur & taal",
     "portal.learning.infra_note": "Vanaf 3 waarnemingen per domein signaleert Dokimasia plotselinge taal- of DKIM/relay-wisselingen.",
     "portal.learning.col.domain": "Domein",
     "portal.learning.col.dkim": "DKIM-domeinen",
@@ -409,7 +409,7 @@ STRINGS = {
     "portal.learning.col.window": "Venster",
     "portal.learning.packs_summary": "Community-detectiepacks ({saas} SaaS-domeinen · {rules} EN/NL tactiekregels)",
     "portal.learning.packs_saas_heading": "Misbruikte SaaS-domeinen per categorie",
-    "portal.learning.packs_rules_heading": "Declaratieve tactiekregels (ReDoS-vrij)",
+    "portal.learning.packs_rules_heading": "Declaratieve tactiekregels",
     "review.anchor.label": "Dit is een legitieme mail — en leg IBAN {iban} vast als betaalanker",
     "review.anchor.text": "Slaat het oordeel “legitiem” op en legt exact IBAN {iban} vast als betaalanker voor {sender} binnen {mailbox}. Toekomstige mails van deze afzender met ditzelfde IBAN en geldige DMARC worden niet meer alleen vanwege het betaalverzoek gevlagd. Een ander IBAN van deze afzender triggert vanaf nu direct een IBAN-afwijkingsalarm. Geen domein-whitelist en geen vrijstelling voor harde signalen.",
     "review.link_host.label": "Dit is een legitieme mail — en sta {href_host} toe als linkhost voor {sender_domain}",
@@ -452,14 +452,14 @@ STRINGS = {
     "portal.stats.col.count": "Aantal",
     "portal.stats.col.share": "Aandeel",
     "portal.stats.ready": "Klaar voor promotie",
-    "portal.stats.behavior_heading": "Gedragsmeter (Rank 4a)",
+    "portal.stats.behavior_heading": "Gedragsmeter",
     "portal.stats.behavior_note": "Telt gebonden verplaatsingen in je mailapp (doel: 20 per mailbox vóór evaluatie).",
     "portal.stats.col.mailbox": "Mailbox",
     "portal.stats.col.progress": "Voortgang",
     "portal.stats.col.meter": "Meter",
     "portal.stats.behavior_empty": "Nog geen gedragsmetingen beschikbaar.",
     "portal.stats.inv_heading": "AI-onderzoeker prestaties (30 dagen)",
-    "portal.stats.inv_note": "Begrensde meerstaps AI-onderzoeken, deterministische uitkomsten en CONDSTORE-outbox uitvoering.",
+    "portal.stats.inv_note": "Meerstaps AI-onderzoeken, geverifieerde veiligheidsuitkomsten en statusupdates van mailboxacties.",
     "portal.stats.inv_empty": "Geen AI-onderzoeken in de afgelopen 30 dagen.",
     "portal.stats.inv_meta": "Gem. latentie: {latency_ms} ms · gem. tools/run: {tools} · 30d outbox: {applied} uitgevoerd, {skipped} overgeslagen, {queued} in wachtrij",
     "portal.stats.inv_receipts_funnel": "Geverifieerde IBAN-bonnetjes: {pending} open · {anchored} verankerd · {dismissed} genegeerd · {flagged} verdacht",
@@ -467,12 +467,12 @@ STRINGS = {
     "portal.stats.gate_heading": "Meest voorkomende Twijfel-/Wendingpoort-triggers (30d)",
     "portal.stats.col.gate_reason": "Poorttrigger",
     "portal.stats.signal_all_heading": "Signaaldetecties over alle mail (30 dagen)",
-    "portal.stats.signal_all_note": "Bevat alle Fase 1–4 deterministische, gespreks-, sandbox- en detectiepack-signalen over alle beoordeelde mail.",
+    "portal.stats.signal_all_note": "Bevat alle regel-, gespreks-, bijlage-sandbox- en detectiepack-signalen over alle beoordeelde mail.",
     "portal.stats.signal_all_empty": "Geen gestructureerde signaaldetecties in de afgelopen 30 dagen.",
     "portal.stats.col.detections": "Detecties",
     "portal.stats.col.flagged_hits": "Gevlagd / Hoog",
     "portal.stats.sent_watch_heading": "Uitgaande Sent Watch (30 dagen)",
-    "portal.stats.sent_watch_note": "Read-only EXAMINE-controle van Verzonden voor phishing-antwoorden en uitgaande accountovername-pieken.",
+    "portal.stats.sent_watch_note": "Alleen-lezen controle van Verzonden op phishing-antwoorden en uitgaande accountovername-pieken.",
     "portal.stats.sent_watch_empty": "Sent Watch heeft nog geen mailbox gecontroleerd.",
     "portal.stats.col.baseline": "7d basislijn (/uur)",
     "portal.stats.col.sent_events": "Verzonden gevolgd (7d / 30d)",
@@ -536,9 +536,9 @@ STRINGS = {
     "portal.investigations.subtab.flags": "Signaalcontroles",
     "portal.investigations.sub.ai": "Asynchroon diep AI-onderzoek bij onzekere meldingen, gewijzigde betaalgegevens of afwijkingen in een mailthread.",
     "portal.investigations.sub.iban": "IBAN's die zijn geverifieerd op de publieke HTTPS-website van de afzender — bevestig om permanent als betaalanker op te slaan.",
-    "portal.investigations.sub.flags": "Inline fase-2 regel- en signaalcontroles op fase-1 waarschuwingen, filterbaar op regel en onterecht gemarkeerde berichten.",
+    "portal.investigations.sub.flags": "Automatische regel- en signaalcontroles op gemarkeerde berichten, filterbaar op regel en onterecht gemarkeerde berichten.",
     "portal.investigations.flags.reset": "Wis filters",
-    "portal.investigated.unavailable": "Onderzoeksoverzicht is tijdelijk niet beschikbaar (wacht op SQL-migratie 028).",
+    "portal.investigated.unavailable": "Onderzoeksoverzicht is tijdelijk niet beschikbaar (database-update bezig).",
     "portal.investigated.tile.total": "Diepe AI-runs (7 dagen)",
     "portal.investigated.tile.total_sub": "Diepgaande AI-onderzoeken",
     "portal.investigated.tile.cleared": "Vrijgegeven (7d)",
@@ -574,7 +574,7 @@ STRINGS = {
     "portal.investigated.chip.pivot": "Wending gedetecteerd",
     "portal.investigated.chip.solicitation": "Uitnodiging bevestigd",
     "portal.investigated.chip.held": "Melding vastgehouden",
-    "portal.investigated.phase1_arrow": "Fase 1: {p1} → Definitief: {final}",
+    "portal.investigated.phase1_arrow": "Eerste oordeel: {p1} → Definitief: {final}",
     "portal.investigated.telemetry_heading": "Outbox- & externe tool-telemetrie",
     "portal.investigated.outbox_summary": "30d outbox: {applied} uitgevoerd · {skipped} overgeslagen · {queued} in wachtrij · {fallback} terugval",
     "portal.investigated.quota_summary": "7d opzoekingen: {passive} passief DNS/CT · {web} webverificatie · {a2a} A2A",
@@ -602,6 +602,9 @@ STRINGS = {
         "error": "Ongeldig",
     },
     "card.confirm_button": "Ja, uitvoeren",
+    "portal.login.invalid_credentials": "Ongeldige inloggegevens.",
+    "portal.login.too_many_attempts": "Te veel pogingen; probeer het later opnieuw.",
+    "portal.login.too_many_title": "Te veel pogingen",
 
     # Decision notices (push notifications)
     "NOTICE_TITLES": {
@@ -643,7 +646,7 @@ STRINGS = {
     "weekly.signals_prefix": "Signalen (30d): ",
     "weekly.signal_noise": " (ruis)",
     "weekly.behavior_prefix": "Gedragsmeter: ",
-    "weekly.relation_v2": "Relatie v2 (30d): {labeled} gelabeld ({rule} regel · {model} model) · {unlabeled} ongelabeld · labelquotum {today}/{day_limit}/d",
+    "weekly.relation_v2": "Berichttaxonomie (30d): {labeled} gelabeld ({rule} regel · {model} model) · {unlabeled} ongelabeld · labelquotum {today}/{day_limit}/d",
 
     # Phase 4: Outbound Sent Watch (post-reply phishing & ATO burst alerts)
     "sent_watch.unknown_sender": "onbekende afzender",
@@ -692,8 +695,8 @@ STRINGS = {
     "decisions.research_unavailable_note": "AI-onderzoek niet beschikbaar: voldoende gekoppeld bewijs is niet vastgelegd.",
     "decisions.manual_junk_unavailable": "Naar Junk is niet beschikbaar: het bericht is niet eenduidig gekoppeld of de uitvoerpoort is gesloten voor deze mailbox.",
     "decisions.denied_title": "Keuze geweigerd",
-    "decisions.denied_origin": "De herkomst van dit verzoek is niet toegestaan (<code>origin</code>). Open Dokimasia rechtstreeks in je browser en probeer opnieuw.",
-    "decisions.denied_csrf": "De beveiligingscontrole van het formulier is mislukt (<code>csrf</code>). Open de beslissing opnieuw en bevestig je keuze opnieuw.",
+    "decisions.denied_origin": "De herkomst van dit verzoek is niet toegestaan. Open Dokimasia rechtstreeks in je browser en probeer opnieuw.",
+    "decisions.denied_csrf": "De beveiligingscontrole van het formulier is mislukt of verlopen. Open de beslissing opnieuw en bevestig je keuze nog een keer.",
     "decisions.save_failed_title": "Opslag niet bevestigd",
     "decisions.reopen_case": "Heropen de zaak om het resultaat te zien",
     "decisions.verdict_not_recorded": "Oordeel niet vastgelegd",
@@ -817,7 +820,7 @@ STRINGS = {
     "mailclient.banner.archive_body": "Dokimasia zag deze mail al in je <strong>Archive</strong>-map{when}. Je kunt de kaart met één klik sluiten via <em>Doe niets, ik handel het zelf af</em> of bevestigen als legitieme mail.",
 
     # Phase 1 / Phase 2 decision context, automatic handling & research results
-    "decisions.phase1_heading": "Fase 1 — Waarom viel deze mail op?",
+    "decisions.phase1_heading": "Waarom viel deze mail op?",
     "decisions.auto_handling_heading": "Automatische behandeling",
     "PROFILE_ACTION_STATUS": {
         "pending": "Vlag of verplaatsing nog niet uitgevoerd",
@@ -842,8 +845,8 @@ STRINGS = {
     },
     "decisions.payment_warning_heading": "Betaalwaarschuwing",
     "decisions.context_summary": "Context",
-    "decisions.stamped_dmarc_fail": "Gestempelde DMARC: fail",
-    "decisions.phase2_heading": "Fase 2 — AI-onderzoek",
+    "decisions.stamped_dmarc_fail": "DMARC-controle mailserver: fail",
+    "decisions.phase2_heading": "AI-onderzoek",
     "decisions.local_second_opinion_heading": "Lokale tweede beoordeling",
     "decisions.investigation_verdict_label": "Onderzoeksoordeel:",
     "decisions.dossier_review_heading": "Dossiertoets van opgeslagen bewijs",
@@ -920,6 +923,22 @@ STRINGS = {
         "labelbudget_op": "labelbudget op",
         "afleiding_open": "afleiding open",
         "geen_actuele_contactafleiding": "geen actuele contactafleiding",
+        "opslag_niet_beschikbaar": "opslag tijdelijk niet beschikbaar",
+        "bronbinding_onzeker": "bronbinding onzeker",
+        "corpus_onvolledig": "baselinedataset onvolledig",
+        "corpus_te_klein": "baselinedataset te klein",
+        "corpus_te_klein_na_uitsluiting": "baselinedataset na uitsluitingen te klein",
+        "corpus_verouderd": "baselinedataset verouderd",
+        "livebudget_op": "live-opzoekbudget op",
+        "providerfout_of_ongeldige_vector": "providerfout of ongeldige vector",
+        "providerroute_niet_beschikbaar": "embedding-providerroute niet beschikbaar",
+        "querykopvorm_onbeslist": "kopvorm van bericht nog niet beslist",
+        "uitgeschakeld": "uitgeschakeld",
+        "reservering_bezet": "quotumreservering bezet",
+        "embeddingbudget_op": "embedding-quotum op",
+        "poging_al_gereserveerd": "opzoeking al geprobeerd",
+        "niet_in_meetbereik": "buiten meetvenster",
+        "ronde_niet_hervatbaar": "scanronde kan niet worden hervat",
     },
     "decisions.relation.heading": "Relatiecontext — stand van nu",
     "decisions.relation.note": "Steekproef van IMAP-kopieën; geen veiligheidsoordeel.",
@@ -1099,10 +1118,10 @@ STRINGS = {
     "portal.learning.flood_history_heading": "Recente e-mailvloedincidenten",
     "portal.learning.flood_history_row": "piek {peak} / 15m (basislijn p95 {p95:.1f}) · {suppressed} gedempt",
     "portal.stats.jump.kpis": "Overzicht KPI's",
-    "portal.stats.jump.investigator": "Investigator & Sent Watch",
+    "portal.stats.jump.investigator": "Onderzoeker & Verzonden-bewaking",
     "portal.stats.jump.telemetry": "Telemetrie & OCR",
     "portal.stats.jump.signals": "Signalen",
-    "portal.stats.jump.feeds": "Feeds & Packs",
+    "portal.stats.jump.feeds": "Feeds & pakketten",
     "portal.stats.group.mail_decisions": "Mail & beslissingen",
     "portal.stats.group.harness_profiles": "Agent Harness & profielen",
     "portal.stats.intel_ocr_line": "Offline OCR (30d): {scanned} gescand ({clean} schoon · {link_hits} linktreffers · {lookalike_hits} lookalike-treffers)",
@@ -1126,4 +1145,204 @@ STRINGS = {
     "portal.detail.flood_context_val": "modus: {mode} · {domains} unieke domeinen ({signup} aanmeldachtig) · drempel {threshold:.0f} · bevestigd: {corroborated}",
     "portal.detail.flood_push_label": "Meldingsstatus",
     "portal.detail.flood_suppressed_badge": "Pushmelding gedempt tijdens mailvloed",
+
+    # Antwoordkaarten (e-maillinks & webbevestigingen)
+    "CARD_EFFECTS": {
+        "wacht": "in de wachtrij — wordt binnen een minuut uitgevoerd",
+        "junked": "verplaatst naar Junk — rspamd leert deze afzender nu",
+        "held": "gemarkeerd, blijft staan",
+        "trusted": "vertrouwd — afwijkingen stil vanaf nu",
+        "queued": "aangemeld voor onderzoek",
+        "dismissed": "niets uitgevoerd — afzender geregistreerd als bekend",
+        "move_failed": "verplaatsen mislukt, niets verplaatst",
+        "flag_failed": "markeren mislukt, niets verplaatst",
+    },
+    "CARD_ACTION_LABELS": {
+        "trust": "Vertrouwd",
+        "junk": "Junk",
+        "hold": "Vasthouden",
+        "investigate": "Onderzoek",
+        "dismiss": "Laat maar — niets doen",
+    },
+    "CARD_INITIAL_CHOICES": {
+        "trust": (
+            "Vertrouw deze afzender",
+            "Markeert dit exacte e-mailadres als menselijk vertrouwd voor deze mailbox. "
+            "Toekomstige afwijkingen van deze afzender worden stiller behandeld; dit is geen "
+            "algemene domein-whitelist en geen garantie dat elke toekomstige mail veilig is. "
+            "Dit verplaatst dit bericht niet en geeft geen betaling toestemming.",
+        ),
+        "junk": (
+            "Dit is ongewenst — naar Junk",
+            "Zet een opdracht voor dit bericht in de wachtrij. De maildaemon verplaatst het "
+            "naar Junk; pas na een geslaagde verplaatsing volgt de bestaande spamleerroute. "
+            "Op deze pagina is het bericht dus nog niet verplaatst of getraind.",
+        ),
+        "hold": (
+            "Vasthouden",
+            "Zet een markeeropdracht in de wachtrij. Het bericht blijft staan. "
+            "Geen vertrouwen, verplaatsing of spamtraining.",
+        ),
+        "investigate": (
+            "Laat dit onderzoeken",
+            "Meldt dit bericht aan voor tier-3-onderzoek. Je krijgt later de bevindingen "
+            "en een nieuwe keuzepagina. Dit is geen toestemming voor verplaatsen of trainen.",
+        ),
+        "dismiss": (
+            "Laat maar — niets doen",
+            "Er wordt niets verplaatst, niets gemarkeerd, niets verwijderd en niets geblokkeerd. "
+            "Het mailsysteem (rspamd) leert hier niets van. Dokimasia onthoudt alleen dat dit "
+            "exacte afzenderadres voor deze mailbox 90 dagen bekend is, zodat je niet telkens "
+            "alleen wegens een eerste contact een kaart krijgt. Andere veiligheidschecks blijven werken. "
+            "Dit is geen vertrouwen of whitelist. Weggooien blijft je eigen actie in je mailclient "
+            "— Dokimasia verwijdert niets.",
+        ),
+    },
+    "CARD_TIER3_CHOICES": {
+        "verdict_spam": (
+            "dit was spam",
+            "Slaat je menselijke spam-oordeel bij deze zaak op voor toekomstige beoordelingen. "
+            "Dit is geen Junk-opdracht en traint rspamd niet; het bericht wordt door deze keuze "
+            "niet verplaatst.",
+        ),
+        "trust": (
+            "dit is een legitieme e-mail",
+            "Verwerkt je oordeel als legitiem en markeert dit exacte e-mailadres als menselijk "
+            "vertrouwd binnen deze mailbox. Dat beïnvloedt toekomstige beoordelingen; geen "
+            "algemene domein-whitelist, mailboxverplaatsing of betaling.",
+        ),
+        "discuss": (
+            "ik heb vragen, leg iets uit",
+            "Vraagt om toelichting; zaak en reputatie blijven ongewijzigd. "
+            "Ook dit verbruikt dit eenmalige antwoord. Stel je vraag daarna in je meldingenkanaal "
+            "met het zaaknummer.",
+        ),
+    },
+    "card.review.already_used": "Al gebruikt (already_used)",
+    "card.confirm.dark_mode_note": "{note}. Donkere modus geldt voor automatische beslissingen, niet voor deze klik.",
+    "card.confirm.rspamd_junk_note": "rspamd leert deze afzender pas als de mail in Junk staat — nog niet.",
+    "card.dossier.unavailable": "Het onderzoek is nog niet beschikbaar.",
+    "card.dossier.too_large": "Dit dossier is te groot om hier veilig te tonen. Vraag toelichting in je meldingenkanaal.",
+    "card.dossier.unreadable": "Het dossier kan hier nog niet worden geladen. Vraag toelichting in je meldingenkanaal.",
+    "card.receipt.dismissed_until": "{effect} tot {deadline}",
+    "card.block_prompt": "Bekijk bericht en kies een actie: ",
+    "card.render.footer": "Elke link werkt precies één keer en verloopt na {days} dagen.",
+    "card.tier3.receipt.trusted": "legitiem verwerkt; afzender menselijk vertrouwd",
+    "card.tier3.receipt.verdict_spam": "spam verwerkt; geen mailboxactie of training",
+    "card.tier3.receipt.discuss": "toelichting gevraagd; zaak ongewijzigd",
+    "card.tier3.receipt.text": (
+        "Zaak {case} → {label} om {clock}\n"
+        "Mailbox: {mailbox}\n"
+        "Afzender: {addr}\n"
+        "{subject}\n"
+        "Geen betaling of anker gemachtigd."
+    ),
+
+    # Ontvangstbewijzen voor handmatige mailboxacties & beoordelingslabels
+    "MANUAL_BLOCK_STATES": {
+        "prior_label_restored": "Blokkade van deze keuze opgeheven.",
+        "later_label_retained": "Een later label blijft gelden.",
+        "other_reason_remains": "Een andere blokkadereden blijft gelden.",
+        "no_owned_block": "Geen blokkade van deze keuze aanwezig.",
+    },
+    "MANUAL_SOURCE_STATES": {
+        "absent": "De oorspronkelijke bron-UID was afwezig bij controle.",
+        "present": "De oorspronkelijke bron-UID was nog aanwezig bij controle.",
+        "_default": "De bronstatus is niet bevestigd.",
+    },
+    "MANUAL_TARGET_STATES": {
+        "present": "De exacte doel-UID was bij controle aanwezig.",
+        "absent": "De exacte doel-UID was bij controle afwezig.",
+        "_default": "De huidige aanwezigheid van de doelkopie is niet bevestigd.",
+    },
+    "decisions.manual.restore_succeeded": "Het spam-signaal van deze keuze is ingetrokken.{block} De eerdere rspamd-spamtraining is niet ongedaan gemaakt.",
+    "decisions.manual.spam_succeeded": "Verplaatst naar Junk en afzender geblokkeerd voor deze mailbox. De Junk-kopie is bedoeld voor spamtraining van rspamd; het leerresultaat is hier niet zichtbaar.",
+    "decisions.manual.target_verified": "De kopie naar {destination} is eerder bewezen. {observed}",
+    "decisions.manual.target_unverified": "Geen bewezen doelkopie; mogelijk staat er al een kopie in {destination}.",
+    "decisions.manual.block_restore_pending": "Dokimasia heeft de blokkade van deze keuze en het spam-signaal nog niet ingetrokken.",
+    "decisions.manual.block_spam_not_applied": "Dokimasia heeft geen nieuwe afzenderblokkade voor deze keuze toegepast.",
+    "decisions.manual.unconfirmed_tail": "Nieuwe handmatige mailboxacties zijn gepauzeerd. Dokimasia probeert de kopie niet opnieuw. Controleer zo nodig de locaties in je mailclient.",
+
+    "REVIEW_LEGACY_LABELS": {
+        "mail": {
+            "trust": "Vertrouw afzender",
+            "hold": "Vasthouden",
+            "investigate": "Start onderzoek",
+            "dismiss": "Laat maar",
+            "junk": "Naar Junk",
+            "flag_real": "Dit is echt",
+            "flag_spam": "Vlag en blokkeer",
+            "flag_unneeded": "Dit was onterecht",
+        },
+        "research": {
+            "verdict_spam": "Dit is spam",
+            "trust": "Dit is echt",
+            "discuss": "Vraag toelichting",
+        },
+    },
+    "REVIEW_INDICATORS": {
+        "links": "linkbestemming",
+        "asks": "verzoeksignaal",
+        "codes": "dreigingscode",
+        "Reply-To": "Reply-To",
+        "auth": "authenticatieverlies",
+        "model": "modelrisico",
+        "attachment": "bijlage",
+        "payment": "betaalsignaal",
+    },
+    "FORMALITY_LABELS": {
+        "formal": "formeel",
+        "informal": "informeel",
+        "neutral": "neutraal",
+        "casual": "losjes",
+        "unknown": "onbekend",
+    },
+    "DECISION_STATUS_LABELS": {
+        "open": "open",
+        "pending": "in behandeling",
+        "answered": "beantwoord",
+        "decided": "beslist",
+        "closed": "gesloten",
+        "expired": "verlopen",
+        "superseded": "vervangen",
+        "cancelled": "geannuleerd",
+    },
+    "PORTAL_TACTIC_LABELS": {
+        "scam": "oplichting",
+        "bec": "CEO-fraude (BEC)",
+        "credential_phish": "inlogphishing",
+        "invoice_fraud": "factuurfraude",
+        "callback_phishing": "terugbelphishing",
+        "account_takeover": "accountovername",
+        "impersonation": "identiteitsfraude",
+        "brand_impersonation": "merkimitatie",
+        "malware": "malware",
+        "extortion": "afpersing",
+        "solicitation": "acquisitie",
+        "newsletter": "nieuwsbrief",
+        "spam": "spam",
+        "benign": "onschadelijk",
+        "pattern": "patroon",
+        "public pattern": "publiek patroon",
+    },
+    "portal.measured.tactic_match": "{pct}% match ({label})",
+    "portal.stats.behavior_counts": "Junk {junk} · Archief {archive}",
+    "portal.stats.sent_watch_rate": "{msgs:.2f} bericht/u · {recips:.2f} ontv/u",
+
+    # Operator-meldingen & watchdog
+    "ops.vt_disabled": "[dokimasia ops] VirusTotal tijdelijk uitgeschakeld: {reason}; fail open, reputatiedekking ontbreekt tot {until}",
+    "ops.brand_candidate": (
+        "[dokimasia ops] Merk-domeinkandidaat: {brand} → {domain}\n"
+        "Mailbox: {mailbox}\n"
+        "Afzender: {sender}\n"
+        "DMARC: pass voor {domain}; VT: 0/{vt_total} malicious, niet bekend kwaad ≠ vertrouwd\n"
+        "Eerdere mails: {history_hits}; eerste keer: {first_seen}{as_of}\n"
+        "Geen lookalike; merk-token aanwezig. Nog NIET toegevoegd.\n"
+        "Bevestigen of afwijzen: {url}"
+    ),
+    "ops.brand_candidate_as_of": "; peildatum headeroogst: {as_of}",
+    "watchdog.alert_red": "ROOD",
+    "watchdog.alert_recovery": "HERSTEL",
+    "watchdog.alert_line": "Dokimasia stilte-watchdog {label}: {address}. {detail}",
+    "watchdog.healthy_default": "geslaagde daemonpoll en ledgerprobe weer gezond",
 }

@@ -532,9 +532,9 @@ class WeeklyCalibrationProfilesV2Tests(unittest.TestCase):
         # Test EN, NL, DE summaries + defense against poisoned non-allowlisted archetype key
         rep["mailbox_profiles_v2"]["archetype_counts"]["victim@secret.test"] = 99
         for lang, expected in (
-            ("en", "Profiles v2: high_cold_support 1 · personal_general 3 · active floods 1 (14 suppressed)"),
-            ("nl", "Profielen v2: high_cold_support 1 · personal_general 3 · actieve vloeden 1 (14 gedempt)"),
-            ("de", "Profile v2: high_cold_support 1 · personal_general 3 · aktive Fluten 1 (14 gedämpft)"),
+            ("en", "Mailbox profiles: high_cold_support 1 · personal_general 3 · active floods 1 (14 suppressed)"),
+            ("nl", "Mailboxprofielen: high_cold_support 1 · personal_general 3 · actieve vloeden 1 (14 gedempt)"),
+            ("de", "Postfachprofile: high_cold_support 1 · personal_general 3 · aktive Fluten 1 (14 gedämpft)"),
         ):
             with i18n.use_language(lang):
                 summary = wcr.format_matrix_summary(rep, lang=lang)

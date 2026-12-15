@@ -51,7 +51,7 @@ STRINGS = {
     "status.mailboxes.col.count_24h": "Letzte 24 Std.",
     "status.mailboxes.col.cursor": "IMAP UID",
     "status.mailboxes.empty": "Keine Postfächer konfiguriert.",
-    "status.runtime.heading": "Runtime & Deployment",
+    "status.runtime.heading": "Laufzeit & Bereitstellung",
     "status.runtime.version": "Dokimasia-Version",
     "status.runtime.build": "Image-Modus",
     "status.runtime.build_attested": "Testiert (Manifest {sha})",
@@ -284,7 +284,7 @@ STRINGS = {
     "portal.overview.flag_checks_link": "Regelprüfungen →",
 
     "portal.stream.title": "E-Mail-Stream",
-    "portal.stream.unavailable": "E-Mail-Stream-Übersicht vorübergehend nicht verfügbar (wartet auf SQL-Migration 023).",
+    "portal.stream.unavailable": "E-Mail-Stream-Übersicht vorübergehend nicht verfügbar (Datenbank-Update ausstehend).",
     "portal.stream.tile.total": "Verarbeitet (7 Tage)",
     "portal.stream.tile.total_sub": "Alle geprüften E-Mails",
     "portal.stream.tile.safe": "Sicher durchgelaufen",
@@ -374,7 +374,7 @@ STRINGS = {
     "portal.learning.base_profile": "Basisprofil",
     "portal.learning.col.sender": "Absender",
     "portal.learning.col.label": "Label",
-    "portal.learning.col.behavior": "Beziehungsverhalten (v2)",
+    "portal.learning.col.behavior": "Antwort- & Gesprächsverhalten",
     "portal.learning.col.maturity_style": "Identität & Stil",
     "portal.learning.col.last_seen": "Zuletzt gesehen",
     "portal.learning.prev": "← Zurück",
@@ -409,7 +409,7 @@ STRINGS = {
     "portal.learning.col.window": "Zeitraum",
     "portal.learning.packs_summary": "Community-Erkennungspakete ({saas} SaaS-Domains · {rules} EN/NL-Taktikregeln)",
     "portal.learning.packs_saas_heading": "Missbrauchte SaaS-Domains nach Kategorie",
-    "portal.learning.packs_rules_heading": "Deklarative Taktikregeln (ReDoS-frei)",
+    "portal.learning.packs_rules_heading": "Deklarative Taktikregeln",
     "review.anchor.label": "Dies ist eine legitime E-Mail — und IBAN {iban} als Zahlungsanker speichern",
     "review.anchor.text": "Speichert das Urteil „legitim“ und hinterlegt die exakte IBAN {iban} als Zahlungsanker für {sender} in {mailbox}. Künftige E-Mails dieses Absenders mit derselben IBAN und gültigem DMARC werden nicht mehr allein wegen der Zahlungsanforderung markiert. Eine abweichende IBAN dieses Absenders löst sofort eine IBAN-Warnung aus. Keine Domain-Whitelist und umgeht niemals harte Signale.",
     "review.link_host.label": "Dies ist eine legitime E-Mail — und {href_host} als Link-Host für {sender_domain} erlauben",
@@ -459,7 +459,7 @@ STRINGS = {
     "portal.stats.col.meter": "Zähler",
     "portal.stats.behavior_empty": "Noch keine Verhaltensmessungen verfügbar.",
     "portal.stats.inv_heading": "KI-Investigator-Leistung (30 Tage)",
-    "portal.stats.inv_note": "Begrenzte mehrstufige Investigator-Läufe, deterministische Vertragsergebnisse und CONDSTORE-Outbox-Ausführung.",
+    "portal.stats.inv_note": "Mehrstufige Investigator-Läufe, geprüfte Sicherheitsergebnisse und Statusaktualisierungen für Postfachaktionen.",
     "portal.stats.inv_empty": "Keine Investigator-Läufe in den letzten 30 Tagen.",
     "portal.stats.inv_meta": "Ø Latenz: {latency_ms} ms · Ø Tools/Lauf: {tools} · 30T-Outbox: {applied} angewendet, {skipped} übersprungen, {queued} geplant",
     "portal.stats.inv_receipts_funnel": "Verifizierte IBAN-Belege: {pending} offen · {anchored} verankert · {dismissed} verworfen · {flagged} markiert",
@@ -467,12 +467,12 @@ STRINGS = {
     "portal.stats.gate_heading": "Häufigste Zweifel-/Pivot-Gate-Auslöser (30T)",
     "portal.stats.col.gate_reason": "Gate-Auslöser",
     "portal.stats.signal_all_heading": "Signalerkennungen über alle E-Mails (30 Tage)",
-    "portal.stats.signal_all_note": "Umfasst alle deterministischen, Konversations-, Deep-Sandbox- und Community-Pack-Signale (Phase 1–4).",
+    "portal.stats.signal_all_note": "Umfasst alle Regel-, Konversations-, Anhang-Sandbox- und Community-Pack-Signale über alle klassifizierten E-Mails.",
     "portal.stats.signal_all_empty": "Keine strukturierten Signalerkennungen in den letzten 30 Tagen.",
     "portal.stats.col.detections": "Erkennungen",
     "portal.stats.col.flagged_hits": "Markiert / Hoch",
     "portal.stats.sent_watch_heading": "Ausgehender Sent Watch (30 Tage)",
-    "portal.stats.sent_watch_note": "Schreibgeschützte EXAMINE-Überwachung von Gesendet für Phishing-Antworten und Account-Übernahmen.",
+    "portal.stats.sent_watch_note": "Schreibgeschützte Überwachung von Gesendet für Phishing-Antworten und Account-Übernahmen.",
     "portal.stats.sent_watch_empty": "Sent Watch hat noch kein Postfach abgefragt.",
     "portal.stats.col.baseline": "7T-Baseline (/Std.)",
     "portal.stats.col.sent_events": "Gesendet verfolgt (7T / 30T)",
@@ -536,9 +536,9 @@ STRINGS = {
     "portal.investigations.subtab.flags": "Regelprüfungen",
     "portal.investigations.sub.ai": "Asynchrone mehrstufige KI-Untersuchungen bei unsicheren Nachrichten, Zahlungsänderungen oder Thread-Auffälligkeiten.",
     "portal.investigations.sub.iban": "IBANs, die auf der öffentlichen HTTPS-Website des Absenders verifiziert wurden — bestätigen, um sie dauerhaft als Zahlungsanker zu speichern.",
-    "portal.investigations.sub.flags": "Inline-Regel- und Signalprüfungen (Pass 2) für Phase-1-Warnungen, filterbar nach Regel und fälschlich markierten Nachrichten.",
+    "portal.investigations.sub.flags": "Automatische Regel- und Signalprüfungen für markierte E-Mails, filterbar nach Regel und fälschlich markierten Nachrichten.",
     "portal.investigations.flags.reset": "Zurücksetzen",
-    "portal.investigated.unavailable": "Investigator-Übersicht vorübergehend nicht verfügbar (wartet auf SQL-Migration 028).",
+    "portal.investigated.unavailable": "Investigator-Übersicht vorübergehend nicht verfügbar (Datenbank-Update ausstehend).",
     "portal.investigated.tile.total": "KI-Tiefenprüfungen (7 Tage)",
     "portal.investigated.tile.total_sub": "Tiefe Investigator-Läufe",
     "portal.investigated.tile.cleared": "Automatisch freigegeben (7T)",
@@ -574,7 +574,7 @@ STRINGS = {
     "portal.investigated.chip.pivot": "Pivot erkannt",
     "portal.investigated.chip.solicitation": "Anfrage verifiziert",
     "portal.investigated.chip.held": "Warnung zurückgehalten",
-    "portal.investigated.phase1_arrow": "Phase 1: {p1} → Final: {final}",
+    "portal.investigated.phase1_arrow": "Erstprüfung: {p1} → Endgültig: {final}",
     "portal.investigated.telemetry_heading": "Outbox- & externe Tool-Telemetrie",
     "portal.investigated.outbox_summary": "30T-Outbox: {applied} angewendet · {skipped} übersprungen · {queued} geplant · {fallback} Fallback",
     "portal.investigated.quota_summary": "7T-Abfragen: {passive} passives DNS/CT · {web} Web-Verify · {a2a} A2A",
@@ -602,6 +602,9 @@ STRINGS = {
         "error": "Ungültig",
     },
     "card.confirm_button": "Ja, fortfahren",
+    "portal.login.invalid_credentials": "Ungültige Anmeldedaten.",
+    "portal.login.too_many_attempts": "Zu viele Versuche; bitte versuchen Sie es später erneut.",
+    "portal.login.too_many_title": "Zu viele Versuche",
 
     # Decision notices (push notifications)
     "NOTICE_TITLES": {
@@ -643,7 +646,7 @@ STRINGS = {
     "weekly.signals_prefix": "Signale (30T): ",
     "weekly.signal_noise": " (Rauschen)",
     "weekly.behavior_prefix": "Verhaltenszähler: ",
-    "weekly.relation_v2": "Beziehung v2 (30T): {labeled} klassifiziert ({rule} Regel · {model} Modell) · {unlabeled} offen · Kontingent {today}/{day_limit}/T",
+    "weekly.relation_v2": "Nachrichtentaxonomie (30T): {labeled} klassifiziert ({rule} Regel · {model} Modell) · {unlabeled} offen · Kontingent {today}/{day_limit}/T",
 
     # Phase 4: Outbound Sent Watch (post-reply phishing & ATO burst alerts)
     "sent_watch.unknown_sender": "unbekannter Absender",
@@ -691,8 +694,8 @@ STRINGS = {
     "decisions.research_unavailable_note": "KI-Untersuchung nicht verfügbar: nicht genügend verknüpfte Beweise erfasst.",
     "decisions.manual_junk_unavailable": "Verschieben in Junk nicht verfügbar: Nachricht nicht eindeutig gebunden oder Ausführungsgate geschlossen.",
     "decisions.denied_title": "Auswahl abgelehnt",
-    "decisions.denied_origin": "Die Herkunft dieser Anfrage ist nicht zulässig (<code>origin</code>). Öffnen Sie Dokimasia direkt im Browser und versuchen Sie es erneut.",
-    "decisions.denied_csrf": "Sicherheitsprüfung des Formulars fehlgeschlagen (<code>csrf</code>). Öffnen Sie die Entscheidung erneut und bestätigen Sie noch einmal.",
+    "decisions.denied_origin": "Die Herkunft dieser Anfrage ist nicht zulässig. Öffnen Sie Dokimasia direkt im Browser und versuchen Sie es erneut.",
+    "decisions.denied_csrf": "Die Sicherheitsprüfung des Formulars ist fehlgeschlagen oder abgelaufen. Öffnen Sie die Entscheidung erneut und bestätigen Sie noch einmal.",
     "decisions.save_failed_title": "Speicherung nicht bestätigt",
     "decisions.reopen_case": "Fall erneut öffnen, um das Ergebnis zu sehen",
     "decisions.verdict_not_recorded": "Urteil nicht erfasst",
@@ -815,7 +818,7 @@ STRINGS = {
     "mailclient.banner.archive_body": "Dokimasia hat diese E-Mail bereits in Ihrem <strong>Archiv</strong>-Ordner gesehen{when}. Sie können die Karte mit einem Klick über <em>Nichts tun, ich kümmere mich selbst darum</em> schließen oder sie als legitime E-Mail bestätigen.",
 
     # Phase 1 / Phase 2 decision context, automatic handling & research results
-    "decisions.phase1_heading": "Phase 1 — Warum fiel diese E-Mail auf?",
+    "decisions.phase1_heading": "Warum fiel diese E-Mail auf?",
     "decisions.auto_handling_heading": "Automatische Behandlung",
     "PROFILE_ACTION_STATUS": {
         "pending": "Markierung oder Verschiebung noch nicht ausgeführt",
@@ -840,8 +843,8 @@ STRINGS = {
     },
     "decisions.payment_warning_heading": "Zahlungswarnung",
     "decisions.context_summary": "Kontext",
-    "decisions.stamped_dmarc_fail": "Gestempeltes DMARC: fail",
-    "decisions.phase2_heading": "Phase 2 — KI-Untersuchung",
+    "decisions.stamped_dmarc_fail": "Mailserver-DMARC-Prüfung: fail",
+    "decisions.phase2_heading": "KI-Untersuchung",
     "decisions.local_second_opinion_heading": "Lokale Zweitbewertung",
     "decisions.investigation_verdict_label": "Untersuchungsurteil:",
     "decisions.dossier_review_heading": "Dossierprüfung gespeicherter Belege",
@@ -918,6 +921,22 @@ STRINGS = {
         "labelbudget_op": "Kennzeichnungsbudget erschöpft",
         "afleiding_open": "Ableitung ausstehend",
         "geen_actuele_contactafleiding": "keine aktuelle Kontaktableitung",
+        "opslag_niet_beschikbaar": "Speicher vorübergehend nicht verfügbar",
+        "bronbinding_onzeker": "Quellenbindung unsicher",
+        "corpus_onvolledig": "Basis-Korpus unvollständig",
+        "corpus_te_klein": "Basis-Stichprobe zu klein",
+        "corpus_te_klein_na_uitsluiting": "Basis-Stichprobe nach Ausschlüssen zu klein",
+        "corpus_verouderd": "Basis-Korpus veraltet",
+        "livebudget_op": "Live-Abfragebudget erschöpft",
+        "providerfout_of_ongeldige_vector": "Anbieterfehler oder ungültiger Vektor",
+        "providerroute_niet_beschikbaar": "Embedding-Anbieterroute nicht verfügbar",
+        "querykopvorm_onbeslist": "Kopfzeilenform noch nicht bestimmt",
+        "uitgeschakeld": "deaktiviert",
+        "reservering_bezet": "Kontingentreservierung belegt",
+        "embeddingbudget_op": "Embedding-Kontingent erschöpft",
+        "poging_al_gereserveerd": "Abfrage bereits versucht",
+        "niet_in_meetbereik": "außerhalb des Messzeitraums",
+        "ronde_niet_hervatbaar": "Scan-Durchlauf kann nicht fortgesetzt werden",
     },
     "decisions.relation.heading": "Kontaktkontext — aktueller Stand",
     "decisions.relation.note": "Stichprobe von IMAP-Kopien; kein Sicherheitsurteil.",
@@ -963,7 +982,7 @@ STRINGS = {
     "decisions.manual.copy_unverified_in_progress": "Zielkopie und Absendersperre sind noch nicht bestätigt.",
     "decisions.manual.unconfirmed_body": "Das manuelle Verschieben nach {destination} wurde nicht sauber abgeschlossen. Neue manuelle Postfachaktionen sind pausiert und Dokimasia wiederholt die Aktion nicht automatisch. Bitte prüfen Sie den Speicherort der Nachricht in Ihrem E-Mail-Programm.",
     "decisions.receipt.live_progress_unavailable": "Untersuchung erfasst; aktueller Fortschritt nicht verfügbar.",
-    "decisions.receipt.archived_note": "Nach 14 Tagen nicht mehr unter „Läuft noch“. Dies ist kein Untersuchungsergebnis.",
+    "decisions.receipt.archived_note": "Nach 14 Tagen nicht mehr unter „In Bearbeitung“. Dies ist kein Untersuchungsergebnis.",
     "decisions.receipt.investigation_label": "Untersuchung",
 
     # Profile shadow-learning choices & portal learning extras
@@ -1097,7 +1116,7 @@ STRINGS = {
     "portal.learning.flood_history_heading": "Kürzliche E-Mail-Flutereignisse",
     "portal.learning.flood_history_row": "Spitze {peak} / 15 Min. (Basislinie p95 {p95:.1f}) · {suppressed} gedämpft",
     "portal.stats.jump.kpis": "Überblicks-KPIs",
-    "portal.stats.jump.investigator": "Investigator & Sent Watch",
+    "portal.stats.jump.investigator": "Untersuchung & Gesendet-Überwachung",
     "portal.stats.jump.telemetry": "Telemetrie & OCR",
     "portal.stats.jump.signals": "Signale",
     "portal.stats.jump.feeds": "Feeds & Pakete",
@@ -1124,4 +1143,204 @@ STRINGS = {
     "portal.detail.flood_context_val": "Modus: {mode} · {domains} eindeutige Domains ({signup} anmeldeähnlich) · Schwelle {threshold:.0f} · bestätigt: {corroborated}",
     "portal.detail.flood_push_label": "Benachrichtigungsstatus",
     "portal.detail.flood_suppressed_badge": "Push-Benachrichtigung während Mailflut gedämpft",
+
+    # Antwortkarten (E-Mail-Links & Webbestätigungen)
+    "CARD_EFFECTS": {
+        "wacht": "in der Warteschlange — wird innerhalb einer Minute ausgeführt",
+        "junked": "in Junk verschoben — rspamd lernt diesen Absender jetzt",
+        "held": "markiert, bleibt am Platz",
+        "trusted": "vertrauenswürdig — Abweichungen künftig stiller behandelt",
+        "queued": "zur Untersuchung eingereicht",
+        "dismissed": "keine Aktion — Absender als bekannt registriert",
+        "move_failed": "Verschieben fehlgeschlagen, nichts verschoben",
+        "flag_failed": "Markieren fehlgeschlagen, nichts verschoben",
+    },
+    "CARD_ACTION_LABELS": {
+        "trust": "Vertrauenswürdig",
+        "junk": "Junk",
+        "hold": "Zurückhalten",
+        "investigate": "Untersuchen",
+        "dismiss": "Verwerfen — nichts tun",
+    },
+    "CARD_INITIAL_CHOICES": {
+        "trust": (
+            "Diesem Absender vertrauen",
+            "Markiert genau diese E-Mail-Adresse für dieses Postfach als menschlich vertraut. "
+            "Künftige Abweichungen dieses Absenders werden stiller behandelt; dies ist keine "
+            "allgemeine Domain-Freigabeliste und keine Garantie, dass jede künftige E-Mail sicher ist. "
+            "Diese Nachricht wird dadurch nicht verschoben und keine Zahlung freigegeben.",
+        ),
+        "junk": (
+            "Das ist unerwünscht — nach Junk",
+            "Stellt einen Verschiebeauftrag für diese Nachricht in die Warteschlange. Der Mail-Dienst "
+            "verschiebt sie nach Junk; erst nach bestätigtem Verschieben folgt das Spam-Training. "
+            "Auf dieser Seite wurde die Nachricht noch nicht verschoben oder trainiert.",
+        ),
+        "hold": (
+            "Zurückhalten",
+            "Stellt einen Markierungsauftrag in die Warteschlange. Die Nachricht bleibt am Platz. "
+            "Kein Vertrauen, kein Verschieben und kein Spam-Training.",
+        ),
+        "investigate": (
+            "Dies untersuchen lassen",
+            "Meldet diese Nachricht für eine tiefergehende KI-Untersuchung an. Sie erhalten später "
+            "die Ergebnisse und eine neue Entscheidungsseite. Dies erlaubt weder Verschieben noch Training.",
+        ),
+        "dismiss": (
+            "Verwerfen — nichts tun",
+            "Es wird nichts verschoben, markiert, gelöscht oder blockiert. Der Mailfilter (rspamd) "
+            "lernt daraus nichts. Dokimasia merkt sich nur, dass genau diese Absenderadresse für dieses "
+            "Postfach 90 Tage lang bekannt ist, damit Sie nicht wiederholt nur wegen eines Erstkontakts "
+            "eine Karte erhalten. Andere Sicherheitsprüfungen bleiben aktiv. Dies ist weder Vertrauen "
+            "noch eine Freigabeliste. Das Löschen bleibt Ihre eigene Aktion im E-Mail-Programm — "
+            "Dokimasia löscht nichts.",
+        ),
+    },
+    "CARD_TIER3_CHOICES": {
+        "verdict_spam": (
+            "das war Spam",
+            "Speichert Ihr menschliches Spam-Urteil zu diesem Fall für künftige Prüfungen. "
+            "Dies ist kein Junk-Auftrag und trainiert rspamd nicht; die Nachricht wird durch diese Wahl "
+            "nicht verschoben.",
+        ),
+        "trust": (
+            "das ist eine legitime E-Mail",
+            "Verarbeitet Ihr Urteil als legitim und markiert genau diese E-Mail-Adresse in diesem "
+            "Postfach als menschlich vertraut. Dies fließt in künftige Prüfungen ein; keine allgemeine "
+            "Domain-Freigabeliste, keine Postfachverschiebung und keine Zahlungsfreigabe.",
+        ),
+        "discuss": (
+            "ich habe Fragen, bitte erläutern",
+            "Fordert eine Erläuterung an; Fall und Reputation bleiben unverändert. "
+            "Auch diese Wahl verbraucht diesen einmaligen Antwortlink. Stellen Sie Ihre Rückfrage "
+            "anschließend in Ihrem Benachrichtigungskanal mit der Fallnummer.",
+        ),
+    },
+    "card.review.already_used": "Bereits verwendet",
+    "card.confirm.dark_mode_note": "{note}. Der stille Modus gilt für automatische Entscheidungen, nicht für diesen Klick.",
+    "card.confirm.rspamd_junk_note": "rspamd lernt diesen Absender erst, wenn die E-Mail in Junk liegt — noch nicht.",
+    "card.dossier.unavailable": "Der Untersuchungsbericht ist noch nicht verfügbar.",
+    "card.dossier.too_large": "Dieser Bericht ist zu groß, um ihn hier sicher anzuzeigen. Bitten Sie in Ihrem Benachrichtigungskanal um eine Erläuterung.",
+    "card.dossier.unreadable": "Der Untersuchungsbericht kann hier noch nicht geladen werden. Bitten Sie in Ihrem Benachrichtigungskanal um eine Erläuterung.",
+    "card.receipt.dismissed_until": "{effect} bis {deadline}",
+    "card.block_prompt": "Nachricht prüfen und Aktion wählen: ",
+    "card.render.footer": "Jeder Link funktioniert genau einmal und läuft nach {days} Tagen ab.",
+    "card.tier3.receipt.trusted": "als legitim verarbeitet; Absender von Ihnen als vertrauenswürdig eingestuft",
+    "card.tier3.receipt.verdict_spam": "als Spam verarbeitet; keine Postfachaktion oder Training",
+    "card.tier3.receipt.discuss": "Erläuterung angefordert; Fall unverändert",
+    "card.tier3.receipt.text": (
+        "Fall {case} → {label} um {clock}\n"
+        "Postfach: {mailbox}\n"
+        "Absender: {addr}\n"
+        "{subject}\n"
+        "Keine Zahlung und kein Zahlungsanker autorisiert."
+    ),
+
+    # Quittungen für manuelle Postfachaktionen & Prüfungslabels
+    "MANUAL_BLOCK_STATES": {
+        "prior_label_restored": "Sperre dieser Auswahl aufgehoben.",
+        "later_label_retained": "Ein späteres Label bleibt wirksam.",
+        "other_reason_remains": "Ein anderer Sperrgrund bleibt wirksam.",
+        "no_owned_block": "Keine Sperre dieser Auswahl vorhanden.",
+    },
+    "MANUAL_SOURCE_STATES": {
+        "absent": "Die ursprüngliche Quellnachricht war bei der Prüfung nicht mehr vorhanden.",
+        "present": "Die ursprüngliche Quellnachricht war bei der Prüfung noch vorhanden.",
+        "_default": "Der Quellstatus ist nicht bestätigt.",
+    },
+    "MANUAL_TARGET_STATES": {
+        "present": "Die exakte Zielkopie war bei der Prüfung vorhanden.",
+        "absent": "Die exakte Zielkopie war bei der Prüfung nicht vorhanden.",
+        "_default": "Das aktuelle Vorhandensein der Zielkopie ist nicht bestätigt.",
+    },
+    "decisions.manual.restore_succeeded": "Das Spam-Signal dieser Auswahl wurde zurückgenommen.{block} Das frühere rspamd-Spam-Training wurde nicht rückgängig gemacht.",
+    "decisions.manual.spam_succeeded": "In Junk verschoben und Absender für dieses Postfach blockiert. Die Kopie in Junk dient dem Spam-Training von rspamd; das Lernergebnis ist hier nicht sichtbar.",
+    "decisions.manual.target_verified": "Die Kopie nach {destination} wurde zuvor bestätigt. {observed}",
+    "decisions.manual.target_unverified": "Keine bestätigte Zielkopie; möglicherweise befindet sich bereits eine Kopie in {destination}.",
+    "decisions.manual.block_restore_pending": "Dokimasia hat die Sperre dieser Auswahl und das Spam-Signal noch nicht zurückgenommen.",
+    "decisions.manual.block_spam_not_applied": "Dokimasia hat keine neue Absendersperre für diese Auswahl angewendet.",
+    "decisions.manual.unconfirmed_tail": "Neue manuelle Postfachaktionen sind pausiert. Dokimasia versucht die Kopie nicht erneut. Prüfen Sie bei Bedarf die Ordner in Ihrem E-Mail-Programm.",
+
+    "REVIEW_LEGACY_LABELS": {
+        "mail": {
+            "trust": "Absender vertrauen",
+            "hold": "Zurückhalten",
+            "investigate": "Untersuchung starten",
+            "dismiss": "Verwerfen",
+            "junk": "Nach Junk",
+            "flag_real": "Das ist legitim",
+            "flag_spam": "Markieren und sperren",
+            "flag_unneeded": "Markierung war unnötig",
+        },
+        "research": {
+            "verdict_spam": "Das ist Spam",
+            "trust": "Das ist legitim",
+            "discuss": "Erläuterung anfordern",
+        },
+    },
+    "REVIEW_INDICATORS": {
+        "links": "Linkziel",
+        "asks": "Anfrage-Signal",
+        "codes": "Bedrohungssignal",
+        "Reply-To": "Reply-To",
+        "auth": "Authentifizierungsverlust",
+        "model": "Modellrisiko",
+        "attachment": "Anhang",
+        "payment": "Zahlungssignal",
+    },
+    "FORMALITY_LABELS": {
+        "formal": "formell",
+        "informal": "informell",
+        "neutral": "neutral",
+        "casual": "locker",
+        "unknown": "unbekannt",
+    },
+    "DECISION_STATUS_LABELS": {
+        "open": "offen",
+        "pending": "ausstehend",
+        "answered": "beantwortet",
+        "decided": "entschieden",
+        "closed": "geschlossen",
+        "expired": "abgelaufen",
+        "superseded": "ersetzt",
+        "cancelled": "abgebrochen",
+    },
+    "PORTAL_TACTIC_LABELS": {
+        "scam": "Betrug",
+        "bec": "Chef-Betrug (BEC)",
+        "credential_phish": "Zugangsdaten-Phishing",
+        "invoice_fraud": "Rechnungsbetrug",
+        "callback_phishing": "Rückruf-Phishing",
+        "account_takeover": "Kontoübernahme",
+        "impersonation": "Identitätsmissbrauch",
+        "brand_impersonation": "Markennachahmung",
+        "malware": "Malware",
+        "extortion": "Erpressung",
+        "solicitation": "Akquise",
+        "newsletter": "Newsletter",
+        "spam": "Spam",
+        "benign": "harmlos",
+        "pattern": "Muster",
+        "public pattern": "öffentliches Muster",
+    },
+    "portal.measured.tactic_match": "{pct}% Treffer ({label})",
+    "portal.stats.behavior_counts": "Junk {junk} · Archiv {archive}",
+    "portal.stats.sent_watch_rate": "{msgs:.2f} Nachr./Std. · {recips:.2f} Empf./Std.",
+
+    # Operator-Warnungen & Watchdog
+    "ops.vt_disabled": "[dokimasia ops] VirusTotal vorübergehend deaktiviert: {reason}; fail-open aktiv, Reputationsabdeckung fehlt bis {until}",
+    "ops.brand_candidate": (
+        "[dokimasia ops] Markendomain-Kandidat: {brand} → {domain}\n"
+        "Postfach: {mailbox}\n"
+        "Absender: {sender}\n"
+        "DMARC: pass für {domain}; VT: 0/{vt_total} bösartig, nicht als bösartig bekannt ≠ vertrauenswürdig\n"
+        "Frühere E-Mails: {history_hits}; erstmals gesehen: {first_seen}{as_of}\n"
+        "Kein Lookalike; Marken-Token vorhanden. Noch NICHT hinzugefügt.\n"
+        "Bestätigen oder ablehnen: {url}"
+    ),
+    "ops.brand_candidate_as_of": "; Header-Schnittdatum: {as_of}",
+    "watchdog.alert_red": "ROT",
+    "watchdog.alert_recovery": "WIEDERHERGESTELLT",
+    "watchdog.alert_line": "Dokimasia Stille-Watchdog {label}: {address}. {detail}",
+    "watchdog.healthy_default": "Daemon-Abfrage und Ledger-Prüfung wieder gesund",
 }

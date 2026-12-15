@@ -297,9 +297,9 @@ class WeeklyCalibrationPgTests(DecisionFixture, unittest.TestCase):
 
         # Matrix summary renders cleanly and passes strict privacy validator in EN, NL, and DE
         for lang, marker in (
-            ("en", "Relation v2 (30d): 2 labeled (1 rule · 1 model) · 3 unlabeled · label quota 1/48/d"),
-            ("nl", "Relatie v2 (30d): 2 gelabeld (1 regel · 1 model) · 3 ongelabeld · labelquotum 1/48/d"),
-            ("de", "Beziehung v2 (30T): 2 klassifiziert (1 Regel · 1 Modell) · 3 offen · Kontingent 1/48/T"),
+            ("en", "Message taxonomy (30d): 2 labeled (1 rule · 1 model) · 3 unlabeled · label quota 1/48/d"),
+            ("nl", "Berichttaxonomie (30d): 2 gelabeld (1 regel · 1 model) · 3 ongelabeld · labelquotum 1/48/d"),
+            ("de", "Nachrichtentaxonomie (30T): 2 klassifiziert (1 Regel · 1 Modell) · 3 offen · Kontingent 1/48/T"),
         ):
             with i18n.use_language(lang):
                 summary = wcr.format_matrix_summary(rep, lang=lang)

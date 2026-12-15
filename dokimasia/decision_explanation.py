@@ -206,7 +206,7 @@ def explain(evidence, model_verdict=None, category=None, model_reasons=''):
         prefix, score_lbl, req_lbl, att_lbl = 'Risikoprüfung', 'rspamd-Score', 'Anfrage laut Modell', 'Anhang vorhanden'
     else:
         missing, yes_w, no_w, by_model = 'not recorded', 'yes', 'no', 'per model'
-        prefix, score_lbl, req_lbl, att_lbl = 'Risk check', 'rspamd score', 'model asks_for', 'attachment present'
+        prefix, score_lbl, req_lbl, att_lbl = 'Risk check', 'rspamd score', 'requested per model', 'attachment present'
     checks = '/'.join(auth.get(k) or missing for k in ('spf', 'dkim', 'dmarc'))
     if legacy_check:
         checks, score = f'pass/pass/pass ({by_model})', f'{legacy_check[1]} ({by_model})'

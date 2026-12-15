@@ -554,7 +554,7 @@ class PortalAgentHarnessPgTests(DecisionFixture, unittest.TestCase):
                 self.assertEqual(inv_a["outbox_30d"]["applied"], 1)
                 self.assertEqual(inv_a["quotas_7d"]["a2a"], 3)
                 inv_a_html = portal_pages.investigated(inv_a, ["alice"], "")
-                self.assertIn("Phase 1: review (64%) → Final: suspicious (93%)", inv_a_html)
+                self.assertIn("Initial: review (64%) → Final: suspicious (93%)", inv_a_html)
                 self.assertIn("attachment:invoice.svg", inv_a_html)
                 self.assertIn("30d outbox: 1 applied", inv_a_html)
                 self.assertIn("7d lookups: 4 passive DNS/CT · 2 web verify · 3 A2A", inv_a_html)
