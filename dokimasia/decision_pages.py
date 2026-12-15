@@ -14,6 +14,7 @@ from .card_intents import MAX_ATTEMPTS
 from .decision_read import ACTIVE_RESEARCH
 from .review_feedback import receipt_is_self, receipt_label
 from .relation_projection import NAMES as RELATION_LABELS
+from .signals import credible_vt_count
 
 _SHOW_STATUS: ContextVar[bool] = ContextVar('dokimasia_portal_show_status', default=False)
 
@@ -1562,14 +1563,64 @@ def _measured_summary(d, *, include_verdict=True, include_gate=True):
     # 5. VirusTotal
     vt = evidence.get('virustotal') or []
     if isinstance(vt, list) and vt:
-        mal = sum(int(v.get('malicious') or 0) for v in vt if isinstance(v, dict))
-        susp = sum(int(v.get('suspicious') or 0) for v in vt if isinstance(v, dict))
-        hosts = [str(v.get('host')) for v in vt if isinstance(v, dict) and v.get('host')][:3]
-        host_txt = f' ({escape(", ".join(hosts))})' if hosts else ''
-        if mal or susp:
-            rows.append((i18n.t('portal.measured.link_check_label'), _badge(i18n.t('portal.measured.vt_counts', mal=mal, susp=susp), 'risk') + host_txt))
+        entries = [v for v in vt if isinstance(v, dict)]
+        credible = []
+        below_threshold = []
+        clean_hosts = []
+        all_hosts = []
+        for v in entries:
+            host = str(v.get('host') or '').strip()
+            if host and host not in all_hosts:
+                all_hosts.append(host)
+            status = v.get('status')
+            if status is not None and status != 'ok':
+                continue
+            mal = int(v.get('malicious') or 0)
+            susp = int(v.get('suspicious') or 0)
+            total_raw = v.get('total')
+            total = (
+                int(total_raw)
+                if isinstance(total_raw, int) and not isinstance(total_raw, bool) and total_raw > 0
+                else 0
+            )
+            if mal > 0 or susp > 0:
+                if total > 0 and not credible_vt_count(mal, total):
+                    below_threshold.append((host, mal, susp, total))
+                else:
+                    credible.append((host, mal, susp, total))
+            elif host and host not in clean_hosts:
+                clean_hosts.append(host)
+
+        if credible:
+            cred_mal = sum(m for _, m, _, _ in credible)
+            cred_susp = sum(s for _, _, s, _ in credible)
+            cred_labels = [
+                f'{h} {m}/{t}' if t > 0 else h
+                for h, m, _, t in credible[:3] if h
+            ]
+            host_txt = f' ({escape(", ".join(cred_labels))})' if cred_labels else ''
+            rows.append((
+                i18n.t('portal.measured.link_check_label'),
+                _badge(i18n.t('portal.measured.vt_counts', mal=cred_mal, susp=cred_susp), 'risk') + host_txt,
+            ))
+        elif below_threshold:
+            flagged_parts = [
+                f'{h} ({m + s}/{t})' if h else f'{m + s}/{t}'
+                for h, m, s, t in below_threshold[:3]
+            ]
+            note = i18n.t('portal.measured.vt_below_threshold_note', flagged=', '.join(flagged_parts))
+            if clean_hosts:
+                note += '; ' + i18n.t('portal.measured.vt_clean_hosts', hosts=', '.join(clean_hosts[:3]))
+            rows.append((
+                i18n.t('portal.measured.link_check_label'),
+                _badge(i18n.t('portal.measured.vt_below_threshold_badge'), 'info') + ' — ' + escape(note),
+            ))
         else:
-            rows.append((i18n.t('portal.measured.link_check_label'), _badge(i18n.t('portal.measured.vt_zero'), 'ok') + host_txt))
+            host_txt = f' ({escape(", ".join(all_hosts[:3]))})' if all_hosts else ''
+            rows.append((
+                i18n.t('portal.measured.link_check_label'),
+                _badge(i18n.t('portal.measured.vt_zero'), 'ok') + host_txt,
+            ))
 
     # 6. Tactic memory (personal + shared public playbooks)
     from .i18n.localize import localize_signal_text
