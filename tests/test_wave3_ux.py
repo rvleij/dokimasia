@@ -232,6 +232,80 @@ class MeasuredSummaryUxTests(unittest.TestCase):
         self.assertIn("Sender profile &amp; infrastructure", md_html)
         self.assertIn("Technical details", md_html)
 
+    def test_measured_panel_renders_below_threshold_virustotal_as_neutral_info(self):
+        from dokimasia import i18n
+        ev = {
+            "floor": "safe",
+            "virustotal": [
+                {"host": "apps.apple.com", "status": "ok", "malicious": 0, "suspicious": 0, "total": 92},
+                {"host": "play.google.com", "status": "ok", "malicious": 1, "suspicious": 0, "total": 92},
+                {"host": "huispedia.nl", "status": "ok", "malicious": 0, "suspicious": 0, "total": 92},
+            ],
+        }
+        html_en = dp._measured_summary({"evidence": ev})
+        self.assertIn("badge-info", html_en)
+        self.assertIn("Below threshold", html_en)
+        self.assertIn("play.google.com (1/92)", html_en)
+        self.assertIn("clean: apps.apple.com, huispedia.nl", html_en)
+        self.assertNotIn("badge-risk", html_en)
+        self.assertNotIn("1 malicious", html_en)
+
+        with i18n.use_language("nl"):
+            html_nl = dp._measured_summary({"evidence": ev})
+            self.assertIn("Onder drempel", html_nl)
+            self.assertIn("play.google.com (1/92)", html_nl)
+            self.assertIn("schoon: apps.apple.com, huispedia.nl", html_nl)
+            self.assertNotIn("badge-risk", html_nl)
+
+        with i18n.use_language("de"):
+            html_de = dp._measured_summary({"evidence": ev})
+            self.assertIn("Unter Schwellenwert", html_de)
+            self.assertIn("play.google.com (1/92)", html_de)
+            self.assertIn("unauffällig: apps.apple.com, huispedia.nl", html_de)
+            self.assertNotIn("badge-risk", html_de)
+
+    def test_measured_panel_virustotal_suspicious_credible_clean_and_escaping(self):
+        # Suspicious-only below threshold stays neutral info
+        susp_html = dp._measured_summary({"evidence": {
+            "virustotal": [{"host": "example.net", "status": "ok", "malicious": 0, "suspicious": 1, "total": 92}],
+        }})
+        self.assertIn("badge-info", susp_html)
+        self.assertIn("Below threshold", susp_html)
+        self.assertIn("example.net (1/92)", susp_html)
+        self.assertNotIn("badge-risk", susp_html)
+
+        # Credible hit (>=5 and >=10%) mixed with below-threshold and clean hosts shows only credible host in risk
+        mixed_html = dp._measured_summary({"evidence": {
+            "virustotal": [
+                {"host": "apps.apple.com", "status": "ok", "malicious": 0, "suspicious": 0, "total": 92},
+                {"host": "play.google.com", "status": "ok", "malicious": 1, "suspicious": 0, "total": 92},
+                {"host": "evil.example", "status": "ok", "malicious": 12, "suspicious": 0, "total": 92},
+            ],
+        }})
+        self.assertIn("badge-risk", mixed_html)
+        self.assertIn("12 malicious · 0 suspicious", mixed_html)
+        self.assertIn("(evil.example 12/92)", mixed_html)
+        self.assertNotIn("play.google.com", mixed_html)
+        self.assertNotIn("apps.apple.com", mixed_html)
+
+        # All clean renders ok badge with hosts
+        clean_html = dp._measured_summary({"evidence": {
+            "virustotal": [
+                {"host": "apps.apple.com", "status": "ok", "malicious": 0, "suspicious": 0, "total": 92},
+                {"host": "huispedia.nl", "status": "ok", "malicious": 0, "suspicious": 0, "total": 92},
+            ],
+        }})
+        self.assertIn("badge-ok", clean_html)
+        self.assertIn("0 reports", clean_html)
+        self.assertIn("(apps.apple.com, huispedia.nl)", clean_html)
+
+        # Escaping untrusted host in below-threshold branch
+        xss_html = dp._measured_summary({"evidence": {
+            "virustotal": [{"host": "<script>alert(1)</script>", "status": "ok", "malicious": 1, "suspicious": 0, "total": 92}],
+        }})
+        self.assertNotIn("<script>alert(1)</script>", xss_html)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt; (1/92)", xss_html)
+
 
 from tests.instance_fixture import module_hooks as _inst_hooks
 setUpModule, tearDownModule = _inst_hooks()
