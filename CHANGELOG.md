@@ -6,6 +6,34 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Sta
 
 ---
 
+## [2026.12.4] — Gmail & IMAP Hardening, Unified Investigations Hub & Mobile PWA, Home Assistant Blueprint
+
+### Added
+- **Gmail (App Password) Support, RFC 6154 `SPECIAL-USE` Discovery & `UIDPLUS` Expunge (`dokimasia.imap_client`, `dokimasia.imap_context`, `dokimasia.actions`, `dokimasia.card_intents`, `dokimasia.config`, `dokimasia.init_cli`, `dokimasia.main`, `dokimasia.sent_watch`, `dokimasia.backfill`, `dokimasia.investigator`, `dokimasia.investigator_worker`, PR #53):**
+  - Adds RFC 6154 `SPECIAL-USE` folder discovery (`\Sent`, `\Archive`, `\All`, `\Junk`, `\Trash`), wire quoting, and RFC 4315 single-UID `UID EXPUNGE` (`UIDPLUS` with post-expunge verification and fallback to guarded bare `EXPUNGE`) in `dokimasia/imap_client.py`.
+  - Adds optional `[folders].sent` / `[folders].archive` overrides in `dokimasia/config.py`, updates `dokimasia/init_cli.py` with a `--provider gmail` preset (`spam = "auto"`, `idle_seconds = 1200`), and centralizes localized `Trash`/`Spam`/`Junk` folder safety predicates in `dokimasia/actions.py` (re-exported by `dokimasia/imap_context.py`).
+  - Wires dynamic folder resolution, `[Gmail]/All Mail` deduplication, self-sent filtering, and draft/flagged exclusion across `main.py`, `investigator.py`, `investigator_worker.py`, `sent_watch.py`, and `backfill.py`.
+  - Adds ledger-backed safe unflagging (`_unflag_restore`) in `dokimasia/card_intents.py` for IMAP servers lacking `PERMANENTFLAGS \*` (such as Gmail IMAP), validating ownership against PostgreSQL (`mail.decision_evidence`, `investigator_outbox`, `tier3_clawback_outbox`) inside a `SAVEPOINT` and refusing `card_action` `hold` rows and `preserved_existing_flag` human stars.
+  - Updates `README.md`, `docs/imap-providers.md`, `docs/getting-started.md`, `config/mailbox.example.toml`, `docs/architecture.md`, `SECURITY.md`, and `docs/threat-model.md` (including explicit disclosure of Gmail App Password scoping and that Outlook.com / Hotmail / Microsoft 365 OAuth2 is not currently supported unless requested).
+- **Unified Investigations Hub, Mobile Ergonomics & Add-to-Home-Screen Metadata (`dokimasia.portal_assets`, `dokimasia.portal_pages`, `dokimasia.portal_read`, `dokimasia.decision_pages`, `dokimasia.card_server`, `dokimasia.i18n`, `dokimasia.integrity`, PR #51):**
+  - Consolidates **Investigated** and **Investigations** into a single **Investigations** top-level tab with a segmented 3-tab sub-view switcher (`Deep AI` `/?weergave=onderzocht`, `IBAN Receipts [N]` `/?weergave=onderzocht&tab=iban`, and `Flag Checks` `/?onderzoek=1`) with live pending IBAN receipt badges, inline disclosure drawers, and full EN/NL/DE i18n parity.
+  - Adds `dokimasia/portal_assets.py` (registered in `dokimasia/integrity.py`) serving embedded, zero-filesystem-I/O static PWA assets (`/manifest.webmanifest`, `/icon.svg`, `/icon-192.png`, `/icon-512.png`, `/apple-touch-icon.png`) strictly on exact query-free `GET` requests with `Cache-Control: public, max-age=86400`, while keeping `Cache-Control: no-store` on all dynamic/authenticated/error responses (zero Service Worker).
+  - Adds `viewport-fit=cover`, dual light/dark `theme-color` tags, Apple Web App meta tags, mobile safe-area and 44 px coarse-pointer targets, `content-visibility: auto` list optimizations, and minimal CSP extension (`img-src 'self'; manifest-src 'self'`).
+- **Official Home Assistant (2024.10+) Alert Blueprint (`docs/home-assistant/dokimasia-alert-blueprint.yaml`, `docs/home-assistant.md`, `docs/getting-started.md`, `README.md`, PR #52):**
+  - Adds an official multi-device Companion App Automation Blueprint and setup guide for `WebhookNotifier` (`payload_format = "dokimasia"`), supporting standalone `backend = "webhook"` and side-by-side **Matrix + Home Assistant** (`backends = ["matrix", "webhook"]`) setups with Android/iOS priority mapping, retry deduplication, and 1-tap `/decisions/<id>` deep links.
+
+### Fixed
+- **P0 `own_domain` Shared-Domain Trust Guard (`dokimasia.features`, `dokimasia.baseline`, `dokimasia.main`, `dokimasia.instance`, `dokimasia.taxonomy`, `dokimasia.backfill`, PR #53):**
+  - Adds `SHARED_MAILBOX_DOMAINS` and `is_shared_mailbox_domain()` in `dokimasia/features.py` (re-exported by `dokimasia/baseline.py`) and enforces the guard in `exact_own_domain()`, `main.own_domain()`, `instance.MailboxEntry.__post_init__()`, `taxonomy._active_own_domains()`, and `backfill.py` so DMARC-passing strangers on consumer/multi-tenant domains (e.g. `gmail.com`, `googlemail.com`, `fastmail.com`) never inherit `own_domain` trust while Google Workspace custom domains retain private `own_domain` trust.
+- **`deploy-watch` Matrix Multi-Notifier Transition Receipt Verification (`scripts/dokimasia-deploy-watch.py`, `tests/test_deploy_watch_batch_receipt.py`, PR #54):**
+  - Updates `batch_event_for()` to dispatch on `batch_room.startswith('multi:')` so historical single-backend Matrix rows in `decision_notice_batch` continue to verify cleanly after enabling `MultiNotifier` (e.g. `backends = ["matrix", "webhook"]`), with fail-closed validation on malformed rows.
+
+### Changed
+- **Portal Screenshots Refresh (`README.md`, `docs/images/*.png`, PR #55):**
+  - Refreshes the `README.md` **Portal at a Glance** 3×2 gallery with redacted `v2026.12.3` views (with ancillary PNG metadata chunks stripped).
+
+---
+
 ## [2026.12.3] — Portal v2 Observability & UX Overhaul, Layer 2 Maturity Tightening & Dependency Refresh
 
 ### Added
