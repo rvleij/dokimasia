@@ -30,11 +30,14 @@ SUPPORTED_ROLES = ("operator", "member")
 SUPPORTED_AUTH_MODES = ("disabled", "basic_session", "tailscale", "forward_auth", "local_single_user")
 SUPPORTED_NOTIFY_BACKENDS = ("none", "ntfy", "webhook", "telegram", "matrix")
 SUPPORTED_PUSH_SEVERITIES = ("review", "suspicious", "urgent", "none")
+SUPPORTED_UPDATE_CHANNELS = ("releases", "edge")
+SUPPORTED_UPDATE_MODES = ("notify_only", "apply")
 
 _LABEL_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}\Z")
 _EMAIL_RE = re.compile(r"^[^@\s<>]+@[^@\s<>]+\Z")
 _HEADER_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}\Z")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z")
+_REGISTRY_PREFIX_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*(?::[0-9]{1,5})?/[a-z0-9][a-z0-9._/-]*\Z")
 _FORBIDDEN_SECRET_KEYS = frozenset({
     "password", "passwd", "password_hash", "token", "access_token", "api_key", "secret",
     "dsn", "card_secret", "bot_token", "webhook_secret", "private_key",
@@ -45,7 +48,7 @@ _FORBIDDEN_SECRET_SUFFIXES = (
 
 _ROOT_KEYS = frozenset({
     "instance", "mailboxes", "portal", "notifications", "features", "brands",
-    "web_search", "detection_packs",
+    "web_search", "detection_packs", "auto_update",
 })
 _INSTANCE_KEYS = frozenset({
     "name", "timezone", "language", "public_url", "state_dir", "dossier_dir",
@@ -91,6 +94,10 @@ _DETECTION_PACKS_KEYS = frozenset({
     "saas_packs", "custom_saas_file",
     "tactic_packs", "custom_tactic_file",
     "taxonomy_packs", "custom_taxonomy_file",
+})
+_AUTO_UPDATE_KEYS = frozenset({
+    "enabled", "channel", "mode", "check_interval_minutes", "registry_prefix",
+    "git_remote_url", "backup_before_migration", "backup_retain", "settle_seconds",
 })
 
 
@@ -246,6 +253,29 @@ def _validate_bind(value: str) -> tuple[str, bool]:
     except ValueError as exc:
         raise ValueError(f"invalid portal.bind IP address: {value!r}") from exc
     return str(addr), addr.is_loopback
+
+
+def _validate_registry_prefix(value: str, field: str = "auto_update.registry_prefix") -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be a string, got {type(value).__name__}")
+    raw = value.strip().rstrip("/").lower()
+    if (
+        not raw
+        or len(raw) > 160
+        or any(c.isspace() for c in raw)
+        or "://" in raw
+        or "@" in raw
+        or "//" in raw
+        or ".." in raw.split("/")
+        or not _REGISTRY_PREFIX_RE.fullmatch(raw)
+    ):
+        raise ValueError(f"invalid OCI registry prefix for {field}: {value!r}")
+    host_part = raw.split("/", 1)[0]
+    if ":" in host_part:
+        port = int(host_part.rsplit(":", 1)[1])
+        if not (1 <= port <= 65535):
+            raise ValueError(f"invalid registry port in {field}: {value!r}")
+    return raw
 
 
 @dataclasses.dataclass(frozen=True)
@@ -697,6 +727,55 @@ class InstanceDetectionPacksCfg:
 
 
 @dataclasses.dataclass(frozen=True)
+class AutoUpdateCfg:
+    enabled: bool = False
+    channel: str = "releases"
+    mode: str = "notify_only"
+    check_interval_minutes: int = 60
+    registry_prefix: str = "ghcr.io/rvleij"
+    git_remote_url: str = ""
+    backup_before_migration: bool = True
+    backup_retain: int = 5
+    settle_seconds: int = 120
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.enabled, bool):
+            raise ValueError("auto_update.enabled must be a boolean")
+        if not isinstance(self.channel, str):
+            raise ValueError(f"invalid auto_update.channel: {self.channel!r}")
+        channel = self.channel.strip().lower()
+        if channel not in SUPPORTED_UPDATE_CHANNELS:
+            raise ValueError(
+                f"invalid auto_update.channel {self.channel!r}; expected one of {SUPPORTED_UPDATE_CHANNELS}"
+            )
+        object.__setattr__(self, "channel", channel)
+        if not isinstance(self.mode, str):
+            raise ValueError(f"invalid auto_update.mode: {self.mode!r}")
+        mode = self.mode.strip().lower()
+        if mode not in SUPPORTED_UPDATE_MODES:
+            raise ValueError(
+                f"invalid auto_update.mode {self.mode!r}; expected one of {SUPPORTED_UPDATE_MODES}"
+            )
+        object.__setattr__(self, "mode", mode)
+        for attr, lo, hi in (
+            ("check_interval_minutes", 15, 1440),
+            ("backup_retain", 1, 50),
+            ("settle_seconds", 0, 3600),
+        ):
+            val = getattr(self, attr)
+            if isinstance(val, bool) or not isinstance(val, int) or not (lo <= val <= hi):
+                raise ValueError(f"auto_update.{attr} must be an integer in {lo}..{hi}")
+        if not isinstance(self.backup_before_migration, bool):
+            raise ValueError("auto_update.backup_before_migration must be a boolean")
+        prefix = _validate_registry_prefix(self.registry_prefix, "auto_update.registry_prefix")
+        object.__setattr__(self, "registry_prefix", prefix)
+        remote = _validate_url(self.git_remote_url, "auto_update.git_remote_url", allow_empty=True)
+        if remote and urlsplit(remote).scheme != "https":
+            raise ValueError("auto_update.git_remote_url must use https://")
+        object.__setattr__(self, "git_remote_url", remote)
+
+
+@dataclasses.dataclass(frozen=True)
 class InstanceConfig:
     instance: InstanceMeta
     mailboxes: Mapping[str, MailboxEntry]
@@ -706,9 +785,13 @@ class InstanceConfig:
     brands: InstanceBrandsCfg = dataclasses.field(default_factory=InstanceBrandsCfg)
     web_search: InstanceWebSearchCfg = dataclasses.field(default_factory=InstanceWebSearchCfg)
     detection_packs: InstanceDetectionPacksCfg = dataclasses.field(default_factory=InstanceDetectionPacksCfg)
+    auto_update: AutoUpdateCfg = dataclasses.field(default_factory=AutoUpdateCfg)
+    auto_update_explicit: bool = False
     config_dir: pathlib.Path = dataclasses.field(default_factory=lambda: pathlib.Path("."))
 
     def __post_init__(self) -> None:
+        if not isinstance(self.auto_update_explicit, bool):
+            raise ValueError("auto_update_explicit must be a boolean")
         if not self.mailboxes:
             raise ValueError("instance.toml must define at least one [mailboxes.<label>] entry")
         ordered: dict[str, MailboxEntry] = {}
@@ -1034,6 +1117,21 @@ def load_instance(path: os.PathLike[str] | str) -> InstanceConfig:
         custom_taxonomy_file=_expect_str(dp_raw, "custom_taxonomy_file", "detection_packs", ""),
     )
 
+    au_explicit = "auto_update" in raw
+    au_raw = _expect_table(raw, "auto_update", "auto_update")
+    _reject_unknown_keys(au_raw, _AUTO_UPDATE_KEYS, "auto_update")
+    auto_update = AutoUpdateCfg(
+        enabled=_expect_bool(au_raw, "enabled", "auto_update", False),
+        channel=_expect_str(au_raw, "channel", "auto_update", "releases"),
+        mode=_expect_str(au_raw, "mode", "auto_update", "notify_only"),
+        check_interval_minutes=_expect_int(au_raw, "check_interval_minutes", "auto_update", 60),
+        registry_prefix=_expect_str(au_raw, "registry_prefix", "auto_update", "ghcr.io/rvleij"),
+        git_remote_url=_expect_str(au_raw, "git_remote_url", "auto_update", ""),
+        backup_before_migration=_expect_bool(au_raw, "backup_before_migration", "auto_update", True),
+        backup_retain=_expect_int(au_raw, "backup_retain", "auto_update", 5),
+        settle_seconds=_expect_int(au_raw, "settle_seconds", "auto_update", 120),
+    )
+
     return InstanceConfig(
         instance=meta,
         mailboxes=mailboxes,
@@ -1043,6 +1141,8 @@ def load_instance(path: os.PathLike[str] | str) -> InstanceConfig:
         brands=brands,
         web_search=web_search,
         detection_packs=detection_packs,
+        auto_update=auto_update,
+        auto_update_explicit=au_explicit,
         config_dir=file_path.parent,
     )
 

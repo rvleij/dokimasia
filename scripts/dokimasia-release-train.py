@@ -307,6 +307,7 @@ def cmd_build(ref: str, tag: str | None = None, *, cwd: Path = ROOT) -> dict:
     try:
         ver = _archive_version(tmp)
         build_cmd = ["docker", "build", "--pull", "-q", "--target", "attested", "-f", str(tmp / "deploy/Dockerfile")]
+        build_cmd.extend(["--build-arg", f"BUILD_REVISION={sha}"])
         for k, v in sorted(margs.items()):
             build_cmd.extend(["--build-arg", f"{k}={v}"])
         build_cmd.extend(["--label", f"org.opencontainers.image.revision={sha}"])

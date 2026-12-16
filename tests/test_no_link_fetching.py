@@ -37,9 +37,11 @@ NETWORK_TOKENS = ("urlopen(", "requests.get(", "requests.post(", "http.client.",
 # Web verify (Phase 3, opt-in) queries ONLY configured search APIs and SSRF-validated
 # canonical HTTPS paths on the authenticated sender's registrable domain (never email links).
 # A2A client (Phase 3, opt-in) posts ONLY to operator-configured per-mailbox agent endpoints.
+# Auto-update (opt-in) queries ONLY operator-configured HTTPS OCI Distribution v2 registries
+# and public-IP-validated HTTPS blob redirects (never email content or mail links).
 NETWORK_ALLOWED = (
-    "a2a_client.py", "classify.py", "investigator.py", "matrix_send.py",
-    "passive_intel.py", "rdap.py", "virustotal.py", "web_verify.py",
+    "a2a_client.py", "auto_update.py", "classify.py", "investigator.py",
+    "matrix_send.py", "passive_intel.py", "rdap.py", "virustotal.py", "web_verify.py",
 )
 
 

@@ -96,6 +96,7 @@ jobs:
           docker compose --profile attachments --profile operator config -q
           docker compose -f compose.yaml -f compose.build.yaml config -q
           docker compose -f compose.yaml -f compose.build.yaml --profile attachments config -q
+          docker compose -f compose.yaml -f deploy/compose.auto-update.yaml config -q
 
   disposable-pg-suite:
     name: Full Isolated PostgreSQL + pgvector Suite

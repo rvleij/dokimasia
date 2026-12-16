@@ -1,0 +1,1082 @@
+"""Unit tests for opt-in auto-update checker, outbox, backup, and updater engines."""
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
+import urllib.error
+
+import dokimasia
+from dokimasia import auto_update as au
+from dokimasia import instance as inst
+from dokimasia import notify
+
+SHA_A = "a" * 40
+SHA_B = "b" * 40
+SHA_C = "c" * 40
+DIGEST_IDX = "sha256:" + ("1" * 64)
+DIGEST_AMD64 = "sha256:" + ("2" * 64)
+DIGEST_ARM64 = "sha256:" + ("3" * 64)
+DIGEST_CFG = "sha256:" + ("4" * 64)
+
+
+def _json_bytes(obj: object) -> bytes:
+    return json.dumps(obj, sort_keys=True).encode("utf-8")
+
+
+def _completed(args, rc=0, stdout="", stderr=""):
+    return subprocess.CompletedProcess(args, rc, stdout=stdout, stderr=stderr)
+
+
+def _fake_registry_http(
+    *,
+    host: str = "ghcr.io",
+    auth_realm: str = "https://ghcr.io/token",
+    repos: dict[str, dict[str, dict]] | None = None,
+    require_bearer: bool = True,
+    multi_arch: bool = True,
+    calls: list[str] | None = None,
+):
+    """Build an in-memory OCI Distribution v2 `http_get` stub."""
+    repos = repos or {}
+    call_log = calls if calls is not None else []
+
+    def http_get(url, *, headers=None, allowed_hosts=None, allow_blob_redirects=False):
+        call_log.append(url)
+        headers = headers or {}
+        if url.startswith(auth_realm):
+            return 200, {"content-type": "application/json"}, _json_bytes({"token": "tok-test-123"})
+
+        # Strip scheme + netloc -> /v2/<repo>/(manifests|blobs)/<ref>
+        rest = url.split("://", 1)[1]
+        req_host, path = rest.split("/", 1)
+        if allowed_hosts and req_host not in allowed_hosts:
+            raise au.RegistryError(f"disallowed host {req_host}")
+
+        if require_bearer and headers.get("Authorization") != "Bearer tok-test-123":
+            chal = f'Bearer realm="{auth_realm}",service="{req_host}",scope="repository:rvleij/dokimasia:pull"'
+            return 401, {"www-authenticate": chal}, b""
+
+        parts = path.split("/")
+        # v2 / <repo...> / manifests|blobs / <ref>
+        if len(parts) < 4 or parts[0] != "v2":
+            return 404, {}, b""
+        kind = parts[-2]
+        ref = parts[-1]
+        repo_path = "/".join(parts[1:-2])
+        repo_entries = repos.get(repo_path, {})
+
+        if kind == "manifests":
+            spec = repo_entries.get(ref)
+            if not spec:
+                # Try lookup by arch_digest
+                for entry in repo_entries.values():
+                    if entry.get("arch_digest") == ref or entry.get("digest") == ref:
+                        spec = entry
+                        break
+            if not spec:
+                return 404, {}, b""
+            if multi_arch and ref == spec.get("tag", ref):
+                idx_body = _json_bytes({
+                    "schemaVersion": 2,
+                    "manifests": [
+                        {
+                            "digest": spec.get("amd64_digest", DIGEST_AMD64),
+                            "platform": {"os": "linux", "architecture": "amd64"},
+                        },
+                        {
+                            "digest": spec.get("arm64_digest", DIGEST_ARM64),
+                            "platform": {"os": "linux", "architecture": "arm64"},
+                        },
+                    ],
+                })
+                return 200, {"docker-content-digest": spec["digest"]}, idx_body
+            cfg_digest = spec.get("cfg_digest", DIGEST_CFG)
+            man_body = _json_bytes({"schemaVersion": 2, "config": {"digest": cfg_digest}})
+            d = spec.get("arch_digest", spec["digest"])
+            return 200, {"docker-content-digest": d}, man_body
+
+        if kind == "blobs":
+            for entry in repo_entries.values():
+                if entry.get("cfg_digest", DIGEST_CFG) == ref:
+                    if not allow_blob_redirects:
+                        return 400, {}, b""
+                    labels = {
+                        "org.opencontainers.image.revision": entry["sha"],
+                        "org.opencontainers.image.version": entry.get("version", dokimasia.__version__),
+                        "org.dokimasia.build.manifest_sha": entry.get("manifest_sha", "m" * 64),
+                        "org.dokimasia.extractor.source_sha": entry.get("extractor_source_sha", ""),
+                    }
+                    blob = {
+                        "created": entry.get("created", "2026-12-01T00:00:00Z"),
+                        "config": {"Labels": labels},
+                    }
+                    return 200, {}, _json_bytes(blob)
+            return 404, {}, b""
+
+        return 404, {}, b""
+
+    return http_get
+
+
+class AutoUpdateTestBase(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.state_dir = self.root / "state"
+        self.ops_dir = self.state_dir / "ops"
+        self.cfg_dir = self.root / "config"
+        self.watch_root = self.root / "repo"
+        self.deploy_run = self.state_dir / "deploy"
+        for d in (self.state_dir, self.ops_dir, self.cfg_dir, self.watch_root, self.deploy_run):
+            d.mkdir(parents=True, exist_ok=True)
+        self.inst_path = self.cfg_dir / "instance.toml"
+        self._write_instance(
+            """
+            [instance]
+            name = "Test"
+            language = "en"
+            public_url = "https://portal.example.com"
+
+            [mailboxes.op]
+            address = "op@example.com"
+            role = "operator"
+            config = "mailboxes/op.toml"
+            """
+        )
+        self._env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "DOKIMASIA_INSTANCE_CONFIG": str(self.inst_path),
+                "DOKIMASIA_STATE_DIR": str(self.state_dir),
+                "DOKIMASIA_OPS_STATE": str(self.ops_dir),
+                "DOKIMASIA_CONFIG_DIR": str(self.cfg_dir),
+                "DOKIMASIA_WATCH_ROOT": str(self.watch_root),
+                "DOKIMASIA_WATCH_RUN": str(self.deploy_run),
+            },
+            clear=False,
+        )
+        self._env_patch.start()
+        self.addCleanup(self._env_patch.stop)
+
+    def _write_instance(self, toml_text: str) -> Path:
+        self.inst_path.write_text(toml_text, encoding="utf-8")
+        return self.inst_path
+
+
+class ConfigTests(AutoUpdateTestBase):
+    def test_defaults_when_auto_update_omitted(self):
+        cfg = inst.load_instance(self.inst_path)
+        self.assertFalse(cfg.auto_update_explicit)
+        self.assertEqual(cfg.auto_update, inst.AutoUpdateCfg())
+        self.assertFalse(cfg.auto_update.enabled)
+        self.assertEqual(cfg.auto_update.channel, "releases")
+        self.assertEqual(cfg.auto_update.mode, "notify_only")
+        self.assertEqual(cfg.auto_update.check_interval_minutes, 60)
+        self.assertEqual(cfg.auto_update.registry_prefix, "ghcr.io/rvleij")
+        self.assertEqual(cfg.auto_update.git_remote_url, "")
+        self.assertTrue(cfg.auto_update.backup_before_migration)
+        self.assertEqual(cfg.auto_update.backup_retain, 5)
+        self.assertEqual(cfg.auto_update.settle_seconds, 120)
+
+    def test_explicit_auto_update_parsing_and_env_precedence(self):
+        base_toml = """
+        [mailboxes.op]
+        address = "op@example.com"
+        role = "operator"
+        config = "mailboxes/op.toml"
+
+        [auto_update]
+        enabled = false
+        channel = "edge"
+        mode = "apply"
+        check_interval_minutes = 30
+        registry_prefix = "docker.io/CustomOrg"
+        git_remote_url = "https://github.com/custom/dokimasia.git"
+        backup_before_migration = false
+        backup_retain = 3
+        settle_seconds = 0
+        """
+        self._write_instance(base_toml)
+        cfg = inst.load_instance(self.inst_path)
+        self.assertTrue(cfg.auto_update_explicit)
+        self.assertFalse(cfg.auto_update.enabled)
+        self.assertEqual(cfg.auto_update.channel, "edge")
+        self.assertEqual(cfg.auto_update.mode, "apply")
+        self.assertEqual(cfg.auto_update.registry_prefix, "docker.io/customorg")
+
+        # Explicit enabled=false MUST win over DOKIMASIA_AUTO_UPDATE=1 in env.
+        resolved = au.resolve_config(inst=cfg, env={"DOKIMASIA_AUTO_UPDATE": "1"})
+        self.assertFalse(resolved.enabled)
+
+        # When [auto_update] is omitted, resolve_config honors env fallbacks.
+        self._write_instance(
+            """
+            [mailboxes.op]
+            address = "op@example.com"
+            role = "operator"
+            config = "mailboxes/op.toml"
+            """
+        )
+        omitted = inst.load_instance(self.inst_path)
+        resolved_env = au.resolve_config(
+            inst=omitted,
+            env={
+                "DOKIMASIA_AUTO_UPDATE": "true",
+                "DOKIMASIA_AUTO_UPDATE_CHANNEL": "edge",
+                "DOKIMASIA_AUTO_UPDATE_MODE": "apply",
+                "DOKIMASIA_AUTO_UPDATE_INTERVAL_MINUTES": "45",
+                "DOKIMASIA_AUTO_UPDATE_REGISTRY_PREFIX": "ghcr.io/rvleij",
+                "DOKIMASIA_AUTO_UPDATE_BACKUP_BEFORE_MIGRATION": "false",
+                "DOKIMASIA_AUTO_UPDATE_BACKUP_RETAIN": "8",
+                "DOKIMASIA_AUTO_UPDATE_SETTLE_SECONDS": "60",
+            },
+        )
+        self.assertTrue(resolved_env.enabled)
+        self.assertEqual(resolved_env.channel, "edge")
+        self.assertEqual(resolved_env.mode, "apply")
+        self.assertEqual(resolved_env.check_interval_minutes, 45)
+        self.assertFalse(resolved_env.backup_before_migration)
+        self.assertEqual(resolved_env.backup_retain, 8)
+        self.assertEqual(resolved_env.settle_seconds, 60)
+
+        with self.assertRaises(ValueError):
+            au.resolve_config(inst=omitted, env={"DOKIMASIA_AUTO_UPDATE": "maybe"})
+        with self.assertRaises(ValueError):
+            au.resolve_config(inst=omitted, env={"DOKIMASIA_AUTO_UPDATE_INTERVAL_MINUTES": "fast"})
+
+    def test_invalid_auto_update_config_values_rejected(self):
+        base = '[mailboxes.op]\naddress = "op@example.com"\nconfig = "op.toml"\n\n[auto_update]\n'
+        bad_cases = [
+            'channel = "nightly"',
+            'mode = "yolo"',
+            'check_interval_minutes = 5',
+            'check_interval_minutes = 2000',
+            'check_interval_minutes = true',
+            'backup_retain = 0',
+            'backup_retain = 99',
+            'settle_seconds = -1',
+            'settle_seconds = 5000',
+            'registry_prefix = "https://ghcr.io/rvleij"',
+            'registry_prefix = "user@ghcr.io/rvleij"',
+            'registry_prefix = "ghcr.io/../rvleij"',
+            'registry_prefix = "ghcr.io:70000/rvleij"',
+            'git_remote_url = "http://github.com/rvleij/dokimasia.git"',
+            'git_remote_url = "git@github.com:rvleij/dokimasia.git"',
+            'unknown_key = true',
+            'token = "secret"',
+        ]
+        for line in bad_cases:
+            with self.subTest(case=line):
+                p = self._write_instance(base + line + "\n")
+                with self.assertRaises(ValueError):
+                    inst.load_instance(p)
+
+
+class RegistryClientTests(AutoUpdateTestBase):
+    def test_ghcr_and_docker_hub_bearer_auth_and_multiarch(self):
+        repos_ghcr = {
+            "rvleij/dokimasia": {
+                "latest": {
+                    "tag": "latest",
+                    "digest": DIGEST_IDX,
+                    "amd64_digest": DIGEST_AMD64,
+                    "arm64_digest": DIGEST_ARM64,
+                    "arch_digest": DIGEST_AMD64,
+                    "cfg_digest": DIGEST_CFG,
+                    "sha": SHA_A,
+                    "version": "2026.5.1",
+                    "manifest_sha": "a" * 64,
+                    "extractor_source_sha": "e" * 64,
+                    "created": "2026-12-01T10:00:00Z",
+                }
+            }
+        }
+        calls: list[str] = []
+        getter = _fake_registry_http(host="ghcr.io", auth_realm="https://ghcr.io/token", repos=repos_ghcr, calls=calls)
+        meta = au.inspect_remote_image("ghcr.io/rvleij", "dokimasia", "latest", arch="amd64", http_get=getter)
+        self.assertEqual(meta["sha"], SHA_A)
+        self.assertEqual(meta["version"], "2026.5.1")
+        self.assertEqual(meta["digest"], DIGEST_IDX)
+        self.assertEqual(meta["arch_digest"], DIGEST_AMD64)
+        self.assertEqual(meta["extractor_source_sha"], "e" * 64)
+        self.assertFalse(meta["cached"])
+
+        # Fast-path digest cache hit skips child manifest & config blob fetch.
+        calls.clear()
+        cached = au.inspect_remote_image("ghcr.io/rvleij", "dokimasia", "latest", arch="amd64", cached_meta=meta, http_get=getter)
+        self.assertTrue(cached["cached"])
+        self.assertEqual(cached["sha"], SHA_A)
+        self.assertEqual(len(calls), 3)  # 401 + /token + 200 (no child manifest or blob fetch)
+        self.assertTrue(all("blobs" not in u for u in calls))
+
+        # Docker Hub splits docker.io -> registry-1.docker.io and auth.docker.io.
+        repos_dh = {
+            "rvleij/dokimasia": {
+                "edge": {
+                    "tag": "edge",
+                    "digest": DIGEST_IDX,
+                    "arm64_digest": DIGEST_ARM64,
+                    "arch_digest": DIGEST_ARM64,
+                    "cfg_digest": DIGEST_CFG,
+                    "sha": SHA_B,
+                    "version": "2026.6.0-dev",
+                }
+            }
+        }
+        dh_getter = _fake_registry_http(
+            host="registry-1.docker.io",
+            auth_realm="https://auth.docker.io/token",
+            repos=repos_dh,
+        )
+        dh_meta = au.inspect_remote_image("docker.io/rvleij", "dokimasia", "edge", arch="arm64", http_get=dh_getter)
+        self.assertEqual(dh_meta["sha"], SHA_B)
+        self.assertEqual(dh_meta["arch_digest"], DIGEST_ARM64)
+
+    def test_rejects_untrusted_realm_and_ssrf_targets(self):
+        # Untrusted auth realm host
+        bad_realm = _fake_registry_http(auth_realm="https://evil.example.com/token")
+        with self.assertRaises(au.RegistryError):
+            au.inspect_remote_image("ghcr.io/rvleij", "dokimasia", "latest", arch="amd64", http_get=bad_realm)
+
+        for bad_url in (
+            "http://ghcr.io/v2/",
+            "https://user:pass@ghcr.io/v2/",
+            "https://ghcr.io/v2/\n",
+            "https://evil.example/token",
+        ):
+            with self.subTest(url=bad_url):
+                with self.assertRaises(au.RegistryError):
+                    au.validate_registry_url(bad_url, allowed_hosts={"ghcr.io"}, check_dns=False)
+
+        for bad_ip in ("127.0.0.1", "10.0.0.5", "169.254.169.254", "::1", "::ffff:127.0.0.1"):
+            with self.subTest(ip=bad_ip):
+                with mock.patch("dokimasia.auto_update.socket.getaddrinfo", return_value=[
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "", (bad_ip, 443)),
+                ]):
+                    with self.assertRaises(au.RegistryError):
+                        au.validate_registry_url("https://ghcr.io/v2/", allowed_hosts={"ghcr.io"}, check_dns=True)
+
+    def test_blob_redirect_strips_bearer_cross_host_and_blocks_private_redirect(self):
+        seen_headers: list[dict[str, str]] = []
+
+        class _FakeResp:
+            status = 200
+            headers = {"Content-Type": "application/json"}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, n=-1):
+                return b'{"ok":true}'
+
+        def fake_open(req, timeout=15.0):
+            seen_headers.append(dict(req.header_items()))
+            if req.full_url.startswith("https://ghcr.io/"):
+                raise urllib.error.HTTPError(
+                    req.full_url,
+                    307,
+                    "Temporary Redirect",
+                    {"Location": "https://cdn.githubusercontent.com/blob123"},
+                    io.BytesIO(b""),
+                )
+            return _FakeResp()
+
+        with mock.patch("dokimasia.auto_update.socket.getaddrinfo", return_value=[
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443)),
+        ]), mock.patch.object(au._STRICT_OPENER, "open", side_effect=fake_open):
+            st, _hdrs, body = au._default_http_get(
+                "https://ghcr.io/v2/rvleij/dokimasia/blobs/sha256:" + "0" * 64,
+                headers={"Authorization": "Bearer secret-reg-tok"},
+                allowed_hosts={"ghcr.io"},
+                allow_blob_redirects=True,
+            )
+        self.assertEqual(st, 200)
+        self.assertEqual(body, b'{"ok":true}')
+        self.assertEqual(seen_headers[0].get("Authorization"), "Bearer secret-reg-tok")
+        self.assertNotIn("Authorization", seen_headers[1])
+
+        # Redirect to non-HTTPS URL must fail.
+        def bad_redirect(req, timeout=15.0):
+            raise urllib.error.HTTPError(
+                req.full_url, 307, "Redirect", {"Location": "http://cdn.example/blob"}, io.BytesIO(b"")
+            )
+
+        with mock.patch("dokimasia.auto_update.socket.getaddrinfo", return_value=[
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443)),
+        ]), mock.patch.object(au._STRICT_OPENER, "open", side_effect=bad_redirect):
+            with self.assertRaises(au.RegistryError):
+                au._default_http_get(
+                    "https://ghcr.io/v2/rvleij/dokimasia/blobs/sha256:" + "0" * 64,
+                    allowed_hosts={"ghcr.io"},
+                    allow_blob_redirects=True,
+                )
+
+
+class CheckForUpdateTests(AutoUpdateTestBase):
+    def test_channel_tags_up_to_date_no_downgrade_settle_extractor_and_breaker(self):
+        now = 1800000000.0
+        import datetime as dt
+        iso_old = dt.datetime.fromtimestamp(now - 300, dt.timezone.utc).isoformat().replace("+00:00", "Z")
+        iso_fresh = dt.datetime.fromtimestamp(now - 20, dt.timezone.utc).isoformat().replace("+00:00", "Z")
+
+        # 1. Compose up_to_date match via DOKIMASIA_BUILD_REVISION
+        getter = _fake_registry_http(repos={
+            "rvleij/dokimasia": {
+                "latest": {"tag": "latest", "digest": DIGEST_IDX, "arch_digest": DIGEST_AMD64, "sha": SHA_A, "version": "2099.1.0", "created": iso_old},
+            }
+        })
+        cfg = inst.AutoUpdateCfg(enabled=True, channel="releases", mode="notify_only", settle_seconds=120)
+        with mock.patch.dict(os.environ, {"DOKIMASIA_BUILD_REVISION": SHA_A}), \
+             mock.patch("dokimasia.auto_update._docker_available", return_value=False):
+            st = au.check_for_update(cfg, now=now, http_get=getter)
+        self.assertEqual(st["status"], "up_to_date")
+        self.assertEqual(st["deployment_mode"], "compose")
+
+        # 2. No-downgrade guard: remote releases version 0.0.1 < live version
+        getter_old = _fake_registry_http(repos={
+            "rvleij/dokimasia": {
+                "latest": {"tag": "latest", "digest": DIGEST_IDX, "arch_digest": DIGEST_AMD64, "sha": SHA_B, "version": "0.0.1", "created": iso_old},
+            }
+        })
+        with mock.patch.dict(os.environ, {"DOKIMASIA_BUILD_REVISION": SHA_A}), \
+             mock.patch("dokimasia.auto_update._docker_available", return_value=False):
+            st_down = au.check_for_update(cfg, now=now, http_get=getter_old)
+        self.assertEqual(st_down["status"], "up_to_date")
+
+        # 3. Settle window gate
+        getter_fresh = _fake_registry_http(repos={
+            "rvleij/dokimasia": {
+                "edge": {"tag": "edge", "digest": DIGEST_IDX, "arch_digest": DIGEST_AMD64, "sha": SHA_B, "version": "2099.1.0", "created": iso_fresh},
+            }
+        })
+        edge_cfg = inst.AutoUpdateCfg(enabled=True, channel="edge", mode="apply", settle_seconds=120)
+        with mock.patch.dict(os.environ, {"DOKIMASIA_BUILD_REVISION": SHA_A}), \
+             mock.patch("dokimasia.auto_update._docker_available", return_value=False):
+            st_wait = au.check_for_update(edge_cfg, now=now, http_get=getter_fresh)
+        self.assertEqual(st_wait["status"], "waiting_settle")
+
+        # 4. Attested mode waits for :sha-<sha> and matching extractor
+        (self.cfg_dir / "deployed.json").write_text(json.dumps({"commit": SHA_A, "units": {"attachment-extractor": {}}}), encoding="utf-8")
+        # 4a. :sha-<sha> missing -> waiting_settle
+        getter_no_sha_tag = _fake_registry_http(repos={
+            "rvleij/dokimasia-attested": {
+                "latest": {"tag": "latest", "digest": DIGEST_IDX, "arch_digest": DIGEST_AMD64, "sha": SHA_B, "version": "2099.1.0", "created": iso_old},
+            }
+        })
+        with mock.patch("dokimasia.auto_update._docker_available", return_value=False):
+            st_att_wait = au.check_for_update(cfg, now=now, http_get=getter_no_sha_tag)
+        self.assertEqual(st_att_wait["status"], "waiting_settle")
+
+        # 4b. Extractor active & mismatched SHA -> waiting_extractor
+        getter_ext_mismatch = _fake_registry_http(repos={
+            "rvleij/dokimasia-attested": {
+                "latest": {"tag": "latest", "digest": DIGEST_IDX, "arch_digest": DIGEST_AMD64, "sha": SHA_B, "version": "2099.1.0", "created": iso_old},
+                f"sha-{SHA_B}": {"tag": f"sha-{SHA_B}", "digest": DIGEST_AMD64, "arch_digest": DIGEST_AMD64, "sha": SHA_B, "version": "2099.1.0", "created": iso_old},
+            },
+            "rvleij/dokimasia-extractor-attested": {
+                f"sha-{SHA_B}": {"tag": f"sha-{SHA_B}", "digest": DIGEST_AMD64, "arch_digest": DIGEST_AMD64, "sha": SHA_A, "version": "2099.1.0", "created": iso_old},
+            },
+        })
+        with mock.patch("dokimasia.auto_update._docker_available", return_value=False):
+            st_ext_wait = au.check_for_update(cfg, now=now, http_get=getter_ext_mismatch)
+        self.assertEqual(st_ext_wait["status"], "waiting_extractor")
+
+        # 4c. Matching extractor + :sha-<sha> -> update_available
+        getter_ready = _fake_registry_http(repos={
+            "rvleij/dokimasia-attested": {
+                "latest": {"tag": "latest", "digest": DIGEST_IDX, "arch_digest": DIGEST_AMD64, "sha": SHA_B, "version": "2099.1.0", "created": iso_old},
+                f"sha-{SHA_B}": {"tag": f"sha-{SHA_B}", "digest": DIGEST_AMD64, "arch_digest": DIGEST_AMD64, "sha": SHA_B, "version": "2099.1.0", "created": iso_old},
+            },
+            "rvleij/dokimasia-extractor-attested": {
+                f"sha-{SHA_B}": {"tag": f"sha-{SHA_B}", "digest": DIGEST_AMD64, "arch_digest": DIGEST_AMD64, "sha": SHA_B, "version": "2099.1.0", "created": iso_old},
+            },
+        })
+        with mock.patch("dokimasia.auto_update._docker_available", return_value=False):
+            st_ready = au.check_for_update(cfg, now=now, http_get=getter_ready)
+        self.assertEqual(st_ready["status"], "update_available")
+        self.assertTrue(st_ready["extractor_active"])
+
+        # 5. Circuit breaker blocks SHA_B, then supersedes when SHA_C arrives; clear_blocked clears all
+        cur_state = json.loads(au.state_path().read_text(encoding="utf-8"))
+        cur_state["blocked_shas"] = {SHA_B: {"at": now, "reason": "health check failed"}}
+        au._atomic_json(au.state_path(), cur_state)
+        with mock.patch("dokimasia.auto_update._docker_available", return_value=False):
+            st_blocked = au.check_for_update(cfg, now=now, http_get=getter_ready)
+        self.assertEqual(st_blocked["status"], "blocked")
+        self.assertEqual(st_blocked["blocked_sha"], SHA_B)
+
+        # Newer SHA_C supersedes blocked SHA_B automatically.
+        digest_c_idx = "sha256:" + ("8" * 64)
+        digest_c_amd64 = "sha256:" + ("9" * 64)
+        getter_c = _fake_registry_http(repos={
+            "rvleij/dokimasia-attested": {
+                "latest": {"tag": "latest", "digest": digest_c_idx, "amd64_digest": digest_c_amd64, "arch_digest": digest_c_amd64, "sha": SHA_C, "version": "2099.2.0", "created": iso_old},
+                f"sha-{SHA_C}": {"tag": f"sha-{SHA_C}", "digest": digest_c_amd64, "amd64_digest": digest_c_amd64, "arch_digest": digest_c_amd64, "sha": SHA_C, "version": "2099.2.0", "created": iso_old},
+            },
+            "rvleij/dokimasia-extractor-attested": {
+                f"sha-{SHA_C}": {"tag": f"sha-{SHA_C}", "digest": digest_c_amd64, "amd64_digest": digest_c_amd64, "arch_digest": digest_c_amd64, "sha": SHA_C, "version": "2099.2.0", "created": iso_old},
+            },
+        })
+        with mock.patch("dokimasia.auto_update._docker_available", return_value=False):
+            st_superseded = au.check_for_update(cfg, now=now, http_get=getter_c)
+        self.assertEqual(st_superseded["status"], "update_available")
+        self.assertEqual(st_superseded["available_sha"], SHA_C)
+
+        cleared = au.clear_blocked(now=now + 5)
+        self.assertEqual(cleared["blocked_shas"], {})
+        self.assertNotIn("blocked_sha", cleared)
+
+
+class NotificationAndOutboxTests(AutoUpdateTestBase):
+    def test_sanitize_detail_and_operator_only_routing(self):
+        dirty = "See https://evil.com/x alice@ex.com €50 USD 100 NL91ABNA0417164300 PGPASSWORD=foo\nline2"
+        clean = au._sanitize_notice_detail(dirty)
+        self.assertNotIn("https://", clean)
+        self.assertNotIn("@", clean)
+        self.assertNotIn("€", clean)
+        self.assertNotIn("USD", clean)
+        self.assertNotIn("NL91ABNA0417164300", clean)
+        self.assertNotIn("PGPASSWORD", clean)
+        self.assertNotIn("\n", clean)
+
+        # _validate_notification_text permits the configured portal link and rejects unapproved URLs
+        txt_ok = au._validate_notification_text(
+            "Updated\nOpen: https://portal.example.com/?weergave=status",
+            portal_link="https://portal.example.com/?weergave=status",
+        )
+        self.assertIn("https://portal.example.com/?weergave=status", txt_ok)
+        with self.assertRaises(ValueError):
+            au._validate_notification_text(
+                "Open: https://evil.example.com/",
+                portal_link="https://portal.example.com/?weergave=status",
+            )
+
+        au.enqueue_notification(
+            "rolled_back",
+            channel="releases",
+            version="2026.5.2",
+            sha=SHA_B,
+            detail=dirty,
+            backup_name="/state/backups/pre-update-1.dump",
+            now=1800000000.0,
+        )
+        self.assertTrue(au.outbox_path().is_file())
+        out_data = json.loads(au.outbox_path().read_text(encoding="utf-8"))
+        # Basename only in notification text
+        self.assertNotIn("/state/backups/", out_data["items"][0]["text"])
+        self.assertIn("pre-update-1.dump", out_data["items"][0]["text"])
+
+        fake_notifier = mock.MagicMock()
+        fake_notifier.send.return_value = "$ev-1"
+        with mock.patch.object(notify, "backend_name", return_value="ntfy"), \
+             mock.patch.object(notify, "notifications_ready", return_value=True), \
+             mock.patch.object(notify, "get_notifier", return_value=fake_notifier):
+            sent, rem = au.flush_notification_outbox()
+        self.assertEqual((sent, rem), (1, 0))
+        self.assertFalse(au.outbox_path().exists())
+        fake_notifier.send.assert_called_once()
+        kw = fake_notifier.send.call_args.kwargs
+        self.assertTrue(kw["operator_only"])
+        self.assertEqual(kw["message_kind"], "ops")
+
+    def test_zero_operator_drops_outbox_never_leaks_to_member(self):
+        self._write_instance(
+            """
+            [mailboxes.member]
+            address = "member@example.com"
+            role = "member"
+            config = "member.toml"
+            """
+        )
+        au.enqueue_notification("update_available", channel="releases", version="2026.5.2", sha=SHA_B, now=1800000000.0)
+        with mock.patch.object(notify, "get_notifier") as get_n:
+            sent, rem = au.flush_notification_outbox()
+        self.assertEqual((sent, rem), (0, 0))
+        self.assertFalse(au.outbox_path().exists())
+        get_n.assert_not_called()
+
+    def test_run_tick_backoff_on_failure_and_skips_registry_on_outbox_wakeup(self):
+        now = 1800000000.0
+        self._write_instance(
+            """
+            [instance]
+            public_url = "https://portal.example.com"
+
+            [mailboxes.op]
+            address = "op@example.com"
+            role = "operator"
+            config = "op.toml"
+
+            [auto_update]
+            enabled = true
+            channel = "releases"
+            mode = "notify_only"
+            check_interval_minutes = 60
+            settle_seconds = 0
+            """
+        )
+        import datetime as dt
+        iso_old = dt.datetime.fromtimestamp(now - 300, dt.timezone.utc).isoformat().replace("+00:00", "Z")
+        calls: list[str] = []
+        getter = _fake_registry_http(
+            repos={"rvleij/dokimasia": {"latest": {"tag": "latest", "digest": DIGEST_IDX, "arch_digest": DIGEST_AMD64, "sha": SHA_B, "version": "2099.1.0", "created": iso_old}}},
+            calls=calls,
+        )
+        fake_notifier = mock.MagicMock()
+        fake_notifier.send.side_effect = RuntimeError("transient ntfy down")
+
+        with mock.patch.dict(os.environ, {"DOKIMASIA_BUILD_REVISION": SHA_A}), \
+             mock.patch("dokimasia.auto_update._docker_available", return_value=False), \
+             mock.patch.object(notify, "backend_name", return_value="ntfy"), \
+             mock.patch.object(notify, "notifications_ready", return_value=True), \
+             mock.patch.object(notify, "get_notifier", return_value=fake_notifier):
+            rc, st = au.run_tick(now=now, http_get=getter)
+
+        # Delivery failed -> non-zero rc so ops schedules 60s retry; outbox retained; registry called once
+        self.assertEqual(rc, 1)
+        self.assertEqual(st["status"], "update_available")
+        self.assertTrue(au.outbox_path().is_file())
+        self.assertTrue(calls)
+
+        # Next tick 60s later flushes outbox and skips redundant registry hit
+        calls.clear()
+        fake_notifier.send.side_effect = None
+        fake_notifier.send.return_value = "$ev-ok"
+        with mock.patch.object(notify, "backend_name", return_value="ntfy"), \
+             mock.patch.object(notify, "notifications_ready", return_value=True), \
+             mock.patch.object(notify, "get_notifier", return_value=fake_notifier):
+            rc2, _st2 = au.run_tick(now=now + 60, http_get=getter)
+        self.assertEqual(rc2, 0)
+        self.assertEqual(calls, [])
+        self.assertFalse(au.outbox_path().exists())
+
+
+class BackupTests(AutoUpdateTestBase):
+    def test_backup_skips_creates_verifies_and_prunes(self):
+        cfg = inst.AutoUpdateCfg(enabled=True, backup_before_migration=True, backup_retain=2)
+
+        def fake_psql_and_dump(cmd, **kwargs):
+            if cmd[:2] == ["docker", "ps"]:
+                return _completed(cmd, stdout="pg-cid-1\n")
+            if "to_regclass" in " ".join(cmd):
+                return _completed(cmd, stdout="t\n")
+            if "MAX(version)" in " ".join(cmd):
+                return _completed(cmd, stdout="5\n")
+            raise AssertionError(cmd)
+
+        # 1. No newer migration -> skip without running pg_dump
+        with mock.patch("dokimasia.auto_update._run_cmd", side_effect=fake_psql_and_dump), \
+             mock.patch("dokimasia.auto_update.subprocess.run") as dump_run:
+            name, ver = au.backup_database_if_migrating(candidate_max_version=5, target_sha=SHA_B, cfg=cfg)
+        self.assertEqual((name, ver), ("", 5))
+        dump_run.assert_not_called()
+
+        # Pre-seed 2 older dumps so retention=2 prunes the oldest after writing the new one
+        bdir = self.state_dir / "backups"
+        bdir.mkdir(parents=True, exist_ok=True)
+        for i in (1, 2):
+            p = bdir / f"pre-update-2026010{i}T000000Z-v0-to-v1-000000{i}.dump"
+            p.write_bytes(b"PGDMP" + b"0" * 32)
+            os.utime(p, (1000 + i, 1000 + i))
+
+        # 2. Newer migration -> creates 0600 PGDMP dump & prunes to retain=2
+        def fake_pg_dump(cmd, stdout=None, **kwargs):
+            stdout.write(b"PGDMP" + b"x" * 64)
+            stdout.flush()
+            return _completed(cmd, rc=0)
+
+        with mock.patch("dokimasia.auto_update._run_cmd", side_effect=fake_psql_and_dump), \
+             mock.patch("dokimasia.auto_update.subprocess.run", side_effect=fake_pg_dump):
+            name, ver = au.backup_database_if_migrating(candidate_max_version=6, target_sha=SHA_B, cfg=cfg)
+        self.assertEqual(ver, 5)
+        self.assertTrue(name.startswith("pre-update-") and name.endswith(".dump"))
+        created = bdir / name
+        self.assertTrue(created.is_file())
+        self.assertEqual(created.stat().st_mode & 0o777, 0o600)
+        remaining = sorted(p.name for p in bdir.glob("pre-update-*.dump"))
+        self.assertEqual(len(remaining), 2)
+        self.assertIn(name, remaining)
+
+        # 3. Missing PGDMP header aborts with BackupError and leaves no partial file
+        def fake_bad_dump(cmd, stdout=None, **kwargs):
+            stdout.write(b"NOTPGDMP0000000000000000")
+            stdout.flush()
+            return _completed(cmd, rc=0)
+
+        with mock.patch("dokimasia.auto_update._run_cmd", side_effect=fake_psql_and_dump), \
+             mock.patch("dokimasia.auto_update.subprocess.run", side_effect=fake_bad_dump):
+            with self.assertRaises(au.BackupError):
+                au.backup_database_if_migrating(candidate_max_version=7, target_sha=SHA_C, cfg=cfg)
+        self.assertEqual(list(bdir.glob("*.tmp")), [])
+
+
+class DetachedSpawnerTests(AutoUpdateTestBase):
+    def _sample_self_info(self, *, with_sock=True, config_files="/srv/dokimasia/compose.yaml,/state/deploy/auto-update-rollback-123.json"):
+        mounts = [
+            {"Type": "bind", "Source": "/srv/dokimasia/config", "Destination": "/config", "RW": False},
+            {"Type": "volume", "Name": "dokimasia_state", "Destination": "/state", "RW": True},
+        ]
+        if with_sock:
+            mounts.append({"Type": "bind", "Source": "/var/run/docker.sock", "Destination": "/var/run/docker.sock", "RW": True})
+        return {
+            "Image": DIGEST_IDX,
+            "Config": {
+                "User": "10001:10001",
+                "Labels": {
+                    "com.docker.compose.project": "dokimasia",
+                    "com.docker.compose.project.working_dir": "/srv/dokimasia",
+                    "com.docker.compose.project.config_files": config_files,
+                },
+            },
+            "HostConfig": {"GroupAdd": ["989"]},
+            "Mounts": mounts,
+        }
+
+    def test_build_detached_updater_cmd_hardened_and_zero_secrets(self):
+        env_with_secrets = {
+            "DOKIMASIA_INSTANCE_CONFIG": "/config/instance.toml",
+            "DOKIMASIA_STATE_DIR": "/state",
+            "PGPASSWORD": "super-secret-pg-password",
+            "OPENAI_API_KEY": "sk-secret",
+            "CARD_SECRET": "hex-card-secret",
+            "IMAP_PW_OP": "imap-secret",
+            "MATRIX_ACCESS_TOKEN": "matrix-secret",
+        }
+        cmd, cname, meta = au.build_detached_updater_cmd(
+            self._sample_self_info(),
+            deployment_mode="compose",
+            target_sha=SHA_B,
+            target_version="2026.5.2",
+            channel="releases",
+            app_ref="ghcr.io/rvleij/dokimasia:latest",
+            environ=env_with_secrets,
+            now=1800000000.0,
+        )
+        self.assertTrue(cname.startswith("auto-updater-"))
+        self.assertFalse(cname.startswith("dokimasia-"))
+        joined = " ".join(cmd)
+        self.assertIn("--read-only", cmd)
+        self.assertIn("ALL", cmd)
+        self.assertIn("no-new-privileges:true", cmd)
+        self.assertIn("org.dokimasia.role=auto-updater", cmd)
+        # Never leaks any secrets in docker run command/env
+        for sec in ("super-secret", "sk-secret", "hex-card-secret", "imap-secret", "matrix-secret", "PGPASSWORD", "OPENAI_API_KEY"):
+            self.assertNotIn(sec, joined)
+        # Strips stale rollback overrides & binds working_dir/compose_files readonly
+        self.assertEqual(meta["compose_files"], "/srv/dokimasia/compose.yaml")
+        self.assertTrue(any("source=/srv/dokimasia,target=/srv/dokimasia,readonly" in arg for arg in cmd))
+
+    def test_spawn_updater_missing_socket_and_already_running(self):
+        cfg = inst.AutoUpdateCfg(enabled=True, channel="releases", mode="apply")
+        check_state = {
+            "enabled": True, "channel": "releases", "mode": "apply",
+            "deployment_mode": "compose", "available_sha": SHA_B, "available_version": "2026.5.2",
+            "status": "update_available", "blocked_shas": {},
+        }
+        with mock.patch("dokimasia.auto_update._docker_available", return_value=False):
+            res = au.spawn_updater(check_state, cfg, now=1800000000.0)
+        self.assertEqual(res["status"], "misconfigured")
+        self.assertEqual(res.get("blocked_shas"), {})
+        self.assertTrue(au.outbox_path().is_file())
+        au.outbox_path().unlink()
+
+        with mock.patch("dokimasia.auto_update._docker_available", return_value=True), \
+             mock.patch("dokimasia.auto_update._run_cmd", return_value=_completed([], stdout="updater-cid\n")):
+            res2 = au.spawn_updater(check_state, cfg, now=1800000000.0)
+        self.assertEqual(res2["status"], "updating")
+
+
+class AttestedUpdateTests(AutoUpdateTestBase):
+    def _init_git_repo(self) -> tuple[str, str]:
+        git_base = ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com"]
+        subprocess.run(["git", "init", "-b", "main"], cwd=self.watch_root, check=True, capture_output=True)
+        (self.watch_root / "deploy" / "sql").mkdir(parents=True, exist_ok=True)
+        (self.watch_root / "deploy" / "sql" / "001-baseline.sql").write_text("-- 1\n", encoding="utf-8")
+        subprocess.run([*git_base, "add", "."], cwd=self.watch_root, check=True, capture_output=True)
+        subprocess.run([*git_base, "commit", "-m", "v1"], cwd=self.watch_root, check=True, capture_output=True)
+        old_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.watch_root, text=True).strip()
+
+        (self.watch_root / "deploy" / "sql" / "002-extra.sql").write_text("-- 2\n", encoding="utf-8")
+        subprocess.run([*git_base, "add", "."], cwd=self.watch_root, check=True, capture_output=True)
+        subprocess.run([*git_base, "commit", "-m", "v2"], cwd=self.watch_root, check=True, capture_output=True)
+        new_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.watch_root, text=True).strip()
+        subprocess.run(["git", "tag", "v2026.5.2", new_sha], cwd=self.watch_root, check=True, capture_output=True)
+        subprocess.run(["git", "reset", "--hard", old_sha], cwd=self.watch_root, check=True, capture_output=True)
+        subprocess.run(["git", "remote", "add", "origin", "git@github.com:rvleij/dokimasia.git"], cwd=self.watch_root, check=True, capture_output=True)
+        return old_sha, new_sha
+
+    def test_https_fetch_url_conversion_and_validation(self):
+        self._init_git_repo()
+        cfg = inst.AutoUpdateCfg(enabled=True)
+        self.assertEqual(au._https_fetch_url(self.watch_root, cfg), "https://github.com/rvleij/dokimasia.git")
+        subprocess.run(["git", "remote", "set-url", "origin", "ssh://git@github.com/rvleij/dokimasia.git"], cwd=self.watch_root, check=True, capture_output=True)
+        self.assertEqual(au._https_fetch_url(self.watch_root, cfg), "https://github.com/rvleij/dokimasia.git")
+        subprocess.run(["git", "remote", "set-url", "origin", "https://user:pw@github.com/rvleij/dokimasia.git"], cwd=self.watch_root, check=True, capture_output=True)
+        with self.assertRaises(au.MisconfiguredError):
+            au._https_fetch_url(self.watch_root, cfg)
+
+    def test_attested_preflight_rollback_and_happy_path(self):
+        old_sha, new_sha = self._init_git_repo()
+        cfg = inst.AutoUpdateCfg(enabled=True, channel="releases", mode="apply")
+        (self.cfg_dir / "deployed.json").write_text(json.dumps({"commit": old_sha, "image_id": DIGEST_IDX}), encoding="utf-8")
+
+        # 1. Dirty repo fails preflight without blocking target SHA.
+        (self.watch_root / "deploy" / "sql" / "001-baseline.sql").write_text("-- dirty\n", encoding="utf-8")
+        with self.assertRaises(au.MisconfiguredError):
+            au.apply_attested_update(
+                target_sha=new_sha, target_version="2026.5.2", channel="releases",
+                app_ref=f"ghcr.io/rvleij/dokimasia-attested:sha-{new_sha}", cfg=cfg,
+            )
+        subprocess.run(["git", "checkout", "--", "."], cwd=self.watch_root, check=True, capture_output=True)
+
+        # 1b. releases channel rejects target commit lacking a stable vYYYY.M.N tag.
+        subprocess.run(["git", "tag", "-d", "v2026.5.2"], cwd=self.watch_root, check=True, capture_output=True)
+        real_run = au._run_cmd
+
+        def fake_untagged(cmd, **kwargs):
+            if len(cmd) >= 3 and Path(cmd[1]).name == "dokimasia-deploy.py" and cmd[2] == "verify":
+                return _completed(cmd, rc=0)
+            if len(cmd) >= 4 and cmd[0] == "git" and cmd[3] == "fetch":
+                return _completed(cmd, rc=0)
+            if len(cmd) >= 4 and Path(cmd[1]).name == "dokimasia-release-train.py":
+                raise AssertionError("release-train pull must not run on untagged commit")
+            return real_run(cmd, **kwargs)
+
+        with mock.patch("dokimasia.auto_update._run_cmd", side_effect=fake_untagged):
+            with self.assertRaises(au.MisconfiguredError):
+                au.apply_attested_update(
+                    target_sha=new_sha, target_version="2026.5.2", channel="releases",
+                    app_ref=f"ghcr.io/rvleij/dokimasia-attested:sha-{new_sha}", cfg=cfg,
+                )
+        subprocess.run(["git", "tag", "v2026.5.2", new_sha], cwd=self.watch_root, check=True, capture_output=True)
+
+        # 2. Deploy failure when deployed.json + ops stay on old_sha -> git reset --hard old_sha + rolled_back
+        calls: list[list[str]] = []
+
+        def fake_run_rollback(cmd, **kwargs):
+            calls.append(cmd)
+            if len(cmd) >= 3 and Path(cmd[1]).name == "dokimasia-deploy.py" and cmd[2] == "verify":
+                return _completed(cmd, rc=0)
+            if len(cmd) >= 4 and cmd[0] == "git" and cmd[3] == "fetch":
+                return _completed(cmd, rc=0)
+            if len(cmd) >= 4 and Path(cmd[1]).name == "dokimasia-release-train.py" and "pull" in cmd:
+                return _completed(cmd, rc=0, stdout=json.dumps({"tag": f"dokimasia:deploy-20261215-{new_sha[:7]}"}))
+            if len(cmd) >= 3 and Path(cmd[1]).name == "dokimasia-deploy.py" and cmd[2] == "deploy":
+                return _completed(cmd, rc=1, stderr="unhealthy")
+            if cmd[:3] == ["docker", "inspect", "-f"]:
+                return _completed(cmd, rc=0, stdout=DIGEST_IDX + "\n")
+            return real_run(cmd, **kwargs)
+
+        with mock.patch("dokimasia.auto_update._run_cmd", side_effect=fake_run_rollback), \
+             mock.patch("dokimasia.auto_update.backup_database_if_migrating", return_value=("pre-update-b1.dump", 1)):
+            with self.assertRaises(au.PermanentUpdateError):
+                au.apply_attested_update(
+                    target_sha=new_sha, target_version="2026.5.2", channel="releases",
+                    app_ref=f"ghcr.io/rvleij/dokimasia-attested:sha-{new_sha}", cfg=cfg,
+                )
+        head_after_rb = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.watch_root, text=True).strip()
+        self.assertEqual(head_after_rb, old_sha)
+        st_rb = json.loads(au.state_path().read_text(encoding="utf-8"))
+        self.assertEqual(st_rb["status"], "blocked")
+        self.assertIn(new_sha, st_rb["blocked_shas"])
+        out_items = json.loads(au.outbox_path().read_text(encoding="utf-8"))["items"]
+        self.assertEqual(out_items[-1]["event"], "rolled_back")
+        self.assertTrue(any(c[:4] == ["git", "-c", f"safe.directory={self.watch_root}", "fetch"] and "--" in c for c in calls))
+
+        # 3. Happy path executes backup -> merge --ff-only -> deploy -> migrate -> verify -> integrity check
+        seq: list[str] = []
+
+        def fake_run_happy(cmd, **kwargs):
+            if len(cmd) >= 3 and Path(cmd[1]).name == "dokimasia-deploy.py":
+                seq.append(f"deploy:{cmd[2]}")
+                return _completed(cmd, rc=0)
+            if len(cmd) >= 4 and Path(cmd[1]).name == "dokimasia-release-train.py":
+                seq.append("release-train:pull")
+                return _completed(cmd, rc=0, stdout=json.dumps({"tag": f"dokimasia:deploy-20261215-{new_sha[:7]}"}))
+            if len(cmd) >= 4 and cmd[0] == "git" and cmd[3] == "fetch":
+                seq.append("git:fetch")
+                return _completed(cmd, rc=0)
+            if len(cmd) >= 4 and cmd[0] == "git" and cmd[3] == "merge":
+                seq.append("git:merge")
+                return real_run(cmd, **kwargs)
+            if cmd[:4] == ["docker", "exec", "dokimasia-ops", "python3"]:
+                seq.append("integrity:check")
+                return _completed(cmd, rc=0, stdout=json.dumps({"verdict": "ok"}))
+            return real_run(cmd, **kwargs)
+
+        with mock.patch("dokimasia.auto_update._run_cmd", side_effect=fake_run_happy), \
+             mock.patch("dokimasia.auto_update.backup_database_if_migrating", return_value=("pre-update-b2.dump", 1)):
+            res_ok = au.apply_attested_update(
+                target_sha=new_sha, target_version="2026.5.2", channel="releases",
+                app_ref=f"ghcr.io/rvleij/dokimasia-attested:sha-{new_sha}", cfg=cfg,
+            )
+        self.assertEqual(res_ok["status"], "updated")
+        self.assertEqual(res_ok["blocked_shas"], {})
+        self.assertEqual(
+            seq,
+            ["deploy:verify", "git:fetch", "release-train:pull", "git:merge", "deploy:deploy", "deploy:migrate", "deploy:verify", "integrity:check"],
+        )
+
+
+class ComposeUpdateTests(AutoUpdateTestBase):
+    def _compose_config_json(self, tag="latest", *, include_migrate=True):
+        svcs = {
+            "dokimasia": {"image": f"ghcr.io/rvleij/dokimasia:{tag}"},
+            "ops": {"image": f"ghcr.io/rvleij/dokimasia-attested:{tag}"},
+        }
+        if include_migrate:
+            svcs["migrate"] = {"image": f"ghcr.io/rvleij/dokimasia:{tag}"}
+        return json.dumps({"services": svcs})
+
+    def test_tag_pin_guard_and_missing_migrate(self):
+        cfg = inst.AutoUpdateCfg(enabled=True, channel="releases", mode="apply")
+        for bad_tag, include_migrate in (("v2026.5.0", True), ("edge", True), ("latest", False)):
+            with self.subTest(bad_tag=bad_tag, include_migrate=include_migrate):
+                def fake_run(cmd, **kwargs):
+                    if cmd[:2] == ["docker", "ps"]:
+                        return _completed(cmd, stdout="cid-app\ncid-ops\n")
+                    if cmd[:2] == ["docker", "inspect"]:
+                        return _completed(cmd, stdout=json.dumps([
+                            {"Id": "cid-app", "Image": DIGEST_AMD64, "Config": {"Labels": {"com.docker.compose.service": "dokimasia"}}},
+                            {"Id": "cid-ops", "Image": DIGEST_AMD64, "Config": {"Labels": {"com.docker.compose.service": "ops"}}},
+                        ]))
+                    if "config" in cmd and "--format" in cmd:
+                        return _completed(cmd, stdout=self._compose_config_json(bad_tag, include_migrate=include_migrate))
+                    raise AssertionError(cmd)
+
+                with mock.patch("dokimasia.auto_update._run_cmd", side_effect=fake_run):
+                    with self.assertRaises(au.MisconfiguredError):
+                        au.apply_compose_update(
+                            target_sha=SHA_B, target_version="2026.5.2", channel="releases",
+                            compose_project="dokimasia", compose_wd="/srv/dokimasia",
+                            compose_files=["/srv/dokimasia/compose.yaml"], cfg=cfg,
+                        )
+
+    def test_revision_mismatch_pre_and_post_migration_rollback_and_cli_breaker(self):
+        cfg = inst.AutoUpdateCfg(enabled=True, channel="releases", mode="apply")
+        prev_app = "sha256:" + "5" * 64
+        prev_ops = "sha256:" + "6" * 64
+        new_app = "sha256:" + "7" * 64
+        new_ops = "sha256:" + "8" * 64
+
+        def base_run(cmd, *, rev_app=SHA_B, up_healthy=True, db_ver_seq=(1, 1), tag_calls=None):
+            if cmd[:2] == ["docker", "ps"]:
+                return _completed(cmd, stdout="cid-app\ncid-ops\n")
+            if cmd[:2] == ["docker", "inspect"] and "cid-app" in cmd:
+                if base_run.stage == "initial":
+                    base_run.stage = "post_up"
+                    return _completed(cmd, stdout=json.dumps([
+                        {"Id": "cid-app", "Image": prev_app, "Config": {"Labels": {"com.docker.compose.service": "dokimasia"}}},
+                        {"Id": "cid-ops", "Image": prev_ops, "Config": {"Labels": {"com.docker.compose.service": "ops"}}},
+                    ]))
+                return _completed(cmd, stdout=json.dumps([
+                    {"Id": "cid-app", "Image": new_app, "Config": {"Labels": {"com.docker.compose.service": "dokimasia"}}},
+                    {"Id": "cid-ops", "Image": new_ops, "Config": {"Labels": {"com.docker.compose.service": "ops"}}},
+                ]))
+            if "config" in cmd and "--format" in cmd:
+                return _completed(cmd, stdout=self._compose_config_json("latest"))
+            if cmd[:2] == ["docker", "pull"]:
+                return _completed(cmd, rc=0)
+            if cmd[:3] == ["docker", "image", "inspect"]:
+                ref = cmd[3]
+                is_ops = "attested" in ref
+                img_id = new_ops if is_ops else new_app
+                return _completed(cmd, stdout=json.dumps([{"Id": img_id, "Config": {"Labels": {"org.opencontainers.image.revision": rev_app}}}]))
+            if "migrate" in cmd and "--verify" not in cmd:
+                return _completed(cmd, rc=0)
+            if "up" in cmd and "--force-recreate" not in cmd:
+                return _completed(cmd, rc=0)
+            if cmd[:2] == ["docker", "tag"]:
+                if tag_calls is not None:
+                    tag_calls.append(cmd)
+                return _completed(cmd, rc=0)
+            if "up" in cmd and "--force-recreate" in cmd:
+                return _completed(cmd, rc=0)
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        # 1. Pulled revision != target_sha -> RegistryError (does not block SHA)
+        base_run.stage = "initial"
+        with mock.patch("dokimasia.auto_update._run_cmd", side_effect=lambda c, **kw: base_run(c, rev_app=SHA_A)):
+            with self.assertRaises(au.RegistryError):
+                au.apply_compose_update(
+                    target_sha=SHA_B, target_version="2026.5.2", channel="releases",
+                    compose_project="dokimasia", compose_wd="/srv/dokimasia",
+                    compose_files=["/srv/dokimasia/compose.yaml"], cfg=cfg,
+                )
+
+        # 2. Pre-migration health failure -> uniform docker tag rollback (no temp -f file)
+        base_run.stage = "initial"
+        tag_calls: list[list[str]] = []
+        with mock.patch("dokimasia.auto_update._run_cmd", side_effect=lambda c, **kw: base_run(c, tag_calls=tag_calls)), \
+             mock.patch("dokimasia.auto_update._highest_migration_in_image", return_value=2), \
+             mock.patch("dokimasia.auto_update.backup_database_if_migrating", return_value=("pre-update-c.dump", 1)), \
+             mock.patch("dokimasia.auto_update._wait_compose_services_healthy", return_value=False), \
+             mock.patch("dokimasia.auto_update._discover_postgres_container", return_value="pg1"), \
+             mock.patch("dokimasia.auto_update._query_db_migration_version", return_value=1):
+            with self.assertRaises(au.PermanentUpdateError):
+                au.apply_compose_update(
+                    target_sha=SHA_B, target_version="2026.5.2", channel="releases",
+                    compose_project="dokimasia", compose_wd="/srv/dokimasia",
+                    compose_files=["/srv/dokimasia/compose.yaml"], cfg=cfg,
+                )
+        self.assertEqual(len(tag_calls), 2)
+        self.assertEqual(list(self.deploy_run.glob("auto-update-rollback-*")), [])
+        st_pre = json.loads(au.state_path().read_text(encoding="utf-8"))
+        self.assertEqual(st_pre["status"], "blocked")
+        self.assertIn(SHA_B, st_pre["blocked_shas"])
+
+        # 3. Post-migration failure does NOT roll back containers and records failed + blocks SHA
+        base_run.stage = "initial"
+        post_tag_calls: list[list[str]] = []
+        with mock.patch("dokimasia.auto_update._run_cmd", side_effect=lambda c, **kw: base_run(c, rev_app=SHA_C, tag_calls=post_tag_calls)), \
+             mock.patch("dokimasia.auto_update._highest_migration_in_image", return_value=2), \
+             mock.patch("dokimasia.auto_update.backup_database_if_migrating", return_value=("pre-update-c2.dump", 1)), \
+             mock.patch("dokimasia.auto_update._wait_compose_services_healthy", return_value=False), \
+             mock.patch("dokimasia.auto_update._discover_postgres_container", return_value="pg1"), \
+             mock.patch("dokimasia.auto_update._query_db_migration_version", return_value=2):
+            with self.assertRaises(au.PermanentUpdateError):
+                au.apply_compose_update(
+                    target_sha=SHA_C, target_version="2026.5.3", channel="releases",
+                    compose_project="dokimasia", compose_wd="/srv/dokimasia",
+                    compose_files=["/srv/dokimasia/compose.yaml"], cfg=cfg,
+                )
+        self.assertEqual(post_tag_calls, [])
+        st_post = json.loads(au.state_path().read_text(encoding="utf-8"))
+        self.assertEqual(st_post["status"], "failed")
+        self.assertIn(SHA_C, st_post["blocked_shas"])
+
+        # 4. --run-detached never blocks SHA on MisconfiguredError, blocks SHA on PermanentUpdateError
+        au.clear_blocked()
+        err_buf = io.StringIO()
+        with mock.patch("dokimasia.auto_update.apply_compose_update", side_effect=au.MisconfiguredError("bad mount")), \
+             mock.patch("sys.stderr", err_buf):
+            rc = au.main(["--run-detached", "--track", "compose", "--target-sha", SHA_A, "--channel", "releases"])
+        self.assertEqual(rc, 1)
+        st_misc = json.loads(au.state_path().read_text(encoding="utf-8"))
+        self.assertEqual(st_misc["status"], "misconfigured")
+        self.assertEqual(st_misc["blocked_shas"], {})
+
+        err_buf2 = io.StringIO()
+        with mock.patch("dokimasia.auto_update.apply_compose_update", side_effect=au.PermanentUpdateError("boom")), \
+             mock.patch("sys.stderr", err_buf2):
+            rc2 = au.main(["--run-detached", "--track", "compose", "--target-sha", SHA_A, "--channel", "releases"])
+        self.assertEqual(rc2, 1)
+        st_perm = json.loads(au.state_path().read_text(encoding="utf-8"))
+        self.assertEqual(st_perm["status"], "blocked")
+        self.assertIn(SHA_A, st_perm["blocked_shas"])
+
+
+if __name__ == "__main__":
+    unittest.main()

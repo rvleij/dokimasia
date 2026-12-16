@@ -2377,6 +2377,76 @@ def status_dashboard(data: dict, labels, selected: str = '') -> str:
         '</div>'
     )
 
+    au = data.get('auto_update')
+    if isinstance(au, dict) and au.get('status'):
+        au_status = str(au.get('status') or '')
+        au_dl = [
+            f'<dt>{escape(i18n.t("status.auto_update.status"))}</dt><dd>{_auto_update_badge(au_status)}</dd>',
+            f'<dt>{escape(i18n.t("status.auto_update.channel"))}</dt><dd><code>{escape(str(au.get("channel") or "—"))}</code> · <code>{escape(str(au.get("mode") or "—"))}</code></dd>',
+        ]
+        if au.get('deployment_mode'):
+            au_dl.append(f'<dt>{escape(i18n.t("status.auto_update.track"))}</dt><dd><code>{escape(str(au["deployment_mode"]))}</code></dd>')
+        cur_bits = []
+        if au.get('current_version'):
+            v = str(au['current_version'])
+            cur_bits.append(v if v.startswith('v') else f'v{v}')
+        if au.get('current_sha'):
+            cur_bits.append(str(au['current_sha'])[:7])
+        if cur_bits:
+            au_dl.append(f'<dt>{escape(i18n.t("status.auto_update.current"))}</dt><dd><code>{escape(" · ".join(cur_bits))}</code></dd>')
+        avail_bits = []
+        if au.get('available_version'):
+            v = str(au['available_version'])
+            avail_bits.append(v if v.startswith('v') else f'v{v}')
+        if au.get('available_sha'):
+            avail_bits.append(str(au['available_sha'])[:7])
+        if avail_bits:
+            au_dl.append(f'<dt>{escape(i18n.t("status.auto_update.available"))}</dt><dd><code>{escape(" · ".join(avail_bits))}</code></dd>')
+        if au.get('checked_at'):
+            au_dl.append(f'<dt>{escape(i18n.t("status.auto_update.last_check"))}</dt><dd>{_iso_or_epoch_stamp(au["checked_at"])}</dd>')
+        if au.get('last_updated_at'):
+            au_dl.append(f'<dt>{escape(i18n.t("status.auto_update.last_updated"))}</dt><dd>{_iso_or_epoch_stamp(au["last_updated_at"])}</dd>')
+        if au.get('last_result'):
+            au_dl.append(f'<dt>{escape(i18n.t("status.auto_update.last_result"))}</dt><dd>{escape(str(au["last_result"]))}</dd>')
+        if au.get('last_backup'):
+            au_dl.append(f'<dt>{escape(i18n.t("status.auto_update.last_backup"))}</dt><dd><code>{escape(str(au["last_backup"]))}</code></dd>')
+        if au.get('blocked_sha'):
+            blk_txt = str(au['blocked_sha'])[:7]
+            if au.get('blocked_reason'):
+                blk_txt += f' — {au["blocked_reason"]}'
+            au_dl.append(f'<dt>{escape(i18n.t("status.auto_update.blocked"))}</dt><dd>{escape(blk_txt)}</dd>')
+        content.append(
+            f'<section class="panel"><h2>{escape(i18n.t("status.auto_update.heading"))}</h2>'
+            f'<dl class="measured-list">{"".join(au_dl)}</dl></section>'
+        )
+    else:
+        content.append(
+            f'<section class="panel"><h2>{escape(i18n.t("status.auto_update.heading"))}</h2>'
+            f'<p class="muted">{escape(i18n.t("status.auto_update.disabled"))}</p></section>'
+        )
+
     return dp.page(title, ''.join(content), wide=True, selected=selected, active_tab='status', show_status=True)
+
+
+def _auto_update_badge(status: str | None) -> str:
+    from . import i18n
+    key = str(status or '').strip().lower()
+    mapping = {
+        'up_to_date': ('status.auto_update.state.up_to_date', 'ok'),
+        'updated': ('status.auto_update.state.updated', 'ok'),
+        'update_available': ('status.auto_update.state.update_available', 'info'),
+        'updating': ('status.auto_update.state.updating', 'info'),
+        'waiting_settle': ('status.auto_update.state.waiting_settle', 'info'),
+        'waiting_extractor': ('status.auto_update.state.waiting_extractor', 'info'),
+        'idle': ('status.auto_update.state.idle', 'info'),
+        'disabled': ('status.auto_update.state.disabled', 'info'),
+        'misconfigured': ('status.auto_update.state.misconfigured', 'warn'),
+        'error': ('status.auto_update.state.error', 'warn'),
+        'blocked': ('status.auto_update.state.blocked', 'risk'),
+        'failed': ('status.auto_update.state.failed', 'risk'),
+    }
+    msg_key, tone = mapping.get(key, ('status.state.na', 'info'))
+    return dp._badge(i18n.t(msg_key), tone)
+
 
 

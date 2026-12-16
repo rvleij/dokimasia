@@ -69,6 +69,7 @@ jobs:
         env:
           IMAGE_NAME: ${{ matrix.image.name }}
           IMAGE_TARGET: ${{ matrix.image.target }}
+          GITHUB_SHA: ${{ github.sha }}
         run: |
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import os
@@ -79,6 +80,8 @@ jobs:
           target = os.environ["IMAGE_TARGET"]
           name = os.environ["IMAGE_NAME"]
           args = []
+          if name in ("dokimasia", "dokimasia-attested"):
+              args.append(f"BUILD_REVISION={os.environ['GITHUB_SHA']}")
           if target == "attested":
               if name == "dokimasia-attested":
                   b = build_manifest(".")
