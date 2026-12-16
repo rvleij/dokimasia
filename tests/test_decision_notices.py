@@ -116,6 +116,18 @@ class NoticeRendering(unittest.TestCase):
                     self.assertIn('2026-12-16', loc)
                     self.assertTrue(len(loc.splitlines()) >= 3)
 
+        # Verify localized ops.vt_disabled / ops.vt_outage across en, nl, de all parse accurately.
+        for src_lang in ('en', 'nl', 'de'):
+            vt_dis_raw = i18n.t('ops.vt_disabled', lang=src_lang, reason='day_limit', until=until_epoch)
+            vt_out_raw = i18n.t('ops.vt_outage', lang=src_lang, failures=8, minutes=16, reason='timeout', until=until_epoch)
+            dis_fmt = notices.format_service_ops({'kind': 'ops', 'text': vt_dis_raw, 'created_at': ts_epoch}, lang=src_lang)
+            out_fmt = notices.format_service_ops({'kind': 'ops', 'text': vt_out_raw, 'created_at': ts_epoch}, lang=src_lang)
+            self.assertIn('day_limit', dis_fmt)
+            self.assertIn('2026-12-16', dis_fmt)
+            self.assertIn('8', out_fmt)
+            self.assertIn('16', out_fmt)
+            self.assertIn('timeout', out_fmt)
+
         # Missing/invalid timestamp still renders clean event summary without crashing.
         no_ts = notices.format_service_ops({'kind': 'ops', 'text': 'unknown', 'created_at': None}, lang='en')
         self.assertIn('Technical warning.', no_ts)

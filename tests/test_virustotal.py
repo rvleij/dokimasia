@@ -378,6 +378,13 @@ class VTTest(unittest.TestCase):
         self.assertIn('api_429', alerts[0]['text'])
         self.assertEqual(self.s.vt_reserve(now=self.now + 1800), 'disabled')
 
+        # Isolated 429 more than 1h later resets window rather than escalating immediately.
+        s2 = Store(':memory:'); s2.mailbox = 'robin@example.com'
+        s2.vt_record_outcome('quota', now=self.now)
+        s2.vt_record_outcome('quota', now=self.now + 3700)
+        self.assertEqual(s2._rows('SELECT * FROM alerts'), [])
+        s2.close()
+
     def test_mailflow_unaffected_during_vt_outage_and_disabled(self):
         import sys
         sys.path.insert(0, str(pathlib.Path(__file__).parent))

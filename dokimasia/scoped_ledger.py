@@ -219,9 +219,13 @@ class ScopedLedger:
             elif status == 'quota':
                 soft_429_s = self._vt_threshold('DOKIMASIA_VT_429_SOFT_PAUSE_S', 120)
                 alert_window_s = self._vt_threshold('DOKIMASIA_VT_429_ALERT_WINDOW_S', 600, minimum=0)
-                health['rate429_count'] = int(health.get('rate429_count') or 0) + 1
-                if float(health.get('first_429_at') or 0.0) <= 0.0:
+                stale_429_s = self._vt_threshold('DOKIMASIA_VT_429_STALE_S', 3600)
+                first_429 = float(health.get('first_429_at') or 0.0)
+                if first_429 <= 0.0 or (now - first_429) > stale_429_s:
+                    health['rate429_count'] = 1
                     health['first_429_at'] = now
+                else:
+                    health['rate429_count'] = int(health.get('rate429_count') or 0) + 1
                 self._save_vt_health_state_locked(health)
                 if health['rate429_count'] >= 2 and (now - float(health['first_429_at'])) >= alert_window_s:
                     self._vt_disable_locked(now + 3600, 'api_429', now, notify=True)

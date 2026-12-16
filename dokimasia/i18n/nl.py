@@ -1381,7 +1381,7 @@ STRINGS = {
 
     # Operator-meldingen & watchdog
     "ops.vt_disabled": "[dokimasia ops] VirusTotal tijdelijk uitgeschakeld: {reason}; fail open, reputatiedekking ontbreekt tot {until}",
-    "ops.vt_outage": "[dokimasia ops] VirusTotal aanhoudende storing: {failures} opeenvolgende fouten in {minutes} min (laatste: {reason}; fail open, volgende poging om {until})",
+    "ops.vt_outage": "[dokimasia ops] VirusTotal aanhoudende storing: {failures} opeenvolgende fouten in {minutes} min (laatste: {reason}); fail open, volgende poging om {until}",
     "ops.brand_candidate": (
         "[dokimasia ops] Merk-domeinkandidaat: {brand} → {domain}\n"
         "Mailbox: {mailbox}\n"

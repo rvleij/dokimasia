@@ -364,7 +364,7 @@ _VT_DISABLED_RE = re.compile(
 )
 _VT_OUTAGE_RE = re.compile(
     r'^\[(?:dokimasia|mailguard)\s+ops\]\s+VirusTotal\b[^\d]*'
-    r'(\d+)[^\d]+(\d+)\s*[Mm]in\.?[^(]*\([^:]+:\s*(timeout|api_error|invalid|unavailable)\)'
+    r'(\d+)[^\d]+(\d+)\s*[Mm]in\.?[^(]*\([^:]+:\s*(timeout|api_error|invalid|unavailable)[\);]'
     r'[^0-9]*(\d{9,12})\)?\s*$'
 )
 _BRAND_CANDIDATE_RE = re.compile(
