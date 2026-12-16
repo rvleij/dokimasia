@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Sta
 
 ---
 
+## [2026.12.6] — Attested Auto-Update Cutover & Registry Verification Hardening
+
+### Fixed
+- **Attested Auto-Update Post-Merge Deploy CLI & Rollback Integrity (`dokimasia.auto_update`, `tests/test_auto_update.py`, PR #61):**
+  - Invokes the candidate checkout's `scripts/dokimasia-deploy.py` (instead of the previous container's `/app/scripts/dokimasia-deploy.py`) for post-merge `deploy`, `migrate`, and `verify`, preventing `working-tree manifest differs from HEAD` failures whenever future releases add, remove, or rename files in `dokimasia.integrity.COMPONENTS`.
+  - Requires full pre-cutover `dokimasia-deploy.py verify` (exit `0`) alongside `deployed.json` commit match and clean `git reset --hard` before reporting `rolled_back` on attested deploy failures, preserving `main` and reporting `failed` when a `post-017` mid-cutover failure leaves units or Compose declarations diverged.
+  - Verifies SHA-256 content digests on fetched multi-arch child manifests and redirected OCI image config blobs, evaluates candidate `EXTRACTOR_FILES` via isolated `python -E` inside the candidate archive, passes inferred Compose `PGUSER`/`PGDATABASE` into pre-migration `pg_dump` backups, adds `O_NOFOLLOW` to `_auto_update_lock`, and closes `HTTPError` responses cleanly.
+
+---
+
 ## [2026.12.5] — Opt-In Auto-Update, Complete Trilingual UX & Docs Sweep, VirusTotal UX Polish
 
 ### Added
