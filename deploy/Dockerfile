@@ -64,7 +64,7 @@ LABEL org.opencontainers.image.title="Dokimasia" \
 # ---------------------------------------------------------------------------
 # Operator attested target (used by scripts/dokimasia-release-train.py)
 # ---------------------------------------------------------------------------
-FROM docker:29.10.1-cli@sha256:960ff7847fdf81be967b26b92fb38d89a2c887452d9c4e235e82b39737183967 AS docker-tools
+FROM docker:29.10.2-cli@sha256:58be15472bcf1c174d3aac1364b098f164c27a27649ab8768cacc0193acae3af AS docker-tools
 
 FROM base AS attested
 
