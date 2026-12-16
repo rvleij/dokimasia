@@ -132,6 +132,18 @@ HEARTBEAT_WRITE_S = 15.0
 POST_DEPLOY_FAST_WINDOW_S = 600.0
 POST_DEPLOY_WATCH_INTERVAL_S = 60
 STEADY_WATCH_INTERVAL_S = 300
+HEALTH_RAMPUP_S = 60.0
+
+
+def health_rampup_s() -> float:
+    raw = os.environ.get('DOKIMASIA_HEALTH_RAMPUP_S', '').strip()
+    if not raw:
+        return HEALTH_RAMPUP_S
+    try:
+        val = float(raw)
+    except ValueError:
+        return HEALTH_RAMPUP_S
+    return max(0.0, min(300.0, val))
 
 
 def deploy_watch_interval(now, *, deployed_path=None):
@@ -148,9 +160,15 @@ def deploy_watch_interval(now, *, deployed_path=None):
     return STEADY_WATCH_INTERVAL_S
 
 
-def due(name, spec, state, now):
+def due(name, spec, state, now, *, boot_at=0.0, locked=None):
     if state.get('retry_at', 0) > now:
         return False
+    if name == 'health':
+        is_locked = deployment_locked() if locked is None else bool(locked)
+        if is_locked:
+            return False
+        if boot_at > 0 and 0 <= now - boot_at < health_rampup_s():
+            return False
     if name == 'auto-update' and ((STATE / 'auto-update-notify-outbox.json').exists()
                                   or (STATE / 'ops' / 'auto-update-notify-outbox.json').exists()):
         return True
@@ -338,6 +356,7 @@ def main(argv=None):
     signal.signal(signal.SIGINT, stopping)
     running = {}
     specs = jobs()
+    boot_at = time.time()
     last_heartbeat_write = 0.0
     while not stop or running:
         now = time.time()
@@ -399,7 +418,7 @@ def main(argv=None):
             del running[name]
         for name,spec in specs.items():
             row = state['jobs'].setdefault(name,{})
-            if stop or name in running or not due(name, spec, row, now):
+            if stop or name in running or not due(name, spec, row, now, boot_at=boot_at):
                 continue
             # Store schema setup can deadlock between ANY flush/digest pair.
             if ledger_busy(name, running):

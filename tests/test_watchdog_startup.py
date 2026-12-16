@@ -138,6 +138,59 @@ class StartupTests(unittest.TestCase):
         self.assertIn('starting', replies[0][1]['detail'])
         self.assertEqual(replies[0][1]['live']['health'], 'starting')
 
+    def test_rampup_suppresses_startup_probe_failures_and_alerts_after_exit(self):
+        bad_probes = {u: {'ok': False, 'reasons': ['probe_failed'], 'error_type': 'ValueError', 'poll_at': None}
+                      for u in w._active_users()}
+        good_probes = {u: probe(poll=1990) for u in w._active_users()}
+        samples = {u+'@example.com': {'cursor': '7', 'mail_stamp': [1, 1000]} for u in w._active_users()}
+        with tempfile.TemporaryDirectory() as d:
+            sent = []
+            def send(item):
+                sent.append(dict(item))
+                return {'event_id': 'OFFLINE'}
+            # During rampup=True, transient probe_failed does NOT emit RED alerts.
+            st = w.tick(Path(d), get_probes=lambda: bad_probes, get_samples=lambda: samples,
+                        send=send, now=NOW, rampup=True)
+            self.assertTrue(st.get('rampup'))
+            self.assertEqual(sent, [])
+            self.assertEqual(st['outbox'], [])
+
+            # Once all daemons become ok, rampup clears immediately with zero alerts.
+            st2 = w.tick(Path(d), get_probes=lambda: good_probes, get_samples=lambda: samples,
+                         send=send, now=NOW + 10, rampup=True)
+            self.assertFalse(st2.get('rampup'))
+            self.assertEqual(sent, [])
+            self.assertTrue(all(r['ok'] for r in st2['mailboxes'].values()))
+
+            # Outside rampup, persistent probe_failed alerts RED with timestamp & error_type.
+            st3 = w.tick(Path(d), get_probes=lambda: bad_probes, get_samples=lambda: samples,
+                         send=send, now=NOW + 130, rampup=False, recheck_s=0)
+            self.assertEqual(len(sent), len(w._active_users()))
+            self.assertTrue(all('probe_failed (ValueError)' in item['text'] for item in sent))
+            self.assertTrue(all('1970-01-01' in item['text'] for item in sent))
+            self.assertFalse(all(r['ok'] for r in st3['mailboxes'].values()))
+
+    def test_steady_state_recheck_absorbs_transient_container_recreate(self):
+        good_probes = {u: probe(poll=1990) for u in w._active_users()}
+        transient = dict(good_probes)
+        transient['robin'] = {'ok': False, 'reasons': ['probe_failed'], 'error_type': 'RuntimeError', 'poll_at': None}
+        samples = {u+'@example.com': {'cursor': '7', 'mail_stamp': [1, 1000]} for u in w._active_users()}
+        calls = 0
+        def seq_probes():
+            nonlocal calls
+            calls += 1
+            return transient if calls == 1 else good_probes
+        with tempfile.TemporaryDirectory() as d, patch.object(w.time, 'sleep') as sleep:
+            sent = []
+            w.tick(Path(d), get_probes=lambda: good_probes, get_samples=lambda: samples,
+                   send=lambda it: (sent.append(it) or {'event_id': 'OK'}), now=NOW)
+            st = w.tick(Path(d), get_probes=seq_probes, get_samples=lambda: samples,
+                        send=lambda it: (sent.append(it) or {'event_id': 'OK'}), now=NOW + 60, recheck_s=10)
+        sleep.assert_called_once_with(10)
+        self.assertEqual(calls, 2)
+        self.assertEqual(sent, [])
+        self.assertTrue(st['mailboxes']['robin']['ok'])
+
 if __name__ == '__main__':
     unittest.main()
 

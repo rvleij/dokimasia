@@ -73,6 +73,68 @@ class NoticeRendering(unittest.TestCase):
         self.assertIn('CREATE TABLE dokimasia.decision_notice_batch', baseline)
         self.assertIn('CREATE TABLE dokimasia.decision_notice_member', baseline)
 
+    def test_service_ops_formatting_includes_timestamp_and_safe_event(self):
+        from dokimasia import i18n
+        ts_epoch = 1797438806.0  # 2026-12-16 16:33:26 UTC
+        until_epoch = 1797438830
+        cases = [
+            ('ops', f'[dokimasia ops] VirusTotal temporarily disabled: day_limit; failing open, reputation coverage unavailable until {until_epoch}',
+             ('VirusTotal paused', 'day_limit', '2026-12-16'), ('failing open',)),
+            ('ops', f'[dokimasia ops] VirusTotal sustained outage: 8 consecutive failures over 16 min (last: timeout); failing open, next retry at {until_epoch}',
+             ('VirusTotal outage', '8', '16', 'timeout'), ()),
+            ('ops', '[dokimasia ops] Brand domain candidate: Example -> example.com\nSender: secret@example.com\nApprove or reject: https://dokimasia.example.com/brand/SECRET_TOKEN',
+             ('Brand domain candidate',), ('secret@example.com', 'SECRET_TOKEN', '/brand/')),
+            ('health', '[dokimasia health] FAIL daemon: robin:probe_failed | benjamin:probe_failed',
+             ('Health check failed', 'robin: probe_failed', 'benjamin: probe_failed'), ()),
+            ('health', '[dokimasia health] FAIL db: OperationalError',
+             ('Health check failed', 'db (OperationalError)'), ()),
+            ('health', '[dokimasia health] FAIL baseline: harvest cursor 2026-12-14 10:00Z is 50.0h old (max 48h)',
+             ('Health check failed', 'baseline (harvest cursor 50.0h old)'), ()),
+            ('health', '[dokimasia health] FAIL imap: mail.example.com:993 status failed',
+             ('Health check failed', 'imap (status check failed)'), ('mail.example.com',)),
+            ('health', '[dokimasia health] integrity ' + __import__('json').dumps({
+                'problems': [['daemon-robin', 'drift', 'sha256:abc', 'sha256:def', [['daemon', 'drift', ['unrecorded-drift']]]]]
+            }),
+             ('Deployment integrity failed', 'daemon-robin: drift [unrecorded-drift]'), ('sha256:',)),
+            ('ingest', '[dokimasia ingest] FAIL OperationalError — cursor untouched',
+             ('Baseline ingest warning', 'OperationalError'), ()),
+            ('card', 'kaartactie niet uitgevoerd\n👤 <secret@example.com>\n',
+             ('Portal card action warning',), ('secret@example.com',)),
+            ('health', 'Infrastructure health EUR 123.45 NL00TEST0123456789',
+             ('health warning',), ('123.45', 'NL00TEST0123456789')),
+        ]
+        for kind, raw, expected_tokens, forbidden_tokens in cases:
+            with self.subTest(kind=kind, raw=raw[:40]):
+                formatted = notices.format_service_ops({'kind': kind, 'text': raw, 'created_at': ts_epoch}, lang='en')
+                self.assertIn('2026-12-16', formatted)
+                for tok in expected_tokens:
+                    self.assertIn(tok, formatted)
+                for bad in forbidden_tokens:
+                    self.assertNotIn(bad, formatted)
+                for lang in ('nl', 'de'):
+                    loc = notices.format_service_ops({'kind': kind, 'text': raw, 'created_at': ts_epoch}, lang=lang)
+                    self.assertIn('2026-12-16', loc)
+                    self.assertTrue(len(loc.splitlines()) >= 3)
+
+        # Verify localized ops.vt_disabled / ops.vt_outage across en, nl, de all parse accurately.
+        for src_lang in ('en', 'nl', 'de'):
+            vt_dis_raw = i18n.t('ops.vt_disabled', lang=src_lang, reason='day_limit', until=until_epoch)
+            vt_out_raw = i18n.t('ops.vt_outage', lang=src_lang, failures=8, minutes=16, reason='timeout', until=until_epoch)
+            dis_fmt = notices.format_service_ops({'kind': 'ops', 'text': vt_dis_raw, 'created_at': ts_epoch}, lang=src_lang)
+            out_fmt = notices.format_service_ops({'kind': 'ops', 'text': vt_out_raw, 'created_at': ts_epoch}, lang=src_lang)
+            self.assertIn('day_limit', dis_fmt)
+            self.assertIn('2026-12-16', dis_fmt)
+            self.assertIn('8', out_fmt)
+            self.assertIn('16', out_fmt)
+            self.assertIn('timeout', out_fmt)
+
+        # Missing/invalid timestamp still renders clean event summary without crashing.
+        no_ts = notices.format_service_ops({'kind': 'ops', 'text': 'unknown', 'created_at': None}, lang='en')
+        self.assertIn('Technical warning.', no_ts)
+        self.assertIn('Event: ops warning', no_ts)
+        with i18n.use_language('nl'):
+            self.assertIn('Gebeurtenis:', notices.format_service_ops({'kind': 'ops', 'text': 'x', 'created_at': ts_epoch}))
+
 
 @unittest.skipUnless(SOCKET, 'requires disposable decision PostgreSQL socket')
 class NoticePg(DecisionFixture, unittest.TestCase):

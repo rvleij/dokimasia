@@ -813,6 +813,18 @@ STRINGS = {
     "outbox.unknown_sender": "unbekannter Absender",
     "notice.service_mail": "E-Mail-Warnung ohne Portalentscheidung.\nPrüfen Sie die E-Mail in Ihrem Postfach.",
     "notice.service_ops": "Technische Warnung.\nPrüfen Sie die Betriebsprotokolle.",
+    "notice.service_ops_header": "Technische Warnung ({ts}).",
+    "notice.service_ops_event": "Ereignis: {event}",
+    "notice.service_ops_footer": "Prüfen Sie die Betriebsprotokolle.",
+    "notice.event.vt_disabled": "VirusTotal pausiert ({reason}; nicht verfügbar bis {until})",
+    "notice.event.vt_outage": "VirusTotal-Ausfall ({failures} Fehler in Folge über {minutes} Min., zuletzt: {reason}; nächster Versuch um {until})",
+    "notice.event.brand_candidate": "Markendomain-Kandidat wartet im Portal auf Prüfung",
+    "notice.event.health_fail": "Gesundheitsprüfung fehlgeschlagen — {detail}",
+    "notice.event.integrity_fail": "Deployment-Integrität fehlgeschlagen — {detail}",
+    "notice.event.ingest_fail": "Baseline-Ingest-Warnung ({detail})",
+    "notice.event.ingest_generic": "Baseline-Ingest-Warnung",
+    "notice.event.card_fail": "Portal-Kartenaktion-Warnung",
+    "notice.event.generic": "{kind}-Warnung",
     "notice.open_short": "Öffnen: {link}",
 
     # Measured summary (Decision Card) & mail-app banners
@@ -1367,6 +1379,7 @@ STRINGS = {
 
     # Operator-Warnungen & Watchdog
     "ops.vt_disabled": "[dokimasia ops] VirusTotal vorübergehend deaktiviert: {reason}; fail-open aktiv, Reputationsabdeckung fehlt bis {until}",
+    "ops.vt_outage": "[dokimasia ops] VirusTotal anhaltender Ausfall: {failures} Fehler in Folge über {minutes} Min. (zuletzt: {reason}); fail-open aktiv, nächster Versuch um {until}",
     "ops.brand_candidate": (
         "[dokimasia ops] Markendomain-Kandidat: {brand} → {domain}\n"
         "Postfach: {mailbox}\n"
@@ -1379,6 +1392,6 @@ STRINGS = {
     "ops.brand_candidate_as_of": "; Header-Schnittdatum: {as_of}",
     "watchdog.alert_red": "ROT",
     "watchdog.alert_recovery": "WIEDERHERGESTELLT",
-    "watchdog.alert_line": "Dokimasia Stille-Watchdog {label}: {address}. {detail}",
+    "watchdog.alert_line": "Dokimasia Stille-Watchdog {label} ({ts}): {address}. {detail}",
     "watchdog.healthy_default": "Daemon-Abfrage und Ledger-Prüfung wieder gesund",
 }

@@ -215,6 +215,24 @@ def deliver(path, report, fail_lines, sinks, now=None):
         return errors
 
 
+def _deployment_locked() -> bool:
+    import fcntl  # noqa: PLC0415
+    run_dir = pathlib.Path(
+        os.environ.get(
+            "DOKIMASIA_WATCH_RUN",
+            str(pathlib.Path(os.environ.get("DOKIMASIA_STATE_DIR", "/state")) / "deploy"),
+        )
+    )
+    try:
+        with (run_dir / "watch.lock").open("r") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return False
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+
+
 def main() -> int:
     from dokimasia.integrity import read_report, report_path
     try:
@@ -227,6 +245,12 @@ def main() -> int:
         out = (run.stdout + run.stderr).strip()
         lines = [ln for ln in out.splitlines() if ln.startswith('FAIL')]
         if run.returncode and not lines: lines = ['FAIL healthcheck: '+out[:200]]
+        if lines and _deployment_locked():
+            non_daemon = [ln for ln in lines if not ln.startswith('FAIL daemon:')]
+            if not non_daemon:
+                print('[dokimasia health] deferred: deployment lock active')
+                return 1
+            lines = non_daemon
         if os.environ.get('DOKIMASIA_INTEGRITY_MODE', 'component') == 'legacy':
             report = {'verdict': 'ok', 'units': {}}
         elif any(ln.startswith('FAIL integrity:') for ln in lines):

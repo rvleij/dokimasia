@@ -158,18 +158,22 @@ class VTTest(unittest.TestCase):
         self.assertEqual(row['malicious'], 2)
         self.assertIsNone(vt.NoRedirect().redirect_request(None, None, None, None, None))
 
-    def test_failure_fixtures_fail_open_count_and_quota_one_operator_alert(self):
+    def test_failure_fixtures_fail_open_count_and_quota_brief_429_silent(self):
         for label in ('unknown', 'timeout', 'quota'):
             with self.subTest(label=label):
                 host = label+'.example'
                 rows, _ = self.lookup(mail('https://'+host), result=label)
                 self.assertEqual(rows[0]['status'], self.fixtures[label]['status'])
                 self.assertEqual(self.sig(rows)['floor'], 'safe')
+        # Single brief 429 pauses silently for 120s without paging operator.
+        self.assertEqual(self.s._rows('SELECT * FROM alerts'), [])
+        self.assertEqual(self.s.vt_reserve(now=self.now), 'disabled')
+        # Explicit hard disable still triggers one deduplicated ops alert.
+        self.s.vt_disable(self.now+3600, 'api_429', now=self.now)
         alerts = self.s._rows('SELECT * FROM alerts')
         self.assertEqual(len(alerts), 1)
         self.assertEqual(alerts[0]['mailbox'], 'robin@example.com')
-        self.assertEqual(self.s.vt_reserve(now=self.now), 'disabled')
-        self.s.vt_disable(self.now+3600, 'api_429', now=self.now)
+        self.s.vt_disable(self.now+7200, 'api_429', now=self.now)
         self.assertEqual(len(self.s._rows('SELECT * FROM alerts')), 1)
         self.assertEqual(len(self.s._rows('SELECT * FROM vt_metrics')), 3)
 
@@ -181,24 +185,40 @@ class VTTest(unittest.TestCase):
             with patch('urllib.request.OpenerDirector.open', side_effect=exc):
                 self.assertEqual(vt._fetch_http('bad.example', 'TEST')['status'], expected)
 
-    def test_quota_windows_persist_no_wait_no_extra_requests(self):
+    def test_quota_windows_persist_no_wait_and_minute_limit_is_silent(self):
         for _ in range(4):
             self.assertEqual(self.s.vt_reserve(now=self.now), 'ok')
         self.assertEqual(self.s.vt_reserve(now=self.now), 'quota')
         self.assertEqual(self.s.vt_reserve(now=self.now), 'disabled')
-        self.assertEqual(len(self.s._rows('SELECT * FROM alerts')), 1)
+        # Minute rate pacing pauses silently until the sliding window clears.
+        self.assertEqual(self.s._rows('SELECT * FROM alerts'), [])
         self.assertEqual(self.s.vt_reserve(now=self.now + 59), 'disabled')
         self.assertEqual(self.s.vt_reserve(now=self.now + 60), 'ok')
         self.assertEqual(sorted(r['n'] for r in self.s._rows('SELECT n FROM vt_counts')), [1, 4, 5, 5])
 
-    def test_day_and_month_limit(self):
+    def test_day_and_month_limit_alert_even_after_minute_limit(self):
         for prefix, limit in [('day:', 500), ('month:', 15500)]:
-            s = Store(':memory:'); s.mailbox = 'robin@example.com'
-            bucket = next(w[0] for w in vt.windows(self.now) if w[0].startswith(prefix))
-            s._write('INSERT INTO vt_counts(bucket,n) VALUES(?,?)', (bucket, limit))
-            self.assertEqual(s.vt_reserve(now=self.now), 'quota')
-            self.assertEqual(s._rows('SELECT n FROM vt_counts WHERE bucket=?', (bucket,))[0]['n'], limit)
-            s.close()
+            with self.subTest(prefix=prefix):
+                s = Store(':memory:'); s.mailbox = 'robin@example.com'
+                # Trigger silent minute_limit first; it must not suppress a real day/month alert.
+                for _ in range(4):
+                    self.assertEqual(s.vt_reserve(now=self.now), 'ok')
+                self.assertEqual(s.vt_reserve(now=self.now), 'quota')
+                self.assertEqual(s._rows('SELECT * FROM alerts'), [])
+
+                later = self.now + 61
+                bucket = next(w[0] for w in vt.windows(later) if w[0].startswith(prefix))
+                s._write('INSERT INTO vt_counts(bucket,n) VALUES(?,?) ON CONFLICT(bucket) DO UPDATE SET n=excluded.n',
+                         (bucket, limit))
+                self.assertEqual(s.vt_reserve(now=later), 'quota')
+                self.assertEqual(s._rows('SELECT n FROM vt_counts WHERE bucket=?', (bucket,))[0]['n'], limit)
+                alerts = s._rows('SELECT * FROM alerts')
+                self.assertEqual(len(alerts), 1)
+                self.assertIn(prefix[:-1] + '_limit', alerts[0]['text'])
+                # Second call during same window does not duplicate the alert.
+                self.assertEqual(s.vt_reserve(now=later + 1), 'disabled')
+                self.assertEqual(len(s._rows('SELECT * FROM alerts')), 1)
+                s.close()
 
     def test_durable_quota_under_concurrent_mailboxes(self):
         from concurrent.futures import ThreadPoolExecutor
@@ -216,10 +236,8 @@ class VTTest(unittest.TestCase):
             self.assertEqual(statuses.count('ok'), 4)
             reopened = Store(path); reopened.mailbox = 'new@example.org'
             self.assertEqual(reopened.vt_reserve(now=self.now), 'disabled')
-            alerts = reopened._rows('SELECT * FROM alerts')
-            self.assertEqual(len(alerts), 1)
-            self.assertEqual(alerts[0]['mailbox'], 'robin@example.com')
-            self.assertEqual(alerts[0]['kind'], 'ops')
+            # Minute limit under concurrent bursts is silent (no operator page).
+            self.assertEqual(reopened._rows('SELECT * FROM alerts'), [])
             reopened.vt_cache_put('bad.example', dict(self.fixtures['two'], host='bad.example'), now=self.now, ttl=vt.HOST_TTL)
             reopened.close()
             reopened = Store(path); reopened.mailbox = 'new@example.org'
@@ -313,7 +331,100 @@ class VTTest(unittest.TestCase):
             next_rows = vt.lookup(mail('https://other.example'), self.s, api_key='TEST', now=self.now+1)
         fetch.assert_not_called()
         self.assertEqual(next_rows[0]['status'], 'disabled')
-        self.assertEqual(len(self.s._rows('SELECT * FROM alerts')), 1)
+        self.assertEqual(self.s._rows('SELECT * FROM alerts'), [])
+
+    def test_sustained_outage_circuit_breaker_and_recovery(self):
+        # 3 consecutive failures activate 5-min cooldown without alerting yet.
+        with patch.object(vt, 'fetch', side_effect=lambda h, k: {'host': h, 'status': 'timeout'}) as fetch:
+            vt.lookup(mail('https://f1.example https://f2.example https://f3.example'),
+                      self.s, api_key='TEST', now=self.now)
+            self.assertEqual(fetch.call_count, 3)
+            self.assertEqual(self.s._rows('SELECT * FROM alerts'), [])
+            # Inside 5-min cooldown: zero outbound fetches.
+            rows = vt.lookup(mail('https://f4.example'), self.s, api_key='TEST', now=self.now + 120)
+            self.assertEqual(fetch.call_count, 3)
+            self.assertEqual(rows[0]['status'], 'disabled')
+            # After 5m (< 15m): probes once, still < 15m so still no alert.
+            vt.lookup(mail('https://f5.example'), self.s, api_key='TEST', now=self.now + 301)
+            self.assertEqual(fetch.call_count, 4)
+            self.assertEqual(self.s._rows('SELECT * FROM alerts'), [])
+            # After >= 15m and >= 5 failures: emits exactly one sustained-outage alert.
+            vt.lookup(mail('https://f6.example'), self.s, api_key='TEST', now=self.now + 901)
+            self.assertEqual(fetch.call_count, 5)
+            alerts = self.s._rows('SELECT * FROM alerts')
+            self.assertEqual(len(alerts), 1)
+            self.assertIn('sustained outage', alerts[0]['text'])
+            # Repeated failures within 6h do not spam additional alerts.
+            vt.lookup(mail('https://f7.example'), self.s, api_key='TEST', now=self.now + 1202)
+            self.assertEqual(len(self.s._rows('SELECT * FROM alerts')), 1)
+
+        # First successful lookup resets failure streak.
+        with patch.object(vt, 'fetch', side_effect=lambda h, k: {'host': h, 'status': 'ok', 'malicious': 0, 'total': 90}):
+            ok_rows = vt.lookup(mail('https://recover.example'), self.s, api_key='TEST', now=self.now + 1503)
+        self.assertEqual(ok_rows[0]['status'], 'ok')
+        self.s.vt_record_outcome('timeout', now=self.now + 1600)
+        self.s.vt_record_outcome('timeout', now=self.now + 1601)
+        self.assertEqual(self.s.vt_reserve(now=self.now + 1602), 'ok')
+
+    def test_sustained_429_escalates_only_after_window(self):
+        self.s.vt_record_outcome('quota', now=self.now)
+        self.assertEqual(self.s._rows('SELECT * FROM alerts'), [])
+        self.assertEqual(self.s.vt_reserve(now=self.now + 60), 'disabled')
+        self.assertEqual(self.s.vt_reserve(now=self.now + 121), 'ok')
+        # Second 429 after >= 10 min escalates to 1h pause + 1 ops alert.
+        self.s.vt_record_outcome('quota', now=self.now + 601)
+        alerts = self.s._rows('SELECT * FROM alerts')
+        self.assertEqual(len(alerts), 1)
+        self.assertIn('api_429', alerts[0]['text'])
+        self.assertEqual(self.s.vt_reserve(now=self.now + 1800), 'disabled')
+
+        # Isolated 429 more than 1h later resets window rather than escalating immediately.
+        s2 = Store(':memory:'); s2.mailbox = 'robin@example.com'
+        s2.vt_record_outcome('quota', now=self.now)
+        s2.vt_record_outcome('quota', now=self.now + 3700)
+        self.assertEqual(s2._rows('SELECT * FROM alerts'), [])
+        s2.close()
+
+    def test_mailflow_unaffected_during_vt_outage_and_disabled(self):
+        import sys
+        sys.path.insert(0, str(pathlib.Path(__file__).parent))
+        from gap_fixtures import config, Box, FrozenBaseline
+        from dokimasia import main
+        safe_model = classify.Verdict(verdict='safe', confidence=.95, category='notification', reasons=['TEST safe'])
+        phish_model = classify.Verdict(verdict='phishing', confidence=.95, category='bank', reasons=['TEST phish'])
+
+        # 1. Safe mail during live VT timeout outage -> stays safe / none.
+        s = Store(':memory:'); cfg = config(); s.mailbox = cfg.imap.mailbox
+        s.set_uidvalidity(cfg.imap.mailbox, 1)
+        box = Box(mail('https://ordinary.example/doc').as_bytes(), history=40)
+        with patch.dict('os.environ', {'VIRUSTOTAL_API_KEY': 'TEST_KEY'}), \
+             patch.object(vt, 'fetch', return_value={'host': 'ordinary.example', 'status': 'timeout'}), \
+             patch.object(classify, 'call', return_value=safe_model), \
+             patch.object(classify, 'api_key_from_env', return_value='TEST'), \
+             contextlib.redirect_stdout(io.StringIO()):
+            main.process_uid(cfg, s, box, 1, dry_run=False, baseline=FrozenBaseline({}))
+        row = s._rows("SELECT verdict, decision_evidence FROM mail WHERE uid=1")[0]
+        ev1 = json.loads(row['decision_evidence'])
+        self.assertEqual((row['verdict'], ev1['action']), ('safe', 'none'))
+        self.assertFalse(any(c[0] in ('COPY', 'GUARDED_EXPUNGE') for c in box.calls))
+
+        # 2. Phishing mail while VT is circuit-broken/disabled -> still quarantined by non-VT rules/LLM.
+        s.vt_disable(time.time() + 300, 'outage_cooldown', now=time.time(), notify=False)
+        phish_msg = mail('https://evil-login.example/login Please verify your credentials')
+        phish_msg['Message-ID'] = '<phish-vt-outage@test.invalid>'
+        box2 = Box(phish_msg.as_bytes(), history=10)
+        with patch.dict('os.environ', {'VIRUSTOTAL_API_KEY': 'TEST_KEY'}), \
+             patch.object(vt, 'fetch') as fetch_mock, \
+             patch.object(classify, 'call', return_value=phish_model), \
+             patch.object(classify, 'api_key_from_env', return_value='TEST'), \
+             contextlib.redirect_stdout(io.StringIO()):
+            main.process_uid(cfg, s, box2, 2, dry_run=False, baseline=FrozenBaseline({}))
+        fetch_mock.assert_not_called()
+        row2 = s._rows("SELECT verdict, decision_evidence FROM mail WHERE uid=2")[0]
+        ev2 = json.loads(row2['decision_evidence'])
+        self.assertEqual(row2['verdict'], 'phishing')
+        self.assertNotEqual(ev2['action'], 'none')
+        s.close()
 
     def test_poll_bound_when_transport_stalls(self):
         with patch.object(vt, 'fetch', side_effect=lambda h, k: (time.sleep(.25) or dict(self.fixtures['two'], host=h))), patch.object(vt, 'TIMEOUT', .02):

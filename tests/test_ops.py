@@ -267,6 +267,21 @@ topic_prefix = "mg"
         self.assertEqual(get_n.call_args_list, [call(recipient='robin'), call(recipient='robin')])
         self.assertEqual(fake_notifier.send.call_count, 2)
 
+    def test_health_rampup_and_deployment_lock_deferral(self):
+        spec = {'interval': 600}
+        # During boot rampup (default 60s), health is deferred even with no prior run.
+        self.assertFalse(ops.due('health', spec, {}, 1030, boot_at=1000, locked=False))
+        # Once rampup window elapses and lock is free, health runs immediately.
+        self.assertTrue(ops.due('health', spec, {}, 1060, boot_at=1000, locked=False))
+        # While deployment lock is held, health stays deferred even after rampup.
+        self.assertFalse(ops.due('health', spec, {}, 1200, boot_at=1000, locked=True))
+        # Env override tunes rampup cleanly.
+        with patch.dict('os.environ', {'DOKIMASIA_HEALTH_RAMPUP_S': '15'}):
+            self.assertFalse(ops.due('health', spec, {}, 1014, boot_at=1000, locked=False))
+            self.assertTrue(ops.due('health', spec, {}, 1015, boot_at=1000, locked=False))
+        # Non-health jobs still run normally during boot_at.
+        self.assertTrue(ops.due('baseline-relation', {'interval': 300}, {}, 1005, boot_at=1000, locked=True))
+
     def test_auto_update_job_cadence_outbox_wakeup_and_healthcheck(self):
         import os
         self.assertNotIn('auto-update', ops.jobs())

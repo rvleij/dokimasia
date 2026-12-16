@@ -195,7 +195,7 @@ def lookup(msg, store, *, own_domain='', api_key=None, now=None, extra_hosts=())
         while not _LATE_QUOTA.empty():
             stamp = _LATE_QUOTA.get_nowait()
             try:
-                store.vt_disable(stamp + 3600, 'api_429', now=now)
+                store.vt_record_outcome('quota', now=stamp)
             except Exception:
                 _LATE_QUOTA.put(stamp)
                 raise
@@ -230,10 +230,9 @@ def lookup(msg, store, *, own_domain='', api_key=None, now=None, extra_hosts=())
                 store.vt_cache_put(host, result, now=now,
                                    ttl=HOST_TTL if status == 'ok' else 300 if status == 'unknown' else 60)
                 store.vt_metric(status)
+                store.vt_record_outcome(status, now=now)
                 if status != 'ok':
                     log.warning('virustotal coverage: %s', status)
-                if status == 'quota':
-                    store.vt_disable(now + 3600, 'api_429', now=now)
             for future in futures:
                 if future not in done:
                     future.add_done_callback(lambda f, stamp=now: _late_result(f, stamp))

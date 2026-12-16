@@ -89,6 +89,26 @@ class UnifiedNotices(DecisionFixture, unittest.TestCase):
         self.assertEqual({r['id'] for r in rows if r['service_notice']}, {health, child, owner})
         self.assertNotIn(stamped, {r['id'] for r in rows})
 
+    def test_service_ops_pg_flush_includes_timestamp_and_parsed_event(self):
+        stamp = self.floor + 5
+        expected_ts = notices._format_ts(stamp)
+        ident = self.warn(
+            'robin@example.com',
+            'health',
+            '[dokimasia health] FAIL daemon: robin:probe_failed | partner:stale_successful_poll',
+            stamp=stamp,
+        )
+        with patch.object(matrix_send, 'send', return_value='$svc-ts') as send:
+            self.flush('robin')
+        send.assert_called_once()
+        room, body = send.call_args.args
+        self.assertEqual(room, '!robin:test')
+        self.assertIn(expected_ts, body)
+        self.assertIn('robin: probe_failed', body)
+        self.assertIn('partner: stale_successful_poll', body)
+        self.assertTrue(body.endswith(notices._link()))
+        self.assertEqual(self.query('SELECT state FROM decision_notice_batch WHERE source_alert=%s', (ident,)), [('sent',)])
+
     def test_retry_reuses_transport_identity_and_ambiguous_response_stays_uncertain(self):
         ident = self.warn('robin@example.com', 'health', 'Service check')
 

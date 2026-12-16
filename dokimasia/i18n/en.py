@@ -813,6 +813,18 @@ STRINGS = {
     "outbox.unknown_sender": "unknown sender",
     "notice.service_mail": "Mail warning without portal decision.\nCheck the email in your mailbox.",
     "notice.service_ops": "Technical warning.\nCheck operational logs.",
+    "notice.service_ops_header": "Technical warning ({ts}).",
+    "notice.service_ops_event": "Event: {event}",
+    "notice.service_ops_footer": "Check operational logs.",
+    "notice.event.vt_disabled": "VirusTotal paused ({reason}; unavailable until {until})",
+    "notice.event.vt_outage": "VirusTotal outage ({failures} consecutive failures over {minutes} min, last: {reason}; retry at {until})",
+    "notice.event.brand_candidate": "Brand domain candidate awaiting review in portal",
+    "notice.event.health_fail": "Health check failed — {detail}",
+    "notice.event.integrity_fail": "Deployment integrity failed — {detail}",
+    "notice.event.ingest_fail": "Baseline ingest warning ({detail})",
+    "notice.event.ingest_generic": "Baseline ingest warning",
+    "notice.event.card_fail": "Portal card action warning",
+    "notice.event.generic": "{kind} warning",
     "notice.open_short": "Open: {link}",
 
     # Measured summary (Decision Card) & mail-app banners
@@ -1365,6 +1377,7 @@ STRINGS = {
 
     # Operator alerts & watchdog
     "ops.vt_disabled": "[dokimasia ops] VirusTotal temporarily disabled: {reason}; failing open, reputation coverage unavailable until {until}",
+    "ops.vt_outage": "[dokimasia ops] VirusTotal sustained outage: {failures} consecutive failures over {minutes} min (last: {reason}); failing open, next retry at {until}",
     "ops.brand_candidate": (
         "[dokimasia ops] Brand domain candidate: {brand} → {domain}\n"
         "Mailbox: {mailbox}\n"
@@ -1377,6 +1390,6 @@ STRINGS = {
     "ops.brand_candidate_as_of": "; header-harvest cutoff: {as_of}",
     "watchdog.alert_red": "RED",
     "watchdog.alert_recovery": "RECOVERY",
-    "watchdog.alert_line": "Dokimasia silence watchdog {label}: {address}. {detail}",
+    "watchdog.alert_line": "Dokimasia silence watchdog {label} ({ts}): {address}. {detail}",
     "watchdog.healthy_default": "daemon poll and ledger probe succeeded again",
 }

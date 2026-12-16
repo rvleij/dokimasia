@@ -51,8 +51,23 @@ STALE = 180
 # full retry budget to conceal a loop that fails to start. Bound from StartedAt,
 # never from watchdog observations or container Created time.
 STARTUP_LIMIT = 120
+RAMPUP_LIMIT = 120
+RAMPUP_POLL_S = 10
+TRANSIENT_RECHECK_S = 10
 STATE = Path(os.environ.get('DOKIMASIA_WATCHDOG_STATE', '/state/watchdog'))
 POLL = re.compile(r'\bINFO dokimasia: ok new=\d+ last_uid=\d+ mode=\w+\s*$')
+_SAFE_ERR_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]{0,40}\Z')
+
+
+def rampup_limit() -> float:
+    raw = os.environ.get('DOKIMASIA_WATCHDOG_RAMPUP_S', '').strip()
+    if not raw:
+        return float(RAMPUP_LIMIT)
+    try:
+        val = float(raw)
+    except ValueError:
+        return float(RAMPUP_LIMIT)
+    return max(0.0, min(300.0, val))
 
 
 CONTAINER_RE = re.compile(r'^dokimasia-[a-z0-9][a-z0-9_-]{0,63}\Z')
@@ -93,10 +108,13 @@ def probe(user, *, now=None, run=command):
     canonical = next((u for u in _active_users() if u == user), None)
     if canonical is None:
         raise ValueError('unknown mailbox')
-    now = time.time() if now is None else now
+    live_now = now is None
     try:
         container = 'dokimasia-' + canonical
         info = json.loads(run(['docker', 'inspect', container]))[0]
+        # Capture wall clock after docker inspect when live so a sibling starting
+        # during inspect cannot look like a future StartedAt.
+        now = time.time() if live_now else now
         state = info['State']
         reasons = []
         if not state['Running']:
@@ -222,7 +240,30 @@ def read_state(path):
                 'mailboxes': {}, 'outbox': []}, ['state_corrupt']
 
 
+def _format_watchdog_ts(now: float) -> str:
+    tz = _instance.current_instance().tzinfo if _instance.has_explicit_instance() else dt.timezone.utc
+    stamp = dt.datetime.fromtimestamp(float(now), tz)
+    tz_name = stamp.tzname() or 'UTC'
+    return f'{stamp:%Y-%m-%d %H:%M:%S} {tz_name}'
+
+
+def _watchdog_detail(row: dict) -> str:
+    from . import i18n
+    reasons = row.get('reasons') or []
+    if reasons:
+        err = str(row.get('error_type') or '').strip()
+        parts = []
+        for reason in reasons:
+            if reason == 'probe_failed' and err and _SAFE_ERR_RE.fullmatch(err):
+                parts.append(f'probe_failed ({err})')
+            else:
+                parts.append(reason)
+        return ', '.join(parts)
+    return startup_detail(row) or i18n.t('watchdog.healthy_default')
+
+
 def transitions(state, rows, now):
+    ts = _format_watchdog_ts(now)
     for user in _active_users():
         old = state['mailboxes'].get(user)
         row = rows[user]
@@ -231,9 +272,8 @@ def transitions(state, rows, now):
         state['sequence'] += 1
         from . import i18n
         label = i18n.t('watchdog.alert_recovery') if row['ok'] else i18n.t('watchdog.alert_red')
-        detail = (', '.join(row['reasons']) if row['reasons']
-                  else (startup_detail(row) or i18n.t('watchdog.healthy_default')))
-        text = i18n.t('watchdog.alert_line', label=label, address=_address_for(user), detail=detail)
+        detail = _watchdog_detail(row)
+        text = i18n.t('watchdog.alert_line', label=label, ts=ts, address=_address_for(user), detail=detail)
         state['outbox'].append({'key': f"silence:{user}:{state['sequence']}:{int(now*1000000)}",
                                 'text': text, 'mailbox': user, 'created_at': now})
     state['mailboxes'] = rows
@@ -248,13 +288,15 @@ def deliver(item):
     )
 
 
-def tick(directory=STATE, *, get_probes=probe_all, get_samples=ledger_samples, send=deliver, now=None):
+def tick(directory=STATE, *, get_probes=probe_all, get_samples=ledger_samples, send=deliver,
+         now=None, rampup=False, recheck_s=0):
     directory.mkdir(parents=True, exist_ok=True)
     with (directory/'lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         path = directory/'state.json'
         state, errors = read_state(path)
-        now = time.time() if now is None else now
+        now_was_none = now is None
+        now = time.time() if now_was_none else now
         probes = get_probes()
         try:
             samples = get_samples()
@@ -262,8 +304,25 @@ def tick(directory=STATE, *, get_probes=probe_all, get_samples=ledger_samples, s
             samples = {}
             errors.append('ledger_probe_failed')
         observation, rows = assess(probes, samples, state['observations'], now, errors)
-        transitions(state, rows, now)
-        state.update(observations=observation, checked_at=now)
+        if rampup and not all(r['ok'] for r in rows.values()):
+            # During post-restart ramp-up, keep observations fresh without emitting
+            # premature RED/RECOVERY transitions while sibling daemons are still booting.
+            state['rampup'] = True
+            state.update(observations=observation, checked_at=now)
+        else:
+            if not rampup and recheck_s > 0:
+                transient_probe = any(
+                    'probe_failed' in rows[u]['reasons'] and (state['mailboxes'].get(u) or {}).get('ok', True)
+                    for u in _active_users()
+                )
+                if transient_probe:
+                    time.sleep(recheck_s)
+                    now = time.time() if now_was_none else (now + recheck_s)
+                    probes = get_probes()
+                    observation, rows = assess(probes, samples, state['observations'], now, errors)
+            state.pop('rampup', None)
+            transitions(state, rows, now)
+            state.update(observations=observation, checked_at=now)
         # Outbox is durable BEFORE network effects. Failed delivery never acknowledges.
         atomic(path, state)
         for item in list(state['outbox'])[:4]:
@@ -301,18 +360,35 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.healthcheck:
         return int(any(not (r := report(u))['ok'] or r.get('pending_notifications') for u in _active_users()))
+    boot = time.monotonic()
+    limit = rampup_limit()
+    ramping = (not args.once) and limit > 0
     while True:
+        sleep_s = 60
         try:
-            state = tick()
-            print(json.dumps({'checked_at': state['checked_at'], 'mailboxes': state['mailboxes'],
-                              'pending_notifications': len(state['outbox'])}), flush=True)
+            if ramping:
+                state = tick(rampup=True)
+                still_ramping = bool(state.get('rampup'))
+                print(json.dumps({'checked_at': state['checked_at'], 'mailboxes': state['mailboxes'],
+                                  'pending_notifications': len(state['outbox']), 'rampup': still_ramping}), flush=True)
+                if not still_ramping:
+                    ramping = False
+                elif time.monotonic() - boot >= limit:
+                    ramping = False
+                    sleep_s = RAMPUP_POLL_S
+                else:
+                    sleep_s = RAMPUP_POLL_S
+            else:
+                state = tick(rampup=False, recheck_s=0 if args.once else TRANSIENT_RECHECK_S)
+                print(json.dumps({'checked_at': state['checked_at'], 'mailboxes': state['mailboxes'],
+                                  'pending_notifications': len(state['outbox'])}), flush=True)
         except Exception as exc:
             print(json.dumps({'failure': type(exc).__name__}), flush=True)
             if args.once:
                 return 1
         if args.once:
             return 0 if all(r['ok'] for r in state['mailboxes'].values()) and not state['outbox'] else 1
-        time.sleep(60)
+        time.sleep(sleep_s)
 
 
 if __name__ == '__main__':
