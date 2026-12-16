@@ -815,6 +815,18 @@ STRINGS = {
     "outbox.unknown_sender": "onbekende afzender",
     "notice.service_mail": "Mailwaarschuwing zonder portaalbeslissing.\nControleer de mail in je mailbox.",
     "notice.service_ops": "Technische waarschuwing.\nZie de operationele logboeken.",
+    "notice.service_ops_header": "Technische waarschuwing ({ts}).",
+    "notice.service_ops_event": "Gebeurtenis: {event}",
+    "notice.service_ops_footer": "Zie de operationele logboeken.",
+    "notice.event.vt_disabled": "VirusTotal gepauzeerd ({reason}; niet beschikbaar tot {until})",
+    "notice.event.vt_outage": "VirusTotal-storing ({failures} opeenvolgende fouten in {minutes} min, laatste: {reason}; hervatting om {until})",
+    "notice.event.brand_candidate": "Merkdomeinkandidaat wacht op beoordeling in het portaal",
+    "notice.event.health_fail": "Gezondheidscontrole mislukt — {detail}",
+    "notice.event.integrity_fail": "Deployment-integriteit mislukt — {detail}",
+    "notice.event.ingest_fail": "Baseline-ingest waarschuwing ({detail})",
+    "notice.event.ingest_generic": "Baseline-ingest waarschuwing",
+    "notice.event.card_fail": "Portaal-kaartactie waarschuwing",
+    "notice.event.generic": "{kind}-waarschuwing",
     "notice.open_short": "Open: {link}",
 
     # Measured summary (Decision Card) & mail-app banners
@@ -1369,6 +1381,7 @@ STRINGS = {
 
     # Operator-meldingen & watchdog
     "ops.vt_disabled": "[dokimasia ops] VirusTotal tijdelijk uitgeschakeld: {reason}; fail open, reputatiedekking ontbreekt tot {until}",
+    "ops.vt_outage": "[dokimasia ops] VirusTotal aanhoudende storing: {failures} opeenvolgende fouten in {minutes} min (laatste: {reason}; fail open, volgende poging om {until})",
     "ops.brand_candidate": (
         "[dokimasia ops] Merk-domeinkandidaat: {brand} → {domain}\n"
         "Mailbox: {mailbox}\n"
@@ -1381,6 +1394,6 @@ STRINGS = {
     "ops.brand_candidate_as_of": "; peildatum headeroogst: {as_of}",
     "watchdog.alert_red": "ROOD",
     "watchdog.alert_recovery": "HERSTEL",
-    "watchdog.alert_line": "Dokimasia stilte-watchdog {label}: {address}. {detail}",
+    "watchdog.alert_line": "Dokimasia stilte-watchdog {label} ({ts}): {address}. {detail}",
     "watchdog.healthy_default": "geslaagde daemonpoll en ledgerprobe weer gezond",
 }

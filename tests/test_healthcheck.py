@@ -447,6 +447,34 @@ class HealthcheckCronGreenSilenceTest(unittest.TestCase):
             pg.assert_called_once()
             self.assertIn("[dokimasia health]", pg.call_args.args[1])
 
+    def test_locked_deployment_defers_daemon_fail_alert_without_pg_write(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "hc_cron_locked",
+            pathlib.Path(__file__).resolve().parents[1] / "scripts" / "dokimasia-healthcheck-cron.py",
+        )
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        red = mock.MagicMock(
+            returncode=1,
+            stdout="ok db=17.2 vector=0.8.1 maxconn=40\nFAIL daemon: robin:probe_failed\n",
+            stderr="",
+        )
+        buf = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(DB_ENV, DOKIMASIA_OPS_STATE=tmp)
+            with mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(module, "resolve_dsn", return_value="postgresql://x"), \
+                    mock.patch.object(module.subprocess, "run", return_value=red), \
+                    mock.patch.object(module, "_deployment_locked", return_value=True), \
+                    mock.patch.object(module, "pg_alert") as pg, \
+                    redirect_stdout(buf):
+                code = module.main()
+            self.assertEqual(code, 1)
+            self.assertIn("deferred: deployment lock active", buf.getvalue())
+            pg.assert_not_called()
+
 
 class ImageFreshnessTest(unittest.TestCase):
     """The 2026-11-16 failure: code newer than the image, container healthy, nothing complained.

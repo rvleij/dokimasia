@@ -100,27 +100,133 @@ class ScopedLedger:
                 self._write('ROLLBACK')
                 raise
 
-    def _vt_disable_locked(self, until, reason, now):
+    def _vt_operator_mailbox(self):
+        # Ops envelope is intentionally routed to the configured operator, never a mailbox owner.
+        from . import instance as _instance
+        if _instance.has_explicit_instance():
+            inst = _instance.current_instance()
+            ops = inst.operator_labels
+            return inst.address_for(ops[0]) if ops else inst.address_for(inst.mailbox_labels[0])
+        return self._scope() if getattr(self, 'mailbox', '') else ''
+
+    @staticmethod
+    def _vt_threshold(env_name, default, *, minimum=1):
+        import os
+        raw = os.environ.get(env_name, '').strip()
+        if not raw:
+            return default
+        try:
+            val = int(raw)
+        except ValueError:
+            return default
+        return max(minimum, val)
+
+    def _vt_health_state_locked(self):
+        defaults = {
+            'fail_count': 0,
+            'first_fail_at': 0.0,
+            'last_fail_kind': '',
+            'rate429_count': 0,
+            'first_429_at': 0.0,
+            'alerted_until': 0.0,
+            'last_outage_alert_at': 0.0,
+        }
+        rows = self._rows('SELECT v FROM meta WHERE k=?', ('vt:health_state',))
+        if not rows:
+            return defaults
+        try:
+            parsed = json.loads(rows[0]['v'])
+            if isinstance(parsed, dict):
+                defaults.update({k: parsed[k] for k in defaults if k in parsed})
+        except (ValueError, TypeError):
+            pass
+        return defaults
+
+    def _save_vt_health_state_locked(self, health):
+        self._write(
+            'INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v',
+            ('vt:health_state', json.dumps(health, sort_keys=True)),
+        )
+
+    def _vt_disable_locked(self, until, reason, now, *, notify=True):
         state = self._rows('SELECT * FROM vt_quota_state WHERE id=1')[0]
-        if state['disabled_until'] <= now:
-            # Ops envelope is intentionally routed to the configured operator, never a mailbox owner.
-            from . import instance as _instance
-            if _instance.has_explicit_instance():
-                inst = _instance.current_instance()
-                ops = inst.operator_labels
-                op_box = inst.address_for(ops[0]) if ops else inst.address_for(inst.mailbox_labels[0])
-            else:
-                op_box = self._scope() if getattr(self, 'mailbox', '') else ''
-            from . import i18n
-            self.add_alert('ops', i18n.t('ops.vt_disabled', reason=reason, until=int(until)),
-                           mailbox=op_box)
+        if notify:
+            health = self._vt_health_state_locked()
+            if float(health.get('alerted_until') or 0.0) <= now:
+                from . import i18n
+                self.add_alert(
+                    'ops',
+                    i18n.t('ops.vt_disabled', reason=reason, until=int(until)),
+                    mailbox=self._vt_operator_mailbox(),
+                )
+                health['alerted_until'] = max(float(health.get('alerted_until') or 0.0), float(until))
+                self._save_vt_health_state_locked(health)
         if until > state['disabled_until']:
             self._write('UPDATE vt_quota_state SET disabled_until=?,reason=? WHERE id=1', (until, reason))
 
-    def vt_disable(self, until, reason, *, now):
+    def vt_disable(self, until, reason, *, now, notify=True):
         self._vt_lock()
         try:
-            self._vt_disable_locked(until, reason, now)
+            self._vt_disable_locked(until, reason, now, notify=notify)
+            self._write('COMMIT')
+        except BaseException:
+            self._write('ROLLBACK')
+            raise
+
+    def vt_record_outcome(self, status, *, now):
+        status = str(status or '').strip().lower()
+        now = float(now)
+        self._vt_lock()
+        try:
+            health = self._vt_health_state_locked()
+            if status in ('ok', 'unknown'):
+                if any((health['fail_count'], health['first_fail_at'], health['last_fail_kind'],
+                        health['rate429_count'], health['first_429_at'])):
+                    health.update(fail_count=0, first_fail_at=0.0, last_fail_kind='',
+                                  rate429_count=0, first_429_at=0.0)
+                    self._save_vt_health_state_locked(health)
+            elif status in ('timeout', 'api_error', 'invalid', 'unavailable'):
+                circuit_failures = self._vt_threshold('DOKIMASIA_VT_CIRCUIT_FAILURES', 3)
+                cooldown_s = self._vt_threshold('DOKIMASIA_VT_OUTAGE_COOLDOWN_S', 300)
+                min_failures = self._vt_threshold('DOKIMASIA_VT_OUTAGE_MIN_FAILURES', 5)
+                window_s = self._vt_threshold('DOKIMASIA_VT_OUTAGE_WINDOW_S', 900, minimum=0)
+                repeat_s = self._vt_threshold('DOKIMASIA_VT_OUTAGE_ALERT_REPEAT_S', 21600)
+                health['fail_count'] = int(health.get('fail_count') or 0) + 1
+                if float(health.get('first_fail_at') or 0.0) <= 0.0:
+                    health['first_fail_at'] = now
+                health['last_fail_kind'] = status
+                if health['fail_count'] >= circuit_failures:
+                    self._vt_disable_locked(now + cooldown_s, 'outage_cooldown', now, notify=False)
+                elapsed = now - float(health['first_fail_at'])
+                since_alert = now - float(health.get('last_outage_alert_at') or 0.0)
+                if (health['fail_count'] >= min_failures
+                        and elapsed >= window_s
+                        and since_alert >= repeat_s):
+                    from . import i18n
+                    self.add_alert(
+                        'ops',
+                        i18n.t(
+                            'ops.vt_outage',
+                            failures=health['fail_count'],
+                            minutes=max(1, int(elapsed // 60)),
+                            reason=status,
+                            until=int(now + cooldown_s),
+                        ),
+                        mailbox=self._vt_operator_mailbox(),
+                    )
+                    health['last_outage_alert_at'] = now
+                self._save_vt_health_state_locked(health)
+            elif status == 'quota':
+                soft_429_s = self._vt_threshold('DOKIMASIA_VT_429_SOFT_PAUSE_S', 120)
+                alert_window_s = self._vt_threshold('DOKIMASIA_VT_429_ALERT_WINDOW_S', 600, minimum=0)
+                health['rate429_count'] = int(health.get('rate429_count') or 0) + 1
+                if float(health.get('first_429_at') or 0.0) <= 0.0:
+                    health['first_429_at'] = now
+                self._save_vt_health_state_locked(health)
+                if health['rate429_count'] >= 2 and (now - float(health['first_429_at'])) >= alert_window_s:
+                    self._vt_disable_locked(now + 3600, 'api_429', now, notify=True)
+                else:
+                    self._vt_disable_locked(now + soft_429_s, 'api_429_backoff', now, notify=False)
             self._write('COMMIT')
         except BaseException:
             self._write('ROLLBACK')
@@ -144,12 +250,12 @@ class ScopedLedger:
                     rows = self._rows('SELECT n FROM vt_counts WHERE bucket=?', (bucket,))
                     if rows and rows[0]['n'] >= limit:
                         status = 'quota'
-                        self._vt_disable_locked(end, bucket.split(':')[0] + '_limit', now)
+                        self._vt_disable_locked(end, bucket.split(':')[0] + '_limit', now, notify=True)
                         break
                 recent = self._rows('SELECT COUNT(*) AS n, MIN(requested_at) AS first FROM vt_requests WHERE requested_at>?', (now - 60,))[0]
                 if status == 'ok' and recent['n'] >= 4:
                     status = 'quota'
-                    self._vt_disable_locked(float(recent['first']) + 60, 'minute_limit', now)
+                    self._vt_disable_locked(float(recent['first']) + 60, 'minute_limit', now, notify=False)
                 if status == 'ok':
                     import uuid
                     self._write('INSERT INTO vt_requests(token,requested_at) VALUES(?,?)', (uuid.uuid4().hex, now))

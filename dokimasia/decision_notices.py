@@ -3,10 +3,11 @@
 import argparse
 import json
 import logging
+import math
 import re
 import sys
 import unicodedata
-from datetime import datetime
+from datetime import datetime, timezone
 from uuid import uuid4
 
 from psycopg2.extras import RealDictCursor
@@ -336,6 +337,160 @@ def _room(recipient):
     return notify.enforce_distinct_destinations(notifier, recipient)
 
 
+def _notice_tz():
+    if _instance.has_explicit_instance():
+        return _instance.current_instance().tzinfo
+    return timezone.utc
+
+
+def _format_ts(epoch) -> str:
+    if isinstance(epoch, bool):
+        return ''
+    try:
+        val = float(epoch)
+    except (TypeError, ValueError):
+        return ''
+    if not math.isfinite(val) or val <= 0:
+        return ''
+    dt_obj = datetime.fromtimestamp(val, _notice_tz())
+    tz_name = dt_obj.tzname() or 'UTC'
+    return f'{dt_obj:%Y-%m-%d %H:%M:%S} {tz_name}'
+
+
+_VT_DISABLED_RE = re.compile(
+    r'^\[(?:dokimasia|mailguard)\s+ops\]\s+VirusTotal\b.*?'
+    r'\b(minute_limit|day_limit|month_limit|api_429_backoff|api_429|outage_cooldown)\b'
+    r'.*?(\d{9,12})\s*$'
+)
+_VT_OUTAGE_RE = re.compile(
+    r'^\[(?:dokimasia|mailguard)\s+ops\]\s+VirusTotal\b[^\d]*'
+    r'(\d+)[^\d]+(\d+)\s*[Mm]in\.?[^(]*\([^:]+:\s*(timeout|api_error|invalid|unavailable)\)'
+    r'[^0-9]*(\d{9,12})\)?\s*$'
+)
+_BRAND_CANDIDATE_RE = re.compile(
+    r'^\[(?:dokimasia|mailguard)\s+ops\]\s+'
+    r'(?:Brand domain candidate|Merk-?domeinkandidaat|Markendomain-Kandidat)\b'
+)
+_INTEGRITY_RE = re.compile(r'^\[(?:dokimasia|mailguard)\s+health\]\s+integrity\s+(\{.*\})\s*$', re.S)
+_HEALTH_FAIL_RE = re.compile(r'^\[(?:dokimasia|mailguard)\s+health\]\s+FAIL\s+([a-z][a-z0-9 _-]{0,24}):\s*(.+)$')
+_DAEMON_ITEM_RE = re.compile(r'^([a-z0-9_-]{1,32}):([a-z0-9_,]{1,120})$')
+_EXC_TYPE_RE = re.compile(r'^[A-Z][A-Za-z0-9_]{1,40}$')
+_INTEGRITY_UNIT_RE = re.compile(r'^[a-z0-9_-]{1,40}$')
+_INTEGRITY_CODE_RE = re.compile(r'^[a-z0-9_ -]{1,50}$')
+
+
+def _summarize_service_event(kind: str, text: str, *, lang: str | None = None) -> str:
+    """Allowlisted, privacy-safe summary of the triggering operational event."""
+    from . import i18n
+    active = i18n.active_language(lang)
+    raw = str(text or '').strip()
+
+    if m := _VT_OUTAGE_RE.match(raw):
+        failures, minutes, reason, until = m.groups()
+        until_txt = _format_ts(until) or until
+        return i18n.t('notice.event.vt_outage', lang=active,
+                      failures=failures, minutes=minutes, reason=reason, until=until_txt)
+
+    if m := _VT_DISABLED_RE.match(raw):
+        reason, until = m.groups()
+        until_txt = _format_ts(until) or until
+        return i18n.t('notice.event.vt_disabled', lang=active, reason=reason, until=until_txt)
+
+    if _BRAND_CANDIDATE_RE.match(raw):
+        return i18n.t('notice.event.brand_candidate', lang=active)
+
+    if m := _INTEGRITY_RE.match(raw):
+        parts = []
+        try:
+            payload = json.loads(m.group(1))
+        except ValueError:
+            payload = {}
+        for prob in (payload.get('problems') or [])[:6]:
+            if not isinstance(prob, (list, tuple)) or len(prob) < 2:
+                continue
+            unit, state = str(prob[0]), str(prob[1])
+            if not _INTEGRITY_UNIT_RE.fullmatch(unit) or state not in ('degraded', 'drift', 'unproven'):
+                continue
+            codes = []
+            for comp in (prob[4] if len(prob) >= 5 and isinstance(prob[4], (list, tuple)) else ()):
+                if isinstance(comp, (list, tuple)) and len(comp) >= 3 and isinstance(comp[2], (list, tuple)):
+                    for code in comp[2]:
+                        cs = str(code).strip()
+                        if _INTEGRITY_CODE_RE.fullmatch(cs) and cs not in codes:
+                            codes.append(cs)
+            suffix = f" [{', '.join(codes[:3])}]" if codes else ''
+            parts.append(f'{unit}: {state}{suffix}')
+        detail = '; '.join(parts) if parts else 'integrity'
+        return i18n.t('notice.event.integrity_fail', lang=active, detail=detail)
+
+    if m := _HEALTH_FAIL_RE.match(raw):
+        ch = m.group(1).strip().lower()
+        rest = m.group(2).strip()
+        detail = ch
+        if ch == 'daemon':
+            items = []
+            for part in rest.split('|'):
+                dm = _DAEMON_ITEM_RE.fullmatch(part.strip())
+                if dm:
+                    items.append(f'{dm.group(1)}: {dm.group(2)}')
+            if items:
+                detail = f"daemon ({'; '.join(items[:6])})"
+        elif ch == 'db':
+            if 'vector extension missing' in rest:
+                detail = 'db (vector extension missing)'
+            elif _EXC_TYPE_RE.fullmatch(rest):
+                detail = f'db ({rest})'
+        elif ch == 'baseline':
+            if 'no cursor rows' in rest:
+                detail = 'baseline (no cursor rows)'
+            elif am := re.search(r'\b(\d+(?:\.\d)?h)\s+old\b', rest):
+                detail = f'baseline (harvest cursor {am.group(1)} old)'
+            elif _EXC_TYPE_RE.fullmatch(rest):
+                detail = f'baseline ({rest})'
+        elif ch == 'imap':
+            if 'status failed' in rest:
+                detail = 'imap (status check failed)'
+            elif 'invalid IMAP port' in rest:
+                detail = 'imap (invalid IMAP port)'
+            elif 'not configured' in rest:
+                detail = 'imap (host not configured)'
+        elif ch == 'image':
+            detail = 'image (freshness check failed)'
+        elif ch in ('dry daemon', 'healthcheck', 'wrapper'):
+            if 'not running' in rest:
+                detail = f'{ch} (container not running)'
+            elif 'no log lines' in rest:
+                detail = f'{ch} (no log lines)'
+            elif re.search(r'\bold\b', rest):
+                detail = f'{ch} (last log stale)'
+            elif _EXC_TYPE_RE.fullmatch(rest):
+                detail = f'{ch} ({rest})'
+        return i18n.t('notice.event.health_fail', lang=active, detail=detail)
+
+    norm_kind = str(kind or '').strip().lower()
+    if norm_kind == 'ingest':
+        em = re.search(r'\b([A-Z][A-Za-z0-9_]{1,40}(?:Error|Exception))\b', raw)
+        if em:
+            return i18n.t('notice.event.ingest_fail', lang=active, detail=em.group(1))
+        return i18n.t('notice.event.ingest_generic', lang=active)
+    if norm_kind == 'card':
+        return i18n.t('notice.event.card_fail', lang=active)
+    safe_kind = norm_kind if norm_kind in ('ops', 'health', 'service') else 'service'
+    return i18n.t('notice.event.generic', lang=active, kind=safe_kind)
+
+
+def format_service_ops(row: dict, *, lang: str | None = None) -> str:
+    from . import i18n
+    active = i18n.active_language(lang)
+    ts = _format_ts(row.get('created_at'))
+    event = _summarize_service_event(row.get('kind', ''), row.get('text', ''), lang=active)
+    header = (i18n.t('notice.service_ops_header', lang=active, ts=ts) if ts
+              else i18n.t('notice.service_ops', lang=active).splitlines()[0])
+    event_line = i18n.t('notice.service_ops_event', lang=active, event=event)
+    footer = i18n.t('notice.service_ops_footer', lang=active)
+    return f'{header}\n{event_line}\n{footer}'
+
+
 def _prepare_service(conn, recipient, after):
     """Queue an existing non-decision warning without any signed action links."""
     with conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
@@ -348,7 +503,7 @@ def _prepare_service(conn, recipient, after):
             return pending['id']
         labels = _labels()
         link = _link()
-        cur.execute('''SELECT a.id, a.mailbox, a.kind, a.text FROM alerts a
+        cur.execute('''SELECT a.id, a.mailbox, a.kind, a.text, a.created_at FROM alerts a
                        WHERE a.mailbox=ANY(%s) AND a.created_at > %s AND a.printed_at IS NULL
                          AND a.kind=ANY(%s) AND NOT a.decision_candidate
                          AND NOT EXISTS (SELECT 1 FROM decision d WHERE d.alert_id=a.id)
@@ -362,7 +517,7 @@ def _prepare_service(conn, recipient, after):
             if row['kind'] in MAIL_WARNING_KINDS and not matrix_send.operator_only(row['text'], row):
                 detail = i18n.t('notice.service_mail')
             else:
-                detail = i18n.t('notice.service_ops')
+                detail = format_service_ops(row)
             body = f'Dokimasia — {label}: {detail}\n{i18n.t("notice.open_short", link=link)}'
             batch = str(uuid4())
             cur.execute('''INSERT INTO decision_notice_batch(id,recipient,kind,body,source_alert,urgent)
