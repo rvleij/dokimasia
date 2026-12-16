@@ -81,6 +81,18 @@ NON_SECRET_UPDATER_ENV = (
     "DOKIMASIA_HEALTH_SOURCE_ROOT",
     "DOKIMASIA_DEPLOY_LOCK",
     "DOKIMASIA_RELEASE_HISTORY",
+    "DOKIMASIA_ENV_FILE",
+    "DOKIMASIA_PORTAL_ENV_FILE",
+    "DOKIMASIA_SECRETS_FILE",
+    "DOKIMASIA_IMAGE",
+    "DOKIMASIA_IMAGE_TAG",
+    "DOKIMASIA_OPERATOR_IMAGE",
+    "DOKIMASIA_EXTRACTOR_IMAGE",
+    "DOKIMASIA_ATTACHMENT_EXTRACTION",
+    "DOKIMASIA_PORTAL_PORT",
+    "DOKIMASIA_PORTAL_BIND",
+    "DOKIMASIA_STATUS_PORT",
+    "DOCKER_GID",
     "DOKIMASIA_AUTO_UPDATE",
     "DOKIMASIA_AUTO_UPDATE_CHANNEL",
     "DOKIMASIA_AUTO_UPDATE_MODE",
@@ -148,12 +160,32 @@ def state_path() -> Path:
     return _ops_state_dir() / "auto-update.json"
 
 
+def state_lock_path() -> Path:
+    return state_path().with_suffix(".state.lock")
+
+
 def outbox_path() -> Path:
     return _ops_state_dir() / "auto-update-notify-outbox.json"
 
 
 def lock_path() -> Path:
     return _ops_state_dir() / "auto-update.lock"
+
+
+@contextmanager
+def _state_lock():
+    path = state_lock_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 
 def _atomic_json(path: Path, data: object) -> None:
@@ -348,7 +380,7 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         raise urllib.error.HTTPError(req.full_url, code, "redirect", headers, fp)
 
 
-_STRICT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+_STRICT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
 
 
 def _default_http_get(
@@ -705,6 +737,64 @@ def _blocked_shas(state: dict) -> dict[str, dict]:
     return out
 
 
+def _updater_running() -> bool:
+    if not _docker_available():
+        return False
+    proc = _run_cmd(
+        ["docker", "ps", "-q", "--filter", "label=org.dokimasia.role=auto-updater"],
+        timeout=10, check=False,
+    )
+    return proc.returncode == 0 and bool(proc.stdout.strip())
+
+
+def _commit_check_state(
+    candidate: dict,
+    *,
+    prev_updated_at,
+    prev_checked_at=None,
+    cand_sha: str = "",
+    check_blocked: bool = False,
+    check_updater: bool = False,
+) -> dict:
+    updater_active = _updater_running() if check_updater else False
+    with _state_lock():
+        latest = _read_json_dict(state_path())
+        merged = dict(candidate)
+        latest_blocked = _blocked_shas(latest)
+        merged["blocked_shas"] = latest_blocked
+        if latest.get("last_updated_at") is not None:
+            merged["last_updated_at"] = latest["last_updated_at"]
+        if latest.get("last_backup"):
+            merged["last_backup"] = latest["last_backup"]
+        if latest.get("last_notified_sha"):
+            merged["last_notified_sha"] = latest["last_notified_sha"]
+
+        concurrent_outcome = (
+            (latest.get("last_updated_at") != prev_updated_at or latest.get("checked_at") != prev_checked_at)
+            and latest.get("status") in ("updated", "blocked", "failed", "misconfigured")
+        )
+        if latest.get("status") == "updating" and updater_active:
+            merged["status"] = "updating"
+            merged["last_result"] = str(latest.get("last_result") or merged.get("last_result") or "")[:160]
+        elif check_blocked and cand_sha and cand_sha in latest_blocked:
+            b_info = latest_blocked[cand_sha]
+            merged["status"] = "blocked"
+            merged["blocked_sha"] = cand_sha
+            merged["blocked_reason"] = str(b_info.get("reason") or "previous update failed")[:160]
+        elif concurrent_outcome:
+            merged["status"] = str(latest["status"])
+            merged["last_result"] = str(latest.get("last_result") or merged.get("last_result") or "")[:160]
+            if latest.get("current_sha"):
+                merged["current_sha"] = latest["current_sha"]
+            if latest.get("current_version"):
+                merged["current_version"] = latest["current_version"]
+            if latest.get("blocked_sha"):
+                merged["blocked_sha"] = latest["blocked_sha"]
+                merged["blocked_reason"] = str(latest.get("blocked_reason") or "")[:160]
+        _atomic_json(state_path(), merged)
+        return merged
+
+
 def check_for_update(
     cfg: _instance.AutoUpdateCfg | None = None,
     *,
@@ -719,7 +809,10 @@ def check_for_update(
     au = cfg or resolve_config(inst=resolved_inst)
     ts = time.time() if now is None else float(now)
     dep_mode = detect_deployment_mode()
-    state = _read_json_dict(state_path())
+    with _state_lock():
+        state = _read_json_dict(state_path())
+    prev_updated_at = state.get("last_updated_at")
+    prev_checked_at = state.get("checked_at")
     current_sha, current_version = _current_identity(dep_mode, state=state)
     blocked = _blocked_shas(state)
 
@@ -745,8 +838,7 @@ def check_for_update(
 
     if not au.enabled:
         base_state["status"] = "disabled"
-        _atomic_json(state_path(), base_state)
-        return base_state
+        return _commit_check_state(base_state, prev_updated_at=prev_updated_at, prev_checked_at=prev_checked_at)
 
     try:
         cand = inspect_remote_image(
@@ -763,8 +855,7 @@ def check_for_update(
             "available_version": state.get("available_version", ""),
             "available_sha": state.get("available_sha", ""),
         })
-        _atomic_json(state_path(), base_state)
-        return base_state
+        return _commit_check_state(base_state, prev_updated_at=prev_updated_at, prev_checked_at=prev_checked_at, check_updater=True)
 
     base_state["cached_tag_meta"] = {
         "repo_tag": cand["repo_tag"],
@@ -794,8 +885,7 @@ def check_for_update(
 
     if up_to_date:
         base_state["status"] = "up_to_date"
-        _atomic_json(state_path(), base_state)
-        return base_state
+        return _commit_check_state(base_state, prev_updated_at=prev_updated_at, prev_checked_at=prev_checked_at, cand_sha=cand_sha, check_updater=True)
 
     # Circuit breaker for permanent failures on this exact SHA.
     if cand_sha in blocked:
@@ -803,8 +893,7 @@ def check_for_update(
         base_state["status"] = "blocked"
         base_state["blocked_sha"] = cand_sha
         base_state["blocked_reason"] = str(b_info.get("reason") or "previous update failed")[:160]
-        _atomic_json(state_path(), base_state)
-        return base_state
+        return _commit_check_state(base_state, prev_updated_at=prev_updated_at, prev_checked_at=prev_checked_at, cand_sha=cand_sha, check_blocked=True, check_updater=True)
 
     # Settle window gate (gives multi-arch + extractor workflows time to settle).
     created_ts = cand.get("created_ts")
@@ -812,8 +901,7 @@ def check_for_update(
         age = ts - float(created_ts)
         if age < au.settle_seconds:
             base_state["status"] = "waiting_settle"
-            _atomic_json(state_path(), base_state)
-            return base_state
+            return _commit_check_state(base_state, prev_updated_at=prev_updated_at, prev_checked_at=prev_checked_at, cand_sha=cand_sha, check_blocked=True, check_updater=True)
 
     # In attested mode, verify immutable :sha-<sha> tag is published and matches :<tag>.
     if dep_mode == "attested":
@@ -823,12 +911,10 @@ def check_for_update(
             )
             if sha_cand["arch_digest"] != cand["arch_digest"]:
                 base_state["status"] = "waiting_settle"
-                _atomic_json(state_path(), base_state)
-                return base_state
+                return _commit_check_state(base_state, prev_updated_at=prev_updated_at, prev_checked_at=prev_checked_at, cand_sha=cand_sha, check_blocked=True, check_updater=True)
         except RegistryError:
             base_state["status"] = "waiting_settle"
-            _atomic_json(state_path(), base_state)
-            return base_state
+            return _commit_check_state(base_state, prev_updated_at=prev_updated_at, prev_checked_at=prev_checked_at, cand_sha=cand_sha, check_blocked=True, check_updater=True)
 
     # Multi-image consistency gate for attachment-extractor.
     ext_active = is_extractor_active(inst=resolved_inst, deployment_mode=dep_mode)
@@ -840,17 +926,14 @@ def check_for_update(
             )
         except RegistryError:
             base_state["status"] = "waiting_extractor"
-            _atomic_json(state_path(), base_state)
-            return base_state
+            return _commit_check_state(base_state, prev_updated_at=prev_updated_at, prev_checked_at=prev_checked_at, cand_sha=cand_sha, check_blocked=True, check_updater=True)
         if ext_cand["sha"] != cand_sha:
             base_state["status"] = "waiting_extractor"
-            _atomic_json(state_path(), base_state)
-            return base_state
+            return _commit_check_state(base_state, prev_updated_at=prev_updated_at, prev_checked_at=prev_checked_at, cand_sha=cand_sha, check_blocked=True, check_updater=True)
 
     base_state["status"] = "update_available"
     base_state["extractor_active"] = ext_active
-    _atomic_json(state_path(), base_state)
-    return base_state
+    return _commit_check_state(base_state, prev_updated_at=prev_updated_at, prev_checked_at=prev_checked_at, cand_sha=cand_sha, check_blocked=True, check_updater=True)
 
 
 def _portal_link() -> str:
@@ -1329,6 +1412,18 @@ def build_detached_updater_cmd(
             if not any(Path(t) == cf_path or cf_path.is_relative_to(Path(t)) for t in mounted_targets):
                 cmd.extend(["--mount", f"type=bind,source={cf},target={cf},readonly"])
                 mounted_targets.add(cf)
+        for env_key in ("DOKIMASIA_ENV_FILE", "DOKIMASIA_PORTAL_ENV_FILE", "DOKIMASIA_SECRETS_FILE"):
+            raw_ef = str(env.get(env_key) or "").strip()
+            if not raw_ef:
+                continue
+            ef_path = Path(raw_ef)
+            if not ef_path.is_absolute():
+                ef_path = wd_path / ef_path
+            ef_str = _validate_host_path(str(ef_path), env_key)
+            ef_obj = Path(ef_str)
+            if not any(Path(t) == ef_obj or ef_obj.is_relative_to(Path(t)) for t in mounted_targets):
+                cmd.extend(["--mount", f"type=bind,source={ef_str},target={ef_str},readonly"])
+                mounted_targets.add(ef_str)
 
     # Pass ONLY non-secret operational env vars; secrets never appear in docker inspect Env/Cmd.
     for key in NON_SECRET_UPDATER_ENV:
@@ -1365,6 +1460,28 @@ def build_detached_updater_cmd(
     return cmd, container_name, meta
 
 
+def _save_spawn_state(check_state: dict, *, status: str, last_result: str | None = None) -> dict:
+    with _state_lock():
+        latest = _read_json_dict(state_path())
+        merged = dict(check_state)
+        if latest:
+            merged["blocked_shas"] = _blocked_shas(latest)
+            if latest.get("last_updated_at") is not None:
+                merged["last_updated_at"] = latest["last_updated_at"]
+            if latest.get("last_backup"):
+                merged["last_backup"] = latest["last_backup"]
+            if latest.get("last_notified_sha"):
+                merged["last_notified_sha"] = latest["last_notified_sha"]
+            if latest.get("blocked_sha"):
+                merged["blocked_sha"] = latest["blocked_sha"]
+                merged["blocked_reason"] = str(latest.get("blocked_reason") or "")[:160]
+        merged["status"] = status
+        if last_result is not None:
+            merged["last_result"] = last_result[:160]
+        _atomic_json(state_path(), merged)
+        return merged
+
+
 def spawn_updater(
     check_state: dict,
     cfg: _instance.AutoUpdateCfg,
@@ -1379,9 +1496,7 @@ def spawn_updater(
 
     if not _docker_available():
         msg = "apply mode requires /var/run/docker.sock access (see docs/updating.md)"
-        state = dict(check_state)
-        state.update({"status": "misconfigured", "last_result": msg})
-        _atomic_json(state_path(), state)
+        state = _save_spawn_state(check_state, status="misconfigured", last_result=msg)
         enqueue_notification(
             "misconfigured",
             channel=cfg.channel,
@@ -1397,17 +1512,12 @@ def spawn_updater(
         timeout=10, check=False,
     )
     if running.returncode == 0 and running.stdout.strip():
-        state = dict(check_state)
-        state["status"] = "updating"
-        _atomic_json(state_path(), state)
-        return state
+        return _save_spawn_state(check_state, status="updating")
 
     self_info = _inspect_self_container()
     if not self_info:
         msg = "unable to inspect current ops container via Docker socket"
-        state = dict(check_state)
-        state.update({"status": "misconfigured", "last_result": msg})
-        _atomic_json(state_path(), state)
+        state = _save_spawn_state(check_state, status="misconfigured", last_result=msg)
         enqueue_notification(
             "misconfigured",
             channel=cfg.channel,
@@ -1437,9 +1547,7 @@ def spawn_updater(
             now=ts,
         )
     except MisconfiguredError as exc:
-        state = dict(check_state)
-        state.update({"status": "misconfigured", "last_result": str(exc)})
-        _atomic_json(state_path(), state)
+        state = _save_spawn_state(check_state, status="misconfigured", last_result=str(exc))
         enqueue_notification(
             "misconfigured",
             channel=cfg.channel,
@@ -1453,15 +1561,9 @@ def spawn_updater(
     proc = _run_cmd(cmd, timeout=30, check=False)
     if proc.returncode != 0:
         msg = f"failed to spawn detached updater {cname} (rc={proc.returncode})"
-        state = dict(check_state)
-        state.update({"status": "error", "last_result": msg})
-        _atomic_json(state_path(), state)
-        return state
+        return _save_spawn_state(check_state, status="error", last_result=msg)
 
-    state = dict(check_state)
-    state.update({"status": "updating", "last_result": f"spawned {cname}"})
-    _atomic_json(state_path(), state)
-    return state
+    return _save_spawn_state(check_state, status="updating", last_result=f"spawned {cname}")
 
 
 @contextmanager
@@ -1546,36 +1648,102 @@ def _record_outcome(
     now: float | None = None,
 ) -> dict:
     ts = time.time() if now is None else float(now)
-    state = _read_json_dict(state_path())
-    blocked = {} if clear_blocked else _blocked_shas(state)
-    if block_sha and _SHA40_RE.fullmatch(target_sha):
-        blocked[target_sha] = {"at": ts, "reason": block_reason[:160]}
-        state["blocked_sha"] = target_sha
-        state["blocked_reason"] = block_reason[:160]
-    elif clear_blocked:
-        state.pop("blocked_sha", None)
-        state.pop("blocked_reason", None)
-    state.update({
-        "version": 1,
-        "enabled": True,
-        "channel": channel,
-        "mode": "apply",
-        "deployment_mode": deployment_mode,
-        "status": status,
-        "checked_at": ts,
-        "last_result": last_result[:160],
-        "blocked_shas": blocked,
-    })
-    if backup_name:
-        state["last_backup"] = Path(backup_name).name
-    if status == "updated":
-        state["current_sha"] = target_sha
-        state["current_version"] = target_version or state.get("current_version", _dokimasia.__version__)
-        state["available_sha"] = target_sha
-        state["available_version"] = state["current_version"]
-        state["last_updated_at"] = ts
-    _atomic_json(state_path(), state)
-    return state
+    with _state_lock():
+        state = _read_json_dict(state_path())
+        blocked = {} if clear_blocked else _blocked_shas(state)
+        if block_sha and _SHA40_RE.fullmatch(target_sha):
+            blocked[target_sha] = {"at": ts, "reason": block_reason[:160]}
+            state["blocked_sha"] = target_sha
+            state["blocked_reason"] = block_reason[:160]
+        elif clear_blocked:
+            state.pop("blocked_sha", None)
+            state.pop("blocked_reason", None)
+        state.update({
+            "version": 1,
+            "enabled": True,
+            "channel": channel,
+            "mode": "apply",
+            "deployment_mode": deployment_mode,
+            "status": status,
+            "checked_at": ts,
+            "last_result": last_result[:160],
+            "blocked_shas": blocked,
+        })
+        if backup_name:
+            state["last_backup"] = Path(backup_name).name
+        if status == "updated":
+            state["current_sha"] = target_sha
+            state["current_version"] = target_version or state.get("current_version", _dokimasia.__version__)
+            state["available_sha"] = target_sha
+            state["available_version"] = state["current_version"]
+            state["last_updated_at"] = ts
+        _atomic_json(state_path(), state)
+        return state
+
+
+def _with_git_safe_directory(env: dict[str, str], repo_root: Path) -> dict[str, str]:
+    """Return a copy of `env` trusting `repo_root` via GIT_CONFIG_* without mutating .git/config."""
+    out = dict(env)
+    target = str(repo_root)
+    try:
+        count = int(str(out.get("GIT_CONFIG_COUNT") or "0").strip() or "0")
+        if count < 0:
+            count = 0
+    except ValueError:
+        count = 0
+    for idx in range(count):
+        if out.get(f"GIT_CONFIG_KEY_{idx}") == "safe.directory" and out.get(f"GIT_CONFIG_VALUE_{idx}") == target:
+            return out
+    out["GIT_CONFIG_COUNT"] = str(count + 1)
+    out[f"GIT_CONFIG_KEY_{count}"] = "safe.directory"
+    out[f"GIT_CONFIG_VALUE_{count}"] = target
+    return out
+
+
+def _check_attested_compose_writable(repo_root: Path, cfg_dir: Path) -> None:
+    base_env = str(os.environ.get("DOKIMASIA_COMPOSE_BASE") or "").strip()
+    if base_env:
+        base_path = Path(base_env)
+    elif (cfg_dir / "compose.prod.yaml").is_file():
+        base_path = cfg_dir / "compose.prod.yaml"
+    else:
+        base_path = repo_root / "compose.yaml"
+
+    overlay_env = str(os.environ.get("DOKIMASIA_COMPOSE_OVERLAY") or "").strip()
+    if overlay_env:
+        overlay_path = Path(overlay_env)
+    elif (cfg_dir / "compose.attachments.yaml").is_file():
+        overlay_path = cfg_dir / "compose.attachments.yaml"
+    else:
+        overlay_path = repo_root / "deploy" / "compose.attachments.yaml"
+
+    for decl in (base_path, overlay_path):
+        if decl.exists() and (not os.access(decl, os.W_OK) or not os.access(decl.parent, os.W_OK)):
+            raise MisconfiguredError(f"Compose declaration path is not writable by updater UID: {decl.name}")
+
+
+def _check_diff_paths_writable(repo_root: Path, old_main: str, target_sha: str) -> None:
+    diff_proc = _run_cmd(
+        ["git", "-c", f"safe.directory={repo_root}", "diff", "--name-only", "-z", old_main, target_sha],
+        cwd=repo_root, timeout=15, check=False,
+    )
+    if diff_proc.returncode != 0:
+        return
+    for rel in diff_proc.stdout.split("\x00"):
+        if not rel:
+            continue
+        rel_p = Path(rel)
+        if rel_p.is_absolute() or ".." in rel_p.parts:
+            raise PermanentUpdateError(f"unsafe path in git diff: {rel}")
+        cand_p = repo_root / rel_p
+        if cand_p.exists() and not cand_p.is_symlink() and not cand_p.is_dir():
+            if not os.access(cand_p, os.W_OK):
+                raise MisconfiguredError(f"working-tree file is not writable: {rel}")
+        cur = cand_p.parent
+        while not cur.exists() and cur != repo_root:
+            cur = cur.parent
+        if not cur.is_relative_to(repo_root) or not os.access(cur, os.W_OK):
+            raise MisconfiguredError(f"working-tree directory is not writable for {rel}")
 
 
 def apply_attested_update(
@@ -1598,10 +1766,13 @@ def apply_attested_update(
         # 1. Preflight writability & clean predecessor checks (never trips SHA breaker).
         if not shutil.which("git"):
             raise MisconfiguredError("git binary missing in updater container")
+        if not os.access(repo_root, os.W_OK):
+            raise MisconfiguredError("DOKIMASIA_WATCH_ROOT is not writable for attested auto-update")
         if not (repo_root / ".git").exists() or not os.access(repo_root / ".git", os.W_OK):
             raise MisconfiguredError("DOKIMASIA_WATCH_ROOT (.git) is not writable for attested auto-update")
         if not os.access(cfg_dir, os.W_OK):
             raise MisconfiguredError("DOKIMASIA_CONFIG_DIR is not writable for attested auto-update")
+        _check_attested_compose_writable(repo_root, cfg_dir)
         cur_branch = _run_cmd(
             ["git", "-c", f"safe.directory={repo_root}", "rev-parse", "--abbrev-ref", "HEAD"],
             cwd=repo_root, timeout=10, check=False,
@@ -1616,9 +1787,10 @@ def apply_attested_update(
             raise MisconfiguredError("canonical 'main' checkout has uncommitted tracked changes")
         _check_watch_lock_free()
 
-        deploy_env = dict(os.environ)
+        deploy_env = _with_git_safe_directory(dict(os.environ), repo_root)
         deploy_env["DOKIMASIA_WATCH_ROOT"] = str(repo_root)
         deploy_env["DOKIMASIA_ROOT"] = str(repo_root)
+        deploy_env["DOKIMASIA_HEALTH_SOURCE_ROOT"] = str(repo_root)
         deploy_env.setdefault("DOKIMASIA_CONFIG_DIR", str(cfg_dir))
 
         verify_cmd = [sys.executable, str(APP / "scripts/dokimasia-deploy.py"), "verify"]
@@ -1667,6 +1839,8 @@ def apply_attested_update(
             if not any(_STABLE_RELEASE_TAG_RE.fullmatch(t) for t in tags):
                 raise MisconfiguredError(f"commit {target_sha[:7]} has no stable vYYYY.M.N git tag")
 
+        _check_diff_paths_writable(repo_root, old_main, target_sha)
+
         # 3. Pull & verify attested app (+ extractor if changed) BEFORE touching main.
         pull_cmd = [
             sys.executable, str(APP / "scripts/dokimasia-release-train.py"),
@@ -1676,6 +1850,8 @@ def apply_attested_update(
         pull_proc = _run_cmd(pull_cmd, cwd=repo_root, timeout=600, check=False, env=deploy_env)
         if pull_proc.returncode != 0:
             err = (pull_proc.stderr or pull_proc.stdout or "").strip()
+            if "dubious ownership" in err.lower():
+                raise MisconfiguredError(f"git dubious ownership error in {repo_root}: {err[:120]}")
             if "failed to pull attested image" in err:
                 raise RegistryError(f"failed to pull {app_ref}")
             raise PermanentUpdateError(f"attested pull verification failed: {err[:140]}")
@@ -1738,6 +1914,8 @@ def apply_attested_update(
                 ext_proc = _run_cmd(ext_cmd, cwd=repo_root, timeout=600, check=False, env=deploy_env)
                 if ext_proc.returncode != 0:
                     err = (ext_proc.stderr or ext_proc.stdout or "").strip()
+                    if "dubious ownership" in err.lower():
+                        raise MisconfiguredError(f"git dubious ownership error in {repo_root}: {err[:120]}")
                     if "failed to pull attested extractor image" in err:
                         raise RegistryError(f"failed to pull {extractor_ref}")
                     raise PermanentUpdateError(f"extractor verification failed: {err[:140]}")
@@ -1863,7 +2041,11 @@ def apply_attested_update(
 
         ver_post = _run_cmd(verify_cmd, cwd=repo_root, timeout=60, check=False, env=deploy_env)
         integ_proc = _run_cmd(
-            ["docker", "exec", "dokimasia-ops", "python3", "-m", "dokimasia.integrity", "check"],
+            [
+                "docker", "exec",
+                "-e", f"DOKIMASIA_HEALTH_SOURCE_ROOT={repo_root}",
+                "dokimasia-ops", "python3", "-m", "dokimasia.integrity", "check",
+            ],
             timeout=60, check=False,
         )
         integ_ok = False
@@ -1973,6 +2155,167 @@ def _wait_compose_services_healthy(containers: list[str], *, expected_images: di
     return False
 
 
+def _collect_service_cids(compose_project: str, services: set[str] | list[str]) -> list[str]:
+    ps_proc = _run_cmd(
+        [
+            "docker", "ps", "-aq", "--no-trunc",
+            "--filter", f"label=com.docker.compose.project={compose_project}",
+        ],
+        timeout=15, check=False,
+    )
+    raw_cids = [ln.strip() for ln in ps_proc.stdout.splitlines() if ln.strip()] if ps_proc.returncode == 0 else []
+    if not raw_cids:
+        return []
+    insp_proc = _run_cmd(["docker", "inspect", *raw_cids], timeout=20, check=False)
+    if insp_proc.returncode != 0 or not insp_proc.stdout.strip().startswith("["):
+        return []
+    try:
+        rows = json.loads(insp_proc.stdout)
+    except ValueError:
+        return []
+    if not isinstance(rows, list):
+        return []
+    svc_set = set(services)
+    cids: list[str] = []
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        svc = str(((item.get("Config") or {}).get("Labels") or {}).get("com.docker.compose.service") or "")
+        cid = str(item.get("Id") or "").strip()
+        if svc in svc_set and cid:
+            cids.append(cid)
+    return cids
+
+
+def _infer_compose_env(insp: list[dict], compose_wd: str, base_env=None) -> dict[str, str]:
+    """Build non-secret Compose interpolation env without mutating `os.environ`."""
+    src = os.environ if base_env is None else base_env
+    # Strip empty string placeholders forwarded by `${VAR:-}` so Compose defaults still apply.
+    out = {
+        str(k): str(v)
+        for k, v in src.items()
+        if not (str(k).startswith(("DOKIMASIA_", "DOCKER_")) and str(v) == "")
+    }
+    # Never let container-internal `/config` override Compose `./config` host mount.
+    if out.get("DOKIMASIA_CONFIG_DIR") == "/config":
+        out.pop("DOKIMASIA_CONFIG_DIR", None)
+    by_svc: dict[str, dict] = {}
+    for item in insp:
+        labels = (item.get("Config") or {}).get("Labels") or {}
+        svc = str(labels.get("com.docker.compose.service") or "").strip()
+        if svc and svc not in by_svc:
+            by_svc[svc] = item
+
+    def _container_env(item: dict) -> dict[str, str]:
+        res: dict[str, str] = {}
+        for row in (item.get("Config") or {}).get("Env") or []:
+            if isinstance(row, str) and "=" in row:
+                k, _, v = row.partition("=")
+                res[k] = v
+        return res
+
+    app = by_svc.get("dokimasia")
+    if app:
+        aenv = _container_env(app)
+        if not out.get("DOKIMASIA_ATTACHMENT_EXTRACTION") and aenv.get("DOKIMASIA_ATTACHMENT_EXTRACTION") == "1":
+            out["DOKIMASIA_ATTACHMENT_EXTRACTION"] = "1"
+        for k in ("PGDATABASE", "PGUSER"):
+            if not out.get(k) and aenv.get(k):
+                out[k] = aenv[k]
+        app_img = str((app.get("Config") or {}).get("Image") or "").strip()
+        app_tag, app_pinned = _split_image_tag(app_img)
+        if not app_pinned and app_img:
+            if not out.get("DOKIMASIA_IMAGE_TAG") and app_tag == "edge":
+                out["DOKIMASIA_IMAGE_TAG"] = "edge"
+            repo_part = app_img.rsplit(":", 1)[0] if ":" in app_img.rsplit("/", 1)[-1] else app_img
+            if not out.get("DOKIMASIA_IMAGE") and repo_part and repo_part != "ghcr.io/rvleij/dokimasia":
+                out["DOKIMASIA_IMAGE"] = app_img
+
+    ops_c = by_svc.get("ops")
+    if ops_c:
+        gids = [str(g).strip() for g in ((ops_c.get("HostConfig") or {}).get("GroupAdd") or []) if str(g).strip()]
+        if not out.get("DOCKER_GID") and gids and gids[0].isdigit():
+            out["DOCKER_GID"] = gids[0]
+        ops_img = str((ops_c.get("Config") or {}).get("Image") or "").strip()
+        ops_repo = ops_img.rsplit(":", 1)[0] if ":" in ops_img.rsplit("/", 1)[-1] else ops_img
+        if not out.get("DOKIMASIA_OPERATOR_IMAGE") and ops_repo and ops_repo not in ("ghcr.io/rvleij/dokimasia", "ghcr.io/rvleij/dokimasia-attested"):
+            out["DOKIMASIA_OPERATOR_IMAGE"] = ops_img
+
+    ext_c = by_svc.get("attachment-extractor")
+    if ext_c:
+        ext_img = str((ext_c.get("Config") or {}).get("Image") or "").strip()
+        ext_repo = ext_img.rsplit(":", 1)[0] if ":" in ext_img.rsplit("/", 1)[-1] else ext_img
+        if not out.get("DOKIMASIA_EXTRACTOR_IMAGE") and ext_repo and ext_repo != "ghcr.io/rvleij/dokimasia-extractor":
+            out["DOKIMASIA_EXTRACTOR_IMAGE"] = ext_img
+
+    cfg_holder = ops_c or app
+    if cfg_holder:
+        for m in cfg_holder.get("Mounts") or []:
+            if isinstance(m, dict) and m.get("Type") == "bind" and m.get("Destination") == "/config":
+                cfg_src = str(m.get("Source") or "").strip()
+                default_cfg = str(Path(compose_wd) / "config") if compose_wd else ""
+                if cfg_src and cfg_src != default_cfg and not out.get("DOKIMASIA_CONFIG_DIR"):
+                    out["DOKIMASIA_CONFIG_DIR"] = cfg_src
+                break
+
+    portal_c = by_svc.get("portal") or by_svc.get("cards")
+    if portal_c:
+        bindings = ((portal_c.get("HostConfig") or {}).get("PortBindings") or {}).get("8793/tcp") or []
+        if bindings and isinstance(bindings[0], dict) and not out.get("DOKIMASIA_PORTAL_PORT"):
+            hp = str(bindings[0].get("HostPort") or "").strip()
+            if hp.isdigit():
+                out["DOKIMASIA_PORTAL_PORT"] = hp
+        pcmd = [str(x) for x in ((portal_c.get("Config") or {}).get("Cmd") or [])]
+        if not out.get("DOKIMASIA_PORTAL_BIND") and "--bind" in pcmd:
+            b_idx = pcmd.index("--bind")
+            if b_idx + 1 < len(pcmd) and pcmd[b_idx + 1]:
+                out["DOKIMASIA_PORTAL_BIND"] = pcmd[b_idx + 1]
+
+    status_c = by_svc.get("status")
+    if status_c:
+        bindings = ((status_c.get("HostConfig") or {}).get("PortBindings") or {}).get("8794/tcp") or []
+        if bindings and isinstance(bindings[0], dict) and not out.get("DOKIMASIA_STATUS_PORT"):
+            hp = str(bindings[0].get("HostPort") or "").strip()
+            if hp.isdigit():
+                out["DOKIMASIA_STATUS_PORT"] = hp
+
+    return out
+
+
+def _restore_compose_tags(
+    service_image_refs: dict[str, str],
+    previous_images: dict[str, str],
+    target_services: list[str],
+    *,
+    pulled_refs: set[str] | None = None,
+) -> tuple[bool, bool]:
+    """Re-tag uniform local Compose image refs back to previous image IDs.
+
+    Returns `(uniform, all_tagged_ok)`.
+    """
+    ref_to_prev_ids: dict[str, set[str]] = {}
+    for svc in target_services:
+        ref = service_image_refs.get(svc, "")
+        if not ref or (pulled_refs is not None and ref not in pulled_refs):
+            continue
+        prev_id = previous_images.get(svc, "")
+        ref_to_prev_ids.setdefault(ref, set())
+        if prev_id:
+            ref_to_prev_ids[ref].add(prev_id)
+    if not ref_to_prev_ids:
+        return True, True
+    uniform = all(len(ids) == 1 for ids in ref_to_prev_ids.values())
+    if not uniform:
+        return False, False
+    all_ok = True
+    for ref, ids in ref_to_prev_ids.items():
+        prev_id = next(iter(ids))
+        t_proc = _run_cmd(["docker", "tag", prev_id, ref], timeout=30, check=False)
+        if t_proc.returncode != 0:
+            all_ok = False
+    return True, all_ok
+
+
 def apply_compose_update(
     *,
     target_sha: str,
@@ -2018,12 +2361,13 @@ def apply_compose_update(
         if not previous_images:
             raise MisconfiguredError("no updatable application services found in Compose project")
 
+        compose_env = _infer_compose_env(insp, compose_wd)
         base_cmd = _compose_base_cmd(
             compose_project, compose_wd, compose_files, profiles=tuple(sorted(active_profiles))
         )
 
         # 2. Parse rendered Compose config in memory only (NEVER log or persist output: contains env_file values).
-        cfg_proc = _run_cmd([*base_cmd, "config", "--format", "json"], timeout=30, check=False)
+        cfg_proc = _run_cmd([*base_cmd, "config", "--format", "json"], timeout=30, check=False, env=compose_env)
         if cfg_proc.returncode != 0:
             err = (cfg_proc.stderr or "").lower()
             if "permission denied" in err or "no such file" in err:
@@ -2057,20 +2401,26 @@ def apply_compose_update(
 
         # 3. Pull unique candidate images and verify their revision label == target_sha.
         pulled_ids: dict[str, str] = {}
+        pulled_refs: set[str] = set()
         for img_ref in sorted(set(service_image_refs.values())):
+            pulled_refs.add(img_ref)
             p_proc = _run_cmd(["docker", "pull", img_ref], timeout=600, check=False)
             if p_proc.returncode != 0:
+                _restore_compose_tags(service_image_refs, previous_images, target_services, pulled_refs=pulled_refs)
                 raise RegistryError(f"docker pull failed for {img_ref}")
             ins_proc = _run_cmd(["docker", "image", "inspect", img_ref], timeout=15, check=False)
             if ins_proc.returncode != 0:
+                _restore_compose_tags(service_image_refs, previous_images, target_services, pulled_refs=pulled_refs)
                 raise PermanentUpdateError(f"failed to inspect pulled image {img_ref}")
             try:
                 img_data = json.loads(ins_proc.stdout)[0]
                 rev = str(((img_data.get("Config") or {}).get("Labels") or {}).get("org.opencontainers.image.revision") or "").strip().lower()
                 img_id = str(img_data["Id"])
             except (ValueError, IndexError, KeyError, TypeError) as exc:
+                _restore_compose_tags(service_image_refs, previous_images, target_services, pulled_refs=pulled_refs)
                 raise PermanentUpdateError(f"unexpected inspect output for pulled image {img_ref}") from exc
             if rev != target_sha:
+                _restore_compose_tags(service_image_refs, previous_images, target_services, pulled_refs=pulled_refs)
                 raise RegistryError(f"pulled {img_ref} revision {rev[:7] or 'missing'} != target {target_sha[:7]}")
             pulled_ids[img_ref] = img_id
 
@@ -2089,17 +2439,18 @@ def apply_compose_update(
         # 5. Run one-shot migrate, then recreate application services (--no-deps, never touching postgres).
         mig_proc = _run_cmd(
             [*base_cmd, "run", "--rm", "-e", f"DOKIMASIA_MIGRATE_COMMIT={target_sha}", "migrate"],
-            timeout=180, check=False,
+            timeout=180, check=False, env=compose_env,
         )
         if mig_proc.returncode != 0:
             pg_container = _discover_postgres_container(compose_project=compose_project)
-            pg_user = str(os.environ.get("PGUSER", "dokimasia") or "dokimasia").strip()
-            pg_db = str(os.environ.get("PGDATABASE", "dokimasia") or "dokimasia").strip()
+            pg_user = str(compose_env.get("PGUSER", os.environ.get("PGUSER", "dokimasia")) or "dokimasia").strip()
+            pg_db = str(compose_env.get("PGDATABASE", os.environ.get("PGDATABASE", "dokimasia")) or "dokimasia").strip()
             db_ver_after = _query_db_migration_version(pg_container, pg_user=pg_user, pg_db=pg_db)
             reason = f"migrate failed (rc={mig_proc.returncode})"
             status = "failed"
             event = "failed"
             if db_ver_after == db_ver_before:
+                _restore_compose_tags(service_image_refs, previous_images, target_services)
                 reason = "pre-start migrate failed; existing containers untouched"
             _record_outcome(
                 status=status,
@@ -2124,65 +2475,28 @@ def apply_compose_update(
 
         up_proc = _run_cmd(
             [*base_cmd, "up", "-d", "--no-deps", "--pull", "never", *target_services],
-            timeout=600, check=False,
+            timeout=600, check=False, env=compose_env,
         )
-        new_ps = _run_cmd(
-            [
-                "docker", "ps", "-aq", "--no-trunc",
-                "--filter", f"label=com.docker.compose.project={compose_project}",
-            ],
-            timeout=15, check=False,
-        )
-        new_cids: list[str] = []
-        raw_cids = [ln.strip() for ln in new_ps.stdout.splitlines() if ln.strip()] if new_ps.returncode == 0 else []
-        if raw_cids:
-            new_insp = _run_cmd(["docker", "inspect", *raw_cids], timeout=20, check=False)
-            if new_insp.returncode == 0 and new_insp.stdout.strip().startswith("["):
-                try:
-                    raw_new = json.loads(new_insp.stdout)
-                except ValueError:
-                    raw_new = []
-                if isinstance(raw_new, list):
-                    for item in raw_new:
-                        if not isinstance(item, dict):
-                            continue
-                        svc = str(((item.get("Config") or {}).get("Labels") or {}).get("com.docker.compose.service") or "")
-                        cid = str(item.get("Id") or "").strip()
-                        if svc in expected_svc_image_ids and cid:
-                            new_cids.append(cid)
+        new_cids = _collect_service_cids(compose_project, expected_svc_image_ids)
 
         healthy_ok = (
             up_proc.returncode == 0
             and len(new_cids) == len(target_services)
             and _wait_compose_services_healthy(new_cids, expected_images=expected_svc_image_ids, timeout_s=180)
         )
-        ver_proc = _run_cmd([*base_cmd, "run", "--rm", "migrate", "--verify"], timeout=60, check=False) if healthy_ok else None
+        ver_proc = _run_cmd([*base_cmd, "run", "--rm", "migrate", "--verify"], timeout=60, check=False, env=compose_env) if healthy_ok else None
         if not healthy_ok or (ver_proc is not None and ver_proc.returncode != 0):
             pg_container = _discover_postgres_container(compose_project=compose_project)
-            pg_user = str(os.environ.get("PGUSER", "dokimasia") or "dokimasia").strip()
-            pg_db = str(os.environ.get("PGDATABASE", "dokimasia") or "dokimasia").strip()
+            pg_user = str(compose_env.get("PGUSER", os.environ.get("PGUSER", "dokimasia")) or "dokimasia").strip()
+            pg_db = str(compose_env.get("PGDATABASE", os.environ.get("PGDATABASE", "dokimasia")) or "dokimasia").strip()
             db_ver_after = _query_db_migration_version(pg_container, pg_user=pg_user, pg_db=pg_db)
             if db_ver_after == db_ver_before:
-                ref_to_prev_ids: dict[str, set[str]] = {}
-                for svc in target_services:
-                    ref = service_image_refs[svc]
-                    prev_id = previous_images.get(svc, "")
-                    ref_to_prev_ids.setdefault(ref, set())
-                    if prev_id:
-                        ref_to_prev_ids[ref].add(prev_id)
-                uniform = bool(ref_to_prev_ids) and all(len(ids) == 1 for ids in ref_to_prev_ids.values())
+                uniform, tag_ok = _restore_compose_tags(service_image_refs, previous_images, target_services)
                 if uniform:
-                    tag_ok = True
-                    for ref, ids in ref_to_prev_ids.items():
-                        prev_id = next(iter(ids))
-                        t_proc = _run_cmd(["docker", "tag", prev_id, ref], timeout=30, check=False)
-                        if t_proc.returncode != 0:
-                            tag_ok = False
-                            break
                     if tag_ok:
                         rb_proc = _run_cmd(
                             [*base_cmd, "up", "-d", "--no-deps", "--pull", "never", "--force-recreate", *target_services],
-                            timeout=600, check=False,
+                            timeout=600, check=False, env=compose_env,
                         )
                     else:
                         rb_proc = subprocess.CompletedProcess(["docker", "tag"], returncode=1)
@@ -2194,14 +2508,21 @@ def apply_compose_update(
                     )
                     rb_proc = _run_cmd(
                         [*base_cmd, "-f", str(rb_override), "up", "-d", "--no-deps", "--pull", "never", "--force-recreate", *target_services],
-                        timeout=600, check=False,
+                        timeout=600, check=False, env=compose_env,
                     )
+                rb_healthy = False
+                if rb_proc.returncode == 0:
+                    rb_cids = _collect_service_cids(compose_project, target_services)
+                    if len(rb_cids) == len(target_services):
+                        rb_healthy = _wait_compose_services_healthy(
+                            rb_cids, expected_images=previous_images, timeout_s=120
+                        )
                 reason = (
                     "post-update health check failed; previous images restored"
-                    if rb_proc.returncode == 0
+                    if rb_healthy
                     else "post-update health check failed; rollback incomplete"
                 )
-                event = "rolled_back" if rb_proc.returncode == 0 else "failed"
+                event = "rolled_back" if rb_healthy else "failed"
             else:
                 reason = "post-migration verification failed; schema migrated so rollback skipped"
                 event = "failed"
@@ -2248,16 +2569,17 @@ def apply_compose_update(
 
 def clear_blocked(*, now: float | None = None) -> dict:
     ts = time.time() if now is None else float(now)
-    state = _read_json_dict(state_path())
-    state["blocked_shas"] = {}
-    state.pop("blocked_sha", None)
-    state.pop("blocked_reason", None)
-    if state.get("status") in ("blocked", "failed", "misconfigured"):
-        state["status"] = "idle"
-    state["checked_at"] = ts
-    state["last_result"] = "blocked SHAs cleared by operator"
-    _atomic_json(state_path(), state)
-    return state
+    with _state_lock():
+        state = _read_json_dict(state_path())
+        state["blocked_shas"] = {}
+        state.pop("blocked_sha", None)
+        state.pop("blocked_reason", None)
+        if state.get("status") in ("blocked", "failed", "misconfigured"):
+            state["status"] = "idle"
+        state["checked_at"] = ts
+        state["last_result"] = "blocked SHAs cleared by operator"
+        _atomic_json(state_path(), state)
+        return state
 
 
 def run_tick(*, now: float | None = None, http_get=None) -> tuple[int, dict]:
@@ -2279,7 +2601,8 @@ def run_tick(*, now: float | None = None, http_get=None) -> tuple[int, dict]:
         return 0, {"status": "disabled"}
 
     if had_outbox:
-        prev = _read_json_dict(state_path())
+        with _state_lock():
+            prev = _read_json_dict(state_path())
         last_chk = prev.get("checked_at")
         if isinstance(last_chk, (int, float)) and 0 <= ts - float(last_chk) < cfg.check_interval_minutes * 60:
             return 0, prev
@@ -2297,8 +2620,11 @@ def run_tick(*, now: float | None = None, http_get=None) -> tuple[int, dict]:
                     sha=cand_sha,
                     now=ts,
                 )
-                state["last_notified_sha"] = cand_sha
-                _atomic_json(state_path(), state)
+                with _state_lock():
+                    latest = _read_json_dict(state_path()) or dict(state)
+                    latest["last_notified_sha"] = cand_sha
+                    _atomic_json(state_path(), latest)
+                    state = latest
             _sent, remaining = flush_notification_outbox(inst=inst)
         elif cfg.mode == "apply":
             state = spawn_updater(state, cfg, now=ts)
@@ -2378,7 +2704,12 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(res, sort_keys=True))
             return 0
         except (MisconfiguredError, BackupError, RegistryError) as exc:
-            status = "misconfigured" if isinstance(exc, MisconfiguredError) else "error"
+            if isinstance(exc, MisconfiguredError):
+                status = "misconfigured"
+            elif isinstance(exc, BackupError):
+                status = "failed"
+            else:
+                status = "error"
             res = _record_outcome(
                 status=status,
                 channel=args.channel,
@@ -2399,8 +2730,10 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(res, sort_keys=True), file=sys.stderr)
             return 1
         except PermanentUpdateError as exc:
-            cur_state = _read_json_dict(state_path())
-            if _SHA40_RE.fullmatch(args.target_sha) and args.target_sha not in _blocked_shas(cur_state):
+            with _state_lock():
+                cur_state = _read_json_dict(state_path())
+            already_blocked = _SHA40_RE.fullmatch(args.target_sha) and args.target_sha in _blocked_shas(cur_state)
+            if _SHA40_RE.fullmatch(args.target_sha) and not already_blocked:
                 _record_outcome(
                     status="blocked",
                     channel=args.channel,

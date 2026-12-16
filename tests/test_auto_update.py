@@ -423,6 +423,14 @@ class RegistryClientTests(AutoUpdateTestBase):
                     allow_blob_redirects=True,
                 )
 
+    def test_strict_opener_disables_proxy_handlers(self):
+        import urllib.request
+        with mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://127.0.0.1:9999"}):
+            default_proxies = [h for h in urllib.request.build_opener().handlers if isinstance(h, urllib.request.ProxyHandler)]
+            self.assertTrue(default_proxies)
+            strict_proxies = [h for h in au._STRICT_OPENER.handlers if isinstance(h, urllib.request.ProxyHandler)]
+            self.assertTrue(strict_proxies == [] or all(h.proxies == {} for h in strict_proxies))
+
 
 class CheckForUpdateTests(AutoUpdateTestBase):
     def test_channel_tags_up_to_date_no_downgrade_settle_extractor_and_breaker(self):
@@ -537,6 +545,74 @@ class CheckForUpdateTests(AutoUpdateTestBase):
         cleared = au.clear_blocked(now=now + 5)
         self.assertEqual(cleared["blocked_shas"], {})
         self.assertNotIn("blocked_sha", cleared)
+
+    def test_concurrent_check_preserves_blocked_shas_and_updater_outcome(self):
+        import datetime as dt
+        now = 1800001000.0
+        iso_old = dt.datetime.fromtimestamp(now - 300, dt.timezone.utc).isoformat().replace("+00:00", "Z")
+        cfg = inst.AutoUpdateCfg(enabled=True, channel="releases", mode="apply", settle_seconds=0)
+
+        # 1. Simulate detached updater blocking SHA_B while check_for_update is waiting on registry HTTP.
+        base_getter_b = _fake_registry_http(repos={
+            "rvleij/dokimasia": {
+                "latest": {"tag": "latest", "digest": DIGEST_IDX, "arch_digest": DIGEST_AMD64, "sha": SHA_B, "version": "2099.1.0", "created": iso_old},
+            }
+        })
+        triggered = {"done": False}
+
+        def racy_block_http(url, **kwargs):
+            if not triggered["done"]:
+                triggered["done"] = True
+                au._record_outcome(
+                    status="blocked",
+                    channel="releases",
+                    deployment_mode="compose",
+                    target_sha=SHA_B,
+                    target_version="2099.1.0",
+                    last_result="concurrent fail",
+                    block_sha=True,
+                    block_reason="concurrent fail",
+                    now=now - 1,
+                )
+            return base_getter_b(url, **kwargs)
+
+        with mock.patch.dict(os.environ, {"DOKIMASIA_BUILD_REVISION": SHA_A}), \
+             mock.patch("dokimasia.auto_update._docker_available", return_value=False):
+            st_racy = au.check_for_update(cfg, now=now, http_get=racy_block_http)
+        self.assertEqual(st_racy["status"], "blocked")
+        self.assertIn(SHA_B, st_racy["blocked_shas"])
+        persisted = json.loads(au.state_path().read_text(encoding="utf-8"))
+        self.assertIn(SHA_B, persisted["blocked_shas"])
+
+        # 2. Simulate detached updater completing cutover to SHA_C mid-check.
+        base_getter_c = _fake_registry_http(repos={
+            "rvleij/dokimasia": {
+                "latest": {"tag": "latest", "digest": "sha256:" + "7" * 64, "amd64_digest": DIGEST_AMD64, "arch_digest": DIGEST_AMD64, "sha": SHA_C, "version": "2099.2.0", "created": iso_old},
+            }
+        })
+        triggered2 = {"done": False}
+
+        def racy_update_http(url, **kwargs):
+            if not triggered2["done"]:
+                triggered2["done"] = True
+                au._record_outcome(
+                    status="updated",
+                    channel="releases",
+                    deployment_mode="compose",
+                    target_sha=SHA_C,
+                    target_version="2099.2.0",
+                    last_result="updated cleanly",
+                    clear_blocked=True,
+                    now=now + 10,
+                )
+            return base_getter_c(url, **kwargs)
+
+        with mock.patch.dict(os.environ, {"DOKIMASIA_BUILD_REVISION": SHA_A}), \
+             mock.patch("dokimasia.auto_update._docker_available", return_value=False):
+            st_upd = au.check_for_update(cfg, now=now, http_get=racy_update_http)
+        self.assertEqual(st_upd["status"], "updated")
+        self.assertEqual(st_upd["current_sha"], SHA_C)
+        self.assertEqual(st_upd["blocked_shas"], {})
 
 
 class NotificationAndOutboxTests(AutoUpdateTestBase):
@@ -748,6 +824,10 @@ class DetachedSpawnerTests(AutoUpdateTestBase):
         env_with_secrets = {
             "DOKIMASIA_INSTANCE_CONFIG": "/config/instance.toml",
             "DOKIMASIA_STATE_DIR": "/state",
+            "DOCKER_GID": "994",
+            "DOKIMASIA_ATTACHMENT_EXTRACTION": "1",
+            "DOKIMASIA_IMAGE_TAG": "edge",
+            "DOKIMASIA_PORTAL_ENV_FILE": "/srv/secrets/portal.env",
             "PGPASSWORD": "super-secret-pg-password",
             "OPENAI_API_KEY": "sk-secret",
             "CARD_SECRET": "hex-card-secret",
@@ -771,6 +851,11 @@ class DetachedSpawnerTests(AutoUpdateTestBase):
         self.assertIn("ALL", cmd)
         self.assertIn("no-new-privileges:true", cmd)
         self.assertIn("org.dokimasia.role=auto-updater", cmd)
+        # Non-secret Compose interpolation vars and external env_file mount preserved
+        self.assertIn("DOCKER_GID=994", cmd)
+        self.assertIn("DOKIMASIA_ATTACHMENT_EXTRACTION=1", cmd)
+        self.assertIn("DOKIMASIA_IMAGE_TAG=edge", cmd)
+        self.assertTrue(any("source=/srv/secrets/portal.env,target=/srv/secrets/portal.env,readonly" in arg for arg in cmd))
         # Never leaks any secrets in docker run command/env
         for sec in ("super-secret", "sk-secret", "hex-card-secret", "imap-secret", "matrix-secret", "PGPASSWORD", "OPENAI_API_KEY"):
             self.assertNotIn(sec, joined)
@@ -897,13 +982,18 @@ class AttestedUpdateTests(AutoUpdateTestBase):
 
         # 3. Happy path executes backup -> merge --ff-only -> deploy -> migrate -> verify -> integrity check
         seq: list[str] = []
+        captured_envs: list[dict] = []
+        captured_cmds: list[list[str]] = []
 
         def fake_run_happy(cmd, **kwargs):
+            captured_cmds.append(cmd)
             if len(cmd) >= 3 and Path(cmd[1]).name == "dokimasia-deploy.py":
                 seq.append(f"deploy:{cmd[2]}")
                 return _completed(cmd, rc=0)
             if len(cmd) >= 4 and Path(cmd[1]).name == "dokimasia-release-train.py":
                 seq.append("release-train:pull")
+                if isinstance(kwargs.get("env"), dict):
+                    captured_envs.append(dict(kwargs["env"]))
                 return _completed(cmd, rc=0, stdout=json.dumps({"tag": f"dokimasia:deploy-20261215-{new_sha[:7]}"}))
             if len(cmd) >= 4 and cmd[0] == "git" and cmd[3] == "fetch":
                 seq.append("git:fetch")
@@ -911,7 +1001,7 @@ class AttestedUpdateTests(AutoUpdateTestBase):
             if len(cmd) >= 4 and cmd[0] == "git" and cmd[3] == "merge":
                 seq.append("git:merge")
                 return real_run(cmd, **kwargs)
-            if cmd[:4] == ["docker", "exec", "dokimasia-ops", "python3"]:
+            if cmd[:2] == ["docker", "exec"] and "dokimasia.integrity" in cmd:
                 seq.append("integrity:check")
                 return _completed(cmd, rc=0, stdout=json.dumps({"verdict": "ok"}))
             return real_run(cmd, **kwargs)
@@ -928,6 +1018,45 @@ class AttestedUpdateTests(AutoUpdateTestBase):
             seq,
             ["deploy:verify", "git:fetch", "release-train:pull", "git:merge", "deploy:deploy", "deploy:migrate", "deploy:verify", "integrity:check"],
         )
+        self.assertTrue(captured_envs)
+        p_env = captured_envs[0]
+        resolved_root = str(self.watch_root.resolve())
+        self.assertEqual(p_env.get("DOKIMASIA_HEALTH_SOURCE_ROOT"), resolved_root)
+        cnt = int(p_env.get("GIT_CONFIG_COUNT", "0"))
+        self.assertTrue(
+            any(
+                p_env.get(f"GIT_CONFIG_KEY_{i}") == "safe.directory"
+                and p_env.get(f"GIT_CONFIG_VALUE_{i}") == resolved_root
+                for i in range(cnt)
+            )
+        )
+        integ_cmd = next(c for c in captured_cmds if c[:2] == ["docker", "exec"] and "dokimasia.integrity" in c)
+        self.assertIn(f"DOKIMASIA_HEALTH_SOURCE_ROOT={resolved_root}", integ_cmd)
+
+    def test_unwritable_changed_working_tree_dir_raises_misconfigured_before_pull(self):
+        old_sha, new_sha = self._init_git_repo()
+        cfg = inst.AutoUpdateCfg(enabled=True, channel="releases", mode="apply")
+        (self.cfg_dir / "deployed.json").write_text(json.dumps({"commit": old_sha, "image_id": DIGEST_IDX}), encoding="utf-8")
+        sql_dir = self.watch_root / "deploy" / "sql"
+        os.chmod(sql_dir, 0o555)
+        self.addCleanup(lambda: sql_dir.exists() and os.chmod(sql_dir, 0o755))
+        real_run = au._run_cmd
+
+        def fake_run(cmd, **kwargs):
+            if len(cmd) >= 3 and Path(cmd[1]).name == "dokimasia-deploy.py" and cmd[2] == "verify":
+                return _completed(cmd, rc=0)
+            if len(cmd) >= 4 and cmd[0] == "git" and cmd[3] == "fetch":
+                return _completed(cmd, rc=0)
+            if len(cmd) >= 4 and Path(cmd[1]).name == "dokimasia-release-train.py":
+                raise AssertionError("release-train pull must not execute when working-tree target dir is unwritable")
+            return real_run(cmd, **kwargs)
+
+        with mock.patch("dokimasia.auto_update._run_cmd", side_effect=fake_run):
+            with self.assertRaises(au.MisconfiguredError):
+                au.apply_attested_update(
+                    target_sha=new_sha, target_version="2026.5.2", channel="releases",
+                    app_ref=f"ghcr.io/rvleij/dokimasia-attested:sha-{new_sha}", cfg=cfg,
+                )
 
 
 class ComposeUpdateTests(AutoUpdateTestBase):
@@ -1003,26 +1132,38 @@ class ComposeUpdateTests(AutoUpdateTestBase):
                     tag_calls.append(cmd)
                 return _completed(cmd, rc=0)
             if "up" in cmd and "--force-recreate" in cmd:
+                base_run.stage = "rolled_back"
                 return _completed(cmd, rc=0)
             raise AssertionError(f"unexpected cmd: {cmd}")
 
-        # 1. Pulled revision != target_sha -> RegistryError (does not block SHA)
+        # Wrap inspect to return previous images once rolled_back stage is reached
+        def smart_run(cmd, *, rev_app=SHA_B, tag_calls=None):
+            if cmd[:2] == ["docker", "inspect"] and "cid-app" in cmd and base_run.stage == "rolled_back":
+                return _completed(cmd, stdout=json.dumps([
+                    {"Id": "cid-app", "Image": prev_app, "Config": {"Labels": {"com.docker.compose.service": "dokimasia"}}},
+                    {"Id": "cid-ops", "Image": prev_ops, "Config": {"Labels": {"com.docker.compose.service": "ops"}}},
+                ]))
+            return base_run(cmd, rev_app=rev_app, tag_calls=tag_calls)
+
+        # 1. Pulled revision != target_sha -> RegistryError restores pulled tags & never blocks SHA
         base_run.stage = "initial"
-        with mock.patch("dokimasia.auto_update._run_cmd", side_effect=lambda c, **kw: base_run(c, rev_app=SHA_A)):
+        rev_tag_calls: list[list[str]] = []
+        with mock.patch("dokimasia.auto_update._run_cmd", side_effect=lambda c, **kw: smart_run(c, rev_app=SHA_A, tag_calls=rev_tag_calls)):
             with self.assertRaises(au.RegistryError):
                 au.apply_compose_update(
                     target_sha=SHA_B, target_version="2026.5.2", channel="releases",
                     compose_project="dokimasia", compose_wd="/srv/dokimasia",
                     compose_files=["/srv/dokimasia/compose.yaml"], cfg=cfg,
                 )
+        self.assertTrue(rev_tag_calls)
 
-        # 2. Pre-migration health failure -> uniform docker tag rollback (no temp -f file)
+        # 2. Pre-migration health failure -> uniform docker tag rollback + post-rollback health check
         base_run.stage = "initial"
         tag_calls: list[list[str]] = []
-        with mock.patch("dokimasia.auto_update._run_cmd", side_effect=lambda c, **kw: base_run(c, tag_calls=tag_calls)), \
+        with mock.patch("dokimasia.auto_update._run_cmd", side_effect=lambda c, **kw: smart_run(c, tag_calls=tag_calls)), \
              mock.patch("dokimasia.auto_update._highest_migration_in_image", return_value=2), \
              mock.patch("dokimasia.auto_update.backup_database_if_migrating", return_value=("pre-update-c.dump", 1)), \
-             mock.patch("dokimasia.auto_update._wait_compose_services_healthy", return_value=False), \
+             mock.patch("dokimasia.auto_update._wait_compose_services_healthy", side_effect=[False, True]), \
              mock.patch("dokimasia.auto_update._discover_postgres_container", return_value="pg1"), \
              mock.patch("dokimasia.auto_update._query_db_migration_version", return_value=1):
             with self.assertRaises(au.PermanentUpdateError):
@@ -1037,10 +1178,29 @@ class ComposeUpdateTests(AutoUpdateTestBase):
         self.assertEqual(st_pre["status"], "blocked")
         self.assertIn(SHA_B, st_pre["blocked_shas"])
 
+        # 2b. Unhealthy restored containers report rollback incomplete (status='failed')
+        au.clear_blocked()
+        base_run.stage = "initial"
+        with mock.patch("dokimasia.auto_update._run_cmd", side_effect=lambda c, **kw: smart_run(c)), \
+             mock.patch("dokimasia.auto_update._highest_migration_in_image", return_value=2), \
+             mock.patch("dokimasia.auto_update.backup_database_if_migrating", return_value=("pre-update-c1b.dump", 1)), \
+             mock.patch("dokimasia.auto_update._wait_compose_services_healthy", side_effect=[False, False]), \
+             mock.patch("dokimasia.auto_update._discover_postgres_container", return_value="pg1"), \
+             mock.patch("dokimasia.auto_update._query_db_migration_version", return_value=1):
+            with self.assertRaises(au.PermanentUpdateError) as cm_rb:
+                au.apply_compose_update(
+                    target_sha=SHA_B, target_version="2026.5.2", channel="releases",
+                    compose_project="dokimasia", compose_wd="/srv/dokimasia",
+                    compose_files=["/srv/dokimasia/compose.yaml"], cfg=cfg,
+                )
+        self.assertIn("rollback incomplete", str(cm_rb.exception))
+        st_incomplete = json.loads(au.state_path().read_text(encoding="utf-8"))
+        self.assertEqual(st_incomplete["status"], "failed")
+
         # 3. Post-migration failure does NOT roll back containers and records failed + blocks SHA
         base_run.stage = "initial"
         post_tag_calls: list[list[str]] = []
-        with mock.patch("dokimasia.auto_update._run_cmd", side_effect=lambda c, **kw: base_run(c, rev_app=SHA_C, tag_calls=post_tag_calls)), \
+        with mock.patch("dokimasia.auto_update._run_cmd", side_effect=lambda c, **kw: smart_run(c, rev_app=SHA_C, tag_calls=post_tag_calls)), \
              mock.patch("dokimasia.auto_update._highest_migration_in_image", return_value=2), \
              mock.patch("dokimasia.auto_update.backup_database_if_migrating", return_value=("pre-update-c2.dump", 1)), \
              mock.patch("dokimasia.auto_update._wait_compose_services_healthy", return_value=False), \
@@ -1057,7 +1217,7 @@ class ComposeUpdateTests(AutoUpdateTestBase):
         self.assertEqual(st_post["status"], "failed")
         self.assertIn(SHA_C, st_post["blocked_shas"])
 
-        # 4. --run-detached never blocks SHA on MisconfiguredError, blocks SHA on PermanentUpdateError
+        # 4. --run-detached never blocks SHA on MisconfiguredError or BackupError, blocks on PermanentUpdateError
         au.clear_blocked()
         err_buf = io.StringIO()
         with mock.patch("dokimasia.auto_update.apply_compose_update", side_effect=au.MisconfiguredError("bad mount")), \
@@ -1068,6 +1228,15 @@ class ComposeUpdateTests(AutoUpdateTestBase):
         self.assertEqual(st_misc["status"], "misconfigured")
         self.assertEqual(st_misc["blocked_shas"], {})
 
+        err_buf_bk = io.StringIO()
+        with mock.patch("dokimasia.auto_update.apply_compose_update", side_effect=au.BackupError("pg_dump failed")), \
+             mock.patch("sys.stderr", err_buf_bk):
+            rc_bk = au.main(["--run-detached", "--track", "compose", "--target-sha", SHA_A, "--channel", "releases"])
+        self.assertEqual(rc_bk, 1)
+        st_bk = json.loads(au.state_path().read_text(encoding="utf-8"))
+        self.assertEqual(st_bk["status"], "failed")
+        self.assertEqual(st_bk["blocked_shas"], {})
+
         err_buf2 = io.StringIO()
         with mock.patch("dokimasia.auto_update.apply_compose_update", side_effect=au.PermanentUpdateError("boom")), \
              mock.patch("sys.stderr", err_buf2):
@@ -1076,6 +1245,108 @@ class ComposeUpdateTests(AutoUpdateTestBase):
         st_perm = json.loads(au.state_path().read_text(encoding="utf-8"))
         self.assertEqual(st_perm["status"], "blocked")
         self.assertIn(SHA_A, st_perm["blocked_shas"])
+
+    def test_compose_update_infers_live_container_env_and_restores_tags_on_pre_migrate_fail(self):
+        cfg = inst.AutoUpdateCfg(enabled=True, channel="edge", mode="apply")
+        prev_app = "sha256:" + "5" * 64
+        prev_ops = "sha256:" + "6" * 64
+        prev_ext = "sha256:" + "a" * 64
+        new_id = "sha256:" + "7" * 64
+        captured_compose_envs: list[dict] = []
+        tag_calls: list[list[str]] = []
+
+        live_inspect = [
+            {
+                "Id": "cid-app",
+                "Image": prev_app,
+                "Config": {
+                    "Image": "ghcr.io/rvleij/dokimasia:edge",
+                    "Env": ["DOKIMASIA_ATTACHMENT_EXTRACTION=1", "PGUSER=customuser", "DOKIMASIA_CONFIG_DIR=/config"],
+                    "Labels": {"com.docker.compose.service": "dokimasia"},
+                },
+            },
+            {
+                "Id": "cid-ops",
+                "Image": prev_ops,
+                "Config": {
+                    "Image": "ghcr.io/rvleij/dokimasia-attested:edge",
+                    "Labels": {"com.docker.compose.service": "ops"},
+                },
+                "HostConfig": {"GroupAdd": ["994"]},
+                "Mounts": [{"Type": "bind", "Source": "/srv/dokimasia/config", "Destination": "/config", "RW": False}],
+            },
+            {
+                "Id": "cid-ext",
+                "Image": prev_ext,
+                "Config": {
+                    "Image": "ghcr.io/rvleij/dokimasia-extractor:edge",
+                    "Labels": {"com.docker.compose.service": "attachment-extractor"},
+                },
+            },
+            {
+                "Id": "cid-portal",
+                "Image": prev_app,
+                "Config": {
+                    "Image": "ghcr.io/rvleij/dokimasia:edge",
+                    "Cmd": ["--bind", "127.0.0.1", "--port", "8793"],
+                    "Labels": {"com.docker.compose.service": "portal"},
+                },
+                "HostConfig": {"PortBindings": {"8793/tcp": [{"HostPort": "9873"}]}},
+            },
+        ]
+
+        def fake_run(cmd, **kwargs):
+            if cmd[:2] == ["docker", "ps"]:
+                return _completed(cmd, stdout="cid-app\ncid-ops\ncid-ext\ncid-portal\n")
+            if cmd[:2] == ["docker", "inspect"]:
+                return _completed(cmd, stdout=json.dumps(live_inspect))
+            if "config" in cmd and "--format" in cmd:
+                captured_compose_envs.append(dict(kwargs.get("env") or {}))
+                return _completed(cmd, stdout=json.dumps({
+                    "services": {
+                        "dokimasia": {"image": "ghcr.io/rvleij/dokimasia:edge"},
+                        "ops": {"image": "ghcr.io/rvleij/dokimasia-attested:edge"},
+                        "attachment-extractor": {"image": "ghcr.io/rvleij/dokimasia-extractor:edge"},
+                        "portal": {"image": "ghcr.io/rvleij/dokimasia:edge"},
+                        "migrate": {"image": "ghcr.io/rvleij/dokimasia:edge"},
+                    }
+                }))
+            if cmd[:2] == ["docker", "pull"]:
+                return _completed(cmd, rc=0)
+            if cmd[:3] == ["docker", "image", "inspect"]:
+                return _completed(cmd, stdout=json.dumps([{"Id": new_id, "Config": {"Labels": {"org.opencontainers.image.revision": SHA_B}}}]))
+            if "migrate" in cmd:
+                captured_compose_envs.append(dict(kwargs.get("env") or {}))
+                return _completed(cmd, rc=1, stderr="migrate failed early")
+            if cmd[:2] == ["docker", "tag"]:
+                tag_calls.append(cmd)
+                return _completed(cmd, rc=0)
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        with mock.patch.dict(os.environ, {"DOKIMASIA_CONFIG_DIR": "/config", "DOKIMASIA_PORTAL_PORT": ""}), \
+             mock.patch("dokimasia.auto_update._run_cmd", side_effect=fake_run), \
+             mock.patch("dokimasia.auto_update._highest_migration_in_image", return_value=2), \
+             mock.patch("dokimasia.auto_update.backup_database_if_migrating", return_value=("pre-update-d.dump", 1)), \
+             mock.patch("dokimasia.auto_update._discover_postgres_container", return_value="pg1"), \
+             mock.patch("dokimasia.auto_update._query_db_migration_version", return_value=1):
+            with self.assertRaises(au.PermanentUpdateError):
+                au.apply_compose_update(
+                    target_sha=SHA_B, target_version="2099.1.0", channel="edge",
+                    compose_project="dokimasia", compose_wd="/srv/dokimasia",
+                    compose_files=["/srv/dokimasia/compose.yaml"], cfg=cfg,
+                )
+
+        self.assertTrue(len(captured_compose_envs) >= 2)
+        cenv = captured_compose_envs[0]
+        self.assertEqual(cenv.get("DOKIMASIA_ATTACHMENT_EXTRACTION"), "1")
+        self.assertEqual(cenv.get("DOCKER_GID"), "994")
+        self.assertEqual(cenv.get("DOKIMASIA_PORTAL_PORT"), "9873")
+        self.assertEqual(cenv.get("DOKIMASIA_PORTAL_BIND"), "127.0.0.1")
+        self.assertEqual(cenv.get("DOKIMASIA_IMAGE_TAG"), "edge")
+        self.assertEqual(cenv.get("PGUSER"), "customuser")
+        self.assertNotIn("DOKIMASIA_CONFIG_DIR", cenv)
+        # Uniform local image tags restored after pre-start migrate failure
+        self.assertEqual(len(tag_calls), 3)
 
 
 if __name__ == "__main__":

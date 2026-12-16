@@ -80,6 +80,8 @@ jobs:
       - name: Validate example configs & packaging tests
         run: |
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest \
+            tests/test_auto_update.py \
+            tests/test_ops.py \
             tests/test_fase4_runtime.py \
             tests/test_fase5_i18n_imap.py \
             tests/test_fase6_oss_packaging.py \
