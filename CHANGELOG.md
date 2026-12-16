@@ -6,6 +6,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Sta
 
 ---
 
+## [2026.12.5] — Opt-In Auto-Update, Complete Trilingual UX & Docs Sweep, VirusTotal UX Polish
+
+### Added
+- **Opt-In Auto-Update for Releases & Edge Channels (`dokimasia.auto_update`, `scripts/dokimasia-auto-update.py`, `dokimasia.instance`, `dokimasia.ops`, `dokimasia.cluster_status`, `dokimasia.portal_pages`, `dokimasia.decision_pages`, `dokimasia.card_server`, `dokimasia.integrity`, `dokimasia.i18n`, `deploy/Dockerfile`, `deploy/compose.auto-update.yaml`, `docs/updating.md`, `docs/threat-model.md`, PR #59):**
+  - Adds `[auto_update]` configuration supporting periodic checks on stable CalVer releases (`channel = "releases"` → `:latest` / `vYYYY.M.N`) or `main` builds (`channel = "edge"` → `:edge`), in either `mode = "notify_only"` (zero Docker socket access) or `mode = "apply"` (spawning an ephemeral, hardened `auto-updater-*` container from the active `ops` image via opt-in `deploy/compose.auto-update.yaml` with only allowlisted non-secret environment variables and read-only external env files).
+  - Supports both attested operator deployments (`deployed.json` with `GIT_CONFIG_*` `safe.directory` propagation, repository/Compose/diff-path writability preflight, `dokimasia-release-train.py pull`/`pull-extractor`, `git merge --ff-only`, `dokimasia-deploy.py deploy|migrate|verify`, and `DOKIMASIA_HEALTH_SOURCE_ROOT`-aware `dokimasia.integrity check`) and standard Compose stacks (live container config inference, uniform image tag restoration, and post-rollback health verification).
+  - Implements proxy-free HTTPS OCI v2 registry queries with public-IP SSRF validation and cross-host redirect auth stripping, settle-window + `attachment-extractor` revision consistency gating, lock-protected merge-on-write state transitions (`auto-update.state.lock`), blocked-SHA circuit breaking (`blocked_shas`), automatic `0600` `PGDMP`-verified pre-migration `pg_dump` backups, fail-closed post-migration rollback refusal, post-cutover outbox notifications, and operator-only `/cluster` telemetry plus Portal Status & Overview callouts with EN/NL/DE i18n parity.
+
+### Changed
+- **Complete Trilingual UX Localization (`en`/`nl`/`de`) & Human-Readable Documentation Sweep (`dokimasia.i18n`, `dokimasia.portal_pages`, `dokimasia.decision_pages`, `dokimasia.card_server`, `dokimasia.cards`, `dokimasia.classify`, `dokimasia.review_feedback`, `dokimasia.watchdog`, `README.md`, `SECURITY.md`, `CONTRIBUTING.md`, `docs/*.md`, PR #57):**
+  - Closes remaining cross-language leaks and replaces internal module/implementation jargon across portal pages, decision dialogs, card confirmation/receipt views, email/alert blocks, signal explanations, watchdogs, daily digests, calibration reports, and AI context prompts, enforcing full 3-way key and placeholder parity across `dokimasia/i18n/{en,nl,de}.py`.
+  - Rewrites `README.md`, `SECURITY.md`, `CONTRIBUTING.md`, and `docs/*.md` around clear user/operator workflows while preserving CLI flags, TOML keys, `.env` variables, A2A JSON-RPC wire schemas, IMAP flags, and core security invariants.
+- **CI Buildx OS-Patch Cache Rotation & `docker:29.10.2-cli` Refresh (`.github/workflows/ci.yml`, `.github/workflows/release.yml`, `deploy/Dockerfile`, `.trivyignore.yaml`, PR #59):**
+  - Rotates CI/release Buildx GHA cache scopes daily (`cache_day` UTC) and bypasses `cache-from` on `v*` release tags so OS package upgrades never remain pinned on stale layers, bumps attested `docker-tools` to `docker:29.10.2-cli` (Go `1.27.5`), and scopes time-bounded Trivy waivers (`expired_at: 2027-01-15`) strictly to the bundled `docker-compose` CLI plugin binary.
+
+### Fixed
+- **VirusTotal Below-Threshold Neutral Info UX (`dokimasia.decision_pages`, `dokimasia.i18n`, `tests/test_wave3_ux.py`, PR #58):**
+  - Applies `signals.credible_vt_count` when rendering the VirusTotal **Link check** row so below-threshold scanner noise displays a neutral `Below threshold` info badge listing flagged (`count/total`) and clean hosts separately, while retaining risk badges for credible hits (`>= 5` and `>= 10%` malicious).
+
+---
+
 ## [2026.12.4] — Gmail & IMAP Hardening, Unified Investigations Hub & Mobile PWA, Home Assistant Blueprint
 
 ### Added
