@@ -918,13 +918,20 @@ def check_for_update(
             base_state["status"] = "waiting_settle"
             return _commit_check_state(base_state, prev_updated_at=prev_updated_at, prev_checked_at=prev_checked_at, cand_sha=cand_sha, check_blocked=True, check_updater=True)
 
-    # In attested mode, verify immutable :sha-<sha> tag is published and matches :<tag>.
+    # In attested mode, verify immutable :sha-<sha> tag is published and matches :<tag>'s commit/manifest.
+    # (No-cache vYYYY.M.N tag builds on the same commit can yield a newer arch_digest for :sha-<sha>
+    # than :edge while keeping the identical git revision and source manifest; release-train verifies
+    # all 7 manifests and /app bytes against git archive on pull.)
     if dep_mode == "attested":
         try:
             sha_cand = inspect_remote_image(
                 au.registry_prefix, app_img, f"sha-{cand_sha}", http_get=http_get
             )
-            if sha_cand["arch_digest"] != cand["arch_digest"]:
+            manifest_mismatch = bool(
+                cand.get("manifest_sha")
+                and sha_cand.get("manifest_sha") != cand["manifest_sha"]
+            )
+            if sha_cand["sha"] != cand_sha or manifest_mismatch:
                 base_state["status"] = "waiting_settle"
                 return _commit_check_state(base_state, prev_updated_at=prev_updated_at, prev_checked_at=prev_checked_at, cand_sha=cand_sha, check_blocked=True, check_updater=True)
         except RegistryError:
