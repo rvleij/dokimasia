@@ -407,6 +407,10 @@ def _default_http_get(
             code = int(exc.code)
             resp_headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
             if allow_blob_redirects and code in (301, 302, 303, 307, 308) and hop < MAX_BLOB_REDIRECTS:
+                try:
+                    exc.close()
+                except Exception:
+                    pass
                 loc = resp_headers.get("location", "").strip()
                 if not loc:
                     raise RegistryError(f"registry redirect ({code}) missing Location") from None
@@ -421,6 +425,11 @@ def _default_http_get(
                 body = exc.read(8192)
             except Exception:
                 pass
+            finally:
+                try:
+                    exc.close()
+                except Exception:
+                    pass
             return code, resp_headers, body
         except RegistryError:
             raise
@@ -604,6 +613,9 @@ def inspect_remote_image(
             allow_blob_redirects=False,
             http_get=http_get,
         )
+        actual_child_digest = "sha256:" + hashlib.sha256(child_body).hexdigest()
+        if actual_child_digest != child_digest:
+            raise RegistryError(f"child manifest digest mismatch in {repo_tag}")
         arch_digest = child_digest
         try:
             manifest = json.loads(child_body.decode("utf-8"))
@@ -625,6 +637,9 @@ def inspect_remote_image(
         allow_blob_redirects=True,
         http_get=http_get,
     )
+    actual_cfg_digest = "sha256:" + hashlib.sha256(blob_body).hexdigest()
+    if actual_cfg_digest != cfg_digest:
+        raise RegistryError(f"image config blob digest mismatch in {repo_tag}")
     try:
         cfg_json = json.loads(blob_body.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as exc:
@@ -1237,15 +1252,17 @@ def backup_database_if_migrating(
     target_sha: str,
     cfg: _instance.AutoUpdateCfg,
     compose_project: str = "dokimasia",
+    pg_user: str | None = None,
+    pg_db: str | None = None,
 ) -> tuple[str, int]:
     """Take a custom-format pg_dump before applying new SQL migrations.
 
     Returns `(backup_filename_basename_or_empty, db_version_before)`.
     """
-    pg_user = str(os.environ.get("PGUSER", "dokimasia") or "dokimasia").strip()
-    pg_db = str(os.environ.get("PGDATABASE", "dokimasia") or "dokimasia").strip()
+    pg_user_val = str(pg_user or os.environ.get("PGUSER", "dokimasia") or "dokimasia").strip()
+    pg_db_val = str(pg_db or os.environ.get("PGDATABASE", "dokimasia") or "dokimasia").strip()
     pg_container = _discover_postgres_container(compose_project=compose_project)
-    db_ver = _query_db_migration_version(pg_container, pg_user=pg_user, pg_db=pg_db)
+    db_ver = _query_db_migration_version(pg_container, pg_user=pg_user_val, pg_db=pg_db_val)
 
     if candidate_max_version <= db_ver or not cfg.backup_before_migration:
         return "", db_ver
@@ -1267,7 +1284,7 @@ def backup_database_if_migrating(
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "wb") as out:
             proc = subprocess.run(
-                ["docker", "exec", pg_container, "pg_dump", "-U", pg_user, "-d", pg_db, "--format=custom"],
+                ["docker", "exec", pg_container, "pg_dump", "-U", pg_user_val, "-d", pg_db_val, "--format=custom"],
                 stdout=out,
                 stderr=subprocess.PIPE,
                 timeout=600,
@@ -1570,7 +1587,8 @@ def spawn_updater(
 def _auto_update_lock():
     path = lock_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1879,32 +1897,45 @@ def apply_attested_update(
                 )
                 live_sha = lbl.stdout.strip() if lbl.returncode == 0 else ""
                 if live_sha:
-                    from .integrity import EXTRACTOR_FILES, file_manifest, manifest_sha
                     arch_proc = subprocess.run(
                         ["git", "-c", f"safe.directory={repo_root}", "archive", target_sha],
                         cwd=repo_root, capture_output=True, timeout=30, check=False,
                     )
                     if arch_proc.returncode == 0:
-                        needed_ext = set(EXTRACTOR_FILES)
                         with tempfile.TemporaryDirectory(prefix="au-ext-") as td:
                             td_root = Path(td).resolve()
                             with tarfile.open(fileobj=io.BytesIO(arch_proc.stdout)) as tf:
                                 for member in tf.getmembers():
-                                    rel = member.name.lstrip("./")
-                                    if rel not in needed_ext:
+                                    if member.type == tarfile.XGLTYPE:
                                         continue
-                                    if not member.isreg() or Path(rel).is_absolute() or ".." in Path(rel).parts:
-                                        raise PermanentUpdateError("unsafe extractor path in archive")
-                                    dest = (td_root / rel).resolve()
+                                    rel = member.name.lstrip("./")
+                                    if not rel:
+                                        continue
+                                    rel_p = Path(rel)
+                                    if rel_p.is_absolute() or ".." in rel_p.parts:
+                                        raise PermanentUpdateError("unsafe path in candidate archive")
+                                    dest = (td_root / rel_p).resolve()
                                     if not dest.is_relative_to(td_root):
-                                        raise PermanentUpdateError("extractor path escapes archive dir")
-                                    dest.parent.mkdir(parents=True, exist_ok=True)
-                                    stream = tf.extractfile(member)
-                                    dest.write_bytes(stream.read() if stream is not None else b"")
-                            if all((td_root / rel).is_file() for rel in EXTRACTOR_FILES):
-                                cand_ext_sha = manifest_sha(file_manifest(td_root, EXTRACTOR_FILES))
-                                if cand_ext_sha == live_sha:
-                                    ext_needed = False
+                                        raise PermanentUpdateError("archive path escapes temp dir")
+                                    if member.isdir():
+                                        dest.mkdir(parents=True, exist_ok=True)
+                                    elif member.isreg():
+                                        dest.parent.mkdir(parents=True, exist_ok=True)
+                                        stream = tf.extractfile(member)
+                                        dest.write_bytes(stream.read() if stream is not None else b"")
+                            sha_proc = subprocess.run(
+                                [
+                                    sys.executable, "-E", "-c",
+                                    "import sys; sys.path.insert(0, sys.argv[1]); "
+                                    "from dokimasia.integrity import EXTRACTOR_FILES, file_manifest, manifest_sha; "
+                                    "print(manifest_sha(file_manifest(sys.argv[1], EXTRACTOR_FILES)))",
+                                    str(td_root),
+                                ],
+                                cwd=td_root, text=True, capture_output=True, timeout=30, check=False,
+                            )
+                            cand_ext_sha = sha_proc.stdout.strip() if sha_proc.returncode == 0 else ""
+                            if cand_ext_sha and cand_ext_sha == live_sha:
+                                ext_needed = False
             if ext_needed:
                 ext_cmd = [
                     sys.executable, str(APP / "scripts/dokimasia-release-train.py"),
@@ -1942,8 +1973,13 @@ def apply_attested_update(
         if ff_proc.returncode != 0:
             raise PermanentUpdateError("git merge --ff-only failed")
 
+        # Post-merge commands MUST execute the candidate checkout's deploy CLI so
+        # `build_manifest(d.ROOT)` uses the candidate's own COMPONENTS registry.
+        post_deploy_script = repo_root / "scripts/dokimasia-deploy.py"
+        post_verify_cmd = [sys.executable, str(post_deploy_script), "verify"]
+
         deploy_cmd = [
-            sys.executable, str(APP / "scripts/dokimasia-deploy.py"),
+            sys.executable, str(post_deploy_script),
             "deploy", "--tag", pulled_tag,
         ]
         if ext_tag:
@@ -1951,38 +1987,37 @@ def apply_attested_update(
         dep_proc = _run_cmd(deploy_cmd, cwd=repo_root, timeout=900, check=False, env=deploy_env)
         if dep_proc.returncode != 0:
             rec_after = _read_json_dict(cfg_dir / "deployed.json")
-            old_img_id = str(rec_after.get("image_id") or "")
-            live_ops = _run_cmd(
-                ["docker", "inspect", "-f", "{{.Image}}", "dokimasia-ops"],
-                timeout=10, check=False,
-            )
-            live_ops_img = live_ops.stdout.strip() if live_ops.returncode == 0 else ""
-            if str(rec_after.get("commit") or "").lower() == old_main and (not old_img_id or live_ops_img == old_img_id):
-                _run_cmd(
+            # Only reset main and report rolled_back when the ENTIRE prior deployment
+            # (every container identity/health, mounted configs, and Compose files)
+            # still passes pre-cutover verify on old_main.
+            ver_rollback = _run_cmd(verify_cmd, cwd=repo_root, timeout=60, check=False, env=deploy_env)
+            if str(rec_after.get("commit") or "").lower() == old_main and ver_rollback.returncode == 0:
+                reset_proc = _run_cmd(
                     ["git", "-c", f"safe.directory={repo_root}", "reset", "--hard", old_main],
                     cwd=repo_root, timeout=30, check=False,
                 )
-                reason = "deploy failed; previous containers and main restored"
-                _record_outcome(
-                    status="blocked",
-                    channel=channel,
-                    deployment_mode="attested",
-                    target_sha=target_sha,
-                    target_version=target_version,
-                    last_result=reason,
-                    backup_name=backup_name,
-                    block_sha=True,
-                    block_reason=reason,
-                )
-                enqueue_notification(
-                    "rolled_back",
-                    channel=channel,
-                    version=target_version,
-                    sha=target_sha,
-                    detail=reason,
-                    backup_name=backup_name,
-                )
-                raise PermanentUpdateError(reason)
+                if reset_proc.returncode == 0:
+                    reason = "deploy failed; previous containers and main restored"
+                    _record_outcome(
+                        status="blocked",
+                        channel=channel,
+                        deployment_mode="attested",
+                        target_sha=target_sha,
+                        target_version=target_version,
+                        last_result=reason,
+                        backup_name=backup_name,
+                        block_sha=True,
+                        block_reason=reason,
+                    )
+                    enqueue_notification(
+                        "rolled_back",
+                        channel=channel,
+                        version=target_version,
+                        sha=target_sha,
+                        detail=reason,
+                        backup_name=backup_name,
+                    )
+                    raise PermanentUpdateError(reason)
             reason = f"deploy failed mid-cutover: {(dep_proc.stderr or '').strip()[:100]}"
             _record_outcome(
                 status="failed",
@@ -2007,13 +2042,13 @@ def apply_attested_update(
 
         # 6. Migrate, verify, and integrity check.
         mig_proc = _run_cmd(
-            [sys.executable, str(APP / "scripts/dokimasia-deploy.py"), "migrate", "--commit", target_sha],
+            [sys.executable, str(post_deploy_script), "migrate", "--commit", target_sha],
             cwd=repo_root, timeout=120, check=False, env=deploy_env,
         )
         if mig_proc.returncode != 0:
             time.sleep(4)
             mig_proc = _run_cmd(
-                [sys.executable, str(APP / "scripts/dokimasia-deploy.py"), "migrate", "--commit", target_sha],
+                [sys.executable, str(post_deploy_script), "migrate", "--commit", target_sha],
                 cwd=repo_root, timeout=120, check=False, env=deploy_env,
             )
         if mig_proc.returncode != 0:
@@ -2039,7 +2074,7 @@ def apply_attested_update(
             )
             raise PermanentUpdateError(reason)
 
-        ver_post = _run_cmd(verify_cmd, cwd=repo_root, timeout=60, check=False, env=deploy_env)
+        ver_post = _run_cmd(post_verify_cmd, cwd=repo_root, timeout=60, check=False, env=deploy_env)
         integ_proc = _run_cmd(
             [
                 "docker", "exec",
@@ -2429,11 +2464,15 @@ def apply_compose_update(
         # 4. Pre-migration PostgreSQL backup.
         app_img_ref = service_image_refs.get("dokimasia") or service_image_refs.get("ops") or next(iter(service_image_refs.values()))
         cand_mig = _highest_migration_in_image(app_img_ref)
+        pg_user_cfg = str(compose_env.get("PGUSER", os.environ.get("PGUSER", "dokimasia")) or "dokimasia").strip()
+        pg_db_cfg = str(compose_env.get("PGDATABASE", os.environ.get("PGDATABASE", "dokimasia")) or "dokimasia").strip()
         backup_name, db_ver_before = backup_database_if_migrating(
             candidate_max_version=cand_mig,
             target_sha=target_sha,
             cfg=au,
             compose_project=compose_project,
+            pg_user=pg_user_cfg,
+            pg_db=pg_db_cfg,
         )
 
         # 5. Run one-shot migrate, then recreate application services (--no-deps, never touching postgres).

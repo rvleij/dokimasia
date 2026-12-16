@@ -43,10 +43,29 @@ def _fake_registry_http(
     require_bearer: bool = True,
     multi_arch: bool = True,
     calls: list[str] | None = None,
+    tamper_child: bool = False,
+    tamper_blob: bool = False,
 ):
-    """Build an in-memory OCI Distribution v2 `http_get` stub."""
+    """Build an in-memory OCI Distribution v2 `http_get` stub with genuine SHA-256 digests."""
     repos = repos or {}
     call_log = calls if calls is not None else []
+
+    def _entry_artifacts(entry: dict) -> tuple[bytes, str, bytes, str]:
+        labels = {
+            "org.opencontainers.image.revision": entry["sha"],
+            "org.opencontainers.image.version": entry.get("version", dokimasia.__version__),
+            "org.dokimasia.build.manifest_sha": entry.get("manifest_sha", "m" * 64),
+            "org.dokimasia.extractor.source_sha": entry.get("extractor_source_sha", ""),
+        }
+        blob = {
+            "created": entry.get("created", "2026-12-01T00:00:00Z"),
+            "config": {"Labels": labels},
+        }
+        blob_body = _json_bytes(blob)
+        cfg_digest = "sha256:" + hashlib.sha256(blob_body).hexdigest()
+        man_body = _json_bytes({"schemaVersion": 2, "config": {"digest": cfg_digest}})
+        man_digest = "sha256:" + hashlib.sha256(man_body).hexdigest()
+        return blob_body, cfg_digest, man_body, man_digest
 
     def http_get(url, *, headers=None, allowed_hosts=None, allow_blob_redirects=False):
         call_log.append(url)
@@ -75,50 +94,45 @@ def _fake_registry_http(
 
         if kind == "manifests":
             spec = repo_entries.get(ref)
+            matched_by_digest = False
             if not spec:
-                # Try lookup by arch_digest
                 for entry in repo_entries.values():
-                    if entry.get("arch_digest") == ref or entry.get("digest") == ref:
+                    _bb, _cd, _mb, md = _entry_artifacts(entry)
+                    if ref in (md, entry.get("arch_digest"), entry.get("digest")):
                         spec = entry
+                        matched_by_digest = True
                         break
             if not spec:
                 return 404, {}, b""
-            if multi_arch and ref == spec.get("tag", ref):
+            _bb, _cd, man_body, man_digest = _entry_artifacts(spec)
+            if multi_arch and not matched_by_digest and ref == spec.get("tag", ref):
                 idx_body = _json_bytes({
                     "schemaVersion": 2,
                     "manifests": [
                         {
-                            "digest": spec.get("amd64_digest", DIGEST_AMD64),
+                            "digest": man_digest,
                             "platform": {"os": "linux", "architecture": "amd64"},
                         },
                         {
-                            "digest": spec.get("arm64_digest", DIGEST_ARM64),
+                            "digest": man_digest,
                             "platform": {"os": "linux", "architecture": "arm64"},
                         },
                     ],
                 })
                 return 200, {"docker-content-digest": spec["digest"]}, idx_body
-            cfg_digest = spec.get("cfg_digest", DIGEST_CFG)
-            man_body = _json_bytes({"schemaVersion": 2, "config": {"digest": cfg_digest}})
-            d = spec.get("arch_digest", spec["digest"])
-            return 200, {"docker-content-digest": d}, man_body
+            if tamper_child:
+                man_body = man_body + b" "
+            return 200, {"docker-content-digest": man_digest}, man_body
 
         if kind == "blobs":
             for entry in repo_entries.values():
-                if entry.get("cfg_digest", DIGEST_CFG) == ref:
+                blob_body, cfg_digest, _mb, _md = _entry_artifacts(entry)
+                if cfg_digest == ref or entry.get("cfg_digest") == ref:
                     if not allow_blob_redirects:
                         return 400, {}, b""
-                    labels = {
-                        "org.opencontainers.image.revision": entry["sha"],
-                        "org.opencontainers.image.version": entry.get("version", dokimasia.__version__),
-                        "org.dokimasia.build.manifest_sha": entry.get("manifest_sha", "m" * 64),
-                        "org.dokimasia.extractor.source_sha": entry.get("extractor_source_sha", ""),
-                    }
-                    blob = {
-                        "created": entry.get("created", "2026-12-01T00:00:00Z"),
-                        "config": {"Labels": labels},
-                    }
-                    return 200, {}, _json_bytes(blob)
+                    if tamper_blob:
+                        blob_body = blob_body + b" "
+                    return 200, {}, blob_body
             return 404, {}, b""
 
         return 404, {}, b""
@@ -306,7 +320,7 @@ class RegistryClientTests(AutoUpdateTestBase):
         self.assertEqual(meta["sha"], SHA_A)
         self.assertEqual(meta["version"], "2026.5.1")
         self.assertEqual(meta["digest"], DIGEST_IDX)
-        self.assertEqual(meta["arch_digest"], DIGEST_AMD64)
+        self.assertTrue(meta["arch_digest"].startswith("sha256:") and len(meta["arch_digest"]) == 71)
         self.assertEqual(meta["extractor_source_sha"], "e" * 64)
         self.assertFalse(meta["cached"])
 
@@ -339,7 +353,24 @@ class RegistryClientTests(AutoUpdateTestBase):
         )
         dh_meta = au.inspect_remote_image("docker.io/rvleij", "dokimasia", "edge", arch="arm64", http_get=dh_getter)
         self.assertEqual(dh_meta["sha"], SHA_B)
-        self.assertEqual(dh_meta["arch_digest"], DIGEST_ARM64)
+        self.assertTrue(dh_meta["arch_digest"].startswith("sha256:") and len(dh_meta["arch_digest"]) == 71)
+
+    def test_rejects_tampered_child_manifest_and_config_blob_digests(self):
+        repos = {
+            "rvleij/dokimasia": {
+                "latest": {"tag": "latest", "digest": DIGEST_IDX, "sha": SHA_A, "version": "2026.5.1"},
+            }
+        }
+        with self.assertRaisesRegex(au.RegistryError, "child manifest digest mismatch"):
+            au.inspect_remote_image(
+                "ghcr.io/rvleij", "dokimasia", "latest", arch="amd64",
+                http_get=_fake_registry_http(repos=repos, tamper_child=True),
+            )
+        with self.assertRaisesRegex(au.RegistryError, "image config blob digest mismatch"):
+            au.inspect_remote_image(
+                "ghcr.io/rvleij", "dokimasia", "latest", arch="amd64",
+                http_get=_fake_registry_http(repos=repos, tamper_blob=True),
+            )
 
     def test_rejects_untrusted_realm_and_ssrf_targets(self):
         # Untrusted auth realm host
@@ -1018,6 +1049,14 @@ class AttestedUpdateTests(AutoUpdateTestBase):
             seq,
             ["deploy:verify", "git:fetch", "release-train:pull", "git:merge", "deploy:deploy", "deploy:migrate", "deploy:verify", "integrity:check"],
         )
+        # Pre-merge verify uses current container's APP deploy CLI; post-merge deploy/migrate/verify
+        # MUST execute candidate repo_root's deploy CLI so new COMPONENTS registries match HEAD.
+        deploy_cmds = [c for c in captured_cmds if len(c) >= 3 and Path(c[1]).name == "dokimasia-deploy.py"]
+        self.assertEqual(len(deploy_cmds), 4)
+        self.assertEqual(Path(deploy_cmds[0][1]).resolve(), (au.APP / "scripts/dokimasia-deploy.py").resolve())
+        expected_post_cli = (self.watch_root / "scripts/dokimasia-deploy.py").resolve()
+        for post_cmd in deploy_cmds[1:]:
+            self.assertEqual(Path(post_cmd[1]).resolve(), expected_post_cli)
         self.assertTrue(captured_envs)
         p_env = captured_envs[0]
         resolved_root = str(self.watch_root.resolve())
@@ -1057,6 +1096,44 @@ class AttestedUpdateTests(AutoUpdateTestBase):
                     target_sha=new_sha, target_version="2026.5.2", channel="releases",
                     app_ref=f"ghcr.io/rvleij/dokimasia-attested:sha-{new_sha}", cfg=cfg,
                 )
+
+    def test_mid_cutover_deploy_failure_preserves_main_and_reports_failed(self):
+        old_sha, new_sha = self._init_git_repo()
+        cfg = inst.AutoUpdateCfg(enabled=True, channel="releases", mode="apply")
+        (self.cfg_dir / "deployed.json").write_text(json.dumps({"commit": old_sha, "image_id": DIGEST_IDX}), encoding="utf-8")
+        real_run = au._run_cmd
+        verify_count = 0
+
+        def fake_partial_cutover(cmd, **kwargs):
+            nonlocal verify_count
+            if len(cmd) >= 3 and Path(cmd[1]).name == "dokimasia-deploy.py" and cmd[2] == "verify":
+                verify_count += 1
+                # Pre-update verify passes (1st call); post-failure verify detects partial cutover drift (2nd call)
+                return _completed(cmd, rc=0 if verify_count == 1 else 1, stdout='{"failures": [{"unit": "daemon-primary", "reason": "image_id_drift"}]}')
+            if len(cmd) >= 4 and cmd[0] == "git" and cmd[3] == "fetch":
+                return _completed(cmd, rc=0)
+            if len(cmd) >= 4 and Path(cmd[1]).name == "dokimasia-release-train.py" and "pull" in cmd:
+                return _completed(cmd, rc=0, stdout=json.dumps({"tag": f"dokimasia:deploy-20261215-{new_sha[:7]}"}))
+            if len(cmd) >= 3 and Path(cmd[1]).name == "dokimasia-deploy.py" and cmd[2] == "deploy":
+                return _completed(cmd, rc=1, stderr="cutover failed (post-017); no automatic restore")
+            return real_run(cmd, **kwargs)
+
+        with mock.patch("dokimasia.auto_update._run_cmd", side_effect=fake_partial_cutover), \
+             mock.patch("dokimasia.auto_update.backup_database_if_migrating", return_value=("pre-update-p1.dump", 1)):
+            with self.assertRaisesRegex(au.PermanentUpdateError, "deploy failed mid-cutover"):
+                au.apply_attested_update(
+                    target_sha=new_sha, target_version="2026.5.2", channel="releases",
+                    app_ref=f"ghcr.io/rvleij/dokimasia-attested:sha-{new_sha}", cfg=cfg,
+                )
+
+        # Must NOT reset main back to old_sha when prior deployment no longer verifies intact.
+        head_after = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.watch_root, text=True).strip()
+        self.assertEqual(head_after, new_sha)
+        st = json.loads(au.state_path().read_text(encoding="utf-8"))
+        self.assertEqual(st["status"], "failed")
+        self.assertIn(new_sha, st["blocked_shas"])
+        out_items = json.loads(au.outbox_path().read_text(encoding="utf-8"))["items"]
+        self.assertEqual(out_items[-1]["event"], "failed")
 
 
 class ComposeUpdateTests(AutoUpdateTestBase):
@@ -1326,7 +1403,7 @@ class ComposeUpdateTests(AutoUpdateTestBase):
         with mock.patch.dict(os.environ, {"DOKIMASIA_CONFIG_DIR": "/config", "DOKIMASIA_PORTAL_PORT": ""}), \
              mock.patch("dokimasia.auto_update._run_cmd", side_effect=fake_run), \
              mock.patch("dokimasia.auto_update._highest_migration_in_image", return_value=2), \
-             mock.patch("dokimasia.auto_update.backup_database_if_migrating", return_value=("pre-update-d.dump", 1)), \
+             mock.patch("dokimasia.auto_update.backup_database_if_migrating", return_value=("pre-update-d.dump", 1)) as mock_bk, \
              mock.patch("dokimasia.auto_update._discover_postgres_container", return_value="pg1"), \
              mock.patch("dokimasia.auto_update._query_db_migration_version", return_value=1):
             with self.assertRaises(au.PermanentUpdateError):
@@ -1335,6 +1412,8 @@ class ComposeUpdateTests(AutoUpdateTestBase):
                     compose_project="dokimasia", compose_wd="/srv/dokimasia",
                     compose_files=["/srv/dokimasia/compose.yaml"], cfg=cfg,
                 )
+
+        self.assertEqual(mock_bk.call_args.kwargs.get("pg_user"), "customuser")
 
         self.assertTrue(len(captured_compose_envs) >= 2)
         cenv = captured_compose_envs[0]
