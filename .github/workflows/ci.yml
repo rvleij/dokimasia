@@ -171,10 +171,12 @@ jobs:
         id: attest
         run: |
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          from datetime import datetime, timezone
           from dokimasia import __version__
           from dokimasia.integrity import EXTRACTOR_FILES, build_manifest, file_manifest, manifest_sha
 
           print(f"version={__version__}")
+          print(f"cache_day={datetime.now(timezone.utc).strftime('%Y-%m-%d')}")
           b = build_manifest(".")
           app_args = [f"MANIFEST_SHA={manifest_sha(b)}"]
           for comp in ("daemon", "plumbing", "health", "cards", "status", "watchdog"):
@@ -200,8 +202,8 @@ jobs:
           load: true
           push: false
           tags: dokimasia:ci-runtime
-          cache-from: ${{ github.event_name != 'schedule' && format('type=gha,scope=ci-dokimasia-{0}', matrix.arch) || '' }}
-          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && format('type=gha,mode=max,scope=ci-dokimasia-{0}', matrix.arch) || '' }}
+          cache-from: ${{ github.event_name != 'schedule' && format('type=gha,scope=ci-dokimasia-{0}-{1}', matrix.arch, steps.attest.outputs.cache_day) || '' }}
+          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && format('type=gha,mode=max,scope=ci-dokimasia-{0}-{1}', matrix.arch, steps.attest.outputs.cache_day) || '' }}
 
       - name: Build dokimasia attested image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -216,8 +218,8 @@ jobs:
           labels: |
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=${{ steps.attest.outputs.version }}
-          cache-from: ${{ github.event_name != 'schedule' && format('type=gha,scope=ci-dokimasia-{0}{1}type=gha,scope=ci-dokimasia-attested-{0}', matrix.arch, fromJSON('"\n"')) || '' }}
-          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && format('type=gha,mode=max,scope=ci-dokimasia-attested-{0}', matrix.arch) || '' }}
+          cache-from: ${{ github.event_name != 'schedule' && format('type=gha,scope=ci-dokimasia-{0}-{2}{1}type=gha,scope=ci-dokimasia-attested-{0}-{2}', matrix.arch, fromJSON('"\n"'), steps.attest.outputs.cache_day) || '' }}
+          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && format('type=gha,mode=max,scope=ci-dokimasia-attested-{0}-{1}', matrix.arch, steps.attest.outputs.cache_day) || '' }}
 
       - name: Build attachment-extractor runtime image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -229,8 +231,8 @@ jobs:
           load: true
           push: false
           tags: dokimasia-extractor:ci-runtime
-          cache-from: ${{ github.event_name != 'schedule' && format('type=gha,scope=ci-dokimasia-extractor-{0}', matrix.arch) || '' }}
-          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && format('type=gha,mode=max,scope=ci-dokimasia-extractor-{0}', matrix.arch) || '' }}
+          cache-from: ${{ github.event_name != 'schedule' && format('type=gha,scope=ci-dokimasia-extractor-{0}-{1}', matrix.arch, steps.attest.outputs.cache_day) || '' }}
+          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && format('type=gha,mode=max,scope=ci-dokimasia-extractor-{0}-{1}', matrix.arch, steps.attest.outputs.cache_day) || '' }}
 
       - name: Build attachment-extractor attested image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -245,8 +247,8 @@ jobs:
           labels: |
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=${{ steps.attest.outputs.version }}
-          cache-from: ${{ github.event_name != 'schedule' && format('type=gha,scope=ci-dokimasia-extractor-{0}{1}type=gha,scope=ci-dokimasia-extractor-attested-{0}', matrix.arch, fromJSON('"\n"')) || '' }}
-          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && format('type=gha,mode=max,scope=ci-dokimasia-extractor-attested-{0}', matrix.arch) || '' }}
+          cache-from: ${{ github.event_name != 'schedule' && format('type=gha,scope=ci-dokimasia-extractor-{0}-{2}{1}type=gha,scope=ci-dokimasia-extractor-attested-{0}-{2}', matrix.arch, fromJSON('"\n"'), steps.attest.outputs.cache_day) || '' }}
+          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && format('type=gha,mode=max,scope=ci-dokimasia-extractor-attested-{0}-{1}', matrix.arch, steps.attest.outputs.cache_day) || '' }}
 
       - name: Allow unprivileged userns for bubblewrap sandbox on Ubuntu 24.04 runners
         run: |

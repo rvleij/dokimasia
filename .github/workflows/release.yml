@@ -73,10 +73,12 @@ jobs:
         run: |
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import os
+          from datetime import datetime, timezone
           from dokimasia import __version__
           from dokimasia.integrity import EXTRACTOR_FILES, build_manifest, file_manifest, manifest_sha
 
           print(f"version={__version__}")
+          print(f"cache_day={datetime.now(timezone.utc).strftime('%Y-%m-%d')}")
           target = os.environ["IMAGE_TARGET"]
           name = os.environ["IMAGE_NAME"]
           args = []
@@ -133,8 +135,8 @@ jobs:
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=${{ steps.attest.outputs.version }}
           outputs: type=image,name=${{ steps.repo.outputs.name }},push-by-digest=true,name-canonical=true,push=true
-          cache-from: type=gha,scope=${{ matrix.image.name }}-${{ matrix.platform.arch }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.image.name }}-${{ matrix.platform.arch }}
+          cache-from: ${{ !startsWith(github.ref, 'refs/tags/v') && format('type=gha,scope={0}-{1}-{2}', matrix.image.name, matrix.platform.arch, steps.attest.outputs.cache_day) || '' }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image.name }}-${{ matrix.platform.arch }}-${{ steps.attest.outputs.cache_day }}
 
       # Upload only a 0-byte digest marker (never an image tarball) with 1-day retention
       # so artifact storage stays negligible well below the 500 MB GitHub Free ceiling.
