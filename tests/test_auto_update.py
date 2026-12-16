@@ -547,6 +547,35 @@ class CheckForUpdateTests(AutoUpdateTestBase):
         self.assertEqual(st_ready["status"], "update_available")
         self.assertTrue(st_ready["extractor_active"])
 
+        # 4d. Rebuilt :sha-<sha> (e.g. vYYYY.M.N no-cache tag build) with different arch_digest/created
+        #     but identical commit SHA and manifest_sha must NOT wedge :edge in waiting_settle;
+        #     mismatched manifest_sha MUST still wait.
+        getter_rebuilt_same_commit = _fake_registry_http(repos={
+            "rvleij/dokimasia-attested": {
+                "edge": {"tag": "edge", "digest": DIGEST_IDX, "sha": SHA_B, "version": "2099.1.0", "manifest_sha": "m" * 64, "created": iso_old},
+                f"sha-{SHA_B}": {"tag": f"sha-{SHA_B}", "digest": "sha256:" + "8" * 64, "sha": SHA_B, "version": "2099.1.0", "manifest_sha": "m" * 64, "created": "2026-12-01T09:56:00Z"},
+            },
+            "rvleij/dokimasia-extractor-attested": {
+                f"sha-{SHA_B}": {"tag": f"sha-{SHA_B}", "digest": DIGEST_AMD64, "sha": SHA_B, "version": "2099.1.0", "created": iso_old},
+            },
+        })
+        with mock.patch("dokimasia.auto_update._docker_available", return_value=False):
+            st_rebuilt = au.check_for_update(edge_cfg, now=now, http_get=getter_rebuilt_same_commit)
+        self.assertEqual(st_rebuilt["status"], "update_available")
+
+        getter_manifest_mismatch = _fake_registry_http(repos={
+            "rvleij/dokimasia-attested": {
+                "edge": {"tag": "edge", "digest": DIGEST_IDX, "sha": SHA_B, "version": "2099.1.0", "manifest_sha": "m" * 64, "created": iso_old},
+                f"sha-{SHA_B}": {"tag": f"sha-{SHA_B}", "digest": "sha256:" + "9" * 64, "sha": SHA_B, "version": "2099.1.0", "manifest_sha": "n" * 64, "created": iso_old},
+            },
+            "rvleij/dokimasia-extractor-attested": {
+                f"sha-{SHA_B}": {"tag": f"sha-{SHA_B}", "digest": DIGEST_AMD64, "sha": SHA_B, "version": "2099.1.0", "created": iso_old},
+            },
+        })
+        with mock.patch("dokimasia.auto_update._docker_available", return_value=False):
+            st_mm = au.check_for_update(edge_cfg, now=now, http_get=getter_manifest_mismatch)
+        self.assertEqual(st_mm["status"], "waiting_settle")
+
         # 5. Circuit breaker blocks SHA_B, then supersedes when SHA_C arrives; clear_blocked clears all
         cur_state = json.loads(au.state_path().read_text(encoding="utf-8"))
         cur_state["blocked_shas"] = {SHA_B: {"at": now, "reason": "health check failed"}}
