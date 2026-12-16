@@ -267,6 +267,46 @@ topic_prefix = "mg"
         self.assertEqual(get_n.call_args_list, [call(recipient='robin'), call(recipient='robin')])
         self.assertEqual(fake_notifier.send.call_count, 2)
 
+    def test_auto_update_job_cadence_outbox_wakeup_and_healthcheck(self):
+        import os
+        self.assertNotIn('auto-update', ops.jobs())
+        with patch.dict(os.environ, {
+            'DOKIMASIA_AUTO_UPDATE': '1',
+            'DOKIMASIA_AUTO_UPDATE_INTERVAL_MINUTES': '30',
+        }):
+            jobs = ops.jobs()
+            self.assertIn('auto-update', jobs)
+            self.assertEqual(jobs['auto-update']['interval'], 1800)
+            self.assertEqual(Path(jobs['auto-update']['command'][-1]).name, 'dokimasia-auto-update.py')
+
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                with patch.object(ops, 'STATE', root):
+                    spec = {'interval': 1800}
+                    self.assertFalse(ops.due('auto-update', spec, {'success_at': 100}, 110))
+
+                    outbox = root / 'auto-update-notify-outbox.json'
+                    outbox.write_text('{"version":1,"items":[{"text":"x"}]}', encoding='utf-8')
+                    self.assertTrue(ops.due('auto-update', spec, {'success_at': 100}, 110))
+                    # Retry backoff still gates outbox wakeup
+                    self.assertFalse(ops.due('auto-update', spec, {'success_at': 100, 'retry_at': 200}, 110))
+                    outbox.unlink()
+
+                    # Unnested /state/ops layout also wakes up immediately
+                    (root / 'ops').mkdir()
+                    (root / 'ops' / 'auto-update-notify-outbox.json').write_text('{"version":1,"items":[{"text":"x"}]}', encoding='utf-8')
+                    self.assertTrue(ops.due('auto-update', spec, {'success_at': 100}, 110))
+
+                    # Non-zero auto-update job exit never fails container healthcheck
+                    job_rows = {n: {'returncode': 0, 'finished_at': 1000.0} for n in jobs}
+                    job_rows['auto-update'] = {'returncode': 1, 'finished_at': 1000.0}
+                    (root / 'scheduler.json').write_text(json.dumps({
+                        'heartbeat': 1005.0,
+                        'jobs': job_rows,
+                    }), encoding='utf-8')
+                    with patch('time.time', return_value=1005.0):
+                        self.assertEqual(ops.healthcheck(), 0)
+
 
 if __name__ == '__main__': unittest.main()
 

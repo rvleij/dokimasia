@@ -92,3 +92,20 @@ packs = ["global"]            # Add "nl" for Dutch banks/government/telecom: ["g
 # taxonomy_packs = ["taxonomy_global", "taxonomy_nl", "taxonomy_de"]
 # custom_taxonomy_file = "/config/taxonomy-custom.toml"
 
+# ---------------------------------------------------------------------------
+# Automatic Updates (disabled by default; see docs/updating.md)
+# channel: "releases" (tagged vYYYY.M.N / :latest) | "edge" (main pushes / :edge)
+# mode:    "notify_only" (no Docker socket needed) | "apply" (detached updater)
+# ---------------------------------------------------------------------------
+# [auto_update]
+# enabled = false
+# channel = "releases"
+# mode = "notify_only"
+# check_interval_minutes = 60
+# registry_prefix = "ghcr.io/rvleij"   # Or "docker.io/rvleij"
+# git_remote_url = ""                  # Optional HTTPS clone URL override for attested mode
+# backup_before_migration = true
+# backup_retain = 5
+# settle_seconds = 120
+
+

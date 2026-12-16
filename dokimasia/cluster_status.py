@@ -403,7 +403,54 @@ def read_local_state_fallback(
         "ops": ops_info,
         "integrity": integrity_info,
         "watchdog": watchdog_info,
+        "auto_update": read_auto_update_status(state_dir=root, now=ts),
     }
+
+
+def read_auto_update_status(
+    *,
+    state_dir: Path | None = None,
+    now: float | None = None,
+) -> dict | None:
+    """Read strictly allowlisted non-secret auto-update status from /state/ops/auto-update.json."""
+    del now  # kept for symmetric call signature with state readers
+    root = state_dir or Path(os.environ.get("DOKIMASIA_STATE_DIR", "/state"))
+    ops_override = os.environ.get("DOKIMASIA_OPS_STATE", "").strip() if state_dir is None else ""
+    candidates = (
+        [Path(ops_override) / "auto-update.json"]
+        if ops_override
+        else [root / "ops" / "auto-update.json", root / "auto-update.json"]
+    )
+    path = next((p for p in candidates if p.is_file()), None)
+    if path is None:
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return None
+        status = str(raw.get("status") or "").strip()[:32]
+        if not status:
+            return None
+        raw_backup = str(raw.get("last_backup") or "").strip()
+        return {
+            "enabled": bool(raw.get("enabled")),
+            "channel": str(raw.get("channel") or "")[:32],
+            "mode": str(raw.get("mode") or "")[:32],
+            "deployment_mode": str(raw.get("deployment_mode") or "")[:32],
+            "status": status,
+            "checked_at": _finite_number(raw.get("checked_at")),
+            "current_version": str(raw.get("current_version") or "")[:48],
+            "current_sha": str(raw.get("current_sha") or "")[:12],
+            "available_version": str(raw.get("available_version") or "")[:48],
+            "available_sha": str(raw.get("available_sha") or "")[:12],
+            "last_updated_at": _finite_number(raw.get("last_updated_at")),
+            "last_result": str(raw.get("last_result") or "")[:160],
+            "blocked_sha": str(raw.get("blocked_sha") or "")[:12],
+            "blocked_reason": str(raw.get("blocked_reason") or "")[:160],
+            "last_backup": Path(raw_backup).name[:120] if raw_backup else "",
+        }
+    except (OSError, ValueError, TypeError):
+        return None
 
 
 def _safe_query(cur, sql: str, params=()):
@@ -562,6 +609,8 @@ def build_status_snapshot(
     else:
         overall = "healthy"
 
+    auto_update = (cluster or {}).get("auto_update") or local_state.get("auto_update")
+
     return {
         "checked_at": datetime.now(timezone.utc),
         "overall": overall,
@@ -579,4 +628,5 @@ def build_status_snapshot(
         "mailboxes_ok": mb_ok,
         "integrity": integrity,
         "ops": local_state.get("ops"),
+        "auto_update": auto_update,
     }

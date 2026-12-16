@@ -57,6 +57,7 @@ class StatusRegressionTests(unittest.TestCase):
         with patch.object(s, 'check_mailbox', return_value={'ok': True, 'detail': 'ok', 'live': {}, 'watchdog': {}}), \
              patch.object(cluster_status, 'collect_docker_stack', return_value=fake_containers), \
              patch.object(cluster_status, 'read_local_deployment_summary', return_value={'tag': 'dokimasia:deploy-20261209-1d50096', 'commit': '1d50096bd358', 'at': 1700000000.0, 'origin': 'deploy'}), \
+             patch.object(cluster_status, 'read_auto_update_status', return_value={'status': 'up_to_date', 'channel': 'releases', 'mode': 'notify_only'}), \
              patch.object(integrity, 'read_report', return_value={'verdict': 'ok', 'stale': False, 'generated_at': 1700000000.0, 'units': {}}):
             handler.path = '/cluster'
             handler.do_GET()
@@ -66,6 +67,7 @@ class StatusRegressionTests(unittest.TestCase):
             self.assertEqual(payload['version'], dokimasia.__version__)
             self.assertEqual(payload['containers'][0]['name'], 'dokimasia-robin')
             self.assertEqual(payload['deployment']['tag'], 'dokimasia:deploy-20261209-1d50096')
+            self.assertEqual(payload['auto_update']['status'], 'up_to_date')
 
             handler.path = '/healthz'
             handler.do_GET()

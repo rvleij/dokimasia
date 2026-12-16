@@ -94,6 +94,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         from dokimasia.cluster_status import (
             collect_docker_stack,
             is_container_ok,
+            read_auto_update_status,
             read_local_deployment_summary,
         )
         from dokimasia.integrity import read_report
@@ -126,6 +127,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             'docker_available': docker_ok,
             'deployment': read_local_deployment_summary(),
             'integrity': integ_summary,
+            'auto_update': read_auto_update_status(),
             'containers': containers,
             'mailboxes': mb_results,
         }

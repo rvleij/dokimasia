@@ -50,8 +50,10 @@ COPY deploy/sql/ /app/deploy/sql/
 COPY deploy/tactics/ /app/deploy/tactics/
 COPY deploy/public-tactics.json /app/deploy/public-tactics.json
 
+ARG BUILD_REVISION=""
 ENV PYTHONUNBUFFERED=1 \
-    PYTHONDONTWRITEBYTECODE=1
+    PYTHONDONTWRITEBYTECODE=1 \
+    DOKIMASIA_BUILD_REVISION=${BUILD_REVISION}
 
 LABEL org.opencontainers.image.title="Dokimasia" \
       org.opencontainers.image.description="Self-hosted AI + deterministic IMAP email security reviewer" \
@@ -62,9 +64,15 @@ LABEL org.opencontainers.image.title="Dokimasia" \
 # ---------------------------------------------------------------------------
 # Operator attested target (used by scripts/dokimasia-release-train.py)
 # ---------------------------------------------------------------------------
-FROM docker:29.10.1-cli@sha256:960ff7847fdf81be967b26b92fb38d89a2c887452d9c4e235e82b39737183967 AS docker-tools
+FROM docker:29.10.2-cli@sha256:58be15472bcf1c174d3aac1364b098f164c27a27649ab8768cacc0193acae3af AS docker-tools
 
 FROM base AS attested
+
+# git + ca-certificates enable attested auto-update (`git fetch` / `--ff-only`) inside the operator image.
+# hadolint ignore=DL3008
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
 
 # Baked CLI + Compose, not host-mounted binaries. Only operator ops/status/watchdog get the socket.
 COPY --from=docker-tools /usr/local/bin/docker /usr/local/bin/docker

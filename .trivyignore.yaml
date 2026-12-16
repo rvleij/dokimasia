@@ -6,7 +6,52 @@ vulnerabilities:
     paths:
       - usr/local/libexec/docker/cli-plugins/docker-compose
     statement: >-
-      Upstream docker:29.10.1-cli (latest official release) bundles golang.org/x/net v0.60.0
-      inside the docker-compose CLI plugin. CVE-2026-78661 is a DoS in golang.org/x/net/html;
+      Upstream docker:29.10.2-cli (docker-compose v5.8.1, latest official release) bundles golang.org/x/net
+      v0.60.0 inside the docker-compose CLI plugin. CVE-2026-78661 is a DoS in golang.org/x/net/html;
       docker-compose only talks to the local Docker daemon socket and never parses untrusted HTML.
-      Expires 2027-01-15 so CI re-enforces once Docker ships a patched CLI release.
+      Expires 2027-01-15 so CI re-enforces once upstream ships a rebuilt docker-compose release.
+  - id: CVE-2026-97044
+    expired_at: 2027-01-15
+    paths:
+      - usr/local/libexec/docker/cli-plugins/docker-compose
+    statement: >-
+      docker:29.10.2-cli upgrades /usr/local/bin/docker to go1.27.5, while bundled docker-compose v5.8.1
+      is still built with go1.27.4 and golang.org/x/net v0.60.0. CVE-2026-97044 affects Unicode IDNA
+      hostname conversion; in the attested operator image docker-compose talks only to the local Docker
+      daemon Unix socket and never parses untrusted remote HTTP responses/proxies. Expires 2027-01-15.
+  - id: CVE-2026-97047
+    expired_at: 2027-01-15
+    paths:
+      - usr/local/libexec/docker/cli-plugins/docker-compose
+    statement: >-
+      docker:29.10.2-cli upgrades /usr/local/bin/docker to go1.27.5, while bundled docker-compose v5.8.1
+      is still built with go1.27.4 and golang.org/x/net v0.60.0. CVE-2026-97047 affects malicious HTTP
+      backend trailers; in the attested operator image docker-compose talks only to the local Docker
+      daemon Unix socket and never parses untrusted remote HTTP responses/proxies. Expires 2027-01-15.
+  - id: CVE-2026-97048
+    expired_at: 2027-01-15
+    paths:
+      - usr/local/libexec/docker/cli-plugins/docker-compose
+    statement: >-
+      docker:29.10.2-cli upgrades /usr/local/bin/docker to go1.27.5, while bundled docker-compose v5.8.1
+      is still built with go1.27.4. CVE-2026-97048 affects Content-Type/Content-Disposition header parsing;
+      in the attested operator image docker-compose talks only to the local Docker daemon Unix socket and
+      never parses untrusted remote HTTP responses/proxies. Expires 2027-01-15.
+  - id: CVE-2026-97049
+    expired_at: 2027-01-15
+    paths:
+      - usr/local/libexec/docker/cli-plugins/docker-compose
+    statement: >-
+      docker:29.10.2-cli upgrades /usr/local/bin/docker to go1.27.5, while bundled docker-compose v5.8.1
+      is still built with go1.27.4. CVE-2026-97049 affects Content-Disposition field/filename parsing;
+      in the attested operator image docker-compose talks only to the local Docker daemon Unix socket and
+      never parses untrusted remote HTTP responses/proxies. Expires 2027-01-15.
+  - id: CVE-2026-97053
+    expired_at: 2027-01-15
+    paths:
+      - usr/local/libexec/docker/cli-plugins/docker-compose
+    statement: >-
+      docker:29.10.2-cli upgrades /usr/local/bin/docker to go1.27.5, while bundled docker-compose v5.8.1
+      is still built with go1.27.4. CVE-2026-97053 affects HTTPS proxy leakage; in the attested operator
+      image docker-compose talks only to the local Docker daemon Unix socket and never talks through
+      untrusted remote HTTPS proxies. Expires 2027-01-15.

@@ -1,0 +1,29 @@
+# Opt-in overlay enabling `[auto_update].mode = "apply"` on standard Docker Compose stacks.
+#
+# Usage:
+#   docker compose -f compose.yaml -f deploy/compose.auto-update.yaml up -d
+#
+# Security note:
+#   Mounting `/var/run/docker.sock` grants container lifecycle authority (host-root
+#   equivalent) exclusively to `ops` so it can spawn short-lived detached updaters
+#   (`auto-updater-*`) without passing secrets to the updater container. Keep using
+#   the default `compose.yaml` alone if you prefer `mode = "notify_only"` (zero socket access).
+services:
+  ops:
+    image: ${DOKIMASIA_OPERATOR_IMAGE:-ghcr.io/rvleij/dokimasia-attested:${DOKIMASIA_IMAGE_TAG:-latest}}
+    environment:
+      DOCKER_GID: "${DOCKER_GID:-}"
+      DOKIMASIA_ATTACHMENT_EXTRACTION: "${DOKIMASIA_ATTACHMENT_EXTRACTION:-}"
+      DOKIMASIA_IMAGE: "${DOKIMASIA_IMAGE:-}"
+      DOKIMASIA_IMAGE_TAG: "${DOKIMASIA_IMAGE_TAG:-}"
+      DOKIMASIA_OPERATOR_IMAGE: "${DOKIMASIA_OPERATOR_IMAGE:-}"
+      DOKIMASIA_EXTRACTOR_IMAGE: "${DOKIMASIA_EXTRACTOR_IMAGE:-}"
+      DOKIMASIA_ENV_FILE: "${DOKIMASIA_ENV_FILE:-}"
+      DOKIMASIA_PORTAL_ENV_FILE: "${DOKIMASIA_PORTAL_ENV_FILE:-}"
+      DOKIMASIA_PORTAL_PORT: "${DOKIMASIA_PORTAL_PORT:-}"
+      DOKIMASIA_PORTAL_BIND: "${DOKIMASIA_PORTAL_BIND:-}"
+      DOKIMASIA_STATUS_PORT: "${DOKIMASIA_STATUS_PORT:-}"
+    group_add:
+      - "${DOCKER_GID:-989}"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock

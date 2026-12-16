@@ -66,6 +66,14 @@ def jobs():
             continue
         result[name] = dict(interval=interval, timeout=timeout,
                             command=[sys.executable, str(APP/'scripts'/script), *extra])
+    from . import auto_update as _auto_update
+    au = _auto_update.resolve_config(inst=inst if explicit else None)
+    if au.enabled:
+        result['auto-update'] = dict(
+            interval=au.check_interval_minutes * 60,
+            timeout=180,
+            command=[sys.executable, str(APP/'scripts'/'dokimasia-auto-update.py')],
+        )
     return result
 
 
@@ -143,6 +151,9 @@ def deploy_watch_interval(now, *, deployed_path=None):
 def due(name, spec, state, now):
     if state.get('retry_at', 0) > now:
         return False
+    if name == 'auto-update' and ((STATE / 'auto-update-notify-outbox.json').exists()
+                                  or (STATE / 'ops' / 'auto-update-notify-outbox.json').exists()):
+        return True
     if name == 'digest':
         local = dt.datetime.fromtimestamp(now, _ops_tz())
         return local.hour >= 8 and state.get('day') != local.date().isoformat()
@@ -231,7 +242,7 @@ def healthcheck():
         return int(any(s.get('running_since', time.time()) + jobs()[n]['timeout'] + 30 < time.time()
                        or (s.get('returncode', 0) != 0 and not (
                            n == 'deploy-watch' and deployment_locked()))
-                       for n,s in state['jobs'].items() if n in required and n not in ('baseline-relation', 'profile-backfill', 'tactic-learn', 'public-intel-sync', 'weekly-calibration')))
+                       for n,s in state['jobs'].items() if n in required and n not in ('baseline-relation', 'profile-backfill', 'tactic-learn', 'public-intel-sync', 'weekly-calibration', 'auto-update')))
     except (OSError, ValueError, KeyError):
         return 1
 
@@ -288,7 +299,7 @@ def _quiet_idle_output(name, output, prev_rc, rc):
         return False
     if name == 'deploy-watch':
         return True
-    if name == 'profile-backfill':
+    if name in ('profile-backfill', 'auto-update'):
         return output.strip() == ''
     if name.startswith('decision-notices-'):
         text = output.strip()
@@ -399,7 +410,7 @@ def main(argv=None):
             running[name] = (proc, log, now)
             row['running_since'] = now
             dirty = True
-            if not (row.get('returncode') == 0 and (name == 'deploy-watch' or name.startswith('decision-notices-'))):
+            if not (row.get('returncode') == 0 and (name in ('deploy-watch', 'auto-update') or name.startswith('decision-notices-'))):
                 print(json.dumps({'job':name,'started_at':now}), flush=True)
         if dirty or now - last_heartbeat_write >= HEARTBEAT_WRITE_S:
             state['heartbeat'] = now

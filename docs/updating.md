@@ -48,6 +48,51 @@ DOKIMASIA_ATTACHMENT_EXTRACTION=1 docker compose --profile attachments up -d
 
 ---
 
+## Automatic Updates (Opt-In)
+
+The `ops` scheduler can periodically inspect your configured container registry (`ghcr.io/rvleij` or `docker.io/rvleij`) for new releases or `main` builds and either notify the operator (`mode = "notify_only"`, default) or automatically apply updates via a short-lived detached updater container (`mode = "apply"`).
+
+### Configuration (`config/instance.toml`)
+
+```toml
+[auto_update]
+enabled = true
+channel = "releases"                 # "releases" (:latest / vYYYY.M.N) or "edge" (main / :edge)
+mode = "notify_only"                 # "notify_only" (no Docker socket) or "apply" (detached updater)
+check_interval_minutes = 60          # 15..1440
+registry_prefix = "ghcr.io/rvleij"   # or "docker.io/rvleij"
+backup_before_migration = true       # automatic pg_dump before new SQL migrations
+backup_retain = 5                    # keep last N pre-migration dumps under /state/backups/
+settle_seconds = 120                 # wait after publish so multi-arch + extractor images settle
+```
+
+*(If `[auto_update]` is omitted from `config/instance.toml`, `DOKIMASIA_AUTO_UPDATE*` environment variables can be used as a fallback on Compose stacks; see `.env.example`.)*
+
+### Two Operating Modes
+
+1. **Notifications only (`mode = "notify_only"` — zero Docker socket access):**
+   - Runs inside the standard `ops` container without any Docker socket mount.
+   - Polls the registry over HTTPS, enforces the settle window and extractor consistency gate, and notifies the operator once per new version.
+2. **Automatic cutover (`mode = "apply"`):**
+   - **Standard Docker Compose:** Layer [`deploy/compose.auto-update.yaml`](../deploy/compose.auto-update.yaml) alongside [`compose.yaml`](../compose.yaml) so `ops` runs on the `dokimasia-attested` image with `/var/run/docker.sock` access:
+     ```bash
+     docker compose -f compose.yaml -f deploy/compose.auto-update.yaml up -d
+     ```
+     Ensure `.env` stays readable by UID `10001` (or set `user:` accordingly) so `docker compose` inside the detached updater can parse `env_file`, and ensure `DOKIMASIA_IMAGE_TAG` matches your configured channel (`latest` for `releases`, `edge` for `edge`).
+   - **Attested operator deployments:** When `deployed.json` is present, the detached updater automatically fetches `origin`, verifies clean `main` fast-forward and release tag constraints, runs `scripts/dokimasia-release-train.py pull` (and `pull-extractor` when needed) before touching `main`, backs up PostgreSQL before new SQL migrations, and executes `git merge --ff-only` -> `dokimasia-deploy.py deploy|migrate|verify` -> `dokimasia.integrity check`. Both `DOKIMASIA_WATCH_ROOT` (also passed as `DOKIMASIA_HEALTH_SOURCE_ROOT` to `integrity check`, representing the writable Git checkout) and `DOKIMASIA_CONFIG_DIR` (`/config`) must be mounted writable on `ops` (and therefore on the spawned updater).
+
+### Built-In Safety Guardrails & Recovery
+
+- **Detached updater isolation:** Updates run inside a temporary `auto-updater-*` container spawned from the current trusted `ops` image (no secrets passed via CLI/env) so recreating `ops` mid-cutover never aborts verification or rollback. Post-cutover notifications flush via `/state/ops/auto-update-notify-outbox.json` once `ops` boots.
+- **Multi-image consistency gate:** If attachment extraction is active, updates wait until the extractor image matches the exact candidate commit revision.
+- **Automatic pre-migration backups:** Whenever a candidate includes newer `deploy/sql/00N-*.sql` migrations, Dokimasia writes a verified custom-format `pg_dump` to `/state/backups/pre-update-*.dump` (`0600`) inside the `dokimasia_state` volume and aborts before changing `main` or containers if backup fails.
+- **Circuit breaker:** If a candidate fails verification, cutover, or healthchecks, its commit SHA is recorded in `blocked_shas` (`/state/ops/auto-update.json`) so Dokimasia never retry-loops on a broken build. A newer commit supersedes the block automatically, or you can clear it manually after fixing the cause:
+  ```bash
+  docker compose exec ops python3 -m dokimasia.auto_update --clear-blocked
+  ```
+
+---
+
 ## Post-Upgrade Verification Checklist
 
 ```bash

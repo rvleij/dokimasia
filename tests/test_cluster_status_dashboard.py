@@ -207,10 +207,30 @@ class ClusterStatusUnitTests(unittest.TestCase):
                 "checked_at": now - 20,
                 "mailboxes": {"alice": {"ok": True, "health": "healthy", "poll_at": now - 15, "reasons": []}},
             }), encoding="utf-8")
+            (root / "ops" / "auto-update.json").write_text(json.dumps({
+                "enabled": True,
+                "channel": "releases",
+                "mode": "apply",
+                "deployment_mode": "compose",
+                "status": "update_available",
+                "checked_at": now - 12,
+                "current_version": "2026.12.4",
+                "current_sha": "a" * 40,
+                "available_version": "2099.1.0",
+                "available_sha": "b" * 40,
+                "last_backup": "/state/backups/pre-update-1.dump",
+                "PGPASSWORD": "must-not-leak",
+                "cached_tag_meta": {"secret": "internal"},
+            }), encoding="utf-8")
             st = cluster_status.read_local_state_fallback(state_dir=root, now=now)
             self.assertTrue(st["ops"]["ok"])
             self.assertEqual(st["ops"]["jobs"][0]["name"], "health")
             self.assertTrue(st["watchdog"]["mailboxes"]["alice"]["ok"])
+            au_st = st["auto_update"]
+            self.assertEqual(au_st["status"], "update_available")
+            self.assertEqual(au_st["last_backup"], "pre-update-1.dump")
+            self.assertNotIn("PGPASSWORD", au_st)
+            self.assertNotIn("cached_tag_meta", au_st)
 
     def test_status_dashboard_renders_trilingual_and_escapes_html(self):
         sample = {
@@ -284,6 +304,47 @@ class ClusterStatusUnitTests(unittest.TestCase):
         self.assertNotIn("weergave=status", member_html)
         self.assertIn(expected_ver, op_html)
         self.assertIn("weergave=status", op_html)
+
+    def test_status_dashboard_renders_auto_update_panel_and_disabled_state(self):
+        from datetime import datetime, timezone
+        from dokimasia import i18n, portal_pages
+        base_data = {
+            "checked_at": datetime(2026, 12, 9, 10, 0, tzinfo=timezone.utc),
+            "overall": "healthy",
+            "containers": [],
+            "mailboxes_checked": 0,
+            "mailboxes_ok": 0,
+            "integrity": None,
+            "ops": None,
+            "auto_update": None,
+        }
+        with i18n.use_language("en"):
+            disabled_html = portal_pages.status_dashboard(base_data, ["primary"], "")
+            self.assertIn(i18n.t("status.auto_update.disabled"), disabled_html)
+
+        enabled_data = dict(base_data, auto_update={
+            "enabled": True,
+            "channel": "releases",
+            "mode": "apply",
+            "deployment_mode": "compose",
+            "status": "blocked",
+            "checked_at": 1796810000.0,
+            "current_version": "2026.12.4",
+            "current_sha": "aaaa111",
+            "available_version": "2099.1.0",
+            "available_sha": "bbbb222",
+            "last_backup": "pre-update-1.dump",
+            "blocked_sha": "bbbb222",
+            "blocked_reason": "<script>alert(1)</script>",
+        })
+        for lang in ("en", "nl", "de"):
+            with i18n.use_language(lang):
+                html = portal_pages.status_dashboard(enabled_data, ["primary"], "")
+            self.assertIn("2099.1.0", html)
+            self.assertIn("bbbb222", html)
+            self.assertIn("pre-update-1.dump", html)
+            self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", html)
+            self.assertNotIn("<script>alert(1)</script>", html)
 
 
 class StatusDashboardHTTPAuthTests(unittest.TestCase):
@@ -363,6 +424,34 @@ class StatusDashboardHTTPAuthTests(unittest.TestCase):
             self.assertNotIn("dokimasia-alice", body_m)
             self.assertIn(f"v{dokimasia.__version__}", body_m)
             self.assertNotIn("weergave=status", body_m)
+
+    def test_overview_auto_update_callout_operator_only(self):
+        fake_stats = {
+            "now": 1796810000.0,
+            "days": None,
+            "week": 0,
+            "activity": {},
+            "agent_harness": {},
+        }
+        fake_au = {
+            "status": "update_available",
+            "available_version": "2099.1.0",
+            "available_sha": "bbbbbbb12345",
+        }
+        with mock.patch("dokimasia.decision_read.inbox", return_value=([], [], [], fake_stats)), \
+             mock.patch.object(cluster_status, "read_auto_update_status", return_value=fake_au):
+            code_op, body_op = self._get("/", "op@example.com")
+            self.assertEqual(code_op, 200)
+            self.assertIn("2099.1.0", body_op)
+            self.assertIn("bbbbbbb", body_op)
+            self.assertIn("weergave=status", body_op)
+
+            # Non-operator member must NEVER see operator auto-update callout or version/SHA
+            code_mem, body_mem = self._get("/", "member@example.com")
+            self.assertEqual(code_mem, 200)
+            self.assertNotIn("2099.1.0", body_mem)
+            self.assertNotIn("bbbbbbb", body_mem)
+            self.assertNotIn("weergave=status", body_mem)
 
 
 if __name__ == "__main__":

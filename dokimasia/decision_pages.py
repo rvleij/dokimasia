@@ -580,7 +580,39 @@ def _harness_callout(harness, selected):
     )
 
 
-def inbox(rows, recent, labels, selected, running, stats):
+def _auto_update_callout(auto_update, selected):
+    from . import i18n
+    if not isinstance(auto_update, dict):
+        return ''
+    st = str(auto_update.get('status') or '').strip().lower()
+    if st not in ('update_available', 'blocked', 'failed', 'misconfigured'):
+        return ''
+    if st == 'update_available':
+        badge_html = _badge(i18n.t('portal.overview.auto_update_available'), 'info')
+    elif st == 'misconfigured':
+        badge_html = _badge(i18n.t('portal.overview.auto_update_misconfigured'), 'warn')
+    else:
+        badge_html = _badge(i18n.t('portal.overview.auto_update_failed'), 'risk')
+    bits = [badge_html]
+    ver = str(auto_update.get('available_version') or '').strip()
+    sha = str(auto_update.get('available_sha') or auto_update.get('blocked_sha') or '').strip()[:7]
+    ref_parts = []
+    if ver:
+        ref_parts.append(ver if ver.startswith('v') else f'v{ver}')
+    if sha:
+        ref_parts.append(sha)
+    if ref_parts:
+        bits.append(f'<span class="muted"><code>{escape(" · ".join(ref_parts))}</code></span>')
+    href = _url('/', weergave='status', mailbox=selected)
+    return (
+        f'<section class="panel harness-strip" aria-label="{escape(i18n.t("portal.overview.auto_update_heading"))}">'
+        f'<div class="harness-strip-items"><strong>{escape(i18n.t("portal.overview.auto_update_heading"))}</strong>'
+        f'{"".join(bits)}</div>'
+        f'<a class="tap" href="{href}">{escape(i18n.t("portal.overview.auto_update_open"))}</a></section>'
+    )
+
+
+def inbox(rows, recent, labels, selected, running, stats, *, auto_update=None):
     from . import i18n
     content = []
     if len(labels) > 1:
@@ -613,6 +645,7 @@ def inbox(rows, recent, labels, selected, running, stats):
         tiles.append(f'<a class="{tile_cls}" href="#{anchor}">{tile}</a>' if anchor else
                      f'<div class="panel status-tile">{tile}</div>')
     callout = _harness_callout(harness, selected)
+    au_callout = _auto_update_callout(auto_update, selected)
     pending = _decision_rows(rows, now, 'published_at', selected, 'pending') if rows else f'<p>{escape(i18n.t("decisions.empty.pending"))}</p>'
     active = _decision_rows(current, now, None, selected, 'running') if current else f'<p>{escape(i18n.t("decisions.empty.running"))}</p>'
     if incomplete:
@@ -622,7 +655,7 @@ def inbox(rows, recent, labels, selected, running, stats):
         f'<a class="section-link" href="{_url(onderzoek=1, mailbox=selected)}">'
         f'{escape(i18n.t("portal.overview.flag_checks_link"))}</a>'
     )
-    content.extend(['<div class="status-grid">', *tiles, '</div>', callout, '<div class="dashboard-grid"><div>',
+    content.extend(['<div class="status-grid">', *tiles, '</div>', au_callout, callout, '<div class="dashboard-grid"><div>',
                     _section('pending', escape(i18n.t('decisions.section.pending')), pending),
                     _section('running', escape(i18n.t('decisions.section.running')), active),
                     _section('receipts', escape(i18n.t('decisions.section.receipts')), receipts), '</div><div>',

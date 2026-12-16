@@ -1228,7 +1228,8 @@ class CardHandler(BaseHTTPRequestHandler):
             conn = server.store_factory()
             if decision_id is None:
                 rows, recent, running, stats = decision_read.inbox(conn, [selected] if selected else labels)
-                body = decision_pages.inbox(rows, recent, labels, selected, running, stats)
+                au_status = cluster_status.read_auto_update_status() if is_operator else None
+                body = decision_pages.inbox(rows, recent, labels, selected, running, stats, auto_update=au_status)
             else:
                 d = decision_read.detail(conn, acl, principal, decision_id)
                 if not d:
