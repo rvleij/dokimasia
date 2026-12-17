@@ -326,11 +326,10 @@ def sanitize_excerpt(raw_bytes: bytes, *, max_chars: int = 1500) -> dict:
                 references.append(mid)
 
     plain, html = features.body_parts(msg)
-    body = strip_quoted_reply(plain) if plain else ""
-    if not body and html:
-        body = strip_quoted_reply(html)
-    body = strip_invisible_text(body)
+    plain_clean = strip_invisible_text(strip_quoted_reply(plain)) if plain else ""
+    html_clean = strip_invisible_text(strip_quoted_reply(html)) if html else ""
     cap = max(0, int(max_chars))
+    body = features._merge_body_alternatives(plain_clean, html_clean, cap)[0] if cap else ""
     excerpt = body[:cap] if cap else ""
 
     return {
