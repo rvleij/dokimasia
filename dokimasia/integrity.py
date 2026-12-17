@@ -33,7 +33,7 @@ DEFAULT_EXPECTED = os.environ.get(
 def modules(names):
     return ['dokimasia/'+n+'.py' for n in names.split()]
 
-BRAND_PACKS = ['dokimasia/brands/global.json', 'dokimasia/brands/nl.json']
+BRAND_PACKS = ['dokimasia/brands/global.json', 'dokimasia/brands/nl.json', 'dokimasia/brands/de.json']
 DETECTION_PACKS = [
     'dokimasia/packs/saas_abuse_global.json',
     'dokimasia/packs/tactics_community.json',

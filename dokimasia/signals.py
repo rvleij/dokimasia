@@ -1297,6 +1297,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
             "credible_link": credible_link}
     if vt_context: result['vt_context'] = vt_context
     if payment is not None: result['payment'] = payment
+    if is_own_auth: result['own_auth'] = True
     if verified_apple_relay: result['verified_apple_relay'] = True
     if qr_hosts_external: result['qr_hosts_external'] = qr_hosts_external
     if qr_hosts_first_party: result['qr_hosts_first_party'] = qr_hosts_first_party
@@ -1394,6 +1395,7 @@ CALIBRATION_SIGNAL_CODES = frozenset({
     "flood_buried_alert_candidate",
     "ocr_lookalike_domain",
     "ocr_link_host",
+    "ai_brand_domain_mismatch",
 })
 
 

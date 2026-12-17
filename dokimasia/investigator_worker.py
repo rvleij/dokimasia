@@ -223,6 +223,7 @@ def build_job_payload(
         "asks_for": dict(getattr(verdict, "asks_for", None) or {}),
         "novelty_only": bool(getattr(verdict, "novelty_only", False)),
         "claimed_org": str(getattr(verdict, "claimed_org", "") or "")[:120],
+        "sender_brand_fit": str(getattr(verdict, "sender_brand_fit", "unknown") or "unknown"),
         "payment_kind": str(getattr(verdict, "payment_kind", "none") or "none"),
         "bill": dict(getattr(verdict, "bill", None) or {}) if isinstance(getattr(verdict, "bill", None), dict) else None,
     }
@@ -298,6 +299,7 @@ def _rehydrate_verdict(raw: dict | None) -> Verdict:
         bill=v.get("bill") if isinstance(v.get("bill"), dict) else None,
         novelty_only=bool(v.get("novelty_only")),
         claimed_org=str(v.get("claimed_org") or ""),
+        sender_brand_fit=str(v.get("sender_brand_fit") or "unknown"),
         payment_kind=str(v.get("payment_kind") or "none"),
     )
 

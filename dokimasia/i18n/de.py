@@ -238,6 +238,7 @@ STRINGS = {
         "flood_buried_alert_candidate": "Sicherheits-/Bankmeldung während Mailflut",
         "ocr_lookalike_domain": "Ähnliche Domain in Bild-OCR",
         "ocr_link_host": "Externer Link in Bild-OCR",
+        "ai_brand_domain_mismatch": "KI-Marken-/Domain-Abweichung",
     },
     "MAILBOX_ARCHETYPE_META": {
         "low_volume": ("Basislinie im Aufbau (<30 Mails)", "info"),

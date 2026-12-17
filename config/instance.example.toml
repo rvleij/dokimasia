@@ -80,7 +80,7 @@ operator_integrity = false
 # Brand Domain Packs
 # ---------------------------------------------------------------------------
 [brands]
-packs = ["global"]            # Add "nl" for Dutch banks/government/telecom: ["global", "nl"]
+packs = ["global"]            # Add "nl" or "de" for regional banks/government/telecom: ["global", "nl", "de"]
 # custom_file = "/config/brands-custom.toml"
 
 # ---------------------------------------------------------------------------

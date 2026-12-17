@@ -226,6 +226,38 @@ class DateTest(unittest.TestCase):
         facts = F.sender_facts(self.with_date("Thu, 5 Nov 2026 10:18:10 +0100"))
         self.assertEqual(facts["date"], "2026-11-05 10:18 (Thu)")
 
+    def test_sender_facts_carry_subject_and_default_empty(self):
+        m = EmailMessage()
+        m["From"] = "sender@example.com"
+        m["Subject"] = "Dringende Zahlungsaufforderung"
+        facts = F.sender_facts(m)
+        self.assertEqual(facts["subject"], "Dringende Zahlungsaufforderung")
+
+        m_empty = EmailMessage()
+        m_empty["From"] = "sender@example.com"
+        self.assertEqual(F.sender_facts(m_empty)["subject"], "")
+
+        from unittest import mock
+        from dokimasia import detection_packs, signals
+        raw = (
+            b"From: Service <info@example.org>\r\n"
+            b"Subject: Urgent invoice overdue - verify account immediately\r\n"
+            b"Authentication-Results: mx.example; spf=pass; dkim=pass; dmarc=pass\r\n"
+            b"\r\nHello.\r\n"
+        )
+        msg = F.parse_message(raw)
+        facts_rule = F.sender_facts(msg)
+        self.assertTrue(facts_rule["subject"])
+        # Tactic rule matching on Subject sees facts['subject'] via rule_signals -> detection_packs.evaluate_tactic_rules.
+        tactics_seen: list[str] = []
+        orig_eval = detection_packs.evaluate_tactic_rules
+        def spy_eval(*args, **kwargs):
+            tactics_seen.append(kwargs.get("subject", ""))
+            return orig_eval(*args, **kwargs)
+        with mock.patch.object(detection_packs, "evaluate_tactic_rules", side_effect=spy_eval):
+            signals.rule_signals(msg, tactic_rules=({"id": "dummy_subject_rule"},))
+        self.assertEqual(tactics_seen, ["Urgent invoice overdue - verify account immediately"])
+
 
 class AttachmentsSummaryTest(unittest.TestCase):
     """The prompt's `Bijlagen:` line is evidence; the risky list is a signal. Never the same list."""

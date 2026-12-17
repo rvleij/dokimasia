@@ -573,5 +573,104 @@ class FirstContactFloorTest(unittest.TestCase):
         self.assertNotIn("eerste contact vanaf dit adres", out["hits"])
 
 
+class AiBrandDomainMismatchTests(unittest.TestCase):
+    @staticmethod
+    def _base_signals(**overrides):
+        base = {
+            "floor": "safe",
+            "hard": False,
+            "hard_hits": [],
+            "hits": [],
+            "signal_codes": [],
+            "raises": [],
+            "bulk": False,
+            "auth": {"spf": "pass", "dkim": "pass", "dmarc": "pass"},
+            "first_contact": True,
+            "new_sender": True,
+            "history_hits": 0,
+            "sent_to": 0,
+            "credible_link": False,
+            "facts": {"freemail": False, "registrable_domain": "lookalike-sender.example"},
+        }
+        base.update(overrides)
+        return base
+
+    def test_cold_ai_mismatch_raises_soft_review_and_research_candidate_without_mutating_input(self):
+        verdict = Verdict(
+            verdict="safe",
+            confidence=0.91,
+            category="order",
+            claimed_org="Zalando",
+            sender_brand_fit="mismatch",
+        )
+        sig_in = self._base_signals()
+        assessment = E.assess_contact(
+            signals=sig_in,
+            verdict=verdict,
+            body="Your Zalando parcel is ready",
+            links=[],
+            attachments=[],
+            personal_score=0,
+            facts=sig_in["facts"],
+        )
+        self.assertTrue(assessment.get("ai_brand_mismatch"))
+        self.assertTrue(assessment["research_candidate"])
+        self.assertEqual(assessment["evidence"], ["afzenderdomein past niet bij geclaimd merk 'Zalando'"])
+
+        sig_out, decision = E.contact_decision(verdict, sig_in, assessment)
+        self.assertEqual(sig_in["signal_codes"], [])
+        self.assertIn("ai_brand_domain_mismatch", sig_out["signal_codes"])
+        self.assertEqual(sig_out["floor"], "review")
+        self.assertGreaterEqual(decision.level, 1)
+        self.assertEqual(decision.action, "flag_only")
+
+    def test_intermediary_matches_and_unknown_never_trigger(self):
+        sig_in = self._base_signals()
+        for fit in ("matches", "intermediary", "unknown"):
+            verdict = Verdict(verdict="safe", confidence=0.91, category="order",
+                              claimed_org="Zalando", sender_brand_fit=fit)
+            assessment = E.assess_contact(
+                signals=sig_in, verdict=verdict, body="Invoice via Mollie",
+                links=[], attachments=[], personal_score=0, facts=sig_in["facts"],
+            )
+            self.assertFalse(assessment.get("ai_brand_mismatch"), fit)
+            sig_out, decision = E.contact_decision(verdict, sig_in, assessment)
+            self.assertNotIn("ai_brand_domain_mismatch", sig_out.get("signal_codes", ()))
+            self.assertEqual(decision.level, 0)
+
+    def test_suppressed_by_verified_brand_trusted_own_auth_or_established_history(self):
+        verdict = Verdict(verdict="safe", confidence=0.91, category="order",
+                          claimed_org="Zalando", sender_brand_fit="mismatch")
+        cases = [
+            ("brand_verified", self._base_signals(), {"brand_verified": True}),
+            ("human_trusted", self._base_signals(), {"relation": {"kind": "vertrouwd", "kind_source": "human", "in_n": 1}}),
+            ("trusted_bill", self._base_signals(trusted_bill=True), {}),
+            ("own_auth", self._base_signals(own_auth=True), {}),
+            ("local_submission", self._base_signals(auth={"local_submission": True}), {}),
+            ("established_in_n", self._base_signals(), {"relation": {"in_n": 2, "out_n": 0, "in_junk": 0}}),
+            ("established_out_n", self._base_signals(), {"relation": {"in_n": 0, "out_n": 1, "in_junk": 0}}),
+            ("established_history", self._base_signals(history_hits=2), {}),
+            ("established_domain", self._base_signals(), {"domain_relation": {"dom": "partner.example", "in_n": 2, "in_junk": 0}}),
+            ("brand_mismatch_already_present", self._base_signals(signal_codes=["brand_mismatch"]), {}),
+            ("freemail_org_claim_already_fired", self._base_signals(facts={"freemail": True, "registrable_domain": "gmail.com"}), {}),
+        ]
+        for label, sig_in, kwargs in cases:
+            assessment = E.assess_contact(
+                signals=sig_in, verdict=verdict, body="Order status",
+                links=[], attachments=[], personal_score=0,
+                facts=sig_in["facts"], **kwargs,
+            )
+            self.assertFalse(assessment.get("ai_brand_mismatch"), label)
+
+        # Shared sender domain in domain_relation must NOT count as established domain trust.
+        sig_shared = self._base_signals()
+        assessment_shared = E.assess_contact(
+            signals=sig_shared, verdict=verdict, body="Order status",
+            links=[], attachments=[], personal_score=0, facts=sig_shared["facts"],
+            domain_relation={"dom": "sendgrid.net", "in_n": 20, "in_junk": 0},
+        )
+        self.assertTrue(assessment_shared.get("ai_brand_mismatch"))
+
+
 if __name__ == "__main__":
     unittest.main()

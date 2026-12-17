@@ -1233,6 +1233,8 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
     evidence['model_contact'] = dict(asks_for=verdict.asks_for, novelty_only=verdict.novelty_only)
     if verdict.claimed_org:
         evidence['model_contact']['claimed_org'] = verdict.claimed_org
+    if getattr(verdict, 'sender_brand_fit', 'unknown') != 'unknown':
+        evidence['model_contact']['sender_brand_fit'] = verdict.sender_brand_fit
     if getattr(verdict, 'payment_kind', 'none') != 'none':
         evidence['model_contact']['payment_kind'] = verdict.payment_kind
         if verdict.payment_kind == 'autopay_or_prepaid' and (verdict.asks_for or {}).get('payment'):

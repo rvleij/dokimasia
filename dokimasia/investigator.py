@@ -1832,6 +1832,13 @@ def build_investigator_initial_prompt(
         "attachments_count": len(attachments or ()),
         "queryable_domains": sorted(allowed_domains or set())[:20],
     }
+    if verdict_obj is not None:
+        co = str(getattr(verdict_obj, "claimed_org", "") or "").strip()
+        sbf = str(getattr(verdict_obj, "sender_brand_fit", "unknown") or "unknown").strip().lower()
+        if co:
+            meta_summary["claimed_org"] = imap_context.strip_invisible_text(co)[:120]
+        if sbf and sbf != "unknown":
+            meta_summary["sender_brand_fit"] = sbf
     if sig.get("link_host_enrichment"):
         meta_summary["link_host_cname_context"] = {
             "informational_only": True,

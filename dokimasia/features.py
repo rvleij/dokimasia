@@ -317,6 +317,7 @@ def sender_facts(msg: EmailMessage, brand_names: tuple[str, ...] = ()) -> dict:
         "return_path_domain": (_addr_list(msg.get("Return-Path", "")) or [("", "")])[0][1]
                               .rsplit("@", 1)[-1],
         "date": mail_date(msg),
+        "subject": str(msg.get("Subject", "") or ""),
     }
 
 

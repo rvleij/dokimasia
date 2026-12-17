@@ -305,6 +305,27 @@ class GenericInstanceWiringTests(unittest.TestCase):
         self.assertEqual(nl_and_custom["Acme Corp"], ("acme.example",))
         self.assertNotIn("Kendrion", nl_and_custom)
 
+        de_packs = brand_domains.load_brand_packs(("global", "de"))
+        self.assertIn("Deutsche Bank", de_packs)
+        self.assertIn("Lufthansa", de_packs)
+        self.assertIn("ELSTER", de_packs)
+        self.assertIn("DKB", de_packs)
+        self.assertIn("Zalando", de_packs)
+        self.assertIn("dhlpaket.de", de_packs["DHL"])
+        self.assertIn("dpd.de", de_packs["DPD"])
+        self.assertNotIn("Sparkasse", de_packs)
+        self.assertNotIn("Volksbank", de_packs)
+        self.assertNotIn("Finanzamt", de_packs)
+        from dokimasia import features as _feat, signals as _sig
+        de_flat = set(brand_domains.flatten(de_packs))
+        self.assertFalse(de_flat & (_feat.FREEMAIL | _feat.SHARED_MAILBOX_DOMAINS))
+        for safe_dom in (
+            "t-online.de", "online.de", "bayer.com", "cinestar.de", "hermes.com",
+            "bahn-bkk.de", "s-bahn-rhein-main.de", "hahn.de", "zahn.de",
+            "web.de", "gmx.de", "example.de", "zahnarzt-muenchen.de",
+        ):
+            self.assertIsNone(_sig.lookalike(safe_dom, tuple(de_flat)), safe_dom)
+
         with self.assertRaises(ValueError):
             brand_domains.load_brand_packs("global")  # type: ignore[arg-type]
         with self.assertRaises(ValueError):

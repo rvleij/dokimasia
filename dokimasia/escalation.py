@@ -590,6 +590,45 @@ def assess_contact(*, signals: dict, verdict, body: str, links, attachments,
                               and (signals.get('first_contact') or signals.get('new_sender')))
     if freemail_org_claim:
         evidence.append(f"claimt organisatie '{claimed_org}' vanaf vrije mail")
+    sender_brand_fit = str(getattr(verdict, 'sender_brand_fit', 'unknown') or 'unknown').strip().lower()
+    auth = signals.get('auth') or {}
+    is_local_or_own = bool(signals.get('own_auth') or auth.get('local_submission') or auth.get('local_mta_injected'))
+    rel_kind = (relation or {}).get('kind') if isinstance(relation, dict) else None
+    rel_source = (relation or {}).get('kind_source') if isinstance(relation, dict) else None
+    is_trusted = bool(human_trusted(rel_kind, rel_source) or signals.get('trusted_bill'))
+    in_n, out_n, in_junk = _relation_counts(relation)
+    hist_in = int(signals.get('history_hits') or 0)
+    hist_out = int(signals.get('sent_to') or 0)
+    from .baseline import is_shared_sender_domain
+    dom_name = str(domain_relation.get('dom') or '').strip().lower() if isinstance(domain_relation, dict) else ''
+    dom_established = bool(
+        isinstance(domain_relation, dict)
+        and dom_name
+        and not is_shared_sender_domain(dom_name)
+        and int(domain_relation.get('in_n') or 0) >= 2
+        and int(domain_relation.get('in_junk') or 0) == 0
+    )
+    is_established = bool(
+        (in_junk == 0 and (in_n >= 2 or out_n >= 1 or hist_in >= 2 or hist_out >= 1))
+        or dom_established
+    )
+    existing_codes = set(signals.get('signal_codes') or ())
+    has_hard = bool(signals.get('hard') or signals.get('hard_hits'))
+    ai_brand_mismatch = bool(
+        sender_brand_fit == 'mismatch'
+        and not brand_verified
+        and not has_hard
+        and not is_trusted
+        and not is_local_or_own
+        and not is_established
+        and not freemail_org_claim
+        and 'brand_mismatch' not in existing_codes
+    )
+    if ai_brand_mismatch:
+        if claimed_org:
+            evidence.append(f"afzenderdomein past niet bij geclaimd merk '{claimed_org}'")
+        else:
+            evidence.append("afzenderdomein past niet bij geclaimd merk")
     if uncertain:
         evidence.append('te weinig data: categorie onbekend of model onvoldoende zeker')
     campaign_repeat = int(signals.get('campaign_prior') or 0) >= 1
@@ -604,8 +643,11 @@ def assess_contact(*, signals: dict, verdict, body: str, links, attachments,
                research_candidate=bool(uncertain
                                        or (campaign_repeat and 'paid_service' in intent)
                                        or ('third_party_referral' in intent and not routine)
-                                       or freemail_org_claim),
+                                       or freemail_org_claim
+                                       or ai_brand_mismatch),
                evidence=evidence)
+    if ai_brand_mismatch:
+        out['ai_brand_mismatch'] = True
     if routine_payment:
         out['routine_payment'] = True
         out['routine_payment_note'] = routine_payment_note
@@ -625,6 +667,11 @@ def contact_decision(verdict, signals: dict, assessment: dict) -> tuple[dict, po
             sig['hits'] = [*sig.get('hits', ()), note]
     if assessment.get('routine_paid_service'):
         sig['routine_paid_service'] = True
+    if assessment.get('ai_brand_mismatch'):
+        codes = list(sig.get('signal_codes') or ())
+        if 'ai_brand_domain_mismatch' not in codes:
+            codes.append('ai_brand_domain_mismatch')
+        sig['signal_codes'] = codes
     if evidence:
         sig['hits'] = [*evidence, *sig['hits']]
         if sig['floor'] == 'safe':
