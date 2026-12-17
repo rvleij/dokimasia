@@ -72,7 +72,7 @@ class DecisionHTTP(DecisionFixture, unittest.TestCase):
             res = http.getresponse()
             self.assertEqual(res.getheader('Cache-Control'), 'no-store')
             self.assertIn("default-src 'none'", res.getheader('Content-Security-Policy'))
-            self.assertEqual(res.getheader('Referrer-Policy'), 'no-referrer')
+            self.assertEqual(res.getheader('Referrer-Policy'), 'same-origin')
             return res.status, dict(res.getheaders()), res.read().decode()
 
     def form(self, ident, action, principal=ROBIN):
