@@ -98,6 +98,7 @@ STRINGS = {
     "status.auto_update.last_result": "Last outcome",
     "status.auto_update.last_backup": "Last pre-migration backup",
     "status.auto_update.blocked": "Blocked commit",
+    "status.auto_update.jump_details": "View update details ↓",
     "status.auto_update.disabled": "Automatic updates are disabled or have not checked yet.",
     "status.auto_update.state.up_to_date": "Up to date",
     "status.auto_update.state.updated": "Updated",

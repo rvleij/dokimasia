@@ -1,6 +1,7 @@
 """Optional extractor attestation, without weakening unknown/application guards."""
 import copy
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -101,8 +102,20 @@ class ExtractorContract(unittest.TestCase):
 
     def collect(self):return i.collect_extractor(ROOT,self.transport)
 
+    def _write_instance(self, extra_features=''):
+        inst_path=self.root/'instance.toml'
+        inst_path.write_text(
+            '[instance]\nname = "Test"\n\n[mailboxes.primary]\naddress = "primary@example.org"\n'
+            + (f'\n[features]\n{extra_features}' if extra_features else ''),
+            encoding='utf-8',
+        )
+        return str(inst_path)
+
     def test_separate_image_attests_without_uniformity_exemption_for_apps(self):
-        row=self.collect();self.assertEqual(row['state'],'ok');self.assertTrue(row['evidence']['channel_volatile'])
+        with patch.dict(os.environ, {'DOKIMASIA_INSTANCE_CONFIG': '', i.EXTRACTOR_APPARMOR_ENV: ''}):
+            row=self.collect()
+        self.assertEqual(row['state'],'ok');self.assertTrue(row['evidence']['channel_volatile'])
+        self.assertEqual(row['evidence']['apparmor_profile'],'docker-default')
         app={'image_id':'sha256:'+'e'*64,'state':'ok','components':{'daemon':i.verdict('ok','current')}}
         result={'units':{'a':copy.deepcopy(app),'b':copy.deepcopy(app),'attachment-extractor':row}}
         self.assertEqual(i.enforce_uniformity(result)['units']['a']['state'],'ok')
@@ -119,6 +132,72 @@ class ExtractorContract(unittest.TestCase):
     def test_seccomp_drift_is_red(self):
         self.info['HostConfig']['SecurityOpt'][-1]='seccomp={}'
         with self.assertRaisesRegex(ValueError,'seccomp'):self.collect()
+
+    def test_unconfined_apparmor_fails_closed_by_default(self):
+        self.info['HostConfig']['SecurityOpt'][1]='apparmor=unconfined'
+        with patch.dict(os.environ, {'DOKIMASIA_INSTANCE_CONFIG': '', i.EXTRACTOR_APPARMOR_ENV: ''}):
+            with self.assertRaisesRegex(ValueError,'extractor-seccomp-mismatch'):self.collect()
+
+    def test_env_opt_in_apparmor_profiles_and_boundary_locks(self):
+        for profile, opt in (
+            ('unconfined', 'apparmor=unconfined'),
+            ('unconfined', 'apparmor:unconfined'),
+            ('dokimasia-extractor', 'apparmor=dokimasia-extractor'),
+        ):
+            with self.subTest(profile=profile, opt=opt):
+                self.info['HostConfig']['SecurityOpt'][1]=opt
+                with patch.dict(os.environ, {'DOKIMASIA_INSTANCE_CONFIG': '', i.EXTRACTOR_APPARMOR_ENV: profile}):
+                    row=self.collect()
+                self.assertEqual(row['state'],'ok')
+                self.assertEqual(row['evidence']['apparmor_profile'],profile)
+
+        # Mismatched AppArmor must still fail closed.
+        self.info['HostConfig']['SecurityOpt'][1]='apparmor=docker-default'
+        with patch.dict(os.environ, {'DOKIMASIA_INSTANCE_CONFIG': '', i.EXTRACTOR_APPARMOR_ENV: 'unconfined'}):
+            with self.assertRaisesRegex(ValueError,'extractor-seccomp-mismatch'):self.collect()
+
+        # Other sandbox boundaries remain strictly enforced even under unconfined.
+        self.info['HostConfig']['SecurityOpt']=['apparmor=unconfined','seccomp='+json.dumps(self.profile)]
+        with patch.dict(os.environ, {'DOKIMASIA_INSTANCE_CONFIG': '', i.EXTRACTOR_APPARMOR_ENV: 'unconfined'}):
+            with self.assertRaisesRegex(ValueError,'extractor-seccomp-mismatch'):self.collect()
+
+        self.info['HostConfig']['SecurityOpt']=['no-new-privileges:true','apparmor=unconfined','seccomp={}']
+        with patch.dict(os.environ, {'DOKIMASIA_INSTANCE_CONFIG': '', i.EXTRACTOR_APPARMOR_ENV: 'unconfined'}):
+            with self.assertRaisesRegex(ValueError,'extractor-seccomp-mismatch'):self.collect()
+
+        self.info['HostConfig']['SecurityOpt']=['no-new-privileges:true','apparmor=unconfined','seccomp='+json.dumps(self.profile),'label=disable']
+        with patch.dict(os.environ, {'DOKIMASIA_INSTANCE_CONFIG': '', i.EXTRACTOR_APPARMOR_ENV: 'unconfined'}):
+            with self.assertRaisesRegex(ValueError,'extractor-seccomp-mismatch'):self.collect()
+
+        self.info['HostConfig']['SecurityOpt']=['no-new-privileges:true','apparmor=unconfined','seccomp='+json.dumps(self.profile)]
+        self.info['HostConfig']['NetworkMode']='bridge'
+        with patch.dict(os.environ, {'DOKIMASIA_INSTANCE_CONFIG': '', i.EXTRACTOR_APPARMOR_ENV: 'unconfined'}):
+            with self.assertRaisesRegex(ValueError,'extractor-boundary-mismatch'):self.collect()
+        self.info['HostConfig']['NetworkMode']='none'
+
+        with patch.dict(os.environ, {'DOKIMASIA_INSTANCE_CONFIG': '', i.EXTRACTOR_APPARMOR_ENV: 'bad profile!'}):
+            with self.assertRaisesRegex(ValueError,'extractor-apparmor-policy-invalid'):self.collect()
+
+    def test_instance_toml_apparmor_opt_in_and_precedence_over_env(self):
+        for profile in ('unconfined', 'dokimasia-extractor'):
+            inst_path=self._write_instance(f'extractor_apparmor = "{profile}"\n')
+            self.info['HostConfig']['SecurityOpt'][1]=f'apparmor={profile}'
+            with patch.dict(os.environ, {'DOKIMASIA_INSTANCE_CONFIG': inst_path, i.EXTRACTOR_APPARMOR_ENV: ''}):
+                row=self.collect()
+            self.assertEqual(row['state'],'ok')
+            self.assertEqual(row['evidence']['apparmor_profile'],profile)
+
+        # Explicit docker-default in instance.toml cannot be weakened by env var.
+        strict_inst=self._write_instance('extractor_apparmor = "docker-default"\n')
+        self.info['HostConfig']['SecurityOpt'][1]='apparmor=unconfined'
+        with patch.dict(os.environ, {'DOKIMASIA_INSTANCE_CONFIG': strict_inst, i.EXTRACTOR_APPARMOR_ENV: 'unconfined'}):
+            with self.assertRaisesRegex(ValueError,'extractor-seccomp-mismatch'):self.collect()
+
+        # When omitted from instance.toml, env fallback still works.
+        omitted_inst=self._write_instance('')
+        with patch.dict(os.environ, {'DOKIMASIA_INSTANCE_CONFIG': omitted_inst, i.EXTRACTOR_APPARMOR_ENV: 'unconfined'}):
+            row=self.collect()
+        self.assertEqual(row['evidence']['apparmor_profile'],'unconfined')
 
     def test_raw_host_mount_is_red(self):
         self.info['Mounts'].append({'Type':'bind','Destination':'/secrets'})

@@ -2244,6 +2244,31 @@ def status_dashboard(data: dict, labels, selected: str = '') -> str:
     mailboxes = data.get('mailboxes') or []
     integrity = data.get('integrity') or {}
     ops = data.get('ops')
+    au = data.get('auto_update')
+    au_status = str(au.get('status') or '').strip().lower() if isinstance(au, dict) else ''
+
+    content: list[str] = []
+    if au_status in ('misconfigured', 'failed', 'blocked'):
+        banner_cls = 'panel urgent-banner' if au_status in ('failed', 'blocked') else 'panel mailclient-banner'
+        ref_bits: list[str] = []
+        avail_ver = str(au.get('available_version') or '').strip()
+        if avail_ver:
+            ref_bits.append(avail_ver if avail_ver.startswith('v') else f'v{avail_ver}')
+        target_sha = str(au.get('blocked_sha') or au.get('available_sha') or '').strip()[:7]
+        if target_sha:
+            ref_bits.append(target_sha)
+        detail_txt = str(au.get('blocked_reason') or au.get('last_result') or '').strip()[:160]
+        parts: list[str] = []
+        if ref_bits:
+            parts.append(f'<code>{escape(" · ".join(ref_bits))}</code>')
+        if detail_txt:
+            parts.append(escape(detail_txt))
+        parts.append(f'<a class="jump-link" href="#auto-update">{escape(i18n.t("status.auto_update.jump_details"))}</a>')
+        content.append(
+            f'<section class="{banner_cls}" role="alert" aria-labelledby="status-auto-update-alert">'
+            f'<h2 id="status-auto-update-alert">{escape(i18n.t("status.auto_update.heading"))} {_auto_update_badge(au_status)}</h2>'
+            f'<p>{" · ".join(parts)}</p></section>'
+        )
 
     ver_display = str(runtime.get('display_version') or dp._version_string())
     attested = bool(runtime.get('attested'))
@@ -2282,18 +2307,23 @@ def status_dashboard(data: dict, labels, selected: str = '') -> str:
         integ_metric = dp._badge(i18n.t('status.state.na'), 'info')
         integ_sub = i18n.t('status.tile.integrity_na')
 
+    cluster_tile_cls = 'panel status-tile is-alert' if c_unhealthy > 0 else 'panel status-tile'
+    mb_tile_cls = 'panel status-tile is-alert' if (mb_checked > 0 and mb_ok < mb_checked) else 'panel status-tile'
+    integ_alert = integ_verdict in ('drift', 'degraded', 'unproven', 'warning') or (integ_verdict is not None and integ_stale)
+    integ_tile_cls = 'panel status-tile is-alert' if integ_alert else 'panel status-tile'
+
     tiles = [
         f'<div class="panel status-tile"><strong>{escape(i18n.t("status.tile.version"))}</strong>'
         f'<span class="metric">{escape(ver_display)}</span><small>{escape(ver_sub)}</small></div>',
-        f'<div class="panel status-tile"><strong>{escape(i18n.t("status.tile.cluster"))}</strong>'
+        f'<div class="{cluster_tile_cls}"><strong>{escape(i18n.t("status.tile.cluster"))}</strong>'
         f'<span class="metric">{escape(cluster_metric)}</span><small>{escape(cluster_sub)}</small></div>',
-        f'<div class="panel status-tile"><strong>{escape(i18n.t("status.tile.mailboxes"))}</strong>'
+        f'<div class="{mb_tile_cls}"><strong>{escape(i18n.t("status.tile.mailboxes"))}</strong>'
         f'<span class="metric">{escape(mb_metric)}</span><small>{escape(mb_sub)}</small></div>',
-        f'<div class="panel status-tile"><strong>{escape(i18n.t("status.tile.integrity"))}</strong>'
+        f'<div class="{integ_tile_cls}"><strong>{escape(i18n.t("status.tile.integrity"))}</strong>'
         f'<span class="metric" style="font-size:1.1rem;padding:.35rem 0">{integ_metric}</span>'
         f'<small>{escape(integ_sub)}</small></div>',
     ]
-    content = ['<div class="status-grid">' + ''.join(tiles) + '</div>']
+    content.append('<div class="status-grid">' + ''.join(tiles) + '</div>')
 
     # Stack Containers panel
     if not data.get('cluster_available'):
@@ -2452,9 +2482,7 @@ def status_dashboard(data: dict, labels, selected: str = '') -> str:
         '</div>'
     )
 
-    au = data.get('auto_update')
     if isinstance(au, dict) and au.get('status'):
-        au_status = str(au.get('status') or '')
         au_dl = [
             f'<dt>{escape(i18n.t("status.auto_update.status"))}</dt><dd>{_auto_update_badge(au_status)}</dd>',
             f'<dt>{escape(i18n.t("status.auto_update.channel"))}</dt><dd><code>{escape(str(au.get("channel") or "—"))}</code> · <code>{escape(str(au.get("mode") or "—"))}</code></dd>',
@@ -2491,12 +2519,12 @@ def status_dashboard(data: dict, labels, selected: str = '') -> str:
                 blk_txt += f' — {au["blocked_reason"]}'
             au_dl.append(f'<dt>{escape(i18n.t("status.auto_update.blocked"))}</dt><dd>{escape(blk_txt)}</dd>')
         content.append(
-            f'<section class="panel"><h2>{escape(i18n.t("status.auto_update.heading"))}</h2>'
+            f'<section class="panel" id="auto-update"><h2>{escape(i18n.t("status.auto_update.heading"))}</h2>'
             f'<dl class="measured-list">{"".join(au_dl)}</dl></section>'
         )
     else:
         content.append(
-            f'<section class="panel"><h2>{escape(i18n.t("status.auto_update.heading"))}</h2>'
+            f'<section class="panel" id="auto-update"><h2>{escape(i18n.t("status.auto_update.heading"))}</h2>'
             f'<p class="muted">{escape(i18n.t("status.auto_update.disabled"))}</p></section>'
         )
 

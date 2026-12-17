@@ -345,6 +345,65 @@ class ClusterStatusUnitTests(unittest.TestCase):
             self.assertIn("pre-update-1.dump", html)
             self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", html)
             self.assertNotIn("<script>alert(1)</script>", html)
+            self.assertIn('role="alert"', html)
+            self.assertIn('class="panel urgent-banner"', html)
+            self.assertIn('href="#auto-update"', html)
+            self.assertIn('id="auto-update"', html)
+
+        misconf_data = dict(base_data, auto_update={
+            "enabled": True,
+            "channel": "releases",
+            "mode": "apply",
+            "status": "misconfigured",
+            "available_version": "2099.1.0",
+            "available_sha": "cccc333",
+            "last_result": "missing socket",
+        })
+        with i18n.use_language("en"):
+            misconf_html = portal_pages.status_dashboard(misconf_data, ["primary"], "")
+        self.assertIn('role="alert"', misconf_html)
+        self.assertIn('class="panel mailclient-banner"', misconf_html)
+        self.assertIn("missing socket", misconf_html)
+        self.assertIn('href="#auto-update"', misconf_html)
+
+        for ok_status in ("up_to_date", "updated", "update_available", "idle", "disabled", "error"):
+            ok_data = dict(base_data, auto_update={
+                "enabled": True,
+                "channel": "releases",
+                "mode": "apply",
+                "status": ok_status,
+            })
+            with i18n.use_language("en"):
+                ok_html = portal_pages.status_dashboard(ok_data, ["primary"], "")
+            self.assertNotIn('id="status-auto-update-alert"', ok_html)
+
+    def test_build_status_snapshot_degrades_overall_on_auto_update_failures(self):
+        app_ok = {"name": "dokimasia-portal-1", "service": "portal", "status": "running", "running": True, "exit_code": 0, "health": "healthy"}
+        for bad_au in ("misconfigured", "failed", "blocked"):
+            with self.subTest(status=bad_au), mock.patch.object(
+                cluster_status,
+                "fetch_status_service",
+                return_value={
+                    "containers": [app_ok],
+                    "integrity": {"verdict": "ok", "stale": False},
+                    "auto_update": {"status": bad_au, "last_result": "err"},
+                },
+            ):
+                snap = cluster_status.build_status_snapshot(_DummyConn(fail_mig=True), [])
+            self.assertEqual(snap["overall"], "degraded")
+
+        for ok_au in ("up_to_date", "updated", "update_available", "idle", "disabled", "error"):
+            with self.subTest(status=ok_au), mock.patch.object(
+                cluster_status,
+                "fetch_status_service",
+                return_value={
+                    "containers": [app_ok],
+                    "integrity": {"verdict": "ok", "stale": False},
+                    "auto_update": {"status": ok_au},
+                },
+            ):
+                snap = cluster_status.build_status_snapshot(_DummyConn(fail_mig=True), [])
+            self.assertEqual(snap["overall"], "healthy")
 
 
 class StatusDashboardHTTPAuthTests(unittest.TestCase):

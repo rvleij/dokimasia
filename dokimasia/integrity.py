@@ -77,6 +77,9 @@ UNITS = {
 EXTRACTOR_FILES = modules('__init__ bills attachment_text attachment_channel attachment_server attachment_worker')
 EXTRACTOR_NAME = 'dokimasia-attachment-extractor'
 EXTRACTOR_LABEL = 'org.dokimasia.extractor.source_sha'
+EXTRACTOR_APPARMOR_DEFAULT = 'docker-default'
+EXTRACTOR_APPARMOR_ENV = 'DOKIMASIA_EXTRACTOR_APPARMOR'
+EXTRACTOR_APPARMOR_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z')
 
 # Explicit nonruntime tools: manual discovery/migration/label/replay/diagnostic
 # utilities are NOT scheduler entrypoints. Do not glob them into a component:
@@ -489,6 +492,23 @@ def collect_unit(unit,root,transport):
     verify_identity(transport,spec['container'],identity)
     return rows
 
+def expected_extractor_apparmor(env=None):
+    from . import instance as _instance
+    environ = os.environ if env is None else env
+    profile = ''
+    if _instance.has_explicit_instance(env=environ):
+        inst = _instance.current_instance(env=environ)
+        if getattr(inst, 'extractor_apparmor_explicit', False):
+            profile = inst.features.extractor_apparmor
+    if not profile:
+        profile = str(environ.get(EXTRACTOR_APPARMOR_ENV, '') or '').strip()
+    if not profile:
+        profile = EXTRACTOR_APPARMOR_DEFAULT
+    if not EXTRACTOR_APPARMOR_RE.fullmatch(profile):
+        raise ValueError('extractor-apparmor-policy-invalid')
+    return profile
+
+
 def collect_extractor(root, transport):
     """Optional separate image, mandatory when any daemon opts in; never ignored.
 
@@ -496,6 +516,7 @@ def collect_extractor(root, transport):
     and health. AppArmor is configuration evidence, not a claim of effective LSM.
     Does not join the eight-unit uniform application image lane.
     """
+    expected_apparmor = expected_extractor_apparmor()
     info = transport.json(['inspect', EXTRACTOR_NAME])[0]
     identity = container_identity(info)
     if info.get('RestartCount') != 0 or info['State'].get('Health', {}).get('Status') != 'healthy':
@@ -529,8 +550,12 @@ def collect_extractor(root, transport):
             or h.get('LogConfig', {}).get('Type') != 'none'):
         raise ValueError('extractor-storage-mismatch')
     opts = h.get('SecurityOpt') or []
-    profiles = [s.split('=', 1)[1] for s in opts if s.startswith('seccomp=')]
-    if ('no-new-privileges:true' not in opts or 'apparmor=docker-default' not in opts
+    profiles = [s.split('=', 1)[1] for s in opts if isinstance(s, str) and s.startswith('seccomp=')]
+    apparmor_opts = [
+        s for s in opts
+        if isinstance(s, str) and s in (f'apparmor={expected_apparmor}', f'apparmor:{expected_apparmor}')
+    ]
+    if ('no-new-privileges:true' not in opts or len(apparmor_opts) != 1
             or len(opts) != 3 or len(profiles) != 1
             or parse_json(profiles[0]) != read_json(Path(root) / 'deploy/seccomp-extractor.json')):
         raise ValueError('extractor-seccomp-mismatch')
@@ -545,7 +570,8 @@ def collect_extractor(root, transport):
     verify_identity(transport, EXTRACTOR_NAME, identity)
     return verdict('ok', 'current', container=EXTRACTOR_NAME, components={},
                    evidence={'identity': identity, 'source_sha': manifest_sha(source), 'files': len(source),
-                             'sandbox_policy_matches': True, 'channel_volatile': True})
+                             'sandbox_policy_matches': True, 'channel_volatile': True,
+                             'apparmor_profile': expected_apparmor})
 
 
 def enforce_uniformity(result):
