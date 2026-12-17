@@ -11,7 +11,7 @@ import unicodedata
 from email.message import EmailMessage
 from email.utils import getaddresses, parsedate_to_datetime
 from html.parser import HTMLParser
-from urllib.parse import unquote, urlparse
+from urllib.parse import unquote, urlparse, urlsplit
 
 FREEMAIL = {"gmail.com", "googlemail.com", "hotmail.com", "outlook.com", "live.com", "yahoo.com",
             "icloud.com", "me.com", "proton.me", "protonmail.com", "gmx.de", "web.de",
@@ -448,13 +448,26 @@ def rspamd_evidence(msg: EmailMessage) -> dict:
     if not raw:
         return out
     out["present"] = True
-    head = re.match(r"\s*\S+:\s*(\w+)\s*\[\s*(-?[\d.]+)\s*/\s*(-?[\d.]+)\s*\]", raw)
+    head = re.match(
+        r"\s*\S+:\s*(\w+)\s*\[\s*(-?\d+(?:\.\d+)?)\s*/\s*(-?\d+(?:\.\d+)?)\s*\]",
+        raw,
+    )
     if head:
-        out["action"] = head.group(1).lower()
-        out["score"] = float(head.group(2))
-        out["reject"] = float(head.group(3))
-    for m in re.finditer(r"([A-Z][A-Z0-9_]{2,})\s*\(\s*(-?[\d.]+)\s*\)", raw):
-        out["symbols"].append({"name": m.group(1), "score": float(m.group(2))})
+        try:
+            score_val = float(head.group(2))
+            reject_val = float(head.group(3))
+        except ValueError:
+            score_val = reject_val = None
+        else:
+            out["action"] = head.group(1).lower()
+            out["score"] = score_val
+            out["reject"] = reject_val
+    for m in re.finditer(r"([A-Z][A-Z0-9_]{2,})\s*\(\s*(-?\d+(?:\.\d+)?)\s*\)", raw):
+        try:
+            sym_score = float(m.group(2))
+        except ValueError:
+            continue
+        out["symbols"].append({"name": m.group(1), "score": sym_score})
     out["symbols"].sort(key=lambda s: -abs(s["score"]))
     return out
 
@@ -473,38 +486,188 @@ def bulk_reason(msg: EmailMessage) -> str | None:
     return None
 
 
+_UNICODE_HSPACE = r" \t\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000"
+_INVISIBLE_PADDING_RE = re.compile(r"[\u00ad\u034f\u200b\u200c\u200d\ufeff\u2060]+")
+_BLANK_LINE_CHARS_RE = re.compile(rf"^[{_UNICODE_HSPACE}]+$", re.M)
+_HORIZONTAL_SPACE_RUN_RE = re.compile(rf"[{_UNICODE_HSPACE}]{{3,}}")
+_STRIP_BODY_CHARS = (
+    " \t\n\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u202f\u205f\u3000"
+)
+
+_P_CLOSING_TAGS = frozenset({
+    "address", "article", "aside", "blockquote", "dd", "details", "dialog", "div",
+    "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2",
+    "h3", "h4", "h5", "h6", "header", "hgroup", "hr", "li", "main", "nav", "ol",
+    "p", "pre", "section", "table", "ul",
+})
+_P_SCOPE_BARRIERS = frozenset({"table", "tbody", "thead", "tfoot", "tr", "td", "th", "body", "html"})
+_LI_SCOPE_BARRIERS = frozenset({"ul", "ol", "menu", "table", "td", "th", "body", "html"})
+_DL_SCOPE_BARRIERS = frozenset({"dl", "table", "td", "th", "body", "html"})
+_CELL_SCOPE_BARRIERS = frozenset({"tr", "table", "tbody", "thead", "tfoot", "body", "html"})
+_ROW_SCOPE_BARRIERS = frozenset({"table", "tbody", "thead", "tfoot", "body", "html"})
+_RELATIVE_FONT_SIZE_RE = re.compile(r"^(?:\d+(?:\.\d+)?)(?:%|em)$", re.I)
+
+
+def _find_open_tag(stack_tags: list[str], targets: frozenset[str], barriers: frozenset[str]) -> int | None:
+    for idx in range(len(stack_tags) - 1, -1, -1):
+        t = stack_tags[idx]
+        if t in targets:
+            return idx
+        if t in barriers:
+            return None
+    return None
+
+
+def _implicit_close_index(stack_tags: list[str], new_tag: str) -> int | None:
+    if new_tag == "li":
+        idx = _find_open_tag(stack_tags, frozenset({"li"}), _LI_SCOPE_BARRIERS)
+        if idx is not None:
+            return idx
+    if new_tag in ("dt", "dd"):
+        idx = _find_open_tag(stack_tags, frozenset({"dt", "dd"}), _DL_SCOPE_BARRIERS)
+        if idx is not None:
+            return idx
+    if new_tag in ("td", "th"):
+        return _find_open_tag(stack_tags, frozenset({"td", "th"}), _CELL_SCOPE_BARRIERS)
+    if new_tag == "tr":
+        return _find_open_tag(stack_tags, frozenset({"tr"}), _ROW_SCOPE_BARRIERS)
+    if new_tag in _P_CLOSING_TAGS:
+        return _find_open_tag(stack_tags, frozenset({"p"}), _P_SCOPE_BARRIERS)
+    return None
+
+
+def _next_css_visibility_state(
+    attrs_dict: dict[str, str],
+    parent_hard: bool,
+    parent_vis: bool,
+    parent_fs: bool,
+    parent_bg_non_white: bool,
+    parent_white_text: bool,
+) -> tuple[bool, bool, bool, bool, bool]:
+    decls = _parse_inline_style(attrs_dict.get("style", ""))
+    hard_hidden = (
+        parent_hard
+        or decls.get("display") == "none"
+        or bool(_OPACITY_ZERO_RE.match(decls.get("opacity", "")))
+    )
+    vis_val = decls.get("visibility", "")
+    if not vis_val or vis_val == "inherit":
+        vis_hidden = parent_vis
+    elif vis_val in ("hidden", "collapse"):
+        vis_hidden = True
+    else:
+        vis_hidden = False
+
+    fs_val = decls.get("font-size", "")
+    if not fs_val or fs_val == "inherit":
+        fs_hidden = parent_fs
+    elif _FONT_SIZE_HIDDEN_RE.match(fs_val):
+        fs_hidden = True
+    elif parent_fs and _RELATIVE_FONT_SIZE_RE.match(fs_val):
+        fs_hidden = True
+    else:
+        fs_hidden = False
+
+    bg_state = _is_non_white_bg(decls.get("background-color", ""))
+    if bg_state is None:
+        bg_state = _is_non_white_bg(decls.get("background", ""))
+    if bg_state is None:
+        bg_state = _is_non_white_bg(attrs_dict.get("bgcolor", ""))
+    elem_bg_non_white = parent_bg_non_white if bg_state is None else bg_state
+
+    color_val = decls.get("color", "")
+    if not color_val or color_val == "inherit":
+        white_text = parent_white_text
+    else:
+        white_text = _is_white_color(color_val)
+
+    return hard_hidden, vis_hidden, fs_hidden, elem_bg_non_white, white_text
+
+
 class _TextHTML(HTMLParser):
-    SKIP = {"script", "style"}
+    SKIP = {"script", "style", "title"}
 
     def __init__(self):
-        super().__init__()
-        self.out: list[str] = []
-        self.skip = 0
+        super().__init__(convert_charrefs=True)
+        # Stack entries: (tag, in_skip, hard_hidden, vis_hidden, fs_hidden)
+        self._stack: list[tuple[str, bool, bool, bool, bool]] = []
+        self.visible_out: list[str] = []
+        self.all_out: list[str] = []
+
+    def _in_skip(self) -> bool:
+        return bool(self._stack and self._stack[-1][1])
+
+    def _in_hidden(self) -> bool:
+        return bool(self._stack and (self._stack[-1][2] or self._stack[-1][3] or self._stack[-1][4]))
+
+    def _auto_close(self, new_tag: str) -> None:
+        idx = _implicit_close_index([entry[0] for entry in self._stack], new_tag)
+        if idx is not None:
+            del self._stack[idx:]
 
     def handle_starttag(self, tag, attrs):
-        if tag in self.SKIP:
-            self.skip += 1
-        if tag in {"p", "br", "tr", "div", "li"}:
-            self.out.append("\n")
+        tag_l = (tag or "").lower()
+        self._auto_close(tag_l)
+        if tag_l in _VOID_HTML_TAGS:
+            if tag_l == "br" and not self._in_skip():
+                self.all_out.append("\n")
+                if not self._in_hidden():
+                    self.visible_out.append("\n")
+            return
+        attrs_dict = {(k or "").lower(): (v or "") for k, v in attrs}
+        if self._stack:
+            _, p_skip, p_hard, p_vis, p_fs = self._stack[-1]
+        else:
+            p_skip, p_hard, p_vis, p_fs = False, False, False, False
+        in_skip = p_skip or (tag_l in self.SKIP)
+        hard_hidden, vis_hidden, fs_hidden, _, _ = _next_css_visibility_state(
+            attrs_dict, p_hard, p_vis, p_fs, False, False,
+        )
+        self._stack.append((tag_l, in_skip, hard_hidden, vis_hidden, fs_hidden))
+        if not in_skip and tag_l in {"p", "br", "tr", "div", "li"}:
+            self.all_out.append("\n")
+            if not (hard_hidden or vis_hidden or fs_hidden):
+                self.visible_out.append("\n")
+
+    def handle_startendtag(self, tag, attrs):
+        tag_l = (tag or "").lower()
+        if tag_l in _VOID_HTML_TAGS:
+            self._auto_close(tag_l)
+        if tag_l == "br" and not self._in_skip():
+            self.all_out.append("\n")
+            if not self._in_hidden():
+                self.visible_out.append("\n")
 
     def handle_endtag(self, tag):
-        if tag in self.SKIP and self.skip:
-            self.skip -= 1
+        tag_l = (tag or "").lower()
+        for idx in range(len(self._stack) - 1, -1, -1):
+            if self._stack[idx][0] == tag_l:
+                del self._stack[idx:]
+                break
 
     def handle_data(self, data):
-        if not self.skip:
-            self.out.append(data)
+        if not data or self._in_skip():
+            return
+        self.all_out.append(data)
+        if not self._in_hidden():
+            self.visible_out.append(data)
 
 
 def html_to_text(html: str) -> str:
     p = _TextHTML()
     p.feed(html)
-    return re.sub(r"\n{3,}", "\n\n", "".join(p.out))
+    p.close()
+    vis = "".join(p.visible_out)
+    chosen = vis if _normalise_body_text(vis) else "".join(p.all_out)
+    return re.sub(r"\n{3,}", "\n\n", chosen)
 
 
 def _normalise_body_text(text: str) -> str:
     text = re.sub(r"\r\n?", "\n", text or "")
-    return re.sub(r"\n{3,}", "\n\n", text).strip()
+    text = _INVISIBLE_PADDING_RE.sub("", text)
+    text = _BLANK_LINE_CHARS_RE.sub("", text)
+    text = _HORIZONTAL_SPACE_RUN_RE.sub(" ", text)
+    return re.sub(r"\n{3,}", "\n\n", text).strip(_STRIP_BODY_CHARS)
 
 
 _ENCAPSULATED_MSG_TYPES = frozenset({"message/rfc822", "message/global"})
@@ -587,6 +750,33 @@ def _sanitize_encap_header(value: str, limit: int = 160) -> str:
     return " ".join(cleaned.split())[:limit]
 
 
+def _decode_text_part(part: EmailMessage) -> str:
+    """Decode a text/* MIME leaf, falling back to UTF-8/cp1252 on unknown or malformed charsets."""
+    try:
+        content = part.get_content()
+        if isinstance(content, str):
+            return content
+    except (LookupError, UnicodeDecodeError, ValueError, TypeError, KeyError):
+        pass
+    except Exception:
+        return ""
+    try:
+        raw = part.get_payload(decode=True)
+    except Exception:
+        return ""
+    if isinstance(raw, (bytes, bytearray)):
+        if not raw:
+            return ""
+        data = bytes(raw)
+        try:
+            return data.decode("utf-8")
+        except UnicodeDecodeError:
+            return data.decode("cp1252", errors="replace")
+    if isinstance(raw, str):
+        return raw
+    return ""
+
+
 def _own_body_parts(msg: EmailMessage) -> tuple[str, str]:
     """Return normalized (text/plain, stripped text/html) for this message level only.
 
@@ -615,12 +805,12 @@ def _own_body_parts(msg: EmailMessage) -> tuple[str, str]:
             continue
         try:
             if ctype == "text/plain":
-                content = part.get_content()
-                if isinstance(content, str) and content.strip():
+                content = _decode_text_part(part)
+                if content.strip():
                     plain_chunks.append(content)
             elif ctype == "text/html":
-                content = part.get_content()
-                if isinstance(content, str) and content.strip():
+                content = _decode_text_part(part)
+                if content.strip():
                     converted = html_to_text(content)
                     if converted.strip():
                         html_chunks.append(converted)
@@ -637,31 +827,143 @@ def body_parts(msg: EmailMessage) -> tuple[str, str]:
     return _own_body_parts(msg)
 
 
+_COMPARE_URL_RE = re.compile(r"https?://\S+", re.I)
+_COMPARE_TOKEN_RE = re.compile(r"[^\W_]{3,}", re.U)
+_COMPARE_WORD_RE = re.compile(r"[^\W_]+", re.U)
+_COMPARE_STOPWORDS = frozenset({
+    # English
+    "the", "and", "for", "you", "your", "this", "that", "with", "from", "have", "are", "was",
+    "were", "will", "would", "can", "could", "not", "all", "our", "out", "has", "had", "but",
+    "into", "more", "about", "they", "their", "them", "there", "here", "when", "what", "which",
+    "who", "how", "been", "also", "just", "than", "then", "only", "very", "some", "any", "each",
+    "other", "please",
+    # Dutch
+    "het", "een", "van", "voor", "met", "dat", "die", "niet", "zijn", "aan", "ook", "als",
+    "maar", "dan", "nog", "wel", "bij", "uit", "over", "naar", "door", "kan", "kunnen", "wordt",
+    "worden", "deze", "dit", "ons", "onze", "jullie", "hun", "haar", "hem", "wie", "wat", "waar",
+    "wanneer", "geen",
+    # German
+    "der", "die", "das", "und", "den", "dem", "des", "ein", "eine", "einer", "einen", "einem",
+    "mit", "von", "fur", "auf", "ist", "sind", "war", "nicht", "auch", "sich", "sie", "wir",
+    "ihr", "ihre", "ihren", "ihrem", "aus", "bei", "nach", "uber", "oder", "aber", "als", "wie",
+    "bitte",
+})
+
+
+def _fold_compare_text(text: str) -> str:
+    cleaned = _ZERO_WIDTH_RE.sub("", text or "").replace("\u00ad", "")
+    cleaned = _COMPARE_URL_RE.sub(" ", cleaned)
+    folded = unicodedata.normalize("NFKD", cleaned.lower())
+    return "".join(ch for ch in folded if unicodedata.category(ch) != "Mn")
+
+
+def _is_html_fallback_stub(plain_b: str, p_tokens: list[str]) -> bool:
+    if len(p_tokens) > 16 or len(plain_b) > 280:
+        return False
+    low = re.sub(r"\s+", " ", _fold_compare_text(plain_b)).strip()
+    if not low or len(low) > 160:
+        return False
+    if "browser" in low and any(
+        w in low for w in ("bekijk", "view", "open", "lees", "read", "anzeig", "offn", "voir", "affich")
+    ):
+        return True
+    if "html-versie" in low or "html versie" in low or "html version" in low:
+        return True
+    if "html" in low and any(
+        w in low
+        for w in (
+            "support", "ondersteunt", "unterstutz", "compatible", "compatibel",
+            "capable", "enable", "inschakel", "aktivier", "viewer", "client", "programma",
+        )
+    ):
+        return True
+    return False
+
+
+_DENSE_SCRIPT_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\u0e00-\u0e7f]")
+
+
+def _combine_alternatives(plain_b: str, html_b: str, max_chars: int, sep: str) -> str:
+    avail = max(0, max_chars - len(sep))
+    if avail <= 0:
+        return (html_b or plain_b)[:max_chars]
+    if len(plain_b) + len(html_b) <= avail:
+        return (plain_b + sep + html_b)[:max_chars]
+    plain_target = avail // 3
+    html_target = avail - plain_target
+    if len(plain_b) <= plain_target:
+        p_take = len(plain_b)
+        h_take = avail - p_take
+    elif len(html_b) <= html_target:
+        h_take = len(html_b)
+        p_take = avail - h_take
+    else:
+        p_take = plain_target
+        h_take = html_target
+    return (plain_b[:p_take] + sep + html_b[:h_take])[:max_chars]
+
+
 def _merge_body_alternatives(plain: str, html: str, max_chars: int) -> tuple[str, bool]:
     """Combine plain/HTML text for one message level and flag strong alternative divergence."""
+    max_chars = max(0, int(max_chars))
     plain_b = plain[:max_chars]
     html_b = html[:max_chars]
-    divergent = False
-    if plain_b and html_b:
-        p_tokens = re.findall(r"[a-z0-9]{3,}", plain_b.lower())
-        h_tokens = re.findall(r"[a-z0-9]{3,}", html_b.lower())
-        p_low = plain_b.lower()
-        browser_stub = len(p_tokens) < 25 and (
-            ("browser" in p_low and ("bekijk" in p_low or "view" in p_low or "open" in p_low))
-            or "html-versie" in p_low
-        )
-        if not browser_stub and len(p_tokens) >= 12 and len(h_tokens) >= 12:
-            p_set, h_set = set(p_tokens), set(h_tokens)
-            overlap = len(p_set & h_set) / min(len(p_set), len(h_set))
-            divergent = overlap < 0.25
-    if divergent:
-        sep = "\n\n[HTML-versie wijkt af]\n"
-        half = max(0, (max_chars - len(sep)) // 2)
-        rem = max(0, max_chars - len(sep) - half)
-        text = (plain_b[:half] + sep + html_b[:rem])[:max_chars]
+    if not plain_b or not html_b:
+        return plain_b or html_b, False
+
+    p_folded = _fold_compare_text(plain_b)
+    h_folded = _fold_compare_text(html_b)
+    p_all_words = _COMPARE_WORD_RE.findall(p_folded)
+    h_all_words = _COMPARE_WORD_RE.findall(h_folded)
+    p_tokens = _COMPARE_TOKEN_RE.findall(p_folded)
+    h_tokens = _COMPARE_TOKEN_RE.findall(h_folded)
+    p_content = [t for t in p_tokens if t not in _COMPARE_STOPWORDS]
+    h_content = [t for t in h_tokens if t not in _COMPARE_STOPWORDS]
+    p_cmp = set(p_content) if len(p_content) >= 4 else set(p_tokens)
+    h_cmp = set(h_content) if len(h_content) >= 4 else set(h_tokens)
+    p_nonws = len(re.sub(r"\s+", "", p_folded))
+    h_nonws = len(re.sub(r"\s+", "", h_folded))
+    p_eff_nonws = p_nonws + 2 * len(_DENSE_SCRIPT_RE.findall(p_folded))
+    h_eff_nonws = h_nonws + 2 * len(_DENSE_SCRIPT_RE.findall(h_folded))
+    p_substantive = len(p_tokens) >= 12 or p_eff_nonws >= 80
+    h_substantive = len(h_tokens) >= 12 or h_eff_nonws >= 80
+
+    if _is_html_fallback_stub(plain_b, p_tokens) and (h_substantive or len(html_b) >= len(plain_b)):
+        return html_b, False
+
+    p_word_set, h_word_set = set(p_all_words), set(h_all_words)
+    if p_substantive and h_substantive:
+        if p_cmp and h_cmp:
+            min_overlap = len(p_cmp & h_cmp) / min(len(p_cmp), len(h_cmp))
+            divergent = min_overlap < 0.25
+        else:
+            divergent = True
+    elif h_substantive and not p_substantive:
+        p_contained = (len(p_word_set & h_word_set) / len(p_word_set)) if p_word_set else 0.0
+        divergent = p_contained < 0.5
+    elif p_substantive and not h_substantive:
+        h_contained = (len(h_word_set & p_word_set) / len(h_word_set)) if h_word_set else 0.0
+        divergent = h_contained < 0.5
     else:
-        text = plain_b or html_b
-    return text, divergent
+        divergent = False
+
+    if divergent:
+        return _combine_alternatives(plain_b, html_b, max_chars, "\n\n[HTML-versie wijkt af]\n"), True
+
+    p_in_h = (
+        (len(p_cmp & h_cmp) / len(p_cmp))
+        if p_cmp
+        else ((len(p_word_set & h_word_set) / len(p_word_set)) if p_word_set else 1.0)
+    )
+    plain_has_uncovered = bool(
+        p_in_h < 0.60 and (p_substantive or (p_nonws >= 20 and p_nonws >= h_nonws * 2))
+    )
+    if plain_has_uncovered:
+        if h_cmp <= p_cmp and h_word_set <= p_word_set:
+            return plain_b, False
+        return _combine_alternatives(plain_b, html_b, max_chars, "\n\n[HTML-versie]\n"), False
+
+    return html_b, False
 
 
 def encapsulated_messages(
@@ -672,6 +974,7 @@ def encapsulated_messages(
     max_chars: int = 6000,
 ) -> list[dict]:
     """Extract bounded, sanitized encapsulated message/rfc822 and message/global parts."""
+    max_chars = max(0, int(max_chars))
     out: list[dict] = []
     stack: list[tuple[EmailMessage, int, bool]] = [(msg, 0, True)]
     visited_nodes = 0
@@ -723,9 +1026,11 @@ def encapsulated_messages(
 def body_analysis(msg: EmailMessage, max_chars: int = 6000) -> dict:
     """Extract bounded plain/HTML text, encapsulated bounces/forwards, and alternative divergence.
 
-    Short 'view in browser' plain stubs are ignored; only two substantive bodies with very low
-    token overlap within the same message level are marked divergent so both parts become visible.
+    Prefers visible HTML text when both parts match, ignores short HTML-fallback plain stubs,
+    exposes both parts whenever plain text has uncovered content or alternatives strongly diverge,
+    and flags divergence for two substantive low-overlap parts or unmatched stubs.
     """
+    max_chars = max(0, int(max_chars))
     outer_plain, outer_html = _own_body_parts(msg)
     outer_plain_b = outer_plain[:max_chars]
     outer_html_b = outer_html[:max_chars]
@@ -868,6 +1173,88 @@ def _iter_content_leaf_parts(
         yield node
 
 
+_PLAIN_URL_RE = re.compile(r"https?://[^\s<>\"']+", re.I)
+_MD_LINK_SPLIT_RE = re.compile(r"(?:\]\(|\]\[|\)\[)(?=https?://)", re.I)
+_URL_CLOSING_PAIRS = {")": "(", "]": "[", "}": "{"}
+_URL_TRAILING_PUNCT = ".,;:!?\"'>»”’\\`"
+_URL_TRAILING_ENTITY_RE = re.compile(
+    r"(?:&(?:gt|lt|quot|apos);|&#(?:93|41|125|62|34|39);|&#x(?:5d|29|7d|3e|22|27);)\Z",
+    re.I,
+)
+
+
+def clean_extracted_url(raw: str) -> str:
+    """Strip trailing prose punctuation, delimiter entities, and unbalanced closing delimiters without breaking IPv6 or balanced query brackets."""
+    url = (raw or "").strip()
+    while url:
+        m_ent = _URL_TRAILING_ENTITY_RE.search(url)
+        if m_ent:
+            url = url[: m_ent.start()]
+            continue
+        ch = url[-1]
+        if ch in _URL_TRAILING_PUNCT:
+            url = url[:-1]
+            continue
+        opener = _URL_CLOSING_PAIRS.get(ch)
+        if opener and url.count(ch) > url.count(opener):
+            url = url[:-1]
+            continue
+        break
+    return url
+
+
+def extract_plain_urls(text: str) -> list[str]:
+    """Extract plain-text http(s) URLs, splitting Markdown `[url1](url2)` and trimming unbalanced delimiters."""
+    out: list[str] = []
+    for token in _PLAIN_URL_RE.findall(text or ""):
+        for part in _MD_LINK_SPLIT_RE.split(token):
+            cleaned = clean_extracted_url(part)
+            if cleaned and cleaned.lower().startswith(("http://", "https://")):
+                out.append(cleaned)
+    return out
+
+
+def safe_urlparse(raw: str):
+    """Parse URL safely; return None on malformed/NFKC-invalid netlocs instead of raising ValueError."""
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    try:
+        parsed = urlparse(s)
+        _ = parsed.hostname
+        return parsed
+    except ValueError:
+        return None
+
+
+def safe_urlsplit(raw: str):
+    """Split URL safely; return None on malformed/NFKC-invalid netlocs instead of raising ValueError."""
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    try:
+        parsed = urlsplit(s)
+        _ = parsed.hostname
+        return parsed
+    except ValueError:
+        return None
+
+
+def safe_url_hostname(raw: str) -> str:
+    """Extract normalized lowercase hostname from a URL, or '' on malformed/control-char inputs."""
+    parsed = safe_urlparse(raw)
+    if parsed is None:
+        return ""
+    host = (parsed.hostname or "").strip(".").lower()
+    if not host or any(ord(c) < 0x20 or ord(c) == 0x7F or c.isspace() for c in host):
+        return ""
+    return host
+
+
 def extract_links(msg: EmailMessage, max_links: int = 25, *, include_plain: bool = False) -> list[dict]:
     """[{href, anchor}] — HTML anchors are extracted first so plain URLs never shadow anchor mismatches."""
     found: list[dict] = []
@@ -876,9 +1263,8 @@ def extract_links(msg: EmailMessage, max_links: int = 25, *, include_plain: bool
     for part in leaves:
         if part.get_content_type() != "text/html":
             continue
-        try:
-            html = part.get_content()
-        except Exception:
+        html = _decode_text_part(part)
+        if not html:
             continue
         for href, anchor in re.findall(r'<a[^>]+href=["\']([^"\']+)["\'][^>]*>(.*?)</a>',
                                        html, re.I | re.S):
@@ -897,12 +1283,10 @@ def extract_links(msg: EmailMessage, max_links: int = 25, *, include_plain: bool
             continue
         if "attachment" in (part.get("Content-Disposition") or "").lower():
             continue
-        try:
-            text = part.get_content()
-        except Exception:
+        text = _decode_text_part(part)
+        if not text:
             continue
-        for href in re.findall(r"https?://[^\s<>\"']+", text, re.I):
-            href = href.rstrip(".,;!)]}")
+        for href in extract_plain_urls(text):
             if href not in seen:
                 seen.add(href)
                 found.append({"href": href, "anchor": ""})
@@ -957,7 +1341,7 @@ def attachments_summary(msg: EmailMessage, limit: int = 10) -> list[str]:
 
 
 def link_hosts(msg: EmailMessage, max_links: int = 25) -> list[str]:
-    return [urlparse(link["href"]).hostname or "" for link in extract_links(msg, max_links)]
+    return [safe_url_hostname(link["href"]) for link in extract_links(msg, max_links)]
 
 
 def cc_addrs(msg: EmailMessage) -> list[str]:
@@ -983,8 +1367,9 @@ def _unwrapped_url_hosts(href: str) -> list[str]:
             break
         decoded = step
     hosts: list[str] = []
-    for m in re.finditer(r"https?://([^/\s?#'\"<>]+)", decoded, re.I):
-        host = m.group(1).split("@")[-1].split(":")[0].strip(".").lower()
+    for m in re.finditer(r"https?://([^/\s?#'\"<>\\]+)", decoded, re.I):
+        auth_part = clean_extracted_url(m.group(1))
+        host = safe_url_hostname("https://" + auth_part)
         if host and host not in hosts:
             hosts.append(host)
     return hosts
@@ -995,10 +1380,7 @@ def _normalize_host_candidate(raw: str) -> str:
     if not val:
         return ""
     if "://" in val:
-        try:
-            return (urlparse(val).hostname or "").strip(".").lower()
-        except ValueError:
-            return ""
+        return safe_url_hostname(val)
     return val.split("/", 1)[0].split("@")[-1].split(":")[0].strip(".").lower()
 
 
@@ -1059,7 +1441,7 @@ def abused_saas_hosts(links: list[dict], qr_hosts=(), *, extra_domains=()) -> li
 
 _BIDI_OVERRIDE_RE = re.compile(r"[\u202d\u202e\u2066-\u2069]")
 _ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\ufeff\u2060\u202a-\u202e\u2066-\u2069]")
-_PREHEADER_ZWNJ_SPACER_RE = re.compile(r"(?:\u200c[\u00a0\s]+|[\u00a0\s]+\u200c)")
+_PREHEADER_ZWNJ_SPACER_RE = re.compile(r"\u200c[\u00a0\s]+|(?<![\u00a0\s])[\u00a0\s]+\u200c")
 
 _VOID_HTML_TAGS = frozenset({
     "area", "base", "br", "col", "embed", "hr", "img", "input",
@@ -1169,8 +1551,8 @@ class _HiddenHTMLParser(HTMLParser):
 
     def __init__(self):
         super().__init__(convert_charrefs=True)
-        # Stack entries: (tag, is_hidden_root, is_hidden, bg_non_white, is_skip)
-        self._stack: list[tuple[str, bool, bool, bool, bool]] = []
+        # Stack entries: (tag, in_skip, hard_hidden, vis_hidden, fs_hidden, bg_non_white, white_text, is_hidden)
+        self._stack: list[tuple[str, bool, bool, bool, bool, bool, bool, bool]] = []
         self._hidden_buf: list[str] | None = None
         self.hidden_blocks: list[str] = []
         self.visible_chunks: list[str] = []
@@ -1178,13 +1560,13 @@ class _HiddenHTMLParser(HTMLParser):
         self.zw_count: int = 0
 
     def _in_skip(self) -> bool:
-        return any(entry[4] for entry in self._stack)
+        return bool(self._stack and self._stack[-1][1])
 
     def _in_hidden(self) -> bool:
-        return any(entry[2] for entry in self._stack)
+        return bool(self._stack and self._stack[-1][7])
 
-    def _parent_bg_non_white(self) -> bool:
-        return self._stack[-1][3] if self._stack else False
+    def _is_active_hidden(self) -> bool:
+        return self._in_hidden() and not self._in_skip()
 
     def _flush_hidden(self) -> None:
         if self._hidden_buf is not None:
@@ -1195,45 +1577,72 @@ class _HiddenHTMLParser(HTMLParser):
                 self.hidden_blocks.append(cleaned)
             self._hidden_buf = None
 
+    def _sync_hidden_transition(self, was_hidden: bool, now_hidden: bool, now_skip: bool) -> None:
+        now_active = now_hidden and not now_skip
+        if was_hidden and not now_active:
+            self._flush_hidden()
+        elif not was_hidden and now_active:
+            self._hidden_buf = []
+
+    def _auto_close(self, new_tag: str) -> None:
+        idx = _implicit_close_index([entry[0] for entry in self._stack], new_tag)
+        if idx is not None:
+            was_hidden = self._is_active_hidden()
+            del self._stack[idx:]
+            self._sync_hidden_transition(was_hidden, self._in_hidden(), self._in_skip())
+
     def handle_starttag(self, tag, attrs):
         tag_l = (tag or "").lower()
+        self._auto_close(tag_l)
         if tag_l in _VOID_HTML_TAGS:
-            if tag_l == "br":
-                if self._in_hidden() and self._hidden_buf is not None:
+            if tag_l == "br" and not self._in_skip():
+                if self._in_hidden():
+                    if self._hidden_buf is None:
+                        self._hidden_buf = []
                     self._hidden_buf.append(" ")
-                elif not self._in_skip():
+                else:
                     self.visible_chunks.append("\n")
             return
         attrs_dict = {(k or "").lower(): (v or "") for k, v in attrs}
-        is_skip = tag_l in self.SKIP
-        elem_hidden, bg_non_white = _style_hides_element(attrs_dict, self._parent_bg_non_white())
-        already_hidden = self._in_hidden()
-        is_hidden = already_hidden or elem_hidden
-        is_hidden_root = (not already_hidden) and elem_hidden and (not is_skip)
-        if is_hidden_root:
-            self._hidden_buf = []
-        self._stack.append((tag_l, is_hidden_root, is_hidden, bg_non_white, is_skip))
-        if not is_skip and tag_l in {"p", "div", "tr", "li"}:
-            if is_hidden and self._hidden_buf is not None:
+        was_hidden = self._is_active_hidden()
+        if self._stack:
+            _, p_skip, p_hard, p_vis, p_fs, p_bg, p_white, _ = self._stack[-1]
+        else:
+            p_skip, p_hard, p_vis, p_fs, p_bg, p_white = False, False, False, False, False, False
+        in_skip = p_skip or (tag_l in self.SKIP)
+        hard_hidden, vis_hidden, fs_hidden, bg_non_white, white_text = _next_css_visibility_state(
+            attrs_dict, p_hard, p_vis, p_fs, p_bg, p_white,
+        )
+        is_hidden = hard_hidden or vis_hidden or fs_hidden or (white_text and not bg_non_white)
+        self._stack.append((tag_l, in_skip, hard_hidden, vis_hidden, fs_hidden, bg_non_white, white_text, is_hidden))
+        self._sync_hidden_transition(was_hidden, is_hidden, in_skip)
+        if not in_skip and tag_l in {"p", "div", "tr", "li"}:
+            if is_hidden:
+                if self._hidden_buf is None:
+                    self._hidden_buf = []
                 self._hidden_buf.append(" ")
-            elif not is_hidden:
+            else:
                 self.visible_chunks.append("\n")
 
     def handle_startendtag(self, tag, attrs):
-        if (tag or "").lower() == "br":
-            if self._in_hidden() and self._hidden_buf is not None:
+        tag_l = (tag or "").lower()
+        if tag_l in _VOID_HTML_TAGS:
+            self._auto_close(tag_l)
+        if tag_l == "br" and not self._in_skip():
+            if self._in_hidden():
+                if self._hidden_buf is None:
+                    self._hidden_buf = []
                 self._hidden_buf.append(" ")
-            elif not self._in_skip():
+            else:
                 self.visible_chunks.append("\n")
 
     def handle_endtag(self, tag):
         tag_l = (tag or "").lower()
         for idx in range(len(self._stack) - 1, -1, -1):
             if self._stack[idx][0] == tag_l:
-                popped = self._stack[idx:]
+                was_hidden = self._is_active_hidden()
                 del self._stack[idx:]
-                if any(entry[1] for entry in popped):
-                    self._flush_hidden()
+                self._sync_hidden_transition(was_hidden, self._in_hidden(), self._in_skip())
                 break
 
     def handle_data(self, data):
@@ -1241,11 +1650,12 @@ class _HiddenHTMLParser(HTMLParser):
             return
         if _BIDI_OVERRIDE_RE.search(data):
             self.bidi_found = True
-        stripped_spacer = _PREHEADER_ZWNJ_SPACER_RE.sub(" ", data)
+        stripped_spacer = _PREHEADER_ZWNJ_SPACER_RE.sub(" ", data) if "\u200c" in data else data
         self.zw_count += len(_ZERO_WIDTH_RE.findall(stripped_spacer))
         if self._in_hidden():
-            if self._hidden_buf is not None:
-                self._hidden_buf.append(data)
+            if self._hidden_buf is None:
+                self._hidden_buf = []
+            self._hidden_buf.append(data)
         else:
             self.visible_chunks.append(data)
 
@@ -1327,11 +1737,8 @@ def detect_hidden_content(msg: EmailMessage) -> dict:
         ctype = part.get_content_type()
         if ctype not in ("text/plain", "text/html"):
             continue
-        try:
-            content = part.get_content()
-        except Exception:
-            continue
-        if not isinstance(content, str) or not content:
+        content = _decode_text_part(part)
+        if not content:
             continue
         if ctype == "text/plain":
             plain_parts.append(content)
@@ -1553,7 +1960,7 @@ def extract_callback_signals(
         href = str(item.get("href") or "").strip()
         if not href.lower().startswith(("http://", "https://")):
             continue
-        host = (urlparse(href).hostname or "").strip(".").lower()
+        host = safe_url_hostname(href)
         if not host:
             continue
         if sender_reg and registrable_domain(host) == sender_reg:
@@ -1561,11 +1968,10 @@ def extract_callback_signals(
         external_links += 1
 
     combined = "\n".join(p for p in (body or "", extra_text or "") if p)
-    if _CALLBACK_URL_RE.search(combined):
-        for raw_url in _CALLBACK_URL_RE.findall(combined):
-            host = (urlparse(raw_url.rstrip(".,;:!?")).hostname or "").strip(".").lower()
-            if host and (not sender_reg or registrable_domain(host) != sender_reg):
-                external_links += 1
+    for raw_url in extract_plain_urls(combined):
+        host = safe_url_hostname(raw_url)
+        if host and (not sender_reg or registrable_domain(host) != sender_reg):
+            external_links += 1
 
     zero_external_links = external_links == 0
     low = combined.lower()

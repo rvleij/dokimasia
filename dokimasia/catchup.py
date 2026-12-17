@@ -584,6 +584,10 @@ def run_catchup_slice(
     uv: int,
     judge_uid_fn: Callable[..., Any],
     dry_run: bool = False,
+    uid_errors: dict[tuple[int, int], tuple[str, int]] | None = None,
+    is_deterministic_fn: Callable[[BaseException], bool] | None = None,
+    isolate_uid_fn: Callable[..., Any] | None = None,
+    poison_threshold: int = 3,
 ) -> dict[str, Any]:
     """Process one bounded newest-first slice of historical INBOX catch-up."""
     if dry_run:
@@ -629,7 +633,10 @@ def run_catchup_slice(
     cur_cursor = cursor_uid
 
     for uid in slice_uids:
+        err_key = (int(uv), int(uid))
         if "\\Deleted" in box.current_flags(uid) or not store.is_new(raw_mb, uid, None):
+            if uid_errors is not None:
+                uid_errors.pop(err_key, None)
             skipped_slice += 1
             cur_cursor = uid
             with db.cursor() as cur:
@@ -655,9 +662,52 @@ def run_catchup_slice(
                 apply_actions=apply_actions,
                 suppress_push=suppress_push,
             )
-        except Exception:
+        except Exception as exc:
             _safe_rollback(db)
-            raise
+            if (
+                uid_errors is None
+                or isolate_uid_fn is None
+                or not callable(is_deterministic_fn)
+                or not is_deterministic_fn(exc)
+            ):
+                raise
+            exc_type = type(exc).__name__
+            prev = uid_errors.get(err_key)
+            attempts = (prev[1] + 1) if (prev and prev[0] == exc_type) else 1
+            uid_errors[err_key] = (exc_type, attempts)
+            if len(uid_errors) > 128:
+                oldest = next((k for k in uid_errors if k != err_key), None)
+                if oldest is not None:
+                    uid_errors.pop(oldest, None)
+            if attempts < max(1, int(poison_threshold)):
+                log.warning(
+                    "catchup uid=%s failed with %s (%d/%d before isolation)",
+                    uid, exc_type, attempts, max(1, int(poison_threshold)),
+                )
+                raise
+            isolate_uid_fn(uid, exc, attempts=attempts, suppress_push=suppress_push)
+            uid_errors.pop(err_key, None)
+            skipped_slice += 1
+            cur_cursor = uid
+            with db.cursor() as cur:
+                cur.execute(
+                    """UPDATE inbox_catchup_state
+                       SET cursor_uid = %s,
+                           skipped_total_n = skipped_total_n + 1,
+                           last_error = %s,
+                           updated_at = now()
+                       WHERE mailbox = %s
+                       RETURNING status""",
+                    (cur_cursor, f"uid:{uid}:{exc_type}"[:120], mb),
+                )
+                row_st = cur.fetchone()
+            _safe_commit(db)
+            now_st = str((row_st["status"] if isinstance(row_st, dict) else row_st[0]) if row_st else "")
+            if now_st != "running":
+                break
+            continue
+        if uid_errors is not None:
+            uid_errors.pop(err_key, None)
         processed_slice += 1
         cur_cursor = uid
         with db.cursor() as cur:

@@ -221,13 +221,13 @@ def _relation_counts(relation: dict | None) -> tuple[int, int, int]:
 
 
 def _has_external_payment_link(links, sender_domain: str, link_history=None, *, body: str = "") -> bool:
-    """True when an email carries an external payment/shortener link outside known hosts."""
-    body_urls = re.findall(r"https?://[^\s<>\"')]+", body or "", re.I) if body else []
+    """True when an email carries an external, shortener, or unparseable payment link outside known hosts."""
+    from .features import SHORTENERS, extract_plain_urls, safe_urlparse
+    from .public_suffix import registrable_domain as tenant_domain
+
+    body_urls = extract_plain_urls(body) if body else []
     if not links and not body_urls:
         return False
-    from urllib.parse import urlparse
-    from .features import SHORTENERS
-    from .public_suffix import registrable_domain as tenant_domain
 
     own_td = tenant_domain(sender_domain or "")
     known_hosts = {str(h).strip().lower() for h in (link_history or ()) if h}
@@ -242,8 +242,10 @@ def _has_external_payment_link(links, sender_domain: str, link_history=None, *, 
             text = ""
         if not href:
             continue
-        parsed = urlparse(href if "://" in href else f"https://{href}")
-        host = (parsed.hostname or "").strip().lower()
+        parsed = safe_urlparse(href if "://" in href else f"https://{href}")
+        if parsed is None:
+            return True
+        host = (parsed.hostname or "").strip(".").lower()
         if not host:
             continue
         td = tenant_domain(host)
@@ -426,9 +428,8 @@ def routine_newsletter_paid_service(*, signals: dict, verdict,
     ):
         return False
 
-    from urllib.parse import urlparse
     from .baseline import is_shared_sender_domain
-    from .features import SHORTENERS
+    from .features import SHORTENERS, extract_plain_urls, safe_urlparse
     from .public_suffix import registrable_domain as tenant_domain
 
     raw_from_dom = str(sender_facts.get("from_domain") or "").strip().lower()
@@ -469,7 +470,7 @@ def routine_newsletter_paid_service(*, signals: dict, verdict,
     if not established:
         return False
 
-    body_urls = re.findall(r"https?://[^\s<>\"')]+", body or "", re.I) if body else []
+    body_urls = extract_plain_urls(body) if body else []
     for link in list(links or ()) + body_urls:
         href = str(link.get("href") or "").strip() if isinstance(link, dict) else str(link or "").strip()
         if not href or href.lower().startswith(("mailto:", "tel:", "#")):
@@ -480,12 +481,11 @@ def routine_newsletter_paid_service(*, signals: dict, verdict,
             norm_href = href
         else:
             norm_href = f"https://{href}"
-        try:
-            parsed = urlparse(norm_href)
-            host = (parsed.hostname or "").strip().lower()
-        except ValueError:
+        parsed = safe_urlparse(norm_href)
+        if parsed is None:
             return False
-        if parsed.scheme not in ("http", "https") or not host:
+        host = (parsed.hostname or "").strip(".").lower()
+        if parsed.scheme.lower() not in ("http", "https") or not host:
             return False
         td = tenant_domain(host)
         if not td or td in SHORTENERS or td != own_td:

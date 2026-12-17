@@ -90,8 +90,6 @@ def run_benchmark() -> dict:
 
     Zero network, zero Postgres, zero IMAP, zero LLM calls.
     """
-    from urllib.parse import urlparse
-
     root = pathlib.Path(__file__).resolve().parents[1]
     if str(root) not in sys.path:
         sys.path.insert(0, str(root))
@@ -116,14 +114,14 @@ def run_benchmark() -> dict:
     def _pack_saas_hosts(msg) -> list[str]:
         found: set[str] = set()
         for link in features.extract_links(msg, 25, include_plain=True):
-            host = (urlparse(link['href']).hostname or '').strip('.').lower()
+            host = features.safe_url_hostname(link['href'])
             if host and any(host == d or host.endswith('.' + d) for d in saas_domains):
                 found.add(host)
         return sorted(found)
 
     def _has_external_link(msg, sender_reg: str) -> bool:
         for link in features.extract_links(msg, 25, include_plain=True):
-            host = (urlparse(link['href']).hostname or '').strip('.').lower()
+            host = features.safe_url_hostname(link['href'])
             if host and features.registrable_domain(host) != sender_reg:
                 return True
         return False

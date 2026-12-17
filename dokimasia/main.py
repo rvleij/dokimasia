@@ -6,6 +6,8 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from hashlib import sha256
+import inspect
+import json
 import logging
 import math
 import os
@@ -14,7 +16,6 @@ import re
 import signal
 import sys
 import time
-from urllib.parse import urlparse
 
 from . import actions, bills, card_intents, catchup, classify, clawback, escalation, features, policy, public_intel
 from . import baseline as baseline_mod
@@ -452,7 +453,7 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
     extra = {'extra_hosts': (domain,)} if possible else {}
     vt = virustotal.lookup(msg, store, own_domain=own_domain(cfg), **extra) if not dry_run else []
     candidates = brand_candidates.eligible(msg, vt=vt, **gate_args)
-    link_hosts_local = [h for h in (urlparse(l["href"]).hostname for l in links) if h]
+    link_hosts_local = [h for h in (features.safe_url_hostname(l["href"]) for l in links) if h]
     att_link_hosts_all = list(attachment_findings.get('link_hosts') or ())
     pub_intel = public_intel.check_local(
         store, domain, link_hosts_local + list(qr_hosts) + att_link_hosts_all + ocr_link_hosts,
@@ -1273,7 +1274,6 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
                                      in_transaction=True,
                                      suppress_push=effective_suppress_push)
         elif effective_suppress_push:
-            import inspect
             try:
                 accepts_sup = "suppress_push" in inspect.signature(store.add_alert).parameters
             except (TypeError, ValueError):
@@ -1588,8 +1588,118 @@ def build_store(cfg: Config) -> Store:
     return result
 
 
+POISON_PILL_MAX_ATTEMPTS = 3
+_DETERMINISTIC_UID_ERRORS = (
+    ValueError,
+    TypeError,
+    KeyError,
+    IndexError,
+    AttributeError,
+    LookupError,
+    UnicodeError,
+    re.error,
+    ArithmeticError,
+    RecursionError,
+)
+
+
+def _is_deterministic_uid_error(exc: BaseException) -> bool:
+    if isinstance(exc, (OSError, ConnectionError, TimeoutError, classify.ClassifierError, RuntimeError)):
+        return False
+    mod = type(exc).__module__ or ""
+    if mod.startswith(("imaplib", "psycopg2", "urllib", "http", "ssl", "socket")):
+        return False
+    return isinstance(exc, _DETERMINISTIC_UID_ERRORS)
+
+
+def _record_uid_error(
+    uid_errors: dict[tuple[int | None, int], tuple[str, int]],
+    err_key: tuple[int | None, int],
+    exc_type: str,
+) -> int:
+    prev = uid_errors.get(err_key)
+    attempts = (prev[1] + 1) if (prev and prev[0] == exc_type) else 1
+    uid_errors[err_key] = (exc_type, attempts)
+    if len(uid_errors) > 128:
+        oldest = next((k for k in uid_errors if k != err_key), None)
+        if oldest is not None:
+            uid_errors.pop(oldest, None)
+    return attempts
+
+
+def _isolate_poison_uid(
+    cfg: Config,
+    store,
+    uid: int,
+    exc: BaseException,
+    *,
+    attempts: int,
+    suppress_push: bool = False,
+) -> None:
+    """Persist fail-closed error status + privacy-safe manual-review alert for a stuck UID."""
+    db = getattr(store, "db", None)
+    if db is not None:
+        try:
+            if getattr(db, "in_transaction", False) or not getattr(db, "autocommit", True):
+                db.rollback()
+        except Exception:
+            pass
+    exc_type = type(exc).__name__
+    store.mark_seen(
+        cfg.imap.mailbox,
+        uid,
+        None,
+        status="error",
+        verdict="error",
+        category="error",
+        reasons=f"isolated after {attempts}x {exc_type}; manual review required",
+        error=exc_type,
+    )
+    alert_text = (
+        f"Automatic review skipped after {attempts}x {exc_type} "
+        f"(UID {uid}); inspect this message manually in INBOX."
+    )
+    try:
+        try:
+            accepts_sup = "suppress_push" in inspect.signature(store.add_alert).parameters
+        except (TypeError, ValueError):
+            accepts_sup = False
+        if suppress_push and accepts_sup:
+            store.add_alert("review", alert_text, suppress_push=True)
+        else:
+            store.add_alert("review", alert_text)
+    except Exception as alert_exc:
+        log.warning("poison-pill alert unavailable (%s)", type(alert_exc).__name__)
+    log.error(
+        "isolated poison-pill uid=%s after %d consecutive %s errors; advancing cursor",
+        uid,
+        attempts,
+        exc_type,
+    )
+
+
+def _write_health_file(path: pathlib.Path, payload: dict) -> None:
+    text = json.dumps(payload, sort_keys=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(text, encoding="utf-8")
+        tmp.replace(path)
+    except OSError:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        try:
+            path.write_text(text, encoding="utf-8")
+        except OSError as exc:
+            log.warning("health-bestand niet geschreven (%s): %s", path, exc)
+
+
 def _judge_backlog(cfg: Config, store, box, uids, baseline, *, dry_run: bool, card_guard=False,
-                   investigator_wake=None) -> None:
+                   investigator_wake=None, uid_errors: dict[tuple[int | None, int], tuple[str, int]] | None = None,
+                   uv: int | None = None, poison_threshold: int = POISON_PILL_MAX_ATTEMPTS) -> None:
     r"""The per-uid skip/judge loop, shared by `run_once` and `run_forever`.
 
     Two uids are deliberately never judged: `\Deleted` mail (a delete the client has not
@@ -1601,13 +1711,19 @@ def _judge_backlog(cfg: Config, store, box, uids, baseline, *, dry_run: bool, ca
     "highest uid considered", not "highest uid judged": a skipped uid is a decision, and
     decisions move the cursor.
     """
+    threshold = max(1, int(poison_threshold))
     for uid in uids:
+        err_key = (uv, uid)
         if "\\Deleted" in box.current_flags(uid):
+            if uid_errors is not None:
+                uid_errors.pop(err_key, None)
             if not dry_run:
                 _profile_alias(store, _profile_collector(cfg, store, dry_run), uid, reason='prejudgment_deleted')
                 store.set_last_uid(cfg.imap.mailbox, uid)
             continue
         if not store.is_new(cfg.imap.mailbox, uid, None):
+            if uid_errors is not None:
+                uid_errors.pop(err_key, None)
             if not dry_run:
                 store.set_last_uid(cfg.imap.mailbox, uid)
             continue
@@ -1616,7 +1732,25 @@ def _judge_backlog(cfg: Config, store, box, uids, baseline, *, dry_run: bool, ca
             kw['card_guard'] = True
         if investigator_wake is not None:
             kw['investigator_wake'] = investigator_wake
-        process_uid(cfg, store, box, uid, dry_run=dry_run, baseline=baseline, **kw)
+        try:
+            process_uid(cfg, store, box, uid, dry_run=dry_run, baseline=baseline, **kw)
+        except Exception as exc:
+            if dry_run or uid_errors is None or not _is_deterministic_uid_error(exc):
+                raise
+            exc_type = type(exc).__name__
+            attempts = _record_uid_error(uid_errors, err_key, exc_type)
+            if attempts < threshold:
+                log.warning(
+                    "uid=%s failed with %s (%d/%d before isolation)",
+                    uid, exc_type, attempts, threshold,
+                )
+                raise
+            _isolate_poison_uid(cfg, store, uid, exc, attempts=attempts)
+            uid_errors.pop(err_key, None)
+            store.set_last_uid(cfg.imap.mailbox, uid)
+            continue
+        if uid_errors is not None:
+            uid_errors.pop(err_key, None)
         if not dry_run:
             store.set_last_uid(cfg.imap.mailbox, uid)
 
@@ -1807,6 +1941,38 @@ def run_forever(cfg: Config) -> int:
             inv_stop, inv_wake, _inv_thread = started
     last_ok_log = (0.0, None, None)
     had_cycle_error = False
+    last_ok_poll = 0.0
+    consecutive_errors = 0
+    last_error = ""
+    last_error_at = 0.0
+    live_uid_errors: dict[tuple[int | None, int], tuple[str, int]] = {}
+    catchup_uid_errors: dict[tuple[int, int], tuple[str, int]] = {}
+    health = pathlib.Path(cfg.db.health_path or (cfg.imap.db_path + ".health"))
+    if health.is_file():
+        try:
+            prev_health = json.loads(health.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            prev_health = None
+        if isinstance(prev_health, dict):
+            try:
+                prev_consec = int(prev_health.get("consecutive_errors") or 0)
+            except (TypeError, ValueError):
+                prev_consec = 0
+            if prev_consec > 0:
+                prev_poll = prev_health.get("last_poll")
+                last_ok_poll = (
+                    float(prev_poll)
+                    if isinstance(prev_poll, (int, float)) and not isinstance(prev_poll, bool)
+                    else 0.0
+                )
+                _write_health_file(health, {
+                    "last_poll": int(last_ok_poll),
+                    "new": 0,
+                    "mode": cfg.actions.mode,
+                    "consecutive_errors": 0,
+                    "last_error": "",
+                    "last_error_at": 0,
+                })
     while not stop["flag"]:
         try:
             pilot = _profile_guard_live(cfg, store)
@@ -1824,7 +1990,6 @@ def run_forever(cfg: Config) -> int:
                 box.connect()
                 if cfg.actions.mode != "dark" and not pilot:
                     box.ensure_folder(cfg.folders.review)
-                backoff = 5
             # Human junk/hold clicks, before new mail. dark governs this daemon's
             # OWN automatic decisions, not a human click — the intent is applied
             # even when mode is dark. A dead mailbox is logged; the cycle retries.
@@ -1846,7 +2011,7 @@ def run_forever(cfg: Config) -> int:
             if observer is not None:
                 observer.run(profile_learning.project_portal)
             _judge_backlog(cfg, store, box, uids, baseline, dry_run=False, card_guard=pilot,
-                           investigator_wake=inv_wake)
+                           investigator_wake=inv_wake, uid_errors=live_uid_errors, uv=uv)
             if isinstance(store, Store):
                 catchup.process_pending_command(store, cfg, box, uv=uv)
                 if not has_live_backlog and not stop["flag"]:
@@ -1856,6 +2021,11 @@ def run_forever(cfg: Config) -> int:
                             cfg, store, box, c_uid, dry_run=False, baseline=baseline,
                             card_guard=pilot, investigator_wake=inv_wake, catchup=True,
                             catchup_apply_actions=apply_actions, suppress_push=suppress_push,
+                        ),
+                        uid_errors=catchup_uid_errors,
+                        is_deterministic_fn=_is_deterministic_uid_error,
+                        isolate_uid_fn=lambda c_uid, exc, *, attempts, suppress_push=False: _isolate_poison_uid(
+                            cfg, store, c_uid, exc, attempts=attempts, suppress_push=suppress_push,
                         ),
                     )
                     if catchup_res.get("processed") or catchup_res.get("skipped"):
@@ -1875,15 +2045,21 @@ def run_forever(cfg: Config) -> int:
                     log.warning("sent_watch tick skipped (%s)", type(exc).__name__)
             # Bookkeeping only: a health file that cannot be written must never fail the cycle that
             # already classified and recorded the mail (dry-night container, 2026-11-15).
-            health = pathlib.Path(cfg.db.health_path or (cfg.imap.db_path + ".health"))
+            backoff = 5
+            consecutive_errors = 0
+            last_error = ""
+            last_error_at = 0.0
             now_poll = time.time()
+            last_ok_poll = now_poll
             cur_last_uid = store.last_uid(cfg.imap.mailbox)
-            try:
-                health.write_text(
-                    '{"last_poll": %.0f, "new": %d, "mode": "%s"}'
-                    % (now_poll, len(uids), cfg.actions.mode), encoding="utf-8")
-            except OSError as exc:
-                log.warning("health-bestand niet geschreven (%s): %s", health, exc)
+            _write_health_file(health, {
+                "last_poll": int(now_poll),
+                "new": len(uids),
+                "mode": cfg.actions.mode,
+                "consecutive_errors": 0,
+                "last_error": "",
+                "last_error_at": 0,
+            })
             if (uids or had_cycle_error or cur_last_uid != last_ok_log[1]
                     or cfg.actions.mode != last_ok_log[2] or now_poll - last_ok_log[0] >= 60.0):
                 log.info("ok new=%d last_uid=%d mode=%s", len(uids), cur_last_uid, cfg.actions.mode)
@@ -1908,6 +2084,17 @@ def run_forever(cfg: Config) -> int:
                 time.sleep(cfg.imap.poll_seconds)
         except Exception as exc:            # IMAP drop, model outage, anything
             had_cycle_error = True
+            consecutive_errors += 1
+            last_error = type(exc).__name__
+            last_error_at = time.time()
+            _write_health_file(health, {
+                "last_poll": int(last_ok_poll),
+                "new": 0,
+                "mode": cfg.actions.mode,
+                "consecutive_errors": consecutive_errors,
+                "last_error": last_error,
+                "last_error_at": int(last_error_at),
+            })
             log.exception("cycle failed: %s", exc)
             box.close()
             time.sleep(backoff)
