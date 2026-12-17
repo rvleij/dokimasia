@@ -911,6 +911,9 @@ class CardHandler(BaseHTTPRequestHandler):
         sd_revoke_match = re.fullmatch(r'/trusted-sister-domains/([1-9][0-9]{0,18})/revoke', self.path)
         if sd_revoke_match:
             return self._portal_revoke_trust('sister_domain', int(sd_revoke_match[1]))
+        catchup_match = re.fullmatch(r'/catchup/([A-Za-z0-9._-]{1,64})', self.path)
+        if catchup_match:
+            return self._portal_catchup_command(catchup_match[1])
         if path == P0_SCOPE_PATH:
             self.close_connection = True
             return self._p0_scope(Permission.ANSWER_DECISIONS)
@@ -1075,6 +1078,123 @@ class CardHandler(BaseHTTPRequestHandler):
             return bool(inst.mailbox_labels) and set(inst.mailbox_labels).issubset(set(labels))
         return False
 
+    CATCHUP_NOTICES = frozenset({
+        'catchup_started', 'catchup_paused', 'catchup_resumed', 'catchup_cancelled',
+        'catchup_dismissed', 'catchup_probed', 'catchup_not_ready',
+        'catchup_already_running', 'catchup_not_running', 'catchup_not_paused',
+        'catchup_not_active', 'catchup_not_dismissable',
+    })
+
+    def _can_manage_catchup(self, acl, principal, labels) -> bool:
+        return bool(
+            self._portal_writable()
+            and acl is not None
+            and principal is not None
+            and self._is_portal_operator(acl, principal, labels)
+            and acl.mailboxes(principal, Permission.ANSWER_DECISIONS)
+        )
+
+    def _portal_catchup_command(self, label: str):
+        self.close_connection = True
+        acl = self.server.decision_access if isinstance(self.server, CardHTTPServer) else None
+        if not self._portal_writable() or acl is None:
+            return self._respond(404, '')
+        provider, principal = self._authenticate(acl)
+        if principal is None:
+            return self._respond(401, '')
+        if not self._origin_ok(allow_missing=True):
+            return self._respond(403, decision_pages.page(
+                i18n.t('decisions.denied_title'), f'<p>{i18n.t("decisions.denied_origin")}</p>'))
+        pairs = self._bounded_form(7)
+        form = dict(pairs or [])
+        allowed_fields = {'csrf', 'command', 'scope', 'batch_size', 'apply_actions', 'return_to', 'selected'}
+        if (not pairs or len(pairs) != len(form)
+                or not {'csrf', 'command'}.issubset(form.keys())
+                or set(form.keys()) - allowed_fields):
+            return self._respond(400, '')
+        cmd = form['command'].strip().lower()
+        if cmd not in portal_read.CATCHUP_COMMANDS:
+            return self._respond(400, '')
+        raw_scope = form.get('scope', '').strip().lower()
+        if cmd == 'start':
+            if raw_scope not in portal_read.CATCHUP_SCOPES:
+                return self._respond(400, '')
+            scope = raw_scope
+        else:
+            if raw_scope:
+                return self._respond(400, '')
+            scope = None
+        raw_batch = form.get('batch_size', '').strip()
+        if raw_batch:
+            if not raw_batch.isdigit() or int(raw_batch) not in portal_read.CATCHUP_BATCH_SIZES:
+                return self._respond(400, '')
+            batch_size = int(raw_batch)
+        else:
+            batch_size = None
+        raw_apply = form.get('apply_actions', '')
+        if cmd != 'start':
+            if raw_apply:
+                return self._respond(400, '')
+            apply_actions = None
+        else:
+            if raw_apply == '1':
+                apply_actions = True
+            elif raw_apply in ('', '0'):
+                apply_actions = False
+            else:
+                return self._respond(400, '')
+
+        conn = None
+        try:
+            key = cards.resolve_secret()
+            if not decision_csrf.valid(key, principal, self.headers, form['csrf'], secure=self._cookie_secure(provider)):
+                return self._respond(403, decision_pages.page(
+                    i18n.t('decisions.denied_title'), f'<p>{i18n.t("decisions.denied_csrf")}</p>'))
+            read_labels = acl.mailboxes(principal, Permission.READ_DECISIONS)
+            if (not self._is_portal_operator(acl, principal, read_labels)
+                    or label not in read_labels
+                    or not acl.allows(principal, Permission.ANSWER_DECISIONS, label)):
+                return self._respond(403, '')
+            from . import instance as _instance
+            try:
+                mailbox = _instance.current_instance().address_for(label)
+            except (KeyError, RuntimeError):
+                return self._respond(404, '')
+            if not mailbox:
+                return self._respond(404, '')
+            actor = decisions.actor_for(principal, key)
+            conn = self.server.store_factory()
+            result = portal_read.execute_catchup_command(
+                conn,
+                mailbox=mailbox,
+                command=cmd,
+                scope=scope,
+                batch_size=batch_size,
+                apply_actions=apply_actions,
+                actor=actor,
+            )
+        except Exception:
+            return self._respond(500, decision_pages.page(
+                i18n.t('decisions.save_failed_title'),
+                f'<p><a href="/">{html.escape(i18n.t("nav.overview"))}</a></p>'))
+        finally:
+            if conn is not None:
+                conn.close()
+
+        notice_key = f'catchup_{result}'
+        if notice_key not in self.CATCHUP_NOTICES:
+            return self._respond(400, '')
+        return_to = form.get('return_to', '').strip().lower()
+        sel = form.get('selected', '').strip()
+        params = []
+        if return_to == 'leren':
+            params.append('weergave=leren')
+        if sel and len(read_labels) > 1 and sel in read_labels:
+            params.append(f'mailbox={urllib.parse.quote(sel, safe="")}')
+        params.append(f'melding={notice_key}')
+        loc = '/?' + '&'.join(params)
+        return self._respond(303, '', headers=(('Location', loc),))
+
     def _portal_get(self, query, decision_id=None):
         server = self.server
         if not isinstance(server, CardHTTPServer):
@@ -1148,8 +1268,10 @@ class CardHandler(BaseHTTPRequestHandler):
                     kind = filters.get('soort', '')
                     q = filters.get('q', '')
                     number = filters.get('pagina', '0')
-                    if (set(filters) - {'weergave', 'mailbox', 'soort', 'q', 'pagina'}
+                    melding = filters.get('melding', '')
+                    if (set(filters) - {'weergave', 'mailbox', 'soort', 'q', 'pagina', 'melding'}
                             or kind not in portal_read.KIND_FILTER_VALUES
+                            or (melding and melding not in self.CATCHUP_NOTICES)
                             or len(q) > 80 or not re.fullmatch('[0-9]{1,5}', number)):
                         return self._respond(404, '')
                     with contextlib.closing(server.store_factory()) as conn:
@@ -1168,11 +1290,13 @@ class CardHandler(BaseHTTPRequestHandler):
                             if not csrf_token:
                                 csrf_token = decision_csrf.issue(key, principal)
                                 leren_headers = (('Set-Cookie', decision_csrf.cookie_header(csrf_token, secure=secure)),)
+                    can_manage_catchup = self._can_manage_catchup(acl, principal, labels)
                     return self._respond(
                         200,
                         portal_pages.learning(
                             data, labels, selected, query=q, kind=kind, page_num=int(number),
                             writable_mailboxes=writable_addrs, csrf_token=csrf_token,
+                            can_manage_catchup=can_manage_catchup, notice=melding,
                         ),
                         headers=leren_headers,
                     )
@@ -1249,11 +1373,29 @@ class CardHandler(BaseHTTPRequestHandler):
                 return self._respond(503, decision_pages.page(i18n.t('card.investigations_unavailable'), '',
                                                               wide=True, research=True,
                                                               selected=selected if selected in labels else ''))
+        melding = ''
         if decision_id is None and query:
-            filters = {f'mailbox={label}': label for label in labels} if len(labels) > 1 else {}
-            if query not in filters:
+            try:
+                pairs = urllib.parse.parse_qsl(
+                    query, strict_parsing=True, keep_blank_values=False, max_num_fields=4,
+                )
+            except ValueError:
                 return self._respond(404, '')
-            selected = filters[query]
+            if len(dict(pairs)) != len(pairs):
+                return self._respond(404, '')
+            qparams = dict(pairs)
+            if set(qparams) - {'mailbox', 'melding'}:
+                return self._respond(404, '')
+            if 'mailbox' in qparams:
+                mb_q = qparams['mailbox']
+                if len(labels) <= 1 or mb_q not in labels:
+                    return self._respond(404, '')
+                selected = mb_q
+            if 'melding' in qparams:
+                m_q = qparams['melding']
+                if m_q not in self.CATCHUP_NOTICES:
+                    return self._respond(404, '')
+                melding = m_q
         conn = None
         headers = ()
         code = 200
@@ -1263,7 +1405,26 @@ class CardHandler(BaseHTTPRequestHandler):
             if decision_id is None:
                 rows, recent, running, stats = decision_read.inbox(conn, [selected] if selected else labels)
                 au_status = cluster_status.read_auto_update_status() if is_operator else None
-                body = decision_pages.inbox(rows, recent, labels, selected, running, stats, auto_update=au_status)
+                can_manage_catchup = self._can_manage_catchup(acl, principal, labels)
+                csrf_token = ''
+                if can_manage_catchup:
+                    try:
+                        key = cards.resolve_secret()
+                        secure = self._cookie_secure(provider)
+                        csrf_token = decision_csrf.current(key, principal, self.headers, secure=secure)
+                        if not csrf_token:
+                            csrf_token = decision_csrf.issue(key, principal)
+                            headers = (('Set-Cookie', decision_csrf.cookie_header(csrf_token, secure=secure)),)
+                    except Exception:
+                        can_manage_catchup = False
+                        csrf_token = ''
+                body = decision_pages.inbox(
+                    rows, recent, labels, selected, running, stats,
+                    auto_update=au_status,
+                    can_manage_catchup=can_manage_catchup,
+                    csrf_token=csrf_token,
+                    notice=melding,
+                )
             else:
                 d = decision_read.detail(conn, acl, principal, decision_id)
                 if not d:

@@ -1250,6 +1250,8 @@ def drain_outbox(store, cfg, box, *, limit: int = 10) -> list[dict[str, Any]]:
             payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
             hold_alert = bool(row.get("hold_alert"))
             phase1_level = int(row.get("phase1_level") or 0)
+            catchup_observe_only = bool(payload.get("catchup_observe_only"))
+            catchup_suppress_push = bool(payload.get("catchup_suppress_push") or payload.get("catchup"))
             facts = payload.get("facts") if isinstance(payload.get("facts"), dict) else {}
             from_addr = str(facts.get("from_addr") or "")
             sender_name = str(facts.get("display_name") or "")
@@ -1277,10 +1279,13 @@ def drain_outbox(store, cfg, box, *, limit: int = 10) -> list[dict[str, Any]]:
             imap_flagged = False
             should_mutate_imap = (
                 cfg.actions.mode != "dark"
+                and not catchup_observe_only
                 and box is not None
                 and target_action in ("flag_only", "move_review")
                 and (outcome == "upgrade" or hold_alert)
             )
+            if catchup_observe_only and cfg.actions.mode != "dark" and (outcome == "upgrade" or hold_alert):
+                imap_detail = "catchup_observe_only"
             if should_mutate_imap:
                 profile_block = _profile_imap_blocked_reason(db, mailbox, cfg, from_addr, expected_mid)
                 if profile_block:
@@ -1374,6 +1379,7 @@ def drain_outbox(store, cfg, box, *, limit: int = 10) -> list[dict[str, Any]]:
                 })
                 if emit_card and isinstance(store, Store):
                     kind, text = _format_outbox_alert(row, payload)
+                    alert_kw = {"suppress_push": True} if catchup_suppress_push else {}
                     store.add_decision_alert(
                         kind,
                         text,
@@ -1383,6 +1389,7 @@ def drain_outbox(store, cfg, box, *, limit: int = 10) -> list[dict[str, Any]]:
                         source_folder=source_folder,
                         sender_name=sender_name,
                         in_transaction=True,
+                        **alert_kw,
                     )
                 _finish_outbox(cur, outbox_id, final_status, imap_detail)
 

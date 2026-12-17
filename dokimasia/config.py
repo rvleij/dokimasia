@@ -86,9 +86,17 @@ class InvestigatorLlmCfg:
 
 @dataclasses.dataclass(frozen=True)
 class LimitsCfg:
-    backfill_hours: int = 24
-    max_mails_per_cycle: int = 10
+    initial_triage_days: int = 30
+    initial_triage_max_mails: int = 500
+    max_mails_per_cycle: int = 25
+    catchup_batch_size: int = 25
+    backfill_hours: int = 24          # legacy compat; superseded by initial_triage_days
     max_links: int = 25
+    initial_triage_hours: int | None = None
+
+    def __post_init__(self):
+        if self.initial_triage_hours is None:
+            object.__setattr__(self, "initial_triage_hours", max(0, int(self.initial_triage_days)) * 24)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -323,8 +331,7 @@ def load_config(path: str | pathlib.Path) -> Config:
         ),
         delivery=DeliveryCfg(matrix_dm=(data.get("delivery") or {}).get("matrix_dm", "")),
         llm=_llm(data.get("llm")),
-        limits=LimitsCfg(**{k: v for k, v in (data.get("limits") or {}).items()
-                             if k in LimitsCfg.__dataclass_fields__}),
+        limits=_limits(data.get("limits")),
         actions=ActionsCfg(
             mode=mode,
             flag_review=bool(actions_raw.get("flag_review", True)),
@@ -530,6 +537,48 @@ def _parse_temperature(raw: object, section: str) -> tuple[float | None, bool]:
             f"[{section}].temperature must be a finite number in 0.0..2.0 or 'omit', got {raw!r}"
         )
     return val, False
+
+
+def _limits(raw: object) -> LimitsCfg:
+    if not raw:
+        return LimitsCfg()
+    if not isinstance(raw, dict):
+        raise ValueError("[limits] must be a TOML table")
+    initial_triage_days = raw.get("initial_triage_days", LimitsCfg.initial_triage_days)
+    if type(initial_triage_days) is not int or initial_triage_days < 0:
+        raise ValueError("[limits].initial_triage_days must be an integer >= 0")
+    initial_triage_max_mails = raw.get(
+        "initial_triage_max_mails", LimitsCfg.initial_triage_max_mails
+    )
+    if type(initial_triage_max_mails) is not int or initial_triage_max_mails < 0:
+        raise ValueError("[limits].initial_triage_max_mails must be an integer >= 0")
+    max_mails_per_cycle = raw.get("max_mails_per_cycle", LimitsCfg.max_mails_per_cycle)
+    if type(max_mails_per_cycle) is not int or not (1 <= max_mails_per_cycle <= 500):
+        raise ValueError("[limits].max_mails_per_cycle must be an integer in 1..500")
+    catchup_batch_size = raw.get("catchup_batch_size", LimitsCfg.catchup_batch_size)
+    if type(catchup_batch_size) is not int or not (1 <= catchup_batch_size <= 200):
+        raise ValueError("[limits].catchup_batch_size must be an integer in 1..200")
+    backfill_hours = raw.get("backfill_hours", LimitsCfg.backfill_hours)
+    if type(backfill_hours) is not int or backfill_hours < 0:
+        raise ValueError("[limits].backfill_hours must be an integer >= 0")
+    max_links = raw.get("max_links", LimitsCfg.max_links)
+    if type(max_links) is not int or max_links < 1:
+        raise ValueError("[limits].max_links must be an integer >= 1")
+    if "initial_triage_days" in raw:
+        initial_triage_hours = initial_triage_days * 24
+    elif "backfill_hours" in raw and backfill_hours != 24:
+        initial_triage_hours = backfill_hours
+    else:
+        initial_triage_hours = 30 * 24
+    return LimitsCfg(
+        initial_triage_days=initial_triage_days,
+        initial_triage_max_mails=initial_triage_max_mails,
+        max_mails_per_cycle=max_mails_per_cycle,
+        catchup_batch_size=catchup_batch_size,
+        backfill_hours=backfill_hours,
+        max_links=max_links,
+        initial_triage_hours=initial_triage_hours,
+    )
 
 
 def _llm(raw: object) -> LlmCfg:

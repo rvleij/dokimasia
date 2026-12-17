@@ -266,6 +266,7 @@ def _prepare(conn, recipient, kind, after, *, urgent=None, slot=None):
                              AND message_id=e.message_id AND status='classified'
                            HAVING count(*)=1) em ON TRUE
                        WHERE d.mailbox=ANY(%s) AND d.published_at >= %s AND (''' + selection + ''')
+                         AND COALESCE((to_jsonb(d)->>'suppress_push')::boolean, false) IS NOT TRUE
                          AND NOT EXISTS (SELECT 1 FROM decision_notice_member o
                              WHERE o.decision_id=d.id AND o.recipient=%s)
                        ORDER BY d.published_at, d.id LIMIT %s''', (boxes, after, *params, recipient,
@@ -506,6 +507,7 @@ def _prepare_service(conn, recipient, after):
         cur.execute('''SELECT a.id, a.mailbox, a.kind, a.text, a.created_at FROM alerts a
                        WHERE a.mailbox=ANY(%s) AND a.created_at > %s AND a.printed_at IS NULL
                          AND a.kind=ANY(%s) AND NOT a.decision_candidate
+                         AND COALESCE((to_jsonb(a)->>'suppress_push')::boolean, false) IS NOT TRUE
                          AND NOT EXISTS (SELECT 1 FROM decision d WHERE d.alert_id=a.id)
                          AND NOT EXISTS (SELECT 1 FROM decision_notice_batch b WHERE b.source_alert=a.id)
                        ORDER BY a.id''', (list(labels), after, SERVICE_KINDS))
@@ -657,6 +659,7 @@ def flush(conn, recipient, after, *, service_after=None):
         cur.execute('''SELECT
             (SELECT count(*) FROM decision d WHERE d.mailbox=ANY(%s) AND d.published_at >= %s''' + ready + '''
              AND d.status='open' AND d.deadline > CURRENT_TIMESTAMP AND to_jsonb(d)->>'advice_for' IS NULL
+             AND COALESCE((to_jsonb(d)->>'suppress_push')::boolean, false) IS NOT TRUE
              AND NOT EXISTS (
                  SELECT 1 FROM decision_notice_member o JOIN decision_notice_batch b ON b.id=o.batch_id
                  WHERE o.decision_id=d.id AND o.recipient=%s AND b.state != 'pending')) AS backlog,
@@ -674,6 +677,7 @@ def _flush_night(conn, recipient, after, boxes):
         cur.execute('''SELECT DISTINCT d.notice_due_at FROM decision d
                        WHERE d.mailbox=ANY(%s) AND d.published_at >= %s
                          AND d.status<>'withdrawn' AND d.notice_due_at <= decision_notice_clock()
+                         AND COALESCE((to_jsonb(d)->>'suppress_push')::boolean, false) IS NOT TRUE
                          AND NOT EXISTS (SELECT 1 FROM decision_notice_member m
                              WHERE m.decision_id=d.id AND m.recipient=%s)
                        ORDER BY d.notice_due_at''', (boxes, after, recipient))

@@ -137,6 +137,23 @@ td{padding:.5rem .55rem;border-bottom:1px solid var(--border);vertical-align:top
 .badge{display:inline-flex;align-items:center;padding:.1rem .52rem;border-radius:999px;font-size:.79rem;font-weight:700;line-height:1.35;white-space:nowrap}
 .badge-ok{background:var(--ok-bg);color:var(--ok-fg)}.badge-warn{background:var(--warn-bg);color:var(--warn-fg)}.badge-risk{background:var(--risk-bg);color:var(--risk-fg)}.badge-info{background:var(--info-bg);color:var(--info-fg)}
 .chip{display:inline-block;padding:.12rem .5rem;border-radius:.4rem;background:var(--surface-2);border:1px solid var(--border);font-size:.82rem;margin:.12rem .2rem .12rem 0}
+.catchup-notice{border-inline-start:.4rem solid var(--accent);background:var(--accent-soft);margin:.7rem 0}
+.catchup-card{border:1px solid var(--border);border-radius:.7rem;padding:.8rem .95rem;margin:.55rem 0;background:var(--surface-2)}
+.catchup-card.is-prompt{border-color:#d97706;border-inline-start:.4rem solid #d97706;background:var(--warn-bg)}
+.catchup-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:.45rem .8rem;margin-bottom:.35rem}
+.catchup-progress{margin:.45rem 0}
+.catchup-bar{width:100%;height:.5rem;border-radius:999px;background:var(--border);overflow:hidden}
+.catchup-bar-fill{height:100%;background:var(--accent)}
+.catchup-form{display:flex;flex-wrap:wrap;gap:.55rem .8rem;align-items:flex-end;margin-top:.65rem}
+.catchup-field{display:flex;flex-direction:column;gap:.2rem;font-size:.84rem;color:var(--muted);min-width:11rem}
+.catchup-field select{padding:.42rem .55rem;border:1px solid var(--border-strong);border-radius:.45rem;background:var(--surface);color:var(--text);font:inherit;min-height:38px}
+.catchup-check{display:flex;align-items:center;gap:.45rem;font-size:.86rem;flex-basis:100%;margin:.15rem 0;color:var(--text)}
+.catchup-check input{width:1.1rem;height:1.1rem}
+.catchup-actions{display:flex;flex-wrap:wrap;gap:.5rem;margin-top:.55rem;align-items:center}
+.catchup-btn{display:inline-flex;align-items:center;justify-content:center;min-height:38px;padding:.45rem .85rem;border-radius:.48rem;border:1px solid var(--accent);background:var(--accent);color:#fff;font:inherit;font-weight:650;cursor:pointer;text-decoration:none}
+.catchup-btn:hover{background:var(--accent-hover);color:#fff}
+.catchup-btn.secondary{background:var(--surface);color:var(--text);border-color:var(--border-strong)}
+.catchup-btn.secondary:hover{background:var(--surface-2);color:var(--text)}
 .bar-track{height:.55rem;background:var(--border);border-radius:999px;overflow:hidden;min-width:5rem}
 .bar-fill{height:100%;background:var(--accent);border-radius:999px}
 .bar-fill.ok{background:#1d8348}.bar-fill.warn{background:#d97706}.bar-fill.risk{background:#c0392b}
@@ -548,6 +565,258 @@ def _sent_watch_banner(alerts, labels):
     )
 
 
+_CATCHUP_SCOPES = ('next_500', 'days_90', 'days_365', 'all_remaining')
+_CATCHUP_BATCH_SIZES = (10, 25, 50, 100)
+_CATCHUP_TOKENS_PER_MAIL = 2200
+_CATCHUP_OVERVIEW_NOTICES = frozenset({
+    'catchup_started', 'catchup_paused', 'catchup_resumed', 'catchup_cancelled',
+    'catchup_dismissed', 'catchup_probed', 'catchup_already_running',
+    'catchup_not_ready', 'catchup_not_running', 'catchup_not_paused',
+    'catchup_not_active', 'catchup_not_dismissable',
+})
+
+
+def mailbox_route_label(mailbox: str, labels=()) -> str:
+    """Resolve safe portal URL/POST route label for a mailbox address."""
+    from . import instance as _instance
+    raw = str(mailbox or '').strip()
+    if not raw:
+        return ''
+    try:
+        lbl = _instance.label_for_mailbox(raw)
+        if not labels or lbl in labels:
+            return lbl
+    except KeyError:
+        pass
+    local = raw.split('@', 1)[0].strip().lower()
+    if local and (not labels or local in labels):
+        return local
+    return ''
+
+
+def _format_token_estimate(mail_count: int) -> str:
+    tokens = max(0, int(mail_count)) * _CATCHUP_TOKENS_PER_MAIL
+    if tokens >= 1_000_000:
+        return f'{tokens / 1_000_000:.1f}M'
+    if tokens >= 10_000:
+        return f'{round(tokens / 1_000)}k'
+    if tokens >= 1_000:
+        return f'{tokens / 1_000:.1f}k'
+    return str(tokens)
+
+
+def catchup_notice_html(notice: str) -> str:
+    from . import i18n
+    clean = str(notice or '').strip()
+    if clean not in _CATCHUP_OVERVIEW_NOTICES:
+        return ''
+    return (
+        f'<section class="panel catchup-notice" role="status">'
+        f'<p>{escape(i18n.t(f"portal.catchup.notice.{clean}"))}</p>'
+        f'</section>'
+    )
+
+
+def render_catchup_card(
+    row: dict,
+    *,
+    mb_label: str,
+    selected: str,
+    return_to: str,
+    can_manage: bool,
+    csrf_token: str,
+    compact: bool = False,
+) -> str:
+    from . import i18n
+    status = str(row.get('status') or 'idle').strip().lower()
+    meta = i18n.lookup('CATCHUP_STATUS_META', status)
+    st_lbl, st_tone = meta if meta is not None else (status, 'info')
+    scope_key = str(row.get('target_scope') or 'initial_30d')
+    scope_lbl = str(i18n.lookup('CATCHUP_SCOPE_LABELS', scope_key, scope_key))
+    planned = max(0, int(row.get('planned_n') or 0))
+    done_run = max(0, int(row.get('processed_run_n') or 0))
+    skipped = max(0, int(row.get('skipped_total_n') or 0))
+    batch_sz = int(row.get('batch_size') or 25)
+    remaining = max(0, int(row.get('remaining_older_n') or 0))
+    apply_actions = bool(row.get('apply_actions'))
+    oldest = row.get('oldest_remaining_at')
+    last_err = str(row.get('last_error') or '').strip()
+
+    mb_name = label(str(row.get('mailbox') or mb_label))
+    head = (
+        f'<div class="catchup-head">'
+        f'<div><strong>{mb_name}</strong> <span class="muted">· {escape(scope_lbl)}</span></div>'
+        f'{_badge(st_lbl, st_tone)}'
+        f'</div>'
+    )
+
+    body_parts: list[str] = []
+    if planned > 0 and status in ('running', 'paused', 'complete', 'cancelled', 'error'):
+        pct = min(100, int(round((min(done_run, planned) / planned) * 100)))
+        mode_str = i18n.t('portal.catchup.mode_apply' if apply_actions else 'portal.catchup.mode_observe')
+        prog_text = i18n.t(
+            'portal.catchup.progress_line',
+            done=done_run, planned=planned, pct=pct, skipped=skipped,
+            batch=batch_sz, mode=mode_str,
+        )
+        body_parts.append(
+            f'<div class="catchup-progress">'
+            f'<div class="catchup-bar" aria-hidden="true"><div class="catchup-bar-fill" style="width:{pct}%"></div></div>'
+            f'<p class="muted">{escape(prog_text)}</p>'
+            f'</div>'
+        )
+
+    if status == 'probe_requested':
+        body_parts.append(f'<p class="muted">{escape(i18n.t("portal.catchup.probe_pending"))}</p>')
+    elif remaining > 0:
+        tokens_est = _format_token_estimate(remaining)
+        if oldest is not None:
+            oldest_str = stamp(oldest)
+            rem_html = (
+                escape(i18n.t('portal.catchup.remaining_summary', remaining=remaining, oldest='__OLDEST__', tokens=tokens_est))
+                .replace('__OLDEST__', oldest_str)
+            )
+        else:
+            rem_html = escape(i18n.t('portal.catchup.remaining_summary_no_date', remaining=remaining, tokens=tokens_est))
+        body_parts.append(f'<p>{rem_html}</p>')
+        if status == 'awaiting_choice' and not compact:
+            body_parts.append(f'<p class="muted">{escape(i18n.t("portal.catchup.overview_prompt_note"))}</p>')
+
+    if last_err:
+        body_parts.append(f'<p class="muted">{escape(i18n.t("portal.catchup.error_detail", err=last_err))}</p>')
+
+    controls_html = ''
+    can_post = bool(can_manage and csrf_token and mb_label)
+    if can_post:
+        action_url = f'/catchup/{escape(mb_label, quote=True)}'
+        hidden_common = (
+            f'<input type="hidden" name="csrf" value="{escape(csrf_token, quote=True)}">'
+            f'<input type="hidden" name="return_to" value="{escape(return_to, quote=True)}">'
+            f'<input type="hidden" name="selected" value="{escape(selected, quote=True)}">'
+        )
+        if status in ('awaiting_choice', 'dismissed', 'cancelled', 'error') and (remaining > 0 or status == 'error'):
+            scope_opts = []
+            for sc in _CATCHUP_SCOPES:
+                sc_lbl = str(i18n.lookup('CATCHUP_SCOPE_LABELS', sc, sc))
+                if remaining > 0 and sc == 'next_500':
+                    opt_txt = i18n.t('portal.catchup.scope_option', label=sc_lbl, tokens=_format_token_estimate(min(500, remaining)))
+                elif remaining > 0 and sc == 'all_remaining':
+                    opt_txt = i18n.t('portal.catchup.scope_option', label=sc_lbl, tokens=_format_token_estimate(remaining))
+                elif remaining > 0:
+                    opt_txt = i18n.t('portal.catchup.scope_option_up_to', label=sc_lbl, tokens=_format_token_estimate(remaining))
+                else:
+                    opt_txt = sc_lbl
+                scope_opts.append(f'<option value="{sc}">{escape(opt_txt)}</option>')
+            sel_batch = batch_sz if batch_sz in _CATCHUP_BATCH_SIZES else 25
+            batch_opts = [
+                f'<option value="{bs}"{" selected" if bs == sel_batch else ""}>{bs}</option>'
+                for bs in _CATCHUP_BATCH_SIZES
+            ]
+            controls_html += (
+                f'<form method="post" action="{action_url}" class="catchup-form">'
+                f'{hidden_common}'
+                f'<input type="hidden" name="command" value="start">'
+                f'<label class="catchup-field"><span>{escape(i18n.t("portal.catchup.scope_label"))}</span>'
+                f'<select name="scope">{"".join(scope_opts)}</select></label>'
+                f'<label class="catchup-field"><span>{escape(i18n.t("portal.catchup.batch_label"))}</span>'
+                f'<select name="batch_size">{"".join(batch_opts)}</select></label>'
+                f'<label class="catchup-check"><input type="checkbox" name="apply_actions" value="1"> '
+                f'<span>{escape(i18n.t("portal.catchup.apply_actions_checkbox"))}</span></label>'
+                f'<button type="submit" class="catchup-btn">{escape(i18n.t("portal.catchup.btn_start"))}</button>'
+                f'</form>'
+            )
+            if status == 'awaiting_choice':
+                controls_html += (
+                    f'<form method="post" action="{action_url}" class="catchup-actions">'
+                    f'{hidden_common}<input type="hidden" name="command" value="dismiss">'
+                    f'<button type="submit" class="catchup-btn secondary">{escape(i18n.t("portal.catchup.btn_skip"))}</button>'
+                    f'</form>'
+                )
+        elif status == 'running':
+            controls_html += (
+                f'<div class="catchup-actions">'
+                f'<form method="post" action="{action_url}">{hidden_common}'
+                f'<input type="hidden" name="command" value="pause">'
+                f'<button type="submit" class="catchup-btn secondary">{escape(i18n.t("portal.catchup.btn_pause"))}</button></form>'
+                f'<form method="post" action="{action_url}">{hidden_common}'
+                f'<input type="hidden" name="command" value="cancel">'
+                f'<button type="submit" class="catchup-btn secondary">{escape(i18n.t("portal.catchup.btn_cancel"))}</button></form>'
+                f'</div>'
+            )
+        elif status == 'paused':
+            sel_batch = batch_sz if batch_sz in _CATCHUP_BATCH_SIZES else 25
+            batch_opts = [
+                f'<option value="{bs}"{" selected" if bs == sel_batch else ""}>{bs}</option>'
+                for bs in _CATCHUP_BATCH_SIZES
+            ]
+            controls_html += (
+                f'<div class="catchup-actions">'
+                f'<form method="post" action="{action_url}" class="catchup-form">{hidden_common}'
+                f'<input type="hidden" name="command" value="resume">'
+                f'<label class="catchup-field"><span>{escape(i18n.t("portal.catchup.batch_label"))}</span>'
+                f'<select name="batch_size">{"".join(batch_opts)}</select></label>'
+                f'<button type="submit" class="catchup-btn">{escape(i18n.t("portal.catchup.btn_resume"))}</button></form>'
+                f'<form method="post" action="{action_url}">{hidden_common}'
+                f'<input type="hidden" name="command" value="cancel">'
+                f'<button type="submit" class="catchup-btn secondary">{escape(i18n.t("portal.catchup.btn_cancel"))}</button></form>'
+                f'</div>'
+            )
+        elif status == 'probe_requested':
+            controls_html += (
+                f'<div class="catchup-actions">'
+                f'<form method="post" action="{action_url}">{hidden_common}'
+                f'<input type="hidden" name="command" value="cancel">'
+                f'<button type="submit" class="catchup-btn secondary">{escape(i18n.t("portal.catchup.btn_cancel"))}</button></form>'
+                f'</div>'
+            )
+    elif status in ('running', 'paused'):
+        controls_html = f'<p class="muted">{escape(i18n.t("portal.catchup.readonly_note"))}</p>'
+
+    prompt_cls = ' is-prompt' if status == 'awaiting_choice' else ''
+    return f'<article class="catchup-card{prompt_cls}">{head}{"".join(body_parts)}{controls_html}</article>'
+
+
+def _inbox_catchup_callout(harness, labels, selected, *, can_manage: bool, csrf_token: str) -> str:
+    from . import i18n
+    if not isinstance(harness, dict):
+        return ''
+    rows = harness.get('inbox_catchup') or []
+    visible: list[dict] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        st = str(row.get('status') or '').strip().lower()
+        rem = int(row.get('remaining_older_n') or 0)
+        prompt_ok = bool(row.get('prompt_eligible'))
+        if can_manage:
+            if st in ('running', 'paused', 'probe_requested') or (st == 'awaiting_choice' and prompt_ok and rem > 0):
+                visible.append(row)
+        else:
+            if st in ('running', 'paused'):
+                visible.append(row)
+    if not visible:
+        return ''
+    cards = [
+        render_catchup_card(
+            row,
+            mb_label=mailbox_route_label(row.get('mailbox') or '', labels),
+            selected=selected,
+            return_to='overview',
+            can_manage=can_manage,
+            csrf_token=csrf_token,
+            compact=False,
+        )
+        for row in visible
+    ]
+    href = _url('/', weergave='leren', mailbox=selected)
+    return (
+        f'<section class="panel" aria-labelledby="inbox-catchup-heading">'
+        f'<div class="catchup-head"><h2 id="inbox-catchup-heading">{escape(i18n.t("portal.catchup.overview_heading"))}</h2>'
+        f'<a class="tap" href="{href}">{escape(i18n.t("portal.catchup.btn_open_learning"))}</a></div>'
+        f'{"".join(cards)}</section>'
+    )
+
+
 def _harness_callout(harness, selected):
     from . import i18n
     if not isinstance(harness, dict):
@@ -612,7 +881,8 @@ def _auto_update_callout(auto_update, selected):
     )
 
 
-def inbox(rows, recent, labels, selected, running, stats, *, auto_update=None):
+def inbox(rows, recent, labels, selected, running, stats, *, auto_update=None,
+          can_manage_catchup: bool = False, csrf_token: str = '', notice: str = ''):
     from . import i18n
     content = []
     if len(labels) > 1:
@@ -644,7 +914,11 @@ def inbox(rows, recent, labels, selected, running, stats, *, auto_update=None):
         tile_cls = 'panel status-tile is-alert' if (anchor == 'pending' and len(rows) > 0) else 'panel status-tile'
         tiles.append(f'<a class="{tile_cls}" href="#{anchor}">{tile}</a>' if anchor else
                      f'<div class="panel status-tile">{tile}</div>')
-    callout = _harness_callout(harness, selected)
+    notice_html = catchup_notice_html(notice)
+    catchup_callout = _inbox_catchup_callout(
+        harness, labels, selected, can_manage=can_manage_catchup, csrf_token=csrf_token,
+    )
+    callout = notice_html + catchup_callout + _harness_callout(harness, selected)
     au_callout = _auto_update_callout(auto_update, selected)
     pending = _decision_rows(rows, now, 'published_at', selected, 'pending') if rows else f'<p>{escape(i18n.t("decisions.empty.pending"))}</p>'
     active = _decision_rows(current, now, None, selected, 'running') if current else f'<p>{escape(i18n.t("decisions.empty.running"))}</p>'

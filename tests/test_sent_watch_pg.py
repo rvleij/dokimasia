@@ -853,14 +853,14 @@ class SentWatchPgTests(DecisionFixture, unittest.TestCase):
         self.assertEqual(res_skip["status"], "skipped")
         self.assertEqual(res_skip["reason"], "poll_interval")
 
-        # UIDVALIDITY change resets cursor cleanly and skips old backlog (>24h).
+        # UIDVALIDITY change resets cursor cleanly and skips old backlog (>7d).
         new_uv_box = _StrictReadOnlyBox(
             messages_by_folder={
                 "Sent": {
                     1: _build_sent_headers(
                         message_id="<old-after-recreate@example.org>",
                         to_addrs=["u1@dom1.example"],
-                        sent_dt=now - timedelta(days=5),
+                        sent_dt=now - timedelta(days=10),
                     ),
                     2: _build_sent_headers(
                         message_id="<fresh-after-recreate@example.org>",

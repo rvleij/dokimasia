@@ -173,6 +173,14 @@ def update_folder(src, mailbox: str, folder: str, writer, *, window: dt.date,
             generation_changed = True
     uids, mode, must_reset = folder_candidates(src, folder, cursor, writer,
                                                today=today, floor_days=floor_days, selected=selected)
+    if cursor is None and folder_cap and len(uids) > folder_cap:
+        say(
+            quiet,
+            f"[{mailbox}] {folder}: initial baseline seed has {len(uids)} candidates > cap {folder_cap}; "
+            f"anchoring on newest {folder_cap}",
+            flush=True,
+        )
+        uids = sorted(uids)[-folder_cap:]
     if relation_source and writer is not None and not generation_changed:
         if previous and previous[2] == uv and previous[5] in ('complete','anchor') and previous[3] < next_uid:
             floor = previous[3]
