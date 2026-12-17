@@ -98,6 +98,7 @@ STRINGS = {
     "status.auto_update.last_result": "Letztes Ergebnis",
     "status.auto_update.last_backup": "Letztes Vorab-Backup",
     "status.auto_update.blocked": "Blockierter Commit",
+    "status.auto_update.jump_details": "Update-Details anzeigen ↓",
     "status.auto_update.disabled": "Automatische Updates sind deaktiviert oder es wurde noch nicht geprüft.",
     "status.auto_update.state.up_to_date": "Aktuell",
     "status.auto_update.state.updated": "Aktualisiert",

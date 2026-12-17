@@ -194,7 +194,7 @@ DOKIMASIA_ATTACHMENT_EXTRACTION=1 docker compose --profile attachments up -d
 >   -f compose.yaml -f compose.attachments-apparmor.yaml \
 >   --profile attachments up -d
 > ```
-> If `kernel.apparmor_restrict_unprivileged_userns` is `1` and `bwrap` still fails under `apparmor=unconfined`, either install a dedicated AppArmor profile granting `userns` to the extractor container (recommended) or relax the host sysctl (`sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` in `/etc/sysctl.d/`). *(When building locally, add `-f compose.build.yaml` and `--build`.)*
+> If `kernel.apparmor_restrict_unprivileged_userns` is `1` and `bwrap` still fails under `apparmor=unconfined`, either install a dedicated AppArmor profile granting `userns` to the extractor container (recommended) or relax the host sysctl (`sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` in `/etc/sysctl.d/`). For attested deployments (`--profile operator`), also set `[features].extractor_apparmor = "unconfined"` (or your custom profile name) in `config/instance.toml` (or `DOKIMASIA_EXTRACTOR_APPARMOR` when omitted). *(When building locally, add `-f compose.build.yaml` and `--build`.)*
 
 ### Seed Public Scam Playbooks (Optional — Requires Embedding API Key)
 

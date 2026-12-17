@@ -38,6 +38,7 @@ ALLOWED_STATUS_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "status", "do
 DEFAULT_STATUS_CANDIDATES = ("http://127.0.0.1:8794", "http://status:8794")
 MAX_STATUS_RESPONSE_BYTES = 262_144
 DEFAULT_STATUS_TIMEOUT_S = 1.5
+AUTO_UPDATE_DEGRADED_STATUSES = frozenset({"misconfigured", "failed", "blocked"})
 _CONTAINER_ID_RE = re.compile(r"^[0-9a-f]{12,64}\Z")
 _SERVICE_ORDER = {
     "dokimasia": 10,
@@ -597,6 +598,8 @@ def build_status_snapshot(
 
     integ_verdict = (integrity or {}).get("verdict") if isinstance(integrity, dict) else None
     integ_stale = bool((integrity or {}).get("stale")) if isinstance(integrity, dict) else False
+    auto_update = (cluster or {}).get("auto_update") or local_state.get("auto_update")
+    au_status = str(auto_update.get("status") or "").strip().lower() if isinstance(auto_update, dict) else ""
 
     if (
         not db_info.get("ok")
@@ -604,12 +607,11 @@ def build_status_snapshot(
         or (mb_checked and mb_ok < len(mb_checked))
         or integ_verdict in ("drift", "degraded", "unproven", "warning")
         or (integ_verdict is not None and integ_stale)
+        or au_status in AUTO_UPDATE_DEGRADED_STATUSES
     ):
         overall = "degraded"
     else:
         overall = "healthy"
-
-    auto_update = (cluster or {}).get("auto_update") or local_state.get("auto_update")
 
     return {
         "checked_at": datetime.now(timezone.utc),
