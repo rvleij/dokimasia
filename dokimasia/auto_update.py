@@ -755,10 +755,13 @@ def _blocked_shas(state: dict) -> dict[str, dict]:
 def _updater_running() -> bool:
     if not _docker_available():
         return False
-    proc = _run_cmd(
-        ["docker", "ps", "-q", "--filter", "label=org.dokimasia.role=auto-updater"],
-        timeout=10, check=False,
-    )
+    try:
+        proc = _run_cmd(
+            ["docker", "ps", "-q", "--filter", "label=org.dokimasia.role=auto-updater"],
+            timeout=10, check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return False
     return proc.returncode == 0 and bool(proc.stdout.strip())
 
 
@@ -1531,10 +1534,14 @@ def spawn_updater(
         )
         return state
 
-    running = _run_cmd(
-        ["docker", "ps", "-q", "--filter", "label=org.dokimasia.role=auto-updater"],
-        timeout=10, check=False,
-    )
+    try:
+        running = _run_cmd(
+            ["docker", "ps", "-q", "--filter", "label=org.dokimasia.role=auto-updater"],
+            timeout=10, check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        msg = f"docker ps failed while checking active updaters: {type(exc).__name__}"
+        return _save_spawn_state(check_state, status="error", last_result=msg)
     if running.returncode == 0 and running.stdout.strip():
         return _save_spawn_state(check_state, status="updating")
 
@@ -1656,6 +1663,8 @@ def _check_watch_lock_free() -> None:
             fcntl.flock(fh, fcntl.LOCK_UN)
     except BlockingIOError as exc:
         raise MisconfiguredError("watch.lock is currently held by another operation") from exc
+    except OSError as exc:
+        raise MisconfiguredError(f"cannot exclusively lock watch.lock: {exc}") from exc
 
 
 def _record_outcome(
@@ -2798,6 +2807,29 @@ def main(argv: list[str] | None = None) -> int:
                     detail=str(exc),
                 )
             print(json.dumps({"status": "failed", "detail": str(exc)}, sort_keys=True), file=sys.stderr)
+            return 1
+        except Exception as exc:
+            detail = f"unexpected updater error ({type(exc).__name__}): {exc}"
+            res = _record_outcome(
+                status="error",
+                channel=args.channel,
+                deployment_mode=args.track or detect_deployment_mode(),
+                target_sha=args.target_sha,
+                target_version=args.target_version,
+                last_result=detail,
+                block_sha=False,
+            )
+            try:
+                enqueue_notification(
+                    "failed",
+                    channel=args.channel,
+                    version=args.target_version,
+                    sha=args.target_sha,
+                    detail=detail,
+                )
+            except Exception:
+                pass
+            print(json.dumps(res, sort_keys=True), file=sys.stderr)
             return 1
 
     if args.check:
