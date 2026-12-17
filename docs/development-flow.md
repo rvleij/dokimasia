@@ -4,18 +4,23 @@ This document defines the standard development, code review, and release workflo
 
 ## Branching Model
 
-- **`main` is the release branch, not an image build record.** For attested operator deployments, the live deployed release is recorded in `deployed.json`, linking the exact candidate `git archive` commit SHA and immutable container image digest.
+- **`dev` is the protected development staging branch:** Routine features and non-urgent bugfixes merge into `dev` first via pull requests. `dev` runs fast validation (`lint-and-unit`, `disposable-pg-suite`, and CodeQL) without container builds or image publishing, allowing small fixes to batch cleanly without churning `:edge`. `dev` is protected against deletions (`allow_deletions: false`) so repository-level branch auto-cleanup never removes it.
+- **`main` is the GitHub default and release branch, not an image build record.** Promoting `dev -> main` runs full multi-arch `docker-build` (`amd64` + `arm64`), `verify-bootstrap.sh`, and Trivy CVE scans, and publishes `:edge` + `:sha-<40hex>` images (`vYYYY.M.N` tags on `main` advance `:latest`). For attested operator deployments, the live deployed release is recorded in `deployed.json`, linking the exact candidate `git archive` commit SHA and immutable container image digest.
+- **Always promote `dev -> main` with a regular merge commit (never squash `dev -> main`):** Keeping `dev`'s tip in `main`'s commit ancestry prevents repeat conflicts on future promotions and keeps `auto_update`'s strict fast-forward check intact. (Short-lived feature/fix PRs into `dev` may merge or squash freely.)
+- **Direct-to-`main` exceptions (`main -> dev` back-merge):** Urgent production hotfixes, Dependabot PRs (which stay targeting `main` so container, lockfile, and GitHub Actions bumps are verified by `docker-build` + Trivy before merge), release version bumps (`chore/release-vYYYY.M.N`), and standalone docs-only updates (§5) may target `main` directly, followed by a `main -> dev` merge PR to keep `dev` synchronized.
 - **Feature branches stay short-lived** and are removed once merged.
-- **`attic/<name>-<date>`** preserves superseded or rejected experiments kept outside `main`.
-- **Never develop directly inside the canonical `main` checkout.** Only the final release merge updates `main` (apart from standalone docs-only updates merged after a release).
+- **`attic/<name>-<date>`** preserves superseded or rejected experiments kept outside `dev` and `main`.
+- **Never develop directly inside canonical `main` or `dev` checkouts.** Only PR merges update `dev` and `main` (and release cutovers fast-forward local `main` together with container cutover).
 
 ## Isolated Worktrees
 
-Create an isolated Git worktree and feature branch for every change:
+Create an isolated Git worktree and feature branch off `origin/dev` for every normal change:
 
 ```bash
-git worktree add -b feat/<id>-<slug> .worktrees/<id> HEAD
+git worktree add -b feat/<id>-<slug> .worktrees/<id> origin/dev
 ```
+
+*(Branch from `origin/main` only for direct-to-`main` urgent hotfixes or standalone docs-only updates.)*
 
 - **Why isolated worktrees:** Multiple contributors or agents working in the same checkout can overwrite each other's changes or interfere with releases.
 - **Secrets stay outside Git:** Worktrees share repository history but not untracked local files. Never commit `.env`, `.env.portal`, `config/instance.toml`, or `config/mailboxes/*.toml`.
@@ -49,8 +54,10 @@ Limit parallel work by **merge surface area**, not branch count. When splitting 
    python3 scripts/validate_detection_packs.py --json
    python3 scripts/replay_gap_suite.py --benchmark
    ```
-2. **Independent read-only review:** Audit the **exact candidate commit SHA** against Dokimasia's safety boundaries (`\Seen` preservation, guarded `EXPUNGE`, strict rule floors, authenticated `smtp.auth=` self-mail skip, IMAP-only credentials, and privacy boundaries).
-3. **Integration & merge:** Validate the candidate branch thoroughly and require explicit human approval before merging to `main` or pushing.
+2. **Independent read-only review:** Run the dedicated read-only `code-review` audit against the **exact candidate commit SHA** both before merging any feature/fix PR into `dev` and as a **final batch audit on `dev -> main`** (checking cross-PR interactions, SQL migration sequencing, and `compose.yaml` overlaps) before merging into `main` or deploying. Verify all Dokimasia safety boundaries (`\Seen` preservation, guarded `EXPUNGE`, strict rule floors, authenticated `smtp.auth=` self-mail skip, IMAP-only credentials, and privacy boundaries).
+3. **Integration & merge:**
+   - **Feature / bugfix -> `dev`:** Validate locally, pass `dev` CI (`lint-and-unit`, `disposable-pg-suite`, CodeQL — no container build) and per-PR `code-review`, and require explicit human approval before pushing or merging to `dev`.
+   - **Batch promotion `dev -> main`:** Open a `dev -> main` PR when ready to publish `:edge` or prepare a release, pass full multi-arch CI (`docker-build`, `verify-bootstrap.sh`, Trivy) and the batch `code-review` audit, and merge using a **regular merge commit** after explicit human approval.
 4. **Release (two-track model):**
    - **Packed open-source releases (CalVer `vYYYY.M.N`):** Tag a Calendar Versioning release (unpadded month, e.g. `v2026.12.4`) on `main` when shipping feature or patch batches. Pushing the tag triggers `.github/workflows/release.yml`, publishing multi-arch (`linux/amd64`, `linux/arm64`) standard and attested images to GHCR and mirroring identical manifests and tags (`YYYY.M.N`, `YYYY.M`, `YYYY`, `latest`, `sha-*`) to Docker Hub. See [`docs/public-release-checklist.md`](public-release-checklist.md).
    - **Between releases (`:edge` / `:sha-<40hex>`):** Merging to `main` publishes `:edge` and immutable `:sha-<40hex>` images without advancing `:latest`. Deployments can apply intermediate fixes immediately via `scripts/dokimasia-release-train.py release --branch origin/main --pull-image` (attested) or `DOKIMASIA_IMAGE_TAG=edge` (standard Compose).

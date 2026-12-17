@@ -2,7 +2,8 @@
 
 ## Development & Parallel Work
 - Follow `docs/development-flow.md` (Optie B).
-- **Never develop features directly in the canonical `main` checkout.** Use isolated Git worktrees (`.worktrees/<id>`, or `/swarm` workers with `workspace: "share"`).
+- **Never develop features directly in canonical `main` or `dev` checkouts.** Use isolated Git worktrees (`.worktrees/<id>`, or `/swarm` workers with `workspace: "share"`), branching feature/fix worktrees from `origin/dev` (and `origin/main` only for direct urgent hotfixes or docs-only commits).
+- Always promote `dev -> main` via a **regular merge commit** (never squash `dev -> main`).
 - Avoid parallel edits that collide on `deploy/compose.yaml` or unsequenced SQL migrations under `deploy/sql/`.
 - Keep docs-only commits outside attested release candidates (`docs/development-flow.md` §5) and never fast-forward `main` ahead of building the attested candidate image (causes `unrecorded-drift`).
 
@@ -20,5 +21,5 @@
 - Never commit secrets (`.env`, `.env.*`, `config/instance.toml`, `config/mailboxes/*.toml`).
 
 ## Pre-Live Code Review Requirement
-- Before merging any branch into `main` or running `scripts/dokimasia-release-train.py release` / `scripts/dokimasia-deploy.py`, run the dedicated **read-only** `code-review` skill (`.agents/skills/code-review/SKILL.md`), the read-only `code-reviewer` subagent, or a read-only `/swarm` verifier against the **exact candidate commit SHA**.
-- Never push, merge to `main`, or deploy without explicit human approval.
+- Run the dedicated **read-only** `code-review` skill (`.agents/skills/code-review/SKILL.md`), the read-only `code-reviewer` subagent, or a read-only `/swarm` verifier against the **exact candidate commit SHA** both **before merging any feature/fix branch into `dev`** and as a **final batch audit on `dev -> main`** before merging into `main` or running `scripts/dokimasia-release-train.py release` / `scripts/dokimasia-deploy.py`.
+- Never push, merge to `dev` or `main`, or deploy without explicit human approval.

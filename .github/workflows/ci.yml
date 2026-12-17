@@ -2,9 +2,9 @@ name: Dokimasia CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
-    branches: [main]
+    branches: [main, dev]
   schedule:
     # Weekly Monday 06:00 UTC rebuild & CVE rescan even without code commits.
     - cron: "0 6 * * 1"
@@ -151,6 +151,10 @@ jobs:
   docker-build:
     # Always uses `pull_request` (never `pull_request_target`) and never pushes images,
     # so fork PRs work safely with a read-only GITHUB_TOKEN.
+    # Skip local multi-arch container builds & Trivy SARIF on `dev` pushes/PRs so routine
+    # staging merges stay fast; full amd64+arm64 builds + Trivy still gate every PR into
+    # `main` (including `dev -> main`), pushes to `main`, weekly schedule, and manual dispatch.
+    if: github.event_name == 'workflow_dispatch' || (github.base_ref != 'dev' && github.ref != 'refs/heads/dev')
     name: Build, Verify & CVE-Scan Runtime Images (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     permissions:
@@ -286,6 +290,7 @@ jobs:
       - name: Generate Trivy SARIF for dokimasia image
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
+          version: v0.77.0
           image-ref: dokimasia:ci-runtime
           format: sarif
           output: trivy-dokimasia.sarif
@@ -296,6 +301,7 @@ jobs:
       - name: Generate Trivy SARIF for attachment-extractor image
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
+          version: v0.77.0
           image-ref: dokimasia-extractor:ci-runtime
           format: sarif
           output: trivy-extractor.sarif
@@ -322,6 +328,7 @@ jobs:
       - name: Enforce zero fixable HIGH/CRITICAL CVEs on dokimasia runtime image
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
+          version: v0.77.0
           image-ref: dokimasia:ci-runtime
           format: table
           severity: CRITICAL,HIGH
@@ -331,6 +338,7 @@ jobs:
       - name: Enforce zero fixable HIGH/CRITICAL CVEs on dokimasia attested image
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
+          version: v0.77.0
           image-ref: dokimasia:ci-attested
           format: table
           severity: CRITICAL,HIGH
@@ -341,6 +349,7 @@ jobs:
       - name: Enforce zero fixable HIGH/CRITICAL CVEs on attachment-extractor image
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
+          version: v0.77.0
           image-ref: dokimasia-extractor:ci-runtime
           format: table
           severity: CRITICAL,HIGH

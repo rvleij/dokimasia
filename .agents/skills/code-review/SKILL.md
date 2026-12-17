@@ -2,7 +2,7 @@
 name: code-review
 description: >-
   Dedicated read-only pre-live code reviewer for Dokimasia. Use this skill
-  before merging any commit/branch into main or deploying via
+  before merging any commit/branch into dev or main, or deploying via
   dokimasia-release-train.py / dokimasia-deploy.py. Audits exact commits against
   Dokimasia mailbox, policy, privacy, and attestation invariants without editing
   any files.
@@ -11,15 +11,19 @@ description: >-
 # Dokimasia Dedicated Read-Only Code Reviewer
 
 Perform an independent, adversarial, **strictly read-only** review of Dokimasia
-changes before merge to `main` or release.
+changes before merge to `dev`, batch promotion from `dev` to `main`, or release.
 
 ## Strict Read-Only Rules
 
 1. **Never edit, create, or delete files.** Report findings back to the builder
    or user instead.
 2. **Never run deploys, merges, pushes, Docker mutations, or live IMAP/PG writes.**
-3. **Audit the exact commit SHA** (`git show <sha>` / `git diff main...<sha>`),
-   not the author's summary or an uncommitted dirty tree.
+3. **Audit the exact commit SHA**, not the author's summary or an uncommitted
+   dirty tree:
+   - Feature / bugfix PRs targeting `dev`: `git show <sha>` / `git diff origin/dev...<sha>`
+   - Promotion PRs (`dev -> main`) and direct-to-`main` hotfixes: `git diff origin/main...<sha>`,
+     explicitly auditing cross-PR interactions, SQL migration ordering under
+     `deploy/sql/`, `compose.yaml` overlaps, and `dokimasia/integrity.py` classification.
 
 ## Dokimasia Audit Checklist
 

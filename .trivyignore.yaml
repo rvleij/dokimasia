@@ -46,6 +46,16 @@ vulnerabilities:
       is still built with go1.27.4. CVE-2026-97049 affects Content-Disposition field/filename parsing;
       in the attested operator image docker-compose talks only to the local Docker daemon Unix socket and
       never parses untrusted remote HTTP responses/proxies. Expires 2027-01-15.
+  - id: CVE-2026-97050
+    expired_at: 2027-01-15
+    paths:
+      - usr/local/libexec/docker/cli-plugins/docker-compose
+    statement: >-
+      docker:29.10.2-cli upgrades /usr/local/bin/docker to go1.27.5, while bundled docker-compose v5.8.1
+      is still built with go1.27.4. CVE-2026-97050 affects Go encoding/json legacy error decoding
+      (ReportErrorsWithLegacySemantics) on malicious JSON inputs; in the attested operator image
+      docker-compose talks only to the local Docker daemon Unix socket and never decodes untrusted
+      remote JSON. Expires 2027-01-15.
   - id: CVE-2026-97053
     expired_at: 2027-01-15
     paths:
