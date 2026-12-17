@@ -198,6 +198,57 @@ class FlagPg(DecisionFixture, unittest.TestCase):
         self.assertIn('Dit was onterecht', self.request(f'/decisions/{ident}')[2])
         self.assertNotIn('Verlaagd · geen kaart', filtered)
 
+    def test_monthly_report_aggregates_previous_calendar_month_in_instance_timezone(self):
+        self.query("UPDATE decision_notice_hours SET timezone = 'Europe/Amsterdam' WHERE singleton")
+        self.addCleanup(self.query, "UPDATE decision_notice_hours SET timezone = 'UTC' WHERE singleton")
+
+        def insert_audit(offset_expr: str, *, actor: str = 'dokimasia:flag-investigation',
+                         choice: str = 'lower_floor', mailbox: str = 'robin@example.com',
+                         source_id: str = '1:10', pattern_key: str = 'nieuwe_vorm|eigen',
+                         reason: str = 'first seen shape', evidence: str = 'dkim=pass'):
+            payload = json.dumps({'pattern_key': pattern_key, 'original_reason': reason, 'evidence': evidence})
+            self.query(
+                f"INSERT INTO decision_audit(occurred_at, actor, mailbox, kind, source_id, source_version, choice, result) "
+                f"VALUES(((date_trunc('month', statement_timestamp() AT TIME ZONE 'Europe/Amsterdam'){offset_expr}) "
+                f"AT TIME ZONE 'Europe/Amsterdam'), %s, %s, 'mail', %s, 1, %s, %s)",
+                (actor, mailbox, source_id, choice, payload),
+            )
+
+        # Included: 00:30 local on 1st of previous month (still prior month in UTC),
+        # plus 23:30 local on last day of previous month across three distinct mails
+        # (two sharing identical reason/evidence to verify jsonb_agg(DISTINCT ...) dedupe).
+        insert_audit("- interval '1 month' + interval '30 minutes'",
+                     mailbox='robin@example.com', source_id='1:101',
+                     pattern_key='nieuwe_vorm|eigen', reason='shape A', evidence='ev A')
+        insert_audit("- interval '1 month' + interval '45 minutes'",
+                     mailbox='robin@example.com', source_id='1:104',
+                     pattern_key='nieuwe_vorm|eigen', reason='shape A', evidence='ev A')
+        insert_audit("- interval '30 minutes'",
+                     mailbox='child1@example.com', source_id='1:102',
+                     pattern_key='nieuwe_vorm|eigen', reason='shape B', evidence='ev B')
+        insert_audit("- interval '15 days'",
+                     mailbox='robin@example.com', source_id='1:103',
+                     pattern_key='afzender|andere', reason='shape C', evidence='ev C')
+
+        # Excluded: 00:30 local on 1st of CURRENT month (even though UTC is still previous month!),
+        # 2 months ago, wrong actor, and wrong choice.
+        insert_audit("+ interval '30 minutes'",
+                     mailbox='robin@example.com', source_id='1:201', pattern_key='current_month_leak')
+        insert_audit("- interval '1 month' - interval '30 minutes'",
+                     mailbox='robin@example.com', source_id='1:202', pattern_key='two_months_ago_leak')
+        insert_audit("- interval '10 days'", actor='human',
+                     mailbox='robin@example.com', source_id='1:203', pattern_key='wrong_actor_leak')
+        insert_audit("- interval '10 days'", choice='trust',
+                     mailbox='robin@example.com', source_id='1:204', pattern_key='wrong_choice_leak')
+
+        rows = self.query((ROOT / 'deploy/sql/report-flag-monthly.sql').read_text())
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0][0], 'nieuwe_vorm|eigen')
+        self.assertEqual(rows[0][1], 3)
+        self.assertEqual(sorted(rows[0][2]), ['shape A', 'shape B'])
+        self.assertEqual(sorted(rows[0][3]), ['ev A', 'ev B'])
+        self.assertEqual(rows[1], ('afzender|andere', 1, ['shape C'], ['ev C']))
+
     request = http_fixture.DecisionHTTP.request
     form = http_fixture.DecisionHTTP.form
     submit = http_fixture.DecisionHTTP.submit

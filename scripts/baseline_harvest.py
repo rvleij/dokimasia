@@ -902,6 +902,191 @@ class BaselineWriter:
         "last_seen FROM contact"
     )
 
+    # Schema-unqualified relation-v2 bootstrap matching deploy/sql/001-baseline.sql for
+    # fresh per-test schemas opened by BaselineWriter where 001-baseline.sql did not run.
+    RELATION_V2_SCHEMA = """
+    CREATE OR REPLACE FUNCTION relation_activation_v2() RETURNS trigger
+        LANGUAGE plpgsql
+        AS $$
+    BEGIN
+        IF NEW.collect IS DISTINCT FROM OLD.collect OR NEW.sent_folder IS DISTINCT FROM OLD.sent_folder THEN
+            NEW.activated_at := clock_timestamp();
+        END IF;
+        RETURN NEW;
+    END $$;
+
+    CREATE TABLE IF NOT EXISTS relation_scope_v2 (
+        mailbox text NOT NULL PRIMARY KEY,
+        sent_folder text NOT NULL,
+        collect boolean DEFAULT false NOT NULL,
+        shapes boolean DEFAULT false NOT NULL,
+        replies boolean DEFAULT false NOT NULL,
+        starts boolean DEFAULT false NOT NULL,
+        live_nn boolean DEFAULT false NOT NULL,
+        activated_at timestamp with time zone DEFAULT clock_timestamp() NOT NULL,
+        CONSTRAINT relation_scope_v2_mailbox_email_check CHECK ((mailbox ~ '^[^@[:space:]<>]+@[^@[:space:]<>]+$'::text)),
+        CONSTRAINT relation_scope_v2_sent_folder_check CHECK (((btrim(sent_folder) <> ''::text) AND (upper(sent_folder) <> 'INBOX'::text)))
+    );
+    DROP TRIGGER IF EXISTS relation_scope_activation_v2 ON relation_scope_v2;
+    CREATE TRIGGER relation_scope_activation_v2 BEFORE UPDATE ON relation_scope_v2 FOR EACH ROW EXECUTE FUNCTION relation_activation_v2();
+
+    CREATE TABLE IF NOT EXISTS relation_run_v2 (
+        id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+        mailbox text NOT NULL REFERENCES relation_scope_v2(mailbox),
+        folder text NOT NULL,
+        source text NOT NULL,
+        period bigint NOT NULL,
+        uidvalidity bigint NOT NULL,
+        floor_uid bigint NOT NULL,
+        ceiling_uid bigint NOT NULL,
+        scan_start timestamp with time zone NOT NULL,
+        measure_start timestamp with time zone NOT NULL,
+        ended_at timestamp with time zone,
+        processed_at timestamp with time zone,
+        state text NOT NULL,
+        reason text,
+        candidates integer NOT NULL,
+        candidate_uids bigint[] DEFAULT '{}'::bigint[] NOT NULL,
+        CONSTRAINT relation_run_v2_candidates_check CHECK ((candidates >= 0)),
+        CONSTRAINT relation_run_v2_check CHECK ((ceiling_uid >= floor_uid)),
+        CONSTRAINT relation_run_v2_check1 CHECK (((state <> ALL (ARRAY['open'::text, 'complete'::text])) OR (candidates = cardinality(candidate_uids)))),
+        CONSTRAINT relation_run_v2_check2 CHECK (((ended_at IS NULL) = (state = 'open'::text))),
+        CONSTRAINT relation_run_v2_floor_uid_check CHECK ((floor_uid >= 0)),
+        CONSTRAINT relation_run_v2_source_check CHECK ((source = ANY (ARRAY['inbox'::text, 'sent'::text, 'other'::text]))),
+        CONSTRAINT relation_run_v2_state_check CHECK ((state = ANY (ARRAY['open'::text, 'complete'::text, 'gap'::text, 'anchor'::text]))),
+        CONSTRAINT relation_run_v2_uidvalidity_check CHECK ((uidvalidity > 0))
+    );
+
+    CREATE TABLE IF NOT EXISTS relation_msg_v2 (
+        mailbox text NOT NULL REFERENCES relation_scope_v2(mailbox),
+        folder text NOT NULL,
+        uidvalidity bigint NOT NULL,
+        uid bigint NOT NULL,
+        run_id bigint NOT NULL REFERENCES relation_run_v2(id),
+        mid text NOT NULL,
+        observed_at timestamp with time zone DEFAULT clock_timestamp() NOT NULL,
+        copy_at timestamp with time zone,
+        peer text,
+        parent text,
+        root boolean NOT NULL,
+        failure text,
+        fingerprint text NOT NULL,
+        features jsonb NOT NULL,
+        label_state text NOT NULL,
+        intent text,
+        shape text,
+        provenance text,
+        abstentions smallint DEFAULT 0 NOT NULL,
+        CONSTRAINT relation_msg_v2_check CHECK (((label_state = 'labeled'::text) = ((intent IS NOT NULL) AND (shape IS NOT NULL) AND (provenance IS NOT NULL)))),
+        CONSTRAINT relation_msg_v2_label_state_check CHECK ((label_state = ANY (ARRAY['pending'::text, 'labeled'::text, 'onbeslist'::text, 'niet_in_meetbereik'::text, 'onbruikbaar'::text]))),
+        PRIMARY KEY (mailbox, folder, uidvalidity, uid)
+    );
+
+    CREATE TABLE IF NOT EXISTS relation_work_v2 (
+        mailbox text NOT NULL REFERENCES relation_scope_v2(mailbox),
+        lane text NOT NULL,
+        item text NOT NULL,
+        revision bigint DEFAULT 1 NOT NULL,
+        done_revision bigint DEFAULT 0 NOT NULL,
+        due timestamp with time zone,
+        lease_until timestamp with time zone,
+        lease_token uuid,
+        reason text,
+        CONSTRAINT relation_work_v2_lane_check CHECK ((lane = ANY (ARRAY['label'::text, 'embed'::text, 'recompute'::text]))),
+        PRIMARY KEY (mailbox, lane, item)
+    );
+
+    CREATE TABLE IF NOT EXISTS relation_snapshot_v2 (
+        mailbox text NOT NULL REFERENCES relation_scope_v2(mailbox),
+        addr text NOT NULL,
+        definition_version text NOT NULL,
+        revision bigint NOT NULL,
+        computed_at timestamp with time zone DEFAULT clock_timestamp() NOT NULL,
+        sources jsonb NOT NULL,
+        claims jsonb NOT NULL,
+        PRIMARY KEY (mailbox, addr, definition_version, revision)
+    );
+
+    CREATE TABLE IF NOT EXISTS relation_call_v2 (
+        id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+        lane text NOT NULL,
+        live_key text UNIQUE,
+        reserved_at timestamp with time zone DEFAULT clock_timestamp() NOT NULL,
+        input_tokens integer,
+        output_tokens integer,
+        result text,
+        CONSTRAINT relation_call_v2_check CHECK (((lane = 'live'::text) = (live_key IS NOT NULL))),
+        CONSTRAINT relation_call_v2_input_tokens_check CHECK ((input_tokens >= 0)),
+        CONSTRAINT relation_call_v2_lane_check CHECK ((lane = ANY (ARRAY['label'::text, 'embed'::text, 'live'::text]))),
+        CONSTRAINT relation_call_v2_output_tokens_check CHECK ((output_tokens >= 0)),
+        CONSTRAINT relation_call_v2_result_check CHECK ((result = ANY (ARRAY['ok'::text, 'timeout'::text, 'failed'::text])))
+    );
+
+    CREATE TABLE IF NOT EXISTS shape_vec_v2 (
+        mailbox text NOT NULL REFERENCES relation_scope_v2(mailbox),
+        recipe_version text NOT NULL,
+        mid text NOT NULL,
+        input_digest text NOT NULL,
+        embedding vector(1024) NOT NULL,
+        created_at timestamp with time zone DEFAULT clock_timestamp() NOT NULL,
+        PRIMARY KEY (mailbox, recipe_version, mid, input_digest)
+    );
+
+    CREATE TABLE IF NOT EXISTS relation_corpus_v2 (
+        run_id bigint NOT NULL REFERENCES relation_run_v2(id),
+        recipe_version text NOT NULL,
+        published_at timestamp with time zone DEFAULT clock_timestamp() NOT NULL,
+        coverage jsonb NOT NULL,
+        PRIMARY KEY (run_id, recipe_version)
+    );
+
+    CREATE TABLE IF NOT EXISTS relation_corpus_item_v2 (
+        run_id bigint NOT NULL,
+        mailbox text NOT NULL,
+        recipe_version text NOT NULL,
+        mid text NOT NULL,
+        input_digest text NOT NULL,
+        shape text NOT NULL,
+        PRIMARY KEY (run_id, recipe_version, mid),
+        FOREIGN KEY (run_id, recipe_version) REFERENCES relation_corpus_v2(run_id, recipe_version),
+        FOREIGN KEY (mailbox, recipe_version, mid, input_digest) REFERENCES shape_vec_v2(mailbox, recipe_version, mid, input_digest)
+    );
+
+    CREATE TABLE IF NOT EXISTS relation_case_v2 (
+        mailbox text NOT NULL REFERENCES relation_scope_v2(mailbox),
+        uidvalidity bigint NOT NULL,
+        uid bigint NOT NULL,
+        definition_version text NOT NULL,
+        source_digest text NOT NULL,
+        claim jsonb NOT NULL,
+        PRIMARY KEY (mailbox, uidvalidity, uid, definition_version)
+    );
+
+    DO $$ BEGIN
+        IF to_regclass(format('%I.%I', current_schema(), 'relation_call_v2_lane')) IS NULL THEN
+            CREATE INDEX relation_call_v2_lane ON relation_call_v2 (lane, reserved_at);
+        END IF;
+        IF to_regclass(format('%I.%I', current_schema(), 'relation_msg_v2_mid')) IS NULL THEN
+            CREATE INDEX relation_msg_v2_mid ON relation_msg_v2 (mailbox, mid);
+        END IF;
+        IF to_regclass(format('%I.%I', current_schema(), 'relation_msg_v2_parent')) IS NULL THEN
+            CREATE INDEX relation_msg_v2_parent ON relation_msg_v2 (mailbox, parent);
+        END IF;
+        IF to_regclass(format('%I.%I', current_schema(), 'relation_msg_v2_peer')) IS NULL THEN
+            CREATE INDEX relation_msg_v2_peer ON relation_msg_v2 (mailbox, peer, copy_at);
+        END IF;
+        IF to_regclass(format('%I.%I', current_schema(), 'relation_msg_v2_run')) IS NULL THEN
+            CREATE INDEX relation_msg_v2_run ON relation_msg_v2 (run_id);
+        END IF;
+        IF to_regclass(format('%I.%I', current_schema(), 'relation_run_v2_latest')) IS NULL THEN
+            CREATE INDEX relation_run_v2_latest ON relation_run_v2 (mailbox, folder, id DESC);
+        END IF;
+        IF to_regclass(format('%I.%I', current_schema(), 'relation_work_v2_due')) IS NULL THEN
+            CREATE INDEX relation_work_v2_due ON relation_work_v2 (lane, due, mailbox, item) WHERE (due IS NOT NULL);
+        END IF;
+    END $$;
+    """
+
     def __init__(self, dsn: str, schema: str = "dokimasia"):
         if not re.match(r"^[a-z_][a-z0-9_]*$", schema):
             raise ValueError(f"schema name {schema!r} is not a plain identifier")
@@ -931,9 +1116,9 @@ class BaselineWriter:
 
         def apply(cur):
             cur.execute(schema_sql)
-            cur.execute("SELECT to_regclass('relation_scope_v2')")
+            cur.execute("SELECT to_regclass(format('%I.%I', current_schema(), 'relation_scope_v2'))")
             if cur.fetchone()[0] is None:
-                cur.execute((Path(__file__).resolve().parents[1] / 'deploy/sql/016-relation-baseline-v2.sql').read_text())
+                cur.execute(self.RELATION_V2_SCHEMA)
             for statement in self.MIGRATION_SQL:
                 cur.execute(statement)
             # Backfill per-copy folder_class from the folder NAME (the python mapping in

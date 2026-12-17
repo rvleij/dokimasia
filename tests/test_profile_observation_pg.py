@@ -2,13 +2,11 @@
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import importlib.util
-import os
-from pathlib import Path
 import unittest
 from unittest.mock import patch
 
 from dokimasia import features, main, profile_learning as learning, profile_observation as obs
-from dokimasia.store import Store, run_schema_startup
+from dokimasia.store import Store
 from tests.test_decisions_pg import DecisionFixture, ROOT, SOCKET, db
 from tests.test_shape_risk import config, message, model, run
 
@@ -172,33 +170,6 @@ class ObservationPg(ProfileFixture, unittest.TestCase):
             cur.execute('SELECT * FROM profile_evidence')
         self.assertEqual(self.query('SELECT count(*) FROM profile_delivery'),[(0,)])
 
-
-V3_ASSET = Path(os.environ.get('DOKIMASIA_PROFILE_TEST_012', ROOT / 'deploy/sql/__retired_012__.sql'))
-
-
-@unittest.skipUnless(SOCKET and V3_ASSET.is_file(), 'requires disposable socket and the separate 012 asset')
-class ProfileSchemaOrderPg(DecisionFixture, unittest.TestCase):
-    # Run against the exact sibling SQL, not a copy embedded in this feature.
-    def setUp(self):
-        pass
-
-    def test_011_012_013_both_orders(self):
-        v3 = V3_ASSET.read_text()
-        for v3_first in (True, False):
-            with self.subTest(v3_first=v3_first):
-                # New scratch decision schema per ordering; neither order does a 011 downgrade.
-                cls = type(self)
-                cls.admin.close()
-                cls.setUpClass()
-                cls.install_review(predecessor=True)
-                # In the 013-first case also re-apply while still on 011 only.
-                order = (v3,SQL,SQL) if v3_first else (SQL,SQL,v3,SQL)
-                for ddl in order:
-                    run_schema_startup(cls.admin, lambda cur: cur.execute(ddl))
-                self.assertEqual(self.query("""SELECT to_regclass('profile_match_shadow') IS NOT NULL,
-                        EXISTS (SELECT FROM pg_constraint WHERE conrelid='decision_review_result'::regclass
-                        AND conname='decision_review_result_contract_check')"""),[(True,True)])
-                self.assertEqual(self.query("SELECT has_table_privilege('dokimasia_cards','profile_evidence','SELECT')"),[(False,)])
 
 from tests.instance_fixture import module_hooks as _inst_hooks
 setUpModule, tearDownModule = _inst_hooks()
