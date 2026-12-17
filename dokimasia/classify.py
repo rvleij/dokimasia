@@ -114,6 +114,11 @@ Beoordeel op bewijs:
   sjabloon van de afzender, geen tegenspraak in de mail: benoem ze hooguit als observatie. Een
   begunstigde met een andere naam dan de afzender is evenmin een signaal — clubs, verenigingen en
   bedrijven factureren vaak via hun rechtspersoon.
+- Bevat een bezorgingsfout of bounce ("Undelivered Mail Returned to Sender") een sectie
+  [BIJGEVOEGD BERICHT], beoordeel dan ook de inhoud, links en verzoeken in dat bijgevoegde bericht:
+  aanvallers misbruiken bounces en contactformulieren (backscatter) om phishing of valse facturen
+  door filters te smokkelen. Een gewone bounce van een onschuldige eigen mail zonder phishing- of
+  oplichtingssignalen blijft "safe".
 """
 
 
@@ -193,6 +198,11 @@ Judge on evidence:
   another channel outside email.
 - Empty or missing template fields (greeting, balance, date, member number) are a sender template
   bug, not a contradiction. A payee name differing from the sender is also normal for legal entities.
+- If a bounce or delivery-failure notice ("Undelivered Mail Returned to Sender") includes a
+  [BIJGEVOEGD BERICHT] section, evaluate the attached original message's content, links, and
+  requests as well: attackers abuse bounces and website contact forms (backscatter) to smuggle
+  phishing or fake invoices past filters. A genuine bounce of an ordinary benign email with no
+  phishing or scam indicators remains "safe".
 """
 
 
@@ -598,7 +608,7 @@ def build_prompt(facts: dict, auth: dict, signals: dict, body: str, links: list[
     a brand keeps every signal it had.
     """
     link_lines = "\n".join(f"- {l['href']} (tekst: {l['anchor'][:60]})" for l in links[:25]) or "(geen)"
-    clean = body.replace("<MAIL>", "").replace("</MAIL>", "")[:max_body_chars]
+    clean = re.sub(r"</?\s*mail\s*>|\[/?\s*mailtekst\s*\]", "", body, flags=re.I)[:max_body_chars]
     covered = signals.get("covered") or []
     if relation is None or 'counts' in relation:
         contact = (f"Eerder contact: {signals.get('history_hits', 0)} berichten ontvangen, "

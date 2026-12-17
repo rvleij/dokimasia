@@ -208,7 +208,7 @@ def shared_parts(cfg, raw: bytes) -> dict:
     facts = features.sender_facts(msg, cfg.brands.names)
     auth = features.auth_summary(msg, cfg.imap.authserv_id, own_domain(cfg))
     body = features.body_text(msg, cfg.llm.max_body_chars)
-    links = features.extract_links(msg, cfg.limits.max_links)
+    links = features.extract_links(msg, cfg.limits.max_links, include_plain=True)
     attachments = features.attachments_summary(msg)
     personal_score, personal_reasons = escalation.personal_signals(
         facts=facts, body=body, employers=cfg.escalation.employers,

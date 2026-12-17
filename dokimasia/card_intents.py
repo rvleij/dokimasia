@@ -867,7 +867,7 @@ def _deep_investigate(
             parsed_facts["subject"] = str(msg.get("Subject", "") or facts["subject"])
             facts = parsed_facts
             auth = features.auth_summary(msg, authserv, own_dom) if authserv else {}
-            links = features.extract_links(msg, 25)
+            links = features.extract_links(msg, 25, include_plain=True)
             attachments = features.attachments_summary(msg)
             refs = features.thread_refs(msg)
             subj_key = features.subject_key(facts["subject"])
