@@ -11,7 +11,6 @@ from .decision_explanation import NEW_SHAPE, SHAPE
 from .public_suffix import registrable_domain
 
 BUDGET = 10
-DAY = "(clock_timestamp() AT TIME ZONE 'Europe/Amsterdam')::date"
 
 
 def public_registration(domain):
@@ -44,16 +43,32 @@ def dns_address(domain):
         return False
 
 
+def _resolve_db_timezone(cur, fallback_tz: str) -> str:
+    cur.execute("SELECT to_regclass('dokimasia.decision_notice_hours') IS NOT NULL")
+    row = cur.fetchone()
+    if row and row[0]:
+        cur.execute(
+            "SELECT COALESCE((SELECT timezone FROM dokimasia.decision_notice_hours WHERE singleton), %s)",
+            (fallback_tz,),
+        )
+        tz_row = cur.fetchone()
+        if tz_row and tz_row[0]:
+            return str(tz_row[0])
+    return fallback_tz
+
+
 def reserve(store, *, uid, validity):
     # Commit the claim before dispatch, even if the caller later crashes. Never
     # repeat external work for the same incident/day; failed calls still count.
     from . import instance as _instance
-    tz_name = _instance.current_instance().instance.timezone if _instance.has_explicit_instance() else 'UTC'
+    fallback_tz = _instance.current_instance().instance.timezone if _instance.has_explicit_instance() else 'UTC'
     with store.db, store.db.cursor() as cur:
+        tz_name = _resolve_db_timezone(cur, fallback_tz)
         cur.execute('SELECT (clock_timestamp() AT TIME ZONE %s)::date', (tz_name,))
         day, = cur.fetchone()
         cur.execute('SELECT pg_advisory_xact_lock(745647, hashtext(%s))', (store.mailbox,))
-        cur.execute('SELECT (clock_timestamp() AT TIME ZONE %s)::date', (tz_name,))
+        tz_name_after = _resolve_db_timezone(cur, fallback_tz)
+        cur.execute('SELECT (clock_timestamp() AT TIME ZONE %s)::date', (tz_name_after,))
         if cur.fetchone()[0] != day:
             return 'day_changed'
         cur.execute('SELECT uidvalidity, uid FROM flag_deepening WHERE mailbox=%s AND day=%s',

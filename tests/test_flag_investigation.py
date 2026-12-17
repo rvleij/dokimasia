@@ -249,6 +249,51 @@ class FlagPg(DecisionFixture, unittest.TestCase):
         self.assertEqual(sorted(rows[0][3]), ['ev A', 'ev B'])
         self.assertEqual(rows[1], ('afzender|andere', 1, ['shape C'], ['ev C']))
 
+    def test_reserve_and_daily_report_align_across_divergent_timezones(self):
+        from dokimasia import instance as inst_mod
+
+        real_inst = inst_mod.current_instance()
+        self.addCleanup(self.query, "INSERT INTO decision_notice_hours DEFAULT VALUES ON CONFLICT DO NOTHING")
+        self.addCleanup(self.query, "UPDATE decision_notice_hours SET timezone = 'UTC' WHERE singleton")
+
+        def run_split(*, inst_tz: str, db_tz: str, claims_n: int):
+            self.query('TRUNCATE flag_deepening')
+            self.query("UPDATE decision_notice_hours SET timezone = %s WHERE singleton", (db_tz,))
+            fake_inst = replace(real_inst, instance=replace(real_inst.instance, timezone=inst_tz))
+            with patch.object(inst_mod, 'has_explicit_instance', return_value=True), \
+                    patch.object(inst_mod, 'current_instance', return_value=fake_inst):
+                for uid in range(1, claims_n + 1):
+                    with closing(db()) as conn:
+                        facade = type('StoreFacade', (), {'db': conn, 'mailbox': self.store.mailbox})()
+                        self.assertEqual(investigation.reserve(facade, uid=uid, validity=1), 'claimed')
+            daily = self.query((ROOT / 'deploy/sql/report-flag-daily.sql').read_text())
+            counts = {name: tuple(numbers) for name, *numbers in daily}
+            self.assertEqual(counts[self.store.mailbox][0], claims_n)
+
+        # UTC+14 vs UTC-11 is a 25-hour delta, guaranteeing distinct calendar dates at all hours.
+        run_split(inst_tz='Pacific/Kiritimati', db_tz='Pacific/Pago_Pago', claims_n=3)
+        run_split(inst_tz='Pacific/Pago_Pago', db_tz='Pacific/Kiritimati', claims_n=2)
+
+        # Fallback to instance.timezone when decision_notice_hours has no singleton row.
+        self.query('TRUNCATE flag_deepening')
+        self.query('DELETE FROM decision_notice_hours')
+        try:
+            fake_inst = replace(real_inst, instance=replace(real_inst.instance, timezone='Pacific/Kiritimati'))
+            with patch.object(inst_mod, 'has_explicit_instance', return_value=True), \
+                    patch.object(inst_mod, 'current_instance', return_value=fake_inst):
+                with closing(db()) as conn:
+                    facade = type('StoreFacade', (), {'db': conn, 'mailbox': self.store.mailbox})()
+                    self.assertEqual(investigation.reserve(facade, uid=77, validity=1), 'claimed')
+            stored_day, expected_day = self.query(
+                "SELECT f.day, (clock_timestamp() AT TIME ZONE 'Pacific/Kiritimati')::date "
+                "FROM flag_deepening f WHERE f.mailbox=%s AND f.uid=77",
+                (self.store.mailbox,),
+            )[0]
+            self.assertEqual(stored_day, expected_day)
+        finally:
+            self.query("INSERT INTO decision_notice_hours DEFAULT VALUES ON CONFLICT DO NOTHING")
+            self.query("UPDATE decision_notice_hours SET timezone = 'UTC' WHERE singleton")
+
     request = http_fixture.DecisionHTTP.request
     form = http_fixture.DecisionHTTP.form
     submit = http_fixture.DecisionHTTP.submit
