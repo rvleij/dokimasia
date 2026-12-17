@@ -1420,7 +1420,8 @@ class Phase2IntegrationPgTests(DecisionFixture, unittest.TestCase):
     def test_issue_80_deep_investigate_refuses_configured_spam_source_folder(self):
         import copy
         from dokimasia import card_intents, config
-        raw = _make_mail(133, message_id="<p2-133@manual-spam.example>")
+        raw_133 = _make_mail(133, message_id="<p2-133@manual-spam.example>")
+        raw_134 = _make_mail(134, message_id="<p2-134@manual-spam-sub.example>")
         self.store.set_uidvalidity(self.mailbox, 777)
         with self.store.db.cursor() as cur:
             cur.execute("DELETE FROM dokimasia.card_action WHERE nonce IN ('nonce-deep-80-spam', 'nonce-deep-80-spam-sub')")
@@ -1432,11 +1433,16 @@ class Phase2IntegrationPgTests(DecisionFixture, unittest.TestCase):
                 """INSERT INTO dokimasia.mail
                    (mailbox, uidvalidity, uid, message_id, first_seen, from_addr, from_domain,
                     subject, verdict, confidence, category, reasons, model, latency_ms, status, decision_evidence)
-                   VALUES (%s, 777, 133, '<p2-133@manual-spam.example>', 1000,
-                           'phish@manual-spam.example', 'manual-spam.example',
-                           'Manual spam check', 'phishing', 0.95, 'other',
-                           'High risk', 'fast', 50, 'classified', '{"effective_level": 3, "action": "flag_and_move"}')""",
-                (self.mailbox,),
+                   VALUES
+                   (%s, 777, 133, '<p2-133@manual-spam.example>', 1000,
+                    'phish@manual-spam.example', 'manual-spam.example',
+                    'Manual spam check', 'phishing', 0.95, 'other',
+                    'High risk', 'fast', 50, 'classified', '{"effective_level": 3, "action": "flag_and_move"}'),
+                   (%s, 777, 134, '<p2-134@manual-spam-sub.example>', 1001,
+                    'phish-sub@manual-spam.example', 'manual-spam.example',
+                    'Manual spam sub check', 'phishing', 0.95, 'other',
+                    'High risk', 'fast', 50, 'classified', '{"effective_level": 3, "action": "flag_and_move"}')""",
+                (self.mailbox, self.mailbox),
             )
             cur.execute(
                 """INSERT INTO dokimasia.card_action
@@ -1444,12 +1450,12 @@ class Phase2IntegrationPgTests(DecisionFixture, unittest.TestCase):
                    VALUES
                    ('nonce-deep-80-spam', 'deep_investigate', %s, 'phish@manual-spam.example',
                     '<p2-133@manual-spam.example>', 'Configured Spam', 133, 777, now(), now(), 'wacht'),
-                   ('nonce-deep-80-spam-sub', 'deep_investigate', %s, 'phish@manual-spam.example',
-                    '<p2-133@manual-spam.example>', 'Configured Spam/Sub', 133, 777, now(), now(), 'wacht')""",
+                   ('nonce-deep-80-spam-sub', 'deep_investigate', %s, 'phish-sub@manual-spam.example',
+                    '<p2-134@manual-spam-sub.example>', 'Configured Spam/Sub', 134, 777, now(), now(), 'wacht')""",
                 (self.mailbox, self.mailbox),
             )
 
-        box = _RealProtocolBox({133: raw}, uidvalidity=777)
+        box = _RealProtocolBox({133: raw_133, 134: raw_134}, uidvalidity=777)
         box.conn.noop = lambda: ("OK", [b"OK"])
         custom_cfg = copy.deepcopy(self.cfg)
         object.__setattr__(custom_cfg, "folders", config.FoldersCfg(review="Configured Spam", spam="Configured Spam"))
@@ -1462,10 +1468,13 @@ class Phase2IntegrationPgTests(DecisionFixture, unittest.TestCase):
         selected = [f for f, _ in getattr(box, "select_calls", [])]
         self.assertNotIn("Configured Spam", selected)
         self.assertNotIn("Configured Spam/Sub", selected)
-        job = investigator_worker.claim_next_job(self.store.db, self.mailbox)
-        self.assertIsNotNone(job)
-        self.assertNotIn("source_folder", job["payload"] or {})
-        self.assertEqual((job["payload"] or {}).get("source_folder", ""), "")
+        job1 = investigator_worker.claim_next_job(self.store.db, self.mailbox)
+        job2 = investigator_worker.claim_next_job(self.store.db, self.mailbox)
+        self.assertIsNotNone(job1)
+        self.assertIsNotNone(job2)
+        for job in (job1, job2):
+            self.assertNotIn("source_folder", job["payload"] or {})
+            self.assertEqual((job["payload"] or {}).get("source_folder", ""), "")
 
 
 @unittest.skipUnless(SOCKET, "local PostgreSQL server not available")
