@@ -555,6 +555,13 @@ class CardHandler(BaseHTTPRequestHandler):
         if not getattr(self, "_head_only", False):
             self.wfile.write(raw)
 
+    def _safe_request_path(self, raw_path: str | None = None) -> str | None:
+        raw = self.path if raw_path is None else raw_path
+        try:
+            return urllib.parse.urlparse(raw).path
+        except ValueError:
+            return None
+
     # HEAD exists for the verification ladder (`curl -sI`): /healthz → 200 with the
     # security headers and no body; every other path answers 404 WITHOUT side effects —
     # a HEAD probe must never verify a token, let alone claim it.
@@ -562,7 +569,11 @@ class CardHandler(BaseHTTPRequestHandler):
         self._head_only = True
         try:
             with i18n.use_language(self._request_language()):
-                path = urllib.parse.urlparse(self.path).path
+                path = self._safe_request_path()
+                if path is None:
+                    self._respond(400, self._page(_page_label("invalid")))
+                    self._log("head-malformed-path", "-", "", "invalid")
+                    return
                 if path == "/healthz":
                     self._respond(200, "ok\n", ctype="text/plain; charset=utf-8")
                     self._log("healthz", "-", "", "ok")
@@ -810,22 +821,26 @@ class CardHandler(BaseHTTPRequestHandler):
         dest = '/'
         referer = (self.headers.get('Referer') or '').strip()
         if referer and '\\' not in referer and not any(ord(c) < 0x20 or ord(c) == 0x7F for c in referer):
-            parsed = urllib.parse.urlsplit(referer)
-            req_host = (self.headers.get('Host') or '').strip().lower()
-            same_origin = (
-                parsed.scheme in ('', 'http', 'https')
-                and (not parsed.netloc or (bool(req_host) and parsed.netloc.lower() == req_host))
-            )
-            safe_path = (
-                parsed.path.startswith('/')
-                and not parsed.path.startswith('//')
-                and '\\' not in parsed.path
-                and parsed.path != '/language'
-            )
-            if same_origin and safe_path:
-                candidate = parsed.path + (f'?{parsed.query}' if parsed.query else '')
-                if not any(ord(c) < 0x20 or ord(c) == 0x7F for c in candidate):
-                    dest = candidate
+            try:
+                parsed = urllib.parse.urlsplit(referer)
+            except ValueError:
+                parsed = None
+            if parsed is not None:
+                req_host = (self.headers.get('Host') or '').strip().lower()
+                same_origin = (
+                    parsed.scheme in ('', 'http', 'https')
+                    and (not parsed.netloc or (bool(req_host) and parsed.netloc.lower() == req_host))
+                )
+                safe_path = (
+                    parsed.path.startswith('/')
+                    and not parsed.path.startswith('//')
+                    and '\\' not in parsed.path
+                    and parsed.path != '/language'
+                )
+                if same_origin and safe_path:
+                    candidate = parsed.path + (f'?{parsed.query}' if parsed.query else '')
+                    if not any(ord(c) < 0x20 or ord(c) == 0x7F for c in candidate):
+                        dest = candidate
         secure_attr = '; Secure' if _portal_secure() else ''
         cookie = f'mg_lang={lang}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000{secure_attr}'
         return self._respond(303, '', headers=(('Location', dest), ('Set-Cookie', cookie)))
@@ -859,7 +874,11 @@ class CardHandler(BaseHTTPRequestHandler):
         match = re.fullmatch(r'/decisions/([1-9][0-9]{0,18})', path)
         if match:
             return self._portal_get(query, int(match[1]))
-        path = urllib.parse.urlparse(self.path).path   # preserve legacy route parsing
+        path = self._safe_request_path()   # preserve legacy route parsing
+        if path is None:
+            self._respond(400, self._page(_page_label("invalid")))
+            self._log("get-malformed-path", "-", "", "invalid")
+            return
         if self._retired(path):
             return
         if path == P0_SCOPE_PATH:
@@ -889,7 +908,11 @@ class CardHandler(BaseHTTPRequestHandler):
             return self._dispatch_post()
 
     def _dispatch_post(self):
-        path = urllib.parse.urlparse(self.path).path   # the query string is dropped
+        path = self._safe_request_path()   # the query string is dropped
+        if path is None:
+            self._respond(400, self._page(_page_label("invalid")))
+            self._log("post-malformed-path", "-", "", "invalid")
+            return
         if path == '/login':
             return self._portal_login_post()
         if path == '/logout':

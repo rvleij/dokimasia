@@ -83,6 +83,25 @@ _OFFICE_DANGEROUS_SCHEMES = (
 )
 
 
+_ATTACHMENT_URL_PAIRS = {")": "(", "]": "[", "}": "{"}
+_ATTACHMENT_URL_TRAILING = ".,;:!?\"'>»”’\\`"
+
+
+def _clean_url_token(raw: str) -> str:
+    url = (raw or "").strip()
+    while url:
+        ch = url[-1]
+        if ch in _ATTACHMENT_URL_TRAILING:
+            url = url[:-1]
+            continue
+        opener = _ATTACHMENT_URL_PAIRS.get(ch)
+        if opener and url.count(ch) > url.count(opener):
+            url = url[:-1]
+            continue
+        break
+    return url
+
+
 def _extract_http_hosts(text_or_urls) -> list[str]:
     """Extract sorted unique lowercased http/https hostnames offline (zero network)."""
     if not text_or_urls:
@@ -93,14 +112,17 @@ def _extract_http_hosts(text_or_urls) -> list[str]:
         if not isinstance(item, str) or not item:
             continue
         for raw in URL_RE.findall(item):
-            cand = raw.rstrip(".,;:!?")
+            cand = _clean_url_token(raw)
+            if not cand:
+                continue
             try:
                 parsed = urlparse(cand)
+                raw_host = parsed.hostname
             except ValueError:
                 continue
             if parsed.scheme.lower() not in ("http", "https"):
                 continue
-            host = (parsed.hostname or "").strip().lower().rstrip(".")
+            host = (raw_host or "").strip().lower().rstrip(".")
             if host and len(host) <= 253 and HOST_RE.fullmatch(host):
                 hosts.add(host)
                 if len(hosts) >= MAX_LINK_HOSTS:
@@ -153,9 +175,13 @@ def _qr_hosts_from_pixmap(pix) -> list[str]:
             raw = (code.data or b"").decode("utf-8", errors="ignore").strip()
         except Exception:
             continue
+        raw = _clean_url_token(raw)
         if not raw.lower().startswith(("http://", "https://")):
             continue
-        host = (urlparse(raw).hostname or "").strip().lower().rstrip(".")
+        try:
+            host = (urlparse(raw).hostname or "").strip().lower().rstrip(".")
+        except ValueError:
+            continue
         if host and len(host) <= 253 and HOST_RE.fullmatch(host) and host not in hosts:
             hosts.append(host)
             if len(hosts) >= MAX_QR_HOSTS:

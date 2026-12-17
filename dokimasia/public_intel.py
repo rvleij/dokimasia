@@ -82,8 +82,12 @@ def parse_openphish_hosts(text: str) -> list[str]:
         raw = line.strip()
         if not raw or raw.startswith("#"):
             continue
-        parsed = urlparse(raw if "://" in raw else "https://" + raw)
-        h = normalize_host(parsed.hostname or "")
+        try:
+            parsed = urlparse(raw if "://" in raw else "https://" + raw)
+            parsed_host = parsed.hostname or ""
+        except ValueError:
+            continue
+        h = normalize_host(parsed_host)
         if not h or h in SHARED_ROOT_HOSTS:
             continue
         hosts.add(h)
