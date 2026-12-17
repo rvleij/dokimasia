@@ -29,9 +29,8 @@ changes before merge to `dev`, batch promotion from `dev` to `main`, or release.
 
 1. **Mailbox Safety Guardrails**
    - `\Seen` is never set by Dokimasia.
-   - Human-applied flags are never overwritten.
-   - `COPY` to `AI Reviewed` verifies `Message-ID`; guarded `EXPUNGE` still
-     refuses if any other message is `\Deleted`.
+   - Human-applied flags are never overwritten; automated upgrades/moves on already-flagged mail are allowed only when `actions.can_modify_existing_flag()` proves Dokimasia ownership (`$Dokimasia*`/`MGAction*`/`MGInv*`/`MGClawback*` on custom-keyword servers, or PostgreSQL ledger proof on non-keyword servers such as Gmail).
+   - `COPY` to `AI Quarantine` (or configured review folder) verifies `Message-ID`; uses RFC 4315 single-UID `UID EXPUNGE` when `UIDPLUS` is advertised, and guarded bare `EXPUNGE` still refuses if any other message is `\Deleted`.
    - Zero path to auto-route to `Junk` (both `policy` and `actions` locks intact).
    - No SMTP client or outbound mail sending added.
 2. **Signals, Baseline & Policy Floors**
@@ -41,8 +40,7 @@ changes before merge to `dev`, batch promotion from `dev` to `main`, or release.
    - `[skip_review].addresses` still requires authenticated `smtp.auth=`.
    - LLM output remains strictly schema-validated JSON.
 3. **Privacy & Secrets**
-   - `ROUTES` in `dokimasia/lane_source.py` preserves child-mailbox routing to
-     Robin and owner isolation.
+   - `ROUTES` in `dokimasia/lane_source.py` preserves configured child-mailbox routing and strict owner isolation (configured dynamically from `instance.toml`, never hardcoded).
    - No credentials, tokens, `.env` secrets, or private host paths/domains leaked or committed.
 4. **Integrity, Attestation & Migrations**
    - Any added/modified runtime module or script is properly classified in

@@ -54,6 +54,6 @@ For strictly local access on `127.0.0.1` (no reverse proxy, no LAN exposure), yo
 
 ## Security Guarantees
 
-- `GET /login` sets a signed login-CSRF cookie (`SameSite=Strict`); `POST /login` validates Origin, CSRF token, and the `scrypt` password hash in constant time (running equivalent dummy work for unknown logins) while rate-limiting repeated failures per client IP (`429 Too Many Requests`). Note: when placing `basic_session` behind a single TLS reverse proxy, clients share that proxy's source-IP rate-limit bucket because `X-Forwarded-For` is intentionally ignored.
+- `GET /login` sets a signed login-CSRF cookie (`SameSite=Strict`); `POST /login` validates Origin, CSRF token, and the `scrypt` password hash in constant time (running equivalent dummy work for unknown logins) while rate-limiting repeated failures per client IP (`429 Too Many Requests`). When placing `basic_session` behind a TLS reverse proxy, clients share that proxy's source-IP rate-limit bucket (since `X-Forwarded-For` is intentionally ignored), and the proxy **must preserve** Dokimasia's `Referrer-Policy: same-origin` header (overwriting it with `no-referrer` causes browsers to send `Origin: null` and fail form POSTs with `403`).
 - `POST /logout` requires same-origin verification and clears both session and CSRF cookies (`Max-Age=0`). Rotating a user's `scrypt` hash in `secrets.env` immediately invalidates their active session cookies.
 - When `public_url` uses `https://`, cookies automatically use the `__Host-` prefix with `Secure`.
