@@ -37,6 +37,8 @@ class PackagingAndExamplesTests(unittest.TestCase):
         self.assertIn("psycopg2-binary>=2.9.13", proj["dependencies"])
         self.assertIn("pymupdf-lite==2.2", proj["optional-dependencies"]["extractor"])
         self.assertIn("dokimasia-runner", proj["scripts"])
+        self.assertTrue(data["tool"]["ruff"]["lint"]["select"])
+        self.assertTrue(data["tool"]["coverage"]["run"]["source"])
 
     def test_example_instance_toml_loads_cleanly(self):
         inst = instance.load_instance(ROOT / "config/instance.example.toml")
@@ -85,13 +87,20 @@ class PackagingAndExamplesTests(unittest.TestCase):
         self.assertIn("tests/test_release_image_contract.py", ci_text)
         ci_code = "\n".join(ln for ln in ci_text.splitlines() if not ln.lstrip().startswith("#"))
         self.assertNotIn("pull_request_target", ci_code)
+        self.assertNotIn("paths-ignore", ci_code)
         self.assertEqual(ci_code.count("branches: [main, dev]"), 2)
         self.assertIn("github.base_ref != 'dev'", ci_code)
         self.assertIn("github.ref != 'refs/heads/dev'", ci_code)
         self.assertIn("cp .env.example .env", ci_text)
         self.assertIn("--profile attachments", ci_text)
-        self.assertIn("trivy-action@", ci_text)
+        self.assertEqual(ci_code.count("trivy-action@"), 3)
         self.assertIn("hadolint-action@", ci_text)
+        self.assertIn("astral-sh/ruff-action@", ci_text)
+        self.assertIn("requirements/ci.txt", ci_text)
+        self.assertIn("--coverage", ci_text)
+        self.assertIn("--coverage-markdown", ci_text)
+        self.assertIn("limit-severities-for-sarif: true", ci_text)
+        self.assertIn("needs.changes.outputs.code == 'true'", ci_text)
 
         rel_text = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         rel_code = "\n".join(ln for ln in rel_text.splitlines() if not ln.lstrip().startswith("#"))
@@ -153,7 +162,11 @@ class PackagingAndExamplesTests(unittest.TestCase):
         self.assertNotIn("psycopg2-binary", main_df_code)
 
         # Lockfiles carry SHA-256 hashes
-        for lock in (ROOT / "requirements/runtime.txt", ROOT / "requirements/extractor.txt"):
+        for lock in (
+            ROOT / "requirements/runtime.txt",
+            ROOT / "requirements/extractor.txt",
+            ROOT / "requirements/ci.txt",
+        ):
             ltext = lock.read_text(encoding="utf-8")
             self.assertIn("--hash=sha256:", ltext, f"{lock.name} missing sha256 hashes")
 

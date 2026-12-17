@@ -261,9 +261,146 @@ def _init_template_and_worker_dbs(
     return ""
 
 
-def _worker_main(target_root: Path, result_fd: int, verbose: bool) -> int:
+def _normalize_cov_path(raw: str) -> str:
+    norm = str(raw or "").replace("\\", "/")
+    for prefix in ("dokimasia/", "scripts/"):
+        idx = norm.rfind("/" + prefix)
+        if idx >= 0:
+            return norm[idx + 1:]
+        if norm.startswith(prefix):
+            return norm
+    return norm.lstrip("./")
+
+
+def format_coverage_markdown(
+    report: dict,
+    *,
+    total_tests: int | None = None,
+    total_skipped: int | None = None,
+) -> tuple[str, str]:
+    """Build a (one_line_summary, github_markdown) pair from coverage.py JSON output."""
+    files = report.get("files") or {}
+    rows: list[tuple[str, int, int, float]] = []
+    for path, info in files.items():
+        summary = info.get("summary") or {}
+        covered = int(summary.get("covered_lines") or 0)
+        stmts = int(summary.get("num_statements") or 0)
+        if stmts <= 0:
+            continue
+        rel = _normalize_cov_path(path)
+        pct = 100.0 * covered / stmts
+        rows.append((rel, covered, stmts, pct))
+
+    rows.sort(key=lambda r: (r[3], -r[2], r[0]))
+    overall_cov = sum(r[1] for r in rows)
+    overall_stmt = sum(r[2] for r in rows)
+    dok_rows = [r for r in rows if r[0].startswith("dokimasia/")]
+    scr_rows = [r for r in rows if r[0].startswith("scripts/")]
+    dok_cov = sum(r[1] for r in dok_rows)
+    dok_stmt = sum(r[2] for r in dok_rows)
+    scr_cov = sum(r[1] for r in scr_rows)
+    scr_stmt = sum(r[2] for r in scr_rows)
+
+    def _pct(cov: int, stmt: int) -> float:
+        return (100.0 * cov / stmt) if stmt > 0 else 0.0
+
+    overall_pct = _pct(overall_cov, overall_stmt)
+    dok_pct = _pct(dok_cov, dok_stmt)
+    scr_pct = _pct(scr_cov, scr_stmt)
+
+    one_line = (
+        f"coverage: overall {overall_pct:.1f}% ({overall_cov}/{overall_stmt}), "
+        f"dokimasia/ {dok_pct:.1f}% ({dok_cov}/{dok_stmt}), "
+        f"scripts/ {scr_pct:.1f}% ({scr_cov}/{scr_stmt})"
+    )
+
+    lines = ["## Disposable PG Test Suite Coverage", ""]
+    if total_tests is not None:
+        lines.append(
+            f"Tests executed: **{total_tests}** (skipped: **{int(total_skipped or 0)}**)"
+        )
+        lines.append("")
+    lines.extend([
+        "| Scope | Covered | Statements | Coverage |",
+        "|---|---:|---:|---:|",
+        f"| Overall (`dokimasia/` + `scripts/`) | {overall_cov} | {overall_stmt} | {overall_pct:.1f}% |",
+        f"| `dokimasia/` | {dok_cov} | {dok_stmt} | {dok_pct:.1f}% |",
+        f"| `scripts/` | {scr_cov} | {scr_stmt} | {scr_pct:.1f}% |",
+        "",
+    ])
+
+    if dok_rows:
+        lines.extend([
+            "### Lowest-Coverage Modules in `dokimasia/` (Top 15)",
+            "",
+            "| Module | Covered | Statements | Coverage |",
+            "|---|---:|---:|---:|",
+        ])
+        for rel, cov, stmts, pct in dok_rows[:15]:
+            lines.append(f"| `{rel}` | {cov} | {stmts} | {pct:.1f}% |")
+        lines.append("")
+
+    if rows:
+        lines.extend([
+            f"<details><summary>All modules ({len(rows)} files)</summary>",
+            "",
+            "| Module | Covered | Statements | Coverage |",
+            "|---|---:|---:|---:|",
+        ])
+        for rel, cov, stmts, pct in rows:
+            lines.append(f"| `{rel}` | {cov} | {stmts} | {pct:.1f}% |")
+        lines.extend(["", "</details>", ""])
+
+    return one_line, "\n".join(lines)
+
+
+def _emit_coverage_report(
+    *,
+    cov_dir: Path,
+    target_root: Path,
+    markdown_path: Path | None,
+    total_tests: int | None,
+    total_skipped: int | None,
+) -> None:
+    try:
+        import coverage
+
+        data_paths = [str(p) for p in sorted(cov_dir.glob(".coverage.*"))]
+        if not data_paths:
+            print("[test_disposable_pg] coverage: no data files collected", flush=True)
+            return
+        cfg = target_root / "pyproject.toml"
+        prev_cwd = Path.cwd()
+        os.chdir(target_root)
+        try:
+            cov = coverage.Coverage(
+                data_file=str(cov_dir / ".coverage"),
+                config_file=str(cfg) if cfg.is_file() else False,
+                source=[str(target_root / "dokimasia"), str(target_root / "scripts")],
+            )
+            cov.combine(data_paths=data_paths)
+            json_path = cov_dir / "coverage.json"
+            cov.json_report(outfile=str(json_path), ignore_errors=True)
+        finally:
+            os.chdir(prev_cwd)
+        report = json.loads(json_path.read_text(encoding="utf-8"))
+        summary_line, md_text = format_coverage_markdown(
+            report,
+            total_tests=total_tests,
+            total_skipped=total_skipped,
+        )
+        print(f"[test_disposable_pg] {summary_line}", flush=True)
+        if markdown_path is not None:
+            markdown_path.parent.mkdir(parents=True, exist_ok=True)
+            markdown_path.write_text(md_text, encoding="utf-8")
+    except Exception as exc:
+        print(f"[test_disposable_pg] coverage report warning: {exc}", file=sys.stderr, flush=True)
+
+
+def _worker_main(target_root: Path, result_fd: int, verbose: bool, coverage_file: Path | None = None) -> int:
     """Persistent worker loop: reads test targets from stdin and writes JSON results to result_fd."""
     resolved_root = target_root.resolve()
+    os.chdir(resolved_root)
     script_dir = str(Path(__file__).resolve().parent)
     if resolved_root != ROOT.resolve():
         sys.path[:] = [p for p in sys.path if p != script_dir]
@@ -271,49 +408,66 @@ def _worker_main(target_root: Path, result_fd: int, verbose: bool) -> int:
     if root_str not in sys.path:
         sys.path.insert(0, root_str)
 
-    loader = unittest.TestLoader()
-    with os.fdopen(result_fd, "w", encoding="utf-8", buffering=1) as result_out:
-        for raw_line in sys.stdin:
-            target = raw_line.strip()
-            if not target:
-                continue
-            os.chdir(resolved_root)
-            name = target_to_unittest_name(target, root=resolved_root)
-            buf = io.StringIO()
-            t0 = time.monotonic()
-            ok = False
-            tests_run = 0
-            skipped = 0
-            try:
-                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
-                    try:
-                        suite = loader.loadTestsFromName(name)
-                    except unittest.SkipTest as skip_exc:
-                        buf.write(f"SKIPPED ({name}): {skip_exc}\n")
-                        ok = True
-                        skipped = 1
-                    else:
-                        runner = unittest.TextTestRunner(stream=buf, verbosity=2 if verbose else 1)
-                        res = runner.run(suite)
-                        ok = bool(res.wasSuccessful())
-                        tests_run = int(res.testsRun)
-                        skipped = len(getattr(res, "skipped", ()))
-            except BaseException as exc:
-                if isinstance(exc, KeyboardInterrupt):
-                    raise
-                buf.write(traceback.format_exc())
+    cov = None
+    if coverage_file is not None:
+        import coverage
+
+        cfg = resolved_root / "pyproject.toml"
+        cov = coverage.Coverage(
+            data_file=str(coverage_file),
+            config_file=str(cfg) if cfg.is_file() else False,
+            source=[str(resolved_root / "dokimasia"), str(resolved_root / "scripts")],
+        )
+        cov.start()
+
+    try:
+        loader = unittest.TestLoader()
+        with os.fdopen(result_fd, "w", encoding="utf-8", buffering=1) as result_out:
+            for raw_line in sys.stdin:
+                target = raw_line.strip()
+                if not target:
+                    continue
+                os.chdir(resolved_root)
+                name = target_to_unittest_name(target, root=resolved_root)
+                buf = io.StringIO()
+                t0 = time.monotonic()
                 ok = False
-            elapsed = time.monotonic() - t0
-            payload = {
-                "target": target,
-                "ok": ok,
-                "tests": tests_run,
-                "skipped": skipped,
-                "elapsed": round(elapsed, 3),
-                "output": buf.getvalue() if (not ok or verbose) else "",
-            }
-            result_out.write(json.dumps(payload) + "\n")
-            result_out.flush()
+                tests_run = 0
+                skipped = 0
+                try:
+                    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                        try:
+                            suite = loader.loadTestsFromName(name)
+                        except unittest.SkipTest as skip_exc:
+                            buf.write(f"SKIPPED ({name}): {skip_exc}\n")
+                            ok = True
+                            skipped = 1
+                        else:
+                            runner = unittest.TextTestRunner(stream=buf, verbosity=2 if verbose else 1)
+                            res = runner.run(suite)
+                            ok = bool(res.wasSuccessful())
+                            tests_run = int(res.testsRun)
+                            skipped = len(getattr(res, "skipped", ()))
+                except BaseException as exc:
+                    if isinstance(exc, KeyboardInterrupt):
+                        raise
+                    buf.write(traceback.format_exc())
+                    ok = False
+                elapsed = time.monotonic() - t0
+                payload = {
+                    "target": target,
+                    "ok": ok,
+                    "tests": tests_run,
+                    "skipped": skipped,
+                    "elapsed": round(elapsed, 3),
+                    "output": buf.getvalue() if (not ok or verbose) else "",
+                }
+                result_out.write(json.dumps(payload) + "\n")
+                result_out.flush()
+    finally:
+        if cov is not None:
+            cov.stop()
+            cov.save()
     return 0
 
 
@@ -330,6 +484,7 @@ def _run_pool_worker(
     base_env: dict[str, str],
     home_dir: Path,
     verbose: bool,
+    coverage_file: Path | None = None,
 ) -> list[dict]:
     env = dict(base_env)
     env["HOME"] = str(home_dir)
@@ -348,6 +503,8 @@ def _run_pool_worker(
     ]
     if verbose:
         cmd.append("-v")
+    if coverage_file is not None:
+        cmd.extend(["--_coverage-file", str(coverage_file)])
 
     r_fd = w_fd = -1
     proc: subprocess.Popen[str] | None = None
@@ -435,8 +592,14 @@ def main(argv: list[str] | None = None) -> int:
         help="Parallel worker count (0 = auto based on CPU cores; 1 = serial)",
     )
     ap.add_argument("--root", type=Path, default=ROOT, help="Checkout/archive root to test (default: repo root)")
+    ap.add_argument("--coverage", action="store_true", help="Collect line coverage over dokimasia/ and scripts/")
+    ap.add_argument(
+        "--coverage-markdown", type=Path, default=None,
+        help="Write a Markdown coverage summary to PATH (implies --coverage)",
+    )
     ap.add_argument("--_worker", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--_result-fd", type=int, default=-1, help=argparse.SUPPRESS)
+    ap.add_argument("--_coverage-file", type=Path, default=None, help=argparse.SUPPRESS)
     ap.add_argument("targets", nargs="*", help="Optional specific test modules/files (defaults to full discovery)")
     args = ap.parse_args(argv)
 
@@ -444,7 +607,11 @@ def main(argv: list[str] | None = None) -> int:
     if args._worker:
         if args._result_fd < 0:
             raise ValueError("--_result-fd is required with --_worker")
-        return _worker_main(target_root, args._result_fd, args.verbose)
+        return _worker_main(target_root, args._result_fd, args.verbose, coverage_file=args._coverage_file)
+
+    use_cov = bool(args.coverage or args.coverage_markdown is not None)
+    if use_cov:
+        import coverage  # noqa: F401 — fail early if --coverage requested without coverage.py
 
     explicit_targets = list(args.targets)
     all_targets = explicit_targets if explicit_targets else discover_test_files(target_root)
@@ -456,6 +623,7 @@ def main(argv: list[str] | None = None) -> int:
     # DecisionFixture requires the socket directory to live under target_root.parent.
     sock_dir = Path(tempfile.mkdtemp(prefix=".pg-sock-", dir=target_root.parent))
     fake_home_root = Path(tempfile.mkdtemp(prefix="dokimasia-test-home-"))
+    cov_dir = Path(tempfile.mkdtemp(prefix="dokimasia-cov-")) if use_cov else None
     os.chmod(sock_dir, 0o777)
 
     t0 = time.monotonic()
@@ -498,7 +666,16 @@ def main(argv: list[str] | None = None) -> int:
             env["DOKIMASIA_SCHEMA_TEST_DSN"] = f"host={sock_dir} dbname=mg_schema_test user=postgres"
             if schema_fp:
                 env["DOKIMASIA_DECISIONS_TEST_SCHEMA_FP"] = schema_fp
-            cmd = [sys.executable, "-m", "unittest"]
+            if cov_dir is not None:
+                cfg = target_root / "pyproject.toml"
+                cmd = [sys.executable, "-m", "coverage", "run", f"--data-file={cov_dir / '.coverage.serial'}"]
+                if cfg.is_file():
+                    cmd.append(f"--rcfile={cfg}")
+                else:
+                    cmd.append(f"--source={target_root / 'dokimasia'},{target_root / 'scripts'}")
+                cmd.extend(["-m", "unittest"])
+            else:
+                cmd = [sys.executable, "-m", "unittest"]
             if explicit_targets:
                 if args.verbose:
                     cmd.append("-v")
@@ -514,6 +691,14 @@ def main(argv: list[str] | None = None) -> int:
                 f"(serial, template={tpl_elapsed:.1f}s)",
                 flush=True,
             )
+            if cov_dir is not None:
+                _emit_coverage_report(
+                    cov_dir=cov_dir,
+                    target_root=target_root,
+                    markdown_path=args.coverage_markdown,
+                    total_tests=None,
+                    total_skipped=None,
+                )
             return int(proc.returncode)
 
         parallel_targets, serial_targets = schedule_targets(all_targets, root=target_root)
@@ -555,6 +740,7 @@ def main(argv: list[str] | None = None) -> int:
                             base_env=base_env,
                             home_dir=home_dir,
                             verbose=args.verbose,
+                            coverage_file=(cov_dir / f".coverage.w{idx}") if cov_dir is not None else None,
                         )
                     )
                 for fut in futs:
@@ -578,6 +764,7 @@ def main(argv: list[str] | None = None) -> int:
                     base_env=base_env,
                     home_dir=home_dir,
                     verbose=args.verbose,
+                    coverage_file=(cov_dir / ".coverage.serial") if cov_dir is not None else None,
                 )
             )
 
@@ -620,6 +807,14 @@ def main(argv: list[str] | None = None) -> int:
             f"template={tpl_elapsed:.1f}s, slowest=[{slow_str}]) in {elapsed:.1f}s",
             flush=True,
         )
+        if cov_dir is not None:
+            _emit_coverage_report(
+                cov_dir=cov_dir,
+                target_root=target_root,
+                markdown_path=args.coverage_markdown,
+                total_tests=total_tests,
+                total_skipped=total_skipped,
+            )
         return rc
     finally:
         if started:
@@ -627,6 +822,8 @@ def main(argv: list[str] | None = None) -> int:
             subprocess.run(["docker", "rm", "-f", cname], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
         shutil.rmtree(fake_home_root, ignore_errors=True)
         shutil.rmtree(sock_dir, ignore_errors=True)
+        if cov_dir is not None:
+            shutil.rmtree(cov_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

@@ -68,6 +68,50 @@ class ReleaseToolingTests(unittest.TestCase):
             self.assertEqual(parallel[0], "tests/test_integrity.py")
             self.assertEqual(parallel[-1], "tests/test_tiny.py")
 
+    def test_disposable_pg_coverage_markdown_formatter(self):
+        report = {
+            "files": {
+                "dokimasia/low.py": {"summary": {"covered_lines": 1, "num_statements": 4}},
+                "dokimasia/high.py": {"summary": {"covered_lines": 9, "num_statements": 10}},
+                "scripts/tool.py": {"summary": {"covered_lines": 3, "num_statements": 6}},
+                "dokimasia/empty.py": {"summary": {"covered_lines": 0, "num_statements": 0}},
+            }
+        }
+        summary_line, body = pg_runner.format_coverage_markdown(
+            report,
+            total_tests=120,
+            total_skipped=3,
+        )
+        self.assertIn("65.0%", summary_line)
+        self.assertIn("65.0%", body)
+        self.assertIn("dokimasia/", body)
+        self.assertIn("scripts/", body)
+        self.assertIn("71.4%", body)
+        self.assertIn("50.0%", body)
+        self.assertNotIn("dokimasia/empty.py", body)
+
+        details_marker = "<details>"
+        self.assertIn(details_marker, body)
+        top_section, all_section = body.split(details_marker, 1)
+        self.assertLess(top_section.find("dokimasia/low.py"), top_section.find("dokimasia/high.py"))
+
+        low_pos = all_section.find("dokimasia/low.py")
+        tool_pos = all_section.find("scripts/tool.py")
+        high_pos = all_section.find("dokimasia/high.py")
+        self.assertNotEqual(low_pos, -1)
+        self.assertNotEqual(tool_pos, -1)
+        self.assertNotEqual(high_pos, -1)
+        self.assertLess(low_pos, tool_pos)
+        self.assertLess(tool_pos, high_pos)
+
+        empty_line, empty_body = pg_runner.format_coverage_markdown(
+            {"files": {"dokimasia/empty.py": {"summary": {"covered_lines": 0, "num_statements": 0}}}}
+        )
+        self.assertIsInstance(empty_line, str)
+        self.assertIsInstance(empty_body, str)
+        self.assertTrue(empty_line)
+        self.assertTrue(empty_body)
+
     def test_release_train_default_tag_format(self):
         tag = train.default_tag("a6d72b65c5a07649c3e339bdb573c39fe352854e")
         self.assertRegex(tag, r"^dokimasia:deploy-\d{8}-a6d72b6$")
