@@ -86,9 +86,12 @@ _TIER3_CHOICES = (
 
 # Sent on every response, including every rejection: public surface, never cached, never
 # indexed, never framed — the Traefik edge sends the same set back for the route header.
+# Use same-origin (never no-referrer) so zero Referer leaks cross-origin or on HTTPS->HTTP
+# downgrades while browsers still send the real Origin header on same-origin HTML form
+# POSTs (per the WHATWG Fetch Standard) and same-origin Referer for /language.
 SECURITY_HEADERS = (
     ("Cache-Control", "no-store"),
-    ("Referrer-Policy", "no-referrer"),
+    ("Referrer-Policy", "same-origin"),
     ("X-Robots-Tag", "noindex"),
     ("X-Content-Type-Options", "nosniff"),
     ("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; "
@@ -318,15 +321,42 @@ P0_ORIGIN = ''
 P0_GRANTS_FILE = '/run/dokimasia-p0/grants.env'
 
 
+def _normalize_origin(raw: str) -> str:
+    """Return canonical lowercase scheme://host[:port] origin, stripping default ports."""
+    raw_str = str(raw or '')
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in raw_str):
+        return ''
+    text = raw_str.strip()
+    if not text or any(c.isspace() for c in text):
+        return ''
+    try:
+        parts = urllib.parse.urlsplit(text)
+        port = parts.port
+    except ValueError:
+        return ''
+    scheme = (parts.scheme or '').lower()
+    if scheme not in ('http', 'https'):
+        return ''
+    if parts.username is not None or parts.password is not None:
+        return ''
+    host = (parts.hostname or '').lower()
+    if not host:
+        return ''
+    if port is not None and not (1 <= port <= 65535):
+        return ''
+    default_port = 443 if scheme == 'https' else 80
+    host_fmt = f'[{host}]' if ':' in host else host
+    if port is not None and port != default_port:
+        return f'{scheme}://{host_fmt}:{port}'
+    return f'{scheme}://{host_fmt}'
+
+
 def _active_p0_origin() -> str:
     from . import instance as _instance
     if _instance.has_explicit_instance():
         raw = _instance.current_instance().instance.public_url
-        if not raw:
-            return ''
-        parts = urllib.parse.urlsplit(raw)
-        return f'{parts.scheme}://{parts.netloc}' if parts.scheme and parts.netloc else ''
-    return P0_ORIGIN
+        return _normalize_origin(raw) if raw else ''
+    return _normalize_origin(P0_ORIGIN) if P0_ORIGIN else ''
 
 
 def _portal_secure() -> bool:
@@ -607,9 +637,13 @@ class CardHandler(BaseHTTPRequestHandler):
                 hosts = self.headers.get_all('Host')
                 if hosts and len(hosts) == 1:
                     host = hosts[0].strip()
-                    if host and not any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F for c in host):
+                    if host and not any(
+                        c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F or c in '/?#@'
+                        for c in host
+                    ):
                         scheme = 'https' if _portal_secure() else 'http'
-                        return origins == [f'{scheme}://{host.lower()}']
+                        host_origin = _normalize_origin(f'{scheme}://{host}')
+                        return bool(host_origin) and origins == [host_origin]
         return False
 
     def _brand_operator(self, *, post=False):
@@ -1455,7 +1489,9 @@ class CardHandler(BaseHTTPRequestHandler):
         provider, principal = self._authenticate(acl)
         if principal is None:
             return self._respond(401, '')
-        if not self._origin_ok(allow_missing=False):
+        # Some webviews omit Origin or send literal null; principal-bound signed
+        # double-submit CSRF is still enforced below.
+        if not self._origin_ok(allow_missing=True):
             return self._respond(403, decision_pages.page(
                 i18n.t('decisions.denied_title'), f'<p>{i18n.t("decisions.denied_origin")}</p>'))
         pairs = self._bounded_form(2)

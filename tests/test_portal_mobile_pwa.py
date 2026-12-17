@@ -55,7 +55,7 @@ class PortalMobileAndPWATests(unittest.TestCase):
                 self.assertEqual(headers.get("content-type"), "image/png")
                 self.assertEqual(headers.get("cache-control"), "public, max-age=86400")
                 self.assertEqual(headers.get("x-content-type-options"), "nosniff")
-                self.assertEqual(headers.get("referrer-policy"), "no-referrer")
+                self.assertEqual(headers.get("referrer-policy"), "same-origin")
                 self.assertEqual(headers.get("x-robots-tag"), "noindex")
                 csp = headers.get("content-security-policy", "")
                 self.assertIn("default-src 'none'", csp)
