@@ -107,6 +107,20 @@ class InitCliTests(unittest.TestCase):
             self.assertEqual(cfg_g.imap.authserv_id, "mx.google.com")
             self.assertEqual(cfg_g.imap.idle_seconds, 1200)
             self.assertEqual(cfg_g.folders.spam, "auto")
+            self.assertEqual(instance.load_instance(inst_path).brands.packs, ("global",))
+
+            res_de = init_cli.initialize_workspace(
+                root,
+                name="DE Guard",
+                timezone="Europe/Berlin",
+                language="de",
+                provider="fastmail",
+                email="alice@example.de",
+                portal_password="correct-horse-battery-staple",
+                force=True,
+            )
+            self.assertTrue(res_de["ok"])
+            self.assertEqual(instance.load_instance(inst_path).brands.packs, ("global", "de"))
 
     def test_init_cli_enforces_readable_config_modes_under_restrictive_umask(self):
         with tempfile.TemporaryDirectory() as td:

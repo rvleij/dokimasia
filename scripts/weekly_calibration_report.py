@@ -87,6 +87,7 @@ SIGNAL_LABELS = {
     "flood_buried_alert_candidate": "melding tijdens mailvloed",
     "ocr_lookalike_domain": "lookalike-domein in OCR",
     "ocr_link_host": "externe link in OCR",
+    "ai_brand_domain_mismatch": "AI merk-/domeinmismatch",
 }
 
 

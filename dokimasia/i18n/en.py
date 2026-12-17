@@ -238,6 +238,7 @@ STRINGS = {
         "flood_buried_alert_candidate": "Security/financial alert during mail flood",
         "ocr_lookalike_domain": "Lookalike domain in image OCR",
         "ocr_link_host": "External link in image OCR",
+        "ai_brand_domain_mismatch": "AI brand/domain mismatch",
     },
     "MAILBOX_ARCHETYPE_META": {
         "low_volume": ("Learning baseline (<30 mails)", "info"),

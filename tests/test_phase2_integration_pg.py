@@ -1162,6 +1162,320 @@ class Phase2IntegrationPgTests(DecisionFixture, unittest.TestCase):
         self.assertEqual(box.copy_calls, [])
         self.assertEqual(box.expunge_calls, [])
 
+    def test_issue_80_quarantined_phase1_phishing_is_investigated_readonly_without_failing(self):
+        raw = _make_mail(
+            130,
+            sender="Attacker <phish@quar-80.example>",
+            subject="Urgent password reset",
+            message_id="<p2-130@quar-80.example>",
+            body="Reset password immediately.",
+            auth="dmarc=fail; dkim=fail; spf=fail",
+        )
+        folders: dict[str, dict[int, bytes]] = {"INBOX": {130: raw}, "AI Quarantine": {}}
+
+        class _QuarantineBox(_RealProtocolBox):
+            def fetch_raw(self, uid: int) -> bytes:
+                self.calls.append(("FETCH", uid))
+                cur = folders.get(self.selected, {})
+                if uid not in cur:
+                    raise RuntimeError(f"FETCH {uid} returned no body")
+                return cur[uid]
+
+            def select(self, folder: str = "INBOX", readonly: bool = False) -> int:
+                self.select_calls.append((folder, readonly))
+                self.selected = folder
+                self.conn.is_readonly = bool(readonly)
+                return self._uv if folder == "INBOX" else 888
+
+            def copy_to(self, uid: int, folder: str, message_id: str) -> bool:
+                self.copy_calls.append((uid, folder, message_id))
+                msg_bytes = folders.get(self.selected, {}).get(uid)
+                if msg_bytes is None:
+                    return False
+                folders.setdefault(folder, {})[900 + uid] = msg_bytes
+                return True
+
+            def safe_expunge(self, uid: int) -> bool:
+                self.expunge_calls.append(uid)
+                folders.get(self.selected, {}).pop(uid, None)
+                return True
+
+            def _make_fake_conn(self):
+                outer = self
+                parent_inner = super()._make_fake_conn()
+
+                class _Conn:
+                    is_readonly = False
+
+                    def noop(self_conn):
+                        return "OK", [b"OK"]
+
+                    def uid(self_conn, cmd, *args):
+                        if cmd.upper() == "SEARCH":
+                            target = str(args[-1]).strip().strip('"').lower()
+                            hits = [
+                                str(u) for u, b in folders.get(outer.selected, {}).items()
+                                if f"message-id: {target}".encode() in b.lower()
+                            ]
+                            return "OK", [" ".join(hits).encode()] if hits else [b""]
+                        return parent_inner.uid(cmd, *args)
+
+                return _Conn()
+
+        box = _QuarantineBox({130: raw}, uidvalidity=777)
+        wake = threading.Event()
+        self.store.set_uidvalidity(self.mailbox, 777)
+        with self.store.db.cursor() as cur:
+            cur.execute(
+                "INSERT INTO dokimasia.mailbox(addr, owner) VALUES (%s, 'user') ON CONFLICT DO NOTHING",
+                (self.mailbox,),
+            )
+
+        with patch("dokimasia.decisions.configured_mailboxes", return_value=frozenset({self.mailbox})):
+            with patch.object(classify, "call", return_value=_verdict(
+                    verdict="phishing", confidence=0.98, asks_for={"credentials": True},
+                    reasons=["Credential phishing"])), \
+                 patch.object(classify, "api_key_from_env", return_value="test-key"):
+                main.process_uid(self.cfg, self.store, box, 130, dry_run=False, investigator_wake=wake)
+
+        # Phase 1 moved mail out of INBOX into AI Quarantine before Investigator claims job.
+        self.assertNotIn(130, folders["INBOX"])
+        self.assertEqual(len(folders["AI Quarantine"]), 1)
+        self.assertEqual(self._alert_count(), 1)
+
+        job = investigator_worker.claim_next_job(self.store.db, self.mailbox)
+        self.assertIsNotNone(job)
+        self.assertEqual((job["payload"] or {}).get("source_folder"), "AI Quarantine")
+
+        # Read-only worker session must NEVER do writable SELECT, yet still find mail in AI Quarantine.
+        ro_box = _QuarantineBox(folders["AI Quarantine"], uidvalidity=777)
+        ro_box.select_calls.clear()
+        final_turn = {
+            "action": "final",
+            "verdict": "phishing",
+            "confidence": 0.99,
+            "pivot_detected": True,
+            "solicitation_verified": False,
+            "summary": "Confirmed phishing inside quarantine.",
+            "reasoning": ["DMARC failed and asks for credentials"],
+            "evidence_refs": ["phase1:credential_ask"],
+        }
+        res = investigator_worker.process_one_job(
+            self.store.db, self.cfg, ro_box, job, store=self.store,
+            transport=lambda _m, _c: dict(final_turn),
+        )
+        self.assertEqual(res["status"], "completed")
+        self.assertEqual(res["outcome"], "keep_human")
+        self.assertTrue(all(ro for _f, ro in ro_box.select_calls), ro_box.select_calls)
+
+        jobs = self.query(
+            "SELECT status, error_detail FROM dokimasia.investigator_job WHERE job_id = %s",
+            (job["job_id"],),
+        )
+        self.assertEqual(jobs, [("completed", None)])
+        traces = self.query(
+            "SELECT verdict, contract_outcome, summary FROM dokimasia.investigator_trace WHERE job_id = %s",
+            (job["job_id"],),
+        )
+        self.assertEqual(traces, [("phishing", "keep_human", "Confirmed phishing inside quarantine.")])
+
+        drained = investigator_worker.drain_outbox(self.store, self.cfg, box)
+        self.assertEqual(len(drained), 1)
+        self.assertFalse(drained[0]["alert_emitted"])
+        self.assertEqual(self._alert_count(), 1)
+        ev = self._evidence(130)
+        self.assertEqual(ev["investigator"]["summary"], "Confirmed phishing inside quarantine.")
+
+    def test_issue_80_missing_uid_completes_as_message_unavailable_not_failed(self):
+        raw = _make_mail(131, message_id="<p2-131@vanished.example>")
+        box = _RealProtocolBox({}, uidvalidity=777)
+
+        def missing_fetch(uid: int) -> bytes:
+            raise RuntimeError(f"FETCH {uid} returned no body")
+
+        box.fetch_raw = missing_fetch
+        self.store.set_uidvalidity(self.mailbox, 777)
+        jid = investigator_worker.enqueue_job(
+            self.store, mailbox=self.mailbox, uidvalidity=777, uid=131,
+            message_id="<p2-131@vanished.example>",
+            gate_reasons=["phase1_review"], phase1_level=1, phase1_verdict="review",
+            phase1_confidence=0.65, hold_alert=True,
+            payload={"facts": {"from_addr": "alice@vanished.example"}, "decision": {"reasons": ["Soft"]}},
+        )
+        job = investigator_worker.claim_next_job(self.store.db, self.mailbox)
+        self.assertEqual(job["job_id"], jid)
+        res = investigator_worker.process_one_job(
+            self.store.db, self.cfg, box, job, store=self.store,
+            transport=lambda _m, _c: self.fail("LLM should not be called"),
+        )
+        self.assertEqual(res["status"], "completed")
+        self.assertEqual(res["outcome"], "message_unavailable")
+        self.assertEqual(
+            self.query("SELECT status, error_detail FROM dokimasia.investigator_job WHERE job_id = %s", (jid,)),
+            [("completed", "message_unavailable")],
+        )
+        # Held Phase-1 alert must still fail closed via fallback_alert outbox.
+        self.assertEqual(
+            self.query("SELECT outcome FROM dokimasia.investigator_outbox WHERE job_id = %s", (jid,)),
+            [("fallback_alert",)],
+        )
+        self.assertTrue(raw)
+
+    def test_issue_80_manual_deep_investigate_on_quarantined_card_sets_source_folder(self):
+        from dokimasia import card_intents
+        raw = _make_mail(
+            132,
+            sender="Attacker <phish@manual-80.example>",
+            subject="Manual quarantine check",
+            message_id="<p2-132@manual-80.example>",
+            body="Body.",
+        )
+        self.store.set_uidvalidity(self.mailbox, 777)
+        with self.store.db.cursor() as cur:
+            cur.execute("DELETE FROM dokimasia.card_action WHERE nonce = 'nonce-deep-80'")
+            cur.execute(
+                "INSERT INTO dokimasia.mailbox(addr, owner) VALUES (%s, 'user') ON CONFLICT DO NOTHING",
+                (self.mailbox,),
+            )
+            cur.execute(
+                """INSERT INTO dokimasia.mail
+                   (mailbox, uidvalidity, uid, message_id, first_seen, from_addr, from_domain,
+                    subject, verdict, confidence, category, reasons, model, latency_ms, status, decision_evidence)
+                   VALUES (%s, 777, 132, '<p2-132@manual-80.example>', 1000,
+                           'phish@manual-80.example', 'manual-80.example',
+                           'Manual quarantine check', 'phishing', 0.95, 'other',
+                           'High risk', 'fast', 50, 'classified', '{"effective_level": 3, "action": "flag_and_move"}')""",
+                (self.mailbox,),
+            )
+            cur.execute(
+                """INSERT INTO dokimasia.card_action
+                   (nonce, action, mailbox, addr, mid, source_folder, uid, uidvalidity, minted_at, used_at, result)
+                   VALUES ('nonce-deep-80', 'deep_investigate', %s, 'phish@manual-80.example',
+                           '<p2-132@manual-80.example>', 'AI Quarantine', 132, 777, now(), now(), 'wacht')""",
+                (self.mailbox,),
+            )
+
+        folders = {"INBOX": {}, "AI Quarantine": {888: raw}}
+
+        class _ManualBox(_RealProtocolBox):
+            def select(self, folder: str = "INBOX", readonly: bool = False) -> int:
+                self.select_calls.append((folder, readonly))
+                self.selected = folder
+                self.conn.is_readonly = bool(readonly)
+                return 777 if folder == "INBOX" else 999
+
+            def fetch_raw(self, uid: int) -> bytes:
+                cur = folders.get(self.selected, {})
+                if uid not in cur:
+                    raise RuntimeError(f"FETCH {uid} returned no body")
+                return cur[uid]
+
+            def _make_fake_conn(self):
+                outer = self
+
+                class _Conn:
+                    is_readonly = False
+
+                    def noop(self_conn):
+                        return "OK", [b"OK"]
+
+                    def uid(self_conn, cmd, *args):
+                        if cmd.upper() == "SEARCH":
+                            target = str(args[-1]).strip().strip('"').lower()
+                            hits = [
+                                str(u) for u, b in folders.get(outer.selected, {}).items()
+                                if f"message-id: {target}".encode() in b.lower()
+                            ]
+                            return "OK", [" ".join(hits).encode()] if hits else [b""]
+                        return "OK", [b""]
+
+                return _Conn()
+
+        box = _ManualBox({}, uidvalidity=777)
+        wake = threading.Event()
+        applied = card_intents.apply_pending(
+            self.store, box, mailbox=self.mailbox,
+            cfg=self.cfg, investigator_wake=wake,
+            enqueue_investigator=main._enqueue_human_investigation,
+        )
+        self.assertEqual(applied["applied"], 1)
+        self.assertEqual(box.selected, "INBOX")
+        self.assertEqual(box.select_calls[-1], ("INBOX", True))
+        job = investigator_worker.claim_next_job(self.store.db, self.mailbox)
+        self.assertIsNotNone(job)
+        self.assertEqual((job["payload"] or {}).get("source_folder"), "AI Quarantine")
+
+        res = investigator_worker.process_one_job(
+            self.store.db, self.cfg, box, job, store=self.store,
+            transport=lambda _m, _c: {
+                "action": "final", "verdict": "phishing", "confidence": 0.99,
+                "pivot_detected": False, "solicitation_verified": False,
+                "summary": "Manual deep check succeeded.", "reasoning": ["Quarantined lure"],
+                "evidence_refs": ["phase1"],
+            },
+        )
+        self.assertEqual(res["status"], "completed")
+        self.assertEqual(res["outcome"], "keep_human")
+
+    def test_issue_80_deep_investigate_refuses_configured_spam_source_folder(self):
+        import copy
+        from dokimasia import card_intents, config
+        raw_133 = _make_mail(133, message_id="<p2-133@manual-spam.example>")
+        raw_134 = _make_mail(134, message_id="<p2-134@manual-spam-sub.example>")
+        self.store.set_uidvalidity(self.mailbox, 777)
+        with self.store.db.cursor() as cur:
+            cur.execute("DELETE FROM dokimasia.card_action WHERE nonce IN ('nonce-deep-80-spam', 'nonce-deep-80-spam-sub')")
+            cur.execute(
+                "INSERT INTO dokimasia.mailbox(addr, owner) VALUES (%s, 'user') ON CONFLICT DO NOTHING",
+                (self.mailbox,),
+            )
+            cur.execute(
+                """INSERT INTO dokimasia.mail
+                   (mailbox, uidvalidity, uid, message_id, first_seen, from_addr, from_domain,
+                    subject, verdict, confidence, category, reasons, model, latency_ms, status, decision_evidence)
+                   VALUES
+                   (%s, 777, 133, '<p2-133@manual-spam.example>', 1000,
+                    'phish@manual-spam.example', 'manual-spam.example',
+                    'Manual spam check', 'phishing', 0.95, 'other',
+                    'High risk', 'fast', 50, 'classified', '{"effective_level": 3, "action": "flag_and_move"}'),
+                   (%s, 777, 134, '<p2-134@manual-spam-sub.example>', 1001,
+                    'phish-sub@manual-spam.example', 'manual-spam.example',
+                    'Manual spam sub check', 'phishing', 0.95, 'other',
+                    'High risk', 'fast', 50, 'classified', '{"effective_level": 3, "action": "flag_and_move"}')""",
+                (self.mailbox, self.mailbox),
+            )
+            cur.execute(
+                """INSERT INTO dokimasia.card_action
+                   (nonce, action, mailbox, addr, mid, source_folder, uid, uidvalidity, minted_at, used_at, result)
+                   VALUES
+                   ('nonce-deep-80-spam', 'deep_investigate', %s, 'phish@manual-spam.example',
+                    '<p2-133@manual-spam.example>', 'Configured Spam', 133, 777, now(), now(), 'wacht'),
+                   ('nonce-deep-80-spam-sub', 'deep_investigate', %s, 'phish-sub@manual-spam.example',
+                    '<p2-134@manual-spam-sub.example>', 'Configured Spam/Sub', 134, 777, now(), now(), 'wacht')""",
+                (self.mailbox, self.mailbox),
+            )
+
+        box = _RealProtocolBox({133: raw_133, 134: raw_134}, uidvalidity=777)
+        box.conn.noop = lambda: ("OK", [b"OK"])
+        custom_cfg = copy.deepcopy(self.cfg)
+        object.__setattr__(custom_cfg, "folders", config.FoldersCfg(review="Configured Spam", spam="Configured Spam"))
+        applied = card_intents.apply_pending(
+            self.store, box, mailbox=self.mailbox,
+            cfg=custom_cfg,
+            enqueue_investigator=main._enqueue_human_investigation,
+        )
+        self.assertEqual(applied["applied"], 2)
+        selected = [f for f, _ in getattr(box, "select_calls", [])]
+        self.assertNotIn("Configured Spam", selected)
+        self.assertNotIn("Configured Spam/Sub", selected)
+        job1 = investigator_worker.claim_next_job(self.store.db, self.mailbox)
+        job2 = investigator_worker.claim_next_job(self.store.db, self.mailbox)
+        self.assertIsNotNone(job1)
+        self.assertIsNotNone(job2)
+        for job in (job1, job2):
+            self.assertNotIn("source_folder", job["payload"] or {})
+            self.assertEqual((job["payload"] or {}).get("source_folder", ""), "")
+
 
 @unittest.skipUnless(SOCKET, "local PostgreSQL server not available")
 class ProfileScopeInvestigatorPgTests(DecisionFixture, unittest.TestCase):

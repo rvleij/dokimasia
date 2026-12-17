@@ -606,6 +606,19 @@ class PortalTrilingualLocalizationTests(unittest.TestCase):
 
         self.assertEqual(_leaf_keys(en.STRINGS), _leaf_keys(nl.STRINGS))
         self.assertEqual(_leaf_keys(en.STRINGS), _leaf_keys(de.STRINGS))
+        self.assertEqual(
+            localize_signal_text("afzenderdomein past niet bij geclaimd merk 'Zalando'", lang="en"),
+            "sender domain does not match claimed brand 'Zalando'",
+        )
+        self.assertEqual(
+            localize_signal_text("afzenderdomein past niet bij geclaimd merk 'Zalando'", lang="de"),
+            "Absenderdomain passt nicht zur beanspruchten Marke 'Zalando'",
+        )
+        self.assertEqual(
+            localize_signal_text("afzenderdomein past niet bij geclaimd merk", lang="en"),
+            "sender domain does not match claimed brand",
+        )
+        self.assertIn("ai_brand_domain_mismatch", portal_pages.SIGNAL_LABELS)
 
 
 from tests.instance_fixture import module_hooks as _inst_hooks
