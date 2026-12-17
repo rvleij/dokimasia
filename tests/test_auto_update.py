@@ -942,6 +942,36 @@ class DetachedSpawnerTests(AutoUpdateTestBase):
             res2 = au.spawn_updater(check_state, cfg, now=1800000000.0)
         self.assertEqual(res2["status"], "updating")
 
+    def test_updater_running_and_spawn_handle_docker_ps_failures(self):
+        cfg = inst.AutoUpdateCfg(enabled=True, channel="releases", mode="apply")
+        check_state = {
+            "enabled": True, "channel": "releases", "mode": "apply",
+            "deployment_mode": "compose", "available_sha": SHA_B, "available_version": "2026.5.2",
+            "status": "update_available", "blocked_shas": {},
+        }
+        for exc in (subprocess.TimeoutExpired(["docker", "ps"], 10), OSError("socket down")):
+            with mock.patch("dokimasia.auto_update._docker_available", return_value=True), \
+                 mock.patch("dokimasia.auto_update._run_cmd", side_effect=exc):
+                self.assertFalse(au._updater_running())
+
+        with mock.patch("dokimasia.auto_update._docker_available", return_value=True), \
+             mock.patch("dokimasia.auto_update._run_cmd", side_effect=subprocess.TimeoutExpired(["docker", "ps"], 10)) as mock_run, \
+             mock.patch("dokimasia.auto_update._inspect_self_container") as mock_inspect:
+            res = au.spawn_updater(check_state, cfg, now=1800000000.0)
+        self.assertEqual(res["status"], "error")
+        self.assertIn("TimeoutExpired", res["last_result"])
+        self.assertEqual(mock_run.call_count, 1)
+        mock_inspect.assert_not_called()
+
+    def test_check_watch_lock_free_raises_misconfigured_on_oserror(self):
+        import errno
+        wlock = self.deploy_run / "watch.lock"
+        wlock.touch()
+        with mock.patch("dokimasia.auto_update.fcntl.flock", side_effect=OSError(errno.EBADF, "Bad file descriptor")):
+            with self.assertRaises(au.MisconfiguredError) as ctx:
+                au._check_watch_lock_free()
+        self.assertIn("cannot exclusively lock watch.lock", str(ctx.exception))
+
 
 class AttestedUpdateTests(AutoUpdateTestBase):
     def _init_git_repo(self) -> tuple[str, str]:
@@ -1455,6 +1485,44 @@ class ComposeUpdateTests(AutoUpdateTestBase):
         self.assertNotIn("DOKIMASIA_CONFIG_DIR", cenv)
         # Uniform local image tags restored after pre-start migrate failure
         self.assertEqual(len(tag_calls), 3)
+
+    def test_run_detached_unexpected_exception_records_error_and_notifies(self):
+        au.clear_blocked()
+        err_buf = io.StringIO()
+        with mock.patch("dokimasia.auto_update.apply_attested_update", side_effect=OSError(9, "Bad file descriptor")), \
+             mock.patch("sys.stderr", err_buf):
+            rc = au.main([
+                "--run-detached", "--track", "attested",
+                "--target-sha", SHA_A, "--target-version", "2026.12.7", "--channel", "edge",
+            ])
+        self.assertEqual(rc, 1)
+        st = json.loads(au.state_path().read_text(encoding="utf-8"))
+        self.assertEqual(st["status"], "error")
+        self.assertIn("OSError", st["last_result"])
+        self.assertEqual(st["blocked_shas"], {})
+        payload = json.loads(err_buf.getvalue().strip())
+        self.assertEqual(payload["status"], "error")
+        self.assertTrue(au.outbox_path().is_file())
+        outbox = json.loads(au.outbox_path().read_text(encoding="utf-8"))
+        self.assertEqual(len(outbox["items"]), 1)
+        self.assertIn("OSError", outbox["items"][0]["text"])
+        au.outbox_path().unlink()
+
+        err_buf2 = io.StringIO()
+        with mock.patch("dokimasia.auto_update.apply_compose_update", side_effect=RuntimeError("boom")), \
+             mock.patch("dokimasia.auto_update.enqueue_notification", side_effect=OSError("notify disk full")), \
+             mock.patch("sys.stderr", err_buf2):
+            rc2 = au.main([
+                "--run-detached", "--track", "compose",
+                "--target-sha", SHA_B, "--target-version", "2026.12.7", "--channel", "releases",
+            ])
+        self.assertEqual(rc2, 1)
+        st2 = json.loads(au.state_path().read_text(encoding="utf-8"))
+        self.assertEqual(st2["status"], "error")
+        self.assertIn("RuntimeError", st2["last_result"])
+        self.assertEqual(st2["blocked_shas"], {})
+        payload2 = json.loads(err_buf2.getvalue().strip())
+        self.assertEqual(payload2["status"], "error")
 
 
 if __name__ == "__main__":
