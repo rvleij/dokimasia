@@ -77,7 +77,18 @@ EXCLUDED_PATHS = (
     "tests/test_backup.py",
 )
 
-SKIP_TOP_DIRS = frozenset({".git", ".worktrees", "__pycache__", ".venv", "backups", ".p0-runtime"})
+SKIP_TOP_DIRS = frozenset({
+    ".git",
+    ".worktrees",
+    "__pycache__",
+    ".venv",
+    "backups",
+    ".p0-runtime",
+    ".ruff_cache",
+    ".pytest_cache",
+    ".mypy_cache",
+    "htmlcov",
+})
 
 
 def _copy_worktree(src: Path, dst: Path) -> None:
@@ -88,6 +99,8 @@ def _copy_worktree(src: Path, dst: Path) -> None:
             if name in SKIP_TOP_DIRS or name.endswith(".pyc"):
                 ignored.add(name)
             elif rel == Path(".") and name.startswith(".env") and name != ".env.example":
+                ignored.add(name)
+            elif rel == Path(".") and (name == ".coverage" or name.startswith(".coverage.")):
                 ignored.add(name)
             elif rel == Path("config") and name != "instance.example.toml" and name != "mailbox.example.toml":
                 ignored.add(name)

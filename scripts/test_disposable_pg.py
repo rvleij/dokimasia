@@ -264,12 +264,12 @@ def _init_template_and_worker_dbs(
 def _normalize_cov_path(raw: str) -> str:
     norm = str(raw or "").replace("\\", "/")
     for prefix in ("dokimasia/", "scripts/"):
-        idx = norm.rfind("/" + prefix)
-        if idx >= 0:
-            return norm[idx + 1:]
         if norm.startswith(prefix):
             return norm
-    return norm.lstrip("./")
+    best_idx = max(norm.rfind("/" + prefix) for prefix in ("dokimasia/", "scripts/"))
+    if best_idx >= 0:
+        return norm[best_idx + 1:]
+    return norm.removeprefix("./")
 
 
 def format_coverage_markdown(

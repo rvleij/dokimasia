@@ -112,6 +112,23 @@ class ReleaseToolingTests(unittest.TestCase):
         self.assertTrue(empty_line)
         self.assertTrue(empty_body)
 
+    def test_disposable_pg_normalize_cov_path(self):
+        self.assertEqual(
+            pg_runner._normalize_cov_path("/home/runner/work/dokimasia/dokimasia/scripts/oss_privacy_audit.py"),
+            "scripts/oss_privacy_audit.py",
+        )
+        self.assertEqual(
+            pg_runner._normalize_cov_path("/home/runner/work/dokimasia/dokimasia/dokimasia/policy.py"),
+            "dokimasia/policy.py",
+        )
+        self.assertEqual(
+            pg_runner._normalize_cov_path("/home/runner/work/scripts/dokimasia/dokimasia/policy.py"),
+            "dokimasia/policy.py",
+        )
+        self.assertEqual(pg_runner._normalize_cov_path("scripts/tool.py"), "scripts/tool.py")
+        self.assertEqual(pg_runner._normalize_cov_path("./dokimasia/policy.py"), "dokimasia/policy.py")
+        self.assertEqual(pg_runner._normalize_cov_path(".hidden/foo.py"), ".hidden/foo.py")
+
     def test_release_train_default_tag_format(self):
         tag = train.default_tag("a6d72b65c5a07649c3e339bdb573c39fe352854e")
         self.assertRegex(tag, r"^dokimasia:deploy-\d{8}-a6d72b6$")
