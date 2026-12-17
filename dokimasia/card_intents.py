@@ -944,6 +944,15 @@ def _deep_investigate(
         "hits": list(ev.get("hits") or ()),
         "signal_codes": list(ev.get("signal_codes") or ()),
     }
+    import inspect as _inspect
+    extra_kw: dict = {}
+    try:
+        params = _inspect.signature(enqueue_investigator).parameters
+        if "source_folder" in params or any(p.kind == _inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            extra_kw["source_folder"] = source
+    except (TypeError, ValueError):
+        extra_kw["source_folder"] = source
+
     job_id = enqueue_investigator(
         store,
         mailbox=mailbox,
@@ -966,6 +975,7 @@ def _deep_investigate(
         refs=refs,
         subject_key_text=subj_key,
         in_transaction=True,
+        **extra_kw,
     )
     if job_id is None:
         return _skip(conn, row, "investigator_already_exists")

@@ -23,7 +23,7 @@ Safety & isolation invariants:
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 import json
 import logging
@@ -34,7 +34,7 @@ from typing import Any
 
 from psycopg2.extras import Json, RealDictCursor
 
-from . import actions, clawback, features, investigator, policy
+from . import actions, clawback, features, imap_context, investigator, policy
 from .classify import Verdict
 from .imap_client import Mailbox
 from .store import Store
@@ -137,6 +137,7 @@ def build_job_payload(
     composite_drift: dict | None = None,
     mailbox_surprise: dict | None = None,
     ocr_link_hosts: list[str] | None = None,
+    source_folder: str = "",
 ) -> dict[str, Any]:
     """Build a sanitized, zero-raw-body JSON snapshot of Phase-1 facts for PG storage."""
     pay = payment or {}
@@ -252,7 +253,7 @@ def build_job_payload(
             "low_surprise_support": bool(mailbox_surprise.get("low_surprise_support")),
             "archetype": str(mailbox_surprise.get("archetype") or ""),
         }
-    return {
+    out = {
         "version": 1,
         "facts": safe_facts,
         "auth": safe_sig["auth"],
@@ -280,6 +281,10 @@ def build_job_payload(
         "refs": [str(r)[:200] for r in (refs or ())[:12]],
         "subject_key_text": str(subject_key_text or "")[:120],
     }
+    clean_source = str(source_folder or "").strip()[:120]
+    if clean_source:
+        out["source_folder"] = clean_source
+    return out
 
 
 def _rehydrate_verdict(raw: dict | None) -> Verdict:
@@ -558,24 +563,162 @@ def claim_next_job(
         return dict(row) if row else None
 
 
-def _fetch_raw_peek_readonly(box, uidvalidity: int, uid: int, expected_mid: str) -> bytes | None:
-    """Strictly read-only EXAMINE + BODY.PEEK[] fetch for one INBOX message."""
-    if box is None:
+def _is_missing_uid_error(exc: Exception) -> bool:
+    """True only for missing-UID/empty-FETCH errors (never network or IMAP abort errors)."""
+    return isinstance(exc, RuntimeError) and "returned no body" in str(exc).lower()
+
+
+def _is_forbidden_readonly_folder(box, folder: str) -> bool:
+    clean = (folder or "").strip().strip('"').strip()
+    if not clean or clean.lower() in FORBIDDEN_TARGETS:
+        return True
+    return imap_context.is_forbidden_folder(clean, box=box)
+
+
+def _search_folder_by_mid_readonly(box, folder: str, expected_mid: str) -> bytes | None:
+    """Strictly read-only EXAMINE + Message-ID search + BODY.PEEK[] in a non-INBOX folder."""
+    clean = (folder or "").strip()
+    if not clean or clean.upper() == "INBOX" or not expected_mid:
         return None
-    uv = box.select("INBOX", readonly=True)
-    if uv and uidvalidity and int(uv) != int(uidvalidity):
+    if _is_forbidden_readonly_folder(box, clean):
         return None
-    raw = box.fetch_raw(uid)
-    if not raw:
+    expected_norm = (imap_context._normalize_mid(expected_mid) or expected_mid).strip().lower()
+    if not expected_norm:
         return None
-    if expected_mid:
+    try:
+        box.select(clean, readonly=True)
+    except RuntimeError:
+        return None
+
+    uids: list[int] = []
+    search_fn = getattr(box, "search_mid", None)
+    if callable(search_fn):
+        raw_uids = search_fn(expected_mid.strip())
+        uids = sorted({int(u) for u in (raw_uids or ()) if int(u) > 0})
+    else:
+        conn = getattr(box, "conn", None)
+        uid_fn = getattr(conn, "uid", None)
+        if not callable(uid_fn):
+            return None
+        norm_mid = imap_context._normalize_mid(expected_mid) or expected_mid.strip()
+        quoted = imap_context._imap_quote(norm_mid)
+        if not quoted:
+            return None
+        typ, data = uid_fn("SEARCH", None, "HEADER", "Message-ID", quoted)
+        if typ == "OK":
+            uids = imap_context._parse_uid_list(data)
+        if not uids:
+            bare = imap_context._clean_imap_term(norm_mid, max_len=120)
+            if bare and " " not in bare and bare != quoted:
+                typ2, data2 = uid_fn("SEARCH", None, "HEADER", "Message-ID", bare)
+                if typ2 == "OK":
+                    uids = imap_context._parse_uid_list(data2)
+
+    for cand_uid in reversed(uids[-5:]):
+        try:
+            raw = box.fetch_raw(cand_uid)
+        except Exception as exc:
+            if _is_missing_uid_error(exc):
+                continue
+            raise
+        if not raw:
+            continue
         try:
             msg = features.parse_message(raw)
-            actual_mid = str(msg.get("Message-ID") or "").strip()
-            if actual_mid and actual_mid.lower() != expected_mid.strip().lower():
-                return None
+            actual_raw = str(msg.get("Message-ID") or "").strip()
+            actual_norm = (imap_context._normalize_mid(actual_raw) or actual_raw).strip().lower()
+            if actual_norm and actual_norm == expected_norm:
+                return raw
         except Exception:
+            continue
+    return None
+
+
+def _fetch_raw_peek_readonly(
+    box,
+    uidvalidity: int,
+    uid: int,
+    expected_mid: str,
+    *,
+    source_folder: str = "",
+    fallback_folders: tuple[str, ...] = (),
+) -> bytes | None:
+    """Strictly read-only EXAMINE + BODY.PEEK[] fetch across INBOX and safe quarantine folders."""
+    if box is None:
+        return None
+
+    selected_non_inbox = False
+
+    def _peek_inbox() -> bytes | None:
+        nonlocal selected_non_inbox
+        uv = box.select("INBOX", readonly=True)
+        selected_non_inbox = False
+        if uv and uidvalidity and int(uv) != int(uidvalidity):
             return None
+        try:
+            raw_bytes = box.fetch_raw(uid)
+        except Exception as exc:
+            if _is_missing_uid_error(exc):
+                return None
+            raise
+        if not raw_bytes:
+            return None
+        if expected_mid:
+            expected_norm = (imap_context._normalize_mid(expected_mid) or expected_mid).strip().lower()
+            try:
+                msg = features.parse_message(raw_bytes)
+                actual_raw = str(msg.get("Message-ID") or "").strip()
+                actual_norm = (imap_context._normalize_mid(actual_raw) or actual_raw).strip().lower()
+                if actual_norm and actual_norm != expected_norm:
+                    return None
+            except Exception:
+                return None
+        return raw_bytes
+
+    def _search_non_inbox(folder: str) -> bytes | None:
+        nonlocal selected_non_inbox
+        selected_non_inbox = True
+        return _search_folder_by_mid_readonly(box, folder, expected_mid)
+
+    src_clean = (source_folder or "").strip()
+    src_is_non_inbox = bool(src_clean and src_clean.upper() != "INBOX")
+
+    candidates: list[str] = []
+    seen_low: set[str] = set()
+    for folder in (src_clean, *fallback_folders):
+        clean = (folder or "").strip()
+        if not clean or clean.upper() == "INBOX":
+            continue
+        low = clean.lower()
+        if low in seen_low or _is_forbidden_readonly_folder(box, clean):
+            continue
+        seen_low.add(low)
+        candidates.append(clean)
+
+    raw: bytes | None = None
+    if src_is_non_inbox and expected_mid:
+        if not _is_forbidden_readonly_folder(box, src_clean):
+            raw = _search_non_inbox(src_clean)
+        if raw is None:
+            raw = _peek_inbox()
+        if raw is None:
+            for folder in candidates:
+                if folder.lower() == src_clean.lower():
+                    continue
+                raw = _search_non_inbox(folder)
+                if raw is not None:
+                    break
+    else:
+        raw = _peek_inbox()
+        if raw is None and expected_mid:
+            for folder in candidates:
+                raw = _search_non_inbox(folder)
+                if raw is not None:
+                    break
+
+    if selected_non_inbox:
+        with suppress(RuntimeError):
+            box.select("INBOX", readonly=True)
     return raw
 
 
@@ -599,9 +742,26 @@ def process_one_job(
     message_id = str(job.get("message_id") or "")
     hold_alert = bool(job.get("hold_alert"))
     payload = job.get("payload") if isinstance(job.get("payload"), dict) else {}
+    source_folder = str(payload.get("source_folder") or "").strip()
+    cfg_review = str(getattr(getattr(cfg, "folders", None), "review", "") or "").strip()
+    fallback_folders = tuple(
+        f for f in (
+            cfg_review,
+            policy.DEFAULT_QUARANTINE_FOLDER,
+            *sorted(policy.KNOWN_QUARANTINE_FOLDERS),
+        )
+        if f
+    )
 
     try:
-        raw = _fetch_raw_peek_readonly(box, uidvalidity, uid, message_id)
+        raw = _fetch_raw_peek_readonly(
+            box,
+            uidvalidity,
+            uid,
+            message_id,
+            source_folder=source_folder,
+            fallback_folders=fallback_folders,
+        )
         if raw is None:
             with _pg_tx(db), db.cursor() as cur:
                 cur.execute(

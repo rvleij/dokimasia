@@ -1774,6 +1774,125 @@ class RunInvestigationLoopTests(unittest.TestCase):
         self.assertIs(payload["signals"]["facts"]["freemail"], False)
         self.assertEqual(payload["signals"]["facts"]["registrable_domain"], "github.com")
         self.assertIs(payload["facts"]["freemail"], False)
+        self.assertNotIn("source_folder", payload)
+
+        payload_q = investigator_worker.build_job_payload(
+            facts={"from_addr": "phish@bad.example", "registrable_domain": "bad.example"},
+            auth={"dmarc": "fail"},
+            signals={"floor": "suspicious"},
+            verdict=classify.Verdict(verdict="phishing", confidence=0.95),
+            decision=policy.Decision(action="flag_and_move", level=3),
+            source_folder="AI Quarantine",
+        )
+        self.assertEqual(payload_q["source_folder"], "AI Quarantine")
+
+
+class InvestigatorWorkerQuarantineFetchTests(unittest.TestCase):
+    @staticmethod
+    def _raw_mail(mid: str, subject: str = "Phishing lure") -> bytes:
+        return (
+            f"From: Attacker <phish@bad.example>\r\n"
+            f"To: alice@example.org\r\n"
+            f"Subject: {subject}\r\n"
+            f"Message-ID: {mid}\r\n"
+            f"\r\n"
+            f"Verify your account.\r\n"
+        ).encode("utf-8")
+
+    def _folder_box(self, folders: dict[str, dict[int, bytes]], *, uv: int = 777):
+        class _FolderConn:
+            def __init__(self, parent):
+                self.parent = parent
+
+            def uid(self, cmd, *args):
+                if cmd.upper() != "SEARCH":
+                    return "OK", [b""]
+                # SEARCH None HEADER Message-ID <val>
+                target_mid = str(args[-1]).strip().strip('"').lower()
+                hits = []
+                for f_uid, raw in self.parent.folders.get(self.parent.selected, {}).items():
+                    if f"message-id: {target_mid}".encode() in raw.lower():
+                        hits.append(str(f_uid))
+                return "OK", [" ".join(hits).encode()] if hits else [b""]
+
+        class _FolderBox:
+            def __init__(self):
+                self.folders = {k: dict(v) for k, v in folders.items()}
+                self.selected = "INBOX"
+                self.select_calls: list[tuple[str, bool]] = []
+                self.conn = _FolderConn(self)
+
+            def select(self, folder: str, readonly: bool = False) -> int:
+                self.select_calls.append((folder, readonly))
+                if folder not in self.folders:
+                    raise RuntimeError(f"SELECT {folder} failed: NO")
+                self.selected = folder
+                return uv
+
+            def fetch_raw(self, uid: int) -> bytes:
+                cur = self.folders.get(self.selected, {})
+                if uid not in cur:
+                    raise RuntimeError(f"FETCH {uid} returned no body")
+                return cur[uid]
+
+        return _FolderBox()
+
+    def test_fetch_raw_peek_readonly_finds_quarantined_mail_and_restores_readonly_inbox(self):
+        from dokimasia import investigator_worker
+        mid = "<q-80-1@bad.example>"
+        raw = self._raw_mail(mid)
+        box = self._folder_box({"INBOX": {}, "AI Quarantine": {501: raw}})
+
+        got = investigator_worker._fetch_raw_peek_readonly(
+            box, 777, 101, mid, source_folder="AI Quarantine", fallback_folders=("AI Quarantine",),
+        )
+        self.assertEqual(got, raw)
+        self.assertTrue(all(ro for _f, ro in box.select_calls), box.select_calls)
+        self.assertEqual(box.selected, "INBOX")
+
+        # Fallback path when source_folder was omitted (moved between enqueue & claim).
+        box2 = self._folder_box({"INBOX": {}, "AI Quarantine": {502: raw}})
+        got2 = investigator_worker._fetch_raw_peek_readonly(
+            box2, 777, 101, mid, source_folder="", fallback_folders=("AI Quarantine", "AI Reviewed"),
+        )
+        self.assertEqual(got2, raw)
+        self.assertTrue(all(ro for _f, ro in box2.select_calls), box2.select_calls)
+        self.assertEqual(box2.selected, "INBOX")
+
+    def test_fetch_raw_peek_readonly_returns_none_when_missing_everywhere(self):
+        from dokimasia import investigator_worker
+        box = self._folder_box({"INBOX": {}, "AI Quarantine": {}})
+        got = investigator_worker._fetch_raw_peek_readonly(
+            box, 777, 101, "<missing@bad.example>", fallback_folders=("AI Quarantine",),
+        )
+        self.assertIsNone(got)
+        self.assertTrue(all(ro for _f, ro in box.select_calls), box.select_calls)
+
+    def test_fetch_raw_peek_readonly_refuses_forbidden_folders(self):
+        from dokimasia import investigator_worker
+        mid = "<trash-80@bad.example>"
+        raw = self._raw_mail(mid)
+        box = self._folder_box({"INBOX": {}, "Trash": {9: raw}, "Junk": {10: raw}, "Spam": {11: raw}})
+        got = investigator_worker._fetch_raw_peek_readonly(
+            box, 777, 101, mid, source_folder="Trash", fallback_folders=("Junk", "Spam"),
+        )
+        self.assertIsNone(got)
+        selected_folders = [f for f, _ in box.select_calls]
+        for forbidden in ("Trash", "Junk", "Spam"):
+            self.assertNotIn(forbidden, selected_folders)
+
+    def test_fetch_raw_peek_readonly_propagates_network_errors(self):
+        from dokimasia import investigator_worker
+        box = self._folder_box({"INBOX": {}})
+
+        def drop_conn(_uid):
+            raise OSError("connection reset by peer")
+
+        box.fetch_raw = drop_conn
+        with self.assertRaises(OSError):
+            investigator_worker._fetch_raw_peek_readonly(
+                box, 777, 101, "<net@bad.example>", fallback_folders=("AI Quarantine",),
+            )
 
 
 if __name__ == "__main__":
