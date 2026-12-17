@@ -690,6 +690,27 @@ class AiBrandDomainMismatchTests(unittest.TestCase):
         )
         self.assertEqual(assessment_dirty["evidence"], ["afzenderdomein past niet bij geclaimd merk 'Zalando Evil'"])
 
+        from dokimasia.config import _escalation
+        esc, esc_reasons = E.should_escalate(
+            msg={},
+            facts={"from_addr": "sender@gmail.com", "freemail": True},
+            verdict=verdict_dirty,
+            auth={},
+            history_hits=0,
+            sent_to=0,
+            cfg=_escalation({"enabled": True}),
+            body="Reply to confirm",
+            links=[],
+            attachments=[],
+            own_domain="example.org",
+            personal_score=0,
+        )
+        self.assertTrue(esc)
+        self.assertIn(
+            "onbekende vrije-mail-afzender claimt organisatie 'Zalando Evil'",
+            esc_reasons,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

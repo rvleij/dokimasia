@@ -1399,6 +1399,8 @@ class Phase2IntegrationPgTests(DecisionFixture, unittest.TestCase):
             enqueue_investigator=main._enqueue_human_investigation,
         )
         self.assertEqual(applied["applied"], 1)
+        self.assertEqual(box.selected, "INBOX")
+        self.assertEqual(box.select_calls[-1], ("INBOX", True))
         job = investigator_worker.claim_next_job(self.store.db, self.mailbox)
         self.assertIsNotNone(job)
         self.assertEqual((job["payload"] or {}).get("source_folder"), "AI Quarantine")
@@ -1421,7 +1423,7 @@ class Phase2IntegrationPgTests(DecisionFixture, unittest.TestCase):
         raw = _make_mail(133, message_id="<p2-133@manual-spam.example>")
         self.store.set_uidvalidity(self.mailbox, 777)
         with self.store.db.cursor() as cur:
-            cur.execute("DELETE FROM dokimasia.card_action WHERE nonce = 'nonce-deep-80-spam'")
+            cur.execute("DELETE FROM dokimasia.card_action WHERE nonce IN ('nonce-deep-80-spam', 'nonce-deep-80-spam-sub')")
             cur.execute(
                 "INSERT INTO dokimasia.mailbox(addr, owner) VALUES (%s, 'user') ON CONFLICT DO NOTHING",
                 (self.mailbox,),
@@ -1439,9 +1441,12 @@ class Phase2IntegrationPgTests(DecisionFixture, unittest.TestCase):
             cur.execute(
                 """INSERT INTO dokimasia.card_action
                    (nonce, action, mailbox, addr, mid, source_folder, uid, uidvalidity, minted_at, used_at, result)
-                   VALUES ('nonce-deep-80-spam', 'deep_investigate', %s, 'phish@manual-spam.example',
-                           '<p2-133@manual-spam.example>', 'Configured Spam', 133, 777, now(), now(), 'wacht')""",
-                (self.mailbox,),
+                   VALUES
+                   ('nonce-deep-80-spam', 'deep_investigate', %s, 'phish@manual-spam.example',
+                    '<p2-133@manual-spam.example>', 'Configured Spam', 133, 777, now(), now(), 'wacht'),
+                   ('nonce-deep-80-spam-sub', 'deep_investigate', %s, 'phish@manual-spam.example',
+                    '<p2-133@manual-spam.example>', 'Configured Spam/Sub', 133, 777, now(), now(), 'wacht')""",
+                (self.mailbox, self.mailbox),
             )
 
         box = _RealProtocolBox({133: raw}, uidvalidity=777)
@@ -1453,8 +1458,10 @@ class Phase2IntegrationPgTests(DecisionFixture, unittest.TestCase):
             cfg=custom_cfg,
             enqueue_investigator=main._enqueue_human_investigation,
         )
-        self.assertEqual(applied["applied"], 1)
-        self.assertNotIn("Configured Spam", [f for f, _ in getattr(box, "select_calls", [])])
+        self.assertEqual(applied["applied"], 2)
+        selected = [f for f, _ in getattr(box, "select_calls", [])]
+        self.assertNotIn("Configured Spam", selected)
+        self.assertNotIn("Configured Spam/Sub", selected)
         job = investigator_worker.claim_next_job(self.store.db, self.mailbox)
         self.assertIsNotNone(job)
         self.assertNotIn("source_folder", job["payload"] or {})

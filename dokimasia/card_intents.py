@@ -872,14 +872,24 @@ def _deep_investigate(
                     pass
         else:
             forbidden_spam.add(raw_cfg_spam.lower())
+    norm_source = source.strip().strip('"').strip()
+    low_source = norm_source.lower()
+    norm_forbidden_spam = {
+        str(f).strip().strip('"').strip().lower()
+        for f in forbidden_spam
+        if str(f or "").strip().strip('"').strip()
+    }
     source_forbidden = (
-        source.upper() != "INBOX"
+        norm_source.upper() != "INBOX"
         and (
-            source.strip().strip('"').strip().lower() in forbidden_spam
-            or actions.is_forbidden_folder(source, box=box)
+            any(
+                low_source == f or low_source.startswith(f + "/") or low_source.startswith(f + ".")
+                for f in norm_forbidden_spam
+            )
+            or actions.is_forbidden_folder(norm_source, box=box)
         )
     )
-    safe_source_folder = "" if source_forbidden else source
+    safe_source_folder = "" if source_forbidden else norm_source
 
     with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
         cur.execute("SELECT to_regclass('dokimasia.investigator_job') IS NOT NULL AS ok")
@@ -911,6 +921,7 @@ def _deep_investigate(
     refs = ()
     subj_key = features.subject_key(facts["subject"])
     if not source_forbidden:
+        selected_non_inbox = norm_source.upper() != "INBOX" and box is not None
         try:
             found = _locate(box, row, source)
             if found:
@@ -932,6 +943,12 @@ def _deep_investigate(
             raise
         except Exception as exc:
             log.debug("deep_investigate raw peek fallback (%s)", type(exc).__name__)
+        finally:
+            if selected_non_inbox:
+                try:
+                    box.select("INBOX", readonly=True)
+                except Exception:
+                    pass
 
     ev = {}
     raw_ev = mail_row.get("decision_evidence")

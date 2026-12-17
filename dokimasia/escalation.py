@@ -46,6 +46,17 @@ from .features import _words, bulk_reason
 from .signals import DEV_TEXTS
 from . import policy
 
+
+def _clean_claimed_org(verdict) -> str:
+    """Strip invisible/BiDi Cf characters and collapse whitespace in model-reported claimed_org."""
+    raw = str(getattr(verdict, "claimed_org", "") or "")
+    return re.sub(
+        r"\s+",
+        " ",
+        "".join(ch for ch in raw if unicodedata.category(ch) != "Cf"),
+    ).strip()[:80].strip()
+
+
 # Local-parts built from a role word: the address itself is the campaign's signature.
 # dixonjane.executivesearch@, careerpathways78@, career.dicksonesther@ — three funnels, one shape.
 ROLE_WORDS = frozenset({
@@ -585,12 +596,7 @@ def assess_contact(*, signals: dict, verdict, body: str, links, attachments,
         evidence.append('verwijst door naar een externe dienst of specialist')
     if 'off_channel' in intent and not routine:
         evidence.append('vraagt om overstap naar een ander communicatiekanaal')
-    raw_claimed_org = str(getattr(verdict, 'claimed_org', '') or '')
-    claimed_org = re.sub(
-        r"\s+",
-        " ",
-        "".join(ch for ch in raw_claimed_org if unicodedata.category(ch) != "Cf"),
-    ).strip()[:80].strip()
+    claimed_org = _clean_claimed_org(verdict)
     sender_facts = facts or signals.get('facts') or {}
     freemail_org_claim = bool(claimed_org and sender_facts.get('freemail') and not routine
                               and (signals.get('first_contact') or signals.get('new_sender')))
@@ -806,7 +812,7 @@ def should_escalate(*, msg, facts: dict, verdict, auth: dict, history_hits: int,
     if personal_score is not None:
         score = personal_score
     asks = getattr(verdict, "asks_for", None) or {}
-    claimed_org = (getattr(verdict, "claimed_org", "") or "").strip()
+    claimed_org = _clean_claimed_org(verdict)
     referral_pitch = bool(asks.get("third_party_referral"))
     freemail_org = bool(claimed_org and facts.get("freemail"))
     if score == 0 and not referral_pitch and not freemail_org:

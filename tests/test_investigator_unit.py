@@ -1882,6 +1882,46 @@ class InvestigatorWorkerQuarantineFetchTests(unittest.TestCase):
         for forbidden in ("Trash", "Junk", "Spam"):
             self.assertNotIn(forbidden, selected_folders)
 
+    def test_fetch_raw_peek_readonly_refuses_configured_spam_subfolders(self):
+        from dokimasia import investigator_worker
+        mid = "<cfgspam-sub-80@bad.example>"
+        raw = self._raw_mail(mid)
+        box = self._folder_box({
+            "INBOX": {},
+            "Configured Spam/Sub": {12: raw},
+            "Configured Spam.Child": {13: raw},
+            "Configured Spam Archive": {},
+        })
+        extra = ("Configured Spam",)
+        self.assertTrue(
+            investigator_worker._is_forbidden_readonly_folder(
+                box, "Configured Spam/Sub", extra_forbidden=extra
+            )
+        )
+        self.assertTrue(
+            investigator_worker._is_forbidden_readonly_folder(
+                box, "Configured Spam.Child", extra_forbidden=extra
+            )
+        )
+        self.assertFalse(
+            investigator_worker._is_forbidden_readonly_folder(
+                box, "Configured Spam Archive", extra_forbidden=extra
+            )
+        )
+        got = investigator_worker._fetch_raw_peek_readonly(
+            box,
+            777,
+            101,
+            mid,
+            source_folder="Configured Spam/Sub",
+            fallback_folders=("Configured Spam.Child",),
+            extra_forbidden=extra,
+        )
+        self.assertIsNone(got)
+        selected_folders = [f for f, _ in box.select_calls]
+        self.assertNotIn("Configured Spam/Sub", selected_folders)
+        self.assertNotIn("Configured Spam.Child", selected_folders)
+
     def test_fetch_raw_peek_readonly_propagates_network_errors(self):
         from dokimasia import investigator_worker
         box = self._folder_box({"INBOX": {}})

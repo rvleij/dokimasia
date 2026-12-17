@@ -603,7 +603,15 @@ def _is_forbidden_readonly_folder(
     if not clean:
         return True
     low = clean.lower()
-    if low in FORBIDDEN_TARGETS or low in {str(f).strip().lower() for f in extra_forbidden if f}:
+    norm_extra = {
+        str(f).strip().strip('"').strip().lower()
+        for f in extra_forbidden
+        if str(f or "").strip().strip('"').strip()
+    }
+    if low in FORBIDDEN_TARGETS or any(
+        low == f or low.startswith(f + "/") or low.startswith(f + ".")
+        for f in norm_extra
+    ):
         return True
     return imap_context.is_forbidden_folder(clean, box=box)
 
