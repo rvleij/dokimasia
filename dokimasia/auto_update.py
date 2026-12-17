@@ -1651,7 +1651,7 @@ def _check_watch_lock_free() -> None:
     if not wlock.exists():
         return
     try:
-        with wlock.open("r") as fh:
+        with wlock.open("r+") as fh:
             fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
             fcntl.flock(fh, fcntl.LOCK_UN)
     except BlockingIOError as exc:
