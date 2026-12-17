@@ -249,9 +249,12 @@ mailboxes = ["alice"]
             self.assertEqual(dict((k.lower(), v) for k, v in hdrs)["location"], "/login")
             self.assertEqual(req("GET", "/__p0/scope")[0], 401)
 
-            # GET /login issues login CSRF cookie
+            # GET /login issues login CSRF cookie and Referrer-Policy: same-origin (never no-referrer)
             st, hdrs, body = req("GET", "/login")
             self.assertEqual(st, 200)
+            login_hdrs = {k.lower(): v for k, v in hdrs}
+            self.assertEqual(login_hdrs.get("referrer-policy"), "same-origin")
+            self.assertNotEqual(login_hdrs.get("referrer-policy"), "no-referrer")
             login_csrf = _extract_set_cookie(hdrs, "dokimasia-login-csrf")
             self.assertTrue(login_csrf)
             self.assertIn(login_csrf, body)
@@ -268,6 +271,14 @@ mailboxes = ["alice"]
             self.assertEqual(st, 403)
             self.assertIn("Choice rejected", err_body)
             self.assertNotIn("Keuze geweigerd", err_body)
+
+            # Origin: null or missing Origin on POST /login is rejected (403) even with valid login CSRF
+            no_origin_hdrs = {k: v for k, v in form_hdrs.items() if k != "Origin"}
+            for bad_orig_hdrs in ({**form_hdrs, "Origin": "null"}, no_origin_hdrs):
+                st, _, err_body = req("POST", "/login", body=form_ok, headers=bad_orig_hdrs)
+                self.assertEqual(st, 403)
+                self.assertIn("Choice rejected", err_body)
+                self.assertNotIn("Keuze geweigerd", err_body)
 
             # Missing/bad login CSRF is rejected (403) with localized heading
             st, _, err_body = req("POST", "/login", body=form_ok, headers={**form_hdrs, "Cookie": ""})
@@ -300,7 +311,7 @@ mailboxes = ["alice"]
             session_tok = _extract_set_cookie(hdrs, "dokimasia-session")
             self.assertTrue(session_tok)
 
-            # POST /iban-receipts/1 rejects bad origin and bad CSRF with localized pages
+            # POST /iban-receipts/1 rejects bad origin and bad CSRF (even with Origin: null) with localized pages
             iban_form = urllib.parse.urlencode({"action": "anchor", "csrf": "bad"})
             for lang, title_exp, origin_exp, csrf_exp in (
                 ("en", "Choice rejected", "origin of this request is not allowed", "form security check failed"),
@@ -313,12 +324,16 @@ mailboxes = ["alice"]
                 }
                 st_o, _, body_o = req("POST", "/iban-receipts/1", body=iban_form, headers={**iban_hdrs, "Origin": "https://evil.example"})
                 st_c, _, body_c = req("POST", "/iban-receipts/1", body=iban_form, headers={**iban_hdrs, "Origin": origin})
+                st_n, _, body_n = req("POST", "/iban-receipts/1", body=iban_form, headers={**iban_hdrs, "Origin": "null"})
                 self.assertEqual(st_o, 403)
                 self.assertIn(title_exp, body_o)
                 self.assertIn(origin_exp, body_o)
                 self.assertEqual(st_c, 403)
                 self.assertIn(title_exp, body_c)
                 self.assertIn(csrf_exp, body_c)
+                self.assertEqual(st_n, 403)
+                self.assertIn(title_exp, body_n)
+                self.assertIn(csrf_exp, body_n)
 
             # Authenticated GET /__p0/scope and GET / succeed with session cookie
             st, _, body = req("GET", "/__p0/scope", headers={"Cookie": f"dokimasia-session={session_tok}"})
@@ -337,8 +352,10 @@ mailboxes = ["alice"]
             bad_tok = session_tok[:-1] + ("0" if session_tok[-1] != "0" else "1")
             self.assertEqual(req("GET", "/__p0/scope", headers={"Cookie": f"dokimasia-session={bad_tok}"})[0], 401)
 
-            # POST /logout rejects cross-origin (403) and clears cookie on same-origin (303)
+            # POST /logout rejects cross-origin, Origin: null, and missing Origin (403); clears cookie on same-origin (303)
             self.assertEqual(req("POST", "/logout", headers={"Origin": "https://evil.example"})[0], 403)
+            self.assertEqual(req("POST", "/logout", headers={"Origin": "null"})[0], 403)
+            self.assertEqual(req("POST", "/logout")[0], 403)
             st, hdrs, _ = req("POST", "/logout", headers={"Origin": origin})
             self.assertEqual(st, 303)
             self.assertTrue(any("dokimasia-session=;" in v and "Max-Age=0" in v for k, v in hdrs if k.lower() == "set-cookie"))
@@ -613,6 +630,94 @@ auth_mode = "disabled"
         self.assertTrue(decision_csrf.valid(key, principal, h, tok, now=1010, secure=False))
         # Secure mode rejects non-__Host cookie
         self.assertFalse(decision_csrf.valid(key, principal, h, tok, now=1010, secure=True))
+
+    def test_normalize_origin_and_active_p0_origin_canonicalization(self):
+        cases = (
+            ("https://Guard.Example.ORG:443/", "https://guard.example.org"),
+            ("http://192.168.1.50:80", "http://192.168.1.50"),
+            ("http://192.168.1.50:8793", "http://192.168.1.50:8793"),
+            ("https://guard.example.org:8443", "https://guard.example.org:8443"),
+            ("http://guard.example.org:443", "http://guard.example.org:443"),
+            ("https://guard.example.org:80", "https://guard.example.org:80"),
+            ("http://[::1]:80", "http://[::1]"),
+            ("http://[2001:DB8::1]:8793", "http://[2001:db8::1]:8793"),
+            ("", ""),
+            ("ftp://example.org", ""),
+            ("http://user:pass@example.org", ""),
+            ("http://example.org:0", ""),
+            ("http://example.org:99999", ""),
+            ("http://example.org:abc", ""),
+            ("http://example.org/ bad", ""),
+            ("http://example.org\n", ""),
+        )
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(card_server._normalize_origin(raw), expected)
+
+        # public_url canonicalization in _active_p0_origin() and exact Origin comparison in _origin_ok()
+        inst_path = self._write_instance(
+            """
+[portal]
+enabled = true
+bind = "127.0.0.1"
+auth_mode = "basic_session"
+
+[portal.principals.alice]
+login = "alice"
+password_hash_env = "ACME_PW_ALICE"
+mailboxes = ["alice"]
+""",
+            public_url="https://Guard.Example.ORG:443/",
+        )
+        self.secrets_file.write_text(
+            "DOKIMASIA_CARD_SECRET=0123456789abcdef0123456789abcdef\n"
+            f"ACME_PW_ALICE={hash_password('alice-secret-pw', n=1024)}\n",
+            encoding="utf-8",
+        )
+        with patch.dict(os.environ, {instance.INSTANCE_CONFIG_ENV: str(inst_path)}, clear=True):
+            self.assertEqual(card_server._active_p0_origin(), "https://guard.example.org")
+            handler = card_server.CardHandler.__new__(card_server.CardHandler)
+            hdr_ok = Message()
+            hdr_ok["Origin"] = "https://guard.example.org"
+            handler.headers = hdr_ok
+            self.assertTrue(handler._origin_ok(allow_missing=False))
+
+            hdr_unnorm = Message()
+            hdr_unnorm["Origin"] = "https://Guard.Example.ORG:443"
+            handler.headers = hdr_unnorm
+            self.assertFalse(handler._origin_ok(allow_missing=False))
+
+        # Host-header fallback when public_url is empty under basic_session
+        lan_path = self._write_instance(
+            """
+[portal]
+enabled = true
+bind = "0.0.0.0"
+auth_mode = "basic_session"
+
+[portal.principals.alice]
+login = "alice"
+password_hash_env = "ACME_PW_ALICE"
+mailboxes = ["alice"]
+""",
+            public_url="",
+        )
+        with patch.dict(os.environ, {instance.INSTANCE_CONFIG_ENV: str(lan_path)}, clear=True):
+            handler = card_server.CardHandler.__new__(card_server.CardHandler)
+            for host_val, origin_val, expected_ok in (
+                ("LocalHost:80", "http://localhost", True),
+                ("[::1]:8793", "http://[::1]:8793", True),
+                ("127.0.0.1/evil", "http://127.0.0.1/evil", False),
+                ("127.0.0.1/evil", "http://127.0.0.1", False),
+                ("127.0.0.1:99999", "http://127.0.0.1:99999", False),
+                ("127.0.0.1:99999", "", False),
+            ):
+                with self.subTest(host=host_val, origin=origin_val):
+                    h = Message()
+                    h["Host"] = host_val
+                    h["Origin"] = origin_val
+                    handler.headers = h
+                    self.assertEqual(handler._origin_ok(allow_missing=False), expected_ok)
 
 
 if __name__ == "__main__":
