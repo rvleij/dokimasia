@@ -22,11 +22,14 @@ Every pull request must preserve Dokimasia's foundational safety boundaries:
 
 ## Development Setup
 
+Open pull requests for features and bugfixes against **`dev`** (docs-only updates and urgent security hotfixes may target `main`).
+
 ```bash
-# 1. Clone and create a feature branch
+# 1. Clone and create a feature branch off dev
 git clone https://github.com/rvleij/dokimasia.git
 cd dokimasia
-git checkout -b feat/my-change
+git fetch origin dev
+git checkout -b feat/my-change origin/dev
 
 # 2. Run fast unit tests (no PostgreSQL required)
 python3 -m unittest discover -s tests -t .

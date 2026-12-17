@@ -85,6 +85,9 @@ class PackagingAndExamplesTests(unittest.TestCase):
         self.assertIn("tests/test_release_image_contract.py", ci_text)
         ci_code = "\n".join(ln for ln in ci_text.splitlines() if not ln.lstrip().startswith("#"))
         self.assertNotIn("pull_request_target", ci_code)
+        self.assertEqual(ci_code.count("branches: [main, dev]"), 2)
+        self.assertIn("github.base_ref != 'dev'", ci_code)
+        self.assertIn("github.ref != 'refs/heads/dev'", ci_code)
         self.assertIn("cp .env.example .env", ci_text)
         self.assertIn("--profile attachments", ci_text)
         self.assertIn("trivy-action@", ci_text)
@@ -92,6 +95,8 @@ class PackagingAndExamplesTests(unittest.TestCase):
 
         rel_text = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         rel_code = "\n".join(ln for ln in rel_text.splitlines() if not ln.lstrip().startswith("#"))
+        self.assertIn("branches: [main]", rel_code)
+        self.assertNotIn("branches: [main, dev]", rel_code)
         self.assertIn("ubuntu-24.04-arm", rel_text)
         self.assertIn("docker buildx imagetools create", rel_text)
         self.assertIn("push-by-digest=true", rel_text)
