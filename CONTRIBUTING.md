@@ -37,7 +37,8 @@ python3 -m unittest discover -s tests -t .
 # 3. Run the full isolated PostgreSQL + pgvector test suite (requires Docker)
 python3 scripts/test_disposable_pg.py
 
-# 4. Run privacy/secrets audit & detection pack validation
+# 4. Run Ruff lints, privacy/secrets audit & detection pack validation
+ruff check dokimasia scripts tests
 python3 scripts/oss_privacy_audit.py --strict-export
 python3 scripts/validate_detection_packs.py --json
 ```

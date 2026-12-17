@@ -16,7 +16,7 @@ The bundled Mozilla Public Suffix List (sourced verbatim from `/usr/share/public
 
 ## Per-Correspondent Arrival Anomalies
 
-Only successfully classified messages with a valid `Message-ID` contribute to arrival statistics (duplicates, errors, and skipped messages are excluded, and arrival time comes from first observation rather than the sender's `Date` header).
+Only successfully classified messages with a valid `Message-ID` contribute to arrival statistics (duplicates, errors, and skipped messages are excluded). On live incoming mail, arrival time comes from first observation rather than the sender's `Date` header; during historical `INBOX` catch-up slices, arrival time uses the message's `Date` header clamped to `<= now` so older mail never inflates current-hour bursts.
 
 For each exact mailbox and correspondent, current rolling hour, day, and week counts are compared against a historical baseline ending 24 hours earlier (looking back up to 28 days, using only complete observed baseline windows rather than fabricated zeros):
 
@@ -30,7 +30,7 @@ Arrival-volume anomalies can raise a warning floor only to `review` — never to
 
 Dokimasia also detects **subscription-bombing / email-bombing floods** designed to bury genuine bank, MFA, or account-takeover alerts under sudden waves of confirmation signups — without false-triggering on legitimate company or family message threads:
 
-- **Distinct domains & exclusions:** Scans classified arrivals in the mailbox over a rolling **15-minute window** (up to 500 recent messages, including the current arrival), **excluding** established two-way contacts and reply turns (`In-Reply-To` or `Re:`/`Aw:`/`Antw:`/`Sv:` subjects). Grouping by **registrable sender domain** collapses bursts from a single company or consumer provider cleanly.
+- **Distinct domains & exclusions:** Scans classified arrivals in the mailbox over a rolling **15-minute window** (up to 500 recent messages, including the current arrival), **excluding** established two-way contacts, reply turns (`In-Reply-To` or `Re:`/`Aw:`/`Antw:`/`Sv:` subjects), and historical `INBOX` catch-up slices (catch-up bypasses live flood detection completely so backlog triage never triggers false flood alerts). Grouping by **registrable sender domain** collapses bursts from a single company or consumer provider cleanly.
 - **Corroborated adaptive trigger (primary):**
   - Adaptive threshold: `max(adaptive_floor, 5.0 × baseline_p95_15m)`, where each mailbox's normal 15-minute pace comes from its 90-day learned baseline, and `adaptive_floor` is **12** for low-volume or personal mailboxes and **25** for high-cold support or billing mailboxes (or baseline `p95 > 2.0`).
   - **Corroboration requirement:** At least **50%** (and at least **8** distinct domains) of the surge must carry bulk, mailing-list, automated signup (`noreply`/`newsletter`/`welcome`/`confirm`), or multilingual signup/confirmation cues — never raw volume alone.

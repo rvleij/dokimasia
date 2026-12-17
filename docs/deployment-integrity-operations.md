@@ -14,7 +14,9 @@ The `deployment-expected.json` file and `deployment-expected-history.jsonl` jour
 
 All write commands validate `--expect-image-id sha256:<64 hex>` and `--expect-container-id <64 hex>` (including previews) and refuse stale targets by checking immutable container identities both before and after persistence.
 
-All release lifecycle commands share the same cooperative lock (`watch.lock`, overridden via `DOKIMASIA_DEPLOY_LOCK` for offline tests) as `deploy-watch`. Holding the shared lock serializes authorized updates; never start competing rollouts or run manual Docker lifecycle changes during an attested cutover. An interrupted state write surfaces loudly as a history mismatch rather than repairing silently — inspect evidence and reconcile explicitly.
+All release lifecycle commands share the same cooperative lock (`watch.lock`, overridden via `DOKIMASIA_DEPLOY_LOCK` for offline tests) as `deploy-watch`. Holding the shared lock serializes authorized updates; never start competing rollouts or run manual Docker lifecycle changes during an attested cutover. Release and expectation CLIs (`dokimasia-deploy.py`, `dokimasia-release.py`, `dokimasia-expected-state.py`, plus `auto_update._check_watch_lock_free()`) open `watch.lock` read-write (`'r+'`) and `dokimasia-deploy-watch.py` opens it append-write (`'a'`) for direct NFSv4 (`local_lock=none`) `LOCK_EX` compatibility, so `watch.lock` must remain writable by the operator/updater UID (`10001`). An interrupted state write surfaces loudly as a history mismatch rather than repairing silently — inspect evidence and reconcile explicitly.
+
+> **Operational alert hygiene:** When `[features].virustotal = true`, transient `minute_limit` pacing stays silent, three consecutive API failures open a 5-minute circuit breaker, brief HTTP `429` responses soft-pause 120 s, and `ops` alerts fire only on `day_limit`/`month_limit`, sustained `429`s (`>= 2` over `>= 10 m`), or sustained outages (`>= 5` failures over `>= 15 m`). Technical Matrix warnings include instance-timezone timestamps and allowlist-sanitized triggering events without leaking untrusted mail content.
 
 ## Uniform Release Policy
 

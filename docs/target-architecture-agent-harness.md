@@ -58,7 +58,7 @@ flowchart TD
     FastLLM --> Gate{"Doubt / Pivot Gate (~5-15% of mail)"}
 
     Gate -->|"High-Conf Safe, No Pivot, No Floor"| FastSafe["Done Safe (<1-2s)"]
-    Gate -->|"High-Risk Hit (suspicious / phishing / hard)"| Immediate["Immediate Flag/Move (INBOX Protected) + Queue Async Enrichment"]
+    Gate -->|"High-Risk Hit (suspicious flag / phishing move)"| Immediate["Immediate Flag/Move (INBOX Protected) + Queue Async Enrichment"]
     Gate -->|"Uncertain (review OR low-conf safe <0.85 OR Pivot)"| Hold["Hold Alert + Queue Background Investigation"]
 
     Immediate --> Worker["Background Investigator ([investigator_llm])"]
@@ -75,10 +75,10 @@ flowchart TD
     Worker <--> ToolBelt
     Worker --> Contract["Deterministic Lowering & Provenance Safeguards"]
 
-    Contract -->|"Upgrade (Confidence >= 0.75)"| OutboxUp["Queue Conditional Outbox: Flag/Move + Alert w/ Reasoning"]
+    Contract -->|"Upgrade (e.g. -> phishing, Conf >= 0.75)"| OutboxUp["Queue Outbox: Owned-Flag Upgrade/Move + Alert"]
     Contract -->|"Proven Soft Clear (e.g. Sent Solicitation Proof)"| OutboxSoft["Quiet Clear in INBOX + Portal Investigations Log"]
     Contract -->|"Verified New Unanchored IBAN (Official HTTPS Match)"| OutboxIban["Clear INBOX Flag + Non-Blocking 1-Click IBAN Pin Receipt"]
-    Contract -->|"Hard Floor, Changed IBAN, or Unresolved Doubt"| OutboxHuman["Keep Warning + Portal Decision Card w/ Evidence"]
+    Contract -->|"Hard Floor, Changed IBAN, Confirmed Suspicious, or Unresolved Doubt"| OutboxHuman["Keep INBOX Warning + Portal Decision Card"]
 
     OutboxUp --> DaemonExec["Single-Writer Mailbox Worker (Conditional Execution)"]
     OutboxSoft --> DaemonExec
@@ -88,7 +88,7 @@ flowchart TD
 
 ### Core Guardrails
 
-1. **Single IMAP Writer per Mailbox:** Only a mailbox's own dedicated worker modifies IMAP flags or moves mail, using conditional checks. Background investigation and 180-day backfill sessions open strictly read-only `EXAMINE` + `BODY.PEEK[]` connections, never set `\Seen`, never overwrite human `\Flagged`, skip `Trash`/`Junk`, and never auto-move mail to `Junk`.
+1. **Single IMAP Writer per Mailbox:** Only a mailbox's own dedicated worker modifies IMAP flags or moves mail, using conditional CONDSTORE checks (`UNCHANGEDSINCE`, including clean `profile_unflag` removal of stale colour/keyword bits on Dokimasia-owned upgrades and aborting if human `\Seen` or unflag occurs mid-upgrade). Confirmed `suspicious` remains flagged orange in `INBOX` (`keep_human`), while unread Dokimasia-owned mail upgraded to `phishing` moves to `AI Quarantine`. Background investigation and 180-day backfill sessions open strictly read-only `EXAMINE` + `BODY.PEEK[]` connections, never set `\Seen`, never overwrite human `\Flagged`, skip `Trash`/`Junk`, and never auto-move mail to `Junk`.
 2. **Never Follow Email URLs:** Opt-in web lookup only queries configured search APIs or fetches **canonical public HTTPS pages** on the authenticated sender's own domain (no raw email URLs, no tracking query strings, strict SSRF protection blocking private/loopback/link-local/metadata IPs, IP-pinned TCP+TLS, tight size/timeout/redirect caps).
 3. **Deterministic Authority Over Verdict Lowering:**
    - **Untouchable hard floors:** Elevated multi-signal threats, DMARC failure on brand or known domains, domain or image OCR lookalikes, punycode spoofing, misleading link text, OpenPhish/VirusTotal hits, confirmed spam history, newly registered domains, active attachment content, hidden-HTML/prompt-injection directives, and **changed IBANs** against a verified payment anchor can never be lowered.
