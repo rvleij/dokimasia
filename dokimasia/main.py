@@ -374,7 +374,7 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
     if gaps:
         log.warning('attachment payment coverage incomplete: %s',
                     ','.join(r['status'] for r in gaps))
-    links = features.extract_links(msg, cfg.limits.max_links)
+    links = features.extract_links(msg, cfg.limits.max_links, include_plain=True)
     # Evidence for the model: EVERY attachment. `risky_attachments` is a signal (it feeds
     # `Regel-hits`), and using it as the attachment list made a mail with a PDF read as
     # "Bijlagen: geen" next to a text saying "Bijgaand het uitslagformulier".

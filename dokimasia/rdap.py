@@ -27,7 +27,6 @@ CACHE_TTL_DAYS = 7
 NEG_CACHE_HOURS = 24
 DAILY_QUOTA = 15
 YOUNG_DOMAIN_DAYS = 90
-DAY_SQL = "(clock_timestamp() AT TIME ZONE 'Europe/Amsterdam')::date"
 
 
 def public_registration(domain: str) -> bool:

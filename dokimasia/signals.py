@@ -537,7 +537,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
             raise_to("review", hits[-1])
 
     sender_owners = None
-    links = extract_links(msg, max_links)
+    links = extract_links(msg, max_links, include_plain=True)
     for link in links:
         host = urlparse(link["href"]).hostname or ""
         if not host:
