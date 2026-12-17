@@ -131,7 +131,18 @@ def _same_sender_lock(cur, box, addr):
                 (json.dumps(['decision-mail', box, addr]),))
 
 
-def publish_mail_alert(cur, *, mailbox, validity, uid, addr, mid, kind, text, source_folder='', sender_name=''):
+def _has_suppress_push_col(cur, table_name: str) -> bool:
+    cur.execute(
+        "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute "
+        "WHERE attrelid = to_regclass(%s) AND attname = 'suppress_push' AND NOT attisdropped) AS ok",
+        (table_name,),
+    )
+    row = cur.fetchone()
+    return bool(row['ok']) if isinstance(row, dict) else bool(row and row[0])
+
+
+def publish_mail_alert(cur, *, mailbox, validity, uid, addr, mid, kind, text, source_folder='', sender_name='',
+                       suppress_push=False):
     """Trusted daemon hook, only from the actual decision.alert branch.
 
     Always preserve the existing alert delivery semantics. Only its exact,
@@ -170,6 +181,8 @@ def publish_mail_alert(cur, *, mailbox, validity, uid, addr, mid, kind, text, so
                 'VALUES(extract(epoch FROM clock_timestamp()),%s,%s,%s) RETURNING id',
                 (kind, text, mailbox))
     alert = cur.fetchone()['id']
+    if suppress_push and _has_suppress_push_col(cur, 'alerts'):
+        cur.execute('UPDATE alerts SET suppress_push=true WHERE id=%s', (alert,))
     if not digest:
         return None
     cur.execute("SELECT to_regclass('decision_notice_batch') IS NOT NULL AS installed")
@@ -187,6 +200,9 @@ def publish_mail_alert(cur, *, mailbox, validity, uid, addr, mid, kind, text, so
                     'AND EXISTS (SELECT 1 FROM decision WHERE alert_id=%s)', (alert, alert))
         cur.execute('UPDATE decision SET notice_sender=%s WHERE id=%s AND alert_id=%s',
                     ((sender_name or '')[:161], ident, alert))
+    if suppress_push and _has_suppress_push_col(cur, 'decision'):
+        cur.execute('UPDATE decision SET suppress_push=true WHERE id=%s AND alert_id=%s',
+                    (ident, alert))
     return ident
 
 

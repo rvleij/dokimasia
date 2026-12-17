@@ -2400,3 +2400,107 @@ def refresh_contact_identity_graph(conn, *, mailbox: str | None = None) -> dict[
     except Exception:
         _safe_rollback(conn)
         return {"status": "error", "updated": 0}
+
+
+def record_outbound_contacts(
+    store,
+    mailbox: str,
+    recipients: Iterable[str],
+    *,
+    sent_at: datetime,
+    now_utc: datetime | None = None,
+) -> int:
+    """Record outbound Sent contacts across the full backfill window without writing display_name_norm."""
+    mb = (mailbox or "").strip().lower()
+    db = getattr(store, "db", None)
+    if not mb or db is None or not hasattr(db, "cursor"):
+        return 0
+    clean_recips: list[str] = []
+    seen_r: set[str] = set()
+    for raw in (recipients or ()):
+        addr = str(raw or "").strip().lower()
+        if not addr or "@" not in addr or addr == mb or addr in seen_r:
+            continue
+        seen_r.add(addr)
+        clean_recips.append(addr)
+    if not clean_recips:
+        return 0
+
+    sent_dt = (
+        sent_at.astimezone(timezone.utc)
+        if sent_at.tzinfo is not None
+        else sent_at.replace(tzinfo=timezone.utc)
+    )
+    if now_utc is not None:
+        ref_now = (
+            now_utc.astimezone(timezone.utc)
+            if now_utc.tzinfo is not None
+            else now_utc.replace(tzinfo=timezone.utc)
+        )
+    else:
+        ref_now = datetime.now(timezone.utc)
+
+    updated = 0
+    try:
+        with db.cursor() as cur:
+            cur.execute(
+                "SELECT to_regclass('dokimasia.contact_identity_graph') IS NOT NULL, "
+                "to_regclass('contact_identity_graph') IS NOT NULL"
+            )
+            tbl_row = cur.fetchone()
+            has_qualified, has_unqualified = _row_values(tbl_row)
+            if has_qualified:
+                table = "dokimasia.contact_identity_graph"
+            elif has_unqualified:
+                table = "contact_identity_graph"
+            else:
+                return 0
+
+            tier_init = compute_maturity_tier(
+                in_n=0, out_n=1, first_seen=sent_dt, last_seen=sent_dt, now=ref_now,
+            )
+            for addr in clean_recips:
+                reg_dom = _reg_domain(addr.rsplit("@", 1)[-1])
+                cur.execute(
+                    f"""INSERT INTO {table} (
+                            mailbox, addr, registrable_domain,
+                            in_n, out_n, first_seen, last_seen, maturity_tier, updated_at
+                        ) VALUES (%s, %s, %s, 0, 1, %s, %s, %s, now())
+                        ON CONFLICT (mailbox, addr) DO UPDATE SET
+                            out_n = {table}.out_n + 1,
+                            first_seen = CASE
+                                WHEN {table}.first_seen IS NULL THEN EXCLUDED.first_seen
+                                ELSE LEAST({table}.first_seen, EXCLUDED.first_seen)
+                            END,
+                            last_seen = CASE
+                                WHEN {table}.last_seen IS NULL THEN EXCLUDED.last_seen
+                                ELSE GREATEST({table}.last_seen, EXCLUDED.last_seen)
+                            END,
+                            registrable_domain = CASE
+                                WHEN EXCLUDED.registrable_domain <> '' AND COALESCE({table}.registrable_domain, '') = ''
+                                THEN EXCLUDED.registrable_domain
+                                ELSE {table}.registrable_domain
+                            END,
+                            updated_at = now()
+                        RETURNING in_n, out_n, first_seen, last_seen, maturity_tier""",
+                    (mb, addr, reg_dom, sent_dt, sent_dt, tier_init),
+                )
+                r_in, r_out, r_first, r_last, r_tier = _row_values(cur.fetchone())
+                new_tier = compute_maturity_tier(
+                    in_n=int(r_in or 0),
+                    out_n=int(r_out or 0),
+                    first_seen=r_first,
+                    last_seen=r_last,
+                    now=ref_now,
+                )
+                if new_tier != str(r_tier or ""):
+                    cur.execute(
+                        f"UPDATE {table} SET maturity_tier = %s WHERE mailbox = %s AND addr = %s",
+                        (new_tier, mb, addr),
+                    )
+                updated += 1
+        _safe_commit(db)
+        return updated
+    except Exception:
+        _safe_rollback(db)
+        return 0

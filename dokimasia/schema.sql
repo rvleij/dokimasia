@@ -455,3 +455,49 @@ DO $$ BEGIN IF to_regclass(format('%I.%I', current_schema(), 'trusted_link_hosts
 DO $$ BEGIN IF to_regclass(format('%I.%I', current_schema(), 'trusted_sister_domains_active_uidx')) IS NULL THEN CREATE UNIQUE INDEX trusted_sister_domains_active_uidx ON trusted_sister_domains (mailbox, LEAST(sender_domain, related_domain), GREATEST(sender_domain, related_domain)) WHERE revoked_at IS NULL; END IF; END $$;
 DO $$ BEGIN IF to_regclass(format('%I.%I', current_schema(), 'trusted_sister_domains_mailbox_active_idx')) IS NULL THEN CREATE INDEX trusted_sister_domains_mailbox_active_idx ON trusted_sister_domains (mailbox, created_at DESC) WHERE revoked_at IS NULL; END IF; END $$;
 
+-- Silent push flag + resumable initial INBOX catch-up state (migration 006 mirror for Store.apply_schema()).
+DO $$
+BEGIN
+  IF to_regclass(format('%I.%I', current_schema(), 'alerts')) IS NOT NULL
+     AND NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass(format('%I.%I', current_schema(), 'alerts')) AND attname = 'suppress_push' AND NOT attisdropped) THEN
+    ALTER TABLE alerts ADD COLUMN IF NOT EXISTS suppress_push boolean NOT NULL DEFAULT false;
+  END IF;
+  IF to_regclass(format('%I.%I', current_schema(), 'decision')) IS NOT NULL
+     AND NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass(format('%I.%I', current_schema(), 'decision')) AND attname = 'suppress_push' AND NOT attisdropped) THEN
+    ALTER TABLE decision ADD COLUMN IF NOT EXISTS suppress_push boolean NOT NULL DEFAULT false;
+  END IF;
+END $$;
+
+CREATE TABLE IF NOT EXISTS inbox_catchup_state (
+  mailbox text PRIMARY KEY,
+  uidvalidity bigint NOT NULL DEFAULT 0,
+  anchor_uid bigint NOT NULL DEFAULT 0,
+  phase text NOT NULL DEFAULT 'initial_30d',
+  status text NOT NULL DEFAULT 'idle',
+  target_scope text NOT NULL DEFAULT 'initial_30d',
+  target_min_uid bigint NOT NULL DEFAULT 1,
+  target_max_count integer NOT NULL DEFAULT 500,
+  cursor_uid bigint NOT NULL DEFAULT 0,
+  batch_size integer NOT NULL DEFAULT 25,
+  apply_actions boolean NOT NULL DEFAULT true,
+  suppress_push boolean NOT NULL DEFAULT true,
+  total_inbox_at_start integer NOT NULL DEFAULT 0,
+  planned_n integer NOT NULL DEFAULT 0,
+  processed_run_n integer NOT NULL DEFAULT 0,
+  processed_total_n integer NOT NULL DEFAULT 0,
+  skipped_total_n integer NOT NULL DEFAULT 0,
+  remaining_older_n integer NOT NULL DEFAULT 0,
+  oldest_remaining_at timestamp with time zone,
+  prompt_eligible boolean NOT NULL DEFAULT false,
+  pending_command text,
+  pending_scope text,
+  pending_batch_size integer,
+  pending_apply_actions boolean,
+  requested_by text,
+  requested_at timestamp with time zone,
+  last_error text,
+  started_at timestamp with time zone,
+  completed_at timestamp with time zone,
+  updated_at timestamp with time zone NOT NULL DEFAULT now()
+);
+

@@ -744,9 +744,14 @@ def learning(
     page_num: int = 0,
     writable_mailboxes=(),
     csrf_token: str | None = None,
+    can_manage_catchup: bool = False,
+    notice: str = '',
 ) -> str:
     from . import campaign_metadata as _cm, i18n, portal_read
     content = [_mailbox_switcher(labels, selected, weergave='leren', soort=kind, q=query)]
+    notice_html = dp.catchup_notice_html(notice)
+    if notice_html:
+        content.append(notice_html)
     fb_html = flood_banner(data.get('flood_status'))
     if fb_html:
         content.append(fb_html)
@@ -936,6 +941,75 @@ def learning(
             f'<th>{escape(i18n.t("portal.learning.col.window"))}</th></tr></thead>'
             f'<tbody>{"".join(bf_rows)}</tbody></table></div>'
             if bf_rows else f'<p class="muted">{escape(i18n.t("portal.learning.backfill_empty"))}</p>'
+        )
+        cu_rows = list(data.get('inbox_catchup') or [])
+        scoped_labels = [selected] if selected else sorted(labels)
+        cu_by_label = {}
+        extra_cu_rows = []
+        for _cu_r in cu_rows:
+            if not isinstance(_cu_r, dict):
+                continue
+            _mb_lbl = dp.mailbox_route_label(str(_cu_r.get('mailbox') or ''), labels)
+            if _mb_lbl and _mb_lbl not in cu_by_label:
+                cu_by_label[_mb_lbl] = _cu_r
+            else:
+                extra_cu_rows.append(_cu_r)
+        cu_cards: list[str] = []
+        can_probe_post = bool(can_manage_catchup and csrf_token)
+        for _lbl in scoped_labels:
+            _cu_r = cu_by_label.get(_lbl)
+            if _cu_r is not None:
+                cu_cards.append(
+                    dp.render_catchup_card(
+                        _cu_r, mb_label=_lbl, selected=selected, return_to='leren',
+                        can_manage=can_manage_catchup, csrf_token=csrf_token or '',
+                    )
+                )
+                if can_probe_post and str(_cu_r.get('status') or '') in ('complete', 'dismissed', 'cancelled', 'error'):
+                    cu_cards.append(
+                        f'<form method="post" action="/catchup/{escape(_lbl, quote=True)}" class="catchup-actions">'
+                        f'<input type="hidden" name="csrf" value="{escape(csrf_token or "", quote=True)}">'
+                        f'<input type="hidden" name="command" value="probe">'
+                        f'<input type="hidden" name="return_to" value="leren">'
+                        f'<input type="hidden" name="selected" value="{escape(selected, quote=True)}">'
+                        f'<button type="submit" class="catchup-btn secondary">{escape(i18n.t("portal.catchup.btn_probe"))}</button>'
+                        f'</form>'
+                    )
+            else:
+                _probe_form = ''
+                if can_probe_post:
+                    _probe_form = (
+                        f'<form method="post" action="/catchup/{escape(_lbl, quote=True)}" class="catchup-actions">'
+                        f'<input type="hidden" name="csrf" value="{escape(csrf_token or "", quote=True)}">'
+                        f'<input type="hidden" name="command" value="probe">'
+                        f'<input type="hidden" name="return_to" value="leren">'
+                        f'<input type="hidden" name="selected" value="{escape(selected, quote=True)}">'
+                        f'<button type="submit" class="catchup-btn secondary">{escape(i18n.t("portal.catchup.btn_probe"))}</button>'
+                        f'</form>'
+                    )
+                cu_cards.append(
+                    f'<article class="catchup-card">'
+                    f'<div class="catchup-head"><strong>{escape(_lbl.capitalize())}</strong></div>'
+                    f'<p class="muted">{escape(i18n.t("portal.catchup.empty_note"))}</p>'
+                    f'{_probe_form}</article>'
+                )
+        for _cu_r in extra_cu_rows:
+            _mb_lbl = dp.mailbox_route_label(str(_cu_r.get('mailbox') or ''), labels)
+            cu_cards.append(
+                dp.render_catchup_card(
+                    _cu_r, mb_label=_mb_lbl, selected=selected, return_to='leren',
+                    can_manage=can_manage_catchup, csrf_token=csrf_token or '',
+                )
+            )
+        _cu_open = bool(notice) or any(
+            isinstance(r, dict) and str(r.get('status') or '') in ('running', 'paused', 'probe_requested', 'awaiting_choice', 'error')
+            for r in cu_rows
+        )
+        content.append(
+            f'<details class="panel-drawer"{" open" if _cu_open else ""} id="inbox-catchup">'
+            f'<summary><span>{escape(i18n.t("portal.catchup.drawer", n=len(cu_rows)))}</span></summary>'
+            f'<div class="panel-drawer-body"><p class="muted">{escape(i18n.t("portal.catchup.note"))}</p>{"".join(cu_cards)}</div>'
+            f'</details>'
         )
         content.append(
             f'<details class="panel-drawer">'

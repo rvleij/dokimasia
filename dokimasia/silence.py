@@ -50,6 +50,8 @@ def evaluate(samples, alerts, previous, *, now, silence_seconds=1800, delivery_s
             failures.append({'mailbox': mailbox, 'reason': 'no_mail_and_cursor_stalled',
                              'seconds': min(now-row['mail_changed_at'], now-row['cursor_changed_at'])})
     for alert in alerts:
+        if alert.get('suppress_push'):
+            continue
         mailbox = alert['mailbox']
         if not mailbox or mailbox not in samples:
             failures.append({'mailbox': mailbox, 'reason': 'unroutable_alert', 'alert_id': alert['id']})

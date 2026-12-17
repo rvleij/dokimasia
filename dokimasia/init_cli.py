@@ -203,8 +203,10 @@ def _render_mailbox_toml(
         "flag_review = true\n"
         "thunderbird_labels = false\n\n"
         "[limits]\n"
-        "backfill_hours = 24\n"
-        "max_mails_per_cycle = 10\n"
+        "initial_triage_days = 30\n"
+        "initial_triage_max_mails = 500\n"
+        "max_mails_per_cycle = 25\n"
+        "catchup_batch_size = 25\n"
         "max_links = 25\n\n"
         "[db]\n"
         'dsn_env = "DOKIMASIA_DSN"\n'

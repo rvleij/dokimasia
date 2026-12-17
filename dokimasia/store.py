@@ -395,7 +395,7 @@ class Store(ScopedLedger):
         return row['result']
 
     def add_decision_alert(self, kind, text, *, uid, addr, mid, source_folder, sender_name='',
-                           in_transaction=False):
+                           in_transaction=False, suppress_push=False):
         from .decisions import publish_mail_alert
         mailbox = self._scope()
         # psycopg2 connection context opens a transaction even with autocommit on.
@@ -403,7 +403,39 @@ class Store(ScopedLedger):
             validity = self.uidvalidity(mailbox)
             return publish_mail_alert(cur, mailbox=mailbox, validity=validity,
                                       uid=uid, addr=addr, mid=mid, kind=kind, text=text,
-                                      source_folder=source_folder, sender_name=sender_name)
+                                      source_folder=source_folder, sender_name=sender_name,
+                                      suppress_push=bool(suppress_push))
+
+    def _has_alerts_suppress_push(self) -> bool:
+        row = self._one(
+            "SELECT EXISTS (SELECT 1 FROM pg_attribute "
+            "WHERE attrelid = to_regclass('alerts') "
+            "AND attname = 'suppress_push' AND NOT attisdropped) AS ok"
+        )
+        return bool(row and row.get("ok"))
+
+    def add_alert(self, kind, text, mailbox='', *, suppress_push: bool = False):
+        target = mailbox or self._scope()
+        if suppress_push and self._has_alerts_suppress_push():
+            self._write(
+                'INSERT INTO alerts(created_at,kind,text,mailbox,suppress_push) VALUES(?,?,?,?,?)',
+                (time.time(), kind, text, target, True),
+            )
+            return
+        self._write(
+            'INSERT INTO alerts(created_at,kind,text,mailbox) VALUES(?,?,?,?)',
+            (time.time(), kind, text, target),
+        )
+
+    def pending_alerts(self, limit=15, after=0.0, mailbox='', *, omit_decisions=False):
+        omit = (" AND NOT decision_candidate AND NOT EXISTS "
+                "(SELECT 1 FROM decision WHERE decision.alert_id=alerts.id)" if omit_decisions else "")
+        supp = " AND COALESCE((to_jsonb(alerts)->>'suppress_push')::boolean, false) IS NOT TRUE"
+        return self._rows(
+            "SELECT * FROM alerts WHERE printed_at IS NULL AND created_at>? AND mailbox=? "
+            + omit + supp + " ORDER BY id LIMIT ?",
+            (after, mailbox or self._scope(), limit),
+        )
 
     def lock_feedback_incident(self, mailbox, case):
         """Legacy file ingestion may not race or overwrite a research question."""

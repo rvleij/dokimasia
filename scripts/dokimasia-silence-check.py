@@ -55,8 +55,12 @@ def main():
                         raise RuntimeError('missing aggregate row')
                     samples[mailbox] = {'cursor': cursor[0] if cursor else None,
                                         'mail_stamp': list(aggregate)}
-                cur.execute('SELECT id,mailbox,created_at,printed_at FROM dokimasia.alerts WHERE printed_at IS NULL ORDER BY id')
-                alerts = [dict(zip(('id','mailbox','created_at','printed_at'), row)) for row in cur.fetchall()]
+                cur.execute(
+                    "SELECT id,mailbox,created_at,printed_at,"
+                    "COALESCE((to_jsonb(alerts)->>'suppress_push')::boolean,false) AS suppress_push "
+                    "FROM dokimasia.alerts WHERE printed_at IS NULL ORDER BY id"
+                )
+                alerts = [dict(zip(('id','mailbox','created_at','printed_at','suppress_push'), row)) for row in cur.fetchall()]
         state, failures = evaluate(samples, alerts, previous, now=time.time(),
                                    silence_seconds=args.minutes*60,
                                    delivery_seconds=args.delivery_seconds)

@@ -505,7 +505,9 @@ def read_alerts(cur, boundary, exempt):
                      (b.kind='night' AND b.quiet_until=d.notice_due_at)))
                     OR (d.id IS NULL AND NOT a.decision_candidate AND b.source_alert=a.id)
              WHERE r.singleton AND (d.id IS NOT NULL OR a.decision_candidate
-                    OR b.id IS NOT NULL OR (a.id>%s AND a.printed_at IS NULL))"""
+                    OR b.id IS NOT NULL OR (a.id>%s AND a.printed_at IS NULL))
+               AND COALESCE((to_jsonb(a)->>'suppress_push')::boolean, false) IS NOT TRUE
+               AND COALESCE((to_jsonb(d)->>'suppress_push')::boolean, false) IS NOT TRUE"""
     params = [boundary]
     if exempt:
         sql += ' AND NOT (a.id = ANY(%s))'

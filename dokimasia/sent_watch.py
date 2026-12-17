@@ -56,7 +56,8 @@ BURST_MIN_NOVEL_DOMAINS_RECIP = 10
 
 BURST_COOLDOWN_HOURS = 6
 PHISHING_LOOKBACK_DAYS = 30
-INITIAL_SEED_LOOKBACK_HOURS = 24
+INITIAL_SEED_LOOKBACK_HOURS = 168
+MAX_INITIAL_SEED = 200
 BASELINE_WINDOW_HOURS = 7 * 24 - 1  # 167h between (now - 7d) and (now - 1h)
 
 SENT_HEADER_FETCH_SPEC = (
@@ -420,6 +421,38 @@ def _search_uids_since(box, last_uid: int) -> list[int]:
     if typ != "OK":
         return []
     return [u for u in _parse_uid_list(data) if u > last_uid]
+
+
+_IMAP_MONTHS = (
+    "", "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+)
+
+
+def _search_uids_since_date(box, since_dt: datetime) -> list[int] | None:
+    """Return sorted UIDs on or after `since_dt`, or None if IMAP SEARCH SINCE fails."""
+    dt_utc = (
+        since_dt.astimezone(timezone.utc)
+        if since_dt.tzinfo is not None
+        else since_dt.replace(tzinfo=timezone.utc)
+    )
+    fn = getattr(box, "uids_since_date", None)
+    if callable(fn):
+        try:
+            return sorted(int(u) for u in fn(dt_utc) if int(u) > 0)
+        except Exception:
+            return None
+    conn = getattr(box, "conn", None)
+    if conn is None:
+        return None
+    since_str = f"{dt_utc.day:02d}-{_IMAP_MONTHS[dt_utc.month]}-{dt_utc.year:04d}"
+    try:
+        typ, data = conn.uid("SEARCH", None, "SINCE", since_str)
+    except Exception:
+        return None
+    if typ != "OK":
+        return None
+    return _parse_uid_list(data)
 
 
 def _fetch_sent_headers(box, uid: int) -> bytes | None:
@@ -1242,6 +1275,7 @@ def poll_sent(
                 log.debug("sent_watch readonly select %r failed: %s", sent_folder, exc)
                 return {"status": "skipped", "reason": "select_failed", "sent_folder": sent_folder}
 
+            seed_cutoff = now_utc - timedelta(hours=INITIAL_SEED_LOOKBACK_HOURS)
             is_initial_seed = (
                 state is None
                 or state["sent_folder"] != sent_folder
@@ -1250,14 +1284,21 @@ def poll_sent(
             )
             if is_initial_seed:
                 all_uids = _search_uids_since(box, 0)
-                batch_uids = all_uids[-max_per_tick:] if all_uids else []
                 new_last_uid = all_uids[-1] if all_uids else 0
+                if len(all_uids) > MAX_INITIAL_SEED:
+                    recent_uids = _search_uids_since_date(box, seed_cutoff)
+                    if recent_uids is not None:
+                        all_set = set(all_uids)
+                        candidates = [u for u in recent_uids if u in all_set]
+                    else:
+                        candidates = list(all_uids)
+                else:
+                    candidates = list(all_uids)
+                batch_uids = candidates[-MAX_INITIAL_SEED:] if candidates else []
             else:
                 new_uids = _search_uids_since(box, state["last_uid"])
                 batch_uids = new_uids[:max_per_tick]
                 new_last_uid = batch_uids[-1] if batch_uids else state["last_uid"]
-
-            seed_cutoff = now_utc - timedelta(hours=INITIAL_SEED_LOOKBACK_HOURS)
 
             for uid in batch_uids:
                 raw_hdrs = _fetch_sent_headers(box, uid)
