@@ -411,7 +411,9 @@ class UpdatePostgresTest(unittest.TestCase):
         """update_mailbox against the fake IMAP: the real ImapSource class is swapped for
         the fixture source (host/port in _args are inert placeholders)."""
         with mock.patch.object(UPDATE, "ImapSource",
-                               lambda host, port, user, password: UpdateSource(folders)):
+                               lambda host, port, user, password: UpdateSource(folders)), \
+             mock.patch.object(UPDATE, "resolve_imap_key",
+                               lambda name: ("***", "fixture")):
             return UPDATE.update_mailbox(self._args(), ROBIN, self.writer, {}, set(),
                                          quiet=True, today=TODAY)
 
@@ -477,7 +479,12 @@ class UpdatePostgresTest(unittest.TestCase):
             writer.close()
 
     def test_pilot_relation_watermark_tracks_real_hourly_count_updates(self):
+        from dokimasia import baseline as _baseline
         from dokimasia.baseline import Baseline
+        p = mock.patch.object(_baseline, "relation_pilot",
+                              side_effect=lambda mb: (mb or "").strip().lower() == ROBIN)
+        p.start()
+        self.addCleanup(p.stop)
         writer, folders = self.seeded()
         reader = Baseline(self.dsn, schema=self.schema)
         self.addCleanup(reader.close)

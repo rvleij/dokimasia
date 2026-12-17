@@ -286,12 +286,13 @@ class DigestPgTest(ScratchPg):
     def test_only_post_watermark_rows_make_the_digest(self):
         code, out = run_main(self.shim, ["--user", "robin"], {
             "DOKIMASIA_LEDGER": "pg", "DOKIMASIA_DSN": self.dsn,
+            "DOKIMASIA_INSTANCE_CONFIG": os.environ["DOKIMASIA_INSTANCE_CONFIG"],
             "DOKIMASIA_ALERTS_AFTER": str(self.NOW - 3600.0)})
         self.assertEqual(code, 0)
         self.assertEqual(out,
-                         "📬 **Dokimasia — 1 mails in 24 uur**\n"
+                         "📬 **Dokimasia — 1 mails in 24 hours**\n"
                          "review: 1\n"
-                         "Rekeningen: 1\n"
+                         "Bills: 1\n"
                          "Open: https://dokimasia.example.com/\n")
         self.assertNotIn("Voor de watermark", out)
         self.assertNotIn("Oude Rekening", out)

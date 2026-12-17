@@ -14,6 +14,82 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    name: Detect Code vs Docs-Only Changes
+    runs-on: ubuntu-24.04
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - name: Checkout repository history for diff classification
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Classify changed paths
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import os
+          import subprocess
+
+          DOCS_ROOT_FILES = frozenset({
+              "README.md",
+              "CHANGELOG.md",
+              "CONTRIBUTING.md",
+              "GEMINI.md",
+          })
+          DOCS_PREFIXES = ("docs/", ".agents/", ".github/ISSUE_TEMPLATE/")
+          DOCS_EXACT_PATHS = frozenset({".github/FUNDING.yml"})
+
+          def is_docs_only(path: str) -> bool:
+              norm = path.strip().removeprefix("./")
+              if not norm:
+                  return True
+              if "/" not in norm:
+                  return norm in DOCS_ROOT_FILES
+              return norm.startswith(DOCS_PREFIXES) or norm in DOCS_EXACT_PATHS
+
+          def changed_files(rev_range: str) -> list[str] | None:
+              proc = subprocess.run(
+                  ["git", "diff", "--name-only", "--no-renames", rev_range],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if proc.returncode != 0:
+                  return None
+              return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+
+          event = os.environ.get("EVENT_NAME", "")
+          files: list[str] | None = None
+          if event == "pull_request":
+              base = os.environ.get("PR_BASE", "").strip()
+              head = os.environ.get("PR_HEAD", "").strip()
+              if base and head:
+                  files = changed_files(f"{base}...{head}")
+          elif event == "push":
+              before = os.environ.get("PUSH_BEFORE", "").strip()
+              after = os.environ.get("PUSH_AFTER", "").strip()
+              if before and after and set(before) != {"0"}:
+                  files = changed_files(f"{before}..{after}")
+
+          # Fail closed to code=true on schedule, workflow_dispatch, initial pushes, or git errors.
+          if not files:
+              print("code=true")
+          elif all(is_docs_only(path) for path in files):
+              print("code=false")
+          else:
+              print("code=true")
+          PY
+
   lint-and-unit:
     name: Privacy Audit, Examples, Hadolint & Compose Validation
     runs-on: ubuntu-24.04
@@ -22,36 +98,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - name: Lint Python correctness (Ruff)
+        uses: astral-sh/ruff-action@278981a28ce3188b1e39527901f38254bf3aac89 # v4.1.0
         with:
-          python-version: "3.14"
-
-      - name: Cache source-built psycopg2 wheel
-        id: cache-runtime-wheel
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/dokimasia-wheels-lint
-          key: lint-psycopg2-${{ runner.os }}-${{ runner.arch }}-py3.14-${{ hashFiles('requirements/runtime.txt') }}
-
-      - name: Install hash-verified runtime dependency (source-built against system libpq)
-        env:
-          CACHE_HIT: ${{ steps.cache-runtime-wheel.outputs.cache-hit }}
-        run: |
-          set -euo pipefail
-          if [ "$CACHE_HIT" != "true" ]; then
-            sudo DEBIAN_FRONTEND=noninteractive apt-get update
-            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gcc libpq-dev
-            mkdir -p ~/.cache/dokimasia-wheels-lint
-            python -m pip wheel --no-cache-dir --no-deps --require-hashes --no-binary psycopg2 \
-              -r requirements/runtime.txt -w ~/.cache/dokimasia-wheels-lint
-          else
-            dpkg -s libpq5 >/dev/null 2>&1 || (
-              sudo DEBIAN_FRONTEND=noninteractive apt-get update &&
-              sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libpq5
-            )
-          fi
-          python -m pip install --no-cache-dir --no-index --no-deps ~/.cache/dokimasia-wheels-lint/*.whl
-          python -c "import psycopg2; print('psycopg2 ready:', psycopg2.__version__)"
+          version: "0.17.7"
+          args: check --no-cache
+          src: dokimasia scripts tests
 
       - name: Lint Dockerfiles with Hadolint
         uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
@@ -75,18 +127,9 @@ jobs:
             python3 scripts/oss_privacy_audit.py
           fi
           python3 scripts/validate_detection_packs.py --json
-          python3 scripts/replay_gap_suite.py --benchmark
 
       - name: Validate example configs & packaging tests
-        run: |
-          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest \
-            tests/test_auto_update.py \
-            tests/test_ops.py \
-            tests/test_fase4_runtime.py \
-            tests/test_fase5_i18n_imap.py \
-            tests/test_fase6_oss_packaging.py \
-            tests/test_integrity.py \
-            tests/test_v1_release_bootstrap_pg.py
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests/test_fase6_oss_packaging.py
 
       - name: Validate Compose profiles (prebuilt + local build override)
         run: |
@@ -102,6 +145,8 @@ jobs:
 
   disposable-pg-suite:
     name: Full Isolated PostgreSQL + pgvector Suite
+    needs: [changes]
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -111,12 +156,12 @@ jobs:
       # Use Ubuntu 24.04's system /usr/bin/python3 under /usr rather than
       # actions/setup-python (/opt/hostedtoolcache), because dokimasia/attachment_text.py's
       # bwrap sandbox deliberately mounts only /usr and /lib*, never /opt.
-      - name: Cache hash-verified user site-packages (psycopg2 + pymupdf-lite + pyzbar)
+      - name: Cache hash-verified user site-packages (psycopg2 + pymupdf-lite + pyzbar + coverage)
         id: cache-pg-site
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.local/lib
-          key: pg-site-${{ runner.os }}-${{ runner.arch }}-ubuntu24.04-${{ hashFiles('requirements/runtime.txt', 'requirements/extractor.txt') }}
+          key: pg-site-${{ runner.os }}-${{ runner.arch }}-ubuntu24.04-${{ hashFiles('requirements/runtime.txt', 'requirements/extractor.txt', 'requirements/ci.txt') }}
 
       - name: Install system & hash-verified Python test dependencies
         env:
@@ -135,9 +180,10 @@ jobs:
             /usr/bin/python3 -m pip install --no-input --no-cache-dir --user --break-system-packages \
               --no-deps --require-hashes --no-binary psycopg2 -r requirements/runtime.txt
             /usr/bin/python3 -m pip install --no-input --no-cache-dir --user --break-system-packages \
-              --no-deps --require-hashes --only-binary :all: -r requirements/extractor.txt
+              --no-deps --require-hashes --only-binary :all: \
+              -r requirements/extractor.txt -r requirements/ci.txt
           fi
-          /usr/bin/python3 -c "import psycopg2, pymupdf, pyzbar; print('pg test deps ready:', psycopg2.__version__, pymupdf.__version__)"
+          /usr/bin/python3 -c "import psycopg2, pymupdf, pyzbar, coverage; print('pg test deps ready:', psycopg2.__version__, pymupdf.__version__, coverage.__version__)"
 
       - name: Allow unprivileged userns for bubblewrap sandbox on Ubuntu 24.04 runners
         run: |
@@ -145,8 +191,18 @@ jobs:
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
 
+      - name: Run 28-case offline signal replay benchmark
+        run: /usr/bin/python3 scripts/replay_gap_suite.py --benchmark
+
       - name: Run full disposable-PG test suite
-        run: /usr/bin/python3 scripts/test_disposable_pg.py
+        run: /usr/bin/python3 scripts/test_disposable_pg.py --coverage --coverage-markdown "$RUNNER_TEMP/coverage-summary.md"
+
+      - name: Publish coverage summary
+        if: always()
+        run: |
+          if [ -s "$RUNNER_TEMP/coverage-summary.md" ]; then
+            cat "$RUNNER_TEMP/coverage-summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   docker-build:
     # Always uses `pull_request` (never `pull_request_target`) and never pushes images,
@@ -154,6 +210,9 @@ jobs:
     # Skip local multi-arch container builds & Trivy SARIF on `dev` pushes/PRs so routine
     # staging merges stay fast; full amd64+arm64 builds + Trivy still gate every PR into
     # `main` (including `dev -> main`), pushes to `main`, weekly schedule, and manual dispatch.
+    # Keep the matrix job active on non-`dev` docs-only PRs and skip its steps internally
+    # so required expanded matrix checks (`amd64`/`arm64`) on `main` report success instead of stalling.
+    needs: [changes]
     if: github.event_name == 'workflow_dispatch' || (github.base_ref != 'dev' && github.ref != 'refs/heads/dev')
     name: Build, Verify & CVE-Scan Runtime Images (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
@@ -165,14 +224,21 @@ jobs:
       matrix:
         include: ${{ fromJSON(github.event.repository.private == false && '[{"arch":"amd64","runner":"ubuntu-24.04"},{"arch":"arm64","runner":"ubuntu-24.04-arm"}]' || '[{"arch":"amd64","runner":"ubuntu-24.04"}]') }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Skip container build on docs-only changes
+        if: github.event_name != 'workflow_dispatch' && github.event_name != 'schedule' && needs.changes.outputs.code != 'true'
+        run: echo "Docs-only change; skipping container builds and Trivy scans."
+
+      - if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || needs.changes.outputs.code == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || needs.changes.outputs.code == 'true'
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Compute CI version and attestation build args
         id: attest
+        if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || needs.changes.outputs.code == 'true'
         run: |
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
           from datetime import datetime, timezone
@@ -197,6 +263,7 @@ jobs:
           PY
 
       - name: Build dokimasia runtime image
+        if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || needs.changes.outputs.code == 'true'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -210,6 +277,7 @@ jobs:
           cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && format('type=gha,mode=max,scope=ci-dokimasia-{0}-{1}', matrix.arch, steps.attest.outputs.cache_day) || '' }}
 
       - name: Build dokimasia attested image
+        if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || needs.changes.outputs.code == 'true'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -226,6 +294,7 @@ jobs:
           cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && format('type=gha,mode=max,scope=ci-dokimasia-attested-{0}-{1}', matrix.arch, steps.attest.outputs.cache_day) || '' }}
 
       - name: Build attachment-extractor runtime image
+        if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || needs.changes.outputs.code == 'true'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -239,6 +308,7 @@ jobs:
           cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && format('type=gha,mode=max,scope=ci-dokimasia-extractor-{0}-{1}', matrix.arch, steps.attest.outputs.cache_day) || '' }}
 
       - name: Build attachment-extractor attested image
+        if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || needs.changes.outputs.code == 'true'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -255,12 +325,14 @@ jobs:
           cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && format('type=gha,mode=max,scope=ci-dokimasia-extractor-attested-{0}-{1}', matrix.arch, steps.attest.outputs.cache_day) || '' }}
 
       - name: Allow unprivileged userns for bubblewrap sandbox on Ubuntu 24.04 runners
+        if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || needs.changes.outputs.code == 'true'
         run: |
           if sudo test -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
 
       - name: Smoke-test hardened runtime & attested containers (Python 3.14, non-root, no pip, system libpq5, bwrap + seccomp, manifest attestation)
+        if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || needs.changes.outputs.code == 'true'
         run: |
           docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true \
             --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m \
@@ -283,11 +355,13 @@ jobs:
             "import os, sys, importlib.util, pymupdf, pyzbar; from dokimasia.attachment_text import extract_sandboxed; assert os.getuid() == 10001; assert sys.version_info[:2] == (3, 14); assert importlib.util.find_spec('pip') is None; doc = pymupdf.open(); page = doc.new_page(); page.insert_text((72, 72), 'Dokimasia CI PDF probe'); res = extract_sandboxed('pdf', doc.tobytes()); assert res['status'] == 'ok' and 'Dokimasia CI PDF probe' in res['text'], res; assert extract_sandboxed('pdf', b'not-a-pdf')['status'] == 'invalid'; iban = 'NL91' + 'ABNA0417164300'; img_doc = pymupdf.open(); ip = img_doc.new_page(width=1100, height=180); ip.insert_text((40, 100), f'Invoice {iban} https://example.org', fontsize=28); png = ip.get_pixmap(dpi=150).tobytes('png'); ocr_res = extract_sandboxed('png', png); assert ocr_res['status'] == 'ok' and ocr_res.get('ocr_used') is True, ocr_res; assert (iban in ocr_res.get('ocr_text', '') or 'example.org' in ocr_res.get('ocr_hosts', [])), ocr_res; print('extractor runtime ok:', sys.version.split()[0], pymupdf.__version__, pymupdf.mupdf_version, 'ocr_hosts=', ocr_res.get('ocr_hosts'))"
 
       - name: End-to-end quickstart bootstrap verification (Option A, Option B, 20-gen scrypt, portal login)
+        if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || needs.changes.outputs.code == 'true'
         env:
           DOKIMASIA_IMAGE: dokimasia:ci-runtime
         run: bash scripts/verify-bootstrap.sh
 
-      - name: Generate Trivy SARIF for dokimasia image
+      - name: Generate Trivy SARIF for dokimasia runtime image
+        if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || needs.changes.outputs.code == 'true'
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           version: v0.77.0
@@ -295,22 +369,26 @@ jobs:
           format: sarif
           output: trivy-dokimasia.sarif
           severity: CRITICAL,HIGH
+          limit-severities-for-sarif: true
           ignore-unfixed: true
           exit-code: "0"
 
-      - name: Generate Trivy SARIF for attachment-extractor image
+      - name: Generate Trivy SARIF for attachment-extractor runtime image
+        if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || needs.changes.outputs.code == 'true'
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           version: v0.77.0
+          skip-setup-trivy: true
           image-ref: dokimasia-extractor:ci-runtime
           format: sarif
           output: trivy-extractor.sarif
           severity: CRITICAL,HIGH
+          limit-severities-for-sarif: true
           ignore-unfixed: true
           exit-code: "0"
 
       - name: Upload dokimasia Trivy SARIF
-        if: always() && hashFiles('trivy-dokimasia.sarif') != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        if: always() && (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || needs.changes.outputs.code == 'true') && hashFiles('trivy-dokimasia.sarif') != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         continue-on-error: true
         uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
@@ -318,40 +396,49 @@ jobs:
           category: trivy-dokimasia-${{ matrix.arch }}
 
       - name: Upload extractor Trivy SARIF
-        if: always() && hashFiles('trivy-extractor.sarif') != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        if: always() && (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || needs.changes.outputs.code == 'true') && hashFiles('trivy-extractor.sarif') != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         continue-on-error: true
         uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           sarif_file: trivy-extractor.sarif
           category: trivy-extractor-${{ matrix.arch }}
 
-      - name: Enforce zero fixable HIGH/CRITICAL CVEs on dokimasia runtime image
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          version: v0.77.0
-          image-ref: dokimasia:ci-runtime
-          format: table
-          severity: CRITICAL,HIGH
-          ignore-unfixed: true
-          exit-code: "1"
+      - name: Enforce zero fixable HIGH/CRITICAL CVEs on runtime images (from Trivy SARIF)
+        if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || needs.changes.outputs.code == 'true'
+        run: |
+          python3 - <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          failed = False
+          for name in ("trivy-dokimasia.sarif", "trivy-extractor.sarif"):
+              path = Path(name)
+              if not path.is_file():
+                  print(f"ERROR: expected Trivy SARIF output missing: {name}", file=sys.stderr)
+                  failed = True
+                  continue
+              data = json.loads(path.read_text(encoding="utf-8"))
+              results = [r for run in (data.get("runs") or []) for r in (run.get("results") or [])]
+              print(f"{name}: {len(results)} fixable HIGH/CRITICAL finding(s)")
+              for finding in results:
+                  rule = finding.get("ruleId") or "unknown"
+                  msg = ((finding.get("message") or {}).get("text") or "").splitlines()[0]
+                  print(f"  - {rule}: {msg}", file=sys.stderr)
+              if results:
+                  failed = True
+          raise SystemExit(1 if failed else 0)
+          PY
 
       - name: Enforce zero fixable HIGH/CRITICAL CVEs on dokimasia attested image
+        if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || needs.changes.outputs.code == 'true'
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           version: v0.77.0
+          skip-setup-trivy: true
           image-ref: dokimasia:ci-attested
           format: table
           severity: CRITICAL,HIGH
           ignore-unfixed: true
           trivyignores: .trivyignore.yaml
-          exit-code: "1"
-
-      - name: Enforce zero fixable HIGH/CRITICAL CVEs on attachment-extractor image
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          version: v0.77.0
-          image-ref: dokimasia-extractor:ci-runtime
-          format: table
-          severity: CRITICAL,HIGH
-          ignore-unfixed: true
           exit-code: "1"

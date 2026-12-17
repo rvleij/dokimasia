@@ -89,14 +89,14 @@ class CandidatePG(unittest.TestCase):
                            principals={'TEST-r': frozenset({'robin', 'child1', 'child2'}),
                                        'TEST-n': frozenset({'partner'})})
         server=ProxyFixture(('127.0.0.1',0),store_factory=self.conn,ensure_schema=False,decision_access=acl)
-        headers={'X-Authentik-Uid':'TEST-r','Origin':card_server.P0_ORIGIN,
+        headers={'X-Authentik-Uid':'TEST-r','Origin':card_server._active_p0_origin(),
                  'Content-Type':'application/x-www-form-urlencoded'}
         thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
         try:
             with patch('dokimasia.cards.resolve_secret',return_value=self.secret):
                 client=http.client.HTTPConnection('127.0.0.1',server.server_port,timeout=3)
                 client.request('GET','/brand/'+p['token'],headers=headers);response=client.getresponse();body=response.read().decode()
-                self.assertEqual(response.status,200);self.assertIn('Ja, domein hoort',body);self.assert_not_owned()
+                self.assertEqual(response.status,200);self.assertIn('Yes, domain belongs to this brand',body);self.assert_not_owned()
                 client.request('POST','/brand/'+p['token'],body='action=approve',headers=headers)
                 response=client.getresponse();response.read();self.assertEqual(response.status,200)
                 self.assertIn(CAND,C.approved_sets(self.s,SETS)['ABN AMRO'])
@@ -106,3 +106,6 @@ class CandidatePG(unittest.TestCase):
             server.shutdown();server.server_close();thread.join(timeout=3)
 
 if __name__=='__main__':unittest.main()
+
+from tests.instance_fixture import module_hooks as _inst_hooks
+setUpModule, tearDownModule = _inst_hooks()

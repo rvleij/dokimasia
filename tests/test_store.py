@@ -244,9 +244,9 @@ class StoreTest(unittest.TestCase):
         self._queue()
         self.assertEqual(len(self.store.pending_escalations()), 1)
         with open(self.jsonl, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps({"mailbox": "robin@example.com", "message_id": "<m1@test>", "dossier": "TEST/d.md", "campaign": "abc123", "sender": "a@b.c", "verdict": "scam",
+            fh.write(json.dumps({"mailbox": "robin@example.com", "message_id": "<m1@test>", "campaign": "abc123", "sender": "a@b.c", "verdict": "scam",
                                  "stage": "1", "action": "do_not_reply",
-                                 "dossier": "/d.md", "message_id": "<m1@test>"}) + "\n")
+                                 "dossier": "/d.md"}) + "\n")
         self.assertEqual(self.store.ingest_reputation(self.jsonl), 1)
         self.assertEqual(len(self.store.pending_escalations()), 0)
         rep = self.store.reputation_get("campaign", "abc123")
@@ -257,7 +257,7 @@ class StoreTest(unittest.TestCase):
 
     def test_ingesting_twice_applies_a_line_once(self):
         self._queue()
-        line = json.dumps({"mailbox": "robin@example.com", "message_id": "<m1@test>", "dossier": "TEST/d.md", "campaign": "abc123", "sender": "a@b.c", "verdict": "genuine",
+        line = json.dumps({"mailbox": "robin@example.com", "message_id": "<m1@test>", "campaign": "abc123", "sender": "a@b.c", "verdict": "genuine",
                            "dossier": "/d.md"}) + "\n"
         with open(self.jsonl, "w", encoding="utf-8") as fh:
             fh.write(line)

@@ -1237,7 +1237,7 @@ class BaselineWriterPostgresTest(unittest.TestCase):
             cur.execute(f'SELECT DISTINCT dom FROM "{self.schema}"."dom" ORDER BY 1')
             doms = [r[0] for r in cur.fetchall()]
             # {abn,cbr} collapse to the same registrable domain: that is the point of the port
-            self.assertEqual(doms, ["example.nl", "example.org", "example.com"])
+            self.assertEqual(doms, ["example.com", "example.nl", "example.org"])
             self.assertEqual((dom_rows, dom_msgs), (3, msg_rows))
             # idempotent re-harvest into the same schema: not a single row moves
             src2 = FakeImapSource(standard_folders())

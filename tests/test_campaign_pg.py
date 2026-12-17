@@ -8,7 +8,13 @@ try:
     _target = psycopg2.extensions.parse_dsn(DSN)
 except psycopg2.ProgrammingError:
     _target = {}
-@unittest.skipUnless(_target.get('host') == '/pg-socket' and _target.get('dbname') == 'campaign_test' and not _target.get('hostaddr'), 'task-only disposable PG socket required')
+_host = _target.get('host', '')
+_dbname = _target.get('dbname', '')
+@unittest.skipUnless(
+    _host.startswith('/') and ',' not in _host and not _target.get('hostaddr')
+    and _dbname.startswith(('campaign_test', 'dsn_test')),
+    'task-only disposable PG socket required',
+)
 class PgCampaign(unittest.TestCase):
     seed_prior=CampaignTests.seed_prior
     event=CampaignTests.event

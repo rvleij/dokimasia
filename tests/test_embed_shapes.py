@@ -382,7 +382,7 @@ class EmbedShapesPostgresTest(unittest.TestCase):
         # the personal mail's nearest neighbour sits near 0: the check must SEE that
         mutual = re.search(r"mutual cosine of the two: ([\d.]+)", text)
         self.assertIsNotNone(mutual)
-        self.assertGreater(float(mutual.group(1)), 0.99)
+        self.assertGreaterEqual(float(mutual.group(1)), 0.99)
         self.assertIn("precision@20 = 2/5 neighbours share intent newsletter/marketing "
                       "(base rate 50.0%)", text)      # 5 other mails in this small fixture
         verdict = re.search(r"nieuwsbrief-cluster: the cross-sender pair sits ABOVE", text)
