@@ -113,12 +113,17 @@ def _decode_data_image_uri(uri: str, *, max_bytes: int = MAX_INPUT) -> tuple[str
     return kind, data
 
 
+_ASCII_LOWER = str.maketrans('ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')
+
+
 def _iter_css_data_urls(text: str, *, max_items: int = MAX_INLINE_DATA_IMAGES * 4) -> list[str]:
     """Extract `data:image/...` URIs from CSS `url(...)` declarations in O(N) time."""
     s = str(text or '')
-    if not s or 'data:image/' not in s.lower():
+    if not s:
         return []
-    lower = s.lower()
+    lower = s.translate(_ASCII_LOWER)
+    if 'data:image/' not in lower:
+        return []
     out: list[str] = []
     pos = 0
     n = len(s)
@@ -146,7 +151,7 @@ def _iter_css_data_urls(text: str, *, max_items: int = MAX_INLINE_DATA_IMAGES * 
                 break
             cand = s[cur:end].strip()
             pos = end + 1
-        if cand[:11].lower() == 'data:image/':
+        if cand[:11].translate(_ASCII_LOWER) == 'data:image/':
             out.append(cand)
     return out
 

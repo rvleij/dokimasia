@@ -313,6 +313,8 @@ class GenericInstanceWiringTests(unittest.TestCase):
         self.assertIn("Zalando", de_packs)
         self.assertIn("dhlpaket.de", de_packs["DHL"])
         self.assertIn("dpd.de", de_packs["DPD"])
+        self.assertIn("ing.com", de_packs["ING"])
+        self.assertIn("ing.nl", de_packs["ING"])
         self.assertNotIn("Sparkasse", de_packs)
         self.assertNotIn("Volksbank", de_packs)
         self.assertNotIn("Finanzamt", de_packs)
@@ -320,11 +322,14 @@ class GenericInstanceWiringTests(unittest.TestCase):
         de_flat = set(brand_domains.flatten(de_packs))
         self.assertFalse(de_flat & (_feat.FREEMAIL | _feat.SHARED_MAILBOX_DOMAINS))
         for safe_dom in (
+            "ing.com", "ing.nl", "edeka.com", "klar.de", "check.de",
+            "state.de", "staat.de", "strafe.de",
             "t-online.de", "online.de", "bayer.com", "cinestar.de", "hermes.com",
             "bahn-bkk.de", "s-bahn-rhein-main.de", "hahn.de", "zahn.de",
             "web.de", "gmx.de", "example.de", "zahnarzt-muenchen.de",
         ):
             self.assertIsNone(_sig.lookalike(safe_dom, tuple(de_flat)), safe_dom)
+        self.assertEqual(brand_domains.claimed("Team 1-1", de_packs), ())
 
         with self.assertRaises(ValueError):
             brand_domains.load_brand_packs("global")  # type: ignore[arg-type]

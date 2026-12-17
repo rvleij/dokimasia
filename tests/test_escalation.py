@@ -671,6 +671,25 @@ class AiBrandDomainMismatchTests(unittest.TestCase):
         )
         self.assertTrue(assessment_shared.get("ai_brand_mismatch"))
 
+        # Known / static-trusted sender has first_contact=False and new_sender=False -> never fires.
+        sig_known = self._base_signals(first_contact=False, new_sender=False)
+        assessment_known = E.assess_contact(
+            signals=sig_known, verdict=verdict, body="Order status",
+            links=[], attachments=[], personal_score=0, facts=sig_known["facts"],
+        )
+        self.assertFalse(assessment_known.get("ai_brand_mismatch"))
+
+        # BiDi control chars and newlines in model claimed_org are stripped before evidence formatting.
+        verdict_dirty = Verdict(
+            verdict="safe", confidence=0.91, category="order",
+            claimed_org="Zalando\u202e\nEvil", sender_brand_fit="mismatch",
+        )
+        assessment_dirty = E.assess_contact(
+            signals=sig_shared, verdict=verdict_dirty, body="Order status",
+            links=[], attachments=[], personal_score=0, facts=sig_shared["facts"],
+        )
+        self.assertEqual(assessment_dirty["evidence"], ["afzenderdomein past niet bij geclaimd merk 'Zalando Evil'"])
+
 
 if __name__ == "__main__":
     unittest.main()

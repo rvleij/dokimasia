@@ -776,9 +776,10 @@ class NoBaselineByteIdentityTest(unittest.TestCase):
                 expected['hits'][idx] = 'linktekst www.dhl.com wijst naar dhl-pakket-track.com'
             # Presentation/classification metadata additions aren't part of the frozen detector contract.
             self.assertIsInstance(out.pop('signal_codes'), list, name)
+            self.assertIsInstance(out['facts'].pop('subject'), str, name)
             out = {k: v for k, v in out.items() if k not in (
                 'raises', 'relation_kind', 'link_mismatch_hosts',
-                'link_host_candidates', 'sister_domain_candidates',
+                'link_host_candidates', 'sister_domain_candidates', 'own_auth',
             )}
             self.assertEqual(json.loads(json.dumps(out, default=str, sort_keys=True)),
                              expected, f"{name} drifted from the pre-baseline snapshot")

@@ -22,13 +22,22 @@ PAYMENT_KINDS = ("none", "autopay_or_prepaid", "routine_invoice", "manual_paymen
 BRAND_FIT_VALUES = ("matches", "intermediary", "mismatch", "unknown")
 
 
+_META_DELIM_RE = re.compile(
+    r"</?\s*mail\s*>|\[/?\s*mailtekst\s*\]|\[/?\s*ocr-bijlage[^\]]*\]|\[/?\s*metadata\s*\]",
+    re.IGNORECASE,
+)
+
+
 def _sanitize_metadata_field(value: str, limit: int = 200) -> str:
     """Strip invisible/BiDi control characters, prompt delimiters, and newlines from metadata fields."""
     if not value:
         return ""
     stripped = "".join(ch for ch in str(value) if unicodedata.category(ch) != "Cf")
-    for token in ("<MAIL>", "</MAIL>", "[/MAILTEKST]", "[OCR-BIJLAGE", "[/OCR-BIJLAGE]", "[METADATA]"):
-        stripped = stripped.replace(token, "")
+    for _ in range(3):
+        updated = _META_DELIM_RE.sub("", stripped)
+        if updated == stripped:
+            break
+        stripped = updated
     return re.sub(r"\s+", " ", stripped).strip()[:limit].strip()
 
 SYSTEM = """Je bent een mailbeveiligingsclassifier. Je krijgt metadata en tekst van één e-mail.
@@ -1039,7 +1048,7 @@ def build_second_opinion_prompt(*, facts: dict, auth: dict, sig: dict, verdict: 
         "[GEMETEN FEITEN]\n"
         f"From: {facts.get('display_name', '')} <{facts.get('from_addr', '')}> (domein: {facts.get('registrable_domain', '')})\n"
         f"{relay_line}"
-        f"Onderwerp: {facts.get('subject', '')}\n"
+        f"Onderwerp: {_sanitize_metadata_field(facts.get('subject', ''), limit=200)}\n"
         f"{auth_line(auth)}\n"
         f"{rspamd_line(sig.get('rspamd') or {}, rspamd_threshold)}\n"
         f"Relatie:\n{rel_line}\n"

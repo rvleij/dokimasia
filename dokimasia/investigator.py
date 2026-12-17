@@ -1855,16 +1855,17 @@ def build_investigator_initial_prompt(
         clean_ocr = clean_ocr.strip()[:2000].strip()
 
     ocr_section = f"\n[OCR_EXCERPT]\n{clean_ocr}" if clean_ocr else ""
-    untrusted_payload = (
+    prefix_budget = max(500, int(max_body_chars) + 1500)
+    email_prefix = (
         f"[LINKS]\n{link_lines}\n"
         f"[ATTACHMENTS]\n{att_lines}\n"
         f"[BODY]\n{body or ''}"
-        f"{ocr_section}"
-    )
+    )[:prefix_budget]
+    untrusted_payload = f"{email_prefix}{ocr_section}"
     wrapped_email = _wrap_untrusted_email(
         untrusted_payload,
         nonce,
-        max_chars=max_body_chars + 1500 + (len(clean_ocr) + 32 if clean_ocr else 0),
+        max_chars=prefix_budget + (len(ocr_section) + 256 if ocr_section else 0),
     )
     return (
         "[PHASE_1_DOSSIER]\n"

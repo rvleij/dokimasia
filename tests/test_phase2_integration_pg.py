@@ -1415,6 +1415,51 @@ class Phase2IntegrationPgTests(DecisionFixture, unittest.TestCase):
         self.assertEqual(res["status"], "completed")
         self.assertEqual(res["outcome"], "keep_human")
 
+    def test_issue_80_deep_investigate_refuses_configured_spam_source_folder(self):
+        import copy
+        from dokimasia import card_intents, config
+        raw = _make_mail(133, message_id="<p2-133@manual-spam.example>")
+        self.store.set_uidvalidity(self.mailbox, 777)
+        with self.store.db.cursor() as cur:
+            cur.execute("DELETE FROM dokimasia.card_action WHERE nonce = 'nonce-deep-80-spam'")
+            cur.execute(
+                "INSERT INTO dokimasia.mailbox(addr, owner) VALUES (%s, 'user') ON CONFLICT DO NOTHING",
+                (self.mailbox,),
+            )
+            cur.execute(
+                """INSERT INTO dokimasia.mail
+                   (mailbox, uidvalidity, uid, message_id, first_seen, from_addr, from_domain,
+                    subject, verdict, confidence, category, reasons, model, latency_ms, status, decision_evidence)
+                   VALUES (%s, 777, 133, '<p2-133@manual-spam.example>', 1000,
+                           'phish@manual-spam.example', 'manual-spam.example',
+                           'Manual spam check', 'phishing', 0.95, 'other',
+                           'High risk', 'fast', 50, 'classified', '{"effective_level": 3, "action": "flag_and_move"}')""",
+                (self.mailbox,),
+            )
+            cur.execute(
+                """INSERT INTO dokimasia.card_action
+                   (nonce, action, mailbox, addr, mid, source_folder, uid, uidvalidity, minted_at, used_at, result)
+                   VALUES ('nonce-deep-80-spam', 'deep_investigate', %s, 'phish@manual-spam.example',
+                           '<p2-133@manual-spam.example>', 'Configured Spam', 133, 777, now(), now(), 'wacht')""",
+                (self.mailbox,),
+            )
+
+        box = _RealProtocolBox({133: raw}, uidvalidity=777)
+        box.conn.noop = lambda: ("OK", [b"OK"])
+        custom_cfg = copy.deepcopy(self.cfg)
+        object.__setattr__(custom_cfg, "folders", config.FoldersCfg(review="Configured Spam", spam="Configured Spam"))
+        applied = card_intents.apply_pending(
+            self.store, box, mailbox=self.mailbox,
+            cfg=custom_cfg,
+            enqueue_investigator=main._enqueue_human_investigation,
+        )
+        self.assertEqual(applied["applied"], 1)
+        self.assertNotIn("Configured Spam", [f for f, _ in getattr(box, "select_calls", [])])
+        job = investigator_worker.claim_next_job(self.store.db, self.mailbox)
+        self.assertIsNotNone(job)
+        self.assertNotIn("source_folder", job["payload"] or {})
+        self.assertEqual((job["payload"] or {}).get("source_folder", ""), "")
+
 
 @unittest.skipUnless(SOCKET, "local PostgreSQL server not available")
 class ProfileScopeInvestigatorPgTests(DecisionFixture, unittest.TestCase):

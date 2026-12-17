@@ -574,19 +574,52 @@ def _is_missing_uid_error(exc: Exception) -> bool:
     return isinstance(exc, RuntimeError) and "returned no body" in str(exc).lower()
 
 
-def _is_forbidden_readonly_folder(box, folder: str) -> bool:
+def _configured_spam_folders(cfg, box=None) -> frozenset[str]:
+    out: set[str] = set()
+    raw_spam = str(getattr(getattr(cfg, "folders", None), "spam", "") or "").strip()
+    if not raw_spam:
+        return frozenset()
+    if raw_spam.lower() != "auto":
+        out.add(raw_spam.lower())
+        return frozenset(out)
+    resolve_fn = getattr(box, "resolve_spam_folder", None) if box is not None else None
+    if callable(resolve_fn):
+        try:
+            resolved = str(resolve_fn(raw_spam) or "").strip()
+            if resolved:
+                out.add(resolved.lower())
+        except Exception:
+            pass
+    return frozenset(out)
+
+
+def _is_forbidden_readonly_folder(
+    box,
+    folder: str,
+    *,
+    extra_forbidden: frozenset[str] | set[str] | tuple[str, ...] = (),
+) -> bool:
     clean = (folder or "").strip().strip('"').strip()
-    if not clean or clean.lower() in FORBIDDEN_TARGETS:
+    if not clean:
+        return True
+    low = clean.lower()
+    if low in FORBIDDEN_TARGETS or low in {str(f).strip().lower() for f in extra_forbidden if f}:
         return True
     return imap_context.is_forbidden_folder(clean, box=box)
 
 
-def _search_folder_by_mid_readonly(box, folder: str, expected_mid: str) -> bytes | None:
+def _search_folder_by_mid_readonly(
+    box,
+    folder: str,
+    expected_mid: str,
+    *,
+    extra_forbidden: frozenset[str] | set[str] | tuple[str, ...] = (),
+) -> bytes | None:
     """Strictly read-only EXAMINE + Message-ID search + BODY.PEEK[] in a non-INBOX folder."""
     clean = (folder or "").strip()
     if not clean or clean.upper() == "INBOX" or not expected_mid:
         return None
-    if _is_forbidden_readonly_folder(box, clean):
+    if _is_forbidden_readonly_folder(box, clean, extra_forbidden=extra_forbidden):
         return None
     expected_norm = (imap_context._normalize_mid(expected_mid) or expected_mid).strip().lower()
     if not expected_norm:
@@ -648,6 +681,7 @@ def _fetch_raw_peek_readonly(
     *,
     source_folder: str = "",
     fallback_folders: tuple[str, ...] = (),
+    extra_forbidden: frozenset[str] | set[str] | tuple[str, ...] = (),
 ) -> bytes | None:
     """Strictly read-only EXAMINE + BODY.PEEK[] fetch across INBOX and safe quarantine folders."""
     if box is None:
@@ -684,7 +718,9 @@ def _fetch_raw_peek_readonly(
     def _search_non_inbox(folder: str) -> bytes | None:
         nonlocal selected_non_inbox
         selected_non_inbox = True
-        return _search_folder_by_mid_readonly(box, folder, expected_mid)
+        return _search_folder_by_mid_readonly(
+            box, folder, expected_mid, extra_forbidden=extra_forbidden,
+        )
 
     src_clean = (source_folder or "").strip()
     src_is_non_inbox = bool(src_clean and src_clean.upper() != "INBOX")
@@ -696,14 +732,14 @@ def _fetch_raw_peek_readonly(
         if not clean or clean.upper() == "INBOX":
             continue
         low = clean.lower()
-        if low in seen_low or _is_forbidden_readonly_folder(box, clean):
+        if low in seen_low or _is_forbidden_readonly_folder(box, clean, extra_forbidden=extra_forbidden):
             continue
         seen_low.add(low)
         candidates.append(clean)
 
     raw: bytes | None = None
     if src_is_non_inbox and expected_mid:
-        if not _is_forbidden_readonly_folder(box, src_clean):
+        if not _is_forbidden_readonly_folder(box, src_clean, extra_forbidden=extra_forbidden):
             raw = _search_non_inbox(src_clean)
         if raw is None:
             raw = _peek_inbox()
@@ -758,6 +794,7 @@ def process_one_job(
         )
         if f
     )
+    extra_forbidden = _configured_spam_folders(cfg, box)
 
     try:
         raw = _fetch_raw_peek_readonly(
@@ -767,6 +804,7 @@ def process_one_job(
             message_id,
             source_folder=source_folder,
             fallback_folders=fallback_folders,
+            extra_forbidden=extra_forbidden,
         )
         if raw is None:
             with _pg_tx(db), db.cursor() as cur:

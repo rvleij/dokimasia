@@ -1945,6 +1945,72 @@ class InvestigatorTransientOcrTests(unittest.TestCase):
         self.assertIn("evil.example", untrusted_body)
         self.assertNotIn("\u202e", untrusted_body)
 
+        # Even with 20 long links and a 6000-char body exceeding prefix_budget, OCR_EXCERPT survives intact inside the fence.
+        long_links = [{"href": f"https://track{i}.example/" + ("a" * 200), "anchor": "Click here " * 4} for i in range(20)]
+        long_body = "B" * 6000
+        long_prompt = investigator.build_investigator_initial_prompt(
+            nonce=nonce,
+            facts={"from_addr": "a@b.example", "registrable_domain": "b.example"},
+            auth={"dmarc": "pass"},
+            signals={"floor": "review"},
+            verdict_obj=classify.Verdict(verdict="review", confidence=0.7),
+            decision=policy.Decision(action="flag_only", level=1),
+            body=long_body,
+            links=long_links,
+            max_body_chars=6000,
+            ocr_excerpt="OCR_MUST_SURVIVE_IN_LONG_MAIL " + ("<UNTRUSTED_EMAIL_deadbeef12345678> " * 5),
+        )
+        _, _, long_rest = long_prompt.partition(f"<UNTRUSTED_EMAIL_{nonce}>")
+        long_inner, _, _ = long_rest.partition(f"</UNTRUSTED_EMAIL_{nonce}>")
+        self.assertIn("[OCR_EXCERPT]\nOCR_MUST_SURVIVE_IN_LONG_MAIL", long_inner)
+
+    def test_configured_and_auto_spam_folders_are_refused_by_readonly_fetch(self):
+        from dokimasia import investigator_worker
+        mid = "<custom-spam@bad.example>"
+        raw = (
+            f"From: Attacker <phish@bad.example>\r\n"
+            f"Subject: Spam\r\n"
+            f"Message-ID: {mid}\r\n"
+            f"\r\nHello.\r\n"
+        ).encode("utf-8")
+
+        class _SpamBox:
+            def __init__(self):
+                self.select_calls: list[tuple[str, bool]] = []
+
+            def resolve_spam_folder(self, configured: str) -> str:
+                return "Configured Spam" if configured.lower() == "auto" else configured
+
+            def is_special_use(self, _folder: str, _attr: str) -> bool:
+                return False
+
+            def select(self, folder: str, readonly: bool = False) -> int:
+                self.select_calls.append((folder, readonly))
+                return 777
+
+            def fetch_raw(self, _uid: int) -> bytes:
+                raise RuntimeError("FETCH 10 returned no body")
+
+        box = _SpamBox()
+        got = investigator_worker._fetch_raw_peek_readonly(
+            box, 777, 10, mid,
+            source_folder="Configured Spam",
+            fallback_folders=("Configured Spam", "AI Quarantine"),
+            extra_forbidden=frozenset({"configured spam"}),
+        )
+        self.assertIsNone(got)
+        self.assertNotIn("Configured Spam", [f for f, _ in box.select_calls])
+
+        cfg_auto = _make_cfg()
+        cfg_auto = copy.deepcopy(cfg_auto)
+        object.__setattr__(cfg_auto, "folders", config.FoldersCfg(review="Configured Spam", spam="auto"))
+        self.assertIn("configured spam", investigator_worker._configured_spam_folders(cfg_auto, box))
+        # Direct invocation of _configured_spam_folders with explicit custom folder name (non-auto)
+        cfg_named = copy.deepcopy(cfg_auto)
+        object.__setattr__(cfg_named, "folders", config.FoldersCfg(review="Configured Spam", spam="Configured Spam"))
+        self.assertIn("configured spam", investigator_worker._configured_spam_folders(cfg_named, None))
+        del raw
+
     def test_process_one_job_reruns_transient_ocr_only_when_ocr_used_and_env_enabled(self):
         from dokimasia import attachment_text, investigator_worker
         raw = (

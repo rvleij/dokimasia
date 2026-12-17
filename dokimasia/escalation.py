@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import unicodedata
 from dataclasses import replace
 
 # Reuse the folding used for brand matching rather than growing a second one. Private in
@@ -584,7 +585,12 @@ def assess_contact(*, signals: dict, verdict, body: str, links, attachments,
         evidence.append('verwijst door naar een externe dienst of specialist')
     if 'off_channel' in intent and not routine:
         evidence.append('vraagt om overstap naar een ander communicatiekanaal')
-    claimed_org = (getattr(verdict, 'claimed_org', '') or '').strip()
+    raw_claimed_org = str(getattr(verdict, 'claimed_org', '') or '')
+    claimed_org = re.sub(
+        r"\s+",
+        " ",
+        "".join(ch for ch in raw_claimed_org if unicodedata.category(ch) != "Cf"),
+    ).strip()[:80].strip()
     sender_facts = facts or signals.get('facts') or {}
     freemail_org_claim = bool(claimed_org and sender_facts.get('freemail') and not routine
                               and (signals.get('first_contact') or signals.get('new_sender')))
@@ -616,6 +622,7 @@ def assess_contact(*, signals: dict, verdict, body: str, links, attachments,
     has_hard = bool(signals.get('hard') or signals.get('hard_hits'))
     ai_brand_mismatch = bool(
         sender_brand_fit == 'mismatch'
+        and (signals.get('first_contact') or signals.get('new_sender'))
         and not brand_verified
         and not has_hard
         and not is_trusted

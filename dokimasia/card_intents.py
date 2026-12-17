@@ -849,7 +849,7 @@ def _deep_investigate(
     """Enqueue an on-demand AI Investigator job requested by a human in the portal."""
     if not _is_pg(conn) or store is None or enqueue_investigator is None:
         return _skip(conn, row, "investigator_unavailable")
-    from . import features
+    from . import actions, features
     from .classify import Verdict
     from .policy import Decision
 
@@ -858,6 +858,28 @@ def _deep_investigate(
     uv = int(row.get("uidvalidity") or 0)
     mid = str(row.get("mid") or "").strip()
     source = (row.get("source_folder") or "").strip() or "INBOX"
+    forbidden_spam: set[str] = {"junk", "spam", "trash", "deleted", "deleted items", "prullenbak"}
+    raw_cfg_spam = str(getattr(getattr(cfg, "folders", None), "spam", "") or "").strip()
+    if raw_cfg_spam:
+        if raw_cfg_spam.lower() == "auto":
+            resolve_fn = getattr(box, "resolve_spam_folder", None) if box is not None else None
+            if callable(resolve_fn):
+                try:
+                    resolved = str(resolve_fn(raw_cfg_spam) or "").strip()
+                    if resolved:
+                        forbidden_spam.add(resolved.lower())
+                except Exception:
+                    pass
+        else:
+            forbidden_spam.add(raw_cfg_spam.lower())
+    source_forbidden = (
+        source.upper() != "INBOX"
+        and (
+            source.strip().strip('"').strip().lower() in forbidden_spam
+            or actions.is_forbidden_folder(source, box=box)
+        )
+    )
+    safe_source_folder = "" if source_forbidden else source
 
     with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
         cur.execute("SELECT to_regclass('dokimasia.investigator_job') IS NOT NULL AS ok")
@@ -888,27 +910,28 @@ def _deep_investigate(
     attachments = []
     refs = ()
     subj_key = features.subject_key(facts["subject"])
-    try:
-        found = _locate(box, row, source)
-        if found:
-            box.select(source, readonly=True)
-            raw = box.fetch_raw(found[0])
-            msg = features.parse_message(raw)
-            brand_names = getattr(getattr(cfg, "brands", None), "names", ()) if cfg else ()
-            authserv = getattr(getattr(cfg, "imap", None), "authserv_id", "") if cfg else ""
-            own_dom = mailbox.rsplit("@", 1)[-1] if "@" in mailbox else ""
-            parsed_facts = features.sender_facts(msg, brand_names)
-            parsed_facts["subject"] = str(msg.get("Subject", "") or facts["subject"])
-            facts = parsed_facts
-            auth = features.auth_summary(msg, authserv, own_dom) if authserv else {}
-            links = features.extract_links(msg, 25, include_plain=True)
-            attachments = features.attachments_summary(msg)
-            refs = features.thread_refs(msg)
-            subj_key = features.subject_key(facts["subject"])
-    except _Unreachable:
-        raise
-    except Exception as exc:
-        log.debug("deep_investigate raw peek fallback (%s)", type(exc).__name__)
+    if not source_forbidden:
+        try:
+            found = _locate(box, row, source)
+            if found:
+                box.select(source, readonly=True)
+                raw = box.fetch_raw(found[0])
+                msg = features.parse_message(raw)
+                brand_names = getattr(getattr(cfg, "brands", None), "names", ()) if cfg else ()
+                authserv = getattr(getattr(cfg, "imap", None), "authserv_id", "") if cfg else ""
+                own_dom = mailbox.rsplit("@", 1)[-1] if "@" in mailbox else ""
+                parsed_facts = features.sender_facts(msg, brand_names)
+                parsed_facts["subject"] = str(msg.get("Subject", "") or facts["subject"])
+                facts = parsed_facts
+                auth = features.auth_summary(msg, authserv, own_dom) if authserv else {}
+                links = features.extract_links(msg, 25, include_plain=True)
+                attachments = features.attachments_summary(msg)
+                refs = features.thread_refs(msg)
+                subj_key = features.subject_key(facts["subject"])
+        except _Unreachable:
+            raise
+        except Exception as exc:
+            log.debug("deep_investigate raw peek fallback (%s)", type(exc).__name__)
 
     ev = {}
     raw_ev = mail_row.get("decision_evidence")
@@ -950,11 +973,11 @@ def _deep_investigate(
         params = _inspect.signature(enqueue_investigator).parameters
         has_varkw = any(p.kind == _inspect.Parameter.VAR_KEYWORD for p in params.values())
         if "source_folder" in params or has_varkw:
-            extra_kw["source_folder"] = source
+            extra_kw["source_folder"] = safe_source_folder
         if "ocr_used" in params or has_varkw:
             extra_kw["ocr_used"] = bool(ev.get("ocr_used"))
     except (TypeError, ValueError):
-        extra_kw["source_folder"] = source
+        extra_kw["source_folder"] = safe_source_folder
 
     job_id = enqueue_investigator(
         store,

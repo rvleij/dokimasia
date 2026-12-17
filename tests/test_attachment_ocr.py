@@ -464,7 +464,7 @@ class HtmlDataImageOcrTests(unittest.TestCase):
         jpg_b64 = base64.b64encode(jpg_bytes).decode("ascii")
         long_filler = " ".join(["welkom"] * 300)
         html = (
-            f"<html><head><style>.hero{{background-image:url('data:image/jpeg;base64,{jpg_b64}')}}</style></head>"
+            f"<html><head><style>.tr{{\u0130:1}}.hero{{background-image:url('data:image/jpeg;base64,{jpg_b64}')}}</style></head>"
             f"<body><p>{long_filler}</p>"
             f"<img src=\"data:image/png;base64,{png_b64}\" alt=\"factuur\">"
             f"</body></html>"
