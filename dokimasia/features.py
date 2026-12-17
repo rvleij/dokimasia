@@ -11,7 +11,7 @@ import unicodedata
 from email.message import EmailMessage
 from email.utils import getaddresses, parsedate_to_datetime
 from html.parser import HTMLParser
-from urllib.parse import unquote, urlparse
+from urllib.parse import unquote, urlparse, urlsplit
 
 FREEMAIL = {"gmail.com", "googlemail.com", "hotmail.com", "outlook.com", "live.com", "yahoo.com",
             "icloud.com", "me.com", "proton.me", "protonmail.com", "gmx.de", "web.de",
@@ -447,13 +447,26 @@ def rspamd_evidence(msg: EmailMessage) -> dict:
     if not raw:
         return out
     out["present"] = True
-    head = re.match(r"\s*\S+:\s*(\w+)\s*\[\s*(-?[\d.]+)\s*/\s*(-?[\d.]+)\s*\]", raw)
+    head = re.match(
+        r"\s*\S+:\s*(\w+)\s*\[\s*(-?\d+(?:\.\d+)?)\s*/\s*(-?\d+(?:\.\d+)?)\s*\]",
+        raw,
+    )
     if head:
-        out["action"] = head.group(1).lower()
-        out["score"] = float(head.group(2))
-        out["reject"] = float(head.group(3))
-    for m in re.finditer(r"([A-Z][A-Z0-9_]{2,})\s*\(\s*(-?[\d.]+)\s*\)", raw):
-        out["symbols"].append({"name": m.group(1), "score": float(m.group(2))})
+        try:
+            score_val = float(head.group(2))
+            reject_val = float(head.group(3))
+        except ValueError:
+            score_val = reject_val = None
+        else:
+            out["action"] = head.group(1).lower()
+            out["score"] = score_val
+            out["reject"] = reject_val
+    for m in re.finditer(r"([A-Z][A-Z0-9_]{2,})\s*\(\s*(-?\d+(?:\.\d+)?)\s*\)", raw):
+        try:
+            sym_score = float(m.group(2))
+        except ValueError:
+            continue
+        out["symbols"].append({"name": m.group(1), "score": sym_score})
     out["symbols"].sort(key=lambda s: -abs(s["score"]))
     return out
 
@@ -1159,6 +1172,88 @@ def _iter_content_leaf_parts(
         yield node
 
 
+_PLAIN_URL_RE = re.compile(r"https?://[^\s<>\"']+", re.I)
+_MD_LINK_SPLIT_RE = re.compile(r"(?:\]\(|\]\[|\)\[)(?=https?://)", re.I)
+_URL_CLOSING_PAIRS = {")": "(", "]": "[", "}": "{"}
+_URL_TRAILING_PUNCT = ".,;:!?\"'>»”’\\`"
+_URL_TRAILING_ENTITY_RE = re.compile(
+    r"(?:&(?:gt|lt|quot|apos);|&#(?:93|41|125|62|34|39);|&#x(?:5d|29|7d|3e|22|27);)\Z",
+    re.I,
+)
+
+
+def clean_extracted_url(raw: str) -> str:
+    """Strip trailing prose punctuation, delimiter entities, and unbalanced closing delimiters without breaking IPv6 or balanced query brackets."""
+    url = (raw or "").strip()
+    while url:
+        m_ent = _URL_TRAILING_ENTITY_RE.search(url)
+        if m_ent:
+            url = url[: m_ent.start()]
+            continue
+        ch = url[-1]
+        if ch in _URL_TRAILING_PUNCT:
+            url = url[:-1]
+            continue
+        opener = _URL_CLOSING_PAIRS.get(ch)
+        if opener and url.count(ch) > url.count(opener):
+            url = url[:-1]
+            continue
+        break
+    return url
+
+
+def extract_plain_urls(text: str) -> list[str]:
+    """Extract plain-text http(s) URLs, splitting Markdown `[url1](url2)` and trimming unbalanced delimiters."""
+    out: list[str] = []
+    for token in _PLAIN_URL_RE.findall(text or ""):
+        for part in _MD_LINK_SPLIT_RE.split(token):
+            cleaned = clean_extracted_url(part)
+            if cleaned and cleaned.lower().startswith(("http://", "https://")):
+                out.append(cleaned)
+    return out
+
+
+def safe_urlparse(raw: str):
+    """Parse URL safely; return None on malformed/NFKC-invalid netlocs instead of raising ValueError."""
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    try:
+        parsed = urlparse(s)
+        _ = parsed.hostname
+        return parsed
+    except ValueError:
+        return None
+
+
+def safe_urlsplit(raw: str):
+    """Split URL safely; return None on malformed/NFKC-invalid netlocs instead of raising ValueError."""
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    try:
+        parsed = urlsplit(s)
+        _ = parsed.hostname
+        return parsed
+    except ValueError:
+        return None
+
+
+def safe_url_hostname(raw: str) -> str:
+    """Extract normalized lowercase hostname from a URL, or '' on malformed/control-char inputs."""
+    parsed = safe_urlparse(raw)
+    if parsed is None:
+        return ""
+    host = (parsed.hostname or "").strip(".").lower()
+    if not host or any(ord(c) < 0x20 or ord(c) == 0x7F or c.isspace() for c in host):
+        return ""
+    return host
+
+
 def extract_links(msg: EmailMessage, max_links: int = 25, *, include_plain: bool = False) -> list[dict]:
     """[{href, anchor}] — HTML anchors are extracted first so plain URLs never shadow anchor mismatches."""
     found: list[dict] = []
@@ -1190,8 +1285,7 @@ def extract_links(msg: EmailMessage, max_links: int = 25, *, include_plain: bool
         text = _decode_text_part(part)
         if not text:
             continue
-        for href in re.findall(r"https?://[^\s<>\"']+", text, re.I):
-            href = href.rstrip(".,;!)]}")
+        for href in extract_plain_urls(text):
             if href not in seen:
                 seen.add(href)
                 found.append({"href": href, "anchor": ""})
@@ -1246,7 +1340,7 @@ def attachments_summary(msg: EmailMessage, limit: int = 10) -> list[str]:
 
 
 def link_hosts(msg: EmailMessage, max_links: int = 25) -> list[str]:
-    return [urlparse(link["href"]).hostname or "" for link in extract_links(msg, max_links)]
+    return [safe_url_hostname(link["href"]) for link in extract_links(msg, max_links)]
 
 
 def cc_addrs(msg: EmailMessage) -> list[str]:
@@ -1272,8 +1366,9 @@ def _unwrapped_url_hosts(href: str) -> list[str]:
             break
         decoded = step
     hosts: list[str] = []
-    for m in re.finditer(r"https?://([^/\s?#'\"<>]+)", decoded, re.I):
-        host = m.group(1).split("@")[-1].split(":")[0].strip(".").lower()
+    for m in re.finditer(r"https?://([^/\s?#'\"<>\\]+)", decoded, re.I):
+        auth_part = clean_extracted_url(m.group(1))
+        host = safe_url_hostname("https://" + auth_part)
         if host and host not in hosts:
             hosts.append(host)
     return hosts
@@ -1284,10 +1379,7 @@ def _normalize_host_candidate(raw: str) -> str:
     if not val:
         return ""
     if "://" in val:
-        try:
-            return (urlparse(val).hostname or "").strip(".").lower()
-        except ValueError:
-            return ""
+        return safe_url_hostname(val)
     return val.split("/", 1)[0].split("@")[-1].split(":")[0].strip(".").lower()
 
 
@@ -1867,7 +1959,7 @@ def extract_callback_signals(
         href = str(item.get("href") or "").strip()
         if not href.lower().startswith(("http://", "https://")):
             continue
-        host = (urlparse(href).hostname or "").strip(".").lower()
+        host = safe_url_hostname(href)
         if not host:
             continue
         if sender_reg and registrable_domain(host) == sender_reg:
@@ -1875,11 +1967,10 @@ def extract_callback_signals(
         external_links += 1
 
     combined = "\n".join(p for p in (body or "", extra_text or "") if p)
-    if _CALLBACK_URL_RE.search(combined):
-        for raw_url in _CALLBACK_URL_RE.findall(combined):
-            host = (urlparse(raw_url.rstrip(".,;:!?")).hostname or "").strip(".").lower()
-            if host and (not sender_reg or registrable_domain(host) != sender_reg):
-                external_links += 1
+    for raw_url in extract_plain_urls(combined):
+        host = safe_url_hostname(raw_url)
+        if host and (not sender_reg or registrable_domain(host) != sender_reg):
+            external_links += 1
 
     zero_external_links = external_links == 0
     low = combined.lower()

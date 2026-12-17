@@ -49,10 +49,14 @@ class _SafeRdapRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if code not in (301, 302, 303, 307, 308) or self.hops >= self.max_hops:
             return None
-        parsed = urlparse(newurl)
-        if parsed.scheme != "https" or not parsed.hostname:
+        try:
+            parsed = urlparse(newurl)
+            host = parsed.hostname
+        except ValueError:
             return None
-        if virustotal.public_host(f"https://{parsed.hostname}") != parsed.hostname.lower():
+        if parsed.scheme != "https" or not host:
+            return None
+        if virustotal.public_host(f"https://{host}") != host.lower():
             return None
         self.hops += 1
         return Request(newurl, headers={"Accept": "application/rdap+json, application/json", "User-Agent": "dokimasia-rdap/1.0"})

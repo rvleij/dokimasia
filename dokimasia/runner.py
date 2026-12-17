@@ -18,6 +18,7 @@ import signal
 import subprocess
 import sys
 import time
+import tomllib
 from typing import Callable, Mapping
 
 from . import instance as _instance
@@ -30,6 +31,8 @@ MAX_RESTART_DELAY_S = 60.0
 HEALTHY_UPTIME_RESET_S = 60.0
 HEARTBEAT_INTERVAL_S = 15.0
 SHUTDOWN_GRACE_S = 15.0
+MAX_CONSECUTIVE_CYCLE_ERRORS = 3
+WORKER_STARTUP_GRACE_S = 300.0
 
 
 def _resolve_single_config(
@@ -176,6 +179,38 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 
+def _read_mailbox_health_meta(cfg_path: Path) -> tuple[str, float]:
+    """Read `[db].health_path` (or `<imap.db_path>.health`) and poll/idle budget from mailbox TOML."""
+    try:
+        with cfg_path.open("rb") as fh:
+            raw = tomllib.load(fh)
+    except (OSError, ValueError):
+        return "", 0.0
+    if not isinstance(raw, dict):
+        return "", 0.0
+    db_cfg = raw.get("db") if isinstance(raw.get("db"), dict) else {}
+    imap_cfg = raw.get("imap") if isinstance(raw.get("imap"), dict) else {}
+    health_path = str(db_cfg.get("health_path", "") or "").strip()
+    if not health_path:
+        db_path = str(imap_cfg.get("db_path", "") or "").strip()
+        if db_path:
+            health_path = db_path + ".health"
+    if not health_path:
+        return "", 0.0
+    idle_val = imap_cfg.get("idle", True)
+    idle = bool(idle_val) if isinstance(idle_val, bool) else True
+    try:
+        idle_s = int(imap_cfg.get("idle_seconds", 1500))
+    except (TypeError, ValueError):
+        idle_s = 1500
+    try:
+        poll_s = int(imap_cfg.get("poll_seconds", 10))
+    except (TypeError, ValueError):
+        poll_s = 10
+    max_poll_age = float(max(idle_s if idle else poll_s, poll_s, 60)) + 300.0
+    return health_path, max_poll_age
+
+
 def healthcheck(
     health_path: str | Path | None = None,
     *,
@@ -183,7 +218,7 @@ def healthcheck(
     now: float | None = None,
     check_pid: bool = True,
 ) -> int:
-    """Return 0 when the runner heartbeat is fresh and every mailbox worker is running."""
+    """Return 0 when the runner heartbeat is fresh and every mailbox worker is running and healthy."""
     path = Path(
         health_path
         or os.environ.get("DOKIMASIA_RUNNER_HEALTH", "").strip()
@@ -207,6 +242,45 @@ def healthcheck(
             return 1
         if check_pid and not _pid_alive(entry.get("pid")):
             return 1
+        mb_health_path = str(entry.get("health_path") or "").strip()
+        if mb_health_path:
+            try:
+                mb_data = json.loads(Path(mb_health_path).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                mb_data = None
+            started_at = entry.get("started_at")
+            has_started = (
+                isinstance(started_at, (int, float))
+                and not isinstance(started_at, bool)
+                and float(started_at) > 0
+            )
+            past_grace = has_started and (current - float(started_at)) > WORKER_STARTUP_GRACE_S
+            if not isinstance(mb_data, dict):
+                if past_grace:
+                    return 1
+                continue
+            try:
+                consec_err = int(mb_data.get("consecutive_errors") or 0)
+            except (TypeError, ValueError):
+                consec_err = 0
+            last_error_at = mb_data.get("last_error_at")
+            stale_prev_err = (
+                has_started
+                and isinstance(last_error_at, (int, float))
+                and not isinstance(last_error_at, bool)
+                and 0 < float(last_error_at) < float(started_at)
+            )
+            if consec_err >= MAX_CONSECUTIVE_CYCLE_ERRORS and not stale_prev_err:
+                return 1
+            last_poll = mb_data.get("last_poll")
+            if isinstance(last_poll, (int, float)) and not isinstance(last_poll, bool):
+                if float(last_poll) > current + 60.0:
+                    return 1
+                max_poll_age = float(entry.get("max_poll_age") or 1800.0)
+                if past_grace and (float(last_poll) <= 0 or (current - float(last_poll)) > max_poll_age):
+                    return 1
+            elif past_grace:
+                return 1
     return 0
 
 
@@ -248,8 +322,11 @@ class Runner:
         for label, cfg_path in self.mailboxes:
             if label in self._workers:
                 raise ValueError(f"duplicate mailbox label {label!r}")
+            mb_health_path, max_poll_age = _read_mailbox_health_meta(cfg_path)
             self._workers[label] = {
                 "config": cfg_path,
+                "health_path": mb_health_path,
+                "max_poll_age": max_poll_age,
                 "proc": None,
                 "started_at": 0.0,
                 "next_start": 0.0,
@@ -330,12 +407,17 @@ class Runner:
         for label, state in self._workers.items():
             proc = state["proc"]
             running = proc is not None and proc.poll() is None
-            snapshot[label] = {
+            entry = {
                 "pid": getattr(proc, "pid", None) if running else None,
                 "running": running,
                 "restarts": state["restarts"],
                 "last_rc": state["last_rc"],
+                "started_at": state["started_at"],
             }
+            if state["health_path"]:
+                entry["health_path"] = state["health_path"]
+                entry["max_poll_age"] = state["max_poll_age"]
+            snapshot[label] = entry
         try:
             _atomic_write_json(self.health_path, {"heartbeat": now, "mailboxes": snapshot})
         except OSError as exc:
