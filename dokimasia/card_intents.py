@@ -948,8 +948,11 @@ def _deep_investigate(
     extra_kw: dict = {}
     try:
         params = _inspect.signature(enqueue_investigator).parameters
-        if "source_folder" in params or any(p.kind == _inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        has_varkw = any(p.kind == _inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if "source_folder" in params or has_varkw:
             extra_kw["source_folder"] = source
+        if "ocr_used" in params or has_varkw:
+            extra_kw["ocr_used"] = bool(ev.get("ocr_used"))
     except (TypeError, ValueError):
         extra_kw["source_folder"] = source
 

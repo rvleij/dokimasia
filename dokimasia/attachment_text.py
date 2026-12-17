@@ -5,8 +5,11 @@ or denied sandbox is a coverage failure, never an in-process fallback or clean s
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import glob
 import hashlib
+from html.parser import HTMLParser
 import importlib.util
 import json
 import os
@@ -64,6 +67,186 @@ MAX_OCR_TEXT = 8_000
 MAX_OCR_HOSTS = 10
 MAX_OCR_EXCERPT = 4_000
 MIN_QR_IMAGE_BYTES = 512
+MAX_INLINE_DATA_IMAGES = 4
+MAX_HTML_DATA_SCAN_BYTES = 10 * 1024 * 1024
+DATA_IMAGE_TYPES = {
+    'image/png': 'png',
+    'image/jpeg': 'jpeg',
+    'image/jpg': 'jpeg',
+    'image/svg+xml': 'svg',
+}
+_HTML_DATA_IMG_TAGS = frozenset(('img', 'input', 'source', 'image'))
+_HTML_DATA_IMG_ATTRS = frozenset(('src', 'href', 'xlink:href'))
+
+
+def _decode_data_image_uri(uri: str, *, max_bytes: int = MAX_INPUT) -> tuple[str, bytes] | None:
+    """Decode one `data:image/...;base64,...` URI safely without regexes."""
+    raw = str(uri or '').strip()
+    if len(raw) < 16 or raw[:5].lower() != 'data:':
+        return None
+    comma = raw.find(',', 5)
+    if comma <= 5:
+        return None
+    meta = raw[5:comma]
+    tokens = [tok.strip().lower() for tok in meta.split(';') if tok.strip()]
+    if not tokens:
+        return None
+    kind = DATA_IMAGE_TYPES.get(tokens[0])
+    if not kind or 'base64' not in tokens[1:]:
+        return None
+    b64_raw = raw[comma + 1:]
+    if not b64_raw or len(b64_raw) > max_bytes * 2:
+        return None
+    b64_clean = ''.join(b64_raw.split())
+    if not b64_clean or len(b64_clean) > ((max_bytes * 4) // 3) + 16:
+        return None
+    if len(b64_clean) % 4 in (2, 3) and '=' not in b64_clean:
+        b64_clean += '=' * (4 - (len(b64_clean) % 4))
+    try:
+        data = base64.b64decode(b64_clean, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    if not data or len(data) > max_bytes:
+        return None
+    if kind in ('png', 'jpeg') and len(data) < MIN_QR_IMAGE_BYTES:
+        return None
+    return kind, data
+
+
+def _iter_css_data_urls(text: str, *, max_items: int = MAX_INLINE_DATA_IMAGES * 4) -> list[str]:
+    """Extract `data:image/...` URIs from CSS `url(...)` declarations in O(N) time."""
+    s = str(text or '')
+    if not s or 'data:image/' not in s.lower():
+        return []
+    lower = s.lower()
+    out: list[str] = []
+    pos = 0
+    n = len(s)
+    while pos < n and len(out) < max_items:
+        idx = lower.find('url(', pos)
+        if idx < 0:
+            break
+        cur = idx + 4
+        while cur < n and s[cur].isspace():
+            cur += 1
+        if cur >= n:
+            break
+        quote = s[cur] if s[cur] in ("'", '"') else ''
+        if quote:
+            cur += 1
+            end = s.find(quote, cur)
+            if end < 0:
+                break
+            cand = s[cur:end].strip()
+            close_paren = s.find(')', end + 1)
+            pos = (close_paren + 1) if close_paren >= 0 else (end + 1)
+        else:
+            end = s.find(')', cur)
+            if end < 0:
+                break
+            cand = s[cur:end].strip()
+            pos = end + 1
+        if cand[:11].lower() == 'data:image/':
+            out.append(cand)
+    return out
+
+
+class _HtmlDataImageExtractor(HTMLParser):
+    """Stdlib HTMLParser collector for inline base64 data-URI images and SVG snippets."""
+
+    def __init__(self, *, max_images: int = MAX_INLINE_DATA_IMAGES, skip_hashes: set[str] | None = None):
+        super().__init__(convert_charrefs=True)
+        self.limit = max(0, int(max_images))
+        self.seen: set[str] = set(skip_hashes or ())
+        self.items: list[tuple[str, bytes, str]] = []
+        self._in_style = 0
+        self._style_chunks: list[str] = []
+        self._style_len = 0
+
+    def _add_candidate(self, uri: str) -> None:
+        if len(self.items) >= self.limit:
+            return
+        decoded = _decode_data_image_uri(uri)
+        if decoded is None:
+            return
+        kind, data = decoded
+        sha = hashlib.sha256(data).hexdigest()
+        if sha in self.seen:
+            return
+        self.seen.add(sha)
+        self.items.append((kind, data, sha))
+
+    def _flush_style(self) -> None:
+        if not self._style_chunks:
+            return
+        css = ''.join(self._style_chunks)
+        self._style_chunks.clear()
+        self._style_len = 0
+        for cand in _iter_css_data_urls(css, max_items=max(4, self.limit * 4)):
+            self._add_candidate(cand)
+            if len(self.items) >= self.limit:
+                break
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = (tag or '').lower()
+        if t == 'style':
+            self._in_style += 1
+        if len(self.items) >= self.limit:
+            return
+        for raw_name, raw_val in attrs:
+            if not raw_val:
+                continue
+            attr = (raw_name or '').lower()
+            val = raw_val.strip()
+            if not val:
+                continue
+            if t in _HTML_DATA_IMG_TAGS and attr in _HTML_DATA_IMG_ATTRS and val[:11].lower() == 'data:image/':
+                self._add_candidate(val)
+            elif attr == 'style' and 'data:image/' in val.lower():
+                for cand in _iter_css_data_urls(val, max_items=max(4, self.limit * 2)):
+                    self._add_candidate(cand)
+                    if len(self.items) >= self.limit:
+                        break
+            if len(self.items) >= self.limit:
+                break
+
+    def handle_endtag(self, tag: str) -> None:
+        if (tag or '').lower() == 'style' and self._in_style > 0:
+            self._in_style -= 1
+            if self._in_style == 0:
+                self._flush_style()
+
+    def handle_data(self, data: str) -> None:
+        if self._in_style > 0 and data and len(self.items) < self.limit and self._style_len < MAX_HTML_DATA_SCAN_BYTES:
+            remaining = MAX_HTML_DATA_SCAN_BYTES - self._style_len
+            chunk = data[:remaining]
+            self._style_chunks.append(chunk)
+            self._style_len += len(chunk)
+
+    def close(self) -> None:
+        self._flush_style()
+        super().close()
+
+
+def _extract_html_data_images(
+    html_text: str,
+    *,
+    max_images: int = MAX_INLINE_DATA_IMAGES,
+    skip_hashes: set[str] | None = None,
+) -> list[tuple[str, bytes, str]]:
+    """Return deduplicated `(kind, data, sha256)` images from inline `data:image/` URIs in HTML."""
+    if not html_text or max_images <= 0:
+        return []
+    bounded = html_text[:MAX_HTML_DATA_SCAN_BYTES]
+    if 'data:image/' not in bounded.lower():
+        return []
+    parser = _HtmlDataImageExtractor(max_images=max_images, skip_hashes=skip_hashes)
+    try:
+        parser.feed(bounded)
+        parser.close()
+    except Exception:
+        return parser.items[:max_images]
+    return parser.items[:max_images]
 
 
 def _tessdata_dir() -> str:
@@ -212,7 +395,8 @@ def inspect_attachments(msg) -> tuple[list[dict], list[dict], list[str], dict]:
     ocr_text_len = 0
     ocr_used = False
     active_content: list[dict] = []
-    total = 0; count = 0; img_count = 0
+    total = 0; count = 0; img_count = 0; inline_img_count = 0
+    seen_img_hashes: set[str] = set()
 
     def _collect_ocr(result: dict, attachment_meta: dict, seen_ibans: set[str]) -> None:
         nonlocal ocr_text_len, ocr_used
@@ -265,9 +449,13 @@ def inspect_attachments(msg) -> tuple[list[dict], list[dict], list[str], dict]:
             data = part.get_payload(decode=True) or b''
             if len(data) < MIN_QR_IMAGE_BYTES or len(data) > MAX_INPUT or total + len(data) > MAX_TOTAL:
                 continue
+            img_sha = hashlib.sha256(data).hexdigest()
+            if img_sha in seen_img_hashes:
+                continue
+            seen_img_hashes.add(img_sha)
             total += len(data)
             img_count += 1
-            img_item = {'index': index, 'sha256': hashlib.sha256(data).hexdigest()}
+            img_item = {'index': index, 'sha256': img_sha}
             from .attachment_channel import extract_external
             result = extract_external(img_kind, data)
             if result.get('status') == 'ok':
@@ -275,6 +463,60 @@ def inspect_attachments(msg) -> tuple[list[dict], list[dict], list[str], dict]:
                     if isinstance(h, str) and h and h not in qr_hosts:
                         qr_hosts.append(h)
                 _collect_ocr(result, img_item, set())
+            continue
+        if mime == 'text/html' and not name and part.get_content_disposition() != 'attachment':
+            if not enabled or inline_img_count >= MAX_INLINE_DATA_IMAGES or img_count >= MAX_ATTACHMENTS:
+                continue
+            raw_payload = part.get_payload()
+            if isinstance(raw_payload, str) and len(raw_payload) > MAX_HTML_DATA_SCAN_BYTES * 2:
+                continue
+            raw_bytes = part.get_payload(decode=True)
+            if not isinstance(raw_bytes, (bytes, bytearray)) or not raw_bytes:
+                continue
+            if len(raw_bytes) > MAX_HTML_DATA_SCAN_BYTES:
+                raw_bytes = raw_bytes[:MAX_HTML_DATA_SCAN_BYTES]
+            charset = part.get_content_charset() or 'utf-8'
+            try:
+                html_text = bytes(raw_bytes).decode(charset, errors='replace')
+            except LookupError:
+                html_text = bytes(raw_bytes).decode('utf-8', errors='replace')
+            from .attachment_channel import extract_external
+            for d_kind, d_bytes, d_sha in _extract_html_data_images(
+                html_text,
+                max_images=MAX_INLINE_DATA_IMAGES - inline_img_count,
+                skip_hashes=seen_img_hashes,
+            ):
+                if d_sha in seen_img_hashes:
+                    continue
+                if inline_img_count >= MAX_INLINE_DATA_IMAGES or img_count >= MAX_ATTACHMENTS:
+                    break
+                if len(d_bytes) > MAX_INPUT or total + len(d_bytes) > MAX_TOTAL:
+                    continue
+                seen_img_hashes.add(d_sha)
+                total += len(d_bytes)
+                img_count += 1
+                inline_img_count += 1
+                inline_item = {'index': index, 'sha256': d_sha, 'inline_data_uri': True}
+                result = extract_external(d_kind, d_bytes)
+                status = result.get('status')
+                if status == 'ok':
+                    for h in result.get('qr_hosts') or ():
+                        if isinstance(h, str) and h and h not in qr_hosts:
+                            qr_hosts.append(h)
+                    _collect_ocr(result, inline_item, set())
+                raw_link_hosts = result.get('link_hosts')
+                if d_kind == 'svg' and isinstance(raw_link_hosts, list):
+                    for h in raw_link_hosts[:MAX_LINK_HOSTS]:
+                        if isinstance(h, str) and h and len(h) <= 253:
+                            all_link_hosts.add(h)
+                            svg_link_hosts.add(h)
+                if d_kind == 'svg' and status == 'active_content':
+                    raw_reasons = result.get('active_reasons')
+                    reasons = sorted({
+                        r for r in (raw_reasons if isinstance(raw_reasons, list) else ())
+                        if isinstance(r, str) and r and len(r) <= 64
+                    })[:MAX_ACTIVE_REASONS]
+                    active_content.append({'kind': 'svg', 'reasons': reasons})
             continue
         if (not name and part.get_content_disposition() != 'attachment'
                 and mime not in TYPES and mime not in EXTRA_TYPES):
@@ -298,6 +540,8 @@ def inspect_attachments(msg) -> tuple[list[dict], list[dict], list[str], dict]:
         if len(data) > MAX_INPUT or total > MAX_TOTAL:
             coverage.append(dict(item, status='limit')); continue
         item['sha256'] = hashlib.sha256(data).hexdigest()
+        if kind == 'svg':
+            seen_img_hashes.add(item['sha256'])
         from .attachment_channel import extract_external
         result = extract_external(kind, data)
         status = result['status']

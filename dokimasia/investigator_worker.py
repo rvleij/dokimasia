@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 import json
 import logging
 import math
+import os
 import threading
 import time
 from typing import Any
@@ -137,6 +138,7 @@ def build_job_payload(
     composite_drift: dict | None = None,
     mailbox_surprise: dict | None = None,
     ocr_link_hosts: list[str] | None = None,
+    ocr_used: bool = False,
     source_folder: str = "",
 ) -> dict[str, Any]:
     """Build a sanitized, zero-raw-body JSON snapshot of Phase-1 facts for PG storage."""
@@ -285,6 +287,8 @@ def build_job_payload(
     clean_source = str(source_folder or "").strip()[:120]
     if clean_source:
         out["source_folder"] = clean_source
+    if ocr_used:
+        out["ocr_used"] = True
     return out
 
 
@@ -777,6 +781,16 @@ def process_one_job(
 
         msg = features.parse_message(raw)
         body = features.body_text(msg)
+        ocr_excerpt = ""
+        if payload.get("ocr_used") and os.environ.get("DOKIMASIA_ATTACHMENT_EXTRACTION") == "1":
+            try:
+                from . import attachment_text as _att_text
+                _att_res = _att_text.inspect_attachments(msg)
+                if isinstance(_att_res, tuple) and len(_att_res) >= 4 and isinstance(_att_res[3], dict):
+                    ocr_excerpt = str(_att_res[3].get("ocr_text_excerpt") or "")[:2000]
+            except Exception as exc:
+                log.debug("transient investigator OCR unavailable for job %s: %s", job_id, type(exc).__name__)
+                ocr_excerpt = ""
         facts = payload.get("facts") or {}
         auth = payload.get("auth") or {}
         signals = payload.get("signals") or {}
@@ -819,6 +833,7 @@ def process_one_job(
             verdict_obj=verdict_obj,
             decision=decision_obj,
             body=body,
+            ocr_excerpt=ocr_excerpt,
             links=payload.get("links"),
             attachments=payload.get("attachments"),
             payment=payload.get("payment"),

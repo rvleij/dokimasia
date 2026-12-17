@@ -1380,6 +1380,7 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
                     composite_drift=composite_drift,
                     mailbox_surprise=mailbox_surprise,
                     ocr_link_hosts=sig.get('ocr_link_hosts') or ocr_link_hosts,
+                    ocr_used=bool(attachment_findings.get('ocr_used')),
                     source_folder=(done['folder'] if done.get('moved') and done.get('folder') else ''),
                 )
                 if catchup:
@@ -1642,6 +1643,7 @@ def _enqueue_human_investigation(
     payment: dict,
     refs: tuple,
     subject_key_text: str,
+    ocr_used: bool = False,
     source_folder: str = "",
     in_transaction: bool = True,
 ):
@@ -1649,6 +1651,7 @@ def _enqueue_human_investigation(
         facts=facts, auth=auth, signals=signals_dict, verdict=verdict,
         decision=decision, links=links, attachments=attachments,
         payment=payment, refs=refs, subject_key_text=subject_key_text,
+        ocr_used=ocr_used,
         source_folder=source_folder,
     )
     return investigator_worker.enqueue_job(
