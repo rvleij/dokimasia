@@ -50,7 +50,7 @@ jobs:
           DOCS_EXACT_PATHS = frozenset({".github/FUNDING.yml"})
 
           def is_docs_only(path: str) -> bool:
-              norm = path.strip().lstrip("./")
+              norm = path.strip().removeprefix("./")
               if not norm:
                   return True
               if "/" not in norm:
@@ -59,7 +59,7 @@ jobs:
 
           def changed_files(rev_range: str) -> list[str] | None:
               proc = subprocess.run(
-                  ["git", "diff", "--name-only", rev_range],
+                  ["git", "diff", "--name-only", "--no-renames", rev_range],
                   capture_output=True,
                   text=True,
                   check=False,

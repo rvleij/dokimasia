@@ -101,6 +101,9 @@ class PackagingAndExamplesTests(unittest.TestCase):
         self.assertIn("--coverage-markdown", ci_text)
         self.assertIn("limit-severities-for-sarif: true", ci_text)
         self.assertIn("needs.changes.outputs.code == 'true'", ci_text)
+        self.assertIn("--no-renames", ci_text)
+        self.assertIn('removeprefix("./")', ci_text)
+        self.assertNotIn('.lstrip("./")', ci_code)
 
         rel_text = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         rel_code = "\n".join(ln for ln in rel_text.splitlines() if not ln.lstrip().startswith("#"))
