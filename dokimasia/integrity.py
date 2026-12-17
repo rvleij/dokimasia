@@ -147,7 +147,7 @@ def strict_json(text):
         return result
     return json.loads(text,object_pairs_hook=pairs,parse_constant=lambda _: (_ for _ in ()).throw(ValueError('nonfinite JSON')))
 
-def closure(root, entrypoints):
+def closure(root, entrypoints, imports_cache=None):
     import ast
     from pathlib import Path
     root=Path(root).resolve(); found=set(); queue=list(entrypoints)
@@ -169,12 +169,16 @@ def closure(root, entrypoints):
         found.add(name); path=root/name
         if not path.resolve().is_relative_to(root): raise ValueError('outside-root origin')
         if not path.exists() or not name.endswith('.py'): continue
+        if imports_cache is not None and name in imports_cache:
+            queue.extend(imports_cache[name])
+            continue
+        deps=[]
         tree=ast.parse(path.read_text(),filename=name)
         if name.startswith('dokimasia/'):
             pkg_parts=name.split('/')[:-1]
             for i in range(1,len(pkg_parts)+1):
                 init='/'.join(pkg_parts[:i])+'/__init__.py'
-                if init!=name and (root/init).exists(): queue.append(init)
+                if init!=name and (root/init).exists(): deps.append(init)
         for node in ast.walk(tree):
             targets=[]
             if isinstance(node,ast.Import): targets=[a.name for a in node.names]
@@ -199,10 +203,13 @@ def closure(root, entrypoints):
                 if not (isinstance(value,ast.BinOp) and isinstance(value.op,ast.Div) and isinstance(value.left,ast.Name) and value.left.id=='APP' and isinstance(value.right,ast.Constant) and isinstance(value.right.value,str)): raise ValueError('unresolved file import')
                 local=value.right.value
                 if not local.startswith('scripts/') or '..' in Path(local).parts or not local.endswith('.py'): raise ValueError('unsafe file import')
-                queue.append(local)
+                deps.append(local)
             for target in targets:
                 c=candidate(target)
-                if c: queue.append(c)
+                if c: deps.append(c)
+        if imports_cache is not None:
+            imports_cache[name]=deps
+        queue.extend(deps)
     return found
 '''
 exec(PROBE_CORE)
@@ -249,16 +256,17 @@ except Exception as exc:
 print(json.dumps({'files':files,'origins':origins,'errors':sorted(set(errors)),'bundle':bundle}))
 '''
 
-def source_manifest(component, root):
+def source_manifest(component, root, *, _imports_cache=None):
     spec=COMPONENTS[component]
-    reached=runtime_closure(root,spec['entrypoints'])
+    reached=runtime_closure(root,spec['entrypoints'],imports_cache=_imports_cache)
     if reached-set(spec['files']): raise ValueError('source unregistered-import')
     return file_manifest(root,spec['files'])
 
 def build_manifest(root):
     components={}
+    imports_cache={}
     for c in COMPONENTS:
-        files=source_manifest(c,root)
+        files=source_manifest(c,root,_imports_cache=imports_cache)
         components[c]={'files':files,'sha':manifest_sha(files)}
     return {'version':VERSION,'components':components}
 

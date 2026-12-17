@@ -1,6 +1,7 @@
 """Offline integrity acceptance. Never needs Docker, mail or database credentials."""
 import ast
 import contextlib
+import copy
 import importlib.util
 import io
 import json
@@ -78,8 +79,9 @@ class IntegrityTest(unittest.TestCase):
             self.assertIn('dokimasia/'+name+'.py',i.COMPONENTS['daemon']['files'])
         self.assertIn('watchdog',i.COMPONENTS)
         self.assertEqual(i.UNITS['watchdog']['container'],'dokimasia-watchdog')
+        imports_cache = {}
         for component in i.COMPONENTS:
-            for path in i.runtime_closure(ROOT, i.COMPONENTS[component]['entrypoints']):
+            for path in i.runtime_closure(ROOT, i.COMPONENTS[component]['entrypoints'], imports_cache=imports_cache):
                 self.assertIn(path,i.COMPONENTS[component]['files'],(component,path))
         registered=set().union(*(set(v['files']) for v in i.COMPONENTS.values()))
         all_files={str(p.relative_to(ROOT)) for d in ['dokimasia','scripts'] for p in (ROOT/d).rglob('*.py')}
@@ -199,15 +201,32 @@ class IsolationTest(unittest.TestCase):
             for name in protected:self.assertEqual((p/name).read_bytes(),b'PROTECTED TEST')
 
 class ProtocolTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._shared_manifest()
+
+    @classmethod
+    def _shared_manifest(cls):
+        if getattr(ProtocolTest, '_cached_root', None) != ROOT:
+            from dokimasia import integrity as i
+            bundle = i.build_manifest(ROOT)
+            labels = {'org.dokimasia.build.manifest_sha': i.manifest_sha(bundle),
+                      **{'org.dokimasia.manifest.' + c: v['sha'] for c, v in bundle['components'].items()}}
+            daemon_files = dict(bundle['components']['daemon']['files'])
+            ProtocolTest._cached_root = ROOT
+            ProtocolTest._cached_manifest = (bundle, labels, daemon_files)
+        return ProtocolTest._cached_manifest
+
     def setUp(self):
         from dokimasia import integrity as i
         self.i=i
         self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup);self.p=Path(self.tmp.name)
         self.image='sha256:'+'1'*64
         self.declaration=self.p/'compose.json';self.declaration.write_text(json.dumps({'services':{'primary':{'image':self.image}}}))
-        self.bundle=i.build_manifest(ROOT)
-        self.labels={'org.dokimasia.build.manifest_sha':i.manifest_sha(self.bundle),**{'org.dokimasia.manifest.'+c:v['sha'] for c,v in self.bundle['components'].items()}}
-        self.runtime={'files':i.source_manifest('daemon',ROOT),'origins':{},'errors':[],'bundle':self.bundle}
+        bundle, labels, daemon_files = ProtocolTest._shared_manifest()
+        self.bundle=copy.deepcopy(bundle)
+        self.labels=dict(labels)
+        self.runtime={'files':dict(daemon_files),'origins':{},'errors':[],'bundle':copy.deepcopy(bundle)}
         outer=self
         class Transport:
             def __init__(self):self.calls=[]

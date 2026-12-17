@@ -648,6 +648,7 @@ room_env = "R_B"
             self.skipTest("DOKIMASIA_DSN not set")
         import uuid
         import psycopg2
+        import psycopg2.extras
         from datetime import datetime, timezone
         from dokimasia import decisions
         from dokimasia.store import Store
@@ -709,19 +710,26 @@ topic_env = "ACME_NTFY_BOB"
 """,
         )
         with patch.dict(os.environ, {instance.INSTANCE_CONFIG_ENV: str(inst_path)}, clear=False):
-            with store.db, store.db.cursor() as cur:
+            store.db.autocommit = False
+            with store.db, store.db.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                 cur.execute(
                     "INSERT INTO mail(mailbox,uidvalidity,uid,from_addr,from_domain,message_id,subject,verdict,status,first_seen) "
                     "VALUES(%s,1,10,'sender@vendor.example','vendor.example','<m10@vendor.example>','Invoice check','suspicious','classified',1700000000)",
                     ("alice@example.org",),
                 )
-            decisions.publish_mail(
-                store.db,
-                mailbox="alice@example.org",
-                uidvalidity=1,
-                uid=10,
-                notice_sender="Vendor",
-            )
+                ident = decisions.publish_mail_alert(
+                    cur,
+                    mailbox="alice@example.org",
+                    validity=1,
+                    uid=10,
+                    addr="sender@vendor.example",
+                    mid="<m10@vendor.example>",
+                    kind="review",
+                    text="Invoice check",
+                    source_folder="INBOX",
+                    sender_name="Vendor",
+                )
+            self.assertIsNotNone(ident)
             counts = decision_notices.flush(store.db, "alice", datetime(2020, 1, 1, tzinfo=timezone.utc))
             self.assertEqual(counts["backlog"], 0)
             self.assertEqual(counts["failed"], 0)

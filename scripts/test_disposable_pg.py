@@ -105,7 +105,7 @@ def discover_test_files(root: Path) -> list[str]:
 
 
 _SLOW_TEST_BOOST: dict[str, float] = {
-    "test_integrity.py": 500000.0,
+    "test_integrity.py": 120000.0,
     "test_campaign_pg.py": 250000.0,
     "test_portal_review_learning_pg.py": 250000.0,
     "test_campaign_metadata.py": 220000.0,
@@ -113,6 +113,8 @@ _SLOW_TEST_BOOST: dict[str, float] = {
     "test_decision_http.py": 200000.0,
     "test_release_train.py": 200000.0,
     "test_simple_deploy.py": 180000.0,
+    "test_store_schema_startup.py": 180000.0,
+    "test_relation_projection_v2.py": 180000.0,
 }
 
 
@@ -182,9 +184,15 @@ def _init_template_and_worker_dbs(
     sock_dir: Path,
     worker_dbs: list[str],
     env: dict[str, str],
+    *,
+    dsn_dbs: list[str] | None = None,
+    schema_test_db: str | None = None,
 ) -> str:
-    """Migrate `decisions_test` once, compute its schema fingerprint, and clone extra worker DBs."""
+    """Migrate `decisions_test` once, compute its schema fingerprint, and clone worker/DSN DBs."""
     extra_dbs = [db for db in worker_dbs if db != "decisions_test"]
+    extra_dsn_dbs = list(dsn_dbs or ())
+    if schema_test_db and schema_test_db not in extra_dsn_dbs:
+        extra_dsn_dbs.append(schema_test_db)
     code = (
         "import json, sys\n"
         "import psycopg2\n"
@@ -193,6 +201,7 @@ def _init_template_and_worker_dbs(
         "sock = sys.argv[2]\n"
         "extra_dbs = json.loads(sys.argv[3])\n"
         "marker = sys.argv[4]\n"
+        "extra_dsn_dbs = json.loads(sys.argv[5])\n"
         "from dokimasia import migrate\n"
         "from dokimasia.store import migrate_schema\n"
         "conn = psycopg2.connect(host=sock, dbname='decisions_test', user='postgres', options='-c search_path=dokimasia,public')\n"
@@ -210,19 +219,32 @@ def _init_template_and_worker_dbs(
         "        fp = ''\n"
         "finally:\n"
         "    conn.close()\n"
-        "if extra_dbs:\n"
+        "if extra_dbs or extra_dsn_dbs:\n"
         "    admin = psycopg2.connect(host=sock, dbname='postgres', user='postgres')\n"
         "    admin.autocommit = True\n"
         "    try:\n"
         "        with admin.cursor() as cur:\n"
         "            for dbname in extra_dbs:\n"
         "                cur.execute(pgsql.SQL('CREATE DATABASE {} TEMPLATE decisions_test').format(pgsql.Identifier(dbname)))\n"
+        "            if extra_dsn_dbs:\n"
+        "                cur.execute('CREATE DATABASE dsn_template')\n"
+        "        if extra_dsn_dbs:\n"
+        "            tpl = psycopg2.connect(host=sock, dbname='dsn_template', user='postgres')\n"
+        "            tpl.autocommit = True\n"
+        "            try:\n"
+        "                with tpl.cursor() as cur:\n"
+        "                    cur.execute('CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public')\n"
+        "            finally:\n"
+        "                tpl.close()\n"
+        "            with admin.cursor() as cur:\n"
+        "                for dbname in extra_dsn_dbs:\n"
+        "                    cur.execute(pgsql.SQL('CREATE DATABASE {} TEMPLATE dsn_template').format(pgsql.Identifier(dbname)))\n"
         "    finally:\n"
         "        admin.close()\n"
         "print(marker + json.dumps({'schema_fp': fp}))\n"
     )
     proc = subprocess.run(
-        [sys.executable, "-c", code, str(target_root), str(sock_dir), json.dumps(extra_dbs), _TEMPLATE_MARKER],
+        [sys.executable, "-c", code, str(target_root), str(sock_dir), json.dumps(extra_dbs), _TEMPLATE_MARKER, json.dumps(extra_dsn_dbs)],
         cwd=target_root,
         env=env,
         capture_output=True,
@@ -300,6 +322,9 @@ def _run_pool_worker(
     work_q: queue.Queue[str],
     *,
     dbname: str,
+    sock_dir: Path,
+    dsn_dbname: str,
+    schema_test_db: str = "mg_schema_test",
     schema_fp: str,
     target_root: Path,
     base_env: dict[str, str],
@@ -309,6 +334,8 @@ def _run_pool_worker(
     env = dict(base_env)
     env["HOME"] = str(home_dir)
     env["DOKIMASIA_DECISIONS_TEST_DB"] = dbname
+    env["DOKIMASIA_DSN"] = f"host={sock_dir} dbname={dsn_dbname} user=postgres"
+    env["DOKIMASIA_SCHEMA_TEST_DSN"] = f"host={sock_dir} dbname={schema_test_db} user=postgres"
     if schema_fp:
         env["DOKIMASIA_DECISIONS_TEST_SCHEMA_FP"] = schema_fp
     env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -443,17 +470,32 @@ def main(argv: list[str] | None = None) -> int:
         existing_pp = base_env.get("PYTHONPATH", "")
         base_env["PYTHONPATH"] = f"{usite}:{existing_pp}" if existing_pp else usite
         base_env["DOKIMASIA_DECISIONS_TEST_SOCKET"] = str(sock_dir)
-        for key in ("DOKIMASIA_DSN", "DOKIMASIA_PG_DSN", "DOKIMASIA_DECISIONS_TEST_DB", "DOKIMASIA_DECISIONS_TEST_SCHEMA_FP"):
+        for key in (
+            "DOKIMASIA_DSN",
+            "DOKIMASIA_PG_DSN",
+            "DOKIMASIA_SCHEMA_TEST_DSN",
+            "DOKIMASIA_DECISIONS_TEST_DB",
+            "DOKIMASIA_DECISIONS_TEST_SCHEMA_FP",
+        ):
             base_env.pop(key, None)
 
         if jobs == 1 or len(all_targets) <= 1:
             t_tpl = time.monotonic()
-            schema_fp = _init_template_and_worker_dbs(target_root, sock_dir, ["decisions_test"], base_env)
+            schema_fp = _init_template_and_worker_dbs(
+                target_root,
+                sock_dir,
+                ["decisions_test"],
+                base_env,
+                dsn_dbs=["dsn_test_w0"],
+                schema_test_db="mg_schema_test",
+            )
             tpl_elapsed = time.monotonic() - t_tpl
 
             env = dict(base_env)
             env["HOME"] = str(fake_home_root)
             env["DOKIMASIA_DECISIONS_TEST_DB"] = "decisions_test"
+            env["DOKIMASIA_DSN"] = f"host={sock_dir} dbname=dsn_test_w0 user=postgres"
+            env["DOKIMASIA_SCHEMA_TEST_DSN"] = f"host={sock_dir} dbname=mg_schema_test user=postgres"
             if schema_fp:
                 env["DOKIMASIA_DECISIONS_TEST_SCHEMA_FP"] = schema_fp
             cmd = [sys.executable, "-m", "unittest"]
@@ -477,9 +519,17 @@ def main(argv: list[str] | None = None) -> int:
         parallel_targets, serial_targets = schedule_targets(all_targets, root=target_root)
         worker_n = max(1, min(jobs, len(parallel_targets))) if parallel_targets else 1
         worker_dbs = ["decisions_test"] + [f"decisions_test_w{i}" for i in range(1, worker_n)]
+        dsn_dbs = [f"dsn_test_w{i}" for i in range(worker_n)]
 
         t_tpl = time.monotonic()
-        schema_fp = _init_template_and_worker_dbs(target_root, sock_dir, worker_dbs, base_env)
+        schema_fp = _init_template_and_worker_dbs(
+            target_root,
+            sock_dir,
+            worker_dbs,
+            base_env,
+            dsn_dbs=dsn_dbs,
+            schema_test_db="mg_schema_test",
+        )
         tpl_elapsed = time.monotonic() - t_tpl
 
         all_records: list[dict] = []
@@ -498,6 +548,8 @@ def main(argv: list[str] | None = None) -> int:
                             idx,
                             work_q,
                             dbname=worker_dbs[idx],
+                            sock_dir=sock_dir,
+                            dsn_dbname=dsn_dbs[idx],
                             schema_fp=schema_fp,
                             target_root=target_root,
                             base_env=base_env,
@@ -519,6 +571,8 @@ def main(argv: list[str] | None = None) -> int:
                     -1,
                     serial_q,
                     dbname=worker_dbs[0],
+                    sock_dir=sock_dir,
+                    dsn_dbname=dsn_dbs[0],
                     schema_fp=schema_fp,
                     target_root=target_root,
                     base_env=base_env,

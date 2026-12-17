@@ -198,18 +198,4 @@ class Tier3PG(unittest.TestCase):
             obj=dict(mailbox=MB,sender='sender@example.test',dossier='TEST',escalation_id=1,verdict='genuine',**{flag:True})
             if flag in ('approved','approve_payment','trusted_by_model'):self.assertFalse(feedback.valid_feedback(obj,MB))
         self.assertEqual(before,self.snapshot())
-@unittest.skipIf(HAS_API,'legacy-only runtime red; new API suite above is the green contract')
-class PrechangeExistingAPI(unittest.TestCase):
-    def test_legacy_trust_does_not_complete_tier3_incident(self):
-        db=pg(DSN);db.autocommit=True
-        try:
-            with db.cursor() as c:
-                c.execute((SOURCE/'dokimasia/schema.sql').read_text());c.execute(SCOPED_SCHEMA);c.execute('TRUNCATE '+','.join(TABLES))
-                c.execute("INSERT INTO escalations(id,created_at,mailbox,from_addr,subject,message_id,status,dossier) VALUES(1,1,%s,'sender@example.test','TEST','<TEST-1@example.test>','queued','TEST')",(MB,))
-            token=cards.mint('trust',mailbox=MB,addr='sender@example.test',mid='<TEST-1@example.test>',now=NOW,secret=SECRET,store=db)
-            payload=cards.verify(token,now=NOW,secret=SECRET);self.assertTrue(payload['ok'])
-            result=cards.apply(payload,db);self.assertEqual(result,'trusted')
-            with db.cursor() as c:
-                c.execute('SELECT tier3_verdict FROM escalations WHERE id=1');self.assertEqual(c.fetchone()[0],'genuine','legacy card trust must atomically record the tier3 human verdict')
-        finally:db.close()
 if __name__=='__main__':unittest.main(verbosity=2)

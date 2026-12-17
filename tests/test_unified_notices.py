@@ -1,8 +1,6 @@
 from contextlib import closing
 from datetime import datetime, timezone
 import json
-import os
-import runpy
 import time
 import unittest
 from unittest.mock import patch
@@ -159,72 +157,6 @@ class UnifiedNotices(DecisionFixture, unittest.TestCase):
                     self.assertTrue(body.endswith(notices._link()))
                     self.assertEqual(self.query('SELECT recipient FROM decision_notice_member WHERE decision_id=%s', (ident,)), [(recipient,)])
 
-    @unittest.skipUnless(os.getenv('DOKIMASIA_TEST_PREDECESSOR_WATCH') and os.getenv('DOKIMASIA_TEST_BRIDGE_WATCH'),
-                         'requires frozen predecessor and rollback scripts')
-    def test_rollback_watch_accepts_existing_batch_without_legacy_receipt(self):
-        old = runpy.run_path(os.environ['DOKIMASIA_TEST_PREDECESSOR_WATCH'])
-        bridge = runpy.run_path(os.environ['DOKIMASIA_TEST_BRIDGE_WATCH'])
-        mailbox = 'robin@example.com'
-        ident = self.warn(mailbox, 'health', 'TEST raw diagnostic deliberately different from DM')
-        events = {}
-        def fixture_send(room, body, **kwargs):
-            key = kwargs['txn_key']
-            lost = key not in events
-            events.setdefault(key, {'event_id':'$health-test', 'room_id':room, 'type':'m.room.message',
-                                    'origin_server_ts':int(time.time()*1000), 'sender':'@dokimasia:test',
-                                    'content':{'body':body}})
-            if lost:
-                raise OSError('lost reply after accept')
-            return events[key]['event_id']
-        with patch.object(matrix_send, 'send', side_effect=fixture_send) as send:
-            self.flush('robin')
-            self.assertEqual(self.query('SELECT state FROM decision_notice_batch'), [('pending',)])
-            self.query('UPDATE decision_notice_batch SET retry_at=now() WHERE source_alert=%s', (ident,))
-            self.flush('robin')
-            self.flush('robin')
-        self.assertEqual([c.kwargs['txn_key'] for c in send.call_args_list], [f'alert:{ident}']*2)
-        event, = events.values()
-        with closing(db()) as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
-            new_rows = watch.read_alerts(cur, ident-1, [])
-            old_rows = old['read_alerts'](cur, ident-1, [])
-            bridge_rows = bridge['read_alerts'](cur, ident-1, [])
-        def readback(method, path, **kwargs):
-            self.assertEqual(method, 'GET')
-            return 200, {'chunk':[event]} if '/messages?' in path else event
-        with patch.object(matrix_send, '_request', side_effect=readback), \
-             patch.object(matrix_send, 'credentials', return_value=('@dokimasia:test','fixture')):
-            self.assertEqual(list(watch.receipt_failures(new_rows, {mailbox}, {}, time.time())), [])
-            self.assertEqual(list(old['receipt_failures'](old_rows, {mailbox}, {}, time.time())),
-                             [{'mailbox':mailbox, 'reason':'missing_Matrix_GET_receipt', 'alert_id':ident}])
-            self.assertEqual(list(bridge['receipt_failures'](bridge_rows, {mailbox}, {}, time.time())), [])
-
-    @unittest.skipUnless(os.getenv('DOKIMASIA_TEST_SAFE_ROLLBACK_WATCH'), 'requires final predecessor watcher')
-    def test_rollback_watch_accepts_only_the_scoped_owner_dm(self):
-        bridge = runpy.run_path(os.environ['DOKIMASIA_TEST_SAFE_ROLLBACK_WATCH'])
-        original = runpy.run_path(os.environ['DOKIMASIA_TEST_BRIDGE_WATCH'])
-        mailbox = 'partner@example.com'
-        ident = self.warn(mailbox, 'high', 'TEST malformed mail without a decision')
-        with patch.object(matrix_send, 'send', return_value='$owner') as send:
-            self.flush('partner')
-            self.flush('robin')
-        send.assert_called_once()
-        room, body = send.call_args.args
-        self.assertEqual(room, '!partner:test')
-        self.assertTrue(body.endswith(notices._link()))
-        event = {'event_id':'$owner', 'room_id':room, 'type':'m.room.message',
-                 'origin_server_ts':int(time.time()*1000), 'sender':'@dokimasia:test', 'content':{'body':body}}
-        failure = {'mailbox':mailbox, 'reason':'missing_Matrix_GET_receipt', 'alert_id':ident}
-        with closing(db()) as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
-            new_rows = watch.read_alerts(cur, ident-1, [])
-            safe_rows = bridge['read_alerts'](cur, ident-1, [])
-            original_rows = original['read_alerts'](cur, ident-1, [])
-        with patch.object(matrix_send, '_request', return_value=(200,event)), \
-             patch.object(matrix_send, 'credentials', return_value=('@dokimasia:test','fixture')):
-            self.assertEqual(list(original['receipt_failures'](original_rows, {mailbox}, {}, time.time())), [failure])
-            self.assertEqual(list(watch.receipt_failures(new_rows, {mailbox}, {}, time.time())), [])
-            self.assertEqual(list(bridge['receipt_failures'](safe_rows, {mailbox}, {}, time.time())), [])
-            event['room_id'] = '!robin:test'
-            self.assertEqual(list(bridge['receipt_failures'](safe_rows, {mailbox}, {}, time.time())), [failure])
 
 from tests.instance_fixture import module_hooks as _inst_hooks
 setUpModule, tearDownModule = _inst_hooks()

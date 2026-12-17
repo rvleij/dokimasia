@@ -216,7 +216,7 @@ class Loop(unittest.TestCase):
         b = 'second@example.test'
         # Rank 2 remains pilot-only. In the disposable schema only, permit and seed
         # a second scope in the same tables to test the UPDATE's row isolation.
-        self.exec('ALTER TABLE relation_scope_v2 DROP CONSTRAINT relation_scope_v2_mailbox_check')
+        self.exec('ALTER TABLE relation_scope_v2 DROP CONSTRAINT IF EXISTS relation_scope_v2_mailbox_check')
         self.exec("INSERT INTO relation_scope_v2(mailbox,sent_folder,collect) VALUES(%s,'Sent',true)",(b,))
         self.exec('''INSERT INTO relation_work_v2(mailbox,lane,item,revision,done_revision)
             SELECT %s,lane,item,revision,done_revision FROM relation_work_v2 WHERE mailbox=%s''',(b,(F.PILOT or 'robin@example.com')))
@@ -274,8 +274,9 @@ class Loop(unittest.TestCase):
         item = F.mid('<1@example.test>')
         self.exec("UPDATE relation_work_v2 SET due=clock_timestamp() WHERE mailbox=%s AND lane='embed' AND item=%s",
                   ((F.PILOT or 'robin@example.com'),item))
+        mailbox = F.PILOT or 'robin@example.com'
         with self.db,self.db.cursor() as cur:
-            token, borrowed = W.take(cur,'embed',1)
+            token, borrowed = W.take(cur,'embed',1,mailbox=mailbox)
         self.assertEqual([r[0] for r in borrowed],[item])
         rev = borrowed[0][1]
         before = self._work()
@@ -296,13 +297,13 @@ class Loop(unittest.TestCase):
                          [(2,'anchor')])
         after_reset = self._work()
         with self.db,self.db.cursor() as cur:
-            self.assertFalse(W.owned(cur,'embed',item,rev,token))
-            W.finish(cur,'embed',item,rev,token)  # late callback cannot acknowledge the new revision
+            self.assertFalse(W.owned(cur,'embed',item,rev,token,mailbox=mailbox))
+            W.finish(cur,'embed',item,rev,token,mailbox=mailbox)  # late callback cannot acknowledge the new revision
         self.assertEqual(self._work(),after_reset)
         with patch.object(W,'publish',side_effect=RuntimeError('after contact commits')), \
              patch.object(W,'contacts',wraps=W.contacts) as contacts, self.assertRaisesRegex(RuntimeError,'after contact commits'):
             W.tick(self.db,transport=self.fake_transport)
-        contacts.assert_called_once_with(self.db)
+        contacts.assert_called_once_with(self.db, mailbox=mailbox)
         after = self._work()
         self.assertTrue(all(rev==done for _,_,rev,done,*_ in after))
         self.assertEqual([(r[0],r[1],r[2]+1) for r in before], [r[:3] for r in after])
@@ -354,7 +355,7 @@ class Loop(unittest.TestCase):
             shape,count=L.match(cur,corpus,(F.PILOT or 'robin@example.com'),E.vector([1.0]+[0.0]*1023),F.mid('<99@example.test>'))
             self.assertEqual(count,6)
             self.assertTrue(shape.endswith('|txt|in'))
-        self.assertIn('peildatum',_relation_context(self.get_claims()))
+        self.assertIn('as of',_relation_context(self.get_claims()))
         self.assertTrue(all('header.fields' in c[-1].lower() for c in self.wire.calls if c[0]=='FETCH'))
         self.assertTrue(any(' FLAGS ' in c[-1] for c in self.wire.calls if c[0]=='FETCH'))
 
@@ -418,17 +419,18 @@ class Loop(unittest.TestCase):
                          [('embed',1),('live',4)])
 
     def test_dirty_revision_cannot_be_acked_by_old_lease(self):
+        mailbox = F.PILOT or 'robin@example.com'
         with self.db,self.db.cursor() as cur:
-            F.enqueue(cur,(F.PILOT or 'robin@example.com'),'recompute',PEER)
+            F.enqueue(cur,mailbox,'recompute',PEER)
         with self.db,self.db.cursor() as cur:
-            token,work=W.take(cur,'recompute',200)
+            token,work=W.take(cur,'recompute',200,mailbox=mailbox)
         self.assertEqual(work,[(PEER,1)])
         with self.db,self.db.cursor() as cur:
-            F.enqueue(cur,(F.PILOT or 'robin@example.com'),'recompute',PEER)
-            self.assertFalse(W.owned(cur,'recompute',PEER,1,token))
-            W.finish(cur,'recompute',PEER,1,token)
+            F.enqueue(cur,mailbox,'recompute',PEER)
+            self.assertFalse(W.owned(cur,'recompute',PEER,1,token,mailbox=mailbox))
+            W.finish(cur,'recompute',PEER,1,token,mailbox=mailbox)
         self.assertEqual(self.exec('SELECT revision,done_revision,lease_token FROM relation_work_v2'),[(2,0,None)])
-        self.assertEqual(W.contacts(self.db),1)
+        self.assertEqual(W.contacts(self.db,mailbox=mailbox),1)
         self.assertEqual(self.exec('SELECT revision,done_revision FROM relation_work_v2'),[(2,2)])
 
     def test_hard_wall_budget_when_worker_is_stuck(self):
