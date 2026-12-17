@@ -6,6 +6,39 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Sta
 
 ---
 
+## [2026.12.7] — Inbox Catch-Up, Owned-Flag Upgrades, Bounce & Timezone Fixes, Portal & CI Hardening
+
+### Added
+- **Live-First Initial Triage, 30-Day AI Inbox Catch-Up, Operator Portal Controls & Cold-Start Alignment (`deploy/sql/006-inbox-catchup.sql`, `dokimasia.catchup`, `dokimasia.main`, `dokimasia.imap_client`, `dokimasia.portal_read`, `dokimasia.card_server`, `dokimasia.decision_pages`, `dokimasia.portal_pages`, `dokimasia.backfill`, `dokimasia.conversation`, `dokimasia.sent_watch`, `dokimasia.i18n`, `dokimasia.integrity`, PR #83, closes #76):**
+  - Prioritizes new live mail before catch-up slices (`has_live_backlog`), automatically seeds 30-day catch-up for newly enrolled mailboxes (`last_uid == 0`), clamps catch-up arrival timestamps for anomaly/campaign windows while bypassing mailbox flood detection during catch-up so backlogs never trigger false flood alerts, and routes catch-up alerts with `suppress_push = true` (zero push notification spam while retaining full Portal Decision Cards).
+  - Adds idempotent SQL migration `006-inbox-catchup.sql` with least-privilege `SECURITY BARRIER` view `dokimasia.portal_inbox_catchup` and `SECURITY DEFINER` control RPC `dokimasia.portal_catchup_command`, plus operator-gated Portal Overview & Senders/Learning controls (`next_500` / `days_90` / `days_365` / `all_remaining`, batch size `10/25/50/100`, observe-only default toggle, `Pause` / `Resume` / `Cancel` / `Dismiss` / `Probe`).
+  - Expands cold-start alignment with 180-day outbound `Sent` recipient backfill into `contact_identity_graph`, 7-day / 200-message initial `Sent` Watch seeding, and newest-first cursorless `baseline_update.py` scans.
+
+### Fixed
+- **Investigator & Tier-3 Clawback Upgrades on Dokimasia-Owned Flags (`dokimasia.actions`, `dokimasia.imap_client`, `dokimasia.investigator_worker`, `dokimasia.clawback`, `dokimasia.card_intents`, `dokimasia.policy`, PR #84, closes #79):**
+  - Adds `actions.can_modify_existing_flag()` so Investigator (`drain_outbox`) and Tier-3 clawback (`clawback.drain`) can upgrade and quarantine-move unread Phase-1 `suspicious` messages whose `\Flagged` is provably Dokimasia-owned (`$Dokimasia*`, `MGAction*`, `MGInv*`, or `MGClawback*` IMAP keywords on custom-keyword servers, or `card_intents._ledger_proves_dokimasia_flagged()` on non-keyword servers such as Gmail), while strictly preserving human-applied flags and keeping confirmed `suspicious` (`keep_human`) orange in `INBOX`.
+  - Adds `Mailbox.profile_unflag()` (`UNCHANGEDSINCE <modseq> -FLAGS.SILENT`) and `actions.stale_dokimasia_flags()` to strip stale colour bits, keywords, and opt-in Thunderbird labels cleanly on upgrade (aborting as `condstore_modified` if `\Flagged` disappears or `\Seen` arrives mid-upgrade), enables Dokimasia-owned upgrades in `actions.set_flag_colour()` / `guarded_quarantine_move()`, and fixes `clawback`'s `_peek_state`, 4-argument `UID STORE`, and `safe_expunge(uid) is False` handling.
+  - Synchronizes open non-profile mail `dokimasia.decision.source_folder` (`AND profile_source_key IS NULL`, preserving `decision_profile_source_check`) on Phase-2 quarantine moves and adds safe quarantine fallback (`review_folder`, `AI Quarantine`, `AI Reviewed`) in `card_intents._junk()`.
+- **Encapsulated Bounce/RFC822 Phishing, Plain-Text Link Extraction & Flag Timezone Alignment (`dokimasia.features`, `dokimasia.signals`, `dokimasia.classify`, `dokimasia.main`, `dokimasia.card_intents`, `dokimasia.flag_investigation`, `dokimasia.migrate`, `dokimasia.rdap`, PR #78, closes #70, #65):**
+  - Inspects nested `message/rfc822` & `message/global` bounce payloads under strict recursion/byte/leaf bounds, orders HTML anchor extraction ahead of plain-text links with delimiter-spoofing stripping, and enables `include_plain=True` in classification, signals, and card intents.
+  - Unifies `flag_investigation.reserve()` calendar-day calculation on `dokimasia.decision_notice_hours.timezone` (matching daily/monthly SQL reports) and seeds default UTC quiet-hours timezone from `instance.toml` during `dokimasia.migrate`.
+- **NFSv4 Exclusive `flock` Compatibility (`dokimasia.auto_update`, `scripts/dokimasia-deploy.py`, `scripts/dokimasia-expected-state.py`, `scripts/dokimasia-release.py`, PR #77):**
+  - Opens `watch.lock` read-write (`'r+'`) at all `LOCK_EX` sites so exclusive locks succeed on direct NFSv4 mounts (`local_lock=none`) while preserving fail-closed behavior when `watch.lock` is absent.
+- **Portal `Referrer-Policy: same-origin` & Canonical Origin Matching (`dokimasia.card_server`, `docs/hosting-reverse-proxy.md`, PR #74, fixes #67):**
+  - Switches `SECURITY_HEADERS` to `Referrer-Policy: same-origin` (preventing browser `Origin: null` `403` errors on portal `<form method="post">` routes), adds `_normalize_origin()`, and aligns `/iban-receipts/<id>` webview origin fallback.
+- **VirusTotal Outage/Quota Alerting, Privacy-Safe Matrix Warnings & Watchdog Ramp-Up (`dokimasia.virustotal`, `dokimasia.scoped_ledger`, `dokimasia.ops`, `dokimasia.decision_notices`, `dokimasia.i18n`, `dokimasia.watchdog`, `scripts/dokimasia-healthcheck-cron.py`, PR #64):**
+  - Quiets transient VirusTotal `minute_limit` pacing and short 429/outage blips with circuit-breaking while escalating sustained outages (`>= 15m` / `>= 5` failures or `>= 10m` 429s), enriches trilingual Matrix technical warnings without leaking untrusted mail content, and adds a 120s watchdog startup ramp-up plus `watch.lock` health deferral.
+- **Attested `edge` Auto-Update Settle-Gate & `:edge` Tag Alignment (`dokimasia.auto_update`, `.github/workflows/release.yml`, PR #63):**
+  - Matches rebuilt `:sha-<40hex>` manifests by commit `sha` + `manifest_sha` rather than identical `arch_digest` and advances `:edge` alongside `:latest` when tagging `v*.*.*` releases.
+
+### Changed
+- **Protected `dev` Staging Branch Workflow & CI Review Gates (`.github/workflows/ci.yml`, `docs/development-flow.md`, `CONTRIBUTING.md`, `GEMINI.md`, `.agents/skills/code-review/SKILL.md`, PR #66):**
+  - Splits CI between `dev` (lint and isolated PostgreSQL suites without container builds) and `main` (adding multi-arch `docker-build`, `verify-bootstrap.sh`, and Trivy), pins Trivy CLI `v0.77.0` with scoped `CVE-2026-97050` waiver, and establishes regular-merge `dev -> main` promotion plus read-only `code-review` gates.
+- **Disposable PostgreSQL + pgvector Suite Enablement, CI Speedups, Ruff Correctness Lints & LLM Docs (`scripts/test_disposable_pg.py`, `scripts/baseline_harvest.py`, `scripts/export_public_release.py`, `dokimasia/integrity.py`, `.github/workflows/ci.yml`, `pyproject.toml`, `requirements/ci.txt`, `docs/llm-providers.md`, `docs/getting-started.md`, `config/mailbox.example.toml`, PR #69, PR #71, PR #72):**
+  - Provisions isolated per-worker `pgvector` test databases in `test_disposable_pg.py` (greatly reducing skipped PG tests across the suite), adds `RELATION_V2_SCHEMA` fallback DDL in `scripts/baseline_harvest.py` for empty test schemas and per-file AST caching in `integrity.build_manifest()`, adds docs-only CI fast-paths, Ruff linting, Trivy scan deduplication, and hash-pinned non-blocking coverage reporting, and documents two-tier LLM family diversity & hybrid reasoning guidance.
+
+---
+
 ## [2026.12.6] — Attested Auto-Update Cutover & Registry Verification Hardening
 
 ### Fixed
