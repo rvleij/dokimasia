@@ -41,13 +41,19 @@ Limit parallel work by **merge surface area**, not branch count. When splitting 
 
 ## Delivery Chain
 
-1. **Build & test:** Develop inside a worktree branch with unit and isolated PostgreSQL tests. Avoid touching compose files or SQL migrations unless required by the task.
+1. **Build & test:** Develop inside a worktree branch with lint, unit, and isolated PostgreSQL tests. Avoid touching compose files or SQL migrations unless required by the task.
    ```bash
+   # Lint checks (Ruff)
+   ruff check dokimasia scripts tests
+
    # Fast local unit tests (no PostgreSQL required)
    python3 -m unittest discover -s tests -t .
 
    # Full isolated disposable PostgreSQL + pgvector suite (requires Docker)
    python3 scripts/test_disposable_pg.py
+
+   # Optional coverage report (CI publishes this non-blocking Markdown table in the GitHub Job Summary)
+   python3 scripts/test_disposable_pg.py --coverage
 
    # Privacy/secrets audit, detection pack validation & 28-case replay benchmark
    python3 scripts/oss_privacy_audit.py --strict-export
@@ -56,7 +62,7 @@ Limit parallel work by **merge surface area**, not branch count. When splitting 
    ```
 2. **Independent read-only review:** Run the dedicated read-only `code-review` audit against the **exact candidate commit SHA** both before merging any feature/fix PR into `dev` and as a **final batch audit on `dev -> main`** (checking cross-PR interactions, SQL migration sequencing, and `compose.yaml` overlaps) before merging into `main` or deploying. Verify all Dokimasia safety boundaries (`\Seen` preservation, guarded `EXPUNGE`, strict rule floors, authenticated `smtp.auth=` self-mail skip, IMAP-only credentials, and privacy boundaries).
 3. **Integration & merge:**
-   - **Feature / bugfix -> `dev`:** Validate locally, pass `dev` CI (`lint-and-unit`, `disposable-pg-suite`, CodeQL — no container build) and per-PR `code-review`, and require explicit human approval before pushing or merging to `dev`.
+   - **Feature / bugfix -> `dev`:** Validate locally, pass `dev` CI (`changes`, `lint-and-unit`, `disposable-pg-suite`, CodeQL — no container build) and per-PR `code-review`, and require explicit human approval before pushing or merging to `dev`. On pure documentation PRs, the `changes` fast-path keeps `lint-and-unit` running and short-circuits heavy disposable-PG and container/Trivy work so required checks stay green without wasting CI time.
    - **Batch promotion `dev -> main`:** Open a `dev -> main` PR when ready to publish `:edge` or prepare a release, pass full multi-arch CI (`docker-build`, `verify-bootstrap.sh`, Trivy) and the batch `code-review` audit, and merge using a **regular merge commit** after explicit human approval.
 4. **Release (two-track model):**
    - **Packed open-source releases (CalVer `vYYYY.M.N`):** Tag a Calendar Versioning release (unpadded month, e.g. `v2026.12.4`) on `main` when shipping feature or patch batches. Pushing the tag triggers `.github/workflows/release.yml`, publishing multi-arch (`linux/amd64`, `linux/arm64`) standard and attested images to GHCR and mirroring identical manifests and tags (`YYYY.M.N`, `YYYY.M`, `YYYY`, `latest`, `sha-*`) to Docker Hub. See [`docs/public-release-checklist.md`](public-release-checklist.md).

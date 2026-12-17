@@ -212,8 +212,9 @@ def closure(root, entrypoints, imports_cache=None):
         queue.extend(deps)
     return found
 '''
-exec(PROBE_CORE)
-runtime_closure = closure
+_PROBE_NS: dict[str, object] = {}
+exec(PROBE_CORE, _PROBE_NS)
+runtime_closure = _PROBE_NS['closure']
 PROBE = 'import sys,json,hashlib,os\nfrom pathlib import Path\n'+PROBE_CORE+r'''
 p=json.loads(sys.argv[1]);root=Path(p['root']).resolve();files={};errors=[];origins={}
 try:

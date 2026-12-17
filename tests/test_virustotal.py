@@ -5,6 +5,7 @@ import json
 from email.message import EmailMessage
 import pathlib
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -427,12 +428,28 @@ class VTTest(unittest.TestCase):
         s.close()
 
     def test_poll_bound_when_transport_stalls(self):
-        with patch.object(vt, 'fetch', side_effect=lambda h, k: (time.sleep(.25) or dict(self.fixtures['two'], host=h))), patch.object(vt, 'TIMEOUT', .02):
-            start = time.monotonic()
-            rows = vt.lookup(mail(), self.s, api_key='TEST', now=self.now)
-            elapsed = time.monotonic()-start
-        self.assertLess(elapsed, .15)
-        self.assertEqual(rows[0]['status'], 'timeout')
+        release = threading.Event()
+        def slow_fetch(h, k):
+            release.wait(timeout=1.0)
+            return dict(self.fixtures['two'], host=h)
+        try:
+            with patch.object(vt, 'fetch', side_effect=slow_fetch), patch.object(vt, 'TIMEOUT', .02):
+                start = time.monotonic()
+                rows = vt.lookup(mail(), self.s, api_key='TEST', now=self.now)
+                elapsed = time.monotonic() - start
+            self.assertLess(elapsed, .15)
+            self.assertEqual(rows[0]['status'], 'timeout')
+        finally:
+            release.set()
+            acquired = 0
+            try:
+                for _ in range(vt.MAX_HOSTS):
+                    if not vt._SLOTS.acquire(timeout=1.0):
+                        break
+                    acquired += 1
+            finally:
+                for _ in range(acquired):
+                    vt._SLOTS.release()
 
 from tests.instance_fixture import module_hooks as _inst_hooks
 setUpModule, tearDownModule = _inst_hooks()
