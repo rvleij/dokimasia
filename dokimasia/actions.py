@@ -202,6 +202,59 @@ def is_dokimasia_owned(flags) -> bool:
     return False
 
 
+def can_modify_existing_flag(
+    flags,
+    *,
+    supports_custom_keywords: bool = True,
+    ledger_owned: bool = False,
+) -> bool:
+    """Return True iff an existing flag on the message is provably Dokimasia-owned.
+
+    On custom-keyword servers (``supports_custom_keywords is not False``), strictly
+    requires an IMAP Dokimasia ownership keyword and never falls back to ``ledger_owned``.
+    On servers without custom keywords (e.g. Gmail), permits ``ledger_owned=True`` proof.
+    """
+    if supports_custom_keywords is not False:
+        return is_dokimasia_owned(flags)
+    return is_dokimasia_owned(flags) or bool(ledger_owned)
+
+
+def stale_dokimasia_flags(
+    current_flags,
+    colour: str,
+    *,
+    level: int | None = None,
+    thunderbird_labels: bool = False,
+) -> list[str]:
+    """Return stale Dokimasia colour bits, severity keywords, and Thunderbird labels to clear on upgrade.
+
+    Never includes ``\\Flagged`` or any unknown/non-Dokimasia custom keyword.
+    """
+    wanted_bits_low = {b.lower() for b in FLAG_COLOURS.get(colour, ())}
+    all_bits_low = {b.lower() for b in ALL_BITS}
+    wanted_kw_low = dokimasia_keyword_for(level, colour).lower()
+    all_kw_low = {k.lower() for k in ALL_DOKIMASIA_KEYWORDS}
+    wanted_tb_low = thunderbird_label_for(level, colour).lower() if thunderbird_labels else ""
+    all_tb_low = {t.lower() for t in ALL_THUNDERBIRD_LABELS} if thunderbird_labels else set()
+
+    stale: list[str] = []
+    seen_low: set[str] = set()
+    for f in current_flags or ():
+        tok = str(f).strip()
+        if not tok:
+            continue
+        low = tok.lower()
+        if low in seen_low or low == "\\flagged":
+            continue
+        is_stale_bit = low in all_bits_low and low not in wanted_bits_low
+        is_stale_kw = low in all_kw_low and low != wanted_kw_low
+        is_stale_tb = bool(thunderbird_labels and low in all_tb_low and low != wanted_tb_low)
+        if is_stale_bit or is_stale_kw or is_stale_tb:
+            seen_low.add(low)
+            stale.append(tok)
+    return stale
+
+
 def _flag_review_enabled(cfg) -> bool:
     return bool(getattr(cfg.actions, "flag_review", True))
 
@@ -217,20 +270,33 @@ def set_flag_colour(
     *,
     level: int | None = None,
     thunderbird_labels: bool = False,
+    allow_dokimasia_upgrade: bool = False,
+    ledger_owned: bool = False,
 ) -> bool:
     r"""Set \Flagged + Apple Mail colour bits + $Dokimasia* ownership keyword (unless human-flagged).
 
     Apple Mail ignores the bits when \Flagged is absent, so both are applied together. A flag
     set by a human is a human signal: never overwrite it, just leave the message alone.
+    When ``allow_dokimasia_upgrade=True`` and ``can_modify_existing_flag`` proves Dokimasia
+    ownership, upgrades Dokimasia's own colour bits / keywords in place while clearing stale bits.
 
     For IMAP servers that do not advertise ``\*`` in ``PERMANENTFLAGS`` (such as Gmail IMAP),
     skip custom keywords and fall back cleanly to standard ``\Flagged``.
     """
     current = list(box.current_flags(uid) or ())
-    if any(str(f).lower() == "\\flagged" for f in current):
-        log.info("uid=%s already flagged by a human; not touching flags", uid)
-        return False
-    if getattr(box, "supports_custom_keywords", True):
+    supports_kw = getattr(box, "supports_custom_keywords", True) is not False
+    if any(str(f).strip().lower() == "\\flagged" for f in current):
+        if not (
+            allow_dokimasia_upgrade
+            and can_modify_existing_flag(
+                current,
+                supports_custom_keywords=supports_kw,
+                ledger_owned=ledger_owned,
+            )
+        ):
+            log.info("uid=%s already flagged by a human; not touching flags", uid)
+            return False
+    if supports_kw:
         wanted_bits = FLAG_COLOURS[colour]
         for bit in ALL_BITS:
             if bit not in wanted_bits:
@@ -240,7 +306,7 @@ def set_flag_colour(
                     log.debug("uid=%s ignoring custom keyword remove %s: %s", uid, bit, exc)
         mg_kw = dokimasia_keyword_for(level, colour)
         for old_kw in ALL_DOKIMASIA_KEYWORDS:
-            if old_kw != mg_kw and any(str(f).lower() == old_kw.lower() for f in current):
+            if old_kw != mg_kw and any(str(f).strip().lower() == old_kw.lower() for f in current):
                 try:
                     box.remove_flag(uid, old_kw)
                 except Exception as exc:
@@ -249,7 +315,7 @@ def set_flag_colour(
         if thunderbird_labels:
             tb_lbl = thunderbird_label_for(level, colour)
             for old_tb in ALL_THUNDERBIRD_LABELS:
-                if old_tb != tb_lbl and any(str(f).lower() == old_tb.lower() for f in current):
+                if old_tb != tb_lbl and any(str(f).strip().lower() == old_tb.lower() for f in current):
                     try:
                         box.remove_flag(uid, old_tb)
                     except Exception as exc:
@@ -332,8 +398,10 @@ def guarded_quarantine_move(
     flag_review: bool = True,
     thunderbird_labels: bool = False,
     require_unread: bool = True,
+    allow_dokimasia_owned: bool = True,
+    ledger_owned: bool = False,
 ) -> dict:
-    """Shared guarded quarantine move: flag (if unflagged), verify unread, COPY, guarded EXPUNGE."""
+    """Shared guarded quarantine move: flag (if unflagged or Dokimasia-owned), verify unread, COPY, guarded EXPUNGE."""
     done = {
         "mode": "move",
         "flagged": False,
@@ -350,8 +418,16 @@ def guarded_quarantine_move(
         return done
 
     current = [str(f) for f in (box.current_flags(uid) or ())] if hasattr(box, "current_flags") else []
-    flags_low = {f.lower() for f in current}
-    if "\\flagged" in flags_low:
+    flags_low = {f.strip().lower() for f in current}
+    supports_kw = getattr(box, "supports_custom_keywords", True) is not False
+    if "\\flagged" in flags_low and not (
+        allow_dokimasia_owned
+        and can_modify_existing_flag(
+            current,
+            supports_custom_keywords=supports_kw,
+            ledger_owned=ledger_owned,
+        )
+    ):
         log.info("uid=%s already flagged by a human; skipping quarantine move", uid)
         done["in_place"] = True
         done["reason"] = "human_flag_preserved"
@@ -360,6 +436,7 @@ def guarded_quarantine_move(
     if flag_review and colour:
         done["flagged"] = set_flag_colour(
             box, uid, colour, level=level, thunderbird_labels=thunderbird_labels,
+            allow_dokimasia_upgrade=allow_dokimasia_owned, ledger_owned=ledger_owned,
         )
 
     if require_unread and "\\seen" in flags_low:

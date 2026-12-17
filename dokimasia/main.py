@@ -4,8 +4,10 @@ from __future__ import annotations
 import argparse
 from dataclasses import replace
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from hashlib import sha256
 import logging
+import math
 import os
 import pathlib
 import re
@@ -14,7 +16,7 @@ import sys
 import time
 from urllib.parse import urlparse
 
-from . import actions, bills, card_intents, classify, clawback, escalation, features, policy, public_intel
+from . import actions, bills, card_intents, catchup, classify, clawback, escalation, features, policy, public_intel
 from . import baseline as baseline_mod
 from . import instance as _instance
 from . import investigator as investigator_mod
@@ -28,6 +30,24 @@ from . import profile_actions, profile_behavior, profile_learning
 from . import relation_live
 
 log = logging.getLogger("dokimasia")
+
+
+def _message_arrival_epoch(msg) -> float:
+    """Return message RFC 5322 Date epoch clamped to now, falling back to wall time."""
+    now_ts = time.time()
+    raw_date = msg.get("Date") if msg is not None else None
+    if raw_date:
+        try:
+            dt = parsedate_to_datetime(str(raw_date))
+            if dt is not None:
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                ts = dt.timestamp()
+                if math.isfinite(ts):
+                    return min(ts, now_ts)
+        except (TypeError, ValueError, OverflowError):
+            pass
+    return now_ts
 
 
 def _second_opinion_ai_enabled() -> bool:
@@ -214,7 +234,11 @@ def enrich_link_host_context(
 
 def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
                 *, dry_run: bool, baseline=None, card_guard=None,
-                investigator_wake=None) -> str:
+                investigator_wake=None, catchup: bool = False,
+                catchup_apply_actions: bool = True,
+                suppress_push: bool = False) -> str:
+    effective_apply_imap = (not catchup) or bool(catchup_apply_actions)
+    effective_suppress_push = bool(suppress_push or catchup)
     relation_first_seen = datetime.now(timezone.utc)
     store.mailbox = cfg.imap.mailbox
     if card_guard is None and not dry_run and isinstance(store, Store) and _profile_guard_live(cfg, store):
@@ -374,7 +398,7 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
     if gaps:
         log.warning('attachment payment coverage incomplete: %s',
                     ','.join(r['status'] for r in gaps))
-    links = features.extract_links(msg, cfg.limits.max_links)
+    links = features.extract_links(msg, cfg.limits.max_links, include_plain=True)
     # Evidence for the model: EVERY attachment. `risky_attachments` is a signal (it feeds
     # `Regel-hits`), and using it as the attachment list made a mail with a PDF read as
     # "Bijlagen: geen" next to a text saying "Bijgaand het uitslagformulier".
@@ -506,22 +530,25 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
     sender_known_links = (style_drift or {}).get("known_link_domains")
     domain_known_links = (domain_style or {}).get("known_link_domains")
     extra_saas_domains, runtime_tactic_rules = _load_runtime_detection_packs(cfg)
-    arrival_time = time.time()
-    flood = campaign_mod.evaluate_mailbox_flood(
-        store, cfg.imap.mailbox,
-        now=arrival_time,
-        baseline_p95=(mb_prof or {}).get("distinct_senders_15m_p95"),
-        archetype=(mb_prof or {}).get("derived_archetype") or "",
-        current_msg={
-            "from_addr": facts["from_addr"],
-            "from_domain": domain,
-            "subject": str(msg.get("Subject", ""))[:200],
-            "is_reply": is_reply,
-            "is_list": bool(msg.get("List-Id")),
-            "is_mature": bool((identity_ctx or {}).get("maturity_tier") == "mature_two_way"),
-        },
-        write=not dry_run,
-    )
+    arrival_time = _message_arrival_epoch(msg) if catchup else time.time()
+    if catchup:
+        flood = {"flood_active": False, "should_alert": False, "alert_text": ""}
+    else:
+        flood = campaign_mod.evaluate_mailbox_flood(
+            store, cfg.imap.mailbox,
+            now=arrival_time,
+            baseline_p95=(mb_prof or {}).get("distinct_senders_15m_p95"),
+            archetype=(mb_prof or {}).get("derived_archetype") or "",
+            current_msg={
+                "from_addr": facts["from_addr"],
+                "from_domain": domain,
+                "subject": str(msg.get("Subject", ""))[:200],
+                "is_reply": is_reply,
+                "is_list": bool(msg.get("List-Id")),
+                "is_mature": bool((identity_ctx or {}).get("maturity_tier") == "mature_two_way"),
+            },
+            write=not dry_run,
+        )
     flood_buried_alert = bool(
         flood.get("flood_active")
         and features.is_security_or_financial_alert(
@@ -972,6 +999,9 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
                                kind='high' if decision.level >= 2 or report['verdict'] == 'schadelijk' else 'review')
         if pilot:
             done = pending_result
+        elif not effective_apply_imap:
+            done = dict(mode='catchup_observe', flagged=False, copied=False,
+                        moved=False, in_place=False, folder='')
         elif keep_quarantine:
             # Execute the unified ActionPlan immediately for level-3 phishing,
             # provable high-confidence hard signals, or learned repeat spam.
@@ -983,6 +1013,9 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
                         moved=False, in_place=decision.action == 'flag_only', folder='')
     elif pilot:
         done = pending_result
+    elif not effective_apply_imap:
+        done = dict(mode='catchup_observe', flagged=False, copied=False,
+                    moved=False, in_place=False, folder='')
     elif hold_phase1:
         done = dict(mode=cfg.actions.mode, flagged=False, copied=False,
                     moved=False, in_place=False, folder='')
@@ -1033,6 +1066,10 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
                     signal_codes=sorted(ev_codes),
                     action=decision.action, route=decision.route, result=done,
                     payment=attachment_text.durable_payment(payment), virustotal=vt)
+    if catchup:
+        evidence['catchup'] = True
+        if not effective_apply_imap:
+            evidence['catchup_observe_only'] = True
     if sig.get('link_host_candidates'):
         evidence['link_host_candidates'] = sig['link_host_candidates']
     if sig.get('sister_domain_candidates'):
@@ -1225,12 +1262,24 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
             from psycopg2.extras import RealDictCursor
             with store.db.cursor(cursor_factory=RealDictCursor) as cur:
                 profile_actions.notice(cur, mailbox=cfg.imap.mailbox, ident=profile_decision,
-                                       kind=kind, text=text, sender_name=facts.get('display_name', ''))
+                                       kind=kind, text=text, sender_name=facts.get('display_name', ''),
+                                       suppress_push=effective_suppress_push)
         elif isinstance(store, Store):
             store.add_decision_alert(kind, text, uid=uid, addr=facts['from_addr'], mid=message_id,
                                      source_folder=done['folder'] if done.get('moved') else 'INBOX',
                                      sender_name=facts.get('display_name', ''),
-                                     in_transaction=True)
+                                     in_transaction=True,
+                                     suppress_push=effective_suppress_push)
+        elif effective_suppress_push:
+            import inspect
+            try:
+                accepts_sup = "suppress_push" in inspect.signature(store.add_alert).parameters
+            except (TypeError, ValueError):
+                accepts_sup = False
+            if accepts_sup:
+                store.add_alert(kind, text, suppress_push=True)
+            else:
+                store.add_alert(kind, text)
         else:
             store.add_alert(kind, text)
 
@@ -1330,6 +1379,10 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
                     mailbox_surprise=mailbox_surprise,
                     ocr_link_hosts=sig.get('ocr_link_hosts') or ocr_link_hosts,
                 )
+                if catchup:
+                    inv_payload['catchup'] = True
+                    inv_payload['catchup_suppress_push'] = effective_suppress_push
+                    inv_payload['catchup_observe_only'] = not effective_apply_imap
                 inv_job_id = investigator_worker.enqueue_job(
                     store,
                     mailbox=cfg.imap.mailbox,
@@ -1386,9 +1439,9 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
                                               len(features._addr_list(msg.get('From', ''))) == 1},
                     action=decision.action, colour=decision.colour, weak=weak, delta=delta,
                     want_card=bool((decision.action != 'none' and not lowered) or send_notice),
-                    may_flag=bool(cfg.actions.flag_review and cfg.actions.mode != 'dark'),
-                    may_move=bool(cfg.actions.mode == 'move' and cfg.folders.review in KNOWN_QUARANTINE_FOLDERS))
-        if flood.get('should_alert') and flood.get('alert_text'):
+                    may_flag=bool(effective_apply_imap and cfg.actions.flag_review and cfg.actions.mode != 'dark'),
+                    may_move=bool(effective_apply_imap and cfg.actions.mode == 'move' and cfg.folders.review in KNOWN_QUARANTINE_FOLDERS))
+        if flood.get('should_alert') and flood.get('alert_text') and not catchup:
             store.add_alert('high', flood['alert_text'])
         if send_notice:
             emit_alert(bill_warning=bill_warning)
@@ -1400,14 +1453,14 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
         campaign_mod.increment_flood_suppressed(store, cfg.imap.mailbox)
     if inv_job_id is not None and investigator_wake is not None:
         investigator_wake.set()
-    if not pilot and report and decision.action == 'flag_only':
+    if not pilot and effective_apply_imap and report and decision.action == 'flag_only':
         # Ordinary second-pass colouring follows the durable ledger write.
         done = actions.apply_decision(
             cfg=cfg, uid=uid, message_id=message_id, decision=decision, box=box, signals=sig,
         )
         evidence['result'] = done
         store.record_decision_evidence(uid, evidence)
-    elif not pilot and hold_phase1 and not held_ok and decision.action != 'none':
+    elif not pilot and effective_apply_imap and hold_phase1 and not held_ok and decision.action != 'none':
         # Fail-closed: bill_warning or failed enqueue released the hold; apply Phase-1 IMAP action now.
         done = actions.apply_decision(
             cfg=cfg, uid=uid, message_id=message_id, decision=decision, box=box, signals=sig,
@@ -1688,11 +1741,28 @@ def run_once(cfg: Config, *, dry_run: bool = False) -> int:
         pilot = _profile_guard_live(cfg, store)
         if not dry_run and not pilot:
             box.ensure_folder(cfg.folders.review)
+        if not dry_run and isinstance(store, Store):
+            catchup.ensure_first_start_bootstrap(store, cfg, box, uv=uv)
         last = store.last_uid(cfg.imap.mailbox)
-        uids = box.uids_since(last)[: cfg.limits.max_mails_per_cycle]
-        if not uids:
-            print(f"niets nieuws (last_uid={last})")
+        live_all = box.uids_since(last)
+        uids = live_all[: cfg.limits.max_mails_per_cycle]
+        has_live_backlog = len(live_all) > len(uids)
         _judge_backlog(cfg, store, box, uids, baseline, dry_run=dry_run, card_guard=pilot)
+        catchup_res = {"processed": 0, "skipped": 0}
+        if not dry_run and isinstance(store, Store):
+            catchup.process_pending_command(store, cfg, box, uv=uv)
+            if not has_live_backlog:
+                catchup_res = catchup.run_catchup_slice(
+                    store, cfg, box, uv=uv,
+                    judge_uid_fn=lambda c_uid, *, apply_actions, suppress_push: process_uid(
+                        cfg, store, box, c_uid, dry_run=False, baseline=baseline,
+                        card_guard=pilot, catchup=True,
+                        catchup_apply_actions=apply_actions, suppress_push=suppress_push,
+                    ),
+                    dry_run=dry_run,
+                )
+        if not uids and not catchup_res.get("processed"):
+            print(f"niets nieuws (last_uid={last})")
         if not dry_run and pilot:
             profile_actions.drain(getattr(store, 'dsn', None), cfg, box)
         return 0
@@ -1758,13 +1828,33 @@ def run_forever(cfg: Config) -> int:
                     investigator_worker.drain_outbox(store, cfg, box)
             uv = box.select("INBOX", readonly=False)
             _set_inbox_generation(cfg, store, uv)
+            if isinstance(store, Store):
+                catchup.ensure_first_start_bootstrap(store, cfg, box, uv=uv)
             last = store.last_uid(cfg.imap.mailbox)
-            uids = box.uids_since(last)[: cfg.limits.max_mails_per_cycle]
+            live_all = box.uids_since(last)
+            uids = live_all[: cfg.limits.max_mails_per_cycle]
+            has_live_backlog = len(live_all) > len(uids)
             observer = _profile_collector(cfg, store, False)
             if observer is not None:
                 observer.run(profile_learning.project_portal)
             _judge_backlog(cfg, store, box, uids, baseline, dry_run=False, card_guard=pilot,
                            investigator_wake=inv_wake)
+            if isinstance(store, Store):
+                catchup.process_pending_command(store, cfg, box, uv=uv)
+                if not has_live_backlog and not stop["flag"]:
+                    catchup_res = catchup.run_catchup_slice(
+                        store, cfg, box, uv=uv,
+                        judge_uid_fn=lambda c_uid, *, apply_actions, suppress_push: process_uid(
+                            cfg, store, box, c_uid, dry_run=False, baseline=baseline,
+                            card_guard=pilot, investigator_wake=inv_wake, catchup=True,
+                            catchup_apply_actions=apply_actions, suppress_push=suppress_push,
+                        ),
+                    )
+                    if catchup_res.get("processed") or catchup_res.get("skipped"):
+                        log.info(
+                            "catchup processed=%d skipped=%d status=%s",
+                            catchup_res["processed"], catchup_res["skipped"], catchup_res["status"],
+                        )
             if isinstance(store, Store) and _investigator_harness_enabled():
                 investigator_worker.drain_outbox(store, cfg, box)
             if pilot:
@@ -1793,12 +1883,18 @@ def run_forever(cfg: Config) -> int:
                 had_cycle_error = False
             if stop["flag"]:
                 break
-            if cfg.imap.idle:
-                idle_s = (
-                    min(cfg.imap.idle_seconds, 15)
-                    if inv_wake is not None and investigator_worker.has_pending_work(store, cfg.imap.mailbox)
-                    else cfg.imap.idle_seconds
-                )
+            has_inv_work = bool(
+                inv_wake is not None and investigator_worker.has_pending_work(store, cfg.imap.mailbox)
+            )
+            skip_idle, idle_s = catchup.idle_policy(
+                store, cfg.imap.mailbox,
+                default_idle=cfg.imap.idle_seconds,
+                has_live_backlog=has_live_backlog,
+                has_inv_work=has_inv_work,
+            )
+            if skip_idle:
+                time.sleep(0.25)
+            elif cfg.imap.idle:
                 box.idle_wait(idle_s)      # wake on arrival; False = renew
             else:
                 time.sleep(cfg.imap.poll_seconds)

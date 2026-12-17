@@ -70,9 +70,11 @@ flowchart TB
 
 ## 3. Mail Processing Pipeline
 
-### Initial Fast Triage (< 2s)
+### Initial Fast Triage & Live-First Catch-Up (< 2s)
 
-For each new message arriving in `INBOX`:
+On first start (`last_uid == 0`), Dokimasia anchors immediately at the newest `INBOX` message so newly arriving live mail is always triaged in `< 2s`, then works newest-first over `[limits].initial_triage_days` (default **30 days**, capped at `initial_triage_max_mails = 500`, batch size `catchup_batch_size = 25`) with push notifications suppressed while still populating Portal Decision Cards. If older `INBOX` mail remains, operators choose in the Portal whether to inspect a further scope (`Next 500`, `90 days`, `1 year`, or `Entire remaining inbox`, observe-only by default) or skip it.
+
+For each message arriving in `INBOX`:
 
 1. **Authenticated self-mail skip (`[skip_review].addresses`):** Skips internal monitoring or system mail **only** when your receiving mail server recorded matching authentication (`smtp.auth=`) — never based on `From:` alone.
 2. **Deterministic Rules, Scoped Trust & Community Packs:**
@@ -80,7 +82,7 @@ For each new message arriving in `INBOX`:
    - Detects lookalike/punycode domains, link-text mismatches (respecting DMARC-aligned per-mailbox revocable trusted link hosts and sister domains), URL shorteners, hidden HTML / zero-width text / prompt-injection directives, linkless callback phishing (TOAD) cues across body and OCR text (storing zero raw phone numbers), risky attachments, lookalike or external links recovered from images via OCR, and local pull-only threat feeds (disposable domains and OpenPhish hosts).
    - Produces language-independent security signals paired with localized human-readable explanations.
 3. **Behavioral, Identity, Style, Flood & Payment Baselines:**
-   - Tracks per-mailbox contact graphs, 90-day decaying sender writing style and formatting norms, organization-wide domain norms (for authenticated non-shared domains), ongoing conversation thread state, auto-learned mailbox roles/archetypes (`high_cold_support`, `transactional_billing`, `personal_general`, `low_volume` plus 15-minute and 1-hour arrival norms), active flood state, and 15 standardized communication intents populated via live mail and a resumable 180-day read-only backfill.
+   - Tracks per-mailbox contact graphs (including deterministic 180-day `Sent` recipient reciprocity), 90-day decaying sender writing style and formatting norms, organization-wide domain norms (for authenticated non-shared domains), 90-day conversation thread state, auto-learned mailbox roles/archetypes (`high_cold_support`, `transactional_billing`, `personal_general`, `low_volume` plus 15-minute and 1-hour arrival norms), active flood state, and 15 standardized communication intents populated via live mail and a zero-LLM resumable 180-day read-only backfill.
    - Catches personal display-name impersonation, personal supplier cousin-domain lookalikes, mid-thread full or partial `Cc` drops, dormant-thread revivals, channel shifts, `Reply-To` swaps, relationship maturity tiers (from cold first contact to mature two-way threads), 6-cue subtle behavioral drift clusters, 4-language/DKIM/relay/mail-client drift, unexpected IBAN changes, cross-mailbox metadata campaign bursts, and multi-signal adaptive email-bombing floods (emitting one consolidated urgent alert with a 6-hour cooldown, suppressing noisy cold pushes during floods, and immediately surfacing likely buried security, MFA, or bank alerts).
    - **Anti-poisoning & closed-loop learning:** Sender infrastructure, style, and thread baselines stay read-only during screening and only update after an email passes cleanly (`safe` with valid authentication and no hard or participant-shift warnings). Soft-flagged thread turns wait in a temporary snapshot and are committed only after an investigation clears them or you confirm the email as legitimate in the portal.
 4. **Optional Deep Offline Attachment Sandbox & Offline OCR:**
@@ -104,7 +106,7 @@ Messages matching the **Doubt/Pivot Gate** (~5–15% of traffic: soft warnings, 
 
 ### Outbound `Sent` Watch
 
-On each cycle (when `[features].sent_watch = true`), the mailbox worker scans your `Sent` folder in read-only mode (`EXAMINE` + header-only `BODY.PEEK`):
+On each cycle (when `[features].sent_watch = true`), the mailbox worker scans your `Sent` folder in read-only mode (`EXAMINE` + header-only `BODY.PEEK`, seeding the newest **7 days** up to 200 messages on initial startup):
 
 - Fires urgent **"Replied to suspected phishing"** alerts if you replied to a flagged thread — both immediately on reply and retroactively if later investigation upgrades that thread.
 - Detects **unusual outbound sending bursts** compared to a 7-day baseline (6-hour cooldown) that may indicate account compromise.
@@ -114,7 +116,7 @@ On each cycle (when `[features].sent_watch = true`), the mailbox worker scans yo
 
 ## 4. Portal, Notifications & Localization
 
-- **Web Portal:** Unified verdict-first interface across **Overview** (including urgent email-bombing flood banner), **Mail Stream** & **Decision Detail** (with quick-check tiles for OCR hosts/lookalikes, callback phishing cues, behavioral drift clusters, dormant revivals, and partial `Cc` drops), **Investigations** (deep investigation reasoning traces, quiet clears, `Sent` Watch alerts, and 1-click IBAN anchor approval), **Senders & Learning** (auto-learned mailbox baseline archetypes plus revocable trusted link hosts and sister domains), and **Statistics** (plus optional operator-gated **Status**). All portal views run read-only under `dokimasia_cards` with strict per-mailbox access control.
+- **Web Portal:** Unified verdict-first interface across **Overview** (including urgent email-bombing flood banner and operator prompts/progress for older historical `INBOX` catch-up), **Mail Stream** & **Decision Detail** (with quick-check tiles for OCR hosts/lookalikes, callback phishing cues, behavioral drift clusters, dormant revivals, and partial `Cc` drops), **Investigations** (deep investigation reasoning traces, quiet clears, `Sent` Watch alerts, and 1-click IBAN anchor approval), **Senders & Learning** (historical `INBOX` AI catch-up controls, auto-learned mailbox baseline archetypes, plus revocable trusted link hosts and sister domains), and **Statistics** (plus optional operator-gated **Status**). All portal views run read-only under `dokimasia_cards` with strict per-mailbox access control.
 - **Authentication:** Fail-closed support for **Tailscale Serve** (`tailscale`), **built-in password login** (`basic_session` with `scrypt` + HMAC cookies), **reverse-proxy authentication** (`forward_auth` with pinned proxy IPs / mTLS + header), `local_single_user`, and `disabled`.
 - **Notifications & Quiet Hours:** Pluggable delivery backends (`ntfy`, `webhook`, `telegram`, `matrix`, `none`) with deduplication keys, per-recipient routing and severity thresholds, configurable quiet hours with overnight morning summaries ([`docs/decision-quiet-hours.md`](decision-quiet-hours.md)), strict per-mailbox privacy isolation, and aggregate-only PII filtering across digests and reports.
 - **Trilingual Support:** Centralized English (default), Dutch (`nl`), and German (`de`) translations across portal pages, decision notices, `Sent` Watch and flood alerts, digests, scorecards, and AI prompts — paired with regional brand, tactic, and intent packs.

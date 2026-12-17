@@ -5,9 +5,12 @@ from dokimasia.actions import (
     FLAG_COLOURS,
     alert_text,
     apply_decision,
+    can_modify_existing_flag,
     clear_dokimasia_flag,
+    guarded_quarantine_move,
     guarded_restore_and_unflag,
     set_flag_colour,
+    stale_dokimasia_flags,
 )
 from dokimasia.policy import Decision
 
@@ -306,7 +309,6 @@ class ColourMapTest(unittest.TestCase):
         self.assertIn("$MailFlagBit2", removed)
 
     def test_quarantine_move_aborts_cleanly_when_folder_creation_fails(self):
-        from dokimasia.actions import guarded_quarantine_move
         box = mock.MagicMock()
         box.current_flags.return_value = []
         box.add_flag.return_value = True
@@ -318,6 +320,136 @@ class ColourMapTest(unittest.TestCase):
         self.assertEqual(res["reason"], "folder_create_failed")
         box.copy_to.assert_not_called()
         box.safe_expunge.assert_not_called()
+
+    def test_stale_dokimasia_flags_covers_colours_keywords_labels_and_preserves_custom(self):
+        # Orange -> Red: removes $MailFlagBit0 + $DokimasiaSuspicious, keeps \Flagged & unknown custom tags
+        self.assertEqual(
+            stale_dokimasia_flags(
+                [r"\Flagged", "$MailFlagBit0", "$DokimasiaSuspicious", "MGInv9", "CustomUserTag"],
+                "red",
+                level=3,
+            ),
+            ["$MailFlagBit0", "$DokimasiaSuspicious"],
+        )
+        # Yellow -> Orange: removes $MailFlagBit1 + $DokimasiaReview
+        self.assertEqual(
+            stale_dokimasia_flags(
+                [r"\Flagged", "$MailFlagBit1", "$DokimasiaReview"],
+                "orange",
+                level=2,
+            ),
+            ["$MailFlagBit1", "$DokimasiaReview"],
+        )
+        # Yellow -> Red with Thunderbird labels enabled vs disabled
+        self.assertEqual(
+            stale_dokimasia_flags(
+                [r"\Flagged", "$mailflagbit1", "$DokimasiaReview", "$label4", "MGAction3"],
+                "red",
+                level=3,
+                thunderbird_labels=False,
+            ),
+            ["$mailflagbit1", "$DokimasiaReview"],
+        )
+        self.assertEqual(
+            stale_dokimasia_flags(
+                [r"\Flagged", "$mailflagbit1", "$DokimasiaReview", "$label4", "MGAction3"],
+                "red",
+                level=3,
+                thunderbird_labels=True,
+            ),
+            ["$mailflagbit1", "$DokimasiaReview", "$label4"],
+        )
+
+    def test_can_modify_existing_flag_distinguishes_keyword_vs_gmail_servers(self):
+        # Keyword-capable server ignores ledger_owned and demands IMAP keyword proof
+        self.assertFalse(can_modify_existing_flag([r"\Flagged"], supports_custom_keywords=True, ledger_owned=True))
+        self.assertTrue(can_modify_existing_flag([r"\Flagged", "$DokimasiaSuspicious"], supports_custom_keywords=True, ledger_owned=False))
+        # Gmail / non-keyword server requires ledger_owned=True
+        self.assertFalse(can_modify_existing_flag([r"\Flagged"], supports_custom_keywords=False, ledger_owned=False))
+        self.assertTrue(can_modify_existing_flag([r"\Flagged"], supports_custom_keywords=False, ledger_owned=True))
+
+    def test_set_flag_colour_upgrades_dokimasia_owned_and_blocks_human_flags(self):
+        # Default (allow_dokimasia_upgrade=False) refuses even Dokimasia-owned \Flagged
+        box_refuse = mock.MagicMock()
+        box_refuse.supports_custom_keywords = True
+        box_refuse.current_flags.return_value = [r"\Flagged", "$MailFlagBit0", "$DokimasiaSuspicious"]
+        self.assertFalse(set_flag_colour(box_refuse, 9, "red", level=3))
+        box_refuse.add_flag.assert_not_called()
+
+        # allow_dokimasia_upgrade=True upgrades orange -> red and clears stale bits & keywords
+        box_up = mock.MagicMock()
+        box_up.supports_custom_keywords = True
+        box_up.current_flags.return_value = [r"\Flagged", "$MailFlagBit0", "$DokimasiaSuspicious", "$label2"]
+        box_up.add_flag.return_value = True
+        self.assertTrue(
+            set_flag_colour(
+                box_up, 9, "red", level=3, thunderbird_labels=True, allow_dokimasia_upgrade=True,
+            )
+        )
+        removed = [c[0][1] for c in box_up.remove_flag.call_args_list]
+        added = [c[0][1] for c in box_up.add_flag.call_args_list]
+        self.assertIn("$MailFlagBit0", removed)
+        self.assertIn("$DokimasiaSuspicious", removed)
+        self.assertIn("$label2", removed)
+        self.assertIn("$DokimasiaPhishing", added)
+        self.assertIn("$label1", added)
+        self.assertIn(r"\Flagged", added)
+
+        # Human flag is still strictly refused even when allow_dokimasia_upgrade=True
+        box_human = mock.MagicMock()
+        box_human.supports_custom_keywords = True
+        box_human.current_flags.return_value = [r"\Flagged", "$MailFlagBit2"]
+        self.assertFalse(set_flag_colour(box_human, 9, "red", level=3, allow_dokimasia_upgrade=True))
+        box_human.add_flag.assert_not_called()
+
+        # Gmail server (supports_custom_keywords=False) permits upgrade iff ledger_owned=True
+        box_gmail = mock.MagicMock()
+        box_gmail.supports_custom_keywords = False
+        box_gmail.current_flags.return_value = [r"\Flagged"]
+        box_gmail.add_flag.return_value = True
+        self.assertFalse(set_flag_colour(box_gmail, 9, "red", level=3, allow_dokimasia_upgrade=True, ledger_owned=False))
+        self.assertTrue(set_flag_colour(box_gmail, 9, "red", level=3, allow_dokimasia_upgrade=True, ledger_owned=True))
+        box_gmail.add_flag.assert_called_once_with(9, r"\Flagged")
+
+    def test_guarded_quarantine_move_upgrades_and_moves_dokimasia_owned_orange_mail(self):
+        # Unread Dokimasia-owned orange mail -> upgraded to red and moved to AI Quarantine
+        box = mock.MagicMock()
+        box.supports_custom_keywords = True
+        box.current_flags.return_value = [r"\Flagged", "$MailFlagBit0", "$DokimasiaSuspicious"]
+        box.add_flag.return_value = True
+        box.ensure_folder.return_value = True
+        box.copy_to.return_value = True
+        box.safe_expunge.return_value = True
+        res = guarded_quarantine_move(box, 5, "<mid@example.org>", "AI Quarantine", colour="red", level=3)
+        self.assertTrue(res["flagged"])
+        self.assertTrue(res["moved"])
+        self.assertEqual(res["reason"], "moved")
+        removed = [c[0][1] for c in box.remove_flag.call_args_list]
+        self.assertIn("$MailFlagBit0", removed)
+        self.assertIn("$DokimasiaSuspicious", removed)
+        box.copy_to.assert_called_once_with(5, "AI Quarantine", "<mid@example.org>")
+        box.safe_expunge.assert_called_once_with(5)
+
+        # Already \Seen Dokimasia-owned orange mail -> upgraded to red in INBOX, not moved
+        box_seen = mock.MagicMock()
+        box_seen.supports_custom_keywords = True
+        box_seen.current_flags.return_value = [r"\Seen", r"\Flagged", "$MailFlagBit0", "$DokimasiaSuspicious"]
+        box_seen.add_flag.return_value = True
+        res_seen = guarded_quarantine_move(box_seen, 6, "<seen@example.org>", "AI Quarantine", colour="red", level=3)
+        self.assertTrue(res_seen["flagged"])
+        self.assertTrue(res_seen["in_place"])
+        self.assertFalse(res_seen["moved"])
+        self.assertEqual(res_seen["reason"], "already_seen_flagged_only")
+        box_seen.copy_to.assert_not_called()
+
+        # Human flag still preserved
+        box_human = mock.MagicMock()
+        box_human.supports_custom_keywords = True
+        box_human.current_flags.return_value = [r"\Flagged", "$MailFlagBit2"]
+        res_human = guarded_quarantine_move(box_human, 7, "<hum@example.org>", "AI Quarantine", colour="red", level=3)
+        self.assertFalse(res_human["moved"])
+        self.assertEqual(res_human["reason"], "human_flag_preserved")
+        box_human.copy_to.assert_not_called()
 
 
 if __name__ == "__main__":

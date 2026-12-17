@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from dokimasia import clawback, decisions, rdap
 from dokimasia.store import Store, migrate_schema
@@ -181,6 +182,139 @@ class RdapAndClawbackPgTests(DecisionFixture, unittest.TestCase):
             # 4. Forbidden Junk target refused hard
             with self.assertRaises(ValueError):
                 clawback.drain(store, self._cfg(mode="move", review="Junk"), box1)
+        finally:
+            store.close()
+
+    def test_clawback_upgrades_dokimasia_owned_orange_flag_and_syncs_decision(self):
+        self.query("TRUNCATE dokimasia.alerts, dokimasia.decision, dokimasia.mail RESTART IDENTITY CASCADE")
+
+        class _OwnedClawbackBox:
+            def __init__(self, uid, mid, *, flags, modseq=40, supports_kw=True, unflag_modified=False):
+                self.uid = uid
+                self.mid = mid
+                self.flags = set(flags)
+                self.modseq = modseq
+                self.supports_custom_keywords = supports_kw
+                self.unflag_modified = unflag_modified
+                self.conn = object()
+                self.events = []
+
+            def select(self, folder, readonly=False):
+                self.events.append(("SELECT", folder, readonly))
+                return 55
+
+            def peek_clawback_state(self, uid):
+                if uid != self.uid:
+                    return None
+                return {"flags": set(self.flags), "modseq": self.modseq, "message_id": self.mid}
+
+            def profile_flag(self, uid, modseq, flag_list):
+                self.events.append(("PROFILE_FLAG", uid, modseq, list(flag_list)))
+                if modseq != self.modseq:
+                    return "modified"
+                self.flags.update(flag_list)
+                self.modseq += 1
+                return "accepted"
+
+            def profile_unflag(self, uid, modseq, flag_list):
+                self.events.append(("PROFILE_UNFLAG", uid, modseq, list(flag_list)))
+                if self.unflag_modified or modseq != self.modseq:
+                    return "modified"
+                rm = {f.lower() for f in flag_list}
+                self.flags = {f for f in self.flags if f.lower() not in rm}
+                self.modseq += 1
+                return "accepted"
+
+            def ensure_folder(self, folder):
+                self.events.append(("ENSURE", folder))
+                return True
+
+            def copy_to(self, uid, folder, mid):
+                self.events.append(("COPY", uid, folder, mid))
+                return True
+
+            def safe_expunge(self, uid):
+                self.events.append(("EXPUNGE", uid))
+                return True
+
+        store = self._store()
+        try:
+            # 1. Dokimasia-owned orange flag upgrades to red (clearing $MailFlagBit0/$DokimasiaSuspicious), moves, and updates decision.source_folder
+            store.set_uidvalidity("robin@example.com", 55)
+            store.mark_seen(
+                "robin@example.com", 20, "<owned-cb@evil.test>", status="classified",
+                from_addr="phish@evil.test", from_domain="evil.test",
+                subject="Urgent", verdict="suspicious", confidence=0.85,
+                category="phishing", reasons="Orange", model="test",
+                tokens_in=10, tokens_out=10, latency_ms=10,
+            )
+            with patch("dokimasia.decisions.configured_mailboxes", return_value=frozenset({"robin@example.com"})):
+                store.add_decision_alert(
+                    "high", "Phase 1 suspicious", uid=20, addr="phish@evil.test",
+                    mid="<owned-cb@evil.test>", source_folder="INBOX",
+                )
+            self.query(
+                """INSERT INTO dokimasia.tier3_clawback_outbox
+                    (mailbox, research_decision_id, mail_uidvalidity, mail_uid, message_id, verdict, action_mode)
+                VALUES ('robin@example.com', 201, 55, 20, '<owned-cb@evil.test>', 'phishing', 'move_ai_reviewed')"""
+            )
+            box_owned = _OwnedClawbackBox(
+                20, "<owned-cb@evil.test>",
+                flags={r"\Flagged", "$MailFlagBit0", "$DokimasiaSuspicious"},
+            )
+            res_owned = clawback.drain(store, self._cfg(mode="move", review="AI Quarantine"), box_owned)
+            self.assertEqual(res_owned[0]["status"], "applied")
+            self.assertEqual(res_owned[0]["reason"], "moved_ai_reviewed")
+            self.assertIn("$DokimasiaPhishing", box_owned.flags)
+            self.assertNotIn("$MailFlagBit0", box_owned.flags)
+            self.assertNotIn("$DokimasiaSuspicious", box_owned.flags)
+            self.assertIn(("COPY", 20, "AI Quarantine", "<owned-cb@evil.test>"), box_owned.events)
+            self.assertIn(("EXPUNGE", 20), box_owned.events)
+            self.assertEqual(
+                self.query("SELECT source_folder FROM dokimasia.decision WHERE mailbox = 'robin@example.com' AND source_id = '55:20'"),
+                [("AI Quarantine",)],
+            )
+
+            # 2. CONDSTORE MODIFIED during unflag aborts cleanly without move
+            self.query(
+                """INSERT INTO dokimasia.tier3_clawback_outbox
+                    (mailbox, research_decision_id, mail_uidvalidity, mail_uid, message_id, verdict, action_mode)
+                VALUES ('robin@example.com', 202, 55, 21, '<mod-cb@evil.test>', 'phishing', 'move_ai_reviewed')"""
+            )
+            box_mod = _OwnedClawbackBox(
+                21, "<mod-cb@evil.test>",
+                flags={r"\Flagged", "$MailFlagBit0", "$DokimasiaSuspicious"},
+                unflag_modified=True,
+            )
+            res_mod = clawback.drain(store, self._cfg(mode="move", review="AI Quarantine"), box_mod)
+            self.assertEqual(res_mod[0]["status"], "skipped")
+            self.assertEqual(res_mod[0]["reason"], "condstore_modified")
+            self.assertFalse(any(e[0] in ("COPY", "EXPUNGE") for e in box_mod.events))
+
+            # 3. Gmail non-keyword server moves with ledger proof and skips without
+            self.query(
+                """INSERT INTO dokimasia.mail
+                    (mailbox, uidvalidity, uid, message_id, from_addr, from_domain, subject, verdict, status, first_seen, decision_evidence)
+                VALUES ('robin@example.com', 55, 22, '<gm-owned@evil.test>', 'a@evil.test', 'evil.test', 'S', 'suspicious', 'classified', 1, '{"result":{"flagged":true}}')"""
+            )
+            self.query(
+                """INSERT INTO dokimasia.tier3_clawback_outbox
+                    (mailbox, research_decision_id, mail_uidvalidity, mail_uid, message_id, verdict, action_mode)
+                VALUES ('robin@example.com', 203, 55, 22, '<gm-owned@evil.test>', 'phishing', 'move_ai_reviewed')"""
+            )
+            box_gm_owned = _OwnedClawbackBox(22, "<gm-owned@evil.test>", flags={r"\Flagged"}, supports_kw=False)
+            res_gm1 = clawback.drain(store, self._cfg(mode="move", review="AI Quarantine"), box_gm_owned)
+            self.assertEqual(res_gm1[0]["reason"], "moved_ai_reviewed")
+
+            self.query(
+                """INSERT INTO dokimasia.tier3_clawback_outbox
+                    (mailbox, research_decision_id, mail_uidvalidity, mail_uid, message_id, verdict, action_mode)
+                VALUES ('robin@example.com', 204, 55, 23, '<gm-human@evil.test>', 'phishing', 'move_ai_reviewed')"""
+            )
+            box_gm_human = _OwnedClawbackBox(23, "<gm-human@evil.test>", flags={r"\Flagged"}, supports_kw=False)
+            res_gm2 = clawback.drain(store, self._cfg(mode="move", review="AI Quarantine"), box_gm_human)
+            self.assertEqual(res_gm2[0]["status"], "skipped")
+            self.assertEqual(res_gm2[0]["reason"], "already_flagged")
         finally:
             store.close()
 

@@ -367,3 +367,53 @@ class ApplyPendingTest(unittest.TestCase):
         self.assertNotIn(r"\Flagged", self.box.flags[33])
         self.assertNotIn(r"\Flagged", self.box.flags[34])
 
+    def test_junk_finds_message_in_quarantine_when_source_folder_is_stale_inbox(self):
+        self.box.folders["INBOX"] = {}
+        self.box.folders["AI Quarantine"] = {"<moved@x>": [41]}
+        self.box.uid_mid[("AI Quarantine", 41)] = "<moved@x>"
+        self.box.uidvalidity["INBOX"] = 9
+        self.box.uidvalidity["AI Quarantine"] = 11
+        _seed(self.conn, action="junk", nonce="jq1", mid="<moved@x>", folder="INBOX")
+        out = card_intents.apply_pending(
+            self.conn, self.box, mailbox="robin@example.com",
+            junk_folder="Junk", review_folder="AI Quarantine",
+        )
+        self.assertEqual(out["applied"], 1)
+        self.assertNotIn("<moved@x>", self.box.folders["AI Quarantine"])
+        self.assertIn("<moved@x>", self.box.folders["Junk"])
+        self.assertEqual(
+            self.conn.execute("SELECT result FROM card_action WHERE nonce='jq1'").fetchone()[0],
+            "junked",
+        )
+
+    def test_junk_skips_ambiguous_in_quarantine_and_never_touches_trash(self):
+        self.box.folders["INBOX"] = {}
+        self.box.folders["AI Quarantine"] = {"<dup@x>": [51, 52]}
+        self.box.uidvalidity["INBOX"] = 9
+        self.box.uidvalidity["AI Quarantine"] = 11
+        _seed(self.conn, action="junk", nonce="jq-dup", mid="<dup@x>", folder="INBOX")
+        out_dup = card_intents.apply_pending(
+            self.conn, self.box, mailbox="robin@example.com",
+            junk_folder="Junk", review_folder="AI Quarantine",
+        )
+        self.assertEqual(out_dup["skipped"], 1)
+        self.assertEqual(
+            self.conn.execute("SELECT skip_reason FROM card_action WHERE nonce='jq-dup'").fetchone()[0],
+            "ambiguous",
+        )
+
+        # Forbidden review_folder like Trash is never queried as fallback
+        self.box.folders["Trash"] = {"<trash@x>": [61]}
+        _seed(self.conn, action="junk", nonce="jq-trash", mid="<trash@x>", folder="INBOX")
+        out_trash = card_intents.apply_pending(
+            self.conn, self.box, mailbox="robin@example.com",
+            junk_folder="Junk", review_folder="Trash",
+        )
+        self.assertEqual(out_trash["skipped"], 1)
+        self.assertEqual(
+            self.conn.execute("SELECT skip_reason FROM card_action WHERE nonce='jq-trash'").fetchone()[0],
+            "gone",
+        )
+        self.assertIn("<trash@x>", self.box.folders["Trash"])
+
+

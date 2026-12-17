@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import imaplib
 import logging
@@ -18,8 +19,21 @@ import selectors
 import socket
 import ssl
 import sys
+import time
 
 log = logging.getLogger(__name__)
+
+_IMAP_MONTHS = (
+    "",
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+)
+_IMAP_MONTH_INDEX = {m.lower(): idx for idx, m in enumerate(_IMAP_MONTHS) if m}
+_INTERNALDATE_RE = re.compile(
+    r'INTERNALDATE\s+"?\s*(?P<day>\d{1,2})-(?P<mon>[A-Za-z]{3})-(?P<year>\d{4})\s+'
+    r'(?P<hour>\d{2}):(?P<min>\d{2}):(?P<sec>\d{2})\s+(?P<tz>[+-]\d{4})\s*"?',
+    re.IGNORECASE,
+)
 
 FLAGS_RE = re.compile(rb"FLAGS \(([^)]*)\)")
 _LIST_ROW_RE = re.compile(
@@ -431,6 +445,77 @@ class Mailbox:
         uids = [int(x) for x in (data[0].split() if data and data[0] else [])]
         return sorted(u for u in uids if u > last_uid)
 
+    def uids_before(self, upper_uid: int) -> list[int]:
+        """All UIDs strictly below `upper_uid` (1..<upper_uid-1>, filtered explicitly)."""
+        if upper_uid <= 1:
+            return []
+        typ, data = self.conn.uid("SEARCH", None, "UID", f"1:{upper_uid - 1}")
+        if typ != "OK":
+            raise RuntimeError(f"SEARCH UID failed: {data}")
+        uids = [int(x) for x in (data[0].split() if data and data[0] else [])]
+        return sorted(u for u in uids if 0 < u < upper_uid)
+
+    def uids_since_date(self, since_dt: datetime) -> list[int]:
+        """All UIDs on or after `since_dt`'s date using locale-independent ASCII month names."""
+        dt_utc = (
+            since_dt.astimezone(timezone.utc)
+            if since_dt.tzinfo is not None
+            else since_dt.replace(tzinfo=timezone.utc)
+        )
+        since_str = f"{dt_utc.day:02d}-{_IMAP_MONTHS[dt_utc.month]}-{dt_utc.year:04d}"
+        typ, data = self.conn.uid("SEARCH", None, "SINCE", since_str)
+        if typ != "OK":
+            raise RuntimeError(f"SEARCH SINCE {since_str} failed: {data}")
+        uids = [int(x) for x in (data[0].split() if data and data[0] else [])]
+        return sorted(u for u in uids if u > 0)
+
+    def fetch_internaldate(self, uid: int) -> datetime | None:
+        r"""Metadata-only `UID FETCH <uid> (INTERNALDATE)` — never sets `\Seen`."""
+        try:
+            typ, data = self.conn.uid("FETCH", str(int(uid)), "(INTERNALDATE)")
+        except Exception:
+            return None
+        if typ != "OK" or not data:
+            return None
+        chunks: list[bytes] = []
+        for item in data:
+            if isinstance(item, tuple):
+                for part in item:
+                    if isinstance(part, bytes):
+                        chunks.append(part)
+                    elif isinstance(part, str):
+                        chunks.append(part.encode("ascii", "ignore"))
+            elif isinstance(item, bytes):
+                chunks.append(item)
+            elif isinstance(item, str):
+                chunks.append(item.encode("ascii", "ignore"))
+        for raw in chunks:
+            text = raw.decode("ascii", "ignore")
+            m = _INTERNALDATE_RE.search(text)
+            if m:
+                mon = _IMAP_MONTH_INDEX.get(m.group("mon").lower())
+                if mon:
+                    tz_raw = m.group("tz")
+                    sign = -1 if tz_raw.startswith("-") else 1
+                    off_min = int(tz_raw[1:3]) * 60 + int(tz_raw[3:5])
+                    tz = timezone(timedelta(minutes=sign * off_min))
+                    try:
+                        parsed = datetime(
+                            int(m.group("year")), mon, int(m.group("day")),
+                            int(m.group("hour")), int(m.group("min")), int(m.group("sec")),
+                            tzinfo=tz,
+                        )
+                        return parsed.astimezone(timezone.utc)
+                    except ValueError:
+                        pass
+            tt = imaplib.Internaldate2tuple(raw)
+            if tt is not None:
+                try:
+                    return datetime.fromtimestamp(time.mktime(tt), tz=timezone.utc)
+                except (OverflowError, OSError, ValueError):
+                    pass
+        return None
+
     def unseen_uids(self) -> list[int]:
         typ, data = self.conn.uid("SEARCH", None, "UNSEEN")
         if typ != "OK":
@@ -571,6 +656,23 @@ class Mailbox:
         # imaplib <=3.13 unpacks STORE into exactly three arguments; the
         # operation token expands verbatim to the two IMAP grammar elements.
         typ, _ = conn.uid('STORE', str(uid), f'(UNCHANGEDSINCE {modseq}) +FLAGS.SILENT',
+                          '(' + ' '.join(flags) + ')')
+        _, modified = conn.response('MODIFIED')
+        if modified and any(modified):
+            return 'modified'
+        return 'accepted' if typ == 'OK' else 'rejected'
+
+    def profile_unflag(self, uid: int, modseq: int, flags: list[str]) -> str:
+        """One atomic conditional subtractive STORE; removes only the listed flags if UNCHANGEDSINCE matches."""
+        if not flags:
+            return 'accepted'
+        conn = self.conn
+        if conn is None:
+            raise RuntimeError('profile IMAP is disconnected')
+        conn.response('MODIFIED')  # clear a response from a previous UID
+        # imaplib <=3.13 unpacks STORE into exactly three arguments; the
+        # operation token expands verbatim to the two IMAP grammar elements.
+        typ, _ = conn.uid('STORE', str(uid), f'(UNCHANGEDSINCE {modseq}) -FLAGS.SILENT',
                           '(' + ' '.join(flags) + ')')
         _, modified = conn.response('MODIFIED')
         if modified and any(modified):

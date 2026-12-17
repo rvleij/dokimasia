@@ -362,6 +362,49 @@ def adopt_v1_baseline(
     return outcome
 
 
+def _sync_default_notice_timezone(conn, *, dry_run: bool = False) -> dict | None:
+    """Seed untouched default UTC notice timezone from explicit instance.toml without clobbering manual SQL config."""
+    from . import instance as _instance  # noqa: PLC0415
+
+    if not _instance.has_explicit_instance():
+        return None
+    inst_tz = (_instance.current_instance().instance.timezone or "").strip()
+    if not inst_tz or inst_tz == "UTC":
+        return {"status": "unchanged", "timezone": "UTC"}
+
+    if dry_run:
+        with conn, conn.cursor() as cur:
+            cur.execute("SELECT to_regclass('dokimasia.decision_notice_hours') IS NOT NULL")
+            if not cur.fetchone()[0]:
+                return {"status": "would_seed", "timezone": inst_tz}
+            cur.execute(
+                "SELECT 1 FROM dokimasia.decision_notice_hours "
+                "WHERE singleton AND enabled = false AND timezone = 'UTC'"
+            )
+            return {
+                "status": "would_seed" if cur.fetchone() is not None else "unchanged",
+                "timezone": inst_tz,
+            }
+
+    outcome: dict = {"status": "unchanged", "timezone": inst_tz}
+
+    def apply(cur):
+        cur.execute("SELECT to_regclass('dokimasia.decision_notice_hours') IS NOT NULL")
+        if not cur.fetchone()[0]:
+            return
+        cur.execute(
+            "UPDATE dokimasia.decision_notice_hours "
+            "SET timezone = %s "
+            "WHERE singleton AND enabled = false AND timezone = 'UTC'",
+            (inst_tz,),
+        )
+        if cur.rowcount == 1:
+            outcome["status"] = "seeded"
+
+    run_schema_startup(conn, apply)
+    return outcome
+
+
 def run_migrate(
     dsn: str,
     *,
@@ -405,13 +448,17 @@ def run_migrate(
                     else:
                         applied = set()
                 planned_apply = [m["version"] for m in migrations if m["version"] not in applied]
-            return {
+            notice_tz = _sync_default_notice_timezone(conn, dry_run=True)
+            res = {
                 "ok": True,
                 "dry_run": True,
                 "roles": roles,
                 "adopted": adopted,
                 "migration": {"dry_run": True, "planned_apply": planned_apply},
             }
+            if notice_tz is not None:
+                res["notice_timezone"] = notice_tz
+            return res
 
         roles = ensure_roles_and_schema(
             conn,
@@ -423,7 +470,11 @@ def run_migrate(
         if adopt_v1:
             adopted = adopt_v1_baseline(conn, commit=commit, sql_dir=sql_dir)
         summary = migrate_schema(conn, commit=commit, sql_dir=sql_dir, min_version=ORDERED_MIGRATION_MIN)
-        return {"ok": True, "roles": roles, "adopted": adopted, "migration": summary}
+        notice_tz = _sync_default_notice_timezone(conn, dry_run=False)
+        res = {"ok": True, "roles": roles, "adopted": adopted, "migration": summary}
+        if notice_tz is not None:
+            res["notice_timezone"] = notice_tz
+        return res
     finally:
         conn.close()
 

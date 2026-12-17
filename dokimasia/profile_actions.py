@@ -223,7 +223,17 @@ def intake(cur, *, mailbox, uv, uid, ident, snapshot, dossier, action, colour, w
     return decision_id
 
 
-def notice(cur, *, mailbox, ident, kind, text, sender_name):
+def _has_suppress_push_col(cur, table_name: str) -> bool:
+    cur.execute(
+        "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute "
+        "WHERE attrelid = to_regclass(%s) AND attname = 'suppress_push' AND NOT attisdropped) AS ok",
+        (table_name,),
+    )
+    row = cur.fetchone()
+    return bool(row['ok']) if isinstance(row, dict) else bool(row and row[0])
+
+
+def notice(cur, *, mailbox, ident, kind, text, sender_name, suppress_push=False):
     """Existing notice lane, no synthetic alert or new recipient for a silent card."""
     if kind not in ('high', 'review'):
         ident = None
@@ -237,11 +247,16 @@ def notice(cur, *, mailbox, ident, kind, text, sender_name):
                    VALUES(extract(epoch FROM clock_timestamp()),%s,%s,%s,%s) RETURNING id''',
                 (kind, text, mailbox, notices and ident is not None))
     alert = cur.fetchone()['id']
+    if suppress_push and _has_suppress_push_col(cur, 'alerts'):
+        cur.execute('UPDATE alerts SET suppress_push=true WHERE id=%s', (alert,))
     if ident is not None and notices:
         cur.execute('UPDATE decision SET alert_id=%s,notice_sender=%s WHERE mailbox=%s AND id=%s',
                     (alert, (sender_name or '')[:161], mailbox, ident))
     elif ident is not None:
         cur.execute('UPDATE decision SET alert_id=%s WHERE mailbox=%s AND id=%s', (alert, mailbox, ident))
+    if suppress_push and ident is not None and _has_suppress_push_col(cur, 'decision'):
+        cur.execute('UPDATE decision SET suppress_push=true WHERE mailbox=%s AND id=%s AND alert_id=%s',
+                    (mailbox, ident, alert))
 
 
 def _event(cur, action, event, details):

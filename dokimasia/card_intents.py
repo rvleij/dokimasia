@@ -285,15 +285,49 @@ def _effect(
             raise _Unreachable() from exc
         return _fail(conn, row, "select_failed")
     if row["action"] == "junk":
-        return _junk(conn, box, row, source, junk)
+        return _junk(conn, box, row, source, junk, review_folder=review_folder)
     if row["action"] == "hold":
         return _hold(conn, box, row, source)
     return _fail(conn, row, "unknown_action")
 
 
-def _junk(conn, box, row: dict, source: str, junk: str) -> str:
+def _junk(conn, box, row: dict, source: str, junk: str, *, review_folder: str = "") -> str:
     mid = (row.get("mid") or "").strip()
     in_source = _locate(box, row, source)
+    if not in_source and source.upper() == "INBOX" and mid:
+        candidates: list[str] = []
+        seen_low: set[str] = set()
+        for cand in (
+            (review_folder or "AI Quarantine").strip(),
+            "AI Quarantine",
+            "AI Reviewed",
+        ):
+            cand_low = cand.lower()
+            if (
+                cand
+                and cand_low not in seen_low
+                and cand_low != source.lower()
+                and cand_low != junk.lower()
+                and cand_low not in _TRASH
+                and cand_low not in {"junk", "spam"}
+                and not is_forbidden_folder(cand, box=box)
+            ):
+                seen_low.add(cand_low)
+                candidates.append(cand)
+        for cand in candidates:
+            try:
+                if _select_quiet(box, cand):
+                    uids = _search_mid(box, mid)
+                    if len(uids) > 1:
+                        return _skip(conn, row, "ambiguous")
+                    if len(uids) == 1:
+                        source = cand
+                        in_source = uids
+                        break
+            except _Unreachable:
+                raise
+            except Exception:
+                continue
     try:
         box.select(junk, readonly=True)
         in_junk = _search_mid(box, mid) if mid else []
@@ -867,7 +901,7 @@ def _deep_investigate(
             parsed_facts["subject"] = str(msg.get("Subject", "") or facts["subject"])
             facts = parsed_facts
             auth = features.auth_summary(msg, authserv, own_dom) if authserv else {}
-            links = features.extract_links(msg, 25)
+            links = features.extract_links(msg, 25, include_plain=True)
             attachments = features.attachments_summary(msg)
             refs = features.thread_refs(msg)
             subj_key = features.subject_key(facts["subject"])

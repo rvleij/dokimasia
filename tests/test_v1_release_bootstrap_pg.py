@@ -233,8 +233,8 @@ class MigrateBaselinePgTests(unittest.TestCase):
             allow_nologin_cards=True,
         )
         self.assertTrue(res1["ok"])
-        self.assertEqual(res1["migration"]["applied"], [1, 2, 3, 4, 5])
-        self.assertEqual(res1["migration"]["current_version"], 5)
+        self.assertEqual(res1["migration"]["applied"], [1, 2, 3, 4, 5, 6])
+        self.assertEqual(res1["migration"]["current_version"], 6)
         self.assertEqual(res1["migration"]["phase"], "post-017")
 
         # Verify read-only check passes and fresh defaults are active + UTC
@@ -306,7 +306,7 @@ class MigrateBaselinePgTests(unittest.TestCase):
         self.assertTrue(adopted["ok"])
         self.assertEqual(adopted["adopted"]["status"], "adopted")
         self.assertEqual(adopted["adopted"]["version"], 1)
-        self.assertEqual(adopted["migration"]["current_version"], 5)
+        self.assertEqual(adopted["migration"]["current_version"], 6)
 
         # Subsequent verify passes cleanly and re-running adopt is idempotent
         v_after = migrate.run_migrate(_admin_dsn(), verify_only=True)
@@ -427,6 +427,100 @@ class MigrateBaselinePgTests(unittest.TestCase):
                 allow_nologin_cards=False,
                 adopt_v1=True,
             )
+
+    def test_migrate_seeds_default_utc_notice_timezone_from_explicit_instance_without_overwriting_custom(self):
+        self._reset_schema()
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(instance.INSTANCE_CONFIG_ENV, None)
+            res_plain = migrate.run_migrate(
+                _admin_dsn(),
+                commit="v1.0.0-plain",
+                allow_nologin_cards=True,
+            )
+            self.assertTrue(res_plain["ok"])
+            self.assertNotIn("notice_timezone", res_plain)
+
+        inst_cfg = str(ROOT / "tests/fixtures/test_instance.toml")
+        with mock.patch.dict(os.environ, {instance.INSTANCE_CONFIG_ENV: inst_cfg}):
+            dry = migrate.run_migrate(
+                _admin_dsn(),
+                commit="v1.0.0-tz-dry",
+                allow_nologin_cards=True,
+                dry_run=True,
+            )
+            self.assertEqual(
+                dry.get("notice_timezone"),
+                {"status": "would_seed", "timezone": "Europe/Amsterdam"},
+            )
+            conn = psycopg2.connect(_admin_dsn(), options="-c search_path=dokimasia,public")
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT timezone FROM dokimasia.decision_notice_hours WHERE singleton")
+                    self.assertEqual(cur.fetchone()[0], "UTC")
+            finally:
+                conn.close()
+
+            seeded = migrate.run_migrate(
+                _admin_dsn(),
+                commit="v1.0.0-tz-seed",
+                allow_nologin_cards=True,
+            )
+            self.assertEqual(
+                seeded.get("notice_timezone"),
+                {"status": "seeded", "timezone": "Europe/Amsterdam"},
+            )
+
+            # Customize timezone to America/New_York; migrate must NOT overwrite it.
+            conn = psycopg2.connect(_admin_dsn(), options="-c search_path=dokimasia,public")
+            try:
+                with conn, conn.cursor() as cur:
+                    cur.execute("SELECT timezone FROM dokimasia.decision_notice_hours WHERE singleton")
+                    self.assertEqual(cur.fetchone()[0], "Europe/Amsterdam")
+                    cur.execute(
+                        "UPDATE dokimasia.decision_notice_hours SET timezone = 'America/New_York' WHERE singleton"
+                    )
+            finally:
+                conn.close()
+
+            custom_res = migrate.run_migrate(
+                _admin_dsn(),
+                commit="v1.0.0-tz-custom",
+                allow_nologin_cards=True,
+            )
+            self.assertEqual(
+                custom_res.get("notice_timezone"),
+                {"status": "unchanged", "timezone": "Europe/Amsterdam"},
+            )
+            conn = psycopg2.connect(_admin_dsn(), options="-c search_path=dokimasia,public")
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT timezone FROM dokimasia.decision_notice_hours WHERE singleton")
+                    self.assertEqual(cur.fetchone()[0], "America/New_York")
+                    # Enabled UTC quiet-hours row must also remain untouched.
+                    cur.execute(
+                        "UPDATE dokimasia.decision_notice_hours "
+                        "SET enabled = true, timezone = 'UTC' WHERE singleton"
+                    )
+                conn.commit()
+            finally:
+                conn.close()
+
+            enabled_utc_res = migrate.run_migrate(
+                _admin_dsn(),
+                commit="v1.0.0-tz-enabled-utc",
+                allow_nologin_cards=True,
+            )
+            self.assertEqual(
+                enabled_utc_res.get("notice_timezone"),
+                {"status": "unchanged", "timezone": "Europe/Amsterdam"},
+            )
+            conn = psycopg2.connect(_admin_dsn(), options="-c search_path=dokimasia,public")
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT enabled, timezone FROM dokimasia.decision_notice_hours WHERE singleton")
+                    self.assertEqual(cur.fetchone(), (True, "UTC"))
+            finally:
+                conn.close()
 
 
 if __name__ == "__main__":

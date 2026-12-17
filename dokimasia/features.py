@@ -1,9 +1,11 @@
 """Pure functions: raw MIME in, factual dicts out. No network, no side effects, no LLM."""
 from __future__ import annotations
 
+import base64
 import email
 import email.policy
 import ipaddress
+import quopri
 import re
 import unicodedata
 from email.message import EmailMessage
@@ -504,31 +506,138 @@ def _normalise_body_text(text: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
-def body_parts(msg: EmailMessage) -> tuple[str, str]:
-    """Return normalized (text/plain, stripped text/html) bodies, skipping attachments."""
-    plain, html = "", ""
-    for part in msg.walk():
+_ENCAPSULATED_MSG_TYPES = frozenset({"message/rfc822", "message/global"})
+_SKIP_REPORT_SUBPART_TYPES = frozenset({
+    "message/delivery-status",
+    "message/global-delivery-status",
+    "message/disposition-notification",
+    "text/rfc822-headers",
+})
+MAX_ENCAPSULATED_DEPTH = 2
+MAX_ENCAPSULATED_MESSAGES = 3
+MAX_ENCAPSULATED_RAW_BYTES = 2 * 1024 * 1024
+MAX_CONTENT_LEAF_PARTS = 128
+
+_ENCAP_DELIM_RE = re.compile(
+    r"</?\s*mail\s*>|\[/?\s*(?:mailtekst|metadata|links|ocr-bijlage|bijgevoegd\s+bericht)[^\]]*\]",
+    re.I,
+)
+
+
+def _decode_encapsulated_cte(raw_text: str, cte: str) -> bytes:
+    if not raw_text or len(raw_text) > MAX_ENCAPSULATED_RAW_BYTES * 2:
+        return b""
+    try:
+        if cte == "base64":
+            data = base64.b64decode(raw_text.encode("ascii", errors="ignore"), validate=False)
+        elif cte == "quoted-printable":
+            data = quopri.decodestring(raw_text.encode("ascii", errors="ignore"))
+        else:
+            return b""
+    except Exception:
+        return b""
+    if not data or len(data) > MAX_ENCAPSULATED_RAW_BYTES:
+        return b""
+    return data
+
+
+def _unwrap_encapsulated_messages(part: EmailMessage) -> list[EmailMessage]:
+    """Safely extract encapsulated EmailMessage objects from a message/rfc822 or message/global part."""
+    cte = (part.get("Content-Transfer-Encoding") or "").strip().lower()
+    if part.is_multipart():
+        payload = part.get_payload()
+        if not isinstance(payload, list):
+            return []
+        if (
+            cte in {"base64", "quoted-printable"}
+            and len(payload) == 1
+            and hasattr(payload[0], "keys")
+            and not payload[0].keys()
+            and isinstance(payload[0].get_payload(), str)
+        ):
+            data = _decode_encapsulated_cte(payload[0].get_payload(), cte)
+            if not data:
+                return []
+            try:
+                parsed = parse_message(data)
+            except Exception:
+                return []
+            return [parsed] if parsed is not None else []
+        return [sub for sub in payload if hasattr(sub, "get_content_type")]
+    raw_payload = part.get_payload()
+    if isinstance(raw_payload, str) and len(raw_payload) > MAX_ENCAPSULATED_RAW_BYTES * 2:
+        return []
+    try:
+        data = part.get_payload(decode=True)
+    except Exception:
+        return []
+    if not isinstance(data, (bytes, bytearray)) or not data or len(data) > MAX_ENCAPSULATED_RAW_BYTES:
+        return []
+    try:
+        parsed = parse_message(bytes(data))
+    except Exception:
+        return []
+    return [parsed] if parsed is not None else []
+
+
+def _sanitize_encap_header(value: str, limit: int = 160) -> str:
+    cleaned = _ZERO_WIDTH_RE.sub("", str(value or ""))
+    cleaned = _ENCAP_DELIM_RE.sub("", cleaned)
+    return " ".join(cleaned.split())[:limit]
+
+
+def _own_body_parts(msg: EmailMessage) -> tuple[str, str]:
+    """Return normalized (text/plain, stripped text/html) for this message level only.
+
+    Skips attachments, report-status subparts, and encapsulated message/rfc822 or message/global parts.
+    """
+    plain_chunks: list[str] = []
+    html_chunks: list[str] = []
+    stack: list[EmailMessage] = [msg]
+    seen_nodes = 0
+    max_nodes = MAX_CONTENT_LEAF_PARTS * 4
+    while stack and seen_nodes < max_nodes:
+        part = stack.pop()
+        seen_nodes += 1
+        ctype = (part.get_content_type() or "").lower()
+        if ctype in _SKIP_REPORT_SUBPART_TYPES:
+            continue
+        if part is not msg and ctype in _ENCAPSULATED_MSG_TYPES:
+            continue
+        if part.is_multipart():
+            children = part.get_payload()
+            if isinstance(children, list):
+                stack.extend(c for c in reversed(children) if hasattr(c, "get_content_type"))
+            continue
         disp = (part.get("Content-Disposition") or "").lower()
         if "attachment" in disp:
             continue
-        ctype = part.get_content_type()
         try:
-            if ctype == "text/plain" and not plain:
-                plain = part.get_content()
-            elif ctype == "text/html" and not html:
-                html = part.get_content()
+            if ctype == "text/plain":
+                content = part.get_content()
+                if isinstance(content, str) and content.strip():
+                    plain_chunks.append(content)
+            elif ctype == "text/html":
+                content = part.get_content()
+                if isinstance(content, str) and content.strip():
+                    converted = html_to_text(content)
+                    if converted.strip():
+                        html_chunks.append(converted)
         except Exception:
             continue
-    return _normalise_body_text(plain), _normalise_body_text(html_to_text(html) if html else "")
+    return (
+        _normalise_body_text("\n\n".join(plain_chunks)),
+        _normalise_body_text("\n\n".join(html_chunks)),
+    )
 
 
-def body_analysis(msg: EmailMessage, max_chars: int = 6000) -> dict:
-    """Extract bounded plain/HTML text and detect strong multipart/alternative divergence.
+def body_parts(msg: EmailMessage) -> tuple[str, str]:
+    """Return normalized (text/plain, stripped text/html) bodies, skipping attachments."""
+    return _own_body_parts(msg)
 
-    Short 'view in browser' plain stubs are ignored; only two substantive bodies with very low
-    token overlap are marked divergent so both parts become visible to the classifier.
-    """
-    plain, html = body_parts(msg)
+
+def _merge_body_alternatives(plain: str, html: str, max_chars: int) -> tuple[str, bool]:
+    """Combine plain/HTML text for one message level and flag strong alternative divergence."""
     plain_b = plain[:max_chars]
     html_b = html[:max_chars]
     divergent = False
@@ -551,7 +660,128 @@ def body_analysis(msg: EmailMessage, max_chars: int = 6000) -> dict:
         text = (plain_b[:half] + sep + html_b[:rem])[:max_chars]
     else:
         text = plain_b or html_b
-    return {"text": text, "plain": plain_b, "html": html_b, "divergent": divergent}
+    return text, divergent
+
+
+def encapsulated_messages(
+    msg: EmailMessage,
+    *,
+    max_depth: int = MAX_ENCAPSULATED_DEPTH,
+    max_messages: int = MAX_ENCAPSULATED_MESSAGES,
+    max_chars: int = 6000,
+) -> list[dict]:
+    """Extract bounded, sanitized encapsulated message/rfc822 and message/global parts."""
+    out: list[dict] = []
+    stack: list[tuple[EmailMessage, int, bool]] = [(msg, 0, True)]
+    visited_nodes = 0
+    max_nodes = MAX_CONTENT_LEAF_PARTS * 4
+    while stack and len(out) < max_messages and visited_nodes < max_nodes:
+        node, depth, is_root = stack.pop()
+        visited_nodes += 1
+        ctype = (node.get_content_type() or "").lower()
+        if ctype in _SKIP_REPORT_SUBPART_TYPES:
+            continue
+        if not is_root and ctype in _ENCAPSULATED_MSG_TYPES:
+            if depth >= max_depth:
+                continue
+            to_push: list[tuple[EmailMessage, int, bool]] = []
+            for inner in _unwrap_encapsulated_messages(node):
+                if len(out) >= max_messages:
+                    break
+                inner_plain, inner_html = _own_body_parts(inner)
+                inner_text, inner_div = _merge_body_alternatives(
+                    inner_plain[:max_chars], inner_html[:max_chars], max_chars
+                )
+                inner_text = _ENCAP_DELIM_RE.sub("", inner_text).strip()
+                out.append({
+                    "content_type": ctype,
+                    "from": _sanitize_encap_header(inner.get("From", "")),
+                    "to": _sanitize_encap_header(inner.get("To", "")),
+                    "subject": _sanitize_encap_header(inner.get("Subject", "")),
+                    "date": mail_date(inner),
+                    "plain": inner_plain[:max_chars],
+                    "html": inner_html[:max_chars],
+                    "divergent": inner_div,
+                    "text": inner_text,
+                })
+                if depth + 1 < max_depth:
+                    to_push.append((inner, depth + 1, True))
+            stack.extend(reversed(to_push))
+            continue
+        if node.is_multipart():
+            children = node.get_payload()
+            if isinstance(children, list):
+                stack.extend(
+                    (child, depth, False)
+                    for child in reversed(children)
+                    if hasattr(child, "get_content_type")
+                )
+    return out
+
+
+def body_analysis(msg: EmailMessage, max_chars: int = 6000) -> dict:
+    """Extract bounded plain/HTML text, encapsulated bounces/forwards, and alternative divergence.
+
+    Short 'view in browser' plain stubs are ignored; only two substantive bodies with very low
+    token overlap within the same message level are marked divergent so both parts become visible.
+    """
+    outer_plain, outer_html = _own_body_parts(msg)
+    outer_plain_b = outer_plain[:max_chars]
+    outer_html_b = outer_html[:max_chars]
+    outer_text, outer_divergent = _merge_body_alternatives(outer_plain_b, outer_html_b, max_chars)
+    encap = encapsulated_messages(msg, max_chars=max_chars)
+    if not encap:
+        return {
+            "text": outer_text,
+            "plain": outer_plain_b,
+            "html": outer_html_b,
+            "divergent": outer_divergent,
+            "encapsulated": [],
+        }
+
+    outer_cap = max(0, max_chars // 3)
+    outer_slice = outer_text[:outer_cap].rstrip() if len(outer_text) > outer_cap else outer_text
+    entries: list[str] = []
+    for item in encap:
+        header_lines = [f"[BIJGEVOEGD BERICHT — {item['content_type']}]"]
+        if item["from"]:
+            header_lines.append(f"From: {item['from']}")
+        if item["to"]:
+            header_lines.append(f"To: {item['to']}")
+        if item["subject"]:
+            header_lines.append(f"Subject: {item['subject']}")
+        if item["text"] or len(header_lines) > 1:
+            head = "\n".join(header_lines)
+            entries.append(f"{head}\n\n{item['text']}" if item["text"] else head)
+
+    blocks: list[str] = []
+    if entries:
+        sep_overhead = (2 if outer_slice else 0) + 2 * max(0, len(entries) - 1)
+        avail = max(0, max_chars - len(outer_slice) - sep_overhead)
+        per_item = avail // len(entries)
+        if per_item > 0:
+            for entry in entries:
+                piece = entry[:per_item].rstrip()
+                if piece:
+                    blocks.append(piece)
+
+    parts_out = ([outer_slice] if outer_slice else []) + blocks
+    combined_text = "\n\n".join(parts_out)[:max_chars]
+
+    plain_cap = outer_plain_b[:outer_cap].rstrip() if len(outer_plain_b) > outer_cap else outer_plain_b
+    html_cap = outer_html_b[:outer_cap].rstrip() if len(outer_html_b) > outer_cap else outer_html_b
+    plain_chunks = ([plain_cap] if plain_cap else []) + [item["plain"] for item in encap if item["plain"]]
+    html_chunks = ([html_cap] if html_cap else []) + [item["html"] for item in encap if item["html"]]
+    plain_out = "\n\n".join(plain_chunks)[:max_chars]
+    html_out = "\n\n".join(html_chunks)[:max_chars]
+    divergent = outer_divergent or any(item["divergent"] for item in encap)
+    return {
+        "text": combined_text,
+        "plain": plain_out,
+        "html": html_out,
+        "divergent": divergent,
+        "encapsulated": encap,
+    }
 
 
 def body_text(msg: EmailMessage, max_chars: int = 6000) -> str:
@@ -594,28 +824,56 @@ def subject_key(subject: str) -> str:
     return re.sub(r"\s+", " ", stripped).strip().lower()
 
 
+def _iter_content_leaf_parts(
+    msg: EmailMessage,
+    *,
+    max_depth: int = MAX_ENCAPSULATED_DEPTH,
+    max_encapsulated: int = MAX_ENCAPSULATED_MESSAGES,
+    max_parts: int = MAX_CONTENT_LEAF_PARTS,
+):
+    """Yield non-multipart leaf parts across `msg` and bounded encapsulated messages."""
+    stack: list[tuple[EmailMessage, int, bool]] = [(msg, 0, True)]
+    encap_seen = 0
+    leaf_count = 0
+    visited_nodes = 0
+    max_nodes = max_parts * 4
+    while stack and leaf_count < max_parts and visited_nodes < max_nodes:
+        node, depth, is_root = stack.pop()
+        visited_nodes += 1
+        ctype = (node.get_content_type() or "").lower()
+        if ctype in _SKIP_REPORT_SUBPART_TYPES:
+            continue
+        if not is_root and ctype in _ENCAPSULATED_MSG_TYPES:
+            if depth >= max_depth or encap_seen >= max_encapsulated:
+                continue
+            to_push: list[tuple[EmailMessage, int, bool]] = []
+            for inner in _unwrap_encapsulated_messages(node):
+                if encap_seen >= max_encapsulated:
+                    break
+                encap_seen += 1
+                to_push.append((inner, depth + 1, True))
+            stack.extend(reversed(to_push))
+            continue
+        if node.is_multipart():
+            children = node.get_payload()
+            if isinstance(children, list):
+                stack.extend(
+                    (child, depth, False)
+                    for child in reversed(children)
+                    if hasattr(child, "get_content_type")
+                )
+            continue
+        leaf_count += 1
+        yield node
+
+
 def extract_links(msg: EmailMessage, max_links: int = 25, *, include_plain: bool = False) -> list[dict]:
-    """[{href, anchor}] — anchor is the visible text when it is itself a URL (classic mismatch)."""
+    """[{href, anchor}] — HTML anchors are extracted first so plain URLs never shadow anchor mismatches."""
     found: list[dict] = []
     seen: set[str] = set()
-    for part in msg.walk():
-        ctype = part.get_content_type()
-        if include_plain and "attachment" in (part.get("Content-Disposition") or "").lower():
-            continue
-        if ctype == "text/plain" and include_plain:
-            try:
-                text = part.get_content()
-            except Exception:
-                continue
-            for href in re.findall(r"https?://[^\s<>\"']+", text, re.I):
-                href = href.rstrip(".,;!)]}")
-                if href not in seen:
-                    seen.add(href)
-                    found.append({"href": href, "anchor": ""})
-                    if len(found) >= max_links:
-                        return found
-            continue
-        if ctype != "text/html":
+    leaves = list(_iter_content_leaf_parts(msg))
+    for part in leaves:
+        if part.get_content_type() != "text/html":
             continue
         try:
             html = part.get_content()
@@ -631,6 +889,24 @@ def extract_links(msg: EmailMessage, max_links: int = 25, *, include_plain: bool
             found.append({"href": href, "anchor": text[:120]})
             if len(found) >= max_links:
                 return found
+    if not include_plain:
+        return found
+    for part in leaves:
+        if part.get_content_type() != "text/plain":
+            continue
+        if "attachment" in (part.get("Content-Disposition") or "").lower():
+            continue
+        try:
+            text = part.get_content()
+        except Exception:
+            continue
+        for href in re.findall(r"https?://[^\s<>\"']+", text, re.I):
+            href = href.rstrip(".,;!)]}")
+            if href not in seen:
+                seen.add(href)
+                found.append({"href": href, "anchor": ""})
+                if len(found) >= max_links:
+                    return found
     return found
 
 
@@ -991,13 +1267,59 @@ def _detect_prompt_injection_reasons(text: str, *, in_hidden: bool) -> list[str]
     return reasons
 
 
+def _encapsulated_raw_headers(
+    msg: EmailMessage,
+    *,
+    max_depth: int = MAX_ENCAPSULATED_DEPTH,
+    max_messages: int = MAX_ENCAPSULATED_MESSAGES,
+) -> list[str]:
+    """Collect raw From/To/Subject strings from encapsulated messages for prompt-injection checks."""
+    out: list[str] = []
+    stack: list[tuple[EmailMessage, int, bool]] = [(msg, 0, True)]
+    encap_seen = 0
+    visited_nodes = 0
+    max_nodes = MAX_CONTENT_LEAF_PARTS * 4
+    while stack and encap_seen < max_messages and visited_nodes < max_nodes:
+        node, depth, is_root = stack.pop()
+        visited_nodes += 1
+        ctype = (node.get_content_type() or "").lower()
+        if ctype in _SKIP_REPORT_SUBPART_TYPES:
+            continue
+        if not is_root and ctype in _ENCAPSULATED_MSG_TYPES:
+            if depth >= max_depth or encap_seen >= max_messages:
+                continue
+            to_push: list[tuple[EmailMessage, int, bool]] = []
+            for inner in _unwrap_encapsulated_messages(node):
+                if encap_seen >= max_messages:
+                    break
+                encap_seen += 1
+                for hdr in ("From", "To", "Subject"):
+                    for val in inner.get_all(hdr) or ():
+                        s = str(val or "")
+                        if s:
+                            out.append(s)
+                if depth + 1 < max_depth:
+                    to_push.append((inner, depth + 1, True))
+            stack.extend(reversed(to_push))
+            continue
+        if node.is_multipart():
+            children = node.get_payload()
+            if isinstance(children, list):
+                stack.extend(
+                    (child, depth, False)
+                    for child in reversed(children)
+                    if hasattr(child, "get_content_type")
+                )
+    return out
+
+
 def detect_hidden_content(msg: EmailMessage) -> dict:
     """Inspect non-attachment text/html and text/plain parts for hidden text, zero-width/BiDi,
     and explicit LLM prompt-injection markers without network I/O.
     """
     plain_parts: list[str] = []
     html_parts: list[str] = []
-    for part in msg.walk():
+    for part in _iter_content_leaf_parts(msg):
         disp = (part.get("Content-Disposition") or "").lower()
         if "attachment" in disp:
             continue
@@ -1014,6 +1336,7 @@ def detect_hidden_content(msg: EmailMessage) -> dict:
             plain_parts.append(content)
         else:
             html_parts.append(content)
+    plain_parts.extend(_encapsulated_raw_headers(msg))
 
     plain_text = "\n".join(plain_parts)
     plain_bidi = bool(_BIDI_OVERRIDE_RE.search(plain_text))

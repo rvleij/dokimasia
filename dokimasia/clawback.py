@@ -97,7 +97,9 @@ def _peek_state(box, uid: int) -> dict | None:
     """Read-only inspect FLAGS, optional MODSEQ, and Message-ID header without setting \\Seen."""
     if hasattr(box, "peek_clawback_state"):
         return box.peek_clawback_state(uid)
-    conn = getattr(box, "_conn", None)
+    conn = getattr(box, "conn", None)
+    if conn is None:
+        conn = getattr(box, "_conn", None)
     if conn is None:
         return None
     status, data = conn.uid("FETCH", str(uid), "(FLAGS MODSEQ BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])")
@@ -126,27 +128,85 @@ def _peek_state(box, uid: int) -> dict | None:
     return {"flags": flags, "modseq": modseq, "message_id": mid}
 
 
-def _apply_red_flag(box, uid: int, clawback_id: int, modseq: int | None, *, thunderbird_labels: bool = False) -> bool:
+def _apply_red_flag(
+    box,
+    uid: int,
+    clawback_id: int,
+    modseq: int | None,
+    *,
+    thunderbird_labels: bool = False,
+    current_flags=None,
+    allow_dokimasia_upgrade: bool = False,
+    ledger_owned: bool = False,
+) -> str:
     """Apply Apple Mail red flag + $DokimasiaPhishing + MGClawback<id> keyword under CONDSTORE."""
     tag = f"MGClawback{clawback_id}"
     if hasattr(box, "apply_clawback_flag"):
-        return bool(box.apply_clawback_flag(uid, tag=tag, modseq=modseq))
-    conn = getattr(box, "_conn", None)
-    mg_kw = actions.dokimasia_keyword_for(3, "red")
-    tb_part = f" {actions.thunderbird_label_for(3, 'red')}" if thunderbird_labels else ""
-    if conn is not None and modseq is not None:
-        status, _ = conn.uid(
-            "STORE", str(uid), f"(UNCHANGEDSINCE {modseq})", "+FLAGS.SILENT",
-            f"(\\Flagged {mg_kw}{tb_part} {tag})",
+        return "accepted" if box.apply_clawback_flag(uid, tag=tag, modseq=modseq) else "rejected"
+    supports_kw = getattr(box, "supports_custom_keywords", True) is not False
+    flag_list = ["\\Flagged"]
+    if supports_kw:
+        flag_list.append(actions.dokimasia_keyword_for(3, "red"))
+        if thunderbird_labels:
+            flag_list.append(actions.thunderbird_label_for(3, "red"))
+        flag_list.append(tag)
+    stale_flags = (
+        actions.stale_dokimasia_flags(
+            current_flags,
+            "red",
+            level=3,
+            thunderbird_labels=thunderbird_labels,
         )
-        if status == "OK":
-            return True
-    actions.set_flag_colour(box, uid, "red", level=3, thunderbird_labels=thunderbird_labels)
-    try:
-        box.add_flags(uid, [tag])
-    except Exception:
-        pass
-    return True
+        if (supports_kw and allow_dokimasia_upgrade and current_flags)
+        else []
+    )
+    had_seen = any(str(f).strip().lower() == "\\seen" for f in (current_flags or ()))
+    has_conn = getattr(box, "conn", None) is not None or getattr(box, "_conn", None) is not None
+    if modseq is not None and hasattr(box, "profile_flag") and has_conn:
+        add_res = str(box.profile_flag(uid, modseq, flag_list))
+        if add_res != "accepted":
+            return add_res
+        if stale_flags:
+            state2 = _peek_state(box, uid)
+            if state2 is None:
+                return "modified"
+            flags2_low = {str(f).strip().lower() for f in (state2.get("flags") or ())}
+            if "\\flagged" not in flags2_low or (not had_seen and "\\seen" in flags2_low):
+                return "modified"
+            stale_now = [f for f in stale_flags if f.lower() in flags2_low]
+            if stale_now:
+                modseq2 = state2.get("modseq")
+                if modseq2 is not None and hasattr(box, "profile_unflag"):
+                    rm_res = str(box.profile_unflag(uid, modseq2, stale_now))
+                    if rm_res != "accepted":
+                        return rm_res
+                elif hasattr(box, "remove_flag"):
+                    for old_f in stale_now:
+                        try:
+                            box.remove_flag(uid, old_f)
+                        except Exception:
+                            pass
+        return "accepted"
+    applied = actions.set_flag_colour(
+        box,
+        uid,
+        "red",
+        level=3,
+        thunderbird_labels=thunderbird_labels,
+        allow_dokimasia_upgrade=allow_dokimasia_upgrade,
+        ledger_owned=ledger_owned,
+    )
+    if not applied:
+        return "modified"
+    if supports_kw:
+        try:
+            if hasattr(box, "add_flag"):
+                box.add_flag(uid, tag)
+            elif hasattr(box, "add_flags"):
+                box.add_flags(uid, [tag])
+        except Exception:
+            pass
+    return "accepted"
 
 
 def _finish(db, clawback_id: int, status: str, reason: str) -> None:
@@ -224,23 +284,50 @@ def drain(store, cfg, box, *, limit: int = 10) -> list[dict]:
                 _finish(db, cid, "skipped", "message_id_mismatch")
                 results.append({"clawback_id": cid, "status": "skipped", "reason": "message_id_mismatch"})
                 continue
-            flags_low = {f.lower() for f in (state.get("flags") or ())}
-            if "\\flagged" in flags_low:
+            raw_flags = list(state.get("flags") or ())
+            flags_low = {str(f).strip().lower() for f in raw_flags}
+            supports_kw = getattr(box, "supports_custom_keywords", True) is not False
+            ledger_owned = False
+            if "\\flagged" in flags_low and not supports_kw:
+                from . import card_intents
+                ledger_owned = card_intents._ledger_proves_dokimasia_flagged(
+                    db, mailbox, expected_mid, uid=uid, uidvalidity=int(item["mail_uidvalidity"]),
+                )
+            owned_flag = (
+                "\\flagged" in flags_low
+                and actions.can_modify_existing_flag(
+                    raw_flags,
+                    supports_custom_keywords=supports_kw,
+                    ledger_owned=ledger_owned,
+                )
+            )
+            if "\\flagged" in flags_low and not owned_flag:
                 _finish(db, cid, "skipped", "already_flagged")
                 results.append({"clawback_id": cid, "status": "skipped", "reason": "already_flagged"})
                 continue
 
             try:
-                _apply_red_flag(
+                flag_res = _apply_red_flag(
                     box,
                     uid,
                     cid,
                     state.get("modseq"),
                     thunderbird_labels=bool(getattr(cfg.actions, "thunderbird_labels", False) is True),
+                    current_flags=raw_flags,
+                    allow_dokimasia_upgrade=owned_flag,
+                    ledger_owned=ledger_owned,
                 )
             except Exception as exc:
                 _finish(db, cid, "uncertain", f"flag_error:{type(exc).__name__}")
                 results.append({"clawback_id": cid, "status": "uncertain", "reason": "flag_error"})
+                continue
+            if flag_res == "modified":
+                _finish(db, cid, "skipped", "condstore_modified")
+                results.append({"clawback_id": cid, "status": "skipped", "reason": "condstore_modified"})
+                continue
+            if flag_res != "accepted":
+                _finish(db, cid, "uncertain", "flag_rejected")
+                results.append({"clawback_id": cid, "status": "uncertain", "reason": "flag_rejected"})
                 continue
 
             want_move = (
@@ -264,7 +351,30 @@ def drain(store, cfg, box, *, limit: int = 10) -> list[dict]:
                         results.append({"clawback_id": cid, "status": "uncertain", "reason": "copy_not_verified"})
                         continue
                     box.select("INBOX", readonly=False)
-                    box.safe_expunge(uid)
+                    exp = box.safe_expunge(uid)
+                    if exp is False:
+                        _finish(db, cid, "uncertain", "expunge_unverified")
+                        results.append({"clawback_id": cid, "status": "uncertain", "reason": "expunge_unverified"})
+                        continue
+                    try:
+                        with db, db.cursor() as cur:
+                            cur.execute("SELECT to_regclass('dokimasia.decision') IS NOT NULL AS ok")
+                            row_ok = cur.fetchone()
+                            has_dec = row_ok["ok"] if isinstance(row_ok, dict) else (row_ok[0] if row_ok else False)
+                            if has_dec:
+                                cur.execute(
+                                    """UPDATE dokimasia.decision
+                                    SET source_folder = %s
+                                    WHERE lower(mailbox) = %s
+                                      AND kind = 'mail'
+                                      AND source_id = %s
+                                      AND status = 'open'
+                                      AND profile_source_key IS NULL
+                                      AND COALESCE(source_folder, 'INBOX') <> %s""",
+                                    (target_folder, mailbox.strip().lower(), f"{int(item['mail_uidvalidity'])}:{uid}", target_folder),
+                                )
+                    except Exception as exc:
+                        log.warning("clawback #%s decision source_folder sync failed (%s)", cid, type(exc).__name__)
                     _finish(db, cid, "applied", "moved_ai_reviewed")
                     results.append({"clawback_id": cid, "status": "applied", "reason": "moved_ai_reviewed"})
                     try:

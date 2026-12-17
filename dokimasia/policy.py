@@ -189,7 +189,7 @@ def decide(verdict, signals: dict) -> Decision:
     - Safe (level 0): untouched (`action="none"`).
     - Review (level 1): yellow flag in INBOX (`action="flag_only"`).
     - Suspicious (level 2, incl. borderline hard signals): orange flag in INBOX
-      (`action="flag_only"`); moves out of INBOX only if AI Investigator / Tier-3 confirms.
+      (`action="flag_only"`); moves out of INBOX only if AI Investigator / Tier-3 upgrades it to phishing.
     - Phishing (level 3) OR provable high-confidence hard risk (OpenPhish, VirusTotal
       malicious, weaponized active attachment, prompt injection — even if the LLM called
       it safe): red flag + immediate quarantine move (`action="flag_and_move"`, `route="review"`).

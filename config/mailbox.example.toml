@@ -60,8 +60,12 @@ flag_review = true
 thunderbird_labels = false
 
 [limits]
-backfill_hours = 24
-max_mails_per_cycle = 10
+# First-start automatic INBOX catch-up window (days; 0 = live-only from current tip; older mail prompts in Portal).
+initial_triage_days = 30
+# Safety ceiling for automatic first-start INBOX catch-up (0 = uncapped; excess rolls into Portal prompt).
+initial_triage_max_mails = 500
+max_mails_per_cycle = 25
+catchup_batch_size = 25
 max_links = 25
 
 [db]

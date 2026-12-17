@@ -105,7 +105,7 @@ docker compose ps
 On startup, Docker Compose automatically:
 1. Starts `postgres` (`pgvector/pgvector:pg17`) and enables `vector` support.
 2. Runs the one-shot `migrate` container (`python -m dokimasia.migrate`), creating restricted portal database roles and applying ordered SQL migrations idempotently.
-3. Starts `dokimasia` (multi-mailbox monitor + background Investigator + Sent Watch), `ops` (scheduled jobs + automatic 180-day read-only conversation backfill), and `portal` (`http://127.0.0.1:8793/`).
+3. Starts `dokimasia` (live-first mailbox worker that immediately protects newly arriving mail, automatically runs silent background AI catch-up over the newest 30 days of `INBOX` mail while older mail awaits operator confirmation in the portal, plus Investigator and 7-day `Sent` Watch), `ops` (scheduled jobs + zero-LLM 180-day read-only conversation backfill across `INBOX`, `Archive`, and `Sent`), and `portal` (`http://127.0.0.1:8793/`).
 
 *(Prefer to build images locally from source instead of pulling GHCR images? Run `docker compose -f compose.yaml -f compose.build.yaml up -d --build`.)*
 

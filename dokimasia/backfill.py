@@ -381,6 +381,7 @@ def process_backfill_message(
         "updated_display": False,
         "updated_style": False,
         "updated_thread": False,
+        "updated_contacts": False,
     }
     if not raw_bytes or not isinstance(raw_bytes, (bytes, bytearray)):
         result["reason"] = "empty_message"
@@ -511,8 +512,26 @@ def process_backfill_message(
         return result
 
     # Outbound path (Sent folder or From == mailbox): keep display_name_norm strictly from inbound.
+    outbound_contacts: list[str] = []
+    seen_out: set[str] = set()
+    for cand in (*to_addrs, *cc_addrs):
+        c_norm = str(cand or "").strip().lower()
+        if c_norm and "@" in c_norm and c_norm != mb and c_norm not in seen_out:
+            seen_out.add(c_norm)
+            outbound_contacts.append(c_norm)
+    if outbound_contacts and msg_dt is not None:
+        n_contacts = conversation.record_outbound_contacts(
+            store, mb, outbound_contacts, sent_at=msg_dt,
+        )
+        if n_contacts > 0:
+            result["updated_contacts"] = True
+
     if not in_thread_window:
-        result["reason"] = "outside_thread_window"
+        if result.get("updated_contacts"):
+            result["status"] = "processed"
+            result["reason"] = "outbound_contact_only"
+        else:
+            result["reason"] = "outside_thread_window"
         return result
 
     is_root = not in_reply_to and not references

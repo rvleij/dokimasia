@@ -20,6 +20,10 @@ INVESTIGATOR_OUTCOME_FILTERS = frozenset({
 })
 IBAN_RECEIPT_ACTIONS = frozenset({'anchor', 'dismiss', 'flag'})
 MATURITY_TIER_ORDER = ('mature_two_way', 'fresh_two_way', 'inbound_only', 'dormant', 'cold')
+CATCHUP_COMMANDS = frozenset({'start', 'pause', 'resume', 'cancel', 'dismiss', 'probe'})
+CATCHUP_SCOPES = ('next_500', 'days_90', 'days_365', 'all_remaining')
+CATCHUP_BATCH_SIZES = (10, 25, 50, 100)
+CATCHUP_ESTIMATED_TOKENS_PER_MAIL = 2200
 
 
 from . import instance as _instance
@@ -252,6 +256,25 @@ def investigator_run_for_mail(cur, mailbox: str, uidvalidity: int, uid: int) -> 
     return dict(rows[0]) if rows else None
 
 
+def _inbox_catchup_rows(cur, scope: list[str]) -> list[dict]:
+    if not scope:
+        return []
+    rows = _safe_query(
+        cur,
+        '''SELECT mailbox, uidvalidity, anchor_uid, phase, status, target_scope,
+                  target_max_count, cursor_uid, batch_size, apply_actions,
+                  total_inbox_at_start, planned_n, processed_run_n, processed_total_n,
+                  skipped_total_n, remaining_older_n, oldest_remaining_at, prompt_eligible,
+                  pending_command, pending_scope, pending_batch_size, pending_apply_actions,
+                  requested_at, last_error, started_at, completed_at, updated_at
+           FROM portal_inbox_catchup
+           WHERE mailbox = ANY(%s)
+           ORDER BY mailbox''',
+        (scope,),
+    )
+    return [dict(r) for r in rows]
+
+
 def overview_agent_summary(cur, scope: list[str]) -> dict:
     """Read-only Agent Harness summary for Overview: Sent Watch alerts, pending IBAN receipts, Investigator, flood status."""
     out = {
@@ -260,6 +283,7 @@ def overview_agent_summary(cur, scope: list[str]) -> dict:
         'investigator_active': 0,
         'investigator_7d': {'total': 0, 'cleared': 0, 'upgraded': 0},
         'flood_status': [],
+        'inbox_catchup': [],
     }
     if not scope:
         return out
@@ -308,6 +332,7 @@ def overview_agent_summary(cur, scope: list[str]) -> dict:
             'upgraded': int(r['upgraded_7d'] or 0),
         }
     out['flood_status'] = _flood_status_rows(cur, scope)
+    out['inbox_catchup'] = _inbox_catchup_rows(cur, scope)
     return out
 
 
@@ -518,7 +543,7 @@ def learning_overview(conn, labels, *, query: str = '', kind: str = '', offset: 
                 'personal_tactics': [], 'public_tactics': [], 'payment_anchors': [],
                 'trusted_link_hosts': [], 'trusted_sister_domains': [],
                 'conversation_summary': {'available': False, 'maturity_counts': {}, 'threads': {}},
-                'backfill': [], 'detection_packs': _load_detection_packs_summary(), 'summary': {}}
+                'backfill': [], 'inbox_catchup': [], 'detection_packs': _load_detection_packs_summary(), 'summary': {}}
     q_clean = (query or '').strip()[:80]
     like_pat = f'%{q_clean}%' if q_clean else ''
     lim = max(1, min(100, int(limit)))
@@ -684,6 +709,7 @@ def learning_overview(conn, labels, *, query: str = '', kind: str = '', offset: 
         # 7. Phase 1–2 Conversation Identity Graph, Thread Continuity & 180-Day Backfill
         conv_summary = _conversation_summary(cur, scope)
         backfill = _backfill_rows(cur, scope)
+        inbox_catchup = _inbox_catchup_rows(cur, scope)
 
         return {
             'contacts': contacts,
@@ -701,6 +727,7 @@ def learning_overview(conn, labels, *, query: str = '', kind: str = '', offset: 
             'trusted_sister_domains': trusted_sister_domains,
             'conversation_summary': conv_summary,
             'backfill': backfill,
+            'inbox_catchup': inbox_catchup,
             'detection_packs': _load_detection_packs_summary(),
         }
 
@@ -1302,4 +1329,34 @@ def resolve_iban_receipt(conn, *, mailbox: str, receipt_id: int, action: str, ac
         )
         row = cur.fetchone()
     return str(row[0]) if row and row[0] is not None else 'not_found'
+
+
+def execute_catchup_command(
+    conn,
+    *,
+    mailbox: str,
+    command: str,
+    scope: str | None = None,
+    batch_size: int | None = None,
+    apply_actions: bool | None = None,
+    actor: str,
+) -> str:
+    """Queue or update an operator historical INBOX catch-up command via SECURITY DEFINER RPC."""
+    cmd = (command or '').strip().lower()
+    if cmd not in CATCHUP_COMMANDS:
+        return 'invalid_command'
+    sc = (scope or '').strip().lower() or None
+    if sc is not None and sc not in CATCHUP_SCOPES:
+        return 'invalid_scope'
+    bs = int(batch_size) if batch_size is not None else None
+    if bs is not None and bs not in CATCHUP_BATCH_SIZES:
+        return 'invalid_batch_size'
+    aa = bool(apply_actions) if apply_actions is not None else None
+    with conn, conn.cursor() as cur:
+        cur.execute(
+            'SELECT dokimasia.portal_catchup_command(%s, %s, %s, %s, %s, %s)',
+            (mailbox, cmd, sc, bs, aa, actor),
+        )
+        row = cur.fetchone()
+    return str(row[0]) if row and row[0] is not None else 'invalid'
 
