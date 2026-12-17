@@ -123,6 +123,14 @@ Open `http://127.0.0.1:8793/` in your browser (or over SSH port forward / Tailsc
 
 <a href="images/portal-overview.png"><img src="images/portal-overview.png" width="480" alt="Dokimasia Portal Overview dashboard"></a>
 
+### Initial Inbox Catch-Up & Portal Controls (`[limits]`)
+
+When connecting an existing mailbox with years of email (`last_uid == 0`), Dokimasia prioritizes live protection and bounded AI spend:
+
+- **Live-first anchoring:** Startup anchors immediately at the current tip of `INBOX` so every newly arriving message is screened in `< 2 s` ahead of historical backlog slices.
+- **Automatic 30-day silent catch-up:** Controlled in `config/mailboxes/<label>.toml` under `[limits]` (`initial_triage_days = 30`, `initial_triage_max_mails = 500`, `max_mails_per_cycle = 25`, `catchup_batch_size = 25`), Dokimasia quietly triages up to the newest 30 days of `INBOX` newest-first with push notifications suppressed (`suppress_push`), while populating Decision Cards in the portal. Set `initial_triage_days = 0` to watch only new arrivals from the current inbox tip.
+- **Operator controls for older mail:** If older unprocessed `INBOX` mail remains, operators see a non-intrusive card in **Overview** (and full controls under **Senders & Learning**) with token estimates, scope choices (`Next 500`, `90 days`, `1 year`, or `Entire remaining inbox`), batch size (`10 / 25 / 50 / 100`), observe-only default toggle (leaving IMAP flags/folders untouched unless enabled), and `Pause / Resume / Cancel / Dismiss / Probe`.
+
 ### Standard (`runtime`) vs. Attested (`attested`) Images
 
 GHCR publishes four multi-arch (`linux/amd64` + `linux/arm64`) images (mirrored identically to Docker Hub under `docker.io/rvleij/*`) on the same digest-pinned `python:3.14-slim-trixie` base (non-root `uid 10001`, no `pip`/`ensurepip`):
@@ -247,7 +255,7 @@ Roll out every new mailbox calmly in three stages in `config/mailboxes/primary.t
 
 1. **`mode = "dark"` (Day 1–2):** Evaluates incoming mail and logs verdicts in the portal **without changing IMAP flags or folders**. Verify `SPF/DKIM/DMARC` parsing, `authserv_id`, and noise levels under **Mail Stream**.
 2. **`mode = "flag_only"` (Day 3–5):** Suspicious mail gets flagged directly in `INBOX` (`$MailFlagBit*` color flag, optional Thunderbird tag, or `\Flagged`) and stays put.
-3. **`mode = "move"` (Steady state):** Flags suspicious messages, copies high-risk threats to `AI Quarantine` (or configured `[folders].review`) with `Message-ID` confirmation, and removes the `INBOX` copy using single-UID `UID EXPUNGE` (`UIDPLUS`, or guarded `EXPUNGE`). Unread state (`\Seen`) is never modified.
+3. **`mode = "move"` (Steady state):** Flags `suspicious` messages orange in `INBOX` (keeping Investigator-confirmed `suspicious` in `INBOX`), and moves clear `phishing` threats — as well as unread Dokimasia-flagged mail upgraded to `phishing` by the Investigator — to `AI Quarantine` (or configured `[folders].review`) with `Message-ID` verification and single-UID `UID EXPUNGE` (`UIDPLUS`, or guarded `EXPUNGE`), while preserving human-set flags and unread state (`\Seen`).
 
 After changing `config/mailboxes/primary.toml`, restart the mail monitor:
 
@@ -267,7 +275,7 @@ docker compose restart dokimasia
   - *Cause:* Docker Compose treats `$...` inside `.env` / `.env.portal` as variable interpolation, stripping segments of legacy `scrypt$...` hashes starting with `a`–`f`.
   - *Fix:* Generate a colon-delimited hash (`scrypt:16384:8:1:...`) via `python3 -m dokimasia.decision_access --hash-password`, save it in `.env` (`DOKIMASIA_PORTAL_PW_ADMIN`), and run `docker compose up -d portal` (or escape `$` as `$$` for legacy hashes).
 - **`SPF/DKIM/DMARC` shows `none/none/none` on normal incoming mail:** `[imap].authserv_id` in `config/mailboxes/primary.toml` does not match the hostname stamped before `;` in your provider's topmost `Authentication-Results` header. See [**IMAP Provider Setup**](imap-providers.md).
-- **Flags show as standard stars on Gmail:** Expected — Gmail does not support custom `$MailFlagBit*` keywords, so Dokimasia uses standard `\Flagged` and checks database ownership before unflagging so your manual stars remain untouched.
+- **Flags show as standard stars on Gmail:** Expected — Gmail does not support custom `$MailFlagBit*` keywords, so Dokimasia uses standard `\Flagged` and checks PostgreSQL ledger ownership before any automated unflagging or Investigator upgrade/quarantine move, leaving your manual stars untouched.
 - **Container exits with `inline secret key ... is forbidden`:** Move secrets to `.env` and use `*_env` references in TOML config files.
 - **`attachment-extractor` stays `unhealthy` on Ubuntu 24.04+:** `kernel.apparmor_restrict_unprivileged_userns=1` blocks nested `bwrap`. Apply the `compose.attachments-apparmor.yaml` override under **Step 5** above.
 - **LLM calls fail with `output truncated at max_tokens=...` or HTTP `400` on `temperature`:** Set `max_tokens = 0` and `temperature = "omit"` in `[investigator_llm]`, and keep a fast non-reasoning model in `[llm]`. See [**LLM Models & Provider Guide**](llm-providers.md#troubleshooting).

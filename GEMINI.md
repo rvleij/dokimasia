@@ -8,13 +8,13 @@
 - Keep docs-only commits outside attested release candidates (`docs/development-flow.md` §5) and never fast-forward `main` ahead of building the attested candidate image (causes `unrecorded-drift`).
 
 ## Verification Commands
-- Fast local unit tests: `python3 -m unittest discover -s tests -t .` *(PG-dependent tests failing without `DOKIMASIA_DSN` is expected here)*
+- Fast local unit tests: `python3 -m unittest discover -s tests -t .` *(PG-dependent tests skipping without `DOKIMASIA_DSN` is expected here)*
 - Full isolated disposable-PG suite: `python3 scripts/test_disposable_pg.py`
 - Read-only deploy verification: `python3 scripts/dokimasia-deploy.py verify`
 
 ## Core Safety Invariants (Never Break)
 - Never set `\Seen` on reviewed mail and never overwrite human-set flags.
-- Preserve guarded `EXPUNGE` (server lacks `UIDPLUS`) and Message-ID-verified `COPY` to `AI Quarantine` (or configured review folder).
+- Preserve RFC 4315 single-UID `UID EXPUNGE` (`UIDPLUS` with guarded bare `EXPUNGE` fallback) and `Message-ID`-verified `COPY` to `AI Quarantine` (or configured review folder).
 - Preserve `final = max(model_verdict, rule_floor)`; never allow lowering a hard rule floor or payment floor, and never auto-route mail to `Junk`.
 - Keep `[skip_review].addresses` gated on authenticated edge submission (`smtp.auth=`), never `From:` alone.
 - Keep credentials IMAP-only (no SMTP send capability) and preserve privacy routing in `dokimasia/lane_source.py` (`ROUTES`).

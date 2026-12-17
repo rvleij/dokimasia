@@ -4,7 +4,7 @@ Dokimasia supports configurable quiet hours for non-urgent push notifications vi
 
 ## Behavior
 
-- **Window & time zone:** Configured by `starts` (inclusive, default `00:00:00`), `ends` (exclusive, default `08:00:00`), and `timezone` (any valid IANA time zone such as `UTC` or `Europe/Amsterdam`, validated by the database). Calculations do not depend on the database session time zone.
+- **Window & shared time zone:** Configured by `starts` (inclusive, default `00:00:00`), `ends` (exclusive, default `08:00:00`), and `timezone` (any valid IANA time zone such as `UTC` or `Europe/Amsterdam`, validated by the database). Calculations do not depend on the database session time zone. Flag-investigation daily budgets (`dokimasia.flag_investigation.reserve()`) and daily/monthly flag reports also use `dokimasia.decision_notice_hours.timezone` as the single shared calendar day boundary (falling back to `[instance].timezone` / `UTC`).
 - **Immediate portal visibility:** All cases still appear in the web portal right away; quiet hours only hold non-urgent push notifications until morning.
 - **Response deadlines:** For deferred items only, response windows start counting when quiet hours end — **72 hours** for follow-up cases and **14 days** for standard mail decisions.
 - **Overnight summary batch:** As soon as quiet hours end, the scheduler sends a single consolidated morning summary (`Dokimasia — Action: overnight summary (N cases)` in English, localized for `nl` and `de`) listing queued cases through each recipient's configured channel (`ntfy`, `webhook`, `telegram`, or `matrix`; `none` stays portal-only).
@@ -17,7 +17,7 @@ Dokimasia supports configurable quiet hours for non-urgent push notifications vi
 
 ## Activation & Rollback
 
-1. **Ensure database setup has run:** The quiet-hours configuration row and time-window logic are installed automatically by `python -m dokimasia.migrate`. Quiet hours start disabled (`enabled = false`) and do not affect existing alerts.
+1. **Ensure database setup has run:** The quiet-hours configuration row and time-window logic are installed automatically by `python -m dokimasia.migrate`. When `[instance].timezone` is set to a non-UTC timezone and the quiet-hours row is still untouched (`enabled = false AND timezone = 'UTC'`), `migrate` seeds `decision_notice_hours.timezone` automatically from `instance.toml` without overwriting custom SQL settings. Quiet hours start disabled (`enabled = false`) and do not affect existing alerts.
 2. **Enable and configure your schedule:** Update the configuration row in PostgreSQL as the database owner, for example:
    ```sql
    UPDATE dokimasia.decision_notice_hours

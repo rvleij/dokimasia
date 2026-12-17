@@ -4,7 +4,7 @@
 
 [instance]
 name = "My Dokimasia"
-timezone = "UTC"              # Any valid IANA timezone, e.g. "Europe/Amsterdam", "America/New_York"
+timezone = "UTC"              # Any valid IANA timezone, e.g. "Europe/Amsterdam"; also seeds untouched quiet-hours & flag-report UTC defaults on migrate
 language = "en"               # "en" (default), "nl", or "de"
 # public_url = "https://dokimasia.example.ts.net"  # Set when exposed via Tailscale Serve or reverse proxy
 
