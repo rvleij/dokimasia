@@ -268,7 +268,7 @@ def main():
         r.validate_plan(plan)
         print(r.canonical(plan))
         return
-    with lock_path.open('r') as lock:
+    with lock_path.open('r+') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         config = Path(os.environ.get('DOKIMASIA_CONFIG_DIR', '/config'))
         if (config / 'deployed.json').exists():
