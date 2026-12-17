@@ -662,6 +662,23 @@ class Mailbox:
             return 'modified'
         return 'accepted' if typ == 'OK' else 'rejected'
 
+    def profile_unflag(self, uid: int, modseq: int, flags: list[str]) -> str:
+        """One atomic conditional subtractive STORE; removes only the listed flags if UNCHANGEDSINCE matches."""
+        if not flags:
+            return 'accepted'
+        conn = self.conn
+        if conn is None:
+            raise RuntimeError('profile IMAP is disconnected')
+        conn.response('MODIFIED')  # clear a response from a previous UID
+        # imaplib <=3.13 unpacks STORE into exactly three arguments; the
+        # operation token expands verbatim to the two IMAP grammar elements.
+        typ, _ = conn.uid('STORE', str(uid), f'(UNCHANGEDSINCE {modseq}) -FLAGS.SILENT',
+                          '(' + ' '.join(flags) + ')')
+        _, modified = conn.response('MODIFIED')
+        if modified and any(modified):
+            return 'modified'
+        return 'accepted' if typ == 'OK' else 'rejected'
+
     def profile_manual_target(self, folder: str, mid: str) -> tuple[int, bool]:
         """Return target UIDVALIDITY and absence of a duplicate candidate.
 
