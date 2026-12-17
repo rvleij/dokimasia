@@ -507,13 +507,19 @@ class Phase3PortalPgTests(DecisionFixture, unittest.TestCase):
         )
         self.assertEqual(st_nocsrf, 403)
 
-        # 3. POST with wrong Origin -> 403
+        # 3. POST with wrong Origin -> 403; Origin: null with wrong CSRF -> 403
         st_badorig, _, _ = self._http(
             server, f"/iban-receipts/{rid_a}", uid="sub-alice-1", method="POST",
             body=urlencode({"action": "anchor", "csrf": csrf_tok}),
             **{"Content-Type": "application/x-www-form-urlencoded", "Origin": "https://evil.example", "Cookie": cookie_header},
         )
         self.assertEqual(st_badorig, 403)
+        st_null_badcsrf, _, _ = self._http(
+            server, f"/iban-receipts/{rid_a}", uid="sub-alice-1", method="POST",
+            body=urlencode({"action": "anchor", "csrf": "wrong-token"}),
+            **{"Content-Type": "application/x-www-form-urlencoded", "Origin": "null", "Cookie": cookie_header},
+        )
+        self.assertEqual(st_null_badcsrf, 403)
 
         # 4. POST cross-mailbox (Alice trying to resolve Bob's receipt) -> 404
         st_cross, _, _ = self._http(
@@ -534,6 +540,15 @@ class Phase3PortalPgTests(DecisionFixture, unittest.TestCase):
 
         self.assertEqual(self.query("SELECT status FROM dokimasia.verified_iban_receipt WHERE receipt_id=%s", (rid_a,)), [("anchored",)])
         self.assertEqual(self.query("SELECT iban FROM dokimasia.payment_anchors WHERE mailbox=%s", (ALICE_MB,)), [(IBAN_A,)])
+
+        # 5b. Origin: null with valid signed CSRF still succeeds (webview fallback -> already_resolved)
+        st_null_ok, h_null_ok, _ = self._http(
+            server, f"/iban-receipts/{rid_a}", uid="sub-alice-1", method="POST",
+            body=urlencode({"action": "dismiss", "csrf": csrf_tok}),
+            **{"Content-Type": "application/x-www-form-urlencoded", "Origin": "null", "Cookie": cookie_header},
+        )
+        self.assertEqual(st_null_ok, 303)
+        self.assertEqual(h_null_ok.get("Location"), "/?weergave=onderzocht&tab=iban&melding=already_resolved")
 
         # Following the redirect shows confirmation banner
         st_after, _, body_after = self._http(server, "/?weergave=onderzocht&tab=iban&melding=anchored", uid="sub-alice-1")

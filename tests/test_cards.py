@@ -1068,7 +1068,7 @@ class ServerSqliteTest(ServerBase):
                 resp = conn.getresponse()
                 resp.read()
                 self.assertEqual(resp.getheader("Cache-Control"), "no-store", path)
-                self.assertEqual(resp.getheader("Referrer-Policy"), "no-referrer", path)
+                self.assertEqual(resp.getheader("Referrer-Policy"), "same-origin", path)
                 self.assertEqual(resp.getheader("X-Robots-Tag"), "noindex", path)
             finally:
                 conn.close()
@@ -1091,7 +1091,7 @@ class ServerSqliteTest(ServerBase):
             data = resp.read()
             self.assertEqual((resp.status, data), (200, b""))
             self.assertEqual(resp.getheader("Cache-Control"), "no-store")
-            self.assertEqual(resp.getheader("Referrer-Policy"), "no-referrer")
+            self.assertEqual(resp.getheader("Referrer-Policy"), "same-origin")
             self.assertEqual(resp.getheader("X-Robots-Tag"), "noindex")
         finally:
             conn.close()
