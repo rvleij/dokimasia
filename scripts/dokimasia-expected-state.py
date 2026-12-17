@@ -86,7 +86,7 @@ def main(argv=None):
             # an existing lock so a rejected stale apply creates no filesystem
             # objects. All authorized lifecycle operations hold this lock too.
             deploy_lock=Path(os.environ.get('DOKIMASIA_DEPLOY_LOCK', str(Path(os.environ.get('DOKIMASIA_STATE_DIR', '/state')) / 'deploy/watch.lock')))
-            with deploy_lock.open('r') as gate:
+            with deploy_lock.open('r+') as gate:
                 fcntl.flock(gate,fcntl.LOCK_EX)
                 identity=i.container_identity(i.Docker().json(['inspect',i._active_units()[args.unit]['container']])[0])
                 if identity['image_id']!=args.expect_image_id or identity['container_id']!=args.expect_container_id:raise ValueError('live-identity-changed')

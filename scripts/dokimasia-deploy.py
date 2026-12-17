@@ -397,7 +397,7 @@ from dokimasia.store import SQL_DIR, discover_migrations, migrate_schema, verify
 
 commit, ops_id = sys.argv[1], sys.argv[2]
 expected_names = json.loads(sys.argv[3]) if len(sys.argv) > 3 else None
-with (d.RUN / 'watch.lock').open('r') as lock:
+with (d.RUN / 'watch.lock').open('r+') as lock:
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     record = d.read_record()
     if (record['commit'] != commit or record['units']['ops']['container_id'] != ops_id
@@ -825,8 +825,8 @@ def main():
         if args.verb in ('migrate', 'install-017'):
             migrate(args.commit)
             return 0
-        with (d.RUN / 'watch.lock').open('r') as lock:
-            shared = args.verb == 'verify' or (args.verb == 'apply-config' and args.dry_run)
+        shared = args.verb == 'verify' or (args.verb == 'apply-config' and args.dry_run)
+        with (d.RUN / 'watch.lock').open('r' if shared else 'r+') as lock:
             fcntl.flock(lock, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
             if args.verb == 'deploy':
                 deploy(args.tag, network_compose=args.network_compose,
