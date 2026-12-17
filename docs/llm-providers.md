@@ -34,10 +34,12 @@ Every mailbox configuration (`config/mailboxes/<label>.toml`) supports an option
 
 | Profile | `[llm]` (Fast Intake — 100% of mail) | `[investigator_llm]` (Deep Investigation — ~5–15%) | Best for |
 |---|---|---|---|
-| **Two-tier cloud (Recommended)** | Fast, inexpensive non-reasoning model (e.g. `deepseek-v4.1-flash`, `gpt-4o-mini`, Gemini Flash / Flash-Lite, Claude Haiku via OpenRouter) | Frontier reasoning model (`reasoning_effort = "medium"` or `"high"`, `max_tokens = 0`, `temperature = "omit"`) | Best balance of `< 2s` inbox speed, low cost, and deep BEC/VEC accuracy |
+| **Two-tier cloud (Recommended)** | Fast, inexpensive non-reasoning or low-effort model (e.g. `deepseek-v4.1-flash`, `gpt-4o-mini`, Gemini Flash / Flash-Lite, Claude Haiku via OpenRouter) | Frontier reasoning model from a **distinct model family** (`reasoning_effort = "medium"` or `"high"`, `max_tokens = 0`, `temperature = "omit"`) | Best balance of `< 2s` inbox speed, low cost, cross-family diversity, and deep BEC/VEC accuracy |
 | **Simple single-model cloud** | One strong fast model (e.g. `deepseek-v4.1-flash` or `gpt-4o-mini`) | *(Omit `[investigator_llm]` — investigation inherits `[llm]`)* | Quickest 5-minute start; easy to add a dedicated `[investigator_llm]` later |
 | **100% local / zero egress** | Local Ollama / vLLM 8B–14B instruct model (e.g. Qwen 2.5/3 14B, Llama 3.1/3.3 8B+ Q4/Q8) | Local 24B–32B+ instruct/reasoning model (or omit to share `[llm]`) | Full data privacy — email text never leaves your LAN |
-| **Single gateway key** | Any fast flash model on OpenRouter or self-hosted LiteLLM | Any frontier reasoning model on OpenRouter or LiteLLM | One API key (`OPENROUTER_API_KEY` or `LITELLM_API_KEY`) for both tiers |
+| **Single gateway key** | Any fast flash model on OpenRouter or self-hosted LiteLLM | Any frontier reasoning model from a distinct family on OpenRouter or LiteLLM | One API key (`OPENROUTER_API_KEY` or `LITELLM_API_KEY`) for both tiers |
+
+> **Tip — use distinct model families across tiers:** Pairing a fast model from one family in `[llm]` with a cautious reasoning model from a **different** family in `[investigator_llm]` avoids correlated blind spots on prompt injections, brand impersonation, and Dutch/German phrasing.
 
 ---
 
@@ -71,12 +73,13 @@ model = "deepseek-v4.1-flash"
 key_env = "OLLAMA_API_KEY"
 timeout = 45
 max_body_chars = 6000
-max_tokens = 2000
+max_tokens = 0                         # 0 = safe if `low` emits thinking tokens (or use 2000 with "none")
+reasoning_effort = "low"               # explicit "none" or "low": hybrid models like deepseek-v4.1-flash-1214 default to high thinking if omitted
 temperature = 0.0
 
 [investigator_llm]
 # Inherits base_url / key_env from [llm] unless overridden here.
-# You can also point [investigator_llm] at a different provider and key_env (e.g. OpenRouter).
+# Prefer a distinct, low-hallucination reasoning family from [llm] (can also point at OpenRouter/another provider).
 model = "glm-5.4"                      # or e.g. "openai/gpt-6.1-sol" via OpenRouter
 timeout = 180
 max_tokens = 0                         # 0 = omit cap so hidden thinking tokens never truncate JSON
@@ -138,14 +141,14 @@ Two practical notes for local Ollama/vLLM in Docker:
 
 ## 5. Tips, Tricks & Common Pitfalls
 
-### 1. Keep Fast Intake (`[llm]`) non-reasoning
+### 1. Keep Fast Intake (`[llm]`) non-reasoning (and set `reasoning_effort` explicitly on hybrid models)
 Fast intake runs synchronously on every incoming email before mailbox flags or quarantine are applied. Putting a slow thinking model in `[llm]` causes two problems:
 - **Latency spikes:** 10–30+ seconds per email instead of `< 2s`, stalling inbox bursts.
 - **Hidden-token cost blowup:** Thinking models can spend 3,000–20,000 hidden reasoning tokens evaluating a routine newsletter — 10–20× more output tokens than a fast flash model.
 
-If you use a hybrid model in `[llm]`, set `reasoning_effort = "none"` or `"minimal"` (where supported) and reserve heavy thinking for `[investigator_llm]`.
+**Watch out for default-on hybrid models:** Some newer flash models (such as `deepseek-v4.1-flash-1214`) enable `high` thinking **by default** when `reasoning_effort` is omitted. Always set `reasoning_effort = "none"` or `"low"` explicitly in `[llm]` for hybrid models (and keep `max_tokens = 0` when using `"low"` so brief thinking traces cannot truncate JSON), reserving heavy thinking for `[investigator_llm]`.
 
-### 2. Avoid the `max_tokens` truncation trap on reasoning models
+### 2. Avoid the `max_tokens` truncation trap and `"max"` effort quirks on reasoning models
 Many reasoning endpoints count **hidden chain-of-thought tokens** toward `max_tokens`. With a cap like `max_tokens = 2000`, a model can run out of budget mid-thought and return truncated or empty JSON (`finish_reason = "length"`).
 
 Dokimasia automatically retries uncapped once on `finish_reason = "length"`, **but** setting `max_tokens = 0` upfront in `[investigator_llm]` eliminates wasted retries:
@@ -155,25 +158,34 @@ max_tokens = 0
 temperature = "omit"
 reasoning_effort = "medium"   # or "high"
 ```
-Accepted `reasoning_effort` values are `""`, `"none"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, and `"max"`. Avoid `"xhigh"` / `"max"` unless you also raise `timeout` and `wall_clock_s` so slow single steps do not time out.
+Accepted `reasoning_effort` values are `""`, `"none"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, and `"max"`. **Be cautious with `"xhigh"` / `"max"`:**
+- **Not uniformly supported across proxies/providers:** For example, some Ollama endpoints reject top-level `"max"` on Chat Completions while direct DeepSeek and OpenRouter routes accept it. Verify your endpoint accepts `"max"` before enabling it.
+- **Verbosity and timeout risk:** Maximum-effort models can emit extremely long chain-of-thought traces on every tool-call turn, exhausting `timeout` or `wall_clock_s` (`300s`) across multi-step investigations and slowing synchronous second-opinion calls. Start at `"medium"` or `"high"` and only step up if needed alongside higher `timeout` and `wall_clock_s`.
 
-### 3. Field-by-field inheritance between `[llm]` and `[investigator_llm]`
+### 3. Favor cross-family diversity & low hallucination over coding-agent benchmarks
+When choosing `[investigator_llm]`, headline coding or terminal-agent scores can be misleading for email security:
+- **Use a different model family than `[llm]`:** `[investigator_llm]` powers both the synchronous `second_opinion` check and the multi-step background Investigator. Using the same model family on both tiers creates correlated blind spots (similar failures on prompt-injection framing, brand impersonation, or Dutch/German idioms). Pairing e.g. DeepSeek Flash in `[llm]` with GLM, OpenAI, Anthropic, or Gemini in `[investigator_llm]` gives genuine second-opinion diversity.
+- **Calibration / non-hallucination matters more than raw benchmark rank:** Dokimasia's investigator is explicitly allowed to return `verdict: "safe"` on soft Phase-1 floors (`phase1_hard: false`) and writes summaries shown directly to humans in the portal. Models calibrated to abstain/verify carefully (low hallucination rate) are much safer than aggressive guessers even when aggregate intelligence scores look nearly identical.
+- **Sequential single-JSON loop caveat:** Dokimasia's investigator runs a strict sequential one-JSON-object-per-turn loop (`response_format = {"type": "json_object"}`) rather than native parallel tool calling. Model updates whose main improvement (or price bump) comes from native parallel tool calling or long-horizon computer-use agents will not speed up Dokimasia's investigator turns.
+- **Consider LiteLLM cross-provider failover for multi-mailbox reliability:** When running multiple mailboxes or a family/small-team instance, putting a LiteLLM proxy in front of `[llm]` lets you back a fast open-weight alias (like `deepseek-v4-flash`) with an automatic fallback provider (e.g., Ollama Cloud primary → DeepInfra fallback) without changing mailbox TOMLs.
+
+### 4. Field-by-field inheritance between `[llm]` and `[investigator_llm]`
 `[investigator_llm]` inherits unset fields directly from `[llm]`:
 - Omitted settings (`base_url`, `key_env`, `timeout`, etc.) fall back to `[llm]`.
 - Explicit `max_tokens = 0` overrides a positive cap set in `[llm]`.
 - Explicit `temperature = "omit"` omits `temperature` on deep-investigation and second-opinion calls even when `[llm]` keeps `temperature = 0.0`.
 - Both the background Investigator and stateless AI second-opinion checks use `[investigator_llm]`.
 
-### 4. Take advantage of prompt caching
+### 5. Take advantage of prompt caching
 Fast triage sends the same system prompt on every email, and multi-step investigations resend prior context on each step. Providers supporting automatic prefix caching (OpenAI, DeepSeek/DeepInfra cached routes, Anthropic, OpenRouter sticky routes, or local vLLM/SGLang prefix caching) significantly reduce input token spend.
 
-### 5. Check multilingual accuracy (`en` / `nl` / `de`) and local model sizing
+### 6. Check multilingual accuracy (`en` / `nl` / `de`) and local model sizing
 - Dokimasia localizes prompts and warning explanations to `[instance].language` (`en`, `nl`, or `de`).
 - Very small local models (`<= 4B` parameters) often struggle with nested JSON schemas, drift back into English explanations on Dutch/German mail, or over-flag harmless first-time emails.
 - For local hosting, **8B–14B (Q4_K_M or higher)** is a realistic floor for `[llm]`, and **24B–32B+** (or a cloud `[investigator_llm]`) helps when relying on multi-step investigations.
 - Run a new model in `mode = "dark"` for 24–48 hours and check **Portal → Statistics** and **Portal → Investigations** for parse errors, timeouts, or noisy flags before enabling `flag_only` or `move`.
 
-### 6. Why not classification-only ("System One") models?
+### 7. Why not classification-only ("System One") models?
 Single-logit classifiers cannot output structured explanations, claimed organization names, or parsed invoice fields (`payee`, `amount`, `iban`, `due_date`, `invoice_no`), nor can they drive multi-step tool calls during investigation. Standard Chat Completions models keep setup uniform and remain inexpensive at personal and small-team volumes.
 
 ---

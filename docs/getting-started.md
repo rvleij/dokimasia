@@ -85,7 +85,8 @@ Dokimasia uses a **two-tier AI pipeline** in `config/mailboxes/<label>.toml` so 
 | **100% local (zero egress)** | Local Ollama / vLLM 8B–14B instruct model (e.g. `qwen3:14b`) | Local 24B–32B+ model *(or omit to share `[llm]`)* |
 
 Rules of thumb before you start:
-- **Keep `[llm]` fast and non-reasoning:** Slow thinking models in fast intake burn 10–20× more output tokens and stall inbox triage (`10–30s`/mail instead of `< 2s`). Reserve reasoning models for `[investigator_llm]`.
+- **Keep `[llm]` fast and non-reasoning (and set `reasoning_effort` explicitly on hybrid models):** Slow thinking models in fast intake burn 10–20× more output tokens and stall inbox triage (`10–30s`/mail instead of `< 2s`). Hybrid models such as `deepseek-v4.1-flash-1214` default to `high` thinking if `reasoning_effort` is omitted, so set `reasoning_effort = "none"` or `"low"` explicitly in `[llm]` and reserve deep thinking for `[investigator_llm]`.
+- **Use a distinct, low-hallucination model family for `[investigator_llm]`:** Pairing a fast model in `[llm]` with a cautious, low-hallucination reasoning model from a **different** family in `[investigator_llm]` avoids correlated blind spots on second opinions and soft-floor clearances.
 - **Reasoning models need `max_tokens = 0` and `temperature = "omit"`:** Hidden thinking tokens count toward `max_tokens`, so a fixed cap like `2000` can truncate JSON (`finish_reason = "length"`).
 - **Prefer providers with prompt caching:** Fast intake sends the same system prompt on every email, so prefix caching (OpenAI, OpenRouter sticky routes, local vLLM/SGLang) lowers input cost substantially.
 - **Local Ollama needs a non-empty dummy key:** Set `OLLAMA_API_KEY=ollama` in `.env` so Dokimasia's credential check succeeds even if your local server accepts unauthenticated requests.

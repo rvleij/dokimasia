@@ -34,12 +34,14 @@ timeout = 45
 max_body_chars = 6000
 # Set max_tokens = 0 to omit the cap (recommended for reasoning models whose thinking tokens count against completion_tokens).
 max_tokens = 2000
-# Optional reasoning effort for frontier reasoning models: "" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
-# reasoning_effort = "high"
+# Optional reasoning effort for frontier or hybrid reasoning models: "" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+# Note: hybrid models (e.g. deepseek-v4.1-flash-1214) may default to high thinking if omitted — set "none" or "low" explicitly in [llm].
+# reasoning_effort = "none"
 # Optional temperature in 0.0..2.0, or "omit" for reasoning endpoints that reject the temperature parameter.
 # temperature = "omit"
 
 # Optional dedicated Phase-2 LLM config (used by both the async investigator and stateless second_opinion).
+# Prefer a distinct, low-hallucination reasoning model family from [llm] for genuine second-opinion diversity.
 # Unset fields inherit field-by-field from [llm]; explicit max_tokens = 0 or temperature = "omit" override [llm].
 # [investigator_llm]
 # model = "glm-5.4"
