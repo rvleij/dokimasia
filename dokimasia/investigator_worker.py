@@ -964,8 +964,15 @@ def _apply_flag_condstore(
     *,
     level: int | None = None,
     thunderbird_labels: bool = False,
+    current_flags=None,
+    allow_dokimasia_upgrade: bool = False,
+    ledger_owned: bool = False,
 ) -> str:
     """Apply Apple Mail colour flag + $Dokimasia* + MGInv<id> keyword under CONDSTORE when supported.
+
+    When upgrading an existing Dokimasia-owned flag (``allow_dokimasia_upgrade=True``),
+    clears stale colour bits / severity keywords / Thunderbird labels atomically after the
+    additive STORE using the updated MODSEQ (via ``profile_unflag`` or ``remove_flag`` fallback).
 
     Returns 'accepted', 'modified' (concurrent human flag change — caller MUST abort),
     or 'rejected'.
@@ -977,7 +984,7 @@ def _apply_flag_condstore(
             return res
         return "accepted" if res else "rejected"
 
-    supports_kw = bool(getattr(box, "supports_custom_keywords", True))
+    supports_kw = getattr(box, "supports_custom_keywords", True) is not False
     colour_bits = actions.FLAG_COLOURS.get(colour, ()) if supports_kw else ()
     flag_list = ["\\Flagged", *colour_bits]
     if supports_kw:
@@ -986,13 +993,54 @@ def _apply_flag_condstore(
             flag_list.append(actions.thunderbird_label_for(level, colour))
         flag_list.append(tag)
 
+    stale_flags = (
+        actions.stale_dokimasia_flags(
+            current_flags,
+            colour,
+            level=level,
+            thunderbird_labels=thunderbird_labels,
+        )
+        if (supports_kw and allow_dokimasia_upgrade and current_flags)
+        else []
+    )
+    had_seen = any(str(f).strip().lower() == "\\seen" for f in (current_flags or ()))
+
     if modseq is not None and hasattr(box, "profile_flag") and getattr(box, "conn", None) is not None:
-        return str(box.profile_flag(uid, modseq, flag_list))
+        add_res = str(box.profile_flag(uid, modseq, flag_list))
+        if add_res != "accepted":
+            return add_res
+        if stale_flags:
+            state2 = _peek_inbox_state(box, uid)
+            if state2 is None:
+                return "modified"
+            flags2_low = {str(f).strip().lower() for f in (state2.get("flags") or ())}
+            if "\\flagged" not in flags2_low or (not had_seen and "\\seen" in flags2_low):
+                return "modified"
+            stale_now = [f for f in stale_flags if f.lower() in flags2_low]
+            if stale_now:
+                modseq2 = state2.get("modseq")
+                if modseq2 is not None and hasattr(box, "profile_unflag"):
+                    rm_res = str(box.profile_unflag(uid, modseq2, stale_now))
+                    if rm_res != "accepted":
+                        return rm_res
+                elif hasattr(box, "remove_flag"):
+                    for old_f in stale_now:
+                        try:
+                            box.remove_flag(uid, old_f)
+                        except Exception:
+                            pass
+        return "accepted"
 
     # Fallback when server lacks CONDSTORE / MODSEQ.
     if colour:
         applied = actions.set_flag_colour(
-            box, uid, colour, level=level, thunderbird_labels=thunderbird_labels,
+            box,
+            uid,
+            colour,
+            level=level,
+            thunderbird_labels=thunderbird_labels,
+            allow_dokimasia_upgrade=allow_dokimasia_upgrade,
+            ledger_owned=ledger_owned,
         )
         if not applied:
             return "modified"
@@ -1036,6 +1084,27 @@ def _update_mail_evidence(cur, mailbox: str, uidvalidity: int, uid: int, patch: 
             int(uidvalidity),
             int(uid),
         ),
+    )
+
+
+def _update_decision_source_folder(cur, mailbox: str, uidvalidity: int, uid: int, folder: str) -> None:
+    """Keep open mail decision.source_folder synchronized when a message moves to quarantine."""
+    target = (folder or "").strip()
+    if not target or target.upper() == "INBOX" or uidvalidity <= 0 or uid <= 0:
+        return
+    cur.execute("SELECT to_regclass('dokimasia.decision') IS NOT NULL AS ok")
+    if not _first_col(cur.fetchone()):
+        return
+    cur.execute(
+        """UPDATE dokimasia.decision
+        SET source_folder = %s
+        WHERE lower(mailbox) = %s
+          AND kind = 'mail'
+          AND source_id = %s
+          AND status = 'open'
+          AND profile_source_key IS NULL
+          AND COALESCE(source_folder, 'INBOX') <> %s""",
+        (target, mailbox.strip().lower(), f"{int(uidvalidity)}:{int(uid)}", target),
     )
 
 
@@ -1277,6 +1346,7 @@ def drain_outbox(store, cfg, box, *, limit: int = 10) -> list[dict[str, Any]]:
 
             # Upgrade / keep_human / fallback_alert: apply guarded IMAP mutation if mode permits.
             imap_flagged = False
+            moved_ok = False
             should_mutate_imap = (
                 cfg.actions.mode != "dark"
                 and not catchup_observe_only
@@ -1310,15 +1380,34 @@ def drain_outbox(store, cfg, box, *, limit: int = 10) -> list[dict[str, Any]]:
                             imap_detail = "message_id_mismatch"
                             final_status = "skipped"
                         else:
-                            flags_low = {str(f).lower() for f in (state.get("flags") or ())}
+                            raw_flags = list(state.get("flags") or ())
+                            flags_low = {str(f).strip().lower() for f in raw_flags}
                             modseq = state.get("modseq")
-                            if "\\flagged" in flags_low:
+                            supports_kw = getattr(box, "supports_custom_keywords", True) is not False
+                            ledger_owned = False
+                            if "\\flagged" in flags_low and not supports_kw:
+                                from . import card_intents
+                                ledger_owned = card_intents._ledger_proves_dokimasia_flagged(
+                                    db, mailbox, expected_mid, uid=uid, uidvalidity=uidvalidity,
+                                )
+                            owned_flag = (
+                                "\\flagged" in flags_low
+                                and actions.can_modify_existing_flag(
+                                    raw_flags,
+                                    supports_custom_keywords=supports_kw,
+                                    ledger_owned=ledger_owned,
+                                )
+                            )
+                            if "\\flagged" in flags_low and not owned_flag:
                                 # Never overwrite human-set flags.
                                 imap_detail = "preserved_existing_flag"
                             else:
                                 flag_res = _apply_flag_condstore(
                                     box, uid, target_colour, outbox_id, modseq,
                                     level=target_level, thunderbird_labels=tb_labels,
+                                    current_flags=raw_flags,
+                                    allow_dokimasia_upgrade=owned_flag,
+                                    ledger_owned=ledger_owned,
                                 )
                                 if flag_res == "modified":
                                     # Concurrent human modification detected via CONDSTORE: abort cleanly.
@@ -1391,6 +1480,8 @@ def drain_outbox(store, cfg, box, *, limit: int = 10) -> list[dict[str, Any]]:
                         in_transaction=True,
                         **alert_kw,
                     )
+                if moved_ok:
+                    _update_decision_source_folder(cur, mailbox, uidvalidity, uid, source_folder)
                 _finish_outbox(cur, outbox_id, final_status, imap_detail)
 
             if outcome == "upgrade" and target_level >= 2 and final_status != "skipped":

@@ -92,17 +92,23 @@ class _RealProtocolBox(Box):
 
     def __init__(self, mails: dict[int, bytes], *, flags_by_uid: dict[int, set[str]] | None = None,
                  uidvalidity: int = 777, modseq: int | None = 42,
-                 condstore_modified: bool = False):
+                 condstore_modified: bool = False,
+                 condstore_unflag_modified: bool = False,
+                 strict_modseq: bool = False,
+                 supports_custom_keywords: bool = True):
         super().__init__(b"", history=0, sent=0)
         self.mails = dict(mails)
         self._uv = uidvalidity
         self._flags_by_uid = {u: set(f) for u, f in (flags_by_uid or {}).items()}
         self._modseq = modseq
         self._condstore_modified = condstore_modified
+        self._condstore_unflag_modified = condstore_unflag_modified
+        self._strict_modseq = strict_modseq
         self.selected = "INBOX"
-        self.supports_custom_keywords = True
+        self.supports_custom_keywords = supports_custom_keywords
         self.select_calls: list[tuple[str, bool]] = []
         self.profile_flag_calls: list[tuple[int, int, list[str]]] = []
+        self.profile_unflag_calls: list[tuple[int, int, list[str]]] = []
         self.copy_calls: list[tuple[int, str, str]] = []
         self.expunge_calls: list[int] = []
         self.ensured_folders: list[str] = []
@@ -111,6 +117,20 @@ class _RealProtocolBox(Box):
     def fetch_raw(self, uid: int) -> bytes:
         self.calls.append(("FETCH", uid))
         return self.mails[uid]
+
+    def current_flags(self, uid: int) -> list[str]:
+        return sorted(self._flags_by_uid.get(uid, set()))
+
+    def add_flag(self, uid: int, flag: str) -> bool:
+        self.calls.append(("FLAG", uid, flag))
+        self._flags_by_uid.setdefault(uid, set()).add(flag)
+        return True
+
+    def remove_flag(self, uid: int, flag: str) -> bool:
+        self.calls.append(("REMOVE_FLAG", uid, flag))
+        cur = self._flags_by_uid.setdefault(uid, set())
+        self._flags_by_uid[uid] = {f for f in cur if f.lower() != flag.lower()}
+        return True
 
     def _make_fake_conn(self):
         parent = self
@@ -146,7 +166,24 @@ class _RealProtocolBox(Box):
         self.profile_flag_calls.append((uid, modseq, list(flags)))
         if self._condstore_modified:
             return "modified"
+        if self._strict_modseq and self._modseq is not None and modseq != self._modseq:
+            return "modified"
         self._flags_by_uid.setdefault(uid, set()).update(flags)
+        if self._strict_modseq and self._modseq is not None:
+            self._modseq += 1
+        return "accepted"
+
+    def profile_unflag(self, uid: int, modseq: int, flags: list[str]) -> str:
+        self.profile_unflag_calls.append((uid, modseq, list(flags)))
+        if self._condstore_unflag_modified:
+            return "modified"
+        if self._strict_modseq and self._modseq is not None and modseq != self._modseq:
+            return "modified"
+        cur = self._flags_by_uid.setdefault(uid, set())
+        rm_low = {f.lower() for f in flags}
+        self._flags_by_uid[uid] = {f for f in cur if f.lower() not in rm_low}
+        if self._strict_modseq and self._modseq is not None:
+            self._modseq += 1
         return "accepted"
 
     def ensure_folder(self, folder: str) -> None:
@@ -210,6 +247,19 @@ class Phase2OpsAndSafetyUnitTests(unittest.TestCase):
         conn.uid.assert_called_once_with(
             "STORE", "201", "(UNCHANGEDSINCE 42) +FLAGS.SILENT", "(\\Flagged $DokimasiaPhishing MGInv9)",
         )
+
+        # 3. Real imap_client.Mailbox.profile_unflag exercises 3-arg STORE -FLAGS.SILENT & MODIFIED.
+        conn2 = MagicMock()
+        conn2.uid.return_value = ("OK", [b""])
+        conn2.response.side_effect = [("MODIFIED", [None]), ("MODIFIED", [None])]
+        mb.conn = conn2
+        self.assertEqual(mb.profile_unflag(201, 43, ["$MailFlagBit0", "$DokimasiaSuspicious"]), "accepted")
+        conn2.uid.assert_called_once_with(
+            "STORE", "201", "(UNCHANGEDSINCE 43) -FLAGS.SILENT", "($MailFlagBit0 $DokimasiaSuspicious)",
+        )
+        conn2.response.side_effect = [("MODIFIED", [None]), ("MODIFIED", [b"201"])]
+        self.assertEqual(mb.profile_unflag(201, 43, ["$MailFlagBit0"]), "modified")
+        self.assertEqual(mb.profile_unflag(201, 43, []), "accepted")
 
     def test_backfill_skips_spoofed_self_sender_in_inbox(self):
         raw = _make_mail(
@@ -714,6 +764,404 @@ class Phase2IntegrationPgTests(DecisionFixture, unittest.TestCase):
         self.assertTrue(seen["kw"].get("card_guard"))
         self.assertIs(seen["kw"].get("investigator_wake"), wake)
 
+    def test_issue_79_phase1_suspicious_upgrade_to_phishing_upgrades_flag_moves_and_syncs_decision(self):
+        raw = _make_mail(
+            120,
+            sender="Attacker <phish@evil-79.example>",
+            subject="Verify payment now",
+            message_id="<p2-120@evil-79.example>",
+            body="Urgent action required.",
+            auth="dmarc=fail; dkim=fail; spf=fail",
+        )
+        box = _RealProtocolBox({120: raw}, uidvalidity=777, modseq=50, strict_modseq=True)
+        wake = threading.Event()
+        self.store.set_uidvalidity(self.mailbox, 777)
+        with self.store.db.cursor() as cur:
+            cur.execute(
+                "INSERT INTO dokimasia.mailbox(addr, owner) VALUES (%s, 'user') ON CONFLICT DO NOTHING",
+                (self.mailbox,),
+            )
+
+        with patch("dokimasia.decisions.configured_mailboxes", return_value=frozenset({self.mailbox})):
+            # Phase 1 classifies as suspicious (level 2): flags orange in INBOX immediately (hold_alert=False)
+            with patch.object(classify, "call", return_value=_verdict(
+                    verdict="suspicious", confidence=0.88, asks_for={"payment": True},
+                    reasons=["Suspicious payment claim"])), \
+                 patch.object(classify, "api_key_from_env", return_value="test-key"):
+                main.process_uid(self.cfg, self.store, box, 120, dry_run=False, investigator_wake=wake)
+
+            self.assertIn(r"\Flagged", box.current_flags(120))
+            self.assertIn("$MailFlagBit0", box.current_flags(120))
+            self.assertIn("$DokimasiaSuspicious", box.current_flags(120))
+            self.assertEqual(box.copy_calls, [])
+            self.assertEqual(
+                self.query("SELECT source_folder, status FROM dokimasia.decision WHERE mailbox = %s AND source_id = '777:120'", (self.mailbox,)),
+                [("INBOX", "open")],
+            )
+
+            # Investigator upgrades suspicious (2) -> phishing (3)
+            job = investigator_worker.claim_next_job(self.store.db, self.mailbox)
+            self.assertIsNotNone(job)
+            self.assertFalse(job["hold_alert"])
+            turns = [
+                {"action": "call_tool", "tool": "get_passive_domain_intel", "args": {"domain": "evil-79.example"}},
+                {
+                    "action": "final",
+                    "verdict": "phishing",
+                    "confidence": 0.96,
+                    "pivot_detected": True,
+                    "solicitation_verified": False,
+                    "summary": "Confirmed phishing domain.",
+                    "reasoning": ["Domain is newly registered and spoofs brand"],
+                    "evidence_refs": ["passive_intel:evil-79.example"],
+                },
+            ]
+            with patch("dokimasia.investigator.run_investigation", wraps=investigator.run_investigation):
+                res = investigator_worker.process_one_job(
+                    self.store.db, self.cfg, box, job, store=self.store,
+                    transport=lambda _m, _c: turns.pop(0),
+                    passive_intel_fn=lambda _s, d: {
+                        "domain": d, "public": True, "cached": False,
+                        "rdap": {"status": "ok", "young": True, "age_days": 3},
+                        "dns": {"has_mx": True, "has_spf": False, "has_dmarc": False},
+                        "ct": {"ct_status": "ok", "ct_age_days": 3, "ct_young": True},
+                        "vt": None, "young_domain": True,
+                    },
+                )
+            self.assertEqual(res["outcome"], "upgrade")
+
+            drained = investigator_worker.drain_outbox(self.store, self.cfg, box)
+        self.assertEqual(len(drained), 1)
+        self.assertEqual(drained[0]["status"], "applied")
+        self.assertEqual(drained[0]["detail"], "moved:AI Quarantine")
+        # Stale orange bit and $DokimasiaSuspicious removed using bumped MODSEQ; red + $DokimasiaPhishing present!
+        self.assertEqual(len(box.profile_flag_calls), 1)
+        self.assertEqual(box.profile_flag_calls[0][1], 50)
+        self.assertEqual(len(box.profile_unflag_calls), 1)
+        self.assertEqual(box.profile_unflag_calls[0][1], 51)
+        self.assertEqual(set(box.profile_unflag_calls[0][2]), {"$MailFlagBit0", "$DokimasiaSuspicious"})
+        final_flags = set(box.current_flags(120))
+        self.assertIn(r"\Flagged", final_flags)
+        self.assertIn("$DokimasiaPhishing", final_flags)
+        self.assertNotIn("$MailFlagBit0", final_flags)
+        self.assertNotIn("$DokimasiaSuspicious", final_flags)
+        self.assertEqual(box.copy_calls, [(120, "AI Quarantine", "<p2-120@evil-79.example>")])
+        self.assertEqual(box.expunge_calls, [120])
+        ev = self._evidence(120)
+        self.assertTrue(ev["investigator"]["imap_flagged"])
+        self.assertEqual(ev["investigator"]["imap_detail"], "moved:AI Quarantine")
+        # Open decision row's source_folder synchronized to AI Quarantine so portal Junk/Restore works
+        self.assertEqual(
+            self.query("SELECT source_folder FROM dokimasia.decision WHERE mailbox = %s AND source_id = '777:120'", (self.mailbox,)),
+            [("AI Quarantine",)],
+        )
+
+    def test_issue_79_seen_suspicious_upgrade_recolours_to_red_without_moving(self):
+        raw = _make_mail(121, message_id="<p2-121@evil-seen.example>")
+        box = _RealProtocolBox(
+            {121: raw},
+            flags_by_uid={121: {r"\Seen", r"\Flagged", "$MailFlagBit0", "$DokimasiaSuspicious"}},
+            uidvalidity=777, modseq=60, strict_modseq=True,
+        )
+        self.store.set_uidvalidity(self.mailbox, 777)
+        with self.store.db.cursor() as cur:
+            cur.execute(
+                "INSERT INTO dokimasia.mailbox(addr, owner) VALUES (%s, 'user') ON CONFLICT DO NOTHING",
+                (self.mailbox,),
+            )
+        self.store.mark_seen(
+            self.mailbox, 121, "<p2-121@evil-seen.example>", status="classified",
+            from_addr="phish@evil-seen.example", from_domain="evil-seen.example",
+            subject="Seen upgrade", verdict="suspicious", confidence=0.85,
+            category="phishing", reasons="Orange", model="test",
+            tokens_in=10, tokens_out=10, latency_ms=10,
+        )
+        self.store.record_decision_evidence(121, {"result": {"flagged": True}})
+        with patch("dokimasia.decisions.configured_mailboxes", return_value=frozenset({self.mailbox})):
+            self.store.add_decision_alert(
+                "high", "Phase 1 suspicious", uid=121, addr="phish@evil-seen.example",
+                mid="<p2-121@evil-seen.example>", source_folder="INBOX",
+            )
+            jid = investigator_worker.enqueue_job(
+                self.store, mailbox=self.mailbox, uidvalidity=777, uid=121,
+                message_id="<p2-121@evil-seen.example>",
+                gate_reasons=["high_risk_phase1"], phase1_level=2, phase1_verdict="suspicious",
+                phase1_confidence=0.85, hold_alert=False,
+                payload={"facts": {"from_addr": "phish@evil-seen.example", "subject": "Seen upgrade"}},
+            )
+            with self.store.db.cursor() as cur:
+                cur.execute(
+                    """INSERT INTO dokimasia.investigator_outbox
+                        (job_id, mailbox, uidvalidity, uid, message_id, outcome,
+                         target_level, target_action, target_colour, summary, reasons)
+                    VALUES (%s, %s, 777, 121, '<p2-121@evil-seen.example>', 'upgrade',
+                            3, 'move_review', 'red', 'Phishing confirmed', ARRAY['Phishing'])""",
+                    (jid, self.mailbox),
+                )
+            drained = investigator_worker.drain_outbox(self.store, self.cfg, box)
+        self.assertEqual(len(drained), 1)
+        self.assertEqual(drained[0]["status"], "applied")
+        self.assertEqual(drained[0]["detail"], "flagged_already_seen")
+        self.assertEqual(box.copy_calls, [])
+        self.assertEqual(box.expunge_calls, [])
+        final_flags = set(box.current_flags(121))
+        self.assertIn("$DokimasiaPhishing", final_flags)
+        self.assertNotIn("$MailFlagBit0", final_flags)
+        self.assertNotIn("$DokimasiaSuspicious", final_flags)
+        self.assertEqual(
+            self.query("SELECT source_folder FROM dokimasia.decision WHERE mailbox = %s AND source_id = '777:121'", (self.mailbox,)),
+            [("INBOX",)],
+        )
+
+    def test_confirmed_suspicious_keep_human_stays_orange_in_inbox_without_move(self):
+        raw = _make_mail(122, message_id="<p2-122@suspect.example>")
+        box = _RealProtocolBox(
+            {122: raw},
+            flags_by_uid={122: {r"\Flagged", "$MailFlagBit0", "$DokimasiaSuspicious"}},
+            uidvalidity=777, modseq=70,
+        )
+        self.store.set_uidvalidity(self.mailbox, 777)
+        self.store.mark_seen(
+            self.mailbox, 122, "<p2-122@suspect.example>", status="classified",
+            from_addr="alert@suspect.example", from_domain="suspect.example",
+            subject="Suspicious", verdict="suspicious", confidence=0.80,
+            category="other", reasons="Orange", model="test",
+            tokens_in=10, tokens_out=10, latency_ms=10,
+        )
+        jid = investigator_worker.enqueue_job(
+            self.store, mailbox=self.mailbox, uidvalidity=777, uid=122,
+            message_id="<p2-122@suspect.example>",
+            gate_reasons=["high_risk_phase1"], phase1_level=2, phase1_verdict="suspicious",
+            phase1_confidence=0.80, hold_alert=False,
+            payload={"facts": {"from_addr": "alert@suspect.example", "subject": "Suspicious"}},
+        )
+        with self.store.db.cursor() as cur:
+            cur.execute(
+                """INSERT INTO dokimasia.investigator_outbox
+                    (job_id, mailbox, uidvalidity, uid, message_id, outcome,
+                     target_level, target_action, target_colour, summary, reasons)
+                VALUES (%s, %s, 777, 122, '<p2-122@suspect.example>', 'keep_human',
+                        2, 'move_review', 'red', 'Confirmed suspicious', ARRAY['Still suspicious'])""",
+                (jid, self.mailbox),
+            )
+        drained = investigator_worker.drain_outbox(self.store, self.cfg, box)
+        self.assertEqual(len(drained), 1)
+        self.assertEqual(drained[0]["detail"], "no_imap_change")
+        self.assertFalse(drained[0]["alert_emitted"])
+        self.assertEqual(box.profile_flag_calls, [])
+        self.assertEqual(box.copy_calls, [])
+        self.assertIn("$MailFlagBit0", box.current_flags(122))
+
+    def test_human_flag_preserved_even_if_ledger_has_flagged_on_keyword_server(self):
+        raw = _make_mail(123, message_id="<p2-123@human-star.example>")
+        box = _RealProtocolBox(
+            {123: raw},
+            flags_by_uid={123: {r"\Flagged", "$MailFlagBit2"}},  # Human blue star, no $Dokimasia* keyword
+            uidvalidity=777, modseq=80, supports_custom_keywords=True,
+        )
+        self.store.set_uidvalidity(self.mailbox, 777)
+        self.store.mark_seen(
+            self.mailbox, 123, "<p2-123@human-star.example>", status="classified",
+            from_addr="bob@human-star.example", from_domain="human-star.example",
+            subject="Human star", verdict="suspicious", confidence=0.80,
+            category="other", reasons="Suspicious", model="test",
+            tokens_in=10, tokens_out=10, latency_ms=10,
+        )
+        # Even if ledger says flagged=True, a custom-keyword server strictly demands IMAP keyword proof!
+        self.store.record_decision_evidence(123, {"result": {"flagged": True}})
+        jid = investigator_worker.enqueue_job(
+            self.store, mailbox=self.mailbox, uidvalidity=777, uid=123,
+            message_id="<p2-123@human-star.example>",
+            gate_reasons=["high_risk_phase1"], phase1_level=2, phase1_verdict="suspicious",
+            phase1_confidence=0.80, hold_alert=False,
+            payload={"facts": {"from_addr": "bob@human-star.example", "subject": "Human star"}},
+        )
+        with self.store.db.cursor() as cur:
+            cur.execute(
+                """INSERT INTO dokimasia.investigator_outbox
+                    (job_id, mailbox, uidvalidity, uid, message_id, outcome,
+                     target_level, target_action, target_colour, summary, reasons)
+                VALUES (%s, %s, 777, 123, '<p2-123@human-star.example>', 'upgrade',
+                        3, 'move_review', 'red', 'Upgraded', ARRAY['Risk'])""",
+                (jid, self.mailbox),
+            )
+        drained = investigator_worker.drain_outbox(self.store, self.cfg, box)
+        self.assertEqual(len(drained), 1)
+        self.assertEqual(drained[0]["detail"], "preserved_existing_flag")
+        self.assertEqual(box.profile_flag_calls, [])
+        self.assertEqual(box.copy_calls, [])
+
+    def test_gmail_non_keyword_server_upgrades_and_moves_only_with_ledger_proof(self):
+        raw_owned = _make_mail(124, message_id="<p2-124@gmail-owned.example>")
+        raw_human = _make_mail(125, message_id="<p2-125@gmail-human.example>")
+        box = _RealProtocolBox(
+            {124: raw_owned, 125: raw_human},
+            flags_by_uid={124: {r"\Flagged"}, 125: {r"\Flagged"}},
+            uidvalidity=777, modseq=90, supports_custom_keywords=False,
+        )
+        self.store.set_uidvalidity(self.mailbox, 777)
+        for uid, mid, flagged in ((124, "<p2-124@gmail-owned.example>", True), (125, "<p2-125@gmail-human.example>", False)):
+            self.store.mark_seen(
+                self.mailbox, uid, mid, status="classified",
+                from_addr="s@gmail-test.example", from_domain="gmail-test.example",
+                subject="Gmail test", verdict="suspicious", confidence=0.82,
+                category="other", reasons="Test", model="test",
+                tokens_in=10, tokens_out=10, latency_ms=10,
+            )
+            self.store.record_decision_evidence(uid, {"result": {"flagged": flagged}})
+            jid = investigator_worker.enqueue_job(
+                self.store, mailbox=self.mailbox, uidvalidity=777, uid=uid,
+                message_id=mid,
+                gate_reasons=["high_risk_phase1"], phase1_level=2, phase1_verdict="suspicious",
+                phase1_confidence=0.82, hold_alert=False,
+                payload={"facts": {"from_addr": "s@gmail-test.example", "subject": "Gmail test"}},
+            )
+            with self.store.db.cursor() as cur:
+                cur.execute(
+                    """INSERT INTO dokimasia.investigator_outbox
+                        (job_id, mailbox, uidvalidity, uid, message_id, outcome,
+                         target_level, target_action, target_colour, summary, reasons)
+                    VALUES (%s, %s, 777, %s, %s, 'upgrade',
+                            3, 'move_review', 'red', 'Upgraded', ARRAY['Risk'])""",
+                    (jid, self.mailbox, uid, mid),
+                )
+        drained = investigator_worker.drain_outbox(self.store, self.cfg, box)
+        self.assertEqual(len(drained), 2)
+        self.assertEqual(drained[0]["detail"], "moved:AI Quarantine")
+        self.assertEqual(drained[1]["detail"], "preserved_existing_flag")
+        self.assertEqual(box.copy_calls, [(124, "AI Quarantine", "<p2-124@gmail-owned.example>")])
+        self.assertEqual(box.expunge_calls, [124])
+
+    def test_non_condstore_fallback_upgrades_owned_flag_and_moves(self):
+        raw = _make_mail(126, message_id="<p2-126@nocondstore.example>")
+        box = _RealProtocolBox(
+            {126: raw},
+            flags_by_uid={126: {r"\Flagged", "$MailFlagBit0", "$DokimasiaSuspicious"}},
+            uidvalidity=777, modseq=None,
+        )
+        self.store.set_uidvalidity(self.mailbox, 777)
+        self.store.mark_seen(
+            self.mailbox, 126, "<p2-126@nocondstore.example>", status="classified",
+            from_addr="p@nocondstore.example", from_domain="nocondstore.example",
+            subject="No CONDSTORE", verdict="suspicious", confidence=0.84,
+            category="phishing", reasons="Orange", model="test",
+            tokens_in=10, tokens_out=10, latency_ms=10,
+        )
+        jid = investigator_worker.enqueue_job(
+            self.store, mailbox=self.mailbox, uidvalidity=777, uid=126,
+            message_id="<p2-126@nocondstore.example>",
+            gate_reasons=["high_risk_phase1"], phase1_level=2, phase1_verdict="suspicious",
+            phase1_confidence=0.84, hold_alert=False,
+            payload={"facts": {"from_addr": "p@nocondstore.example", "subject": "No CONDSTORE"}},
+        )
+        with self.store.db.cursor() as cur:
+            cur.execute(
+                """INSERT INTO dokimasia.investigator_outbox
+                    (job_id, mailbox, uidvalidity, uid, message_id, outcome,
+                     target_level, target_action, target_colour, summary, reasons)
+                VALUES (%s, %s, 777, 126, '<p2-126@nocondstore.example>', 'upgrade',
+                        3, 'move_review', 'red', 'Upgraded', ARRAY['Phishing'])""",
+                (jid, self.mailbox),
+            )
+        drained = investigator_worker.drain_outbox(self.store, self.cfg, box)
+        self.assertEqual(len(drained), 1)
+        self.assertEqual(drained[0]["status"], "applied")
+        self.assertEqual(drained[0]["detail"], "moved:AI Quarantine")
+        self.assertEqual(box.profile_flag_calls, [])
+        self.assertEqual(box.copy_calls, [(126, "AI Quarantine", "<p2-126@nocondstore.example>")])
+        self.assertEqual(box.expunge_calls, [126])
+        final_flags = set(box.current_flags(126))
+        self.assertIn("$DokimasiaPhishing", final_flags)
+        self.assertNotIn("$MailFlagBit0", final_flags)
+        self.assertNotIn("$DokimasiaSuspicious", final_flags)
+
+    def test_condstore_unflag_modified_aborts_cleanly_without_move(self):
+        raw = _make_mail(127, message_id="<p2-127@unflag-race.example>")
+        box = _RealProtocolBox(
+            {127: raw},
+            flags_by_uid={127: {r"\Flagged", "$MailFlagBit0", "$DokimasiaSuspicious"}},
+            uidvalidity=777, modseq=95, condstore_unflag_modified=True,
+        )
+        self.store.set_uidvalidity(self.mailbox, 777)
+        self.store.mark_seen(
+            self.mailbox, 127, "<p2-127@unflag-race.example>", status="classified",
+            from_addr="p@unflag-race.example", from_domain="unflag-race.example",
+            subject="Race", verdict="suspicious", confidence=0.84,
+            category="phishing", reasons="Orange", model="test",
+            tokens_in=10, tokens_out=10, latency_ms=10,
+        )
+        jid = investigator_worker.enqueue_job(
+            self.store, mailbox=self.mailbox, uidvalidity=777, uid=127,
+            message_id="<p2-127@unflag-race.example>",
+            gate_reasons=["high_risk_phase1"], phase1_level=2, phase1_verdict="suspicious",
+            phase1_confidence=0.84, hold_alert=False,
+            payload={"facts": {"from_addr": "p@unflag-race.example", "subject": "Race"}},
+        )
+        with self.store.db.cursor() as cur:
+            cur.execute(
+                """INSERT INTO dokimasia.investigator_outbox
+                    (job_id, mailbox, uidvalidity, uid, message_id, outcome,
+                     target_level, target_action, target_colour, summary, reasons)
+                VALUES (%s, %s, 777, 127, '<p2-127@unflag-race.example>', 'upgrade',
+                        3, 'move_review', 'red', 'Upgraded', ARRAY['Phishing'])""",
+                (jid, self.mailbox),
+            )
+        drained = investigator_worker.drain_outbox(self.store, self.cfg, box)
+        self.assertEqual(len(drained), 1)
+        self.assertEqual(drained[0]["status"], "skipped")
+        self.assertEqual(drained[0]["detail"], "condstore_modified")
+        self.assertEqual(box.copy_calls, [])
+        self.assertEqual(box.expunge_calls, [])
+
+    def test_condstore_unflag_aborts_if_human_adds_seen_mid_upgrade(self):
+        class _SeenMidUpgradeBox(_RealProtocolBox):
+            def profile_flag(self, uid: int, modseq: int, flags: list[str]) -> str:
+                res = super().profile_flag(uid, modseq, flags)
+                if res == "accepted":
+                    # Simulate human opening the message right after profile_flag before re-peek.
+                    self._flags_by_uid.setdefault(uid, set()).add(r"\Seen")
+                    if self._modseq is not None:
+                        self._modseq += 1
+                return res
+
+        raw = _make_mail(128, message_id="<p2-128@seen-race.example>")
+        box = _SeenMidUpgradeBox(
+            {128: raw},
+            flags_by_uid={128: {r"\Flagged", "$MailFlagBit0", "$DokimasiaSuspicious"}},
+            uidvalidity=777, modseq=96, strict_modseq=True,
+        )
+        self.store.set_uidvalidity(self.mailbox, 777)
+        self.store.mark_seen(
+            self.mailbox, 128, "<p2-128@seen-race.example>", status="classified",
+            from_addr="p@seen-race.example", from_domain="seen-race.example",
+            subject="Seen race", verdict="suspicious", confidence=0.84,
+            category="phishing", reasons="Orange", model="test",
+            tokens_in=10, tokens_out=10, latency_ms=10,
+        )
+        jid = investigator_worker.enqueue_job(
+            self.store, mailbox=self.mailbox, uidvalidity=777, uid=128,
+            message_id="<p2-128@seen-race.example>",
+            gate_reasons=["high_risk_phase1"], phase1_level=2, phase1_verdict="suspicious",
+            phase1_confidence=0.84, hold_alert=False,
+            payload={"facts": {"from_addr": "p@seen-race.example", "subject": "Seen race"}},
+        )
+        with self.store.db.cursor() as cur:
+            cur.execute(
+                """INSERT INTO dokimasia.investigator_outbox
+                    (job_id, mailbox, uidvalidity, uid, message_id, outcome,
+                     target_level, target_action, target_colour, summary, reasons)
+                VALUES (%s, %s, 777, 128, '<p2-128@seen-race.example>', 'upgrade',
+                        3, 'move_review', 'red', 'Upgraded', ARRAY['Phishing'])""",
+                (jid, self.mailbox),
+            )
+        drained = investigator_worker.drain_outbox(self.store, self.cfg, box)
+        self.assertEqual(len(drained), 1)
+        self.assertEqual(drained[0]["status"], "skipped")
+        self.assertEqual(drained[0]["detail"], "condstore_modified")
+        self.assertEqual(box.profile_unflag_calls, [])
+        self.assertEqual(box.copy_calls, [])
+        self.assertEqual(box.expunge_calls, [])
+
 
 @unittest.skipUnless(SOCKET, "local PostgreSQL server not available")
 class ProfileScopeInvestigatorPgTests(DecisionFixture, unittest.TestCase):
@@ -807,6 +1255,85 @@ class ProfileScopeInvestigatorPgTests(DecisionFixture, unittest.TestCase):
             self.query("SELECT decision_evidence FROM mail WHERE mailbox = %s AND uid = 113", (self.mailbox,))[0][0]
         )
         self.assertEqual(ev["investigator"]["imap_detail"], "profile_card_only")
+
+    def test_drain_outbox_move_with_profile_source_key_respects_check_constraint(self):
+        raw = _make_mail(
+            114,
+            sender="Attacker <phish@flagonly-profile.example>",
+            subject="Urgent move test",
+            message_id="<p2-114@flagonly-profile.example>",
+            body="Click here now.",
+        )
+        box = _RealProtocolBox(
+            {114: raw},
+            flags_by_uid={114: {r"\Flagged", "$MailFlagBit0", "$DokimasiaSuspicious"}},
+            uidvalidity=777, modseq=40, strict_modseq=True,
+        )
+        self.store.set_uidvalidity(self.mailbox, 777)
+        self.store.mark_seen(
+            self.mailbox, 114, "<p2-114@flagonly-profile.example>", status="classified",
+            from_addr="phish@flagonly-profile.example", from_domain="flagonly-profile.example",
+            subject="Urgent move test", verdict="suspicious", confidence=0.80,
+            category="phishing", reasons="Orange", model="test",
+            tokens_in=10, tokens_out=10, latency_ms=10,
+        )
+        with self.store.db.cursor() as cur:
+            cur.execute(
+                "INSERT INTO dokimasia.mailbox(addr, owner) VALUES (%s, 'robin') ON CONFLICT DO NOTHING",
+                (self.mailbox,),
+            )
+            cur.execute(
+                """INSERT INTO dokimasia.profile_scope(mailbox, cutoff, active)
+                VALUES (%s, clock_timestamp() - interval '1 hour', true)
+                ON CONFLICT (mailbox) DO UPDATE SET active = true, cutoff = EXCLUDED.cutoff""",
+                (self.mailbox,),
+            )
+            cur.execute(
+                """INSERT INTO dokimasia.profile_action_policy(mailbox, mode, actor, reason)
+                VALUES (%s, 'flag_only', 'test', 'flag_only_enabled')""",
+                (self.mailbox,),
+            )
+            cur.execute(
+                """INSERT INTO dokimasia.profile_decision_source
+                    (mailbox, uidvalidity, uid, snapshot_digest, reason, dossier)
+                VALUES (%s, 777, 114, %s, 'source_unbound', '{}'::jsonb)
+                RETURNING source_key""",
+                (self.mailbox, "a" * 64),
+            )
+            source_key = int(cur.fetchone()[0])
+            cur.execute(
+                """INSERT INTO dokimasia.decision
+                    (mailbox, kind, source_id, source_version, source_digest, source_folder,
+                     profile_source_key, published_at, deadline)
+                VALUES (%s, 'mail', '777:114', 1, 'd114', 'INBOX', %s, now(), now() + interval '7 days')""",
+                (self.mailbox, source_key),
+            )
+        jid = investigator_worker.enqueue_job(
+            self.store, mailbox=self.mailbox, uidvalidity=777, uid=114,
+            message_id="<p2-114@flagonly-profile.example>",
+            gate_reasons=["high_risk_phase1"], phase1_level=2, phase1_verdict="suspicious",
+            phase1_confidence=0.80, hold_alert=False,
+            payload={"facts": {"from_addr": "phish@flagonly-profile.example", "subject": "Urgent move test"}},
+        )
+        with self.store.db.cursor() as cur:
+            cur.execute(
+                """INSERT INTO dokimasia.investigator_outbox
+                    (job_id, mailbox, uidvalidity, uid, message_id, outcome,
+                     target_level, target_action, target_colour, summary, reasons)
+                VALUES (%s, %s, 777, 114, '<p2-114@flagonly-profile.example>', 'upgrade',
+                        3, 'move_review', 'red', 'Confirmed phishing', ARRAY['Phishing'])""",
+                (jid, self.mailbox),
+            )
+        drained = investigator_worker.drain_outbox(self.store, self.cfg, box)
+        self.assertEqual(len(drained), 1)
+        self.assertEqual(drained[0]["status"], "applied")
+        self.assertEqual(drained[0]["detail"], "moved:AI Quarantine")
+        self.assertEqual(box.copy_calls, [(114, "AI Quarantine", "<p2-114@flagonly-profile.example>")])
+        # profile_source_key IS NOT NULL must stay 'INBOX' (decision_profile_source_check preserved)
+        self.assertEqual(
+            self.query("SELECT source_folder FROM dokimasia.decision WHERE mailbox = %s AND source_id = '777:114'", (self.mailbox,)),
+            [("INBOX",)],
+        )
 
 
 if __name__ == "__main__":
