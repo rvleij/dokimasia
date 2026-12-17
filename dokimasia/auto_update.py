@@ -88,6 +88,7 @@ NON_SECRET_UPDATER_ENV = (
     "DOKIMASIA_IMAGE_TAG",
     "DOKIMASIA_OPERATOR_IMAGE",
     "DOKIMASIA_EXTRACTOR_IMAGE",
+    "DOKIMASIA_EXTRACTOR_APPARMOR",
     "DOKIMASIA_ATTACHMENT_EXTRACTION",
     "DOKIMASIA_PORTAL_PORT",
     "DOKIMASIA_PORTAL_BIND",
@@ -1780,6 +1781,17 @@ def _check_diff_paths_writable(repo_root: Path, old_main: str, target_sha: str) 
             raise MisconfiguredError(f"working-tree directory is not writable for {rel}")
 
 
+def _operator_integrity_enabled(*, cfg_dir: Path, env: dict[str, str] | None = None) -> bool:
+    """Match dokimasia.ops semantics: true for legacy setups, else [features].operator_integrity."""
+    environ = os.environ if env is None else env
+    if _instance.has_explicit_instance(env=environ):
+        return bool(_instance.current_instance(env=environ).features.operator_integrity)
+    inst_path = cfg_dir / "instance.toml"
+    if inst_path.is_file():
+        return bool(_instance.load_instance(inst_path).features.operator_integrity)
+    return True
+
+
 def apply_attested_update(
     *,
     target_sha: str,
@@ -2091,23 +2103,32 @@ def apply_attested_update(
             raise PermanentUpdateError(reason)
 
         ver_post = _run_cmd(post_verify_cmd, cwd=repo_root, timeout=60, check=False, env=deploy_env)
-        integ_proc = _run_cmd(
-            [
-                "docker", "exec",
-                "-e", f"DOKIMASIA_HEALTH_SOURCE_ROOT={repo_root}",
-                "dokimasia-ops", "python3", "-m", "dokimasia.integrity", "check",
-            ],
-            timeout=60, check=False,
-        )
-        integ_ok = False
-        if integ_proc.returncode == 0 and integ_proc.stdout.strip().startswith("{"):
-            try:
-                integ_ok = json.loads(integ_proc.stdout).get("verdict") == "ok"
-            except ValueError:
-                integ_ok = False
+        require_integrity = _operator_integrity_enabled(cfg_dir=cfg_dir, env=deploy_env)
+        if require_integrity:
+            integ_proc = _run_cmd(
+                [
+                    "docker", "exec",
+                    "-e", f"DOKIMASIA_HEALTH_SOURCE_ROOT={repo_root}",
+                    "dokimasia-ops", "python3", "-m", "dokimasia.integrity", "check",
+                ],
+                timeout=60, check=False,
+            )
+            integ_ok = False
+            if integ_proc.returncode == 0 and integ_proc.stdout.strip().startswith("{"):
+                try:
+                    integ_ok = json.loads(integ_proc.stdout).get("verdict") == "ok"
+                except ValueError:
+                    integ_ok = False
+        else:
+            integ_ok = True
 
         if ver_post.returncode != 0 or not integ_ok:
-            reason = "post-update verify or integrity check failed"
+            if ver_post.returncode != 0 and not integ_ok:
+                reason = "post-update verify and integrity check failed"
+            elif ver_post.returncode != 0:
+                reason = "post-update verify failed"
+            else:
+                reason = "post-update integrity check failed"
             _record_outcome(
                 status="failed",
                 channel=channel,

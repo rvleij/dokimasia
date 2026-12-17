@@ -37,6 +37,8 @@ On Linux hosts with `kernel.apparmor_restrict_unprivileged_userns=1` (default on
 
 In attested operator setups, the extractor image carries a dedicated source digest across all registered extractor components and becomes mandatory whenever any mailbox worker sets `DOKIMASIA_ATTACHMENT_EXTRACTION=1`. Integrity checks fail closed (red) if the extractor is missing, drifted, restarted unexpectedly, or weakened.
 
+When using `compose.attachments-apparmor.yaml` (`apparmor=unconfined`) or a dedicated custom AppArmor profile on Ubuntu 24.04+ / LXC hosts, explicitly opt in via `[features].extractor_apparmor = "unconfined"` (or your custom profile name) in `config/instance.toml` (or `DOKIMASIA_EXTRACTOR_APPARMOR` when omitted from `instance.toml`). `dokimasia.integrity` still verifies `no-new-privileges:true`, exact `deploy/seccomp-extractor.json`, `cap_drop: [ALL]`, `read_only: true`, volatile `tmpfs` channel, and `network_mode: none`.
+
 ## Data Retention & Rollback
 
 Zero raw attachment bytes, extracted attachment text, raw OCR text, or raw attachment-only IBANs are saved in PostgreSQL. Any bounded OCR text snippet returned for immediate initial triage stays strictly in memory and is never persisted to database tables or logs. Only compact metadata (source, hash, inspection status, and payment/link-host signals) is retained alongside the incident record.

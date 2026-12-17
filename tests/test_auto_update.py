@@ -886,6 +886,7 @@ class DetachedSpawnerTests(AutoUpdateTestBase):
             "DOKIMASIA_STATE_DIR": "/state",
             "DOCKER_GID": "994",
             "DOKIMASIA_ATTACHMENT_EXTRACTION": "1",
+            "DOKIMASIA_EXTRACTOR_APPARMOR": "unconfined",
             "DOKIMASIA_IMAGE_TAG": "edge",
             "DOKIMASIA_PORTAL_ENV_FILE": "/srv/secrets/portal.env",
             "PGPASSWORD": "super-secret-pg-password",
@@ -914,6 +915,7 @@ class DetachedSpawnerTests(AutoUpdateTestBase):
         # Non-secret Compose interpolation vars and external env_file mount preserved
         self.assertIn("DOCKER_GID=994", cmd)
         self.assertIn("DOKIMASIA_ATTACHMENT_EXTRACTION=1", cmd)
+        self.assertIn("DOKIMASIA_EXTRACTOR_APPARMOR=unconfined", cmd)
         self.assertIn("DOKIMASIA_IMAGE_TAG=edge", cmd)
         self.assertTrue(any("source=/srv/secrets/portal.env,target=/srv/secrets/portal.env,readonly" in arg for arg in cmd))
         # Never leaks any secrets in docker run command/env
@@ -1070,7 +1072,23 @@ class AttestedUpdateTests(AutoUpdateTestBase):
         self.assertEqual(out_items[-1]["event"], "rolled_back")
         self.assertTrue(any(c[:4] == ["git", "-c", f"safe.directory={self.watch_root}", "fetch"] and "--" in c for c in calls))
 
-        # 3. Happy path executes backup -> merge --ff-only -> deploy -> migrate -> verify -> integrity check
+        # 3. Happy path with operator_integrity=true executes backup -> merge --ff-only -> deploy -> migrate -> verify -> integrity check
+        self._write_instance(
+            """
+            [instance]
+            name = "Test"
+            language = "en"
+            public_url = "https://portal.example.com"
+
+            [mailboxes.op]
+            address = "op@example.com"
+            role = "operator"
+            config = "mailboxes/op.toml"
+
+            [features]
+            operator_integrity = true
+            """
+        )
         seq: list[str] = []
         captured_envs: list[dict] = []
         captured_cmds: list[list[str]] = []
@@ -1130,6 +1148,135 @@ class AttestedUpdateTests(AutoUpdateTestBase):
         )
         integ_cmd = next(c for c in captured_cmds if c[:2] == ["docker", "exec"] and "dokimasia.integrity" in c)
         self.assertIn(f"DOKIMASIA_HEALTH_SOURCE_ROOT={resolved_root}", integ_cmd)
+
+    def test_attested_update_skips_integrity_when_operator_integrity_false(self):
+        old_sha, new_sha = self._init_git_repo()
+        cfg = inst.AutoUpdateCfg(enabled=True, channel="releases", mode="apply")
+        (self.cfg_dir / "deployed.json").write_text(json.dumps({"commit": old_sha, "image_id": DIGEST_IDX}), encoding="utf-8")
+        self._write_instance(
+            """
+            [instance]
+            name = "Test"
+            language = "en"
+            public_url = "https://portal.example.com"
+
+            [mailboxes.op]
+            address = "op@example.com"
+            role = "operator"
+            config = "mailboxes/op.toml"
+
+            [features]
+            operator_integrity = false
+            """
+        )
+        real_run = au._run_cmd
+        seq: list[str] = []
+
+        def fake_run(cmd, **kwargs):
+            if len(cmd) >= 3 and Path(cmd[1]).name == "dokimasia-deploy.py":
+                seq.append(f"deploy:{cmd[2]}")
+                return _completed(cmd, rc=0)
+            if len(cmd) >= 4 and Path(cmd[1]).name == "dokimasia-release-train.py":
+                seq.append("release-train:pull")
+                return _completed(cmd, rc=0, stdout=json.dumps({"tag": f"dokimasia:deploy-20261215-{new_sha[:7]}"}))
+            if len(cmd) >= 4 and cmd[0] == "git" and cmd[3] == "fetch":
+                seq.append("git:fetch")
+                return _completed(cmd, rc=0)
+            if len(cmd) >= 4 and cmd[0] == "git" and cmd[3] == "merge":
+                seq.append("git:merge")
+                return real_run(cmd, **kwargs)
+            if cmd[:2] == ["docker", "exec"] and "dokimasia.integrity" in cmd:
+                raise AssertionError("integrity check must not run when operator_integrity = false")
+            return real_run(cmd, **kwargs)
+
+        with mock.patch("dokimasia.auto_update._run_cmd", side_effect=fake_run), \
+             mock.patch("dokimasia.auto_update.backup_database_if_migrating", return_value=("pre-update-skip.dump", 1)):
+            res = au.apply_attested_update(
+                target_sha=new_sha, target_version="2026.5.2", channel="releases",
+                app_ref=f"ghcr.io/rvleij/dokimasia-attested:sha-{new_sha}", cfg=cfg,
+            )
+        self.assertEqual(res["status"], "updated")
+        self.assertEqual(res["blocked_shas"], {})
+        self.assertEqual(
+            seq,
+            ["deploy:verify", "git:fetch", "release-train:pull", "git:merge", "deploy:deploy", "deploy:migrate", "deploy:verify"],
+        )
+
+        # Post-update verify failure still fails and blocks SHA even with operator_integrity = false.
+        subprocess.run(["git", "reset", "--hard", old_sha], cwd=self.watch_root, check=True, capture_output=True)
+        verify_calls = 0
+
+        def fake_verify_fail(cmd, **kwargs):
+            nonlocal verify_calls
+            if len(cmd) >= 3 and Path(cmd[1]).name == "dokimasia-deploy.py" and cmd[2] == "verify":
+                verify_calls += 1
+                return _completed(cmd, rc=0 if verify_calls == 1 else 1)
+            if len(cmd) >= 3 and Path(cmd[1]).name == "dokimasia-deploy.py":
+                return _completed(cmd, rc=0)
+            if len(cmd) >= 4 and Path(cmd[1]).name == "dokimasia-release-train.py":
+                return _completed(cmd, rc=0, stdout=json.dumps({"tag": f"dokimasia:deploy-20261215-{new_sha[:7]}"}))
+            if len(cmd) >= 4 and cmd[0] == "git" and cmd[3] == "fetch":
+                return _completed(cmd, rc=0)
+            if cmd[:2] == ["docker", "exec"] and "dokimasia.integrity" in cmd:
+                raise AssertionError("integrity check must not run when operator_integrity = false")
+            return real_run(cmd, **kwargs)
+
+        with mock.patch("dokimasia.auto_update._run_cmd", side_effect=fake_verify_fail), \
+             mock.patch("dokimasia.auto_update.backup_database_if_migrating", return_value=("pre-update-vfail.dump", 1)):
+            with self.assertRaisesRegex(au.PermanentUpdateError, "^post-update verify failed$"):
+                au.apply_attested_update(
+                    target_sha=new_sha, target_version="2026.5.2", channel="releases",
+                    app_ref=f"ghcr.io/rvleij/dokimasia-attested:sha-{new_sha}", cfg=cfg,
+                )
+        st = json.loads(au.state_path().read_text(encoding="utf-8"))
+        self.assertEqual(st["status"], "failed")
+        self.assertIn(new_sha, st["blocked_shas"])
+        self.assertEqual(st["blocked_reason"], "post-update verify failed")
+
+    def test_attested_update_fails_on_unproven_integrity_when_enabled(self):
+        old_sha, new_sha = self._init_git_repo()
+        cfg = inst.AutoUpdateCfg(enabled=True, channel="releases", mode="apply")
+        (self.cfg_dir / "deployed.json").write_text(json.dumps({"commit": old_sha, "image_id": DIGEST_IDX}), encoding="utf-8")
+        self._write_instance(
+            """
+            [instance]
+            name = "Test"
+            language = "en"
+            public_url = "https://portal.example.com"
+
+            [mailboxes.op]
+            address = "op@example.com"
+            role = "operator"
+            config = "mailboxes/op.toml"
+
+            [features]
+            operator_integrity = true
+            """
+        )
+        real_run = au._run_cmd
+
+        def fake_integrity_unproven(cmd, **kwargs):
+            if len(cmd) >= 3 and Path(cmd[1]).name == "dokimasia-deploy.py":
+                return _completed(cmd, rc=0)
+            if len(cmd) >= 4 and Path(cmd[1]).name == "dokimasia-release-train.py":
+                return _completed(cmd, rc=0, stdout=json.dumps({"tag": f"dokimasia:deploy-20261215-{new_sha[:7]}"}))
+            if len(cmd) >= 4 and cmd[0] == "git" and cmd[3] == "fetch":
+                return _completed(cmd, rc=0)
+            if cmd[:2] == ["docker", "exec"] and "dokimasia.integrity" in cmd:
+                return _completed(cmd, rc=1, stdout=json.dumps({"verdict": "unproven"}))
+            return real_run(cmd, **kwargs)
+
+        with mock.patch("dokimasia.auto_update._run_cmd", side_effect=fake_integrity_unproven), \
+             mock.patch("dokimasia.auto_update.backup_database_if_migrating", return_value=("pre-update-ifail.dump", 1)):
+            with self.assertRaisesRegex(au.PermanentUpdateError, "^post-update integrity check failed$"):
+                au.apply_attested_update(
+                    target_sha=new_sha, target_version="2026.5.2", channel="releases",
+                    app_ref=f"ghcr.io/rvleij/dokimasia-attested:sha-{new_sha}", cfg=cfg,
+                )
+        st = json.loads(au.state_path().read_text(encoding="utf-8"))
+        self.assertEqual(st["status"], "failed")
+        self.assertIn(new_sha, st["blocked_shas"])
+        self.assertEqual(st["blocked_reason"], "post-update integrity check failed")
 
     def test_unwritable_changed_working_tree_dir_raises_misconfigured_before_pull(self):
         old_sha, new_sha = self._init_git_repo()

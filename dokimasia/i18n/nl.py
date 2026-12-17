@@ -98,6 +98,7 @@ STRINGS = {
     "status.auto_update.last_result": "Laatste resultaat",
     "status.auto_update.last_backup": "Laatste pre-migratieback-up",
     "status.auto_update.blocked": "Geblokkeerde commit",
+    "status.auto_update.jump_details": "Bekijk updatedetails ↓",
     "status.auto_update.disabled": "Automatische updates zijn uitgeschakeld of er is nog niet gecontroleerd.",
     "status.auto_update.state.up_to_date": "Actueel",
     "status.auto_update.state.updated": "Bijgewerkt",

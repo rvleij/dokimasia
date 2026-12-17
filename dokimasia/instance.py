@@ -32,11 +32,13 @@ SUPPORTED_NOTIFY_BACKENDS = ("none", "ntfy", "webhook", "telegram", "matrix")
 SUPPORTED_PUSH_SEVERITIES = ("review", "suspicious", "urgent", "none")
 SUPPORTED_UPDATE_CHANNELS = ("releases", "edge")
 SUPPORTED_UPDATE_MODES = ("notify_only", "apply")
+DEFAULT_EXTRACTOR_APPARMOR = "docker-default"
 
 _LABEL_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}\Z")
 _EMAIL_RE = re.compile(r"^[^@\s<>]+@[^@\s<>]+\Z")
 _HEADER_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}\Z")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z")
+_APPARMOR_PROFILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 _REGISTRY_PREFIX_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*(?::[0-9]{1,5})?/[a-z0-9][a-z0-9._/-]*\Z")
 _FORBIDDEN_SECRET_KEYS = frozenset({
     "password", "passwd", "password_hash", "token", "access_token", "api_key", "secret",
@@ -83,7 +85,7 @@ _MATRIX_RECIPIENT_KEYS = frozenset({"mxid", "room_env", "tier3_room_env"})
 _FEATURES_KEYS = frozenset({
     "rspamd_headers", "attachment_extractor", "tactic_memory", "public_intel_feeds",
     "rdap_domain_age", "virustotal", "second_opinion_ai", "tier3_external_hook",
-    "weekly_calibration", "operator_integrity",
+    "weekly_calibration", "operator_integrity", "extractor_apparmor",
     "conversation_profiles", "imap_context_enrichment", "imap_full_body_search",
     "investigator_harness", "auto_profile_backfill",
     "web_verification", "a2a_agents",
@@ -642,6 +644,7 @@ class FeaturesCfg:
     tier3_external_hook: bool = False
     weekly_calibration: bool = False
     operator_integrity: bool = False
+    extractor_apparmor: str = DEFAULT_EXTRACTOR_APPARMOR
     conversation_profiles: bool = True
     imap_context_enrichment: bool = True
     imap_full_body_search: bool = True
@@ -658,8 +661,19 @@ class FeaturesCfg:
                 f"invalid features.rspamd_headers {self.rspamd_headers!r}; "
                 "expected 'auto', true, or false"
             )
+        if not isinstance(self.extractor_apparmor, str):
+            raise ValueError(
+                f"features.extractor_apparmor must be a string, got {type(self.extractor_apparmor).__name__}"
+            )
+        apparmor = self.extractor_apparmor.strip()
+        if not _APPARMOR_PROFILE_RE.fullmatch(apparmor):
+            raise ValueError(
+                f"invalid features.extractor_apparmor {self.extractor_apparmor!r}; "
+                "expected 'docker-default', 'unconfined', or a valid AppArmor profile name"
+            )
+        object.__setattr__(self, "extractor_apparmor", apparmor)
         for field in dataclasses.fields(self):
-            if field.name == "rspamd_headers":
+            if field.name in ("rspamd_headers", "extractor_apparmor"):
                 continue
             if not isinstance(getattr(self, field.name), bool):
                 raise ValueError(f"features.{field.name} must be a boolean")
@@ -787,11 +801,14 @@ class InstanceConfig:
     detection_packs: InstanceDetectionPacksCfg = dataclasses.field(default_factory=InstanceDetectionPacksCfg)
     auto_update: AutoUpdateCfg = dataclasses.field(default_factory=AutoUpdateCfg)
     auto_update_explicit: bool = False
+    extractor_apparmor_explicit: bool = False
     config_dir: pathlib.Path = dataclasses.field(default_factory=lambda: pathlib.Path("."))
 
     def __post_init__(self) -> None:
         if not isinstance(self.auto_update_explicit, bool):
             raise ValueError("auto_update_explicit must be a boolean")
+        if not isinstance(self.extractor_apparmor_explicit, bool):
+            raise ValueError("extractor_apparmor_explicit must be a boolean")
         if not self.mailboxes:
             raise ValueError("instance.toml must define at least one [mailboxes.<label>] entry")
         ordered: dict[str, MailboxEntry] = {}
@@ -1059,6 +1076,7 @@ def load_instance(path: os.PathLike[str] | str) -> InstanceConfig:
         raise ValueError(
             f"invalid features.rspamd_headers {rspamd_val!r}; expected 'auto', true, or false"
         )
+    extractor_apparmor_explicit = "extractor_apparmor" in feat_raw
     features = FeaturesCfg(
         rspamd_headers=rspamd_val,
         attachment_extractor=_expect_bool(feat_raw, "attachment_extractor", "features", False),
@@ -1070,6 +1088,7 @@ def load_instance(path: os.PathLike[str] | str) -> InstanceConfig:
         tier3_external_hook=_expect_bool(feat_raw, "tier3_external_hook", "features", False),
         weekly_calibration=_expect_bool(feat_raw, "weekly_calibration", "features", False),
         operator_integrity=_expect_bool(feat_raw, "operator_integrity", "features", False),
+        extractor_apparmor=_expect_str(feat_raw, "extractor_apparmor", "features", DEFAULT_EXTRACTOR_APPARMOR),
         conversation_profiles=_expect_bool(feat_raw, "conversation_profiles", "features", True),
         imap_context_enrichment=_expect_bool(feat_raw, "imap_context_enrichment", "features", True),
         imap_full_body_search=_expect_bool(feat_raw, "imap_full_body_search", "features", True),
@@ -1143,6 +1162,7 @@ def load_instance(path: os.PathLike[str] | str) -> InstanceConfig:
         detection_packs=detection_packs,
         auto_update=auto_update,
         auto_update_explicit=au_explicit,
+        extractor_apparmor_explicit=extractor_apparmor_explicit,
         config_dir=file_path.parent,
     )
 

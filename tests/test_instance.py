@@ -43,6 +43,8 @@ class InstanceConfigTests(unittest.TestCase):
         self.assertEqual(cfg.features.rspamd_headers, "auto")
         self.assertFalse(cfg.features.attachment_extractor)
         self.assertFalse(cfg.features.operator_integrity)
+        self.assertEqual(cfg.features.extractor_apparmor, "docker-default")
+        self.assertFalse(cfg.extractor_apparmor_explicit)
         self.assertEqual(cfg.brands.packs, ("global",))
         self.assertEqual(
             cfg.resolve_path(cfg.mailboxes["primary"].config),
@@ -179,6 +181,12 @@ class InstanceConfigTests(unittest.TestCase):
             ('[mailboxes.a]\naddress = "a@example.org"\n[portal]\nport = true\n', "integer"),
             ('[mailboxes.a]\naddress = "a@example.org"\n[features]\nrspamd_headers = 1\n', "rspamd_headers"),
             ('[mailboxes.a]\naddress = "a@example.org"\n[features]\nrspamd_headers = 0\n', "rspamd_headers"),
+            ('[mailboxes.a]\naddress = "a@example.org"\n[features]\nextractor_apparmor = ""\n', "extractor_apparmor"),
+            ('[mailboxes.a]\naddress = "a@example.org"\n[features]\nextractor_apparmor = "bad profile"\n', "extractor_apparmor"),
+            ('[mailboxes.a]\naddress = "a@example.org"\n[features]\nextractor_apparmor = "a/b"\n', "extractor_apparmor"),
+            ('[mailboxes.a]\naddress = "a@example.org"\n[features]\nextractor_apparmor = "apparmor=unconfined"\n', "extractor_apparmor"),
+            ('[mailboxes.a]\naddress = "a@example.org"\n[features]\nextractor_apparmor = true\n', "extractor_apparmor"),
+            ('[mailboxes.a]\naddress = "a@example.org"\n[features]\nextractor_apparmor = 123\n', "extractor_apparmor"),
             # Strict list-of-strings (never iterate character-by-character over scalar str)
             ('[mailboxes.a]\naddress = "a@example.org"\n[notifications]\ndigest_recipients = "alice"\n', "list of strings"),
             ('[mailboxes.a]\naddress = "a@example.org"\n[brands]\npacks = "nl"\n', "list of strings"),
@@ -226,11 +234,24 @@ class InstanceConfigTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, pattern):
                     inst.load_instance(path)
 
+    def test_extractor_apparmor_explicit_options(self):
+        for profile in ("unconfined", "dokimasia-extractor"):
+            with self.subTest(profile=profile):
+                path = self._write_toml(
+                    f'[mailboxes.a]\naddress = "a@example.org"\n[features]\nextractor_apparmor = "{profile}"\n'
+                )
+                cfg = inst.load_instance(path)
+                self.assertEqual(cfg.features.extractor_apparmor, profile)
+                self.assertTrue(cfg.extractor_apparmor_explicit)
+
     def test_direct_dataclass_strict_rspamd_and_sequence_guards(self):
         with self.assertRaises(ValueError):
             inst.FeaturesCfg(rspamd_headers=1)  # type: ignore[arg-type]
         with self.assertRaises(ValueError):
             inst.FeaturesCfg(rspamd_headers=0)  # type: ignore[arg-type]
+        for bad_aa in ("", "bad profile", "a/b", "apparmor=unconfined", True, 123):
+            with self.subTest(bad_aa=bad_aa), self.assertRaises(ValueError):
+                inst.FeaturesCfg(extractor_apparmor=bad_aa)  # type: ignore[arg-type]
         with self.assertRaises(ValueError):
             inst.InstanceBrandsCfg(packs="nl")  # type: ignore[arg-type]
 
