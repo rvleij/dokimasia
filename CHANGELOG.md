@@ -6,6 +6,35 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Sta
 
 ---
 
+## [2026.12.8] — Investigator Quarantine & Inline HTML OCR, Subject/Brand-Fit & German Pack, HTML Body & URL DoS Hardening
+
+### Added
+- **`Subject:` Metadata in Prompts, AI Brand-Fit Review Signal & German Brand Pack (`dokimasia.features`, `dokimasia.classify`, `dokimasia.signals`, `dokimasia.escalation`, `dokimasia.i18n`, `dokimasia.portal_pages`, `dokimasia.init_cli`, `dokimasia.integrity`, `dokimasia/brands/de.json`, `config/instance.example.toml`, PR #95 / PR #96, closes #81):**
+  - Includes raw `Subject` in `features.sender_facts` (restoring `tactic_rules` subject matching) and emits sanitized `Onderwerp:` in Phase-1 and second-opinion classifier prompts using fixed-point Unicode `Cf` and delimiter stripping (`_strip_prompt_delimiters`, `_sanitize_metadata_field`).
+  - Adds non-cached, strictly schema-validated Phase-1 `sender_brand_fit` (`matches|intermediary|mismatch|unknown`), raising cold, unverified, unestablished, non-trusted, non-own-auth mismatches to a soft `review` floor (`ai_brand_domain_mismatch`, never lowering hard or payment floors and never auto-routing to `Junk`) with shared `_clean_claimed_org` sanitization across `assess_contact` and `should_escalate`.
+  - Ships collision-free German brand pack `dokimasia/brands/de.json` (**48** brands / **147** domains), registered in `dokimasia.integrity.BRAND_PACKS` and auto-selected (`["global", "de"]`) when `language == "de"` in `dokimasia.init_cli`.
+- **Inline HTML Base64 Image Extraction & Transient Investigator OCR (`dokimasia.attachment_text`, `dokimasia.investigator`, `dokimasia.investigator_worker`, `dokimasia.main`, `dokimasia.card_intents`, PR #95 / PR #96, closes #82):**
+  - Extracts inline base64 `data:image/(png|jpeg|jpg|svg+xml);base64,...` images from HTML `<img src/href>` and CSS `url(...)` inside non-attachment `text/html` parts via linear stdlib `HTMLParser` and length-preserving ASCII case folding (`_ASCII_LOWER`), SHA-256 deduplicated and bounded under `DOKIMASIA_ATTACHMENT_EXTRACTION == "1"`.
+  - Stores only boolean `ocr_used: true` in `dokimasia.investigator_job.payload` (never persisting raw OCR text), re-runs OCR transiently in memory inside `investigator_worker` when flagged, frames sanitized `[OCR_EXCERPT]` strictly inside `<UNTRUSTED_EMAIL_{nonce}>...</UNTRUSTED_EMAIL_{nonce}>`, and hardens Phase-1 OCR prompt framing via newline-preserving `_sanitize_multiline_untrusted`.
+
+### Fixed
+- **Investigator Read-Only Quarantine Fetch, Missing-UID Handling & Spam Folder Guards (`dokimasia.investigator_worker`, `dokimasia.card_intents`, `dokimasia.main`, PR #95 / PR #96, closes #80):**
+  - Keeps auto-investigation enabled for `level >= 2` to capture full dossiers/campaigns, while updating `investigator_worker._fetch_raw_peek_readonly` and `_search_folder_by_mid_readonly` to inspect quarantine folders strictly read-only (`EXAMINE` `readonly=True` + normalized `Message-ID` verification + `BODY.PEEK[]`), restore `INBOX` (`readonly=True`), finish missing-UID or unselectable-folder jobs cleanly as `completed` / `message_unavailable` (preserving fallback alerts for held notifications), and propagate real network errors.
+  - Rejects `Trash`/`Junk`/`Spam` and explicit or `auto`-resolved `[folders].spam` (including `/` and `.` hierarchy children) in both `investigator_worker` and `card_intents._deep_investigate` (restoring `INBOX` `readonly=True` inside `finally:`).
+- **`multipart/alternative` HTML-Hiding Bypass & Companion HTML Extraction Hardening (`dokimasia.features`, `dokimasia.imap_context`, PR #93 / PR #96):**
+  - Updates `_merge_body_alternatives()` so short/1-char or decoy `text/plain` parts never hide `text/html` body content while prioritizing HTML cleanly when alternatives diverge; aligns `imap_context.sanitize_excerpt()`, `_decode_text_part()`, `_TextHTML`/`_HiddenHTMLParser` CSS visibility inheritance and HTML5 implicit closing, and linear O(N) `_normalise_body_text()`.
+- **URL Parsing DoS Resilience, Healthcheck Error Tracking & Poison-Pill UID Isolation (`dokimasia.features`, `dokimasia.signals`, `dokimasia.escalation`, `dokimasia.main`, `dokimasia.catchup`, `dokimasia.healthcheck`, `dokimasia.runner`, `dokimasia.attachment_worker`, `dokimasia.card_server`, `dokimasia.public_intel`, `dokimasia.rdap`, `dokimasia.web_verify`, PR #94 / PR #96):**
+  - Adds `clean_extracted_url`, `extract_plain_urls`, `safe_urlparse`, `safe_urlsplit`, and `safe_url_hostname` so malformed URL tokens cannot crash worker/extractor loops.
+  - Preserves exponential retry backoff across post-connect failures, records exception-class-only error telemetry in `runner.py`/`healthcheck.py`, and isolates deterministic poison-pill UIDs after 3 consecutive failures (`status="error"`, cursor advanced, privacy-safe manual alert).
+- **Auto-Update Crash Persistence, `docker ps` Timeout & `watch.lock` Handling (`dokimasia.auto_update`, PR #89 / PR #91):**
+  - Persists `status = "error"` (`block_sha = false`) and enqueues an operator failure alert on unexpected exceptions in `--run-detached`, guards `docker ps` against `TimeoutExpired`/`OSError`, and turns non-`BlockingIOError` `watch.lock` `OSError` into `MisconfiguredError`.
+
+### Changed
+- **Documentation Alignment (`README.md`, `SECURITY.md`, `CONTRIBUTING.md`, `GEMINI.md`, `docs/*.md`, `.agents/skills/code-review/SKILL.md`, PR #88):**
+  - Aligns operator, architecture, release, CI, and deployment documentation with `v2026.12.7` workflows.
+
+---
+
 ## [2026.12.7] — Inbox Catch-Up, Owned-Flag Upgrades, Bounce & Timezone Fixes, Portal & CI Hardening
 
 ### Added
