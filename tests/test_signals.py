@@ -1395,6 +1395,128 @@ class MimeDivergenceObservationTest(unittest.TestCase):
         self.assertEqual(out["floor"], "safe")
         self.assertFalse(out["hard"])
 
+    def test_short_plain_or_browser_stub_cannot_hide_toad_callback_or_tactics(self):
+        from email.message import EmailMessage
+        from dokimasia import detection_packs
+
+        extortion_html = (
+            "<html><body><p>Hello,</p>"
+            "<p>I have had access to your computer for several weeks and recorded you with your own camera. "
+            "If you do not want me to send the video to your family and your colleagues, pay 900 EUR in Bitcoin within 48 hours.</p>"
+            "<p>My Bitcoin address: EXAMPLE-ADDRESS-NOT-REAL</p>"
+            "<p>Do not go to the police and do not reply to this mail. After the payment I will delete everything.</p>"
+            "</body></html>"
+        )
+        poc = EmailMessage()
+        poc["From"] = "Garden Tools <contact@garden-tools.example>"
+        poc["To"] = "alex@example.com"
+        poc["Subject"] = "Information for you"
+        poc["Authentication-Results"] = "mail.example.com; spf=pass; dkim=pass; dmarc=pass"
+        poc.set_content("z")
+        poc.add_alternative(extortion_html, subtype="html")
+        poc_out = rule_signals(poc, authserv="mail.example.com")
+        self.assertIn("mime_divergence", poc_out["signal_codes"])
+        self.assertEqual(poc_out["floor"], "safe")
+        self.assertFalse(poc_out["hard"])
+
+        toad_html = (
+            "<html><body><p>Your Norton LifeLock auto-renewal of $499.99 has been automatically debited "
+            "and charged to your account. Call support immediately within 24 hours at +1-800-555-0199 "
+            "to cancel and dispute this charge.</p></body></html>"
+        )
+        rules = detection_packs.load_tactic_packs()
+        for stub in ("z", "View this email in your browser"):
+            with self.subTest(stub=stub):
+                msg = EmailMessage()
+                msg["From"] = "Support <billing@fake-support.example>"
+                msg["To"] = "alex@example.com"
+                msg["Subject"] = "Auto-renewal notice"
+                msg["Authentication-Results"] = "mail.example.com; spf=pass; dkim=pass; dmarc=pass"
+                msg.set_content(stub)
+                msg.add_alternative(toad_html, subtype="html")
+                body = F.body_text(msg, 6000)
+                links = F.extract_links(msg, include_plain=True)
+                cb = F.extract_callback_signals(body, links, sender_domain="fake-support.example")
+                self.assertTrue(cb["matched"])
+                out = rule_signals(
+                    msg,
+                    authserv="mail.example.com",
+                    callback_signals=cb,
+                    tactic_rules=rules,
+                )
+                self.assertEqual(out["floor"], "review")
+                self.assertIn("callback_phishing_candidate", out["signal_codes"])
+                self.assertIn("community_tactic_match", out["signal_codes"])
+
+    def test_display_none_padding_with_list_unsubscribe_keeps_visible_toad_detectable(self):
+        from email.message import EmailMessage
+
+        filler = "Welcome to our newsletter about garden tools and seasonal tips. " * 100
+        msg = EmailMessage()
+        msg["From"] = "Garden Tools <contact@garden-tools.example>"
+        msg["To"] = "alex@example.com"
+        msg["Subject"] = "Renewal"
+        msg["List-Unsubscribe"] = "<mailto:unsub@garden-tools.example>"
+        msg["Authentication-Results"] = "mail.example.com; spf=pass; dkim=pass; dmarc=pass"
+        msg.set_content(
+            f'<html><body><div style="display:none">{filler}</div>'
+            "<p>Your Norton LifeLock auto-renewal of $499.99 has been automatically debited. "
+            "Call support immediately at +1-800-555-0199 to dispute this charge.</p></body></html>",
+            subtype="html",
+        )
+        body = F.body_text(msg, 6000)
+        self.assertIn("+1-800-555-0199", body)
+        cb = F.extract_callback_signals(body, F.extract_links(msg, include_plain=True), sender_domain="garden-tools.example")
+        self.assertTrue(cb["matched"])
+
+    def test_appended_html_toad_css_override_and_unclosed_hidden_p_still_trigger_signals(self):
+        from email.message import EmailMessage
+        from dokimasia import detection_packs
+
+        rules = detection_packs.load_tactic_packs()
+        shared = " ".join(f"itemword{i:03d}" for i in range(120))
+        extra_plain = " ".join(f"footerword{i:03d}" for i in range(100))
+        toad = (
+            "Your Norton LifeLock auto-renewal of $499.99 has been automatically debited "
+            "and charged to your account. Call support immediately within 24 hours at +1-800-555-0199 "
+            "to cancel and dispute this charge."
+        )
+
+        # Blocker 2 end-to-end: shared 120-token template + 100-token plain footer + appended HTML TOAD.
+        msg_append = EmailMessage()
+        msg_append["From"] = "Support <billing@fake-support.example>"
+        msg_append["To"] = "alex@example.com"
+        msg_append["Subject"] = "Auto-renewal notice"
+        msg_append["Authentication-Results"] = "mail.example.com; spf=pass; dkim=pass; dmarc=pass"
+        msg_append.set_content(f"{shared} {extra_plain}")
+        msg_append.add_alternative(f"<html><body><p>{shared}</p><p>{toad}</p></body></html>", subtype="html")
+        body_append = F.body_text(msg_append, 6000)
+        cb_append = F.extract_callback_signals(
+            body_append, F.extract_links(msg_append, include_plain=True), sender_domain="fake-support.example",
+        )
+        self.assertTrue(cb_append["matched"])
+        out_append = rule_signals(
+            msg_append, authserv="mail.example.com", callback_signals=cb_append, tactic_rules=rules,
+        )
+        self.assertEqual(out_append["floor"], "review")
+        self.assertIn("callback_phishing_candidate", out_append["signal_codes"])
+        self.assertIn("community_tactic_match", out_append["signal_codes"])
+
+        # Blockers 3 & 4 end-to-end: CSS font-size child override & unclosed <p style="display:none">.
+        for html_body in (
+            f'<html><body><p>Newsletter tip</p><div style="font-size:0"><p style="font-size:16px">{toad}</p></div></body></html>',
+            f'<html><body><p>Hello</p><p style="display:none">hidden<p>{toad}</p></body></html>',
+        ):
+            with self.subTest(html_body=html_body[:60]):
+                m = EmailMessage()
+                m["From"] = "Support <billing@fake-support.example>"
+                m["Subject"] = "Auto-renewal notice"
+                m.set_content(html_body, subtype="html")
+                cb = F.extract_callback_signals(
+                    F.body_text(m, 6000), F.extract_links(m, include_plain=True), sender_domain="fake-support.example",
+                )
+                self.assertTrue(cb["matched"])
+
 
 class BounceSignalsTest(unittest.TestCase):
     @staticmethod
