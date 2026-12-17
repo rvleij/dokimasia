@@ -1371,6 +1371,20 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
             else f"claims organization '{org}' from freemail"
         )
 
+    if org := _unwrap(text, "afzenderdomein past niet bij geclaimd merk '", "'"):
+        return (
+            f"Absenderdomain passt nicht zur beanspruchten Marke '{org}'"
+            if active == "de"
+            else f"sender domain does not match claimed brand '{org}'"
+        )
+
+    if text == "afzenderdomein past niet bij geclaimd merk":
+        return (
+            "Absenderdomain passt nicht zur beanspruchten Marke"
+            if active == "de"
+            else "sender domain does not match claimed brand"
+        )
+
     if org := _unwrap(text, "onbekende vrije-mail-afzender claimt organisatie '", "'"):
         return (
             f"unbekannter Freemail-Absender beansprucht Organisation '{org}'"

@@ -305,6 +305,59 @@ class GenericInstanceWiringTests(unittest.TestCase):
         self.assertEqual(nl_and_custom["Acme Corp"], ("acme.example",))
         self.assertNotIn("Kendrion", nl_and_custom)
 
+        de_packs = brand_domains.load_brand_packs(("global", "de"))
+        self.assertIn("Deutsche Bank", de_packs)
+        self.assertIn("Lufthansa", de_packs)
+        self.assertIn("Rundfunkbeitrag", de_packs)
+        self.assertIn("DKB", de_packs)
+        self.assertIn("Zalando", de_packs)
+        self.assertIn("dhlpaket.de", de_packs["DHL"])
+        self.assertIn("dpd.de", de_packs["DPD"])
+        self.assertIn("ing.com", de_packs["ING"])
+        self.assertIn("ing.nl", de_packs["ING"])
+        self.assertIn("about-you.de", de_packs["ABOUT YOU"])
+        self.assertIn("zalando-lounge.de", de_packs["Zalando"])
+        self.assertIn("lidl-reisen.de", de_packs["Lidl"])
+        self.assertIn("telekom-hilft.de", de_packs["Telekom"])
+        self.assertIn("payback.com", de_packs["PAYBACK"])
+        self.assertNotIn("Sparkasse", de_packs)
+        self.assertNotIn("Volksbank", de_packs)
+        self.assertNotIn("Finanzamt", de_packs)
+        from dokimasia import features as _feat, signals as _sig
+        de_only_flat = set(brand_domains.flatten(brand_domains.load_brand_packs(("de",))))
+        self.assertFalse(
+            de_only_flat & (_feat.FREEMAIL | _feat.SHARED_MAILBOX_DOMAINS | _feat.SHARED_SENDER_DOMAINS)
+        )
+        de_flat = set(brand_domains.flatten(de_packs))
+        self.assertFalse(de_flat & (_feat.FREEMAIL | _feat.SHARED_MAILBOX_DOMAINS))
+        for safe_dom in tuple(
+            sorted(_feat.FREEMAIL | _feat.SHARED_MAILBOX_DOMAINS | _feat.SHARED_SENDER_DOMAINS)
+        ) + (
+            "ing.com", "ing.nl", "edeka.com", "klar.de", "check.de",
+            "state.de", "staat.de", "strafe.de",
+            "t-online.de", "online.de", "bayer.com", "cinestar.de", "hermes.com",
+            "bahn-bkk.de", "s-bahn-rhein-main.de", "hahn.de", "zahn.de",
+            "ideal.nl", "ideal.de", "ideal.com", "alster.de", "meister.de",
+            "tester.de", "events.de", "galaxy.de", "thomas.de", "scalable.com",
+            "about-you.de", "zalando-lounge.de", "lidl-reisen.de",
+            "telekom-hilft.de", "payback.com",
+            "web.de", "gmx.de", "example.de", "zahnarzt-muenchen.de",
+        ):
+            self.assertIsNone(_sig.lookalike(safe_dom, tuple(de_only_flat)), safe_dom)
+        for safe_dom in (
+            "ing.com", "ing.nl", "edeka.com", "klar.de", "check.de",
+            "state.de", "staat.de", "strafe.de",
+            "t-online.de", "online.de", "bayer.com", "cinestar.de", "hermes.com",
+            "bahn-bkk.de", "s-bahn-rhein-main.de", "hahn.de", "zahn.de",
+            "ideal.nl", "ideal.de", "ideal.com", "alster.de", "meister.de",
+            "tester.de", "events.de", "galaxy.de", "thomas.de", "scalable.com",
+            "about-you.de", "zalando-lounge.de", "lidl-reisen.de",
+            "telekom-hilft.de", "payback.com",
+            "web.de", "gmx.de", "example.de", "zahnarzt-muenchen.de",
+        ):
+            self.assertIsNone(_sig.lookalike(safe_dom, tuple(de_flat)), safe_dom)
+        self.assertEqual(brand_domains.claimed("Team 1-1", de_packs), ())
+
         with self.assertRaises(ValueError):
             brand_domains.load_brand_packs("global")  # type: ignore[arg-type]
         with self.assertRaises(ValueError):

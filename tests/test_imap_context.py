@@ -1017,6 +1017,46 @@ class GmailAllMailContextTest(unittest.TestCase):
         self.assertEqual(sender_mids, ["<prior-in@partner.example>"])
         self.assertEqual(res["sender_messages"][0]["direction"], "inbound")
 
+    def test_sanitize_excerpt_exposes_html_past_short_plain_and_browser_stubs(self):
+        html_payload = (
+            "<p>Hello,</p>"
+            "<p>Pay 900 EUR in Bitcoin within 48 hours to EXAMPLE-ADDRESS-NOT-REAL.</p>"
+        )
+        for stub in ("z", "View this email in your browser"):
+            with self.subTest(stub=stub):
+                raw = _make_raw_mail(body_plain=stub, body_html=html_payload)
+                excerpt = imap_context.sanitize_excerpt(raw, max_chars=1500)["excerpt"]
+                self.assertIn("900 EUR in Bitcoin", excerpt)
+
+        # Divergent substantive plain + HTML still preserves both within max_chars without cutting HTML off.
+        plain_decoy = "Quarterly garden newsletter tips and opening hours for all customers. " * 5
+        long_html = "<p>" + ("Urgent Bitcoin extortion notice requiring payment today. " * 15) + "</p>"
+        raw_div = _make_raw_mail(body_plain=plain_decoy, body_html=long_html)
+        excerpt_div = imap_context.sanitize_excerpt(raw_div, max_chars=600)["excerpt"]
+        self.assertLessEqual(len(excerpt_div), 600)
+        self.assertIn("Quarterly garden newsletter", excerpt_div)
+        self.assertIn("Urgent Bitcoin extortion notice", excerpt_div)
+
+        # &#847; / &shy; invisible padding before HTML payload must not truncate visible excerpt.
+        for pad_ch in ("\u034f", "\u00ad"):
+            with self.subTest(pad_ch=repr(pad_ch)):
+                raw_pad = _make_raw_mail(
+                    body_plain="",
+                    body_html=f"<p>Hi</p><p>{pad_ch * 6500}</p><p>Pay 900 EUR in Bitcoin now.</p>",
+                )
+                excerpt_pad = imap_context.sanitize_excerpt(raw_pad, max_chars=200)["excerpt"]
+                self.assertIn("Pay 900 EUR in Bitcoin", excerpt_pad)
+
+        # Blocker 2: shared template + extra plain footer + appended HTML payload preserves HTML in excerpt.
+        shared = " ".join(f"itemword{i:03d}" for i in range(60))
+        extra_plain = " ".join(f"footerword{i:03d}" for i in range(60))
+        raw_append = _make_raw_mail(
+            body_plain=f"{shared} {extra_plain}",
+            body_html=f"<p>{shared}</p><p>Pay 900 EUR in Bitcoin within 48 hours.</p>",
+        )
+        excerpt_append = imap_context.sanitize_excerpt(raw_append, max_chars=1500)["excerpt"]
+        self.assertIn("Pay 900 EUR in Bitcoin", excerpt_append)
+
 
 if __name__ == "__main__":
     unittest.main()

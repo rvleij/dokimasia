@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import unicodedata
 from dataclasses import replace
 
 # Reuse the folding used for brand matching rather than growing a second one. Private in
@@ -44,6 +45,17 @@ from .classify import CATEGORIES
 from .features import _words, bulk_reason
 from .signals import DEV_TEXTS
 from . import policy
+
+
+def _clean_claimed_org(verdict) -> str:
+    """Strip invisible/BiDi Cf characters and collapse whitespace in model-reported claimed_org."""
+    raw = str(getattr(verdict, "claimed_org", "") or "")
+    return re.sub(
+        r"\s+",
+        " ",
+        "".join(ch for ch in raw if unicodedata.category(ch) != "Cf"),
+    ).strip()[:80].strip()
+
 
 # Local-parts built from a role word: the address itself is the campaign's signature.
 # dixonjane.executivesearch@, careerpathways78@, career.dicksonesther@ — three funnels, one shape.
@@ -209,13 +221,13 @@ def _relation_counts(relation: dict | None) -> tuple[int, int, int]:
 
 
 def _has_external_payment_link(links, sender_domain: str, link_history=None, *, body: str = "") -> bool:
-    """True when an email carries an external payment/shortener link outside known hosts."""
-    body_urls = re.findall(r"https?://[^\s<>\"')]+", body or "", re.I) if body else []
+    """True when an email carries an external, shortener, or unparseable payment link outside known hosts."""
+    from .features import SHORTENERS, extract_plain_urls, safe_urlparse
+    from .public_suffix import registrable_domain as tenant_domain
+
+    body_urls = extract_plain_urls(body) if body else []
     if not links and not body_urls:
         return False
-    from urllib.parse import urlparse
-    from .features import SHORTENERS
-    from .public_suffix import registrable_domain as tenant_domain
 
     own_td = tenant_domain(sender_domain or "")
     known_hosts = {str(h).strip().lower() for h in (link_history or ()) if h}
@@ -230,8 +242,10 @@ def _has_external_payment_link(links, sender_domain: str, link_history=None, *, 
             text = ""
         if not href:
             continue
-        parsed = urlparse(href if "://" in href else f"https://{href}")
-        host = (parsed.hostname or "").strip().lower()
+        parsed = safe_urlparse(href if "://" in href else f"https://{href}")
+        if parsed is None:
+            return True
+        host = (parsed.hostname or "").strip(".").lower()
         if not host:
             continue
         td = tenant_domain(host)
@@ -414,9 +428,8 @@ def routine_newsletter_paid_service(*, signals: dict, verdict,
     ):
         return False
 
-    from urllib.parse import urlparse
     from .baseline import is_shared_sender_domain
-    from .features import SHORTENERS
+    from .features import SHORTENERS, extract_plain_urls, safe_urlparse
     from .public_suffix import registrable_domain as tenant_domain
 
     raw_from_dom = str(sender_facts.get("from_domain") or "").strip().lower()
@@ -457,7 +470,7 @@ def routine_newsletter_paid_service(*, signals: dict, verdict,
     if not established:
         return False
 
-    body_urls = re.findall(r"https?://[^\s<>\"')]+", body or "", re.I) if body else []
+    body_urls = extract_plain_urls(body) if body else []
     for link in list(links or ()) + body_urls:
         href = str(link.get("href") or "").strip() if isinstance(link, dict) else str(link or "").strip()
         if not href or href.lower().startswith(("mailto:", "tel:", "#")):
@@ -468,12 +481,11 @@ def routine_newsletter_paid_service(*, signals: dict, verdict,
             norm_href = href
         else:
             norm_href = f"https://{href}"
-        try:
-            parsed = urlparse(norm_href)
-            host = (parsed.hostname or "").strip().lower()
-        except ValueError:
+        parsed = safe_urlparse(norm_href)
+        if parsed is None:
             return False
-        if parsed.scheme not in ("http", "https") or not host:
+        host = (parsed.hostname or "").strip(".").lower()
+        if parsed.scheme.lower() not in ("http", "https") or not host:
             return False
         td = tenant_domain(host)
         if not td or td in SHORTENERS or td != own_td:
@@ -584,12 +596,52 @@ def assess_contact(*, signals: dict, verdict, body: str, links, attachments,
         evidence.append('verwijst door naar een externe dienst of specialist')
     if 'off_channel' in intent and not routine:
         evidence.append('vraagt om overstap naar een ander communicatiekanaal')
-    claimed_org = (getattr(verdict, 'claimed_org', '') or '').strip()
+    claimed_org = _clean_claimed_org(verdict)
     sender_facts = facts or signals.get('facts') or {}
     freemail_org_claim = bool(claimed_org and sender_facts.get('freemail') and not routine
                               and (signals.get('first_contact') or signals.get('new_sender')))
     if freemail_org_claim:
         evidence.append(f"claimt organisatie '{claimed_org}' vanaf vrije mail")
+    sender_brand_fit = str(getattr(verdict, 'sender_brand_fit', 'unknown') or 'unknown').strip().lower()
+    auth = signals.get('auth') or {}
+    is_local_or_own = bool(signals.get('own_auth') or auth.get('local_submission') or auth.get('local_mta_injected'))
+    rel_kind = (relation or {}).get('kind') if isinstance(relation, dict) else None
+    rel_source = (relation or {}).get('kind_source') if isinstance(relation, dict) else None
+    is_trusted = bool(human_trusted(rel_kind, rel_source) or signals.get('trusted_bill'))
+    in_n, out_n, in_junk = _relation_counts(relation)
+    hist_in = int(signals.get('history_hits') or 0)
+    hist_out = int(signals.get('sent_to') or 0)
+    from .baseline import is_shared_sender_domain
+    dom_name = str(domain_relation.get('dom') or '').strip().lower() if isinstance(domain_relation, dict) else ''
+    dom_established = bool(
+        isinstance(domain_relation, dict)
+        and dom_name
+        and not is_shared_sender_domain(dom_name)
+        and int(domain_relation.get('in_n') or 0) >= 2
+        and int(domain_relation.get('in_junk') or 0) == 0
+    )
+    is_established = bool(
+        (in_junk == 0 and (in_n >= 2 or out_n >= 1 or hist_in >= 2 or hist_out >= 1))
+        or dom_established
+    )
+    existing_codes = set(signals.get('signal_codes') or ())
+    has_hard = bool(signals.get('hard') or signals.get('hard_hits'))
+    ai_brand_mismatch = bool(
+        sender_brand_fit == 'mismatch'
+        and (signals.get('first_contact') or signals.get('new_sender'))
+        and not brand_verified
+        and not has_hard
+        and not is_trusted
+        and not is_local_or_own
+        and not is_established
+        and not freemail_org_claim
+        and 'brand_mismatch' not in existing_codes
+    )
+    if ai_brand_mismatch:
+        if claimed_org:
+            evidence.append(f"afzenderdomein past niet bij geclaimd merk '{claimed_org}'")
+        else:
+            evidence.append("afzenderdomein past niet bij geclaimd merk")
     if uncertain:
         evidence.append('te weinig data: categorie onbekend of model onvoldoende zeker')
     campaign_repeat = int(signals.get('campaign_prior') or 0) >= 1
@@ -604,8 +656,11 @@ def assess_contact(*, signals: dict, verdict, body: str, links, attachments,
                research_candidate=bool(uncertain
                                        or (campaign_repeat and 'paid_service' in intent)
                                        or ('third_party_referral' in intent and not routine)
-                                       or freemail_org_claim),
+                                       or freemail_org_claim
+                                       or ai_brand_mismatch),
                evidence=evidence)
+    if ai_brand_mismatch:
+        out['ai_brand_mismatch'] = True
     if routine_payment:
         out['routine_payment'] = True
         out['routine_payment_note'] = routine_payment_note
@@ -625,6 +680,11 @@ def contact_decision(verdict, signals: dict, assessment: dict) -> tuple[dict, po
             sig['hits'] = [*sig.get('hits', ()), note]
     if assessment.get('routine_paid_service'):
         sig['routine_paid_service'] = True
+    if assessment.get('ai_brand_mismatch'):
+        codes = list(sig.get('signal_codes') or ())
+        if 'ai_brand_domain_mismatch' not in codes:
+            codes.append('ai_brand_domain_mismatch')
+        sig['signal_codes'] = codes
     if evidence:
         sig['hits'] = [*evidence, *sig['hits']]
         if sig['floor'] == 'safe':
@@ -752,7 +812,7 @@ def should_escalate(*, msg, facts: dict, verdict, auth: dict, history_hits: int,
     if personal_score is not None:
         score = personal_score
     asks = getattr(verdict, "asks_for", None) or {}
-    claimed_org = (getattr(verdict, "claimed_org", "") or "").strip()
+    claimed_org = _clean_claimed_org(verdict)
     referral_pitch = bool(asks.get("third_party_referral"))
     freemail_org = bool(claimed_org and facts.get("freemail"))
     if score == 0 and not referral_pitch and not freemail_org:

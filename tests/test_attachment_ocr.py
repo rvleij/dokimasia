@@ -1,6 +1,7 @@
 """Offline Tesseract OCR sandbox tests (worker, sandbox env, channel schema, findings, retention)."""
 from __future__ import annotations
 
+import base64
 from email.message import EmailMessage
 import json
 import os
@@ -441,6 +442,156 @@ class RealSandboxOcrTests(unittest.TestCase):
             or any(h == "example.org" for h in list(pdf_res.get("ocr_hosts") or ())),
             pdf_res,
         )
+
+
+class HtmlDataImageOcrTests(unittest.TestCase):
+    @staticmethod
+    def _html_mail(html_body: str, *, extra_images: tuple[bytes, ...] = ()) -> EmailMessage:
+        msg = EmailMessage()
+        msg["From"] = "Service <billing@sender.example>"
+        msg["To"] = "alice@example.org"
+        msg["Subject"] = "Factuur"
+        msg.set_content("Zie de HTML-weergave.")
+        msg.add_alternative(html_body, subtype="html")
+        for idx, raw in enumerate(extra_images):
+            msg.add_attachment(raw, maintype="image", subtype="png", filename=f"att{idx}.png")
+        return msg
+
+    def test_extracts_img_png_and_css_jpeg_with_long_html_no_word_gate(self):
+        png_bytes = b"\x89PNG\r\n\x1a\n" + (b"P" * 700)
+        jpg_bytes = b"\xff\xd8\xff\xe0" + (b"J" * 700)
+        png_b64 = base64.b64encode(png_bytes).decode("ascii")
+        jpg_b64 = base64.b64encode(jpg_bytes).decode("ascii")
+        long_filler = " ".join(["welkom"] * 300)
+        html = (
+            f"<html><head><style>.tr{{\u0130:1}}.hero{{background-image:url('data:image/jpeg;base64,{jpg_b64}')}}</style></head>"
+            f"<body><p>{long_filler}</p>"
+            f"<img src=\"data:image/png;base64,{png_b64}\" alt=\"factuur\">"
+            f"</body></html>"
+        )
+        msg = self._html_mail(html)
+        calls: list[tuple[str, bytes]] = []
+
+        def fake_extract(kind: str, data: bytes):
+            calls.append((kind, data))
+            if kind == "png":
+                return {
+                    "status": "ok",
+                    "text": "",
+                    "qr_hosts": ["qr-inline.example"],
+                    "ocr_text": f"Totaal 120.00 {VALID_IBAN}",
+                    "ocr_hosts": ["ocr-inline.example"],
+                    "ocr_used": True,
+                }
+            return {
+                "status": "ok",
+                "text": "",
+                "ocr_text": "Bel direct +31612345678",
+                "ocr_hosts": ["css-inline.example"],
+                "ocr_used": True,
+            }
+
+        with patch.dict(os.environ, {"DOKIMASIA_ATTACHMENT_EXTRACTION": "1"}), \
+             patch.object(channel, "extract_external", side_effect=fake_extract):
+            accounts, coverage, qr_hosts, findings = at.inspect_attachments(msg)
+
+        self.assertEqual(coverage, [])
+        self.assertEqual([(k, len(d)) for k, d in calls], [("jpeg", len(jpg_bytes)), ("png", len(png_bytes))])
+        self.assertEqual(qr_hosts, ["qr-inline.example"])
+        self.assertEqual(len(accounts), 1)
+        self.assertEqual(accounts[0]["iban"], VALID_IBAN)
+        self.assertTrue(accounts[0]["attachment"].get("inline_data_uri"))
+        self.assertTrue(findings["ocr_used"])
+        self.assertEqual(findings["ocr_link_hosts"], ["css-inline.example", "ocr-inline.example"])
+        self.assertIn(VALID_IBAN, findings["ocr_text_excerpt"])
+
+    def test_inline_svg_active_content_and_links_extracted(self):
+        svg_raw = b'<svg xmlns="http://www.w3.org/2000/svg"><a href="https://svg-evil.example/pay"/></svg>'
+        svg_b64 = base64.b64encode(svg_raw).decode("ascii")
+        html = f'<html><body><div style="background: url(data:image/svg+xml;base64,{svg_b64})"></div></body></html>'
+        msg = self._html_mail(html)
+
+        with patch.dict(os.environ, {"DOKIMASIA_ATTACHMENT_EXTRACTION": "1"}), \
+             patch.object(channel, "extract_external", return_value={
+                 "status": "active_content",
+                 "text": "",
+                 "link_hosts": ["svg-evil.example"],
+                 "active_reasons": ["svg_script"],
+             }) as m_ext:
+            accounts, coverage, qr_hosts, findings = at.inspect_attachments(msg)
+
+        self.assertEqual(m_ext.call_count, 1)
+        self.assertEqual(m_ext.call_args.args[0], "svg")
+        self.assertEqual(findings["svg_link_hosts"], ["svg-evil.example"])
+        self.assertEqual(findings["link_hosts"], ["svg-evil.example"])
+        self.assertEqual(findings["active_content"], [{"kind": "svg", "reasons": ["svg_script"]}])
+
+    def test_disabled_env_never_extracts_or_calls_sandbox(self):
+        png_bytes = b"\x89PNG\r\n\x1a\n" + (b"Z" * 700)
+        png_b64 = base64.b64encode(png_bytes).decode("ascii")
+        msg = self._html_mail(f'<html><body><img src="data:image/png;base64,{png_b64}"></body></html>')
+        with patch.dict(os.environ, {"DOKIMASIA_ATTACHMENT_EXTRACTION": "0"}), \
+             patch.object(channel, "extract_external") as m_ext:
+            accounts, coverage, qr_hosts, findings = at.inspect_attachments(msg)
+        m_ext.assert_not_called()
+        self.assertEqual((accounts, coverage, qr_hosts), ([], [], []))
+        self.assertNotIn("ocr_used", findings)
+
+    def test_dedup_tiny_pixel_skip_cap_and_malformed_data_uri(self):
+        tiny_png = b"\x89PNG\r\n\x1a\n" + (b"T" * 100)  # < MIN_QR_IMAGE_BYTES (512)
+        dup_png = b"\x89PNG\r\n\x1a\n" + (b"D" * 700)
+        imgs = [b"\x89PNG\r\n\x1a\n" + bytes([i + 10]) * 700 for i in range(6)]
+        tiny_b64 = base64.b64encode(tiny_png).decode("ascii")
+        dup_b64 = base64.b64encode(dup_png).decode("ascii")
+        tags = [
+            '<img src="data:image/png;base64,!!!NOT_BASE64!!!">',
+            '<img src="data:image/gif;base64,R0lGODlhAQABAIAAAAUEBAAAACwAAAAAAQABAAACAkQBADs=">',
+            f'<img src="data:image/png;base64,{tiny_b64}">',
+            f'<img src="data:image/png;base64,{dup_b64}">',
+        ]
+        for raw in imgs:
+            tags.append(f'<img src="data:image/png;base64,{base64.b64encode(raw).decode("ascii")}">')
+        msg = self._html_mail("<html><body>" + "".join(tags) + "</body></html>", extra_images=(dup_png,))
+        seen_datas: list[bytes] = []
+
+        def fake_ext(_kind, data):
+            seen_datas.append(data)
+            return {"status": "ok", "text": "", "ocr_text": "", "ocr_used": False}
+
+        with patch.dict(os.environ, {"DOKIMASIA_ATTACHMENT_EXTRACTION": "1"}), \
+             patch.object(channel, "extract_external", side_effect=fake_ext):
+            at.inspect_attachments(msg)
+
+        # 1) HTML comes before add_attachment(dup_png): inline scans dup_png + 3 distinct inline images (=4),
+        #    and trailing MIME att0.png (dup_png) is skipped via seen_img_hashes.
+        self.assertEqual(len(seen_datas), at.MAX_INLINE_DATA_IMAGES)
+        self.assertEqual(seen_datas, [dup_png, *imgs[: at.MAX_INLINE_DATA_IMAGES - 1]])
+
+        # 2) When MIME att0.png (dup_png) precedes HTML, duplicate inline dup_png does NOT consume an inline slot,
+        #    so all MAX_INLINE_DATA_IMAGES (4) distinct inline PNGs are still extracted (=5 total calls).
+        mime_first = EmailMessage()
+        mime_first["From"] = "Service <billing@sender.example>"
+        mime_first["To"] = "alice@example.org"
+        mime_first["Subject"] = "Factuur"
+        mime_first.make_mixed()
+        mime_first.attach(EmailMessage())
+        mime_first.get_payload()[0].add_attachment(dup_png, maintype="image", subtype="png", filename="att0.png")
+        html_part = EmailMessage()
+        html_part.set_content("<html><body>" + "".join(tags) + "</body></html>", subtype="html")
+        mime_first.attach(html_part)
+        seen_mime_first: list[bytes] = []
+
+        def fake_ext2(_kind, data):
+            seen_mime_first.append(data)
+            return {"status": "ok", "text": "", "ocr_text": "", "ocr_used": False}
+
+        with patch.dict(os.environ, {"DOKIMASIA_ATTACHMENT_EXTRACTION": "1"}), \
+             patch.object(channel, "extract_external", side_effect=fake_ext2):
+            at.inspect_attachments(mime_first)
+
+        self.assertEqual(len(seen_mime_first), 1 + at.MAX_INLINE_DATA_IMAGES)
+        self.assertEqual(seen_mime_first[0], dup_png)
+        self.assertEqual(seen_mime_first[1:], imgs[: at.MAX_INLINE_DATA_IMAGES])
 
 
 if __name__ == "__main__":

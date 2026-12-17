@@ -440,10 +440,14 @@ def _normalize_search_results(provider: str, payload: Any) -> list[dict[str, str
         r_url = str(item.get("url") or "").strip()
         if not r_url:
             continue
-        parsed = urlsplit(r_url)
-        if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        try:
+            parsed = urlsplit(r_url)
+            raw_host = parsed.hostname
+        except ValueError:
             continue
-        host = parsed.hostname.strip().lower().rstrip(".")
+        if parsed.scheme.lower() not in ("http", "https") or not raw_host:
+            continue
+        host = raw_host.strip().lower().rstrip(".")
         reg = registrable_domain(host, include_private=False, require_known_suffix=True) or host
         title = _collapse_ws(str(item.get("title") or ""))[:160]
         snippet = _collapse_ws(
@@ -493,8 +497,13 @@ def search_web(
 
     if provider == "searxng":
         base_url = c["base_url"]
-        parsed_base = urlsplit(base_url) if base_url else None
-        if not parsed_base or parsed_base.scheme.lower() not in ("http", "https") or not parsed_base.hostname:
+        try:
+            parsed_base = urlsplit(base_url) if base_url else None
+            base_host = parsed_base.hostname if parsed_base else None
+        except ValueError:
+            parsed_base = None
+            base_host = None
+        if not parsed_base or parsed_base.scheme.lower() not in ("http", "https") or not base_host:
             return {"ok": False, "reason": "missing_base_url", "results": []}
         method = "GET"
         url = f"{base_url.rstrip('/')}/search?q={quote_plus(clean_q)}&format=json"
@@ -605,7 +614,11 @@ def _validate_canonical_url(url: str, expected_reg_domain: str) -> tuple[bool, s
     if not s or any(ch in s for ch in ("\r", "\n", "\x00", "\t", " ")):
         return False, "invalid_url", "", "", ""
 
-    parsed = urlsplit(s)
+    try:
+        parsed = urlsplit(s)
+        raw_host = parsed.hostname
+    except ValueError:
+        return False, "invalid_url", "", "", ""
     if parsed.scheme.lower() != "https":
         return False, "non_https", "", "", ""
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
@@ -623,7 +636,7 @@ def _validate_canonical_url(url: str, expected_reg_domain: str) -> tuple[bool, s
     if "[" in parsed.netloc or "]" in parsed.netloc:
         return False, "ip_literal_not_allowed", "", "", ""
 
-    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    host = (raw_host or "").strip().lower().rstrip(".")
     if not host:
         return False, "missing_host", "", "", ""
     try:

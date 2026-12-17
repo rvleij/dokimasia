@@ -47,6 +47,7 @@ SIGNAL_LABELS = {
     'flood_buried_alert_candidate': 'Beveiligings-/bankmelding tijdens mailvloed',
     'ocr_lookalike_domain': 'Lookalike-domein in afbeelding (OCR)',
     'ocr_link_host': 'Externe link in afbeelding (OCR)',
+    'ai_brand_domain_mismatch': 'AI merk-/domeinmismatch',
 }
 
 FEED_LABELS = {

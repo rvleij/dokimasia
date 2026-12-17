@@ -1781,6 +1781,7 @@ def build_investigator_initial_prompt(
     doubt_reasons: list[str] | None = None,
     allowed_domains: set[str] | None = None,
     max_body_chars: int = 4000,
+    ocr_excerpt: str = "",
 ) -> str:
     """Build compact initial investigation dossier with nonce-framed untrusted body."""
     f = facts or {}
@@ -1832,6 +1833,13 @@ def build_investigator_initial_prompt(
         "attachments_count": len(attachments or ()),
         "queryable_domains": sorted(allowed_domains or set())[:20],
     }
+    if verdict_obj is not None:
+        co = str(getattr(verdict_obj, "claimed_org", "") or "").strip()
+        sbf = str(getattr(verdict_obj, "sender_brand_fit", "unknown") or "unknown").strip().lower()
+        if co:
+            meta_summary["claimed_org"] = imap_context.strip_invisible_text(co)[:120]
+        if sbf and sbf != "unknown":
+            meta_summary["sender_brand_fit"] = sbf
     if sig.get("link_host_enrichment"):
         meta_summary["link_host_cname_context"] = {
             "informational_only": True,
@@ -1839,12 +1847,26 @@ def build_investigator_initial_prompt(
             "hosts": list(sig.get("link_host_enrichment") or ())[:2],
         }
 
-    untrusted_payload = (
+    clean_ocr = ""
+    if ocr_excerpt:
+        clean_ocr = imap_context.strip_invisible_text(str(ocr_excerpt))
+        for _tok in ("<UNTRUSTED_EMAIL_", "</UNTRUSTED_EMAIL_", "<MAIL>", "</MAIL>", "[/MAILTEKST]"):
+            clean_ocr = clean_ocr.replace(_tok, "")
+        clean_ocr = clean_ocr.strip()[:2000].strip()
+
+    ocr_section = f"\n[OCR_EXCERPT]\n{clean_ocr}" if clean_ocr else ""
+    prefix_budget = max(500, int(max_body_chars) + 1500)
+    email_prefix = (
         f"[LINKS]\n{link_lines}\n"
         f"[ATTACHMENTS]\n{att_lines}\n"
         f"[BODY]\n{body or ''}"
+    )[:prefix_budget]
+    untrusted_payload = f"{email_prefix}{ocr_section}"
+    wrapped_email = _wrap_untrusted_email(
+        untrusted_payload,
+        nonce,
+        max_chars=prefix_budget + (len(ocr_section) + 256 if ocr_section else 0),
     )
-    wrapped_email = _wrap_untrusted_email(untrusted_payload, nonce, max_chars=max_body_chars + 1500)
     return (
         "[PHASE_1_DOSSIER]\n"
         + json.dumps(meta_summary, ensure_ascii=False, indent=2)
@@ -2152,6 +2174,7 @@ def run_investigation(
     max_steps: int | None = None,
     wall_clock_s: float | None = None,
     lang: str | None = None,
+    ocr_excerpt: str = "",
 ) -> dict[str, Any]:
     """Run the bounded multi-step investigator loop and apply `verify_evidence_contract`."""
     t0 = time.monotonic()
@@ -2257,6 +2280,7 @@ def run_investigation(
         doubt_reasons=doubt_reasons,
         allowed_domains=belt.allowed_domains,
         max_body_chars=min(int(getattr(llm_cfg, "max_body_chars", 6000) or 6000), 16000),
+        ocr_excerpt=ocr_excerpt,
     )
 
     messages: list[dict[str, str]] = [

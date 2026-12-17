@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import json
 import os
 import pathlib
 import re
@@ -168,6 +169,71 @@ def check_baseline(conn) -> tuple[bool, str]:
                   f"cursor_age={age_h:.1f}h")
 
 
+_SAFE_ERR_TYPE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,40}\Z")
+
+
+def _resolve_in_container_health_file() -> pathlib.Path | None:
+    raw = os.environ.get("DOKIMASIA_DAEMON_HEALTH_FILE", "").strip()
+    if raw:
+        return pathlib.Path(raw)
+    try:
+        from . import instance as _instance
+        if not _instance.has_explicit_instance():
+            return None
+        inst = _instance.current_instance()
+        user = _active_user(inst)
+        norm = (user or "").strip().lower()
+        entry = inst.mailboxes.get(norm)
+        label = norm
+        if entry is None and "@" in norm:
+            label = inst.label_for(norm)
+            entry = inst.mailboxes.get(label)
+        candidates: list[pathlib.Path] = []
+        if entry is not None and entry.config:
+            candidates.append(inst.resolve_path(entry.config))
+        if _SAFE_LABEL_RE.fullmatch(label):
+            candidates.append(pathlib.Path(f"/config/{label}-pg.toml"))
+            candidates.append((inst.config_dir / f"{label}-pg.toml").resolve())
+        for path in candidates:
+            if not path.is_file():
+                continue
+            try:
+                with path.open("rb") as fh:
+                    parsed = tomllib.load(fh)
+            except (OSError, ValueError):
+                continue
+            if not isinstance(parsed, dict):
+                continue
+            db_cfg = parsed.get("db") if isinstance(parsed.get("db"), dict) else {}
+            hp = str(db_cfg.get("health_path", "") or "").strip()
+            if hp:
+                return pathlib.Path(hp)
+    except Exception:
+        return None
+    return None
+
+
+def _check_in_container_health_file() -> tuple[bool, str] | None:
+    path = _resolve_in_container_health_file()
+    if path is None or not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    try:
+        consec = int(data.get("consecutive_errors") or 0)
+    except (TypeError, ValueError):
+        consec = 0
+    if consec >= 3:
+        raw_err = str(data.get("last_error") or "").strip()
+        err = raw_err if _SAFE_ERR_TYPE_RE.fullmatch(raw_err) else "unknown"
+        return False, f"FAIL dry daemon: consecutive_errors={consec} ({err})"
+    return None
+
+
 def check_dry_daemon() -> tuple[bool, str]:
     """Dry-run daemon liveness (Fase F7): container running + last log line young.
 
@@ -176,9 +242,13 @@ def check_dry_daemon() -> tuple[bool, str]:
     proof. Two sources: DOKIMASIA_DRY_LOG_FILE (a log-file path, for environments
     without the docker socket and for tests) or `docker logs --timestamps` of
     DOKIMASIA_DRY_CONTAINER. From inside a container neither docker source
-    exists: `skip`, never a false failure.
+    exists: `skip`, never a false failure (unless an in-container health file
+    explicitly reports >= 3 consecutive cycle errors).
     """
     if os.environ.get("DOKIMASIA_HEALTH_IN_CONTAINER"):
+        in_container_err = _check_in_container_health_file()
+        if in_container_err is not None:
+            return in_container_err
         return True, "skip dry daemon: not observable from inside the container"
     if not os.environ.get("DOKIMASIA_DRY_LOG_FILE") and not os.environ.get("DOKIMASIA_DRY_CONTAINER"):
         from .watchdog import probe_all, startup_detail

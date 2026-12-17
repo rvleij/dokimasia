@@ -12,8 +12,9 @@ from collections.abc import Mapping
 from urllib.parse import unquote, urlparse
 
 from .features import (SHORTENERS, abused_saas_hosts, auth_summary, body_analysis, bulk_reason,
-                       extract_links, registrable_domain, reply_line, risky_attachments,
-                       rspamd_evidence, sender_facts, verified_apple_private_relay)
+                       clean_extracted_url, extract_links, registrable_domain, reply_line,
+                       risky_attachments, rspamd_evidence, safe_url_hostname, sender_facts,
+                       verified_apple_private_relay)
 
 from .baseline import (RAISING_DEVS, blocked_notice, human_blocked,
                        is_shared_sender_domain, own_domain_status, raising_devs,
@@ -186,10 +187,11 @@ def unwrapped_destinations(href: str, limit: int | None = 4) -> list[str]:
         if step == decoded:
             break
         decoded = step
-    own = (urlparse(href).hostname or "").lower()
+    own = safe_url_hostname(href)
     hosts: list[str] = []
-    for m in re.finditer(r"https?://([^/\s?#'\"<>]+)", decoded):
-        host = m.group(1).split("@")[-1].split(":")[0].strip(".").lower()
+    for m in re.finditer(r"https?://([^/\s?#'\"<>\\]+)", decoded):
+        auth_part = clean_extracted_url(m.group(1))
+        host = safe_url_hostname("https://" + auth_part)
         if host and host != own and host not in hosts:
             hosts.append(host)
     return hosts[:limit]
@@ -539,7 +541,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
     sender_owners = None
     links = extract_links(msg, max_links, include_plain=True)
     for link in links:
-        host = urlparse(link["href"]).hostname or ""
+        host = safe_url_hostname(link["href"])
         if not host:
             continue
         if "xn--" in host:
@@ -550,7 +552,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
 
         anchor = link["anchor"]
         if anchor.lower().startswith(("http://", "https://", "www.")):
-            ahost = urlparse(anchor if "//" in anchor else "http://" + anchor).hostname or ""
+            ahost = safe_url_hostname(anchor if "//" in anchor else "http://" + anchor)
             href_dom = registrable_domain(host)
             anchor_dom = registrable_domain(ahost) if ahost else ""
             if not anchor_dom:
@@ -689,7 +691,8 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
         signal_codes.add("virustotal_malicious")
         raise_to('suspicious', text)
         mark_hard(text)
-        credible_link |= any(urlparse(link['href']).hostname == vt['host'] for link in links)
+        vt_host = (vt.get("host") or "").strip(".").lower()
+        credible_link |= any(safe_url_hostname(link["href"]) == vt_host for link in links)
 
     risky = risky_attachments(msg)
     if risky:
@@ -791,7 +794,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
             signal_codes.add("own_domain_deviation")
         if raising and not suppressed:
             current_shape, intent = live_shape(msg, facts["from_addr"], facts["registrable_domain"])
-            hosts = link_hosts(urlparse(link["href"]).hostname for link in links)
+            hosts = link_hosts(safe_url_hostname(link["href"]) for link in links)
             observed = [DEV_TEXTS[k] for k in raising]
             reasons = []
             for kind in raising:
@@ -1210,8 +1213,8 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
             if not part.is_multipart() and part.get_filename() and "." in str(part.get_filename())
         })
         ext_link_present = bool(att_link_hosts_ext or qr_hosts_external or ocr_hosts_external or any(
-            (urlparse(str(l.get("href") or "")).hostname or "")
-            and registrable_domain(urlparse(str(l.get("href") or "")).hostname or "") != sender_reg
+            (h := safe_url_hostname(str(l.get("href") or "")))
+            and registrable_domain(h) != sender_reg
             for l in all_saas_links
             if isinstance(l, Mapping) and l.get("href")
         ))
@@ -1297,6 +1300,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
             "credible_link": credible_link}
     if vt_context: result['vt_context'] = vt_context
     if payment is not None: result['payment'] = payment
+    if is_own_auth: result['own_auth'] = True
     if verified_apple_relay: result['verified_apple_relay'] = True
     if qr_hosts_external: result['qr_hosts_external'] = qr_hosts_external
     if qr_hosts_first_party: result['qr_hosts_first_party'] = qr_hosts_first_party
@@ -1394,6 +1398,7 @@ CALIBRATION_SIGNAL_CODES = frozenset({
     "flood_buried_alert_candidate",
     "ocr_lookalike_domain",
     "ocr_link_host",
+    "ai_brand_domain_mismatch",
 })
 
 
