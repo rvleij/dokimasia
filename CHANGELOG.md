@@ -6,17 +6,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Sta
 
 ---
 
-## [Unreleased]
+## [2026.12.9] — OCR Timeout Alignment, Phase-1 Containment & Service Credential Isolation
 
 ### Changed
+- **Intake Bounds, Extraction Budgets & Localized Coverage (`dokimasia.features`, `dokimasia.imap_client`, `dokimasia.imap_context`, `dokimasia.attachment_text`, `dokimasia.attachment_channel`, `dokimasia.attachment_worker`, `dokimasia.catchup`, `dokimasia.main`, `dokimasia.portal_pages`, `dokimasia.i18n`, PR #103 / PR #108):**
+  - Bounds IMAP message fetch (`64 MiB` single PEEK), MIME structure (`512` nodes / `32` depth / `10s` CPU), decoded body (`16 MiB`), PDF pixmap render DPI, IMAP history `ContextBudget`, and catch-up slice yielding (`15s`), while gracefully clamping HTML nesting (`256`) and URL candidates (`8192`) so rules and LLM review still run.
+  - Shares a per-message `35s` deadline across attachment/OCR calls (`25s` channel, `18s` sandbox, `12s` per page, `15s` per PDF), validates extractor outputs strictly at the worker and socket boundary (including multi-page scanned PDF OCR timeouts), and surfaces genuine inspection gaps separately from risk in English, Dutch, and German without blocking behavioral learning or auto-clearing on benign attachment states or text-free images.
+- **Model Response Validation & Prompt Sanitization (`dokimasia.classify`, `dokimasia.investigator`, `dokimasia.investigator_worker`, `dokimasia.main`, PR #103 / PR #108):**
+  - Validates cloud and local chat responses (`2 MiB` read cap, `256 KiB` answer cap, no duplicate JSON keys or non-finite numbers, forged `evidence_refs` filtering) while supporting `<think>` blocks, single unambiguous JSON extraction, benign scalar/null handling, one retry on malformed model answer text, and deferred Investigator escalation when Phase-1 model output fails (with auto-clearing blocked on incomplete evidence).
+  - Strips invisible `Cf` characters and whitespace padding before truncating untrusted prompt fields.
+- **Per-Service Compose & Worker Credential Isolation (`compose.yaml`, `deploy/env/*`, `dokimasia.service_env`, `dokimasia.runner`, `dokimasia.init_cli`, `dokimasia.auto_update`, PR #103 / PR #108):**
+  - Scopes Docker Compose environment variables per service (`deploy/env/*` + `python3 -m dokimasia.service_env`) and filters per-mailbox worker secrets in `Runner.child_env()` (preserving the `DEEPINFRA_API_KEY` tactic-memory fallback when no dedicated relation key is set).
+  - Adds optional LAN/VPN host IP selection in `dokimasia.init_cli` for authenticated access while keeping loopback and SSO hosting defaults unchanged.
 
-- Mail processing limits MIME structure, body size, URL work, context reads and catch-up time. Attachment and OCR jobs share a per-message allowance. The portal shows inspection gaps separately from the threat verdict in English, Dutch and German.
-- Cloud and local chat responses pass through bounded field validation. Incomplete evidence blocks automatic clearance during review. Supported mailbox actions, inference providers and attachment activation stay the same.
-- The standard stack selects environment names per service. The setup wizard supports a specific LAN or VPN interface for authenticated access. Existing loopback and SSO installations keep their configuration.
+### Fixed
+- **OCR Timeout Alignment, Smooth Downscaling & Server Locking (`dokimasia.attachment_worker`, `dokimasia.attachment_server`, `dokimasia.attachment_text`, `dokimasia.attachment_channel`, PR #102 / PR #108, closes #82):**
+  - Aligns per-page (`12s`), per-PDF (`15s`), sandbox (`18s`), channel (`25s`), and per-message (`35s`) OCR/extraction timeouts, smoothly downscales oversized images before OCR, separates healthcheck probe locking from extraction locking, and surfaces OCR timeouts cleanly across Phase-1 and Investigator re-extraction.
 
 ### Upgrade
+- Use Docker Compose 2.24 or newer. [Prepare service variable names and validate the stack](docs/updating.md#service-environment-migration) before recreating services. A one-time host checkout update (`compose.yaml` + `deploy/env/*`) is required for the new service boundaries. No SQL migration or credential rotation is required.
 
-Use Compose 2.24 or newer. [Prepare service variable names and validate the stack](docs/updating.md#service-environment-migration) before the first restart. A host checkout update is required for the new service boundaries. No new SQL migration or credential rotation is required.
+---
 
 ## [2026.12.8] — Investigator Quarantine & Inline HTML OCR, Subject/Brand-Fit & German Pack, HTML Body & URL DoS Hardening
 
