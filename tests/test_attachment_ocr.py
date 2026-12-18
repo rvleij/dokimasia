@@ -780,10 +780,15 @@ class HtmlDataImageOcrTests(unittest.TestCase):
             extra_images=(png_bytes,),
         )
         msg_budget.add_attachment(pdf_bytes, maintype="application", subtype="pdf", filename="scan.pdf")
-        ticks = iter([100.0, 101.0, 140.0, 141.0])
+        # Exhaust the budget during the first request, independently of how
+        # often the client checks its deadline before decoding or dispatch.
+        def first_result(*args, **kwargs):
+            clock.return_value = 140.0
+            return {"status": "ok", "text": "", "ocr_used": False}
+
         with patch.dict(os.environ, {"DOKIMASIA_ATTACHMENT_EXTRACTION": "1"}), \
-             patch.object(at.time, "monotonic", side_effect=lambda: next(ticks, 150.0)), \
-             patch.object(channel, "extract_external", return_value={"status": "ok", "text": "", "ocr_used": False}) as m_ext:
+             patch.object(at.time, "monotonic", return_value=100.0) as clock, \
+             patch.object(channel, "extract_external", side_effect=first_result) as m_ext:
             _acc2, cov2, _qr2, find2 = at.inspect_attachments(msg_budget)
 
         self.assertEqual(m_ext.call_count, 1)

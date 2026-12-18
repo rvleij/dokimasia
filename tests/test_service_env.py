@@ -1,0 +1,152 @@
+"""Exercise the standard Compose entry point with disposable synthetic credentials."""
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import tempfile
+import unittest
+
+from dokimasia import init_cli, runner, service_env
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class ServiceEnvironmentTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.config = self.root / "config"
+        self.instance = self.config / "instance.toml"
+        self.first = self.config / "mailboxes/primary.toml"
+        init_cli.initialize_workspace(self.root, portal_host_ip="192.0.2.10")
+        self.env = self.root / ".env"
+
+    def customize(self):
+        second = self.first.with_name("second.toml")
+        second.write_text(self.first.read_text().replace("DOKIMASIA_IMAP_PW_PRIMARY", "SECOND_PASSWORD")
+                          .replace("OPENAI_API_KEY", "SECOND_CLOUD").replace("you@", "second@"))
+        with self.instance.open("a") as out:
+            out.write('\n[mailboxes.second]\naddress = "second@example.com"\nconfig = "/config/mailboxes/second.toml"\n')
+        with self.env.open("a") as out:
+            out.write("\nSECOND_PASSWORD=mail-marker\nSECOND_CLOUD=cloud-marker\nUNRELATED=private-marker\n")
+        return second
+
+    def test_existing_config_and_multiple_workers(self):
+        second = self.customize()
+        original = self.env.read_bytes()
+        service_env.prepare(self.config)
+        names = self.config / ".service-env/dokimasia"
+        stamp = names.stat().st_mtime_ns
+        service_env.prepare(self.config)
+        self.assertEqual(stamp, names.stat().st_mtime_ns)
+        self.assertEqual(self.env.read_bytes(), original)
+        self.assertEqual(names.stat().st_mode & 0o777, 0o600)
+        self.assertIn("SECOND_CLOUD", names.read_text().splitlines())
+        self.assertNotIn("marker", names.read_text())
+        env = dict.fromkeys(["SECOND_PASSWORD", "SECOND_CLOUD", "OPENAI_API_KEY",
+                             "DOKIMASIA_IMAP_PW_PRIMARY", "DOKIMASIA_CARD_SECRET"], "marker")
+        workers = runner.Runner([("primary", self.first), ("second", second)], instance_path=self.instance, env=env)
+        for label, own, other in [("primary", "OPENAI_API_KEY", "SECOND_PASSWORD"),
+                                  ("second", "SECOND_CLOUD", "DOKIMASIA_IMAP_PW_PRIMARY")]:
+            child = workers.child_env(label)
+            self.assertIn(own, child)
+            self.assertIn("DOKIMASIA_CARD_SECRET", child)
+            self.assertNotIn(other, child)
+
+    def test_tactic_memory_deepinfra_fallback_preserved_until_dedicated_key_set(self):
+        env_fallback = {
+            "OPENAI_API_KEY": "openai-marker",
+            "DOKIMASIA_IMAP_PW_PRIMARY": "imap-marker",
+            "DEEPINFRA_API_KEY": "deepinfra-embed-marker",
+        }
+        workers_fb = runner.Runner([("primary", self.first)], instance_path=self.instance, env=env_fallback)
+        self.assertEqual(workers_fb.child_env("primary").get("DEEPINFRA_API_KEY"), "deepinfra-embed-marker")
+
+        env_dedicated = dict(env_fallback, DOKIMASIA_RELATION_LIVE_KEY="dedicated-embed-marker")
+        workers_ded = runner.Runner([("primary", self.first)], instance_path=self.instance, env=env_dedicated)
+        self.assertNotIn("DEEPINFRA_API_KEY", workers_ded.child_env("primary"))
+        self.assertEqual(workers_ded.child_env("primary").get("DOKIMASIA_RELATION_LIVE_KEY"), "dedicated-embed-marker")
+
+    def test_reject_ambiguous_names_before_replacing_lists(self):
+        path = self.config / ".service-env/portal"
+        old = path.read_bytes()
+        self.instance.write_text(self.instance.read_text().replace("DOKIMASIA_PORTAL_PW_ADMIN", "PGPASSWORD"))
+        with self.assertRaises(ValueError):
+            service_env.prepare(self.config)
+        self.assertEqual(old, path.read_bytes())
+
+    def test_local_single_user_is_private(self):
+        local = self.root / "local"
+        init_cli.initialize_workspace(local, auth_mode="local_single_user")
+        self.assertIn("DOKIMASIA_PORTAL_BIND=127.0.0.1", (local / ".env").read_text())
+        self.assertEqual(len(service_env.load_instance(local / "config/instance.toml").portal.principals), 1)
+        with self.assertRaises(ValueError):
+            init_cli.initialize_workspace(self.root / "private", auth_mode="local_single_user",
+                                          portal_host_ip="192.0.2.10")
+
+    def test_updater_preflight_detects_stale_mapping_and_broad_overrides(self):
+        config = {"services": {"dokimasia": {"environment": {
+            "DOKIMASIA_IMAP_PW_PRIMARY": "marker", "OPENAI_API_KEY": "marker",
+            "SECOND_PASSWORD": "marker", "SECOND_CLOUD": "marker",
+        }}, "portal": {"environment": {
+            "DOKIMASIA_CARD_SECRET": "marker", "DOKIMASIA_CARDS_PGPASSWORD": "marker",
+            "DOKIMASIA_PORTAL_PW_ADMIN": "marker",
+        }}}}
+        service_env.validate_rendered(self.config, config)
+        self.customize()
+        with self.assertRaises(ValueError):
+            service_env.validate_rendered(self.config, config)
+        service_env.prepare(self.config)
+        service_env.validate_rendered(self.config, config)
+        config["services"]["portal"]["environment"]["SECOND_PASSWORD"] = "marker"
+        with self.assertRaises(ValueError):
+            service_env.validate_rendered(self.config, config)
+
+    @unittest.skipUnless(os.environ.get("COMPOSE_CLI"), "set COMPOSE_CLI to run Compose config")
+    def test_effective_compose_profiles_and_dedicated_portal_file(self):
+        self.customize()
+        service_env.prepare(self.config)
+        for dedicated in (False, True):
+            env = {"PATH": os.environ["PATH"], "HOME": str(self.root), "DOKIMASIA_CONFIG_DIR": str(self.config),
+                   "DOKIMASIA_OCR_LANGS": "eng+nld"}
+            if dedicated:
+                portal = self.root / ".env.portal"
+                portal.write_text("DOKIMASIA_PORTAL_PW_ADMIN=dedicated-marker\n"
+                                  "DOKIMASIA_CARDS_PGPASSWORD=cards-marker\nDOKIMASIA_CARD_SECRET=signing-marker\n")
+                env["DOKIMASIA_PORTAL_ENV_FILE"] = str(portal)
+            cmd = shlex.split(os.environ["COMPOSE_CLI"])
+            result = subprocess.run([*cmd, "--env-file", str(self.env), "-f", "compose.yaml",
+                                     "--profile", "attachments", "--profile", "operator",
+                                     "config", "--format", "json"], cwd=ROOT, env=env,
+                                    capture_output=True, check=True, timeout=30)
+            doc = json.loads(result.stdout)
+            service_env.validate_rendered(self.config, doc)
+            services = doc["services"]
+            for role, spec in services.items():
+                values = spec.get("environment", {})
+                self.assertNotIn("UNRELATED", values)
+                if role in {"ops", "dokimasia"}:
+                    self.assertTrue(values.get("SECOND_CLOUD") == "cloud-marker")
+                    self.assertTrue(values.get("SECOND_PASSWORD") == "mail-marker")
+                else:
+                    self.assertNotIn("SECOND_PASSWORD", values)
+                    self.assertNotIn("SECOND_CLOUD", values)
+                if role != "portal":
+                    self.assertNotIn("DOKIMASIA_PORTAL_PW_ADMIN", values)
+            portal = services["portal"]
+            self.assertEqual(portal["ports"][0]["host_ip"], "192.0.2.10")
+            self.assertEqual(portal["ports"][0]["published"], "8793")
+            self.assertTrue(portal["environment"]["DOKIMASIA_CARD_SECRET"])
+            self.assertEqual(portal["environment"]["DOKIMASIA_PORTAL_PW_ADMIN"] == "dedicated-marker", dedicated)
+            self.assertNotIn("PGPASSWORD", portal["environment"])
+            self.assertEqual(services["attachment-extractor"]["environment"], {"DOKIMASIA_OCR_LANGS": "eng+nld"})
+            for role in ("postgres", "migrate", "ops", "dokimasia", "attachment-extractor"):
+                self.assertFalse(services[role].get("ports"))
+            for role in ("portal", "ops", "dokimasia"):
+                mounts = {m["target"]: m for m in services[role]["volumes"]}
+                self.assertTrue(mounts["/config"]["read_only"])
+                self.assertNotIn("/var/run/docker.sock", mounts)
+                self.assertEqual(set(services[role]["networks"]), {"default"})
+            self.assertTrue(next(m for m in portal["volumes"] if m["target"] == "/state")["read_only"])

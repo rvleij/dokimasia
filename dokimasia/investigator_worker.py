@@ -139,6 +139,7 @@ def build_job_payload(
     mailbox_surprise: dict | None = None,
     ocr_link_hosts: list[str] | None = None,
     ocr_used: bool = False,
+    ocr_has_text: bool = False,
     ocr_timed_out: bool = False,
     source_folder: str = "",
 ) -> dict[str, Any]:
@@ -290,6 +291,8 @@ def build_job_payload(
         out["source_folder"] = clean_source
     if ocr_used:
         out["ocr_used"] = True
+    if ocr_has_text:
+        out["ocr_has_text"] = True
     if ocr_timed_out:
         out["ocr_timed_out"] = True
     return out
@@ -831,18 +834,37 @@ def process_one_job(
         msg = features.parse_message(raw)
         body = features.body_text(msg)
         ocr_excerpt = ""
+        ocr_recheck_failed = False
         if (payload.get("ocr_used") or payload.get("ocr_timed_out")) and os.environ.get("DOKIMASIA_ATTACHMENT_EXTRACTION") == "1":
             try:
                 from . import attachment_text as _att_text
                 _att_res = _att_text.inspect_attachments(msg)
                 if isinstance(_att_res, tuple) and len(_att_res) >= 4 and isinstance(_att_res[3], dict):
-                    ocr_excerpt = str(_att_res[3].get("ocr_text_excerpt") or "")[:2000]
+                    _att_cov = _att_res[1] if isinstance(_att_res[1], list) else ()
+                    _att_find = _att_res[3]
+                    ocr_excerpt = str(_att_find.get("ocr_text_excerpt") or "")[:2000]
+                    if _att_find.get("ocr_timed_out") or _att_find.get("budget_exceeded") or any(
+                        isinstance(r, dict) and r.get("status") in (
+                            "timeout", "ocr_timeout", "budget_exceeded", "limit",
+                            "invalid_output", "sandbox_failed", "sandbox_unavailable",
+                            "extractor_unavailable",
+                        )
+                        for r in _att_cov
+                    ):
+                        ocr_recheck_failed = True
             except Exception as exc:
                 log.debug("transient investigator OCR unavailable for job %s: %s", job_id, type(exc).__name__)
                 ocr_excerpt = ""
+                ocr_recheck_failed = True
+        elif payload.get("ocr_has_text") and os.environ.get("DOKIMASIA_ATTACHMENT_EXTRACTION") != "1":
+            ocr_recheck_failed = True
         facts = payload.get("facts") or {}
         auth = payload.get("auth") or {}
-        signals = payload.get("signals") or {}
+        signals = dict(payload.get("signals") or {})
+        if (payload.get("inspection_incomplete")
+                or ocr_recheck_failed
+                or (payload.get("ocr_has_text") and not ocr_excerpt)):
+            signals["inspection_incomplete"] = True
         verdict_obj = _rehydrate_verdict(payload.get("verdict"))
         decision_obj = _rehydrate_decision(payload.get("decision"))
 

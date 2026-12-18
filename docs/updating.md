@@ -24,6 +24,31 @@ This guide explains how to safely upgrade a Docker Compose Dokimasia deployment,
 
 ---
 
+## Service environment migration
+
+For the first upgrade, save the old revision, image references, configuration and backup as above. Leave the old services running while you update the checkout. Include [compose.yaml](../compose.yaml) and [deploy/env](../deploy/env). An image-only updater cannot replace files on the host. For automatic apply, perform this first host migration manually before resuming the existing schedule.
+
+1. Check `docker compose version`. The new stack uses [optional environment files](https://docs.docker.com/compose/how-tos/environment-variables/set-environment-variables/) and requires Compose 2.24 or newer. Keep the existing project name, profiles, overlays, network routes, volumes, provider URLs, login hashes and `DOKIMASIA_CARD_SECRET`. Keep worker and extractor on the same release. Leave extraction at its current setting.
+2. Keep the existing `.env`, mailbox TOML files, file references and optional dedicated `DOKIMASIA_PORTAL_ENV_FILE`. The dedicated file takes precedence for portal variables and must contain only portal settings. Keep the cards password available to migration and the signing key available to the worker and scheduler. Remove any override that imports the whole secrets file into an unrelated service.
+3. Run preparation and validation from the updated checkout as the deployment account. Use Python 3.12+ with the standard library. If your configuration lives elsewhere, export `DOKIMASIA_CONFIG_DIR` with its host path for both commands. For a nonstandard project environment file, supply [`--env-file`](https://docs.docker.com/compose/how-tos/environment-variables/variable-interpolation/) to **every** Compose command, including pull and up. Keep `DOKIMASIA_ENV_FILE` set to the same path for automatic apply. Check for shell variables overriding your file.
+
+```bash
+python3 -m dokimasia.service_env
+docker compose config --format json | python3 -m dokimasia.service_env --check
+```
+
+Use the same profiles and overrides you run in production for the check. For example, an existing attachment installation can run
+
+```bash
+DOKIMASIA_ATTACHMENT_EXTRACTION=1 docker compose --profile attachments config --format json | python3 -m dokimasia.service_env --check
+```
+
+**Stop before recreating services if either command fails.** Never save, print or paste the unfiltered Compose JSON. Check TOML paths, conflicting names, missing provider or IMAP variables, portal file contents and stale overrides. The deployment account and any apply updater must be able to read the project environment and generated lists. Fix ownership for the deployment account without making secrets world-readable. Run preparation again whenever you add a mailbox or change variable names. Repeating it preserves existing credentials and TOML.
+
+The generator writes variable names only into `config/.service-env/` with directory mode 0700 and file mode 0600. The fixed lists under `deploy/env/` cover the standard template. A custom installation needs the generated names as well. The updater checks the prepared standard project before changing images. Independent attested layouts must carry equivalent service mappings in their own deployment files and keep their existing integrity checks.
+
+After recreating services, check health, an ordinary synthetic message, an authorized portal decision and your existing notification route. Verify a known document if extraction is enabled. Check the [inspection status and release checks](processing-baseline.md). For [direct hosting](hosting-lan-session.md) keep the selected IP and port. For [SSO](hosting-reverse-proxy.md) verify the original URL, login and ACLs through the proxy. The default remains loopback until explicitly configured.
+
 ## Standard Upgrade Procedure (Prebuilt GHCR Images)
 
 ```bash
@@ -31,7 +56,11 @@ This guide explains how to safely upgrade a Docker Compose Dokimasia deployment,
 git fetch origin
 git pull --ff-only origin main
 
-# 2. Pull updated multi-arch images and restart
+# 2. Prepare and validate with the same options used for startup. Stop on failure.
+python3 -m dokimasia.service_env || exit 1
+docker compose config --format json | python3 -m dokimasia.service_env --check || exit 1
+
+# 3. Pull updated multi-arch images and restart
 #    The one-shot `migrate` service automatically applies any pending SQL migrations
 #    before `dokimasia`, `ops`, and `portal` start.
 docker compose pull
@@ -102,7 +131,7 @@ docker compose ps
 # 2. Confirm database migration status matches the running image
 docker compose run --rm migrate --verify
 
-# 3. Confirm portal health check returns 200 OK
+# 3. Use the actual host IP or proxy route for your portal
 curl -fsS http://127.0.0.1:8793/healthz
 
 # 4. Confirm ops scheduler healthcheck exits 0
@@ -144,6 +173,8 @@ All secrets stay inside `.env` (or `.env.portal`) and are never baked into conta
 ## Rollback Procedure
 
 ### Image / Code-Only Rollback (No Schema Changes)
+
+This wave adds no schema migration. For a full deployment rollback, restore the saved checkout, matching image references, overrides and original host binding together. Preserve volumes and credentials. Older Compose definitions may pass the entire project environment to services again. Verify access before reopening the portal and check the worker and extractor revisions. The generated name lists can remain in place.
 
 Set `DOKIMASIA_IMAGE_TAG=<previous-version>` in `.env` (or `git checkout "$(cat .last-known-good-sha)"`), then run:
 

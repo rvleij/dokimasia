@@ -128,6 +128,14 @@ def flood_banner(flood_rows) -> str:
     )
 
 
+def _inspection_labels(codes: set[str]) -> list[str]:
+    from . import i18n
+    return [i18n.t('portal.measured.' + key) for key in (
+        'inspection_limit', 'inspection_attachment', 'inspection_model',
+        'inspection_investigation', 'inspection_disabled',
+    ) if key in codes]
+
+
 def measured_v2_rows(measured: dict | None) -> list[tuple[str, str]]:
     """Build localized (label, html) Quick-Check rows for Behavioral Profiling v2 signals."""
     from . import i18n
@@ -135,6 +143,10 @@ def measured_v2_rows(measured: dict | None) -> list[tuple[str, str]]:
         return []
     codes = {str(c).strip() for c in (measured.get('signal_codes') or ()) if c}
     rows: list[tuple[str, str]] = []
+
+    labels = _inspection_labels(codes)
+    if labels:
+        rows.append((i18n.t('portal.measured.inspection'), escape(' · '.join(labels))))
 
     # 1. Callback phishing (TOAD) — never display raw phone numbers
     cb = measured.get('callback_phishing')
@@ -277,6 +289,7 @@ def _short_measured_line(measured: dict | None) -> str:
         return i18n.t('portal.measured.none')
     bits: list[str] = []
     codes = {str(c).strip() for c in (measured.get('signal_codes') or ()) if c}
+    bits.extend(_inspection_labels(codes))
     risk = measured.get('display_risk') or {}
     auth = risk.get('auth') or {}
     if any(auth.get(k) for k in ('spf', 'dkim', 'dmarc')):

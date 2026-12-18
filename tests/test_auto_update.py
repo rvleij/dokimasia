@@ -1352,6 +1352,32 @@ class ComposeUpdateTests(AutoUpdateTestBase):
             svcs["migrate"] = {"image": f"ghcr.io/rvleij/dokimasia:{tag}"}
         return json.dumps({"services": svcs})
 
+    def test_legacy_host_environment_blocks_update_before_pull(self):
+        def fake_run(cmd, **kwargs):
+            if cmd[:2] == ["docker", "ps"]:
+                return _completed(cmd, stdout="cid-app\n")
+            if cmd[:2] == ["docker", "inspect"]:
+                return _completed(cmd, stdout=json.dumps([{
+                    "Id": "cid-app", "Image": DIGEST_AMD64,
+                    "Config": {"Labels": {"com.docker.compose.service": "dokimasia"}},
+                }]))
+            if "config" in cmd and "--format" in cmd:
+                self.assertIn("--env-file", cmd)
+                doc = json.loads(self._compose_config_json())
+                doc["services"]["portal"] = {"environment": {"PGPASSWORD": "test-marker"}}
+                return _completed(cmd, stdout=json.dumps(doc))
+            raise AssertionError("unexpected command after preflight")
+
+        with mock.patch.dict(os.environ, {"DOKIMASIA_ENV_FILE": ".env.custom"}), \
+                mock.patch("dokimasia.auto_update._run_cmd", side_effect=fake_run):
+            with self.assertRaisesRegex(au.MisconfiguredError, "Update host Compose"):
+                au.apply_compose_update(
+                    target_sha=SHA_B, target_version="2026.5.2", channel="releases",
+                    compose_project="dokimasia", compose_wd="/srv/dokimasia",
+                    compose_files=["/srv/dokimasia/compose.yaml"],
+                    cfg=inst.AutoUpdateCfg(enabled=True, channel="releases", mode="apply"),
+                )
+
     def test_tag_pin_guard_and_missing_migrate(self):
         cfg = inst.AutoUpdateCfg(enabled=True, channel="releases", mode="apply")
         for bad_tag, include_migrate in (("v2026.5.0", True), ("edge", True), ("latest", False)):

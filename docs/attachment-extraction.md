@@ -29,6 +29,21 @@ Supported inspection inside the offline sandbox:
 
 Legacy binary Office formats (`.doc`/`.xls`/`.ppt`), dynamic VM execution, and encrypted payloads are not parsed. IBANs extracted from attachments or OCR pass the same checksum and verified-sender-anchor rules as body IBANs, never creating automatic trust anchors passively.
 
+### Extraction limits
+
+The [attachment reader](../dokimasia/attachment_text.py) applies these limits automatically when extraction is enabled. Existing installations keep their activation settings.
+
+| Scope | Limit |
+|---|---|
+| Input per extraction pass | 4 MiB per file and 8 MiB total across documents, MIME images and embedded HTML images |
+| Item counts | Up to eight documents and eight images, including up to four HTML data images within the image count |
+| Inline image discovery | 10 MiB of decoded HTML across body parts, with image deduplication |
+| Time | 35 seconds shared across the pass. Each socket request has at most 25 seconds or the remaining time. The sandbox allows 18 seconds |
+| Office Open XML | Up to 1,000 archive entries, 16 MiB declared expanded size in total, 2 MiB per entry and 10,000 inspected XML nodes per file |
+| Extractor response | 650,000 bytes per result, with status, text, host lists and active content findings validated at the worker and socket boundaries |
+
+When time or space runs out, Dokimasia keeps findings already collected. Check **Inspection coverage** in the message details for limits or incomplete attachment inspection. Review affected documents through your usual independent verification process. If many ordinary documents show gaps, check extractor health and verify that the worker and extractor are on the same release. A disabled label records the configured choice.
+
 ### AppArmor & Unprivileged User Namespaces (Ubuntu 24.04+)
 
 On Linux hosts with `kernel.apparmor_restrict_unprivileged_userns=1` (default on Ubuntu 24.04+), Docker's default `apparmor=docker-default` policy blocks `bubblewrap` (`bwrap --unshare-all`) from creating its inner unprivileged namespace, causing extractor healthchecks to fail or return sandbox errors. Verify host behavior directly rather than assuming nested `bwrap` works under defaults; see [`docs/getting-started.md`](getting-started.md) for the scoped `compose.attachments-apparmor.yaml` override (keeping `no-new-privileges:true`, custom seccomp, `cap_drop: [ALL]`, `read_only: true`, and `network_mode: none` enforced).
@@ -50,7 +65,7 @@ To disable attachment extraction cleanly:
 
 ## Test Verification
 
-Unit and sandbox integration tests verify the offline extractor boundary:
+Run `python3 -m unittest tests.test_extraction_budgets` for portable checks of limits and result validation. Run the following integration tests on Linux with the deployed extractor socket and client restrictions. Confirm that the relevant checks ran, since missing prerequisites can cause skips.
 
 ```bash
 python3 -m unittest \

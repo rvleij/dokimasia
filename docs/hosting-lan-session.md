@@ -2,6 +2,18 @@
 
 `basic_session` provides built-in password authentication backed by `scrypt` password hashing and signed `HttpOnly` session cookies — no external identity provider (Authentik/Authelia) required.
 
+## Choose a host interface
+
+For a new deployment, supply the Docker host's actual LAN or VPN address. For example, on a private encrypted VPN you could run
+
+```bash
+python3 -m dokimasia.init_cli --portal-host-ip 192.168.1.50 --public-url http://192.168.1.50:8793
+```
+
+For an existing installation set `DOKIMASIA_PORTAL_HOST_IP=192.168.1.50` in `.env`, keep `DOKIMASIA_PORTAL_PORT` at the intended host port and set `[instance].public_url` accordingly. Set IPv6 host addresses in brackets in `.env`. The container listener uses `DOKIMASIA_PORTAL_BIND` and internal port 8793. Review any existing `ports` overrides to avoid duplicate publications. Restrict access to trusted clients and use HTTPS outside an encrypted tunnel. Keep `local_single_user` on loopback.
+
+After editing principal names, [prepare and check the service configuration](updating.md#service-environment-migration), then run `docker compose up -d`. From another device check the configured URL, sign in, open a permitted mailbox, check a signed link and log out.
+
 ## 1. Generate `scrypt` Password Hashes
 
 Never place plaintext passwords or hashes inside `instance.toml`. Generate password hashes using Dokimasia's password-hashing helper and place them in your `chmod 600` secrets file:

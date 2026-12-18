@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import ipaddress
 import json
 import os
 import pathlib
@@ -118,6 +119,8 @@ def _render_instance_toml(
             f"login = {_toml_str(portal_login)}\n"
             'mailboxes = ["primary"]\n'
         )
+    elif auth_mode == "local_single_user":
+        principal_block = '\n[portal.principals.admin]\nmailboxes = ["primary"]\n'
     elif auth_mode == "forward_auth":
         principal_block = (
             "\n[portal.forward_auth]\n"
@@ -282,6 +285,7 @@ def initialize_workspace(
     notify_backend: str = "none",
     mode: str = "dark",
     public_url: str = "",
+    portal_host_ip: str = "127.0.0.1",
     imap_password: str = "replace-with-your-imap-app-password",
     llm_api_key: str = "replace-with-your-llm-api-key",
     force: bool = False,
@@ -306,6 +310,11 @@ def initialize_workspace(
     if mode not in ("dark", "flag_only", "move"):
         raise ValueError(f"invalid actions mode {mode!r}; choose dark, flag_only, or move")
 
+    host_ip = ipaddress.ip_address(portal_host_ip)
+    if auth_mode == "local_single_user" and not host_ip.is_loopback:
+        raise ValueError("local_single_user requires a loopback host address")
+    if host_ip.is_unspecified or host_ip.is_multicast or getattr(host_ip, "scope_id", None):
+        raise ValueError("choose a single local interface address")
     preset = _PROVIDER_PRESETS[provider]
     resolved_imap_host = imap_host.strip() or preset["imap_host"]
     resolved_authserv = authserv_id.strip() or preset["authserv_id"]
@@ -373,6 +382,12 @@ def initialize_workspace(
         llm_api_key=llm_api_key,
     )
 
+    published = f"[{host_ip}]" if host_ip.version == 6 else str(host_ip)
+    env_text += f"\nDOKIMASIA_PORTAL_HOST_IP={published}\n"
+    if auth_mode == "local_single_user":
+        env_text += "DOKIMASIA_PORTAL_BIND=127.0.0.1\n"
+    elif auth_mode == "forward_auth":
+        env_text += "# Set this to the identity supplied by your trusted proxy.\nDOKIMASIA_PORTAL_SUBJECT_ADMIN=\n"
     instance_path.write_text(instance_toml, encoding="utf-8")
     os.chmod(instance_path, 0o644)
     mailbox_path.write_text(mailbox_toml, encoding="utf-8")
@@ -381,6 +396,8 @@ def initialize_workspace(
 
     # Validate generated instance.toml fail-closed immediately.
     load_instance(instance_path)
+    from .service_env import prepare
+    prepare(config_dir)
 
     return {
         "ok": True,
@@ -416,6 +433,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--llm-base-url", default="https://api.openai.com/v1")
     ap.add_argument("--llm-model", default="gpt-4o-mini")
     ap.add_argument("--auth-mode", default="basic_session", choices=SUPPORTED_AUTH_MODES)
+    ap.add_argument("--portal-host-ip", default="127.0.0.1",
+                    help="Docker host interface for authenticated access (LAN, VPN or loopback)")
     ap.add_argument("--portal-login", default="admin")
     ap.add_argument("--portal-password", default="")
     ap.add_argument("--notify-backend", default="none", choices=SUPPORTED_NOTIFY_BACKENDS)
@@ -452,6 +471,7 @@ def main(argv: list[str] | None = None) -> int:
         llm_model = _prompt("LLM model name", llm_model)
         auth_mode = _prompt(f"Portal auth mode ({'/'.join(SUPPORTED_AUTH_MODES)})", auth_mode)
         if auth_mode == "basic_session":
+            args.portal_host_ip = _prompt("Portal host IP (loopback or a LAN/VPN address)", args.portal_host_ip)
             portal_login = _prompt("Portal admin login", portal_login)
             if not portal_password:
                 entered = getpass.getpass("Portal admin password (leave blank to auto-generate): ")
@@ -459,7 +479,7 @@ def main(argv: list[str] | None = None) -> int:
         elif auth_mode == "tailscale":
             portal_login = _prompt("Tailscale user login (e.g. user@example.com)", email)
         notify_backend = _prompt(f"Notification backend ({'/'.join(SUPPORTED_NOTIFY_BACKENDS)})", notify_backend)
-        if auth_mode in ("tailscale", "forward_auth"):
+        if auth_mode in ("tailscale", "forward_auth", "basic_session"):
             public_url = _prompt("Public portal URL (optional, e.g. https://dokimasia.tailnet.ts.net)", public_url)
 
     try:
@@ -481,6 +501,7 @@ def main(argv: list[str] | None = None) -> int:
             notify_backend=notify_backend,
             mode=args.mode,
             public_url=public_url,
+            portal_host_ip=args.portal_host_ip,
             force=args.force,
         )
     except Exception as exc:
@@ -501,9 +522,15 @@ def main(argv: list[str] | None = None) -> int:
             print(f"\nGenerated one-time portal admin password (save it now): {once_pw}")
         print("\nNext steps:")
         print("  1. Set DOKIMASIA_IMAP_PW_PRIMARY and OPENAI_API_KEY inside .env")
+        if auth_mode == "forward_auth":
+            print("     Set DOKIMASIA_PORTAL_SUBJECT_ADMIN and configure the trusted proxy in instance.toml.")
+        elif auth_mode in ("local_single_user", "tailscale"):
+            print("     Preserve a loopback peer using your host network override. See docs/hosting-lan-session.md.")
         print("  2. Start Dokimasia (database bootstrap & migrations run automatically):")
         print("       docker compose up -d")
-        print("  3. Open http://127.0.0.1:8793/ to verify verdicts in dark mode.")
+        if auth_mode != "disabled":
+            host = f"[{args.portal_host_ip}]" if ":" in args.portal_host_ip else args.portal_host_ip
+            print(f"  3. Open {public_url or f'http://{host}:8793/'} to verify verdicts.")
     return 0
 
 

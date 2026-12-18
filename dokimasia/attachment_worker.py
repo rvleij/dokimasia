@@ -1068,6 +1068,12 @@ def _scan_pdf_active_content(doc, data: bytes) -> tuple[list[str], bool]:
     return sorted(reasons), broken_xref_table
 
 
+def _page_dpi(width, height):
+    """Preserve native 150 DPI for ordinary pages and bound large surfaces before rendering."""
+    longest = max(width, height)
+    return min(150, int(MAX_IMAGE_DIM * 72 / longest)) if 0 < longest < float('inf') else 0
+
+
 def extract(kind, data):
     if len(data) > MAX_INPUT:
         return {'status': 'limit'}
@@ -1129,7 +1135,7 @@ def extract(kind, data):
             ocr_deadline: float | None = None
             for idx, page in enumerate(doc):
                 text = page.get_text()
-                size += len(text)
+                size += len(text) + int(bool(chunks))
                 if size > MAX_TEXT:
                     return {'status': 'limit'}
                 chunks.append(text)
@@ -1165,7 +1171,8 @@ def extract(kind, data):
                 )
                 if need_qr or need_ocr:
                     try:
-                        pix = page.get_pixmap(dpi=150, colorspace=pymupdf.csGRAY, alpha=False)
+                        dpi = _page_dpi(page.rect.width, page.rect.height)
+                        pix = page.get_pixmap(dpi=dpi, colorspace=pymupdf.csGRAY, alpha=False) if dpi else None
                     except Exception:
                         pix = None
                     if pix is not None:
@@ -1207,9 +1214,10 @@ def extract(kind, data):
             ocr_hosts = _extract_http_hosts(ocr_text)[:MAX_OCR_HOSTS] if ocr_text else []
             link_hosts = sorted(link_hosts_set)[:MAX_LINK_HOSTS]
             has_content = bool(text.strip() or ocr_text or qr_hosts or link_hosts)
+            status = 'ok' if has_content else ('timeout' if ocr_timed_out else 'no_text')
             out = {
-                'status': 'ok' if has_content else ('timeout' if ocr_timed_out else 'no_text'),
-                'text': text,
+                'status': status,
+                'text': '' if status == 'timeout' else text,
             }
             if qr_hosts:
                 out['qr_hosts'] = qr_hosts

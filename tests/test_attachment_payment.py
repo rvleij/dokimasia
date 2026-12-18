@@ -92,13 +92,16 @@ class AttachmentPayment(unittest.TestCase):
     def inspect(self, text, cfg=None):
         return run(self.s, cfg or config(), mail(pdf(text)).as_bytes())
 
-    def test_pdf_only_new_iban_reviews_and_escalates(self):
+    def test_pdf_only_new_iban_flags_and_alerts_immediately(self):
         require_extractor_socket(self)
         self.anchor(); result = self.inspect('Factuur rekening ' + NEW_IBAN)
         self.assertEqual(result['signals']['floor'], 'review')
         self.assertEqual(result['action'], 'flag_only')
-        self.assertEqual(len(self.s.pending_escalations()), 1)
-        self.assertEqual(len(self.s.pending_alerts()), 1)
+        # As for body payment deviations, the immediate alert is the warning.
+        self.assertEqual(self.s.pending_escalations(), [])
+        alerts = self.s.pending_alerts()
+        self.assertEqual(len(alerts), 1)
+        self.assertIn('IBAN', alerts[0]['text'])
         self.assertEqual(result['signals']['payment']['source'], 'received_attachment')
         self.assertEqual(result['signals']['payment']['unknown_accounts'], [NEW_IBAN])
         self.assertTrue(any(c[0] == 'FLAG' for c in result['imap']))
@@ -116,19 +119,27 @@ class AttachmentPayment(unittest.TestCase):
         self.assertNotIn('amount_cents', evidence['accounts'][0])
         self.assertNotIn('due_date', evidence['accounts'][0])
 
-    def test_invalid_and_active_pdf_log_without_raise(self):
+    def test_invalid_pdf_reports_gap_and_active_pdf_keeps_hard_warning(self):
         require_extractor_socket(self)
         self.anchor()
         with pymupdf.open(stream=pdf(NEW_IBAN), filetype='pdf') as d:
             d.xref_set_key(d.pdf_catalog(), 'OpenAction', '<< /S /JavaScript /JS (app.alert) >>')
             active = d.tobytes()
-        for uid, data in enumerate((b'broken pdf', active), 1):
-            with self.subTest(uid=uid), self.assertLogs('dokimasia', level='WARNING') as logs:
-                result = run(self.s, config(), mail(data, mid=f'<TEST-invalid-{uid}@test>').as_bytes(), uid=uid)
-            self.assertFalse(result['signals']['payment']['changed'])
-            self.assertEqual(result['signals']['floor'], 'safe')
-            self.assertIn('coverage incomplete', ' '.join(logs.output))
-            self.assertNotIn(NEW_IBAN, ' '.join(logs.output))
+        cases = ((b'broken pdf', 'safe', 'none'), (active, 'suspicious', 'flag_and_move'))
+        for uid, (data, floor, action) in enumerate(cases, 1):
+            with self.subTest(uid=uid):
+                with self.assertLogs('dokimasia', level='WARNING') as logs:
+                    result = run(self.s, config(), mail(data, mid=f'<TEST-invalid-{uid}@test>').as_bytes(), uid=uid)
+                signals = result['signals']
+                self.assertFalse(signals['payment']['changed'])
+                self.assertEqual(signals['floor'], floor)
+                self.assertEqual(result['action'], action)
+                self.assertEqual(signals['hard'], floor == 'suspicious')
+                self.assertEqual('weaponized_attachment_active_content' in signals['signal_codes'],
+                                 floor == 'suspicious')
+                self.assertIn('coverage incomplete', ' '.join(logs.output))
+                self.assertNotIn(NEW_IBAN, ' '.join(logs.output))
+        self.assertEqual(len(self.s.pending_alerts()), 1)
         self.assertEqual(self.s.pending_escalations(), [])
 
     def test_plain_pdf_does_not_raise(self):
@@ -195,7 +206,10 @@ class AttachmentPayment(unittest.TestCase):
                 result = run(self.s, config(), mail(office(kind, NEW_IBAN), kind,
                              mid=f'<TEST-{kind}@test>').as_bytes(), uid=uid)
                 self.assertEqual(result['signals']['floor'], 'review')
-        self.assertEqual(len(self.s.pending_escalations()), 3)
+                self.assertEqual(result['action'], 'flag_only')
+                self.assertEqual(result['signals']['payment']['unknown_accounts'], [NEW_IBAN])
+                self.assertEqual(len(self.s.pending_alerts()), uid)
+        self.assertEqual(self.s.pending_escalations(), [])
 
     def test_extracted_text_never_reaches_model_prompt(self):
         require_extractor_socket(self)

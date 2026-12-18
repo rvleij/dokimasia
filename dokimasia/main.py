@@ -233,6 +233,7 @@ def enrich_link_host_context(
     return out
 
 
+@features.message_decoding()
 def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
                 *, dry_run: bool, baseline=None, card_guard=None,
                 investigator_wake=None, catchup: bool = False,
@@ -660,7 +661,30 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
                                    composite_drift=composite_drift,
                                    ocr_excerpt=ocr_excerpt)
     api_key = classify.api_key_from_env(cfg.llm.key_env)
-    verdict = classify.call(cfg.llm, prompt, api_key)
+    # Coverage metadata is separate from all detection and policy inputs.
+    # Only real failures/truncations mark inspection incomplete; benign or expected
+    # states (unsupported types like .p7s/.csv/.gif, text-free SVGs/PDFs, external
+    # Office links, encrypted PDFs, active_content already escalated, and >8 inline
+    # images) remain in attachment_coverage without blocking learning or auto-clearing.
+    inspection = set()
+    if features.message_soft_limits():
+        inspection.add('inspection_limit')
+    for gap in gaps:
+        st = gap.get('status')
+        if st == 'disabled':
+            inspection.add('inspection_disabled')
+        elif st in {'limit', 'timeout', 'ocr_timeout', 'budget_exceeded', 'attachment_count_limit'}:
+            inspection.add('inspection_limit')
+        elif st in {'invalid', 'invalid_output', 'sandbox_failed', 'sandbox_unavailable',
+                    'extractor_unavailable', 'invalid_request'}:
+            inspection.add('inspection_attachment')
+    try:
+        verdict = classify.call(cfg.llm, prompt, api_key)
+    except classify.InvalidModelResponse:
+        # Keep independent rule and payment evidence. A malformed response is
+        # not a reason to block the inbox, repeat inference or silently clear.
+        inspection.add('inspection_model')
+        verdict = classify.Verdict(verdict='review', confidence=0.0)
     if thread_pivot is not None:
         thread_pivot = conv_mod.apply_ask_escalation(thread_pivot, verdict.asks_for)
     mailbox_surprise = tone_mod.evaluate_mailbox_surprise(
@@ -876,6 +900,7 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
             inv_uv = investigator_worker.can_enqueue(store, cfg.imap.mailbox)
     hold_phase1 = bool(
         not pilot
+        and 'inspection_model' not in inspection
         and investigator_wake is not None
         and inv_uv > 0
         and inv_gate
@@ -885,7 +910,7 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
         and not flood_buried_alert
         and not learned_spam
     )
-    investigated = (isinstance(store, Store) and cfg.actions.mode != 'dark'
+    investigated = ('inspection_model' not in inspection and isinstance(store, Store) and cfg.actions.mode != 'dark'
                     and not hold_phase1
                     and not (pilot and weak_shape) and investigation.required(decision, sig))
     validity = store.uidvalidity(cfg.imap.mailbox) if investigated else None
@@ -909,6 +934,8 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
                     enable_full_body=_imap_full_body_enabled(),
                     lang=_i18n.active_language(),
                 )
+                if imap_ctx and imap_ctx.get('inspection_limit'):
+                    inspection.add('inspection_limit')
             except _imap_ctx.ImapRestoreError:
                 raise
             except Exception as exc:
@@ -972,7 +999,9 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
             log.warning('flag investigation unavailable: %s', type(exc).__name__)
             report = investigation.dossier(decision, sig)
             report['summary'] = 'Onderzoek niet voltooid; jij beslist.'
-        if not validity:
+        if report.get('ai_review_error') or not report.get('completed'):
+            inspection.add('inspection_investigation')
+        if not validity or inspection - {'inspection_disabled'}:
             proof = None
         # The existing advice publisher is bound to the same open question;
         # do not enqueue a second standalone escalation card for this mail.
@@ -1038,6 +1067,7 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
     delta = pilot and profile_actions.shadow_delta(observer, observed)
     sig['display_risk'] = risk_snapshot(sig, verdict.asks_for, has_attachments=bool(attachments))
     ev_codes = set(sig.get('signal_codes') or ())
+    ev_codes.update(inspection)
     if (verdict.asks_for or {}).get('off_channel'):
         ev_codes.add('off_channel')
     if report and report.get('rdap_young'):
@@ -1385,9 +1415,12 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
                     mailbox_surprise=mailbox_surprise,
                     ocr_link_hosts=sig.get('ocr_link_hosts') or ocr_link_hosts,
                     ocr_used=bool(attachment_findings.get('ocr_used')),
+                    ocr_has_text=bool(ocr_excerpt),
                     ocr_timed_out=bool(attachment_findings.get('ocr_timed_out')),
                     source_folder=(done['folder'] if done.get('moved') and done.get('folder') else ''),
                 )
+                if inspection - {'inspection_disabled'}:
+                    inv_payload['inspection_incomplete'] = True
                 if catchup:
                     inv_payload['catchup'] = True
                     inv_payload['catchup_suppress_push'] = effective_suppress_push
@@ -1492,7 +1525,8 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
         or _auth_dict.get("local_submission")
         or _auth_dict.get("local_mta_injected")
     )
-    if not dry_run and decision.level == 0 and not sig.get("hard") and verdict.verdict == "safe" and _auth_ok:
+    complete = not (inspection - {'inspection_disabled'})
+    if not dry_run and complete and decision.level == 0 and not sig.get("hard") and verdict.verdict == "safe" and _auth_ok:
         # P0 anti-poisoning: record sender_infra only post-verdict on safe + authenticated mail.
         try:
             tone_mod.record_sender_infra(
@@ -1501,7 +1535,7 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
         except Exception as exc:
             log.warning('sender_infra update unavailable: %s', type(exc).__name__)
 
-    if not dry_run and _conversation_profiles_enabled():
+    if not dry_run and complete and _conversation_profiles_enabled():
         if decision.level == 0 and not sig.get("hard") and verdict.verdict == "safe" and _auth_ok:
             try:
                 conv_mod.check_and_update_sender_style(
@@ -1560,6 +1594,8 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
             relation_live.capture(store.dsn,cfg.imap.mailbox,validity,uid,message_id,relation_first_seen,msg,facts)
         except Exception as exc:
             log.warning('relation context preparation unavailable: %s', type(exc).__name__)
+    if inspection - {'inspection_disabled'}:
+        _note_incomplete(store)
     log.info("uid=%s %s -> %s %s", uid, verdict.verdict, decision.action, done)
     return decision.action
 
@@ -1632,6 +1668,11 @@ def _record_uid_error(
     return attempts
 
 
+def _note_incomplete(store) -> None:
+    # Each worker owns a store for one mailbox. Health is cumulative per process.
+    store.incomplete_inspections = getattr(store, 'incomplete_inspections', 0) + 1
+
+
 def _isolate_poison_uid(
     cfg: Config,
     store,
@@ -1660,6 +1701,7 @@ def _isolate_poison_uid(
         reasons=f"isolated after {attempts}x {exc_type}; manual review required",
         error=exc_type,
     )
+    _note_incomplete(store)
     alert_text = (
         f"Automatic review skipped after {attempts}x {exc_type} "
         f"(UID {uid}); inspect this message manually in INBOX."
@@ -1744,7 +1786,7 @@ def _judge_backlog(cfg: Config, store, box, uids, baseline, *, dry_run: bool, ca
                 raise
             exc_type = type(exc).__name__
             attempts = _record_uid_error(uid_errors, err_key, exc_type)
-            if attempts < threshold:
+            if not isinstance(exc, features.InspectionLimit) and attempts < threshold:
                 log.warning(
                     "uid=%s failed with %s (%d/%d before isolation)",
                     uid, exc_type, attempts, threshold,
@@ -2063,6 +2105,7 @@ def run_forever(cfg: Config) -> int:
                 "last_poll": int(now_poll),
                 "new": len(uids),
                 "mode": cfg.actions.mode,
+                "incomplete_inspections": getattr(store, "incomplete_inspections", 0),
                 "consecutive_errors": 0,
                 "last_error": "",
                 "last_error_at": 0,
@@ -2098,6 +2141,7 @@ def run_forever(cfg: Config) -> int:
                 "last_poll": int(last_ok_poll),
                 "new": 0,
                 "mode": cfg.actions.mode,
+                "incomplete_inspections": getattr(store, "incomplete_inspections", 0),
                 "consecutive_errors": consecutive_errors,
                 "last_error": last_error,
                 "last_error_at": int(last_error_at),

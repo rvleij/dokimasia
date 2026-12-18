@@ -1,0 +1,4 @@
+# Compose resolves these names from the project environment. Never put values here.
+PGDATA
+POSTGRES_PASSWORD
+POSTGRES_PASSWORD_FILE

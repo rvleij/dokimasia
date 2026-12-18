@@ -237,6 +237,14 @@ Assuming ~2,000 input + ~180 output tokens per arriving email, ~10% reaching dee
 
 ---
 
+## Response validation
+
+Cloud and local OpenAI-compatible endpoints use the same [reply checks](../dokimasia/classify.py). You can keep your current models, endpoints and keys. The reader accepts up to 2 MiB per chat response and 262,144 characters of answer text. Setting `max_tokens = 0` omits the provider token cap while retaining these limits.
+
+For primary classification, return one JSON object with a recognized `verdict` and finite `confidence` from 0 to 1. Use JSON booleans for request flags. A Markdown fence, leading `<think>` block, or brief non-JSON wrapper around one unambiguous object is accepted. Duplicate keys, multiple JSON objects, non-finite numbers and incorrectly typed fields invalidate the answer. Keep explanations inside the response fields.
+
+**Model response invalid** in the portal means the worker used a review recommendation with zero confidence, preserving independent rule and payment evidence while allowing deferred investigation to escalate (never auto-lower). Malformed primary answer text retries at most once; invalid provider envelopes fail immediately. Token truncation and transient transport failures retain their separate retry handling. If this label recurs, verify the endpoint's JSON mode and response format with a synthetic message before changing token budgets.
+
 ## Troubleshooting
 
 - **Triage or investigation fails with `output truncated at max_tokens=...`:** A thinking model hit its token cap before emitting JSON. Set `max_tokens = 0` in `[investigator_llm]` (or `[llm]`), or switch `[llm]` to a non-reasoning model.

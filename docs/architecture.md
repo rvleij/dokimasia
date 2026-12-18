@@ -18,6 +18,8 @@ Every part of the system enforces five hard boundaries:
 
 ## 2. Runtime Topology
 
+Compose resolves fixed service variables from [deploy/env](../deploy/env) and custom TOML references from locally prepared name lists. The database, migration job and portal receive different credentials. The scheduler retains the access its scheduled mailbox and model operations need. The supervisor removes other mailboxes’ named keys before it starts a child. The supervisor and shared configuration volume remain trust boundaries. This filtering does not isolate a compromised process from shared files or other processes in the container.
+
 Defined in the root [`compose.yaml`](../compose.yaml) (with local-build override [`compose.build.yaml`](../compose.build.yaml) and optional profiles `--profile attachments`, `--profile operator`):
 
 ```mermaid
@@ -32,9 +34,9 @@ flowchart TB
   subgraph Stack["Docker Compose: dokimasia"]
     PG[("postgres\npgvector/pg17 database")]
     Migrate["migrate (one-shot)\nroles + automatic SQL migrations"]
-    Runner["dokimasia\n1 isolated worker per mailbox\n(Fast Triage + Background Investigator + Sent Watch)"]
+    Runner["dokimasia\n1 worker process per mailbox\n(Fast Triage + Background Investigator + Sent Watch)"]
     Ops["ops\nsocketless scheduler: alerts, digests,\nbaselines, 180d profile backfill, feeds, calibration"]
-    Portal["portal\n127.0.0.1:8793\nleast-privilege read/decision role"]
+    Portal["portal\nConfigured host IP and port\nleast-privilege read/decision role"]
     Extractor["Optional (--profile attachments):\nattachment-extractor\nnetwork_mode: none + bwrap + seccomp + OCR"]
     Operator["Optional (--profile operator):\nwatchdog + status"]
   end
@@ -70,9 +72,19 @@ flowchart TB
 
 ## 3. Mail Processing Pipeline
 
-### Initial Fast Triage & Live-First Catch-Up (< 2s)
+### Intake limits and inspection coverage
 
-On first start (`last_uid == 0`), Dokimasia anchors immediately at the newest `INBOX` message so newly arriving live mail is always triaged in `< 2s`, then works newest-first over `[limits].initial_triage_days` (default **30 days**, capped at `initial_triage_max_mails = 500`, batch size `catchup_batch_size = 25`) with clamped timestamps (bypassing live flood detection) and push notifications suppressed (`suppress_push = true`) while still populating Portal Decision Cards. If older `INBOX` mail remains, operators choose in the Portal whether to inspect a further scope (`Next 500`, `90 days`, `1 year`, or `Entire remaining inbox`, observe-only by default) or skip it (`baseline_update.py` likewise anchors cursorless initial runs newest-first).
+The [mailbox reader](../dokimasia/imap_client.py) requests up to 64 MiB plus one sentinel byte with a single IMAP PEEK. An extra byte means the message is too large to classify. [Parsing](../dokimasia/features.py) allows up to 512 MIME nodes and 32 nesting levels. It checks a 10-second thread CPU allowance between 64 KiB feeds. This cooperative check does not interrupt an individual parser call or time the whole review.
+
+Body analysis shares a 16,777,216-character allowance across decoded text alternatives and encapsulated messages. Context searches share a separate 64 MiB allowance and up to 64 fetch attempts per review. Small MIME parts are decoded once within each intake call. HTML readers limit nesting to 256 levels. Link extraction examines at most 8,192 candidates per pass and still stops once it has enough links for the configured `max_links`.
+
+- **Intake refused.** In live and catch-up processing, an `InspectionLimit` goes directly to the existing manual-review error path. The worker records an error for that UID and advances to the next message. Catch-up retains its notification settings and yields between messages after 15 seconds of work.
+- **Partial result.** Where a decision exists, the portal reads stored coverage codes alongside its measured evidence. The same record can carry a risk warning and an incomplete [attachment](attachment-extraction.md#extraction-limits) or [model](llm-providers.md#response-validation) check. Older records without these codes provide no coverage history.
+- **Worker health.** `incomplete_inspections` counts affected messages and isolated errors since worker startup. Multiple coverage labels on one decision count once. Disabled extraction alone does not increment the counter.
+
+### Initial Fast Triage & Live-First Catch-Up
+
+On first start (`last_uid == 0`), Dokimasia anchors immediately at the newest `INBOX` message to prioritize new mail, then works newest-first over `[limits].initial_triage_days` (default **30 days**, capped at `initial_triage_max_mails = 500`, batch size `catchup_batch_size = 25`) with clamped timestamps (bypassing live flood detection) and push notifications suppressed (`suppress_push = true`) while still populating Portal Decision Cards. If older `INBOX` mail remains, operators choose in the Portal whether to inspect a further scope (`Next 500`, `90 days`, `1 year`, or `Entire remaining inbox`, observe-only by default) or skip it (`baseline_update.py` likewise anchors cursorless initial runs newest-first).
 
 For each message arriving in `INBOX`:
 

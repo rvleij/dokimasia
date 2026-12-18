@@ -123,7 +123,7 @@ class TruncationTest(unittest.TestCase):
         def __init__(self, payload):
             self.payload = payload
 
-        def read(self):
+        def read(self, size=-1):
             return self.payload
 
         def __enter__(self):
@@ -187,7 +187,7 @@ class StructuredCallTest(unittest.TestCase):
             def __init__(self, payload):
                 self.payload = payload
 
-            def read(self):
+            def read(self, size=-1):
                 return self.payload
 
             def __enter__(self):

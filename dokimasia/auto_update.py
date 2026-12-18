@@ -92,6 +92,7 @@ NON_SECRET_UPDATER_ENV = (
     "DOKIMASIA_ATTACHMENT_EXTRACTION",
     "DOKIMASIA_PORTAL_PORT",
     "DOKIMASIA_PORTAL_BIND",
+    "DOKIMASIA_PORTAL_HOST_IP",
     "DOKIMASIA_STATUS_PORT",
     "DOCKER_GID",
     "DOKIMASIA_AUTO_UPDATE",
@@ -1440,6 +1441,13 @@ def build_detached_updater_cmd(
             if not any(Path(t) == cf_path or cf_path.is_relative_to(Path(t)) for t in mounted_targets):
                 cmd.extend(["--mount", f"type=bind,source={cf},target={cf},readonly"])
                 mounted_targets.add(cf)
+        # Compose resolves optional per-service lists at the host config path.
+        for mount in self_info.get("Mounts") or []:
+            if mount.get("Type") == "bind" and mount.get("Destination") == "/config":
+                src = _validate_host_path(str(mount["Source"]), "config directory")
+                if not any(Path(src).is_relative_to(t) for t in mounted_targets):
+                    cmd.extend(["--mount", f"type=bind,source={src},target={src},readonly"])
+                    mounted_targets.add(src)
         for env_key in ("DOKIMASIA_ENV_FILE", "DOKIMASIA_PORTAL_ENV_FILE", "DOKIMASIA_SECRETS_FILE"):
             raw_ef = str(env.get(env_key) or "").strip()
             if not raw_ef:
@@ -2337,6 +2345,10 @@ def _infer_compose_env(insp: list[dict], compose_wd: str, base_env=None) -> dict
             hp = str(bindings[0].get("HostPort") or "").strip()
             if hp.isdigit():
                 out["DOKIMASIA_PORTAL_PORT"] = hp
+        if bindings and isinstance(bindings[0], dict) and not out.get("DOKIMASIA_PORTAL_HOST_IP"):
+            address = str(bindings[0].get("HostIp") or "").strip()
+            if address:
+                out["DOKIMASIA_PORTAL_HOST_IP"] = f"[{address}]" if ":" in address else address
         pcmd = [str(x) for x in ((portal_c.get("Config") or {}).get("Cmd") or [])]
         if not out.get("DOKIMASIA_PORTAL_BIND") and "--bind" in pcmd:
             b_idx = pcmd.index("--bind")
@@ -2438,6 +2450,10 @@ def apply_compose_update(
             compose_project, compose_wd, compose_files, profiles=tuple(sorted(active_profiles))
         )
 
+        env_file = compose_env.get("DOKIMASIA_ENV_FILE")
+        if env_file:
+            base_cmd.extend(["--env-file", str(Path(compose_wd) / env_file)])
+
         # 2. Parse rendered Compose config in memory only (NEVER log or persist output: contains env_file values).
         cfg_proc = _run_cmd([*base_cmd, "config", "--format", "json"], timeout=30, check=False, env=compose_env)
         if cfg_proc.returncode != 0:
@@ -2450,6 +2466,26 @@ def apply_compose_update(
             services_cfg = rendered.get("services") or {}
         except ValueError as exc:
             raise MisconfiguredError("unexpected docker compose config JSON") from exc
+
+        # An image pull alone cannot replace an older host-side Compose file.
+        for role, forbidden in (
+            ("postgres", {"PGPASSWORD", "DOKIMASIA_CARD_SECRET"}),
+            ("migrate", {"DOKIMASIA_CARD_SECRET", "DOKIMASIA_IMAP_PW_PRIMARY"}),
+            ("portal", {"PGPASSWORD", "POSTGRES_PASSWORD", "DOKIMASIA_DSN", "DOKIMASIA_PG_DSN"}),
+        ):
+            env = (services_cfg.get(role) or {}).get("environment") or {}
+            if any(env.get(name) for name in forbidden):
+                raise MisconfiguredError("Update host Compose files and prepare service variables (docs/updating.md)")
+
+        # Standard updater mounts the checkout read-only. Check host preparation
+        # before touching images or services. Legacy external layouts have no lists.
+        if (Path(compose_wd) / "deploy/env/shared").is_file():
+            from .service_env import validate_rendered
+            host_config = Path(compose_wd) / (compose_env.get("DOKIMASIA_CONFIG_DIR") or "config")
+            try:
+                validate_rendered(host_config, rendered)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                raise MisconfiguredError("Check host service variable preparation and overrides (docs/updating.md)") from None
 
         target_services = sorted(svc for svc in previous_images if svc in services_cfg)
         if not target_services:
