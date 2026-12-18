@@ -110,7 +110,7 @@ def mail_fixture(recipients):
                         row = current[uid]
                         if sub == 'FETCH' and tail == '(FLAGS)':
                             self.send(f'* 1 FETCH (UID {uid} FLAGS ({" ".join(sorted(row[1]))}))')
-                        elif sub == 'FETCH' and tail == '(BODY.PEEK[])':
+                        elif sub == 'FETCH' and re.fullmatch(r'\(BODY\.PEEK\[\](?:<0\.\d+>)?\)', tail):
                             events.append((recipient, 'FETCH', uid))
                             self.send(f'* 1 FETCH (UID {uid} BODY[] {{{len(row[0])}}}')
                             self.wfile.write(row[0])

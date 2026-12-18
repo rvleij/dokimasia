@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Sta
 
 ---
 
+## [Unreleased]
+
+### Changed
+
+- Mail processing limits MIME structure, body size, URL work, context reads and catch-up time. Attachment and OCR jobs share a per-message allowance. The portal shows inspection gaps separately from the threat verdict in English, Dutch and German.
+- Cloud and local chat responses pass through bounded field validation. Incomplete evidence blocks automatic clearance during review. Supported mailbox actions, inference providers and attachment activation stay the same.
+- The standard stack selects environment names per service. The setup wizard supports a specific LAN or VPN interface for authenticated access. Existing loopback and SSO installations keep their configuration.
+
+### Upgrade
+
+Use Compose 2.24 or newer. [Prepare service variable names and validate the stack](docs/updating.md#service-environment-migration) before the first restart. A host checkout update is required for the new service boundaries. No new SQL migration or credential rotation is required.
+
 ## [2026.12.8] — Investigator Quarantine & Inline HTML OCR, Subject/Brand-Fit & German Pack, HTML Body & URL DoS Hardening
 
 ### Added

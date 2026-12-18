@@ -254,7 +254,7 @@ class PackagingAndComposeTests(unittest.TestCase):
         for private in ("/srv/dokimasia", "example.com", ".her" + "mes", "partner", "child1", "child2"):
             self.assertNotIn(private, text, f"private reference {private!r} leaked into root compose.yaml")
         self.assertIn("DOKIMASIA_INSTANCE_CONFIG: /config/instance.toml", text)
-        self.assertIn("127.0.0.1:${DOKIMASIA_PORTAL_PORT:-8793}:8793", text)
+        self.assertIn("${DOKIMASIA_PORTAL_HOST_IP:-127.0.0.1}:${DOKIMASIA_PORTAL_PORT:-8793}:8793", text)
         self.assertIn('profiles: ["attachments"]', text)
         self.assertIn('profiles: ["operator"]', text)
         self.assertIn("seccomp=./deploy/seccomp-extractor.json", text)

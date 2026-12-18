@@ -44,7 +44,7 @@ DETECTION_PACKS = [
 I18N_MODULES = modules('i18n/__init__ i18n/en i18n/nl i18n/de i18n/localize')
 TACTIC_PACKS = ['deploy/tactics/global-en.json', 'deploy/tactics/nl.json']
 NOTIFY_MODULES = modules('notify/__init__ notify/base notify/matrix notify/ntfy notify/webhook notify/telegram notify/none')
-DAEMON = modules('__init__ instance runner migrate decisions decision_access decision_gate decision_explanation actions attachment_text attachment_channel baseline bills brand_domains brand_candidates cards campaign_metadata detection_packs public_suffix card_intents card_effects classify config escalation features feedback flag_investigation imap_client lane_source main policy scoped_ledger signals store taxonomy tier3_cards typed_feedback virustotal') + I18N_MODULES + ['dokimasia/schema.sql', 'dokimasia/public_suffix_list.dat', *BRAND_PACKS, *DETECTION_PACKS]
+DAEMON = modules('__init__ instance runner service_env migrate decisions decision_access decision_gate decision_explanation actions attachment_text attachment_channel baseline bills brand_domains brand_candidates cards campaign_metadata detection_packs public_suffix card_intents card_effects classify config escalation features feedback flag_investigation imap_client lane_source main policy scoped_ledger signals store taxonomy tier3_cards typed_feedback virustotal') + I18N_MODULES + ['dokimasia/schema.sql', 'dokimasia/public_suffix_list.dat', *BRAND_PACKS, *DETECTION_PACKS]
 SCHEDULED = ['scripts/'+n for n in ('dokimasia-healthcheck-cron.py','dokimasia-deploy-watch.py','dokimasia-auto-update.py','baseline_update.py','baseline_relation_tick.py','backfill_conversation_profiles.py','tactic_learn_tick.py','public_intel_sync.py','weekly_calibration_report.py','dokimasia-digest.py','dokimasia-silence-check.py')]
 RELATION_CODE = modules('relation_live relation_projection relation_embeddings relation_facts')
 BASELINE_MIGRATION = 'deploy/sql/001-baseline.sql'
@@ -91,6 +91,7 @@ NONRUNTIME = {
     'dokimasia/folder_scope.py':'retired expanded-folder helper',
     'dokimasia/init_cli.py':'interactive/CLI initial setup wizard for generating local config and .env',
     **{'scripts/'+n+'.py':'manual analysis/migration/replay, not scheduled' for n in ('embed_shapes','rebuild_relation','snapshot_signals','label_messages','tracer_known_iban','replay_gap_suite','baseline_probe','replay_compare','iban_scan')},
+    'scripts/measure_processing.py':'offline synthetic processing performance check',
     'scripts/export_public_release.py':'maintainer CLI to build and audit a clean public release snapshot',
     'scripts/dokimasia-expected-state.py':'operator-only expectation writer',
     'scripts/dokimasia-routing-check.py':'operator-only Matrix acceptance; no mailbox delivery',

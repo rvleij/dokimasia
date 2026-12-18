@@ -6,6 +6,8 @@ from email.message import EmailMessage
 import json
 import os
 from pathlib import Path
+import select
+import signal
 import socket
 import subprocess
 import tempfile
@@ -17,6 +19,7 @@ from unittest.mock import patch
 import pymupdf
 
 from dokimasia import attachment_channel as channel
+from dokimasia import attachment_server as server
 from dokimasia import attachment_text as at
 from dokimasia import attachment_worker as worker
 from dokimasia import bills
@@ -118,13 +121,26 @@ class WorkerOcrUnitTests(unittest.TestCase):
 
         self.assertTrue(used)
         self.assertEqual(text, f"Factuur {VALID_IBAN}\nhttps://ocr.example/pay")
-        self.assertEqual(captured["cmd"], ["/usr/bin/tesseract", "stdin", "stdout", "-l", "eng+nld+deu", "--psm", "6"])
+        self.assertEqual(captured["cmd"], ["/usr/bin/tesseract", "stdin", "stdout", "-l", "eng+nld+deu", "--oem", "1", "--psm", "6"])
         self.assertEqual(captured["kwargs"]["stdout"], subprocess.PIPE)
         self.assertEqual(captured["kwargs"]["stderr"], subprocess.DEVNULL)
         self.assertEqual(captured["kwargs"]["timeout"], worker.OCR_TIMEOUT_S)
         self.assertEqual(captured["kwargs"]["env"]["OMP_THREAD_LIMIT"], "1")
         self.assertEqual(captured["kwargs"]["env"]["TESSDATA_PREFIX"], td)
         self.assertLessEqual(max(captured["scaled_dims"]), worker.MAX_OCR_EDGE)
+
+    def test_ocr_langs_and_tessdata_respects_env_and_falls_back(self):
+        with tempfile.TemporaryDirectory() as td:
+            for lang in ("eng", "nld", "deu"):
+                (Path(td) / f"{lang}.traineddata").write_bytes(b"ok")
+            with patch.dict(os.environ, {"TESSDATA_PREFIX": td, "DOKIMASIA_OCR_LANGS": ""}, clear=False):
+                self.assertEqual(worker._ocr_langs_and_tessdata(), ("eng+nld+deu", td))
+            with patch.dict(os.environ, {"TESSDATA_PREFIX": td, "DOKIMASIA_OCR_LANGS": "deu+eng"}, clear=False):
+                self.assertEqual(worker._ocr_langs_and_tessdata(), ("deu+eng", td))
+            with patch.dict(os.environ, {"TESSDATA_PREFIX": td, "DOKIMASIA_OCR_LANGS": " deu , ENG , fra , deu "}, clear=False):
+                self.assertEqual(worker._ocr_langs_and_tessdata(), ("deu+eng", td))
+            with patch.dict(os.environ, {"TESSDATA_PREFIX": td, "DOKIMASIA_OCR_LANGS": "fra+spa"}, clear=False):
+                self.assertEqual(worker._ocr_langs_and_tessdata(), ("eng+nld+deu", td))
 
     def test_ocr_pixmap_caps_text_and_handles_timeout_or_nonzero(self):
         with pymupdf.open(stream=_render_png("Hi"), filetype="png") as doc:
@@ -136,13 +152,31 @@ class WorkerOcrUnitTests(unittest.TestCase):
         self.assertTrue(used)
         self.assertEqual(len(text), worker.MAX_OCR_TEXT)
 
-        with patch.object(worker, "_find_tesseract", return_value="/usr/bin/tesseract"), \
-             patch.object(worker.subprocess, "run", side_effect=subprocess.TimeoutExpired("tesseract", 3)):
-            self.assertEqual(worker._ocr_pixmap(pix), ("", False))
+        captured_kw: dict = {}
 
+        def fake_timeout(_cmd, **kwargs):
+            captured_kw.update(kwargs)
+            raise subprocess.TimeoutExpired("tesseract", kwargs.get("timeout", 3))
+
+        s_to: dict = {}
+        with patch.object(worker, "_find_tesseract", return_value="/usr/bin/tesseract"), \
+             patch.object(worker.subprocess, "run", side_effect=fake_timeout):
+            self.assertEqual(worker._ocr_pixmap(pix, timeout=1.5, status_out=s_to), ("", False))
+        self.assertTrue(s_to.get("timed_out"))
+        self.assertEqual(captured_kw.get("timeout"), 1.5)
+
+        for rc in (-signal.SIGXCPU, 128 + signal.SIGXCPU):
+            s_cpu: dict = {}
+            with patch.object(worker, "_find_tesseract", return_value="/usr/bin/tesseract"), \
+                 patch.object(worker.subprocess, "run", return_value=_FakeCompletedProcess(rc, b"")):
+                self.assertEqual(worker._ocr_pixmap(pix, status_out=s_cpu), ("", False))
+            self.assertTrue(s_cpu.get("timed_out"))
+
+        s_err: dict = {}
         with patch.object(worker, "_find_tesseract", return_value="/usr/bin/tesseract"), \
              patch.object(worker.subprocess, "run", return_value=_FakeCompletedProcess(1, b"err")):
-            self.assertEqual(worker._ocr_pixmap(pix), ("", False))
+            self.assertEqual(worker._ocr_pixmap(pix, status_out=s_err), ("", False))
+        self.assertNotIn("timed_out", s_err)
 
     def test_extract_png_and_jpeg_populate_ocr_fields_and_preserve_empty_text(self):
         fake_ocr = (f"Invoice {VALID_IBAN} https://img-pay.example/p https://other.example/x", True)
@@ -163,6 +197,77 @@ class WorkerOcrUnitTests(unittest.TestCase):
         self.assertIs(res_no_tess["ocr_used"], False)
         self.assertNotIn("ocr_text", res_no_tess)
         self.assertNotIn("ocr_hosts", res_no_tess)
+        self.assertNotIn("ocr_timed_out", res_no_tess)
+
+    def test_extract_png_smooth_downscales_to_max_ocr_edge(self):
+        raw_pix = pymupdf.Pixmap(pymupdf.csGRAY, pymupdf.IRect(0, 0, 2500, 1250), False)
+        raw_pix.clear_with(255)
+        raw_pix.set_dpi(72, 72)
+        png_big = raw_pix.tobytes("png")
+        seen_dims: list[tuple[int, int]] = []
+
+        def capture_ocr(pix):
+            seen_dims.append((pix.width, pix.height))
+            return ("Scanned text", True)
+
+        with patch.object(worker, "_ocr_pixmap", side_effect=capture_ocr):
+            res = worker.extract("png", png_big)
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(seen_dims, [(worker.MAX_OCR_EDGE, 1000)])
+
+    def test_extract_png_and_pdf_report_ocr_timed_out_explicitly(self):
+        # PNG timeout keeps status='ok' and decoded qr_hosts, while setting ocr_timed_out=True.
+        with patch.object(worker, "_find_tesseract", return_value="/usr/bin/tesseract"), \
+             patch.object(worker, "_ocr_langs_and_tessdata", return_value=("eng", "")), \
+             patch.object(worker, "_qr_hosts_from_pixmap", return_value=["qr.example"]), \
+             patch.object(worker.subprocess, "run", side_effect=subprocess.TimeoutExpired("tesseract", 12)):
+            png_res = worker.extract("png", _render_png("Blocked text"))
+        self.assertEqual(png_res["status"], "ok")
+        self.assertIs(png_res["ocr_used"], False)
+        self.assertIs(png_res["ocr_timed_out"], True)
+        self.assertEqual(png_res["qr_hosts"], ["qr.example"])
+
+        # PDF: page 1 succeeds, page 2 hits timeout -> status='ok', preserves page 1 OCR, ocr_timed_out=True.
+        two_page_pdf = _scanned_pdf(["Page 1 invoice", "Page 2 terms"])
+        pdf_call = 0
+
+        def fake_subproc_pdf(*_a, **_kw):
+            nonlocal pdf_call
+            pdf_call += 1
+            if pdf_call == 1:
+                return _FakeCompletedProcess(0, f"Page 1 {VALID_IBAN}".encode("utf-8"))
+            raise subprocess.TimeoutExpired("tesseract", 3)
+
+        with patch.object(worker, "_find_tesseract", return_value="/usr/bin/tesseract"), \
+             patch.object(worker, "_ocr_langs_and_tessdata", return_value=("eng", "")), \
+             patch.object(worker.subprocess, "run", side_effect=fake_subproc_pdf):
+            partial_res = worker.extract("pdf", two_page_pdf)
+        self.assertEqual(partial_res["status"], "ok")
+        self.assertIs(partial_res["ocr_used"], True)
+        self.assertIs(partial_res["ocr_timed_out"], True)
+        self.assertIn(VALID_IBAN, partial_res["ocr_text"])
+
+        # PDF: total OCR budget exhausted before page 2 runs -> skips doomed page 2 cleanly.
+        ticks = iter([100.0, 100.0, 114.6])
+        with patch.object(worker, "_find_tesseract", return_value="/usr/bin/tesseract"), \
+             patch.object(worker, "_ocr_langs_and_tessdata", return_value=("eng", "")), \
+             patch.object(worker.time, "monotonic", side_effect=lambda: next(ticks, 120.0)), \
+             patch.object(worker.subprocess, "run", return_value=_FakeCompletedProcess(0, b"Page 1 only")) as m_sub:
+            budget_res = worker.extract("pdf", two_page_pdf)
+        self.assertEqual(m_sub.call_count, 1)
+        self.assertEqual(budget_res["status"], "ok")
+        self.assertIs(budget_res["ocr_used"], True)
+        self.assertIs(budget_res["ocr_timed_out"], True)
+        self.assertEqual(budget_res["ocr_text"], "Page 1 only")
+
+        # PDF: all OCR pages time out with no selectable text/QR/links -> status='timeout', ocr_timed_out=True.
+        with patch.object(worker, "_find_tesseract", return_value="/usr/bin/tesseract"), \
+             patch.object(worker, "_ocr_langs_and_tessdata", return_value=("eng", "")), \
+             patch.object(worker.subprocess, "run", side_effect=subprocess.TimeoutExpired("tesseract", 12)):
+            all_to_res = worker.extract("pdf", _scanned_pdf(["Only scan"]))
+        self.assertEqual(all_to_res["status"], "timeout")
+        self.assertIs(all_to_res["ocr_timed_out"], True)
+        self.assertNotIn("ocr_used", all_to_res)
 
     def test_extract_scanned_pdf_promotes_no_text_to_ok_and_bounds_pages(self):
         raw = _scanned_pdf(["Page 1 text", "Page 2 text", "Page 3 text"])
@@ -206,23 +311,42 @@ class WorkerOcrUnitTests(unittest.TestCase):
 
 class SandboxEnvAndSchemaTests(unittest.TestCase):
     def test_timeouts_updated(self):
-        self.assertEqual(at.TIMEOUT, 8)
-        self.assertEqual(channel.DEADLINE, 10)
+        self.assertEqual(worker.OCR_TIMEOUT_S, 12)
+        self.assertEqual(worker.OCR_TOTAL_TIMEOUT_S, 15)
+        self.assertEqual(at.TIMEOUT, 18)
+        self.assertEqual(channel.DEADLINE, 25)
+        self.assertEqual(at.MESSAGE_BUDGET_S, 35)
+        self.assertTrue(
+            worker.OCR_TIMEOUT_S
+            < worker.OCR_TOTAL_TIMEOUT_S
+            < at.TIMEOUT
+            < channel.DEADLINE
+            < at.MESSAGE_BUDGET_S
+        )
 
     def test_sandbox_command_sets_omp_and_optional_tessdata_prefix(self):
-        with patch.object(at, "_tessdata_dir", return_value="/usr/share/tesseract-ocr/5/tessdata"):
+        with patch.object(at, "_tessdata_dir", return_value="/usr/share/tesseract-ocr/5/tessdata"), \
+             patch.dict(os.environ, {"DOKIMASIA_OCR_LANGS": ""}, clear=False):
             cmd = at.sandbox_command("png")
         joined = " ".join(cmd)
         self.assertIn("--setenv OMP_THREAD_LIMIT 1", joined)
         self.assertIn("--setenv TESSDATA_PREFIX /usr/share/tesseract-ocr/5/tessdata", joined)
+        self.assertNotIn("DOKIMASIA_OCR_LANGS", cmd)
         self.assertIn("--unshare-all", cmd)
         self.assertIn("--clearenv", cmd)
         self.assertNotIn("--share-net", cmd)
 
-        with patch.object(at, "_tessdata_dir", return_value=""):
+        with patch.object(at, "_tessdata_dir", return_value=""), \
+             patch.dict(os.environ, {"DOKIMASIA_OCR_LANGS": "fra"}, clear=False):
             cmd_no_td = at.sandbox_command("png")
         self.assertIn("--setenv OMP_THREAD_LIMIT 1", " ".join(cmd_no_td))
         self.assertNotIn("TESSDATA_PREFIX", cmd_no_td)
+        self.assertNotIn("DOKIMASIA_OCR_LANGS", cmd_no_td)
+
+        with patch.object(at, "_tessdata_dir", return_value="/usr/share/tesseract-ocr/5/tessdata"), \
+             patch.dict(os.environ, {"DOKIMASIA_OCR_LANGS": " deu , eng , bogus "}, clear=False):
+            cmd_langs = at.sandbox_command("png")
+        self.assertIn("--setenv DOKIMASIA_OCR_LANGS deu+eng", " ".join(cmd_langs))
 
     def _roundtrip_external(self, response_obj: dict) -> dict:
         with tempfile.TemporaryDirectory() as tmp:
@@ -257,6 +381,7 @@ class SandboxEnvAndSchemaTests(unittest.TestCase):
             "ocr_text": f"Invoice {VALID_IBAN}",
             "ocr_hosts": ["example.org"],
             "ocr_used": True,
+            "ocr_timed_out": True,
         }
         self.assertEqual(self._roundtrip_external(valid), valid)
 
@@ -269,6 +394,8 @@ class SandboxEnvAndSchemaTests(unittest.TestCase):
             ("ocr_hosts_item_too_long", dict(valid, ocr_hosts=["a" * 254])),
             ("ocr_used_not_bool_int", dict(valid, ocr_used=1)),
             ("ocr_used_not_bool_str", dict(valid, ocr_used="true")),
+            ("ocr_timed_out_not_bool_int", dict(valid, ocr_timed_out=1)),
+            ("ocr_timed_out_not_bool_str", dict(valid, ocr_timed_out="true")),
         ]
         for label, bad in invalid_cases:
             with self.subTest(case=label):
@@ -307,6 +434,8 @@ class SandboxEnvAndSchemaTests(unittest.TestCase):
             ("ocr_text_too_long", {"status": "ok", "text": "", "ocr_text": "x" * 8001}),
             ("ocr_hosts_too_many", {"status": "ok", "text": "", "ocr_hosts": [f"a{i}.org" for i in range(11)]}),
             ("ocr_used_int", {"status": "ok", "text": "", "ocr_used": 1}),
+            ("ocr_timed_out_int", {"status": "ok", "text": "", "ocr_timed_out": 1}),
+            ("ocr_timed_out_str", {"status": "ok", "text": "", "ocr_timed_out": "yes"}),
         ):
             with self.subTest(case=label), \
                  patch.object(at, "sandbox_command", return_value=["true"]), \
@@ -592,6 +721,187 @@ class HtmlDataImageOcrTests(unittest.TestCase):
         self.assertEqual(len(seen_mime_first), 1 + at.MAX_INLINE_DATA_IMAGES)
         self.assertEqual(seen_mime_first[0], dup_png)
         self.assertEqual(seen_mime_first[1:], imgs[: at.MAX_INLINE_DATA_IMAGES])
+
+    def test_inline_html_prioritizes_svg_and_largest_images_when_exceeding_cap(self):
+        small_imgs = [b"\x89PNG\r\n\x1a\n" + bytes([i + 1]) * 700 for i in range(4)]
+        big_png = b"\x89PNG\r\n\x1a\n" + (b"B" * 25_000)
+        svg_raw = b'<svg xmlns="http://www.w3.org/2000/svg"><text>hi</text></svg>'
+
+        tags = [f'<img src="data:image/png;base64,{base64.b64encode(r).decode("ascii")}">' for r in small_imgs]
+        tags.append(f'<img src="data:image/png;base64,{base64.b64encode(big_png).decode("ascii")}">')
+        tags.append(f'<img src="data:image/svg+xml;base64,{base64.b64encode(svg_raw).decode("ascii")}">')
+        html = "<html><body>" + "".join(tags) + "</body></html>"
+
+        picked = at._extract_html_data_images(html, max_images=4)
+        self.assertEqual(len(picked), 4)
+        self.assertEqual([item[0] for item in picked], ["svg", "png", "png", "png"])
+        self.assertEqual(picked[0][1], svg_raw)
+        self.assertEqual(picked[1][1], big_png)
+        self.assertEqual([item[1] for item in picked[2:]], small_imgs[:2])
+
+        # When <= cap, exact document order is preserved even if larger images appear later.
+        small_first = (
+            f'<img src="data:image/png;base64,{base64.b64encode(small_imgs[0]).decode("ascii")}">'
+            f'<img src="data:image/png;base64,{base64.b64encode(big_png).decode("ascii")}">'
+        )
+        picked_small = at._extract_html_data_images(small_first, max_images=4)
+        self.assertEqual([item[1] for item in picked_small], [small_imgs[0], big_png])
+
+    def test_inspect_attachments_surfaces_ocr_timeouts_and_message_budget_exceeded(self):
+        png_bytes = b"\x89PNG\r\n\x1a\n" + (b"P" * 700)
+        inline_png = b"\x89PNG\r\n\x1a\n" + (b"I" * 700)
+        pdf_bytes = b"%PDF-1.4\n" + (b"0" * 700)
+        msg = self._html_mail(
+            f'<html><body><img src="data:image/png;base64,{base64.b64encode(inline_png).decode("ascii")}"></body></html>',
+            extra_images=(png_bytes,),
+        )
+        msg.add_attachment(pdf_bytes, maintype="application", subtype="pdf", filename="scan.pdf")
+
+        def fake_ext(kind: str, data: bytes):
+            if kind == "png" and data == inline_png:
+                return {"status": "timeout"}
+            if kind == "png" and data == png_bytes:
+                return {"status": "ok", "text": "", "qr_hosts": ["qr.example"], "ocr_used": False, "ocr_timed_out": True}
+            return {"status": "ok", "text": "Part 1", "ocr_text": "OCR 1", "ocr_used": True, "ocr_timed_out": True}
+
+        with patch.dict(os.environ, {"DOKIMASIA_ATTACHMENT_EXTRACTION": "1"}), \
+             patch.object(channel, "extract_external", side_effect=fake_ext):
+            _acc, coverage, qr_hosts, findings = at.inspect_attachments(msg)
+
+        self.assertEqual(qr_hosts, ["qr.example"])
+        self.assertEqual([c["status"] for c in coverage], ["timeout", "ocr_timeout", "ocr_timeout"])
+        self.assertIs(findings["ocr_timed_out"], True)
+        self.assertIs(findings["ocr_used"], True)
+        self.assertEqual(findings["ocr_text_excerpt"], "OCR 1")
+
+        # Per-message budget guard halts subsequent extractor calls and marks budget_exceeded.
+        msg_budget = self._html_mail(
+            f'<html><body><img src="data:image/png;base64,{base64.b64encode(inline_png).decode("ascii")}"></body></html>',
+            extra_images=(png_bytes,),
+        )
+        msg_budget.add_attachment(pdf_bytes, maintype="application", subtype="pdf", filename="scan.pdf")
+        # Exhaust the budget during the first request, independently of how
+        # often the client checks its deadline before decoding or dispatch.
+        def first_result(*args, **kwargs):
+            clock.return_value = 140.0
+            return {"status": "ok", "text": "", "ocr_used": False}
+
+        with patch.dict(os.environ, {"DOKIMASIA_ATTACHMENT_EXTRACTION": "1"}), \
+             patch.object(at.time, "monotonic", return_value=100.0) as clock, \
+             patch.object(channel, "extract_external", side_effect=first_result) as m_ext:
+            _acc2, cov2, _qr2, find2 = at.inspect_attachments(msg_budget)
+
+        self.assertEqual(m_ext.call_count, 1)
+        self.assertEqual([c["status"] for c in cov2], ["budget_exceeded", "budget_exceeded"])
+        self.assertIs(find2["budget_exceeded"], True)
+
+
+class ExtractorServerLockingTests(unittest.TestCase):
+    def test_healthcheck_probe_does_not_block_behind_busy_work_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sock_path = os.path.join(tmp, "ext.sock")
+            stop_event = threading.Event()
+            ready_event = threading.Event()
+            work_entered = threading.Event()
+            lock_state = {"active": 0, "max_active": 0}
+            state_guard = threading.Lock()
+            real_socket_cls = socket.socket
+
+            class _StoppableServerSocket:
+                def __init__(self, *args, **kwargs):
+                    self._sock = real_socket_cls(*args, **kwargs)
+
+                def __enter__(self):
+                    self._sock.__enter__()
+                    return self
+
+                def __exit__(self, *exc):
+                    return self._sock.__exit__(*exc)
+
+                def bind(self, address):
+                    return self._sock.bind(address)
+
+                def listen(self, backlog=1):
+                    res = self._sock.listen(backlog)
+                    ready_event.set()
+                    return res
+
+                def accept(self):
+                    while not stop_event.is_set():
+                        readable, _, _ = select.select([self._sock], [], [], 0.05)
+                        if readable:
+                            return self._sock.accept()
+                    raise OSError("server stopped")
+
+                def __getattr__(self, name):
+                    return getattr(self._sock, name)
+
+            class _ServerSocketMod:
+                AF_UNIX = socket.AF_UNIX
+                SOCK_STREAM = socket.SOCK_STREAM
+                SOL_SOCKET = socket.SOL_SOCKET
+                SO_PEERCRED = socket.SO_PEERCRED
+                socket = _StoppableServerSocket
+
+            def fake_sandboxed(kind, data, *, timeout=None):
+                if not data:
+                    return {"status": "invalid"}
+                with state_guard:
+                    lock_state["active"] += 1
+                    lock_state["max_active"] = max(lock_state["max_active"], lock_state["active"])
+                work_entered.set()
+                try:
+                    time.sleep(0.5)
+                    return {"status": "ok", "text": f"{kind}:{len(data)}:{timeout is not None}"}
+                finally:
+                    with state_guard:
+                        lock_state["active"] -= 1
+
+            def run_srv():
+                try:
+                    server.serve()
+                except OSError:
+                    pass
+
+            with patch.dict(os.environ, {"DOKIMASIA_EXTRACTOR_SOCKET": sock_path}), \
+                 patch.object(server, "socket", _ServerSocketMod), \
+                 patch.object(server.struct, "unpack", return_value=(0, 10001, 0)), \
+                 patch.object(server, "extract_sandboxed", side_effect=fake_sandboxed):
+                srv_thread = threading.Thread(target=run_srv, daemon=True)
+                srv_thread.start()
+                self.assertTrue(ready_event.wait(timeout=2.0))
+                try:
+                    res1_box: dict = {}
+                    res2_box: dict = {}
+
+                    def call_work1():
+                        res1_box["res"] = channel.extract_external("png", b"payload-1")
+
+                    def call_work2():
+                        res2_box["res"] = channel.extract_external("png", b"payload-22")
+
+                    t1 = threading.Thread(target=call_work1, daemon=True)
+                    t1.start()
+                    self.assertTrue(work_entered.wait(timeout=2.0))
+
+                    t2 = threading.Thread(target=call_work2, daemon=True)
+                    t2.start()
+
+                    probe_t0 = time.monotonic()
+                    probe_res = channel.extract_external("pdf", b"")
+                    probe_dt = time.monotonic() - probe_t0
+
+                    self.assertEqual(probe_res, {"status": "invalid"})
+                    self.assertLess(probe_dt, 0.35)
+
+                    t1.join(timeout=3.0)
+                    t2.join(timeout=3.0)
+                    self.assertEqual(res1_box.get("res", {}).get("status"), "ok")
+                    self.assertEqual(res2_box.get("res", {}).get("status"), "ok")
+                    self.assertEqual(lock_state["max_active"], 1)
+                finally:
+                    stop_event.set()
+                    srv_thread.join(timeout=2.0)
 
 
 if __name__ == "__main__":

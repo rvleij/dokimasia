@@ -457,7 +457,7 @@ class Voorstel4Fase2GuardrailsAndRetryTests(unittest.TestCase):
         class _FakeResp:
             def __init__(self, body: dict):
                 self._raw = json.dumps(body).encode()
-            def read(self):
+            def read(self, size=-1):
                 return self._raw
             def __enter__(self):
                 return self

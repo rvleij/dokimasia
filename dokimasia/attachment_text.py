@@ -11,7 +11,6 @@ import glob
 import hashlib
 from html.parser import HTMLParser
 import importlib.util
-import json
 import os
 from pathlib import Path
 import selectors
@@ -21,6 +20,7 @@ import subprocess
 import sys
 import time
 
+from . import attachment_channel
 from .bills import extract_body_ibans
 from datetime import date
 import re
@@ -47,11 +47,12 @@ def payment_fields(text):
     return {'amount_cents': next(iter(amounts)) if len(amounts) == 1 else None,
             'due_date': next(iter(dates)) if len(dates) == 1 else ''}
 
-MAX_INPUT = 4 * 1024 * 1024
+MAX_INPUT = attachment_channel.MAX_INPUT
 MAX_TOTAL = 8 * 1024 * 1024
 MAX_ATTACHMENTS = 8
-MAX_OUTPUT = 650_000
-TIMEOUT = 8
+MAX_OUTPUT = attachment_channel.MAX_OUTPUT
+TIMEOUT = 18
+MESSAGE_BUDGET_S = 35
 TYPES = {'application/pdf': 'pdf',
          'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx',
          'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'xlsx',
@@ -61,14 +62,15 @@ EXTRA_TYPES = {'image/svg+xml': 'svg', 'text/calendar': 'ics', 'application/ics'
 PAYMENT_KINDS = frozenset(('pdf', 'docx', 'xlsx', 'pptx'))
 ALL_DOC_KINDS = frozenset(('pdf', 'docx', 'xlsx', 'pptx', 'svg', 'ics'))
 ALL_SANDBOX_KINDS = frozenset(('pdf', 'docx', 'xlsx', 'pptx', 'png', 'jpeg', 'svg', 'ics'))
-MAX_LINK_HOSTS = 20
-MAX_ACTIVE_REASONS = 16
-MAX_OCR_TEXT = 8_000
-MAX_OCR_HOSTS = 10
+MAX_LINK_HOSTS = attachment_channel.MAX_LINK_HOSTS
+MAX_ACTIVE_REASONS = attachment_channel.MAX_ACTIVE_REASONS
+MAX_OCR_HOSTS = attachment_channel.MAX_OCR_HOSTS
 MAX_OCR_EXCERPT = 4_000
 MIN_QR_IMAGE_BYTES = 512
 MAX_INLINE_DATA_IMAGES = 4
+MAX_INLINE_DATA_CANDIDATES = 16
 MAX_HTML_DATA_SCAN_BYTES = 10 * 1024 * 1024
+_ALLOWED_OCR_LANGS = frozenset(('eng', 'nld', 'deu'))
 DATA_IMAGE_TYPES = {
     'image/png': 'png',
     'image/jpeg': 'jpeg',
@@ -162,6 +164,7 @@ class _HtmlDataImageExtractor(HTMLParser):
     def __init__(self, *, max_images: int = MAX_INLINE_DATA_IMAGES, skip_hashes: set[str] | None = None):
         super().__init__(convert_charrefs=True)
         self.limit = max(0, int(max_images))
+        self.candidate_limit = 0 if self.limit <= 0 else max(self.limit, MAX_INLINE_DATA_CANDIDATES)
         self.seen: set[str] = set(skip_hashes or ())
         self.items: list[tuple[str, bytes, str]] = []
         self._in_style = 0
@@ -169,7 +172,7 @@ class _HtmlDataImageExtractor(HTMLParser):
         self._style_len = 0
 
     def _add_candidate(self, uri: str) -> None:
-        if len(self.items) >= self.limit:
+        if len(self.items) >= self.candidate_limit:
             return
         decoded = _decode_data_image_uri(uri)
         if decoded is None:
@@ -187,16 +190,16 @@ class _HtmlDataImageExtractor(HTMLParser):
         css = ''.join(self._style_chunks)
         self._style_chunks.clear()
         self._style_len = 0
-        for cand in _iter_css_data_urls(css, max_items=max(4, self.limit * 4)):
+        for cand in _iter_css_data_urls(css, max_items=max(4, self.candidate_limit * 4)):
             self._add_candidate(cand)
-            if len(self.items) >= self.limit:
+            if len(self.items) >= self.candidate_limit:
                 break
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = (tag or '').lower()
         if t == 'style':
             self._in_style += 1
-        if len(self.items) >= self.limit:
+        if len(self.items) >= self.candidate_limit:
             return
         for raw_name, raw_val in attrs:
             if not raw_val:
@@ -208,11 +211,11 @@ class _HtmlDataImageExtractor(HTMLParser):
             if t in _HTML_DATA_IMG_TAGS and attr in _HTML_DATA_IMG_ATTRS and val[:11].lower() == 'data:image/':
                 self._add_candidate(val)
             elif attr == 'style' and 'data:image/' in val.lower():
-                for cand in _iter_css_data_urls(val, max_items=max(4, self.limit * 2)):
+                for cand in _iter_css_data_urls(val, max_items=max(4, self.candidate_limit * 2)):
                     self._add_candidate(cand)
-                    if len(self.items) >= self.limit:
+                    if len(self.items) >= self.candidate_limit:
                         break
-            if len(self.items) >= self.limit:
+            if len(self.items) >= self.candidate_limit:
                 break
 
     def handle_endtag(self, tag: str) -> None:
@@ -222,7 +225,7 @@ class _HtmlDataImageExtractor(HTMLParser):
                 self._flush_style()
 
     def handle_data(self, data: str) -> None:
-        if self._in_style > 0 and data and len(self.items) < self.limit and self._style_len < MAX_HTML_DATA_SCAN_BYTES:
+        if self._in_style > 0 and data and len(self.items) < self.candidate_limit and self._style_len < MAX_HTML_DATA_SCAN_BYTES:
             remaining = MAX_HTML_DATA_SCAN_BYTES - self._style_len
             chunk = data[:remaining]
             self._style_chunks.append(chunk)
@@ -238,20 +241,39 @@ def _extract_html_data_images(
     *,
     max_images: int = MAX_INLINE_DATA_IMAGES,
     skip_hashes: set[str] | None = None,
+    include_overflow: bool = False,
 ) -> list[tuple[str, bytes, str]]:
     """Return deduplicated `(kind, data, sha256)` images from inline `data:image/` URIs in HTML."""
-    if not html_text or max_images <= 0:
+    if not html_text or (max_images <= 0 and not include_overflow):
         return []
     bounded = html_text[:MAX_HTML_DATA_SCAN_BYTES]
     if 'data:image/' not in bounded.lower():
         return []
-    parser = _HtmlDataImageExtractor(max_images=max_images, skip_hashes=skip_hashes)
+    parser = _HtmlDataImageExtractor(max_images=max_images + int(include_overflow), skip_hashes=skip_hashes)
     try:
         parser.feed(bounded)
         parser.close()
     except Exception:
-        return parser.items[:max_images]
-    return parser.items[:max_images]
+        pass
+    items = parser.items
+    if len(items) <= max_images:
+        return items
+    ranked = sorted(
+        enumerate(items),
+        key=lambda pair: (0 if pair[1][0] == 'svg' else 1, -len(pair[1][1]), pair[0]),
+    )
+    return [item for _idx, item in ranked[:max_images + int(include_overflow)]]
+
+
+def _validated_ocr_langs(raw: str) -> str:
+    if not raw:
+        return ''
+    selected: list[str] = []
+    for tok in re.split(r'[+,]', str(raw)):
+        lang = tok.strip().lower()
+        if lang in _ALLOWED_OCR_LANGS and lang not in selected:
+            selected.append(lang)
+    return '+'.join(selected)
 
 
 def _tessdata_dir() -> str:
@@ -277,6 +299,9 @@ def sandbox_command(kind):
     tessdata = _tessdata_dir()
     if tessdata:
         cmd += ['--setenv', 'TESSDATA_PREFIX', tessdata]
+    ocr_langs = _validated_ocr_langs(os.environ.get('DOKIMASIA_OCR_LANGS', ''))
+    if ocr_langs:
+        cmd += ['--setenv', 'DOKIMASIA_OCR_LANGS', ocr_langs]
     cmd += ['--ro-bind', '/usr', '/usr']
     for directory in ('/lib', '/lib64'):
         if Path(directory).exists():
@@ -293,11 +318,12 @@ def sandbox_command(kind):
     return cmd
 
 
-def extract_sandboxed(kind, data):
+def extract_sandboxed(kind, data, *, timeout: float | None = None):
     if kind not in ALL_SANDBOX_KINDS:
         return {'status': 'unsupported'}
     if len(data) > MAX_INPUT:
         return {'status': 'limit'}
+    eff_timeout = TIMEOUT if timeout is None else max(0.0, float(timeout))
     try:
         cmd = sandbox_command(kind)
         with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -310,7 +336,7 @@ def extract_sandboxed(kind, data):
             with selectors.DefaultSelector() as sel:
                 sel.register(proc.stdin, selectors.EVENT_WRITE)
                 sel.register(proc.stdout, selectors.EVENT_READ)
-                sent = 0; out = bytearray(); deadline = time.monotonic() + TIMEOUT
+                sent = 0; out = bytearray(); deadline = time.monotonic() + eff_timeout
                 try:
                     while sel.get_map():
                         if time.monotonic() >= deadline:
@@ -338,45 +364,7 @@ def extract_sandboxed(kind, data):
                             'timeout' if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)) else 'sandbox_failed'}
             if proc.returncode:
                 return {'status': 'sandbox_failed'}
-            result = json.loads(out)
-            if not isinstance(result, dict) or not isinstance(result.get('status'), str):
-                return {'status': 'invalid_output'}
-            if not isinstance(result.get('text', ''), str) or len(result.get('text', '')) > 100_000:
-                return {'status': 'limit'}
-            qr_hosts = result.get('qr_hosts')
-            if qr_hosts is not None and (
-                not isinstance(qr_hosts, list)
-                or len(qr_hosts) > 10
-                or any(not isinstance(h, str) or len(h) > 253 for h in qr_hosts)
-            ):
-                return {'status': 'invalid_output'}
-            link_hosts = result.get('link_hosts')
-            if link_hosts is not None and (
-                not isinstance(link_hosts, list)
-                or len(link_hosts) > MAX_LINK_HOSTS
-                or any(not isinstance(h, str) or not h or len(h) > 253 for h in link_hosts)
-            ):
-                return {'status': 'invalid_output'}
-            active_reasons = result.get('active_reasons')
-            if active_reasons is not None and (
-                not isinstance(active_reasons, list)
-                or len(active_reasons) > MAX_ACTIVE_REASONS
-                or any(not isinstance(r, str) or not r or len(r) > 64 for r in active_reasons)
-            ):
-                return {'status': 'invalid_output'}
-            if 'ocr_text' in result and (
-                not isinstance(result['ocr_text'], str) or len(result['ocr_text']) > MAX_OCR_TEXT
-            ):
-                return {'status': 'invalid_output'}
-            if 'ocr_hosts' in result and (
-                not isinstance(result['ocr_hosts'], list)
-                or len(result['ocr_hosts']) > MAX_OCR_HOSTS
-                or any(not isinstance(h, str) or not h or len(h) > 253 for h in result['ocr_hosts'])
-            ):
-                return {'status': 'invalid_output'}
-            if 'ocr_used' in result and not isinstance(result['ocr_used'], bool):
-                return {'status': 'invalid_output'}
-            return result
+            return attachment_channel.decode_result(out)
     except (OSError, RuntimeError, ValueError):
         return {'status': 'sandbox_unavailable'}
 
@@ -399,9 +387,30 @@ def inspect_attachments(msg) -> tuple[list[dict], list[dict], list[str], dict]:
     ocr_text_chunks: list[str] = []
     ocr_text_len = 0
     ocr_used = False
+    ocr_timed_out = False
+    budget_exceeded = False
     active_content: list[dict] = []
-    total = 0; count = 0; img_count = 0; inline_img_count = 0
+    total = count = img_count = inline_img_count = 0
+    remaining_html = MAX_HTML_DATA_SCAN_BYTES
     seen_img_hashes: set[str] = set()
+    image_gaps = 0
+
+    def image_gap(index: int, status: str) -> None:
+        # Keep coverage bounded even when a message has many embedded images.
+        nonlocal image_gaps
+        if image_gaps < MAX_ATTACHMENTS:
+            coverage.append({'index': index, 'status': status})
+            image_gaps += 1
+
+    def inspect(kind: str, data: bytes) -> dict:
+        nonlocal budget_exceeded
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            budget_exceeded = True
+            return {'status': 'budget_exceeded'}
+        if remaining <= attachment_channel.DEADLINE:
+            return attachment_channel.extract_external(kind, data, deadline=deadline)
+        return attachment_channel.extract_external(kind, data)
 
     def _collect_ocr(result: dict, attachment_meta: dict, seen_ibans: set[str]) -> None:
         nonlocal ocr_text_len, ocr_used
@@ -435,6 +444,7 @@ def inspect_attachments(msg) -> tuple[list[dict], list[dict], list[str], dict]:
     # Building/promoting this source never activates extraction: exact opt-in.
     # Disabled means no payload decode, socket probe or local fallback.
     enabled = os.environ.get('DOKIMASIA_ATTACHMENT_EXTRACTION') == '1'
+    deadline = time.monotonic() + MESSAGE_BUDGET_S if enabled else 0
     for index, part in enumerate(msg.walk()):
         if part.is_multipart():
             continue
@@ -445,70 +455,108 @@ def inspect_attachments(msg) -> tuple[list[dict], list[dict], list[str], dict]:
             ext = Path(name.lower()).suffix.removeprefix('.')
             if ext in ('png', 'jpg', 'jpeg'):
                 img_kind = 'jpeg' if ext == 'jpg' else ext
+        if enabled and (img_kind or mime == 'text/html' or name or mime in TYPES or mime in EXTRA_TYPES
+                        or part.get_content_disposition() == 'attachment'):
+            if budget_exceeded or time.monotonic() >= deadline:
+                budget_exceeded = True
+                image_gap(index, 'budget_exceeded')
+                continue
         if img_kind:
-            if not enabled or img_count >= MAX_ATTACHMENTS:
+            if not enabled:
+                continue
+            if img_count >= MAX_ATTACHMENTS:
+                image_gap(index, 'image_count_limit')
                 continue
             payload = part.get_payload()
             if not isinstance(payload, str) or len(payload) > MAX_INPUT * 2:
+                image_gap(index, 'limit')
                 continue
             data = part.get_payload(decode=True) or b''
-            if len(data) < MIN_QR_IMAGE_BYTES or len(data) > MAX_INPUT or total + len(data) > MAX_TOTAL:
+            if len(data) < MIN_QR_IMAGE_BYTES:
+                continue
+            if len(data) > MAX_INPUT:
+                image_gap(index, 'limit')
                 continue
             img_sha = hashlib.sha256(data).hexdigest()
             if img_sha in seen_img_hashes:
+                continue
+            if total + len(data) > MAX_TOTAL:
+                image_gap(index, 'limit')
                 continue
             seen_img_hashes.add(img_sha)
             total += len(data)
             img_count += 1
             img_item = {'index': index, 'sha256': img_sha}
-            from .attachment_channel import extract_external
-            result = extract_external(img_kind, data)
-            if result.get('status') == 'ok':
+            result = inspect(img_kind, data)
+            if result['status'] != 'ok':
+                image_gap(index, result['status'])
+                if result['status'] == 'timeout':
+                    ocr_timed_out = True
+            else:
                 for h in result.get('qr_hosts') or ():
                     if isinstance(h, str) and h and h not in qr_hosts:
                         qr_hosts.append(h)
                 _collect_ocr(result, img_item, set())
+                if result.get('ocr_timed_out') is True:
+                    ocr_timed_out = True
+                    coverage.append(dict(img_item, status='ocr_timeout'))
             continue
         if mime == 'text/html' and not name and part.get_content_disposition() != 'attachment':
-            if not enabled or inline_img_count >= MAX_INLINE_DATA_IMAGES or img_count >= MAX_ATTACHMENTS:
+            if not enabled:
                 continue
             raw_payload = part.get_payload()
-            if isinstance(raw_payload, str) and len(raw_payload) > MAX_HTML_DATA_SCAN_BYTES * 2:
+            if not remaining_html or (isinstance(raw_payload, str) and len(raw_payload) > MAX_HTML_DATA_SCAN_BYTES * 2):
+                image_gap(index, 'limit')
                 continue
             raw_bytes = part.get_payload(decode=True)
             if not isinstance(raw_bytes, (bytes, bytearray)) or not raw_bytes:
                 continue
-            if len(raw_bytes) > MAX_HTML_DATA_SCAN_BYTES:
-                raw_bytes = raw_bytes[:MAX_HTML_DATA_SCAN_BYTES]
+            if len(raw_bytes) > remaining_html:
+                raw_bytes = raw_bytes[:remaining_html]
+                image_gap(index, 'limit')
+            remaining_html -= len(raw_bytes)
             charset = part.get_content_charset() or 'utf-8'
             try:
                 html_text = bytes(raw_bytes).decode(charset, errors='replace')
             except LookupError:
                 html_text = bytes(raw_bytes).decode('utf-8', errors='replace')
-            from .attachment_channel import extract_external
+            # One extra unique candidate distinguishes an exact fit from omitted work.
+            slots = min(MAX_INLINE_DATA_IMAGES - inline_img_count, MAX_ATTACHMENTS - img_count)
             for d_kind, d_bytes, d_sha in _extract_html_data_images(
                 html_text,
-                max_images=MAX_INLINE_DATA_IMAGES - inline_img_count,
+                max_images=slots,
+                include_overflow=True,
                 skip_hashes=seen_img_hashes,
             ):
                 if d_sha in seen_img_hashes:
                     continue
                 if inline_img_count >= MAX_INLINE_DATA_IMAGES or img_count >= MAX_ATTACHMENTS:
+                    image_gap(index, 'image_count_limit')
                     break
                 if len(d_bytes) > MAX_INPUT or total + len(d_bytes) > MAX_TOTAL:
+                    image_gap(index, 'limit')
                     continue
                 seen_img_hashes.add(d_sha)
                 total += len(d_bytes)
                 img_count += 1
                 inline_img_count += 1
                 inline_item = {'index': index, 'sha256': d_sha, 'inline_data_uri': True}
-                result = extract_external(d_kind, d_bytes)
-                status = result.get('status')
-                if status == 'ok':
+                result = inspect(d_kind, d_bytes)
+                status = result['status']
+                if status != 'ok':
+                    image_gap(index, status)
+                    if status == 'timeout' and d_kind in ('png', 'jpeg'):
+                        ocr_timed_out = True
+                    if status == 'budget_exceeded':
+                        break
+                else:
                     for h in result.get('qr_hosts') or ():
                         if isinstance(h, str) and h and h not in qr_hosts:
                             qr_hosts.append(h)
                     _collect_ocr(result, inline_item, set())
+                    if result.get('ocr_timed_out') is True:
+                        ocr_timed_out = True
+                        coverage.append(dict(inline_item, status='ocr_timeout'))
                 raw_link_hosts = result.get('link_hosts')
                 if d_kind == 'svg' and isinstance(raw_link_hosts, list):
                     for h in raw_link_hosts[:MAX_LINK_HOSTS]:
@@ -547,10 +595,12 @@ def inspect_attachments(msg) -> tuple[list[dict], list[dict], list[str], dict]:
         item['sha256'] = hashlib.sha256(data).hexdigest()
         if kind == 'svg':
             seen_img_hashes.add(item['sha256'])
-        from .attachment_channel import extract_external
-        result = extract_external(kind, data)
+        result = inspect(kind, data)
         status = result['status']
-        coverage.append(dict(item, status=status))
+        cov_status = 'ocr_timeout' if (status == 'ok' and result.get('ocr_timed_out') is True) else status
+        coverage.append(dict(item, status=cov_status))
+        if result.get('ocr_timed_out') is True:
+            ocr_timed_out = True
         if status == 'ok' and kind in PAYMENT_KINDS:
             seen_ibans: set[str] = set()
             doc_text = result.get('text', '')
@@ -598,6 +648,10 @@ def inspect_attachments(msg) -> tuple[list[dict], list[dict], list[str], dict]:
         findings['ocr_link_hosts'] = sorted(ocr_link_hosts)
         findings['ocr_text_excerpt'] = ocr_text_excerpt
         findings['ocr_used'] = bool(ocr_used or ocr_link_hosts or ocr_text_excerpt)
+    if ocr_timed_out:
+        findings['ocr_timed_out'] = True
+    if budget_exceeded:
+        findings['budget_exceeded'] = True
     return accounts, coverage, qr_hosts, findings
 
 

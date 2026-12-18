@@ -1959,6 +1959,20 @@ class InvestigatorTransientOcrTests(unittest.TestCase):
             ocr_used=False,
         )
         self.assertNotIn("ocr_used", p_false)
+        self.assertNotIn("ocr_timed_out", p_false)
+
+        p_timeout = investigator_worker.build_job_payload(
+            facts={"from_addr": "a@b.example", "registrable_domain": "b.example"},
+            auth={"dmarc": "pass"},
+            signals={"floor": "review"},
+            verdict=classify.Verdict(verdict="review", confidence=0.7),
+            decision=policy.Decision(action="flag_only", level=1),
+            ocr_used=False,
+            ocr_timed_out=True,
+        )
+        self.assertIs(p_timeout["ocr_timed_out"], True)
+        self.assertNotIn("ocr_used", p_timeout)
+        self.assertNotIn("ocr_text", json.dumps(p_timeout))
 
     def test_initial_prompt_frames_ocr_excerpt_strictly_inside_untrusted_email_block(self):
         from dokimasia import investigator
@@ -2139,6 +2153,17 @@ class InvestigatorTransientOcrTests(unittest.TestCase):
         self.assertEqual(res["status"], "completed")
         self.assertEqual(m_att.call_count, 1)
         self.assertEqual(m_run.call_args.kwargs["ocr_excerpt"], "TRANSIENT_OCR_IBAN")
+
+        timed_out_job = copy.deepcopy(base_job)
+        timed_out_job["payload"].pop("ocr_used")
+        timed_out_job["payload"]["ocr_timed_out"] = True
+        with mock.patch.dict(os.environ, {"DOKIMASIA_ATTACHMENT_EXTRACTION": "1"}), \
+             mock.patch.object(attachment_text, "inspect_attachments", return_value=([], [], [], {"ocr_text_excerpt": "RETRIED_OCR_IBAN"})) as m_att_to, \
+             mock.patch.object(investigator_worker.investigator, "run_investigation", return_value=fake_trace) as m_run_to:
+            res_to = investigator_worker.process_one_job(_FakeConn(), cfg, _FakeBox(), timed_out_job)
+        self.assertEqual(res_to["status"], "completed")
+        self.assertEqual(m_att_to.call_count, 1)
+        self.assertEqual(m_run_to.call_args.kwargs["ocr_excerpt"], "RETRIED_OCR_IBAN")
 
         no_ocr_job = copy.deepcopy(base_job)
         no_ocr_job["payload"].pop("ocr_used")

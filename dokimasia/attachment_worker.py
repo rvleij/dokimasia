@@ -5,8 +5,10 @@ import os
 import re
 import resource
 import shutil
+import signal
 import subprocess
 import sys
+import time
 from urllib.parse import urlparse
 
 MAX_INPUT = 4 * 1024 * 1024
@@ -15,10 +17,12 @@ MAX_QR_PAGES = 3
 MAX_QR_HOSTS = 10
 MAX_OCR_PAGES = 2
 MAX_OCR_TEXT = 8_000
-MAX_OCR_EDGE = 2400
+MAX_OCR_EDGE = 2000
 MAX_OCR_HOSTS = 10
 OCR_TEXT_MIN_CHARS = 40
-OCR_TIMEOUT_S = 3
+OCR_TIMEOUT_S = 12
+OCR_TOTAL_TIMEOUT_S = 15
+_ALLOWED_OCR_LANGS = ("eng", "nld", "deu")
 MAX_LINK_HOSTS = 20
 MAX_XML_NODES = 10_000
 MAX_IMAGE_DIM = 4096
@@ -205,16 +209,25 @@ def _ocr_langs_and_tessdata() -> tuple[str, str]:
     candidates.extend(sorted(glob.glob("/usr/share/tesseract-ocr/*/tessdata"), reverse=True))
     candidates.append("/usr/share/tessdata")
     first_existing = ""
+    raw_req = (os.environ.get("DOKIMASIA_OCR_LANGS") or "").strip()
     for directory in candidates:
         if not directory or not os.path.isdir(directory):
             continue
         if not first_existing:
             first_existing = directory
         found = [
-            lang for lang in ("eng", "nld", "deu")
+            lang for lang in _ALLOWED_OCR_LANGS
             if os.path.isfile(os.path.join(directory, f"{lang}.traineddata"))
         ]
         if found:
+            if raw_req:
+                selected: list[str] = []
+                for tok in re.split(r"[+,]", raw_req):
+                    lang = tok.strip().lower()
+                    if lang in found and lang not in selected:
+                        selected.append(lang)
+                if selected:
+                    return "+".join(selected), directory
             return "+".join(found), directory
     return "eng", first_existing
 
@@ -229,7 +242,7 @@ def _normalize_ocr_text(raw: str) -> str:
     return "\n".join(lines)[:MAX_OCR_TEXT]
 
 
-def _ocr_pixmap(pix) -> tuple[str, bool]:
+def _ocr_pixmap(pix, *, timeout: float | None = None, status_out: dict | None = None) -> tuple[str, bool]:
     """Run offline Tesseract OCR on a PyMuPDF Pixmap via stdin/stdout pipes (zero temp files)."""
     tess_bin = _find_tesseract()
     if not tess_bin:
@@ -268,22 +281,38 @@ def _ocr_pixmap(pix) -> tuple[str, bool]:
         env["TESSDATA_PREFIX"] = os.environ["TESSDATA_PREFIX"]
     if os.environ.get("LD_LIBRARY_PATH"):
         env["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH"]
+    eff_timeout = OCR_TIMEOUT_S if timeout is None else max(0.1, float(timeout))
     try:
         proc = subprocess.run(
-            [tess_bin, "stdin", "stdout", "-l", langs, "--psm", "6"],
+            [tess_bin, "stdin", "stdout", "-l", langs, "--oem", "1", "--psm", "6"],
             input=png_bytes,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            timeout=OCR_TIMEOUT_S,
+            timeout=eff_timeout,
             env=env,
             check=False,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except subprocess.TimeoutExpired:
+        if status_out is not None:
+            status_out["timed_out"] = True
+        return "", False
+    except OSError:
         return "", False
     if proc.returncode != 0:
+        if status_out is not None and proc.returncode in (-signal.SIGXCPU, 128 + signal.SIGXCPU):
+            status_out["timed_out"] = True
         return "", False
     raw = (proc.stdout or b"").decode("utf-8", errors="replace")
     return _normalize_ocr_text(raw), True
+
+
+_ORIG_OCR_PIXMAP = _ocr_pixmap
+
+
+def _call_ocr_pixmap(pix, *, timeout: float | None = None, status_out: dict | None = None) -> tuple[str, bool]:
+    if _ocr_pixmap is _ORIG_OCR_PIXMAP:
+        return _ocr_pixmap(pix, timeout=timeout, status_out=status_out)
+    return _ocr_pixmap(pix)
 
 
 def _pdf_decode_name(raw_name: str) -> str:
@@ -1039,6 +1068,12 @@ def _scan_pdf_active_content(doc, data: bytes) -> tuple[list[str], bool]:
     return sorted(reasons), broken_xref_table
 
 
+def _page_dpi(width, height):
+    """Preserve native 150 DPI for ordinary pages and bound large surfaces before rendering."""
+    longest = max(width, height)
+    return min(150, int(MAX_IMAGE_DIM * 72 / longest)) if 0 < longest < float('inf') else 0
+
+
 def extract(kind, data):
     if len(data) > MAX_INPUT:
         return {'status': 'limit'}
@@ -1053,13 +1088,29 @@ def extract(kind, data):
                 return {'status': 'limit'}
             pix = page.get_pixmap(colorspace=pymupdf.csGRAY, alpha=False)
             qr_hosts = _qr_hosts_from_pixmap(pix)
-            ocr_text, ocr_used = _ocr_pixmap(pix)
+            if max(rect.width, rect.height) > MAX_OCR_EDGE:
+                scale = MAX_OCR_EDGE / max(rect.width, rect.height)
+                ocr_pix = page.get_pixmap(
+                    matrix=pymupdf.Matrix(scale, scale),
+                    colorspace=pymupdf.csGRAY,
+                    alpha=False,
+                )
+            else:
+                ocr_pix = pix
+            ocr_status: dict = {}
+            ocr_text, ocr_used = _call_ocr_pixmap(
+                ocr_pix,
+                timeout=OCR_TIMEOUT_S,
+                status_out=ocr_status,
+            )
             ocr_hosts = _extract_http_hosts(ocr_text)[:MAX_OCR_HOSTS] if ocr_text else []
             out = {'status': 'ok', 'text': '', 'qr_hosts': qr_hosts, 'ocr_used': bool(ocr_used)}
             if ocr_text:
                 out['ocr_text'] = ocr_text
             if ocr_hosts:
                 out['ocr_hosts'] = ocr_hosts
+            if ocr_status.get('timed_out'):
+                out['ocr_timed_out'] = True
             return out
     if kind == 'pdf':
         import pymupdf
@@ -1080,9 +1131,11 @@ def extract(kind, data):
             ocr_chunks: list[str] = []
             ocr_len = 0
             ocr_used = False
+            ocr_timed_out = False
+            ocr_deadline: float | None = None
             for idx, page in enumerate(doc):
                 text = page.get_text()
-                size += len(text)
+                size += len(text) + int(bool(chunks))
                 if size > MAX_TEXT:
                     return {'status': 'limit'}
                 chunks.append(text)
@@ -1118,7 +1171,8 @@ def extract(kind, data):
                 )
                 if need_qr or need_ocr:
                     try:
-                        pix = page.get_pixmap(dpi=150, colorspace=pymupdf.csGRAY, alpha=False)
+                        dpi = _page_dpi(page.rect.width, page.rect.height)
+                        pix = page.get_pixmap(dpi=dpi, colorspace=pymupdf.csGRAY, alpha=False) if dpi else None
                     except Exception:
                         pix = None
                     if pix is not None:
@@ -1130,25 +1184,40 @@ def extract(kind, data):
                             except Exception:
                                 pass
                         if need_ocr:
-                            try:
-                                page_ocr, page_ocr_used = _ocr_pixmap(pix)
-                                if page_ocr_used:
-                                    ocr_used = True
-                                if page_ocr:
-                                    remaining = MAX_OCR_TEXT - ocr_len
-                                    if remaining > 0:
-                                        piece = page_ocr[:remaining]
-                                        ocr_chunks.append(piece)
-                                        ocr_len += len(piece) + 1
-                            except Exception:
-                                pass
+                            if ocr_deadline is None:
+                                ocr_deadline = time.monotonic() + OCR_TOTAL_TIMEOUT_S
+                            remaining = ocr_deadline - time.monotonic()
+                            if remaining <= 0.5:
+                                ocr_timed_out = True
+                            else:
+                                try:
+                                    page_status: dict = {}
+                                    page_ocr, page_ocr_used = _call_ocr_pixmap(
+                                        pix,
+                                        timeout=min(OCR_TIMEOUT_S, remaining),
+                                        status_out=page_status,
+                                    )
+                                    if page_status.get('timed_out'):
+                                        ocr_timed_out = True
+                                    if page_ocr_used:
+                                        ocr_used = True
+                                    if page_ocr:
+                                        remaining_chars = MAX_OCR_TEXT - ocr_len
+                                        if remaining_chars > 0:
+                                            piece = page_ocr[:remaining_chars]
+                                            ocr_chunks.append(piece)
+                                            ocr_len += len(piece) + 1
+                                except Exception:
+                                    pass
             text = '\n'.join(chunks)
             ocr_text = '\n'.join(ocr_chunks)[:MAX_OCR_TEXT].strip()
             ocr_hosts = _extract_http_hosts(ocr_text)[:MAX_OCR_HOSTS] if ocr_text else []
             link_hosts = sorted(link_hosts_set)[:MAX_LINK_HOSTS]
+            has_content = bool(text.strip() or ocr_text or qr_hosts or link_hosts)
+            status = 'ok' if has_content else ('timeout' if ocr_timed_out else 'no_text')
             out = {
-                'status': 'ok' if (text.strip() or ocr_text or qr_hosts or link_hosts) else 'no_text',
-                'text': text,
+                'status': status,
+                'text': '' if status == 'timeout' else text,
             }
             if qr_hosts:
                 out['qr_hosts'] = qr_hosts
@@ -1160,6 +1229,8 @@ def extract(kind, data):
                 out['ocr_hosts'] = ocr_hosts
             if ocr_used:
                 out['ocr_used'] = True
+            if ocr_timed_out:
+                out['ocr_timed_out'] = True
             return out
     if kind == 'svg':
         import xml.etree.ElementTree as ET
@@ -1328,7 +1399,7 @@ def extract(kind, data):
 
 def main():
     resource.setrlimit(resource.RLIMIT_AS, (448 * 1024 * 1024, 448 * 1024 * 1024))
-    resource.setrlimit(resource.RLIMIT_CPU, (5, 5))
+    resource.setrlimit(resource.RLIMIT_CPU, (20, 20))
     resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
     resource.setrlimit(resource.RLIMIT_NOFILE, (32, 32))
     resource.setrlimit(resource.RLIMIT_NPROC, (16, 16))

@@ -8,7 +8,7 @@ import struct
 import threading
 import time
 from .attachment_channel import MAX_INPUT, MAX_OUTPUT, DEADLINE, SOCKET, receive, send
-from .attachment_text import extract_sandboxed
+from .attachment_text import TIMEOUT, extract_sandboxed
 
 
 def serve():
@@ -29,7 +29,10 @@ def serve():
         server.bind(path)
         os.chmod(path, 0o666)  # Volume is shared only with the four mailbox daemons.
         server.listen(4)
-        slots = threading.BoundedSemaphore(1)
+        conn_slots = threading.BoundedSemaphore(3)
+        work_lock = threading.Lock()
+        probe_lock = threading.Lock()
+
         def handle(conn):
             try:
                 with conn:
@@ -41,8 +44,40 @@ def serve():
                     kind, sep, data = payload.partition(b'\n')
                     if not sep or kind not in (b'pdf', b'docx', b'xlsx', b'pptx', b'png', b'jpeg', b'svg', b'ics') or len(data) > MAX_INPUT:
                         result = {'status': 'invalid_request'}
+                    elif len(data) == 0:
+                        lock_wait = max(0.0, deadline - time.monotonic() - 0.5)
+                        if not probe_lock.acquire(timeout=lock_wait):
+                            result = {'status': 'timeout'}
+                        else:
+                            try:
+                                remaining = deadline - time.monotonic() - 0.2
+                                if remaining <= 0.1:
+                                    result = {'status': 'timeout'}
+                                else:
+                                    result = extract_sandboxed(
+                                        kind.decode('ascii'),
+                                        data,
+                                        timeout=min(TIMEOUT, remaining),
+                                    )
+                            finally:
+                                probe_lock.release()
                     else:
-                        result = extract_sandboxed(kind.decode('ascii'), data)
+                        lock_wait = max(0.0, deadline - time.monotonic() - 1.0)
+                        if not work_lock.acquire(timeout=lock_wait):
+                            result = {'status': 'timeout'}
+                        else:
+                            try:
+                                remaining = deadline - time.monotonic() - 0.5
+                                if remaining <= 0.5:
+                                    result = {'status': 'timeout'}
+                                else:
+                                    result = extract_sandboxed(
+                                        kind.decode('ascii'),
+                                        data,
+                                        timeout=min(TIMEOUT, remaining),
+                                    )
+                            finally:
+                                work_lock.release()
                     output = json.dumps(result).encode()
                     if len(output) > MAX_OUTPUT:
                         output = b'{"status":"limit"}'
@@ -50,16 +85,16 @@ def serve():
             except (OSError, ValueError):
                 pass  # Never log request data or parser output.
             finally:
-                slots.release()
+                conn_slots.release()
         try:
             while True:
                 # Bound accepted connections/threads, not only running parsers.
-                slots.acquire()
+                conn_slots.acquire()
                 try:
                     conn, _ = server.accept()
                     threading.Thread(target=handle, args=(conn,), daemon=True).start()
                 except BaseException:
-                    slots.release()
+                    conn_slots.release()
                     raise
         finally:
             os.unlink(path)

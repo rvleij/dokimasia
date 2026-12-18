@@ -24,7 +24,7 @@ def _fake_http_resp(body: dict):
     raw = json.dumps(body).encode("utf-8")
 
     class _Resp:
-        def read(self):
+        def read(self, size=-1):
             return raw
 
         def __enter__(self):

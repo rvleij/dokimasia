@@ -62,3 +62,6 @@ Thumbs.db
 .vscode/
 *.swp
 *.swo
+
+# Machine-local Compose variable names generated from the instance TOML
+/config/.service-env/

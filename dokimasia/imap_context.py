@@ -14,6 +14,7 @@ Strictly read-only by construction:
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from email.utils import getaddresses, parsedate_to_datetime
 import logging
@@ -603,13 +604,39 @@ def _uid_search_text_or_subject(
     return _uid_search(box, "SINCE", since_str, keyword, f'"{folded}"')
 
 
-def _fetch_peek(box, uid: int) -> bytes | None:
+@dataclass
+class ContextBudget:
+    """One allowance across all history queries for this review."""
+    remaining: int = features.MAX_MESSAGE_BYTES
+    fetches: int = 64
+    limited: bool = False
+
+
+def _fetch_peek(box, uid: int, budget: ContextBudget | None = None) -> bytes | None:
     if box is None or getattr(box, "conn", None) is None:
         return None
+    if budget is None:
+        budget = ContextBudget()
+    if budget.remaining <= 0 or budget.fetches <= 0:
+        budget.limited = True
+        return None
+    budget.fetches -= 1
     try:
-        return box.fetch_raw(uid)
+        from .imap_client import Mailbox
+        if isinstance(box, Mailbox):
+            raw = box.fetch_raw(uid, max_bytes=budget.remaining)
+        else:
+            raw = box.fetch_raw(uid)
+        budget.remaining -= len(raw)
+        if budget.remaining < 0:
+            raise features.InspectionLimit("history size")
+        return raw
+    except features.InspectionLimit:
+        budget.limited = True
+        budget.remaining = 0
+        return None
     except Exception as exc:
-        log.debug("imap_context PEEK fetch uid=%s failed: %s", uid, exc)
+        log.debug("imap_context PEEK fetch uid=%s failed: %s", uid, type(exc).__name__)
         return None
 
 
@@ -641,6 +668,18 @@ def _addr_matches_domain(addr: str, registrable_dom: str) -> bool:
     )
 
 
+def _parse_history_message(raw: bytes, budget: ContextBudget | None = None):
+    """Parse one historical message safely; mark budget.limited on InspectionLimit."""
+    try:
+        return features.parse_message(raw)
+    except features.InspectionLimit:
+        if budget is not None:
+            budget.limited = True
+        return None
+    except Exception:
+        return None
+
+
 def fetch_thread_context(
     box,
     *,
@@ -653,8 +692,10 @@ def fetch_thread_context(
     max_messages: int = 5,
     max_chars: int = 1500,
     deadline: float | None = None,
+    budget: ContextBudget | None = None,
 ) -> list[dict]:
     """Fetch chronological thread turns via Message-ID references and verified subject fallback."""
+    budget = budget or ContextBudget()
     if max_messages <= 0 or box is None or getattr(box, "conn", None) is None:
         return []
     allowed = resolve_context_folders(box, preferred=folders)
@@ -696,8 +737,11 @@ def fetch_thread_context(
                 for uid in reversed(uids):
                     if _deadline_exceeded(deadline):
                         break
-                    raw = _fetch_peek(box, uid)
+                    raw = _fetch_peek(box, uid, budget)
                     if not raw:
+                        continue
+                    msg_obj = _parse_history_message(raw, budget)
+                    if msg_obj is None:
                         continue
                     item = sanitize_excerpt(raw, max_chars=max_chars)
                     item_mid = _normalize_mid(item.get("message_id") or "")
@@ -709,7 +753,7 @@ def fetch_thread_context(
                     item["direction"] = "sent" if sent else "inbound"
                     item["folder"] = folder
                     item["uid"] = uid
-                    ts = _parse_date_ts(features.parse_message(raw))
+                    ts = _parse_date_ts(msg_obj)
                     prev = entries_by_key.get(dedupe_key)
                     if prev is None or (sent and prev[2].get("direction") != "sent"):
                         entries_by_key[dedupe_key] = (ts, uid, item)
@@ -739,10 +783,12 @@ def fetch_thread_context(
                 if fetched_here >= max_probe:
                     break
                 fetched_here += 1
-                raw = _fetch_peek(box, uid)
+                raw = _fetch_peek(box, uid, budget)
                 if not raw:
                     continue
-                msg_obj = features.parse_message(raw)
+                msg_obj = _parse_history_message(raw, budget)
+                if msg_obj is None:
+                    continue
                 raw_subject = str(msg_obj.get("Subject") or "")
                 if features.subject_key(raw_subject) != norm_subj_key:
                     continue
@@ -779,8 +825,10 @@ def fetch_sender_history(
     limit: int = 3,
     max_chars: int = 1200,
     deadline: float | None = None,
+    budget: ContextBudget | None = None,
 ) -> list[dict]:
     """Fetch up to `limit` most recent messages exchanged with `from_addr`."""
+    budget = budget or ContextBudget()
     addr = (from_addr or "").strip().lower()
     if limit <= 0 or not addr or "@" not in addr:
         return []
@@ -810,8 +858,11 @@ def fetch_sender_history(
         for uid in reversed(uids):
             if _deadline_exceeded(deadline) or picked_here >= limit:
                 break
-            raw = _fetch_peek(box, uid)
+            raw = _fetch_peek(box, uid, budget)
             if not raw:
+                continue
+            msg_obj = _parse_history_message(raw, budget)
+            if msg_obj is None:
                 continue
             item = sanitize_excerpt(raw, max_chars=max_chars)
             item_mid = _normalize_mid(item.get("message_id") or "")
@@ -825,7 +876,7 @@ def fetch_sender_history(
             item["direction"] = "sent" if sent else "inbound"
             item["folder"] = folder
             item["uid"] = uid
-            ts = _parse_date_ts(features.parse_message(raw))
+            ts = _parse_date_ts(msg_obj)
             entries_by_key[dedupe_key] = (ts, uid, item)
             picked_here += 1
 
@@ -844,8 +895,10 @@ def fetch_org_peer_history(
     limit: int = 3,
     max_chars: int = 1000,
     deadline: float | None = None,
+    budget: ContextBudget | None = None,
 ) -> list[dict]:
     """Fetch history with other addresses at the same non-shared organisation domain."""
+    budget = budget or ContextBudget()
     dom = (registrable_domain or "").strip().lower().rstrip(".")
     if limit <= 0 or not dom or baseline.is_shared_sender_domain(dom):
         return []
@@ -879,8 +932,11 @@ def fetch_org_peer_history(
             if _deadline_exceeded(deadline) or picked_here >= limit or probed_here >= max_probe:
                 break
             probed_here += 1
-            raw = _fetch_peek(box, uid)
+            raw = _fetch_peek(box, uid, budget)
             if not raw:
+                continue
+            msg_obj = _parse_history_message(raw, budget)
+            if msg_obj is None:
                 continue
             item = sanitize_excerpt(raw, max_chars=max_chars)
             item_mid = _normalize_mid(item.get("message_id") or "")
@@ -906,7 +962,7 @@ def fetch_org_peer_history(
             item["direction"] = "sent" if sent else "inbound"
             item["folder"] = folder
             item["uid"] = uid
-            ts = _parse_date_ts(features.parse_message(raw))
+            ts = _parse_date_ts(msg_obj)
             entries_by_key[dedupe_key] = (ts, uid, item)
             picked_here += 1
 
@@ -925,8 +981,10 @@ def search_full_body(
     limit: int = 3,
     max_chars: int = 1000,
     deadline: float | None = None,
+    budget: ContextBudget | None = None,
 ) -> list[dict]:
     """Bounded read-only `UID SEARCH SINCE <date> TEXT "<term>"` across allowed folders."""
+    budget = budget or ContextBudget()
     if limit <= 0 or box is None or getattr(box, "conn", None) is None:
         return []
     allowed = resolve_context_folders(box, preferred=folders)
@@ -973,8 +1031,11 @@ def search_full_body(
             for uid in reversed(uids):
                 if _deadline_exceeded(deadline) or picked_here >= limit:
                     break
-                raw = _fetch_peek(box, uid)
+                raw = _fetch_peek(box, uid, budget)
                 if not raw:
+                    continue
+                msg_obj = _parse_history_message(raw, budget)
+                if msg_obj is None:
                     continue
                 item = sanitize_excerpt(raw, max_chars=max_chars)
                 item_mid = _normalize_mid(item.get("message_id") or "")
@@ -988,7 +1049,7 @@ def search_full_body(
                 item["direction"] = "sent" if sent else "inbound"
                 item["folder"] = folder
                 item["uid"] = uid
-                ts = _parse_date_ts(features.parse_message(raw))
+                ts = _parse_date_ts(msg_obj)
                 entries_by_key[dedupe_key] = (ts, uid, item)
                 picked_here += 1
 
@@ -1171,6 +1232,7 @@ def gather_doubt_context(
     org_peer_messages: list[dict] = []
     body_search_messages: list[dict] = []
     truncated = False
+    budget = ContextBudget()
 
     if not exclude_mid and msg is not None:
         try:
@@ -1216,6 +1278,7 @@ def gather_doubt_context(
                         folders=allowed,
                         max_messages=total_cap,
                         deadline=deadline,
+                        budget=budget,
                     )
                     thread_messages = _dedupe_new(
                         raw_thread, seen_mids, seen_keys, excl_mid, total_cap
@@ -1241,6 +1304,7 @@ def gather_doubt_context(
                             folders=allowed,
                             limit=min(3, total_cap),
                             deadline=deadline,
+                            budget=budget,
                         )
                         sender_messages = _dedupe_new(
                             raw_sender, seen_mids, seen_keys, excl_mid, min(3, rem)
@@ -1267,6 +1331,7 @@ def gather_doubt_context(
                             folders=allowed,
                             limit=min(3, rem),
                             deadline=deadline,
+                            budget=budget,
                         )
                         org_peer_messages = _dedupe_new(
                             raw_peers, seen_mids, seen_keys, excl_mid, min(3, rem)
@@ -1299,6 +1364,7 @@ def gather_doubt_context(
                                 folders=allowed,
                                 limit=min(3, rem),
                                 deadline=deadline,
+                                budget=budget,
                             )
                             body_search_messages = _dedupe_new(
                                 raw_body, seen_mids, seen_keys, excl_mid, min(3, rem)
@@ -1342,5 +1408,6 @@ def gather_doubt_context(
         "prompt_block": prompt_block,
         "nonce": nonce,
         "elapsed_ms": elapsed_ms,
-        "truncated": truncated,
+        "truncated": truncated or budget.limited,
+        "inspection_limit": budget.limited,
     }

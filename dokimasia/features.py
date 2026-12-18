@@ -2,8 +2,12 @@
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
+from contextvars import ContextVar
 import email
 import email.policy
+from email.feedparser import BytesFeedParser
+import time
 import ipaddress
 import quopri
 import re
@@ -244,8 +248,45 @@ RISKY_EXT = {".html", ".htm", ".js", ".mjs", ".iso", ".img", ".hta", ".scr", ".l
 MULTI_SUFFIX = {"co.uk", "org.uk", "com.au", "co.nz", "co.za", "com.br", "co.jp"}
 
 
+# Hard ceilings on local work. No extra IMAP round trip or cloud request.
+MAX_MESSAGE_BYTES = 64 * 1024 * 1024
+MAX_MIME_NODES = 512
+MAX_MIME_DEPTH = 32
+MAX_BODY_CHARS = 16 * 1024 * 1024
+MAX_HTML_DEPTH = 256
+MAX_URL_CANDIDATES = 8192
+MAX_PARSE_CPU_SECONDS = 10.0
+
+
+class InspectionLimit(ValueError):
+    """Deterministic resource refusal. Never retry an identical body."""
+
+
+class _BoundedParser(BytesFeedParser):
+    # The stdlib feed parser creates a node before processing its headers.
+    # Check here so a rejected tree never has to be materialized or walked.
+    nodes = 0
+
+    def _new_message(self):
+        self.nodes += 1
+        if self.nodes > MAX_MIME_NODES or len(self._msgstack) >= MAX_MIME_DEPTH:
+            raise InspectionLimit("MIME structure")
+        super()._new_message()
+
+
 def parse_message(raw: bytes) -> EmailMessage:
-    return email.message_from_bytes(raw, policy=email.policy.default)
+    if len(raw) > MAX_MESSAGE_BYTES:
+        raise InspectionLimit("message size")
+    parser = _BoundedParser(policy=email.policy.default)
+    deadline = time.thread_time() + MAX_PARSE_CPU_SECONDS
+    for start in range(0, len(raw), 64 * 1024):
+        parser.feed(raw[start:start + 64 * 1024])
+        if time.thread_time() > deadline:
+            raise InspectionLimit("MIME processing time")
+    result = parser.close()
+    if time.thread_time() > deadline:
+        raise InspectionLimit("MIME processing time")
+    return result
 
 
 def registrable_domain(host: str) -> str:
@@ -623,7 +664,10 @@ class _TextHTML(HTMLParser):
         hard_hidden, vis_hidden, fs_hidden, _, _ = _next_css_visibility_state(
             attrs_dict, p_hard, p_vis, p_fs, False, False,
         )
-        self._stack.append((tag_l, in_skip, hard_hidden, vis_hidden, fs_hidden))
+        if len(self._stack) >= MAX_HTML_DEPTH:
+            _note_soft_limit("html_depth")
+        else:
+            self._stack.append((tag_l, in_skip, hard_hidden, vis_hidden, fs_hidden))
         if not in_skip and tag_l in {"p", "br", "tr", "div", "li"}:
             self.all_out.append("\n")
             if not (hard_hidden or vis_hidden or fs_hidden):
@@ -724,6 +768,8 @@ def _unwrap_encapsulated_messages(part: EmailMessage) -> list[EmailMessage]:
                 return []
             try:
                 parsed = parse_message(data)
+            except InspectionLimit:
+                raise
             except Exception:
                 return []
             return [parsed] if parsed is not None else []
@@ -739,6 +785,8 @@ def _unwrap_encapsulated_messages(part: EmailMessage) -> list[EmailMessage]:
         return []
     try:
         parsed = parse_message(bytes(data))
+    except InspectionLimit:
+        raise
     except Exception:
         return []
     return [parsed] if parsed is not None else []
@@ -750,7 +798,54 @@ def _sanitize_encap_header(value: str, limit: int = 160) -> str:
     return " ".join(cleaned.split())[:limit]
 
 
+# The same immutable message feeds body analysis, link checks and multiple
+# policy evaluations. Scope decoded text and soft limit flags to that call.
+_decoded_parts: ContextVar[dict | None] = ContextVar("decoded_parts", default=None)
+_soft_limits: ContextVar[set[str] | None] = ContextVar("soft_limits", default=None)
+MAX_CACHED_PARTS = 16
+MAX_CACHED_CHARS_PER_PART = 64 * 1024
+
+
+def _note_soft_limit(kind: str) -> None:
+    limits = _soft_limits.get()
+    if limits is not None:
+        limits.add(kind)
+
+
+def message_soft_limits() -> set[str]:
+    """Return soft intake limit names hit during the active message_decoding() scope."""
+    limits = _soft_limits.get()
+    return set(limits) if limits else set()
+
+
+@contextmanager
+def message_decoding():
+    cache = {}
+    limits: set[str] = set()
+    token = _decoded_parts.set(cache)
+    limit_token = _soft_limits.set(limits)
+    try:
+        yield
+    finally:
+        cache.clear()
+        limits.clear()
+        _decoded_parts.reset(token)
+        _soft_limits.reset(limit_token)
+
+
 def _decode_text_part(part: EmailMessage) -> str:
+    cache = _decoded_parts.get()
+    if cache is None:
+        return _decode_uncached(part)
+    if part in cache:
+        return cache[part]
+    text = _decode_uncached(part)
+    if len(cache) < MAX_CACHED_PARTS and len(text) <= MAX_CACHED_CHARS_PER_PART:
+        cache[part] = text
+    return text
+
+
+def _decode_uncached(part: EmailMessage) -> str:
     """Decode a text/* MIME leaf, falling back to UTF-8/cp1252 on unknown or malformed charsets."""
     try:
         content = part.get_content()
@@ -777,11 +872,17 @@ def _decode_text_part(part: EmailMessage) -> str:
     return ""
 
 
-def _own_body_parts(msg: EmailMessage) -> tuple[str, str]:
+class _BodyBudget:
+    def __init__(self):
+        self.remaining = MAX_BODY_CHARS
+
+
+def _own_body_parts(msg: EmailMessage, budget: _BodyBudget | None = None) -> tuple[str, str]:
     """Return normalized (text/plain, stripped text/html) for this message level only.
 
     Skips attachments, report-status subparts, and encapsulated message/rfc822 or message/global parts.
     """
+    budget = budget or _BodyBudget()
     plain_chunks: list[str] = []
     html_chunks: list[str] = []
     stack: list[EmailMessage] = [msg]
@@ -804,16 +905,21 @@ def _own_body_parts(msg: EmailMessage) -> tuple[str, str]:
         if "attachment" in disp:
             continue
         try:
-            if ctype == "text/plain":
-                content = _decode_text_part(part)
-                if content.strip():
+            if ctype not in ("text/plain", "text/html"):
+                continue
+            content = _decode_text_part(part)
+            budget.remaining -= len(content)
+            if budget.remaining < 0:
+                raise InspectionLimit("decoded body")
+            if content.strip():
+                if ctype == "text/plain":
                     plain_chunks.append(content)
-            elif ctype == "text/html":
-                content = _decode_text_part(part)
-                if content.strip():
+                else:
                     converted = html_to_text(content)
                     if converted.strip():
                         html_chunks.append(converted)
+        except InspectionLimit:
+            raise
         except Exception:
             continue
     return (
@@ -972,9 +1078,11 @@ def encapsulated_messages(
     max_depth: int = MAX_ENCAPSULATED_DEPTH,
     max_messages: int = MAX_ENCAPSULATED_MESSAGES,
     max_chars: int = 6000,
+    budget: _BodyBudget | None = None,
 ) -> list[dict]:
     """Extract bounded, sanitized encapsulated message/rfc822 and message/global parts."""
     max_chars = max(0, int(max_chars))
+    budget = budget or _BodyBudget()
     out: list[dict] = []
     stack: list[tuple[EmailMessage, int, bool]] = [(msg, 0, True)]
     visited_nodes = 0
@@ -992,7 +1100,7 @@ def encapsulated_messages(
             for inner in _unwrap_encapsulated_messages(node):
                 if len(out) >= max_messages:
                     break
-                inner_plain, inner_html = _own_body_parts(inner)
+                inner_plain, inner_html = _own_body_parts(inner, budget)
                 inner_text, inner_div = _merge_body_alternatives(
                     inner_plain[:max_chars], inner_html[:max_chars], max_chars
                 )
@@ -1031,11 +1139,12 @@ def body_analysis(msg: EmailMessage, max_chars: int = 6000) -> dict:
     and flags divergence for two substantive low-overlap parts or unmatched stubs.
     """
     max_chars = max(0, int(max_chars))
-    outer_plain, outer_html = _own_body_parts(msg)
+    budget = _BodyBudget()
+    outer_plain, outer_html = _own_body_parts(msg, budget)
     outer_plain_b = outer_plain[:max_chars]
     outer_html_b = outer_html[:max_chars]
     outer_text, outer_divergent = _merge_body_alternatives(outer_plain_b, outer_html_b, max_chars)
-    encap = encapsulated_messages(msg, max_chars=max_chars)
+    encap = encapsulated_messages(msg, max_chars=max_chars, budget=budget)
     if not encap:
         return {
             "text": outer_text,
@@ -1205,13 +1314,20 @@ def clean_extracted_url(raw: str) -> str:
 
 def extract_plain_urls(text: str) -> list[str]:
     """Extract plain-text http(s) URLs, splitting Markdown `[url1](url2)` and trimming unbalanced delimiters."""
-    out: list[str] = []
-    for token in _PLAIN_URL_RE.findall(text or ""):
-        for part in _MD_LINK_SPLIT_RE.split(token):
+    return list(_plain_urls(text))
+
+
+def _plain_urls(text: str):
+    count = 0
+    for match in _PLAIN_URL_RE.finditer(text or ""):
+        for part in _MD_LINK_SPLIT_RE.split(match.group(), maxsplit=MAX_URL_CANDIDATES):
+            count += 1
+            if count > MAX_URL_CANDIDATES:
+                _note_soft_limit("url_count")
+                return
             cleaned = clean_extracted_url(part)
             if cleaned and cleaned.lower().startswith(("http://", "https://")):
-                out.append(cleaned)
-    return out
+                yield cleaned
 
 
 def safe_urlparse(raw: str):
@@ -1260,14 +1376,20 @@ def extract_links(msg: EmailMessage, max_links: int = 25, *, include_plain: bool
     found: list[dict] = []
     seen: set[str] = set()
     leaves = list(_iter_content_leaf_parts(msg))
+    remaining = MAX_URL_CANDIDATES
     for part in leaves:
         if part.get_content_type() != "text/html":
             continue
         html = _decode_text_part(part)
         if not html:
             continue
-        for href, anchor in re.findall(r'<a[^>]+href=["\']([^"\']+)["\'][^>]*>(.*?)</a>',
+        for match in re.finditer(r'<a[^>]+href=["\']([^"\']+)["\'][^>]*>(.*?)</a>',
                                        html, re.I | re.S):
+            remaining -= 1
+            if remaining < 0:
+                _note_soft_limit("url_count")
+                return found
+            href, anchor = match.groups()
             href = href.strip()
             if not href.lower().startswith(("http://", "https://")) or href in seen:
                 continue
@@ -1286,7 +1408,11 @@ def extract_links(msg: EmailMessage, max_links: int = 25, *, include_plain: bool
         text = _decode_text_part(part)
         if not text:
             continue
-        for href in extract_plain_urls(text):
+        for href in _plain_urls(text):
+            remaining -= 1
+            if remaining < 0:
+                _note_soft_limit("url_count")
+                return found
             if href not in seen:
                 seen.add(href)
                 found.append({"href": href, "anchor": ""})
@@ -1614,10 +1740,13 @@ class _HiddenHTMLParser(HTMLParser):
             attrs_dict, p_hard, p_vis, p_fs, p_bg, p_white,
         )
         is_hidden = hard_hidden or vis_hidden or fs_hidden or (white_text and not bg_non_white)
-        self._stack.append((tag_l, in_skip, hard_hidden, vis_hidden, fs_hidden, bg_non_white, white_text, is_hidden))
-        self._sync_hidden_transition(was_hidden, is_hidden, in_skip)
+        if len(self._stack) >= MAX_HTML_DEPTH:
+            _note_soft_limit("html_depth")
+        else:
+            self._stack.append((tag_l, in_skip, hard_hidden, vis_hidden, fs_hidden, bg_non_white, white_text, is_hidden))
+            self._sync_hidden_transition(was_hidden, is_hidden, in_skip)
         if not in_skip and tag_l in {"p", "div", "tr", "li"}:
-            if is_hidden:
+            if self._in_hidden():
                 if self._hidden_buf is None:
                     self._hidden_buf = []
                 self._hidden_buf.append(" ")
@@ -1759,6 +1888,8 @@ def detect_hidden_content(msg: EmailMessage) -> dict:
         try:
             parser.feed(html_src)
             parser.close()
+        except InspectionLimit:
+            raise
         except Exception:
             continue
         hidden_blocks.extend(parser.hidden_blocks)
