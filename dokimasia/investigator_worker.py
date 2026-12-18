@@ -139,6 +139,7 @@ def build_job_payload(
     mailbox_surprise: dict | None = None,
     ocr_link_hosts: list[str] | None = None,
     ocr_used: bool = False,
+    ocr_timed_out: bool = False,
     source_folder: str = "",
 ) -> dict[str, Any]:
     """Build a sanitized, zero-raw-body JSON snapshot of Phase-1 facts for PG storage."""
@@ -289,6 +290,8 @@ def build_job_payload(
         out["source_folder"] = clean_source
     if ocr_used:
         out["ocr_used"] = True
+    if ocr_timed_out:
+        out["ocr_timed_out"] = True
     return out
 
 
@@ -828,7 +831,7 @@ def process_one_job(
         msg = features.parse_message(raw)
         body = features.body_text(msg)
         ocr_excerpt = ""
-        if payload.get("ocr_used") and os.environ.get("DOKIMASIA_ATTACHMENT_EXTRACTION") == "1":
+        if (payload.get("ocr_used") or payload.get("ocr_timed_out")) and os.environ.get("DOKIMASIA_ATTACHMENT_EXTRACTION") == "1":
             try:
                 from . import attachment_text as _att_text
                 _att_res = _att_text.inspect_attachments(msg)

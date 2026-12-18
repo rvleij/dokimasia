@@ -243,6 +243,8 @@ services:
   attachment-extractor:
     profiles: ["attachments"]
     image: ${DOKIMASIA_EXTRACTOR_IMAGE:-ghcr.io/rvleij/dokimasia-extractor:${DOKIMASIA_IMAGE_TAG:-latest}}
+    environment:
+      DOKIMASIA_OCR_LANGS: ${DOKIMASIA_OCR_LANGS:-}
     healthcheck:
       test: ["CMD", "python", "-c", "from dokimasia.attachment_channel import extract_external; assert extract_external('pdf', b'')['status'] == 'invalid'"]
       interval: 60s

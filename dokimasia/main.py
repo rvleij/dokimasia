@@ -1156,6 +1156,10 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
         evidence['ocr_lookalike_domains'] = list(sig['ocr_lookalike_domains'])
     if attachment_findings.get('ocr_used'):
         evidence['ocr_used'] = True
+    if attachment_findings.get('ocr_timed_out'):
+        evidence['ocr_timed_out'] = True
+    if attachment_findings.get('budget_exceeded'):
+        evidence['attachment_budget_exceeded'] = True
     if sig.get('callback_phishing'):
         evidence['callback_phishing'] = dict(sig['callback_phishing'])
     if flood_buried_alert:
@@ -1381,6 +1385,7 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
                     mailbox_surprise=mailbox_surprise,
                     ocr_link_hosts=sig.get('ocr_link_hosts') or ocr_link_hosts,
                     ocr_used=bool(attachment_findings.get('ocr_used')),
+                    ocr_timed_out=bool(attachment_findings.get('ocr_timed_out')),
                     source_folder=(done['folder'] if done.get('moved') and done.get('folder') else ''),
                 )
                 if catchup:
@@ -1778,6 +1783,7 @@ def _enqueue_human_investigation(
     refs: tuple,
     subject_key_text: str,
     ocr_used: bool = False,
+    ocr_timed_out: bool = False,
     source_folder: str = "",
     in_transaction: bool = True,
 ):
@@ -1786,6 +1792,7 @@ def _enqueue_human_investigation(
         decision=decision, links=links, attachments=attachments,
         payment=payment, refs=refs, subject_key_text=subject_key_text,
         ocr_used=ocr_used,
+        ocr_timed_out=ocr_timed_out,
         source_folder=source_folder,
     )
     return investigator_worker.enqueue_job(

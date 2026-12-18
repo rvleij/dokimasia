@@ -8,7 +8,7 @@ MAX_INPUT = 4 * 1024 * 1024
 MAX_OUTPUT = 650_000
 MAX_OCR_TEXT = 8_000
 MAX_OCR_HOSTS = 10
-DEADLINE = 10
+DEADLINE = 25
 SOCKET = '/run/dokimasia-extractor/extractor.sock'
 
 
@@ -58,6 +58,7 @@ def extract_external(kind, data):
         ocr_text = result.get('ocr_text', '')
         ocr_hosts = result.get('ocr_hosts', [])
         ocr_used = result.get('ocr_used', False)
+        ocr_timed_out = result.get('ocr_timed_out', False)
         if (not isinstance(result.get('status'), str)
                 or not isinstance(result.get('text', ''), str)
                 or len(result.get('text', '')) > 100_000
@@ -70,7 +71,8 @@ def extract_external(kind, data):
                 or not isinstance(ocr_text, str) or len(ocr_text) > MAX_OCR_TEXT
                 or not isinstance(ocr_hosts, list) or len(ocr_hosts) > MAX_OCR_HOSTS
                 or any(not isinstance(h, str) or not h or len(h) > 253 for h in ocr_hosts)
-                or not isinstance(ocr_used, bool)):
+                or not isinstance(ocr_used, bool)
+                or not isinstance(ocr_timed_out, bool)):
             return {'status': 'invalid_output'}
         return result
     except (OSError, ValueError):
