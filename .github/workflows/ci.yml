@@ -197,6 +197,9 @@ jobs:
           /usr/bin/python3 scripts/replay_gap_suite.py --benchmark
           /usr/bin/python3 scripts/measure_processing.py --output "$RUNNER_TEMP/processing.json"
 
+      - name: Verify Linux OCR isolation, timeout and server locking behavior
+        run: /usr/bin/python3 -m unittest -v tests.test_attachment_ocr.RealSandboxOcrTests tests.test_attachment_ocr.ExtractorServerLockingTests tests.test_attachment_ocr.HtmlDataImageOcrTests
+
       - name: Run full disposable-PG test suite
         run: /usr/bin/python3 scripts/test_disposable_pg.py --coverage --coverage-markdown "$RUNNER_TEMP/coverage-summary.md"
 
@@ -356,6 +359,10 @@ jobs:
             --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m \
             --entrypoint python dokimasia-extractor:ci-runtime -c \
             "import os, sys, importlib.util, pymupdf, pyzbar; from dokimasia.attachment_text import extract_sandboxed; assert os.getuid() == 10001; assert sys.version_info[:2] == (3, 14); assert importlib.util.find_spec('pip') is None; doc = pymupdf.open(); page = doc.new_page(); page.insert_text((72, 72), 'Dokimasia CI PDF probe'); res = extract_sandboxed('pdf', doc.tobytes()); assert res['status'] == 'ok' and 'Dokimasia CI PDF probe' in res['text'], res; assert extract_sandboxed('pdf', b'not-a-pdf')['status'] == 'invalid'; iban = 'NL91' + 'ABNA0417164300'; img_doc = pymupdf.open(); ip = img_doc.new_page(width=1100, height=180); ip.insert_text((40, 100), f'Invoice {iban} https://example.org', fontsize=28); png = ip.get_pixmap(dpi=150).tobytes('png'); ocr_res = extract_sandboxed('png', png); assert ocr_res['status'] == 'ok' and ocr_res.get('ocr_used') is True, ocr_res; assert (iban in ocr_res.get('ocr_text', '') or 'example.org' in ocr_res.get('ocr_hosts', [])), ocr_res; print('extractor runtime ok:', sys.version.split()[0], pymupdf.__version__, pymupdf.mupdf_version, 'ocr_hosts=', ocr_res.get('ocr_hosts'))"
+
+      - name: Verify live extractor channel and payment decisions
+        if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || needs.changes.outputs.code == 'true'
+        run: bash .github/scripts/verify-attachment-channel.sh
 
       - name: End-to-end quickstart bootstrap verification (Option A, Option B, 20-gen scrypt, portal login)
         if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || needs.changes.outputs.code == 'true'
