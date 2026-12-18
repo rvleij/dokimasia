@@ -1,0 +1,5 @@
+# Compose resolves these names from the project environment. Never put values here.
+DOKIMASIA_CARDS_PGPASSWORD
+DOKIMASIA_DSN
+DOKIMASIA_PG_DSN
+PGPASSWORD

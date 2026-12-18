@@ -522,15 +522,22 @@ class Mailbox:
             raise RuntimeError(f"SEARCH UNSEEN failed: {data}")
         return sorted(int(x) for x in (data[0].split() if data and data[0] else []))
 
-    def fetch_raw(self, uid: int) -> bytes:
+    def fetch_raw(self, uid: int, *, max_bytes: int | None = None) -> bytes:
         r"""Full message, PEEK only — a plain BODY[] would set \Seen and destroy the unread state."""
-        typ, data = self.conn.uid("FETCH", str(uid), "(BODY.PEEK[])")
+        from .features import MAX_MESSAGE_BYTES, InspectionLimit
+        limit = MAX_MESSAGE_BYTES if max_bytes is None else min(MAX_MESSAGE_BYTES, max_bytes)
+        # A sentinel byte distinguishes a complete message from a partial response.
+        typ, data = self.conn.uid("FETCH", str(uid), f"(BODY.PEEK[]<0.{limit + 1}>)")
         if typ != "OK" or not data:
             raise RuntimeError(f"FETCH {uid} failed: {typ}")
         for part in data:
             if isinstance(part, tuple) and len(part) > 1:
                 raw = part[1]
-                return raw.encode("utf-8", "surrogateescape") if isinstance(raw, str) else raw
+                if isinstance(raw, str):
+                    raw = raw.encode("utf-8", "surrogateescape")
+                if len(raw) > limit:
+                    raise InspectionLimit("message size")
+                return raw
         raise RuntimeError(f"FETCH {uid} returned no body")
 
     def count_from(

@@ -135,6 +135,7 @@ jobs:
         run: |
           cp .env.example .env
           trap 'rm -f .env' EXIT
+          COMPOSE_CLI="docker compose" python3 -m unittest tests.test_service_env
           docker compose config -q
           docker compose --profile attachments config -q
           docker compose --profile operator config -q
@@ -192,7 +193,9 @@ jobs:
           fi
 
       - name: Run 28-case offline signal replay benchmark
-        run: /usr/bin/python3 scripts/replay_gap_suite.py --benchmark
+        run: |
+          /usr/bin/python3 scripts/replay_gap_suite.py --benchmark
+          /usr/bin/python3 scripts/measure_processing.py --output "$RUNNER_TEMP/processing.json"
 
       - name: Run full disposable-PG test suite
         run: /usr/bin/python3 scripts/test_disposable_pg.py --coverage --coverage-markdown "$RUNNER_TEMP/coverage-summary.md"

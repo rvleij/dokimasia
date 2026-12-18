@@ -2,6 +2,8 @@
 
 `tailscale` mode is the recommended setup for homelabs and single-household deployments: zero open public ports, automatic HTTPS certificates inside your tailnet, and fail-closed identity mapping via `Tailscale-User-Login`.
 
+Keep your existing host network or trusted proxy override during [upgrades](updating.md#service-environment-migration). Verify the peer address seen by the portal and sign in from a tailnet client. The new host address setting controls Docker port publication only. It does not configure Tailscale identity.
+
 ## 1. Configure `instance.toml`
 
 Bind the portal to loopback (`127.0.0.1`) so only the local `tailscale serve` proxy can reach it:

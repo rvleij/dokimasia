@@ -53,6 +53,7 @@ stage_repo_skeleton() {
   cp -a "${ROOT_DIR}/.env.example" "${dest}/.env.example"
   cp -a "${ROOT_DIR}/config/instance.example.toml" "${dest}/config/instance.example.toml"
   cp -a "${ROOT_DIR}/config/mailbox.example.toml" "${dest}/config/mailbox.example.toml"
+  cp -a "${ROOT_DIR}/deploy/env" "${dest}/deploy/env"
   cp -a "${ROOT_DIR}/deploy/initdb" "${dest}/deploy/initdb"
   cp -a "${ROOT_DIR}/dokimasia" "${dest}/dokimasia"
 }
@@ -199,6 +200,10 @@ if [[ "${HASH_A}" == *'$'* ]]; then
   echo "FAIL: generated hash contains unescaped \$: ${HASH_A}" >&2
   exit 1
 fi
+
+# Check projection before container creation without emitting rendered secrets.
+(cd "${DIR_A}" && docker compose -p "${PROJ_A}" config --format json |
+  PYTHONPATH="${DIR_A}" python3 -m dokimasia.service_env --check)
 
 UP_ERR_A="${SANDBOX}/up-a.stderr"
 if ! (cd "${DIR_A}" && DOKIMASIA_IMAGE="${IMAGE}" DOKIMASIA_PORTAL_PORT="${PORT_A}" \

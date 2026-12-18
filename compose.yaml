@@ -20,7 +20,7 @@ services:
   postgres:
     image: pgvector/pgvector:0.8.7-pg17-trixie@sha256:89947206f52eac3a9df9b663df7e76987cbdc623be6576b3a524953d568700d7
     env_file:
-      - ${DOKIMASIA_ENV_FILE:-.env}
+      - ./deploy/env/postgres
     environment:
       POSTGRES_DB: ${PGDATABASE:-dokimasia}
       POSTGRES_USER: ${PGUSER:-dokimasia}
@@ -56,7 +56,7 @@ services:
   migrate:
     image: ${DOKIMASIA_IMAGE:-ghcr.io/rvleij/dokimasia:${DOKIMASIA_IMAGE_TAG:-latest}}
     env_file:
-      - ${DOKIMASIA_ENV_FILE:-.env}
+      - ./deploy/env/migrate
     environment:
       PGHOST: postgres
       PGPORT: "5432"
@@ -88,7 +88,10 @@ services:
   dokimasia:
     image: ${DOKIMASIA_IMAGE:-ghcr.io/rvleij/dokimasia:${DOKIMASIA_IMAGE_TAG:-latest}}
     env_file:
-      - ${DOKIMASIA_ENV_FILE:-.env}
+      - ./deploy/env/shared
+      - ./deploy/env/dokimasia
+      - path: ${DOKIMASIA_CONFIG_DIR:-./config}/.service-env/dokimasia
+        required: false
     environment:
       DOKIMASIA_INSTANCE_CONFIG: /config/instance.toml
       DOKIMASIA_STATE_DIR: /state
@@ -134,7 +137,10 @@ services:
   ops:
     image: ${DOKIMASIA_IMAGE:-ghcr.io/rvleij/dokimasia:${DOKIMASIA_IMAGE_TAG:-latest}}
     env_file:
-      - ${DOKIMASIA_ENV_FILE:-.env}
+      - ./deploy/env/shared
+      - ./deploy/env/ops
+      - path: ${DOKIMASIA_CONFIG_DIR:-./config}/.service-env/ops
+        required: false
     environment:
       DOKIMASIA_INSTANCE_CONFIG: /config/instance.toml
       DOKIMASIA_OPS_STATE: /state/ops
@@ -185,9 +191,11 @@ services:
     image: ${DOKIMASIA_IMAGE:-ghcr.io/rvleij/dokimasia:${DOKIMASIA_IMAGE_TAG:-latest}}
     # Least privilege: card_server uses only the dedicated `dokimasia_cards` PG role
     # (DOKIMASIA_CARDS_PGPASSWORD or DOKIMASIA_CARDS_DSN), never writer PG*/DOKIMASIA_DSN.
-    # Set DOKIMASIA_PORTAL_ENV_FILE to a dedicated env file to keep writer secrets out of this container.
+    # Existing dedicated files still override the default name list.
     env_file:
-      - ${DOKIMASIA_PORTAL_ENV_FILE:-${DOKIMASIA_ENV_FILE:-.env}}
+      - path: ${DOKIMASIA_CONFIG_DIR:-./config}/.service-env/portal
+        required: false
+      - ${DOKIMASIA_PORTAL_ENV_FILE:-./deploy/env/portal}
     environment:
       DOKIMASIA_INSTANCE_CONFIG: /config/instance.toml
       DOKIMASIA_STATE_DIR: /state
@@ -198,7 +206,7 @@ services:
     # auth modes (which verify a 127.0.0.1 peer IP), run with `network_mode: host`
     # via an override (see docs/hosting-tailscale.md).
     ports:
-      - "127.0.0.1:${DOKIMASIA_PORTAL_PORT:-8793}:8793"
+      - "${DOKIMASIA_PORTAL_HOST_IP:-127.0.0.1}:${DOKIMASIA_PORTAL_PORT:-8793}:8793"
     entrypoint: ["python", "-m", "dokimasia.card_server"]
     command: ["--bind", "${DOKIMASIA_PORTAL_BIND:-0.0.0.0}", "--port", "8793"]
     volumes:
@@ -285,7 +293,9 @@ services:
     group_add:
       - "${DOCKER_GID:-989}"
     env_file:
-      - ${DOKIMASIA_ENV_FILE:-.env}
+      - ./deploy/env/watchdog
+      - path: ${DOKIMASIA_CONFIG_DIR:-./config}/.service-env/watchdog
+        required: false
     environment:
       DOKIMASIA_INSTANCE_CONFIG: /config/instance.toml
       DOKIMASIA_WATCHDOG_STATE: /state/watchdog
@@ -335,7 +345,7 @@ services:
     group_add:
       - "${DOCKER_GID:-989}"
     env_file:
-      - ${DOKIMASIA_ENV_FILE:-.env}
+      - ./deploy/env/status
     environment:
       DOKIMASIA_INSTANCE_CONFIG: /config/instance.toml
       DOKIMASIA_WATCHDOG_STATE: /state/watchdog

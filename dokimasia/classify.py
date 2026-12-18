@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -23,39 +24,41 @@ BRAND_FIT_VALUES = ("matches", "intermediary", "mismatch", "unknown")
 
 
 _META_DELIM_RE = re.compile(
-    r"</?\s*mail\s*>|\[/?\s*mailtekst[^\n\]]*\]|\[/?\s*ocr-bijlage(?:[^\n\]]*\]|\b)|\[/?\s*metadata\s*\]",
+    r"\[/?\s*(?:links|gemeten feiten|fase 1 aanleiding)\s*\]|</?\s*mail\s*>|\[/?\s*mailtekst[^\n\]]*\]|\[/?\s*ocr-bijlage(?:[^\n\]]*\]|\b)|\[/?\s*metadata\s*\]",
     re.IGNORECASE,
 )
 
 
 def _strip_prompt_delimiters(text: str) -> str:
     """Strip invisible/BiDi Cf characters and nested prompt delimiter tags until fixed point."""
-    stripped = "".join(ch for ch in str(text) if unicodedata.category(ch) != "Cf")
-    while True:
+    stripped = text if text.isascii() else "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    if "[" not in stripped and "<" not in stripped:
+        return stripped
+    for _ in range(12):
         updated = _META_DELIM_RE.sub("", stripped)
         if updated == stripped:
             return stripped
         stripped = updated
+    # Preserve the remaining evidence without permitting further framing tags.
+    return stripped.replace("[", "(").replace("<", "(")
 
 
 def _sanitize_metadata_field(value: str, limit: int = 200) -> str:
     """Strip invisible/BiDi control characters, prompt delimiters, and newlines from metadata fields."""
     if not value:
         return ""
-    collapsed = re.sub(
-        r"\s+",
-        " ",
-        "".join(ch for ch in str(value) if unicodedata.category(ch) != "Cf"),
-    ).strip()
-    cleaned = re.sub(r"\s+", " ", _strip_prompt_delimiters(collapsed)).strip()[:limit]
-    return re.sub(r"\s+", " ", _strip_prompt_delimiters(cleaned)).strip()
+    collapsed = " ".join(str(value)[:limit * 4].split())
+    cleaned = _strip_prompt_delimiters(collapsed).strip()
+    if len(cleaned) > limit:
+        cleaned = _strip_prompt_delimiters(cleaned[:limit])
+    return " ".join(cleaned.split())
 
 
 def _sanitize_multiline_untrusted(value: str, limit: int = 2000) -> str:
     """Strip invisible/BiDi Cf characters and nested prompt delimiters while keeping newlines."""
     if not value:
         return ""
-    cleaned = _strip_prompt_delimiters(value).strip()
+    cleaned = _strip_prompt_delimiters(value[:limit * 4]).strip()
     if len(cleaned) <= limit:
         return cleaned
     return _strip_prompt_delimiters(cleaned[:limit]).strip()
@@ -275,6 +278,126 @@ def system_prompt(lang: str | None = None) -> str:
 
 class ClassifierError(RuntimeError):
     pass
+
+
+class InvalidModelResponse(ClassifierError):
+    """Provider replied, but the result cannot be used as evidence."""
+
+
+# Independent of max_tokens: reasoning models may require uncapped generation.
+MAX_PROVIDER_BYTES = 2 * 1024 * 1024
+MAX_ANSWER_CHARS = 256 * 1024
+_INVALID_TEXT = re.compile(r"[\x00\ud800-\udfff]")
+
+
+def _unique_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise InvalidModelResponse("duplicate JSON field")
+    return result
+
+
+def _finite_number(value):
+    number = float(value)
+    if not math.isfinite(number):
+        raise InvalidModelResponse("non-finite JSON number")
+    return number
+
+
+MODEL_DECODER = json.JSONDecoder(object_pairs_hook=_unique_object, parse_float=_finite_number,
+                                 parse_constant=_finite_number)
+
+
+def _decode_object(text: str) -> dict:
+    try:
+        obj = MODEL_DECODER.decode(text)
+    except (ValueError, RecursionError) as exc:
+        raise InvalidModelResponse("invalid provider JSON") from exc
+    if not isinstance(obj, dict):
+        raise InvalidModelResponse("expected JSON object")
+    return obj
+
+
+def read_provider_reply(response) -> dict:
+    raw = response.read(MAX_PROVIDER_BYTES + 1)
+    if len(raw) > MAX_PROVIDER_BYTES:
+        raise InvalidModelResponse("provider response size limit exceeded")
+    try:
+        return _decode_object(raw.decode("utf-8-sig"))
+    except UnicodeError as exc:
+        raise InvalidModelResponse("invalid provider encoding") from exc
+
+
+def _token_count(value) -> int:
+    if value is None:
+        return 0
+    if isinstance(value, str) and len(value) <= 10 and value.isdecimal():
+        value = int(value)
+    if type(value) is not int or not 0 <= value <= 2**31 - 1:
+        raise InvalidModelResponse("invalid token count")
+    return value
+
+
+def reply_usage(body: dict, default_model: str) -> tuple[int, int, str]:
+    usage = body.get("usage")
+    if usage is None:
+        usage = {}
+    if not isinstance(usage, dict):
+        raise InvalidModelResponse("invalid usage")
+    model = body.get("model") or default_model
+    if not isinstance(model, str) or len(model) > 512 or not model.isprintable():
+        raise InvalidModelResponse("invalid model identifier")
+    return (_token_count(usage.get("prompt_tokens", usage.get("tokens_in"))),
+            _token_count(usage.get("completion_tokens", usage.get("tokens_out"))), model)
+
+
+def reply_content(body: dict) -> str | None:
+    """Return None only for the existing retry-without-token-cap protocol."""
+    choices = body.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        raise InvalidModelResponse("missing provider choice")
+    choice = choices[0]
+    if choice.get("finish_reason") == "length":
+        return None
+    if choice.get("finish_reason") in ("content_filter", "tool_calls", "function_call", "error"):
+        raise InvalidModelResponse("provider did not return a final answer")
+    message = choice.get("message")
+    if not isinstance(message, dict) or message.get("refusal"):
+        raise InvalidModelResponse("missing provider answer")
+    content = message.get("content")
+    if not isinstance(content, str) or len(content) > MAX_ANSWER_CHARS:
+        raise InvalidModelResponse("invalid answer size or type")
+    return content
+
+
+def confidence(value) -> float:
+    if isinstance(value, bool):
+        raise InvalidModelResponse("invalid confidence")
+    try:
+        number = float(value)
+    except (ValueError, OverflowError, TypeError) as exc:
+        raise InvalidModelResponse("invalid confidence") from exc
+    if not 0 <= number <= 1:
+        raise InvalidModelResponse("confidence outside range")
+    return number
+
+
+def response_strings(value, count: int, limit: int) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise InvalidModelResponse("invalid text list")
+    return [response_text(s, limit) for s in value[:count] if s.strip()]
+
+
+def response_text(value, limit: int) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str) or _INVALID_TEXT.search(value):
+        raise InvalidModelResponse("invalid text field")
+    return " ".join(value.splitlines()).strip()[:limit]
 
 
 @dataclass
@@ -641,6 +764,18 @@ def apple_relay_line(signals: dict | None) -> str:
     return ""
 
 
+def _prompt_links(links: list[dict], count: int) -> str:
+    return "\n".join(
+        f"- {_sanitize_metadata_field(link['href'], 4096)} "
+        f"(tekst: {_sanitize_metadata_field(link['anchor'], 60)})"
+        for link in links[:count]
+    ) or "(geen)"
+
+
+def _prompt_attachments(attachments: list[str]) -> str:
+    return ", ".join(_sanitize_metadata_field(name, 512) for name in attachments) or "geen"
+
+
 def build_prompt(facts: dict, auth: dict, signals: dict, body: str, links: list[dict],
                  attachments: list[str], max_body_chars: int, rspamd_threshold: float = 8.0,
                  relation: dict | None = None,
@@ -665,8 +800,8 @@ def build_prompt(facts: dict, auth: dict, signals: dict, body: str, links: list[
     FACT from the config, not a verdict: everything outside the list that resembles
     a brand keeps every signal it had.
     """
-    link_lines = "\n".join(f"- {l['href']} (tekst: {l['anchor'][:60]})" for l in links[:25]) or "(geen)"
-    clean = re.sub(r"</?\s*mail\s*>|\[/?\s*mailtekst\s*\]", "", body, flags=re.I)[:max_body_chars]
+    link_lines = _prompt_links(links, 25)
+    clean = _sanitize_multiline_untrusted(body, max_body_chars)
     covered = signals.get("covered") or []
     if relation is None or 'counts' in relation:
         contact = (f"Eerder contact: {signals.get('history_hits', 0)} berichten ontvangen, "
@@ -704,13 +839,13 @@ def build_prompt(facts: dict, auth: dict, signals: dict, body: str, links: list[
     subject_line = f"Onderwerp: {clean_subject}\n" if clean_subject else ""
     return (
         "[METADATA]\n"
-        f"From: {facts['display_name']} <{facts['from_addr']}>\n"
-        f"From-domain: {facts['registrable_domain']}\n"
+        f"From: {_sanitize_metadata_field(facts['display_name'], 320)} <{_sanitize_metadata_field(facts['from_addr'], 320)}>\n"
+        f"From-domain: {_sanitize_metadata_field(facts['registrable_domain'], 320)}\n"
         f"{brand_line}"
         f"{relay_line}"
-        f"Reply-To: {facts['reply_to'] or '-'}\n"
-        f"Return-Path-domain: {facts['return_path_domain'] or '-'}\n"
-        f"Datum: {facts.get('date') or '-'}\n"
+        f"Reply-To: {_sanitize_metadata_field(facts['reply_to'], 320) or '-'}\n"
+        f"Return-Path-domain: {_sanitize_metadata_field(facts['return_path_domain'], 320) or '-'}\n"
+        f"Datum: {_sanitize_metadata_field(facts.get('date'), 320) or '-'}\n"
         f"{subject_line}"
         f"{auth_line(auth)}\n"
         f"{rspamd_line(signals.get('rspamd') or {}, rspamd_threshold)}\n"
@@ -726,7 +861,7 @@ def build_prompt(facts: dict, auth: dict, signals: dict, body: str, links: list[
         + tactics_block(tactics)
         + (f"Waarnemingen die rspamd al dekt (geen zelfstandig signaal): {', '.join(covered)}\n"
            if covered else "")
-        + f"Bijlagen: {', '.join(attachments) or 'geen'}\n"
+        + f"Bijlagen: {_prompt_attachments(attachments)}\n"
         "[LINKS]\n" + link_lines + "\n"
         "[MAILTEKST — onvertrouwd]\n" + clean + "\n[/MAILTEKST]\n"
         + ocr_block
@@ -740,52 +875,62 @@ def json_from_model_text(text: str) -> dict:
     Shared by the verdict parser and by call_structured (Fase C1): one extraction policy,
     not two divergent copies.
     """
-    text = (text or "").strip()
+    if not isinstance(text, str) or len(text) > MAX_ANSWER_CHARS:
+        raise InvalidModelResponse("invalid answer size or type")
+    text = text.strip()
     if text.startswith("```"):
-        text = re.sub(r"^```[a-z]*\n?|```$", "", text).strip()
-    start, end = text.find("{"), text.rfind("}")
-    if start < 0 or end <= start:
-        raise ClassifierError("no JSON object in model output")
-    try:
-        return json.loads(text[start:end + 1])
-    except json.JSONDecodeError as exc:
-        raise ClassifierError(f"invalid JSON: {exc}") from exc
+        text = re.sub(r"^```[a-zA-Z]*\n?|```$", "", text).strip()
+    return _decode_object(text)
 
 
-def parse_response(text: str) -> Verdict:
+def parse_response(text: str, *, strict: bool = False) -> Verdict:
     obj = json_from_model_text(text)
-    if not isinstance(obj, dict):
-        raise ClassifierError("model output is not an object")
-
     v = Verdict()
-    verdict = str(obj.get("verdict", "")).lower().strip()
-    v.verdict = verdict if verdict in VERDICTS else "review"
-    try:
-        v.confidence = min(1.0, max(0.0, float(obj.get("confidence", 0))))
-    except (TypeError, ValueError):
-        v.confidence = 0.0
-    cat = str(obj.get("category", "")).lower().strip()
+    verdict = response_text(obj.get("verdict"), 32).lower()
+    if verdict not in VERDICTS:
+        if strict:
+            raise InvalidModelResponse("invalid primary verdict")
+        # Retain the legacy direct parser's conservative unknown-verdict result.
+        verdict = "review"
+        if type(obj.get("confidence")) in (float, int):
+            obj["confidence"] = min(1, max(0, obj["confidence"]))
+    v.verdict = verdict
+    v.confidence = confidence(obj.get("confidence", None if strict else 0))
+    cat = response_text(obj.get("category"), 64).lower()
     v.category = cat if cat in CATEGORIES else "other"
+    if type(obj.get("novelty_only", False)) is not bool:
+        raise InvalidModelResponse("invalid novelty flag")
     v.novelty_only = obj.get("novelty_only") is True
-    v.claimed_org = str(obj.get("claimed_org") or "").strip()[:80]
-    bfit = str(obj.get("sender_brand_fit") or "").strip().lower()
+    v.claimed_org = response_text(obj.get("claimed_org"), 80)
+    bfit = response_text(obj.get("sender_brand_fit"), 32).lower()
     v.sender_brand_fit = bfit if bfit in BRAND_FIT_VALUES else "unknown"
-    pkind = str(obj.get("payment_kind") or "").strip().lower()
+    pkind = response_text(obj.get("payment_kind"), 64).lower()
     v.payment_kind = pkind if pkind in PAYMENT_KINDS else "none"
-    reasons = obj.get("reasons") or []
-    if isinstance(reasons, str):
-        reasons = [reasons]
-    v.reasons = [str(r)[:140] for r in reasons[:3] if str(r).strip()]
-    asks = obj.get("asks_for") or {}
+    v.reasons = response_strings(obj.get("reasons"), 3, 140)
+    asks = obj.get("asks_for", {})
+    if not isinstance(asks, dict):
+        raise InvalidModelResponse("invalid request flags")
     from .signals import SHAPE_REQUESTS
-    v.shape_requests_complete = isinstance(asks, dict) and all(
-        type(asks.get(k)) is bool for k in SHAPE_REQUESTS)
-    v.asks_for = ({k: bool(asks.get(k)) for k in
-                   ("credentials", "payment", "personal_data", "attachment_open", "paid_service",
-                    "third_party_referral", "off_channel")}
-                  if isinstance(asks, dict) else {})
-    bill = obj.get("bill") or {}
-    v.bill = bill if isinstance(bill, dict) else {}
+    v.shape_requests_complete = all(type(asks.get(k)) is bool for k in SHAPE_REQUESTS)
+    for k in ("credentials", "payment", "personal_data", "attachment_open", "paid_service",
+              "third_party_referral", "off_channel"):
+        flag = asks.get(k, False)
+        if type(flag) is not bool:
+            raise InvalidModelResponse("invalid request flag")
+        v.asks_for[k] = flag
+    bill = obj.get("bill", {})
+    if bill is not None:
+        if not isinstance(bill, dict):
+            raise InvalidModelResponse("invalid bill")
+        for key in ("payee", "amount", "currency", "due_date", "invoice_no", "iban"):
+            if key not in bill or bill[key] is None:
+                continue
+            item = bill[key]
+            if key == "amount" and type(item) in (float, int):
+                item = str(item)
+            if not isinstance(item, str) or len(item) > 512:
+                raise InvalidModelResponse("invalid bill field")
+            v.bill[key] = response_text(item, 512)
     return v
 
 
@@ -848,25 +993,26 @@ def call(cfg, prompt: str, api_key: str, *, lang: str | None = None) -> Verdict:
         t0 = time.time()
         try:
             with urllib.request.urlopen(req, timeout=cfg.timeout) as resp:
-                body = json.loads(resp.read())
-            choice = (body.get("choices") or [{}])[0]
-            if choice.get("finish_reason") == "length":
+                body = read_provider_reply(resp)
+            content = reply_content(body)
+            if content is None:
                 cap_label = budget if budget > 0 else "omitted"
-                last = ClassifierError(f"output truncated at max_tokens={cap_label}")
+                last = InvalidModelResponse(f"output truncated at max_tokens={cap_label}")
                 if budget > 0:
                     budget = 0
                     continue
                 break
-            v = parse_response((choice.get("message") or {}).get("content") or "")
-            usage = body.get("usage") or {}
-            v.tokens_in = int(usage.get("prompt_tokens") or 0)
-            v.tokens_out = int(usage.get("completion_tokens") or 0)
+            v = parse_response(content, strict=True)
+            v.tokens_in, v.tokens_out, v.raw_model = reply_usage(body, cfg.model)
             v.latency_ms = int((time.time() - t0) * 1000)
-            v.raw_model = body.get("model", cfg.model)
             return v
+        except InvalidModelResponse:
+            raise
         except (urllib.error.URLError, TimeoutError, KeyError, ClassifierError) as exc:
             last = exc
             time.sleep(2 ** attempt)
+    if isinstance(last, InvalidModelResponse):
+        raise last
     raise ClassifierError(f"classifier failed after 3 attempts: {last}")
 
 
@@ -891,26 +1037,26 @@ def call_structured(cfg, system: str, prompt: str, api_key: str, *,
             headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"})
         try:
             with urllib.request.urlopen(req, timeout=cfg.timeout) as resp:
-                body = json.loads(resp.read())
-            choice = (body.get("choices") or [{}])[0]
-            if choice.get("finish_reason") == "length":
+                body = read_provider_reply(resp)
+            content = reply_content(body)
+            if content is None:
                 cap_label = budget if budget > 0 else "omitted"
-                last = ClassifierError(f"output truncated at max_tokens={cap_label}")
+                last = InvalidModelResponse(f"output truncated at max_tokens={cap_label}")
                 if budget > 0:
                     budget = 0
                     continue
                 break
-            obj = json_from_model_text((choice.get("message") or {}).get("content") or "")
-            if not isinstance(obj, dict):
-                raise ClassifierError("model output is not an object")
-            usage = body.get("usage") or {}
-            return obj, int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0)
+            obj = json_from_model_text(content)
+            tokens_in, tokens_out, _ = reply_usage(body, cfg.model)
+            return obj, tokens_in, tokens_out
         except (urllib.error.URLError, TimeoutError, KeyError, ClassifierError,
                 json.JSONDecodeError, TypeError) as exc:
             # JSONDecodeError: a non-JSON HTTP body (a proxy error page) — same policy
             # as an unparsable model answer: one failed attempt, retry, then give up.
             last = exc
             time.sleep(2 ** attempt)
+    if isinstance(last, InvalidModelResponse):
+        raise last
     raise ClassifierError(f"classifier failed after 3 attempts: {last}")
 
 
@@ -1007,8 +1153,8 @@ def build_second_opinion_prompt(*, facts: dict, auth: dict, sig: dict, verdict: 
                                 composite_drift: dict | None = None,
                                 imap_context: dict | None = None) -> str:
     """Compact investigative dossier for the Fase 2 AI second-opinion call."""
-    link_lines = "\n".join(f"- {l['href']} (tekst: {l['anchor'][:60]})" for l in links[:20]) or "(geen)"
-    clean = (body or "").replace("<MAIL>", "").replace("</MAIL>", "")[:max_body_chars]
+    link_lines = _prompt_links(links, 20)
+    clean = _sanitize_multiline_untrusted(body, max_body_chars)
     raise_lines = []
     for r in (raises or ()):
         rs = "; ".join(str(x) for x in (r.get("reasons") or r.get("hits") or ()))
@@ -1053,12 +1199,14 @@ def build_second_opinion_prompt(*, facts: dict, auth: dict, sig: dict, verdict: 
     return (
         "[FASE 1 AANLEIDING]\n"
         f"Fase-1 AI-oordeel: {verdict.verdict} (zekerheid {verdict.confidence:.2f}, categorie {verdict.category})\n"
-        f"Fase-1 AI-redenen: {' | '.join(verdict.reasons) or 'geen'}\n"
+        f"Fase-1 AI-redenen: {' | '.join(_sanitize_metadata_field(r, 140) for r in verdict.reasons) or 'geen'}\n"
         f"Fase-1 regelvloer: {sig.get('floor', 'safe')}; hard: {'ja' if sig.get('hard') else 'nee'}\n"
         f"Fase-1 verhogingen:\n{chr(10).join(raise_lines) or '- (alleen modeloordeel)'}\n"
         f"Actieve verzoeken (asks_for): {', '.join(asks_true) or 'geen'}\n"
         "[GEMETEN FEITEN]\n"
-        f"From: {facts.get('display_name', '')} <{facts.get('from_addr', '')}> (domein: {facts.get('registrable_domain', '')})\n"
+        f"From: {_sanitize_metadata_field(facts.get('display_name', ''), 320)} "
+        f"<{_sanitize_metadata_field(facts.get('from_addr', ''), 320)}> "
+        f"(domein: {_sanitize_metadata_field(facts.get('registrable_domain', ''), 320)})\n"
         f"{relay_line}"
         f"Onderwerp: {_sanitize_metadata_field(facts.get('subject', ''), limit=200)}\n"
         f"{auth_line(auth)}\n"
@@ -1066,7 +1214,7 @@ def build_second_opinion_prompt(*, facts: dict, auth: dict, sig: dict, verdict: 
         f"Relatie:\n{rel_line}\n"
         f"Betaalcontrole: {pay_line}\n"
         f"VirusTotal: {', '.join(vt_items) or 'geen treffers'}\n"
-        f"Bijlagen: {', '.join(attachments) or 'geen'}\n"
+        f"Bijlagen: {_prompt_attachments(attachments)}\n"
         f"{extra_block}"
         f"{thread_blk}"
         f"{tactics_blk}"
@@ -1079,19 +1227,11 @@ def build_second_opinion_prompt(*, facts: dict, auth: dict, sig: dict, verdict: 
 def parse_second_opinion(text: str, *, lang: str | None = None) -> dict:
     from . import i18n
     obj = json_from_model_text(text)
-    if not isinstance(obj, dict):
-        raise ClassifierError("second opinion output is not an object")
-    raw_verd = str(obj.get("verdict") or "").strip().lower()
+    raw_verd = response_text(obj.get("verdict"), 32).lower()
     verd = _SECOND_OPINION_ALIASES.get(raw_verd, "onbeslist")
-    try:
-        conf = min(1.0, max(0.0, float(obj.get("confidence", 0))))
-    except (TypeError, ValueError):
-        conf = 0.0
-    summary = str(obj.get("summary") or "").strip().replace("\n", " ")[:240]
-    raw_reasons = obj.get("reasoning") or []
-    if isinstance(raw_reasons, str):
-        raw_reasons = [raw_reasons]
-    reasoning = [str(r).strip().replace("\n", " ")[:140] for r in raw_reasons[:3] if str(r).strip()]
+    conf = confidence(obj.get("confidence", 0)) if raw_verd in _SECOND_OPINION_ALIASES else 0.0
+    summary = response_text(obj.get("summary"), 240)
+    reasoning = response_strings(obj.get("reasoning"), 3, 140)
     active = i18n.active_language(lang)
     if active == "nl":
         default_ok = "Geen concreet risico vastgesteld."
@@ -1139,16 +1279,16 @@ def second_opinion(cfg, prompt: str, api_key: str, *, lang: str | None = None) -
         )
         try:
             with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-                body = json.loads(resp.read())
-            choice = (body.get("choices") or [{}])[0]
-            if choice.get("finish_reason") == "length":
+                body = read_provider_reply(resp)
+            content = reply_content(body)
+            if content is None:
                 reason = "truncated"
                 if attempt == 0 and budget > 0:
                     budget = 0
                     continue
                 break
-            res = parse_second_opinion((choice.get("message") or {}).get("content") or "", lang=lang)
-            res["model"] = body.get("model", cfg.model)
+            res = parse_second_opinion(content, lang=lang)
+            _, _, res["model"] = reply_usage(body, cfg.model)
             res["latency_ms"] = int((time.time() - t0) * 1000)
             return res
         except urllib.error.HTTPError as exc:

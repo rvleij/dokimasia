@@ -1,7 +1,5 @@
 """Independent P0 evidence projection and counterfactual comparison. No policy/IMAP writer."""
 from datetime import datetime
-from email import policy
-from email.parser import BytesParser
 import re
 from typing import Any, NamedTuple
 
@@ -198,7 +196,7 @@ def bind_sent(cur, mailbox, receipt, raw):
             and len(alias) == 3 and alias[0].lower() in {'sent','sent items'}
             and _alias(cur, mailbox, alias) is not None and receipt.get('copy_digest') == digest(raw.hex())):
         return reject('sent_provenance_unverified')
-    msg = BytesParser(policy=policy.default).parsebytes(raw)
+    msg = features.parse_message(raw)
     subject = str(msg.get('Subject') or '').strip().lower()
     parent = mid_digest(_one_header(msg, 'In-Reply-To'))
     if (any(part.defects for part in msg.walk()) or not parent

@@ -8,6 +8,9 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import logging
+import time
+
+from .features import InspectionLimit
 from typing import Any, Callable
 
 from psycopg2.extras import RealDictCursor
@@ -632,7 +635,11 @@ def run_catchup_slice(
     skipped_slice = 0
     cur_cursor = cursor_uid
 
+    # Yield between messages so a busy historical batch cannot monopolize intake.
+    slice_deadline = time.monotonic() + 15
     for uid in slice_uids:
+        if (processed_slice or skipped_slice) and time.monotonic() >= slice_deadline:
+            break
         err_key = (int(uv), int(uid))
         if "\\Deleted" in box.current_flags(uid) or not store.is_new(raw_mb, uid, None):
             if uid_errors is not None:
@@ -679,7 +686,7 @@ def run_catchup_slice(
                 oldest = next((k for k in uid_errors if k != err_key), None)
                 if oldest is not None:
                     uid_errors.pop(oldest, None)
-            if attempts < max(1, int(poison_threshold)):
+            if not isinstance(exc, InspectionLimit) and attempts < max(1, int(poison_threshold)):
                 log.warning(
                     "catchup uid=%s failed with %s (%d/%d before isolation)",
                     uid, exc_type, attempts, max(1, int(poison_threshold)),

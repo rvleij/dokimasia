@@ -72,9 +72,11 @@ Dokimasia watches your IMAP inbox over `IDLE` (or polling), combines **determini
 
 ---
 
+**Upgrading an existing deployment?** Follow the [service environment migration](docs/updating.md#service-environment-migration) before recreating containers. Keep your existing credentials, provider, mailbox modes and portal identity settings. This release needs the updated Compose files on the host as well as matching images.
+
 ## 5-Minute Quick Start
 
-You only need **Docker Compose**, an **IMAP mailbox** (your own IMAP server / Fastmail with an IMAP-only app password, or Gmail with a Google App Password), and an **OpenAI-compatible LLM API key** (Ollama Cloud, OpenAI, DeepInfra, OpenRouter, or local Ollama).
+You need **Docker Compose 2.24 or newer**, an **IMAP mailbox** (your own IMAP server / Fastmail with an IMAP-only app password, or Gmail with a Google App Password), and an **OpenAI-compatible LLM API key** (Ollama Cloud, OpenAI, DeepInfra, OpenRouter, or local Ollama).
 
 Prebuilt multi-arch (`linux/amd64` + `linux/arm64`) images are published on GitHub Container Registry (`ghcr.io/rvleij/dokimasia` and `ghcr.io/rvleij/dokimasia-extractor`, default) and mirrored on Docker Hub (`docker.io/rvleij/dokimasia` and `docker.io/rvleij/dokimasia-extractor`). Database setup and schema migrations run automatically on startup.
 
@@ -94,6 +96,8 @@ docker compose ps && curl -fsS http://127.0.0.1:8793/healthz
 ```
 
 *(Prefer to build from local source instead of pulling GHCR images? Run `docker compose -f compose.yaml -f compose.build.yaml up -d --build`.)*
+
+For a headless server, use [authenticated LAN or VPN access](docs/hosting-lan-session.md) with `--portal-host-ip` and `--public-url`, or keep your [SSO proxy](docs/hosting-reverse-proxy.md). Use your configured URL in place of loopback in the examples.
 
 Start safely in `mode = "dark"` (observe-only), verify verdicts in the portal at `http://127.0.0.1:8793/`, then ramp up to `flag_only` and `move`.
 
@@ -136,7 +140,7 @@ Dokimasia ships with a single root [`compose.yaml`](compose.yaml) (pulling multi
 
 | Command | Services started |
 |---|---|
-| `docker compose up -d` | **Default:** `postgres` (pgvector/pg17), `migrate` (one-shot DB role & schema setup), `dokimasia` (multi-mailbox monitor + background Investigator + Sent Watch), `ops` (scheduled jobs + automatic profile backfill), `portal` (loopback `127.0.0.1:8793`) |
+| `docker compose up -d` | **Default:** `postgres` (pgvector/pg17), `migrate` (one-shot DB role & schema setup), `dokimasia` (multi-mailbox monitor + background Investigator + Sent Watch), `ops` (scheduled jobs + automatic profile backfill), `portal` (defaults to `127.0.0.1:8793`, configurable host IP) |
 | `DOKIMASIA_ATTACHMENT_EXTRACTION=1 docker compose --profile attachments up -d` | Adds the hardened offline `attachment-extractor` (`network_mode: none`, `bubblewrap`, seccomp, PDF text/QR/URIs, offline Tesseract OCR `eng`/`nld`/`deu`, SVG/ICS/Office XML) |
 | `docker compose --profile operator up -d` | Adds `watchdog` + `status` (uses prebuilt `ghcr.io/rvleij/dokimasia-attested`, powers the portal Status view; opt-in read-only Docker socket) |
 

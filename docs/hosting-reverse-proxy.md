@@ -2,6 +2,8 @@
 
 `forward_auth` integrates Dokimasia with reverse proxies that enforce authentication at the edge — such as Traefik + Authentik, Authelia, Caddy, or Cloudflare Access.
 
+For a new wizard installation, set `DOKIMASIA_PORTAL_SUBJECT_ADMIN` to your provider identity before preflight. Replace the example issuer and trusted proxy address. On upgrade keep the existing proxy route, trusted peer addresses, header mapping and public URL. Use loopback for a same-host proxy or an interface reachable only by the remote proxy. Preserve any Compose network overrides. [Prepare service names](updating.md#service-environment-migration) after changing principal variables. Verify login, mailbox permissions, Origin and logout through the proxy.
+
 ## 1. Configure `instance.toml`
 
 Pin your proxy's exact IP/CIDR (`trusted_proxy_ips`) and/or a dedicated mTLS client certificate (`proxy_cert_sha256`), along with the identity header injected by your proxy (`uid_header`):

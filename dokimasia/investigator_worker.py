@@ -842,7 +842,9 @@ def process_one_job(
                 ocr_excerpt = ""
         facts = payload.get("facts") or {}
         auth = payload.get("auth") or {}
-        signals = payload.get("signals") or {}
+        signals = dict(payload.get("signals") or {})
+        if payload.get("inspection_incomplete") or (payload.get("ocr_used") and not ocr_excerpt):
+            signals["inspection_incomplete"] = True
         verdict_obj = _rehydrate_verdict(payload.get("verdict"))
         decision_obj = _rehydrate_decision(payload.get("decision"))
 

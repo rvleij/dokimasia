@@ -1,5 +1,6 @@
 # Per-mailbox Dokimasia configuration example.
 # Copy to config/mailboxes/primary.toml (one file per [mailboxes.<label>] entry in instance.toml).
+# After changing *_env names run python3 -m dokimasia.service_env from the project root.
 # Never put passwords or API keys in this file — use password_env / key_env referencing .env.
 # See docs/imap-providers.md for Mailcow, Fastmail, Gmail, and generic IMAP settings.
 

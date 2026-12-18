@@ -8,7 +8,7 @@ Dokimasia uses **PostgreSQL + pgvector** (bundled cleanly in [`compose.yaml`](..
 
 ## Prerequisites
 
-1. **Docker Engine + Docker Compose v2** (`docker compose version`).
+1. **Docker Engine + Docker Compose 2.24 or newer** (`docker compose version`).
 2. **An IMAP mailbox** — works with standard IMAP servers (Mailcow/Dovecot, Fastmail, generic IMAP with an **IMAP-only app password**) and **Gmail / Google Workspace** (App Password). *(Not supported: **Outlook.com / Hotmail / Microsoft 365**, which require OAuth2.)* See [**IMAP Provider Setup**](imap-providers.md) for setup details and App Password notes.
 3. **An OpenAI-compatible LLM API key** (e.g. Ollama Cloud, OpenAI, OpenRouter, DeepInfra, or a local Ollama/vLLM server). See [**LLM Models & Provider Guide**](llm-providers.md) for recommended `[llm]` / `[investigator_llm]` setups and monthly cost estimates.
 
@@ -70,7 +70,16 @@ Before starting Docker Compose, update all three files:
 2. **`config/instance.toml`**: set `[mailboxes.primary].address`, `[instance].timezone`, `[instance].language` (`en`, `nl`, or `de`), and `[portal].auth_mode`.
 3. **`config/mailboxes/primary.toml`**: set `[imap].host`, `[imap].mailbox`, **`[imap].authserv_id`** (the exact hostname before `;` in your provider's topmost `Authentication-Results` header — otherwise SPF/DKIM/DMARC report `none/none/none`), `[folders].spam` (`"auto"` on Gmail/RFC 6154 servers, `"Spam"` on Fastmail, `"Junk"` on Mailcow; `sent` and `archive` auto-discover unless overridden), and `[llm]` (`base_url`, `model`).
 
-*(Optional hardening)* To keep the writer `PGPASSWORD` completely out of the `portal` container environment, copy only `DOKIMASIA_CARDS_PGPASSWORD`, `DOKIMASIA_CARD_SECRET`, and `DOKIMASIA_PORTAL_PW_*` into `.env.portal` (`chmod 600`) and add `DOKIMASIA_PORTAL_ENV_FILE=.env.portal` to `.env`.
+The standard portal receives cards credentials and login settings. A dedicated `.env.portal` remains supported. Follow the [upgrade and configuration check](updating.md#service-environment-migration) for custom names or file locations.
+
+The wizard prepares the service variable lists. After manual setup or changes to TOML variable references, run the following from the project root before starting the stack. Supply your usual profiles, overrides and environment file to Compose.
+
+```bash
+python3 -m dokimasia.service_env
+docker compose config --format json | python3 -m dokimasia.service_env --check
+```
+
+For direct headless access choose the [LAN or VPN address](hosting-lan-session.md) in the wizard and enter the URL that clients use. Use that address in the health and login checks below.
 
 > **Prefer zero passwords and automatic HTTPS?** Use [**Tailscale Serve (`auth_mode = "tailscale"`)**](hosting-tailscale.md) instead.
 
