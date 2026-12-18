@@ -993,6 +993,8 @@ def _deep_investigate(
             extra_kw["source_folder"] = safe_source_folder
         if "ocr_used" in params or has_varkw:
             extra_kw["ocr_used"] = bool(ev.get("ocr_used"))
+        if "ocr_timed_out" in params or has_varkw:
+            extra_kw["ocr_timed_out"] = bool(ev.get("ocr_timed_out"))
     except (TypeError, ValueError):
         extra_kw["source_folder"] = safe_source_folder
 
