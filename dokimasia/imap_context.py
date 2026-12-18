@@ -668,6 +668,18 @@ def _addr_matches_domain(addr: str, registrable_dom: str) -> bool:
     )
 
 
+def _parse_history_message(raw: bytes, budget: ContextBudget | None = None):
+    """Parse one historical message safely; mark budget.limited on InspectionLimit."""
+    try:
+        return features.parse_message(raw)
+    except features.InspectionLimit:
+        if budget is not None:
+            budget.limited = True
+        return None
+    except Exception:
+        return None
+
+
 def fetch_thread_context(
     box,
     *,
@@ -728,6 +740,9 @@ def fetch_thread_context(
                     raw = _fetch_peek(box, uid, budget)
                     if not raw:
                         continue
+                    msg_obj = _parse_history_message(raw, budget)
+                    if msg_obj is None:
+                        continue
                     item = sanitize_excerpt(raw, max_chars=max_chars)
                     item_mid = _normalize_mid(item.get("message_id") or "")
                     dedupe_key = item_mid.lower() if item_mid else f"{folder.lower()}:{uid}"
@@ -738,7 +753,7 @@ def fetch_thread_context(
                     item["direction"] = "sent" if sent else "inbound"
                     item["folder"] = folder
                     item["uid"] = uid
-                    ts = _parse_date_ts(features.parse_message(raw))
+                    ts = _parse_date_ts(msg_obj)
                     prev = entries_by_key.get(dedupe_key)
                     if prev is None or (sent and prev[2].get("direction") != "sent"):
                         entries_by_key[dedupe_key] = (ts, uid, item)
@@ -771,7 +786,9 @@ def fetch_thread_context(
                 raw = _fetch_peek(box, uid, budget)
                 if not raw:
                     continue
-                msg_obj = features.parse_message(raw)
+                msg_obj = _parse_history_message(raw, budget)
+                if msg_obj is None:
+                    continue
                 raw_subject = str(msg_obj.get("Subject") or "")
                 if features.subject_key(raw_subject) != norm_subj_key:
                     continue
@@ -844,6 +861,9 @@ def fetch_sender_history(
             raw = _fetch_peek(box, uid, budget)
             if not raw:
                 continue
+            msg_obj = _parse_history_message(raw, budget)
+            if msg_obj is None:
+                continue
             item = sanitize_excerpt(raw, max_chars=max_chars)
             item_mid = _normalize_mid(item.get("message_id") or "")
             if excl_mid and item_mid.lower() == excl_mid:
@@ -856,7 +876,7 @@ def fetch_sender_history(
             item["direction"] = "sent" if sent else "inbound"
             item["folder"] = folder
             item["uid"] = uid
-            ts = _parse_date_ts(features.parse_message(raw))
+            ts = _parse_date_ts(msg_obj)
             entries_by_key[dedupe_key] = (ts, uid, item)
             picked_here += 1
 
@@ -915,6 +935,9 @@ def fetch_org_peer_history(
             raw = _fetch_peek(box, uid, budget)
             if not raw:
                 continue
+            msg_obj = _parse_history_message(raw, budget)
+            if msg_obj is None:
+                continue
             item = sanitize_excerpt(raw, max_chars=max_chars)
             item_mid = _normalize_mid(item.get("message_id") or "")
             if excl_mid and item_mid.lower() == excl_mid:
@@ -939,7 +962,7 @@ def fetch_org_peer_history(
             item["direction"] = "sent" if sent else "inbound"
             item["folder"] = folder
             item["uid"] = uid
-            ts = _parse_date_ts(features.parse_message(raw))
+            ts = _parse_date_ts(msg_obj)
             entries_by_key[dedupe_key] = (ts, uid, item)
             picked_here += 1
 
@@ -1011,6 +1034,9 @@ def search_full_body(
                 raw = _fetch_peek(box, uid, budget)
                 if not raw:
                     continue
+                msg_obj = _parse_history_message(raw, budget)
+                if msg_obj is None:
+                    continue
                 item = sanitize_excerpt(raw, max_chars=max_chars)
                 item_mid = _normalize_mid(item.get("message_id") or "")
                 if excl_mid and item_mid.lower() == excl_mid:
@@ -1023,7 +1049,7 @@ def search_full_body(
                 item["direction"] = "sent" if sent else "inbound"
                 item["folder"] = folder
                 item["uid"] = uid
-                ts = _parse_date_ts(features.parse_message(raw))
+                ts = _parse_date_ts(msg_obj)
                 entries_by_key[dedupe_key] = (ts, uid, item)
                 picked_here += 1
 

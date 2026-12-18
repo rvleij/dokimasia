@@ -81,7 +81,9 @@ def decode_result(raw: bytes) -> dict:
     # A PDF with no usable content can still report a verified OCR timeout.
     if (status == 'timeout' and result.get('ocr_timed_out') is True
             and result.keys() <= {'status', 'text', 'ocr_used', 'ocr_timed_out'}
-            and result.get('text', '') == '' and isinstance(result.get('ocr_used', False), bool)):
+            and isinstance(result.get('text', ''), str) and not result.get('text', '').strip()
+            and len(result.get('text', '')) <= 100_000
+            and isinstance(result.get('ocr_used', False), bool)):
         return result
     if status in _EMPTY_RESULTS:
         return result if len(result) == 1 else invalid

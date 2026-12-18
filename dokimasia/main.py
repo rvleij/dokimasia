@@ -662,13 +662,21 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
                                    ocr_excerpt=ocr_excerpt)
     api_key = classify.api_key_from_env(cfg.llm.key_env)
     # Coverage metadata is separate from all detection and policy inputs.
+    # Only real failures/truncations mark inspection incomplete; benign or expected
+    # states (unsupported types like .p7s/.csv/.gif, text-free SVGs/PDFs, external
+    # Office links, encrypted PDFs, active_content already escalated, and >8 inline
+    # images) remain in attachment_coverage without blocking learning or auto-clearing.
     inspection = set()
+    if features.message_soft_limits():
+        inspection.add('inspection_limit')
     for gap in gaps:
-        if gap['status'] == 'disabled':
+        st = gap.get('status')
+        if st == 'disabled':
             inspection.add('inspection_disabled')
-        elif gap['status'] in {'limit', 'timeout', 'ocr_timeout', 'budget_exceeded', 'attachment_count_limit'}:
+        elif st in {'limit', 'timeout', 'ocr_timeout', 'budget_exceeded', 'attachment_count_limit'}:
             inspection.add('inspection_limit')
-        else:
+        elif st in {'invalid', 'invalid_output', 'sandbox_failed', 'sandbox_unavailable',
+                    'extractor_unavailable', 'invalid_request'}:
             inspection.add('inspection_attachment')
     try:
         verdict = classify.call(cfg.llm, prompt, api_key)
@@ -866,7 +874,7 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
     inv_gate = None
     inv_uv = 0
     _inv_human_trusted = False
-    if 'inspection_model' not in inspection and isinstance(store, Store) and _investigator_harness_enabled():
+    if isinstance(store, Store) and _investigator_harness_enabled():
         _from_addr_lc = str(facts.get('from_addr') or '').strip().lower()
         _trusted_lc = {str(a).strip().lower() for a in (cfg.trusted_senders or ()) if str(a).strip()}
         _inv_human_trusted = bool(
@@ -892,6 +900,7 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
             inv_uv = investigator_worker.can_enqueue(store, cfg.imap.mailbox)
     hold_phase1 = bool(
         not pilot
+        and 'inspection_model' not in inspection
         and investigator_wake is not None
         and inv_uv > 0
         and inv_gate
@@ -1406,6 +1415,7 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
                     mailbox_surprise=mailbox_surprise,
                     ocr_link_hosts=sig.get('ocr_link_hosts') or ocr_link_hosts,
                     ocr_used=bool(attachment_findings.get('ocr_used')),
+                    ocr_has_text=bool(ocr_excerpt),
                     ocr_timed_out=bool(attachment_findings.get('ocr_timed_out')),
                     source_folder=(done['folder'] if done.get('moved') and done.get('folder') else ''),
                 )

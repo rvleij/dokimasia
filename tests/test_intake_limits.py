@@ -59,18 +59,27 @@ class ProcessingLimitsTests(unittest.TestCase):
             with self.assertRaises(features.InspectionLimit):
                 features.body_analysis(msg)
         with patch.object(features, "MAX_URL_CANDIDATES", 1):
-            with self.assertRaises(features.InspectionLimit):
-                features.extract_links(msg, include_plain=True)
-            self.assertEqual(len(features.extract_links(msg, max_links=1, include_plain=True)), 1)
-            with self.assertRaises(features.InspectionLimit):
-                features.extract_plain_urls("https://example.org/news https://example.org/events")
+            with features.message_decoding():
+                links = features.extract_links(msg, include_plain=True)
+                self.assertEqual(len(links), 1)
+                self.assertIn("url_count", features.message_soft_limits())
+            with features.message_decoding():
+                self.assertEqual(len(features.extract_links(msg, max_links=1, include_plain=True)), 1)
+                self.assertEqual(features.message_soft_limits(), set())
+            with features.message_decoding():
+                urls = features.extract_plain_urls("https://example.org/news https://example.org/events")
+                self.assertEqual(urls, ["https://example.org/news"])
+                self.assertIn("url_count", features.message_soft_limits())
 
-    def test_html_limit_propagates_through_both_readers(self):
+    def test_html_limit_bounds_both_readers_without_dropping_content(self):
         msg = bulletin()
         with patch.object(features, "MAX_HTML_DEPTH", 1):
             for reader in (features.body_analysis, features.detect_hidden_content):
-                with self.subTest(reader=reader.__name__), self.assertRaises(features.InspectionLimit):
-                    reader(msg)
+                with self.subTest(reader=reader.__name__), features.message_decoding():
+                    res = reader(msg)
+                    self.assertIn("html_depth", features.message_soft_limits())
+                    if reader is features.body_analysis:
+                        self.assertIn("Events", res["html"])
 
 
 class MailboxCoverageTests(unittest.TestCase):
@@ -139,6 +148,30 @@ class MailboxCoverageTests(unittest.TestCase):
         with patch("dokimasia.attachment_text.inspect_attachments", return_value=([], gaps, [], {})):
             main.process_uid(self.cfg, self.store, Box(invoice()), 1, dry_run=False)
         self.assertTrue({"inspection_limit", "inspection_attachment"} <= set(self.evidence(1)["signal_codes"]))
+        self.assertEqual(self.store.incomplete_inspections, 1)
+
+    def test_benign_attachment_states_do_not_mark_inspection_incomplete(self):
+        benign_gaps = [
+            {"index": 1, "status": "unsupported"},
+            {"index": 2, "status": "no_text"},
+            {"index": 3, "status": "external_resource"},
+            {"index": 4, "status": "encrypted"},
+            {"index": 5, "status": "active_content"},
+            {"index": 6, "status": "image_count_limit"},
+        ]
+        with patch("dokimasia.attachment_text.inspect_attachments", return_value=([], benign_gaps, [], {})):
+            main.process_uid(self.cfg, self.store, Box(invoice()), 1, dry_run=False)
+        codes = set(self.evidence(1)["signal_codes"])
+        self.assertFalse(codes & {"inspection_limit", "inspection_attachment"})
+        self.assertEqual(getattr(self.store, "incomplete_inspections", 0), 0)
+
+    def test_deep_html_runs_full_detection_and_records_inspection_limit(self):
+        msg = bulletin()
+        with patch.object(features, "MAX_HTML_DEPTH", 1):
+            main.process_uid(self.cfg, self.store, Box(msg.as_bytes()), 1, dry_run=False)
+        self.model.assert_called_once()
+        codes = set(self.evidence(1)["signal_codes"])
+        self.assertIn("inspection_limit", codes)
         self.assertEqual(self.store.incomplete_inspections, 1)
 
 
@@ -233,3 +266,45 @@ class SharedBudgetTests(unittest.TestCase):
                 self.assertEqual(features._decode_text_part(part), "next\n")
                 self.assertEqual(features._decode_text_part(part), "next\n")
                 self.assertEqual(read.call_count, 3)
+
+    def test_history_parse_limit_skips_one_message_and_keeps_others(self):
+        from dokimasia import imap_context
+        budget = imap_context.ContextBudget()
+        box = Mock()
+        box.conn = Mock()
+        good = EmailMessage()
+        good["From"] = "alice@example.org"
+        good["Message-ID"] = "<good@example.org>"
+        good["Subject"] = "Quarterly update"
+        good.set_content("Hello")
+        deep = bulletin()  # 3 MIME nodes
+        raw_by_uid = {1: good.as_bytes(), 2: deep.as_bytes()}
+        box.fetch_raw.side_effect = lambda uid: raw_by_uid[uid]
+        with patch.object(imap_context, "resolve_context_folders", return_value=("INBOX",)), \
+                patch.object(imap_context, "_select_readonly", return_value=True), \
+                patch.object(imap_context, "_uid_search", return_value=[1, 2]), \
+                patch.object(features, "MAX_MIME_NODES", 1):
+            items = imap_context.fetch_sender_history(
+                box, from_addr="alice@example.org", budget=budget,
+            )
+        self.assertTrue(budget.limited)
+        self.assertEqual([i["uid"] for i in items], [1])
+
+    def test_investigator_text_free_ocr_image_does_not_block_clearing(self):
+        from dokimasia import investigator_worker
+        p_text_free = investigator_worker.build_job_payload(
+            facts={"from_addr": "a@example.org", "registrable_domain": "example.org"},
+            auth={}, signals={}, verdict=classify.Verdict(verdict="review", confidence=0.5),
+            decision=Mock(action="flag_only", level=1, colour="yellow", kind="review", reasons=[]),
+            ocr_used=True, ocr_has_text=False,
+        )
+        self.assertTrue(p_text_free.get("ocr_used"))
+        self.assertNotIn("ocr_has_text", p_text_free)
+
+        p_with_text = investigator_worker.build_job_payload(
+            facts={"from_addr": "a@example.org", "registrable_domain": "example.org"},
+            auth={}, signals={}, verdict=classify.Verdict(verdict="review", confidence=0.5),
+            decision=Mock(action="flag_only", level=1, colour="yellow", kind="review", reasons=[]),
+            ocr_used=True, ocr_has_text=True,
+        )
+        self.assertTrue(p_with_text.get("ocr_has_text"))

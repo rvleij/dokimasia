@@ -642,8 +642,6 @@ class _TextHTML(HTMLParser):
         return bool(self._stack and (self._stack[-1][2] or self._stack[-1][3] or self._stack[-1][4]))
 
     def _auto_close(self, new_tag: str) -> None:
-        if len(self._stack) >= MAX_HTML_DEPTH:
-            raise InspectionLimit("HTML nesting")
         idx = _implicit_close_index([entry[0] for entry in self._stack], new_tag)
         if idx is not None:
             del self._stack[idx:]
@@ -666,7 +664,10 @@ class _TextHTML(HTMLParser):
         hard_hidden, vis_hidden, fs_hidden, _, _ = _next_css_visibility_state(
             attrs_dict, p_hard, p_vis, p_fs, False, False,
         )
-        self._stack.append((tag_l, in_skip, hard_hidden, vis_hidden, fs_hidden))
+        if len(self._stack) >= MAX_HTML_DEPTH:
+            _note_soft_limit("html_depth")
+        else:
+            self._stack.append((tag_l, in_skip, hard_hidden, vis_hidden, fs_hidden))
         if not in_skip and tag_l in {"p", "br", "tr", "div", "li"}:
             self.all_out.append("\n")
             if not (hard_hidden or vis_hidden or fs_hidden):
@@ -798,21 +799,38 @@ def _sanitize_encap_header(value: str, limit: int = 160) -> str:
 
 
 # The same immutable message feeds body analysis, link checks and multiple
-# policy evaluations. Scope decoded text to that call, even on early returns.
+# policy evaluations. Scope decoded text and soft limit flags to that call.
 _decoded_parts: ContextVar[dict | None] = ContextVar("decoded_parts", default=None)
+_soft_limits: ContextVar[set[str] | None] = ContextVar("soft_limits", default=None)
 MAX_CACHED_PARTS = 16
 MAX_CACHED_CHARS_PER_PART = 64 * 1024
+
+
+def _note_soft_limit(kind: str) -> None:
+    limits = _soft_limits.get()
+    if limits is not None:
+        limits.add(kind)
+
+
+def message_soft_limits() -> set[str]:
+    """Return soft intake limit names hit during the active message_decoding() scope."""
+    limits = _soft_limits.get()
+    return set(limits) if limits else set()
 
 
 @contextmanager
 def message_decoding():
     cache = {}
+    limits: set[str] = set()
     token = _decoded_parts.set(cache)
+    limit_token = _soft_limits.set(limits)
     try:
         yield
     finally:
         cache.clear()
+        limits.clear()
         _decoded_parts.reset(token)
+        _soft_limits.reset(limit_token)
 
 
 def _decode_text_part(part: EmailMessage) -> str:
@@ -1305,7 +1323,8 @@ def _plain_urls(text: str):
         for part in _MD_LINK_SPLIT_RE.split(match.group(), maxsplit=MAX_URL_CANDIDATES):
             count += 1
             if count > MAX_URL_CANDIDATES:
-                raise InspectionLimit("plain URL count")
+                _note_soft_limit("url_count")
+                return
             cleaned = clean_extracted_url(part)
             if cleaned and cleaned.lower().startswith(("http://", "https://")):
                 yield cleaned
@@ -1368,7 +1387,8 @@ def extract_links(msg: EmailMessage, max_links: int = 25, *, include_plain: bool
                                        html, re.I | re.S):
             remaining -= 1
             if remaining < 0:
-                raise InspectionLimit("message URL count")
+                _note_soft_limit("url_count")
+                return found
             href, anchor = match.groups()
             href = href.strip()
             if not href.lower().startswith(("http://", "https://")) or href in seen:
@@ -1391,7 +1411,8 @@ def extract_links(msg: EmailMessage, max_links: int = 25, *, include_plain: bool
         for href in _plain_urls(text):
             remaining -= 1
             if remaining < 0:
-                raise InspectionLimit("message URL count")
+                _note_soft_limit("url_count")
+                return found
             if href not in seen:
                 seen.add(href)
                 found.append({"href": href, "anchor": ""})
@@ -1690,8 +1711,6 @@ class _HiddenHTMLParser(HTMLParser):
             self._hidden_buf = []
 
     def _auto_close(self, new_tag: str) -> None:
-        if len(self._stack) >= MAX_HTML_DEPTH:
-            raise InspectionLimit("HTML nesting")
         idx = _implicit_close_index([entry[0] for entry in self._stack], new_tag)
         if idx is not None:
             was_hidden = self._is_active_hidden()
@@ -1721,10 +1740,13 @@ class _HiddenHTMLParser(HTMLParser):
             attrs_dict, p_hard, p_vis, p_fs, p_bg, p_white,
         )
         is_hidden = hard_hidden or vis_hidden or fs_hidden or (white_text and not bg_non_white)
-        self._stack.append((tag_l, in_skip, hard_hidden, vis_hidden, fs_hidden, bg_non_white, white_text, is_hidden))
-        self._sync_hidden_transition(was_hidden, is_hidden, in_skip)
+        if len(self._stack) >= MAX_HTML_DEPTH:
+            _note_soft_limit("html_depth")
+        else:
+            self._stack.append((tag_l, in_skip, hard_hidden, vis_hidden, fs_hidden, bg_non_white, white_text, is_hidden))
+            self._sync_hidden_transition(was_hidden, is_hidden, in_skip)
         if not in_skip and tag_l in {"p", "div", "tr", "li"}:
-            if is_hidden:
+            if self._in_hidden():
                 if self._hidden_buf is None:
                     self._hidden_buf = []
                 self._hidden_buf.append(" ")

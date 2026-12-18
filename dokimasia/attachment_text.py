@@ -465,7 +465,7 @@ def inspect_attachments(msg) -> tuple[list[dict], list[dict], list[str], dict]:
             if not enabled:
                 continue
             if img_count >= MAX_ATTACHMENTS:
-                image_gap(index, 'attachment_count_limit')
+                image_gap(index, 'image_count_limit')
                 continue
             payload = part.get_payload()
             if not isinstance(payload, str) or len(payload) > MAX_INPUT * 2:
@@ -531,7 +531,7 @@ def inspect_attachments(msg) -> tuple[list[dict], list[dict], list[str], dict]:
                 if d_sha in seen_img_hashes:
                     continue
                 if inline_img_count >= MAX_INLINE_DATA_IMAGES or img_count >= MAX_ATTACHMENTS:
-                    image_gap(index, 'attachment_count_limit')
+                    image_gap(index, 'image_count_limit')
                     break
                 if len(d_bytes) > MAX_INPUT or total + len(d_bytes) > MAX_TOTAL:
                     image_gap(index, 'limit')

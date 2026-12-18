@@ -71,9 +71,45 @@ class ProviderContract(unittest.TestCase):
         for content in ('{"verdict":"safe","confidence":1,"confidence":0}',
                         '{"verdict":"safe"}', '{"verdict":"safe","confidence":1e400}',
                         '{"verdict":"safe","confidence":0.9}{}'):
-            with self.subTest(content=content), patch("urllib.request.urlopen", return_value=reply(content)):
+            with self.subTest(content=content), patch(
+                "urllib.request.urlopen", side_effect=lambda *a, **kw: reply(content)
+            ) as http:
                 with self.assertRaises(classify.InvalidModelResponse):
                     classify.call(self.cfg, "test", "dummy")
+                self.assertEqual(http.call_count, 2)
+
+    def test_malformed_model_text_retries_once_and_recovers(self):
+        responses = [reply("not json"), reply('{"verdict":"phishing","confidence":0.95}')]
+        with patch("urllib.request.urlopen", side_effect=responses) as http:
+            verdict = classify.call(self.cfg, "test", "dummy")
+        self.assertEqual(http.call_count, 2)
+        self.assertEqual((verdict.verdict, verdict.confidence), ("phishing", 0.95))
+
+    def test_accepts_think_block_prose_and_benign_llm_coercions(self):
+        payload = {
+            "verdict": "review",
+            "confidence": 0.72,
+            "novelty_only": None,
+            "asks_for": {"payment": True, "credentials": None},
+            "bill": {"invoice_no": 20260042, "amount": 99.5, "payee": "Acme"},
+        }
+        think_reply = f"<think>checking {{braces}} inside reasoning</think>\n```json\n{json.dumps(payload)}\n```"
+        prose_reply = f"Assessment complete:\n{json.dumps(payload)}\nDone."
+        for text in (think_reply, prose_reply):
+            with self.subTest(text=text[:20]):
+                v = classify.parse_response(text, strict=True)
+                self.assertEqual(v.verdict, "review")
+                self.assertFalse(v.novelty_only)
+                self.assertTrue(v.asks_for["payment"])
+                self.assertFalse(v.asks_for["credentials"])
+                self.assertEqual(v.bill["invoice_no"], "20260042")
+                self.assertEqual(v.bill["amount"], "99.5")
+
+    def test_sanitizer_strips_invisible_padding_before_truncating(self):
+        padded_subject = ("\u200b" * 2000) + (" " * 2000) + "Urgent wire transfer"
+        self.assertEqual(classify._sanitize_metadata_field(padded_subject, 200), "Urgent wire transfer")
+        padded_body = ("\u200b" * 10000) + "Please pay invoice 99"
+        self.assertEqual(classify._sanitize_multiline_untrusted(padded_body, 200), "Please pay invoice 99")
 
     def test_investigator_requires_typed_flags_and_bounded_scalar_arguments(self):
         for fields in ({"pivot_detected": "false"}, {"solicitation_verified": 1},

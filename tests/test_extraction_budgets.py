@@ -98,12 +98,13 @@ class ExtractionBudgetTests(unittest.TestCase):
         with patch.object(channel, 'extract_external', return_value={'status': 'ok', 'text': ''}) as send:
             _, coverage, _, _ = attachments.inspect_attachments(msg)
         self.assertEqual(send.call_count, attachments.MAX_INLINE_DATA_IMAGES)
-        self.assertEqual(coverage, [{'index': 0, 'status': 'attachment_count_limit'}])
+        self.assertEqual(coverage, [{'index': 0, 'status': 'image_count_limit'}])
 
 
 class ResultSchemaTests(unittest.TestCase):
     def test_validate_consistent_output(self):
         for result in ({'status': 'timeout'}, {'status': 'timeout', 'text': '', 'ocr_timed_out': True},
+                       {'status': 'timeout', 'text': '\n\n', 'ocr_timed_out': True},
                        {'status': 'ok', 'text': 'partial', 'ocr_timed_out': True}, {'status': 'ok', 'text': ''},
                        {'status': 'active_content', 'active_reasons': ['svg_script']},
                        {'status': 'external_resource', 'link_hosts': ['example.org']}):
@@ -114,7 +115,8 @@ class ResultSchemaTests(unittest.TestCase):
                        {'status': 'ok', 'text': '', 'ocr_hosts': ['not a domain']},
                        {'status': 'ok', 'text': '', 'active_reasons': ['svg_script']},
                        {'status': 'ok', 'text': '', 'extra': 'untrusted'},
-                       {'status': 'timeout', 'text': 'untrusted'}):
+                       {'status': 'timeout', 'text': 'untrusted'},
+                       {'status': 'timeout', 'text': 'untrusted', 'ocr_timed_out': True}):
             with self.subTest(result=result):
                 self.assertEqual(channel.decode_result(json.dumps(result).encode()), {'status': 'invalid_output'})
         self.assertEqual(channel.decode_result(b'not JSON'), {'status': 'invalid_output'})

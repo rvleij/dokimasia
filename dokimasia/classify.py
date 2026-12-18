@@ -43,11 +43,35 @@ def _strip_prompt_delimiters(text: str) -> str:
     return stripped.replace("[", "(").replace("<", "(")
 
 
+_MAX_SANITIZE_SCAN = 256 * 1024
+
+
+def _take_visible_prefix(text: str, keep: int) -> str:
+    """Strip Cf chars and leading whitespace while collecting up to `keep` visible chars."""
+    raw = str(text)[:_MAX_SANITIZE_SCAN]
+    if raw.isascii():
+        return raw.lstrip()[:keep]
+    out: list[str] = []
+    started = False
+    for ch in raw:
+        if unicodedata.category(ch) == "Cf":
+            continue
+        if not started and ch.isspace():
+            continue
+        started = True
+        out.append(ch)
+        if len(out) >= keep:
+            break
+    return "".join(out)
+
+
 def _sanitize_metadata_field(value: str, limit: int = 200) -> str:
     """Strip invisible/BiDi control characters, prompt delimiters, and newlines from metadata fields."""
     if not value:
         return ""
-    collapsed = " ".join(str(value)[:limit * 4].split())
+    raw = str(value)[:_MAX_SANITIZE_SCAN]
+    no_cf = raw if raw.isascii() else "".join(ch for ch in raw if unicodedata.category(ch) != "Cf")
+    collapsed = " ".join(no_cf.split())[:limit * 4]
     cleaned = _strip_prompt_delimiters(collapsed).strip()
     if len(cleaned) > limit:
         cleaned = _strip_prompt_delimiters(cleaned[:limit])
@@ -58,7 +82,8 @@ def _sanitize_multiline_untrusted(value: str, limit: int = 2000) -> str:
     """Strip invisible/BiDi Cf characters and nested prompt delimiters while keeping newlines."""
     if not value:
         return ""
-    cleaned = _strip_prompt_delimiters(value[:limit * 4]).strip()
+    visible = _take_visible_prefix(value, limit * 4)
+    cleaned = _strip_prompt_delimiters(visible).strip()
     if len(cleaned) <= limit:
         return cleaned
     return _strip_prompt_delimiters(cleaned[:limit]).strip()
@@ -869,18 +894,41 @@ def build_prompt(facts: dict, auth: dict, signals: dict, body: str, links: list[
 
 
 
+_THINK_BLOCK_RE = re.compile(r"^\s*<think>.*?</think>\s*", re.IGNORECASE | re.DOTALL)
+
+
 def json_from_model_text(text: str) -> dict:
-    """The single JSON object inside a model answer (fenced or bare), or ClassifierError.
+    """The single JSON object inside a model answer (fenced, think-prefixed, or bare), or InvalidModelResponse.
 
     Shared by the verdict parser and by call_structured (Fase C1): one extraction policy,
-    not two divergent copies.
+    not two divergent copies. Rejects duplicate keys, non-finite numbers, and multiple JSON objects.
     """
     if not isinstance(text, str) or len(text) > MAX_ANSWER_CHARS:
         raise InvalidModelResponse("invalid answer size or type")
-    text = text.strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```[a-zA-Z]*\n?|```$", "", text).strip()
-    return _decode_object(text)
+    cleaned = _THINK_BLOCK_RE.sub("", text).strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```[a-zA-Z]*\n?|```$", "", cleaned).strip()
+    try:
+        return _decode_object(cleaned)
+    except InvalidModelResponse:
+        pass
+    # Allow a single unambiguous JSON object surrounded by non-JSON prose (e.g. a
+    # brief preamble or trailing note) while still rejecting multiple objects.
+    start = cleaned.find("{")
+    if start < 0:
+        raise InvalidModelResponse("invalid provider JSON")
+    try:
+        obj, end = MODEL_DECODER.raw_decode(cleaned, start)
+    except (ValueError, RecursionError) as exc:
+        raise InvalidModelResponse("invalid provider JSON") from exc
+    if not isinstance(obj, dict):
+        raise InvalidModelResponse("expected JSON object")
+    trailing = cleaned[end:].strip()
+    if trailing.startswith("```"):
+        trailing = re.sub(r"^```+", "", trailing).strip()
+    if "{" in trailing or "}" in trailing:
+        raise InvalidModelResponse("ambiguous JSON object in model output")
+    return obj
 
 
 def parse_response(text: str, *, strict: bool = False) -> Verdict:
@@ -898,9 +946,10 @@ def parse_response(text: str, *, strict: bool = False) -> Verdict:
     v.confidence = confidence(obj.get("confidence", None if strict else 0))
     cat = response_text(obj.get("category"), 64).lower()
     v.category = cat if cat in CATEGORIES else "other"
-    if type(obj.get("novelty_only", False)) is not bool:
+    raw_nov = obj.get("novelty_only", False)
+    if raw_nov is not None and type(raw_nov) is not bool:
         raise InvalidModelResponse("invalid novelty flag")
-    v.novelty_only = obj.get("novelty_only") is True
+    v.novelty_only = raw_nov is True
     v.claimed_org = response_text(obj.get("claimed_org"), 80)
     bfit = response_text(obj.get("sender_brand_fit"), 32).lower()
     v.sender_brand_fit = bfit if bfit in BRAND_FIT_VALUES else "unknown"
@@ -908,6 +957,8 @@ def parse_response(text: str, *, strict: bool = False) -> Verdict:
     v.payment_kind = pkind if pkind in PAYMENT_KINDS else "none"
     v.reasons = response_strings(obj.get("reasons"), 3, 140)
     asks = obj.get("asks_for", {})
+    if asks is None:
+        asks = {}
     if not isinstance(asks, dict):
         raise InvalidModelResponse("invalid request flags")
     from .signals import SHAPE_REQUESTS
@@ -915,6 +966,8 @@ def parse_response(text: str, *, strict: bool = False) -> Verdict:
     for k in ("credentials", "payment", "personal_data", "attachment_open", "paid_service",
               "third_party_referral", "off_channel"):
         flag = asks.get(k, False)
+        if flag is None:
+            flag = False
         if type(flag) is not bool:
             raise InvalidModelResponse("invalid request flag")
         v.asks_for[k] = flag
@@ -927,6 +980,8 @@ def parse_response(text: str, *, strict: bool = False) -> Verdict:
                 continue
             item = bill[key]
             if key == "amount" and type(item) in (float, int):
+                item = str(item)
+            elif key == "invoice_no" and type(item) is int:
                 item = str(item)
             if not isinstance(item, str) or len(item) > 512:
                 raise InvalidModelResponse("invalid bill field")
@@ -984,6 +1039,7 @@ def call(cfg, prompt: str, api_key: str, *, lang: str | None = None) -> Verdict:
     messages = [{"role": "system", "content": sys_msg},
                 {"role": "user", "content": prompt}]
     last: Exception | None = None
+    invalid_answer_retries = 0
     for attempt in range(3):
         payload = build_chat_payload(cfg, messages, max_tokens_override=budget)
         req = urllib.request.Request(
@@ -1002,8 +1058,16 @@ def call(cfg, prompt: str, api_key: str, *, lang: str | None = None) -> Verdict:
                     budget = 0
                     continue
                 break
-            v = parse_response(content, strict=True)
-            v.tokens_in, v.tokens_out, v.raw_model = reply_usage(body, cfg.model)
+            tokens_in, tokens_out, raw_model = reply_usage(body, cfg.model)
+            try:
+                v = parse_response(content, strict=True)
+            except InvalidModelResponse as exc:
+                last = exc
+                if invalid_answer_retries < 1:
+                    invalid_answer_retries += 1
+                    continue
+                raise
+            v.tokens_in, v.tokens_out, v.raw_model = tokens_in, tokens_out, raw_model
             v.latency_ms = int((time.time() - t0) * 1000)
             return v
         except InvalidModelResponse:

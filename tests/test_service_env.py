@@ -55,6 +55,20 @@ class ServiceEnvironmentTests(unittest.TestCase):
             self.assertIn("DOKIMASIA_CARD_SECRET", child)
             self.assertNotIn(other, child)
 
+    def test_tactic_memory_deepinfra_fallback_preserved_until_dedicated_key_set(self):
+        env_fallback = {
+            "OPENAI_API_KEY": "openai-marker",
+            "DOKIMASIA_IMAP_PW_PRIMARY": "imap-marker",
+            "DEEPINFRA_API_KEY": "deepinfra-embed-marker",
+        }
+        workers_fb = runner.Runner([("primary", self.first)], instance_path=self.instance, env=env_fallback)
+        self.assertEqual(workers_fb.child_env("primary").get("DEEPINFRA_API_KEY"), "deepinfra-embed-marker")
+
+        env_dedicated = dict(env_fallback, DOKIMASIA_RELATION_LIVE_KEY="dedicated-embed-marker")
+        workers_ded = runner.Runner([("primary", self.first)], instance_path=self.instance, env=env_dedicated)
+        self.assertNotIn("DEEPINFRA_API_KEY", workers_ded.child_env("primary"))
+        self.assertEqual(workers_ded.child_env("primary").get("DOKIMASIA_RELATION_LIVE_KEY"), "dedicated-embed-marker")
+
     def test_reject_ambiguous_names_before_replacing_lists(self):
         path = self.config / ".service-env/portal"
         old = path.read_bytes()

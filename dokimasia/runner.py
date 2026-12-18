@@ -325,6 +325,14 @@ class Runner:
             with instance_path.open("rb") as stream:
                 instance_data = tomllib.load(stream)
         shared = service_env.references(instance_data.get("web_search", {}))
+        # Preserve the legacy DEEPINFRA_API_KEY fallback for tactic_memory.resolve_embed_key()
+        # when tactic memory is enabled and no dedicated relation embedding key is set.
+        tactic_enabled = bool((instance_data.get("features") or {}).get("tactic_memory", True))
+        if (tactic_enabled
+                and not str(self._base_env.get("DOKIMASIA_RELATION_LIVE_KEY", "")).strip()
+                and not str(self._base_env.get("DOKIMASIA_RELATION_CORPUS_KEY", "")).strip()
+                and str(self._base_env.get("DEEPINFRA_API_KEY", "")).strip()):
+            shared.add("DEEPINFRA_API_KEY")
         self._mailbox_names = {}
         self._private_names = set(service_env.DEFAULT_MAILBOX_KEYS)
         for label, cfg_path in self.mailboxes:

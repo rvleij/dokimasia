@@ -1214,9 +1214,10 @@ def extract(kind, data):
             ocr_hosts = _extract_http_hosts(ocr_text)[:MAX_OCR_HOSTS] if ocr_text else []
             link_hosts = sorted(link_hosts_set)[:MAX_LINK_HOSTS]
             has_content = bool(text.strip() or ocr_text or qr_hosts or link_hosts)
+            status = 'ok' if has_content else ('timeout' if ocr_timed_out else 'no_text')
             out = {
-                'status': 'ok' if has_content else ('timeout' if ocr_timed_out else 'no_text'),
-                'text': text,
+                'status': status,
+                'text': '' if status == 'timeout' else text,
             }
             if qr_hosts:
                 out['qr_hosts'] = qr_hosts
