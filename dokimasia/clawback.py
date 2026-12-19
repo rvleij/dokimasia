@@ -138,28 +138,43 @@ def _apply_red_flag(
     current_flags=None,
     allow_dokimasia_upgrade: bool = False,
     ledger_owned: bool = False,
+    opts=None,
 ) -> str:
-    """Apply Apple Mail red flag + $DokimasiaPhishing + MGClawback<id> keyword under CONDSTORE."""
-    tag = f"MGClawback{clawback_id}"
+    """Apply \\Flagged + ``Dokimasia-Phishing`` (+ Gmail label) under CONDSTORE when supported.
+
+    #112: per-ID ``MGClawback<id>`` keywords are no longer written; the ``Dokimasia-Phishing``
+    state keyword is the ownership proof. Any other Dokimasia state (incl. ``Dokimasia-Checked``)
+    is removed so the message carries exactly one state.
+    """
+    opts = actions._resolve_opts(opts, thunderbird_labels)
+    tag = actions.dokimasia_keyword_for(3, "red")
     if hasattr(box, "apply_clawback_flag"):
         return "accepted" if box.apply_clawback_flag(uid, tag=tag, modseq=modseq) else "rejected"
     supports_kw = getattr(box, "supports_custom_keywords", True) is not False
+    if not supports_kw and actions.gmail_labels_only(box, opts):
+        # Gmail labels-only warnings: label, never star (labels are Dokimasia's own namespace).
+        return "labelled" if actions.apply_gmail_state_label(box, uid, 3, opts) else "rejected"
     flag_list = ["\\Flagged"]
     if supports_kw:
-        flag_list.append(actions.dokimasia_keyword_for(3, "red"))
-        if thunderbird_labels:
-            flag_list.append(actions.thunderbird_label_for(3, "red"))
+        if opts.apple_mail_colours:
+            flag_list.extend(actions.FLAG_COLOURS["red"])
         flag_list.append(tag)
-    stale_flags = (
-        actions.stale_dokimasia_flags(
-            current_flags,
-            "red",
-            level=3,
-            thunderbird_labels=thunderbird_labels,
+        if opts.thunderbird_labels:
+            flag_list.append(actions.thunderbird_label_for(3, "red"))
+    if supports_kw and current_flags:
+        stale_flags = (
+            actions.stale_dokimasia_flags(
+                current_flags,
+                "red",
+                level=3,
+                thunderbird_labels=opts.thunderbird_labels,
+                apple_mail_colours=opts.apple_mail_colours,
+            )
+            if allow_dokimasia_upgrade
+            else actions.stale_state_keywords(current_flags, keep=tag)
         )
-        if (supports_kw and allow_dokimasia_upgrade and current_flags)
-        else []
-    )
+    else:
+        stale_flags = []
     had_seen = any(str(f).strip().lower() == "\\seen" for f in (current_flags or ()))
     has_conn = getattr(box, "conn", None) is not None or getattr(box, "_conn", None) is not None
     if modseq is not None and hasattr(box, "profile_flag") and has_conn:
@@ -186,27 +201,20 @@ def _apply_red_flag(
                             box.remove_flag(uid, old_f)
                         except Exception:
                             pass
+        actions.apply_gmail_state_label(box, uid, 3, opts)
         return "accepted"
-    applied = actions.set_flag_colour(
+    applied, starred, _labelled = actions._set_flag_colour_detail(
         box,
         uid,
         "red",
         level=3,
-        thunderbird_labels=thunderbird_labels,
         allow_dokimasia_upgrade=allow_dokimasia_upgrade,
         ledger_owned=ledger_owned,
+        opts=opts,
     )
     if not applied:
         return "modified"
-    if supports_kw:
-        try:
-            if hasattr(box, "add_flag"):
-                box.add_flag(uid, tag)
-            elif hasattr(box, "add_flags"):
-                box.add_flags(uid, [tag])
-        except Exception:
-            pass
-    return "accepted"
+    return "accepted" if starred else "labelled"
 
 
 def _finish(db, clawback_id: int, status: str, reason: str) -> None:
@@ -316,6 +324,7 @@ def drain(store, cfg, box, *, limit: int = 10) -> list[dict]:
                     current_flags=raw_flags,
                     allow_dokimasia_upgrade=owned_flag,
                     ledger_owned=ledger_owned,
+                    opts=actions.label_opts(cfg),
                 )
             except Exception as exc:
                 _finish(db, cid, "uncertain", f"flag_error:{type(exc).__name__}")
@@ -325,10 +334,11 @@ def drain(store, cfg, box, *, limit: int = 10) -> list[dict]:
                 _finish(db, cid, "skipped", "condstore_modified")
                 results.append({"clawback_id": cid, "status": "skipped", "reason": "condstore_modified"})
                 continue
-            if flag_res != "accepted":
+            if flag_res not in ("accepted", "labelled"):
                 _finish(db, cid, "uncertain", "flag_rejected")
                 results.append({"clawback_id": cid, "status": "uncertain", "reason": "flag_rejected"})
                 continue
+            is_flagged = flag_res == "accepted"
 
             want_move = (
                 item["action_mode"] == "move_ai_reviewed"
@@ -375,8 +385,9 @@ def drain(store, cfg, box, *, limit: int = 10) -> list[dict]:
                                 )
                     except Exception as exc:
                         log.warning("clawback #%s decision source_folder sync failed (%s)", cid, type(exc).__name__)
-                    _finish(db, cid, "applied", "moved_ai_reviewed")
-                    results.append({"clawback_id": cid, "status": "applied", "reason": "moved_ai_reviewed"})
+                    move_reason = "moved_ai_reviewed" if is_flagged else "labelled_moved_ai_reviewed"
+                    _finish(db, cid, "applied", move_reason)
+                    results.append({"clawback_id": cid, "status": "applied", "reason": move_reason})
                     try:
                         from . import sent_watch
                         sent_watch.check_post_reply_on_upgrade(
@@ -392,7 +403,10 @@ def drain(store, cfg, box, *, limit: int = 10) -> list[dict]:
                     _finish(db, cid, "uncertain", f"move_error:{type(exc).__name__}")
                     results.append({"clawback_id": cid, "status": "uncertain", "reason": "move_error"})
             else:
-                reason = "flagged_seen_in_inbox" if "\\seen" in flags_low else "flagged_only"
+                if is_flagged:
+                    reason = "flagged_seen_in_inbox" if "\\seen" in flags_low else "flagged_only"
+                else:
+                    reason = "labelled_seen_in_inbox" if "\\seen" in flags_low else "labelled_only"
                 _finish(db, cid, "applied", reason)
                 results.append({"clawback_id": cid, "status": "applied", "reason": reason})
                 try:

@@ -34,20 +34,20 @@ class ActionsTest(unittest.TestCase):
         flags = self.run_with(Decision("flag_and_move", True, "high", "orange", level=2))
         self.assertIn(r"\Flagged", flags)
         self.assertIn("$MailFlagBit0", flags)
-        self.assertIn("$DokimasiaSuspicious", flags)
+        self.assertIn("Dokimasia-Suspicious", flags)
         self.assertNotIn("$label2", flags)
         self.assertNotIn(r"\Seen", flags)
 
     def test_red_sets_no_colour_bits_and_sets_phishing_keyword(self):
         flags = self.run_with(Decision("flag_and_move", True, "high", "red", level=3))
         self.assertIn(r"\Flagged", flags)
-        self.assertIn("$DokimasiaPhishing", flags)
+        self.assertIn("Dokimasia-Phishing", flags)
         self.assertNotIn("$MailFlagBit0", flags)
 
     def test_thunderbird_labels_are_opt_in(self):
         self.cfg.actions.thunderbird_labels = True
         flags = self.run_with(Decision("flag_and_move", True, "high", "red", level=3))
-        self.assertIn("$DokimasiaPhishing", flags)
+        self.assertIn("Dokimasia-Phishing", flags)
         self.assertIn("$label1", flags)
 
     def test_a_flag_robin_set_himself_is_never_touched(self):
@@ -391,7 +391,7 @@ class ColourMapTest(unittest.TestCase):
         self.assertIn("$MailFlagBit0", removed)
         self.assertIn("$DokimasiaSuspicious", removed)
         self.assertIn("$label2", removed)
-        self.assertIn("$DokimasiaPhishing", added)
+        self.assertIn("Dokimasia-Phishing", added)
         self.assertIn("$label1", added)
         self.assertIn(r"\Flagged", added)
 

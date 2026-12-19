@@ -46,7 +46,7 @@ class PgDecision(RoutingEvidenceCases,floors.FloorPortalFixture,unittest.TestCas
         self.assertEqual((out['action'],e['result']['in_place'],e['result']['flagged'],e['result']['moved']),
                          ('flag_only', True, True, False))
         self.assertEqual([c for c in out['imap'] if c[0]=='FLAG'],
-                         [('FLAG', 1, f) for f in (*actions.FLAG_COLOURS['yellow'], '$DokimasiaReview', r'\Flagged')])
+                         [('FLAG', 1, f) for f in (*actions.FLAG_COLOURS['yellow'], 'Dokimasia-Review', r'\Flagged')])
         self.assertFalse(any(c[0] in ('COPY','GUARDED_EXPUNGE') for c in out['imap']))
         with closing(pg.db('dokimasia_cards')) as conn:
             detail = decision_read.detail(conn, pg.ACL, pg.ROBIN, row['card'])

@@ -1215,17 +1215,23 @@ def _apply_flag_condstore(
     current_flags=None,
     allow_dokimasia_upgrade: bool = False,
     ledger_owned: bool = False,
+    opts=None,
 ) -> str:
-    """Apply Apple Mail colour flag + $Dokimasia* + MGInv<id> keyword under CONDSTORE when supported.
+    """Apply \\Flagged + optional Apple Mail colour + ``Dokimasia-<State>`` under CONDSTORE when supported.
 
-    When upgrading an existing Dokimasia-owned flag (``allow_dokimasia_upgrade=True``),
-    clears stale colour bits / severity keywords / Thunderbird labels atomically after the
-    additive STORE using the updated MODSEQ (via ``profile_unflag`` or ``remove_flag`` fallback).
+    #112: per-ID ``MGInv<id>`` keywords are no longer written; the ``Dokimasia-<State>`` keyword
+    is the ownership proof. When upgrading an existing Dokimasia-owned flag
+    (``allow_dokimasia_upgrade=True``), clears stale colour bits / state keywords / Thunderbird
+    labels after the additive STORE using the updated MODSEQ (via ``profile_unflag`` or
+    ``remove_flag`` fallback). On an unflagged message, any other Dokimasia state keyword
+    (``Dokimasia-Checked``) is removed the same way so exactly one state remains.
 
     Returns 'accepted', 'modified' (concurrent human flag change — caller MUST abort),
     or 'rejected'.
     """
-    tag = f"MGInv{outbox_id}"
+    opts = actions._resolve_opts(opts, thunderbird_labels)
+    state_level = actions._level_for_mark(level, colour)
+    tag = actions.dokimasia_keyword_for(level, colour)
     if hasattr(box, "apply_investigator_flag"):
         res = box.apply_investigator_flag(uid, colour=colour, tag=tag, modseq=modseq)
         if isinstance(res, str):
@@ -1233,24 +1239,30 @@ def _apply_flag_condstore(
         return "accepted" if res else "rejected"
 
     supports_kw = getattr(box, "supports_custom_keywords", True) is not False
-    colour_bits = actions.FLAG_COLOURS.get(colour, ()) if supports_kw else ()
+    if not supports_kw and actions.gmail_labels_only(box, opts):
+        # Gmail labels-only warnings: label, never star (labels are Dokimasia's own namespace).
+        return "labelled" if actions.apply_gmail_state_label(box, uid, state_level, opts) else "rejected"
+    colour_bits = actions.FLAG_COLOURS.get(colour, ()) if (supports_kw and opts.apple_mail_colours) else ()
     flag_list = ["\\Flagged", *colour_bits]
     if supports_kw:
-        flag_list.append(actions.dokimasia_keyword_for(level, colour))
-        if thunderbird_labels:
-            flag_list.append(actions.thunderbird_label_for(level, colour))
         flag_list.append(tag)
+        if opts.thunderbird_labels:
+            flag_list.append(actions.thunderbird_label_for(level, colour))
 
-    stale_flags = (
-        actions.stale_dokimasia_flags(
-            current_flags,
-            colour,
-            level=level,
-            thunderbird_labels=thunderbird_labels,
+    if supports_kw and current_flags:
+        stale_flags = (
+            actions.stale_dokimasia_flags(
+                current_flags,
+                colour,
+                level=level,
+                thunderbird_labels=opts.thunderbird_labels,
+                apple_mail_colours=opts.apple_mail_colours,
+            )
+            if allow_dokimasia_upgrade
+            else actions.stale_state_keywords(current_flags, keep=tag)
         )
-        if (supports_kw and allow_dokimasia_upgrade and current_flags)
-        else []
-    )
+    else:
+        stale_flags = []
     had_seen = any(str(f).strip().lower() == "\\seen" for f in (current_flags or ()))
 
     if modseq is not None and hasattr(box, "profile_flag") and getattr(box, "conn", None) is not None:
@@ -1277,29 +1289,31 @@ def _apply_flag_condstore(
                             box.remove_flag(uid, old_f)
                         except Exception:
                             pass
+        actions.apply_gmail_state_label(box, uid, state_level, opts)
         return "accepted"
 
     # Fallback when server lacks CONDSTORE / MODSEQ.
     if colour:
-        applied = actions.set_flag_colour(
+        applied, starred, _labelled = actions._set_flag_colour_detail(
             box,
             uid,
             colour,
             level=level,
-            thunderbird_labels=thunderbird_labels,
             allow_dokimasia_upgrade=allow_dokimasia_upgrade,
             ledger_owned=ledger_owned,
+            opts=opts,
         )
         if not applied:
             return "modified"
+        return "accepted" if starred else "labelled"
     else:
         if not box.add_flag(uid, "\\Flagged"):
             return "rejected"
-    if supports_kw:
-        try:
-            box.add_flag(uid, tag)
-        except Exception:
-            pass
+        if supports_kw:
+            try:
+                box.add_flag(uid, tag)
+            except Exception:
+                pass
     return "accepted"
 
 
@@ -1507,6 +1521,132 @@ def _commit_deferred_thread_turn(store, mailbox: str, uidvalidity: int, uid: int
         return False
 
 
+def _checked_enabled(cfg) -> bool:
+    acts = getattr(cfg, "actions", None)
+    return bool(getattr(acts, "mark_checked", False) is True and getattr(acts, "mode", "dark") != "dark")
+
+
+def _stamp_checked_after_stage2(
+    box,
+    cfg,
+    db,
+    mailbox: str,
+    *,
+    uidvalidity: int,
+    uid: int,
+    expected_mid: str,
+    from_addr: str = "",
+    clear_owned_warning: bool = False,
+) -> str:
+    """#106: Stage 2 reached a FINAL clean verdict — swap any owned warning for ``Dokimasia-Checked``.
+
+    Runs in the single-writer main loop (never in the read-only investigator). Never touches a
+    human ``\\Flagged`` (ownership is proven by warning keywords / ledger, never by Checked).
+    Returns a short metadata-only detail string for evidence.
+    """
+    if box is None or not _checked_enabled(cfg):
+        return "checked_disabled"
+    block = _profile_imap_blocked_reason(db, mailbox, cfg, from_addr, expected_mid)
+    if block:
+        return f"checked_{block}"
+    uv = box.select("INBOX", readonly=False)
+    if uv and uidvalidity and int(uv) != int(uidvalidity):
+        return "checked_uidvalidity_mismatch"
+    state = _peek_inbox_state(box, uid)
+    if state is None:
+        return "checked_not_in_inbox"
+    if expected_mid and (
+        not state.get("message_id") or state["message_id"].strip().lower() != expected_mid.lower()
+    ):
+        return "checked_message_id_mismatch"
+    opts = actions.label_opts(cfg)
+    if clear_owned_warning:
+        raw_flags = list(state.get("flags") or ())
+        supports_kw = getattr(box, "supports_custom_keywords", True) is not False
+        ledger_owned = False
+        if not supports_kw and any(str(f).strip().lower() == "\\flagged" for f in raw_flags):
+            from . import card_intents
+            ledger_owned = card_intents._ledger_proves_dokimasia_flagged(
+                db, mailbox, expected_mid, uid=uid, uidvalidity=uidvalidity,
+            )
+        res = actions.clear_dokimasia_flag(
+            box, uid, ledger_owned=ledger_owned, opts=opts, mark_checked_after_clear=True,
+        )
+        return "checked" if res.get("checked") else f"checked_refused:{res.get('reason') or 'unknown'}"
+    return "checked" if actions.mark_checked(box, uid, cfg.actions, opts=opts) else "checked_refused"
+
+
+def apply_checked_for_clean_jobs(store, cfg, box, *, limit: int = 10, window_hours: int = 72) -> list[dict[str, Any]]:
+    """#106: stamp ``Dokimasia-Checked`` for Stage 2 jobs that confirmed a Phase-1 clean verdict.
+
+    A Phase-1 clean mail with a deep investigation queued is only "checked" once Stage 2 finishes
+    with ``no_change`` (no outbox row is written for that outcome). Each job is marked in its
+    JSONB payload (``checked_marker``) so it is processed at most once. Main-loop only.
+    """
+    db = getattr(store, "db", None)
+    mailbox = cfg.imap.mailbox.strip().lower()
+    if db is None or not getattr(store, "dsn", None) or not mailbox or box is None or not _checked_enabled(cfg):
+        return []
+    try:
+        with _pg_tx(db), db.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                """SELECT j.job_id, j.uidvalidity, j.uid, j.message_id, j.payload
+                FROM dokimasia.investigator_job j
+                JOIN dokimasia.investigator_trace t ON t.job_id = j.job_id
+                WHERE j.mailbox = %s
+                  AND j.status = 'completed'
+                  AND j.phase1_level = 0
+                  AND NOT j.hold_alert
+                  AND t.contract_outcome = 'no_change'
+                  AND t.verdict = 'safe'
+                  AND NOT (j.payload ? 'checked_marker')
+                  AND COALESCE(j.payload->>'catchup_observe_only', 'false') <> 'true'
+                  AND j.finished_at > now() - make_interval(hours => %s)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM dokimasia.investigator_outbox o WHERE o.job_id = j.job_id
+                  )
+                ORDER BY j.job_id ASC
+                LIMIT %s""",
+                (mailbox, int(window_hours), int(limit)),
+            )
+            rows = list(cur.fetchall())
+    except Exception as exc:
+        log.warning("investigator checked sweep unavailable (%s)", type(exc).__name__)
+        return []
+    results: list[dict[str, Any]] = []
+    for row in rows:
+        job_id = int(row["job_id"])
+        payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+        facts = payload.get("facts") if isinstance(payload.get("facts"), dict) else {}
+        try:
+            detail = _stamp_checked_after_stage2(
+                box, cfg, db, mailbox,
+                uidvalidity=int(row["uidvalidity"]),
+                uid=int(row["uid"]),
+                expected_mid=str(row.get("message_id") or "").strip(),
+                from_addr=str(facts.get("from_addr") or ""),
+            )
+        except Exception as exc:
+            log.warning("investigator checked sweep job #%s IMAP error (%s)", job_id, type(exc).__name__)
+            detail = f"checked_imap_error:{type(exc).__name__}"
+        try:
+            with _pg_tx(db), db.cursor() as cur:
+                cur.execute(
+                    """UPDATE dokimasia.investigator_job
+                    SET payload = payload || jsonb_build_object('checked_marker', %s::text)
+                    WHERE job_id = %s""",
+                    (detail, job_id),
+                )
+                if detail == "checked":
+                    _update_mail_evidence(cur, mailbox, int(row["uidvalidity"]), int(row["uid"]), {
+                        "job_id": job_id, "outcome": "no_change", "target_level": 0, "checked": True,
+                    })
+        except Exception as exc:
+            log.warning("investigator checked sweep job #%s not recorded (%s)", job_id, type(exc).__name__)
+        results.append({"job_id": job_id, "detail": detail})
+    return results
+
+
 def drain_outbox(store, cfg, box, *, limit: int = 10) -> list[dict[str, Any]]:
     """Drain queued investigator outbox items for this daemon's mailbox ONLY (single writer)."""
     db = getattr(store, "db", None)
@@ -1518,7 +1658,7 @@ def drain_outbox(store, cfg, box, *, limit: int = 10) -> list[dict[str, Any]]:
     target_folder = (cfg.folders.review or DEFAULT_QUARANTINE_FOLDER).strip()
     if target_folder.lower() in FORBIDDEN_TARGETS or imap_context.is_forbidden_folder(target_folder, box=box):
         raise ValueError(f"investigator outbox refuses forbidden target folder: {target_folder!r}")
-    tb_labels = bool(getattr(cfg.actions, "thunderbird_labels", False) is True)
+    opts = actions.label_opts(cfg)
 
     expire_stale_held_jobs(store, mailbox, max_age_s=effective_stale_held_seconds(cfg))
 
@@ -1548,6 +1688,10 @@ def drain_outbox(store, cfg, box, *, limit: int = 10) -> list[dict[str, Any]]:
 
     if not rows:
         try:
+            apply_checked_for_clean_jobs(store, cfg, box)
+        except Exception as exc:  # pragma: no cover - defensive; sweep is best-effort
+            log.warning("investigator checked sweep failed (%s)", type(exc).__name__)
+        try:
             with db, db.cursor() as cur:
                 cur.execute("SELECT pg_advisory_unlock(hashtextextended(%s, 0))", (lock_key,))
         except Exception:
@@ -1555,6 +1699,10 @@ def drain_outbox(store, cfg, box, *, limit: int = 10) -> list[dict[str, Any]]:
         return []
 
     try:
+        try:
+            apply_checked_for_clean_jobs(store, cfg, box)
+        except Exception as exc:  # pragma: no cover - defensive; sweep is best-effort
+            log.warning("investigator checked sweep failed (%s)", type(exc).__name__)
         for row in rows:
             outbox_id = int(row["outbox_id"])
             uidvalidity = int(row["uidvalidity"])
@@ -1577,16 +1725,36 @@ def drain_outbox(store, cfg, box, *, limit: int = 10) -> list[dict[str, Any]]:
             imap_detail = "no_imap_change"
             final_status = "applied"
 
-            # Quiet auto-clear path: zero IMAP mutation, zero nagging push alert.
+            # Quiet auto-clear path: zero nagging push alert. Zero IMAP mutation unless the opt-in
+            # #106 ``mark_checked`` marker is enabled, in which case an owned Phase-1 warning is
+            # swapped for ``Dokimasia-Checked`` (human flags are never touched).
             if outcome in ("soft_clear", "iban_verified_clear"):
+                checked_detail = ""
+                if _checked_enabled(cfg) and not catchup_observe_only and box is not None:
+                    try:
+                        checked_detail = _stamp_checked_after_stage2(
+                            box, cfg, db, mailbox,
+                            uidvalidity=uidvalidity,
+                            uid=uid,
+                            expected_mid=expected_mid,
+                            from_addr=from_addr,
+                            clear_owned_warning=(phase1_level >= 1 and not hold_alert),
+                        )
+                    except Exception as exc:
+                        log.warning("investigator outbox #%s checked IMAP error (%s)", outbox_id, type(exc).__name__)
+                        checked_detail = f"checked_imap_error:{type(exc).__name__}"
+                patch = {
+                    "outbox_id": outbox_id,
+                    "job_id": int(row["job_id"]) if row.get("job_id") is not None else None,
+                    "outcome": outcome,
+                    "target_level": 0,
+                    "summary": str(row.get("summary") or ""),
+                }
+                if checked_detail:
+                    patch["checked"] = checked_detail == "checked"
+                    patch["checked_detail"] = checked_detail
                 with _pg_tx(db), db.cursor() as cur:
-                    _update_mail_evidence(cur, mailbox, uidvalidity, uid, {
-                        "outbox_id": outbox_id,
-                        "job_id": int(row["job_id"]) if row.get("job_id") is not None else None,
-                        "outcome": outcome,
-                        "target_level": 0,
-                        "summary": str(row.get("summary") or ""),
-                    })
+                    _update_mail_evidence(cur, mailbox, uidvalidity, uid, patch)
                     _finish_outbox(cur, outbox_id, "applied", outcome)
                 _commit_deferred_thread_turn(store, mailbox, uidvalidity, uid)
                 results.append({"outbox_id": outbox_id, "status": "applied", "outcome": outcome})
@@ -1594,6 +1762,7 @@ def drain_outbox(store, cfg, box, *, limit: int = 10) -> list[dict[str, Any]]:
 
             # Upgrade / keep_human / fallback_alert: apply guarded IMAP mutation if mode permits.
             imap_flagged = False
+            imap_labelled = False
             moved_ok = False
             should_mutate_imap = (
                 cfg.actions.mode != "dark"
@@ -1652,7 +1821,7 @@ def drain_outbox(store, cfg, box, *, limit: int = 10) -> list[dict[str, Any]]:
                             else:
                                 flag_res = _apply_flag_condstore(
                                     box, uid, target_colour, outbox_id, modseq,
-                                    level=target_level, thunderbird_labels=tb_labels,
+                                    level=target_level, opts=opts,
                                     current_flags=raw_flags,
                                     allow_dokimasia_upgrade=owned_flag,
                                     ledger_owned=ledger_owned,
@@ -1661,11 +1830,13 @@ def drain_outbox(store, cfg, box, *, limit: int = 10) -> list[dict[str, Any]]:
                                     # Concurrent human modification detected via CONDSTORE: abort cleanly.
                                     imap_detail = "condstore_modified"
                                     final_status = "skipped"
-                                elif flag_res != "accepted":
+                                elif flag_res not in ("accepted", "labelled"):
                                     imap_detail = "flag_rejected"
                                     final_status = "uncertain"
                                 else:
-                                    imap_flagged = True
+                                    is_flagged = flag_res == "accepted"
+                                    imap_flagged = is_flagged
+                                    imap_labelled = flag_res == "labelled"
                                     if (
                                         cfg.actions.mode == "move"
                                         and target_action == "move_review"
@@ -1675,19 +1846,32 @@ def drain_outbox(store, cfg, box, *, limit: int = 10) -> list[dict[str, Any]]:
                                             moved_ok, move_detail = _move_to_review_verified(
                                                 box, uid, target_folder, expected_mid,
                                             )
-                                            imap_detail = move_detail
+                                            imap_detail = (
+                                                move_detail if is_flagged else f"labelled_{move_detail}"
+                                            )
                                             if moved_ok:
                                                 source_folder = target_folder
                                             else:
                                                 final_status = "uncertain"
                                         else:
-                                            imap_detail = "missing_mid_flagged_only"
+                                            imap_detail = (
+                                                "missing_mid_flagged_only"
+                                                if is_flagged
+                                                else "labelled_missing_mid"
+                                            )
                                     else:
-                                        imap_detail = (
-                                            "flagged_already_seen"
-                                            if "\\seen" in flags_low and target_action == "move_review"
-                                            else f"flagged:{target_colour}"
-                                        )
+                                        if is_flagged:
+                                            imap_detail = (
+                                                "flagged_already_seen"
+                                                if "\\seen" in flags_low and target_action == "move_review"
+                                                else f"flagged:{target_colour}"
+                                            )
+                                        else:
+                                            imap_detail = (
+                                                "labelled_already_seen"
+                                                if "\\seen" in flags_low and target_action == "move_review"
+                                                else f"labelled:{target_colour}"
+                                            )
                 except Exception as exc:
                     log.warning("investigator outbox #%s IMAP error (%s)", outbox_id, type(exc).__name__)
                     imap_detail = f"imap_error:{type(exc).__name__}"
@@ -1704,7 +1888,7 @@ def drain_outbox(store, cfg, box, *, limit: int = 10) -> list[dict[str, Any]]:
                 if emit_card and isinstance(store, Store) and from_addr:
                     from .decisions import _same_sender_lock
                     _same_sender_lock(cur, mailbox, from_addr)
-                _update_mail_evidence(cur, mailbox, uidvalidity, uid, {
+                inv_patch = {
                     "outbox_id": outbox_id,
                     "job_id": int(row["job_id"]) if row.get("job_id") is not None else None,
                     "outcome": outcome,
@@ -1713,7 +1897,10 @@ def drain_outbox(store, cfg, box, *, limit: int = 10) -> list[dict[str, Any]]:
                     "summary": str(row.get("summary") or ""),
                     "imap_detail": imap_detail,
                     "imap_flagged": imap_flagged,
-                })
+                }
+                if imap_labelled:
+                    inv_patch["imap_labelled"] = True
+                _update_mail_evidence(cur, mailbox, uidvalidity, uid, inv_patch)
                 if emit_card and isinstance(store, Store):
                     kind, text = _format_outbox_alert(row, payload)
                     alert_kw = {"suppress_push": True} if catchup_suppress_push else {}

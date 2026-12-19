@@ -265,7 +265,7 @@ class RdapAndClawbackPgTests(DecisionFixture, unittest.TestCase):
             res_owned = clawback.drain(store, self._cfg(mode="move", review="AI Quarantine"), box_owned)
             self.assertEqual(res_owned[0]["status"], "applied")
             self.assertEqual(res_owned[0]["reason"], "moved_ai_reviewed")
-            self.assertIn("$DokimasiaPhishing", box_owned.flags)
+            self.assertIn("Dokimasia-Phishing", box_owned.flags)
             self.assertNotIn("$MailFlagBit0", box_owned.flags)
             self.assertNotIn("$DokimasiaSuspicious", box_owned.flags)
             self.assertIn(("COPY", 20, "AI Quarantine", "<owned-cb@evil.test>"), box_owned.events)

@@ -10,6 +10,7 @@ import psycopg2
 from psycopg2.extras import Json, RealDictCursor
 
 from .actions import FLAG_COLOURS, ALL_BITS, dokimasia_keyword_for, thunderbird_label_for
+from . import actions as _actions
 from .policy import DEFAULT_QUARANTINE_FOLDER, KNOWN_QUARANTINE_FOLDERS
 from . import decisions, profile_observation as obs, review_feedback
 from .features import registrable_domain
@@ -315,11 +316,13 @@ def _gate(cur, mailbox, a, cfg):
 def _run_flag(db, cur, box, cfg, a):
     action = a['action_id']
     uv, uid = a['uidvalidity'], a['uid']
-    marker = f'MGAction{action}'
     level = int((a.get('dossier') or {}).get('level') or 0) or None
+    opts = _actions.label_opts(cfg)
+    # #112: the ``Dokimasia-<State>`` keyword is the ownership proof; no per-intent MGAction<id>.
     mg_kw = dokimasia_keyword_for(level, a['colour'])
-    flags = [r'\Flagged', *FLAG_COLOURS[a['colour']], mg_kw, marker]
-    if getattr(cfg.actions, 'thunderbird_labels', False) is True:
+    colour_flags = FLAG_COLOURS[a['colour']] if opts.apple_mail_colours else ()
+    flags = [r'\Flagged', *colour_flags, mg_kw]
+    if opts.thunderbird_labels:
         flags.append(thunderbird_label_for(level, a['colour']))
     proof = {'uidvalidity': uv, 'uid': uid, 'requested': flags}
     recovering = a['action_status'] == 'applying'
@@ -341,7 +344,7 @@ def _run_flag(db, cur, box, cfg, a):
     if recovering:
         verified = owns_flag(current)
         return conclude('succeeded' if verified else 'uncertain', 'flag_verified' if verified else 'ack_unknown')
-    if current & {x.lower() for x in (r'\Flagged', *ALL_BITS, marker)}:
+    if current & {x.lower() for x in (r'\Flagged', *ALL_BITS, mg_kw)}:
         return conclude('no_effect', 'existing_human_flag')
     if r'\deleted' in current:
         return conclude('no_effect', 'source_deleted')
@@ -355,7 +358,7 @@ def _run_flag(db, cur, box, cfg, a):
             return
         _stage(cur, action, 'applying', 'flag', proof)
     # An exception/interruption from this point is NEVER retried as a write.
-    # Recovery reads the exact source and the per-intent persistent keyword.
+    # Recovery reads the exact source and the Dokimasia-<State> keyword.
     try:
         result = box.profile_flag(uid, before.modseq, flags)
         after = box.profile_probe('INBOX', uv, uid, readonly=True)
@@ -364,12 +367,33 @@ def _run_flag(db, cur, box, cfg, a):
         return
     if after and after.digest == a['snapshot_digest'] and owns_flag({v.lower() for v in after.flags}):
         conclude('succeeded', 'flag_verified')
+        _settle_flag_state(box, uv, uid, after, mg_kw, _actions._level_for_mark(level, a['colour']), opts)
     elif result == 'modified':
         conclude('no_effect', 'flags_changed')
     elif result == 'rejected':
         conclude('failed', 'store_rejected')
     else:
         conclude('uncertain', 'ack_unknown')
+
+
+def _settle_flag_state(box, uv, uid, after, keep, state_level, opts):
+    """Best-effort post-success cleanup: exactly one Dokimasia state (#106/#112).
+
+    Strips other Dokimasia state keywords (e.g. ``Dokimasia-Checked``) with a conditional
+    subtractive STORE against the verified MODSEQ, then mirrors the state as a Gmail label.
+    Never touches ``\\Flagged``, ``\\Seen`` or non-Dokimasia keywords; failures are ignored
+    because the verified flag already stands.
+    """
+    try:
+        stale = _actions.stale_state_keywords(after.flags, keep=keep)
+        if stale and after.modseq is not None and box.select('INBOX', readonly=False) == uv:
+            box.profile_unflag(uid, after.modseq, stale)
+    except Exception as exc:
+        log.warning('profile flag state cleanup skipped (%s)', type(exc).__name__)
+    try:
+        _actions.apply_gmail_state_label(box, uid, state_level, opts)
+    except Exception as exc:
+        log.warning('profile flag gmail label skipped (%s)', type(exc).__name__)
 
 
 def _run_move(db, cur, box, cfg, a):
