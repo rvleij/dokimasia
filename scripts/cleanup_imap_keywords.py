@@ -41,8 +41,14 @@ LEGACY_TO_NEW = {
     "$dokimasiasuspicious": actions.DOKIMASIA_KEYWORDS[2],
     "$dokimasiaphishing": actions.DOKIMASIA_KEYWORDS[3],
 }
-_NEW_STATE_LOW = {k.lower() for k in actions.ALL_DOKIMASIA_STATE_KEYWORDS} - set(LEGACY_TO_NEW)
-_FETCH_RE = re.compile(rb"UID (\d+) FLAGS \(([^)]*)\)|FLAGS \(([^)]*)\) UID (\d+)", re.IGNORECASE)
+_NEW_STATE_LOW = {k.lower() for k in actions.ALL_DOKIMASIA_KEYWORDS}
+_SEVERITY = {
+    "$dokimasiareview": 1,
+    "$dokimasiasuspicious": 2,
+    "$dokimasiaphishing": 3,
+}
+_UID_RE = re.compile(rb"\bUID (\d+)\b", re.IGNORECASE)
+_FLAGS_RE = re.compile(rb"\bFLAGS \(([^)]*)\)", re.IGNORECASE)
 CHUNK = 500
 
 
@@ -64,11 +70,13 @@ def plan_changes(flags, *, migrate_legacy: bool = False) -> tuple[list[str], lis
         else:
             status = "kept_sole_proof"
     if migrate_legacy and legacy:
-        for tok in legacy:
-            new = LEGACY_TO_NEW[tok.lower()]
-            if new.lower() not in low and new not in add:
+        has_new_warning = bool(low & _NEW_STATE_LOW)
+        if not has_new_warning:
+            top = max(legacy, key=lambda t: _SEVERITY.get(t.lower(), 0))
+            new = LEGACY_TO_NEW[top.lower()]
+            if new.lower() not in low:
                 add.append(new)
-            remove.append(tok)
+        remove.extend(legacy)
         status = "migrated" if status in ("clean", "retired") else status
     return add, remove, status
 
@@ -79,11 +87,12 @@ def _parse_fetch(data) -> list[tuple[int, list[str]]]:
         raw = item[0] if isinstance(item, tuple) else item
         if not isinstance(raw, bytes):
             continue
-        m = _FETCH_RE.search(raw)
-        if not m:
+        mu = _UID_RE.search(raw)
+        mf = _FLAGS_RE.search(raw)
+        if not mu or not mf:
             continue
-        uid = int(m.group(1) or m.group(4))
-        flags = (m.group(2) if m.group(1) else m.group(3)) or b""
+        uid = int(mu.group(1))
+        flags = mf.group(1) or b""
         out.append((uid, [f.decode("ascii", "replace") for f in flags.split()]))
     return out
 
@@ -133,7 +142,9 @@ def main(argv=None) -> int:
     from dokimasia.imap_client import Mailbox
 
     cfg = load_config(args.config)
-    folders = [f.strip() for f in args.folders.split(",") if f.strip()] or ["INBOX", cfg.folders.review]
+    folders = [f.strip() for f in args.folders.split(",") if f.strip()] or [
+        f for f in ("INBOX", cfg.folders.review) if f and f.strip()
+    ]
     box = Mailbox(cfg.imap.host, cfg.imap.port, cfg.imap.mailbox, cfg.imap.password)
     box.connect()
     total: Counter = Counter()
@@ -146,6 +157,9 @@ def main(argv=None) -> int:
                 box.select(folder, readonly=not args.apply)
             except RuntimeError:
                 print(f"{folder}: not found, skipped")
+                continue
+            if args.apply and getattr(box, "supports_custom_keywords", True) is False:
+                print(f"{folder}: skipped --apply (server lacks PERMANENTFLAGS \\*)")
                 continue
             stats = scan_folder(box.conn, folder, apply=args.apply, migrate_legacy=args.migrate_legacy)
             total.update(stats)

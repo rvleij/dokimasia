@@ -358,7 +358,7 @@ def _run_flag(db, cur, box, cfg, a):
             return
         _stage(cur, action, 'applying', 'flag', proof)
     # An exception/interruption from this point is NEVER retried as a write.
-    # Recovery reads the exact source and the per-intent persistent keyword.
+    # Recovery reads the exact source and the Dokimasia-<State> keyword.
     try:
         result = box.profile_flag(uid, before.modseq, flags)
         after = box.profile_probe('INBOX', uv, uid, readonly=True)

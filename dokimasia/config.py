@@ -146,6 +146,9 @@ def _validate_gmail_label(key: str, value: str) -> str:
         raise ValueError(f"[actions].{key} must not contain control characters or CR/LF")
     if label.startswith("\\") or label.lower() in _GMAIL_SYSTEM_LABELS:
         raise ValueError(f"[actions].{key} must not name a Gmail system label: {label!r}")
+    low = label.lower()
+    if low in ("[gmail]", "[google mail]") or low.startswith(("[gmail]/", "[google mail]/")):
+        raise ValueError(f"[actions].{key} must not use a reserved Gmail namespace: {label!r}")
     if label.startswith("/") or label.endswith("/") or "//" in label:
         raise ValueError(f"[actions].{key} has an empty label path segment: {label!r}")
     return label
@@ -171,7 +174,7 @@ def _actions(raw: object, mode: str) -> ActionsCfg:
         if key in raw:
             if not isinstance(raw[key], str):
                 raise ValueError(f"[actions].{key} must be a string")
-            overrides[key] = _validate_gmail_label(key, raw[key])
+            overrides[key] = _validate_gmail_label(key, raw[key]) if raw[key].strip() else ""
     cfg = ActionsCfg(
         mode=mode,
         flag_review=bool(raw.get("flag_review", True)),

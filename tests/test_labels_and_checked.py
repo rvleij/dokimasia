@@ -308,8 +308,10 @@ class Stage2StampTest(unittest.TestCase):
 
     def test_human_flag_survives_downgrade(self):
         box = FakeBox([r"\Flagged"])
-        self._run(box, self._cfg(), clear=True)
+        detail = self._run(box, self._cfg(), clear=True)
+        self.assertEqual(detail, "checked_refused:not_dokimasia_owned")
         self.assertIn(r"\Flagged", box.flags)
+        self.assertNotIn(CHECKED_KEYWORD, box.flags)
 
     def test_identity_guards(self):
         self.assertEqual(self._run(FakeBox(), self._cfg(), state_mid="<other@x>"), "checked_message_id_mismatch")
@@ -323,6 +325,91 @@ class Stage2StampTest(unittest.TestCase):
                                                     uid=3, expected_mid="<m@x>")
         self.assertEqual(detail, "checked_profile_card_only")
         self.assertEqual(box.flags, [])
+
+
+class LabelsOnlyLedgerSafetyTest(unittest.TestCase):
+    """Gmail labels-only warnings (gmail_star_warnings=False) must NEVER poison the \\Flagged ledger."""
+
+    def test_apply_decision_and_move_record_flagged_false(self):
+        from dokimasia.card_intents import _evidence_proves_flag
+        from dokimasia.policy import Decision
+
+        cfg_flag = SimpleNamespace(
+            actions=acts(mode="flag_only", gmail_star_warnings=False),
+            folders=SimpleNamespace(review="AI Quarantine", spam="Junk"),
+        )
+        box = FakeBox(keywords=False, gmail=True)
+        done = actions.apply_decision(cfg=cfg_flag, uid=1, message_id="<m1@x>",
+                                      decision=Decision("flag_and_move", True, "high", "orange", level=2), box=box)
+        self.assertFalse(done["flagged"])
+        self.assertTrue(done["gmail_labelled"])
+        self.assertEqual(box.labels, ["Dokimasia/Suspicious"])
+        self.assertNotIn(r"\Flagged", box.flags)
+        self.assertFalse(_evidence_proves_flag({"result": done}))
+
+        box_mv = FakeBox(keywords=False, gmail=True)
+        box_mv.copy_to = mock.MagicMock(return_value=True)
+        box_mv.safe_expunge = mock.MagicMock(return_value=True)
+        mv = actions.guarded_quarantine_move(
+            box_mv, 2, "<m2@x>", "AI Quarantine", colour="red", level=3,
+            opts=LabelOpts(gmail_star_warnings=False),
+        )
+        self.assertFalse(mv["flagged"])
+        self.assertTrue(mv["gmail_labelled"])
+        self.assertTrue(mv["moved"])
+        self.assertFalse(_evidence_proves_flag({"result": mv}))
+
+    def test_investigator_and_clawback_return_labelled_and_fail_ledger_checks(self):
+        from dokimasia import card_intents, clawback, investigator_worker as iw
+
+        box = FakeBox(keywords=False, gmail=True)
+        opts = LabelOpts(gmail_star_warnings=False)
+        self.assertEqual(iw._apply_flag_condstore(box, 1, "red", 9, None, level=3, opts=opts), "labelled")
+        self.assertNotIn(r"\Flagged", box.flags)
+        self.assertEqual(clawback._apply_red_flag(box, 1, 9, None, opts=opts), "labelled")
+        self.assertNotIn(r"\Flagged", box.flags)
+
+        for detail in ("labelled:red", "labelled_moved:AI Quarantine", "labelled_already_seen", "labelled_missing_mid"):
+            with self.subTest(detail=detail):
+                self.assertFalse(card_intents._investigator_detail_proves_flag(detail))
+        for reason in ("labelled_moved_ai_reviewed", "labelled_seen_in_inbox", "labelled_only"):
+            with self.subTest(reason=reason):
+                self.assertNotIn(reason, card_intents._CLAWBACK_FLAGGED_REASONS)
+        self.assertFalse(card_intents._evidence_proves_flag({
+            "result": {"flagged": False, "gmail_labelled": True},
+            "investigator": {"imap_flagged": False, "imap_labelled": True},
+        }))
+
+    def test_add_before_remove_preserves_old_ownership_on_failure(self):
+        box = FakeBox([r"\Flagged", "$MailFlagBit1", "Dokimasia-Review"])
+
+        def fail_new(uid, flag):
+            if flag == "Dokimasia-Phishing":
+                raise RuntimeError("store failed")
+            box.flags.append(flag)
+            return True
+
+        box.add_flag = fail_new
+        set_flag_colour(box, 1, "red", level=3, allow_dokimasia_upgrade=True)
+        self.assertIn("Dokimasia-Review", box.flags)
+
+    def test_hybrid_keyword_and_gmail_server_still_stars(self):
+        box = FakeBox(keywords=True, gmail=True)
+        ok, starred, labelled = actions._set_flag_colour_detail(
+            box, 1, "orange", level=2, opts=LabelOpts(gmail_star_warnings=False),
+        )
+        self.assertTrue(ok)
+        self.assertTrue(starred)
+        self.assertTrue(labelled)
+        self.assertIn(r"\Flagged", box.flags)
+
+    def test_clear_refuses_checked_on_human_flag(self):
+        box = FakeBox([r"\Flagged", "Work"])
+        res = clear_dokimasia_flag(box, 1, opts=label_opts(acts()), mark_checked_after_clear=True)
+        self.assertEqual(res["reason"], "not_dokimasia_owned")
+        self.assertFalse(res["checked"])
+        self.assertNotIn(CHECKED_KEYWORD, box.flags)
+        self.assertIn(r"\Flagged", box.flags)
 
 
 class ConfigTest(unittest.TestCase):
@@ -359,11 +446,14 @@ class ConfigTest(unittest.TestCase):
         m = a.gmail_label_map()
         self.assertEqual(m[0], "Mail Check/OK")
         self.assertEqual(m[3], "Mail Check/Phishing")
+        a_empty = self.load('gmail_label_checked = ""\n').actions
+        self.assertEqual(a_empty.gmail_label_map()[0], "Dokimasia/Checked")
 
     def test_rejections(self):
         for bad in ('mark_checked = "yes"\n', 'gmail_label_prefix = ""\n', 'gmail_label_review = "\\\\Inbox"\n',
                     'gmail_label_review = "INBOX"\n', 'gmail_label_review = "a//b"\n',
-                    'gmail_label_review = "Dokimasia/Phishing"\n', 'gmail_label_prefix = "a\\nb"\n'):
+                    'gmail_label_review = "Dokimasia/Phishing"\n', 'gmail_label_prefix = "a\\nb"\n',
+                    'gmail_label_prefix = "[Gmail]"\n', 'gmail_label_review = "[Google Mail]/Checked"\n'):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 self.load(bad)
 
@@ -384,9 +474,16 @@ class CleanupScriptTest(unittest.TestCase):
         self.assertEqual(plan([r"\Flagged", "$DokimasiaReview", "MGInv4"]), ([], ["MGInv4"], "retired"))
         self.assertEqual(plan(["MGAction9", r"\Seen"]), ([], ["MGAction9"], "retired"))
         self.assertEqual(plan([r"\Flagged", "MGClawback2"]), ([], [], "kept_sole_proof"))
+        self.assertEqual(plan([r"\Flagged", "Dokimasia-Checked", "MGAction42"]), ([], [], "kept_sole_proof"))
         self.assertEqual(plan([r"\Flagged", "$DokimasiaPhishing"], migrate_legacy=True),
                          (["Dokimasia-Phishing"], ["$DokimasiaPhishing"], "migrated"))
+        self.assertEqual(plan([r"\Flagged", "$DokimasiaReview", "$DokimasiaPhishing"], migrate_legacy=True),
+                         (["Dokimasia-Phishing"], ["$DokimasiaReview", "$DokimasiaPhishing"], "migrated"))
         self.assertEqual(plan([r"\Flagged", "$MailFlagBit0", "Work", "$label1"]), ([], [], "clean"))
+
+    def test_parse_fetch_with_modseq_between_uid_and_flags(self):
+        rows = [b"1 (UID 5 MODSEQ (42) FLAGS (\\Flagged $DokimasiaReview))"]
+        self.assertEqual(self.mod._parse_fetch(rows), [(5, [r"\Flagged", "$DokimasiaReview"])])
 
     def test_scan_dry_run_never_stores(self):
         conn = mock.MagicMock()

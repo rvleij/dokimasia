@@ -556,6 +556,61 @@ class Phase2IntegrationPgTests(DecisionFixture, unittest.TestCase):
         self.cfg = replace(self.cfg, actions=replace(self.cfg.actions, mark_checked=False))
         self.assertEqual(investigator_worker.apply_checked_for_clean_jobs(self.store, self.cfg, box), [])
 
+        # Low-confidence suspicious no_change jobs must NEVER be marked Checked.
+        self.cfg = replace(self.cfg, actions=replace(self.cfg.actions, mark_checked=True))
+        raw_warn = _make_mail(114, message_id="<p2-114@supplier.example>")
+        box_warn = _RealProtocolBox({114: raw_warn}, uidvalidity=777)
+        job_warn = self.query(
+            """INSERT INTO dokimasia.investigator_job
+               (mailbox, uidvalidity, uid, message_id, phase1_level, phase1_verdict, status, finished_at)
+               VALUES (%s, 777, 114, '<p2-114@supplier.example>', 0, 'safe', 'completed', now())
+               RETURNING job_id""",
+            (self.mailbox,),
+        )[0][0]
+        self.query(
+            """INSERT INTO dokimasia.investigator_trace (job_id, mailbox, verdict, contract_outcome)
+               VALUES (%s, %s, 'suspicious', 'no_change')""",
+            (job_warn, self.mailbox),
+        )
+        self.assertEqual(investigator_worker.apply_checked_for_clean_jobs(self.store, self.cfg, box_warn), [])
+        self.assertNotIn("Dokimasia-Checked", box_warn.current_flags(114))
+
+    def test_gmail_labels_only_outbox_never_poisons_flagged_ledger(self):
+        from dokimasia import card_intents
+
+        self.cfg = replace(self.cfg, actions=replace(self.cfg.actions, mode="flag_only", gmail_star_warnings=False))
+        raw = _make_mail(115, message_id="<p2-115@evil.example>")
+        box = _RealProtocolBox({115: raw}, uidvalidity=777)
+        box.supports_custom_keywords = False
+        box.supports_gmail_labels = True
+        gm_labels: list[str] = []
+        box.current_gmail_labels = lambda _uid: list(gm_labels)
+        box.add_gmail_labels = lambda _uid, lbls: (gm_labels.extend(x for x in lbls if x not in gm_labels) or True)
+        box.remove_gmail_labels = lambda _uid, lbls: ([gm_labels.remove(x) for x in lbls if x in gm_labels] or True)
+        self.query(
+            """INSERT INTO mail (mailbox, uidvalidity, uid, from_addr, message_id, first_seen, status, decision_evidence)
+               VALUES (%s, 777, 115, 'x@evil.example', '<p2-115@evil.example>', 1, 'classified', '{}')""",
+            (self.mailbox,),
+        )
+        self.query(
+            """INSERT INTO dokimasia.investigator_outbox
+               (mailbox, uidvalidity, uid, message_id, outcome, target_level, target_action, target_colour, status)
+               VALUES (%s, 777, 115, '<p2-115@evil.example>', 'upgrade', 3, 'flag_only', 'red', 'queued')""",
+            (self.mailbox,),
+        )
+        drained = investigator_worker.drain_outbox(self.store, self.cfg, box)
+        self.assertEqual(len(drained), 1)
+        self.assertEqual(drained[0]["status"], "applied")
+        self.assertTrue(drained[0]["detail"].startswith("labelled:"))
+        self.assertEqual(gm_labels, ["Dokimasia/Phishing"])
+        self.assertNotIn("\\Flagged", box.current_flags(115))
+        ev = self._evidence(115)
+        self.assertFalse(ev["investigator"]["imap_flagged"])
+        self.assertTrue(ev["investigator"]["imap_labelled"])
+        self.assertFalse(card_intents._ledger_proves_dokimasia_flagged(
+            self.store.db, self.mailbox, "<p2-115@evil.example>", uid=115, uidvalidity=777,
+        ))
+
     def test_drain_outbox_preserves_human_flag_seen_fallback_and_condstore_modified(self):
         raw_flagged = _make_mail(103, message_id="<p2-103@supplier.example>")
         raw_seen = _make_mail(104, message_id="<p2-104@supplier.example>")

@@ -1241,7 +1241,7 @@ def _apply_flag_condstore(
     supports_kw = getattr(box, "supports_custom_keywords", True) is not False
     if not supports_kw and actions.gmail_labels_only(box, opts):
         # Gmail labels-only warnings: label, never star (labels are Dokimasia's own namespace).
-        return "accepted" if actions.apply_gmail_state_label(box, uid, state_level, opts) else "rejected"
+        return "labelled" if actions.apply_gmail_state_label(box, uid, state_level, opts) else "rejected"
     colour_bits = actions.FLAG_COLOURS.get(colour, ()) if (supports_kw and opts.apple_mail_colours) else ()
     flag_list = ["\\Flagged", *colour_bits]
     if supports_kw:
@@ -1294,7 +1294,7 @@ def _apply_flag_condstore(
 
     # Fallback when server lacks CONDSTORE / MODSEQ.
     if colour:
-        applied = actions.set_flag_colour(
+        applied, starred, _labelled = actions._set_flag_colour_detail(
             box,
             uid,
             colour,
@@ -1305,6 +1305,7 @@ def _apply_flag_condstore(
         )
         if not applied:
             return "modified"
+        return "accepted" if starred else "labelled"
     else:
         if not box.add_flag(uid, "\\Flagged"):
             return "rejected"
@@ -1597,7 +1598,7 @@ def apply_checked_for_clean_jobs(store, cfg, box, *, limit: int = 10, window_hou
                   AND j.phase1_level = 0
                   AND NOT j.hold_alert
                   AND t.contract_outcome = 'no_change'
-                  AND t.verdict <> 'error'
+                  AND t.verdict = 'safe'
                   AND NOT (j.payload ? 'checked_marker')
                   AND COALESCE(j.payload->>'catchup_observe_only', 'false') <> 'true'
                   AND j.finished_at > now() - make_interval(hours => %s)
@@ -1660,10 +1661,6 @@ def drain_outbox(store, cfg, box, *, limit: int = 10) -> list[dict[str, Any]]:
     opts = actions.label_opts(cfg)
 
     expire_stale_held_jobs(store, mailbox, max_age_s=effective_stale_held_seconds(cfg))
-    try:
-        apply_checked_for_clean_jobs(store, cfg, box)
-    except Exception as exc:  # pragma: no cover - defensive; sweep is best-effort
-        log.warning("investigator checked sweep failed (%s)", type(exc).__name__)
 
     results: list[dict[str, Any]] = []
     lock_key = f"investigator-outbox:{mailbox}"
@@ -1691,6 +1688,10 @@ def drain_outbox(store, cfg, box, *, limit: int = 10) -> list[dict[str, Any]]:
 
     if not rows:
         try:
+            apply_checked_for_clean_jobs(store, cfg, box)
+        except Exception as exc:  # pragma: no cover - defensive; sweep is best-effort
+            log.warning("investigator checked sweep failed (%s)", type(exc).__name__)
+        try:
             with db, db.cursor() as cur:
                 cur.execute("SELECT pg_advisory_unlock(hashtextextended(%s, 0))", (lock_key,))
         except Exception:
@@ -1698,6 +1699,10 @@ def drain_outbox(store, cfg, box, *, limit: int = 10) -> list[dict[str, Any]]:
         return []
 
     try:
+        try:
+            apply_checked_for_clean_jobs(store, cfg, box)
+        except Exception as exc:  # pragma: no cover - defensive; sweep is best-effort
+            log.warning("investigator checked sweep failed (%s)", type(exc).__name__)
         for row in rows:
             outbox_id = int(row["outbox_id"])
             uidvalidity = int(row["uidvalidity"])
@@ -1757,6 +1762,7 @@ def drain_outbox(store, cfg, box, *, limit: int = 10) -> list[dict[str, Any]]:
 
             # Upgrade / keep_human / fallback_alert: apply guarded IMAP mutation if mode permits.
             imap_flagged = False
+            imap_labelled = False
             moved_ok = False
             should_mutate_imap = (
                 cfg.actions.mode != "dark"
@@ -1824,11 +1830,13 @@ def drain_outbox(store, cfg, box, *, limit: int = 10) -> list[dict[str, Any]]:
                                     # Concurrent human modification detected via CONDSTORE: abort cleanly.
                                     imap_detail = "condstore_modified"
                                     final_status = "skipped"
-                                elif flag_res != "accepted":
+                                elif flag_res not in ("accepted", "labelled"):
                                     imap_detail = "flag_rejected"
                                     final_status = "uncertain"
                                 else:
-                                    imap_flagged = True
+                                    is_flagged = flag_res == "accepted"
+                                    imap_flagged = is_flagged
+                                    imap_labelled = flag_res == "labelled"
                                     if (
                                         cfg.actions.mode == "move"
                                         and target_action == "move_review"
@@ -1838,19 +1846,32 @@ def drain_outbox(store, cfg, box, *, limit: int = 10) -> list[dict[str, Any]]:
                                             moved_ok, move_detail = _move_to_review_verified(
                                                 box, uid, target_folder, expected_mid,
                                             )
-                                            imap_detail = move_detail
+                                            imap_detail = (
+                                                move_detail if is_flagged else f"labelled_{move_detail}"
+                                            )
                                             if moved_ok:
                                                 source_folder = target_folder
                                             else:
                                                 final_status = "uncertain"
                                         else:
-                                            imap_detail = "missing_mid_flagged_only"
+                                            imap_detail = (
+                                                "missing_mid_flagged_only"
+                                                if is_flagged
+                                                else "labelled_missing_mid"
+                                            )
                                     else:
-                                        imap_detail = (
-                                            "flagged_already_seen"
-                                            if "\\seen" in flags_low and target_action == "move_review"
-                                            else f"flagged:{target_colour}"
-                                        )
+                                        if is_flagged:
+                                            imap_detail = (
+                                                "flagged_already_seen"
+                                                if "\\seen" in flags_low and target_action == "move_review"
+                                                else f"flagged:{target_colour}"
+                                            )
+                                        else:
+                                            imap_detail = (
+                                                "labelled_already_seen"
+                                                if "\\seen" in flags_low and target_action == "move_review"
+                                                else f"labelled:{target_colour}"
+                                            )
                 except Exception as exc:
                     log.warning("investigator outbox #%s IMAP error (%s)", outbox_id, type(exc).__name__)
                     imap_detail = f"imap_error:{type(exc).__name__}"
@@ -1867,7 +1888,7 @@ def drain_outbox(store, cfg, box, *, limit: int = 10) -> list[dict[str, Any]]:
                 if emit_card and isinstance(store, Store) and from_addr:
                     from .decisions import _same_sender_lock
                     _same_sender_lock(cur, mailbox, from_addr)
-                _update_mail_evidence(cur, mailbox, uidvalidity, uid, {
+                inv_patch = {
                     "outbox_id": outbox_id,
                     "job_id": int(row["job_id"]) if row.get("job_id") is not None else None,
                     "outcome": outcome,
@@ -1876,7 +1897,10 @@ def drain_outbox(store, cfg, box, *, limit: int = 10) -> list[dict[str, Any]]:
                     "summary": str(row.get("summary") or ""),
                     "imap_detail": imap_detail,
                     "imap_flagged": imap_flagged,
-                })
+                }
+                if imap_labelled:
+                    inv_patch["imap_labelled"] = True
+                _update_mail_evidence(cur, mailbox, uidvalidity, uid, inv_patch)
                 if emit_card and isinstance(store, Store):
                     kind, text = _format_outbox_alert(row, payload)
                     alert_kw = {"suppress_push": True} if catchup_suppress_push else {}

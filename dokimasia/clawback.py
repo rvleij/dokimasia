@@ -153,7 +153,7 @@ def _apply_red_flag(
     supports_kw = getattr(box, "supports_custom_keywords", True) is not False
     if not supports_kw and actions.gmail_labels_only(box, opts):
         # Gmail labels-only warnings: label, never star (labels are Dokimasia's own namespace).
-        return "accepted" if actions.apply_gmail_state_label(box, uid, 3, opts) else "rejected"
+        return "labelled" if actions.apply_gmail_state_label(box, uid, 3, opts) else "rejected"
     flag_list = ["\\Flagged"]
     if supports_kw:
         if opts.apple_mail_colours:
@@ -203,7 +203,7 @@ def _apply_red_flag(
                             pass
         actions.apply_gmail_state_label(box, uid, 3, opts)
         return "accepted"
-    applied = actions.set_flag_colour(
+    applied, starred, _labelled = actions._set_flag_colour_detail(
         box,
         uid,
         "red",
@@ -214,7 +214,7 @@ def _apply_red_flag(
     )
     if not applied:
         return "modified"
-    return "accepted"
+    return "accepted" if starred else "labelled"
 
 
 def _finish(db, clawback_id: int, status: str, reason: str) -> None:
@@ -334,10 +334,11 @@ def drain(store, cfg, box, *, limit: int = 10) -> list[dict]:
                 _finish(db, cid, "skipped", "condstore_modified")
                 results.append({"clawback_id": cid, "status": "skipped", "reason": "condstore_modified"})
                 continue
-            if flag_res != "accepted":
+            if flag_res not in ("accepted", "labelled"):
                 _finish(db, cid, "uncertain", "flag_rejected")
                 results.append({"clawback_id": cid, "status": "uncertain", "reason": "flag_rejected"})
                 continue
+            is_flagged = flag_res == "accepted"
 
             want_move = (
                 item["action_mode"] == "move_ai_reviewed"
@@ -384,8 +385,9 @@ def drain(store, cfg, box, *, limit: int = 10) -> list[dict]:
                                 )
                     except Exception as exc:
                         log.warning("clawback #%s decision source_folder sync failed (%s)", cid, type(exc).__name__)
-                    _finish(db, cid, "applied", "moved_ai_reviewed")
-                    results.append({"clawback_id": cid, "status": "applied", "reason": "moved_ai_reviewed"})
+                    move_reason = "moved_ai_reviewed" if is_flagged else "labelled_moved_ai_reviewed"
+                    _finish(db, cid, "applied", move_reason)
+                    results.append({"clawback_id": cid, "status": "applied", "reason": move_reason})
                     try:
                         from . import sent_watch
                         sent_watch.check_post_reply_on_upgrade(
@@ -401,7 +403,10 @@ def drain(store, cfg, box, *, limit: int = 10) -> list[dict]:
                     _finish(db, cid, "uncertain", f"move_error:{type(exc).__name__}")
                     results.append({"clawback_id": cid, "status": "uncertain", "reason": "move_error"})
             else:
-                reason = "flagged_seen_in_inbox" if "\\seen" in flags_low else "flagged_only"
+                if is_flagged:
+                    reason = "flagged_seen_in_inbox" if "\\seen" in flags_low else "flagged_only"
+                else:
+                    reason = "labelled_seen_in_inbox" if "\\seen" in flags_low else "labelled_only"
                 _finish(db, cid, "applied", reason)
                 results.append({"clawback_id": cid, "status": "applied", "reason": reason})
                 try:
