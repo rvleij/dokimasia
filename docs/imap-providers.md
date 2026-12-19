@@ -75,6 +75,34 @@ The default experience is unchanged: **no marker = nothing found**, **flag = be 
 
 FairEmail displays the raw Apple Mail colour bits (`$MailFlagBit0/1/2`) as keywords and localises Thunderbird `$label1..5` tags (e.g. "Belangrijk" in Dutch). If that is noisy, set `apple_mail_colours = false` (flags then show uncoloured in Apple Mail) and keep `thunderbird_labels = false`.
 
+#### Thunderbird setup (`user.js` / Tags)
+Unlike FairEmail (which displays every IMAP keyword automatically), **Thunderbird** stores unknown IMAP keywords in its local `.msf` index but **hides them in the UI** until they are defined under `mailnews.tags.<lowercase-key>.*`.
+
+Add the tags manually via *Settings → General → Tags* or place the following in `<Thunderbird profile>/user.js` while Thunderbird is closed (then restart Thunderbird and ensure the *Tags* column is visible). Note that Thunderbird matches tag preference keys in **lowercase** (`dokimasia-checked`, not `Dokimasia-Checked`):
+
+```js
+// Dokimasia IMAP state keywords (loaded by Thunderbird on startup)
+user_pref("mailnews.tags.dokimasia-checked.tag", "Dokimasia Checked");
+user_pref("mailnews.tags.dokimasia-checked.color", "#2E8B57");
+
+user_pref("mailnews.tags.dokimasia-review.tag", "Dokimasia Review");
+user_pref("mailnews.tags.dokimasia-review.color", "#3366FF");
+
+user_pref("mailnews.tags.dokimasia-suspicious.tag", "Dokimasia Suspicious");
+user_pref("mailnews.tags.dokimasia-suspicious.color", "#FF9900");
+
+user_pref("mailnews.tags.dokimasia-phishing.tag", "Dokimasia Phishing");
+user_pref("mailnews.tags.dokimasia-phishing.color", "#CC0000");
+
+// Optional: legacy $Dokimasia* keywords from versions before #112
+// user_pref("mailnews.tags.$dokimasiareview.tag", "$Dokimasia Review");
+// user_pref("mailnews.tags.$dokimasiareview.color", "#3366FF");
+// user_pref("mailnews.tags.$dokimasiasuspicious.tag", "$Dokimasia Suspicious");
+// user_pref("mailnews.tags.$dokimasiasuspicious.color", "#FF9900");
+// user_pref("mailnews.tags.$dokimasiaphishing.tag", "$Dokimasia Phishing");
+// user_pref("mailnews.tags.$dokimasiaphishing.color", "#CC0000");
+```
+
 #### Cleaning up old keywords
 Versions before #112 also wrote one keyword per intent (`MGAction<id>`, `MGInv<id>`, `MGClawback<id>`) and `$Dokimasia*` keywords, which clients like FairEmail list as separate labels. They stay recognised read-only (ownership and clean-up), but nothing writes them any more. To remove them, run the opt-in cleanup tool (dry-run by default, FLAGS-only, refuses Trash/Junk, never touches `\Seen`, `\Flagged`, colour bits or your own keywords):
 
