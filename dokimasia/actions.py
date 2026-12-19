@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import re
+from dataclasses import dataclass, replace
 
 from .policy import DEFAULT_QUARANTINE_FOLDER, KNOWN_QUARANTINE_FOLDERS
 from .policy import ORDER, plan_action
@@ -32,16 +33,29 @@ FLAG_COLOURS = {
 }
 ALL_BITS = ("$MailFlagBit0", "$MailFlagBit1", "$MailFlagBit2")
 
-# Standardized Dokimasia ownership & severity IMAP keywords (on servers supporting PERMANENTFLAGS \*).
-# Presence of a Dokimasia ownership keyword proves Dokimasia applied the flag, allowing safe
-# unflagging on human "This is legitimate" without ever touching human-set flags.
+# Unified Dokimasia state taxonomy (#106 / #112). Each message carries AT MOST ONE state:
+#   0 Checked (opt-in, never \Flagged) · 1 Review · 2 Suspicious · 3 Phishing.
+# Keywords are written without the `$` prefix so FairEmail/Thunderbird show them as clean,
+# human-readable labels (on servers supporting PERMANENTFLAGS \*).
+CHECKED_KEYWORD = "Dokimasia-Checked"
 DOKIMASIA_KEYWORDS = {
-    1: "$DokimasiaReview",
-    2: "$DokimasiaSuspicious",
-    3: "$DokimasiaPhishing",
+    1: "Dokimasia-Review",
+    2: "Dokimasia-Suspicious",
+    3: "Dokimasia-Phishing",
 }
 ALL_DOKIMASIA_KEYWORDS = tuple(DOKIMASIA_KEYWORDS.values())
-_OWNERSHIP_PREFIXES = ("$dokimasia", "mgaction", "mginv", "mgclawback")
+# Pre-#112 keywords: recognised read-only (ownership + clean-up), never written any more.
+LEGACY_DOKIMASIA_KEYWORDS = ("$DokimasiaReview", "$DokimasiaSuspicious", "$DokimasiaPhishing")
+# Every state keyword: swapping state always removes all others (mutual exclusion).
+ALL_DOKIMASIA_STATE_KEYWORDS = (CHECKED_KEYWORD, *ALL_DOKIMASIA_KEYWORDS, *LEGACY_DOKIMASIA_KEYWORDS)
+# Proof that Dokimasia set \Flagged. `Dokimasia-Checked` is deliberately NOT a warning-ownership
+# keyword: it never accompanies \Flagged, so a human star on a Checked mail stays human-owned.
+# Legacy per-ID markers (MGAction<id>, MGInv<id>, MGClawback<id>) stay recognised read-only.
+_WARNING_OWNERSHIP_PREFIXES = (
+    "dokimasia-review", "dokimasia-suspicious", "dokimasia-phishing",
+    "$dokimasia", "mgaction", "mginv", "mgclawback",
+)
+_OWNERSHIP_PREFIXES = _WARNING_OWNERSHIP_PREFIXES  # backwards-compatible alias
 
 # Optional opt-in Thunderbird $label tags (disabled by default via [actions].thunderbird_labels).
 THUNDERBIRD_LABELS = {
@@ -50,6 +64,69 @@ THUNDERBIRD_LABELS = {
     3: "$label1",   # Important / Red phishing marker
 }
 ALL_THUNDERBIRD_LABELS = tuple(THUNDERBIRD_LABELS.values())
+
+DEFAULT_GMAIL_LABELS = {
+    0: "Dokimasia/Checked",
+    1: "Dokimasia/Review",
+    2: "Dokimasia/Suspicious",
+    3: "Dokimasia/Phishing",
+}
+
+
+@dataclass(frozen=True)
+class LabelOpts:
+    """Per-mailbox marker options resolved from ``[actions]`` (see ``label_opts``)."""
+
+    thunderbird_labels: bool = False
+    apple_mail_colours: bool = True
+    gmail_labels: bool = True
+    gmail_star_warnings: bool = True
+    mark_checked: bool = False
+    gmail_label_map: tuple[tuple[int, str], ...] = tuple(sorted(DEFAULT_GMAIL_LABELS.items()))
+
+    def gmail_label(self, level: int) -> str:
+        return dict(self.gmail_label_map).get(level, DEFAULT_GMAIL_LABELS.get(level, ""))
+
+    def gmail_labels_all(self) -> tuple[str, ...]:
+        return tuple(lbl for _, lbl in self.gmail_label_map)
+
+
+def label_opts(cfg_or_actions=None, **overrides) -> LabelOpts:
+    """Resolve marker options from a ``Config``, an ``ActionsCfg``, or nothing (defaults)."""
+    if isinstance(cfg_or_actions, LabelOpts):
+        return replace(cfg_or_actions, **overrides) if overrides else cfg_or_actions
+    acts = getattr(cfg_or_actions, "actions", cfg_or_actions)
+
+    def flag(name: str, default: bool) -> bool:
+        value = getattr(acts, name, default) if acts is not None else default
+        return value if isinstance(value, bool) else default
+
+    resolver = getattr(acts, "gmail_label_map", None)
+    labels = dict(DEFAULT_GMAIL_LABELS)
+    if callable(resolver):
+        try:
+            resolved = resolver()
+        except Exception:  # pragma: no cover - defensive against odd config doubles
+            resolved = None
+        if isinstance(resolved, dict):
+            labels.update({int(k): str(v) for k, v in resolved.items() if str(v or "").strip()})
+    opts = LabelOpts(
+        thunderbird_labels=flag("thunderbird_labels", False),
+        apple_mail_colours=flag("apple_mail_colours", True),
+        gmail_labels=flag("gmail_labels", True),
+        gmail_star_warnings=flag("gmail_star_warnings", True),
+        mark_checked=flag("mark_checked", False),
+        gmail_label_map=tuple(sorted(labels.items())),
+    )
+    return replace(opts, **overrides) if overrides else opts
+
+
+def _resolve_opts(opts: LabelOpts | None, thunderbird_labels: bool) -> LabelOpts:
+    if opts is None:
+        return LabelOpts(thunderbird_labels=bool(thunderbird_labels))
+    if thunderbird_labels and not opts.thunderbird_labels:
+        return replace(opts, thunderbird_labels=True)
+    return opts
 
 FORBIDDEN_AUTOMATIC_TARGETS = frozenset({
     "junk", "spam", "trash", "deleted", "deleted items", "prullenbak",
@@ -194,12 +271,25 @@ def thunderbird_label_for(level: int | None = None, colour: str = "") -> str:
 
 
 def is_dokimasia_owned(flags) -> bool:
-    """Return True iff `flags` contain a Dokimasia-owned keyword (proving Dokimasia set the flag)."""
+    r"""True iff `flags` carry a Dokimasia WARNING-ownership keyword (proving Dokimasia set \Flagged).
+
+    ``Dokimasia-Checked`` is never ownership proof: it is applied without ``\Flagged``, so a
+    human star on a Checked mail must stay untouchable.
+    """
     for f in flags or ():
         low = str(f).strip().lower()
-        if any(low.startswith(prefix) for prefix in _OWNERSHIP_PREFIXES):
+        if any(low.startswith(prefix) for prefix in _WARNING_OWNERSHIP_PREFIXES):
             return True
     return False
+
+
+is_dokimasia_warning_owned = is_dokimasia_owned
+
+
+def has_dokimasia_warning_keyword(flags) -> bool:
+    """True iff a current or legacy Dokimasia warning STATE keyword is present (no MG* markers)."""
+    warn_low = {k.lower() for k in (*ALL_DOKIMASIA_KEYWORDS, *LEGACY_DOKIMASIA_KEYWORDS)}
+    return any(str(f).strip().lower() in warn_low for f in flags or ())
 
 
 def can_modify_existing_flag(
@@ -211,8 +301,9 @@ def can_modify_existing_flag(
     """Return True iff an existing flag on the message is provably Dokimasia-owned.
 
     On custom-keyword servers (``supports_custom_keywords is not False``), strictly
-    requires an IMAP Dokimasia ownership keyword and never falls back to ``ledger_owned``.
+    requires an IMAP Dokimasia warning-ownership keyword and never falls back to ``ledger_owned``.
     On servers without custom keywords (e.g. Gmail), permits ``ledger_owned=True`` proof.
+    ``Dokimasia-Checked`` never counts as ownership proof.
     """
     if supports_custom_keywords is not False:
         return is_dokimasia_owned(flags)
@@ -225,15 +316,17 @@ def stale_dokimasia_flags(
     *,
     level: int | None = None,
     thunderbird_labels: bool = False,
+    apple_mail_colours: bool = True,
 ) -> list[str]:
-    """Return stale Dokimasia colour bits, severity keywords, and Thunderbird labels to clear on upgrade.
+    """Return stale Dokimasia colour bits, state keywords, and Thunderbird labels to clear on upgrade.
 
-    Never includes ``\\Flagged`` or any unknown/non-Dokimasia custom keyword.
+    State keywords include ``Dokimasia-Checked`` and legacy ``$Dokimasia*`` so a state swap always
+    leaves exactly one Dokimasia state. Never includes ``\\Flagged`` or any unknown custom keyword.
     """
-    wanted_bits_low = {b.lower() for b in FLAG_COLOURS.get(colour, ())}
+    wanted_bits_low = {b.lower() for b in FLAG_COLOURS.get(colour, ())} if apple_mail_colours else set()
     all_bits_low = {b.lower() for b in ALL_BITS}
     wanted_kw_low = dokimasia_keyword_for(level, colour).lower()
-    all_kw_low = {k.lower() for k in ALL_DOKIMASIA_KEYWORDS}
+    all_kw_low = {k.lower() for k in ALL_DOKIMASIA_STATE_KEYWORDS}
     wanted_tb_low = thunderbird_label_for(level, colour).lower() if thunderbird_labels else ""
     all_tb_low = {t.lower() for t in ALL_THUNDERBIRD_LABELS} if thunderbird_labels else set()
 
@@ -263,7 +356,83 @@ def _thunderbird_enabled(cfg) -> bool:
     return getattr(cfg.actions, "thunderbird_labels", False) is True
 
 
-def set_flag_colour(
+def _gmail_active(box, opts: LabelOpts) -> bool:
+    return bool(opts.gmail_labels) and getattr(box, "supports_gmail_labels", False) is True
+
+
+def gmail_labels_only(box, opts: LabelOpts | None) -> bool:
+    r"""True when warnings on this (Gmail) box are labels-only: no Star / ``\Flagged``."""
+    resolved = opts if opts is not None else LabelOpts()
+    return _gmail_active(box, resolved) and not resolved.gmail_star_warnings
+
+
+def stale_state_keywords(current_flags, *, keep: str = "") -> list[str]:
+    """Dokimasia state keywords present in `current_flags` other than `keep` (exact tokens)."""
+    state_low = {k.lower() for k in ALL_DOKIMASIA_STATE_KEYWORDS}
+    keep_low = (keep or "").strip().lower()
+    out: list[str] = []
+    for f in current_flags or ():
+        tok = str(f).strip()
+        low = tok.lower()
+        if low in state_low and low != keep_low and tok not in out:
+            out.append(tok)
+    return out
+
+
+def _current_gmail_labels(box, uid: int) -> list[str]:
+    fn = getattr(box, "current_gmail_labels", None)
+    if not callable(fn):
+        return []
+    try:
+        return [str(lbl) for lbl in (fn(uid) or ())]
+    except Exception as exc:
+        log.debug("uid=%s ignoring X-GM-LABELS read failure: %s", uid, exc)
+        return []
+
+
+def apply_gmail_state_label(box, uid: int, level: int, opts: LabelOpts) -> bool:
+    """Set the Gmail label for `level` (0..3) and remove the other Dokimasia state labels.
+
+    Only labels in Dokimasia's own namespace are ever removed; user labels stay untouched.
+    Returns True iff the wanted label was stored.
+    """
+    if not _gmail_active(box, opts):
+        return False
+    wanted = opts.gmail_label(level)
+    if not wanted:
+        return False
+    current_low = {lbl.lower() for lbl in _current_gmail_labels(box, uid)}
+    stale = [lbl for lvl, lbl in opts.gmail_label_map if lvl != level and lbl.lower() in current_low]
+    # Add-before-remove: keep the previous Dokimasia label intact if adding the new one fails.
+    try:
+        added = bool(box.add_gmail_labels(uid, [wanted]))
+    except Exception as exc:
+        log.info("uid=%s server rejected Gmail label (%s); continuing", uid, exc)
+        return False
+    if added and stale:
+        try:
+            box.remove_gmail_labels(uid, stale)
+        except Exception as exc:
+            log.debug("uid=%s ignoring X-GM-LABELS remove failure: %s", uid, exc)
+    return added
+
+
+def clear_gmail_state_labels(box, uid: int, opts: LabelOpts, *, levels=(1, 2, 3)) -> bool:
+    """Remove Dokimasia Gmail state labels for `levels` that are present. Never touches user labels."""
+    if not _gmail_active(box, opts):
+        return False
+    current_low = {lbl.lower() for lbl in _current_gmail_labels(box, uid)}
+    present = [opts.gmail_label(lvl) for lvl in levels if opts.gmail_label(lvl).lower() in current_low]
+    if not present:
+        return False
+    try:
+        return bool(box.remove_gmail_labels(uid, present))
+    except Exception as exc:
+        log.debug("uid=%s ignoring X-GM-LABELS remove failure: %s", uid, exc)
+        return False
+
+
+def _set_flag_colour_detail(
     box,
     uid: int,
     colour: str,
@@ -272,17 +441,15 @@ def set_flag_colour(
     thunderbird_labels: bool = False,
     allow_dokimasia_upgrade: bool = False,
     ledger_owned: bool = False,
-) -> bool:
-    r"""Set \Flagged + Apple Mail colour bits + $Dokimasia* ownership keyword (unless human-flagged).
+    opts: LabelOpts | None = None,
+) -> tuple[bool, bool, bool]:
+    """Internal implementation returning ``(ok, starred, gmail_labelled)``.
 
-    Apple Mail ignores the bits when \Flagged is absent, so both are applied together. A flag
-    set by a human is a human signal: never overwrite it, just leave the message alone.
-    When ``allow_dokimasia_upgrade=True`` and ``can_modify_existing_flag`` proves Dokimasia
-    ownership, upgrades Dokimasia's own colour bits / keywords in place while clearing stale bits.
-
-    For IMAP servers that do not advertise ``\*`` in ``PERMANENTFLAGS`` (such as Gmail IMAP),
-    skip custom keywords and fall back cleanly to standard ``\Flagged``.
+    Callers that persist flag-ownership ledgers MUST record ``starred`` (whether ``\\Flagged``
+    was actually written), never ``ok`` alone — in Gmail labels-only mode
+    (``gmail_star_warnings=False``) ``ok`` is ``True`` while ``starred`` is ``False``.
     """
+    opts = _resolve_opts(opts, thunderbird_labels)
     current = list(box.current_flags(uid) or ())
     supports_kw = getattr(box, "supports_custom_keywords", True) is not False
     if any(str(f).strip().lower() == "\\flagged" for f in current):
@@ -295,43 +462,157 @@ def set_flag_colour(
             )
         ):
             log.info("uid=%s already flagged by a human; not touching flags", uid)
-            return False
+            return False, False, False
+    state_level = _level_for_mark(level, colour)
     if supports_kw:
-        wanted_bits = FLAG_COLOURS[colour]
-        for bit in ALL_BITS:
-            if bit not in wanted_bits:
-                try:
-                    box.remove_flag(uid, bit)      # clears a stale colour from an earlier pass
-                except Exception as exc:
-                    log.debug("uid=%s ignoring custom keyword remove %s: %s", uid, bit, exc)
+        wanted_bits = FLAG_COLOURS[colour] if opts.apple_mail_colours else ()
+        current_low = {str(f).strip().lower() for f in current}
         mg_kw = dokimasia_keyword_for(level, colour)
-        for old_kw in ALL_DOKIMASIA_KEYWORDS:
-            if old_kw != mg_kw and any(str(f).strip().lower() == old_kw.lower() for f in current):
-                try:
-                    box.remove_flag(uid, old_kw)
-                except Exception as exc:
-                    log.debug("uid=%s ignoring custom keyword remove %s: %s", uid, old_kw, exc)
         wanted_keywords = [*wanted_bits, mg_kw]
-        if thunderbird_labels:
+        tb_lbl = ""
+        if opts.thunderbird_labels:
             tb_lbl = thunderbird_label_for(level, colour)
-            for old_tb in ALL_THUNDERBIRD_LABELS:
-                if old_tb != tb_lbl and any(str(f).strip().lower() == old_tb.lower() for f in current):
-                    try:
-                        box.remove_flag(uid, old_tb)
-                    except Exception as exc:
-                        log.debug("uid=%s ignoring thunderbird label remove %s: %s", uid, old_tb, exc)
             wanted_keywords.append(tb_lbl)
+        # Add-before-remove: keep any previous Dokimasia ownership keyword intact unless mg_kw succeeds.
+        kw_added = False
         for kw in wanted_keywords:
             try:
-                box.add_flag(uid, kw)
+                stored = bool(box.add_flag(uid, kw))
+                if kw == mg_kw and stored:
+                    kw_added = True
             except Exception as exc:
                 log.info("uid=%s server rejected custom keyword %s (%s); continuing with \\Flagged",
                          uid, kw, exc)
                 break
+        if kw_added:
+            for bit in ALL_BITS:
+                if bit not in wanted_bits and (opts.apple_mail_colours or bit.lower() in current_low):
+                    try:
+                        box.remove_flag(uid, bit)      # clears a stale colour from an earlier pass
+                    except Exception as exc:
+                        log.debug("uid=%s ignoring custom keyword remove %s: %s", uid, bit, exc)
+            for old_kw in ALL_DOKIMASIA_STATE_KEYWORDS:
+                if old_kw != mg_kw and old_kw.lower() in current_low:
+                    try:
+                        box.remove_flag(uid, old_kw)
+                    except Exception as exc:
+                        log.debug("uid=%s ignoring custom keyword remove %s: %s", uid, old_kw, exc)
+            if opts.thunderbird_labels:
+                for old_tb in ALL_THUNDERBIRD_LABELS:
+                    if old_tb != tb_lbl and old_tb.lower() in current_low:
+                        try:
+                            box.remove_flag(uid, old_tb)
+                        except Exception as exc:
+                            log.debug("uid=%s ignoring thunderbird label remove %s: %s", uid, old_tb, exc)
     else:
         log.info("uid=%s server lacks PERMANENTFLAGS \\*; applying standard \\Flagged only (colour=%s)",
                  uid, colour)
-    return box.add_flag(uid, r"\Flagged")
+    labelled = apply_gmail_state_label(box, uid, state_level, opts)
+    if not supports_kw and labelled and not opts.gmail_star_warnings:
+        return True, False, True
+    flag_ok = bool(box.add_flag(uid, r"\Flagged"))
+    return flag_ok, flag_ok, bool(labelled)
+
+
+def set_flag_colour(
+    box,
+    uid: int,
+    colour: str,
+    *,
+    level: int | None = None,
+    thunderbird_labels: bool = False,
+    allow_dokimasia_upgrade: bool = False,
+    ledger_owned: bool = False,
+    opts: LabelOpts | None = None,
+) -> bool:
+    r"""Set \Flagged + optional Apple Mail colour bits + ``Dokimasia-<State>`` keyword (unless human-flagged).
+
+    Apple Mail ignores the bits when \Flagged is absent, so both are applied together. A flag
+    set by a human is a human signal: never overwrite it, just leave the message alone.
+    When ``allow_dokimasia_upgrade=True`` and ``can_modify_existing_flag`` proves Dokimasia
+    ownership, upgrades Dokimasia's own colour bits / keywords in place while clearing stale bits.
+    Any other Dokimasia state keyword (including ``Dokimasia-Checked``) is removed: one state only.
+
+    For IMAP servers that do not advertise ``\*`` in ``PERMANENTFLAGS`` (such as Gmail IMAP),
+    skip custom keywords and fall back cleanly to standard ``\Flagged``. When the server
+    advertises ``X-GM-EXT-1`` and ``gmail_labels`` is on, the state is mirrored as a Gmail label;
+    ``gmail_star_warnings=False`` then skips the Star (``\Flagged``).
+    """
+    ok, _starred, _labelled = _set_flag_colour_detail(
+        box,
+        uid,
+        colour,
+        level=level,
+        thunderbird_labels=thunderbird_labels,
+        allow_dokimasia_upgrade=allow_dokimasia_upgrade,
+        ledger_owned=ledger_owned,
+        opts=opts,
+    )
+    return ok
+
+
+def mark_checked(box, uid: int, cfg_actions=None, *, opts: LabelOpts | None = None) -> bool:
+    r"""Apply the opt-in ``Dokimasia-Checked`` state (#106) on a FINAL clean verdict.
+
+    Never touches ``\Flagged`` or ``\Seen``. Refuses when ``mark_checked`` is off, in ``dark``
+    mode, or while a Dokimasia warning state is still present (warnings always win; callers clear
+    the warning first on a downgrade). Returns True iff a Checked keyword or label was stored.
+    """
+    if getattr(cfg_actions, "mode", "") == "dark":
+        return False
+    resolved = opts if opts is not None else label_opts(cfg_actions)
+    if not resolved.mark_checked:
+        return False
+    supports_kw = getattr(box, "supports_custom_keywords", True) is not False
+    gmail = _gmail_active(box, resolved)
+    if not supports_kw and not gmail:
+        return False
+    try:
+        current = list(box.current_flags(uid) or ())
+    except Exception as exc:
+        log.debug("uid=%s cannot read flags for Checked marker: %s", uid, exc)
+        return False
+    if has_dokimasia_warning_keyword(current):
+        log.info("uid=%s still carries a Dokimasia warning; not marking Checked", uid)
+        return False
+    applied = False
+    if supports_kw and not any(str(f).strip().lower() == CHECKED_KEYWORD.lower() for f in current):
+        try:
+            applied = bool(box.add_flag(uid, CHECKED_KEYWORD))
+        except Exception as exc:
+            log.info("uid=%s server rejected %s (%s)", uid, CHECKED_KEYWORD, exc)
+    elif supports_kw:
+        applied = True
+    if gmail:
+        labels_low = {lbl.lower() for lbl in _current_gmail_labels(box, uid)}
+        if any(resolved.gmail_label(lvl).lower() in labels_low for lvl in (1, 2, 3)):
+            log.info("uid=%s still carries a Dokimasia Gmail warning label; not marking Checked", uid)
+            return applied
+        if resolved.gmail_label(0).lower() in labels_low:
+            return True
+        try:
+            applied = bool(box.add_gmail_labels(uid, [resolved.gmail_label(0)])) or applied
+        except Exception as exc:
+            log.info("uid=%s server rejected Gmail Checked label (%s)", uid, exc)
+    return applied
+
+
+def remove_checked(box, uid: int, *, opts: LabelOpts | None = None) -> bool:
+    """Remove the Checked keyword / Gmail label if present (used on Clean -> Warning upgrades)."""
+    resolved = opts if opts is not None else LabelOpts()
+    removed = False
+    try:
+        current = list(box.current_flags(uid) or ())
+    except Exception:
+        current = []
+    if any(str(f).strip().lower() == CHECKED_KEYWORD.lower() for f in current):
+        try:
+            removed = bool(box.remove_flag(uid, CHECKED_KEYWORD))
+        except Exception as exc:
+            log.debug("uid=%s ignoring %s remove: %s", uid, CHECKED_KEYWORD, exc)
+    if clear_gmail_state_labels(box, uid, resolved, levels=(0,)):
+        removed = True
+    return removed
 
 
 def clear_dokimasia_flag(
@@ -340,14 +621,33 @@ def clear_dokimasia_flag(
     *,
     thunderbird_labels: bool = False,
     ledger_owned: bool = False,
+    opts: LabelOpts | None = None,
+    mark_checked_after_clear: bool = False,
 ) -> dict:
-    r"""Remove Dokimasia-owned flags only. Never removes a human-set \Flagged.
+    r"""Remove Dokimasia-owned warning flags only. Never removes a human-set \Flagged.
 
     On servers supporting ``PERMANENTFLAGS \*`` (Dovecot/Mailcow/Fastmail), strictly requires a
-    ``$Dokimasia*`` IMAP keyword and never falls back to ``ledger_owned``. On servers without custom
-    keywords (Gmail), allows clearing ``\Flagged`` only when ``ledger_owned=True`` proves
-    Dokimasia applied the flag.
+    Dokimasia warning-ownership keyword (``Dokimasia-Review/Suspicious/Phishing``, legacy
+    ``$Dokimasia*`` / ``MG*<id>``) and never falls back to ``ledger_owned``. On servers without
+    custom keywords (Gmail), allows clearing ``\Flagged`` only when ``ledger_owned=True`` proves
+    Dokimasia applied the flag. Dokimasia Gmail warning labels are in Dokimasia's own namespace
+    and are always removed. With ``mark_checked_after_clear`` and ``opts.mark_checked`` the
+    message transitions Warning -> Checked (e.g. the portal "This is legitimate" restore).
     """
+    opts = _resolve_opts(opts, thunderbird_labels)
+    labels_cleared = clear_gmail_state_labels(box, uid, opts)
+    result = _clear_warning_flags(box, uid, opts=opts, ledger_owned=ledger_owned)
+    if labels_cleared and not result.get("cleared"):
+        result = {"cleared": True, "reason": "cleared"}
+    if mark_checked_after_clear and opts.mark_checked:
+        if result.get("cleared") or result.get("reason") == "no_flags":
+            result["checked"] = mark_checked(box, uid, opts=opts)
+        else:
+            result["checked"] = False
+    return result
+
+
+def _clear_warning_flags(box, uid: int, *, opts: LabelOpts, ledger_owned: bool) -> dict:
     current = list(box.current_flags(uid) or ())
     if not current:
         return {"cleared": False, "reason": "no_flags"}
@@ -370,9 +670,9 @@ def clear_dokimasia_flag(
         to_remove.extend(ALL_BITS)
     for f in current:
         low = str(f).strip().lower()
-        if any(low.startswith(prefix) for prefix in _OWNERSHIP_PREFIXES):
+        if any(low.startswith(prefix) for prefix in _WARNING_OWNERSHIP_PREFIXES):
             to_remove.append(str(f).strip())
-    if supports_kw and thunderbird_labels:
+    if supports_kw and opts.thunderbird_labels:
         for tb in ALL_THUNDERBIRD_LABELS:
             if any(str(f).strip().lower() == tb.lower() for f in current):
                 to_remove.append(tb)
@@ -400,8 +700,10 @@ def guarded_quarantine_move(
     require_unread: bool = True,
     allow_dokimasia_owned: bool = True,
     ledger_owned: bool = False,
+    opts: LabelOpts | None = None,
 ) -> dict:
     """Shared guarded quarantine move: flag (if unflagged or Dokimasia-owned), verify unread, COPY, guarded EXPUNGE."""
+    opts = _resolve_opts(opts, thunderbird_labels)
     done = {
         "mode": "move",
         "flagged": False,
@@ -434,10 +736,13 @@ def guarded_quarantine_move(
         return done
 
     if flag_review and colour:
-        done["flagged"] = set_flag_colour(
-            box, uid, colour, level=level, thunderbird_labels=thunderbird_labels,
-            allow_dokimasia_upgrade=allow_dokimasia_owned, ledger_owned=ledger_owned,
+        _ok, starred, gmail_labelled = _set_flag_colour_detail(
+            box, uid, colour, level=level,
+            allow_dokimasia_upgrade=allow_dokimasia_owned, ledger_owned=ledger_owned, opts=opts,
         )
+        done["flagged"] = starred
+        if gmail_labelled:
+            done["gmail_labelled"] = True
 
     if require_unread and "\\seen" in flags_low:
         log.info("uid=%s already \\Seen; keeping flagged in INBOX instead of moving", uid)
@@ -476,34 +781,35 @@ def guarded_restore_and_unflag(
     *,
     thunderbird_labels: bool = False,
     ledger_owned: bool = False,
+    opts: LabelOpts | None = None,
+    mark_checked_after_clear: bool = False,
 ) -> dict:
-    """Restore a legitimate message from quarantine to INBOX and clear Dokimasia-owned flags."""
+    """Restore a legitimate message from quarantine to INBOX and clear Dokimasia-owned flags.
+
+    With ``mark_checked_after_clear`` (and ``[actions].mark_checked``), the warning state is
+    swapped for ``Dokimasia-Checked`` before the verified COPY, so the INBOX copy carries it.
+    """
     src = (source_folder or "INBOX").strip() or "INBOX"
     if src.lower() in FORBIDDEN_AUTOMATIC_TARGETS or is_forbidden_folder(src, box=box):
         return {"restored": False, "unflagged": False, "reason": "forbidden_source"}
+    if src.upper() != "INBOX":
+        if src not in KNOWN_QUARANTINE_FOLDERS and not src.lower().startswith("ai "):
+            return {"restored": False, "unflagged": False, "reason": "not_quarantine_folder"}
+        if not message_id:
+            return {"restored": False, "unflagged": False, "reason": "missing_message_id"}
     unflag = clear_dokimasia_flag(
         box,
         uid,
         thunderbird_labels=thunderbird_labels,
         ledger_owned=ledger_owned,
+        opts=opts,
+        mark_checked_after_clear=mark_checked_after_clear,
     )
     if src.upper() == "INBOX":
         return {
             "restored": False,
             "unflagged": bool(unflag.get("cleared")),
             "reason": unflag.get("reason", "ok"),
-        }
-    if src not in KNOWN_QUARANTINE_FOLDERS and not src.lower().startswith("ai "):
-        return {
-            "restored": False,
-            "unflagged": bool(unflag.get("cleared")),
-            "reason": "not_quarantine_folder",
-        }
-    if not message_id:
-        return {
-            "restored": False,
-            "unflagged": bool(unflag.get("cleared")),
-            "reason": "missing_message_id",
         }
     copied = bool(box.copy_to(uid, "INBOX", message_id))
     if not copied:
@@ -522,13 +828,24 @@ def guarded_restore_and_unflag(
     }
 
 
-def apply_decision(*, cfg, uid: int, message_id: str, decision, box, signals: dict | None = None) -> dict:
+def apply_decision(
+    *,
+    cfg,
+    uid: int,
+    message_id: str,
+    decision,
+    box,
+    signals: dict | None = None,
+    mark_clean: bool = False,
+) -> dict:
     """Execute the deterministic ActionPlan for a classified message.
 
     - `dark`: write nothing.
-    - `flag_only` mode or `flag_inbox` plan: apply colour + `$Dokimasia*` keyword in INBOX.
+    - `flag_only` mode or `flag_inbox` plan: apply colour + `Dokimasia-<State>` keyword in INBOX.
     - `move` mode + `quarantine_move` plan: run `guarded_quarantine_move` into the quarantine
       folder (never Junk, respects unread/unflagged guards, Message-ID-verified COPY + EXPUNGE).
+    - clean plan (`none`) with ``mark_clean=True``: apply the opt-in ``Dokimasia-Checked`` state
+      (#106). Callers pass ``mark_clean`` only for FINAL verdicts (no Stage 2 still pending).
     """
     done = {"mode": cfg.actions.mode, "flagged": False, "copied": False, "moved": False,
             "in_place": False, "folder": ""}
@@ -538,17 +855,22 @@ def apply_decision(*, cfg, uid: int, message_id: str, decision, box, signals: di
     # Defence in depth: even a stale/hand-built automatic Decision may never target Junk.
     target = (cfg.folders.review or DEFAULT_QUARANTINE_FOLDER).strip() or DEFAULT_QUARANTINE_FOLDER
     plan = plan_action(decision, signals, target_folder=target)
+    opts = label_opts(cfg)
     if plan.kind == "none":
+        if mark_clean and opts.mark_checked:
+            done["checked"] = mark_checked(box, uid, cfg.actions, opts=opts)
         return done
 
-    tb_labels = _thunderbird_enabled(cfg)
     flag_review = _flag_review_enabled(cfg)
 
     if plan.kind == "flag_inbox" or cfg.actions.mode != "move":
         if flag_review and plan.colour:
-            done["flagged"] = set_flag_colour(
-                box, uid, plan.colour, level=plan.level, thunderbird_labels=tb_labels,
+            _ok, starred, gmail_labelled = _set_flag_colour_detail(
+                box, uid, plan.colour, level=plan.level, opts=opts,
             )
+            done["flagged"] = starred
+            if gmail_labelled:
+                done["gmail_labelled"] = True
         if plan.kind == "flag_inbox":
             done["in_place"] = True
         return done
@@ -562,8 +884,8 @@ def apply_decision(*, cfg, uid: int, message_id: str, decision, box, signals: di
         colour=plan.colour,
         level=plan.level,
         flag_review=flag_review,
-        thunderbird_labels=tb_labels,
         require_unread=plan.require_unread,
+        opts=opts,
     )
     done.update(res)
     return done
@@ -598,7 +920,11 @@ def alert_text(*, decision, facts: dict, verdict, done: dict, folder: str,
     else:
         headline = (f"{icon} **{(verdict.verdict or 'review').upper()}** "
                     f"({verdict.confidence:.0%}) — {verdict.category}")
-    if done.get("in_place"):
+    if done.get("gmail_labelled") and not done.get("flagged") and not done.get("moved") and (
+        done.get("in_place") or done.get("mode") != "move"
+    ):
+        action = i18n.t("alert.action.labelled", lang=active)
+    elif done.get("in_place"):
         action = i18n.t("alert.action.in_place", lang=active, colour=colour_lbl)
     elif done.get("moved"):
         action = i18n.t("alert.action.moved", lang=active, folder=folder, colour=colour_lbl)

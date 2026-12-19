@@ -43,10 +43,47 @@ When disabled:
 - Rule checks skip Rspamd score/symbol rules cleanly without raising any missing-scanner warning.
 - AI prompts inform the classifier that Rspamd telemetry is absent for this provider so it evaluates headers, links, attachments, and body text neutrally.
 
-### 2. Apple Mail Color Flags (`$MailFlagBit*`), `$Dokimasia*` Ownership Keywords & Standard `\Flagged`
-On servers advertising `\*` in `PERMANENTFLAGS` (Dovecot, Mailcow, Fastmail, Cyrus), Dokimasia sets `\Flagged`, Apple Mail's 3-bit color keyword mask (`$MailFlagBit0/1/2` for yellow, orange, or red), and a Dokimasia ownership keyword (`$DokimasiaReview`, `$DokimasiaSuspicious`, `$DokimasiaPhishing`, or `MGAction*`/`MGInv*`/`MGClawback*`) proving Dokimasia applied the flag before any future automatic removal or Investigator/Clawback upgrade. Optional Thunderbird tags (`$label1`/`$label2`/`$label4`) can be enabled via `[actions].thunderbird_labels = true`.
+### 2. Dokimasia Mailbox Markers: `Dokimasia-*` Keywords, Gmail Labels, Apple Mail Colours & `\Flagged`
+Dokimasia shows its verdict **inside the mailbox**, so family members who never open the Portal or Matrix can see it too. Each message carries **at most one** Dokimasia state:
 
-On servers without `\*` custom keyword support (such as **Gmail IMAP**), Dokimasia detects the server's `PERMANENTFLAGS` automatically, skips custom keywords, and sets standard `\Flagged` (Starred in Gmail) without errors. Both when you later confirm a message safe and when deep Investigator or Tier-3 clawback review upgrades an unread flagged message to `phishing`, Dokimasia checks its PostgreSQL decision and action ledgers (`can_modify_existing_flag`) to verify Dokimasia placed that flag — human-starred messages stay untouched.
+| State | Meaning | IMAP keyword | Gmail label (default) | `\Flagged` / Star |
+|---|---|---|---|---|
+| Checked *(opt-in)* | Dokimasia reviewed it and found nothing (final verdict) | `Dokimasia-Checked` | `Dokimasia/Checked` | never |
+| Review | Have a closer look | `Dokimasia-Review` | `Dokimasia/Review` | yes (yellow) |
+| Suspicious | Be careful | `Dokimasia-Suspicious` | `Dokimasia/Suspicious` | yes (orange) |
+| Phishing | Do not act on it (moved to `AI Quarantine` in `move` mode) | `Dokimasia-Phishing` | `Dokimasia/Phishing` | yes (red) |
+
+The default experience is unchanged: **no marker = nothing found**, **flag = be careful**, **moved to `AI Quarantine` = really look out**. Switching state always removes the previous one (a warning removes `Dokimasia-Checked`; "This is legitimate" or an Investigator downgrade swaps the warning for `Dokimasia-Checked` when enabled).
+
+**Custom-keyword servers** (`\*` in `PERMANENTFLAGS`: Dovecot, Mailcow, Fastmail, Cyrus): Dokimasia sets `\Flagged`, Apple Mail's colour bits (`$MailFlagBit0/1/2`, unless `apple_mail_colours = false`) and the `Dokimasia-<State>` keyword. The warning keyword is the proof that Dokimasia (not you) set the flag; it is required before any automatic unflag, Investigator/Clawback upgrade or quarantine move. `Dokimasia-Checked` is **never** ownership proof, so a star you add to a Checked mail stays yours. Optional Thunderbird tags (`$label1`/`$label2`/`$label4`) remain available via `[actions].thunderbird_labels = true`.
+
+**Gmail IMAP** (no custom keywords): Dokimasia sets `\Flagged` (Star) and, when the server advertises `X-GM-EXT-1`, mirrors the state as a Gmail label (`gmail_labels = true`, prefix `gmail_label_prefix = "Dokimasia"`, or per-state overrides such as `gmail_label_checked = "Dokimasia/Gecontroleerd"`). Set `gmail_star_warnings = false` for labels-only warnings (no Star). Only labels in Dokimasia's own namespace are ever removed; your labels are never touched. Before clearing a Star, Dokimasia checks its PostgreSQL decision and action ledgers (`can_modify_existing_flag`) — human-starred messages stay untouched; Gmail labels are never treated as ownership proof for the Star.
+
+#### Opt-in "Checked" marker (`mark_checked = true`)
+- Applied only on a **final clean verdict**: never while a deep Investigator (Stage 2) review is pending (the Investigator stamps it when it confirms the mail is clean), never in `dark` mode, never during observe-only catch-up, and never for `skip_review` mail.
+- Never sets `\Flagged` or `\Seen`; it is removed again if the Investigator or Tier-3 clawback later upgrades the mail to a warning.
+- Profile-enrolled mailboxes in `card_only` policy (or with a halted/held profile outbox) skip it, like every other automatic IMAP write.
+
+#### Client compatibility
+
+| Client | Warnings | `Dokimasia-Checked` |
+|---|---|---|
+| **Thunderbird** | Flag star; `Dokimasia-*` visible as tags after adding them under *Settings → Tags* (or enable `thunderbird_labels` for coloured `$label*` tags) | Visible as a tag once added under *Tags* |
+| **FairEmail** | Flag (coloured from Apple Mail bits) and `Dokimasia-*` shown as keyword labels | Shown as a keyword label |
+| **Gmail** (web/app) | Star + `Dokimasia/<State>` label (or labels-only) | `Dokimasia/Checked` label |
+| **Apple Mail** | Coloured flag (yellow/orange/red) | **Not visible**: Apple Mail hides custom IMAP keywords |
+
+FairEmail displays the raw Apple Mail colour bits (`$MailFlagBit0/1/2`) as keywords and localises Thunderbird `$label1..5` tags (e.g. "Belangrijk" in Dutch). If that is noisy, set `apple_mail_colours = false` (flags then show uncoloured in Apple Mail) and keep `thunderbird_labels = false`.
+
+#### Cleaning up old keywords
+Versions before #112 also wrote one keyword per intent (`MGAction<id>`, `MGInv<id>`, `MGClawback<id>`) and `$Dokimasia*` keywords, which clients like FairEmail list as separate labels. They stay recognised read-only (ownership and clean-up), but nothing writes them any more. To remove them, run the opt-in cleanup tool (dry-run by default, FLAGS-only, refuses Trash/Junk, never touches `\Seen`, `\Flagged`, colour bits or your own keywords):
+
+```bash
+python3 scripts/cleanup_imap_keywords.py --config config/mailboxes/<name>.toml                    # dry-run counts
+python3 scripts/cleanup_imap_keywords.py --config config/mailboxes/<name>.toml --migrate-legacy --apply
+```
+
+`MG*<id>` keywords that are the *only* proof Dokimasia set a `\Flagged` are kept (reported as `kept_sole_proof`) so Dokimasia can still remove its own flag later.
 
 In every mode:
 - `\Seen` is **never** set (`EXAMINE` + `BODY.PEEK[]`).

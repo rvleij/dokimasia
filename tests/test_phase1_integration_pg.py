@@ -149,6 +149,90 @@ class Phase1IntegrationPgTests(DecisionFixture, unittest.TestCase):
         self.assertEqual(ev["effective_level"], 2)
         self.assertIn("personal_display_impersonation", ev["signal_codes"])
 
+    def test_mature_two_way_freemail_skips_display_impersonation_unless_dn_switched_junked_or_blocked(self):
+        with self.admin.cursor() as cur:
+            cur.execute(
+                """INSERT INTO dokimasia.contact_identity_graph
+                   (mailbox, addr, display_name_norm, registrable_domain, in_n, out_n,
+                    first_seen, last_seen, maturity_tier)
+                   VALUES
+                     (%s, %s, %s, %s, 8, 21, now() - interval '60 days', now() - interval '1 day', 'mature_two_way'),
+                     (%s, %s, %s, %s, 2, 3, now() - interval '60 days', now() - interval '1 day', 'mature_two_way'),
+                     (%s, %s, %s, %s, 4, 3, now() - interval '60 days', now() - interval '1 day', 'mature_two_way'),
+                     (%s, %s, %s, %s, 2, 3, now() - interval '60 days', now() - interval '1 day', 'mature_two_way'),
+                     (%s, %s, %s, %s, 2, 3, now() - interval '60 days', now() - interval '1 day', 'mature_two_way')""",
+                (
+                    "user@example.org", "alex.jansen@corp.example", "alex jansen", "corp.example",
+                    "user@example.org", "alex.jansen@gmail.com", "", "gmail.com",
+                    "user@example.org", "bob.known@gmail.com", "bob smith", "gmail.com",
+                    "user@example.org", "junked.known@gmail.com", "", "gmail.com",
+                    "user@example.org", "blocked.known@gmail.com", "", "gmail.com",
+                ),
+            )
+            cur.execute(
+                """INSERT INTO dokimasia.contact
+                   (mailbox, addr, dom, kind, kind_source, in_n, out_n, in_junk)
+                   VALUES
+                     (%s, %s, %s, 'contact', 'rule', 2, 3, 1),
+                     (%s, %s, %s, 'geblokkeerd', 'human', 2, 3, 0)""",
+                (
+                    "user@example.org", "junked.known@gmail.com", "gmail.com",
+                    "user@example.org", "blocked.known@gmail.com", "gmail.com",
+                ),
+            )
+
+        # 1. Known mature two-way personal Gmail (empty stored DN, 0 junk, DMARC=pass) -> no impersonation floor.
+        raw_ok = _make_mail(
+            111,
+            sender="Alex Jansen <alex.jansen@gmail.com>",
+            auth="dmarc=pass; dkim=pass header.d=gmail.com; spf=pass",
+            body="Works fine.",
+        )
+        run(self.store, self.cfg, raw_ok, uid=111, history=2, sent=3, verdict=_verdict(verdict="safe"))
+        ev_ok = self._evidence(111)
+        self.assertFalse(ev_ok["hard"])
+        self.assertEqual(ev_ok["effective_level"], 0)
+        self.assertNotIn("personal_display_impersonation", ev_ok["signal_codes"])
+
+        # 2. Mature two-way contact with different stored display name ('bob smith') claiming 'Alex Jansen' -> HARD suspicious.
+        raw_switch = _make_mail(
+            112,
+            sender="Alex Jansen <bob.known@gmail.com>",
+            auth="dmarc=pass; dkim=pass header.d=gmail.com; spf=pass",
+            body="Quick request.",
+        )
+        run(self.store, self.cfg, raw_switch, uid=112, history=4, sent=3, verdict=_verdict(verdict="safe"))
+        ev_switch = self._evidence(112)
+        self.assertTrue(ev_switch["hard"])
+        self.assertEqual(ev_switch["effective_level"], 2)
+        self.assertIn("personal_display_impersonation", ev_switch["signal_codes"])
+
+        # 3. Mature two-way contact with in_junk > 0 in dokimasia.contact -> HARD suspicious.
+        raw_junked = _make_mail(
+            113,
+            sender="Alex Jansen <junked.known@gmail.com>",
+            auth="dmarc=pass; dkim=pass header.d=gmail.com; spf=pass",
+            body="Quick request.",
+        )
+        run(self.store, self.cfg, raw_junked, uid=113, history=2, sent=3, verdict=_verdict(verdict="safe"))
+        ev_junked = self._evidence(113)
+        self.assertTrue(ev_junked["hard"])
+        self.assertEqual(ev_junked["effective_level"], 2)
+        self.assertIn("personal_display_impersonation", ev_junked["signal_codes"])
+
+        # 4. Human-blocked mature contact with in_junk == 0 (even with relation=None) -> HARD suspicious.
+        raw_blocked = _make_mail(
+            114,
+            sender="Alex Jansen <blocked.known@gmail.com>",
+            auth="dmarc=pass; dkim=pass header.d=gmail.com; spf=pass",
+            body="Quick request.",
+        )
+        run(self.store, self.cfg, raw_blocked, uid=114, history=2, sent=3, verdict=_verdict(verdict="safe"))
+        ev_blocked = self._evidence(114)
+        self.assertTrue(ev_blocked["hard"])
+        self.assertEqual(ev_blocked["effective_level"], 2)
+        self.assertIn("personal_display_impersonation", ev_blocked["signal_codes"])
+
     def test_hidden_prompt_injection_is_hard_and_blocks_ai_lowering(self):
         html = (
             "<html><body><p>Hello friend, ordinary update.</p>"

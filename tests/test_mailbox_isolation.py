@@ -44,7 +44,7 @@ class ScopedCases:
                 self.assertTrue(ev['result']['in_place'])
                 self.assertFalse(ev['result']['moved'])
                 self.assertEqual([c for c in result['imap'] if c[0]=='FLAG'],
-                                 [('FLAG',uid,f) for f in (*FLAG_COLOURS['yellow'],'$DokimasiaReview',r'\Flagged')])
+                                 [('FLAG',uid,f) for f in (*FLAG_COLOURS['yellow'],'Dokimasia-Review',r'\Flagged')])
                 self.assertFalse(any(c[0] in ('COPY','GUARDED_EXPUNGE') for c in result['imap']))
         else:
             self.assertEqual([r['action'] for r in results], ['flag_only', 'flag_only'])

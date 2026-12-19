@@ -108,6 +108,7 @@ NONRUNTIME = {
     'scripts/manage_trusted_domains.py':'operator-only trusted link-host and sister-domain listing and revocation CLI',
     'scripts/oss_privacy_audit.py':'CI and pre-release privacy/secrets audit scanner',
     'scripts/validate_detection_packs.py':'CI and contributor offline detection pack schema/safety validator',
+    'scripts/cleanup_imap_keywords.py':'operator-only opt-in dry-run-first retired IMAP keyword cleanup CLI',
 }
 
 def canonical(value):
