@@ -277,6 +277,40 @@ class FinalCleanGateTest(unittest.TestCase):
         self.cfg = SimpleNamespace(actions=acts(mark_checked=False))
         self.assertFalse(self.ok())
 
+    def test_inline_lowered_soft_review_is_final_clean(self):
+        # Flag investigation lowered a soft Phase-1 review: decision is rewritten to
+        # flag_only/level 0/blue/no alert. That is a final clean verdict (no Stage 2 job).
+        lowered = SimpleNamespace(action="flag_only", level=0, alert=False, colour="blue")
+        base = dict(decision=lowered, lowered=True, model_verdict="safe", hard=False)
+        self.assertTrue(self.ok(**base))
+        # Every other final-clean guard still applies.
+        self.assertFalse(self.ok(**dict(base, inv_job_id=7)))
+        self.assertFalse(self.ok(**dict(base, send_notice=True)))
+        self.assertFalse(self.ok(**dict(base, effective_apply_imap=False)))
+        self.cfg = SimpleNamespace(actions=acts(mode="dark"))
+        self.assertFalse(self.ok(**base))
+        self.cfg = SimpleNamespace(actions=acts(mark_checked=False))
+        self.assertFalse(self.ok(**base))
+
+    def test_inline_lowered_requires_safe_model_level_zero_and_no_hard(self):
+        lowered = SimpleNamespace(action="flag_only", level=0, alert=False, colour="blue")
+        base = dict(decision=lowered, lowered=True, model_verdict="safe", hard=False)
+        self.assertFalse(self.ok(**dict(base, lowered=False)))          # not lowered: real warning
+        self.assertFalse(self.ok(**dict(base, model_verdict="review")))  # model itself warned
+        self.assertFalse(self.ok(**dict(base, model_verdict="")))
+        self.assertFalse(self.ok(**dict(base, hard=True)))               # hard floors never Checked
+        self.assertFalse(self.ok(**dict(base, decision=SimpleNamespace(
+            action="flag_only", level=1, alert=False, colour="yellow"))))
+        self.assertFalse(self.ok(**dict(base, decision=SimpleNamespace(
+            action="flag_only", level=0, alert=True, colour="blue"))))
+        self.assertFalse(self.ok(**dict(base, decision=SimpleNamespace(
+            action="flag_and_move", level=0, alert=False, colour="blue"))))
+        # A lowered flag must not leak in through a missing or null level attribute.
+        self.assertFalse(self.ok(**dict(base, decision=SimpleNamespace(
+            action="flag_only", alert=False))))
+        self.assertFalse(self.ok(**dict(base, decision=SimpleNamespace(
+            action="flag_only", level=None, alert=False))))
+
 
 class Stage2StampTest(unittest.TestCase):
     def _cfg(self, **kw):

@@ -1,9 +1,10 @@
 """Tests for Fase 1 category/other tuning and Fase 2 deterministic + AI second-opinion lowering."""
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, redirect_stdout
 from dataclasses import replace
 from email.message import EmailMessage
+import io
 import json
 import tempfile
 import unittest
@@ -210,6 +211,155 @@ class Fase2AiSecondOpinionPgTests(DecisionFixture, unittest.TestCase):
         self.assertEqual(ev_noauth["investigation"]["outcome"], "mens")
         self.assertFalse(ev_noauth["investigation"]["ai_review"]["lowered"])
         self.assertEqual(self.query("SELECT count(*) FROM decision_audit WHERE choice='lower_floor'"), [(0,)])
+
+
+def hidden_preheader_mail(uid: int) -> bytes:
+    """Authenticated vendor mail whose HTML carries a long CSS-hidden preheader (soft review floor)."""
+    msg = EmailMessage()
+    msg["From"] = "Bertram & Fischer <info@bertram-fischer.de>"
+    msg["To"] = "Robin <robin@example.com>"
+    msg["Subject"] = "Ihre Bestellung 367/26"
+    msg["Message-ID"] = f"<preheader-{uid}@bertram-fischer.de>"
+    msg["Authentication-Results"] = "mail.example.com; dmarc=pass; dkim=pass header.d=bertram-fischer.de; spf=pass"
+    msg["X-Spamd-Result"] = "default: False [-6.95 / 8.00]; BAYES_HAM(-3.0); DMARC_POLICY_ALLOW(-0.5)"
+    msg.set_content("Geachte heer Example, uw bestelling is bevestigd. Geen actie nodig.")
+    hidden = "Bestelbevestiging voorbeeldtekst " * 10
+    msg.add_alternative(
+        "<html><body><div style=\"display:none\">" + hidden + "</div>"
+        "<p>Geachte heer Example, uw bestelling is bevestigd. Geen actie nodig.</p></body></html>",
+        subtype="html",
+    )
+    return msg.as_bytes()
+
+
+class _FlagBox:
+    """gap_fixtures.Box with per-UID flag state, so mark_checked sees real FLAGS."""
+
+    def __init__(self, raw, history=9, sent=13):
+        self.raw, self.history, self.sent = raw, history, sent
+        self.calls: list = []
+        self.flags: dict[int, list[str]] = {}
+
+    def fetch_raw(self, uid):
+        self.calls.append(("FETCH", uid))
+        return self.raw
+
+    def count_sent_to(self, addr):
+        return self.sent
+
+    def count_from(self, addr, folders, exclude_uid=None):
+        return self.history
+
+    def current_flags(self, uid):
+        return list(self.flags.get(uid, ()))
+
+    def add_flag(self, uid, flag):
+        self.calls.append(("FLAG", uid, flag))
+        self.flags.setdefault(uid, []).append(flag)
+        return True
+
+    def remove_flag(self, uid, flag):
+        self.calls.append(("REMOVE_FLAG", uid, flag))
+        self.flags[uid] = [f for f in self.flags.get(uid, []) if f != flag]
+        return True
+
+    def ensure_folder(self, name):
+        self.calls.append(("ENSURE", name))
+
+    def copy_to(self, uid, folder, mid):
+        self.calls.append(("COPY", folder, mid))
+        return True
+
+    def safe_expunge(self, uid):
+        self.calls.append(("GUARDED_EXPUNGE", uid))
+        return True
+
+
+@unittest.skipUnless(SOCKET, "requires disposable decision PostgreSQL socket")
+class InlineLoweredCheckedPilotPgTests(DecisionFixture, unittest.TestCase):
+    """Profile-guarded (pilot) mailbox: an inline-lowered soft review is a final clean verdict."""
+
+    MAILBOX = "robin@example.com"
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.install_review()
+
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch("dokimasia.baseline.RELATION_PILOT", "other-pilot@example.test"))
+        self.query("TRUNCATE flag_deepening")
+        self.query("TRUNCATE profile_action_policy, profile_action_outbox RESTART IDENTITY CASCADE")
+        self.enterContext(patch.object(virustotal, "lookup", return_value=[]))
+        self.enterContext(patch.object(investigation, "dns_address", return_value=True))
+        with closing(db()) as conn:
+            self.store = Store(conn.dsn)
+        self.addCleanup(self.store.close)
+        self.store.mailbox = self.MAILBOX
+        self.query("INSERT INTO mailbox(addr) VALUES(%s) ON CONFLICT DO NOTHING", (self.MAILBOX,))
+        self.query(
+            "INSERT INTO profile_scope(mailbox,cutoff,active) VALUES(%s, now() - interval '1 day', true) "
+            "ON CONFLICT (mailbox) DO UPDATE SET active=true, cutoff=now() - interval '1 day'",
+            (self.MAILBOX,),
+        )
+        self.query(
+            "INSERT INTO profile_action_policy(mailbox,mode,actor,reason) VALUES(%s,'flag_only','TEST','TEST')",
+            (self.MAILBOX,),
+        )
+        self.addCleanup(self.query, "UPDATE profile_scope SET active=false WHERE mailbox=%s", (self.MAILBOX,))
+        cfg = config(self.MAILBOX)
+        self.cfg = replace(cfg, escalation=replace(cfg.escalation, enabled=False),
+                           actions=replace(cfg.actions, mark_checked=True))
+        self.ai_ok = {
+            "verdict": "legitiem", "confidence": 0.95, "model": "test-ai",
+            "summary": "Normale bestelbevestiging; verborgen tekst is een preheader.",
+            "reasoning": ["DKIM en DMARC pass", "Negatieve Rspamd-score", "Geen verzoeken"],
+        }
+
+    def _run(self, uid, *, verdict, second_opinion):
+        from dokimasia import main as main_mod
+        self.store.set_uidvalidity(self.MAILBOX, 1)
+        box = _FlagBox(hidden_preheader_mail(uid))
+        with patch.object(classify, "call", return_value=verdict), \
+                patch.object(classify, "second_opinion", return_value=second_opinion), \
+                patch.object(classify, "api_key_from_env", return_value="TEST"), \
+                redirect_stdout(io.StringIO()):
+            main_mod.process_uid(self.cfg, self.store, box, uid, dry_run=False)
+        raw, = self.query("SELECT decision_evidence FROM mail WHERE mailbox=%s AND uid=%s",
+                          (self.MAILBOX, uid))[0]
+        return box, json.loads(raw)
+
+    def test_model_safe_hidden_preheader_lowered_inline_gets_checked(self):
+        box, ev = self._run(301, verdict=safe_verdict(category="order", confidence=0.93),
+                            second_opinion=self.ai_ok)
+        self.assertEqual(ev["first_floor"], "review")
+        self.assertEqual(ev["effective_level"], 0)
+        self.assertEqual(ev["investigation"]["outcome"], "verlaagd")
+        self.assertEqual(box.current_flags(301), ["Dokimasia-Checked"])
+        self.assertTrue(ev["result"].get("checked"))
+        # Never a warning, never \Flagged, never \Seen.
+        writes = [c for c in box.calls if c[0] in ("FLAG", "REMOVE_FLAG", "COPY", "GUARDED_EXPUNGE")]
+        self.assertEqual(writes, [("FLAG", 301, "Dokimasia-Checked")])
+
+    def test_not_lowered_soft_review_gets_no_checked(self):
+        refused = dict(self.ai_ok, verdict="onbeslist", confidence=0.2)
+        box, ev = self._run(302, verdict=safe_verdict(category="order", confidence=0.93),
+                            second_opinion=refused)
+        self.assertNotEqual(ev["investigation"]["outcome"], "verlaagd")
+        self.assertNotIn("Dokimasia-Checked", box.current_flags(302))
+
+    def test_lowered_model_review_gets_no_checked(self):
+        box, ev = self._run(303, verdict=safe_verdict(verdict="review", category="order", confidence=0.68),
+                            second_opinion=self.ai_ok)
+        self.assertNotIn("Dokimasia-Checked", box.current_flags(303))
+
+    def test_opt_out_writes_nothing(self):
+        self.cfg = replace(self.cfg, actions=replace(self.cfg.actions, mark_checked=False))
+        box, ev = self._run(304, verdict=safe_verdict(category="order", confidence=0.93),
+                            second_opinion=self.ai_ok)
+        self.assertEqual(ev["investigation"]["outcome"], "verlaagd")
+        self.assertEqual(box.current_flags(304), [])
 
 
 if __name__ == "__main__":
