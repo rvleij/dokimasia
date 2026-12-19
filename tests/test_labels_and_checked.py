@@ -393,6 +393,33 @@ class LabelsOnlyLedgerSafetyTest(unittest.TestCase):
         set_flag_colour(box, 1, "red", level=3, allow_dokimasia_upgrade=True)
         self.assertIn("Dokimasia-Review", box.flags)
 
+        # Even if an earlier colour bit raises before mg_kw is attempted, old ownership stays.
+        box2 = FakeBox([r"\Flagged", "$MailFlagBit1", "Dokimasia-Review"])
+
+        def fail_bit(uid, flag):
+            if flag == "$MailFlagBit0":
+                raise RuntimeError("bit rejected")
+            box2.flags.append(flag)
+            return True
+
+        box2.add_flag = fail_bit
+        set_flag_colour(box2, 1, "orange", level=2, allow_dokimasia_upgrade=True)
+        self.assertIn("Dokimasia-Review", box2.flags)
+
+    def test_rejected_flagged_store_records_flagged_false(self):
+        from dokimasia.policy import Decision
+
+        box = FakeBox(keywords=False, gmail=True)
+        box.add_flag = mock.MagicMock(return_value=False)
+        cfg = SimpleNamespace(
+            actions=acts(mode="flag_only", gmail_star_warnings=True),
+            folders=SimpleNamespace(review="AI Quarantine", spam="Junk"),
+        )
+        done = actions.apply_decision(cfg=cfg, uid=1, message_id="<m@x>",
+                                      decision=Decision("flag_and_move", True, "high", "red", level=3), box=box)
+        self.assertFalse(done["flagged"])
+        self.assertTrue(done["gmail_labelled"])
+
     def test_hybrid_keyword_and_gmail_server_still_stars(self):
         box = FakeBox(keywords=True, gmail=True)
         ok, starred, labelled = actions._set_flag_colour_detail(

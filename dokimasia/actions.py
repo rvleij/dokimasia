@@ -471,17 +471,16 @@ def _set_flag_colour_detail(
         if opts.thunderbird_labels:
             tb_lbl = thunderbird_label_for(level, colour)
             wanted_keywords.append(tb_lbl)
-        # Add-before-remove: keep any previous Dokimasia ownership keyword intact if add fails.
-        kw_added = True
+        # Add-before-remove: keep any previous Dokimasia ownership keyword intact unless mg_kw succeeds.
+        kw_added = False
         for kw in wanted_keywords:
             try:
-                if not box.add_flag(uid, kw) and kw == mg_kw:
-                    kw_added = False
+                stored = bool(box.add_flag(uid, kw))
+                if kw == mg_kw and stored:
+                    kw_added = True
             except Exception as exc:
                 log.info("uid=%s server rejected custom keyword %s (%s); continuing with \\Flagged",
                          uid, kw, exc)
-                if kw == mg_kw:
-                    kw_added = False
                 break
         if kw_added:
             for bit in ALL_BITS:
@@ -509,7 +508,8 @@ def _set_flag_colour_detail(
     labelled = apply_gmail_state_label(box, uid, state_level, opts)
     if not supports_kw and labelled and not opts.gmail_star_warnings:
         return True, False, True
-    return bool(box.add_flag(uid, r"\Flagged")), True, bool(labelled)
+    flag_ok = bool(box.add_flag(uid, r"\Flagged"))
+    return flag_ok, flag_ok, bool(labelled)
 
 
 def set_flag_colour(
