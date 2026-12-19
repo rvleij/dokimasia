@@ -14,7 +14,7 @@ from urllib.parse import unquote, urlparse
 from .features import (SHORTENERS, abused_saas_hosts, auth_summary, body_analysis, bulk_reason,
                        clean_extracted_url, extract_links, registrable_domain, reply_line,
                        risky_attachments, rspamd_evidence, safe_url_hostname, sender_facts,
-                       verified_apple_private_relay)
+                       verified_apple_private_relay, verified_single_from_dmarc_pass)
 
 from .baseline import (RAISING_DEVS, blocked_notice, human_blocked,
                        is_shared_sender_domain, own_domain_status, raising_devs,
@@ -944,8 +944,27 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
             and (sender_dom_mature or (sender_dom_in_n >= 3 and sender_dom_days >= 14.0))
         )
 
+        rel_in_junk = int((relation or {}).get("in_junk") or 0) if isinstance(relation, Mapping) else 0
+        sender_in_junk = max(rel_in_junk, int(identity_ctx.get("sender_in_junk") or 0))
+        sender_dn_norm = str(identity_ctx.get("sender_display_name_norm") or "").strip().lower()
+        curr_dn_norm = str(identity_ctx.get("display_name_norm") or "").strip().lower()
+        if sender_dn_norm and not curr_dn_norm and facts.get("display_name"):
+            from .conversation import normalize_display_name
+            curr_dn_norm = normalize_display_name(facts["display_name"])
+        # An already-established mature two-way address (unambiguous single-From with
+        # aligned DMARC pass, never junked, not human-blocked, and with no contradicting
+        # prior display name) is a known multi-address contact, not an impersonator.
+        is_mature_known_sender = bool(
+            maturity_tier == "mature_two_way"
+            and verified_single_from_dmarc_pass(msg, authserv)
+            and sender_in_junk == 0
+            and not human_blocked(rel_kind, rel_source)
+            and not bool(identity_ctx.get("sender_human_blocked"))
+            and (not sender_dn_norm or (curr_dn_norm and sender_dn_norm == curr_dn_norm))
+        )
+
         collisions = identity_ctx.get("display_name_collisions") or ()
-        if collisions and not is_own_auth and not is_human_trusted:
+        if collisions and not is_own_auth and not is_human_trusted and not is_mature_known_sender:
             if sender_owners is None:
                 sender_owners = brand_owners(facts["from_domain"], ownership_sets)
             matched_col_dom = ""

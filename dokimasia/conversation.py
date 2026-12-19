@@ -654,6 +654,9 @@ def lookup_identity_context(
     default: dict[str, Any] = {
         "maturity_tier": "cold",
         "display_name_norm": dn_norm,
+        "sender_display_name_norm": "",
+        "sender_in_junk": 0,
+        "sender_human_blocked": False,
         "display_name_collisions": [],
         "personal_vendor_domains": (),
         "sender_domain_stats": dict(empty_domain_stats),
@@ -670,16 +673,20 @@ def lookup_identity_context(
                 return default
 
             tier = "cold"
+            sender_dn_norm = ""
             if addr_norm:
                 cur.execute(
-                    """SELECT maturity_tier
+                    """SELECT maturity_tier, COALESCE(display_name_norm, '')
                     FROM dokimasia.contact_identity_graph
                     WHERE mailbox = %s AND addr = %s""",
                     (mb, addr_norm),
                 )
                 row = cur.fetchone()
                 if row:
-                    tier = str(_row_values(row)[0] or "cold")
+                    rvals = _row_values(row)
+                    tier = str(rvals[0] or "cold")
+                    if len(rvals) > 1:
+                        sender_dn_norm = str(rvals[1] or "").strip().lower()
 
             collisions: list[dict[str, Any]] = []
             if dn_norm:
@@ -760,22 +767,44 @@ def lookup_identity_context(
                         "established_days": est_days,
                         "has_mature_two_way": bool(s_mature),
                     })
+            sender_in_junk = 0
+            sender_human_blocked = False
+            if reg_dom or addr_norm:
                 cur.execute("SELECT to_regclass('dokimasia.contact') IS NOT NULL")
                 if _row_values(cur.fetchone())[0]:
-                    cur.execute(
-                        """SELECT COALESCE(SUM(in_junk), 0)
-                        FROM dokimasia.contact
-                        WHERE lower(btrim(mailbox)) = %s
-                          AND (lower(dom) = %s OR right(lower(dom), length(%s) + 1) = '.' || %s)""",
-                        (mb, reg_dom, reg_dom, reg_dom),
-                    )
-                    jrow = cur.fetchone()
-                    if jrow:
-                        sender_domain_stats["in_junk"] = int(_row_values(jrow)[0] or 0)
+                    if reg_dom:
+                        cur.execute(
+                            """SELECT COALESCE(SUM(in_junk), 0)
+                            FROM dokimasia.contact
+                            WHERE lower(btrim(mailbox)) = %s
+                              AND (lower(dom) = %s OR right(lower(dom), length(%s) + 1) = '.' || %s)""",
+                            (mb, reg_dom, reg_dom, reg_dom),
+                        )
+                        jrow = cur.fetchone()
+                        if jrow:
+                            sender_domain_stats["in_junk"] = int(_row_values(jrow)[0] or 0)
+                    if addr_norm:
+                        cur.execute(
+                            """SELECT COALESCE(SUM(in_junk), 0),
+                                      COALESCE(BOOL_OR(kind = %s AND kind_source = 'human'), FALSE)
+                            FROM dokimasia.contact
+                            WHERE lower(btrim(mailbox)) = %s
+                              AND lower(btrim(addr)) = %s""",
+                            (baseline.HUMAN_BLOCK_KIND, mb, addr_norm),
+                        )
+                        sjrow = cur.fetchone()
+                        if sjrow:
+                            sjvals = _row_values(sjrow)
+                            sender_in_junk = int(sjvals[0] or 0)
+                            if len(sjvals) > 1:
+                                sender_human_blocked = bool(sjvals[1])
 
             return {
                 "maturity_tier": tier,
                 "display_name_norm": dn_norm,
+                "sender_display_name_norm": sender_dn_norm,
+                "sender_in_junk": sender_in_junk,
+                "sender_human_blocked": sender_human_blocked,
                 "display_name_collisions": collisions,
                 "personal_vendor_domains": tuple(vendors),
                 "sender_domain_stats": sender_domain_stats,

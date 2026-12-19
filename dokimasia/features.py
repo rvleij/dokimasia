@@ -227,6 +227,50 @@ def verified_apple_private_relay(msg: EmailMessage, authserv_id: str) -> bool:
     return False
 
 
+def verified_single_from_dmarc_pass(msg, authserv_id: str) -> bool:
+    """True only for an unambiguous single-From message whose top trusted edge
+    `Authentication-Results` stamp records an aligned `dmarc=pass`.
+
+    Fail-closed on duplicate/multi-address `From`, missing/foreign edge stamp,
+    smuggled `; dmarc=pass` inside quotes/comments, or a `header.from=` outside
+    the sender's own domain/registrable domain.
+    """
+    from_headers = msg.get_all("From") or []
+    if len(from_headers) != 1:
+        return False
+    pairs = _addr_list(str(from_headers[0]))
+    if len(pairs) != 1:
+        return False
+    from_addr = (pairs[0][1] or "").strip().lower()
+    if "@" not in from_addr:
+        return False
+    from_dom = from_addr.rsplit("@", 1)[-1].strip(".").lower()
+    from_reg = registrable_domain(from_dom)
+    if not from_dom or not from_reg:
+        return False
+    authserv = (authserv_id or "").strip()
+    if not authserv:
+        return False
+    authserv_re = re.compile(r"^\s*" + re.escape(authserv) + r"\s*;", re.I)
+    for raw_value in msg.get_all("Authentication-Results") or []:
+        value = str(raw_value or "")
+        if not authserv_re.match(value):
+            continue
+        cleaned = _strip_ar_comments_and_quotes(value).lower()
+        for clause in cleaned.split(";")[1:]:
+            if not re.match(r"^\s*dmarc\s*=\s*pass\b", clause):
+                continue
+            hf = re.search(r"\bheader\.from\s*=\s*([^\s;]+)", clause)
+            if hf:
+                hf_dom = hf.group(1).strip(".").lower()
+                hf_reg = registrable_domain(hf_dom)
+                if hf_dom != from_dom and hf_reg != from_reg:
+                    return False
+            return True
+        return False
+    return False
+
+
 def reply_line(in_n: int, out_n: int, relation: dict | None) -> str:
     """Legacy non-pilot formatter. Outbound observations do not establish replies.
 
