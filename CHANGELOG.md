@@ -6,6 +6,32 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Sta
 
 ---
 
+## [2026.12.11] — Checked Marker After Inline Lowering
+
+### Fixed
+- **`Dokimasia-Checked` Missing After Inline Flag-Investigation Lowering (`dokimasia.main`, PR #120 / PR #121):**
+  - With `[actions].mark_checked = true` on profile-guarded mailboxes, some mail got neither a flag nor the `Dokimasia-Checked` marker. This happened when the model verdict was `safe`, a soft rule signal raised the floor to `review` (for example a CSS-hidden HTML preheader or language drift), and the inline flag investigation / AI second-opinion then lowered it back to level 0 (`outcome = verlaagd`). Such mail now receives `Dokimasia-Checked`.
+  - The lowered path stays conservative. It requires all of:
+    - inline lowering
+    - `flag_only` at exactly level 0, with no alert
+    - model verdict `safe`
+    - no hard signal or `hard_hits`
+    - no payment-account change
+  - All existing guards still apply:
+    - the `mark_checked` opt-in
+    - not `dark`
+    - IMAP writes allowed
+    - no pending Stage 2 job
+    - no notice
+    - the profile IMAP stop-switches
+  - Never sets `\Flagged` or `\Seen`, and `Dokimasia-Checked` is still never flag-ownership proof. Lowered mail whose *model* verdict was `review` deliberately still receives no marker.
+  - Non-profile-guarded mailboxes keep their existing blue-flag handling for lowered mail.
+
+### Upgrade
+- No SQL migration, Compose restructuring, configuration change, or credential rotation is required.
+
+---
+
 ## [2026.12.10] — Unified IMAP Keywords, Gmail Labels, Opt-In Checked Marker & Mature Contact Fix
 
 ### Added
