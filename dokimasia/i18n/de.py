@@ -857,6 +857,7 @@ STRINGS = {
     "alert.action.moved": "verschoben nach **{folder}** + Flagge ({colour})",
     "alert.action.move_failed": "Flagge ({colour}) gesetzt — Verschieben fehlgeschlagen, noch im Posteingang",
     "alert.action.flagged": "Flagge ({colour}) gesetzt (nicht verschoben)",
+    "alert.action.labelled": "Gmail-Warnlabel gesetzt (kein Stern)",
     "alert.action.logged": "nur protokolliert",
     "alert.domain_line": "🌐 Domain `{domain}`{freemail} · bisheriger Kontakt: {history}",
     "alert.freemail_tag": " · Freemail",

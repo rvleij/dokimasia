@@ -859,6 +859,7 @@ STRINGS = {
     "alert.action.moved": "verplaatst naar **{folder}** + {colour} flag",
     "alert.action.move_failed": "{colour} flag gezet — verplaatsen mislukt, staat nog in INBOX",
     "alert.action.flagged": "{colour} flag gezet (nog niet verplaatst)",
+    "alert.action.labelled": "Gmail-waarschuwingslabel gezet (geen ster)",
     "alert.action.logged": "alleen gelogd",
     "alert.domain_line": "🌐 domein `{domain}`{freemail} · contact: {history} eerder",
     "alert.freemail_tag": " · vrije mail",
