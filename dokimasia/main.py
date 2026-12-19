@@ -1511,7 +1511,10 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
         store.record_decision_evidence(uid, evidence)
     elif (not pilot or profile_decision is None) and _final_clean_for_checked(
             cfg, decision=decision, effective_apply_imap=effective_apply_imap,
-            inv_job_id=inv_job_id, send_notice=send_notice) and (
+            inv_job_id=inv_job_id, send_notice=send_notice,
+            lowered=lowered, model_verdict=verdict.verdict,
+            hard=bool(sig.get('hard') or sig.get('hard_hits')),
+            payment_changed=bool(payment.get('changed'))) and (
             not pilot or investigator_worker._profile_imap_blocked_reason(
                 store.db, cfg.imap.mailbox.strip().lower(), cfg, facts['from_addr'], message_id) is None):
         # #106: opt-in Checked marker on a FINAL clean verdict (Stage 2 would stamp it otherwise).
@@ -1893,19 +1896,37 @@ def _set_inbox_generation(cfg, store, uv):
     store.set_uidvalidity(cfg.imap.mailbox, uv)
 
 
-def _final_clean_for_checked(cfg, *, decision, effective_apply_imap: bool, inv_job_id, send_notice: bool) -> bool:
+def _final_clean_for_checked(cfg, *, decision, effective_apply_imap: bool, inv_job_id, send_notice: bool,
+                             lowered: bool = False, model_verdict: str = "", hard: bool = False,
+                             payment_changed: bool = False) -> bool:
     """#106: may Stage 1 stamp ``Dokimasia-Checked`` on this message right now?
 
     Only for a clean final verdict: IMAP writes allowed (not dark, not observe-only catch-up),
     no Stage 2 job queued (the worker stamps it when the final verdict lands), and no notice
     sent about this mail. ``skip_review`` bypass mail never reaches this point.
+
+    A clean verdict is either a plain ``none`` plan, or a soft Phase-1 review that the inline
+    flag investigation (``outcome == 'verlaagd'``) already lowered to level 0 without an alert.
+    The lowered path additionally requires the model itself to have said ``safe``, no hard
+    signal and no payment-account change, so a rule floor, a model warning or a payment risk can
+    never surface as Checked (defence in depth: the lowering producers refuse these too).
     """
     acts = getattr(cfg, "actions", None)
+    action = getattr(decision, "action", "")
+    lowered_clean = bool(
+        lowered
+        and action == "flag_only"
+        and getattr(decision, "level", None) == 0
+        and not getattr(decision, "alert", True)
+        and model_verdict == "safe"
+        and not hard
+        and not payment_changed
+    )
     return bool(
         getattr(acts, "mark_checked", False) is True
         and getattr(acts, "mode", "dark") != "dark"
         and effective_apply_imap
-        and getattr(decision, "action", "") == "none"
+        and (action == "none" or lowered_clean)
         and inv_job_id is None
         and not send_notice
     )
