@@ -857,6 +857,7 @@ STRINGS = {
     "alert.action.moved": "moved to **{folder}** + {colour} flag",
     "alert.action.move_failed": "{colour} flag set — move failed, still in INBOX",
     "alert.action.flagged": "{colour} flag set (not moved)",
+    "alert.action.labelled": "Gmail warning label applied (no star)",
     "alert.action.logged": "logged only",
     "alert.domain_line": "🌐 domain `{domain}`{freemail} · prior contact: {history}",
     "alert.freemail_tag": " · freemail",

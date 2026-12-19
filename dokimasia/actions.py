@@ -403,16 +403,18 @@ def apply_gmail_state_label(box, uid: int, level: int, opts: LabelOpts) -> bool:
         return False
     current_low = {lbl.lower() for lbl in _current_gmail_labels(box, uid)}
     stale = [lbl for lvl, lbl in opts.gmail_label_map if lvl != level and lbl.lower() in current_low]
-    if stale:
+    # Add-before-remove: keep the previous Dokimasia label intact if adding the new one fails.
+    try:
+        added = bool(box.add_gmail_labels(uid, [wanted]))
+    except Exception as exc:
+        log.info("uid=%s server rejected Gmail label (%s); continuing", uid, exc)
+        return False
+    if added and stale:
         try:
             box.remove_gmail_labels(uid, stale)
         except Exception as exc:
             log.debug("uid=%s ignoring X-GM-LABELS remove failure: %s", uid, exc)
-    try:
-        return bool(box.add_gmail_labels(uid, [wanted]))
-    except Exception as exc:
-        log.info("uid=%s server rejected Gmail label (%s); continuing", uid, exc)
-        return False
+    return added
 
 
 def clear_gmail_state_labels(box, uid: int, opts: LabelOpts, *, levels=(1, 2, 3)) -> bool:
@@ -790,6 +792,11 @@ def guarded_restore_and_unflag(
     src = (source_folder or "INBOX").strip() or "INBOX"
     if src.lower() in FORBIDDEN_AUTOMATIC_TARGETS or is_forbidden_folder(src, box=box):
         return {"restored": False, "unflagged": False, "reason": "forbidden_source"}
+    if src.upper() != "INBOX":
+        if src not in KNOWN_QUARANTINE_FOLDERS and not src.lower().startswith("ai "):
+            return {"restored": False, "unflagged": False, "reason": "not_quarantine_folder"}
+        if not message_id:
+            return {"restored": False, "unflagged": False, "reason": "missing_message_id"}
     unflag = clear_dokimasia_flag(
         box,
         uid,
@@ -803,18 +810,6 @@ def guarded_restore_and_unflag(
             "restored": False,
             "unflagged": bool(unflag.get("cleared")),
             "reason": unflag.get("reason", "ok"),
-        }
-    if src not in KNOWN_QUARANTINE_FOLDERS and not src.lower().startswith("ai "):
-        return {
-            "restored": False,
-            "unflagged": bool(unflag.get("cleared")),
-            "reason": "not_quarantine_folder",
-        }
-    if not message_id:
-        return {
-            "restored": False,
-            "unflagged": bool(unflag.get("cleared")),
-            "reason": "missing_message_id",
         }
     copied = bool(box.copy_to(uid, "INBOX", message_id))
     if not copied:
@@ -925,7 +920,11 @@ def alert_text(*, decision, facts: dict, verdict, done: dict, folder: str,
     else:
         headline = (f"{icon} **{(verdict.verdict or 'review').upper()}** "
                     f"({verdict.confidence:.0%}) — {verdict.category}")
-    if done.get("in_place"):
+    if done.get("gmail_labelled") and not done.get("flagged") and not done.get("moved") and (
+        done.get("in_place") or done.get("mode") != "move"
+    ):
+        action = i18n.t("alert.action.labelled", lang=active)
+    elif done.get("in_place"):
         action = i18n.t("alert.action.in_place", lang=active, colour=colour_lbl)
     elif done.get("moved"):
         action = i18n.t("alert.action.moved", lang=active, folder=folder, colour=colour_lbl)

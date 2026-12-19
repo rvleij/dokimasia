@@ -506,6 +506,10 @@ class CleanupScriptTest(unittest.TestCase):
                          (["Dokimasia-Phishing"], ["$DokimasiaPhishing"], "migrated"))
         self.assertEqual(plan([r"\Flagged", "$DokimasiaReview", "$DokimasiaPhishing"], migrate_legacy=True),
                          (["Dokimasia-Phishing"], ["$DokimasiaReview", "$DokimasiaPhishing"], "migrated"))
+        self.assertEqual(plan([r"\Flagged", "Dokimasia-Review", "$DokimasiaPhishing"], migrate_legacy=True),
+                         (["Dokimasia-Phishing"], ["Dokimasia-Review", "$DokimasiaPhishing"], "migrated"))
+        self.assertEqual(plan([r"\Flagged", "Dokimasia-Phishing", "$DokimasiaReview"], migrate_legacy=True),
+                         ([], ["$DokimasiaReview"], "migrated"))
         self.assertEqual(plan([r"\Flagged", "$MailFlagBit0", "Work", "$label1"]), ([], [], "clean"))
 
     def test_parse_fetch_with_modseq_between_uid_and_flags(self):
@@ -537,6 +541,56 @@ class CleanupScriptTest(unittest.TestCase):
         self.assertEqual(stores[0], ("STORE", "5", "+FLAGS.SILENT", "(Dokimasia-Review)"))
         self.assertEqual(stores[1], ("STORE", "5", "-FLAGS.SILENT", "(MGInv4 $DokimasiaReview)"))
         self.assertEqual(stats["updated"], 1)
+
+
+class PolishFixesTest(unittest.TestCase):
+    def test_apply_gmail_state_label_adds_before_removing_and_keeps_old_on_failure(self):
+        box = FakeBox(keywords=False, gmail=True, labels=["Dokimasia/Review", "Work"])
+        self.assertTrue(actions.apply_gmail_state_label(box, 1, 3, LabelOpts()))
+        self.assertEqual(box.ops, [("+L", "Dokimasia/Phishing"), ("-L", "Dokimasia/Review")])
+        self.assertEqual(sorted(box.labels), ["Dokimasia/Phishing", "Work"])
+
+        box_fail = FakeBox(keywords=False, gmail=True, labels=["Dokimasia/Review"])
+        box_fail.add_gmail_labels = mock.MagicMock(return_value=False)
+        self.assertFalse(actions.apply_gmail_state_label(box_fail, 1, 3, LabelOpts()))
+        self.assertEqual(box_fail.labels, ["Dokimasia/Review"])
+
+    def test_alert_text_labels_only_wording_all_languages(self):
+        from dokimasia.policy import Decision
+
+        verdict = SimpleNamespace(verdict="suspicious", confidence=0.85, category="phish", asks_for={})
+        facts = {"subject": "Test", "display_name": "A", "from_addr": "a@b.test", "registrable_domain": "b.test"}
+        decision = Decision("flag_and_move", True, "high", "orange", level=2)
+        expected = {
+            "en": "Gmail warning label applied (no star)",
+            "nl": "Gmail-waarschuwingslabel gezet (geen ster)",
+            "de": "Gmail-Warnlabel gesetzt (kein Stern)",
+        }
+        for done in (
+            {"mode": "flag_only", "flagged": False, "gmail_labelled": True, "moved": False, "in_place": False},
+            {"mode": "move", "flagged": False, "gmail_labelled": True, "moved": False, "in_place": True},
+        ):
+            for lang, phrase in expected.items():
+                with self.subTest(done=done, lang=lang):
+                    txt = actions.alert_text(decision=decision, facts=facts, verdict=verdict, done=done,
+                                             folder="AI Quarantine", lang=lang)
+                    self.assertIn(phrase, txt)
+
+    def test_guarded_restore_checks_preconditions_before_clearing(self):
+        box = FakeBox([r"\Flagged", "Dokimasia-Phishing"])
+        res1 = actions.guarded_restore_and_unflag(
+            box, 1, "<m@x>", "Random Folder", opts=label_opts(acts()), mark_checked_after_clear=True,
+        )
+        self.assertEqual(res1, {"restored": False, "unflagged": False, "reason": "not_quarantine_folder"})
+        self.assertIn("Dokimasia-Phishing", box.flags)
+        self.assertNotIn(CHECKED_KEYWORD, box.flags)
+
+        res2 = actions.guarded_restore_and_unflag(
+            box, 1, "", "AI Quarantine", opts=label_opts(acts()), mark_checked_after_clear=True,
+        )
+        self.assertEqual(res2, {"restored": False, "unflagged": False, "reason": "missing_message_id"})
+        self.assertIn("Dokimasia-Phishing", box.flags)
+        self.assertNotIn(CHECKED_KEYWORD, box.flags)
 
 
 if __name__ == "__main__":

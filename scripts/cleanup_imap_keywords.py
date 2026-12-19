@@ -46,6 +46,9 @@ _SEVERITY = {
     "$dokimasiareview": 1,
     "$dokimasiasuspicious": 2,
     "$dokimasiaphishing": 3,
+    "dokimasia-review": 1,
+    "dokimasia-suspicious": 2,
+    "dokimasia-phishing": 3,
 }
 _UID_RE = re.compile(rb"\bUID (\d+)\b", re.IGNORECASE)
 _FLAGS_RE = re.compile(rb"\bFLAGS \(([^)]*)\)", re.IGNORECASE)
@@ -58,7 +61,8 @@ def plan_changes(flags, *, migrate_legacy: bool = False) -> tuple[list[str], lis
     low = {t.lower() for t in toks}
     retired = [t for t in toks if RETIRED_RE.match(t)]
     legacy = [t for t in toks if t.lower() in LEGACY_TO_NEW]
-    has_state = bool(legacy) or bool(low & _NEW_STATE_LOW)
+    new_warnings = [t for t in toks if t.lower() in _NEW_STATE_LOW]
+    has_state = bool(legacy) or bool(new_warnings)
     flagged = "\\flagged" in low
     add: list[str] = []
     remove: list[str] = []
@@ -70,12 +74,14 @@ def plan_changes(flags, *, migrate_legacy: bool = False) -> tuple[list[str], lis
         else:
             status = "kept_sole_proof"
     if migrate_legacy and legacy:
-        has_new_warning = bool(low & _NEW_STATE_LOW)
-        if not has_new_warning:
-            top = max(legacy, key=lambda t: _SEVERITY.get(t.lower(), 0))
-            new = LEGACY_TO_NEW[top.lower()]
-            if new.lower() not in low:
-                add.append(new)
+        top_sev = max(_SEVERITY.get(t.lower(), 0) for t in (*legacy, *new_warnings))
+        target = actions.DOKIMASIA_KEYWORDS.get(top_sev, "")
+        if target and target.lower() not in low:
+            add.append(target)
+        # Keep only the highest-severity new warning keyword; drop lower ones and all legacy tokens.
+        for tok in new_warnings:
+            if target and tok.lower() != target.lower():
+                remove.append(tok)
         remove.extend(legacy)
         status = "migrated" if status in ("clean", "retired") else status
     return add, remove, status

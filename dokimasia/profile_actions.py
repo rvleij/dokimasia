@@ -343,6 +343,8 @@ def _run_flag(db, cur, box, cfg, a):
         return wanted <= values and colour_bits & wanted == colour_bits & values
     if recovering:
         verified = owns_flag(current)
+        # Recovery stays strictly read-only, so _settle_flag_state is skipped here;
+        # any leftover Dokimasia-Checked is harmless because warning keywords always win.
         return conclude('succeeded' if verified else 'uncertain', 'flag_verified' if verified else 'ack_unknown')
     if current & {x.lower() for x in (r'\Flagged', *ALL_BITS, mg_kw)}:
         return conclude('no_effect', 'existing_human_flag')
