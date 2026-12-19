@@ -1509,6 +1509,17 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
         )
         evidence['result'] = done
         store.record_decision_evidence(uid, evidence)
+    elif (not pilot or profile_decision is None) and _final_clean_for_checked(
+            cfg, decision=decision, effective_apply_imap=effective_apply_imap,
+            inv_job_id=inv_job_id, send_notice=send_notice) and (
+            not pilot or investigator_worker._profile_imap_blocked_reason(
+                store.db, cfg.imap.mailbox.strip().lower(), cfg, facts['from_addr'], message_id) is None):
+        # #106: opt-in Checked marker on a FINAL clean verdict (Stage 2 would stamp it otherwise).
+        checked = actions.mark_checked(box, uid, cfg.actions)
+        if checked:
+            done = dict(done or {}, checked=True)
+            evidence['result'] = done
+            store.record_decision_evidence(uid, evidence)
     if thread_keys:
         applied = any(h.startswith("eigen domein, wijkt af:") for h in sig["hits"])
         if applied or recent:
@@ -1880,6 +1891,24 @@ def _set_inbox_generation(cfg, store, uv):
         # unexpected generation must hold this pilot rather than lose history.
         raise RuntimeError('pilot INBOX generation changed; reconcile before intake')
     store.set_uidvalidity(cfg.imap.mailbox, uv)
+
+
+def _final_clean_for_checked(cfg, *, decision, effective_apply_imap: bool, inv_job_id, send_notice: bool) -> bool:
+    """#106: may Stage 1 stamp ``Dokimasia-Checked`` on this message right now?
+
+    Only for a clean final verdict: IMAP writes allowed (not dark, not observe-only catch-up),
+    no Stage 2 job queued (the worker stamps it when the final verdict lands), and no notice
+    sent about this mail. ``skip_review`` bypass mail never reaches this point.
+    """
+    acts = getattr(cfg, "actions", None)
+    return bool(
+        getattr(acts, "mark_checked", False) is True
+        and getattr(acts, "mode", "dark") != "dark"
+        and effective_apply_imap
+        and getattr(decision, "action", "") == "none"
+        and inv_job_id is None
+        and not send_notice
+    )
 
 
 def _profile_guard_live(cfg, store=None):

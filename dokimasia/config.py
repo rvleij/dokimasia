@@ -104,6 +104,91 @@ class ActionsCfg:
     mode: str = "dark"
     flag_review: bool = True
     thunderbird_labels: bool = False
+    # #112: Apple Mail colour bits ($MailFlagBit0..2). False keeps FairEmail/Thunderbird clean.
+    apple_mail_colours: bool = True
+    # #106: opt-in "Dokimasia-Checked" marker on final clean verdicts (never sets \Flagged).
+    mark_checked: bool = False
+    # Gmail X-GM-LABELS mirroring (only when the server advertises X-GM-EXT-1).
+    gmail_labels: bool = True
+    gmail_star_warnings: bool = True
+    gmail_label_prefix: str = "Dokimasia"
+    # Optional per-state overrides; empty means f"{gmail_label_prefix}/<State>".
+    gmail_label_checked: str = ""
+    gmail_label_review: str = ""
+    gmail_label_suspicious: str = ""
+    gmail_label_phishing: str = ""
+
+    def gmail_label_map(self) -> dict[int, str]:
+        """Resolved Gmail label per state level: 0=Checked, 1=Review, 2=Suspicious, 3=Phishing."""
+        prefix = (self.gmail_label_prefix or "Dokimasia").strip() or "Dokimasia"
+        return {
+            0: (self.gmail_label_checked or "").strip() or f"{prefix}/Checked",
+            1: (self.gmail_label_review or "").strip() or f"{prefix}/Review",
+            2: (self.gmail_label_suspicious or "").strip() or f"{prefix}/Suspicious",
+            3: (self.gmail_label_phishing or "").strip() or f"{prefix}/Phishing",
+        }
+
+
+_GMAIL_SYSTEM_LABELS = frozenset({
+    "\\inbox", "\\spam", "\\trash", "\\sent", "\\draft", "\\drafts", "\\junk",
+    "\\important", "\\starred", "\\all", "\\allmail",
+    "inbox", "spam", "trash", "sent", "draft", "drafts", "junk",
+})
+
+
+def _validate_gmail_label(key: str, value: str) -> str:
+    label = str(value or "").strip()
+    if not label:
+        raise ValueError(f"[actions].{key} must not be empty")
+    if len(label) > 225:
+        raise ValueError(f"[actions].{key} is too long")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in label):
+        raise ValueError(f"[actions].{key} must not contain control characters or CR/LF")
+    if label.startswith("\\") or label.lower() in _GMAIL_SYSTEM_LABELS:
+        raise ValueError(f"[actions].{key} must not name a Gmail system label: {label!r}")
+    if label.startswith("/") or label.endswith("/") or "//" in label:
+        raise ValueError(f"[actions].{key} has an empty label path segment: {label!r}")
+    return label
+
+
+def _bool_key(raw: dict, key: str, default: bool) -> bool:
+    value = raw.get(key, default)
+    if not isinstance(value, bool):
+        raise ValueError(f"[actions].{key} must be true or false, got {value!r}")
+    return value
+
+
+def _actions(raw: object, mode: str) -> ActionsCfg:
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ValueError("[actions] must be a table")
+    prefix_raw = raw.get("gmail_label_prefix", "Dokimasia")
+    if not isinstance(prefix_raw, str):
+        raise ValueError("[actions].gmail_label_prefix must be a string")
+    overrides: dict[str, str] = {}
+    for key in ("gmail_label_checked", "gmail_label_review", "gmail_label_suspicious", "gmail_label_phishing"):
+        if key in raw:
+            if not isinstance(raw[key], str):
+                raise ValueError(f"[actions].{key} must be a string")
+            overrides[key] = _validate_gmail_label(key, raw[key])
+    cfg = ActionsCfg(
+        mode=mode,
+        flag_review=bool(raw.get("flag_review", True)),
+        thunderbird_labels=bool(raw.get("thunderbird_labels", False)),
+        apple_mail_colours=_bool_key(raw, "apple_mail_colours", True),
+        mark_checked=_bool_key(raw, "mark_checked", False),
+        gmail_labels=_bool_key(raw, "gmail_labels", True),
+        gmail_star_warnings=_bool_key(raw, "gmail_star_warnings", True),
+        gmail_label_prefix=_validate_gmail_label("gmail_label_prefix", prefix_raw),
+        **overrides,
+    )
+    resolved = cfg.gmail_label_map()
+    for level, label in resolved.items():
+        _validate_gmail_label(f"gmail label for state {level}", label)
+    if len({lbl.lower() for lbl in resolved.values()}) != len(resolved):
+        raise ValueError("[actions] Gmail labels for Checked/Review/Suspicious/Phishing must be distinct")
+    return cfg
 
 
 @dataclasses.dataclass(frozen=True)
@@ -332,11 +417,7 @@ def load_config(path: str | pathlib.Path) -> Config:
         delivery=DeliveryCfg(matrix_dm=(data.get("delivery") or {}).get("matrix_dm", "")),
         llm=_llm(data.get("llm")),
         limits=_limits(data.get("limits")),
-        actions=ActionsCfg(
-            mode=mode,
-            flag_review=bool(actions_raw.get("flag_review", True)),
-            thunderbird_labels=bool(actions_raw.get("thunderbird_labels", False)),
-        ),
+        actions=_actions(actions_raw, mode),
         bills=BillsCfg(**{k: tuple(v) if isinstance(v, list) else v
                           for k, v in (data.get("bills") or {}).items()
                           if k in BillsCfg.__dataclass_fields__}),

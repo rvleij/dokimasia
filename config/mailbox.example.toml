@@ -57,8 +57,26 @@ max_tokens = 2000
 # Safe rollout ramp: start in "dark" (observe-only), then "flag_only", then "move".
 mode = "dark"
 flag_review = true
-# Opt-in: also write Thunderbird $label1/$label2/$label4 tags alongside Apple Mail colors and $Dokimasia* keywords.
+# Every Dokimasia state is one IMAP keyword: Dokimasia-Review / Dokimasia-Suspicious /
+# Dokimasia-Phishing (warnings, always with \Flagged) and the opt-in Dokimasia-Checked (never flagged).
+# Opt-in: also write Thunderbird $label1/$label2/$label4 tags (FairEmail shows these as localized labels).
 thunderbird_labels = false
+# Apple Mail colour bits ($MailFlagBit0/1/2) so the flag shows yellow/orange/red. Some clients
+# (e.g. FairEmail) show these raw keywords; set false to write only \Flagged + Dokimasia-* keywords.
+apple_mail_colours = true
+# Opt-in (#106): tag mail Dokimasia judged clean as Dokimasia-Checked once the verdict is final.
+# Useful for family members who never see the Portal/Matrix. Never sets \Flagged or \Seen.
+mark_checked = false
+# Gmail (X-GM-EXT-1): mirror the state as a Gmail label (default "Dokimasia/Review", ...).
+gmail_labels = true
+# Gmail: also star warnings. false = labels-only warnings (no star; the label is the signal).
+gmail_star_warnings = true
+gmail_label_prefix = "Dokimasia"
+# Optional per-state Gmail label overrides (full label paths), e.g. localized:
+# gmail_label_checked = "Dokimasia/Gecontroleerd"
+# gmail_label_review = "Dokimasia/Controleren"
+# gmail_label_suspicious = "Dokimasia/Verdacht"
+# gmail_label_phishing = "Dokimasia/Phishing"
 
 [limits]
 # First-start automatic INBOX catch-up window (days; 0 = live-only from current tip; older mail prompts in Portal).

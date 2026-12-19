@@ -389,18 +389,18 @@ class GenericImapProviderTests(unittest.TestCase):
         self.assertTrue(done_l2["flagged"])
         self.assertFalse(done_l2["moved"])
         self.assertIn("$MailFlagBit0", conn.flags[101])
-        self.assertIn("$DokimasiaSuspicious", conn.flags[101])
+        self.assertIn("Dokimasia-Suspicious", conn.flags[101])
         self.assertIn(r"\Flagged", conn.flags[101])
         self.assertNotIn(r"\Seen", conn.flags[101])
 
-        # Level 3 phishing quarantines out of INBOX and applies $DokimasiaPhishing
+        # Level 3 phishing quarantines out of INBOX and applies Dokimasia-Phishing
         conn.flags[101] = set()
         dec_l3 = policy.Decision(action="flag_and_move", colour="red", level=3, kind="high", reasons=("phishing",))
         done_l3 = actions.apply_decision(cfg=self._make_cfg("move"), uid=101, message_id="<m101@example.test>", decision=dec_l3, box=box)
         self.assertTrue(done_l3["flagged"])
         self.assertTrue(done_l3["copied"])
         self.assertTrue(done_l3["moved"])
-        self.assertIn("$DokimasiaPhishing", conn.flags[101])
+        self.assertIn("Dokimasia-Phishing", conn.flags[101])
         self.assertIn(r"\Flagged", conn.flags[101])
         self.assertNotIn(r"\Seen", conn.flags[101])
 

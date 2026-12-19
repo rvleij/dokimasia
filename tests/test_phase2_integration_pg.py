@@ -243,9 +243,9 @@ class Phase2OpsAndSafetyUnitTests(unittest.TestCase):
         mb.supports_custom_keywords = True
         res = investigator_worker._apply_flag_condstore(mb, 201, "red", 9, 42)
         self.assertEqual(res, "modified")
-        # Red flag in actions.FLAG_COLOURS is () -> \Flagged + $DokimasiaPhishing + MGInv9
+        # Red flag in actions.FLAG_COLOURS is () -> \Flagged + Dokimasia-Phishing (#112: no MGInv<id>)
         conn.uid.assert_called_once_with(
-            "STORE", "201", "(UNCHANGEDSINCE 42) +FLAGS.SILENT", "(\\Flagged $DokimasiaPhishing MGInv9)",
+            "STORE", "201", "(UNCHANGEDSINCE 42) +FLAGS.SILENT", "(\\Flagged Dokimasia-Phishing)",
         )
 
         # 3. Real imap_client.Mailbox.profile_unflag exercises 3-arg STORE -FLAGS.SILENT & MODIFIED.
@@ -482,6 +482,79 @@ class Phase2IntegrationPgTests(DecisionFixture, unittest.TestCase):
         self.assertEqual(self._alert_count(), 0)
         ev = self._evidence(102)
         self.assertEqual(ev["investigator"]["outcome"], "soft_clear")
+        # #106 default: no Checked marker unless opted in.
+        self.assertNotIn("Dokimasia-Checked", box.current_flags(102))
+
+    def test_soft_clear_stamps_checked_when_opted_in(self):
+        self.cfg = replace(self.cfg, actions=replace(self.cfg.actions, mark_checked=True))
+        raw = _make_mail(
+            112,
+            sender="Alice Support <alice@supplier.example>",
+            subject="Re: Question about quote",
+            message_id="<p2-112@supplier.example>",
+            refs="<sent-root-2@example.org>",
+            body="Thanks for asking — here are the requested details.",
+        )
+        box = _RealProtocolBox({112: raw}, uidvalidity=777)
+        self.store.set_uidvalidity(self.mailbox, 777)
+        with patch.object(classify, "call", return_value=_verdict(
+                verdict="review", confidence=0.72, reasons=["First-time sender reply"])), \
+             patch.object(classify, "api_key_from_env", return_value="test-key"):
+            main.process_uid(self.cfg, self.store, box, 112, dry_run=False, investigator_wake=threading.Event())
+        # Stage 2 pending: Stage 1 never stamps Checked.
+        self.assertNotIn("Dokimasia-Checked", box.current_flags(112))
+        job = investigator_worker.claim_next_job(self.store.db, self.mailbox)
+        self.assertIsNotNone(job)
+        turns = [{
+            "action": "final", "verdict": "safe", "confidence": 0.95, "pivot_detected": False,
+            "solicitation_verified": True, "summary": "Direct reply to user's own Sent email.",
+            "reasoning": ["Matched Sent root Message-ID"], "evidence_refs": ["sent:<sent-root-2@example.org>"],
+        }]
+        fake_thread_items = [{
+            "direction": "outbound", "folder": "Sent", "message_id": "<sent-root-2@example.org>",
+            "from_addr": "user@example.org", "to_addrs": ["alice@supplier.example"],
+            "subject": "Question about quote", "excerpt": "Could you send me the quote?",
+        }]
+        with patch("dokimasia.imap_context.fetch_thread_context", return_value=fake_thread_items):
+            res = investigator_worker.process_one_job(
+                self.store.db, self.cfg, box, job, store=self.store, transport=lambda _m, _c: turns.pop(0),
+            )
+        self.assertEqual(res["outcome"], "soft_clear")
+        drained = investigator_worker.drain_outbox(self.store, self.cfg, box)
+        self.assertEqual(drained[0]["outcome"], "soft_clear")
+        flags = box.current_flags(112)
+        self.assertIn("Dokimasia-Checked", flags)
+        self.assertNotIn("\\Flagged", flags)
+        self.assertNotIn("\\Seen", flags)
+        ev = self._evidence(112)
+        self.assertTrue(ev["investigator"]["checked"])
+
+    def test_no_change_sweep_stamps_checked_once(self):
+        self.cfg = replace(self.cfg, actions=replace(self.cfg.actions, mark_checked=True))
+        raw = _make_mail(113, message_id="<p2-113@supplier.example>")
+        box = _RealProtocolBox({113: raw}, uidvalidity=777)
+        job_id = self.query(
+            """INSERT INTO dokimasia.investigator_job
+               (mailbox, uidvalidity, uid, message_id, phase1_level, phase1_verdict, status, finished_at)
+               VALUES (%s, 777, 113, '<p2-113@supplier.example>', 0, 'safe', 'completed', now())
+               RETURNING job_id""",
+            (self.mailbox,),
+        )[0][0]
+        self.query(
+            """INSERT INTO dokimasia.investigator_trace (job_id, mailbox, verdict, contract_outcome)
+               VALUES (%s, %s, 'safe', 'no_change')""",
+            (job_id, self.mailbox),
+        )
+        res = investigator_worker.apply_checked_for_clean_jobs(self.store, self.cfg, box)
+        self.assertEqual(res, [{"job_id": job_id, "detail": "checked"}])
+        self.assertIn("Dokimasia-Checked", box.current_flags(113))
+        marker = self.query("SELECT payload->>'checked_marker' FROM dokimasia.investigator_job WHERE job_id = %s",
+                            (job_id,))[0][0]
+        self.assertEqual(marker, "checked")
+        self.assertEqual(investigator_worker.apply_checked_for_clean_jobs(self.store, self.cfg, box), [])
+        # Disabled config never sweeps.
+        self.cfg = replace(self.cfg, actions=replace(self.cfg.actions, mark_checked=False))
+        self.assertEqual(investigator_worker.apply_checked_for_clean_jobs(self.store, self.cfg, box), [])
 
     def test_drain_outbox_preserves_human_flag_seen_fallback_and_condstore_modified(self):
         raw_flagged = _make_mail(103, message_id="<p2-103@supplier.example>")
@@ -792,7 +865,7 @@ class Phase2IntegrationPgTests(DecisionFixture, unittest.TestCase):
 
             self.assertIn(r"\Flagged", box.current_flags(120))
             self.assertIn("$MailFlagBit0", box.current_flags(120))
-            self.assertIn("$DokimasiaSuspicious", box.current_flags(120))
+            self.assertIn("Dokimasia-Suspicious", box.current_flags(120))
             self.assertEqual(box.copy_calls, [])
             self.assertEqual(
                 self.query("SELECT source_folder, status FROM dokimasia.decision WHERE mailbox = %s AND source_id = '777:120'", (self.mailbox,)),
@@ -834,17 +907,17 @@ class Phase2IntegrationPgTests(DecisionFixture, unittest.TestCase):
         self.assertEqual(len(drained), 1)
         self.assertEqual(drained[0]["status"], "applied")
         self.assertEqual(drained[0]["detail"], "moved:AI Quarantine")
-        # Stale orange bit and $DokimasiaSuspicious removed using bumped MODSEQ; red + $DokimasiaPhishing present!
+        # Stale orange bit and Dokimasia-Suspicious removed using bumped MODSEQ; red + Dokimasia-Phishing present!
         self.assertEqual(len(box.profile_flag_calls), 1)
         self.assertEqual(box.profile_flag_calls[0][1], 50)
         self.assertEqual(len(box.profile_unflag_calls), 1)
         self.assertEqual(box.profile_unflag_calls[0][1], 51)
-        self.assertEqual(set(box.profile_unflag_calls[0][2]), {"$MailFlagBit0", "$DokimasiaSuspicious"})
+        self.assertEqual(set(box.profile_unflag_calls[0][2]), {"$MailFlagBit0", "Dokimasia-Suspicious"})
         final_flags = set(box.current_flags(120))
         self.assertIn(r"\Flagged", final_flags)
-        self.assertIn("$DokimasiaPhishing", final_flags)
+        self.assertIn("Dokimasia-Phishing", final_flags)
         self.assertNotIn("$MailFlagBit0", final_flags)
-        self.assertNotIn("$DokimasiaSuspicious", final_flags)
+        self.assertNotIn("Dokimasia-Suspicious", final_flags)
         self.assertEqual(box.copy_calls, [(120, "AI Quarantine", "<p2-120@evil-79.example>")])
         self.assertEqual(box.expunge_calls, [120])
         ev = self._evidence(120)
@@ -905,7 +978,7 @@ class Phase2IntegrationPgTests(DecisionFixture, unittest.TestCase):
         self.assertEqual(box.copy_calls, [])
         self.assertEqual(box.expunge_calls, [])
         final_flags = set(box.current_flags(121))
-        self.assertIn("$DokimasiaPhishing", final_flags)
+        self.assertIn("Dokimasia-Phishing", final_flags)
         self.assertNotIn("$MailFlagBit0", final_flags)
         self.assertNotIn("$DokimasiaSuspicious", final_flags)
         self.assertEqual(
@@ -1071,7 +1144,7 @@ class Phase2IntegrationPgTests(DecisionFixture, unittest.TestCase):
         self.assertEqual(box.copy_calls, [(126, "AI Quarantine", "<p2-126@nocondstore.example>")])
         self.assertEqual(box.expunge_calls, [126])
         final_flags = set(box.current_flags(126))
-        self.assertIn("$DokimasiaPhishing", final_flags)
+        self.assertIn("Dokimasia-Phishing", final_flags)
         self.assertNotIn("$MailFlagBit0", final_flags)
         self.assertNotIn("$DokimasiaSuspicious", final_flags)
 

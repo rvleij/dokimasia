@@ -8,6 +8,7 @@ that our message is the only one flagged \\Deleted.
 """
 from __future__ import annotations
 
+import base64
 import contextlib
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -84,6 +85,96 @@ def _unquote_wire_mailbox(raw_name: str, *, is_literal: bool = False) -> str:
     return name
 
 
+def _imap_utf7_encode(text: str) -> str:
+    """Encode text as IMAP modified UTF-7 (RFC 3501 §5.1.3)."""
+    out: list[str] = []
+    pending: list[str] = []
+
+    def flush() -> None:
+        if pending:
+            raw = "".join(pending).encode("utf-16-be")
+            b64 = base64.b64encode(raw).decode("ascii").rstrip("=").replace("/", ",")
+            out.append("&" + b64 + "-")
+            pending.clear()
+
+    for ch in text:
+        if 0x20 <= ord(ch) <= 0x7E:
+            flush()
+            out.append("&-" if ch == "&" else ch)
+        else:
+            pending.append(ch)
+    flush()
+    return "".join(out)
+
+
+def _imap_utf7_decode(text: str) -> str:
+    """Decode IMAP modified UTF-7; returns the input unchanged when it is malformed."""
+    out: list[str] = []
+    i = 0
+    try:
+        while i < len(text):
+            ch = text[i]
+            if ch != "&":
+                out.append(ch)
+                i += 1
+                continue
+            end = text.index("-", i + 1)
+            chunk = text[i + 1:end]
+            if not chunk:
+                out.append("&")
+            else:
+                b64 = chunk.replace(",", "/")
+                b64 += "=" * (-len(b64) % 4)
+                out.append(base64.b64decode(b64, validate=True).decode("utf-16-be"))
+            i = end + 1
+    except (ValueError, UnicodeDecodeError):
+        return text
+    return "".join(out)
+
+
+def encode_gmail_label(label: str) -> str:
+    """Quote a Gmail label for ``X-GM-LABELS``: modified UTF-7, then ``\\``/``\"`` escaped."""
+    wire = _imap_utf7_encode(str(label or ""))
+    escaped = wire.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+_GM_LABELS_RE = re.compile(rb"X-GM-LABELS \(")
+
+
+def _parse_gmail_labels(raw: bytes) -> list[str]:
+    """Parse the parenthesised ``X-GM-LABELS (...)`` list from a FETCH response line."""
+    m = _GM_LABELS_RE.search(raw)
+    if not m:
+        return []
+    text = raw[m.end():].decode("ascii", "ignore")
+    labels: list[str] = []
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == ")":
+            break
+        if ch.isspace():
+            i += 1
+            continue
+        if ch == '"':
+            i += 1
+            buf: list[str] = []
+            while i < len(text) and text[i] != '"':
+                if text[i] == "\\" and i + 1 < len(text):
+                    i += 1
+                buf.append(text[i])
+                i += 1
+            i += 1
+            labels.append(_imap_utf7_decode("".join(buf)))
+            continue
+        start = i
+        while i < len(text) and not text[i].isspace() and text[i] != ")":
+            i += 1
+        labels.append(_imap_utf7_decode(text[start:i]))
+    return labels
+
+
 def _wire_segments(folder: str) -> list[str]:
     raw = (folder or "").strip().strip('"').strip()
     if not raw:
@@ -150,6 +241,7 @@ class Mailbox:
         self.conn: imaplib.IMAP4_SSL | None = None
         self.selected: str | None = None
         self.supports_custom_keywords: bool = True
+        self.supports_gmail_labels: bool = False
         self._subscribed_folders: set[str] = set()
         self._listed_folders_cache: tuple[object, tuple[tuple[frozenset[str], str], ...]] | None = None
         self._special_use_cache: tuple[object, dict[str, str]] | None = None
@@ -170,6 +262,7 @@ class Mailbox:
             if len(views) != 1:
                 raise RuntimeError('authenticated IMAP CAPABILITY ambiguous')
             self.conn.capabilities = tuple(sorted(views.pop()))
+            self.supports_gmail_labels = "X-GM-EXT-1" in self.conn.capabilities
         except Exception:
             self.close()
             raise
@@ -195,6 +288,7 @@ class Mailbox:
         self.conn = None
         self.selected = None
         self.supports_custom_keywords = True
+        self.supports_gmail_labels = False
         self._subscribed_folders = set()
         self._listed_folders_cache = None
         self._special_use_cache = None
@@ -616,6 +710,42 @@ class Mailbox:
     def remove_flag(self, uid: int, flag: str) -> bool:
         typ, _ = self.conn.uid("STORE", str(uid), "-FLAGS", f"({flag})")
         return typ == "OK"
+
+    # --- Gmail labels (X-GM-EXT-1) --------------------------------------
+    def current_gmail_labels(self, uid: int) -> list[str]:
+        r"""Read Gmail labels via `UID FETCH (X-GM-LABELS)` — metadata only, never sets `\Seen`."""
+        if not getattr(self, "supports_gmail_labels", False) or self.conn is None:
+            return []
+        try:
+            typ, data = self.conn.uid("FETCH", str(int(uid)), "(X-GM-LABELS)")
+        except Exception as exc:
+            log.debug("uid=%s X-GM-LABELS fetch failed: %s", uid, exc)
+            return []
+        if typ != "OK" or not data:
+            return []
+        for item in data:
+            raw = item[0] if isinstance(item, tuple) and item else item
+            if isinstance(raw, str):
+                raw = raw.encode("ascii", "ignore")
+            if isinstance(raw, bytes) and b"X-GM-LABELS" in raw:
+                return _parse_gmail_labels(raw)
+        return []
+
+    def _store_gmail_labels(self, uid: int, op: str, labels) -> bool:
+        wanted = [str(lbl) for lbl in (labels or ()) if str(lbl or "").strip()]
+        if not wanted or not getattr(self, "supports_gmail_labels", False) or self.conn is None:
+            return False
+        payload = "(" + " ".join(encode_gmail_label(lbl) for lbl in wanted) + ")"
+        typ, _ = self.conn.uid("STORE", str(int(uid)), f"{op}X-GM-LABELS.SILENT", payload)
+        return typ == "OK"
+
+    def add_gmail_labels(self, uid: int, labels) -> bool:
+        """Add Gmail labels (`+X-GM-LABELS.SILENT`); no-op returning False without X-GM-EXT-1."""
+        return self._store_gmail_labels(uid, "+", labels)
+
+    def remove_gmail_labels(self, uid: int, labels) -> bool:
+        """Remove Gmail labels (`-X-GM-LABELS.SILENT`); no-op returning False without X-GM-EXT-1."""
+        return self._store_gmail_labels(uid, "-", labels)
 
     def profile_probe(self, folder: str, validity: int, uid: int, *, readonly: bool):
         """Read an exact P1 target, without setting Seen or guessing tagged UID identity."""

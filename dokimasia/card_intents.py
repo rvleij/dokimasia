@@ -254,6 +254,7 @@ def _effect(
             conn, box, row,
             review_folder=review_folder,
             thunderbird_labels=thunderbird_labels,
+            cfg=cfg,
         )
     if row["action"] == "deep_investigate":
         return _deep_investigate(
@@ -603,9 +604,19 @@ def _unflag_restore(
     *,
     review_folder: str = "",
     thunderbird_labels: bool = False,
+    cfg=None,
 ) -> str:
-    """Restore a confirmed-legitimate mail from quarantine to INBOX and clear Dokimasia-owned flags."""
-    from .actions import guarded_restore_and_unflag
+    """Restore a confirmed-legitimate mail from quarantine to INBOX and clear Dokimasia-owned flags.
+
+    With ``[actions].mark_checked`` (and not ``dark``), the warning is swapped for ``Dokimasia-Checked``.
+    """
+    from .actions import guarded_restore_and_unflag, label_opts
+
+    opts = label_opts(cfg, thunderbird_labels=bool(thunderbird_labels)) if cfg is not None else None
+    mark_after = bool(
+        opts is not None and opts.mark_checked
+        and getattr(getattr(cfg, "actions", None), "mode", "dark") != "dark"
+    )
 
     mid = (row.get("mid") or "").strip()
     source = (row.get("source_folder") or "").strip() or "INBOX"
@@ -675,6 +686,8 @@ def _unflag_restore(
         found_folder,
         thunderbird_labels=thunderbird_labels,
         ledger_owned=ledger_owned,
+        opts=opts,
+        mark_checked_after_clear=mark_after,
     )
     if res.get("restored"):
         _stamp(conn, row, "restored_unflagged" if res.get("unflagged") else "restored")
