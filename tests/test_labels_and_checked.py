@@ -299,6 +299,7 @@ class FinalCleanGateTest(unittest.TestCase):
         self.assertFalse(self.ok(**dict(base, model_verdict="review")))  # model itself warned
         self.assertFalse(self.ok(**dict(base, model_verdict="")))
         self.assertFalse(self.ok(**dict(base, hard=True)))               # hard floors never Checked
+        self.assertFalse(self.ok(**dict(base, payment_changed=True)))    # payment risk never Checked
         self.assertFalse(self.ok(**dict(base, decision=SimpleNamespace(
             action="flag_only", level=1, alert=False, colour="yellow"))))
         self.assertFalse(self.ok(**dict(base, decision=SimpleNamespace(

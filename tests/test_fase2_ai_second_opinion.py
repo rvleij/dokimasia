@@ -307,7 +307,7 @@ class InlineLoweredCheckedPilotPgTests(DecisionFixture, unittest.TestCase):
             "INSERT INTO profile_action_policy(mailbox,mode,actor,reason) VALUES(%s,'flag_only','TEST','TEST')",
             (self.MAILBOX,),
         )
-        self.addCleanup(self.query, "UPDATE profile_scope SET active=false WHERE mailbox=%s", (self.MAILBOX,))
+        self.addCleanup(self._drop_pilot_rows)
         cfg = config(self.MAILBOX)
         self.cfg = replace(cfg, escalation=replace(cfg.escalation, enabled=False),
                            actions=replace(cfg.actions, mark_checked=True))
@@ -316,6 +316,11 @@ class InlineLoweredCheckedPilotPgTests(DecisionFixture, unittest.TestCase):
             "summary": "Normale bestelbevestiging; verborgen tekst is een preheader.",
             "reasoning": ["DKIM en DMARC pass", "Negatieve Rspamd-score", "Geen verzoeken"],
         }
+
+    def _drop_pilot_rows(self):
+        self.query("TRUNCATE profile_action_policy, profile_action_outbox, profile_decision_source "
+                   "RESTART IDENTITY CASCADE")
+        self.query("UPDATE profile_scope SET active=false WHERE mailbox=%s", (self.MAILBOX,))
 
     def _run(self, uid, *, verdict, second_opinion):
         from dokimasia import main as main_mod
