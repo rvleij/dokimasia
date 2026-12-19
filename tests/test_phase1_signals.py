@@ -321,6 +321,184 @@ class PersonalIdentityAndLookalikeSignalTests(unittest.TestCase):
         )
         self.assertNotIn("personal_display_impersonation", sig_sib["signal_codes"])
 
+    def test_personal_display_impersonation_skips_mature_two_way_dmarc_pass_and_preserves_guards(self):
+        collisions = [
+            {"addr": "alex.jansen@corp.example", "registrable_domain": "corp.example"}
+        ]
+        gmail_msg = _make_email(
+            from_hdr="Alex Jansen <alex.jansen@gmail.com>",
+            auth="spf=pass; dkim=pass; dmarc=pass",
+        )
+
+        # 1. Mature two-way freemail sender with empty stored display name (header-harvested) + DMARC=pass -> skip.
+        ctx_empty_dn = {
+            "maturity_tier": "mature_two_way",
+            "display_name_norm": "alex jansen",
+            "sender_display_name_norm": "",
+            "sender_in_junk": 0,
+            "display_name_collisions": collisions,
+        }
+        sig_ok = S.rule_signals(
+            gmail_msg, authserv=AUTH_SERV, history_hits=2, sent_to=3, identity_ctx=ctx_empty_dn,
+        )
+        self.assertNotIn("personal_display_impersonation", sig_ok["signal_codes"])
+        self.assertEqual(sig_ok["floor"], "safe")
+        self.assertFalse(sig_ok["hard"])
+
+        # 2. Mature two-way sender with matching stored display name -> skip (even when display_name_norm omitted).
+        ctx_match_dn = {
+            "maturity_tier": "mature_two_way",
+            "sender_display_name_norm": "alex jansen",
+            "sender_in_junk": 0,
+            "display_name_collisions": collisions,
+        }
+        sig_match = S.rule_signals(
+            gmail_msg, authserv=AUTH_SERV, history_hits=2, sent_to=3, identity_ctx=ctx_match_dn,
+        )
+        self.assertNotIn("personal_display_impersonation", sig_match["signal_codes"])
+        self.assertEqual(sig_match["floor"], "safe")
+
+        # 3. Safety invariant: DMARC fail on mature two-way freemail stays HARD suspicious.
+        gmail_fail = _make_email(
+            from_hdr="Alex Jansen <alex.jansen@gmail.com>",
+            auth="spf=fail; dkim=none; dmarc=fail",
+        )
+        sig_dmarc_fail = S.rule_signals(
+            gmail_fail, authserv=AUTH_SERV, history_hits=2, sent_to=3, identity_ctx=ctx_empty_dn,
+        )
+        self.assertIn("personal_display_impersonation", sig_dmarc_fail["signal_codes"])
+        self.assertEqual(sig_dmarc_fail["floor"], "suspicious")
+        self.assertTrue(sig_dmarc_fail["hard"])
+
+        # 4. Safety invariant: Compromised mature contact switching display name to another contact stays HARD suspicious.
+        ctx_switched_dn = {
+            "maturity_tier": "mature_two_way",
+            "display_name_norm": "alex jansen",
+            "sender_display_name_norm": "bob smith",
+            "sender_in_junk": 0,
+            "display_name_collisions": collisions,
+        }
+        sig_switched = S.rule_signals(
+            gmail_msg, authserv=AUTH_SERV, history_hits=2, sent_to=3, identity_ctx=ctx_switched_dn,
+        )
+        self.assertIn("personal_display_impersonation", sig_switched["signal_codes"])
+        self.assertEqual(sig_switched["floor"], "suspicious")
+        self.assertTrue(sig_switched["hard"])
+
+        # 5. Safety invariant: Prior junk history (identity_ctx.sender_in_junk or relation.in_junk) stays HARD suspicious.
+        sig_junk_ctx = S.rule_signals(
+            gmail_msg,
+            authserv=AUTH_SERV,
+            history_hits=2,
+            sent_to=3,
+            identity_ctx=dict(ctx_empty_dn, sender_in_junk=1),
+        )
+        self.assertIn("personal_display_impersonation", sig_junk_ctx["signal_codes"])
+        self.assertEqual(sig_junk_ctx["floor"], "suspicious")
+        self.assertTrue(sig_junk_ctx["hard"])
+
+        sig_junk_rel = S.rule_signals(
+            gmail_msg,
+            authserv=AUTH_SERV,
+            history_hits=2,
+            sent_to=3,
+            relation={"in_n": 2, "out_n": 3, "in_junk": 1},
+            identity_ctx=ctx_empty_dn,
+        )
+        self.assertIn("personal_display_impersonation", sig_junk_rel["signal_codes"])
+        self.assertEqual(sig_junk_rel["floor"], "suspicious")
+        self.assertTrue(sig_junk_rel["hard"])
+
+        # 6. Safety invariant: Human-blocked mature contact (via relation OR identity_ctx with relation=None, in_junk=0)
+        #    MUST still fire HARD suspicious personal_display_impersonation.
+        sig_blocked_rel = S.rule_signals(
+            gmail_msg,
+            authserv=AUTH_SERV,
+            history_hits=2,
+            sent_to=3,
+            relation={"kind": "geblokkeerd", "kind_source": "human", "in_n": 2, "out_n": 3, "in_junk": 0},
+            identity_ctx=ctx_empty_dn,
+        )
+        self.assertIn("personal_display_impersonation", sig_blocked_rel["signal_codes"])
+        self.assertEqual(sig_blocked_rel["floor"], "suspicious")
+        self.assertTrue(sig_blocked_rel["hard"])
+
+        sig_blocked_ctx = S.rule_signals(
+            gmail_msg,
+            authserv=AUTH_SERV,
+            history_hits=2,
+            sent_to=3,
+            relation=None,
+            identity_ctx=dict(ctx_empty_dn, sender_human_blocked=True),
+        )
+        self.assertIn("personal_display_impersonation", sig_blocked_ctx["signal_codes"])
+        self.assertEqual(sig_blocked_ctx["floor"], "suspicious")
+        self.assertTrue(sig_blocked_ctx["hard"])
+
+        # 7. Safety invariant: Duplicate From: headers, multi-address From:, misaligned header.from=,
+        #    and comment-smuggled dmarc=pass MUST fail closed and stay HARD suspicious.
+        dup_from = F.parse_message(
+            f"From: Alex Jansen <alex.jansen@gmail.com>\r\n"
+            f"From: Alex Jansen <attacker@evil.example>\r\n"
+            f"To: recipient@org.example\r\n"
+            f"Subject: Hello\r\n"
+            f"Message-ID: <dup-from@gmail.com>\r\n"
+            f"Authentication-Results: {AUTH_SERV}; spf=pass; dkim=pass; dmarc=pass\r\n"
+            f"\r\nHello\r\n".encode()
+        )
+        sig_dup = S.rule_signals(
+            dup_from, authserv=AUTH_SERV, history_hits=2, sent_to=3, identity_ctx=ctx_empty_dn,
+        )
+        self.assertIn("personal_display_impersonation", sig_dup["signal_codes"])
+        self.assertEqual(sig_dup["floor"], "suspicious")
+        self.assertTrue(sig_dup["hard"])
+
+        multi_from = _make_email(
+            from_hdr="Alex Jansen <alex.jansen@gmail.com>, <attacker@evil.example>",
+            auth="spf=pass; dkim=pass; dmarc=pass",
+        )
+        sig_multi = S.rule_signals(
+            multi_from, authserv=AUTH_SERV, history_hits=2, sent_to=3, identity_ctx=ctx_empty_dn,
+        )
+        self.assertIn("personal_display_impersonation", sig_multi["signal_codes"])
+        self.assertEqual(sig_multi["floor"], "suspicious")
+        self.assertTrue(sig_multi["hard"])
+
+        misaligned_hf = _make_email(
+            from_hdr="Alex Jansen <alex.jansen@gmail.com>",
+            auth="spf=pass; dkim=pass; dmarc=pass header.from=evil.example",
+        )
+        sig_misaligned = S.rule_signals(
+            misaligned_hf, authserv=AUTH_SERV, history_hits=2, sent_to=3, identity_ctx=ctx_empty_dn,
+        )
+        self.assertIn("personal_display_impersonation", sig_misaligned["signal_codes"])
+        self.assertEqual(sig_misaligned["floor"], "suspicious")
+        self.assertTrue(sig_misaligned["hard"])
+
+        smuggled_ar = _make_email(
+            from_hdr="Alex Jansen <alex.jansen@gmail.com>",
+            auth='spf=none (comment ; dmarc=pass); dmarc=none',
+        )
+        sig_smuggled = S.rule_signals(
+            smuggled_ar, authserv=AUTH_SERV, history_hits=2, sent_to=3, identity_ctx=ctx_empty_dn,
+        )
+        self.assertIn("personal_display_impersonation", sig_smuggled["signal_codes"])
+        self.assertEqual(sig_smuggled["floor"], "suspicious")
+        self.assertTrue(sig_smuggled["hard"])
+
+        # 8. Safety invariant: Non-mature tiers on freemail still raise HARD suspicious.
+        for tier in ("cold", "inbound_only", "fresh_two_way", "dormant"):
+            sig_tier = S.rule_signals(
+                gmail_msg,
+                authserv=AUTH_SERV,
+                history_hits=1,
+                sent_to=1,
+                identity_ctx=dict(ctx_empty_dn, maturity_tier=tier),
+            )
+            self.assertIn("personal_display_impersonation", sig_tier["signal_codes"], f"tier={tier}")
+            self.assertEqual(sig_tier["floor"], "suspicious", f"tier={tier}")
+            self.assertTrue(sig_tier["hard"], f"tier={tier}")
+
     def test_personal_vendor_cousin_domain_lookalike_is_hard_suspicious(self):
         msg = _make_email(
             from_hdr="Billing <invoices@supplier-nl.com>",
