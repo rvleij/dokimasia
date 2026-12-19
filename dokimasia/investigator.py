@@ -320,10 +320,18 @@ def evaluate_doubt_gate(
     ):
         reasons.append("unanchored_or_changed_iban")
 
+    raw_sig_codes = sig.get("signal_codes")
+    sig_codes_present = isinstance(raw_sig_codes, (list, tuple, set, frozenset))
+    sig_codes = {str(c).strip().lower() for c in (raw_sig_codes or ()) if c}
+    has_collision_signal = (
+        "personal_display_impersonation" in sig_codes
+        if sig_codes_present
+        else bool(id_ctx.get("display_name_collisions"))
+    )
     if (
         id_ctx.get("impersonation")
         or id_ctx.get("domain_lookalike")
-        or id_ctx.get("display_name_collisions")
+        or has_collision_signal
     ):
         reasons.append("identity_impersonation")
 

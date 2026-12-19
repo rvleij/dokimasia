@@ -425,6 +425,42 @@ class DoubtGateTests(unittest.TestCase):
         ):
             self.assertIn(expected, res["reasons"])
 
+    def test_doubt_gate_respects_suppressed_display_name_collision_when_signal_codes_present(self):
+        v = classify.Verdict(verdict="safe", confidence=0.96, category="correspondence")
+        d = policy.Decision(action="none", level=0)
+        collisions = [{"addr": "alex.jansen@corp.example", "registrable_domain": "corp.example"}]
+
+        # When rule_signals ran and skipped personal_display_impersonation, do not trigger identity_impersonation.
+        res_skipped = investigator.evaluate_doubt_gate(
+            verdict=v,
+            signals={"signal_codes": []},
+            decision=d,
+            identity_ctx={"maturity_tier": "mature_two_way", "display_name_collisions": collisions},
+        )
+        self.assertFalse(res_skipped["investigate"])
+        self.assertNotIn("identity_impersonation", res_skipped["reasons"])
+
+        # When personal_display_impersonation IS in signal_codes, still trigger identity_impersonation.
+        res_fired = investigator.evaluate_doubt_gate(
+            verdict=v,
+            signals={"signal_codes": ["personal_display_impersonation"]},
+            decision=d,
+            identity_ctx={"maturity_tier": "inbound_only", "display_name_collisions": collisions},
+        )
+        self.assertTrue(res_fired["investigate"])
+        self.assertIn("identity_impersonation", res_fired["reasons"])
+
+        # Backwards compatibility: synthetic callers without signal_codes (or with None) still trigger on collisions.
+        for synth_sig in ({}, {"signal_codes": None}):
+            res_legacy = investigator.evaluate_doubt_gate(
+                verdict=v,
+                signals=synth_sig,
+                decision=d,
+                identity_ctx={"maturity_tier": "cold", "display_name_collisions": collisions},
+            )
+            self.assertTrue(res_legacy["investigate"])
+            self.assertIn("identity_impersonation", res_legacy["reasons"])
+
     def test_fresh_two_way_human_trusted_bypass_scope_and_preserved_guards(self):
         v = classify.Verdict(
             verdict="safe",
