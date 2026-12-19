@@ -6,6 +6,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Sta
 
 ---
 
+## [2026.12.10] — Unified IMAP Keywords, Gmail Labels, Opt-In Checked Marker & Mature Contact Fix
+
+### Added
+- **Unified `Dokimasia-*` IMAP Keywords, Gmail Labels & Opt-In `Dokimasia-Checked` Marker (`dokimasia.actions`, `dokimasia.imap_client`, `dokimasia.config`, `dokimasia.main`, `dokimasia.investigator_worker`, `dokimasia.clawback`, `dokimasia.card_intents`, `dokimasia.profile_actions`, `dokimasia.init_cli`, `dokimasia.i18n`, PR #114 / PR #115 / PR #116, closes #106, #112):**
+  - Standardizes every mailbox onto a single mutually exclusive state taxonomy: `Dokimasia-Review` / `Dokimasia-Suspicious` / `Dokimasia-Phishing` (always with `\Flagged` unless Gmail labels-only) plus the opt-in `Dokimasia-Checked` marker (never sets `\Flagged` or `\Seen`, and never counts as flag ownership).
+  - Mirrors state as Gmail labels (`X-GM-EXT-1`, modified UTF-7, default `Dokimasia/<State>`) with configurable `gmail_label_prefix`, per-state overrides (empty string falls back to prefix default; system labels and `[Gmail]`/`[Google Mail]` namespaces rejected), and optional labels-only warnings (`gmail_star_warnings = false`). Records `flagged = False` and `labelled*` ledger/outbox states in labels-only mode so human stars stay untouched.
+  - Adds `[actions].apple_mail_colours = true` (set `false` to omit `$MailFlagBit*` on clients like FairEmail) and `[actions].mark_checked = false` (applies only on final clean verdicts — Stage 1 with no pending Stage 2 job, Stage 2 `soft_clear` / `iban_verified_clear` / `no_change` with `verdict = 'safe'`, and portal "Legitimate" restore; removed on any upgrade; skipped in `dark` mode, observe-only catch-up, `skip_review` mail, and `card_only` profile mailboxes).
+  - Adds trilingual `alert.action.labelled` wording (`en`/`nl`/`de`) for Gmail labels-only warnings (including `flag_inbox` in `move` mode).
+  - Adds opt-in cleanup CLI `scripts/cleanup_imap_keywords.py` (dry-run by default, FLAGS-only, refuses Trash/Junk, skips `--apply` on non-keyword servers, keeps `MG*<id>` when it is the sole ownership proof, and upgrades mixed lower-severity new + higher-severity legacy warning keywords on `--migrate-legacy`).
+
+### Changed
+- **Retired Per-Intent `MG*<id>` and Legacy `$Dokimasia*` Writes (`dokimasia.actions`, `dokimasia.investigator_worker`, `dokimasia.clawback`, `dokimasia.profile_actions`, PR #114 / PR #116):**
+  - Stops writing `MGAction<id>`, `MGInv<id>`, `MGClawback<id>`, and `$Dokimasia*` keywords while keeping them recognized read-only for ownership verification and cleanup.
+  - Uses add-before-remove ordering when upgrading state keywords and Gmail labels, propagates the actual `\Flagged` `STORE` result into ownership ledgers, gates `Dokimasia-Checked` after clear on `cleared` / `no_flags`, and validates non-`INBOX` restore preconditions before clearing or marking Checked.
+
+### Fixed
+- **Mature Two-Way Contact Display-Name Impersonation False Positives (`dokimasia.conversation`, `dokimasia.features`, `dokimasia.signals`, `dokimasia.investigator`, PR #113 / PR #116):**
+  - Skips `personal_display_impersonation` for `mature_two_way` contacts with verified single-`From:` aligned `dmarc=pass` (anchored trusted `authserv`, comment/quote stripped, zero `in_junk`, not human-blocked), while preserving display-name-switch detection, all lookalike/pivot/payment/style/infra/hard rules, rule floors, and `smtp.auth=` self-mail gating.
+
+### Upgrade
+- No SQL migration, Compose restructuring, or credential rotation is required. Set `mark_checked = true` per mailbox if you want `Dokimasia-Checked` / `Dokimasia/Checked` markers. Run `python3 scripts/cleanup_imap_keywords.py --config config/mailboxes/<name>.toml` (dry-run) to inspect retired `MG*` / `$Dokimasia*` keywords before optionally applying cleanup.
+
+---
+
 ## [2026.12.9] — OCR Timeout Alignment, Phase-1 Containment & Service Credential Isolation
 
 ### Changed
