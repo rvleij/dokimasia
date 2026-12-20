@@ -140,6 +140,8 @@ On each cycle (when `[features].sent_watch = true`), the mailbox worker scans yo
 - Detects **unusual outbound sending bursts** compared to a 7-day baseline (6-hour cooldown) that may indicate account compromise.
 - Never promotes flagged phishing recipients or burst targets into trusted contact profiles.
 
+On **Overview**, users with permission to answer decisions can dismiss individual Sent Watch alerts. Dismissing an alert hides it from that user's overview across mailbox filters and devices. Other users still see it, **Statistics** retains the alert, and new alerts on the same thread can still appear.
+
 ---
 
 ## 4. Portal, Notifications & Localization

@@ -275,7 +275,14 @@ def _inbox_catchup_rows(cur, scope: list[str]) -> list[dict]:
     return [dict(r) for r in rows]
 
 
-def overview_agent_summary(cur, scope: list[str]) -> dict:
+def dismiss_sent_watch_alert(conn, labels, alert_id: int, actor: str) -> bool:
+    with conn, conn.cursor() as cur:
+        cur.execute('SELECT dokimasia.dismiss_sent_watch_alert(%s, %s, %s)',
+                    (alert_id, _scope(labels), actor))
+        return cur.fetchone()[0]
+
+
+def overview_agent_summary(cur, scope: list[str], *, actor=None) -> dict:
     """Read-only Agent Harness summary for Overview: Sent Watch alerts, pending IBAN receipts, Investigator, flood status."""
     out = {
         'sent_watch_alerts': [],
@@ -287,16 +294,24 @@ def overview_agent_summary(cur, scope: list[str]) -> dict:
     }
     if not scope:
         return out
+    # During a rolling upgrade keep showing alerts until migration 011 is available.
+    can_filter = bool(actor and _regclass_exists(cur, 'dokimasia.portal_sent_watch_dismissals'))
+    out['sent_watch_dismissible'] = can_filter
+    exclude = '''AND NOT EXISTS (
+        SELECT 1 FROM portal_sent_watch_dismissals d
+        WHERE d.alert_id = a.alert_id AND d.actor = %s
+    )''' if can_filter else ''
     sw_rows = _safe_query(
         cur,
-        '''SELECT alert_id, mailbox, alert_kind, thread_root_mid,
-                  mail_uidvalidity, mail_uid, summary, created_at
-           FROM portal_sent_watch_alerts
-           WHERE mailbox = ANY(%s)
-             AND created_at >= now() - interval '14 days'
-           ORDER BY created_at DESC, alert_id DESC
-           LIMIT 10''',
-        (scope,),
+        f'''SELECT alert_id, mailbox, alert_kind, thread_root_mid,
+                   mail_uidvalidity, mail_uid, summary, created_at
+            FROM portal_sent_watch_alerts a
+            WHERE mailbox = ANY(%s)
+              AND created_at >= now() - interval '14 days'
+              {exclude}
+            ORDER BY created_at DESC, alert_id DESC
+            LIMIT 5''',
+        (scope, actor) if can_filter else (scope,),
     )
     if sw_rows:
         out['sent_watch_alerts'] = [dict(r) for r in sw_rows]

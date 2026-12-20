@@ -28,6 +28,7 @@ from dokimasia import (
     cards,
     decision_access,
     decision_pages,
+    decision_read,
     i18n,
     instance,
     portal_pages,
@@ -479,6 +480,43 @@ class Phase3PortalPgTests(DecisionFixture, unittest.TestCase):
 
         statuses = dict(self.query("SELECT receipt_id, status FROM dokimasia.verified_iban_receipt"))
         self.assertEqual(statuses, {rid_anchor: "anchored", rid_dismiss: "dismissed", rid_flag: "flagged"})
+
+    def test_personal_sent_watch_dismissal(self):
+        self.query("TRUNCATE dokimasia.sent_watch_alerts RESTART IDENTITY CASCADE")
+        insert = """INSERT INTO dokimasia.sent_watch_alerts (mailbox, alert_kind, dedupe_key, summary)
+                    VALUES (%s, 'replied_to_phishing', %s, 'Same reply') RETURNING alert_id"""
+        first = self.query(insert, (ALICE_MB, 'first'))[0][0]
+        other = self.query(insert, (BOB_MB, 'other'))[0][0]
+        readonly = self._start_server(decision_writes=False)
+        self.assertNotIn('/sent-watch/', self._http(readonly, '/')[2])
+        server = self._start_server()
+        status, headers, body = self._http(server, '/')
+        self.assertEqual(status, 200)
+        self.assertIn(f'action="/sent-watch/{first}/dismiss"', body)
+        token = re.search(r'name="csrf" value="([^"]+)"', body).group(1)
+
+        def dismiss(alert_id, csrf=token, origin=PORTAL_ORIGIN):
+            return self._http(
+                server, f'/sent-watch/{alert_id}/dismiss', method='POST',
+                body=urlencode({'mailbox': '', 'csrf': csrf}),
+                **{'Content-Type': 'application/x-www-form-urlencoded', 'Origin': origin,
+                   'Cookie': headers['Set-Cookie'].split(';', 1)[0]},
+            )[0]
+
+        self.assertEqual(dismiss(first, csrf='invalid'), 403)
+        self.assertEqual(dismiss(first, origin='https://invalid.example'), 403)
+        self.assertEqual(dismiss(other), 404)
+        self.assertEqual(dismiss(first), 303)
+        self.assertEqual(dismiss(first), 303)
+        self.assertNotIn('sent-watch-urgent', self._http(server, '/')[2])
+        self.assertIn('Same reply', self._http(server, '/?weergave=statistiek')[2])
+        with closing(db('dokimasia_cards')) as conn:
+            stats = decision_read.inbox(conn, ['alice'], actor='a' * 64)[3]
+            self.assertEqual(stats['agent_harness']['sent_watch_alerts'][0]['alert_id'], first)
+        new = self.query(insert, (ALICE_MB, 'new'))[0][0]
+        body = self._http(server, '/')[2]
+        self.assertIn(f'/sent-watch/{new}/dismiss', body)
+        self.assertNotIn(f'/sent-watch/{first}/dismiss', body)
 
     def test_http_investigated_get_and_post_iban_receipt_csrf_and_acl(self):
         job_a = self._seed_run(mailbox=ALICE_MB, uid=301, outcome="iban_verified_clear", subject="Supplier invoice")

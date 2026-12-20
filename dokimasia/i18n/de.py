@@ -1207,6 +1207,7 @@ STRINGS = {
     "portal.measured.gate_enrichment_badge": "Investigator geplant",
 
     "portal.overview.sent_watch_heading": "Dringend: Ausgehende Sent-Watch-Warnungen",
+    "portal.overview.dismiss_alert": "Ausblenden",
     "portal.overview.sent_watch_note": "Dokimasia hat eine Antwort auf einen markierten Thread oder eine ungewöhnliche Versandspitze in Gesendet erkannt.",
     "portal.overview.harness_heading": "Agent-Harness-Aktivität",
     "portal.overview.harness_active": "{n} aktive Untersuchung(en)",

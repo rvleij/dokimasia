@@ -151,6 +151,20 @@ class PortalAgentHarnessUnitTests(unittest.TestCase):
         self.assertIn("hidden content/injection", short)
         self.assertIn("weaponized attachment", short)
 
+    def test_sent_watch_buttons_follow_permissions_and_selected_filter(self):
+        alerts = [
+            {"alert_id": n, "alert_kind": "outbound_ato_burst", "mailbox": mb, "summary": "Spike"}
+            for n, mb in enumerate([ALICE_MB, ALICE_MB, BOB_MB], start=1)
+        ]
+        with i18n.use_language("nl"):
+            html = dp._sent_watch_banner(alerts, ["alice", "bob"], "alice", "token", {ALICE_MB})
+        self.assertEqual(html.count(">Verbergen</button>"), 2)
+        self.assertIn('/sent-watch/1/dismiss', html)
+        self.assertIn('/sent-watch/2/dismiss', html)
+        self.assertNotIn('/sent-watch/3/dismiss', html)
+        self.assertIn('name="mailbox" value="alice"', html)
+        self.assertNotIn('/sent-watch/', dp._sent_watch_banner(alerts, ["alice", "bob"]))
+
     def test_overview_sent_watch_banner_and_harness_callout_escape_untrusted(self):
         now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
         stats = {
@@ -242,6 +256,7 @@ class PortalAgentHarnessPgTests(DecisionFixture, unittest.TestCase):
                 "dokimasia.decision_mail_explanation",
                 "dokimasia.portal_sent_watch_status",
                 "dokimasia.portal_sent_watch_alerts",
+                "dokimasia.portal_sent_watch_dismissals",
                 "dokimasia.portal_investigator_outbox_stats",
                 "dokimasia.portal_agent_telemetry",
                 "dokimasia.portal_a2a_usage",
@@ -260,6 +275,7 @@ class PortalAgentHarnessPgTests(DecisionFixture, unittest.TestCase):
                 "dokimasia.sent_watch_state",
                 "dokimasia.sent_watch_events",
                 "dokimasia.sent_watch_alerts",
+                "dokimasia.sent_watch_dismissals",
                 "dokimasia.passive_domain_cache",
                 "dokimasia.passive_domain_quota",
                 "dokimasia.web_verify_cache",
