@@ -2,7 +2,7 @@
 import re
 from itertools import permutations
 
-from . import pipeline_metrics, review_metrics
+from . import fp_domains, pipeline_metrics, review_metrics
 
 
 def codes(names):
@@ -41,7 +41,15 @@ FLAGS = codes('''
     flagged moved copied checked incomplete matched ocr_attempted qr_failed links_failed hold_alert
     recovered labelled alert_emitted has_text
 ''')
+AUTH_STATES = codes('pass fail none temperror permerror other')
 ENUMS = {
+    'tracker_decisions': fp_domains.TRACKER_DECISIONS,
+    'collision_decisions': fp_domains.COLLISION_DECISIONS,
+    'invoice_data': codes('absent placeholder substantive'),
+    'auth_requirement': codes('either both local'),
+    'auth_stamp': codes('absent unmatched matched'),
+    'dkim_state': AUTH_STATES,
+    'dmarc_state': AUTH_STATES,
     'kind': codes('pdf docx xlsx pptx png jpeg svg ics other'),
     'mime_bucket': codes('signature archive office image text message audio_video other'),
     'ocr_langs': frozenset('+'.join(p) for n in (1, 2, 3) for p in permutations(('eng', 'nld', 'deu'), n)),
@@ -75,7 +83,7 @@ def metrics(raw):
         elif key in FLAGS and type(value) is bool:
             clean[key] = value
         elif key in ENUMS and value is not None:
-            if key in ('signals', 'gates', 'att_statuses') and isinstance(value, (list, tuple)):
+            if key in ('signals', 'gates', 'att_statuses', 'tracker_decisions', 'collision_decisions') and isinstance(value, (list, tuple)):
                 clean[key] = [code(item, ENUMS[key]) for item in value[:32]]
             else:
                 clean[key] = code(value, ENUMS[key])

@@ -70,6 +70,21 @@ _REASON_FIELDS = {
     'choice': 'REVIEW_CHOICES',
 }
 
+_STATE_FIELDS = {
+    'auth_stamp': 'DIAGNOSTICS_AUTH_STAMP',
+    'dkim_state': 'DIAGNOSTICS_AUTH_STATE',
+    'dmarc_state': 'DIAGNOSTICS_AUTH_STATE',
+    'auth_requirement': 'DIAGNOSTICS_AUTH_REQUIREMENT',
+    'invoice_data': 'DIAGNOSTICS_INVOICE_DATA',
+}
+
+_LIST_FIELDS = {
+    'gates': 'SIGNAL_LABELS',
+    'signals': 'SIGNAL_LABELS',
+    'tracker_decisions': 'DIAGNOSTICS_DOMAIN_DECISIONS',
+    'collision_decisions': 'DIAGNOSTICS_DOMAIN_DECISIONS',
+}
+
 
 def _reason_label(field: str, table: str, code) -> str:
     if not isinstance(code, str) or code not in analysis_schema.ENUMS[field]:
@@ -92,8 +107,12 @@ def _event_facts(event: dict) -> str:
             label = _reason_label(key, _REASON_FIELDS[key], value)
             if label:
                 facts.append(i18n.t('diagnostics.choice', name=label) if key == 'choice' else label)
-        if key in ('gates', 'signals') and isinstance(value, list):
-            labels = [_reason_label(key, 'SIGNAL_LABELS', code) for code in value]
+        if key in _STATE_FIELDS:
+            label = _reason_label(key, _STATE_FIELDS[key], value)
+            if label:
+                facts.append(i18n.t(f'diagnostics.{key}', name=label))
+        if key in _LIST_FIELDS and isinstance(value, list):
+            labels = [_reason_label(key, _LIST_FIELDS[key], code) for code in value]
             mapped = ', '.join(dict.fromkeys(label for label in labels if label))
             if mapped:
                 facts.append(i18n.t(f'diagnostics.{key}', names=mapped))
@@ -318,11 +337,29 @@ def lookup_panel(selected: str = '', *, reference: str | None = None, analysis: 
     )
 
 
+def _auth_warnings(warnings: list[dict]) -> str:
+    if not warnings:
+        return ''
+    rows = ''.join(
+        '<li>{}</li>'.format(escape(i18n.t(
+            'diagnostics.stats.auth_warning', label=warning['label'],
+            unmatched=warning['unmatched'], total=warning['total'],
+        )))
+        for warning in warnings
+    )
+    return (
+        f'<h3>{escape(i18n.t("diagnostics.stats.auth_warning_heading"))}</h3>'
+        f'<ul>{rows}</ul>'
+        f'<p>{escape(i18n.t("diagnostics.stats.auth_warning_help"))}</p>'
+    )
+
+
 def statistics(data: dict) -> str:
+    auth_warnings = _auth_warnings(data.get('auth_warnings') or [])
     if not data.get('days'):
         heading = i18n.t('diagnostics.health.heading')
         return (f'<section class="panel"><h2>{escape(heading)}</h2>'
-                f'<p class="muted">{escape(i18n.t("diagnostics.stats.empty"))}</p></section>')
+                f'{auth_warnings}<p class="muted">{escape(i18n.t("diagnostics.stats.empty"))}</p></section>')
     counters = ('attempts', 'successful', 'failures', 'timeouts', 'rechecks', 'retries')
     counts = ''.join(
         f'<dt>{escape(i18n.t(f"diagnostics.stats.{key}"))}</dt><dd>{int(data.get(key) or 0)}</dd>'
@@ -355,5 +392,5 @@ def statistics(data: dict) -> str:
     heading = i18n.t('diagnostics.stats.heading', days=data['days'])
     return (
         f'<section class="panel"><h2>{escape(heading)}</h2>'
-        f'<dl class="measured-list">{counts}</dl>{timings}{unsupported}</section>'
+        f'{auth_warnings}<dl class="measured-list">{counts}</dl>{timings}{unsupported}</section>'
     )

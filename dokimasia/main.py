@@ -695,7 +695,9 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                                   sender_ask_novel=sender_ask_novel if ask_novel is None else bool(ask_novel),
                                   composite_drift=composite_drift)
             step.finish("ok", floor=result["floor"], hard=bool(result.get("hard")),
-                        hits=len(result["hits"]), signals=result.get("signal_codes") or [])
+                        hits=len(result["hits"]), signals=result.get("signal_codes") or [],
+                        tracker_decisions=result.get("tracker_decisions"),
+                        collision_decisions=result.get("collision_decisions"))
             return result
 
     with trace.evaluation("initial"):
@@ -823,7 +825,14 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         else:
             trace.check("model_validation", "no_match", "model_valid", verdict=verdict.verdict,
                         confidence=verdict.confidence)
-        step.finish("invalid" if "inspection_model" in inspection else "ok", verdict=verdict.verdict)
+        local_auth = auth.get("local_submission") or auth.get("local_mta_injected")
+        step.finish("invalid" if "inspection_model" in inspection else "ok",
+                    verdict=verdict.verdict,
+                    invoice_data=("substantive" if bills.has_invoice_data(verdict.bill) else
+                                  "placeholder" if verdict.bill else "absent"),
+                    auth_requirement=("local" if local_auth else
+                                      "both" if bills.is_payment_context(verdict, payment) else "either"),
+                    **features.auth_diagnostics(msg, cfg.imap.authserv_id, auth))
     if thread_pivot is not None:
         thread_pivot = conv_mod.apply_ask_escalation(thread_pivot, verdict.asks_for)
     mailbox_surprise = tone_mod.evaluate_mailbox_surprise(

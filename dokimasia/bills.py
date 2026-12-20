@@ -22,6 +22,43 @@ def format_iban(iban: str) -> str:
     return " ".join(clean[i:i + 4] for i in range(0, len(clean), 4))
 
 
+def has_invoice_data(raw: dict | None) -> bool:
+    """Distinguish the model schema template from actual or ambiguous bill fields.
+
+    Use the original fields. Normalization discards unparseable evidence and
+    supplies defaults, both of which would be unsafe inputs to this decision.
+    """
+    if raw is None:
+        return False
+    if not isinstance(raw, dict):
+        return True
+    for key, value in raw.items():
+        if value is None:
+            continue
+        if not isinstance(value, str):
+            return True  # includes numeric zero
+        text = value.strip()
+        if not text or (key == "currency" and text.upper() == "EUR"):
+            continue
+        if key == "due_date" and text == "YYYY-MM-DD":
+            continue
+        return True
+    return False
+
+
+def is_payment_context(verdict, payment: dict | None = None) -> bool:
+    """Shared by the feedback profile, inline review and queued investigator."""
+    pay = payment or {}
+    return bool(
+        getattr(verdict, "category", "") == "bill"
+        or (getattr(verdict, "asks_for", None) or {}).get("payment")
+        or getattr(verdict, "payment_kind", None) not in (None, "", "none")
+        or has_invoice_data(getattr(verdict, "bill", None))
+        or pay.get("has_invoice_data") is True
+        or pay.get("accounts") or pay.get("unknown_accounts") or pay.get("changed")
+    )
+
+
 def normalise_bill(raw: dict) -> dict:
     out = {"payee": str(raw.get("payee", ""))[:80], "currency": "EUR", "due_date": "",
            "invoice_no": str(raw.get("invoice_no", ""))[:40], "iban": "", "amount_cents": None}

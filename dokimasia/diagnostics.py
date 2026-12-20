@@ -224,6 +224,32 @@ def lookup(conn, labels, reference):
         return result
 
 
+def _auth_warnings(cur, scope):
+    """Count deliveries, not attempts. Only messages with an edge header are eligible."""
+    rows = _query(cur, """WITH deliveries AS (
+            SELECT DISTINCT ON (r.mailbox,r.ref) r.mailbox, r.ref, e.metrics->>'auth_stamp' AS stamp
+            FROM portal_analysis_runs r
+            JOIN portal_analysis_events e ON e.mailbox=r.mailbox AND e.run_id=r.run_id
+            WHERE r.mailbox=ANY(%s) AND r.kind='initial' AND r.trigger_code IN ('live','retry')
+              AND r.started_at>=now()-make_interval(days=>%s)
+              AND r.outcome IN ('safe','review','suspicious','phishing')
+              AND e.stage='llm' AND e.metrics->>'auth_requirement' IN ('either','both')
+              AND e.metrics->>'auth_stamp' IN ('matched','unmatched')
+            ORDER BY r.mailbox,r.ref,r.started_at DESC,r.run_id DESC)
+        SELECT mailbox,count(*) AS total,count(*) FILTER (WHERE stamp='unmatched') AS unmatched
+        FROM deliveries GROUP BY mailbox
+        HAVING count(*)>=20 AND count(*) FILTER (WHERE stamp='unmatched')*10>=count(*)*9
+        ORDER BY mailbox""", (scope, _days()))
+    warnings = []
+    for row in rows or []:
+        try:
+            label = instance.label_for_mailbox(row['mailbox'])
+        except KeyError:
+            continue
+        warnings.append(dict(label=label, total=row['total'], unmatched=row['unmatched']))
+    return warnings
+
+
 def statistics(cur, scope):
     days = min(30, _days())
     params = (scope, days)
@@ -239,7 +265,7 @@ def statistics(cur, scope):
         """, params)
     if not counts:
         return {}
-    result = dict(counts[0], days=days, unsupported={}, timings={})
+    result = dict(counts[0], days=days, unsupported={}, timings={}, auth_warnings=_auth_warnings(cur, scope))
     runs = _query(cur, """SELECT count(*) FILTER (WHERE kind <> 'recovery' AND (attempt>1 OR trigger_code='retry')) AS retries,
         ceil(extract(epoch FROM now()-min(started_at))/86400)::int AS days
         FROM portal_analysis_runs WHERE mailbox=ANY(%s) AND started_at>=now()-make_interval(days=>%s)""", params)

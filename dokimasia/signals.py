@@ -11,10 +11,12 @@ import unicodedata
 from collections.abc import Mapping
 from urllib.parse import unquote, urlparse
 
+from . import fp_domains
 from .features import (SHORTENERS, abused_saas_hosts, auth_summary, body_analysis, bulk_reason,
-                       clean_extracted_url, extract_links, registrable_domain, reply_line,
+                       clean_extracted_url, extract_links, is_shared_mailbox_domain, mentions_brand,
+                       message_soft_limits, registrable_domain, reply_line,
                        risky_attachments, rspamd_evidence, safe_url_hostname, sender_facts,
-                       verified_apple_private_relay, verified_single_from_dmarc_pass)
+                       trusted_auth_results, verified_apple_private_relay, verified_single_from_dmarc_pass)
 
 from .baseline import (RAISING_DEVS, blocked_notice, human_blocked,
                        is_shared_sender_domain, own_domain_status, raising_devs,
@@ -89,7 +91,7 @@ TRACKER_DOMAINS = {
     "awstrack.me",                            # Amazon SES click tracking
     "sendgrid.net", "mandrillapp.com",        # Twilio SendGrid / Mandrill
     "mailchimpapp.net", "list-manage.com",    # Mailchimp
-    "rs6.net",                                # Oracle Responsys
+    "rs6.net",                                # Constant Contact
     "spgo.io", "sparkpostmail.com",           # SparkPost
     "cmail19.com", "createsend.com",          # Campaign Monitor
     "klclick.com", "klclick1.com",            # Klaviyo
@@ -174,7 +176,7 @@ def lookalike(domain: str, brand_domains: tuple[str, ...], *, personal_vendor: b
     return None
 
 
-def unwrapped_destinations(href: str, limit: int | None = 4) -> list[str]:
+def unwrapped_destinations(href: str, limit: int | None = 4, *, mixed_case=False) -> list[str]:
     """Hosts embedded in a click URL, e.g. `awstrack.me/L0/https:%2F%2Faws.amazon.com%2Fsupport/…`.
 
     Comparing the anchor with the wrapper's REAL target is what the mismatch rule was always trying
@@ -189,7 +191,7 @@ def unwrapped_destinations(href: str, limit: int | None = 4) -> list[str]:
         decoded = step
     own = safe_url_hostname(href)
     hosts: list[str] = []
-    for m in re.finditer(r"https?://([^/\s?#'\"<>\\]+)", decoded):
+    for m in re.finditer(r"https?://([^/\s?#'\"<>\\]+)", decoded, re.I if mixed_case else 0):
         auth_part = clean_extracted_url(m.group(1))
         host = safe_url_hostname("https://" + auth_part)
         if host and host != own and host not in hosts:
@@ -352,6 +354,117 @@ def _is_public_registrable_domain(dom: str) -> bool:
         d == _psl_reg(d, include_private=False, require_known_suffix=True)
         and d == registrable_domain(d)
     )
+
+
+def _verified_comparison(msg, authserv, *, require_header_from=True):
+    edge = trusted_auth_results(msg, authserv, require_header_from=require_header_from)
+    return edge.dmarc == 'pass' and bool(edge.from_addr) and not (edge.duplicate_stamp or edge.duplicate_result)
+
+
+def _contradictory_claim(facts, sets):
+    text = f"{facts['display_name']} {facts['subject']}"
+    claims = {name.casefold() for name in claimed(text, VERIFIED | sets)}
+    return bool(claims and claims - brand_owners(facts['from_domain'], sets))
+
+
+def _sender_comparison(lk, facts, sets, domains, msg, authserv, decisions):
+    """Filter only an exact reviewed comparison, then check every remaining brand."""
+    sender = facts['from_domain']
+    while lk:
+        pair = (sender, lk)
+        if pair not in fp_domains.COLLISION_CANDIDATES:
+            break
+        if not _verified_comparison(msg, authserv):
+            decisions.add('auth')
+            break
+        brand = fp_domains.COLLISION_CANDIDATES[pair]
+        if (_contradictory_claim(facts, sets)
+                or mentions_brand(f"{facts['display_name']} {facts['subject']}", (brand,))):
+            decisions.add('brand_claim')
+            break
+        if pair not in fp_domains.REVIEWED_COLLISIONS:
+            decisions.add('unverified')
+            break
+        decisions.add('reviewed_pair')
+        domains = tuple(d for d in domains if d != lk)
+        lk = lookalike(sender, domains)
+    return lk
+
+
+def _query_separators(href):
+    # HTMLParser resolves entities, the bounded anchor scanner preserves source
+    # bytes. Equate only canonical query separators, never encoded URL syntax.
+    path, sep, query = href.partition('?')
+    return path + sep + re.sub(r'&amp;(?=[a-zA-Z0-9_.-]+=)', '&', query)
+
+
+def _tracker_coverage(msg, links, vt, intel, attachment, payment, hidden, caught):
+    """One bounded offline completeness check per message with a candidate."""
+    if (caught or intel.get('openphish_hosts') or intel.get('disposable_sender')
+            or hidden.get('prompt_injection') or attachment.get('active_content')
+            or payment.get('changed') or any(v.get('malicious') or v.get('suspicious') for v in vt)):
+        return 'threat'
+    if (msg.defects or attachment.get('ocr_timed_out') or attachment.get('budget_exceeded')
+            or any(type(v.get('total')) is not int or v['total'] <= 0
+                   or v.get('malicious') != 0 or v.get('suspicious') != 0 for v in vt)
+            or any(item.get('status') != 'ok' for item in payment.get('attachment_coverage') or ())):
+        return 'incomplete'
+    coverage = shape_link_evidence(msg, vt, include_destinations=True)
+    scanned = {_query_separators(link['href']) for link in links}
+    html = coverage['html_hrefs']
+    # extract_links deduplicates URLs, so a second label could have been missed.
+    if (coverage['incomplete'] or message_soft_limits() or len(html) != len(set(html))
+            or {_query_separators(href) for href in coverage['hrefs']} != scanned
+            or not {_query_separators(link['href']) for link in links if link['anchor']}.issubset(html)
+            or any(part.defects for part in msg.walk())):
+        return 'incomplete'
+    if any(registrable_domain(host) in SHORTENERS for host in coverage['hosts']):
+        return 'shortener'
+    return ''
+
+
+def _tracker_decision(*, link, host, ahost, sender, approved, auth_ok, brand_claim,
+                      ambiguous_sender, coverage):
+    """An opaque, sender-owned label may travel through a narrowly scoped wrapper."""
+    domain = registrable_domain(host)
+    sender_domain = registrable_domain(sender)
+    if domain in SHORTENERS or sender_domain in SHORTENERS:
+        return 'shortener'
+    if tenant_domain(ahost) != tenant_domain(sender) or registrable_domain(ahost) != sender_domain:
+        return 'foreign_anchor'
+    if brand_claim:
+        return 'brand_claim'
+    if not auth_ok:
+        return 'auth'
+    if (ambiguous_sender or not _is_valid_trust_host(sender) or is_shared_mailbox_domain(sender)
+            or tenant_domain(sender) != sender_domain
+            or sender_domain in TRACKER_DOMAINS or sender_domain in fp_domains.CLICK_PATHS):
+        return 'ambiguous_sender'
+    href = _query_separators(link['href'])
+    parsed = urlparse(href)
+    # Reject anything ambiguous, including credentials, truncation, noncanonical
+    # authority, entities, relative/nested targets and additional URL encodings.
+    if (not _is_valid_trust_host(host) or not _is_valid_trust_host(ahost) or parsed.params
+            or any(segment in {'.', '..'} for segment in parsed.path.split('/'))
+            or parsed.netloc.lower() != host or len(link['anchor']) >= 120
+            or any(c.isspace() or c in '@\\' for c in href + link['anchor'])):
+        return 'incomplete'
+    if coverage:
+        return coverage
+    tail = href.split('://', 1)[-1][len(host):]
+    for _ in range(2):
+        tail = unquote(tail)
+    if re.search(r'//|[:\\%#]|(?:^|[?&])(?:url|target|dest|redirect|next|return)=', tail, re.I):
+        return 'conflicting_target'
+    if approved:
+        return 'approved_host'
+    if parsed.path in fp_domains.LEGACY_CLICK_PATHS.get(domain, ()):
+        return 'provider'
+    for path in fp_domains.CLICK_PATHS.get(domain, ()):
+        if ((path.endswith('/') and parsed.path.startswith(path) and len(parsed.path) > len(path))
+                or (parsed.path == path and parsed.query and not path.endswith('/'))):
+            return 'provider'
+    return 'unverified'
 
 
 def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com",
@@ -567,13 +680,18 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
         trace.check("brand_mismatch", "no_match", "criteria_not_met")
 
     lk = None if verified_apple_relay else lookalike(facts["from_domain"], tuple(brand_domains))
-    if lk:
-        hits.append(f"lijken-op-domein {facts['registrable_domain']} ~ {lk}")
+    # Keep the original result for the independent link and trust checks below.
+    collision_decisions: set[str] = set()
+    sender_lk = _sender_comparison(lk, facts, sets, brand_domains, msg, authserv, collision_decisions)
+    if sender_lk:
+        hits.append(f"lijken-op-domein {facts['registrable_domain']} ~ {sender_lk}")
         signal_codes.add("lookalike_domain")
         mark_hard(f"lijken-op-domein {facts['registrable_domain']}")
         raise_to("lookalike_domain", "suspicious", hits[-1], hard=True)
     elif verified_apple_relay:
         trace.check("lookalike_domain", "skipped", "verified_relay")
+    elif 'reviewed_pair' in collision_decisions:
+        trace.check("lookalike_domain", "suppressed", "no_eligible_collision")
     elif not facts["from_domain"] or not brand_domains:
         trace.check("lookalike_domain", "insufficient_evidence", "comparison_unavailable")
     else:
@@ -588,6 +706,9 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
         trace.check("freemail_reply_to", "no_match", "criteria_not_met")
 
     sender_owners = None
+    tracker_decisions: set[str] = set()
+    tracker_coverage = None
+    tracker_auth = {}
     links = extract_links(msg, max_links, include_plain=True)
     if not links:
         trace.check("link_text_mismatch", "skipped", "no_links")
@@ -612,10 +733,13 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                 continue
             # Compare the exposed target, not the postman, even on a brand's own wrapper.
             real_hosts = unwrapped_destinations(link["href"], limit=None)
-            if not real_hosts and anchor_dom == href_dom:
+            # Additional case variants can veto a match, never establish one.
+            extra_conflicts = [h for h in unwrapped_destinations(link["href"], limit=None, mixed_case=True)
+                               if h not in real_hosts and registrable_domain(h) != anchor_dom]
+            if not real_hosts and not extra_conflicts and anchor_dom == href_dom:
                 trace.check("link_text_mismatch", "no_match", "comparison_matched")
                 continue
-            differing = [h for h in real_hosts if registrable_domain(h) != anchor_dom]
+            differing = extra_conflicts + [h for h in real_hosts if registrable_domain(h) != anchor_dom]
             if real_hosts and not differing:
                 trace.check("link_text_mismatch", "no_match", "comparison_matched")
                 hits.append(f"linktekst {ahost} loopt via clicktracker {host} "
@@ -625,7 +749,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                 sender_owners = brand_owners(facts['from_domain'], ownership_sets)
             anchor_owners = brand_owners(ahost, ownership_sets)
             foreign_brand = bool(anchor_owners - sender_owners)
-            if (not foreign_brand and len(sender_owners) == 1 and auth['dmarc'] == 'pass'
+            if (not extra_conflicts and not foreign_brand and len(sender_owners) == 1 and auth['dmarc'] == 'pass'
                     and all(brand_owners(target, ownership_sets) == sender_owners
                             for target in real_hosts or [host])):
                 trace.check("link_text_mismatch", "suppressed", "same_brand")
@@ -633,6 +757,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                 hits.append(f"linktekst {ahost} loopt naar eigen merkdomein {dest} (normaal)")
                 continue
             if differing:
+                tracker_decisions.add('conflicting_target')
                 dest = registrable_domain(differing[0])
                 hits.append(f"linktekst {ahost} wijst via {host} naar {dest}")
                 signal_codes.add("link_text_mismatch")
@@ -649,38 +774,52 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                     "anchor_domain": anchor_dom,
                 })
                 continue
+            host_l = host.lower().rstrip(".")
+            sender_dom = facts["registrable_domain"]
+            sender_is_shared = is_shared_sender_domain(sender_dom)
+            approved = (sender_dom, host_l) in trusted_lh_set
+            reviewed_provider = href_dom in fp_domains.CLICK_PATHS
+            candidate = reviewed_provider or href_dom in fp_domains.LEGACY_CLICK_PATHS or approved
             # Preserve opaque first-party tracking for ordinary non-brand senders.
-            if not foreign_brand and not lk and not verified_apple_relay and href_dom == facts["registrable_domain"]:
+            if (not candidate and not foreign_brand and not lk and not verified_apple_relay
+                    and href_dom == sender_dom):
                 trace.check("link_text_mismatch", "suppressed", "first_party")
                 hits.append(f"linktekst {ahost} loopt via eigen trackingdomein {host} (normaal)")
                 continue
-            # Opaque ESP token (Salesforce `?qs=…`): the target cannot be read without visiting,
-            # which we never do. It is only normal when the ANCHOR is the sender's own site — the
-            # sender linking to itself through its ESP's meter. Any other anchor keeps the hard hit,
-            # so ESP abuse under an attacker's own domain is unaffected.
-            if (not verified_apple_relay and href_dom in TRACKER_DOMAINS
-                    and anchor_dom == facts["registrable_domain"]):
+            if candidate:
+                if tracker_coverage is None:
+                    tracker_coverage = _tracker_coverage(
+                        msg, links, virustotal or (), public_intel or {}, attachment_findings or {},
+                        payment or {}, hidden_content or {}, caught)
+                    tracker_claim = _contradictory_claim(facts, sets)
+                explicit = reviewed_provider and not approved
+                if explicit not in tracker_auth:
+                    tracker_auth[explicit] = _verified_comparison(msg, authserv, require_header_from=explicit)
+                decision = _tracker_decision(
+                    link=link, host=host_l, ahost=ahost, sender=facts['from_domain'], approved=approved,
+                    auth_ok=tracker_auth[explicit], brand_claim=foreign_brand or tracker_claim,
+                    ambiguous_sender=lk or verified_apple_relay or lookalike(host_l, brand_domains),
+                    coverage=tracker_coverage)
+                tracker_decisions.add(decision)
+                if decision == 'approved_host':
+                    trace.check("link_text_mismatch", "suppressed", "trusted_link_host")
+                    hits.append(f"linktekst {ahost} loopt via goedgekeurde linkhost {host_l} (normaal)")
+                    continue
+                if decision == 'provider':
+                    trace.check("link_text_mismatch", "suppressed", "first_party_tracker")
+                    hits.append(f"linktekst {ahost} loopt via ESP-clickdomein {host} "
+                                "naar de eigen site (normaal)")
+                    continue
+            elif (not verified_apple_relay and href_dom in TRACKER_DOMAINS
+                  and anchor_dom == sender_dom):
+                # Existing providers outside the reviewed path table keep their legacy behavior.
                 trace.check("link_text_mismatch", "suppressed", "first_party_tracker")
                 hits.append(f"linktekst {ahost} loopt via ESP-clickdomein {host} "
                             "naar de eigen site (normaal)")
                 continue
-            host_l = host.lower().rstrip(".")
-            sender_dom = facts["registrable_domain"]
-            sender_is_shared = is_shared_sender_domain(sender_dom)
-            # Mailbox-scoped human-approved exact link host for DMARC-authenticated own-site links.
-            if (auth.get("dmarc") == "pass"
-                    and not foreign_brand
-                    and not lk
-                    and not verified_apple_relay
-                    and not facts["freemail"]
-                    and not sender_is_shared
-                    and anchor_dom == sender_dom
-                    and (sender_dom, host_l) in trusted_lh_set):
-                trace.check("link_text_mismatch", "suppressed", "trusted_link_host")
-                hits.append(f"linktekst {ahost} loopt via goedgekeurde linkhost {host_l} (normaal)")
-                continue
             # Mailbox-scoped human-approved sister domain for DMARC-authenticated own-site links.
-            if (auth.get("dmarc") == "pass"
+            if (not candidate
+                    and auth.get("dmarc") == "pass"
                     and not foreign_brand
                     and not lk
                     and not verified_apple_relay
@@ -691,6 +830,8 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                 trace.check("link_text_mismatch", "suppressed", "trusted_sister_domain")
                 hits.append(f"linktekst {ahost} loopt via zusterdomein {host_l} (normaal)")
                 continue
+            if anchor_dom == sender_dom and not candidate:
+                tracker_decisions.add('shortener' if href_dom in SHORTENERS else 'unverified')
             hits.append(f"linktekst {ahost} wijst naar {host}")
             signal_codes.add("link_text_mismatch")
             mark_hard(f"linktekst {ahost} -> {host}")
@@ -700,7 +841,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                 link_mismatch_hosts.append(host_l)
             from .features import FREEMAIL
             is_elig = bool(
-                auth.get("dmarc") == "pass"
+                not candidate and auth.get("dmarc") == "pass"
                 and not foreign_brand
                 and not lk
                 and not verified_apple_relay
@@ -1537,6 +1678,8 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
             "first_contact": first_contact and personal_contact,
             "new_sender": new_sender,
             "credible_link": credible_link}
+    if tracker_decisions: result['tracker_decisions'] = sorted(tracker_decisions)
+    if collision_decisions: result['collision_decisions'] = sorted(collision_decisions)
     if vt_context: result['vt_context'] = vt_context
     if payment is not None: result['payment'] = payment
     if is_own_auth: result['own_auth'] = True

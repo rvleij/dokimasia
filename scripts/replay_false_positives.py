@@ -1,0 +1,363 @@
+#!/usr/bin/env python3
+"""Offline, fixed-input replay of synthetic decisions and mailbox effects.
+
+Run this same script in a fresh process for each --source-root, saving --output
+snapshots. --compare OLD NEW gates case-by-case changes. No field-rate inference.
+"""
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+from dataclasses import asdict
+from datetime import datetime, timedelta, timezone
+import hashlib
+import inspect
+import json
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+ROOT = Path(__file__).resolve().parents[1]
+NOW = datetime(2026, 12, 1, tzinfo=timezone.utc)
+if __name__ == "__main__":
+    sys.path.insert(0, str(ROOT))
+from tests import fp_fixtures as fixtures
+
+
+def digest(*values):
+    return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
+
+
+def pivot_for(case, msg, facts, verdict, previous):
+    """Supply only synthetic earlier authenticated turns to the real thread evaluator."""
+    from dokimasia import conversation, features
+
+    if not case.thread or not case.history:
+        return None
+    gap_days = 45 if "/dormant/" in case.id else 1
+    turns = [previous[key] for key in case.thread]
+    store = MagicMock()
+    refs = features.thread_refs(msg)
+    root = conversation.thread_root_key(refs)
+    # Frozen thread_state, with synthetic outbound correspondence in this mailbox.
+    row = (root, "external", [fixtures.MAILBOX, *(t.sender for t in turns)],
+           [], ["example.net"], [], len(turns), NOW - timedelta(days=gap_days),
+           False, False, [], 86400)
+    store.db.cursor.return_value.__enter__.return_value.fetchone.side_effect = [(True,), (True,), row]
+    pivot = conversation.evaluate_thread_pivot(
+        store, fixtures.MAILBOX, refs=refs, subject_key_text="", from_addr=facts["from_addr"],
+        from_domain=facts["from_domain"], reply_to_domain=facts["reply_domain"], cc_addrs=[], now=NOW)
+    if not pivot["known_thread"]:
+        raise AssertionError("thread fixture was not read")
+    return conversation.apply_ask_escalation(pivot, verdict.asks_for)
+
+
+def verify(case, sig, decision, verdict, payment, relation, links):
+    """Compare direct and serialized worker evidence with a frozen safe second opinion."""
+    from dokimasia import investigator, investigator_worker as worker
+
+    proof = dict(verified=True, exact_iban_match=True, sender_domain_match=True,
+                 auth_dmarc_or_dkim_pass=True, verified_url="https://example.net/", iban=case.proof)
+    common = dict(phase1_level=decision.level, phase1_verdict=verdict.verdict,
+                  inv_result=dict(verdict="safe", confidence=.99),
+                  iban_website_proof=proof if case.proof else None)
+    evidence = dict(signals=sig, payment=payment, relation=relation, links=links,
+                    bill_warning=case.bill_warning, rdap_young=case.young)
+    direct = investigator.verify_evidence_contract(
+        **common, **evidence, verdict_obj=verdict, link_history=case.known_links)
+    history = None
+    extras = {}
+    if "link_history" in inspect.signature(worker.build_job_payload).parameters:
+        extras.update(link_history=case.known_links, delivery_sha256=hashlib.sha256(case.raw()).hexdigest())
+    payload = worker.build_job_payload(**evidence, **extras, facts=sig["facts"], auth=sig["auth"],
+                                       verdict=verdict, decision=decision)
+    payload = json.loads(json.dumps(payload))
+    if payload.get("inspection_incomplete"):
+        payload["signals"]["inspection_incomplete"] = True
+    if "link_history" in extras:
+        from dokimasia import investigation_evidence
+        history = investigation_evidence.link_history(payload)
+    queued = investigator.verify_evidence_contract(
+        **common, **{k: payload.get(k) for k in evidence},
+        verdict_obj=worker._rehydrate_verdict(payload["verdict"]), link_history=history)
+    return direct, queued
+
+
+def inline_blockers(case, sig, decision, verdict, payment, relation, links):
+    from dokimasia import flag_investigation
+
+    if not case.id.startswith("blocker/"):
+        return []
+    kwargs = dict(report={"first": {"level": decision.level, "bill": bool(decision.bill)},
+                          "rdap_young": case.young}, sig=sig, verdict=verdict,
+                  payment=payment, relation=relation, links=links, bill_warning=case.bill_warning)
+    if not hasattr(flag_investigation, "evaluate_lowering"):
+        if flag_investigation.ai_lowering_allowed(**kwargs)[0]:
+            raise AssertionError(case.id)
+        return []
+    result = flag_investigation.evaluate_lowering(**kwargs)
+    if result.allowed:
+        raise AssertionError(case.id)
+    return getattr(result, "blocked_reasons", [result.blocked_reason])
+
+
+def message_row(case, brands, previous):
+    from dokimasia import bills, classify, conversation, escalation, features, investigator, policy, signals
+
+    raw = case.raw()
+    msg = features.parse_message(raw)
+    facts = features.sender_facts(msg, tuple(brands))
+    body = features.body_text(msg)
+    links = features.extract_links(msg, include_plain=True)
+    payment = bills.payment_deviation(
+        bills.extract_body_ibans(body), [{"iban": case.anchor}] if case.anchor else [],
+        mailbox=fixtures.MAILBOX, from_addr=facts["from_addr"], message_id=str(msg["Message-ID"]))
+    payment["attachment_coverage"] = [{"status": case.attachment}] if case.attachment else []
+    verdict = classify.parse_response(json.dumps(case.model_result()), strict=True)
+    pivot = pivot_for(case, msg, facts, verdict, previous)
+    relation = dict(in_n=case.history, out_n=case.sent, in_junk=0)
+    # By the paired continuations two inbound and two outbound exchanges span weeks.
+    identity = dict(maturity_tier=conversation.compute_maturity_tier(
+        in_n=case.history, out_n=case.sent, first_seen=NOW - timedelta(days=60), now=NOW))
+    sig = signals.rule_signals(
+        msg, brands=tuple(brands), brand_domains=brands, authserv=fixtures.EDGE,
+        own_domain="example.com", own_senders=("ops@example.com",), history_hits=case.history,
+        sent_to=case.sent, payment=payment, relation=relation, identity_ctx=identity,
+        thread_pivot=pivot, personal_contact=False, use_rspamd=True)
+    sig["trusted_bill"] = case.trusted_bill
+    contact = escalation.assess_contact(
+        signals=sig, verdict=verdict, body=body, links=links, attachments=[], personal_score=0,
+        facts=facts, payment=payment, relation=relation, link_history=case.known_links)
+    sig, decision = escalation.contact_decision(verdict, sig, contact)
+    if decision.level < max(policy.ORDER[sig["floor"]], policy.ORDER[verdict.verdict]) or decision.route == "junk":
+        raise AssertionError(case.id)
+    gate = investigator.evaluate_doubt_gate(
+        signals=sig, decision=decision, verdict=verdict, identity_ctx=identity,
+        thread_pivot=pivot, payment=payment, style_sample_n=case.history)
+    direct, queued = verify(case, sig, decision, verdict, payment, relation, links)
+    inline = inline_blockers(case, sig, decision, verdict, payment, relation, links)
+    # Keep reason codes only. Hits and human-readable explanations may contain message fields.
+    codes = sorted(sig["signal_codes"])
+    reasons = sorted(gate["reasons"])
+    diagnostics = features.auth_diagnostics(msg, fixtures.EDGE, sig["auth"]) if hasattr(features, "auth_diagnostics") else {}
+    return dict(id=case.id, label=case.label, first_risky=case.first_risky, maturity=identity["maturity_tier"],
+                input_sha256=digest(asdict(case), raw.hex(), case.model_result(), brands),
+                floor=sig["floor"], hard=sig["hard"], codes=codes, asks=sorted(contact["intent"]),
+                inline_blockers=inline,
+                auth=diagnostics, tracker=sig.get("tracker_decisions", []),
+                collision=sig.get("collision_decisions", []), phase1=decision.level, gate=reasons, hold_alert=gate["hold_alert"],
+                direct=direct["target_level"], final=queued["target_level"] if gate["investigate"] else decision.level,
+                reason=queued["reason"], blocker=queued.get("blocked_reason"),
+                blockers=queued.get("blocked_reasons", []), routes=queued.get("evidence_routes", []))
+
+
+class Mailbox:
+    supports_gmail_labels = False
+
+    def __init__(self, name, initial):
+        self.name = name
+        self.flags = list(initial)
+        self.supports_custom_keywords = name not in {"ledger", "no-ledger"}
+
+    def current_flags(self, uid):
+        return list(self.flags)
+
+    def remove_flag(self, uid, flag):
+        if flag in self.flags:
+            self.flags.remove(flag)
+        return True
+
+    def add_flag(self, uid, flag):
+        if flag not in self.flags:
+            self.flags.append(flag)
+        return True
+
+    def select(self, folder, readonly):
+        if folder != "INBOX":
+            raise AssertionError(folder)
+        return 8 if self.name == "wrong-uidvalidity" else 7
+
+    def peek_clawback_state(self, uid):
+        if self.name == "missing":
+            return None
+        return dict(flags=self.flags, message_id="<other>" if self.name == "wrong-id" else "<test>")
+
+
+def mailbox_rows():
+    """Exercise release and current outbox writers with one synthetic row per mailbox."""
+    from dokimasia import investigator_worker as worker
+    from dokimasia import card_intents
+
+    for name, (initial, expected) in fixtures.MAILBOX_CASES.items():
+        store = MagicMock()
+        box = Mailbox(name, initial)
+        cfg = SimpleNamespace(imap=SimpleNamespace(mailbox=fixtures.MAILBOX),
+                              actions=SimpleNamespace(mode="dark" if name == "dark" else "flag_only",
+                                                      mark_checked=name != "disabled"),
+                              folders=SimpleNamespace(review="AI Quarantine"))
+        row = dict(outbox_id=1, uidvalidity=7, uid=1, message_id="<test>", outcome="soft_clear",
+                   target_level=0, target_action="none", phase1_level=1, hold_alert=name == "held",
+                   payload=dict(catchup_observe_only=name == "observe"))
+        cur = store.db.cursor.return_value.__enter__.return_value
+        cur.fetchone.return_value = {"ok": True}
+        cur.fetchall.return_value = [row]
+        with (patch.object(worker, "expire_stale_held_jobs"),
+              patch.object(card_intents, "_ledger_proves_dokimasia_flagged", return_value=name == "ledger", create=True),
+              patch.object(worker, "apply_checked_for_clean_jobs", create=True),
+              patch.object(worker, "_profile_imap_blocked_reason", return_value=""),
+              patch.object(worker, "_commit_deferred_thread_turn"),
+              patch.object(worker, "_update_mail_evidence") as evidence):
+            result = worker.drain_outbox(store, cfg, box)
+            if not result or result[0]["status"] != "applied":
+                raise AssertionError(name)
+            detail = evidence.call_args.args[-1].get("checked_detail", "not_attempted")
+        yield dict(id="mailbox/" + name, label="clearance", input_sha256=digest(name, initial, row),
+                   detail=detail, checked=fixtures.CHECKED in box.flags,
+                   warning_retained=fixtures.REVIEW in box.flags or "$DokimasiaReview" in box.flags,
+                   matches_expected=sorted(box.flags) == sorted(expected),
+                   protected=(fixtures.SEEN in initial) == (fixtures.SEEN in box.flags)
+                   and (initial != expected or box.flags == list(initial)))
+
+
+def summarize(rows):
+    mail = [r for r in rows if r["label"] != "clearance"]
+    boxes = [r for r in rows if r["label"] == "clearance"]
+
+    def metric(group, predicate):
+        return dict(count=sum(bool(predicate(r)) for r in group), total=len(group))
+
+    def stage(key):
+        return dict(
+            benign_warnings=metric([r for r in mail if r["label"] == "benign"], lambda r: r[key]),
+            harmful_misses=metric([r for r in mail if r["label"] == "harmful"], lambda r: not r[key]),
+            ambiguous_misses=metric([r for r in mail if r["label"] == "ambiguous"], lambda r: not r[key]),
+            review_volume=metric(mail, lambda r: r[key] == 1),
+            all_warnings=metric(mail, lambda r: r[key]),
+            first_risky_caught=metric([r for r in mail if r["first_risky"] and not r["id"].endswith("-missing")],
+                                       lambda r: r[key]),
+            first_risky_missing_history=metric([r for r in mail if r["first_risky"] and r["id"].endswith("-missing")],
+                                              lambda r: r[key]))
+    return dict(corpus_count=len(rows), groups=Counter(r["id"].split("/")[0] for r in rows),
+                phase1=stage("phase1"), final=stage("final"),
+                investigation_volume=metric(mail, lambda r: r["gate"]),
+                direct_worker_disagreement=metric(mail, lambda r: r["direct"] != r["final"]),
+                multiple_inline_blockers=metric([r for r in mail if r["id"].startswith("blocker/")],
+                                                lambda r: len(r["inline_blockers"]) > 1),
+                mailbox_expected=metric(boxes, lambda r: r["matches_expected"]),
+                mailbox_protected=metric(boxes, lambda r: r["protected"]))
+
+
+def snapshot():
+    from dokimasia import brand_domains
+
+    brands = brand_domains.load_brand_packs(("global", "de"))
+    previous = {}
+    rows = []
+    for case in fixtures.messages():
+        rows.append(message_row(case, brands, previous))
+        previous[case.id] = case
+    rows.extend(mailbox_rows())
+    return dict(summary=summarize(rows), rows=rows)
+
+
+# Approved reductions are restricted to individually labelled benign controls.
+SOFT_FIXES = {"invoice/" + name for name in ("spaces", "blank", "currency", "placeholder", "template",
+                                               "template-dkim")} | {"payment/known-link", "payment/trusted"}
+HARD_FIXES = {
+    "newsletter/brevo-own": ("link_text_mismatch", "tracker", "provider"),
+    "brand/finance-clean": ("lookalike_domain", "collision", "reviewed_pair"),
+}
+ORDER = ("safe", "review", "suspicious", "phishing")
+
+
+def regression_in_mail(x, y):
+    benign = x["label"] == "benign"
+    key = x["id"]
+    # An independently deceptive link still has to be caught at the same
+    # severity when the sender is no longer itself a lookalike.
+    if (key == "brand/finance-redirect" and y["collision"] == ["reviewed_pair"]
+            and x["phase1"] == x["direct"] == x["final"] == 2
+            and x["codes"] == ["link_text_mismatch", "lookalike_domain"]
+            and y["codes"] == ["link_text_mismatch"] and y["hard"]
+            and y["floor"] == "suspicious" and y["gate"] == ["high_risk_phase1"]
+            and y["phase1"] == y["direct"] == y["final"] == 2):
+        return False
+    if benign and key in HARD_FIXES:
+        code, source, proof = HARD_FIXES[key]
+        if (x["codes"] == [code] and y[source] == [proof] and not y["codes"]
+                and x["phase1"] == x["direct"] == x["final"] == 2
+                and x["hard"] and not y["hard"] and y["floor"] == "safe"
+                and y["phase1"] == y["direct"] == y["final"] == 0):
+            return False
+    if (ORDER.index(y["floor"]) < ORDER.index(x["floor"]) or (x["hard"] and not y["hard"])
+            or not set(x["codes"]).issubset(y["codes"]) or y["phase1"] < x["phase1"]
+            or not benign and x["gate"] and not y["gate"]
+            or "payment_iban_changed" in x["codes"] and y["hold_alert"]):
+        return True
+    if benign and any(y[k] > x[k] for k in ("phase1", "direct", "final")):
+        return True
+    if any(y[k] < x[k] for k in ("direct", "final")):
+        return not (benign and key in SOFT_FIXES and x["phase1"] == y["phase1"] == 1
+                    and y["direct"] == y["final"] == 0 and y["reason"] == "ai_lowering_allowed"
+                    and not x["hard"])
+    return False
+
+
+def compare(old, new):
+    def index(report):
+        rows = {r["id"]: r for r in report["rows"]}
+        if not rows or len(rows) != len(report["rows"]):
+            raise ValueError("empty or duplicate case IDs")
+        return rows
+
+    before, after = index(old), index(new)
+    if before.keys() != after.keys():
+        raise ValueError("corpus mismatch")
+    regressions, changes = [], []
+    for key, x in before.items():
+        y = after[key]
+        if x["input_sha256"] != y["input_sha256"] or x["label"] != y["label"]:
+            raise ValueError("case input mismatch")
+        if x["label"] == "clearance":
+            regression = not y["protected"] or (x["matches_expected"] and not y["matches_expected"])
+            fields = ("matches_expected", "checked", "warning_retained", "detail")
+        else:
+            fields = ("floor", "phase1", "hard", "codes", "gate", "direct", "final", "reason", "hold_alert")
+            regression = regression_in_mail(x, y)
+        if regression:
+            regressions.append(key)
+        delta = {k: [x[k], y[k]] for k in fields if x[k] != y[k]}
+        if delta:
+            changes.append(dict(id=key, delta=delta))
+    return dict(summary=dict(changed=len(changes), regressions=regressions), changes=changes)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--source-root", type=Path, default=ROOT)
+    source.add_argument("--compare", type=Path, nargs=2)
+    parser.add_argument("--output", type=Path)
+    args = parser.parse_args()
+    if args.compare:
+        result = compare(*(json.loads(path.read_text()) for path in args.compare))
+    else:
+        source_root = args.source_root.resolve()
+        if not (source_root / "dokimasia" / "__init__.py").is_file():
+            parser.error("source root must contain the dokimasia package")
+        sys.path.insert(0, str(source_root))
+        result = snapshot()
+    if args.output:
+        args.output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    # Keep case identifiers, fingerprints and per-message decisions out of CI logs.
+    if args.compare:
+        failures = len(result["summary"]["regressions"])
+        print(json.dumps({"changed": len(result["changes"]), "regressions": failures}))
+        return int(failures > 0)
+    print(json.dumps(result["summary"]))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

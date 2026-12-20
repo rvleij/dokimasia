@@ -242,3 +242,21 @@ spam = "auto"
 ### Not Supported: Outlook.com / Hotmail / Microsoft 365
 
 Microsoft retired Basic Authentication / App Passwords for consumer and business Microsoft accounts, requiring OAuth2 (`XOAUTH2`) and Azure/Entra app registrations. Dokimasia focuses on standard IMAP app-password servers and Gmail App Passwords; Microsoft OAuth2 is not supported unless explicitly requested by users.
+
+### Investigating missing authentication evidence
+
+Check the mailbox's Analysis page after normal delivery. For a live message the
+timeline distinguishes an absent stamp, an unmatched receiving host, and a
+matched stamp. A match alone does not establish a pass. Review the separate
+DKIM and DMARC results and whether this message requires either or both.
+Imported and forwarded messages may lack the receiving server's evidence.
+Never substitute a sender's signing domain, a wildcard or a forwarding host
+for the configured trusted edge.
+
+The mailbox warning appears when at least 18 of 20 eligible deliveries (90%
+or more over the retained window, minimum 20) lack a matching host. Retries
+count once. No-header, local, catch-up and unsuccessful runs are excluded.
+Compare the exact host token on fresh incoming messages with
+`[imap].authserv_id` and confirm your provider strips forged edge stamps.
+After a configuration correction check a fresh delivery. The warning ages
+out with the retained observations. It never changes authentication or scores.
