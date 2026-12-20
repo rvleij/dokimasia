@@ -49,6 +49,11 @@ CREATE TABLE IF NOT EXISTS payment_observations (
  iban TEXT NOT NULL, body TEXT NOT NULL, source TEXT NOT NULL,
  anchor_status TEXT NOT NULL, observed_at DOUBLE PRECISION NOT NULL,
  PRIMARY KEY(mailbox,from_addr,message_id,iban));
+CREATE TABLE IF NOT EXISTS payment_attachment_anchor_candidates (
+ mailbox TEXT NOT NULL, from_addr TEXT NOT NULL, message_id TEXT NOT NULL,
+ iban TEXT NOT NULL, attachment_sha256 TEXT NOT NULL DEFAULT '',
+ observed_at DOUBLE PRECISION NOT NULL,
+ PRIMARY KEY(mailbox,from_addr,message_id,iban));
 -- Metadata-only shared correlation, deliberately not a reputation key.
 CREATE TABLE IF NOT EXISTS campaign_locks (
  sender_domain TEXT NOT NULL, shape TEXT NOT NULL,
@@ -462,10 +467,29 @@ class ScopedLedger:
 
     def observe_payment(self, evidence, body):
         if evidence['mailbox'] != self._scope():raise ValueError('payment mailbox mismatch')
+        from . import bills as _bills
+        import re as _re
         for item in evidence['accounts']:
-            # Zero new raw attachment-IBAN/text retention; redacted provenance
-            # lives in decision evidence. Existing body retention is unchanged.
+            # Zero new raw attachment text retention in payment_observations.
+            # Store only normalized IBAN + optional sha256 provenance in the dedicated
+            # anchor-candidate table so 1-click confirmation works identically for PDFs.
             if item.get('source') == 'received_attachment':
+                if item.get('quoted'):
+                    continue
+                from_addr = str(evidence.get('from_addr') or '').strip()
+                message_id = str(evidence.get('message_id') or '').strip()
+                norm_iban = ''.join(str(item.get('iban') or '').split()).upper()
+                if not from_addr or not message_id or not _bills.valid_iban(norm_iban):
+                    continue
+                att_meta = item.get('attachment') if isinstance(item.get('attachment'), dict) else {}
+                raw_sha = str(att_meta.get('sha256') or '').strip().lower()
+                sha256 = raw_sha if _re.fullmatch(r'[0-9a-f]{64}', raw_sha) else ''
+                self._write(
+                    'INSERT INTO payment_attachment_anchor_candidates'
+                    '(mailbox,from_addr,message_id,iban,attachment_sha256,observed_at) '
+                    'VALUES(?,?,?,?,?,?) ON CONFLICT(mailbox,from_addr,message_id,iban) DO NOTHING',
+                    (self._scope(), from_addr, message_id, norm_iban, sha256, time.time()),
+                )
                 continue
             self._write('INSERT INTO payment_observations(mailbox,from_addr,message_id,iban,body,source,anchor_status,observed_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(mailbox,from_addr,message_id,iban) DO NOTHING',(self._scope(),evidence['from_addr'],evidence['message_id'],item['iban'],body,item.get('source', 'received_body'),evidence['anchor_status'],time.time()))
 

@@ -43,6 +43,13 @@ class PaymentAnchorUnitTests(unittest.TestCase):
         self.assertIn("deploy/sql/001-baseline.sql", integrity.COMPONENTS["cards"]["files"])
         self.assertIn("scripts/verify_payment_anchors.py", integrity.NONRUNTIME)
 
+    def test_migration_007_registered_in_integrity(self):
+        migs = {m["version"]: m["name"] for m in discover_migrations()}
+        self.assertEqual(migs.get(7), "007-attachment-iban-anchor-candidates.sql")
+        self.assertIn("deploy/sql/007-attachment-iban-anchor-candidates.sql", integrity.PROFILE_ASSETS)
+        self.assertIn("deploy/sql/007-attachment-iban-anchor-candidates.sql", integrity.DAEMON)
+        self.assertIn("deploy/sql/007-attachment-iban-anchor-candidates.sql", integrity.PORTAL_ASSETS)
+
     def test_format_iban_groups_four_characters(self):
         self.assertEqual(bills.format_iban("nl02abna0123456789"), "NL02 ABNA 0123 4567 89")
         self.assertEqual(bills.format_iban("NL02 ABNA 0123 4567 89"), "NL02 ABNA 0123 4567 89")
@@ -72,7 +79,7 @@ class PaymentAnchorPortalPgTests(DecisionFixture, unittest.TestCase):
         self.query(
             "TRUNCATE decision_audit, decision_review_result, decision, research_ready, alerts, mail, "
             "card_action, contact, meta, escalations, ledger_reputation, ledger_novelty_ok, "
-            "payment_anchors, payment_observations, ledger_bills RESTART IDENTITY CASCADE"
+            "payment_anchors, payment_observations, payment_attachment_anchor_candidates, ledger_bills RESTART IDENTITY CASCADE"
         )
         self.assertEqual(verify_migrations(self.admin.cursor()), [])
 
@@ -89,6 +96,7 @@ class PaymentAnchorPortalPgTests(DecisionFixture, unittest.TestCase):
         changed: bool = False,
         uncertain: bool = False,
         obs_ibans: list[tuple[str, str]] | None = None,
+        att_ibans: list[tuple[str, str]] | None = None,
     ) -> int:
         ev = {
             "version": 1,
@@ -118,6 +126,12 @@ class PaymentAnchorPortalPgTests(DecisionFixture, unittest.TestCase):
                 "INSERT INTO payment_observations(mailbox,from_addr,message_id,iban,body,source,anchor_status,observed_at) "
                 "VALUES(%s,%s,%s,%s,'body',%s,'missing',%s)",
                 (mailbox, sender, mid, iban, src, time.time()),
+            )
+        for iban, sha256 in (att_ibans or ()):
+            self.query(
+                "INSERT INTO payment_attachment_anchor_candidates(mailbox,from_addr,message_id,iban,attachment_sha256,observed_at) "
+                "VALUES(%s,%s,%s,%s,%s,%s)",
+                (mailbox, sender, mid, iban, sha256, time.time()),
             )
         return self.mail(uid=uid, kind="review", mailbox=mailbox, addr=sender, mid=mid)
 
@@ -315,6 +329,127 @@ class PaymentAnchorPortalPgTests(DecisionFixture, unittest.TestCase):
             d = decision_read.detail(conn, ACL, ROBIN, ident)
         self.assertIsNotNone(d)
         self.assertEqual(d["evidence"].get("qr_hosts_first_party"), ["assets.x.ai"])
+
+    def test_observe_payment_stores_attachment_iban_only_in_candidate_table(self):
+        with closing(db()) as conn:
+            store = Store(conn.dsn)
+        self.addCleanup(store.close)
+        store.mailbox = "robin@example.com"
+        sha = "a" * 64
+        ev = {
+            "mailbox": "robin@example.com",
+            "from_addr": "track@shop.example",
+            "message_id": "<att-obs@shop.example>",
+            "anchor_status": "missing",
+            "accounts": [
+                {
+                    "source": "received_attachment",
+                    "iban": "nl02 abna 0123 4567 89",
+                    "attachment": {"index": 2, "sha256": sha},
+                },
+                {
+                    "source": "received_attachment",
+                    "iban": IBAN_OTHER,
+                    "quoted": True,
+                    "attachment": {"index": 3, "sha256": sha},
+                },
+                {
+                    "source": "received_attachment",
+                    "iban": "INVALID-IBAN",
+                    "attachment": {"index": 4, "sha256": "not-hex"},
+                },
+            ],
+        }
+        store.observe_payment(ev, "PRIVATE_BODY_TEXT")
+        self.assertEqual(self.query("SELECT count(*) FROM payment_observations"), [(0,)])
+        rows = self.query(
+            "SELECT mailbox, from_addr, message_id, iban, attachment_sha256 "
+            "FROM payment_attachment_anchor_candidates"
+        )
+        self.assertEqual(rows, [("robin@example.com", "track@shop.example", "<att-obs@shop.example>", IBAN_FLEVO, sha)])
+
+    def test_single_attachment_iban_offers_and_commits_review_valid_anchor(self):
+        sha = "b" * 64
+        ident = self._seed_mail_decision(
+            uid=601,
+            mid="<att-601@shop.example>",
+            sender="tracktrace@shop.example",
+            obs_ibans=[],
+            att_ibans=[(IBAN_FLEVO, sha)],
+        )
+        self.assertEqual(self.query("SELECT count(*) FROM payment_observations"), [(0,)])
+        actor = decisions.actor_for(ROBIN, SECRET)
+        with closing(db("dokimasia_cards")) as conn:
+            d = decision_read.detail(conn, ACL, ROBIN, ident)
+        self.assertIn("review_valid_anchor", d["choices"])
+        self.assertEqual(d["anchor_candidate"]["iban"], IBAN_FLEVO)
+        basis = review_feedback.basis(SECRET, d, "review_valid_anchor", actor=actor)
+        with closing(db("dokimasia_cards")) as conn:
+            res = decisions.answer(
+                conn, acl=ACL, principal=ROBIN, key=SECRET,
+                decision_id=ident, version=1, action="review_valid_anchor",
+                review_basis=basis,
+            )
+        self.assertEqual(res["state"], "accepted")
+        self.assertEqual(
+            self.query("SELECT mailbox, from_addr, iban, source_message_id FROM payment_anchors"),
+            [("robin@example.com", "tracktrace@shop.example", IBAN_FLEVO, "<att-601@shop.example>")],
+        )
+        self.assertEqual(
+            self.query("SELECT choice, result FROM decision_audit WHERE decision_id=%s", (ident,)),
+            [("review_valid_anchor", "anchored")],
+        )
+
+    def test_same_single_iban_in_body_and_attachment_is_allowed(self):
+        ident = self._seed_mail_decision(
+            uid=602,
+            mid="<both-602@shop.example>",
+            sender="billing@shop.example",
+            obs_ibans=[(IBAN_FLEVO, "received_body")],
+            att_ibans=[(IBAN_FLEVO, "c" * 64)],
+        )
+        with closing(db("dokimasia_cards")) as conn:
+            d = decision_read.detail(conn, ACL, ROBIN, ident)
+        self.assertIn("review_valid_anchor", d["choices"])
+        self.assertEqual(d["anchor_candidate"]["iban"], IBAN_FLEVO)
+
+    def test_attachment_anchor_blocked_on_multi_mixed_quoted_or_risky_cases(self):
+        sha = "d" * 64
+        blocked_ids = [
+            self._seed_mail_decision(uid=701, mid="<m701@x.test>", obs_ibans=[], att_ibans=[(IBAN_FLEVO, sha), (IBAN_OTHER, sha)]),
+            self._seed_mail_decision(uid=702, mid="<m702@x.test>", obs_ibans=[(IBAN_FLEVO, "received_body")], att_ibans=[(IBAN_OTHER, sha)]),
+            self._seed_mail_decision(uid=703, mid="<m703@x.test>", obs_ibans=[(IBAN_FLEVO, "quoted")], att_ibans=[(IBAN_FLEVO, sha)]),
+            self._seed_mail_decision(uid=704, mid="<m704@x.test>", obs_ibans=[], att_ibans=[(IBAN_FLEVO, sha)], changed=True),
+            self._seed_mail_decision(uid=705, mid="<m705@x.test>", obs_ibans=[], att_ibans=[(IBAN_FLEVO, sha)], hard=True),
+            self._seed_mail_decision(uid=706, mid="<m706@x.test>", obs_ibans=[], att_ibans=[(IBAN_FLEVO, sha)], dmarc="none"),
+            self._seed_mail_decision(uid=707, mid="<m707@x.test>", obs_ibans=[], att_ibans=[(IBAN_FLEVO, sha)], uncertain=True),
+        ]
+        with closing(db("dokimasia_cards")) as conn:
+            for ident in blocked_ids:
+                d = decision_read.detail(conn, ACL, ROBIN, ident)
+                self.assertNotIn("review_valid_anchor", d["choices"], f"should block {ident}")
+                with conn, conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT dokimasia.portal_verify_payment_anchor(%s,%s,%s,%s)",
+                        (ident, "robin@example.com", IBAN_FLEVO, "actor-test"),
+                    )
+                    self.assertFalse(cur.fetchone()[0], f"SQL function must reject {ident}")
+
+    def test_dokimasia_cards_cannot_access_attachment_candidates_table_directly(self):
+        with closing(db("dokimasia_cards")) as conn:
+            with self.assertRaises(psycopg2.errors.InsufficientPrivilege):
+                with conn.cursor() as cur:
+                    cur.execute("SELECT * FROM dokimasia.payment_attachment_anchor_candidates")
+            conn.rollback()
+            with self.assertRaises(psycopg2.errors.InsufficientPrivilege):
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "INSERT INTO dokimasia.payment_attachment_anchor_candidates"
+                        "(mailbox,from_addr,message_id,iban,attachment_sha256,observed_at) "
+                        "VALUES('robin@example.com','a@b.test', '<m>', %s, '', 1)",
+                        (IBAN_FLEVO,),
+                    )
+            conn.rollback()
 
 
 if __name__ == "__main__":
