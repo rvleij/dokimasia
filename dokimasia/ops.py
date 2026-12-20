@@ -48,6 +48,8 @@ def jobs():
             'interval': 300, 'timeout': 120,
             'command': [sys.executable, '-m', 'dokimasia.decision_notices', '--recipient', recipients[0]],
         }
+    result['telemetry-cleanup'] = dict(interval=3600, timeout=120,
+        command=[sys.executable, '-m', 'dokimasia.telemetry'])
     scheduled = (
         ('health', 600, 'dokimasia-healthcheck-cron.py', [], 150, (not explicit) or feat.operator_integrity),
         ('baseline', 3600, 'baseline_update.py', ['--quiet'], 3000, True),
@@ -260,7 +262,7 @@ def healthcheck():
         return int(any(s.get('running_since', time.time()) + jobs()[n]['timeout'] + 30 < time.time()
                        or (s.get('returncode', 0) != 0 and not (
                            n == 'deploy-watch' and deployment_locked()))
-                       for n,s in state['jobs'].items() if n in required and n not in ('baseline-relation', 'profile-backfill', 'tactic-learn', 'public-intel-sync', 'weekly-calibration', 'auto-update')))
+                       for n,s in state['jobs'].items() if n in required and n not in ('telemetry-cleanup', 'baseline-relation', 'profile-backfill', 'tactic-learn', 'public-intel-sync', 'weekly-calibration', 'auto-update')))
     except (OSError, ValueError, KeyError):
         return 1
 
@@ -323,6 +325,20 @@ def _quiet_idle_output(name, output, prev_rc, rc):
         text = output.strip()
         return text == 'decision-notices: {"backlog": 0, "expired": 0, "failed": 0, "pending_effects": 0, "uncertain": 0}'
     return False
+
+
+def _quiet_relation(row, output, prev_rc, rc, now):
+    """Keep initial state, transitions, failures, recovery and an hourly heartbeat."""
+    try:
+        data = json.loads(output) if rc == 0 else None
+    except ValueError:
+        data = None
+    quiet = (isinstance(data, dict) and prev_rc == 0 and data == row.get('relation')
+             and 0 <= now - row.get('reported_at', 0) < 3600)
+    if not quiet:
+        row['reported_at'] = now
+    row['relation'] = data if isinstance(data, dict) else {'status': 'niet_beschikbaar'}
+    return quiet
 
 
 def main(argv=None):
@@ -388,6 +404,8 @@ def main(argv=None):
                     rc = 1
                     print(json.dumps({'job':name,'failure':type(exc).__name__}), flush=True)
             quiet = _quiet_idle_output(name, output, prev_rc, rc)
+            if name == 'baseline-relation':
+                quiet = _quiet_relation(row, output, prev_rc, rc, now)
             if output.strip() and name not in ('digest', 'weekly-calibration') and not quiet:
                 print(output.rstrip(), flush=True)
             if name == 'deploy-watch' and rc == 75:
@@ -396,12 +414,6 @@ def main(argv=None):
                 dirty = True
                 continue
             row.update(returncode=rc, finished_at=now)
-            if name == 'baseline-relation':
-                try:
-                    data = json.loads(output) if rc==0 else None
-                except ValueError:
-                    data = None
-                row['relation'] = data if isinstance(data,dict) else {'status':'niet_beschikbaar'}
             if rc == 0:
                 row.update(success_at=now, slot=int(now//3600), retry_at=0)
             else:
@@ -429,7 +441,7 @@ def main(argv=None):
             running[name] = (proc, log, now)
             row['running_since'] = now
             dirty = True
-            if not (row.get('returncode') == 0 and (name in ('deploy-watch', 'auto-update') or name.startswith('decision-notices-'))):
+            if not (row.get('returncode') == 0 and (name in ('deploy-watch', 'auto-update', 'baseline-relation') or name.startswith('decision-notices-'))):
                 print(json.dumps({'job':name,'started_at':now}), flush=True)
         if dirty or now - last_heartbeat_write >= HEARTBEAT_WRITE_S:
             state['heartbeat'] = now

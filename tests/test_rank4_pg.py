@@ -532,7 +532,7 @@ class W1MigrationLedgerPg(ProfileFixture, unittest.TestCase):
 
         # 1. Migrations 001..008 applied by fixture -> verify is green and phase is post-017.
         expected = discover_migrations()
-        self.assertEqual([m['version'] for m in expected], [1, 2, 3, 4, 5, 6, 7, 8])
+        self.assertEqual([m['version'] for m in expected], [1, 2, 3, 4, 5, 6, 7, 8, 9])
         with self.admin.cursor() as cur:
             self.assertEqual(verify_migrations(cur), [])
             self.assertEqual(deployed.read_rollback_phase(cur), 'post-017')

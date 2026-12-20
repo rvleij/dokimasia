@@ -1,0 +1,97 @@
+"""Portal diagnostics presentation and clipboard content security policy."""
+from base64 import b64encode
+from datetime import datetime, timezone
+from hashlib import sha256
+import re
+import unittest
+
+from dokimasia import analysis_schema, decision_pages, diagnostics_pages, i18n, portal_pages
+from tests.instance_fixture import module_hooks
+
+setUpModule, tearDownModule = module_hooks()
+
+
+def _analysis():
+    return {
+        'ref': 'M-123',
+        'partial': True,
+        'report': '## Dokimasia diagnostics\n\nMarkdown & <example>',
+        'runs': [{
+            'kind': 'initial',
+            'trigger': 'live',
+            'outcome': 'review',
+            'duration_ms': 16,
+            'offset_ms': 0,
+            'events': [
+                {'stage': 'ocr_page', 'outcome': 'timeout', 'duration_ms': 0, 'offset_ms': 4,
+                 'metrics': {'page_no': 2, 'ocr_fail_reason': 'timeout'}},
+                {'stage': 'lowering', 'outcome': 'blocked', 'duration_ms': None, 'offset_ms': None,
+                 'metrics': {'blocker': 'hard_signal', 'gates': ['phase1_review']}},
+            ],
+        }],
+    }
+
+
+class DiagnosticsPagesTest(unittest.TestCase):
+    def test_mail_timeline_is_collapsed_localized_and_copyable(self):
+        row = dict(mailbox='robin@example.com', first_seen=1796810000, analysis=_analysis())
+        with i18n.use_language('de'):
+            page = portal_pages.mail_detail(row, ['robin'], '', is_operator=True)
+            self.assertIn('Zeitverlauf der Nachrichtenanalyse', page)
+            self.assertIn('Zeitüberschreitung', page)
+            self.assertIn('0 ms Dauer', page)
+            self.assertIn('Zeitmessung nicht verfügbar', page)
+            self.assertIn(i18n.lookup('LOWERING_BLOCKERS', 'hard_signal'), page)
+        self.assertIn('<details class="audit-drawer" id="message-analysis-timeline">', page)
+        self.assertIn('case=M-123#case-report', page)
+        self.assertIn('Markdown &amp; &lt;example&gt;', page)
+        self.assertIn('<textarea id="diagnostics-report" readonly', page)
+        inline = re.search(r'<script>([\s\S]+)</script>', page).group(1)
+        script_hash = 'sha256-' + b64encode(sha256(inline.encode()).digest()).decode()
+        self.assertEqual(script_hash, diagnostics_pages.COPY_SCRIPT_HASH)
+        self.assertNotIn('case=M-123#case-report', portal_pages.mail_detail(row, ['robin'], ''))
+
+    def test_only_mail_decisions_show_the_timeline(self):
+        decision = dict(
+            id=5, kind='mail', mailbox='robin@example.com', status='open', source_version=1,
+            subject='Synthetic subject', expired=False, source_current=True,
+            deadline=datetime.now(timezone.utc), analysis=_analysis(),
+        )
+        self.assertIn('data-copy-report=', decision_pages.detail(decision, may_answer=False))
+        decision['kind'] = 'research'
+        self.assertNotIn('id="message-analysis-timeline"', decision_pages.detail(decision, may_answer=False))
+
+    def test_legacy_mail_shows_timing_unavailable_without_copy_script(self):
+        row = dict(mailbox='robin@example.com', first_seen=1796810000)
+        page = portal_pages.mail_detail(row, ['robin'], '')
+        self.assertIn('No analysis timing was recorded', page)
+        self.assertNotIn('data-copy-report=', page)
+        self.assertNotIn('<script>', page)
+
+    def test_schema_codes_have_labels_in_each_portal_language(self):
+        for language in i18n.SUPPORTED:
+            for name in ('KINDS', 'TRIGGERS', 'STAGES', 'OUTCOMES'):
+                table = 'RUNS' if name == 'KINDS' else name
+                with self.subTest(language=language, codes=name):
+                    self.assertLessEqual(getattr(analysis_schema, name),
+                                         set(i18n.catalog(language)[f'DIAGNOSTICS_{table}']))
+
+    def test_stats_and_status_reports_display_local_health_and_timing(self):
+        with i18n.use_language('nl'):
+            stats = diagnostics_pages.statistics({
+                'days': 5, 'attempts': 8, 'successful': 4, 'failures': 4, 'timeouts': 2,
+                'rechecks': 1, 'retries': 1,
+                'unsupported': {'audio_video': 1}, 'timings': {'lock_wait': {'p50': 0, 'p95': 20}},
+            })
+            status = portal_pages.status_dashboard({
+                'telemetry': {'enabled': True, 'retention_days': 7, 'dropped': 0, 'last_cleanup': 1796810000}
+            }, ['robin'])
+        self.assertIn('afgelopen 5 dagen', stats)
+        self.assertIn('Audio of video', stats)
+        self.assertIn('<td>0</td><td>20</td>', stats)
+        self.assertIn('7 dagen', status)
+        self.assertIn('<dd>0</dd>', status)
+
+
+if __name__ == '__main__':
+    unittest.main()

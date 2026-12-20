@@ -150,7 +150,7 @@ def _unescape_ics(val: str) -> str:
     return re.sub(r"\\([nN,;\\])", lambda m: "\n" if m.group(1) in ("n", "N") else m.group(1), val)
 
 
-def _qr_hosts_from_pixmap(pix) -> list[str]:
+def _qr_hosts_from_pixmap(pix, diagnostics=None) -> list[str]:
     """Decode QR URLs from a single PyMuPDF grayscale Pixmap using libzbar0/pyzbar (offline)."""
     try:
         import ctypes.util
@@ -166,13 +166,19 @@ def _qr_hosts_from_pixmap(pix) -> list[str]:
         ctypes.util.find_library = _find_zbar
         from pyzbar.pyzbar import decode as zbar_decode, ZBarSymbol
     except Exception:
+        if diagnostics is not None:
+            diagnostics['qr_failed'] = True
         return []
     if pix.width <= 0 or pix.height <= 0 or pix.width > MAX_IMAGE_DIM or pix.height > MAX_IMAGE_DIM:
+        if diagnostics is not None:
+            diagnostics['qr_failed'] = True
         return []
     hosts: list[str] = []
     try:
         codes = zbar_decode((bytes(pix.samples), pix.width, pix.height), symbols=[ZBarSymbol.QRCODE])
     except Exception:
+        if diagnostics is not None:
+            diagnostics['qr_failed'] = True
         return []
     for code in codes:
         try:
@@ -244,11 +250,18 @@ def _normalize_ocr_text(raw: str) -> str:
 
 def _ocr_pixmap(pix, *, timeout: float | None = None, status_out: dict | None = None) -> tuple[str, bool]:
     """Run offline Tesseract OCR on a PyMuPDF Pixmap via stdin/stdout pipes (zero temp files)."""
+    def failed(reason):
+        if status_out is not None:
+            status_out['outcome'] = reason
+            if reason in ('timeout', 'cpu_limit'):
+                status_out['timed_out'] = True
+        return "", False
+
     tess_bin = _find_tesseract()
     if not tess_bin:
-        return "", False
+        return failed('no_binary')
     if pix.width <= 0 or pix.height <= 0 or pix.width > MAX_IMAGE_DIM or pix.height > MAX_IMAGE_DIM:
-        return "", False
+        return failed('oversized')
     work_pix = pix
     max_dim = max(work_pix.width, work_pix.height)
     if max_dim > MAX_OCR_EDGE:
@@ -267,13 +280,17 @@ def _ocr_pixmap(pix, *, timeout: float | None = None, status_out: dict | None = 
                         pix.shrink(factor)
                     except Exception:
                         pass
+    if status_out is not None:
+        status_out.update(width=work_pix.width, height=work_pix.height)
     try:
         png_bytes = work_pix.tobytes("png")
     except Exception:
-        return "", False
+        return failed('render_err')
     if not png_bytes:
-        return "", False
+        return failed('render_err')
     langs, tessdata_dir = _ocr_langs_and_tessdata()
+    if status_out is not None:
+        status_out['ocr_langs'] = langs
     env = {"OMP_THREAD_LIMIT": "1"}
     if tessdata_dir:
         env["TESSDATA_PREFIX"] = tessdata_dir
@@ -293,15 +310,11 @@ def _ocr_pixmap(pix, *, timeout: float | None = None, status_out: dict | None = 
             check=False,
         )
     except subprocess.TimeoutExpired:
-        if status_out is not None:
-            status_out["timed_out"] = True
-        return "", False
+        return failed('timeout')
     except OSError:
-        return "", False
+        return failed('no_binary')
     if proc.returncode != 0:
-        if status_out is not None and proc.returncode in (-signal.SIGXCPU, 128 + signal.SIGXCPU):
-            status_out["timed_out"] = True
-        return "", False
+        return failed('cpu_limit' if proc.returncode in (-signal.SIGXCPU, 128 + signal.SIGXCPU) else 'rc_nonzero')
     raw = (proc.stdout or b"").decode("utf-8", errors="replace")
     return _normalize_ocr_text(raw), True
 
@@ -313,6 +326,34 @@ def _call_ocr_pixmap(pix, *, timeout: float | None = None, status_out: dict | No
     if _ocr_pixmap is _ORIG_OCR_PIXMAP:
         return _ocr_pixmap(pix, timeout=timeout, status_out=status_out)
     return _ocr_pixmap(pix)
+
+
+def _elapsed_ms(start):
+    return (time.perf_counter_ns() - start) // 1_000_000
+
+
+def _page_metrics(diagnostics, number, started, pix=None, outcome='render_err'):
+    page = dict(page_no=number, render_ms=_elapsed_ms(started), ocr_ms=0, ocr_chars=0, outcome=outcome)
+    if pix is not None:
+        page.update(width=pix.width, height=pix.height)
+    diagnostics['pages'].append(page)
+    return page
+
+
+def _recognize(pix, page, timeout):
+    """Keep transient OCR text out of the page metrics."""
+    started = time.perf_counter_ns()
+    status = {}
+    try:
+        text, used = _call_ocr_pixmap(pix, timeout=timeout, status_out=status)
+        if used:
+            page.update(ocr_chars=len(text), outcome='ok' if text else 'no_text')
+        return text, used, bool(status.get('timed_out'))
+    finally:
+        page['ocr_ms'] = _elapsed_ms(started)
+        for key in ('width', 'height', 'outcome', 'ocr_langs'):
+            if key in status:
+                page[key] = status[key]
 
 
 def _pdf_decode_name(raw_name: str) -> str:
@@ -1074,7 +1115,10 @@ def _page_dpi(width, height):
     return min(150, int(MAX_IMAGE_DIM * 72 / longest)) if 0 < longest < float('inf') else 0
 
 
-def extract(kind, data):
+def extract(kind, data, *, diagnostics=None):
+    if diagnostics is None:
+        diagnostics = {}
+    diagnostics.update(pages=[], qr_failed=False, links_failed=False)
     if len(data) > MAX_INPUT:
         return {'status': 'limit'}
     if kind in ('png', 'jpeg'):
@@ -1084,32 +1128,33 @@ def extract(kind, data):
                 return {'status': 'invalid'}
             page = doc[0]
             rect = page.rect
+            started = time.perf_counter_ns()
             if rect.width > MAX_IMAGE_DIM or rect.height > MAX_IMAGE_DIM:
+                _page_metrics(diagnostics, 1, started, outcome='oversized')
                 return {'status': 'limit'}
-            pix = page.get_pixmap(colorspace=pymupdf.csGRAY, alpha=False)
-            qr_hosts = _qr_hosts_from_pixmap(pix)
-            if max(rect.width, rect.height) > MAX_OCR_EDGE:
-                scale = MAX_OCR_EDGE / max(rect.width, rect.height)
-                ocr_pix = page.get_pixmap(
-                    matrix=pymupdf.Matrix(scale, scale),
-                    colorspace=pymupdf.csGRAY,
-                    alpha=False,
-                )
-            else:
+            try:
+                pix = page.get_pixmap(colorspace=pymupdf.csGRAY, alpha=False)
                 ocr_pix = pix
-            ocr_status: dict = {}
-            ocr_text, ocr_used = _call_ocr_pixmap(
-                ocr_pix,
-                timeout=OCR_TIMEOUT_S,
-                status_out=ocr_status,
-            )
+                if max(rect.width, rect.height) > MAX_OCR_EDGE:
+                    scale = MAX_OCR_EDGE / max(rect.width, rect.height)
+                    ocr_pix = page.get_pixmap(
+                        matrix=pymupdf.Matrix(scale, scale),
+                        colorspace=pymupdf.csGRAY,
+                        alpha=False,
+                    )
+            except Exception:
+                _page_metrics(diagnostics, 1, started)
+                raise
+            ocr_status = _page_metrics(diagnostics, 1, started, ocr_pix)
+            qr_hosts = _qr_hosts_from_pixmap(pix, diagnostics)
+            ocr_text, ocr_used, ocr_timed_out = _recognize(ocr_pix, ocr_status, OCR_TIMEOUT_S)
             ocr_hosts = _extract_http_hosts(ocr_text)[:MAX_OCR_HOSTS] if ocr_text else []
             out = {'status': 'ok', 'text': '', 'qr_hosts': qr_hosts, 'ocr_used': bool(ocr_used)}
             if ocr_text:
                 out['ocr_text'] = ocr_text
             if ocr_hosts:
                 out['ocr_hosts'] = ocr_hosts
-            if ocr_status.get('timed_out'):
+            if ocr_timed_out:
                 out['ocr_timed_out'] = True
             return out
     if kind == 'pdf':
@@ -1151,7 +1196,7 @@ def extract(kind, data):
                             if len(link_hosts_set) >= MAX_LINK_HOSTS:
                                 break
                     except Exception:
-                        pass
+                        diagnostics['links_failed'] = True
                 need_qr = idx < MAX_QR_PAGES and len(qr_hosts) < MAX_QR_HOSTS
                 stripped_page_text = text.strip()
                 has_images = False
@@ -1159,9 +1204,11 @@ def extract(kind, data):
                     if not stripped_page_text:
                         has_images = True
                     else:
+                        started = time.perf_counter_ns()
                         try:
                             has_images = bool(page.get_images())
                         except Exception:
+                            _page_metrics(diagnostics, idx + 1, started)
                             has_images = False
                 need_ocr = (
                     idx < MAX_OCR_PAGES
@@ -1170,34 +1217,39 @@ def extract(kind, data):
                     and has_images
                 )
                 if need_qr or need_ocr:
+                    started = time.perf_counter_ns()
+                    dpi = None
                     try:
                         dpi = _page_dpi(page.rect.width, page.rect.height)
                         pix = page.get_pixmap(dpi=dpi, colorspace=pymupdf.csGRAY, alpha=False) if dpi else None
                     except Exception:
                         pix = None
+                    if need_ocr:
+                        page_status = _page_metrics(diagnostics, idx + 1, started, pix,
+                                                    'oversized' if dpi == 0 else 'render_err')
+                    if need_qr and pix is None:
+                        diagnostics['qr_failed'] = True
                     if pix is not None:
                         if need_qr:
                             try:
-                                for h in _qr_hosts_from_pixmap(pix):
+                                for h in _qr_hosts_from_pixmap(pix, diagnostics):
                                     if h not in qr_hosts and len(qr_hosts) < MAX_QR_HOSTS:
                                         qr_hosts.append(h)
                             except Exception:
-                                pass
+                                diagnostics['qr_failed'] = True
                         if need_ocr:
                             if ocr_deadline is None:
                                 ocr_deadline = time.monotonic() + OCR_TOTAL_TIMEOUT_S
                             remaining = ocr_deadline - time.monotonic()
                             if remaining <= 0.5:
+                                page_status['outcome'] = 'timeout'
                                 ocr_timed_out = True
                             else:
                                 try:
-                                    page_status: dict = {}
-                                    page_ocr, page_ocr_used = _call_ocr_pixmap(
-                                        pix,
-                                        timeout=min(OCR_TIMEOUT_S, remaining),
-                                        status_out=page_status,
+                                    page_ocr, page_ocr_used, page_timed_out = _recognize(
+                                        pix, page_status, min(OCR_TIMEOUT_S, remaining),
                                     )
-                                    if page_status.get('timed_out'):
+                                    if page_timed_out:
                                         ocr_timed_out = True
                                     if page_ocr_used:
                                         ocr_used = True
@@ -1405,11 +1457,18 @@ def main():
     resource.setrlimit(resource.RLIMIT_NPROC, (16, 16))
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     data = sys.stdin.buffer.read(MAX_INPUT + 1)
+    diagnostics = {}
     try:
-        result = {'status': 'limit'} if len(data) > MAX_INPUT else extract(sys.argv[1], data)
+        result = {'status': 'limit'} if len(data) > MAX_INPUT else extract(sys.argv[1], data, diagnostics=diagnostics)
     except Exception:
         result = {'status': 'invalid'}
-    sys.stdout.write(json.dumps(result))
+    # This file is the only project module mounted inside bwrap. The optional
+    # record shares the existing stdout byte limit and never displaces evidence.
+    output = json.dumps(result)
+    extra = json.dumps(diagnostics)
+    if diagnostics and len(extra) <= 1024 and len(output) + 1 + len(extra) <= 650_000:
+        output += '\x1e' + extra
+    sys.stdout.write(output)
 
 
 if __name__ == '__main__':

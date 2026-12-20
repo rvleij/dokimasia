@@ -318,7 +318,7 @@ def sandbox_command(kind):
     return cmd
 
 
-def extract_sandboxed(kind, data, *, timeout: float | None = None):
+def extract_sandboxed(kind, data, *, timeout: float | None = None, diagnostics=None):
     if kind not in ALL_SANDBOX_KINDS:
         return {'status': 'unsupported'}
     if len(data) > MAX_INPUT:
@@ -364,9 +364,31 @@ def extract_sandboxed(kind, data, *, timeout: float | None = None):
                             'timeout' if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)) else 'sandbox_failed'}
             if proc.returncode:
                 return {'status': 'sandbox_failed'}
-            return attachment_channel.decode_result(out)
+            return attachment_channel.decode_frame(out, diagnostics)
     except (OSError, RuntimeError, ValueError):
         return {'status': 'sandbox_unavailable'}
+
+
+def _unsupported_bucket(mime, extension):
+    """Only these fixed categories can enter coverage, never the source strings."""
+    if extension in ('p7s', 'sig') or mime in (
+            'application/pkcs7-signature', 'application/x-pkcs7-signature', 'application/pgp-signature'):
+        return 'signature'
+    if extension in ('zip', 'gz', '7z', 'rar', 'tar', 'bz2') or mime in (
+            'application/zip', 'application/gzip', 'application/x-7z-compressed', 'application/x-rar-compressed'):
+        return 'archive'
+    if extension in ('doc', 'xls', 'ppt', 'docm', 'xlsm', 'pptm', 'odt', 'ods', 'odp', 'rtf') or mime in (
+            'application/msword', 'application/vnd.ms-excel', 'application/vnd.ms-powerpoint'):
+        return 'office'
+    if extension in ('eml', 'msg') or mime.startswith('message/'):
+        return 'message'
+    if mime.startswith(('audio/', 'video/')):
+        return 'audio_video'
+    if mime.startswith('image/'):
+        return 'image'
+    if mime.startswith('text/'):
+        return 'text'
+    return 'other'
 
 
 def inspect_attachments(msg) -> tuple[list[dict], list[dict], list[str], dict]:
@@ -394,23 +416,41 @@ def inspect_attachments(msg) -> tuple[list[dict], list[dict], list[str], dict]:
     remaining_html = MAX_HTML_DATA_SCAN_BYTES
     seen_img_hashes: set[str] = set()
     image_gaps = 0
+    attachment_no = 0
+    recording = attachment_channel.telemetry_callback.get() is not None
 
-    def image_gap(index: int, status: str) -> None:
+    def report(kind, status, **metrics):
+        nonlocal attachment_no
+        # Inline images can share a MIME index. Give each bounded attempt its own ordinal.
+        attachment_no += 1
+        attachment_channel.report_attachment(attachment_no, kind, status, **metrics)
+
+    def image_gap(index: int, status: str, *, inspected=False) -> None:
         # Keep coverage bounded even when a message has many embedded images.
         nonlocal image_gaps
         if image_gaps < MAX_ATTACHMENTS:
             coverage.append({'index': index, 'status': status})
             image_gaps += 1
+            if not inspected:
+                report(img_kind or 'other', status)
 
     def inspect(kind: str, data: bytes) -> dict:
         nonlocal budget_exceeded
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             budget_exceeded = True
+            report(kind, 'budget_exceeded')
             return {'status': 'budget_exceeded'}
-        if remaining <= attachment_channel.DEADLINE:
-            return attachment_channel.extract_external(kind, data, deadline=deadline)
-        return attachment_channel.extract_external(kind, data)
+        options = {'deadline': deadline} if remaining <= attachment_channel.DEADLINE else {}
+        if not recording:
+            return attachment_channel.extract_external(kind, data, **options)
+        diagnostics = {}
+        started = time.perf_counter_ns()
+        result = attachment_channel.extract_external(kind, data, diagnostics=diagnostics, **options)
+        elapsed = (time.perf_counter_ns() - started) // 1_000_000
+        counts = {'ocr_chars': len(result.get('ocr_text', ''))} if 'pages' in diagnostics else {}
+        report(kind, result['status'], duration_ms=elapsed, size_bytes=len(data), diagnostics=diagnostics, **counts)
+        return result
 
     def _collect_ocr(result: dict, attachment_meta: dict, seen_ibans: set[str]) -> None:
         nonlocal ocr_text_len, ocr_used
@@ -489,7 +529,7 @@ def inspect_attachments(msg) -> tuple[list[dict], list[dict], list[str], dict]:
             img_item = {'index': index, 'sha256': img_sha}
             result = inspect(img_kind, data)
             if result['status'] != 'ok':
-                image_gap(index, result['status'])
+                image_gap(index, result['status'], inspected=True)
                 if result['status'] == 'timeout':
                     ocr_timed_out = True
             else:
@@ -544,7 +584,7 @@ def inspect_attachments(msg) -> tuple[list[dict], list[dict], list[str], dict]:
                 result = inspect(d_kind, d_bytes)
                 status = result['status']
                 if status != 'ok':
-                    image_gap(index, status)
+                    image_gap(index, status, inspected=True)
                     if status == 'timeout' and d_kind in ('png', 'jpeg'):
                         ocr_timed_out = True
                     if status == 'budget_exceeded':
@@ -576,21 +616,28 @@ def inspect_attachments(msg) -> tuple[list[dict], list[dict], list[str], dict]:
             continue
         count += 1
         if count > MAX_ATTACHMENTS:
+            report('other', 'attachment_count_limit')
             coverage.append({'index': index, 'status': 'attachment_count_limit'})
             break
         item: dict = {'index': index}
         if not enabled:
+            report('other', 'disabled')
             coverage.append(dict(item, status='disabled')); continue
         kind = TYPES.get(mime) or EXTRA_TYPES.get(mime) or Path(name.lower()).suffix.removeprefix('.')
         if kind not in ALL_DOC_KINDS:
-            coverage.append(dict(item, status='unsupported')); continue
+            bucket = _unsupported_bucket(mime, kind)
+            report('other', 'unsupported', mime_bucket=bucket)
+            coverage.append(dict(item, status='unsupported', mime_bucket=bucket))
+            continue
         # Limit encoded MIME size before decoding; parent already holds the message.
         payload = part.get_payload()
         if not isinstance(payload, str) or len(payload) > MAX_INPUT * 2:
+            report(kind, 'limit')
             coverage.append(dict(item, status='limit')); continue
         data = part.get_payload(decode=True) or b''
         total += len(data)
         if len(data) > MAX_INPUT or total > MAX_TOTAL:
+            report(kind, 'limit')
             coverage.append(dict(item, status='limit')); continue
         item['sha256'] = hashlib.sha256(data).hexdigest()
         if kind == 'svg':

@@ -673,7 +673,7 @@ class PortalAgentHarnessPgTests(DecisionFixture, unittest.TestCase):
             "flood_suppressed_push": True,
         })
         bob_ev = json.dumps({
-            "floor": "safe",
+            "floor": "safe", "ocr_timed_out": True, "attachment_budget_exceeded": True,
             "ocr_used": True,
             "signal_codes": ["ocr_link_host"],
             "ocr_link_hosts": ["bob-secret-ocr.example"],
@@ -690,11 +690,14 @@ class PortalAgentHarnessPgTests(DecisionFixture, unittest.TestCase):
                     'Alice OCR Flood Mail', 'suspicious', 0.94, 'phishing', 'fast-v1', 150, 'classified', %s),
                    (%s, 17, 302, '<a-302@ex>', %s, 'clean@org-alice.example', 'org-alice.example',
                     'Alice OCR Clean Mail', 'safe', 0.98, 'personal', 'fast-v1', 110, 'classified', %s),
+                   (%s, 17, 303, '<a-303@ex>', %s, 'test@example.org', 'example.org',
+                    'Timeout only', 'review', 0.1, 'personal', 'fast-v1', 140, 'classified', %s),
                    (%s, 17, 401, '<b-401@ex>', %s, 'bob@org-bob.example', 'org-bob.example',
                     'Bob OCR Secret', 'review', 0.80, 'phishing', 'fast-v1', 120, 'classified', %s)""",
                 (
                     ALICE_MB, now_ts - 90, alice_ev,
                     ALICE_MB, now_ts - 45, json.dumps({"ocr_used": True}),
+                    ALICE_MB, now_ts - 40, json.dumps({"ocr_timed_out": True, "attachment_budget_exceeded": True}),
                     BOB_MB, now_ts - 30, bob_ev,
                 ),
             )
@@ -755,7 +758,7 @@ class PortalAgentHarnessPgTests(DecisionFixture, unittest.TestCase):
                 st = portal_read.statistics_overview(cards_conn, ["alice"])
                 self.assertEqual(
                     st["telemetry"]["ocr_30d"],
-                    {"scanned": 2, "clean": 1, "link_hits": 1, "lookalike_hits": 1, "flagged": 1},
+                    {"scanned": 2, "clean": 1, "link_hits": 1, "lookalike_hits": 1, "flagged": 1, "timed_out": 1, "budget_exceeded": 1},
                 )
                 self.assertEqual([f["peak_distinct_15m"] for f in st["flood_history"]], [49])
                 st_html = portal_pages.statistics(st, ["alice"], "")

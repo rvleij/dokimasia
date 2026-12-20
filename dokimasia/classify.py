@@ -10,8 +10,10 @@ import time
 import unicodedata
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 
+from . import telemetry
 from .features import reply_line
 
 log = logging.getLogger(__name__)
@@ -1029,6 +1031,29 @@ def build_chat_payload(
     return payload
 
 
+@contextmanager
+def _model_attempt(stage, index):
+    """Time one transport and validation attempt, excluding any retry backoff."""
+    start = time.monotonic_ns()
+    metrics = {"attempt": index + 1, "retry": index > 0}
+    outcome = "error"
+    try:
+        yield metrics
+        outcome = "ok"
+    except (InvalidModelResponse, json.JSONDecodeError, KeyError):
+        outcome = "invalid"
+        raise
+    except TimeoutError:
+        outcome = "timeout"
+        raise
+    except urllib.error.URLError as exc:
+        outcome = "timeout" if isinstance(exc.reason, TimeoutError) else "unavailable"
+        raise
+    finally:
+        outcome = metrics.pop("outcome", outcome)
+        telemetry.event(stage, outcome, (time.monotonic_ns() - start) // 1_000_000, **metrics)
+
+
 def call(cfg, prompt: str, api_key: str, *, lang: str | None = None) -> Verdict:
     # `max_tokens` covers the model's HIDDEN reasoning as well as the answer: 0 means
     # unlimited (omit cap). When a positive cap truncates (`finish_reason == "length"`),
@@ -1048,28 +1073,32 @@ def call(cfg, prompt: str, api_key: str, *, lang: str | None = None) -> Verdict:
             headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"})
         t0 = time.time()
         try:
-            with urllib.request.urlopen(req, timeout=cfg.timeout) as resp:
-                body = read_provider_reply(resp)
-            content = reply_content(body)
-            if content is None:
-                cap_label = budget if budget > 0 else "omitted"
-                last = InvalidModelResponse(f"output truncated at max_tokens={cap_label}")
-                if budget > 0:
-                    budget = 0
-                    continue
-                break
-            tokens_in, tokens_out, raw_model = reply_usage(body, cfg.model)
-            try:
-                v = parse_response(content, strict=True)
-            except InvalidModelResponse as exc:
-                last = exc
-                if invalid_answer_retries < 1:
-                    invalid_answer_retries += 1
-                    continue
-                raise
-            v.tokens_in, v.tokens_out, v.raw_model = tokens_in, tokens_out, raw_model
-            v.latency_ms = int((time.time() - t0) * 1000)
-            return v
+            with _model_attempt("classifier_attempt", attempt) as metrics:
+                with urllib.request.urlopen(req, timeout=cfg.timeout) as resp:
+                    body = read_provider_reply(resp)
+                content = reply_content(body)
+                if content is None:
+                    metrics["outcome"] = "truncated"
+                    cap_label = budget if budget > 0 else "omitted"
+                    last = InvalidModelResponse(f"output truncated at max_tokens={cap_label}")
+                    if budget > 0:
+                        budget = 0
+                        continue
+                    break
+                tokens_in, tokens_out, raw_model = reply_usage(body, cfg.model)
+                metrics.update(tokens_in=tokens_in, tokens_out=tokens_out)
+                try:
+                    v = parse_response(content, strict=True)
+                except InvalidModelResponse as exc:
+                    metrics["outcome"] = "invalid"
+                    last = exc
+                    if invalid_answer_retries < 1:
+                        invalid_answer_retries += 1
+                        continue
+                    raise
+                v.tokens_in, v.tokens_out, v.raw_model = tokens_in, tokens_out, raw_model
+                v.latency_ms = int((time.time() - t0) * 1000)
+                return v
         except InvalidModelResponse:
             raise
         except (urllib.error.URLError, TimeoutError, KeyError, ClassifierError) as exc:
@@ -1100,19 +1129,22 @@ def call_structured(cfg, system: str, prompt: str, api_key: str, *,
             data=json.dumps(payload).encode(),
             headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=cfg.timeout) as resp:
-                body = read_provider_reply(resp)
-            content = reply_content(body)
-            if content is None:
-                cap_label = budget if budget > 0 else "omitted"
-                last = InvalidModelResponse(f"output truncated at max_tokens={cap_label}")
-                if budget > 0:
-                    budget = 0
-                    continue
-                break
-            obj = json_from_model_text(content)
-            tokens_in, tokens_out, _ = reply_usage(body, cfg.model)
-            return obj, tokens_in, tokens_out
+            with _model_attempt("structured_attempt", attempt) as metrics:
+                with urllib.request.urlopen(req, timeout=cfg.timeout) as resp:
+                    body = read_provider_reply(resp)
+                content = reply_content(body)
+                if content is None:
+                    metrics["outcome"] = "truncated"
+                    cap_label = budget if budget > 0 else "omitted"
+                    last = InvalidModelResponse(f"output truncated at max_tokens={cap_label}")
+                    if budget > 0:
+                        budget = 0
+                        continue
+                    break
+                obj = json_from_model_text(content)
+                tokens_in, tokens_out, _ = reply_usage(body, cfg.model)
+                metrics.update(tokens_in=tokens_in, tokens_out=tokens_out)
+                return obj, tokens_in, tokens_out
         except (urllib.error.URLError, TimeoutError, KeyError, ClassifierError,
                 json.JSONDecodeError, TypeError) as exc:
             # JSONDecodeError: a non-JSON HTTP body (a proxy error page) — same policy
@@ -1342,19 +1374,22 @@ def second_opinion(cfg, prompt: str, api_key: str, *, lang: str | None = None) -
             headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-                body = read_provider_reply(resp)
-            content = reply_content(body)
-            if content is None:
-                reason = "truncated"
-                if attempt == 0 and budget > 0:
-                    budget = 0
-                    continue
-                break
-            res = parse_second_opinion(content, lang=lang)
-            _, _, res["model"] = reply_usage(body, cfg.model)
-            res["latency_ms"] = int((time.time() - t0) * 1000)
-            return res
+            with _model_attempt("opinion_attempt", attempt) as metrics:
+                with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                    body = read_provider_reply(resp)
+                content = reply_content(body)
+                if content is None:
+                    metrics["outcome"] = "truncated"
+                    reason = "truncated"
+                    if attempt == 0 and budget > 0:
+                        budget = 0
+                        continue
+                    break
+                res = parse_second_opinion(content, lang=lang)
+                tokens_in, tokens_out, res["model"] = reply_usage(body, cfg.model)
+                metrics.update(tokens_in=tokens_in, tokens_out=tokens_out)
+                res["latency_ms"] = int((time.time() - t0) * 1000)
+                return res
         except urllib.error.HTTPError as exc:
             code = getattr(exc, "code", 0)
             exc.close()

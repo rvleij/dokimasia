@@ -530,6 +530,8 @@ def mail_detail(conn, labels, mailbox_label: str, uidvalidity: int, uid: int) ->
                 )
                 if dsp_rows:
                     row['domain_style_profile'] = dict(dsp_rows[0])
+        from . import diagnostics
+        row['analysis'] = diagnostics.history(cur, mailbox, int(uidvalidity), int(uid))
         row['investigator'] = investigator_run_for_mail(cur, mailbox, int(uidvalidity), int(uid))
         return row
 
@@ -784,7 +786,7 @@ def statistics_overview(conn, labels) -> dict:
                 'a2a_today': 0, 'a2a_7d': 0,
             },
             'a2a_agents': [],
-            'ocr_30d': {'scanned': 0, 'clean': 0, 'link_hits': 0, 'lookalike_hits': 0, 'flagged': 0},
+            'ocr_30d': {'scanned': 0, 'clean': 0, 'link_hits': 0, 'lookalike_hits': 0, 'flagged': 0, 'timed_out': 0, 'budget_exceeded': 0},
         },
         'flood_history': [],
         'conversation_summary': {
@@ -1118,38 +1120,29 @@ def statistics_overview(conn, labels) -> dict:
         out['telemetry']['a2a_agents'] = [dict(r) for r in a2a_rows]
 
         # 8b. Offline OCR 30-day scan volume (ACL-scoped, safe JSONB equality & ?)
-        ocr_rows = _safe_query(
-            cur,
-            '''SELECT count(*)::int AS scanned,
-                      count(*) FILTER (
-                          WHERE NOT (COALESCE(measured->'signal_codes', '[]'::jsonb) ? 'ocr_link_host')
-                            AND NOT (COALESCE(measured->'signal_codes', '[]'::jsonb) ? 'ocr_lookalike_domain')
-                      )::int AS clean,
-                      count(*) FILTER (
-                          WHERE COALESCE(measured->'signal_codes', '[]'::jsonb) ? 'ocr_link_host'
-                      )::int AS link_hits,
-                      count(*) FILTER (
-                          WHERE COALESCE(measured->'signal_codes', '[]'::jsonb) ? 'ocr_lookalike_domain'
-                      )::int AS lookalike_hits,
-                      count(*) FILTER (
-                          WHERE verdict IN ('review', 'suspicious', 'phishing')
-                      )::int AS flagged
-               FROM portal_mail_stream
-               WHERE mailbox = ANY(%s)
-                 AND first_seen >= %s
-                 AND measured IS NOT NULL
-                 AND (
-                     measured->'ocr_used' = 'true'::jsonb
-                     OR COALESCE(measured->'signal_codes', '[]'::jsonb) ? 'ocr_link_host'
-                     OR COALESCE(measured->'signal_codes', '[]'::jsonb) ? 'ocr_lookalike_domain'
-                 )''',
-            (scope, since_30d),
-        )
+        # Timeout-only messages do not contribute to any successful scan denominator.
+        ocr_rows = _safe_query(cur, '''
+            WITH scans AS (
+                SELECT verdict, measured,
+                       COALESCE(measured->'signal_codes', '[]'::jsonb) ? 'ocr_link_host' AS link,
+                       COALESCE(measured->'signal_codes', '[]'::jsonb) ? 'ocr_lookalike_domain' AS lookalike,
+                       measured->'ocr_used' = 'true'::jsonb AS used
+                FROM portal_mail_stream
+                WHERE mailbox = ANY(%s) AND first_seen >= %s AND measured IS NOT NULL
+            )
+            SELECT count(*) FILTER (WHERE used OR link OR lookalike) AS scanned,
+                   count(*) FILTER (WHERE used AND NOT link AND NOT lookalike) AS clean,
+                   count(*) FILTER (WHERE link) AS link_hits,
+                   count(*) FILTER (WHERE lookalike) AS lookalike_hits,
+                   count(*) FILTER (WHERE (used OR link OR lookalike)
+                         AND verdict IN ('review','suspicious','phishing')) AS flagged,
+                   count(*) FILTER (WHERE measured->'ocr_timed_out'='true') AS timed_out,
+                   count(*) FILTER (WHERE measured->'attachment_budget_exceeded'='true') AS budget_exceeded
+            FROM scans''', (scope, since_30d))
         if ocr_rows:
-            out['telemetry']['ocr_30d'] = {
-                k: int(ocr_rows[0][k] or 0)
-                for k in ('scanned', 'clean', 'link_hits', 'lookalike_hits', 'flagged')
-            }
+            out['telemetry']['ocr_30d'].update({k: int(v or 0) for k,v in ocr_rows[0].items()})
+        from . import diagnostics
+        out['telemetry']['analysis'] = diagnostics.statistics(cur, scope)
 
         # 9. Phase 1–2 Conversation Identity Maturity & 180-Day Backfill + Flood History (ACL-scoped)
         out['flood_history'] = _flood_history_rows(cur, scope)

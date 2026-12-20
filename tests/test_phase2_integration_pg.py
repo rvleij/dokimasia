@@ -18,6 +18,7 @@ Covers:
 """
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timezone
 from email.message import EmailMessage
@@ -27,9 +28,12 @@ import threading
 import unittest
 from unittest.mock import MagicMock, patch
 
+from psycopg2.extras import RealDictCursor
+
 from dokimasia import (
     backfill,
     classify,
+    diagnostics,
     imap_client,
     integrity,
     investigator,
@@ -40,7 +44,8 @@ from dokimasia import (
 )
 from dokimasia.store import Store
 from tests.gap_fixtures import Box, config
-from tests.test_decisions_pg import DecisionFixture, SOCKET
+from tests.instance_fixture import FIXTURE_PATH
+from tests.test_decisions_pg import DecisionFixture, SOCKET, db
 
 
 def _make_mail(
@@ -336,6 +341,7 @@ class Phase2IntegrationPgTests(DecisionFixture, unittest.TestCase):
         return json.loads(row[0])
 
     def test_end_to_end_held_pivot_upgrade_and_outbox_move(self):
+        self.query("TRUNCATE dokimasia.analysis_message CASCADE")
         raw = _make_mail(
             101,
             sender="New Vendor <billing@new-vendor.example>",
@@ -420,6 +426,28 @@ class Phase2IntegrationPgTests(DecisionFixture, unittest.TestCase):
         self.assertEqual(self._alert_count(), 1)
         ev = self._evidence(101)
         self.assertEqual(ev["investigator"]["outcome"], "upgrade")
+
+        # Read the same timeline the restricted portal sees, after the complete
+        # handoff from intake to read-only investigation to the mailbox writer.
+        with patch.dict("os.environ", DOKIMASIA_INSTANCE_CONFIG=str(FIXTURE_PATH)), \
+                closing(db("dokimasia_cards")) as reader, reader, reader.cursor(cursor_factory=RealDictCursor) as cur:
+            result = diagnostics.history(cur, self.mailbox, 777, 101)
+        self.assertFalse(result["partial"])
+        self.assertEqual([r["kind"] for r in result["runs"]], ["initial", "investigation", "outbox"])
+        intake, investigation, outbox = [
+            {e["stage"]: e["metrics"] for e in run["events"]} for run in result["runs"]
+        ]
+        self.assertTrue(intake["verdict"]["held"])
+        self.assertTrue(intake["enqueue"]["queued"])
+        self.assertIn("ask_non_mature", intake["trigger"]["gates"])
+        self.assertEqual(investigation["investigator_tool"]["tool"], "get_passive_domain_intel")
+        self.assertEqual(investigation["evidence_contract"]["contract_outcome"], "upgrade")
+        self.assertTrue(outbox["copy_verify"]["verified"])
+        self.assertTrue(outbox["expunge_verify"]["verified"])
+        self.assertEqual(result["runs"][-1]["outcome"], "applied")
+        for private in (self.mailbox, "new-vendor.example", "Urgent wire transfer", "EUR 4200",
+                        "Looks like an invoice", "Domain CT age", "AI Quarantine"):
+            self.assertNotIn(private, result["report"])
 
     def test_safe_assessment_preserves_off_channel_blocker_in_trace(self):
         raw = _make_mail(102, sender="Alice <alice@supplier.example>", subject="New contact",

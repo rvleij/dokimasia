@@ -28,7 +28,7 @@ import urllib.request
 from typing import Any
 from urllib.parse import urlparse
 
-from . import baseline, bills, classify, config, conversation, flag_investigation, imap_context, public_suffix
+from . import baseline, bills, classify, config, conversation, flag_investigation, imap_context, public_suffix, telemetry
 
 log = logging.getLogger(__name__)
 
@@ -2420,67 +2420,82 @@ def run_investigation(
             temperature=0.2,
         )
 
+    model_attempt = 0
+
     def _call_model(cfg_override: config.LlmCfg | None = None) -> tuple[dict[str, Any] | None, str]:
-        nonlocal tokens_in, tokens_out, model_used, steps_taken
+        nonlocal tokens_in, tokens_out, model_used, steps_taken, model_attempt
         call_cfg = cfg_override if cfg_override is not None else llm_cfg
         retried_truncation = False
         while True:
             rem = deadline - time.monotonic()
             if rem <= 0:
                 return None, "wall_clock_timeout"
-            try:
-                if transport is not None:
-                    resp = transport(list(messages), call_cfg)
-                else:
-                    resp = _default_transport(
-                        list(messages),
-                        call_cfg,
-                        timeout_s=min(float(call_cfg.timeout), max(1.0, rem)),
+            model_attempt += 1
+            metrics = {"attempt": model_attempt, "retry": retried_truncation or cfg_override is not None}
+            with telemetry.span("investigator_model") as step:
+                try:
+                    if transport is not None:
+                        resp = transport(list(messages), call_cfg)
+                    else:
+                        resp = _default_transport(
+                            list(messages),
+                            call_cfg,
+                            timeout_s=min(float(call_cfg.timeout), max(1.0, rem)),
+                        )
+                except TimeoutError:
+                    step.finish("timeout", **metrics)
+                    return None, "timeout"
+                except urllib.error.URLError as exc:
+                    is_to = (
+                        isinstance(getattr(exc, "reason", None), TimeoutError)
+                        or "timed out" in str(getattr(exc, "reason", "")).lower()
                     )
-            except TimeoutError:
-                return None, "timeout"
-            except urllib.error.URLError as exc:
-                is_to = (
-                    isinstance(getattr(exc, "reason", None), TimeoutError)
-                    or "timed out" in str(getattr(exc, "reason", "")).lower()
-                )
-                return None, "timeout" if is_to else "network_error"
-            except Exception as exc:
-                return None, f"transport_error:{type(exc).__name__}"
+                    reason = "timeout" if is_to else "network_error"
+                    step.finish(reason, **metrics)
+                    return None, reason
+                except Exception as exc:
+                    step.finish("error", **metrics)
+                    return None, f"transport_error:{type(exc).__name__}"
 
-            if time.monotonic() > deadline:
-                return None, "wall_clock_timeout"
+                if time.monotonic() > deadline:
+                    step.finish("timeout", **metrics)
+                    return None, "wall_clock_timeout"
 
-            try:
-                content, t_in, t_out, m_name = _extract_transport_reply(resp, call_cfg.model)
-                tokens_in += t_in
-                tokens_out += t_out
-                if m_name:
-                    model_used = m_name
-                steps_taken += 1
-                parsed = _parse_step_json(content)
-                return parsed, ""
-            except InvestigatorTruncatedError as exc:
-                tokens_in += exc.tokens_in
-                tokens_out += exc.tokens_out
-                if exc.model:
-                    model_used = exc.model
-                steps_taken += 1
-                cur_max = int(getattr(call_cfg, "max_tokens", 0) or 0)
-                if not retried_truncation and cur_max > 0 and time.monotonic() < deadline:
-                    log.warning(
-                        "investigator step truncated at max_tokens=%s (tokens_out=%s); retrying without token cap",
-                        cur_max, exc.tokens_out,
-                    )
-                    retried_truncation = True
-                    call_cfg = _uncapped_cfg(call_cfg)
-                    continue
-                log.warning("investigator step truncated (tokens_out=%s)", exc.tokens_out)
-                return None, "truncated"
-            except classify.ClassifierError as exc:
-                log.warning("investigator step parse failed: %s", exc)
-                return None, "malformed_json"
+                try:
+                    content, t_in, t_out, m_name = _extract_transport_reply(resp, call_cfg.model)
+                    metrics.update(tokens_in=t_in, tokens_out=t_out)
+                    tokens_in += t_in
+                    tokens_out += t_out
+                    if m_name:
+                        model_used = m_name
+                    steps_taken += 1
+                    parsed = _parse_step_json(content)
+                    step.finish("ok", **metrics)
+                    return parsed, ""
+                except InvestigatorTruncatedError as exc:
+                    step.finish("truncated", tokens_in=exc.tokens_in, tokens_out=exc.tokens_out, **metrics)
+                    tokens_in += exc.tokens_in
+                    tokens_out += exc.tokens_out
+                    if exc.model:
+                        model_used = exc.model
+                    steps_taken += 1
+                    cur_max = int(getattr(call_cfg, "max_tokens", 0) or 0)
+                    if not retried_truncation and cur_max > 0 and time.monotonic() < deadline:
+                        log.warning(
+                            "investigator step truncated at max_tokens=%s (tokens_out=%s); retrying without token cap",
+                            cur_max, exc.tokens_out,
+                        )
+                        retried_truncation = True
+                        call_cfg = _uncapped_cfg(call_cfg)
+                        continue
+                    log.warning("investigator step truncated (tokens_out=%s)", exc.tokens_out)
+                    return None, "truncated"
+                except classify.ClassifierError as exc:
+                    step.finish("malformed_json", **metrics)
+                    log.warning("investigator step parse failed: %s", exc)
+                    return None, "malformed_json"
 
+    tool_attempt = 0
     json_retries = 0
     next_call_cfg: config.LlmCfg | None = None
     for _step in range(eff_max_steps):
@@ -2515,12 +2530,17 @@ def run_investigation(
         # Tool call step
         tool_name = parsed["tool"]
         tool_args = parsed["args"]
-        try:
-            tool_out = belt.call(tool_name, tool_args)
-        except imap_context.ImapRestoreError:
-            raise
-        except Exception as exc:
-            tool_out = {"ok": False, "error": f"tool_exception:{type(exc).__name__}"}
+        tool_attempt += 1
+        with telemetry.span("investigator_tool") as step:
+            try:
+                tool_out = belt.call(tool_name, tool_args)
+            except imap_context.ImapRestoreError:
+                step.finish("error", tool=tool_name, attempt=tool_attempt)
+                raise
+            except Exception as exc:
+                tool_out = {"ok": False, "error": f"tool_exception:{type(exc).__name__}"}
+            ok = isinstance(tool_out, dict) and tool_out.get("ok")
+            step.finish("ok" if ok else "error", tool=tool_name, attempt=tool_attempt)
 
         messages.append({
             "role": "assistant",
@@ -2566,26 +2586,33 @@ def run_investigation(
     phase1_level = int(getattr(decision, "level", 0) or 0)
     phase1_verdict = str(getattr(verdict_obj, "verdict", "safe") or "safe").strip().lower()
     eff_iban_proof = iban_website_proof or belt.evidence.get("iban_website_proof")
-    contract = verify_evidence_contract(
-        phase1_level=phase1_level,
-        phase1_verdict=phase1_verdict,
-        signals=({**(signals or {}), "inspection_incomplete": True}
-                 if belt.context_budget.limited else signals or {}),
-        verdict_obj=verdict_obj,
-        payment=payment,
-        inv_result=final_result,
-        tool_evidence=belt.evidence,
-        rdap_young=rdap_young,
-        ct_young=ct_young,
-        pub_intel=pub_intel,
-        relation=relation,
-        domain_relation=domain_relation,
-        brand_verified=brand_verified,
-        bill_warning=bill_warning,
-        links=links,
-        link_history=link_history,
-        iban_website_proof=eff_iban_proof,
-    )
+    with telemetry.span("evidence_contract") as step:
+        contract = verify_evidence_contract(
+            phase1_level=phase1_level,
+            phase1_verdict=phase1_verdict,
+            signals=({**(signals or {}), "inspection_incomplete": True}
+                     if belt.context_budget.limited else signals or {}),
+            verdict_obj=verdict_obj,
+            payment=payment,
+            inv_result=final_result,
+            tool_evidence=belt.evidence,
+            rdap_young=rdap_young,
+            ct_young=ct_young,
+            pub_intel=pub_intel,
+            relation=relation,
+            domain_relation=domain_relation,
+            brand_verified=brand_verified,
+            bill_warning=bill_warning,
+            links=links,
+            link_history=link_history,
+            iban_website_proof=eff_iban_proof,
+        )
+        step.finish(
+            "error" if final_result["verdict"] == "error" else "ok",
+            previous_level=phase1_level, verdict=final_result["verdict"], level=contract["target_level"],
+            contract_outcome=contract["outcome"], contract_reason=contract["reason"],
+            blocked_reason=contract.get("blocked_reason"),
+        )
 
     latency_ms = int(round((time.monotonic() - t0) * 1000))
     return {

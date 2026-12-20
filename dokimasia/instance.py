@@ -50,7 +50,7 @@ _FORBIDDEN_SECRET_SUFFIXES = (
 
 _ROOT_KEYS = frozenset({
     "instance", "mailboxes", "portal", "notifications", "features", "brands",
-    "web_search", "detection_packs", "auto_update",
+    "web_search", "detection_packs", "auto_update", "telemetry",
 })
 _INSTANCE_KEYS = frozenset({
     "name", "timezone", "language", "public_url", "state_dir", "dossier_dir",
@@ -790,6 +790,18 @@ class AutoUpdateCfg:
 
 
 @dataclasses.dataclass(frozen=True)
+class TelemetryCfg:
+    enabled: bool = True
+    retention_days: int = 30
+
+    def __post_init__(self):
+        if type(self.enabled) is not bool:
+            raise ValueError("telemetry.enabled must be a boolean")
+        if type(self.retention_days) is not int or not 1 <= self.retention_days <= 365:
+            raise ValueError("telemetry.retention_days must be an integer in 1..365")
+
+
+@dataclasses.dataclass(frozen=True)
 class InstanceConfig:
     instance: InstanceMeta
     mailboxes: Mapping[str, MailboxEntry]
@@ -803,6 +815,7 @@ class InstanceConfig:
     auto_update_explicit: bool = False
     extractor_apparmor_explicit: bool = False
     config_dir: pathlib.Path = dataclasses.field(default_factory=lambda: pathlib.Path("."))
+    telemetry: TelemetryCfg = dataclasses.field(default_factory=TelemetryCfg)
 
     def __post_init__(self) -> None:
         if not isinstance(self.auto_update_explicit, bool):
@@ -1069,6 +1082,10 @@ def load_instance(path: os.PathLike[str] | str) -> InstanceConfig:
         telegram=_expect_table(notif_raw, "telegram", "notifications.telegram"),
     )
 
+    telemetry_raw = _expect_table(raw, "telemetry", "telemetry")
+    _reject_unknown_keys(telemetry_raw, frozenset({"enabled", "retention_days"}), "telemetry")
+    telemetry = TelemetryCfg(**telemetry_raw)
+
     feat_raw = _expect_table(raw, "features", "features")
     _reject_unknown_keys(feat_raw, _FEATURES_KEYS, "features")
     rspamd_val = feat_raw.get("rspamd_headers", "auto")
@@ -1157,6 +1174,7 @@ def load_instance(path: os.PathLike[str] | str) -> InstanceConfig:
         portal=portal,
         notifications=notifications,
         features=features,
+        telemetry=telemetry,
         brands=brands,
         web_search=web_search,
         detection_packs=detection_packs,

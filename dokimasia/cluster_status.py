@@ -23,6 +23,7 @@ import platform
 import re
 import subprocess
 import time
+import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -542,6 +543,38 @@ def _database_status(conn, allowed_labels) -> tuple[dict, list[dict]]:
     return db_info, mailbox_rows
 
 
+def _telemetry_health(labels, ops, state_dir):
+    """Only read numeric counters from the selected workers' existing health files."""
+    try:
+        inst = _instance.current_instance()
+    except (OSError, RuntimeError, ValueError):
+        return {}
+    root = (state_dir or Path(os.environ.get("DOKIMASIA_STATE_DIR", "/state"))).resolve()
+    drops = []
+    for label in labels:
+        try:
+            config = inst.mailboxes[label].config
+            path = inst.resolve_path(config or f'mailboxes/{label}.toml')
+            with path.open('rb') as f:
+                raw = tomllib.load(f)
+            file = raw.get('db', {}).get('health_path')
+            if not file and raw.get('imap', {}).get('db_path'):
+                file = raw['imap']['db_path'] + '.health'
+            if not file:
+                continue
+            health = Path(file).resolve()
+            if health.is_relative_to(root) and health.is_file() and health.stat().st_size <= 65536:
+                count = json.loads(health.read_text()).get('telemetry_dropped')
+                if type(count) is int and count >= 0:
+                    drops.append(count)
+        except (AttributeError, KeyError, OSError, TypeError, ValueError):
+            continue
+    cleanup = next((j.get('success_at') for j in (ops or {}).get('jobs', [])
+                    if j.get('name') == 'telemetry-cleanup'), None)
+    return dict(enabled=inst.telemetry.enabled, retention_days=inst.telemetry.retention_days,
+                dropped=sum(drops) if drops else None, last_cleanup=cleanup)
+
+
 def build_status_snapshot(
     conn,
     allowed_labels,
@@ -630,5 +663,6 @@ def build_status_snapshot(
         "mailboxes_ok": mb_ok,
         "integrity": integrity,
         "ops": local_state.get("ops"),
+        "telemetry": _telemetry_health(allowed_labels, local_state.get("ops"), state_dir),
         "auto_update": auto_update,
     }

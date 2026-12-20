@@ -26,6 +26,7 @@ import time
 from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from .pipeline_metrics import timed_lookup
 from . import rdap
 
 log = logging.getLogger(__name__)
@@ -622,6 +623,7 @@ def _strip_ct_bundle(ct_res: dict) -> dict:
     return out
 
 
+@timed_lookup("passive_intel")
 def lookup_domain_bundle(store, domain: str, *, dns_query=None, ct_transport=None,
                          rdap_transport=None, now: datetime | None = None) -> dict:
     """PG-cached, quota-bounded combined passive domain intelligence lookup.
@@ -901,6 +903,7 @@ def lookup_cname_chain(
     store=None,
     dns_query=None,
     now: datetime | None = None,
+    metrics: dict | None = None,
 ) -> dict:
     """Bounded, read-only passive DNS CNAME lookup for informational context ONLY.
 
@@ -953,6 +956,8 @@ def lookup_cname_chain(
                         checked_dt = _parse_iso_utc(c_checked)
                         ttl = timedelta(days=CACHE_TTL_DAYS) if c_status == "ok" else timedelta(hours=NEG_CACHE_HOURS)
                         if checked_dt is not None and now_dt - checked_dt <= ttl:
+                            if metrics is not None:
+                                metrics["cached"] = True
                             return {
                                 "host": h,
                                 "status": str(c_status or "unavailable"),
