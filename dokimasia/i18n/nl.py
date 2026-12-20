@@ -1207,6 +1207,7 @@ STRINGS = {
     "portal.measured.gate_enrichment_badge": "AI-onderzoek gestart",
 
     "portal.overview.sent_watch_heading": "Urgent: Uitgaande Sent Watch-meldingen",
+    "portal.overview.dismiss_alert": "Verbergen",
     "portal.overview.sent_watch_note": "Dokimasia zag een uitgaand antwoord op een gemarkeerde thread of een ongebruikelijke piek in Verzonden.",
     "portal.overview.harness_heading": "Agent Harness-activiteit",
     "portal.overview.harness_active": "{n} actief AI-onderzoek",

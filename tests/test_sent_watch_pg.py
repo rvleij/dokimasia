@@ -837,7 +837,8 @@ class SentWatchPgTests(DecisionFixture, unittest.TestCase):
         try:
             with tx_conn.cursor() as cur:
                 cur.execute("DROP VIEW IF EXISTS dokimasia.portal_sent_watch_status, dokimasia.portal_sent_watch_alerts")
-                cur.execute("DROP TABLE IF EXISTS dokimasia.sent_watch_alerts")
+                cur.execute("DROP VIEW IF EXISTS dokimasia.portal_sent_watch_dismissals")
+                cur.execute("DROP TABLE IF EXISTS dokimasia.sent_watch_dismissals, dokimasia.sent_watch_alerts")
                 cur.execute("DROP TABLE IF EXISTS dokimasia.sent_watch_events")
                 cur.execute("DROP TABLE IF EXISTS dokimasia.sent_watch_state")
 
