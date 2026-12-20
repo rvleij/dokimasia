@@ -447,7 +447,7 @@ def enqueue_job(
         return None
 
 
-def _enqueue_fallback_outbox(cur, job: dict, reason: str) -> None:
+def _enqueue_fallback_outbox(cur, job: dict, reason: str) -> bool | None:
     """Ensure a held Phase-1 warning is NEVER silently dropped on worker error/timeout."""
     if not job.get("hold_alert"):
         return
@@ -477,6 +477,8 @@ def _enqueue_fallback_outbox(cur, job: dict, reason: str) -> None:
         ),
     )
 
+    return cur.rowcount == 1
+
 
 def _record_recovery(db, job, trigger, outcome):
     # Record only committed recovery decisions, independently of the abandoned run.
@@ -485,8 +487,11 @@ def _record_recovery(db, job, trigger, outcome):
         job_id=job["job_id"], attempt=job["attempts"] or None,
     ) as run:
         telemetry.event("lease_recovery", outcome, 0, hold_alert=job["hold_alert"], retry=outcome == "retry")
+        inserted = job.get("fallback_inserted")
         decision_trace.transition("investigation_retry" if outcome == "retry" else "investigation_dispatch",
-                                  trigger, held=job["hold_alert"], level=job.get("phase1_level"))
+                                  "outbox_conflict" if inserted is False else trigger,
+                                  held=job["hold_alert"], level=job.get("phase1_level"),
+                                  queued=outcome == "retry" or inserted is True)
         run.finish(outcome)
 
 
@@ -509,7 +514,7 @@ def recover_expired_leases(db, mailbox: str, *, max_attempts: int = DEFAULT_MAX_
         )
         failed = cur.fetchall()
         for job in failed:
-            _enqueue_fallback_outbox(cur, dict(job), "lease_expired")
+            job["fallback_inserted"] = _enqueue_fallback_outbox(cur, dict(job), "lease_expired")
         # Retryable leases -> queued.
         cur.execute(
             """UPDATE dokimasia.investigator_job
@@ -554,7 +559,7 @@ def expire_stale_held_jobs(
             expired = cur.fetchall()
             for job in expired:
                 expired_n += 1
-                _enqueue_fallback_outbox(cur, dict(job), "stale_hold_timeout")
+                job["fallback_inserted"] = _enqueue_fallback_outbox(cur, dict(job), "stale_hold_timeout")
         for job in expired:
             _record_recovery(db, job, "stale_hold", "expired")
     except Exception as exc:
@@ -916,9 +921,10 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
                     WHERE job_id = %s""",
                     (job_id,),
                 )
-                _enqueue_fallback_outbox(cur, job, "message_unavailable")
-            decision_trace.transition("investigation_dispatch", "message_unavailable",
-                                      level=job.get("phase1_level"), held=hold_alert)
+                inserted = _enqueue_fallback_outbox(cur, job, "message_unavailable")
+            decision_trace.transition("investigation_dispatch",
+                                      "outbox_conflict" if inserted is False else "message_unavailable",
+                                      queued=inserted is True, level=job.get("phase1_level"), held=hold_alert)
             run.finish("message_unavailable")
             return {"job_id": job_id, "status": "completed", "outcome": "message_unavailable"}
 
@@ -1077,6 +1083,7 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
             elif trace.get("verdict") == "error" and hold_alert and int(job["phase1_level"]) >= 1:
                 outbox_outcome = "fallback_alert"
 
+            inserted = False
             if outbox_outcome is not None:
                 reasons = list(trace.get("reasoning") or ()) or list((payload.get("decision") or {}).get("reasons") or ())
                 cur.execute(
@@ -1099,6 +1106,7 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
                         reasons[:6],
                     ),
                 )
+                inserted = cur.rowcount == 1
 
             cur.execute(
                 """UPDATE dokimasia.investigator_job
@@ -1107,11 +1115,13 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
                 (job_id,),
             )
 
-        telemetry.event("job_status", "queued" if outbox_outcome else "ok", 0,
+        # A stale-hold recovery may already own the single outbox row.
+        conflict = outbox_outcome is not None and not inserted
+        telemetry.event("job_status", "skipped" if conflict else "queued" if inserted else "ok", 0,
                         contract_outcome=outbox_outcome or outcome, hold_alert=hold_alert)
-        decision_trace.transition("investigation_dispatch", outbox_outcome or outcome, held=hold_alert,
-                                  queued=outbox_outcome is not None, level=contract.get("target_level"),
-                                  action=contract.get("target_action") if outbox_outcome else "none")
+        decision_trace.transition("investigation_dispatch", "outbox_conflict" if conflict else outbox_outcome or outcome,
+                                  held=hold_alert, queued=inserted, level=contract.get("target_level"),
+                                  action=contract.get("target_action") if inserted else "none")
         run.finish("error" if trace.get("verdict") == "error" else "ok")
         return {"job_id": job_id, "status": "completed", "outcome": outcome, "contract": contract}
 
@@ -1129,7 +1139,7 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
                         WHERE job_id = %s""",
                         (err_name, job_id),
                     )
-                    _enqueue_fallback_outbox(cur, job, err_name)
+                    inserted = _enqueue_fallback_outbox(cur, job, err_name)
                 else:
                     status = "retry"
                     cur.execute(
@@ -1139,14 +1149,16 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
                         (err_name, job_id),
                     )
         except Exception:
+            inserted = None
             status = "error"
         telemetry.event("job_status", status, 0, retry=status == "retry", hold_alert=hold_alert)
         if status == "retry":
             decision_trace.transition("investigation_retry", "review_failed", held=hold_alert, queued=True)
         else:
             decision_trace.transition("investigation_dispatch",
+                                      "outbox_conflict" if inserted is False else
                                       "retry_exhausted" if status == "failed" else "review_failed",
-                                      held=hold_alert, level=job.get("phase1_level"))
+                                      held=hold_alert, queued=inserted is True, level=job.get("phase1_level"))
         run.finish(status)
         return {"job_id": job_id, "status": "failed", "error": err_name}
 
@@ -1633,7 +1645,7 @@ def _checked_action(*args, **kwargs):
             reason = reason.removeprefix("checked_")
         step.finish("applied" if detail == "checked" else "blocked",
                     checked=detail == "checked", action_reason=reason)
-    decision_trace.transition("investigation_effect", reason, action="none", level=0)
+    decision_trace.transition("investigation_effect", reason, level=0)
     return detail
 
 

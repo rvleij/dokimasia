@@ -127,7 +127,7 @@ class DiagnosticsPagesTest(unittest.TestCase):
         self.assertIn('Erste Bewertung — Verdächtig', digest)
         self.assertIn('Erste Warnung — Prüfung', digest)
         self.assertIn('DMARC-Fehler', digest)
-        self.assertIn('Es wurde keine weitere Prüfung eingeplant', digest)
+        self.assertIn('Es wurde keine automatische Prüfung eingeplant', digest)
         self.assertIn('<li><details><summary><strong>Durchlauf 2', details)
         self.assertNotIn('<details open', page)
         self.assertIn('Folgt auf Durchlauf 1.', details)

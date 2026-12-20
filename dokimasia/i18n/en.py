@@ -8,8 +8,8 @@ STRINGS = {
     # Message diagnostics
     "diagnostics.revisions_changed": "Recorded revisions changed",
     "diagnostics.revision_change": "{field} changed since run {number}",
-    "diagnostics.review_queued": "Further review was queued",
-    "diagnostics.review_not_queued": "No further review was queued",
+    "diagnostics.review_queued": "Automatic review was queued",
+    "diagnostics.review_not_queued": "No automatic review was queued",
     "diagnostics.software": "Software version {version}",
     "diagnostics.why_verdict": "Why this verdict?",
     "diagnostics.why_review": "Why was further review selected or skipped?",
@@ -70,7 +70,7 @@ STRINGS = {
         "investigator_decision": "Investigator recommendation",
     },
     "DIAGNOSTICS_PURPOSES": {
-        "initial": "Initial screening",
+        "initial": "First evaluation in this run",
         "post_model": "After model response",
         "alternative": "Alternative assessment",
         "recheck": "Recheck",
@@ -710,6 +710,7 @@ STRINGS = {
         "human_requested": "Requested by a reviewer",
         "retry": "Retry",
         "retry_exhausted": "Retry limit reached",
+        "outbox_conflict": "An earlier action was already queued for this investigation",
         "lease_expired": "Worker lease expired",
         "stale_hold": "Held item expired",
         "malformed_json": "Invalid JSON",

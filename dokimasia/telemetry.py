@@ -96,6 +96,14 @@ class _Run:
                             _drop()
                         cur.execute('RELEASE SAVEPOINT link_action')
                 if len(self.events) > self.saved:
+                    # An enqueue span ends before the outer mailbox transaction
+                    # commits. Only a post-commit binding confirms a queued job.
+                    if self.kind in ('initial', 'card_intent') and self.job_id is None:
+                        for item in self.events[self.saved:]:
+                            if item['stage'] == 'enqueue' and item['metrics'].get('queued'):
+                                item['outcome'] = 'uncertain'
+                                item['metrics'].pop('queued')
+                                self.partial = True
                     execute_values(cur, '''INSERT INTO dokimasia.analysis_event
                         (run_id,seq,stage,outcome,offset_ms,duration_ms,metrics) VALUES %s''',
                         [(self.id, i, e['stage'], e['outcome'], e['offset_ms'], e['duration_ms'], Json(e['metrics']))

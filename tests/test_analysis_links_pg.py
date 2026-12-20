@@ -93,7 +93,9 @@ class AnalysisLinksPg(DecisionFixture, unittest.TestCase):
             with patch.object(telemetry, 'bind_job') as bind:
                 self.assertEqual(self.drain(main._enqueue_human_investigation)['failed'], 1)
                 bind.assert_not_called()
-            self.assertEqual(self.query('SELECT job_id FROM analysis_run'), [(None,)])
+            self.assertEqual(self.query('SELECT job_id, partial FROM analysis_run'), [(None, True)])
+            self.assertEqual(self.query("SELECT outcome,metrics ? 'queued' FROM analysis_event WHERE stage='enqueue'"),
+                             [('uncertain', False)])
             self.assertEqual(self.query('SELECT count(*) FROM investigator_job'), [(0,)])
             self.assertEqual(self.query('SELECT result FROM card_action'), [('wacht',)])
         finally:

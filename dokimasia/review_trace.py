@@ -27,7 +27,7 @@ REASONS = frozenset({
     "local_proof", "local_proof_unavailable", "shape_marker", "signed_list", "two_way_contact",
     "learned_spam", "disabled", "opinion_unavailable", "opinion_invalid", "opinion_undecided",
     "opinion_received", "opinion_clear", "opinion_escalate", "low_confidence",
-    "automatic", "human_requested", "retry", "retry_exhausted", "lease_expired", "stale_hold",
+    "automatic", "human_requested", "retry", "retry_exhausted", "outbox_conflict", "lease_expired", "stale_hold",
     "malformed_json", "truncated", "message_unavailable", "review_failed",
     "invalid_confidence", "inspection_not_flagged", "dark_mode",
 }) | review_metrics.ENUMS["contract_reason"] | review_metrics.ENUMS["contract_outcome"] | (

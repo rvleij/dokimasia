@@ -8,8 +8,8 @@ STRINGS = {
     # Message diagnostics
     "diagnostics.revisions_changed": "Erfasste Versionen geändert",
     "diagnostics.revision_change": "{field} seit Durchlauf {number} geändert",
-    "diagnostics.review_queued": "Weitere Prüfung wurde eingeplant",
-    "diagnostics.review_not_queued": "Es wurde keine weitere Prüfung eingeplant",
+    "diagnostics.review_queued": "Eine automatische Prüfung wurde eingeplant",
+    "diagnostics.review_not_queued": "Es wurde keine automatische Prüfung eingeplant",
     "diagnostics.software": "Softwareversion {version}",
     "diagnostics.why_verdict": "Warum dieses Urteil?",
     "diagnostics.why_review": "Warum wurde eine weitere Prüfung veranlasst oder übersprungen?",
@@ -70,7 +70,7 @@ STRINGS = {
         "investigator_decision": "Empfehlung der Untersuchung",
     },
     "DIAGNOSTICS_PURPOSES": {
-        "initial": "Erste Bewertung",
+        "initial": "Erste Auswertung in diesem Durchlauf",
         "post_model": "Nach der Modellantwort",
         "alternative": "Alternative Bewertung",
         "recheck": "Nachprüfung",
@@ -710,6 +710,7 @@ STRINGS = {
         "human_requested": "Von einer prüfenden Person angefordert",
         "retry": "Erneuter Versuch",
         "retry_exhausted": "Höchstzahl der Versuche erreicht",
+        "outbox_conflict": "Für diese Untersuchung wurde bereits eine Aktion eingeplant",
         "lease_expired": "Ausführungsreservierung abgelaufen",
         "stale_hold": "Zurückgehaltene Nachricht abgelaufen",
         "malformed_json": "Ungültiges JSON",

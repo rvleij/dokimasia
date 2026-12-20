@@ -104,7 +104,9 @@ def correlate(by_run, humans, links):
                 candidates = [r for r in group if r['kind'] == 'investigation' and r['attempt'] == attempt]
             elif kind == 'outbox':
                 candidates = [r for r in group if r['kind'] in ('investigation', 'recovery')
-                              and r['outcome'] in ('ok', 'failed', 'expired', 'message_unavailable', 'error')]
+                              and any(e['stage'] == 'decision_transition'
+                                      and e['metrics'].get('name') == 'investigation_dispatch'
+                                      and e['metrics'].get('queued') is True for e in r.get('trace', ()))]
             else:
                 continue
             if len(candidates) == 1:

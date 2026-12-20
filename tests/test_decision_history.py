@@ -92,6 +92,8 @@ class TraceTests(unittest.TestCase):
                                (3, 'investigation', 1, 'retry'), (4, 'investigation', 2, 'error'),
                                (5, 'outbox', None, 'applied')]
         }
+        by_run[4]['trace'] = [dict(stage='decision_transition',
+                                   metrics=dict(name='investigation_dispatch', queued=True))]
         links = [dict(run_id=i, job_id=33 if i != 2 else 77, decision_seq=None) for i in by_run]
         decision_history.correlate(by_run, {}, links)
         self.assertEqual([r.get('cause') for r in by_run.values()], [None, None, 1, 3, 4])

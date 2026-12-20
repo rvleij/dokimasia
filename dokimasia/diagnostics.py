@@ -151,7 +151,9 @@ def history(cur, mailbox, validity, uid):
     runs = list(by_run.values())
     for run in runs:
         if run['coverage'] == 'recorded' and not run['trace']:
-            run['coverage'] = 'legacy'
+            unavailable = (not run['events'] or run['outcome'] in _FAILURES
+                           or events is None or len(events) > 1024)
+            run['coverage'] = 'partial' if unavailable else 'legacy'
         elif run['kind'] == 'initial' and not any(
                 item['metrics'].get('name') == 'assessment' for item in run['trace']):
             run['coverage'] = 'partial'

@@ -8,8 +8,8 @@ STRINGS = {
     # Message diagnostics
     "diagnostics.revisions_changed": "Vastgelegde versies gewijzigd",
     "diagnostics.revision_change": "{field} gewijzigd sinds uitvoering {number}",
-    "diagnostics.review_queued": "Nader onderzoek is ingepland",
-    "diagnostics.review_not_queued": "Er is geen nader onderzoek ingepland",
+    "diagnostics.review_queued": "Automatisch onderzoek is ingepland",
+    "diagnostics.review_not_queued": "Er is geen automatisch onderzoek ingepland",
     "diagnostics.software": "Softwareversie {version}",
     "diagnostics.why_verdict": "Waarom dit oordeel?",
     "diagnostics.why_review": "Waarom volgde er wel of geen nader onderzoek?",
@@ -70,7 +70,7 @@ STRINGS = {
         "investigator_decision": "Advies van de onderzoeker",
     },
     "DIAGNOSTICS_PURPOSES": {
-        "initial": "Eerste beoordeling",
+        "initial": "Eerste beoordeling in deze ronde",
         "post_model": "Na het modelantwoord",
         "alternative": "Alternatieve beoordeling",
         "recheck": "Hercontrole",
@@ -710,6 +710,7 @@ STRINGS = {
         "human_requested": "Aangevraagd door een beoordelaar",
         "retry": "Nieuwe poging",
         "retry_exhausted": "Pogingenlimiet bereikt",
+        "outbox_conflict": "Er was al een actie voor dit onderzoek ingepland",
         "lease_expired": "Reservering van verwerking verlopen",
         "stale_hold": "Vastgehouden bericht verlopen",
         "malformed_json": "Ongeldige JSON",

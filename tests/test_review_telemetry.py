@@ -75,6 +75,14 @@ class ReviewTelemetryTests(unittest.TestCase):
         self.assertEqual([(e["stage"], e["metrics"]["verified"]) for e in events], [("copy_verify", False)])
         self.assertNotIn("PRIVATE_", str(events))
 
+    def test_successful_checked_action_cannot_claim_no_mailbox_change(self):
+        with mock.patch.object(worker, "_stamp_checked_after_stage2", return_value="checked"), \
+                telemetry.capture() as events:
+            self.assertEqual(worker._checked_action(), "checked")
+        self.assertTrue(events[0]["metrics"]["checked"])
+        self.assertEqual(events[1]["metrics"]["reason"], "checked")
+        self.assertNotIn("action", events[1]["metrics"])
+
     def test_profile_reconciliation_reports_receipt_and_original_delivery(self):
         action = dict(action_id=7, action_status="uncertain", effective_action="restore_inbox",
                       uidvalidity=99, uid=222, message_validity=17, message_uid=1)
@@ -159,6 +167,22 @@ class ReviewTelemetryPgTests(DecisionFixture, unittest.TestCase):
         self.assertEqual(self.query("""
             SELECT trigger_code, outcome FROM analysis_run WHERE kind='recovery'
         """), [("stale_hold", "expired")])
+
+    def test_late_worker_cannot_claim_outbox_created_by_recovery(self):
+        job = self.queue_manual()
+        self.query("UPDATE investigator_job SET hold_alert=true, created_at=now()-interval '1 hour'")
+        job["hold_alert"] = True
+        self.assertEqual(worker.expire_stale_held_jobs(self.store, MB), 1)
+        with mock.patch.object(worker, "_fetch_raw_peek_readonly", return_value=b"\r\n"):
+            result = worker.process_one_job(self.admin, self.cfg, self.box, job, transport=lambda *_: _final())
+        self.assertEqual(result["outcome"], "keep_human")
+        self.assertEqual(self.query("SELECT outcome FROM investigator_outbox"), [("fallback_alert",)])
+        self.assertEqual(self.query("""
+            SELECT r.kind, e.metrics->>'reason', e.metrics->'queued'
+            FROM analysis_event e JOIN analysis_run r ON e.run_id=r.id
+            WHERE e.metrics->>'name'='investigation_dispatch' ORDER BY r.started_at
+        """), [("recovery", "stale_hold", True), ("investigation", "outbox_conflict", False)])
+        self.assertEqual(self.query("SELECT outcome FROM analysis_event WHERE stage='job_status'"), [("skipped",)])
 
     def test_restore_intent_without_key_cannot_join_a_case_by_header(self):
         self.query("""
