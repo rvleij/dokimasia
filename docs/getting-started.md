@@ -205,6 +205,60 @@ DOKIMASIA_ATTACHMENT_EXTRACTION=1 docker compose --profile attachments up -d
 > ```
 > If `kernel.apparmor_restrict_unprivileged_userns` is `1` and `bwrap` still fails under `apparmor=unconfined`, either install a dedicated AppArmor profile granting `userns` to the extractor container (recommended) or relax the host sysctl (`sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` in `/etc/sysctl.d/`). For attested deployments (`--profile operator`), also set `[features].extractor_apparmor = "unconfined"` (or your custom profile name) in `config/instance.toml` (or `DOKIMASIA_EXTRACTOR_APPARMOR` when omitted). *(When building locally, add `-f compose.build.yaml` and `--build`.)*
 
+### Enable Web Search & Official Website IBAN Checks (Recommended)
+
+When a new online shop, supplier, or service provider sends you an invoice or shipment confirmation containing a bank account number (IBAN) that Dokimasia has never seen from that sender before, it will not blindly trust that account number. Instead, it tries to confirm whether that exact IBAN is published on the sender's own official website.
+
+**Why enabling web search matters in practice:**
+
+- **With web search enabled (recommended):** Dokimasia can quickly find the exact page on the sender's website where payment details are published—even when they sit under customer service, payment info, or terms & conditions rather than the homepage. If the email passes authentication checks and the IBAN matches the sender's official site, Dokimasia clears the message quietly instead of interrupting you, and leaves a one-click receipt in the portal so you can permanently save that account number for future invoices. It also helps verify unfamiliar companies and suppliers.
+- **Without web search enabled:** By default, automatic website verification is turned off, so every first-time invoice containing an IBAN is held for your manual review. Even if you allow direct website checks without a search provider, Dokimasia can only guess a few common pages (such as the homepage and contact page)—so many legitimate invoices still end up waiting for you to review them by hand.
+- **What still asks for your confirmation:** Small local businesses or contractors who do not publish their bank details online will still be flagged once on the first invoice. And if a sender whose IBAN you previously confirmed ever sends a *different* IBAN later, Dokimasia will always stop and warn you—even if that new IBAN appears on a website.
+
+**Privacy guarantees:** Search queries strip out your email address, personal details, phone numbers, URLs, and the IBAN itself before leaving your server. Website checks only ever connect over HTTPS to the authenticated sender's own domain—never to links placed inside an email.
+
+Configure `[web_search]` in `config/instance.toml` using one of three supported providers:
+
+**Option 1 — Brave Search (recommended cloud option, free tier available):**
+
+```toml
+[web_search]
+provider = "brave"
+api_key_env = "BRAVE_SEARCH_API_KEY"
+allow_canonical_domain_fetch = true
+daily_budget_per_mailbox = 25
+```
+
+Add `BRAVE_SEARCH_API_KEY=...` to `.env`.
+
+**Option 2 — Self-hosted SearXNG (no third-party search provider):**
+
+```toml
+[web_search]
+provider = "searxng"
+base_url = "http://searxng:8080"
+allow_canonical_domain_fetch = true
+daily_budget_per_mailbox = 25
+```
+
+**Option 3 — Tavily:**
+
+```toml
+[web_search]
+provider = "tavily"
+api_key_env = "TAVILY_API_KEY"
+allow_canonical_domain_fetch = true
+daily_budget_per_mailbox = 25
+```
+
+Add `TAVILY_API_KEY=...` to `.env`.
+
+After saving your configuration and `.env` changes, restart the mail monitor so the new settings take effect:
+
+```bash
+docker compose restart dokimasia
+```
+
 ### Seed Public Scam Playbooks (Optional — Requires Embedding API Key)
 
 Once an embedding API key (`DOKIMASIA_RELATION_LIVE_KEY` or `DEEPINFRA_API_KEY`) is set in `.env`, load curated PII-free scam patterns into semantic memory:
