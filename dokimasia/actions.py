@@ -802,7 +802,6 @@ def guarded_restore_and_unflag(
     ledger_owned: bool = False,
     opts: LabelOpts | None = None,
     mark_checked_after_clear: bool = False,
-    effects: list[str] | None = None,
 ) -> dict:
     """Restore a legitimate message from quarantine to INBOX and clear Dokimasia-owned flags.
 

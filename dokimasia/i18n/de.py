@@ -974,6 +974,8 @@ STRINGS = {
         "payment_request_unknown_sender": "Für diese Zahlungsaufforderung ist eine bestehende Beziehung nicht ausreichend belegt.",
         "public_intel_match": "Eine öffentliche Bedrohungsliste meldete den Absender oder einen Link.",
         "sender_auth_unverified": "Die Absenderauthentifizierung erfüllte die Anforderungen für diese Nachricht nicht.",
+    },
+    "DIAGNOSTICS_EXTRA_BLOCKERS": {
         "identity_dmarc_unverified": "DMARC konnte die Identität des Absenders nicht bestätigen.",
         "identity_domain_unavailable": "Die Absenderdomain konnte nicht ermittelt werden.",
         "identity_domain_shared": "Eine gemeinsam genutzte Absenderdomain kann diese Identität nicht bestätigen.",

@@ -974,6 +974,8 @@ STRINGS = {
         "payment_request_unknown_sender": "There is insufficient evidence of an established relationship for this payment request.",
         "public_intel_match": "A public threat list flagged the sender or a link.",
         "sender_auth_unverified": "Sender authentication did not meet the requirements for this message.",
+    },
+    "DIAGNOSTICS_EXTRA_BLOCKERS": {
         "identity_dmarc_unverified": "DMARC did not verify the sender’s identity.",
         "identity_domain_unavailable": "The sender’s domain could not be established.",
         "identity_domain_shared": "A shared sender domain cannot confirm this identity.",

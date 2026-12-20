@@ -97,7 +97,7 @@ def _blocker_label(field: str, code) -> str:
     if not isinstance(code, str) or code not in analysis_schema.ENUMS[field]:
         return ''
     return (i18n.lookup('LOWERING_BLOCKERS', code) or i18n.lookup('CONTRACT_REASONS', code)
-            or i18n.lookup('DIAGNOSTICS_REASONS', code, ''))
+            or i18n.lookup('DIAGNOSTICS_EXTRA_BLOCKERS', code) or i18n.lookup('DIAGNOSTICS_REASONS', code, ''))
 
 
 def _blocker_facts(metrics: dict) -> tuple[str | None, list[str]]:

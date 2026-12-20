@@ -69,7 +69,8 @@ class FalsePositiveDiagnosticsTest(TestCase):
             catalog = i18n.catalog(language)
             self.assertLessEqual(
                 analysis_schema.ENUMS['blocked_reasons'],
-                set(catalog['LOWERING_BLOCKERS']) | set(catalog['CONTRACT_REASONS']),
+                set(catalog['LOWERING_BLOCKERS']) | set(catalog['CONTRACT_REASONS'])
+                | set(catalog['DIAGNOSTICS_EXTRA_BLOCKERS']),
             )
 
     def test_statistics_warns_for_each_affected_mailbox_and_escapes_labels(self):

@@ -974,6 +974,8 @@ STRINGS = {
         "payment_request_unknown_sender": "Er is onvoldoende bewijs van een bestaande relatie voor dit betaalverzoek.",
         "public_intel_match": "Een openbare dreigingslijst signaleerde de afzender of een link.",
         "sender_auth_unverified": "De afzenderauthenticatie voldeed niet aan de eisen voor dit bericht.",
+    },
+    "DIAGNOSTICS_EXTRA_BLOCKERS": {
         "identity_dmarc_unverified": "DMARC kon de identiteit van de afzender niet verifiëren.",
         "identity_domain_unavailable": "Het domein van de afzender kon niet worden vastgesteld.",
         "identity_domain_shared": "Een gedeeld afzenderdomein kan deze identiteit niet bevestigen.",
