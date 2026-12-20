@@ -245,7 +245,7 @@ def investigator_run_for_mail(cur, mailbox: str, uidvalidity: int, uid: int) -> 
                   phase1_level, phase1_verdict, phase1_confidence, hold_alert,
                   job_status, job_created_at, job_finished_at,
                   trace_id, verdict, confidence, pivot_detected, solicitation_verified,
-                  contract_outcome, contract_reason, summary, reasoning, evidence_refs,
+                  contract_outcome, contract_reason, blocked_reason, summary, reasoning, evidence_refs,
                   tool_call_count, model, latency_ms
            FROM portal_investigator_runs
            WHERE mailbox = %s AND uidvalidity = %s AND uid = %s
@@ -1208,7 +1208,7 @@ def investigated_overview(conn, labels, *, outcome: str = '', offset: int = 0, l
                        phase1_level, phase1_verdict, phase1_confidence, hold_alert,
                        job_status, job_created_at, job_finished_at,
                        trace_id, verdict, confidence, pivot_detected, solicitation_verified,
-                       contract_outcome, contract_reason, summary, reasoning, evidence_refs,
+                       contract_outcome, contract_reason, blocked_reason, summary, reasoning, evidence_refs,
                        tool_call_count, model, latency_ms, from_addr, from_domain, subject
                 FROM portal_investigator_runs
                 WHERE {' AND '.join(clauses)}

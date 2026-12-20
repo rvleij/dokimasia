@@ -4,7 +4,7 @@ import re
 import subprocess
 import sys
 import uuid
-from typing import Any
+from typing import Any, NamedTuple
 
 from . import rdap, signals, virustotal
 from .decision_explanation import NEW_SHAPE, SHAPE
@@ -119,26 +119,41 @@ def _two_way_counts(relation: dict | None) -> tuple[int, int]:
     return int(relation.get('in_n') or 0), int(relation.get('out_n') or 0)
 
 
-def ai_lowering_allowed(*, report: dict, sig: dict, verdict, payment: dict,
+class LoweringDecision(NamedTuple):
+    blocked_reason: str | None
+    explanation: str
+
+    @property
+    def allowed(self) -> bool:
+        return self.blocked_reason is None
+
+
+def ai_lowering_allowed(**kwargs) -> tuple[bool, str]:
+    """Keep the original second-opinion interface and explanation."""
+    decision = evaluate_lowering(**kwargs)
+    return decision.allowed, decision.explanation
+
+
+def evaluate_lowering(*, report: dict, sig: dict, verdict, payment: dict,
                         pub_intel: dict | None = None,
                         relation: dict | None = None,
                         domain_relation: dict | None = None,
                         brand_verified: bool = False,
                         bill_warning=None,
                         links=None,
-                        link_history=None) -> tuple[bool, str]:
+                        link_history=None) -> LoweringDecision:
     """Strict safety guardrails: AI second-opinion may only lower soft level-1 review flags."""
     if report['first']['level'] != 1:
-        return False, 'verhoogd risiconiveau (suspicious/phishing)'
+        return LoweringDecision('elevated_level', 'verhoogd risiconiveau (suspicious/phishing)')
     if sig.get('hard') or sig.get('hard_hits'):
-        return False, 'hard risicosignaal aanwezig'
+        return LoweringDecision('hard_signal', 'hard risicosignaal aanwezig')
     if report.get('rdap_young'):
-        return False, 'jong domein (<90 dagen)'
+        return LoweringDecision('young_domain', 'jong domein (<90 dagen)')
     pay = payment or {}
     if pay.get('changed'):
-        return False, 'IBAN-afwijking aanwezig'
+        return LoweringDecision('changed_iban', 'IBAN-afwijking aanwezig')
     if bill_warning:
-        return False, 'factuurafwijking aanwezig'
+        return LoweringDecision('invoice_anomaly', 'factuurafwijking aanwezig')
     anchors = {''.join(str(a).split()).upper() for a in (pay.get('anchors') or ()) if a}
     bill = getattr(verdict, 'bill', None) or {}
     bill_iban = ''.join(str(bill.get('iban') or '').split()).upper() if isinstance(bill, dict) else ''
@@ -147,9 +162,9 @@ def ai_lowering_allowed(*, report: dict, sig: dict, verdict, payment: dict,
                          for a in pay['accounts'] if isinstance(a, dict)}
         if (pay.get('anchor_status') != 'verified' or pay.get('unknown_accounts')
                 or pay.get('uncertain') or not account_ibans or not account_ibans.issubset(anchors)):
-            return False, 'ongeankerd IBAN aanwezig'
+            return LoweringDecision('unanchored_iban', 'ongeankerd IBAN aanwezig')
     if bill_iban and (pay.get('uncertain') or bill_iban not in anchors):
-        return False, 'ongeankerd IBAN aanwezig'
+        return LoweringDecision('unanchored_iban', 'ongeankerd IBAN aanwezig')
     asks = verdict.asks_for or {}
     is_bill_or_payment = bool(
         report['first'].get('bill')
@@ -158,25 +173,26 @@ def ai_lowering_allowed(*, report: dict, sig: dict, verdict, payment: dict,
     )
     if is_bill_or_payment:
         if sig.get('rspamd_caught'):
-            return False, 'Rspamd-drempel overschreden bij betaal-/factuurmail'
+            return LoweringDecision('payment_spam_score', 'Rspamd-drempel overschreden bij betaal-/factuurmail')
         if any(
             isinstance(r, dict) and r.get('status') != 'ok'
             for r in (pay.get('attachment_coverage') or ())
         ):
-            return False, 'onleesbare bijlage bij betaal-/factuurmail'
+            return LoweringDecision('payment_attachment_unreadable', 'onleesbare bijlage bij betaal-/factuurmail')
         if links:
             from . import escalation
             sender_domain = (sig.get('facts') or {}).get('from_domain') or ''
             if escalation._has_external_payment_link(links, sender_domain, link_history):
-                return False, 'externe betaallink aanwezig'
+                return LoweringDecision('external_payment_link', 'externe betaallink aanwezig')
     blocked_asks = [k for k in ('credentials', 'personal_data', 'off_channel') if asks.get(k)]
     if blocked_asks:
-        return False, 'actief verzoek: ' + ', '.join(blocked_asks)
+        # The legacy explanation lists every ask. Record only the first for Stage 2.
+        return LoweringDecision(f'{blocked_asks[0]}_requested', 'actief verzoek: ' + ', '.join(blocked_asks))
     if getattr(verdict, 'payment_kind', 'none') == 'manual_payment_request':
-        return False, 'actief verzoek: payment'
+        return LoweringDecision('manual_payment_request', 'actief verzoek: payment')
     if asks.get('payment'):
         if getattr(verdict, 'category', '') != 'bill':
-            return False, 'actief verzoek: payment'
+            return LoweringDecision('payment_request', 'actief verzoek: payment')
         from .baseline import human_trusted, is_shared_sender_domain
         in_n, out_n = _two_way_counts(relation)
         in_junk = int((relation or {}).get('in_junk') or 0) if isinstance(relation, dict) else 0
@@ -201,10 +217,10 @@ def ai_lowering_allowed(*, report: dict, sig: dict, verdict, payment: dict,
             or dom_ok
         )
         if not established_relation:
-            return False, 'actief verzoek: payment (onbekende afzender)'
+            return LoweringDecision('payment_request_unknown_sender', 'actief verzoek: payment (onbekende afzender)')
     pi = pub_intel or {}
     if pi.get('disposable_sender') or pi.get('openphish_hosts'):
-        return False, 'publieke dreigingslijst-treffer'
+        return LoweringDecision('public_intel_match', 'publieke dreigingslijst-treffer')
     auth = sig.get('auth') or {}
     if is_bill_or_payment:
         auth_ok = bool(
@@ -216,8 +232,8 @@ def ai_lowering_allowed(*, report: dict, sig: dict, verdict, payment: dict,
         auth_ok = bool(auth.get('dkim') == 'pass' or auth.get('dmarc') == 'pass'
                        or auth.get('local_submission') or auth.get('local_mta_injected'))
     if not auth_ok:
-        return False, 'geen bevestigde DKIM/DMARC-authenticatie'
-    return True, ''
+        return LoweringDecision('sender_auth_unverified', 'geen bevestigde DKIM/DMARC-authenticatie')
+    return LoweringDecision(None, '')
 
 
 def local(*, report, msg, facts, sig, verdict, relation, payment, vt, history, links,

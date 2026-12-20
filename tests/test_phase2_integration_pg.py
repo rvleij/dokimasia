@@ -421,6 +421,31 @@ class Phase2IntegrationPgTests(DecisionFixture, unittest.TestCase):
         ev = self._evidence(101)
         self.assertEqual(ev["investigator"]["outcome"], "upgrade")
 
+    def test_safe_assessment_preserves_off_channel_blocker_in_trace(self):
+        raw = _make_mail(102, sender="Alice <alice@supplier.example>", subject="New contact",
+                         message_id="<pivot@supplier.example>", body="Can we switch to chat?")
+        box = _RealProtocolBox({102: raw}, uidvalidity=777)
+        self.store.set_uidvalidity(self.mailbox, 777)
+        verdict = _verdict(verdict="review", confidence=0.72, asks_for={"off_channel": True})
+        with patch.object(classify, "call", return_value=verdict), patch.object(
+            classify, "api_key_from_env", return_value="test-key"
+        ):
+            main.process_uid(self.cfg, self.store, box, 102, dry_run=False, investigator_wake=threading.Event())
+        job = investigator_worker.claim_next_job(self.store.db, self.mailbox)
+        self.assertIsNotNone(job)
+        result = investigator_worker.process_one_job(
+            self.store.db, self.cfg, box, job, store=self.store,
+            transport=lambda _m, _c: {"action": "final", "verdict": "safe", "confidence": 0.96,
+                                     "pivot_detected": False, "solicitation_verified": False,
+                                     "summary": "Looks familiar", "reasoning": ["Known sender"],
+                                     "evidence_refs": []},
+        )
+        self.assertEqual(result["outcome"], "keep_human")
+        self.assertEqual(self.query(
+            "SELECT verdict, contract_reason, blocked_reason FROM dokimasia.investigator_trace WHERE job_id = %s",
+            (job["job_id"],),
+        )[0], ("safe", "no_deterministic_lowering_contract", "off_channel_requested"))
+
     def test_end_to_end_soft_clear_with_sent_solicitation_proof_stays_quiet(self):
         raw = _make_mail(
             102,

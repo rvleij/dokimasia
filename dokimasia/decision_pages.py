@@ -1481,19 +1481,40 @@ def _contract_reason_label(reason, lang=None):
     return mapped if isinstance(mapped, str) and mapped else raw.replace('_', ' ')
 
 
+def _investigator_reason(inv, lang):
+    """Use a known deterministic blocker only for the final refused lowering."""
+    from . import i18n
+    reason = str(inv.get('contract_reason') or '').strip()
+    if inv.get('contract_outcome') == 'keep_human' and reason == 'no_deterministic_lowering_contract':
+        code = inv.get('blocked_reason')
+        if isinstance(code, str):
+            label = i18n.lookup('LOWERING_BLOCKERS', code, lang=lang)
+            if label:
+                return code, label
+    return reason, _contract_reason_label(reason, lang=lang)
+
+
+def _investigator_reason_html(inv, lang):
+    code, label = _investigator_reason(inv, lang)
+    if not code:
+        return ''
+    if label == code.replace('_', ' '):
+        return f' <span class="muted">({escape(code)})</span>'
+    return f' <span class="muted">({escape(label)} · <code>{escape(code)}</code>)</span>'
+
+
 def _held_reason_callout(inv, triggers, *, mv=None, lang='en'):
     """Render a prominent 2-line callout explaining why a keep_human case stayed flagged."""
     from . import i18n
     if not isinstance(inv, dict) or inv.get('contract_outcome') != 'keep_human':
         return '', False
-    raw_reason = str(inv.get('contract_reason') or '').strip()
-    if not raw_reason:
+    _, reason_txt = _investigator_reason(inv, lang)
+    if not reason_txt:
         return '', False
     inv_verdict = str(inv.get('verdict') or '').strip().lower()
     mv_verdict = str(mv or '').strip().lower()
     ai_cleared = inv_verdict == 'safe' or (not inv_verdict and mv_verdict == 'safe')
-    heading = i18n.t('decisions.held_ai_cleared_heading' if ai_cleared else 'decisions.held_heading', lang=lang)
-    reason_txt = _contract_reason_label(raw_reason, lang=lang)
+    heading = i18n.t('decisions.held_ai_cleared_heading' if inv_verdict == 'safe' else 'decisions.held_heading', lang=lang)
     trigger_items = [str(t).strip() for t in (triggers or ()) if str(t).strip()]
     trigger_html = ''
     if trigger_items:
@@ -1515,16 +1536,7 @@ def _investigator_drawer_html(inv, *, local=None, local_verdict=None, report=Non
     parts = []
     if isinstance(inv, dict) and inv:
         outcome_key = inv.get('contract_outcome') or inv.get('job_status') or ''
-        raw_reason = str(inv.get('contract_reason') or '').strip()
-        if raw_reason:
-            reason_lbl = _contract_reason_label(raw_reason, lang=lang)
-            reason_tail = (
-                f' <span class="muted">({escape(reason_lbl)} · <code>{escape(raw_reason)}</code>)</span>'
-                if reason_lbl != raw_reason.replace('_', ' ')
-                else f' <span class="muted">({escape(raw_reason)})</span>'
-            )
-        else:
-            reason_tail = ''
+        reason_tail = _investigator_reason_html(inv, lang)
         meta_bits = [_portal_pages._outcome_badge(outcome_key) + reason_tail]
         if inv.get('verdict'):
             conf = (i18n.t('portal.detail.confidence', pct=int(round(float(inv['confidence']) * 100)))

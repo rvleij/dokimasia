@@ -1859,16 +1859,7 @@ def _investigator_detail_panel(inv: dict | None) -> str:
         return ''
     lang = i18n.active_language()
     outcome_key = inv.get('contract_outcome') or inv.get('job_status') or ''
-    raw_reason = str(inv.get('contract_reason') or '').strip()
-    if raw_reason:
-        reason_lbl = dp._contract_reason_label(raw_reason, lang=lang)
-        reason_html = (
-            f' <span class="muted">({escape(reason_lbl)} · <code>{escape(raw_reason)}</code>)</span>'
-            if reason_lbl != raw_reason.replace('_', ' ')
-            else f' <span class="muted">({escape(raw_reason)})</span>'
-        )
-    else:
-        reason_html = ''
+    reason_html = dp._investigator_reason_html(inv, lang)
     rows: list[str] = [
         f'<dt>{escape(i18n.t("portal.detail.investigator_outcome"))}</dt>'
         f'<dd>{_outcome_badge(outcome_key)}{reason_html}</dd>',
@@ -2157,11 +2148,12 @@ def investigated(
                 + '</ul>'
                 if reasoning else ''
             )
-            detail_n = len(ev_refs[:6]) + len(reasoning[:5])
+            hold_reason = dp._investigator_reason_html(r, lang) if out_key == 'keep_human' else ''
+            detail_n = len(ev_refs[:6]) + len(reasoning[:5]) + bool(hold_reason)
             details_drawer = (
                 f'<details class="row-details"><summary>{escape(i18n.t("portal.investigated.details_drawer", n=detail_n))}</summary>'
-                f'{ev_html}{reasoning_html}</details>'
-                if (ev_html or reasoning_html) else ''
+                f'{hold_reason}{ev_html}{reasoning_html}</details>'
+                if detail_n else ''
             )
             run_items.append(
                 '<li><div class="row">'
