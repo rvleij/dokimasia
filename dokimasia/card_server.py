@@ -932,6 +932,9 @@ class CardHandler(BaseHTTPRequestHandler):
         inv_match = re.fullmatch(r'/decisions/([1-9][0-9]{0,18})/investigate', self.path)
         if inv_match:
             return self._portal_deep_investigate(int(inv_match[1]))
+        sw_match = re.fullmatch(r'/sent-watch/([1-9][0-9]{0,18})/dismiss', self.path)
+        if sw_match:
+            return self._portal_dismiss_sent_watch(int(sw_match[1]))
         iban_match = re.fullmatch(r'/iban-receipts/([1-9][0-9]{0,18})', self.path)
         if iban_match:
             return self._portal_iban_receipt(int(iban_match[1]))
@@ -1449,13 +1452,23 @@ class CardHandler(BaseHTTPRequestHandler):
         try:
             conn = server.store_factory()
             if decision_id is None:
-                rows, recent, running, stats = decision_read.inbox(conn, [selected] if selected else labels)
+                scoped = [selected] if selected else labels
+                try:
+                    key = cards.resolve_secret()
+                    actor = decisions.actor_for(principal, key)
+                except Exception:
+                    actor = None
+                rows, recent, running, stats = decision_read.inbox(conn, scoped, actor=actor)
+                harness = stats.get('agent_harness') or {}
+                writable = frozenset()
+                if self._portal_writable() and harness.get('sent_watch_dismissible') and harness.get('sent_watch_alerts'):
+                    writable = frozenset(portal_read._scope(
+                        set(scoped) & acl.mailboxes(principal, Permission.ANSWER_DECISIONS)))
                 au_status = cluster_status.read_auto_update_status() if is_operator else None
                 can_manage_catchup = self._can_manage_catchup(acl, principal, labels)
                 csrf_token = ''
-                if can_manage_catchup:
+                if actor and (can_manage_catchup or writable):
                     try:
-                        key = cards.resolve_secret()
                         secure = self._cookie_secure(provider)
                         csrf_token = decision_csrf.current(key, principal, self.headers, secure=secure)
                         if not csrf_token:
@@ -1467,6 +1480,7 @@ class CardHandler(BaseHTTPRequestHandler):
                 body = decision_pages.inbox(
                     rows, recent, labels, selected, running, stats,
                     auto_update=au_status,
+                    writable_mailboxes=writable,
                     can_manage_catchup=can_manage_catchup,
                     csrf_token=csrf_token,
                     notice=melding,
@@ -1689,6 +1703,41 @@ class CardHandler(BaseHTTPRequestHandler):
         else:
             suffix = '?inv=exists'
         return self._respond(303, '', headers=(('Location', f'/decisions/{decision_id}{suffix}'),))
+
+    def _portal_dismiss_sent_watch(self, alert_id: int):
+        self.close_connection = True
+        if not self._portal_writable() or self.server.decision_access is None:
+            return self._respond(404, '')
+        acl = self.server.decision_access
+        provider, principal = self._authenticate(acl)
+        if principal is None:
+            return self._respond(401, '')
+        if not self._origin_ok(allow_missing=True):
+            return self._respond(403, '')
+        pairs = self._bounded_form(2)
+        form = dict(pairs or [])
+        if alert_id > decisions.MAX_ID or form.keys() != {'csrf', 'mailbox'}:
+            return self._respond(400, '')
+        selected = form['mailbox']
+        labels = acl.mailboxes(principal, Permission.READ_DECISIONS)
+        writable = labels & acl.mailboxes(principal, Permission.ANSWER_DECISIONS)
+        if not writable or (selected and selected not in writable):
+            return self._respond(403, '')
+        try:
+            key = cards.resolve_secret()
+            if not decision_csrf.valid(key, principal, self.headers, form['csrf'], secure=self._cookie_secure(provider)):
+                return self._respond(403, '')
+            with contextlib.closing(self.server.store_factory()) as conn:
+                if not portal_read.dismiss_sent_watch_alert(
+                    conn, [selected] if selected else writable, alert_id, decisions.actor_for(principal, key),
+                ):
+                    return self._respond(404, '')
+        except Exception:
+            return self._respond(500, decision_pages.page(
+                i18n.t('decisions.save_failed_title'),
+                f'<p><a href="/">{html.escape(i18n.t("nav.overview"))}</a></p>'))
+        location = '/' + ('?' + urllib.parse.urlencode({'mailbox': selected}) if selected and len(labels) > 1 else '')
+        return self._respond(303, '', headers=(('Location', location),))
 
     def _portal_iban_receipt(self, receipt_id: int):
         self.close_connection = True

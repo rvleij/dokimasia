@@ -64,7 +64,7 @@ def _calendar(now):
     return today, datetime.combine(monday, time.min, tz)
 
 
-def inbox(conn, labels, *, now=None):
+def inbox(conn, labels, *, now=None, actor=None):
     """Read every section and aggregate in one transaction, with ACL-filtered labels."""
     scope = _instance.scope_addresses(labels)
     with conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
@@ -152,7 +152,7 @@ def inbox(conn, labels, *, now=None):
         for mailbox in scope:
             row = activity.setdefault(mailbox, {})
             row['warning'] = (flags or {}).get(mailbox)
-        agent_harness = portal_read.overview_agent_summary(cur, scope)
+        agent_harness = portal_read.overview_agent_summary(cur, scope, actor=actor)
         return pending, recent, running, dict(
             now=now, week=week, days=days, activity=activity, agent_harness=agent_harness,
         )

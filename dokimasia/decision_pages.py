@@ -175,6 +175,9 @@ td{padding:.5rem .55rem;border-bottom:1px solid var(--border);vertical-align:top
 .btn-sm.btn-risk{background:var(--risk-bg);color:var(--risk-fg);border-color:var(--risk-fg)}
 .urgent-banner{border-inline-start:.45rem solid #b91c1c;background:var(--risk-bg);color:var(--text)}
 .urgent-banner h2{color:var(--risk-fg)}
+.sent-watch-summary{flex:1 1 24rem;min-width:0;overflow-wrap:anywhere}
+.sent-watch-actions{display:flex;align-items:center;gap:.45rem .8rem;flex-wrap:wrap}
+.sent-watch-actions form{margin:0}
 .harness-strip{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.5rem 1rem;border-inline-start:.4rem solid var(--accent);background:var(--surface-2)}
 .harness-strip-items{display:flex;flex-wrap:wrap;align-items:center;gap:.45rem .85rem}
 .lang-switch{display:inline-flex;align-items:center;gap:.2rem;padding:.15rem;border:1px solid var(--border);border-radius:.45rem;background:var(--surface-2)}
@@ -544,7 +547,7 @@ def _activity(activity, complete):
     return note + '<ul class="rows">' + ''.join(items) + '</ul>'
 
 
-def _sent_watch_banner(alerts, labels):
+def _sent_watch_banner(alerts, labels, selected='', csrf_token='', writable_mailboxes=frozenset()):
     from . import i18n, instance as _instance
     if not alerts:
         return ''
@@ -567,10 +570,22 @@ def _sent_watch_banner(alerts, labels):
             if mb_lbl in labels:
                 href = _url('/', weergave='mail', mailbox=mb_lbl, uv=str(uv), uid=str(uid))
                 mail_link = f' · <a href="{href}">{escape(i18n.t("portal.investigated.open_mail"))}</a>'
+        alert_id = int(a['alert_id'])
+        dismiss = ''
+        if csrf_token and a['mailbox'] in writable_mailboxes:
+            dismiss = (
+                f'<form method="post" action="/sent-watch/{alert_id}/dismiss">'
+                f'<input type="hidden" name="csrf" value="{escape(csrf_token, quote=True)}">'
+                f'<input type="hidden" name="mailbox" value="{escape(selected, quote=True)}">'
+                f'<button type="submit" class="btn-sm" aria-describedby="sw-summary-{alert_id} sw-meta-{alert_id}">'
+                f'{escape(i18n.t("portal.overview.dismiss_alert"))}</button>'
+                '</form>'
+            )
         items.append(
-            f'<li><div class="row"><span>{_badge(lbl, tone)} '
+            f'<li><div class="row"><span class="sent-watch-summary" id="sw-summary-{alert_id}">{_badge(lbl, tone)} '
             f'<bdi>{summary}</bdi></span>'
-            f'<span class="row-meta">{label(a["mailbox"])}{when_html}{mail_link}</span></div></li>'
+            f'<div class="sent-watch-actions"><span class="row-meta" id="sw-meta-{alert_id}">{label(a["mailbox"])}'
+            f'{when_html}{mail_link}</span>{dismiss}</div></div></li>'
         )
     return (
         f'<section class="panel urgent-banner" role="alert" aria-labelledby="sent-watch-urgent">'
@@ -897,7 +912,7 @@ def _auto_update_callout(auto_update, selected):
 
 
 def inbox(rows, recent, labels, selected, running, stats, *, auto_update=None,
-          can_manage_catchup: bool = False, csrf_token: str = '', notice: str = ''):
+          writable_mailboxes=frozenset(), can_manage_catchup: bool = False, csrf_token: str = '', notice: str = ''):
     from . import i18n
     content = []
     if len(labels) > 1:
@@ -911,7 +926,9 @@ def inbox(rows, recent, labels, selected, running, stats, *, auto_update=None,
     fl_banner = _portal_pages.flood_banner(harness.get('flood_status') or ())
     if fl_banner:
         content.append(fl_banner)
-    sw_banner = _sent_watch_banner(harness.get('sent_watch_alerts') or (), labels)
+    sw_banner = _sent_watch_banner(
+        harness.get('sent_watch_alerts') or (), labels, selected, csrf_token, writable_mailboxes,
+    )
     if sw_banner:
         content.append(sw_banner)
     current = [row for row in running if row['progress'] in ACTIVE_RESEARCH]

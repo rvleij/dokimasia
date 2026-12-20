@@ -1207,6 +1207,7 @@ STRINGS = {
     "portal.measured.gate_enrichment_badge": "Investigator queued",
 
     "portal.overview.sent_watch_heading": "Urgent: Outbound Sent Watch alerts",
+    "portal.overview.dismiss_alert": "Dismiss",
     "portal.overview.sent_watch_note": "Dokimasia detected an outbound reply to a flagged thread or an unusual outbound volume spike in Sent.",
     "portal.overview.harness_heading": "Agent Harness activity",
     "portal.overview.harness_active": "{n} active investigation(s)",
