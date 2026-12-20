@@ -9,14 +9,17 @@ from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 import json
+import os
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import psycopg2
 from psycopg2.extras import RealDictCursor
 
 from dokimasia import conversation, matrix_send, sent_watch
 from dokimasia.store import discover_migrations, migrate_schema, verify_migrations
+from tests import test_decisions_pg as review
 from tests.test_decisions_pg import DecisionFixture, ROOT, SOCKET, db
 
 
@@ -431,6 +434,68 @@ class SentWatchPgTests(DecisionFixture, unittest.TestCase):
         self.assertFalse(res["ato_burst"]["triggered"])
         self.assertEqual(self.query("SELECT COUNT(*) FROM dokimasia.sent_watch_alerts")[0][0], 0)
         self.assertEqual(self.query("SELECT COUNT(*) FROM dokimasia.alerts")[0][0], 0)
+
+    def _review_mail(self, choice="review_valid", *, verdict="suspicious"):
+        self._seed_mail(mailbox=review.MB, uid=1, message_id=review.MID, from_addr=review.ADDR,
+                        verdict=verdict, decision_evidence=json.loads(review.LOCAL))
+        with patch.dict(os.environ, DOKIMASIA_INSTANCE_CONFIG=str(ROOT / "tests/fixtures/test_instance.toml")):
+            ident = self.mail(kind="high")
+            with closing(db("dokimasia_cards")) as conn:
+                result = review.decisions.answer(
+                    conn, acl=review.ACL, principal=review.ROBIN, key=review.SECRET,
+                    decision_id=ident, version=1, action=choice, review_basis=review.offer(ident, choice),
+                )
+            self.assertEqual(result["state"], "accepted")
+
+    def _poll_review_reply(self, mailbox=review.MB, references=()):
+        headers = _build_sent_headers(
+            message_id="<reply@example.org>", from_addr=mailbox, to_addrs=[review.ADDR],
+            in_reply_to=review.MID, references=references, sent_dt=datetime.now(timezone.utc),
+        )
+        box = _StrictReadOnlyBox(messages_by_folder={"Sent": {1: headers}})
+        result = sent_watch.poll_sent(SimpleNamespace(db=self.admin, mailbox=mailbox), _make_cfg(mailbox), box)
+        self.assertEqual(result["indexed"], 1)
+        return result["phishing_alerts"]
+
+    def test_valid_review_suppresses_reply_even_with_upgrade_records(self):
+        self.query("INSERT INTO dokimasia.mailbox(addr, owner, enabled) VALUES(%s, 'child1', true)", (review.MB,))
+        self._review_mail()
+        self.query("""INSERT INTO dokimasia.tier3_clawback_outbox
+                      (mailbox, research_decision_id, mail_uidvalidity, mail_uid, message_id, verdict, status)
+                      VALUES(%s, 99, 17, 1, %s, 'scam', 'queued')""", (review.MB, review.MID))
+        self.query("""INSERT INTO dokimasia.investigator_outbox
+                      (mailbox, uidvalidity, uid, message_id, outcome, target_level, target_action)
+                      VALUES(%s, 17, 1, %s, 'upgrade', 3, 'flag_and_move')""", (review.MB, review.MID))
+        self.query("""WITH job AS (
+                          INSERT INTO dokimasia.investigator_job
+                          (mailbox, uidvalidity, uid, message_id, phase1_level, phase1_verdict)
+                          VALUES(%s, 17, 1, %s, 2, 'suspicious') RETURNING job_id, mailbox
+                      )
+                      INSERT INTO dokimasia.investigator_trace (job_id, mailbox, verdict, contract_outcome)
+                      SELECT job_id, mailbox, 'phishing', 'upgrade' FROM job""", (review.MB, review.MID))
+        self.assertEqual(self._poll_review_reply(), 0)
+        self.assertEqual(self.query("SELECT count(*) FROM dokimasia.sent_watch_alerts"), [(0,)])
+
+    def test_valid_review_suppresses_retroactive_upgrade(self):
+        self._review_mail(verdict="clean")
+        self.assertEqual(self._poll_review_reply(), 0)
+        self.assertFalse(sent_watch.check_post_reply_on_upgrade(
+            self.store, review.MB, message_id=review.MID, uidvalidity=17, uid=1,
+        ))
+        self.assertEqual(self.query("SELECT count(*) FROM dokimasia.sent_watch_alerts"), [(0,)])
+
+    def test_valid_review_does_not_clear_other_references_or_mailboxes(self):
+        self._review_mail()
+        other = "<other@example.org>"
+        self._seed_mail(mailbox=review.MB, uid=2, message_id=other, first_seen=datetime.now(timezone.utc).timestamp() - 300)
+        self.assertEqual(self._poll_review_reply(references=[other, review.MID]), 1)
+        self.assertEqual(self.query("SELECT mail_uid FROM dokimasia.sent_watch_alerts"), [(2,)])
+        self._seed_mail(mailbox=BOB_MB, uid=1, message_id=review.MID)
+        self.assertEqual(self._poll_review_reply(BOB_MB), 1)
+
+    def test_self_review_does_not_suppress_reply(self):
+        self._review_mail("review_self")
+        self.assertEqual(self._poll_review_reply(), 1)
 
     def test_forward_replied_to_phishing_alert_and_idempotency(self):
         now = datetime(2026, 12, 7, 14, 0, tzinfo=timezone.utc)
