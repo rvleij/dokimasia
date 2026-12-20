@@ -146,6 +146,17 @@ class InvestigationEvidenceTests(unittest.TestCase):
                 signals=args["signals"], verdict_obj=args["verdict_obj"], payment=args["payment"])
             self.assertEqual(contract["target_level"], 3)
             self.assertEqual(contract["target_action"], expected)
+            # The writer has the original payload, but no access to the
+            # refetched bytes that invalidated the investigator's evidence.
+            row = dict(outbox_id=3, uidvalidity=77, uid=12, message_id=self.mid,
+                       gate_reasons=["human_requested"], phase1_level=1, payload=payload,
+                       outcome="upgrade", target_action=expected, target_level=3, target_colour="red")
+            with patch.object(worker, "_update_mail_evidence") as save:
+                worker._apply_outbox_row(MagicMock(), self.cfg, None, self.cfg.imap.mailbox,
+                                         row, "AI Quarantine", {})
+            patch_data = save.call_args.args[-1]
+            self.assertEqual(patch_data["target_action"], expected)
+            self.assertEqual(patch_data["upgrade_basis"], contract["upgrade_basis"])
 
     def test_new_sibling_payment_destination_is_not_the_previous_host(self):
         self.raw = _make_mail(12, message_id=self.mid,

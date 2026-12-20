@@ -1945,7 +1945,13 @@ def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
     # Pending rows can predate the change in upgrade policy. Only restrict
     # their requested action here. Never turn a queued flag into a move.
     upgrade_info = {}
-    if outcome == "upgrade" and target_level in (1, 2, 3):
+    if outcome == "upgrade" and target_level == 3 and target_action == "flag_only":
+        # The investigator saw the refetched bytes. A writer with only the
+        # original snapshot must not reassert proof the investigator rejected.
+        target_colour = "red"
+        if phase1_level in (0, 1):
+            upgrade_info["upgrade_basis"] = "uncorroborated"
+    elif outcome == "upgrade" and target_level in (1, 2, 3):
         primary = payload.get("verdict")
         allowed, target_colour, basis = investigator.upgrade_action(
             phase1_level, target_level, signals=_upgrade_signals(row, payload),
