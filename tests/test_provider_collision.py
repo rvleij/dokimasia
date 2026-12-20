@@ -69,7 +69,10 @@ class ConsumerProviderComparisons(unittest.TestCase):
         sig = check(letter(), brands={**PACK, "Other": ("zposteo.org",)},
                     vendors=(PROTECTED, "zposteo.org"))
         self.assertTrue({CURATED, PERSONAL}.issubset(sig["signal_codes"]))
-        self.assertEqual(sum("zposteo.org" in hit for hit in sig["hits"]), 2)
+        self.assertCountEqual(sig["hits"], [
+            "lijken-op-domein posteo.de ~ zposteo.org",
+            "lookalike van bekend contactdomein (posteo.de lijkt op zposteo.org)",
+        ])
         self.assertEqual(signals.lookalike("posteo.de", (PROTECTED,), personal_vendor=True), PROTECTED)
         self.assertFalse(signals.same_vt_brand("posteo.de", PROTECTED, PACK))
 

@@ -14,6 +14,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -332,22 +333,29 @@ def main():
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--compare", type=Path, metavar="BASELINE_TREE")
     source.add_argument("--source-root", type=Path)
+    parser.add_argument("--output", type=Path, help="save the synthetic rows or case comparison")
     args = parser.parse_args()
     if args.source_root:
         root = args.source_root.resolve()
         if not (root / "dokimasia" / "__init__.py").is_file():
             parser.error("baseline tree must contain the dokimasia package")
         sys.path.insert(0, str(root))
-        print(json.dumps(snapshot()))
-        return 0
     if args.compare:
-        baseline = subprocess.run([sys.executable, __file__, "--source-root", str(args.compare)],
-                                  check=True, capture_output=True, text=True)
-        results = compare(json.loads(baseline.stdout), snapshot())
-        print(json.dumps(results, indent=2))
-        return int(bool(results["regressions"]))
-    print(json.dumps(summary(snapshot()), indent=2))
-    return 0
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "baseline.json"
+            subprocess.run([sys.executable, __file__, "--source-root", str(args.compare),
+                            "--output", str(path)], check=True, stdout=subprocess.DEVNULL)
+            results = compare(json.loads(path.read_text(encoding="utf-8")), snapshot())
+        totals = {key: len(value) if isinstance(value, list) else value for key, value in results.items()}
+        status = int(bool(results["regressions"]))
+    else:
+        results = snapshot()
+        totals = summary(results)
+        status = 0
+    if args.output:
+        args.output.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(totals, indent=2))
+    return status
 
 
 if __name__ == "__main__":
