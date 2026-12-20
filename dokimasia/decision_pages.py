@@ -10,6 +10,7 @@ from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
 import dokimasia as _dokimasia
+from . import diagnostics_pages
 from .card_intents import MAX_ATTEMPTS
 from .decision_read import ACTIVE_RESEARCH
 from .review_feedback import receipt_is_self, receipt_label
@@ -109,6 +110,14 @@ details.panel-drawer>summary::-webkit-details-marker{display:none}
 details.panel-drawer>summary::after{content:"▸";color:var(--muted);font-size:.85rem;transition:transform .15s ease}
 details.panel-drawer[open]>summary::after{transform:rotate(90deg)}
 .panel-drawer-body{padding:.75rem 1.15rem 1.05rem;border-top:1px solid var(--border);content-visibility:auto;contain-intrinsic-size:auto 160px}
+.diagnostics-runs,.diagnostics-stages{padding-inline-start:1.55rem}
+.diagnostics-runs>li+li{margin-top:.7rem}
+.diagnostics-stages{margin:.35rem 0}
+.diagnostics-stages li{margin:.2rem 0}
+.diagnostics-report label{display:block;font-weight:650;margin-bottom:.3rem}
+.diagnostics-report textarea{display:block;width:100%;margin-bottom:.55rem;padding:.65rem;background:var(--surface);color:var(--text);border:1px solid var(--border);border-radius:.5rem;font:inherit;font-family:monospace;resize:vertical}
+.diagnostics-report [hidden]{display:none}
+.diagnostics-event-facts{display:block}
 details.row-details{flex-basis:100%;margin-top:.2rem}
 details.row-details>summary{display:inline-flex;align-items:center;gap:.35rem;min-height:32px;padding:.15rem 0;font-size:.85rem;color:var(--accent);font-weight:600}
 .metric{font-size:1.85rem;font-weight:800;line-height:1.15;font-variant-numeric:tabular-nums;color:var(--text)}
@@ -257,7 +266,7 @@ def _version_string() -> str:
     return raw if raw.startswith('v') else f'v{raw}'
 
 
-def page(title, content, *, confirm_script=False, wide=False, selected='', research=False, active_tab='', trail=None, show_status=None):
+def page(title, content, *, confirm_script=False, diagnostics_script=False, wide=False, selected='', research=False, active_tab='', trail=None, show_status=None):
     from . import i18n, portal_assets
     lang = i18n.active_language()
     status_visible = _SHOW_STATUS.get() if show_status is None else bool(show_status)
@@ -276,7 +285,9 @@ def page(title, content, *, confirm_script=False, wide=False, selected='', resea
             f'{portal_assets.APP_HEAD_META}'
             f'<title>{escape(title)} — Dokimasia</title>{STYLE}{script}</head><body>'
             f'{_navigation(selected, active_tab=tab, trail=trail, show_status=status_visible)}<main{main_class}>'
-            f'<h1>{escape(title)}</h1>{content}</main>{footer}</body></html>')
+            f'<h1>{escape(title)}</h1>{content}</main>{footer}'
+            + (f'<script>{diagnostics_pages.COPY_SCRIPT}</script>' if diagnostics_script else '')
+            + '</body></html>')
 
 
 def _active_tz():
@@ -432,8 +443,8 @@ def _trail(context, child, default):
     return i18n.t('nav.overview'), _url(mailbox=mailbox) + '#' + origin, child
 
 
-def _decision_page(title, content, context, child, *, default='pending', confirm_script=False):
-    return page(title, content, confirm_script=confirm_script, selected=context.get('mailbox', ''),
+def _decision_page(title, content, context, child, *, default='pending', confirm_script=False, diagnostics_script=False):
+    return page(title, content, confirm_script=confirm_script, diagnostics_script=diagnostics_script, selected=context.get('mailbox', ''),
                 research=context.get('from') == 'investigations', trail=_trail(context, child, default))
 
 
@@ -1113,7 +1124,8 @@ def _receipt(d, context, *, confirm=None, token=None):
             f'<p><strong>{escape(button or i18n.t("decisions.unknown_contract"))}</strong> — '
             f'{escape(effect_txt)}</p></section>'
             f'<div class="case-header"><p class="case-meta">{" · ".join(meta_bits)}</p></div>'
-            + extras + body['top'] + body['audit'], context, receipt_title, default='receipts')
+            + extras + body['top'] + body['audit'], context, receipt_title, default='receipts',
+            diagnostics_script=body['diagnostics_script'])
     audit_only = choice == 'flag_unneeded' and not d['effect']
     status, message = (i18n.t('decisions.verdict_saved'), i18n.t('decisions.no_mailbox_action')) if audit_only else _effect(d)
     if not button:
@@ -1144,7 +1156,8 @@ def _receipt(d, context, *, confirm=None, token=None):
                 f'<section class="panel outcome"><h2>{escape(status)}</h2>'
                 f'<p><strong>{escape(button)}</strong> — {message.strip()}</p>{archive}</section>'
                 f'<div class="case-header"><p class="case-meta">{" · ".join(meta_bits)}</p></div>'
-                + body['top'] + body['audit'], context, receipt_title, default='receipts')
+                + body['top'] + body['audit'], context, receipt_title, default='receipts',
+                diagnostics_script=body['diagnostics_script'])
 
 
 def _flag_outcome_tone(outcome_key: str | None, verdict_key: str | None) -> str:
@@ -1791,13 +1804,18 @@ def _render_decision_sections(d, *, is_receipt=False):
         f'<div class="audit-body">{"".join(tech_bits)}</div></details>'
     )
 
+    is_mail = d.get('kind') == 'mail'
+    analysis = d.get('analysis') if is_mail else None
+    if is_mail:
+        drawers.insert(0, diagnostics_pages.timeline(analysis, show_status=_SHOW_STATUS.get()))
     audit_html = (
         f'<section class="audit-section" aria-label="{escape(i18n.t("decisions.audit_heading"))}">'
         f'<p class="audit-heading">{escape(i18n.t("decisions.audit_heading"))}</p>'
         f'{"".join(drawers)}</section>'
     )
     handling_pill = _badge(handling[0], handling[1]) if handling else ''
-    return {'top': ''.join(top_parts), 'audit': audit_html, 'handling_pill': handling_pill}
+    return {'top': ''.join(top_parts), 'audit': audit_html, 'handling_pill': handling_pill,
+            'diagnostics_script': diagnostics_pages.has_report(analysis)}
 
 
 def _decision_context(d):
@@ -2278,4 +2296,5 @@ def detail(d, *, may_answer, confirm=None, token=None, conflict=False, context=N
     content.append(body['audit'])
 
     crumb = i18n.t('decisions.confirm_title') if fallback else i18n.t('decisions.decision_crumb')
-    return _decision_page(title, ''.join(content), context, crumb, confirm_script=enhanced)
+    return _decision_page(title, ''.join(content), context, crumb, confirm_script=enhanced,
+                          diagnostics_script=body['diagnostics_script'])

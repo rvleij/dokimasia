@@ -6,7 +6,7 @@ import sys
 import uuid
 from typing import Any, NamedTuple
 
-from . import rdap, signals, virustotal
+from . import rdap, signals, telemetry, virustotal
 from .decision_explanation import NEW_SHAPE, SHAPE
 from .public_suffix import registrable_domain
 
@@ -131,6 +131,7 @@ class LoweringDecision(NamedTuple):
 def ai_lowering_allowed(**kwargs) -> tuple[bool, str]:
     """Keep the original second-opinion interface and explanation."""
     decision = evaluate_lowering(**kwargs)
+    telemetry.event("lowering", "ok" if decision.allowed else "blocked", 0, blocker=decision.blocked_reason)
     return decision.allowed, decision.explanation
 
 
@@ -369,6 +370,8 @@ def investigate(store, *, uid, validity, msg, facts, sig, decision, verdict, rel
                   verify_floor=verify_floor, authserv=authserv)
     report['rule'] = ('nieuwe_vorm' if any(NEW_SHAPE in r['hits'] for r in report['raises']) else None)
     if proof or report['outcome'] == 'markering' or report['verdict'] == 'schadelijk':
+        blocker = "local_proof" if proof else "hard_signal" if report["verdict"] == "schadelijk" else None
+        telemetry.event("second_opinion", "skipped", 0, blocker=blocker)
         return report, proof
     if isinstance(imap_context, dict) and (
         imap_context.get('thread_messages') or imap_context.get('sender_messages')
@@ -394,10 +397,14 @@ def investigate(store, *, uid, validity, msg, facts, sig, decision, verdict, rel
     if allow_dns and validity and not links['redirects']:
         if targets:
             claim = reserve(store, uid=uid, validity=validity)
+            if claim != 'claimed':
+                telemetry.event('dns', 'limit' if claim == 'limit' else 'skipped', 0)
             if claim == 'limit':
                 report['summary'] += ' Extern dagbudget bereikt (10/10); jij beslist.'
             elif claim == 'claimed':
-                resolved = dns_address(targets[0])
+                with telemetry.span("dns") as step:
+                    resolved = dns_address(targets[0])
+                    step.finish("ok" if resolved else "unavailable")
                 report['checks'].append(dict(source='DNS A', domain=targets[0], answered=resolved))
                 report['summary'] += (f' DNS voor {targets[0]}: adres gevonden.' if resolved else
                                       f' DNS voor {targets[0]}: geen bruikbaar antwoord.')
@@ -440,7 +447,12 @@ def investigate(store, *, uid, validity, msg, facts, sig, decision, verdict, rel
         ai = None
         ai_error = ''
         try:
-            ai = ai_reviewer(report)
+            with telemetry.span("second_opinion") as step:
+                ai = ai_reviewer(report)
+                if isinstance(ai, dict) and ai.get("verdict") in ("legitiem", "onbeslist", "verdacht"):
+                    step.finish("ok", opinion=ai["verdict"])
+                else:
+                    step.finish("unavailable" if ai is None or isinstance(ai, dict) and ai.get("error") else "invalid")
         except Exception as exc:
             ai = None
             ai_error = type(exc).__name__
@@ -495,10 +507,17 @@ def investigate(store, *, uid, validity, msg, facts, sig, decision, verdict, rel
                     report['ai_escalated'] = True
                 report['summary'] = f"AI second-opinion ({int(round(conf * 100))}% verdacht): {summary}"
             else:
+                if ai["verdict"] == "legitiem":
+                    telemetry.event("lowering", "blocked", 0, blocker="low_confidence")
                 report['summary'] = f"AI second-opinion (onbeslist): {summary}"
         elif (isinstance(ai, dict) and ai.get('error')) or ai_error:
             err_code = str((ai or {}).get('error') or ai_error).strip()[:60] or 'unavailable'
             report['ai_review_error'] = err_code
             report['checks'].append(dict(source='AI second-opinion', error=err_code))
             report['summary'] = f"AI second-opinion tijdelijk niet beschikbaar ({err_code}); jij beslist."
+    else:
+        blocker = ("hard_signal" if sig.get("hard") or sig.get("hard_hits") else
+                   "young_domain" if report.get("rdap_young") else
+                   "learned_spam" if learned_spam else "disabled")
+        telemetry.event("second_opinion", "skipped", 0, blocker=blocker)
     return report, None

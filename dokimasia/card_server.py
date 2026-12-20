@@ -58,6 +58,7 @@ import psycopg2
 
 from . import cards, tier3_cards, brand_candidates, decisions, decision_csrf, i18n
 from . import cluster_status, decision_pages, decision_read, portal_assets, portal_pages, portal_read
+from . import diagnostics_pages
 from .decision_access import (
     DecisionAccess,
     ForwardAuthProvider,
@@ -530,7 +531,7 @@ class CardHandler(BaseHTTPRequestHandler):
                 "</main></body>\n</html>\n")
 
     def _respond(self, code: int, body: str | bytes, ctype: str = "text/html; charset=utf-8", *, headers=(),
-                 confirm_script=False, cache_control: str | None = None) -> None:
+                 confirm_script=False, diagnostics_script=False, cache_control: str | None = None) -> None:
         sanitized_headers = []
         for name, value in headers:
             if '\r' in name or '\n' in name or '\r' in value or '\n' in value:
@@ -545,8 +546,14 @@ class CardHandler(BaseHTTPRequestHandler):
         for name, value in SECURITY_HEADERS:
             if cache_control is not None and name == 'Cache-Control':
                 value = cache_control
-            elif confirm_script and name == 'Content-Security-Policy':
-                value += f"; script-src '{decision_pages.CONFIRM_SCRIPT_HASH}'"
+            elif name == 'Content-Security-Policy':
+                hashes = []
+                if confirm_script:
+                    hashes.append(f"'{decision_pages.CONFIRM_SCRIPT_HASH}'")
+                if diagnostics_script:
+                    hashes.append(f"'{diagnostics_pages.COPY_SCRIPT_HASH}'")
+                if hashes:
+                    value += '; script-src ' + ' '.join(hashes)
             self.send_header(name, value)
         for name, value in sanitized_headers:
             self.send_header(name, value)
@@ -1249,7 +1256,7 @@ class CardHandler(BaseHTTPRequestHandler):
                     return self._respond(404, '')
                 scoped = [selected] if selected else labels
                 if view == 'status':
-                    if set(filters) - {'weergave', 'mailbox'}:
+                    if set(filters) - {'weergave', 'mailbox', 'case'}:
                         return self._respond(404, '')
                     if not is_operator:
                         return self._respond(
@@ -1260,6 +1267,17 @@ class CardHandler(BaseHTTPRequestHandler):
                                 selected=selected,
                                 show_status=False,
                             ),
+                        )
+                    if 'case' in filters:
+                        reference = filters['case'].strip().upper()
+                        if not re.fullmatch(r'(?:M-|#)?[1-9][0-9]{0,18}', reference):
+                            return self._respond(400, portal_pages.status_case_report(selected, '', None, invalid=True))
+                        from . import diagnostics
+                        with contextlib.closing(server.store_factory()) as conn:
+                            analysis = diagnostics.lookup(conn, scoped, reference)
+                        return self._respond(
+                            200, portal_pages.status_case_report(selected, reference, analysis),
+                            diagnostics_script=diagnostics_pages.has_report(analysis),
                         )
                     with contextlib.closing(server.store_factory()) as conn:
                         data = cluster_status.build_status_snapshot(conn, labels)
@@ -1286,7 +1304,11 @@ class CardHandler(BaseHTTPRequestHandler):
                         row = portal_read.mail_detail(conn, labels, selected, int(uv), int(uid))
                     if not row:
                         return self._respond(404, '')
-                    return self._respond(200, portal_pages.mail_detail(row, labels, selected if len(labels) > 1 else ''))
+                    return self._respond(
+                        200, portal_pages.mail_detail(row, labels, selected if len(labels) > 1 else '',
+                                                      is_operator=is_operator),
+                        diagnostics_script=diagnostics_pages.has_report(row.get('analysis')),
+                    )
                 if view == 'leren':
                     kind = filters.get('soort', '')
                     q = filters.get('q', '')
@@ -1423,6 +1445,7 @@ class CardHandler(BaseHTTPRequestHandler):
         headers = ()
         code = 200
         confirm_script = False
+        diagnostics_options = {}
         try:
             conn = server.store_factory()
             if decision_id is None:
@@ -1513,6 +1536,8 @@ class CardHandler(BaseHTTPRequestHandler):
                 body = decision_pages.detail(d, may_answer=may_answer, confirm=confirm,
                                              token=token, conflict=query == 'unavailable',
                                              context=context, inv_notice=inv_notice)
+                if d['kind'] == 'mail' and diagnostics_pages.has_report(d.get('analysis')):
+                    diagnostics_options['diagnostics_script'] = True
         except Exception:
             # Query errors can embed private values. No exception/log rendering.
             return self._respond(503, decision_pages.page(i18n.t('decisions.tile.unavailable_note'), '', selected=selected,
@@ -1520,7 +1545,7 @@ class CardHandler(BaseHTTPRequestHandler):
         finally:
             if conn is not None:
                 conn.close()
-        return self._respond(code, body, headers=headers, confirm_script=confirm_script)
+        return self._respond(code, body, headers=headers, confirm_script=confirm_script, **diagnostics_options)
 
     def _portal_answer(self, decision_id):
         self.close_connection = True

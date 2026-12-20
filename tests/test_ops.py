@@ -11,7 +11,7 @@ from dokimasia import ops
 class OpsTests(unittest.TestCase):
     def test_existing_cadences_and_routing(self):
         jobs = ops.jobs()
-        self.assertEqual(set(jobs), {'health','baseline','baseline-relation','profile-backfill','tactic-learn','public-intel-sync','weekly-calibration','deploy-watch','digest',
+        self.assertEqual(set(jobs), {'telemetry-cleanup','health','baseline','baseline-relation','profile-backfill','tactic-learn','public-intel-sync','weekly-calibration','deploy-watch','digest',
                                      'decision-notices-robin','decision-notices-partner'})
         self.assertEqual(jobs['health']['interval'], 600)
         self.assertEqual(jobs['baseline']['interval'], 3600)

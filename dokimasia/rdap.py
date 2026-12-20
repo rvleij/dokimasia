@@ -15,6 +15,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from .pipeline_metrics import timed_lookup
 from . import virustotal
 from .public_suffix import registrable_domain
 
@@ -127,6 +128,7 @@ def fetch_domain_age(domain: str, *, timeout: float = TIMEOUT_S,
     }
 
 
+@timed_lookup("rdap")
 def lookup_domain_age(store, domain: str, *, transport=_default_transport,
                       now: datetime | None = None) -> dict:
     """PG-cached, quota-bounded RDAP domain-age lookup. Always fails open."""

@@ -35,6 +35,7 @@ from urllib.error import HTTPError
 from urllib.parse import quote_plus, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from .pipeline_metrics import timed_lookup
 from . import bills, config, imap_context, rdap
 from .public_suffix import registrable_domain
 
@@ -908,6 +909,7 @@ def _text_contains_exact_iban(text: str, norm_iban: str) -> bool:
     return False
 
 
+@timed_lookup("web_verify")
 def verify_iban_on_sender_domain(
     store: Any,
     mailbox: str,

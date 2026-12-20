@@ -119,6 +119,7 @@ Start safely in `mode = "dark"` (observe-only), verify verdicts in the portal at
 | [**Home Assistant Alerts**](docs/home-assistant.md) | Official multi-device Home Assistant Blueprint for Android & iOS push alerts with severity channels, 1-tap decision links, and optional Matrix side-by-side delivery |
 | [**Comparison vs. Commercial Solutions**](docs/commercial-comparison.md) | Feature matrix and trade-off analysis comparing Dokimasia with Abnormal AI, Darktrace/Email, Cisco/Armorblox, Sublime Security, and SEGs |
 | [**Attachment Extraction Sandbox**](docs/attachment-extraction.md) | Hardened offline `network_mode: none` + `bubblewrap` inspection for PDF/QR/URI, offline Tesseract OCR, `.svg`, `.ics`, and Office XML |
+| [**Message Analysis Timeline and Case Diagnostics**](docs/case-diagnostics.md) | Investigate processing delays, OCR failures and repeated reviews, then copy a metadata-only issue report |
 | [**Threat Model**](docs/threat-model.md) | Threats mitigated, prompt-injection protections, lowering guarantees, trust boundaries, and non-goals |
 | [**Hosting with Tailscale Serve**](docs/hosting-tailscale.md) | Recommended zero-port homelab deployment with automatic HTTPS |
 | [**Hosting on LAN (`basic_session`)**](docs/hosting-lan-session.md) | Built-in password login with `scrypt` + HMAC session cookies |

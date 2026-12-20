@@ -9,6 +9,12 @@ language = "en"               # "en" (default), "nl", or "de"
 # public_url = "https://dokimasia.example.ts.net"  # Set when exposed via Tailscale Serve or reverse proxy
 
 # ---------------------------------------------------------------------------
+# Local message diagnostics. See docs/case-diagnostics.md.
+[telemetry]
+enabled = true
+retention_days = 30          # 1–365, counted from each analysis run
+
+# ---------------------------------------------------------------------------
 # Mailboxes (1 isolated IMAP writer subprocess per entry)
 # ---------------------------------------------------------------------------
 [mailboxes.primary]

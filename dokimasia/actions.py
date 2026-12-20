@@ -12,6 +12,7 @@ import logging
 import re
 from dataclasses import dataclass, replace
 
+from . import telemetry
 from .policy import DEFAULT_QUARANTINE_FOLDER, KNOWN_QUARANTINE_FOLDERS
 from .policy import ORDER, plan_action
 
@@ -762,13 +763,17 @@ def guarded_quarantine_move(
         done["reason"] = "folder_create_failed"
         return done
     done["folder"] = target
-    done["copied"] = bool(box.copy_to(uid, target, message_id))
+    with telemetry.span("copy_verify") as step:
+        done["copied"] = bool(box.copy_to(uid, target, message_id))
+        step.finish("ok" if done["copied"] else "error", verified=done["copied"])
     if not done["copied"]:
         log.error("uid=%s: copy into %s did not verify — leaving it in INBOX", uid, target)
         done["in_place"] = True
         done["reason"] = "copy_unverified"
         return done
-    done["moved"] = bool(box.safe_expunge(uid))
+    with telemetry.span("expunge_verify") as step:
+        done["moved"] = bool(box.safe_expunge(uid))
+        step.finish("ok" if done["moved"] else "error", verified=done["moved"])
     done["reason"] = "moved" if done["moved"] else "expunge_unverified"
     return done
 

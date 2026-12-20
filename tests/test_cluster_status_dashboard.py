@@ -454,6 +454,34 @@ class StatusDashboardHTTPAuthTests(unittest.TestCase):
         except urllib.error.HTTPError as exc:
             return exc.code, exc.read().decode("utf-8")
 
+    def test_case_report_lookup_is_operator_and_mailbox_scoped(self):
+        from dokimasia import diagnostics, diagnostics_pages
+
+        report = {'report': '## Synthetic case report', 'ref': 'M-123'}
+        with (
+            mock.patch.object(diagnostics, 'lookup', return_value=report) as lookup,
+            mock.patch.object(cluster_status, 'build_status_snapshot') as snapshot,
+        ):
+            request = urllib.request.Request(
+                f'http://127.0.0.1:{self.port}/?weergave=status&mailbox=bob&case=%23123',
+                headers={'Tailscale-User-Login': 'op@example.com'},
+            )
+            with urllib.request.urlopen(request, timeout=5) as response:
+                body = response.read().decode()
+                self.assertIn("script-src '" + diagnostics_pages.COPY_SCRIPT_HASH + "'",
+                              response.headers['Content-Security-Policy'])
+                self.assertEqual(response.headers['Cache-Control'], 'no-store')
+            self.assertIn('## Synthetic case report', body)
+            self.assertEqual(lookup.call_args.args[1:], (['bob'], '#123'))
+            lookup.reset_mock()
+            status, body = self._get('/?weergave=status&case=M-123', 'member@example.com')
+            self.assertEqual(status, 403)
+            self.assertNotIn('Synthetic case report', body)
+            code, _ = self._get('/?weergave=status&case=invalid', 'op@example.com')
+            self.assertEqual(code, 400)
+            lookup.assert_not_called()
+            snapshot.assert_not_called()
+
     def test_operator_can_access_status_and_non_operator_is_denied(self):
         fake_cluster = {
             "ok": True,

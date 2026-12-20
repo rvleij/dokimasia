@@ -1,0 +1,222 @@
+"""Server-rendered diagnostics shared by mail detail pages and operator Status."""
+from base64 import b64encode
+from hashlib import sha256
+from html import escape
+import re
+from urllib.parse import urlencode
+
+from . import analysis_schema, i18n
+
+
+COPY_SCRIPT = """
+for (const button of document.querySelectorAll('[data-copy-report]')) {
+    const report = document.getElementById(button.dataset.copyReport);
+    const status = document.getElementById(button.dataset.copyStatus);
+    button.addEventListener('click', async () => {
+        try {
+            await navigator.clipboard.writeText(report.value);
+            status.textContent = button.dataset.copied;
+        } catch {
+            report.focus();
+            report.select();
+            status.textContent = button.dataset.copyFallback;
+        }
+    });
+    button.hidden = false;
+}
+"""
+COPY_SCRIPT_HASH = 'sha256-' + b64encode(sha256(COPY_SCRIPT.encode('utf-8')).digest()).decode('ascii')
+
+
+def has_report(analysis) -> bool:
+    return bool(analysis and analysis.get('report'))
+
+
+def _report(analysis: dict) -> str:
+    if not has_report(analysis):
+        return ''
+    return (
+        '<div class="diagnostics-report">'
+        f'<label for="diagnostics-report">{escape(i18n.t("diagnostics.report"))}</label>'
+        f'<textarea id="diagnostics-report" readonly rows="9">\n{escape(analysis["report"])}</textarea>'
+        f'<button type="button" class="tap" hidden data-copy-report="diagnostics-report" '
+        f'data-copy-status="diagnostics-copy-status" data-copied="{escape(i18n.t("diagnostics.copied"))}" '
+        f'data-copy-fallback="{escape(i18n.t("diagnostics.copy_fallback"))}">'
+        f'{escape(i18n.t("diagnostics.copy"))}</button> '
+        '<span class="muted" id="diagnostics-copy-status" role="status"></span></div>'
+    )
+
+
+def _label(table: str, key: str | None) -> str:
+    return escape(i18n.lookup(table, key, i18n.t('diagnostics.unknown')))
+
+
+def _timing(item: dict) -> str:
+    parts = []
+    if item.get('offset_ms') is not None:
+        parts.append(i18n.t('diagnostics.offset', ms=item['offset_ms']))
+    if item.get('duration_ms') is not None:
+        parts.append(i18n.t('diagnostics.duration', ms=item['duration_ms']))
+    return escape(' · '.join(parts) or i18n.t('diagnostics.timing_unavailable'))
+
+
+_REASON_FIELDS = {
+    'ocr_fail_reason': 'DIAGNOSTICS_REASONS',
+    'recheck_reason': 'DIAGNOSTICS_REASONS',
+    'contract_reason': 'CONTRACT_REASONS',
+    'blocked_reason': 'LOWERING_BLOCKERS',
+    'blocker': 'LOWERING_BLOCKERS',
+    'action_reason': 'DIAGNOSTICS_REASONS',
+    'choice': 'REVIEW_CHOICES',
+}
+
+
+def _reason_label(field: str, table: str, code) -> str:
+    if not isinstance(code, str) or code not in analysis_schema.ENUMS[field]:
+        return ''
+    return (i18n.lookup(table, code) or i18n.lookup('DIAGNOSTICS_REASONS', code)
+            or code.replace('_', ' ').replace(':', ' · '))
+
+
+def _event_facts(event: dict) -> str:
+    metrics = event.get('metrics') or {}
+    facts = []
+    for key, value in metrics.items():
+        if type(value) is int and (template := i18n.lookup('DIAGNOSTICS_METRICS', key)):
+            facts.append(template.format(n=value))
+            continue
+        if key in _REASON_FIELDS:
+            label = _reason_label(key, _REASON_FIELDS[key], value)
+            if label:
+                facts.append(i18n.t('diagnostics.choice', name=label) if key == 'choice' else label)
+        if key in ('gates', 'signals') and isinstance(value, list):
+            labels = [_reason_label(key, 'SIGNAL_LABELS', code) for code in value]
+            mapped = ', '.join(dict.fromkeys(label for label in labels if label))
+            if mapped:
+                facts.append(i18n.t(f'diagnostics.{key}', names=mapped))
+    if not facts:
+        return ''
+    return f'<small class="muted diagnostics-event-facts">{escape(" · ".join(dict.fromkeys(facts)))}</small>'
+
+
+def _event(event: dict) -> str:
+    return (
+        '<li>'
+        f'<strong>{_label("DIAGNOSTICS_STAGES", event.get("stage"))}</strong> · '
+        f'{_label("DIAGNOSTICS_OUTCOMES", event.get("outcome"))} · {_timing(event)}{_event_facts(event)}'
+        '</li>'
+    )
+
+
+def _run(run: dict) -> str:
+    trigger = run.get('trigger')
+    trigger_html = f' · {_label("DIAGNOSTICS_TRIGGERS", trigger)}' if trigger else ''
+    # Keep successful substeps in the report. Always surface retries and failures.
+    items = run.get('events') or ()
+    nested = {'duplicate_check', 'prompt', 'body', 'classifier_attempt', 'structured_attempt',
+              'opinion_attempt', 'cname', 'public_intel', 'virustotal', 'ocr_page'}
+    events = ''.join(_event(e) for e in items if e['stage'] not in nested
+                     or e['outcome'] not in ('ok', 'skipped') or e.get('metrics', {}).get('retry'))
+    stages = f'<ol class="diagnostics-stages">{events}</ol>' if events else (
+        f'<p class="muted">{escape(i18n.t("diagnostics.no_stages"))}</p>'
+    )
+    return (
+        f'<li><strong>{_label("DIAGNOSTICS_RUNS", run.get("kind"))}</strong>{trigger_html} · '
+        f'{_label("DIAGNOSTICS_OUTCOMES", run.get("outcome"))} · {_timing(run)}{stages}</li>'
+    )
+
+
+def timeline(analysis: dict | None, *, show_status: bool = False) -> str:
+    analysis = analysis or {}
+    ref = analysis.get('ref')
+    ref_html = ''
+    if ref:
+        status_url = '/?' + urlencode({'weergave': 'status', 'case': ref}) + '#case-report'
+        ref_value = f'<code>{escape(ref)}</code>'
+        if show_status:
+            ref_value = f'<a href="{escape(status_url)}">{ref_value}</a>'
+        ref_html = f'<p>{escape(i18n.t("diagnostics.reference"))} {ref_value}</p>'
+    runs = ''.join(_run(run) for run in (analysis.get('runs') or ()))
+    partial = analysis.get('partial')
+    data_hint = f'<p class="muted">{escape(i18n.t("diagnostics.partial"))}</p>' if partial and runs else ''
+    run_html = (f'<p class="muted">{escape(i18n.t("diagnostics.clock"))}</p>'
+                f'<ol class="diagnostics-runs">{runs}</ol>') if runs else (
+        f'<p class="muted">{escape(i18n.t("diagnostics.empty"))}</p>'
+    )
+    return (
+        '<details class="audit-drawer" id="message-analysis-timeline">'
+        f'<summary>{escape(i18n.t("diagnostics.timeline"))}</summary>'
+        f'<div class="audit-body">{ref_html}{data_hint}{run_html}{_report(analysis)}</div></details>'
+    )
+
+
+def lookup_panel(selected: str = '', *, reference: str | None = None, analysis: dict | None = None,
+                 invalid: bool = False) -> str:
+    hidden_mailbox = f'<input type="hidden" name="mailbox" value="{escape(selected)}">' if selected else ''
+    result = ''
+    if invalid:
+        result = f'<p>{escape(i18n.t("diagnostics.invalid"))}</p>'
+    elif reference is not None:
+        if analysis is None:
+            result = f'<p>{escape(i18n.t("diagnostics.not_found"))}</p>'
+        else:
+            url = analysis.get('url') or ''
+            if analysis.get('ref'):
+                result += f'<p>{escape(i18n.t("diagnostics.reference"))} <code>{escape(analysis["ref"])}</code></p>'
+            if url.startswith('/?weergave=mail&') and not re.search(r'[\x00-\x1f\x7f]', url):
+                result += f'<p><a href="{escape(url)}">{escape(i18n.t("diagnostics.open_mail"))}</a></p>'
+            result += _report(analysis) or f'<p>{escape(i18n.t("diagnostics.empty"))}</p>'
+    return (
+        '<section class="panel" id="case-report">'
+        f'<h2 id="case-report-heading">{escape(i18n.t("diagnostics.lookup"))}</h2>'
+        '<form class="filter-bar" action="/#case-report" method="get" aria-labelledby="case-report-heading">'
+        '<input type="hidden" name="weergave" value="status">'
+        f'{hidden_mailbox}<label for="diagnostics-case">{escape(i18n.t("diagnostics.reference"))}</label>'
+        f'<input id="diagnostics-case" type="search" name="case" maxlength="24" required '
+        f'aria-describedby="diagnostics-reference-help" '
+        f'placeholder="M-123" value="{escape(reference or "")}">'
+        f'<button type="submit">{escape(i18n.t("diagnostics.find"))}</button>'
+        f'<small class="muted" id="diagnostics-reference-help">{escape(i18n.t("diagnostics.reference_help"))}</small>'
+        f'</form>{result}</section>'
+    )
+
+
+def statistics(data: dict) -> str:
+    if not data.get('days'):
+        heading = i18n.t('diagnostics.health.heading')
+        return (f'<section class="panel"><h2>{escape(heading)}</h2>'
+                f'<p class="muted">{escape(i18n.t("diagnostics.stats.empty"))}</p></section>')
+    counters = ('attempts', 'successful', 'failures', 'timeouts', 'rechecks', 'retries')
+    counts = ''.join(
+        f'<dt>{escape(i18n.t(f"diagnostics.stats.{key}"))}</dt><dd>{int(data.get(key) or 0)}</dd>'
+        for key in counters
+    )
+    buckets = data.get('unsupported') or {}
+    unsupported = ''.join(
+        f'<li>{_label("DIAGNOSTICS_BUCKETS", key)} · {int(value)}</li>'
+        for key, value in sorted(buckets.items(), key=lambda item: (-item[1], item[0]))
+    )
+    if unsupported:
+        unsupported = (
+            f'<h3>{escape(i18n.t("diagnostics.stats.unsupported"))}</h3>'
+            f'<ul>{unsupported}</ul>'
+        )
+    timings = ''.join(
+        f'<tr><th scope="row">{_label("DIAGNOSTICS_STAGES", stage)}</th>'
+        f'<td>{escape(str(values["p50"])) if values.get("p50") is not None else "—"}</td>'
+        f'<td>{escape(str(values["p95"])) if values.get("p95") is not None else "—"}</td></tr>'
+        for stage, values in (data.get('timings') or {}).items()
+    )
+    if timings:
+        timings = (
+            f'<h3>{escape(i18n.t("diagnostics.stats.timings"))}</h3>'
+            '<div class="table-wrap"><table><thead><tr>'
+            f'<th scope="col">{escape(i18n.t("diagnostics.stats.stage"))}</th>'
+            '<th scope="col">p50 (ms)</th><th scope="col">p95 (ms)</th></tr></thead>'
+            f'<tbody>{timings}</tbody></table></div>'
+        )
+    heading = i18n.t('diagnostics.stats.heading', days=data['days'])
+    return (
+        f'<section class="panel"><h2>{escape(heading)}</h2>'
+        f'<dl class="measured-list">{counts}</dl>{timings}{unsupported}</section>'
+    )

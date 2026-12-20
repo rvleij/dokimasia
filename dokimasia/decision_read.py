@@ -327,7 +327,8 @@ def detail(conn, acl, principal, ident):
                     cur.execute('SELECT summary, initial_reasons, verdict FROM flag_dashboard WHERE mailbox=%s AND decision_id=%s',
                                 (mailbox, ident))
                     d['flag_investigation'] = cur.fetchone()
-                from . import portal_read
+                from . import diagnostics, portal_read
+                d['analysis'] = diagnostics.history(cur, mailbox, validity, uid)
                 d['investigator'] = portal_read.investigator_run_for_mail(cur, mailbox, validity, uid)
                 cur.execute(
                     """SELECT 1 FROM card_action

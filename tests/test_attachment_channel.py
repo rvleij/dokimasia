@@ -23,6 +23,16 @@ class ChannelAcceptance(unittest.TestCase):
         self.assertEqual(r['status'], 'ok')
         self.assertIn(NEW_IBAN, r['text'])
 
+    def test_diagnostics_opt_in_preserves_real_v1_result(self):
+        require_extractor_socket(self)
+        document = pdf(NEW_IBAN)
+        legacy = ch.extract_external('pdf', document)
+        diagnostics = {}
+        self.assertEqual(ch.extract_external('pdf', document, diagnostics=diagnostics), legacy)
+        self.assertEqual(set(diagnostics), {'exec_ms', 'lock_wait_ms', 'total_ms',
+                                            'pages', 'qr_failed', 'links_failed'})
+        self.assertNotIn(NEW_IBAN, json.dumps(diagnostics))
+
     def test_external_input_limit(self):
         self.assertEqual(ch.extract_external('pdf', b'x' * (ch.MAX_INPUT + 1)), {'status': 'limit'})
 
