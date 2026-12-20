@@ -71,3 +71,32 @@ the original fuzzy match.
 The diagnostic lists contain fixed decision codes only. See
 [paired regression cases](../tests/test_fp_domains.py) for acceptance,
 rejection, incomplete inspection and independent warnings.
+
+## Shared mailbox provider comparisons
+
+[Posteo's own project](https://github.com/posteo/scrambler-plugin/blob/cf23c9998fafb087937ddf1f9b711471fff1f8ef/README.md#L61)
+identifies Posteo e.K. at `posteo.de`.
+[Thunderbird's provider registry](https://github.com/thunderbird/autoconfig/blob/713ec7c20488a519281240a293d22b17cbf3ef84/ispdb/posteo.de.xml#L3-L57)
+lists `posteo.de` and `posteo.net` under that provider. Both are already
+in Dokimasia's shared consumer mailbox list. [PostNL's shipping integration](https://github.com/postnl/postnl-magento2/blob/cbce05d0933747ea1b861c467701dc452955ef14/Service/Shipment/EpsCountries.php#L9)
+identifies its developer documentation under `postnl.nl`, the domain in the
+[Dutch brand pack](../dokimasia/brands/nl.json).
+
+These sources support exactly two directional comparisons. The From host must be
+`posteo.de` or `posteo.net`, and the protected domain must be `postnl.nl`.
+The same pairs apply in the curated brand and personal vendor checks. Each
+check continues looking for other matches. Provider authentication establishes
+no trust in a particular customer and grants no ownership of any other domain.
+
+The first pass reports both matches when present. A post-model comparison
+requires an otherwise isolated collision, a complete high-confidence safe
+assessment, a single authenticated From with explicit aligned DMARC and
+a short, inspectable message. Brand claims in the display name, subject or
+body, reply redirection, links, attachments, sensitive requests and threat
+evidence retain the warning. A dotted software version alone does not count
+as a link. QR, OCR and independent warnings keep their original checks.
+The trace records `reviewed_pair` for each suppressed comparison.
+
+See [provider comparison tests](../tests/test_provider_collision.py) for
+both paths, including unauthenticated messages, ambiguous content and
+requests that change during an established exchange.

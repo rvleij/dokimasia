@@ -953,12 +953,16 @@ def alert_text(*, decision, facts: dict, verdict, done: dict, folder: str,
         action = i18n.t("alert.action.flagged", lang=active, colour=colour_lbl)
     else:
         action = i18n.t("alert.action.logged", lang=active)
-    history = signals.get("history_hits", facts.get("history_hits", 0))
+    history = i18n.contact_counts(
+        signals.get("history_hits", facts.get("history_hits")),
+        signals.get("sent_to", facts.get("sent_to")),
+        lang=active,
+    )
     freemail_tag = i18n.t("alert.freemail_tag", lang=active) if facts.get("freemail") else ""
     lines = [headline,
              f"📧 {facts.get('subject', '')[:120]}",
              f"👤 {facts.get('display_name', '')[:60]} <{facts['from_addr']}>",
-             i18n.t("alert.domain_line", lang=active,
+             i18n.t("alert.domain_line" if history else "alert.domain_only_line", lang=active,
                     domain=facts["registrable_domain"], freemail=freemail_tag, history=history),
              f"✅ {action}"]
     lines.append(i18n.t("alert.evidence_line", lang=active,

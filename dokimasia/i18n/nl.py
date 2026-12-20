@@ -1303,7 +1303,8 @@ STRINGS = {
     "portal.detail.investigator_evidence": "Bewijsverwijzingen",
     "portal.detail.investigator_meta": "Uitvoering",
     "portal.detail.identity_maturity": "Identiteitsstatus",
-    "portal.detail.identity_counts": "{in_n} ontvangen · {out_n} verstuurd",
+    "contact.count.received": "{n} ontvangen",
+    "contact.count.sent": "{n} verstuurd",
     "portal.detail.display_name": "Bekende weergavenaam",
     "portal.detail.style_profile": "Stijlprofiel afzender",
     "portal.detail.style_summary": "stijl: {formality} · taal: {primary_lang} · {samples} metingen",
@@ -1787,7 +1788,8 @@ STRINGS = {
     "alert.action.flagged": "{colour} flag gezet (nog niet verplaatst)",
     "alert.action.labelled": "Gmail-waarschuwingslabel gezet (geen ster)",
     "alert.action.logged": "alleen gelogd",
-    "alert.domain_line": "🌐 domein `{domain}`{freemail} · contact: {history} eerder",
+    "alert.domain_line": "🌐 domein `{domain}`{freemail} · eerder contact ({history})",
+    "alert.domain_only_line": "🌐 domein `{domain}`{freemail}",
     "alert.freemail_tag": " · vrije mail",
     "alert.evidence_line": "Bewijs: regelvloer {floor} · effectief niveau {level} · hard={hard}",
     "alert.asks_line": "🙋 vraagt om: {wanted}",
@@ -1825,7 +1827,7 @@ STRINGS = {
     "portal.measured.first_contact_badge": "Eerste contact",
     "portal.measured.first_contact_note": "geen eerdere mails van of naar dit adres",
     "portal.measured.known_contact_badge": "Bekend contact",
-    "portal.measured.known_contact_note": "{in_n}× ontvangen, {out_n}× beantwoord/verstuurd",
+    "portal.measured.known_contact_note": "{in_n} ontvangen · {out_n} uitgaand (inclusief concepten)",
     "portal.measured.count_stale_badge": "Telling verouderd",
     "portal.measured.count_stale_note": "baselinetelling was tijdens beoordeling niet actueel",
     "portal.measured.deviation_badge": "Afwijking",
@@ -2382,7 +2384,7 @@ STRINGS = {
         "Mailbox: {mailbox}\n"
         "Afzender: {sender}\n"
         "DMARC: pass voor {domain}; VT: 0/{vt_total} malicious, niet bekend kwaad ≠ vertrouwd\n"
-        "Eerdere mails: {history_hits}; eerste keer: {first_seen}{as_of}\n"
+        "{history_hits} eerdere mails ontvangen · eerste keer gezien {first_seen}{as_of}\n"
         "Geen lookalike; merk-token aanwezig. Nog NIET toegevoegd.\n"
         "Bevestigen of afwijzen: {url}"
     ),

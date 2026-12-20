@@ -38,6 +38,13 @@ REVIEWED_COLLISIONS = frozenset({
     ("deka.de", "edeka.com"),
 })
 
+# Consumer mailbox providers may match these exact protected domains in
+# either sender comparison. They require a separate post-model safety check.
+PROVIDER_COLLISIONS = frozenset({
+    ("posteo.de", "postnl.nl"),
+    ("posteo.net", "postnl.nl"),
+})
+
 TRACKER_DECISIONS = frozenset({
     "provider", "approved_host", "unverified", "auth", "foreign_anchor",
     "brand_claim", "conflicting_target", "incomplete", "threat", "shortener",

@@ -85,3 +85,12 @@ def lookup(table: str, key: str, default: Any = None, *, lang: str | None = None
     if isinstance(fallback, dict) and key in fallback:
         return fallback[key]
     return default
+
+
+def contact_counts(received, sent, *, lang: str | None = None) -> str:
+    """Render the available counts by direction, preserving measured zeroes."""
+    return " · ".join(
+        t(key, n=count, lang=lang)
+        for key, count in (("contact.count.received", received), ("contact.count.sent", sent))
+        if type(count) is int and count >= 0
+    )
