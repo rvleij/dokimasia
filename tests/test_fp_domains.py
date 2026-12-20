@@ -54,6 +54,20 @@ class TrackingComparisons(unittest.TestCase):
             self.assertEqual(sig["floor"], "safe")
             self.assertEqual(sig["tracker_decisions"], ["provider"])
 
+    def test_query_separators_match_html_semantics_without_hiding_targets(self):
+        for host in ("t.list-manage.com", "t.list-manage1.com"):
+            base = f"https://{host}/track/click?u=abc"
+            for sep in ("&amp;", "&"):
+                self.assertEqual(check(message(href=base + sep + "id=def"))["floor"], "safe")
+                self.assert_rejected(message(href=base + sep + "target=other.org"), "conflicting_target")
+            self.assert_rejected(message(href=base + "&#38;id=def"), "incomplete")
+
+    def test_mixed_case_is_never_new_positive_evidence(self):
+        href = "https://wrapper.example.net/?url=HTTPS%3A%2F%2Fwww.example.com%2F"
+        sig = check(message(href=href, anchor="https://www.example.com", auth=""))
+        self.assertIn("link_text_mismatch", sig["signal_codes"])
+        self.assertTrue(sig["hard"])
+
     def test_unrecognized_routes_hosts_and_missing_authorization(self):
         for href in ("https://t.list-manage.com/other?u=test",
                      "https://t.mailchimpapp.net/track/click?u=abc",

@@ -176,7 +176,7 @@ def lookalike(domain: str, brand_domains: tuple[str, ...], *, personal_vendor: b
     return None
 
 
-def unwrapped_destinations(href: str, limit: int | None = 4) -> list[str]:
+def unwrapped_destinations(href: str, limit: int | None = 4, *, mixed_case=False) -> list[str]:
     """Hosts embedded in a click URL, e.g. `awstrack.me/L0/https:%2F%2Faws.amazon.com%2Fsupport/…`.
 
     Comparing the anchor with the wrapper's REAL target is what the mismatch rule was always trying
@@ -191,7 +191,7 @@ def unwrapped_destinations(href: str, limit: int | None = 4) -> list[str]:
         decoded = step
     own = safe_url_hostname(href)
     hosts: list[str] = []
-    for m in re.finditer(r"https?://([^/\s?#'\"<>\\]+)", decoded, re.I):
+    for m in re.finditer(r"https?://([^/\s?#'\"<>\\]+)", decoded, re.I if mixed_case else 0):
         auth_part = clean_extracted_url(m.group(1))
         host = safe_url_hostname("https://" + auth_part)
         if host and host != own and host not in hosts:
@@ -391,6 +391,13 @@ def _sender_comparison(lk, facts, sets, domains, msg, authserv, decisions):
     return lk
 
 
+def _query_separators(href):
+    # HTMLParser resolves entities, the bounded anchor scanner preserves source
+    # bytes. Equate only canonical query separators, never encoded URL syntax.
+    path, sep, query = href.partition('?')
+    return path + sep + re.sub(r'&amp;(?=[a-zA-Z0-9_.-]+=)', '&', query)
+
+
 def _tracker_coverage(msg, links, vt, intel, attachment, payment, hidden, caught):
     """One bounded offline completeness check per message with a candidate."""
     if (caught or intel.get('openphish_hosts') or intel.get('disposable_sender')
@@ -403,12 +410,12 @@ def _tracker_coverage(msg, links, vt, intel, attachment, payment, hidden, caught
             or any(item.get('status') != 'ok' for item in payment.get('attachment_coverage') or ())):
         return 'incomplete'
     coverage = shape_link_evidence(msg, vt, include_destinations=True)
-    scanned = {link['href'] for link in links}
+    scanned = {_query_separators(link['href']) for link in links}
     html = coverage['html_hrefs']
     # extract_links deduplicates URLs, so a second label could have been missed.
     if (coverage['incomplete'] or message_soft_limits() or len(html) != len(set(html))
-            or set(coverage['hrefs']) != scanned
-            or not {link['href'] for link in links if link['anchor']}.issubset(html)
+            or {_query_separators(href) for href in coverage['hrefs']} != scanned
+            or not {_query_separators(link['href']) for link in links if link['anchor']}.issubset(html)
             or any(part.defects for part in msg.walk())):
         return 'incomplete'
     if any(registrable_domain(host) in SHORTENERS for host in coverage['hosts']):
@@ -433,7 +440,7 @@ def _tracker_decision(*, link, host, ahost, sender, approved, auth_ok, brand_cla
             or tenant_domain(sender) != sender_domain
             or sender_domain in TRACKER_DOMAINS or sender_domain in fp_domains.CLICK_PATHS):
         return 'ambiguous_sender'
-    href = link['href']
+    href = _query_separators(link['href'])
     parsed = urlparse(href)
     # Reject anything ambiguous, including credentials, truncation, noncanonical
     # authority, entities, relative/nested targets and additional URL encodings.
@@ -671,9 +678,12 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                 continue
             # Compare the exposed target, not the postman, even on a brand's own wrapper.
             real_hosts = unwrapped_destinations(link["href"], limit=None)
-            if not real_hosts and anchor_dom == href_dom:
+            # Additional case variants can veto a match, never establish one.
+            extra_conflicts = [h for h in unwrapped_destinations(link["href"], limit=None, mixed_case=True)
+                               if h not in real_hosts and registrable_domain(h) != anchor_dom]
+            if not real_hosts and not extra_conflicts and anchor_dom == href_dom:
                 continue
-            differing = [h for h in real_hosts if registrable_domain(h) != anchor_dom]
+            differing = extra_conflicts + [h for h in real_hosts if registrable_domain(h) != anchor_dom]
             if real_hosts and not differing:
                 hits.append(f"linktekst {ahost} loopt via clicktracker {host} "
                             f"naar {anchor_dom} (zelfde domein, normaal)")
@@ -682,7 +692,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                 sender_owners = brand_owners(facts['from_domain'], ownership_sets)
             anchor_owners = brand_owners(ahost, ownership_sets)
             foreign_brand = bool(anchor_owners - sender_owners)
-            if (not foreign_brand and len(sender_owners) == 1 and auth['dmarc'] == 'pass'
+            if (not extra_conflicts and not foreign_brand and len(sender_owners) == 1 and auth['dmarc'] == 'pass'
                     and all(brand_owners(target, ownership_sets) == sender_owners
                             for target in real_hosts or [host])):
                 dest = ', '.join(real_hosts or [host])
