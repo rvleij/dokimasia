@@ -1655,7 +1655,8 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         # #106: opt-in Checked marker on a FINAL clean verdict (Stage 2 would stamp it otherwise).
         with telemetry.span("checked") as step:
             checked = actions.mark_checked(box, uid, cfg.actions)
-            step.finish("ok" if checked else "skipped", checked=bool(checked))
+            step.finish("ok" if checked else "skipped", checked=bool(checked),
+                        mailbox_effects=["checked_applied" if checked else "checked_refused"])
         if checked:
             done = dict(done or {}, checked=True)
             evidence['result'] = done

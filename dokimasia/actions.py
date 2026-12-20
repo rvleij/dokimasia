@@ -380,13 +380,15 @@ def stale_state_keywords(current_flags, *, keep: str = "") -> list[str]:
     return out
 
 
-def _current_gmail_labels(box, uid: int) -> list[str]:
+def _current_gmail_labels(box, uid: int, *, effects: list[str] | None = None) -> list[str]:
     fn = getattr(box, "current_gmail_labels", None)
     if not callable(fn):
         return []
     try:
         return [str(lbl) for lbl in (fn(uid) or ())]
     except Exception as exc:
+        if effects is not None:
+            effects.append("imap_error")
         log.debug("uid=%s ignoring X-GM-LABELS read failure: %s", uid, exc)
         return []
 
@@ -422,7 +424,7 @@ def clear_gmail_state_labels(box, uid: int, opts: LabelOpts, *, levels=(1, 2, 3)
     """Remove Dokimasia Gmail state labels for `levels` that are present. Never touches user labels."""
     if not _gmail_active(box, opts):
         return False
-    current_low = {lbl.lower() for lbl in _current_gmail_labels(box, uid)}
+    current_low = {lbl.lower() for lbl in _current_gmail_labels(box, uid, effects=effects)}
     present = [opts.gmail_label(lvl) for lvl in levels if opts.gmail_label(lvl).lower() in current_low]
     if not present:
         return False

@@ -9,11 +9,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Sta
 ## Unreleased
 
 ### Fixed
+- Inline and queued investigations share prior authenticated link and billing evidence. A manual recheck can use the original evidence only for a matching delivery. Missing or clipped evidence keeps the warning.
 - Empty invoice templates no longer trigger stricter billing checks on routine mail. Actual payment requests, invoice details and account changes retain their protections.
 - Sender and newsletter comparisons use [reviewed evidence](docs/fp-domain-sources.md) for narrowly scoped exceptions. Unverified matches remain warnings.
 - Authentication checks use one trusted receiving stamp. The Analysis page distinguishes missing stamps, host mismatches and method results, and highlights persistent mailbox configuration mismatches.
 
 ### Added
+- The Analysis timeline separates model opinions, policy decisions and mailbox changes. It shows multiple blockers, routes to clearance and reasons a flag stayed visible after a safe result.
 - [Offline false-positive replay](docs/false-positive-replay.md) with paired conversations, payment cases and mailbox checks.
 
 ---
