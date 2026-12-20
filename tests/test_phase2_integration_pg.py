@@ -601,6 +601,7 @@ class Phase2IntegrationPgTests(DecisionFixture, unittest.TestCase):
         res = investigator_worker.apply_checked_for_clean_jobs(self.store, self.cfg, box)
         self.assertEqual(res, [{"job_id": job_id, "detail": "checked"}])
         self.assertIn("Dokimasia-Checked", box.current_flags(113))
+        self.assertEqual(self.query("SELECT kind FROM analysis_run WHERE job_id=%s", (job_id,)), [("action",)])
         marker = self.query("SELECT payload->>'checked_marker' FROM dokimasia.investigator_job WHERE job_id = %s",
                             (job_id,))[0][0]
         self.assertEqual(marker, "checked")

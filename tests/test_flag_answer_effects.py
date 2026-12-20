@@ -343,8 +343,8 @@ class FlagAnswerEffects(pg.DecisionFixture, unittest.TestCase):
         original = decisions._audit
         reached = []
 
-        def fail_after_insert(*args):
-            original(*args)
+        def fail_after_insert(*args, **kwargs):
+            original(*args, **kwargs)
             reached.append(True)
             raise RuntimeError('TEST rollback after audit insert')
 

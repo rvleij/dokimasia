@@ -31,3 +31,65 @@ Choose 1–365 days. Restart the affected services after changing the instance c
 Workers use an independent PostgreSQL connection per recording thread and small batches. Allow connection headroom for the mailbox and investigator threads. Following a write failure the recorder backs off for 30 seconds. Errors do not authorize any additional IMAP operations or modify policy. The extractor keeps network access and Docker logging disabled. It returns bounded diagnostics on its existing local channel. A legacy peer can still return ordinary extraction results without server timings.
 
 The database keeps the local mailbox address, UIDVALIDITY and UID in a lookup table. The report excludes those values and local case, job and message identifiers. No message bodies, subjects, filenames, headers, OCR excerpts, hostnames, raw parser errors, model prompts, tool arguments or actor names are copied into telemetry. Use the original mailbox separately if the incident requires inspecting headers.
+
+## Understanding a decision
+
+After migration 010, expand **Message Analysis Timeline** and read the verdict and review summaries. Expand a run to see its checks in evaluation order and the operations timed during that run. A review request, a retry, an investigator recommendation, an accepted human choice and a verified mailbox action are separate facts. The worker can recommend an action that never succeeds. Use the actual receipt to determine what happened to the message.
+
+A check marked `triggered` satisfied its condition. This includes positive observations such as having a sender history. Look for an actual level change before attributing a warning to that check. Levels 0–3 mean safe, review, suspicious and phishing. Review the first increase and the final assessment together. A rule can raise the minimum level even when the classifier reports safe. A later check can support a warning without raising it again.
+
+| Result | Interpretation |
+|---|---|
+| `no_match` | The recorded condition evaluated false. |
+| `suppressed` | A guard or previous finding discounted the signal. |
+| `skipped` | The worker bypassed the check, for example after an earlier decision. |
+| `insufficient_evidence` | The worker lacked the input needed to decide. |
+| `error` | A check or its dependency failed. |
+
+**An absent check has no known result.** Some upstream sources return the same empty result for a failed lookup and a negative one. A code such as `no_detection_reported` describes what reached the rule. It cannot establish that the upstream inspection succeeded. An alternative evaluation tests a different assumption. It appears in the details and is excluded from the summary. Post-model, feedback and recheck evaluations show the later evidence or review step that caused the rules to run again.
+
+### Coverage in decision schema 1
+
+| Area | Recorded observations |
+|---|---|
+| Identity and sender | SPF, DKIM and DMARC conditions, missing authentication, display-name collisions, brand and lookalike domains, trusted sender and self-submission checks |
+| History and conversation | Availability of correspondence and baseline evidence, thread changes, relationship maturity checks, style and infrastructure changes, unusual requests and prior feedback |
+| Reputation and extraction | Spam score comparisons, public reputation results, link and attachment findings, body and OCR coverage, account availability and comparison with verified anchors |
+| Classification and warning levels | Validated model verdict and confidence when available, rule floor changes, hard safeguards, alternative evaluations, escalation, warning reductions and final assessment |
+| Reviews and delivery | Automatic and requested investigations, retry and recovery, confidence checks, lowering blockers, human choices and mailbox receipts |
+
+This covers the named decision points. Individual parser internals and every predicate inside a detector are outside this coverage. The finite code lists are in the intake, signal and review trace modules. Older runs can have timings without decision history. A partial run, a missing link, or an expired record can leave the reason unknown. Looking up a report never runs a detector or model again.
+
+### Sharing an issue report
+
+The local portal shows recorded numeric comparisons. English Markdown format 2 uses low (below 0.50), medium (0.50 to below 0.85) or high (0.85 or higher) confidence bands. These bands describe a reported score. The recorded comparison outcome tells you whether a gate passed. Private switches, numeric thresholds, spam scores, internal links and local identifiers stay out of Markdown. Step numbers preserve processing order, with decimal suffixes for checks grouped in one record. A reference to another run requires a verified association within the same delivery. Chronology alone cannot establish cause.
+
+Two abbreviated synthetic examples illustrate the difference.
+
+**False alarm on a routine invoice**
+
+```text
+payment_anchor   no_match     comparison_matched
+classification   ok           model_verdict       before=0 after=1 floor=safe
+assessment       ok           model_verdict       verdict=review action=flag_only
+```
+
+The account matched the baseline. The model raised the warning. A reviewer should inspect the original invoice locally to understand the classification.
+
+**Missed account change in a scan**
+
+```text
+ocr_coverage     no_match               ocr_no_text
+payment_anchor   insufficient_evidence  account_missing
+assessment       ok                     no_warning   verdict=safe floor=safe
+```
+
+No account was available to compare. This differs from a successful match. Use the original document to check whether the extractor missed a visible account.
+
+### History, upgrades and limits
+
+Apply the ordered migrations before upgrading the portal and workers. Migration 010 adds nullable local links between card requests, human decisions and processing runs. Existing records stay readable without backfilling causes. A random link on a card and audit entry follows the lifetime of those operational records. The corresponding analysis run and its diagnostic association expire under telemetry retention. No card secret is copied into the report.
+
+The software, policy, template and decision schema revisions describe the original run. Public detection pack revisions identify the loaded built-in SaaS and tactic content. Custom packs, private model names, mutable aliases and unrecognized provider revisions have no public revision. The portal compares known versions for the same role across runs. This history explains the recorded choices and cannot reproduce nondeterministic model output. When changing a policy or template, update its recording revision and preserve support for reading previous versions. Register new public pack content in the revision allowlist.
+
+The recorder batches up to 12 adjacent routine checks per event row. It reserves the last 24 of 256 rows for important events, including eight for completion and action results. Capacity limits mark history partial. The existing collection switch, retention period and worker backoff apply. Monitor dropped measurements in Status. To measure latency and row storage locally with synthetic messages on disposable PostgreSQL, run `python3 scripts/test_disposable_pg.py -v -j1 tests.test_decision_parity tests.benchmark_decision_history`. This measures intake alone and intake plus three simulated reviews. It excludes transport latency, queue waits, indexes and database maintenance.
