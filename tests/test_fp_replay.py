@@ -49,7 +49,9 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(summary["final"]["all_warnings"]["total"], 186)
         self.assertEqual(summary["final"]["harmful_misses"], {"count": 0, "total": 67})
         self.assertEqual(summary["final"]["ambiguous_misses"], {"count": 0, "total": 38})
-        self.assertEqual(summary["final"]["benign_warnings"]["total"], 81)
+        self.assertEqual(summary["final"]["benign_warnings"], {"count": 3, "total": 81})
+        self.assertEqual(summary["direct_worker_disagreement"]["count"], 0)
+        self.assertEqual(summary["multiple_inline_blockers"], {"count": 12, "total": 12})
         exported = json.dumps(self.report)
         for text in ("@", "https://", "Booking", "Invoice enclosed", fixtures.OLD, fixtures.NEW,
                      "sendibt2.com", "deka.de", "geekom.de", "example.net", "header.from"):
@@ -57,8 +59,7 @@ class ReplayTest(unittest.TestCase):
 
     def test_each_outcome_and_protection(self):
         # Known gaps remain in the measured denominators. A fix may retire a gap.
-        gaps = {"brand/computer-clean", "brand/computer-subdomain", "brand/finance-subdomain",
-                "payment/trusted", "payment/known-link"}
+        gaps = {"brand/computer-clean", "brand/computer-subdomain", "brand/finance-subdomain"}
         for key, row in self.rows.items():
             with self.subTest(case=key):
                 if row["label"] == "clearance":

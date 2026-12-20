@@ -76,8 +76,20 @@ def verify(case, sig, decision, verdict, payment, relation, links):
     if payload.get("inspection_incomplete"):
         payload["signals"]["inspection_incomplete"] = True
     if "link_history" in extras:
-        from dokimasia import investigation_evidence
+        from dokimasia import features, investigation_evidence
         history = investigation_evidence.link_history(payload)
+        cfg = SimpleNamespace(imap=SimpleNamespace(authserv_id=fixtures.EDGE),
+                              bills=SimpleNamespace(trusted_senders=(case.sender,) if case.trusted_bill else ()))
+        if not investigation_evidence.replay_complete(
+                payload, cfg=cfg, mailbox=fixtures.MAILBOX, raw=case.raw(),
+                msg=features.parse_message(case.raw()), human=False, history=history,
+                verdict=worker._rehydrate_verdict(payload["verdict"])):
+            payload["signals"]["inspection_incomplete"] = True
+            history = None
+        payload["signals"]["trusted_bill"] = bool(
+            not payload["signals"].get("inspection_incomplete")
+            and payload["investigation_evidence"]["trusted_bill"]
+            and investigation_evidence.configured_bill_sender(cfg, payload["facts"]["from_addr"]))
     queued = investigator.verify_evidence_contract(
         **common, **{k: payload.get(k) for k in evidence},
         verdict_obj=worker._rehydrate_verdict(payload["verdict"]), link_history=history)

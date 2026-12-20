@@ -15,7 +15,7 @@ REASONS = CHECKS | frozenset({
     "trusted_link_host", "trusted_sister_domain", "anchor_missing", "input_unavailable",
     "lookup_unavailable", "no_detections", "human_trusted", "baseline_missing",
     "benign_shape", "recent_own_domain_floor", "counts_only", "no_deviation_reported",
-    "trusted_sender", "no_detection_reported", "no_eligible_collision", "own_authenticated",
+    "trusted_sender", "no_detection_reported", "no_eligible_collision", "reviewed_pair", "own_authenticated",
     "mature_known_sender", "no_collision_reported", "no_eligible_domains", "established_domain",
     "sender_ineligible", "inspection_incomplete", "no_external_hosts", "known_hosts",
     "account_missing", "baseline_insufficient", "bulk_mail", "auth_unavailable", "auth_passed",

@@ -43,6 +43,24 @@ FLAGS = codes('''
 ''')
 AUTH_STATES = codes('pass fail none temperror permerror other')
 ENUMS = {
+    'blocked_reasons': review_metrics.ENUMS['blocked_reason'] | codes('''
+        inspection_incomplete elevated_phase1_level hard_signal_floor rdap_young_domain
+        ct_young_with_ask learned_spam_floor insufficient_confidence payment_anchor_changed
+        impersonation_guard_blocked unverified_or_changed_iban lookalike_unproven_domain
+        impersonation_unproven_sender identity_dmarc_unverified identity_domain_unavailable
+        identity_domain_shared paid_service_requested third_party_referral_requested
+        attachment_open_requested payment_requested iban_uncertain iban_proof_mismatch low_confidence
+    '''),
+    'evidence_routes': frozenset(
+        f'{route}_{state}'
+        for route in ('iban_website', 'sent', 'org_baseline', 'aged_domain', 'ai_lowering')
+        for state in ('evaluated', 'success', 'unavailable', 'unnecessary')
+    ),
+    'mailbox_effects': codes('''
+        warning_held warning_removed warning_unchanged no_warning checked_applied checked_disabled
+        checked_refused human_flag_preserved ownership_unproven observe_only mailbox_unavailable
+        profile_restricted identity_mismatch message_missing imap_error dark_mode partial_clear
+    '''),
     'tracker_decisions': fp_domains.TRACKER_DECISIONS,
     'collision_decisions': fp_domains.COLLISION_DECISIONS,
     'invoice_data': codes('absent placeholder substantive'),
@@ -83,7 +101,8 @@ def metrics(raw):
         elif key in FLAGS and type(value) is bool:
             clean[key] = value
         elif key in ENUMS and value is not None:
-            if key in ('signals', 'gates', 'att_statuses', 'tracker_decisions', 'collision_decisions') and isinstance(value, (list, tuple)):
+            if key in ('signals', 'gates', 'att_statuses', 'tracker_decisions', 'collision_decisions',
+                        'blocked_reasons', 'evidence_routes', 'mailbox_effects') and isinstance(value, (list, tuple)):
                 clean[key] = [code(item, ENUMS[key]) for item in value[:32]]
             else:
                 clean[key] = code(value, ENUMS[key])

@@ -691,7 +691,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
     elif verified_apple_relay:
         trace.check("lookalike_domain", "skipped", "verified_relay")
     elif 'reviewed_pair' in collision_decisions:
-        trace.check("lookalike_domain", "suppressed", "no_eligible_collision")
+        trace.check("lookalike_domain", "suppressed", "reviewed_pair")
     elif not facts["from_domain"] or not brand_domains:
         trace.check("lookalike_domain", "insufficient_evidence", "comparison_unavailable")
     else:

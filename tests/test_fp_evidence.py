@@ -1,0 +1,182 @@
+"""Synthetic, mailbox-local investigation replays. No live IMAP or model."""
+from __future__ import annotations
+
+from dataclasses import replace
+from hashlib import sha256
+import json
+import sqlite3
+import unittest
+from unittest.mock import MagicMock, patch
+
+from dokimasia import card_intents, features, flag_investigation, investigation_evidence, investigator
+from dokimasia import investigator_worker as worker, main, policy
+from dokimasia.scoped_ledger import ScopedLedger
+from tests.test_investigator_unit import _make_cfg
+from tests.test_phase2_integration_pg import _make_mail, _verdict
+
+
+class InvestigationEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        cfg = _make_cfg()
+        self.addr = "alice@supplier.example"
+        self.cfg = replace(cfg, bills=replace(cfg.bills, trusted_senders=(self.addr,)))
+        self.mid = "<invoice@supplier.example>"
+        self.raw = _make_mail(12, message_id=self.mid,
+                              body="https://pay.provider.example/payment\nhttps://other.example/help")
+        self.msg = features.parse_message(self.raw)
+        self.auth = features.auth_summary(self.msg, self.cfg.imap.authserv_id, main.own_domain(self.cfg))
+        self.facts = features.sender_facts(self.msg)
+        self.links = features.extract_links(self.msg, include_plain=True)
+        self.sig = dict(auth=self.auth, facts=self.facts, trusted_bill=True, history_hits=1, sent_to=0,
+                        floor="review", hits=[], hard=False, hard_hits=[], signal_codes=[],
+                        learned_spam=False, rspamd_caught=False)
+        self.verdict = _verdict(verdict="review", category="bill", payment_kind="routine_invoice",
+                                asks_for={"payment": True}, bill={"amount": "24.99"})
+        self.payment = dict(changed=False, uncertain=False, anchors=[], accounts=[],
+                            unknown_accounts=[], anchor_status="missing", attachment_coverage=[])
+        self.decision = policy.decide(self.verdict, self.sig)
+        self.digest = sha256(self.raw).hexdigest()
+        self.history = {"pay.provider.example", "unrelated.private.example"}
+
+    def payload(self, **kw):
+        args = dict(facts=self.facts, auth=self.auth, signals=self.sig, verdict=self.verdict,
+                    payment=self.payment, decision=self.decision, links=self.links,
+                    link_history=self.history, delivery_sha256=self.digest)
+        return json.loads(json.dumps(worker.build_job_payload(**{**args, **kw})))
+
+    def replay(self, payload, *, raw=None, human=False, cfg=None):
+        job = dict(job_id=12, mailbox=self.cfg.imap.mailbox, uidvalidity=77, uid=12, message_id=self.mid,
+                   gate_reasons=["human_requested" if human else "phase1_review"], phase1_level=1,
+                   phase1_verdict="review", phase1_confidence=0.7, hold_alert=False, payload=payload)
+        with (patch.object(worker, "_fetch_raw_peek_readonly", return_value=raw or self.raw),
+              patch.object(investigator, "run_investigation",
+                           return_value={"contract": {"outcome": "no_change"}}) as run):
+            result = worker.process_one_job(MagicMock(), cfg or self.cfg, MagicMock(), job)
+        self.assertEqual(result["status"], "completed")
+        args = run.call_args.kwargs
+        self.assertTrue(args["readonly_imap"])
+        contract = investigator.verify_evidence_contract(
+            phase1_level=1, phase1_verdict="review", inv_result={"verdict": "safe", "confidence": 0.96},
+            **{key: args[key] for key in ("signals", "verdict_obj", "payment", "relation", "rdap_young",
+                                          "pub_intel", "bill_warning", "links", "link_history")})
+        return args, contract
+
+    def human(self, changes=None, raw=None):
+        meta = self.payload()["investigation_evidence"]
+        ev = dict(self.sig, investigation_evidence=meta, effective_level=1, delivery_sha256=self.digest,
+                  payment=self.payment, model_contact=dict(asks_for=self.verdict.asks_for,
+                                                          payment_kind=self.verdict.payment_kind))
+        ev.update(changes or {})
+        mail = dict(from_addr=self.addr, from_domain="supplier.example", category="bill", verdict="review",
+                    confidence=0.7, decision_evidence=json.dumps(ev))
+        row = dict(mailbox=self.cfg.imap.mailbox, uid=12, uidvalidity=77, mid=self.mid)
+        conn = MagicMock()
+        conn.cursor.return_value.__enter__.return_value.fetchone.side_effect = [{"ok": True}, mail]
+        box = MagicMock()
+        box.fetch_raw.return_value = raw or self.raw
+        with (patch.object(card_intents, "_is_pg", return_value=True),
+              patch.object(card_intents, "_locate", return_value=[12]),
+              patch.object(card_intents, "_stamp"),
+              patch.object(worker, "enqueue_job", return_value=12) as enqueue):
+            result = card_intents._deep_investigate(conn, box, row, cfg=self.cfg, store=MagicMock(),
+                                                    enqueue_investigator=main._enqueue_human_investigation)
+        self.assertEqual(result, "applied")
+        box.select.assert_called_with("INBOX", readonly=True)
+        return enqueue.call_args.kwargs["payload"]
+
+    def test_scoped_history_only_authenticated_earlier_same_sender_current_links(self):
+        store = ScopedLedger()
+        store.mailbox = self.cfg.imap.mailbox
+        store.db = sqlite3.connect(":memory:")
+        self.addCleanup(store.db.close)
+        store.db.row_factory = sqlite3.Row
+        store.db.execute("CREATE TABLE mail(mailbox, from_addr, status, verdict, message_id, first_seen, decision_evidence)")
+        for box, addr, mid, dmarc, host in (
+            (store.mailbox, self.addr, "old", "pass", "pay.provider.example"),
+            (store.mailbox, self.addr, "older", "pass", "private.example"),
+            ("other@example.org", self.addr, "wrong-box", "pass", "other.example"),
+            (store.mailbox, "bob@supplier.example", "wrong-sender", "pass", "other.example"),
+            (store.mailbox, self.addr, self.mid, "pass", "other.example"),
+            (store.mailbox, self.addr, "no-auth", "none", "other.example"),
+        ):
+            ev = dict(effective_level=0, hard=False, display_risk={"auth": {"dmarc": dmarc}}, shape_link_hosts=[host])
+            store.db.execute("INSERT INTO mail VALUES(?,?,'classified','safe',?,1,?)", (box, addr, mid, json.dumps(ev)))
+        payload = self.payload(link_history=store.shape_link_history(self.addr, self.mid))
+        self.assertEqual(investigation_evidence.link_history(payload), {"pay.provider.example"})
+        self.assertNotIn("private.example", json.dumps(payload))
+        self.assertNotIn("@", json.dumps(payload["investigation_evidence"]))
+        self.assertIsNone(investigation_evidence.link_history(self.payload(link_history=None)))
+
+    def test_inline_automatic_and_human_replay(self):
+        for history, expected in ((self.history, "soft_clear"), (set(), "keep_human")):
+            with self.subTest(history=history):
+                self.history = history
+                report, proof = flag_investigation.investigate(
+                    MagicMock(), uid=12, validity=77, msg=self.msg, facts=self.facts, sig=self.sig,
+                    decision=self.decision, verdict=self.verdict, relation=None, payment=self.payment, vt=[],
+                    message_id=self.mid, attachments=[], verify_floor=lambda: True, authserv="mail.example.org",
+                    own_domain=main.own_domain(self.cfg), allow_dns=False, allow_rdap=False,
+                    ai_reviewer=lambda _: {"verdict": "legitiem", "confidence": 0.95},
+                    link_history=history, current_links=self.links)
+                self.assertEqual(bool(proof), expected == "soft_clear", report)
+                for human, payload in ((False, self.payload()), (True, self.human())):
+                    args, result = self.replay(payload, human=human)
+                    self.assertEqual(result["outcome"], expected, result)
+                    self.assertTrue(args["signals"]["trusted_bill"])
+                    self.assertEqual(args["signals"]["history_hits"], 1)
+                    self.assertEqual(args["verdict_obj"].asks_for, self.verdict.asks_for)
+                    self.assertEqual(args["verdict_obj"].payment_kind, "routine_invoice")
+                    self.assertTrue(args["payment"]["has_invoice_data"])
+                    self.assertTrue(args["verdict_obj"].shape_requests_complete)
+
+    def test_new_sibling_payment_destination_is_not_the_previous_host(self):
+        self.raw = _make_mail(12, message_id=self.mid,
+                              body="https://pay.provider.org/payment\nhttps://new.provider.org/payment")
+        self.msg = features.parse_message(self.raw)
+        self.digest = sha256(self.raw).hexdigest()
+        self.links = features.extract_links(self.msg, include_plain=True)
+        self.history = {"pay.provider.org"}
+        for human, payload in ((False, self.payload()), (True, self.human())):
+            args, result = self.replay(payload, human=human)
+            self.assertEqual(args["link_history"], self.history)
+            self.assertEqual(result["blocked_reason"], "external_payment_link")
+
+    def test_human_missing_evidence_and_changed_message_cannot_lower(self):
+        for change in ({"investigation_evidence": {}}, {"model_contact": {}}, {"payment": {}},
+                       {"payment": dict(self.payment, accounts=[{"source": "received_attachment"}])},
+                       {"delivery_sha256": "0"*64}):
+            args, result = self.replay(self.human(change), human=True)
+            self.assertTrue(args["signals"]["inspection_incomplete"])
+            self.assertEqual(result["outcome"], "keep_human")
+        _, result = self.replay(self.payload(), raw=self.raw + b"changed")
+        self.assertEqual(result["reason"], "inspection_incomplete")
+        changed_edge = replace(self.cfg, imap=replace(self.cfg.imap, authserv_id="different.example.org"))
+        _, result = self.replay(self.payload(), cfg=changed_edge)
+        self.assertEqual(result["reason"], "inspection_incomplete")
+
+    def test_manual_anomaly_coverage_and_original_asks_survive(self):
+        for changes in ({"bill_warning_code": "amount_outlier"}, {"signal_codes": ["rdap_young"]},
+                        {"public_intel": {"disposable_sender": True}},
+                        {"payment": dict(self.payment, attachment_coverage=[{"status": "invalid"}])},
+                        {"model_contact": dict(asks_for=dict(self.verdict.asks_for, off_channel=True),
+                                               payment_kind="routine_invoice")}):
+            _, result = self.replay(self.human(changes), human=True)
+            self.assertEqual(result["outcome"], "keep_human", changes)
+
+    def test_truncation_or_legacy_manual_snapshot_never_proves_safety(self):
+        for payload in (
+            self.payload(links=self.links * 13),
+            self.payload(links=[{"href": "https://example.org/" + "x"*300 + "/payment"}]),
+            self.payload(payment=dict(self.payment, attachment_coverage=[{"status": "ok"}]*10 + [{"status": "invalid"}])),
+            self.payload(signals=dict(self.sig, signal_codes=["other"]*20 + ["personal_domain_lookalike"])),
+            dict(self.payload(), version=1, investigation_evidence=None),
+        ):
+            _, result = self.replay(payload, human=True)
+            self.assertEqual(result["reason"], "inspection_incomplete")
+
+    def test_config_revocation_and_suffix_collisions(self):
+        for sender in ("notalice@supplier.example", "alice@othersupplier.example", "alice@supplier.example.invalid"):
+            self.assertFalse(investigation_evidence.configured_bill_sender(self.cfg, sender))
+        args, result = self.replay(self.payload(), cfg=_make_cfg())
+        self.assertFalse(args["signals"]["trusted_bill"])
+        self.assertEqual(result["outcome"], "keep_human")

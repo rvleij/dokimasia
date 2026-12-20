@@ -36,6 +36,7 @@ from typing import Any
 from psycopg2.extras import Json, RealDictCursor
 
 from . import actions, clawback, decision_trace, features, imap_context, investigator, pipeline_metrics, policy, telemetry
+from . import investigation_evidence as evidence
 from .classify import Verdict
 from .imap_client import Mailbox
 from .store import Store
@@ -142,34 +143,45 @@ def build_job_payload(
     ocr_has_text: bool = False,
     ocr_timed_out: bool = False,
     source_folder: str = "",
+    link_history=None,
+    evidence_snapshot: dict | None = None,
+    delivery_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Build a sanitized, zero-raw-body JSON snapshot of Phase-1 facts for PG storage."""
     pay = payment or {}
+    snapshot = evidence_snapshot or evidence.snapshot(
+        signals=dict(signals, auth=auth), verdict=verdict, payment=pay, links=links,
+        history=link_history, ocr_has_text=ocr_has_text, brand_verified=brand_verified, relation=relation,
+    )
+    accounts = [
+        {"iban": str(a.get("iban") or "")}
+        for a in (pay.get("accounts") or ())[:evidence.PAYMENT_LIMIT]
+        if isinstance(a, dict)
+    ]
     safe_payment = {
         "changed": bool(pay.get("changed")),
+        "has_invoice_data": snapshot.get("has_invoice_data") is True,
         "anchor_status": str(pay.get("anchor_status") or ""),
         "uncertain": bool(pay.get("uncertain")),
-        "anchors": list(pay.get("anchors") or ())[:10],
-        "accounts": [
-            {"iban": str(a.get("iban") or "")}
-            for a in (pay.get("accounts") or ())[:10]
-            if isinstance(a, dict)
-        ],
+        "anchors": list(pay.get("anchors") or ())[:evidence.PAYMENT_LIMIT],
+        "accounts": accounts,
+        # payment_deviation returns strings. Never retain a new raw identifier
+        # through this secondary list after the account cap or redaction.
         "unknown_accounts": [
-            {"iban": str(a.get("iban") or "")}
-            for a in (pay.get("unknown_accounts") or ())[:10]
-            if isinstance(a, dict)
+            {"iban": str(a.get("iban") or "")} if isinstance(a, dict) else {"iban": a}
+            for a in (pay.get("unknown_accounts") or ())[:evidence.PAYMENT_LIMIT]
+            if isinstance(a, dict) or (isinstance(a, str) and {"iban": a} in accounts)
         ],
         "attachment_coverage": [
             {"status": str(r.get("status") or "")}
-            for r in (pay.get("attachment_coverage") or ())[:10]
+            for r in (pay.get("attachment_coverage") or ())[:evidence.PAYMENT_LIMIT]
             if isinstance(r, dict)
         ],
     }
     safe_links = [
         {"href": str(item.get("href") or "")[:300], "host": str(item.get("host") or "")[:120],
          "anchor": str(item.get("anchor") or "")[:80]}
-        for item in (links or ())[:25]
+        for item in (links or ())[:evidence.LINK_LIMIT]
         if isinstance(item, dict)
     ]
     safe_sig = {
@@ -184,13 +196,8 @@ def build_job_payload(
         "learned_spam": bool(signals.get("learned_spam")),
         "history_hits": int(signals.get("history_hits") or 0),
         "sent_to": int(signals.get("sent_to") or 0),
-        "auth": {
-            "spf": str((auth or {}).get("spf") or ""),
-            "dkim": str((auth or {}).get("dkim") or ""),
-            "dmarc": str((auth or {}).get("dmarc") or ""),
-            "local_submission": bool((auth or {}).get("local_submission")),
-            "local_mta_injected": bool((auth or {}).get("local_mta_injected")),
-        },
+        "auth": evidence.safe_auth(auth),
+        "trusted_bill": signals.get("trusted_bill") is True,
         "abused_saas_hosts": list(signals.get("abused_saas_hosts") or ())[:10],
         "qr_hosts_external": list(signals.get("qr_hosts_external") or ())[:10],
         "qr_hosts_first_party": list(signals.get("qr_hosts_first_party") or ())[:10],
@@ -226,6 +233,7 @@ def build_job_payload(
         "reasons": list(getattr(verdict, "reasons", ()) or ())[:5],
         "asks_for": dict(getattr(verdict, "asks_for", None) or {}),
         "novelty_only": bool(getattr(verdict, "novelty_only", False)),
+        "shape_requests_complete": bool(getattr(verdict, "shape_requests_complete", False)),
         "claimed_org": str(getattr(verdict, "claimed_org", "") or "")[:120],
         "sender_brand_fit": str(getattr(verdict, "sender_brand_fit", "unknown") or "unknown"),
         "payment_kind": str(getattr(verdict, "payment_kind", "none") or "none"),
@@ -259,7 +267,8 @@ def build_job_payload(
             "archetype": str(mailbox_surprise.get("archetype") or ""),
         }
     out = {
-        "version": 1,
+        "version": evidence.VERSION,
+        "investigation_evidence": snapshot,
         "facts": safe_facts,
         "auth": safe_sig["auth"],
         "signals": safe_sig,
@@ -286,6 +295,18 @@ def build_job_payload(
         "refs": [str(r)[:200] for r in (refs or ())[:12]],
         "subject_key_text": str(subject_key_text or "")[:120],
     }
+    if delivery_sha256:
+        out["delivery_sha256"] = delivery_sha256
+    # The capped representation must never erase a blocker in the tail.
+    if (signals.get("inspection_incomplete") or snapshot.get("inspection_incomplete") is not False
+            or evidence.payment_incomplete(pay)
+            or len(safe_payment["unknown_accounts"]) != len(pay.get("unknown_accounts") or ())
+            or len(signals.get("signal_codes") or ()) > len(safe_sig["signal_codes"])
+            or len(safe_links) != len(links or ())
+            or len(safe_links) != snapshot.get("links_n")
+            or any(item["href"] != original.get("href") or item["anchor"] != (original.get("anchor") or "")
+                   for item, original in zip(safe_links, links or ()))):
+        out["inspection_incomplete"] = True
     clean_source = str(source_folder or "").strip()[:120]
     if clean_source:
         out["source_folder"] = clean_source
@@ -308,6 +329,7 @@ def _rehydrate_verdict(raw: dict | None) -> Verdict:
         asks_for=dict(v.get("asks_for") or {}),
         bill=v.get("bill") if isinstance(v.get("bill"), dict) else None,
         novelty_only=bool(v.get("novelty_only")),
+        shape_requests_complete=v.get("shape_requests_complete") is True,
         claimed_org=str(v.get("claimed_org") or ""),
         sender_brand_fit=str(v.get("sender_brand_fit") or "unknown"),
         payment_kind=str(v.get("payment_kind") or "none"),
@@ -941,15 +963,27 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
         facts = payload.get("facts") or {}
         auth = payload.get("auth") or {}
         signals = dict(payload.get("signals") or {})
-        if (payload.get("inspection_incomplete")
-                or ocr_recheck_failed
-                or (payload.get("ocr_has_text") and not ocr_excerpt)):
+        snapshot = payload.get("investigation_evidence") or {}
+        link_history = evidence.link_history(payload)
+        # Replays can lose trust (configuration changed), but never gain it.
+        signals["trusted_bill"] = (
+            signals.get("trusted_bill") is True and snapshot.get("trusted_bill") is True
+            and evidence.configured_bill_sender(cfg, facts.get("from_addr"))
+        )
+        verdict_obj = _rehydrate_verdict(payload.get("verdict"))
+        if (ocr_recheck_failed or (payload.get("ocr_has_text") and not ocr_excerpt)
+                or not evidence.replay_complete(
+                    payload, cfg=cfg, mailbox=mailbox, raw=raw, msg=msg,
+                    human="human_requested" in (job.get("gate_reasons") or ()),
+                    history=link_history, verdict=verdict_obj,
+                )):
             signals["inspection_incomplete"] = True
+            signals["trusted_bill"] = False
+            link_history = None
         if signals.get("inspection_incomplete"):
             decision_trace.check("investigator_inspection", "insufficient_evidence", "inspection_incomplete")
         else:
             decision_trace.check("investigator_inspection", "no_match", "inspection_not_flagged")
-        verdict_obj = _rehydrate_verdict(payload.get("verdict"))
         decision_obj = _rehydrate_decision(payload.get("decision"))
 
         msg_ctx = {
@@ -990,6 +1024,7 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
             body=body,
             ocr_excerpt=ocr_excerpt,
             links=payload.get("links"),
+            link_history=link_history,
             attachments=payload.get("attachments"),
             payment=payload.get("payment"),
             relation=payload.get("relation"),
@@ -1637,14 +1672,26 @@ def _checked_enabled(cfg) -> bool:
     return bool(getattr(acts, "mark_checked", False) is True and getattr(acts, "mode", "dark") != "dark")
 
 
-def _checked_action(*args, **kwargs):
+def _checked_action(*args, effects=None, **kwargs):
+    effects = [] if effects is None else effects
     with telemetry.span("checked") as step:
-        detail = _stamp_checked_after_stage2(*args, **kwargs)
+        detail = _stamp_checked_after_stage2(*args, effects=effects, **kwargs)
         reason = detail.partition(":")[0]
         if reason.startswith("checked_profile_"):
             reason = reason.removeprefix("checked_")
+        if reason.startswith("profile_"):
+            effects.append("profile_restricted")
+        else:
+            effects.append({
+                "checked": "checked_applied",
+                "checked_not_in_inbox": "message_missing",
+                "checked_message_id_mismatch": "identity_mismatch",
+                "checked_uidvalidity_mismatch": "identity_mismatch",
+                "checked_disabled": "checked_disabled",
+            }.get(reason, "checked_refused"))
         step.finish("applied" if detail == "checked" else "blocked",
-                    checked=detail == "checked", action_reason=reason)
+                    checked=detail == "checked", action_reason=reason,
+                    mailbox_effects=effects)
     decision_trace.transition("investigation_effect", reason, level=0)
     return detail
 
@@ -1660,6 +1707,7 @@ def _stamp_checked_after_stage2(
     expected_mid: str,
     from_addr: str = "",
     clear_owned_warning: bool = False,
+    effects: list[str] | None = None,
 ) -> str:
     """#106: Stage 2 reached a FINAL clean verdict — swap any owned warning for ``Dokimasia-Checked``.
 
@@ -1693,7 +1741,7 @@ def _stamp_checked_after_stage2(
                 db, mailbox, expected_mid, uid=uid, uidvalidity=uidvalidity,
             )
         res = actions.clear_dokimasia_flag(
-            box, uid, ledger_owned=ledger_owned, opts=opts, mark_checked_after_clear=True,
+            box, uid, ledger_owned=ledger_owned, opts=opts, mark_checked_after_clear=True, effects=effects,
         )
         return "checked" if res.get("checked") else f"checked_refused:{res.get('reason') or 'unknown'}"
     return "checked" if actions.mark_checked(box, uid, cfg.actions, opts=opts) else "checked_refused"
@@ -1893,6 +1941,7 @@ def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
     # swapped for ``Dokimasia-Checked`` (human flags are never touched).
     if outcome in ("soft_clear", "iban_verified_clear"):
         checked_detail = ""
+        effects = ["warning_held"] if hold_alert else []
         if _checked_enabled(cfg) and not catchup_observe_only and box is not None:
             try:
                 checked_detail = _checked_action(
@@ -1902,16 +1951,35 @@ def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
                     expected_mid=expected_mid,
                     from_addr=from_addr,
                     clear_owned_warning=(phase1_level >= 1 and not hold_alert),
+                    effects=effects,
                 )
             except Exception as exc:
                 log.warning("investigator outbox #%s checked IMAP error (%s)", outbox_id, type(exc).__name__)
                 decision_trace.transition("investigation_effect", "checked_imap_error", level=0)
                 checked_detail = f"checked_imap_error:{type(exc).__name__}"
+                effects.append("imap_error")
         else:
             decision_trace.transition("investigation_effect",
                                       "catchup_observe_only" if catchup_observe_only else "checked_disabled",
                                       action="none", level=0)
+            if catchup_observe_only:
+                effects.append("observe_only")
+            if box is None:
+                effects.append("mailbox_unavailable")
+            if getattr(cfg.actions, "mode", "dark") == "dark":
+                effects.append("dark_mode")
+            if getattr(cfg.actions, "mark_checked", False) is not True:
+                effects.append("checked_disabled")
+        if phase1_level and not hold_alert and not {"warning_removed", "no_warning", "imap_error"}.intersection(effects):
+            effects.append("warning_unchanged")
+        effects = list(dict.fromkeys(effects))
+        action_status = ("partial" if "partial_clear" in effects else "error" if "imap_error" in effects
+                         else "applied" if checked_detail == "checked" or "warning_removed" in effects
+                         else "blocked" if checked_detail else "skipped")
+        telemetry.event("mailbox_action", action_status, 0, held=hold_alert, checked=checked_detail == "checked", level=0,
+                        contract_outcome=outcome, mailbox_effects=effects)
         patch = {
+            "mailbox_effects": effects,
             "outbox_id": outbox_id,
             "job_id": int(row["job_id"]) if row.get("job_id") is not None else None,
             "outcome": outcome,
