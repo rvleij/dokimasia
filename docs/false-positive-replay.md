@@ -13,6 +13,7 @@ python3 -m unittest tests.test_fp_matrix tests.test_fp_replay
 python3 scripts/replay_gap_suite.py --benchmark
 ```
 
+The console shows aggregate counts only. Use `--output` to save case-level results.
 Compare the same case IDs and fingerprints. Check every changed warning,
 first risky turn (with and without history), gate, target and action. The 186
 mail rows include 81 benign, 67 harmful and 38 ambiguous messages. The 14
