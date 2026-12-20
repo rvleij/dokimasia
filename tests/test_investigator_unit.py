@@ -2212,5 +2212,201 @@ class InvestigatorTransientOcrTests(unittest.TestCase):
         self.assertEqual(m_run2.call_args.kwargs["ocr_excerpt"], "")
 
 
+class IbanVerifyPromptNudgeTests(unittest.TestCase):
+    def test_system_prompt_nudges_verify_iban_only_when_enabled(self):
+        p_off = investigator.build_investigator_system_prompt("nonce-off", web_verify_enabled=False)
+        self.assertNotIn("unanchored_or_changed_iban", p_off)
+        self.assertNotIn("verify_sender_website_iban", p_off)
+
+        p_on = investigator.build_investigator_system_prompt("nonce-on", web_verify_enabled=True)
+        self.assertIn("unanchored_or_changed_iban", p_on)
+        self.assertIn("payment.unverified_ibans", p_on)
+        self.assertIn("verify_sender_website_iban", p_on)
+
+    def test_initial_prompt_exposes_unverified_ibans_only_when_safe_and_enabled(self):
+        pay_unanchored = {
+            "changed": False,
+            "anchor_status": "missing",
+            "anchors": [],
+            "accounts": [{"iban": "nl91 abna 0417 1643 00"}],
+            "unknown_accounts": [],
+        }
+        base_kw = dict(
+            nonce="nonce-iban-1",
+            facts={"from_addr": "track@shop.example", "registrable_domain": "shop.example"},
+            auth={"dmarc": "pass", "dkim": "pass", "spf": "pass"},
+            signals={"floor": "review", "hard": False},
+            verdict_obj=classify.Verdict(verdict="safe", confidence=0.95),
+            decision=policy.Decision(action="flag_only", level=1),
+            body="Your order has shipped. Invoice PDF attached.",
+            doubt_reasons=["phase1_review", "unanchored_or_changed_iban"],
+        )
+
+        # Enabled + changed=False + unanchored -> exposed normalized
+        p_on = investigator.build_investigator_initial_prompt(
+            **base_kw, payment=pay_unanchored, web_verify_enabled=True,
+        )
+        self.assertIn('"unverified_ibans": [\n      "NL91ABNA0417164300"\n    ]', p_on)
+
+        # Disabled -> omitted
+        p_off = investigator.build_investigator_initial_prompt(
+            **base_kw, payment=pay_unanchored, web_verify_enabled=False,
+        )
+        self.assertNotIn("unverified_ibans", p_off)
+        self.assertNotIn("NL91ABNA0417164300", p_off)
+
+        # changed=True -> omitted (never nudge verification on a changed anchor)
+        pay_changed = dict(pay_unanchored, changed=True, anchor_status="changed")
+        p_chg = investigator.build_investigator_initial_prompt(
+            **base_kw, payment=pay_changed, web_verify_enabled=True,
+        )
+        self.assertNotIn("unverified_ibans", p_chg)
+        self.assertNotIn("NL91ABNA0417164300", p_chg)
+
+        # Already anchored -> omitted
+        pay_anchored = {
+            "changed": False,
+            "anchor_status": "verified",
+            "anchors": ["NL91ABNA0417164300"],
+            "accounts": [{"iban": "NL91ABNA0417164300"}],
+            "unknown_accounts": [],
+        }
+        p_ok = investigator.build_investigator_initial_prompt(
+            **base_kw, payment=pay_anchored, web_verify_enabled=True,
+        )
+        self.assertNotIn("unverified_ibans", p_ok)
+        self.assertNotIn("NL91ABNA0417164300", p_ok)
+
+    def test_baselines_tool_returns_unverified_ibans_without_persisting_in_evidence(self):
+        pay = {
+            "changed": False,
+            "anchor_status": "missing",
+            "anchors": [],
+            "accounts": [{"iban": "NL91ABNA0417164300"}],
+            "unknown_accounts": [],
+        }
+        ctx = {
+            "facts": {"from_addr": "track@shop.example", "registrable_domain": "shop.example"},
+            "auth": {"dmarc": "pass"},
+            "payment": pay,
+        }
+        belt_on = investigator.ToolBelt(
+            store=None,
+            box=_FakeBox("INBOX"),
+            mailbox="me@example.org",
+            message_context=ctx,
+            allowed_domains={"shop.example"},
+            web_search_cfg={"allow_canonical_domain_fetch": True},
+        )
+        res_on = belt_on.call("get_baselines_and_payments", {})
+        self.assertTrue(res_on["ok"])
+        self.assertEqual(
+            res_on["baselines"]["payment"]["unverified_ibans"],
+            ["NL91ABNA0417164300"],
+        )
+        # Keep raw IBAN out of belt.evidence["baselines"]
+        self.assertNotIn("unverified_ibans", belt_on.evidence["baselines"]["payment"])
+
+        belt_off = investigator.ToolBelt(
+            store=None,
+            box=_FakeBox("INBOX"),
+            mailbox="me@example.org",
+            message_context=ctx,
+            allowed_domains={"shop.example"},
+            web_search_cfg={"allow_canonical_domain_fetch": False},
+        )
+        res_off = belt_off.call("get_baselines_and_payments", {})
+        self.assertNotIn("unverified_ibans", res_off["baselines"]["payment"])
+
+        pay_chg = dict(pay, changed=True)
+        belt_chg = investigator.ToolBelt(
+            store=None,
+            box=_FakeBox("INBOX"),
+            mailbox="me@example.org",
+            message_context=dict(ctx, payment=pay_chg),
+            allowed_domains={"shop.example"},
+            web_search_cfg={"allow_canonical_domain_fetch": True},
+        )
+        res_chg = belt_chg.call("get_baselines_and_payments", {})
+        self.assertNotIn("unverified_ibans", res_chg["baselines"]["payment"])
+
+    def test_run_investigation_exposes_attachment_iban_and_verifies(self):
+        captured_prompts: list[str] = []
+
+        def fake_verify(store, mailbox, *, iban, sender_domain, auth, cfg):
+            self.assertEqual(iban, "NL91ABNA0417164300")
+            self.assertEqual(sender_domain, "shop.example")
+            return {
+                "verified": True,
+                "exact_iban_match": True,
+                "sender_domain_match": True,
+                "auth_dmarc_or_dkim_pass": True,
+                "verified_domain": "shop.example",
+                "verified_url": "https://shop.example/contact",
+                "iban": "NL91ABNA0417164300",
+                "cached": False,
+            }
+
+        step = {"n": 0}
+
+        def transport(messages, cfg):
+            step["n"] += 1
+            if step["n"] == 1:
+                captured_prompts.append(messages[0]["content"])
+                captured_prompts.append(messages[1]["content"])
+                return {
+                    "choices": [{"message": {"content": json.dumps({
+                        "action": "call_tool",
+                        "tool": "verify_sender_website_iban",
+                        "args": {"iban": "NL91ABNA0417164300"},
+                    })}}],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+                    "model": "test",
+                }
+            return {
+                "choices": [{"message": {"content": json.dumps({
+                    "action": "final",
+                    "verdict": "safe",
+                    "confidence": 0.97,
+                    "pivot_detected": False,
+                    "solicitation_verified": False,
+                    "summary": "Verified IBAN on official sender website.",
+                    "reasoning": ["IBAN published on shop.example/contact"],
+                    "evidence_refs": [],
+                })}}],
+                "usage": {"prompt_tokens": 150, "completion_tokens": 30},
+                "model": "test",
+            }
+
+        cfg = _make_cfg(max_steps=4, wall_clock_s=30.0)
+        res = investigator.run_investigation(
+            cfg=cfg,
+            store=None,
+            box=_FakeBox("INBOX"),
+            mailbox="me@example.org",
+            facts={"from_addr": "track@shop.example", "from_domain": "shop.example", "registrable_domain": "shop.example"},
+            auth={"spf": "pass", "dkim": "pass", "dmarc": "pass"},
+            signals={"floor": "review", "hard": False, "signal_codes": ["pdf_uri_external"]},
+            verdict_obj=classify.Verdict(verdict="safe", confidence=0.95),
+            decision=policy.Decision(action="flag_only", level=1),
+            body="Your order has shipped. Invoice PDF attached.",
+            payment={
+                "changed": False,
+                "anchor_status": "missing",
+                "anchors": [],
+                "accounts": [{"iban": "NL91ABNA0417164300"}],
+                "unknown_accounts": [],
+            },
+            doubt_reasons=["phase1_review", "unanchored_or_changed_iban"],
+            web_search_cfg={"allow_canonical_domain_fetch": True},
+            web_verify_iban_fn=fake_verify,
+            transport=transport,
+        )
+        self.assertIn("unanchored_or_changed_iban", captured_prompts[0])
+        self.assertIn("NL91ABNA0417164300", captured_prompts[1])
+        self.assertEqual(res["contract"]["outcome"], "iban_verified_clear")
+        self.assertEqual(res["contract"]["reason"], "iban_website_proof_verified")
+
+
 if __name__ == "__main__":
     unittest.main()
