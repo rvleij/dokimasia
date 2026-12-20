@@ -1071,6 +1071,9 @@ def _deep_investigate(
     sig = {
         "auth": auth,
         "inspection_incomplete": not complete,
+        # Keep adverse evidence for review, but bind permission to move
+        # to the original delivery, even when other inspection data is partial.
+        "upgrade_evidence_bound": bool(digest and digest == ev.get("delivery_sha256")),
         "trusted_bill": bool(complete and meta.get("trusted_bill") is True
                              and evidence.configured_bill_sender(cfg, facts["from_addr"])),
         "history_hits": meta.get("history_hits") if complete else 0,
@@ -1081,8 +1084,10 @@ def _deep_investigate(
         "hard": bool(ev.get("hard")),
         "hard_hits": list(ev.get("hard_hits") or ()),
         "hits": list(ev.get("hits") or ()),
-        "signal_codes": list(ev.get("signal_codes") or ()),
+        "signal_codes": ev["signal_codes"] if isinstance(ev.get("signal_codes"), list) else [],
     }
+    if sig["upgrade_evidence_bound"] and "freemail_reply_to" in sig["signal_codes"]:
+        sig["independent_reply_redirect"] = features.independent_reply_redirect(msg)
     import inspect as _inspect
     extra_kw: dict = {}
     try:

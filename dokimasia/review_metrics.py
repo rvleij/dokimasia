@@ -13,6 +13,10 @@ ENUMS: dict[str, frozenset[str]] = {
     "contract_outcome": frozenset({
         "upgrade", "no_change", "soft_clear", "iban_verified_clear", "keep_human", "fallback_alert",
     }),
+    "upgrade_basis": frozenset({
+        "review", "suspicious", "uncorroborated", "prior_suspicious",
+        "known_threat", "payment_change", "impersonation", "deceptive_link", "reply_redirect",
+    }),
     "contract_reason": frozenset({
         "investigator_error", "investigator_upgrade", "low_confidence_upgrade_ignored",
         "confirmed_safe", "phase1_confirmed", "inspection_incomplete", "elevated_phase1_level",

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
+from hashlib import sha256
 import json
 import logging
 import math
@@ -159,7 +160,7 @@ def build_job_payload(
         if isinstance(a, dict)
     ]
     safe_payment = {
-        "changed": bool(pay.get("changed")),
+        "changed": pay.get("changed") is True,
         "has_invoice_data": snapshot.get("has_invoice_data") is True,
         "anchor_status": str(pay.get("anchor_status") or ""),
         "uncertain": bool(pay.get("uncertain")),
@@ -215,6 +216,10 @@ def build_job_payload(
             "abused_saas_hosts": list((signals.get("facts") or {}).get("abused_saas_hosts") or ())[:10],
         },
     }
+    if signals.get("independent_reply_redirect") is True:
+        safe_sig["independent_reply_redirect"] = True
+    if "upgrade_evidence_bound" in signals:
+        safe_sig["upgrade_evidence_bound"] = signals["upgrade_evidence_bound"] is True
     safe_facts = {
         "from_addr": str(facts.get("from_addr") or ""),
         "from_domain": str(facts.get("from_domain") or ""),
@@ -861,6 +866,21 @@ def _recheck_ocr(msg, expected_text: bool) -> tuple[str, bool]:
         return excerpt, bool(reason)
 
 
+def _upgrade_signals(job, payload, raw=None):
+    """Use only the original delivery's rule evidence for a new quarantine move."""
+    stored = payload.get("signals")
+    signals = dict(stored) if isinstance(stored, dict) else {}
+    digest = payload.get("delivery_sha256")
+    # Older manual snapshots may refer to a different delivery. Complete
+    # snapshots had an exact binding check before enqueueing.
+    if _trigger(job) == "human" and (not digest or (
+            "upgrade_evidence_bound" not in signals and payload.get("inspection_incomplete"))):
+        signals["upgrade_evidence_bound"] = False
+    if raw is not None and digest and digest != sha256(raw).hexdigest():
+        signals["upgrade_evidence_bound"] = False
+    return signals
+
+
 def _trigger(job):
     return "human" if "human_requested" in (job.get("gate_reasons") or ()) else "automatic"
 
@@ -962,7 +982,7 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
         telemetry.checkpoint()
         facts = payload.get("facts") or {}
         auth = payload.get("auth") or {}
-        signals = dict(payload.get("signals") or {})
+        signals = _upgrade_signals(job, payload, raw)
         snapshot = payload.get("investigation_evidence") or {}
         link_history = evidence.link_history(payload)
         # Replays can lose trust (configuration changed), but never gain it.
@@ -1922,6 +1942,22 @@ def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
     payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
     hold_alert = bool(row.get("hold_alert"))
     phase1_level = int(row.get("phase1_level") or 0)
+    # Pending rows can predate the change in upgrade policy. Only restrict
+    # their requested action here. Never turn a queued flag into a move.
+    upgrade_info = {}
+    if outcome == "upgrade" and target_level in (1, 2, 3):
+        primary = payload.get("verdict")
+        allowed, target_colour, basis = investigator.upgrade_action(
+            phase1_level, target_level, signals=_upgrade_signals(row, payload),
+            payment=payload.get("payment"), pub_intel=payload.get("pub_intel"),
+            asks=primary.get("asks_for") if isinstance(primary, dict) else None,
+        )
+        upgrade_info["upgrade_basis"] = basis
+        if target_action == "move_review":
+            target_action = allowed
+    elif target_level in (1, 2) and target_action == "move_review":
+        # Legacy held or recovered suspicious warnings also stay in the inbox.
+        target_action, target_colour = investigator.LEVEL_ACTION_COLOUR[target_level]
     catchup_observe_only = bool(payload.get("catchup_observe_only"))
     catchup_suppress_push = bool(payload.get("catchup_suppress_push") or payload.get("catchup"))
     facts = payload.get("facts") if isinstance(payload.get("facts"), dict) else {}
@@ -1931,7 +1967,7 @@ def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
     if decision_trace.enabled():
         decision_trace.context(mode=getattr(getattr(cfg, "actions", None), "mode", None))
     decision_trace.transition("investigation_outbox", outcome, before=phase1_level,
-                              level=target_level, action=target_action, held=hold_alert)
+                              level=target_level, action=target_action, held=hold_alert, **upgrade_info)
     source_folder = "INBOX"
     imap_detail = "no_imap_change"
     final_status = "applied"
@@ -2146,6 +2182,7 @@ def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
             "outcome": outcome,
             "target_level": target_level,
             "target_action": target_action,
+            **upgrade_info,
             "summary": str(row.get("summary") or ""),
             "imap_detail": imap_detail,
             "imap_flagged": imap_flagged,

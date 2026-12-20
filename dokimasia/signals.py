@@ -12,9 +12,9 @@ from collections.abc import Mapping
 from urllib.parse import unquote, urlparse
 
 from . import fp_domains
-from .features import (SHORTENERS, abused_saas_hosts, auth_summary, body_analysis, bulk_reason,
-                       clean_extracted_url, extract_links, is_shared_mailbox_domain, mentions_brand,
-                       message_soft_limits, registrable_domain, reply_line,
+from .features import (FREEMAIL_REPLY_DOMAINS, SHORTENERS, abused_saas_hosts, auth_summary, body_analysis, bulk_reason,
+                       clean_extracted_url, extract_links, independent_reply_redirect, is_shared_mailbox_domain,
+                       mentions_brand, message_soft_limits, registrable_domain, reply_line,
                        risky_attachments, rspamd_evidence, safe_url_hostname, sender_facts,
                        trusted_auth_results, verified_apple_private_relay, verified_single_from_dmarc_pass)
 
@@ -790,7 +790,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
         trace.check("lookalike_domain", "no_match", "criteria_not_met")
 
     if (facts["reply_to"] and registrable_domain(facts["reply_domain"]) != facts["registrable_domain"]
-            and facts["reply_domain"] in {"gmail.com", "hotmail.com", "outlook.com", "yahoo.com"}):
+            and facts["reply_domain"] in FREEMAIL_REPLY_DOMAINS):
         hits.append("Reply-To op vrije mail, anders dan From")
         signal_codes.add("freemail_reply_to")
         raise_to("freemail_reply_to", "review", hits[-1])
@@ -1777,6 +1777,8 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
             "first_contact": first_contact and personal_contact,
             "new_sender": new_sender,
             "credible_link": credible_link}
+    if "freemail_reply_to" in signal_codes and independent_reply_redirect(msg):
+        result["independent_reply_redirect"] = True
     if tracker_decisions: result['tracker_decisions'] = sorted(tracker_decisions)
     if collision_decisions: result['collision_decisions'] = sorted(collision_decisions)
     if vt_context: result['vt_context'] = vt_context

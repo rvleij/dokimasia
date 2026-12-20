@@ -114,7 +114,23 @@ Messages matching the **Doubt/Pivot Gate** (~5–15% of traffic: soft warnings, 
   - **Passive domain posture (1 tool):** cached RDAP domain age, DNS `MX`/`SPF`/`DMARC` + CNAME chains, and Certificate Transparency posture across sender, link, QR, cloud, and OCR-extracted domains.
   - **Opt-in web verification (2 tools):** search queries (`searxng`, `brave`, `tavily`) and SSRF/DNS-rebinding-hardened HTTPS IBAN lookup directly against the authenticated sender's official website (requiring passing aligned DMARC and complete attachment visibility).
   - **Opt-in A2A agents (1 tool):** standard JSON-RPC 2.0 `SendMessage` queries to your self-hosted personal AI assistant or specialist agent (`entity_only` zero-PII default or opt-in `trusted_local_excerpt`; strictly advisory — see [**A2A Personal & Specialist Agents**](a2a-agents.md)).
-- **Deterministic outcome enforcement:** Automated safeguards enforce all non-lowerable hard and changed-IBAN rules (including requiring aged sibling-domain corroboration for lookalike clears), record the complete audit trace, and queue conditional-store mailbox updates for the mailbox worker. Confirmed `suspicious` remains orange in `INBOX` (`keep_human`); upgrades to `phishing` recolour Dokimasia-owned flags orange → red (`profile_unflag` strips stale bits/keywords under CONDSTORE, aborting cleanly if human `\Seen` or unflagging intervenes) and move unread threats to `AI Quarantine` while syncing open non-profile `decision.source_folder` (`profile_source_key IS NULL`). When an uncertain email is safely cleared, its deferred thread baseline turn is committed automatically.
+- **Deterministic outcome enforcement:** Automated safeguards enforce all non-lowerable hard and changed-IBAN rules (including requiring aged sibling-domain corroboration for lookalike clears), record the complete audit trace, and queue conditional-store mailbox updates for the mailbox worker. Confirmed `suspicious` remains orange in `INBOX` (`keep_human`). [Investigator upgrades](#investigator-upgrades) retain the higher risk level even when the message remains in the inbox. The writer recolours only Dokimasia-owned flags and syncs open non-profile `decision.source_folder` after a verified move. When an uncertain email is safely cleared, its deferred thread baseline turn is committed automatically.
+
+### Investigator upgrades
+
+When the investigator reports a higher risk with at least 75% confidence, the decision retains the new level and warning. The requested mailbox action depends on the evidence.
+
+| Original level | Investigator upgrade | Requested action |
+|---|---|---|
+| Safe | Review | Flag in inbox |
+| Safe or review | Suspicious | Orange flag in inbox |
+| Safe or review | Phishing without independent support | Red phishing flag in inbox |
+| Safe or review | Phishing with independent support | Red phishing flag and quarantine |
+| Suspicious | Phishing | Red phishing flag and quarantine |
+
+Independent support includes a known threat, a changed verified payment account, a deterministic impersonation or deceptive-link rule, or a request for credentials or personal data with a single unambiguous reply redirect from a non-shared domain to an unrelated public webmail provider. A brand comparison against configured domains can support a move. A model's brand judgment, missing authentication, quota failure or request classification alone cannot. A manual recheck needs evidence from the original delivery to corroborate a new move from safe or review.
+
+The writer rechecks queued move requests, including those from previous versions. A queued flag cannot become a move at dispatch. Actual moves require move mode, an unread message, matching message identity, ownership of any prior flag and the existing verified copy and expunge safeguards. The Analysis timeline records the basis for the request separately from its effect. Stage 1 immediate quarantine, hard floors, urgent alerts, Sent Watch and the lowering rules are unchanged.
 
 ### Outbound `Sent` Watch
 

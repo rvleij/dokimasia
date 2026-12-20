@@ -894,8 +894,9 @@ class EvidenceContractTests(unittest.TestCase):
         )
         self.assertEqual(res["outcome"], "upgrade")
         self.assertEqual(res["target_level"], 2)
-        self.assertEqual(res["target_action"], "move_review")
-        self.assertEqual(res["target_colour"], "red")
+        self.assertEqual(res["target_action"], "flag_only")
+        self.assertEqual(res["target_colour"], "orange")
+        self.assertEqual(res["upgrade_basis"], "suspicious")
 
         # Low-confidence upgrade is ignored
         res_low = investigator.verify_evidence_contract(
@@ -1211,7 +1212,9 @@ class RunInvestigationLoopTests(unittest.TestCase):
         self.assertEqual(res["tool_calls"][0]["tool"], "get_passive_domain_intel")
         self.assertEqual(res["contract"]["outcome"], "upgrade")
         self.assertEqual(res["contract"]["target_level"], 2)
-        self.assertEqual(res["contract"]["target_action"], "move_review")
+        self.assertEqual(res["contract"]["target_action"], "flag_only")
+        self.assertEqual(res["contract"]["target_colour"], "orange")
+        self.assertEqual(res["contract"]["upgrade_basis"], "suspicious")
 
     def test_max_steps_cap_forces_final_or_fails_closed(self):
         # Case A: model obeys forced-final prompt after hitting max_steps=2
