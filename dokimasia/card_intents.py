@@ -893,8 +893,9 @@ def _deep_investigate(
     """Enqueue an on-demand AI Investigator job requested by a human in the portal."""
     if not _is_pg(conn) or store is None or enqueue_investigator is None:
         return _skip(conn, row, "investigator_unavailable")
-    from . import actions, features
-    from .classify import Verdict
+    from hashlib import sha256
+    from . import actions, features, investigation_evidence as evidence
+    from .classify import PAYMENT_KINDS, Verdict
     from .policy import Decision
 
     mailbox = str(row.get("mailbox") or "").strip().lower()
@@ -964,6 +965,7 @@ def _deep_investigate(
     attachments = []
     refs = ()
     subj_key = features.subject_key(facts["subject"])
+    digest = None
     if not source_forbidden:
         selected_non_inbox = norm_source.upper() != "INBOX" and box is not None
         try:
@@ -974,16 +976,17 @@ def _deep_investigate(
                     raw = box.fetch_raw(found[0])
                     msg = features.parse_message(raw)
                     brand_names = getattr(getattr(cfg, "brands", None), "names", ()) if cfg else ()
-                    authserv = getattr(getattr(cfg, "imap", None), "authserv_id", "") if cfg else ""
-                    own_dom = mailbox.rsplit("@", 1)[-1] if "@" in mailbox else ""
                     parsed_facts = features.sender_facts(msg, brand_names)
                     parsed_facts["subject"] = str(msg.get("Subject", "") or facts["subject"])
                     facts = parsed_facts
-                    auth = features.auth_summary(msg, authserv, own_dom) if authserv else {}
-                    links = features.extract_links(msg, 25, include_plain=True)
+                    auth = evidence.edge_auth(msg, cfg, mailbox)
+                    links = features.extract_links(msg, evidence.LINK_LIMIT, include_plain=True)
                     attachments = features.attachments_summary(msg)
                     refs = features.thread_refs(msg)
                     subj_key = features.subject_key(facts["subject"])
+                    if (len(found) == 1 and mid and str(msg.get("Message-ID") or "").strip() == mid
+                            and facts.get("from_addr") == mail_row.get("from_addr")):
+                        digest = sha256(raw).hexdigest()
                 step.finish("ok" if found else "message_unavailable")
         except _Unreachable:
             raise
@@ -1009,12 +1012,25 @@ def _deep_investigate(
     elif isinstance(raw_ev, dict):
         ev = raw_ev
 
+    if not isinstance(ev, dict):
+        ev = {}
+    meta = ev.get("investigation_evidence")
+    meta = meta if isinstance(meta, dict) and meta.get("version") == evidence.VERSION else {}
+    model = ev.get("model_contact") if isinstance(ev.get("model_contact"), dict) else {}
+    asks = model.get("asks_for") if isinstance(model.get("asks_for"), dict) else {}
+    payment = dict(ev["payment"]) if isinstance(ev.get("payment"), dict) else {}
+    payment["has_invoice_data"] = meta.get("has_invoice_data") is True
     verdict_name = str(mail_row.get("verdict") or "review").strip().lower()
-    level = int(ev.get("effective_level") or {"safe": 0, "review": 1, "suspicious": 2, "phishing": 3}.get(verdict_name, 1))
+    fallback = {"safe": 0, "review": 1, "suspicious": 2, "phishing": 3}.get(verdict_name, 1)
+    level = ev.get("effective_level")
+    level = level if type(level) is int and level in range(4) else fallback
     verdict = Verdict(
         verdict=verdict_name if verdict_name in {"safe", "review", "suspicious", "phishing"} else "review",
         confidence=float(mail_row.get("confidence") or 0.5),
         category=str(mail_row.get("category") or "other"),
+        asks_for=asks, payment_kind=model.get("payment_kind") or "none",
+        shape_requests_complete=meta.get("shape_requests_complete") is True,
+        novelty_only=model.get("novelty_only") is True,
         reasons=[r for r in str(mail_row.get("reasons") or "").splitlines() if r.strip()],
     )
     decision = Decision(
@@ -1024,8 +1040,36 @@ def _deep_investigate(
         level=level,
         reasons=list(verdict.reasons),
     )
+    # A legacy, partial or unbound decision may still be investigated and
+    # escalated. It cannot supply positive evidence for automatic clearing.
+    complete = (
+        digest and digest == ev.get("delivery_sha256")
+        and meta.get("auth") == evidence.safe_auth(auth)
+        and meta.get("inspection_incomplete") is False
+        and meta.get("bill_has_iban") is False
+        and type(meta.get("has_invoice_data")) is bool
+        and type(meta.get("rspamd_caught")) is bool
+        and type(meta.get("learned_spam")) is bool
+        and all(type(meta.get(k)) is int and meta[k] >= 0 for k in ("history_hits", "sent_to"))
+        and isinstance(meta.get("relation_counts"), dict)
+        and type(ev.get("hard")) is bool
+        and isinstance(ev.get("hard_hits"), list) and isinstance(ev.get("signal_codes"), list)
+        and ev.get("effective_level") == level and ev.get("floor") in {"safe", "review", "suspicious", "phishing"}
+        and model.get("payment_kind") in PAYMENT_KINDS
+        and verdict.shape_requests_complete and all(type(asks.get(key)) is bool for key in (
+            "credentials", "payment", "personal_data", "attachment_open", "off_channel",
+            "paid_service", "third_party_referral"))
+        and not evidence.payment_incomplete(payment)
+    )
     sig = {
         "auth": auth,
+        "inspection_incomplete": not complete,
+        "trusted_bill": bool(complete and meta.get("trusted_bill") is True
+                             and evidence.configured_bill_sender(cfg, facts["from_addr"])),
+        "history_hits": meta.get("history_hits") if complete else 0,
+        "sent_to": meta.get("sent_to") if complete else 0,
+        "rspamd_caught": meta.get("rspamd_caught"),
+        "learned_spam": meta.get("learned_spam") or (ev.get("review_feedback") or {}).get("effect") == "learned_spam",
         "floor": str(ev.get("floor") or "safe"),
         "hard": bool(ev.get("hard")),
         "hard_hits": list(ev.get("hard_hits") or ()),
@@ -1037,12 +1081,20 @@ def _deep_investigate(
     try:
         params = _inspect.signature(enqueue_investigator).parameters
         has_varkw = any(p.kind == _inspect.Parameter.VAR_KEYWORD for p in params.values())
-        if "source_folder" in params or has_varkw:
-            extra_kw["source_folder"] = safe_source_folder
-        if "ocr_used" in params or has_varkw:
-            extra_kw["ocr_used"] = bool(ev.get("ocr_used"))
-        if "ocr_timed_out" in params or has_varkw:
-            extra_kw["ocr_timed_out"] = bool(ev.get("ocr_timed_out"))
+        options = {
+            "source_folder": safe_source_folder,
+            "ocr_used": bool(ev.get("ocr_used")),
+            "ocr_timed_out": bool(ev.get("ocr_timed_out")),
+            "ocr_has_text": meta.get("ocr_has_text") is True,
+            "evidence_snapshot": meta if complete else None,
+            "delivery_sha256": digest,
+            "bill_warning": ev.get("bill_warning_code") or ("invoice_anomaly" if ev.get("bill_warning") else None),
+            "rdap_young": "rdap_young" in sig["signal_codes"] or bool((ev.get("investigation") or {}).get("rdap_young")),
+            "pub_intel": ev.get("public_intel"),
+            "relation": meta.get("relation_counts") if complete else None,
+            "brand_verified": bool(complete and meta.get("brand_verified") is True),
+        }
+        extra_kw = {key: value for key, value in options.items() if has_varkw or key in params}
     except (TypeError, ValueError):
         extra_kw["source_folder"] = safe_source_folder
 
@@ -1065,7 +1117,7 @@ def _deep_investigate(
             decision=decision,
             links=links,
             attachments=attachments,
-            payment=ev.get("payment") if isinstance(ev.get("payment"), dict) else {},
+            payment=payment,
             refs=refs,
             subject_key_text=subj_key,
             in_transaction=True,

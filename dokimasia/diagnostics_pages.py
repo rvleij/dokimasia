@@ -64,8 +64,6 @@ _REASON_FIELDS = {
     'ocr_fail_reason': 'DIAGNOSTICS_REASONS',
     'recheck_reason': 'DIAGNOSTICS_REASONS',
     'contract_reason': 'CONTRACT_REASONS',
-    'blocked_reason': 'LOWERING_BLOCKERS',
-    'blocker': 'LOWERING_BLOCKERS',
     'action_reason': 'DIAGNOSTICS_REASONS',
     'choice': 'REVIEW_CHOICES',
 }
@@ -76,6 +74,8 @@ _STATE_FIELDS = {
     'dmarc_state': 'DIAGNOSTICS_AUTH_STATE',
     'auth_requirement': 'DIAGNOSTICS_AUTH_REQUIREMENT',
     'invoice_data': 'DIAGNOSTICS_INVOICE_DATA',
+    'contract_outcome': 'DIAGNOSTICS_CONTRACT_OUTCOMES',
+    'opinion': 'DIAGNOSTICS_OPINIONS',
 }
 
 _LIST_FIELDS = {
@@ -93,12 +93,70 @@ def _reason_label(field: str, table: str, code) -> str:
             or code.replace('_', ' ').replace(':', ' · '))
 
 
+def _blocker_label(field: str, code) -> str:
+    if not isinstance(code, str) or code not in analysis_schema.ENUMS[field]:
+        return ''
+    return (i18n.lookup('LOWERING_BLOCKERS', code) or i18n.lookup('CONTRACT_REASONS', code)
+            or i18n.lookup('DIAGNOSTICS_REASONS', code, ''))
+
+
+def _blocker_facts(metrics: dict) -> tuple[str | None, list[str]]:
+    primary = None
+    facts = []
+    for field in ('blocked_reason', 'blocker', 'contract_reason'):
+        code = metrics.get(field)
+        # A contract conclusion can be a veto or simply the reason for an outcome.
+        if label := _blocker_label('blocked_reasons' if field == 'contract_reason' else field, code):
+            primary = code
+            facts.append(i18n.t('diagnostics.primary_blocker', name=label))
+            break
+    additional = metrics.get('blocked_reasons')
+    if isinstance(additional, list):
+        labels = [_blocker_label('blocked_reasons', code) for code in additional if code != primary]
+        if names := ', '.join(dict.fromkeys(label for label in labels if label)):
+            facts.append(i18n.t('diagnostics.blocked_reasons', names=names))
+    return primary, facts
+
+
+def _evidence_routes(codes: list) -> str:
+    if not isinstance(codes, list):
+        return ''
+    states = dict(
+        code.rsplit('_', 1) for code in codes
+        if isinstance(code, str) and code in analysis_schema.ENUMS['evidence_routes']
+        and not code.endswith('_unnecessary')
+    )
+    has_success = 'success' in states.values()
+    return ', '.join(
+        i18n.t('diagnostics.evidence_route_status', route=i18n.lookup('DIAGNOSTICS_EVIDENCE_ROUTES', route),
+               state=i18n.lookup('DIAGNOSTICS_EVIDENCE_STATES', state))
+        for route, state in states.items() if not has_success or state == 'success'
+    )
+
+
+def _list_fact(field: str, table: str, value) -> str:
+    if not isinstance(value, list):
+        return ''
+    labels = [_reason_label(field, table, code) for code in value]
+    return ', '.join(dict.fromkeys(label for label in labels if label))
+
+
 def _event_facts(event: dict) -> str:
     metrics = event.get('metrics') or {}
-    facts = []
+    primary, facts = _blocker_facts(metrics)
+    if routes := _evidence_routes(metrics.get('evidence_routes')):
+        facts.append(i18n.t('diagnostics.evidence_routes', names=routes))
+    mailbox_effects = _list_fact('mailbox_effects', 'DIAGNOSTICS_MAILBOX_EFFECTS', metrics.get('mailbox_effects'))
+    if (event.get('stage') in ('evidence_contract', 'investigator_model')
+            or (event.get('stage') == 'llm' and event.get('outcome') == 'ok')):
+        if label := _reason_label('verdict', 'DIAGNOSTICS_OUTCOMES', metrics.get('verdict')):
+            facts.append(i18n.t('diagnostics.model_verdict', name=label))
     for key, value in metrics.items():
         if type(value) is int and (template := i18n.lookup('DIAGNOSTICS_METRICS', key)):
             facts.append(template.format(n=value))
+            continue
+        if ((key == 'contract_reason' and value == primary) or
+                (key == 'action_reason' and mailbox_effects)):
             continue
         if key in _REASON_FIELDS:
             label = _reason_label(key, _REASON_FIELDS[key], value)
@@ -108,11 +166,10 @@ def _event_facts(event: dict) -> str:
             label = _reason_label(key, _STATE_FIELDS[key], value)
             if label:
                 facts.append(i18n.t(f'diagnostics.{key}', name=label))
-        if key in _LIST_FIELDS and isinstance(value, list):
-            labels = [_reason_label(key, _LIST_FIELDS[key], code) for code in value]
-            mapped = ', '.join(dict.fromkeys(label for label in labels if label))
-            if mapped:
-                facts.append(i18n.t(f'diagnostics.{key}', names=mapped))
+        if key in _LIST_FIELDS and (mapped := _list_fact(key, _LIST_FIELDS[key], value)):
+            facts.append(i18n.t(f'diagnostics.{key}', names=mapped))
+    if mailbox_effects:
+        facts.append(i18n.t('diagnostics.mailbox_effects', names=mailbox_effects))
     if not facts:
         return ''
     return f'<small class="muted diagnostics-event-facts">{escape(" · ".join(dict.fromkeys(facts)))}</small>'

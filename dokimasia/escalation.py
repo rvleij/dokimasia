@@ -220,7 +220,8 @@ def _relation_counts(relation: dict | None) -> tuple[int, int, int]:
     return int(relation.get("in_n") or 0), int(relation.get("out_n") or 0), in_junk
 
 
-def _has_external_payment_link(links, sender_domain: str, link_history=None, *, body: str = "") -> bool:
+def _has_external_payment_link(links, sender_domain: str, link_history=None, *, body: str = "",
+                               exact_history: bool = False) -> bool:
     """True when an email carries an external, shortener, or unparseable payment link outside known hosts."""
     from .features import SHORTENERS, extract_plain_urls, safe_urlparse
     from .public_suffix import registrable_domain as tenant_domain
@@ -231,7 +232,7 @@ def _has_external_payment_link(links, sender_domain: str, link_history=None, *, 
 
     own_td = tenant_domain(sender_domain or "")
     known_hosts = {str(h).strip().lower() for h in (link_history or ()) if h}
-    known_tds = {td for h in known_hosts if (td := tenant_domain(h))}
+    known_tds = set() if exact_history else {td for h in known_hosts if (td := tenant_domain(h))}
     candidates = list(links or ()) + body_urls
     for link in candidates:
         if isinstance(link, dict):

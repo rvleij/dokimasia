@@ -1,4 +1,5 @@
 """Read-only second pass; only the caller's committed ledger may lower a flag."""
+from collections.abc import Iterator
 import json
 import re
 import subprocess
@@ -121,6 +122,7 @@ def _two_way_counts(relation: dict | None) -> tuple[int, int]:
 class LoweringDecision(NamedTuple):
     blocked_reason: str | None
     explanation: str
+    blocked_reasons: list[str]
 
     @property
     def allowed(self) -> bool:
@@ -130,30 +132,55 @@ class LoweringDecision(NamedTuple):
 def ai_lowering_allowed(**kwargs) -> tuple[bool, str]:
     """Keep the original second-opinion interface and explanation."""
     decision = evaluate_lowering(**kwargs)
-    telemetry.event("lowering", "ok" if decision.allowed else "blocked", 0, blocker=decision.blocked_reason)
+    telemetry.event("lowering", "ok" if decision.allowed else "blocked", 0,
+                    blocker=decision.blocked_reason, blocked_reasons=decision.blocked_reasons,
+                    evidence_routes=["ai_lowering_success" if decision.allowed else "ai_lowering_evaluated"])
     return decision.allowed, decision.explanation
 
 
-def evaluate_lowering(*, report: dict, sig: dict, verdict, payment: dict,
+def collect_vetoes[T](checks: Iterator[T]) -> list[T]:
+    """The first veto decides. Only subsequent checks are best-effort diagnostics."""
+    first = next(checks, None)
+    if first is None:
+        return []
+    reasons = [first]
+    try:
+        reasons.extend(checks)
+    except Exception:
+        # A malformed optional input must never undo a veto or expose its contents.
+        pass
+    return reasons
+
+
+def evaluate_lowering(**kwargs) -> LoweringDecision:
+    """Preserve the first explanation while recording each independent blocker once."""
+    vetoes = collect_vetoes(_lowering_blockers(**kwargs))
+    if not vetoes:
+        return LoweringDecision(None, '', [])
+    reason, explanation = vetoes[0]
+    return LoweringDecision(reason, explanation, list(dict.fromkeys(code for code, _ in vetoes)))
+
+
+def _lowering_blockers(*, report: dict, sig: dict, verdict, payment: dict,
                         pub_intel: dict | None = None,
                         relation: dict | None = None,
                         domain_relation: dict | None = None,
                         brand_verified: bool = False,
                         bill_warning=None,
                         links=None,
-                        link_history=None) -> LoweringDecision:
+                        link_history=None) -> Iterator[tuple[str, str]]:
     """Strict safety guardrails: AI second-opinion may only lower soft level-1 review flags."""
     if report['first']['level'] != 1:
-        return LoweringDecision('elevated_level', 'verhoogd risiconiveau (suspicious/phishing)')
+        yield 'elevated_level', 'verhoogd risiconiveau (suspicious/phishing)'
     if sig.get('hard') or sig.get('hard_hits'):
-        return LoweringDecision('hard_signal', 'hard risicosignaal aanwezig')
+        yield 'hard_signal', 'hard risicosignaal aanwezig'
     if report.get('rdap_young'):
-        return LoweringDecision('young_domain', 'jong domein (<90 dagen)')
+        yield 'young_domain', 'jong domein (<90 dagen)'
     pay = payment or {}
     if pay.get('changed'):
-        return LoweringDecision('changed_iban', 'IBAN-afwijking aanwezig')
+        yield 'changed_iban', 'IBAN-afwijking aanwezig'
     if bill_warning:
-        return LoweringDecision('invoice_anomaly', 'factuurafwijking aanwezig')
+        yield 'invoice_anomaly', 'factuurafwijking aanwezig'
     anchors = {''.join(str(a).split()).upper() for a in (pay.get('anchors') or ()) if a}
     bill = getattr(verdict, 'bill', None) or {}
     bill_iban = ''.join(str(bill.get('iban') or '').split()).upper() if isinstance(bill, dict) else ''
@@ -162,33 +189,34 @@ def evaluate_lowering(*, report: dict, sig: dict, verdict, payment: dict,
                          for a in pay['accounts'] if isinstance(a, dict)}
         if (pay.get('anchor_status') != 'verified' or pay.get('unknown_accounts')
                 or pay.get('uncertain') or not account_ibans or not account_ibans.issubset(anchors)):
-            return LoweringDecision('unanchored_iban', 'ongeankerd IBAN aanwezig')
+            yield 'unanchored_iban', 'ongeankerd IBAN aanwezig'
     if bill_iban and (pay.get('uncertain') or bill_iban not in anchors):
-        return LoweringDecision('unanchored_iban', 'ongeankerd IBAN aanwezig')
+        yield 'unanchored_iban', 'ongeankerd IBAN aanwezig'
     asks = verdict.asks_for or {}
     is_bill_or_payment = bool(report['first'].get('bill') or bills.is_payment_context(verdict, payment))
     if is_bill_or_payment:
         if sig.get('rspamd_caught'):
-            return LoweringDecision('payment_spam_score', 'Rspamd-drempel overschreden bij betaal-/factuurmail')
+            yield 'payment_spam_score', 'Rspamd-drempel overschreden bij betaal-/factuurmail'
         if any(
             isinstance(r, dict) and r.get('status') != 'ok'
             for r in (pay.get('attachment_coverage') or ())
         ):
-            return LoweringDecision('payment_attachment_unreadable', 'onleesbare bijlage bij betaal-/factuurmail')
+            yield 'payment_attachment_unreadable', 'onleesbare bijlage bij betaal-/factuurmail'
         if links:
             from . import escalation
             sender_domain = (sig.get('facts') or {}).get('from_domain') or ''
-            if escalation._has_external_payment_link(links, sender_domain, link_history):
-                return LoweringDecision('external_payment_link', 'externe betaallink aanwezig')
+            if escalation._has_external_payment_link(links, sender_domain, link_history, exact_history=True):
+                yield 'external_payment_link', 'externe betaallink aanwezig'
     blocked_asks = [k for k in ('credentials', 'personal_data', 'off_channel') if asks.get(k)]
     if blocked_asks:
-        # The legacy explanation lists every ask. Record only the first for Stage 2.
-        return LoweringDecision(f'{blocked_asks[0]}_requested', 'actief verzoek: ' + ', '.join(blocked_asks))
+        # Keep the legacy combined explanation, with one diagnostic code per request.
+        for ask in blocked_asks:
+            yield f'{ask}_requested', 'actief verzoek: ' + ', '.join(blocked_asks)
     if getattr(verdict, 'payment_kind', 'none') == 'manual_payment_request':
-        return LoweringDecision('manual_payment_request', 'actief verzoek: payment')
-    if asks.get('payment'):
-        if getattr(verdict, 'category', '') != 'bill':
-            return LoweringDecision('payment_request', 'actief verzoek: payment')
+        yield 'manual_payment_request', 'actief verzoek: payment'
+    if asks.get('payment') and getattr(verdict, 'category', '') != 'bill':
+        yield 'payment_request', 'actief verzoek: payment'
+    elif asks.get('payment'):
         from .baseline import human_trusted, is_shared_sender_domain
         in_n, out_n = _two_way_counts(relation)
         in_junk = int((relation or {}).get('in_junk') or 0) if isinstance(relation, dict) else 0
@@ -213,10 +241,10 @@ def evaluate_lowering(*, report: dict, sig: dict, verdict, payment: dict,
             or dom_ok
         )
         if not established_relation:
-            return LoweringDecision('payment_request_unknown_sender', 'actief verzoek: payment (onbekende afzender)')
+            yield 'payment_request_unknown_sender', 'actief verzoek: payment (onbekende afzender)'
     pi = pub_intel or {}
     if pi.get('disposable_sender') or pi.get('openphish_hosts'):
-        return LoweringDecision('public_intel_match', 'publieke dreigingslijst-treffer')
+        yield 'public_intel_match', 'publieke dreigingslijst-treffer'
     auth = sig.get('auth') or {}
     if is_bill_or_payment:
         auth_ok = bool(
@@ -228,8 +256,7 @@ def evaluate_lowering(*, report: dict, sig: dict, verdict, payment: dict,
         auth_ok = bool(auth.get('dkim') == 'pass' or auth.get('dmarc') == 'pass'
                        or auth.get('local_submission') or auth.get('local_mta_injected'))
     if not auth_ok:
-        return LoweringDecision('sender_auth_unverified', 'geen bevestigde DKIM/DMARC-authenticatie')
-    return LoweringDecision(None, '')
+        yield 'sender_auth_unverified', 'geen bevestigde DKIM/DMARC-authenticatie'
 
 
 def local(*, report, msg, facts, sig, verdict, relation, payment, vt, history, links,
@@ -356,10 +383,11 @@ def investigate(store, *, uid, validity, msg, facts, sig, decision, verdict, rel
                 message_id, attachments, verify_floor, authserv, own_domain, allow_dns=True,
                 allow_rdap=True, ai_reviewer=None, pub_intel=None, learned_spam=False,
                 domain_relation=None, brand_verified=False, bill_warning=None,
-                imap_context=None):
+                imap_context=None, link_history=None, current_links=None):
     report = dossier(decision, sig)
     links = signals.shape_link_evidence(msg, vt)
-    history = store.shape_link_history(facts['from_addr'], message_id)
+    history = (link_history if link_history is not None
+               else store.shape_link_history(facts['from_addr'], message_id))
     proof = local(report=report, msg=msg, facts=facts, sig=sig, verdict=verdict, relation=relation,
                   payment=payment, vt=vt, history=history, links=links, attachments=attachments,
                   verify_floor=verify_floor, authserv=authserv)
@@ -469,16 +497,15 @@ def investigate(store, *, uid, validity, msg, facts, sig, decision, verdict, rel
             )
             if ai['verdict'] == 'legitiem' and conf >= 0.85:
                 from . import features
-                msg_links = (
-                    features.extract_links(msg, max_links=50)
-                    + features.extract_links(msg, max_links=50, include_plain=True)
-                )
+                msg_links = (current_links if current_links is not None else
+                             features.extract_links(msg, max_links=50, include_plain=True))
+                matched_hosts = {features.safe_url_hostname(link.get("href")) for link in msg_links} & history
                 allowed, block_reason = ai_lowering_allowed(
                     report=report, sig=sig, verdict=verdict, payment=payment,
                     pub_intel=pub_intel, relation=relation,
                     domain_relation=domain_relation, brand_verified=brand_verified,
                     bill_warning=bill_warning,
-                    links=msg_links, link_history=history,
+                    links=msg_links, link_history=matched_hosts,
                 )
                 if allowed:
                     sent_proof = (imap_context or {}).get('sent_solicitation_proof') or {}
@@ -503,7 +530,8 @@ def investigate(store, *, uid, validity, msg, facts, sig, decision, verdict, rel
                 report['summary'] = f"AI second-opinion ({int(round(conf * 100))}% verdacht): {summary}"
             else:
                 if ai["verdict"] == "legitiem":
-                    telemetry.event("lowering", "blocked", 0, blocker="low_confidence")
+                    telemetry.event("lowering", "blocked", 0, blocker="low_confidence",
+                                    blocked_reasons=["low_confidence"], evidence_routes=["ai_lowering_unnecessary"])
                 report['summary'] = f"AI second-opinion (onbeslist): {summary}"
         elif (isinstance(ai, dict) and ai.get('error')) or ai_error:
             err_code = str((ai or {}).get('error') or ai_error).strip()[:60] or 'unavailable'

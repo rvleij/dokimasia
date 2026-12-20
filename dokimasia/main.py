@@ -22,7 +22,7 @@ from . import actions, bills, card_intents, catchup, classify, clawback, escalat
 from . import baseline as baseline_mod
 from . import instance as _instance
 from . import investigator as investigator_mod
-from . import investigator_worker
+from . import investigation_evidence, investigator_worker
 from . import signals as sigmod
 from .config import Config, KNOWN_QUARANTINE_FOLDERS, effective_investigator_llm, load_config
 from .imap_client import Mailbox
@@ -456,7 +456,10 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
     if gaps:
         log.warning('attachment payment coverage incomplete: %s',
                     ','.join(r['status'] for r in gaps))
-    links = features.extract_links(msg, cfg.limits.max_links, include_plain=True)
+    # One look-ahead item distinguishes a complete list from a clipped one.
+    links = features.extract_links(msg, cfg.limits.max_links + 1, include_plain=True)
+    links_truncated = len(links) > cfg.limits.max_links
+    links = links[:cfg.limits.max_links]
     # Evidence for the model: EVERY attachment. `risky_attachments` is a signal (it feeds
     # `Regel-hits`), and using it as the attachment list made a mail with a PDF read as
     # "Bijlagen: geen" next to a text saying "Bijgaand het uitslagformulier".
@@ -679,8 +682,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                                      message_id, now=arrival_time)
     from .decision_explanation import add_raise, risk_snapshot
     def add_context(sig):
-        sig["trusted_bill"] = any(facts["from_addr"].endswith(s.strip().lower())
-                                  for s in cfg.bills.trusted_senders if s.strip())
+        sig["trusted_bill"] = investigation_evidence.configured_bill_sender(cfg, facts["from_addr"])
         sig['hits'].extend(anomaly['hits'])
         if anomaly['floor'] == 'review' and sig['floor'] == 'safe':
             windows = dict(zip(('hour', 'day', 'week'), ('uur', 'dag', 'week')))
@@ -1025,6 +1027,15 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                         copied=bool(result.get("copied")), moved=bool(result.get("moved")))
             return result
 
+    # Capture history before writing this message. Later manual requests must
+    # never use observations made after the original decision.
+    history = bill_link_history
+    if (history is None and message_id and facts["from_addr"] and links
+            and (decision.level or investigated or (inv_gate or {}).get("investigate"))
+            and hasattr(store, "shape_link_history")):
+        history = store.shape_link_history(facts["from_addr"], message_id)
+    sig["learned_spam"] = learned_spam
+    sig["inspection_incomplete"] = bool(inspection - {"inspection_disabled"} or links_truncated)
     if not investigated:
         telemetry.event("flag_investigation", "skipped", 0, held=hold_phase1)
     if investigated:
@@ -1108,7 +1119,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                     pub_intel=pub_intel, learned_spam=learned_spam,
                     domain_relation=domain_relation,
                     brand_verified=brand_verified, bill_warning=pre_bill_warning,
-                    imap_context=imap_ctx)
+                    imap_context=imap_ctx, link_history=history, current_links=links)
                 step.finish("partial" if report.get("ai_review_error") else "ok",
                             escalated=bool(report.get("ai_escalated")))
             report['completed'] = True
@@ -1118,7 +1129,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             report['summary'] = 'Onderzoek niet voltooid; jij beslist.'
         if report.get('ai_review_error') or not report.get('completed'):
             inspection.add('inspection_investigation')
-        if not validity or inspection - {'inspection_disabled'}:
+        if not validity or links_truncated or inspection - {'inspection_disabled'}:
             if proof:
                 telemetry.event("lowering", "blocked", 0, blocker="inspection")
             proof = None
@@ -1212,6 +1223,12 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                     signal_codes=sorted(ev_codes),
                     action=decision.action, route=decision.route, result=done,
                     payment=attachment_text.durable_payment(payment), virustotal=vt)
+    snapshot = investigation_evidence.snapshot(
+        signals=sig, verdict=verdict, payment=payment, links=links, history=history,
+        incomplete=bool(inspection - {"inspection_disabled"}), ocr_has_text=bool(ocr_excerpt),
+        brand_verified=brand_verified, relation=relation,
+    )
+    evidence["investigation_evidence"] = snapshot
     if catchup:
         evidence['catchup'] = True
         if not effective_apply_imap:
@@ -1380,15 +1397,14 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
     evidence['contact_assessment'] = contact
     if contact['first_contact'] and contact['kind'] == 'A' and decision.action == 'none':
         evidence['contact_assessment']['note'] = 'eerste contact, geen verder signaal'
-    evidence['model_contact'] = dict(asks_for=verdict.asks_for, novelty_only=verdict.novelty_only)
+    evidence['model_contact'] = dict(asks_for=verdict.asks_for, novelty_only=verdict.novelty_only,
+                                     payment_kind=verdict.payment_kind)
     if verdict.claimed_org:
         evidence['model_contact']['claimed_org'] = verdict.claimed_org
     if getattr(verdict, 'sender_brand_fit', 'unknown') != 'unknown':
         evidence['model_contact']['sender_brand_fit'] = verdict.sender_brand_fit
-    if getattr(verdict, 'payment_kind', 'none') != 'none':
-        evidence['model_contact']['payment_kind'] = verdict.payment_kind
-        if verdict.payment_kind == 'autopay_or_prepaid' and (verdict.asks_for or {}).get('payment'):
-            evidence['model_contact']['payment_kind_mismatch'] = True
+    if verdict.payment_kind == 'autopay_or_prepaid' and (verdict.asks_for or {}).get('payment'):
+        evidence['model_contact']['payment_kind_mismatch'] = True
     blocked_alert = any("geblokkeerd (kaart)" in h for h in (sig.get("hits") or []))
 
     def emit_alert(*, bill_warning=None):
@@ -1525,7 +1541,8 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                     style_drift=style_drift, infra_drift=infra_drift,
                     pub_intel=pub_intel, rdap_young=bool(report and report.get('rdap_young')),
                     brand_verified=brand_verified,
-                    bill_warning=(bill_warning[1] if bill_warning else None),
+                    bill_warning=evidence.get("bill_warning_code"),
+                    evidence_snapshot=snapshot, delivery_sha256=delivery_digest,
                     refs=refs, subject_key_text=subj_key,
                     composite_drift=composite_drift,
                     mailbox_surprise=mailbox_surprise,
@@ -1976,13 +1993,24 @@ def _enqueue_human_investigation(
     ocr_timed_out: bool = False,
     source_folder: str = "",
     in_transaction: bool = True,
+    evidence_snapshot=None,
+    delivery_sha256=None,
+    bill_warning=None,
+    pub_intel=None,
+    rdap_young=False,
+    relation=None,
+    brand_verified=False,
+    ocr_has_text=False,
 ):
     payload = investigator_worker.build_job_payload(
         facts=facts, auth=auth, signals=signals_dict, verdict=verdict,
         decision=decision, links=links, attachments=attachments,
         payment=payment, refs=refs, subject_key_text=subject_key_text,
-        ocr_used=ocr_used,
+        ocr_used=ocr_used, ocr_has_text=ocr_has_text,
         ocr_timed_out=ocr_timed_out,
+        evidence_snapshot=evidence_snapshot, delivery_sha256=delivery_sha256,
+        bill_warning=bill_warning, pub_intel=pub_intel, rdap_young=rdap_young,
+        relation=relation, brand_verified=brand_verified,
         source_folder=source_folder,
     )
     return investigator_worker.enqueue_job(

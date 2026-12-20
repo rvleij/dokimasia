@@ -1370,8 +1370,8 @@ def _domain_relation_established_days(dom_rel: dict | None, *, now: datetime | N
     return max(0.0, (now_utc - dt.astimezone(timezone.utc)).total_seconds() / 86400.0)
 
 
-def _valid_aged_domain_proof(tool_evidence: dict | None, sender_domain: str) -> dict[str, Any] | None:
-    """Verify deterministic passive-intel proof that `sender_domain` is an aged, well-configured domain."""
+def _aged_domain_entry(tool_evidence: dict | None, sender_domain: str) -> tuple[str, dict] | None:
+    """Find only passive evidence for this sender, never an unrelated investigated domain."""
     ev = tool_evidence if isinstance(tool_evidence, dict) else {}
     norm_sender = _normalize_domain(sender_domain)
     if not norm_sender:
@@ -1381,7 +1381,6 @@ def _valid_aged_domain_proof(tool_evidence: dict | None, sender_domain: str) -> 
     if norm_sender != sender_reg:
         candidates.append(norm_sender)
 
-    entry: dict[str, Any] | None = None
     for map_key in ("domain_intel", "domain_intel_by_domain"):
         intel_map = ev.get(map_key)
         if not isinstance(intel_map, dict):
@@ -1389,13 +1388,12 @@ def _valid_aged_domain_proof(tool_evidence: dict | None, sender_domain: str) -> 
         for cand in candidates:
             found = intel_map.get(cand)
             if isinstance(found, dict):
-                entry = found
-                break
-        if entry is not None:
-            break
-    if entry is None:
-        return None
+                return sender_reg, found
+    return None
 
+
+def _valid_aged_domain_proof(sender_reg: str, entry: dict) -> dict[str, Any] | None:
+    """Verify deterministic passive-intel proof for an aged, well-configured domain."""
     rdap_part = entry.get("rdap") if isinstance(entry.get("rdap"), dict) else {}
     ct_part = entry.get("ct") if isinstance(entry.get("ct"), dict) else {}
     dns_part = entry.get("dns") if isinstance(entry.get("dns"), dict) else {}
@@ -1460,24 +1458,6 @@ def _extract_tool_domain_young_flags(tool_evidence: dict | None) -> tuple[bool, 
     return rdap_young, ct_young
 
 
-def _contract_result(
-    outcome: str,
-    target_level: int,
-    reason: str,
-    evidence_refs: list[str],
-) -> dict[str, Any]:
-    lvl = max(0, min(3, int(target_level)))
-    action, colour = LEVEL_ACTION_COLOUR[lvl]
-    return {
-        "outcome": outcome,
-        "target_level": lvl,
-        "target_action": action,
-        "target_colour": colour,
-        "reason": reason,
-        "evidence_refs": list(dict.fromkeys(r for r in evidence_refs if r)),
-    }
-
-
 def verify_evidence_contract(
     *,
     phase1_level: int,
@@ -1502,6 +1482,12 @@ def verify_evidence_contract(
 
     LLM prose NEVER bypasses hard floors, elevated Phase-1 levels, young domain age,
     threat-intel hits, or unverified/changed IBANs. Automatic routing NEVER targets Junk.
+
+    blocked_reasons follows the guard order within the refusing path. The first
+    contract reason and the legacy fallback blocked_reason remain authoritative.
+    Each evidence_routes code names a route and its status. A route is unnecessary
+    when skipped, unavailable when reached without evidence, evaluated when its
+    evidence was insufficient, or successful (success) when it cleared the review.
     """
     p1_level = max(0, min(3, int(phase1_level or 0)))
     sig = signals if isinstance(signals, dict) else {}
@@ -1513,6 +1499,29 @@ def verify_evidence_contract(
         for r in (inv.get("evidence_refs") or ())
         if str(r).strip()
     ]
+
+    # A missing optional proof is not a veto. Mark only routes actually reached.
+    routes = dict.fromkeys(("iban_website", "sent", "org_baseline", "aged_domain", "ai_lowering"), "unnecessary")
+
+    def _contract_result(
+        outcome: str,
+        target_level: int,
+        reason: str,
+        evidence_refs: list[str],
+        *, blocked_reasons=(),
+    ) -> dict[str, Any]:
+        lvl = max(0, min(3, int(target_level)))
+        action, colour = LEVEL_ACTION_COLOUR[lvl]
+        return {
+            "outcome": outcome,
+            "target_level": lvl,
+            "target_action": action,
+            "target_colour": colour,
+            "reason": reason,
+            "blocked_reasons": list(dict.fromkeys(blocked_reasons)),
+            "evidence_routes": [f"{route}_{status}" for route, status in routes.items()],
+            "evidence_refs": list(dict.fromkeys(r for r in evidence_refs if r)),
+        }
 
     inv_verdict = str(inv.get("verdict") or "").strip().lower()
     if inv_verdict == "error" or inv_verdict not in VERDICT_LEVEL:
@@ -1546,34 +1555,35 @@ def verify_evidence_contract(
         return _contract_result("keep_human", p1_level, "phase1_confirmed", evidence_refs)
 
     # 3. LOWERING PATH (inv_level < p1_level).
-    if sig.get("inspection_incomplete"):
-        return _contract_result("keep_human", p1_level, "inspection_incomplete", evidence_refs)
-    if p1_level >= 2:
-        return _contract_result("keep_human", p1_level, "elevated_phase1_level", evidence_refs)
-
-    asks = (getattr(verdict_obj, "asks_for", None) or {}) if verdict_obj is not None else {}
-    has_any_ask = any(bool(v) for v in asks.values())
     pi = pub_intel if isinstance(pub_intel, dict) else {}
-    pub_intel_hit = bool(
-        pi.get("matched")
-        or pi.get("disposable_sender")
-        or pi.get("openphish_hosts")
-    )
+    pay = payment if isinstance(payment, dict) else {}
 
-    if sig.get("hard") or sig.get("hard_hits"):
-        return _contract_result("keep_human", p1_level, "hard_signal_floor", evidence_refs)
-    if eff_rdap_young:
-        return _contract_result("keep_human", p1_level, "rdap_young_domain", evidence_refs)
-    if eff_ct_young and has_any_ask:
-        return _contract_result("keep_human", p1_level, "ct_young_with_ask", evidence_refs)
-    if pub_intel_hit:
-        return _contract_result("keep_human", p1_level, "public_intel_match", evidence_refs)
-    if sig.get("learned_spam"):
-        return _contract_result("keep_human", p1_level, "learned_spam_floor", evidence_refs)
+    def universal_blockers():
+        if sig.get("inspection_incomplete"):
+            yield "inspection_incomplete"
+        if p1_level >= 2:
+            yield "elevated_phase1_level"
+        if sig.get("hard") or sig.get("hard_hits"):
+            yield "hard_signal_floor"
+        if eff_rdap_young:
+            yield "rdap_young_domain"
+        if eff_ct_young and any((getattr(verdict_obj, "asks_for", None) or {}).values()):
+            yield "ct_young_with_ask"
+        if pi.get("matched") or pi.get("disposable_sender") or pi.get("openphish_hosts"):
+            yield "public_intel_match"
+        if sig.get("learned_spam"):
+            yield "learned_spam_floor"
+        if inv_verdict != "safe" or inv_conf < 0.85:
+            yield "insufficient_confidence"
+        # A changed verified anchor always wins, even with exact website proof.
+        if pay.get("changed"):
+            yield "payment_anchor_changed"
 
-    if inv_verdict != "safe" or inv_conf < 0.85:
-        return _contract_result("keep_human", p1_level, "insufficient_confidence", evidence_refs)
+    blockers = flag_investigation.collect_vetoes(universal_blockers())
+    if blockers:
+        return _contract_result("keep_human", p1_level, blockers[0], evidence_refs, blocked_reasons=blockers)
 
+    asks = getattr(verdict_obj, "asks_for", None) or {}
     auth = sig.get("auth") if isinstance(sig.get("auth"), dict) else {}
     sig_codes = {str(c).strip().lower() for c in (sig.get("signal_codes") or ()) if c}
     has_impersonation_sig = "personal_display_impersonation" in sig_codes
@@ -1596,7 +1606,6 @@ def verify_evidence_contract(
     )
 
     # Check IBAN / payment state strictly before any lowering contract.
-    pay = payment if isinstance(payment, dict) else {}
     unreadable_payment_att = any(
         isinstance(r, dict) and r.get("status") != "ok"
         for r in (pay.get("attachment_coverage") or ())
@@ -1609,35 +1618,42 @@ def verify_evidence_contract(
     }
     bill = getattr(verdict_obj, "bill", None) if verdict_obj is not None else {}
     bill_iban = "".join(str(bill.get("iban") or "").split()).upper() if isinstance(bill, dict) else ""
-    if pay.get("changed"):
-        # Core payment invariant: an IBAN differing from a verified payment anchor
-        # must NEVER be lowered automatically, even if the website publishes it.
-        return _contract_result("keep_human", p1_level, "payment_anchor_changed", evidence_refs)
 
-    # Enforce impersonation / lookalike guards BEFORE iban_verified_clear so a cross-TLD
-    # lookalike attacker cannot self-verify their own IBAN on their lookalike domain's website.
-    if has_impersonation_sig or has_lookalike_sig:
-        impersonation_precond_ok = (
-            auth.get("dmarc") == "pass"
-            and bool(sender_reg)
-            and not is_freemail_or_shared
-            and not bill_warning
-            and not unreadable_payment_att
-            and not any(asks.get(k) for k in IMPERSONATION_BLOCKED_ASKS)
+    def iban_needs_verification():
+        return bool(
+            pay.get("unknown_accounts")
+            or (pay.get("accounts") and pay.get("anchor_status") != "verified")
+            or (pay.get("accounts") and pay.get("uncertain"))
+            or (account_ibans and not account_ibans.issubset(anchors))
+            or (bill_iban and (pay.get("uncertain") or bill_iban not in anchors))
         )
-        if not impersonation_precond_ok:
-            return _contract_result("keep_human", p1_level, "impersonation_guard_blocked", evidence_refs)
 
-    iban_needs_verification = bool(
-        pay.get("unknown_accounts")
-        or (pay.get("accounts") and pay.get("anchor_status") != "verified")
-        or (pay.get("accounts") and pay.get("uncertain"))
-        or (account_ibans and not account_ibans.issubset(anchors))
-        or (bill_iban and (pay.get("uncertain") or bill_iban not in anchors))
-    )
-    if iban_needs_verification:
-        if has_impersonation_sig or has_lookalike_sig:
-            return _contract_result("keep_human", p1_level, "impersonation_guard_blocked", evidence_refs)
+    # The identity guard must precede website proof. A lookalike domain cannot
+    # establish trust by publishing an account number on its own website.
+    if has_impersonation_sig or has_lookalike_sig:
+        def identity_blockers():
+            if auth.get("dmarc") != "pass":
+                yield "identity_dmarc_unverified"
+            if not sender_reg:
+                yield "identity_domain_unavailable"
+            if is_freemail_or_shared:
+                yield "identity_domain_shared"
+            if bill_warning:
+                yield "invoice_anomaly"
+            if unreadable_payment_att:
+                yield "payment_attachment_unreadable"
+            for ask in IMPERSONATION_BLOCKED_ASKS:
+                if asks.get(ask):
+                    yield f"{ask}_requested"
+            if iban_needs_verification():
+                yield "unanchored_iban"
+
+        blockers = flag_investigation.collect_vetoes(identity_blockers())
+        if blockers:
+            return _contract_result("keep_human", p1_level, "impersonation_guard_blocked", evidence_refs,
+                                    blocked_reasons=["impersonation_guard_blocked", *blockers])
+
+    elif iban_needs_verification():
         unverified_ibans = set(_collect_unverified_ibans(pay, bill_iban=bill_iban))
         proof_iban = (
             "".join(str(iban_website_proof.get("iban") or "").split()).upper()
@@ -1646,23 +1662,35 @@ def verify_evidence_contract(
         proof_covers = bool(proof_iban) and (
             not unverified_ibans or unverified_ibans == {proof_iban}
         )
-        if (
-            _valid_iban_website_proof(iban_website_proof)
-            and proof_covers
-            and not pay.get("uncertain")
-            and not unreadable_payment_att
-            and not bill_warning
-            and not asks.get("credentials")
-            and not asks.get("personal_data")
-            and not asks.get("off_channel")
-        ):
-            refs_with_proof = evidence_refs + [f"iban_website_proof:{iban_website_proof['verified_url']}"]  # type: ignore[index]
-            return _contract_result("iban_verified_clear", 0, "iban_website_proof_verified", refs_with_proof)
-        return _contract_result("keep_human", p1_level, "unverified_or_changed_iban", evidence_refs)
+
+        def iban_blockers():
+            if not _valid_iban_website_proof(iban_website_proof):
+                yield "unverified_or_changed_iban"
+            if not proof_covers:
+                yield "iban_proof_mismatch" if proof_iban else "unverified_or_changed_iban"
+            if pay.get("uncertain"):
+                yield "iban_uncertain"
+            if unreadable_payment_att:
+                yield "payment_attachment_unreadable"
+            if bill_warning:
+                yield "invoice_anomaly"
+            for ask in ("credentials", "personal_data", "off_channel"):
+                if asks.get(ask):
+                    yield f"{ask}_requested"
+
+        blockers = flag_investigation.collect_vetoes(iban_blockers())
+        if blockers:
+            routes["iban_website"] = "evaluated" if isinstance(iban_website_proof, dict) else "unavailable"
+            return _contract_result("keep_human", p1_level, "unverified_or_changed_iban", evidence_refs,
+                                    blocked_reasons=["unverified_or_changed_iban", *blockers])
+        routes["iban_website"] = "success"
+        refs_with_proof = evidence_refs + [f"iban_website_proof:{iban_website_proof['verified_url']}"]  # type: ignore[index]
+        return _contract_result("iban_verified_clear", 0, "iban_website_proof_verified", refs_with_proof)
 
     # Contract 1: Verified Sent solicitation proof from Python IMAP tool.
+    sent_proof = ev.get("sent_solicitation_proof") is True
     sent_proof_ok = (
-        ev.get("sent_solicitation_proof") is True
+        sent_proof
         and (auth.get("dkim") == "pass" or auth.get("dmarc") == "pass")
         and not bill_warning
         and not unreadable_payment_att
@@ -1671,12 +1699,17 @@ def verify_evidence_contract(
         and not asks.get("off_channel")
     )
     if sent_proof_ok:
+        routes["sent"] = "success"
         return _contract_result(
             "soft_clear",
             0,
             "sent_solicitation_proof",
             evidence_refs + ["contract:sent_solicitation_proof"],
         )
+
+    sent_detail = dict.get(ev, "sent_solicitation_detail")
+    sent_checked = sent_proof or (type(sent_detail) is dict and bool(sent_detail))
+    routes["sent"] = "evaluated" if sent_checked else "unavailable"
 
     # Contract 2: DMARC-aligned non-shared organisation baseline corroboration.
     # For personal impersonation / lookalike signals, also enforce exact sender-domain alignment
@@ -1703,6 +1736,7 @@ def verify_evidence_contract(
         and not any(asks.get(k) for k in ORG_BASELINE_BLOCKED_ASKS)
     )
     if org_baseline_ok:
+        routes["org_baseline"] = "success"
         return _contract_result(
             "soft_clear",
             0,
@@ -1710,10 +1744,15 @@ def verify_evidence_contract(
             evidence_refs + [f"contract:org_baseline:{dom_name}"],
         )
 
+    routes["org_baseline"] = "evaluated" if dom_name else "unavailable"
+
     # Contract 2b: Deterministic aged-domain passive-intel proof for soft personal_domain_lookalike.
     if has_lookalike_sig and not has_impersonation_sig:
-        aged_proof = _valid_aged_domain_proof(ev, sender_reg)
+        entry = _aged_domain_entry(ev, sender_reg)
+        routes["aged_domain"] = "evaluated" if entry else "unavailable"
+        aged_proof = _valid_aged_domain_proof(*entry) if entry else None
         if aged_proof is not None:
+            routes["aged_domain"] = "success"
             return _contract_result(
                 "soft_clear",
                 0,
@@ -1725,7 +1764,7 @@ def verify_evidence_contract(
     # without positive Sent, org-baseline, or aged-domain proof above.
     if has_impersonation_sig or has_lookalike_sig:
         reason = "lookalike_unproven_domain" if has_lookalike_sig else "impersonation_unproven_sender"
-        return _contract_result("keep_human", p1_level, reason, evidence_refs)
+        return _contract_result("keep_human", p1_level, reason, evidence_refs, blocked_reasons=[reason])
 
     # Contract 3: Existing deterministic Phase-2 AI lowering guardrail.
     v_obj = verdict_obj if verdict_obj is not None else classify.Verdict(verdict=phase1_verdict or "review")
@@ -1749,6 +1788,7 @@ def verify_evidence_contract(
         links=links,
         link_history=link_history,
     )
+    routes["ai_lowering"] = "success" if decision.allowed else "evaluated"
     if decision.allowed:
         return _contract_result(
             "soft_clear",
@@ -1757,7 +1797,8 @@ def verify_evidence_contract(
             evidence_refs + ["contract:ai_lowering_allowed"],
         )
 
-    result = _contract_result("keep_human", p1_level, "no_deterministic_lowering_contract", evidence_refs)
+    result = _contract_result("keep_human", p1_level, "no_deterministic_lowering_contract", evidence_refs,
+                              blocked_reasons=decision.blocked_reasons)
     result["blocked_reason"] = decision.blocked_reason
     return result
 
@@ -2612,6 +2653,7 @@ def run_investigation(
             previous_level=phase1_level, verdict=final_result["verdict"], level=contract["target_level"],
             contract_outcome=contract["outcome"], contract_reason=contract["reason"],
             blocked_reason=contract.get("blocked_reason"),
+            blocked_reasons=contract.get("blocked_reasons"), evidence_routes=contract.get("evidence_routes"),
         )
 
     latency_ms = int(round((time.monotonic() - t0) * 1000))
