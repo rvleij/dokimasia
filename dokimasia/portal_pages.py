@@ -583,14 +583,11 @@ def mail_detail(row: dict, labels, selected: str, *, is_operator: bool = False) 
     id_prof = row.get('identity_profile')
     if isinstance(id_prof, dict) and id_prof:
         mat_html = _maturity_badge(id_prof.get('maturity_tier'))
-        cnt_txt = i18n.t(
-            'portal.detail.identity_counts',
-            in_n=int(id_prof.get('in_n') or 0),
-            out_n=int(id_prof.get('out_n') or 0),
-        )
+        cnt_txt = i18n.contact_counts(id_prof.get('in_n'), id_prof.get('out_n'))
+        cnt_html = f' <span class="muted">({escape(cnt_txt)})</span>' if cnt_txt else ''
         sender_bits.append(
             f'<dt>{escape(i18n.t("portal.detail.identity_maturity"))}</dt>'
-            f'<dd>{mat_html} <span class="muted">({escape(cnt_txt)})</span></dd>'
+            f'<dd>{mat_html}{cnt_html}</dd>'
         )
         if id_prof.get('display_name_norm'):
             sender_bits.append(
@@ -1087,9 +1084,8 @@ def learning(
             id_bits = []
             if c.get('maturity_tier'):
                 id_bits.append(_maturity_badge(c['maturity_tier']))
-                in_n = int(c.get('cig_in_n') or 0)
-                out_n = int(c.get('cig_out_n') or 0)
-                id_bits.append(f'<small>{in_n}↓/{out_n}↑</small>')
+                if counts := i18n.contact_counts(c.get('cig_in_n'), c.get('cig_out_n')):
+                    id_bits.append(f'<small>{escape(counts)}</small>')
             if c.get('style_samples'):
                 raw_f = str(c.get('style_formality') or 'unknown')
                 st_f = str(i18n.lookup('FORMALITY_LABELS', raw_f, raw_f))

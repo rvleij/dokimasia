@@ -24,6 +24,18 @@ comparison between successive waves. The separate 2,304-case test freezes
 the original lowering outcomes, targets and primary reasons across level,
 confidence, authentication, request type, sent proof, history and payment URL.
 
+## Shared mailbox provider checks
+
+Run `python3 tests/test_provider_replay.py --compare ../previous` from the newer
+tree. This additional 100-message synthetic comparison isolates the curated
+brand and personal vendor checks, then runs both together. It compares 26
+benign, 45 harmful and 29 ambiguous messages, including first risky turns
+with and without history. Both trees use the same fixtures, fixed model
+answers and simulated thread history. The comparison fails on unexpected
+changes to warnings, blockers or verdicts. The separate
+`python3 -m unittest tests.test_provider_intake` check exercises the actual
+intake and action selection with an offline mailbox.
+
 ## Extending the corpus
 
 Ask for a random case ID, expected class, build and model version, rule codes

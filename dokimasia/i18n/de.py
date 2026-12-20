@@ -1303,7 +1303,8 @@ STRINGS = {
     "portal.detail.investigator_evidence": "Beweisreferenzen",
     "portal.detail.investigator_meta": "Ausführung",
     "portal.detail.identity_maturity": "Identitätsreife",
-    "portal.detail.identity_counts": "{in_n} empfangen · {out_n} gesendet",
+    "contact.count.received": "{n} empfangen",
+    "contact.count.sent": "{n} gesendet",
     "portal.detail.display_name": "Bekannter Anzeigename",
     "portal.detail.style_profile": "Absender-Stilprofil",
     "portal.detail.style_summary": "Formalität: {formality} · Sprache: {primary_lang} · {samples} Stichproben",
@@ -1786,6 +1787,7 @@ STRINGS = {
     "alert.action.labelled": "Gmail-Warnlabel gesetzt (kein Stern)",
     "alert.action.logged": "nur protokolliert",
     "alert.domain_line": "🌐 Domain `{domain}`{freemail} · bisheriger Kontakt: {history}",
+    "alert.domain_only_line": "🌐 Domain `{domain}`{freemail}",
     "alert.freemail_tag": " · Freemail",
     "alert.evidence_line": "Belege: Regeluntergrenze {floor} · effektive Stufe {level} · hart={hard}",
     "alert.asks_line": "🙋 fragt nach: {wanted}",
@@ -1823,7 +1825,7 @@ STRINGS = {
     "portal.measured.first_contact_badge": "Erstkontakt",
     "portal.measured.first_contact_note": "keine früheren E-Mails von oder an diese Adresse",
     "portal.measured.known_contact_badge": "Bekannter Kontakt",
-    "portal.measured.known_contact_note": "{in_n}× empfangen, {out_n}× beantwortet/gesendet",
+    "portal.measured.known_contact_note": "{in_n} empfangen · {out_n} ausgehend (einschließlich Entwürfe)",
     "portal.measured.count_stale_badge": "Zählung veraltet",
     "portal.measured.count_stale_note": "Basis-Zählung war bei der Bewertung nicht aktuell",
     "portal.measured.deviation_badge": "Abweichung",
@@ -2380,7 +2382,7 @@ STRINGS = {
         "Postfach: {mailbox}\n"
         "Absender: {sender}\n"
         "DMARC: pass für {domain}; VT: 0/{vt_total} bösartig, nicht als bösartig bekannt ≠ vertrauenswürdig\n"
-        "Frühere E-Mails: {history_hits}; erstmals gesehen: {first_seen}{as_of}\n"
+        "{history_hits} frühere E-Mails empfangen · erstmals gesehen {first_seen}{as_of}\n"
         "Kein Lookalike; Marken-Token vorhanden. Noch NICHT hinzugefügt.\n"
         "Bestätigen oder ablehnen: {url}"
     ),

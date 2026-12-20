@@ -444,6 +444,7 @@ class Verdict:
     claimed_org: str = ""
     sender_brand_fit: str = "unknown"
     payment_kind: str = "none"
+    provider_fields_complete: bool = False
 
 
 def _rspamd_enabled(use_rspamd: bool | None) -> bool:
@@ -973,6 +974,13 @@ def parse_response(text: str, *, strict: bool = False) -> Verdict:
         if type(flag) is not bool:
             raise InvalidModelResponse("invalid request flag")
         v.asks_for[k] = flag
+    # Defaults for missing or unknown fields must not qualify a sender
+    # comparison for reconsideration. Preserve the existing parser elsewhere.
+    v.provider_fields_complete = (
+        cat in CATEGORIES and bfit in BRAND_FIT_VALUES and pkind in PAYMENT_KINDS
+        and isinstance(obj.get("claimed_org"), str)
+        and asks.keys() == v.asks_for.keys() and all(type(value) is bool for value in asks.values())
+    )
     bill = obj.get("bill", {})
     if bill is not None:
         if not isinstance(bill, dict):

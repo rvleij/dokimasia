@@ -1303,7 +1303,8 @@ STRINGS = {
     "portal.detail.investigator_evidence": "Evidence references",
     "portal.detail.investigator_meta": "Execution",
     "portal.detail.identity_maturity": "Identity maturity",
-    "portal.detail.identity_counts": "{in_n} received · {out_n} sent",
+    "contact.count.received": "{n} received",
+    "contact.count.sent": "{n} sent",
     "portal.detail.display_name": "Known display name",
     "portal.detail.style_profile": "Sender style profile",
     "portal.detail.style_summary": "formality: {formality} · lang: {primary_lang} · {samples} samples",
@@ -1786,6 +1787,7 @@ STRINGS = {
     "alert.action.labelled": "Gmail warning label applied (no star)",
     "alert.action.logged": "logged only",
     "alert.domain_line": "🌐 domain `{domain}`{freemail} · prior contact: {history}",
+    "alert.domain_only_line": "🌐 domain `{domain}`{freemail}",
     "alert.freemail_tag": " · freemail",
     "alert.evidence_line": "Evidence: rule floor {floor} · effective level {level} · hard={hard}",
     "alert.asks_line": "🙋 asks for: {wanted}",
@@ -1823,7 +1825,7 @@ STRINGS = {
     "portal.measured.first_contact_badge": "First contact",
     "portal.measured.first_contact_note": "no prior emails to or from this address",
     "portal.measured.known_contact_badge": "Known contact",
-    "portal.measured.known_contact_note": "{in_n}× received, {out_n}× replied/sent",
+    "portal.measured.known_contact_note": "{in_n} received · {out_n} outbound (including drafts)",
     "portal.measured.count_stale_badge": "Count stale",
     "portal.measured.count_stale_note": "baseline count was not current during evaluation",
     "portal.measured.deviation_badge": "Deviation",
@@ -2378,7 +2380,7 @@ STRINGS = {
         "Mailbox: {mailbox}\n"
         "Sender: {sender}\n"
         "DMARC: pass for {domain}; VT: 0/{vt_total} malicious, not known bad ≠ trusted\n"
-        "Previous emails: {history_hits}; first seen: {first_seen}{as_of}\n"
+        "{history_hits} prior emails received · first seen {first_seen}{as_of}\n"
         "Not a lookalike; brand token present. NOT added yet.\n"
         "Approve or reject: {url}"
     ),

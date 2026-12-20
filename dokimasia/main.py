@@ -21,6 +21,7 @@ import time
 from . import actions, bills, card_intents, catchup, classify, clawback, escalation, features, policy, public_intel
 from . import baseline as baseline_mod
 from . import decision_trace as trace, intake_trace
+from . import fp_domains
 from . import instance as _instance
 from . import investigator as investigator_mod
 from . import investigation_evidence, investigator_worker
@@ -33,6 +34,21 @@ from . import profile_actions, profile_behavior, profile_learning
 from . import pipeline_metrics, relation_live, telemetry
 
 log = logging.getLogger("dokimasia")
+
+
+def _provider_collision_allowed(*, facts, verdict, payment, inspection, body_info,
+                                body_limit, links_truncated=False) -> bool:
+    """Permit a second comparison only. The rule still checks identity and content."""
+    return (
+        any(facts.get("from_domain") == provider for provider, _ in fp_domains.PROVIDER_COLLISIONS)
+        and not inspection and not links_truncated
+        and all(len(body_info[key]) < body_limit for key in ("plain", "html", "text"))
+        and verdict.verdict == "safe" and .85 <= verdict.confidence <= 1
+        and verdict.category in {"personal", "correspondence", "work", "other"}
+        and not verdict.claimed_org and verdict.sender_brand_fit in {"unknown", "matches"}
+        and verdict.provider_fields_complete and not any(verdict.asks_for.values())
+        and not bills.is_payment_context(verdict, payment) and not (payment or {}).get("uncertain")
+    )
 
 
 def _message_arrival_epoch(msg) -> float:
@@ -669,6 +685,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         mb_surprise_line = _i18n_pre.t("tone.mailbox_low_surprise")
     telemetry.event("enrich", "ok", (time.monotonic_ns() - enrich_start) // 1_000_000)
     sender_ask_novel = False
+    provider_collision_allowed = False
     def rule_signals(*, benign_shape=False, drop_review_shape=False, ask_novel=None):
         with telemetry.span("rules") as step:
             result = sigmod.rule_signals(msg, brands=cfg.brands.names, brand_domains=brand_sets,
@@ -696,7 +713,8 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                                   callback_signals=callback_signals,
                                   flood_buried_alert=flood_buried_alert,
                                   sender_ask_novel=sender_ask_novel if ask_novel is None else bool(ask_novel),
-                                  composite_drift=composite_drift)
+                                  composite_drift=composite_drift,
+                                  provider_collision_allowed=provider_collision_allowed)
             step.finish("ok", floor=result["floor"], hard=bool(result.get("hard")),
                         hits=len(result["hits"]), signals=result.get("signal_codes") or [],
                         tracker_decisions=result.get("tracker_decisions"),
@@ -858,8 +876,20 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             for k in _verdict_sens
         )
     )
+    # Keep the initial hard comparison in the prompt. Re-evaluate only an
+    # isolated provider collision, never a separate warning or a payment risk.
+    initial_codes = set(sig.get("signal_codes") or ())
+    provider_collision_allowed = bool(
+        initial_codes and initial_codes <= {"lookalike_domain", "personal_domain_lookalike"}
+        and anomaly["floor"] == "safe" and not tactic_matches
+        and _provider_collision_allowed(
+            facts=facts, verdict=verdict, payment=payment, inspection=inspection,
+            body_info=body_info, body_limit=cfg.llm.max_body_chars, links_truncated=links_truncated,
+        )
+    )
     _need_post_verdict_sig = bool(
-        (thread_pivot and (
+        provider_collision_allowed
+        or (thread_pivot and (
             (thread_pivot.get("partial_cc_drop") and "thread_partial_cc_drop" not in (sig.get("signal_codes") or ()))
             or (thread_pivot.get("dormant_revival") and "thread_dormant_revival" not in (sig.get("signal_codes") or ()))
         ))
