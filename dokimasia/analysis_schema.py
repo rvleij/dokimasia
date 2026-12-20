@@ -18,10 +18,11 @@ STAGES = codes('''
     action copy_verify expunge_verify checked cname db verdict enqueue passive_intel web_verify
     attachment ocr_page queue_wait lease_recovery refetch ocr_recheck investigator_model
     investigator_tool evidence_contract investigator_outbox mailbox_action verification
-    card_intent profile_action decision job_status
+    card_intent profile_action decision job_status decision_context decision_transition check
 ''')
 OCR_FAILURES = codes('timeout cpu_limit rc_nonzero no_binary oversized render_err')
 OUTCOMES = OCR_FAILURES | codes('''
+    triggered no_match suppressed insufficient_evidence not_eligible no_learning
     running ok error skipped unavailable invalid truncated blocked duplicate bypass partial
     isolated safe review suspicious phishing retry failed applied uncertain succeeded no_effect
     applying copy_verified expired message_unavailable malformed_json network_error queued
