@@ -774,6 +774,10 @@ class NoBaselineByteIdentityTest(unittest.TestCase):
                 idx = expected['hits'].index(
                     'linktekst www.dhl.com loopt via eigen trackingdomein dhl-pakket-track.com (normaal)')
                 expected['hits'][idx] = 'linktekst www.dhl.com wijst naar dhl-pakket-track.com'
+            # These synthetic recruiter variants retained Gmail's header.from
+            # after their visible sender domains changed. They cannot inherit its pass.
+            if eml in ("recruiter_hotmail.eml", "recruiter_neutral_domain.eml"):
+                expected["auth"]["dmarc"] = "none"
             # Presentation/classification metadata additions aren't part of the frozen detector contract.
             self.assertIsInstance(out.pop('signal_codes'), list, name)
             self.assertIsInstance(out['facts'].pop('subject'), str, name)

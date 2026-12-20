@@ -190,11 +190,13 @@ class MultiDomainTrustPortalPgTests(DecisionFixture, unittest.TestCase):
                 conn.rollback()
 
     def test_link_host_portal_approve_tamper_acl_learning_and_revoke_restores_flagging(self):
+        # A reserved domain under a known public suffix lets the tenant check
+        # establish that the mail and www subdomains share one owner.
         ident = self._seed_mail_decision(
             uid=301,
-            sender="news@mail.acme-news.example",
-            mid="<lh-301@acme-news.example>",
-            evidence=self._link_host_evidence(),
+            sender="news@mail.example.org",
+            mid="<lh-301@example.org>",
+            evidence=self._link_host_evidence(sender_domain="example.org"),
         )
         actor = decisions.actor_for(ROBIN, SECRET)
 
@@ -204,7 +206,7 @@ class MultiDomainTrustPortalPgTests(DecisionFixture, unittest.TestCase):
         self.assertTrue(d["review_ready"])
         self.assertIn("review_valid_link_host", d["choices"])
         self.assertIn("clicks.parent-org.example", d["choices"]["review_valid_link_host"]["label"])
-        self.assertIn("acme-news.example", d["choices"]["review_valid_link_host"]["label"])
+        self.assertIn("example.org", d["choices"]["review_valid_link_host"]["label"])
         self.assertEqual(d["link_host_candidate"]["href_host"], "clicks.parent-org.example")
 
         valid_basis = review_feedback.basis(SECRET, d, "review_valid_link_host", actor=actor)
@@ -223,7 +225,7 @@ class MultiDomainTrustPortalPgTests(DecisionFixture, unittest.TestCase):
         with closing(db("dokimasia_cards")) as conn, conn.cursor() as cur:
             cur.execute(
                 "SELECT portal_approve_link_host(%s,%s,%s,%s,%s)",
-                (ident, "robin@example.com", "acme-news.example", "evil.attacker.example", actor),
+                (ident, "robin@example.com", "example.org", "evil.attacker.example", actor),
             )
             self.assertFalse(cur.fetchone()[0])
             conn.commit()
@@ -256,7 +258,7 @@ class MultiDomainTrustPortalPgTests(DecisionFixture, unittest.TestCase):
         self.assertEqual(len(rows), 1)
         entry_id = rows[0][0]
         self.assertEqual((rows[0][1], rows[0][2], rows[0][3], rows[0][5], rows[0][6]),
-                         ("robin@example.com", "acme-news.example", "clicks.parent-org.example", ident, None))
+                         ("robin@example.com", "example.org", "clicks.parent-org.example", ident, None))
         self.assertTrue(rows[0][4].startswith("portal:"))
 
         # Audit + unflag_restore enqueued
@@ -273,7 +275,7 @@ class MultiDomainTrustPortalPgTests(DecisionFixture, unittest.TestCase):
         with closing(db("dokimasia_cards")) as conn, conn.cursor() as cur:
             cur.execute(
                 "SELECT portal_approve_link_host(%s,%s,%s,%s,%s)",
-                (ident, "robin@example.com", "acme-news.example", "clicks.parent-org.example", actor),
+                (ident, "robin@example.com", "example.org", "clicks.parent-org.example", actor),
             )
             self.assertFalse(cur.fetchone()[0])
 
@@ -282,8 +284,8 @@ class MultiDomainTrustPortalPgTests(DecisionFixture, unittest.TestCase):
         try:
             store.mailbox = "robin@example.com"
             active_lh = store.trusted_link_hosts()
-            self.assertIn(("acme-news.example", "clicks.parent-org.example"), active_lh)
-            msg = _newsletter_msg("news@mail.acme-news.example", "https://clicks.parent-org.example/go", "www.acme-news.example")
+            self.assertIn(("example.org", "clicks.parent-org.example"), active_lh)
+            msg = _newsletter_msg("news@mail.example.org", "https://clicks.parent-org.example/go", "www.example.org")
             sig_ok = signals.rule_signals(msg, trusted_link_hosts=active_lh)
             self.assertEqual(sig_ok["floor"], "safe")
             self.assertFalse(sig_ok["hard"])

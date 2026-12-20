@@ -826,6 +826,63 @@ class EvidenceContractTests(unittest.TestCase):
         defaults.update(kw)
         return classify.Verdict(**defaults)
 
+    def test_lowering_codes_match_guard_order_and_translations(self):
+        from dokimasia import flag_investigation, i18n
+        bill = self._verdict(category="bill")
+        payment = {"payment": True}
+        cases = {
+            "elevated_level": dict(report={"first": {"level": 2}}),
+            "hard_signal": dict(sig={"hard": True}),
+            "young_domain": dict(report={"first": {"level": 1}, "rdap_young": True}),
+            "changed_iban": dict(payment={"changed": True}),
+            "invoice_anomaly": dict(bill_warning=True),
+            "unanchored_iban": dict(payment={"accounts": [{"iban": "unknown"}]}),
+            "payment_spam_score": dict(verdict=bill, sig={"rspamd_caught": True}),
+            "payment_attachment_unreadable": dict(verdict=bill, payment={"attachment_coverage": [{"status": "timeout"}]}),
+            "external_payment_link": dict(verdict=bill, links=["https://pay.example.org/payment"]),
+            "credentials_requested": dict(verdict=self._verdict(asks_for={"off_channel": True, "credentials": True})),
+            "personal_data_requested": dict(verdict=self._verdict(asks_for={"personal_data": True})),
+            "off_channel_requested": dict(verdict=self._verdict(asks_for={"off_channel": True})),
+            "manual_payment_request": dict(verdict=self._verdict(payment_kind="manual_payment_request")),
+            "payment_request": dict(verdict=self._verdict(asks_for=payment)),
+            "payment_request_unknown_sender": dict(verdict=self._verdict(category="bill", asks_for=payment)),
+            "public_intel_match": dict(pub_intel={"disposable_sender": True}),
+            "sender_auth_unverified": {},
+        }
+        for lang in ("en", "nl", "de"):
+            self.assertEqual(set(i18n.catalog(lang)["LOWERING_BLOCKERS"]), set(cases))
+        for code, overrides in cases.items():
+            with self.subTest(code=code):
+                args = dict(report={"first": {"level": 1}}, sig={}, payment={}, verdict=self._verdict())
+                args.update(overrides)
+                result = flag_investigation.evaluate_lowering(**args)
+                self.assertEqual(result.blocked_reason, code)
+                self.assertEqual(flag_investigation.ai_lowering_allowed(**args), (False, result.explanation))
+                if code == "credentials_requested":
+                    self.assertEqual(result.explanation, "actief verzoek: credentials, off_channel")
+
+    def test_familiar_sender_pivot_and_unverified_authentication(self):
+        def investigate(asks, **signals):
+            return investigator.verify_evidence_contract(
+                phase1_level=1, phase1_verdict="review", signals=signals,
+                verdict_obj=self._verdict(asks_for=asks), payment={},
+                relation={"in_n": 50, "out_n": 20},
+                inv_result={"verdict": "safe", "confidence": 0.96, "blocked_reason": "untrusted"},
+            )
+
+        auth = {"dkim": "pass", "dmarc": "pass"}
+        routine = investigate({}, auth=auth)
+        self.assertEqual(routine["outcome"], "soft_clear")
+        self.assertIsNone(routine.get("blocked_reason"))
+        pivot = investigate({"credentials": True}, auth=auth)
+        self.assertEqual((pivot["outcome"], pivot["target_level"], pivot["target_action"]),
+                         ("keep_human", 1, "flag_only"))
+        self.assertEqual(pivot["blocked_reason"], "credentials_requested")
+        self.assertEqual(investigate({})["blocked_reason"], "sender_auth_unverified")
+        hard = investigate({"credentials": True}, hard=True)
+        self.assertEqual(hard["reason"], "hard_signal_floor")
+        self.assertIsNone(hard.get("blocked_reason"))
+
     def test_upgrade_allowed_at_high_confidence_never_routes_to_junk(self):
         res = investigator.verify_evidence_contract(
             phase1_level=0,
@@ -837,8 +894,9 @@ class EvidenceContractTests(unittest.TestCase):
         )
         self.assertEqual(res["outcome"], "upgrade")
         self.assertEqual(res["target_level"], 2)
-        self.assertEqual(res["target_action"], "move_review")
-        self.assertEqual(res["target_colour"], "red")
+        self.assertEqual(res["target_action"], "flag_only")
+        self.assertEqual(res["target_colour"], "orange")
+        self.assertEqual(res["upgrade_basis"], "suspicious")
 
         # Low-confidence upgrade is ignored
         res_low = investigator.verify_evidence_contract(
@@ -1025,6 +1083,8 @@ class EvidenceContractTests(unittest.TestCase):
         self.assertEqual(r_refused["outcome"], "keep_human")
         self.assertEqual(r_refused["reason"], "no_deterministic_lowering_contract")
 
+        self.assertEqual(r_refused["blocked_reason"], "payment_request")
+
         # 2. Allowed with Python-verified sent_solicitation_proof
         r_sent = investigator.verify_evidence_contract(
             phase1_level=1,
@@ -1152,7 +1212,9 @@ class RunInvestigationLoopTests(unittest.TestCase):
         self.assertEqual(res["tool_calls"][0]["tool"], "get_passive_domain_intel")
         self.assertEqual(res["contract"]["outcome"], "upgrade")
         self.assertEqual(res["contract"]["target_level"], 2)
-        self.assertEqual(res["contract"]["target_action"], "move_review")
+        self.assertEqual(res["contract"]["target_action"], "flag_only")
+        self.assertEqual(res["contract"]["target_colour"], "orange")
+        self.assertEqual(res["contract"]["upgrade_basis"], "suspicious")
 
     def test_max_steps_cap_forces_final_or_fails_closed(self):
         # Case A: model obeys forced-final prompt after hitting max_steps=2

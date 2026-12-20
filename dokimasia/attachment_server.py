@@ -7,7 +7,7 @@ import socket
 import struct
 import threading
 import time
-from .attachment_channel import MAX_INPUT, MAX_OUTPUT, DEADLINE, SOCKET, receive, send
+from .attachment_channel import MAX_INPUT, MAX_OUTPUT, MAX_DIAGNOSTICS, DEADLINE, SOCKET, V2_KINDS, receive, send
 from .attachment_text import TIMEOUT, extract_sandboxed
 
 
@@ -36,12 +36,17 @@ def serve():
         def handle(conn):
             try:
                 with conn:
-                    deadline = time.monotonic() + DEADLINE
+                    started = time.monotonic()
+                    deadline = started + DEADLINE
                     _, uid, _ = struct.unpack('3i', conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
                     if uid not in (1000, 10001):  # Existing deployment UIDs; no root peers.
                         return
                     payload = receive(conn, MAX_INPUT + 5, deadline)
                     kind, sep, data = payload.partition(b'\n')
+                    v2 = bool(data) and kind in V2_KINDS
+                    if v2:
+                        kind = V2_KINDS[kind]
+                    diagnostics = {}
                     if not sep or kind not in (b'pdf', b'docx', b'xlsx', b'pptx', b'png', b'jpeg', b'svg', b'ics') or len(data) > MAX_INPUT:
                         result = {'status': 'invalid_request'}
                     elif len(data) == 0:
@@ -62,8 +67,12 @@ def serve():
                             finally:
                                 probe_lock.release()
                     else:
-                        lock_wait = max(0.0, deadline - time.monotonic() - 1.0)
-                        if not work_lock.acquire(timeout=lock_wait):
+                        before_lock = time.monotonic()
+                        lock_wait = max(0.0, deadline - before_lock - 1.0)
+                        acquired = work_lock.acquire(timeout=lock_wait)
+                        after_lock = time.monotonic()
+                        exec_ms = 0
+                        if not acquired:
                             result = {'status': 'timeout'}
                         else:
                             try:
@@ -71,16 +80,26 @@ def serve():
                                 if remaining <= 0.5:
                                     result = {'status': 'timeout'}
                                 else:
+                                    before_exec = time.monotonic()
                                     result = extract_sandboxed(
                                         kind.decode('ascii'),
                                         data,
                                         timeout=min(TIMEOUT, remaining),
+                                        **({'diagnostics': diagnostics} if v2 else {}),
                                     )
+                                    exec_ms = int((time.monotonic() - before_exec) * 1000)
                             finally:
                                 work_lock.release()
+                        if v2:
+                            diagnostics.update(lock_wait_ms=int((after_lock - before_lock) * 1000),
+                                               exec_ms=exec_ms, total_ms=int((time.monotonic() - started) * 1000))
                     output = json.dumps(result).encode()
                     if len(output) > MAX_OUTPUT:
                         output = b'{"status":"limit"}'
+                    elif diagnostics:
+                        extra = json.dumps(diagnostics).encode()
+                        if len(extra) <= MAX_DIAGNOSTICS and len(output) + 1 + len(extra) <= MAX_OUTPUT:
+                            output += b'\x1e' + extra
                     send(conn, output, deadline)
             except (OSError, ValueError):
                 pass  # Never log request data or parser output.

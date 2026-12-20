@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from html import escape
 import time
 
-from . import decision_pages as dp, instance as _instance
+from . import decision_pages as dp, diagnostics_pages, instance as _instance
 
 VERDICT_META = {
     'safe': ('Veilig', 'ok'),
@@ -436,7 +436,7 @@ def mail_stream(data: dict, labels, selected: str, *, verdict: str = '', query: 
     return dp.page(title, ''.join(content), wide=True, selected=selected, active_tab='mailstroom')
 
 
-def mail_detail(row: dict, labels, selected: str) -> str:
+def mail_detail(row: dict, labels, selected: str, *, is_operator: bool = False) -> str:
     from . import i18n
     from .i18n.localize import localize_research_text, localize_signal_text
 
@@ -560,7 +560,8 @@ def mail_detail(row: dict, labels, selected: str) -> str:
                          f'<p class="muted">{escape(i18n.t("portal.detail.measured_empty"))}</p></section>')
 
     # 4. Collapsible Audit Drawers (AI Investigator, Sender Profile, Technical Details)
-    drawers = []
+    analysis = row.get('analysis')
+    drawers = [diagnostics_pages.timeline(analysis, show_status=is_operator)]
     inv_drawer = dp._investigator_drawer_html(inv, lang=lang)
     if inv_drawer:
         drawers.append(inv_drawer)
@@ -582,14 +583,11 @@ def mail_detail(row: dict, labels, selected: str) -> str:
     id_prof = row.get('identity_profile')
     if isinstance(id_prof, dict) and id_prof:
         mat_html = _maturity_badge(id_prof.get('maturity_tier'))
-        cnt_txt = i18n.t(
-            'portal.detail.identity_counts',
-            in_n=int(id_prof.get('in_n') or 0),
-            out_n=int(id_prof.get('out_n') or 0),
-        )
+        cnt_txt = i18n.contact_counts(id_prof.get('in_n'), id_prof.get('out_n'))
+        cnt_html = f' <span class="muted">({escape(cnt_txt)})</span>' if cnt_txt else ''
         sender_bits.append(
             f'<dt>{escape(i18n.t("portal.detail.identity_maturity"))}</dt>'
-            f'<dd>{mat_html} <span class="muted">({escape(cnt_txt)})</span></dd>'
+            f'<dd>{mat_html}{cnt_html}</dd>'
         )
         if id_prof.get('display_name_norm'):
             sender_bits.append(
@@ -713,7 +711,8 @@ def mail_detail(row: dict, labels, selected: str) -> str:
 
     title = (row.get('subject') or '').strip() or detail_title
     return dp.page(title, header_html + hero_html + measured_html + audit_html,
-                   selected=selected, active_tab='mailstroom', trail=trail)
+                   selected=selected, active_tab='mailstroom', trail=trail,
+                   diagnostics_script=diagnostics_pages.has_report(analysis))
 
 
 def _sorted_dist_items(raw: dict | None, limit: int = 5) -> list[tuple[str, float]]:
@@ -1085,9 +1084,8 @@ def learning(
             id_bits = []
             if c.get('maturity_tier'):
                 id_bits.append(_maturity_badge(c['maturity_tier']))
-                in_n = int(c.get('cig_in_n') or 0)
-                out_n = int(c.get('cig_out_n') or 0)
-                id_bits.append(f'<small>{in_n}↓/{out_n}↑</small>')
+                if counts := i18n.contact_counts(c.get('cig_in_n'), c.get('cig_out_n')):
+                    id_bits.append(f'<small>{escape(counts)}</small>')
             if c.get('style_samples'):
                 raw_f = str(c.get('style_formality') or 'unknown')
                 st_f = str(i18n.lookup('FORMALITY_LABELS', raw_f, raw_f))
@@ -1642,6 +1640,13 @@ def statistics(data: dict, labels, selected: str) -> str:
         link_hits=int(ocr.get('link_hits') or 0),
         lookalike_hits=int(ocr.get('lookalike_hits') or 0),
     )
+    ocr_gaps = ''
+    if 'timed_out' in ocr or 'budget_exceeded' in ocr:
+        counts = i18n.t(
+            'diagnostics.stats.ocr_gaps', timed_out=int(ocr.get('timed_out') or 0),
+            budget_exceeded=int(ocr.get('budget_exceeded') or 0),
+        )
+        ocr_gaps = f'<li><div class="row"><span>{escape(counts)}</span></div></li>'
     a2a_html = ''
     if a2a_agents:
         a2a_rows = [
@@ -1662,8 +1667,10 @@ def statistics(data: dict, labels, selected: str) -> str:
         f'<li><div class="row"><span>{escape(web_line)}</span></div></li>'
         f'<li><div class="row"><span>{escape(a2a_line)}</span></div></li>'
         f'<li><div class="row"><span>{escape(ocr_line)}</span></div></li>'
-        f'</ul>{a2a_html}</section>'
+        f'{ocr_gaps}</ul>{a2a_html}</section>'
     )
+    if isinstance(tel.get('analysis'), dict):
+        content.append(diagnostics_pages.statistics(tel['analysis']))
 
     # Recent Email-Bombing Floods (#36)
     flood_hist = [r for r in (data.get('flood_history') or ()) if isinstance(r, dict)]
@@ -1859,16 +1866,7 @@ def _investigator_detail_panel(inv: dict | None) -> str:
         return ''
     lang = i18n.active_language()
     outcome_key = inv.get('contract_outcome') or inv.get('job_status') or ''
-    raw_reason = str(inv.get('contract_reason') or '').strip()
-    if raw_reason:
-        reason_lbl = dp._contract_reason_label(raw_reason, lang=lang)
-        reason_html = (
-            f' <span class="muted">({escape(reason_lbl)} · <code>{escape(raw_reason)}</code>)</span>'
-            if reason_lbl != raw_reason.replace('_', ' ')
-            else f' <span class="muted">({escape(raw_reason)})</span>'
-        )
-    else:
-        reason_html = ''
+    reason_html = dp._investigator_reason_html(inv, lang)
     rows: list[str] = [
         f'<dt>{escape(i18n.t("portal.detail.investigator_outcome"))}</dt>'
         f'<dd>{_outcome_badge(outcome_key)}{reason_html}</dd>',
@@ -2157,11 +2155,12 @@ def investigated(
                 + '</ul>'
                 if reasoning else ''
             )
-            detail_n = len(ev_refs[:6]) + len(reasoning[:5])
+            hold_reason = dp._investigator_reason_html(r, lang) if out_key == 'keep_human' else ''
+            detail_n = len(ev_refs[:6]) + len(reasoning[:5]) + bool(hold_reason)
             details_drawer = (
                 f'<details class="row-details"><summary>{escape(i18n.t("portal.investigated.details_drawer", n=detail_n))}</summary>'
-                f'{ev_html}{reasoning_html}</details>'
-                if (ev_html or reasoning_html) else ''
+                f'{hold_reason}{ev_html}{reasoning_html}</details>'
+                if detail_n else ''
             )
             run_items.append(
                 '<li><div class="row">'
@@ -2354,6 +2353,25 @@ def status_dashboard(data: dict, labels, selected: str = '') -> str:
         f'<small>{escape(integ_sub)}</small></div>',
     ]
     content.append('<div class="status-grid">' + ''.join(tiles) + '</div>')
+    content.append(diagnostics_pages.lookup_panel(selected))
+    telemetry = data.get('telemetry')
+    if isinstance(telemetry, dict):
+        state = ('unknown' if telemetry.get('enabled') is None
+                 else 'enabled' if telemetry['enabled'] else 'disabled')
+        summary = [f'<dt>{escape(i18n.t("diagnostics.health.state"))}</dt>'
+                   f'<dd>{escape(i18n.t(f"diagnostics.health.{state}"))}</dd>']
+        if telemetry.get('retention_days') is not None:
+            retained = i18n.t('diagnostics.health.days', n=telemetry['retention_days'])
+            summary.append(f'<dt>{escape(i18n.t("diagnostics.health.retention"))}</dt><dd>{escape(retained)}</dd>')
+        if telemetry.get('dropped') is not None:
+            summary.append(f'<dt>{escape(i18n.t("diagnostics.health.dropped"))}</dt>'
+                           f'<dd>{escape(str(telemetry["dropped"]))}</dd>')
+        cleanup = _iso_or_epoch_stamp(telemetry.get('last_cleanup'))
+        summary.append(f'<dt>{escape(i18n.t("diagnostics.health.cleanup"))}</dt><dd>{cleanup}</dd>')
+        content.append(
+            f'<section class="panel"><h2>{escape(i18n.t("diagnostics.health.heading"))}</h2>'
+            f'<dl class="measured-list">{"".join(summary)}</dl></section>'
+        )
 
     # Stack Containers panel
     if not data.get('cluster_available'):
@@ -2559,6 +2577,13 @@ def status_dashboard(data: dict, labels, selected: str = '') -> str:
         )
 
     return dp.page(title, ''.join(content), wide=True, selected=selected, active_tab='status', show_status=True)
+
+
+def status_case_report(selected: str, reference: str, analysis: dict | None, *, invalid: bool = False) -> str:
+    from . import i18n
+    content = diagnostics_pages.lookup_panel(selected, reference=reference, analysis=analysis, invalid=invalid)
+    return dp.page(i18n.t('status.title'), content, wide=True, selected=selected, active_tab='status',
+                   show_status=True, diagnostics_script=diagnostics_pages.has_report(analysis))
 
 
 def _auto_update_badge(status: str | None) -> str:

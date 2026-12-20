@@ -382,6 +382,25 @@ class Phase3PortalPgTests(DecisionFixture, unittest.TestCase):
                         cur.execute(f"SELECT count(*) FROM {raw_tbl}")
                 conn.rollback()
 
+    def test_blocker_read_paths_preserve_history_and_mailbox_scope(self):
+        job = self._seed_run(mailbox=ALICE_MB, uid=101, outcome="keep_human")
+        self._seed_run(mailbox=BOB_MB, uid=201, outcome="keep_human")
+        # A repeat migration must preserve grants and leave existing traces unset.
+        with self.admin.cursor() as cur:
+            cur.execute((ROOT / "deploy/sql/008-investigator-blocked-reason.sql").read_text())
+        self.query("UPDATE dokimasia.investigator_trace SET blocked_reason='sender_auth_unverified', "
+                   "contract_reason='no_deterministic_lowering_contract' WHERE job_id=%s", (job,))
+        with closing(db("dokimasia_cards")) as conn:
+            alice = portal_read.investigated_overview(conn, ["alice"])
+            bob = portal_read.investigated_overview(conn, ["bob"])
+            with conn.cursor(cursor_factory=portal_read.RealDictCursor) as cur:
+                detail = portal_read.investigator_run_for_mail(cur, ALICE_MB, 17, 101)
+        html = portal_pages.investigated(alice, ["alice"], "", subtab="ai", csrf_token="token", writable=False)
+        self.assertIn("<code>sender_auth_unverified</code>", html)
+        self.assertEqual(detail["blocked_reason"], "sender_auth_unverified")
+        self.assertEqual([r["blocked_reason"] for r in alice["runs"]], ["sender_auth_unverified"])
+        self.assertEqual([r["blocked_reason"] for r in bob["runs"]], [None])
+
     def test_investigated_overview_strict_acl_scoping_and_filtering(self):
         job_a = self._seed_run(mailbox=ALICE_MB, uid=101, outcome="iban_verified_clear", subject="Alice invoice")
         self._seed_run(mailbox=ALICE_MB, uid=102, outcome="upgrade", verdict="suspicious", subject="Alice suspicious", pivot=True)

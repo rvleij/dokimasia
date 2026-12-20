@@ -1,4 +1,5 @@
 """Bounded local Unix stream protocol; no filenames, disk payloads or network."""
+from contextvars import ContextVar
 import json
 import os
 import re
@@ -13,6 +14,8 @@ MAX_OCR_TEXT = 8_000
 MAX_OCR_HOSTS = 10
 DEADLINE = 25
 SOCKET = '/run/dokimasia-extractor/extractor.sock'
+MAX_DIAGNOSTICS = 1024
+telemetry_callback = ContextVar('attachment_telemetry_callback', default=None)
 
 
 def read_exact(sock, count, deadline):
@@ -44,6 +47,10 @@ def send(sock, payload, deadline):
 
 
 ALLOWED_KINDS = ('pdf', 'docx', 'xlsx', 'pptx', 'png', 'jpeg', 'svg', 'ics')
+# Uppercase aliases explicitly request v2 without increasing the input frame.
+# A v1 peer rejects them before invoking the sandbox.
+V2_KINDS = {kind.upper().encode('ascii'): kind.encode('ascii') for kind in ALLOWED_KINDS}
+OCR_FAILURES = ('timeout', 'cpu_limit', 'rc_nonzero', 'no_binary', 'oversized', 'render_err')
 
 
 _RESULT_FIELDS = {
@@ -111,7 +118,98 @@ def decode_result(raw: bytes) -> dict:
     return result
 
 
-def extract_external(kind, data, *, deadline=None):
+def _bounded(value, maximum, minimum=0):
+    return type(value) is int and minimum <= value <= maximum
+
+
+def _valid_page(page):
+    required = {'page_no', 'render_ms', 'ocr_ms', 'ocr_chars', 'outcome'}
+    if not isinstance(page, dict) or not required <= page.keys() <= required | {'width', 'height', 'ocr_langs'}:
+        return False
+    if not (_bounded(page['page_no'], 2, 1) and _bounded(page['ocr_chars'], MAX_OCR_TEXT)
+            and _bounded(page['render_ms'], DEADLINE * 1000) and _bounded(page['ocr_ms'], DEADLINE * 1000)
+            and page['outcome'] in ('ok', 'no_text', *OCR_FAILURES)):
+        return False
+    if 'width' in page or 'height' in page:
+        if not (_bounded(page.get('width'), 4096, 1) and _bounded(page.get('height'), 4096, 1)):
+            return False
+    if 'ocr_langs' in page:
+        langs = page['ocr_langs']
+        if not isinstance(langs, str) or len(langs) > 11:
+            return False
+        parts = langs.split('+')
+        if len(parts) != len(set(parts)) or not set(parts) <= {'eng', 'nld', 'deu'}:
+            return False
+    return bool(page['ocr_chars']) == (page['outcome'] == 'ok')
+
+
+def _valid_diagnostics(data, *, from_server):
+    if not isinstance(data, dict):
+        return False
+    timing = {'lock_wait_ms', 'exec_ms', 'total_ms'} if from_server else set()
+    if not all(_bounded(data.get(k), DEADLINE * 1000) for k in timing):
+        return False
+    if from_server and data.keys() == timing:  # no worker reply, e.g. lock timeout
+        return True
+    if data.keys() != timing | {'pages', 'qr_failed', 'links_failed'}:
+        return False
+    pages = data['pages']
+    return (type(data['qr_failed']) is bool and type(data['links_failed']) is bool
+            and isinstance(pages, list) and len(pages) <= 2 and all(_valid_page(p) for p in pages)
+            and (len(pages) < 2 or pages[0]['page_no'] < pages[1]['page_no']))
+
+
+def decode_frame(raw, diagnostics, *, from_server=False):
+    """Keep the original result schema independent from optional numeric diagnostics.
+
+    ASCII RS cannot occur unescaped inside a JSON string. Each record gets its
+    own duplicate-key checks. A bad second record cannot suppress a valid first.
+    """
+    if len(raw) > MAX_OUTPUT:
+        return {'status': 'limit'}
+    body, _, extra = raw.partition(b'\x1e')
+    result = decode_result(body)
+    if diagnostics is not None and 0 < len(extra) <= MAX_DIAGNOSTICS and result['status'] != 'invalid_output':
+        try:
+            data = json.loads(extra, object_pairs_hook=_unique_fields)
+            if _valid_diagnostics(data, from_server=from_server):
+                diagnostics.update(data)
+        except (ValueError, RecursionError):
+            pass
+    return result
+
+
+def report_attachment(number, kind, status, duration_ms=0, *, diagnostics=None, **metrics):
+    """Client-side only. Never pass a request, result, filename or exception to the recorder."""
+    callback = telemetry_callback.get()
+    if callback is None:
+        return
+    try:
+        pages = []
+        if diagnostics:
+            for key in ('lock_wait_ms', 'exec_ms', 'total_ms', 'qr_failed', 'links_failed'):
+                if key in diagnostics:
+                    metrics[key] = diagnostics[key]
+            if 'pages' in diagnostics:
+                pages = diagnostics['pages']
+                metrics.update(ocr_attempted=bool(pages), ocr_pages=len(pages),
+                               ocr_timed_out=any(p['outcome'] == 'timeout' for p in pages),
+                               ocr_ms=sum(p['ocr_ms'] for p in pages))
+                for page in pages:
+                    if page['outcome'] in OCR_FAILURES:
+                        metrics.setdefault('ocr_fail_reason', page['outcome'])
+                    if 'ocr_langs' in page:
+                        metrics.setdefault('ocr_langs', page['ocr_langs'])
+        callback('attachment', status, duration_ms, attachment_no=number, kind=kind, **metrics)
+        for page in pages:
+            fields = {k: v for k, v in page.items() if k != 'outcome'}
+            callback('ocr_page', page['outcome'], page['render_ms'] + page['ocr_ms'],
+                     attachment_no=number, **fields)
+    except Exception:
+        pass  # Diagnostics must not change coverage or verdicts.
+
+
+def extract_external(kind, data, *, deadline=None, diagnostics=None):
     if kind not in ALLOWED_KINDS or len(data) > MAX_INPUT:
         return {'status': 'limit'}
     now = time.monotonic()
@@ -119,11 +217,23 @@ def extract_external(kind, data, *, deadline=None):
     if deadline <= now:
         return {'status': 'timeout'}
     try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-            sock.settimeout(deadline - now)
-            sock.connect(os.environ.get('DOKIMASIA_EXTRACTOR_SOCKET', SOCKET))
-            send(sock, kind.encode('ascii') + b'\n' + data, deadline)
-            return decode_result(receive(sock, MAX_OUTPUT, deadline))
+        request = kind.encode('ascii')
+        versions = (request.upper(), request) if diagnostics is not None and data else (request,)
+        for wire_kind in versions:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return {'status': 'timeout'}
+                sock.settimeout(remaining)
+                sock.connect(os.environ.get('DOKIMASIA_EXTRACTOR_SOCKET', SOCKET))
+                send(sock, wire_kind + b'\n' + data, deadline)
+                raw = receive(sock, MAX_OUTPUT, deadline)
+            if wire_kind == request:
+                return decode_result(raw)
+            result = decode_frame(raw, diagnostics, from_server=True)
+            if result != {'status': 'invalid_request'} or b'\x1e' in raw:
+                return result
+            # Only an explicit v1 refusal retries, sharing the initial deadline.
     except TimeoutError:
         return {'status': 'timeout'}
     except (OSError, ValueError):

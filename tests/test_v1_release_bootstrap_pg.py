@@ -239,6 +239,30 @@ class MigrateBaselinePgTests(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_upgrade_preserves_existing_investigator_trace(self):
+        self._reset_schema()
+        with tempfile.TemporaryDirectory() as td:
+            for migration in store.discover_migrations():
+                if migration["version"] <= 7:
+                    (Path(td) / migration["name"]).write_bytes(Path(migration["path"]).read_bytes())
+            migrate.run_migrate(_admin_dsn(), sql_dir=Path(td), allow_nologin_cards=True)
+        conn = psycopg2.connect(_admin_dsn())
+        try:
+            with conn.cursor() as cur:
+                cur.execute("""WITH job AS (
+                    INSERT INTO dokimasia.investigator_job(mailbox,uidvalidity,uid,phase1_level,phase1_verdict)
+                    VALUES ('test@example.org',1,1,1,'review') RETURNING job_id,mailbox
+                ) INSERT INTO dokimasia.investigator_trace(job_id,mailbox,verdict,contract_outcome,contract_reason)
+                  SELECT job_id,mailbox,'safe','keep_human','no_deterministic_lowering_contract' FROM job""")
+            conn.commit()
+            result = migrate.run_migrate(_admin_dsn(), allow_nologin_cards=True)
+            self.assertIn(8, result["migration"]["applied"])
+            with conn.cursor() as cur:
+                cur.execute("SELECT contract_reason, blocked_reason FROM dokimasia.portal_investigator_runs")
+                self.assertEqual(cur.fetchall(), [("no_deterministic_lowering_contract", None)])
+        finally:
+            conn.close()
+
     def test_fresh_migrate_is_idempotent_and_verifies_cleanly(self):
         self._reset_schema()
         res1 = migrate.run_migrate(
@@ -247,8 +271,8 @@ class MigrateBaselinePgTests(unittest.TestCase):
             allow_nologin_cards=True,
         )
         self.assertTrue(res1["ok"])
-        self.assertEqual(res1["migration"]["applied"], [1, 2, 3, 4, 5, 6, 7])
-        self.assertEqual(res1["migration"]["current_version"], 7)
+        self.assertEqual(res1["migration"]["applied"], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+        self.assertEqual(res1["migration"]["current_version"], 10)
         self.assertEqual(res1["migration"]["phase"], "post-017")
 
         # Verify read-only check passes and fresh defaults are active + UTC
@@ -320,7 +344,7 @@ class MigrateBaselinePgTests(unittest.TestCase):
         self.assertTrue(adopted["ok"])
         self.assertEqual(adopted["adopted"]["status"], "adopted")
         self.assertEqual(adopted["adopted"]["version"], 1)
-        self.assertEqual(adopted["migration"]["current_version"], 7)
+        self.assertEqual(adopted["migration"]["current_version"], 10)
 
         # Subsequent verify passes cleanly and re-running adopt is idempotent
         v_after = migrate.run_migrate(_admin_dsn(), verify_only=True)

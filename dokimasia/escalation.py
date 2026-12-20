@@ -44,7 +44,7 @@ from .baseline import DORMANT_DAYS, human_trusted, own_domain_status, raising_de
 from .classify import CATEGORIES
 from .features import _words, bulk_reason
 from .signals import DEV_TEXTS
-from . import policy
+from . import decision_trace as trace, policy
 
 
 def _clean_claimed_org(verdict) -> str:
@@ -220,7 +220,8 @@ def _relation_counts(relation: dict | None) -> tuple[int, int, int]:
     return int(relation.get("in_n") or 0), int(relation.get("out_n") or 0), in_junk
 
 
-def _has_external_payment_link(links, sender_domain: str, link_history=None, *, body: str = "") -> bool:
+def _has_external_payment_link(links, sender_domain: str, link_history=None, *, body: str = "",
+                               exact_history: bool = False) -> bool:
     """True when an email carries an external, shortener, or unparseable payment link outside known hosts."""
     from .features import SHORTENERS, extract_plain_urls, safe_urlparse
     from .public_suffix import registrable_domain as tenant_domain
@@ -231,7 +232,7 @@ def _has_external_payment_link(links, sender_domain: str, link_history=None, *, 
 
     own_td = tenant_domain(sender_domain or "")
     known_hosts = {str(h).strip().lower() for h in (link_history or ()) if h}
-    known_tds = {td for h in known_hosts if (td := tenant_domain(h))}
+    known_tds = set() if exact_history else {td for h in known_hosts if (td := tenant_domain(h))}
     candidates = list(links or ()) + body_urls
     for link in candidates:
         if isinstance(link, dict):
@@ -263,6 +264,14 @@ def _has_external_payment_link(links, sender_domain: str, link_history=None, *, 
     return False
 
 
+def _routine_confidence_low(verdict, check):
+    confidence = float(getattr(verdict, "confidence", 0.0) or 0.0)
+    low = confidence < 0.85
+    trace.check(check, "triggered" if low else "no_match", "low_confidence" if low else "confidence_met",
+                confidence=confidence, threshold=0.85, comparison="lt", met=low)
+    return low
+
+
 def routine_established_payment(*, signals: dict, verdict, payment: dict | None,
                                 relation: dict | None,
                                 domain_relation: dict | None = None,
@@ -277,7 +286,7 @@ def routine_established_payment(*, signals: dict, verdict, payment: dict | None,
     unreadable attachments, or external unhistorised payment links.
     """
     if (getattr(verdict, "verdict", None) != "safe"
-            or float(getattr(verdict, "confidence", 0.0) or 0.0) < 0.85
+            or _routine_confidence_low(verdict, "payment_confidence")
             or getattr(verdict, "category", None) != "bill"):
         return False
 
@@ -378,7 +387,7 @@ def routine_newsletter_paid_service(*, signals: dict, verdict,
     """
     sender_facts = facts or signals.get("facts") or {}
     if (getattr(verdict, "verdict", None) != "safe"
-            or float(getattr(verdict, "confidence", 0.0) or 0.0) < 0.85
+            or _routine_confidence_low(verdict, "offer_confidence")
             or getattr(verdict, "category", None) != "newsletter"
             or not (signals.get("bulk") or sender_facts.get("bulk"))):
         return False
@@ -520,6 +529,7 @@ def assess_contact(*, signals: dict, verdict, body: str, links, attachments,
     for soft_paid in ('paid_service', 'third_party_referral'):
         if soft_paid in intent and signals.get('trusted_bill'):
             # An existing bill relation may pitch extra work; that is not an unexpected ask.
+            trace.check("routine_offer", "suppressed", "trusted_biller")
             intent.remove(soft_paid)
     pay = payment if payment is not None else (signals.get('payment') or {})
     routine_payment = False
@@ -536,12 +546,15 @@ def assess_contact(*, signals: dict, verdict, body: str, links, attachments,
         body=body,
     ):
         routine_payment = True
+        trace.check("routine_payment", "suppressed", "routine_billing")
         if 'payment' in intent:
             intent.remove('payment')
         if pay.get('accounts'):
             routine_payment_note = 'routinematige factuur/incasso van bekende afzender (betaalanker geverifieerd)'
         else:
             routine_payment_note = 'routinematige factuur/incasso van bekende afzender (geen IBAN in bericht)'
+    elif verdict.category == 'bill':
+        trace.check("routine_payment", "no_match", "criteria_not_met")
     routine_paid_service = False
     if 'paid_service' in intent and routine_newsletter_paid_service(
         signals=signals,
@@ -556,18 +569,28 @@ def assess_contact(*, signals: dict, verdict, body: str, links, attachments,
         body=body,
     ):
         routine_paid_service = True
+        trace.check("routine_offer", "suppressed", "routine_newsletter")
         intent.remove('paid_service')
     severer = [key for key in intent if key not in ('paid_service', 'third_party_referral', 'off_channel')]
     first = bool(signals.get('new_sender'))
-    low_conf_or_invalid = verdict.confidence < .60 or verdict.category not in CATEGORIES
+    low_confidence = verdict.confidence < .60
+    low_conf_or_invalid = low_confidence or verdict.category not in CATEGORIES
+    trace.check("model_confidence", "triggered" if low_confidence else "no_match",
+                "low_confidence" if low_confidence else "confidence_met",
+                confidence=verdict.confidence, comparison="lt", threshold=.60, met=low_confidence)
     # Unknown category ('other') alone is context, NOT a reason to flag when the model is confident
     # it is safe and there are no active asks or cold-contact links/attachments.
     has_link = bool(links) or ('http://' in (body or '').lower() or 'https://' in (body or '').lower())
+    other_low = verdict.category == 'other' and verdict.verdict == 'safe' and verdict.confidence < .80
+    if verdict.category == 'other' and verdict.verdict == 'safe':
+        trace.check("other_confidence", "triggered" if other_low else "no_match",
+                    "low_confidence" if other_low else "confidence_met",
+                    confidence=verdict.confidence, comparison="lt", threshold=.80, met=other_low)
     other_uncertain = (
         verdict.category == 'other'
         and (
             verdict.verdict != 'safe'
-            or verdict.confidence < .80
+            or other_low
             or bool(intent)
             or (first and (has_link or bool(attachments)))
         )
@@ -589,25 +612,33 @@ def assess_contact(*, signals: dict, verdict, body: str, links, attachments,
     evidence = []
     asked = [key for key in severer if key != 'attachment_open']
     if asked:
+        trace.check("contact_evidence", "triggered", "sensitive_request")
         evidence.append('vraagt om: ' + ', '.join(labels[key] for key in asked))
     if 'paid_service' in intent:
+        trace.check("contact_evidence", "triggered", "paid_service")
         evidence.append('prijst een betaalde dienst aan (geen betaalopdracht, geen rekeningnummer)')
     if 'third_party_referral' in intent:
+        trace.check("contact_evidence", "triggered", "referral")
         evidence.append('verwijst door naar een externe dienst of specialist')
     if 'off_channel' in intent and not routine:
+        trace.check("contact_evidence", "triggered", "off_channel")
         evidence.append('vraagt om overstap naar een ander communicatiekanaal')
     claimed_org = _clean_claimed_org(verdict)
     sender_facts = facts or signals.get('facts') or {}
     freemail_org_claim = bool(claimed_org and sender_facts.get('freemail') and not routine
                               and (signals.get('first_contact') or signals.get('new_sender')))
     if freemail_org_claim:
+        trace.check("contact_evidence", "triggered", "freemail_claim")
         evidence.append(f"claimt organisatie '{claimed_org}' vanaf vrije mail")
     sender_brand_fit = str(getattr(verdict, 'sender_brand_fit', 'unknown') or 'unknown').strip().lower()
     auth = signals.get('auth') or {}
     is_local_or_own = bool(signals.get('own_auth') or auth.get('local_submission') or auth.get('local_mta_injected'))
     rel_kind = (relation or {}).get('kind') if isinstance(relation, dict) else None
     rel_source = (relation or {}).get('kind_source') if isinstance(relation, dict) else None
-    is_trusted = bool(human_trusted(rel_kind, rel_source) or signals.get('trusted_bill'))
+    trusted_override = human_trusted(rel_kind, rel_source)
+    is_trusted = bool(trusted_override or signals.get('trusted_bill'))
+    trace.check("contact_trust", "triggered" if is_trusted else "no_match",
+                "human_trusted" if trusted_override else "trusted_biller" if is_trusted else "not_trusted")
     in_n, out_n, in_junk = _relation_counts(relation)
     hist_in = int(signals.get('history_hits') or 0)
     hist_out = int(signals.get('sent_to') or 0)
@@ -638,18 +669,25 @@ def assess_contact(*, signals: dict, verdict, body: str, links, attachments,
         and 'brand_mismatch' not in existing_codes
     )
     if ai_brand_mismatch:
+        trace.check("contact_brand", "triggered", "brand_conflict")
         if claimed_org:
             evidence.append(f"afzenderdomein past niet bij geclaimd merk '{claimed_org}'")
         else:
             evidence.append("afzenderdomein past niet bij geclaimd merk")
+    elif sender_brand_fit == 'mismatch':
+        trace.check("contact_brand", "suppressed", "criteria_not_met")
     if uncertain:
+        trace.check("contact_evidence", "triggered", "model_uncertain")
         evidence.append('te weinig data: categorie onbekend of model onvoldoende zeker')
     campaign_repeat = int(signals.get('campaign_prior') or 0) >= 1
     role_campaign = (campaign_repeat and verdict.category == 'recruiter'
                      and str(signals.get('campaign_fingerprint') or '').startswith('roleword'))
     if role_campaign:
+        trace.check("contact_evidence", "triggered", "repeat_campaign")
         evidence.append(f"herhaalde wervingscampagne: {int(signals['campaign_prior'])} eerdere mail(s) "
                         f"met dezelfde campagnereferentie en hetzelfde rolwoord-adres")
+    if not evidence:
+        trace.check("contact_evidence", "no_match", "no_contact_evidence")
     out = dict(kind=kind, first_contact=first,
                weight={'B': 'small', 'C': 'review'}.get(kind, 'none') if first else 'none',
                intent=intent, campaign_repeat=campaign_repeat,
@@ -691,9 +729,14 @@ def contact_decision(verdict, signals: dict, assessment: dict) -> tuple[dict, po
             from .decision_explanation import add_raise
             add_raise(sig, 'safe', 'review', evidence)
             sig['floor'] = 'review'
+        trace.transition("contact_floor", "contact_evidence", before=policy.ORDER.get(signals["floor"]),
+                         after=policy.ORDER.get(sig["floor"]), floor=sig["floor"])
     # Explicitly novelty-only model opinions are not independent evidence,
     # including on the otherwise identical known-history counterfactual.
     effective = replace(verdict, verdict='safe', reasons=[]) if verdict.novelty_only else verdict
+    if verdict.novelty_only:
+        trace.check("model_novelty", "suppressed", "novelty_only", verdict=verdict.verdict,
+                    confidence=verdict.confidence, before=policy.ORDER.get(verdict.verdict), after=0)
     decision = policy.decide(effective, sig)
     if decision.level:
         decision.reasons = list(dict.fromkeys([*sig['hard_hits'], *evidence, *decision.reasons]))
@@ -736,23 +779,29 @@ def should_escalate(*, msg, facts: dict, verdict, auth: dict, history_hits: int,
     category) keep applying to every path, including the dev gate.
     """
     if not cfg.enabled:
+        trace.check("escalation", "skipped", "disabled")
         return False, ["escalatie staat uit"]
     from_addr = (facts.get("from_addr") or "").strip().lower()
     if not from_addr:
+        trace.check("escalation", "insufficient_evidence", "sender_missing")
         return False, ["geen afzender"]
     # The infrastructure bypass is enforced before this call in process_uid.
     # All other relationship/category/own-domain gates cannot approve a payment account.
     if payment and payment.get('changed'):
+        trace.check("escalation", "triggered", "payment_changed", baseline="changed")
         return True, ['IBAN-afwijking: ' + payment['explanation']]
     # Authenticated own domain: no dossier (structurally not wanted). The floor
     # is a separate question and is not decided here. An unauthenticated claim
     # of our address is not this — same predicate signals.py calls.
     if own_domain_status(from_addr, own_domain, auth) == "authenticated":
+        trace.check("escalation", "suppressed", "authenticated_domain")
         return False, ["eigen domein"]
     if from_addr in {a.strip().lower() for a in trusted if a.strip()}:
+        trace.check("escalation", "suppressed", "trusted_sender")
         return False, []
     # Our own infrastructure already has a structural exemption; escalation must not undo it.
     if auth.get("local_submission") or auth.get("local_mta_injected"):
+        trace.check("escalation", "suppressed", "local_infrastructure")
         return False, ["eigen infrastructuur"]
 
     rel_kind = (relation or {}).get("kind") if relation is not None else None
@@ -761,6 +810,7 @@ def should_escalate(*, msg, facts: dict, verdict, auth: dict, history_hits: int,
         # The thin-relation gate is satisfied by the recorded override, and the
         # dev gate stays shut (raising_devs returns () for the same pair).
         # Hard signals are not decided here.
+        trace.check("escalation", "suppressed", "human_trusted")
         return False, ["menselijke keuze: vertrouwd — afwijkingen stil vanaf nu"]
 
     # --- condition 1: is there a relationship? -----------------------------------
@@ -770,6 +820,7 @@ def should_escalate(*, msg, facts: dict, verdict, auth: dict, history_hits: int,
         # Exactly the pre-baseline trigger: prior contact in either direction means a
         # relationship, and a relationship means no dossier.
         if history_hits or sent_to:
+            trace.check("escalation", "suppressed", "history_present")
             return False, []
     else:
         in_n = int(relation.get("in_n") or 0)
@@ -782,16 +833,20 @@ def should_escalate(*, msg, facts: dict, verdict, auth: dict, history_hits: int,
             raising = raising_devs(dev, relation, kind=rel_kind, kind_source=rel_source)
             if not raising:
                 if in_n + out_n < 2:
+                    trace.check("escalation", "insufficient_evidence", "baseline_insufficient", baseline="insufficient")
                     return False, [f"relatie te dun voor de afwijkingstoets "
                                    f"({in_n} in / {out_n} uit) — pas bij een tweede mail"]
+                trace.check("escalation", "no_match", "active_relation", baseline="established")
                 return False, [f"bekende actieve relatie: {in_n} in / {out_n} uit, geen afwijking"]
             # An established contact whose mail deviates: keep going — the dev gate below
             # decides after the shared sanity gates.
 
     bulk = bulk_reason(msg)
     if bulk:
+        trace.check("escalation", "suppressed", "bulk_mail")
         return False, [f"bulkmail ({bulk})"]
     if getattr(verdict, "category", "") in ("newsletter", "notification"):
+        trace.check("escalation", "suppressed", "routine_category")
         return False, [f"categorie {verdict.category}"]
 
     # --- the dev gate (Fase D1; policy owned by baseline.raising_devs since Fase G) ----
@@ -805,6 +860,7 @@ def should_escalate(*, msg, facts: dict, verdict, auth: dict, history_hits: int,
                                           attachments=attachments)
         if wants:
             reasons.extend(channel)
+        trace.check("escalation", "triggered", "relation_changed", baseline="changed")
         return True, reasons
 
     score, personal = personal_signals(facts=facts, body=body,
@@ -818,6 +874,7 @@ def should_escalate(*, msg, facts: dict, verdict, auth: dict, history_hits: int,
     if score == 0 and not referral_pitch and not freemail_org:
         # Generic advertising and mass marketing land here, and must: phase 0 measured that
         # spending a dossier on them is the failure mode of a category-based trigger.
+        trace.check("escalation", "no_match", "not_personal")
         return False, ["geen persoonlijke benadering"]
     extra_reasons: list[str] = []
     if referral_pitch:
@@ -827,5 +884,8 @@ def should_escalate(*, msg, facts: dict, verdict, auth: dict, history_hits: int,
     wants, channel = channel_signals(verdict=verdict, body=body, links=links,
                                       attachments=attachments)
     if not wants and not extra_reasons:
+        trace.check("escalation", "no_match", "no_request")
         return False, ["vraagt niets en opent geen kanaal"]
+    trace.check("escalation", "triggered",
+                "referral" if referral_pitch else "freemail_claim" if freemail_org else "personal_request")
     return True, personal + extra_reasons + channel

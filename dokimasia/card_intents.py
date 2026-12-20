@@ -23,6 +23,7 @@ import time
 import psycopg2
 import psycopg2.extras
 
+from . import telemetry
 from .actions import is_forbidden_folder, is_trash_folder
 from .features import registrable_domain
 
@@ -79,18 +80,31 @@ def apply_pending(
         return out
     for row in rows:
         try:
-            outcome = _apply_one(
-                conn,
-                box,
-                row,
-                junk_folder or "Junk",
-                review_folder=review_folder,
-                thunderbird_labels=thunderbird_labels,
-                store=store,
-                cfg=cfg,
-                investigator_wake=investigator_wake,
-                enqueue_investigator=enqueue_investigator,
-            )
+            # Legacy clicks can lack a delivery key. Never infer one from mail headers.
+            validity, uid = row.get("uidvalidity"), row.get("uid")
+            attempt = int(row.get("attempts") or 0) + 1
+            with telemetry.run(
+                conn, mailbox, validity, uid, kind="card_intent", trigger="human",
+                attempt=attempt, enabled=bool(validity and uid), card_link=row.get("card_link"),
+            ) as run:
+                if attempt == 1 and isinstance(row.get("queue_ms"), int):
+                    telemetry.event("queue_wait", "ok", max(0, row["queue_ms"]))
+                with telemetry.span("card_intent", intent=row["action"]) as step:
+                    outcome = _apply_one(
+                        conn,
+                        box,
+                        row,
+                        junk_folder or "Junk",
+                        review_folder=review_folder,
+                        thunderbird_labels=thunderbird_labels,
+                        store=store,
+                        cfg=cfg,
+                        investigator_wake=investigator_wake,
+                        enqueue_investigator=enqueue_investigator,
+                    )
+                    retry = outcome == "failed" and attempt < MAX_ATTEMPTS
+                    step.finish(outcome, intent=row["action"], retry=retry, attempt=attempt)
+                run.finish("retry" if retry else outcome)
         except _Unreachable as exc:
             log.warning("card intents: mailbox unreachable (%s); retry next cycle",
                         type(exc.__cause__ or exc).__name__)
@@ -146,10 +160,12 @@ def _reachable(box) -> bool:
 
 
 def _pending(conn, mailbox: str) -> list[dict]:
+    # Optional key lookup also drains pre-010 queues without a schema probe.
     sql_pg = (
-        "SELECT nonce, action, mailbox, addr, mid, source_folder, uid, "
-        "uidvalidity, attempts FROM card_action "
-        "WHERE mailbox=%s AND action IN ('junk','hold','unflag_restore','deep_investigate') "
+        "SELECT nonce, action, mailbox, addr, mid, source_folder, uid, uidvalidity, attempts, "
+        "to_jsonb(card_action)->>'card_link' AS card_link, "
+        "(EXTRACT(EPOCH FROM (now() - used_at)) * 1000)::bigint AS queue_ms "
+        "FROM card_action WHERE mailbox=%s AND action IN ('junk','hold','unflag_restore','deep_investigate') "
         "AND applied_at IS NULL AND result='wacht' AND attempts < %s ORDER BY used_at")
     sql_sq = (
         "SELECT nonce, action, mailbox, addr, mid, source_folder, uid, "
@@ -203,6 +219,11 @@ def _apply_one(
         )
         if pg:
             conn.commit()
+            if "queued_job_id" in locked:
+                try:
+                    telemetry.bind_job(locked["queued_job_id"])
+                except Exception:
+                    log.warning("card intent: job telemetry unavailable")
         else:
             conn.execute("COMMIT")
         return outcome
@@ -348,7 +369,10 @@ def _junk(conn, box, row: dict, source: str, junk: str, *, review_folder: str = 
         return _skip(conn, row, "gone")
     if in_junk:
         box.select(source, readonly=False)
-        if not box.safe_expunge(in_source[0]):
+        with telemetry.span("expunge_verify") as step:
+            expunged = box.safe_expunge(in_source[0])
+            step.finish("ok" if expunged else "uncertain", verified=bool(expunged))
+        if not expunged:
             return _fail(conn, row, "expunge_refused")
         _block(conn, row)
         _stamp(conn, row, "junked")
@@ -356,7 +380,13 @@ def _junk(conn, box, row: dict, source: str, junk: str, *, review_folder: str = 
                  in_source[0], junk)
         return "applied"
     from .card_effects import move_to_junk
-    effect = move_to_junk(box, message_id=mid, source_folder=source, junk_folder=junk)
+    with telemetry.span("mailbox_action", intent="junk") as step:
+        effect = move_to_junk(box, message_id=mid, source_folder=source, junk_folder=junk)
+        moved = bool(effect.get("moved"))
+        status = "applied" if moved else "no_effect"
+        if effect.get("reason") in ("copy_unverified", "expunge_refused", "move_failed"):
+            status = "uncertain"
+        step.finish(status, intent="junk", moved=moved, verified=moved)
     if not effect.get("moved"):
         reason = effect.get("reason") or "move_failed"
         if reason in {"not_found", "refused_trash", "already_there"}:
@@ -374,7 +404,10 @@ def _hold(conn, box, row: dict, source: str) -> str:
     mid = (row.get("mid") or "").strip()
     if not mid and not (row.get("uid") and row.get("uidvalidity")):
         return _skip(conn, row, "no_target")
-    effect = flag_hold(box, message_id=mid, source_folder=source)
+    with telemetry.span("mailbox_action", intent="hold") as step:
+        effect = flag_hold(box, message_id=mid, source_folder=source)
+        flagged = bool(effect.get("flagged"))
+        step.finish("applied" if flagged else "no_effect", intent="hold", flagged=flagged)
     reason = effect.get("reason") or ""
     if reason in {"not_found", "refused_trash"} or (not effect.get("flagged") and reason == "not_found"):
         return _skip(conn, row, "gone" if reason == "not_found" else reason)
@@ -679,16 +712,21 @@ def _unflag_restore(
             uidvalidity=row.get("uidvalidity"),
         )
 
-    res = guarded_restore_and_unflag(
-        box,
-        uid,
-        mid,
-        found_folder,
-        thunderbird_labels=thunderbird_labels,
-        ledger_owned=ledger_owned,
-        opts=opts,
-        mark_checked_after_clear=mark_after,
-    )
+    with telemetry.span("mailbox_action", intent="unflag_restore") as step:
+        res = guarded_restore_and_unflag(
+            box,
+            uid,
+            mid,
+            found_folder,
+            thunderbird_labels=thunderbird_labels,
+            ledger_owned=ledger_owned,
+            opts=opts,
+            mark_checked_after_clear=mark_after,
+        )
+        status = "applied" if res.get("restored") or res.get("unflagged") else "no_effect"
+        if res.get("reason") in ("copy_unverified", "expunge_unverified"):
+            status = "uncertain"
+        step.finish(status, intent="unflag_restore", moved=bool(res.get("restored")))
     if res.get("restored"):
         _stamp(conn, row, "restored_unflagged" if res.get("unflagged") else "restored")
         log.info("card intent applied action=unflag_restore uid=%s from=%s to=INBOX unflagged=%s",
@@ -862,8 +900,9 @@ def _deep_investigate(
     """Enqueue an on-demand AI Investigator job requested by a human in the portal."""
     if not _is_pg(conn) or store is None or enqueue_investigator is None:
         return _skip(conn, row, "investigator_unavailable")
-    from . import actions, features
-    from .classify import Verdict
+    from hashlib import sha256
+    from . import actions, features, investigation_evidence as evidence
+    from .classify import PAYMENT_KINDS, Verdict
     from .policy import Decision
 
     mailbox = str(row.get("mailbox") or "").strip().lower()
@@ -933,25 +972,29 @@ def _deep_investigate(
     attachments = []
     refs = ()
     subj_key = features.subject_key(facts["subject"])
+    digest = None
     if not source_forbidden:
         selected_non_inbox = norm_source.upper() != "INBOX" and box is not None
         try:
-            found = _locate(box, row, source)
-            if found:
-                box.select(source, readonly=True)
-                raw = box.fetch_raw(found[0])
-                msg = features.parse_message(raw)
-                brand_names = getattr(getattr(cfg, "brands", None), "names", ()) if cfg else ()
-                authserv = getattr(getattr(cfg, "imap", None), "authserv_id", "") if cfg else ""
-                own_dom = mailbox.rsplit("@", 1)[-1] if "@" in mailbox else ""
-                parsed_facts = features.sender_facts(msg, brand_names)
-                parsed_facts["subject"] = str(msg.get("Subject", "") or facts["subject"])
-                facts = parsed_facts
-                auth = features.auth_summary(msg, authserv, own_dom) if authserv else {}
-                links = features.extract_links(msg, 25, include_plain=True)
-                attachments = features.attachments_summary(msg)
-                refs = features.thread_refs(msg)
-                subj_key = features.subject_key(facts["subject"])
+            with telemetry.span("refetch") as step:
+                found = _locate(box, row, source)
+                if found:
+                    box.select(source, readonly=True)
+                    raw = box.fetch_raw(found[0])
+                    msg = features.parse_message(raw)
+                    brand_names = getattr(getattr(cfg, "brands", None), "names", ()) if cfg else ()
+                    parsed_facts = features.sender_facts(msg, brand_names)
+                    parsed_facts["subject"] = str(msg.get("Subject", "") or facts["subject"])
+                    facts = parsed_facts
+                    auth = evidence.edge_auth(msg, cfg, mailbox)
+                    links = features.extract_links(msg, evidence.LINK_LIMIT, include_plain=True)
+                    attachments = features.attachments_summary(msg)
+                    refs = features.thread_refs(msg)
+                    subj_key = features.subject_key(facts["subject"])
+                    if (len(found) == 1 and mid and str(msg.get("Message-ID") or "").strip() == mid
+                            and facts.get("from_addr") == mail_row.get("from_addr")):
+                        digest = sha256(raw).hexdigest()
+                step.finish("ok" if found else "message_unavailable")
         except _Unreachable:
             raise
         except Exception as exc:
@@ -962,6 +1005,8 @@ def _deep_investigate(
                     box.select("INBOX", readonly=True)
                 except Exception:
                     pass
+    else:
+        telemetry.event("refetch", "blocked", 0, action_reason="forbidden_source")
 
     ev = {}
     raw_ev = mail_row.get("decision_evidence")
@@ -974,12 +1019,25 @@ def _deep_investigate(
     elif isinstance(raw_ev, dict):
         ev = raw_ev
 
+    if not isinstance(ev, dict):
+        ev = {}
+    meta = ev.get("investigation_evidence")
+    meta = meta if isinstance(meta, dict) and meta.get("version") == evidence.VERSION else {}
+    model = ev.get("model_contact") if isinstance(ev.get("model_contact"), dict) else {}
+    asks = model.get("asks_for") if isinstance(model.get("asks_for"), dict) else {}
+    payment = dict(ev["payment"]) if isinstance(ev.get("payment"), dict) else {}
+    payment["has_invoice_data"] = meta.get("has_invoice_data") is True
     verdict_name = str(mail_row.get("verdict") or "review").strip().lower()
-    level = int(ev.get("effective_level") or {"safe": 0, "review": 1, "suspicious": 2, "phishing": 3}.get(verdict_name, 1))
+    fallback = {"safe": 0, "review": 1, "suspicious": 2, "phishing": 3}.get(verdict_name, 1)
+    level = ev.get("effective_level")
+    level = level if type(level) is int and level in range(4) else fallback
     verdict = Verdict(
         verdict=verdict_name if verdict_name in {"safe", "review", "suspicious", "phishing"} else "review",
         confidence=float(mail_row.get("confidence") or 0.5),
         category=str(mail_row.get("category") or "other"),
+        asks_for=asks, payment_kind=model.get("payment_kind") or "none",
+        shape_requests_complete=meta.get("shape_requests_complete") is True,
+        novelty_only=model.get("novelty_only") is True,
         reasons=[r for r in str(mail_row.get("reasons") or "").splitlines() if r.strip()],
     )
     decision = Decision(
@@ -989,55 +1047,100 @@ def _deep_investigate(
         level=level,
         reasons=list(verdict.reasons),
     )
+    # A legacy, partial or unbound decision may still be investigated and
+    # escalated. It cannot supply positive evidence for automatic clearing.
+    complete = (
+        digest and digest == ev.get("delivery_sha256")
+        and meta.get("auth") == evidence.safe_auth(auth)
+        and meta.get("inspection_incomplete") is False
+        and meta.get("bill_has_iban") is False
+        and type(meta.get("has_invoice_data")) is bool
+        and type(meta.get("rspamd_caught")) is bool
+        and type(meta.get("learned_spam")) is bool
+        and all(type(meta.get(k)) is int and meta[k] >= 0 for k in ("history_hits", "sent_to"))
+        and isinstance(meta.get("relation_counts"), dict)
+        and type(ev.get("hard")) is bool
+        and isinstance(ev.get("hard_hits"), list) and isinstance(ev.get("signal_codes"), list)
+        and ev.get("effective_level") == level and ev.get("floor") in {"safe", "review", "suspicious", "phishing"}
+        and model.get("payment_kind") in PAYMENT_KINDS
+        and verdict.shape_requests_complete and all(type(asks.get(key)) is bool for key in (
+            "credentials", "payment", "personal_data", "attachment_open", "off_channel",
+            "paid_service", "third_party_referral"))
+        and not evidence.payment_incomplete(payment)
+    )
     sig = {
         "auth": auth,
+        "inspection_incomplete": not complete,
+        # Keep adverse evidence for review, but bind permission to move
+        # to the original delivery, even when other inspection data is partial.
+        "upgrade_evidence_bound": bool(digest and digest == ev.get("delivery_sha256")),
+        "trusted_bill": bool(complete and meta.get("trusted_bill") is True
+                             and evidence.configured_bill_sender(cfg, facts["from_addr"])),
+        "history_hits": meta.get("history_hits") if complete else 0,
+        "sent_to": meta.get("sent_to") if complete else 0,
+        "rspamd_caught": meta.get("rspamd_caught"),
+        "learned_spam": meta.get("learned_spam") or (ev.get("review_feedback") or {}).get("effect") == "learned_spam",
         "floor": str(ev.get("floor") or "safe"),
         "hard": bool(ev.get("hard")),
         "hard_hits": list(ev.get("hard_hits") or ()),
         "hits": list(ev.get("hits") or ()),
-        "signal_codes": list(ev.get("signal_codes") or ()),
+        "signal_codes": ev["signal_codes"] if isinstance(ev.get("signal_codes"), list) else [],
     }
+    if sig["upgrade_evidence_bound"] and "freemail_reply_to" in sig["signal_codes"]:
+        sig["independent_reply_redirect"] = features.independent_reply_redirect(msg)
     import inspect as _inspect
     extra_kw: dict = {}
     try:
         params = _inspect.signature(enqueue_investigator).parameters
         has_varkw = any(p.kind == _inspect.Parameter.VAR_KEYWORD for p in params.values())
-        if "source_folder" in params or has_varkw:
-            extra_kw["source_folder"] = safe_source_folder
-        if "ocr_used" in params or has_varkw:
-            extra_kw["ocr_used"] = bool(ev.get("ocr_used"))
-        if "ocr_timed_out" in params or has_varkw:
-            extra_kw["ocr_timed_out"] = bool(ev.get("ocr_timed_out"))
+        options = {
+            "source_folder": safe_source_folder,
+            "ocr_used": bool(ev.get("ocr_used")),
+            "ocr_timed_out": bool(ev.get("ocr_timed_out")),
+            "ocr_has_text": meta.get("ocr_has_text") is True,
+            "evidence_snapshot": meta if complete else None,
+            "delivery_sha256": digest,
+            "bill_warning": ev.get("bill_warning_code") or ("invoice_anomaly" if ev.get("bill_warning") else None),
+            "rdap_young": "rdap_young" in sig["signal_codes"] or bool((ev.get("investigation") or {}).get("rdap_young")),
+            "pub_intel": ev.get("public_intel"),
+            "relation": meta.get("relation_counts") if complete else None,
+            "brand_verified": bool(complete and meta.get("brand_verified") is True),
+        }
+        extra_kw = {key: value for key, value in options.items() if has_varkw or key in params}
     except (TypeError, ValueError):
         extra_kw["source_folder"] = safe_source_folder
 
-    job_id = enqueue_investigator(
-        store,
-        mailbox=mailbox,
-        uidvalidity=uv,
-        uid=uid,
-        message_id=mid,
-        gate_reasons=["human_requested"],
-        phase1_level=level,
-        phase1_verdict=verdict.verdict,
-        phase1_confidence=verdict.confidence,
-        hold_alert=False,
-        facts=facts,
-        auth=auth,
-        signals_dict=sig,
-        verdict=verdict,
-        decision=decision,
-        links=links,
-        attachments=attachments,
-        payment=ev.get("payment") if isinstance(ev.get("payment"), dict) else {},
-        refs=refs,
-        subject_key_text=subj_key,
-        in_transaction=True,
-        **extra_kw,
-    )
+    with telemetry.span("enqueue") as step:
+        job_id = enqueue_investigator(
+            store,
+            mailbox=mailbox,
+            uidvalidity=uv,
+            uid=uid,
+            message_id=mid,
+            gate_reasons=["human_requested"],
+            phase1_level=level,
+            phase1_verdict=verdict.verdict,
+            phase1_confidence=verdict.confidence,
+            hold_alert=False,
+            facts=facts,
+            auth=auth,
+            signals_dict=sig,
+            verdict=verdict,
+            decision=decision,
+            links=links,
+            attachments=attachments,
+            payment=payment,
+            refs=refs,
+            subject_key_text=subj_key,
+            in_transaction=True,
+            **extra_kw,
+        )
+        step.finish("queued" if job_id is not None else "skipped", queued=job_id is not None)
     if job_id is None:
         return _skip(conn, row, "investigator_already_exists")
     _stamp(conn, row, "investigate_queued")
+    # Only a committed enqueue can cause a worker run.
+    row["queued_job_id"] = job_id
     if investigator_wake is not None:
         try:
             investigator_wake.set()
@@ -1099,6 +1202,7 @@ def _skip(conn, row: dict, reason: str) -> str:
           "UPDATE card_action SET result='skipped', skip_reason=%s WHERE nonce=%s "
           "AND applied_at IS NULL",
           (reason, row["nonce"]))
+    telemetry.event("decision", "skipped", 0, action_reason=reason, intent=row["action"])
     log.info("card intent skipped action=%s reason=%s", row["action"], reason)
     return "skipped"
 
@@ -1113,6 +1217,7 @@ def _fail(conn, row: dict, reason: str) -> str:
     if attempts >= MAX_ATTEMPTS:
         _insert_alert(conn, "card", _failure_text(row, reason, attempts),
                       str(row.get("mailbox") or ""))
+    telemetry.event("decision", "failed", 0, action_reason=reason, intent=row["action"], retry=attempts < MAX_ATTEMPTS)
     log.warning("card intent failed action=%s attempt=%s reason=%s",
                 row["action"], attempts, reason)
     return "failed"

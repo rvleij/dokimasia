@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -19,18 +20,35 @@ import time
 
 from . import actions, bills, card_intents, catchup, classify, clawback, escalation, features, policy, public_intel
 from . import baseline as baseline_mod
+from . import decision_trace as trace, intake_trace
+from . import fp_domains
 from . import instance as _instance
 from . import investigator as investigator_mod
-from . import investigator_worker
+from . import investigation_evidence, investigator_worker
 from . import signals as sigmod
 from .config import Config, KNOWN_QUARANTINE_FOLDERS, effective_investigator_llm, load_config
 from .imap_client import Mailbox
 from .store import Store
 from .profile_observation import Collector as ProfileCollector, PILOT as PROFILE_PILOT, mid_digest
 from . import profile_actions, profile_behavior, profile_learning
-from . import relation_live
+from . import pipeline_metrics, relation_live, telemetry
 
 log = logging.getLogger("dokimasia")
+
+
+def _provider_collision_allowed(*, facts, verdict, payment, inspection, body_info,
+                                body_limit, links_truncated=False) -> bool:
+    """Permit a second comparison only. The rule still checks identity and content."""
+    return (
+        any(facts.get("from_domain") == provider for provider, _ in fp_domains.PROVIDER_COLLISIONS)
+        and not inspection and not links_truncated
+        and all(len(body_info[key]) < body_limit for key in ("plain", "html", "text"))
+        and verdict.verdict == "safe" and .85 <= verdict.confidence <= 1
+        and verdict.category in {"personal", "correspondence", "work", "other"}
+        and not verdict.claimed_org and verdict.sender_brand_fit in {"unknown", "matches"}
+        and verdict.provider_fields_complete and not any(verdict.asks_for.values())
+        and not bills.is_payment_context(verdict, payment) and not (payment or {}).get("uncertain")
+    )
 
 
 def _message_arrival_epoch(msg) -> float:
@@ -105,10 +123,12 @@ def _load_runtime_detection_packs(cfg) -> tuple[frozenset[str], tuple[dict, ...]
         tactic_rules = detection_packs.load_tactic_packs(
             dp_cfg.tactic_packs, custom_file=dp_cfg.custom_tactic_file,
         )
-        return extra_saas, tactic_rules
     except Exception as exc:
+        trace.packs_failed()
         log.warning("detection_packs load skipped (%s)", type(exc).__name__)
         return frozenset(), ()
+    trace.packs(dp_cfg, extra_saas, tactic_rules)
+    return extra_saas, tactic_rules
 
 
 def own_domain(cfg: Config) -> str:
@@ -193,7 +213,6 @@ def enrich_link_host_context(
     if not hosts:
         return []
     from . import passive_intel as _pi
-    lookup_fn = cname_lookup if cname_lookup is not None else (lambda h: _pi.lookup_cname_chain(h, store=store))
     reply_dom = features.registrable_domain(facts.get("reply_domain") or "") if facts.get("reply_domain") else ""
     vt_by_host: dict[str, dict] = {}
     for item in vt or ():
@@ -203,7 +222,12 @@ def enrich_link_host_context(
     out: list[dict] = []
     for h in hosts[:max(1, int(max_hosts))]:
         try:
-            info = dict(lookup_fn(h) or {})
+            with telemetry.span("cname") as step:
+                metrics = {}
+                info = dict((cname_lookup(h) if cname_lookup is not None else
+                             _pi.lookup_cname_chain(h, store=store, metrics=metrics)) or {})
+                step.finish("ok" if info.get("status") in ("ok", "none") else "unavailable",
+                            cached=bool(metrics.get("cached") or info.get("cached")), matched=bool(info.get("chain")))
         except Exception as exc:
             log.warning("passive CNAME enrichment skipped for %s (%s)", h, type(exc).__name__)
             info = {
@@ -238,7 +262,33 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
                 *, dry_run: bool, baseline=None, card_guard=None,
                 investigator_wake=None, catchup: bool = False,
                 catchup_apply_actions: bool = True,
-                suppress_push: bool = False) -> str:
+                suppress_push: bool = False, uidvalidity: int | None = None,
+                attempt: int = 1) -> str:
+    trigger = "catchup" if catchup else "retry" if attempt > 1 else "live"
+    with telemetry.run(store, cfg.imap.mailbox, uidvalidity, uid, kind="initial",
+                       trigger=trigger, attempt=attempt, enabled=not dry_run) as run:
+        return _process_uid(cfg, store, box, uid, run=run, attempt=attempt, dry_run=dry_run,
+                            baseline=baseline, card_guard=card_guard, investigator_wake=investigator_wake,
+                            catchup=catchup, catchup_apply_actions=catchup_apply_actions,
+                            suppress_push=suppress_push)
+
+
+@contextmanager
+def _decision_transaction(store, payment, body):
+    """Time the original ledger write boundary, including failed starts and rollbacks."""
+    with telemetry.span("db"):
+        store.observe_payment(payment, body)
+        store._write('BEGIN' if hasattr(store, 'dsn') else 'BEGIN IMMEDIATE')
+        try:
+            yield
+            store._write('COMMIT')
+        except BaseException:
+            store._write('ROLLBACK')
+            raise
+
+
+def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_guard,
+                 investigator_wake, catchup, catchup_apply_actions, suppress_push):
     effective_apply_imap = (not catchup) or bool(catchup_apply_actions)
     effective_suppress_push = bool(suppress_push or catchup)
     relation_first_seen = datetime.now(timezone.utc)
@@ -252,18 +302,21 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
     observer = _profile_collector(cfg, store, dry_run)
     observed = _profile_alias(store, observer, uid)
     try:
-        raw = box.fetch_raw(uid)
+        with telemetry.span("fetch", attempt=attempt, retry=attempt > 1) as step:
+            raw = box.fetch_raw(uid)
+            step.finish("ok", size_bytes=len(raw))
     except Exception:
         if observed is not None and observer is not None:
             observer.note(observed, 'fetch_error')
         raise
     try:
-        msg = features.parse_message(raw)
-        facts = features.sender_facts(msg, cfg.brands.names)
-        message_id = (msg.get("Message-ID") or "").strip()
-        if pilot and (len(msg.get_all('Message-ID', [])) != 1 or not mid_digest(message_id)):
-            message_id = ''  # ambiguous or missing identities cannot get an IMAP write
-        auth = features.auth_summary(msg, cfg.imap.authserv_id, own_domain(cfg))
+        with telemetry.span("parse"):
+            msg = features.parse_message(raw)
+            facts = features.sender_facts(msg, cfg.brands.names)
+            message_id = (msg.get("Message-ID") or "").strip()
+            if pilot and (len(msg.get_all('Message-ID', [])) != 1 or not mid_digest(message_id)):
+                message_id = ''  # ambiguous or missing identities cannot get an IMAP write
+            auth = features.auth_summary(msg, cfg.imap.authserv_id, own_domain(cfg))
     except Exception:
         if observed is not None and observer is not None:
             observer.note(observed, 'parse_error')
@@ -271,119 +324,162 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
 
     # A returned copy gets a new UID. Do not alert or move it again (CBR, 2026-11-05),
     # but Message-ID alone is not proof: a resend may contain a new payment account.
-    delivery_digest = _delivery_digest(raw, msg) if message_id and not dry_run else None
-    return_status = (store.manual_return_status(store.uidvalidity(cfg.imap.mailbox), uid,
-                                              sha256(raw).hexdigest(), message_id)
-                     if pilot and isinstance(store, Store) and message_id else None)
-    if return_status == 'uncertain':
-        # Do not infer alias ownership from an uncertain COPY. Keep the hard
-        # warning path available, without adding a new learning observation.
-        if observed is not None and observer is not None:
-            observer.note(observed, 'manual_restore_uncertain')
-        observed = None
-    if return_status == 'verified' or (not return_status and delivery_digest
-                                       and store.judged_delivery(message_id, delivery_digest)):
+    with telemetry.span("duplicate_check") as step:
+        delivery_digest = _delivery_digest(raw, msg) if message_id and not dry_run else None
+        return_status = (store.manual_return_status(store.uidvalidity(cfg.imap.mailbox), uid,
+                                                  sha256(raw).hexdigest(), message_id)
+                         if pilot and isinstance(store, Store) and message_id else None)
+        if return_status == 'uncertain':
+            # Do not infer alias ownership from an uncertain COPY. Keep the hard
+            # warning path available, without adding a new learning observation.
+            if observed is not None and observer is not None:
+                observer.note(observed, 'manual_restore_uncertain')
+            observed = None
+        duplicate = return_status == 'verified' or (not return_status and delivery_digest
+                                                  and store.judged_delivery(message_id, delivery_digest))
+        step.finish("duplicate" if duplicate else "ok")
+    if trace.enabled():
+        settings = getattr(cfg, "actions", None)
+        trace.context(mode=getattr(settings, "mode", None), apply_imap=effective_apply_imap, profile_guard=pilot,
+                      flag_review=getattr(settings, "flag_review", None),
+                      escalation=getattr(getattr(cfg, "escalation", None), "enabled", None))
+    if duplicate:
+        intake_trace.bypass("duplicate_delivery")
         if observed is not None and observer is not None:
             observer.note(observed, 'duplicate_unbound', mid=mid_digest(message_id))
         print(f"{uid:>6}  {facts['from_addr'][:40]:<40} {'duplicate':<10} {'-':<12} "
               f"none  (blijft in INBOX)")
         print("        · identieke inhoud al beoordeeld onder een eerdere UID")
-        store.mark_seen(cfg.imap.mailbox, uid, message_id, status="duplicate",
-                        from_addr=facts["from_addr"],
-                        from_domain=facts["registrable_domain"],
-                        subject=str(msg.get("Subject", ""))[:200],
-                        verdict="duplicate", category="duplicate",
-                        reasons="identieke inhoud eerder beoordeeld; blijft staan")
+        with telemetry.span("db"):
+            store.mark_seen(cfg.imap.mailbox, uid, message_id, status="duplicate",
+                            from_addr=facts["from_addr"],
+                            from_domain=facts["registrable_domain"],
+                            subject=str(msg.get("Subject", ""))[:200],
+                            verdict="duplicate", category="duplicate",
+                            reasons="identieke inhoud eerder beoordeeld; blijft staan")
+        run.finish("duplicate")
         return "none"
 
     # Own infrastructure alerts (e.g. Uptime Kuma -> ops@example.com): mail addressed to a human, not mail to
     # be judged. It never reaches the model, so it can never be flagged or moved out of the INBOX.
     bypass = policy.bypass_reason(cfg.skip_review, facts["from_addr"], auth)
     if bypass:
+        intake_trace.bypass("authenticated_bypass")
         if observed is not None and observer is not None:
             observer.note(observed, 'bypass', mid=mid_digest(message_id))
         print(f"{uid:>6}  {facts['from_addr'][:40]:<40} {'skipped':<10} {'monitoring':<12} "
               f"none  (blijft in INBOX)")
         print(f"        · {bypass}")
         if not dry_run:
-            store.mark_seen(cfg.imap.mailbox, uid, message_id, status="skipped",
-                            from_addr=facts["from_addr"],
-                            from_domain=facts["registrable_domain"],
-                            subject=str(msg.get("Subject", ""))[:200],
-                            verdict="skipped", category="monitoring", reasons=bypass)
+            with telemetry.span("db"):
+                store.mark_seen(cfg.imap.mailbox, uid, message_id, status="skipped",
+                                from_addr=facts["from_addr"],
+                                from_domain=facts["registrable_domain"],
+                                subject=str(msg.get("Subject", ""))[:200],
+                                verdict="skipped", category="monitoring", reasons=bypass)
+        run.finish("bypass")
         return "none"
 
-    known = store.correspondent(facts["from_addr"]) if facts["from_addr"] else None
-    if known is None and facts["from_addr"]:
-        resolve_sent = getattr(box, "resolve_sent_folder", None)
-        sent_ovr = getattr(getattr(cfg, "folders", None), "sent", "")
-        sent_res = resolve_sent(sent_ovr) if callable(resolve_sent) else None
-        sent_folder = sent_res if isinstance(sent_res, str) and sent_res else "Sent"
+    with telemetry.span("correspondent") as step:
+        known = store.correspondent(facts["from_addr"]) if facts["from_addr"] else None
+        cached = known is not None
+        if known is None and facts["from_addr"]:
+            resolve_sent = getattr(box, "resolve_sent_folder", None)
+            sent_ovr = getattr(getattr(cfg, "folders", None), "sent", "")
+            sent_res = resolve_sent(sent_ovr) if callable(resolve_sent) else None
+            sent_folder = sent_res if isinstance(sent_res, str) and sent_res else "Sent"
 
-        resolve_arch = getattr(box, "resolve_archive_folder", None)
-        arch_ovr = getattr(getattr(cfg, "folders", None), "archive", "")
-        arch_res = resolve_arch(arch_ovr) if callable(resolve_arch) else None
-        if (
-            isinstance(arch_res, tuple)
-            and len(arch_res) == 2
-            and isinstance(arch_res[0], str)
-            and isinstance(arch_res[1], bool)
-        ):
-            arch_folder, is_all = arch_res
-        else:
-            arch_folder, is_all = "Archive", False
-
-        if is_all and arch_folder:
-            if facts["from_addr"].strip().lower() == (cfg.imap.mailbox or "").strip().lower():
-                count_folders = ("INBOX",)
+            resolve_arch = getattr(box, "resolve_archive_folder", None)
+            arch_ovr = getattr(getattr(cfg, "folders", None), "archive", "")
+            arch_res = resolve_arch(arch_ovr) if callable(resolve_arch) else None
+            if (
+                isinstance(arch_res, tuple)
+                and len(arch_res) == 2
+                and isinstance(arch_res[0], str)
+                and isinstance(arch_res[1], bool)
+            ):
+                arch_folder, is_all = arch_res
             else:
-                count_folders = (arch_folder,)
-        else:
-            count_folders = ("INBOX", arch_folder) if arch_folder else ("INBOX", "Archive")
+                arch_folder, is_all = "Archive", False
 
-        sent_to_cnt = (
-            box.count_sent_to(facts["from_addr"], folder=sent_folder)
-            if sent_folder != "Sent"
-            else box.count_sent_to(facts["from_addr"])
-        )
-        heard_from_cnt = (
-            box.count_from(
-                facts["from_addr"],
-                count_folders,
-                exclude_uid=uid,
-                exclude_message_id=message_id,
-                own_mailbox=cfg.imap.mailbox,
+            if is_all and arch_folder:
+                if facts["from_addr"].strip().lower() == (cfg.imap.mailbox or "").strip().lower():
+                    count_folders = ("INBOX",)
+                else:
+                    count_folders = (arch_folder,)
+            else:
+                count_folders = ("INBOX", arch_folder) if arch_folder else ("INBOX", "Archive")
+
+            sent_to_cnt = (
+                box.count_sent_to(facts["from_addr"], folder=sent_folder)
+                if sent_folder != "Sent"
+                else box.count_sent_to(facts["from_addr"])
             )
-            if is_all
-            else box.count_from(facts["from_addr"], count_folders, exclude_uid=uid)
-        )
-        known = {"sent_to": sent_to_cnt, "heard_from": heard_from_cnt}
-        if not dry_run:
-            store.set_correspondent(facts["from_addr"], known["sent_to"], known["heard_from"])
+            heard_from_cnt = (
+                box.count_from(
+                    facts["from_addr"],
+                    count_folders,
+                    exclude_uid=uid,
+                    exclude_message_id=message_id,
+                    own_mailbox=cfg.imap.mailbox,
+                )
+                if is_all
+                else box.count_from(facts["from_addr"], count_folders, exclude_uid=uid)
+            )
+            known = {"sent_to": sent_to_cnt, "heard_from": heard_from_cnt}
+            if not dry_run:
+                store.set_correspondent(facts["from_addr"], known["sent_to"], known["heard_from"])
+        step.finish("ok" if facts["from_addr"] else "skipped", cached=cached)
     known = known or {"sent_to": 0, "heard_from": 0}
+    if not facts["from_addr"]:
+        trace.check("sender_history", "skipped", "sender_missing")
+    elif known["sent_to"] or known["heard_from"]:
+        trace.check("sender_history", "triggered", "history_present")
+    else:
+        trace.check("sender_history", "no_match", "baseline_missing", baseline="absent")
     refs = features.thread_refs(msg)
     subj_key = features.subject_key(msg.get("Subject", ""))
     is_reply = features.is_reply_message(msg)
-    thread_level = store.thread_level(refs, subj_key, facts["from_addr"],
-                                      exclude_message_id=message_id, is_reply=is_reply)
-    thread_hist = (store.thread_history(refs, subj_key, facts["from_addr"], exclude_message_id=message_id)
-                   if hasattr(store, 'thread_history') else [])
-    body_info = features.body_analysis(msg, cfg.llm.max_body_chars)
+    with telemetry.span("thread_lookup"):
+        thread_level = store.thread_level(refs, subj_key, facts["from_addr"],
+                                          exclude_message_id=message_id, is_reply=is_reply)
+        if hasattr(store, 'thread_history'):
+            thread_hist = store.thread_history(refs, subj_key, facts["from_addr"], exclude_message_id=message_id)
+            trace.check("thread_history", "triggered" if thread_hist else "no_match",
+                        "history_present" if thread_hist else "baseline_missing", level=thread_level)
+        else:
+            thread_hist = []
+            trace.check("thread_history", "skipped", "history_unavailable", level=thread_level)
+    with telemetry.span("body"):
+        body_info = features.body_analysis(msg, cfg.llm.max_body_chars)
     body = body_info["text"]
     from . import attachment_text
     empty_att_findings = {
         'link_hosts': [], 'pdf_uri_hosts': [], 'svg_link_hosts': [],
         'ics_link_hosts': [], 'office_link_hosts': [], 'active_content': [],
     }
-    if attachment_text.payment_and_qr is not attachment_text._ORIG_PAYMENT_AND_QR:
-        attachment_accounts, attachment_coverage, qr_hosts = attachment_text.payment_and_qr(msg)
-        attachment_findings = empty_att_findings
-    else:
-        attachment_accounts, attachment_coverage, qr_hosts, attachment_findings = attachment_text.inspect_attachments(msg)
-    if not _deep_attachment_sandbox_enabled():
+    with telemetry.span("attach") as step:
+        if attachment_text.payment_and_qr is not attachment_text._ORIG_PAYMENT_AND_QR:
+            attachment_accounts, attachment_coverage, qr_hosts = attachment_text.payment_and_qr(msg)
+            attachment_findings = empty_att_findings
+        else:
+            attachment_accounts, attachment_coverage, qr_hosts, attachment_findings = attachment_text.inspect_attachments(msg)
+        att_count = len(attachment_coverage)
+        att_ok = sum(item.get("status") == "ok" for item in attachment_coverage)
+        step.finish("ok" if att_count or attachment_findings.get("ocr_used") else "skipped",
+                    att_statuses=[item.get("status") for item in attachment_coverage],
+                    att_count=att_count, att_ok=att_ok, att_gaps=att_count - att_ok,
+                    ocr_used=bool(attachment_findings.get("ocr_used")),
+                    ocr_timed_out=bool(attachment_findings.get("ocr_timed_out")),
+                    budget_exceeded=bool(attachment_findings.get("budget_exceeded")))
+    intake_trace.attachment_coverage(attachment_coverage, attachment_findings)
+    deep_attachments = _deep_attachment_sandbox_enabled()
+    trace.context(deep_attachments=deep_attachments)
+    if not deep_attachments:
         attachment_findings = empty_att_findings
     ocr_excerpt = str(attachment_findings.get('ocr_text_excerpt') or '')
     ocr_link_hosts = list(attachment_findings.get('ocr_link_hosts') or ())
+    enrich_start = time.monotonic_ns()
     body_accounts: dict[str, dict] = {}
     for part_text in (body_info["plain"], body_info["html"]):
         for item in bills.extract_body_ibans(part_text):
@@ -396,11 +492,15 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
         list(body_accounts.values()) + attachment_accounts, store.payment_anchors(facts['from_addr']),
         mailbox=cfg.imap.mailbox, from_addr=facts['from_addr'], message_id=message_id)
     payment['attachment_coverage'] = attachment_coverage
+    intake_trace.payment_anchor(payment)
     gaps = [r for r in attachment_coverage if r['status'] != 'ok']
     if gaps:
         log.warning('attachment payment coverage incomplete: %s',
                     ','.join(r['status'] for r in gaps))
-    links = features.extract_links(msg, cfg.limits.max_links, include_plain=True)
+    # One look-ahead item distinguishes a complete list from a clipped one.
+    links = features.extract_links(msg, cfg.limits.max_links + 1, include_plain=True)
+    links_truncated = len(links) > cfg.limits.max_links
+    links = links[:cfg.limits.max_links]
     # Evidence for the model: EVERY attachment. `risky_attachments` is a signal (it feeds
     # `Regel-hits`), and using it as the attachment list made a mail with a PDF read as
     # "Bijlagen: geen" next to a text saying "Bijgaand het uitslagformulier".
@@ -419,22 +519,25 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
     # against it (that would fire nieuwe_vorm on every mail the rules cannot name).
     relation = None
     dev = None
-    relation_pilot = baseline_mod.relation_pilot(cfg.imap.mailbox) or bool(
-        baseline is not None and hasattr(baseline, 'has_relation_scope')
-        and baseline.has_relation_scope(cfg.imap.mailbox))
-    if relation_pilot:
-        relation = (baseline.lookup_current(cfg.imap.mailbox, facts['from_addr']) if baseline is not None
-                    else {'counts': baseline_mod.counting_context()})
-    elif baseline is not None:
-        shape = intent = None
-        if facts["from_addr"]:
-            shape, intent = baseline_mod.live_shape(msg, facts["from_addr"],
-                                                    facts["registrable_domain"])
-        relation = baseline.lookup(cfg.imap.mailbox, facts["from_addr"],
-                                  facts["registrable_domain"], shape=shape, intent=intent,
-                                  mid=baseline_mod.mid_hash(message_id) if message_id else None)
-        if relation is not None:
-            dev = relation.get("dev_kinds") or None
+    with telemetry.span("baseline") as step:
+        relation_pilot = baseline_mod.relation_pilot(cfg.imap.mailbox) or bool(
+            baseline is not None and hasattr(baseline, 'has_relation_scope')
+            and baseline.has_relation_scope(cfg.imap.mailbox))
+        if relation_pilot:
+            relation = (baseline.lookup_current(cfg.imap.mailbox, facts['from_addr']) if baseline is not None
+                        else {'counts': baseline_mod.counting_context()})
+        elif baseline is not None:
+            shape = intent = None
+            if facts["from_addr"]:
+                shape, intent = baseline_mod.live_shape(msg, facts["from_addr"],
+                                                        facts["registrable_domain"])
+            relation = baseline.lookup(cfg.imap.mailbox, facts["from_addr"],
+                                      facts["registrable_domain"], shape=shape, intent=intent,
+                                      mid=baseline_mod.mid_hash(message_id) if message_id else None)
+            if relation is not None:
+                dev = relation.get("dev_kinds") or None
+        step.finish("ok" if baseline is not None else "skipped", matched=relation is not None)
+    intake_trace.relation_baseline(baseline is not None, relation)
     # Own-domain deviation floor: at most one per thread per 24h. The check is a
     # read; the write happens only after a real classification, so a dry-run
     # neither consumes the slot nor invents one. The replay does not pass this
@@ -452,13 +555,20 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
     # Run four cheap gates before spending one shared VT host slot.
     possible = brand_candidates.eligible(msg, vt=[], require_vt=False, **gate_args)
     extra = {'extra_hosts': (domain,)} if possible else {}
-    vt = virustotal.lookup(msg, store, own_domain=own_domain(cfg), **extra) if not dry_run else []
+    with telemetry.span("virustotal") as step:
+        vt = virustotal.lookup(msg, store, own_domain=own_domain(cfg), **extra) if not dry_run else []
+        failures = sum(item.get("status") not in {"ok", "unknown"} for item in vt)
+        step.finish("partial" if failures else "ok" if vt else "skipped",
+                    lookup_count=len(vt), cache_hits=sum(bool(item.get("cached")) for item in vt),
+                    failures=failures)
     candidates = brand_candidates.eligible(msg, vt=vt, **gate_args)
     link_hosts_local = [h for h in (features.safe_url_hostname(l["href"]) for l in links) if h]
     att_link_hosts_all = list(attachment_findings.get('link_hosts') or ())
-    pub_intel = public_intel.check_local(
-        store, domain, link_hosts_local + list(qr_hosts) + att_link_hosts_all + ocr_link_hosts,
-    )
+    with telemetry.span("public_intel") as step:
+        pub_intel = public_intel.check_local(
+            store, domain, link_hosts_local + list(qr_hosts) + att_link_hosts_all + ocr_link_hosts,
+        )
+        step.finish("ok", matched=bool(pub_intel.get("disposable_sender") or pub_intel.get("openphish_hosts")))
     from . import tone as tone_mod
     from . import conversation as conv_mod
     from . import campaign_metadata as campaign_mod
@@ -491,7 +601,9 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
     thread_pivot = None
     composite_drift = None
     style_feats: dict = {}
-    if _conversation_profiles_enabled():
+    profiles = _conversation_profiles_enabled()
+    trace.context(profiles=profiles)
+    if profiles:
         identity_ctx = conv_mod.lookup_identity_context(
             store, cfg.imap.mailbox,
             from_addr=facts["from_addr"],
@@ -571,45 +683,55 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
     if pre_mb_surprise.get("low_surprise_support"):
         from . import i18n as _i18n_pre
         mb_surprise_line = _i18n_pre.t("tone.mailbox_low_surprise")
+    telemetry.event("enrich", "ok", (time.monotonic_ns() - enrich_start) // 1_000_000)
     sender_ask_novel = False
+    provider_collision_allowed = False
     def rule_signals(*, benign_shape=False, drop_review_shape=False, ask_novel=None):
-        return sigmod.rule_signals(msg, brands=cfg.brands.names, brand_domains=brand_sets,
-                              authserv=cfg.imap.authserv_id, history_hits=known["heard_from"],
-                              sent_to=known["sent_to"], thread_level=thread_level,
-                              trusted=cfg.trusted_senders, max_links=cfg.limits.max_links,
-                              own_senders=cfg.skip_review, own_domain=own_domain(cfg),
-                              rspamd_threshold=cfg.rspamd.review_score,
-                              personal_contact=personal_score > 0,
-                              novelty_ok=store.novelty_ok(facts["from_addr"]),
-                              relation=relation, dev=([k for k in (dev or ()) if k != 'nieuwe_vorm']
-                                                      if drop_review_shape else dev),
-                              own_domain_floor_recent=recent, payment=payment, virustotal=vt,
-                              benign_shape=benign_shape, public_intel=pub_intel,
-                              infra_drift=infra_drift, qr_hosts=qr_hosts,
-                              identity_ctx=identity_ctx, thread_pivot=thread_pivot,
-                              style_drift=style_drift, hidden_content=hidden_content,
-                              sender_known_link_domains=sender_known_links,
-                              domain_known_link_domains=domain_known_links,
-                              attachment_findings=attachment_findings,
-                              extra_saas_domains=extra_saas_domains,
-                              tactic_rules=runtime_tactic_rules,
-                              trusted_link_hosts=trusted_link_hosts,
-                              trusted_sister_domains=trusted_sister_domains,
-                              callback_signals=callback_signals,
-                              flood_buried_alert=flood_buried_alert,
-                              sender_ask_novel=sender_ask_novel if ask_novel is None else bool(ask_novel),
-                              composite_drift=composite_drift)
+        with telemetry.span("rules") as step:
+            result = sigmod.rule_signals(msg, brands=cfg.brands.names, brand_domains=brand_sets,
+                                  authserv=cfg.imap.authserv_id, history_hits=known["heard_from"],
+                                  sent_to=known["sent_to"], thread_level=thread_level,
+                                  trusted=cfg.trusted_senders, max_links=cfg.limits.max_links,
+                                  own_senders=cfg.skip_review, own_domain=own_domain(cfg),
+                                  rspamd_threshold=cfg.rspamd.review_score,
+                                  personal_contact=personal_score > 0,
+                                  novelty_ok=store.novelty_ok(facts["from_addr"]),
+                                  relation=relation, dev=([k for k in (dev or ()) if k != 'nieuwe_vorm']
+                                                          if drop_review_shape else dev),
+                                  own_domain_floor_recent=recent, payment=payment, virustotal=vt,
+                                  benign_shape=benign_shape, public_intel=pub_intel,
+                                  infra_drift=infra_drift, qr_hosts=qr_hosts,
+                                  identity_ctx=identity_ctx, thread_pivot=thread_pivot,
+                                  style_drift=style_drift, hidden_content=hidden_content,
+                                  sender_known_link_domains=sender_known_links,
+                                  domain_known_link_domains=domain_known_links,
+                                  attachment_findings=None if attachment_findings is empty_att_findings else attachment_findings,
+                                  extra_saas_domains=extra_saas_domains,
+                                  tactic_rules=runtime_tactic_rules,
+                                  trusted_link_hosts=trusted_link_hosts,
+                                  trusted_sister_domains=trusted_sister_domains,
+                                  callback_signals=callback_signals,
+                                  flood_buried_alert=flood_buried_alert,
+                                  sender_ask_novel=sender_ask_novel if ask_novel is None else bool(ask_novel),
+                                  composite_drift=composite_drift,
+                                  provider_collision_allowed=provider_collision_allowed)
+            step.finish("ok", floor=result["floor"], hard=bool(result.get("hard")),
+                        hits=len(result["hits"]), signals=result.get("signal_codes") or [],
+                        tracker_decisions=result.get("tracker_decisions"),
+                        collision_decisions=result.get("collision_decisions"))
+            return result
 
-    sig = rule_signals()
+    with trace.evaluation("initial"):
+        sig = rule_signals()
     from .campaign_metadata import coarse_shape
     anomaly = store.correspondent_anomalies(facts['from_addr'], message_id, now=arrival_time)
     shared = store.campaign_metadata(facts['from_domain'], coarse_shape(msg),
                                      message_id, now=arrival_time)
     from .decision_explanation import add_raise, risk_snapshot
     def add_context(sig):
-        sig["trusted_bill"] = any(facts["from_addr"].endswith(s.strip().lower())
-                                  for s in cfg.bills.trusted_senders if s.strip())
+        sig["trusted_bill"] = investigation_evidence.configured_bill_sender(cfg, facts["from_addr"])
         sig['hits'].extend(anomaly['hits'])
+        prior_floor = sig['floor']
         if anomaly['floor'] == 'review' and sig['floor'] == 'safe':
             windows = dict(zip(('hour', 'day', 'week'), ('uur', 'dag', 'week')))
             reasons = [f'Ongebruikelijk veel berichten van deze afzender in één {label} '
@@ -617,6 +739,14 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
                        if any(window in hit for hit in anomaly['hits'])]
             add_raise(sig, 'safe', 'review', reasons or anomaly['hits'], hits=anomaly['hits'])
             sig['floor'] = 'review'
+        if anomaly['floor'] == 'review':
+            trace.check("sender_volume", "triggered", "volume_anomaly")
+            trace.transition("volume_floor", "volume_anomaly", before=policy.ORDER.get(prior_floor),
+                             after=policy.ORDER.get(sig["floor"]), floor=sig["floor"])
+        elif not anomaly.get("eligible"):
+            trace.check("sender_volume", "insufficient_evidence", "baseline_insufficient")
+        else:
+            trace.check("sender_volume", "no_match", "no_anomaly")
         if anomaly.get('unusual_utc_hour'):
             sig['hits'].append('correspondent time: unusual UTC hour (observation only)')
         if shared.get('cross_mailbox'):
@@ -629,7 +759,18 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
             sig['hits'].append(f"zelfde campagnereferentie al {int(shared['prior'])}x eerder gezien "
                                f"(zelfde afzenderdomein en vorm)")
 
-    add_context(sig)
+    with trace.evaluation("initial"):
+        add_context(sig)
+
+    def recheck(purpose, reason, **options):
+        with trace.evaluation(purpose):
+            candidate = rule_signals(**options)
+            add_context(candidate)
+            trace.transition("rule_recheck", reason, before=policy.ORDER.get(sig["floor"]),
+                             after=policy.ORDER.get(candidate["floor"]), floor=candidate["floor"],
+                             hard=bool(candidate["hard"]))
+            return candidate
+
     profile_signals = None
     if observed is not None:
         profile_signals = dict(hard=bool(sig.get('hard')), **{
@@ -643,24 +784,27 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
             q_text = tactic_memory.build_query_text(
                 facts=facts, subject=str(msg.get("Subject", "")), body=body,
                 signals=sig, personal_score=personal_score)
-            tactic_matches = tactic_memory.lookup_tactics(
-                getattr(store, 'dsn', None), cfg.imap.mailbox, q_text,
-                dedupe_key=f"live:{cfg.imap.mailbox}:{message_id}" if message_id else None)
+            with telemetry.span("embedding_lookup") as step:
+                tactic_matches = tactic_memory.lookup_tactics(
+                    getattr(store, 'dsn', None), cfg.imap.mailbox, q_text,
+                    dedupe_key=f"live:{cfg.imap.mailbox}:{message_id}" if message_id else None)
+                step.finish("ok", hits=len(tactic_matches or ()))
     domain_relation = None
     if (baseline is not None and hasattr(baseline, 'lookup_domain_relation')
             and auth.get('dmarc') == 'pass' and domain):
         raw_dom_rel = baseline.lookup_domain_relation(cfg.imap.mailbox, domain)
         domain_relation = baseline_mod.eligible_domain_relation(raw_dom_rel, auth=auth, from_dom=domain)
-    prompt = classify.build_prompt(facts, sig["auth"], sig, body, links, attachments,
-                                   cfg.llm.max_body_chars, cfg.rspamd.review_score,
-                                   relation=relation, brand_domains=brand_sets,
-                                   tactics=tactic_matches, thread_history=thread_hist,
-                                   domain_peer=domain_peer, mailbox_profile=mb_profile,
-                                   domain_relation=domain_relation,
-                                   mailbox_surprise_line=mb_surprise_line,
-                                   composite_drift=composite_drift,
-                                   ocr_excerpt=ocr_excerpt)
-    api_key = classify.api_key_from_env(cfg.llm.key_env)
+    with telemetry.span("prompt"):
+        prompt = classify.build_prompt(facts, sig["auth"], sig, body, links, attachments,
+                                       cfg.llm.max_body_chars, cfg.rspamd.review_score,
+                                       relation=relation, brand_domains=brand_sets,
+                                       tactics=tactic_matches, thread_history=thread_hist,
+                                       domain_peer=domain_peer, mailbox_profile=mb_profile,
+                                       domain_relation=domain_relation,
+                                       mailbox_surprise_line=mb_surprise_line,
+                                       composite_drift=composite_drift,
+                                       ocr_excerpt=ocr_excerpt)
+        api_key = classify.api_key_from_env(cfg.llm.key_env)
     # Coverage metadata is separate from all detection and policy inputs.
     # Only real failures/truncations mark inspection incomplete; benign or expected
     # states (unsupported types like .p7s/.csv/.gif, text-free SVGs/PDFs, external
@@ -669,6 +813,13 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
     inspection = set()
     if features.message_soft_limits():
         inspection.add('inspection_limit')
+        trace.check("body_coverage", "insufficient_evidence", "inspection_incomplete")
+    elif trace.enabled() and type(cfg.llm.max_body_chars) is int:
+        # The extractor returns a bounded slice, not proof that the full body
+        # was decoded. A slice ending exactly at the budget might be truncated.
+        bounded = max(len(body_info[key]) for key in ("plain", "html", "text")) >= cfg.llm.max_body_chars
+        trace.check("body_coverage", "insufficient_evidence" if bounded else "no_match",
+                    "body_limit_reached" if bounded else "no_limit_reported")
     for gap in gaps:
         st = gap.get('status')
         if st == 'disabled':
@@ -678,13 +829,30 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
         elif st in {'invalid', 'invalid_output', 'sandbox_failed', 'sandbox_unavailable',
                     'extractor_unavailable', 'invalid_request'}:
             inspection.add('inspection_attachment')
-    try:
-        verdict = classify.call(cfg.llm, prompt, api_key)
-    except classify.InvalidModelResponse:
-        # Keep independent rule and payment evidence. A malformed response is
-        # not a reason to block the inbox, repeat inference or silently clear.
-        inspection.add('inspection_model')
-        verdict = classify.Verdict(verdict='review', confidence=0.0)
+    telemetry.checkpoint()
+    with telemetry.span("llm") as step:
+        try:
+            verdict = classify.call(cfg.llm, prompt, api_key)
+        except classify.InvalidModelResponse:
+            # Keep independent rule and payment evidence. A malformed response is
+            # not a reason to block the inbox, repeat inference or silently clear.
+            inspection.add('inspection_model')
+            trace.check("model_validation", "error", "invalid_model")
+            verdict = classify.Verdict(verdict='review', confidence=0.0)
+        except Exception:
+            trace.check("model_validation", "error", "model_error")
+            raise
+        else:
+            trace.check("model_validation", "no_match", "model_valid", verdict=verdict.verdict,
+                        confidence=verdict.confidence)
+        local_auth = auth.get("local_submission") or auth.get("local_mta_injected")
+        step.finish("invalid" if "inspection_model" in inspection else "ok",
+                    verdict=verdict.verdict,
+                    invoice_data=("substantive" if bills.has_invoice_data(verdict.bill) else
+                                  "placeholder" if verdict.bill else "absent"),
+                    auth_requirement=("local" if local_auth else
+                                      "both" if bills.is_payment_context(verdict, payment) else "either"),
+                    **features.auth_diagnostics(msg, cfg.imap.authserv_id, auth))
     if thread_pivot is not None:
         thread_pivot = conv_mod.apply_ask_escalation(thread_pivot, verdict.asks_for)
     mailbox_surprise = tone_mod.evaluate_mailbox_surprise(
@@ -708,20 +876,35 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
             for k in _verdict_sens
         )
     )
+    # Keep the initial hard comparison in the prompt. Re-evaluate only an
+    # isolated provider collision, never a separate warning or a payment risk.
+    initial_codes = set(sig.get("signal_codes") or ())
+    provider_collision_allowed = bool(
+        initial_codes and initial_codes <= {"lookalike_domain", "personal_domain_lookalike"}
+        and anomaly["floor"] == "safe" and not tactic_matches
+        and _provider_collision_allowed(
+            facts=facts, verdict=verdict, payment=payment, inspection=inspection,
+            body_info=body_info, body_limit=cfg.llm.max_body_chars, links_truncated=links_truncated,
+        )
+    )
     _need_post_verdict_sig = bool(
-        (thread_pivot and (
+        provider_collision_allowed
+        or (thread_pivot and (
             (thread_pivot.get("partial_cc_drop") and "thread_partial_cc_drop" not in (sig.get("signal_codes") or ()))
             or (thread_pivot.get("dormant_revival") and "thread_dormant_revival" not in (sig.get("signal_codes") or ()))
         ))
         or (sender_ask_novel and (identity_ctx or {}).get("maturity_tier") == "mature_two_way")
     )
     if _need_post_verdict_sig:
-        sig = rule_signals(ask_novel=sender_ask_novel)
-        add_context(sig)
+        trace.check("post_model_rules", "triggered", "post_model_evidence")
+        sig = recheck("post_model", "post_model_evidence", ask_novel=sender_ask_novel)
+    else:
+        trace.check("post_model_rules", "skipped", "inputs_unchanged")
     pg_review = isinstance(store, Store) and not dry_run and cfg.actions.mode != 'dark'
     profile = learning = match = None
     indicators = []
     original_review = None
+    feedback_error = False
     if pg_review:
         from psycopg2 import Error as PgError
         from . import review_feedback
@@ -738,16 +921,34 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
                     and verdict.verdict == 'safe' and len(raises) == 1
                     and raises[0]['before'] == 'safe' and raises[0]['floor'] == 'review'
                     and raises[0]['hits'] == [NEW_SHAPE]):
-                other = rule_signals(drop_review_shape=True)
-                add_context(other)
+                other = recheck("alternative", "alternative_only", drop_review_shape=True)
                 profile['isolated'] = other['floor'] == 'safe' and not other['hard']
             if not pilot:
                 try:
                     learning = store.review_feedback_get(facts['from_addr'], profile, message_id)
                 except (OSError, PgError) as exc:
+                    feedback_error = True
                     log.warning('review feedback unavailable, ordinary decision kept: %s', type(exc).__name__)
             match, indicators = review_feedback.relation_to(learning, profile)
     omit_review_shape = bool(match == 'review_valid_learn' and profile and profile['isolated'])
+    if not pg_review:
+        dark = getattr(getattr(cfg, "actions", None), "mode", None) == "dark"
+        trace.check("feedback_match", "skipped", "dark_mode" if dark else "disabled")
+    elif not profile:
+        trace.check("feedback_match", "insufficient_evidence", "profile_missing")
+    elif pilot:
+        trace.check("feedback_match", "skipped", "profile_guard")
+    elif feedback_error:
+        trace.check("feedback_match", "error", "feedback_unavailable")
+    elif not learning:
+        trace.check("feedback_match", "insufficient_evidence", "no_feedback")
+    elif match == "review_spam" or omit_review_shape or indicators:
+        trace.check("feedback_match", "triggered", "learned_spam" if match == "review_spam"
+                    else "learned_shape" if omit_review_shape else "new_indicators")
+    elif match == "review_valid_learn":
+        trace.check("feedback_match", "suppressed", "independent_warning")
+    else:
+        trace.check("feedback_match", "no_match", "feedback_mismatch")
     if omit_review_shape or match == 'review_spam' or indicators:
         original_review = dict(floor=sig['floor'], raises=sig.get('raises', []),
                                hits=sig.get('hits', []), hard_hits=sig.get('hard_hits', []))
@@ -759,8 +960,8 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
     if may_relax_shape or (vt and verdict.verdict == 'safe' and sig['floor'] == 'safe'):
         shape_links = sigmod.shape_link_evidence(msg, vt)
     if omit_review_shape:
-        sig = rule_signals(drop_review_shape=True)
-        add_context(sig)
+        trace.check("shape_relaxation", "triggered", "learned_shape")
+        sig = recheck("feedback", "learned_shape", drop_review_shape=True)
         effective_dev = [kind for kind in (dev or ()) if kind != 'nieuwe_vorm']
     elif may_relax_shape and not indicators:
         from .public_suffix import registrable_domain
@@ -776,9 +977,15 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
                                     asks=verdict.asks_for):
             # Reapply independent rules instead of subtracting from the maximum floor:
             # e.g. an IBAN or anomaly raise may have been hidden by an equal shape floor.
-            sig = rule_signals(benign_shape=True)
-            add_context(sig)
+            trace.check("shape_relaxation", "triggered", "benign_shape")
+            sig = recheck("recheck", "benign_shape", benign_shape=True)
             effective_dev = [kind for kind in dev if kind != 'nieuwe_vorm']
+        else:
+            trace.check("shape_relaxation", "no_match", "shape_unverified")
+    elif may_relax_shape:
+        trace.check("shape_relaxation", "suppressed", "new_indicators")
+    else:
+        trace.check("shape_relaxation", "skipped", "not_applicable")
     from .brand_domains import flatten as _flatten_brands
     brand_verified = bool(
         domain and domain in {d.strip().lower() for d in _flatten_brands(brand_sets) if d}
@@ -797,6 +1004,14 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
                                         link_history=bill_link_history)
     independent_signals = sig
     sig, decision = escalation.contact_decision(verdict, sig, contact)
+    initial_level = decision.level
+    assessment_reason = intake_trace.classification_reason(
+        0 if verdict.novelty_only else policy.ORDER.get(verdict.verdict, 1),
+        policy.ORDER.get(sig["floor"], 0), initial_level, invalid="inspection_model" in inspection)
+    if not initial_level and omit_review_shape:
+        assessment_reason = "learned_shape"
+    elif not initial_level and verdict.novelty_only and verdict.verdict != "safe":
+        assessment_reason = "novelty_only"
     if anomaly['hits']:
         decision.reasons = [*anomaly['hits'], *decision.reasons]
 
@@ -813,6 +1028,7 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
     fresh_evidence = bool(anomaly['hits'] or payment['changed'] or sig.get('hard')
                           or baseline_mod.raising_devs(effective_dev, relation))
     if known_campaign and not fresh_evidence:
+        trace.check("escalation", "suppressed", "known_campaign")
         decision = policy.annotate_known(decision, known_campaign)
     else:
         unrelated = (not (known['heard_from'] or known['sent_to']) if relation is None or relation_pilot
@@ -826,14 +1042,22 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
                 cfg=cfg.escalation, body=body, links=links, attachments=attachments,
                 own_domain=own_domain(cfg), trusted=cfg.trusted_senders,
                 personal_score=personal_score, relation=relation, dev=effective_dev, payment=payment)
+        else:
+            trace.check("escalation", "skipped", "unrelated_safe")
         if known_campaign and sig.get('hard') and cfg.escalation.enabled:
+            trace.check("escalation", "triggered", "fresh_hard_evidence")
             escalate = True
             esc_reasons = ['nieuw hard bewijs ondanks oudere conclusie', *sig.get('hard_hits', [])]
         if anomaly['hits'] and cfg.escalation.enabled:
+            trace.check("escalation", "triggered", "volume_anomaly")
             escalate = True
             esc_reasons = [*anomaly['hits'], *esc_reasons]
         if escalate:
             decision = policy.escalate_decision(decision, esc_reasons, suppress_alert=False)
+            trace.transition("escalation", "escalation", before=initial_level, after=decision.level,
+                             floor=sig["floor"], action=decision.action)
+            if decision.level != initial_level:
+                assessment_reason = "escalation"
         if payment['changed']:
             # Immediate payment warning stays visible regardless of downstream investigation.
             decision.alert = True
@@ -844,10 +1068,18 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
     if weak_shape and not pilot:
         decision = replace(decision, action='flag_only', colour='blue', reasons=[
             'Vormafwijking zonder nieuwe risicosignalen — alleen kleurmarkering', *decision.reasons])
+        assessment_reason = "shape_marker"
+        trace.transition("shape_marker", assessment_reason, before=decision.level, after=decision.level,
+                         action=decision.action)
     before_review = dict(action=decision.action, level=decision.level, alert=decision.alert)
     learned_spam = match == 'review_spam'
     if learned_spam or indicators:
         decision = policy.apply_review_feedback(decision, match=match, indicators=indicators)
+        feedback_reason = "learned_spam" if learned_spam else "new_indicators"
+        trace.transition("feedback", feedback_reason, before=before_review["level"], after=decision.level,
+                         floor=sig["floor"], action=decision.action)
+        if before_review["level"] != decision.level or before_review["action"] != decision.action:
+            assessment_reason = feedback_reason
         if indicators:
             sig['hits'].insert(0, decision.reasons[0])
     facts = dict(facts, subject=subject)
@@ -871,21 +1103,14 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
     from . import flag_investigation as investigation
     report = proof = None
     pending_result = dict(mode='card_only', flagged=False, copied=False, moved=False, in_place=False, folder='')
+    trigger_start = time.monotonic_ns()
     inv_gate = None
     inv_uv = 0
     _inv_human_trusted = False
-    if isinstance(store, Store) and _investigator_harness_enabled():
-        _from_addr_lc = str(facts.get('from_addr') or '').strip().lower()
-        _trusted_lc = {str(a).strip().lower() for a in (cfg.trusted_senders or ()) if str(a).strip()}
-        _inv_human_trusted = bool(
-            baseline_mod.human_trusted(
-                (relation or {}).get('kind'),
-                (relation or {}).get('kind_source'),
-            )
-            or (_from_addr_lc and _from_addr_lc in _trusted_lc)
-        )
-        inv_gate = investigator_mod.evaluate_doubt_gate(
-            verdict=verdict, signals=sig, decision=decision,
+
+    def evaluate_gate(signals):
+        return investigator_mod.evaluate_doubt_gate(
+            verdict=verdict, signals=signals, decision=decision,
             identity_ctx=identity_ctx, thread_pivot=thread_pivot,
             style_drift=style_drift, infra_drift=infra_drift, payment=payment,
             mailbox_surprise=mailbox_surprise,
@@ -896,8 +1121,32 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
             flood_buried_alert=flood_buried_alert,
             human_trusted=_inv_human_trusted,
         )
+
+    gate_available = isinstance(store, Store)
+    gate_enabled = gate_available and _investigator_harness_enabled()
+    if gate_available:
+        trace.context(investigator=gate_enabled)
+    if gate_enabled:
+        _from_addr_lc = str(facts.get('from_addr') or '').strip().lower()
+        _trusted_lc = {str(a).strip().lower() for a in (cfg.trusted_senders or ()) if str(a).strip()}
+        _inv_human_trusted = bool(
+            baseline_mod.human_trusted(
+                (relation or {}).get('kind'),
+                (relation or {}).get('kind_source'),
+            )
+            or (_from_addr_lc and _from_addr_lc in _trusted_lc)
+        )
+        inv_gate = evaluate_gate(sig)
         if inv_gate.get('investigate'):
+            review_reason = "gate_triggered"
+            trace.check("review_gate", "triggered", review_reason, gates=pipeline_metrics.gate_codes(inv_gate))
             inv_uv = investigator_worker.can_enqueue(store, cfg.imap.mailbox)
+        else:
+            review_reason = "no_gate_matched"
+            trace.check("review_gate", "no_match", review_reason)
+    else:
+        review_reason = "investigator_disabled" if gate_available else "gate_unavailable"
+        trace.check("review_gate", "skipped", review_reason)
     hold_phase1 = bool(
         not pilot
         and 'inspection_model' not in inspection
@@ -913,7 +1162,60 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
     investigated = ('inspection_model' not in inspection and isinstance(store, Store) and cfg.actions.mode != 'dark'
                     and not hold_phase1
                     and not (pilot and weak_shape) and investigation.required(decision, sig))
+    if hold_phase1:
+        trace.transition("review_hold", "awaiting_investigator", level=decision.level,
+                         action=decision.action, held=True)
+    if investigated:
+        trace.check("inline_review", "triggered", "warning_present")
+    elif "inspection_model" in inspection:
+        trace.check("inline_review", "skipped", "invalid_model")
+    elif not gate_available:
+        trace.check("inline_review", "skipped", "gate_unavailable")
+    elif cfg.actions.mode == "dark":
+        trace.check("inline_review", "skipped", "dark_mode")
+    elif hold_phase1:
+        trace.check("inline_review", "skipped", "awaiting_investigator")
+    elif pilot and weak_shape:
+        trace.check("inline_review", "skipped", "profile_guard")
+    else:
+        trace.check("inline_review", "no_match", "no_warning")
+    telemetry.event("trigger", "ok", (time.monotonic_ns() - trigger_start) // 1_000_000,
+                    gates=pipeline_metrics.gate_codes(inv_gate),
+                    triggers=len((inv_gate or {}).get("reasons") or ()), held=hold_phase1,
+                    escalated=escalate, floor=sig["floor"], level=decision.level, action=decision.action)
     validity = store.uidvalidity(cfg.imap.mailbox) if investigated else None
+
+    action_attempted = False
+
+    def apply_action():
+        nonlocal action_attempted
+        action_attempted = True
+        with telemetry.span("action") as step:
+            result = actions.apply_decision(
+                cfg=cfg, uid=uid, message_id=message_id, decision=decision, box=box, signals=sig,
+            )
+            performed = any(result.get(key) for key in ("flagged", "copied", "moved", "gmail_labelled"))
+            outcome = "ok" if performed else "skipped"
+            if result.get("reason") in {"copy_unverified", "expunge_unverified", "folder_create_failed"}:
+                outcome = "error"
+            elif result.get("reason") and not result.get("moved"):
+                outcome = "blocked"
+            step.finish(outcome, action=decision.action, action_reason=result.get("reason") or None,
+                        flagged=bool(result.get("flagged")), labelled=bool(result.get("gmail_labelled")),
+                        copied=bool(result.get("copied")), moved=bool(result.get("moved")))
+            return result
+
+    # Capture history before writing this message. Later manual requests must
+    # never use observations made after the original decision.
+    history = bill_link_history
+    if (history is None and message_id and facts["from_addr"] and links
+            and (decision.level or investigated or (inv_gate or {}).get("investigate"))
+            and hasattr(store, "shape_link_history")):
+        history = store.shape_link_history(facts["from_addr"], message_id)
+    sig["learned_spam"] = learned_spam
+    sig["inspection_incomplete"] = bool(inspection - {"inspection_disabled"} or links_truncated)
+    if not investigated:
+        telemetry.event("flag_investigation", "skipped", 0, held=hold_phase1)
     if investigated:
         imap_ctx = None
         if (_imap_context_enabled() and _second_opinion_ai_enabled()
@@ -921,19 +1223,20 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
             from . import imap_context as _imap_ctx
             try:
                 from . import i18n as _i18n
-                imap_ctx = _imap_ctx.gather_doubt_context(
-                    box,
-                    msg=msg,
-                    facts=facts,
-                    refs=refs,
-                    subject_key_text=subj_key,
-                    exclude_uid=uid,
-                    exclude_mid=message_id,
-                    claimed_org=verdict.claimed_org,
-                    auth=sig['auth'],
-                    enable_full_body=_imap_full_body_enabled(),
-                    lang=_i18n.active_language(),
-                )
+                with telemetry.span("imap_context"):
+                    imap_ctx = _imap_ctx.gather_doubt_context(
+                        box,
+                        msg=msg,
+                        facts=facts,
+                        refs=refs,
+                        subject_key_text=subj_key,
+                        exclude_uid=uid,
+                        exclude_mid=message_id,
+                        claimed_org=verdict.claimed_org,
+                        auth=sig['auth'],
+                        enable_full_body=_imap_full_body_enabled(),
+                        lang=_i18n.active_language(),
+                    )
                 if imap_ctx and imap_ctx.get('inspection_limit'):
                     inspection.add('inspection_limit')
             except _imap_ctx.ImapRestoreError:
@@ -943,10 +1246,12 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
                 imap_ctx = None
 
         def no_other_floor():
-            other = rule_signals(benign_shape=True)
-            add_context(other)
-            return (not indicators and not learned_spam and other['floor'] == 'safe' and not other['hard']
-                    and not escalate and not recent)
+            other = recheck("alternative", "alternative_only", benign_shape=True)
+            clear = (not indicators and not learned_spam and other['floor'] == 'safe' and not other['hard']
+                     and not escalate and not recent)
+            trace.check("independent_floor", "no_match" if clear else "triggered",
+                        "no_other_floor" if clear else "independent_warning", floor=other["floor"])
+            return clear
 
         def ai_reviewer(cur_report):
             so_llm = effective_investigator_llm(cfg)
@@ -982,26 +1287,37 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
                 elif norm_b.get('amount_cents') and store.amount_is_outlier(norm_b['payee'], norm_b['amount_cents'], from_addr=facts['from_addr']):
                     pre_bill_warning = 'amount_outlier'
         try:
-            report, proof = investigation.investigate(
-                store, uid=uid, validity=validity, msg=msg, facts=facts, sig=sig,
-                decision=decision, verdict=verdict, relation=relation, payment=payment,
-                vt=vt, message_id=message_id,
-                attachments=attachments or any(p.get_content_disposition() == 'attachment' for p in msg.walk()),
-                verify_floor=no_other_floor, authserv=cfg.imap.authserv_id, own_domain=own_domain(cfg),
-                allow_dns=not (learned_spam or indicators),
-                ai_reviewer=(ai_reviewer if _second_opinion_ai_enabled() else None),
-                pub_intel=pub_intel, learned_spam=learned_spam,
-                domain_relation=domain_relation,
-                brand_verified=brand_verified, bill_warning=pre_bill_warning,
-                imap_context=imap_ctx)
+            with telemetry.span("flag_investigation") as step:
+                second_opinion = _second_opinion_ai_enabled()
+                trace.context(second_opinion=second_opinion)
+                report, proof = investigation.investigate(
+                    store, uid=uid, validity=validity, msg=msg, facts=facts, sig=sig,
+                    decision=decision, verdict=verdict, relation=relation, payment=payment,
+                    vt=vt, message_id=message_id,
+                    attachments=attachments or any(p.get_content_disposition() == 'attachment' for p in msg.walk()),
+                    verify_floor=no_other_floor, authserv=cfg.imap.authserv_id, own_domain=own_domain(cfg),
+                    allow_dns=not (learned_spam or indicators),
+                    ai_reviewer=(ai_reviewer if second_opinion else None),
+                    pub_intel=pub_intel, learned_spam=learned_spam,
+                    domain_relation=domain_relation,
+                    brand_verified=brand_verified, bill_warning=pre_bill_warning,
+                    imap_context=imap_ctx, link_history=history, current_links=links)
+                step.finish("partial" if report.get("ai_review_error") else "ok",
+                            escalated=bool(report.get("ai_escalated")))
             report['completed'] = True
         except Exception as exc:
+            trace.check("inline_review", "error", "inline_failed")
             log.warning('flag investigation unavailable: %s', type(exc).__name__)
             report = investigation.dossier(decision, sig)
             report['summary'] = 'Onderzoek niet voltooid; jij beslist.'
         if report.get('ai_review_error') or not report.get('completed'):
             inspection.add('inspection_investigation')
-        if not validity or inspection - {'inspection_disabled'}:
+        if not validity or links_truncated or inspection - {'inspection_disabled'}:
+            if proof:
+                trace.check("inline_lowering", "suppressed",
+                            "validity_missing" if not validity else "inspection_incomplete",
+                            level=decision.level, floor=sig["floor"])
+                telemetry.event("lowering", "blocked", 0, blocker="inspection")
             proof = None
         # The existing advice publisher is bound to the same open question;
         # do not enqueue a second standalone escalation card for this mail.
@@ -1019,12 +1335,20 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
             if rdap_hit not in decision.reasons:
                 decision = replace(decision, reasons=[*decision.reasons, rdap_hit])
             if decision.level < 2:
+                assessment_reason = "rdap_young"
+                trace.transition("inline_result", assessment_reason, before=decision.level, after=2,
+                                 action=decision.action, floor=sig["floor"])
                 decision = replace(decision, level=2, kind='high', colour='red')
         if report.get('ai_escalated') and decision.level < 2:
+            assessment_reason = "ai_escalated"
+            trace.transition("inline_result", assessment_reason, before=decision.level, after=2,
+                             action=decision.action, floor=sig["floor"])
             esc_hit = f"AI second-opinion verhoogde risico: {report.get('summary') or 'verdacht'}"
             reasons = [*decision.reasons, esc_hit] if esc_hit not in decision.reasons else list(decision.reasons)
             decision = replace(decision, level=2, kind='high', colour='orange', reasons=reasons)
         if report['outcome'] == 'mens':
+            trace.transition("inline_result", "human_review", before=decision.level, after=decision.level,
+                             action=decision.action, floor=sig["floor"])
             decision = replace(decision, alert=True,
                                kind='high' if decision.level >= 2 or report['verdict'] == 'schadelijk' else 'review')
         if pilot:
@@ -1035,9 +1359,7 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
         elif keep_quarantine:
             # Execute the unified ActionPlan immediately for level-3 phishing,
             # provable high-confidence hard signals, or learned repeat spam.
-            done = actions.apply_decision(
-                cfg=cfg, uid=uid, message_id=message_id, decision=decision, box=box, signals=sig,
-            )
+            done = apply_action()
         else:
             done = dict(mode=cfg.actions.mode, flagged=False, copied=False,
                         moved=False, in_place=decision.action == 'flag_only', folder='')
@@ -1050,9 +1372,7 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
         done = dict(mode=cfg.actions.mode, flagged=False, copied=False,
                     moved=False, in_place=False, folder='')
     else:
-        done = actions.apply_decision(
-            cfg=cfg, uid=uid, message_id=message_id, decision=decision, box=box, signals=sig,
-        )
+        done = apply_action()
     if observed is not None and profile_signals is not None and observer is not None:
         def observe_assessment(cur, mailbox):
             profile_learning.record_assessment(
@@ -1097,6 +1417,12 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
                     signal_codes=sorted(ev_codes),
                     action=decision.action, route=decision.route, result=done,
                     payment=attachment_text.durable_payment(payment), virustotal=vt)
+    snapshot = investigation_evidence.snapshot(
+        signals=sig, verdict=verdict, payment=payment, links=links, history=history,
+        incomplete=bool(inspection - {"inspection_disabled"}), ocr_has_text=bool(ocr_excerpt),
+        brand_verified=brand_verified, relation=relation,
+    )
+    evidence["investigation_evidence"] = snapshot
     if catchup:
         evidence['catchup'] = True
         if not effective_apply_imap:
@@ -1265,15 +1591,14 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
     evidence['contact_assessment'] = contact
     if contact['first_contact'] and contact['kind'] == 'A' and decision.action == 'none':
         evidence['contact_assessment']['note'] = 'eerste contact, geen verder signaal'
-    evidence['model_contact'] = dict(asks_for=verdict.asks_for, novelty_only=verdict.novelty_only)
+    evidence['model_contact'] = dict(asks_for=verdict.asks_for, novelty_only=verdict.novelty_only,
+                                     payment_kind=verdict.payment_kind)
     if verdict.claimed_org:
         evidence['model_contact']['claimed_org'] = verdict.claimed_org
     if getattr(verdict, 'sender_brand_fit', 'unknown') != 'unknown':
         evidence['model_contact']['sender_brand_fit'] = verdict.sender_brand_fit
-    if getattr(verdict, 'payment_kind', 'none') != 'none':
-        evidence['model_contact']['payment_kind'] = verdict.payment_kind
-        if verdict.payment_kind == 'autopay_or_prepaid' and (verdict.asks_for or {}).get('payment'):
-            evidence['model_contact']['payment_kind_mismatch'] = True
+    if verdict.payment_kind == 'autopay_or_prepaid' and (verdict.asks_for or {}).get('payment'):
+        evidence['model_contact']['payment_kind_mismatch'] = True
     blocked_alert = any("geblokkeerd (kaart)" in h for h in (sig.get("hits") or []))
 
     def emit_alert(*, bill_warning=None):
@@ -1319,10 +1644,8 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
         else:
             store.add_alert(kind, text)
 
-    store.observe_payment(payment, body)
-    store._write('BEGIN' if hasattr(store, 'dsn') else 'BEGIN IMMEDIATE')
     flood_suppress_push = False
-    try:
+    with _decision_transaction(store, payment, body):
         if isinstance(store, Store) and (pilot or decision.bill or decision.alert):
             # The portal takes the sender lock before the source row lock.
             with store.db.cursor() as cur:
@@ -1349,6 +1672,8 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
                     investigation.audit(store, validity=validity, uid=uid, report=report, proof=proof)
                 except Exception:
                     store._write('ROLLBACK TO SAVEPOINT flag_audit')
+                    trace.check("inline_lowering", "error", "audit_failed", level=decision.level, floor=sig["floor"])
+                    telemetry.event('lowering', 'blocked', 0, blocker='audit_failed')
                     report['summary'] = 'Bewijs gevonden, maar audit niet opgeslagen; jij beslist.'
                 else:
                     method = proof.get('method')
@@ -1361,6 +1686,11 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
                     else:
                         low_summary = ('De afzender gebruikt een mailinglijstkenmerk en links van het eigen domein. '
                                        'Dat verklaart de gewijzigde vorm.')
+                    assessment_reason = "audited_lowering"
+                    trace.check("inline_lowering", "triggered", assessment_reason, level=decision.level,
+                                floor=sig["floor"])
+                    trace.transition("inline_result", assessment_reason, before=decision.level,
+                                     after=0, floor="safe", action="flag_only")
                     decision = replace(decision, action='flag_only', level=0, alert=False, route='', colour='blue')
                     report.update(verdict='legitiem', outcome='verlaagd', summary=low_summary, evidence=proof)
                     evidence.update(first_floor=evidence['floor'], floor='safe', effective_level=0,
@@ -1377,6 +1707,8 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
                     bill_warning = ('review', f"Afwijkend bedrag — {bill['payee']} "
                                     f"€ {bill['amount_cents'] / 100:.2f}, eerder veel anders.")
         if bill_warning:
+            trace.check("bill_warning", "triggered",
+                        "bill_account_changed" if bill_warning[0] == "high" else "payment_outlier")
             evidence['bill_warning'] = bill_warning[1]
             evidence['bill_warning_code'] = 'iban_changed' if bill_warning[0] == 'high' else 'amount_outlier'
         lowered_inline = bool(report and report.get('outcome') == 'verlaagd')
@@ -1385,21 +1717,19 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
             # Re-evaluate the doubt gate against the post-lowering decision/floor so a
             # soft Phase-1 review already cleared by flag_investigation does not enqueue
             # an investigator job on a stale `phase1_review` reason or stale `review` floor.
-            inv_gate = investigator_mod.evaluate_doubt_gate(
-                verdict=verdict, signals=inv_sig, decision=decision,
-                identity_ctx=identity_ctx, thread_pivot=thread_pivot,
-                style_drift=style_drift, infra_drift=infra_drift, payment=payment,
-                mailbox_surprise=mailbox_surprise,
-                composite_drift=composite_drift,
-                sender_prior_asks=sender_prior_asks,
-                domain_prior_asks=domain_prior_asks,
-                style_sample_n=style_sample_n,
-                flood_buried_alert=flood_buried_alert,
-                human_trusted=_inv_human_trusted,
-            )
+            with trace.evaluation("recheck"):
+                inv_gate = evaluate_gate(inv_sig)
+                matched = bool(inv_gate and inv_gate.get("investigate"))
+                review_reason = "gate_triggered" if matched else "gate_cleared_after_lowering"
+                trace.check("review_gate", "triggered" if matched else "no_match", review_reason)
+                trace.transition("gate_recheck", review_reason, level=decision.level,
+                                 floor=inv_sig["floor"], gates=pipeline_metrics.gate_codes(inv_gate))
         inv_job_id = None
         if inv_gate and inv_gate.get('investigate'):
             evidence['investigator_gate'] = dict(inv_gate, hold_active=hold_phase1)
+            if inv_uv <= 0:
+                review_reason = "queue_unavailable"
+                telemetry.event("enqueue", "unavailable", 0, queued=False, gates=pipeline_metrics.gate_codes(inv_gate))
             if inv_uv > 0:
                 inv_payload = investigator_worker.build_job_payload(
                     facts=facts, auth=sig['auth'], signals=inv_sig, verdict=verdict,
@@ -1409,7 +1739,8 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
                     style_drift=style_drift, infra_drift=infra_drift,
                     pub_intel=pub_intel, rdap_young=bool(report and report.get('rdap_young')),
                     brand_verified=brand_verified,
-                    bill_warning=(bill_warning[1] if bill_warning else None),
+                    bill_warning=evidence.get("bill_warning_code"),
+                    evidence_snapshot=snapshot, delivery_sha256=delivery_digest,
                     refs=refs, subject_key_text=subj_key,
                     composite_drift=composite_drift,
                     mailbox_surprise=mailbox_surprise,
@@ -1425,20 +1756,25 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
                     inv_payload['catchup'] = True
                     inv_payload['catchup_suppress_push'] = effective_suppress_push
                     inv_payload['catchup_observe_only'] = not effective_apply_imap
-                inv_job_id = investigator_worker.enqueue_job(
-                    store,
-                    mailbox=cfg.imap.mailbox,
-                    uidvalidity=inv_uv,
-                    uid=uid,
-                    message_id=message_id,
-                    gate_reasons=list(inv_gate.get('reasons') or ()),
-                    phase1_level=decision.level,
-                    phase1_verdict=verdict.verdict,
-                    phase1_confidence=verdict.confidence,
-                    hold_alert=bool(hold_phase1 and not bill_warning),
-                    payload=inv_payload,
-                    in_transaction=True,
-                )
+                with telemetry.span("enqueue") as step:
+                    inv_job_id = investigator_worker.enqueue_job(
+                        store,
+                        mailbox=cfg.imap.mailbox,
+                        uidvalidity=inv_uv,
+                        uid=uid,
+                        message_id=message_id,
+                        gate_reasons=list(inv_gate.get('reasons') or ()),
+                        phase1_level=decision.level,
+                        phase1_verdict=verdict.verdict,
+                        phase1_confidence=verdict.confidence,
+                        hold_alert=bool(hold_phase1 and not bill_warning),
+                        payload=inv_payload,
+                        in_transaction=True,
+                    )
+                    step.finish("ok" if inv_job_id is not None else "unavailable",
+                                queued=inv_job_id is not None, gates=pipeline_metrics.gate_codes(inv_gate))
+                    if inv_job_id is None:
+                        review_reason = "queue_rejected"
         _maturity_now = (identity_ctx or {}).get('maturity_tier') or (
             'cold' if is_cold_pre else 'inbound_only'
         )
@@ -1487,26 +1823,40 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
             store.add_alert('high', flood['alert_text'])
         if send_notice:
             emit_alert(bill_warning=bill_warning)
-        store._write('COMMIT')
-    except BaseException:
-        store._write('ROLLBACK')
-        raise
+    complete = not (inspection - {"inspection_disabled"})
+    # Bind only committed jobs. A rolled-back savepoint or ledger transaction
+    # cannot be the origin of a later investigator run.
+    if inv_job_id is not None:
+        telemetry.bind_job(inv_job_id)
+    if hold_phase1 and not held_ok:
+        trace.transition("review_hold", "hold_released", level=decision.level, action=decision.action, held=False)
+    trace.transition("review_selection", review_reason, queued=inv_job_id is not None, held=held_ok,
+                     level=decision.level, action=decision.action, gates=pipeline_metrics.gate_codes(inv_gate))
+    if send_notice or flood_suppress_push or held_ok or decision.alert:
+        alert_reason = ("alert_requested" if send_notice else "flood_suppression" if flood_suppress_push
+                        else "awaiting_investigator" if held_ok else "no_alert")
+        trace.transition("alert_selection", alert_reason, level=decision.level, held=held_ok)
+    trace.transition("assessment", assessment_reason, before=initial_level, after=decision.level,
+                     verdict=verdict.verdict, confidence=verdict.confidence, floor=evidence["floor"],
+                     hard=bool(sig.get("hard")), level=decision.level, action=decision.action)
+    telemetry.event("verdict", "ok" if complete else "incomplete", 0,
+                    verdict=verdict.verdict, floor=evidence["floor"],
+                    hard=bool(sig.get("hard")), level=decision.level, action=decision.action,
+                    signals=evidence["signal_codes"], incomplete=not complete, alert_emitted=send_notice,
+                    queued=inv_job_id is not None, lowered=lowered, held=held_ok)
+    telemetry.checkpoint()
     if flood_suppress_push:
         campaign_mod.increment_flood_suppressed(store, cfg.imap.mailbox)
     if inv_job_id is not None and investigator_wake is not None:
         investigator_wake.set()
     if not pilot and effective_apply_imap and report and decision.action == 'flag_only':
         # Ordinary second-pass colouring follows the durable ledger write.
-        done = actions.apply_decision(
-            cfg=cfg, uid=uid, message_id=message_id, decision=decision, box=box, signals=sig,
-        )
+        done = apply_action()
         evidence['result'] = done
         store.record_decision_evidence(uid, evidence)
     elif not pilot and effective_apply_imap and hold_phase1 and not held_ok and decision.action != 'none':
         # Fail-closed: bill_warning or failed enqueue released the hold; apply Phase-1 IMAP action now.
-        done = actions.apply_decision(
-            cfg=cfg, uid=uid, message_id=message_id, decision=decision, box=box, signals=sig,
-        )
+        done = apply_action()
         evidence['result'] = done
         store.record_decision_evidence(uid, evidence)
     elif (not pilot or profile_decision is None) and _final_clean_for_checked(
@@ -1518,11 +1868,17 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
             not pilot or investigator_worker._profile_imap_blocked_reason(
                 store.db, cfg.imap.mailbox.strip().lower(), cfg, facts['from_addr'], message_id) is None):
         # #106: opt-in Checked marker on a FINAL clean verdict (Stage 2 would stamp it otherwise).
-        checked = actions.mark_checked(box, uid, cfg.actions)
+        with telemetry.span("checked") as step:
+            checked = actions.mark_checked(box, uid, cfg.actions)
+            step.finish("ok" if checked else "skipped", checked=bool(checked),
+                        mailbox_effects=["checked_applied" if checked else "checked_refused"])
         if checked:
             done = dict(done or {}, checked=True)
             evidence['result'] = done
             store.record_decision_evidence(uid, evidence)
+    if not action_attempted:
+        reason = "profile_card_only" if pilot else "catchup_observe_only" if not effective_apply_imap else None
+        telemetry.event("action", "skipped", 0, held=held_ok, action_reason=reason, action=decision.action)
     if thread_keys:
         applied = any(h.startswith("eigen domein, wijkt af:") for h in sig["hits"])
         if applied or recent:
@@ -1539,7 +1895,6 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
         or _auth_dict.get("local_submission")
         or _auth_dict.get("local_mta_injected")
     )
-    complete = not (inspection - {'inspection_disabled'})
     if not dry_run and complete and decision.level == 0 and not sig.get("hard") and verdict.verdict == "safe" and _auth_ok:
         # P0 anti-poisoning: record sender_infra only post-verdict on safe + authenticated mail.
         try:
@@ -1608,8 +1963,10 @@ def process_uid(cfg: Config, store: Store, box: Mailbox, uid: int,
             relation_live.capture(store.dsn,cfg.imap.mailbox,validity,uid,message_id,relation_first_seen,msg,facts)
         except Exception as exc:
             log.warning('relation context preparation unavailable: %s', type(exc).__name__)
-    if inspection - {'inspection_disabled'}:
+    if not complete:
         _note_incomplete(store)
+    # The effective decision includes rule floors and any audited soft lowering.
+    run.finish(next((name for name, level in policy.ORDER.items() if level == decision.level), "ok"))
     log.info("uid=%s %s -> %s %s", uid, verdict.verdict, decision.action, done)
     return decision.action
 
@@ -1695,8 +2052,18 @@ def _isolate_poison_uid(
     *,
     attempts: int,
     suppress_push: bool = False,
+    uidvalidity: int | None = None,
+    catchup: bool = False,
 ) -> None:
     """Persist fail-closed error status + privacy-safe manual-review alert for a stuck UID."""
+    with telemetry.run(store, cfg.imap.mailbox, uidvalidity, uid, kind="recovery", attempt=attempts,
+                       trigger="catchup" if catchup else "retry") as run:
+        with telemetry.span("db", attempt=attempts):
+            _persist_isolation(cfg, store, uid, exc, attempts=attempts, suppress_push=suppress_push)
+        run.finish("isolated")
+
+
+def _persist_isolation(cfg, store, uid, exc, *, attempts, suppress_push):
     db = getattr(store, "db", None)
     if db is not None:
         try:
@@ -1788,7 +2155,7 @@ def _judge_backlog(cfg: Config, store, box, uids, baseline, *, dry_run: bool, ca
             if not dry_run:
                 store.set_last_uid(cfg.imap.mailbox, uid)
             continue
-        kw = {}
+        kw = {"uidvalidity": uv, "attempt": (uid_errors or {}).get(err_key, ("", 0))[1] + 1}
         if card_guard:
             kw['card_guard'] = True
         if investigator_wake is not None:
@@ -1806,7 +2173,7 @@ def _judge_backlog(cfg: Config, store, box, uids, baseline, *, dry_run: bool, ca
                     uid, exc_type, attempts, threshold,
                 )
                 raise
-            _isolate_poison_uid(cfg, store, uid, exc, attempts=attempts)
+            _isolate_poison_uid(cfg, store, uid, exc, attempts=attempts, uidvalidity=uv)
             uid_errors.pop(err_key, None)
             store.set_last_uid(cfg.imap.mailbox, uid)
             continue
@@ -1842,13 +2209,24 @@ def _enqueue_human_investigation(
     ocr_timed_out: bool = False,
     source_folder: str = "",
     in_transaction: bool = True,
+    evidence_snapshot=None,
+    delivery_sha256=None,
+    bill_warning=None,
+    pub_intel=None,
+    rdap_young=False,
+    relation=None,
+    brand_verified=False,
+    ocr_has_text=False,
 ):
     payload = investigator_worker.build_job_payload(
         facts=facts, auth=auth, signals=signals_dict, verdict=verdict,
         decision=decision, links=links, attachments=attachments,
         payment=payment, refs=refs, subject_key_text=subject_key_text,
-        ocr_used=ocr_used,
+        ocr_used=ocr_used, ocr_has_text=ocr_has_text,
         ocr_timed_out=ocr_timed_out,
+        evidence_snapshot=evidence_snapshot, delivery_sha256=delivery_sha256,
+        bill_warning=bill_warning, pub_intel=pub_intel, rdap_young=rdap_young,
+        relation=relation, brand_verified=brand_verified,
         source_folder=source_folder,
     )
     return investigator_worker.enqueue_job(
@@ -1988,7 +2366,7 @@ def run_once(cfg: Config, *, dry_run: bool = False) -> int:
         live_all = box.uids_since(last)
         uids = live_all[: cfg.limits.max_mails_per_cycle]
         has_live_backlog = len(live_all) > len(uids)
-        _judge_backlog(cfg, store, box, uids, baseline, dry_run=dry_run, card_guard=pilot)
+        _judge_backlog(cfg, store, box, uids, baseline, dry_run=dry_run, card_guard=pilot, uv=uv)
         catchup_res = {"processed": 0, "skipped": 0}
         if not dry_run and isinstance(store, Store):
             catchup.process_pending_command(store, cfg, box, uv=uv)
@@ -1997,7 +2375,7 @@ def run_once(cfg: Config, *, dry_run: bool = False) -> int:
                     store, cfg, box, uv=uv,
                     judge_uid_fn=lambda c_uid, *, apply_actions, suppress_push: process_uid(
                         cfg, store, box, c_uid, dry_run=False, baseline=baseline,
-                        card_guard=pilot, catchup=True,
+                        card_guard=pilot, catchup=True, uidvalidity=uv,
                         catchup_apply_actions=apply_actions, suppress_push=suppress_push,
                     ),
                     dry_run=dry_run,
@@ -2068,6 +2446,7 @@ def run_forever(cfg: Config) -> int:
                     "last_poll": int(last_ok_poll),
                     "new": 0,
                     "mode": cfg.actions.mode,
+                    "telemetry_dropped": telemetry.dropped(),
                     "consecutive_errors": 0,
                     "last_error": "",
                     "last_error_at": 0,
@@ -2118,13 +2497,15 @@ def run_forever(cfg: Config) -> int:
                         store, cfg, box, uv=uv,
                         judge_uid_fn=lambda c_uid, *, apply_actions, suppress_push: process_uid(
                             cfg, store, box, c_uid, dry_run=False, baseline=baseline,
-                            card_guard=pilot, investigator_wake=inv_wake, catchup=True,
+                            card_guard=pilot, investigator_wake=inv_wake, catchup=True, uidvalidity=uv,
+                            attempt=catchup_uid_errors.get((uv, c_uid), ("", 0))[1] + 1,
                             catchup_apply_actions=apply_actions, suppress_push=suppress_push,
                         ),
                         uid_errors=catchup_uid_errors,
                         is_deterministic_fn=_is_deterministic_uid_error,
                         isolate_uid_fn=lambda c_uid, exc, *, attempts, suppress_push=False: _isolate_poison_uid(
                             cfg, store, c_uid, exc, attempts=attempts, suppress_push=suppress_push,
+                            uidvalidity=uv, catchup=True,
                         ),
                     )
                     if catchup_res.get("processed") or catchup_res.get("skipped"):
@@ -2156,6 +2537,7 @@ def run_forever(cfg: Config) -> int:
                 "new": len(uids),
                 "mode": cfg.actions.mode,
                 "incomplete_inspections": getattr(store, "incomplete_inspections", 0),
+                "telemetry_dropped": telemetry.dropped(),
                 "consecutive_errors": 0,
                 "last_error": "",
                 "last_error_at": 0,
@@ -2192,6 +2574,7 @@ def run_forever(cfg: Config) -> int:
                 "new": 0,
                 "mode": cfg.actions.mode,
                 "incomplete_inspections": getattr(store, "incomplete_inspections", 0),
+                "telemetry_dropped": telemetry.dropped(),
                 "consecutive_errors": consecutive_errors,
                 "last_error": last_error,
                 "last_error_at": int(last_error_at),

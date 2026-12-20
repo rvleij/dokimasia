@@ -12,7 +12,7 @@ from psycopg2.extras import Json, RealDictCursor
 from .actions import FLAG_COLOURS, ALL_BITS, dokimasia_keyword_for, thunderbird_label_for
 from . import actions as _actions
 from .policy import DEFAULT_QUARANTINE_FOLDER, KNOWN_QUARANTINE_FOLDERS
-from . import decisions, profile_observation as obs, review_feedback
+from . import decisions, profile_observation as obs, review_feedback, telemetry
 from .features import registrable_domain
 
 log = logging.getLogger(__name__)
@@ -269,6 +269,7 @@ def _stage(cur, action, status, stage, proof):
     cur.execute('UPDATE profile_action_outbox SET status=%s,stage=%s,proof=%s WHERE action_id=%s',
                 (status, stage, Json(proof), action))
     _event(cur, action, stage, proof)
+    telemetry.event("mailbox_action", status, 0, operation=stage)
 
 
 def _finish(cur, action, status, reason, proof):
@@ -415,8 +416,11 @@ def _run_move(db, cur, box, cfg, a):
 
     def dest_ok():
         folder = proof.get('target_folder') or target_folder
-        dest = box.profile_probe(folder, proof['dest_validity'], proof['dest_uid'], readonly=True)
-        return bool(dest and dest.digest == digest)
+        with telemetry.span("verification", operation="copy") as step:
+            dest = box.profile_probe(folder, proof['dest_validity'], proof['dest_uid'], readonly=True)
+            verified = bool(dest and dest.digest == digest)
+            step.finish("ok" if verified else "uncertain", operation="copy", verified=verified)
+            return verified
 
     def reconcile():
         try:
@@ -596,10 +600,14 @@ def _manual_move(box, a, *, gate, checkpoint, finish):
         return target_state() == 'present'
 
     def target_state():
-        result = box.profile_probe(target, proof['dest_validity'], proof['dest_uid'], readonly=True)
-        if result is None:
-            return 'absent'
-        return 'present' if result.digest == digest and not deleted(result) else 'unknown'
+        with telemetry.span("verification", operation="copy") as step:
+            result = box.profile_probe(target, proof['dest_validity'], proof['dest_uid'], readonly=True)
+            if result is None:
+                step.finish("uncertain", operation="copy", verified=False)
+                return 'absent'
+            verified = result.digest == digest and not deleted(result)
+            step.finish("ok" if verified else "uncertain", operation="copy", verified=verified)
+            return 'present' if verified else 'unknown'
 
     def deleted(item):
         return r'\deleted' in {x.lower() for x in item.flags}
@@ -783,6 +791,39 @@ def _run_manual(db, cur, box, cfg, a):
     _manual_move(box, a, gate=gate, checkpoint=checkpoint, finish=finish)
 
 
+def _execute_action(db, cur, box, cfg, a, *, manual=False):
+    """Time one executor pass and report the durable result, including read-only recovery."""
+    recovering = a["action_status"] != "pending"
+    trigger = "reconciliation" if recovering else ("human" if manual else "automatic")
+    # Manual moves may use a Junk/quarantine alias. Only the original decision
+    # supplies the INBOX delivery key for the timeline.
+    validity = a["message_validity"] if manual else a["uidvalidity"]
+    uid = a["message_uid"] if manual else a["uid"]
+    effect = a["effective_action"]
+    with telemetry.run(
+        db, cfg.imap.mailbox, validity, uid, kind="profile_action", trigger=trigger,
+        enabled=bool(validity and uid), profile_action_id=a["action_id"],
+    ) as run:
+        if not recovering and isinstance(a.get("queue_ms"), int):
+            telemetry.event("queue_wait", "ok", max(0, a["queue_ms"]))
+        with telemetry.span("profile_action", profile_effect=effect) as step:
+            if manual:
+                _run_manual(db, cur, box, cfg, a)
+            elif effect == "flag" and a["action_status"] != "copy_verified":
+                _run_flag(db, cur, box, cfg, a)
+            elif effect == "move":
+                _run_move(db, cur, box, cfg, a)
+            cur.execute("""SELECT o.status, r.reason FROM profile_action_outbox o
+                           LEFT JOIN profile_action_receipt r USING(action_id)
+                           WHERE o.action_id=%s""", (a["action_id"],))
+            receipt = cur.fetchone()
+            status = receipt["status"]
+            step.finish(status, profile_effect=effect, recovered=recovering,
+                        action_reason=receipt.get("reason"), verified=status == "succeeded")
+        run.finish(status)
+        return status
+
+
 def _drain_manual(db, cur, mailbox, cfg, box, limit):
     """Run inside the sole P1 executor session, before untouched AUTO work."""
     cur.execute("SELECT to_regclass('profile_manual_gate') IS NOT NULL AS installed")
@@ -797,8 +838,11 @@ def _drain_manual(db, cur, mailbox, cfg, box, limit):
         return state['stopped']
     cur.execute('''SELECT o.*,o.status AS action_status, o.manual_folder AS source_folder,
                         o.manual_uidvalidity AS uidvalidity,o.manual_uid AS uid,o.manual_digest AS snapshot_digest,
-                        o.manual_mid AS message_id
-                   FROM profile_action_outbox o WHERE o.mailbox=%s AND o.version='profile_manual_v1'
+                        o.manual_mid AS message_id, s.uidvalidity AS message_validity, s.uid AS message_uid,
+                        (EXTRACT(EPOCH FROM (now() - o.created_at)) * 1000)::bigint AS queue_ms
+                   FROM profile_action_outbox o LEFT JOIN decision_review_source s
+                     ON (s.mailbox, s.id)=(o.mailbox, o.decision_id)
+                   WHERE o.mailbox=%s AND o.version='profile_manual_v1'
                     AND ((NOT %s AND o.status IN ('pending','applying','copy_verified')) OR
                          (%s AND o.status='uncertain' AND o.stage='expunge'
                           AND o.proof->'copy_verified'='true'::jsonb))
@@ -808,9 +852,8 @@ def _drain_manual(db, cur, mailbox, cfg, box, limit):
         key = json.dumps(['decision-mail', mailbox, a['manual_sender']])
         cur.execute('SELECT pg_advisory_lock(hashtextextended(%s,0))', (key,))
         try:
-            _run_manual(db, cur, box, cfg, a)
-            cur.execute('SELECT status FROM profile_action_outbox WHERE action_id=%s', (a['action_id'],))
-            if cur.fetchone()['status'] in ('uncertain','applying','copy_verified'):
+            status = _execute_action(db, cur, box, cfg, a, manual=True)
+            if status in ('uncertain','applying','copy_verified'):
                 return True
         finally:
             cur.execute('SELECT pg_advisory_unlock(hashtextextended(%s,0))', (key,))
@@ -854,7 +897,8 @@ def drain(dsn, cfg, box, *, limit=30):
                     cur.execute('''SELECT o.status AS action_status,o.action_id,o.effective_action,o.colour,o.policy_id,
                                           o.stage,o.proof,o.grant_id,o.evidence_id,s.dossier,
                                           d.source_digest,s.uidvalidity,s.uid,s.observation_id,s.snapshot_digest,
-                                          m.status,m.from_addr,m.message_id,c.kind_source='human' AS protected
+                                          m.status,m.from_addr,m.message_id,c.kind_source='human' AS protected,
+                                          (EXTRACT(EPOCH FROM (now() - o.created_at)) * 1000)::bigint AS queue_ms
                                    FROM profile_action_outbox o JOIN profile_decision_source s USING(mailbox,source_key)
                                    JOIN decision d ON d.id=o.decision_id AND d.mailbox=o.mailbox
                                    LEFT JOIN mail m ON (m.mailbox,m.uidvalidity,m.uid)=(s.mailbox,s.uidvalidity,s.uid)
@@ -866,12 +910,7 @@ def drain(dsn, cfg, box, *, limit=30):
                         continue
                     if a['from_addr'] != item['from_addr']:
                         continue
-                    if a['effective_action'] == 'flag' and a['action_status'] != 'copy_verified':
-                        _run_flag(db, cur, box, cfg, a)
-                    elif a['effective_action'] == 'move':
-                        _run_move(db, cur, box, cfg, a)
-                    cur.execute('SELECT status FROM profile_action_outbox WHERE action_id=%s', (item['action_id'],))
-                    status = cur.fetchone()['status']
+                    status = _execute_action(db, cur, box, cfg, a)
                     if status == 'uncertain':
                         with db:
                             set_phase(cur, mailbox, 'card_only', 'system:profile-outbox', 'uncertain_action')

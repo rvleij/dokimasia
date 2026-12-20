@@ -426,7 +426,7 @@ def relation_to(rule, profile):
 
 def profile_for(msg, facts, sig, verdict, payment, attachments, vt, authserv, max_links):
     """Hash direct destinations and addresses; never store URLs or mail content."""
-    from . import baseline, campaign_metadata, escalation, features, signals
+    from . import baseline, bills, campaign_metadata, escalation, features, signals
 
     def address(field, absent=False):
         values = msg.get_all(field, [])
@@ -442,16 +442,10 @@ def profile_for(msg, facts, sig, verdict, payment, attachments, vt, authserv, ma
     subject = escalation.subject_class(str(msg.get('Subject') or ''))
     if not sender or sender != facts['from_addr'] or reply is None or not subject:
         return None
-    stamps = [str(v) for v in msg.get_all('Authentication-Results', [])
-              if re.match(r'^' + re.escape(authserv) + r'\s*;', str(v), re.I)]
-    if len(stamps) > 1:
+    edge = features.trusted_auth_results(msg, authserv)
+    if edge.duplicate_stamp or edge.duplicate_result:
         return None
-    auth = []
-    for mechanism in ('spf', 'dkim', 'dmarc'):
-        matches = re.findall(r';\s*' + mechanism + r'\s*=\s*(\w+)', stamps[0].lower()) if stamps else []
-        if len(matches) > 1:
-            return None
-        auth.append(matches[0] if matches else 'none')
+    auth = [edge.spf, edge.dkim, edge.dmarc]
     coverage = signals.shape_link_evidence(msg, vt, include_destinations=True)
     if coverage['redirects'] or coverage['incomplete'] or msg.defects:
         return None
@@ -500,6 +494,6 @@ def profile_for(msg, facts, sig, verdict, payment, attachments, vt, authserv, ma
     return dict(version=VERSION, pattern_key=digest([VERSION, subject]), isolated=False,
                 shape=shape or '', coarse=campaign_metadata.coarse_shape(msg), reply=digest(reply) if reply else '',
                 auth=auth, links=sorted(links), attachment=bool(attachments),
-                payment=bool(payment.get('accounts') or payment.get('changed') or verdict.bill),
+                payment=bills.is_payment_context(verdict, payment),
                 asks=sorted(k for k in signals.SHAPE_REQUESTS if verdict.asks_for.get(k) is True),
                 model=verdict.verdict, category=verdict.category, codes=sorted(codes), veto=veto)

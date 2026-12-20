@@ -25,6 +25,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
+from hashlib import sha256
 import json
 import logging
 import math
@@ -35,7 +36,8 @@ from typing import Any
 
 from psycopg2.extras import Json, RealDictCursor
 
-from . import actions, clawback, features, imap_context, investigator, policy
+from . import actions, clawback, decision_trace, features, imap_context, investigator, pipeline_metrics, policy, telemetry
+from . import investigation_evidence as evidence
 from .classify import Verdict
 from .imap_client import Mailbox
 from .store import Store
@@ -142,34 +144,45 @@ def build_job_payload(
     ocr_has_text: bool = False,
     ocr_timed_out: bool = False,
     source_folder: str = "",
+    link_history=None,
+    evidence_snapshot: dict | None = None,
+    delivery_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Build a sanitized, zero-raw-body JSON snapshot of Phase-1 facts for PG storage."""
     pay = payment or {}
+    snapshot = evidence_snapshot or evidence.snapshot(
+        signals=dict(signals, auth=auth), verdict=verdict, payment=pay, links=links,
+        history=link_history, ocr_has_text=ocr_has_text, brand_verified=brand_verified, relation=relation,
+    )
+    accounts = [
+        {"iban": str(a.get("iban") or "")}
+        for a in (pay.get("accounts") or ())[:evidence.PAYMENT_LIMIT]
+        if isinstance(a, dict)
+    ]
     safe_payment = {
-        "changed": bool(pay.get("changed")),
+        "changed": pay.get("changed") is True,
+        "has_invoice_data": snapshot.get("has_invoice_data") is True,
         "anchor_status": str(pay.get("anchor_status") or ""),
         "uncertain": bool(pay.get("uncertain")),
-        "anchors": list(pay.get("anchors") or ())[:10],
-        "accounts": [
-            {"iban": str(a.get("iban") or "")}
-            for a in (pay.get("accounts") or ())[:10]
-            if isinstance(a, dict)
-        ],
+        "anchors": list(pay.get("anchors") or ())[:evidence.PAYMENT_LIMIT],
+        "accounts": accounts,
+        # payment_deviation returns strings. Never retain a new raw identifier
+        # through this secondary list after the account cap or redaction.
         "unknown_accounts": [
-            {"iban": str(a.get("iban") or "")}
-            for a in (pay.get("unknown_accounts") or ())[:10]
-            if isinstance(a, dict)
+            {"iban": str(a.get("iban") or "")} if isinstance(a, dict) else {"iban": a}
+            for a in (pay.get("unknown_accounts") or ())[:evidence.PAYMENT_LIMIT]
+            if isinstance(a, dict) or (isinstance(a, str) and {"iban": a} in accounts)
         ],
         "attachment_coverage": [
             {"status": str(r.get("status") or "")}
-            for r in (pay.get("attachment_coverage") or ())[:10]
+            for r in (pay.get("attachment_coverage") or ())[:evidence.PAYMENT_LIMIT]
             if isinstance(r, dict)
         ],
     }
     safe_links = [
         {"href": str(item.get("href") or "")[:300], "host": str(item.get("host") or "")[:120],
          "anchor": str(item.get("anchor") or "")[:80]}
-        for item in (links or ())[:25]
+        for item in (links or ())[:evidence.LINK_LIMIT]
         if isinstance(item, dict)
     ]
     safe_sig = {
@@ -184,13 +197,8 @@ def build_job_payload(
         "learned_spam": bool(signals.get("learned_spam")),
         "history_hits": int(signals.get("history_hits") or 0),
         "sent_to": int(signals.get("sent_to") or 0),
-        "auth": {
-            "spf": str((auth or {}).get("spf") or ""),
-            "dkim": str((auth or {}).get("dkim") or ""),
-            "dmarc": str((auth or {}).get("dmarc") or ""),
-            "local_submission": bool((auth or {}).get("local_submission")),
-            "local_mta_injected": bool((auth or {}).get("local_mta_injected")),
-        },
+        "auth": evidence.safe_auth(auth),
+        "trusted_bill": signals.get("trusted_bill") is True,
         "abused_saas_hosts": list(signals.get("abused_saas_hosts") or ())[:10],
         "qr_hosts_external": list(signals.get("qr_hosts_external") or ())[:10],
         "qr_hosts_first_party": list(signals.get("qr_hosts_first_party") or ())[:10],
@@ -208,6 +216,10 @@ def build_job_payload(
             "abused_saas_hosts": list((signals.get("facts") or {}).get("abused_saas_hosts") or ())[:10],
         },
     }
+    if signals.get("independent_reply_redirect") is True:
+        safe_sig["independent_reply_redirect"] = True
+    if "upgrade_evidence_bound" in signals:
+        safe_sig["upgrade_evidence_bound"] = signals["upgrade_evidence_bound"] is True
     safe_facts = {
         "from_addr": str(facts.get("from_addr") or ""),
         "from_domain": str(facts.get("from_domain") or ""),
@@ -226,6 +238,7 @@ def build_job_payload(
         "reasons": list(getattr(verdict, "reasons", ()) or ())[:5],
         "asks_for": dict(getattr(verdict, "asks_for", None) or {}),
         "novelty_only": bool(getattr(verdict, "novelty_only", False)),
+        "shape_requests_complete": bool(getattr(verdict, "shape_requests_complete", False)),
         "claimed_org": str(getattr(verdict, "claimed_org", "") or "")[:120],
         "sender_brand_fit": str(getattr(verdict, "sender_brand_fit", "unknown") or "unknown"),
         "payment_kind": str(getattr(verdict, "payment_kind", "none") or "none"),
@@ -259,7 +272,8 @@ def build_job_payload(
             "archetype": str(mailbox_surprise.get("archetype") or ""),
         }
     out = {
-        "version": 1,
+        "version": evidence.VERSION,
+        "investigation_evidence": snapshot,
         "facts": safe_facts,
         "auth": safe_sig["auth"],
         "signals": safe_sig,
@@ -286,6 +300,18 @@ def build_job_payload(
         "refs": [str(r)[:200] for r in (refs or ())[:12]],
         "subject_key_text": str(subject_key_text or "")[:120],
     }
+    if delivery_sha256:
+        out["delivery_sha256"] = delivery_sha256
+    # The capped representation must never erase a blocker in the tail.
+    if (signals.get("inspection_incomplete") or snapshot.get("inspection_incomplete") is not False
+            or evidence.payment_incomplete(pay)
+            or len(safe_payment["unknown_accounts"]) != len(pay.get("unknown_accounts") or ())
+            or len(signals.get("signal_codes") or ()) > len(safe_sig["signal_codes"])
+            or len(safe_links) != len(links or ())
+            or len(safe_links) != snapshot.get("links_n")
+            or any(item["href"] != original.get("href") or item["anchor"] != (original.get("anchor") or "")
+                   for item, original in zip(safe_links, links or ()))):
+        out["inspection_incomplete"] = True
     clean_source = str(source_folder or "").strip()[:120]
     if clean_source:
         out["source_folder"] = clean_source
@@ -308,6 +334,7 @@ def _rehydrate_verdict(raw: dict | None) -> Verdict:
         asks_for=dict(v.get("asks_for") or {}),
         bill=v.get("bill") if isinstance(v.get("bill"), dict) else None,
         novelty_only=bool(v.get("novelty_only")),
+        shape_requests_complete=v.get("shape_requests_complete") is True,
         claimed_org=str(v.get("claimed_org") or ""),
         sender_brand_fit=str(v.get("sender_brand_fit") or "unknown"),
         payment_kind=str(v.get("payment_kind") or "none"),
@@ -447,7 +474,7 @@ def enqueue_job(
         return None
 
 
-def _enqueue_fallback_outbox(cur, job: dict, reason: str) -> None:
+def _enqueue_fallback_outbox(cur, job: dict, reason: str) -> bool | None:
     """Ensure a held Phase-1 warning is NEVER silently dropped on worker error/timeout."""
     if not job.get("hold_alert"):
         return
@@ -477,10 +504,26 @@ def _enqueue_fallback_outbox(cur, job: dict, reason: str) -> None:
         ),
     )
 
+    return cur.rowcount == 1
+
+
+def _record_recovery(db, job, trigger, outcome):
+    # Record only committed recovery decisions, independently of the abandoned run.
+    with telemetry.run(
+        db, job["mailbox"], job["uidvalidity"], job["uid"], kind="recovery", trigger=trigger,
+        job_id=job["job_id"], attempt=job["attempts"] or None,
+    ) as run:
+        telemetry.event("lease_recovery", outcome, 0, hold_alert=job["hold_alert"], retry=outcome == "retry")
+        inserted = job.get("fallback_inserted")
+        decision_trace.transition("investigation_retry" if outcome == "retry" else "investigation_dispatch",
+                                  "outbox_conflict" if inserted is False else trigger,
+                                  held=job["hold_alert"], level=job.get("phase1_level"),
+                                  queued=outcome == "retry" or inserted is True)
+        run.finish(outcome)
+
 
 def recover_expired_leases(db, mailbox: str, *, max_attempts: int = DEFAULT_MAX_ATTEMPTS) -> int:
     """Atomically requeue expired leases or fail exhausted jobs with a fallback_alert."""
-    recovered = 0
     mb = mailbox.strip().lower()
     with _pg_tx(db), db.cursor(cursor_factory=RealDictCursor) as cur:
         cur.execute("SELECT to_regclass('dokimasia.investigator_job') IS NOT NULL AS ok")
@@ -496,20 +539,24 @@ def recover_expired_leases(db, mailbox: str, *, max_attempts: int = DEFAULT_MAX_
             RETURNING *""",
             (mb, int(max_attempts)),
         )
-        for job in cur.fetchall():
-            recovered += 1
-            _enqueue_fallback_outbox(cur, dict(job), "lease_expired")
+        failed = cur.fetchall()
+        for job in failed:
+            job["fallback_inserted"] = _enqueue_fallback_outbox(cur, dict(job), "lease_expired")
         # Retryable leases -> queued.
         cur.execute(
             """UPDATE dokimasia.investigator_job
             SET status = 'queued', lease_until = NULL, error_detail = 'lease_requeued'
             WHERE mailbox = %s AND status = 'running' AND lease_until < now()
               AND attempts < %s
-            RETURNING job_id""",
+            RETURNING job_id, mailbox, uidvalidity, uid, attempts, hold_alert""",
             (mb, int(max_attempts)),
         )
-        recovered += len(cur.fetchall())
-    return recovered
+        requeued = cur.fetchall()
+    for job in failed:
+        _record_recovery(db, job, "lease_expired", "failed")
+    for job in requeued:
+        _record_recovery(db, job, "lease_expired", "retry")
+    return len(failed) + len(requeued)
 
 
 def expire_stale_held_jobs(
@@ -536,9 +583,12 @@ def expire_stale_held_jobs(
                 RETURNING *""",
                 (mailbox.strip().lower(), int(max_age_s)),
             )
-            for job in cur.fetchall():
+            expired = cur.fetchall()
+            for job in expired:
                 expired_n += 1
-                _enqueue_fallback_outbox(cur, dict(job), "stale_hold_timeout")
+                job["fallback_inserted"] = _enqueue_fallback_outbox(cur, dict(job), "stale_hold_timeout")
+        for job in expired:
+            _record_recovery(db, job, "stale_hold", "expired")
     except Exception as exc:
         log.warning("stale held investigator sweep unavailable (%s)", type(exc).__name__)
     return expired_n
@@ -568,7 +618,8 @@ def claim_next_job(
                 lease_until = now() + (%s || ' seconds')::interval
             FROM picked
             WHERE j.job_id = picked.job_id
-            RETURNING j.*""",
+            RETURNING j.*, CASE WHEN j.attempts = 1 THEN
+                (EXTRACT(EPOCH FROM (now() - j.created_at)) * 1000)::bigint END AS queue_ms""",
             (mailbox.strip().lower(), int(max_attempts), int(lease_seconds)),
         )
         row = cur.fetchone()
@@ -778,6 +829,62 @@ def _fetch_raw_peek_readonly(
     return raw
 
 
+def _recheck_ocr(msg, expected_text: bool) -> tuple[str, bool]:
+    """Record the second extraction separately, keeping all text transient."""
+    with telemetry.span("ocr_recheck") as step:
+        try:
+            from . import attachment_text
+            result = attachment_text.inspect_attachments(msg)
+            if not (isinstance(result, tuple) and len(result) >= 4 and isinstance(result[3], dict)):
+                step.finish("incomplete", recheck_reason="invalid_output")
+                return "", False  # Preserve the original incomplete-inspection rule below.
+            coverage = result[1] if isinstance(result[1], list) else ()
+            findings = result[3]
+            excerpt = str(findings.get("ocr_text_excerpt") or "")[:2000]
+            if findings.get("ocr_timed_out"):
+                reason = "ocr_timeout"
+            elif findings.get("budget_exceeded"):
+                reason = "budget_exceeded"
+            else:
+                reason = next((
+                    r["status"] for r in coverage if isinstance(r, dict) and r.get("status") in (
+                        "timeout", "ocr_timeout", "budget_exceeded", "limit",
+                        "invalid_output", "sandbox_failed", "sandbox_unavailable",
+                        "extractor_unavailable",
+                    )
+                ), None)
+        except Exception:
+            step.finish("error", recheck_reason="exception")
+            return "", True
+        if reason:
+            outcome = "timeout" if reason in ("timeout", "ocr_timeout") else "incomplete"
+            step.finish(outcome, recheck_reason=reason, has_text=bool(excerpt))
+        elif expected_text and not excerpt:
+            step.finish("incomplete", recheck_reason="no_text", has_text=False)
+        else:
+            step.finish("ok", has_text=bool(excerpt))
+        return excerpt, bool(reason)
+
+
+def _upgrade_signals(job, payload, raw=None):
+    """Use only the original delivery's rule evidence for a new quarantine move."""
+    stored = payload.get("signals")
+    signals = dict(stored) if isinstance(stored, dict) else {}
+    digest = payload.get("delivery_sha256")
+    # Older manual snapshots may refer to a different delivery. Complete
+    # snapshots had an exact binding check before enqueueing.
+    if _trigger(job) == "human" and (not digest or (
+            "upgrade_evidence_bound" not in signals and payload.get("inspection_incomplete"))):
+        signals["upgrade_evidence_bound"] = False
+    if raw is not None and digest and digest != sha256(raw).hexdigest():
+        signals["upgrade_evidence_bound"] = False
+    return signals
+
+
+def _trigger(job):
+    return "human" if "human_requested" in (job.get("gate_reasons") or ()) else "automatic"
+
+
 def process_one_job(
     db,
     cfg,
@@ -791,6 +898,31 @@ def process_one_job(
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
 ) -> dict[str, Any]:
     """Execute one claimed `investigator_job`, persist `investigator_trace`, and queue `investigator_outbox`."""
+    attempt = int(job.get("attempts") or 1)
+    trigger = _trigger(job)
+    with telemetry.run(
+        db, job["mailbox"], job["uidvalidity"], job["uid"], kind="investigation",
+        trigger=trigger, job_id=job["job_id"], attempt=attempt,
+    ) as run:
+        gates = pipeline_metrics.gate_codes({"reasons": job.get("gate_reasons")})
+        decision_trace.transition("investigation_start", "retry" if attempt > 1 else
+                                  "human_requested" if trigger == "human" else "automatic",
+                                  level=job.get("phase1_level"), verdict=job.get("phase1_verdict"),
+                                  confidence=job.get("phase1_confidence"), gates=gates, held=bool(job.get("hold_alert")))
+        telemetry.event(
+            "trigger", "ok", 0, attempt=attempt, retry=attempt > 1, hold_alert=bool(job.get("hold_alert")),
+            gates=gates,
+        )
+        # created_at is the original enqueue time. It cannot measure a retry's wait.
+        if attempt == 1 and isinstance(job.get("queue_ms"), int):
+            telemetry.event("queue_wait", "ok", max(0, job["queue_ms"]), hold_alert=bool(job.get("hold_alert")))
+        telemetry.checkpoint()
+        return _process_claim(
+            db, cfg, box, job, run, store, transport, passive_intel_fn, full_body_search, max_attempts,
+        )
+
+
+def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, full_body_search, max_attempts):
     job_id = int(job["job_id"])
     mailbox = str(job["mailbox"])
     uidvalidity = int(job["uidvalidity"])
@@ -811,16 +943,19 @@ def process_one_job(
     extra_forbidden = _configured_spam_folders(cfg, box)
 
     try:
-        raw = _fetch_raw_peek_readonly(
-            box,
-            uidvalidity,
-            uid,
-            message_id,
-            source_folder=source_folder,
-            fallback_folders=fallback_folders,
-            extra_forbidden=extra_forbidden,
-        )
+        with telemetry.span("refetch") as step:
+            raw = _fetch_raw_peek_readonly(
+                box,
+                uidvalidity,
+                uid,
+                message_id,
+                source_folder=source_folder,
+                fallback_folders=fallback_folders,
+                extra_forbidden=extra_forbidden,
+            )
+            step.finish("message_unavailable" if raw is None else "ok")
         if raw is None:
+            decision_trace.check("investigator_refetch", "insufficient_evidence", "message_unavailable")
             with _pg_tx(db), db.cursor() as cur:
                 cur.execute(
                     """UPDATE dokimasia.investigator_job
@@ -828,7 +963,11 @@ def process_one_job(
                     WHERE job_id = %s""",
                     (job_id,),
                 )
-                _enqueue_fallback_outbox(cur, job, "message_unavailable")
+                inserted = _enqueue_fallback_outbox(cur, job, "message_unavailable")
+            decision_trace.transition("investigation_dispatch",
+                                      "outbox_conflict" if inserted is False else "message_unavailable",
+                                      queued=inserted is True, level=job.get("phase1_level"), held=hold_alert)
+            run.finish("message_unavailable")
             return {"job_id": job_id, "status": "completed", "outcome": "message_unavailable"}
 
         msg = features.parse_message(raw)
@@ -836,36 +975,35 @@ def process_one_job(
         ocr_excerpt = ""
         ocr_recheck_failed = False
         if (payload.get("ocr_used") or payload.get("ocr_timed_out")) and os.environ.get("DOKIMASIA_ATTACHMENT_EXTRACTION") == "1":
-            try:
-                from . import attachment_text as _att_text
-                _att_res = _att_text.inspect_attachments(msg)
-                if isinstance(_att_res, tuple) and len(_att_res) >= 4 and isinstance(_att_res[3], dict):
-                    _att_cov = _att_res[1] if isinstance(_att_res[1], list) else ()
-                    _att_find = _att_res[3]
-                    ocr_excerpt = str(_att_find.get("ocr_text_excerpt") or "")[:2000]
-                    if _att_find.get("ocr_timed_out") or _att_find.get("budget_exceeded") or any(
-                        isinstance(r, dict) and r.get("status") in (
-                            "timeout", "ocr_timeout", "budget_exceeded", "limit",
-                            "invalid_output", "sandbox_failed", "sandbox_unavailable",
-                            "extractor_unavailable",
-                        )
-                        for r in _att_cov
-                    ):
-                        ocr_recheck_failed = True
-            except Exception as exc:
-                log.debug("transient investigator OCR unavailable for job %s: %s", job_id, type(exc).__name__)
-                ocr_excerpt = ""
-                ocr_recheck_failed = True
+            ocr_excerpt, ocr_recheck_failed = _recheck_ocr(msg, bool(payload.get("ocr_has_text")))
         elif payload.get("ocr_has_text") and os.environ.get("DOKIMASIA_ATTACHMENT_EXTRACTION") != "1":
+            telemetry.event("ocr_recheck", "skipped", 0, recheck_reason="disabled")
             ocr_recheck_failed = True
+        telemetry.checkpoint()
         facts = payload.get("facts") or {}
         auth = payload.get("auth") or {}
-        signals = dict(payload.get("signals") or {})
-        if (payload.get("inspection_incomplete")
-                or ocr_recheck_failed
-                or (payload.get("ocr_has_text") and not ocr_excerpt)):
-            signals["inspection_incomplete"] = True
+        signals = _upgrade_signals(job, payload, raw)
+        snapshot = payload.get("investigation_evidence") or {}
+        link_history = evidence.link_history(payload)
+        # Replays can lose trust (configuration changed), but never gain it.
+        signals["trusted_bill"] = (
+            signals.get("trusted_bill") is True and snapshot.get("trusted_bill") is True
+            and evidence.configured_bill_sender(cfg, facts.get("from_addr"))
+        )
         verdict_obj = _rehydrate_verdict(payload.get("verdict"))
+        if (ocr_recheck_failed or (payload.get("ocr_has_text") and not ocr_excerpt)
+                or not evidence.replay_complete(
+                    payload, cfg=cfg, mailbox=mailbox, raw=raw, msg=msg,
+                    human="human_requested" in (job.get("gate_reasons") or ()),
+                    history=link_history, verdict=verdict_obj,
+                )):
+            signals["inspection_incomplete"] = True
+            signals["trusted_bill"] = False
+            link_history = None
+        if signals.get("inspection_incomplete"):
+            decision_trace.check("investigator_inspection", "insufficient_evidence", "inspection_incomplete")
+        else:
+            decision_trace.check("investigator_inspection", "no_match", "inspection_not_flagged")
         decision_obj = _rehydrate_decision(payload.get("decision"))
 
         msg_ctx = {
@@ -906,6 +1044,7 @@ def process_one_job(
             body=body,
             ocr_excerpt=ocr_excerpt,
             links=payload.get("links"),
+            link_history=link_history,
             attachments=payload.get("attachments"),
             payment=payload.get("payment"),
             relation=payload.get("relation"),
@@ -935,10 +1074,10 @@ def process_one_job(
             cur.execute(
                 """INSERT INTO dokimasia.investigator_trace
                     (job_id, mailbox, verdict, confidence, pivot_detected,
-                     solicitation_verified, contract_outcome, contract_reason,
+                     solicitation_verified, contract_outcome, contract_reason, blocked_reason,
                      summary, reasoning, evidence_refs, tool_calls,
                      model, tokens_in, tokens_out, latency_ms)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                 (
                     job_id,
                     mailbox,
@@ -948,6 +1087,7 @@ def process_one_job(
                     bool(trace.get("solicitation_verified")),
                     outcome,
                     str(contract.get("reason") or ""),
+                    contract.get("blocked_reason"),
                     str(trace.get("summary") or "")[:400],
                     list(trace.get("reasoning") or ())[:5],
                     list(contract.get("evidence_refs") or trace.get("evidence_refs") or ())[:10],
@@ -998,6 +1138,7 @@ def process_one_job(
             elif trace.get("verdict") == "error" and hold_alert and int(job["phase1_level"]) >= 1:
                 outbox_outcome = "fallback_alert"
 
+            inserted = False
             if outbox_outcome is not None:
                 reasons = list(trace.get("reasoning") or ()) or list((payload.get("decision") or {}).get("reasons") or ())
                 cur.execute(
@@ -1020,6 +1161,7 @@ def process_one_job(
                         reasons[:6],
                     ),
                 )
+                inserted = cur.rowcount == 1
 
             cur.execute(
                 """UPDATE dokimasia.investigator_job
@@ -1028,6 +1170,14 @@ def process_one_job(
                 (job_id,),
             )
 
+        # A stale-hold recovery may already own the single outbox row.
+        conflict = outbox_outcome is not None and not inserted
+        telemetry.event("job_status", "skipped" if conflict else "queued" if inserted else "ok", 0,
+                        contract_outcome=outbox_outcome or outcome, hold_alert=hold_alert)
+        decision_trace.transition("investigation_dispatch", "outbox_conflict" if conflict else outbox_outcome or outcome,
+                                  held=hold_alert, queued=inserted, level=contract.get("target_level"),
+                                  action=contract.get("target_action") if inserted else "none")
+        run.finish("error" if trace.get("verdict") == "error" else "ok")
         return {"job_id": job_id, "status": "completed", "outcome": outcome, "contract": contract}
 
     except Exception as exc:
@@ -1036,6 +1186,7 @@ def process_one_job(
         try:
             with _pg_tx(db), db.cursor() as cur:
                 if int(job.get("attempts") or 1) >= max_attempts:
+                    status = "failed"
                     cur.execute(
                         """UPDATE dokimasia.investigator_job
                         SET status = 'failed', lease_until = NULL,
@@ -1043,8 +1194,9 @@ def process_one_job(
                         WHERE job_id = %s""",
                         (err_name, job_id),
                     )
-                    _enqueue_fallback_outbox(cur, job, err_name)
+                    inserted = _enqueue_fallback_outbox(cur, job, err_name)
                 else:
+                    status = "retry"
                     cur.execute(
                         """UPDATE dokimasia.investigator_job
                         SET status = 'queued', lease_until = NULL, error_detail = %s
@@ -1052,7 +1204,17 @@ def process_one_job(
                         (err_name, job_id),
                     )
         except Exception:
-            pass
+            inserted = None
+            status = "error"
+        telemetry.event("job_status", status, 0, retry=status == "retry", hold_alert=hold_alert)
+        if status == "retry":
+            decision_trace.transition("investigation_retry", "review_failed", held=hold_alert, queued=True)
+        else:
+            decision_trace.transition("investigation_dispatch",
+                                      "outbox_conflict" if inserted is False else
+                                      "retry_exhausted" if status == "failed" else "review_failed",
+                                      held=hold_alert, queued=inserted is True, level=job.get("phase1_level"))
+        run.finish(status)
         return {"job_id": job_id, "status": "failed", "error": err_name}
 
 
@@ -1321,10 +1483,14 @@ def _move_to_review_verified(box, uid: int, target_folder: str, expected_mid: st
     """Message-ID-verified COPY + guarded single-UID EXPUNGE into quarantine."""
     if hasattr(box, "ensure_folder") and box.ensure_folder(target_folder) is False:
         return False, "folder_create_failed"
-    copied = box.copy_to(uid, target_folder, expected_mid)
+    with telemetry.span("copy_verify") as step:
+        copied = box.copy_to(uid, target_folder, expected_mid)
+        step.finish("ok" if copied else "error", verified=bool(copied))
     if not copied:
         return False, "copy_unverified_flagged_only"
-    expunged = box.safe_expunge(uid)
+    with telemetry.span("expunge_verify") as step:
+        expunged = box.safe_expunge(uid)
+        step.finish("ok" if expunged else "uncertain", verified=bool(expunged))
     if not expunged:
         return False, "copied_expunge_uncertain"
     return True, f"moved:{target_folder}"
@@ -1526,6 +1692,30 @@ def _checked_enabled(cfg) -> bool:
     return bool(getattr(acts, "mark_checked", False) is True and getattr(acts, "mode", "dark") != "dark")
 
 
+def _checked_action(*args, effects=None, **kwargs):
+    effects = [] if effects is None else effects
+    with telemetry.span("checked") as step:
+        detail = _stamp_checked_after_stage2(*args, effects=effects, **kwargs)
+        reason = detail.partition(":")[0]
+        if reason.startswith("checked_profile_"):
+            reason = reason.removeprefix("checked_")
+        if reason.startswith("profile_"):
+            effects.append("profile_restricted")
+        else:
+            effects.append({
+                "checked": "checked_applied",
+                "checked_not_in_inbox": "message_missing",
+                "checked_message_id_mismatch": "identity_mismatch",
+                "checked_uidvalidity_mismatch": "identity_mismatch",
+                "checked_disabled": "checked_disabled",
+            }.get(reason, "checked_refused"))
+        step.finish("applied" if detail == "checked" else "blocked",
+                    checked=detail == "checked", action_reason=reason,
+                    mailbox_effects=effects)
+    decision_trace.transition("investigation_effect", reason, level=0)
+    return detail
+
+
 def _stamp_checked_after_stage2(
     box,
     cfg,
@@ -1537,6 +1727,7 @@ def _stamp_checked_after_stage2(
     expected_mid: str,
     from_addr: str = "",
     clear_owned_warning: bool = False,
+    effects: list[str] | None = None,
 ) -> str:
     """#106: Stage 2 reached a FINAL clean verdict — swap any owned warning for ``Dokimasia-Checked``.
 
@@ -1570,7 +1761,7 @@ def _stamp_checked_after_stage2(
                 db, mailbox, expected_mid, uid=uid, uidvalidity=uidvalidity,
             )
         res = actions.clear_dokimasia_flag(
-            box, uid, ledger_owned=ledger_owned, opts=opts, mark_checked_after_clear=True,
+            box, uid, ledger_owned=ledger_owned, opts=opts, mark_checked_after_clear=True, effects=effects,
         )
         return "checked" if res.get("checked") else f"checked_refused:{res.get('reason') or 'unknown'}"
     return "checked" if actions.mark_checked(box, uid, cfg.actions, opts=opts) else "checked_refused"
@@ -1590,7 +1781,7 @@ def apply_checked_for_clean_jobs(store, cfg, box, *, limit: int = 10, window_hou
     try:
         with _pg_tx(db), db.cursor(cursor_factory=RealDictCursor) as cur:
             cur.execute(
-                """SELECT j.job_id, j.uidvalidity, j.uid, j.message_id, j.payload
+                """SELECT j.job_id, j.uidvalidity, j.uid, j.message_id, j.payload, j.gate_reasons
                 FROM dokimasia.investigator_job j
                 JOIN dokimasia.investigator_trace t ON t.job_id = j.job_id
                 WHERE j.mailbox = %s
@@ -1618,31 +1809,42 @@ def apply_checked_for_clean_jobs(store, cfg, box, *, limit: int = 10, window_hou
         job_id = int(row["job_id"])
         payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
         facts = payload.get("facts") if isinstance(payload.get("facts"), dict) else {}
-        try:
-            detail = _stamp_checked_after_stage2(
-                box, cfg, db, mailbox,
-                uidvalidity=int(row["uidvalidity"]),
-                uid=int(row["uid"]),
-                expected_mid=str(row.get("message_id") or "").strip(),
-                from_addr=str(facts.get("from_addr") or ""),
-            )
-        except Exception as exc:
-            log.warning("investigator checked sweep job #%s IMAP error (%s)", job_id, type(exc).__name__)
-            detail = f"checked_imap_error:{type(exc).__name__}"
-        try:
-            with _pg_tx(db), db.cursor() as cur:
-                cur.execute(
-                    """UPDATE dokimasia.investigator_job
-                    SET payload = payload || jsonb_build_object('checked_marker', %s::text)
-                    WHERE job_id = %s""",
-                    (detail, job_id),
+        with telemetry.run(
+            db, mailbox, row["uidvalidity"], row["uid"], kind="action",
+            trigger=_trigger(row), job_id=job_id,
+        ) as run:
+            try:
+                detail = _checked_action(
+                    box, cfg, db, mailbox,
+                    uidvalidity=int(row["uidvalidity"]),
+                    uid=int(row["uid"]),
+                    expected_mid=str(row.get("message_id") or "").strip(),
+                    from_addr=str(facts.get("from_addr") or ""),
                 )
-                if detail == "checked":
-                    _update_mail_evidence(cur, mailbox, int(row["uidvalidity"]), int(row["uid"]), {
-                        "job_id": job_id, "outcome": "no_change", "target_level": 0, "checked": True,
-                    })
-        except Exception as exc:
-            log.warning("investigator checked sweep job #%s not recorded (%s)", job_id, type(exc).__name__)
+            except Exception as exc:
+                log.warning("investigator checked sweep job #%s IMAP error (%s)", job_id, type(exc).__name__)
+                decision_trace.transition("investigation_effect", "checked_imap_error", level=0)
+                detail = f"checked_imap_error:{type(exc).__name__}"
+            try:
+                with _pg_tx(db), db.cursor() as cur:
+                    cur.execute(
+                        """UPDATE dokimasia.investigator_job
+                        SET payload = payload || jsonb_build_object('checked_marker', %s::text)
+                        WHERE job_id = %s""",
+                        (detail, job_id),
+                    )
+                    if detail == "checked":
+                        _update_mail_evidence(cur, mailbox, int(row["uidvalidity"]), int(row["uid"]), {
+                            "job_id": job_id, "outcome": "no_change", "target_level": 0, "checked": True,
+                        })
+            except Exception as exc:
+                log.warning("investigator checked sweep job #%s not recorded (%s)", job_id, type(exc).__name__)
+                run.finish("error")
+            else:
+                if detail.startswith("checked_imap_error"):
+                    run.finish("error")
+                else:
+                    run.finish("applied" if detail == "checked" else "blocked")
         results.append({"job_id": job_id, "detail": detail})
     return results
 
@@ -1673,7 +1875,8 @@ def drain_outbox(store, cfg, box, *, limit: int = 10) -> list[dict[str, Any]]:
             if not cur.fetchone()["ok"]:
                 return []
             cur.execute(
-                """SELECT o.*, j.payload, j.hold_alert, j.phase1_level
+                """SELECT o.*, j.payload, j.hold_alert, j.phase1_level, j.gate_reasons,
+                       (EXTRACT(EPOCH FROM (now() - o.created_at)) * 1000)::bigint AS queue_ms
                 FROM dokimasia.investigator_outbox o
                 LEFT JOIN dokimasia.investigator_job j ON j.job_id = o.job_id
                 WHERE o.mailbox = %s AND o.status = 'queued'
@@ -1704,243 +1907,18 @@ def drain_outbox(store, cfg, box, *, limit: int = 10) -> list[dict[str, Any]]:
         except Exception as exc:  # pragma: no cover - defensive; sweep is best-effort
             log.warning("investigator checked sweep failed (%s)", type(exc).__name__)
         for row in rows:
-            outbox_id = int(row["outbox_id"])
-            uidvalidity = int(row["uidvalidity"])
-            uid = int(row["uid"])
-            expected_mid = str(row.get("message_id") or "").strip()
-            outcome = str(row["outcome"])
-            target_level = int(row["target_level"])
-            target_action = str(row["target_action"])
-            target_colour = str(row.get("target_colour") or ("red" if target_level >= 2 else "orange"))
-            payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
-            hold_alert = bool(row.get("hold_alert"))
-            phase1_level = int(row.get("phase1_level") or 0)
-            catchup_observe_only = bool(payload.get("catchup_observe_only"))
-            catchup_suppress_push = bool(payload.get("catchup_suppress_push") or payload.get("catchup"))
-            facts = payload.get("facts") if isinstance(payload.get("facts"), dict) else {}
-            from_addr = str(facts.get("from_addr") or "")
-            sender_name = str(facts.get("display_name") or "")
-
-            source_folder = "INBOX"
-            imap_detail = "no_imap_change"
-            final_status = "applied"
-
-            # Quiet auto-clear path: zero nagging push alert. Zero IMAP mutation unless the opt-in
-            # #106 ``mark_checked`` marker is enabled, in which case an owned Phase-1 warning is
-            # swapped for ``Dokimasia-Checked`` (human flags are never touched).
-            if outcome in ("soft_clear", "iban_verified_clear"):
-                checked_detail = ""
-                if _checked_enabled(cfg) and not catchup_observe_only and box is not None:
-                    try:
-                        checked_detail = _stamp_checked_after_stage2(
-                            box, cfg, db, mailbox,
-                            uidvalidity=uidvalidity,
-                            uid=uid,
-                            expected_mid=expected_mid,
-                            from_addr=from_addr,
-                            clear_owned_warning=(phase1_level >= 1 and not hold_alert),
-                        )
-                    except Exception as exc:
-                        log.warning("investigator outbox #%s checked IMAP error (%s)", outbox_id, type(exc).__name__)
-                        checked_detail = f"checked_imap_error:{type(exc).__name__}"
-                patch = {
-                    "outbox_id": outbox_id,
-                    "job_id": int(row["job_id"]) if row.get("job_id") is not None else None,
-                    "outcome": outcome,
-                    "target_level": 0,
-                    "summary": str(row.get("summary") or ""),
-                }
-                if checked_detail:
-                    patch["checked"] = checked_detail == "checked"
-                    patch["checked_detail"] = checked_detail
-                with _pg_tx(db), db.cursor() as cur:
-                    _update_mail_evidence(cur, mailbox, uidvalidity, uid, patch)
-                    _finish_outbox(cur, outbox_id, "applied", outcome)
-                _commit_deferred_thread_turn(store, mailbox, uidvalidity, uid)
-                results.append({"outbox_id": outbox_id, "status": "applied", "outcome": outcome})
-                continue
-
-            # Upgrade / keep_human / fallback_alert: apply guarded IMAP mutation if mode permits.
-            imap_flagged = False
-            imap_labelled = False
-            moved_ok = False
-            should_mutate_imap = (
-                cfg.actions.mode != "dark"
-                and not catchup_observe_only
-                and box is not None
-                and target_action in ("flag_only", "move_review")
-                and (outcome == "upgrade" or hold_alert)
-            )
-            if catchup_observe_only and cfg.actions.mode != "dark" and (outcome == "upgrade" or hold_alert):
-                imap_detail = "catchup_observe_only"
-            if should_mutate_imap:
-                profile_block = _profile_imap_blocked_reason(db, mailbox, cfg, from_addr, expected_mid)
-                if profile_block:
-                    should_mutate_imap = False
-                    imap_detail = profile_block
-            if should_mutate_imap:
-                try:
-                    uv = box.select("INBOX", readonly=False)
-                    if uv and uidvalidity and int(uv) != uidvalidity:
-                        imap_detail = "uidvalidity_mismatch"
-                        final_status = "skipped"
-                    else:
-                        state = _peek_inbox_state(box, uid)
-                        if state is None:
-                            imap_detail = "message_not_in_inbox"
-                            if not hold_alert and phase1_level >= 2 and cfg.actions.mode == "move":
-                                source_folder = target_folder
-                        elif expected_mid and (
-                            not state.get("message_id")
-                            or state["message_id"].strip().lower() != expected_mid.lower()
-                        ):
-                            imap_detail = "message_id_mismatch"
-                            final_status = "skipped"
-                        else:
-                            raw_flags = list(state.get("flags") or ())
-                            flags_low = {str(f).strip().lower() for f in raw_flags}
-                            modseq = state.get("modseq")
-                            supports_kw = getattr(box, "supports_custom_keywords", True) is not False
-                            ledger_owned = False
-                            if "\\flagged" in flags_low and not supports_kw:
-                                from . import card_intents
-                                ledger_owned = card_intents._ledger_proves_dokimasia_flagged(
-                                    db, mailbox, expected_mid, uid=uid, uidvalidity=uidvalidity,
-                                )
-                            owned_flag = (
-                                "\\flagged" in flags_low
-                                and actions.can_modify_existing_flag(
-                                    raw_flags,
-                                    supports_custom_keywords=supports_kw,
-                                    ledger_owned=ledger_owned,
-                                )
-                            )
-                            if "\\flagged" in flags_low and not owned_flag:
-                                # Never overwrite human-set flags.
-                                imap_detail = "preserved_existing_flag"
-                            else:
-                                flag_res = _apply_flag_condstore(
-                                    box, uid, target_colour, outbox_id, modseq,
-                                    level=target_level, opts=opts,
-                                    current_flags=raw_flags,
-                                    allow_dokimasia_upgrade=owned_flag,
-                                    ledger_owned=ledger_owned,
-                                )
-                                if flag_res == "modified":
-                                    # Concurrent human modification detected via CONDSTORE: abort cleanly.
-                                    imap_detail = "condstore_modified"
-                                    final_status = "skipped"
-                                elif flag_res not in ("accepted", "labelled"):
-                                    imap_detail = "flag_rejected"
-                                    final_status = "uncertain"
-                                else:
-                                    is_flagged = flag_res == "accepted"
-                                    imap_flagged = is_flagged
-                                    imap_labelled = flag_res == "labelled"
-                                    if (
-                                        cfg.actions.mode == "move"
-                                        and target_action == "move_review"
-                                        and "\\seen" not in flags_low
-                                    ):
-                                        if expected_mid:
-                                            moved_ok, move_detail = _move_to_review_verified(
-                                                box, uid, target_folder, expected_mid,
-                                            )
-                                            imap_detail = (
-                                                move_detail if is_flagged else f"labelled_{move_detail}"
-                                            )
-                                            if moved_ok:
-                                                source_folder = target_folder
-                                            else:
-                                                final_status = "uncertain"
-                                        else:
-                                            imap_detail = (
-                                                "missing_mid_flagged_only"
-                                                if is_flagged
-                                                else "labelled_missing_mid"
-                                            )
-                                    else:
-                                        if is_flagged:
-                                            imap_detail = (
-                                                "flagged_already_seen"
-                                                if "\\seen" in flags_low and target_action == "move_review"
-                                                else f"flagged:{target_colour}"
-                                            )
-                                        else:
-                                            imap_detail = (
-                                                "labelled_already_seen"
-                                                if "\\seen" in flags_low and target_action == "move_review"
-                                                else f"labelled:{target_colour}"
-                                            )
-                except Exception as exc:
-                    log.warning("investigator outbox #%s IMAP error (%s)", outbox_id, type(exc).__name__)
-                    imap_detail = f"imap_error:{type(exc).__name__}"
-                    final_status = "uncertain"
-
-            # Emit Decision Card alert when upgrading (unless already protected at level >= 2) or releasing a held alert.
-            already_protected_phase1 = (not hold_alert and phase1_level >= 2 and imap_detail == "message_not_in_inbox")
-            emit_card = bool(
-                final_status != "skipped"
-                and not already_protected_phase1
-                and (outcome == "upgrade" or hold_alert)
-            )
-            with _pg_tx(db), db.cursor() as cur:
-                if emit_card and isinstance(store, Store) and from_addr:
-                    from .decisions import _same_sender_lock
-                    _same_sender_lock(cur, mailbox, from_addr)
-                inv_patch = {
-                    "outbox_id": outbox_id,
-                    "job_id": int(row["job_id"]) if row.get("job_id") is not None else None,
-                    "outcome": outcome,
-                    "target_level": target_level,
-                    "target_action": target_action,
-                    "summary": str(row.get("summary") or ""),
-                    "imap_detail": imap_detail,
-                    "imap_flagged": imap_flagged,
-                }
-                if imap_labelled:
-                    inv_patch["imap_labelled"] = True
-                _update_mail_evidence(cur, mailbox, uidvalidity, uid, inv_patch)
-                if emit_card and isinstance(store, Store):
-                    kind, text = _format_outbox_alert(row, payload)
-                    alert_kw = {"suppress_push": True} if catchup_suppress_push else {}
-                    store.add_decision_alert(
-                        kind,
-                        text,
-                        uid=uid,
-                        addr=from_addr,
-                        mid=expected_mid,
-                        source_folder=source_folder,
-                        sender_name=sender_name,
-                        in_transaction=True,
-                        **alert_kw,
-                    )
-                if moved_ok:
-                    _update_decision_source_folder(cur, mailbox, uidvalidity, uid, source_folder)
-                _finish_outbox(cur, outbox_id, final_status, imap_detail)
-
-            if outcome == "upgrade" and target_level >= 2 and final_status != "skipped":
-                try:
-                    from . import sent_watch
-                    sent_watch.check_post_reply_on_upgrade(
-                        store,
-                        mailbox,
-                        message_id=expected_mid,
-                        from_addr=from_addr,
-                        verdict="phishing" if target_level >= 3 else "suspicious",
-                        uidvalidity=uidvalidity,
-                        uid=uid,
-                    )
-                except Exception:
-                    pass
-
-            results.append({
-                "outbox_id": outbox_id,
-                "status": final_status,
-                "outcome": outcome,
-                "detail": imap_detail,
-                "alert_emitted": emit_card,
-            })
+            with telemetry.run(
+                db, mailbox, row["uidvalidity"], row["uid"], kind="outbox",
+                trigger=_trigger(row), job_id=row.get("job_id"),
+            ) as run:
+                if isinstance(row.get("queue_ms"), int):
+                    telemetry.event("queue_wait", "ok", max(0, row["queue_ms"]))
+                with telemetry.span("investigator_outbox") as step:
+                    result = _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts)
+                    step.finish(result["status"], contract_outcome=result["outcome"], level=row["target_level"],
+                                alert_emitted=bool(result.get("alert_emitted")))
+                run.finish(result["status"])
+                results.append(result)
     finally:
         try:
             with db, db.cursor() as cur:
@@ -1950,3 +1928,311 @@ def drain_outbox(store, cfg, box, *, limit: int = 10) -> list[dict[str, Any]]:
 
     return results
 
+
+def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
+    db = store.db
+    outbox_id = int(row["outbox_id"])
+    uidvalidity = int(row["uidvalidity"])
+    uid = int(row["uid"])
+    expected_mid = str(row.get("message_id") or "").strip()
+    outcome = str(row["outcome"])
+    target_level = int(row["target_level"])
+    target_action = str(row["target_action"])
+    target_colour = str(row.get("target_colour") or ("red" if target_level >= 2 else "orange"))
+    payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+    hold_alert = bool(row.get("hold_alert"))
+    phase1_level = int(row.get("phase1_level") or 0)
+    # Pending rows can predate the change in upgrade policy. Only restrict
+    # their requested action here. Never turn a queued flag into a move.
+    upgrade_info = {}
+    if outcome == "upgrade" and target_level == 3 and target_action == "flag_only":
+        # The investigator saw the refetched bytes. A writer with only the
+        # original snapshot must not reassert proof the investigator rejected.
+        target_colour = "red"
+        if phase1_level in (0, 1):
+            upgrade_info["upgrade_basis"] = "uncorroborated"
+    elif outcome == "upgrade" and target_level in (1, 2, 3):
+        primary = payload.get("verdict")
+        allowed, target_colour, basis = investigator.upgrade_action(
+            phase1_level, target_level, signals=_upgrade_signals(row, payload),
+            payment=payload.get("payment"), pub_intel=payload.get("pub_intel"),
+            asks=primary.get("asks_for") if isinstance(primary, dict) else None,
+        )
+        upgrade_info["upgrade_basis"] = basis
+        if target_action == "move_review":
+            target_action = allowed
+    elif target_level in (1, 2) and target_action == "move_review":
+        # Legacy held or recovered suspicious warnings also stay in the inbox.
+        target_action, target_colour = investigator.LEVEL_ACTION_COLOUR[target_level]
+    catchup_observe_only = bool(payload.get("catchup_observe_only"))
+    catchup_suppress_push = bool(payload.get("catchup_suppress_push") or payload.get("catchup"))
+    facts = payload.get("facts") if isinstance(payload.get("facts"), dict) else {}
+    from_addr = str(facts.get("from_addr") or "")
+    sender_name = str(facts.get("display_name") or "")
+
+    if decision_trace.enabled():
+        decision_trace.context(mode=getattr(getattr(cfg, "actions", None), "mode", None))
+    decision_trace.transition("investigation_outbox", outcome, before=phase1_level,
+                              level=target_level, action=target_action, held=hold_alert, **upgrade_info)
+    source_folder = "INBOX"
+    imap_detail = "no_imap_change"
+    final_status = "applied"
+
+    # Quiet auto-clear path: zero nagging push alert. Zero IMAP mutation unless the opt-in
+    # #106 ``mark_checked`` marker is enabled, in which case an owned Phase-1 warning is
+    # swapped for ``Dokimasia-Checked`` (human flags are never touched).
+    if outcome in ("soft_clear", "iban_verified_clear"):
+        checked_detail = ""
+        effects = ["warning_held"] if hold_alert else []
+        if _checked_enabled(cfg) and not catchup_observe_only and box is not None:
+            try:
+                checked_detail = _checked_action(
+                    box, cfg, db, mailbox,
+                    uidvalidity=uidvalidity,
+                    uid=uid,
+                    expected_mid=expected_mid,
+                    from_addr=from_addr,
+                    clear_owned_warning=(phase1_level >= 1 and not hold_alert),
+                    effects=effects,
+                )
+            except Exception as exc:
+                log.warning("investigator outbox #%s checked IMAP error (%s)", outbox_id, type(exc).__name__)
+                decision_trace.transition("investigation_effect", "checked_imap_error", level=0)
+                checked_detail = f"checked_imap_error:{type(exc).__name__}"
+                effects.append("imap_error")
+        else:
+            decision_trace.transition("investigation_effect",
+                                      "catchup_observe_only" if catchup_observe_only else "checked_disabled",
+                                      action="none", level=0)
+            if catchup_observe_only:
+                effects.append("observe_only")
+            if box is None:
+                effects.append("mailbox_unavailable")
+            if getattr(cfg.actions, "mode", "dark") == "dark":
+                effects.append("dark_mode")
+            if getattr(cfg.actions, "mark_checked", False) is not True:
+                effects.append("checked_disabled")
+        if phase1_level and not hold_alert and not {"warning_removed", "no_warning", "imap_error"}.intersection(effects):
+            effects.append("warning_unchanged")
+        effects = list(dict.fromkeys(effects))
+        action_status = ("partial" if "partial_clear" in effects else "error" if "imap_error" in effects
+                         else "applied" if checked_detail == "checked" or "warning_removed" in effects
+                         else "blocked" if checked_detail else "skipped")
+        telemetry.event("mailbox_action", action_status, 0, held=hold_alert, checked=checked_detail == "checked", level=0,
+                        contract_outcome=outcome, mailbox_effects=effects)
+        patch = {
+            "mailbox_effects": effects,
+            "outbox_id": outbox_id,
+            "job_id": int(row["job_id"]) if row.get("job_id") is not None else None,
+            "outcome": outcome,
+            "target_level": 0,
+            "summary": str(row.get("summary") or ""),
+        }
+        if checked_detail:
+            patch["checked"] = checked_detail == "checked"
+            patch["checked_detail"] = checked_detail
+        with _pg_tx(db), db.cursor() as cur:
+            _update_mail_evidence(cur, mailbox, uidvalidity, uid, patch)
+            _finish_outbox(cur, outbox_id, "applied", outcome)
+        _commit_deferred_thread_turn(store, mailbox, uidvalidity, uid)
+        return {"outbox_id": outbox_id, "status": "applied", "outcome": outcome}
+
+    # Upgrade / keep_human / fallback_alert: apply guarded IMAP mutation if mode permits.
+    action_start = time.monotonic_ns()
+    imap_flagged = False
+    imap_labelled = False
+    moved_ok = False
+    should_mutate_imap = (
+        cfg.actions.mode != "dark"
+        and not catchup_observe_only
+        and box is not None
+        and target_action in ("flag_only", "move_review")
+        and (outcome == "upgrade" or hold_alert)
+    )
+    if catchup_observe_only and cfg.actions.mode != "dark" and (outcome == "upgrade" or hold_alert):
+        imap_detail = "catchup_observe_only"
+    if should_mutate_imap:
+        profile_block = _profile_imap_blocked_reason(db, mailbox, cfg, from_addr, expected_mid)
+        if profile_block:
+            should_mutate_imap = False
+            imap_detail = profile_block
+    if should_mutate_imap:
+        try:
+            uv = box.select("INBOX", readonly=False)
+            if uv and uidvalidity and int(uv) != uidvalidity:
+                imap_detail = "uidvalidity_mismatch"
+                final_status = "skipped"
+            else:
+                state = _peek_inbox_state(box, uid)
+                if state is None:
+                    imap_detail = "message_not_in_inbox"
+                    if not hold_alert and phase1_level >= 2 and cfg.actions.mode == "move":
+                        source_folder = target_folder
+                elif expected_mid and (
+                    not state.get("message_id")
+                    or state["message_id"].strip().lower() != expected_mid.lower()
+                ):
+                    imap_detail = "message_id_mismatch"
+                    final_status = "skipped"
+                else:
+                    raw_flags = list(state.get("flags") or ())
+                    flags_low = {str(f).strip().lower() for f in raw_flags}
+                    modseq = state.get("modseq")
+                    supports_kw = getattr(box, "supports_custom_keywords", True) is not False
+                    ledger_owned = False
+                    if "\\flagged" in flags_low and not supports_kw:
+                        from . import card_intents
+                        ledger_owned = card_intents._ledger_proves_dokimasia_flagged(
+                            db, mailbox, expected_mid, uid=uid, uidvalidity=uidvalidity,
+                        )
+                    owned_flag = (
+                        "\\flagged" in flags_low
+                        and actions.can_modify_existing_flag(
+                            raw_flags,
+                            supports_custom_keywords=supports_kw,
+                            ledger_owned=ledger_owned,
+                        )
+                    )
+                    if "\\flagged" in flags_low and not owned_flag:
+                        # Never overwrite human-set flags.
+                        imap_detail = "preserved_existing_flag"
+                    else:
+                        flag_res = _apply_flag_condstore(
+                            box, uid, target_colour, outbox_id, modseq,
+                            level=target_level, opts=opts,
+                            current_flags=raw_flags,
+                            allow_dokimasia_upgrade=owned_flag,
+                            ledger_owned=ledger_owned,
+                        )
+                        if flag_res == "modified":
+                            # Concurrent human modification detected via CONDSTORE: abort cleanly.
+                            imap_detail = "condstore_modified"
+                            final_status = "skipped"
+                        elif flag_res not in ("accepted", "labelled"):
+                            imap_detail = "flag_rejected"
+                            final_status = "uncertain"
+                        else:
+                            is_flagged = flag_res == "accepted"
+                            imap_flagged = is_flagged
+                            imap_labelled = flag_res == "labelled"
+                            if (
+                                cfg.actions.mode == "move"
+                                and target_action == "move_review"
+                                and "\\seen" not in flags_low
+                            ):
+                                if expected_mid:
+                                    moved_ok, move_detail = _move_to_review_verified(
+                                        box, uid, target_folder, expected_mid,
+                                    )
+                                    imap_detail = (
+                                        move_detail if is_flagged else f"labelled_{move_detail}"
+                                    )
+                                    if moved_ok:
+                                        source_folder = target_folder
+                                    else:
+                                        final_status = "uncertain"
+                                else:
+                                    imap_detail = (
+                                        "missing_mid_flagged_only"
+                                        if is_flagged
+                                        else "labelled_missing_mid"
+                                    )
+                            else:
+                                if is_flagged:
+                                    imap_detail = (
+                                        "flagged_already_seen"
+                                        if "\\seen" in flags_low and target_action == "move_review"
+                                        else f"flagged:{target_colour}"
+                                    )
+                                else:
+                                    imap_detail = (
+                                        "labelled_already_seen"
+                                        if "\\seen" in flags_low and target_action == "move_review"
+                                        else f"labelled:{target_colour}"
+                                    )
+        except Exception as exc:
+            log.warning("investigator outbox #%s IMAP error (%s)", outbox_id, type(exc).__name__)
+            imap_detail = f"imap_error:{type(exc).__name__}"
+            final_status = "uncertain"
+
+    reason = imap_detail.partition(":")[0]
+    if reason.startswith("labelled_") and reason not in ("labelled_already_seen", "labelled_missing_mid"):
+        reason = reason.removeprefix("labelled_")
+    action_status = final_status
+    if final_status == "applied" and not (imap_flagged or imap_labelled or moved_ok):
+        action_status = "skipped" if reason == "no_imap_change" else "blocked"
+    telemetry.event(
+        "mailbox_action", action_status, (time.monotonic_ns() - action_start) // 1_000_000,
+        action_reason=reason, flagged=imap_flagged, labelled=imap_labelled, moved=moved_ok,
+    )
+
+    effect = "move_review" if moved_ok else "flag_only" if imap_flagged or imap_labelled else "none"
+    if reason == "no_imap_change" and cfg.actions.mode == "dark":
+        reason = "dark_mode"
+    decision_trace.transition("investigation_effect", reason, level=target_level, action=effect)
+
+    # Emit Decision Card alert when upgrading (unless already protected at level >= 2) or releasing a held alert.
+    already_protected_phase1 = (not hold_alert and phase1_level >= 2 and imap_detail == "message_not_in_inbox")
+    emit_card = bool(
+        final_status != "skipped"
+        and not already_protected_phase1
+        and (outcome == "upgrade" or hold_alert)
+    )
+    with _pg_tx(db), db.cursor() as cur:
+        if emit_card and isinstance(store, Store) and from_addr:
+            from .decisions import _same_sender_lock
+            _same_sender_lock(cur, mailbox, from_addr)
+        inv_patch = {
+            "outbox_id": outbox_id,
+            "job_id": int(row["job_id"]) if row.get("job_id") is not None else None,
+            "outcome": outcome,
+            "target_level": target_level,
+            "target_action": target_action,
+            **upgrade_info,
+            "summary": str(row.get("summary") or ""),
+            "imap_detail": imap_detail,
+            "imap_flagged": imap_flagged,
+        }
+        if imap_labelled:
+            inv_patch["imap_labelled"] = True
+        _update_mail_evidence(cur, mailbox, uidvalidity, uid, inv_patch)
+        if emit_card and isinstance(store, Store):
+            kind, text = _format_outbox_alert(row, payload)
+            alert_kw = {"suppress_push": True} if catchup_suppress_push else {}
+            store.add_decision_alert(
+                kind,
+                text,
+                uid=uid,
+                addr=from_addr,
+                mid=expected_mid,
+                source_folder=source_folder,
+                sender_name=sender_name,
+                in_transaction=True,
+                **alert_kw,
+            )
+        if moved_ok:
+            _update_decision_source_folder(cur, mailbox, uidvalidity, uid, source_folder)
+        _finish_outbox(cur, outbox_id, final_status, imap_detail)
+
+    if outcome == "upgrade" and target_level >= 2 and final_status != "skipped":
+        try:
+            from . import sent_watch
+            sent_watch.check_post_reply_on_upgrade(
+                store,
+                mailbox,
+                message_id=expected_mid,
+                from_addr=from_addr,
+                verdict="phishing" if target_level >= 3 else "suspicious",
+                uidvalidity=uidvalidity,
+                uid=uid,
+            )
+        except Exception:
+            pass
+
+    return {
+        "outbox_id": outbox_id,
+        "status": final_status,
+        "outcome": outcome,
+        "detail": imap_detail,
+        "alert_emitted": emit_card,
+    }

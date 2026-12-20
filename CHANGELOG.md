@@ -6,6 +6,29 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Sta
 
 ---
 
+## Unreleased
+
+## [2026.12.12] — Clearer warnings and fewer unnecessary moves
+
+[Release notes and upgrade steps](docs/releases/v2026.12.12.md)
+
+### Changed
+- **A red phishing flag can stay in the inbox.** When the investigator raises a safe or review message to phishing, Dokimasia now needs independent evidence to request quarantine. An upgrade to suspicious leaves an orange flag. Suspicious-to-phishing upgrades still request quarantine. Treat every red flag seriously.
+- Immediate and queued investigations use the same evidence. A manual recheck can reuse that evidence only for a matching delivery. The mailbox writer rechecks queued moves before acting.
+- The investigator now prompts a website check for a single eligible unverified IBAN when verification is enabled. Reviewers can confirm an independently verified account found in an attachment in one click.
+
+### Added
+- **Message Analysis Timeline** shows which checks ran, what changed the risk level, why a safe second opinion could not clear a flag and what happened in the mailbox. Review explanations are available in English, Dutch and German.
+- **Case Diagnostics** lets operators find a case, inspect model and attachment processing times and copy a report without message content. Repeated authentication server mismatches are easier to spot.
+- [Thunderbird tag instructions](docs/imap-providers.md), a repeatable [Linux contributor setup](AGENTS.md) and [offline regression tests](docs/false-positive-replay.md) for ordinary mail and conversations that turn risky.
+
+### Fixed
+- An otherwise blank invoice template with the default EUR currency no longer makes routine mail look like a bill.
+- [Reviewed tracking routes and domain comparisons](docs/fp-domain-sources.md) reduce false alarms for authenticated newsletters, Deka and Posteo. Conflicting evidence still triggers checks. Authentication results now come from a single trusted receiving stamp.
+- Sent Watch respects a legitimate review when checking replies. Alerts and the portal show received and sent contact counts separately.
+
+---
+
 ## [2026.12.11] — Checked Marker After Inline Lowering
 
 ### Fixed

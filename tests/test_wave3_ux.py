@@ -97,7 +97,7 @@ class MeasuredSummaryUxTests(unittest.TestCase):
         known = baseline.counting_context({"as_of": fresh, "in_n": 13, "out_n": 2}, now=now)
         html_known = dp._measured_summary({"evidence": {"profile_relation": known}})
         self.assertIn("Known contact", html_known)
-        self.assertIn("13× received, 2× replied/sent", html_known)
+        self.assertIn("13 received · 2 outbound (including drafts)", html_known)
         self.assertNotIn("First contact", html_known)
 
         first = baseline.counting_context({"as_of": fresh, "in_n": None}, now=now)

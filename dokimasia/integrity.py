@@ -54,15 +54,18 @@ BEHAVIORAL_V2_MIGRATION = 'deploy/sql/004-behavioral-profiles-v2.sql'
 PORTAL_V2_MIGRATION = 'deploy/sql/005-portal-v2-observability.sql'
 INBOX_CATCHUP_MIGRATION = 'deploy/sql/006-inbox-catchup.sql'
 ATTACHMENT_ANCHOR_MIGRATION = 'deploy/sql/007-attachment-iban-anchor-candidates.sql'
+BLOCKED_REASON_MIGRATION = 'deploy/sql/008-investigator-blocked-reason.sql'
+ANALYSIS_MIGRATION = 'deploy/sql/009-case-diagnostics.sql'
+LINKS_MIGRATION = 'deploy/sql/010-decision-links.sql'
 REVIEW_V3_MIGRATION = BASELINE_MIGRATION
 PROFILE_MANUAL_MIGRATION = BASELINE_MIGRATION
-PROFILE_ASSETS = [BASELINE_MIGRATION, TAXONOMY_MIGRATION, MULTI_DOMAIN_MIGRATION, BEHAVIORAL_V2_MIGRATION, PORTAL_V2_MIGRATION, INBOX_CATCHUP_MIGRATION, ATTACHMENT_ANCHOR_MIGRATION]
-DAEMON += modules('review_feedback profile_observation profile_learning profile_actions profile_behavior tactic_memory rdap clawback public_intel tone conversation imap_context backfill passive_intel investigator investigator_worker web_verify a2a_client sent_watch catchup') + PROFILE_ASSETS + RELATION_CODE
-PORTAL_ASSETS = ['dokimasia/decision-confirm.js', BASELINE_MIGRATION, TAXONOMY_MIGRATION, MULTI_DOMAIN_MIGRATION, BEHAVIORAL_V2_MIGRATION, PORTAL_V2_MIGRATION, INBOX_CATCHUP_MIGRATION, ATTACHMENT_ANCHOR_MIGRATION] + modules('profile_actions profile_observation portal_read portal_pages portal_assets cluster_status integrity') + RELATION_CODE
+PROFILE_ASSETS = [BASELINE_MIGRATION, TAXONOMY_MIGRATION, MULTI_DOMAIN_MIGRATION, BEHAVIORAL_V2_MIGRATION, PORTAL_V2_MIGRATION, INBOX_CATCHUP_MIGRATION, ATTACHMENT_ANCHOR_MIGRATION, BLOCKED_REASON_MIGRATION, ANALYSIS_MIGRATION, LINKS_MIGRATION]
+DAEMON += modules('telemetry analysis_schema fp_domains investigation_evidence decision_trace trace_schema intake_trace review_trace signal_trace pipeline_metrics review_metrics review_feedback profile_observation profile_learning profile_actions profile_behavior tactic_memory rdap clawback public_intel tone conversation imap_context backfill passive_intel investigator investigator_worker web_verify a2a_client sent_watch catchup') + PROFILE_ASSETS + RELATION_CODE
+PORTAL_ASSETS = ['dokimasia/decision-confirm.js', BASELINE_MIGRATION, TAXONOMY_MIGRATION, MULTI_DOMAIN_MIGRATION, BEHAVIORAL_V2_MIGRATION, PORTAL_V2_MIGRATION, INBOX_CATCHUP_MIGRATION, ATTACHMENT_ANCHOR_MIGRATION, BLOCKED_REASON_MIGRATION, ANALYSIS_MIGRATION, LINKS_MIGRATION] + modules('attachment_channel telemetry analysis_schema fp_domains investigation_evidence decision_trace trace_schema intake_trace review_trace signal_trace pipeline_metrics review_metrics diagnostics decision_history diagnostics_pages profile_actions profile_observation portal_read portal_pages portal_assets cluster_status integrity') + RELATION_CODE
 PLUMBING = sorted(set(DAEMON + NOTIFY_MODULES + modules('ops auto_update decision_notices lane_source matrix_send silence cards card_server decision_access decisions decision_csrf decision_pages decision_read tier3_cards typed_feedback watchdog healthcheck integrity release_auth deployed relation_worker') + PORTAL_ASSETS + SCHEDULED + ['deploy/public-tactics.json', *TACTIC_PACKS] + ['scripts/'+n+'.py' for n in ('baseline_harvest','rebuild_derived')]))
 COMPONENTS = {
     'daemon': {'currency':'strict','files':sorted(set(DAEMON)),'entrypoints':['dokimasia/main.py', 'dokimasia/runner.py']},
-    'plumbing': {'currency':'informational','files':PLUMBING,'entrypoints':['dokimasia/ops.py','dokimasia/decision_notices.py',*SCHEDULED]},
+    'plumbing': {'currency':'informational','files':PLUMBING,'entrypoints':['dokimasia/ops.py','dokimasia/decision_notices.py','dokimasia/telemetry.py',*SCHEDULED]},
     'health': {'currency':'informational','files':sorted(set(modules('__init__ instance healthcheck imap_client integrity watchdog silence matrix_send baseline detection_packs features taxonomy brand_domains public_suffix')+NOTIFY_MODULES+I18N_MODULES+['scripts/dokimasia-healthcheck-cron.py', 'dokimasia/public_suffix_list.dat', *BRAND_PACKS, *DETECTION_PACKS])),'entrypoints':['dokimasia/healthcheck.py','scripts/dokimasia-healthcheck-cron.py']},
     'cards': {'currency':'informational','files':sorted(set(modules('__init__ instance card_server decision_access decisions decision_csrf decision_explanation decision_gate decision_pages decision_read cards tier3_cards typed_feedback lane_source baseline taxonomy store scoped_ledger campaign_metadata detection_packs public_suffix feedback features bills card_intents card_effects actions policy brand_domains brand_candidates signals review_feedback escalation classify conversation tone')+I18N_MODULES+PORTAL_ASSETS+['dokimasia/schema.sql', 'dokimasia/public_suffix_list.dat', *BRAND_PACKS, *DETECTION_PACKS])),'entrypoints':['dokimasia/card_server.py']},
     'status': {'currency':'informational','files':sorted(set(modules('__init__ instance integrity cluster_status watchdog silence matrix_send baseline detection_packs features taxonomy brand_domains public_suffix')+NOTIFY_MODULES+I18N_MODULES+['scripts/dokimasia_status.py', 'dokimasia/public_suffix_list.dat', *BRAND_PACKS, *DETECTION_PACKS])),'entrypoints':['scripts/dokimasia_status.py']},
@@ -91,7 +94,7 @@ NONRUNTIME = {
     'dokimasia/discover.py':'manual IMAP discovery',
     'dokimasia/folder_scope.py':'retired expanded-folder helper',
     'dokimasia/init_cli.py':'interactive/CLI initial setup wizard for generating local config and .env',
-    **{'scripts/'+n+'.py':'manual analysis/migration/replay, not scheduled' for n in ('embed_shapes','rebuild_relation','snapshot_signals','label_messages','tracer_known_iban','replay_gap_suite','baseline_probe','replay_compare','iban_scan')},
+    **{'scripts/'+n+'.py':'manual analysis/migration/replay, not scheduled' for n in ('embed_shapes','rebuild_relation','snapshot_signals','label_messages','tracer_known_iban','replay_false_positives','replay_gap_suite','baseline_probe','replay_compare','iban_scan')},
     'scripts/measure_processing.py':'offline synthetic processing performance check',
     'scripts/export_public_release.py':'maintainer CLI to build and audit a clean public release snapshot',
     'scripts/dokimasia-expected-state.py':'operator-only expectation writer',

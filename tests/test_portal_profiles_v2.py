@@ -731,7 +731,7 @@ class PortalV2ObservabilityTests(unittest.TestCase):
                 "cache": {"passive_cached": 5, "passive_missing_dmarc": 1, "passive_missing_spf": 0, "passive_ct_young": 1, "web_cached": 2, "web_iban_verified": 1},
                 "quotas": {"passive_today": 1, "passive_7d": 4, "web_today": 0, "web_7d": 2, "a2a_today": 0, "a2a_7d": 1},
                 "a2a_agents": [],
-                "ocr_30d": {"scanned": 12, "clean": 9, "link_hits": 2, "lookalike_hits": 1, "flagged": 3},
+                "ocr_30d": {"scanned": 12, "clean": 9, "link_hits": 2, "lookalike_hits": 1, "flagged": 3, "timed_out": 0, "budget_exceeded": 0},
             },
             "flood_history": [
                 {
@@ -773,7 +773,7 @@ class PortalV2ObservabilityTests(unittest.TestCase):
             if "FROM portal_mail_stream" in sql and "ocr_used" in sql:
                 self.assertIn("measured->'ocr_used' = 'true'::jsonb", sql)
                 self.assertIn("COALESCE(measured->'signal_codes', '[]'::jsonb) ?", sql)
-                return [{"scanned": 10, "clean": 7, "link_hits": 2, "lookalike_hits": 1, "flagged": 3}]
+                return [{"scanned": 10, "clean": 7, "link_hits": 2, "lookalike_hits": 1, "flagged": 3, "timed_out": 0, "budget_exceeded": 0}]
             if "FROM portal_mail_stream" in sql and "WHERE mailbox = %s AND uidvalidity = %s AND uid = %s" in sql:
                 return [{"mailbox": "robin@example.com", "uidvalidity": 1, "uid": 5, "first_seen": 1700000000.0, "from_addr": "a@org.example", "from_domain": "org.example", "subject": "Org", "verdict": "safe", "confidence": 0.9, "category": "personal", "model": "m", "latency_ms": 10, "decision_id": None, "decision_status": None, "decision_choice": None, "measured": {}}]
             if "FROM contact WHERE mailbox = ANY(%s)" in sql:
@@ -792,7 +792,7 @@ class PortalV2ObservabilityTests(unittest.TestCase):
         self.assertEqual(det["domain_style_profile"]["sample_n"], 7)
 
         st = portal_read.statistics_overview(conn, ["robin"])
-        self.assertEqual(st["telemetry"]["ocr_30d"], {"scanned": 10, "clean": 7, "link_hits": 2, "lookalike_hits": 1, "flagged": 3})
+        self.assertEqual(st["telemetry"]["ocr_30d"], {"scanned": 10, "clean": 7, "link_hits": 2, "lookalike_hits": 1, "flagged": 3, "timed_out": 0, "budget_exceeded": 0})
         self.assertEqual(len(st["flood_history"]), 1)
 
         # Fail-open when views don't exist

@@ -12,6 +12,7 @@ import logging
 import re
 from dataclasses import dataclass, replace
 
+from . import telemetry
 from .policy import DEFAULT_QUARANTINE_FOLDER, KNOWN_QUARANTINE_FOLDERS
 from .policy import ORDER, plan_action
 
@@ -379,13 +380,15 @@ def stale_state_keywords(current_flags, *, keep: str = "") -> list[str]:
     return out
 
 
-def _current_gmail_labels(box, uid: int) -> list[str]:
+def _current_gmail_labels(box, uid: int, *, effects: list[str] | None = None) -> list[str]:
     fn = getattr(box, "current_gmail_labels", None)
     if not callable(fn):
         return []
     try:
         return [str(lbl) for lbl in (fn(uid) or ())]
     except Exception as exc:
+        if effects is not None:
+            effects.append("imap_error")
         log.debug("uid=%s ignoring X-GM-LABELS read failure: %s", uid, exc)
         return []
 
@@ -417,19 +420,22 @@ def apply_gmail_state_label(box, uid: int, level: int, opts: LabelOpts) -> bool:
     return added
 
 
-def clear_gmail_state_labels(box, uid: int, opts: LabelOpts, *, levels=(1, 2, 3)) -> bool:
+def clear_gmail_state_labels(box, uid: int, opts: LabelOpts, *, levels=(1, 2, 3), effects: list[str] | None = None) -> bool:
     """Remove Dokimasia Gmail state labels for `levels` that are present. Never touches user labels."""
     if not _gmail_active(box, opts):
         return False
-    current_low = {lbl.lower() for lbl in _current_gmail_labels(box, uid)}
+    current_low = {lbl.lower() for lbl in _current_gmail_labels(box, uid, effects=effects)}
     present = [opts.gmail_label(lvl) for lvl in levels if opts.gmail_label(lvl).lower() in current_low]
     if not present:
         return False
     try:
-        return bool(box.remove_gmail_labels(uid, present))
+        removed = bool(box.remove_gmail_labels(uid, present))
     except Exception as exc:
         log.debug("uid=%s ignoring X-GM-LABELS remove failure: %s", uid, exc)
-        return False
+        removed = False
+    if effects is not None:
+        effects.append("warning_removed" if removed else "imap_error")
+    return removed
 
 
 def _set_flag_colour_detail(
@@ -623,6 +629,7 @@ def clear_dokimasia_flag(
     ledger_owned: bool = False,
     opts: LabelOpts | None = None,
     mark_checked_after_clear: bool = False,
+    effects: list[str] | None = None,
 ) -> dict:
     r"""Remove Dokimasia-owned warning flags only. Never removes a human-set \Flagged.
 
@@ -635,8 +642,16 @@ def clear_dokimasia_flag(
     message transitions Warning -> Checked (e.g. the portal "This is legitimate" restore).
     """
     opts = _resolve_opts(opts, thunderbird_labels)
-    labels_cleared = clear_gmail_state_labels(box, uid, opts)
-    result = _clear_warning_flags(box, uid, opts=opts, ledger_owned=ledger_owned)
+    labels_cleared = clear_gmail_state_labels(box, uid, opts, effects=effects)
+    result = _clear_warning_flags(box, uid, opts=opts, ledger_owned=ledger_owned, effects=effects)
+    # The legacy success bit means *any* successful STORE. Report partial
+    # changes independently, without changing its meaning for callers.
+    if effects is not None:
+        if "warning_removed" in effects and "imap_error" in effects:
+            effects.append("partial_clear")
+        elif "warning_removed" not in effects:
+            effects.append("no_warning" if result["reason"] == "no_flags" and
+                           "imap_error" not in effects else "warning_unchanged")
     if labels_cleared and not result.get("cleared"):
         result = {"cleared": True, "reason": "cleared"}
     if mark_checked_after_clear and opts.mark_checked:
@@ -647,23 +662,18 @@ def clear_dokimasia_flag(
     return result
 
 
-def _clear_warning_flags(box, uid: int, *, opts: LabelOpts, ledger_owned: bool) -> dict:
+def _clear_warning_flags(box, uid: int, *, opts: LabelOpts, ledger_owned: bool,
+                         effects: list[str] | None = None) -> dict:
     current = list(box.current_flags(uid) or ())
     if not current:
         return {"cleared": False, "reason": "no_flags"}
     supports_kw = getattr(box, "supports_custom_keywords", True) is not False
     has_flagged = any(str(f).strip().lower() == "\\flagged" for f in current)
-    if supports_kw:
-        if not is_dokimasia_owned(current):
-            log.info("uid=%s has no Dokimasia ownership keyword; refusing to clear flags", uid)
-            return {"cleared": False, "reason": "not_dokimasia_owned"}
-    else:
-        if not (is_dokimasia_owned(current) or (ledger_owned and has_flagged)):
-            log.info(
-                "uid=%s lacks Dokimasia ledger ownership proof on non-keyword server; refusing to clear flags",
-                uid,
-            )
-            return {"cleared": False, "reason": "not_dokimasia_owned"}
+    if not (is_dokimasia_owned(current) or (not supports_kw and ledger_owned and has_flagged)):
+        log.info("uid=%s has no Dokimasia flag ownership proof", uid)
+        if effects is not None and has_flagged:
+            effects.extend(("ownership_unproven", "human_flag_preserved"))
+        return {"cleared": False, "reason": "not_dokimasia_owned"}
 
     to_remove = [r"\Flagged"]
     if supports_kw:
@@ -680,10 +690,15 @@ def _clear_warning_flags(box, uid: int, *, opts: LabelOpts, ledger_owned: bool) 
     for flag in dict.fromkeys(to_remove):
         if flag == r"\Flagged" or any(str(f).strip().lower() == flag.lower() for f in current):
             try:
-                if box.remove_flag(uid, flag):
-                    removed_any = True
+                removed = bool(box.remove_flag(uid, flag))
+                removed_any |= removed
             except Exception as exc:
                 log.debug("uid=%s ignoring flag remove %s: %s", uid, flag, exc)
+                removed = False
+            if effects is not None and (flag != r"\Flagged" or has_flagged):
+                effect = "warning_removed" if removed else "imap_error"
+                if effect not in effects:
+                    effects.append(effect)
     return {"cleared": removed_any, "reason": "cleared" if removed_any else "remove_failed"}
 
 
@@ -762,13 +777,17 @@ def guarded_quarantine_move(
         done["reason"] = "folder_create_failed"
         return done
     done["folder"] = target
-    done["copied"] = bool(box.copy_to(uid, target, message_id))
+    with telemetry.span("copy_verify") as step:
+        done["copied"] = bool(box.copy_to(uid, target, message_id))
+        step.finish("ok" if done["copied"] else "error", verified=done["copied"])
     if not done["copied"]:
         log.error("uid=%s: copy into %s did not verify — leaving it in INBOX", uid, target)
         done["in_place"] = True
         done["reason"] = "copy_unverified"
         return done
-    done["moved"] = bool(box.safe_expunge(uid))
+    with telemetry.span("expunge_verify") as step:
+        done["moved"] = bool(box.safe_expunge(uid))
+        step.finish("ok" if done["moved"] else "error", verified=done["moved"])
     done["reason"] = "moved" if done["moved"] else "expunge_unverified"
     return done
 
@@ -934,12 +953,16 @@ def alert_text(*, decision, facts: dict, verdict, done: dict, folder: str,
         action = i18n.t("alert.action.flagged", lang=active, colour=colour_lbl)
     else:
         action = i18n.t("alert.action.logged", lang=active)
-    history = signals.get("history_hits", facts.get("history_hits", 0))
+    history = i18n.contact_counts(
+        signals.get("history_hits", facts.get("history_hits")),
+        signals.get("sent_to", facts.get("sent_to")),
+        lang=active,
+    )
     freemail_tag = i18n.t("alert.freemail_tag", lang=active) if facts.get("freemail") else ""
     lines = [headline,
              f"📧 {facts.get('subject', '')[:120]}",
              f"👤 {facts.get('display_name', '')[:60]} <{facts['from_addr']}>",
-             i18n.t("alert.domain_line", lang=active,
+             i18n.t("alert.domain_line" if history else "alert.domain_only_line", lang=active,
                     domain=facts["registrable_domain"], freemail=freemail_tag, history=history),
              f"✅ {action}"]
     lines.append(i18n.t("alert.evidence_line", lang=active,

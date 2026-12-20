@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 import email
 import email.policy
 from email.feedparser import BytesFeedParser
@@ -49,6 +50,9 @@ SHARED_MAILBOX_DOMAINS = frozenset({
     "live.nl", "live.co.uk", "outlook.nl", "outlook.de",
     "xs4all.nl", "planet.nl", "hetnet.nl", "casema.nl", "chello.nl", "upcmail.nl",
 })
+
+
+FREEMAIL_REPLY_DOMAINS = frozenset({'gmail.com', 'hotmail.com', 'outlook.com', 'yahoo.com'})
 
 
 def is_shared_sender_domain(dom: str) -> bool:
@@ -191,84 +195,152 @@ def _strip_ar_comments_and_quotes(value: str) -> str:
     return "".join(out)
 
 
+def _trusted_stamp(msg: EmailMessage, authserv_id: str) -> tuple[str, str, bool]:
+    """Select the first exact edge stamp. Count duplicates without ever merging them.
+
+    Read the wire tokens so MIME encoded words cannot turn into a trusted server
+    name or inject result clauses. Folded whitespace is valid around the delimiter.
+    """
+    edge = (authserv_id or "").strip().lower()
+    status, first = "absent", ""
+    for field, raw in msg.raw_items():
+        if field.lower() != "authentication-results":
+            continue
+        if status == "absent":
+            status = "unmatched"
+        server, sep, body = str(raw).partition(";")
+        if not edge or not sep or not server.isascii() or server.strip(" \t\r\n").lower() != edge:
+            continue
+        if status == "matched":
+            return status, first, True
+        status, first = "matched", body
+    return status, first, False
+
+
+def _single_from(msg: EmailMessage) -> str:
+    fields = msg.get_all("From", [])
+    if len(fields) != 1 or getattr(fields[0], "defects", ()):
+        return ""
+    pairs = _addr_list(str(fields[0]))
+    return pairs[0][1] if len(pairs) == 1 and "@" in pairs[0][1] else ""
+
+
+def independent_reply_redirect(msg: EmailMessage) -> bool:
+    """A single non-shared sender directs replies to a distinct public mailbox service."""
+    from .public_suffix import registrable_domain as tenant_domain
+
+    domains = []
+    for field in ("From", "Reply-To"):
+        headers = msg.get_all(field, [])
+        if len(headers) != 1 or getattr(headers[0], "defects", ()):
+            return False
+        addresses = getattr(headers[0], "addresses", ())
+        if len(addresses) != 1 or not addresses[0].username or not addresses[0].domain:
+            return False
+        domains.append(addresses[0].domain.lower())
+    sender, reply = domains
+    domain = tenant_domain(sender, require_known_suffix=True)
+    return bool(domain and reply in FREEMAIL_REPLY_DOMAINS and domain != reply
+                and not is_shared_mailbox_domain(sender))
+
+
+def _aligned_dmarc(from_addr: str, clause: str, *, require_header_from: bool) -> bool:
+    """A trusted DMARC pass binds one From. Validate header.from whenever supplied."""
+    from_domain = from_addr.rpartition("@")[2].rstrip(".")
+    if not from_domain:
+        return False
+    values = re.findall(r"(?:^|\s)header\.from\s*=\s*([^\s]*)", clause, re.I | re.ASCII)
+    if not values:
+        return not require_header_from
+    if len(values) != 1 or not values[0]:
+        return False
+    domain = values[0].lower().rstrip(".")
+    if is_apple_private_relay(from_domain):
+        return domain in (APPLE_PRIVATE_RELAY_DOMAIN, "appleid.com")
+    # Include private suffixes so unrelated tenants can't share an alignment.
+    from .public_suffix import registrable_domain as psl_domain
+    sender = psl_domain(from_domain)
+    return bool(sender and sender == psl_domain(domain))
+
+
+@dataclass(frozen=True, repr=False)
+class AuthResults:
+    """Transient edge evidence. Never persist the sender or the DKIM properties."""
+    stamp: str
+    duplicate_stamp: bool
+    duplicate_result: bool
+    from_addr: str
+    submitted_as: str
+    spf: str
+    dkim: str
+    dmarc: str
+    dkim_passes: tuple[str, ...]
+
+
+def trusted_auth_results(msg: EmailMessage, authserv_id: str, *, require_header_from=False) -> AuthResults:
+    """Use one edge stamp for all methods. Preserve DKIM signature prefix case."""
+    stamp, body, duplicate = _trusted_stamp(msg, authserv_id)
+    from_addr = _single_from(msg)
+    results = {}
+    repeated = set()
+    dkim_passes = []
+    submissions = []
+    for part in _strip_ar_comments_and_quotes(body).split(";"):
+        clause = part.strip()
+        match = re.match(r"(spf|dkim|dmarc|auth)\s*=\s*(\S*)", clause, re.I | re.ASCII)
+        if not match:
+            # Some edges write a standalone smtp.auth property.
+            if clause.lower().startswith("smtp.auth="):
+                submissions.append(clause)
+            continue
+        method, value = (s.lower() for s in match.groups())
+        if method in results:
+            repeated.add(method)
+        results.setdefault(method, value if re.fullmatch(r"[a-z0-9_]+", value) else "other")
+        if method == "dkim" and value == "pass":
+            dkim_passes.append(clause)
+        if method == "dmarc":
+            if value == "fail":
+                results["dmarc"] = "fail"
+            elif value == "pass" and results["dmarc"] == "pass" and not _aligned_dmarc(
+                    from_addr, clause, require_header_from=require_header_from):
+                results["dmarc"] = "none"
+        if method == "auth" and value == "pass":
+            submissions.append(clause)
+
+    # Don't allow a conflicting second result to establish provenance.
+    if "dmarc" in repeated and results["dmarc"] == "pass":
+        results["dmarc"] = "none"
+    submitted_as = ""
+    if from_addr and len(submissions) == 1 and "auth" not in repeated and results.get("auth", "pass") == "pass":
+        identities = re.findall(r"(?:^|\s)smtp\.auth=([^\s]*)", submissions[0].lower())
+        if len(identities) == 1 and re.fullmatch(r"[^@\s]+@[^@\s]+", identities[0]):
+            submitted_as = identities[0]
+    return AuthResults(stamp, duplicate, bool(repeated & {"spf", "dkim", "dmarc"}),
+                       from_addr, submitted_as, results.get("spf", "none"), results.get("dkim", "none"),
+                       results.get("dmarc", "none"), tuple(dkim_passes))
+
+
 def verified_apple_private_relay(msg: EmailMessage, authserv_id: str) -> bool:
-    """True only for an unambiguous single-From `privaterelay.appleid.com` message
-    whose top trusted edge `Authentication-Results` stamp records an aligned `dmarc=pass`.
-
-    Fail-closed on duplicate/multi-address `From`, missing/foreign edge stamp, smuggled
-    `; dmarc=pass` inside quotes/comments, or a `header.from=` outside `privaterelay.appleid.com`
-    / `appleid.com`.
-    """
-    from_headers = msg.get_all("From") or []
-    if len(from_headers) != 1:
-        return False
-    pairs = _addr_list(str(from_headers[0]))
-    if len(pairs) != 1 or not is_apple_private_relay(pairs[0][1]):
-        return False
-    authserv = (authserv_id or "").strip()
-    if not authserv:
-        return False
-    authserv_re = re.compile(r"^\s*" + re.escape(authserv) + r"\s*;", re.I)
-    for raw_value in msg.get_all("Authentication-Results") or []:
-        value = str(raw_value or "")
-        if not authserv_re.match(value):
-            continue
-        cleaned = _strip_ar_comments_and_quotes(value).lower()
-        for clause in cleaned.split(";")[1:]:
-            if not re.match(r"^\s*dmarc\s*=\s*pass\b", clause):
-                continue
-            hf = re.search(r"\bheader\.from\s*=\s*([^\s;]+)", clause)
-            if hf:
-                hf_dom = hf.group(1).strip(".").lower()
-                if hf_dom not in (APPLE_PRIVATE_RELAY_DOMAIN, "appleid.com"):
-                    return False
-            return True
-        return False
-    return False
+    """Only Apple's exact relay host with a single, aligned, edge-verified From."""
+    edge = trusted_auth_results(msg, authserv_id)
+    return edge.dmarc == "pass" and is_apple_private_relay(edge.from_addr)
 
 
-def verified_single_from_dmarc_pass(msg, authserv_id: str) -> bool:
-    """True only for an unambiguous single-From message whose top trusted edge
-    `Authentication-Results` stamp records an aligned `dmarc=pass`.
+def verified_single_from_dmarc_pass(msg, authserv_id: str, *, require_header_from=False) -> bool:
+    """An unambiguous single From with a trusted, aligned DMARC pass."""
+    return trusted_auth_results(msg, authserv_id, require_header_from=require_header_from).dmarc == "pass"
 
-    Fail-closed on duplicate/multi-address `From`, missing/foreign edge stamp,
-    smuggled `; dmarc=pass` inside quotes/comments, or a `header.from=` outside
-    the sender's own domain/registrable domain.
-    """
-    from_headers = msg.get_all("From") or []
-    if len(from_headers) != 1:
-        return False
-    pairs = _addr_list(str(from_headers[0]))
-    if len(pairs) != 1:
-        return False
-    from_addr = (pairs[0][1] or "").strip().lower()
-    if "@" not in from_addr:
-        return False
-    from_dom = from_addr.rsplit("@", 1)[-1].strip(".").lower()
-    from_reg = registrable_domain(from_dom)
-    if not from_dom or not from_reg:
-        return False
-    authserv = (authserv_id or "").strip()
-    if not authserv:
-        return False
-    authserv_re = re.compile(r"^\s*" + re.escape(authserv) + r"\s*;", re.I)
-    for raw_value in msg.get_all("Authentication-Results") or []:
-        value = str(raw_value or "")
-        if not authserv_re.match(value):
-            continue
-        cleaned = _strip_ar_comments_and_quotes(value).lower()
-        for clause in cleaned.split(";")[1:]:
-            if not re.match(r"^\s*dmarc\s*=\s*pass\b", clause):
-                continue
-            hf = re.search(r"\bheader\.from\s*=\s*([^\s;]+)", clause)
-            if hf:
-                hf_dom = hf.group(1).strip(".").lower()
-                hf_reg = registrable_domain(hf_dom)
-                if hf_dom != from_dom and hf_reg != from_reg:
-                    return False
-            return True
-        return False
-    return False
+
+def auth_diagnostics(msg: EmailMessage, authserv_id: str, auth: dict) -> dict[str, str]:
+    """Return only finite states, never header contents, identities or server names."""
+    stamp, _, _ = _trusted_stamp(msg, authserv_id)
+
+    def state(method):
+        value = auth.get(method, "none") if stamp == "matched" else "none"
+        return value if value in ("pass", "fail", "none", "temperror", "permerror") else "other"
+
+    return {"auth_stamp": stamp, "dkim_state": state("dkim"), "dmarc_state": state("dmarc")}
 
 
 def reply_line(in_n: int, out_n: int, relation: dict | None) -> str:
@@ -469,42 +541,12 @@ def auth_summary(msg: EmailMessage, authserv_id: str, own_domain: str = "") -> d
     trusting someone else's authenticated host.
     """
     own = (own_domain or "").strip().lower()
-    _, from_addr = (getaddresses([str(msg.get("From", "") or "")]) or [("", "")])[0]
-    out = {"spf": "none", "dkim": "none", "dmarc": "none", "stamped": False,
-           "authserv": authserv_id, "submitted_as": "", "local_submission": False,
+    edge = trusted_auth_results(msg, authserv_id)
+    out = {"spf": edge.spf, "dkim": edge.dkim, "dmarc": edge.dmarc,
+           "stamped": edge.stamp == "matched", "authserv": authserv_id,
+           "submitted_as": edge.submitted_as,
+           "local_submission": (_in_domain(edge.submitted_as, own) and _in_domain(edge.from_addr, own)),
            "local_mta_injected": False, "dkim_signed": bool(msg.get("DKIM-Signature"))}
-
-    authserv = (authserv_id or "").strip()
-    authserv_re = re.compile(r"^\s*" + re.escape(authserv) + r"\s*;", re.I) if authserv else None
-
-    for raw_value in msg.get_all("Authentication-Results") or []:
-        value = str(raw_value or "")
-        if not authserv_re or not authserv_re.match(value):
-            continue
-        out["stamped"] = True
-        low = _strip_ar_comments_and_quotes(value).lower()
-        for mech in ("spf", "dkim", "dmarc"):
-            m = re.search(rf";\s*{mech}\s*=\s*(\w+)", low)
-            if m:
-                out[mech] = m.group(1)
-        # `smtp.auth=` is only written for a session that actually authenticated to our own
-        # submission port. Require `auth=pass` when an `auth=` result is present (or a bare
-        # `; smtp.auth=` clause), never accepting `auth=fail` or values inside another clause.
-        m = (re.search(r";\s*auth\s*=\s*pass\b[^;]*\bsmtp\.auth=([^\s;]+)", low)
-             or re.search(r";\s*smtp\.auth=([^\s;]+)", low))
-        if m:
-            out["submitted_as"] = m.group(1)
-            # Mailcow/rspamd skips SPF/DKIM/DMARC evaluation for an authenticated local
-            # submission, so the header carries `auth=` and `smtp.auth=` but no
-            # `spf=/dkim=/dmarc=`. Reading only those three turned our own Nextcloud and
-            # monitoring mail into "niet cryptografisch bevestigd" and the model flagged it
-            # (e.g. nextcloud@example.com). An authenticated SMTP session of one of OUR
-            # addresses is provenance an attacker cannot type — the model must be told. Any
-            # other authenticated sender is NOT our infrastructure and gets no such line.
-            out["local_submission"] = (_in_domain(m.group(1), own)
-                                       and _in_domain(from_addr, own))
-        # Edge MTAs prepend Authentication-Results at the top; ignore any lower spoofed stamp.
-        break
 
     # Mail our own MTA injects itself (mailcow's quarantine notifier, local system mail) never
     # passes rspamd's milter, so it carries NO Authentication-Results header at all — not
@@ -514,7 +556,7 @@ def auth_summary(msg: EmailMessage, authserv_id: str, own_domain: str = "") -> d
     # no stamp at all, no globally routable hop in the Received chain, and a From address in our
     # own domain. Mail from outside to our MX always carries the milter's stamp, so this
     # combination can only describe a message injected on the host itself.
-    if not out["stamped"] and _in_domain(from_addr, own) and not has_external_hop(msg):
+    if edge.stamp == "absent" and _in_domain(edge.from_addr, own) and not has_external_hop(msg):
         out["local_mta_injected"] = True
     return out
 

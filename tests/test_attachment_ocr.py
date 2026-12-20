@@ -241,7 +241,13 @@ class WorkerOcrUnitTests(unittest.TestCase):
         with patch.object(worker, "_find_tesseract", return_value="/usr/bin/tesseract"), \
              patch.object(worker, "_ocr_langs_and_tessdata", return_value=("eng", "")), \
              patch.object(worker.subprocess, "run", side_effect=fake_subproc_pdf):
-            partial_res = worker.extract("pdf", two_page_pdf)
+            diagnostics = {}
+            partial_res = worker.extract("pdf", two_page_pdf, diagnostics=diagnostics)
+        pages = diagnostics['pages']
+        self.assertEqual([(p['page_no'], p['outcome']) for p in pages], [(1, 'ok'), (2, 'timeout')])
+        self.assertEqual(pages[0]['ocr_chars'], len(partial_res['ocr_text']))
+        self.assertEqual(pages[1]['ocr_chars'], 0)
+        self.assertNotIn(VALID_IBAN, json.dumps(diagnostics))
         self.assertEqual(partial_res["status"], "ok")
         self.assertIs(partial_res["ocr_used"], True)
         self.assertIs(partial_res["ocr_timed_out"], True)
@@ -553,8 +559,17 @@ class RealSandboxOcrTests(unittest.TestCase):
     @unittest.skipUnless(worker._find_tesseract(), "tesseract binary not installed in test environment")
     def test_real_bwrap_sandbox_recovers_iban_and_host_from_png_and_scanned_pdf(self):
         png = _render_png(f"Invoice {VALID_IBAN} https://example.org")
-        res = at.extract_sandboxed("png", png)
+        diagnostics = {}
+        res = at.extract_sandboxed("png", png, diagnostics=diagnostics)
         self.assertEqual(res["status"], "ok", res)
+        page, = diagnostics['pages']
+        self.assertEqual(page['outcome'], 'ok')
+        self.assertEqual(page['ocr_chars'], len(res['ocr_text']))
+        self.assertGreater(page['width'], 0)
+        self.assertGreater(page['height'], 0)
+        self.assertGreater(page['ocr_ms'], 0)
+        self.assertNotIn(VALID_IBAN, json.dumps(diagnostics))
+        self.assertNotIn('example.org', json.dumps(diagnostics))
         self.assertIs(res.get("ocr_used"), True, res)
         self.assertTrue(
             VALID_IBAN in res.get("ocr_text", "")
@@ -571,6 +586,111 @@ class RealSandboxOcrTests(unittest.TestCase):
             or any(h == "example.org" for h in list(pdf_res.get("ocr_hosts") or ())),
             pdf_res,
         )
+
+
+class AttachmentDiagnosticsTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ, DOKIMASIA_ATTACHMENT_EXTRACTION='1'))
+        self.events = []
+
+        def capture(stage, status, duration_ms, **fields):
+            self.events.append((stage, status, duration_ms, fields))
+
+        token = channel.telemetry_callback.set(capture)
+        self.addCleanup(channel.telemetry_callback.reset, token)
+        self.page = dict(page_no=1, render_ms=3, ocr_ms=7, ocr_chars=0, width=500, height=800,
+                         outcome='cpu_limit', ocr_langs='deu+eng')
+        self.stats = dict(pages=[self.page], qr_failed=False, links_failed=True)
+        self.timing = dict(lock_wait_ms=5, exec_ms=30, total_ms=35)
+
+    def test_bad_optional_record_never_replaces_extraction_result(self):
+        result = {'status': 'timeout', 'ocr_timed_out': True, 'text': ''}
+        body = json.dumps(result).encode()
+        extras = [b'not-json', b'{"a":1,"a":2}', b' ' * 1025, b'[]',
+                  json.dumps(dict(self.stats, pages=[self.page] * 3)).encode(),
+                  json.dumps(dict(self.stats, qr_failed=1)).encode(),
+                  json.dumps(dict(self.stats, secret='secret')).encode()]
+        for field in (dict(ocr_ms=True), dict(ocr_ms=-1), dict(width=4097), dict(ocr_chars=8001),
+                      dict(render_ms='1'), dict(outcome='secret'), dict(ocr_langs='eng+eng'),
+                      dict(ocr_langs='secret'), dict(page_no=3), dict(stderr='secret')):
+            extras.append(json.dumps(dict(self.stats, pages=[dict(self.page, **field)])).encode())
+        for extra in extras:
+            with self.subTest(extra=extra):
+                diagnostics = {}
+                self.assertEqual(channel.decode_frame(body + b'\x1e' + extra, diagnostics), result)
+                self.assertEqual(diagnostics, {})
+        good = json.dumps(self.stats).encode()
+        diagnostics = {}
+        self.assertEqual(channel.decode_frame(body + b'\x1e' + good, diagnostics), result)
+        self.assertEqual(diagnostics, self.stats)
+        self.assertEqual(channel.decode_frame(b'{"status":"ok","extra":1}\x1e' + good, {}),
+                         {'status': 'invalid_output'})
+        self.assertEqual(channel.decode_result(body + b'\x1e' + good), {'status': 'invalid_output'})
+
+    def test_v1_fallback_only_for_explicit_refusal_and_no_replay_after_timeout(self):
+        with patch.object(channel.socket, 'socket'), patch.object(channel, 'send') as send, \
+                patch.object(channel, 'receive', side_effect=[
+                    b'{"status":"invalid_request"}', b'{"status":"ok","text":""}', TimeoutError,
+                ]):
+            self.assertEqual(channel.extract_external('docx', b'test', diagnostics={})['status'], 'ok')
+            self.assertEqual(channel.extract_external('docx', b'test', diagnostics={})['status'], 'timeout')
+        calls = send.call_args_list
+        self.assertEqual([c.args[1] for c in calls], [b'DOCX\ntest', b'docx\ntest', b'DOCX\ntest'])
+        self.assertEqual(calls[0].args[2], calls[1].args[2])
+
+    def test_callback_includes_successful_images_and_only_bounded_fields(self):
+        msg = EmailMessage()
+        msg.add_attachment(b'a' * 600, maintype='image', subtype='png', filename='secret.png')
+        msg.add_attachment(b'b', maintype='application', subtype='octet-stream', filename='secret.p7s')
+        msg.add_attachment(b'c', maintype='application', subtype='secret', filename='secret.unknown')
+        result = dict(status='ok', text='secret', ocr_timed_out=True, qr_hosts=['secret.example'])
+        wire = json.dumps(result).encode() + b'\x1e' + json.dumps({**self.stats, **self.timing}).encode()
+        with patch.object(channel.socket, 'socket'), patch.object(channel, 'receive', return_value=wire):
+            _, coverage, qr_hosts, _ = at.inspect_attachments(msg)
+        self.assertEqual(qr_hosts, ['secret.example'])
+        self.assertEqual([c.get('mime_bucket') for c in coverage], [None, 'signature', 'other'])
+        self.assertNotIn('secret', json.dumps(self.events))
+        self.assertEqual([(e[0], e[1], e[3]['attachment_no']) for e in self.events], [
+            ('attachment', 'ok', 1), ('ocr_page', 'cpu_limit', 1), ('attachment', 'unsupported', 2),
+            ('attachment', 'unsupported', 3)])
+        self.assertEqual(self.events[1][2], 10)
+        first = self.events[0][3]
+        self.assertEqual(first['ocr_fail_reason'], 'cpu_limit')
+        self.assertTrue(first['links_failed'])
+        self.assertEqual(first['size_bytes'], 600)
+        self.assertEqual(first['lock_wait_ms'], 5)
+        self.assertEqual(first['ocr_langs'], 'deu+eng')
+
+    def test_disconnected_reply_and_recorder_exception_do_not_invent_ocr(self):
+        msg = EmailMessage()
+        msg.add_attachment(b'a' * 600, maintype='image', subtype='png')
+        with patch.object(channel.socket, 'socket'), patch.object(channel, 'receive', side_effect=OSError):
+            original = at.inspect_attachments(msg)
+            token = channel.telemetry_callback.set(lambda *a, **k: 1 / 0)
+            try:
+                self.assertEqual(at.inspect_attachments(msg), original)
+            finally:
+                channel.telemetry_callback.reset(token)
+        event, = self.events
+        self.assertEqual(event[1], 'extractor_unavailable')
+        self.assertEqual(set(event[3]), {'size_bytes', 'attachment_no', 'kind'})
+
+    def test_no_binary_nonzero_and_render_failure_are_separate(self):
+        png = _render_png('Synthetic')
+        for path, rc, expected in (('', 0, 'no_binary'), ('tesseract', 1, 'rc_nonzero'),
+                                   ('tesseract', -signal.SIGXCPU, 'cpu_limit')):
+            info = {}
+            with patch.object(worker, '_find_tesseract', return_value=path), \
+                    patch.object(worker.subprocess, 'run', return_value=_FakeCompletedProcess(rc)):
+                self.assertEqual(worker.extract('png', png, diagnostics=info)['status'], 'ok')
+            self.assertEqual(info['pages'][0]['outcome'], expected)
+        pdf = _scanned_pdf(['Synthetic'])
+        with patch.object(pymupdf.Page, 'get_pixmap', side_effect=RuntimeError('secret')), \
+                patch.object(pymupdf.Page, 'get_links', side_effect=RuntimeError('secret')):
+            worker.extract('pdf', pdf, diagnostics=info)
+        self.assertEqual(info['pages'][0]['outcome'], 'render_err')
+        self.assertTrue(info['links_failed'] and info['qr_failed'])
+        self.assertNotIn('secret', json.dumps(info))
 
 
 class HtmlDataImageOcrTests(unittest.TestCase):
@@ -843,9 +963,11 @@ class ExtractorServerLockingTests(unittest.TestCase):
                 SO_PEERCRED = socket.SO_PEERCRED
                 socket = _StoppableServerSocket
 
-            def fake_sandboxed(kind, data, *, timeout=None):
+            def fake_sandboxed(kind, data, *, timeout=None, diagnostics=None):
                 if not data:
                     return {"status": "invalid"}
+                if diagnostics is not None:
+                    diagnostics.update(pages=[], qr_failed=False, links_failed=False)
                 with state_guard:
                     lock_state["active"] += 1
                     lock_state["max_active"] = max(lock_state["max_active"], lock_state["active"])
@@ -878,8 +1000,9 @@ class ExtractorServerLockingTests(unittest.TestCase):
                         res1_box["res"] = channel.extract_external("png", b"payload-1")
 
                     def call_work2():
-                        res2_box["res"] = channel.extract_external("png", b"payload-22")
+                        res2_box["res"] = channel.extract_external("png", b"payload-22", diagnostics=metrics)
 
+                    metrics = {}
                     t1 = threading.Thread(target=call_work1, daemon=True)
                     t1.start()
                     self.assertTrue(work_entered.wait(timeout=2.0))
@@ -898,6 +1021,10 @@ class ExtractorServerLockingTests(unittest.TestCase):
                     t2.join(timeout=3.0)
                     self.assertEqual(res1_box.get("res", {}).get("status"), "ok")
                     self.assertEqual(res2_box.get("res", {}).get("status"), "ok")
+                    self.assertGreater(metrics['lock_wait_ms'], 0)
+                    self.assertGreater(metrics['exec_ms'], 0)
+                    self.assertGreaterEqual(metrics['total_ms'], metrics['lock_wait_ms'] + metrics['exec_ms'])
+                    self.assertEqual(metrics['pages'], [])
                     self.assertEqual(lock_state["max_active"], 1)
                 finally:
                     stop_event.set()
