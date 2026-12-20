@@ -1,7 +1,10 @@
 """Offline case-level guardrails independent of the existing gap suite."""
 from __future__ import annotations
 
+import io
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
@@ -19,6 +22,22 @@ class ReplayTest(unittest.TestCase):
               patch("dokimasia.classify.call", side_effect=AssertionError("live model"))):
             cls.report = replay.snapshot()
         cls.rows = {r["id"]: r for r in cls.report["rows"]}
+
+    def test_console_only_reports_counts(self):
+        with (patch("sys.argv", ["replay"]), patch.object(replay, "snapshot", return_value=self.report),
+              patch("sys.path", list(replay.sys.path)), patch("sys.stdout", new_callable=io.StringIO) as stdout):
+            self.assertEqual(replay.main(), 0)
+            self.assertEqual(json.loads(stdout.getvalue()), self.report["summary"])
+        with TemporaryDirectory() as temp:
+            before, after, out = (Path(temp) / name for name in ("before", "after", "result"))
+            row = self.rows["newsletter/sendgrid-redirect"]
+            before.write_text(json.dumps({"rows": [row]}))
+            after.write_text(json.dumps({"rows": [dict(row, final=0)]}))
+            with (patch("sys.argv", ["replay", "--compare", str(before), str(after), "--output", str(out)]),
+                  patch("sys.stdout", new_callable=io.StringIO) as stdout):
+                self.assertEqual(replay.main(), 1)
+                self.assertEqual(json.loads(stdout.getvalue()), {"changed": 1, "regressions": 1})
+            self.assertEqual(json.loads(out.read_text())["summary"]["regressions"], [row["id"]])
 
     def test_denominators_and_export(self):
         summary = self.report["summary"]

@@ -330,7 +330,7 @@ def compare(old, new):
     for key, x in before.items():
         y = after[key]
         if x["input_sha256"] != y["input_sha256"] or x["label"] != y["label"]:
-            raise ValueError("input mismatch for " + key)
+            raise ValueError("case input mismatch")
         if x["label"] == "clearance":
             regression = not y["protected"] or (x["matches_expected"] and not y["matches_expected"])
             fields = ("matches_expected", "checked", "warning_retained", "detail")
@@ -360,13 +360,15 @@ def main():
             parser.error("source root must contain the dokimasia package")
         sys.path.insert(0, str(source_root))
         result = snapshot()
-    rendered = json.dumps(result, indent=2, sort_keys=True)
     if args.output:
-        args.output.write_text(rendered + "\n", encoding="utf-8")
-        print(json.dumps(result["summary"]))
-    else:
-        print(rendered)
-    return int(bool(result["summary"].get("regressions")))
+        args.output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    # Keep case identifiers, fingerprints and per-message decisions out of CI logs.
+    if args.compare:
+        failures = len(result["summary"]["regressions"])
+        print(json.dumps({"changed": len(result["changes"]), "regressions": failures}))
+        return int(failures > 0)
+    print(json.dumps(result["summary"]))
+    return 0
 
 
 if __name__ == "__main__":
