@@ -935,10 +935,10 @@ def process_one_job(
             cur.execute(
                 """INSERT INTO dokimasia.investigator_trace
                     (job_id, mailbox, verdict, confidence, pivot_detected,
-                     solicitation_verified, contract_outcome, contract_reason,
+                     solicitation_verified, contract_outcome, contract_reason, blocked_reason,
                      summary, reasoning, evidence_refs, tool_calls,
                      model, tokens_in, tokens_out, latency_ms)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                 (
                     job_id,
                     mailbox,
@@ -948,6 +948,7 @@ def process_one_job(
                     bool(trace.get("solicitation_verified")),
                     outcome,
                     str(contract.get("reason") or ""),
+                    contract.get("blocked_reason"),
                     str(trace.get("summary") or "")[:400],
                     list(trace.get("reasoning") or ())[:5],
                     list(contract.get("evidence_refs") or trace.get("evidence_refs") or ())[:10],

@@ -318,7 +318,7 @@ class HeldForHumanReasonUxTests(unittest.TestCase):
         top_html = sections["top"]
         audit_html = sections["audit"]
         self.assertIn("hero-hold-reason", top_html)
-        self.assertIn("AI cleared this message — held for your review because:", top_html)
+        self.assertIn("Stage 2 assessed this message as safe. Why it remains flagged:", top_html)
         self.assertIn("An unverified IBAN was found", top_html)
         self.assertIn("Rule trigger:", top_html)
         self.assertIn("www.tcpdf.org", top_html)
@@ -337,7 +337,7 @@ class HeldForHumanReasonUxTests(unittest.TestCase):
         sections = decision_pages._render_decision_sections(d)
         top_html = sections["top"]
         self.assertIn("Held for your review because:", top_html)
-        self.assertNotIn("AI cleared this message", top_html)
+        self.assertNotIn("Stage 2 assessed this message as safe", top_html)
         hero_part = top_html.split("</section>", 1)[0]
         self.assertIn("UNIQUE_VALID_REASON_ONE", hero_part)
 
@@ -368,11 +368,30 @@ class HeldForHumanReasonUxTests(unittest.TestCase):
         )
         html_en = portal_pages.mail_detail(row, ["Robin"], "Robin")
         self.assertIn("hero-hold-reason", html_en)
-        self.assertIn("AI cleared this message — held for your review because:", html_en)
+        self.assertIn("Stage 2 assessed this message as safe. Why it remains flagged:", html_en)
         self.assertIn("An unverified IBAN was found", html_en)
         hero_part = html_en.split('class="panel hero', 1)[1].split("</section>", 1)[0]
         self.assertNotIn("UNIQUE_VALID_REASON_ONE", hero_part)
         self.assertNotIn("hero-reasons", hero_part)
+
+    def test_specific_blocker_and_legacy_fallback(self):
+        from dokimasia import i18n
+        inv = self._case185_dict(contract_reason="no_deterministic_lowering_contract")["investigator"]
+        for lang in ("en", "nl", "de"):
+            inv["blocked_reason"] = "credentials_requested"
+            label = i18n.catalog(lang)["LOWERING_BLOCKERS"]["credentials_requested"]
+            hero, _ = decision_pages._held_reason_callout(inv, ["Initial trigger"], lang=lang)
+            self.assertIn(label, hero)
+            self.assertIn("Initial trigger", hero)
+            self.assertNotIn("credentials_requested", hero)
+            drawer = decision_pages._investigator_drawer_html(inv, lang=lang)
+            self.assertIn(label, drawer)
+            self.assertIn("<code>credentials_requested</code>", drawer)
+            for unknown in (None, "<script>unknown</script>"):
+                inv["blocked_reason"] = unknown
+                text = decision_pages._investigator_reason_html(inv, lang)
+                self.assertIn("no_deterministic_lowering_contract", text)
+                self.assertNotIn("unknown", text)
 
     def test_contract_reasons_parity_across_en_nl_de(self):
         from dokimasia import i18n

@@ -1736,7 +1736,7 @@ def verify_evidence_contract(
         },
         "rdap_young": eff_rdap_young,
     }
-    allowed, _block_reason = flag_investigation.ai_lowering_allowed(
+    decision = flag_investigation.evaluate_lowering(
         report=synth_report,
         sig=sig,
         verdict=v_obj,
@@ -1749,7 +1749,7 @@ def verify_evidence_contract(
         links=links,
         link_history=link_history,
     )
-    if allowed:
+    if decision.allowed:
         return _contract_result(
             "soft_clear",
             0,
@@ -1757,7 +1757,9 @@ def verify_evidence_contract(
             evidence_refs + ["contract:ai_lowering_allowed"],
         )
 
-    return _contract_result("keep_human", p1_level, "no_deterministic_lowering_contract", evidence_refs)
+    result = _contract_result("keep_human", p1_level, "no_deterministic_lowering_contract", evidence_refs)
+    result["blocked_reason"] = decision.blocked_reason
+    return result
 
 
 # --- 4. Bounded Multi-Step Reasoning Loop ------------------------------------
