@@ -138,11 +138,15 @@ def bypass_reason(addresses, from_addr: str, auth: dict) -> str:
     one our own edge stamped as an *authenticated submission of that same address*
     (`smtp.auth=ops@example.com`), which a forged message cannot produce.
     """
+    from . import decision_trace as trace
     addr = (from_addr or "").strip().lower()
     if not addr or addr not in {a.strip().lower() for a in addresses if a.strip()}:
+        trace.check("self_submission", "no_match", "address_not_listed")
         return ""
     if (auth.get("submitted_as") or "").strip().lower() == addr:
+        trace.check("self_submission", "triggered", "authenticated_bypass")
         return f"eigen inzending van {addr}, geauthenticeerd bij onze eigen edge"
+    trace.check("self_submission", "suppressed", "submission_unverified")
     return ""
 
 
@@ -204,17 +208,25 @@ def decide(verdict, signals: dict) -> Decision:
     reasons = list(verdict.reasons) or list(signals.get("hits", []))
     bill = verdict.bill if verdict.category == "bill" else {}
 
+    def record(result):
+        from . import decision_trace as trace, intake_trace
+        trace.transition("classification", intake_trace.classification_reason(model_level, floor_level, level),
+                         before=floor_level, after=result.level, verdict=verdict.verdict,
+                         confidence=getattr(verdict, "confidence", None), floor=signals.get("floor", "safe"),
+                         hard=bool(signals.get("hard")), action=result.action)
+        return result
+
     if level == 0:
         # safe: nothing happens to the mail. A trusted or routine established bill is still
         # recorded for the digest and for ledger_bills amount_outlier / iban_changed checks.
         if verdict.category == "bill" and (signals.get("trusted_bill") or signals.get("routine_payment")):
-            return Decision("none", bill=verdict.bill)
-        return Decision("none")
+            return record(Decision("none", bill=verdict.bill))
+        return record(Decision("none"))
 
     # Immediate quarantine: LLM phishing (level 3) OR provable high-confidence hard signals
     # (even when the model disagreed, e.g. prompt injection). Automatic routes never target Junk.
     if model_level >= 3 or high_hard:
-        return Decision(
+        return record(Decision(
             "flag_and_move",
             alert=True,
             kind="high",
@@ -223,11 +235,11 @@ def decide(verdict, signals: dict) -> Decision:
             reasons=reasons,
             bill=bill,
             route="review",
-        )
+        ))
 
     # Review (level 1), Suspicious (level 2), or non-high-confidence rule-only lifts stay
     # flagged in INBOX; Investigator or Tier-3 may later upgrade and quarantine unread mail.
-    return Decision(
+    return record(Decision(
         "flag_only",
         alert=True,
         kind="high" if level >= 2 else "review",
@@ -236,7 +248,7 @@ def decide(verdict, signals: dict) -> Decision:
         reasons=reasons,
         bill=bill,
         route="",
-    )
+    ))
 
 
 def apply_review_feedback(decision, *, match, indicators):

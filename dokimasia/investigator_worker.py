@@ -35,7 +35,7 @@ from typing import Any
 
 from psycopg2.extras import Json, RealDictCursor
 
-from . import actions, clawback, features, imap_context, investigator, pipeline_metrics, policy, telemetry
+from . import actions, clawback, decision_trace, features, imap_context, investigator, pipeline_metrics, policy, telemetry
 from .classify import Verdict
 from .imap_client import Mailbox
 from .store import Store
@@ -485,6 +485,8 @@ def _record_recovery(db, job, trigger, outcome):
         job_id=job["job_id"], attempt=job["attempts"] or None,
     ) as run:
         telemetry.event("lease_recovery", outcome, 0, hold_alert=job["hold_alert"], retry=outcome == "retry")
+        decision_trace.transition("investigation_retry" if outcome == "retry" else "investigation_dispatch",
+                                  trigger, held=job["hold_alert"], level=job.get("phase1_level"))
         run.finish(outcome)
 
 
@@ -850,13 +852,19 @@ def process_one_job(
 ) -> dict[str, Any]:
     """Execute one claimed `investigator_job`, persist `investigator_trace`, and queue `investigator_outbox`."""
     attempt = int(job.get("attempts") or 1)
+    trigger = _trigger(job)
     with telemetry.run(
         db, job["mailbox"], job["uidvalidity"], job["uid"], kind="investigation",
-        trigger=_trigger(job), job_id=job["job_id"], attempt=attempt,
+        trigger=trigger, job_id=job["job_id"], attempt=attempt,
     ) as run:
+        gates = pipeline_metrics.gate_codes({"reasons": job.get("gate_reasons")})
+        decision_trace.transition("investigation_start", "retry" if attempt > 1 else
+                                  "human_requested" if trigger == "human" else "automatic",
+                                  level=job.get("phase1_level"), verdict=job.get("phase1_verdict"),
+                                  confidence=job.get("phase1_confidence"), gates=gates, held=bool(job.get("hold_alert")))
         telemetry.event(
             "trigger", "ok", 0, attempt=attempt, retry=attempt > 1, hold_alert=bool(job.get("hold_alert")),
-            gates=pipeline_metrics.gate_codes({"reasons": job.get("gate_reasons")}),
+            gates=gates,
         )
         # created_at is the original enqueue time. It cannot measure a retry's wait.
         if attempt == 1 and isinstance(job.get("queue_ms"), int):
@@ -900,6 +908,7 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
             )
             step.finish("message_unavailable" if raw is None else "ok")
         if raw is None:
+            decision_trace.check("investigator_refetch", "insufficient_evidence", "message_unavailable")
             with _pg_tx(db), db.cursor() as cur:
                 cur.execute(
                     """UPDATE dokimasia.investigator_job
@@ -908,6 +917,8 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
                     (job_id,),
                 )
                 _enqueue_fallback_outbox(cur, job, "message_unavailable")
+            decision_trace.transition("investigation_dispatch", "message_unavailable",
+                                      level=job.get("phase1_level"), held=hold_alert)
             run.finish("message_unavailable")
             return {"job_id": job_id, "status": "completed", "outcome": "message_unavailable"}
 
@@ -928,6 +939,10 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
                 or ocr_recheck_failed
                 or (payload.get("ocr_has_text") and not ocr_excerpt)):
             signals["inspection_incomplete"] = True
+        if signals.get("inspection_incomplete"):
+            decision_trace.check("investigator_inspection", "insufficient_evidence", "inspection_incomplete")
+        else:
+            decision_trace.check("investigator_inspection", "no_match", "inspection_not_flagged")
         verdict_obj = _rehydrate_verdict(payload.get("verdict"))
         decision_obj = _rehydrate_decision(payload.get("decision"))
 
@@ -1094,6 +1109,9 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
 
         telemetry.event("job_status", "queued" if outbox_outcome else "ok", 0,
                         contract_outcome=outbox_outcome or outcome, hold_alert=hold_alert)
+        decision_trace.transition("investigation_dispatch", outbox_outcome or outcome, held=hold_alert,
+                                  queued=outbox_outcome is not None, level=contract.get("target_level"),
+                                  action=contract.get("target_action") if outbox_outcome else "none")
         run.finish("error" if trace.get("verdict") == "error" else "ok")
         return {"job_id": job_id, "status": "completed", "outcome": outcome, "contract": contract}
 
@@ -1123,6 +1141,12 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
         except Exception:
             status = "error"
         telemetry.event("job_status", status, 0, retry=status == "retry", hold_alert=hold_alert)
+        if status == "retry":
+            decision_trace.transition("investigation_retry", "review_failed", held=hold_alert, queued=True)
+        else:
+            decision_trace.transition("investigation_dispatch",
+                                      "retry_exhausted" if status == "failed" else "review_failed",
+                                      held=hold_alert, level=job.get("phase1_level"))
         run.finish(status)
         return {"job_id": job_id, "status": "failed", "error": err_name}
 
@@ -1609,7 +1633,8 @@ def _checked_action(*args, **kwargs):
             reason = reason.removeprefix("checked_")
         step.finish("applied" if detail == "checked" else "blocked",
                     checked=detail == "checked", action_reason=reason)
-        return detail
+    decision_trace.transition("investigation_effect", reason, action="none", level=0)
+    return detail
 
 
 def _stamp_checked_after_stage2(
@@ -1718,6 +1743,7 @@ def apply_checked_for_clean_jobs(store, cfg, box, *, limit: int = 10, window_hou
                 )
             except Exception as exc:
                 log.warning("investigator checked sweep job #%s IMAP error (%s)", job_id, type(exc).__name__)
+                decision_trace.transition("investigation_effect", "checked_imap_error", level=0)
                 detail = f"checked_imap_error:{type(exc).__name__}"
             try:
                 with _pg_tx(db), db.cursor() as cur:
@@ -1842,6 +1868,10 @@ def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
     from_addr = str(facts.get("from_addr") or "")
     sender_name = str(facts.get("display_name") or "")
 
+    if decision_trace.enabled():
+        decision_trace.context(mode=getattr(getattr(cfg, "actions", None), "mode", None))
+    decision_trace.transition("investigation_outbox", outcome, before=phase1_level,
+                              level=target_level, action=target_action, held=hold_alert)
     source_folder = "INBOX"
     imap_detail = "no_imap_change"
     final_status = "applied"
@@ -1863,7 +1893,12 @@ def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
                 )
             except Exception as exc:
                 log.warning("investigator outbox #%s checked IMAP error (%s)", outbox_id, type(exc).__name__)
+                decision_trace.transition("investigation_effect", "checked_imap_error", level=0)
                 checked_detail = f"checked_imap_error:{type(exc).__name__}"
+        else:
+            decision_trace.transition("investigation_effect",
+                                      "catchup_observe_only" if catchup_observe_only else "checked_disabled",
+                                      action="none", level=0)
         patch = {
             "outbox_id": outbox_id,
             "job_id": int(row["job_id"]) if row.get("job_id") is not None else None,
@@ -2008,6 +2043,11 @@ def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
         "mailbox_action", action_status, (time.monotonic_ns() - action_start) // 1_000_000,
         action_reason=reason, flagged=imap_flagged, labelled=imap_labelled, moved=moved_ok,
     )
+
+    effect = "move_review" if moved_ok else "flag_only" if imap_flagged or imap_labelled else "none"
+    if reason == "no_imap_change" and cfg.actions.mode == "dark":
+        reason = "dark_mode"
+    decision_trace.transition("investigation_effect", reason, level=target_level, action=effect)
 
     # Emit Decision Card alert when upgrading (unless already protected at level >= 2) or releasing a held alert.
     already_protected_phase1 = (not hold_alert and phase1_level >= 2 and imap_detail == "message_not_in_inbox")

@@ -29,6 +29,8 @@ class AttemptTests(unittest.TestCase):
         with patch("urllib.request.urlopen", side_effect=responses), telemetry.capture() as events:
             verdict = classify.call(llm, "PRIVATE", "PRIVATE")
         self.assertEqual(verdict.verdict, "safe")
+        self.assertNotIn("PRIVATE", json.dumps(events))
+        events = [e for e in events if e["stage"] != "decision_context"]
         self.assertEqual([item["stage"] for item in events], ["classifier_attempt"] * 3)
         self.assertEqual([item["outcome"] for item in events], ["truncated", "invalid", "ok"])
         self.assertEqual([item["metrics"]["attempt"] for item in events], [1, 2, 3])
@@ -39,6 +41,8 @@ class AttemptTests(unittest.TestCase):
         with patch("urllib.request.urlopen", return_value=provider_reply("safe")), telemetry.capture() as events:
             _, tokens_in, tokens_out = classify.call_structured(config().llm, "PRIVATE", "PRIVATE", "PRIVATE")
         self.assertEqual((tokens_in, tokens_out), (127, 19))
+        self.assertNotIn("PRIVATE", json.dumps(events))
+        events = [e for e in events if e["stage"] != "decision_context"]
         self.assertEqual([item["stage"] for item in events], ["structured_attempt"])
         self.assertNotIn("PRIVATE", json.dumps(events))
 
@@ -53,6 +57,8 @@ class AttemptTests(unittest.TestCase):
                 patch("time.monotonic_ns", side_effect=lambda: clock[0]), telemetry.capture() as events:
             result = classify.second_opinion(config().llm, "PRIVATE", "PRIVATE")
         self.assertEqual(result["verdict"], "legitiem")
+        self.assertNotIn("PRIVATE", json.dumps(events))
+        events = [e for e in events if e["stage"] != "decision_context"]
         self.assertEqual([(e["stage"], e["outcome"], e["duration_ms"]) for e in events],
                          [("opinion_attempt", "timeout", 0), ("opinion_attempt", "ok", 0)])
         self.assertNotIn("PRIVATE", json.dumps(events))
@@ -66,6 +72,7 @@ class AttemptTests(unittest.TestCase):
             allowed, reason = flag_investigation.ai_lowering_allowed(
                 report={"first": {"level": 1}}, sig={"hard_hits": ["PRIVATE"]}, verdict=None, payment={})
         self.assertFalse(allowed)
+        events = [e for e in events if e["stage"] == "lowering"]
         self.assertEqual(events[0]["outcome"], "blocked")
         self.assertEqual(events[0]["metrics"], {"blocker": "hard_signal"})
         self.assertNotIn(reason, json.dumps(events))
@@ -106,7 +113,10 @@ class IntakeTests(unittest.TestCase):
         for forbidden in ("PRIVATE", "@", OLD_IBAN, "factuur.pdf", "Factuur november"):
             self.assertNotIn(forbidden, payload)
         for event in events:
-            self.assertGreaterEqual(event["duration_ms"], 0)
+            if event["stage"] in ("check", "decision_context", "decision_transition"):
+                self.assertIsNone(event["duration_ms"])
+            else:
+                self.assertGreaterEqual(event["duration_ms"], 0)
             self.assertNotEqual(event["stage"], "other")
         return {event["stage"]: event for event in events}
 

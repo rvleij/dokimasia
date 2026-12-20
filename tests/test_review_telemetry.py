@@ -6,7 +6,7 @@ from unittest import mock
 
 from dokimasia import attachment_text, card_intents, classify, investigator
 from dokimasia import investigator_worker as worker
-from dokimasia import main, policy, profile_actions, review_metrics, telemetry
+from dokimasia import main, policy, profile_actions, review_metrics, telemetry, trace_schema
 from tests.instance_fixture import module_hooks
 from tests.test_decisions_pg import ADDR, MB, MID, SOCKET, DecisionFixture
 from tests.test_investigator_unit import _make_cfg
@@ -39,6 +39,8 @@ class ReviewTelemetryTests(unittest.TestCase):
                 decision=policy.Decision(action="flag_only", level=1), transport=mock.Mock(side_effect=replies),
             )
         self.assertEqual(trace["contract"]["outcome"], "keep_human")
+        self.assertNotIn("PRIVATE_", str(events))
+        events = [e for e in events if e["stage"] not in trace_schema.STAGES]
         self.assertEqual([e["outcome"] for e in events],
                          ["truncated", "malformed_json", "ok", "error", "ok", "ok"])
         models = [e["metrics"] for e in events if e["stage"] == "investigator_model"]
