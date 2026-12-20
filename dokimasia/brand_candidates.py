@@ -8,11 +8,10 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-import re
 import secrets
 import time
 from .brand_domains import claimed, flatten
-from .features import is_apple_private_relay, registrable_domain, _words
+from .features import is_apple_private_relay, verified_single_from_dmarc_pass, _words
 
 PREFIX = 'brand-candidate:'
 APPROVED = 'brand-approved:'
@@ -27,14 +26,7 @@ def eligible(msg, *, sets, authserv, vt, history_hits, relation, mailbox, requir
     if is_apple_private_relay(facts['from_domain']) or dom == 'appleid.com':
         return []
     # Require an edge-stamped DMARC pass explicitly bound to this From domain.
-    aligned = False
-    for header in msg.get_all('Authentication-Results', []):
-        if header.split(';', 1)[0].strip().lower() != authserv.lower():
-            continue
-        for part in header.lower().split(';')[1:]:
-            m = re.search(r'\bdmarc=pass\b.*?\bheader\.from=([a-z0-9.-]+)', part)
-            if m and registrable_domain(m[1]) == dom:
-                aligned = True
+    aligned = verified_single_from_dmarc_pass(msg, authserv, require_header_from=True)
     rel = relation or {}
     counts = rel.get('counts')
     incoming = int((counts if counts is not None else rel).get('in_n') or 0)

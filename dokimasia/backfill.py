@@ -56,20 +56,11 @@ _IMAP_MONTHS = (
 )
 _LIST_MAILBOX_RE = re.compile(r'\((?P<flags>[^)]*)\)\s+(?:"[^"]*"|NIL)\s+(?P<name>.+)$')
 _DMARC_FAIL_RE = re.compile(r"(?:^|[;\s])dmarc\s*=\s*fail\b", re.I)
-_DMARC_PASS_RE = re.compile(r"(?:^|[;\s])dmarc\s*=\s*pass\b", re.I)
 
 
 def _is_dmarc_pass(parsed_msg, *, authserv_id: str = "") -> bool:
-    if parsed_msg is None:
-        return False
-    authserv = (authserv_id or "").strip()
-    if authserv:
-        return features.auth_summary(parsed_msg, authserv).get("dmarc") == "pass"
-    ar_headers = parsed_msg.get_all("Authentication-Results") or []
-    if not ar_headers:
-        return False
-    top_clean = features._strip_ar_comments_and_quotes(str(ar_headers[0] or "")).lower()
-    return bool(_DMARC_PASS_RE.search(top_clean))
+    # Without a configured edge, failures can veto learning but passes cannot authorize it.
+    return parsed_msg is not None and features.verified_single_from_dmarc_pass(parsed_msg, authserv_id)
 
 
 def _has_external_links(links: list[dict] | None, own_domain: str = "") -> bool:

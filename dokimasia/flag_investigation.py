@@ -6,7 +6,7 @@ import sys
 import uuid
 from typing import Any, NamedTuple
 
-from . import rdap, signals, telemetry, virustotal
+from . import bills, rdap, signals, telemetry, virustotal
 from .decision_explanation import NEW_SHAPE, SHAPE
 from .public_suffix import registrable_domain
 
@@ -24,7 +24,7 @@ def required(decision, sig):
 
 def dossier(decision, sig) -> dict[str, Any]:
     first = dict(level=decision.level, action=decision.action, route=decision.route,
-                 reasons=decision.reasons, bill=bool(decision.bill), colour=decision.colour)
+                 reasons=decision.reasons, bill=bills.has_invoice_data(decision.bill), colour=decision.colour)
     return dict(id=uuid.uuid4().hex, version=1, first=first,
                 floor=sig['floor'], raises=sig.get('raises', []), verdict='onbeslist',
                 summary='Geen positief bewijs dat de waarschuwing verklaart.',
@@ -83,15 +83,14 @@ def reserve(store, *, uid, validity):
         return 'claimed'
 
 
-def _signed_list(msg, stamp, own):
+def _signed_list(msg, edge, own):
     """Match an aligned, full-body DKIM pass to a signature covering List-Id."""
     signatures = msg.get_all('DKIM-Signature', [])
-    for clause in stamp.split(';'):
-        if not re.match(r'\s*dkim=pass\s', clause, re.I):
-            continue
-        signing = re.search(r'\bheader\.d=([a-z0-9.-]+)', clause, re.I)
-        signature = re.search(r'\bheader\.b=([A-Za-z0-9+/]{8,}=*)', clause)
-        if not signing or not signature or registrable_domain(signing[1]) != own:
+    for clause in edge.dkim_passes:
+        domains = re.findall(r'\sheader\.d=([^\s]*)', clause, re.I | re.ASCII)
+        prefixes = re.findall(r'\sheader\.b=([^\s]*)', clause, re.I | re.ASCII)
+        if (len(domains) != 1 or len(prefixes) != 1 or registrable_domain(domains[0]) != own
+                or not re.fullmatch(r'[A-Za-z0-9+/]{8,}=*', prefixes[0])):
             continue
         matches = []
         for field in signatures:
@@ -99,8 +98,8 @@ def _signed_list(msg, stamp, own):
             if any(len(item) != 2 for item in pairs):
                 continue
             tags = {k.strip().lower(): re.sub(r'\s+', '', v) for k, v in pairs}
-            if (len(tags) == len(pairs) and tags.get('d', '').lower() == signing[1].lower()
-                    and tags.get('b', '').startswith(signature[1])):
+            if (len(tags) == len(pairs) and tags.get('d', '').lower() == domains[0].lower()
+                    and tags.get('b', '').startswith(prefixes[0])):
                 matches.append(tags)
         if len(matches) == 1 and 'l' not in matches[0] and {'from', 'list-id'} <= set(matches[0].get('h', '').lower().split(':')):
             return True
@@ -167,11 +166,7 @@ def evaluate_lowering(*, report: dict, sig: dict, verdict, payment: dict,
     if bill_iban and (pay.get('uncertain') or bill_iban not in anchors):
         return LoweringDecision('unanchored_iban', 'ongeankerd IBAN aanwezig')
     asks = verdict.asks_for or {}
-    is_bill_or_payment = bool(
-        report['first'].get('bill')
-        or getattr(verdict, 'category', '') == 'bill'
-        or asks.get('payment')
-    )
+    is_bill_or_payment = bool(report['first'].get('bill') or bills.is_payment_context(verdict, payment))
     if is_bill_or_payment:
         if sig.get('rspamd_caught'):
             return LoweringDecision('payment_spam_score', 'Rspamd-drempel overschreden bij betaal-/factuurmail')
@@ -270,7 +265,7 @@ def local(*, report, msg, facts, sig, verdict, relation, payment, vt, history, l
             or verdict.verdict != 'safe' or not verdict.shape_requests_complete
             or any(verdict.asks_for.get(k) is not False for k in signals.SHAPE_REQUESTS)
             or payment.get('changed') or payment.get('accounts') or payment.get('attachment_coverage') or attachments
-            or report['first']['bill'] or not verify_floor()):
+            or report['first']['bill'] or bills.is_payment_context(verdict, payment) or not verify_floor()):
         return None
     own = registrable_domain(facts['from_domain'], require_known_suffix=True)
     auth = sig['auth']
@@ -301,11 +296,11 @@ def local(*, report, msg, facts, sig, verdict, relation, payment, vt, history, l
         return None
     # Use a single trusted stamp with an exact authserv-id token, not a prefix
     # and not values combined from different header instances.
-    stamps = [str(v) for v in msg.get_all('Authentication-Results', [])
-              if re.match(r'^' + re.escape(authserv) + r'\s*;', str(v), re.I)]
-    if (not own or len(stamps) != 1 or not auth.get('stamped') or auth.get('dkim') != 'pass'
-            or auth.get('dmarc') != 'pass' or not _signed_list(msg, stamps[0], own)
-            or not re.search(r'(?:^|;)\s*dmarc=pass\b', stamps[0], re.I)
+    from .features import trusted_auth_results
+    edge = trusted_auth_results(msg, authserv)
+    if (not own or edge.duplicate_stamp or not auth.get('stamped') or auth.get('dkim') != 'pass'
+            or auth.get('dmarc') != 'pass' or edge.dmarc != 'pass' or edge.dkim != 'pass'
+            or not _signed_list(msg, edge, own)
             or links['incomplete'] or links['redirects'] or not links['hosts']):
         return None
     if any(registrable_domain(h) != own for h in links['hosts']):

@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Sta
 
 ---
 
+## Unreleased
+
+### Fixed
+- Empty invoice templates no longer trigger stricter billing checks on routine mail. Actual payment requests, invoice details and account changes retain their protections.
+- Sender and newsletter comparisons use [reviewed evidence](docs/fp-domain-sources.md) for narrowly scoped exceptions. Unverified matches remain warnings.
+- Authentication checks use one trusted receiving stamp. The Analysis page distinguishes missing stamps, host mismatches and method results, and highlights persistent mailbox configuration mismatches.
+
+### Added
+- [Offline false-positive replay](docs/false-positive-replay.md) with paired conversations, payment cases and mailbox checks.
+
+---
+
 ## [2026.12.11] — Checked Marker After Inline Lowering
 
 ### Fixed

@@ -167,6 +167,33 @@ class AnalysisPgTests(DecisionFixture, unittest.TestCase):
             cur.execute("SHOW lock_timeout")
             self.assertEqual(cur.fetchone()['lock_timeout'], '3s')
 
+    def test_auth_warning_counts_live_deliveries_once_per_mailbox(self):
+        def count(scope):
+            with self.reader, self.reader.cursor(cursor_factory=RealDictCursor) as cur:
+                return diagnostics.statistics(cur, scope)['auth_warnings']
+
+        with closing(db()) as conn, conn:
+            def observe(n, stamp, trigger='live', requirement='either'):
+                with telemetry.run(conn, MB, 17, n, trigger=trigger) as run:
+                    telemetry.event('llm', 'ok', 1, auth_stamp=stamp, auth_requirement=requirement)
+                    run.finish('safe')
+
+            for uid in range(1, 20):
+                observe(uid, 'unmatched' if uid <= 18 else 'matched')
+            observe(1, 'unmatched', 'retry')
+            observe(21, 'unmatched', 'catchup')
+            observe(22, 'absent')
+            observe(23, 'matched', requirement='local')
+            self.assertEqual(count([MB]), [])
+            observe(20, 'matched')
+            self.assertEqual(count([OTHER]), [])
+            warnings = count([MB])
+            self.assertEqual(len(warnings), 1)
+            self.assertEqual((warnings[0]['unmatched'], warnings[0]['total']), (18, 20))
+            self.assertNotIn(MB, str(warnings))
+            observe(24, 'matched')
+            self.assertEqual(count([MB]), [])
+
     def test_ocr_statistics_are_mailbox_scoped(self):
         for mailbox, ms in ((MB, 50), (OTHER, 500)):
             with closing(db()) as conn, conn:

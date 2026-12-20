@@ -1732,7 +1732,7 @@ def verify_evidence_contract(
     synth_report = {
         "first": {
             "level": p1_level,
-            "bill": bool(getattr(v_obj, "bill", None)),
+            "bill": bills.has_invoice_data(getattr(v_obj, "bill", None)),
         },
         "rdap_young": eff_rdap_young,
     }
