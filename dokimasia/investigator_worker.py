@@ -1742,7 +1742,7 @@ def apply_checked_for_clean_jobs(store, cfg, box, *, limit: int = 10, window_hou
         payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
         facts = payload.get("facts") if isinstance(payload.get("facts"), dict) else {}
         with telemetry.run(
-            db, mailbox, row["uidvalidity"], row["uid"], kind="outbox",
+            db, mailbox, row["uidvalidity"], row["uid"], kind="action",
             trigger=_trigger(row), job_id=job_id,
         ) as run:
             try:

@@ -186,7 +186,7 @@ def history(cur, mailbox, validity, uid):
                 if event['offset_ms'] is not None:
                     event['offset_ms'] += shift
     decision_history.revisions(runs)
-    if any(r['kind'] in ('investigation', 'card_intent', 'outbox', 'recovery', 'profile_action') for r in runs):
+    if any(r['kind'] in ('investigation', 'card_intent', 'outbox', 'recovery', 'profile_action', 'action') for r in runs):
         links = _query(cur, '''SELECT run_id,job_id,decision_seq FROM portal_analysis_links
                  WHERE mailbox=%s AND ref=%s AND run_id=ANY(%s::uuid[])''', (mailbox, ref, list(by_run)))
         decision_history.correlate(by_run, humans, links or [])

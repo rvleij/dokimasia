@@ -102,6 +102,14 @@ def correlate(by_run, humans, links):
                               and r['attempt'] == attempt - 1 and r['outcome'] == 'retry']
             elif kind == 'recovery' and attempt:
                 candidates = [r for r in group if r['kind'] == 'investigation' and r['attempt'] == attempt]
+            elif kind == 'action':
+                # The optional clean-message marker follows a confirmed safe
+                # no-change result. It never uses the queued outbox.
+                candidates = [r for r in group if r['kind'] == 'investigation' and r['outcome'] == 'ok'
+                              and any(e['stage'] == 'decision_transition'
+                                      and e['metrics'].get('name') == 'investigation_dispatch'
+                                      and e['metrics'].get('reason') == 'no_change'
+                                      and e['metrics'].get('queued') is False for e in r.get('trace', ()))]
             elif kind == 'outbox':
                 candidates = [r for r in group if r['kind'] in ('investigation', 'recovery')
                               and any(e['stage'] == 'decision_transition'
@@ -112,7 +120,7 @@ def correlate(by_run, humans, links):
             if len(candidates) == 1:
                 run['cause'] = candidates[0]['number']
     for run in by_run.values():
-        expected = (run['kind'] in ('investigation', 'recovery', 'outbox', 'card_intent')
+        expected = (run['kind'] in ('investigation', 'recovery', 'outbox', 'card_intent', 'action')
                     or (run['kind'] == 'profile_action' and run['trigger'] == 'human'))
         if expected and 'cause' not in run:
             run['coverage'] = 'partial'

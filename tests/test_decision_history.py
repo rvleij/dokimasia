@@ -85,6 +85,17 @@ class TraceTests(unittest.TestCase):
         self.assertTrue(all('revision_changes' not in row for row in runs[:-1]))
         self.assertEqual(runs[-1]['revision_changes'], [dict(field='model', previous=1)])
 
+    def test_no_change_marker_links_to_clean_result_without_inventing_a_queue(self):
+        def row(n, kind, events):
+            return dict(number=n, kind=kind, attempt=None, outcome='ok', trace=events, coverage='recorded')
+        dispatch = dict(stage='decision_transition',
+                        metrics=dict(name='investigation_dispatch', queued=False, reason='no_change'))
+        runs = {1: row(1, 'investigation', [dispatch]), 2: row(2, 'action', []), 3: row(3, 'outbox', [])}
+        decision_history.correlate(runs, {}, [dict(run_id=i, job_id=500, decision_seq=None) for i in runs])
+        self.assertEqual(runs[2]['cause'], 1)
+        self.assertNotIn('cause', runs[3])
+        self.assertEqual(runs[3]['coverage'], 'partial')
+
     def test_only_unique_same_job_parent_can_link_even_when_runs_interleave(self):
         by_run = {
             i: dict(number=i, kind=k, attempt=a, outcome=o, trigger='automatic', coverage='recorded')
