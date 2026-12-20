@@ -5,7 +5,7 @@ from hashlib import sha256
 from html.parser import HTMLParser
 import unittest
 
-from dokimasia import analysis_schema, decision_pages, diagnostics_pages, i18n, portal_pages
+from dokimasia import analysis_schema, decision_pages, diagnostics_pages, i18n, portal_pages, trace_schema
 from tests.instance_fixture import module_hooks
 
 setUpModule, tearDownModule = module_hooks()
@@ -92,6 +92,59 @@ class DiagnosticsPagesTest(unittest.TestCase):
         self.assertNotIn('data-copy-report=', page)
         self.assertNotIn('<script>', page)
 
+    def test_summary_and_expandable_runs_use_the_recorded_explanation(self):
+        analysis = _analysis()
+        analysis['summary'] = {
+            'assessment': {'after': 2, 'reason': 'rule_floor', 'action': 'flag_only', 'confidence': 0.9367},
+            'first_warning': {'after': 1, 'reason': 'dmarc_fail'},
+            'rule_floor': {'after': 2, 'reason': 'payment_iban_changed'},
+            'review_selection': {'reason': 'no_gate_matched', 'queued': False},
+        }
+        analysis['runs'][0].update(number=1, coverage='legacy')
+        analysis['runs'].append({
+            'number': 2, 'cause': 1, 'kind': 'investigation', 'trigger': 'retry', 'attempt': 2,
+            'coverage': 'partial', 'version': '2026.1.12', 'outcome': 'error',
+            'revision_changes': [{'field': 'version', 'previous': 1}],
+            'trace': [
+                {'seq': 2, 'stage': 'check', 'outcome': 'insufficient_evidence',
+                 'metrics': {'name': 'payment_anchor', 'reason': 'baseline_missing', 'baseline': 'absent'}},
+                {'seq': 3, 'stage': 'check', 'outcome': 'no_match',
+                 'metrics': {'name': 'payment_anchor', 'reason': 'comparison_matched', 'baseline': 'matched'}},
+                {'seq': 4, 'stage': 'check', 'outcome': 'skipped',
+                 'metrics': {'name': 'payment_anchor', 'reason': 'input_unavailable'}},
+                {'seq': 5, 'stage': 'check', 'outcome': 'triggered',
+                 'metrics': {'name': 'investigator_upgrade', 'confidence': 0.9367, 'threshold': 0.88,
+                             'comparison': 'ge', 'met': True}},
+                {'seq': 6, 'stage': 'decision_context', 'outcome': 'ok',
+                 'metrics': {'schema': 1, 'model': 'gpt-4o-mini-2024-07-18', 'role': 'investigator',
+                             'unknown': 'private-sentinel', 'pack_revision': 'private-sentinel'}},
+            ],
+        })
+        with i18n.use_language('de'):
+            page = diagnostics_pages.timeline(analysis)
+        digest, details = page.split('<ol class="diagnostics-runs">')
+        self.assertIn('Warum dieses Urteil?', digest)
+        self.assertIn('Erste Bewertung — Verdächtig', digest)
+        self.assertIn('Erste Warnung — Prüfung', digest)
+        self.assertIn('DMARC-Fehler', digest)
+        self.assertIn('Es wurde keine weitere Prüfung eingeplant', digest)
+        self.assertIn('<li><details><summary><strong>Durchlauf 2', details)
+        self.assertNotIn('<details open', page)
+        self.assertIn('Folgt auf Durchlauf 1.', details)
+        self.assertIn('Versuch 2', details)
+        self.assertIn('älteren Durchlauf nicht verfügbar', details)
+        self.assertIn('nur teilweise verfügbar', details)
+        self.assertIn('Softwareversion 2026.1.12', details)
+        self.assertIn('Erfasste Versionen geändert</summary>', details)
+        self.assertIn('Softwareversion seit Durchlauf 1 geändert', details)
+        self.assertIn('Schwellenwert 0.88', details)
+        self.assertIn('Konfidenz 0.9367', details)
+        self.assertIn('Modellversion gpt-4o-mini-2024-07-18', details)
+        self.assertLess(details.index('Keine Vergleichsbasis verfügbar'),
+                        details.index('Der Abgleich stimmte'))
+        self.assertLess(details.index('Der Abgleich stimmte'), details.index('Übersprungen'))
+        self.assertNotIn('private-sentinel', page)
+
     def test_schema_codes_have_labels_in_each_portal_language(self):
         for language in i18n.SUPPORTED:
             for name in ('KINDS', 'TRIGGERS', 'STAGES', 'OUTCOMES'):
@@ -99,6 +152,13 @@ class DiagnosticsPagesTest(unittest.TestCase):
                 with self.subTest(language=language, codes=name):
                     self.assertLessEqual(getattr(analysis_schema, name),
                                          set(i18n.catalog(language)[f'DIAGNOSTICS_{table}']))
+            with self.subTest(language=language, codes='trace'):
+                catalog = i18n.catalog(language)
+                checks = catalog['DIAGNOSTICS_CHECKS'].keys() | catalog['SIGNAL_LABELS'].keys()
+                reasons = (checks | catalog['DIAGNOSTICS_REASONS'].keys()
+                           | catalog['CONTRACT_REASONS'].keys() | catalog['LOWERING_BLOCKERS'].keys())
+                self.assertLessEqual(trace_schema.CHECKS | trace_schema.TRANSITIONS, checks)
+                self.assertLessEqual(trace_schema.REASONS | analysis_schema.ENUMS['gates'], reasons)
 
     def test_stats_and_status_reports_display_local_health_and_timing(self):
         with i18n.use_language('nl'):

@@ -6,7 +6,7 @@ from urllib.parse import urlencode
 import psycopg2
 from psycopg2.extras import RealDictCursor
 
-from . import analysis_schema as schema, instance
+from . import analysis_schema as schema, decision_history, instance, trace_schema
 
 
 def _query(cur, sql, params):
@@ -34,13 +34,16 @@ def _ms(value):
 
 
 def _markdown(runs, partial):
-    lines = ['## Dokimasia diagnostics', '', '- Diagnostic format: 1',
+    reviews = [r for r in runs if r['kind'] == 'investigation']
+    lines = ['## Dokimasia diagnostics', '', '- Diagnostic format: 2',
              '- Telemetry completeness: ' + ('partial' if partial else 'complete'),
-             '- Additional investigations: ' + str(sum(r['kind'] == 'investigation' for r in runs)),
+             '- Recorded review starts: ' + str(sum(r.get('attempt') == 1 for r in reviews)),
+             '- Recorded review retries: ' + str(sum((r.get('attempt') or 0) > 1 for r in reviews)),
              '- Times are relative to the first recorded run. Nested timings overlap.']
     if runs:
         elapsed = max(r['offset_ms'] + (r['duration_ms'] or 0) for r in runs)
         lines.append(f'- Recorded wall time including waits: {elapsed} ms')
+    lines.extend(decision_history.report_summary(runs))
     failures = []
     for index, run in enumerate(runs, 1):
         lines.extend(['', f"### {index}. {run['kind'].replace('_', ' ').title()}",
@@ -50,6 +53,10 @@ def _markdown(runs, partial):
             lines.append('- Software version: ' + run['version'])
         if run.get('attempt'):
             lines.append(f"- Attempt: {run['attempt']}")
+        lines.extend(decision_history.report_detail(run))
+        for fact in run.get('trace', ()):
+            if fact['outcome'] == 'error':
+                failures.append(f"- Run {index}, {fact['metrics']['name']}: {fact['metrics']['reason']}")
         if run['events']:
             lines.extend(['', '| Offset | Operation | Duration | Outcome | Measurements |',
                           '|---:|---|---:|---|---|'])
@@ -89,7 +96,7 @@ _FAILURES = schema.OCR_FAILURES | schema.codes('''error failed expired uncertain
 def history(cur, mailbox, validity, uid):
     """Call only after the parent mail/decision has passed the existing ACL and identity checks."""
     days = _days()
-    rows = _query(cur, '''SELECT ref, run_id, parent_id, started_at, duration_ms, kind, trigger_code,
+    rows = _query(cur, '''SELECT ref, run_id, started_at, duration_ms, kind, trigger_code,
               outcome, version, partial, attempt FROM portal_analysis_runs
             WHERE mailbox=%s AND uidvalidity=%s AND uid=%s
               AND started_at >= now() - make_interval(days => %s)
@@ -103,23 +110,30 @@ def history(cur, mailbox, validity, uid):
     by_run = {}
     for row in rows:
         kind = schema.code(row['kind'], schema.KINDS)
-        if row['partial'] or (row['parent_id'] and row['parent_id'] not in by_run):
+        incomplete = row['partial'] or row['outcome'] == 'running'
+        if incomplete:
             partial = True
         by_run[row['run_id']] = dict(
+            trace=[], coverage='partial' if incomplete else 'recorded',
             kind=kind, trigger=schema.code(row['trigger_code'], schema.TRIGGERS),
             outcome=schema.code(row['outcome'], schema.OUTCOMES), version=schema.version(row['version']),
             attempt=row['attempt'], duration_ms=row['duration_ms'],
             offset_ms=round((row['started_at'] - epoch).total_seconds() * 1000), events=[])
     if rows[0]['kind'] != 'initial':
         partial = True
-    events = _query(cur, '''SELECT run_id,stage,outcome,duration_ms,offset_ms,metrics
+    events = _query(cur, '''SELECT run_id,seq,stage,outcome,duration_ms,offset_ms,metrics
              FROM portal_analysis_events WHERE mailbox=%s AND run_id=ANY(%s::uuid[])
              ORDER BY started_at DESC, run_id, seq LIMIT 1025''', (mailbox, list(by_run)))
     if events is None or len(events) > 1024:
         partial = True
+        if events:
+            by_run[events[1024]['run_id']]['coverage'] = 'partial'
     attachment_offsets = {}
     for row in (events or [])[:1024]:
         run = by_run[row['run_id']]
+        if row['stage'] in trace_schema.STAGES:
+            decision_history.append_trace(run, row)
+            continue
         # Queue delay precedes the claim. It is not time spent processing the run.
         offset = run['offset_ms'] + row['offset_ms']
         if row['stage'] == 'queue_wait':
@@ -136,23 +150,48 @@ def history(cur, mailbox, validity, uid):
                                   duration_ms=row['duration_ms'], metrics=schema.metrics(row['metrics'])))
     runs = list(by_run.values())
     for run in runs:
+        if run['coverage'] == 'recorded' and not run['trace']:
+            run['coverage'] = 'legacy'
+        elif run['kind'] == 'initial' and not any(
+                item['metrics'].get('name') == 'assessment' for item in run['trace']):
+            run['coverage'] = 'partial'
         run['events'].sort(key=lambda e: e['offset_ms'])
         for event in run['events']:
             if event['stage'] == 'ocr_page':
                 event['offset_ms'] = None
-    decisions = _query(cur, '''SELECT occurred_at, choice, result FROM portal_analysis_decisions
-             WHERE mailbox=%s AND ref=%s AND occurred_at >= %s
-             ORDER BY occurred_at,seq LIMIT 65''', (mailbox, ref, epoch))
+    decisions = _query(cur, '''SELECT seq, occurred_at, choice, result FROM portal_analysis_decisions
+             WHERE mailbox=%s AND ref=%s AND occurred_at >= now() - make_interval(days => %s)
+             ORDER BY occurred_at DESC,seq DESC LIMIT 65''', (mailbox, ref, days))
     if decisions is None or len(decisions) > 64:
         partial = True
-    for row in (decisions or [])[:64]:
+    humans = {}
+    for row in (decisions or [])[:64][::-1]:
         ms = round((row['occurred_at'] - epoch).total_seconds() * 1000)
         outcome = schema.code(row['result'], schema.OUTCOMES)
         runs.append(dict(kind='human', trigger='human', outcome=outcome, duration_ms=None,
                          offset_ms=ms, events=[dict(stage='decision', outcome=outcome,
                          duration_ms=None, offset_ms=ms, metrics=schema.metrics({'choice': row['choice']}))]))
+        humans[row['seq']] = runs[-1]
     runs.sort(key=lambda r: r['offset_ms'])
-    return dict(ref=f'M-{ref}', runs=runs, partial=partial, report=_markdown(runs, partial))
+    # A requested review can be the first instrumented run of an older
+    # delivery. Its initiating human decision precedes the worker's start.
+    shift = -runs[0]['offset_ms']
+    for index, run in enumerate(runs, 1):
+        run['number'] = index
+        if shift:
+            run['offset_ms'] += shift
+            for event in run['events']:
+                if event['offset_ms'] is not None:
+                    event['offset_ms'] += shift
+    decision_history.revisions(runs)
+    if any(r['kind'] in ('investigation', 'card_intent', 'outbox', 'recovery', 'profile_action') for r in runs):
+        links = _query(cur, '''SELECT run_id,job_id,decision_seq FROM portal_analysis_links
+                 WHERE mailbox=%s AND ref=%s AND run_id=ANY(%s::uuid[])''', (mailbox, ref, list(by_run)))
+        decision_history.correlate(by_run, humans, links or [])
+        partial |= links is None
+    partial |= any(r['coverage'] != 'recorded' for r in by_run.values())
+    return dict(ref=f'M-{ref}', runs=runs, partial=partial, summary=decision_history.summarize(runs),
+                report=_markdown(runs, partial))
 
 
 def lookup(conn, labels, reference):

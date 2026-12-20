@@ -5,7 +5,7 @@ from html import escape
 import re
 from urllib.parse import urlencode
 
-from . import analysis_schema, i18n
+from . import analysis_schema, i18n, trace_schema
 
 
 COPY_SCRIPT = """
@@ -75,6 +75,7 @@ def _reason_label(field: str, table: str, code) -> str:
     if not isinstance(code, str) or code not in analysis_schema.ENUMS[field]:
         return ''
     return (i18n.lookup(table, code) or i18n.lookup('DIAGNOSTICS_REASONS', code)
+            or i18n.lookup('DIAGNOSTICS_CHECKS', code)
             or code.replace('_', ' ').replace(':', ' · '))
 
 
@@ -85,6 +86,8 @@ def _event_facts(event: dict) -> str:
         if type(value) is int and (template := i18n.lookup('DIAGNOSTICS_METRICS', key)):
             facts.append(template.format(n=value))
             continue
+        if key == 'retry' and value is True:
+            facts.append(i18n.lookup('DIAGNOSTICS_TRIGGERS', 'retry'))
         if key in _REASON_FIELDS:
             label = _reason_label(key, _REASON_FIELDS[key], value)
             if label:
@@ -108,21 +111,155 @@ def _event(event: dict) -> str:
     )
 
 
+_TRACE_ENUMS = {
+    'name': 'DIAGNOSTICS_CHECKS',
+    'reason': 'DIAGNOSTICS_REASONS',
+    'purpose': 'DIAGNOSTICS_PURPOSES',
+    'floor': 'DIAGNOSTICS_OUTCOMES',
+    'verdict': 'DIAGNOSTICS_OUTCOMES',
+    'baseline': 'DIAGNOSTICS_BASELINES',
+    'action': 'DIAGNOSTICS_ACTIONS',
+    'comparison': 'DIAGNOSTICS_COMPARISONS',
+    'packs': 'DIAGNOSTICS_PACKS',
+    'role': 'DIAGNOSTICS_MODEL_ROLES',
+    'mode': 'DIAGNOSTICS_MODES',
+}
+
+
+def _trace_value(field, value):
+    if field in ('signals', 'gates') and isinstance(value, list):
+        labels = [_reason_label(field, 'SIGNAL_LABELS', code) for code in value]
+        return ', '.join(dict.fromkeys(label for label in labels if label))
+    if type(value) is bool:
+        return i18n.t('common.yes' if value else 'common.no')
+    if type(value) in (int, float):
+        return str(value)
+    if type(value) is str and field in _TRACE_ENUMS:
+        label = i18n.lookup(_TRACE_ENUMS[field], value)
+        if field == 'reason' and not label:
+            label = i18n.lookup('CONTRACT_REASONS', value) or i18n.lookup('LOWERING_BLOCKERS', value)
+        if field in ('name', 'reason') and not label:
+            label = i18n.lookup('SIGNAL_LABELS', value) or i18n.lookup('DIAGNOSTICS_CHECKS', value)
+        if label:
+            return label
+        allowed = {
+            'name': trace_schema.CHECKS | trace_schema.TRANSITIONS,
+            'reason': trace_schema.REASONS,
+        }.get(field, ())
+        if value in allowed:
+            return value.replace('_', ' ').replace(':', ' · ')
+        if value in ('unknown', 'other'):
+            return i18n.t('diagnostics.unknown')
+    if type(value) is str and field in ('model', 'pack_revision'):
+        if value in trace_schema.CONTEXT[field]:
+            return value
+        if value == 'unknown':
+            return i18n.t('diagnostics.unknown')
+    return ''
+
+
+def _trace_facts(metrics: dict, fields=None) -> str:
+    labels = i18n.catalog()['DIAGNOSTICS_TRACE_FIELDS']
+    if fields is None:
+        fields = labels
+    facts = []
+    for field in fields:
+        value = _trace_value(field, metrics.get(field))
+        if value and (label := labels.get(field)):
+            facts.append(label.format(value=value))
+    return ' · '.join(dict.fromkeys(facts))
+
+
+def _trace_event(item: dict) -> str:
+    metrics = item.get('metrics') or {}
+    title = _trace_value('name', metrics.get('name')) or i18n.lookup(
+        'DIAGNOSTICS_STAGES', item.get('stage'), i18n.t('diagnostics.unknown'))
+    outcome = _label('DIAGNOSTICS_OUTCOMES', item.get('outcome'))
+    facts = _trace_facts(metrics)
+    detail = f'<small class="muted diagnostics-event-facts">{escape(facts)}</small>' if facts else ''
+    return f'<li><strong>{escape(title)}</strong> · {outcome}{detail}</li>'
+
+
+def _summary(analysis: dict) -> str:
+    summary = analysis.get('summary') or {}
+    verdict = []
+    levels = ('safe', 'review', 'suspicious', 'phishing')
+    for group in ('assessment', 'first_warning', 'rule_floor', 'investigator_decision'):
+        metrics = summary.get(group) or {}
+        level = metrics.get('after', metrics.get('level'))
+        effective = ''
+        if type(level) is int and 0 <= level < len(levels):
+            effective = i18n.lookup('DIAGNOSTICS_OUTCOMES', levels[level])
+        facts = _trace_facts(metrics, ('reason', 'confidence', 'action'))
+        if facts or effective:
+            title = i18n.lookup('DIAGNOSTICS_SUMMARY_STEPS', group)
+            heading = f'{title} — {effective}' if effective else title
+            verdict.append(f'{heading} · {facts}' if facts else heading)
+    selection = summary.get('review_selection') or {}
+    review = _trace_facts(selection, ('reason', 'gates', 'action', 'held'))
+    queued = selection.get('queued')
+    if type(queued) is bool:
+        status = i18n.t('diagnostics.review_queued' if queued else 'diagnostics.review_not_queued')
+        review = ' · '.join(part for part in (status, review) if part)
+    unavailable = escape(i18n.t('diagnostics.summary_unavailable'))
+    sections = (
+        ('diagnostics.why_verdict', '<br>'.join(escape(line) for line in verdict) or unavailable),
+        ('diagnostics.why_review', escape(review) or unavailable),
+    )
+    return ''.join(f'<p><strong>{escape(i18n.t(heading))}</strong><br>{body}</p>'
+                   for heading, body in sections)
+
+
+def _revision_changes(run: dict) -> list[str]:
+    changes = []
+    for change in run.get('revision_changes') or ():
+        label = i18n.lookup('DIAGNOSTICS_REVISION_FIELDS', change.get('field'))
+        previous = change.get('previous')
+        if label and type(previous) is int:
+            changes.append(i18n.t('diagnostics.revision_change', field=label, number=previous))
+    return changes
+
+
 def _run(run: dict) -> str:
+    label = i18n.lookup('DIAGNOSTICS_RUNS', run.get('kind'), i18n.t('diagnostics.unknown'))
+    number = run.get('number')
+    if type(number) is int:
+        label = i18n.t('diagnostics.run_number', number=number, name=label)
     trigger = run.get('trigger')
     trigger_html = f' · {_label("DIAGNOSTICS_TRIGGERS", trigger)}' if trigger else ''
-    # Keep successful substeps in the report. Always surface retries and failures.
-    items = run.get('events') or ()
-    nested = {'duplicate_check', 'prompt', 'body', 'classifier_attempt', 'structured_attempt',
-              'opinion_attempt', 'cname', 'public_intel', 'virustotal', 'ocr_page'}
-    events = ''.join(_event(e) for e in items if e['stage'] not in nested
-                     or e['outcome'] not in ('ok', 'skipped') or e.get('metrics', {}).get('retry'))
-    stages = f'<ol class="diagnostics-stages">{events}</ol>' if events else (
-        f'<p class="muted">{escape(i18n.t("diagnostics.no_stages"))}</p>'
-    )
+    attempt = run.get('attempt')
+    attempt_html = ''
+    if type(attempt) is int and attempt > 0:
+        attempt_html = ' · ' + escape(i18n.lookup('DIAGNOSTICS_METRICS', 'attempt').format(n=attempt))
+    cause = run.get('cause')
+    cause_html = ''
+    if type(cause) is int:
+        cause_html = f'<p class="muted">{escape(i18n.t("diagnostics.run_cause", number=cause))}</p>'
+    coverage = i18n.lookup('DIAGNOSTICS_COVERAGE', run.get('coverage'))
+    coverage_html = f'<p class="muted">{escape(coverage)}</p>' if coverage else ''
+    revisions = _revision_changes(run)
+    revisions_html = f'<p class="muted">{escape(" · ".join(revisions))}</p>' if revisions else ''
+    revisions_label = ' · ' + escape(i18n.t('diagnostics.revisions_changed')) if revisions else ''
+    version_html = ''
+    if run.get('version') is not None:
+        version = analysis_schema.version(run['version'])
+        if version == 'unknown':
+            version = i18n.t('diagnostics.unknown')
+        version_html = f'<p class="muted">{escape(i18n.t("diagnostics.software", version=version))}</p>'
+    trace = ''.join(_trace_event(item) for item in (run.get('trace') or ()))
+    trace_html = (
+        f'<p><strong>{escape(i18n.t("diagnostics.checks"))}</strong></p>'
+        f'<ol class="diagnostics-stages">{trace}</ol>'
+    ) if trace else ''
+    events = ''.join(_event(event) for event in (run.get('events') or ()))
+    stages = (
+        f'<p><strong>{escape(i18n.t("diagnostics.operations"))}</strong></p>'
+        f'<ol class="diagnostics-stages">{events}</ol>'
+    ) if events else f'<p class="muted">{escape(i18n.t("diagnostics.no_stages"))}</p>'
     return (
-        f'<li><strong>{_label("DIAGNOSTICS_RUNS", run.get("kind"))}</strong>{trigger_html} · '
-        f'{_label("DIAGNOSTICS_OUTCOMES", run.get("outcome"))} · {_timing(run)}{stages}</li>'
+        f'<li><details><summary><strong>{escape(label)}</strong>{trigger_html}{attempt_html} · '
+        f'{_label("DIAGNOSTICS_OUTCOMES", run.get("outcome"))} · {_timing(run)}{revisions_label}</summary>'
+        f'{cause_html}{coverage_html}{revisions_html}{version_html}{trace_html}{stages}</details></li>'
     )
 
 
@@ -146,7 +283,7 @@ def timeline(analysis: dict | None, *, show_status: bool = False) -> str:
     return (
         '<details class="audit-drawer" id="message-analysis-timeline">'
         f'<summary>{escape(i18n.t("diagnostics.timeline"))}</summary>'
-        f'<div class="audit-body">{ref_html}{data_hint}{run_html}{_report(analysis)}</div></details>'
+        f'<div class="audit-body">{ref_html}{_summary(analysis)}{data_hint}{run_html}{_report(analysis)}</div></details>'
     )
 
 
