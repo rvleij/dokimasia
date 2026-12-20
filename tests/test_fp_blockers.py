@@ -151,7 +151,7 @@ class BlockerTests(unittest.TestCase):
             )
         self.assertFalse(allowed)
         self.assertEqual(explanation, "actief verzoek: credentials, personal_data, off_channel")
-        contract, inline = events[-2:]
+        contract, inline = (e for e in events if e["stage"] in ("evidence_contract", "lowering"))
         self.assertEqual((contract["stage"], inline["stage"]), ("evidence_contract", "lowering"))
         self.assertEqual(contract["metrics"]["contract_reason"], "no_deterministic_lowering_contract")
         self.assertEqual(contract["metrics"]["blocked_reason"], "credentials_requested")

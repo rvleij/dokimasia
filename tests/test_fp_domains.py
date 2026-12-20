@@ -2,7 +2,7 @@
 from email.message import EmailMessage
 import unittest
 
-from dokimasia import brand_domains, fp_domains, signals
+from dokimasia import brand_domains, fp_domains, signals, telemetry
 
 
 PACK = brand_domains.load_brand_packs(("global", "de"))
@@ -137,7 +137,12 @@ class TrackingComparisons(unittest.TestCase):
 
 class SenderComparisons(unittest.TestCase):
     def test_reviewed_pair_and_unverified_organization(self):
-        sig = check(message("deka.de", display="DekaBank", href=""))
+        with telemetry.capture() as events:
+            sig = check(message("deka.de", display="DekaBank", href=""))
+        self.assertIn(("suppressed", "reviewed_pair"), [
+            (event["outcome"], event["metrics"]["reason"]) for event in events
+            if event["stage"] == "check" and event["metrics"]["name"] == "lookalike_domain"
+        ])
         self.assertEqual(sig["collision_decisions"], ["reviewed_pair"])
         self.assertFalse(sig["hard"])
         self.assertEqual(sig["floor"], "safe")

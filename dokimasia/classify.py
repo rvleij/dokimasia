@@ -13,7 +13,7 @@ import urllib.request
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 
-from . import telemetry
+from . import decision_trace, telemetry
 from .features import reply_line
 
 log = logging.getLogger(__name__)
@@ -1051,7 +1051,10 @@ def _model_attempt(stage, index):
         raise
     finally:
         outcome = metrics.pop("outcome", outcome)
+        model = metrics.pop("reported_model", None)
         telemetry.event(stage, outcome, (time.monotonic_ns() - start) // 1_000_000, **metrics)
+        role = {"classifier_attempt": "classifier", "opinion_attempt": "second_opinion"}.get(stage, "structured")
+        decision_trace.model(role, model)
 
 
 def call(cfg, prompt: str, api_key: str, *, lang: str | None = None) -> Verdict:
@@ -1076,6 +1079,7 @@ def call(cfg, prompt: str, api_key: str, *, lang: str | None = None) -> Verdict:
             with _model_attempt("classifier_attempt", attempt) as metrics:
                 with urllib.request.urlopen(req, timeout=cfg.timeout) as resp:
                     body = read_provider_reply(resp)
+                    metrics["reported_model"] = body.get("model")
                 content = reply_content(body)
                 if content is None:
                     metrics["outcome"] = "truncated"
@@ -1132,6 +1136,7 @@ def call_structured(cfg, system: str, prompt: str, api_key: str, *,
             with _model_attempt("structured_attempt", attempt) as metrics:
                 with urllib.request.urlopen(req, timeout=cfg.timeout) as resp:
                     body = read_provider_reply(resp)
+                    metrics["reported_model"] = body.get("model")
                 content = reply_content(body)
                 if content is None:
                     metrics["outcome"] = "truncated"
@@ -1377,6 +1382,7 @@ def second_opinion(cfg, prompt: str, api_key: str, *, lang: str | None = None) -
             with _model_attempt("opinion_attempt", attempt) as metrics:
                 with urllib.request.urlopen(req, timeout=timeout_s) as resp:
                     body = read_provider_reply(resp)
+                    metrics["reported_model"] = body.get("model")
                 content = reply_content(body)
                 if content is None:
                     metrics["outcome"] = "truncated"
