@@ -512,16 +512,25 @@ def mail_detail(row: dict, labels, selected: str) -> str:
     elif not measured:
         summary_html = f'<p class="hero-summary">{escape(i18n.t("portal.detail.measured_empty"))}</p>'
 
-    hero_bullets = []
-    seen_bullets = set()
+    hold_triggers = []
+    seen_triggers = set()
     for ev in (measured.get('raises') or ()):
         if isinstance(ev, dict):
             for r in (ev.get('reasons') or ()):
                 loc_r = localize_signal_text(str(r), lang)
-                if loc_r and loc_r not in seen_bullets:
-                    seen_bullets.add(loc_r)
-                    hero_bullets.append(loc_r)
-    if inv and inv.get('reasoning'):
+                if loc_r and loc_r not in seen_triggers:
+                    seen_triggers.add(loc_r)
+                    hold_triggers.append(loc_r)
+    hold_html, hold_ai_cleared = dp._held_reason_callout(inv, hold_triggers, mv=row.get('verdict'), lang=lang)
+
+    hero_bullets = []
+    seen_bullets = set()
+    if not hold_html:
+        for item in hold_triggers:
+            if item and item not in seen_bullets:
+                seen_bullets.add(item)
+                hero_bullets.append(item)
+    if inv and inv.get('reasoning') and not hold_ai_cleared:
         for r_item in inv['reasoning']:
             loc_r = localize_research_text(str(r_item).strip(), lang)
             if loc_r and loc_r not in seen_bullets and len(hero_bullets) < 6:
@@ -537,7 +546,7 @@ def mail_detail(row: dict, labels, selected: str) -> str:
     hero_html = (
         f'<section class="panel hero hero-{hero_tone}">'
         f'<div class="hero-badges">{"".join(badges)}</div>'
-        f'{summary_html}{reasons_html}{asks_html}</section>'
+        f'{hold_html}{summary_html}{reasons_html}{asks_html}</section>'
     )
 
     # 3. Quick Checks Grid (core measured checks + Behavioral Profiling v2 chips)
@@ -1850,11 +1859,19 @@ def _investigator_detail_panel(inv: dict | None) -> str:
         return ''
     lang = i18n.active_language()
     outcome_key = inv.get('contract_outcome') or inv.get('job_status') or ''
+    raw_reason = str(inv.get('contract_reason') or '').strip()
+    if raw_reason:
+        reason_lbl = dp._contract_reason_label(raw_reason, lang=lang)
+        reason_html = (
+            f' <span class="muted">({escape(reason_lbl)} · <code>{escape(raw_reason)}</code>)</span>'
+            if reason_lbl != raw_reason.replace('_', ' ')
+            else f' <span class="muted">({escape(raw_reason)})</span>'
+        )
+    else:
+        reason_html = ''
     rows: list[str] = [
         f'<dt>{escape(i18n.t("portal.detail.investigator_outcome"))}</dt>'
-        f'<dd>{_outcome_badge(outcome_key)}'
-        + (f' <span class="muted">({escape(str(inv["contract_reason"]))})</span>' if inv.get('contract_reason') else '')
-        + '</dd>',
+        f'<dd>{_outcome_badge(outcome_key)}{reason_html}</dd>',
     ]
     if inv.get('verdict'):
         conf = (i18n.t('portal.detail.confidence', pct=int(round(float(inv['confidence']) * 100)))

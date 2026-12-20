@@ -188,6 +188,10 @@ td{padding:.5rem .55rem;border-bottom:1px solid var(--border);vertical-align:top
 .hero-ok{border-inline-start-color:#1d8348}
 .hero-badges{display:flex;flex-wrap:wrap;align-items:center;gap:.35rem .45rem}
 .hero-summary{margin:0;font-size:1rem;line-height:1.5;font-weight:500;color:var(--text)}
+.hero-hold-reason{background:var(--surface-2);border:1px solid var(--border);border-inline-start:.3rem solid #d97706;border-radius:.55rem;padding:.55rem .75rem;display:flex;flex-direction:column;gap:.2rem}
+.hero-hold-reason strong{font-size:.9rem;color:var(--text)}
+.hero-hold-reason p{margin:0;font-size:.92rem;line-height:1.45;color:var(--text)}
+.hero-hold-reason .hold-trigger{font-size:.84rem;color:var(--muted)}
 .hero-reasons{border-top:1px solid var(--border);padding-top:.6rem}
 .hero-reasons h2,.hero-reasons h3{font-size:.82rem;text-transform:uppercase;letter-spacing:.03em;color:var(--muted);margin:0 0 .4rem}
 .hero-reasons ul{margin:0;padding-left:1.25rem;display:flex;flex-direction:column;gap:.3rem}
@@ -1468,13 +1472,60 @@ def _asks_pills(evidence, lang):
     )
 
 
+def _contract_reason_label(reason, lang=None):
+    from . import i18n
+    raw = str(reason or '').strip()
+    if not raw:
+        return ''
+    mapped = i18n.lookup('CONTRACT_REASONS', raw, lang=lang) if lang is not None else i18n.lookup('CONTRACT_REASONS', raw)
+    return mapped if isinstance(mapped, str) and mapped else raw.replace('_', ' ')
+
+
+def _held_reason_callout(inv, triggers, *, mv=None, lang='en'):
+    """Render a prominent 2-line callout explaining why a keep_human case stayed flagged."""
+    from . import i18n
+    if not isinstance(inv, dict) or inv.get('contract_outcome') != 'keep_human':
+        return '', False
+    raw_reason = str(inv.get('contract_reason') or '').strip()
+    if not raw_reason:
+        return '', False
+    ai_cleared = (
+        str(inv.get('verdict') or '').strip().lower() == 'safe'
+        or str(mv or '').strip().lower() == 'safe'
+    )
+    heading = i18n.t('decisions.held_ai_cleared_heading' if ai_cleared else 'decisions.held_heading')
+    reason_txt = _contract_reason_label(raw_reason, lang=lang)
+    trigger_items = [str(t).strip() for t in (triggers or ()) if str(t).strip()]
+    trigger_html = ''
+    if trigger_items:
+        trigger_html = (
+            f'<p class="hold-trigger">{escape(i18n.t("decisions.held_rule_trigger"))} '
+            f'{escape("; ".join(trigger_items[:3]))}</p>'
+        )
+    html = (
+        f'<div class="hero-hold-reason" role="note">'
+        f'<strong>{escape(heading)}</strong>'
+        f'<p>{escape(reason_txt)}</p>{trigger_html}</div>'
+    )
+    return html, ai_cleared
+
+
 def _investigator_drawer_html(inv, *, local=None, local_verdict=None, report=None, advice=None, lang='en'):
     from . import i18n, portal_pages as _portal_pages
     from .i18n.localize import localize_research_text
     parts = []
     if isinstance(inv, dict) and inv:
         outcome_key = inv.get('contract_outcome') or inv.get('job_status') or ''
-        reason_tail = f' <span class="muted">({escape(str(inv["contract_reason"]))})</span>' if inv.get('contract_reason') else ''
+        raw_reason = str(inv.get('contract_reason') or '').strip()
+        if raw_reason:
+            reason_lbl = _contract_reason_label(raw_reason, lang=lang)
+            reason_tail = (
+                f' <span class="muted">({escape(reason_lbl)} · <code>{escape(raw_reason)}</code>)</span>'
+                if reason_lbl != raw_reason.replace('_', ' ')
+                else f' <span class="muted">({escape(raw_reason)})</span>'
+            )
+        else:
+            reason_tail = ''
         meta_bits = [_portal_pages._outcome_badge(outcome_key) + reason_tail]
         if inv.get('verdict'):
             conf = (i18n.t('portal.detail.confidence', pct=int(round(float(inv['confidence']) * 100)))
@@ -1617,43 +1668,48 @@ def _render_decision_sections(d, *, is_receipt=False):
         why_txt = why_map.get(d.get('kind'), WHY.get(d.get('kind'), ''))
         summary_html = f'<p class="hero-summary">{escape(why_txt)}</p>' if why_txt else ''
 
-    # Key reasons in Hero Card: raises first, then hard hits / report findings / top AI reasoning
+    # Prominent hold-reason callout when kept for human review (especially when AI cleared it)
+    hold_triggers = list(dict.fromkeys([*raises, *loc_hard]))
+    hold_html, hold_ai_cleared = _held_reason_callout(inv, hold_triggers, mv=mv, lang=lang)
+
+    # Key reasons in Hero Card: skip redundant triggers/AI-safe prose when hold callout already explains why
     hero_bullets = []
     seen_bullets = set()
-    for item in (*raises, *loc_hard):
-        if item and item not in seen_bullets:
-            seen_bullets.add(item)
-            hero_bullets.append(item)
+    if not hold_html:
+        for item in hold_triggers:
+            if item and item not in seen_bullets:
+                seen_bullets.add(item)
+                hero_bullets.append(item)
     if not inv and report and report.get('findings'):
         for f_item in report['findings']:
             loc_f = localize_research_text(f_item, lang)
             if loc_f and loc_f not in seen_bullets:
                 seen_bullets.add(loc_f)
                 hero_bullets.append(loc_f)
-    if inv and inv.get('reasoning'):
+    if inv and inv.get('reasoning') and not hold_ai_cleared:
         for r_item in inv['reasoning']:
             loc_r = localize_research_text(str(r_item).strip(), lang)
             if loc_r and loc_r not in seen_bullets and len(hero_bullets) < 6:
                 seen_bullets.add(loc_r)
                 hero_bullets.append(loc_r)
-    if not hero_bullets and loc_extra:
+    if not hero_bullets and not hold_html and loc_extra:
         hero_bullets.extend(loc_extra[:4])
 
     reasons_html = ''
     if hero_bullets:
-        heading_txt = i18n.t('explain.raise_title') if raises else i18n.t('decisions.why_review_heading')
+        heading_txt = i18n.t('explain.raise_title') if (raises and not hold_html) else i18n.t('decisions.why_review_heading')
         reasons_html = (
             f'<div class="hero-reasons"><h2>{escape(heading_txt)}</h2>'
             f'<ul>{"".join(f"<li>{escape(b)}</li>" for b in hero_bullets)}</ul></div>'
         )
-    elif not evidence and not inv and not local and not report:
+    elif not hold_html and not evidence and not inv and not local and not report:
         reasons_html = f'<p class="muted">{escape(i18n.t("decisions.not_recorded"))}</p>'
 
     asks_html = _asks_pills(evidence, lang)
     badges_html = f'<div class="hero-badges">{"".join(badges)}</div>' if badges else ''
     top_parts.append(
         f'<section class="panel hero hero-{hero_tone}">'
-        f'{badges_html}{summary_html}{reasons_html}{asks_html}</section>'
+        f'{badges_html}{hold_html}{summary_html}{reasons_html}{asks_html}</section>'
     )
 
     # Quick-Scan Checks Grid (deduplicated: verdict is in Hero, gate is in Technical drawer)

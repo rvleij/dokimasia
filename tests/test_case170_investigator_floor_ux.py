@@ -259,5 +259,137 @@ class Case170UxRenderingTests(unittest.TestCase):
         self.assertIn("Point 5: Phase1 floor is review so held at review", html_en)
 
 
+class HeldForHumanReasonUxTests(unittest.TestCase):
+    def _case185_dict(self, *, inv_verdict="safe", contract_reason="unverified_or_changed_iban"):
+        evidence = {
+            "floor": "review",
+            "effective_level": 1,
+            "hard": False,
+            "hard_hits": [],
+            "hits": ["externe link in bijlage: www.tcpdf.org"],
+            "raises": [
+                {
+                    "before": "safe",
+                    "floor": "review",
+                    "hits": ["externe link in bijlage: www.tcpdf.org"],
+                    "reasons": ["externe link in bijlage: www.tcpdf.org"],
+                }
+            ],
+            "display_risk": {
+                "auth": {"spf": "pass", "dkim": "pass", "dmarc": "pass"},
+                "asks_for": {"attachment_open": True},
+                "spam_score": -0.99,
+                "has_attachments": True,
+            },
+            "signal_codes": ["attachment_external_link", "pdf_uri_external"],
+        }
+        return dict(
+            id=185,
+            source_version=1,
+            mailbox="robin@example.com",
+            kind="mail",
+            sender="tracktrace@123accu.nl",
+            subject="Uw bestelling (factuur 2866022) is verzonden",
+            model_verdict="safe",
+            category="order",
+            model_reasons="Authenticated shipment notification.",
+            evidence=evidence,
+            investigator={
+                "verdict": inv_verdict,
+                "confidence": 0.95,
+                "contract_outcome": "keep_human",
+                "contract_reason": contract_reason,
+                "summary": "Legitimate order-shipped notification from 123accu.nl.",
+                "reasoning": [
+                    "UNIQUE_VALID_REASON_ONE: SPF/DKIM/DMARC all pass.",
+                    "UNIQUE_VALID_REASON_TWO: Matches prior order confirmation.",
+                ],
+                "evidence_refs": [],
+                "gate_reasons": ["phase1_review", "unanchored_or_changed_iban"],
+                "model": "glm-5.4",
+                "latency_ms": 7753,
+                "tool_call_count": 4,
+            },
+        )
+
+    def test_decision_page_shows_clear_hold_callout_and_hides_safe_prose_from_hero(self):
+        d = self._case185_dict()
+        sections = decision_pages._render_decision_sections(d)
+        top_html = sections["top"]
+        audit_html = sections["audit"]
+        self.assertIn("hero-hold-reason", top_html)
+        self.assertIn("AI cleared this message — held for your review because:", top_html)
+        self.assertIn("An unverified IBAN was found", top_html)
+        self.assertIn("Rule trigger:", top_html)
+        self.assertIn("www.tcpdf.org", top_html)
+
+        # Hero card must not dump the AI-safe reasoning prose; it belongs inside the collapsed drawer.
+        hero_part = top_html.split("</section>", 1)[0]
+        self.assertNotIn("UNIQUE_VALID_REASON_ONE", hero_part)
+        self.assertNotIn("hero-reasons", hero_part)
+        self.assertIn("UNIQUE_VALID_REASON_ONE", audit_html)
+        self.assertIn("An unverified IBAN was found", audit_html)
+
+    def test_decision_page_uses_neutral_heading_when_ai_did_not_clear(self):
+        d = self._case185_dict(inv_verdict="review")
+        d["model_verdict"] = "review"
+        sections = decision_pages._render_decision_sections(d)
+        top_html = sections["top"]
+        self.assertIn("Held for your review because:", top_html)
+        self.assertNotIn("AI cleared this message", top_html)
+        hero_part = top_html.split("</section>", 1)[0]
+        self.assertIn("UNIQUE_VALID_REASON_ONE", hero_part)
+
+    def test_portal_mail_detail_shows_clear_hold_callout(self):
+        d = self._case185_dict()
+        row = dict(
+            mailbox="robin@example.com",
+            uidvalidity=1,
+            uid=18676,
+            from_addr=d["sender"],
+            from_domain="123accu.nl",
+            subject=d["subject"],
+            verdict="safe",
+            confidence=0.95,
+            category="order",
+            status="classified",
+            first_seen=1797758453.0,
+            reasons="",
+            decision_evidence=d["evidence"],
+            measured=d["evidence"],
+            investigator=d["investigator"],
+            decision=None,
+            contact=None,
+            relation_context_v2=None,
+            payment_anchors=[],
+            trusted_link_hosts=[],
+            trusted_sister_domains=[],
+        )
+        html_en = portal_pages.mail_detail(row, ["Robin"], "Robin")
+        self.assertIn("hero-hold-reason", html_en)
+        self.assertIn("AI cleared this message — held for your review because:", html_en)
+        self.assertIn("An unverified IBAN was found", html_en)
+        hero_part = html_en.split('class="panel hero', 1)[1].split("</section>", 1)[0]
+        self.assertNotIn("UNIQUE_VALID_REASON_ONE", hero_part)
+        self.assertNotIn("hero-reasons", hero_part)
+
+    def test_contract_reasons_parity_across_en_nl_de(self):
+        from dokimasia import i18n
+        en_map = i18n.catalog("en")["CONTRACT_REASONS"]
+        nl_map = i18n.catalog("nl")["CONTRACT_REASONS"]
+        de_map = i18n.catalog("de")["CONTRACT_REASONS"]
+        self.assertEqual(set(en_map), set(nl_map))
+        self.assertEqual(set(en_map), set(de_map))
+        self.assertIn("unverified_or_changed_iban", en_map)
+        self.assertIn("payment_anchor_changed", en_map)
+        for lang in ("en", "nl", "de"):
+            for k in (
+                "decisions.held_ai_cleared_heading",
+                "decisions.held_heading",
+                "decisions.held_rule_trigger",
+            ):
+                self.assertTrue(i18n.catalog(lang).get(k), f"missing {k} in {lang}")
+
+
 if __name__ == "__main__":
     unittest.main()
