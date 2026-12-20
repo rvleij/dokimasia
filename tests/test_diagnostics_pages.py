@@ -2,13 +2,33 @@
 from base64 import b64encode
 from datetime import datetime, timezone
 from hashlib import sha256
-import re
+from html.parser import HTMLParser
 import unittest
 
 from dokimasia import analysis_schema, decision_pages, diagnostics_pages, i18n, portal_pages
 from tests.instance_fixture import module_hooks
 
 setUpModule, tearDownModule = module_hooks()
+
+
+class _PageScripts(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.scripts = []
+        self.in_script = False
+
+    def handle_starttag(self, tag, attrs):
+        if tag == 'script':
+            self.scripts.append('')
+            self.in_script = True
+
+    def handle_data(self, data):
+        if self.in_script:
+            self.scripts[-1] += data
+
+    def handle_endtag(self, tag):
+        if tag == 'script':
+            self.in_script = False
 
 
 def _analysis():
@@ -46,7 +66,11 @@ class DiagnosticsPagesTest(unittest.TestCase):
         self.assertIn('case=M-123#case-report', page)
         self.assertIn('Markdown &amp; &lt;example&gt;', page)
         self.assertIn('<textarea id="diagnostics-report" readonly', page)
-        inline = re.search(r'<script>([\s\S]+)</script>', page).group(1)
+        parser = _PageScripts()
+        parser.feed(page)
+        parser.close()
+        self.assertEqual(parser.scripts, [diagnostics_pages.COPY_SCRIPT])
+        inline = parser.scripts[0]
         script_hash = 'sha256-' + b64encode(sha256(inline.encode()).digest()).decode()
         self.assertEqual(script_hash, diagnostics_pages.COPY_SCRIPT_HASH)
         self.assertNotIn('case=M-123#case-report', portal_pages.mail_detail(row, ['robin'], ''))
