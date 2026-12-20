@@ -85,7 +85,7 @@ def apply_pending(
             attempt = int(row.get("attempts") or 0) + 1
             with telemetry.run(
                 conn, mailbox, validity, uid, kind="card_intent", trigger="human",
-                attempt=attempt, enabled=bool(validity and uid),
+                attempt=attempt, enabled=bool(validity and uid), card_link=row.get("card_link"),
             ) as run:
                 if attempt == 1 and isinstance(row.get("queue_ms"), int):
                     telemetry.event("queue_wait", "ok", max(0, row["queue_ms"]))
@@ -160,9 +160,11 @@ def _reachable(box) -> bool:
 
 
 def _pending(conn, mailbox: str) -> list[dict]:
+    # Optional key lookup also drains pre-010 queues without a schema probe.
     sql_pg = (
-        "SELECT nonce, action, mailbox, addr, mid, source_folder, uid, "
-        "uidvalidity, attempts, (EXTRACT(EPOCH FROM (now() - used_at)) * 1000)::bigint AS queue_ms "
+        "SELECT nonce, action, mailbox, addr, mid, source_folder, uid, uidvalidity, attempts, "
+        "to_jsonb(card_action)->>'card_link' AS card_link, "
+        "(EXTRACT(EPOCH FROM (now() - used_at)) * 1000)::bigint AS queue_ms "
         "FROM card_action WHERE mailbox=%s AND action IN ('junk','hold','unflag_restore','deep_investigate') "
         "AND applied_at IS NULL AND result='wacht' AND attempts < %s ORDER BY used_at")
     sql_sq = (
@@ -217,6 +219,11 @@ def _apply_one(
         )
         if pg:
             conn.commit()
+            if "queued_job_id" in locked:
+                try:
+                    telemetry.bind_job(locked["queued_job_id"])
+                except Exception:
+                    log.warning("card intent: job telemetry unavailable")
         else:
             conn.execute("COMMIT")
         return outcome
@@ -1075,6 +1082,8 @@ def _deep_investigate(
     if job_id is None:
         return _skip(conn, row, "investigator_already_exists")
     _stamp(conn, row, "investigate_queued")
+    # Only a committed enqueue can cause a worker run.
+    row["queued_job_id"] = job_id
     if investigator_wake is not None:
         try:
             investigator_wake.set()

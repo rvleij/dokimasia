@@ -314,10 +314,31 @@ def publish_research(conn, *, mailbox, case, version, report):
         return decision_id
 
 
-def _audit(cur, actor, d, action, result):
+def _audit(cur, actor, d, action, result, *, intent_nonce=None):
+    fields = (actor, d['mailbox'], d['kind'], d['source_id'], d['source_version'], d.get('id'), action, result)
+    if intent_nonce is not None:
+        # Cards can INSERT audits but cannot read their IDs. Assign an
+        # independent local key inside the transaction that queued the intent.
+        # On an older schema or failed link, still require the normal audit.
+        cur.execute('SAVEPOINT card_audit_link')
+        try:
+            cur.execute("SELECT to_regclass('portal_analysis_links') IS NOT NULL AS installed")
+            if cur.fetchone()['installed']:
+                cur.execute('''WITH intent AS (
+                                 UPDATE card_action SET card_link=gen_random_uuid()
+                                 WHERE nonce=%s AND mailbox=%s AND card_link IS NULL RETURNING card_link)
+                               INSERT INTO decision_audit(actor,mailbox,kind,source_id,source_version,
+                                                          decision_id,choice,result,card_link)
+                               SELECT %s,%s,%s,%s,%s,%s,%s,%s,card_link FROM intent''',
+                            (intent_nonce, d['mailbox'], *fields))
+                if cur.rowcount == 1:
+                    return
+        except psycopg2.Error:
+            cur.execute('ROLLBACK TO SAVEPOINT card_audit_link')
+        finally:
+            cur.execute('RELEASE SAVEPOINT card_audit_link')
     cur.execute('INSERT INTO decision_audit(actor,mailbox,kind,source_id,source_version,decision_id,choice,result) '
-                'VALUES(%s,%s,%s,%s,%s,%s,%s,%s)', (actor, d['mailbox'], d['kind'], d['source_id'],
-                 d['source_version'], d.get('id'), action, result))
+                'VALUES(%s,%s,%s,%s,%s,%s,%s,%s)', fields)
 
 
 def _finish(cur, d, action, nonce):
@@ -781,6 +802,7 @@ def answer(conn, *, acl, principal, key, decision_id, version, action, review_ba
                         (decision_id, Json(context)))
         if d['answer_contract'] == review_feedback.REVIEW_V4 and action == 'review_spam':
             _manual_enqueue(cur, d, 'spam_to_junk', nonce, d['manual_source']['cohort'], actor)
+        restore_nonce = None
         if kind == 'mail' and action in ('review_valid', *review_feedback.CONTEXTUAL_VALID_CHOICES):
             validity, uid = map(int, source.split(':'))
             restore_nonce = secrets.token_hex(16)
@@ -794,7 +816,8 @@ def answer(conn, *, acl, principal, key, decision_id, version, action, review_ba
                 ),
             )
         _finish(cur, d, action, nonce)
-        _audit(cur, actor, d, action, audit_result)
+        _audit(cur, actor, d, action, audit_result,
+               intent_nonce=restore_nonce if inst.telemetry.enabled else None)
         return _view(cur, _question(cur, mailbox, kind, source, version), 'accepted')
 
 
@@ -876,5 +899,6 @@ def request_deep_investigation(conn, *, acl, principal, key, decision_id) -> dic
                 now, now, d.get('source_folder') or 'INBOX', uid, validity,
             ),
         )
-        _audit(cur, actor, d, 'deep_investigate', 'queued')
+        _audit(cur, actor, d, 'deep_investigate', 'queued',
+               intent_nonce=nonce if inst.telemetry.enabled else None)
         return {'state': 'queued', 'decision_id': decision_id}

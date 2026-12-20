@@ -81,19 +81,36 @@ class _Run:
                                    DO UPDATE SET uid=excluded.uid RETURNING m.id''', self.identity)
                     ref = cur.fetchone()[0]
                     cur.execute('''INSERT INTO dokimasia.analysis_run
-                         (id,message_id,parent_id,job_id,attempt,kind,trigger_code,started_at,outcome,version)
-                         VALUES (%s,%s,(SELECT id FROM dokimasia.analysis_run WHERE message_id=%s
-                           AND started_at <= %s ORDER BY started_at DESC LIMIT 1),%s,%s,%s,%s,%s,'running',%s)''',
-                                (self.id, ref, ref, self.at, self.job_id, self.attempt, self.kind,
+                         (id,message_id,job_id,attempt,kind,trigger_code,started_at,outcome,version)
+                         VALUES (%s,%s,%s,%s,%s,%s,%s,'running',%s)''',
+                                (self.id, ref, self.job_id, self.attempt, self.kind,
                                  self.trigger, self.at, schema.version(dokimasia.__version__)))
+                    if self.card_link or self.profile_action_id:
+                        cur.execute('SAVEPOINT link_action')
+                        try:
+                            cur.execute('''UPDATE dokimasia.analysis_run SET card_link=%s,profile_action_id=%s
+                                           WHERE id=%s''', (self.card_link, self.profile_action_id, self.id))
+                        except psycopg2.Error:
+                            cur.execute('ROLLBACK TO SAVEPOINT link_action')
+                            self.partial = True
+                            _drop()
+                        cur.execute('RELEASE SAVEPOINT link_action')
                 if len(self.events) > self.saved:
+                    # An enqueue span ends before the outer mailbox transaction
+                    # commits. Only a post-commit binding confirms a queued job.
+                    if self.kind in ('initial', 'card_intent') and self.job_id is None:
+                        for item in self.events[self.saved:]:
+                            if item['stage'] == 'enqueue' and item['metrics'].get('queued'):
+                                item['outcome'] = 'uncertain'
+                                item['metrics'].pop('queued')
+                                self.partial = True
                     execute_values(cur, '''INSERT INTO dokimasia.analysis_event
                         (run_id,seq,stage,outcome,offset_ms,duration_ms,metrics) VALUES %s''',
                         [(self.id, i, e['stage'], e['outcome'], e['offset_ms'], e['duration_ms'], Json(e['metrics']))
                          for i, e in enumerate(self.events[self.saved:], self.saved + 1)])
                 if final:
-                    cur.execute('''UPDATE dokimasia.analysis_run SET duration_ms=%s,outcome=%s,partial=%s
-                                   WHERE id=%s''', (self.duration, self.outcome, self.partial, self.id))
+                    cur.execute('''UPDATE dokimasia.analysis_run SET duration_ms=%s,outcome=%s,partial=%s,job_id=%s
+                                   WHERE id=%s''', (self.duration, self.outcome, self.partial, self.job_id, self.id))
             self.registered = True
             self.saved = len(self.events)
         except Exception:
@@ -105,7 +122,7 @@ class _Run:
 
 @contextmanager
 def run(store, mailbox, uidvalidity, uid, *, kind='initial', trigger='live',
-        job_id=None, attempt=None, enabled=True):
+        job_id=None, attempt=None, enabled=True, card_link=None, profile_action_id=None):
     rec = _Run()
     try:
         db = getattr(store, 'db', store)
@@ -117,6 +134,7 @@ def run(store, mailbox, uidvalidity, uid, *, kind='initial', trigger='live',
                 rec.kind = schema.code(kind, schema.KINDS)
                 rec.trigger = schema.code(trigger, schema.TRIGGERS)
                 rec.job_id, rec.attempt = job_id, attempt
+                rec.card_link, rec.profile_action_id = card_link, profile_action_id
                 rec.db = db
                 rec.flush()
     except Exception:
@@ -125,6 +143,8 @@ def run(store, mailbox, uidvalidity, uid, *, kind='initial', trigger='live',
     token = _active.set(active)
     hook = attachment_channel.telemetry_callback.set(event if active else None)
     try:
+        if rec.db is not None and kind != 'initial':
+            event('decision_context', schema=1, policy=1)
         yield rec
     except BaseException:
         rec.finish('error')
@@ -155,29 +175,76 @@ def capture():
         _capture.reset(token)
 
 
+def recording():
+    return _active.get() is not None or _capture.get() is not None
+
+
+def bind_job(job_id):
+    """Available only to the local recorder. Never emit job IDs in event metrics."""
+    rec = _active.get()
+    if rec is not None and type(job_id) is int and 0 < job_id < 2**63:
+        rec.job_id = job_id
+
+
+def _incomplete(rec):
+    if rec is None or not rec.partial:
+        _drop()
+    if rec is not None:
+        rec.partial = True
+
+
+def _append(rec, item):
+    from . import trace_schema
+    stage, outcome, fields = item['stage'], item['outcome'], item['metrics']
+    # Combine adjacent, unflushed routine checks only. The array position
+    # preserves order within a row. Checkpoints and decisive events are immutable.
+    if stage == 'check' and outcome in ('no_match', 'skipped', 'insufficient_evidence', 'suppressed'):
+        if len(rec.events) > rec.saved:
+            last = rec.events[-1]
+            batch = last['metrics'].get('checks')
+            if batch and len(batch) < trace_schema.MAX_BATCH and len(str(fields)) < 500:
+                batch.append([outcome, fields])
+                return
+        if len(str(fields)) < 500:
+            item = dict(item, outcome='ok', metrics={'checks': [[outcome, fields]]})
+    # Reserve room for failures/transitions, and a final tail for the disposition.
+    important = (stage == 'decision_transition' or outcome in ('triggered', 'error', 'failed',
+                 'timeout', 'invalid', 'unavailable', 'incomplete', 'blocked', 'retry', 'partial'))
+    terminal = (stage in ('verdict', 'action', 'mailbox_action', 'job_status', 'profile_action',
+                          'investigator_outbox', 'card_intent', 'checked') or
+                fields.get('name') in ('assessment', 'review_selection', 'investigator_decision',
+                                       'investigation_effect', 'alert_selection'))
+    limit = MAX_EVENTS if terminal else MAX_EVENTS - (8 if important else 24)
+    if len(rec.events) >= limit:
+        _incomplete(rec)
+        return
+    rec.events.append(item)
+
+
 def event(stage, outcome='ok', duration_ms=None, **metrics):
     rec = _active.get()
     captured = _capture.get()
     if rec is None and captured is None:
         return
     try:
-        if rec is not None and len(rec.events) >= MAX_EVENTS:
-            if not rec.partial:
-                _drop()
-            rec.partial = True
-            return
+        from . import trace_schema
+        if stage in trace_schema.STAGES:
+            fields = trace_schema.clean(stage, metrics)
+            if not fields or (outcome not in trace_schema.OUTCOMES if stage == 'check' else outcome != 'ok'):
+                _incomplete(rec)
+                return
+        else:
+            fields = schema.metrics(metrics)
         ms = duration_ms if type(duration_ms) is int and 0 <= duration_ms < 2**53 else None
         offset = max(0, _elapsed(rec.start) - (ms or 0)) if rec else 0
         item = dict(stage=schema.code(stage, schema.STAGES), outcome=schema.code(outcome, schema.OUTCOMES),
-                    duration_ms=ms, offset_ms=offset, metrics=schema.metrics(metrics))
+                    duration_ms=ms, offset_ms=offset, metrics=fields)
         if rec is not None:
-            rec.events.append(item)
+            _append(rec, item)
         if captured is not None:
             captured.append(item)
     except Exception:
-        if rec:
-            rec.partial = True
-        _drop()
+        _incomplete(rec)
 
 
 class _Step:

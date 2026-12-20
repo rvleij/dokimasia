@@ -36,7 +36,7 @@ import re
 import time
 from typing import Any
 
-from . import conversation, features, i18n, imap_context
+from . import conversation, features, i18n, imap_context, review_feedback
 
 log = logging.getLogger(__name__)
 
@@ -654,6 +654,25 @@ def _is_flagged_mail_row(verdict: Any, decision_evidence: Any) -> bool:
     return False
 
 
+def _mail_review_filter(cur, mailbox: str) -> tuple[str, tuple]:
+    """SQL for an exact mail source. Only interpolate trusted column expressions into {source}."""
+    if not (_table_exists(cur, "dokimasia.decision") and _table_exists(cur, "dokimasia.decision_review_result")):
+        return "TRUE", ()
+
+    # Select the latest receipt before checking its choice. A later non-approval
+    # must supersede an earlier approval, even when both refer to the same UID.
+    valid = ["review_valid", "review_valid_learn", "review_valid_no_learn",
+             *review_feedback.CONTEXTUAL_VALID_CHOICES]
+    return ("""COALESCE((
+                   SELECT r.choice
+                   FROM dokimasia.decision d
+                   JOIN dokimasia.decision_review_result r ON r.decision_id = d.id AND r.mailbox = d.mailbox
+                   WHERE d.source_id = ({source}) AND d.mailbox = %s AND d.kind = 'mail'
+                   ORDER BY r.decided_at DESC, r.decision_id DESC
+                   LIMIT 1
+               ), '') <> ALL(%s)""", (mailbox, valid))
+
+
 def _find_flagged_inbound_match(
     cur,
     mailbox: str,
@@ -665,25 +684,31 @@ def _find_flagged_inbound_match(
     """Find a flagged/upgraded inbound email in `mailbox` matching a Sent reply."""
     mb = mailbox.strip().lower()
     mids_lower = [m.strip().lower() for m in candidate_mids if m and m.strip()]
-    tr = (thread_root_mid or "").strip()
-    if not mids_lower and not tr:
+    if not mids_lower:
         return None
 
     lookback_dt = now_utc - timedelta(days=PHISHING_LOOKBACK_DAYS)
     lookback_epoch = float(lookback_dt.timestamp())
 
-    # 1. Check dokimasia.mail (direct Message-ID match or thread root match).
+    # Filter each source before LIMIT so an approved reference cannot hide another flag.
+    predicate, review_args = _mail_review_filter(cur, mb)
+    mail_filter = predicate.format(source="m.uidvalidity || ':' || m.uid")
+    clawback_filter = predicate.format(source="m.mail_uidvalidity || ':' || m.mail_uid")
+    job_filter = predicate.format(source="j.uidvalidity || ':' || j.uid")
+
+    # 1. Check dokimasia.mail (In-Reply-To or References).
     mail_tbl = _resolve_table(cur, "dokimasia.mail", "mail")
-    if mail_tbl is not None and mids_lower:
+    if mail_tbl is not None:
         cur.execute(
             f"""SELECT uidvalidity, uid, message_id, from_addr, verdict, decision_evidence
-                FROM {mail_tbl}
+                FROM {mail_tbl} AS m
                 WHERE lower(btrim(mailbox)) = %s
                   AND first_seen >= %s
                   AND lower(btrim(COALESCE(message_id, ''))) = ANY(%s)
+                  AND {mail_filter}
                 ORDER BY first_seen DESC
                 LIMIT 10""",
-            (mb, lookback_epoch, mids_lower),
+            (mb, lookback_epoch, mids_lower, *review_args),
         )
         for row in cur.fetchall():
             uv, uid, mid, f_addr, verd, ev = _row_values(row)
@@ -702,17 +727,18 @@ def _find_flagged_inbound_match(
                 }
 
     # 2. Check dokimasia.tier3_clawback_outbox (queued / applying / applied).
-    if mids_lower and _table_exists(cur, "dokimasia.tier3_clawback_outbox"):
+    if _table_exists(cur, "dokimasia.tier3_clawback_outbox"):
         cur.execute(
-            """SELECT mail_uidvalidity, mail_uid, message_id, verdict
-               FROM dokimasia.tier3_clawback_outbox
+            f"""SELECT mail_uidvalidity, mail_uid, message_id, verdict
+               FROM dokimasia.tier3_clawback_outbox AS m
                WHERE lower(btrim(mailbox)) = %s
                  AND status IN ('queued', 'applying', 'applied')
                  AND created_at >= %s
                  AND lower(btrim(COALESCE(message_id, ''))) = ANY(%s)
+                 AND {clawback_filter}
                ORDER BY created_at DESC
                LIMIT 1""",
-            (mb, lookback_dt, mids_lower),
+            (mb, lookback_dt, mids_lower, *review_args),
         )
         row = cur.fetchone()
         if row:
@@ -727,18 +753,19 @@ def _find_flagged_inbound_match(
             }
 
     # 3. Check dokimasia.investigator_outbox (outcome='upgrade', target_level >= 2).
-    if mids_lower and _table_exists(cur, "dokimasia.investigator_outbox"):
+    if _table_exists(cur, "dokimasia.investigator_outbox"):
         cur.execute(
-            """SELECT uidvalidity, uid, message_id, target_level
-               FROM dokimasia.investigator_outbox
+            f"""SELECT uidvalidity, uid, message_id, target_level
+               FROM dokimasia.investigator_outbox AS m
                WHERE lower(btrim(mailbox)) = %s
                  AND outcome = 'upgrade'
                  AND target_level >= 2
                  AND created_at >= %s
                  AND lower(btrim(COALESCE(message_id, ''))) = ANY(%s)
+                 AND {mail_filter}
                ORDER BY created_at DESC
                LIMIT 1""",
-            (mb, lookback_dt, mids_lower),
+            (mb, lookback_dt, mids_lower, *review_args),
         )
         row = cur.fetchone()
         if row:
@@ -754,12 +781,11 @@ def _find_flagged_inbound_match(
 
     # 4. Check dokimasia.investigator_job + investigator_trace (upgrade to suspicious/phishing).
     if (
-        mids_lower
-        and _table_exists(cur, "dokimasia.investigator_job")
+        _table_exists(cur, "dokimasia.investigator_job")
         and _table_exists(cur, "dokimasia.investigator_trace")
     ):
         cur.execute(
-            """SELECT j.uidvalidity, j.uid, j.message_id, t.verdict
+            f"""SELECT j.uidvalidity, j.uid, j.message_id, t.verdict
                FROM dokimasia.investigator_job AS j
                JOIN dokimasia.investigator_trace AS t ON t.job_id = j.job_id
                WHERE lower(btrim(j.mailbox)) = %s
@@ -767,9 +793,10 @@ def _find_flagged_inbound_match(
                  AND lower(COALESCE(t.verdict, '')) IN ('suspicious', 'phishing')
                  AND j.created_at >= %s
                  AND lower(btrim(COALESCE(j.message_id, ''))) = ANY(%s)
+                 AND {job_filter}
                ORDER BY t.trace_id DESC
                LIMIT 1""",
-            (mb, lookback_dt, mids_lower),
+            (mb, lookback_dt, mids_lower, *review_args),
         )
         row = cur.fetchone()
         if row:
@@ -856,6 +883,15 @@ def check_post_reply_on_upgrade(
             match = cur.fetchone()
             if not match:
                 return False
+            if uidvalidity and uid:
+                predicate, review_args = _mail_review_filter(cur, mb)
+                if review_args:
+                    cur.execute(
+                        "SELECT " + predicate.format(source="%s"),
+                        (f"{uidvalidity}:{uid}", *review_args),
+                    )
+                    if not _first_col(cur.fetchone()):
+                        return False
             _ev_id, matched_tr = _row_values(match)
             resolved_from = (from_addr or "").strip()
             if not resolved_from and int(uidvalidity or 0) > 0 and int(uid or 0) > 0 and _table_exists(cur, "dokimasia.mail"):

@@ -6,7 +6,8 @@ import sys
 import uuid
 from typing import Any, NamedTuple
 
-from . import bills, rdap, signals, telemetry, virustotal
+from . import decision_trace as trace
+from . import bills, rdap, review_trace, signals, telemetry, virustotal
 from .decision_explanation import NEW_SHAPE, SHAPE
 from .public_suffix import registrable_domain
 
@@ -131,6 +132,8 @@ def ai_lowering_allowed(**kwargs) -> tuple[bool, str]:
     """Keep the original second-opinion interface and explanation."""
     decision = evaluate_lowering(**kwargs)
     telemetry.event("lowering", "ok" if decision.allowed else "blocked", 0, blocker=decision.blocked_reason)
+    trace.check("opinion_lowering", "triggered" if decision.allowed else "suppressed",
+                decision.blocked_reason or "ai_lowering_allowed")
     return decision.allowed, decision.explanation
 
 
@@ -143,16 +146,16 @@ def evaluate_lowering(*, report: dict, sig: dict, verdict, payment: dict,
                         links=None,
                         link_history=None) -> LoweringDecision:
     """Strict safety guardrails: AI second-opinion may only lower soft level-1 review flags."""
-    if report['first']['level'] != 1:
+    if review_trace.guard("elevated_level", report['first']['level'] != 1):
         return LoweringDecision('elevated_level', 'verhoogd risiconiveau (suspicious/phishing)')
-    if sig.get('hard') or sig.get('hard_hits'):
+    if review_trace.guard("hard_signal", sig.get('hard') or sig.get('hard_hits')):
         return LoweringDecision('hard_signal', 'hard risicosignaal aanwezig')
-    if report.get('rdap_young'):
+    if review_trace.guard("young_domain", report.get('rdap_young')):
         return LoweringDecision('young_domain', 'jong domein (<90 dagen)')
     pay = payment or {}
-    if pay.get('changed'):
+    if review_trace.guard("changed_iban", pay.get('changed')):
         return LoweringDecision('changed_iban', 'IBAN-afwijking aanwezig')
-    if bill_warning:
+    if review_trace.guard("invoice_anomaly", bill_warning):
         return LoweringDecision('invoice_anomaly', 'factuurafwijking aanwezig')
     anchors = {''.join(str(a).split()).upper() for a in (pay.get('anchors') or ()) if a}
     bill = getattr(verdict, 'bill', None) or {}
@@ -160,34 +163,37 @@ def evaluate_lowering(*, report: dict, sig: dict, verdict, payment: dict,
     if pay.get('accounts'):
         account_ibans = {''.join(str(a.get('iban') or '').split()).upper()
                          for a in pay['accounts'] if isinstance(a, dict)}
-        if (pay.get('anchor_status') != 'verified' or pay.get('unknown_accounts')
-                or pay.get('uncertain') or not account_ibans or not account_ibans.issubset(anchors)):
+        unanchored = (pay.get('anchor_status') != 'verified' or pay.get('unknown_accounts')
+                      or pay.get('uncertain') or not account_ibans or not account_ibans.issubset(anchors))
+        if review_trace.guard("unanchored_iban", unanchored):
             return LoweringDecision('unanchored_iban', 'ongeankerd IBAN aanwezig')
-    if bill_iban and (pay.get('uncertain') or bill_iban not in anchors):
+    if review_trace.guard("unanchored_iban", bill_iban and (pay.get('uncertain') or bill_iban not in anchors)):
         return LoweringDecision('unanchored_iban', 'ongeankerd IBAN aanwezig')
     asks = verdict.asks_for or {}
     is_bill_or_payment = bool(report['first'].get('bill') or bills.is_payment_context(verdict, payment))
     if is_bill_or_payment:
-        if sig.get('rspamd_caught'):
+        if review_trace.guard("payment_spam_score", sig.get('rspamd_caught')):
             return LoweringDecision('payment_spam_score', 'Rspamd-drempel overschreden bij betaal-/factuurmail')
-        if any(
+        if review_trace.guard("payment_attachment_unreadable", any(
             isinstance(r, dict) and r.get('status') != 'ok'
             for r in (pay.get('attachment_coverage') or ())
-        ):
+        )):
             return LoweringDecision('payment_attachment_unreadable', 'onleesbare bijlage bij betaal-/factuurmail')
         if links:
             from . import escalation
             sender_domain = (sig.get('facts') or {}).get('from_domain') or ''
-            if escalation._has_external_payment_link(links, sender_domain, link_history):
+            external = escalation._has_external_payment_link(links, sender_domain, link_history)
+            if review_trace.guard("external_payment_link", external):
                 return LoweringDecision('external_payment_link', 'externe betaallink aanwezig')
-    blocked_asks = [k for k in ('credentials', 'personal_data', 'off_channel') if asks.get(k)]
+    blocked_asks = [k for k in ('credentials', 'personal_data', 'off_channel')
+                    if review_trace.guard(f"{k}_requested", asks.get(k))]
     if blocked_asks:
         # The legacy explanation lists every ask. Record only the first for Stage 2.
         return LoweringDecision(f'{blocked_asks[0]}_requested', 'actief verzoek: ' + ', '.join(blocked_asks))
-    if getattr(verdict, 'payment_kind', 'none') == 'manual_payment_request':
+    if review_trace.guard("manual_payment_request", getattr(verdict, 'payment_kind', 'none') == 'manual_payment_request'):
         return LoweringDecision('manual_payment_request', 'actief verzoek: payment')
     if asks.get('payment'):
-        if getattr(verdict, 'category', '') != 'bill':
+        if review_trace.guard("payment_request", getattr(verdict, 'category', '') != 'bill'):
             return LoweringDecision('payment_request', 'actief verzoek: payment')
         from .baseline import human_trusted, is_shared_sender_domain
         in_n, out_n = _two_way_counts(relation)
@@ -212,10 +218,13 @@ def evaluate_lowering(*, report: dict, sig: dict, verdict, payment: dict,
             or (in_junk == 0 and (in_n >= 3 or out_n >= 1 or hist_in >= 3 or hist_out >= 1))
             or dom_ok
         )
+        trace.check("payment_relationship", "triggered" if established_relation else "insufficient_evidence",
+                    "relationship_established" if established_relation else "payment_request_unknown_sender",
+                    baseline="established" if established_relation else "insufficient")
         if not established_relation:
             return LoweringDecision('payment_request_unknown_sender', 'actief verzoek: payment (onbekende afzender)')
     pi = pub_intel or {}
-    if pi.get('disposable_sender') or pi.get('openphish_hosts'):
+    if review_trace.guard("public_intel_match", pi.get('disposable_sender') or pi.get('openphish_hosts')):
         return LoweringDecision('public_intel_match', 'publieke dreigingslijst-treffer')
     auth = sig.get('auth') or {}
     if is_bill_or_payment:
@@ -227,7 +236,7 @@ def evaluate_lowering(*, report: dict, sig: dict, verdict, payment: dict,
     else:
         auth_ok = bool(auth.get('dkim') == 'pass' or auth.get('dmarc') == 'pass'
                        or auth.get('local_submission') or auth.get('local_mta_injected'))
-    if not auth_ok:
+    if review_trace.guard("sender_auth_unverified", not auth_ok):
         return LoweringDecision('sender_auth_unverified', 'geen bevestigde DKIM/DMARC-authenticatie')
     return LoweringDecision(None, '')
 
@@ -249,12 +258,15 @@ def local(*, report, msg, facts, sig, verdict, relation, payment, vt, history, l
     hit = next((v for v in vt if v.get('status') == 'ok' and
                 any(h.startswith(f"virustotal: {v.get('host')} ") for h in hard_hits)), None)
     if hit:
+        trace.check("local_lowering", "suppressed", "public_intel_match")
         report.update(verdict='schadelijk', summary=f"VirusTotal: {hit['malicious']} scanners melden misbruik bij {hit['host']}.")
         return None
     if sig.get('hard') or sig.get('hard_hits'):
+        trace.check("local_lowering", "suppressed", "hard_signal")
         report.update(verdict='verdacht', summary='Hard signaal blijft staan: ' + '; '.join(sig.get('hard_hits') or ['hard pad']))
         return None
     if report['first']['level'] == 0 and report['first']['action'] != 'none' and not report['raises']:
+        trace.check("local_lowering", "skipped", "shape_marker")
         report.update(outcome='markering', summary='Alleen een vormmarkering; geen verhoogd risiconiveau.')
         return None
     if report['first']['level'] >= 2 or payment.get('changed'):
@@ -266,6 +278,7 @@ def local(*, report, msg, facts, sig, verdict, relation, payment, vt, history, l
             or any(verdict.asks_for.get(k) is not False for k in signals.SHAPE_REQUESTS)
             or payment.get('changed') or payment.get('accounts') or payment.get('attachment_coverage') or attachments
             or report['first']['bill'] or bills.is_payment_context(verdict, payment) or not verify_floor()):
+        trace.check("local_lowering", "no_match", "local_proof_unavailable")
         return None
     own = registrable_domain(facts['from_domain'], require_known_suffix=True)
     auth = sig['auth']
@@ -284,15 +297,29 @@ def local(*, report, msg, facts, sig, verdict, relation, payment, vt, history, l
         not links['incomplete'] and not links['redirects']
         and all((registrable_domain(h) == own or h in history) for h in links['hosts'])
     )
-    if (is_soft_flag and in_n >= 2 and out_n >= 1 and verdict.confidence >= 0.85
-            and auth_strong and spam_score is not None and float(spam_score) < 0.0 and links_safe):
-        return dict(form='tweerichtings-correspondentie', method='deterministic',
-                    sender_domain=own or facts.get('from_domain', ''), in_n=in_n, out_n=out_n,
-                    spam_score=float(spam_score),
-                    check='Actieve tweerichtingsrelatie, DKIM/DMARC-pass, negatieve Rspamd-score en geen verzoeken')
+    if not is_soft_flag:
+        trace.check("two_way_lowering", "skipped", "not_applicable")
+    elif in_n < 2 or out_n < 1:
+        trace.check("two_way_lowering", "insufficient_evidence", "baseline_insufficient",
+                    baseline="insufficient" if in_n or out_n else "absent")
+    else:
+        confidence = verdict.confidence
+        confident = confidence >= 0.85
+        review_trace.comparison("two_way_lowering", confident, confidence, 0.85, baseline="established")
+        if confident and auth_strong and spam_score is not None and float(spam_score) < 0.0 and links_safe:
+            trace.check("local_lowering", "triggered", "two_way_contact")
+            return dict(form='tweerichtings-correspondentie', method='deterministic',
+                        sender_domain=own or facts.get('from_domain', ''), in_n=in_n, out_n=out_n,
+                        spam_score=float(spam_score),
+                        check='Actieve tweerichtingsrelatie, DKIM/DMARC-pass, negatieve Rspamd-score en geen verzoeken')
+
+        if confident:
+            trace.check("local_lowering", "insufficient_evidence" if spam_score is None else "no_match",
+                        "sender_auth_unverified" if not auth_strong else "local_proof_unavailable")
 
     # Path B: Solitary nieuwe_vorm caused solely by a DKIM-signed List-Id with first-party links.
     if raises[0]['hits'] != [NEW_SHAPE]:
+        trace.check("signed_list_lowering", "skipped", "not_applicable")
         return None
     # Use a single trusted stamp with an exact authserv-id token, not a prefix
     # and not values combined from different header instances.
@@ -302,8 +329,10 @@ def local(*, report, msg, facts, sig, verdict, relation, payment, vt, history, l
             or auth.get('dmarc') != 'pass' or edge.dmarc != 'pass' or edge.dkim != 'pass'
             or not _signed_list(msg, edge, own)
             or links['incomplete'] or links['redirects'] or not links['hosts']):
+        trace.check("signed_list_lowering", "no_match", "local_proof_unavailable")
         return None
     if any(registrable_domain(h) != own for h in links['hosts']):
+        trace.check("signed_list_lowering", "no_match", "local_proof_unavailable")
         return None
     # The rule measured List-Id, not link count. Prove the *actual* delta:
     # compare shape components and require a matching tenant in the new List-Id.
@@ -322,15 +351,20 @@ def local(*, report, msg, facts, sig, verdict, relation, payment, vt, history, l
     shape, _ = live_shape(msg, facts['from_addr'], facts['registrable_domain'])
     now = SHAPE.fullmatch(shape or '')
     if not now or now[3] != '1' or not previous:
+        trace.check("signed_list_lowering", "no_match" if previous else "insufficient_evidence",
+                    "local_proof_unavailable" if previous else "baseline_missing")
         return None
     if not all((before := SHAPE.fullmatch(form)) and before[3] == '0'
                and _canon_form(form).replace('|a'+before[2]+'l0|', '|a'+before[2]+'l1|', 1) == shape
                for form, _ in previous):
+        trace.check("signed_list_lowering", "no_match", "local_proof_unavailable")
         return None
     listing = msg.get_all('List-Id', [])
     list_id = re.fullmatch(r'[^<>]*<([A-Za-z0-9.-]+)>\s*', str(listing[0])) if len(listing) == 1 else None
     if not list_id or registrable_domain(list_id[1]) != own:
+        trace.check("signed_list_lowering", "no_match", "local_proof_unavailable")
         return None
+    trace.check("signed_list_lowering", "triggered", "signed_list", baseline="matched")
     return dict(form='linkdomein-eigen-domein', sender_domain=own, links=links['hosts'],
                 list_id=list_id[1], previous_shapes=previous, check='DKIM/DMARC-pass op lokaal edge-stempel en hetzelfde registrabele domein')
 
@@ -366,6 +400,7 @@ def investigate(store, *, uid, validity, msg, facts, sig, decision, verdict, rel
     report['rule'] = ('nieuwe_vorm' if any(NEW_SHAPE in r['hits'] for r in report['raises']) else None)
     if proof or report['outcome'] == 'markering' or report['verdict'] == 'schadelijk':
         blocker = "local_proof" if proof else "hard_signal" if report["verdict"] == "schadelijk" else None
+        trace.check("second_opinion", "skipped", blocker or "shape_marker")
         telemetry.event("second_opinion", "skipped", 0, blocker=blocker)
         return report, proof
     if isinstance(imap_context, dict) and (
@@ -467,7 +502,11 @@ def investigate(store, *, uid, validity, msg, facts, sig, decision, verdict, rel
                 verdict=ai['verdict'], confidence=conf, model=ai.get('model') or '',
                 summary=summary, reasoning=reasoning, lowered=False, blocked_reason='',
             )
-            if ai['verdict'] == 'legitiem' and conf >= 0.85:
+            trace.check("second_opinion", "triggered", "opinion_received", confidence=conf)
+            recommend_clear = ai['verdict'] == 'legitiem' and conf >= 0.85
+            if ai['verdict'] == 'legitiem':
+                review_trace.comparison("opinion_lowering", recommend_clear, conf, 0.85)
+            if recommend_clear:
                 from . import features
                 msg_links = (
                     features.extract_links(msg, max_links=50)
@@ -490,7 +529,9 @@ def investigate(store, *, uid, validity, msg, facts, sig, decision, verdict, rel
                     )
                     if sent_proof.get('verified'):
                         lower_proof['sent_solicitation_verified'] = True
+                    trace.transition("opinion_recommendation", "opinion_clear", confidence=conf)
                     return report, lower_proof
+                trace.transition("opinion_recommendation", "no_deterministic_lowering_contract", confidence=conf)
                 report['ai_review']['blocked_reason'] = block_reason
                 report['summary'] = (
                     f"AI second-opinion ({int(round(conf * 100))}% legitiem): {summary} "
@@ -498,21 +539,32 @@ def investigate(store, *, uid, validity, msg, facts, sig, decision, verdict, rel
                 )
             elif ai['verdict'] == 'verdacht':
                 report['verdict'] = 'verdacht'
-                if conf >= 0.80:
+                escalate = conf >= 0.80
+                review_trace.comparison("opinion_escalation", escalate, conf, 0.80)
+                trace.transition("opinion_recommendation", "opinion_escalate" if escalate else "low_confidence",
+                                 confidence=conf)
+                if escalate:
                     report['ai_escalated'] = True
                 report['summary'] = f"AI second-opinion ({int(round(conf * 100))}% verdacht): {summary}"
             else:
+                trace.transition("opinion_recommendation",
+                                 "low_confidence" if ai["verdict"] == "legitiem" else "opinion_undecided",
+                                 confidence=conf)
                 if ai["verdict"] == "legitiem":
                     telemetry.event("lowering", "blocked", 0, blocker="low_confidence")
                 report['summary'] = f"AI second-opinion (onbeslist): {summary}"
         elif (isinstance(ai, dict) and ai.get('error')) or ai_error:
+            trace.check("second_opinion", "error", "opinion_unavailable")
             err_code = str((ai or {}).get('error') or ai_error).strip()[:60] or 'unavailable'
             report['ai_review_error'] = err_code
             report['checks'].append(dict(source='AI second-opinion', error=err_code))
             report['summary'] = f"AI second-opinion tijdelijk niet beschikbaar ({err_code}); jij beslist."
+        else:
+            trace.check("second_opinion", "error", "opinion_unavailable" if ai is None else "opinion_invalid")
     else:
         blocker = ("hard_signal" if sig.get("hard") or sig.get("hard_hits") else
                    "young_domain" if report.get("rdap_young") else
                    "learned_spam" if learned_spam else "disabled")
+        trace.check("second_opinion", "skipped", blocker or "shape_marker")
         telemetry.event("second_opinion", "skipped", 0, blocker=blocker)
     return report, None

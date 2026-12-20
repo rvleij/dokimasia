@@ -20,6 +20,7 @@ import time
 
 from . import actions, bills, card_intents, catchup, classify, clawback, escalation, features, policy, public_intel
 from . import baseline as baseline_mod
+from . import decision_trace as trace, intake_trace
 from . import instance as _instance
 from . import investigator as investigator_mod
 from . import investigator_worker
@@ -106,10 +107,12 @@ def _load_runtime_detection_packs(cfg) -> tuple[frozenset[str], tuple[dict, ...]
         tactic_rules = detection_packs.load_tactic_packs(
             dp_cfg.tactic_packs, custom_file=dp_cfg.custom_tactic_file,
         )
-        return extra_saas, tactic_rules
     except Exception as exc:
+        trace.packs_failed()
         log.warning("detection_packs load skipped (%s)", type(exc).__name__)
         return frozenset(), ()
+    trace.packs(dp_cfg, extra_saas, tactic_rules)
+    return extra_saas, tactic_rules
 
 
 def own_domain(cfg: Config) -> str:
@@ -319,7 +322,13 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         duplicate = return_status == 'verified' or (not return_status and delivery_digest
                                                   and store.judged_delivery(message_id, delivery_digest))
         step.finish("duplicate" if duplicate else "ok")
+    if trace.enabled():
+        settings = getattr(cfg, "actions", None)
+        trace.context(mode=getattr(settings, "mode", None), apply_imap=effective_apply_imap, profile_guard=pilot,
+                      flag_review=getattr(settings, "flag_review", None),
+                      escalation=getattr(getattr(cfg, "escalation", None), "enabled", None))
     if duplicate:
+        intake_trace.bypass("duplicate_delivery")
         if observed is not None and observer is not None:
             observer.note(observed, 'duplicate_unbound', mid=mid_digest(message_id))
         print(f"{uid:>6}  {facts['from_addr'][:40]:<40} {'duplicate':<10} {'-':<12} "
@@ -339,6 +348,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
     # be judged. It never reaches the model, so it can never be flagged or moved out of the INBOX.
     bypass = policy.bypass_reason(cfg.skip_review, facts["from_addr"], auth)
     if bypass:
+        intake_trace.bypass("authenticated_bypass")
         if observed is not None and observer is not None:
             observer.note(observed, 'bypass', mid=mid_digest(message_id))
         print(f"{uid:>6}  {facts['from_addr'][:40]:<40} {'skipped':<10} {'monitoring':<12} "
@@ -405,14 +415,25 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                 store.set_correspondent(facts["from_addr"], known["sent_to"], known["heard_from"])
         step.finish("ok" if facts["from_addr"] else "skipped", cached=cached)
     known = known or {"sent_to": 0, "heard_from": 0}
+    if not facts["from_addr"]:
+        trace.check("sender_history", "skipped", "sender_missing")
+    elif known["sent_to"] or known["heard_from"]:
+        trace.check("sender_history", "triggered", "history_present")
+    else:
+        trace.check("sender_history", "no_match", "baseline_missing", baseline="absent")
     refs = features.thread_refs(msg)
     subj_key = features.subject_key(msg.get("Subject", ""))
     is_reply = features.is_reply_message(msg)
     with telemetry.span("thread_lookup"):
         thread_level = store.thread_level(refs, subj_key, facts["from_addr"],
                                           exclude_message_id=message_id, is_reply=is_reply)
-        thread_hist = (store.thread_history(refs, subj_key, facts["from_addr"], exclude_message_id=message_id)
-                       if hasattr(store, 'thread_history') else [])
+        if hasattr(store, 'thread_history'):
+            thread_hist = store.thread_history(refs, subj_key, facts["from_addr"], exclude_message_id=message_id)
+            trace.check("thread_history", "triggered" if thread_hist else "no_match",
+                        "history_present" if thread_hist else "baseline_missing", level=thread_level)
+        else:
+            thread_hist = []
+            trace.check("thread_history", "skipped", "history_unavailable", level=thread_level)
     with telemetry.span("body"):
         body_info = features.body_analysis(msg, cfg.llm.max_body_chars)
     body = body_info["text"]
@@ -435,7 +456,10 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                     ocr_used=bool(attachment_findings.get("ocr_used")),
                     ocr_timed_out=bool(attachment_findings.get("ocr_timed_out")),
                     budget_exceeded=bool(attachment_findings.get("budget_exceeded")))
-    if not _deep_attachment_sandbox_enabled():
+    intake_trace.attachment_coverage(attachment_coverage, attachment_findings)
+    deep_attachments = _deep_attachment_sandbox_enabled()
+    trace.context(deep_attachments=deep_attachments)
+    if not deep_attachments:
         attachment_findings = empty_att_findings
     ocr_excerpt = str(attachment_findings.get('ocr_text_excerpt') or '')
     ocr_link_hosts = list(attachment_findings.get('ocr_link_hosts') or ())
@@ -452,6 +476,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         list(body_accounts.values()) + attachment_accounts, store.payment_anchors(facts['from_addr']),
         mailbox=cfg.imap.mailbox, from_addr=facts['from_addr'], message_id=message_id)
     payment['attachment_coverage'] = attachment_coverage
+    intake_trace.payment_anchor(payment)
     gaps = [r for r in attachment_coverage if r['status'] != 'ok']
     if gaps:
         log.warning('attachment payment coverage incomplete: %s',
@@ -493,6 +518,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             if relation is not None:
                 dev = relation.get("dev_kinds") or None
         step.finish("ok" if baseline is not None else "skipped", matched=relation is not None)
+    intake_trace.relation_baseline(baseline is not None, relation)
     # Own-domain deviation floor: at most one per thread per 24h. The check is a
     # read; the write happens only after a real classification, so a dry-run
     # neither consumes the slot nor invents one. The replay does not pass this
@@ -556,7 +582,9 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
     thread_pivot = None
     composite_drift = None
     style_feats: dict = {}
-    if _conversation_profiles_enabled():
+    profiles = _conversation_profiles_enabled()
+    trace.context(profiles=profiles)
+    if profiles:
         identity_ctx = conv_mod.lookup_identity_context(
             store, cfg.imap.mailbox,
             from_addr=facts["from_addr"],
@@ -657,7 +685,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                                   style_drift=style_drift, hidden_content=hidden_content,
                                   sender_known_link_domains=sender_known_links,
                                   domain_known_link_domains=domain_known_links,
-                                  attachment_findings=attachment_findings,
+                                  attachment_findings=None if attachment_findings is empty_att_findings else attachment_findings,
                                   extra_saas_domains=extra_saas_domains,
                                   tactic_rules=runtime_tactic_rules,
                                   trusted_link_hosts=trusted_link_hosts,
@@ -672,7 +700,8 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                         collision_decisions=result.get("collision_decisions"))
             return result
 
-    sig = rule_signals()
+    with trace.evaluation("initial"):
+        sig = rule_signals()
     from .campaign_metadata import coarse_shape
     anomaly = store.correspondent_anomalies(facts['from_addr'], message_id, now=arrival_time)
     shared = store.campaign_metadata(facts['from_domain'], coarse_shape(msg),
@@ -682,6 +711,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         sig["trusted_bill"] = any(facts["from_addr"].endswith(s.strip().lower())
                                   for s in cfg.bills.trusted_senders if s.strip())
         sig['hits'].extend(anomaly['hits'])
+        prior_floor = sig['floor']
         if anomaly['floor'] == 'review' and sig['floor'] == 'safe':
             windows = dict(zip(('hour', 'day', 'week'), ('uur', 'dag', 'week')))
             reasons = [f'Ongebruikelijk veel berichten van deze afzender in één {label} '
@@ -689,6 +719,14 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                        if any(window in hit for hit in anomaly['hits'])]
             add_raise(sig, 'safe', 'review', reasons or anomaly['hits'], hits=anomaly['hits'])
             sig['floor'] = 'review'
+        if anomaly['floor'] == 'review':
+            trace.check("sender_volume", "triggered", "volume_anomaly")
+            trace.transition("volume_floor", "volume_anomaly", before=policy.ORDER.get(prior_floor),
+                             after=policy.ORDER.get(sig["floor"]), floor=sig["floor"])
+        elif not anomaly.get("eligible"):
+            trace.check("sender_volume", "insufficient_evidence", "baseline_insufficient")
+        else:
+            trace.check("sender_volume", "no_match", "no_anomaly")
         if anomaly.get('unusual_utc_hour'):
             sig['hits'].append('correspondent time: unusual UTC hour (observation only)')
         if shared.get('cross_mailbox'):
@@ -701,7 +739,18 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             sig['hits'].append(f"zelfde campagnereferentie al {int(shared['prior'])}x eerder gezien "
                                f"(zelfde afzenderdomein en vorm)")
 
-    add_context(sig)
+    with trace.evaluation("initial"):
+        add_context(sig)
+
+    def recheck(purpose, reason, **options):
+        with trace.evaluation(purpose):
+            candidate = rule_signals(**options)
+            add_context(candidate)
+            trace.transition("rule_recheck", reason, before=policy.ORDER.get(sig["floor"]),
+                             after=policy.ORDER.get(candidate["floor"]), floor=candidate["floor"],
+                             hard=bool(candidate["hard"]))
+            return candidate
+
     profile_signals = None
     if observed is not None:
         profile_signals = dict(hard=bool(sig.get('hard')), **{
@@ -744,6 +793,13 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
     inspection = set()
     if features.message_soft_limits():
         inspection.add('inspection_limit')
+        trace.check("body_coverage", "insufficient_evidence", "inspection_incomplete")
+    elif trace.enabled() and type(cfg.llm.max_body_chars) is int:
+        # The extractor returns a bounded slice, not proof that the full body
+        # was decoded. A slice ending exactly at the budget might be truncated.
+        bounded = max(len(body_info[key]) for key in ("plain", "html", "text")) >= cfg.llm.max_body_chars
+        trace.check("body_coverage", "insufficient_evidence" if bounded else "no_match",
+                    "body_limit_reached" if bounded else "no_limit_reported")
     for gap in gaps:
         st = gap.get('status')
         if st == 'disabled':
@@ -761,7 +817,14 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             # Keep independent rule and payment evidence. A malformed response is
             # not a reason to block the inbox, repeat inference or silently clear.
             inspection.add('inspection_model')
+            trace.check("model_validation", "error", "invalid_model")
             verdict = classify.Verdict(verdict='review', confidence=0.0)
+        except Exception:
+            trace.check("model_validation", "error", "model_error")
+            raise
+        else:
+            trace.check("model_validation", "no_match", "model_valid", verdict=verdict.verdict,
+                        confidence=verdict.confidence)
         local_auth = auth.get("local_submission") or auth.get("local_mta_injected")
         step.finish("invalid" if "inspection_model" in inspection else "ok",
                     verdict=verdict.verdict,
@@ -801,12 +864,15 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         or (sender_ask_novel and (identity_ctx or {}).get("maturity_tier") == "mature_two_way")
     )
     if _need_post_verdict_sig:
-        sig = rule_signals(ask_novel=sender_ask_novel)
-        add_context(sig)
+        trace.check("post_model_rules", "triggered", "post_model_evidence")
+        sig = recheck("post_model", "post_model_evidence", ask_novel=sender_ask_novel)
+    else:
+        trace.check("post_model_rules", "skipped", "inputs_unchanged")
     pg_review = isinstance(store, Store) and not dry_run and cfg.actions.mode != 'dark'
     profile = learning = match = None
     indicators = []
     original_review = None
+    feedback_error = False
     if pg_review:
         from psycopg2 import Error as PgError
         from . import review_feedback
@@ -823,16 +889,34 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                     and verdict.verdict == 'safe' and len(raises) == 1
                     and raises[0]['before'] == 'safe' and raises[0]['floor'] == 'review'
                     and raises[0]['hits'] == [NEW_SHAPE]):
-                other = rule_signals(drop_review_shape=True)
-                add_context(other)
+                other = recheck("alternative", "alternative_only", drop_review_shape=True)
                 profile['isolated'] = other['floor'] == 'safe' and not other['hard']
             if not pilot:
                 try:
                     learning = store.review_feedback_get(facts['from_addr'], profile, message_id)
                 except (OSError, PgError) as exc:
+                    feedback_error = True
                     log.warning('review feedback unavailable, ordinary decision kept: %s', type(exc).__name__)
             match, indicators = review_feedback.relation_to(learning, profile)
     omit_review_shape = bool(match == 'review_valid_learn' and profile and profile['isolated'])
+    if not pg_review:
+        dark = getattr(getattr(cfg, "actions", None), "mode", None) == "dark"
+        trace.check("feedback_match", "skipped", "dark_mode" if dark else "disabled")
+    elif not profile:
+        trace.check("feedback_match", "insufficient_evidence", "profile_missing")
+    elif pilot:
+        trace.check("feedback_match", "skipped", "profile_guard")
+    elif feedback_error:
+        trace.check("feedback_match", "error", "feedback_unavailable")
+    elif not learning:
+        trace.check("feedback_match", "insufficient_evidence", "no_feedback")
+    elif match == "review_spam" or omit_review_shape or indicators:
+        trace.check("feedback_match", "triggered", "learned_spam" if match == "review_spam"
+                    else "learned_shape" if omit_review_shape else "new_indicators")
+    elif match == "review_valid_learn":
+        trace.check("feedback_match", "suppressed", "independent_warning")
+    else:
+        trace.check("feedback_match", "no_match", "feedback_mismatch")
     if omit_review_shape or match == 'review_spam' or indicators:
         original_review = dict(floor=sig['floor'], raises=sig.get('raises', []),
                                hits=sig.get('hits', []), hard_hits=sig.get('hard_hits', []))
@@ -844,8 +928,8 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
     if may_relax_shape or (vt and verdict.verdict == 'safe' and sig['floor'] == 'safe'):
         shape_links = sigmod.shape_link_evidence(msg, vt)
     if omit_review_shape:
-        sig = rule_signals(drop_review_shape=True)
-        add_context(sig)
+        trace.check("shape_relaxation", "triggered", "learned_shape")
+        sig = recheck("feedback", "learned_shape", drop_review_shape=True)
         effective_dev = [kind for kind in (dev or ()) if kind != 'nieuwe_vorm']
     elif may_relax_shape and not indicators:
         from .public_suffix import registrable_domain
@@ -861,9 +945,15 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                                     asks=verdict.asks_for):
             # Reapply independent rules instead of subtracting from the maximum floor:
             # e.g. an IBAN or anomaly raise may have been hidden by an equal shape floor.
-            sig = rule_signals(benign_shape=True)
-            add_context(sig)
+            trace.check("shape_relaxation", "triggered", "benign_shape")
+            sig = recheck("recheck", "benign_shape", benign_shape=True)
             effective_dev = [kind for kind in dev if kind != 'nieuwe_vorm']
+        else:
+            trace.check("shape_relaxation", "no_match", "shape_unverified")
+    elif may_relax_shape:
+        trace.check("shape_relaxation", "suppressed", "new_indicators")
+    else:
+        trace.check("shape_relaxation", "skipped", "not_applicable")
     from .brand_domains import flatten as _flatten_brands
     brand_verified = bool(
         domain and domain in {d.strip().lower() for d in _flatten_brands(brand_sets) if d}
@@ -882,6 +972,14 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                                         link_history=bill_link_history)
     independent_signals = sig
     sig, decision = escalation.contact_decision(verdict, sig, contact)
+    initial_level = decision.level
+    assessment_reason = intake_trace.classification_reason(
+        0 if verdict.novelty_only else policy.ORDER.get(verdict.verdict, 1),
+        policy.ORDER.get(sig["floor"], 0), initial_level, invalid="inspection_model" in inspection)
+    if not initial_level and omit_review_shape:
+        assessment_reason = "learned_shape"
+    elif not initial_level and verdict.novelty_only and verdict.verdict != "safe":
+        assessment_reason = "novelty_only"
     if anomaly['hits']:
         decision.reasons = [*anomaly['hits'], *decision.reasons]
 
@@ -898,6 +996,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
     fresh_evidence = bool(anomaly['hits'] or payment['changed'] or sig.get('hard')
                           or baseline_mod.raising_devs(effective_dev, relation))
     if known_campaign and not fresh_evidence:
+        trace.check("escalation", "suppressed", "known_campaign")
         decision = policy.annotate_known(decision, known_campaign)
     else:
         unrelated = (not (known['heard_from'] or known['sent_to']) if relation is None or relation_pilot
@@ -911,14 +1010,22 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                 cfg=cfg.escalation, body=body, links=links, attachments=attachments,
                 own_domain=own_domain(cfg), trusted=cfg.trusted_senders,
                 personal_score=personal_score, relation=relation, dev=effective_dev, payment=payment)
+        else:
+            trace.check("escalation", "skipped", "unrelated_safe")
         if known_campaign and sig.get('hard') and cfg.escalation.enabled:
+            trace.check("escalation", "triggered", "fresh_hard_evidence")
             escalate = True
             esc_reasons = ['nieuw hard bewijs ondanks oudere conclusie', *sig.get('hard_hits', [])]
         if anomaly['hits'] and cfg.escalation.enabled:
+            trace.check("escalation", "triggered", "volume_anomaly")
             escalate = True
             esc_reasons = [*anomaly['hits'], *esc_reasons]
         if escalate:
             decision = policy.escalate_decision(decision, esc_reasons, suppress_alert=False)
+            trace.transition("escalation", "escalation", before=initial_level, after=decision.level,
+                             floor=sig["floor"], action=decision.action)
+            if decision.level != initial_level:
+                assessment_reason = "escalation"
         if payment['changed']:
             # Immediate payment warning stays visible regardless of downstream investigation.
             decision.alert = True
@@ -929,10 +1036,18 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
     if weak_shape and not pilot:
         decision = replace(decision, action='flag_only', colour='blue', reasons=[
             'Vormafwijking zonder nieuwe risicosignalen — alleen kleurmarkering', *decision.reasons])
+        assessment_reason = "shape_marker"
+        trace.transition("shape_marker", assessment_reason, before=decision.level, after=decision.level,
+                         action=decision.action)
     before_review = dict(action=decision.action, level=decision.level, alert=decision.alert)
     learned_spam = match == 'review_spam'
     if learned_spam or indicators:
         decision = policy.apply_review_feedback(decision, match=match, indicators=indicators)
+        feedback_reason = "learned_spam" if learned_spam else "new_indicators"
+        trace.transition("feedback", feedback_reason, before=before_review["level"], after=decision.level,
+                         floor=sig["floor"], action=decision.action)
+        if before_review["level"] != decision.level or before_review["action"] != decision.action:
+            assessment_reason = feedback_reason
         if indicators:
             sig['hits'].insert(0, decision.reasons[0])
     facts = dict(facts, subject=subject)
@@ -960,18 +1075,10 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
     inv_gate = None
     inv_uv = 0
     _inv_human_trusted = False
-    if isinstance(store, Store) and _investigator_harness_enabled():
-        _from_addr_lc = str(facts.get('from_addr') or '').strip().lower()
-        _trusted_lc = {str(a).strip().lower() for a in (cfg.trusted_senders or ()) if str(a).strip()}
-        _inv_human_trusted = bool(
-            baseline_mod.human_trusted(
-                (relation or {}).get('kind'),
-                (relation or {}).get('kind_source'),
-            )
-            or (_from_addr_lc and _from_addr_lc in _trusted_lc)
-        )
-        inv_gate = investigator_mod.evaluate_doubt_gate(
-            verdict=verdict, signals=sig, decision=decision,
+
+    def evaluate_gate(signals):
+        return investigator_mod.evaluate_doubt_gate(
+            verdict=verdict, signals=signals, decision=decision,
             identity_ctx=identity_ctx, thread_pivot=thread_pivot,
             style_drift=style_drift, infra_drift=infra_drift, payment=payment,
             mailbox_surprise=mailbox_surprise,
@@ -982,8 +1089,32 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             flood_buried_alert=flood_buried_alert,
             human_trusted=_inv_human_trusted,
         )
+
+    gate_available = isinstance(store, Store)
+    gate_enabled = gate_available and _investigator_harness_enabled()
+    if gate_available:
+        trace.context(investigator=gate_enabled)
+    if gate_enabled:
+        _from_addr_lc = str(facts.get('from_addr') or '').strip().lower()
+        _trusted_lc = {str(a).strip().lower() for a in (cfg.trusted_senders or ()) if str(a).strip()}
+        _inv_human_trusted = bool(
+            baseline_mod.human_trusted(
+                (relation or {}).get('kind'),
+                (relation or {}).get('kind_source'),
+            )
+            or (_from_addr_lc and _from_addr_lc in _trusted_lc)
+        )
+        inv_gate = evaluate_gate(sig)
         if inv_gate.get('investigate'):
+            review_reason = "gate_triggered"
+            trace.check("review_gate", "triggered", review_reason, gates=pipeline_metrics.gate_codes(inv_gate))
             inv_uv = investigator_worker.can_enqueue(store, cfg.imap.mailbox)
+        else:
+            review_reason = "no_gate_matched"
+            trace.check("review_gate", "no_match", review_reason)
+    else:
+        review_reason = "investigator_disabled" if gate_available else "gate_unavailable"
+        trace.check("review_gate", "skipped", review_reason)
     hold_phase1 = bool(
         not pilot
         and 'inspection_model' not in inspection
@@ -999,6 +1130,23 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
     investigated = ('inspection_model' not in inspection and isinstance(store, Store) and cfg.actions.mode != 'dark'
                     and not hold_phase1
                     and not (pilot and weak_shape) and investigation.required(decision, sig))
+    if hold_phase1:
+        trace.transition("review_hold", "awaiting_investigator", level=decision.level,
+                         action=decision.action, held=True)
+    if investigated:
+        trace.check("inline_review", "triggered", "warning_present")
+    elif "inspection_model" in inspection:
+        trace.check("inline_review", "skipped", "invalid_model")
+    elif not gate_available:
+        trace.check("inline_review", "skipped", "gate_unavailable")
+    elif cfg.actions.mode == "dark":
+        trace.check("inline_review", "skipped", "dark_mode")
+    elif hold_phase1:
+        trace.check("inline_review", "skipped", "awaiting_investigator")
+    elif pilot and weak_shape:
+        trace.check("inline_review", "skipped", "profile_guard")
+    else:
+        trace.check("inline_review", "no_match", "no_warning")
     telemetry.event("trigger", "ok", (time.monotonic_ns() - trigger_start) // 1_000_000,
                     gates=pipeline_metrics.gate_codes(inv_gate),
                     triggers=len((inv_gate or {}).get("reasons") or ()), held=hold_phase1,
@@ -1057,10 +1205,12 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                 imap_ctx = None
 
         def no_other_floor():
-            other = rule_signals(benign_shape=True)
-            add_context(other)
-            return (not indicators and not learned_spam and other['floor'] == 'safe' and not other['hard']
-                    and not escalate and not recent)
+            other = recheck("alternative", "alternative_only", benign_shape=True)
+            clear = (not indicators and not learned_spam and other['floor'] == 'safe' and not other['hard']
+                     and not escalate and not recent)
+            trace.check("independent_floor", "no_match" if clear else "triggered",
+                        "no_other_floor" if clear else "independent_warning", floor=other["floor"])
+            return clear
 
         def ai_reviewer(cur_report):
             so_llm = effective_investigator_llm(cfg)
@@ -1097,6 +1247,8 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                     pre_bill_warning = 'amount_outlier'
         try:
             with telemetry.span("flag_investigation") as step:
+                second_opinion = _second_opinion_ai_enabled()
+                trace.context(second_opinion=second_opinion)
                 report, proof = investigation.investigate(
                     store, uid=uid, validity=validity, msg=msg, facts=facts, sig=sig,
                     decision=decision, verdict=verdict, relation=relation, payment=payment,
@@ -1104,7 +1256,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                     attachments=attachments or any(p.get_content_disposition() == 'attachment' for p in msg.walk()),
                     verify_floor=no_other_floor, authserv=cfg.imap.authserv_id, own_domain=own_domain(cfg),
                     allow_dns=not (learned_spam or indicators),
-                    ai_reviewer=(ai_reviewer if _second_opinion_ai_enabled() else None),
+                    ai_reviewer=(ai_reviewer if second_opinion else None),
                     pub_intel=pub_intel, learned_spam=learned_spam,
                     domain_relation=domain_relation,
                     brand_verified=brand_verified, bill_warning=pre_bill_warning,
@@ -1113,6 +1265,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                             escalated=bool(report.get("ai_escalated")))
             report['completed'] = True
         except Exception as exc:
+            trace.check("inline_review", "error", "inline_failed")
             log.warning('flag investigation unavailable: %s', type(exc).__name__)
             report = investigation.dossier(decision, sig)
             report['summary'] = 'Onderzoek niet voltooid; jij beslist.'
@@ -1120,6 +1273,9 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             inspection.add('inspection_investigation')
         if not validity or inspection - {'inspection_disabled'}:
             if proof:
+                trace.check("inline_lowering", "suppressed",
+                            "validity_missing" if not validity else "inspection_incomplete",
+                            level=decision.level, floor=sig["floor"])
                 telemetry.event("lowering", "blocked", 0, blocker="inspection")
             proof = None
         # The existing advice publisher is bound to the same open question;
@@ -1138,12 +1294,20 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             if rdap_hit not in decision.reasons:
                 decision = replace(decision, reasons=[*decision.reasons, rdap_hit])
             if decision.level < 2:
+                assessment_reason = "rdap_young"
+                trace.transition("inline_result", assessment_reason, before=decision.level, after=2,
+                                 action=decision.action, floor=sig["floor"])
                 decision = replace(decision, level=2, kind='high', colour='red')
         if report.get('ai_escalated') and decision.level < 2:
+            assessment_reason = "ai_escalated"
+            trace.transition("inline_result", assessment_reason, before=decision.level, after=2,
+                             action=decision.action, floor=sig["floor"])
             esc_hit = f"AI second-opinion verhoogde risico: {report.get('summary') or 'verdacht'}"
             reasons = [*decision.reasons, esc_hit] if esc_hit not in decision.reasons else list(decision.reasons)
             decision = replace(decision, level=2, kind='high', colour='orange', reasons=reasons)
         if report['outcome'] == 'mens':
+            trace.transition("inline_result", "human_review", before=decision.level, after=decision.level,
+                             action=decision.action, floor=sig["floor"])
             decision = replace(decision, alert=True,
                                kind='high' if decision.level >= 2 or report['verdict'] == 'schadelijk' else 'review')
         if pilot:
@@ -1462,6 +1626,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                     investigation.audit(store, validity=validity, uid=uid, report=report, proof=proof)
                 except Exception:
                     store._write('ROLLBACK TO SAVEPOINT flag_audit')
+                    trace.check("inline_lowering", "error", "audit_failed", level=decision.level, floor=sig["floor"])
                     telemetry.event('lowering', 'blocked', 0, blocker='audit_failed')
                     report['summary'] = 'Bewijs gevonden, maar audit niet opgeslagen; jij beslist.'
                 else:
@@ -1475,6 +1640,11 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                     else:
                         low_summary = ('De afzender gebruikt een mailinglijstkenmerk en links van het eigen domein. '
                                        'Dat verklaart de gewijzigde vorm.')
+                    assessment_reason = "audited_lowering"
+                    trace.check("inline_lowering", "triggered", assessment_reason, level=decision.level,
+                                floor=sig["floor"])
+                    trace.transition("inline_result", assessment_reason, before=decision.level,
+                                     after=0, floor="safe", action="flag_only")
                     decision = replace(decision, action='flag_only', level=0, alert=False, route='', colour='blue')
                     report.update(verdict='legitiem', outcome='verlaagd', summary=low_summary, evidence=proof)
                     evidence.update(first_floor=evidence['floor'], floor='safe', effective_level=0,
@@ -1491,6 +1661,8 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                     bill_warning = ('review', f"Afwijkend bedrag — {bill['payee']} "
                                     f"€ {bill['amount_cents'] / 100:.2f}, eerder veel anders.")
         if bill_warning:
+            trace.check("bill_warning", "triggered",
+                        "bill_account_changed" if bill_warning[0] == "high" else "payment_outlier")
             evidence['bill_warning'] = bill_warning[1]
             evidence['bill_warning_code'] = 'iban_changed' if bill_warning[0] == 'high' else 'amount_outlier'
         lowered_inline = bool(report and report.get('outcome') == 'verlaagd')
@@ -1499,22 +1671,18 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             # Re-evaluate the doubt gate against the post-lowering decision/floor so a
             # soft Phase-1 review already cleared by flag_investigation does not enqueue
             # an investigator job on a stale `phase1_review` reason or stale `review` floor.
-            inv_gate = investigator_mod.evaluate_doubt_gate(
-                verdict=verdict, signals=inv_sig, decision=decision,
-                identity_ctx=identity_ctx, thread_pivot=thread_pivot,
-                style_drift=style_drift, infra_drift=infra_drift, payment=payment,
-                mailbox_surprise=mailbox_surprise,
-                composite_drift=composite_drift,
-                sender_prior_asks=sender_prior_asks,
-                domain_prior_asks=domain_prior_asks,
-                style_sample_n=style_sample_n,
-                flood_buried_alert=flood_buried_alert,
-                human_trusted=_inv_human_trusted,
-            )
+            with trace.evaluation("recheck"):
+                inv_gate = evaluate_gate(inv_sig)
+                matched = bool(inv_gate and inv_gate.get("investigate"))
+                review_reason = "gate_triggered" if matched else "gate_cleared_after_lowering"
+                trace.check("review_gate", "triggered" if matched else "no_match", review_reason)
+                trace.transition("gate_recheck", review_reason, level=decision.level,
+                                 floor=inv_sig["floor"], gates=pipeline_metrics.gate_codes(inv_gate))
         inv_job_id = None
         if inv_gate and inv_gate.get('investigate'):
             evidence['investigator_gate'] = dict(inv_gate, hold_active=hold_phase1)
             if inv_uv <= 0:
+                review_reason = "queue_unavailable"
                 telemetry.event("enqueue", "unavailable", 0, queued=False, gates=pipeline_metrics.gate_codes(inv_gate))
             if inv_uv > 0:
                 inv_payload = investigator_worker.build_job_payload(
@@ -1558,6 +1726,8 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                     )
                     step.finish("ok" if inv_job_id is not None else "unavailable",
                                 queued=inv_job_id is not None, gates=pipeline_metrics.gate_codes(inv_gate))
+                    if inv_job_id is None:
+                        review_reason = "queue_rejected"
         _maturity_now = (identity_ctx or {}).get('maturity_tier') or (
             'cold' if is_cold_pre else 'inbound_only'
         )
@@ -1607,6 +1777,21 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         if send_notice:
             emit_alert(bill_warning=bill_warning)
     complete = not (inspection - {"inspection_disabled"})
+    # Bind only committed jobs. A rolled-back savepoint or ledger transaction
+    # cannot be the origin of a later investigator run.
+    if inv_job_id is not None:
+        telemetry.bind_job(inv_job_id)
+    if hold_phase1 and not held_ok:
+        trace.transition("review_hold", "hold_released", level=decision.level, action=decision.action, held=False)
+    trace.transition("review_selection", review_reason, queued=inv_job_id is not None, held=held_ok,
+                     level=decision.level, action=decision.action, gates=pipeline_metrics.gate_codes(inv_gate))
+    if send_notice or flood_suppress_push or held_ok or decision.alert:
+        alert_reason = ("alert_requested" if send_notice else "flood_suppression" if flood_suppress_push
+                        else "awaiting_investigator" if held_ok else "no_alert")
+        trace.transition("alert_selection", alert_reason, level=decision.level, held=held_ok)
+    trace.transition("assessment", assessment_reason, before=initial_level, after=decision.level,
+                     verdict=verdict.verdict, confidence=verdict.confidence, floor=evidence["floor"],
+                     hard=bool(sig.get("hard")), level=decision.level, action=decision.action)
     telemetry.event("verdict", "ok" if complete else "incomplete", 0,
                     verdict=verdict.verdict, floor=evidence["floor"],
                     hard=bool(sig.get("hard")), level=decision.level, action=decision.action,

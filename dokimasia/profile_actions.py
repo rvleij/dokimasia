@@ -802,7 +802,7 @@ def _execute_action(db, cur, box, cfg, a, *, manual=False):
     effect = a["effective_action"]
     with telemetry.run(
         db, cfg.imap.mailbox, validity, uid, kind="profile_action", trigger=trigger,
-        enabled=bool(validity and uid),
+        enabled=bool(validity and uid), profile_action_id=a["action_id"],
     ) as run:
         if not recovering and isinstance(a.get("queue_ms"), int):
             telemetry.event("queue_wait", "ok", max(0, a["queue_ms"]))
