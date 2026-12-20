@@ -75,6 +75,7 @@ _STATE_FIELDS = {
     'auth_requirement': 'DIAGNOSTICS_AUTH_REQUIREMENT',
     'invoice_data': 'DIAGNOSTICS_INVOICE_DATA',
     'contract_outcome': 'DIAGNOSTICS_CONTRACT_OUTCOMES',
+    'upgrade_basis': 'DIAGNOSTICS_UPGRADE_BASES',
     'opinion': 'DIAGNOSTICS_OPINIONS',
 }
 
@@ -203,6 +204,8 @@ _TRACE_ENUMS = {
 
 
 def _trace_value(field, value):
+    if field == 'upgrade_basis':
+        return _reason_label(field, _STATE_FIELDS[field], value)
     if field in ('signals', 'gates') and isinstance(value, list):
         labels = [_reason_label(field, 'SIGNAL_LABELS', code) for code in value]
         return ', '.join(dict.fromkeys(label for label in labels if label))
@@ -266,7 +269,7 @@ def _summary(analysis: dict) -> str:
         effective = ''
         if type(level) is int and 0 <= level < len(levels):
             effective = i18n.lookup('DIAGNOSTICS_OUTCOMES', levels[level])
-        facts = _trace_facts(metrics, ('reason', 'confidence', 'action'))
+        facts = _trace_facts(metrics, ('reason', 'confidence', 'upgrade_basis', 'action'))
         if facts or effective:
             title = i18n.lookup('DIAGNOSTICS_SUMMARY_STEPS', group)
             heading = f'{title} — {effective}' if effective else title

@@ -28,6 +28,7 @@ CONTEXT = {
 ENUMS = {
     'floor': schema.ENUMS['floor'], 'verdict': schema.ENUMS['verdict'],
     'action': schema.ENUMS['action'] | {'move_review'},
+    'upgrade_basis': schema.ENUMS['upgrade_basis'],
     'baseline': schema.codes('absent insufficient established matched changed unknown'),
     'comparison': schema.codes('lt le ge gt eq'),
 }
@@ -75,7 +76,7 @@ def clean(stage, raw):
 def public(metrics):
     """Project validated fields onto shareable, installation-independent values."""
     shareable = ('name', 'reason', 'purpose', 'before', 'after', 'level', 'floor', 'verdict',
-                 'action', 'baseline', 'comparison', 'hard', 'held', 'met', 'queued', 'signals',
+                 'action', 'upgrade_basis', 'baseline', 'comparison', 'hard', 'held', 'met', 'queued', 'signals',
                  'gates', 'schema', 'policy', 'role', 'model', 'template', 'packs', 'pack_revision')
     out = {k: metrics[k] for k in shareable if k in metrics}
     if 'confidence' in metrics:

@@ -9,6 +9,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Sta
 ## Unreleased
 
 ### Fixed
+- Investigator upgrades to suspicious now keep an orange inbox flag. Upgrades from safe or review to phishing keep a red warning and require independent evidence for quarantine. Prior suspicious-to-phishing moves and immediate threat protections remain in place.
+- The Analysis timeline explains why the investigator requested a flag or quarantine and distinguishes model brand judgments from rule evidence.
 - Routine authenticated Posteo correspondence can now pass both the PostNL brand and personal vendor checks under [narrow conditions](docs/fp-domain-sources.md). Conflicting evidence preserves the warning.
 - Prior contact counts distinguish received and sent messages in alerts and the portal.
 - Inline and queued investigations share prior authenticated link and billing evidence. A manual recheck can use the original evidence only for a matching delivery. Missing or clipped evidence keeps the warning.

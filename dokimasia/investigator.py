@@ -30,7 +30,7 @@ from urllib.parse import urlparse
 
 from . import baseline, bills, classify, config, conversation, flag_investigation, imap_context, public_suffix, telemetry
 from . import decision_trace as trace
-from . import review_trace
+from . import policy, public_intel, review_trace
 
 log = logging.getLogger(__name__)
 
@@ -45,7 +45,7 @@ VERDICT_LEVEL: dict[str, int] = {
 LEVEL_ACTION_COLOUR: dict[int, tuple[str, str]] = {
     0: ("none", ""),
     1: ("flag_only", "orange"),
-    2: ("move_review", "red"),
+    2: ("flag_only", "orange"),
     3: ("move_review", "red"),
 }
 
@@ -1531,6 +1531,62 @@ def _extract_tool_domain_young_flags(tool_evidence: dict | None) -> tuple[bool, 
     return rdap_young, ct_young
 
 
+def _exact_openphish_hit(pub_intel) -> bool:
+    """Accept only a structured local feed match on a non-shared host."""
+    entries = pub_intel.get("openphish_hosts") if isinstance(pub_intel, dict) else None
+    if not isinstance(entries, (list, tuple)):
+        return False
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("multi_tenant") is not False:
+            continue
+        host = entry.get("host")
+        host = public_intel.normalize_host(host) if isinstance(host, str) else None
+        if host and host not in public_intel.SHARED_ROOT_HOSTS and not public_intel.is_multi_tenant_host(host):
+            return True
+    return False
+
+
+def upgrade_action(
+    phase1_level: int, target_level: int, *, signals, payment, pub_intel=None, asks=None,
+) -> tuple[str, str, str]:
+    """Choose the action, colour and fixed audit code for a validated risk upgrade.
+
+    A phishing opinion can confirm an earlier suspicious decision. From lower
+    levels it needs independent rule evidence to move mail. Never parse prose,
+    model-supplied references, generic hard flags or lookup failures for proof.
+    """
+    if target_level in (1, 2):
+        return (*LEVEL_ACTION_COLOUR[target_level], "review" if target_level == 1 else "suspicious")
+    if target_level != 3:
+        raise ValueError("invalid investigator upgrade level")
+    if phase1_level == 2:
+        return "move_review", "red", "prior_suspicious"
+
+    if isinstance(signals, dict) and signals.get("upgrade_evidence_bound", True) is not True:
+        return "flag_only", "red", "uncorroborated"
+    raw_codes = signals.get("signal_codes") if isinstance(signals, dict) else None
+    codes = ({c for c in raw_codes if isinstance(c, str)}
+             if isinstance(raw_codes, (list, tuple, set, frozenset)) else set())
+    if codes & policy.HIGH_CONFIDENCE_HARD_CODES or _exact_openphish_hit(pub_intel):
+        return "move_review", "red", "known_threat"
+    # Payment deviation uses verified anchors. A bill warning alone may
+    # compare only model-extracted values with earlier unverified invoices.
+    if "payment_iban_changed" in codes or (isinstance(payment, dict) and payment.get("changed") is True):
+        return "move_review", "red", "payment_change"
+    # brand_mismatch is the deterministic display-name/domain comparison.
+    # ai_brand_domain_mismatch is a separate model judgment.
+    if codes & {"own_address_spoof", "brand_dmarc_fail", "brand_mismatch", "lookalike_domain",
+                "personal_display_impersonation", "personal_domain_lookalike"}:
+        return "move_review", "red", "impersonation"
+    if codes & {"link_text_mismatch", "qr_lookalike_domain", "ocr_lookalike_domain"}:
+        return "move_review", "red", "deceptive_link"
+    if ("freemail_reply_to" in codes and signals.get("independent_reply_redirect") is True
+            and isinstance(asks, dict)
+            and (asks.get("credentials") is True or asks.get("personal_data") is True)):
+        return "move_review", "red", "reply_redirect"
+    return "flag_only", "red", "uncorroborated"
+
+
 def verify_evidence_contract(
     *,
     phase1_level: int,
@@ -1587,7 +1643,15 @@ def verify_evidence_contract(
         *, blocked_reason=None, blocked_reasons=(),
     ) -> dict[str, Any]:
         lvl = max(0, min(3, int(target_level)))
-        action, colour = LEVEL_ACTION_COLOUR[lvl]
+        context = {"floor": sig["floor"]} if "floor" in sig else {}
+        if outcome == "upgrade":
+            action, colour, basis = upgrade_action(
+                p1_level, lvl, signals=sig, payment=payment, pub_intel=pub_intel,
+                asks=getattr(verdict_obj, "asks_for", None),
+            )
+            context["upgrade_basis"] = basis
+        else:
+            action, colour = LEVEL_ACTION_COLOUR[lvl]
         result = {
             "outcome": outcome,
             "target_level": lvl,
@@ -1600,7 +1664,8 @@ def verify_evidence_contract(
         }
         if blocked_reason is not None:
             result["blocked_reason"] = blocked_reason
-        context = {"floor": sig["floor"]} if "floor" in sig else {}
+        if outcome == "upgrade":
+            result["upgrade_basis"] = basis
         trace.transition("investigator_decision", blocked_reason or reason,
                          before=p1_level, after=result["target_level"], action=result["target_action"],
                          verdict=inv_verdict if inv_conf is not None else "error", confidence=inv_conf, **context)
@@ -2767,7 +2832,7 @@ def run_investigation(
             "error" if final_result["verdict"] == "error" else "ok",
             previous_level=phase1_level, verdict=final_result["verdict"], level=contract["target_level"],
             contract_outcome=contract["outcome"], contract_reason=contract["reason"],
-            blocked_reason=contract.get("blocked_reason"),
+            upgrade_basis=contract.get("upgrade_basis"), blocked_reason=contract.get("blocked_reason"),
             blocked_reasons=contract.get("blocked_reasons"), evidence_routes=contract.get("evidence_routes"),
         )
 

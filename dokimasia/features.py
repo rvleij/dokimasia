@@ -52,6 +52,9 @@ SHARED_MAILBOX_DOMAINS = frozenset({
 })
 
 
+FREEMAIL_REPLY_DOMAINS = frozenset({'gmail.com', 'hotmail.com', 'outlook.com', 'yahoo.com'})
+
+
 def is_shared_sender_domain(dom: str) -> bool:
     """True when `dom` (or its registrable domain) is a freemail or multi-tenant shared domain."""
     from .public_suffix import registrable_domain as psl_domain
@@ -220,6 +223,25 @@ def _single_from(msg: EmailMessage) -> str:
         return ""
     pairs = _addr_list(str(fields[0]))
     return pairs[0][1] if len(pairs) == 1 and "@" in pairs[0][1] else ""
+
+
+def independent_reply_redirect(msg: EmailMessage) -> bool:
+    """A single non-shared sender directs replies to a distinct public mailbox service."""
+    from .public_suffix import registrable_domain as tenant_domain
+
+    domains = []
+    for field in ("From", "Reply-To"):
+        headers = msg.get_all(field, [])
+        if len(headers) != 1 or getattr(headers[0], "defects", ()):
+            return False
+        addresses = getattr(headers[0], "addresses", ())
+        if len(addresses) != 1 or not addresses[0].username or not addresses[0].domain:
+            return False
+        domains.append(addresses[0].domain.lower())
+    sender, reply = domains
+    domain = tenant_domain(sender, require_known_suffix=True)
+    return bool(domain and reply in FREEMAIL_REPLY_DOMAINS and domain != reply
+                and not is_shared_mailbox_domain(sender))
 
 
 def _aligned_dmarc(from_addr: str, clause: str, *, require_header_from: bool) -> bool:

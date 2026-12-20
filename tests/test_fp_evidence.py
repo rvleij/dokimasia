@@ -129,6 +129,35 @@ class InvestigationEvidenceTests(unittest.TestCase):
                     self.assertTrue(args["payment"]["has_invoice_data"])
                     self.assertTrue(args["verdict_obj"].shape_requests_complete)
 
+    def test_upgrade_corroboration_requires_matching_delivery_on_replay(self):
+        evidence = {"signal_codes": ["brand_mismatch"]}
+        bound = self.human(evidence)
+        for payload, raw, expected in (
+            (bound, self.raw, "move_review"),
+            (bound, self.raw + b"Different", "flag_only"),
+            (self.human(dict(evidence, delivery_sha256="wrong")), self.raw, "flag_only"),
+            (self.human(dict(evidence, delivery_sha256=None)), self.raw, "flag_only"),
+            (self.human({"signal_codes": {"brand_mismatch": False}}), self.raw, "flag_only"),
+            (self.human({"payment": dict(self.payment, changed="false")}), self.raw, "flag_only"),
+        ):
+            args, _ = self.replay(payload, raw=raw, human=True)
+            contract = investigator.verify_evidence_contract(
+                phase1_level=1, phase1_verdict="review", inv_result={"verdict": "phishing", "confidence": .96},
+                signals=args["signals"], verdict_obj=args["verdict_obj"], payment=args["payment"])
+            self.assertEqual(contract["target_level"], 3)
+            self.assertEqual(contract["target_action"], expected)
+            # The writer has the original payload, but no access to the
+            # refetched bytes that invalidated the investigator's evidence.
+            row = dict(outbox_id=3, uidvalidity=77, uid=12, message_id=self.mid,
+                       gate_reasons=["human_requested"], phase1_level=1, payload=payload,
+                       outcome="upgrade", target_action=expected, target_level=3, target_colour="red")
+            with patch.object(worker, "_update_mail_evidence") as save:
+                worker._apply_outbox_row(MagicMock(), self.cfg, None, self.cfg.imap.mailbox,
+                                         row, "AI Quarantine", {})
+            patch_data = save.call_args.args[-1]
+            self.assertEqual(patch_data["target_action"], expected)
+            self.assertEqual(patch_data["upgrade_basis"], contract["upgrade_basis"])
+
     def test_new_sibling_payment_destination_is_not_the_previous_host(self):
         self.raw = _make_mail(12, message_id=self.mid,
                               body="https://pay.provider.org/payment\nhttps://new.provider.org/payment")

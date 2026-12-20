@@ -165,8 +165,8 @@ class ReviewTraceTests(unittest.TestCase):
     def test_failed_outbox_copy_records_only_the_verified_flag(self):
         cfg = _make_cfg()
         cfg = replace(cfg, actions=replace(cfg.actions, mode="move"))
-        row = dict(outbox_id=3, uidvalidity=11, uid=101, message_id="PRIVATE_ID", outcome="keep_human",
-                   target_level=2, target_action="move_review", phase1_level=2, hold_alert=True)
+        row = dict(outbox_id=3, uidvalidity=11, uid=101, message_id="PRIVATE_ID", outcome="upgrade",
+                   target_level=3, target_action="move_review", phase1_level=2, hold_alert=False)
 
         def run():
             box = mock.Mock()

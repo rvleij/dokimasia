@@ -45,6 +45,7 @@ from dokimasia import (
 from dokimasia.store import Store
 from tests.gap_fixtures import Box, config
 from tests.instance_fixture import FIXTURE_PATH
+from dokimasia.config import BrandsCfg
 from tests.test_decisions_pg import DecisionFixture, SOCKET, db
 
 
@@ -340,7 +341,7 @@ class Phase2IntegrationPgTests(DecisionFixture, unittest.TestCase):
         )[0]
         return json.loads(row[0])
 
-    def test_end_to_end_held_pivot_upgrade_and_outbox_move(self):
+    def test_end_to_end_held_pivot_upgrade_to_suspicious_stays_flagged(self):
         self.query("TRUNCATE dokimasia.analysis_message CASCADE")
         raw = _make_mail(
             101,
@@ -414,15 +415,17 @@ class Phase2IntegrationPgTests(DecisionFixture, unittest.TestCase):
         self.assertTrue(traces[0][2])
         self.assertNotIn("EUR 4200", traces[0][3])
 
-        # Single-writer outbox drainer uses profile_flag + copy_to + safe_expunge + merges text decision_evidence.
+        # The higher risk still produces a warning and an alert, without a move.
         drained = investigator_worker.drain_outbox(self.store, self.cfg, box)
         self.assertEqual(len(drained), 1)
         self.assertEqual(drained[0]["outcome"], "upgrade")
         self.assertEqual(drained[0]["status"], "applied")
         self.assertEqual(len(box.profile_flag_calls), 1)
         self.assertIn("\\Flagged", box.profile_flag_calls[0][2])
-        self.assertEqual(box.copy_calls, [(101, "AI Quarantine", "<p2-101@new-vendor.example>")])
-        self.assertEqual(box.expunge_calls, [101])
+        self.assertIn("Dokimasia-Suspicious", box.current_flags(101))
+        self.assertEqual(box.copy_calls, [])
+        self.assertEqual(box.expunge_calls, [])
+        self.assertEqual(drained[0]["detail"], "flagged:orange")
         self.assertEqual(self._alert_count(), 1)
         ev = self._evidence(101)
         self.assertEqual(ev["investigator"]["outcome"], "upgrade")
@@ -442,12 +445,101 @@ class Phase2IntegrationPgTests(DecisionFixture, unittest.TestCase):
         self.assertIn("ask_non_mature", intake["trigger"]["gates"])
         self.assertEqual(investigation["investigator_tool"]["tool"], "get_passive_domain_intel")
         self.assertEqual(investigation["evidence_contract"]["contract_outcome"], "upgrade")
-        self.assertTrue(outbox["copy_verify"]["verified"])
-        self.assertTrue(outbox["expunge_verify"]["verified"])
+        self.assertEqual(investigation["evidence_contract"]["upgrade_basis"], "suspicious")
+        self.assertEqual(ev["investigator"]["target_action"], "flag_only")
+        self.assertEqual(ev["investigator"]["upgrade_basis"], "suspicious")
+        self.assertTrue(outbox["mailbox_action"]["flagged"])
+        self.assertFalse(outbox["mailbox_action"]["moved"])
+        self.assertNotIn("copy_verify", outbox)
+        self.assertNotIn("expunge_verify", outbox)
         self.assertEqual(result["runs"][-1]["outcome"], "applied")
         for private in (self.mailbox, "new-vendor.example", "Urgent wire transfer", "EUR 4200",
                         "Looks like an invoice", "Domain CT age", "AI Quarantine"):
             self.assertNotIn(private, result["report"])
+
+    def test_review_to_phishing_requires_a_rule_independent_of_the_models(self):
+        for uid, display, expected_basis, move in (
+            (131, "Support", "uncorroborated", False),
+            (132, "SampleBank", "impersonation", True),
+            (133, "Support", "reply_redirect", True),
+        ):
+            with self.subTest(basis=expected_basis):
+                cfg = replace(self.cfg, brands=BrandsCfg(domains={"SampleBank": ("samplebank.example",)}))
+                mid = f"<p2-{uid}@supplier.example>"
+                raw = _make_mail(uid, sender=f"{display} <help{uid}@supplier.example.org>",
+                                 subject="Notice", body="Please sign in.", message_id=mid)
+                if expected_basis == "reply_redirect":
+                    raw = b"Reply-To: desk@gmail.com\n" + raw
+                box = _RealProtocolBox({uid: raw}, uidvalidity=777)
+                self.store.set_uidvalidity(self.mailbox, 777)
+                with patch.object(classify, "call", return_value=_verdict(
+                        verdict="review", confidence=0.85, sender_brand_fit="mismatch",
+                        asks_for={"credentials": True})), \
+                     patch.object(classify, "api_key_from_env", return_value="test-key"):
+                    main.process_uid(cfg, self.store, box, uid, dry_run=False, investigator_wake=threading.Event())
+                job = investigator_worker.claim_next_job(self.store.db, self.mailbox)
+                self.assertEqual(job["phase1_level"], 1)
+                codes = job["payload"]["signals"]["signal_codes"]
+                self.assertEqual("brand_mismatch" in codes, expected_basis == "impersonation")
+                self.assertEqual("freemail_reply_to" in codes, expected_basis == "reply_redirect")
+                final = dict(action="final", verdict="phishing", confidence=.97,
+                             pivot_detected=True, solicitation_verified=False,
+                             summary="Account risk", reasoning=["Claimed identity"],
+                             evidence_refs=["brand_mismatch"])
+                result = investigator_worker.process_one_job(
+                    self.store.db, cfg, box, job, store=self.store, transport=lambda *_: final)
+                self.assertEqual(result["contract"]["upgrade_basis"], expected_basis)
+                self.assertEqual(result["contract"]["target_level"], 3)
+                self.assertEqual(box.copy_calls, [])
+                alerts = self._alert_count()
+                drained, = investigator_worker.drain_outbox(self.store, cfg, box)
+                self.assertEqual(drained["status"], "applied")
+                self.assertEqual(self._alert_count(), alerts + 1)
+                self.assertIn("Dokimasia-Phishing", box.current_flags(uid))
+                self.assertNotIn(r"\Seen", box.current_flags(uid))
+                self.assertEqual(box.copy_calls, [(uid, "AI Quarantine", mid)] if move else [])
+                self.assertEqual(box.expunge_calls, [uid] if move else [])
+                ev = self._evidence(uid)["investigator"]
+                self.assertEqual(ev["upgrade_basis"], expected_basis)
+                self.assertEqual(ev["target_action"], "move_review" if move else "flag_only")
+                if move:
+                    with self.admin, self.admin.cursor(cursor_factory=RealDictCursor) as cur:
+                        timeline = diagnostics.history(cur, self.mailbox, 777, uid)
+                    checks = {e["stage"]: e["metrics"] for r in timeline["runs"] for e in r["events"]}
+                    self.assertTrue(checks["copy_verify"]["verified"])
+                    self.assertTrue(checks["expunge_verify"]["verified"])
+
+    def test_pending_upgrade_cannot_bypass_or_expand_the_move_policy(self):
+        self.store.set_uidvalidity(self.mailbox, 777)
+        for uid, level, codes, action, move in (
+            (141, 2, ["link_text_mismatch"], "move_review", False),
+            (142, 3, ["ai_brand_domain_mismatch"], "move_review", False),
+            (143, 3, ["payment_iban_changed"], "move_review", True),
+            (144, 3, ["payment_iban_changed"], "flag_only", False),
+        ):
+            with self.subTest(uid=uid):
+                mid = f"<p2-{uid}@supplier.example>"
+                box = _RealProtocolBox({uid: _make_mail(uid, message_id=mid)}, uidvalidity=777)
+                jid = investigator_worker.enqueue_job(
+                    self.store, mailbox=self.mailbox, uidvalidity=777, uid=uid, message_id=mid,
+                    gate_reasons=["phase1_review"], phase1_level=1, phase1_verdict="review",
+                    phase1_confidence=0.85, hold_alert=True,
+                    payload={"facts": {"from_addr": "alice@supplier.example"}, "signals": {"signal_codes": codes}},
+                )
+                with self.store.db.cursor() as cur:
+                    cur.execute(
+                        """INSERT INTO dokimasia.investigator_outbox
+                            (job_id, mailbox, uidvalidity, uid, message_id, outcome,
+                             target_level, target_action, target_colour, summary, reasons)
+                        VALUES (%s, %s, 777, %s, %s, 'upgrade', %s, %s, 'red', 'Risk', ARRAY['Risk'])""",
+                        (jid, self.mailbox, uid, mid, level, action),
+                    )
+                drained, = investigator_worker.drain_outbox(self.store, self.cfg, box)
+                self.assertTrue(drained["alert_emitted"])
+                self.assertIn("Dokimasia-Suspicious" if level == 2 else "Dokimasia-Phishing",
+                              box.current_flags(uid))
+                self.assertEqual(box.copy_calls, [(uid, "AI Quarantine", mid)] if move else [])
+                self.assertEqual(box.expunge_calls, [uid] if move else [])
 
     def test_safe_assessment_preserves_off_channel_blocker_in_trace(self):
         raw = _make_mail(102, sender="Alice <alice@supplier.example>", subject="New contact",
@@ -693,7 +785,7 @@ class Phase2IntegrationPgTests(DecisionFixture, unittest.TestCase):
         drained = investigator_worker.drain_outbox(self.store, self.cfg, box)
         self.assertEqual(len(drained), 2)
         self.assertEqual(drained[0]["detail"], "preserved_existing_flag")
-        self.assertEqual(drained[1]["detail"], "flagged_already_seen")
+        self.assertEqual(drained[1]["detail"], "flagged:orange")
         self.assertEqual(box.copy_calls, [])
         self.assertEqual([c[0] for c in box.profile_flag_calls], [104])
 

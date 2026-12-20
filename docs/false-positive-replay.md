@@ -36,6 +36,22 @@ changes to warnings, blockers or verdicts. The separate
 `python3 -m unittest tests.test_provider_intake` check exercises the actual
 intake and action selection with an offline mailbox.
 
+## Investigator upgrades
+
+Run `python3 tests/test_upgrade_replay.py --compare ../previous` from the newer
+tree. The same fixtures run against both versions offline. The 13 synthetic
+upgrades include four legitimate and nine unwanted messages. A separate set
+of 75 conversation turns covers 48 routine, 21 harmful and six ambiguous
+messages, including first risky requests with and without history. All
+opinions are fixed. The driver reports only aggregate counts.
+
+Review warning severity and quarantine requests separately. A red inbox
+flag still warns of phishing but leaves the message visible. Inspect every
+change to a harmful or ambiguous case. The comparator rejects unexpected
+changes to verdicts, reasons, mailbox actions and evidence. The PostgreSQL
+integration tests separately exercise ownership, the alert, the requested
+action and actual writer operations against an offline mailbox.
+
 ## Extending the corpus
 
 Ask for a random case ID, expected class, build and model version, rule codes
