@@ -8,19 +8,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Sta
 
 ## Unreleased
 
-### Fixed
-- Investigator upgrades to suspicious now keep an orange inbox flag. Upgrades from safe or review to phishing keep a red warning and require independent evidence for quarantine. Prior suspicious-to-phishing moves and immediate threat protections remain in place.
-- The Analysis timeline explains why the investigator requested a flag or quarantine and distinguishes model brand judgments from rule evidence.
-- Routine authenticated Posteo correspondence can now pass both the PostNL brand and personal vendor checks under [narrow conditions](docs/fp-domain-sources.md). Conflicting evidence preserves the warning.
-- Prior contact counts distinguish received and sent messages in alerts and the portal.
-- Inline and queued investigations share prior authenticated link and billing evidence. A manual recheck can use the original evidence only for a matching delivery. Missing or clipped evidence keeps the warning.
-- Empty invoice templates no longer trigger stricter billing checks on routine mail. Actual payment requests, invoice details and account changes retain their protections.
-- Sender and newsletter comparisons use [reviewed evidence](docs/fp-domain-sources.md) for narrowly scoped exceptions. Unverified matches remain warnings.
-- Authentication checks use one trusted receiving stamp. The Analysis page distinguishes missing stamps, host mismatches and method results, and highlights persistent mailbox configuration mismatches.
+## [2026.12.12] — Clearer warnings and fewer unnecessary moves
+
+[Release notes and upgrade steps](docs/releases/v2026.12.12.md)
+
+### Changed
+- **A red phishing flag can stay in the inbox.** When the investigator raises a safe or review message to phishing, Dokimasia now needs independent evidence to request quarantine. An upgrade to suspicious leaves an orange flag. Suspicious-to-phishing upgrades still request quarantine. Treat every red flag seriously.
+- Immediate and queued investigations use the same evidence. A manual recheck can reuse that evidence only for a matching delivery. The mailbox writer rechecks queued moves before acting.
+- The investigator now prompts a website check for a single eligible unverified IBAN when verification is enabled. Reviewers can confirm an independently verified account found in an attachment in one click.
 
 ### Added
-- The Analysis timeline separates model opinions, policy decisions and mailbox changes. It shows multiple blockers, routes to clearance and reasons a flag stayed visible after a safe result.
-- [Offline false-positive replay](docs/false-positive-replay.md) with paired conversations, payment cases and mailbox checks.
+- **Message Analysis Timeline** shows which checks ran, what changed the risk level, why a safe second opinion could not clear a flag and what happened in the mailbox. Review explanations are available in English, Dutch and German.
+- **Case Diagnostics** lets operators find a case, inspect model and attachment processing times and copy a report without message content. Repeated authentication server mismatches are easier to spot.
+- [Thunderbird tag instructions](docs/imap-providers.md), a repeatable [Linux contributor setup](AGENTS.md) and [offline regression tests](docs/false-positive-replay.md) for ordinary mail and conversations that turn risky.
+
+### Fixed
+- An otherwise blank invoice template with the default EUR currency no longer makes routine mail look like a bill.
+- [Reviewed tracking routes and domain comparisons](docs/fp-domain-sources.md) reduce false alarms for authenticated newsletters, Deka and Posteo. Conflicting evidence still triggers checks. Authentication results now come from a single trusted receiving stamp.
+- Sent Watch respects a legitimate review when checking replies. Alerts and the portal show received and sent contact counts separately.
 
 ---
 
