@@ -67,7 +67,10 @@ class AttemptTests(unittest.TestCase):
                 report={"first": {"level": 1}}, sig={"hard_hits": ["PRIVATE"]}, verdict=None, payment={})
         self.assertFalse(allowed)
         self.assertEqual(events[0]["outcome"], "blocked")
-        self.assertEqual(events[0]["metrics"], {"blocker": "hard_signal"})
+        self.assertEqual(events[0]["metrics"], {
+            "blocker": "hard_signal", "blocked_reasons": ["hard_signal"],
+            "evidence_routes": ["ai_lowering_evaluated"],
+        })
         self.assertNotIn(reason, json.dumps(events))
         self.assertNotIn("PRIVATE", json.dumps(events))
 
