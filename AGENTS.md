@@ -84,3 +84,26 @@ When the batch is ready, open a separate `dev` to `main` PR. Repeat the
 exact-commit review across the batch and wait for full CI. Follow the
 documented attested cutover order and use a regular merge commit. Tag a
 release only when requested.
+
+## Model selection and delegation
+
+Keep routine development on the main agent. The preferred default is Astra Medium.
+Follow any explicit model or delegation preference in the current request.
+
+When sub-agents and model overrides are available, automatically delegate the
+following work to a sub-agent with the specified model and reasoning effort.
+
+| Work | Model | Effort |
+| --- | --- | --- |
+| Code review, detection logic, security decisions, architecture, and complex debugging across components | GPT-6.3 Astra (`gpt-6.3-astra`) | high |
+| UX and dashboard presentation, layout, styling, and interaction changes | GPT-6.2 Sol (`gpt-6.2-sol`) | medium |
+
+Use Astra High for mixed work when UI changes affect trust decisions, mailbox
+actions, or permissions. If a routine task reveals this complexity, delegate
+the remaining complex work at that point. Keep requested reviews read-only
+unless the user also asks for fixes.
+
+Give the sub-agent the relevant context and acceptance criteria. The main agent
+integrates and verifies the result. Avoid recursive delegation. If the requested
+model or delegation is unavailable, say so and continue on the current model
+unless the user explicitly requires a particular model.
