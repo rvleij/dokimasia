@@ -152,8 +152,8 @@ def _has_impersonation_or_lookalike_guard(
 ) -> bool:
     """Return True when impersonation or lookalike signals block automatic IBAN clearing."""
     sig = signals if isinstance(signals, dict) else {}
-    raw_codes = signal_codes if signal_codes is not None else sig.get("signal_codes")
-    sig_codes = {str(c).strip().lower() for c in (raw_codes or ()) if c}
+    sig_codes = {str(c).strip().lower() for c in (sig.get("signal_codes") or ()) if c}
+    sig_codes |= {str(c).strip().lower() for c in (signal_codes or ()) if c}
     if "personal_display_impersonation" in sig_codes or "personal_domain_lookalike" in sig_codes:
         return True
     ic = identity_ctx if isinstance(identity_ctx, dict) else {}

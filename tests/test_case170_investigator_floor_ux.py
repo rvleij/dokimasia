@@ -288,7 +288,7 @@ class HeldForHumanReasonUxTests(unittest.TestCase):
             source_version=1,
             mailbox="robin@example.com",
             kind="mail",
-            sender="tracktrace@123accu.nl",
+            sender="tracktrace@shop.example",
             subject="Uw bestelling (factuur 2866022) is verzonden",
             model_verdict="safe",
             category="order",
@@ -299,7 +299,7 @@ class HeldForHumanReasonUxTests(unittest.TestCase):
                 "confidence": 0.95,
                 "contract_outcome": "keep_human",
                 "contract_reason": contract_reason,
-                "summary": "Legitimate order-shipped notification from 123accu.nl.",
+                "summary": "Legitimate order-shipped notification from shop.example.",
                 "reasoning": [
                     "UNIQUE_VALID_REASON_ONE: SPF/DKIM/DMARC all pass.",
                     "UNIQUE_VALID_REASON_TWO: Matches prior order confirmation.",
@@ -332,7 +332,8 @@ class HeldForHumanReasonUxTests(unittest.TestCase):
 
     def test_decision_page_uses_neutral_heading_when_ai_did_not_clear(self):
         d = self._case185_dict(inv_verdict="review")
-        d["model_verdict"] = "review"
+        # Even if Phase 1 said safe, an investigator non-clear verdict must use the neutral heading.
+        d["model_verdict"] = "safe"
         sections = decision_pages._render_decision_sections(d)
         top_html = sections["top"]
         self.assertIn("Held for your review because:", top_html)
@@ -347,7 +348,7 @@ class HeldForHumanReasonUxTests(unittest.TestCase):
             uidvalidity=1,
             uid=18676,
             from_addr=d["sender"],
-            from_domain="123accu.nl",
+            from_domain="shop.example",
             subject=d["subject"],
             verdict="safe",
             confidence=0.95,

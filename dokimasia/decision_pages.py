@@ -1489,17 +1489,16 @@ def _held_reason_callout(inv, triggers, *, mv=None, lang='en'):
     raw_reason = str(inv.get('contract_reason') or '').strip()
     if not raw_reason:
         return '', False
-    ai_cleared = (
-        str(inv.get('verdict') or '').strip().lower() == 'safe'
-        or str(mv or '').strip().lower() == 'safe'
-    )
-    heading = i18n.t('decisions.held_ai_cleared_heading' if ai_cleared else 'decisions.held_heading')
+    inv_verdict = str(inv.get('verdict') or '').strip().lower()
+    mv_verdict = str(mv or '').strip().lower()
+    ai_cleared = inv_verdict == 'safe' or (not inv_verdict and mv_verdict == 'safe')
+    heading = i18n.t('decisions.held_ai_cleared_heading' if ai_cleared else 'decisions.held_heading', lang=lang)
     reason_txt = _contract_reason_label(raw_reason, lang=lang)
     trigger_items = [str(t).strip() for t in (triggers or ()) if str(t).strip()]
     trigger_html = ''
     if trigger_items:
         trigger_html = (
-            f'<p class="hold-trigger">{escape(i18n.t("decisions.held_rule_trigger"))} '
+            f'<p class="hold-trigger">{escape(i18n.t("decisions.held_rule_trigger", lang=lang))} '
             f'{escape("; ".join(trigger_items[:3]))}</p>'
         )
     html = (
