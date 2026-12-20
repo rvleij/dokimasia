@@ -53,11 +53,12 @@ MULTI_DOMAIN_MIGRATION = 'deploy/sql/003-multi-domain-trust-and-cname.sql'
 BEHAVIORAL_V2_MIGRATION = 'deploy/sql/004-behavioral-profiles-v2.sql'
 PORTAL_V2_MIGRATION = 'deploy/sql/005-portal-v2-observability.sql'
 INBOX_CATCHUP_MIGRATION = 'deploy/sql/006-inbox-catchup.sql'
+ATTACHMENT_ANCHOR_MIGRATION = 'deploy/sql/007-attachment-iban-anchor-candidates.sql'
 REVIEW_V3_MIGRATION = BASELINE_MIGRATION
 PROFILE_MANUAL_MIGRATION = BASELINE_MIGRATION
-PROFILE_ASSETS = [BASELINE_MIGRATION, TAXONOMY_MIGRATION, MULTI_DOMAIN_MIGRATION, BEHAVIORAL_V2_MIGRATION, PORTAL_V2_MIGRATION, INBOX_CATCHUP_MIGRATION]
+PROFILE_ASSETS = [BASELINE_MIGRATION, TAXONOMY_MIGRATION, MULTI_DOMAIN_MIGRATION, BEHAVIORAL_V2_MIGRATION, PORTAL_V2_MIGRATION, INBOX_CATCHUP_MIGRATION, ATTACHMENT_ANCHOR_MIGRATION]
 DAEMON += modules('review_feedback profile_observation profile_learning profile_actions profile_behavior tactic_memory rdap clawback public_intel tone conversation imap_context backfill passive_intel investigator investigator_worker web_verify a2a_client sent_watch catchup') + PROFILE_ASSETS + RELATION_CODE
-PORTAL_ASSETS = ['dokimasia/decision-confirm.js', BASELINE_MIGRATION, TAXONOMY_MIGRATION, MULTI_DOMAIN_MIGRATION, BEHAVIORAL_V2_MIGRATION, PORTAL_V2_MIGRATION, INBOX_CATCHUP_MIGRATION] + modules('profile_actions profile_observation portal_read portal_pages portal_assets cluster_status integrity') + RELATION_CODE
+PORTAL_ASSETS = ['dokimasia/decision-confirm.js', BASELINE_MIGRATION, TAXONOMY_MIGRATION, MULTI_DOMAIN_MIGRATION, BEHAVIORAL_V2_MIGRATION, PORTAL_V2_MIGRATION, INBOX_CATCHUP_MIGRATION, ATTACHMENT_ANCHOR_MIGRATION] + modules('profile_actions profile_observation portal_read portal_pages portal_assets cluster_status integrity') + RELATION_CODE
 PLUMBING = sorted(set(DAEMON + NOTIFY_MODULES + modules('ops auto_update decision_notices lane_source matrix_send silence cards card_server decision_access decisions decision_csrf decision_pages decision_read tier3_cards typed_feedback watchdog healthcheck integrity release_auth deployed relation_worker') + PORTAL_ASSETS + SCHEDULED + ['deploy/public-tactics.json', *TACTIC_PACKS] + ['scripts/'+n+'.py' for n in ('baseline_harvest','rebuild_derived')]))
 COMPONENTS = {
     'daemon': {'currency':'strict','files':sorted(set(DAEMON)),'entrypoints':['dokimasia/main.py', 'dokimasia/runner.py']},

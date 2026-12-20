@@ -2230,22 +2230,22 @@ class IbanVerifyPromptNudgeTests(unittest.TestCase):
             "accounts": [
                 {"iban": "nl91 abna 0417 1643 00"},  # anchored
                 {"iban": "   "},  # whitespace ignored
-                {"iban": "NL07RABO0304514454"},
+                {"iban": "NL02ABNA0123456789"},
             ],
             "unknown_accounts": [
-                {"iban": "DE89 3704 0044 0532 0130 00"},
-                "GB82 WEST 1234 5698 7654 32",
+                {"iban": "DE00 0000 0000 0000 0001"},
+                "GB00 TEST 1234 5698 7654 32",
                 "   ",
             ],
         }
-        got = investigator._collect_unverified_ibans(pay, bill_iban="FR1420041010050500013M02606")
+        got = investigator._collect_unverified_ibans(pay, bill_iban="NL20INGB0001234567")
         self.assertEqual(
             got,
             [
-                "DE89370400440532013000",
-                "FR1420041010050500013M02606",
-                "GB82WEST12345698765432",
-                "NL07RABO0304514454",
+                "DE000000000000000001",
+                "GB00TEST12345698765432",
+                "NL02ABNA0123456789",
+                "NL20INGB0001234567",
             ],
         )
         # Non-IBAN string is retained by _collect_unverified_ibans so verify_evidence_contract stays fail-closed.
@@ -2320,7 +2320,7 @@ class IbanVerifyPromptNudgeTests(unittest.TestCase):
         # Multiple IBANs (or 1 valid + 1 malformed) -> omitted
         pay_two = dict(
             pay_unanchored,
-            accounts=[{"iban": "NL91ABNA0417164300"}, {"iban": "NL07RABO0304514454"}],
+            accounts=[{"iban": "NL91ABNA0417164300"}, {"iban": "NL02ABNA0123456789"}],
         )
         self.assertNotIn("unverified_ibans", self._parse_dossier_payment(
             investigator.build_investigator_initial_prompt(**base_kw, payment=pay_two, web_verify_enabled=True)
@@ -2399,7 +2399,7 @@ class IbanVerifyPromptNudgeTests(unittest.TestCase):
             dict(ctx, payment=dict(pay, uncertain=True)),
             dict(ctx, signal_codes=["personal_domain_lookalike"]),
             dict(ctx, identity_ctx={"impersonation": True}),
-            dict(ctx, payment=dict(pay, accounts=[{"iban": "NL91ABNA0417164300"}, {"iban": "NL07RABO0304514454"}])),
+            dict(ctx, payment=dict(pay, accounts=[{"iban": "NL91ABNA0417164300"}, {"iban": "NL02ABNA0123456789"}])),
         ):
             belt_skip = investigator.ToolBelt(
                 store=None,
