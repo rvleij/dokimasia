@@ -216,7 +216,7 @@ def cleanup(conn, retention_days):
         return max(count, cur.rowcount)
 
 
-def main():
+def _purge():
     from .baseline import resolve_dsn
     with closing(psycopg2.connect(resolve_dsn() or '', connect_timeout=3,
                                   options='-c statement_timeout=10000')) as conn:
@@ -226,5 +226,15 @@ def main():
                     break
 
 
+def main():
+    try:
+        _purge()
+    except Exception:
+        # Ops captures both streams. Never print libpq errors or failed row detail.
+        print('telemetry_cleanup_failed', flush=True)
+        return 1
+    return 0
+
+
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())

@@ -3,9 +3,26 @@ from collections import defaultdict
 import re
 from urllib.parse import urlencode
 
+import psycopg2
 from psycopg2.extras import RealDictCursor
 
 from . import analysis_schema as schema, instance
+
+
+def _query(cur, sql, params):
+    """Treat unavailable or busy telemetry as missing without aborting the caller's transaction."""
+    cur.execute('SAVEPOINT analysis_read')
+    try:
+        cur.execute("SET LOCAL lock_timeout='100ms'")
+        cur.execute("SET LOCAL statement_timeout='2s'")
+        cur.execute(sql, params)
+        return cur.fetchall()
+    except psycopg2.Error:
+        return None
+    finally:
+        # This is read-only. Rolling back also restores caller-specific timeouts.
+        cur.execute('ROLLBACK TO SAVEPOINT analysis_read')
+        cur.execute('RELEASE SAVEPOINT analysis_read')
 
 
 def _days():
@@ -50,6 +67,9 @@ def _markdown(runs, partial):
             lines.append(f"| {offset} | {stage} | {_ms(event['duration_ms'])} | "
                          f"{outcome} | {' · '.join(details)} |")
             reason = event['metrics'].get('ocr_fail_reason')
+            for flag in ('qr_failed', 'links_failed'):
+                if event['metrics'].get(flag):
+                    failures.append(f'- Run {index}, {stage}: {flag}')
             if reason or outcome in _FAILURES:
                 failures.append(f'- Run {index}, {stage}: {reason or outcome}')
         if run['outcome'] in _FAILURES:
@@ -60,7 +80,7 @@ def _markdown(runs, partial):
     return '\n'.join(lines + (failures or ['None recorded.']))
 
 
-_FAILURES = schema.OCR_FAILURES | schema.codes('''error failed expired uncertain invalid truncated incomplete
+_FAILURES = schema.OCR_FAILURES | schema.codes('''error failed expired uncertain invalid truncated incomplete partial
     unsupported invalid_output sandbox_failed sandbox_unavailable extractor_unavailable budget_exceeded
     limit attachment_count_limit image_count_limit network_error unavailable ocr_timeout malformed_json
     message_unavailable encrypted''')
@@ -68,9 +88,8 @@ _FAILURES = schema.OCR_FAILURES | schema.codes('''error failed expired uncertain
 
 def history(cur, mailbox, validity, uid):
     """Call only after the parent mail/decision has passed the existing ACL and identity checks."""
-    from .portal_read import _safe_query
     days = _days()
-    rows = _safe_query(cur, '''SELECT ref, run_id, parent_id, started_at, duration_ms, kind, trigger_code,
+    rows = _query(cur, '''SELECT ref, run_id, parent_id, started_at, duration_ms, kind, trigger_code,
               outcome, version, partial, attempt FROM portal_analysis_runs
             WHERE mailbox=%s AND uidvalidity=%s AND uid=%s
               AND started_at >= now() - make_interval(days => %s)
@@ -93,7 +112,7 @@ def history(cur, mailbox, validity, uid):
             offset_ms=round((row['started_at'] - epoch).total_seconds() * 1000), events=[])
     if rows[0]['kind'] != 'initial':
         partial = True
-    events = _safe_query(cur, '''SELECT run_id,stage,outcome,duration_ms,offset_ms,metrics
+    events = _query(cur, '''SELECT run_id,stage,outcome,duration_ms,offset_ms,metrics
              FROM portal_analysis_events WHERE mailbox=%s AND run_id=ANY(%s::uuid[])
              ORDER BY started_at DESC, run_id, seq LIMIT 1025''', (mailbox, list(by_run)))
     if events is None or len(events) > 1024:
@@ -121,7 +140,7 @@ def history(cur, mailbox, validity, uid):
         for event in run['events']:
             if event['stage'] == 'ocr_page':
                 event['offset_ms'] = None
-    decisions = _safe_query(cur, '''SELECT occurred_at, choice, result FROM portal_analysis_decisions
+    decisions = _query(cur, '''SELECT occurred_at, choice, result FROM portal_analysis_decisions
              WHERE mailbox=%s AND ref=%s AND occurred_at >= %s
              ORDER BY occurred_at,seq LIMIT 65''', (mailbox, ref, epoch))
     if decisions is None or len(decisions) > 64:
@@ -141,7 +160,6 @@ def lookup(conn, labels, reference):
     match = re.fullmatch(r'(M-|#)?([1-9][0-9]{0,18})', reference.strip(), re.ASCII | re.I)
     if not match or not labels or (number := int(match[2])) > 2**63 - 1:
         return None
-    from .portal_read import _safe_query
     scope = instance.scope_addresses(labels)
     with conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
         cur.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
@@ -153,12 +171,12 @@ def lookup(conn, labels, reference):
                    JOIN portal_analysis_runs r ON r.mailbox=d.mailbox
                    AND d.source_id=r.uidvalidity::text||':'||r.uid::text
                    WHERE d.mailbox=ANY(%s) AND d.id=%s AND d.kind='mail' LIMIT 1'''
-        rows = _safe_query(cur, q, (scope, number))
+        rows = _query(cur, q, (scope, number))
         if not rows:
             return None
         box, uv, uid = (rows[0][key] for key in ('mailbox', 'uidvalidity', 'uid'))
         result = history(cur, box, uv, uid)
-        if result and _safe_query(cur, '''SELECT 1 FROM portal_mail_stream
+        if result and _query(cur, '''SELECT 1 FROM portal_mail_stream
                 WHERE mailbox=%s AND uidvalidity=%s AND uid=%s''', (box, uv, uid)):
             result['url'] = '/?' + urlencode(dict(weergave='mail', mailbox=instance.label_for_mailbox(box),
                                                    uv=uv, uid=uid))
@@ -166,15 +184,14 @@ def lookup(conn, labels, reference):
 
 
 def statistics(cur, scope):
-    from .portal_read import _safe_query
     days = min(30, _days())
     params = (scope, days)
-    counts = _safe_query(cur, """SELECT
+    counts = _query(cur, """SELECT
         count(*) FILTER (WHERE metrics->'ocr_attempted'='true') AS attempts,
         count(*) FILTER (WHERE metrics->'ocr_attempted'='true' AND NOT metrics ? 'ocr_fail_reason'
                           AND outcome IN ('ok','no_text')) AS successful,
         count(*) FILTER (WHERE metrics ? 'ocr_fail_reason') AS failures,
-        count(*) FILTER (WHERE metrics->>'ocr_fail_reason'='timeout') AS timeouts,
+        count(*) FILTER (WHERE metrics->>'ocr_fail_reason'='timeout' OR metrics->'ocr_timed_out'='true') AS timeouts,
         count(*) FILTER (WHERE stage='ocr_recheck' AND outcome <> 'skipped') AS rechecks
         FROM portal_analysis_events WHERE mailbox=ANY(%s)
           AND started_at >= now()-make_interval(days => %s) AND stage IN ('attachment','ocr_recheck')
@@ -182,19 +199,19 @@ def statistics(cur, scope):
     if not counts:
         return {}
     result = dict(counts[0], days=days, unsupported={}, timings={})
-    runs = _safe_query(cur, """SELECT count(*) FILTER (WHERE kind <> 'recovery' AND (attempt>1 OR trigger_code='retry')) AS retries,
+    runs = _query(cur, """SELECT count(*) FILTER (WHERE kind <> 'recovery' AND (attempt>1 OR trigger_code='retry')) AS retries,
         ceil(extract(epoch FROM now()-min(started_at))/86400)::int AS days
         FROM portal_analysis_runs WHERE mailbox=ANY(%s) AND started_at>=now()-make_interval(days=>%s)""", params)
     if runs:
         result.update(retries=runs[0]['retries'], days=max(0, min(days, runs[0]['days'] or 0)))
-    buckets = _safe_query(cur, """SELECT metrics->>'mime_bucket' AS bucket, count(*) AS n
+    buckets = _query(cur, """SELECT metrics->>'mime_bucket' AS bucket, count(*) AS n
         FROM portal_analysis_events WHERE mailbox=ANY(%s) AND started_at>=now()-make_interval(days=>%s)
         AND stage='attachment' AND outcome='unsupported' GROUP BY 1""", params)
     unsupported = defaultdict(int)
     for row in buckets or []:
         unsupported[schema.code(row['bucket'], schema.ENUMS['mime_bucket'])] += row['n']
     result['unsupported'] = dict(unsupported)
-    timings = _safe_query(cur, """SELECT label, percentile_disc(ARRAY[0.5,0.95]) WITHIN GROUP (ORDER BY ms) AS q
+    timings = _query(cur, """SELECT label, percentile_disc(ARRAY[0.5,0.95]) WITHIN GROUP (ORDER BY ms) AS q
         FROM portal_analysis_events CROSS JOIN LATERAL (VALUES
             (stage,duration_ms), ('lock_wait', CASE WHEN metrics->>'lock_wait_ms' ~ '^[0-9]{1,10}$' THEN (metrics->>'lock_wait_ms')::bigint END),
             ('sandbox', CASE WHEN metrics->>'exec_ms' ~ '^[0-9]{1,10}$' THEN (metrics->>'exec_ms')::bigint END)) t(label,ms)

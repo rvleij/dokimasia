@@ -53,6 +53,19 @@ class RecorderTests(unittest.TestCase):
         self.assertEqual(len(inner.events), 1)
         self.assertFalse(inner.partial)
 
+    def test_second_page_timeout_keeps_first_failure(self):
+        pages = [dict(page_no=n, render_ms=3, ocr_ms=4, outcome=reason, ocr_chars=0)
+                 for n, reason in enumerate(('render_err', 'timeout'), 1)]
+        with telemetry.capture() as events:
+            attachment_channel.report_attachment(1, 'pdf', 'timeout', 20, diagnostics={'pages': pages})
+        self.assertEqual(events[0]['metrics']['ocr_fail_reason'], 'render_err')
+        self.assertIs(events[0]['metrics']['ocr_timed_out'], True)
+
+    def test_cleanup_error_excludes_database_context(self):
+        with patch.object(telemetry, '_purge', side_effect=ValueError('PRIVATE')), patch('builtins.print') as output:
+            self.assertEqual(telemetry.main(), 1)
+        output.assert_called_once_with('telemetry_cleanup_failed', flush=True)
+
     def test_relation_state_changes_and_hourly_digest(self):
         state = {}
         def quiet(status, now, prev=0, rc=0):

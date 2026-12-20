@@ -193,6 +193,7 @@ def report_attachment(number, kind, status, duration_ms=0, *, diagnostics=None, 
             if 'pages' in diagnostics:
                 pages = diagnostics['pages']
                 metrics.update(ocr_attempted=bool(pages), ocr_pages=len(pages),
+                               ocr_timed_out=any(p['outcome'] == 'timeout' for p in pages),
                                ocr_ms=sum(p['ocr_ms'] for p in pages))
                 for page in pages:
                     if page['outcome'] in OCR_FAILURES:

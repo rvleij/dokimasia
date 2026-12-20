@@ -157,6 +157,16 @@ class AnalysisPgTests(DecisionFixture, unittest.TestCase):
         self.assertEqual(self.query('SELECT verdict FROM mail'), [('safe',)])
         self.assertEqual(self.query('SELECT count(*) FROM analysis_run'), [(0,)])
 
+    def test_busy_history_does_not_break_detail_or_change_caller_timeout(self):
+        self.record()
+        with closing(db()) as blocker, blocker, self.reader, self.reader.cursor(cursor_factory=RealDictCursor) as cur:
+            with blocker.cursor() as lock:
+                lock.execute('LOCK TABLE analysis_run IN ACCESS EXCLUSIVE MODE')
+            cur.execute("SET LOCAL lock_timeout='3s'")
+            self.assertIsNone(diagnostics.history(cur, MB, 17, 1))
+            cur.execute("SHOW lock_timeout")
+            self.assertEqual(cur.fetchone()['lock_timeout'], '3s')
+
     def test_ocr_statistics_are_mailbox_scoped(self):
         for mailbox, ms in ((MB, 50), (OTHER, 500)):
             with closing(db()) as conn, conn:
@@ -168,7 +178,7 @@ class AnalysisPgTests(DecisionFixture, unittest.TestCase):
             with telemetry.run(conn, MB, 17, 1, kind='investigation', trigger='retry', attempt=2) as run:
                 telemetry.event('ocr_recheck', 'ok', 120)
                 telemetry.event('attachment', 'timeout', 100, kind='pdf', ocr_attempted=True,
-                                ocr_fail_reason='timeout', attachment_no=1)
+                                ocr_fail_reason='render_err', ocr_timed_out=True, attachment_no=1)
                 telemetry.event('attachment', 'unsupported', 1, mime_bucket='archive', attachment_no=2)
                 run.finish('review')
         with self.reader, self.reader.cursor(cursor_factory=RealDictCursor) as cur:
