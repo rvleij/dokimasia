@@ -59,6 +59,52 @@ def is_payment_context(verdict, payment: dict | None = None) -> bool:
     )
 
 
+_PASSIVE_IBAN_CATEGORIES = frozenset({
+    "newsletter", "notification", "correspondence", "personal",
+    "work", "automated", "marketing", "other",
+})
+
+
+def is_passive_iban(verdict, payment: dict | None = None) -> bool:
+    """True when a single unquoted body IBAN appears in a non-bill, non-payment-ask message.
+
+    Examples: business signatures (Impressum), newsletters, promos, or autopay/prepaid receipts
+    where there is no existing anchor, no change, no uncertainty, no attachment IBAN, and no
+    invoice data or payment request. Never returns True when an existing anchor is present or
+    when payment.changed or payment.uncertain is True.
+    """
+    if verdict is None or not isinstance(payment, dict):
+        return False
+    if payment.get("changed") or payment.get("uncertain"):
+        return False
+    if payment.get("anchors") or payment.get("unknown_accounts"):
+        return False
+    if payment.get("has_invoice_data") is True:
+        return False
+    if str(payment.get("source") or "").strip().lower() != "received_body":
+        return False
+    accounts = payment.get("accounts") or ()
+    if len(accounts) != 1 or not isinstance(accounts[0], dict):
+        return False
+    if accounts[0].get("quoted") or str(accounts[0].get("source") or "received_body") != "received_body":
+        return False
+    iban = _norm_iban(accounts[0].get("iban"))
+    if not valid_iban(iban):
+        return False
+    cat = str(getattr(verdict, "category", "") or "").strip().lower()
+    if cat not in _PASSIVE_IBAN_CATEGORIES:
+        return False
+    pkind = str(getattr(verdict, "payment_kind", "none") or "none").strip().lower()
+    if pkind not in ("none", "autopay_or_prepaid"):
+        return False
+    asks = getattr(verdict, "asks_for", None) or {}
+    if asks.get("payment"):
+        return False
+    if has_invoice_data(getattr(verdict, "bill", None)):
+        return False
+    return True
+
+
 def normalise_bill(raw: dict) -> dict:
     out = {"payee": str(raw.get("payee", ""))[:80], "currency": "EUR", "due_date": "",
            "invoice_no": str(raw.get("invoice_no", ""))[:40], "iban": "", "amount_cents": None}

@@ -36,7 +36,7 @@ from typing import Any
 
 from psycopg2.extras import Json, RealDictCursor
 
-from . import actions, clawback, decision_trace, features, imap_context, investigator, pipeline_metrics, policy, telemetry
+from . import actions, bills, clawback, decision_trace, features, imap_context, investigator, pipeline_metrics, policy, telemetry
 from . import investigation_evidence as evidence
 from .classify import Verdict
 from .imap_client import Mailbox
@@ -1133,6 +1133,86 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
         iban_proof = (trace.get("tool_evidence") or {}).get("iban_website_proof")
 
         with _pg_tx(db), db.cursor() as cur:
+            # Context-Aware Smart IBAN: serialize on (mailbox, sender) and verify no conflicting
+            # anchor was inserted concurrently before committing trace/outbox. Never overwrites
+            # or appends a second IBAN, and fails closed if a different anchor already exists.
+            observed_iban = str(contract.get("observed_iban") or "").replace(" ", "").upper()
+            if (
+                outcome == "iban_verified_clear"
+                and str(contract.get("reason") or "") == "iban_context_logical_clear"
+                and observed_iban
+                and bills.valid_iban(observed_iban)
+            ):
+                from_addr_norm = str(facts.get("from_addr") or "").strip().lower()
+                if from_addr_norm:
+                    src_mid = message_id or f"uid:{uidvalidity}:{uid}"
+                    cur.execute("SELECT to_regclass('dokimasia.payment_anchors') IS NOT NULL AS ok")
+                    if _first_col(cur.fetchone()):
+                        cur.execute(
+                            "SELECT pg_advisory_xact_lock(hashtext(%s))",
+                            (f"{mailbox}|{from_addr_norm}",),
+                        )
+                        cur.execute(
+                            "SELECT iban FROM dokimasia.payment_anchors "
+                            "WHERE mailbox = %s AND lower(from_addr) = lower(%s)",
+                            (mailbox, from_addr_norm),
+                        )
+                        existing_ibans = {
+                            "".join(str(_first_col(r) or "").split()).upper()
+                            for r in cur.fetchall()
+                            if _first_col(r)
+                        }
+                        if existing_ibans and observed_iban not in existing_ibans:
+                            p1_lvl = max(1, min(3, int(job["phase1_level"] or 1)))
+                            p1_act, p1_col = investigator.LEVEL_ACTION_COLOUR[p1_lvl]
+                            outcome = "keep_human"
+                            contract = {
+                                **contract,
+                                "outcome": "keep_human",
+                                "reason": "payment_anchor_changed",
+                                "blocked_reason": "payment_anchor_changed",
+                                "target_level": p1_lvl,
+                                "target_action": p1_act,
+                                "target_colour": p1_col,
+                            }
+                        elif not existing_ibans:
+                            cur.execute(
+                                """INSERT INTO dokimasia.payment_anchors
+                                    (mailbox, from_addr, iban, verified_by, source_message_id, verified_at)
+                                VALUES (%s, %s, %s, 'observed:investigator_context', %s, %s)
+                                ON CONFLICT (mailbox, from_addr, iban) DO NOTHING""",
+                                (
+                                    mailbox,
+                                    from_addr_norm,
+                                    observed_iban,
+                                    src_mid,
+                                    time.time(),
+                                ),
+                            )
+                    elif store is not None and hasattr(store, "record_observed_first_iban_anchor"):
+                        existing = [
+                            "".join(str(a.get("iban") or "").split()).upper()
+                            for a in store.payment_anchors(from_addr_norm)
+                            if isinstance(a, dict) and a.get("iban")
+                        ]
+                        if existing and observed_iban not in existing:
+                            p1_lvl = max(1, min(3, int(job["phase1_level"] or 1)))
+                            p1_act, p1_col = investigator.LEVEL_ACTION_COLOUR[p1_lvl]
+                            outcome = "keep_human"
+                            contract = {
+                                **contract,
+                                "outcome": "keep_human",
+                                "reason": "payment_anchor_changed",
+                                "blocked_reason": "payment_anchor_changed",
+                                "target_level": p1_lvl,
+                                "target_action": p1_act,
+                                "target_colour": p1_col,
+                            }
+                        elif not existing:
+                            store.record_observed_first_iban_anchor(
+                                from_addr_norm, observed_iban, source_message_id=src_mid,
+                            )
+
             cur.execute(
                 """INSERT INTO dokimasia.investigator_trace
                     (job_id, mailbox, verdict, confidence, pivot_detected,

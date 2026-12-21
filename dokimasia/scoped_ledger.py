@@ -339,7 +339,36 @@ class ScopedLedger:
         self._write('INSERT INTO payment_anchors(mailbox,from_addr,iban,verified_by,source_message_id,verified_at) VALUES(?,?,?,?,?,?) ON CONFLICT(mailbox,from_addr,iban) DO UPDATE SET verified_by=excluded.verified_by,source_message_id=excluded.source_message_id,verified_at=excluded.verified_at',(self._scope(),from_addr,iban,verified_by,source_message_id,time.time()))
 
     def payment_anchors(self, from_addr):
-        return self._rows('SELECT * FROM payment_anchors WHERE mailbox=? AND from_addr=?',(self._scope(),from_addr))
+        return self._rows('SELECT * FROM payment_anchors WHERE mailbox=? AND lower(from_addr)=lower(?)',(self._scope(),from_addr))
+
+    def record_observed_first_iban_anchor(self, from_addr, iban, *, source_message_id, verified_by='observed:investigator_context'):
+        """Atomically record a first-time IBAN baseline ONLY when this sender has zero existing anchors.
+
+        Never overwrites or appends alongside an existing verified or observed anchor.
+        Returns True if a new first-IBAN baseline was inserted, False if an anchor already existed.
+        """
+        from .bills import valid_iban
+        sender = str(from_addr or '').strip().lower()
+        iban_norm = str(iban or '').replace(' ', '').upper()
+        mid = str(source_message_id or '').strip()
+        prov = str(verified_by or '').strip()
+        if not sender or not mid or not prov or not valid_iban(iban_norm):
+            raise ValueError('observed anchor requires sender, valid IBAN, provenance, and source_message_id')
+        scope = self._scope()
+        existing = self._rows(
+            'SELECT 1 AS ok FROM payment_anchors WHERE mailbox=? AND lower(from_addr)=lower(?) LIMIT 1',
+            (scope, sender),
+        )
+        if existing:
+            return False
+        self._write(
+            'INSERT INTO payment_anchors(mailbox,from_addr,iban,verified_by,source_message_id,verified_at) '
+            'SELECT ?,?,?,?,?,? WHERE NOT EXISTS ('
+            'SELECT 1 FROM payment_anchors WHERE mailbox=? AND lower(from_addr)=lower(?)'
+            ')',
+            (scope, sender, iban_norm, prov, mid, time.time(), scope, sender),
+        )
+        return True
 
     def _has_table(self, table_name: str) -> bool:
         try:
