@@ -128,6 +128,24 @@ class PreheaderHiddenHtmlTests(unittest.TestCase):
         )
         self.assertTrue(features.detect_hidden_content(_html_msg(html_short_vis))["hidden_text"])
 
+        # 5. opacity:0 (not display:none) -> stays flagged
+        html_opacity = (
+            "<html><body>"
+            f'<div style="opacity:0;">{clean_235}</div>'
+            f"{VISIBLE_BODY}"
+            "</body></html>"
+        )
+        self.assertTrue(features.detect_hidden_content(_html_msg(html_opacity))["hidden_text"])
+
+        # 6. Small count (<8) of Cf/ZWSP chars inside display:none preheader -> stays flagged
+        html_zw = (
+            "<html><body>"
+            f'<div style="display:none;">\u200b\u200b{clean_235}</div>'
+            f"{VISIBLE_BODY}"
+            "</body></html>"
+        )
+        self.assertTrue(features.detect_hidden_content(_html_msg(html_zw))["hidden_text"])
+
 
 if __name__ == "__main__":
     unittest.main()

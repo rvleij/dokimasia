@@ -98,6 +98,9 @@ class QuotaConservationTests(unittest.TestCase):
             ct_calls["n"] += 1
             raise AssertionError("live CT transport must not be called in cache_only mode")
 
+        def fail_dns(name, rdtype):
+            raise AssertionError("live DNS query must not be called in cache_only mode")
+
         r_rdap = rdap.lookup_domain_age(None, "example-vendor.com", transport=fail_rdap, cache_only=True)
         self.assertEqual(r_rdap["reason"], "cache_only_budget_conserved")
         self.assertIsNone(r_rdap["age_days"])
@@ -106,6 +109,7 @@ class QuotaConservationTests(unittest.TestCase):
         bundle = passive_intel.lookup_domain_bundle(
             None,
             "example-vendor.com",
+            dns_query=fail_dns,
             rdap_transport=fail_rdap,
             ct_transport=fail_ct,
             cache_only=True,

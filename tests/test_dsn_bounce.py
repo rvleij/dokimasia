@@ -148,6 +148,41 @@ class DsnBounceHandlingTests(unittest.TestCase):
             self.assertFalse(sig.get("structural_dsn", False))
             self.assertFalse(sig.get("dsn_outer_clean", False))
 
+    def test_forged_dsn_with_same_domain_outer_phishing_link_is_not_clean_and_quarantines(self):
+        raw = _make_dsn(
+            outer_from="IT Helpdesk <noreply@evil-phish.example>",
+            outer_body="Your mailbox is full. Sign in immediately: https://evil-phish.example/login\n",
+            auth=f"{EDGE}; spf=pass; dkim=pass; dmarc=pass header.from=evil-phish.example",
+        )
+        msg = features.parse_message(raw)
+        sig = signals.rule_signals(msg, authserv=EDGE)
+        self.assertTrue(sig["structural_dsn"])
+        self.assertFalse(sig["dsn_outer_clean"])
+        dec = policy.decide(classify.Verdict(verdict="phishing", confidence=0.99, category="other"), sig)
+        self.assertEqual(dec.action, "flag_and_move")
+        up_action, _, _ = investigator.upgrade_action(2, 3, signals=sig, payment={})
+        self.assertEqual(up_action, "move_review")
+
+    def test_forged_dsn_without_encapsulated_original_message_is_not_clean(self):
+        raw = (
+            b"Return-Path: <>\r\n"
+            b"From: IT Helpdesk <noreply@evil-phish.example>\r\n"
+            b"To: alice@example.org\r\n"
+            b"Subject: Delivery failure notice\r\n"
+            b"Message-ID: <dsn-no-encap@evil-phish.example>\r\n"
+            b"MIME-Version: 1.0\r\n"
+            b'Content-Type: multipart/report; report-type=delivery-status; boundary="B"\r\n\r\n'
+            b"--B\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n"
+            b"Please reply with your password to restore delivery.\r\n"
+            b"--B\r\nContent-Type: message/delivery-status\r\n\r\n"
+            b"Action: failed\r\nStatus: 5.1.1\r\n"
+            b"--B--\r\n"
+        )
+        msg = features.parse_message(raw)
+        sig = signals.rule_signals(msg, authserv=EDGE)
+        self.assertTrue(sig["structural_dsn"])
+        self.assertFalse(sig["dsn_outer_clean"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1610,7 +1610,7 @@ def upgrade_action(
     # brand_mismatch is the deterministic display-name/domain comparison.
     # ai_brand_domain_mismatch is a separate model judgment.
     if codes & {"own_address_spoof", "brand_dmarc_fail", "brand_mismatch", "lookalike_domain",
-                "personal_display_impersonation", "personal_domain_lookalike"}:
+                "lookalike_domain_soft", "personal_display_impersonation", "personal_domain_lookalike"}:
         return "move_review", "red", "impersonation"
     if codes & {"link_text_mismatch", "qr_lookalike_domain", "ocr_lookalike_domain"}:
         return "move_review", "red", "deceptive_link"

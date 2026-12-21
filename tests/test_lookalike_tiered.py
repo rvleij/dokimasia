@@ -189,6 +189,28 @@ class LookalikeTwoTierTests(unittest.TestCase):
             [],
         )
 
+        # 6. Investigator upgrade_action treats lookalike_domain_soft as impersonation corroboration
+        up_action, up_colour, up_basis = investigator.upgrade_action(
+            1, 3, signals=base_sig, payment={},
+        )
+        self.assertEqual((up_action, up_colour, up_basis), ("move_review", "red", "impersonation"))
+
+    def test_single_letter_hyphenated_brand_spoofs_and_dist1_after_dist2_stay_hard(self):
+        brands = {**BRANDS, "PayPal": ("paypal.com",)}
+        for dom in ("e-paypal.com", "paypal-x.com", "m-google.com", "e-postnl.nl"):
+            with self.subTest(domain=dom):
+                sig = signals.rule_signals(_mail(domain=dom), authserv=EDGE, brand_domains=brands)
+                self.assertEqual(sig["floor"], "suspicious")
+                self.assertTrue(sig["hard"])
+                self.assertIn("lookalike_domain", sig["signal_codes"])
+                self.assertNotIn("lookalike_domain_soft", sig["signal_codes"])
+
+        # Multi-brand ordering: a dist1 match later in brand_domains must win over an earlier dist2 match
+        self.assertEqual(
+            signals.lookalike_detail("abcehx.example", ("abcdnx.example", "abcegx.example")),
+            ("abcegx.example", "dist1"),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

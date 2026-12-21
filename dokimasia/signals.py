@@ -158,6 +158,7 @@ def lookalike_detail(
     label = host.split(".")[0]
     flabel = _fold(label)
     tokens = {_fold(t) for t in _label_tokens(label)}
+    first_dist2: str | None = None
     for brand in brand_domains:
         blabel = brand.split(".")[0]
         fblabel = _fold(blabel)
@@ -167,14 +168,21 @@ def lookalike_detail(
             return brand, "exact_sld"
         min_len = min(len(label), len(blabel))
         max_len = max(len(label), len(blabel))
+        dist: int | None = None
         if min_len >= 4:
             dist = levenshtein(label, blabel)
             if dist == 1:
                 return brand, "dist1"
-            if dist == 2 and (min_len >= 6 if personal_vendor else (min_len >= 5 and max_len >= 6)):
-                return brand, "dist2"
         if (not personal_vendor or len(fblabel) >= 4) and fblabel in tokens:
             return brand, "token"
+        if (
+            first_dist2 is None
+            and dist == 2
+            and (min_len >= 6 if personal_vendor else (min_len >= 5 and max_len >= 6))
+        ):
+            first_dist2 = brand
+    if first_dist2 is not None:
+        return first_dist2, "dist2"
     return None
 
 
@@ -1650,19 +1658,23 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
     def _att_host_suppressed_reason(h_clean: str, h_reg: str) -> str:
         if not att_sender_auth_ok or not h_reg:
             return ""
+        h_ascii = ascii_host(h_clean)
         if (
-            "xn--" in h_clean
+            not h_clean.isascii()
+            or h_ascii is None
+            or "xn--" in h_clean
+            or "xn--" in h_ascii
             or h_reg in SHORTENERS
             or h_clean in SHORTENERS
-            or abused_saas_hosts([h_clean], extra_domains=extra_saas_domains or ())
-            or lookalike(h_clean, tuple(brand_domains))
+            or abused_saas_hosts([h_ascii], extra_domains=extra_saas_domains or ())
+            or lookalike(h_ascii, tuple(brand_domains))
         ):
             return ""
-        if sender_owners and len(sender_owners) == 1 and brand_owners(h_clean, ownership_sets) == sender_owners:
+        if sender_owners and len(sender_owners) == 1 and brand_owners(h_ascii, ownership_sets) == sender_owners:
             return "same_brand"
-        if (sender_reg, h_clean) in trusted_lh_set or (sender_reg, h_reg) in trusted_sister_set:
+        if (sender_reg, h_ascii) in trusted_lh_set or (sender_reg, h_reg) in trusted_sister_set:
             return "trusted_sister_domain"
-        if h_reg in known_att_link_doms or h_clean in known_att_link_doms:
+        if h_reg in known_att_link_doms or h_ascii in known_att_link_doms:
             return "known_hosts"
         return ""
 
@@ -1928,19 +1940,14 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
     if is_dsn:
         result["structural_dsn"] = True
         outer_links = extract_links(msg, max_links, include_plain=True, skip_dsn_encapsulated=True)
-        outer_risky_links = [
-            h for link in outer_links
-            if (h := safe_url_hostname(link["href"]))
-            and (
-                registrable_domain(h) != facts["registrable_domain"]
-                or registrable_domain(h) in SHORTENERS
-                or "xn--" in h
-            )
-        ]
         result["dsn_outer_clean"] = bool(
-            not hard_hits
-            and not outer_risky_links
-            and not qr_hosts_external
+            dsn_info.get("has_encapsulated_orig")
+            and not hard_hits
+            and not outer_links
+            and not qr_hosts
+            and not att_link_hosts_ext
+            and not att_link_hosts_first_party
+            and not ocr_hosts_external
             and not att_active
             and not saas_novel
             and not (isinstance(hidden_content, Mapping) and hidden_content.get("prompt_injection"))

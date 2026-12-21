@@ -1425,17 +1425,76 @@ _URL_TRAILING_ENTITY_RE = re.compile(
     r"(?:&(?:gt|lt|quot|apos);|&#(?:93|41|125|62|34|39);|&#x(?:5d|29|7d|3e|22|27);)\Z",
     re.I,
 )
-_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
-_HTML_STYLE_SCRIPT_RE = re.compile(r"<(script|style)\b[^>]*>.*?</\1\s*>", re.I | re.S)
+_QUOTED_HREF_RE = re.compile(r"""\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')""", re.I)
 
 
-def _strip_non_visible_anchor_markup(html: str) -> str:
-    """Strip HTML comments and script/style blocks before matching visible anchor tags.
+class _AnchorLinkParser(HTMLParser):
+    """HTML5-aware anchor extractor that ignores comments and script/style RAWTEXT.
 
-    detect_hidden_content() still scans the raw HTML independently for prompt injection.
+    Uses stdlib `HTMLParser` tokenization so attribute values like `<img alt="<!--">`
+    or `<style><!--</style>` RAWTEXT sequences cannot hide visible `<a>` tags, while
+    retaining exact quoted raw `href` values for downstream tracker-coverage parity.
     """
-    cleaned = _HTML_COMMENT_RE.sub("", html)
-    return _HTML_STYLE_SCRIPT_RE.sub("", cleaned)
+
+    SKIP = frozenset({"script", "style"})
+
+    def __init__(self, *, max_candidates: int):
+        super().__init__(convert_charrefs=True)
+        self._max_candidates = max(0, int(max_candidates))
+        self._skip_depth = 0
+        self._cur_href: str | None = None
+        self._cur_text: list[str] = []
+        self.anchors: list[tuple[str, str]] = []
+        self.truncated = False
+
+    def _flush_anchor(self) -> None:
+        if self._cur_href is None:
+            return
+        href = self._cur_href
+        text = "".join(self._cur_text).strip()
+        self._cur_href = None
+        self._cur_text = []
+        self.anchors.append((href, text))
+
+    def handle_starttag(self, tag, attrs):
+        if self.truncated:
+            return
+        tag_l = (tag or "").lower()
+        if tag_l in self.SKIP:
+            self._skip_depth += 1
+            return
+        if self._skip_depth > 0:
+            return
+        if tag_l == "a":
+            self._flush_anchor()
+            raw_tag = self.get_starttag_text() or ""
+            m = _QUOTED_HREF_RE.search(raw_tag)
+            if not m:
+                return
+            if len(self.anchors) >= self._max_candidates:
+                self.truncated = True
+                return
+            raw_href = (m.group(1) if m.group(1) is not None else (m.group(2) or "")).strip()
+            self._cur_href = raw_href
+            self._cur_text = []
+
+    def handle_endtag(self, tag):
+        tag_l = (tag or "").lower()
+        if tag_l in self.SKIP:
+            if self._skip_depth > 0:
+                self._skip_depth -= 1
+            return
+        if tag_l == "a" and self._skip_depth == 0:
+            self._flush_anchor()
+
+    def handle_data(self, data):
+        if self._skip_depth > 0 or self._cur_href is None or not data:
+            return
+        self._cur_text.append(data)
+
+    def close(self):
+        super().close()
+        self._flush_anchor()
 
 
 def clean_extracted_url(raw: str) -> str:
@@ -1525,8 +1584,6 @@ def extract_links(
     skip_dsn_encapsulated: bool = False,
 ) -> list[dict]:
     """[{href, anchor}] — HTML anchors are extracted first so plain URLs never shadow anchor mismatches."""
-    from html import unescape as _html_unescape
-
     found: list[dict] = []
     seen: set[str] = set()
     leaves = list(_iter_content_leaf_parts(msg, include_dsn_encapsulated=not skip_dsn_encapsulated))
@@ -1537,22 +1594,26 @@ def extract_links(
         html = _decode_text_part(part)
         if not html:
             continue
-        visible_html = _strip_non_visible_anchor_markup(html)
-        for match in re.finditer(r'<a[^>]+href=["\']([^"\']+)["\'][^>]*>(.*?)</a>',
-                                       visible_html, re.I | re.S):
+        parser = _AnchorLinkParser(max_candidates=remaining)
+        try:
+            parser.feed(html)
+            parser.close()
+        except Exception:
+            pass
+        for href, text in parser.anchors:
             remaining -= 1
             if remaining < 0:
                 _note_soft_limit("url_count")
                 return found
-            href, anchor = match.groups()
-            href = href.strip()
             if not href.lower().startswith(("http://", "https://")) or href in seen:
                 continue
             seen.add(href)
-            text = _html_unescape(re.sub(r"<[^>]+>", "", anchor)).strip()
             found.append({"href": href, "anchor": text[:120]})
             if len(found) >= max_links:
                 return found
+        if parser.truncated:
+            _note_soft_limit("url_count")
+            return found
     if not include_plain:
         return found
     for part in leaves:
@@ -1866,6 +1927,7 @@ class _HiddenHTMLParser(HTMLParser):
     def _flush_hidden(self) -> None:
         if self._hidden_buf is not None:
             raw_block = "".join(self._hidden_buf)
+            has_cf = any(unicodedata.category(c) == "Cf" for c in raw_block)
             cleaned = _ZERO_WIDTH_RE.sub("", raw_block)
             cleaned = re.sub(r"\s+", " ", cleaned).strip()
             if cleaned:
@@ -1874,6 +1936,7 @@ class _HiddenHTMLParser(HTMLParser):
                     "leading": self._hidden_leading,
                     "display_none": self._hidden_display_none,
                     "has_link": self._hidden_has_link,
+                    "has_cf": has_cf,
                 })
             self._hidden_buf = None
             self._hidden_leading = False
@@ -1926,12 +1989,14 @@ class _HiddenHTMLParser(HTMLParser):
         hard_hidden, vis_hidden, fs_hidden, bg_non_white, white_text = _next_css_visibility_state(
             attrs_dict, p_hard, p_vis, p_fs, p_bg, p_white,
         )
+        decls_now = _parse_inline_style(attrs_dict.get("style", ""))
+        explicit_display_none = decls_now.get("display") == "none"
         is_hidden = hard_hidden or vis_hidden or fs_hidden or (white_text and not bg_non_white)
         if len(self._stack) >= MAX_HTML_DEPTH:
             _note_soft_limit("html_depth")
         else:
             self._stack.append((tag_l, in_skip, hard_hidden, vis_hidden, fs_hidden, bg_non_white, white_text, is_hidden))
-            self._sync_hidden_transition(was_hidden, is_hidden, in_skip, display_none=hard_hidden)
+            self._sync_hidden_transition(was_hidden, is_hidden, in_skip, display_none=explicit_display_none)
         if self._is_active_hidden() and tag_l == "a" and attrs_dict.get("href"):
             self._hidden_has_link = True
         if not in_skip and tag_l in {"p", "div", "tr", "li"}:
@@ -2122,6 +2187,7 @@ def detect_hidden_content(msg: EmailMessage) -> dict:
             meta.get("leading")
             and meta.get("display_none")
             and not meta.get("has_link")
+            and not meta.get("has_cf")
             and len(blk) <= 260
             and len(visible_html_clean) >= max(120, len(blk))
             and not _PREHEADER_SENSITIVE_RE.search(blk)

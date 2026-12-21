@@ -103,6 +103,33 @@ class StrictDmarcEnforcementTests(unittest.TestCase):
         )
         self.assertEqual(res_local["outcome"], "soft_clear")
 
+    def test_imap_context_verify_sent_solicitation_proof_rejects_dmarc_fail(self):
+        from dokimasia import imap_context
+
+        thread_msgs = [{
+            "direction": "sent",
+            "message_id": "<sent-1@example.org>",
+            "to_addrs": ["info@vendor.example"],
+            "cc_addrs": [],
+            "date": "2026-12-01",
+        }]
+        facts = {"from_addr": "info@vendor.example", "from_domain": "vendor.example"}
+        res_fail = imap_context._compute_sent_solicitation_proof(
+            thread_msgs,
+            ["<sent-1@example.org>"],
+            facts,
+            auth={"spf": "fail", "dkim": "pass", "dmarc": "fail"},
+        )
+        self.assertFalse(res_fail["verified"])
+
+        res_pass = imap_context._compute_sent_solicitation_proof(
+            thread_msgs,
+            ["<sent-1@example.org>"],
+            facts,
+            auth={"spf": "pass", "dkim": "pass", "dmarc": "pass"},
+        )
+        self.assertTrue(res_pass["verified"])
+
 
 if __name__ == "__main__":
     unittest.main()

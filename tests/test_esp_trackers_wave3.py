@@ -180,6 +180,51 @@ class EspTrackersWave3Tests(unittest.TestCase):
                 body="Spring promo.",
             )
         )
+        # Adversarial: schemeless redirect parameter on ESP wrapper rejected
+        bad_redirect = [
+            {"href": "https://acme.acemlna.com/lt.php?redirect=evil.example", "anchor": "Offer"},
+        ]
+        self.assertFalse(
+            escalation.routine_newsletter_paid_service(
+                signals=base_signals,
+                verdict=verdict,
+                payment={},
+                relation=rel,
+                links=bad_redirect,
+                body="Spring promo.",
+            )
+        )
+
+    def test_html_comment_and_style_smuggling_cannot_hide_visible_phishing_links(self):
+        smuggling_payloads = (
+            (
+                "attr_comment_smuggling",
+                '<html><body><img alt="<!--"><a href="https://evil.example/phish">'
+                'https://bank.example/login</a><img alt="-->"></body></html>',
+            ),
+            (
+                "style_rawtext_comment_smuggling",
+                '<html><body><style><!--</style><a href="https://evil.example/phish">'
+                'https://bank.example/login</a><style>--></style></body></html>',
+            ),
+            (
+                "attr_style_smuggling",
+                '<html><body><img alt="<style>"><a href="https://evil.example/phish">'
+                'https://bank.example/login</a><img alt="</style>"></body></html>',
+            ),
+        )
+        for name, html_body in smuggling_payloads:
+            with self.subTest(payload=name):
+                msg = _html_mail(sender="alerts@sender.example", html_body=html_body)
+                links = features.extract_links(msg, include_plain=True)
+                self.assertEqual(
+                    links,
+                    [{"href": "https://evil.example/phish", "anchor": "https://bank.example/login"}],
+                )
+                sig = signals.rule_signals(msg, authserv=EDGE)
+                self.assertEqual(sig["floor"], "suspicious")
+                self.assertTrue(sig["hard"])
+                self.assertIn("link_text_mismatch", sig["signal_codes"])
 
 
 if __name__ == "__main__":

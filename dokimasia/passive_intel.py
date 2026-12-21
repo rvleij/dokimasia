@@ -673,13 +673,14 @@ def lookup_domain_bundle(store, domain: str, *, dns_query=None, ct_transport=Non
     has_pg = db is not None and bool(getattr(store, "dsn", None))
 
     if not has_pg:
-        dns_res = (
-            _strip_dns_bundle(dns_mail_posture(dom, dns_query=dns_query))
-            if dns_query is not None else empty_dns
-        )
         if cache_only:
+            dns_res = empty_dns
             ct_res = {**empty_ct, "reason": "cache_only_budget_conserved"}
         else:
+            dns_res = (
+                _strip_dns_bundle(dns_mail_posture(dom, dns_query=dns_query))
+                if dns_query is not None else empty_dns
+            )
             ct_res = (
                 _strip_ct_bundle(fetch_ct_first_seen(dom, transport=ct_transport, now=now_dt))
                 if ct_transport is not None else empty_ct
@@ -818,8 +819,11 @@ def lookup_domain_bundle(store, domain: str, *, dns_query=None, ct_transport=Non
         }
 
     # Step 2: Live lookups outside the PG transaction.
-    dns_full = dns_mail_posture(dom, dns_query=dns_query)
-    dns_res = _strip_dns_bundle(dns_full)
+    if cache_only or ct_budget_conserved:
+        dns_res = empty_dns
+    else:
+        dns_full = dns_mail_posture(dom, dns_query=dns_query)
+        dns_res = _strip_dns_bundle(dns_full)
 
     if ct_quota_ok:
         ct_full = fetch_ct_first_seen(dom, transport=ct_transport, now=now_dt)

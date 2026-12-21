@@ -479,6 +479,7 @@ def routine_newsletter_paid_service(*, signals: dict, verdict,
     if not established:
         return False
 
+    from urllib.parse import unquote as _url_unquote
     from . import fp_domains
     from .signals import unwrapped_destinations
 
@@ -489,10 +490,20 @@ def routine_newsletter_paid_service(*, signals: dict, verdict,
             return False
         if (parsed_url.netloc or "").lower() != host_l:
             return False
+        if any(c.isspace() or c in "@\\" for c in norm_href):
+            return False
         # Any exposed redirect destination must belong to the sender's own tenant.
         embedded = unwrapped_destinations(norm_href, limit=None, mixed_case=True)
         if any(tenant_domain(h) != own_td for h in embedded):
             return False
+        # Reject ambiguous schemeless redirect parameters (mirroring _tracker_decision)
+        # unless every unwrapped destination already matched own_td above.
+        if not embedded:
+            tail = norm_href.split("://", 1)[-1][len(host_l):]
+            for _ in range(2):
+                tail = _url_unquote(tail)
+            if re.search(r"//|[:\\%#]|(?:^|[?&])(?:url|target|dest|redirect|next|return)=", tail, re.I):
+                return False
         if parsed_url.path in fp_domains.LEGACY_CLICK_PATHS.get(td_l, ()):
             return True
         for path in (
