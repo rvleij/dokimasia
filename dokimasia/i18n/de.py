@@ -601,6 +601,11 @@ STRINGS = {
         "passive_domain_aged_corroboration": "Passive Belege bestätigten das Alter der Domain",
         "sent_solicitation_proof": "Frühere gesendete Korrespondenz stützte diese Anfrage",
         "ai_lowering_allowed": "Modellempfehlung erfüllte die Regeln zur Warnungsabsenkung",
+        "grounded_ai_clear": "Ermittler gab die weiche Warnung ohne Sicherheitsblockaden frei",
+        "dmarc_failed": "DMARC-Authentifizierung fehlgeschlagen",
+        "reply_redirect_sensitive_ask": "Antwortumleitung an Webmail kombiniert mit sensibler Anfrage",
+        "off_channel_sensitive_ask": "Kanalwechsel-Anfrage kombiniert mit sensibler Anfrage",
+        "unverified_auth_payment": "Zahlungsanfrage ohne bestätigte Absenderauthentifizierung",
         "move_failed": "Verschieben im Postfach fehlgeschlagen",
         "checked_imap_error": "IMAP-Fehler beim Markieren als geprüft",
         "imap_error": "IMAP-Fehler",
@@ -794,6 +799,7 @@ STRINGS = {
         "org_baseline": "bisherige Korrespondenz mit der Organisation",
         "aged_domain": "Prüfung der etablierten Domain",
         "ai_lowering": "Freigabeprüfung anhand der Zweitmeinung",
+        "grounded_ai": "Kontextprüfung durch den Ermittler",
     },
     "DIAGNOSTICS_EVIDENCE_STATES": {
         "evaluated": "geprüft, Belege reichen nicht aus",
@@ -1556,6 +1562,10 @@ STRINGS = {
         "iban_uncertain": "Das Zahlungskonto ist nicht eindeutig.",
         "iban_proof_mismatch": "Die Website-Belege decken nicht alle ungeprüften Zahlungskonten ab.",
         "low_confidence": "Die Zweitmeinung erreichte nicht die für eine Freigabe erforderliche Sicherheit.",
+        "dmarc_failed": "Die DMARC-Authentifizierung ist für diesen Absender fehlgeschlagen.",
+        "reply_redirect_sensitive_ask": "Die Nachricht leitet Antworten an Webmail um und fordert zugleich sensible Daten oder eine Zahlung an.",
+        "off_channel_sensitive_ask": "Die Nachricht bittet um einen Kanalwechsel in Verbindung mit einer sensiblen Anfrage.",
+        "unverified_auth_payment": "Dieser Zahlungs- oder Rechnungsanfrage fehlte eine bestätigte Absenderauthentifizierung.",
     },
     "CONTRACT_REASONS": {
         "unverified_or_changed_iban": "Eine nicht verifizierte IBAN wurde gefunden — sie stimmt mit keinem gespeicherten Zahlungsanker überein und wurde nicht auf der Website des Absenders bestätigt.",
@@ -1581,6 +1591,7 @@ STRINGS = {
         "org_baseline_corroboration": "Die bisherige Korrespondenz mit der Organisation bestätigte den Absender.",
         "passive_domain_aged_corroboration": "Passive Domaindaten bestätigten die etablierte Absenderdomain.",
         "ai_lowering_allowed": "Die Zweitmeinung erfüllte die Anforderungen für die automatische Freigabe.",
+        "grounded_ai_clear": "Der Ermittler gab die Warnung mit hoher Sicherheit und ohne Sicherheitsblockaden frei.",
         "no_deterministic_lowering_contract": "Keine automatische Freigaberegel wurde durch die vorhandenen Belege erfüllt.",
     },
     "IBAN_RECEIPT_STATUS_META": {

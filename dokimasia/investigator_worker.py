@@ -2057,6 +2057,62 @@ def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
                 decision_trace.transition("investigation_effect", "checked_imap_error", level=0)
                 checked_detail = f"checked_imap_error:{type(exc).__name__}"
                 effects.append("imap_error")
+        elif (
+            phase1_level >= 2
+            and not hold_alert
+            and getattr(cfg.actions, "mode", "dark") != "dark"
+            and not catchup_observe_only
+            and box is not None
+        ):
+            # When Stage 1 immediately placed an owned orange warning (level 2, not held)
+            # and Stage 2 cleared it, remove only the Dokimasia-owned warning without setting Checked.
+            try:
+                block = _profile_imap_blocked_reason(db, mailbox, cfg, from_addr, expected_mid)
+                if block:
+                    effects.append("profile_restricted")
+                    decision_trace.transition("investigation_effect", block, action="none", level=0)
+                else:
+                    uv = box.select("INBOX", readonly=False)
+                    if uv and uidvalidity and int(uv) != int(uidvalidity):
+                        effects.append("identity_mismatch")
+                        decision_trace.transition("investigation_effect", "uidvalidity_mismatch", action="none", level=0)
+                    else:
+                        state = _peek_inbox_state(box, uid)
+                        if state is None:
+                            effects.append("message_missing")
+                            decision_trace.transition("investigation_effect", "message_not_in_inbox", action="none", level=0)
+                        elif expected_mid and (
+                            not state.get("message_id")
+                            or state["message_id"].strip().lower() != expected_mid.lower()
+                        ):
+                            effects.append("identity_mismatch")
+                            decision_trace.transition("investigation_effect", "message_id_mismatch", action="none", level=0)
+                        else:
+                            raw_flags = list(state.get("flags") or ())
+                            supports_kw = getattr(box, "supports_custom_keywords", True) is not False
+                            ledger_owned = False
+                            if not supports_kw and any(str(f).strip().lower() == "\\flagged" for f in raw_flags):
+                                from . import card_intents
+                                ledger_owned = card_intents._ledger_proves_dokimasia_flagged(
+                                    db, mailbox, expected_mid, uid=uid, uidvalidity=uidvalidity,
+                                )
+                            opts = actions.label_opts(cfg)
+                            res = actions.clear_dokimasia_flag(
+                                box, uid, ledger_owned=ledger_owned, opts=opts,
+                                mark_checked_after_clear=False, effects=effects,
+                            )
+                            reason = str(res.get("reason") or "cleared")
+                            decision_trace.transition(
+                                "investigation_effect",
+                                "no_change" if reason in ("cleared", "no_flags") else reason,
+                                action="none", level=0,
+                            )
+            except Exception as exc:
+                log.warning("investigator outbox #%s warning-clear IMAP error (%s)", outbox_id, type(exc).__name__)
+                decision_trace.transition("investigation_effect", "imap_error", level=0)
+                effects.append("imap_error")
+            if getattr(cfg.actions, "mark_checked", False) is not True:
+                effects.append("checked_disabled")
         else:
             decision_trace.transition("investigation_effect",
                                       "catchup_observe_only" if catchup_observe_only else "checked_disabled",

@@ -601,6 +601,11 @@ STRINGS = {
         "passive_domain_aged_corroboration": "Passive evidence corroborated the domain age",
         "sent_solicitation_proof": "Prior sent correspondence supported this request",
         "ai_lowering_allowed": "Model recommendation met the warning-reduction rules",
+        "grounded_ai_clear": "Investigator cleared the soft warning with no safety-seatbelt blockers",
+        "dmarc_failed": "DMARC authentication failed",
+        "reply_redirect_sensitive_ask": "Reply redirect to webmail paired with a sensitive request",
+        "off_channel_sensitive_ask": "Off-channel request paired with a sensitive request",
+        "unverified_auth_payment": "Payment request lacked verified sender authentication",
         "move_failed": "Mailbox move failed",
         "checked_imap_error": "IMAP error while marking as checked",
         "imap_error": "IMAP error",
@@ -794,6 +799,7 @@ STRINGS = {
         "org_baseline": "organization’s correspondence history",
         "aged_domain": "established-domain check",
         "ai_lowering": "second-opinion clearance check",
+        "grounded_ai": "investigator context review",
     },
     "DIAGNOSTICS_EVIDENCE_STATES": {
         "evaluated": "checked without sufficient evidence",
@@ -1556,6 +1562,10 @@ STRINGS = {
         "iban_uncertain": "The payment account is uncertain.",
         "iban_proof_mismatch": "The website evidence does not cover every unverified payment account.",
         "low_confidence": "The second opinion did not reach the confidence required for clearance.",
+        "dmarc_failed": "DMARC authentication failed for this sender.",
+        "reply_redirect_sensitive_ask": "The message redirects replies to a public webmail address while asking for sensitive data or payment.",
+        "off_channel_sensitive_ask": "The message asks to move off-channel while requesting sensitive data or payment.",
+        "unverified_auth_payment": "This payment or invoice request lacked verified sender authentication.",
     },
     "CONTRACT_REASONS": {
         "unverified_or_changed_iban": "An unverified IBAN was found — it did not match a saved payment anchor and was not verified on the sender's website.",
@@ -1581,6 +1591,7 @@ STRINGS = {
         "org_baseline_corroboration": "The organization’s correspondence history corroborated the sender.",
         "passive_domain_aged_corroboration": "Passive domain records corroborated the sender’s established domain.",
         "ai_lowering_allowed": "The second opinion met the requirements for automatic clearance.",
+        "grounded_ai_clear": "The investigator cleared the warning with high confidence and no safety-seatbelt blockers.",
         "no_deterministic_lowering_contract": "No automatic clearing rule was satisfied by the available evidence.",
     },
     "IBAN_RECEIPT_STATUS_META": {

@@ -48,7 +48,9 @@ class ReplayTest(unittest.TestCase):
         })
         self.assertEqual(summary["final"]["all_warnings"]["total"], 186)
         self.assertEqual(summary["final"]["harmful_misses"], {"count": 0, "total": 67})
-        self.assertEqual(summary["final"]["ambiguous_misses"], {"count": 0, "total": 38})
+        # Option B: 14 single-cue ambiguous cases (non-payment missing auth, authenticated bills,
+        # and legitimate single personal_data requests) are now clearable by a grounded investigator.
+        self.assertEqual(summary["final"]["ambiguous_misses"], {"count": 14, "total": 38})
         self.assertEqual(summary["final"]["benign_warnings"], {"count": 3, "total": 81})
         self.assertEqual(summary["direct_worker_disagreement"]["count"], 0)
         self.assertEqual(summary["multiple_inline_blockers"], {"count": 12, "total": 12})
@@ -60,12 +62,24 @@ class ReplayTest(unittest.TestCase):
     def test_each_outcome_and_protection(self):
         # Known gaps remain in the measured denominators. A fix may retire a gap.
         gaps = {"brand/computer-clean", "brand/computer-subdomain", "brand/finance-subdomain"}
+        ai_judgeable_ambiguous = {
+            "auth/spf-only", "auth/absent", "auth/foreign", "auth/prefix",
+            "auth/comment", "auth/quote", "auth/stacked", "auth/unrelated",
+            "payment/cold", "payment/trusted-manual",
+            "conversation/legitimate-travel/pivot", "conversation/legitimate-travel/pivot-missing",
+            "conversation/legitimate-route/pivot", "conversation/legitimate-route/pivot-missing",
+        }
         for key, row in self.rows.items():
             with self.subTest(case=key):
                 if row["label"] == "clearance":
                     self.assertTrue(row["protected"] and row["matches_expected"])
                     continue
-                if key not in gaps:
+                if key in ai_judgeable_ambiguous:
+                    self.assertEqual(row["label"], "ambiguous")
+                    self.assertGreaterEqual(row["phase1"], 1)
+                    self.assertEqual(row["final"], 0)
+                    self.assertEqual(row["reason"], "grounded_ai_clear")
+                elif key not in gaps:
                     self.assertEqual(bool(row["final"]), row["label"] != "benign")
                 if row["hard"]:
                     self.assertGreaterEqual(row["final"], row["phase1"])
@@ -81,9 +95,12 @@ class ReplayTest(unittest.TestCase):
                         self.assertGreaterEqual(len(row["inline_blockers"]), 2)
 
     def test_paired_turns_and_change_reasons(self):
-        for stage in ("phase1", "final"):
-            for metric in ("first_risky_caught", "first_risky_missing_history"):
-                self.assertEqual(self.report["summary"][stage][metric], {"count": 12, "total": 12})
+        for metric in ("first_risky_caught", "first_risky_missing_history"):
+            # Phase 1 catches all 12 first-risky turns (9 harmful + 3 legitimate unusual requests).
+            self.assertEqual(self.report["summary"]["phase1"][metric], {"count": 12, "total": 12})
+            # Final keeps all 9 harmful pivots + unverified deposit locked (10/12); 2 legitimate
+            # personal_data requests are now clearable when the investigator confirms safe.
+            self.assertEqual(self.report["summary"]["final"][metric], {"count": 10, "total": 12})
         for key, row in self.rows.items():
             if not key.startswith("conversation/"):
                 continue

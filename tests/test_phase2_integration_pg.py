@@ -290,13 +290,22 @@ class Phase2OpsAndSafetyUnitTests(unittest.TestCase):
         sig = {"floor": "review", "hard": False, "auth": {"dkim": "pass", "dmarc": "pass"}}
         inv_safe = {"verdict": "safe", "confidence": 0.96, "evidence_refs": []}
         ev = {"sent_solicitation_proof": True}
-        # off_channel ask blocks soft_clear
+        # off_channel + sensitive ask (compound seatbelt) blocks all clearing routes
         c1 = investigator.verify_evidence_contract(
+            phase1_level=1, phase1_verdict="review", signals=sig,
+            verdict_obj=_verdict(verdict="review", asks_for={"off_channel": True, "personal_data": True}),
+            payment={}, inv_result=inv_safe, tool_evidence=ev,
+        )
+        self.assertEqual(c1["outcome"], "keep_human")
+        self.assertIn("off_channel_sensitive_ask", c1["blocked_reasons"])
+        # single off_channel skips Contract 1 Sent-proof and clears via Contract 4 grounded_ai_clear
+        c1_single = investigator.verify_evidence_contract(
             phase1_level=1, phase1_verdict="review", signals=sig,
             verdict_obj=_verdict(verdict="review", asks_for={"off_channel": True}),
             payment={}, inv_result=inv_safe, tool_evidence=ev,
         )
-        self.assertEqual(c1["outcome"], "keep_human")
+        self.assertEqual(c1_single["outcome"], "soft_clear")
+        self.assertEqual(c1_single["reason"], "grounded_ai_clear")
         # bill_warning blocks soft_clear
         c2 = investigator.verify_evidence_contract(
             phase1_level=1, phase1_verdict="review", signals=sig,
