@@ -556,6 +556,7 @@ class ToolBelt:
             "baselines": {},
             "iban_website_proof": None,
             "a2a_advisories": [],
+            "tools_called": [],
         }
 
     def wrap_untrusted(self, text: str) -> str:
@@ -1414,10 +1415,15 @@ class ToolBelt:
             return {"ok": False, "error": f"tool_error:{type(exc).__name__}"}
 
         elapsed_ms = int(round((time.monotonic() - t0) * 1000))
+        ok_flag = bool(payload.get("ok"))
+        if ok_flag:
+            called = self.evidence.setdefault("tools_called", [])
+            if isinstance(called, list) and name not in called:
+                called.append(name)
         self.audit_log.append({
             "tool": name,
             "args_summary": args_summary,
-            "ok": bool(payload.get("ok")),
+            "ok": ok_flag,
             "items": int(item_count),
             "elapsed_ms": elapsed_ms,
         })
@@ -1664,7 +1670,10 @@ def verify_evidence_contract(
     ]
 
     # A missing optional proof is not a veto. Mark only routes actually reached.
-    routes = dict.fromkeys(("iban_website", "sent", "org_baseline", "aged_domain", "ai_lowering"), "unnecessary")
+    routes = dict.fromkeys(
+        ("iban_website", "sent", "org_baseline", "aged_domain", "ai_lowering", "grounded_ai"),
+        "unnecessary",
+    )
 
     inv_verdict = str(inv.get("verdict") or "").strip().lower()
     inv_conf = None
@@ -1751,12 +1760,25 @@ def verify_evidence_contract(
     pi = pub_intel if isinstance(pub_intel, dict) else {}
     pay = payment if isinstance(payment, dict) else {}
 
+    # A Stage-1 model-only "suspicious" (level 2 with no hard rule and rule floor < suspicious)
+    # may be re-evaluated and lowered by the stronger Stage-2 investigator under the same
+    # Tier-1 seatbelt guards; Stage-1 phishing (level 3) and deterministic suspicious floors stay locked.
+    raw_floor = str(sig.get("floor") or "").strip().lower()
+    floor_level = policy.ORDER.get(raw_floor, 3)
+    has_hard_floor = bool(sig.get("hard") or sig.get("hard_hits"))
+    model_only_suspicious = bool(
+        p1_level == 2
+        and str(phase1_verdict or "").strip().lower() == "suspicious"
+        and floor_level < 2
+        and not has_hard_floor
+    )
+
     def universal_blockers():
         if review_trace.guard("inspection_incomplete", sig.get("inspection_incomplete")):
             yield "inspection_incomplete"
-        if review_trace.guard("elevated_phase1_level", p1_level >= 2):
+        if review_trace.guard("elevated_phase1_level", p1_level >= 3 or (p1_level >= 2 and not model_only_suspicious)):
             yield "elevated_phase1_level"
-        if review_trace.guard("hard_signal_floor", sig.get("hard") or sig.get("hard_hits")):
+        if review_trace.guard("hard_signal_floor", has_hard_floor):
             yield "hard_signal_floor"
         if review_trace.guard("rdap_young_domain", eff_rdap_young):
             yield "rdap_young_domain"
@@ -1983,7 +2005,26 @@ def verify_evidence_contract(
         reason = "lookalike_unproven_domain" if has_lookalike_sig else "impersonation_unproven_sender"
         return decision_result("keep_human", p1_level, reason, evidence_refs, blocked_reasons=[reason])
 
-    # Contract 3: Existing deterministic Phase-2 AI lowering guardrail.
+    # Compute grounding & Option B compound risk predicates so neither Contract 3 nor Contract 4
+    # can ever bypass compound seatbelt invariants (e.g., freemail_reply_to + bill/off_channel,
+    # TOAD bill + off_channel, brand_mismatch + freemail/ask, or explicit dmarc/dkim fail).
+    _grounding_tools = frozenset({
+        "get_thread_history",
+        "get_sender_history",
+        "get_org_peer_history",
+        "search_mailbox_body",
+        "get_baselines_and_payments",
+        "get_passive_domain_intel",
+        "verify_sender_website_iban",
+        "query_web_entity",
+    })
+    tools_called_raw = ev.get("tools_called")
+    has_tool_tracking = "tools_called" in ev
+    tool_grounded = (not has_tool_tracking) or any(
+        str(t).strip() in _grounding_tools
+        for t in (tools_called_raw or ())
+    )
+
     v_obj = verdict_obj if verdict_obj is not None else classify.Verdict(verdict=phase1_verdict or "review")
     synth_report = {
         "first": {
@@ -1992,6 +2033,61 @@ def verify_evidence_contract(
         },
         "rdap_young": eff_rdap_young,
     }
+    is_local_auth = bool(auth.get("local_submission") or auth.get("local_mta_injected"))
+    dmarc_failed = bool(auth.get("dmarc") == "fail" and not is_local_auth)
+    dkim_failed_unaligned = bool(
+        not is_local_auth
+        and auth.get("dkim") == "fail"
+        and auth.get("dmarc") != "pass"
+    )
+    has_payment_auth = bool(
+        (auth.get("dkim") == "pass" and auth.get("dmarc") == "pass")
+        or is_local_auth
+    )
+    is_payment_like = bool(
+        synth_report["first"]["bill"]
+        or bills.is_payment_context(v_obj, pay)
+        or asks.get("payment")
+        or getattr(v_obj, "payment_kind", "none") == "manual_payment_request"
+    )
+    non_bill_payment = bool(
+        getattr(v_obj, "category", "") != "bill"
+        and (
+            asks.get("payment")
+            or getattr(v_obj, "payment_kind", "none") == "manual_payment_request"
+            or bills.is_payment_context(v_obj, pay)
+        )
+    )
+    reply_redirect_ask = bool(
+        "freemail_reply_to" in sig_codes
+        and (
+            is_payment_like
+            or any(asks.get(k) for k in ("personal_data", "payment", "credentials", "off_channel"))
+        )
+    )
+    off_channel_ask = bool(
+        asks.get("off_channel")
+        and (
+            is_payment_like
+            or "callback_phishing_candidate" in sig_codes
+            or any(asks.get(k) for k in ("personal_data", "payment", "credentials"))
+        )
+    )
+    unauth_payment = bool(
+        is_payment_like
+        and (not has_payment_auth or is_freemail_or_shared or (not is_local_auth and not sender_reg))
+    )
+    brand_mismatch_risk = bool(
+        "brand_mismatch" in sig_codes
+        and (
+            is_freemail_or_shared
+            or not sender_reg
+            or is_payment_like
+            or any(asks.get(k) for k in ("personal_data", "payment", "credentials", "off_channel"))
+        )
+    )
+
+    # Contract 3: Existing deterministic Phase-2 AI lowering guardrail.
     decision = flag_investigation.evaluate_lowering(
         report=synth_report,
         sig=sig,
@@ -2004,9 +2100,29 @@ def verify_evidence_contract(
         bill_warning=bill_warning,
         links=links,
         link_history=link_history,
+        allow_model_suspicious=model_only_suspicious,
     )
-    routes["ai_lowering"] = "success" if decision.allowed else "evaluated"
-    if decision.allowed:
+    has_established_bill_proof = bool(
+        sig.get("trusted_bill")
+        or int((relation or {}).get("in_n") or 0) >= 3
+        or int((domain_relation or {}).get("in_n") or 0) >= 3
+        or pay.get("anchor_status") == "verified"
+    )
+    unauth_payment_c3 = bool(
+        is_payment_like
+        and (
+            not has_payment_auth
+            or is_freemail_or_shared
+            or (not is_local_auth and not sender_reg and not has_established_bill_proof)
+        )
+    )
+    c3_compound_veto = bool(
+        dmarc_failed or dkim_failed_unaligned or reply_redirect_ask
+        or off_channel_ask or unauth_payment_c3 or brand_mismatch_risk
+    )
+    c3_allowed = bool(decision.allowed and not c3_compound_veto and (not model_only_suspicious or tool_grounded))
+    routes["ai_lowering"] = "success" if c3_allowed else "evaluated"
+    if c3_allowed:
         return decision_result(
             "soft_clear",
             0,
@@ -2014,8 +2130,68 @@ def verify_evidence_contract(
             evidence_refs + ["contract:ai_lowering_allowed"],
         )
 
+    # Contract 4 (Option B — Balanced AI-Judge + Compound Seatbelt):
+    # Allow a high-confidence safe investigator verdict to clear single-cue contextual soft flags
+    # (non-payment missing DKIM/DMARC, single personal_data/off_channel ask, authenticated business
+    # bill without IBAN/link issues) ONLY when zero Tier-1 invariants and zero compound risk
+    # pairs fired and (when ToolBelt tracks calls) at least one grounding tool ran.
+    _tier1_blockers = frozenset({
+        "elevated_level",
+        "hard_signal",
+        "young_domain",
+        "changed_iban",
+        "unanchored_iban",
+        "invoice_anomaly",
+        "payment_spam_score",
+        "payment_attachment_unreadable",
+        "external_payment_link",
+        "credentials_requested",
+        "payment_request",
+        "public_intel_match",
+    })
+
+    def _compound_seatbelt_vetoes():
+        for code in decision.blocked_reasons:
+            if code in _tier1_blockers:
+                yield code
+        if non_bill_payment:
+            yield "payment_request"
+        if review_trace.guard("dmarc_failed", dmarc_failed):
+            yield "dmarc_failed"
+        if dkim_failed_unaligned:
+            yield "sender_auth_unverified"
+        if review_trace.guard("reply_redirect_sensitive_ask", reply_redirect_ask):
+            yield "reply_redirect_sensitive_ask"
+        if review_trace.guard("off_channel_sensitive_ask", off_channel_ask):
+            yield "off_channel_sensitive_ask"
+        if review_trace.guard("unverified_auth_payment", unauth_payment):
+            yield "unverified_auth_payment"
+        if review_trace.guard("brand_mismatch_risk", brand_mismatch_risk):
+            yield "brand_mismatch_risk"
+
+    seatbelt_vetoes = flag_investigation.collect_vetoes(_compound_seatbelt_vetoes())
+    if not seatbelt_vetoes and tool_grounded:
+        routes["grounded_ai"] = "success"
+        trace.check("lowering_proof", "triggered", "grounded_ai_clear")
+        return decision_result(
+            "soft_clear",
+            0,
+            "grounded_ai_clear",
+            evidence_refs + ["contract:grounded_ai_clear"],
+        )
+
+    routes["grounded_ai"] = "evaluated" if seatbelt_vetoes else "unavailable"
+    trace.check("lowering_proof", "no_match" if seatbelt_vetoes else "insufficient_evidence", "grounded_ai_clear")
+    extra_compound = [
+        c for c in seatbelt_vetoes
+        if c in (
+            "dmarc_failed", "reply_redirect_sensitive_ask", "off_channel_sensitive_ask",
+            "unverified_auth_payment", "brand_mismatch_risk", "payment_request",
+        )
+    ]
+    combined_blockers = list(dict.fromkeys([*decision.blocked_reasons, *extra_compound]))
     return decision_result("keep_human", p1_level, "no_deterministic_lowering_contract", evidence_refs,
-                           blocked_reason=decision.blocked_reason, blocked_reasons=decision.blocked_reasons)
+                           blocked_reason=decision.blocked_reason, blocked_reasons=combined_blockers)
 
 
 # --- 4. Bounded Multi-Step Reasoning Loop ------------------------------------
@@ -2096,7 +2272,8 @@ def build_investigator_system_prompt(
         + "If get_passive_domain_intel returns quota_exhausted: true or budget_conserved: true (reason 'quota' or 'cache_only_budget_conserved'), domain age is unknown only because the daily lookup budget was reached or conserved — treat it as missing data, NEVER as evidence of a young or suspicious domain, and do not penalize verdict confidence solely for budget limits.\n"
         + iban_verify_nudge
         + "If `payment.accounts_n > 0` in the Phase 1 dossier or baseline summary, deterministic extraction found IBAN(s) in the email body or attachments (`payment.source`) even when `unverified_ibans` is omitted (e.g. when uncertain or website verification is disabled) — never claim no IBAN was found in that case.\n"
-        + "Judge actual risk independently based on the evidence: return `verdict: \"safe\"` when the email is genuinely benign even if `phase1_floor` is `review` (with `phase1_hard: false`); deterministic downstream policy enforces any mandatory rule floors, so never hold a benign email at `review` solely because of a soft Phase 1 floor.\n"
+        + "Judge actual risk independently based on the evidence: return `verdict: \"safe\"` when the email is genuinely benign even if `phase1_floor` is `review` or `phase1_verdict` is `suspicious` (when `phase1_hard: false`); deterministic downstream policy enforces any mandatory safety invariants, so never hold a benign email at `review` or `suspicious` solely because of a soft Phase 1 floor or non-hard Stage 1 flag.\n"
+        + "Before returning `verdict: \"safe\"` to clear a Phase 1 warning, run at least one read-only grounding tool (such as get_sender_history, get_thread_history, get_baselines_and_payments, get_org_peer_history, or get_passive_domain_intel) to verify context.\n"
         + "\nRespond with EXACTLY ONE raw JSON object per turn (no markdown code fences, no surrounding prose, never two JSON objects in one turn; escape all internal double quotes (\\\") inside string values or use single quotes inside prose) using one of these two schemas:\n"
         "Tool call:\n"
         "{\"action\": \"call_tool\", \"tool\": \"<tool_name>\", \"args\": {}}\n"

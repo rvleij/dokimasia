@@ -19,6 +19,12 @@ def expected(level, confidence, auth, kind, sent, org, link):
         return "soft_clear", 0, "ai_lowering_allowed"
     if kind == "bill" and org and len(auth) == 2 and not link:
         return "soft_clear", 0, "ai_lowering_allowed"
+    # Option B Contract 4 (grounded_ai_clear): single-cue non-Tier-1 soft flags clear;
+    # credentials, non-bill payment requests, unauthenticated bills, and external payment links stay blocked.
+    if kind in {"routine", "paid_service", "personal_data", "off_channel"}:
+        return "soft_clear", 0, "grounded_ai_clear"
+    if kind in {"bill", "manual"} and len(auth) == 2 and not link:
+        return "soft_clear", 0, "grounded_ai_clear"
     return "keep_human", level, "no_deterministic_lowering_contract"
 
 

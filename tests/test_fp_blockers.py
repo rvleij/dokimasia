@@ -13,7 +13,7 @@ AUTH = {"dkim": "pass", "dmarc": "pass"}
 PROOF = dict(verified=True, exact_iban_match=True, sender_domain_match=True, auth_dmarc_or_dkim_pass=True,
              iban="NL00TEST0123456789", verified_url="https://example.org/PRIVATE_PROOF")
 NO_ROUTES = ["iban_website_unnecessary", "sent_unnecessary", "org_baseline_unnecessary",
-             "aged_domain_unnecessary", "ai_lowering_unnecessary"]
+             "aged_domain_unnecessary", "ai_lowering_unnecessary", "grounded_ai_unnecessary"]
 
 
 def _contract(**kwargs):
@@ -97,7 +97,7 @@ class BlockerTests(unittest.TestCase):
                                    tool_evidence={"domain_intel": intel, "sent_solicitation_detail": {"verified": False}})
                 self.assertEqual(result["evidence_routes"], [
                     "iban_website_unnecessary", "sent_evaluated", "org_baseline_evaluated",
-                    f"aged_domain_{expected}", "ai_lowering_unnecessary",
+                    f"aged_domain_{expected}", "ai_lowering_unnecessary", "grounded_ai_unnecessary",
                 ])
                 self.assertEqual(result["blocked_reasons"], [] if expected == "success" else ["lookalike_unproven_domain"])
 
@@ -156,11 +156,17 @@ class BlockerTests(unittest.TestCase):
         self.assertEqual(contract["metrics"]["contract_reason"], "no_deterministic_lowering_contract")
         self.assertEqual(contract["metrics"]["blocked_reason"], "credentials_requested")
         self.assertEqual(inline["metrics"]["blocker"], "credentials_requested")
-        for metrics in (contract["metrics"], inline["metrics"], trace["contract"]):
+        self.assertEqual(inline["metrics"]["blocked_reasons"], [
+            "credentials_requested", "personal_data_requested", "off_channel_requested", "sender_auth_unverified",
+        ])
+        for metrics in (contract["metrics"], trace["contract"]):
             self.assertEqual(metrics["blocked_reasons"], [
-                "credentials_requested", "personal_data_requested", "off_channel_requested", "sender_auth_unverified",
+                "credentials_requested", "personal_data_requested", "off_channel_requested",
+                "sender_auth_unverified", "off_channel_sensitive_ask",
             ])
             self.assertIn("ai_lowering_evaluated", metrics["evidence_routes"])
+            self.assertIn("grounded_ai_evaluated", metrics["evidence_routes"])
+        self.assertIn("ai_lowering_evaluated", inline["metrics"]["evidence_routes"])
         self.assertNotIn("PRIVATE_", str(events))
 
 

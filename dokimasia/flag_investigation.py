@@ -171,9 +171,12 @@ def _lowering_blockers(*, report: dict, sig: dict, verdict, payment: dict,
                         brand_verified: bool = False,
                         bill_warning=None,
                         links=None,
-                        link_history=None) -> Iterator[tuple[str, str]]:
+                        link_history=None,
+                        allow_model_suspicious: bool = False) -> Iterator[tuple[str, str]]:
     """Strict safety guardrails: AI second-opinion may only lower soft level-1 review flags."""
-    if review_trace.guard("elevated_level", report['first']['level'] != 1):
+    lvl = report['first']['level']
+    elevated = lvl != 1 and not (allow_model_suspicious and lvl == 2)
+    if review_trace.guard("elevated_level", elevated):
         yield 'elevated_level', 'verhoogd risiconiveau (suspicious/phishing)'
     if review_trace.guard("hard_signal", sig.get('hard') or sig.get('hard_hits')):
         yield 'hard_signal', 'hard risicosignaal aanwezig'

@@ -208,7 +208,15 @@ class InvestigationEvidenceTests(unittest.TestCase):
             self.assertFalse(investigation_evidence.configured_bill_sender(self.cfg, sender))
         args, result = self.replay(self.payload(), cfg=_make_cfg())
         self.assertFalse(args["signals"]["trusted_bill"])
-        self.assertEqual(result["outcome"], "keep_human")
+        self.assertIn("ai_lowering_evaluated", result["evidence_routes"])
+        ungrounded = investigator.verify_evidence_contract(
+            phase1_level=1, phase1_verdict="review", inv_result={"verdict": "safe", "confidence": 0.96},
+            tool_evidence={"tools_called": []},
+            **{key: args[key] for key in ("signals", "verdict_obj", "payment", "relation", "rdap_young",
+                                          "pub_intel", "bill_warning", "links", "link_history")},
+        )
+        self.assertEqual(ungrounded["outcome"], "keep_human")
+        self.assertIn("payment_request_unknown_sender", ungrounded["blocked_reasons"])
 
     def test_non_payment_newsletter_with_many_links_and_long_tracking_urls_stays_complete(self):
         # Non-payment mail (newsletter/notification) with 40 links, >300-char ESP tracking URLs,
