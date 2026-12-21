@@ -445,6 +445,7 @@ class Verdict:
     sender_brand_fit: str = "unknown"
     payment_kind: str = "none"
     provider_fields_complete: bool = False
+    payment_fields_missing: bool = False
 
 
 def _rspamd_enabled(use_rspamd: bool | None) -> bool:
@@ -1025,6 +1026,11 @@ def parse_response(text: str, *, strict: bool = False) -> Verdict:
         cat in CATEGORIES and bfit in BRAND_FIT_VALUES and pkind in PAYMENT_KINDS
         and isinstance(obj.get("claimed_org"), str)
         and asks.keys() == v.asks_for.keys() and all(type(value) is bool for value in asks.values())
+    )
+    v.payment_fields_missing = not (
+        pkind in PAYMENT_KINDS
+        and "payment" in asks
+        and type(asks.get("payment")) is bool
     )
     bill = obj.get("bill", {})
     if bill is not None:

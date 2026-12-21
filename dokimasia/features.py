@@ -1336,6 +1336,27 @@ def body_text(msg: EmailMessage, max_chars: int = 6000) -> str:
     return body_analysis(msg, max_chars)["text"]
 
 
+PAYMENT_BODY_SCAN_CHARS = 65536
+
+
+def payment_body_parts(msg: EmailMessage, max_chars: int = PAYMENT_BODY_SCAN_CHARS) -> dict:
+    """Extract bounded plain/HTML text for deterministic payment/IBAN scanning.
+
+    Uses a dedicated budget (default 64 KiB) independent of the Stage-1 LLM prompt body cap,
+    and reports `truncated=True` when either part exceeded the scan budget so incomplete scans
+    cannot qualify for passive IBAN suppression or automatic baseline learning.
+    """
+    cap = max(1, int(max_chars))
+    budget = _BodyBudget()
+    outer_plain, outer_html = _own_body_parts(msg, budget)
+    truncated = len(outer_plain) > cap or len(outer_html) > cap
+    return {
+        "plain": outer_plain[:cap],
+        "html": outer_html[:cap],
+        "truncated": truncated,
+    }
+
+
 _MSGID = re.compile(r"<[^<>\s@]+@[^<>\s]+>")
 _REPLY_PREFIX = re.compile(r"^\s*(?:(?:re|fw|fwd|aw|antw|sv)\s*(?:\[\d+\])?\s*:\s*)+", re.I)
 _REPLY_ONLY_PREFIX = re.compile(r"^\s*(?:re|aw|antw|sv)\s*(?:\[\d+\])?\s*:", re.I)

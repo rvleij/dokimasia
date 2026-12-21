@@ -58,13 +58,14 @@ ENUMS = {
     ),
     'mailbox_effects': codes('''
         warning_held warning_removed warning_unchanged no_warning checked_applied checked_disabled
-        checked_refused human_flag_preserved ownership_unproven observe_only mailbox_unavailable
+        checked_refused human_flag_preserved human_decision_preserved warning_superseded
+        ownership_unproven observe_only mailbox_unavailable
         profile_restricted identity_mismatch message_missing imap_error dark_mode partial_clear
     '''),
     'incomplete_reasons': codes('''
         phase1_incomplete payload_incomplete legacy_snapshot snapshot_version_mismatch
         links_truncated soft_limit attachment_gap model_invalid
-        payment_incomplete unknown_accounts_clipped signal_codes_clipped
+        payment_incomplete payment_body_truncated unknown_accounts_clipped signal_codes_clipped
         payment_links_clipped payment_link_text_clipped link_history_invalid
         payment_context_mismatch signal_mismatch delivery_digest_mismatch
         auth_mismatch ocr_recheck_failed ocr_text_missing

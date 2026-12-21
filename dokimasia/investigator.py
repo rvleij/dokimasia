@@ -2242,7 +2242,18 @@ def verify_evidence_contract(
             "community_tactic_match", "abused_saas_novelty",
         })
         sole_iban = next(iter(unverified_ibans)) if len(unverified_ibans) == 1 else ""
-        has_quoted_account = any(isinstance(a, dict) and a.get("quoted") for a in (pay.get("accounts") or ()))
+        observed_anchors = {"".join(str(a).split()).upper() for a in (pay.get("observed_anchors") or ()) if a}
+        revoked_anchors = {"".join(str(a).split()).upper() for a in (pay.get("revoked_anchors") or ()) if a}
+        matches_existing_observed = bool(
+            sole_iban
+            and observed_anchors
+            and sole_iban in observed_anchors
+            and not anchors
+        )
+        has_quoted_account = any(
+            isinstance(a, dict) and (a.get("quoted") or a.get("quote_conflict"))
+            for a in (pay.get("accounts") or ())
+        )
         strong_iban_auth = bool(
             is_local_auth or (auth.get("dmarc") == "pass" and auth.get("dkim") == "pass")
         )
@@ -2277,6 +2288,15 @@ def verify_evidence_contract(
         else:
             context_corroborated = bool(is_local_auth and (sent_proof_ctx or two_way_contact))
 
+        # Allow contextual clearance for either (a) a genuine first-time IBAN (no prior anchors at all)
+        # or (b) a repeat invoice matching an already-observed IBAN (continuity only, never auto-promoted
+        # to verified). Any revoked IBAN, anchor change, or truncated body payment scan stays blocked.
+        anchor_slot_ok = bool(
+            not anchors
+            and not pay.get("revoked_match")
+            and (not revoked_anchors or sole_iban not in revoked_anchors)
+            and (not observed_anchors or matches_existing_observed)
+        )
         iban_context_ok = bool(
             p1_level <= 1
             and inv.get("iban_context_logical") is True
@@ -2284,7 +2304,8 @@ def verify_evidence_contract(
             and not iban_proof_contradicted
             and not shared_compound_vetoes
             and not pay.get("changed")
-            and not anchors
+            and not pay.get("body_truncated")
+            and anchor_slot_ok
             and not pay.get("unknown_accounts")
             and not pay.get("uncertain")
             and not has_quoted_account
@@ -2315,6 +2336,8 @@ def verify_evidence_contract(
                 evidence_refs + ["contract:iban_context_logical_clear"],
             )
             res["observed_iban"] = sole_iban
+            if matches_existing_observed:
+                res["observed_iban_existing"] = True
             return res
 
         routes["iban_context"] = "evaluated" if inv.get("iban_context_logical") is True else "unavailable"

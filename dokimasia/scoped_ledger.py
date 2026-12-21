@@ -337,6 +337,24 @@ class ScopedLedger:
         iban=iban.replace(' ','').upper()
         if not sender or not verified_by or not source_message_id or not valid_iban(iban):
             raise ValueError('verified anchor requires sender, valid account and explicit verification provenance')
+        if hasattr(self, 'dsn'):
+            lock_key = f'payment-anchor:{self._scope().strip().lower()}:{sender}'
+            try:
+                self._rows('SELECT pg_advisory_xact_lock(hashtextextended(?, 0))', (lock_key,))
+            except Exception:
+                pass
+            try:
+                self._write(
+                    "INSERT INTO payment_anchors(mailbox,from_addr,iban,verified_by,source_message_id,verified_at,trust_state,revoked_at,revoked_by) "
+                    "VALUES(?,?,?,?,?,?,'verified',NULL,NULL) "
+                    "ON CONFLICT(mailbox,from_addr,iban) DO UPDATE SET "
+                    "verified_by=excluded.verified_by,source_message_id=excluded.source_message_id,"
+                    "verified_at=excluded.verified_at,trust_state='verified',revoked_at=NULL,revoked_by=NULL",
+                    (self._scope(), sender, iban, verified_by, source_message_id, time.time()),
+                )
+                return
+            except Exception:
+                pass
         self._write('INSERT INTO payment_anchors(mailbox,from_addr,iban,verified_by,source_message_id,verified_at) VALUES(?,?,?,?,?,?) ON CONFLICT(mailbox,from_addr,iban) DO UPDATE SET verified_by=excluded.verified_by,source_message_id=excluded.source_message_id,verified_at=excluded.verified_at',(self._scope(),sender,iban,verified_by,source_message_id,time.time()))
 
     def payment_anchors(self, from_addr):
@@ -345,8 +363,8 @@ class ScopedLedger:
     def record_observed_first_iban_anchor(self, from_addr, iban, *, source_message_id, verified_by='observed:investigator_context'):
         """Atomically record a first-time IBAN baseline ONLY when this sender has zero existing anchors.
 
-        Never overwrites or appends alongside an existing verified or observed anchor.
-        Returns True if a new first-IBAN baseline was inserted, False if an anchor already existed.
+        Never overwrites, promotes, or appends alongside an existing verified, observed, or revoked anchor.
+        Returns True if a new first-IBAN baseline was inserted, False if any anchor already existed.
         """
         from .bills import valid_iban
         sender = str(from_addr or '').strip().lower()
@@ -362,6 +380,18 @@ class ScopedLedger:
         )
         if existing:
             return False
+        if hasattr(self, 'dsn'):
+            try:
+                inserted = self._write(
+                    "INSERT INTO payment_anchors(mailbox,from_addr,iban,verified_by,source_message_id,verified_at,trust_state) "
+                    "SELECT ?,?,?,?,?,?,'observed' WHERE NOT EXISTS ("
+                    "SELECT 1 FROM payment_anchors WHERE mailbox=? AND lower(from_addr)=lower(?)"
+                    ")",
+                    (scope, sender, iban_norm, prov, mid, time.time(), scope, sender),
+                ) == 1
+                return inserted
+            except Exception:
+                pass
         inserted = self._write(
             'INSERT INTO payment_anchors(mailbox,from_addr,iban,verified_by,source_message_id,verified_at) '
             'SELECT ?,?,?,?,?,? WHERE NOT EXISTS ('

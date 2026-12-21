@@ -175,7 +175,8 @@ class ReviewTelemetryPgTests(DecisionFixture, unittest.TestCase):
         self.assertEqual(worker.expire_stale_held_jobs(self.store, MB), 1)
         with mock.patch.object(worker, "_fetch_raw_peek_readonly", return_value=b"\r\n"):
             result = worker.process_one_job(self.admin, self.cfg, self.box, job, transport=lambda *_: _final())
-        self.assertEqual(result["outcome"], "keep_human")
+        self.assertEqual(result["status"], "lease_lost")
+        self.assertEqual(result["outcome"], "skipped")
         self.assertEqual(self.query("SELECT outcome FROM investigator_outbox"), [("fallback_alert",)])
         self.assertEqual(self.query("""
             SELECT r.kind, e.metrics->>'reason', e.metrics->'queued'

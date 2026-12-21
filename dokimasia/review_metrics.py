@@ -46,7 +46,8 @@ ENUMS: dict[str, frozenset[str]] = {
     "profile_effect": frozenset({"flag", "move", "spam_to_junk", "restore_inbox"}),
     "operation": frozenset({"flag", "copy", "cleanup", "expunge", "checked", "move", "restore"}),
     "action_reason": frozenset({
-        "human_flag_preserved", "already_seen_flagged_only", "forbidden_target",
+        "human_flag_preserved", "human_decision_preserved", "warning_superseded",
+        "already_seen_flagged_only", "forbidden_target",
         "no_imap_change", "catchup_observe_only", "profile_card_only", "profile_outbox_halted",
         "profile_trusted_sender", "profile_human_hold", "profile_guard_unavailable",
         "uidvalidity_mismatch", "message_not_in_inbox", "message_id_mismatch",

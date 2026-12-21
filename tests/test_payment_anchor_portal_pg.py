@@ -203,7 +203,8 @@ class PaymentAnchorPortalPgTests(DecisionFixture, unittest.TestCase):
         self.assertEqual(data_robin["payment_anchors"][0]["iban"], IBAN_FLEVO)
         self.assertEqual(data_partner["payment_anchors"], [])
         html = portal_pages.learning(data_robin, ["robin"], "")
-        self.assertIn("Verified payment anchors (IBAN)", html)
+        self.assertIn("Payment anchors (IBAN)", html)
+        self.assertIn("Verified", html)
         self.assertIn("NL02 ABNA 0123 4567 89", html)
 
     def test_candidate_blocked_on_changed_iban_hard_signal_bad_dmarc_multiple_or_attachment_ibans(self):

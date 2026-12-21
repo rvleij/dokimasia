@@ -194,7 +194,7 @@ class TestSmartIbanPairedSequences(unittest.TestCase):
         self.assertEqual(anchors[0]["iban"], IBAN_GARDENER)
         self.assertEqual(anchors[0]["verified_by"], "observed:investigator_context")
 
-        # Step 2a (Routine continuation): next invoice with SAME IBAN -> verified anchor!
+        # Step 2a (Routine continuation): next invoice with SAME IBAN -> observed baseline (not auto-promoted to verified)!
         pay2_ok = bills.payment_deviation(
             [{"iban": IBAN_GARDENER, "quoted": False, "source": "received_body"}],
             store.payment_anchors(sender),
@@ -203,7 +203,9 @@ class TestSmartIbanPairedSequences(unittest.TestCase):
             message_id="<inv-2@gmail.com>",
         )
         self.assertFalse(pay2_ok["changed"])
-        self.assertEqual(pay2_ok["anchor_status"], "verified")
+        self.assertEqual(pay2_ok["anchor_status"], "observed")
+        self.assertEqual(pay2_ok["observed_anchors"], [IBAN_GARDENER])
+        self.assertEqual(pay2_ok["anchors"], [])
 
         # Step 2b (Pivot / Compromised account): attacker swaps IBAN to IBAN_ATTACKER -> HARD BLOCK!
         pay2_pivot = bills.payment_deviation(

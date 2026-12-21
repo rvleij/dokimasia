@@ -18,7 +18,8 @@ KIND_FILTER_VALUES = frozenset({'', 'persoonlijk', 'organisatie', 'nieuwsbrief',
 INVESTIGATOR_OUTCOME_FILTERS = frozenset({
     '', 'active', 'soft_clear', 'iban_verified_clear', 'upgrade', 'keep_human', 'no_change', 'error',
 })
-IBAN_RECEIPT_ACTIONS = frozenset({'anchor', 'dismiss', 'flag'})
+IBAN_RECEIPT_ACTIONS = frozenset({'anchor', 'dismiss', 'flag', 'revoke'})
+PAYMENT_ANCHOR_ACTIONS = frozenset({'verify', 'revoke'})
 MATURITY_TIER_ORDER = ('mature_two_way', 'fresh_two_way', 'inbound_only', 'dormant', 'cold')
 CATCHUP_COMMANDS = frozenset({'start', 'pause', 'resume', 'cancel', 'dismiss', 'probe'})
 CATCHUP_SCOPES = ('next_500', 'days_90', 'days_365', 'all_remaining')
@@ -691,16 +692,28 @@ def learning_overview(conn, labels, *, query: str = '', kind: str = '', offset: 
                ORDER BY lang, category, tactic_key''',
         ) or ())]
 
-        # 6. Verified payment anchors (ACL-scoped via portal_payment_anchors security_barrier view)
-        payment_anchors = [dict(r) for r in (_safe_query(
+        # 6. Payment anchors (ACL-scoped via portal_payment_anchors security_barrier view)
+        anchor_rows = _safe_query(
             cur,
-            '''SELECT mailbox, from_addr, iban, verified_by, verified_at
+            '''SELECT mailbox, from_addr, iban, verified_by, verified_at,
+                      trust_state, revoked_at, revoked_by
                FROM portal_payment_anchors
                WHERE mailbox = ANY(%s)
                ORDER BY verified_at DESC, from_addr, iban
                LIMIT 100''',
             (scope,),
-        ) or ())]
+        )
+        if anchor_rows is None:
+            anchor_rows = _safe_query(
+                cur,
+                '''SELECT mailbox, from_addr, iban, verified_by, verified_at
+                   FROM portal_payment_anchors
+                   WHERE mailbox = ANY(%s)
+                   ORDER BY verified_at DESC, from_addr, iban
+                   LIMIT 100''',
+                (scope,),
+            )
+        payment_anchors = [dict(r) for r in (anchor_rows or ())]
 
         # 6b. Approved link hosts & sister domains (ACL-scoped via security_barrier views)
         trusted_link_hosts = [dict(r) for r in (_safe_query(
@@ -1226,27 +1239,51 @@ def investigated_overview(conn, labels, *, outcome: str = '', offset: int = 0, l
         ) or []
         has_more = len(runs_rows) > lim
 
-        pending_receipts = [dict(r) for r in (_safe_query(
+        pending_rows = _safe_query(
             cur,
             '''SELECT receipt_id, mailbox, from_addr, iban, verified_domain, verified_url,
-                      source_message_id, job_id, status, created_at, resolved_at
+                      source_message_id, job_id, status, created_at, resolved_at, receipt_source
                FROM portal_verified_iban_receipts
                WHERE mailbox = ANY(%s) AND status = 'pending'
                ORDER BY created_at DESC, receipt_id DESC
                LIMIT 50''',
             (scope,),
-        ) or ())]
+        )
+        if pending_rows is None:
+            pending_rows = _safe_query(
+                cur,
+                '''SELECT receipt_id, mailbox, from_addr, iban, verified_domain, verified_url,
+                          source_message_id, job_id, status, created_at, resolved_at
+                   FROM portal_verified_iban_receipts
+                   WHERE mailbox = ANY(%s) AND status = 'pending'
+                   ORDER BY created_at DESC, receipt_id DESC
+                   LIMIT 50''',
+                (scope,),
+            )
+        pending_receipts = [dict(r) for r in (pending_rows or ())]
 
-        resolved_receipts = [dict(r) for r in (_safe_query(
+        resolved_rows = _safe_query(
             cur,
             '''SELECT receipt_id, mailbox, from_addr, iban, verified_domain, verified_url,
-                      source_message_id, job_id, status, created_at, resolved_at
+                      source_message_id, job_id, status, created_at, resolved_at, receipt_source
                FROM portal_verified_iban_receipts
                WHERE mailbox = ANY(%s) AND status <> 'pending'
                ORDER BY resolved_at DESC NULLS LAST, receipt_id DESC
                LIMIT 20''',
             (scope,),
-        ) or ())]
+        )
+        if resolved_rows is None:
+            resolved_rows = _safe_query(
+                cur,
+                '''SELECT receipt_id, mailbox, from_addr, iban, verified_domain, verified_url,
+                          source_message_id, job_id, status, created_at, resolved_at
+                   FROM portal_verified_iban_receipts
+                   WHERE mailbox = ANY(%s) AND status <> 'pending'
+                   ORDER BY resolved_at DESC NULLS LAST, receipt_id DESC
+                   LIMIT 20''',
+                (scope,),
+            )
+        resolved_receipts = [dict(r) for r in (resolved_rows or ())]
 
         ob_rows = _safe_query(
             cur,
@@ -1334,6 +1371,21 @@ def resolve_iban_receipt(conn, *, mailbox: str, receipt_id: int, action: str, ac
         cur.execute(
             'SELECT dokimasia.resolve_verified_iban_receipt(%s, %s, %s, %s)',
             (mailbox, int(receipt_id), action, actor),
+        )
+        row = cur.fetchone()
+    return str(row[0]) if row and row[0] is not None else 'not_found'
+
+
+def manage_payment_anchor(
+    conn, *, mailbox: str, from_addr: str, iban: str, action: str, actor: str,
+) -> str:
+    """Verify or revoke a payment anchor via least-privilege SECURITY DEFINER function."""
+    if action not in PAYMENT_ANCHOR_ACTIONS:
+        raise ValueError(f'unsupported payment anchor action: {action!r}')
+    with conn, conn.cursor() as cur:
+        cur.execute(
+            'SELECT dokimasia.manage_payment_anchor(%s, %s, %s, %s, %s)',
+            (mailbox, from_addr, iban, action, actor),
         )
         row = cur.fetchone()
     return str(row[0]) if row and row[0] is not None else 'not_found'
