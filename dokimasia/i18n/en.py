@@ -723,6 +723,7 @@ STRINGS = {
         "bulk": "Bulk mail",
         "mature_contact": "Established contact",
         "routine_paid_service": "Routine paid service",
+        "policy_preset": "Routine inquiry for mailbox policy preset",
         "no_sensitive_ask": "No sensitive request found",
         "ask_seen_before": "Request was seen before",
         "input_missing": "Required input unavailable",

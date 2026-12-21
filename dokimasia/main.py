@@ -798,6 +798,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                                        relation=relation, brand_domains=brand_sets,
                                        tactics=tactic_matches, thread_history=thread_hist,
                                        domain_peer=domain_peer, mailbox_profile=mb_profile,
+                                       mailbox_role_profile=getattr(cfg, "mailbox_profile", None),
                                        domain_relation=domain_relation,
                                        mailbox_surprise_line=mb_surprise_line,
                                        composite_drift=composite_drift,
@@ -1114,6 +1115,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             style_sample_n=style_sample_n,
             flood_buried_alert=flood_buried_alert,
             human_trusted=_inv_human_trusted,
+            mailbox_profile=getattr(cfg, "mailbox_profile", None),
         )
 
     gate_available = isinstance(store, Store)
@@ -1761,6 +1763,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                     ocr_timed_out=bool(attachment_findings.get('ocr_timed_out')),
                     source_folder=(done['folder'] if done.get('moved') and done.get('folder') else ''),
                     max_links=cfg.limits.max_links,
+                    mailbox_profile=getattr(cfg, "mailbox_profile", None),
                 )
                 if inspection - {'inspection_disabled'}:
                     inv_payload['inspection_incomplete'] = True
@@ -2235,6 +2238,7 @@ def _enqueue_human_investigation(
     brand_verified=False,
     ocr_has_text=False,
     max_links: int | None = None,
+    mailbox_profile=None,
 ):
     payload = investigator_worker.build_job_payload(
         facts=facts, auth=auth, signals=signals_dict, verdict=verdict,
@@ -2247,6 +2251,7 @@ def _enqueue_human_investigation(
         relation=relation, brand_verified=brand_verified,
         source_folder=source_folder,
         max_links=max_links,
+        mailbox_profile=mailbox_profile,
     )
     return investigator_worker.enqueue_job(
         store,

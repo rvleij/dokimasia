@@ -10,42 +10,42 @@ For a side-by-side comparison with commercial ICES platforms, see [`docs/commerc
 
 | Area | Design Choice |
 |---|---|
-| **Built-In Investigator** | **In-process background Investigator** integrated directly with each mailbox worker, extended with an open **A2A (Agent-to-Agent) JSON-RPC 2.0 client** so the Investigator can consult external or personal specialist agents for context. |
-| **Two-Tier AI Model Split** | Fast, low-cost `[llm]` evaluates every arriving message in `< 2s`, while a stronger reasoning `[investigator_llm]` investigates only the uncertain or behavioral-pivot ~5–15% slice (falling back to `[llm]` when omitted). |
-| **IMAP Context Retrieval** | Read-only header and full-body `TEXT` search across `INBOX`, `Archive`, and `Sent` (always read-only `EXAMINE` / `BODY.PEEK[]`, strictly skipping `Trash`/`Junk`). |
-| **Outbound Web Verification** | Opt-in search API plus sandboxed canonical-page HTTPS lookup (e.g., verifying a newly introduced IBAN on a supplier's official website), strictly forbidding ever following raw email URLs, tracking links, or touching internal/private IP addresses. |
-| **Verdict Authority & Prompt-Injection Defense** | **Deterministic verification guards:** The Investigator can freely escalate risk (`>= 0.75` confidence) and can clear soft warnings or legitimately *new* (unanchored) IBAN warnings **only when deterministic checks verify provenance** (e.g., exact normalized IBAN found over HTTPS on the authenticated sender's website, an earlier matching request in `Sent`, or an established organization baseline). Hard cryptographic, threat-feed, active-attachment, and changed-IBAN warnings remain strictly non-lowerable. |
-| **Execution Pipeline** | Fast intake (<2s) provides immediate protection on clear high-risk hits, holds ambiguous initial pushes until deep investigation finishes, and executes mailbox updates exclusively through the mailbox's single-writer worker with conditional-store checks. |
+| **Unified Background Investigator** | **One in-process background Investigator** integrated with each mailbox worker, retiring legacy inline second-opinion LLM calls and legacy external Tier-3 hooks, and extended with an open **A2A (Agent-to-Agent) JSON-RPC 2.0 client** for optional personal or specialist agents. |
+| **Two-Stage AI Model Split** | Fast, low-cost `[llm]` evaluates every arriving message in under two seconds, while a stronger reasoning `[investigator_llm]` investigates the uncertain or behavioral-pivot ~5–15% slice (falling back to `[llm]` when omitted). |
+| **IMAP Context Retrieval** | Read-only header and full-body search across `INBOX`, `Archive`, and `Sent` (never marking messages as read, and strictly skipping `Trash` and `Junk`). |
+| **Outbound Web Verification** | Opt-in search API plus sandboxed official-site HTTPS lookup (verifying a newly introduced IBAN on a supplier's official website), strictly forbidding ever following raw email URLs, tracking links, or touching internal/private IP addresses. |
+| **Universal Safety Seatbelt** | **Deterministic safety boundaries around AI judgment:** Hard cryptographic, threat-feed, active-attachment, prompt-injection, high-confidence lookalike, and changed-IBAN warnings — plus three high-risk combinations (webmail reply redirect + sensitive request, off-channel move + sensitive request, unauthenticated payment demand) — can never be lowered. When none of those fire, the Investigator can quietly clear soft warnings and initial model-only suspicions after verifying context with its read-only tools at 85% confidence or higher, and can always escalate risk at 75% confidence or higher. |
+| **Context-Aware Smart IBAN** | Passive IBANs in newsletters, legal signatures, or automatic-debit receipts are ignored. Logical first-time payment IBANs verified by the Investigator (or matched on the sender's official HTTPS website) clear quietly and save a locked baseline so any later *different* IBAN triggers an immediate non-overridable warning. |
+| **Mailbox Role Profiles** | Optional `[mailbox_profile]` settings (`strict_personal`, `balanced`, `business_ap`, `inbound_support`, plus a short plain-language `role_description`) give both AI stages accurate mailbox expectations without ever relaxing hard security invariants. |
+| **Execution Pipeline** | Fast intake protects clear high-risk threats immediately, holds ambiguous pushes quietly until background investigation finishes, and applies mailbox updates exclusively through each mailbox's single-writer worker with conditional-store checks. |
 | **Storage & Privacy Model** | Compact behavioral, identity, style, and thread metadata live in PostgreSQL while raw email bodies are read on demand from IMAP and never persisted to the database. |
-| **Doubt / Pivot Gate** | Escalates uncertain traffic (~5–15%): initial review flags, low-confidence safe predictions (`< 0.85`), and behavioral, request, impersonation, style, cloud-link, or payment shifts — even when fast triage alone considers the email safe. |
-| **Auto-Clear UX & Learning** | Logs quietly cleared soft flags in **Investigations**. On website-verified new IBANs, clears the inbox flag and shows a non-blocking receipt with a 1-click *"Pin as trusted IBAN"* button in **Investigations**. Changed IBANs are never cleared automatically. |
-| **A2A Privacy & Trust Boundary** | Disabled by default and configured per mailbox: `entity_only` default (zero PII) or opt-in `trusted_local_excerpt` for self-hosted personal agents. A2A answers remain strictly advisory and cannot override deterministic floors. |
+| **A2A Privacy & Trust Boundary** | Disabled by default and configured per mailbox: entity-only zero-PII mode by default, or explicit opt-in local excerpts for self-hosted personal agents. A2A answers remain strictly advisory and cannot override safety safeguards. |
 
 ---
 
 ## 2. How Each Capability Protects Your Mailbox
 
-- **Full Conversation & `Sent` Awareness:** Reads real multi-turn conversation threads across `INBOX`, `Archive`, and `Sent` on demand (read-only), rather than seeing only inbound headers.
-- **Personal Identity & Supplier Social Graph:** Learns contacts and supplier domains from live traffic and a 180-day read-only IMAP backfill to catch display-name impersonation of people you know, cousin-domain lookalikes targeting your own suppliers, `Cc` drops, and mid-thread `Reply-To` shifts.
-- **Per-Sender Stylometry & Mailbox Role Baselines:** Learns each sender's typical register/formality, signature phone/org markers, link/attachment habits, and send-hour patterns alongside each mailbox's role (`high_cold_support`, `transactional_billing`, `personal_general`, `low_volume`) and arrival volume norms.
-- **Post-Compromise (VEC) & Subtle Shift Detection:** Spots dormant-thread revivals, partial `Cc` drops paired with sensitive requests, first-time sensitive asks on established two-way senders, combined subtle behavioral drift (investigated quietly before alerting), email-bombing floods (elevation for buried security/MFA/bank alerts), and linkless callback phishing (TOAD).
-- **Evidence-Backed Autonomous Investigation:** Routes ambiguous emails to the reasoning Investigator with 9 read-only tools covering IMAP history, PostgreSQL baselines, cached RDAP/DNS/Certificate Transparency/CNAME domain posture, opt-in web verification, and opt-in A2A agents.
-- **Deep Offline Attachment Sandbox & OCR:** Inspects PDF active content structures, PDF text/QR/URI annotations, image QR codes, offline Tesseract OCR (`eng`/`nld`/`deu`) on images and scanned PDFs, `.svg` active scripts/links, `.ics` invites, and Office XML remote templates/hyperlinks inside an offline isolated container without saving raw OCR text or attachment bytes.
-- **Outbound `Sent` Watch & Community Detection Packs:** Monitors `Sent` in read-only mode to alert urgently when you reply to a flagged phishing thread or show an unusual outbound burst, backed by declarative SaaS-abuse, tactic, and regional intent packs.
+- **Full Conversation & `Sent` Awareness:** Reads real multi-turn conversation threads across `INBOX`, `Archive`, and `Sent` on demand in read-only mode, rather than judging an email from inbound headers alone.
+- **Personal Identity & Supplier Social Graph:** Learns contacts and supplier domains from live traffic and a 180-day read-only backfill to spot display-name impersonation, cousin-domain lookalikes, recipient drops, and mid-thread reply-address shifts.
+- **Per-Sender Style & Mailbox Role Context:** Learns each sender's typical register, signature markers, link and attachment habits, and send-hour patterns alongside each mailbox's learned traffic profile and optional operator-configured role preset.
+- **Post-Compromise & Subtle Shift Detection:** Spots dormant-thread revivals, partial recipient drops paired with sensitive requests, first-time sensitive asks on established two-way senders, combined subtle behavioral drift (investigated quietly before alerting), email-bombing floods (elevating buried security, MFA, and bank alerts), and linkless callback phishing.
+- **Evidence-Backed Autonomous Investigation:** Routes ambiguous emails to the reasoning Investigator with nine read-only tools covering mailbox history, PostgreSQL baselines, cached domain-age and DNS posture checks, opt-in web verification, and opt-in A2A agents.
+- **Deep Offline Attachment Sandbox & OCR:** Inspects PDF active content, PDF text/QR/URI annotations, image QR codes, offline Tesseract OCR (`eng`/`nld`/`deu`) on images and scanned PDFs, SVG active scripts/links, calendar invites, and Office remote templates/hyperlinks inside an isolated offline container without saving raw OCR text or attachment bytes.
+- **Outbound `Sent` Watch & Community Detection Packs:** Monitors `Sent` in read-only mode to alert urgently when you reply to a flagged phishing thread or show an unusual outbound burst, backed by declarative abused-cloud, tactic, and regional intent packs.
 
 ---
 
 ## 3. Pivot-Detection Principles & Red-Team Controls
 
-Dokimasia follows **Kerckhoffs's Principle**: publishing 100% of the detection rules and prompts reveals nothing about your private IMAP history, `Sent` messages, verified IBAN anchors, or contact baselines — and every social-engineering attack still hits the **action bottleneck (the pivot)** when shifting from benign rapport to a link, login, file, data request, off-channel move, or payment instruction.
+Dokimasia follows **Kerckhoffs's Principle**: publishing all detection rules and prompts reveals nothing about your private mailbox history, `Sent` messages, saved IBAN baselines, or contact graphs — and every social-engineering attack still hits the **action bottleneck (the pivot)** when shifting from benign conversation to a link, login, file, data request, off-channel move, or payment instruction.
 
 Key adversarial bypass strategies and how Dokimasia blocks them:
 
-1. **Off-Channel Pivot (Email grooming → WhatsApp/Phone):** Requesting an off-channel phone/chat switch with an unrecognized handle or number routes directly to deep investigation.
-2. **"No-Topic-Pivot" Hijack (Real compromised vendor on an expected invoice):** Caught through verified IBAN anchors, `Cc`-drop checks, per-sender signature/phone shifts, and sender infrastructure or timing drift.
-3. **Indirect Prompt Injection (inside HTML, PDFs, OCR text, quoted replies, or websites):** Defeated by deterministic hidden-text/injection detection (hard floor), per-job randomized untrusted data delimiters, strictly read-only parameterized tools, and programmatic enforcement that AI output can **never** weaken hard warnings or changed-IBAN alerts.
-4. **Baseline Poisoning ("Boiling the Frog"):** Relationship maturity tiers ensure one-way or brand-new threads never earn established two-way trust, and baselines update only after clean, authenticated, non-flagged deliveries (or after explicit human confirmation of legitimacy).
-5. **Cloud-Document Indirection (SharePoint/Google Docs/Canva/DocuSign):** Flagged when introduced with an action request by an unknown sender or an established sender who has never used that cloud platform with you before.
+1. **Off-Channel Pivot (Email grooming to WhatsApp or phone):** Requesting an off-channel phone or chat switch with an unrecognized number routes to deep investigation, and combining an off-channel request with a payment, credential, or personal-data request stays locked for human review.
+2. **"No-Topic-Pivot" Hijack (Compromised real vendor on an expected invoice):** Caught through locked IBAN baselines (including first-time observed baselines), recipient-drop checks, sender signature or phone shifts, and infrastructure or timing drift.
+3. **Indirect Prompt Injection (inside HTML, PDFs, OCR text, quoted replies, or websites):** Defeated by hard prompt-injection detection, per-run randomized untrusted data delimiters, strictly read-only parameterized tools, and programmatic enforcement that AI output can **never** weaken hard warnings, compound risk combinations, or changed-IBAN alerts.
+4. **Baseline Poisoning ("Boiling the Frog"):** Relationship maturity tiers ensure one-way or brand-new threads never earn established two-way trust, baselines update only after clean authenticated deliveries (or explicit human confirmation), and an existing IBAN baseline can never be overwritten automatically by a different account number.
+5. **Cloud-Document Indirection (SharePoint, Google Docs, Canva, DocuSign):** Flagged when introduced with an action request by an unknown sender or an established sender who has never used that cloud service with you before.
 
 ---
 
@@ -53,19 +53,19 @@ Key adversarial bypass strategies and how Dokimasia blocks them:
 
 ```mermaid
 flowchart TD
-    IMAP["IMAP Server (INBOX / Archive / Sent)"] -->|"Read-only BODY.PEEK (Single Mailbox Writer)"| P1["Fast Intake: Rules + Contact Graph + Offline Attachment/OCR Sandbox"]
-    P1 --> FastLLM["Fast AI Triage: [llm] + Compact Baselines + Tactic Memory"]
+    IMAP["IMAP Server (INBOX / Archive / Sent)"] -->|"Read-only fetch (Single Mailbox Writer)"| P1["Stage 1 Intake: Layered Signals + Baselines + Offline Attachment/OCR Sandbox"]
+    P1 --> FastLLM["Stage 1 Fast AI Triage: [llm] + Compact Baselines + Mailbox Role Profile"]
     FastLLM --> Gate{"Doubt / Pivot Gate (~5-15% of mail)"}
 
     Gate -->|"High-Conf Safe, No Pivot, No Floor"| FastSafe["Done Safe (<1-2s)"]
-    Gate -->|"High-Risk Hit (suspicious flag / phishing move)"| Immediate["Immediate Flag/Move (INBOX Protected) + Queue Async Enrichment"]
-    Gate -->|"Uncertain (review OR low-conf safe <0.85 OR Pivot)"| Hold["Hold Alert + Queue Background Investigation"]
+    Gate -->|"Hard Threat or Stage-1 Phishing"| Immediate["Immediate Flag/Move (INBOX Protected) + Queue Async Enrichment"]
+    Gate -->|"Soft Warning, Model-Only Suspicious, Low-Conf Safe, or Pivot"| Hold["Hold Alert + Queue Background Investigation"]
 
-    Immediate --> Worker["Background Investigator ([investigator_llm])"]
+    Immediate --> Worker["Unified Background Investigator ([investigator_llm])"]
     Hold --> Worker
 
     subgraph ToolBelt["Read-Only Bounded Tool Belt (9 Tools, Scoped per Mailbox)"]
-        T1["Mailbox Context: EXAMINE + BODY.PEEK (Thread, Sent, Sender, Org, Body Search)"]
+        T1["Mailbox Context: Thread, Sent, Sender, Colleague, and Full-Body Search"]
         T2["Baselines & Memory: Contact Graph, Style Profiles, Payment Anchors, Tactics"]
         T3["Passive Domain Intel: Cached RDAP + DNS MX/SPF/DMARC/CNAME + CT Logs + Optional VT"]
         T4["Web Verification (Opt-In): Search API + Sandboxed Official-Site Fetch (Never Email URLs)"]
@@ -73,12 +73,12 @@ flowchart TD
     end
 
     Worker <--> ToolBelt
-    Worker --> Contract["Deterministic Lowering & Provenance Safeguards"]
+    Worker --> Contract["Universal Safety Seatbelt (Hard Invariants + 3 Compound Risk Checks)"]
 
-    Contract -->|"Upgrade (e.g. -> phishing, Conf >= 0.75)"| OutboxUp["Queue Outbox: Owned-Flag Upgrade/Move + Alert"]
-    Contract -->|"Proven Soft Clear (e.g. Sent Solicitation Proof)"| OutboxSoft["Quiet Clear in INBOX + Portal Investigations Log"]
-    Contract -->|"Verified New Unanchored IBAN (Official HTTPS Match)"| OutboxIban["Clear INBOX Flag + Non-Blocking 1-Click IBAN Pin Receipt"]
-    Contract -->|"Hard Floor, Changed IBAN, Confirmed Suspicious, or Unresolved Doubt"| OutboxHuman["Keep INBOX Warning + Portal Decision Card"]
+    Contract -->|"Upgrade (Conf >= 0.75)"| OutboxUp["Queue Outbox: Owned-Flag Upgrade/Move + Alert"]
+    Contract -->|"Grounded Safe Clear (Conf >= 0.85, Tool-Verified, No Seatbelt Veto)"| OutboxSoft["Quiet Clear in INBOX + Portal Investigations Log"]
+    Contract -->|"Verified or Logical First-Time IBAN"| OutboxIban["Clear INBOX Flag + Save Locked IBAN Baseline + Portal Receipt"]
+    Contract -->|"Hard Invariant, Compound Risk, Changed IBAN, or Unresolved Doubt"| OutboxHuman["Keep INBOX Warning + Portal Decision Card"]
 
     OutboxUp --> DaemonExec["Single-Writer Mailbox Worker (Conditional Execution)"]
     OutboxSoft --> DaemonExec
@@ -88,12 +88,13 @@ flowchart TD
 
 ### Core Guardrails
 
-1. **Single IMAP Writer per Mailbox:** Only a mailbox's own dedicated worker modifies IMAP flags or moves mail, using conditional CONDSTORE checks (`UNCHANGEDSINCE`, including clean `profile_unflag` removal of stale colour/keyword bits on Dokimasia-owned upgrades and aborting if human `\Seen` or unflag occurs mid-upgrade). Confirmed `suspicious` remains flagged orange in `INBOX` (`keep_human`), while unread Dokimasia-owned mail upgraded to `phishing` moves to `AI Quarantine`. Background investigation and 180-day backfill sessions open strictly read-only `EXAMINE` + `BODY.PEEK[]` connections, never set `\Seen`, never overwrite human `\Flagged`, skip `Trash`/`Junk`, and never auto-move mail to `Junk`.
-2. **Never Follow Email URLs:** Opt-in web lookup only queries configured search APIs or fetches **canonical public HTTPS pages** on the authenticated sender's own domain (no raw email URLs, no tracking query strings, strict SSRF protection blocking private/loopback/link-local/metadata IPs, IP-pinned TCP+TLS, tight size/timeout/redirect caps).
-3. **Deterministic Authority Over Verdict Lowering:**
-   - **Untouchable hard floors:** Elevated multi-signal threats, DMARC failure on brand or known domains, domain or image OCR lookalikes, punycode spoofing, misleading link text, OpenPhish/VirusTotal hits, confirmed spam history, newly registered domains, active attachment content, hidden-HTML/prompt-injection directives, and **changed IBANs** against a verified payment anchor can never be lowered.
-   - **Provenance-gated clears (uncertain `review` warnings only, confidence `>= 0.85`):** Soft or behavioral cues can be cleared only when deterministic checks confirm corroborating evidence (such as a matching `Sent` solicitation, established DMARC-aligned organization history, or high-confidence benign reconciliation with zero active risk signals). A legitimately *new* (unanchored) IBAN can be cleared only when the exact normalized IBAN is found in an HTTPS page on the authenticated sender's own DMARC-aligned domain with zero invoice warnings or unreadable payment attachments (documented in [`docs/threat-model.md`](threat-model.md)).
-4. **Strict Per-Mailbox Isolation:** Profiles, IMAP searches, Investigator jobs, and A2A agent configurations are strictly scoped to one mailbox and never leak between users.
+1. **Single IMAP Writer per Mailbox:** Only a mailbox's own dedicated worker modifies flags or moves mail, using conditional checks and aborting if you read or unflag a message mid-upgrade. Confirmed suspicious mail remains flagged orange in your inbox, while unread Dokimasia-owned mail upgraded to phishing moves to `AI Quarantine` when independent evidence supports the move. Background investigation and 180-day backfill sessions stay strictly read-only, never mark messages as read, never overwrite human flags, skip `Trash` and `Junk`, and never auto-move mail to `Junk`.
+2. **Never Follow Email URLs:** Opt-in web lookup only queries configured search APIs or fetches canonical public HTTPS pages on the authenticated sender's own domain — never raw email URLs, tracking links, or private IP ranges.
+3. **Universal Safety Seatbelt Over Verdict Lowering:**
+   - **Untouchable hard safeguards:** Stage-1 phishing verdicts, failed brand authentication, own-address spoofing, high-confidence lookalikes and punycode spoofing, conflicting link-text mismatches, OpenPhish or VirusTotal hits, confirmed spam history, newly registered domains, active attachment content, prompt-injection directives, incomplete inspections, and **changed IBANs** against any verified or recorded baseline can never be lowered.
+   - **Three compound risk vetoes:** A webmail reply redirect paired with a sensitive request, an off-channel move paired with a sensitive request, or an unauthenticated payment demand always remains held for human review.
+   - **Grounded AI clearing (85% confidence or higher):** When none of the above safeguards fire and the Investigator verifies context with its read-only tools, it can quietly clear soft warnings, initial model-only suspicions, and logical first-time IBANs (recording a locked first baseline with one-click verify/revoke controls in the portal).
+4. **Strict Per-Mailbox Isolation:** Profiles, mailbox searches, Investigator jobs, mailbox role settings, and A2A agent configurations are strictly scoped to one mailbox and never leak between users.
 
 ---
 
@@ -101,6 +102,10 @@ flowchart TD
 
 ```toml
 # --- Per-mailbox config (config/mailboxes/<label>.toml) ---
+[mailbox_profile]
+policy_preset = "balanced" # "strict_personal" | "balanced" | "business_ap" | "inbound_support"
+role_description = "Personal household inbox; routine utility bills, school, and club mail are normal."
+
 [investigator_llm]
 # Stronger reasoning model for background investigations (unset fields inherit from [llm])
 base_url = "https://api.example.com/v1"

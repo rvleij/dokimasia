@@ -1111,6 +1111,7 @@ def _deep_investigate(
             "max_links": evidence.effective_link_limit(
                 getattr(getattr(cfg, "limits", None), "max_links", None)
             ),
+            "mailbox_profile": getattr(cfg, "mailbox_profile", None),
         }
         extra_kw = {key: value for key, value in options.items() if has_varkw or key in params}
     except (TypeError, ValueError):

@@ -723,6 +723,7 @@ STRINGS = {
         "bulk": "Massen-E-Mail",
         "mature_contact": "Etablierter Kontakt",
         "routine_paid_service": "Routinemäßiger kostenpflichtiger Dienst",
+        "policy_preset": "Routineanfrage gemäß gewähltem Postfachprofil",
         "no_sensitive_ask": "Keine sensible Anfrage gefunden",
         "ask_seen_before": "Anfrage kam bereits vor",
         "input_missing": "Erforderliche Eingabe nicht verfügbar",

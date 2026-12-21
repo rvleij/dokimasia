@@ -148,6 +148,7 @@ def build_job_payload(
     evidence_snapshot: dict | None = None,
     delivery_sha256: str | None = None,
     max_links: int | None = None,
+    mailbox_profile: Any = None,
 ) -> dict[str, Any]:
     """Build a sanitized, zero-raw-body JSON snapshot of Phase-1 facts for PG storage."""
     pay = payment or {}
@@ -339,6 +340,13 @@ def build_job_payload(
     }
     if delivery_sha256:
         out["delivery_sha256"] = delivery_sha256
+    if mailbox_profile is not None:
+        preset, role_desc = investigator._resolve_mailbox_profile(mailbox_profile)
+        if preset != "balanced" or role_desc:
+            mp_out: dict[str, str] = {"policy_preset": preset}
+            if role_desc:
+                mp_out["role_description"] = role_desc
+            out["mailbox_profile"] = mp_out
     # The capped representation must never erase a blocker in the tail.
     # Link snapshot completeness only guards `_has_external_payment_link` on payment/bill
     # emails; non-payment emails already ran full Phase-1 rule_signals on the raw message.
@@ -1134,6 +1142,7 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
             transport=transport,
             full_body_search=full_body_search,
             readonly_imap=True,
+            mailbox_profile=payload.get("mailbox_profile") or getattr(cfg, "mailbox_profile", None),
         )
         contract = trace["contract"]
         outcome = str(contract["outcome"])
