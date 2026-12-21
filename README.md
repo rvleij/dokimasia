@@ -111,7 +111,7 @@ Start safely in `mode = "dark"` (observe-only), verify verdicts in the portal at
 
 | Guide | What it covers |
 |---|---|
-| [**Getting Started & Installation**](docs/getting-started.md) | Complete installation with `init_cli`, Docker Compose, automatic PostgreSQL + pgvector setup, `instance.toml`, mailbox config, portal login, alerts, and safe rollout |
+| [**Getting Started & Installation**](docs/getting-started.md) | Complete installation with the interactive setup wizard, Docker Compose, automatic PostgreSQL + pgvector setup, `instance.toml`, mailbox config, portal login, alerts, and safe rollout |
 | [**Updating & Rollback**](docs/updating.md) | Safe upgrades (`docker compose pull && docker compose up -d`), backups, automatic database migrations, 180-day profile backfill, secret rotation, and rollback |
 | [**IMAP Provider Setup**](docs/imap-providers.md) | Configuring Mailcow/Dovecot, Fastmail, Gmail (App Password), and generic IMAP servers (`authserv_id`, optional Rspamd, color flags vs `\Flagged`) |
 | [**LLM Models & Providers**](docs/llm-providers.md) | Choosing fast initial triage (`[llm]`) vs. reasoning investigation (`[investigator_llm]`) models, provider configs (Ollama Cloud, OpenAI, OpenRouter, DeepInfra, local Ollama/vLLM), tuning tips, and cost estimates |

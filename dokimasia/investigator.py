@@ -2605,15 +2605,17 @@ def build_investigator_initial_prompt(
         "queryable_domains": sorted(allowed_domains or set())[:20],
     }
     preset, role_desc = _resolve_mailbox_profile(mailbox_profile)
-    if preset != "balanced" or role_desc:
+    clean_desc = (
+        classify._sanitize_metadata_field(role_desc, config.MAX_ROLE_DESCRIPTION_CHARS)
+        if role_desc else ""
+    )
+    if preset != "balanced" or clean_desc:
         mp_summary: dict[str, Any] = {
             "policy_preset": preset,
             "context_only": True,
         }
-        if role_desc:
-            mp_summary["role_description"] = classify._sanitize_metadata_field(
-                role_desc, config.MAX_ROLE_DESCRIPTION_CHARS
-            )
+        if clean_desc:
+            mp_summary["role_description"] = clean_desc
         meta_summary["mailbox_profile"] = mp_summary
     if sig.get("structural_dsn") is True:
         meta_summary["structural_dsn"] = True

@@ -11,7 +11,9 @@ import logging
 import math
 import os
 import pathlib
+import re
 import tomllib
+import unicodedata
 
 from .policy import (
     DEFAULT_QUARANTINE_FOLDER,
@@ -459,22 +461,47 @@ def load_config(path: str | pathlib.Path) -> Config:
     )
 
 
+_MAX_ROLE_SCAN_CHARS = 65536
+_ROLE_DELIM_RE = re.compile(
+    r"\[\s*/?\s*(?:metadata|links|gemeten\s+feiten|fase\s+1\s+aanleiding|"
+    r"mailtekst[^\n\]]*|ocr-bijlage[^\n\]]*|ocr_excerpt|"
+    r"phase_1_dossier|untrusted_email_content)\s*\]"
+    r"|\[\s*/?\s*(?:mailtekst|ocr-bijlage|phase_1_dossier|untrusted_email_content)\b"
+    r"|<\s*/?\s*(?:mail|untrusted_[^\n>]*)\s*>"
+    r"|<\s*/?\s*untrusted_\w*",
+    re.IGNORECASE,
+)
+
+
+def _strip_role_delimiters(text: str) -> str:
+    """Strip prompt framing tags until a bounded fixed point (replacing brackets if still changing)."""
+    stripped = text
+    if "[" not in stripped and "<" not in stripped:
+        return stripped
+    for _ in range(12):
+        updated = _ROLE_DELIM_RE.sub("", stripped)
+        if updated == stripped:
+            return stripped
+        stripped = updated
+    return stripped.replace("[", "(").replace("<", "(")
+
+
 def _sanitize_role_description(raw: str) -> str:
-    """Normalize a single-line operator role description and strip prompt framing tags."""
-    cleaned = "".join(
-        " " if ch in ("\r", "\n", "\t") else ("" if (ord(ch) < 0x20 or ord(ch) == 0x7F) else ch)
-        for ch in raw
-    )
-    cleaned = " ".join(cleaned.split())
-    for tok in (
-        "[METADATA]", "[/METADATA]", "[MAILTEKST", "[/MAILTEKST]",
-        "[PHASE_1_DOSSIER]", "[/PHASE_1_DOSSIER]",
-        "<UNTRUSTED_", "</UNTRUSTED_", "<MAIL>", "</MAIL>",
-    ):
-        while tok.lower() in cleaned.lower():
-            idx = cleaned.lower().find(tok.lower())
-            cleaned = cleaned[:idx] + cleaned[idx + len(tok):]
-    return " ".join(cleaned.split())[:MAX_ROLE_DESCRIPTION_CHARS].strip()
+    """Normalize a single-line operator role description and strip Unicode Cf/Cc + framing tags."""
+    bounded = str(raw or "")[:_MAX_ROLE_SCAN_CHARS]
+    chars: list[str] = []
+    for ch in bounded:
+        if ch in ("\r", "\n", "\t"):
+            chars.append(" ")
+        elif unicodedata.category(ch) in ("Cc", "Cf"):
+            continue
+        else:
+            chars.append(ch)
+    cleaned = " ".join("".join(chars).split())
+    cleaned = _strip_role_delimiters(cleaned)
+    cleaned = " ".join(cleaned.split())[:MAX_ROLE_DESCRIPTION_CHARS]
+    cleaned = _strip_role_delimiters(cleaned)
+    return " ".join(cleaned.split()).strip()
 
 
 def _mailbox_profile(raw: object) -> MailboxProfileCfg:

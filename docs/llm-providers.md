@@ -186,7 +186,7 @@ Fast triage sends the same system prompt on every email, and multi-step investig
 - Run a new model in `mode = "dark"` for 24–48 hours and check **Portal → Statistics** and **Portal → Investigations** for parse errors, timeouts, or noisy flags before enabling `flag_only` or `move`.
 
 ### 7. Why not classification-only ("System One") models?
-Single-logit classifiers cannot output structured explanations, claimed organization names, or parsed invoice fields (`payee`, `amount`, `iban`, `due_date`, `invoice_no`), nor can they drive multi-step tool calls during investigation. Standard Chat Completions models keep setup uniform and remain inexpensive at personal and small-team volumes.
+Single-logit classifiers cannot output structured explanations, claimed organization names, or parsed invoice details (payee, amount, IBAN, due date, and invoice number), nor can they drive multi-step tool calls during investigation. Standard Chat Completions models keep setup uniform and remain inexpensive at personal and small-team volumes.
 
 ---
 
@@ -239,7 +239,7 @@ Assuming ~2,000 input + ~180 output tokens per arriving email, ~10% reaching dee
 
 ## Response validation
 
-Cloud and local OpenAI-compatible endpoints use the same [reply checks](../dokimasia/classify.py). You can keep your current models, endpoints and keys. The reader accepts up to 2 MiB per chat response and 262,144 characters of answer text. Setting `max_tokens = 0` omits the provider token cap while retaining these limits.
+Cloud and local OpenAI-compatible endpoints use the same reply checks. You can keep your current models, endpoints and keys. The reader accepts up to 2 MiB per chat response and 262,144 characters of answer text. Setting `max_tokens = 0` omits the provider token cap while retaining these limits.
 
 For primary classification, return one JSON object with a recognized `verdict` and finite `confidence` from 0 to 1. Use JSON booleans for request flags. A Markdown fence, leading `<think>` block, or brief non-JSON wrapper around one unambiguous object is accepted. Duplicate keys, multiple JSON objects, non-finite numbers and incorrectly typed fields invalidate the answer. Keep explanations inside the response fields.
 

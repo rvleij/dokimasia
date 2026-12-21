@@ -134,10 +134,10 @@ Open `http://127.0.0.1:8793/` in your browser (or over SSH port forward / Tailsc
 
 ### Initial Inbox Catch-Up & Portal Controls (`[limits]`)
 
-When connecting an existing mailbox with years of email (`last_uid == 0`), Dokimasia prioritizes live protection and bounded AI spend:
+When connecting an existing mailbox with years of email for the first time, Dokimasia prioritizes live protection and bounded AI spend:
 
 - **Live-first anchoring:** Startup anchors immediately at the current tip of `INBOX` so every newly arriving message is screened in `< 2 s` ahead of historical backlog slices.
-- **Automatic 30-day silent catch-up:** Controlled in `config/mailboxes/<label>.toml` under `[limits]` (`initial_triage_days = 30`, `initial_triage_max_mails = 500`, `max_mails_per_cycle = 25`, `catchup_batch_size = 25`), Dokimasia quietly triages up to the newest 30 days of `INBOX` newest-first with push notifications suppressed (`suppress_push`), while populating Decision Cards in the portal. Set `initial_triage_days = 0` to watch only new arrivals from the current inbox tip.
+- **Automatic 30-day silent catch-up:** Controlled in `config/mailboxes/<label>.toml` under `[limits]` (`initial_triage_days = 30`, `initial_triage_max_mails = 500`, `max_mails_per_cycle = 25`, `catchup_batch_size = 25`), Dokimasia quietly triages up to the newest 30 days of `INBOX` newest-first with push notifications suppressed, while populating Decision Cards in the portal. Set `initial_triage_days = 0` to watch only new arrivals from the current inbox tip.
 - **Operator controls for older mail:** If older unprocessed `INBOX` mail remains, operators see a non-intrusive card in **Overview** (and full controls under **Senders & Learning**) with token estimates, scope choices (`Next 500`, `90 days`, `1 year`, or `Entire remaining inbox`), batch size (`10 / 25 / 50 / 100`), observe-only default toggle (leaving IMAP flags/folders untouched unless enabled), and `Pause / Resume / Cancel / Dismiss / Probe`.
 
 ### Standard (`runtime`) vs. Attested (`attested`) Images
