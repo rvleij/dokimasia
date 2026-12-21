@@ -160,7 +160,7 @@ def build_job_payload(
         relation=relation, max_links=link_limit,
     )
     accounts: list[dict[str, Any]] = []
-    seen_norm_ibans: set[str] = set()
+    accounts_by_iban: dict[str, dict[str, Any]] = {}
     for a in (pay.get("accounts") or ()):
         if not isinstance(a, dict):
             continue
@@ -168,12 +168,15 @@ def build_job_payload(
         norm_iban = "".join(raw_iban.split()).upper()
         entry_quoted = bool(a.get("quoted"))
         if norm_iban:
-            if norm_iban in seen_norm_ibans:
+            existing_item = accounts_by_iban.get(norm_iban)
+            if existing_item is not None:
+                if entry_quoted:
+                    existing_item["quoted"] = True
                 continue
-            seen_norm_ibans.add(norm_iban)
             item: dict[str, Any] = {"iban": norm_iban}
             if entry_quoted:
                 item["quoted"] = True
+            accounts_by_iban[norm_iban] = item
             accounts.append(item)
         else:
             # Keep blank/malformed entries so payment_incomplete() stays fail-closed.
@@ -195,7 +198,7 @@ def build_job_payload(
         "unknown_accounts": [
             {"iban": str(a.get("iban") or "")} if isinstance(a, dict) else {"iban": "".join(a.split()).upper()}
             for a in (pay.get("unknown_accounts") or ())[:evidence.PAYMENT_LIMIT]
-            if isinstance(a, dict) or (isinstance(a, str) and {"iban": "".join(a.split()).upper()} in accounts)
+            if isinstance(a, dict) or (isinstance(a, str) and "".join(a.split()).upper() in accounts_by_iban)
         ],
         "attachment_coverage": [
             {"status": str(r.get("status") or "")}

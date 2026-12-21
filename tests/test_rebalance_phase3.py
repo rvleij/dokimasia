@@ -396,11 +396,14 @@ class TestSmartIbanPairedSequences(unittest.TestCase):
         self.assertEqual(res_p1_l2["outcome"], "keep_human")
 
         # 11. Rapid <14d inbound-only domain warm-up ("Boiling the Frog") must not auto-anchor
-        import time as _time
+        from datetime import datetime, timedelta, timezone
         res_rapid = investigator.verify_evidence_contract(
             phase1_level=1, phase1_verdict="review",
             signals=base_sig, verdict_obj=base_v, payment=_body_pay(IBAN_GARDENER),
-            domain_relation={"dom": "tuinbedrijf.example", "in_n": 4, "out_n": 0, "in_junk": 0, "first_seen": _time.time() - 3600},
+            domain_relation={
+                "dom": "tuinbedrijf.example", "in_n": 4, "out_n": 0, "in_junk": 0,
+                "first_seen": datetime.now(timezone.utc) - timedelta(hours=1),
+            },
             inv_result=base_inv, tool_evidence={"tools_called": ["get_sender_history"]},
         )
         self.assertEqual(res_rapid["outcome"], "keep_human")
@@ -416,6 +419,24 @@ class TestSmartIbanPairedSequences(unittest.TestCase):
             payment=unreadable_pay,
         )
         self.assertIn("payment_attachment_unreadable", fl.blocked_reasons)
+
+        # 13. build_job_payload preserves quoted unknown_accounts without clipping
+        quoted_pay = bills.payment_deviation(
+            [{"iban": IBAN_ATTACKER, "quoted": True, "source": "received_body"}],
+            [IBAN_GARDENER],
+            mailbox="personal", from_addr="supplier@example.org", message_id="<q1@example.org>",
+        )
+        job_payload = investigator_worker.build_job_payload(
+            facts={"from_addr": "supplier@example.org", "from_domain": "example.org"},
+            auth=AUTH_STRONG,
+            signals={"floor": "suspicious", "hard": True, "signal_codes": ["payment_iban_changed"]},
+            verdict=base_v,
+            decision=policy.Decision(level=2, action="move_review", route="", colour="orange", kind="suspicious", alert=True, reasons=[]),
+            payment=quoted_pay,
+        )
+        self.assertEqual(job_payload["payment"]["unknown_accounts"], [{"iban": IBAN_ATTACKER}])
+        self.assertTrue(job_payload["payment"]["accounts"][0].get("quoted"))
+        self.assertNotIn("unknown_accounts_clipped", job_payload.get("inspection_incomplete_reasons") or ())
 
     def test_step_parser_validates_iban_context_logical_bool(self):
         ok = investigator._parse_step_json(
