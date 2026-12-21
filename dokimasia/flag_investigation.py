@@ -190,7 +190,8 @@ def _lowering_blockers(*, report: dict, sig: dict, verdict, payment: dict,
     anchors = {''.join(str(a).split()).upper() for a in (pay.get('anchors') or ()) if a}
     bill = getattr(verdict, 'bill', None) or {}
     bill_iban = ''.join(str(bill.get('iban') or '').split()).upper() if isinstance(bill, dict) else ''
-    if pay.get('accounts'):
+    passive_iban = bool(not report['first'].get('bill') and bills.is_passive_iban(verdict, pay))
+    if pay.get('accounts') and not passive_iban:
         account_ibans = {''.join(str(a.get('iban') or '').split()).upper()
                          for a in pay['accounts'] if isinstance(a, dict)}
         unanchored = (pay.get('anchor_status') != 'verified' or pay.get('unknown_accounts')
@@ -200,7 +201,10 @@ def _lowering_blockers(*, report: dict, sig: dict, verdict, payment: dict,
     if review_trace.guard("unanchored_iban", bill_iban and (pay.get('uncertain') or bill_iban not in anchors)):
         yield 'unanchored_iban', 'ongeankerd IBAN aanwezig'
     asks = verdict.asks_for or {}
-    is_bill_or_payment = bool(report['first'].get('bill') or bills.is_payment_context(verdict, payment))
+    is_bill_or_payment = bool(
+        report['first'].get('bill')
+        or (not passive_iban and bills.is_payment_context(verdict, payment))
+    )
     if is_bill_or_payment:
         if review_trace.guard("payment_spam_score", sig.get('rspamd_caught')):
             yield 'payment_spam_score', 'Rspamd-drempel overschreden bij betaal-/factuurmail'

@@ -36,7 +36,7 @@ from typing import Any
 
 from psycopg2.extras import Json, RealDictCursor
 
-from . import actions, clawback, decision_trace, features, imap_context, investigator, pipeline_metrics, policy, telemetry
+from . import actions, bills, clawback, decision_trace, features, imap_context, investigator, pipeline_metrics, policy, telemetry
 from . import investigation_evidence as evidence
 from .classify import Verdict
 from .imap_client import Mailbox
@@ -159,18 +159,25 @@ def build_job_payload(
         history=link_history, ocr_has_text=ocr_has_text, brand_verified=brand_verified,
         relation=relation, max_links=link_limit,
     )
-    accounts: list[dict[str, str]] = []
-    seen_norm_ibans: set[str] = set()
+    accounts: list[dict[str, Any]] = []
+    accounts_by_iban: dict[str, dict[str, Any]] = {}
     for a in (pay.get("accounts") or ()):
         if not isinstance(a, dict):
             continue
         raw_iban = str(a.get("iban") or "")
         norm_iban = "".join(raw_iban.split()).upper()
+        entry_quoted = bool(a.get("quoted"))
         if norm_iban:
-            if norm_iban in seen_norm_ibans:
+            existing_item = accounts_by_iban.get(norm_iban)
+            if existing_item is not None:
+                if entry_quoted:
+                    existing_item["quoted"] = True
                 continue
-            seen_norm_ibans.add(norm_iban)
-            accounts.append({"iban": norm_iban})
+            item: dict[str, Any] = {"iban": norm_iban}
+            if entry_quoted:
+                item["quoted"] = True
+            accounts_by_iban[norm_iban] = item
+            accounts.append(item)
         else:
             # Keep blank/malformed entries so payment_incomplete() stays fail-closed.
             accounts.append({"iban": ""})
@@ -191,7 +198,7 @@ def build_job_payload(
         "unknown_accounts": [
             {"iban": str(a.get("iban") or "")} if isinstance(a, dict) else {"iban": "".join(a.split()).upper()}
             for a in (pay.get("unknown_accounts") or ())[:evidence.PAYMENT_LIMIT]
-            if isinstance(a, dict) or (isinstance(a, str) and {"iban": "".join(a.split()).upper()} in accounts)
+            if isinstance(a, dict) or (isinstance(a, str) and "".join(a.split()).upper() in accounts_by_iban)
         ],
         "attachment_coverage": [
             {"status": str(r.get("status") or "")}
@@ -1132,7 +1139,96 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
         outcome = str(contract["outcome"])
         iban_proof = (trace.get("tool_evidence") or {}).get("iban_website_proof")
 
+        def _fail_closed_iban_context(orig_contract: dict[str, Any], reason: str) -> dict[str, Any]:
+            p1_lvl = max(1, min(3, int(job["phase1_level"] or 1)))
+            p1_act, p1_col = investigator.LEVEL_ACTION_COLOUR[p1_lvl]
+            refs = [
+                r for r in (orig_contract.get("evidence_refs") or ())
+                if r != "contract:iban_context_logical_clear"
+            ]
+            routes = [
+                "iban_context_evaluated" if r == "iban_context_success" else r
+                for r in (orig_contract.get("evidence_routes") or ())
+            ]
+            blocked = list(dict.fromkeys([reason, *(orig_contract.get("blocked_reasons") or ())]))
+            updated = {k: v for k, v in orig_contract.items() if k != "observed_iban"}
+            updated.update({
+                "outcome": "keep_human",
+                "reason": reason,
+                "blocked_reason": reason,
+                "blocked_reasons": blocked,
+                "evidence_refs": refs,
+                "evidence_routes": routes,
+                "target_level": p1_lvl,
+                "target_action": p1_act,
+                "target_colour": p1_col,
+            })
+            return updated
+
         with _pg_tx(db), db.cursor() as cur:
+            # Context-Aware Smart IBAN: serialize on (mailbox, sender) and verify no conflicting
+            # anchor was inserted concurrently before committing trace/outbox. Never overwrites
+            # or appends a second IBAN, and fails closed if sender/store is missing or a different
+            # anchor already exists.
+            if (
+                outcome == "iban_verified_clear"
+                and str(contract.get("reason") or "") == "iban_context_logical_clear"
+            ):
+                observed_iban = str(contract.get("observed_iban") or "").replace(" ", "").upper()
+                from_addr_norm = str(facts.get("from_addr") or "").strip().lower()
+                if not from_addr_norm or not observed_iban or not bills.valid_iban(observed_iban):
+                    outcome = "keep_human"
+                    contract = _fail_closed_iban_context(contract, "unverified_or_changed_iban")
+                else:
+                    src_mid = message_id or f"uid:{uidvalidity}:{uid}"
+                    cur.execute("SELECT to_regclass('dokimasia.payment_anchors') IS NOT NULL AS ok")
+                    if _first_col(cur.fetchone()):
+                        lock_key = json.dumps(["payment-anchor", mailbox.strip().lower(), from_addr_norm])
+                        cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (lock_key,))
+                        cur.execute(
+                            "SELECT iban FROM dokimasia.payment_anchors "
+                            "WHERE mailbox = %s AND lower(from_addr) = lower(%s)",
+                            (mailbox, from_addr_norm),
+                        )
+                        existing_ibans = {
+                            "".join(str(_first_col(r) or "").split()).upper()
+                            for r in cur.fetchall()
+                            if _first_col(r)
+                        }
+                        if existing_ibans and observed_iban not in existing_ibans:
+                            outcome = "keep_human"
+                            contract = _fail_closed_iban_context(contract, "payment_anchor_changed")
+                        elif not existing_ibans:
+                            cur.execute(
+                                """INSERT INTO dokimasia.payment_anchors
+                                    (mailbox, from_addr, iban, verified_by, source_message_id, verified_at)
+                                VALUES (%s, %s, %s, 'observed:investigator_context', %s, %s)
+                                ON CONFLICT (mailbox, from_addr, iban) DO NOTHING""",
+                                (
+                                    mailbox,
+                                    from_addr_norm,
+                                    observed_iban,
+                                    src_mid,
+                                    time.time(),
+                                ),
+                            )
+                    elif store is not None and hasattr(store, "record_observed_first_iban_anchor"):
+                        existing = [
+                            "".join(str(a.get("iban") or "").split()).upper()
+                            for a in store.payment_anchors(from_addr_norm)
+                            if isinstance(a, dict) and a.get("iban")
+                        ]
+                        if existing and observed_iban not in existing:
+                            outcome = "keep_human"
+                            contract = _fail_closed_iban_context(contract, "payment_anchor_changed")
+                        elif not existing:
+                            store.record_observed_first_iban_anchor(
+                                from_addr_norm, observed_iban, source_message_id=src_mid,
+                            )
+                    else:
+                        outcome = "keep_human"
+                        contract = _fail_closed_iban_context(contract, "unverified_or_changed_iban")
+
             cur.execute(
                 """INSERT INTO dokimasia.investigator_trace
                     (job_id, mailbox, verdict, confidence, pivot_detected,

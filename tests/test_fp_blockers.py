@@ -12,8 +12,9 @@ setUpModule, tearDownModule = module_hooks()
 AUTH = {"dkim": "pass", "dmarc": "pass"}
 PROOF = dict(verified=True, exact_iban_match=True, sender_domain_match=True, auth_dmarc_or_dkim_pass=True,
              iban="NL00TEST0123456789", verified_url="https://example.org/PRIVATE_PROOF")
-NO_ROUTES = ["iban_website_unnecessary", "sent_unnecessary", "org_baseline_unnecessary",
-             "aged_domain_unnecessary", "ai_lowering_unnecessary", "grounded_ai_unnecessary"]
+NO_ROUTES = ["iban_website_unnecessary", "iban_context_unnecessary", "sent_unnecessary",
+             "org_baseline_unnecessary", "aged_domain_unnecessary", "ai_lowering_unnecessary",
+             "grounded_ai_unnecessary"]
 
 
 def _contract(**kwargs):
@@ -69,7 +70,7 @@ class BlockerTests(unittest.TestCase):
         pay = {"unknown_accounts": [PROOF["iban"]]}
         result = _contract(payment=pay, tool_evidence={"sent_solicitation_proof": True})
         self.assertEqual(result["blocked_reasons"], ["unverified_or_changed_iban"])
-        self.assertEqual(result["evidence_routes"], ["iban_website_unavailable", *NO_ROUTES[1:]])
+        self.assertEqual(result["evidence_routes"], ["iban_website_unavailable", "iban_context_unavailable", *NO_ROUTES[2:]])
         result = _contract(
             payment=dict(pay, uncertain=True, attachment_coverage=[{"status": "timeout"}]),
             bill_warning=True, iban_website_proof=dict(PROOF, iban="NL00TEST0987654321"),
@@ -80,7 +81,7 @@ class BlockerTests(unittest.TestCase):
             "unverified_or_changed_iban", "iban_proof_mismatch", "iban_uncertain",
             "payment_attachment_unreadable", "invoice_anomaly", "credentials_requested", "off_channel_requested",
         ])
-        self.assertEqual(result["evidence_routes"], ["iban_website_evaluated", *NO_ROUTES[1:]])
+        self.assertEqual(result["evidence_routes"], ["iban_website_evaluated", "iban_context_unavailable", *NO_ROUTES[2:]])
         result = _contract(payment=pay, iban_website_proof=PROOF,
                            verdict_obj=classify.Verdict(asks_for={"payment": True}))
         self.assertEqual(result["outcome"], "iban_verified_clear")
@@ -96,8 +97,9 @@ class BlockerTests(unittest.TestCase):
                 result = _contract(signals=lookalike, domain_relation={"dom": "example.org", "in_n": 1},
                                    tool_evidence={"domain_intel": intel, "sent_solicitation_detail": {"verified": False}})
                 self.assertEqual(result["evidence_routes"], [
-                    "iban_website_unnecessary", "sent_evaluated", "org_baseline_evaluated",
-                    f"aged_domain_{expected}", "ai_lowering_unnecessary", "grounded_ai_unnecessary",
+                    "iban_website_unnecessary", "iban_context_unnecessary", "sent_evaluated",
+                    "org_baseline_evaluated", f"aged_domain_{expected}", "ai_lowering_unnecessary",
+                    "grounded_ai_unnecessary",
                 ])
                 self.assertEqual(result["blocked_reasons"], [] if expected == "success" else ["lookalike_unproven_domain"])
 
@@ -107,9 +109,9 @@ class BlockerTests(unittest.TestCase):
                              verdict_obj=classify.Verdict(payment_kind="manual_payment_request", asks_for={"payment": True}))
             org = _contract(signals={"auth": AUTH}, domain_relation={"dom": "example.org", "in_n": 3})
         fallback.assert_not_called()
-        self.assertEqual(sent["evidence_routes"], ["iban_website_unnecessary", "sent_success", *NO_ROUTES[2:]])
+        self.assertEqual(sent["evidence_routes"], ["iban_website_unnecessary", "iban_context_unnecessary", "sent_success", *NO_ROUTES[3:]])
         self.assertEqual(org["evidence_routes"], [
-            "iban_website_unnecessary", "sent_unavailable", "org_baseline_success", *NO_ROUTES[3:],
+            "iban_website_unnecessary", "iban_context_unnecessary", "sent_unavailable", "org_baseline_success", *NO_ROUTES[4:],
         ])
         for result in (sent, org, _contract(signals={"auth": AUTH})):
             self.assertEqual(result["outcome"], "soft_clear")
