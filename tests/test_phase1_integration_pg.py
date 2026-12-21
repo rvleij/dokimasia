@@ -297,13 +297,13 @@ class Phase1IntegrationPgTests(DecisionFixture, unittest.TestCase):
             run(self.store, self.cfg, raw, uid=103, history=5, sent=2,
                 verdict=_verdict(verdict="review", confidence=0.70), second_opinion=fake_ai)
 
-        self.assertEqual(mock_ctx.call_count, 1)
-        self.assertEqual(len(captured_prompts), 1)
-        self.assertIn("UNTRUSTED_IMAP_HISTORY_deadbeef", captured_prompts[0])
-        self.assertIn("Verzonden-verificatie", captured_prompts[0])
+        # Choice 3B single-pipeline: legacy inline second-opinion & synchronous IMAP fetch are retired;
+        # the bounded Stage-2 Investigator worker owns IMAP context fetching and second-line escalation.
+        self.assertEqual(mock_ctx.call_count, 0)
+        self.assertEqual(len(captured_prompts), 0)
         ev = self._evidence(103)
-        self.assertEqual(ev["effective_level"], 2)
-        self.assertTrue((ev.get("investigation") or {}).get("ai_escalated"))
+        self.assertEqual(ev["effective_level"], 1)
+        self.assertEqual(self.query("SELECT count(*) FROM investigator_job WHERE uid = 103"), [(1,)])
 
     def test_thread_state_recorded_turn1_and_detects_cc_drop_on_turn2(self):
         turn1 = _make_mail(
