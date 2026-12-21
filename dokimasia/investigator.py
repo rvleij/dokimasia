@@ -2058,12 +2058,29 @@ def verify_evidence_contract(
     # positive corroboration (established sender history >= 3 non-junk OR passive CNAME ESP
     # corroboration with grounding tool check; Sent / org-baseline already cleared above).
     if "opaque_click_wrapper" in sig_codes:
-        rel_in = int((relation or {}).get("in_n") or 0)
+        rel_in, _rel_out = flag_investigation._two_way_counts(relation)
         rel_junk = int((relation or {}).get("in_junk") or 0)
         established_sender = rel_in >= 3 and rel_junk == 0
-        cname_esp_ok = any(
-            isinstance(c, dict) and c.get("esp_tracker") is True
-            for c in (sig.get("link_host_cname_context") or ())
+        cname_entries = sig.get("link_host_enrichment") or sig.get("link_host_cname_context") or ()
+        mismatch_hosts = {
+            str(h).strip().lower().rstrip(".")
+            for h in (sig.get("link_mismatch_hosts") or ())
+            if str(h or "").strip()
+        }
+        cname_esp_ok = bool(
+            cname_entries
+            and mismatch_hosts
+            and all(
+                isinstance(c, dict)
+                and c.get("esp_tracker") is True
+                and str(c.get("host") or "").strip()
+                for c in cname_entries
+            )
+            and mismatch_hosts.issubset({
+                str(c.get("host") or "").strip().lower().rstrip(".")
+                for c in cname_entries
+                if isinstance(c, dict)
+            })
         )
         sender_age_entry = _aged_domain_entry(ev, sender_reg) if cname_esp_ok else None
         sender_aged_ok = bool(sender_age_entry and _valid_aged_domain_proof(*sender_age_entry) is not None)

@@ -1203,7 +1203,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                 and not is_shared_mailbox_domain(facts["from_domain"])
                 and _verified_comparison(msg, authserv, require_header_from=False)
                 and tracker_coverage == ""
-                and not abused_saas_hosts([link])
+                and not abused_saas_hosts([link], extra_domains=extra_saas_domains or ())
                 and href_dom not in exact_host_parents
                 and not hard_hits
                 and not caught

@@ -173,8 +173,9 @@ class Phase2RuleSofteningTests(unittest.TestCase):
         )
         self.assertEqual(r_est["outcome"], "soft_clear")
 
-        # 3. CNAME ESP tracker + aged sender domain (>=365d) + grounding clears; CNAME ESP without aged domain stays blocked!
-        sig_with_cname = dict(sig_soft, link_host_cname_context=cname_ctx)
+        # 3. CNAME ESP tracker (via production key link_host_enrichment) + aged sender domain (>=365d) clears;
+        # CNAME ESP without aged domain, missing link_mismatch_hosts, or any uncorroborated 2nd host stays blocked!
+        sig_with_cname = dict(sig_soft, link_host_enrichment=cname_ctx)
         r_cname_unaged = investigator.verify_evidence_contract(
             phase1_level=1, phase1_verdict="safe",
             signals=sig_with_cname,
@@ -206,6 +207,38 @@ class Phase2RuleSofteningTests(unittest.TestCase):
             tool_evidence=aged_sender_ev,
         )
         self.assertEqual(r_cname_aged["outcome"], "soft_clear")
+
+        # Multi-host smuggling: 1 ESP host + 1 non-ESP host, or 1 unenriched 2nd host, or missing host list -> BLOCKED!
+        for bad_name, bad_sig in (
+            ("second_host_non_esp", dict(
+                sig_soft,
+                link_mismatch_hosts=["click.custom-esp.de", "evil-click.xyz"],
+                link_host_enrichment=[
+                    cname_ctx[0],
+                    {"host": "evil-click.xyz", "status": "none", "esp_tracker": False},
+                ],
+            )),
+            ("second_host_unenriched", dict(
+                sig_soft,
+                link_mismatch_hosts=["click.custom-esp.de", "evil-click.xyz"],
+                link_host_enrichment=cname_ctx,
+            )),
+            ("missing_mismatch_hosts", dict(
+                sig_soft,
+                link_mismatch_hosts=[],
+                link_host_enrichment=cname_ctx,
+            )),
+        ):
+            with self.subTest(multi_host=bad_name):
+                r_bad = investigator.verify_evidence_contract(
+                    phase1_level=1, phase1_verdict="safe",
+                    signals=bad_sig,
+                    verdict_obj=classify.Verdict(verdict="safe", confidence=0.94, category="newsletter"),
+                    payment={"changed": False, "accounts": [], "anchor_status": "missing"},
+                    inv_result={"verdict": "safe", "confidence": 0.93, "evidence_refs": ["cname"]},
+                    tool_evidence=aged_sender_ev,
+                )
+                self.assertEqual(r_bad["outcome"], "keep_human")
 
         # 4. Upgrade corroboration still treats opaque_click_wrapper as deceptive_link if Investigator says phishing.
         self.assertEqual(
