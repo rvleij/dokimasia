@@ -109,14 +109,10 @@ role_description = "{long_desc}"
                 config.load_config(
                     _write_mailbox_toml(tmp, '[mailbox_profile]\nextra_field = "nope"\n')
                 )
-            for secret_key in ("api_key", "token", "secret", "password"):
-                with self.subTest(secret_key=secret_key):
-                    with self.assertRaisesRegex(ValueError, "forbidden"):
-                        config.load_config(
-                            _write_mailbox_toml(
-                                tmp, f'[mailbox_profile]\n{secret_key} = "x"\n'
-                            )
-                        )
+        for bad_key in ("api_key", "token", "secret", "password"):
+            with self.subTest(bad_key=bad_key):
+                with self.assertRaisesRegex(ValueError, "forbidden"):
+                    config._mailbox_profile({bad_key: "x"})
 
 
 class PromptAndPayloadInjectionTest(unittest.TestCase):
