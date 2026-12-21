@@ -23,7 +23,7 @@ Safety & isolation invariants:
 """
 from __future__ import annotations
 
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from hashlib import sha256
 import json
@@ -149,6 +149,7 @@ def build_job_payload(
     delivery_sha256: str | None = None,
     max_links: int | None = None,
     mailbox_profile: Any = None,
+    required_investigation: bool = False,
 ) -> dict[str, Any]:
     """Build a sanitized, zero-raw-body JSON snapshot of Phase-1 facts for PG storage."""
     pay = payment or {}
@@ -340,6 +341,8 @@ def build_job_payload(
     }
     if delivery_sha256:
         out["delivery_sha256"] = delivery_sha256
+    if required_investigation:
+        out["required_investigation"] = True
     if mailbox_profile is not None:
         preset, role_desc = investigator._resolve_mailbox_profile(mailbox_profile)
         if preset != "balanced" or role_desc:
@@ -537,15 +540,19 @@ def enqueue_job(
 
 
 def _enqueue_fallback_outbox(cur, job: dict, reason: str) -> bool | None:
-    """Ensure a held Phase-1 warning is NEVER silently dropped on worker error/timeout."""
-    if not job.get("hold_alert"):
+    """Ensure a held Phase-1 warning or required investigation is NEVER silently dropped on worker error/timeout."""
+    payload = job.get("payload") if isinstance(job.get("payload"), dict) else {}
+    is_required = bool(payload.get("required_investigation"))
+    if not job.get("hold_alert") and not is_required:
         return
     phase1_level = int(job.get("phase1_level") or 0)
-    if phase1_level < 1:
+    if phase1_level < 1 and not is_required:
         return
-    action, colour = investigator.LEVEL_ACTION_COLOUR.get(phase1_level, ("flag_only", "orange"))
-    payload = job.get("payload") if isinstance(job.get("payload"), dict) else {}
+    target_level = max(1, phase1_level)
+    action, colour = investigator.LEVEL_ACTION_COLOUR.get(target_level, ("flag_only", "orange"))
     p1_reasons = list((payload.get("decision") or {}).get("reasons") or ())
+    if not p1_reasons and job.get("gate_reasons"):
+        p1_reasons = [str(r) for r in (job.get("gate_reasons") or ()) if r]
     cur.execute(
         """INSERT INTO dokimasia.investigator_outbox
             (job_id, mailbox, uidvalidity, uid, message_id, outcome,
@@ -558,10 +565,10 @@ def _enqueue_fallback_outbox(cur, job: dict, reason: str) -> bool | None:
             int(job["uidvalidity"]),
             int(job["uid"]),
             str(job.get("message_id") or ""),
-            phase1_level,
+            target_level,
             action,
             colour,
-            f"Deep investigation unavailable ({reason}); original warning preserved.",
+            f"Deep investigation unavailable ({reason}); human review required.",
             p1_reasons[:5],
         ),
     )
@@ -1108,6 +1115,7 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
         eff_web_search = _cfg_mod.effective_web_search(cfg) if hasattr(cfg, "imap") else None
         eff_a2a_agents = _cfg_mod.effective_a2a_agents(cfg) if hasattr(cfg, "imap") else ()
 
+        is_required = bool(payload.get("required_investigation"))
         trace = investigator.run_investigation(
             cfg=cfg,
             store=store,
@@ -1143,6 +1151,7 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
             full_body_search=full_body_search,
             readonly_imap=True,
             mailbox_profile=payload.get("mailbox_profile") or getattr(cfg, "mailbox_profile", None),
+            required_investigation=is_required,
         )
         contract = trace["contract"]
         outcome = str(contract["outcome"])
@@ -1266,12 +1275,31 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
                 ),
             )
 
-            # Persist a non-blocking verified_iban_receipt for portal 1-click anchoring & digest count.
+            # Persist a non-blocking verified_iban_receipt ONLY when website verification
+            # actually cleared the exact extracted IBAN (never for mismatched/contextual clearances).
+            proof_iban_norm = (
+                "".join(str(iban_proof.get("iban") or "").split()).upper()
+                if isinstance(iban_proof, dict) else ""
+            )
+            extracted_ibans = {
+                "".join(str(a.get("iban") or "").split()).upper()
+                for a in ((payload.get("payment") or {}).get("accounts") or ())
+                if isinstance(a, dict) and a.get("iban")
+            }
+            extracted_ibans.update(
+                "".join(str(a.get("iban") if isinstance(a, dict) else a).split()).upper()
+                for a in ((payload.get("payment") or {}).get("unknown_accounts") or ())
+                if a
+            )
+            proof_matches_extracted = bool(proof_iban_norm) and (
+                not extracted_ibans or proof_iban_norm in extracted_ibans
+            )
             if (
                 outcome == "iban_verified_clear"
+                and str(contract.get("reason") or "") == "iban_website_proof_verified"
                 and isinstance(iban_proof, dict)
                 and iban_proof.get("verified") is True
-                and iban_proof.get("iban")
+                and proof_matches_extracted
                 and iban_proof.get("verified_domain")
                 and iban_proof.get("verified_url")
             ):
@@ -1288,7 +1316,7 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
                             (
                                 mailbox,
                                 from_addr_norm,
-                                str(iban_proof["iban"]).strip().upper(),
+                                proof_iban_norm,
                                 str(iban_proof["verified_domain"]).strip().lower(),
                                 str(iban_proof["verified_url"]).strip(),
                                 message_id or f"uid:{uidvalidity}:{uid}",
@@ -1300,9 +1328,11 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
             outbox_outcome: str | None = None
             if outcome in ("upgrade", "soft_clear", "iban_verified_clear"):
                 outbox_outcome = outcome
-            elif outcome == "keep_human" and (hold_alert or int(job["phase1_level"]) >= 1):
+            elif outcome == "keep_human" and (hold_alert or int(job["phase1_level"]) >= 1 or is_required):
                 outbox_outcome = "keep_human"
-            elif trace.get("verdict") == "error" and hold_alert and int(job["phase1_level"]) >= 1:
+            elif trace.get("verdict") == "error" and (hold_alert or is_required) and (
+                int(job["phase1_level"]) >= 1 or is_required
+            ):
                 outbox_outcome = "fallback_alert"
 
             inserted = False
@@ -1803,37 +1833,89 @@ def _profile_imap_blocked_reason(
     return None
 
 
+_ADVERSE_HUMAN_CHOICES = (
+    "review_spam",
+    "hold",
+    "block",
+    "junk",
+    "move_junk",
+    "quarantine",
+)
+
+
+def _has_adverse_human_decision(cur, mailbox: str, message_id: str, uidvalidity: int, uid: int) -> bool:
+    """Return True if a human has already recorded an adverse choice (spam/hold/block) for this message."""
+    cur.execute("SELECT to_regclass('dokimasia.decision_audit') IS NOT NULL AS ok")
+    reg_val = _first_col(cur.fetchone())
+    if reg_val is not True:
+        return False
+    source_ids = [s for s in (
+        (message_id or "").strip(),
+        f"uid:{int(uidvalidity)}:{int(uid)}",
+        str(int(uid)),
+    ) if s]
+    if not source_ids:
+        return False
+    cur.execute(
+        """SELECT 1 FROM dokimasia.decision_audit
+        WHERE lower(mailbox) = lower(%s)
+          AND source_id = ANY(%s)
+          AND lower(choice) = ANY(%s)
+        LIMIT 1""",
+        (mailbox, source_ids, list(_ADVERSE_HUMAN_CHOICES)),
+    )
+    row = cur.fetchone()
+    return row is not None and _first_col(row) == 1
+
+
 def _commit_deferred_thread_turn(store, mailbox: str, uidvalidity: int, uid: int) -> bool:
-    """Commit a deferred thread_turn_snapshot from mail.decision_evidence after Investigator clear (fail-open)."""
+    """Idempotently commit a deferred thread_turn_snapshot from mail.decision_evidence after Investigator clear."""
     db = getattr(store, "db", None)
     if db is None or not mailbox or uidvalidity <= 0 or uid <= 0:
         return False
     try:
-        with db.cursor() as cur:
+        tx_ctx = _pg_tx(db) if hasattr(db, "__enter__") else nullcontext()
+        with tx_ctx, db.cursor() as cur:
             cur.execute(
-                """SELECT decision_evidence FROM dokimasia.mail
-                WHERE mailbox = %s AND uidvalidity = %s AND uid = %s""",
+                """SELECT decision_evidence, message_id FROM dokimasia.mail
+                WHERE mailbox = %s AND uidvalidity = %s AND uid = %s
+                FOR UPDATE""",
                 (mailbox, int(uidvalidity), int(uid)),
             )
             mrow = cur.fetchone()
-        if not mrow:
-            return False
-        raw_ev = _first_col(mrow)
-        ev = json.loads(raw_ev) if isinstance(raw_ev, str) and raw_ev.strip().startswith("{") else (
-            raw_ev if isinstance(raw_ev, dict) else {}
-        )
-        if not isinstance(ev, dict) or ev.get("hard"):
-            return False
-        snap = ev.get("thread_turn_snapshot")
-        if not isinstance(snap, dict):
-            return False
-        if snap.get("participant_shift") or str(snap.get("dmarc") or "").lower() == "fail":
-            return False
+            if not mrow:
+                return False
+            if isinstance(mrow, dict):
+                raw_ev = mrow.get("decision_evidence")
+                row_mid = str(mrow.get("message_id") or "")
+            else:
+                raw_ev = mrow[0]
+                row_mid = str(mrow[1] or "") if len(mrow) > 1 else ""
+            ev = json.loads(raw_ev) if isinstance(raw_ev, str) and raw_ev.strip().startswith("{") else (
+                dict(raw_ev) if isinstance(raw_ev, dict) else {}
+            )
+            if not isinstance(ev, dict) or ev.get("hard") or ev.get("deferred_thread_turn_committed"):
+                return False
+            snap = ev.get("thread_turn_snapshot")
+            if not isinstance(snap, dict):
+                return False
+            if snap.get("participant_shift") or str(snap.get("dmarc") or "").lower() == "fail":
+                return False
+            mid = str(snap.get("message_id") or row_mid or "")
+            if _has_adverse_human_decision(cur, mailbox, mid, uidvalidity, uid):
+                return False
+            ev["deferred_thread_turn_committed"] = True
+            cur.execute(
+                """UPDATE dokimasia.mail
+                SET decision_evidence = %s
+                WHERE mailbox = %s AND uidvalidity = %s AND uid = %s""",
+                (json.dumps(ev, ensure_ascii=False, default=str), mailbox, int(uidvalidity), int(uid)),
+            )
         from . import conversation as conv_mod
         conv_mod.record_thread_turn(
             store,
             mailbox,
-            message_id=str(snap.get("message_id") or ""),
+            message_id=mid,
             refs=list(snap.get("refs") or ()),
             subject_key_text=str(snap.get("subject_key_text") or ""),
             from_addr=str(snap.get("from_addr") or ""),
@@ -1844,6 +1926,137 @@ def _commit_deferred_thread_turn(store, mailbox: str, uidvalidity: int, uid: int
             has_external_links=bool(snap.get("has_external_links")),
             has_attachments=bool(snap.get("has_attachments")),
         )
+        return True
+    except Exception:
+        try:
+            if not getattr(db, "autocommit", False):
+                db.rollback()
+        except Exception:
+            pass
+        return False
+
+
+def _commit_deferred_learning(store, mailbox: str, uidvalidity: int, uid: int) -> bool:
+    """Idempotently commit deferred sender/domain/contact baselines after validated Investigator safe clear.
+
+    Never commits if already committed (replay-safe), if hard-flagged, or if a human already
+    recorded an adverse decision (review_spam/hold/block) for this message.
+    """
+    db = getattr(store, "db", None)
+    if db is None or not mailbox or uidvalidity <= 0 or uid <= 0:
+        return False
+    try:
+        tx_ctx = _pg_tx(db) if hasattr(db, "__enter__") else nullcontext()
+        with tx_ctx, db.cursor() as cur:
+            cur.execute(
+                """SELECT decision_evidence, message_id FROM dokimasia.mail
+                WHERE mailbox = %s AND uidvalidity = %s AND uid = %s
+                FOR UPDATE""",
+                (mailbox, int(uidvalidity), int(uid)),
+            )
+            mrow = cur.fetchone()
+            if not mrow:
+                return False
+            if isinstance(mrow, dict):
+                raw_ev = mrow.get("decision_evidence")
+                row_mid = str(mrow.get("message_id") or "")
+            else:
+                raw_ev = mrow[0]
+                row_mid = str(mrow[1] or "") if len(mrow) > 1 else ""
+            ev = json.loads(raw_ev) if isinstance(raw_ev, str) and raw_ev.strip().startswith("{") else (
+                dict(raw_ev) if isinstance(raw_ev, dict) else {}
+            )
+            if not isinstance(ev, dict) or ev.get("hard") or ev.get("deferred_learning_committed"):
+                return False
+            snap = ev.get("deferred_learning")
+            if not isinstance(snap, dict):
+                return False
+            mid = str(snap.get("message_id") or row_mid or "")
+            if _has_adverse_human_decision(cur, mailbox, mid, uidvalidity, uid):
+                return False
+            ev["deferred_learning_committed"] = True
+            cur.execute(
+                """UPDATE dokimasia.mail
+                SET decision_evidence = %s
+                WHERE mailbox = %s AND uidvalidity = %s AND uid = %s""",
+                (json.dumps(ev, ensure_ascii=False, default=str), mailbox, int(uidvalidity), int(uid)),
+            )
+
+        from_addr = str(snap.get("from_addr") or "").strip().lower()
+        domain = str(snap.get("domain") or "").strip().lower()
+        display_name = str(snap.get("display_name") or "")
+        auth_ok = bool(snap.get("auth_ok"))
+        dmarc_pass = bool(snap.get("dmarc_pass"))
+        established_contact = bool(snap.get("established_contact"))
+        asks_for = snap.get("asks_for") if isinstance(snap.get("asks_for"), dict) else {}
+        intent = str(snap.get("intent") or "")
+        infra_facts = {
+            "from_domain": str(snap.get("from_domain") or ""),
+            "registrable_domain": domain,
+        }
+        infra_override = snap.get("infra") if isinstance(snap.get("infra"), dict) else None
+        lang_override = str(snap.get("lang") or "")
+        style_feats = snap.get("style_feats") if isinstance(snap.get("style_feats"), dict) else None
+        conv_enabled = os.environ.get("DOKIMASIA_CONVERSATION_PROFILES", "1") != "0"
+
+        if auth_ok and from_addr:
+            from . import tone as tone_mod
+            try:
+                tone_mod.record_sender_infra(
+                    store,
+                    mailbox,
+                    from_addr,
+                    None,
+                    "",
+                    facts=infra_facts,
+                    infra_override=infra_override,
+                    lang_override=lang_override,
+                )
+            except Exception as exc:
+                log.warning("deferred sender_infra update unavailable: %s", type(exc).__name__)
+
+            if conv_enabled:
+                from . import conversation as conv_mod
+                if style_feats:
+                    try:
+                        conv_mod.check_and_update_sender_style(
+                            store,
+                            mailbox,
+                            from_addr,
+                            None,
+                            "",
+                            facts=infra_facts,
+                            asks_for=asks_for,
+                            intent=intent,
+                            established=established_contact,
+                            dry_run=False,
+                            feats_override=style_feats,
+                        )
+                    except Exception as exc:
+                        log.warning("deferred sender_style_profile update unavailable: %s", type(exc).__name__)
+                    if dmarc_pass and domain:
+                        try:
+                            conv_mod.check_and_update_domain_style(
+                                store,
+                                mailbox,
+                                domain,
+                                style_feats,
+                                asks_for=asks_for,
+                                dmarc_pass=True,
+                                dry_run=False,
+                            )
+                        except Exception as exc:
+                            log.warning("deferred domain_style_profile update unavailable: %s", type(exc).__name__)
+                try:
+                    conv_mod.record_contact_display_name(
+                        store,
+                        mailbox,
+                        from_addr,
+                        display_name,
+                        domain,
+                    )
+                except Exception as exc:
+                    log.warning("deferred contact_identity_graph update unavailable: %s", type(exc).__name__)
         return True
     except Exception:
         try:
@@ -2264,6 +2477,7 @@ def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
             _update_mail_evidence(cur, mailbox, uidvalidity, uid, patch)
             _finish_outbox(cur, outbox_id, "applied", outcome)
         _commit_deferred_thread_turn(store, mailbox, uidvalidity, uid)
+        _commit_deferred_learning(store, mailbox, uidvalidity, uid)
         return {"outbox_id": outbox_id, "status": "applied", "outcome": outcome}
 
     # Upgrade / keep_human / fallback_alert: apply guarded IMAP mutation if mode permits.
@@ -2276,7 +2490,7 @@ def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
         and not catchup_observe_only
         and box is not None
         and target_action in ("flag_only", "move_review")
-        and (outcome == "upgrade" or hold_alert)
+        and (outcome == "upgrade" or hold_alert or (phase1_level == 0 and target_level >= 1))
     )
     if catchup_observe_only and cfg.actions.mode != "dark" and (outcome == "upgrade" or hold_alert):
         imap_detail = "catchup_observe_only"

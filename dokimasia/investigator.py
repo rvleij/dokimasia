@@ -519,6 +519,7 @@ def evaluate_doubt_gate(
         return {
             "investigate": True,
             "hold_alert": hold_alert,
+            "required_investigation": True,
             "reasons": reasons,
         }
     return {
@@ -588,8 +589,10 @@ class ToolBelt:
             "domain_intel_by_domain": {},
             "baselines": {},
             "iban_website_proof": None,
+            "iban_website_contradicted": False,
             "a2a_advisories": [],
             "tools_called": [],
+            "tool_outcomes": [],
         }
 
     def wrap_untrusted(self, text: str) -> str:
@@ -1289,6 +1292,10 @@ class ToolBelt:
         )
         if isinstance(proof, dict) and proof.get("verified") is True:
             self.evidence["iban_website_proof"] = dict(proof)
+        elif isinstance(proof, dict) and proof.get("verified") is False:
+            reason_norm = str(proof.get("reason") or "").strip().lower()
+            if reason_norm in ("iban_mismatch", "different_iban_published", "contradictory_iban"):
+                self.evidence["iban_website_contradicted"] = True
         safe_resp = {
             "ok": True,
             "verified": bool(isinstance(proof, dict) and proof.get("verified") is True),
@@ -1395,6 +1402,59 @@ class ToolBelt:
             "answer": str(res.get("answer") or ""),
         }, {"agent": agent_name, "risk_hint": advisory["risk_hint"]}, 1
 
+    @staticmethod
+    def _classify_tool_outcome(name: str, payload: dict[str, Any], item_count: int) -> str:
+        """Classify a tool call outcome into structured grounding provenance (zero raw data)."""
+        if not bool(payload.get("ok")):
+            err = str(payload.get("error") or "").strip().lower()
+            if err in (
+                "web_verification_disabled",
+                "web_search_disabled",
+                "a2a_disabled",
+                "full_body_search_disabled",
+                "search_unavailable",
+                "a2a_unavailable",
+            ):
+                return "unavailable"
+            return "failed"
+        if name == "ask_external_agent":
+            return "advisory"
+        if name == "get_thread_history":
+            proof = payload.get("sent_solicitation_proof")
+            if isinstance(proof, dict) and proof.get("verified") is True:
+                return "corroborated"
+            return "observed" if int(item_count) > 0 else "empty"
+        if name in ("get_sender_history", "get_org_peer_history", "search_mailbox_body", "query_web_entity"):
+            return "observed" if int(item_count) > 0 else "empty"
+        if name == "get_baselines_and_payments":
+            return "observed" if isinstance(payload.get("baselines"), dict) else "empty"
+        if name == "get_passive_domain_intel":
+            if payload.get("rdap_young") or payload.get("ct_young"):
+                return "contradictory"
+            if payload.get("quota_exhausted") or payload.get("budget_conserved"):
+                return "unavailable"
+            intel = payload.get("intel") if isinstance(payload.get("intel"), dict) else {}
+            rdap_p = intel.get("rdap") if isinstance(intel.get("rdap"), dict) else {}
+            ct_p = intel.get("ct") if isinstance(intel.get("ct"), dict) else {}
+            dns_p = intel.get("dns") if isinstance(intel.get("dns"), dict) else {}
+            vt_p = intel.get("vt") if isinstance(intel.get("vt"), dict) else {}
+            has_real_intel = bool(
+                rdap_p.get("status") == "ok"
+                or ct_p.get("status") == "ok"
+                or bool(dns_p)
+                or bool(vt_p)
+                or intel.get("status") == "ok"
+            )
+            return "observed" if has_real_intel else "unavailable"
+        if name == "verify_sender_website_iban":
+            if payload.get("verified") is True:
+                return "corroborated"
+            reason_norm = str(payload.get("reason") or "").strip().lower()
+            if reason_norm in ("iban_mismatch", "different_iban_published", "contradictory_iban"):
+                return "contradictory"
+            return "negative"
+        return "observed" if int(item_count) > 0 else "empty"
+
     def call(self, tool_name: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
         """Dispatch one bounded read-only tool call and log safe metadata (zero raw bodies)."""
         t0 = time.monotonic()
@@ -1415,6 +1475,12 @@ class ToolBelt:
         handler = handlers.get(name)
         if handler is None:
             elapsed_ms = int(round((time.monotonic() - t0) * 1000))
+            self.evidence.setdefault("tool_outcomes", []).append({
+                "tool": name[:64],
+                "status": "failed",
+                "items": 0,
+                "complete": not self.context_budget.limited,
+            })
             self.audit_log.append({
                 "tool": name[:64],
                 "args_summary": {},
@@ -1428,6 +1494,12 @@ class ToolBelt:
             payload, args_summary, item_count = handler(call_args)
         except imap_context.ImapRestoreError:
             elapsed_ms = int(round((time.monotonic() - t0) * 1000))
+            self.evidence.setdefault("tool_outcomes", []).append({
+                "tool": name,
+                "status": "failed",
+                "items": 0,
+                "complete": not self.context_budget.limited,
+            })
             self.audit_log.append({
                 "tool": name,
                 "args_summary": {},
@@ -1438,6 +1510,12 @@ class ToolBelt:
             raise
         except Exception as exc:
             elapsed_ms = int(round((time.monotonic() - t0) * 1000))
+            self.evidence.setdefault("tool_outcomes", []).append({
+                "tool": name,
+                "status": "failed",
+                "items": 0,
+                "complete": not self.context_budget.limited,
+            })
             self.audit_log.append({
                 "tool": name,
                 "args_summary": {},
@@ -1449,6 +1527,13 @@ class ToolBelt:
 
         elapsed_ms = int(round((time.monotonic() - t0) * 1000))
         ok_flag = bool(payload.get("ok"))
+        outcome_status = self._classify_tool_outcome(name, payload, int(item_count))
+        self.evidence.setdefault("tool_outcomes", []).append({
+            "tool": name,
+            "status": outcome_status,
+            "items": int(item_count),
+            "complete": not self.context_budget.limited,
+        })
         if ok_flag:
             called = self.evidence.setdefault("tools_called", [])
             if isinstance(called, list) and name not in called:
@@ -1702,11 +1787,14 @@ def verify_evidence_contract(
     link_history=None,
     iban_website_proof: dict | None = None,
     mailbox_profile: Any = None,
+    required_investigation: bool = False,
+    require_tool_grounding: bool = False,
 ) -> dict:
     """Strictly deterministic Python arbiter for investigator verdicts.
 
     LLM prose NEVER bypasses hard floors, elevated Phase-1 levels, young domain age,
-    threat-intel hits, or unverified/changed IBANs. Automatic routing NEVER targets Junk.
+    threat-intel hits, compound risk vetoes, or unverified/changed IBANs.
+    Automatic routing NEVER targets Junk.
 
     blocked_reasons follows the guard order within the refusing path. The first
     contract reason and the legacy fallback blocked_reason remain authoritative.
@@ -1715,6 +1803,7 @@ def verify_evidence_contract(
     evidence was insufficient, or successful (success) when it cleared the review.
     """
     p1_level = max(0, min(3, int(phase1_level or 0)))
+    keep_level = max(1, p1_level) if required_investigation else p1_level
     sig = signals if isinstance(signals, dict) else {}
     inv = inv_result if isinstance(inv_result, dict) else {}
     ev = tool_evidence if isinstance(tool_evidence, dict) else {}
@@ -1774,8 +1863,8 @@ def verify_evidence_contract(
         trace.check("investigator_validation", "error", "investigator_error")
         trace.check("investigator_upgrade", "skipped", "investigator_error")
         trace.check("investigator_lowering", "skipped", "investigator_error")
-        if p1_level >= 1:
-            return decision_result("keep_human", p1_level, "investigator_error", evidence_refs)
+        if p1_level >= 1 or required_investigation:
+            return decision_result("keep_human", keep_level, "investigator_error", evidence_refs)
         return decision_result("no_change", 0, "investigator_error", evidence_refs)
 
     inv_level = VERDICT_LEVEL[inv_verdict]
@@ -1800,19 +1889,23 @@ def verify_evidence_contract(
         review_trace.comparison("investigator_upgrade", upgrade, inv_conf, 0.75, verdict=inv_verdict)
         if upgrade:
             return decision_result("upgrade", inv_level, "investigator_upgrade", evidence_refs)
-        if p1_level == 0:
+        if p1_level == 0 and not required_investigation:
             return decision_result("no_change", 0, "low_confidence_upgrade_ignored", evidence_refs)
-        return decision_result("keep_human", p1_level, "low_confidence_upgrade_ignored", evidence_refs)
+        return decision_result("keep_human", keep_level, "low_confidence_upgrade_ignored", evidence_refs)
 
     # 2. SAME LEVEL PATH.
     trace.check("investigator_upgrade", "skipped", "not_applicable")
     if inv_level == p1_level:
-        trace.check("investigator_lowering", "skipped", "not_applicable")
-        if p1_level == 0:
+        if p1_level == 0 and not required_investigation:
+            trace.check("investigator_lowering", "skipped", "not_applicable")
             return decision_result("no_change", 0, "confirmed_safe", evidence_refs)
-        return decision_result("keep_human", p1_level, "phase1_confirmed", evidence_refs)
+        if p1_level >= 1:
+            trace.check("investigator_lowering", "skipped", "not_applicable")
+            return decision_result("keep_human", p1_level, "phase1_confirmed", evidence_refs)
+        # p1_level == 0 with required_investigation=True: do NOT short-circuit to
+        # confirmed_safe; adjudicate through the full clearance contract below.
 
-    # 3. LOWERING PATH (inv_level < p1_level).
+    # 3. CLEARANCE / LOWERING PATH (inv_level < p1_level, or pending level-0 required investigation).
     pi = pub_intel if isinstance(pub_intel, dict) else {}
     pay = payment if isinstance(payment, dict) else {}
 
@@ -1857,7 +1950,7 @@ def verify_evidence_contract(
 
     blockers = flag_investigation.collect_vetoes(universal_blockers())
     if blockers:
-        return decision_result("keep_human", p1_level, blockers[0], evidence_refs, blocked_reasons=blockers)
+        return decision_result("keep_human", keep_level, blockers[0], evidence_refs, blocked_reasons=blockers)
 
     asks = getattr(verdict_obj, "asks_for", None) or {}
     auth = sig.get("auth") if isinstance(sig.get("auth"), dict) else {}
@@ -1896,12 +1989,24 @@ def verify_evidence_contract(
         "verify_sender_website_iban",
         "query_web_entity",
     })
+    tool_outcomes_raw = ev.get("tool_outcomes")
     tools_called_raw = ev.get("tools_called")
-    has_tool_tracking = "tools_called" in ev
-    tool_grounded = (not has_tool_tracking) or any(
-        str(t).strip() in _grounding_tools
-        for t in (tools_called_raw or ())
-    )
+    if isinstance(tool_outcomes_raw, list):
+        # Structured tool provenance: require at least one grounding tool with
+        # affirmative observed or corroborated evidence (never empty/failed/unavailable/advisory).
+        tool_grounded = any(
+            isinstance(item, dict)
+            and str(item.get("tool") or "").strip() in _grounding_tools
+            and str(item.get("status") or "").strip() in ("corroborated", "observed")
+            for item in tool_outcomes_raw
+        )
+    elif "tools_called" in ev:
+        tool_grounded = any(
+            str(t).strip() in _grounding_tools
+            for t in (tools_called_raw or ())
+        )
+    else:
+        tool_grounded = not require_tool_grounding
 
     # Check IBAN / payment state strictly before any lowering contract.
     unreadable_payment_att = any(
@@ -1936,6 +2041,99 @@ def verify_evidence_contract(
             or (bill_iban and (pay.get("uncertain") or bill_iban not in anchors))
         )
 
+    # Stage B: Unified shared compound safeguards evaluated ONCE before ALL clearance routes.
+    # No early route (website IBAN, contextual IBAN, Sent proof, org baseline, aged domain,
+    # ai_lowering, or grounded_ai) may bypass these mandatory compound vetoes.
+    v_obj = verdict_obj if verdict_obj is not None else classify.Verdict(verdict=phase1_verdict or "review")
+    synth_report = {
+        "first": {
+            "level": p1_level,
+            "bill": bills.has_invoice_data(getattr(v_obj, "bill", None)),
+        },
+        "rdap_young": eff_rdap_young,
+    }
+    dmarc_failed = bool(auth.get("dmarc") == "fail" and not is_local_auth)
+    dkim_failed_unaligned = bool(
+        not is_local_auth
+        and auth.get("dkim") == "fail"
+        and auth.get("dmarc") != "pass"
+    )
+    has_payment_auth = bool(
+        (auth.get("dkim") == "pass" and auth.get("dmarc") == "pass")
+        or is_local_auth
+    )
+    active_payment_ctx = bool(not passive_iban and bills.is_payment_context(v_obj, pay))
+    is_payment_like = bool(
+        synth_report["first"]["bill"]
+        or active_payment_ctx
+        or asks.get("payment")
+        or getattr(v_obj, "payment_kind", "none") == "manual_payment_request"
+    )
+    non_bill_payment = bool(
+        getattr(v_obj, "category", "") != "bill"
+        and (
+            asks.get("payment")
+            or getattr(v_obj, "payment_kind", "none") == "manual_payment_request"
+            or active_payment_ctx
+        )
+    )
+    has_reply_redirect = bool(
+        "freemail_reply_to" in sig_codes
+        or sig.get("independent_reply_redirect") is True
+    )
+    reply_redirect_ask = bool(
+        has_reply_redirect
+        and (
+            is_payment_like
+            or any(asks.get(k) for k in ("personal_data", "payment", "credentials", "off_channel"))
+        )
+    )
+    off_channel_ask = bool(
+        asks.get("off_channel")
+        and (
+            is_payment_like
+            or "callback_phishing_candidate" in sig_codes
+            or any(asks.get(k) for k in ("personal_data", "payment", "credentials"))
+        )
+    )
+    unauth_payment = bool(
+        is_payment_like
+        and (not has_payment_auth or is_freemail_or_shared or (not is_local_auth and not sender_reg))
+    )
+    brand_mismatch_risk = bool(
+        ("brand_mismatch" in sig_codes or "ai_brand_domain_mismatch" in sig_codes)
+        and (
+            is_freemail_or_shared
+            or not sender_reg
+            or is_payment_like
+            or any(asks.get(k) for k in ("personal_data", "payment", "credentials", "off_channel"))
+        )
+    )
+    ext_pay_link = False
+    if links and (is_payment_like or iban_needs_verification()):
+        from . import escalation
+        ext_pay_link = bool(
+            escalation._has_external_payment_link(
+                links, str(sig_facts.get("from_domain") or ""), link_history, exact_history=True,
+            )
+        )
+
+    def _shared_compound_blockers():
+        if dmarc_failed:
+            yield "dmarc_failed"
+        if dkim_failed_unaligned:
+            yield "sender_auth_unverified"
+        if reply_redirect_ask:
+            yield "reply_redirect_sensitive_ask"
+        if off_channel_ask:
+            yield "off_channel_sensitive_ask"
+        if ext_pay_link:
+            yield "external_payment_link"
+        if brand_mismatch_risk:
+            yield "brand_mismatch_risk"
+
+    shared_compound_vetoes = tuple(flag_investigation.collect_vetoes(_shared_compound_blockers()))
+
     # The identity guard must precede website proof. A lookalike domain cannot
     # establish trust by publishing an account number on its own website.
     if has_impersonation_sig or has_lookalike_sig:
@@ -1960,8 +2158,8 @@ def verify_evidence_contract(
         review_trace.guard("impersonation_guard_blocked", any(code != "unanchored_iban" for code in blockers))
         review_trace.guard("unverified_or_changed_iban", "unanchored_iban" in blockers)
         if blockers:
-            return decision_result("keep_human", p1_level, "impersonation_guard_blocked", evidence_refs,
-                                    blocked_reasons=["impersonation_guard_blocked", *blockers])
+            return decision_result("keep_human", keep_level, "impersonation_guard_blocked", evidence_refs,
+                                   blocked_reasons=["impersonation_guard_blocked", *blockers])
 
     elif review_trace.guard("unverified_or_changed_iban", iban_needs_verification()):
         unverified_ibans = set(_collect_unverified_ibans(pay, bill_iban=bill_iban))
@@ -1971,6 +2169,10 @@ def verify_evidence_contract(
         )
         proof_covers = bool(proof_iban) and (
             not unverified_ibans or unverified_ibans == {proof_iban}
+        )
+        iban_proof_contradicted = bool(
+            ev.get("iban_website_contradicted")
+            or (proof_iban and not proof_covers)
         )
 
         def iban_blockers():
@@ -1987,10 +2189,14 @@ def verify_evidence_contract(
             for ask in ("credentials", "personal_data", "off_channel"):
                 if asks.get(ask):
                     yield f"{ask}_requested"
+            for code in shared_compound_vetoes:
+                if code == "off_channel_sensitive_ask" and asks.get("off_channel"):
+                    continue
+                yield code
 
         blockers = flag_investigation.collect_vetoes(iban_blockers())
         proof_present = isinstance(iban_website_proof, dict)
-        if not blockers:
+        if not blockers and not shared_compound_vetoes:
             trace.check("lowering_proof", "triggered", "iban_website_proof_verified")
             routes["iban_website"] = "success"
             refs_with_proof = evidence_refs + [f"iban_website_proof:{iban_website_proof['verified_url']}"]  # type: ignore[index]
@@ -2002,6 +2208,7 @@ def verify_evidence_contract(
         # to clear and establish an immutable observed baseline ONLY when all invariants hold:
         #   - Investigator explicitly marked iban_context_logical=True with safe >= 0.85 + tool grounding
         #   - Strictly first-time IBAN (no existing anchors, not changed, not uncertain, not quoted)
+        #   - No contradictory website IBAN proof and no shared compound vetoes
         #   - Strong auth (DKIM+DMARC pass or local submission), non-young domain, no risky signals/asks
         #   - Positive context corroboration (2-way/Sent thread for freemail; 2-way/Sent/established org/aged domain for business)
         _iban_context_veto_codes = frozenset({
@@ -2058,18 +2265,12 @@ def verify_evidence_contract(
         else:
             context_corroborated = bool(is_local_auth and (sent_proof_ctx or two_way_contact))
 
-        ext_pay_link = False
-        if links:
-            from . import escalation
-            ext_pay_link = bool(
-                escalation._has_external_payment_link(
-                    links, str(sig_facts.get("from_domain") or ""), link_history, exact_history=True,
-                )
-            )
         iban_context_ok = bool(
-            p1_level == 1
+            p1_level <= 1
             and inv.get("iban_context_logical") is True
             and not inv.get("pivot_detected")
+            and not iban_proof_contradicted
+            and not shared_compound_vetoes
             and not pay.get("changed")
             and not anchors
             and not pay.get("unknown_accounts")
@@ -2110,8 +2311,8 @@ def verify_evidence_contract(
             "no_match" if (proof_present or inv.get("iban_context_logical") is True) else "insufficient_evidence",
             "unverified_or_changed_iban",
         )
-        return decision_result("keep_human", p1_level, "unverified_or_changed_iban", evidence_refs,
-                                blocked_reasons=["unverified_or_changed_iban", *blockers])
+        return decision_result("keep_human", keep_level, "unverified_or_changed_iban", evidence_refs,
+                               blocked_reasons=["unverified_or_changed_iban", *blockers])
 
     # Contract 1: Verified Sent solicitation proof from Python IMAP tool.
     sent_proof = ev.get("sent_solicitation_proof") is True
@@ -2122,6 +2323,7 @@ def verify_evidence_contract(
     sent_proof_ok = (
         sent_proof
         and sent_auth_ok
+        and not shared_compound_vetoes
         and not bill_warning
         and not unreadable_payment_att
         and not asks.get("credentials")
@@ -2160,6 +2362,7 @@ def verify_evidence_contract(
     org_baseline_ok = (
         bool(dom_name)
         and auth.get("dmarc") == "pass"
+        and not shared_compound_vetoes
         and not baseline.is_shared_sender_domain(dom_name)
         and int(dom_rel.get("in_n") or 0) >= 3
         and int(dom_rel.get("in_junk") or 0) == 0
@@ -2188,7 +2391,7 @@ def verify_evidence_contract(
     if has_lookalike_sig and not has_impersonation_sig:
         entry = _aged_domain_entry(ev, sender_reg)
         routes["aged_domain"] = "evaluated" if entry else "unavailable"
-        aged_proof = _valid_aged_domain_proof(*entry) if entry else None
+        aged_proof = (_valid_aged_domain_proof(*entry) if entry else None) if not shared_compound_vetoes else None
         trace.check("lowering_proof", "triggered" if aged_proof is not None else "insufficient_evidence",
                     "passive_domain_aged_corroboration")
         if aged_proof is not None:
@@ -2204,7 +2407,8 @@ def verify_evidence_contract(
     # without positive Sent, org-baseline, or (for lookalike) aged-domain proof above.
     if has_impersonation_sig or has_lookalike_sig:
         reason = "lookalike_unproven_domain" if has_lookalike_sig else "impersonation_unproven_sender"
-        return decision_result("keep_human", p1_level, reason, evidence_refs, blocked_reasons=[reason])
+        return decision_result("keep_human", keep_level, reason, evidence_refs,
+                               blocked_reasons=[reason, *shared_compound_vetoes])
 
     # Opaque first-party click wrappers must never auto-clear on a cold unproven sender:
     # require DMARC pass, non-freemail/non-shared, zero sensitive asks/payment anomalies, AND
@@ -2241,6 +2445,7 @@ def verify_evidence_contract(
             auth.get("dmarc") == "pass"
             and bool(sender_reg)
             and not is_freemail_or_shared
+            and not shared_compound_vetoes
             and not bill_warning
             and not unreadable_payment_att
             and not iban_needs_verification()
@@ -2248,71 +2453,10 @@ def verify_evidence_contract(
         )
         if not (wrapper_clean and tool_grounded and (established_sender or (cname_esp_ok and sender_aged_ok))):
             return decision_result(
-                "keep_human", p1_level, "no_deterministic_lowering_contract", evidence_refs,
+                "keep_human", keep_level, "no_deterministic_lowering_contract", evidence_refs,
                 blocked_reason="sender_auth_unverified" if auth.get("dmarc") != "pass" else None,
+                blocked_reasons=list(shared_compound_vetoes),
             )
-
-    v_obj = verdict_obj if verdict_obj is not None else classify.Verdict(verdict=phase1_verdict or "review")
-    synth_report = {
-        "first": {
-            "level": p1_level,
-            "bill": bills.has_invoice_data(getattr(v_obj, "bill", None)),
-        },
-        "rdap_young": eff_rdap_young,
-    }
-    dmarc_failed = bool(auth.get("dmarc") == "fail" and not is_local_auth)
-    dkim_failed_unaligned = bool(
-        not is_local_auth
-        and auth.get("dkim") == "fail"
-        and auth.get("dmarc") != "pass"
-    )
-    has_payment_auth = bool(
-        (auth.get("dkim") == "pass" and auth.get("dmarc") == "pass")
-        or is_local_auth
-    )
-    active_payment_ctx = bool(not passive_iban and bills.is_payment_context(v_obj, pay))
-    is_payment_like = bool(
-        synth_report["first"]["bill"]
-        or active_payment_ctx
-        or asks.get("payment")
-        or getattr(v_obj, "payment_kind", "none") == "manual_payment_request"
-    )
-    non_bill_payment = bool(
-        getattr(v_obj, "category", "") != "bill"
-        and (
-            asks.get("payment")
-            or getattr(v_obj, "payment_kind", "none") == "manual_payment_request"
-            or active_payment_ctx
-        )
-    )
-    reply_redirect_ask = bool(
-        "freemail_reply_to" in sig_codes
-        and (
-            is_payment_like
-            or any(asks.get(k) for k in ("personal_data", "payment", "credentials", "off_channel"))
-        )
-    )
-    off_channel_ask = bool(
-        asks.get("off_channel")
-        and (
-            is_payment_like
-            or "callback_phishing_candidate" in sig_codes
-            or any(asks.get(k) for k in ("personal_data", "payment", "credentials"))
-        )
-    )
-    unauth_payment = bool(
-        is_payment_like
-        and (not has_payment_auth or is_freemail_or_shared or (not is_local_auth and not sender_reg))
-    )
-    brand_mismatch_risk = bool(
-        "brand_mismatch" in sig_codes
-        and (
-            is_freemail_or_shared
-            or not sender_reg
-            or is_payment_like
-            or any(asks.get(k) for k in ("personal_data", "payment", "credentials", "off_channel"))
-        )
-    )
 
     # Contract 3: Existing deterministic Phase-2 AI lowering guardrail.
     decision = flag_investigation.evaluate_lowering(
@@ -2343,10 +2487,7 @@ def verify_evidence_contract(
             or (not is_local_auth and not sender_reg and not has_established_bill_proof)
         )
     )
-    c3_compound_veto = bool(
-        dmarc_failed or dkim_failed_unaligned or reply_redirect_ask
-        or off_channel_ask or unauth_payment_c3 or brand_mismatch_risk
-    )
+    c3_compound_veto = bool(shared_compound_vetoes or unauth_payment_c3)
     c3_allowed = bool(decision.allowed and not c3_compound_veto and (not model_only_suspicious or tool_grounded))
     routes["ai_lowering"] = "success" if c3_allowed else "evaluated"
     if c3_allowed:
@@ -2361,7 +2502,7 @@ def verify_evidence_contract(
     # Allow a high-confidence safe investigator verdict to clear single-cue contextual soft flags
     # (non-payment missing DKIM/DMARC, single personal_data/off_channel ask, authenticated business
     # bill without IBAN/link issues) ONLY when zero Tier-1 invariants and zero compound risk
-    # pairs fired and (when ToolBelt tracks calls) at least one grounding tool ran.
+    # pairs fired and (when ToolBelt tracks calls) at least one grounding tool produced affirmative evidence.
     _tier1_blockers = frozenset({
         "elevated_level",
         "hard_signal",
@@ -2395,6 +2536,8 @@ def verify_evidence_contract(
             yield "unverified_auth_payment"
         if review_trace.guard("brand_mismatch_risk", brand_mismatch_risk):
             yield "brand_mismatch_risk"
+        if ext_pay_link:
+            yield "external_payment_link"
 
     seatbelt_vetoes = flag_investigation.collect_vetoes(_compound_seatbelt_vetoes())
     if not seatbelt_vetoes and tool_grounded:
@@ -2414,10 +2557,11 @@ def verify_evidence_contract(
         if c in (
             "dmarc_failed", "reply_redirect_sensitive_ask", "off_channel_sensitive_ask",
             "unverified_auth_payment", "brand_mismatch_risk", "payment_request",
+            "external_payment_link",
         )
     ]
     combined_blockers = list(dict.fromkeys([*decision.blocked_reasons, *extra_compound]))
-    return decision_result("keep_human", p1_level, "no_deterministic_lowering_contract", evidence_refs,
+    return decision_result("keep_human", keep_level, "no_deterministic_lowering_contract", evidence_refs,
                            blocked_reason=decision.blocked_reason, blocked_reasons=combined_blockers)
 
 
@@ -2963,6 +3107,7 @@ def run_investigation(
     lang: str | None = None,
     ocr_excerpt: str = "",
     mailbox_profile: Any = None,
+    required_investigation: bool = False,
 ) -> dict[str, Any]:
     """Run the bounded multi-step investigator loop and apply `verify_evidence_contract`."""
     t0 = time.monotonic()
@@ -3333,6 +3478,8 @@ def run_investigation(
             link_history=link_history,
             iban_website_proof=eff_iban_proof,
             mailbox_profile=eff_mailbox_profile,
+            required_investigation=bool(required_investigation),
+            require_tool_grounding=True,
         )
         step.finish(
             "error" if final_result["verdict"] == "error" else "ok",
