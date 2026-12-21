@@ -207,7 +207,7 @@ def enrich_link_host_context(
     NEVER mutates rule_floor, hard, hard_hits, or signal_codes.
     """
     codes = set(sig.get("signal_codes") or ())
-    if "link_text_mismatch" not in codes:
+    if not (codes & {"link_text_mismatch", "opaque_click_wrapper"}):
         return []
     hosts = [str(h).strip().lower().rstrip(".") for h in (sig.get("link_mismatch_hosts") or ()) if h]
     if not hosts:

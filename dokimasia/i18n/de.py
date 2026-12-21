@@ -189,6 +189,7 @@ STRINGS = {
         "link_text_mismatch": "Abweichender Linktext",
         "lookalike_domain": "Ähnlich aussehende Domain",
         "lookalike_domain_soft": "Mögliche ähnliche Domain (Abstand 2)",
+        "opaque_click_wrapper": "Undurchsichtiger Click-Wrapper auf eigene Domain (Prüfung nötig)",
         "mime_divergence": "Abweichender Inhaltstyp",
         "missing_auth_results": "Fehlende Authentifizierungsergebnisse",
         "office_external_link": "Externer Link im Office-Dokument",
@@ -1154,6 +1155,7 @@ STRINGS = {
         "ocr_link_host": "Externer Link in Bild-OCR",
         "ai_brand_domain_mismatch": "KI-Marken-/Domain-Abweichung",
         "lookalike_domain_soft": "Mögliche Domain-Ähnlichkeit (Prüfung nötig)",
+        "opaque_click_wrapper": "Undurchsichtiger Click-Tracker auf eigenen Link (Prüfung nötig)",
     },
     "MAILBOX_ARCHETYPE_META": {
         "low_volume": ("Basislinie im Aufbau (<30 Mails)", "info"),

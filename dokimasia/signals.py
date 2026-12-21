@@ -227,12 +227,11 @@ def _is_confusable_dist2_spoof(sender_domain: str, target_brand: str) -> bool:
     for one_as in ("l", "i"):
         if levenshtein(_visual_skeleton(s_sld, one_as=one_as), _visual_skeleton(b_sld, one_as=one_as)) <= 1:
             return True
-    # Unreviewed TLD variants of consumer/provider/candidate collision SLDs (e.g. posteo.org, geekom.com).
+    # Unreviewed TLD variants of consumer/provider/shared SLDs (e.g. posteo.org) stay hard.
     protected_slds = {
         registrable_domain(d).split(".", 1)[0]
         for d in (
             *(p for p, _ in fp_domains.PROVIDER_COLLISIONS),
-            *(p for p, _ in fp_domains.COLLISION_CANDIDATES),
             *FREEMAIL,
             *SHARED_MAILBOX_DOMAINS,
             *SHARED_SENDER_DOMAINS,
@@ -240,6 +239,70 @@ def _is_confusable_dist2_spoof(sender_domain: str, target_brand: str) -> bool:
         if d
     }
     return s_sld in protected_slds
+
+
+def _is_visual_confusable_lookalike(sender_domain: str, target_domain: str) -> bool:
+    """True for punycode, hyphen-insertion, digit-substitution, or visual-homoglyph spoofs.
+
+    Used to keep high-risk visual/typosquat lookalikes against personal contacts strictly
+    `hard=True`, while allowing ordinary non-confusable authenticated domain collisions
+    to route to soft `review` (`hard=False`) for Investigator evaluation.
+    """
+    raw = (sender_domain or "").strip().lower().rstrip(".")
+    if "xn--" in raw:
+        return True
+    s_reg = registrable_domain(raw)
+    b_reg = registrable_domain(target_domain)
+    if not s_reg or not b_reg:
+        return True
+    s_sld = s_reg.split(".", 1)[0]
+    b_sld = b_reg.split(".", 1)[0]
+    if not s_sld or not b_sld:
+        return True
+    # Hyphen-insertion/deletion spoof collapsing to the exact same folded label (my-vendor.nl vs myvendor.nl).
+    if s_sld != b_sld and _fold(s_sld) == _fold(b_sld):
+        return True
+    # Sans-serif l <-> i visual homoglyph (e.g. suppller.nl vs supplier.nl).
+    if s_sld != b_sld and s_sld.replace("l", "i") == b_sld.replace("l", "i"):
+        return True
+    # Digit substitution against an alphabetic contact label (e.g. vend0r.nl vs vendor.nl).
+    if any(ch.isdigit() for ch in s_sld) and not any(ch.isdigit() for ch in b_sld):
+        return True
+    # Visual homoglyph substitution (rn->m, vv->w, cl->d, leet digits) strictly reducing distance.
+    raw_dist = levenshtein(s_sld, b_sld)
+    for one_as in ("l", "i"):
+        s_skel = _visual_skeleton(s_sld, one_as=one_as)
+        b_skel = _visual_skeleton(b_sld, one_as=one_as)
+        if s_skel != s_sld and levenshtein(s_skel, b_skel) < raw_dist:
+            return True
+    return False
+
+
+_KNOWN_TRACKER_DOMAINS_ALL = frozenset({
+    *fp_domains.CLICK_PATHS,
+    *fp_domains.LEGACY_CLICK_PATHS,
+    *TRACKER_DOMAINS,
+})
+
+
+def _is_spoofed_tracker_host(host: str, href_dom: str) -> bool:
+    """True when a link host embeds or imitates a known ESP click-tracker domain.
+
+    Examples: `news.sendibt2.com.evil.org`, `news.sendibt23.com`, `tenant.list-manage3.com`.
+    Such hosts must stay hard `link_text_mismatch`, never soft `opaque_click_wrapper`.
+    """
+    h = (host or "").strip().lower().rstrip(".")
+    d = (href_dom or "").strip().lower().rstrip(".")
+    if not h or not d:
+        return True
+    if d in _KNOWN_TRACKER_DOMAINS_ALL:
+        return False
+    # Embedded known tracker domain as non-terminal prefix/subdomain (e.g. sendibt2.com.evil.org).
+    for td in _KNOWN_TRACKER_DOMAINS_ALL:
+        if f".{td}." in f".{h}." and not h.endswith(f".{td}") and h != td:
+            return True
+    # Lookalike SLD against known ESP tracker domains (e.g. sendibt23.com, list-manage3.com).
+    return bool(lookalike(d, tuple(_KNOWN_TRACKER_DOMAINS_ALL)))
 
 
 def unwrapped_destinations(href: str, limit: int | None = 4, *, mixed_case=False) -> list[str]:
@@ -850,23 +913,32 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
         lk_detail = lookalike_detail(facts["from_domain"], (sender_lk,))
         lk_kind = lk_detail[1] if lk_detail is not None else "dist1"
         sender_dom_l = (facts["from_domain"] or "").strip().lower()
-        unverified_candidate = (sender_dom_l, sender_lk) in fp_domains.COLLISION_CANDIDATES
+        sender_reg_l = (facts["registrable_domain"] or "").strip().lower()
         pi_threat = bool(
             isinstance(public_intel, Mapping)
             and (public_intel.get("openphish_hosts") or public_intel.get("disposable_sender"))
         )
+        reviewed_sub_brand = fp_domains.COLLISION_CANDIDATES.get((sender_reg_l, sender_lk), "")
+        reviewed_sub_pair = bool(
+            sender_reg_l
+            and sender_dom_l != sender_reg_l
+            and (sender_reg_l, sender_lk) in fp_domains.REVIEWED_COLLISIONS
+        )
         body_claim = False
-        if lk_kind == "dist2" and sets:
+        if (lk_kind == "dist2" or reviewed_sub_pair) and sets:
             body_preview = body_analysis(msg, max_chars=2000)["text"]
             body_claim = any(
                 facts["registrable_domain"] not in sets[b]
                 for b in claimed(body_preview, sets)
             )
-        soft_dist2_eligible = bool(
-            lk_kind == "dist2"
-            and not unverified_candidate
-            and not _is_confusable_dist2_spoof(sender_dom_l, sender_lk)
-            and not facts["freemail"]
+            if not body_claim and reviewed_sub_brand:
+                body_claim = mentions_brand(body_preview, (reviewed_sub_brand,))
+        reviewed_sub_claim = bool(
+            reviewed_sub_brand
+            and mentions_brand(f"{facts['display_name']} {facts['subject']}", (reviewed_sub_brand,))
+        )
+        soft_base_ok = bool(
+            not facts["freemail"]
             and not is_shared_mailbox_domain(sender_dom_l)
             and not is_shared_sender_domain(facts["registrable_domain"])
             and _verified_comparison(msg, authserv, require_header_from=False)
@@ -878,8 +950,18 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
             and not pi_threat
             and "xn--" not in sender_dom_l
         )
-        if soft_dist2_eligible:
-            hits.append(f"mogelijk lijken-op-domein (afstand 2) {facts['registrable_domain']} ~ {sender_lk}")
+        soft_dist2_eligible = bool(
+            soft_base_ok
+            and lk_kind == "dist2"
+            and not _is_confusable_dist2_spoof(sender_dom_l, sender_lk)
+        )
+        reviewed_subdomain_eligible = bool(
+            soft_base_ok
+            and reviewed_sub_pair
+            and not reviewed_sub_claim
+        )
+        if soft_dist2_eligible or reviewed_subdomain_eligible:
+            hits.append(f"mogelijk lijken-op-domein (controle nodig) {facts['registrable_domain']} ~ {sender_lk}")
             signal_codes.add("lookalike_domain_soft")
             raise_to("lookalike_domain_soft", "review", hits[-1])
         else:
@@ -1036,13 +1118,6 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                 continue
             if anchor_dom == sender_dom and not candidate:
                 tracker_decisions.add('shortener' if href_dom in SHORTENERS else 'unverified')
-            hits.append(f"linktekst {ahost} wijst naar {host}")
-            signal_codes.add("link_text_mismatch")
-            mark_hard(f"linktekst {ahost} -> {host}")
-            credible_link = True
-            raise_to("link_text_mismatch", "suspicious", hits[-1], hard=True)
-            if host_l and host_l not in link_mismatch_hosts:
-                link_mismatch_hosts.append(host_l)
             from .features import FREEMAIL
             is_elig = bool(
                 not candidate and auth.get("dmarc") == "pass"
@@ -1060,6 +1135,49 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                 and _is_public_registrable_domain(href_dom)
                 and not lookalike(host_l, tuple(brand_domains))
             )
+            pi_link_threat = bool(
+                isinstance(public_intel, Mapping)
+                and (public_intel.get("openphish_hosts") or public_intel.get("disposable_sender"))
+            )
+            prec = str(msg.get("Precedence") or "").strip().lower()
+            has_bulk_esp_hdr = bool(
+                msg.get("List-Unsubscribe")
+                or msg.get("List-ID")
+                or msg.get("Feedback-ID")
+                or prec in ("bulk", "list")
+            )
+            cross_domain_reply = bool(
+                facts.get("reply_to")
+                and registrable_domain(facts.get("reply_domain") or "") != sender_dom
+            )
+            href_path_l = (urlparse(link["href"]).path or "").lower()
+            has_auth_path = any(
+                tok in href_path_l
+                for tok in ("login", "signin", "sign-in", "verify", "password", "passwd", "credential", "webmail", "oauth", "auth")
+            )
+            opaque_wrapper_soft = bool(
+                is_elig
+                and has_bulk_esp_hdr
+                and not cross_domain_reply
+                and not has_auth_path
+                and not caught
+                and not pi_link_threat
+                and not _contradictory_claim(facts, sets)
+                and not _is_spoofed_tracker_host(host_l, href_dom)
+                and "xn--" not in host_l
+            )
+            if opaque_wrapper_soft:
+                hits.append(f"linktekst {ahost} loopt via ondoorzichtige clickhost {host} (controle nodig)")
+                signal_codes.add("opaque_click_wrapper")
+                raise_to("opaque_click_wrapper", "review", hits[-1])
+            else:
+                hits.append(f"linktekst {ahost} wijst naar {host}")
+                signal_codes.add("link_text_mismatch")
+                mark_hard(f"linktekst {ahost} -> {host}")
+                credible_link = True
+                raise_to("link_text_mismatch", "suspicious", hits[-1], hard=True)
+            if host_l and host_l not in link_mismatch_hosts:
+                link_mismatch_hosts.append(host_l)
             raw_link_mismatches.append({
                 "eligible": is_elig,
                 "sender_domain": sender_dom,
@@ -1465,11 +1583,11 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                 )
                 hits.append(imp_msg)
                 signal_codes.add("personal_display_impersonation")
+                sender_mailbox_shared = is_shared_mailbox_domain(facts["from_domain"])
                 if (facts["freemail"]
                         or auth.get("dmarc") != "pass"
                         or sender_shared
-                        or maturity_tier == "cold"
-                        or (maturity_tier == "inbound_only" and not sender_dom_established)):
+                        or sender_mailbox_shared):
                     mark_hard(f"displaynaam-impersonatie van contact op {matched_col_dom}")
                     raise_to("personal_display_impersonation", "suspicious", imp_msg, hard=True)
                 else:
@@ -1509,17 +1627,28 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
             if reviewed_vendor:
                 collision_decisions.add("reviewed_pair")
                 remaining = tuple(d for d in vendor_doms if d not in reviewed_targets)
-                vlk = lookalike(facts["from_domain"], remaining, personal_vendor=True)
+                vlk_detail = lookalike_detail(facts["from_domain"], remaining, personal_vendor=True)
             else:
-                vlk = lookalike(facts["from_domain"], vendor_doms, personal_vendor=True)
+                vlk_detail = lookalike_detail(facts["from_domain"], vendor_doms, personal_vendor=True)
+            vlk = vlk_detail[0] if vlk_detail is not None else None
+            vlk_kind = vlk_detail[1] if vlk_detail is not None else ""
             if vlk and not same_vt_brand(facts["from_domain"], vlk, ownership_sets):
                 vlk_msg = f"lookalike van bekend contactdomein ({facts['registrable_domain']} lijkt op {vlk})"
                 hits.append(vlk_msg)
                 signal_codes.add("personal_domain_lookalike")
-                if (_same_sld_different_tld(facts["from_domain"], vlk)
-                        and auth.get("dmarc") == "pass"
+                provider_collision_slds = {
+                    registrable_domain(p).split(".", 1)[0]
+                    for p, _ in fp_domains.PROVIDER_COLLISIONS
+                    if p
+                }
+                sender_sld = (facts["registrable_domain"] or "").split(".", 1)[0]
+                if (auth.get("dmarc") == "pass"
                         and not facts["freemail"]
-                        and not sender_shared):
+                        and not sender_shared
+                        and not is_shared_mailbox_domain(facts["from_domain"])
+                        and sender_sld not in provider_collision_slds
+                        and vlk_kind != "token"
+                        and not _is_visual_confusable_lookalike(facts["from_domain"], vlk)):
                     raise_to("personal_domain_lookalike", "review", vlk_msg)
                 else:
                     mark_hard(vlk_msg)
@@ -2048,6 +2177,7 @@ CALIBRATION_SIGNAL_CODES = frozenset({
     "personal_display_impersonation",
     "personal_domain_lookalike",
     "lookalike_domain_soft",
+    "opaque_click_wrapper",
     "prompt_injection_suspected",
     "hidden_html_text",
     "thread_cc_drop",

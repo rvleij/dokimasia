@@ -189,6 +189,7 @@ STRINGS = {
         "link_text_mismatch": "Link text mismatch",
         "lookalike_domain": "Lookalike domain",
         "lookalike_domain_soft": "Possible lookalike domain (distance 2)",
+        "opaque_click_wrapper": "Opaque first-party click wrapper (needs review)",
         "mime_divergence": "Content type mismatch",
         "missing_auth_results": "Missing authentication results",
         "office_external_link": "External office document link",
@@ -1154,6 +1155,7 @@ STRINGS = {
         "ocr_link_host": "External link in image OCR",
         "ai_brand_domain_mismatch": "AI brand/domain mismatch",
         "lookalike_domain_soft": "Possible domain similarity (needs review)",
+        "opaque_click_wrapper": "Opaque first-party click tracker (needs review)",
     },
     "MAILBOX_ARCHETYPE_META": {
         "low_volume": ("Learning baseline (<30 mails)", "info"),

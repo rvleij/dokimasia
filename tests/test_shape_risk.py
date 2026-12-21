@@ -127,10 +127,10 @@ class ShapeRisk(unittest.TestCase):
                                         sender='news@ours.github.io'))
 
     def test_hard_never_changes(self):
-        out = self.project('<a href="https://evil.example.net/x">https://example.org</a>', html=True)
+        out = self.project('<a href="https://evil.example.net/x">https://other-site.example</a>', html=True)
         self.assertEqual((out['evidence']['effective_level'], out['cards']), (2, 1))
         self.assertTrue(out['evidence']['hard'])
-        self.assertEqual(out['evidence']['hard_hits'], ['linktekst example.org -> evil.example.net'])
+        self.assertEqual(out['evidence']['hard_hits'], ['linktekst other-site.example -> evil.example.net'])
 
     def test_other_dev_keeps_floor(self):
         self.rel['dev_kinds'].append('intentie_verschuiving')

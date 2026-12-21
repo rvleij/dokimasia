@@ -1501,7 +1501,12 @@ def _aged_domain_entry(tool_evidence: dict | None, sender_domain: str) -> tuple[
 
 
 def _valid_aged_domain_proof(sender_reg: str, entry: dict) -> dict[str, Any] | None:
-    """Verify deterministic passive-intel proof for an aged, well-configured domain."""
+    """Verify deterministic passive-intel proof for an aged, well-configured domain.
+
+    Accepts RDAP registration age >= AGED_DOMAIN_MIN_DAYS, or (for EU/GDPR TLDs like .nl/.de/.be
+    where RDAP omits creation dates) Certificate Transparency first-seen age >= AGED_DOMAIN_MIN_DAYS,
+    provided neither RDAP nor CT flags the domain as young and DNS + VT posture are clean.
+    """
     rdap_part = entry.get("rdap") if isinstance(entry.get("rdap"), dict) else {}
     ct_part = entry.get("ct") if isinstance(entry.get("ct"), dict) else {}
     dns_part = entry.get("dns") if isinstance(entry.get("dns"), dict) else {}
@@ -1511,15 +1516,30 @@ def _valid_aged_domain_proof(sender_reg: str, entry: dict) -> dict[str, Any] | N
         return None
     if entry.get("ct_young") or ct_part.get("ct_young") or ct_part.get("young"):
         return None
-    if str(rdap_part.get("status") or "").strip().lower() != "ok":
-        return None
-    age_days = rdap_part.get("age_days")
-    if (
-        isinstance(age_days, bool)
-        or not isinstance(age_days, (int, float))
-        or not math.isfinite(age_days)
-        or age_days < AGED_DOMAIN_MIN_DAYS
-    ):
+
+    def _finite_age(val) -> int | None:
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+            return None
+        return int(val)
+
+    age_days: int | None = None
+    age_source = ""
+    if str(rdap_part.get("status") or "").strip().lower() == "ok":
+        rdap_age = _finite_age(rdap_part.get("age_days"))
+        if rdap_age is not None and rdap_age >= AGED_DOMAIN_MIN_DAYS:
+            age_days = rdap_age
+            age_source = "rdap"
+    if age_days is None:
+        ct_status = ct_part.get("ct_status", ct_part.get("status"))
+        ct_status_ok = ct_status is None or str(ct_status).strip().lower() == "ok"
+        ct_age_raw = ct_part.get("ct_age_days")
+        if ct_age_raw is None:
+            ct_age_raw = ct_part.get("first_seen_age_days")
+        ct_age = _finite_age(ct_age_raw) if ct_status_ok else None
+        if ct_age is not None and ct_age >= AGED_DOMAIN_MIN_DAYS:
+            age_days = ct_age
+            age_source = "ct"
+    if age_days is None:
         return None
     # Note: passive_intel._strip_dns_bundle() omits `status` and sets has_dmarc/has_mx/has_spf=False
     # on DNS failure; only reject `status` when explicitly present and non-"ok".
@@ -1541,7 +1561,8 @@ def _valid_aged_domain_proof(sender_reg: str, entry: dict) -> dict[str, Any] | N
             return None
     return {
         "domain": sender_reg,
-        "age_days": int(age_days),
+        "age_days": age_days,
+        "age_source": age_source,
         "dmarc_policy": dmarc_policy,
     }
 
@@ -1618,7 +1639,7 @@ def upgrade_action(
     if codes & {"own_address_spoof", "brand_dmarc_fail", "brand_mismatch", "lookalike_domain",
                 "lookalike_domain_soft", "personal_display_impersonation", "personal_domain_lookalike"}:
         return "move_review", "red", "impersonation"
-    if codes & {"link_text_mismatch", "qr_lookalike_domain", "ocr_lookalike_domain"}:
+    if codes & {"link_text_mismatch", "opaque_click_wrapper", "qr_lookalike_domain", "ocr_lookalike_domain"}:
         return "move_review", "red", "deceptive_link"
     if ("freemail_reply_to" in codes and signals.get("independent_reply_redirect") is True
             and isinstance(asks, dict)
@@ -1983,8 +2004,9 @@ def verify_evidence_contract(
 
     routes["org_baseline"] = "evaluated" if dom_name else "unavailable"
 
-    # Contract 2b: Deterministic aged-domain passive-intel proof for soft personal_domain_lookalike.
-    if has_lookalike_sig and not has_impersonation_sig:
+    # Contract 2b: Deterministic aged-domain passive-intel proof for an isolated soft lookalike
+    # or soft display-name collision (never when both impersonation and lookalike fire together).
+    if has_lookalike_sig != has_impersonation_sig:
         entry = _aged_domain_entry(ev, sender_reg)
         routes["aged_domain"] = "evaluated" if entry else "unavailable"
         aged_proof = _valid_aged_domain_proof(*entry) if entry else None
@@ -2268,7 +2290,7 @@ def build_investigator_system_prompt(
         + "".join(extra_tools)
         + "\nIMPORTANT: `queryable_domains` in the Phase 1 dossier is ONLY the set of domains extracted from the email that tools are permitted to inspect — it is NOT a trust list or allowlist, and must NEVER be described as \"allowed\", \"whitelisted\", or \"trusted\" in your reasoning or summary.\n"
         + "If `link_host_cname_context` is present in the Phase 1 dossier, treat it as informational DNS context ONLY: any attacker can point a CNAME to an ESP, so CNAME data alone CANNOT override a hard rule floor.\n"
-        + "When personal_domain_lookalike or lookalike_domain_soft is present in phase1_signal_codes, call get_passive_domain_intel on the sender's registrable_domain before issuing a final verdict.\n"
+        + "When personal_domain_lookalike, lookalike_domain_soft, or personal_display_impersonation is present in phase1_signal_codes, call get_passive_domain_intel on the sender's registrable_domain before issuing a final verdict.\n"
         + "If get_passive_domain_intel returns quota_exhausted: true or budget_conserved: true (reason 'quota' or 'cache_only_budget_conserved'), domain age is unknown only because the daily lookup budget was reached or conserved — treat it as missing data, NEVER as evidence of a young or suspicious domain, and do not penalize verdict confidence solely for budget limits.\n"
         + iban_verify_nudge
         + "If `payment.accounts_n > 0` in the Phase 1 dossier or baseline summary, deterministic extraction found IBAN(s) in the email body or attachments (`payment.source`) even when `unverified_ibans` is omitted (e.g. when uncertain or website verification is disabled) — never claim no IBAN was found in that case.\n"
