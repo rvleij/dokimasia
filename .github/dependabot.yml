@@ -2,6 +2,7 @@ version: 2
 updates:
   - package-ecosystem: "docker"
     directory: "/deploy"
+    target-branch: "dev"
     schedule:
       interval: "weekly"
       day: "monday"
@@ -24,6 +25,7 @@ updates:
 
   - package-ecosystem: "docker-compose"
     directory: "/"
+    target-branch: "dev"
     schedule:
       interval: "weekly"
       day: "monday"
@@ -43,6 +45,7 @@ updates:
   - package-ecosystem: "pip"
     # Monitor only the hash-pinned container lockfiles, not pyproject.toml minimum build-system bounds (e.g. setuptools>=68).
     directory: "/requirements"
+    target-branch: "dev"
     schedule:
       interval: "weekly"
       day: "monday"
@@ -62,6 +65,7 @@ updates:
 
   - package-ecosystem: "github-actions"
     directory: "/"
+    target-branch: "dev"
     schedule:
       interval: "weekly"
       day: "monday"
