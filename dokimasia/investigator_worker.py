@@ -229,6 +229,11 @@ def build_job_payload(
             if h
         ],
         "link_host_enrichment": list(signals.get("link_host_enrichment") or ())[:2],
+        "link_mismatch_hosts": [
+            str(h).strip().lower().rstrip(".")[:120]
+            for h in (signals.get("link_mismatch_hosts") or ())[:10]
+            if h
+        ],
         "facts": {
             "from_domain": str(facts.get("from_domain") or ""),
             "registrable_domain": str(facts.get("registrable_domain") or ""),

@@ -28,7 +28,7 @@ import urllib.request
 from typing import Any
 from urllib.parse import urlparse
 
-from . import baseline, bills, classify, config, conversation, flag_investigation, imap_context, public_suffix, telemetry
+from . import baseline, bills, classify, config, conversation, features, flag_investigation, imap_context, public_suffix, telemetry
 from . import decision_trace as trace
 from . import policy, public_intel, review_trace
 
@@ -1501,7 +1501,12 @@ def _aged_domain_entry(tool_evidence: dict | None, sender_domain: str) -> tuple[
 
 
 def _valid_aged_domain_proof(sender_reg: str, entry: dict) -> dict[str, Any] | None:
-    """Verify deterministic passive-intel proof for an aged, well-configured domain."""
+    """Verify deterministic passive-intel proof for an aged, well-configured domain.
+
+    Accepts RDAP registration age >= AGED_DOMAIN_MIN_DAYS, or (for EU/GDPR TLDs like .nl/.de/.be
+    where RDAP omits creation dates) Certificate Transparency first-seen age >= AGED_DOMAIN_MIN_DAYS,
+    provided neither RDAP nor CT flags the domain as young and DNS + VT posture are clean.
+    """
     rdap_part = entry.get("rdap") if isinstance(entry.get("rdap"), dict) else {}
     ct_part = entry.get("ct") if isinstance(entry.get("ct"), dict) else {}
     dns_part = entry.get("dns") if isinstance(entry.get("dns"), dict) else {}
@@ -1511,15 +1516,31 @@ def _valid_aged_domain_proof(sender_reg: str, entry: dict) -> dict[str, Any] | N
         return None
     if entry.get("ct_young") or ct_part.get("ct_young") or ct_part.get("young"):
         return None
-    if str(rdap_part.get("status") or "").strip().lower() != "ok":
-        return None
-    age_days = rdap_part.get("age_days")
-    if (
-        isinstance(age_days, bool)
-        or not isinstance(age_days, (int, float))
-        or not math.isfinite(age_days)
-        or age_days < AGED_DOMAIN_MIN_DAYS
-    ):
+
+    def _finite_age(val) -> int | None:
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+            return None
+        return int(val)
+
+    age_days: int | None = None
+    age_source = ""
+    rdap_ok = str(rdap_part.get("status") or "").strip().lower() == "ok"
+    rdap_age = _finite_age(rdap_part.get("age_days")) if rdap_ok else None
+    if rdap_age is not None:
+        if rdap_age < AGED_DOMAIN_MIN_DAYS:
+            return None
+        age_days = rdap_age
+        age_source = "rdap"
+    else:
+        ct_status = str(ct_part.get("ct_status", ct_part.get("status")) or "").strip().lower()
+        ct_age_raw = ct_part.get("ct_age_days")
+        if ct_age_raw is None:
+            ct_age_raw = ct_part.get("first_seen_age_days")
+        ct_age = _finite_age(ct_age_raw) if ct_status == "ok" else None
+        if ct_age is not None and ct_age >= AGED_DOMAIN_MIN_DAYS:
+            age_days = ct_age
+            age_source = "ct"
+    if age_days is None:
         return None
     # Note: passive_intel._strip_dns_bundle() omits `status` and sets has_dmarc/has_mx/has_spf=False
     # on DNS failure; only reject `status` when explicitly present and non-"ok".
@@ -1541,7 +1562,8 @@ def _valid_aged_domain_proof(sender_reg: str, entry: dict) -> dict[str, Any] | N
             return None
     return {
         "domain": sender_reg,
-        "age_days": int(age_days),
+        "age_days": age_days,
+        "age_source": age_source,
         "dmarc_policy": dmarc_policy,
     }
 
@@ -1618,7 +1640,7 @@ def upgrade_action(
     if codes & {"own_address_spoof", "brand_dmarc_fail", "brand_mismatch", "lookalike_domain",
                 "lookalike_domain_soft", "personal_display_impersonation", "personal_domain_lookalike"}:
         return "move_review", "red", "impersonation"
-    if codes & {"link_text_mismatch", "qr_lookalike_domain", "ocr_lookalike_domain"}:
+    if codes & {"link_text_mismatch", "opaque_click_wrapper", "qr_lookalike_domain", "ocr_lookalike_domain"}:
         return "move_review", "red", "deceptive_link"
     if ("freemail_reply_to" in codes and signals.get("independent_reply_redirect") is True
             and isinstance(asks, dict)
@@ -1822,7 +1844,11 @@ def verify_evidence_contract(
         or _normalize_domain(raw_sender_dom)
     )
     is_freemail_or_shared = bool(sig_facts.get("freemail")) or (
-        bool(sender_reg) and baseline.is_shared_sender_domain(sender_reg)
+        bool(sender_reg)
+        and (
+            baseline.is_shared_sender_domain(sender_reg)
+            or features.is_shared_mailbox_domain(sender_reg)
+        )
     )
 
     # Check IBAN / payment state strictly before any lowering contract.
@@ -1983,7 +2009,9 @@ def verify_evidence_contract(
 
     routes["org_baseline"] = "evaluated" if dom_name else "unavailable"
 
-    # Contract 2b: Deterministic aged-domain passive-intel proof for soft personal_domain_lookalike.
+    # Contract 2b: Deterministic aged-domain passive-intel proof for soft lookalike signals only.
+    # Soft personal_display_impersonation requires mailbox-scoped correspondence proof (Contract 1 or 2),
+    # never third-party domain age alone (a compromised aged domain could still impersonate a known contact).
     if has_lookalike_sig and not has_impersonation_sig:
         entry = _aged_domain_entry(ev, sender_reg)
         routes["aged_domain"] = "evaluated" if entry else "unavailable"
@@ -2000,7 +2028,7 @@ def verify_evidence_contract(
             )
 
     # Soft personal impersonation / lookalike signals never fall through to generic Contract 3
-    # without positive Sent, org-baseline, or aged-domain proof above.
+    # without positive Sent, org-baseline, or (for lookalike) aged-domain proof above.
     if has_impersonation_sig or has_lookalike_sig:
         reason = "lookalike_unproven_domain" if has_lookalike_sig else "impersonation_unproven_sender"
         return decision_result("keep_human", p1_level, reason, evidence_refs, blocked_reasons=[reason])
@@ -2024,6 +2052,52 @@ def verify_evidence_contract(
         str(t).strip() in _grounding_tools
         for t in (tools_called_raw or ())
     )
+
+    # Opaque first-party click wrappers must never auto-clear on a cold unproven sender:
+    # require DMARC pass, non-freemail/non-shared, zero sensitive asks/payment anomalies, AND
+    # positive corroboration (established sender history >= 3 non-junk OR passive CNAME ESP
+    # corroboration with grounding tool check; Sent / org-baseline already cleared above).
+    if "opaque_click_wrapper" in sig_codes:
+        rel_in, _rel_out = flag_investigation._two_way_counts(relation)
+        rel_junk = int((relation or {}).get("in_junk") or 0)
+        established_sender = rel_in >= 3 and rel_junk == 0
+        cname_entries = sig.get("link_host_enrichment") or sig.get("link_host_cname_context") or ()
+        mismatch_hosts = {
+            str(h).strip().lower().rstrip(".")
+            for h in (sig.get("link_mismatch_hosts") or ())
+            if str(h or "").strip()
+        }
+        cname_esp_ok = bool(
+            cname_entries
+            and mismatch_hosts
+            and all(
+                isinstance(c, dict)
+                and c.get("esp_tracker") is True
+                and str(c.get("host") or "").strip()
+                for c in cname_entries
+            )
+            and mismatch_hosts.issubset({
+                str(c.get("host") or "").strip().lower().rstrip(".")
+                for c in cname_entries
+                if isinstance(c, dict)
+            })
+        )
+        sender_age_entry = _aged_domain_entry(ev, sender_reg) if cname_esp_ok else None
+        sender_aged_ok = bool(sender_age_entry and _valid_aged_domain_proof(*sender_age_entry) is not None)
+        wrapper_clean = bool(
+            auth.get("dmarc") == "pass"
+            and bool(sender_reg)
+            and not is_freemail_or_shared
+            and not bill_warning
+            and not unreadable_payment_att
+            and not iban_needs_verification()
+            and not any(asks.get(k) for k in ("credentials", "payment", "personal_data", "off_channel"))
+        )
+        if not (wrapper_clean and tool_grounded and (established_sender or (cname_esp_ok and sender_aged_ok))):
+            return decision_result(
+                "keep_human", p1_level, "no_deterministic_lowering_contract", evidence_refs,
+                blocked_reason="sender_auth_unverified" if auth.get("dmarc") != "pass" else None,
+            )
 
     v_obj = verdict_obj if verdict_obj is not None else classify.Verdict(verdict=phase1_verdict or "review")
     synth_report = {

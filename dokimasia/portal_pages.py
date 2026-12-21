@@ -49,6 +49,7 @@ SIGNAL_LABELS = {
     'ocr_link_host': 'Externe link in afbeelding (OCR)',
     'ai_brand_domain_mismatch': 'AI merk-/domeinmismatch',
     'lookalike_domain_soft': 'Mogelijke domeingelijkenis (controle nodig)',
+    'opaque_click_wrapper': 'Ondoorzichtige clicktracker op eigen link (controle nodig)',
 }
 
 FEED_LABELS = {

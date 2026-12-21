@@ -188,7 +188,8 @@ STRINGS = {
         "intentie_verschuiving": "Wijziging in gevraagde handeling",
         "link_text_mismatch": "Afwijkende linktekst",
         "lookalike_domain": "Gelijkend domein",
-        "lookalike_domain_soft": "Mogelijk gelijkend domein (afstand 2)",
+        "lookalike_domain_soft": "Mogelijk gelijkend domein (controle nodig)",
+        "opaque_click_wrapper": "Ondoorzichtige clicktracker op eigen domein (controle nodig)",
         "mime_divergence": "Afwijkend inhoudstype",
         "missing_auth_results": "Ontbrekende authenticatieresultaten",
         "office_external_link": "Externe koppeling in kantoordocument",
@@ -1154,6 +1155,7 @@ STRINGS = {
         "ocr_link_host": "Externe link in afbeelding (OCR)",
         "ai_brand_domain_mismatch": "AI merk-/domeinmismatch",
         "lookalike_domain_soft": "Mogelijke domeingelijkenis (controle nodig)",
+        "opaque_click_wrapper": "Ondoorzichtige clicktracker op eigen link (controle nodig)",
     },
     "MAILBOX_ARCHETYPE_META": {
         "low_volume": ("Leert basislijn (<30 mails)", "info"),

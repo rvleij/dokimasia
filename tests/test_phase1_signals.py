@@ -776,13 +776,15 @@ class PersonalIdentityAndLookalikeSignalTests(unittest.TestCase):
         self.assertEqual(sig_gh["floor"], "review")
         self.assertFalse(sig_gh["hard"])
 
-        # Unestablished inbound_only (e.g. 2 days old) stays HARD L2 suspicious.
+        # Authenticated non-freemail inbound_only display collision is now soft L1 review
+        # (Investigator evaluates with passive domain intel; DMARC fail / freemail stay HARD).
         new_ctx = dict(gh_ctx, sender_domain_stats={
             "in_n": 4, "out_n": 0, "in_junk": 0, "established_days": 2.0, "has_mature_two_way": False,
         })
         sig_new = S.rule_signals(gh_msg, authserv=AUTH_SERV, history_hits=4, identity_ctx=new_ctx)
-        self.assertEqual(sig_new["floor"], "suspicious")
-        self.assertTrue(sig_new["hard"])
+        self.assertIn("personal_display_impersonation", sig_new["signal_codes"])
+        self.assertEqual(sig_new["floor"], "review")
+        self.assertFalse(sig_new["hard"])
 
         # DMARC fail on established inbound_only stays HARD L2 suspicious.
         gh_fail = _make_email(
