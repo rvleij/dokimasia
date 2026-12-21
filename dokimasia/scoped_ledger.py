@@ -333,10 +333,11 @@ class ScopedLedger:
 
     def verify_payment_anchor(self, from_addr, iban, *, verified_by, source_message_id):
         from .bills import valid_iban
+        sender = str(from_addr or '').strip().lower()
         iban=iban.replace(' ','').upper()
-        if not from_addr or not verified_by or not source_message_id or not valid_iban(iban):
+        if not sender or not verified_by or not source_message_id or not valid_iban(iban):
             raise ValueError('verified anchor requires sender, valid account and explicit verification provenance')
-        self._write('INSERT INTO payment_anchors(mailbox,from_addr,iban,verified_by,source_message_id,verified_at) VALUES(?,?,?,?,?,?) ON CONFLICT(mailbox,from_addr,iban) DO UPDATE SET verified_by=excluded.verified_by,source_message_id=excluded.source_message_id,verified_at=excluded.verified_at',(self._scope(),from_addr,iban,verified_by,source_message_id,time.time()))
+        self._write('INSERT INTO payment_anchors(mailbox,from_addr,iban,verified_by,source_message_id,verified_at) VALUES(?,?,?,?,?,?) ON CONFLICT(mailbox,from_addr,iban) DO UPDATE SET verified_by=excluded.verified_by,source_message_id=excluded.source_message_id,verified_at=excluded.verified_at',(self._scope(),sender,iban,verified_by,source_message_id,time.time()))
 
     def payment_anchors(self, from_addr):
         return self._rows('SELECT * FROM payment_anchors WHERE mailbox=? AND lower(from_addr)=lower(?)',(self._scope(),from_addr))
@@ -361,14 +362,16 @@ class ScopedLedger:
         )
         if existing:
             return False
-        self._write(
+        inserted = self._write(
             'INSERT INTO payment_anchors(mailbox,from_addr,iban,verified_by,source_message_id,verified_at) '
             'SELECT ?,?,?,?,?,? WHERE NOT EXISTS ('
             'SELECT 1 FROM payment_anchors WHERE mailbox=? AND lower(from_addr)=lower(?)'
             ')',
             (scope, sender, iban_norm, prov, mid, time.time(), scope, sender),
-        )
-        return True
+        ) == 1
+        if inserted and not hasattr(self, 'dsn'):
+            self.db.commit()
+        return inserted
 
     def _has_table(self, table_name: str) -> bool:
         try:

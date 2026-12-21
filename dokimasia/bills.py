@@ -77,6 +77,8 @@ def is_passive_iban(verdict, payment: dict | None = None) -> bool:
         return False
     if payment.get("changed") or payment.get("uncertain"):
         return False
+    if any(isinstance(r, dict) and r.get("status") != "ok" for r in (payment.get("attachment_coverage") or ())):
+        return False
     if payment.get("anchors") or payment.get("unknown_accounts"):
         return False
     if payment.get("has_invoice_data") is True:

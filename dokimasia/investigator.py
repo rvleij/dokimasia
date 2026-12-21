@@ -1980,12 +1980,17 @@ def verify_evidence_contract(
             "lookalike_domain", "lookalike_domain_soft",
             "own_address_spoof", "brand_dmarc_fail",
             "freemail_reply_to", "callback_phishing_candidate",
-            "thread_cc_drop", "thread_partial_cc_drop",
+            "thread_cc_drop", "thread_partial_cc_drop", "thread_previously_flagged",
             "thread_participant_shift", "thread_channel_shift", "thread_dormant_revival",
-            "composite_behavioral_drift", "infra_tone_drift",
+            "composite_behavioral_drift", "infra_tone_drift", "sender_style_drift",
             "link_text_mismatch", "opaque_click_wrapper", "shortened_link",
-            "qr_link", "qr_lookalike_domain", "ocr_lookalike_domain",
-            "rspamd_threshold", "tactic_memory", "public_tactic_memory", "abused_saas_novelty",
+            "qr_link", "qr_lookalike_domain", "ocr_lookalike_domain", "ocr_link_host",
+            "attachment_external_link", "pdf_uri_external", "svg_external_link",
+            "ics_external_link", "office_external_link", "risky_attachment",
+            "hidden_html_text", "mime_divergence", "flood_buried_alert_candidate",
+            "disposable_email", "openphish_multi_tenant_host",
+            "rspamd_threshold", "tactic_memory", "public_tactic_memory",
+            "community_tactic_match", "abused_saas_novelty",
         })
         sole_iban = next(iter(unverified_ibans)) if len(unverified_ibans) == 1 else ""
         has_quoted_account = any(isinstance(a, dict) and a.get("quoted") for a in (pay.get("accounts") or ()))
@@ -1996,12 +2001,18 @@ def verify_evidence_contract(
         rel_in, rel_out = flag_investigation._two_way_counts(relation)
         rel_junk = int((relation or {}).get("in_junk") or 0)
         two_way_contact = bool(rel_out >= 1 and rel_in >= 1 and rel_junk == 0)
+        dom_est_days_ctx = _domain_relation_established_days(dom_rel)
+        dom_span_or_two_way = bool(
+            (dom_est_days_ctx is not None and dom_est_days_ctx >= ESTABLISHED_DOMAIN_MIN_DAYS)
+            or int(dom_rel.get("out_n") or 0) >= 1
+        )
         established_org = bool(
             not is_freemail_or_shared
             and bool(sender_reg)
             and dom_name == sender_reg
             and int(dom_rel.get("in_n") or 0) >= 3
             and int(dom_rel.get("in_junk") or 0) == 0
+            and dom_span_or_two_way
         )
         aged_entry = _aged_domain_entry(ev, sender_reg) if (not is_freemail_or_shared and bool(sender_reg)) else None
         aged_business = bool(aged_entry and _valid_aged_domain_proof(*aged_entry) is not None)
@@ -2021,7 +2032,9 @@ def verify_evidence_contract(
                 )
             )
         iban_context_ok = bool(
-            inv.get("iban_context_logical") is True
+            p1_level == 1
+            and inv.get("iban_context_logical") is True
+            and not inv.get("pivot_detected")
             and not pay.get("changed")
             and not anchors
             and not pay.get("unknown_accounts")
@@ -2034,6 +2047,9 @@ def verify_evidence_contract(
             and not bill_warning
             and not any(asks.get(k) for k in ("credentials", "personal_data", "off_channel"))
             and not (sig_codes & _iban_context_veto_codes)
+            and not sig.get("rspamd_caught")
+            and not sig.get("ocr_link_hosts")
+            and not sig.get("qr_hosts_external")
             and not eff_rdap_young
             and not eff_ct_young
             and strong_iban_auth

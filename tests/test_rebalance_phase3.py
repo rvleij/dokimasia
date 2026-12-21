@@ -368,6 +368,55 @@ class TestSmartIbanPairedSequences(unittest.TestCase):
         )
         self.assertEqual(res["outcome"], "keep_human")
 
+        # 10. Community tactic, attachment/OCR external link, hidden HTML, rspamd_caught, pivot_detected, model_only_suspicious
+        for bad_code in ("community_tactic_match", "pdf_uri_external", "ocr_link_host", "hidden_html_text", "thread_previously_flagged"):
+            res = investigator.verify_evidence_contract(
+                phase1_level=1, phase1_verdict="review",
+                signals={**base_sig, "signal_codes": [bad_code]}, verdict_obj=base_v, payment=_body_pay(IBAN_GARDENER),
+                inv_result=base_inv, tool_evidence=base_ev,
+            )
+            self.assertEqual(res["outcome"], "keep_human", msg=f"code={bad_code}")
+        res_rspamd = investigator.verify_evidence_contract(
+            phase1_level=1, phase1_verdict="review",
+            signals={**base_sig, "rspamd_caught": True}, verdict_obj=base_v, payment=_body_pay(IBAN_GARDENER),
+            inv_result=base_inv, tool_evidence=base_ev,
+        )
+        self.assertEqual(res_rspamd["outcome"], "keep_human")
+        res_pivot = investigator.verify_evidence_contract(
+            phase1_level=1, phase1_verdict="review",
+            signals=base_sig, verdict_obj=base_v, payment=_body_pay(IBAN_GARDENER),
+            inv_result={**base_inv, "pivot_detected": True}, tool_evidence=base_ev,
+        )
+        self.assertEqual(res_pivot["outcome"], "keep_human")
+        res_p1_l2 = investigator.verify_evidence_contract(
+            phase1_level=2, phase1_verdict="suspicious",
+            signals=base_sig, verdict_obj=base_v, payment=_body_pay(IBAN_GARDENER),
+            inv_result=base_inv, tool_evidence=base_ev,
+        )
+        self.assertEqual(res_p1_l2["outcome"], "keep_human")
+
+        # 11. Rapid <14d inbound-only domain warm-up ("Boiling the Frog") must not auto-anchor
+        import time as _time
+        res_rapid = investigator.verify_evidence_contract(
+            phase1_level=1, phase1_verdict="review",
+            signals=base_sig, verdict_obj=base_v, payment=_body_pay(IBAN_GARDENER),
+            domain_relation={"dom": "tuinbedrijf.example", "in_n": 4, "out_n": 0, "in_junk": 0, "first_seen": _time.time() - 3600},
+            inv_result=base_inv, tool_evidence={"tools_called": ["get_sender_history"]},
+        )
+        self.assertEqual(res_rapid["outcome"], "keep_human")
+
+        # 12. Unreadable attachment + body footer IBAN must NEVER be treated as passive
+        unreadable_pay = {**_body_pay(IBAN_GARDENER), "attachment_coverage": [{"status": "encrypted"}]}
+        v_corr = classify.Verdict(verdict="safe", confidence=0.9, category="correspondence", payment_kind="none")
+        self.assertFalse(bills.is_passive_iban(v_corr, unreadable_pay))
+        fl = flag_investigation.evaluate_lowering(
+            report={"first": {"level": 1, "bill": False}},
+            sig={"auth": AUTH_STRONG, "facts": {"from_domain": "shop.example"}},
+            verdict=v_corr,
+            payment=unreadable_pay,
+        )
+        self.assertIn("payment_attachment_unreadable", fl.blocked_reasons)
+
     def test_step_parser_validates_iban_context_logical_bool(self):
         ok = investigator._parse_step_json(
             '{"action":"final","verdict":"safe","confidence":0.95,"pivot_detected":false,'
@@ -386,7 +435,7 @@ class TestSmartIbanPairedSequences(unittest.TestCase):
             )
 
 
-@unittest.skipUnless(Path(SOCKET).exists(), "disposable PostgreSQL socket not available")
+@unittest.skipUnless(bool(SOCKET) and Path(SOCKET).exists(), "disposable PostgreSQL socket not available")
 class TestRebalancePhase3PG(DecisionFixture, unittest.TestCase):
     def test_worker_persists_observed_first_iban_anchor_and_fails_closed_on_race(self):
         from dokimasia.store import Store
@@ -497,7 +546,8 @@ class TestRebalancePhase3PG(DecisionFixture, unittest.TestCase):
             )
 
         # Concurrent stale 2nd job with a DIFFERENT IBAN (payload predated Job 1's anchor):
-        # Advisory-locked check MUST fail closed to keep_human/payment_anchor_changed and NOT overwrite anchor!
+        # Advisory-locked check MUST fail closed to keep_human/payment_anchor_changed, strip
+        # iban_context_logical_clear from evidence_refs, and NOT overwrite anchor!
         payload2 = {
             **payload,
             "payment": _body_pay(IBAN_ATTACKER),
@@ -532,9 +582,12 @@ class TestRebalancePhase3PG(DecisionFixture, unittest.TestCase):
 
         with self.admin.cursor() as cur:
             cur.execute(
-                "SELECT contract_outcome, contract_reason FROM dokimasia.investigator_trace ORDER BY trace_id DESC LIMIT 1"
+                "SELECT contract_outcome, contract_reason, evidence_refs "
+                "FROM dokimasia.investigator_trace ORDER BY trace_id DESC LIMIT 1"
             )
-            self.assertEqual(cur.fetchone(), ("keep_human", "payment_anchor_changed"))
+            row = cur.fetchone()
+            self.assertEqual(row[:2], ("keep_human", "payment_anchor_changed"))
+            self.assertNotIn("contract:iban_context_logical_clear", row[2] or [])
             cur.execute(
                 "SELECT iban, verified_by FROM dokimasia.payment_anchors WHERE mailbox = %s AND from_addr = %s",
                 (mailbox, sender),
