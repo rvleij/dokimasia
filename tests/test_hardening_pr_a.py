@@ -709,11 +709,12 @@ class DeferredLearningPgIntegrationTests(_DecisionFixture, unittest.TestCase):
 
         mid = "<def-learn-spam-102@tuinbedrijf.example>"
         self._insert_pending_mail(102, mid)
+        # Canonical production decision_audit format: kind='mail', source_id=f"{uidvalidity}:{uid}"
         self.query(
             """INSERT INTO dokimasia.decision_audit
                 (actor, mailbox, kind, source_id, source_version, choice, result)
-            VALUES ('human:portal', %s, 'mail', %s, '1', 'review_spam', 'ok')""",
-            (self.mailbox, mid),
+            VALUES ('human:portal', %s, 'mail', '1:102', '1', 'review_spam', 'ok')""",
+            (self.mailbox,),
         )
 
         with closing(_pg_db()) as conn:
@@ -729,6 +730,222 @@ class DeferredLearningPgIntegrationTests(_DecisionFixture, unittest.TestCase):
             self.query("SELECT COUNT(*) FROM dokimasia.sender_style_profile WHERE mailbox = %s", (self.mailbox,)),
             [(0,)],
         )
+
+        # Unrelated kind='research' audit row must NOT falsely block mail deferred learning.
+        mid_ok = "<def-learn-ok-103@tuinbedrijf.example>"
+        self._insert_pending_mail(103, mid_ok)
+        self.query(
+            """INSERT INTO dokimasia.decision_audit
+                (actor, mailbox, kind, source_id, source_version, choice, result)
+            VALUES ('human:portal', %s, 'research', '1:103', '1', 'review_spam', 'ok')""",
+            (self.mailbox,),
+        )
+        with closing(_pg_db()) as conn:
+            store = SimpleNamespace(db=conn)
+            self.assertTrue(investigator_worker._commit_deferred_learning(store, self.mailbox, 1, 103))
+
+    def test_expire_stale_held_jobs_recovers_non_held_required_level0_job(self):
+        from contextlib import closing
+        from types import SimpleNamespace
+
+        self.query("TRUNCATE dokimasia.investigator_outbox, dokimasia.investigator_job RESTART IDENTITY CASCADE")
+        self.query(
+            """INSERT INTO dokimasia.investigator_job
+                (mailbox, uidvalidity, uid, message_id, gate_reasons, phase1_level,
+                 phase1_verdict, phase1_confidence, hold_alert, payload, status, created_at)
+            VALUES (%s, 1, 205, '<stale-req-205@example.org>', ARRAY['flood_buried_alert_candidate'],
+                    0, 'safe', 0.90, false, %s::jsonb, 'queued', now() - interval '2 hours')""",
+            (self.mailbox, json.dumps({"required_investigation": True, "decision": {"reasons": []}})),
+        )
+        with closing(_pg_db()) as conn:
+            store = SimpleNamespace(db=conn, dsn="disposable")
+            expired = investigator_worker.expire_stale_held_jobs(store, self.mailbox, max_age_s=60)
+        self.assertEqual(expired, 1)
+        outbox = self.query(
+            "SELECT outcome, target_level, target_action FROM dokimasia.investigator_outbox WHERE mailbox = %s AND uid = 205",
+            (self.mailbox,),
+        )
+        self.assertEqual(outbox, [("fallback_alert", 1, "flag_only")])
+
+
+class ReviewBlockerRegressionTests(unittest.TestCase):
+    """Targeted regression tests for PR A code review Blockers #1, #3, and #4."""
+
+    def test_non_iban_level0_required_investigation_clears_when_grounded_and_blocks_when_ungrounded(self):
+        # Blocker #1: level-0 required investigation must NOT be vetoed as elevated_level.
+        base = dict(
+            phase1_level=0,
+            phase1_verdict="safe",
+            signals={
+                "auth": AUTH,
+                "floor": "safe",
+                "facts": {"from_domain": "partner.example", "registrable_domain": "partner.example"},
+            },
+            verdict_obj=classify.Verdict(verdict="safe", confidence=0.78, category="personal", asks_for={"personal_data": True}),
+            payment={},
+            inv_result={"verdict": "safe", "confidence": 0.96},
+            required_investigation=True,
+        )
+        cleared = investigator.verify_evidence_contract(
+            tool_evidence={"tool_outcomes": GROUNDED_OUTCOMES},
+            **base,
+        )
+        self.assertEqual(cleared["outcome"], "soft_clear")
+        self.assertEqual(cleared["target_level"], 0)
+        self.assertNotIn("elevated_level", cleared["blocked_reasons"])
+
+        ungrounded = investigator.verify_evidence_contract(
+            tool_evidence={"tool_outcomes": [{"tool": "get_thread_history", "status": "empty", "items": 0, "complete": True}]},
+            **base,
+        )
+        self.assertEqual(ungrounded["outcome"], "keep_human")
+        self.assertEqual(ungrounded["target_level"], 1)
+
+    def test_unavailable_passive_intel_default_empty_dns_is_not_observed(self):
+        # Blocker #3: passive_intel.lookup_domain_bundle default empty DNS dict must classify as unavailable.
+        from dokimasia import passive_intel
+
+        belt = investigator.ToolBelt(
+            store=None,
+            box=None,
+            mailbox="user@home.example",
+            message_context={
+                "facts": {"from_addr": "a@partner.example", "from_domain": "partner.example", "registrable_domain": "partner.example"},
+                "auth": AUTH,
+            },
+            allowed_domains={"partner.example"},
+            passive_intel_fn=lambda _store, dom: passive_intel.lookup_domain_bundle(None, dom),
+        )
+        belt.call("get_passive_domain_intel", {"domain": "partner.example"})
+        self.assertEqual(belt.evidence["tool_outcomes"][-1]["status"], "unavailable")
+        res = investigator.verify_evidence_contract(
+            phase1_level=1,
+            phase1_verdict="review",
+            signals={"auth": {}, "floor": "review", "facts": {"from_domain": "partner.example"}},
+            verdict_obj=classify.Verdict(asks_for={"personal_data": True}),
+            payment={},
+            inv_result={"verdict": "safe", "confidence": 0.96},
+            tool_evidence=belt.evidence,
+        )
+        self.assertEqual(res["outcome"], "keep_human")
+
+    def test_queue_rejected_level0_required_investigation_fails_closed_without_checked_or_learning(self):
+        # Blocker #4: queue rejection on required level-0 fails closed to flag_only, skips Checked, defers learning.
+        import dataclasses
+        from tests.test_end_to_end_vec_and_flood import _FakeBox, _FakeStore
+
+        raw = _make_raw_mail(
+            body="Kun je even bellen over het voorstel?",
+            message_id="<queue-rej-1@tuinbedrijf.example>",
+        )
+        cfg = _make_cfg()
+        cfg = dataclasses.replace(
+            cfg,
+            imap=dataclasses.replace(cfg.imap, authserv_id="imap.example.org"),
+            actions=dataclasses.replace(cfg.actions, mode="flag", mark_checked=True),
+        )
+        verdict = classify.Verdict(
+            verdict="safe",
+            confidence=0.95,
+            category="notification",
+            reasons=["follow-up"],
+            asks_for={"off_channel": True},
+        )
+
+        class _DummyDB:
+            autocommit = True
+
+            def cursor(self, *a, **kw):
+                return contextlib.nullcontext(mock.Mock(fetchone=mock.Mock(return_value=(False,))))
+
+        class _GateStore(_FakeStore):
+            def __init__(self, **kw):
+                super().__init__(**kw)
+                self.db = _DummyDB()
+
+            def review_feedback_get(self, *a, **kw):
+                return None
+
+            def uidvalidity(self, _mailbox):
+                return 1
+
+            def add_decision_alert(self, *a, **kw):
+                pass
+
+        class _FakeBaseline:
+            def lookup(self, *_a, **_kw):
+                return {"kind": "collega", "kind_source": "auto", "in_n": 4, "out_n": 2, "dev_kinds": []}
+
+            def lookup_current(self, *_a, **_kw):
+                return {"kind": "collega", "kind_source": "auto", "in_n": 4, "out_n": 2, "dev_kinds": []}
+
+            def lookup_domain(self, *_a, **_kw):
+                return None
+
+        store = _GateStore(known={"heard_from": 4, "sent_to": 2})
+        box = _FakeBox()
+        box._raw = raw
+        att_empty = {
+            "link_hosts": [], "pdf_uri_hosts": [], "svg_link_hosts": [],
+            "ics_link_hosts": [], "office_link_hosts": [], "active_content": [],
+            "ocr_link_hosts": [], "ocr_text_excerpt": "", "ocr_used": False,
+        }
+        m_checked = mock.Mock(return_value=True)
+        m_infra = mock.Mock()
+        m_apply = mock.Mock(return_value={"mode": "flag", "flagged": True})
+        patches = [
+            mock.patch("dokimasia.main.Store", _GateStore),
+            mock.patch("dokimasia.main._investigator_harness_enabled", return_value=True),
+            mock.patch("dokimasia.investigator_worker.can_enqueue", return_value=123),
+            mock.patch("dokimasia.investigator_worker.enqueue_job", return_value=None),
+            mock.patch("dokimasia.classify.api_key_from_env", return_value="test-key"),
+            mock.patch("dokimasia.classify.call", return_value=verdict),
+            mock.patch("dokimasia.actions.apply_decision", m_apply),
+            mock.patch("dokimasia.actions.mark_checked", m_checked),
+            mock.patch("dokimasia.virustotal.lookup", return_value=[]),
+            mock.patch("dokimasia.public_intel.check_local", return_value={}),
+            mock.patch("dokimasia.attachment_text.inspect_attachments", return_value=([], [], [], att_empty)),
+            mock.patch("dokimasia.tone.check_and_record", return_value={"drifted": False, "reasons": [], "summary": "", "lang": "nl"}),
+            mock.patch("dokimasia.tone.record_sender_infra", m_infra),
+            mock.patch("dokimasia.tone.load_mailbox_profile", return_value=None),
+            mock.patch("dokimasia.tone.mailbox_profile_line", return_value=""),
+            mock.patch("dokimasia.tone.domain_peer_line", return_value=""),
+            mock.patch("dokimasia.conversation.record_thread_turn"),
+            mock.patch("dokimasia.conversation.record_contact_display_name"),
+            mock.patch("dokimasia.conversation.check_and_update_sender_style", return_value={
+                "drifted": False, "reasons": [], "summary": "", "known_link_domains": set(),
+                "sample_n": 2, "features": {"link_domains": [], "attach_types": [], "mailer_family": "generic"},
+                "prior_profile": {"sample_n": 2, "ask_counts": {}},
+            }),
+            mock.patch("dokimasia.conversation.check_and_update_domain_style", return_value={
+                "eligible": True, "updated": False, "sample_n": 2, "known_link_domains": set(),
+                "prior_profile": {"sample_n": 2, "ask_counts": {}},
+            }),
+            mock.patch("dokimasia.conversation.lookup_identity_context", return_value={"maturity_tier": "mature_two_way"}),
+            mock.patch("dokimasia.conversation.evaluate_thread_pivot", return_value={
+                "known_thread": False, "initiated_by": "inbound", "cc_drop": False,
+                "partial_cc_drop": False, "dormant_revival": False, "thread_channel_shift": False,
+                "participant_shift": False, "ask_escalation": False, "reasons": [],
+            }),
+            mock.patch("dokimasia.campaign_metadata.evaluate_mailbox_flood", return_value={
+                "flood_active": False, "just_triggered": False, "should_alert": False, "alert_text": "",
+            }),
+        ]
+        with contextlib.ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
+            action = main_mod.process_uid(cfg, store, box, 56, baseline=_FakeBaseline(), dry_run=False)
+
+        self.assertEqual(action, "flag_only")
+        flag_calls = [
+            c for c in m_apply.call_args_list
+            if getattr(c.kwargs.get("decision"), "action", None) == "flag_only"
+        ]
+        self.assertEqual(len(flag_calls), 1)
+        self.assertEqual(flag_calls[0].kwargs["decision"].level, 1)
+        m_checked.assert_not_called()
+        m_infra.assert_not_called()
+        self.assertTrue(store.evidences[56].get("required_investigation_fail_closed"))
 
 
 if __name__ == "__main__":

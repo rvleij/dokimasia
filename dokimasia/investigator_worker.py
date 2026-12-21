@@ -646,7 +646,7 @@ def expire_stale_held_jobs(
                 SET status = 'expired', lease_until = NULL,
                     error_detail = 'stale_hold_timeout', finished_at = now()
                 WHERE mailbox = %s
-                  AND hold_alert = true
+                  AND (hold_alert = true OR COALESCE(payload->>'required_investigation', 'false') = 'true')
                   AND status IN ('queued', 'running')
                   AND created_at < now() - (%s || ' seconds')::interval
                 RETURNING *""",
@@ -1291,6 +1291,9 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
                 for a in ((payload.get("payment") or {}).get("unknown_accounts") or ())
                 if a
             )
+            bill_dict = (payload.get("verdict") or {}).get("bill")
+            if isinstance(bill_dict, dict) and bill_dict.get("iban"):
+                extracted_ibans.add("".join(str(bill_dict.get("iban") or "").split()).upper())
             proof_matches_extracted = bool(proof_iban_norm) and (
                 not extracted_ibans or proof_iban_norm in extracted_ibans
             )
@@ -1835,6 +1838,7 @@ def _profile_imap_blocked_reason(
 
 _ADVERSE_HUMAN_CHOICES = (
     "review_spam",
+    "flag_spam",
     "hold",
     "block",
     "junk",
@@ -1844,21 +1848,22 @@ _ADVERSE_HUMAN_CHOICES = (
 
 
 def _has_adverse_human_decision(cur, mailbox: str, message_id: str, uidvalidity: int, uid: int) -> bool:
-    """Return True if a human has already recorded an adverse choice (spam/hold/block) for this message."""
+    """Return True if a human has already recorded an adverse mail choice (spam/hold/block) for this message."""
     cur.execute("SELECT to_regclass('dokimasia.decision_audit') IS NOT NULL AS ok")
     reg_val = _first_col(cur.fetchone())
     if reg_val is not True:
         return False
     source_ids = [s for s in (
-        (message_id or "").strip(),
+        f"{int(uidvalidity)}:{int(uid)}",
         f"uid:{int(uidvalidity)}:{int(uid)}",
-        str(int(uid)),
+        (message_id or "").strip(),
     ) if s]
     if not source_ids:
         return False
     cur.execute(
         """SELECT 1 FROM dokimasia.decision_audit
         WHERE lower(mailbox) = lower(%s)
+          AND kind = 'mail'
           AND source_id = ANY(%s)
           AND lower(choice) = ANY(%s)
         LIMIT 1""",
@@ -2485,14 +2490,15 @@ def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
     imap_flagged = False
     imap_labelled = False
     moved_ok = False
+    level0_fail_closed = bool(phase1_level == 0 and target_level >= 1)
     should_mutate_imap = (
         cfg.actions.mode != "dark"
         and not catchup_observe_only
         and box is not None
         and target_action in ("flag_only", "move_review")
-        and (outcome == "upgrade" or hold_alert or (phase1_level == 0 and target_level >= 1))
+        and (outcome == "upgrade" or hold_alert or level0_fail_closed)
     )
-    if catchup_observe_only and cfg.actions.mode != "dark" and (outcome == "upgrade" or hold_alert):
+    if catchup_observe_only and cfg.actions.mode != "dark" and (outcome == "upgrade" or hold_alert or level0_fail_closed):
         imap_detail = "catchup_observe_only"
     if should_mutate_imap:
         profile_block = _profile_imap_blocked_reason(db, mailbox, cfg, from_addr, expected_mid)
@@ -2619,7 +2625,7 @@ def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
     emit_card = bool(
         final_status != "skipped"
         and not already_protected_phase1
-        and (outcome == "upgrade" or hold_alert)
+        and (outcome == "upgrade" or hold_alert or level0_fail_closed)
     )
     with _pg_tx(db), db.cursor() as cur:
         if emit_card and isinstance(store, Store) and from_addr:

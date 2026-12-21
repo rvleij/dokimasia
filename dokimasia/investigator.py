@@ -1438,11 +1438,22 @@ class ToolBelt:
             ct_p = intel.get("ct") if isinstance(intel.get("ct"), dict) else {}
             dns_p = intel.get("dns") if isinstance(intel.get("dns"), dict) else {}
             vt_p = intel.get("vt") if isinstance(intel.get("vt"), dict) else {}
+            has_real_dns = bool(
+                dns_p.get("status") == "ok"
+                or dns_p.get("has_mx") is True
+                or dns_p.get("has_spf") is True
+                or dns_p.get("has_dmarc") is True
+                or bool(dns_p.get("mx_hosts"))
+            )
+            has_real_ct = bool(ct_p.get("ct_status") == "ok" or ct_p.get("status") == "ok")
+            has_real_vt = bool(
+                vt_p and str(vt_p.get("status") or "").strip().lower() not in ("unavailable", "skipped", "error")
+            )
             has_real_intel = bool(
                 rdap_p.get("status") == "ok"
-                or ct_p.get("status") == "ok"
-                or bool(dns_p)
-                or bool(vt_p)
+                or has_real_ct
+                or has_real_dns
+                or has_real_vt
                 or intel.get("status") == "ok"
             )
             return "observed" if has_real_intel else "unavailable"
@@ -2045,9 +2056,10 @@ def verify_evidence_contract(
     # No early route (website IBAN, contextual IBAN, Sent proof, org baseline, aged domain,
     # ai_lowering, or grounded_ai) may bypass these mandatory compound vetoes.
     v_obj = verdict_obj if verdict_obj is not None else classify.Verdict(verdict=phase1_verdict or "review")
+    eval_level = 1 if (p1_level == 0 and required_investigation) else p1_level
     synth_report = {
         "first": {
-            "level": p1_level,
+            "level": eval_level,
             "bill": bills.has_invoice_data(getattr(v_obj, "bill", None)),
         },
         "rdap_young": eff_rdap_young,
@@ -2167,8 +2179,8 @@ def verify_evidence_contract(
             "".join(str(iban_website_proof.get("iban") or "").split()).upper()
             if isinstance(iban_website_proof, dict) else ""
         )
-        proof_covers = bool(proof_iban) and (
-            not unverified_ibans or unverified_ibans == {proof_iban}
+        proof_covers = bool(proof_iban) and bool(unverified_ibans) and (
+            unverified_ibans == {proof_iban}
         )
         iban_proof_contradicted = bool(
             ev.get("iban_website_contradicted")
