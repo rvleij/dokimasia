@@ -197,6 +197,72 @@ class TestPhase4HeuristicDemotion(unittest.TestCase):
         )
         self.assertEqual(sig_ics["floor"], "review")
 
+        # PDF link paired with untyped external link_hosts -> STILL raises review
+        att_untyped = {**att_pdf, "link_hosts": ["portal.vendor-pay.example", "untyped-extra.example"]}
+        sig_untyped = signals.rule_signals(
+            msg,
+            authserv=AUTH_SERV,
+            history_hits=10,
+            sent_to=3,
+            identity_ctx={"maturity_tier": "mature_two_way"},
+            attachment_findings=att_untyped,
+        )
+        self.assertEqual(sig_untyped["floor"], "review")
+
+        # Dormant contact with historical sent_to/history_hits -> STILL raises review
+        sig_dormant = signals.rule_signals(
+            msg,
+            authserv=AUTH_SERV,
+            history_hits=10,
+            sent_to=3,
+            identity_ctx={"maturity_tier": "dormant"},
+            attachment_findings=att_pdf,
+        )
+        self.assertEqual(sig_dormant["floor"], "review")
+
+        # Junked or human-blocked mature contact -> STILL raises review
+        sig_junked = signals.rule_signals(
+            msg,
+            authserv=AUTH_SERV,
+            history_hits=10,
+            sent_to=3,
+            relation={"in_n": 10, "out_n": 3, "in_junk": 1},
+            identity_ctx={"maturity_tier": "mature_two_way", "sender_in_junk": 1},
+            attachment_findings=att_pdf,
+        )
+        self.assertEqual(sig_junked["floor"], "review")
+        sig_blocked = signals.rule_signals(
+            msg,
+            authserv=AUTH_SERV,
+            history_hits=10,
+            sent_to=3,
+            relation={"in_n": 10, "out_n": 3, "in_junk": 0, "kind": "geblokkeerd", "kind_source": "human"},
+            identity_ctx={"maturity_tier": "mature_two_way", "sender_human_blocked": True},
+            attachment_findings=att_pdf,
+        )
+        self.assertEqual(sig_blocked["floor"], "suspicious")
+        sig_id_blocked = signals.rule_signals(
+            msg,
+            authserv=AUTH_SERV,
+            history_hits=10,
+            sent_to=3,
+            identity_ctx={"maturity_tier": "mature_two_way", "sender_human_blocked": True},
+            attachment_findings=att_pdf,
+        )
+        self.assertEqual(sig_id_blocked["floor"], "review")
+
+        # DMARC fail -> STILL raises review
+        msg_bad_dmarc = _mail(auth="dmarc=fail; dkim=fail; spf=fail")
+        sig_bad_dmarc = signals.rule_signals(
+            msg_bad_dmarc,
+            authserv=AUTH_SERV,
+            history_hits=10,
+            sent_to=3,
+            identity_ctx={"maturity_tier": "mature_two_way"},
+            attachment_findings=att_pdf,
+        )
+        self.assertEqual(sig_bad_dmarc["floor"], "review")
+
 
 class TestPhase4NonRspamdParity(unittest.TestCase):
     def test_two_way_local_lowering_works_without_rspamd_and_still_blocks_positive_spam_score(self):
@@ -249,6 +315,38 @@ class TestPhase4NonRspamdParity(unittest.TestCase):
             attachments=False, verify_floor=lambda: True, authserv=AUTH_SERV,
         )
         self.assertIsNone(proof_pos)
+
+        # 3. Malformed/unparseable Rspamd header (present=True, score=None) -> blocked (fail-closed)!
+        sig_malformed = {
+            "floor": "review",
+            "auth": {"dkim": "pass", "dmarc": "pass", "spf": "pass"},
+            "rspamd": {"present": True, "score": None},
+            "rspamd_caught": False,
+        }
+        self.assertIsNone(
+            flag_investigation.local(
+                report=report, msg=msg, facts=facts, sig=sig_malformed, verdict=verdict,
+                relation=relation, payment={}, vt=[], history=set(), links=links,
+                attachments=False, verify_floor=lambda: True, authserv=AUTH_SERV,
+            )
+        )
+
+        # 4. Junked or human-blocked contact on non-Rspamd mailbox -> blocked!
+        self.assertIsNone(
+            flag_investigation.local(
+                report=report, msg=msg, facts=facts, sig=sig_no_rspamd, verdict=verdict,
+                relation={"in_n": 6, "out_n": 3, "in_junk": 1}, payment={}, vt=[], history=set(), links=links,
+                attachments=False, verify_floor=lambda: True, authserv=AUTH_SERV,
+            )
+        )
+        self.assertIsNone(
+            flag_investigation.local(
+                report=report, msg=msg, facts=facts, sig=sig_no_rspamd, verdict=verdict,
+                relation={"in_n": 6, "out_n": 3, "in_junk": 0, "kind": "geblokkeerd", "kind_source": "human"},
+                payment={}, vt=[], history=set(), links=links,
+                attachments=False, verify_floor=lambda: True, authserv=AUTH_SERV,
+            )
+        )
 
 
 class TestPhase4Choice3BSinglePipeline(unittest.TestCase):

@@ -1897,6 +1897,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                 if h_clean not in att_link_hosts_ext:
                     att_link_hosts_ext.append(h_clean)
                 att_link_kinds_ext.add(code_name)
+    has_untyped_att_link = False
     for raw_h in (att_findings.get("link_hosts") or ()):
         h_clean = str(raw_h or "").strip(".").lower()
         if not h_clean or h_clean in att_link_hosts_ext or h_clean in att_link_hosts_first_party:
@@ -1909,6 +1910,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
             att_link_hosts_first_party.append(h_clean)
         else:
             att_link_hosts_ext.append(h_clean)
+            has_untyped_att_link = True
 
     # Offline Tesseract OCR hosts from images / scanned PDFs.
     ocr_hosts_external: list[str] = []
@@ -1965,11 +1967,23 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
         for ck in sorted(att_link_kinds_ext):
             signal_codes.add(ck)
         short_att = [h for h in att_link_hosts_ext if registrable_domain(h) in SHORTENERS or h in SHORTENERS]
+        pdf_rel_junk = int((relation or {}).get("in_junk") or 0) if isinstance(relation, Mapping) else 0
+        pdf_id_junk = int(identity_ctx.get("sender_in_junk") or 0) if isinstance(identity_ctx, Mapping) else 0
+        pdf_sender_blocked = bool(
+            human_blocked(rel_kind, rel_source)
+            or (isinstance(identity_ctx, Mapping) and identity_ctx.get("sender_human_blocked"))
+        )
         established_two_way_pdf = bool(
             not short_att
+            and not has_untyped_att_link
             and att_link_kinds_ext == {"pdf_uri_external"}
-            and auth.get("dmarc") == "pass"
-            and (maturity_tier == "mature_two_way" or (sent_to >= 1 and history_hits >= 3))
+            and verified_single_from_dmarc_pass(msg, authserv)
+            and max(pdf_rel_junk, pdf_id_junk) == 0
+            and not pdf_sender_blocked
+            and (
+                maturity_tier == "mature_two_way"
+                or (maturity_tier is None and sent_to >= 1 and history_hits >= 3)
+            )
         )
         if established_two_way_pdf:
             trace.check("attachment_external_link", "triggered", "observation_only")

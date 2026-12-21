@@ -1040,7 +1040,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         if known_campaign and sig.get('hard'):
             trace.check("escalation", "triggered", "fresh_hard_evidence")
             escalate = True
-            esc_reasons = ['nieuw hard bewijs ondanks oudere conclusie', *sig.get('hard_hits', [])]
+            esc_reasons = ['nieuw hard bewijs ondanks oudere conclusie', *sig.get('hard_hits', []), *esc_reasons]
         if anomaly['hits']:
             trace.check("escalation", "triggered", "volume_anomaly")
             escalate = True
@@ -1502,6 +1502,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             'prompt_injection': bool(hidden_content.get('prompt_injection')),
             'hidden_text': bool(hidden_content.get('hidden_text')),
             'zero_width': bool(hidden_content.get('zero_width')),
+            'bidi_override': bool(hidden_content.get('bidi_override')),
             'reasons': list(hidden_content.get('reasons') or ()),
         }
     if sig.get('abused_saas_hosts'):
@@ -1687,8 +1688,12 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                         pct = int(round(float(proof.get('confidence') or 0.0) * 100))
                         low_summary = f"AI second-opinion ({pct}% legitiem): {proof.get('summary') or 'geen concreet risico gevonden.'}"
                     elif proof.get('form') == 'tweerichtings-correspondentie':
-                        low_summary = ('Actieve tweerichtingsrelatie met geldige authenticatie en negatieve spamscore; '
-                                       'geen verzoeken of risicosignalen.')
+                        if 'spam_score' in proof:
+                            low_summary = ('Actieve tweerichtingsrelatie met geldige authenticatie en negatieve spamscore; '
+                                           'geen verzoeken of risicosignalen.')
+                        else:
+                            low_summary = ('Actieve tweerichtingsrelatie met geldige authenticatie; '
+                                           'geen verzoeken of risicosignalen.')
                     else:
                         low_summary = ('De afzender gebruikt een mailinglijstkenmerk en links van het eigen domein. '
                                        'Dat verklaart de gewijzigde vorm.')
