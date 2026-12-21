@@ -7,6 +7,7 @@ itself stays shareable and the secret lives in exactly one place.
 from __future__ import annotations
 
 import dataclasses
+import logging
 import math
 import os
 import pathlib
@@ -817,8 +818,14 @@ def _escalation(raw: dict) -> EscalationCfg:
     """
     hook = _external_hook(raw.get("external_hook"))
     rep_path = hook.reputation_path or str(raw.get("reputation_path", "")).strip()
+    esc_enabled = bool(raw.get("enabled", False))
+    if esc_enabled or hook.enabled:
+        logging.getLogger(__name__).warning(
+            "[escalation] legacy Tier-3 escalation / external_hook is deprecated and ignored at runtime; "
+            "Dokimasia now uses the unified Stage-2 Investigator pipeline."
+        )
     return EscalationCfg(
-        enabled=bool(raw.get("enabled", False)),
+        enabled=esc_enabled,
         first_name=str(raw.get("first_name", "")).strip(),
         employers=tuple(str(e) for e in (raw.get("employers") or ()) if str(e).strip()),
         reputation_path=rep_path,

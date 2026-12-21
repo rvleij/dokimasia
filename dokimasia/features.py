@@ -2218,6 +2218,7 @@ def detect_hidden_content(msg: EmailMessage) -> dict:
     return {
         "hidden_text": hidden_text,
         "zero_width": zero_width,
+        "bidi_override": bidi_found,
         "prompt_injection": prompt_injection,
         "reasons": reasons,
     }

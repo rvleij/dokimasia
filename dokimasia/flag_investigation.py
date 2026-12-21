@@ -344,15 +344,27 @@ def local(*, report, msg, facts, sig, verdict, relation, payment, vt, history, l
         confidence = verdict.confidence
         confident = confidence >= 0.85
         review_trace.comparison("two_way_lowering", confident, confidence, 0.85, baseline="established")
-        if confident and auth_strong and spam_score is not None and float(spam_score) < 0.0 and links_safe:
+        spam_ok = (spam_score is None) or (float(spam_score) < 0.0)
+        if confident and auth_strong and spam_ok and not sig.get('rspamd_caught') and links_safe:
             trace.check("local_lowering", "triggered", "two_way_contact")
-            return dict(form='tweerichtings-correspondentie', method='deterministic',
-                        sender_domain=own or facts.get('from_domain', ''), in_n=in_n, out_n=out_n,
-                        spam_score=float(spam_score),
-                        check='Actieve tweerichtingsrelatie, DKIM/DMARC-pass, negatieve Rspamd-score en geen verzoeken')
+            proof = dict(
+                form='tweerichtings-correspondentie',
+                method='deterministic',
+                sender_domain=own or facts.get('from_domain', ''),
+                in_n=in_n,
+                out_n=out_n,
+                check=(
+                    'Actieve tweerichtingsrelatie, DKIM/DMARC-pass, negatieve Rspamd-score en geen verzoeken'
+                    if spam_score is not None
+                    else 'Actieve tweerichtingsrelatie, DKIM/DMARC-pass en geen verzoeken (zonder Rspamd)'
+                ),
+            )
+            if spam_score is not None:
+                proof['spam_score'] = float(spam_score)
+            return proof
 
         if confident:
-            trace.check("local_lowering", "insufficient_evidence" if spam_score is None else "no_match",
+            trace.check("local_lowering", "no_match",
                         "sender_auth_unverified" if not auth_strong else "local_proof_unavailable")
 
     # Path B: Solitary nieuwe_vorm caused solely by a DKIM-signed List-Id with first-party links.

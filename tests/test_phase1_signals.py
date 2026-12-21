@@ -176,7 +176,7 @@ class HiddenContentDetectionTests(unittest.TestCase):
         self.assertTrue(hc_long["hidden_text"])
         self.assertFalse(hc_long["prompt_injection"])
         sig = S.rule_signals(msg_long, authserv=AUTH_SERV, history_hits=5, hidden_content=hc_long)
-        self.assertEqual(sig["floor"], "review")
+        self.assertEqual(sig["floor"], "safe")
         self.assertFalse(sig["hard"])
         self.assertIn("hidden_html_text", sig["signal_codes"])
 
@@ -199,20 +199,22 @@ class HiddenContentDetectionTests(unittest.TestCase):
         hc_bom = F.detect_hidden_content(msg_bom)
         self.assertFalse(hc_bom["zero_width"])
 
-        # BiDi override (RLO) triggers immediately
+        # BiDi override (RLO) still raises review floor
         msg_bidi = _make_email(plain="Please open invoice_\u202efdp.exe")
         hc_bidi = F.detect_hidden_content(msg_bidi)
         self.assertTrue(hc_bidi["zero_width"])
+        self.assertTrue(hc_bidi["bidi_override"])
         sig_bidi = S.rule_signals(msg_bidi, authserv=AUTH_SERV, history_hits=5, hidden_content=hc_bidi)
         self.assertEqual(sig_bidi["floor"], "review")
         self.assertIn("hidden_html_text", sig_bidi["signal_codes"])
 
-        # >= 8 zero-width spaces triggers zero_width
+        # >= 8 zero-width spaces (non-BiDi) recorded as observation-only without solo review floor
         msg_zw = _make_email(plain="P\u200ba\u200by\u200bm\u200be\u200bn\u200bt \u200bn\u200bo\u200bw")
         hc_zw = F.detect_hidden_content(msg_zw)
         self.assertTrue(hc_zw["zero_width"])
+        self.assertFalse(hc_zw["bidi_override"])
         sig_zw = S.rule_signals(msg_zw, authserv=AUTH_SERV, history_hits=5, hidden_content=hc_zw)
-        self.assertEqual(sig_zw["floor"], "review")
+        self.assertEqual(sig_zw["floor"], "safe")
         self.assertIn("hidden_html_text", sig_zw["signal_codes"])
 
     def test_html_attachment_is_not_scanned_as_body_hidden_content(self):
@@ -882,7 +884,7 @@ class ThreadPivotStyleDriftAndAbusedSaasTests(unittest.TestCase):
             sent_to=5,
             style_drift={"drifted": True, "sample_n": 12, "summary": "sudden HTML-only + urgent tone"},
         )
-        self.assertEqual(sig["floor"], "review")
+        self.assertEqual(sig["floor"], "safe")
         self.assertFalse(sig["hard"])
         self.assertIn("sender_style_drift", sig["signal_codes"])
 

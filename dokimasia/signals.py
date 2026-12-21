@@ -1454,13 +1454,13 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
         trace.check("disposable_email", "skipped", "input_unavailable")
         trace.check("openphish_host", "skipped", "input_unavailable")
 
-    # Wave 3B Rank 6: infrastructure or language drift on an established contact (soft review only).
+    # Wave 3B Rank 6: infrastructure or language drift on an established contact (observation feeding AI + Doubt Gate).
     infra_changed = infra_drift and infra_drift.get("drifted")
     if infra_changed:
         detail = infra_drift.get("summary") or "onbekende verzendinfrastructuur of taalwissel"
         hits.append(f"infrastructuur-/taalafwijking: {detail}")
         signal_codes.add("infra_tone_drift")
-        raise_to("infra_tone_drift", "review", hits[-1], baseline="changed")
+        trace.check("infra_tone_drift", "triggered", "observation_only", baseline="changed")
     elif infra_changed is False:
         trace.check("infra_tone_drift", "no_match", "no_deviation_reported", baseline="unknown")
     else:
@@ -1547,7 +1547,15 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                 hc_msg = "verborgen inhoud gedetecteerd: " + " en ".join(hc_parts)
                 hits.append(hc_msg)
                 signal_codes.add("hidden_html_text")
-                raise_to("hidden_html_text", "review", hc_msg)
+                hc_reasons_raw = hidden_content.get("reasons") or ()
+                is_bidi_override = bool(
+                    hidden_content.get("bidi_override")
+                    or any("bidi override" in str(r).lower() for r in hc_reasons_raw)
+                )
+                if is_bidi_override:
+                    raise_to("hidden_html_text", "review", hc_msg)
+                else:
+                    trace.check("hidden_html_text", "triggered", "observation_only")
             elif hidden:
                 signal_trace.soft_suppressed("hidden_html_text", bulk_val, is_human_trusted)
             else:
@@ -1790,13 +1798,13 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
     else:
         trace.check("thread_changes", "skipped", "input_unavailable")
 
-    # Phase 1: Per-sender style drift.
+    # Phase 1: Per-sender style drift (observation feeding AI, composite_drift, and Doubt Gate).
     if isinstance(style_drift, Mapping) and style_drift.get("drifted"):
         detail = style_drift.get("summary") or "stijl- of opmaakafwijking ten opzichte van eerdere mails van deze afzender"
         sd_msg = f"stijlafwijking afzender: {detail}"
         hits.append(sd_msg)
         signal_codes.add("sender_style_drift")
-        raise_to("sender_style_drift", "review", sd_msg, baseline="changed")
+        trace.check("sender_style_drift", "triggered", "observation_only", baseline="changed")
     else:
         signal_trace.style_not_raised(style_drift)
 
@@ -1936,7 +1944,11 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
         ocr_msg = "externe link in afbeelding/gescande bijlage (OCR): " + ", ".join(ocr_hosts_external[:3])
         hits.append(ocr_msg)
         signal_codes.add("ocr_link_host")
-        raise_to("ocr_link_host", "review", ocr_msg)
+        short_ocr = [h for h in ocr_hosts_external if registrable_domain(h) in SHORTENERS or h in SHORTENERS]
+        if short_ocr:
+            raise_to("ocr_link_host", "review", ocr_msg)
+        else:
+            trace.check("ocr_link_host", "triggered", "observation_only")
     elif ocr_hosts_external:
         signal_trace.soft_suppressed("ocr_link_host", bulk_val, is_human_trusted)
     elif att_findings.get("ocr_timed_out") or att_findings.get("budget_exceeded"):
@@ -1952,8 +1964,17 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
         signal_codes.add("attachment_external_link")
         for ck in sorted(att_link_kinds_ext):
             signal_codes.add(ck)
-        raise_to("attachment_external_link", "review", att_msg)
         short_att = [h for h in att_link_hosts_ext if registrable_domain(h) in SHORTENERS or h in SHORTENERS]
+        established_two_way_pdf = bool(
+            not short_att
+            and att_link_kinds_ext == {"pdf_uri_external"}
+            and auth.get("dmarc") == "pass"
+            and (maturity_tier == "mature_two_way" or (sent_to >= 1 and history_hits >= 3))
+        )
+        if established_two_way_pdf:
+            trace.check("attachment_external_link", "triggered", "observation_only")
+        else:
+            raise_to("attachment_external_link", "review", att_msg)
         if short_att:
             sh_msg = "verkorte link in bijlage: " + ", ".join(short_att[:3])
             hits.append(sh_msg)
