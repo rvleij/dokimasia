@@ -987,7 +987,10 @@ def _deep_investigate(
                     parsed_facts["subject"] = str(msg.get("Subject", "") or facts["subject"])
                     facts = parsed_facts
                     auth = evidence.edge_auth(msg, cfg, mailbox)
-                    links = features.extract_links(msg, evidence.LINK_LIMIT, include_plain=True)
+                    link_limit = evidence.effective_link_limit(
+                        getattr(getattr(cfg, "limits", None), "max_links", None)
+                    )
+                    links = features.extract_links(msg, link_limit, include_plain=True)
                     attachments = features.attachments_summary(msg)
                     refs = features.thread_refs(msg)
                     subj_key = features.subject_key(facts["subject"])
@@ -1105,6 +1108,9 @@ def _deep_investigate(
             "pub_intel": ev.get("public_intel"),
             "relation": meta.get("relation_counts") if complete else None,
             "brand_verified": bool(complete and meta.get("brand_verified") is True),
+            "max_links": evidence.effective_link_limit(
+                getattr(getattr(cfg, "limits", None), "max_links", None)
+            ),
         }
         extra_kw = {key: value for key, value in options.items() if has_varkw or key in params}
     except (TypeError, ValueError):

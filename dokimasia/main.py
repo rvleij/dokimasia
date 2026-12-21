@@ -1213,7 +1213,18 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             and hasattr(store, "shape_link_history")):
         history = store.shape_link_history(facts["from_addr"], message_id)
     sig["learned_spam"] = learned_spam
-    sig["inspection_incomplete"] = bool(inspection - {"inspection_disabled"} or links_truncated)
+    p1_incomplete_reasons: list[str] = []
+    if "inspection_limit" in inspection:
+        p1_incomplete_reasons.append("soft_limit")
+    if "inspection_attachment" in inspection:
+        p1_incomplete_reasons.append("attachment_gap")
+    if "inspection_model" in inspection:
+        p1_incomplete_reasons.append("model_invalid")
+    if links_truncated:
+        p1_incomplete_reasons.append("links_truncated")
+    sig["inspection_incomplete"] = bool(p1_incomplete_reasons)
+    if p1_incomplete_reasons:
+        sig["inspection_incomplete_reasons"] = p1_incomplete_reasons
     if not investigated:
         telemetry.event("flag_investigation", "skipped", 0, held=hold_phase1)
     if investigated:
@@ -1421,6 +1432,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         signals=sig, verdict=verdict, payment=payment, links=links, history=history,
         incomplete=bool(inspection - {"inspection_disabled"}), ocr_has_text=bool(ocr_excerpt),
         brand_verified=brand_verified, relation=relation,
+        max_links=cfg.limits.max_links,
     )
     evidence["investigation_evidence"] = snapshot
     if catchup:
@@ -1749,9 +1761,15 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                     ocr_has_text=bool(ocr_excerpt),
                     ocr_timed_out=bool(attachment_findings.get('ocr_timed_out')),
                     source_folder=(done['folder'] if done.get('moved') and done.get('folder') else ''),
+                    max_links=cfg.limits.max_links,
                 )
                 if inspection - {'inspection_disabled'}:
                     inv_payload['inspection_incomplete'] = True
+                    existing_reasons = list(inv_payload.get('inspection_incomplete_reasons') or ())
+                    for r in p1_incomplete_reasons:
+                        if r not in existing_reasons:
+                            existing_reasons.append(r)
+                    inv_payload['inspection_incomplete_reasons'] = existing_reasons or ['phase1_incomplete']
                 if catchup:
                     inv_payload['catchup'] = True
                     inv_payload['catchup_suppress_push'] = effective_suppress_push
@@ -2217,6 +2235,7 @@ def _enqueue_human_investigation(
     relation=None,
     brand_verified=False,
     ocr_has_text=False,
+    max_links: int | None = None,
 ):
     payload = investigator_worker.build_job_payload(
         facts=facts, auth=auth, signals=signals_dict, verdict=verdict,
@@ -2228,6 +2247,7 @@ def _enqueue_human_investigation(
         bill_warning=bill_warning, pub_intel=pub_intel, rdap_young=rdap_young,
         relation=relation, brand_verified=brand_verified,
         source_folder=source_folder,
+        max_links=max_links,
     )
     return investigator_worker.enqueue_job(
         store,

@@ -68,7 +68,7 @@ def clean(stage, raw):
             lo, hi = (-1000, 1000) if key.startswith('spam_') else (0, 1)
             if lo <= value <= hi and isfinite(value):
                 result[key] = value
-        elif key in ('signals', 'gates'):
+        elif key in ('signals', 'gates', 'incomplete_reasons'):
             result.update(schema.metrics({key: value}))
     return result
 
@@ -77,7 +77,7 @@ def public(metrics):
     """Project validated fields onto shareable, installation-independent values."""
     shareable = ('name', 'reason', 'purpose', 'before', 'after', 'level', 'floor', 'verdict',
                  'action', 'upgrade_basis', 'baseline', 'comparison', 'hard', 'held', 'met', 'queued', 'signals',
-                 'gates', 'schema', 'policy', 'role', 'model', 'template', 'packs', 'pack_revision')
+                 'gates', 'incomplete_reasons', 'schema', 'policy', 'role', 'model', 'template', 'packs', 'pack_revision')
     out = {k: metrics[k] for k in shareable if k in metrics}
     if 'confidence' in metrics:
         score = metrics['confidence']
