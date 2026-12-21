@@ -229,6 +229,119 @@ class Phase1OptionBContractTests(unittest.TestCase):
         self.assertEqual(r_grounded["reason"], "grounded_ai_clear")
         self.assertIn("grounded_ai_success", r_grounded["evidence_routes"])
 
+    def test_security_review_hardening_regressions(self):
+        # 1. Missing/unknown floor on level-2 suspicious fails CLOSED (elevated_phase1_level).
+        for bad_sig in (
+            {"hard": False, "hard_hits": [], "signal_codes": [], "auth": {"dkim": "pass", "dmarc": "pass"}},
+            {"floor": "bogus", "hard": False, "hard_hits": [], "signal_codes": [], "auth": {"dkim": "pass", "dmarc": "pass"}},
+        ):
+            r = _contract(
+                phase1_level=2, phase1_verdict="suspicious", signals=bad_sig,
+                verdict_obj=classify.Verdict(verdict="suspicious", category="correspondence"),
+            )
+            self.assertEqual(r["outcome"], "keep_human")
+            self.assertEqual(r["reason"], "elevated_phase1_level")
+
+        # 2. Non-bill manual_payment_request without asks_for.payment is blocked.
+        r_nonbill_manual = _contract(
+            verdict_obj=classify.Verdict(
+                verdict="review", category="correspondence",
+                payment_kind="manual_payment_request", asks_for={},
+            ),
+        )
+        self.assertEqual(r_nonbill_manual["outcome"], "keep_human")
+        self.assertIn("payment_request", r_nonbill_manual["blocked_reasons"])
+
+        # 3. Compound vetoes cover TOAD bill+off_channel, freemail_reply_to+off_channel, and freemail_reply_to+bill.
+        r_toad = _contract(
+            verdict_obj=classify.Verdict(
+                verdict="review", category="bill", bill={"amount": "499.00"},
+                asks_for={"off_channel": True},
+            ),
+            signals={
+                "floor": "review", "hard": False, "hard_hits": [],
+                "signal_codes": ["callback_phishing_candidate"],
+                "auth": {"dkim": "pass", "dmarc": "pass"},
+                "facts": {"registrable_domain": "vendor.example", "freemail": False},
+            },
+        )
+        self.assertEqual(r_toad["outcome"], "keep_human")
+        self.assertIn("off_channel_sensitive_ask", r_toad["blocked_reasons"])
+
+        r_redir_off = _contract(
+            verdict_obj=classify.Verdict(verdict="review", category="correspondence", asks_for={"off_channel": True}),
+            signals={
+                "floor": "review", "hard": False, "hard_hits": [],
+                "signal_codes": ["freemail_reply_to"],
+                "auth": {"dkim": "pass", "dmarc": "pass"},
+                "facts": {"registrable_domain": "vendor.example", "freemail": False},
+            },
+        )
+        self.assertEqual(r_redir_off["outcome"], "keep_human")
+        self.assertIn("reply_redirect_sensitive_ask", r_redir_off["blocked_reasons"])
+
+        r_redir_bill = _contract(
+            verdict_obj=classify.Verdict(verdict="review", category="bill", bill={"amount": "120.00"}, asks_for={}),
+            signals={
+                "floor": "review", "hard": False, "hard_hits": [],
+                "signal_codes": ["freemail_reply_to"],
+                "auth": {"dkim": "pass", "dmarc": "pass"},
+                "facts": {"registrable_domain": "vendor.example", "freemail": False},
+            },
+        )
+        self.assertEqual(r_redir_bill["outcome"], "keep_human")
+        self.assertIn("reply_redirect_sensitive_ask", r_redir_bill["blocked_reasons"])
+
+        # 4. Missing sender domain on non-local payment fails CLOSED (unverified_auth_payment).
+        r_nodom = _contract(
+            verdict_obj=classify.Verdict(verdict="review", category="bill", bill={"amount": "99.00"}, asks_for={}),
+            signals={
+                "floor": "review", "hard": False, "hard_hits": [], "signal_codes": [],
+                "auth": {"dkim": "pass", "dmarc": "pass"},
+                "facts": {},
+            },
+        )
+        self.assertEqual(r_nodom["outcome"], "keep_human")
+        self.assertIn("unverified_auth_payment", r_nodom["blocked_reasons"])
+
+        # 5. Explicit dkim=fail with dmarc=none stays blocked; brand_mismatch + freemail/ask stays blocked.
+        r_dkim_fail = _contract(
+            verdict_obj=classify.Verdict(verdict="review", category="correspondence", asks_for={}),
+            signals={
+                "floor": "review", "hard": False, "hard_hits": [], "signal_codes": [],
+                "auth": {"dkim": "fail", "dmarc": "none"},
+                "facts": {"registrable_domain": "vendor.example", "freemail": False},
+            },
+        )
+        self.assertEqual(r_dkim_fail["outcome"], "keep_human")
+        self.assertIn("sender_auth_unverified", r_dkim_fail["blocked_reasons"])
+
+        r_brand_freemail = _contract(
+            verdict_obj=classify.Verdict(verdict="review", category="correspondence", asks_for={"personal_data": True}),
+            signals={
+                "floor": "review", "hard": False, "hard_hits": [],
+                "signal_codes": ["brand_mismatch"],
+                "auth": {"dkim": "pass", "dmarc": "pass"},
+                "facts": {"registrable_domain": "gmail.com", "freemail": True},
+            },
+        )
+        self.assertEqual(r_brand_freemail["outcome"], "keep_human")
+        self.assertIn("brand_mismatch_risk", r_brand_freemail["blocked_reasons"])
+
+        # 6. Ungrounded zero-tool Investigator cannot clear Stage-1 model-only suspicious even via Contract 3.
+        r_l2_ungrounded = _contract(
+            phase1_level=2, phase1_verdict="suspicious",
+            verdict_obj=classify.Verdict(verdict="suspicious", category="correspondence", asks_for={}),
+            signals={
+                "floor": "safe", "hard": False, "hard_hits": [], "signal_codes": [],
+                "auth": {"dkim": "pass", "dmarc": "pass"},
+                "facts": {"registrable_domain": "vendor.example", "freemail": False},
+            },
+            tool_evidence={"tools_called": []},
+        )
+        self.assertEqual(r_l2_ungrounded["outcome"], "keep_human")
+        self.assertIn("grounded_ai_unavailable", r_l2_ungrounded["evidence_routes"])
+
 
 if __name__ == "__main__":
     unittest.main()

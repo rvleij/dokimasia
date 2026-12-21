@@ -606,6 +606,7 @@ STRINGS = {
         "reply_redirect_sensitive_ask": "Antwoordomleiding naar webmail gecombineerd met gevoelig verzoek",
         "off_channel_sensitive_ask": "Verzoek om ander kanaal gecombineerd met gevoelig verzoek",
         "unverified_auth_payment": "Betaalverzoek miste geverifieerde afzenderauthenticatie",
+        "brand_mismatch_risk": "Geclaimd merk past niet bij afzenderdomein met gevoelig verzoek of freemail",
         "move_failed": "Verplaatsing in mailbox mislukt",
         "checked_imap_error": "IMAP-fout bij markeren als gecontroleerd",
         "imap_error": "IMAP-fout",
@@ -1566,6 +1567,7 @@ STRINGS = {
         "reply_redirect_sensitive_ask": "Het bericht leidt antwoorden om naar webmail terwijl het om gevoelige gegevens of betaling vraagt.",
         "off_channel_sensitive_ask": "Het bericht vraagt over te stappen naar een ander kanaal gecombineerd met een gevoelig verzoek.",
         "unverified_auth_payment": "Dit betaal- of factuurverzoek miste geverifieerde afzenderauthenticatie.",
+        "brand_mismatch_risk": "Het geclaimde merk past niet bij het afzenderdomein in combinatie met een gevoelig verzoek of webmailafzender.",
     },
     "CONTRACT_REASONS": {
         "unverified_or_changed_iban": "Er is een ongeverifieerd IBAN gevonden — het komt niet overeen met een opgeslagen betaalanker en is niet op de website van de afzender geverifieerd.",

@@ -606,6 +606,7 @@ STRINGS = {
         "reply_redirect_sensitive_ask": "Antwortumleitung an Webmail kombiniert mit sensibler Anfrage",
         "off_channel_sensitive_ask": "Kanalwechsel-Anfrage kombiniert mit sensibler Anfrage",
         "unverified_auth_payment": "Zahlungsanfrage ohne bestätigte Absenderauthentifizierung",
+        "brand_mismatch_risk": "Markenangabe passt nicht zur Absenderdomain bei sensibler Anfrage oder Freemail",
         "move_failed": "Verschieben im Postfach fehlgeschlagen",
         "checked_imap_error": "IMAP-Fehler beim Markieren als geprüft",
         "imap_error": "IMAP-Fehler",
@@ -1566,6 +1567,7 @@ STRINGS = {
         "reply_redirect_sensitive_ask": "Die Nachricht leitet Antworten an Webmail um und fordert zugleich sensible Daten oder eine Zahlung an.",
         "off_channel_sensitive_ask": "Die Nachricht bittet um einen Kanalwechsel in Verbindung mit einer sensiblen Anfrage.",
         "unverified_auth_payment": "Dieser Zahlungs- oder Rechnungsanfrage fehlte eine bestätigte Absenderauthentifizierung.",
+        "brand_mismatch_risk": "Die angegebene Marke passt nicht zur Absenderdomain bei einer sensiblen Anfrage oder einem Webmail-Absender.",
     },
     "CONTRACT_REASONS": {
         "unverified_or_changed_iban": "Eine nicht verifizierte IBAN wurde gefunden — sie stimmt mit keinem gespeicherten Zahlungsanker überein und wurde nicht auf der Website des Absenders bestätigt.",

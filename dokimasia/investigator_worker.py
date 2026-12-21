@@ -2102,9 +2102,14 @@ def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
                                 mark_checked_after_clear=False, effects=effects,
                             )
                             reason = str(res.get("reason") or "cleared")
+                            trace_reason = (
+                                "no_change" if reason in ("cleared", "no_flags")
+                                else "flag_failed" if reason == "remove_failed"
+                                else reason
+                            )
                             decision_trace.transition(
                                 "investigation_effect",
-                                "no_change" if reason in ("cleared", "no_flags") else reason,
+                                trace_reason,
                                 action="none", level=0,
                             )
             except Exception as exc:
@@ -2128,9 +2133,10 @@ def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
         if phase1_level and not hold_alert and not {"warning_removed", "no_warning", "imap_error"}.intersection(effects):
             effects.append("warning_unchanged")
         effects = list(dict.fromkeys(effects))
+        refused_effects = {"human_flag_preserved", "profile_restricted", "identity_mismatch", "message_missing"}
         action_status = ("partial" if "partial_clear" in effects else "error" if "imap_error" in effects
                          else "applied" if checked_detail == "checked" or "warning_removed" in effects
-                         else "blocked" if checked_detail else "skipped")
+                         else "blocked" if (checked_detail or refused_effects.intersection(effects)) else "skipped")
         telemetry.event("mailbox_action", action_status, 0, held=hold_alert, checked=checked_detail == "checked", level=0,
                         contract_outcome=outcome, mailbox_effects=effects)
         patch = {

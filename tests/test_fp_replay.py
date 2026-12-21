@@ -48,9 +48,9 @@ class ReplayTest(unittest.TestCase):
         })
         self.assertEqual(summary["final"]["all_warnings"]["total"], 186)
         self.assertEqual(summary["final"]["harmful_misses"], {"count": 0, "total": 67})
-        # Option B: 14 single-cue ambiguous cases (non-payment missing auth, authenticated bills,
-        # and legitimate single personal_data requests) are now clearable by a grounded investigator.
-        self.assertEqual(summary["final"]["ambiguous_misses"], {"count": 14, "total": 38})
+        # Option B: 13 single-cue ambiguous cases (non-payment missing auth without explicit DKIM fail,
+        # authenticated bills, and legitimate single personal_data requests) are now clearable by a grounded investigator.
+        self.assertEqual(summary["final"]["ambiguous_misses"], {"count": 13, "total": 38})
         self.assertEqual(summary["final"]["benign_warnings"], {"count": 3, "total": 81})
         self.assertEqual(summary["direct_worker_disagreement"]["count"], 0)
         self.assertEqual(summary["multiple_inline_blockers"], {"count": 12, "total": 12})
@@ -64,7 +64,7 @@ class ReplayTest(unittest.TestCase):
         gaps = {"brand/computer-clean", "brand/computer-subdomain", "brand/finance-subdomain"}
         ai_judgeable_ambiguous = {
             "auth/spf-only", "auth/absent", "auth/foreign", "auth/prefix",
-            "auth/comment", "auth/quote", "auth/stacked", "auth/unrelated",
+            "auth/comment", "auth/quote", "auth/unrelated",
             "payment/cold", "payment/trusted-manual",
             "conversation/legitimate-travel/pivot", "conversation/legitimate-travel/pivot-missing",
             "conversation/legitimate-route/pivot", "conversation/legitimate-route/pivot-missing",

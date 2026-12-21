@@ -606,6 +606,7 @@ STRINGS = {
         "reply_redirect_sensitive_ask": "Reply redirect to webmail paired with a sensitive request",
         "off_channel_sensitive_ask": "Off-channel request paired with a sensitive request",
         "unverified_auth_payment": "Payment request lacked verified sender authentication",
+        "brand_mismatch_risk": "Claimed brand mismatches sender domain with sensitive ask or freemail",
         "move_failed": "Mailbox move failed",
         "checked_imap_error": "IMAP error while marking as checked",
         "imap_error": "IMAP error",
@@ -1566,6 +1567,7 @@ STRINGS = {
         "reply_redirect_sensitive_ask": "The message redirects replies to a public webmail address while asking for sensitive data or payment.",
         "off_channel_sensitive_ask": "The message asks to move off-channel while requesting sensitive data or payment.",
         "unverified_auth_payment": "This payment or invoice request lacked verified sender authentication.",
+        "brand_mismatch_risk": "The claimed brand does not match the sender domain alongside a sensitive request or webmail sender.",
     },
     "CONTRACT_REASONS": {
         "unverified_or_changed_iban": "An unverified IBAN was found — it did not match a saved payment anchor and was not verified on the sender's website.",
