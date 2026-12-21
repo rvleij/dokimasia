@@ -638,7 +638,7 @@ class TestBehavioralV2EndToEnd(unittest.TestCase):
                 "ocr_used": True,
             },
         )
-        self.assertEqual(sig["floor"], "review")
+        self.assertEqual(sig["floor"], "safe")
         self.assertIn("ocr_link_host", sig["signal_codes"])
 
         prompt = classify.build_prompt(

@@ -77,8 +77,6 @@ tactic_memory = true
 public_intel_feeds = true
 rdap_domain_age = true
 virustotal = true
-second_opinion_ai = true
-tier3_external_hook = true
 weekly_calibration = true
 operator_integrity = true
 

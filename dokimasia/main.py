@@ -70,10 +70,8 @@ def _message_arrival_epoch(msg) -> float:
 
 
 def _second_opinion_ai_enabled() -> bool:
-    """Built-in Fase-2 AI second-opinion is enabled by default (opt-out via instance.toml)."""
-    if _instance.has_explicit_instance():
-        return bool(_instance.current_instance().features.second_opinion_ai)
-    return True
+    """Deprecated legacy inline second-opinion LLM call; superseded by the unified Stage-2 Investigator."""
+    return False
 
 
 def _conversation_profiles_enabled() -> bool:
@@ -207,7 +205,7 @@ def enrich_link_host_context(
     NEVER mutates rule_floor, hard, hard_hits, or signal_codes.
     """
     codes = set(sig.get("signal_codes") or ())
-    if "link_text_mismatch" not in codes:
+    if not (codes & {"link_text_mismatch", "opaque_click_wrapper"}):
         return []
     hosts = [str(h).strip().lower().rstrip(".") for h in (sig.get("link_mismatch_hosts") or ()) if h]
     if not hosts:
@@ -800,6 +798,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                                        relation=relation, brand_domains=brand_sets,
                                        tactics=tactic_matches, thread_history=thread_hist,
                                        domain_peer=domain_peer, mailbox_profile=mb_profile,
+                                       mailbox_role_profile=getattr(cfg, "mailbox_profile", None),
                                        domain_relation=domain_relation,
                                        mailbox_surprise_line=mb_surprise_line,
                                        composite_drift=composite_drift,
@@ -1031,24 +1030,19 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         trace.check("escalation", "suppressed", "known_campaign")
         decision = policy.annotate_known(decision, known_campaign)
     else:
-        unrelated = (not (known['heard_from'] or known['sent_to']) if relation is None or relation_pilot
-                     else not (relation.get('in_n') or relation.get('out_n')))
-        # A greeting plus an ordinary question or attachment is not independent proof.
-        # Keep the entire established/dormant relationship path intact.
-        if not unrelated or decision.level:
-            escalate, esc_reasons = escalation.should_escalate(
-                msg=msg, facts=facts, verdict=verdict, auth=sig["auth"],
-                history_hits=known["heard_from"], sent_to=known["sent_to"],
-                cfg=cfg.escalation, body=body, links=links, attachments=attachments,
-                own_domain=own_domain(cfg), trusted=cfg.trusted_senders,
-                personal_score=personal_score, relation=relation, dev=effective_dev, payment=payment)
-        else:
-            trace.check("escalation", "skipped", "unrelated_safe")
-        if known_campaign and sig.get('hard') and cfg.escalation.enabled:
+        # Choice 3B single-pipeline architecture: legacy Tier-3 escalation.should_escalate()
+        # is retired; Stage-2 Investigator + Doubt Gate handles all relationship/pivot/BEC
+        # follow-up. Preserve direct deterministic alerts for fresh hard evidence, volume
+        # anomalies, and verified payment-anchor changes.
+        if payment['changed']:
+            trace.check("escalation", "triggered", "payment_changed")
+            escalate = True
+            esc_reasons = [payment['explanation'], *esc_reasons]
+        if known_campaign and sig.get('hard'):
             trace.check("escalation", "triggered", "fresh_hard_evidence")
             escalate = True
-            esc_reasons = ['nieuw hard bewijs ondanks oudere conclusie', *sig.get('hard_hits', [])]
-        if anomaly['hits'] and cfg.escalation.enabled:
+            esc_reasons = ['nieuw hard bewijs ondanks oudere conclusie', *sig.get('hard_hits', []), *esc_reasons]
+        if anomaly['hits']:
             trace.check("escalation", "triggered", "volume_anomaly")
             escalate = True
             esc_reasons = [*anomaly['hits'], *esc_reasons]
@@ -1058,10 +1052,11 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                              floor=sig["floor"], action=decision.action)
             if decision.level != initial_level:
                 assessment_reason = "escalation"
+        else:
+            trace.check("escalation", "skipped", "disabled")
         if payment['changed']:
             # Immediate payment warning stays visible regardless of downstream investigation.
             decision.alert = True
-            decision.reasons = [payment['explanation'], *esc_reasons, *decision.reasons]
 
     weak_shape = bool(sig.get('shape_mark') and decision.level == 0 and decision.action == 'none'
                       and not decision.alert and not escalate)
@@ -1120,6 +1115,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             style_sample_n=style_sample_n,
             flood_buried_alert=flood_buried_alert,
             human_trusted=_inv_human_trusted,
+            mailbox_profile=getattr(cfg, "mailbox_profile", None),
         )
 
     gate_available = isinstance(store, Store)
@@ -1508,6 +1504,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             'prompt_injection': bool(hidden_content.get('prompt_injection')),
             'hidden_text': bool(hidden_content.get('hidden_text')),
             'zero_width': bool(hidden_content.get('zero_width')),
+            'bidi_override': bool(hidden_content.get('bidi_override')),
             'reasons': list(hidden_content.get('reasons') or ()),
         }
     if sig.get('abused_saas_hosts'):
@@ -1693,8 +1690,12 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                         pct = int(round(float(proof.get('confidence') or 0.0) * 100))
                         low_summary = f"AI second-opinion ({pct}% legitiem): {proof.get('summary') or 'geen concreet risico gevonden.'}"
                     elif proof.get('form') == 'tweerichtings-correspondentie':
-                        low_summary = ('Actieve tweerichtingsrelatie met geldige authenticatie en negatieve spamscore; '
-                                       'geen verzoeken of risicosignalen.')
+                        if 'spam_score' in proof:
+                            low_summary = ('Actieve tweerichtingsrelatie met geldige authenticatie en negatieve spamscore; '
+                                           'geen verzoeken of risicosignalen.')
+                        else:
+                            low_summary = ('Actieve tweerichtingsrelatie met geldige authenticatie; '
+                                           'geen verzoeken of risicosignalen.')
                     else:
                         low_summary = ('De afzender gebruikt een mailinglijstkenmerk en links van het eigen domein. '
                                        'Dat verklaart de gewijzigde vorm.')
@@ -1762,6 +1763,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                     ocr_timed_out=bool(attachment_findings.get('ocr_timed_out')),
                     source_folder=(done['folder'] if done.get('moved') and done.get('folder') else ''),
                     max_links=cfg.limits.max_links,
+                    mailbox_profile=getattr(cfg, "mailbox_profile", None),
                 )
                 if inspection - {'inspection_disabled'}:
                     inv_payload['inspection_incomplete'] = True
@@ -2236,6 +2238,7 @@ def _enqueue_human_investigation(
     brand_verified=False,
     ocr_has_text=False,
     max_links: int | None = None,
+    mailbox_profile=None,
 ):
     payload = investigator_worker.build_job_payload(
         facts=facts, auth=auth, signals=signals_dict, verdict=verdict,
@@ -2248,6 +2251,7 @@ def _enqueue_human_investigation(
         relation=relation, brand_verified=brand_verified,
         source_folder=source_folder,
         max_links=max_links,
+        mailbox_profile=mailbox_profile,
     )
     return investigator_worker.enqueue_job(
         store,

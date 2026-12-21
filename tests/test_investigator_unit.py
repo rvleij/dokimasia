@@ -878,7 +878,13 @@ class EvidenceContractTests(unittest.TestCase):
         self.assertEqual((pivot["outcome"], pivot["target_level"], pivot["target_action"]),
                          ("keep_human", 1, "flag_only"))
         self.assertEqual(pivot["blocked_reason"], "credentials_requested")
-        self.assertEqual(investigate({})["blocked_reason"], "sender_auth_unverified")
+        # Option B: missing DKIM/DMARC on non-payment mail clears via grounded_ai_clear,
+        # while explicit dmarc=fail stays blocked.
+        missing_auth = investigate({})
+        self.assertEqual((missing_auth["outcome"], missing_auth["reason"]), ("soft_clear", "grounded_ai_clear"))
+        dmarc_fail = investigate({}, auth={"dkim": "none", "dmarc": "fail"})
+        self.assertEqual(dmarc_fail["outcome"], "keep_human")
+        self.assertIn("dmarc_failed", dmarc_fail["blocked_reasons"])
         hard = investigate({"credentials": True}, hard=True)
         self.assertEqual(hard["reason"], "hard_signal_floor")
         self.assertIsNone(hard.get("blocked_reason"))
@@ -915,14 +921,32 @@ class EvidenceContractTests(unittest.TestCase):
         sent_ev = {"sent_solicitation_proof": True}
         auth_sig = {"auth": {"dkim": "pass", "dmarc": "pass"}}
 
-        # Elevated phase1_level >= 2
+        # Elevated phase1_level >= 2 from a deterministic suspicious floor stays locked
         r_elev = investigator.verify_evidence_contract(
-            phase1_level=2, phase1_verdict="suspicious", signals=auth_sig,
+            phase1_level=2, phase1_verdict="suspicious",
+            signals={**auth_sig, "floor": "suspicious"},
             verdict_obj=self._verdict(verdict="suspicious"), payment={},
             inv_result=inv_safe, tool_evidence=sent_ev,
         )
         self.assertEqual(r_elev["outcome"], "keep_human")
         self.assertEqual(r_elev["target_level"], 2)
+        # Stage-1 phishing (level 3) stays locked even without a hard rule floor
+        r_phish = investigator.verify_evidence_contract(
+            phase1_level=3, phase1_verdict="phishing", signals=auth_sig,
+            verdict_obj=self._verdict(verdict="phishing"), payment={},
+            inv_result=inv_safe, tool_evidence=sent_ev,
+        )
+        self.assertEqual(r_phish["outcome"], "keep_human")
+        self.assertEqual(r_phish["target_level"], 3)
+        # Stage-1 model-only suspicious (floor < suspicious, hard=False) MAY be cleared by stronger Stage 2
+        r_model_susp = investigator.verify_evidence_contract(
+            phase1_level=2, phase1_verdict="suspicious",
+            signals={**auth_sig, "floor": "review", "hard": False},
+            verdict_obj=self._verdict(verdict="suspicious"), payment={},
+            inv_result=inv_safe, tool_evidence=sent_ev,
+        )
+        self.assertEqual(r_model_susp["outcome"], "soft_clear")
+        self.assertEqual(r_model_susp["target_level"], 0)
 
         # Hard floor
         r_hard = investigator.verify_evidence_contract(

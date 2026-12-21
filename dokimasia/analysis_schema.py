@@ -53,7 +53,7 @@ ENUMS = {
     '''),
     'evidence_routes': frozenset(
         f'{route}_{state}'
-        for route in ('iban_website', 'sent', 'org_baseline', 'aged_domain', 'ai_lowering')
+        for route in ('iban_website', 'iban_context', 'sent', 'org_baseline', 'aged_domain', 'ai_lowering', 'grounded_ai')
         for state in ('evaluated', 'success', 'unavailable', 'unnecessary')
     ),
     'mailbox_effects': codes('''

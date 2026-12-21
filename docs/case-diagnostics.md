@@ -53,12 +53,19 @@ A check marked `triggered` satisfied its condition. This includes positive obser
 | Area | Recorded observations |
 |---|---|
 | Identity and sender | SPF, DKIM and DMARC conditions, missing authentication, display-name collisions, brand and lookalike domains, trusted sender and self-submission checks |
-| History and conversation | Availability of correspondence and baseline evidence, thread changes, relationship maturity checks, style and infrastructure changes, unusual requests and prior feedback |
-| Reputation and extraction | Spam score comparisons, public reputation results, link and attachment findings, body and OCR coverage, account availability and comparison with verified anchors |
-| Classification and warning levels | Validated model verdict and confidence when available, rule floor changes, hard safeguards, alternative evaluations, escalation, warning reductions and final assessment |
-| Reviews and delivery | Automatic and requested investigations, retry and recovery, confidence checks, lowering blockers, human choices and mailbox receipts |
+| History and conversation | Availability of correspondence and baseline evidence, thread changes, relationship maturity checks, style and infrastructure changes, unusual requests, mailbox policy preset suppressions, and prior feedback |
+| Reputation and extraction | Spam score comparisons (when Rspamd is present), public reputation results, link and attachment findings, body and OCR coverage, account availability, passive footer IBAN detection, and comparison with verified or observed baselines |
+| Classification and warning levels | Validated model verdict and confidence when available, rule floor changes, hard safeguards, compound risk checks, background observations, warning reductions and final assessment |
+| Reviews and delivery | Automatic and requested investigations, grounded AI clears, logical first-time IBAN clears, retry and recovery, confidence checks, lowering blockers, human choices and mailbox receipts |
 
-This covers the named decision points. Individual parser internals and every predicate inside a detector are outside this coverage. The finite code lists are in the intake, signal and review trace modules. Older runs can have timings without decision history. A partial run, a missing link, or an expired record can leave the reason unknown. Looking up a report never runs a detector or model again.
+When reading a timeline for a cleared warning, look for the final clearing basis:
+
+- **Grounded AI clear:** The background Investigator verified context with its read-only tools, rated the email safe at 85% confidence or higher, and zero hard safeguards or compound risk checks fired.
+- **Logical first-time IBAN clear:** A single valid first-time bank account number fit an authentic conversation or established authenticated business under strong authentication with zero risk signals, and was recorded as a locked first baseline.
+- **Passive IBAN suppressed:** A bank account number appeared only in a newsletter, signature, legal footer, or automatic-debit confirmation with no payment request, so it was ignored.
+- **Policy preset suppressed:** A routine non-sensitive referral on an `inbound_support` mailbox bypassed an unnecessary hold while credential, payment, and hard security checks stayed active.
+
+This covers the named decision points. Older runs can have timings without decision history. A partial run, a missing link, or an expired record can leave the reason unknown. Looking up a report never runs a detector or model again.
 
 ### Sharing an issue report
 

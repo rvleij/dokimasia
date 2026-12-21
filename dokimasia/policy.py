@@ -7,6 +7,8 @@ ORDER = {"safe": 0, "review": 1, "suspicious": 2, "phishing": 3}
 COLOUR = {1: "yellow", 2: "orange", 3: "red"}   # Apple Mail flag colours; 0 = no flag at all
 DEFAULT_QUARANTINE_FOLDER = "AI Quarantine"
 KNOWN_QUARANTINE_FOLDERS = frozenset({DEFAULT_QUARANTINE_FOLDER, "AI Reviewed"})
+VALID_POLICY_PRESETS = ("strict_personal", "balanced", "business_ap", "inbound_support")
+MAX_ROLE_DESCRIPTION_CHARS = 300
 
 # Provable, high-confidence hard signals that trigger immediate quarantine even if
 # the LLM disagreed (e.g. prompt injection attempting to coerce a "safe" verdict).

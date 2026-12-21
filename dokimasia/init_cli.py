@@ -159,8 +159,6 @@ def _render_instance_toml(
         "public_intel_feeds = true\n"
         "rdap_domain_age = true\n"
         "virustotal = false\n"
-        "second_opinion_ai = true\n"
-        "tier3_external_hook = false\n"
         "weekly_calibration = true\n"
         "operator_integrity = false\n\n"
         "[brands]\n"

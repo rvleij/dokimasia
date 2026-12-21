@@ -36,7 +36,7 @@ from typing import Any
 
 from psycopg2.extras import Json, RealDictCursor
 
-from . import actions, clawback, decision_trace, features, imap_context, investigator, pipeline_metrics, policy, telemetry
+from . import actions, bills, clawback, decision_trace, features, imap_context, investigator, pipeline_metrics, policy, telemetry
 from . import investigation_evidence as evidence
 from .classify import Verdict
 from .imap_client import Mailbox
@@ -148,6 +148,7 @@ def build_job_payload(
     evidence_snapshot: dict | None = None,
     delivery_sha256: str | None = None,
     max_links: int | None = None,
+    mailbox_profile: Any = None,
 ) -> dict[str, Any]:
     """Build a sanitized, zero-raw-body JSON snapshot of Phase-1 facts for PG storage."""
     pay = payment or {}
@@ -159,18 +160,25 @@ def build_job_payload(
         history=link_history, ocr_has_text=ocr_has_text, brand_verified=brand_verified,
         relation=relation, max_links=link_limit,
     )
-    accounts: list[dict[str, str]] = []
-    seen_norm_ibans: set[str] = set()
+    accounts: list[dict[str, Any]] = []
+    accounts_by_iban: dict[str, dict[str, Any]] = {}
     for a in (pay.get("accounts") or ()):
         if not isinstance(a, dict):
             continue
         raw_iban = str(a.get("iban") or "")
         norm_iban = "".join(raw_iban.split()).upper()
+        entry_quoted = bool(a.get("quoted"))
         if norm_iban:
-            if norm_iban in seen_norm_ibans:
+            existing_item = accounts_by_iban.get(norm_iban)
+            if existing_item is not None:
+                if entry_quoted:
+                    existing_item["quoted"] = True
                 continue
-            seen_norm_ibans.add(norm_iban)
-            accounts.append({"iban": norm_iban})
+            item: dict[str, Any] = {"iban": norm_iban}
+            if entry_quoted:
+                item["quoted"] = True
+            accounts_by_iban[norm_iban] = item
+            accounts.append(item)
         else:
             # Keep blank/malformed entries so payment_incomplete() stays fail-closed.
             accounts.append({"iban": ""})
@@ -191,7 +199,7 @@ def build_job_payload(
         "unknown_accounts": [
             {"iban": str(a.get("iban") or "")} if isinstance(a, dict) else {"iban": "".join(a.split()).upper()}
             for a in (pay.get("unknown_accounts") or ())[:evidence.PAYMENT_LIMIT]
-            if isinstance(a, dict) or (isinstance(a, str) and {"iban": "".join(a.split()).upper()} in accounts)
+            if isinstance(a, dict) or (isinstance(a, str) and "".join(a.split()).upper() in accounts_by_iban)
         ],
         "attachment_coverage": [
             {"status": str(r.get("status") or "")}
@@ -229,6 +237,11 @@ def build_job_payload(
             if h
         ],
         "link_host_enrichment": list(signals.get("link_host_enrichment") or ())[:2],
+        "link_mismatch_hosts": [
+            str(h).strip().lower().rstrip(".")[:120]
+            for h in (signals.get("link_mismatch_hosts") or ())[:10]
+            if h
+        ],
         "facts": {
             "from_domain": str(facts.get("from_domain") or ""),
             "registrable_domain": str(facts.get("registrable_domain") or ""),
@@ -327,6 +340,13 @@ def build_job_payload(
     }
     if delivery_sha256:
         out["delivery_sha256"] = delivery_sha256
+    if mailbox_profile is not None:
+        preset, role_desc = investigator._resolve_mailbox_profile(mailbox_profile)
+        if preset != "balanced" or role_desc:
+            mp_out: dict[str, str] = {"policy_preset": preset}
+            if role_desc:
+                mp_out["role_description"] = role_desc
+            out["mailbox_profile"] = mp_out
     # The capped representation must never erase a blocker in the tail.
     # Link snapshot completeness only guards `_has_external_payment_link` on payment/bill
     # emails; non-payment emails already ran full Phase-1 rule_signals on the raw message.
@@ -1122,12 +1142,102 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
             transport=transport,
             full_body_search=full_body_search,
             readonly_imap=True,
+            mailbox_profile=payload.get("mailbox_profile") or getattr(cfg, "mailbox_profile", None),
         )
         contract = trace["contract"]
         outcome = str(contract["outcome"])
         iban_proof = (trace.get("tool_evidence") or {}).get("iban_website_proof")
 
+        def _fail_closed_iban_context(orig_contract: dict[str, Any], reason: str) -> dict[str, Any]:
+            p1_lvl = max(1, min(3, int(job["phase1_level"] or 1)))
+            p1_act, p1_col = investigator.LEVEL_ACTION_COLOUR[p1_lvl]
+            refs = [
+                r for r in (orig_contract.get("evidence_refs") or ())
+                if r != "contract:iban_context_logical_clear"
+            ]
+            routes = [
+                "iban_context_evaluated" if r == "iban_context_success" else r
+                for r in (orig_contract.get("evidence_routes") or ())
+            ]
+            blocked = list(dict.fromkeys([reason, *(orig_contract.get("blocked_reasons") or ())]))
+            updated = {k: v for k, v in orig_contract.items() if k != "observed_iban"}
+            updated.update({
+                "outcome": "keep_human",
+                "reason": reason,
+                "blocked_reason": reason,
+                "blocked_reasons": blocked,
+                "evidence_refs": refs,
+                "evidence_routes": routes,
+                "target_level": p1_lvl,
+                "target_action": p1_act,
+                "target_colour": p1_col,
+            })
+            return updated
+
         with _pg_tx(db), db.cursor() as cur:
+            # Context-Aware Smart IBAN: serialize on (mailbox, sender) and verify no conflicting
+            # anchor was inserted concurrently before committing trace/outbox. Never overwrites
+            # or appends a second IBAN, and fails closed if sender/store is missing or a different
+            # anchor already exists.
+            if (
+                outcome == "iban_verified_clear"
+                and str(contract.get("reason") or "") == "iban_context_logical_clear"
+            ):
+                observed_iban = str(contract.get("observed_iban") or "").replace(" ", "").upper()
+                from_addr_norm = str(facts.get("from_addr") or "").strip().lower()
+                if not from_addr_norm or not observed_iban or not bills.valid_iban(observed_iban):
+                    outcome = "keep_human"
+                    contract = _fail_closed_iban_context(contract, "unverified_or_changed_iban")
+                else:
+                    src_mid = message_id or f"uid:{uidvalidity}:{uid}"
+                    cur.execute("SELECT to_regclass('dokimasia.payment_anchors') IS NOT NULL AS ok")
+                    if _first_col(cur.fetchone()):
+                        lock_key = json.dumps(["payment-anchor", mailbox.strip().lower(), from_addr_norm])
+                        cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (lock_key,))
+                        cur.execute(
+                            "SELECT iban FROM dokimasia.payment_anchors "
+                            "WHERE mailbox = %s AND lower(from_addr) = lower(%s)",
+                            (mailbox, from_addr_norm),
+                        )
+                        existing_ibans = {
+                            "".join(str(_first_col(r) or "").split()).upper()
+                            for r in cur.fetchall()
+                            if _first_col(r)
+                        }
+                        if existing_ibans and observed_iban not in existing_ibans:
+                            outcome = "keep_human"
+                            contract = _fail_closed_iban_context(contract, "payment_anchor_changed")
+                        elif not existing_ibans:
+                            cur.execute(
+                                """INSERT INTO dokimasia.payment_anchors
+                                    (mailbox, from_addr, iban, verified_by, source_message_id, verified_at)
+                                VALUES (%s, %s, %s, 'observed:investigator_context', %s, %s)
+                                ON CONFLICT (mailbox, from_addr, iban) DO NOTHING""",
+                                (
+                                    mailbox,
+                                    from_addr_norm,
+                                    observed_iban,
+                                    src_mid,
+                                    time.time(),
+                                ),
+                            )
+                    elif store is not None and hasattr(store, "record_observed_first_iban_anchor"):
+                        existing = [
+                            "".join(str(a.get("iban") or "").split()).upper()
+                            for a in store.payment_anchors(from_addr_norm)
+                            if isinstance(a, dict) and a.get("iban")
+                        ]
+                        if existing and observed_iban not in existing:
+                            outcome = "keep_human"
+                            contract = _fail_closed_iban_context(contract, "payment_anchor_changed")
+                        elif not existing:
+                            store.record_observed_first_iban_anchor(
+                                from_addr_norm, observed_iban, source_message_id=src_mid,
+                            )
+                    else:
+                        outcome = "keep_human"
+                        contract = _fail_closed_iban_context(contract, "unverified_or_changed_iban")
+
             cur.execute(
                 """INSERT INTO dokimasia.investigator_trace
                     (job_id, mailbox, verdict, confidence, pivot_detected,
@@ -2057,6 +2167,67 @@ def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
                 decision_trace.transition("investigation_effect", "checked_imap_error", level=0)
                 checked_detail = f"checked_imap_error:{type(exc).__name__}"
                 effects.append("imap_error")
+        elif (
+            phase1_level >= 2
+            and not hold_alert
+            and getattr(cfg.actions, "mode", "dark") != "dark"
+            and not catchup_observe_only
+            and box is not None
+        ):
+            # When Stage 1 immediately placed an owned orange warning (level 2, not held)
+            # and Stage 2 cleared it, remove only the Dokimasia-owned warning without setting Checked.
+            try:
+                block = _profile_imap_blocked_reason(db, mailbox, cfg, from_addr, expected_mid)
+                if block:
+                    effects.append("profile_restricted")
+                    decision_trace.transition("investigation_effect", block, action="none", level=0)
+                else:
+                    uv = box.select("INBOX", readonly=False)
+                    if uv and uidvalidity and int(uv) != int(uidvalidity):
+                        effects.append("identity_mismatch")
+                        decision_trace.transition("investigation_effect", "uidvalidity_mismatch", action="none", level=0)
+                    else:
+                        state = _peek_inbox_state(box, uid)
+                        if state is None:
+                            effects.append("message_missing")
+                            decision_trace.transition("investigation_effect", "message_not_in_inbox", action="none", level=0)
+                        elif expected_mid and (
+                            not state.get("message_id")
+                            or state["message_id"].strip().lower() != expected_mid.lower()
+                        ):
+                            effects.append("identity_mismatch")
+                            decision_trace.transition("investigation_effect", "message_id_mismatch", action="none", level=0)
+                        else:
+                            raw_flags = list(state.get("flags") or ())
+                            supports_kw = getattr(box, "supports_custom_keywords", True) is not False
+                            ledger_owned = False
+                            if not supports_kw and any(str(f).strip().lower() == "\\flagged" for f in raw_flags):
+                                from . import card_intents
+                                ledger_owned = card_intents._ledger_proves_dokimasia_flagged(
+                                    db, mailbox, expected_mid, uid=uid, uidvalidity=uidvalidity,
+                                )
+                            opts = actions.label_opts(cfg)
+                            res = actions.clear_dokimasia_flag(
+                                box, uid, ledger_owned=ledger_owned, opts=opts,
+                                mark_checked_after_clear=False, effects=effects,
+                            )
+                            reason = str(res.get("reason") or "cleared")
+                            trace_reason = (
+                                "no_change" if reason in ("cleared", "no_flags")
+                                else "flag_failed" if reason == "remove_failed"
+                                else reason
+                            )
+                            decision_trace.transition(
+                                "investigation_effect",
+                                trace_reason,
+                                action="none", level=0,
+                            )
+            except Exception as exc:
+                log.warning("investigator outbox #%s warning-clear IMAP error (%s)", outbox_id, type(exc).__name__)
+                decision_trace.transition("investigation_effect", "imap_error", level=0)
+                effects.append("imap_error")
+            if getattr(cfg.actions, "mark_checked", False) is not True:
+                effects.append("checked_disabled")
         else:
             decision_trace.transition("investigation_effect",
                                       "catchup_observe_only" if catchup_observe_only else "checked_disabled",
@@ -2072,9 +2243,10 @@ def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
         if phase1_level and not hold_alert and not {"warning_removed", "no_warning", "imap_error"}.intersection(effects):
             effects.append("warning_unchanged")
         effects = list(dict.fromkeys(effects))
+        refused_effects = {"human_flag_preserved", "profile_restricted", "identity_mismatch", "message_missing"}
         action_status = ("partial" if "partial_clear" in effects else "error" if "imap_error" in effects
                          else "applied" if checked_detail == "checked" or "warning_removed" in effects
-                         else "blocked" if checked_detail else "skipped")
+                         else "blocked" if (checked_detail or refused_effects.intersection(effects)) else "skipped")
         telemetry.event("mailbox_action", action_status, 0, held=hold_alert, checked=checked_detail == "checked", level=0,
                         contract_outcome=outcome, mailbox_effects=effects)
         patch = {

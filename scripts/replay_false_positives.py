@@ -232,6 +232,134 @@ def mailbox_rows():
                    and (initial != expected or box.flags == list(initial)))
 
 
+def multi_mailbox_probes():
+    """Deterministic multi-mailbox calibration probes (zero network, zero raw PII in output).
+
+    Evaluates the 4 mailbox policy presets and non-Rspamd parity on fixed synthetic scenarios
+    and returns aggregate {count, total} probe pass metrics.
+    """
+    from dokimasia import config, flag_investigation, investigator, policy
+    from dokimasia.classify import Verdict
+
+    checks: dict[str, bool] = {}
+
+    # 1. strict_personal vs business_ap on a cold aged-business first-time IBAN (no prior 2-way).
+    auth_pass = {"spf": "pass", "dkim": "pass", "dmarc": "pass", "local_submission": False}
+    cold_iban_sig = {
+        "floor": "review", "hard": False, "hard_hits": [], "hits": [],
+        "signal_codes": ["payment_iban_unverified"], "auth": auth_pass,
+        "facts": {"from_domain": "vendor.example", "registrable_domain": "vendor.example", "freemail": False},
+    }
+    cold_iban_pay = {
+        "changed": False, "uncertain": False, "anchors": [], "unknown_accounts": [],
+        "accounts": [{"iban": fixtures.OLD}], "anchor_status": "none", "attachment_coverage": [],
+    }
+    cold_iban_verdict = Verdict(
+        verdict="safe", confidence=0.92, category="bill",
+        asks_for={"payment": True}, payment_kind="routine_invoice",
+    )
+    aged_ev = {
+        "tools_called": ["get_passive_domain_intel"],
+        "domain_intel_by_domain": {
+            "vendor.example": {
+                "rdap": {"status": "ok", "age_days": 1500, "young": False},
+                "dns": {"status": "ok", "has_dmarc": True, "dmarc_policy": "reject", "has_mx": True, "has_spf": True},
+            },
+        },
+    }
+    inv_logical = {"verdict": "safe", "confidence": 0.94, "iban_context_logical": True, "pivot_detected": False}
+
+    strict_res = investigator.verify_evidence_contract(
+        phase1_level=1, phase1_verdict="safe", signals=cold_iban_sig,
+        verdict_obj=cold_iban_verdict, payment=cold_iban_pay, inv_result=inv_logical,
+        tool_evidence=aged_ev, mailbox_profile=config.MailboxProfileCfg(policy_preset="strict_personal"),
+    )
+    checks["strict_personal_cold_iban_held"] = strict_res["target_level"] == 1 and strict_res["outcome"] == "keep_human"
+
+    ap_res = investigator.verify_evidence_contract(
+        phase1_level=1, phase1_verdict="safe", signals=cold_iban_sig,
+        verdict_obj=cold_iban_verdict, payment=cold_iban_pay, inv_result=inv_logical,
+        tool_evidence=aged_ev, mailbox_profile=config.MailboxProfileCfg(policy_preset="business_ap"),
+    )
+    checks["business_ap_aged_first_iban_cleared"] = (
+        ap_res["target_level"] == 0 and ap_res["reason"] == "iban_context_logical_clear"
+    )
+
+    # 2. Changed IBAN remains Tier-1 blocked under ALL presets.
+    changed_pay = dict(cold_iban_pay, changed=True, anchors=[fixtures.NEW])
+    changed_ok = True
+    for preset in config.VALID_POLICY_PRESETS:
+        res = investigator.verify_evidence_contract(
+            phase1_level=2, phase1_verdict="safe",
+            signals=dict(cold_iban_sig, floor="suspicious", hard=True, hard_hits=["payment_iban_changed"]),
+            verdict_obj=cold_iban_verdict, payment=changed_pay, inv_result=inv_logical,
+            tool_evidence=aged_ev, mailbox_profile=config.MailboxProfileCfg(policy_preset=preset),
+        )
+        if res["target_level"] < 2 or res["outcome"] != "keep_human":
+            changed_ok = False
+    checks["changed_iban_blocked_all_presets"] = changed_ok
+
+    # 3. inbound_support suppresses cold third_party_referral noise on high-conf safe mail,
+    #    while strictly keeping credential requests gated.
+    clean_sig = {"floor": "safe", "hard": False, "hard_hits": [], "signal_codes": [], "auth": auth_pass}
+    clean_dec = policy.Decision(level=0, action="none", route="", colour="", kind="info", alert=False, reasons=[])
+    referral_v = Verdict(verdict="safe", confidence=0.95, category="correspondence", asks_for={"third_party_referral": True})
+    support_cfg = config.MailboxProfileCfg(policy_preset="inbound_support")
+    sup_ref = investigator.evaluate_doubt_gate(
+        verdict=referral_v, signals=clean_sig, decision=clean_dec,
+        identity_ctx={"maturity_tier": "first_contact"}, mailbox_profile=support_cfg,
+    )
+    checks["inbound_support_referral_not_held"] = not sup_ref["investigate"]
+
+    cred_v = Verdict(verdict="safe", confidence=0.95, category="correspondence", asks_for={"credentials": True})
+    sup_cred = investigator.evaluate_doubt_gate(
+        verdict=cred_v, signals=clean_sig, decision=clean_dec,
+        identity_ctx={"maturity_tier": "first_contact"}, mailbox_profile=support_cfg,
+    )
+    checks["inbound_support_credentials_still_held"] = bool(sup_cred["investigate"])
+
+    # 4. Non-Rspamd two-way lowering parity (Gmail/M365/iCloud without X-Spamd-Result).
+    from dokimasia import features, signals as sig_mod
+    non_rspamd_msg = features.parse_message(b"From: a@partner.example\r\nSubject: Hi\r\n\r\nHello\r\n")
+    non_rspamd_sig = {
+        "floor": "review", "hard": False, "hard_hits": [], "hits": [flag_investigation.NEW_SHAPE],
+        "signal_codes": [], "auth": auth_pass, "rspamd": {"present": False, "score": None},
+        "facts": {"from_domain": "partner.example", "registrable_domain": "partner.example", "freemail": False},
+    }
+    non_rspamd_v = Verdict(
+        verdict="safe", confidence=0.92, category="correspondence",
+        asks_for={k: False for k in sig_mod.SHAPE_REQUESTS},
+        shape_requests_complete=True,
+    )
+    local_report = {
+        "first": {"level": 1, "action": "flag_only", "bill": False},
+        "raises": [{"before": "safe", "floor": "review", "hits": [flag_investigation.NEW_SHAPE]}],
+    }
+    local_proof = flag_investigation.local(
+        report=local_report,
+        msg=non_rspamd_msg,
+        facts={"from_domain": "partner.example", "registrable_domain": "partner.example"},
+        sig=non_rspamd_sig,
+        verdict=non_rspamd_v,
+        relation={"in_n": 5, "out_n": 3, "in_junk": 0},
+        payment={"changed": False, "accounts": [], "anchors": [], "attachment_coverage": []},
+        vt=[],
+        history=set(),
+        links={"hosts": [], "incomplete": False, "redirects": False},
+        attachments=[],
+        verify_floor=lambda: True,
+        authserv="mx.example",
+    )
+    checks["non_rspamd_two_way_cleared"] = bool(local_proof and local_proof.get("form") == "tweerichtings-correspondentie")
+
+    passed = sum(bool(v) for v in checks.values())
+    return {
+        "passed": {"count": passed, "total": len(checks)},
+        "presets_covered": len(config.VALID_POLICY_PRESETS),
+        "checks": checks,
+    }
+
+
 def summarize(rows):
     mail = [r for r in rows if r["label"] != "clearance"]
     boxes = [r for r in rows if r["label"] == "clearance"]
@@ -250,14 +378,28 @@ def summarize(rows):
                                        lambda r: r[key]),
             first_risky_missing_history=metric([r for r in mail if r["first_risky"] and r["id"].endswith("-missing")],
                                               lambda r: r[key]))
+    p1 = stage("phase1")
+    fin = stage("final")
+    disagreement = metric(mail, lambda r: r["direct"] != r["final"])
     return dict(corpus_count=len(rows), groups=Counter(r["id"].split("/")[0] for r in rows),
-                phase1=stage("phase1"), final=stage("final"),
+                phase1=p1, final=fin,
                 investigation_volume=metric(mail, lambda r: r["gate"]),
-                direct_worker_disagreement=metric(mail, lambda r: r["direct"] != r["final"]),
+                direct_worker_disagreement=disagreement,
                 multiple_inline_blockers=metric([r for r in mail if r["id"].startswith("blocker/")],
                                                 lambda r: len(r["inline_blockers"]) > 1),
                 mailbox_expected=metric(boxes, lambda r: r["matches_expected"]),
-                mailbox_protected=metric(boxes, lambda r: r["protected"]))
+                mailbox_protected=metric(boxes, lambda r: r["protected"]),
+                dual_lens=dict(
+                    seatbelt=dict(
+                        harmful_misses=fin["harmful_misses"],
+                        benign_warnings=fin["benign_warnings"],
+                        review_volume=fin["review_volume"],
+                        first_risky_caught=fin["first_risky_caught"],
+                        first_risky_missing_history=fin["first_risky_missing_history"],
+                        direct_worker_disagreement=disagreement,
+                    ),
+                    multi_mailbox=multi_mailbox_probes(),
+                ))
 
 
 def snapshot():

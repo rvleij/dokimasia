@@ -75,7 +75,8 @@ class Rank6ToneAndDriftUnitTests(unittest.TestCase):
             msg,
             infra_drift={"drifted": True, "summary": "taalverschuiving: eerder nl (5x), nu en"},
         )
-        self.assertEqual(sig["floor"], "review")
+        self.assertEqual(sig["floor"], "safe")
+        self.assertIn("infra_tone_drift", sig["signal_codes"])
         self.assertTrue(any("infrastructuur-/taalafwijking" in h for h in sig["hits"]))
 
         sig_qr_ext = signals.rule_signals(
