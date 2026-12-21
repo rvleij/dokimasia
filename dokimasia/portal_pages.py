@@ -48,6 +48,7 @@ SIGNAL_LABELS = {
     'ocr_lookalike_domain': 'Lookalike-domein in afbeelding (OCR)',
     'ocr_link_host': 'Externe link in afbeelding (OCR)',
     'ai_brand_domain_mismatch': 'AI merk-/domeinmismatch',
+    'lookalike_domain_soft': 'Mogelijke domeingelijkenis (controle nodig)',
 }
 
 FEED_LABELS = {

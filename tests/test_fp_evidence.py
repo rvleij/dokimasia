@@ -209,3 +209,88 @@ class InvestigationEvidenceTests(unittest.TestCase):
         args, result = self.replay(self.payload(), cfg=_make_cfg())
         self.assertFalse(args["signals"]["trusted_bill"])
         self.assertEqual(result["outcome"], "keep_human")
+
+    def test_non_payment_newsletter_with_many_links_and_long_tracking_urls_stays_complete(self):
+        # Non-payment mail (newsletter/notification) with 40 links, >300-char ESP tracking URLs,
+        # and 100-char anchor texts: Phase-1 already ran full rule_signals on the raw message and
+        # lowering does not inspect payload['links'], so snapshot display clipping must NOT set
+        # inspection_incomplete.
+        non_pay_verdict = _verdict(
+            verdict="review", category="newsletter", payment_kind="none",
+            asks_for={}, bill={},
+        )
+        long_href = "https://u123.ct.sendgrid.net/uni/ls/click?upn=" + ("a" * 380)
+        long_anchor = "Read our full seasonal newsletter guide and store schedule update for members this week"
+        self.assertGreater(len(long_anchor), 80)
+        self.assertLessEqual(len(long_anchor), 120)
+        many_links = [
+            {"href": long_href, "anchor": long_anchor},
+            *[{"href": f"https://supplier.example/p/{i}", "anchor": f"Item {i}"} for i in range(39)],
+        ]
+        # Works both with default LINK_LIMIT=25 AND with configured max_links=50.
+        for max_links_arg in (None, 50):
+            with self.subTest(max_links=max_links_arg):
+                pl = self.payload(
+                    verdict=non_pay_verdict,
+                    links=many_links,
+                    max_links=max_links_arg,
+                )
+                self.assertFalse(pl.get("inspection_incomplete", False))
+                args, _ = self.replay(pl)
+                self.assertFalse(args["signals"].get("inspection_incomplete", False))
+
+    def test_payment_mail_honors_configured_max_links_50_and_catches_tail_external_payment_link(self):
+        # 40-link bill with configured limits.max_links=50 and 100-char anchor:
+        # routine links (all on own domain or known history) stay complete and clear.
+        cfg50 = replace(self.cfg, limits=replace(self.cfg.limits, max_links=50))
+        anchor_100 = "A" * 100
+        benign_links = [
+            {"href": "https://pay.provider.example/payment", "anchor": anchor_100},
+            *[{"href": f"https://supplier.example/info/{i}", "anchor": f"Link {i}"} for i in range(39)],
+        ]
+        pl_ok = self.payload(links=benign_links, max_links=cfg50.limits.max_links)
+        self.assertFalse(pl_ok.get("inspection_incomplete", False))
+        self.assertEqual(len(pl_ok["links"]), 40)
+        args_ok, result_ok = self.replay(pl_ok, cfg=cfg50)
+        self.assertFalse(args_ok["signals"].get("inspection_incomplete", False))
+        self.assertEqual(result_ok["outcome"], "soft_clear")
+
+        # Paired adversarial pivot: 38th link points to an unknown external payment checkout -> BLOCKED!
+        evil_links = list(benign_links)
+        evil_links[37] = {"href": "https://evil-checkout.example/payment", "anchor": "Pay invoice"}
+        pl_evil = self.payload(links=evil_links, max_links=cfg50.limits.max_links)
+        self.assertFalse(pl_evil.get("inspection_incomplete", False))
+        _, result_evil = self.replay(pl_evil, cfg=cfg50)
+        self.assertEqual(result_evil["outcome"], "keep_human")
+        self.assertEqual(result_evil["blocked_reason"], "external_payment_link")
+
+        # Over-limit (51 links when max_links=50) on a payment mail STILL fails closed with explicit reason.
+        over_links = benign_links + [
+            {"href": f"https://supplier.example/extra/{i}", "anchor": "Extra"} for i in range(11)
+        ]
+        pl_over = self.payload(links=over_links, max_links=cfg50.limits.max_links)
+        self.assertTrue(pl_over.get("inspection_incomplete"))
+        self.assertIn("payment_links_clipped", pl_over.get("inspection_incomplete_reasons", []))
+        _, result_over = self.replay(pl_over, cfg=cfg50)
+        self.assertEqual(result_over["reason"], "inspection_incomplete")
+
+    def test_incomplete_reasons_traced_and_rendered_in_diagnostics(self):
+        from dokimasia import analysis_schema, diagnostics_pages, i18n, telemetry
+
+        pl = self.payload(links=[{"href": "https://example.org/" + "x" * 300 + "/payment"}])
+        self.assertEqual(pl.get("inspection_incomplete_reasons"), ["payment_link_text_clipped"])
+        with telemetry.capture() as events:
+            self.replay(pl, human=True)
+        insp = [e for e in events if e.get("stage") == "check" and e["metrics"].get("name") == "investigator_inspection"]
+        self.assertEqual(len(insp), 1)
+        self.assertEqual(insp[0]["metrics"].get("incomplete_reasons"), ["payment_link_text_clipped"])
+        # Verify analysis_schema preserves all defined incomplete_reasons and diagnostics renders them in en/nl/de
+        for code in sorted(analysis_schema.ENUMS["incomplete_reasons"]):
+            cleaned = analysis_schema.metrics({"incomplete_reasons": [code]})
+            self.assertEqual(cleaned["incomplete_reasons"], [code])
+        for lang in ("en", "nl", "de"):
+            with i18n.use_language(lang):
+                rendered = diagnostics_pages._event_facts(insp[0])
+                self.assertIn("URL", rendered)
+                self.assertNotIn("payment_link_text_clipped", rendered)
+

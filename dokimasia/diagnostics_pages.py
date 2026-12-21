@@ -84,6 +84,7 @@ _LIST_FIELDS = {
     'signals': 'SIGNAL_LABELS',
     'tracker_decisions': 'DIAGNOSTICS_DOMAIN_DECISIONS',
     'collision_decisions': 'DIAGNOSTICS_DOMAIN_DECISIONS',
+    'incomplete_reasons': 'DIAGNOSTICS_INCOMPLETE_REASONS',
 }
 
 

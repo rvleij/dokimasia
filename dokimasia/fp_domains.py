@@ -14,12 +14,37 @@ CLICK_PATHS = {
     "sendibm3.com": ("/mk/cl/", "/tr/cl/"),
     "list-manage1.com": ("/track/click",),
     "list-manage2.com": ("/track/click",),
+    # ActiveCampaign (corroborated: SpamAssassin, SpamScanner, Rspamd)
+    "acemlna.com": ("/lt.php",),
+    "acemlnb.com": ("/lt.php",),
+    "acemlnc.com": ("/lt.php",),
+    "acemlnd.com": ("/lt.php",),
+    "emlnk.com": ("/lt.php",),
+    "emlnk1.com": ("/lt.php",),
+    "emlnk2.com": ("/lt.php",),
+    "emlnk3.com": ("/lt.php",),
+    "emlnk4.com": ("/lt.php",),
+    "emlnk5.com": ("/lt.php",),
+    "emlnk6.com": ("/lt.php",),
+    "emlnk7.com": ("/lt.php",),
+    "emlnk8.com": ("/lt.php",),
+    "emlnk9.com": ("/lt.php",),
+    # Omnisend (corroborated: SpamAssassin, SpamScanner)
+    "soundestlink.com": ("/ce/c/",),
+    # Mailjet (corroborated: SpamAssassin, SpamScanner, Rspamd)
+    "mjt.lu": ("/lnk/",),
+}
+
+# Exact hostnames only — used when the parent registrable domain also hosts
+# corporate sites or user-created forms that must never qualify globally.
+EXACT_HOST_CLICK_PATHS = {
+    "app.getresponse.com": ("/email_marketing_click.html", "/r"),
 }
 
 # Existing providers also accept the legacy /click and /track forms. Keep
 # unrelated pages, such as a hosted signup form, out of the exception.
 LEGACY_CLICK_PATHS = {
-    "sendgrid.net": ("/ls/click", "/wf/click", "/click", "/track"),
+    "sendgrid.net": ("/ls/click", "/wf/click", "/uni/ls/click", "/click", "/track"),
     "list-manage.com": ("/track/click", "/click", "/track"),
     "mandrillapp.com": ("/track/click", "/click", "/track"),
     "mailchimpapp.net": (),  # no independently verified routes

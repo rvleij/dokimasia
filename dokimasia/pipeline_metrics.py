@@ -31,7 +31,7 @@ ENUMS = {
     "signals": frozenset({
         "dmarc_fail", "brand_dmarc_fail", "spf_fail_dkim_not_pass", "missing_auth_results",
         "own_address_spoof", "foreign_authenticated_sender", "rspamd_threshold", "brand_mismatch",
-        "lookalike_domain", "freemail_reply_to", "punycode_link", "shortened_link", "link_text_mismatch",
+        "lookalike_domain", "lookalike_domain_soft", "freemail_reply_to", "punycode_link", "shortened_link", "link_text_mismatch",
         "virustotal_malicious", "risky_attachment", "mime_divergence", "thread_previously_flagged",
         "human_blocked", "nieuwe_vorm", "intentie_verschuiving", "antwoordpatroon_gebroken",
         "slapend", "eerste_contact", "own_domain_deviation", "payment_iban_changed", "disposable_email",

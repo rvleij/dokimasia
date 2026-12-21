@@ -108,16 +108,53 @@ def extract_body_ibans(body: str) -> list[dict]:
                 item['quoted'] |= line.lstrip().startswith('>')
     return list(found.values())
 
+def _norm_iban(raw: object) -> str:
+    return "".join(str(raw or "").split()).upper()
+
+
 def payment_deviation(accounts, anchors, *, mailbox, from_addr, message_id):
-    approved={r['iban'] for r in anchors}
-    unknown=sorted({r['iban'] for r in accounts}-approved) if approved else []
-    uncertain=len(accounts)>1 or any(r['quoted'] for r in accounts)
-    return dict(mailbox=mailbox,from_addr=from_addr,message_id=message_id,
-                source=('received_attachment' if accounts and all(r.get('source') == 'received_attachment' for r in accounts)
-                        else 'received_mixed' if any(r.get('source') == 'received_attachment' for r in accounts)
-                        else 'received_body'),anchor_status='verified' if approved else 'missing',
-                anchors=sorted(approved),accounts=accounts,unknown_accounts=unknown,
-                changed=bool(unknown),uncertain=uncertain,
-                explanation=('onbekend IBAN tegenover geverifieerd betaalanker; rekeninghouder niet bewezen'
-                    + ('; meerdere/gequote accounts, context onzeker' if uncertain else '')) if unknown else
-                    ('geen geverifieerd betaalanker; wijziging niet vast te stellen' if not approved else 'geen onbekend IBAN'))
+    approved = {
+        norm
+        for r in anchors
+        if (norm := _norm_iban(r.get("iban") if isinstance(r, dict) else r))
+    }
+    normalized = [
+        _norm_iban(r.get("iban")) if isinstance(r, dict) else ""
+        for r in accounts
+    ]
+    has_missing_iban = any(not norm for norm in normalized)
+    distinct_ibans = {norm for norm in normalized if norm}
+    unknown = sorted(distinct_ibans - approved) if approved else []
+    uncertain = (
+        has_missing_iban
+        or len(distinct_ibans) > 1
+        or any(isinstance(r, dict) and bool(r.get("quoted")) for r in accounts)
+    )
+    return dict(
+        mailbox=mailbox,
+        from_addr=from_addr,
+        message_id=message_id,
+        source=(
+            "received_attachment"
+            if accounts and all(r.get("source") == "received_attachment" for r in accounts)
+            else "received_mixed"
+            if any(r.get("source") == "received_attachment" for r in accounts)
+            else "received_body"
+        ),
+        anchor_status="verified" if approved else "missing",
+        anchors=sorted(approved),
+        accounts=accounts,
+        unknown_accounts=unknown,
+        changed=bool(unknown),
+        uncertain=uncertain,
+        explanation=(
+            "onbekend IBAN tegenover geverifieerd betaalanker; rekeninghouder niet bewezen"
+            + ("; meerdere/gequote accounts, context onzeker" if uncertain else "")
+        )
+        if unknown
+        else (
+            "geen geverifieerd betaalanker; wijziging niet vast te stellen"
+            if not approved
+            else "geen onbekend IBAN"
+        ),
+    )

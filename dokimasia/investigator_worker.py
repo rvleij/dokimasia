@@ -147,31 +147,51 @@ def build_job_payload(
     link_history=None,
     evidence_snapshot: dict | None = None,
     delivery_sha256: str | None = None,
+    max_links: int | None = None,
 ) -> dict[str, Any]:
     """Build a sanitized, zero-raw-body JSON snapshot of Phase-1 facts for PG storage."""
     pay = payment or {}
+    link_limit = evidence.effective_link_limit(
+        max_links if max_links is not None else (evidence_snapshot or {}).get("link_limit")
+    )
     snapshot = evidence_snapshot or evidence.snapshot(
         signals=dict(signals, auth=auth), verdict=verdict, payment=pay, links=links,
-        history=link_history, ocr_has_text=ocr_has_text, brand_verified=brand_verified, relation=relation,
+        history=link_history, ocr_has_text=ocr_has_text, brand_verified=brand_verified,
+        relation=relation, max_links=link_limit,
     )
-    accounts = [
-        {"iban": str(a.get("iban") or "")}
-        for a in (pay.get("accounts") or ())[:evidence.PAYMENT_LIMIT]
-        if isinstance(a, dict)
-    ]
+    accounts: list[dict[str, str]] = []
+    seen_norm_ibans: set[str] = set()
+    for a in (pay.get("accounts") or ()):
+        if not isinstance(a, dict):
+            continue
+        raw_iban = str(a.get("iban") or "")
+        norm_iban = "".join(raw_iban.split()).upper()
+        if norm_iban:
+            if norm_iban in seen_norm_ibans:
+                continue
+            seen_norm_ibans.add(norm_iban)
+            accounts.append({"iban": norm_iban})
+        else:
+            # Keep blank/malformed entries so payment_incomplete() stays fail-closed.
+            accounts.append({"iban": ""})
+        if len(accounts) >= evidence.PAYMENT_LIMIT:
+            break
+    raw_source = str(pay.get("source") or "").strip().lower()
+    safe_source = raw_source if raw_source in ("received_body", "received_attachment", "received_mixed") else ""
     safe_payment = {
         "changed": pay.get("changed") is True,
         "has_invoice_data": snapshot.get("has_invoice_data") is True,
         "anchor_status": str(pay.get("anchor_status") or ""),
         "uncertain": bool(pay.get("uncertain")),
+        "source": safe_source,
         "anchors": list(pay.get("anchors") or ())[:evidence.PAYMENT_LIMIT],
         "accounts": accounts,
         # payment_deviation returns strings. Never retain a new raw identifier
         # through this secondary list after the account cap or redaction.
         "unknown_accounts": [
-            {"iban": str(a.get("iban") or "")} if isinstance(a, dict) else {"iban": a}
+            {"iban": str(a.get("iban") or "")} if isinstance(a, dict) else {"iban": "".join(a.split()).upper()}
             for a in (pay.get("unknown_accounts") or ())[:evidence.PAYMENT_LIMIT]
-            if isinstance(a, dict) or (isinstance(a, str) and {"iban": a} in accounts)
+            if isinstance(a, dict) or (isinstance(a, str) and {"iban": "".join(a.split()).upper()} in accounts)
         ],
         "attachment_coverage": [
             {"status": str(r.get("status") or "")}
@@ -180,9 +200,10 @@ def build_job_payload(
         ],
     }
     safe_links = [
-        {"href": str(item.get("href") or "")[:300], "host": str(item.get("host") or "")[:120],
-         "anchor": str(item.get("anchor") or "")[:80]}
-        for item in (links or ())[:evidence.LINK_LIMIT]
+        {"href": str(item.get("href") or "")[:evidence.HREF_LIMIT],
+         "host": str(item.get("host") or "")[:120],
+         "anchor": str(item.get("anchor") or "")[:evidence.ANCHOR_LIMIT]}
+        for item in (links or ())[:link_limit]
         if isinstance(item, dict)
     ]
     safe_sig = {
@@ -216,6 +237,10 @@ def build_job_payload(
             "abused_saas_hosts": list((signals.get("facts") or {}).get("abused_saas_hosts") or ())[:10],
         },
     }
+    if signals.get("structural_dsn") is True:
+        safe_sig["structural_dsn"] = True
+        if signals.get("dsn_outer_clean") is True:
+            safe_sig["dsn_outer_clean"] = True
     if signals.get("independent_reply_redirect") is True:
         safe_sig["independent_reply_redirect"] = True
     if "upgrade_evidence_bound" in signals:
@@ -303,15 +328,32 @@ def build_job_payload(
     if delivery_sha256:
         out["delivery_sha256"] = delivery_sha256
     # The capped representation must never erase a blocker in the tail.
-    if (signals.get("inspection_incomplete") or snapshot.get("inspection_incomplete") is not False
-            or evidence.payment_incomplete(pay)
-            or len(safe_payment["unknown_accounts"]) != len(pay.get("unknown_accounts") or ())
-            or len(signals.get("signal_codes") or ()) > len(safe_sig["signal_codes"])
-            or len(safe_links) != len(links or ())
-            or len(safe_links) != snapshot.get("links_n")
-            or any(item["href"] != original.get("href") or item["anchor"] != (original.get("anchor") or "")
-                   for item, original in zip(safe_links, links or ()))):
+    # Link snapshot completeness only guards `_has_external_payment_link` on payment/bill
+    # emails; non-payment emails already ran full Phase-1 rule_signals on the raw message.
+    incomplete_reasons: list[str] = []
+    if signals.get("inspection_incomplete") or snapshot.get("inspection_incomplete") is not False:
+        p1_reasons = signals.get("inspection_incomplete_reasons")
+        if isinstance(p1_reasons, (list, tuple)) and p1_reasons:
+            incomplete_reasons.extend(str(r) for r in p1_reasons if isinstance(r, str) and r)
+        else:
+            incomplete_reasons.append("phase1_incomplete")
+    if evidence.payment_incomplete(pay):
+        incomplete_reasons.append("payment_incomplete")
+    if len(safe_payment["unknown_accounts"]) != len(pay.get("unknown_accounts") or ()):
+        incomplete_reasons.append("unknown_accounts_clipped")
+    if len(signals.get("signal_codes") or ()) > len(safe_sig["signal_codes"]):
+        incomplete_reasons.append("signal_codes_clipped")
+    if evidence.is_payment_mail(snapshot, pay, verdict):
+        if len(safe_links) != len(links or ()) or len(safe_links) != snapshot.get("links_n"):
+            incomplete_reasons.append("payment_links_clipped")
+        if any(
+            item["href"] != original.get("href") or item["anchor"] != (original.get("anchor") or "")
+            for item, original in zip(safe_links, links or ())
+        ):
+            incomplete_reasons.append("payment_link_text_clipped")
+    if incomplete_reasons:
         out["inspection_incomplete"] = True
+        out["inspection_incomplete_reasons"] = list(dict.fromkeys(incomplete_reasons))
     clean_source = str(source_folder or "").strip()[:120]
     if clean_source:
         out["source_folder"] = clean_source
@@ -991,17 +1033,32 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
             and evidence.configured_bill_sender(cfg, facts.get("from_addr"))
         )
         verdict_obj = _rehydrate_verdict(payload.get("verdict"))
-        if (ocr_recheck_failed or (payload.get("ocr_has_text") and not ocr_excerpt)
-                or not evidence.replay_complete(
-                    payload, cfg=cfg, mailbox=mailbox, raw=raw, msg=msg,
-                    human="human_requested" in (job.get("gate_reasons") or ()),
-                    history=link_history, verdict=verdict_obj,
-                )):
+        worker_incomplete_reasons: list[str] = []
+        if ocr_recheck_failed:
+            worker_incomplete_reasons.append("ocr_recheck_failed")
+        if payload.get("ocr_has_text") and not ocr_excerpt:
+            worker_incomplete_reasons.append("ocr_text_missing")
+        worker_incomplete_reasons.extend(
+            evidence.replay_incomplete_reasons(
+                payload, cfg=cfg, mailbox=mailbox, raw=raw, msg=msg,
+                human="human_requested" in (job.get("gate_reasons") or ()),
+                history=link_history, verdict=verdict_obj,
+            )
+        )
+        if worker_incomplete_reasons:
             signals["inspection_incomplete"] = True
             signals["trusted_bill"] = False
             link_history = None
         if signals.get("inspection_incomplete"):
-            decision_trace.check("investigator_inspection", "insufficient_evidence", "inspection_incomplete")
+            reasons = list(dict.fromkeys(
+                worker_incomplete_reasons
+                or [str(r) for r in (payload.get("inspection_incomplete_reasons") or ()) if isinstance(r, str) and r]
+                or ["payload_incomplete"]
+            ))
+            decision_trace.check(
+                "investigator_inspection", "insufficient_evidence", "inspection_incomplete",
+                incomplete_reasons=reasons,
+            )
         else:
             decision_trace.check("investigator_inspection", "no_match", "inspection_not_flagged")
         decision_obj = _rehydrate_decision(payload.get("decision"))

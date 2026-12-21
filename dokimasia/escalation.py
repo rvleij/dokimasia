@@ -479,6 +479,44 @@ def routine_newsletter_paid_service(*, signals: dict, verdict,
     if not established:
         return False
 
+    from urllib.parse import unquote as _url_unquote
+    from . import fp_domains
+    from .signals import unwrapped_destinations
+
+    def _is_verified_esp_click_wrapper(norm_href: str, parsed_url, host_l: str, td_l: str) -> bool:
+        if td_l in SHORTENERS or parsed_url.params:
+            return False
+        if any(segment in {".", ".."} for segment in parsed_url.path.split("/")):
+            return False
+        if (parsed_url.netloc or "").lower() != host_l:
+            return False
+        if any(c.isspace() or c in "@\\" for c in norm_href):
+            return False
+        # Any exposed redirect destination must belong to the sender's own tenant.
+        embedded = unwrapped_destinations(norm_href, limit=None, mixed_case=True)
+        if any(tenant_domain(h) != own_td for h in embedded):
+            return False
+        # Reject ambiguous schemeless redirect parameters (mirroring _tracker_decision)
+        # unless every unwrapped destination already matched own_td above.
+        if not embedded:
+            tail = norm_href.split("://", 1)[-1][len(host_l):]
+            for _ in range(2):
+                tail = _url_unquote(tail)
+            if re.search(r"//|[:\\%#]|(?:^|[?&])(?:url|target|dest|redirect|next|return)=", tail, re.I):
+                return False
+        if parsed_url.path in fp_domains.LEGACY_CLICK_PATHS.get(td_l, ()):
+            return True
+        for path in (
+            fp_domains.EXACT_HOST_CLICK_PATHS.get(host_l, ())
+            + fp_domains.CLICK_PATHS.get(td_l, ())
+        ):
+            if (
+                (path.endswith("/") and parsed_url.path.startswith(path) and len(parsed_url.path) > len(path))
+                or (parsed_url.path == path and parsed_url.query and not path.endswith("/"))
+            ):
+                return True
+        return False
+
     body_urls = extract_plain_urls(body) if body else []
     for link in list(links or ()) + body_urls:
         href = str(link.get("href") or "").strip() if isinstance(link, dict) else str(link or "").strip()
@@ -497,7 +535,9 @@ def routine_newsletter_paid_service(*, signals: dict, verdict,
         if parsed.scheme.lower() not in ("http", "https") or not host:
             return False
         td = tenant_domain(host)
-        if not td or td in SHORTENERS or td != own_td:
+        if not td or td in SHORTENERS:
+            return False
+        if td != own_td and not _is_verified_esp_click_wrapper(norm_href, parsed, host, td):
             return False
 
     return True

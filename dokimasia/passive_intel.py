@@ -591,11 +591,24 @@ def _lookup_vt_cached(store, dom: str, now_dt: datetime) -> dict | None:
         return None
 
 
-def _lookup_rdap_safe(store, dom: str, *, rdap_transport, now_dt: datetime) -> dict:
+def _effective_ct_daily_quota() -> int:
+    """Resolve per-mailbox daily CT quota (honoring explicit instance.toml override or CT_DAILY_QUOTA)."""
+    try:
+        from . import instance as _instance
+        if _instance.has_explicit_instance():
+            pi_cfg = getattr(_instance.current_instance(), "passive_intel", None)
+            if pi_cfg is not None and isinstance(getattr(pi_cfg, "ct_daily_quota", None), int):
+                return max(1, min(200, int(pi_cfg.ct_daily_quota)))
+    except Exception:
+        pass
+    return CT_DAILY_QUOTA
+
+
+def _lookup_rdap_safe(store, dom: str, *, rdap_transport, now_dt: datetime, cache_only: bool = False) -> dict:
     try:
         if rdap_transport is not None:
-            return rdap.lookup_domain_age(store, dom, transport=rdap_transport, now=now_dt)
-        return rdap.lookup_domain_age(store, dom, now=now_dt)
+            return rdap.lookup_domain_age(store, dom, transport=rdap_transport, now=now_dt, cache_only=cache_only)
+        return rdap.lookup_domain_age(store, dom, now=now_dt, cache_only=cache_only)
     except Exception:
         return _empty_rdap(dom)
 
@@ -625,7 +638,8 @@ def _strip_ct_bundle(ct_res: dict) -> dict:
 
 @timed_lookup("passive_intel")
 def lookup_domain_bundle(store, domain: str, *, dns_query=None, ct_transport=None,
-                         rdap_transport=None, now: datetime | None = None) -> dict:
+                         rdap_transport=None, now: datetime | None = None,
+                         cache_only: bool = False) -> dict:
     """PG-cached, quota-bounded combined passive domain intelligence lookup.
 
     Combines RDAP age, DNS mail posture (MX/SPF/DMARC), Certificate Transparency
@@ -651,7 +665,7 @@ def lookup_domain_bundle(store, domain: str, *, dns_query=None, ct_transport=Non
     if now_dt is None:
         now_dt = datetime.now(timezone.utc)
 
-    rdap_res = _lookup_rdap_safe(store, dom, rdap_transport=rdap_transport, now_dt=now_dt)
+    rdap_res = _lookup_rdap_safe(store, dom, rdap_transport=rdap_transport, now_dt=now_dt, cache_only=cache_only)
     vt_res = _lookup_vt_cached(store, dom, now_dt)
 
     db = getattr(store, "db", None)
@@ -659,14 +673,18 @@ def lookup_domain_bundle(store, domain: str, *, dns_query=None, ct_transport=Non
     has_pg = db is not None and bool(getattr(store, "dsn", None))
 
     if not has_pg:
-        dns_res = (
-            _strip_dns_bundle(dns_mail_posture(dom, dns_query=dns_query))
-            if dns_query is not None else empty_dns
-        )
-        ct_res = (
-            _strip_ct_bundle(fetch_ct_first_seen(dom, transport=ct_transport, now=now_dt))
-            if ct_transport is not None else empty_ct
-        )
+        if cache_only:
+            dns_res = empty_dns
+            ct_res = {**empty_ct, "reason": "cache_only_budget_conserved"}
+        else:
+            dns_res = (
+                _strip_dns_bundle(dns_mail_posture(dom, dns_query=dns_query))
+                if dns_query is not None else empty_dns
+            )
+            ct_res = (
+                _strip_ct_bundle(fetch_ct_first_seen(dom, transport=ct_transport, now=now_dt))
+                if ct_transport is not None else empty_ct
+            )
         return {
             "domain": dom,
             "public": True,
@@ -681,6 +699,7 @@ def lookup_domain_bundle(store, domain: str, *, dns_query=None, ct_transport=Non
     # Step 1: Check PG cache and atomically reserve CT quota if cache misses.
     ct_quota_ok = False
     ct_quota_exhausted = False
+    ct_budget_conserved = False
     try:
         with db, db.cursor() as cur:
             cur.execute("SELECT to_regclass('dokimasia.passive_domain_cache') IS NOT NULL")
@@ -763,7 +782,9 @@ def lookup_domain_bundle(store, domain: str, *, dns_query=None, ct_transport=Non
                         "young_domain": bool(rdap_res.get("young") or ct_young),
                     }
 
-            if has_quota_table:
+            if cache_only:
+                ct_budget_conserved = True
+            elif has_quota_table:
                 try:
                     from . import instance as _instance
                     tz_name = _instance.current_instance().instance.timezone if _instance.has_explicit_instance() else "UTC"
@@ -778,7 +799,7 @@ def lookup_domain_bundle(store, domain: str, *, dns_query=None, ct_transport=Non
                     SET calls = dokimasia.passive_domain_quota.calls + 1
                     WHERE dokimasia.passive_domain_quota.calls < %s
                     RETURNING calls""",
-                    (mailbox, day, CT_DAILY_QUOTA),
+                    (mailbox, day, _effective_ct_daily_quota()),
                 )
                 if cur.fetchone() is None:
                     ct_quota_exhausted = True
@@ -798,19 +819,24 @@ def lookup_domain_bundle(store, domain: str, *, dns_query=None, ct_transport=Non
         }
 
     # Step 2: Live lookups outside the PG transaction.
-    dns_full = dns_mail_posture(dom, dns_query=dns_query)
-    dns_res = _strip_dns_bundle(dns_full)
+    if cache_only or ct_budget_conserved:
+        dns_res = empty_dns
+    else:
+        dns_full = dns_mail_posture(dom, dns_query=dns_query)
+        dns_res = _strip_dns_bundle(dns_full)
 
     if ct_quota_ok:
         ct_full = fetch_ct_first_seen(dom, transport=ct_transport, now=now_dt)
         ct_res = _strip_ct_bundle(ct_full)
+    elif ct_budget_conserved:
+        ct_res = {**empty_ct, "reason": "cache_only_budget_conserved"}
     elif ct_quota_exhausted:
         ct_res = {**empty_ct, "reason": "quota"}
     else:
         ct_res = empty_ct
 
-    # Step 3: Upsert cache when CT was not skipped due to quota exhaustion.
-    if not ct_quota_exhausted:
+    # Step 3: Upsert cache when CT was not skipped due to quota exhaustion or cache_only.
+    if not ct_quota_exhausted and not ct_budget_conserved:
         try:
             with db, db.cursor() as cur:
                 cur.execute(

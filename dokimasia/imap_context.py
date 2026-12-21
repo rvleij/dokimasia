@@ -1086,11 +1086,13 @@ def _compute_sent_solicitation_proof(
         "sent_date": "",
     }
     if auth is not None:
+        local_auth = bool(auth.get("local_submission") or auth.get("local_mta_injected"))
         auth_ok = bool(
-            auth.get("dkim") == "pass"
-            or auth.get("dmarc") == "pass"
-            or auth.get("local_submission")
-            or auth.get("local_mta_injected")
+            local_auth
+            or (
+                (auth.get("dkim") == "pass" or auth.get("dmarc") == "pass")
+                and auth.get("dmarc") != "fail"
+            )
         )
         if not auth_ok:
             return empty

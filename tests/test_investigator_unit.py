@@ -2551,6 +2551,154 @@ class IbanVerifyPromptNudgeTests(unittest.TestCase):
         self.assertEqual(res["contract"]["outcome"], "iban_verified_clear")
         self.assertEqual(res["contract"]["reason"], "iban_website_proof_verified")
 
+    def test_duplicate_identical_iban_across_two_pdfs_exposes_and_verifies_iban_clear(self):
+        from dokimasia import bills
+
+        pay = bills.payment_deviation(
+            [
+                {"iban": "NL91ABNA0417164300", "quoted": False, "source": "received_attachment",
+                 "attachment": {"index": 1, "sha256": "a" * 64}},
+                {"iban": "NL91ABNA0417164300", "quoted": False, "source": "received_attachment",
+                 "attachment": {"index": 2, "sha256": "b" * 64}},
+            ],
+            [],
+            mailbox="me@example.org",
+            from_addr="billing@utility.example",
+            message_id="<dup-2pdf-inv@utility.example>",
+        )
+        self.assertFalse(pay["uncertain"])
+        self.assertEqual(
+            investigator._exposable_unverified_ibans(pay, signals={"signal_codes": []}, identity_ctx={}),
+            ["NL91ABNA0417164300"],
+        )
+
+        def fake_verify(store, mailbox, *, iban, sender_domain, auth, cfg):
+            self.assertEqual(iban, "NL91ABNA0417164300")
+            self.assertEqual(sender_domain, "utility.example")
+            return {
+                "verified": True,
+                "exact_iban_match": True,
+                "sender_domain_match": True,
+                "auth_dmarc_or_dkim_pass": True,
+                "verified_domain": "utility.example",
+                "verified_url": "https://utility.example/payment-details",
+                "iban": "NL91ABNA0417164300",
+                "cached": False,
+            }
+
+        step = {"n": 0}
+        captured_prompts: list[str] = []
+
+        def transport(messages, cfg):
+            step["n"] += 1
+            if step["n"] == 1:
+                captured_prompts.append(messages[0]["content"])
+                captured_prompts.append(messages[1]["content"])
+                return {
+                    "choices": [{"message": {"content": json.dumps({
+                        "action": "call_tool",
+                        "tool": "verify_sender_website_iban",
+                        "args": {"iban": "NL91ABNA0417164300"},
+                    })}}],
+                    "usage": {"prompt_tokens": 90, "completion_tokens": 20},
+                    "model": "test",
+                }
+            return {
+                "choices": [{"message": {"content": json.dumps({
+                    "action": "final",
+                    "verdict": "safe",
+                    "confidence": 0.96,
+                    "pivot_detected": False,
+                    "solicitation_verified": False,
+                    "summary": "Verified single distinct IBAN across both PDFs on sender website.",
+                    "reasoning": ["IBAN published on utility.example/payment-details"],
+                    "evidence_refs": [],
+                })}}],
+                "usage": {"prompt_tokens": 110, "completion_tokens": 25},
+                "model": "test",
+            }
+
+        cfg = _make_cfg(max_steps=4, wall_clock_s=30.0)
+        res = investigator.run_investigation(
+            cfg=cfg,
+            store=None,
+            box=_FakeBox("INBOX"),
+            mailbox="me@example.org",
+            facts={"from_addr": "billing@utility.example", "from_domain": "utility.example", "registrable_domain": "utility.example"},
+            auth={"spf": "pass", "dkim": "pass", "dmarc": "pass"},
+            signals={"floor": "review", "hard": False, "signal_codes": []},
+            verdict_obj=classify.Verdict(verdict="safe", confidence=0.92, category="bill", asks_for={"payment": True}),
+            decision=policy.Decision(action="flag_only", level=1),
+            body="Your annual energy settlement is attached as two PDFs.",
+            payment=pay,
+            doubt_reasons=["phase1_review", "unanchored_or_changed_iban"],
+            web_search_cfg={"allow_canonical_domain_fetch": True},
+            web_verify_iban_fn=fake_verify,
+            transport=transport,
+        )
+        self.assertEqual(res["contract"]["outcome"], "iban_verified_clear")
+        self.assertNotIn("iban_uncertain", res["contract"]["blocked_reasons"])
+        self.assertIn('"uncertain": false', captured_prompts[1])
+        self.assertIn('"source": "received_attachment"', captured_prompts[1])
+        self.assertIn('"distinct_accounts_n": 1', captured_prompts[1])
+
+    def test_two_pdfs_different_ibans_blocked_and_prompt_omits_raw_ibans_with_metadata(self):
+        from dokimasia import bills
+
+        pay = bills.payment_deviation(
+            [
+                {"iban": "NL91ABNA0417164300", "quoted": False, "source": "received_attachment",
+                 "attachment": {"index": 1, "sha256": "a" * 64}},
+                {"iban": "NL02ABNA0123456789", "quoted": False, "source": "received_attachment",
+                 "attachment": {"index": 2, "sha256": "b" * 64}},
+            ],
+            [],
+            mailbox="me@example.org",
+            from_addr="billing@utility.example",
+            message_id="<diff-2pdf-inv@utility.example>",
+        )
+        self.assertTrue(pay["uncertain"])
+        self.assertEqual(
+            investigator._exposable_unverified_ibans(pay, signals={"signal_codes": []}, identity_ctx={}),
+            [],
+        )
+        initial = investigator.build_investigator_initial_prompt(
+            nonce="test-nonce",
+            facts={"from_addr": "billing@utility.example", "from_domain": "utility.example", "registrable_domain": "utility.example"},
+            auth={"spf": "pass", "dkim": "pass", "dmarc": "pass"},
+            signals={"floor": "review", "hard": False, "signal_codes": []},
+            verdict_obj=classify.Verdict(verdict="safe", confidence=0.90, category="bill", asks_for={"payment": True}),
+            decision=policy.Decision(action="flag_only", level=1),
+            body="See attached PDFs.",
+            payment=pay,
+            web_verify_enabled=True,
+        )
+        self.assertNotIn("NL91ABNA0417164300", initial)
+        self.assertNotIn("NL02ABNA0123456789", initial)
+        self.assertIn('"uncertain": true', initial)
+        self.assertIn('"source": "received_attachment"', initial)
+        self.assertIn('"distinct_accounts_n": 2', initial)
+
+        contract = investigator.verify_evidence_contract(
+            phase1_level=1,
+            phase1_verdict="review",
+            verdict_obj=classify.Verdict(verdict="safe", confidence=0.92, category="bill", asks_for={"payment": True}),
+            signals={"floor": "review", "hard": False, "signal_codes": [], "auth": {"spf": "pass", "dkim": "pass", "dmarc": "pass"}},
+            payment=pay,
+            inv_result={"verdict": "safe", "confidence": 0.96, "pivot_detected": False},
+            iban_website_proof={
+                "verified": True,
+                "exact_iban_match": True,
+                "sender_domain_match": True,
+                "auth_dmarc_or_dkim_pass": True,
+                "verified_domain": "utility.example",
+                "verified_url": "https://utility.example/payment",
+                "iban": "NL91ABNA0417164300",
+            },
+        )
+        self.assertEqual(contract["outcome"], "keep_human")
+        self.assertIn("iban_uncertain", contract["blocked_reasons"])
+
 
 if __name__ == "__main__":
     unittest.main()
