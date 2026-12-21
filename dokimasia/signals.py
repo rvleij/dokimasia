@@ -837,7 +837,11 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                    or type(v.get("total")) is not int or v["total"] <= 0 for v in virustotal or ())
             or not _provider_message_safe(msg, facts, sets, authserv, reviewed_targets)):
         reviewed_targets.clear()
-    if lk in reviewed_targets:
+    curated_reviewed = bool(
+        reviewed_targets
+        and lookalike(facts["from_domain"], tuple(d for d in brand_domains if d in reviewed_targets))
+    )
+    if curated_reviewed:
         collision_decisions.add("reviewed_pair")
         sender_lk = lookalike(facts["from_domain"], tuple(d for d in brand_domains if d not in reviewed_targets))
     else:
@@ -1494,12 +1498,20 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                 and not verified_apple_relay
                 and not is_human_trusted
                 and not sender_dom_established):
-            vlk = lookalike(facts["from_domain"], vendor_doms, personal_vendor=True)
-            reviewed_vendor = vlk in reviewed_targets
+            reviewed_vendor = bool(
+                reviewed_targets
+                and lookalike(
+                    facts["from_domain"],
+                    tuple(d for d in vendor_doms if d in reviewed_targets),
+                    personal_vendor=True,
+                )
+            )
             if reviewed_vendor:
                 collision_decisions.add("reviewed_pair")
                 remaining = tuple(d for d in vendor_doms if d not in reviewed_targets)
                 vlk = lookalike(facts["from_domain"], remaining, personal_vendor=True)
+            else:
+                vlk = lookalike(facts["from_domain"], vendor_doms, personal_vendor=True)
             if vlk and not same_vt_brand(facts["from_domain"], vlk, ownership_sets):
                 vlk_msg = f"lookalike van bekend contactdomein ({facts['registrable_domain']} lijkt op {vlk})"
                 hits.append(vlk_msg)
