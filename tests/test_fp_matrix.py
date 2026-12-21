@@ -11,7 +11,12 @@ def expected(level, confidence, auth, kind, sent, org, link):
         return "keep_human", level, "elevated_phase1_level"
     if confidence < .85:
         return "keep_human", level, "insufficient_confidence"
-    if auth and sent and kind not in {"off_channel", "credentials", "personal_data"}:
+    if (
+        auth
+        and sent
+        and kind not in {"off_channel", "credentials", "personal_data"}
+        and not (link and kind in {"payment", "bill", "manual"})
+    ):
         return "soft_clear", 0, "sent_solicitation_proof"
     if kind in {"routine", "paid_service"} and auth:
         if org and "dmarc" in auth:

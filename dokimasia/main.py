@@ -1764,6 +1764,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                     source_folder=(done['folder'] if done.get('moved') and done.get('folder') else ''),
                     max_links=cfg.limits.max_links,
                     mailbox_profile=getattr(cfg, "mailbox_profile", None),
+                    required_investigation=bool(inv_gate.get('required_investigation')),
                 )
                 if inspection - {'inspection_disabled'}:
                     inv_payload['inspection_incomplete'] = True
@@ -1795,6 +1796,98 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                                 queued=inv_job_id is not None, gates=pipeline_metrics.gate_codes(inv_gate))
                     if inv_job_id is None:
                         review_reason = "queue_rejected"
+        pending_required_investigation = bool(
+            inv_job_id is not None and inv_gate and inv_gate.get('required_investigation')
+        )
+        unscheduled_required_investigation = bool(
+            inv_job_id is None and inv_gate and inv_gate.get('required_investigation')
+        )
+        queue_rejected_required = bool(
+            inv_uv > 0 and unscheduled_required_investigation
+        )
+        # Fail-closed when a required level-0 investigation is rejected by the DB queue (or
+        # cannot enqueue for an unanchored/changed IBAN): escalate to level-1 human review
+        # so the message is never silently cleared or stamped Checked.
+        required_fail_closed_level0 = bool(
+            decision.level == 0
+            and unscheduled_required_investigation
+            and (
+                queue_rejected_required
+                or "unanchored_or_changed_iban" in (inv_gate.get('reasons') or ())
+                or "payment_anchor_changed" in (inv_gate.get('reasons') or ())
+            )
+        )
+        if required_fail_closed_level0:
+            fail_reasons = list(decision.reasons) + [
+                str(r) for r in (inv_gate.get('reasons') or ()) if r and str(r) not in decision.reasons
+            ]
+            decision = policy.Decision(
+                level=1,
+                action='flag_only',
+                route=decision.route,
+                colour='orange',
+                kind='review',
+                alert=True,
+                reasons=fail_reasons or ['investigator_queue_unavailable'],
+                bill=decision.bill,
+            )
+            evidence['effective_level'] = 1
+            evidence['action'] = 'flag_only'
+            evidence['required_investigation_fail_closed'] = True
+        if pending_required_investigation and decision.level == 0:
+            evidence['pending_investigation'] = True
+            if (
+                not sig.get('hard')
+                and (sig.get('auth') or {}).get('dmarc') != 'fail'
+                and not (thread_pivot or {}).get('participant_shift')
+                and 'thread_turn_snapshot' not in evidence
+            ):
+                evidence['thread_turn_snapshot'] = {
+                    'message_id': message_id,
+                    'refs': list(refs or ())[:10],
+                    'subject_key_text': subj_key[:120],
+                    'from_addr': facts['from_addr'],
+                    'reply_to_domain': facts['reply_domain'],
+                    'cc_addrs': list(cc_list or ())[:10],
+                    'asks_for': dict(verdict.asks_for or {}),
+                    'initiated_by': (
+                        'user_sent' if (thread_pivot or {}).get('initiated_by') == 'user_sent' else 'external'
+                    ),
+                    'has_external_links': bool(has_ext_links_pre),
+                    'has_attachments': bool(has_attachments_pre),
+                    'dmarc': str((sig.get('auth') or {}).get('dmarc') or ''),
+                    'participant_shift': False,
+                }
+            if (
+                not dry_run
+                and not (inspection - {'inspection_disabled'})
+                and decision.level == 0
+                and not sig.get('hard')
+                and verdict.verdict == 'safe'
+            ):
+                _def_auth = sig.get('auth') or {}
+                _def_auth_ok = bool(
+                    _def_auth.get('dmarc') == 'pass'
+                    or _def_auth.get('dkim') == 'pass'
+                    or _def_auth.get('local_submission')
+                    or _def_auth.get('local_mta_injected')
+                )
+                if _def_auth_ok:
+                    evidence['deferred_learning'] = {
+                        'message_id': message_id,
+                        'from_addr': facts['from_addr'],
+                        'from_domain': str(facts.get('from_domain') or ''),
+                        'domain': str(domain or ''),
+                        'display_name': str(facts.get('display_name') or '')[:120],
+                        'auth_ok': True,
+                        'dmarc_pass': bool(_def_auth.get('dmarc') == 'pass'),
+                        'established_contact': bool(established_contact),
+                        'intent': str(verdict.category or ''),
+                        'asks_for': dict(verdict.asks_for or {}),
+                        'lang': str((infra_drift or {}).get('lang') or ''),
+                        'infra': tone_mod.extract_infra(msg, facts),
+                        'style_feats': dict(style_feats) if isinstance(style_feats, dict) else {},
+                    }
         _maturity_now = (identity_ctx or {}).get('maturity_tier') or (
             'cold' if is_cold_pre else 'inbound_only'
         )
@@ -1874,12 +1967,14 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         done = apply_action()
         evidence['result'] = done
         store.record_decision_evidence(uid, evidence)
-    elif not pilot and effective_apply_imap and hold_phase1 and not held_ok and decision.action != 'none':
+    elif not pilot and effective_apply_imap and (
+        (hold_phase1 and not held_ok) or required_fail_closed_level0
+    ) and decision.action != 'none':
         # Fail-closed: bill_warning or failed enqueue released the hold; apply Phase-1 IMAP action now.
         done = apply_action()
         evidence['result'] = done
         store.record_decision_evidence(uid, evidence)
-    elif (not pilot or profile_decision is None) and _final_clean_for_checked(
+    elif (not pilot or profile_decision is None) and not unscheduled_required_investigation and _final_clean_for_checked(
             cfg, decision=decision, effective_apply_imap=effective_apply_imap,
             inv_job_id=inv_job_id, send_notice=send_notice,
             lowered=lowered, model_verdict=verdict.verdict,
@@ -1915,8 +2010,18 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         or _auth_dict.get("local_submission")
         or _auth_dict.get("local_mta_injected")
     )
-    if not dry_run and complete and decision.level == 0 and not sig.get("hard") and verdict.verdict == "safe" and _auth_ok:
-        # P0 anti-poisoning: record sender_infra only post-verdict on safe + authenticated mail.
+    _defer_learning = bool(pending_required_investigation or unscheduled_required_investigation)
+    _learning_eligible = bool(
+        not dry_run
+        and complete
+        and decision.level == 0
+        and not sig.get("hard")
+        and verdict.verdict == "safe"
+        and not _defer_learning
+    )
+    if _learning_eligible and _auth_ok:
+        # P0 anti-poisoning: record sender_infra only post-verdict on safe + authenticated mail
+        # when no required Stage-2 investigation is pending.
         try:
             tone_mod.record_sender_infra(
                 store, cfg.imap.mailbox, facts["from_addr"], msg, body, facts=facts,
@@ -1924,8 +2029,8 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         except Exception as exc:
             log.warning('sender_infra update unavailable: %s', type(exc).__name__)
 
-    if not dry_run and complete and _conversation_profiles_enabled():
-        if decision.level == 0 and not sig.get("hard") and verdict.verdict == "safe" and _auth_ok:
+    if _learning_eligible and _conversation_profiles_enabled():
+        if _auth_ok:
             try:
                 conv_mod.check_and_update_sender_style(
                     store, cfg.imap.mailbox, facts["from_addr"], msg, body,
@@ -1950,9 +2055,9 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                 )
             except Exception as exc:
                 log.warning('contact_identity_graph display_name update unavailable: %s', type(exc).__name__)
-        # P0 anti-poisoning: only commit thread_state immediately on safe level-0 turns;
-        # level-1 non-hard turns are deferred via thread_turn_snapshot until Investigator clear or human review_valid.
-        if decision.level == 0 and not sig.get("hard") and verdict.verdict == "safe" and _auth_dict.get("dmarc") != "fail":
+        # P0 anti-poisoning: only commit thread_state immediately on safe level-0 turns
+        # without a pending required investigation; pending turns commit only on Investigator clear or human review_valid.
+        if _auth_dict.get("dmarc") != "fail":
             try:
                 _init_by = (
                     "user_sent"
