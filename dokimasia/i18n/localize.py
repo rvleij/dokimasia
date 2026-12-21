@@ -760,6 +760,14 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
             else f"display name mentions a brand, but domain {dom} does not belong to that brand"
         )
 
+    if m := _split2(text, "mogelijk lijken-op-domein (controle nodig) ", " ~ "):
+        a, b = m
+        return (
+            f"Mögliche ähnliche Domain (Prüfung nötig) {a} ~ {b}"
+            if active == "de"
+            else f"possible lookalike domain (needs review) {a} ~ {b}"
+        )
+
     if m := _split2(text, "lijken-op-domein ", " ~ "):
         a, b = m
         return (
@@ -861,6 +869,13 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
                 f"Linktext {a} läuft über Schwesterdomain {h} (normal)"
                 if active == "de"
                 else f"link text {a} goes via sister domain {h} (normal)"
+            )
+        if m := _split2(text, "linktekst ", " loopt via ondoorzichtige clickhost ", " (controle nodig)"):
+            a, h = m
+            return (
+                f"Linktext {a} läuft über undurchsichtigen Click-Host {h} (Prüfung nötig)"
+                if active == "de"
+                else f"link text {a} goes via opaque click host {h} (needs review)"
             )
         if m := _split2(text, "linktekst ", " wijst naar "):
             a, h = m

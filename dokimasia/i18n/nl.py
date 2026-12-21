@@ -188,7 +188,7 @@ STRINGS = {
         "intentie_verschuiving": "Wijziging in gevraagde handeling",
         "link_text_mismatch": "Afwijkende linktekst",
         "lookalike_domain": "Gelijkend domein",
-        "lookalike_domain_soft": "Mogelijk gelijkend domein (afstand 2)",
+        "lookalike_domain_soft": "Mogelijk gelijkend domein (controle nodig)",
         "opaque_click_wrapper": "Ondoorzichtige clicktracker op eigen domein (controle nodig)",
         "mime_divergence": "Afwijkend inhoudstype",
         "missing_auth_results": "Ontbrekende authenticatieresultaten",

@@ -188,7 +188,7 @@ STRINGS = {
         "intentie_verschuiving": "Änderung der erbetenen Handlung",
         "link_text_mismatch": "Abweichender Linktext",
         "lookalike_domain": "Ähnlich aussehende Domain",
-        "lookalike_domain_soft": "Mögliche ähnliche Domain (Abstand 2)",
+        "lookalike_domain_soft": "Mögliche ähnliche Domain (Prüfung nötig)",
         "opaque_click_wrapper": "Undurchsichtiger Click-Wrapper auf eigene Domain (Prüfung nötig)",
         "mime_divergence": "Abweichender Inhaltstyp",
         "missing_auth_results": "Fehlende Authentifizierungsergebnisse",

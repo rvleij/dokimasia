@@ -28,7 +28,7 @@ import urllib.request
 from typing import Any
 from urllib.parse import urlparse
 
-from . import baseline, bills, classify, config, conversation, flag_investigation, imap_context, public_suffix, telemetry
+from . import baseline, bills, classify, config, conversation, features, flag_investigation, imap_context, public_suffix, telemetry
 from . import decision_trace as trace
 from . import policy, public_intel, review_trace
 
@@ -1524,18 +1524,19 @@ def _valid_aged_domain_proof(sender_reg: str, entry: dict) -> dict[str, Any] | N
 
     age_days: int | None = None
     age_source = ""
-    if str(rdap_part.get("status") or "").strip().lower() == "ok":
-        rdap_age = _finite_age(rdap_part.get("age_days"))
-        if rdap_age is not None and rdap_age >= AGED_DOMAIN_MIN_DAYS:
-            age_days = rdap_age
-            age_source = "rdap"
-    if age_days is None:
-        ct_status = ct_part.get("ct_status", ct_part.get("status"))
-        ct_status_ok = ct_status is None or str(ct_status).strip().lower() == "ok"
+    rdap_ok = str(rdap_part.get("status") or "").strip().lower() == "ok"
+    rdap_age = _finite_age(rdap_part.get("age_days")) if rdap_ok else None
+    if rdap_age is not None:
+        if rdap_age < AGED_DOMAIN_MIN_DAYS:
+            return None
+        age_days = rdap_age
+        age_source = "rdap"
+    else:
+        ct_status = str(ct_part.get("ct_status", ct_part.get("status")) or "").strip().lower()
         ct_age_raw = ct_part.get("ct_age_days")
         if ct_age_raw is None:
             ct_age_raw = ct_part.get("first_seen_age_days")
-        ct_age = _finite_age(ct_age_raw) if ct_status_ok else None
+        ct_age = _finite_age(ct_age_raw) if ct_status == "ok" else None
         if ct_age is not None and ct_age >= AGED_DOMAIN_MIN_DAYS:
             age_days = ct_age
             age_source = "ct"
@@ -1843,7 +1844,11 @@ def verify_evidence_contract(
         or _normalize_domain(raw_sender_dom)
     )
     is_freemail_or_shared = bool(sig_facts.get("freemail")) or (
-        bool(sender_reg) and baseline.is_shared_sender_domain(sender_reg)
+        bool(sender_reg)
+        and (
+            baseline.is_shared_sender_domain(sender_reg)
+            or features.is_shared_mailbox_domain(sender_reg)
+        )
     )
 
     # Check IBAN / payment state strictly before any lowering contract.
@@ -2004,9 +2009,10 @@ def verify_evidence_contract(
 
     routes["org_baseline"] = "evaluated" if dom_name else "unavailable"
 
-    # Contract 2b: Deterministic aged-domain passive-intel proof for an isolated soft lookalike
-    # or soft display-name collision (never when both impersonation and lookalike fire together).
-    if has_lookalike_sig != has_impersonation_sig:
+    # Contract 2b: Deterministic aged-domain passive-intel proof for soft lookalike signals only.
+    # Soft personal_display_impersonation requires mailbox-scoped correspondence proof (Contract 1 or 2),
+    # never third-party domain age alone (a compromised aged domain could still impersonate a known contact).
+    if has_lookalike_sig and not has_impersonation_sig:
         entry = _aged_domain_entry(ev, sender_reg)
         routes["aged_domain"] = "evaluated" if entry else "unavailable"
         aged_proof = _valid_aged_domain_proof(*entry) if entry else None
@@ -2022,7 +2028,7 @@ def verify_evidence_contract(
             )
 
     # Soft personal impersonation / lookalike signals never fall through to generic Contract 3
-    # without positive Sent, org-baseline, or aged-domain proof above.
+    # without positive Sent, org-baseline, or (for lookalike) aged-domain proof above.
     if has_impersonation_sig or has_lookalike_sig:
         reason = "lookalike_unproven_domain" if has_lookalike_sig else "impersonation_unproven_sender"
         return decision_result("keep_human", p1_level, reason, evidence_refs, blocked_reasons=[reason])
@@ -2046,6 +2052,35 @@ def verify_evidence_contract(
         str(t).strip() in _grounding_tools
         for t in (tools_called_raw or ())
     )
+
+    # Opaque first-party click wrappers must never auto-clear on a cold unproven sender:
+    # require DMARC pass, non-freemail/non-shared, zero sensitive asks/payment anomalies, AND
+    # positive corroboration (established sender history >= 3 non-junk OR passive CNAME ESP
+    # corroboration with grounding tool check; Sent / org-baseline already cleared above).
+    if "opaque_click_wrapper" in sig_codes:
+        rel_in = int((relation or {}).get("in_n") or 0)
+        rel_junk = int((relation or {}).get("in_junk") or 0)
+        established_sender = rel_in >= 3 and rel_junk == 0
+        cname_esp_ok = any(
+            isinstance(c, dict) and c.get("esp_tracker") is True
+            for c in (sig.get("link_host_cname_context") or ())
+        )
+        sender_age_entry = _aged_domain_entry(ev, sender_reg) if cname_esp_ok else None
+        sender_aged_ok = bool(sender_age_entry and _valid_aged_domain_proof(*sender_age_entry) is not None)
+        wrapper_clean = bool(
+            auth.get("dmarc") == "pass"
+            and bool(sender_reg)
+            and not is_freemail_or_shared
+            and not bill_warning
+            and not unreadable_payment_att
+            and not iban_needs_verification()
+            and not any(asks.get(k) for k in ("credentials", "payment", "personal_data", "off_channel"))
+        )
+        if not (wrapper_clean and tool_grounded and (established_sender or (cname_esp_ok and sender_aged_ok))):
+            return decision_result(
+                "keep_human", p1_level, "no_deterministic_lowering_contract", evidence_refs,
+                blocked_reason="sender_auth_unverified" if auth.get("dmarc") != "pass" else None,
+            )
 
     v_obj = verdict_obj if verdict_obj is not None else classify.Verdict(verdict=phase1_verdict or "review")
     synth_report = {
@@ -2290,7 +2325,7 @@ def build_investigator_system_prompt(
         + "".join(extra_tools)
         + "\nIMPORTANT: `queryable_domains` in the Phase 1 dossier is ONLY the set of domains extracted from the email that tools are permitted to inspect — it is NOT a trust list or allowlist, and must NEVER be described as \"allowed\", \"whitelisted\", or \"trusted\" in your reasoning or summary.\n"
         + "If `link_host_cname_context` is present in the Phase 1 dossier, treat it as informational DNS context ONLY: any attacker can point a CNAME to an ESP, so CNAME data alone CANNOT override a hard rule floor.\n"
-        + "When personal_domain_lookalike, lookalike_domain_soft, or personal_display_impersonation is present in phase1_signal_codes, call get_passive_domain_intel on the sender's registrable_domain before issuing a final verdict.\n"
+        + "When personal_domain_lookalike or lookalike_domain_soft is present in phase1_signal_codes, call get_passive_domain_intel on the sender's registrable_domain before issuing a final verdict.\n"
         + "If get_passive_domain_intel returns quota_exhausted: true or budget_conserved: true (reason 'quota' or 'cache_only_budget_conserved'), domain age is unknown only because the daily lookup budget was reached or conserved — treat it as missing data, NEVER as evidence of a young or suspicious domain, and do not penalize verdict confidence solely for budget limits.\n"
         + iban_verify_nudge
         + "If `payment.accounts_n > 0` in the Phase 1 dossier or baseline summary, deterministic extraction found IBAN(s) in the email body or attachments (`payment.source`) even when `unverified_ibans` is omitted (e.g. when uncertain or website verification is disabled) — never claim no IBAN was found in that case.\n"
