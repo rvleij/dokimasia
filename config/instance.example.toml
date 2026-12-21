@@ -77,8 +77,6 @@ tactic_memory = true
 public_intel_feeds = true
 rdap_domain_age = true
 virustotal = false
-second_opinion_ai = true
-tier3_external_hook = false
 weekly_calibration = true
 operator_integrity = false
 # Extractor AppArmor policy for integrity checks: "docker-default" (default), "unconfined" (Ubuntu 24.04+/LXC),

@@ -57,11 +57,11 @@ The default experience is unchanged: **no marker = nothing found**, **flag = be 
 
 **Custom-keyword servers** (`\*` in `PERMANENTFLAGS`: Dovecot, Mailcow, Fastmail, Cyrus): Dokimasia sets `\Flagged`, Apple Mail's colour bits (`$MailFlagBit0/1/2`, unless `apple_mail_colours = false`) and the `Dokimasia-<State>` keyword. The warning keyword is the proof that Dokimasia (not you) set the flag; it is required before any automatic unflag, Investigator/Clawback upgrade or quarantine move. `Dokimasia-Checked` is **never** ownership proof, so a star you add to a Checked mail stays yours. Optional Thunderbird tags (`$label1`/`$label2`/`$label4`) remain available via `[actions].thunderbird_labels = true`.
 
-**Gmail IMAP** (no custom keywords): Dokimasia sets `\Flagged` (Star) and, when the server advertises `X-GM-EXT-1`, mirrors the state as a Gmail label (`gmail_labels = true`, prefix `gmail_label_prefix = "Dokimasia"`, or per-state overrides such as `gmail_label_checked = "Dokimasia/Gecontroleerd"`). Set `gmail_star_warnings = false` for labels-only warnings (no Star). Only labels in Dokimasia's own namespace are ever removed; your labels are never touched. Before clearing a Star, Dokimasia checks its PostgreSQL decision and action ledgers (`can_modify_existing_flag`) — human-starred messages stay untouched; Gmail labels are never treated as ownership proof for the Star.
+**Gmail IMAP** (no custom keywords): Dokimasia sets `\Flagged` (Star) and, when the server advertises `X-GM-EXT-1`, mirrors the state as a Gmail label (`gmail_labels = true`, prefix `gmail_label_prefix = "Dokimasia"`, or per-state overrides such as `gmail_label_checked = "Dokimasia/Gecontroleerd"`). Set `gmail_star_warnings = false` for labels-only warnings (no Star). Only labels in Dokimasia's own namespace are ever removed; your labels are never touched. Before clearing a Star, Dokimasia verifies ownership in its PostgreSQL decision and action ledgers — human-starred messages stay untouched, and Gmail labels are never treated as ownership proof for the Star.
 
 #### Opt-in "Checked" marker (`mark_checked = true`)
-- Applied only on a **final clean verdict**: never while a deep Investigator (Stage 2) review is pending (the Investigator stamps it when it confirms the mail is clean), never in `dark` mode, never during observe-only catch-up, and never for `skip_review` mail.
-- Never sets `\Flagged` or `\Seen`; it is removed again if the Investigator or Tier-3 clawback later upgrades the mail to a warning.
+- Applied only on a **final clean verdict**: never while a deep Investigator review is pending (the Investigator stamps it when it confirms the mail is clean), never in `dark` mode, never during observe-only catch-up, and never for `skip_review` mail.
+- Never sets `\Flagged` or `\Seen`; it is removed again if the Investigator later upgrades the mail to a warning.
 - Profile-enrolled mailboxes in `card_only` policy (or with a halted/held profile outbox) skip it, like every other automatic IMAP write.
 
 #### Client compatibility
@@ -116,7 +116,7 @@ python3 scripts/cleanup_imap_keywords.py --config config/mailboxes/<name>.toml -
 In every mode:
 - `\Seen` is **never** set (`EXAMINE` + `BODY.PEEK[]`).
 - If a message is **already `\Flagged`** by a human (no Dokimasia ownership keyword on custom-keyword servers, or lacking ledger proof on Gmail), Dokimasia leaves its flags untouched.
-- If a Dokimasia-owned `suspicious` message (orange) is confirmed `suspicious`, it stays flagged in `INBOX`. Only when Investigator or Tier-3 upgrades it to `phishing` does Dokimasia cleanly recolour the Dokimasia-owned flag to red (removing stale colour bits and keywords via CONDSTORE `UNCHANGEDSINCE -FLAGS.SILENT`) and move unread messages into `AI Quarantine`.
+- If a Dokimasia-owned `suspicious` message (orange) is confirmed `suspicious`, it stays flagged in `INBOX`. Only when the Investigator upgrades it to `phishing` does Dokimasia cleanly recolour the Dokimasia-owned flag to red (removing stale colour bits and keywords via conditional store checks) and move unread messages into `AI Quarantine`.
 - Quarantine moves copy first, verify destination `Message-ID`, and delete the source copy using single-UID `UID EXPUNGE` when `UIDPLUS` is advertised (or guarded bare `EXPUNGE` otherwise).
 - In `[folders]`, `quarantine` works as an alias for `review` (default `AI Quarantine`; existing `AI Reviewed` folders stay supported), and `spam`, `sent`, and `archive` accept `""` or `"auto"` for automatic RFC 6154 `SPECIAL-USE` discovery.
 
@@ -224,7 +224,7 @@ spam = "auto"
 **Gmail notes & security details:**
 - **Localized folder discovery (RFC 6154 `SPECIAL-USE`):** Dokimasia automatically finds localized Sent, All Mail/Archive, Spam, and Trash folders across Gmail account languages (e.g. `[Gmail]/Sent Mail`, Dutch `[Gmail]/Verzonden berichten` / `[Gmail]/Prullenbak`, or German `[Google Mail]/Gesendet` / `[Google Mail]/Papierkorb`), skipping Trash and Spam during context reads and excluding drafts, self-sent copies in `\All`, and duplicate `Message-ID`s.
 - **`AI Quarantine` & `UIDPLUS` / Auto-Expunge:** `AI Quarantine` appears as a Gmail label. Under `mode = "move"`, Dokimasia copies high-risk messages into `AI Quarantine`, verifies the destination `Message-ID`, and removes the `INBOX` label via single-UID `UID EXPUNGE` (`UIDPLUS`). Quarantined mail stays archived safely under `AI Quarantine` regardless of Gmail Auto-Expunge settings.
-- **`\Flagged` (Star) & ledger-backed ownership:** Because Gmail omits `\*` from `PERMANENTFLAGS`, Dokimasia applies standard `\Flagged` (Star) and verifies PostgreSQL ledger ownership before any automated unflagging or Investigator/Tier-3 quarantine move, leaving your own Gmail stars intact.
+- **`\Flagged` (Star) & ledger-backed ownership:** Because Gmail omits custom keywords, Dokimasia applies standard `\Flagged` (Star) and verifies PostgreSQL ledger ownership before any automated unflagging or Investigator quarantine move, leaving your own Gmail stars intact.
 - **Consumer `@gmail.com` vs. Google Workspace custom domains:** Shared consumer domains (`gmail.com`, `googlemail.com`) never gain private own-domain trust, so strangers using `@gmail.com` never bypass first-contact, hidden-HTML, impersonation, or escalation checks. Google Workspace accounts on your own private domain retain private own-domain trust.
 - **App Password scope transparency:** Unlike Mailcow or Fastmail, Google App Passwords apply account-wide rather than IMAP-only. Zero outbound sending on Gmail is guaranteed by Dokimasia's codebase, which contains **zero SMTP client code**.
 
@@ -233,9 +233,10 @@ spam = "auto"
 ### Generic IMAP Provider (Migadu, Mailbox.org, Posteo, iCloud, Proton Bridge)
 
 1. Enable IMAP and create an app-specific password if available.
-2. Set `rspamd_headers = false` in `config/instance.toml` unless your provider attaches `X-Spamd-Result` headers.
+2. Set `rspamd_headers = false` in `config/instance.toml` unless your provider attaches `X-Spamd-Result` headers. Mailboxes without Rspamd work with full feature parity — two-way correspondence checks, context-aware IBAN verification, and Investigator clears all work identically without spam-score headers.
 3. Check one received email's raw headers to confirm `[imap].authserv_id`.
-4. Start in `mode = "dark"` for 24 hours and check **Mail Stream** in the portal to confirm `SPF/DKIM/DMARC` parse properly before switching to `flag_only` or `move`.
+4. Optionally add a `[mailbox_profile]` section in your mailbox config (`policy_preset` and `role_description`) if this mailbox has a specific role such as billing or customer support.
+5. Start in `mode = "dark"` for 24 hours and check **Mail Stream** in the portal to confirm `SPF/DKIM/DMARC` parse properly before switching to `flag_only` or `move`.
 
 ---
 

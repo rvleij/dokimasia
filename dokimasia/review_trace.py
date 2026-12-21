@@ -29,7 +29,7 @@ REASONS = frozenset({
     "opinion_received", "opinion_clear", "opinion_escalate", "low_confidence",
     "automatic", "human_requested", "retry", "retry_exhausted", "outbox_conflict", "lease_expired", "stale_hold",
     "malformed_json", "truncated", "message_unavailable", "review_failed",
-    "invalid_confidence", "inspection_not_flagged", "dark_mode", "passive_iban",
+    "invalid_confidence", "inspection_not_flagged", "dark_mode", "passive_iban", "policy_preset",
 }) | review_metrics.ENUMS["contract_reason"] | review_metrics.ENUMS["contract_outcome"] | (
     review_metrics.ENUMS["blocked_reason"] | review_metrics.ENUMS["action_reason"]
 )

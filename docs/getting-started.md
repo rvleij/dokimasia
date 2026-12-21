@@ -162,11 +162,22 @@ GHCR publishes four multi-arch (`linux/amd64` + `linux/arm64`) images (mirrored 
 
 ---
 
-## Step 4: Multi-Mailbox Setup (Family / Small Team)
+## Step 4: Multi-Mailbox Setup & Mailbox Role Profiles (Family / Small Team)
 
 Add additional `[mailboxes.<label>]` sections in `config/instance.toml` with one matching TOML file under `config/mailboxes/`. Dokimasia automatically runs **one isolated worker per mailbox** (keeping single-writer isolation intact).
 
-Each mailbox can set its own `alert_recipient`, portal user scope, and optional `[mailboxes.<label>.a2a.<agent>]` bindings so private mail and notifications never cross between family or team members.
+Each mailbox can set its own `alert_recipient`, portal user scope, optional `[mailboxes.<label>.a2a.<agent>]` bindings, and an optional `[mailbox_profile]` section in its mailbox TOML so private mail and notifications never cross between family or team members and every inbox matches its real-world role:
+
+```toml
+[mailbox_profile]
+policy_preset = "balanced" # "strict_personal" | "balanced" | "business_ap" | "inbound_support"
+role_description = "Personal household inbox; routine utility bills, school, and club mail are normal."
+```
+
+- **`balanced` (default):** Works well for most personal and mixed inboxes.
+- **`strict_personal`:** Tighter personal inbox that requires prior correspondence before automatically recording a first-time business bank account number.
+- **`business_ap`:** Billing or accounts-payable mailbox that routinely receives authenticated first-time supplier invoices.
+- **`inbound_support`:** Support or helpdesk mailbox that routinely receives cold customer inquiries and referrals (while keeping all credential, payment, personal-data, and hard security checks fully active).
 
 ---
 
@@ -205,17 +216,16 @@ DOKIMASIA_ATTACHMENT_EXTRACTION=1 docker compose --profile attachments up -d
 > ```
 > If `kernel.apparmor_restrict_unprivileged_userns` is `1` and `bwrap` still fails under `apparmor=unconfined`, either install a dedicated AppArmor profile granting `userns` to the extractor container (recommended) or relax the host sysctl (`sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` in `/etc/sysctl.d/`). For attested deployments (`--profile operator`), also set `[features].extractor_apparmor = "unconfined"` (or your custom profile name) in `config/instance.toml` (or `DOKIMASIA_EXTRACTOR_APPARMOR` when omitted). *(When building locally, add `-f compose.build.yaml` and `--build`.)*
 
-### Enable Web Search & Official Website IBAN Checks (Recommended)
+### Context-Aware IBAN Checks & Optional Web Search (Recommended)
 
-When a new online shop, supplier, or service provider sends you an invoice or shipment confirmation containing a bank account number (IBAN) that Dokimasia has never seen from that sender before, it will not blindly trust that account number. Instead, it tries to confirm whether that exact IBAN is published on the sender's own official website.
+Dokimasia handles bank account numbers (IBANs) according to context rather than flagging every account number in sight:
 
-**Why enabling web search matters in practice:**
+- **Passive footer and newsletter IBANs are ignored:** Bank details printed in legal signatures, newsletters, promotions, or automatic-debit confirmations without a payment request do not interrupt you.
+- **Logical first-time invoices are checked automatically:** When a genuine first-time invoice arrives after a real conversation (for example, a contractor following up on work you discussed) or from an authenticated, established business domain, the background Investigator checks the conversation and domain history. If everything is clean and authenticated, Dokimasia clears the message quietly and records that account number as a locked baseline (with one-click *Verify* or *Revoke* controls in the portal). Under `strict_personal`, cold business domains still wait for prior correspondence or website confirmation.
+- **With web search enabled (recommended):** Dokimasia can also confirm whether a first-time IBAN is published on the sender's own official website — even when payment details sit under customer service or terms and conditions — and check unfamiliar companies automatically.
+- **What always stops and warns you:** Cold or out-of-context payment demands, unauthenticated invoices, newly registered domains, and **any changed IBAN** from a sender whose account number was already recorded or verified always stop for your review — even if a different account number appears on a website.
 
-- **With web search enabled (recommended):** Dokimasia can quickly find the exact page on the sender's website where payment details are published—even when they sit under customer service, payment info, or terms & conditions rather than the homepage. If the email passes authentication checks and the IBAN matches the sender's official site, Dokimasia clears the message quietly instead of interrupting you, and leaves a one-click receipt in the portal so you can permanently save that account number for future invoices. It also helps verify unfamiliar companies and suppliers.
-- **Without web search enabled:** By default, automatic website verification is turned off, so every first-time invoice containing an IBAN is held for your manual review. Even if you allow direct website checks without a search provider, Dokimasia can only guess a few common pages (such as the homepage and contact page)—so many legitimate invoices still end up waiting for you to review them by hand.
-- **What still asks for your confirmation:** Small local businesses or contractors who do not publish their bank details online will still be flagged once on the first invoice. And if a sender whose IBAN you previously confirmed ever sends a *different* IBAN later, Dokimasia will always stop and warn you—even if that new IBAN appears on a website.
-
-**Privacy guarantees:** Search queries strip out your email address, personal details, phone numbers, URLs, and the IBAN itself before leaving your server. Website checks only ever connect over HTTPS to the authenticated sender's own domain—never to links placed inside an email.
+**Privacy guarantees:** Search queries strip out your email address, personal details, phone numbers, URLs, and the IBAN itself before leaving your server. Website checks only ever connect over HTTPS to the authenticated sender's own domain — never to links placed inside an email.
 
 Configure `[web_search]` in `config/instance.toml` using one of three supported providers:
 

@@ -254,6 +254,22 @@ def _derive_allowed_domains(
 
 # --- 1. Balanced Pivot + Uncertainty Gate ------------------------------------
 
+def _resolve_mailbox_profile(mailbox_profile: Any) -> tuple[str, str]:
+    """Return normalized (policy_preset, role_description) from config or payload dict."""
+    if mailbox_profile is None:
+        return "balanced", ""
+    if isinstance(mailbox_profile, dict):
+        preset = str(mailbox_profile.get("policy_preset") or "balanced").strip().lower()
+        desc = str(mailbox_profile.get("role_description") or "")
+    else:
+        preset = str(getattr(mailbox_profile, "policy_preset", "balanced") or "balanced").strip().lower()
+        desc = str(getattr(mailbox_profile, "role_description", "") or "")
+    if preset not in config.VALID_POLICY_PRESETS:
+        preset = "balanced"
+    clean_desc = config._sanitize_role_description(desc)
+    return preset, clean_desc
+
+
 def evaluate_doubt_gate(
     *,
     verdict,
@@ -271,6 +287,7 @@ def evaluate_doubt_gate(
     style_sample_n: int = 0,
     flood_buried_alert: bool = False,
     human_trusted: bool = False,
+    mailbox_profile: Any = None,
 ) -> dict:
     """Decide whether a message triggers the Phase-2 Investigator Harness.
 
@@ -300,6 +317,7 @@ def evaluate_doubt_gate(
         or getattr(verdict, "category", "") == "newsletter"
     )
     asks = getattr(verdict, "asks_for", None) or {}
+    policy_preset, _role_desc = _resolve_mailbox_profile(mailbox_profile)
 
     # High-risk path: protect INBOX immediately in Phase 1, enrich asynchronously.
     high_risk = level >= 2 or is_hard
@@ -344,12 +362,23 @@ def evaluate_doubt_gate(
             else:
                 sensitive_asks.append(key)
 
+    inbound_support_routine = bool(
+        policy_preset == "inbound_support"
+        and level == 0
+        and str(getattr(verdict, "verdict", "") or "").strip().lower() == "safe"
+        and confidence >= 0.90
+        and str(sig.get("floor") or "safe").strip().lower() == "safe"
+        and sensitive_asks == ["third_party_referral"]
+    )
+
     mature = maturity == "mature_two_way"
     if not sensitive_asks:
         if routine_service:
             trace.check("gate_non_mature_ask", "suppressed", "routine_paid_service")
         else:
             trace.check("gate_non_mature_ask", "no_match", "no_sensitive_ask")
+    elif inbound_support_routine:
+        trace.check("gate_non_mature_ask", "suppressed", "policy_preset")
     elif not mature and not trusted_fresh_two_way:
         trace.check("gate_non_mature_ask", "triggered", "gate_matched")
         reasons.append("ask_non_mature:" + ",".join(sensitive_asks))
@@ -357,7 +386,7 @@ def evaluate_doubt_gate(
         trace.check("gate_non_mature_ask", "suppressed",
                     "human_trusted" if trusted_fresh_two_way else "mature_contact")
 
-    if not sensitive_asks or (not mature and not trusted_fresh_two_way):
+    if not sensitive_asks or inbound_support_routine or (not mature and not trusted_fresh_two_way):
         trace.check("gate_first_sensitive_ask", "skipped", "not_applicable")
         trace.check("gate_sparse_mature_ask", "skipped", "not_applicable")
     elif is_bulk:
@@ -1672,6 +1701,7 @@ def verify_evidence_contract(
     links=None,
     link_history=None,
     iban_website_proof: dict | None = None,
+    mailbox_profile: Any = None,
 ) -> dict:
     """Strictly deterministic Python arbiter for investigator verdicts.
 
@@ -2014,8 +2044,13 @@ def verify_evidence_contract(
             and int(dom_rel.get("in_junk") or 0) == 0
             and dom_span_or_two_way
         )
+        policy_preset, _ = _resolve_mailbox_profile(mailbox_profile)
         aged_entry = _aged_domain_entry(ev, sender_reg) if (not is_freemail_or_shared and bool(sender_reg)) else None
-        aged_business = bool(aged_entry and _valid_aged_domain_proof(*aged_entry) is not None)
+        aged_business = bool(
+            policy_preset != "strict_personal"
+            and aged_entry
+            and _valid_aged_domain_proof(*aged_entry) is not None
+        )
         if is_freemail_or_shared:
             context_corroborated = bool(sent_proof_ctx or two_way_contact)
         elif bool(sender_reg):
@@ -2504,6 +2539,7 @@ def build_investigator_initial_prompt(
     ocr_excerpt: str = "",
     web_verify_enabled: bool = False,
     identity_ctx: dict | None = None,
+    mailbox_profile: Any = None,
 ) -> str:
     """Build compact initial investigation dossier with nonce-framed untrusted body."""
     f = facts or {}
@@ -2568,6 +2604,17 @@ def build_investigator_initial_prompt(
         "attachments_count": len(attachments or ()),
         "queryable_domains": sorted(allowed_domains or set())[:20],
     }
+    preset, role_desc = _resolve_mailbox_profile(mailbox_profile)
+    if preset != "balanced" or role_desc:
+        mp_summary: dict[str, Any] = {
+            "policy_preset": preset,
+            "context_only": True,
+        }
+        if role_desc:
+            mp_summary["role_description"] = classify._sanitize_metadata_field(
+                role_desc, config.MAX_ROLE_DESCRIPTION_CHARS
+            )
+        meta_summary["mailbox_profile"] = mp_summary
     if sig.get("structural_dsn") is True:
         meta_summary["structural_dsn"] = True
     if web_verify_enabled:
@@ -2913,11 +2960,13 @@ def run_investigation(
     wall_clock_s: float | None = None,
     lang: str | None = None,
     ocr_excerpt: str = "",
+    mailbox_profile: Any = None,
 ) -> dict[str, Any]:
     """Run the bounded multi-step investigator loop and apply `verify_evidence_contract`."""
     t0 = time.monotonic()
     llm_cfg = config.effective_investigator_llm(cfg)
     inv_cfg = getattr(cfg, "investigator_llm", None) or config.InvestigatorLlmCfg()
+    eff_mailbox_profile = mailbox_profile if mailbox_profile is not None else getattr(cfg, "mailbox_profile", None)
 
     eff_max_steps = max(
         1,
@@ -3046,6 +3095,7 @@ def run_investigation(
         ocr_excerpt=ocr_excerpt,
         web_verify_enabled=web_verify_enabled,
         identity_ctx=identity_ctx,
+        mailbox_profile=eff_mailbox_profile,
     )
 
     messages: list[dict[str, str]] = [
@@ -3280,6 +3330,7 @@ def run_investigation(
             links=links,
             link_history=link_history,
             iban_website_proof=eff_iban_proof,
+            mailbox_profile=eff_mailbox_profile,
         )
         step.finish(
             "error" if final_result["verdict"] == "error" else "ok",

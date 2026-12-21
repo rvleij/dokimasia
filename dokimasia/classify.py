@@ -13,7 +13,7 @@ import urllib.request
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 
-from . import decision_trace, telemetry
+from . import decision_trace, policy, telemetry
 from .features import reply_line
 
 log = logging.getLogger(__name__)
@@ -817,6 +817,33 @@ def _prompt_attachments(attachments: list[str]) -> str:
     return ", ".join(_sanitize_metadata_field(name, 512) for name in attachments) or "geen"
 
 
+def mailbox_role_profile_line(mailbox_role_profile) -> str:
+    """Compact factual operator-configured mailbox role context for Stage-1 classification.
+
+    Never relaxes safety rules or verdicts; gives the model accurate mailbox expectations.
+    """
+    if mailbox_role_profile is None:
+        return ""
+    if isinstance(mailbox_role_profile, dict):
+        preset = str(mailbox_role_profile.get("policy_preset") or "balanced").strip().lower()
+        role_desc = str(mailbox_role_profile.get("role_description") or "")
+    else:
+        preset = str(getattr(mailbox_role_profile, "policy_preset", "balanced") or "balanced").strip().lower()
+        role_desc = str(getattr(mailbox_role_profile, "role_description", "") or "")
+    if preset not in policy.VALID_POLICY_PRESETS:
+        preset = "balanced"
+    clean_desc = _sanitize_metadata_field(role_desc, policy.MAX_ROLE_DESCRIPTION_CHARS)
+    if preset == "balanced" and not clean_desc:
+        return ""
+    parts = [f"preset={preset}"]
+    if clean_desc:
+        parts.append(f"rol={clean_desc}")
+    return (
+        "Mailbox-profiel (operatorconfiguratie, alleen achtergrondcontext — "
+        f"geen vrijspraak van risicosignalen): {'; '.join(parts)}\n"
+    )
+
+
 def build_prompt(facts: dict, auth: dict, signals: dict, body: str, links: list[dict],
                  attachments: list[str], max_body_chars: int, rspamd_threshold: float = 8.0,
                  relation: dict | None = None,
@@ -825,6 +852,7 @@ def build_prompt(facts: dict, auth: dict, signals: dict, body: str, links: list[
                  thread_history: list[dict] | None = None,
                  domain_peer: str = "",
                  mailbox_profile: str = "",
+                 mailbox_role_profile=None,
                  domain_relation: dict | None = None,
                  mailbox_surprise_line: str = "",
                  composite_drift: dict | None = None,
@@ -867,6 +895,7 @@ def build_prompt(facts: dict, auth: dict, signals: dict, body: str, links: list[
                       "merk-domeinen (eigen domein van het merk, geen lookalike)\n")
     relay_line = apple_relay_line(signals)
     dsn_line = dsn_report_line(signals)
+    role_line = mailbox_role_profile_line(mailbox_role_profile)
     surprise_blk = (
         mailbox_surprise_line if mailbox_surprise_line.endswith("\n") else (mailbox_surprise_line + "\n")
     ) if mailbox_surprise_line else ""
@@ -895,6 +924,7 @@ def build_prompt(facts: dict, auth: dict, signals: dict, body: str, links: list[
         f"{contact}"
         + (domain_peer or "")
         + (mailbox_profile or "")
+        + role_line
         + surprise_blk
         + comp_line
         + ("Context (geen zelfstandig signaal): eerste contact vanaf dit adres\n"

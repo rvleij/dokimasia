@@ -18,15 +18,15 @@ Every mailbox configuration (`config/mailboxes/<label>.toml`) supports an option
 | Workload | Config section / env | Traffic share | What matters most | Ideal model class |
 |---|---|---|---|---|
 | **Fast Intake Triage** | `[llm]` | ~100% of non-skipped mail | Low latency (`< 2s`), strict JSON fields (verdict, category, asks, claimed org, invoice fields, localized reasons), reliable `en`/`nl`/`de` comprehension | **Fast, low-cost non-reasoning chat model** (or thinking disabled/minimal) |
-| **Deep Investigation & Second Opinion** | `[investigator_llm]` *(unset fields inherit from `[llm]`)* | ~5–15% (uncertain / behavioral-pivot slice) | Multi-step planning (up to 8–10 read-only steps across 9 tools), prompt-injection resilience, nuanced BEC/VEC judgment, clear localized summaries | **Strong reasoning or frontier general model** |
+| **Deep Investigation** | `[investigator_llm]` *(unset fields inherit from `[llm]`)* | ~5–15% (uncertain / behavioral-pivot slice) | Multi-step planning (up to 8–10 read-only steps across 9 tools), prompt-injection resilience, nuanced BEC/VEC judgment, clear localized summaries | **Strong reasoning or frontier general model** |
 | **Semantic Tactic Memory & Shape Embeddings** *(optional)* | `DOKIMASIA_RELATION_LIVE_KEY` / `DEEPINFRA_API_KEY` | Cold, flagged, or drifting mail (skips routine mail) | Dense 1024-d multilingual vectors (`BAAI/bge-m3`) for `pgvector` similarity within a 1.5s fail-open budget | **Dedicated embedding model (`BAAI/bge-m3`)** |
 | **Batch Intent Labeling** *(optional, `ops`)* | `DOKIMASIA_RELATION_LABEL_*` | Only headers unmatched by local rule packs (capped at 4/hr, 48/day) | Batched 15-intent header classification (up to 16 headers per call) with strict JSON | **Fast, low-cost JSON model** (default: `deepseek-v4-flash`) |
 
 > **Why Dokimasia is naturally token-efficient:**
-> 1. `[skip_review].addresses` (strictly gated on authenticated `smtp.auth=`) skips trusted internal/monitoring alerts before any AI call.
-> 2. Local deterministic rules, brand/tactic/intent packs, and behavioral checks run at zero token cost and enforce `final = max(model_verdict, rule_floor)`.
+> 1. `[skip_review].addresses` (strictly gated on authenticated submission) skips trusted internal and monitoring alerts before any AI call.
+> 2. Local deterministic context checks, brand/tactic/intent packs, and behavioral baselines run at zero token cost and feed compact summaries into the AI.
 > 3. Prompt inputs are tightly bounded (`max_body_chars = 6000`, `max_links = 25`, OCR snippets capped at 2,000 chars, compact baseline summaries).
-> 4. When an inline second opinion cleanly resolves a soft initial warning, Dokimasia avoids queueing a redundant background Investigator run.
+> 4. Only the uncertain ~5–15% slice triggers the deeper background Investigator; routine safe mail finishes in a single fast call.
 
 ---
 
@@ -160,21 +160,21 @@ reasoning_effort = "medium"   # or "high"
 ```
 Accepted `reasoning_effort` values are `""`, `"none"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, and `"max"`. **Be cautious with `"xhigh"` / `"max"`:**
 - **Not uniformly supported across proxies/providers:** For example, some Ollama endpoints reject top-level `"max"` on Chat Completions while direct DeepSeek and OpenRouter routes accept it. Verify your endpoint accepts `"max"` before enabling it.
-- **Verbosity and timeout risk:** Maximum-effort models can emit extremely long chain-of-thought traces on every tool-call turn, exhausting `timeout` or `wall_clock_s` (`300s`) across multi-step investigations and slowing synchronous second-opinion calls. Start at `"medium"` or `"high"` and only step up if needed alongside higher `timeout` and `wall_clock_s`.
+- **Verbosity and timeout risk:** Maximum-effort models can emit extremely long reasoning traces on every tool-call turn, exhausting `timeout` or `wall_clock_s` (`300s`) across multi-step investigations. Start at `"medium"` or `"high"` and only step up if needed alongside higher `timeout` and `wall_clock_s`.
 
 ### 3. Favor cross-family diversity & low hallucination over coding-agent benchmarks
 When choosing `[investigator_llm]`, headline coding or terminal-agent scores can be misleading for email security:
-- **Use a different model family than `[llm]`:** `[investigator_llm]` powers both the synchronous `second_opinion` check and the multi-step background Investigator. Using the same model family on both tiers creates correlated blind spots (similar failures on prompt-injection framing, brand impersonation, or Dutch/German idioms). Pairing e.g. DeepSeek Flash in `[llm]` with GLM, OpenAI, Anthropic, or Gemini in `[investigator_llm]` gives genuine second-opinion diversity.
-- **Calibration / non-hallucination matters more than raw benchmark rank:** Dokimasia's investigator is explicitly allowed to return `verdict: "safe"` on soft Phase-1 floors (`phase1_hard: false`) and writes summaries shown directly to humans in the portal. Models calibrated to abstain/verify carefully (low hallucination rate) are much safer than aggressive guessers even when aggregate intelligence scores look nearly identical.
-- **Sequential single-JSON loop caveat:** Dokimasia's investigator runs a strict sequential one-JSON-object-per-turn loop (`response_format = {"type": "json_object"}`) rather than native parallel tool calling. Model updates whose main improvement (or price bump) comes from native parallel tool calling or long-horizon computer-use agents will not speed up Dokimasia's investigator turns.
-- **Consider LiteLLM cross-provider failover for multi-mailbox reliability:** When running multiple mailboxes or a family/small-team instance, putting a LiteLLM proxy in front of `[llm]` lets you back a fast open-weight alias (like `deepseek-v4-flash`) with an automatic fallback provider (e.g., Ollama Cloud primary → DeepInfra fallback) without changing mailbox TOMLs.
+- **Use a different model family than `[llm]`:** `[investigator_llm]` powers the unified multi-step background Investigator. Using the same model family on both stages creates correlated blind spots (similar failures on prompt-injection framing, brand impersonation, or Dutch/German idioms). Pairing e.g. DeepSeek Flash in `[llm]` with GLM, OpenAI, Anthropic, or Gemini in `[investigator_llm]` gives genuine independent review diversity.
+- **Calibration / non-hallucination matters more than raw benchmark rank:** The background Investigator can quietly clear soft warnings and initial model-only suspicions when verified by its read-only tools and writes summaries shown directly to humans in the portal. Models calibrated to verify carefully (low hallucination rate) are much safer than aggressive guessers even when aggregate benchmark scores look nearly identical.
+- **Sequential single-JSON loop caveat:** The Investigator runs a strict sequential one-JSON-object-per-turn loop rather than native parallel tool calling. Model updates whose main improvement (or price bump) comes from native parallel tool calling or long-horizon computer-use agents will not speed up Investigator turns.
+- **Consider LiteLLM cross-provider failover for multi-mailbox reliability:** When running multiple mailboxes or a family/small-team instance, putting a LiteLLM proxy in front of `[llm]` lets you back a fast open-weight alias (like `deepseek-v4-flash`) with an automatic fallback provider (e.g., Ollama Cloud primary to DeepInfra fallback) without changing mailbox configs.
 
 ### 4. Field-by-field inheritance between `[llm]` and `[investigator_llm]`
 `[investigator_llm]` inherits unset fields directly from `[llm]`:
 - Omitted settings (`base_url`, `key_env`, `timeout`, etc.) fall back to `[llm]`.
 - Explicit `max_tokens = 0` overrides a positive cap set in `[llm]`.
-- Explicit `temperature = "omit"` omits `temperature` on deep-investigation and second-opinion calls even when `[llm]` keeps `temperature = 0.0`.
-- Both the background Investigator and stateless AI second-opinion checks use `[investigator_llm]`.
+- Explicit `temperature = "omit"` omits `temperature` on background investigation calls even when `[llm]` keeps `temperature = 0.0`.
+- All background investigations use `[investigator_llm]`.
 
 ### 5. Take advantage of prompt caching
 Fast triage sends the same system prompt on every email, and multi-step investigations resend prior context on each step. Providers supporting automatic prefix caching (OpenAI, DeepSeek/DeepInfra cached routes, Anthropic, OpenRouter sticky routes, or local vLLM/SGLang prefix caching) significantly reduce input token spend.

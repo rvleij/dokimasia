@@ -723,6 +723,7 @@ STRINGS = {
         "bulk": "Bulkmail",
         "mature_contact": "Vast contact",
         "routine_paid_service": "Reguliere betaalde dienst",
+        "policy_preset": "Regulier verzoek binnen het gekozen mailboxprofiel",
         "no_sensitive_ask": "Geen gevoelig verzoek gevonden",
         "ask_seen_before": "Verzoek kwam eerder voor",
         "input_missing": "Vereiste invoer niet beschikbaar",
