@@ -154,24 +154,39 @@ def build_job_payload(
         signals=dict(signals, auth=auth), verdict=verdict, payment=pay, links=links,
         history=link_history, ocr_has_text=ocr_has_text, brand_verified=brand_verified, relation=relation,
     )
-    accounts = [
-        {"iban": str(a.get("iban") or "")}
-        for a in (pay.get("accounts") or ())[:evidence.PAYMENT_LIMIT]
-        if isinstance(a, dict)
-    ]
+    accounts: list[dict[str, str]] = []
+    seen_norm_ibans: set[str] = set()
+    for a in (pay.get("accounts") or ()):
+        if not isinstance(a, dict):
+            continue
+        raw_iban = str(a.get("iban") or "")
+        norm_iban = "".join(raw_iban.split()).upper()
+        if norm_iban:
+            if norm_iban in seen_norm_ibans:
+                continue
+            seen_norm_ibans.add(norm_iban)
+            accounts.append({"iban": norm_iban})
+        else:
+            # Keep blank/malformed entries so payment_incomplete() stays fail-closed.
+            accounts.append({"iban": ""})
+        if len(accounts) >= evidence.PAYMENT_LIMIT:
+            break
+    raw_source = str(pay.get("source") or "").strip().lower()
+    safe_source = raw_source if raw_source in ("received_body", "received_attachment", "received_mixed") else ""
     safe_payment = {
         "changed": pay.get("changed") is True,
         "has_invoice_data": snapshot.get("has_invoice_data") is True,
         "anchor_status": str(pay.get("anchor_status") or ""),
         "uncertain": bool(pay.get("uncertain")),
+        "source": safe_source,
         "anchors": list(pay.get("anchors") or ())[:evidence.PAYMENT_LIMIT],
         "accounts": accounts,
         # payment_deviation returns strings. Never retain a new raw identifier
         # through this secondary list after the account cap or redaction.
         "unknown_accounts": [
-            {"iban": str(a.get("iban") or "")} if isinstance(a, dict) else {"iban": a}
+            {"iban": str(a.get("iban") or "")} if isinstance(a, dict) else {"iban": "".join(a.split()).upper()}
             for a in (pay.get("unknown_accounts") or ())[:evidence.PAYMENT_LIMIT]
-            if isinstance(a, dict) or (isinstance(a, str) and {"iban": a} in accounts)
+            if isinstance(a, dict) or (isinstance(a, str) and {"iban": "".join(a.split()).upper()} in accounts)
         ],
         "attachment_coverage": [
             {"status": str(r.get("status") or "")}
@@ -216,6 +231,10 @@ def build_job_payload(
             "abused_saas_hosts": list((signals.get("facts") or {}).get("abused_saas_hosts") or ())[:10],
         },
     }
+    if signals.get("structural_dsn") is True:
+        safe_sig["structural_dsn"] = True
+        if signals.get("dsn_outer_clean") is True:
+            safe_sig["dsn_outer_clean"] = True
     if signals.get("independent_reply_redirect") is True:
         safe_sig["independent_reply_redirect"] = True
     if "upgrade_evidence_bound" in signals:

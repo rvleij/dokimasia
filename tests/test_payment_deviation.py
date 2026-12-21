@@ -3,7 +3,7 @@ from contextlib import closing
 import os
 from unittest.mock import patch
 
-from dokimasia import actions, baseline as baseline_mod, decision_read, features
+from dokimasia import actions, baseline as baseline_mod, bills, decision_read, features
 from tests.test_decisions_pg import ACL, PARTNER, ROBIN, SOCKET, DecisionFixture, db
 sys.path.insert(0,str(pathlib.Path(__file__).parent))
 from gap_fixtures import *
@@ -114,6 +114,172 @@ class PaymentCases:
         self.assertEqual(r['signals']['floor'], 'safe')
         self.assertFalse(r['signals']['payment']['changed'])
         self.assertFalse(r['signals']['payment']['uncertain'])
+
+
+class DuplicateIbanDeviationUnitTests(unittest.TestCase):
+    """Paired synthetic unit tests for identical vs distinct IBANs across attachments and body."""
+
+    def test_two_pdfs_same_unanchored_iban_is_certain(self):
+        accounts = [
+            {"iban": OLD_IBAN, "quoted": False, "source": "received_attachment",
+             "attachment": {"index": 1, "sha256": "a" * 64}},
+            {"iban": f" {OLD_IBAN[:4]} {OLD_IBAN[4:]} ".lower(), "quoted": False,
+             "source": "received_attachment", "attachment": {"index": 2, "sha256": "b" * 64}},
+        ]
+        res = bills.payment_deviation(
+            accounts, [], mailbox=A, from_addr=SENDER, message_id="<dup-pdf-unanchored@test>"
+        )
+        self.assertFalse(res["uncertain"])
+        self.assertFalse(res["changed"])
+        self.assertEqual(res["anchor_status"], "missing")
+        self.assertEqual(res["source"], "received_attachment")
+        # Both per-attachment provenance entries stay intact for durable_payment / observe_payment
+        self.assertEqual(len(res["accounts"]), 2)
+
+    def test_body_and_pdf_same_unanchored_iban_is_certain_received_mixed(self):
+        accounts = [
+            {"iban": OLD_IBAN, "quoted": False, "source": "received_body"},
+            {"iban": OLD_IBAN, "quoted": False, "source": "received_attachment",
+             "attachment": {"index": 1, "sha256": "c" * 64}},
+        ]
+        res = bills.payment_deviation(
+            accounts, [], mailbox=A, from_addr=SENDER, message_id="<mixed-same@test>"
+        )
+        self.assertFalse(res["uncertain"])
+        self.assertFalse(res["changed"])
+        self.assertEqual(res["anchor_status"], "missing")
+        self.assertEqual(res["source"], "received_mixed")
+
+    def test_two_pdfs_same_anchored_iban_stays_safe_and_certain(self):
+        accounts = [
+            {"iban": OLD_IBAN, "quoted": False, "source": "received_attachment",
+             "attachment": {"index": 1, "sha256": "a" * 64}},
+            {"iban": OLD_IBAN, "quoted": False, "source": "received_attachment",
+             "attachment": {"index": 2, "sha256": "b" * 64}},
+        ]
+        res = bills.payment_deviation(
+            accounts, [{"iban": OLD_IBAN}], mailbox=A, from_addr=SENDER, message_id="<dup-pdf-anchored@test>"
+        )
+        self.assertFalse(res["uncertain"])
+        self.assertFalse(res["changed"])
+        self.assertEqual(res["unknown_accounts"], [])
+        self.assertEqual(res["anchor_status"], "verified")
+
+    def test_two_pdfs_different_ibans_stay_uncertain_and_changed_when_anchored(self):
+        accounts = [
+            {"iban": OLD_IBAN, "quoted": False, "source": "received_attachment",
+             "attachment": {"index": 1, "sha256": "a" * 64}},
+            {"iban": NEW_IBAN, "quoted": False, "source": "received_attachment",
+             "attachment": {"index": 2, "sha256": "b" * 64}},
+        ]
+        unanchored = bills.payment_deviation(
+            accounts, [], mailbox=A, from_addr=SENDER, message_id="<diff-pdf-unanchored@test>"
+        )
+        self.assertTrue(unanchored["uncertain"])
+        self.assertFalse(unanchored["changed"])
+
+        anchored = bills.payment_deviation(
+            accounts, [{"iban": OLD_IBAN}], mailbox=A, from_addr=SENDER, message_id="<diff-pdf-anchored@test>"
+        )
+        self.assertTrue(anchored["uncertain"])
+        self.assertTrue(anchored["changed"])
+        self.assertEqual(anchored["unknown_accounts"], [NEW_IBAN])
+
+    def test_body_and_tampered_pdf_different_ibans_flag_uncertain_and_changed(self):
+        accounts = [
+            {"iban": OLD_IBAN, "quoted": False, "source": "received_body"},
+            {"iban": NEW_IBAN, "quoted": False, "source": "received_attachment",
+             "attachment": {"index": 1, "sha256": "d" * 64}},
+        ]
+        res = bills.payment_deviation(
+            accounts, [{"iban": OLD_IBAN}], mailbox=A, from_addr=SENDER, message_id="<tampered-pdf@test>"
+        )
+        self.assertTrue(res["uncertain"])
+        self.assertTrue(res["changed"])
+        self.assertEqual(res["unknown_accounts"], [NEW_IBAN])
+        self.assertEqual(res["source"], "received_mixed")
+
+    def test_two_pdfs_same_changed_iban_still_flags_changed_review(self):
+        accounts = [
+            {"iban": NEW_IBAN, "quoted": False, "source": "received_attachment",
+             "attachment": {"index": 1, "sha256": "e" * 64}},
+            {"iban": NEW_IBAN, "quoted": False, "source": "received_attachment",
+             "attachment": {"index": 2, "sha256": "f" * 64}},
+        ]
+        res = bills.payment_deviation(
+            accounts, [{"iban": OLD_IBAN}], mailbox=A, from_addr=SENDER, message_id="<dup-changed-pdf@test>"
+        )
+        self.assertTrue(res["changed"])
+        self.assertFalse(res["uncertain"])
+        self.assertEqual(res["unknown_accounts"], [NEW_IBAN])
+
+    def test_quoted_body_iban_plus_same_pdf_iban_stays_conservatively_uncertain(self):
+        accounts = [
+            {"iban": OLD_IBAN, "quoted": True, "source": "received_body"},
+            {"iban": OLD_IBAN, "quoted": False, "source": "received_attachment",
+             "attachment": {"index": 1, "sha256": "1" * 64}},
+        ]
+        res = bills.payment_deviation(
+            accounts, [], mailbox=A, from_addr=SENDER, message_id="<quoted-plus-pdf@test>"
+        )
+        self.assertTrue(res["uncertain"])
+
+    def test_missing_iban_entry_stays_fail_closed_uncertain(self):
+        accounts = [
+            {"iban": OLD_IBAN, "quoted": False, "source": "received_attachment"},
+            {"iban": "", "quoted": False, "source": "received_attachment"},
+        ]
+        res = bills.payment_deviation(
+            accounts, [], mailbox=A, from_addr=SENDER, message_id="<blank-iban@test>"
+        )
+        self.assertTrue(res["uncertain"])
+
+    def test_investigator_worker_build_job_payload_dedupes_identical_ibans_without_clipping_distinct(self):
+        from dokimasia import investigation_evidence as ie, investigator_worker as iw, policy
+
+        # Many attachments with identical IBAN followed by a distinct second IBAN:
+        # deduplication must keep the distinct second IBAN visible within PAYMENT_LIMIT.
+        many_same = [{"iban": OLD_IBAN, "source": "received_attachment"} for _ in range(12)]
+        many_same.append({"iban": NEW_IBAN, "source": "received_attachment"})
+        pay = bills.payment_deviation(
+            many_same, [], mailbox=A, from_addr=SENDER, message_id="<many-att@test>"
+        )
+        self.assertTrue(pay["uncertain"])
+        payload = iw.build_job_payload(
+            facts={"from_addr": SENDER, "from_domain": "example.test", "registrable_domain": "example.test"},
+            auth={"spf": "pass", "dkim": "pass", "dmarc": "pass"},
+            signals={"floor": "review", "hard": False},
+            verdict=classify.Verdict(verdict="safe", confidence=0.92, category="bill"),
+            decision=policy.Decision(action="flag_only", level=1),
+            payment=pay,
+        )
+        sp = payload["payment"]
+        self.assertEqual([a["iban"] for a in sp["accounts"]], [OLD_IBAN, NEW_IBAN])
+        self.assertTrue(sp["uncertain"])
+        self.assertEqual(sp["source"], "received_attachment")
+        self.assertFalse(ie.payment_incomplete(sp))
+
+        # Blank/malformed account entry MUST be preserved so payment_incomplete() stays fail-closed.
+        malformed_pay = {
+            "changed": False,
+            "uncertain": True,
+            "anchor_status": "missing",
+            "source": "received_attachment",
+            "accounts": [{"iban": OLD_IBAN}, {"iban": ""}],
+            "unknown_accounts": [],
+            "anchors": [],
+        }
+        payload_bad = iw.build_job_payload(
+            facts={"from_addr": SENDER, "from_domain": "example.test", "registrable_domain": "example.test"},
+            auth={"spf": "pass", "dkim": "pass", "dmarc": "pass"},
+            signals={"floor": "review", "hard": False},
+            verdict=classify.Verdict(verdict="safe", confidence=0.92, category="bill"),
+            decision=policy.Decision(action="flag_only", level=1),
+            payment=malformed_pay,
+        )
+        self.assertTrue(ie.payment_incomplete(payload_bad["payment"]))
+
+
 class SqlitePayment(PaymentCases,unittest.TestCase):
     setUp=SqliteIsolation.setUp
     tearDown=SqliteIsolation.tearDown

@@ -255,6 +255,7 @@ def _lowering_blockers(*, report: dict, sig: dict, verdict, payment: dict,
     if review_trace.guard("public_intel_match", pi.get('disposable_sender') or pi.get('openphish_hosts')):
         yield 'public_intel_match', 'publieke dreigingslijst-treffer'
     auth = sig.get('auth') or {}
+    dmarc_failed = auth.get('dmarc') == 'fail'
     if is_bill_or_payment:
         auth_ok = bool(
             (auth.get('dkim') == 'pass' and auth.get('dmarc') == 'pass')
@@ -262,8 +263,11 @@ def _lowering_blockers(*, report: dict, sig: dict, verdict, payment: dict,
             or auth.get('local_mta_injected')
         )
     else:
-        auth_ok = bool(auth.get('dkim') == 'pass' or auth.get('dmarc') == 'pass'
-                       or auth.get('local_submission') or auth.get('local_mta_injected'))
+        auth_ok = bool(
+            (not dmarc_failed and (auth.get('dkim') == 'pass' or auth.get('dmarc') == 'pass'))
+            or auth.get('local_submission')
+            or auth.get('local_mta_injected')
+        )
     if review_trace.guard("sender_auth_unverified", not auth_ok):
         yield 'sender_auth_unverified', 'geen bevestigde DKIM/DMARC-authenticatie'
 

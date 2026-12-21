@@ -792,6 +792,19 @@ def apple_relay_line(signals: dict | None) -> str:
     return ""
 
 
+def dsn_report_line(signals: dict | None) -> str:
+    """Compact factual context for structurally verified RFC 3464 delivery-status bounces."""
+    if (signals or {}).get("structural_dsn") is True:
+        return (
+            "Afleverrapport (RFC 3464 DSN): dit is een structureel bezorgingsrapport "
+            "(multipart/report; report-type=delivery-status). Een eventueel bijgevoegd "
+            "teruggestuurd bericht (message/rfc822) kan backscatter/spam bevatten die niet "
+            "door deze mailserver is geschreven — beoordeel het buitenste bounce-bericht "
+            "afzonderlijk van de geciteerde teruggestuurde bijlage (geen automatische vrijspraak).\n"
+        )
+    return ""
+
+
 def _prompt_links(links: list[dict], count: int) -> str:
     return "\n".join(
         f"- {_sanitize_metadata_field(link['href'], 4096)} "
@@ -853,6 +866,7 @@ def build_prompt(facts: dict, auth: dict, signals: dict, body: str, links: list[
         brand_line = (f"Merkdomein: {brand_own} staat op de lijst van gecontroleerde "
                       "merk-domeinen (eigen domein van het merk, geen lookalike)\n")
     relay_line = apple_relay_line(signals)
+    dsn_line = dsn_report_line(signals)
     surprise_blk = (
         mailbox_surprise_line if mailbox_surprise_line.endswith("\n") else (mailbox_surprise_line + "\n")
     ) if mailbox_surprise_line else ""
@@ -871,6 +885,7 @@ def build_prompt(facts: dict, auth: dict, signals: dict, body: str, links: list[
         f"From-domain: {_sanitize_metadata_field(facts['registrable_domain'], 320)}\n"
         f"{brand_line}"
         f"{relay_line}"
+        f"{dsn_line}"
         f"Reply-To: {_sanitize_metadata_field(facts['reply_to'], 320) or '-'}\n"
         f"Return-Path-domain: {_sanitize_metadata_field(facts['return_path_domain'], 320) or '-'}\n"
         f"Datum: {_sanitize_metadata_field(facts.get('date'), 320) or '-'}\n"

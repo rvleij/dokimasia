@@ -156,7 +156,9 @@ def _has_impersonation_or_lookalike_guard(
     sig = signals if isinstance(signals, dict) else {}
     sig_codes = {str(c).strip().lower() for c in (sig.get("signal_codes") or ()) if c}
     sig_codes |= {str(c).strip().lower() for c in (signal_codes or ()) if c}
-    if "personal_display_impersonation" in sig_codes or "personal_domain_lookalike" in sig_codes:
+    if ("personal_display_impersonation" in sig_codes
+            or "personal_domain_lookalike" in sig_codes
+            or "lookalike_domain_soft" in sig_codes):
         return True
     ic = identity_ctx if isinstance(identity_ctx, dict) else {}
     return bool(ic.get("impersonation") or ic.get("domain_lookalike"))
@@ -516,6 +518,7 @@ class ToolBelt:
         max_tool_chars: int = DEFAULT_MAX_TOOL_CHARS,
         full_body_search: bool = True,
         readonly_imap: bool = False,
+        passive_intel_cache_only: bool = False,
     ) -> None:
         self.store = store
         self.box = box
@@ -528,6 +531,7 @@ class ToolBelt:
         }
         self.nonce = (str(nonce).strip() if nonce else "") or secrets.token_hex(6)
         self.passive_intel_fn = passive_intel_fn
+        self.passive_intel_cache_only = bool(passive_intel_cache_only)
         self.web_search_cfg = web_search_cfg
         self.web_verify_iban_fn = web_verify_iban_fn
         self.web_search_fn = web_search_fn
@@ -1053,14 +1057,24 @@ class ToolBelt:
         rel = ctx.get("relation") if isinstance(ctx.get("relation"), dict) else {}
         dom_rel = ctx.get("domain_relation") if isinstance(ctx.get("domain_relation"), dict) else {}
 
+        raw_accounts = pay.get("accounts") or ()
+        distinct_ibans = {
+            "".join(str(a.get("iban") or "").split()).upper()
+            for a in raw_accounts
+            if isinstance(a, dict) and str(a.get("iban") or "").strip()
+        }
         payment_summary = {
             "changed": bool(pay.get("changed")),
             "anchor_status": str(pay.get("anchor_status") or ""),
-            "accounts_n": len(pay.get("accounts") or ()),
+            "accounts_n": len(raw_accounts),
+            "distinct_accounts_n": len(distinct_ibans),
             "unknown_accounts_n": len(pay.get("unknown_accounts") or ()),
             "anchors_n": len(pay.get("anchors") or ()),
             "uncertain": bool(pay.get("uncertain")),
         }
+        pay_source = str(pay.get("source") or "").strip().lower()
+        if pay_source in ("received_body", "received_attachment", "received_mixed"):
+            payment_summary["source"] = pay_source
         relation_summary = {
             "kind": str(rel.get("kind") or ""),
             "kind_source": str(rel.get("kind_source") or ""),
@@ -1124,10 +1138,15 @@ class ToolBelt:
                 if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
             ]
             has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values())
+            accepts_cache_only = (
+                "cache_only" in sig.parameters
+                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            )
+            kwargs = {"cache_only": True} if (self.passive_intel_cache_only and accepts_cache_only) else {}
             if has_varargs or len(pos_params) >= 2:
-                res = fn(self.store, domain)
+                res = fn(self.store, domain, **kwargs)
             else:
-                res = fn(domain)
+                res = fn(domain, **kwargs)
         except (TypeError, ValueError):
             res = fn(self.store, domain)
 
@@ -1157,6 +1176,14 @@ class ToolBelt:
         ct_part = bundle.get("ct") if isinstance(bundle.get("ct"), dict) else {}
         rdap_young = bool(rdap_part.get("young") or bundle.get("rdap_young"))
         ct_young = bool(ct_part.get("ct_young") or ct_part.get("young") or bundle.get("ct_young"))
+        quota_exhausted = bool(
+            rdap_part.get("reason") in ("quota", "quota_exhausted")
+            or ct_part.get("reason") in ("quota", "quota_exhausted")
+        )
+        budget_conserved = bool(
+            rdap_part.get("reason") == "cache_only_budget_conserved"
+            or ct_part.get("reason") == "cache_only_budget_conserved"
+        )
 
         recorded = {
             "domain": dom,
@@ -1176,6 +1203,8 @@ class ToolBelt:
             "intel": bundle,
             "rdap_young": rdap_young,
             "ct_young": ct_young,
+            "quota_exhausted": quota_exhausted,
+            "budget_conserved": budget_conserved,
         }
         return payload, {"domain": dom}, 1
 
@@ -1559,14 +1588,19 @@ def upgrade_action(
         return (*LEVEL_ACTION_COLOUR[target_level], "review" if target_level == 1 else "suspicious")
     if target_level != 3:
         raise ValueError("invalid investigator upgrade level")
+    raw_codes = signals.get("signal_codes") if isinstance(signals, dict) else None
+    codes = ({c for c in raw_codes if isinstance(c, str)}
+             if isinstance(raw_codes, (list, tuple, set, frozenset)) else set())
+    if (isinstance(signals, dict) and signals.get("structural_dsn") is True
+            and signals.get("dsn_outer_clean") is True
+            and not (codes & policy.HIGH_CONFIDENCE_HARD_CODES or _exact_openphish_hit(pub_intel))
+            and not ("payment_iban_changed" in codes or (isinstance(payment, dict) and payment.get("changed") is True))):
+        return "flag_only", "red", "uncorroborated"
     if phase1_level == 2:
         return "move_review", "red", "prior_suspicious"
 
     if isinstance(signals, dict) and signals.get("upgrade_evidence_bound", True) is not True:
         return "flag_only", "red", "uncorroborated"
-    raw_codes = signals.get("signal_codes") if isinstance(signals, dict) else None
-    codes = ({c for c in raw_codes if isinstance(c, str)}
-             if isinstance(raw_codes, (list, tuple, set, frozenset)) else set())
     if codes & policy.HIGH_CONFIDENCE_HARD_CODES or _exact_openphish_hit(pub_intel):
         return "move_review", "red", "known_threat"
     # Payment deviation uses verified anchors. A bill warning alone may
@@ -1751,7 +1785,7 @@ def verify_evidence_contract(
     auth = sig.get("auth") if isinstance(sig.get("auth"), dict) else {}
     sig_codes = {str(c).strip().lower() for c in (sig.get("signal_codes") or ()) if c}
     has_impersonation_sig = "personal_display_impersonation" in sig_codes
-    has_lookalike_sig = "personal_domain_lookalike" in sig_codes
+    has_lookalike_sig = ("personal_domain_lookalike" in sig_codes or "lookalike_domain_soft" in sig_codes)
     sig_facts = sig.get("facts") if isinstance(sig.get("facts"), dict) else {}
     dom_rel = domain_relation if isinstance(domain_relation, dict) else {}
     dom_name = str(dom_rel.get("dom") or "").strip().lower()
@@ -1859,9 +1893,14 @@ def verify_evidence_contract(
 
     # Contract 1: Verified Sent solicitation proof from Python IMAP tool.
     sent_proof = ev.get("sent_solicitation_proof") is True
+    sent_auth_ok = bool(
+        (auth.get("dmarc") != "fail" and (auth.get("dkim") == "pass" or auth.get("dmarc") == "pass"))
+        or auth.get("local_submission")
+        or auth.get("local_mta_injected")
+    )
     sent_proof_ok = (
         sent_proof
-        and (auth.get("dkim") == "pass" or auth.get("dmarc") == "pass")
+        and sent_auth_ok
         and not bill_warning
         and not unreadable_payment_att
         and not asks.get("credentials")
@@ -2053,8 +2092,10 @@ def build_investigator_system_prompt(
         + "".join(extra_tools)
         + "\nIMPORTANT: `queryable_domains` in the Phase 1 dossier is ONLY the set of domains extracted from the email that tools are permitted to inspect — it is NOT a trust list or allowlist, and must NEVER be described as \"allowed\", \"whitelisted\", or \"trusted\" in your reasoning or summary.\n"
         + "If `link_host_cname_context` is present in the Phase 1 dossier, treat it as informational DNS context ONLY: any attacker can point a CNAME to an ESP, so CNAME data alone CANNOT override a hard rule floor.\n"
-        + "When personal_domain_lookalike is present in phase1_signal_codes, call get_passive_domain_intel on the sender's registrable_domain before issuing a final verdict.\n"
+        + "When personal_domain_lookalike or lookalike_domain_soft is present in phase1_signal_codes, call get_passive_domain_intel on the sender's registrable_domain before issuing a final verdict.\n"
+        + "If get_passive_domain_intel returns quota_exhausted: true or budget_conserved: true (reason 'quota' or 'cache_only_budget_conserved'), domain age is unknown only because the daily lookup budget was reached or conserved — treat it as missing data, NEVER as evidence of a young or suspicious domain, and do not penalize verdict confidence solely for budget limits.\n"
         + iban_verify_nudge
+        + "If `payment.accounts_n > 0` in the Phase 1 dossier or baseline summary, deterministic extraction found IBAN(s) in the email body or attachments (`payment.source`) even when `unverified_ibans` is omitted (e.g. when uncertain or website verification is disabled) — never claim no IBAN was found in that case.\n"
         + "Judge actual risk independently based on the evidence: return `verdict: \"safe\"` when the email is genuinely benign even if `phase1_floor` is `review` (with `phase1_hard: false`); deterministic downstream policy enforces any mandatory rule floors, so never hold a benign email at `review` solely because of a soft Phase 1 floor.\n"
         + "\nRespond with EXACTLY ONE raw JSON object per turn (no markdown code fences, no surrounding prose, never two JSON objects in one turn; escape all internal double quotes (\\\") inside string values or use single quotes inside prose) using one of these two schemas:\n"
         "Tool call:\n"
@@ -2111,6 +2152,24 @@ def build_investigator_initial_prompt(
         for a in (attachments or ())[:10]
     ) or "(none)"
 
+    raw_accounts = pay.get("accounts") or ()
+    distinct_ibans = {
+        "".join(str(item.get("iban") or "").split()).upper()
+        for item in raw_accounts
+        if isinstance(item, dict) and str(item.get("iban") or "").strip()
+    }
+    pay_meta: dict[str, Any] = {
+        "changed": bool(pay.get("changed")),
+        "anchor_status": pay.get("anchor_status", ""),
+        "accounts_n": len(raw_accounts),
+        "distinct_accounts_n": len(distinct_ibans),
+        "unknown_accounts_n": len(pay.get("unknown_accounts") or ()),
+        "uncertain": bool(pay.get("uncertain")),
+    }
+    pay_source = str(pay.get("source") or "").strip().lower()
+    if pay_source in ("received_body", "received_attachment", "received_mixed"):
+        pay_meta["source"] = pay_source
+
     meta_summary = {
         "from_addr": f.get("from_addr", ""),
         "from_domain": f.get("from_domain", ""),
@@ -2134,15 +2193,12 @@ def build_investigator_initial_prompt(
         "phase1_hits": list(sig.get("hits") or ())[:12],
         "asks_for": asks_true,
         "doubt_reasons": list(doubt_reasons or ()),
-        "payment": {
-            "changed": bool(pay.get("changed")),
-            "anchor_status": pay.get("anchor_status", ""),
-            "accounts_n": len(pay.get("accounts") or ()),
-            "unknown_accounts_n": len(pay.get("unknown_accounts") or ()),
-        },
+        "payment": pay_meta,
         "attachments_count": len(attachments or ()),
         "queryable_domains": sorted(allowed_domains or set())[:20],
     }
+    if sig.get("structural_dsn") is True:
+        meta_summary["structural_dsn"] = True
     if web_verify_enabled:
         unverified_ibans = _exposable_unverified_ibans(pay, signals=sig, identity_ctx=identity_ctx)
         if unverified_ibans:
@@ -2549,6 +2605,29 @@ def run_investigation(
                 merged_ctx.setdefault("sent_folder", str(folders_cfg.sent))
             if getattr(folders_cfg, "archive", ""):
                 merged_ctx.setdefault("archive_folder", str(folders_cfg.archive))
+        p1_level_now = int(getattr(decision, "level", 0) or 0)
+        p1_verdict_now = str(getattr(verdict_obj, "verdict", "") or "").strip().lower()
+        p1_sig_codes = {
+            str(c).strip().lower()
+            for c in ((signals or {}).get("signal_codes") or ())
+            if c
+        }
+        gate_set = {str(r).strip() for r in (doubt_reasons or ()) if str(r).strip()}
+        has_identity_or_brand_doubt = bool(
+            p1_sig_codes & {
+                "lookalike_domain", "lookalike_domain_soft", "personal_domain_lookalike",
+                "personal_display_impersonation", "brand_mismatch", "ai_brand_domain_mismatch",
+            }
+            or (isinstance(identity_ctx, dict) and (identity_ctx.get("impersonation") or identity_ctx.get("domain_lookalike")))
+        )
+        promo_only_gate = bool(
+            gate_set
+            and "ask_non_mature:paid_service" in gate_set
+            and gate_set <= {"phase1_review", "ask_non_mature:paid_service"}
+            and p1_verdict_now == "safe"
+            and not has_identity_or_brand_doubt
+        )
+        conserve_passive_quota = bool(p1_level_now >= 3 or promo_only_gate)
         belt = ToolBelt(
             store,
             box,
@@ -2563,6 +2642,7 @@ def run_investigation(
             a2a_query_fn=a2a_query_fn,
             full_body_search=full_body_search,
             readonly_imap=readonly_imap,
+            passive_intel_cache_only=conserve_passive_quota,
         )
     else:
         belt = tool_belt
