@@ -1766,10 +1766,13 @@ def upgrade_action(
         return "move_review", "red", "payment_change"
     # brand_mismatch is the deterministic display-name/domain comparison.
     # ai_brand_domain_mismatch is a separate model judgment.
+    # Deliberately softened high-FP heuristics (lookalike_domain_soft, opaque_click_wrapper)
+    # do NOT independently authorize a quarantine move; they remain inbox-flagged red unless
+    # corroborated by a hard/high-confidence signal.
     if codes & {"own_address_spoof", "brand_dmarc_fail", "brand_mismatch", "lookalike_domain",
-                "lookalike_domain_soft", "personal_display_impersonation", "personal_domain_lookalike"}:
+                "personal_display_impersonation", "personal_domain_lookalike"}:
         return "move_review", "red", "impersonation"
-    if codes & {"link_text_mismatch", "opaque_click_wrapper", "qr_lookalike_domain", "ocr_lookalike_domain"}:
+    if codes & {"link_text_mismatch", "qr_lookalike_domain", "ocr_lookalike_domain"}:
         return "move_review", "red", "deceptive_link"
     if ("freemail_reply_to" in codes and signals.get("independent_reply_redirect") is True
             and isinstance(asks, dict)
@@ -2262,9 +2265,15 @@ def verify_evidence_contract(
         rel_junk = int((relation or {}).get("in_junk") or 0)
         two_way_contact = bool(rel_out >= 1 and rel_in >= 1 and rel_junk == 0)
         dom_est_days_ctx = _domain_relation_established_days(dom_rel)
+        policy_preset, _ = _resolve_mailbox_profile(mailbox_profile)
+        dom_out_n = int(dom_rel.get("out_n") or 0)
         dom_span_or_two_way = bool(
-            (dom_est_days_ctx is not None and dom_est_days_ctx >= ESTABLISHED_DOMAIN_MIN_DAYS)
-            or int(dom_rel.get("out_n") or 0) >= 1
+            (
+                policy_preset != "strict_personal"
+                and dom_est_days_ctx is not None
+                and dom_est_days_ctx >= ESTABLISHED_DOMAIN_MIN_DAYS
+            )
+            or dom_out_n >= 1
         )
         established_org = bool(
             not is_freemail_or_shared
@@ -2274,7 +2283,6 @@ def verify_evidence_contract(
             and int(dom_rel.get("in_junk") or 0) == 0
             and dom_span_or_two_way
         )
-        policy_preset, _ = _resolve_mailbox_profile(mailbox_profile)
         aged_entry = _aged_domain_entry(ev, sender_reg) if (not is_freemail_or_shared and bool(sender_reg)) else None
         aged_business = bool(
             policy_preset != "strict_personal"
@@ -2700,6 +2708,75 @@ def _investigator_language_instruction(lang: str | None = None) -> str:
     return f"Write `summary` and `reasoning` in concise {name}; keep JSON keys and `verdict` tokens in English.\n"
 
 
+_NORM_KEY_RE = re.compile(r"^[A-Za-z0-9_:-]{1,32}$")
+
+
+def _compact_mailbox_norms(raw_profile: dict | None) -> dict[str, Any] | None:
+    """Distill 90-day measured mailbox norms into a compact, zero-PII summary for Stage-2 context."""
+    if not isinstance(raw_profile, dict):
+        return None
+    try:
+        total = int(raw_profile.get("total_mails") or 0)
+    except (TypeError, ValueError):
+        total = 0
+    if total < 5:
+        return None
+
+    out: dict[str, Any] = {
+        "window_days": max(1, int(raw_profile.get("window_days") or 90)),
+        "total_mails": total,
+    }
+    arch = str(raw_profile.get("derived_archetype") or "").strip()[:32]
+    if arch and _NORM_KEY_RE.match(arch):
+        out["derived_archetype"] = arch
+
+    for rate_key in ("cold_rate", "two_way_ratio", "user_initiation_rate"):
+        raw_val = raw_profile.get(rate_key)
+        if raw_val is not None and not isinstance(raw_val, bool):
+            try:
+                fval = float(raw_val)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(fval):
+                out[rate_key] = round(max(0.0, min(1.0, fval)), 3)
+
+    def _top_shares(mapping: Any, limit: int = 4) -> dict[str, float]:
+        if not isinstance(mapping, dict):
+            return {}
+        scored: list[tuple[float, str]] = []
+        for k, v in mapping.items():
+            sk = str(k or "").strip()[:32]
+            if not sk or not _NORM_KEY_RE.match(sk) or isinstance(v, bool):
+                continue
+            try:
+                fv = float(v)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(fv) and fv > 0:
+                scored.append((fv, sk))
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        return {sk: round(fv, 3) for fv, sk in scored[:limit]}
+
+    top_intents = _top_shares(raw_profile.get("intent_dist") or raw_profile.get("top_intents"))
+    if top_intents:
+        out["top_intents"] = top_intents
+    top_asks = _top_shares(raw_profile.get("ask_rate_by_type") or raw_profile.get("top_asks"))
+    if top_asks:
+        out["top_asks"] = top_asks
+    return out
+
+
+def _load_compact_mailbox_norms(store, mailbox: str) -> dict[str, Any] | None:
+    """Fail-open loader for compact 90-day measured mailbox norms."""
+    if store is None or not str(mailbox or "").strip():
+        return None
+    try:
+        from . import tone
+        return _compact_mailbox_norms(tone.load_mailbox_profile(store, str(mailbox)))
+    except Exception:
+        return None
+
+
 def build_investigator_initial_prompt(
     *,
     nonce: str,
@@ -2719,6 +2796,7 @@ def build_investigator_initial_prompt(
     web_verify_enabled: bool = False,
     identity_ctx: dict | None = None,
     mailbox_profile: Any = None,
+    mailbox_norms: dict[str, Any] | None = None,
 ) -> str:
     """Build compact initial investigation dossier with nonce-framed untrusted body."""
     f = facts or {}
@@ -2788,13 +2866,16 @@ def build_investigator_initial_prompt(
         classify._sanitize_metadata_field(role_desc, config.MAX_ROLE_DESCRIPTION_CHARS)
         if role_desc else ""
     )
-    if preset != "balanced" or clean_desc:
+    compact_norms = _compact_mailbox_norms(mailbox_norms)
+    if preset != "balanced" or clean_desc or compact_norms:
         mp_summary: dict[str, Any] = {
             "policy_preset": preset,
             "context_only": True,
         }
         if clean_desc:
             mp_summary["role_description"] = clean_desc
+        if compact_norms:
+            mp_summary["measured_norms"] = compact_norms
         meta_summary["mailbox_profile"] = mp_summary
     if sig.get("structural_dsn") is True:
         meta_summary["structural_dsn"] = True
@@ -3143,12 +3224,19 @@ def run_investigation(
     ocr_excerpt: str = "",
     mailbox_profile: Any = None,
     required_investigation: bool = False,
+    mailbox_norms: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run the bounded multi-step investigator loop and apply `verify_evidence_contract`."""
     t0 = time.monotonic()
     llm_cfg = config.effective_investigator_llm(cfg)
     inv_cfg = getattr(cfg, "investigator_llm", None) or config.InvestigatorLlmCfg()
     eff_mailbox_profile = mailbox_profile if mailbox_profile is not None else getattr(cfg, "mailbox_profile", None)
+    eff_mailbox_name = mailbox or getattr(getattr(cfg, "imap", None), "mailbox", "")
+    eff_mailbox_norms = (
+        mailbox_norms
+        if mailbox_norms is not None
+        else _load_compact_mailbox_norms(store, eff_mailbox_name)
+    )
 
     eff_max_steps = max(
         1,
@@ -3278,6 +3366,7 @@ def run_investigation(
         web_verify_enabled=web_verify_enabled,
         identity_ctx=identity_ctx,
         mailbox_profile=eff_mailbox_profile,
+        mailbox_norms=eff_mailbox_norms,
     )
 
     messages: list[dict[str, str]] = [

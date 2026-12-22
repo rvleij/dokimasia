@@ -547,7 +547,7 @@ def assess_contact(*, signals: dict, verdict, body: str, links, attachments,
                    personal_score: int, facts: dict | None = None,
                    payment: dict | None = None, relation: dict | None = None,
                    domain_relation: dict | None = None, brand_verified: bool = False,
-                   link_history=None) -> dict:
+                   link_history=None, mailbox_profile=None) -> dict:
     """Classify the ask; novelty weights are context, never severity floors.
 
     Two asks are counted here that the tier-3 path used to miss:
@@ -611,6 +611,28 @@ def assess_contact(*, signals: dict, verdict, body: str, links, attachments,
         routine_paid_service = True
         trace.check("routine_offer", "suppressed", "routine_newsletter")
         intent.remove('paid_service')
+    in_n, out_n, in_junk = _relation_counts(relation)
+    _raw_preset = (
+        mailbox_profile.get('policy_preset')
+        if isinstance(mailbox_profile, dict)
+        else getattr(mailbox_profile, 'policy_preset', None)
+    )
+    policy_preset = str(_raw_preset or 'balanced').strip().lower()
+    dom_in_junk = int((domain_relation or {}).get('in_junk') or 0) if isinstance(domain_relation, dict) else 0
+    if (
+        policy_preset == 'inbound_support'
+        and intent == ['third_party_referral']
+        and verdict.verdict == 'safe'
+        and float(verdict.confidence or 0.0) >= 0.90
+        and not signals.get('hard')
+        and not signals.get('hard_hits')
+        and not pay.get('changed')
+        and not pay.get('accounts')
+        and in_junk == 0
+        and dom_in_junk == 0
+    ):
+        trace.check("routine_offer", "suppressed", "inbound_support_referral")
+        intent.remove('third_party_referral')
     severer = [key for key in intent if key not in ('paid_service', 'third_party_referral', 'off_channel')]
     first = bool(signals.get('new_sender'))
     low_confidence = verdict.confidence < .60
@@ -679,7 +701,6 @@ def assess_contact(*, signals: dict, verdict, body: str, links, attachments,
     is_trusted = bool(trusted_override or signals.get('trusted_bill'))
     trace.check("contact_trust", "triggered" if is_trusted else "no_match",
                 "human_trusted" if trusted_override else "trusted_biller" if is_trusted else "not_trusted")
-    in_n, out_n, in_junk = _relation_counts(relation)
     hist_in = int(signals.get('history_hits') or 0)
     hist_out = int(signals.get('sent_to') or 0)
     from .baseline import is_shared_sender_domain

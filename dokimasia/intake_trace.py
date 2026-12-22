@@ -34,6 +34,7 @@ REASONS = frozenset({
     "feedback_mismatch", "new_indicators", "learned_spam", "learned_shape",
     "alternative_only", "independent_warning", "no_other_floor", "benign_shape",
     "shape_unverified", "trusted_biller", "routine_billing", "routine_newsletter",
+    "inbound_support_referral",
     "sensitive_request", "paid_service", "referral", "off_channel", "freemail_claim",
     "brand_conflict", "repeat_campaign", "model_uncertain", "no_contact_evidence",
     "contact_evidence", "novelty_only", "no_warning", "rule_floor", "model_verdict",

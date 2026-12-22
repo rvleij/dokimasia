@@ -663,6 +663,7 @@ STRINGS = {
         "trusted_biller": "Vertrauenswürdiger Rechnungssteller",
         "routine_billing": "Routinemäßige Abrechnung",
         "routine_newsletter": "Regelmäßiger Newsletter",
+        "inbound_support_referral": "Reguläre Support-Weiterleitung",
         "sensitive_request": "Sensible Anfrage",
         "paid_service": "Kostenpflichtiger Dienst",
         "referral": "Empfehlung",

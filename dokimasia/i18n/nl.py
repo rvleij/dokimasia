@@ -663,6 +663,7 @@ STRINGS = {
         "trusted_biller": "Vertrouwde factuurafzender",
         "routine_billing": "Routinematige facturering",
         "routine_newsletter": "Reguliere nieuwsbrief",
+        "inbound_support_referral": "Reguliere support-doorverwijzing",
         "sensitive_request": "Gevoelig verzoek",
         "paid_service": "Betaalde dienst",
         "referral": "Verwijzing",

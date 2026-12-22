@@ -663,6 +663,7 @@ STRINGS = {
         "trusted_biller": "Trusted biller",
         "routine_billing": "Routine billing",
         "routine_newsletter": "Routine newsletter",
+        "inbound_support_referral": "Routine support referral",
         "sensitive_request": "Sensitive request",
         "paid_service": "Paid service",
         "referral": "Referral",

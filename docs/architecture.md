@@ -89,19 +89,25 @@ On first start, Dokimasia anchors immediately at the newest inbox message so arr
 For each arriving message, Stage 1 gathers structured context in a single pass:
 
 1. **Authenticated self-mail skip:** Internal system or monitoring addresses configured to skip review are bypassed **only** when your receiving mail server recorded authenticated submission — never based on the visible sender header alone.
-2. **Layered Security Signals (Hard Invariants vs. Soft Context vs. Observations):**
-   - **Hard safety invariants (always non-overridable):** Failed brand authentication, own-address spoofing, confirmed threat-feed hits (OpenPhish, VirusTotal), active-content attachments (such as PDF scripts, SVG scripts, or Office remote templates), prompt-injection attempts and deceptive bidirectional text overrides, punycode spoofing, high-confidence lookalike domains, conflicting link-text mismatches, and changed bank account numbers.
-   - **Soft warning cues (passed to AI and verified by the Investigator):** Authenticated personal lookalike or display-name collisions, isolated cousin domains, opaque first-party marketing click wrappers, and first-time bank account numbers that need context verification.
-   - **Background observations (shared with AI without forcing a standalone warning):** Subtle writing-style or infrastructure shifts, non-malicious hidden HTML formatting, ordinary external links recovered from images or PDFs, and routine cloud-document links from established contacts.
+2. **Layered Security Signals (Signal Behavior Matrix):**
+   Dokimasia separates signals into four clear tiers so deterministic checks protect high-consequence boundaries without turning into a rigid spam filter:
+
+   | Signal tier | Examples | Floor / immediate alert | Triggers Investigator | Auto-clearable by Investigator | Can independently move to quarantine | Defers baseline learning |
+   |---|---|---|---|---|---|---|
+   | **Hard safety invariants** | Failed brand authentication, own-address spoofing, confirmed threat-feed hits (OpenPhish, VirusTotal), active-content attachments (PDF scripts, SVG scripts, Office remote templates), prompt-injection or deceptive bidirectional text overrides, punycode spoofing, high-confidence lookalike domains, conflicting link-text mismatches, changed bank account numbers | Non-overridable warning or immediate protection | Yes (confirm / audit only) | **Never** | Yes (when corroborating phishing) | Yes |
+   | **Soft warnings** | Authenticated personal display-name or domain collisions, isolated cousin domains, opaque first-party marketing click wrappers, first-time payment IBANs, unverified sensitive asks, Stage-1 model-only suspicions | Review (or held quietly pending investigation) | **Required** | Yes, with affirmative tool grounding and zero safety/compound blockers | Only genuine impersonation/deceptive signals — **not** isolated cousin domains or opaque first-party click wrappers | Yes (until cleared or human-approved) |
+   | **Observations triggering investigation** | Subtle sender writing-style or infrastructure shifts, thread participant or topic pivots, buried flood alerts, ambiguous first-time invoices | Safe (stays quiet while pending) | **Required** | Clears quietly if confirmed safe; falls back to human review on error or timeout | No (inbox warning only unless paired with independent threat proof) | Yes (until investigation completes cleanly) |
+   | **Intentional Stage-1 advisory observations** | Ordinary non-malicious hidden HTML formatting, ordinary external links inside PDFs from established two-way contacts, non-lookalike links extracted from images via OCR, routine cloud-document links from established contacts | Safe (context shared with AI only) | Optional (not required on its own) | Not needed (stays quiet unless another signal fires) | No | No |
+
    - **Full parity without Rspamd:** Mailboxes on Gmail, Fastmail, or generic IMAP servers without Rspamd headers receive the same deterministic verification and two-way correspondence protections as self-hosted Mailcow/Rspamd servers.
 3. **Behavioral, Identity, Style, Flood & Mailbox Role Context:**
    - Tracks per-mailbox contact relationships (including 180-day `Sent` reciprocity), 90-day decaying sender style and organization norms, conversation thread history, email-bombing flood activity, and auto-learned mailbox traffic patterns.
    - Supports an optional per-mailbox `[mailbox_profile]` with a short plain-language `role_description` and one of four policy presets:
      - `balanced` *(default)* — general personal or mixed inbox.
-     - `strict_personal` — personal mailbox that requires prior correspondence before automatically recording a first-time business IBAN.
+     - `strict_personal` — personal mailbox that requires genuine prior outbound correspondence (not merely inbound messages over time) or independent confirmation before automatically observing a first-time business IBAN.
      - `business_ap` — billing or accounts-payable mailbox that routinely receives authenticated first-time supplier invoices.
-     - `inbound_support` — customer support or helpdesk mailbox that routinely receives cold external inquiries and referrals (while keeping all credential, payment, personal-data, and hard security checks fully active).
-   - **Anti-poisoning & closed-loop learning:** Sender style, infrastructure, and thread baselines remain read-only during screening and update only after an authenticated message passes cleanly as safe (or after an investigation clears it or you approve it in the portal).
+     - `inbound_support` — customer support or helpdesk mailbox that routinely receives cold external inquiries and referrals (suppressing referral-only noise on clean, high-confidence safe mail while keeping all credential, payment, personal-data, and hard security checks fully active).
+   - **Anti-poisoning & closed-loop learning:** Sender style, infrastructure, contact identity, and thread baselines remain read-only while any mandatory investigation is pending and update only after a message finishes cleanly as safe (or after you approve it in the portal).
 4. **Optional Offline Attachment Sandbox & Offline OCR:**
    - Separates harmless viewer settings and structured e-invoice XML (ZUGFeRD/Factur-X) from active scripts or launch actions, extracts PDF text, QR codes, and link annotations, decodes image QR codes, runs offline Tesseract OCR (`eng`/`nld`/`deu`) on images and scanned PDFs, and checks SVG, calendar, and Office attachments inside a networkless container without persisting raw OCR text.
 5. **Fast AI Triage & Immediate Protection:**
@@ -114,6 +120,7 @@ Dokimasia uses a **single unified investigation pipeline** (legacy inline second
 
 Messages matching the **Doubt Gate** (~5–15% of traffic: soft warnings, low-confidence safe ratings, initial model-only suspicions, subtle behavioral drift, first-time sensitive requests, thread pivots, buried flood alerts, or first-time payment IBANs) are queued for the background Investigator:
 
+- Starts with a compact initial dossier that includes both the operator-defined mailbox role profile and privacy-safe 90-day measured mailbox norms (traffic archetype, cold-sender share, two-way ratio, and top request types — never raw mail or contact addresses).
 - Runs in a bounded background worker (default up to 8 steps / 300 seconds) using `[investigator_llm]` (inheriting from `[llm]` when omitted, with automatic truncation recovery and JSON repair retries).
 - **9 read-only tools:**
   - **Mailbox context (4 tools):** thread history, sender history, colleague/organization history, and bounded full-body search across `INBOX`, `Archive`, and `Sent` (wrapped in randomized untrusted delimiters, excluding drafts and skipping `Trash`/`Junk`).
@@ -121,20 +128,21 @@ Messages matching the **Doubt Gate** (~5–15% of traffic: soft warnings, low-co
   - **Passive domain posture (1 tool):** cached domain registration age, DNS mail records and CNAME chains, and Certificate Transparency history across sender, link, QR, cloud, and OCR-extracted domains.
   - **Opt-in web verification (2 tools):** search queries and hardened HTTPS IBAN lookup directly against the authenticated sender's official website (never following email links).
   - **Opt-in A2A agents (1 tool):** standard JSON-RPC 2.0 queries to your self-hosted personal AI assistant or external specialist agent (strictly advisory — see [**A2A Personal & Specialist Agents**](a2a-agents.md)).
-- **Universal Safety Seatbelt & Outcome Enforcement:**
-  - Every Investigator conclusion passes through a deterministic safety check before touching your mailbox.
+- **Universal Safety Seatbelt, Grounding & Delayed-Clear Protection:**
+  - Every Investigator conclusion passes through a single deterministic safety evaluation before touching your mailbox — no proof path can bypass a mandatory safety invariant or compound risk veto.
   - **Non-overridable hard safeguards:** Hard security signals, Stage-1 phishing verdicts, newly registered domains, threat-intel hits, confirmed spam history, incomplete inspections, and **changed IBANs** can never be cleared automatically.
-  - **Compound risk checks:** A webmail reply redirect paired with a sensitive request, an off-channel move paired with a sensitive request, or an unauthenticated payment demand always stays held for human review.
-  - **Grounded AI clearing:** When zero hard safeguards and zero compound risk checks fire, and the Investigator returns `safe` with at least 85% confidence after verifying context with its read-only tools, Dokimasia quietly clears soft warnings — including initial model-only suspicions — and records the full reasoning trace in **Investigations**.
+  - **Compound risk checks:** A webmail or unexpected external reply redirect paired with a sensitive request, an off-channel move paired with a sensitive request, or an unauthenticated payment demand always stays held for human review.
+  - **Meaningful tool grounding:** Missing, failed, unavailable, or empty lookups never count as affirmative proof. Grounded clearing requires at least one relevant, affirmative evidence result alongside `safe` at 85% confidence or higher.
+  - **Protecting newer warnings and human choices:** Before any delayed clearance removes an earlier inbox warning, Dokimasia re-verifies the exact mailbox, folder, message identity, Dokimasia flag ownership, and checks that no human decision or stronger warning has superseded it; cleared cases also reconcile open Decision Cards and suppress undelivered notifications while preserving audit history.
 
-### Context-Aware Smart IBAN Handling
+### Context-Aware Smart IBAN Handling & Account Lifecycle
 
-Instead of interrupting users on every bank account number that appears in mail, Dokimasia distinguishes four situations:
+Instead of interrupting users on every bank account number that appears in mail, Dokimasia separates **four explicit account states** (`unknown`, `observed`, `verified`, and `revoked`) and handles four practical situations:
 
-1. **Passive or footer IBANs:** Account numbers sitting in newsletters, promotional footers, legal signatures, or automatic-debit confirmations (with no payment request) do not trigger warnings or holds.
-2. **Changed IBANs:** If a sender or domain already has a verified or recorded baseline account number and a *different* IBAN appears, Dokimasia always blocks auto-clearing and raises an immediate warning.
-3. **Logical first-time payment IBANs:** When a genuine first-time invoice arrives — for example after an ongoing conversation with a contractor, or from an authenticated, established business domain — the Investigator verifies the sender, thread, and domain history. If all safety checks pass (passing DKIM and DMARC, non-young domain, zero risk signals, single valid account number, and positive conversation or business corroboration), Dokimasia clears the message quietly and records that account number as a locked first baseline (visible in **Investigations** with one-click *Verify* or *Revoke* controls). Under `strict_personal`, cold first-time business domains still require prior correspondence before auto-recording.
-4. **Unexpected or uncorroborated first-time IBANs:** Cold payment demands, unauthenticated invoices, young domains, impersonation cues, or illogical payment shifts stay flagged for human review and are never saved as a baseline.
+1. **Passive or footer IBANs:** Account numbers sitting in newsletters, promotional footers, legal signatures, or automatic-debit confirmations (only when payment classification evidence is explicitly complete and no payment is requested) do not trigger warnings or holds.
+2. **Changed IBANs:** If a sender or domain already has an **observed** or **verified** baseline account number and a *different* IBAN appears, Dokimasia always blocks auto-clearing and raises an immediate warning. An observed account can never overwrite a verified account, and a revoked account can never silently clear or re-promote itself.
+3. **Logical first-time and repeat observed invoices:** When a genuine first-time invoice arrives — for example after an ongoing conversation with a contractor, or from an authenticated, established business domain — the Investigator verifies the sender, thread, and domain history. If all safety checks pass (complete payment inspection, passing DKIM and DMARC, non-young domain, zero risk signals, single valid unquoted account number, and positive conversation or business corroboration), Dokimasia clears the message quietly and records the account in the **observed** state. Repeat invoices matching that same observed account continue clearing quietly while staying **observed** — repeated appearances never auto-promote an observed account into independently **verified** status. Every observed account appears in **Investigations** with one-click *Verify* (promotes to `verified`) and *Revoke* (marks `revoked`) controls. Under `strict_personal`, cold or inbound-only business domains wait for genuine prior outbound correspondence or explicit confirmation before auto-observing.
+4. **Unexpected, incomplete, or uncorroborated payment demands:** Cold payment demands, unauthenticated invoices, truncated body or unreadable attachment inspections, quoted/conflicting account numbers, young domains, impersonation cues, or illogical payment shifts stay flagged for human review and are never saved as a baseline.
 
 ### Investigator upgrades
 
@@ -148,7 +156,7 @@ When the Investigator reports a higher risk with at least 75% confidence, the de
 | Safe or review | Phishing with independent support | Red phishing flag and quarantine |
 | Suspicious | Phishing | Red phishing flag and quarantine |
 
-Independent support includes a known threat, a changed verified payment account, a deterministic impersonation or deceptive-link rule, or a request for credentials or personal data paired with a single unambiguous reply redirect from a non-shared domain to an unrelated public webmail provider. A brand comparison against configured domains can support a move; a model's brand opinion, missing authentication, lookup quota failure, or request label alone cannot.
+Independent support includes a known threat, a changed verified payment account, a high-confidence deterministic impersonation or deceptive-link rule, or a request for credentials or personal data paired with a single unambiguous reply redirect from a non-shared domain to an unrelated public webmail provider. A brand comparison against configured domains can support a move; deliberately softened heuristics (such as isolated cousin-domain similarity or uncataloged first-party marketing click wrappers), a model's brand opinion, missing authentication, lookup quota failure, or a request label alone remain inbox-flagged red rather than independently authorizing a quarantine move.
 
 The mailbox writer rechecks queued move requests before acting. Actual moves require move mode, an unread message, matching message identity, ownership of any prior flag, and verified copy-then-expunge safeguards.
 

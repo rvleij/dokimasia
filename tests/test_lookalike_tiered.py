@@ -189,11 +189,11 @@ class LookalikeTwoTierTests(unittest.TestCase):
             [],
         )
 
-        # 6. Investigator upgrade_action treats lookalike_domain_soft as impersonation corroboration
+        # 6. Isolated lookalike_domain_soft stays inbox-flagged red (never independently moves to quarantine)
         up_action, up_colour, up_basis = investigator.upgrade_action(
             1, 3, signals=base_sig, payment={},
         )
-        self.assertEqual((up_action, up_colour, up_basis), ("move_review", "red", "impersonation"))
+        self.assertEqual((up_action, up_colour, up_basis), ("flag_only", "red", "uncorroborated"))
 
     def test_single_letter_hyphenated_brand_spoofs_and_dist1_after_dist2_stay_hard(self):
         brands = {**BRANDS, "PayPal": ("paypal.com",)}
