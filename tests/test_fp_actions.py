@@ -37,7 +37,7 @@ class WriterEffects(unittest.TestCase):
     def test_writer_effects(self):
         for name, effect in {
             "owned": "warning_removed", "read": "warning_removed", "legacy": "warning_removed",
-            "held": "warning_held", "disabled": "checked_disabled", "observe": "observe_only",
+            "held": "warning_held", "disabled": "warning_removed", "observe": "observe_only",
             "dark": "dark_mode", "offline": "mailbox_unavailable", "human": "human_flag_preserved",
             "human-checked": "ownership_unproven", "ledger": "warning_removed",
             "no-ledger": "ownership_unproven", "wrong-id": "identity_mismatch",
@@ -48,6 +48,8 @@ class WriterEffects(unittest.TestCase):
                 self.assertIn(effect, effects)
                 self.assertEqual("warning_removed" in effects, effect == "warning_removed")
                 self.assertEqual("checked_applied" in effects, name in {"owned", "read", "legacy", "held"})
+                if name == "disabled":
+                    self.assertIn("checked_disabled", effects)
         self.assertIn("profile_restricted", self.apply("owned", block="profile_card_only"))
         self.assertEqual(self.apply("owned", outcome="iban_verified_clear"), {"warning_removed", "checked_applied"})
 

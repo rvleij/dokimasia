@@ -54,18 +54,32 @@ class _FakePgCursor:
             self._row = (self.state["has_passive_quota"],)
         elif "to_regclass('dokimasia.rdap_cache')" in q:
             self._row = (self.state["has_rdap_cache"],)
+        elif "information_schema.columns" in q and "passive_domain_cache" in q and "has_bimi" in str(params):
+            self._row = (self.state.get("has_bimi_cols", True),)
         elif q.startswith("SELECT has_mx, mx_hosts") and "dokimasia.passive_domain_cache" in q:
             dom = params[0]
             self._row = self.state["passive_cache"].get(dom)
         elif q.startswith("INSERT INTO dokimasia.passive_domain_cache"):
-            (
-                dom, has_mx, mx_hosts, has_spf, spf_policy,
-                has_dmarc, dmarc_policy, ct_first_seen, ct_age_days, ct_status, checked_at,
-            ) = params
-            self.state["passive_cache"][dom] = (
-                has_mx, list(mx_hosts), has_spf, spf_policy,
-                has_dmarc, dmarc_policy, ct_first_seen, ct_age_days, ct_status, checked_at,
-            )
+            if len(params) == 13:
+                (
+                    dom, has_mx, mx_hosts, has_spf, spf_policy,
+                    has_dmarc, dmarc_policy, has_bimi, bimi_has_vmc,
+                    ct_first_seen, ct_age_days, ct_status, checked_at,
+                ) = params
+                self.state["passive_cache"][dom] = (
+                    has_mx, list(mx_hosts), has_spf, spf_policy,
+                    has_dmarc, dmarc_policy, has_bimi, bimi_has_vmc,
+                    ct_first_seen, ct_age_days, ct_status, checked_at,
+                )
+            else:
+                (
+                    dom, has_mx, mx_hosts, has_spf, spf_policy,
+                    has_dmarc, dmarc_policy, ct_first_seen, ct_age_days, ct_status, checked_at,
+                ) = params
+                self.state["passive_cache"][dom] = (
+                    has_mx, list(mx_hosts), has_spf, spf_policy,
+                    has_dmarc, dmarc_policy, ct_first_seen, ct_age_days, ct_status, checked_at,
+                )
             self._row = None
         elif "clock_timestamp() AT TIME ZONE" in q:
             self._row = (self.state["day"],)
@@ -528,17 +542,19 @@ class LookupDomainBundleTests(unittest.TestCase):
                 return ["10 mx1.example.org."]
             if name == "_dmarc.example.org":
                 return ["v=DMARC1; p=reject"]
+            if name == "default._bimi.example.org":
+                return []
             return ["v=spf1 -all"]
 
         def ct_t(url: str, timeout: float):
             counts["ct"] += 1
             return 200, json.dumps([{"not_before": "2026-11-20T00:00:00"}]).encode()
 
-        # First call -> cold miss, queries DNS (3 queries) + CT (1 query), writes cache, increments quota
+        # First call -> cold miss, queries DNS (4 queries incl. advisory BIMI) + CT (1 query), writes cache, increments quota
         b1 = pi.lookup_domain_bundle(store, "example.org", dns_query=dns_q, ct_transport=ct_t, now=now)
         self.assertTrue(b1["public"])
         self.assertFalse(b1["cached"])
-        self.assertEqual(counts["dns"], 3)
+        self.assertEqual(counts["dns"], 4)
         self.assertEqual(counts["ct"], 1)
         self.assertTrue(b1["dns"]["has_mx"])
         self.assertEqual(b1["dns"]["mx_hosts"], ["mx1.example.org"])
@@ -556,7 +572,7 @@ class LookupDomainBundleTests(unittest.TestCase):
             store, "example.org", dns_query=dns_q, ct_transport=ct_t, now=now + timedelta(days=3)
         )
         self.assertTrue(b2["cached"])
-        self.assertEqual(counts["dns"], 3)
+        self.assertEqual(counts["dns"], 4)
         self.assertEqual(counts["ct"], 1)
         self.assertEqual(b2["ct"]["ct_age_days"], 8)
         self.assertTrue(b2["ct"]["ct_young"])
@@ -567,7 +583,7 @@ class LookupDomainBundleTests(unittest.TestCase):
             store, "example.org", dns_query=dns_q, ct_transport=ct_t, now=now + timedelta(days=8)
         )
         self.assertFalse(b3["cached"])
-        self.assertEqual(counts["dns"], 6)
+        self.assertEqual(counts["dns"], 8)
         self.assertEqual(counts["ct"], 2)
         self.assertEqual(b3["ct"]["ct_age_days"], 13)
 
@@ -643,7 +659,7 @@ class LookupDomainBundleTests(unittest.TestCase):
         now = datetime(2026, 11, 25, 12, 0, tzinfo=timezone.utc)
         store = _FakePgStore(has_rdap_cache=True)
 
-        # .nl RDAP omits registration event under GDPR -> rdap returns not_found / young=False
+        # .nl RDAP omits registration event under GDPR -> rdap returns registered_no_age / young=False
         rdap_nl_gdpr = json.dumps({"ldhName": "fresh-domain.nl", "events": []}).encode()
         ct_5d = json.dumps([{"not_before": "2026-11-20T10:00:00Z"}]).encode()
 
@@ -651,6 +667,8 @@ class LookupDomainBundleTests(unittest.TestCase):
             if qtype == "MX":
                 return ["10 mail.fresh-domain.nl."]
             if name == "_dmarc.fresh-domain.nl":
+                return []
+            if name == "default._bimi.fresh-domain.nl":
                 return []
             return ["v=spf1 ~all"]
 
@@ -663,7 +681,7 @@ class LookupDomainBundleTests(unittest.TestCase):
             now=now,
         )
         self.assertTrue(res["public"])
-        self.assertEqual(res["rdap"]["status"], "not_found")
+        self.assertEqual(res["rdap"]["status"], "registered_no_age")
         self.assertFalse(res["rdap"]["young"])
         self.assertEqual(res["ct"]["ct_status"], "ok")
         self.assertEqual(res["ct"]["ct_age_days"], 5)
@@ -704,6 +722,40 @@ class LookupDomainBundleTests(unittest.TestCase):
         self.assertTrue(res_stub["ct"]["ct_young"])
         self.assertTrue(res_stub["young_domain"])
         self.assertEqual(res_stub["vt"]["malicious"], 1)
+
+    def test_pre_014_passive_domain_cache_without_bimi_columns_degrades_cleanly(self):
+        now = datetime(2026, 11, 25, 12, 0, tzinfo=timezone.utc)
+        pg_pre_014 = _FakePgStore()
+        pg_pre_014.state["has_bimi_cols"] = False
+
+        def dns_q(name: str, qtype: str, timeout: float):
+            if qtype == "MX":
+                return ["10 mx.pre014.org"]
+            if name.startswith("_dmarc."):
+                return ["v=DMARC1; p=reject"]
+            if name.startswith("default._bimi."):
+                return ["v=BIMI1; l=https://pre014.org/logo.svg; a=https://pre014.org/vmc.pem"]
+            return ["v=spf1 -all"]
+
+        res1 = pi.lookup_domain_bundle(
+            pg_pre_014,
+            "pre014.org",
+            dns_query=dns_q,
+            ct_transport=lambda u, t: (200, b'[{"not_before":"2020-01-01T00:00:00Z"}]'),
+            now=now,
+        )
+        self.assertTrue(res1["dns"]["has_bimi"])
+        self.assertTrue(res1["dns"]["bimi_has_vmc"])
+        # Stored row uses legacy 10-column cache tuple without BIMI columns.
+        self.assertEqual(len(pg_pre_014.state["passive_cache"]["pre014.org"]), 10)
+        res2 = pi.lookup_domain_bundle(
+            pg_pre_014,
+            "pre014.org",
+            now=now + timedelta(hours=1),
+        )
+        self.assertTrue(res2["cached"])
+        self.assertFalse(res2["dns"]["has_bimi"])
+        self.assertFalse(res2["dns"]["bimi_has_vmc"])
 
 
 if __name__ == "__main__":

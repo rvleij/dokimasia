@@ -52,6 +52,32 @@ ALLOWED_KINDS = ('pdf', 'docx', 'xlsx', 'pptx', 'png', 'jpeg', 'svg', 'ics')
 V2_KINDS = {kind.upper().encode('ascii'): kind.encode('ascii') for kind in ALLOWED_KINDS}
 OCR_FAILURES = ('timeout', 'cpu_limit', 'rc_nonzero', 'no_binary', 'oversized', 'render_err')
 
+# Canonical pure attachment-coverage classification shared by extractor, Stage 1,
+# Stage 2, and diagnostics (zero imports from features.py to keep EXTRACTOR_FILES self-contained).
+RISKY_EXTENSIONS = frozenset({
+    'html', 'htm', 'js', 'mjs', 'iso', 'img', 'hta', 'scr', 'lnk', 'vbs', 'exe', 'jar',
+})
+BENIGN_UNSUPPORTED_BUCKETS = frozenset({'signature', 'image', 'audio_video', 'text', 'other'})
+BLOCKING_UNSUPPORTED_BUCKETS = frozenset({'archive', 'office', 'message', 'risky'})
+UNSUPPORTED_BUCKETS = BENIGN_UNSUPPORTED_BUCKETS | BLOCKING_UNSUPPORTED_BUCKETS
+
+
+def is_blocking_coverage_entry(entry: object) -> bool:
+    """Return True when an attachment_coverage entry must block payment/lowering checks."""
+    if not isinstance(entry, dict):
+        return False
+    status = str(entry.get('status') or '').strip()
+    if status == 'ok':
+        return False
+    if status == 'unsupported':
+        return str(entry.get('mime_bucket') or '').strip() not in BENIGN_UNSUPPORTED_BUCKETS
+    return True
+
+
+def has_blocking_coverage_gap(coverage) -> bool:
+    """Return True if any entry in attachment_coverage represents a blocking gap."""
+    return any(is_blocking_coverage_entry(r) for r in (coverage or ()))
+
 
 _RESULT_FIELDS = {
     'status', 'text', 'qr_hosts', 'link_hosts', 'active_reasons', 'ocr_text', 'ocr_hosts', 'ocr_used', 'ocr_timed_out'

@@ -900,7 +900,7 @@ def fetch_org_peer_history(
     """Fetch history with other addresses at the same non-shared organisation domain."""
     budget = budget or ContextBudget()
     dom = (registrable_domain or "").strip().lower().rstrip(".")
-    if limit <= 0 or not dom or baseline.is_shared_sender_domain(dom):
+    if limit <= 0 or not dom or baseline.is_shared_mailbox_domain(dom):
         return []
     if box is None or getattr(box, "conn", None) is None:
         return []
@@ -1116,8 +1116,8 @@ def _compute_sent_solicitation_proof(
         reg_dom = features.registrable_domain(from_dom)
     allow_domain_match = (
         bool(reg_dom)
-        and not baseline.is_shared_sender_domain(reg_dom)
-        and not baseline.is_shared_sender_domain(from_dom or reg_dom)
+        and not baseline.is_shared_mailbox_domain(reg_dom)
+        and not baseline.is_shared_mailbox_domain(from_dom or reg_dom)
     )
 
     if not from_addr and not allow_domain_match:
@@ -1318,7 +1318,7 @@ def gather_doubt_context(
 
             # 3. Organisation peer history
             rem = total_cap - len(thread_messages) - len(sender_messages)
-            if rem > 0 and reg_dom and not baseline.is_shared_sender_domain(reg_dom):
+            if rem > 0 and reg_dom and not baseline.is_shared_mailbox_domain(reg_dom):
                 if _deadline_exceeded(deadline):
                     truncated = True
                 else:

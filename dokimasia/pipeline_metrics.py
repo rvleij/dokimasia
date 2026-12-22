@@ -47,6 +47,7 @@ ENUMS = {
         "composite_behavioral_drift", "inspection_limit", "inspection_disabled", "inspection_attachment",
         "inspection_model", "inspection_investigation", "off_channel", "rdap_young", "mailbox_ask_surprise",
         "sender_first_time_sensitive_ask", "public_tactic_memory", "tactic_memory",
+        "foreign_brand_dkim_fail", "url_userinfo", "url_ip_host", "mixed_script_display",
     }),
 }
 
@@ -74,6 +75,8 @@ def timed_lookup(stage):
                 outcome = "ok"
                 if result.get("reason") == "quota":
                     outcome = "limit"
+                elif stage == "rdap" and result.get("status") == "registered_no_age":
+                    outcome = "partial"
                 elif stage == "rdap" and result.get("status") != "ok":
                     outcome = "unavailable"
                 elif stage == "web_verify":

@@ -62,6 +62,8 @@ Key adversarial bypass strategies and how Dokimasia blocks them:
 
 ## 4. System Flow
 
+For the detailed per-stage Mermaid flowcharts (including `pilot`/`profile_scope` vs. `hold_phase1`, Stage 2 evidence contract waterfall, and portal anchor eligibility), see [`docs/decision-flow.md`](decision-flow.md).
+
 ```mermaid
 flowchart TD
     IMAP["IMAP Server (INBOX / Archive / Sent)"] -->|"Read-only fetch (Single Mailbox Writer)"| P1["Stage 1 Intake: Layered Signals + Baselines + Offline Attachment/OCR Sandbox"]

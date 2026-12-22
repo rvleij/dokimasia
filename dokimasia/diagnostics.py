@@ -6,7 +6,7 @@ from urllib.parse import urlencode
 import psycopg2
 from psycopg2.extras import RealDictCursor
 
-from . import analysis_schema as schema, decision_history, instance, trace_schema
+from . import analysis_schema as schema, attachment_channel, decision_history, instance, trace_schema
 
 
 def _query(cur, sql, params):
@@ -78,6 +78,13 @@ def _markdown(runs, partial):
                 if event['metrics'].get(flag):
                     failures.append(f'- Run {index}, {stage}: {flag}')
             if reason or outcome in _FAILURES:
+                if (
+                    not reason
+                    and stage == 'attachment'
+                    and outcome == 'unsupported'
+                    and event['metrics'].get('mime_bucket') in attachment_channel.BENIGN_UNSUPPORTED_BUCKETS
+                ):
+                    continue
                 failures.append(f'- Run {index}, {stage}: {reason or outcome}')
         if run['outcome'] in _FAILURES:
             failures.append(f"- Run {index}: {run['outcome']}")

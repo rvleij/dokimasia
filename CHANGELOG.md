@@ -8,6 +8,31 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Sta
 
 ## Unreleased
 
+## [2026.12.14] — Aligned-DKIM IBAN anchoring, AI-first detection sensors & PyMuPDF 2.3
+
+[Release notes and upgrade steps](docs/releases/v2026.12.14.md)
+
+### Added
+- **Eight AI-first detection sensors (zero new non-lowerable floors):** Strengthened deterministic sensors, context, and narrow seatbelts feeding Stage 1 (`classify.py`) and Stage 2 (`investigator.py`) without adding any `hard=True` rule floors ([#161](https://github.com/rvleij/dokimasia/pull/161)):
+  - **Foreign `dkim=fail` content-injection sensor:** Captures failing DKIM `header.d` clauses from trusted edge authentication stamps; raises lowerable `foreign_brand_dkim_fail` for brand domains (not suppressed by `List-Id`) and surfaces non-brand foreign failures observation-only to Stage 1 and Stage 2.
+  - **BIMI & transient DKIM selector context:** Fail-open `default._bimi.<domain>` TXT lookup (`has_bimi`, `bimi_has_vmc`, never fetching `l=`/`a=` URLs) and transient DKIM selector shape classification (`dated`, `provider_standard`, `semantic`, `opaque`), strictly advisory for the Investigator.
+  - **URL authority & IP-host obfuscation sensors:** Lowerable `url_userinfo` (`netloc` userinfo only; also in `upgrade_action()`'s `deceptive_link` set) and `url_ip_host` (body links, QR codes, and attachment link hosts) with trilingual labels (`en`, `nl`, `de`).
+  - **Homoglyph normalization & mixed-script display:** Folds Cyrillic/Greek homoglyphs and zero-width characters before brand matching, and adds lowerable `mixed_script_display` for per-token script mixing or zero-width characters.
+  - **`<img alt>` anchor capture & link-role breakdown:** Extracts bounded `<img alt>` text inside anchor tags and passes a factual `link_summary` (via `summarize_link_roles()`, distinguishing sender/brand, footer/unsubscribe, external, and user-hosted/SaaS links) to Stage 1 and Stage 2.
+  - **RDAP `registered_no_age` differentiation:** Splits HTTP `200` responses without a registration event (common on GDPR-redacted registries, 7-day TTL) from HTTP `404` `not_found` (24-hour TTL; blocks CT-only aged-domain clearance). Includes idempotent database migration `014-rdap-no-age-and-bimi.sql`.
+  - **Dual-use consumer/ISP domain context:** Adds major EU dual-use mailbox domains (`t-online.de`, `online.de`, `freenet.de`, `arcor.de`, `bluewin.ch`, `orange.fr`, `laposte.net`) to `FREEMAIL` / `CONSUMER_DOMAINS` (plus `gmx.de` and `web.de` to `CONSUMER_DOMAINS`), enforces shared-mailbox isolation across trust-aggregation, org-peer, baseline, aged-domain, cold-RDAP, and `web_verify` checks, and surfaces transient advisory local-part role context (`service_role`, `personal_pattern`, `other`).
+- **Full mail-processing decision flowchart:** Added [`docs/decision-flow.md`](docs/decision-flow.md) with cross-links across architecture and operator documentation ([#160](https://github.com/rvleij/dokimasia/pull/160)).
+
+### Changed
+- **Aligned-DKIM manual IBAN anchoring:** Explicit portal manual IBAN anchoring is now permitted for senders with `dmarc=none` when aligned DKIM passes (or authenticated local submission / local MTA injection), while still rejecting `dmarc=fail` and unaligned DKIM. Automatic IBAN observation and website verification remain strictly gated on `dmarc=pass`. Includes idempotent database migration `013-aligned-dkim-manual-anchor.sql` ([#160](https://github.com/rvleij/dokimasia/pull/160)).
+- **Multi-tenant mail infrastructure exclusion:** Added `onmicrosoft.com`, `onmicrosoft.de`, and `appspotmail.com` to `SHARED_SENDER_DOMAINS` (plus `onmicrosoft.com` and `onmicrosoft.de` to `MULTI_TENANT_SUFFIXES`, and `firebasestorage.googleapis.com` to `SHARED_ROOT_HOSTS`, with `is_multi_tenant_host()` defined in `dokimasia/features.py` and re-exported from `public_intel.py`), preventing attacker tenants from inheriting parent-domain RDAP/CT age or passing website IBAN verification ([#161](https://github.com/rvleij/dokimasia/pull/161)).
+- **Extractor dependency update:** Updated `pymupdf-lite` from `2.2` to `2.3` (hash-pinned across 12 wheels, bundled MuPDF `1.28.7`) ([#159](https://github.com/rvleij/dokimasia/pull/159)).
+
+### Fixed
+- **Benign unsupported attachment gaps & Stage 2 gate hygiene:** Distinguished harmless unsupported attachments (e.g., `.p7s` signatures and benign unsupported text/`.asc` attachments) from blocking unreadable-payment-attachment gaps, skipped advertising `verify_sender_website_iban` when `dmarc != pass`, and suppressed redundant Stage 2 re-escalation on already-anchored routine payments at `level == 0` ([#160](https://github.com/rvleij/dokimasia/pull/160)).
+
+---
+
 ## [2026.12.13] — AI-first architectural rebalance, Smart IBAN lifecycle & mailbox role profiles
 
 [Release notes and upgrade steps](docs/releases/v2026.12.13.md)

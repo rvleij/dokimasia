@@ -54,7 +54,11 @@ def link_hosts(values):
 
 def risk_snapshot(signals, asks, *, has_attachments=None, kind=None):
     auth = signals.get('auth') or {}
-    return dict(auth={key: auth.get(key) for key in ('spf', 'dkim', 'dmarc')},
+    auth_snap = {key: auth.get(key) for key in ('spf', 'dkim', 'dmarc')}
+    for flag in ('dkim_aligned', 'local_submission', 'local_mta_injected'):
+        if auth.get(flag) is True:
+            auth_snap[flag] = True
+    return dict(auth=auth_snap,
                 spam_score=signals.get('spam_score'), asks_for=asks or {},
                 has_attachments=has_attachments, kind=kind or signals.get('relation_kind'))
 

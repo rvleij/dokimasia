@@ -8,7 +8,7 @@ import uuid
 from typing import Any, NamedTuple
 
 from . import decision_trace as trace
-from . import bills, rdap, review_trace, signals, telemetry, virustotal
+from . import attachment_channel, bills, features, rdap, review_trace, signals, telemetry, virustotal
 from .decision_explanation import NEW_SHAPE, SHAPE
 from .public_suffix import registrable_domain
 
@@ -208,9 +208,8 @@ def _lowering_blockers(*, report: dict, sig: dict, verdict, payment: dict,
     if is_bill_or_payment:
         if review_trace.guard("payment_spam_score", sig.get('rspamd_caught')):
             yield 'payment_spam_score', 'Rspamd-drempel overschreden bij betaal-/factuurmail'
-        if review_trace.guard("payment_attachment_unreadable", any(
-            isinstance(r, dict) and r.get('status') != 'ok'
-            for r in (pay.get('attachment_coverage') or ())
+        if review_trace.guard("payment_attachment_unreadable", attachment_channel.has_blocking_coverage_gap(
+            pay.get('attachment_coverage')
         )):
             yield 'payment_attachment_unreadable', 'onleesbare bijlage bij betaal-/factuurmail'
         if links:
@@ -230,7 +229,7 @@ def _lowering_blockers(*, report: dict, sig: dict, verdict, payment: dict,
     if asks.get('payment') and review_trace.guard("payment_request", getattr(verdict, 'category', '') != 'bill'):
         yield 'payment_request', 'actief verzoek: payment'
     elif asks.get('payment'):
-        from .baseline import human_trusted, is_shared_sender_domain
+        from .baseline import human_trusted, is_shared_mailbox_domain
         in_n, out_n = _two_way_counts(relation)
         in_junk = int((relation or {}).get('in_junk') or 0) if isinstance(relation, dict) else 0
         hist_in = int(sig.get('history_hits') or 0)
@@ -242,7 +241,7 @@ def _lowering_blockers(*, report: dict, sig: dict, verdict, payment: dict,
         dom_ok = bool(
             isinstance(domain_relation, dict)
             and auth.get('dmarc') == 'pass'
-            and not is_shared_sender_domain(dom_name)
+            and not is_shared_mailbox_domain(dom_name)
             and int(domain_relation.get('in_n') or 0) >= 5
             and int(domain_relation.get('in_junk') or 0) == 0
         )
@@ -264,10 +263,9 @@ def _lowering_blockers(*, report: dict, sig: dict, verdict, payment: dict,
     auth = sig.get('auth') or {}
     dmarc_failed = auth.get('dmarc') == 'fail'
     if is_bill_or_payment:
-        auth_ok = bool(
-            (auth.get('dkim') == 'pass' and auth.get('dmarc') == 'pass')
-            or auth.get('local_submission')
-            or auth.get('local_mta_injected')
+        auth_ok = bills.payment_auth_satisfied(
+            auth,
+            verified_anchor_match=bills.verified_anchor_matches_payment(verdict, pay),
         )
     else:
         auth_ok = bool(
@@ -503,7 +501,13 @@ def investigate(store, *, uid, validity, msg, facts, sig, decision, verdict, rel
         in_n, out_n = _two_way_counts(relation)
         cold = not history and not (in_n or out_n)
         rdap_target = None
-        if cold and sender and not facts.get('freemail') and sender != private and public_registration(sender):
+        sender_full = (facts.get('from_domain') or sender or '').strip().lower()
+        if (
+            cold and sender and not facts.get('freemail') and sender != private
+            and not features.is_shared_mailbox_domain(sender_full)
+            and not features.is_multi_tenant_host(sender_full)
+            and public_registration(sender)
+        ):
             rdap_target = sender
         elif targets:
             rdap_target = targets[0]
@@ -564,7 +568,6 @@ def investigate(store, *, uid, validity, msg, facts, sig, decision, verdict, rel
             if ai['verdict'] == 'legitiem':
                 review_trace.comparison("opinion_lowering", recommend_clear, conf, 0.85)
             if recommend_clear:
-                from . import features
                 msg_links = (current_links if current_links is not None else
                              features.extract_links(msg, max_links=50, include_plain=True))
                 matched_hosts = {features.safe_url_hostname(link.get("href")) for link in msg_links} & history

@@ -163,6 +163,8 @@ def _event_facts(event: dict) -> str:
             continue
         if key == 'retry' and value is True:
             facts.append(i18n.lookup('DIAGNOSTICS_TRIGGERS', 'retry'))
+        if key == 'dkim_aligned' and value is True:
+            facts.append(i18n.t('diagnostics.dkim_aligned'))
         if key in _REASON_FIELDS:
             label = _reason_label(key, _REASON_FIELDS[key], value)
             if label:

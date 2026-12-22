@@ -1052,6 +1052,7 @@ class TestBatchAuditRegressions(unittest.TestCase):
             "payload": {"facts": {"from_addr": "sender@example.org"}},
         }
         with (
+            patch.object(investigator_worker, "_profile_imap_blocked_reason", return_value="profile_card_only"),
             patch.object(investigator_worker, "_delayed_clear_blocked_reason", return_value=""),
             patch.object(investigator_worker, "_reconcile_cleared_decision_and_notices") as reconcile,
             patch.object(investigator_worker, "_update_mail_evidence"),
@@ -1061,6 +1062,74 @@ class TestBatchAuditRegressions(unittest.TestCase):
         ):
             investigator_worker._apply_outbox_row(store, cfg, box, "alice@example.org", row, "AI Quarantine", None)
         reconcile.assert_not_called()
+
+    def test_cleared_owned_level1_warning_with_mark_checked_false_reconciles_card(self):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, patch
+
+        store = MagicMock()
+        cur = store.db.cursor.return_value.__enter__.return_value
+        cur.fetchone.return_value = None
+        class _Box:
+            supports_custom_keywords = True
+
+            def __init__(self):
+                self.flags = [r"\Flagged", "Dokimasia-Review"]
+                self.removed = []
+                self.added = []
+
+            def select(self, folder, readonly=True):
+                return 7
+
+            def peek_clawback_state(self, u):
+                return {"flags": set(self.flags), "modseq": 10, "message_id": "<lvl1-ok@example.org>"} if u == 42 else None
+
+            def get_flags(self, u):
+                return set(self.flags)
+
+            def current_flags(self, u):
+                return list(self.flags)
+
+            def remove_flag(self, u, f):
+                self.removed.append(f)
+                self.flags = [x for x in self.flags if x.lower() != f.lower()]
+                return True
+
+            def add_flag(self, u, f):
+                self.added.append(f)
+                if f not in self.flags:
+                    self.flags.append(f)
+                return True
+
+        box = _Box()
+        cfg = SimpleNamespace(
+            imap=SimpleNamespace(mailbox="alice@example.org"),
+            actions=SimpleNamespace(mode="flag_only", mark_checked=False),
+            folders=SimpleNamespace(review="AI Quarantine"),
+        )
+        row = {
+            "outbox_id": 100, "job_id": 11, "uidvalidity": 7, "uid": 42,
+            "message_id": "<lvl1-ok@example.org>", "outcome": "soft_clear",
+            "target_level": 0, "target_action": "none", "phase1_level": 1,
+            "hold_alert": False, "summary": "Cleared",
+            "payload": {"facts": {"from_addr": "sender@example.org"}},
+        }
+        with (
+            patch.object(investigator_worker, "_profile_imap_blocked_reason", return_value=None),
+            patch.object(investigator_worker, "_peek_inbox_state", return_value={"message_id": "<lvl1-ok@example.org>", "flags": list(box.flags)}),
+            patch.object(investigator_worker, "_delayed_clear_blocked_reason", return_value=""),
+            patch.object(investigator_worker, "_reconcile_cleared_decision_and_notices", return_value=(1, 0)) as reconcile,
+            patch.object(investigator_worker, "_update_mail_evidence") as update_ev,
+            patch.object(investigator_worker, "_finish_outbox"),
+            patch.object(investigator_worker, "_commit_deferred_thread_turn"),
+            patch.object(investigator_worker, "_commit_deferred_learning"),
+        ):
+            investigator_worker._apply_outbox_row(store, cfg, box, "alice@example.org", row, "AI Quarantine", None)
+        self.assertEqual(box.flags, [])
+        reconcile.assert_called_once()
+        effects = update_ev.call_args.args[-1]["mailbox_effects"]
+        self.assertIn("warning_removed", effects)
+        self.assertIn("checked_disabled", effects)
 
 
 if __name__ == "__main__":

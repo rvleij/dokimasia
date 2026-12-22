@@ -21,6 +21,14 @@ import sys
 import time
 
 from . import attachment_channel
+from .attachment_channel import (
+    BENIGN_UNSUPPORTED_BUCKETS,
+    BLOCKING_UNSUPPORTED_BUCKETS,
+    RISKY_EXTENSIONS,
+    UNSUPPORTED_BUCKETS,
+    has_blocking_coverage_gap,
+    is_blocking_coverage_entry,
+)
 from .bills import extract_body_ibans
 from datetime import date
 import re
@@ -371,6 +379,11 @@ def extract_sandboxed(kind, data, *, timeout: float | None = None, diagnostics=N
 
 def _unsupported_bucket(mime, extension):
     """Only these fixed categories can enter coverage, never the source strings."""
+    ext = (extension or '').lower().lstrip('.')
+    if ext in RISKY_EXTENSIONS or mime in (
+        'text/html', 'application/javascript', 'text/javascript', 'application/x-msdownload',
+    ):
+        return 'risky'
     if extension in ('p7s', 'sig') or mime in (
             'application/pkcs7-signature', 'application/x-pkcs7-signature', 'application/pgp-signature'):
         return 'signature'

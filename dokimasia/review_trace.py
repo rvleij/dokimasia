@@ -21,7 +21,7 @@ CHECKS = frozenset({
 })
 REASONS = frozenset({
     "gate_matched", "gate_not_matched", "already_decided", "not_applicable",
-    "bulk", "human_trusted", "mature_contact", "routine_paid_service", "no_sensitive_ask",
+    "bulk", "human_trusted", "mature_contact", "routine_paid_service", "routine_billing", "no_sensitive_ask",
     "ask_seen_before", "baseline_missing", "baseline_insufficient", "input_missing",
     "comparison_met", "comparison_not_met", "relationship_established",
     "local_proof", "local_proof_unavailable", "shape_marker", "signed_list", "two_way_contact",
