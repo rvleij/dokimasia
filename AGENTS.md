@@ -6,6 +6,24 @@ Codex setup. Follow [the architecture](docs/architecture.md),
 [contributor rules](CONTRIBUTING.md) and [delivery process](docs/development-flow.md).
 If a change conflicts with a documented safety boundary, stop and raise it.
 
+## Product vision and anti-hardcoding discipline
+
+Deterministic rules exist to build reliable sensors, context and narrow safety
+seatbelts for the AI investigation layer — not a SpamAssassin-style rules engine.
+
+- Gather message facts, authentication, lookups, mailbox profiles, baselines
+  and historical database context deterministically. When those inputs indicate
+  contextual review is needed, trigger the unified Investigator and let AI use
+  all gathered context to determine the threat level.
+- Keep non-lowerable safety invariants and compound risk vetoes small, explicit
+  and well-justified. Keep contextual and behavioral signals lowerable when the
+  Investigator establishes grounded evidence.
+- Never fix bugs or false positives by adding hardcoded rules, allowlists or
+  exceptions tailored to a single case, sender, provider or domain. Verify every
+  feature and improvement against this vision: prefer general improvements to
+  sensors, context quality, grounding and AI reasoning that work across all
+  domains and mailbox types.
+
 ## Detection quality over the lifetime of a conversation
 
 Dokimasia gives people a second pair of eyes on their mail over time. An

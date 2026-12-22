@@ -6,6 +6,17 @@ For a side-by-side comparison with commercial ICES platforms, see [`docs/commerc
 
 ---
 
+## Product Vision & Future Development Guardrails
+
+Every future feature, detection improvement, and bug fix must honor Dokimasia's core division of labor:
+
+1. **Deterministic code builds sensors, memory, and guardrails:** Rules, extractors, passive lookups, and PostgreSQL baselines exist to supply structured, trustworthy facts — not to accumulate brittle, domain-specific scoring rules.
+2. **AI judges contextual risk with full evidence:** When signals, lookups, profiles, or historical data show that an email needs deeper review, Dokimasia routes it to the unified Investigator so the AI can weigh all gathered context and determine the threat level.
+3. **Only narrow safety invariants stay non-lowerable:** High-certainty threats (cryptographic spoofing, confirmed threat-feed hits, active-content attachments, prompt injection, deceptive link conflicts, changed bank accounts) and explicit high-risk combinations stay locked. Everything else stays open to evidence-grounded AI clearance.
+4. **No single-domain or single-case band-aids:** Never fix a false positive or edge case by adding a hardcoded domain exception, provider-specific workaround, or blanket hard floor. Improve the underlying sensor quality, mailbox context, or AI reasoning so the improvement generalizes across all domains and mailbox roles.
+
+---
+
 ## 1. Core Architectural Decisions
 
 | Area | Design Choice |
