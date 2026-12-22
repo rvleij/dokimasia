@@ -2302,7 +2302,7 @@ def verify_evidence_contract(
         anchor_slot_ok = bool(
             not anchors
             and not pay.get("revoked_match")
-            and (not revoked_anchors or sole_iban not in revoked_anchors)
+            and not revoked_anchors
             and (not observed_anchors or matches_existing_observed)
         )
         iban_context_ok = bool(

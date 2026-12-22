@@ -1343,16 +1343,76 @@ def payment_body_parts(msg: EmailMessage, max_chars: int = PAYMENT_BODY_SCAN_CHA
     """Extract bounded plain/HTML text for deterministic payment/IBAN scanning.
 
     Uses a dedicated budget (default 64 KiB) independent of the Stage-1 LLM prompt body cap,
-    and reports `truncated=True` when either part exceeded the scan budget so incomplete scans
+    includes encapsulated `message/rfc822` and `message/global` parts (matching `body_analysis`),
+    and reports `truncated=True` when any body/encapsulation limit is exceeded so incomplete scans
     cannot qualify for passive IBAN suppression or automatic baseline learning.
     """
     cap = max(1, int(max_chars))
     budget = _BodyBudget()
     outer_plain, outer_html = _own_body_parts(msg, budget)
-    truncated = len(outer_plain) > cap or len(outer_html) > cap
+    plain_chunks: list[str] = [outer_plain] if outer_plain else []
+    html_chunks: list[str] = [outer_html] if outer_html else []
+    truncated = False
+
+    stack: list[tuple[EmailMessage, int, bool]] = [(msg, 0, True)]
+    visited_nodes = 0
+    encap_count = 0
+    max_nodes = MAX_CONTENT_LEAF_PARTS * 4
+    while stack:
+        if visited_nodes >= max_nodes:
+            truncated = True
+            break
+        node, depth, is_root = stack.pop()
+        visited_nodes += 1
+        ctype = (node.get_content_type() or "").lower()
+        if ctype in _SKIP_REPORT_SUBPART_TYPES:
+            continue
+        if not is_root and ctype in _ENCAPSULATED_MSG_TYPES:
+            if depth >= MAX_ENCAPSULATED_DEPTH:
+                truncated = True
+                continue
+            unwrapped = _unwrap_encapsulated_messages(node)
+            if not unwrapped:
+                truncated = True
+                continue
+            to_push: list[tuple[EmailMessage, int, bool]] = []
+            for inner in unwrapped:
+                if encap_count >= MAX_ENCAPSULATED_MESSAGES:
+                    truncated = True
+                    break
+                encap_count += 1
+                inner_plain, inner_html = _own_body_parts(inner, budget)
+                if inner_plain:
+                    plain_chunks.append(inner_plain)
+                if inner_html:
+                    html_chunks.append(inner_html)
+                if depth + 1 < MAX_ENCAPSULATED_DEPTH:
+                    to_push.append((inner, depth + 1, True))
+                else:
+                    # Check if inner itself contains further encapsulated messages past depth limit.
+                    if inner.is_multipart():
+                        for ch in inner.get_payload() or ():
+                            if hasattr(ch, "get_content_type") and (ch.get_content_type() or "").lower() in _ENCAPSULATED_MSG_TYPES:
+                                truncated = True
+                                break
+            stack.extend(reversed(to_push))
+            continue
+        if node.is_multipart():
+            children = node.get_payload()
+            if isinstance(children, list):
+                stack.extend(
+                    (child, depth, False)
+                    for child in reversed(children)
+                    if hasattr(child, "get_content_type")
+                )
+
+    full_plain = "\n\n".join(plain_chunks)
+    full_html = "\n\n".join(html_chunks)
+    if len(full_plain) > cap or len(full_html) > cap:
+        truncated = True
     return {
-        "plain": outer_plain[:cap],
-        "html": outer_html[:cap],
+        "plain": full_plain[:cap],
+        "html": full_html[:cap],
         "truncated": truncated,
     }
 

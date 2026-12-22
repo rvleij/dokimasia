@@ -610,6 +610,38 @@ class TestHardeningPrBPg(dpg.DecisionFixture, unittest.TestCase):
         self.assertEqual(res3["outcome"], "keep_human")
         self.assertEqual(res3["contract"]["reason"], "payment_anchor_changed")
 
+        # 4b. A DIFFERENT attacker IBAN after a prior revocation MUST also fail closed and never insert a new observed anchor!
+        mid3b = "<obs-life-3b@example.org>"
+        raw3b = self._raw_invoice_bytes(sender, mid3b, IBAN_ATTACKER)
+        box3b = self._fake_box(raw3b, uid=204, mid=mid3b)
+        investigator_worker.enqueue_job(
+            store, mailbox=mailbox, uidvalidity=777, uid=204, message_id=mid3b,
+            gate_reasons=["unanchored_or_changed_iban"], phase1_level=1, phase1_verdict="review",
+            phase1_confidence=0.9, hold_alert=True,
+            payload=self._job_payload(cfg, raw3b, sender, IBAN_ATTACKER),
+        )
+        job3b = investigator_worker.claim_next_job(store.db, mailbox)
+        calls3b = iter([
+            {"action": "call_tool", "tool": "get_baselines_and_payments", "args": {}},
+            {
+                "action": "final", "verdict": "safe", "confidence": 0.96,
+                "pivot_detected": False, "solicitation_verified": False,
+                "iban_context_logical": True,
+                "summary": "Second IBAN after revocation.", "reasoning": ["Context"], "evidence_refs": [],
+            },
+        ])
+        res3b = investigator_worker.process_one_job(
+            store.db, cfg, box3b, job3b, store=store, transport=lambda _m, _c: next(calls3b),
+        )
+        self.assertEqual(res3b["outcome"], "keep_human")
+        self.assertEqual(res3b["contract"]["reason"], "payment_anchor_changed")
+        with self.admin.cursor() as cur:
+            cur.execute(
+                "SELECT iban, trust_state FROM dokimasia.payment_anchors WHERE mailbox=%s AND from_addr=%s",
+                (mailbox, sender),
+            )
+            self.assertEqual(cur.fetchall(), [(IBAN_GARDENER, "revoked")])
+
         # 5. Portal Approvals RPC manage_payment_anchor verifies it as 'verified' under dokimasia_cards.
         ver_res = portal_read.manage_payment_anchor(
             cards_conn, mailbox=mailbox, from_addr=sender, iban=IBAN_GARDENER, action="verify", actor="user-1",
@@ -894,6 +926,141 @@ class TestHardeningPrBPg(dpg.DecisionFixture, unittest.TestCase):
             self.assertEqual(cur.fetchone()[0], "sent")
             cur.execute("SELECT state FROM dokimasia.decision_notice_batch WHERE id = %s", (b_pending_multi,))
             self.assertEqual(cur.fetchone()[0], "pending")
+
+
+class TestBatchAuditRegressions(unittest.TestCase):
+    def test_payment_body_parts_extracts_encapsulated_rfc822_changed_and_revoked_ibans(self):
+        from email.mime.message import MIMEMessage
+        from email.mime.multipart import MIMEMultipart
+        from email.mime.text import MIMEText
+
+        inner = MIMEText(f"Please transfer EUR 1200 to {IBAN_ATTACKER}.\n", "plain", "utf-8")
+        inner["From"] = "billing@vendor.example"
+        inner["Subject"] = "Forwarded Invoice"
+
+        outer = MIMEMultipart("mixed")
+        outer["From"] = "billing@vendor.example"
+        outer["To"] = "alice@example.org"
+        outer["Subject"] = "Fwd: Invoice"
+        outer.attach(MIMEText(f"FYI see attached invoice. Old ref {IBAN_GARDENER}.\n", "plain", "utf-8"))
+        outer.attach(MIMEMessage(inner))
+
+        parsed = features.parse_message(outer.as_bytes())
+        parts = features.payment_body_parts(parsed)
+        self.assertFalse(parts["truncated"])
+        self.assertIn(IBAN_ATTACKER, parts["plain"])
+
+        ibans = bills.extract_body_ibans(parts["plain"]) + bills.extract_body_ibans(parts["html"])
+        found_set = {a["iban"] for a in ibans}
+        self.assertIn(IBAN_ATTACKER, found_set)
+        self.assertIn(IBAN_GARDENER, found_set)
+
+        dev = bills.payment_deviation(
+            ibans,
+            [{"iban": IBAN_GARDENER, "trust_state": "verified"}],
+            mailbox="alice@example.org",
+            from_addr="billing@vendor.example",
+            message_id="<encap-1@example.org>",
+        )
+        self.assertTrue(dev["changed"])
+
+        dev_rev = bills.payment_deviation(
+            ibans,
+            [{"iban": IBAN_ATTACKER, "trust_state": "revoked"}],
+            mailbox="alice@example.org",
+            from_addr="billing@vendor.example",
+            message_id="<encap-2@example.org>",
+        )
+        self.assertTrue(dev_rev["revoked_match"])
+
+    def test_payment_body_parts_marks_truncated_when_encapsulation_limit_hit(self):
+        from email.mime.message import MIMEMessage
+        from email.mime.multipart import MIMEMultipart
+        from email.mime.text import MIMEText
+
+        # Exceed MAX_ENCAPSULATED_DEPTH so the deepest message cannot be unwrapped.
+        cur = MIMEText(f"Deep hidden {IBAN_ATTACKER}\n", "plain", "utf-8")
+        cur["Subject"] = "Deep"
+        for idx in range(features.MAX_ENCAPSULATED_DEPTH + 1):
+            wrap = MIMEMultipart("mixed")
+            wrap["Subject"] = f"Layer {idx}"
+            wrap.attach(MIMEText("Outer", "plain", "utf-8"))
+            wrap.attach(MIMEMessage(cur))
+            cur = wrap
+        parsed = features.parse_message(cur.as_bytes())
+        parts = features.payment_body_parts(parsed)
+        self.assertTrue(parts["truncated"])
+
+    def test_revoked_anchor_blocks_second_different_iban_in_verify_evidence_contract(self):
+        auth_pass = {"spf": "pass", "dkim": "pass", "dmarc": "pass", "local_submission": False}
+        sig = {
+            "floor": "review", "hard": False, "hard_hits": [], "hits": [],
+            "signal_codes": ["payment_iban_unverified"], "auth": auth_pass,
+            "facts": {"from_addr": "billing@vendor.example", "from_domain": "vendor.example",
+                      "registrable_domain": "vendor.example", "freemail": False},
+        }
+        pay = bills.payment_deviation(
+            [{"iban": IBAN_ATTACKER, "quoted": False}],
+            [{"iban": IBAN_GARDENER, "trust_state": "revoked"}],
+            mailbox="alice@example.org",
+            from_addr="billing@vendor.example",
+            message_id="<rev-2nd@example.org>",
+        )
+        self.assertEqual(pay["revoked_anchors"], [IBAN_GARDENER])
+        self.assertFalse(pay["revoked_match"])
+        verdict = classify.Verdict(
+            verdict="safe", confidence=0.95, category="bill",
+            asks_for={"payment": True}, payment_kind="routine_invoice",
+        )
+        inv = {
+            "verdict": "safe", "confidence": 0.96,
+            "iban_context_logical": True, "pivot_detected": False,
+            "evidence_refs": ["sender_history"],
+        }
+        ev = {
+            "tools_called": ["get_sender_history"],
+            "tool_outcomes": [{"tool": "get_sender_history", "status": "observed", "relevant_count": 5}],
+            "sent_solicitation_proof": True,
+        }
+        res = investigator.verify_evidence_contract(
+            phase1_level=1, phase1_verdict="safe", signals=sig, verdict_obj=verdict,
+            payment=pay, inv_result=inv, tool_evidence=ev,
+            relation={"in_n": 6, "out_n": 3, "in_junk": 0},
+            require_tool_grounding=True,
+        )
+        self.assertEqual(res["outcome"], "keep_human")
+        self.assertEqual(res["target_level"], 1)
+
+    def test_unchanged_level1_imap_warning_does_not_expire_decision_card(self):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, patch
+
+        store = MagicMock()
+        cur = store.db.cursor.return_value.__enter__.return_value
+        cur.fetchone.return_value = None
+        box = MagicMock()
+        cfg = SimpleNamespace(
+            imap=SimpleNamespace(mailbox="alice@example.org"),
+            actions=SimpleNamespace(mode="flag_only", mark_checked=False),
+            folders=SimpleNamespace(review="AI Quarantine"),
+        )
+        row = {
+            "outbox_id": 99, "job_id": 10, "uidvalidity": 7, "uid": 42,
+            "message_id": "<lvl1@example.org>", "outcome": "soft_clear",
+            "target_level": 0, "target_action": "none", "phase1_level": 1,
+            "hold_alert": False, "summary": "Cleared",
+            "payload": {"facts": {"from_addr": "sender@example.org"}},
+        }
+        with (
+            patch.object(investigator_worker, "_delayed_clear_blocked_reason", return_value=""),
+            patch.object(investigator_worker, "_reconcile_cleared_decision_and_notices") as reconcile,
+            patch.object(investigator_worker, "_update_mail_evidence"),
+            patch.object(investigator_worker, "_finish_outbox"),
+            patch.object(investigator_worker, "_commit_deferred_thread_turn"),
+            patch.object(investigator_worker, "_commit_deferred_learning"),
+        ):
+            investigator_worker._apply_outbox_row(store, cfg, box, "alice@example.org", row, "AI Quarantine", None)
+        reconcile.assert_not_called()
 
 
 if __name__ == "__main__":
