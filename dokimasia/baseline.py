@@ -185,7 +185,7 @@ def eligible_domain_relation(domain_relation: dict | None, *, auth: dict | None,
     if (auth or {}).get("dmarc") != "pass":
         return None
     dom = (domain_relation.get("dom") or from_dom or "").strip().lower()
-    if not dom or is_shared_sender_domain(from_dom) or is_shared_sender_domain(dom):
+    if not dom or is_shared_mailbox_domain(from_dom) or is_shared_mailbox_domain(dom):
         return None
     if int(domain_relation.get("in_junk") or 0) != 0:
         return None
@@ -758,7 +758,7 @@ class Baseline:
         """
         box = (mailbox or '').strip().lower()
         dom = (from_dom or '').strip().lower().rstrip('.')
-        if not box or not dom or is_shared_sender_domain(dom):
+        if not box or not dom or is_shared_mailbox_domain(dom):
             return None
         row = self._read(_domain_relation_sql(self.schema), (box, dom))
         if not isinstance(row, dict):

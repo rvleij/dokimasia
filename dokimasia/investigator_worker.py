@@ -260,6 +260,11 @@ def build_job_payload(
             for h in (signals.get("link_mismatch_hosts") or ())[:10]
             if h
         ],
+        **({"foreign_dkim_fail_domains": [
+            str(d).strip().lower().rstrip(".")[:120]
+            for d in (signals.get("foreign_dkim_fail_domains") or ())[:3]
+            if d
+        ]} if signals.get("foreign_dkim_fail_domains") else {}),
         "facts": {
             "from_domain": str(facts.get("from_domain") or ""),
             "registrable_domain": str(facts.get("registrable_domain") or ""),

@@ -823,7 +823,7 @@ class ToolBelt:
         dom = req_dom if (req_dom and req_dom in self.allowed_domains) else default_dom
         if not dom:
             return {"ok": False, "error": "missing_domain", "messages": []}, {"limit": limit}, 0
-        if baseline.is_shared_sender_domain(dom):
+        if baseline.is_shared_mailbox_domain(dom):
             return {
                 "ok": True,
                 "domain": dom,
@@ -1020,7 +1020,7 @@ class ToolBelt:
                 _safe_rollback(getattr(self.store, "db", None))
 
         # 2b. Domain style profile (org-level baseline for non-shared domains)
-        if reg_dom and not baseline.is_shared_sender_domain(reg_dom):
+        if reg_dom and not baseline.is_shared_mailbox_domain(reg_dom):
             try:
                 with self.store.db.cursor() as cur:
                     cur.execute("SELECT to_regclass('dokimasia.domain_style_profile') IS NOT NULL")
@@ -1235,8 +1235,18 @@ class ToolBelt:
             or ct_part.get("reason") == "cache_only_budget_conserved"
         )
 
+        raw_dom_norm = str(raw_dom or "").strip().lower().rstrip(".")
+        shared_platform = bool(
+            features.is_shared_mailbox_domain(dom)
+            or public_intel.is_multi_tenant_host(dom)
+            or (raw_dom_norm and (
+                features.is_shared_mailbox_domain(raw_dom_norm)
+                or public_intel.is_multi_tenant_host(raw_dom_norm)
+            ))
+        )
         recorded = {
             "domain": dom,
+            "shared_platform": shared_platform,
             "rdap_young": rdap_young,
             "ct_young": ct_young,
             "rdap": dict(rdap_part),
@@ -1251,11 +1261,14 @@ class ToolBelt:
             "ok": True,
             "domain": dom,
             "intel": bundle,
+            "shared_platform": shared_platform,
             "rdap_young": rdap_young,
             "ct_young": ct_young,
             "quota_exhausted": quota_exhausted,
             "budget_conserved": budget_conserved,
         }
+        if shared_platform:
+            payload["age_not_tenant_specific"] = True
         return payload, {"domain": dom}, 1
 
     def _web_search_enabled(self) -> bool:
@@ -1463,7 +1476,7 @@ class ToolBelt:
                 vt_p and str(vt_p.get("status") or "").strip().lower() not in ("unavailable", "skipped", "error")
             )
             has_real_intel = bool(
-                rdap_p.get("status") == "ok"
+                rdap_p.get("status") in ("ok", "registered_no_age")
                 or has_real_ct
                 or has_real_dns
                 or has_real_vt
@@ -1627,6 +1640,13 @@ def _aged_domain_entry(tool_evidence: dict | None, sender_domain: str) -> tuple[
     if not norm_sender:
         return None
     sender_reg = public_suffix.registrable_domain(norm_sender, require_known_suffix=True) or norm_sender
+    if (
+        features.is_shared_mailbox_domain(norm_sender)
+        or features.is_shared_mailbox_domain(sender_reg)
+        or public_intel.is_multi_tenant_host(norm_sender)
+        or public_intel.is_multi_tenant_host(sender_reg)
+    ):
+        return None
     candidates = [sender_reg]
     if norm_sender != sender_reg:
         candidates.append(norm_sender)
@@ -1646,9 +1666,19 @@ def _valid_aged_domain_proof(sender_reg: str, entry: dict) -> dict[str, Any] | N
     """Verify deterministic passive-intel proof for an aged, well-configured domain.
 
     Accepts RDAP registration age >= AGED_DOMAIN_MIN_DAYS, or (for EU/GDPR TLDs like .nl/.de/.be
-    where RDAP omits creation dates) Certificate Transparency first-seen age >= AGED_DOMAIN_MIN_DAYS,
-    provided neither RDAP nor CT flags the domain as young and DNS + VT posture are clean.
+    where RDAP returns HTTP 200 without creation dates) Certificate Transparency first-seen age
+    >= AGED_DOMAIN_MIN_DAYS, provided neither RDAP nor CT flags the domain as young, the domain
+    is not a shared/multi-tenant platform, RDAP did not return HTTP 404 not_found, and DNS + VT
+    posture are clean.
     """
+    norm_reg = _normalize_domain(sender_reg)
+    if (
+        not norm_reg
+        or entry.get("shared_platform") is True
+        or features.is_shared_mailbox_domain(norm_reg)
+        or public_intel.is_multi_tenant_host(norm_reg)
+    ):
+        return None
     rdap_part = entry.get("rdap") if isinstance(entry.get("rdap"), dict) else {}
     ct_part = entry.get("ct") if isinstance(entry.get("ct"), dict) else {}
     dns_part = entry.get("dns") if isinstance(entry.get("dns"), dict) else {}
@@ -1666,7 +1696,10 @@ def _valid_aged_domain_proof(sender_reg: str, entry: dict) -> dict[str, Any] | N
 
     age_days: int | None = None
     age_source = ""
-    rdap_ok = str(rdap_part.get("status") or "").strip().lower() == "ok"
+    rdap_status = str(rdap_part.get("status") or "").strip().lower()
+    if rdap_status == "not_found":
+        return None
+    rdap_ok = rdap_status == "ok"
     rdap_age = _finite_age(rdap_part.get("age_days")) if rdap_ok else None
     if rdap_age is not None:
         if rdap_age < AGED_DOMAIN_MIN_DAYS:
@@ -1785,7 +1818,7 @@ def upgrade_action(
     if codes & {"own_address_spoof", "brand_dmarc_fail", "brand_mismatch", "lookalike_domain",
                 "personal_display_impersonation", "personal_domain_lookalike"}:
         return "move_review", "red", "impersonation"
-    if codes & {"link_text_mismatch", "qr_lookalike_domain", "ocr_lookalike_domain"}:
+    if codes & {"link_text_mismatch", "url_userinfo", "qr_lookalike_domain", "ocr_lookalike_domain"}:
         return "move_review", "red", "deceptive_link"
     if ("freemail_reply_to" in codes and signals.get("independent_reply_redirect") is True
             and isinstance(asks, dict)
@@ -2247,11 +2280,12 @@ def verify_evidence_contract(
             "thread_cc_drop", "thread_partial_cc_drop", "thread_previously_flagged",
             "thread_participant_shift", "thread_channel_shift", "thread_dormant_revival",
             "composite_behavioral_drift", "infra_tone_drift", "sender_style_drift",
-            "link_text_mismatch", "opaque_click_wrapper", "shortened_link",
+            "link_text_mismatch", "url_userinfo", "url_ip_host", "opaque_click_wrapper", "shortened_link",
             "qr_link", "qr_lookalike_domain", "ocr_lookalike_domain", "ocr_link_host",
             "attachment_external_link", "pdf_uri_external", "svg_external_link",
             "ics_external_link", "office_external_link", "risky_attachment",
             "hidden_html_text", "mime_divergence", "flood_buried_alert_candidate",
+            "mixed_script_display", "foreign_brand_dkim_fail",
             "disposable_email", "openphish_multi_tenant_host",
             "rspamd_threshold", "tactic_memory", "public_tactic_memory",
             "community_tactic_match", "abused_saas_novelty",
@@ -2418,7 +2452,7 @@ def verify_evidence_contract(
         bool(dom_name)
         and auth.get("dmarc") == "pass"
         and not shared_compound_vetoes
-        and not baseline.is_shared_sender_domain(dom_name)
+        and not baseline.is_shared_mailbox_domain(dom_name)
         and int(dom_rel.get("in_n") or 0) >= 3
         and int(dom_rel.get("in_junk") or 0) == 0
         and impersonation_span_ok
@@ -2694,6 +2728,7 @@ def build_investigator_system_prompt(
         + "".join(extra_tools)
         + "\nIMPORTANT: `queryable_domains` in the Phase 1 dossier is ONLY the set of domains extracted from the email that tools are permitted to inspect — it is NOT a trust list or allowlist, and must NEVER be described as \"allowed\", \"whitelisted\", or \"trusted\" in your reasoning or summary.\n"
         + "If `link_host_cname_context` is present in the Phase 1 dossier, treat it as informational DNS context ONLY: any attacker can point a CNAME to an ESP, so CNAME data alone CANNOT override a hard rule floor.\n"
+        + "Treat BIMI (`has_bimi`/`bimi_has_vmc`), `dkim_selector`, and `dual_use_sender.local_part_role` strictly as advisory context: compromised mature domains still pass BIMI/selector checks, so never clear hard risks on those alone. When get_passive_domain_intel returns `shared_platform: true` (`age_not_tenant_specific: true`), do not treat the platform root domain's age as the tenant's age.\n"
         + "When personal_domain_lookalike or lookalike_domain_soft is present in phase1_signal_codes, call get_passive_domain_intel on the sender's registrable_domain before issuing a final verdict.\n"
         + "If get_passive_domain_intel returns quota_exhausted: true or budget_conserved: true (reason 'quota' or 'cache_only_budget_conserved'), domain age is unknown only because the daily lookup budget was reached or conserved — treat it as missing data, NEVER as evidence of a young or suspicious domain, and do not penalize verdict confidence solely for budget limits.\n"
         + iban_verify_nudge
@@ -2809,6 +2844,7 @@ def build_investigator_initial_prompt(
     identity_ctx: dict | None = None,
     mailbox_profile: Any = None,
     mailbox_norms: dict[str, Any] | None = None,
+    msg: Any = None,
 ) -> str:
     """Build compact initial investigation dossier with nonce-framed untrusted body."""
     f = facts or {}
@@ -2908,6 +2944,23 @@ def build_investigator_initial_prompt(
             "cannot_override_hard_floor": True,
             "hosts": list(sig.get("link_host_enrichment") or ())[:2],
         }
+    if links:
+        ls = features.summarize_link_roles(links, from_domain=f.get("from_domain") or "")
+        if ls["total"] > 0:
+            meta_summary["link_summary"] = ls
+    du_ctx = features.dual_use_sender_context(f.get("from_addr") or "")
+    if du_ctx:
+        meta_summary["dual_use_sender"] = du_ctx
+    if msg is not None:
+        try:
+            sel_info = features.dkim_selector_info(msg, sender_domain=f.get("from_domain") or "")
+        except Exception:
+            sel_info = None
+        if sel_info:
+            meta_summary["dkim_selector"] = sel_info
+    foreign_dkim_obs = [str(d) for d in (sig.get("foreign_dkim_fail_domains") or ())[:3] if d]
+    if foreign_dkim_obs:
+        meta_summary["foreign_dkim_fail_domains"] = foreign_dkim_obs
 
     for key in ("from_addr", "from_domain", "registrable_domain", "reply_to",
                 "return_path_domain", "subject", "claimed_org"):
@@ -3382,6 +3435,7 @@ def run_investigation(
         identity_ctx=identity_ctx,
         mailbox_profile=eff_mailbox_profile,
         mailbox_norms=eff_mailbox_norms,
+        msg=(message_context or {}).get("msg"),
     )
 
     messages: list[dict[str, str]] = [
