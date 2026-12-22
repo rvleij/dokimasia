@@ -12,6 +12,12 @@
 - Full isolated disposable-PG suite: `python3 scripts/test_disposable_pg.py`
 - Read-only deploy verification: `python3 scripts/dokimasia-deploy.py verify`
 
+## Product Vision & Anti-Hardcoding Discipline
+- **Deterministic rules are sensors, context, and narrow safety seatbelts — never a SpamAssassin-style scoring engine.** Use deterministic code to collect verified message facts, lookups, mailbox profiles, baselines, and historical PostgreSQL/IMAP context.
+- **Trigger investigation and let AI judge contextual risk.** When the message, checks, lookups, profile, baseline, or historical database data indicate investigation is needed, route to the unified Investigator so AI uses all gathered context to determine the threat level.
+- **Keep non-lowerable floors narrow and explicit.** Only high-certainty safety invariants and documented compound risk combinations stay non-lowerable; contextual and behavioral cues remain eligible for evidence-grounded AI clearance.
+- **Never escape into single-case or domain-specific hardcoded rules.** Do not fix bugs or false positives with domain-specific allowlists, one-off sender/provider hacks, or indiscriminate new hard floors. Verify every feature and fix against this vision: build general intelligence that improves sensors, context, or AI reasoning across all domains and mailbox types.
+
 ## Core Safety Invariants (Never Break)
 - Never set `\Seen` on reviewed mail and never overwrite human-set flags.
 - Preserve RFC 4315 single-UID `UID EXPUNGE` (`UIDPLUS` with guarded bare `EXPUNGE` fallback) and `Message-ID`-verified `COPY` to `AI Quarantine` (or configured review folder).

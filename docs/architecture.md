@@ -4,6 +4,18 @@ Dokimasia is a self-hosted, conversation-aware email security system sitting alo
 
 ---
 
+## Product Vision & Design Principles
+
+Dokimasia is built as an **AI-driven, conversation-aware security reviewer — never a rigid, SpamAssassin-style rules engine**:
+
+- **Deterministic layers are sensors, memory, and safety seatbelts.** Deterministic checks gather reliable facts about each message: authentication results, domain registration and mail posture, link and attachment inspection, mailbox profiles, behavioral baselines, payment anchors, and historical correspondence from PostgreSQL and read-only IMAP.
+- **Trigger investigation when context matters, then let AI judge the threat.** Whenever the message, lookups, profile, baselines, or historical data indicate that contextual judgment is needed, Dokimasia triggers the unified Investigator and hands it all gathered evidence so the AI — where it is strongest — evaluates the conversation and determines the actual level of threat.
+- **Keep non-lowerable boundaries small and intentional.** A narrow, explicitly documented set of high-certainty threats and dangerous combinations cannot be lowered by AI. All other contextual and behavioral signals remain lowerable by the Investigator when supported by grounded evidence.
+- **Solve generally across all domains and mailbox types — never with single-case patches.** When fixing a bug or false positive, do not escape into hardcoded exceptions, sender or domain-specific allowlists, provider-specific hacks, or new blanket hard floors that only work for one case or domain. Build smarter sensors, richer context, clearer evidence grounding, and stronger AI reasoning that work equally well across personal, family, business, billing, and support mailboxes.
+- **Verify every feature and fix against this vision.** Before adding a rule or changing triage behavior, ask: *Does this improve the facts, context, or general reasoning available to the AI — or is it a single-case rule taking contextual judgment away from the AI?*
+
+---
+
 ## 1. Core Architectural Guardrails
 
 Every part of the system enforces five hard boundaries:

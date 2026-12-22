@@ -8,6 +8,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Sta
 
 ## Unreleased
 
+## [2026.12.13] — AI-first architectural rebalance, Smart IBAN lifecycle & mailbox role profiles
+
+[Release notes and upgrade steps](docs/releases/v2026.12.13.md)
+
+### Changed
+- **Architectural refocus — deterministic sensors with AI judgment:** Rebalanced Dokimasia away from rigid, SpamAssassin-style hard rules and back to its core design: deterministic checks gather structured facts, lookups, mailbox norms, and history, while the unified background Investigator weighs that full context to judge actual threat level. Only a narrow, explicitly documented set of high-certainty threats and compound risk combinations stays non-lowerable.
+- **Unified investigation pipeline:** Retired legacy inline second-opinion LLM calls and legacy external Tier-3 hooks (existing configuration switches continue to load cleanly with a deprecation notice) in favor of one unified two-stage AI pipeline.
+- **Softer handling of top false-positive signals:** Authenticated personal display-name and domain-similarity alerts, isolated cousin domains, and uncataloged first-party marketing click wrappers are now soft review cues cleared automatically when corroborated by read-only tools (including Certificate Transparency age fallback) — and isolated cousin-domain or click-wrapper cues no longer independently trigger quarantine moves.
+- **Meaningful evidence grounding & deferred learning:** Grounded clearing now requires affirmative tool evidence (empty, failed, or missing lookups never clear a warning), pending investigations hold trust-bearing baseline learning until concluded, and delayed clearances protect newer warnings and human decisions while reconciling open Decision Cards and undelivered notices.
+- **Non-Rspamd parity:** Mailboxes on Gmail, Microsoft 365, Fastmail, and generic IMAP servers without Rspamd headers now receive full two-way correspondence lowering parity.
+
+### Added
+- **Context-aware Smart IBAN & explicit account lifecycle:** Passive footer, newsletter, and automatic-debit IBANs are ignored when payment classification is complete. Logical first-time and repeat invoices clear quietly in an explicit **observed** state (clearly separated from independently **verified** and **revoked** accounts, never self-promoting) with one-click *Verify* and *Revoke* controls in **Investigations**. Changed IBANs and any sender with a revoked account remain strictly locked for human review. Includes database migration `012-observed-iban-lifecycle.sql`.
+- **Per-mailbox role profiles & measured norms:** Optional `[mailbox_profile]` configuration (`strict_personal`, `balanced`, `business_ap`, `inbound_support`, plus plain-language `role_description`) and privacy-safe 90-day measured mailbox norms give both AI stages accurate inbox expectations without ever weakening hard security invariants.
+- **Locked-in product vision & Signal Behavior Matrix:** Documented the four-tier Signal Behavior Matrix, payment account lifecycle, and anti-hardcoding development principles across architecture documentation, contributor rules, and agent instructions.
+
+### Fixed
+- **Wave 3 detection quality & safety hardening:** Added structural bounce (RFC 3464) outer-integrity checks, HTML anchor parser fixes, passive-intel quota budgets, dedicated 64 KiB payment body scanning including encapsulated forwarded messages (`message/rfc822` / `message/global`), transactional lease fencing for payment baseline writes, and backward-compatible cross-version false-positive replay probes.
+
+---
+
 ## [2026.12.12] — Clearer warnings and fewer unnecessary moves
 
 [Release notes and upgrade steps](docs/releases/v2026.12.12.md)
