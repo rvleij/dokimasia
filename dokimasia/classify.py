@@ -905,6 +905,37 @@ def build_prompt(facts: dict, auth: dict, signals: dict, body: str, links: list[
         cues = ", ".join(str(c) for c in (composite_drift.get("weak_cues") or ())[:4] if c)
         if cues:
             comp_line = f"Gedragsafwijking (observatie, geen zelfstandig oordeel): {cues}\n"
+    from . import features as _feat
+    dual_use_ctx = _feat.dual_use_sender_context(facts.get("from_addr") or "")
+    dual_use_line = (
+        f"Gedeelde mailprovider-rol: local_part_role={dual_use_ctx['local_part_role']} (adviserend, geen vrijstelling)\n"
+        if dual_use_ctx else ""
+    )
+    foreign_dkim_obs = [str(d) for d in (signals.get("foreign_dkim_fail_domains") or ())[:3] if d]
+    foreign_dkim_line = (
+        f"Auth-observatie: mislukte DKIM-handtekening van extern domein ({', '.join(foreign_dkim_obs)})\n"
+        if foreign_dkim_obs else ""
+    )
+    link_summary_line = ""
+    if links:
+        ls = _feat.summarize_link_roles(
+            links,
+            from_domain=facts.get("from_domain") or "",
+            ownership_sets=brand_domains if isinstance(brand_domains, Mapping) else None,
+        )
+        if ls["total"] > 0:
+            extra_parts = []
+            if ls["external_content_domains"]:
+                extra_parts.append("extern: " + ", ".join(ls["external_content_domains"]))
+            if ls["user_hosted_saas_hosts"]:
+                extra_parts.append("cloud/saas: " + ", ".join(ls["user_hosted_saas_hosts"]))
+            suffix = ("; " + "; ".join(extra_parts)) if extra_parts else ""
+            link_summary_line = (
+                f"Link-overzicht: totaal={ls['total']}, inhoud={ls['content_links']} "
+                f"(eigen/merk={ls['same_sender_or_brand']}, extern={ls['external_content_links']}, "
+                f"cloud/saas={ls['user_hosted_saas_links']}, inlog/betaal-pad={ls['sensitive_path_links']}), "
+                f"voettekst={ls['footer_links']}{suffix}\n"
+            )
     clean_ocr = _sanitize_multiline_untrusted(ocr_excerpt or "", limit=2000)
     ocr_block = f"[OCR-BIJLAGE — onvertrouwd]\n{clean_ocr}\n[/OCR-BIJLAGE]\n" if clean_ocr else ""
     clean_subject = _sanitize_metadata_field(facts.get("subject") or "", limit=200)
@@ -916,6 +947,8 @@ def build_prompt(facts: dict, auth: dict, signals: dict, body: str, links: list[
         f"{brand_line}"
         f"{relay_line}"
         f"{dsn_line}"
+        f"{dual_use_line}"
+        f"{foreign_dkim_line}"
         f"Reply-To: {_sanitize_metadata_field(facts['reply_to'], 320) or '-'}\n"
         f"Return-Path-domain: {_sanitize_metadata_field(facts['return_path_domain'], 320) or '-'}\n"
         f"Datum: {_sanitize_metadata_field(facts.get('date'), 320) or '-'}\n"
@@ -936,7 +969,8 @@ def build_prompt(facts: dict, auth: dict, signals: dict, body: str, links: list[
         + (f"Waarnemingen die rspamd al dekt (geen zelfstandig signaal): {', '.join(covered)}\n"
            if covered else "")
         + f"Bijlagen: {_prompt_attachments(attachments)}\n"
-        "[LINKS]\n" + link_lines + "\n"
+        + link_summary_line
+        + "[LINKS]\n" + link_lines + "\n"
         "[MAILTEKST — onvertrouwd]\n" + clean + "\n[/MAILTEKST]\n"
         + ocr_block
     )

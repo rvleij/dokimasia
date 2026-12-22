@@ -13,6 +13,8 @@ from urllib.parse import urlparse
 
 from psycopg2.extras import execute_values
 
+from .features import MULTI_TENANT_SUFFIXES, is_multi_tenant_host  # noqa: F401
+
 log = logging.getLogger(__name__)
 
 _HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
@@ -20,9 +22,10 @@ _HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-
 # Shared root hosts that must NEVER enter exact-host phishing feeds (high multi-tenant FP risk).
 SHARED_ROOT_HOSTS = frozenset({
     "google.com", "www.google.com", "docs.google.com", "sites.google.com", "drive.google.com",
-    "forms.gle", "storage.googleapis.com", "mail.google.com", "accounts.google.com",
+    "forms.gle", "storage.googleapis.com", "firebasestorage.googleapis.com", "mail.google.com", "accounts.google.com",
     "microsoft.com", "www.microsoft.com", "forms.office.com", "onedrive.live.com",
     "login.microsoftonline.com", "sharepoint.com", "blob.core.windows.net",
+    "onmicrosoft.com", "onmicrosoft.de", "appspotmail.com",
     "github.com", "gist.github.com", "raw.githubusercontent.com",
     "apple.com", "www.apple.com", "icloud.com",
     "paypal.com", "www.paypal.com", "dropbox.com", "www.dropbox.com",
@@ -33,15 +36,6 @@ SHARED_ROOT_HOSTS = frozenset({
     "weebly.com", "wixsite.com", "azurewebsites.net", "surge.sh", "r2.dev",
 })
 
-# Multi-tenant hosting suffixes: exact attacker subdomains (e.g. evil-123.pages.dev)
-# are allowed as soft `review` hits, never hard-blocks, and their root is excluded above.
-MULTI_TENANT_SUFFIXES = (
-    "pages.dev", "vercel.app", "netlify.app", "web.app", "firebaseapp.com",
-    "workers.dev", "github.io", "canva.site", "blogspot.com", "wordpress.com",
-    "weebly.com", "wixsite.com", "azurewebsites.net", "surge.sh", "r2.dev",
-    "appspot.com", "herokuapp.com", "onrender.com", "fly.dev",
-)
-
 
 def _is_ip(host: str) -> bool:
     try:
@@ -49,11 +43,6 @@ def _is_ip(host: str) -> bool:
         return True
     except ValueError:
         return False
-
-
-def is_multi_tenant_host(host: str) -> bool:
-    h = (host or "").strip().lower().rstrip(".")
-    return any(h == s or h.endswith("." + s) for s in MULTI_TENANT_SUFFIXES)
 
 
 def normalize_host(raw: str) -> str | None:

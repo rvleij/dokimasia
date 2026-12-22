@@ -20,7 +20,9 @@ from urllib.parse import unquote, urlparse, urlsplit
 
 FREEMAIL = {"gmail.com", "googlemail.com", "hotmail.com", "outlook.com", "live.com", "yahoo.com",
             "icloud.com", "me.com", "proton.me", "protonmail.com", "gmx.de", "web.de",
-            "ziggo.nl", "kpnmail.nl", "home.nl", "telenet.be", "mail.ru", "yandex.com"}
+            "ziggo.nl", "kpnmail.nl", "home.nl", "telenet.be", "mail.ru", "yandex.com",
+            "t-online.de", "online.de", "freenet.de", "arcor.de", "bluewin.ch",
+            "orange.fr", "laposte.net"}
 
 # Multi-tenant / shared sender domains where thousands of unrelated senders or services share
 # one sender domain. Domain-level relation aggregation is strictly forbidden for these domains
@@ -32,6 +34,7 @@ SHARED_SENDER_DOMAINS = frozenset({
     "mailgun.org", "postmarkapp.com", "sparkpostmail.com",
     "exactonline.nl", "mollie.com", "stripe.com",
     "google.com", "microsoft.com", "mail.microsoft", "outlook.com", "icloud.com",
+    "onmicrosoft.com", "onmicrosoft.de", "appspotmail.com",
     "shopifyemail.com", "hubspotemail.net", "zendesk.com", "freshdesk.com",
     "intercom-mail.com", "typeform.com", "docusign.net",
 })
@@ -39,7 +42,7 @@ SHARED_SENDER_DOMAINS = frozenset({
 # Multi-tenant consumer / paid consumer mailbox providers not already in FREEMAIL
 # or SHARED_SENDER_DOMAINS. Kept separate from FREEMAIL so sender freemail scoring
 # in signals.py remains unchanged while preventing shared mailbox hosters from ever acting
-# as a private own_domain.
+# as a private own_domain or cross-aggregating trust via domain relations/baselines.
 SHARED_MAILBOX_DOMAINS = frozenset({
     "fastmail.com", "fastmail.fm", "fastmail.net", "fastmail.org",
     "mailbox.org", "posteo.de", "posteo.net", "migadu.com",
@@ -53,6 +56,36 @@ SHARED_MAILBOX_DOMAINS = frozenset({
 
 
 FREEMAIL_REPLY_DOMAINS = frozenset({'gmail.com', 'hotmail.com', 'outlook.com', 'yahoo.com'})
+
+_SERVICE_ROLE_LOCALS = frozenset({
+    "noreply", "no-reply", "donotreply", "do-not-reply", "info", "support", "service",
+    "kundenservice", "klantenservice", "billing", "factuur", "facturen", "rechnung",
+    "rechnungen", "invoice", "invoices", "newsletter", "news", "notifications",
+    "notification", "alerts", "alert", "security", "admin", "helpdesk", "sales",
+    "contact", "kontakt", "postmaster", "mailer-daemon", "team", "orders",
+    "bestellung", "bestellingen", "account", "accounts", "kundenportal",
+    "servicecenter", "webmaster",
+})
+_PERSONAL_SEP_RE = re.compile(r"^[a-z]{2,20}(?:[._-][a-z]{2,20})+$")
+_PERSONAL_INIT_RE = re.compile(r"^[a-z]\.[a-z]{2,20}$")
+_PERSONAL_DIGITS_RE = re.compile(r"^[a-z]{2,20}[0-9]{1,6}$")
+
+
+# Multi-tenant hosting suffixes: exact attacker subdomains (e.g. evil-123.pages.dev)
+# are allowed as soft `review` hits, never hard-blocks, and their root is excluded from
+# exact-host phishing feeds and aged-domain trust proofs.
+MULTI_TENANT_SUFFIXES = (
+    "pages.dev", "vercel.app", "netlify.app", "web.app", "firebaseapp.com",
+    "workers.dev", "github.io", "canva.site", "blogspot.com", "wordpress.com",
+    "weebly.com", "wixsite.com", "azurewebsites.net", "surge.sh", "r2.dev",
+    "appspot.com", "herokuapp.com", "onrender.com", "fly.dev",
+    "onmicrosoft.com", "onmicrosoft.de",
+)
+
+
+def is_multi_tenant_host(host: str) -> bool:
+    h = (host or "").strip().lower().rstrip(".")
+    return any(h == s or h.endswith("." + s) for s in MULTI_TENANT_SUFFIXES)
 
 
 def is_shared_sender_domain(dom: str) -> bool:
@@ -83,6 +116,38 @@ def is_shared_mailbox_domain(dom: str) -> bool:
     if td:
         candidates.add(td)
     return any(c in SHARED_MAILBOX_DOMAINS for c in candidates if c)
+
+
+def dual_use_sender_context(from_addr: str) -> dict | None:
+    """Classify factual local-part role on shared/dual-use mailbox domains (transient, zero PII)."""
+    addr = (from_addr or "").strip().lower()
+    if "@" not in addr:
+        return None
+    local_raw, _, dom = addr.rpartition("@")
+    dom = dom.strip().rstrip(".")
+    if not dom or not is_shared_mailbox_domain(dom):
+        return None
+    local = local_raw.split("+", 1)[0].strip()
+    if not local:
+        return None
+    if local in _SERVICE_ROLE_LOCALS:
+        role = "service_role"
+    elif any(token in _SERVICE_ROLE_LOCALS for token in re.split(r"[._-]+", local) if len(token) >= 4 and token in (
+        "noreply", "donotreply", "support", "kundenservice", "klantenservice",
+        "billing", "factuur", "facturen", "rechnung", "rechnungen", "invoice",
+        "invoices", "newsletter", "notifications", "security", "helpdesk",
+        "postmaster", "webmaster", "kundenportal", "servicecenter",
+    )):
+        role = "service_role"
+    elif (
+        _PERSONAL_SEP_RE.fullmatch(local)
+        or _PERSONAL_INIT_RE.fullmatch(local)
+        or _PERSONAL_DIGITS_RE.fullmatch(local)
+    ):
+        role = "personal_pattern"
+    else:
+        role = "other"
+    return {"shared_mailbox_domain": True, "local_part_role": role}
 
 
 SHORTENERS = {"bit.ly", "tinyurl.com", "t.co", "goo.gl", "ow.ly", "is.gd", "cutt.ly",
@@ -298,6 +363,24 @@ def _aligned_dkim_clause(from_addr: str, clause: str) -> bool:
     return bool(sender and sender == psl_domain(dom))
 
 
+_DKIM_DOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$")
+
+
+def _extract_dkim_clause_domain(clause: str) -> str:
+    """Extract normalized header.d (or header.i domain only) from a DKIM Authentication-Results clause."""
+    d_vals = re.findall(r"(?:^|\s)header\.d\s*=\s*([^\s]*)", clause, re.I | re.ASCII)
+    if len(d_vals) == 1:
+        dom = d_vals[0].strip().lower().rstrip(".")
+        if dom and len(dom) <= 253 and _DKIM_DOMAIN_RE.fullmatch(dom) and "." in dom:
+            return dom
+    i_vals = re.findall(r"(?:^|\s)header\.i\s*=\s*([^\s]*)", clause, re.I | re.ASCII)
+    if len(i_vals) == 1 and "@" in i_vals[0]:
+        dom = i_vals[0].rsplit("@", 1)[1].strip().lower().rstrip(".")
+        if dom and len(dom) <= 253 and _DKIM_DOMAIN_RE.fullmatch(dom) and "." in dom:
+            return dom
+    return ""
+
+
 @dataclass(frozen=True, repr=False)
 class AuthResults:
     """Transient edge evidence. Never persist the sender or the DKIM properties."""
@@ -311,6 +394,7 @@ class AuthResults:
     dmarc: str
     dkim_passes: tuple[str, ...]
     dkim_aligned: bool = False
+    dkim_fails: tuple[str, ...] = ()
 
 
 def trusted_auth_results(msg: EmailMessage, authserv_id: str, *, require_header_from=False) -> AuthResults:
@@ -320,6 +404,7 @@ def trusted_auth_results(msg: EmailMessage, authserv_id: str, *, require_header_
     results = {}
     repeated = set()
     dkim_passes = []
+    dkim_fails: list[str] = []
     submissions = []
     for part in _strip_ar_comments_and_quotes(body).split(";"):
         clause = part.strip()
@@ -335,6 +420,10 @@ def trusted_auth_results(msg: EmailMessage, authserv_id: str, *, require_header_
         results.setdefault(method, value if re.fullmatch(r"[a-z0-9_]+", value) else "other")
         if method == "dkim" and value == "pass":
             dkim_passes.append(clause)
+        elif method == "dkim" and value == "fail":
+            fail_dom = _extract_dkim_clause_domain(clause)
+            if fail_dom and fail_dom not in dkim_fails:
+                dkim_fails.append(fail_dom)
         if method == "dmarc":
             if value == "fail":
                 results["dmarc"] = "fail"
@@ -359,9 +448,70 @@ def trusted_auth_results(msg: EmailMessage, authserv_id: str, *, require_header_
         and from_addr
         and any(_aligned_dkim_clause(from_addr, clause) for clause in dkim_passes)
     )
+    trusted_fails = tuple(dkim_fails) if (stamp == "matched" and not duplicate) else ()
     return AuthResults(stamp, duplicate, bool(repeated & {"spf", "dkim", "dmarc"}),
                        from_addr, submitted_as, results.get("spf", "none"), results.get("dkim", "none"),
-                       results.get("dmarc", "none"), tuple(dkim_passes), dkim_aligned)
+                       results.get("dmarc", "none"), tuple(dkim_passes), dkim_aligned, trusted_fails)
+
+
+_DKIM_DATED_RE = re.compile(r"(?:^|[^0-9])20[0-3][0-9](?:[-_]?(?:0[1-9]|1[0-2])(?:[-_]?(?:0[1-9]|[12][0-9]|3[01]))?)?(?:$|[^0-9])")
+_DKIM_PROVIDER_STD_RE = re.compile(
+    r"^(?:selector\d+|google|k[1-9]|s[1-9]|pm|fm[1-9]|sig\d+|cm|zendesk\d+|hs\d+|mandrill|mte\d+|em\d+|mail|default)$",
+    re.I,
+)
+_DKIM_SEMANTIC_WORDS = frozenset({
+    "marketing", "transactional", "newsletter", "billing", "support", "noreply",
+    "corp", "mailgun", "postmark", "sendgrid", "ses", "bounce", "notify",
+    "alerts", "promo", "service", "info",
+})
+
+
+def _classify_dkim_selector(selector: str) -> str:
+    sel = (selector or "").strip().lower()
+    if not sel:
+        return "opaque"
+    if _DKIM_DATED_RE.search(sel):
+        return "dated"
+    if _DKIM_PROVIDER_STD_RE.fullmatch(sel):
+        return "provider_standard"
+    parts = [p for p in re.split(r"[^a-z]+", sel) if p]
+    if any(p in _DKIM_SEMANTIC_WORDS for p in parts):
+        return "semantic"
+    return "opaque"
+
+
+def dkim_selector_info(msg: EmailMessage, sender_domain: str = "") -> dict | None:
+    """Transient DKIM-Signature selector shape classification (zero raw selector persistence)."""
+    headers = msg.get_all("DKIM-Signature") or []
+    if not headers:
+        return None
+    sender_reg = registrable_domain((sender_domain or "").strip().lower().rstrip("."))
+    chosen_sel = ""
+    chosen_aligned = False
+    sig_count = 0
+    for raw in headers[:5]:
+        text = str(raw or "")
+        sig_count += 1
+        sel_m = re.search(r"(?:^|;)\s*s\s*=\s*([a-z0-9._-]+)", text, re.I | re.ASCII)
+        if not sel_m:
+            continue
+        sel = sel_m.group(1).strip().lower()
+        d_m = re.search(r"(?:^|;)\s*d\s*=\s*([a-z0-9.-]+)", text, re.I | re.ASCII)
+        d_dom = d_m.group(1).strip().lower().rstrip(".") if d_m else ""
+        aligned = bool(sender_reg and d_dom and registrable_domain(d_dom) == sender_reg)
+        if aligned and not chosen_aligned:
+            chosen_sel = sel
+            chosen_aligned = True
+        elif not chosen_sel:
+            chosen_sel = sel
+    if not chosen_sel:
+        return None
+    return {
+        "present": True,
+        "selector_pattern": _classify_dkim_selector(chosen_sel),
+        "aligned_signature": chosen_aligned,
+        "signature_count": sig_count,
+    }
 
 
 def verified_apple_private_relay(msg: EmailMessage, authserv_id: str) -> bool:
@@ -470,10 +620,88 @@ def _addr_list(value: str) -> list[tuple[str, str]]:
 _WORD_RE = re.compile(r"[a-z0-9]+")
 
 
+_HOMOGLYPH_FOLD_MAP = str.maketrans({
+    # Cyrillic visual lookalikes (lower & upper)
+    "\u0430": "a", "\u0410": "a",  # а, А
+    "\u0432": "b", "\u0412": "b",  # в, В
+    "\u0441": "c", "\u0421": "c",  # с, С
+    "\u0501": "d", "\u0500": "d",  # ԁ, Ԁ
+    "\u0435": "e", "\u0415": "e",  # е, Е
+    "\u04bb": "h", "\u04ba": "h",  # һ, Һ
+    "\u0456": "i", "\u0406": "i",  # і, І
+    "\u0458": "j", "\u0408": "j",  # ј, Ј
+    "\u043a": "k", "\u041a": "k",  # к, К
+    "\u043c": "m", "\u041c": "m",  # м, М
+    "\u043d": "h", "\u041d": "h",  # н, Н
+    "\u043e": "o", "\u041e": "o",  # о, О
+    "\u0440": "p", "\u0420": "p",  # р, Р
+    "\u0455": "s", "\u0405": "s",  # ѕ, Ѕ
+    "\u0442": "t", "\u0422": "t",  # т, Т
+    "\u0443": "y", "\u0423": "y",  # у, У
+    "\u0445": "x", "\u0425": "x",  # х, Х
+    "\u0475": "v", "\u0474": "v",  # ѵ, Ѵ
+    "\u0454": "e", "\u0404": "e",  # є, Є
+    # Greek visual lookalikes (lower & upper)
+    "\u03b1": "a", "\u0391": "a",  # α, Α
+    "\u03b2": "b", "\u0392": "b",  # β, Β
+    "\u03b5": "e", "\u0395": "e",  # ε, Ε
+    "\u03b6": "z", "\u0396": "z",  # ζ, Ζ
+    "\u03b7": "h", "\u0397": "h",  # η, Η
+    "\u03b9": "i", "\u0399": "i",  # ι, Ι
+    "\u03ba": "k", "\u039a": "k",  # κ, Κ
+    "\u03bc": "m", "\u039c": "m",  # μ, Μ
+    "\u03bd": "v", "\u039d": "n",  # ν, Ν
+    "\u03bf": "o", "\u039f": "o",  # ο, Ο
+    "\u03c1": "p", "\u03a1": "p",  # ρ, Ρ
+    "\u03c4": "t", "\u03a4": "t",  # τ, Τ
+    "\u03c5": "u", "\u03a5": "u",  # υ, Υ
+    "\u03c7": "x", "\u03a7": "x",  # χ, Χ
+})
+_DISPLAY_TOKEN_RE = re.compile(r"[^\W\d_]+", re.UNICODE)
+
+
+def _normalize_brand_text(text: str) -> str:
+    """Strip zero-width chars, fold visual homoglyphs and accents for brand token matching."""
+    cleaned = _ZERO_WIDTH_RE.sub("", str(text or "")).replace("\u00ad", "")
+    nfkc = unicodedata.normalize("NFKC", cleaned)
+    folded = nfkc.translate(_HOMOGLYPH_FOLD_MAP).casefold()
+    return unicodedata.normalize("NFKD", folded)
+
+
 def _words(text: str) -> list[str]:
-    """Lowercased, accent-folded words: 'ABN-AMRO  Bank' -> ['abn', 'amro', 'bank']."""
-    folded = unicodedata.normalize("NFKD", (text or "").lower())
-    return _WORD_RE.findall(folded)
+    """Lowercased, homoglyph- & accent-folded words: 'ABN-AMRO  Bank' -> ['abn', 'amro', 'bank']."""
+    return _WORD_RE.findall(_normalize_brand_text(text))
+
+
+def detect_display_script_obfuscation(display_name: str) -> dict:
+    """Detect zero-width chars or per-token LATIN+(CYRILLIC|GREEK) mixing in a display name.
+
+    Pure non-Latin names and separate-token bilingual names (e.g. 'Иван (Ivan)') return detected=False.
+    """
+    raw = str(display_name or "")
+    if not raw:
+        return {"detected": False, "mixed_script": False, "zero_width": False}
+    zero_width = bool(_ZERO_WIDTH_RE.search(raw))
+    stripped = _ZERO_WIDTH_RE.sub("", raw)
+    mixed_script = False
+    for token in _DISPLAY_TOKEN_RE.findall(stripped):
+        scripts: set[str] = set()
+        for ch in token:
+            name = unicodedata.name(ch, "")
+            if name.startswith("LATIN "):
+                scripts.add("LATIN")
+            elif name.startswith("CYRILLIC "):
+                scripts.add("CYRILLIC")
+            elif name.startswith("GREEK "):
+                scripts.add("GREEK")
+        if "LATIN" in scripts and (("CYRILLIC" in scripts) or ("GREEK" in scripts)):
+            mixed_script = True
+            break
+    return {
+        "detected": bool(mixed_script or zero_width),
+        "mixed_script": mixed_script,
+        "zero_width": zero_width,
+    }
 
 
 def mentions_brand(text: str, brand_names: tuple[str, ...]) -> bool:
@@ -1564,9 +1792,12 @@ class _AnchorLinkParser(HTMLParser):
     Uses stdlib `HTMLParser` tokenization so attribute values like `<img alt="<!--">`
     or `<style><!--</style>` RAWTEXT sequences cannot hide visible `<a>` tags, while
     retaining exact quoted raw `href` values for downstream tracker-coverage parity.
+    Also captures `<img alt>` inside active `<a>` tags so image-only or mixed
+    icon+CTA links cannot hide spoofed URL anchors.
     """
 
     SKIP = frozenset({"script", "style"})
+    _MAX_IMG_ALTS = 8
 
     def __init__(self, *, max_candidates: int):
         super().__init__(convert_charrefs=True)
@@ -1574,6 +1805,7 @@ class _AnchorLinkParser(HTMLParser):
         self._skip_depth = 0
         self._cur_href: str | None = None
         self._cur_text: list[str] = []
+        self._cur_alts: list[str] = []
         self.anchors: list[tuple[str, str]] = []
         self.truncated = False
 
@@ -1581,9 +1813,23 @@ class _AnchorLinkParser(HTMLParser):
         if self._cur_href is None:
             return
         href = self._cur_href
-        text = "".join(self._cur_text).strip()
+        visible = "".join(self._cur_text).strip()
+        if self._cur_alts:
+            alt_url = next(
+                (a.split()[0] for a in self._cur_alts if a.lower().startswith(("http://", "https://", "www."))),
+                "",
+            )
+            if not visible:
+                text = alt_url or " ".join(self._cur_alts).strip()
+            elif alt_url and not visible.lower().startswith(("http://", "https://", "www.")):
+                text = alt_url
+            else:
+                text = visible
+        else:
+            text = visible
         self._cur_href = None
         self._cur_text = []
+        self._cur_alts = []
         self.anchors.append((href, text))
 
     def handle_starttag(self, tag, attrs):
@@ -1607,6 +1853,14 @@ class _AnchorLinkParser(HTMLParser):
             raw_href = (m.group(1) if m.group(1) is not None else (m.group(2) or "")).strip()
             self._cur_href = raw_href
             self._cur_text = []
+            self._cur_alts = []
+        elif tag_l == "img" and self._cur_href is not None and len(self._cur_alts) < self._MAX_IMG_ALTS:
+            for k, v in attrs or ():
+                if (k or "").lower() == "alt" and v:
+                    alt = " ".join(str(v).split()).strip()[:200]
+                    if alt:
+                        self._cur_alts.append(alt)
+                    break
 
     def handle_endtag(self, tag):
         tag_l = (tag or "").lower()
@@ -1625,6 +1879,144 @@ class _AnchorLinkParser(HTMLParser):
     def close(self):
         super().close()
         self._flush_anchor()
+
+
+USER_HOSTED_STORAGE_DOMAINS: frozenset[str] = frozenset({
+    "storage.googleapis.com",
+    "storage.cloud.google.com",
+    "firebasestorage.googleapis.com",
+    "blob.core.windows.net",
+    "s3.amazonaws.com",
+    "r2.dev",
+    "drive.google.com",
+    "docs.google.com",
+    "1drv.ms",
+    "onedrive.live.com",
+    "dropbox.com",
+    "dl.dropboxusercontent.com",
+    "raw.githubusercontent.com",
+})
+_FOOTER_PATH_TOKENS = (
+    "/unsubscribe", "/opt-out", "/optout", "/preferences",
+    "/manage-preferences", "/email-preferences", "/privacy",
+    "/terms", "/impressum", "/datenschutz",
+)
+_FOOTER_ANCHOR_TOKENS = (
+    "unsubscribe", "afmelden", "abmelden", "uitschrijven",
+    "opt out", "opt-out", "privacy", "preferences",
+)
+_SENSITIVE_PATH_TOKENS = (
+    "/login", "/signin", "/sign-in", "/verify", "/confirm", "/reset",
+    "/password", "/account", "/billing", "/invoice", "/payment",
+    "/pay", "/update", "/secure", "/oauth", "/sso",
+)
+
+
+def _is_user_hosted_or_saas(host: str) -> bool:
+    h = (host or "").strip().lower().rstrip(".")
+    if not h:
+        return False
+    if any(h == d or h.endswith("." + d) for d in USER_HOSTED_STORAGE_DOMAINS):
+        return True
+    if any(h == d or h.endswith("." + d) for d in ABUSED_SAAS_DOMAINS):
+        return True
+    return is_multi_tenant_host(h)
+
+
+def summarize_link_roles(
+    links: list[dict],
+    *,
+    from_domain: str = "",
+    ownership_sets=None,
+) -> dict:
+    """Compact factual URL-level role & destination breakdown (zero raw URLs/paths/PII).
+
+    User-hosted storage/hosting buckets (GCS, Firebase, Azure Blob, S3, R2, etc.) and
+    abused SaaS / multi-tenant hosts are always counted as user_hosted_saas_links,
+    never treated as benign CDN/infra.
+    """
+    from_reg = registrable_domain((from_domain or "").strip().lower().rstrip("."))
+    sender_owners: set[str] = set()
+    if ownership_sets and from_domain:
+        from .brand_domains import VERIFIED
+        sets_map = ownership_sets if isinstance(ownership_sets, dict) else {}
+        if sets_map:
+            for name, doms in sets_map.items():
+                if from_reg and from_reg in {registrable_domain(str(d).lower()) for d in (doms or ())}:
+                    sender_owners.add(name)
+        if not sender_owners and from_reg:
+            for name, doms in VERIFIED.items():
+                if from_reg in doms:
+                    sender_owners.add(name)
+
+    def _same_brand(h: str, h_reg: str) -> bool:
+        if from_reg and h_reg == from_reg:
+            return True
+        if not sender_owners or not ownership_sets or not isinstance(ownership_sets, dict):
+            return False
+        for name in sender_owners:
+            doms = ownership_sets.get(name) or ()
+            if h_reg in {registrable_domain(str(d).lower()) for d in doms}:
+                return True
+            if h in {str(d).lower().rstrip(".") for d in doms}:
+                return True
+        return False
+
+    total = 0
+    content_links = 0
+    footer_links = 0
+    same_sender_or_brand = 0
+    external_content_links = 0
+    user_hosted_saas_links = 0
+    sensitive_path_links = 0
+    external_domains: set[str] = set()
+    saas_hosts: set[str] = set()
+
+    for link in (links or ())[:50]:
+        if not isinstance(link, dict):
+            continue
+        href = str(link.get("href") or "").strip()
+        if not href:
+            continue
+        parsed = safe_urlparse(href)
+        host = safe_url_hostname(href)
+        if not host:
+            continue
+        total += 1
+        path_l = (parsed.path or "").lower() if parsed is not None else ""
+        anchor_l = str(link.get("anchor") or "").strip().lower()
+        is_footer = (
+            any(tok in path_l for tok in _FOOTER_PATH_TOKENS)
+            or any(tok in anchor_l for tok in _FOOTER_ANCHOR_TOKENS)
+        )
+        if is_footer:
+            footer_links += 1
+            continue
+        content_links += 1
+        if any(tok in path_l for tok in _SENSITIVE_PATH_TOKENS):
+            sensitive_path_links += 1
+        h_reg = registrable_domain(host)
+        if _is_user_hosted_or_saas(host):
+            user_hosted_saas_links += 1
+            saas_hosts.add(host)
+        elif _same_brand(host, h_reg):
+            same_sender_or_brand += 1
+        else:
+            external_content_links += 1
+            if h_reg:
+                external_domains.add(h_reg)
+
+    return {
+        "total": total,
+        "content_links": content_links,
+        "footer_links": footer_links,
+        "same_sender_or_brand": same_sender_or_brand,
+        "external_content_links": external_content_links,
+        "user_hosted_saas_links": user_hosted_saas_links,
+        "sensitive_path_links": sensitive_path_links,
+        "external_content_domains": sorted(external_domains)[:5],
+        "user_hosted_saas_hosts": sorted(saas_hosts)[:5],
+    }
 
 
 def clean_extracted_url(raw: str) -> str:

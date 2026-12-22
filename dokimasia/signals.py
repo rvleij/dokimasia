@@ -13,10 +13,11 @@ from urllib.parse import unquote, urlparse
 
 from . import attachment_channel, fp_domains
 from .features import (FREEMAIL_REPLY_DOMAINS, SHORTENERS, abused_saas_hosts, auth_summary, body_analysis, bulk_reason,
-                       clean_extracted_url, dsn_report_info, extract_links, independent_reply_redirect,
-                       is_shared_mailbox_domain, mentions_brand, message_soft_limits, registrable_domain, reply_line,
-                       risky_attachments, rspamd_evidence, safe_url_hostname, sender_facts,
-                       trusted_auth_results, verified_apple_private_relay, verified_single_from_dmarc_pass)
+                       clean_extracted_url, detect_display_script_obfuscation, dsn_report_info, extract_links,
+                       independent_reply_redirect, is_shared_mailbox_domain, mentions_brand, message_soft_limits,
+                       registrable_domain, reply_line, risky_attachments, rspamd_evidence, safe_url_hostname,
+                       safe_urlparse, sender_facts, trusted_auth_results, verified_apple_private_relay,
+                       verified_single_from_dmarc_pass)
 
 from .baseline import (RAISING_DEVS, blocked_notice, human_blocked,
                        is_shared_sender_domain, own_domain_status, raising_devs,
@@ -807,6 +808,36 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
         trace.check("dmarc_fail", "insufficient_evidence", "missing_auth_results")
         trace.check("spf_fail_dkim_not_pass", "insufficient_evidence", "missing_auth_results")
 
+    # Foreign dkim=fail content-injection sensor (Item 1): a valid attacker signature can coexist
+    # with a failing signature from a forwarded/injected brand domain. Never suppress on untrusted
+    # List-Id headers; Stage 2 Investigator clears genuine mailing-list forwards.
+    edge_auth = trusted_auth_results(msg, authserv)
+    foreign_brand_fails: list[str] = []
+    foreign_other_fails: list[str] = []
+    if edge_auth.dkim_fails:
+        s_reg = facts["registrable_domain"]
+        s_owners = brand_owners(facts["from_domain"], ownership_sets)
+        for fail_dom in edge_auth.dkim_fails:
+            f_reg = registrable_domain(fail_dom)
+            if not f_reg or f_reg == s_reg:
+                continue
+            f_owners = brand_owners(f_reg, ownership_sets)
+            if f_owners - s_owners:
+                if f_reg not in foreign_brand_fails:
+                    foreign_brand_fails.append(f_reg)
+            elif f_reg not in foreign_other_fails:
+                foreign_other_fails.append(f_reg)
+    if foreign_brand_fails:
+        signal_codes.add("foreign_brand_dkim_fail")
+        hits.append(f"mislukte DKIM-handtekening van ander merkdomein ({', '.join(foreign_brand_fails[:2])})")
+        raise_to("foreign_brand_dkim_fail", "review", hits[-1])
+    elif not auth["stamped"]:
+        trace.check("foreign_brand_dkim_fail", "insufficient_evidence", "missing_auth_results")
+    elif foreign_other_fails:
+        trace.check("foreign_brand_dkim_fail", "no_match", "not_brand_domain")
+    else:
+        trace.check("foreign_brand_dkim_fail", "no_match", "criteria_not_met")
+
     # A mail that claims one of our OWN addresses while the edge did not stamp it as an
     # authenticated submission of that address is a forgery by construction — the one thing that
     # makes our own monitoring mail trustworthy ([skip_review]) is exactly what is missing. It may
@@ -882,6 +913,16 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
         trace.check("brand_mismatch", "insufficient_evidence", "display_name_missing")
     else:
         trace.check("brand_mismatch", "no_match", "criteria_not_met")
+
+    script_obf = detect_display_script_obfuscation(facts["display_name"])
+    if script_obf["detected"]:
+        signal_codes.add("mixed_script_display")
+        hits.append("afzendernaam mengt schriften of bevat onzichtbare tekens")
+        raise_to("mixed_script_display", "review", hits[-1])
+    elif not facts["display_name"]:
+        trace.check("mixed_script_display", "insufficient_evidence", "display_name_missing")
+    else:
+        trace.check("mixed_script_display", "no_match", "criteria_not_met")
 
     lk = None if verified_apple_relay else lookalike(facts["from_domain"], tuple(brand_domains))
     collision_decisions: set[str] = set()
@@ -997,14 +1038,39 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
     tracker_auth = {}
     dsn_info = dsn_report_info(msg)
     is_dsn = bool(dsn_info["is_dsn"])
+    userinfo_hit = ""
+    ip_host_hit = ""
+    ip_private_suppressed = False
+    is_local_mail = bool(auth.get("local_submission") or auth.get("local_mta_injected"))
+
+    def _check_ip_literal(raw_h: str) -> None:
+        nonlocal ip_host_hit, ip_private_suppressed
+        cand = str(raw_h or "").strip().strip("[]").lower()
+        if not cand:
+            return
+        try:
+            ip_obj = ipaddress.ip_address(cand)
+        except ValueError:
+            return
+        if is_local_mail and (ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_reserved):
+            ip_private_suppressed = True
+            return
+        if not ip_host_hit:
+            ip_host_hit = str(ip_obj)
+
     links = extract_links(msg, max_links, include_plain=True)
     if not links:
         trace.check("link_text_mismatch", "skipped", "no_links")
     for link in links:
+        parsed_href = safe_urlparse(link["href"])
+        if parsed_href is not None and (parsed_href.username is not None or "@" in (parsed_href.netloc or "")):
+            if not userinfo_hit:
+                userinfo_hit = safe_url_hostname(link["href"]) or "onbekend"
         host = safe_url_hostname(link["href"])
         if not host:
             trace.check("link_text_mismatch", "insufficient_evidence", "host_missing")
             continue
+        _check_ip_literal(host)
         if "xn--" in host:
             # rspamd's IDN/homograph handling covers this; ours is the fallback when it stayed quiet.
             credible_link |= note_covered(f"punycode-host {host}", level="review", hard=True, code="punycode_link")
@@ -1013,7 +1079,8 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
 
         anchor = link["anchor"]
         if anchor.lower().startswith(("http://", "https://", "www.")):
-            ahost = safe_url_hostname(anchor if "//" in anchor else "http://" + anchor)
+            anchor_tok = anchor.split()[0]
+            ahost = safe_url_hostname(anchor_tok if "//" in anchor_tok else "http://" + anchor_tok)
             href_dom = registrable_domain(host)
             anchor_dom = registrable_domain(ahost) if ahost else ""
             if not anchor_dom:
@@ -2148,6 +2215,33 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
     else:
         trace.check("composite_behavioral_drift", "skipped", "input_unavailable")
 
+    for raw_ip_cand in (*(qr_hosts or ()), *(att_link_hosts_ext or ()), *(att_link_hosts_first_party or ())):
+        _check_ip_literal(raw_ip_cand)
+    if userinfo_hit:
+        signal_codes.add("url_userinfo")
+        hits.append(f"link met gebruikersnaam/@ in adresautoriteit ({userinfo_hit})")
+        credible_link = True
+        raise_to("url_userinfo", "review", hits[-1])
+    elif links:
+        trace.check("url_userinfo", "no_match", "criteria_not_met")
+    else:
+        trace.check("url_userinfo", "skipped", "no_links")
+    if ip_host_hit:
+        signal_codes.add("url_ip_host")
+        hits.append(f"link gebruikt direct IP-adres ({ip_host_hit})")
+        credible_link = True
+        raise_to("url_ip_host", "review", hits[-1])
+    elif ip_private_suppressed:
+        trace.check(
+            "url_ip_host",
+            "suppressed",
+            "local_mta_injected" if auth.get("local_mta_injected") else "own_authenticated",
+        )
+    elif links or qr_hosts or att_link_hosts_ext or att_link_hosts_first_party:
+        trace.check("url_ip_host", "no_match", "criteria_not_met")
+    else:
+        trace.check("url_ip_host", "skipped", "no_links")
+
     result = {**display, "relation_kind": rel_kind,
             "facts": facts, "auth": auth, "hits": hits, "hard_hits": hard_hits,
             "signal_codes": sorted(signal_codes),
@@ -2158,6 +2252,8 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
             "first_contact": first_contact and personal_contact,
             "new_sender": new_sender,
             "credible_link": credible_link}
+    if foreign_other_fails:
+        result["foreign_dkim_fail_domains"] = foreign_other_fails[:3]
     if "freemail_reply_to" in signal_codes and independent_reply_redirect(msg):
         result["independent_reply_redirect"] = True
     if is_dsn:
@@ -2248,6 +2344,10 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
 CALIBRATION_SIGNAL_CODES = frozenset({
     "nieuwe_vorm",
     "brand_mismatch",
+    "foreign_brand_dkim_fail",
+    "url_userinfo",
+    "url_ip_host",
+    "mixed_script_display",
     "disposable_email",
     "openphish_host",
     "rdap_young",

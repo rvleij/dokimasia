@@ -115,9 +115,11 @@ def fetch_domain_age(domain: str, *, timeout: float = TIMEOUT_S,
         payload = json.loads(raw.decode("utf-8", errors="replace"))
     except ValueError:
         return {"domain": dom, "status": "unavailable", "created_at": None, "age_days": None, "young": False}
+    if not isinstance(payload, dict):
+        return {"domain": dom, "status": "unavailable", "created_at": None, "age_days": None, "young": False}
     created = parse_registration_date(payload)
     if created is None:
-        return {"domain": dom, "status": "not_found", "created_at": None, "age_days": None, "young": False}
+        return {"domain": dom, "status": "registered_no_age", "created_at": None, "age_days": None, "young": False}
     age_days = max(0, int((now_dt - created).total_seconds() // 86400))
     return {
         "domain": dom,
@@ -170,7 +172,11 @@ def lookup_domain_age(store, domain: str, *, transport=_default_transport,
                     (cached["created_at"], cached["age_days"], cached["status"], cached["checked_at"])
                     if isinstance(cached, dict) else cached
                 )
-                ttl = timedelta(days=CACHE_TTL_DAYS) if c_status == "ok" else timedelta(hours=NEG_CACHE_HOURS)
+                ttl = (
+                    timedelta(days=CACHE_TTL_DAYS)
+                    if c_status in ("ok", "registered_no_age")
+                    else timedelta(hours=NEG_CACHE_HOURS)
+                )
                 if c_checked and now_dt - c_checked <= ttl:
                     age = (
                         max(0, int((now_dt - c_created).total_seconds() // 86400))

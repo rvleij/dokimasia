@@ -50,6 +50,10 @@ SIGNAL_LABELS = {
     'ai_brand_domain_mismatch': 'AI merk-/domeinmismatch',
     'lookalike_domain_soft': 'Mogelijke domeingelijkenis (controle nodig)',
     'opaque_click_wrapper': 'Ondoorzichtige clicktracker op eigen link (controle nodig)',
+    'foreign_brand_dkim_fail': 'Mislukte DKIM-handtekening van extern merkdomein',
+    'url_userinfo': 'Link met gebruikersnaam/@ in adresautoriteit',
+    'url_ip_host': 'Link naar direct IP-adres',
+    'mixed_script_display': 'Gemengd schrift of onzichtbare tekens in afzendernaam',
 }
 
 FEED_LABELS = {
