@@ -64,15 +64,16 @@ def payment_anchor(payment):
     if not trace.enabled():
         return
     # Without a current account the comparison is undefined, even with anchors.
-    if "accounts" not in payment or payment.get("anchor_status") not in ("verified", "missing"):
+    status = payment.get("anchor_status")
+    if "accounts" not in payment or status not in ("verified", "observed", "revoked", "missing"):
         trace.check("payment_anchor", "insufficient_evidence", "history_unavailable", baseline="unknown")
     elif not payment["accounts"]:
         trace.check("payment_anchor", "insufficient_evidence", "account_missing",
-                    baseline="established" if payment["anchor_status"] == "verified" else "absent")
-    elif payment["anchor_status"] != "verified":
-        trace.check("payment_anchor", "insufficient_evidence", "baseline_missing", baseline="absent")
-    elif payment["changed"]:
+                    baseline="established" if status == "verified" else "absent")
+    elif payment.get("changed"):
         trace.check("payment_anchor", "triggered", "comparison_changed", baseline="changed")
+    elif status != "verified":
+        trace.check("payment_anchor", "insufficient_evidence", "baseline_missing", baseline="absent")
     else:
         trace.check("payment_anchor", "no_match", "comparison_matched", baseline="matched")
 

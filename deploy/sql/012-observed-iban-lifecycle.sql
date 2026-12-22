@@ -296,6 +296,8 @@ CREATE OR REPLACE FUNCTION dokimasia.resolve_verified_iban_receipt(
     SET search_path TO 'pg_catalog', 'pg_temp'
     AS $_$
         DECLARE
+            v_mb text;
+            v_sender text;
             v_rec dokimasia.verified_iban_receipt%ROWTYPE;
             v_new_status text;
             v_iban text;
@@ -306,6 +308,22 @@ CREATE OR REPLACE FUNCTION dokimasia.resolve_verified_iban_receipt(
                OR p_receipt_id IS NULL OR p_receipt_id <= 0 THEN
                 RETURN 'invalid';
             END IF;
+
+            -- Read sender identity unlocked first, then acquire the shared sender advisory lock
+            -- BEFORE locking verified_iban_receipt so lock order matches manage_payment_anchor
+            -- (advisory lock -> payment_anchors / verified_iban_receipt) with zero AB-BA deadlock.
+            SELECT mailbox, from_addr INTO v_mb, v_sender
+            FROM dokimasia.verified_iban_receipt
+            WHERE receipt_id = p_receipt_id
+              AND lower(mailbox) = lower(btrim(p_mailbox));
+
+            IF NOT FOUND THEN
+                RETURN 'not_found';
+            END IF;
+
+            PERFORM pg_advisory_xact_lock(
+                hashtextextended('payment-anchor:' || lower(btrim(v_mb)) || ':' || lower(btrim(v_sender)), 0)
+            );
 
             SELECT * INTO v_rec
             FROM dokimasia.verified_iban_receipt
@@ -336,10 +354,6 @@ CREATE OR REPLACE FUNCTION dokimasia.resolve_verified_iban_receipt(
                 END IF;
             END IF;
 
-            PERFORM pg_advisory_xact_lock(
-                hashtextextended('payment-anchor:' || lower(btrim(v_rec.mailbox)) || ':' || lower(btrim(v_rec.from_addr)), 0)
-            );
-
             UPDATE dokimasia.verified_iban_receipt
             SET status = v_new_status,
                 resolved_at = clock_timestamp()
@@ -369,15 +383,28 @@ CREATE OR REPLACE FUNCTION dokimasia.resolve_verified_iban_receipt(
                     revoked_by = NULL
                 WHERE dokimasia.payment_anchors.trust_state <> 'verified';
             ELSIF (p_action = 'revoke' OR (p_action = 'flag' AND v_rec.receipt_source = 'observed_context'))
+                  AND v_iban ~ '^[A-Z]{2}[0-9]{2}[A-Z0-9]{10,30}$'
+                  AND coalesce(btrim(v_rec.from_addr), '') <> ''
                   AND to_regclass('dokimasia.payment_anchors') IS NOT NULL THEN
-                UPDATE dokimasia.payment_anchors
-                SET trust_state = 'revoked',
-                    revoked_at = extract(epoch FROM clock_timestamp()),
-                    revoked_by = 'portal_iban_receipt:' || left(btrim(p_actor), 64)
-                WHERE lower(mailbox) = lower(v_rec.mailbox)
-                  AND lower(from_addr) = lower(v_rec.from_addr)
-                  AND upper(regexp_replace(iban, '\s+', '', 'g')) = v_iban
-                  AND trust_state <> 'verified';
+                INSERT INTO dokimasia.payment_anchors(
+                    mailbox, from_addr, iban, verified_by, source_message_id, verified_at,
+                    trust_state, revoked_at, revoked_by
+                ) VALUES (
+                    v_rec.mailbox,
+                    v_rec.from_addr,
+                    v_iban,
+                    'observed:revoked_receipt',
+                    v_rec.source_message_id,
+                    extract(epoch FROM clock_timestamp()),
+                    'revoked',
+                    extract(epoch FROM clock_timestamp()),
+                    'portal_iban_receipt:' || left(btrim(p_actor), 64)
+                )
+                ON CONFLICT (mailbox, from_addr, iban) DO UPDATE SET
+                    trust_state = 'revoked',
+                    revoked_at = EXCLUDED.revoked_at,
+                    revoked_by = EXCLUDED.revoked_by
+                WHERE dokimasia.payment_anchors.trust_state <> 'verified';
             END IF;
 
             RETURN v_new_status;

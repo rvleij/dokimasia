@@ -2282,82 +2282,107 @@ def _delayed_clear_blocked_reason(
         f"uid:{int(uidvalidity)}:{int(uid)}",
         (expected_mid or "").strip(),
     ) if s]
+    use_savepoint = not bool(getattr(db, "autocommit", True))
     try:
         with db.cursor() as cur:
-            cur.execute("SELECT to_regclass('dokimasia.decision_audit') IS NOT NULL AS ok")
-            if _first_col(cur.fetchone()) is True and source_ids:
-                cur.execute(
-                    """SELECT 1 FROM dokimasia.decision_audit
-                    WHERE lower(mailbox) = lower(%s)
-                      AND kind = 'mail'
-                      AND source_id = ANY(%s)
-                      AND lower(coalesce(choice, '')) <> 'deep_investigate'
-                      AND lower(coalesce(actor, '')) NOT LIKE 'dokimasia:%%'
-                    LIMIT 1""",
-                    (mailbox, source_ids),
-                )
-                if _is_hit_row(cur.fetchone()):
-                    return "human_decision_preserved"
-
-            cur.execute("SELECT to_regclass('dokimasia.decision') IS NOT NULL AS ok")
-            if _first_col(cur.fetchone()) is True and source_ids:
-                cur.execute(
-                    """SELECT 1 FROM dokimasia.decision
-                    WHERE lower(mailbox) = lower(%s)
-                      AND kind = 'mail'
-                      AND source_id = ANY(%s)
-                      AND status = 'answered'
-                      AND advice_for IS NULL
-                    LIMIT 1""",
-                    (mailbox, source_ids),
-                )
-                if _is_hit_row(cur.fetchone()):
-                    return "human_decision_preserved"
-
-            cur.execute("SELECT to_regclass('dokimasia.card_action') IS NOT NULL AS ok")
-            if _first_col(cur.fetchone()) is True:
-                cur.execute(
-                    """SELECT 1 FROM dokimasia.card_action
-                    WHERE lower(mailbox) = lower(%s)
-                      AND action IN ('hold', 'junk')
-                      AND (used_at IS NOT NULL OR status IN ('wacht', 'klaar'))
-                      AND (
-                          (uidvalidity = %s AND uid = %s)
-                          OR (
-                              %s <> '' AND %s <> ''
-                              AND lower(coalesce(addr, '')) = lower(%s)
-                              AND coalesce(mid, '') = %s
-                          )
-                      )
-                    LIMIT 1""",
-                    (
-                        mailbox,
-                        int(uidvalidity),
-                        int(uid),
-                        (from_addr or "").strip(),
-                        (expected_mid or "").strip(),
-                        (from_addr or "").strip(),
-                        (expected_mid or "").strip(),
-                    ),
-                )
-                if _is_hit_row(cur.fetchone()):
-                    return "human_decision_preserved"
-
-            if job_id is not None and int(job_id) > 0:
-                cur.execute("SELECT to_regclass('dokimasia.investigator_outbox') IS NOT NULL AS ok")
-                if _first_col(cur.fetchone()) is True:
+            if use_savepoint:
+                cur.execute("SAVEPOINT mg_delayed_clear_chk")
+            try:
+                cur.execute("SELECT to_regclass('dokimasia.decision_audit') IS NOT NULL AS ok")
+                if _first_col(cur.fetchone()) is True and source_ids:
                     cur.execute(
-                        """SELECT 1 FROM dokimasia.investigator_outbox
+                        """SELECT 1 FROM dokimasia.decision_audit
                         WHERE lower(mailbox) = lower(%s)
-                          AND uidvalidity = %s
-                          AND uid = %s
-                          AND job_id > %s
-                          AND target_level > 0
+                          AND kind = 'mail'
+                          AND source_id = ANY(%s)
+                          AND lower(coalesce(choice, '')) <> 'deep_investigate'
+                          AND lower(coalesce(actor, '')) NOT LIKE 'dokimasia:%%'
                         LIMIT 1""",
-                        (mailbox, int(uidvalidity), int(uid), int(job_id)),
+                        (mailbox, source_ids),
                     )
                     if _is_hit_row(cur.fetchone()):
-                        return "warning_superseded"
+                        if use_savepoint:
+                            cur.execute("RELEASE SAVEPOINT mg_delayed_clear_chk")
+                        return "human_decision_preserved"
+
+                cur.execute("SELECT to_regclass('dokimasia.decision') IS NOT NULL AS ok")
+                if _first_col(cur.fetchone()) is True and source_ids:
+                    cur.execute(
+                        """SELECT 1 FROM dokimasia.decision
+                        WHERE lower(mailbox) = lower(%s)
+                          AND kind = 'mail'
+                          AND source_id = ANY(%s)
+                          AND status = 'answered'
+                          AND advice_for IS NULL
+                        LIMIT 1""",
+                        (mailbox, source_ids),
+                    )
+                    if _is_hit_row(cur.fetchone()):
+                        if use_savepoint:
+                            cur.execute("RELEASE SAVEPOINT mg_delayed_clear_chk")
+                        return "human_decision_preserved"
+
+                cur.execute("SELECT to_regclass('dokimasia.card_action') IS NOT NULL AS ok")
+                if _first_col(cur.fetchone()) is True:
+                    cur.execute(
+                        """SELECT 1 FROM dokimasia.card_action
+                        WHERE lower(mailbox) = lower(%s)
+                          AND action IN ('hold', 'junk')
+                          AND (
+                              used_at IS NOT NULL
+                              OR lower(coalesce(result, '')) IN ('wacht', 'held', 'junked', 'moved', 'flagged')
+                          )
+                          AND (
+                              (uidvalidity = %s AND uid = %s)
+                              OR (
+                                  %s <> '' AND %s <> ''
+                                  AND lower(coalesce(addr, '')) = lower(%s)
+                                  AND coalesce(mid, '') = %s
+                              )
+                          )
+                        LIMIT 1""",
+                        (
+                            mailbox,
+                            int(uidvalidity),
+                            int(uid),
+                            (from_addr or "").strip(),
+                            (expected_mid or "").strip(),
+                            (from_addr or "").strip(),
+                            (expected_mid or "").strip(),
+                        ),
+                    )
+                    if _is_hit_row(cur.fetchone()):
+                        if use_savepoint:
+                            cur.execute("RELEASE SAVEPOINT mg_delayed_clear_chk")
+                        return "human_decision_preserved"
+
+                if job_id is not None and int(job_id) > 0:
+                    cur.execute("SELECT to_regclass('dokimasia.investigator_outbox') IS NOT NULL AS ok")
+                    if _first_col(cur.fetchone()) is True:
+                        cur.execute(
+                            """SELECT 1 FROM dokimasia.investigator_outbox
+                            WHERE lower(mailbox) = lower(%s)
+                              AND uidvalidity = %s
+                              AND uid = %s
+                              AND job_id > %s
+                              AND target_level > 0
+                            LIMIT 1""",
+                            (mailbox, int(uidvalidity), int(uid), int(job_id)),
+                        )
+                        if _is_hit_row(cur.fetchone()):
+                            if use_savepoint:
+                                cur.execute("RELEASE SAVEPOINT mg_delayed_clear_chk")
+                            return "warning_superseded"
+                if use_savepoint:
+                    cur.execute("RELEASE SAVEPOINT mg_delayed_clear_chk")
+            except Exception:
+                if use_savepoint:
+                    try:
+                        cur.execute("ROLLBACK TO SAVEPOINT mg_delayed_clear_chk")
+                        cur.execute("RELEASE SAVEPOINT mg_delayed_clear_chk")
+                    except Exception:
+                        pass
+                raise
     except Exception as exc:
         log.warning("delayed-clear guard check unavailable (%s); preserving existing warning", type(exc).__name__)
         return "warning_superseded"
@@ -2401,7 +2426,7 @@ def _reconcile_cleared_decision_and_notices(
     cancelled = 0
     cur.execute("SELECT to_regclass('dokimasia.decision_notice_batch') IS NOT NULL AS ok")
     has_batch = _first_col(cur.fetchone()) is True
-    cur.execute("SELECT to_regclass('dokimasia.decision_notice_batch_member') IS NOT NULL AS ok")
+    cur.execute("SELECT to_regclass('dokimasia.decision_notice_member') IS NOT NULL AS ok")
     has_member = _first_col(cur.fetchone()) is True
     if has_batch and has_member:
         cur.execute(
@@ -2409,11 +2434,11 @@ def _reconcile_cleared_decision_and_notices(
             SET state = 'cancelled'
             WHERE b.state = 'pending'
               AND EXISTS (
-                  SELECT 1 FROM dokimasia.decision_notice_batch_member m
+                  SELECT 1 FROM dokimasia.decision_notice_member m
                   WHERE m.batch_id = b.id AND m.decision_id = ANY(%s)
               )
               AND NOT EXISTS (
-                  SELECT 1 FROM dokimasia.decision_notice_batch_member m2
+                  SELECT 1 FROM dokimasia.decision_notice_member m2
                   JOIN dokimasia.decision d2 ON d2.id = m2.decision_id
                   WHERE m2.batch_id = b.id AND d2.status = 'open'
               )""",
@@ -2492,22 +2517,22 @@ def _stamp_checked_after_stage2(
         not state.get("message_id") or state["message_id"].strip().lower() != expected_mid.lower()
     ):
         return "checked_message_id_mismatch"
+    raw_flags = list(state.get("flags") or ())
+    delayed_block = _delayed_clear_blocked_reason(
+        db,
+        mailbox,
+        uidvalidity=uidvalidity,
+        uid=uid,
+        expected_mid=expected_mid,
+        from_addr=from_addr,
+        job_id=job_id,
+        raw_flags=raw_flags,
+        phase1_level=phase1_level,
+    )
+    if delayed_block:
+        return f"checked_{delayed_block}"
     opts = actions.label_opts(cfg)
     if clear_owned_warning:
-        raw_flags = list(state.get("flags") or ())
-        delayed_block = _delayed_clear_blocked_reason(
-            db,
-            mailbox,
-            uidvalidity=uidvalidity,
-            uid=uid,
-            expected_mid=expected_mid,
-            from_addr=from_addr,
-            job_id=job_id,
-            raw_flags=raw_flags,
-            phase1_level=phase1_level,
-        )
-        if delayed_block:
-            return f"checked_{delayed_block}"
         supports_kw = getattr(box, "supports_custom_keywords", True) is not False
         ledger_owned = False
         if not supports_kw and any(str(f).strip().lower() == "\\flagged" for f in raw_flags):

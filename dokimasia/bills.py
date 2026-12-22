@@ -205,9 +205,9 @@ def payment_deviation(accounts, anchors, *, mailbox, from_addr, message_id):
             observed.add(norm)
         else:
             verified.add(norm)
-    # Verified takes precedence over observed/revoked if duplicate rows exist in legacy data.
-    observed -= verified
-    revoked -= (verified | observed)
+    # Verified takes precedence over observed/revoked; revoked always beats unverified observed.
+    observed -= (verified | revoked)
+    revoked -= verified
     active_continuity = verified | observed
 
     normalized = [

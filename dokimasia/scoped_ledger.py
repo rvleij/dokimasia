@@ -337,25 +337,39 @@ class ScopedLedger:
         iban=iban.replace(' ','').upper()
         if not sender or not verified_by or not source_message_id or not valid_iban(iban):
             raise ValueError('verified anchor requires sender, valid account and explicit verification provenance')
+        scope = self._scope()
         if hasattr(self, 'dsn'):
-            lock_key = f'payment-anchor:{self._scope().strip().lower()}:{sender}'
+            lock_key = f'payment-anchor:{scope.strip().lower()}:{sender}'
+            self._write('BEGIN')
             try:
                 self._rows('SELECT pg_advisory_xact_lock(hashtextextended(?, 0))', (lock_key,))
-            except Exception:
-                pass
-            try:
-                self._write(
-                    "INSERT INTO payment_anchors(mailbox,from_addr,iban,verified_by,source_message_id,verified_at,trust_state,revoked_at,revoked_by) "
-                    "VALUES(?,?,?,?,?,?,'verified',NULL,NULL) "
-                    "ON CONFLICT(mailbox,from_addr,iban) DO UPDATE SET "
-                    "verified_by=excluded.verified_by,source_message_id=excluded.source_message_id,"
-                    "verified_at=excluded.verified_at,trust_state='verified',revoked_at=NULL,revoked_by=NULL",
-                    (self._scope(), sender, iban, verified_by, source_message_id, time.time()),
-                )
+                try:
+                    self._write('SAVEPOINT mg_vpa_trust')
+                    self._write(
+                        "INSERT INTO payment_anchors(mailbox,from_addr,iban,verified_by,source_message_id,verified_at,trust_state,revoked_at,revoked_by) "
+                        "VALUES(?,?,?,?,?,?,'verified',NULL,NULL) "
+                        "ON CONFLICT(mailbox,from_addr,iban) DO UPDATE SET "
+                        "verified_by=excluded.verified_by,source_message_id=excluded.source_message_id,"
+                        "verified_at=excluded.verified_at,trust_state='verified',revoked_at=NULL,revoked_by=NULL",
+                        (scope, sender, iban, verified_by, source_message_id, time.time()),
+                    )
+                    self._write('RELEASE SAVEPOINT mg_vpa_trust')
+                except Exception:
+                    self._write('ROLLBACK TO SAVEPOINT mg_vpa_trust')
+                    self._write('RELEASE SAVEPOINT mg_vpa_trust')
+                    self._write(
+                        'INSERT INTO payment_anchors(mailbox,from_addr,iban,verified_by,source_message_id,verified_at) '
+                        'VALUES(?,?,?,?,?,?) ON CONFLICT(mailbox,from_addr,iban) DO UPDATE SET '
+                        'verified_by=excluded.verified_by,source_message_id=excluded.source_message_id,'
+                        'verified_at=excluded.verified_at',
+                        (scope, sender, iban, verified_by, source_message_id, time.time()),
+                    )
+                self._write('COMMIT')
                 return
-            except Exception:
-                pass
-        self._write('INSERT INTO payment_anchors(mailbox,from_addr,iban,verified_by,source_message_id,verified_at) VALUES(?,?,?,?,?,?) ON CONFLICT(mailbox,from_addr,iban) DO UPDATE SET verified_by=excluded.verified_by,source_message_id=excluded.source_message_id,verified_at=excluded.verified_at',(self._scope(),sender,iban,verified_by,source_message_id,time.time()))
+            except BaseException:
+                self._write('ROLLBACK')
+                raise
+        self._write('INSERT INTO payment_anchors(mailbox,from_addr,iban,verified_by,source_message_id,verified_at) VALUES(?,?,?,?,?,?) ON CONFLICT(mailbox,from_addr,iban) DO UPDATE SET verified_by=excluded.verified_by,source_message_id=excluded.source_message_id,verified_at=excluded.verified_at',(scope,sender,iban,verified_by,source_message_id,time.time()))
 
     def payment_anchors(self, from_addr):
         return self._rows('SELECT * FROM payment_anchors WHERE mailbox=? AND lower(from_addr)=lower(?)',(self._scope(),from_addr))
@@ -374,24 +388,45 @@ class ScopedLedger:
         if not sender or not mid or not prov or not valid_iban(iban_norm):
             raise ValueError('observed anchor requires sender, valid IBAN, provenance, and source_message_id')
         scope = self._scope()
+        if hasattr(self, 'dsn'):
+            lock_key = f'payment-anchor:{scope.strip().lower()}:{sender}'
+            self._write('BEGIN')
+            try:
+                self._rows('SELECT pg_advisory_xact_lock(hashtextextended(?, 0))', (lock_key,))
+                existing = self._rows(
+                    'SELECT 1 AS ok FROM payment_anchors WHERE lower(mailbox)=lower(?) AND lower(from_addr)=lower(?) LIMIT 1',
+                    (scope, sender),
+                )
+                if existing:
+                    self._write('COMMIT')
+                    return False
+                try:
+                    self._write('SAVEPOINT mg_obs_trust')
+                    inserted = self._write(
+                        "INSERT INTO payment_anchors(mailbox,from_addr,iban,verified_by,source_message_id,verified_at,trust_state) "
+                        "VALUES(?,?,?,?,?,?,'observed') ON CONFLICT(mailbox,from_addr,iban) DO NOTHING",
+                        (scope, sender, iban_norm, prov, mid, time.time()),
+                    ) == 1
+                    self._write('RELEASE SAVEPOINT mg_obs_trust')
+                except Exception:
+                    self._write('ROLLBACK TO SAVEPOINT mg_obs_trust')
+                    self._write('RELEASE SAVEPOINT mg_obs_trust')
+                    inserted = self._write(
+                        'INSERT INTO payment_anchors(mailbox,from_addr,iban,verified_by,source_message_id,verified_at) '
+                        'VALUES(?,?,?,?,?,?) ON CONFLICT(mailbox,from_addr,iban) DO NOTHING',
+                        (scope, sender, iban_norm, prov, mid, time.time()),
+                    ) == 1
+                self._write('COMMIT')
+                return inserted
+            except BaseException:
+                self._write('ROLLBACK')
+                raise
         existing = self._rows(
             'SELECT 1 AS ok FROM payment_anchors WHERE mailbox=? AND lower(from_addr)=lower(?) LIMIT 1',
             (scope, sender),
         )
         if existing:
             return False
-        if hasattr(self, 'dsn'):
-            try:
-                inserted = self._write(
-                    "INSERT INTO payment_anchors(mailbox,from_addr,iban,verified_by,source_message_id,verified_at,trust_state) "
-                    "SELECT ?,?,?,?,?,?,'observed' WHERE NOT EXISTS ("
-                    "SELECT 1 FROM payment_anchors WHERE mailbox=? AND lower(from_addr)=lower(?)"
-                    ")",
-                    (scope, sender, iban_norm, prov, mid, time.time(), scope, sender),
-                ) == 1
-                return inserted
-            except Exception:
-                pass
         inserted = self._write(
             'INSERT INTO payment_anchors(mailbox,from_addr,iban,verified_by,source_message_id,verified_at) '
             'SELECT ?,?,?,?,?,? WHERE NOT EXISTS ('
@@ -399,7 +434,7 @@ class ScopedLedger:
             ')',
             (scope, sender, iban_norm, prov, mid, time.time(), scope, sender),
         ) == 1
-        if inserted and not hasattr(self, 'dsn'):
+        if inserted:
             self.db.commit()
         return inserted
 

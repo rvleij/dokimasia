@@ -378,14 +378,15 @@ class TestHardeningPrBUnit(unittest.TestCase):
     bool(_PG_SOCKET) and Path(str(_PG_SOCKET)).exists(),
     "disposable PG socket unavailable; run via scripts/test_disposable_pg.py",
 )
-class TestHardeningPrBPg(dpg.DecisionFixture):
+class TestHardeningPrBPg(dpg.DecisionFixture, unittest.TestCase):
     def _make_cfg(self, mailbox: str = "alice@example.org", *, mode: str = "flag_only", mark_checked: bool = False):
-        return config.Config(
-            imap=config.ImapCfg(host="imap.example.test", port=993, mailbox=mailbox, password=""),
-            llm=config.LlmCfg(backend="openai", model="test-model", endpoint="http://127.0.0.1:1"),
-            actions=config.ActionsCfg(mode=mode, mark_checked=mark_checked),
-            folders=config.FoldersCfg(review="AI Quarantine", sent="Sent", archive="Archive"),
-            investigator=config.InvestigatorCfg(enabled=True, model="test-inv", endpoint="http://127.0.0.1:1"),
+        import dataclasses
+        base = pay_cfg(mailbox)
+        return dataclasses.replace(
+            base,
+            actions=dataclasses.replace(base.actions, mode=mode, mark_checked=mark_checked),
+            folders=dataclasses.replace(base.folders, review="AI Quarantine", sent="Sent", archive="Archive"),
+            investigator_llm=config.InvestigatorLlmCfg(model="test-inv", base_url="http://127.0.0.1:1"),
         )
 
     def _raw_invoice_bytes(self, sender: str, mid: str, iban: str) -> bytes:
@@ -398,30 +399,49 @@ class TestHardeningPrBPg(dpg.DecisionFixture):
         m.set_content(f"Hi, please transfer EUR 120 to {iban}. Thanks!\n")
         return m.as_bytes()
 
-    def _job_payload(self, sender: str, iban: str, anchors=()) -> dict:
-        return {
-            "facts": {"from_addr": sender, "from_domain": "example.org", "registrable_domain": "example.org"},
-            "auth": AUTH_STRONG,
-            "signals": {
-                "floor": "review", "hard": False, "auth": AUTH_STRONG,
-                "facts": {"from_domain": "example.org", "registrable_domain": "example.org"},
-                "signal_codes": ["unanchored_iban"],
-            },
-            "verdict": {
-                "verdict": "safe", "confidence": 0.9, "category": "bill",
-                "payment_kind": "manual_payment_request", "asks_for": {"payment": True},
-                "bill": {"iban": iban},
-            },
-            "decision": {
-                "level": 1, "action": "flag_only", "colour": "yellow",
-                "kind": "review", "alert": True, "reasons": ["unanchored_iban"],
-            },
-            "payment": _pay_obs(iban, anchors=anchors),
-            "relation": {"in_n": 3, "out_n": 2, "in_junk": 0},
-            "domain_relation": {"dom": "example.org", "in_n": 3, "out_n": 2, "in_junk": 0},
-            "links": [],
-            "attachments": [],
+    def _job_payload(self, cfg, raw: bytes, sender: str, iban: str, anchors=()) -> dict:
+        from hashlib import sha256
+        from dokimasia import investigation_evidence as ev_mod
+        msg = features.parse_message(raw)
+        pay = _pay_obs(iban, anchors=anchors)
+        pay["attachment_coverage"] = []
+        v = classify.Verdict(
+            verdict="safe", confidence=0.9, category="bill",
+            payment_kind="manual_payment_request", asks_for={"payment": True},
+            bill={"iban": iban},
+        )
+        decision = SimpleNamespace(
+            level=1, action="flag_only", route="", colour="yellow",
+            kind="review", alert=True, reasons=["unanchored_iban"], bill={"iban": iban},
+        )
+        auth = ev_mod.safe_auth(ev_mod.edge_auth(msg, cfg, cfg.imap.mailbox))
+        sigs = {
+            "floor": "review", "hard": False, "auth": auth,
+            "facts": {"from_domain": "example.org", "registrable_domain": "example.org"},
+            "signal_codes": ["unanchored_iban"],
+            "history_hits": 0, "sent_to": True, "learned_spam": False, "rspamd_caught": False,
         }
+        snap = ev_mod.snapshot(
+            signals=sigs, verdict=v, payment=pay,
+            links=[], history=None,
+            incomplete=False,
+            max_links=cfg.limits.max_links,
+        )
+        return investigator_worker.build_job_payload(
+            facts={"from_addr": sender, "from_domain": "example.org", "registrable_domain": "example.org"},
+            auth=auth,
+            signals=sigs,
+            verdict=v,
+            decision=decision,
+            payment=pay,
+            relation={"in_n": 3, "out_n": 2, "in_junk": 0},
+            domain_relation={"dom": "example.org", "in_n": 3, "out_n": 2, "in_junk": 0},
+            links=[],
+            attachments=[],
+            evidence_snapshot=snap,
+            delivery_sha256=sha256(raw).hexdigest(),
+            max_links=cfg.limits.max_links,
+        )
 
     def _fake_box(self, raw: bytes, uid: int = 101, uidvalidity: int = 777, flags=None, mid: str = "<m@example.org>"):
         class _Box:
@@ -440,6 +460,8 @@ class TestHardeningPrBPg(dpg.DecisionFixture):
                 return {"flags": set(self.flags), "modseq": 10, "message_id": mid}
             def get_flags(self, u):
                 return set(self.flags)
+            def current_flags(self, u):
+                return list(self.flags)
             def remove_flag(self, u, f):
                 self.removed.append(f)
                 self.flags = [x for x in self.flags if x.lower() != f.lower()]
@@ -457,7 +479,7 @@ class TestHardeningPrBPg(dpg.DecisionFixture):
         mailbox = "alice@example.org"
         sender = "gardener@example.org"
         mid1 = "<obs-life-1@example.org>"
-        store = Store(f"postgresql://dokimasia_worker@/dokimasia?host={_PG_SOCKET}")
+        store = Store(self.admin.dsn)
         store.mailbox = mailbox
         self.addCleanup(store.close)
         cfg = self._make_cfg(mailbox)
@@ -473,10 +495,12 @@ class TestHardeningPrBPg(dpg.DecisionFixture):
         # 1. First logical invoice -> inserts trust_state='observed' + observed_context receipt!
         raw1 = self._raw_invoice_bytes(sender, mid1, IBAN_GARDENER)
         box1 = self._fake_box(raw1, uid=201, mid=mid1)
+        payload1 = self._job_payload(cfg, raw1, sender, IBAN_GARDENER)
+        self.assertFalse(payload1.get("inspection_incomplete"))
         investigator_worker.enqueue_job(
             store, mailbox=mailbox, uidvalidity=777, uid=201, message_id=mid1,
             gate_reasons=["unanchored_or_changed_iban"], phase1_level=1, phase1_verdict="review",
-            phase1_confidence=0.9, hold_alert=True, payload=self._job_payload(sender, IBAN_GARDENER),
+            phase1_confidence=0.9, hold_alert=True, payload=payload1,
         )
         job1 = investigator_worker.claim_next_job(store.db, mailbox)
         calls1 = iter([
@@ -509,17 +533,19 @@ class TestHardeningPrBPg(dpg.DecisionFixture):
             receipt_id, rec_src, rec_status, rec_url = rec_rows[0]
             self.assertEqual((rec_src, rec_status, rec_url), ("observed_context", "pending", ""))
 
-        # 2. Repeat invoice with SAME IBAN clears quietly and NEVER auto-promotes observed -> verified!
+        # 2. Repeat invoice with SAME IBAN via real build_job_payload (verifies investigation_evidence accepts
+        #    anchor_status='observed' without marking inspection_incomplete!) clears quietly and NEVER auto-promotes!
         mid2 = "<obs-life-2@example.org>"
         raw2 = self._raw_invoice_bytes(sender, mid2, IBAN_GARDENER)
         box2 = self._fake_box(raw2, uid=202, mid=mid2)
+        payload2 = self._job_payload(cfg, raw2, sender, IBAN_GARDENER, anchors=[{
+            "iban": IBAN_GARDENER, "trust_state": "observed", "verified_by": "observed:investigator_context",
+        }])
+        self.assertFalse(payload2.get("inspection_incomplete"))
         investigator_worker.enqueue_job(
             store, mailbox=mailbox, uidvalidity=777, uid=202, message_id=mid2,
             gate_reasons=["unanchored_or_changed_iban"], phase1_level=1, phase1_verdict="review",
-            phase1_confidence=0.9, hold_alert=True,
-            payload=self._job_payload(sender, IBAN_GARDENER, anchors=[{
-                "iban": IBAN_GARDENER, "trust_state": "observed", "verified_by": "observed:investigator_context",
-            }]),
+            phase1_confidence=0.9, hold_alert=True, payload=payload2,
         )
         job2 = investigator_worker.claim_next_job(store.db, mailbox)
         calls2 = iter([
@@ -566,7 +592,7 @@ class TestHardeningPrBPg(dpg.DecisionFixture):
             store, mailbox=mailbox, uidvalidity=777, uid=203, message_id=mid3,
             gate_reasons=["unanchored_or_changed_iban"], phase1_level=1, phase1_verdict="review",
             phase1_confidence=0.9, hold_alert=True,
-            payload=self._job_payload(sender, IBAN_GARDENER),  # stale payload claiming missing anchor!
+            payload=self._job_payload(cfg, raw3, sender, IBAN_GARDENER),  # stale payload claiming missing anchor!
         )
         job3 = investigator_worker.claim_next_job(store.db, mailbox)
         calls3 = iter([
@@ -600,13 +626,25 @@ class TestHardeningPrBPg(dpg.DecisionFixture):
             self.assertTrue(str(ver_by).startswith("portal_anchor:"))
             self.assertIsNone(rev_at)
 
+        # 6. scoped_ledger transactional advisory-locked verify & observed helpers work cleanly on PG.
+        self.assertFalse(store.record_observed_first_iban_anchor(sender, IBAN_ATTACKER, source_message_id="<x@example.org>"))
+        other_sender = "plumber@example.org"
+        self.assertTrue(store.record_observed_first_iban_anchor(other_sender, IBAN_ATTACKER, source_message_id="<p1@example.org>"))
+        store.verify_payment_anchor(other_sender, IBAN_ATTACKER, verified_by="test:explicit", source_message_id="<p1@example.org>")
+        with self.admin.cursor() as cur:
+            cur.execute(
+                "SELECT trust_state FROM dokimasia.payment_anchors WHERE mailbox=%s AND from_addr=%s",
+                (mailbox, other_sender),
+            )
+            self.assertEqual(cur.fetchone()[0], "verified")
+
     def test_stale_expired_worker_cannot_commit_observed_iban_trace_or_outbox(self):
         from dokimasia.store import Store
 
         mailbox = "alice@example.org"
         sender = "stale-gardener@example.org"
         mid = "<stale-lease@example.org>"
-        store = Store(f"postgresql://dokimasia_worker@/dokimasia?host={_PG_SOCKET}")
+        store = Store(self.admin.dsn)
         store.mailbox = mailbox
         self.addCleanup(store.close)
         cfg = self._make_cfg(mailbox)
@@ -624,7 +662,7 @@ class TestHardeningPrBPg(dpg.DecisionFixture):
         investigator_worker.enqueue_job(
             store, mailbox=mailbox, uidvalidity=777, uid=301, message_id=mid,
             gate_reasons=["unanchored_or_changed_iban"], phase1_level=1, phase1_verdict="review",
-            phase1_confidence=0.9, hold_alert=True, payload=self._job_payload(sender, IBAN_GARDENER),
+            phase1_confidence=0.9, hold_alert=True, payload=self._job_payload(cfg, raw, sender, IBAN_GARDENER),
         )
         claimed = investigator_worker.claim_next_job(store.db, mailbox)
         self.assertIsNotNone(claimed)
@@ -669,9 +707,9 @@ class TestHardeningPrBPg(dpg.DecisionFixture):
             cur.execute("DELETE FROM dokimasia.mail WHERE mailbox = %s AND uidvalidity = 777 AND uid IN (410, 411)", (mailbox,))
             cur.execute(
                 """INSERT INTO dokimasia.mail
-                    (mailbox, uidvalidity, uid, message_id, from_addr, status, action, level, effective_level)
-                VALUES (%s, 777, 410, %s, 'sender@example.org', 'classified', 'flag_only', 2, 2)""",
-                (mailbox, dup_mid),
+                    (mailbox, uidvalidity, uid, message_id, first_seen, from_addr, status, verdict, decision_evidence)
+                VALUES (%s, 777, 410, %s, 100.0, 'sender@example.org', 'classified', 'suspicious', %s)""",
+                (mailbox, dup_mid, json.dumps({"result": {"flagged": True}})),
             )
         self.admin.commit()
 
@@ -687,26 +725,30 @@ class TestHardeningPrBPg(dpg.DecisionFixture):
         from dokimasia.store import Store
 
         mailbox = "alice@example.org"
-        store = Store(f"postgresql://dokimasia_worker@/dokimasia?host={_PG_SOCKET}")
+        store = Store(self.admin.dsn)
         store.mailbox = mailbox
         self.addCleanup(store.close)
         cfg = self._make_cfg(mailbox, mode="flag_only", mark_checked=False)
+        cfg_checked = self._make_cfg(mailbox, mode="flag_only", mark_checked=True)
 
         with self.admin.cursor() as cur:
-            cur.execute("DELETE FROM dokimasia.decision_notice_batch_member")
+            cur.execute("DELETE FROM dokimasia.decision_notice_member")
             cur.execute("DELETE FROM dokimasia.decision_notice_batch")
             cur.execute("DELETE FROM dokimasia.decision_audit WHERE mailbox = %s", (mailbox,))
             cur.execute("DELETE FROM dokimasia.decision WHERE mailbox = %s", (mailbox,))
+            cur.execute("DELETE FROM dokimasia.card_action WHERE mailbox = %s", (mailbox,))
+            cur.execute("DELETE FROM dokimasia.alerts WHERE mailbox = %s", (mailbox,))
             cur.execute("DELETE FROM dokimasia.investigator_outbox WHERE mailbox = %s", (mailbox,))
             cur.execute("DELETE FROM dokimasia.investigator_job WHERE mailbox = %s", (mailbox,))
             cur.execute("DELETE FROM dokimasia.mail WHERE mailbox = %s AND uidvalidity = 777 AND uid IN (501, 502, 503, 504)", (mailbox,))
 
-            # Seed mail rows for 501 (human decision), 502 (deep_investigate only -> ok to clear + reconcile), 503 (open other), 504 (superseded)
+            # Seed mail rows for 501 (human decision), 502 (deep_investigate only -> ok to clear + reconcile),
+            # 503 (open other), 504 (human card_action hold -> blocks even mark_checked when hold_alert=True)
             for u in (501, 502, 503, 504):
                 cur.execute(
                     """INSERT INTO dokimasia.mail
-                        (mailbox, uidvalidity, uid, message_id, from_addr, status, action, level, effective_level, decision_evidence)
-                    VALUES (%s, 777, %s, %s, 'sender@example.org', 'classified', 'flag_only', 2, 2, '{}')""",
+                        (mailbox, uidvalidity, uid, message_id, first_seen, from_addr, status, verdict, decision_evidence)
+                    VALUES (%s, 777, %s, %s, 100.0, 'sender@example.org', 'classified', 'suspicious', '{}')""",
                     (mailbox, u, f"<dc-{u}@example.org>"),
                 )
             # Human decision on 501
@@ -723,61 +765,85 @@ class TestHardeningPrBPg(dpg.DecisionFixture):
                 VALUES ('human-actor', %s, 'mail', '777:502', 1, 'deep_investigate', 'queued')""",
                 (mailbox,),
             )
-            # Open Decision Cards for 502 and 503
+            # Human hold card_action on 504 (tests real card_action.result column and mark_checked guard!)
+            cur.execute(
+                """INSERT INTO dokimasia.card_action
+                    (nonce, action, mailbox, addr, mid, minted_at, used_at, result, uidvalidity, uid)
+                VALUES ('nonce-hold-504', 'hold', %s, 'sender@example.org', '<dc-504@example.org>',
+                        now(), NULL, 'wacht', 777, 504)""",
+                (mailbox,),
+            )
+            # Alerts + Open Decision Cards for 502 and 503
+            cur.execute(
+                "INSERT INTO dokimasia.alerts(mailbox, kind, text, created_at) VALUES (%s, 'high', 'Mail 502', 100.0) RETURNING id",
+                (mailbox,),
+            )
+            alert_502 = cur.fetchone()[0]
+            cur.execute(
+                "INSERT INTO dokimasia.alerts(mailbox, kind, text, created_at) VALUES (%s, 'high', 'Mail 503', 100.0) RETURNING id",
+                (mailbox,),
+            )
+            alert_503 = cur.fetchone()[0]
             cur.execute(
                 """INSERT INTO dokimasia.decision
-                    (mailbox, kind, source_id, source_version, status, summary, options)
-                VALUES (%s, 'mail', '777:502', 1, 'open', 'Suspicious mail 502', '["review_valid","review_spam"]'::jsonb)
+                    (mailbox, kind, source_id, source_version, source_digest, alert_id,
+                     published_at, deadline, status)
+                VALUES (%s, 'mail', '777:502', 1, 'd502', %s, now(), now() + interval '7 days', 'open')
                 RETURNING id""",
-                (mailbox,),
+                (mailbox, alert_502),
             )
             dec_502 = cur.fetchone()[0]
             cur.execute(
                 """INSERT INTO dokimasia.decision
-                    (mailbox, kind, source_id, source_version, status, summary, options)
-                VALUES (%s, 'mail', '777:503', 1, 'open', 'Suspicious mail 503', '["review_valid","review_spam"]'::jsonb)
+                    (mailbox, kind, source_id, source_version, source_digest, alert_id,
+                     published_at, deadline, status)
+                VALUES (%s, 'mail', '777:503', 1, 'd503', %s, now(), now() + interval '7 days', 'open')
                 RETURNING id""",
-                (mailbox,),
+                (mailbox, alert_503),
             )
             dec_503 = cur.fetchone()[0]
 
             # 1) Sole-member pending notice batch for dec_502 -> MUST be cancelled
             cur.execute(
-                "INSERT INTO dokimasia.decision_notice_batch(channel, target, state) VALUES ('ntfy', 't', 'pending') RETURNING id"
+                """INSERT INTO dokimasia.decision_notice_batch(id, recipient, kind, body, state)
+                VALUES (gen_random_uuid(), 'alice', 'mail', 'Notice 502', 'pending') RETURNING id"""
             )
             b_pending_solo = cur.fetchone()[0]
             cur.execute(
-                "INSERT INTO dokimasia.decision_notice_batch_member(batch_id, decision_id) VALUES (%s, %s)",
-                (b_pending_solo, dec_502),
+                "INSERT INTO dokimasia.decision_notice_member(decision_id, recipient, batch_id) VALUES (%s, 'alice', %s)",
+                (dec_502, b_pending_solo),
             )
             # 2) Already-sent notice batch for dec_502 -> MUST stay 'sent'
             cur.execute(
-                "INSERT INTO dokimasia.decision_notice_batch(channel, target, state) VALUES ('ntfy', 't', 'sent') RETURNING id"
+                """INSERT INTO dokimasia.decision_notice_batch(id, recipient, kind, body, state)
+                VALUES (gen_random_uuid(), 'bob', 'mail', 'Sent 502', 'sent') RETURNING id"""
             )
             b_sent = cur.fetchone()[0]
             cur.execute(
-                "INSERT INTO dokimasia.decision_notice_batch_member(batch_id, decision_id) VALUES (%s, %s)",
-                (b_sent, dec_502),
+                "INSERT INTO dokimasia.decision_notice_member(decision_id, recipient, batch_id) VALUES (%s, 'bob', %s)",
+                (dec_502, b_sent),
             )
             # 3) Multi-member pending batch containing dec_502 AND still-open dec_503 -> MUST stay 'pending'
             cur.execute(
-                "INSERT INTO dokimasia.decision_notice_batch(channel, target, state) VALUES ('ntfy', 't', 'pending') RETURNING id"
+                """INSERT INTO dokimasia.decision_notice_batch(id, recipient, kind, body, state)
+                VALUES (gen_random_uuid(), 'carol', 'mail', 'Multi 502+503', 'pending') RETURNING id"""
             )
             b_pending_multi = cur.fetchone()[0]
             cur.execute(
-                "INSERT INTO dokimasia.decision_notice_batch_member(batch_id, decision_id) VALUES (%s, %s), (%s, %s)",
-                (b_pending_multi, dec_502, b_pending_multi, dec_503),
+                "INSERT INTO dokimasia.decision_notice_member(decision_id, recipient, batch_id) "
+                "VALUES (%s, 'carol', %s), (%s, 'carol', %s)",
+                (dec_502, b_pending_multi, dec_503, b_pending_multi),
             )
 
-            # Outbox rows for 501 (human decision) and 502 (clean delayed clear)
-            for u, jid in ((501, 9001), (502, 9002)):
+            # Outbox rows for 501 (human decision), 502 (clean delayed clear), and 504 (held + card_action hold)
+            for u, jid, held in ((501, 9001, False), (502, 9002, False), (504, 9004, True)):
                 cur.execute(
                     """INSERT INTO dokimasia.investigator_job
                         (job_id, mailbox, uidvalidity, uid, message_id, gate_reasons,
                          phase1_level, phase1_verdict, phase1_confidence, hold_alert, status, payload)
-                    VALUES (%s, %s, 777, %s, %s, ARRAY['phase1_suspicious'], 2, 'suspicious', 0.8, false, 'completed',
+                    VALUES (%s, %s, 777, %s, %s, ARRAY['phase1_suspicious'], 2, 'suspicious', 0.8, %s, 'completed',
                             '{"facts":{"from_addr":"sender@example.org"}}'::jsonb)""",
-                    (jid, mailbox, u, f"<dc-{u}@example.org>"),
+                    (jid, mailbox, u, f"<dc-{u}@example.org>", held),
                 )
                 cur.execute(
                     """INSERT INTO dokimasia.investigator_outbox
@@ -807,6 +873,15 @@ class TestHardeningPrBPg(dpg.DecisionFixture):
         investigator_worker._apply_outbox_row(store, cfg, box_502, mailbox, row_502, "AI Quarantine", None)
         self.assertNotIn("\\Flagged", box_502.flags)
         self.assertNotIn("Dokimasia-Suspicious", box_502.flags)
+
+        # Drain 504 with mark_checked=True and hold_alert=True: card_action hold MUST block stamping Dokimasia-Checked!
+        box_504 = self._fake_box(b"", uid=504, mid="<dc-504@example.org>", flags=[])
+        with self.admin.cursor() as cur:
+            cur.execute("SELECT o.*, j.payload, j.hold_alert, j.phase1_level, j.gate_reasons FROM dokimasia.investigator_outbox o JOIN dokimasia.investigator_job j ON j.job_id=o.job_id WHERE o.uid=504")
+            cols = [d[0] for d in cur.description]
+            row_504 = dict(zip(cols, cur.fetchone()))
+        investigator_worker._apply_outbox_row(store, cfg_checked, box_504, mailbox, row_504, "AI Quarantine", None)
+        self.assertNotIn("Dokimasia-Checked", box_504.flags)
 
         with self.admin.cursor() as cur:
             cur.execute("SELECT status FROM dokimasia.decision WHERE id = %s", (dec_502,))
