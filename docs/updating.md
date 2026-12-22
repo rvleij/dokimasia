@@ -52,7 +52,7 @@ After recreating services, check health, an ordinary synthetic message, an autho
 ## Standard Upgrade Procedure (Prebuilt GHCR Images)
 
 ```bash
-# 1. Fetch updated compose definitions and release tags (or check out a tag such as v2026.12.4)
+# 1. Fetch updated compose definitions and release tags (or check out a tag such as v2026.12.14)
 git fetch origin
 git pull --ff-only origin main
 
@@ -114,7 +114,7 @@ settle_seconds = 120                 # wait after publish so multi-arch + extrac
 
 - **Detached updater isolation:** Updates run inside a temporary `auto-updater-*` container spawned from the current trusted `ops` image (no secrets passed via CLI/env) so recreating `ops` mid-cutover never aborts verification or rollback. Post-cutover notifications flush via `/state/ops/auto-update-notify-outbox.json` once `ops` boots.
 - **Multi-image consistency & `:edge` rebuild matching:** If attachment extraction is active, updates wait until the extractor image matches the exact candidate commit revision. On `channel = "edge"`, same-commit `v*` release rebuilds match `:sha-<40hex>` by commit SHA and `manifest_sha` rather than raw digest so stable tag rebuilds never leave `:edge` stuck in `waiting_settle`.
-- **Automatic pre-migration backups:** Whenever a candidate includes newer `deploy/sql/00N-*.sql` migrations, Dokimasia writes a verified custom-format `pg_dump` to `/state/backups/pre-update-*.dump` (`0600`) inside the `dokimasia_state` volume and aborts before changing `main` or containers if backup fails.
+- **Automatic pre-migration backups:** Whenever a candidate includes newer `deploy/sql/NNN-*.sql` migrations (currently `001`–`014`), Dokimasia writes a verified custom-format `pg_dump` to `/state/backups/pre-update-*.dump` (`0600`) inside the `dokimasia_state` volume and aborts before changing `main` or containers if backup fails.
 - **Circuit breaker:** If a candidate fails verification, cutover, or healthchecks, its commit SHA is recorded in `blocked_shas` (`/state/ops/auto-update.json`) so Dokimasia never retry-loops on a broken build. A newer commit supersedes the block automatically, or you can clear it manually after fixing the cause:
   ```bash
   docker compose exec ops python3 -m dokimasia.auto_update --clear-blocked
@@ -174,7 +174,7 @@ All secrets stay inside `.env` (or `.env.portal`) and are never baked into conta
 
 ### Image / Code-Only Rollback (No Schema Changes)
 
-This wave adds no schema migration. For a full deployment rollback, restore the saved checkout, matching image references, overrides and original host binding together. Preserve volumes and credentials. Older Compose definitions may pass the entire project environment to services again. Verify access before reopening the portal and check the worker and extractor revisions. The generated name lists can remain in place.
+When rolling back between two releases on the **same** schema version (for example, after a code-only patch), restore the saved checkout, matching image references, overrides and original host binding together while preserving volumes and credentials. Recent releases such as `v2026.12.13` (`012-observed-iban-lifecycle.sql`) and `v2026.12.14` (`013-aligned-dkim-manual-anchor.sql`, `014-rdap-no-age-and-bimi.sql`) **do** apply schema migrations — use the **Full Database + Code Rollback** section below with your pre-upgrade dump when rolling back across those migrations. Older Compose definitions may pass the entire project environment to services again. Verify access before reopening the portal and check the worker and extractor revisions. The generated name lists can remain in place.
 
 Set `DOKIMASIA_IMAGE_TAG=<previous-version>` in `.env` (or `git checkout "$(cat .last-known-good-sha)"`), then run:
 

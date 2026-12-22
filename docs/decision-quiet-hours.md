@@ -11,7 +11,7 @@ Dokimasia supports configurable quiet hours for non-urgent push notifications vi
 - **Idempotency & retries:** During a delivery outage, the pending batch keeps its original body, destination, and deduplication key, retrying with exponential backoff starting at **60 seconds** (up to 3600 seconds) — including when a Matrix server returns HTTP 200 without an event ID.
 - **Urgent bypass:** High-severity threats bypass quiet hours immediately:
   - Confirmed hard security evidence, **or**
-  - An unambiguous bank-account/IBAN change against a verified payment anchor.
+  - An unambiguous bank-account/IBAN change against a verified or observed payment anchor.
   - Routine warning prose or AI confidence alone never triggers the urgent bypass.
 - **Uninterrupted background protection:** IMAP inbox flagging, quarantine moves, and health monitoring continue running normally throughout quiet hours.
 

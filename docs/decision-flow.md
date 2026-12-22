@@ -52,7 +52,7 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    Start["Raw message <= 64 MiB"] --> Parse["Bounded MIME parse + edge Authentication-Results (spf, dkim, dmarc, dkim_aligned, local_submission)"]
+    Start["Raw message <= 64 MiB"] --> Parse["Bounded MIME parse + edge Authentication-Results (spf, dkim, dmarc, dkim_aligned, dkim_fails, selector shape, local_submission)"]
     Parse --> Dedupe{"Duplicate delivery or authenticated bypass?"}
     Dedupe -->|"Yes"| ExitSkip["Skip classification"]
     Dedupe -->|"No"| Gather["Correspondent + Thread + Relation Baseline + Body IBANs + Offline Attachment/OCR Sandbox"]
@@ -61,7 +61,7 @@ flowchart TD
     AttCov -->|"ok or unsupported in benign bucket (signature, image, audio_video, text, other)"| AttClean["Non-blocking for payment/lowering checks"]
     AttCov -->|"unsupported in blocking bucket (archive, office, message, risky) or missing mime_bucket or error/timeout/limit/encrypted/disabled"| AttGap["Blocking coverage gap (payment_attachment_unreadable / incomplete)"]
 
-    AttClean --> Rules["Deterministic rule_signals + Volume Anomaly + Public Intel + Drift + Flood"]
+    AttClean --> Rules["Deterministic rule_signals (incl. lowerable foreign_brand_dkim_fail, url_userinfo, url_ip_host, mixed_script_display + homoglyph folding, img-alt link_summary, dual-use local_part_role) + Volume + Public Intel + Drift + Flood"]
     AttGap --> Rules
     Rules --> FastLLM["Stage 1 Fast AI Triage ([llm]) -> verdict, confidence, asks_for, bill, payment_kind"]
     FastLLM --> PostModel["Optional post_model recheck (provider collision, thread pivot, novel sensitive ask)"]
@@ -104,7 +104,7 @@ flowchart TD
     Loop --> Val{"Valid verdict + confidence?"}
 
     Val -->|"Error / malformed / timeout"| ErrKeep["keep_human (or fallback_alert if hold_alert=true)"]
-    Val -->|"Higher risk and conf >= 0.75"| Upgrade["upgrade (level 1/2/3; quarantine move only if independently supported)"]
+    Val -->|"Higher risk and conf >= 0.75"| Upgrade["upgrade (level 1/2/3; quarantine move only if independently supported, incl. url_userinfo deceptive_link)"]
     Val -->|"verdict != safe or conf < 0.85"| LowKeep["keep_human (low_confidence)"]
     Val -->|"safe and conf >= 0.85"| HardGuards{"Hard Lowering Guards?"}
 
@@ -125,7 +125,7 @@ flowchart TD
     SentC1 -->|"Yes"| SoftClear["soft_clear (level 0)"]
     SentC1 -->|"No"| OrgC2{"Contract 2: org_baseline_corroboration (DMARC pass, non-shared, in_n >= 3)?"}
     OrgC2 -->|"Yes"| SoftClear
-    OrgC2 -->|"No"| AgedC2b{"Contract 2b: aged_domain (soft lookalike only)?"}
+    OrgC2 -->|"No"| AgedC2b{"Contract 2b: aged_domain (soft lookalike; non-shared/non-multi-tenant; RDAP not_found blocks CT-only, registered_no_age allows CT fallback)?"}
     AgedC2b -->|"Yes"| SoftClear
     AgedC2b -->|"No"| ImpBlock{"impersonation / lookalike still active?"}
     ImpBlock -->|"Yes"| UnprovenKeep["keep_human (unproven domain/sender)"]
@@ -182,5 +182,7 @@ flowchart TD
 | `dmarc=none`, `dkim=pass`, `dkim_aligned=True` | **Blocked** (tool hidden from prompt) | **Blocked** | **Allowed** | **Allowed** |
 | `dmarc=none`, `dkim=pass`, `dkim_aligned=False` (ESP/3rd-party) | **Blocked** | **Blocked** | **Blocked** | **Blocked** |
 | `dmarc=none`, `dkim=pass`, `dkim_aligned` missing (pre-upgrade row) | **Blocked** | **Blocked** | **Blocked** | **Blocked** |
-| `dmarc=fail` (any DKIM) | **Blocked** | **Blocked** | **Blocked** | **Blocked** |
-| `local_submission=True` or `local_mta_injected=True` | Blocked (non-public/not dmarc=pass) | Allowed | Allowed | Allowed |
+| `dmarc=fail` (any DKIM) | **Blocked** | **Blocked**\* | **Blocked** | **Blocked**\* |
+| `local_submission=True` or `local_mta_injected=True` | Blocked (non-public/not dmarc=pass) | Allowed | Allowed (unless `dmarc=fail`) | Allowed |
+
+*\*Precedence note: Python (`dokimasia/bills.py` and `dokimasia/investigator.py`) evaluates `local_submission` / `local_mta_injected` before checking `dmarc == "fail"` for columns 2 (`iban_context_ok`) and 4 (repeat verified anchor), whereas SQL `013-aligned-dkim-manual-anchor.sql` enforces `dmarc <> 'fail'` first for column 3 (`review_valid_anchor` stays blocked on `dmarc=fail` even for local submission).*

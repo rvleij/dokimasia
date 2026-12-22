@@ -95,7 +95,7 @@ Dokimasia uses a **two-tier AI pipeline** in `config/mailboxes/<label>.toml` so 
 
 Rules of thumb before you start:
 - **Keep `[llm]` fast and non-reasoning (and set `reasoning_effort` explicitly on hybrid models):** Slow thinking models in fast intake burn 10–20× more output tokens and stall inbox triage (`10–30s`/mail instead of `< 2s`). Hybrid models such as `deepseek-v4.1-flash-1214` default to `high` thinking if `reasoning_effort` is omitted, so set `reasoning_effort = "none"` or `"low"` explicitly in `[llm]` and reserve deep thinking for `[investigator_llm]`.
-- **Use a distinct, low-hallucination model family for `[investigator_llm]`:** Pairing a fast model in `[llm]` with a cautious, low-hallucination reasoning model from a **different** family in `[investigator_llm]` avoids correlated blind spots on second opinions and soft-floor clearances.
+- **Use a distinct, low-hallucination model family for `[investigator_llm]`:** Pairing a fast model in `[llm]` with a cautious, low-hallucination reasoning model from a **different** family in `[investigator_llm]` avoids correlated blind spots on deep investigations and soft-floor clearances.
 - **Reasoning models need `max_tokens = 0` and `temperature = "omit"`:** Hidden thinking tokens count toward `max_tokens`, so a fixed cap like `2000` can truncate JSON (`finish_reason = "length"`).
 - **Prefer providers with prompt caching:** Fast intake sends the same system prompt on every email, so prefix caching (OpenAI, OpenRouter sticky routes, local vLLM/SGLang) lowers input cost substantially.
 - **Local Ollama needs a non-empty dummy key:** Set `OLLAMA_API_KEY=ollama` in `.env` so Dokimasia's credential check succeeds even if your local server accepts unauthenticated requests.
@@ -112,7 +112,7 @@ docker compose ps
 ```
 
 On startup, Docker Compose automatically:
-1. Starts `postgres` (`pgvector/pgvector:pg17`) and enables `vector` support.
+1. Starts `postgres` (`pgvector/pgvector:0.8.7-pg17-trixie`) and enables `vector` support.
 2. Runs the one-shot `migrate` container (`python -m dokimasia.migrate`), creating restricted portal database roles and applying ordered SQL migrations idempotently.
 3. Starts `dokimasia` (live-first mailbox worker that immediately protects newly arriving mail, automatically runs silent background AI catch-up over the newest 30 days of `INBOX` mail while older mail awaits operator confirmation in the portal, plus Investigator and 7-day `Sent` Watch), `ops` (scheduled jobs + zero-LLM 180-day read-only conversation backfill across `INBOX`, `Archive`, and `Sent`), and `portal` (`http://127.0.0.1:8793/`).
 
@@ -227,11 +227,14 @@ Dokimasia handles bank account numbers (IBANs) according to context rather than 
 
 **Privacy guarantees:** Search queries strip out your email address, personal details, phone numbers, URLs, and the IBAN itself before leaving your server. Website checks only ever connect over HTTPS to the authenticated sender's own domain — never to links placed inside an email.
 
-Configure `[web_search]` in `config/instance.toml` using one of three supported providers:
+Configure `[features].web_verification = true` and `[web_search]` in `config/instance.toml` using one of three supported providers:
 
 **Option 1 — Brave Search (recommended cloud option, free tier available):**
 
 ```toml
+[features]
+web_verification = true
+
 [web_search]
 provider = "brave"
 api_key_env = "BRAVE_SEARCH_API_KEY"
@@ -244,6 +247,9 @@ Add `BRAVE_SEARCH_API_KEY=...` to `.env`.
 **Option 2 — Self-hosted SearXNG (no third-party search provider):**
 
 ```toml
+[features]
+web_verification = true
+
 [web_search]
 provider = "searxng"
 base_url = "http://searxng:8080"
@@ -254,6 +260,9 @@ daily_budget_per_mailbox = 25
 **Option 3 — Tavily:**
 
 ```toml
+[features]
+web_verification = true
+
 [web_search]
 provider = "tavily"
 api_key_env = "TAVILY_API_KEY"
@@ -263,10 +272,11 @@ daily_budget_per_mailbox = 25
 
 Add `TAVILY_API_KEY=...` to `.env`.
 
-After saving your configuration and `.env` changes, restart the mail monitor so the new settings take effect:
+After saving your configuration and `.env` changes, regenerate the scoped service environment list and recreate `dokimasia` so the new environment variables take effect:
 
 ```bash
-docker compose restart dokimasia
+python3 -m dokimasia.service_env
+docker compose up -d dokimasia
 ```
 
 ### Seed Public Scam Playbooks (Optional — Requires Embedding API Key)
@@ -318,7 +328,7 @@ timeout_s = 10.0
 daily_budget = 20
 ```
 
-Add `DOKIMASIA_A2A_PERSONAL_TOKEN` to `.env` and run `docker compose restart dokimasia`. A2A answers stay strictly **advisory** and isolated per mailbox. See [**A2A Personal & Specialist Agents (`docs/a2a-agents.md`)**](a2a-agents.md).
+Add `DOKIMASIA_A2A_PERSONAL_TOKEN` to `.env`, then run `python3 -m dokimasia.service_env && docker compose up -d dokimasia`. A2A answers stay strictly **advisory** and isolated per mailbox. See [**A2A Personal & Specialist Agents (`docs/a2a-agents.md`)**](a2a-agents.md).
 
 ---
 
@@ -327,8 +337,8 @@ Add `DOKIMASIA_A2A_PERSONAL_TOKEN` to `.env` and run `docker compose restart dok
 Roll out every new mailbox calmly in three stages in `config/mailboxes/primary.toml`:
 
 1. **`mode = "dark"` (Day 1–2):** Evaluates incoming mail and logs verdicts in the portal **without changing IMAP flags or folders**. Verify `SPF/DKIM/DMARC` parsing, `authserv_id`, and noise levels under **Mail Stream**.
-2. **`mode = "flag_only"` (Day 3–5):** Suspicious mail gets flagged directly in `INBOX` (`$MailFlagBit*` color flag, optional Thunderbird tag, or `\Flagged`) and stays put.
-3. **`mode = "move"` (Steady state):** Flags `suspicious` messages orange in `INBOX` (keeping Investigator-confirmed `suspicious` in `INBOX`), and moves clear `phishing` threats — as well as unread Dokimasia-flagged mail upgraded to `phishing` by the Investigator — to `AI Quarantine` (or configured `[folders].review`) with `Message-ID` verification and single-UID `UID EXPUNGE` (`UIDPLUS`, or guarded `EXPUNGE`), while preserving human-set flags and unread state (`\Seen`).
+2. **`mode = "flag_only"` (Day 3–5):** Suspicious mail gets flagged directly in `INBOX` (`$MailFlagBit*` color flag, `Dokimasia-*` keyword, optional Thunderbird tag, or Gmail `Dokimasia/<State>` label + `\Flagged`) and stays put.
+3. **`mode = "move"` (Steady state):** Flags `suspicious` messages orange in `INBOX` (keeping Investigator-confirmed `suspicious` in `INBOX`), and moves clear `phishing` threats — as well as unread Dokimasia-flagged mail upgraded to `phishing` by the Investigator when independent evidence supports the move (safe/review → phishing upgrades without independent proof stay red-flagged in `INBOX`) — to `AI Quarantine` (or configured `[folders].review`) with `Message-ID` verification and single-UID `UID EXPUNGE` (`UIDPLUS`, or guarded `EXPUNGE`), while preserving human-set flags and unread state (`\Seen`).
 
 After changing `config/mailboxes/primary.toml`, restart the mail monitor:
 
@@ -348,7 +358,7 @@ docker compose restart dokimasia
   - *Cause:* Docker Compose treats `$...` inside `.env` / `.env.portal` as variable interpolation, stripping segments of legacy `scrypt$...` hashes starting with `a`–`f`.
   - *Fix:* Generate a colon-delimited hash (`scrypt:16384:8:1:...`) via `python3 -m dokimasia.decision_access --hash-password`, save it in `.env` (`DOKIMASIA_PORTAL_PW_ADMIN`), and run `docker compose up -d portal` (or escape `$` as `$$` for legacy hashes).
 - **`SPF/DKIM/DMARC` shows `none/none/none` on normal incoming mail:** `[imap].authserv_id` in `config/mailboxes/primary.toml` does not match the hostname stamped before `;` in your provider's topmost `Authentication-Results` header. See [**IMAP Provider Setup**](imap-providers.md).
-- **Flags show as standard stars on Gmail:** Expected — Gmail does not support custom `$MailFlagBit*` keywords, so Dokimasia uses standard `\Flagged` and checks PostgreSQL ledger ownership before any automated unflagging or Investigator upgrade/quarantine move, leaving your manual stars untouched.
+- **Flags show as standard stars on Gmail:** Expected — Gmail does not support custom `$MailFlagBit*` keywords, so Dokimasia mirrors each state as a native `Dokimasia/<State>` Gmail label (`X-GM-EXT-1`, plus opt-in `Dokimasia/Checked`) alongside `\Flagged` (or labels-only with `gmail_star_warnings = false`). Dokimasia checks PostgreSQL ledger ownership before any automated unflagging or Investigator upgrade/quarantine move, leaving your manual stars untouched.
 - **Container exits with `inline secret key ... is forbidden`:** Move secrets to `.env` and use `*_env` references in TOML config files.
 - **`attachment-extractor` stays `unhealthy` on Ubuntu 24.04+:** `kernel.apparmor_restrict_unprivileged_userns=1` blocks nested `bwrap`. Apply the `compose.attachments-apparmor.yaml` override under **Step 5** above.
 - **LLM calls fail with `output truncated at max_tokens=...` or HTTP `400` on `temperature`:** Set `max_tokens = 0` and `temperature = "omit"` in `[investigator_llm]`, and keep a fast non-reasoning model in `[llm]`. See [**LLM Models & Provider Guide**](llm-providers.md#troubleshooting).
