@@ -50,6 +50,13 @@ class PaymentAnchorUnitTests(unittest.TestCase):
         self.assertIn("deploy/sql/007-attachment-iban-anchor-candidates.sql", integrity.DAEMON)
         self.assertIn("deploy/sql/007-attachment-iban-anchor-candidates.sql", integrity.PORTAL_ASSETS)
 
+    def test_migration_013_registered_in_integrity(self):
+        migs = {m["version"]: m["name"] for m in discover_migrations()}
+        self.assertEqual(migs.get(13), "013-aligned-dkim-manual-anchor.sql")
+        self.assertIn("deploy/sql/013-aligned-dkim-manual-anchor.sql", integrity.PROFILE_ASSETS)
+        self.assertIn("deploy/sql/013-aligned-dkim-manual-anchor.sql", integrity.DAEMON)
+        self.assertIn("deploy/sql/013-aligned-dkim-manual-anchor.sql", integrity.PORTAL_ASSETS)
+
     def test_format_iban_groups_four_characters(self):
         self.assertEqual(bills.format_iban("nl02abna0123456789"), "NL02 ABNA 0123 4567 89")
         self.assertEqual(bills.format_iban("NL02 ABNA 0123 4567 89"), "NL02 ABNA 0123 4567 89")
@@ -92,12 +99,20 @@ class PaymentAnchorPortalPgTests(DecisionFixture, unittest.TestCase):
         mid: str = "<flevo-18142@vliegclub-flevo.nl>",
         subject: str = "Beste Robin, de contributie over 2027",
         dmarc: str = "pass",
+        dkim: str = "pass",
+        dkim_aligned: bool | None = None,
+        local_submission: bool | None = None,
         hard: bool = False,
         changed: bool = False,
         uncertain: bool = False,
         obs_ibans: list[tuple[str, str]] | None = None,
         att_ibans: list[tuple[str, str]] | None = None,
     ) -> int:
+        auth_snap: dict[str, object] = {"spf": "pass", "dkim": dkim, "dmarc": dmarc}
+        if dkim_aligned is not None:
+            auth_snap["dkim_aligned"] = dkim_aligned
+        if local_submission is not None:
+            auth_snap["local_submission"] = local_submission
         ev = {
             "version": 1,
             "floor": "review",
@@ -106,7 +121,7 @@ class PaymentAnchorPortalPgTests(DecisionFixture, unittest.TestCase):
             "hard_hits": ["lookalike"] if hard else [],
             "hits": ["vraagt om: betaling"],
             "raises": [{"before": "safe", "floor": "review", "reasons": ["vraagt om: betaling"], "hits": ["vraagt om: betaling"]}],
-            "display_risk": {"auth": {"spf": "pass", "dkim": "pass", "dmarc": dmarc}, "spam_score": -1.42},
+            "display_risk": {"auth": auth_snap, "spam_score": -1.42},
             "payment": {"changed": changed, "uncertain": uncertain, "anchor_status": "verified" if changed else "missing"},
             "investigation": {
                 "id": f"inv-{uid}", "version": 1, "completed": True,
@@ -595,6 +610,59 @@ class PaymentAnchorPortalPgTests(DecisionFixture, unittest.TestCase):
                     (ident, "robin@example.com", IBAN_FLEVO, "actor-test"),
                 )
                 self.assertFalse(cur.fetchone()[0])
+
+    def test_migration_013_aligned_dkim_manual_anchor_auth_matrix(self):
+        # 1. dmarc=none + dkim=pass + dkim_aligned=True -> offered & succeeds
+        id_aligned = self._seed_mail_decision(
+            uid=901, mid="<m901@x.test>",
+            dmarc="none", dkim="pass", dkim_aligned=True,
+        )
+        # 2. dmarc=none + dkim=pass + dkim_aligned=False -> rejected
+        id_unaligned = self._seed_mail_decision(
+            uid=902, mid="<m902@x.test>",
+            dmarc="none", dkim="pass", dkim_aligned=False,
+        )
+        # 3. dmarc=none + dkim=pass + missing dkim_aligned (legacy row) -> rejected
+        id_legacy = self._seed_mail_decision(
+            uid=903, mid="<m903@x.test>",
+            dmarc="none", dkim="pass", dkim_aligned=None,
+        )
+        # 4. dmarc=fail + dkim=pass + dkim_aligned=True -> rejected
+        id_dmarc_fail = self._seed_mail_decision(
+            uid=904, mid="<m904@x.test>",
+            dmarc="fail", dkim="pass", dkim_aligned=True,
+        )
+        # 5. dmarc=none + dkim=none + local_submission=True -> offered & succeeds
+        id_local = self._seed_mail_decision(
+            uid=905, mid="<m905@x.test>",
+            dmarc="none", dkim="none", local_submission=True,
+        )
+
+        with closing(db("dokimasia_cards")) as conn:
+            for ident in (id_unaligned, id_legacy, id_dmarc_fail):
+                d = decision_read.detail(conn, ACL, ROBIN, ident)
+                self.assertNotIn("review_valid_anchor", d["choices"], f"must reject {ident}")
+                with conn, conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT dokimasia.portal_verify_payment_anchor(%s,%s,%s,%s)",
+                        (ident, "robin@example.com", IBAN_FLEVO, "actor-test"),
+                    )
+                    self.assertFalse(cur.fetchone()[0], f"SQL must reject {ident}")
+
+            actor = decisions.actor_for(ROBIN, SECRET)
+            for ident in (id_aligned, id_local):
+                d = decision_read.detail(conn, ACL, ROBIN, ident)
+                self.assertIn("review_valid_anchor", d["choices"], f"must offer anchor for {ident}")
+                self.assertEqual(d["anchor_candidate"]["iban"], IBAN_FLEVO)
+                basis = review_feedback.basis(SECRET, d, "review_valid_anchor", actor=actor)
+                res = decisions.answer(
+                    conn, acl=ACL, principal=ROBIN, key=SECRET,
+                    decision_id=ident, version=1, action="review_valid_anchor",
+                    review_basis=basis,
+                )
+                self.assertEqual(res["state"], "accepted")
+                self.assertEqual(res["choice"], "review_valid_anchor")
+                self.query("TRUNCATE payment_anchors")
 
 
 if __name__ == "__main__":

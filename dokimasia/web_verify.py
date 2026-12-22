@@ -36,7 +36,7 @@ from urllib.parse import quote_plus, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from .pipeline_metrics import timed_lookup
-from . import bills, config, imap_context, rdap
+from . import bills, config, features, imap_context, rdap
 from .public_suffix import registrable_domain
 
 log = logging.getLogger(__name__)
@@ -958,8 +958,14 @@ def verify_iban_on_sender_domain(
     if not auth_ok:
         return _miss("auth_not_passed")
 
-    # Gate 3: Public registrable sender domain.
-    if not reg_dom or not rdap.public_registration(reg_dom):
+    # Gate 3: Public, non-shared, non-multi-tenant registrable sender domain.
+    if (
+        not reg_dom
+        or not rdap.public_registration(reg_dom)
+        or features.is_shared_mailbox_domain(raw_dom)
+        or features.is_shared_mailbox_domain(reg_dom)
+        or features.is_multi_tenant_host(raw_dom)
+    ):
         return _miss("non_public_domain")
 
     # Gate 4: Operator opt-in for canonical domain fetching.

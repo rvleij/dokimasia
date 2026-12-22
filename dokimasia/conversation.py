@@ -725,7 +725,7 @@ def lookup_identity_context(
             vendors: list[str] = []
             for vrow in cur.fetchall():
                 dom = str(_row_values(vrow)[0] or "").strip().lower()
-                if dom and not baseline.is_shared_sender_domain(dom):
+                if dom and not baseline.is_shared_mailbox_domain(dom):
                     vendors.append(dom)
                     if len(vendors) >= MAX_VENDOR_DOMAINS:
                         break
@@ -826,7 +826,7 @@ def _is_domain_style_eligible(registrable_domain: str) -> bool:
         return False
     if dom in features.FREEMAIL or dom in tone.CONSUMER_DOMAINS:
         return False
-    if baseline.is_shared_sender_domain(dom):
+    if baseline.is_shared_mailbox_domain(dom):
         return False
     return True
 

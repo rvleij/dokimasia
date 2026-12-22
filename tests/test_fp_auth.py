@@ -32,22 +32,23 @@ def profile(msg):
 
 class TrustedStampTest(unittest.TestCase):
     def test_diagnostics_are_finite_and_distinguish_absence_and_mismatch(self):
-        for stamps, server, status, dkim, dmarc in (
-            ([], EDGE, "absent", "none", "none"),
-            ([PASS], "", "unmatched", "none", "none"),
-            ([PASS], "mx.example", "unmatched", "none", "none"),
-            ([PASS], "MX.EXAMPLE.COM", "matched", "pass", "pass"),
-            ([f"{EDGE}; dkim=temperror; dmarc=permerror"], EDGE, "matched", "temperror", "permerror"),
-            ([f"{EDGE}; dkim=not_a_public_value; dmarc=fail"], EDGE, "matched", "other", "fail"),
+        for stamps, server, status, dkim, dmarc, aligned in (
+            ([], EDGE, "absent", "none", "none", False),
+            ([PASS], "", "unmatched", "none", "none", False),
+            ([PASS], "mx.example", "unmatched", "none", "none", False),
+            ([PASS], "MX.EXAMPLE.COM", "matched", "pass", "pass", False),
+            ([f"{EDGE}; dkim=temperror; dmarc=permerror"], EDGE, "matched", "temperror", "permerror", False),
+            ([f"{EDGE}; dkim=not_a_public_value; dmarc=fail"], EDGE, "matched", "other", "fail", False),
+            ([f"{EDGE}; dkim=pass header.d=example.org; dmarc=none"], EDGE, "matched", "pass", "none", True),
         ):
             with self.subTest(stamps=stamps, server=server):
                 msg = message(*stamps)
                 auth = features.auth_summary(msg, server)
                 original = auth.copy()
                 self.assertEqual(features.auth_diagnostics(msg, server, auth),
-                                 dict(auth_stamp=status, dkim_state=dkim, dmarc_state=dmarc))
+                                 dict(auth_stamp=status, dkim_state=dkim, dmarc_state=dmarc, dkim_aligned=aligned))
                 self.assertEqual(auth, original)
-                self.assertEqual(set(auth), {"spf", "dkim", "dmarc", "stamped", "authserv",
+                self.assertEqual(set(auth), {"spf", "dkim", "dmarc", "dkim_aligned", "stamped", "authserv",
                                              "submitted_as", "local_submission", "local_mta_injected",
                                              "dkim_signed"})
 

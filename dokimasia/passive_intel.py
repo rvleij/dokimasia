@@ -66,6 +66,7 @@ _DEFAULT_NAMESERVERS = ("1.1.1.1", "8.8.8.8")
 _SPF_PREFIX_RE = re.compile(r"^v=spf1(?:\s|$)", re.IGNORECASE)
 _SPF_ALL_RE = re.compile(r"^([+\-~?])?all$", re.IGNORECASE)
 _DMARC_PREFIX_RE = re.compile(r"^v=dmarc1(?:\s*;|\s|$)", re.IGNORECASE)
+_BIMI_PREFIX_RE = re.compile(r"^v\s*=\s*bimi1(?:\s*;|\s|$)", re.IGNORECASE)
 _CT_NOT_BEFORE_RE = re.compile(
     r'"not_before"\s*:\s*"(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)"'
 )
@@ -85,6 +86,8 @@ def _empty_dns_posture(dom: str) -> dict:
         "spf_policy": "none",
         "has_dmarc": False,
         "dmarc_policy": "missing",
+        "has_bimi": False,
+        "bimi_has_vmc": False,
     }
 
 
@@ -406,8 +409,28 @@ def _parse_dmarc_records(records: list[str]) -> tuple[bool, str]:
     return False, "missing"
 
 
+def _parse_bimi_records(records: list[str]) -> tuple[bool, bool]:
+    """Parse v=BIMI1 TXT records into (has_bimi, bimi_has_vmc) without ever fetching l=/a= URLs."""
+    for raw in records or ():
+        text = str(raw or "").strip()
+        if not _BIMI_PREFIX_RE.match(text):
+            continue
+        has_vmc = False
+        for part in text.split(";"):
+            tag_val = part.strip()
+            if "=" not in tag_val:
+                continue
+            tag, val = tag_val.split("=", 1)
+            if tag.strip().lower() == "a":
+                cand = val.strip().lower()
+                if cand.startswith("https://") and len(cand) > len("https://"):
+                    has_vmc = True
+        return True, has_vmc
+    return False, False
+
+
 def dns_mail_posture(domain: str, *, timeout: float = DNS_TIMEOUT_S, dns_query=None) -> dict:
-    """Query registrable domain MX, SPF, and DMARC posture (fail-open, pure stdlib)."""
+    """Query registrable domain MX, SPF, DMARC, and advisory BIMI posture (fail-open, pure stdlib)."""
     dom = _norm_domain(domain)
     empty = _empty_dns_posture(dom)
     if not rdap.public_registration(dom):
@@ -435,9 +458,17 @@ def dns_mail_posture(domain: str, *, timeout: float = DNS_TIMEOUT_S, dns_query=N
     spf_raw = _run(dom, "TXT")
     dmarc_raw = _run(f"_dmarc.{dom}", "TXT")
 
+    # BIMI is strictly advisory; NXDOMAIN, timeout, or errors never degrade dns_mail_posture status.
+    try:
+        bimi_res = query_fn(f"default._bimi.{dom}", "TXT", timeout)
+        bimi_raw = list(bimi_res) if bimi_res is not None else []
+    except Exception:
+        bimi_raw = []
+
     mx_hosts = _parse_mx_records(mx_raw)
     has_spf, spf_policy = _parse_spf_records(spf_raw)
     has_dmarc, dmarc_policy = _parse_dmarc_records(dmarc_raw)
+    has_bimi, bimi_has_vmc = _parse_bimi_records(bimi_raw)
 
     return {
         "domain": dom,
@@ -448,6 +479,8 @@ def dns_mail_posture(domain: str, *, timeout: float = DNS_TIMEOUT_S, dns_query=N
         "spf_policy": spf_policy,
         "has_dmarc": has_dmarc,
         "dmarc_policy": dmarc_policy,
+        "has_bimi": has_bimi,
+        "bimi_has_vmc": bimi_has_vmc,
     }
 
 
@@ -621,7 +654,25 @@ def _strip_dns_bundle(dns_res: dict) -> dict:
         "spf_policy": str(dns_res.get("spf_policy") or "none"),
         "has_dmarc": bool(dns_res.get("has_dmarc", False)),
         "dmarc_policy": str(dns_res.get("dmarc_policy") or "missing"),
+        "has_bimi": bool(dns_res.get("has_bimi", False)),
+        "bimi_has_vmc": bool(dns_res.get("bimi_has_vmc", False)),
     }
+
+
+def _cache_has_bimi_columns(cur) -> bool:
+    cur.execute(
+        """SELECT EXISTS (
+               SELECT 1 FROM information_schema.columns
+               WHERE table_schema = 'dokimasia'
+                 AND table_name = 'passive_domain_cache'
+                 AND column_name = %s
+           )""",
+        ("has_bimi",),
+    )
+    row = cur.fetchone()
+    if not row:
+        return False
+    return bool(next(iter(row.values())) if isinstance(row, dict) else row[0])
 
 
 def _strip_ct_bundle(ct_res: dict) -> dict:
@@ -719,13 +770,24 @@ def lookup_domain_bundle(store, domain: str, *, dns_query=None, ct_transport=Non
                     "young_domain": bool(rdap_res.get("young")),
                 }
 
-            cur.execute(
-                """SELECT has_mx, mx_hosts, has_spf, spf_policy, has_dmarc, dmarc_policy,
-                          ct_first_seen, ct_age_days, ct_status, checked_at
-                   FROM dokimasia.passive_domain_cache
-                   WHERE domain = %s""",
-                (dom,),
-            )
+            has_bimi_cols = _cache_has_bimi_columns(cur)
+            if has_bimi_cols:
+                cur.execute(
+                    """SELECT has_mx, mx_hosts, has_spf, spf_policy, has_dmarc, dmarc_policy,
+                              has_bimi, bimi_has_vmc,
+                              ct_first_seen, ct_age_days, ct_status, checked_at
+                       FROM dokimasia.passive_domain_cache
+                       WHERE domain = %s""",
+                    (dom,),
+                )
+            else:
+                cur.execute(
+                    """SELECT has_mx, mx_hosts, has_spf, spf_policy, has_dmarc, dmarc_policy,
+                              ct_first_seen, ct_age_days, ct_status, checked_at
+                       FROM dokimasia.passive_domain_cache
+                       WHERE domain = %s""",
+                    (dom,),
+                )
             cached = cur.fetchone()
             if cached:
                 if isinstance(cached, dict):
@@ -735,16 +797,26 @@ def lookup_domain_bundle(store, domain: str, *, dns_query=None, ct_transport=Non
                     c_spf_policy = cached["spf_policy"]
                     c_has_dmarc = cached["has_dmarc"]
                     c_dmarc_policy = cached["dmarc_policy"]
+                    c_has_bimi = cached.get("has_bimi", False)
+                    c_bimi_has_vmc = cached.get("bimi_has_vmc", False)
                     c_ct_first = cached["ct_first_seen"]
                     c_ct_age = cached["ct_age_days"]
                     c_ct_status = cached["ct_status"]
                     c_checked = cached["checked_at"]
+                elif has_bimi_cols and len(cached) == 12:
+                    (
+                        c_has_mx, c_mx_hosts, c_has_spf, c_spf_policy,
+                        c_has_dmarc, c_dmarc_policy, c_has_bimi, c_bimi_has_vmc,
+                        c_ct_first, c_ct_age, c_ct_status, c_checked,
+                    ) = cached
                 else:
                     (
                         c_has_mx, c_mx_hosts, c_has_spf, c_spf_policy,
                         c_has_dmarc, c_dmarc_policy, c_ct_first,
                         c_ct_age, c_ct_status, c_checked,
                     ) = cached
+                    c_has_bimi = False
+                    c_bimi_has_vmc = False
 
                 checked_dt = _parse_iso_utc(c_checked)
                 ttl = timedelta(days=CACHE_TTL_DAYS) if c_ct_status == "ok" else timedelta(hours=NEG_CACHE_HOURS)
@@ -764,6 +836,8 @@ def lookup_domain_bundle(store, domain: str, *, dns_query=None, ct_transport=Non
                         "spf_policy": str(c_spf_policy or "none"),
                         "has_dmarc": bool(c_has_dmarc),
                         "dmarc_policy": str(c_dmarc_policy or "missing"),
+                        "has_bimi": bool(c_has_bimi),
+                        "bimi_has_vmc": bool(c_bimi_has_vmc),
                     }
                     ct_cached = {
                         "ct_status": str(c_ct_status or "unavailable"),
@@ -839,37 +913,75 @@ def lookup_domain_bundle(store, domain: str, *, dns_query=None, ct_transport=Non
     if not ct_quota_exhausted and not ct_budget_conserved:
         try:
             with db, db.cursor() as cur:
-                cur.execute(
-                    """INSERT INTO dokimasia.passive_domain_cache(
-                        domain, has_mx, mx_hosts, has_spf, spf_policy,
-                        has_dmarc, dmarc_policy, ct_first_seen, ct_age_days, ct_status, checked_at
+                if has_bimi_cols:
+                    cur.execute(
+                        """INSERT INTO dokimasia.passive_domain_cache(
+                            domain, has_mx, mx_hosts, has_spf, spf_policy,
+                            has_dmarc, dmarc_policy, has_bimi, bimi_has_vmc,
+                            ct_first_seen, ct_age_days, ct_status, checked_at
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (domain) DO UPDATE SET
+                            has_mx = EXCLUDED.has_mx,
+                            mx_hosts = EXCLUDED.mx_hosts,
+                            has_spf = EXCLUDED.has_spf,
+                            spf_policy = EXCLUDED.spf_policy,
+                            has_dmarc = EXCLUDED.has_dmarc,
+                            dmarc_policy = EXCLUDED.dmarc_policy,
+                            has_bimi = EXCLUDED.has_bimi,
+                            bimi_has_vmc = EXCLUDED.bimi_has_vmc,
+                            ct_first_seen = EXCLUDED.ct_first_seen,
+                            ct_age_days = EXCLUDED.ct_age_days,
+                            ct_status = EXCLUDED.ct_status,
+                            checked_at = EXCLUDED.checked_at""",
+                        (
+                            dom,
+                            dns_res["has_mx"],
+                            dns_res["mx_hosts"],
+                            dns_res["has_spf"],
+                            dns_res["spf_policy"],
+                            dns_res["has_dmarc"],
+                            dns_res["dmarc_policy"],
+                            dns_res["has_bimi"],
+                            dns_res["bimi_has_vmc"],
+                            ct_res["ct_first_seen"],
+                            ct_res["ct_age_days"],
+                            ct_res["ct_status"],
+                            now_dt,
+                        ),
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    ON CONFLICT (domain) DO UPDATE SET
-                        has_mx = EXCLUDED.has_mx,
-                        mx_hosts = EXCLUDED.mx_hosts,
-                        has_spf = EXCLUDED.has_spf,
-                        spf_policy = EXCLUDED.spf_policy,
-                        has_dmarc = EXCLUDED.has_dmarc,
-                        dmarc_policy = EXCLUDED.dmarc_policy,
-                        ct_first_seen = EXCLUDED.ct_first_seen,
-                        ct_age_days = EXCLUDED.ct_age_days,
-                        ct_status = EXCLUDED.ct_status,
-                        checked_at = EXCLUDED.checked_at""",
-                    (
-                        dom,
-                        dns_res["has_mx"],
-                        dns_res["mx_hosts"],
-                        dns_res["has_spf"],
-                        dns_res["spf_policy"],
-                        dns_res["has_dmarc"],
-                        dns_res["dmarc_policy"],
-                        ct_res["ct_first_seen"],
-                        ct_res["ct_age_days"],
-                        ct_res["ct_status"],
-                        now_dt,
-                    ),
-                )
+                else:
+                    cur.execute(
+                        """INSERT INTO dokimasia.passive_domain_cache(
+                            domain, has_mx, mx_hosts, has_spf, spf_policy,
+                            has_dmarc, dmarc_policy, ct_first_seen, ct_age_days, ct_status, checked_at
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (domain) DO UPDATE SET
+                            has_mx = EXCLUDED.has_mx,
+                            mx_hosts = EXCLUDED.mx_hosts,
+                            has_spf = EXCLUDED.has_spf,
+                            spf_policy = EXCLUDED.spf_policy,
+                            has_dmarc = EXCLUDED.has_dmarc,
+                            dmarc_policy = EXCLUDED.dmarc_policy,
+                            ct_first_seen = EXCLUDED.ct_first_seen,
+                            ct_age_days = EXCLUDED.ct_age_days,
+                            ct_status = EXCLUDED.ct_status,
+                            checked_at = EXCLUDED.checked_at""",
+                        (
+                            dom,
+                            dns_res["has_mx"],
+                            dns_res["mx_hosts"],
+                            dns_res["has_spf"],
+                            dns_res["spf_policy"],
+                            dns_res["has_dmarc"],
+                            dns_res["dmarc_policy"],
+                            ct_res["ct_first_seen"],
+                            ct_res["ct_age_days"],
+                            ct_res["ct_status"],
+                            now_dt,
+                        ),
+                    )
         except Exception as exc:
             log.warning("passive_intel cache write skipped (%s)", type(exc).__name__)
 

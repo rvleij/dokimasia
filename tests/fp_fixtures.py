@@ -254,7 +254,7 @@ MAILBOX_CASES = {
     "legacy": ((FLAG, "$DokimasiaReview"), (CHECKED,)),
     "human": ((FLAG, "Work"), (FLAG, "Work")),
     "human-checked": ((FLAG, CHECKED), (FLAG, CHECKED)),
-    "disabled": ((FLAG, REVIEW), (FLAG, REVIEW)),
+    "disabled": ((FLAG, REVIEW), ()),
     "dark": ((FLAG, REVIEW), (FLAG, REVIEW)),
     "observe": ((FLAG, REVIEW), (FLAG, REVIEW)),
     "held": ((), (CHECKED,)),

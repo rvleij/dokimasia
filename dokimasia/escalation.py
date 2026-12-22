@@ -44,7 +44,7 @@ from .baseline import DORMANT_DAYS, human_trusted, own_domain_status, raising_de
 from .classify import CATEGORIES
 from .features import _words, bulk_reason
 from .signals import DEV_TEXTS
-from . import decision_trace as trace, policy
+from . import attachment_channel, bills, decision_trace as trace, policy
 
 
 def _clean_claimed_org(verdict) -> str:
@@ -290,13 +290,10 @@ def routine_established_payment(*, signals: dict, verdict, payment: dict | None,
             or getattr(verdict, "category", None) != "bill"):
         return False
 
+    pay = payment if payment is not None else (signals.get("payment") or {})
     auth = signals.get("auth") or {}
-    auth_strong = bool(
-        (auth.get("dkim") == "pass" and auth.get("dmarc") == "pass")
-        or auth.get("local_submission")
-        or auth.get("local_mta_injected")
-    )
-    if not auth_strong:
+    verified_match = bills.verified_anchor_matches_payment(verdict, pay)
+    if not bills.payment_auth_satisfied(auth, verified_anchor_match=verified_match):
         return False
 
     if (signals.get("hard") or signals.get("hard_hits")
@@ -308,19 +305,15 @@ def routine_established_payment(*, signals: dict, verdict, payment: dict | None,
     if any(asks.get(k) for k in ("credentials", "personal_data", "off_channel")):
         return False
 
-    pay = payment if payment is not None else (signals.get("payment") or {})
     if pay.get("changed") or pay.get("uncertain"):
         return False
 
-    if any(
-        isinstance(r, dict) and r.get("status") != "ok"
-        for r in (pay.get("attachment_coverage") or ())
-    ):
+    if attachment_channel.has_blocking_coverage_gap(pay.get("attachment_coverage")):
         return False
 
     accounts = pay.get("accounts") or []
 
-    from .baseline import is_shared_sender_domain
+    from .baseline import is_shared_mailbox_domain
     rel_kind = (relation or {}).get("kind") if isinstance(relation, dict) else None
     rel_source = (relation or {}).get("kind_source") if isinstance(relation, dict) else None
     in_n, out_n, in_junk = _relation_counts(relation)
@@ -330,7 +323,7 @@ def routine_established_payment(*, signals: dict, verdict, payment: dict | None,
     dom_ok = bool(
         isinstance(domain_relation, dict)
         and auth.get("dmarc") == "pass"
-        and not is_shared_sender_domain(dom_name)
+        and not is_shared_mailbox_domain(dom_name)
         and int(domain_relation.get("in_n") or 0) >= 5
         and int(domain_relation.get("in_junk") or 0) == 0
     )
@@ -431,13 +424,10 @@ def routine_newsletter_paid_service(*, signals: dict, verdict,
             or pay.get("accounts") or pay.get("unknown_accounts")):
         return False
 
-    if any(
-        isinstance(r, dict) and r.get("status") != "ok"
-        for r in (pay.get("attachment_coverage") or ())
-    ):
+    if attachment_channel.has_blocking_coverage_gap(pay.get("attachment_coverage")):
         return False
 
-    from .baseline import is_shared_sender_domain
+    from .baseline import is_shared_mailbox_domain
     from .features import SHORTENERS, extract_plain_urls, safe_urlparse
     from .public_suffix import registrable_domain as tenant_domain
 
@@ -448,9 +438,9 @@ def routine_newsletter_paid_service(*, signals: dict, verdict,
         return False
     own_td = tenant_domain(sender_dom)
     if (not own_td
-            or is_shared_sender_domain(own_td)
-            or is_shared_sender_domain(sender_dom)
-            or (raw_from_dom and is_shared_sender_domain(raw_from_dom))):
+            or is_shared_mailbox_domain(own_td)
+            or is_shared_mailbox_domain(sender_dom)
+            or (raw_from_dom and is_shared_mailbox_domain(raw_from_dom))):
         return False
 
     in_n, out_n, in_junk = _relation_counts(relation)
@@ -466,7 +456,7 @@ def routine_newsletter_paid_service(*, signals: dict, verdict,
     dom_ok = bool(
         isinstance(domain_relation, dict)
         and dom_name
-        and not is_shared_sender_domain(dom_name)
+        and not is_shared_mailbox_domain(dom_name)
         and tenant_domain(dom_name) == own_td
         and int(domain_relation.get("in_n") or 0) >= 2
         and int(domain_relation.get("in_junk") or 0) == 0
@@ -703,12 +693,12 @@ def assess_contact(*, signals: dict, verdict, body: str, links, attachments,
                 "human_trusted" if trusted_override else "trusted_biller" if is_trusted else "not_trusted")
     hist_in = int(signals.get('history_hits') or 0)
     hist_out = int(signals.get('sent_to') or 0)
-    from .baseline import is_shared_sender_domain
+    from .baseline import is_shared_mailbox_domain
     dom_name = str(domain_relation.get('dom') or '').strip().lower() if isinstance(domain_relation, dict) else ''
     dom_established = bool(
         isinstance(domain_relation, dict)
         and dom_name
-        and not is_shared_sender_domain(dom_name)
+        and not is_shared_mailbox_domain(dom_name)
         and int(domain_relation.get('in_n') or 0) >= 2
         and int(domain_relation.get('in_junk') or 0) == 0
     )
