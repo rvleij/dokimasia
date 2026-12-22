@@ -41,8 +41,8 @@ max_tokens = 2000
 # Optional temperature in 0.0..2.0, or "omit" for reasoning endpoints that reject the temperature parameter.
 # temperature = "omit"
 
-# Optional dedicated Phase-2 LLM config (used by both the async investigator and stateless second_opinion).
-# Prefer a distinct, low-hallucination reasoning model family from [llm] for genuine second-opinion diversity.
+# Optional dedicated Investigator LLM config (used by the background Investigator).
+# Prefer a distinct, low-hallucination reasoning model family from [llm] for independent judgment.
 # Unset fields inherit field-by-field from [llm]; explicit max_tokens = 0 or temperature = "omit" override [llm].
 # [investigator_llm]
 # model = "glm-5.4"
@@ -50,8 +50,16 @@ max_tokens = 2000
 # max_tokens = 0
 # reasoning_effort = "high"
 # temperature = "omit"
-# max_steps = 8          # capped at HARD_MAX_STEPS = 10
-# wall_clock_s = 300.0   # worker lease & stale-hold timers automatically align above wall_clock_s
+# max_steps = 8          # capped at 10 steps
+# wall_clock_s = 300.0   # worker lease and stale-hold timers automatically align above wall_clock_s
+
+# Optional mailbox role context and policy preset.
+# Gives the AI accurate background about what normal mail looks like for this mailbox without
+# ever relaxing hard security safeguards (changed IBANs, spoofed brands, malicious links, etc.).
+# Presets: "strict_personal" | "balanced" (default) | "business_ap" | "inbound_support"
+# [mailbox_profile]
+# policy_preset = "balanced"
+# role_description = "Personal household inbox; routine utility bills, school, and club mail are normal."
 
 [actions]
 # Safe rollout ramp: start in "dark" (observe-only), then "flag_only", then "move".
@@ -99,6 +107,7 @@ iban_history_strict = true
 
 [rspamd]
 # Only used when [features].rspamd_headers is enabled (e.g. Mailcow/Rspamd).
+# Mailboxes without Rspamd (Gmail, Fastmail, generic IMAP) work with full parity automatically.
 review_score = 8.0
 
 # Optional: trusted internal addresses that bypass LLM review ONLY when authenticated

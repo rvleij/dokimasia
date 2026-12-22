@@ -77,8 +77,6 @@ tactic_memory = true
 public_intel_feeds = true
 rdap_domain_age = true
 virustotal = false
-second_opinion_ai = true
-tier3_external_hook = false
 weekly_calibration = true
 operator_integrity = false
 # Extractor AppArmor policy for integrity checks: "docker-default" (default), "unconfined" (Ubuntu 24.04+/LXC),
@@ -117,4 +115,9 @@ packs = ["global"]            # Add "nl" or "de" for regional banks/government/t
 # backup_retain = 5
 # settle_seconds = 120
 
-
+# ---------------------------------------------------------------------------
+# Passive Domain Intelligence Daily Quotas (per mailbox, bounded 1..200)
+# ---------------------------------------------------------------------------
+# [passive_intel]
+# rdap_daily_quota = 15                # Raise (e.g. 40-80) during onboarding or bulk evaluation
+# ct_daily_quota = 20

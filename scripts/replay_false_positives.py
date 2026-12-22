@@ -232,6 +232,234 @@ def mailbox_rows():
                    and (initial != expected or box.flags == list(initial)))
 
 
+def multi_mailbox_probes():
+    """Deterministic multi-mailbox calibration probes (zero network, zero raw PII in output).
+
+    Evaluates the 4 mailbox policy presets and non-Rspamd parity on fixed synthetic scenarios
+    and returns aggregate {count, total} probe pass metrics. Degrades gracefully on older
+    --source-root checkouts that predate MailboxProfileCfg by explicitly reporting
+    unsupported_probes without crashing or fabricating passes.
+    """
+    from dokimasia import config, escalation, flag_investigation, investigator, signals as sig_mod
+    from dokimasia.classify import Verdict
+
+    checks: dict[str, bool] = {}
+    unsupported: list[str] = []
+    auth_pass = {"spf": "pass", "dkim": "pass", "dmarc": "pass", "local_submission": False}
+
+    has_presets = (
+        hasattr(config, "MailboxProfileCfg")
+        and hasattr(config, "VALID_POLICY_PRESETS")
+        and "mailbox_profile" in inspect.signature(investigator.verify_evidence_contract).parameters
+        and "mailbox_profile" in inspect.signature(investigator.evaluate_doubt_gate).parameters
+    )
+
+    if has_presets:
+        # 1. strict_personal vs business_ap on a cold aged-business first-time IBAN (no prior 2-way).
+        cold_iban_sig = {
+            "floor": "review", "hard": False, "hard_hits": [], "hits": [],
+            "signal_codes": ["payment_iban_unverified"], "auth": auth_pass,
+            "facts": {"from_domain": "vendor.example", "registrable_domain": "vendor.example", "freemail": False},
+        }
+        cold_iban_pay = {
+            "changed": False, "uncertain": False, "anchors": [], "unknown_accounts": [],
+            "accounts": [{"iban": fixtures.OLD}], "anchor_status": "none", "attachment_coverage": [],
+        }
+        verdict_kwargs: dict[str, object] = dict(
+            verdict="safe", confidence=0.92, category="bill", asks_for={"payment": True},
+        )
+        if "payment_kind" in inspect.signature(Verdict).parameters:
+            verdict_kwargs["payment_kind"] = "routine_invoice"
+        cold_iban_verdict = Verdict(**verdict_kwargs)
+        aged_ev = {
+            "tools_called": ["get_passive_domain_intel"],
+            "domain_intel_by_domain": {
+                "vendor.example": {
+                    "rdap": {"status": "ok", "age_days": 1500, "young": False},
+                    "dns": {"status": "ok", "has_dmarc": True, "dmarc_policy": "reject", "has_mx": True, "has_spf": True},
+                },
+            },
+        }
+        inv_logical = {"verdict": "safe", "confidence": 0.94, "iban_context_logical": True, "pivot_detected": False}
+
+        strict_res = investigator.verify_evidence_contract(
+            phase1_level=1, phase1_verdict="safe", signals=cold_iban_sig,
+            verdict_obj=cold_iban_verdict, payment=cold_iban_pay, inv_result=inv_logical,
+            tool_evidence=aged_ev, mailbox_profile=config.MailboxProfileCfg(policy_preset="strict_personal"),
+        )
+        checks["strict_personal_cold_iban_held"] = strict_res["target_level"] == 1 and strict_res["outcome"] == "keep_human"
+
+        # 1b. strict_personal also holds inbound-only 30-day domain history (out_n == 0).
+        inbound_only_dom = {
+            "dom": "vendor.example", "in_n": 5, "out_n": 0, "in_junk": 0,
+            "first_seen": NOW - timedelta(days=30), "last_seen": NOW - timedelta(days=1),
+        }
+        strict_in_res = investigator.verify_evidence_contract(
+            phase1_level=1, phase1_verdict="safe", signals=cold_iban_sig,
+            verdict_obj=cold_iban_verdict, payment=cold_iban_pay, inv_result=inv_logical,
+            tool_evidence=aged_ev, domain_relation=inbound_only_dom,
+            mailbox_profile=config.MailboxProfileCfg(policy_preset="strict_personal"),
+        )
+        checks["strict_personal_inbound_only_iban_held"] = (
+            strict_in_res["target_level"] == 1 and strict_in_res["outcome"] == "keep_human"
+        )
+
+        ap_res = investigator.verify_evidence_contract(
+            phase1_level=1, phase1_verdict="safe", signals=cold_iban_sig,
+            verdict_obj=cold_iban_verdict, payment=cold_iban_pay, inv_result=inv_logical,
+            tool_evidence=aged_ev, mailbox_profile=config.MailboxProfileCfg(policy_preset="business_ap"),
+        )
+        checks["business_ap_aged_first_iban_cleared"] = (
+            ap_res["target_level"] == 0 and ap_res["reason"] == "iban_context_logical_clear"
+        )
+
+        # 2. Changed IBAN remains Tier-1 blocked under ALL presets.
+        changed_pay = dict(cold_iban_pay, changed=True, anchors=[fixtures.NEW])
+        changed_ok = True
+        for preset in config.VALID_POLICY_PRESETS:
+            res = investigator.verify_evidence_contract(
+                phase1_level=2, phase1_verdict="safe",
+                signals=dict(cold_iban_sig, floor="suspicious", hard=True, hard_hits=["payment_iban_changed"]),
+                verdict_obj=cold_iban_verdict, payment=changed_pay, inv_result=inv_logical,
+                tool_evidence=aged_ev, mailbox_profile=config.MailboxProfileCfg(policy_preset=preset),
+            )
+            if res["target_level"] < 2 or res["outcome"] != "keep_human":
+                changed_ok = False
+        checks["changed_iban_blocked_all_presets"] = changed_ok
+
+        # 3. inbound_support suppresses cold third_party_referral noise end-to-end through
+        #    assess_contact -> contact_decision -> evaluate_doubt_gate, while strictly keeping
+        #    credential requests gated.
+        clean_sig = {
+            "floor": "safe", "hard": False, "hard_hits": [], "hits": [],
+            "signal_codes": [], "auth": auth_pass, "new_sender": True,
+            "facts": {"from_domain": "lead.example", "registrable_domain": "lead.example", "freemail": False},
+        }
+        referral_v = Verdict(
+            verdict="safe", confidence=0.95, category="correspondence",
+            asks_for={"third_party_referral": True},
+        )
+        support_cfg = config.MailboxProfileCfg(policy_preset="inbound_support")
+        assess_kw: dict[str, object] = {}
+        if "mailbox_profile" in inspect.signature(escalation.assess_contact).parameters:
+            assess_kw["mailbox_profile"] = support_cfg
+        ref_contact = escalation.assess_contact(
+            signals=dict(clean_sig), verdict=referral_v, body="Please reach out to our partner.",
+            links=[], attachments=[], personal_score=0, facts=clean_sig["facts"],
+            payment={"changed": False, "accounts": [], "anchors": []},
+            relation={"in_n": 0, "out_n": 0, "in_junk": 0},
+            **assess_kw,
+        )
+        ref_sig, ref_dec = escalation.contact_decision(referral_v, dict(clean_sig), ref_contact)
+        sup_ref = investigator.evaluate_doubt_gate(
+            verdict=referral_v, signals=ref_sig, decision=ref_dec,
+            identity_ctx={"maturity_tier": "first_contact"}, mailbox_profile=support_cfg,
+        )
+        checks["inbound_support_referral_not_held"] = ref_dec.level == 0 and not sup_ref["investigate"]
+
+        cred_v = Verdict(
+            verdict="safe", confidence=0.95, category="correspondence",
+            asks_for={"credentials": True},
+        )
+        cred_contact = escalation.assess_contact(
+            signals=dict(clean_sig), verdict=cred_v, body="Please share your login.",
+            links=[], attachments=[], personal_score=0, facts=clean_sig["facts"],
+            payment={"changed": False, "accounts": [], "anchors": []},
+            relation={"in_n": 0, "out_n": 0, "in_junk": 0},
+            **assess_kw,
+        )
+        cred_sig, cred_dec = escalation.contact_decision(cred_v, dict(clean_sig), cred_contact)
+        sup_cred = investigator.evaluate_doubt_gate(
+            verdict=cred_v, signals=cred_sig, decision=cred_dec,
+            identity_ctx={"maturity_tier": "first_contact"}, mailbox_profile=support_cfg,
+        )
+        checks["inbound_support_credentials_still_held"] = cred_dec.level >= 1 and bool(sup_cred["investigate"])
+    else:
+        unsupported.extend([
+            "strict_personal_cold_iban_held",
+            "strict_personal_inbound_only_iban_held",
+            "business_ap_aged_first_iban_cleared",
+            "changed_iban_blocked_all_presets",
+            "inbound_support_referral_not_held",
+            "inbound_support_credentials_still_held",
+        ])
+
+    # 4. Non-Rspamd two-way lowering parity (Gmail/M365/iCloud without X-Spamd-Result).
+    from dokimasia import features
+    non_rspamd_msg = features.parse_message(b"From: a@partner.example\r\nSubject: Hi\r\n\r\nHello\r\n")
+    non_rspamd_sig = {
+        "floor": "review", "hard": False, "hard_hits": [], "hits": [flag_investigation.NEW_SHAPE],
+        "signal_codes": [], "auth": auth_pass, "rspamd": {"present": False, "score": None},
+        "facts": {"from_domain": "partner.example", "registrable_domain": "partner.example", "freemail": False},
+    }
+    nr_kwargs: dict[str, object] = dict(
+        verdict="safe", confidence=0.92, category="correspondence",
+        asks_for={k: False for k in sig_mod.SHAPE_REQUESTS},
+    )
+    if "shape_requests_complete" in inspect.signature(Verdict).parameters:
+        nr_kwargs["shape_requests_complete"] = True
+    non_rspamd_v = Verdict(**nr_kwargs)
+    local_report = {
+        "first": {"level": 1, "action": "flag_only", "bill": False},
+        "raises": [{"before": "safe", "floor": "review", "hits": [flag_investigation.NEW_SHAPE]}],
+    }
+    local_proof = flag_investigation.local(
+        report=local_report,
+        msg=non_rspamd_msg,
+        facts={"from_domain": "partner.example", "registrable_domain": "partner.example"},
+        sig=non_rspamd_sig,
+        verdict=non_rspamd_v,
+        relation={"in_n": 5, "out_n": 3, "in_junk": 0},
+        payment={"changed": False, "accounts": [], "anchors": [], "attachment_coverage": []},
+        vt=[],
+        history=set(),
+        links={"hosts": [], "incomplete": False, "redirects": False},
+        attachments=[],
+        verify_floor=lambda: True,
+        authserv="mx.example",
+    )
+    checks["non_rspamd_two_way_cleared"] = bool(local_proof and local_proof.get("form") == "tweerichtings-correspondentie")
+
+    # 5. Production grounding requirement: missing or empty tool lookups never clear an ambiguous review.
+    if "require_tool_grounding" in inspect.signature(investigator.verify_evidence_contract).parameters:
+        amb_sig = {
+            "floor": "review", "hard": False, "hard_hits": [], "hits": ["vraagt om: persoonsgegevens"],
+            "signal_codes": [], "auth": auth_pass,
+            "facts": {"from_domain": "partner.example", "registrable_domain": "partner.example", "freemail": False},
+        }
+        amb_v = Verdict(verdict="safe", confidence=0.92, category="correspondence", asks_for={"personal_data": True})
+        inv_safe = {"verdict": "safe", "confidence": 0.96, "pivot_detected": False}
+        res_none = investigator.verify_evidence_contract(
+            phase1_level=1, phase1_verdict="safe", signals=amb_sig, verdict_obj=amb_v,
+            payment={"changed": False, "accounts": [], "anchors": []}, inv_result=inv_safe,
+            tool_evidence=None, require_tool_grounding=True,
+        )
+        res_empty = investigator.verify_evidence_contract(
+            phase1_level=1, phase1_verdict="safe", signals=amb_sig, verdict_obj=amb_v,
+            payment={"changed": False, "accounts": [], "anchors": []}, inv_result=inv_safe,
+            tool_evidence={
+                "tools_called": ["get_thread_history"],
+                "tool_outcomes": [{"tool": "get_thread_history", "status": "empty", "relevant_count": 0}],
+            },
+            require_tool_grounding=True,
+        )
+        checks["missing_or_empty_grounding_blocked"] = (
+            res_none["outcome"] == "keep_human" and res_none["target_level"] == 1
+            and res_empty["outcome"] == "keep_human" and res_empty["target_level"] == 1
+        )
+    else:
+        unsupported.append("missing_or_empty_grounding_blocked")
+
+    passed = sum(bool(v) for v in checks.values())
+    return {
+        "supported": not unsupported,
+        "passed": {"count": passed, "total": len(checks)},
+        "presets_covered": len(config.VALID_POLICY_PRESETS) if has_presets else 0,
+        "unsupported_probes": unsupported,
+        "checks": checks,
+    }
+
+
 def summarize(rows):
     mail = [r for r in rows if r["label"] != "clearance"]
     boxes = [r for r in rows if r["label"] == "clearance"]
@@ -250,14 +478,28 @@ def summarize(rows):
                                        lambda r: r[key]),
             first_risky_missing_history=metric([r for r in mail if r["first_risky"] and r["id"].endswith("-missing")],
                                               lambda r: r[key]))
+    p1 = stage("phase1")
+    fin = stage("final")
+    disagreement = metric(mail, lambda r: r["direct"] != r["final"])
     return dict(corpus_count=len(rows), groups=Counter(r["id"].split("/")[0] for r in rows),
-                phase1=stage("phase1"), final=stage("final"),
+                phase1=p1, final=fin,
                 investigation_volume=metric(mail, lambda r: r["gate"]),
-                direct_worker_disagreement=metric(mail, lambda r: r["direct"] != r["final"]),
+                direct_worker_disagreement=disagreement,
                 multiple_inline_blockers=metric([r for r in mail if r["id"].startswith("blocker/")],
                                                 lambda r: len(r["inline_blockers"]) > 1),
                 mailbox_expected=metric(boxes, lambda r: r["matches_expected"]),
-                mailbox_protected=metric(boxes, lambda r: r["protected"]))
+                mailbox_protected=metric(boxes, lambda r: r["protected"]),
+                dual_lens=dict(
+                    seatbelt=dict(
+                        harmful_misses=fin["harmful_misses"],
+                        benign_warnings=fin["benign_warnings"],
+                        review_volume=fin["review_volume"],
+                        first_risky_caught=fin["first_risky_caught"],
+                        first_risky_missing_history=fin["first_risky_missing_history"],
+                        direct_worker_disagreement=disagreement,
+                    ),
+                    multi_mailbox=multi_mailbox_probes(),
+                ))
 
 
 def snapshot():

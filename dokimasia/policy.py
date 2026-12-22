@@ -7,6 +7,8 @@ ORDER = {"safe": 0, "review": 1, "suspicious": 2, "phishing": 3}
 COLOUR = {1: "yellow", 2: "orange", 3: "red"}   # Apple Mail flag colours; 0 = no flag at all
 DEFAULT_QUARANTINE_FOLDER = "AI Quarantine"
 KNOWN_QUARANTINE_FOLDERS = frozenset({DEFAULT_QUARANTINE_FOLDER, "AI Reviewed"})
+VALID_POLICY_PRESETS = ("strict_personal", "balanced", "business_ap", "inbound_support")
+MAX_ROLE_DESCRIPTION_CHARS = 300
 
 # Provable, high-confidence hard signals that trigger immediate quarantine even if
 # the LLM disagreed (e.g. prompt injection attempting to coerce a "safe" verdict).
@@ -225,7 +227,14 @@ def decide(verdict, signals: dict) -> Decision:
 
     # Immediate quarantine: LLM phishing (level 3) OR provable high-confidence hard signals
     # (even when the model disagreed, e.g. prompt injection). Automatic routes never target Junk.
-    if model_level >= 3 or high_hard:
+    # Structural RFC 3464 DSNs whose outer envelope has zero links/hard hits and zero
+    # high-confidence hard threats keep an inbox warning rather than moving backscatter bounces.
+    dsn_cap_flag_only = bool(
+        not high_hard
+        and signals.get("structural_dsn") is True
+        and signals.get("dsn_outer_clean") is True
+    )
+    if (model_level >= 3 and not dsn_cap_flag_only) or high_hard:
         return record(Decision(
             "flag_and_move",
             alert=True,

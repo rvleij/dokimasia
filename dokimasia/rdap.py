@@ -128,9 +128,22 @@ def fetch_domain_age(domain: str, *, timeout: float = TIMEOUT_S,
     }
 
 
+def _effective_daily_quota() -> int:
+    """Resolve per-mailbox daily RDAP quota (honoring explicit instance.toml override or DAILY_QUOTA)."""
+    try:
+        from . import instance as _instance
+        if _instance.has_explicit_instance():
+            pi_cfg = getattr(_instance.current_instance(), "passive_intel", None)
+            if pi_cfg is not None and isinstance(getattr(pi_cfg, "rdap_daily_quota", None), int):
+                return max(1, min(200, int(pi_cfg.rdap_daily_quota)))
+    except Exception:
+        pass
+    return DAILY_QUOTA
+
+
 @timed_lookup("rdap")
 def lookup_domain_age(store, domain: str, *, transport=_default_transport,
-                      now: datetime | None = None) -> dict:
+                      now: datetime | None = None, cache_only: bool = False) -> dict:
     """PG-cached, quota-bounded RDAP domain-age lookup. Always fails open."""
     dom = (domain or "").strip().lower().rstrip(".")
     empty = {"domain": dom, "status": "unavailable", "created_at": None, "age_days": None, "cached": False, "young": False}
@@ -139,7 +152,7 @@ def lookup_domain_age(store, domain: str, *, transport=_default_transport,
     db = getattr(store, "db", None)
     mailbox = getattr(store, "mailbox", "") or ""
     if db is None or not getattr(store, "dsn", None):
-        return empty
+        return {**empty, "reason": "cache_only_budget_conserved"} if cache_only else empty
 
     now_dt = now or datetime.now(timezone.utc)
     try:
@@ -172,6 +185,9 @@ def lookup_domain_age(store, domain: str, *, transport=_default_transport,
                         "young": bool(c_status == "ok" and age is not None and age < YOUNG_DOMAIN_DAYS),
                     }
 
+            if cache_only:
+                return {**empty, "reason": "cache_only_budget_conserved"}
+
             # Reserve 1 daily quota slot per mailbox atomically before network IO.
             from . import instance as _instance
             tz_name = _instance.current_instance().instance.timezone if _instance.has_explicit_instance() else "UTC"
@@ -188,7 +204,7 @@ def lookup_domain_age(store, domain: str, *, transport=_default_transport,
                 (mailbox, day),
             )
             used = int(cur.fetchone()[0])
-            if used >= DAILY_QUOTA:
+            if used >= _effective_daily_quota():
                 return {**empty, "reason": "quota"}
             cur.execute(
                 "UPDATE dokimasia.rdap_quota SET calls = calls + 1 WHERE mailbox = %s AND day = %s",

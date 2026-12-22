@@ -845,11 +845,16 @@ def check_and_update_sender_style(
     intent: str = "",
     established: bool = False,
     dry_run: bool = False,
+    feats_override: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compare message style/infra against dokimasia.sender_style_profile and optionally update it."""
     mb = (mailbox or "").strip().lower()
     addr_norm = (addr or "").strip().lower()
-    feats = extract_style_features(msg, body, links or [], attachments or [], facts=facts, mailbox=mb)
+    feats = (
+        dict(feats_override)
+        if isinstance(feats_override, dict)
+        else extract_style_features(msg, body, links or [], attachments or [], facts=facts, mailbox=mb)
+    )
     base: dict[str, Any] = {
         "drifted": False,
         "reasons": [],

@@ -201,14 +201,14 @@ class PaymentFalsePositivesEndToEndPgTests(DecisionFixture, unittest.TestCase):
             "summary": "Normale contributiefactuur.", "reasoning": ["DMARC pass"],
         }
 
-        # Step 1: First mail WITHOUT anchor -> MUST be flagged (floor='review') AND NOT lowered by Fase 2
+        # Step 1: First mail WITHOUT anchor -> MUST be flagged (floor='review') AND NOT lowered inline
         with patch.object(attachment_text, "payment_and_qr", return_value=([], [], [])):
             run(self.store, self.cfg, raw_1, uid=18142, history=1, sent=0,
                 baseline=self.base, verdict=v_1, second_opinion=ai_legit)
         ev1 = self._ev(18142)
         self.assertEqual(ev1["effective_level"], 1)
         self.assertEqual(ev1["investigation"]["outcome"], "mens")
-        self.assertEqual(ev1["investigation"]["ai_review"]["blocked_reason"], "ongeankerd IBAN aanwezig")
+        self.assertNotIn("ai_review", ev1["investigation"])
 
         dec_id = self.query("SELECT id FROM decision WHERE source_id='1:18142'")[0][0]
 
@@ -281,7 +281,7 @@ class PaymentFalsePositivesEndToEndPgTests(DecisionFixture, unittest.TestCase):
         self.assertEqual(ev_bec["effective_level"], 1)
         self.assertTrue(ev_bec["payment"]["changed"])
         self.assertEqual(ev_bec["investigation"]["outcome"], "mens")
-        self.assertEqual(ev_bec["investigation"]["ai_review"]["blocked_reason"], "IBAN-afwijking aanwezig")
+        self.assertNotIn("ai_review", ev_bec["investigation"])
         bec_dec_id = self.query("SELECT id FROM decision WHERE source_id='1:18300'")[0][0]
         with closing(db("dokimasia_cards")) as conn:
             d_bec = decision_read.detail(conn, ACL, ROBIN, bec_dec_id)
@@ -347,13 +347,11 @@ class PaymentFalsePositivesEndToEndPgTests(DecisionFixture, unittest.TestCase):
         self.assertEqual(ev.get("qr_hosts_first_party"), ["assets.x.ai"])
         self.assertNotIn("qr_hosts", ev)
         self.assertNotIn("qr_link", ev.get("signal_codes") or [])
-        # Fase 2 lowered soft level-1 review -> level=0, outcome='verlaagd', audit row written, no decision card
-        self.assertEqual(ev["effective_level"], 0)
-        self.assertEqual(ev["floor"], "safe")
-        self.assertEqual(ev["investigation"]["outcome"], "verlaagd")
-        self.assertTrue(ev["investigation"]["ai_review"]["lowered"])
-        self.assertEqual(self.query("SELECT count(*) FROM decision WHERE source_id='1:18139'"), [(0,)])
-        self.assertEqual(self.query("SELECT count(*) FROM decision_audit WHERE choice='lower_floor'"), [(1,)])
+        # Choice 3B single-pipeline: no retired inline second-opinion LLM call; soft level-1 review
+        # is handed directly to the unified Stage-2 Investigator queue instead of double-calling LLMs.
+        self.assertEqual(ev["effective_level"], 1)
+        self.assertNotIn("ai_review", ev.get("investigation") or {})
+        self.assertEqual(self.query("SELECT count(*) FROM investigator_job WHERE uid = 18139"), [(1,)])
 
     def test_e2e_onvz_uid18126_autopay_safe_and_vliegclub_tegoed_uid18067_no_ghost_thread(self):
         now = datetime.now(timezone.utc)

@@ -20,6 +20,17 @@ Every pull request must preserve Dokimasia's foundational safety boundaries:
 
 ---
 
+## Product Vision & Anti-Hardcoding Discipline
+
+Every feature and bug fix must align with Dokimasia's core architecture (see [`docs/architecture.md`](docs/architecture.md)):
+
+- **Deterministic checks act as sensors and context for AI:** Use deterministic code to gather verified facts, lookups, mailbox profiles, baselines, and historical data from PostgreSQL and read-only IMAP.
+- **Let AI judge contextual threat:** When those sensors indicate investigation is warranted, trigger the unified Investigator and let the AI weigh the full context to determine the threat level.
+- **Keep non-lowerable floors narrow:** Preserve the documented non-lowerable safety invariants and compound risk vetoes; keep contextual and behavioral cues lowerable by a grounded Investigator rather than piling on new hard floors.
+- **No single-domain or single-case hardcoded patches:** Do not fix false positives or edge cases with domain-specific allowlists, sender hacks, or brittle one-off rules. Build general mechanisms that improve sensors, context, or AI reasoning across all domains and mailbox types.
+
+---
+
 ## Development Setup
 
 Open pull requests for features and bugfixes against **`dev`** (docs-only updates and urgent security hotfixes may target `main`).

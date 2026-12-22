@@ -1217,6 +1217,43 @@ def encapsulated_messages(
     return out
 
 
+def dsn_report_info(msg: EmailMessage) -> dict:
+    """Strictly structural RFC 3464 Delivery Status Notification check.
+
+    Never trusts display names like 'Mail Delivery Subsystem' or subject prose alone.
+    Requires outer multipart/report with report-type=delivery-status, a direct
+    message/delivery-status child part, and an auto-generated envelope indicator
+    (empty Return-Path <> or Auto-Submitted: auto-replied/auto-generated).
+    """
+    ctype = (msg.get_content_type() or "").lower()
+    report_type = (msg.get_param("report-type") or "").strip().lower()
+    is_report = ctype == "multipart/report" and report_type == "delivery-status"
+    has_delivery_status = False
+    has_encapsulated_orig = False
+    if is_report and msg.is_multipart():
+        for child in msg.get_payload() or ():
+            if not hasattr(child, "get_content_type"):
+                continue
+            cc = (child.get_content_type() or "").lower()
+            if cc == "message/delivery-status":
+                has_delivery_status = True
+            elif cc in _ENCAPSULATED_MSG_TYPES or cc == "text/rfc822-headers":
+                has_encapsulated_orig = True
+    rp_raw = msg.get("Return-Path")
+    rp = str(rp_raw or "").strip()
+    null_return_path = rp_raw is not None and rp in ("<>", "")
+    auto_sub = str(msg.get("Auto-Submitted") or "").strip().lower()
+    auto_generated = auto_sub.startswith(("auto-replied", "auto-generated"))
+    is_dsn = bool(is_report and has_delivery_status and (null_return_path or auto_generated))
+    return {
+        "is_dsn": is_dsn,
+        "has_delivery_status": has_delivery_status,
+        "has_encapsulated_orig": has_encapsulated_orig,
+        "null_return_path": null_return_path,
+        "auto_generated": auto_generated,
+    }
+
+
 def body_analysis(msg: EmailMessage, max_chars: int = 6000) -> dict:
     """Extract bounded plain/HTML text, encapsulated bounces/forwards, and alternative divergence.
 
@@ -1240,11 +1277,21 @@ def body_analysis(msg: EmailMessage, max_chars: int = 6000) -> dict:
             "encapsulated": [],
         }
 
-    outer_cap = max(0, max_chars // 3)
+    is_dsn = dsn_report_info(msg)["is_dsn"]
+    # For structural RFC 3464 bounces, prioritize the outer mail-server notice (2/3 budget)
+    # and label the returned original message clearly so bounced spam prose never masquerades
+    # as text authored by the bounce sender.
+    outer_cap = max(0, (max_chars * 2) // 3) if is_dsn else max(0, max_chars // 3)
     outer_slice = outer_text[:outer_cap].rstrip() if len(outer_text) > outer_cap else outer_text
     entries: list[str] = []
     for item in encap:
-        header_lines = [f"[BIJGEVOEGD BERICHT — {item['content_type']}]"]
+        banner = (
+            f"[BIJGEVOEGD BERICHT — {item['content_type']}] "
+            "(teruggestuurd oorspronkelijk bericht in bounce — NIET van deze mailserver)"
+            if is_dsn
+            else f"[BIJGEVOEGD BERICHT — {item['content_type']}]"
+        )
+        header_lines = [banner]
         if item["from"]:
             header_lines.append(f"From: {item['from']}")
         if item["to"]:
@@ -1275,7 +1322,7 @@ def body_analysis(msg: EmailMessage, max_chars: int = 6000) -> dict:
     html_chunks = ([html_cap] if html_cap else []) + [item["html"] for item in encap if item["html"]]
     plain_out = "\n\n".join(plain_chunks)[:max_chars]
     html_out = "\n\n".join(html_chunks)[:max_chars]
-    divergent = outer_divergent or any(item["divergent"] for item in encap)
+    divergent = outer_divergent if is_dsn else (outer_divergent or any(item["divergent"] for item in encap))
     return {
         "text": combined_text,
         "plain": plain_out,
@@ -1287,6 +1334,87 @@ def body_analysis(msg: EmailMessage, max_chars: int = 6000) -> dict:
 
 def body_text(msg: EmailMessage, max_chars: int = 6000) -> str:
     return body_analysis(msg, max_chars)["text"]
+
+
+PAYMENT_BODY_SCAN_CHARS = 65536
+
+
+def payment_body_parts(msg: EmailMessage, max_chars: int = PAYMENT_BODY_SCAN_CHARS) -> dict:
+    """Extract bounded plain/HTML text for deterministic payment/IBAN scanning.
+
+    Uses a dedicated budget (default 64 KiB) independent of the Stage-1 LLM prompt body cap,
+    includes encapsulated `message/rfc822` and `message/global` parts (matching `body_analysis`),
+    and reports `truncated=True` when any body/encapsulation limit is exceeded so incomplete scans
+    cannot qualify for passive IBAN suppression or automatic baseline learning.
+    """
+    cap = max(1, int(max_chars))
+    budget = _BodyBudget()
+    outer_plain, outer_html = _own_body_parts(msg, budget)
+    plain_chunks: list[str] = [outer_plain] if outer_plain else []
+    html_chunks: list[str] = [outer_html] if outer_html else []
+    truncated = False
+
+    stack: list[tuple[EmailMessage, int, bool]] = [(msg, 0, True)]
+    visited_nodes = 0
+    encap_count = 0
+    max_nodes = MAX_CONTENT_LEAF_PARTS * 4
+    while stack:
+        if visited_nodes >= max_nodes:
+            truncated = True
+            break
+        node, depth, is_root = stack.pop()
+        visited_nodes += 1
+        ctype = (node.get_content_type() or "").lower()
+        if ctype in _SKIP_REPORT_SUBPART_TYPES:
+            continue
+        if not is_root and ctype in _ENCAPSULATED_MSG_TYPES:
+            if depth >= MAX_ENCAPSULATED_DEPTH:
+                truncated = True
+                continue
+            unwrapped = _unwrap_encapsulated_messages(node)
+            if not unwrapped:
+                truncated = True
+                continue
+            to_push: list[tuple[EmailMessage, int, bool]] = []
+            for inner in unwrapped:
+                if encap_count >= MAX_ENCAPSULATED_MESSAGES:
+                    truncated = True
+                    break
+                encap_count += 1
+                inner_plain, inner_html = _own_body_parts(inner, budget)
+                if inner_plain:
+                    plain_chunks.append(inner_plain)
+                if inner_html:
+                    html_chunks.append(inner_html)
+                if depth + 1 < MAX_ENCAPSULATED_DEPTH:
+                    to_push.append((inner, depth + 1, True))
+                else:
+                    # Check if inner itself contains further encapsulated messages past depth limit.
+                    if inner.is_multipart():
+                        for ch in inner.get_payload() or ():
+                            if hasattr(ch, "get_content_type") and (ch.get_content_type() or "").lower() in _ENCAPSULATED_MSG_TYPES:
+                                truncated = True
+                                break
+            stack.extend(reversed(to_push))
+            continue
+        if node.is_multipart():
+            children = node.get_payload()
+            if isinstance(children, list):
+                stack.extend(
+                    (child, depth, False)
+                    for child in reversed(children)
+                    if hasattr(child, "get_content_type")
+                )
+
+    full_plain = "\n\n".join(plain_chunks)
+    full_html = "\n\n".join(html_chunks)
+    if len(full_plain) > cap or len(full_html) > cap:
+        truncated = True
+    return {
+        "plain": full_plain[:cap],
+        "html": full_html[:cap],
+        "truncated": truncated,
+    }
 
 
 _MSGID = re.compile(r"<[^<>\s@]+@[^<>\s]+>")
@@ -1331,8 +1459,10 @@ def _iter_content_leaf_parts(
     max_depth: int = MAX_ENCAPSULATED_DEPTH,
     max_encapsulated: int = MAX_ENCAPSULATED_MESSAGES,
     max_parts: int = MAX_CONTENT_LEAF_PARTS,
+    include_dsn_encapsulated: bool = True,
 ):
     """Yield non-multipart leaf parts across `msg` and bounded encapsulated messages."""
+    skip_encap = (not include_dsn_encapsulated) and dsn_report_info(msg)["is_dsn"]
     stack: list[tuple[EmailMessage, int, bool]] = [(msg, 0, True)]
     encap_seen = 0
     leaf_count = 0
@@ -1345,7 +1475,7 @@ def _iter_content_leaf_parts(
         if ctype in _SKIP_REPORT_SUBPART_TYPES:
             continue
         if not is_root and ctype in _ENCAPSULATED_MSG_TYPES:
-            if depth >= max_depth or encap_seen >= max_encapsulated:
+            if skip_encap or depth >= max_depth or encap_seen >= max_encapsulated:
                 continue
             to_push: list[tuple[EmailMessage, int, bool]] = []
             for inner in _unwrap_encapsulated_messages(node):
@@ -1376,6 +1506,76 @@ _URL_TRAILING_ENTITY_RE = re.compile(
     r"(?:&(?:gt|lt|quot|apos);|&#(?:93|41|125|62|34|39);|&#x(?:5d|29|7d|3e|22|27);)\Z",
     re.I,
 )
+_QUOTED_HREF_RE = re.compile(r"""\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')""", re.I)
+
+
+class _AnchorLinkParser(HTMLParser):
+    """HTML5-aware anchor extractor that ignores comments and script/style RAWTEXT.
+
+    Uses stdlib `HTMLParser` tokenization so attribute values like `<img alt="<!--">`
+    or `<style><!--</style>` RAWTEXT sequences cannot hide visible `<a>` tags, while
+    retaining exact quoted raw `href` values for downstream tracker-coverage parity.
+    """
+
+    SKIP = frozenset({"script", "style"})
+
+    def __init__(self, *, max_candidates: int):
+        super().__init__(convert_charrefs=True)
+        self._max_candidates = max(0, int(max_candidates))
+        self._skip_depth = 0
+        self._cur_href: str | None = None
+        self._cur_text: list[str] = []
+        self.anchors: list[tuple[str, str]] = []
+        self.truncated = False
+
+    def _flush_anchor(self) -> None:
+        if self._cur_href is None:
+            return
+        href = self._cur_href
+        text = "".join(self._cur_text).strip()
+        self._cur_href = None
+        self._cur_text = []
+        self.anchors.append((href, text))
+
+    def handle_starttag(self, tag, attrs):
+        if self.truncated:
+            return
+        tag_l = (tag or "").lower()
+        if tag_l in self.SKIP:
+            self._skip_depth += 1
+            return
+        if self._skip_depth > 0:
+            return
+        if tag_l == "a":
+            self._flush_anchor()
+            raw_tag = self.get_starttag_text() or ""
+            m = _QUOTED_HREF_RE.search(raw_tag)
+            if not m:
+                return
+            if len(self.anchors) >= self._max_candidates:
+                self.truncated = True
+                return
+            raw_href = (m.group(1) if m.group(1) is not None else (m.group(2) or "")).strip()
+            self._cur_href = raw_href
+            self._cur_text = []
+
+    def handle_endtag(self, tag):
+        tag_l = (tag or "").lower()
+        if tag_l in self.SKIP:
+            if self._skip_depth > 0:
+                self._skip_depth -= 1
+            return
+        if tag_l == "a" and self._skip_depth == 0:
+            self._flush_anchor()
+
+    def handle_data(self, data):
+        if self._skip_depth > 0 or self._cur_href is None or not data:
+            return
+        self._cur_text.append(data)
+
+    def close(self):
+        super().close()
+        self._flush_anchor()
 
 
 def clean_extracted_url(raw: str) -> str:
@@ -1457,11 +1657,17 @@ def safe_url_hostname(raw: str) -> str:
     return host
 
 
-def extract_links(msg: EmailMessage, max_links: int = 25, *, include_plain: bool = False) -> list[dict]:
+def extract_links(
+    msg: EmailMessage,
+    max_links: int = 25,
+    *,
+    include_plain: bool = False,
+    skip_dsn_encapsulated: bool = False,
+) -> list[dict]:
     """[{href, anchor}] — HTML anchors are extracted first so plain URLs never shadow anchor mismatches."""
     found: list[dict] = []
     seen: set[str] = set()
-    leaves = list(_iter_content_leaf_parts(msg))
+    leaves = list(_iter_content_leaf_parts(msg, include_dsn_encapsulated=not skip_dsn_encapsulated))
     remaining = MAX_URL_CANDIDATES
     for part in leaves:
         if part.get_content_type() != "text/html":
@@ -1469,21 +1675,26 @@ def extract_links(msg: EmailMessage, max_links: int = 25, *, include_plain: bool
         html = _decode_text_part(part)
         if not html:
             continue
-        for match in re.finditer(r'<a[^>]+href=["\']([^"\']+)["\'][^>]*>(.*?)</a>',
-                                       html, re.I | re.S):
+        parser = _AnchorLinkParser(max_candidates=remaining)
+        try:
+            parser.feed(html)
+            parser.close()
+        except Exception:
+            pass
+        for href, text in parser.anchors:
             remaining -= 1
             if remaining < 0:
                 _note_soft_limit("url_count")
                 return found
-            href, anchor = match.groups()
-            href = href.strip()
             if not href.lower().startswith(("http://", "https://")) or href in seen:
                 continue
             seen.add(href)
-            text = re.sub(r"<[^>]+>", "", anchor).strip()
             found.append({"href": href, "anchor": text[:120]})
             if len(found) >= max_links:
                 return found
+        if parser.truncated:
+            _note_soft_limit("url_count")
+            return found
     if not include_plain:
         return found
     for part in leaves:
@@ -1756,6 +1967,15 @@ def _style_hides_element(attrs_dict: dict[str, str], parent_bg_non_white: bool) 
     return hidden, elem_bg_non_white
 
 
+_PREHEADER_SENSITIVE_RE = re.compile(
+    r"(?:https?://|www\.|@|"
+    r"\b(?:password|passcode|credential|wachtwoord|passwort|kennwort|log[ -]?in|sign[ -]?in|"
+    r"inlog|anmeld|verif|otp|2fa|mfa|iban|bank|wire|invoice|factuur|rechnung|betaal|betalen|"
+    r"whatsapp|telegram|signal|urgent|dringend|spoed)\b)",
+    re.I,
+)
+
+
 class _HiddenHTMLParser(HTMLParser):
     """Parse HTML to separate visible text from CSS-hidden blocks without network I/O."""
 
@@ -1766,7 +1986,12 @@ class _HiddenHTMLParser(HTMLParser):
         # Stack entries: (tag, in_skip, hard_hidden, vis_hidden, fs_hidden, bg_non_white, white_text, is_hidden)
         self._stack: list[tuple[str, bool, bool, bool, bool, bool, bool, bool]] = []
         self._hidden_buf: list[str] | None = None
+        self._hidden_leading: bool = False
+        self._hidden_display_none: bool = False
+        self._hidden_has_link: bool = False
+        self._seen_visible_text: bool = False
         self.hidden_blocks: list[str] = []
+        self.hidden_block_meta: list[dict[str, bool]] = []
         self.visible_chunks: list[str] = []
         self.bidi_found: bool = False
         self.zw_count: int = 0
@@ -1783,18 +2008,38 @@ class _HiddenHTMLParser(HTMLParser):
     def _flush_hidden(self) -> None:
         if self._hidden_buf is not None:
             raw_block = "".join(self._hidden_buf)
+            has_cf = any(unicodedata.category(c) == "Cf" for c in raw_block)
             cleaned = _ZERO_WIDTH_RE.sub("", raw_block)
             cleaned = re.sub(r"\s+", " ", cleaned).strip()
             if cleaned:
                 self.hidden_blocks.append(cleaned)
+                self.hidden_block_meta.append({
+                    "leading": self._hidden_leading,
+                    "display_none": self._hidden_display_none,
+                    "has_link": self._hidden_has_link,
+                    "has_cf": has_cf,
+                })
             self._hidden_buf = None
+            self._hidden_leading = False
+            self._hidden_display_none = False
+            self._hidden_has_link = False
 
-    def _sync_hidden_transition(self, was_hidden: bool, now_hidden: bool, now_skip: bool) -> None:
+    def _sync_hidden_transition(
+        self,
+        was_hidden: bool,
+        now_hidden: bool,
+        now_skip: bool,
+        *,
+        display_none: bool = False,
+    ) -> None:
         now_active = now_hidden and not now_skip
         if was_hidden and not now_active:
             self._flush_hidden()
         elif not was_hidden and now_active:
             self._hidden_buf = []
+            self._hidden_leading = not self._seen_visible_text
+            self._hidden_display_none = display_none
+            self._hidden_has_link = False
 
     def _auto_close(self, new_tag: str) -> None:
         idx = _implicit_close_index([entry[0] for entry in self._stack], new_tag)
@@ -1825,12 +2070,16 @@ class _HiddenHTMLParser(HTMLParser):
         hard_hidden, vis_hidden, fs_hidden, bg_non_white, white_text = _next_css_visibility_state(
             attrs_dict, p_hard, p_vis, p_fs, p_bg, p_white,
         )
+        decls_now = _parse_inline_style(attrs_dict.get("style", ""))
+        explicit_display_none = decls_now.get("display") == "none"
         is_hidden = hard_hidden or vis_hidden or fs_hidden or (white_text and not bg_non_white)
         if len(self._stack) >= MAX_HTML_DEPTH:
             _note_soft_limit("html_depth")
         else:
             self._stack.append((tag_l, in_skip, hard_hidden, vis_hidden, fs_hidden, bg_non_white, white_text, is_hidden))
-            self._sync_hidden_transition(was_hidden, is_hidden, in_skip)
+            self._sync_hidden_transition(was_hidden, is_hidden, in_skip, display_none=explicit_display_none)
+        if self._is_active_hidden() and tag_l == "a" and attrs_dict.get("href"):
+            self._hidden_has_link = True
         if not in_skip and tag_l in {"p", "div", "tr", "li"}:
             if self._in_hidden():
                 if self._hidden_buf is None:
@@ -1872,6 +2121,8 @@ class _HiddenHTMLParser(HTMLParser):
                 self._hidden_buf = []
             self._hidden_buf.append(data)
         else:
+            if data.strip():
+                self._seen_visible_text = True
             self.visible_chunks.append(data)
 
     def close(self):
@@ -1966,6 +2217,7 @@ def detect_hidden_content(msg: EmailMessage) -> dict:
     plain_zw = len(_ZERO_WIDTH_RE.findall(plain_text))
 
     hidden_blocks: list[str] = []
+    hidden_block_meta: list[dict[str, bool]] = []
     visible_html_texts: list[str] = []
     html_bidi = False
     html_zw = 0
@@ -1979,6 +2231,7 @@ def detect_hidden_content(msg: EmailMessage) -> dict:
         except Exception:
             continue
         hidden_blocks.extend(parser.hidden_blocks)
+        hidden_block_meta.extend(parser.hidden_block_meta)
         visible_html_texts.append("".join(parser.visible_chunks))
         html_bidi = html_bidi or parser.bidi_found
         html_zw += parser.zw_count
@@ -1998,15 +2251,41 @@ def detect_hidden_content(msg: EmailMessage) -> dict:
             reasons.append(r)
     prompt_injection = bool(pi_hidden_reasons or pi_visible_reasons)
 
-    total_hidden_chars = sum(len(b) for b in hidden_blocks)
+    # A single leading display:none preheader block (<= 260 chars, before visible content,
+    # followed by substantive visible text, with zero links, zero Cf/BiDi/ZW, zero prompt
+    # injection, and zero sensitive ask keywords) is standard email preview markup.
+    visible_html_clean = re.sub(r"\s+", " ", " ".join(visible_html_texts)).strip()
+    benign_single_preheader = False
+    if (
+        len(hidden_blocks) == 1
+        and len(hidden_block_meta) == 1
+        and not pi_hidden_reasons
+        and not zero_width
+    ):
+        blk = hidden_blocks[0]
+        meta = hidden_block_meta[0]
+        if (
+            meta.get("leading")
+            and meta.get("display_none")
+            and not meta.get("has_link")
+            and not meta.get("has_cf")
+            and len(blk) <= 260
+            and len(visible_html_clean) >= max(120, len(blk))
+            and not _PREHEADER_SENSITIVE_RE.search(blk)
+            and not any(unicodedata.category(c) == "Cf" for c in blk)
+        ):
+            benign_single_preheader = True
+
+    total_hidden_chars = 0 if benign_single_preheader else sum(len(b) for b in hidden_blocks)
+    counted_blocks = 0 if benign_single_preheader else len(hidden_blocks)
     hidden_text = bool(
         total_hidden_chars >= 220
-        or (len(hidden_blocks) >= 2 and total_hidden_chars >= 120)
+        or (counted_blocks >= 2 and total_hidden_chars >= 120)
         or bool(pi_hidden_reasons)
     )
     if hidden_text:
-        if len(hidden_blocks) >= 2 and total_hidden_chars >= 120:
-            reasons.append(f"multiple CSS-hidden text blocks ({len(hidden_blocks)} blocks, {total_hidden_chars} chars)")
+        if counted_blocks >= 2 and total_hidden_chars >= 120:
+            reasons.append(f"multiple CSS-hidden text blocks ({counted_blocks} blocks, {total_hidden_chars} chars)")
         elif total_hidden_chars >= 220:
             reasons.append(f"CSS-hidden text ({total_hidden_chars} chars)")
         elif pi_hidden_reasons:
@@ -2020,6 +2299,7 @@ def detect_hidden_content(msg: EmailMessage) -> dict:
     return {
         "hidden_text": hidden_text,
         "zero_width": zero_width,
+        "bidi_override": bidi_found,
         "prompt_injection": prompt_injection,
         "reasons": reasons,
     }

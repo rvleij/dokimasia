@@ -59,6 +59,78 @@ def is_payment_context(verdict, payment: dict | None = None) -> bool:
     )
 
 
+_PASSIVE_IBAN_CATEGORIES = frozenset({
+    "newsletter", "notification", "correspondence", "personal",
+    "work", "automated", "marketing", "other",
+})
+
+
+def anchor_trust_state(row: object) -> str:
+    """Return normalized anchor trust state ('verified', 'observed', or 'revoked')."""
+    if isinstance(row, dict):
+        raw_state = str(row.get("trust_state") or "").strip().lower()
+        if raw_state in ("observed", "verified", "revoked"):
+            return raw_state
+        vby = str(row.get("verified_by") or "").strip().lower()
+        if vby.startswith("observed:"):
+            return "observed"
+    return "verified"
+
+
+def is_passive_iban(verdict, payment: dict | None = None) -> bool:
+    """True when a single unquoted body IBAN appears in a non-bill, non-payment-ask message.
+
+    Examples: business signatures (Impressum), newsletters, promos, or autopay/prepaid receipts
+    where there is no existing anchor (verified, observed, or revoked), no change, no uncertainty,
+    complete body/attachment payment inspection, explicit model payment fields, no attachment IBAN,
+    and no invoice data or payment request.
+    """
+    if verdict is None or not isinstance(payment, dict):
+        return False
+    if getattr(verdict, "payment_fields_missing", False):
+        return False
+    if payment.get("changed") or payment.get("uncertain") or payment.get("body_truncated"):
+        return False
+    if any(isinstance(r, dict) and r.get("status") != "ok" for r in (payment.get("attachment_coverage") or ())):
+        return False
+    if (
+        payment.get("anchors")
+        or payment.get("observed_anchors")
+        or payment.get("revoked_anchors")
+        or payment.get("revoked_match")
+        or payment.get("unknown_accounts")
+    ):
+        return False
+    if payment.get("has_invoice_data") is True:
+        return False
+    if str(payment.get("source") or "").strip().lower() != "received_body":
+        return False
+    accounts = payment.get("accounts") or ()
+    if len(accounts) != 1 or not isinstance(accounts[0], dict):
+        return False
+    if (
+        accounts[0].get("quoted")
+        or accounts[0].get("quote_conflict")
+        or str(accounts[0].get("source") or "received_body") != "received_body"
+    ):
+        return False
+    iban = _norm_iban(accounts[0].get("iban"))
+    if not valid_iban(iban):
+        return False
+    cat = str(getattr(verdict, "category", "") or "").strip().lower()
+    if cat not in _PASSIVE_IBAN_CATEGORIES:
+        return False
+    pkind = str(getattr(verdict, "payment_kind", "none") or "none").strip().lower()
+    if pkind not in ("none", "autopay_or_prepaid"):
+        return False
+    asks = getattr(verdict, "asks_for", None) or {}
+    if asks.get("payment"):
+        return False
+    if has_invoice_data(getattr(verdict, "bill", None)):
+        return False
+    return True
+
+
 def normalise_bill(raw: dict) -> dict:
     out = {"payee": str(raw.get("payee", ""))[:80], "currency": "EUR", "due_date": "",
            "invoice_no": str(raw.get("invoice_no", ""))[:40], "iban": "", "amount_cents": None}
@@ -104,20 +176,106 @@ def extract_body_ibans(body: str) -> list[dict]:
             iban=''.join(chars)
             if len(iban)!=n or (end+1<len(text) and text[end+1].isascii() and text[end+1].isalnum()):continue
             if valid_iban(iban):
-                item=found.setdefault(iban,dict(iban=iban,quoted=False,source='received_body'))
-                item['quoted'] |= line.lstrip().startswith('>')
+                is_quoted = line.lstrip().startswith('>')
+                prev = found.get(iban)
+                if prev is None:
+                    found[iban] = dict(iban=iban, quoted=is_quoted, source='received_body')
+                else:
+                    if prev['quoted'] != is_quoted:
+                        prev['quote_conflict'] = True
+                    prev['quoted'] = bool(prev['quoted'] or is_quoted)
     return list(found.values())
 
+def _norm_iban(raw: object) -> str:
+    return "".join(str(raw or "").split()).upper()
+
+
 def payment_deviation(accounts, anchors, *, mailbox, from_addr, message_id):
-    approved={r['iban'] for r in anchors}
-    unknown=sorted({r['iban'] for r in accounts}-approved) if approved else []
-    uncertain=len(accounts)>1 or any(r['quoted'] for r in accounts)
-    return dict(mailbox=mailbox,from_addr=from_addr,message_id=message_id,
-                source=('received_attachment' if accounts and all(r.get('source') == 'received_attachment' for r in accounts)
-                        else 'received_mixed' if any(r.get('source') == 'received_attachment' for r in accounts)
-                        else 'received_body'),anchor_status='verified' if approved else 'missing',
-                anchors=sorted(approved),accounts=accounts,unknown_accounts=unknown,
-                changed=bool(unknown),uncertain=uncertain,
-                explanation=('onbekend IBAN tegenover geverifieerd betaalanker; rekeninghouder niet bewezen'
-                    + ('; meerdere/gequote accounts, context onzeker' if uncertain else '')) if unknown else
-                    ('geen geverifieerd betaalanker; wijziging niet vast te stellen' if not approved else 'geen onbekend IBAN'))
+    verified: set[str] = set()
+    observed: set[str] = set()
+    revoked: set[str] = set()
+    for r in (anchors or ()):
+        norm = _norm_iban(r.get("iban") if isinstance(r, dict) else r)
+        if not norm:
+            continue
+        state = anchor_trust_state(r)
+        if state == "revoked":
+            revoked.add(norm)
+        elif state == "observed":
+            observed.add(norm)
+        else:
+            verified.add(norm)
+    # Verified takes precedence over observed/revoked; revoked always beats unverified observed.
+    observed -= (verified | revoked)
+    revoked -= verified
+    active_continuity = verified | observed
+
+    normalized = [
+        _norm_iban(r.get("iban")) if isinstance(r, dict) else ""
+        for r in accounts
+    ]
+    has_missing_iban = any(not norm for norm in normalized)
+    distinct_ibans = {norm for norm in normalized if norm}
+    revoked_hits = sorted(distinct_ibans & revoked)
+    unknown_set = (distinct_ibans - active_continuity) if active_continuity else set()
+    unknown = sorted(unknown_set | set(revoked_hits))
+    quote_conflict = any(
+        isinstance(r, dict) and bool(r.get("quote_conflict"))
+        for r in accounts
+    )
+    uncertain = (
+        has_missing_iban
+        or len(distinct_ibans) > 1
+        or quote_conflict
+        or any(
+            isinstance(r, dict) and bool(r.get("quoted"))
+            for r in accounts
+        )
+    )
+    if verified:
+        anchor_status = "verified"
+    elif observed:
+        anchor_status = "observed"
+    elif revoked:
+        anchor_status = "revoked"
+    else:
+        anchor_status = "missing"
+
+    if revoked_hits:
+        explanation = "ingetrokken betaalrekening aangetroffen; handmatige controle vereist"
+    elif unknown:
+        anchor_kind = "geverifieerd betaalanker" if verified else "eerder geobserveerd betaalanker"
+        explanation = (
+            f"onbekend IBAN tegenover {anchor_kind}; rekeninghouder niet bewezen"
+            + ("; meerdere/gequote accounts, context onzeker" if uncertain else "")
+        )
+    elif verified:
+        explanation = "geen onbekend IBAN"
+    elif observed:
+        explanation = "eerder geobserveerd betaalanker (nog niet expliciet geverifieerd)"
+    else:
+        explanation = "geen geverifieerd betaalanker; wijziging niet vast te stellen"
+
+    return dict(
+        mailbox=mailbox,
+        from_addr=from_addr,
+        message_id=message_id,
+        source=(
+            "received_attachment"
+            if accounts and all(r.get("source") == "received_attachment" for r in accounts)
+            else "received_mixed"
+            if any(r.get("source") == "received_attachment" for r in accounts)
+            else "received_body"
+        ),
+        anchor_status=anchor_status,
+        anchors=sorted(verified),
+        observed_anchors=sorted(observed),
+        revoked_anchors=sorted(revoked),
+        revoked_match=bool(revoked_hits),
+        quote_conflict=quote_conflict,
+        accounts=accounts,
+        unknown_accounts=unknown,
+        changed=bool(unknown),
+        uncertain=uncertain,
+        explanation=explanation,
+    )

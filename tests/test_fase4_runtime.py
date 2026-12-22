@@ -495,7 +495,8 @@ class OpsAndTier3DecouplingTests(unittest.TestCase):
             encoding="utf-8",
         )
         with mock.patch.dict(os.environ, {instmod.INSTANCE_CONFIG_ENV: str(inst_file)}, clear=True):
-            self.assertTrue(mainmod._second_opinion_ai_enabled())
+            self.assertFalse(mainmod._second_opinion_ai_enabled())
+            self.assertFalse(instmod.current_instance().features.second_opinion_ai)
             self.assertFalse(instmod.current_instance().features.tier3_external_hook)
         with mock.patch.dict(os.environ, {instmod.INSTANCE_CONFIG_ENV: str(inst_with_deprecated)}, clear=True):
             self.assertTrue(instmod.current_instance().features.tier3_external_hook)

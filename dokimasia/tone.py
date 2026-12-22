@@ -256,7 +256,9 @@ def evaluate_drift(prior: dict[str, Any] | None, *, lang: str | None,
 
 
 def record_sender_infra(store, mailbox: str, sender: str, msg, body: str, *,
-                        facts: dict | None = None) -> bool:
+                        facts: dict | None = None,
+                        infra_override: dict | None = None,
+                        lang_override: str | None = None) -> bool:
     """Post-verdict fail-open write of sender DKIM/relay/language into dokimasia.sender_infra."""
     sender_norm = (sender or "").strip().lower()
     from_dom = str((facts or {}).get("from_domain") or "").strip().lower()
@@ -268,8 +270,15 @@ def record_sender_infra(store, mailbox: str, sender: str, msg, body: str, *,
     mb = (mailbox or "").strip().lower()
     if not mb or not reg_dom or store is None or not hasattr(store, "db"):
         return False
-    lang = detect_language(body)
-    infra = extract_infra(msg, facts)
+    lang = str(lang_override) if lang_override is not None else detect_language(body)
+    if isinstance(infra_override, dict):
+        infra = {
+            "dkim_domain": str(infra_override.get("dkim_domain") or ""),
+            "dkim_selector": str(infra_override.get("dkim_selector") or ""),
+            "relay_domain": str(infra_override.get("relay_domain") or ""),
+        }
+    else:
+        infra = extract_infra(msg, facts)
     try:
         with store.db.cursor() as cur:
             cur.execute("SELECT to_regclass('dokimasia.sender_infra') IS NOT NULL")

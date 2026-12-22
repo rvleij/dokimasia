@@ -70,10 +70,8 @@ def _message_arrival_epoch(msg) -> float:
 
 
 def _second_opinion_ai_enabled() -> bool:
-    """Built-in Fase-2 AI second-opinion is enabled by default (opt-out via instance.toml)."""
-    if _instance.has_explicit_instance():
-        return bool(_instance.current_instance().features.second_opinion_ai)
-    return True
+    """Deprecated legacy inline second-opinion LLM call; superseded by the unified Stage-2 Investigator."""
+    return False
 
 
 def _conversation_profiles_enabled() -> bool:
@@ -207,7 +205,7 @@ def enrich_link_host_context(
     NEVER mutates rule_floor, hard, hard_hits, or signal_codes.
     """
     codes = set(sig.get("signal_codes") or ())
-    if "link_text_mismatch" not in codes:
+    if not (codes & {"link_text_mismatch", "opaque_click_wrapper"}):
         return []
     hosts = [str(h).strip().lower().rstrip(".") for h in (sig.get("link_mismatch_hosts") or ()) if h]
     if not hosts:
@@ -481,17 +479,22 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
     ocr_link_hosts = list(attachment_findings.get('ocr_link_hosts') or ())
     enrich_start = time.monotonic_ns()
     body_accounts: dict[str, dict] = {}
-    for part_text in (body_info["plain"], body_info["html"]):
+    payment_body = features.payment_body_parts(msg)
+    for part_text in (payment_body["plain"], payment_body["html"]):
         for item in bills.extract_body_ibans(part_text):
             prev = body_accounts.get(item["iban"])
             if prev is None:
                 body_accounts[item["iban"]] = dict(item)
             else:
-                prev["quoted"] = bool(prev["quoted"] and item["quoted"])
+                if prev["quoted"] != item["quoted"] or item.get("quote_conflict"):
+                    prev["quote_conflict"] = True
+                prev["quoted"] = bool(prev["quoted"] or item["quoted"])
     payment = bills.payment_deviation(
         list(body_accounts.values()) + attachment_accounts, store.payment_anchors(facts['from_addr']),
         mailbox=cfg.imap.mailbox, from_addr=facts['from_addr'], message_id=message_id)
     payment['attachment_coverage'] = attachment_coverage
+    if payment_body["truncated"]:
+        payment['body_truncated'] = True
     intake_trace.payment_anchor(payment)
     gaps = [r for r in attachment_coverage if r['status'] != 'ok']
     if gaps:
@@ -800,6 +803,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                                        relation=relation, brand_domains=brand_sets,
                                        tactics=tactic_matches, thread_history=thread_hist,
                                        domain_peer=domain_peer, mailbox_profile=mb_profile,
+                                       mailbox_role_profile=getattr(cfg, "mailbox_profile", None),
                                        domain_relation=domain_relation,
                                        mailbox_surprise_line=mb_surprise_line,
                                        composite_drift=composite_drift,
@@ -1001,7 +1005,8 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                                         facts=facts, payment=payment, relation=relation,
                                         domain_relation=domain_relation,
                                         brand_verified=brand_verified,
-                                        link_history=bill_link_history)
+                                        link_history=bill_link_history,
+                                        mailbox_profile=getattr(cfg, "mailbox_profile", None))
     independent_signals = sig
     sig, decision = escalation.contact_decision(verdict, sig, contact)
     initial_level = decision.level
@@ -1031,24 +1036,19 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         trace.check("escalation", "suppressed", "known_campaign")
         decision = policy.annotate_known(decision, known_campaign)
     else:
-        unrelated = (not (known['heard_from'] or known['sent_to']) if relation is None or relation_pilot
-                     else not (relation.get('in_n') or relation.get('out_n')))
-        # A greeting plus an ordinary question or attachment is not independent proof.
-        # Keep the entire established/dormant relationship path intact.
-        if not unrelated or decision.level:
-            escalate, esc_reasons = escalation.should_escalate(
-                msg=msg, facts=facts, verdict=verdict, auth=sig["auth"],
-                history_hits=known["heard_from"], sent_to=known["sent_to"],
-                cfg=cfg.escalation, body=body, links=links, attachments=attachments,
-                own_domain=own_domain(cfg), trusted=cfg.trusted_senders,
-                personal_score=personal_score, relation=relation, dev=effective_dev, payment=payment)
-        else:
-            trace.check("escalation", "skipped", "unrelated_safe")
-        if known_campaign and sig.get('hard') and cfg.escalation.enabled:
+        # Choice 3B single-pipeline architecture: legacy Tier-3 escalation.should_escalate()
+        # is retired; Stage-2 Investigator + Doubt Gate handles all relationship/pivot/BEC
+        # follow-up. Preserve direct deterministic alerts for fresh hard evidence, volume
+        # anomalies, and verified payment-anchor changes.
+        if payment['changed']:
+            trace.check("escalation", "triggered", "payment_changed")
+            escalate = True
+            esc_reasons = [payment['explanation'], *esc_reasons]
+        if known_campaign and sig.get('hard'):
             trace.check("escalation", "triggered", "fresh_hard_evidence")
             escalate = True
-            esc_reasons = ['nieuw hard bewijs ondanks oudere conclusie', *sig.get('hard_hits', [])]
-        if anomaly['hits'] and cfg.escalation.enabled:
+            esc_reasons = ['nieuw hard bewijs ondanks oudere conclusie', *sig.get('hard_hits', []), *esc_reasons]
+        if anomaly['hits']:
             trace.check("escalation", "triggered", "volume_anomaly")
             escalate = True
             esc_reasons = [*anomaly['hits'], *esc_reasons]
@@ -1058,10 +1058,11 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                              floor=sig["floor"], action=decision.action)
             if decision.level != initial_level:
                 assessment_reason = "escalation"
+        else:
+            trace.check("escalation", "skipped", "disabled")
         if payment['changed']:
             # Immediate payment warning stays visible regardless of downstream investigation.
             decision.alert = True
-            decision.reasons = [payment['explanation'], *esc_reasons, *decision.reasons]
 
     weak_shape = bool(sig.get('shape_mark') and decision.level == 0 and decision.action == 'none'
                       and not decision.alert and not escalate)
@@ -1120,6 +1121,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             style_sample_n=style_sample_n,
             flood_buried_alert=flood_buried_alert,
             human_trusted=_inv_human_trusted,
+            mailbox_profile=getattr(cfg, "mailbox_profile", None),
         )
 
     gate_available = isinstance(store, Store)
@@ -1213,7 +1215,18 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             and hasattr(store, "shape_link_history")):
         history = store.shape_link_history(facts["from_addr"], message_id)
     sig["learned_spam"] = learned_spam
-    sig["inspection_incomplete"] = bool(inspection - {"inspection_disabled"} or links_truncated)
+    p1_incomplete_reasons: list[str] = []
+    if "inspection_limit" in inspection:
+        p1_incomplete_reasons.append("soft_limit")
+    if "inspection_attachment" in inspection:
+        p1_incomplete_reasons.append("attachment_gap")
+    if "inspection_model" in inspection:
+        p1_incomplete_reasons.append("model_invalid")
+    if links_truncated:
+        p1_incomplete_reasons.append("links_truncated")
+    sig["inspection_incomplete"] = bool(p1_incomplete_reasons)
+    if p1_incomplete_reasons:
+        sig["inspection_incomplete_reasons"] = p1_incomplete_reasons
     if not investigated:
         telemetry.event("flag_investigation", "skipped", 0, held=hold_phase1)
     if investigated:
@@ -1421,6 +1434,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         signals=sig, verdict=verdict, payment=payment, links=links, history=history,
         incomplete=bool(inspection - {"inspection_disabled"}), ocr_has_text=bool(ocr_excerpt),
         brand_verified=brand_verified, relation=relation,
+        max_links=cfg.limits.max_links,
     )
     evidence["investigation_evidence"] = snapshot
     if catchup:
@@ -1496,6 +1510,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             'prompt_injection': bool(hidden_content.get('prompt_injection')),
             'hidden_text': bool(hidden_content.get('hidden_text')),
             'zero_width': bool(hidden_content.get('zero_width')),
+            'bidi_override': bool(hidden_content.get('bidi_override')),
             'reasons': list(hidden_content.get('reasons') or ()),
         }
     if sig.get('abused_saas_hosts'):
@@ -1681,8 +1696,12 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                         pct = int(round(float(proof.get('confidence') or 0.0) * 100))
                         low_summary = f"AI second-opinion ({pct}% legitiem): {proof.get('summary') or 'geen concreet risico gevonden.'}"
                     elif proof.get('form') == 'tweerichtings-correspondentie':
-                        low_summary = ('Actieve tweerichtingsrelatie met geldige authenticatie en negatieve spamscore; '
-                                       'geen verzoeken of risicosignalen.')
+                        if 'spam_score' in proof:
+                            low_summary = ('Actieve tweerichtingsrelatie met geldige authenticatie en negatieve spamscore; '
+                                           'geen verzoeken of risicosignalen.')
+                        else:
+                            low_summary = ('Actieve tweerichtingsrelatie met geldige authenticatie; '
+                                           'geen verzoeken of risicosignalen.')
                     else:
                         low_summary = ('De afzender gebruikt een mailinglijstkenmerk en links van het eigen domein. '
                                        'Dat verklaart de gewijzigde vorm.')
@@ -1749,9 +1768,17 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                     ocr_has_text=bool(ocr_excerpt),
                     ocr_timed_out=bool(attachment_findings.get('ocr_timed_out')),
                     source_folder=(done['folder'] if done.get('moved') and done.get('folder') else ''),
+                    max_links=cfg.limits.max_links,
+                    mailbox_profile=getattr(cfg, "mailbox_profile", None),
+                    required_investigation=bool(inv_gate.get('required_investigation')),
                 )
                 if inspection - {'inspection_disabled'}:
                     inv_payload['inspection_incomplete'] = True
+                    existing_reasons = list(inv_payload.get('inspection_incomplete_reasons') or ())
+                    for r in p1_incomplete_reasons:
+                        if r not in existing_reasons:
+                            existing_reasons.append(r)
+                    inv_payload['inspection_incomplete_reasons'] = existing_reasons or ['phase1_incomplete']
                 if catchup:
                     inv_payload['catchup'] = True
                     inv_payload['catchup_suppress_push'] = effective_suppress_push
@@ -1775,6 +1802,98 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                                 queued=inv_job_id is not None, gates=pipeline_metrics.gate_codes(inv_gate))
                     if inv_job_id is None:
                         review_reason = "queue_rejected"
+        pending_required_investigation = bool(
+            inv_job_id is not None and inv_gate and inv_gate.get('required_investigation')
+        )
+        unscheduled_required_investigation = bool(
+            inv_job_id is None and inv_gate and inv_gate.get('required_investigation')
+        )
+        queue_rejected_required = bool(
+            inv_uv > 0 and unscheduled_required_investigation
+        )
+        # Fail-closed when a required level-0 investigation is rejected by the DB queue (or
+        # cannot enqueue for an unanchored/changed IBAN): escalate to level-1 human review
+        # so the message is never silently cleared or stamped Checked.
+        required_fail_closed_level0 = bool(
+            decision.level == 0
+            and unscheduled_required_investigation
+            and (
+                queue_rejected_required
+                or "unanchored_or_changed_iban" in (inv_gate.get('reasons') or ())
+                or "payment_anchor_changed" in (inv_gate.get('reasons') or ())
+            )
+        )
+        if required_fail_closed_level0:
+            fail_reasons = list(decision.reasons) + [
+                str(r) for r in (inv_gate.get('reasons') or ()) if r and str(r) not in decision.reasons
+            ]
+            decision = policy.Decision(
+                level=1,
+                action='flag_only',
+                route=decision.route,
+                colour='orange',
+                kind='review',
+                alert=True,
+                reasons=fail_reasons or ['investigator_queue_unavailable'],
+                bill=decision.bill,
+            )
+            evidence['effective_level'] = 1
+            evidence['action'] = 'flag_only'
+            evidence['required_investigation_fail_closed'] = True
+        if pending_required_investigation and decision.level == 0:
+            evidence['pending_investigation'] = True
+            if (
+                not sig.get('hard')
+                and (sig.get('auth') or {}).get('dmarc') != 'fail'
+                and not (thread_pivot or {}).get('participant_shift')
+                and 'thread_turn_snapshot' not in evidence
+            ):
+                evidence['thread_turn_snapshot'] = {
+                    'message_id': message_id,
+                    'refs': list(refs or ())[:10],
+                    'subject_key_text': subj_key[:120],
+                    'from_addr': facts['from_addr'],
+                    'reply_to_domain': facts['reply_domain'],
+                    'cc_addrs': list(cc_list or ())[:10],
+                    'asks_for': dict(verdict.asks_for or {}),
+                    'initiated_by': (
+                        'user_sent' if (thread_pivot or {}).get('initiated_by') == 'user_sent' else 'external'
+                    ),
+                    'has_external_links': bool(has_ext_links_pre),
+                    'has_attachments': bool(has_attachments_pre),
+                    'dmarc': str((sig.get('auth') or {}).get('dmarc') or ''),
+                    'participant_shift': False,
+                }
+            if (
+                not dry_run
+                and not (inspection - {'inspection_disabled'})
+                and decision.level == 0
+                and not sig.get('hard')
+                and verdict.verdict == 'safe'
+            ):
+                _def_auth = sig.get('auth') or {}
+                _def_auth_ok = bool(
+                    _def_auth.get('dmarc') == 'pass'
+                    or _def_auth.get('dkim') == 'pass'
+                    or _def_auth.get('local_submission')
+                    or _def_auth.get('local_mta_injected')
+                )
+                if _def_auth_ok:
+                    evidence['deferred_learning'] = {
+                        'message_id': message_id,
+                        'from_addr': facts['from_addr'],
+                        'from_domain': str(facts.get('from_domain') or ''),
+                        'domain': str(domain or ''),
+                        'display_name': str(facts.get('display_name') or '')[:120],
+                        'auth_ok': True,
+                        'dmarc_pass': bool(_def_auth.get('dmarc') == 'pass'),
+                        'established_contact': bool(established_contact),
+                        'intent': str(verdict.category or ''),
+                        'asks_for': dict(verdict.asks_for or {}),
+                        'lang': str((infra_drift or {}).get('lang') or ''),
+                        'infra': tone_mod.extract_infra(msg, facts),
+                        'style_feats': dict(style_feats) if isinstance(style_feats, dict) else {},
+                    }
         _maturity_now = (identity_ctx or {}).get('maturity_tier') or (
             'cold' if is_cold_pre else 'inbound_only'
         )
@@ -1854,12 +1973,14 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         done = apply_action()
         evidence['result'] = done
         store.record_decision_evidence(uid, evidence)
-    elif not pilot and effective_apply_imap and hold_phase1 and not held_ok and decision.action != 'none':
+    elif not pilot and effective_apply_imap and (
+        (hold_phase1 and not held_ok) or required_fail_closed_level0
+    ) and decision.action != 'none':
         # Fail-closed: bill_warning or failed enqueue released the hold; apply Phase-1 IMAP action now.
         done = apply_action()
         evidence['result'] = done
         store.record_decision_evidence(uid, evidence)
-    elif (not pilot or profile_decision is None) and _final_clean_for_checked(
+    elif (not pilot or profile_decision is None) and not unscheduled_required_investigation and _final_clean_for_checked(
             cfg, decision=decision, effective_apply_imap=effective_apply_imap,
             inv_job_id=inv_job_id, send_notice=send_notice,
             lowered=lowered, model_verdict=verdict.verdict,
@@ -1895,8 +2016,18 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         or _auth_dict.get("local_submission")
         or _auth_dict.get("local_mta_injected")
     )
-    if not dry_run and complete and decision.level == 0 and not sig.get("hard") and verdict.verdict == "safe" and _auth_ok:
-        # P0 anti-poisoning: record sender_infra only post-verdict on safe + authenticated mail.
+    _defer_learning = bool(pending_required_investigation or unscheduled_required_investigation)
+    _learning_eligible = bool(
+        not dry_run
+        and complete
+        and decision.level == 0
+        and not sig.get("hard")
+        and verdict.verdict == "safe"
+        and not _defer_learning
+    )
+    if _learning_eligible and _auth_ok:
+        # P0 anti-poisoning: record sender_infra only post-verdict on safe + authenticated mail
+        # when no required Stage-2 investigation is pending.
         try:
             tone_mod.record_sender_infra(
                 store, cfg.imap.mailbox, facts["from_addr"], msg, body, facts=facts,
@@ -1904,8 +2035,8 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         except Exception as exc:
             log.warning('sender_infra update unavailable: %s', type(exc).__name__)
 
-    if not dry_run and complete and _conversation_profiles_enabled():
-        if decision.level == 0 and not sig.get("hard") and verdict.verdict == "safe" and _auth_ok:
+    if _learning_eligible and _conversation_profiles_enabled():
+        if _auth_ok:
             try:
                 conv_mod.check_and_update_sender_style(
                     store, cfg.imap.mailbox, facts["from_addr"], msg, body,
@@ -1930,9 +2061,9 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                 )
             except Exception as exc:
                 log.warning('contact_identity_graph display_name update unavailable: %s', type(exc).__name__)
-        # P0 anti-poisoning: only commit thread_state immediately on safe level-0 turns;
-        # level-1 non-hard turns are deferred via thread_turn_snapshot until Investigator clear or human review_valid.
-        if decision.level == 0 and not sig.get("hard") and verdict.verdict == "safe" and _auth_dict.get("dmarc") != "fail":
+        # P0 anti-poisoning: only commit thread_state immediately on safe level-0 turns
+        # without a pending required investigation; pending turns commit only on Investigator clear or human review_valid.
+        if _auth_dict.get("dmarc") != "fail":
             try:
                 _init_by = (
                     "user_sent"
@@ -2217,6 +2348,8 @@ def _enqueue_human_investigation(
     relation=None,
     brand_verified=False,
     ocr_has_text=False,
+    max_links: int | None = None,
+    mailbox_profile=None,
 ):
     payload = investigator_worker.build_job_payload(
         facts=facts, auth=auth, signals=signals_dict, verdict=verdict,
@@ -2228,6 +2361,8 @@ def _enqueue_human_investigation(
         bill_warning=bill_warning, pub_intel=pub_intel, rdap_young=rdap_young,
         relation=relation, brand_verified=brand_verified,
         source_folder=source_folder,
+        max_links=max_links,
+        mailbox_profile=mailbox_profile,
     )
     return investigator_worker.enqueue_job(
         store,

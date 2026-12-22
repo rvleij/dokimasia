@@ -147,9 +147,10 @@ class SenderComparisons(unittest.TestCase):
         self.assertFalse(sig["hard"])
         self.assertEqual(sig["floor"], "safe")
         other = check(message("geekom.de", display="GEEKOM", href=""))
-        self.assertIn("lookalike_domain", other["signal_codes"])
+        self.assertIn("lookalike_domain_soft", other["signal_codes"])
         self.assertEqual(other["collision_decisions"], ["unverified"])
-        self.assertTrue(other["hard"])
+        self.assertEqual(other["floor"], "review")
+        self.assertFalse(other["hard"])
 
     def test_exact_from_only_and_no_brand_conflict(self):
         for msg, reason in (
@@ -166,8 +167,14 @@ class SenderComparisons(unittest.TestCase):
         msg = message("deka.de", href="")
         msg.replace_header("From", "one@deka.de, two@deka.de")
         self.assertEqual(check(msg)["collision_decisions"], ["auth"])
-        for domain in ("mail.deka.de", "deka.net", "edekx.de", "telek0m.de"):
-            self.assertIn("lookalike_domain", check(message(domain, href=""))["signal_codes"])
+        sub_sig = check(message("mail.deka.de", href=""))
+        self.assertIn("lookalike_domain_soft", sub_sig["signal_codes"])
+        self.assertEqual(sub_sig["floor"], "review")
+        self.assertFalse(sub_sig["hard"])
+        for domain in ("deka.net", "edekx.de", "telek0m.de"):
+            sig = check(message(domain, href=""))
+            self.assertIn("lookalike_domain", sig["signal_codes"])
+            self.assertTrue(sig["hard"])
 
     def test_other_brand_and_payment_still_fire(self):
         msg = message("deka.de", href="")

@@ -50,8 +50,9 @@ _FORBIDDEN_SECRET_SUFFIXES = (
 
 _ROOT_KEYS = frozenset({
     "instance", "mailboxes", "portal", "notifications", "features", "brands",
-    "web_search", "detection_packs", "auto_update", "telemetry",
+    "web_search", "detection_packs", "auto_update", "telemetry", "passive_intel",
 })
+_PASSIVE_INTEL_KEYS = frozenset({"rdap_daily_quota", "ct_daily_quota"})
 _INSTANCE_KEYS = frozenset({
     "name", "timezone", "language", "public_url", "state_dir", "dossier_dir",
     "env_file", "secrets_file",
@@ -639,8 +640,8 @@ class FeaturesCfg:
     public_intel_feeds: bool = True
     rdap_domain_age: bool = True
     virustotal: bool = False
-    second_opinion_ai: bool = True
-    # Deprecated no-op retained so existing instance.toml files upgrade cleanly.
+    # Deprecated no-ops retained so existing instance.toml files upgrade cleanly.
+    second_opinion_ai: bool = False
     tier3_external_hook: bool = False
     weekly_calibration: bool = False
     operator_integrity: bool = False
@@ -802,6 +803,18 @@ class TelemetryCfg:
 
 
 @dataclasses.dataclass(frozen=True)
+class PassiveIntelCfg:
+    rdap_daily_quota: int = 15
+    ct_daily_quota: int = 20
+
+    def __post_init__(self):
+        if type(self.rdap_daily_quota) is not int or not 1 <= self.rdap_daily_quota <= 200:
+            raise ValueError("passive_intel.rdap_daily_quota must be an integer in 1..200")
+        if type(self.ct_daily_quota) is not int or not 1 <= self.ct_daily_quota <= 200:
+            raise ValueError("passive_intel.ct_daily_quota must be an integer in 1..200")
+
+
+@dataclasses.dataclass(frozen=True)
 class InstanceConfig:
     instance: InstanceMeta
     mailboxes: Mapping[str, MailboxEntry]
@@ -816,6 +829,7 @@ class InstanceConfig:
     extractor_apparmor_explicit: bool = False
     config_dir: pathlib.Path = dataclasses.field(default_factory=lambda: pathlib.Path("."))
     telemetry: TelemetryCfg = dataclasses.field(default_factory=TelemetryCfg)
+    passive_intel: PassiveIntelCfg = dataclasses.field(default_factory=PassiveIntelCfg)
 
     def __post_init__(self) -> None:
         if not isinstance(self.auto_update_explicit, bool):
@@ -1094,6 +1108,15 @@ def load_instance(path: os.PathLike[str] | str) -> InstanceConfig:
             f"invalid features.rspamd_headers {rspamd_val!r}; expected 'auto', true, or false"
         )
     extractor_apparmor_explicit = "extractor_apparmor" in feat_raw
+    second_opinion_ai = _expect_bool(feat_raw, "second_opinion_ai", "features", False)
+    tier3_external_hook = _expect_bool(feat_raw, "tier3_external_hook", "features", False)
+    if second_opinion_ai or tier3_external_hook:
+        import logging as _logging
+        _logging.getLogger(__name__).warning(
+            "[features] legacy flags (second_opinion_ai=%s, tier3_external_hook=%s) are deprecated "
+            "and ignored at runtime; Dokimasia uses the unified Stage-2 Investigator pipeline.",
+            second_opinion_ai, tier3_external_hook,
+        )
     features = FeaturesCfg(
         rspamd_headers=rspamd_val,
         attachment_extractor=_expect_bool(feat_raw, "attachment_extractor", "features", False),
@@ -1101,8 +1124,8 @@ def load_instance(path: os.PathLike[str] | str) -> InstanceConfig:
         public_intel_feeds=_expect_bool(feat_raw, "public_intel_feeds", "features", True),
         rdap_domain_age=_expect_bool(feat_raw, "rdap_domain_age", "features", True),
         virustotal=_expect_bool(feat_raw, "virustotal", "features", False),
-        second_opinion_ai=_expect_bool(feat_raw, "second_opinion_ai", "features", True),
-        tier3_external_hook=_expect_bool(feat_raw, "tier3_external_hook", "features", False),
+        second_opinion_ai=second_opinion_ai,
+        tier3_external_hook=tier3_external_hook,
         weekly_calibration=_expect_bool(feat_raw, "weekly_calibration", "features", False),
         operator_integrity=_expect_bool(feat_raw, "operator_integrity", "features", False),
         extractor_apparmor=_expect_str(feat_raw, "extractor_apparmor", "features", DEFAULT_EXTRACTOR_APPARMOR),
@@ -1168,6 +1191,13 @@ def load_instance(path: os.PathLike[str] | str) -> InstanceConfig:
         settle_seconds=_expect_int(au_raw, "settle_seconds", "auto_update", 120),
     )
 
+    pi_raw = _expect_table(raw, "passive_intel", "passive_intel")
+    _reject_unknown_keys(pi_raw, _PASSIVE_INTEL_KEYS, "passive_intel")
+    passive_intel = PassiveIntelCfg(
+        rdap_daily_quota=_expect_int(pi_raw, "rdap_daily_quota", "passive_intel", 15),
+        ct_daily_quota=_expect_int(pi_raw, "ct_daily_quota", "passive_intel", 20),
+    )
+
     return InstanceConfig(
         instance=meta,
         mailboxes=mailboxes,
@@ -1175,6 +1205,7 @@ def load_instance(path: os.PathLike[str] | str) -> InstanceConfig:
         notifications=notifications,
         features=features,
         telemetry=telemetry,
+        passive_intel=passive_intel,
         brands=brands,
         web_search=web_search,
         detection_packs=detection_packs,

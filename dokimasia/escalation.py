@@ -479,6 +479,44 @@ def routine_newsletter_paid_service(*, signals: dict, verdict,
     if not established:
         return False
 
+    from urllib.parse import unquote as _url_unquote
+    from . import fp_domains
+    from .signals import unwrapped_destinations
+
+    def _is_verified_esp_click_wrapper(norm_href: str, parsed_url, host_l: str, td_l: str) -> bool:
+        if td_l in SHORTENERS or parsed_url.params:
+            return False
+        if any(segment in {".", ".."} for segment in parsed_url.path.split("/")):
+            return False
+        if (parsed_url.netloc or "").lower() != host_l:
+            return False
+        if any(c.isspace() or c in "@\\" for c in norm_href):
+            return False
+        # Any exposed redirect destination must belong to the sender's own tenant.
+        embedded = unwrapped_destinations(norm_href, limit=None, mixed_case=True)
+        if any(tenant_domain(h) != own_td for h in embedded):
+            return False
+        # Reject ambiguous schemeless redirect parameters (mirroring _tracker_decision)
+        # unless every unwrapped destination already matched own_td above.
+        if not embedded:
+            tail = norm_href.split("://", 1)[-1][len(host_l):]
+            for _ in range(2):
+                tail = _url_unquote(tail)
+            if re.search(r"//|[:\\%#]|(?:^|[?&])(?:url|target|dest|redirect|next|return)=", tail, re.I):
+                return False
+        if parsed_url.path in fp_domains.LEGACY_CLICK_PATHS.get(td_l, ()):
+            return True
+        for path in (
+            fp_domains.EXACT_HOST_CLICK_PATHS.get(host_l, ())
+            + fp_domains.CLICK_PATHS.get(td_l, ())
+        ):
+            if (
+                (path.endswith("/") and parsed_url.path.startswith(path) and len(parsed_url.path) > len(path))
+                or (parsed_url.path == path and parsed_url.query and not path.endswith("/"))
+            ):
+                return True
+        return False
+
     body_urls = extract_plain_urls(body) if body else []
     for link in list(links or ()) + body_urls:
         href = str(link.get("href") or "").strip() if isinstance(link, dict) else str(link or "").strip()
@@ -497,7 +535,9 @@ def routine_newsletter_paid_service(*, signals: dict, verdict,
         if parsed.scheme.lower() not in ("http", "https") or not host:
             return False
         td = tenant_domain(host)
-        if not td or td in SHORTENERS or td != own_td:
+        if not td or td in SHORTENERS:
+            return False
+        if td != own_td and not _is_verified_esp_click_wrapper(norm_href, parsed, host, td):
             return False
 
     return True
@@ -507,7 +547,7 @@ def assess_contact(*, signals: dict, verdict, body: str, links, attachments,
                    personal_score: int, facts: dict | None = None,
                    payment: dict | None = None, relation: dict | None = None,
                    domain_relation: dict | None = None, brand_verified: bool = False,
-                   link_history=None) -> dict:
+                   link_history=None, mailbox_profile=None) -> dict:
     """Classify the ask; novelty weights are context, never severity floors.
 
     Two asks are counted here that the tier-3 path used to miss:
@@ -571,6 +611,28 @@ def assess_contact(*, signals: dict, verdict, body: str, links, attachments,
         routine_paid_service = True
         trace.check("routine_offer", "suppressed", "routine_newsletter")
         intent.remove('paid_service')
+    in_n, out_n, in_junk = _relation_counts(relation)
+    _raw_preset = (
+        mailbox_profile.get('policy_preset')
+        if isinstance(mailbox_profile, dict)
+        else getattr(mailbox_profile, 'policy_preset', None)
+    )
+    policy_preset = str(_raw_preset or 'balanced').strip().lower()
+    dom_in_junk = int((domain_relation or {}).get('in_junk') or 0) if isinstance(domain_relation, dict) else 0
+    if (
+        policy_preset == 'inbound_support'
+        and intent == ['third_party_referral']
+        and verdict.verdict == 'safe'
+        and float(verdict.confidence or 0.0) >= 0.90
+        and not signals.get('hard')
+        and not signals.get('hard_hits')
+        and not pay.get('changed')
+        and not pay.get('accounts')
+        and in_junk == 0
+        and dom_in_junk == 0
+    ):
+        trace.check("routine_offer", "suppressed", "inbound_support_referral")
+        intent.remove('third_party_referral')
     severer = [key for key in intent if key not in ('paid_service', 'third_party_referral', 'off_channel')]
     first = bool(signals.get('new_sender'))
     low_confidence = verdict.confidence < .60
@@ -639,7 +701,6 @@ def assess_contact(*, signals: dict, verdict, body: str, links, attachments,
     is_trusted = bool(trusted_override or signals.get('trusted_bill'))
     trace.check("contact_trust", "triggered" if is_trusted else "no_match",
                 "human_trusted" if trusted_override else "trusted_biller" if is_trusted else "not_trusted")
-    in_n, out_n, in_junk = _relation_counts(relation)
     hist_in = int(signals.get('history_hits') or 0)
     hist_out = int(signals.get('sent_to') or 0)
     from .baseline import is_shared_sender_domain

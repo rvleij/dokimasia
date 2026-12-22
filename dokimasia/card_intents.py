@@ -490,7 +490,8 @@ def _ledger_proves_dokimasia_flagged(
         uv_val = int(uidvalidity or 0)
     except (TypeError, ValueError):
         uid_val, uv_val = 0, 0
-    if not conn or not mb_low or (not mid_low and not (uid_val > 0 and uv_val > 0)):
+    has_uid_identity = uid_val > 0 and uv_val > 0
+    if not conn or not mb_low or (not mid_low and not has_uid_identity):
         return False
 
     try:
@@ -503,18 +504,27 @@ def _ledger_proves_dokimasia_flagged(
                 try:
                     mail_tbl = _resolve_pg_optional_table(cur, "mail")
                     if mail_tbl:
-                        cur.execute(
-                            f"""SELECT decision_evidence
-                            FROM {mail_tbl}
-                            WHERE lower(mailbox) = %s
-                              AND (
-                                (%s <> '' AND lower(btrim(COALESCE(message_id, ''))) = %s)
-                                OR (%s > 0 AND %s > 0 AND uidvalidity = %s AND uid = %s)
-                              )
-                            ORDER BY first_seen DESC
-                            LIMIT 10""",
-                            (mb_low, mid_low, mid_low, uv_val, uid_val, uv_val, uid_val),
-                        )
+                        if has_uid_identity:
+                            cur.execute(
+                                f"""SELECT decision_evidence
+                                FROM {mail_tbl}
+                                WHERE lower(mailbox) = %s
+                                  AND uidvalidity = %s AND uid = %s
+                                  AND (%s = '' OR lower(btrim(COALESCE(message_id, ''))) IN ('', %s))
+                                ORDER BY first_seen DESC
+                                LIMIT 5""",
+                                (mb_low, uv_val, uid_val, mid_low, mid_low),
+                            )
+                        else:
+                            cur.execute(
+                                f"""SELECT decision_evidence
+                                FROM {mail_tbl}
+                                WHERE lower(mailbox) = %s
+                                  AND %s <> '' AND lower(btrim(COALESCE(message_id, ''))) = %s
+                                ORDER BY first_seen DESC
+                                LIMIT 10""",
+                                (mb_low, mid_low, mid_low),
+                            )
                         for (raw_ev,) in cur.fetchall() or ():
                             if _evidence_proves_flag(raw_ev):
                                 matched = True
@@ -523,17 +533,25 @@ def _ledger_proves_dokimasia_flagged(
                     if not matched:
                         inv_tbl = _resolve_pg_optional_table(cur, "investigator_outbox")
                         if inv_tbl:
-                            cur.execute(
-                                f"""SELECT detail
-                                FROM {inv_tbl}
-                                WHERE lower(mailbox) = %s
-                                  AND status = 'applied'
-                                  AND (
-                                    (%s <> '' AND lower(btrim(COALESCE(message_id, ''))) = %s)
-                                    OR (%s > 0 AND %s > 0 AND uidvalidity = %s AND uid = %s)
-                                  )""",
-                                (mb_low, mid_low, mid_low, uv_val, uid_val, uv_val, uid_val),
-                            )
+                            if has_uid_identity:
+                                cur.execute(
+                                    f"""SELECT detail
+                                    FROM {inv_tbl}
+                                    WHERE lower(mailbox) = %s
+                                      AND status = 'applied'
+                                      AND uidvalidity = %s AND uid = %s
+                                      AND (%s = '' OR lower(btrim(COALESCE(message_id, ''))) IN ('', %s))""",
+                                    (mb_low, uv_val, uid_val, mid_low, mid_low),
+                                )
+                            else:
+                                cur.execute(
+                                    f"""SELECT detail
+                                    FROM {inv_tbl}
+                                    WHERE lower(mailbox) = %s
+                                      AND status = 'applied'
+                                      AND %s <> '' AND lower(btrim(COALESCE(message_id, ''))) = %s""",
+                                    (mb_low, mid_low, mid_low),
+                                )
                             for (detail,) in cur.fetchall() or ():
                                 if _investigator_detail_proves_flag(detail):
                                     matched = True
@@ -542,17 +560,25 @@ def _ledger_proves_dokimasia_flagged(
                     if not matched:
                         cb_tbl = _resolve_pg_optional_table(cur, "tier3_clawback_outbox")
                         if cb_tbl:
-                            cur.execute(
-                                f"""SELECT reason
-                                FROM {cb_tbl}
-                                WHERE lower(mailbox) = %s
-                                  AND status = 'applied'
-                                  AND (
-                                    (%s <> '' AND lower(btrim(COALESCE(message_id, ''))) = %s)
-                                    OR (%s > 0 AND %s > 0 AND mail_uidvalidity = %s AND mail_uid = %s)
-                                  )""",
-                                (mb_low, mid_low, mid_low, uv_val, uid_val, uv_val, uid_val),
-                            )
+                            if has_uid_identity:
+                                cur.execute(
+                                    f"""SELECT reason
+                                    FROM {cb_tbl}
+                                    WHERE lower(mailbox) = %s
+                                      AND status = 'applied'
+                                      AND mail_uidvalidity = %s AND mail_uid = %s
+                                      AND (%s = '' OR lower(btrim(COALESCE(message_id, ''))) IN ('', %s))""",
+                                    (mb_low, uv_val, uid_val, mid_low, mid_low),
+                                )
+                            else:
+                                cur.execute(
+                                    f"""SELECT reason
+                                    FROM {cb_tbl}
+                                    WHERE lower(mailbox) = %s
+                                      AND status = 'applied'
+                                      AND %s <> '' AND lower(btrim(COALESCE(message_id, ''))) = %s""",
+                                    (mb_low, mid_low, mid_low),
+                                )
                             for (reason,) in cur.fetchall() or ():
                                 if str(reason or "").strip() in _CLAWBACK_FLAGGED_REASONS:
                                     matched = True
@@ -578,48 +604,71 @@ def _ledger_proves_dokimasia_flagged(
                 ).fetchone() is not None
 
             if _sqlite_has("mail"):
-                rows = conn.execute(
-                    """SELECT decision_evidence
-                    FROM mail
-                    WHERE lower(mailbox) = ?
-                      AND (
-                        (? <> '' AND lower(trim(COALESCE(message_id, ''))) = ?)
-                        OR (? > 0 AND ? > 0 AND uidvalidity = ? AND uid = ?)
-                      )""",
-                    (mb_low, mid_low, mid_low, uv_val, uid_val, uv_val, uid_val),
-                ).fetchall()
+                if has_uid_identity:
+                    rows = conn.execute(
+                        """SELECT decision_evidence
+                        FROM mail
+                        WHERE lower(mailbox) = ?
+                          AND uidvalidity = ? AND uid = ?
+                          AND (? = '' OR lower(trim(COALESCE(message_id, ''))) IN ('', ?))""",
+                        (mb_low, uv_val, uid_val, mid_low, mid_low),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        """SELECT decision_evidence
+                        FROM mail
+                        WHERE lower(mailbox) = ?
+                          AND ? <> '' AND lower(trim(COALESCE(message_id, ''))) = ?""",
+                        (mb_low, mid_low, mid_low),
+                    ).fetchall()
                 for (raw_ev,) in rows:
                     if _evidence_proves_flag(raw_ev):
                         return True
 
             if _sqlite_has("investigator_outbox"):
-                rows = conn.execute(
-                    """SELECT detail
-                    FROM investigator_outbox
-                    WHERE lower(mailbox) = ?
-                      AND status = 'applied'
-                      AND (
-                        (? <> '' AND lower(trim(COALESCE(message_id, ''))) = ?)
-                        OR (? > 0 AND ? > 0 AND uidvalidity = ? AND uid = ?)
-                      )""",
-                    (mb_low, mid_low, mid_low, uv_val, uid_val, uv_val, uid_val),
-                ).fetchall()
+                if has_uid_identity:
+                    rows = conn.execute(
+                        """SELECT detail
+                        FROM investigator_outbox
+                        WHERE lower(mailbox) = ?
+                          AND status = 'applied'
+                          AND uidvalidity = ? AND uid = ?
+                          AND (? = '' OR lower(trim(COALESCE(message_id, ''))) IN ('', ?))""",
+                        (mb_low, uv_val, uid_val, mid_low, mid_low),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        """SELECT detail
+                        FROM investigator_outbox
+                        WHERE lower(mailbox) = ?
+                          AND status = 'applied'
+                          AND ? <> '' AND lower(trim(COALESCE(message_id, ''))) = ?""",
+                        (mb_low, mid_low, mid_low),
+                    ).fetchall()
                 for (detail,) in rows:
                     if _investigator_detail_proves_flag(detail):
                         return True
 
             if _sqlite_has("tier3_clawback_outbox"):
-                rows = conn.execute(
-                    """SELECT reason
-                    FROM tier3_clawback_outbox
-                    WHERE lower(mailbox) = ?
-                      AND status = 'applied'
-                      AND (
-                        (? <> '' AND lower(trim(COALESCE(message_id, ''))) = ?)
-                        OR (? > 0 AND ? > 0 AND mail_uidvalidity = ? AND mail_uid = ?)
-                      )""",
-                    (mb_low, mid_low, mid_low, uv_val, uid_val, uv_val, uid_val),
-                ).fetchall()
+                if has_uid_identity:
+                    rows = conn.execute(
+                        """SELECT reason
+                        FROM tier3_clawback_outbox
+                        WHERE lower(mailbox) = ?
+                          AND status = 'applied'
+                          AND mail_uidvalidity = ? AND mail_uid = ?
+                          AND (? = '' OR lower(trim(COALESCE(message_id, ''))) IN ('', ?))""",
+                        (mb_low, uv_val, uid_val, mid_low, mid_low),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        """SELECT reason
+                        FROM tier3_clawback_outbox
+                        WHERE lower(mailbox) = ?
+                          AND status = 'applied'
+                          AND ? <> '' AND lower(trim(COALESCE(message_id, ''))) = ?""",
+                        (mb_low, mid_low, mid_low),
+                    ).fetchall()
                 for (reason,) in rows:
                     if str(reason or "").strip() in _CLAWBACK_FLAGGED_REASONS:
                         return True
@@ -704,12 +753,13 @@ def _unflag_restore(
 
     ledger_owned = False
     if getattr(box, "supports_custom_keywords", True) is False:
+        in_inbox = (found_folder or "").strip().upper() == "INBOX"
         ledger_owned = _ledger_proves_dokimasia_flagged(
             conn,
             row.get("mailbox") or "",
             mid,
-            uid=row.get("uid"),
-            uidvalidity=row.get("uidvalidity"),
+            uid=row.get("uid") if in_inbox else None,
+            uidvalidity=row.get("uidvalidity") if in_inbox else None,
         )
 
     with telemetry.span("mailbox_action", intent="unflag_restore") as step:
@@ -987,7 +1037,10 @@ def _deep_investigate(
                     parsed_facts["subject"] = str(msg.get("Subject", "") or facts["subject"])
                     facts = parsed_facts
                     auth = evidence.edge_auth(msg, cfg, mailbox)
-                    links = features.extract_links(msg, evidence.LINK_LIMIT, include_plain=True)
+                    link_limit = evidence.effective_link_limit(
+                        getattr(getattr(cfg, "limits", None), "max_links", None)
+                    )
+                    links = features.extract_links(msg, link_limit, include_plain=True)
                     attachments = features.attachments_summary(msg)
                     refs = features.thread_refs(msg)
                     subj_key = features.subject_key(facts["subject"])
@@ -1105,6 +1158,10 @@ def _deep_investigate(
             "pub_intel": ev.get("public_intel"),
             "relation": meta.get("relation_counts") if complete else None,
             "brand_verified": bool(complete and meta.get("brand_verified") is True),
+            "max_links": evidence.effective_link_limit(
+                getattr(getattr(cfg, "limits", None), "max_links", None)
+            ),
+            "mailbox_profile": getattr(cfg, "mailbox_profile", None),
         }
         extra_kw = {key: value for key, value in options.items() if has_varkw or key in params}
     except (TypeError, ValueError):

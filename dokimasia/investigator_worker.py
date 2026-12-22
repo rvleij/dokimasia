@@ -23,7 +23,7 @@ Safety & isolation invariants:
 """
 from __future__ import annotations
 
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from hashlib import sha256
 import json
@@ -36,7 +36,7 @@ from typing import Any
 
 from psycopg2.extras import Json, RealDictCursor
 
-from . import actions, clawback, decision_trace, features, imap_context, investigator, pipeline_metrics, policy, telemetry
+from . import actions, bills, clawback, decision_trace, features, imap_context, investigator, pipeline_metrics, policy, telemetry
 from . import investigation_evidence as evidence
 from .classify import Verdict
 from .imap_client import Mailbox
@@ -147,31 +147,70 @@ def build_job_payload(
     link_history=None,
     evidence_snapshot: dict | None = None,
     delivery_sha256: str | None = None,
+    max_links: int | None = None,
+    mailbox_profile: Any = None,
+    required_investigation: bool = False,
 ) -> dict[str, Any]:
     """Build a sanitized, zero-raw-body JSON snapshot of Phase-1 facts for PG storage."""
     pay = payment or {}
+    link_limit = evidence.effective_link_limit(
+        max_links if max_links is not None else (evidence_snapshot or {}).get("link_limit")
+    )
     snapshot = evidence_snapshot or evidence.snapshot(
         signals=dict(signals, auth=auth), verdict=verdict, payment=pay, links=links,
-        history=link_history, ocr_has_text=ocr_has_text, brand_verified=brand_verified, relation=relation,
+        history=link_history, ocr_has_text=ocr_has_text, brand_verified=brand_verified,
+        relation=relation, max_links=link_limit,
     )
-    accounts = [
-        {"iban": str(a.get("iban") or "")}
-        for a in (pay.get("accounts") or ())[:evidence.PAYMENT_LIMIT]
-        if isinstance(a, dict)
-    ]
+    accounts: list[dict[str, Any]] = []
+    accounts_by_iban: dict[str, dict[str, Any]] = {}
+    for a in (pay.get("accounts") or ()):
+        if not isinstance(a, dict):
+            continue
+        raw_iban = str(a.get("iban") or "")
+        norm_iban = "".join(raw_iban.split()).upper()
+        entry_quoted = bool(a.get("quoted"))
+        entry_quote_conflict = bool(a.get("quote_conflict"))
+        if norm_iban:
+            existing_item = accounts_by_iban.get(norm_iban)
+            if existing_item is not None:
+                if entry_quoted:
+                    existing_item["quoted"] = True
+                if entry_quote_conflict:
+                    existing_item["quote_conflict"] = True
+                    existing_item["quoted"] = True
+                continue
+            item: dict[str, Any] = {"iban": norm_iban}
+            if entry_quoted or entry_quote_conflict:
+                item["quoted"] = True
+            if entry_quote_conflict:
+                item["quote_conflict"] = True
+            accounts_by_iban[norm_iban] = item
+            accounts.append(item)
+        else:
+            # Keep blank/malformed entries so payment_incomplete() stays fail-closed.
+            accounts.append({"iban": ""})
+        if len(accounts) >= evidence.PAYMENT_LIMIT:
+            break
+    raw_source = str(pay.get("source") or "").strip().lower()
+    safe_source = raw_source if raw_source in ("received_body", "received_attachment", "received_mixed") else ""
     safe_payment = {
         "changed": pay.get("changed") is True,
         "has_invoice_data": snapshot.get("has_invoice_data") is True,
         "anchor_status": str(pay.get("anchor_status") or ""),
         "uncertain": bool(pay.get("uncertain")),
+        "body_truncated": bool(pay.get("body_truncated")),
+        "source": safe_source,
         "anchors": list(pay.get("anchors") or ())[:evidence.PAYMENT_LIMIT],
+        "observed_anchors": list(pay.get("observed_anchors") or ())[:evidence.PAYMENT_LIMIT],
+        "revoked_anchors": list(pay.get("revoked_anchors") or ())[:evidence.PAYMENT_LIMIT],
+        "revoked_match": bool(pay.get("revoked_match")),
         "accounts": accounts,
         # payment_deviation returns strings. Never retain a new raw identifier
         # through this secondary list after the account cap or redaction.
         "unknown_accounts": [
-            {"iban": str(a.get("iban") or "")} if isinstance(a, dict) else {"iban": a}
+            {"iban": str(a.get("iban") or "")} if isinstance(a, dict) else {"iban": "".join(a.split()).upper()}
             for a in (pay.get("unknown_accounts") or ())[:evidence.PAYMENT_LIMIT]
-            if isinstance(a, dict) or (isinstance(a, str) and {"iban": a} in accounts)
+            if isinstance(a, dict) or (isinstance(a, str) and "".join(a.split()).upper() in accounts_by_iban)
         ],
         "attachment_coverage": [
             {"status": str(r.get("status") or "")}
@@ -180,9 +219,10 @@ def build_job_payload(
         ],
     }
     safe_links = [
-        {"href": str(item.get("href") or "")[:300], "host": str(item.get("host") or "")[:120],
-         "anchor": str(item.get("anchor") or "")[:80]}
-        for item in (links or ())[:evidence.LINK_LIMIT]
+        {"href": str(item.get("href") or "")[:evidence.HREF_LIMIT],
+         "host": str(item.get("host") or "")[:120],
+         "anchor": str(item.get("anchor") or "")[:evidence.ANCHOR_LIMIT]}
+        for item in (links or ())[:link_limit]
         if isinstance(item, dict)
     ]
     safe_sig = {
@@ -208,6 +248,11 @@ def build_job_payload(
             if h
         ],
         "link_host_enrichment": list(signals.get("link_host_enrichment") or ())[:2],
+        "link_mismatch_hosts": [
+            str(h).strip().lower().rstrip(".")[:120]
+            for h in (signals.get("link_mismatch_hosts") or ())[:10]
+            if h
+        ],
         "facts": {
             "from_domain": str(facts.get("from_domain") or ""),
             "registrable_domain": str(facts.get("registrable_domain") or ""),
@@ -216,6 +261,10 @@ def build_job_payload(
             "abused_saas_hosts": list((signals.get("facts") or {}).get("abused_saas_hosts") or ())[:10],
         },
     }
+    if signals.get("structural_dsn") is True:
+        safe_sig["structural_dsn"] = True
+        if signals.get("dsn_outer_clean") is True:
+            safe_sig["dsn_outer_clean"] = True
     if signals.get("independent_reply_redirect") is True:
         safe_sig["independent_reply_redirect"] = True
     if "upgrade_evidence_bound" in signals:
@@ -242,6 +291,7 @@ def build_job_payload(
         "claimed_org": str(getattr(verdict, "claimed_org", "") or "")[:120],
         "sender_brand_fit": str(getattr(verdict, "sender_brand_fit", "unknown") or "unknown"),
         "payment_kind": str(getattr(verdict, "payment_kind", "none") or "none"),
+        "payment_fields_missing": bool(getattr(verdict, "payment_fields_missing", False)),
         "bill": dict(getattr(verdict, "bill", None) or {}) if isinstance(getattr(verdict, "bill", None), dict) else None,
     }
     safe_decision = {
@@ -302,16 +352,44 @@ def build_job_payload(
     }
     if delivery_sha256:
         out["delivery_sha256"] = delivery_sha256
+    if required_investigation:
+        out["required_investigation"] = True
+    if mailbox_profile is not None:
+        preset, role_desc = investigator._resolve_mailbox_profile(mailbox_profile)
+        if preset != "balanced" or role_desc:
+            mp_out: dict[str, str] = {"policy_preset": preset}
+            if role_desc:
+                mp_out["role_description"] = role_desc
+            out["mailbox_profile"] = mp_out
     # The capped representation must never erase a blocker in the tail.
-    if (signals.get("inspection_incomplete") or snapshot.get("inspection_incomplete") is not False
-            or evidence.payment_incomplete(pay)
-            or len(safe_payment["unknown_accounts"]) != len(pay.get("unknown_accounts") or ())
-            or len(signals.get("signal_codes") or ()) > len(safe_sig["signal_codes"])
-            or len(safe_links) != len(links or ())
-            or len(safe_links) != snapshot.get("links_n")
-            or any(item["href"] != original.get("href") or item["anchor"] != (original.get("anchor") or "")
-                   for item, original in zip(safe_links, links or ()))):
+    # Link snapshot completeness only guards `_has_external_payment_link` on payment/bill
+    # emails; non-payment emails already ran full Phase-1 rule_signals on the raw message.
+    incomplete_reasons: list[str] = []
+    if signals.get("inspection_incomplete") or snapshot.get("inspection_incomplete") is not False:
+        p1_reasons = signals.get("inspection_incomplete_reasons")
+        if isinstance(p1_reasons, (list, tuple)) and p1_reasons:
+            incomplete_reasons.extend(str(r) for r in p1_reasons if isinstance(r, str) and r)
+        else:
+            incomplete_reasons.append("phase1_incomplete")
+    if evidence.payment_incomplete(pay):
+        incomplete_reasons.append("payment_incomplete")
+    if pay.get("body_truncated"):
+        incomplete_reasons.append("payment_body_truncated")
+    if len(safe_payment["unknown_accounts"]) != len(pay.get("unknown_accounts") or ()):
+        incomplete_reasons.append("unknown_accounts_clipped")
+    if len(signals.get("signal_codes") or ()) > len(safe_sig["signal_codes"]):
+        incomplete_reasons.append("signal_codes_clipped")
+    if evidence.is_payment_mail(snapshot, pay, verdict):
+        if len(safe_links) != len(links or ()) or len(safe_links) != snapshot.get("links_n"):
+            incomplete_reasons.append("payment_links_clipped")
+        if any(
+            item["href"] != original.get("href") or item["anchor"] != (original.get("anchor") or "")
+            for item, original in zip(safe_links, links or ())
+        ):
+            incomplete_reasons.append("payment_link_text_clipped")
+    if incomplete_reasons:
         out["inspection_incomplete"] = True
+        out["inspection_incomplete_reasons"] = list(dict.fromkeys(incomplete_reasons))
     clean_source = str(source_folder or "").strip()[:120]
     if clean_source:
         out["source_folder"] = clean_source
@@ -338,6 +416,7 @@ def _rehydrate_verdict(raw: dict | None) -> Verdict:
         claimed_org=str(v.get("claimed_org") or ""),
         sender_brand_fit=str(v.get("sender_brand_fit") or "unknown"),
         payment_kind=str(v.get("payment_kind") or "none"),
+        payment_fields_missing=bool(v.get("payment_fields_missing")),
     )
 
 
@@ -475,15 +554,19 @@ def enqueue_job(
 
 
 def _enqueue_fallback_outbox(cur, job: dict, reason: str) -> bool | None:
-    """Ensure a held Phase-1 warning is NEVER silently dropped on worker error/timeout."""
-    if not job.get("hold_alert"):
+    """Ensure a held Phase-1 warning or required investigation is NEVER silently dropped on worker error/timeout."""
+    payload = job.get("payload") if isinstance(job.get("payload"), dict) else {}
+    is_required = bool(payload.get("required_investigation"))
+    if not job.get("hold_alert") and not is_required:
         return
     phase1_level = int(job.get("phase1_level") or 0)
-    if phase1_level < 1:
+    if phase1_level < 1 and not is_required:
         return
-    action, colour = investigator.LEVEL_ACTION_COLOUR.get(phase1_level, ("flag_only", "orange"))
-    payload = job.get("payload") if isinstance(job.get("payload"), dict) else {}
+    target_level = max(1, phase1_level)
+    action, colour = investigator.LEVEL_ACTION_COLOUR.get(target_level, ("flag_only", "orange"))
     p1_reasons = list((payload.get("decision") or {}).get("reasons") or ())
+    if not p1_reasons and job.get("gate_reasons"):
+        p1_reasons = [str(r) for r in (job.get("gate_reasons") or ()) if r]
     cur.execute(
         """INSERT INTO dokimasia.investigator_outbox
             (job_id, mailbox, uidvalidity, uid, message_id, outcome,
@@ -496,10 +579,10 @@ def _enqueue_fallback_outbox(cur, job: dict, reason: str) -> bool | None:
             int(job["uidvalidity"]),
             int(job["uid"]),
             str(job.get("message_id") or ""),
-            phase1_level,
+            target_level,
             action,
             colour,
-            f"Deep investigation unavailable ({reason}); original warning preserved.",
+            f"Deep investigation unavailable ({reason}); human review required.",
             p1_reasons[:5],
         ),
     )
@@ -577,7 +660,7 @@ def expire_stale_held_jobs(
                 SET status = 'expired', lease_until = NULL,
                     error_detail = 'stale_hold_timeout', finished_at = now()
                 WHERE mailbox = %s
-                  AND hold_alert = true
+                  AND (hold_alert = true OR COALESCE(payload->>'required_investigation', 'false') = 'true')
                   AND status IN ('queued', 'running')
                   AND created_at < now() - (%s || ' seconds')::interval
                 RETURNING *""",
@@ -922,8 +1005,45 @@ def process_one_job(
         )
 
 
+def _lease_still_owned(cur, job_id: int, claimed_attempt: int) -> bool:
+    """Return False iff a real PG investigator_job row exists and is no longer owned by this attempt."""
+    cur.execute("SELECT to_regclass('dokimasia.investigator_job') IS NOT NULL AS ok")
+    if _first_col(cur.fetchone()) is not True:
+        return True
+    cur.execute(
+        """SELECT status, attempts FROM dokimasia.investigator_job
+        WHERE job_id = %s
+        FOR UPDATE""",
+        (int(job_id),),
+    )
+    row = cur.fetchone()
+    if row is None:
+        return False
+    if isinstance(row, dict):
+        status = str(row.get("status") or "")
+        attempts = int(row.get("attempts") or 0)
+    else:
+        status = str(row[0] or "")
+        attempts = int(row[1] or 0) if len(row) > 1 else 0
+    return status == "running" and attempts == int(claimed_attempt)
+
+
+def _pg_has_column(cur, regclass_name: str, column_name: str) -> bool:
+    cur.execute(
+        """SELECT EXISTS (
+            SELECT 1 FROM pg_attribute
+            WHERE attrelid = to_regclass(%s)
+              AND attname = %s
+              AND NOT attisdropped
+        ) AS ok""",
+        (regclass_name, column_name),
+    )
+    return _first_col(cur.fetchone()) is True
+
+
 def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, full_body_search, max_attempts):
     job_id = int(job["job_id"])
+    claimed_attempt = int(job.get("attempts") or 1)
     mailbox = str(job["mailbox"])
     uidvalidity = int(job["uidvalidity"])
     uid = int(job["uid"])
@@ -956,14 +1076,25 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
             step.finish("message_unavailable" if raw is None else "ok")
         if raw is None:
             decision_trace.check("investigator_refetch", "insufficient_evidence", "message_unavailable")
+            lease_lost = False
+            inserted = None
             with _pg_tx(db), db.cursor() as cur:
-                cur.execute(
-                    """UPDATE dokimasia.investigator_job
-                    SET status = 'completed', error_detail = 'message_unavailable', finished_at = now()
-                    WHERE job_id = %s""",
-                    (job_id,),
-                )
-                inserted = _enqueue_fallback_outbox(cur, job, "message_unavailable")
+                if not _lease_still_owned(cur, job_id, claimed_attempt):
+                    lease_lost = True
+                else:
+                    cur.execute(
+                        """UPDATE dokimasia.investigator_job
+                        SET status = 'completed', error_detail = 'message_unavailable', finished_at = now()
+                        WHERE job_id = %s""",
+                        (job_id,),
+                    )
+                    inserted = _enqueue_fallback_outbox(cur, job, "message_unavailable")
+            if lease_lost:
+                telemetry.event("job_status", "skipped", 0, hold_alert=hold_alert)
+                decision_trace.transition("investigation_dispatch", "outbox_conflict",
+                                          queued=False, level=job.get("phase1_level"), held=hold_alert)
+                run.finish("skipped")
+                return {"job_id": job_id, "status": "lease_lost", "outcome": "skipped"}
             decision_trace.transition("investigation_dispatch",
                                       "outbox_conflict" if inserted is False else "message_unavailable",
                                       queued=inserted is True, level=job.get("phase1_level"), held=hold_alert)
@@ -991,17 +1122,32 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
             and evidence.configured_bill_sender(cfg, facts.get("from_addr"))
         )
         verdict_obj = _rehydrate_verdict(payload.get("verdict"))
-        if (ocr_recheck_failed or (payload.get("ocr_has_text") and not ocr_excerpt)
-                or not evidence.replay_complete(
-                    payload, cfg=cfg, mailbox=mailbox, raw=raw, msg=msg,
-                    human="human_requested" in (job.get("gate_reasons") or ()),
-                    history=link_history, verdict=verdict_obj,
-                )):
+        worker_incomplete_reasons: list[str] = []
+        if ocr_recheck_failed:
+            worker_incomplete_reasons.append("ocr_recheck_failed")
+        if payload.get("ocr_has_text") and not ocr_excerpt:
+            worker_incomplete_reasons.append("ocr_text_missing")
+        worker_incomplete_reasons.extend(
+            evidence.replay_incomplete_reasons(
+                payload, cfg=cfg, mailbox=mailbox, raw=raw, msg=msg,
+                human="human_requested" in (job.get("gate_reasons") or ()),
+                history=link_history, verdict=verdict_obj,
+            )
+        )
+        if worker_incomplete_reasons:
             signals["inspection_incomplete"] = True
             signals["trusted_bill"] = False
             link_history = None
         if signals.get("inspection_incomplete"):
-            decision_trace.check("investigator_inspection", "insufficient_evidence", "inspection_incomplete")
+            reasons = list(dict.fromkeys(
+                worker_incomplete_reasons
+                or [str(r) for r in (payload.get("inspection_incomplete_reasons") or ()) if isinstance(r, str) and r]
+                or ["payload_incomplete"]
+            ))
+            decision_trace.check(
+                "investigator_inspection", "insufficient_evidence", "inspection_incomplete",
+                incomplete_reasons=reasons,
+            )
         else:
             decision_trace.check("investigator_inspection", "no_match", "inspection_not_flagged")
         decision_obj = _rehydrate_decision(payload.get("decision"))
@@ -1031,6 +1177,7 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
         eff_web_search = _cfg_mod.effective_web_search(cfg) if hasattr(cfg, "imap") else None
         eff_a2a_agents = _cfg_mod.effective_a2a_agents(cfg) if hasattr(cfg, "imap") else ()
 
+        is_required = bool(payload.get("required_investigation"))
         trace = investigator.run_investigation(
             cfg=cfg,
             store=store,
@@ -1065,110 +1212,337 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
             transport=transport,
             full_body_search=full_body_search,
             readonly_imap=True,
+            mailbox_profile=payload.get("mailbox_profile") or getattr(cfg, "mailbox_profile", None),
+            required_investigation=is_required,
         )
         contract = trace["contract"]
         outcome = str(contract["outcome"])
         iban_proof = (trace.get("tool_evidence") or {}).get("iban_website_proof")
 
-        with _pg_tx(db), db.cursor() as cur:
-            cur.execute(
-                """INSERT INTO dokimasia.investigator_trace
-                    (job_id, mailbox, verdict, confidence, pivot_detected,
-                     solicitation_verified, contract_outcome, contract_reason, blocked_reason,
-                     summary, reasoning, evidence_refs, tool_calls,
-                     model, tokens_in, tokens_out, latency_ms)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
-                (
-                    job_id,
-                    mailbox,
-                    str(trace.get("verdict") or "error"),
-                    round(max(0.0, min(1.0, float(trace.get("confidence") or 0.0))), 4),
-                    bool(trace.get("pivot_detected")),
-                    bool(trace.get("solicitation_verified")),
-                    outcome,
-                    str(contract.get("reason") or ""),
-                    contract.get("blocked_reason"),
-                    str(trace.get("summary") or "")[:400],
-                    list(trace.get("reasoning") or ())[:5],
-                    list(contract.get("evidence_refs") or trace.get("evidence_refs") or ())[:10],
-                    _pg_json(list(trace.get("tool_calls") or ())),
-                    str(trace.get("model") or "")[:120],
-                    int(trace.get("tokens_in") or 0),
-                    int(trace.get("tokens_out") or 0),
-                    int(trace.get("latency_ms") or 0),
-                ),
-            )
+        def _fail_closed_iban_context(orig_contract: dict[str, Any], reason: str) -> dict[str, Any]:
+            p1_lvl = max(1, min(3, int(job["phase1_level"] or 1)))
+            p1_act, p1_col = investigator.LEVEL_ACTION_COLOUR[p1_lvl]
+            refs = [
+                r for r in (orig_contract.get("evidence_refs") or ())
+                if r != "contract:iban_context_logical_clear"
+            ]
+            routes = [
+                "iban_context_evaluated" if r == "iban_context_success" else r
+                for r in (orig_contract.get("evidence_routes") or ())
+            ]
+            blocked = list(dict.fromkeys([reason, *(orig_contract.get("blocked_reasons") or ())]))
+            updated = {k: v for k, v in orig_contract.items() if k != "observed_iban"}
+            updated.update({
+                "outcome": "keep_human",
+                "reason": reason,
+                "blocked_reason": reason,
+                "blocked_reasons": blocked,
+                "evidence_refs": refs,
+                "evidence_routes": routes,
+                "target_level": p1_lvl,
+                "target_action": p1_act,
+                "target_colour": p1_col,
+            })
+            return updated
 
-            # Persist a non-blocking verified_iban_receipt for portal 1-click anchoring & digest count.
-            if (
-                outcome == "iban_verified_clear"
-                and isinstance(iban_proof, dict)
-                and iban_proof.get("verified") is True
-                and iban_proof.get("iban")
-                and iban_proof.get("verified_domain")
-                and iban_proof.get("verified_url")
-            ):
-                from_addr_norm = str(facts.get("from_addr") or "").strip().lower()
-                if from_addr_norm:
+        lease_lost = False
+        outbox_outcome: str | None = None
+        inserted = False
+        with _pg_tx(db), db.cursor() as cur:
+            if not _lease_still_owned(cur, job_id, claimed_attempt):
+                lease_lost = True
+            else:
+                # Context-Aware Smart IBAN: serialize on (mailbox, sender) with the same canonical
+                # advisory lock key as portal RPCs and verify no conflicting or revoked anchor
+                # exists before committing trace/outbox. Never overwrites, appends a second IBAN,
+                # resurrects a revoked IBAN, or auto-promotes an observed IBAN to verified.
+                inserted_observed_iban = False
+                observed_iban = ""
+                observed_from_addr = ""
+                if (
+                    outcome == "iban_verified_clear"
+                    and str(contract.get("reason") or "") == "iban_context_logical_clear"
+                ):
+                    observed_iban = str(contract.get("observed_iban") or "").replace(" ", "").upper()
+                    observed_from_addr = str(facts.get("from_addr") or "").strip().lower()
+                    if not observed_from_addr or not observed_iban or not bills.valid_iban(observed_iban):
+                        outcome = "keep_human"
+                        contract = _fail_closed_iban_context(contract, "unverified_or_changed_iban")
+                    else:
+                        src_mid = message_id or f"uid:{uidvalidity}:{uid}"
+                        cur.execute("SELECT to_regclass('dokimasia.payment_anchors') IS NOT NULL AS ok")
+                        if _first_col(cur.fetchone()) is True:
+                            lock_key = f"payment-anchor:{mailbox.strip().lower()}:{observed_from_addr}"
+                            cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (lock_key,))
+                            has_trust_state = _pg_has_column(cur, "dokimasia.payment_anchors", "trust_state")
+                            if has_trust_state:
+                                cur.execute(
+                                    "SELECT iban, trust_state, verified_by FROM dokimasia.payment_anchors "
+                                    "WHERE lower(mailbox) = lower(%s) AND lower(from_addr) = lower(%s)",
+                                    (mailbox, observed_from_addr),
+                                )
+                                active_ibans: set[str] = set()
+                                revoked_ibans: set[str] = set()
+                                for r in cur.fetchall():
+                                    if isinstance(r, dict):
+                                        r_iban = "".join(str(r.get("iban") or "").split()).upper()
+                                        r_state = bills.anchor_trust_state(r)
+                                    else:
+                                        r_iban = "".join(str(r[0] or "").split()).upper()
+                                        r_state = bills.anchor_trust_state({
+                                            "trust_state": r[1] if len(r) > 1 else None,
+                                            "verified_by": r[2] if len(r) > 2 else "",
+                                        })
+                                    if not r_iban:
+                                        continue
+                                    if r_state == "revoked":
+                                        revoked_ibans.add(r_iban)
+                                    else:
+                                        active_ibans.add(r_iban)
+                            else:
+                                cur.execute(
+                                    "SELECT iban FROM dokimasia.payment_anchors "
+                                    "WHERE lower(mailbox) = lower(%s) AND lower(from_addr) = lower(%s)",
+                                    (mailbox, observed_from_addr),
+                                )
+                                active_ibans = {
+                                    "".join(str(_first_col(r) or "").split()).upper()
+                                    for r in cur.fetchall()
+                                    if _first_col(r)
+                                }
+                                revoked_ibans = set()
+
+                            if revoked_ibans or (active_ibans and observed_iban not in active_ibans):
+                                outcome = "keep_human"
+                                contract = _fail_closed_iban_context(contract, "payment_anchor_changed")
+                            elif not active_ibans:
+                                if has_trust_state:
+                                    cur.execute(
+                                        """INSERT INTO dokimasia.payment_anchors
+                                            (mailbox, from_addr, iban, verified_by, source_message_id,
+                                             verified_at, trust_state)
+                                        VALUES (%s, %s, %s, 'observed:investigator_context', %s, %s, 'observed')
+                                        ON CONFLICT (mailbox, from_addr, iban) DO NOTHING""",
+                                        (
+                                            mailbox,
+                                            observed_from_addr,
+                                            observed_iban,
+                                            src_mid,
+                                            time.time(),
+                                        ),
+                                    )
+                                else:
+                                    cur.execute(
+                                        """INSERT INTO dokimasia.payment_anchors
+                                            (mailbox, from_addr, iban, verified_by, source_message_id, verified_at)
+                                        VALUES (%s, %s, %s, 'observed:investigator_context', %s, %s)
+                                        ON CONFLICT (mailbox, from_addr, iban) DO NOTHING""",
+                                        (
+                                            mailbox,
+                                            observed_from_addr,
+                                            observed_iban,
+                                            src_mid,
+                                            time.time(),
+                                        ),
+                                    )
+                                inserted_observed_iban = cur.rowcount == 1
+                        elif store is not None and hasattr(store, "record_observed_first_iban_anchor"):
+                            existing_active: set[str] = set()
+                            existing_revoked: set[str] = set()
+                            for a in store.payment_anchors(observed_from_addr):
+                                if not isinstance(a, dict) or not a.get("iban"):
+                                    continue
+                                norm_a = "".join(str(a.get("iban") or "").split()).upper()
+                                if bills.anchor_trust_state(a) == "revoked":
+                                    existing_revoked.add(norm_a)
+                                else:
+                                    existing_active.add(norm_a)
+                            if existing_revoked or (
+                                existing_active and observed_iban not in existing_active
+                            ):
+                                outcome = "keep_human"
+                                contract = _fail_closed_iban_context(contract, "payment_anchor_changed")
+                            elif not existing_active:
+                                recorded = bool(
+                                    store.record_observed_first_iban_anchor(
+                                        observed_from_addr, observed_iban, source_message_id=src_mid,
+                                    )
+                                )
+                                if recorded:
+                                    inserted_observed_iban = True
+                                else:
+                                    outcome = "keep_human"
+                                    contract = _fail_closed_iban_context(contract, "payment_anchor_changed")
+                        else:
+                            outcome = "keep_human"
+                            contract = _fail_closed_iban_context(contract, "unverified_or_changed_iban")
+
+                cur.execute(
+                    """INSERT INTO dokimasia.investigator_trace
+                        (job_id, mailbox, verdict, confidence, pivot_detected,
+                         solicitation_verified, contract_outcome, contract_reason, blocked_reason,
+                         summary, reasoning, evidence_refs, tool_calls,
+                         model, tokens_in, tokens_out, latency_ms)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                    (
+                        job_id,
+                        mailbox,
+                        str(trace.get("verdict") or "error"),
+                        round(max(0.0, min(1.0, float(trace.get("confidence") or 0.0))), 4),
+                        bool(trace.get("pivot_detected")),
+                        bool(trace.get("solicitation_verified")),
+                        outcome,
+                        str(contract.get("reason") or ""),
+                        contract.get("blocked_reason"),
+                        str(trace.get("summary") or "")[:400],
+                        list(trace.get("reasoning") or ())[:5],
+                        list(contract.get("evidence_refs") or trace.get("evidence_refs") or ())[:10],
+                        _pg_json(list(trace.get("tool_calls") or ())),
+                        str(trace.get("model") or "")[:120],
+                        int(trace.get("tokens_in") or 0),
+                        int(trace.get("tokens_out") or 0),
+                        int(trace.get("latency_ms") or 0),
+                    ),
+                )
+
+                # Persist a non-blocking observed-context receipt for 1-click portal Verify / Revoke
+                # when a first-time IBAN was recorded from conversation context.
+                if (
+                    inserted_observed_iban
+                    and outcome == "iban_verified_clear"
+                    and str(contract.get("reason") or "") == "iban_context_logical_clear"
+                    and observed_from_addr
+                    and observed_iban
+                ):
                     cur.execute("SELECT to_regclass('dokimasia.verified_iban_receipt') IS NOT NULL AS ok")
-                    if _first_col(cur.fetchone()):
+                    if _first_col(cur.fetchone()) is True and _pg_has_column(
+                        cur, "dokimasia.verified_iban_receipt", "receipt_source",
+                    ):
+                        obs_dom = str(
+                            facts.get("registrable_domain")
+                            or facts.get("from_domain")
+                            or (observed_from_addr.rsplit("@", 1)[-1] if "@" in observed_from_addr else "")
+                        ).strip().lower()
                         cur.execute(
                             """INSERT INTO dokimasia.verified_iban_receipt
                                 (mailbox, from_addr, iban, verified_domain, verified_url,
-                                 source_message_id, job_id)
-                            VALUES (%s, %s, %s, %s, %s, %s, %s)
+                                 source_message_id, job_id, receipt_source)
+                            VALUES (%s, %s, %s, %s, '', %s, %s, 'observed_context')
                             ON CONFLICT (mailbox, from_addr, iban, source_message_id) DO NOTHING""",
                             (
                                 mailbox,
-                                from_addr_norm,
-                                str(iban_proof["iban"]).strip().upper(),
-                                str(iban_proof["verified_domain"]).strip().lower(),
-                                str(iban_proof["verified_url"]).strip(),
+                                observed_from_addr,
+                                observed_iban,
+                                obs_dom,
                                 message_id or f"uid:{uidvalidity}:{uid}",
                                 job_id,
                             ),
                         )
 
-            # Determine whether an outbox action is required for the single-writer main loop.
-            outbox_outcome: str | None = None
-            if outcome in ("upgrade", "soft_clear", "iban_verified_clear"):
-                outbox_outcome = outcome
-            elif outcome == "keep_human" and (hold_alert or int(job["phase1_level"]) >= 1):
-                outbox_outcome = "keep_human"
-            elif trace.get("verdict") == "error" and hold_alert and int(job["phase1_level"]) >= 1:
-                outbox_outcome = "fallback_alert"
-
-            inserted = False
-            if outbox_outcome is not None:
-                reasons = list(trace.get("reasoning") or ()) or list((payload.get("decision") or {}).get("reasons") or ())
-                cur.execute(
-                    """INSERT INTO dokimasia.investigator_outbox
-                        (job_id, mailbox, uidvalidity, uid, message_id, outcome,
-                         target_level, target_action, target_colour, summary, reasons)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    ON CONFLICT (job_id) DO NOTHING""",
-                    (
-                        job_id,
-                        mailbox,
-                        uidvalidity,
-                        uid,
-                        message_id,
-                        outbox_outcome,
-                        int(contract["target_level"]),
-                        str(contract["target_action"]),
-                        str(contract.get("target_colour") or ""),
-                        str(trace.get("summary") or "")[:400],
-                        reasons[:6],
-                    ),
+                # Persist a non-blocking website-verified receipt ONLY when website verification
+                # actually cleared the exact extracted IBAN.
+                proof_iban_norm = (
+                    "".join(str(iban_proof.get("iban") or "").split()).upper()
+                    if isinstance(iban_proof, dict) else ""
                 )
-                inserted = cur.rowcount == 1
+                extracted_ibans = {
+                    "".join(str(a.get("iban") or "").split()).upper()
+                    for a in ((payload.get("payment") or {}).get("accounts") or ())
+                    if isinstance(a, dict) and a.get("iban")
+                }
+                extracted_ibans.update(
+                    "".join(str(a.get("iban") if isinstance(a, dict) else a).split()).upper()
+                    for a in ((payload.get("payment") or {}).get("unknown_accounts") or ())
+                    if a
+                )
+                bill_dict = (payload.get("verdict") or {}).get("bill")
+                if isinstance(bill_dict, dict) and bill_dict.get("iban"):
+                    extracted_ibans.add("".join(str(bill_dict.get("iban") or "").split()).upper())
+                proof_matches_extracted = bool(proof_iban_norm) and (
+                    not extracted_ibans or proof_iban_norm in extracted_ibans
+                )
+                if (
+                    outcome == "iban_verified_clear"
+                    and str(contract.get("reason") or "") == "iban_website_proof_verified"
+                    and isinstance(iban_proof, dict)
+                    and iban_proof.get("verified") is True
+                    and proof_matches_extracted
+                    and iban_proof.get("verified_domain")
+                    and iban_proof.get("verified_url")
+                ):
+                    from_addr_norm = str(facts.get("from_addr") or "").strip().lower()
+                    if from_addr_norm:
+                        cur.execute("SELECT to_regclass('dokimasia.verified_iban_receipt') IS NOT NULL AS ok")
+                        if _first_col(cur.fetchone()) is True:
+                            cur.execute(
+                                """INSERT INTO dokimasia.verified_iban_receipt
+                                    (mailbox, from_addr, iban, verified_domain, verified_url,
+                                     source_message_id, job_id)
+                                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                                ON CONFLICT (mailbox, from_addr, iban, source_message_id) DO NOTHING""",
+                                (
+                                    mailbox,
+                                    from_addr_norm,
+                                    proof_iban_norm,
+                                    str(iban_proof["verified_domain"]).strip().lower(),
+                                    str(iban_proof["verified_url"]).strip(),
+                                    message_id or f"uid:{uidvalidity}:{uid}",
+                                    job_id,
+                                ),
+                            )
 
-            cur.execute(
-                """UPDATE dokimasia.investigator_job
-                SET status = 'completed', lease_until = NULL, finished_at = now()
-                WHERE job_id = %s""",
-                (job_id,),
+                # Determine whether an outbox action is required for the single-writer main loop.
+                if outcome in ("upgrade", "soft_clear", "iban_verified_clear"):
+                    outbox_outcome = outcome
+                elif outcome == "keep_human" and (hold_alert or int(job["phase1_level"]) >= 1 or is_required):
+                    outbox_outcome = "keep_human"
+                elif trace.get("verdict") == "error" and (hold_alert or is_required) and (
+                    int(job["phase1_level"]) >= 1 or is_required
+                ):
+                    outbox_outcome = "fallback_alert"
+
+                if outbox_outcome is not None:
+                    reasons = (
+                        list(trace.get("reasoning") or ())
+                        or list((payload.get("decision") or {}).get("reasons") or ())
+                    )
+                    cur.execute(
+                        """INSERT INTO dokimasia.investigator_outbox
+                            (job_id, mailbox, uidvalidity, uid, message_id, outcome,
+                             target_level, target_action, target_colour, summary, reasons)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (job_id) DO NOTHING""",
+                        (
+                            job_id,
+                            mailbox,
+                            uidvalidity,
+                            uid,
+                            message_id,
+                            outbox_outcome,
+                            int(contract["target_level"]),
+                            str(contract["target_action"]),
+                            str(contract.get("target_colour") or ""),
+                            str(trace.get("summary") or "")[:400],
+                            reasons[:6],
+                        ),
+                    )
+                    inserted = cur.rowcount == 1
+
+                cur.execute(
+                    """UPDATE dokimasia.investigator_job
+                    SET status = 'completed', lease_until = NULL, finished_at = now()
+                    WHERE job_id = %s""",
+                    (job_id,),
+                )
+
+        if lease_lost:
+            telemetry.event("job_status", "skipped", 0, contract_outcome=outcome, hold_alert=hold_alert)
+            decision_trace.transition(
+                "investigation_dispatch", "outbox_conflict",
+                held=hold_alert, queued=False, level=contract.get("target_level"), action="none",
             )
+            run.finish("skipped")
+            return {"job_id": job_id, "status": "lease_lost", "outcome": "skipped"}
 
         # A stale-hold recovery may already own the single outbox row.
         conflict = outbox_outcome is not None and not inserted
@@ -1183,9 +1557,14 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
     except Exception as exc:
         err_name = type(exc).__name__
         log.warning("investigator job #%s failed (%s)", job_id, err_name)
+        lease_lost = False
+        inserted = None
         try:
             with _pg_tx(db), db.cursor() as cur:
-                if int(job.get("attempts") or 1) >= max_attempts:
+                if not _lease_still_owned(cur, job_id, claimed_attempt):
+                    lease_lost = True
+                    status = "skipped"
+                elif int(job.get("attempts") or 1) >= max_attempts:
                     status = "failed"
                     cur.execute(
                         """UPDATE dokimasia.investigator_job
@@ -1207,6 +1586,11 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
             inserted = None
             status = "error"
         telemetry.event("job_status", status, 0, retry=status == "retry", hold_alert=hold_alert)
+        if lease_lost:
+            decision_trace.transition("investigation_dispatch", "outbox_conflict",
+                                      held=hold_alert, queued=False, level=job.get("phase1_level"))
+            run.finish("skipped")
+            return {"job_id": job_id, "status": "lease_lost", "error": err_name}
         if status == "retry":
             decision_trace.transition("investigation_retry", "review_failed", held=hold_alert, queued=True)
         else:
@@ -1636,37 +2020,91 @@ def _profile_imap_blocked_reason(
     return None
 
 
+_ADVERSE_HUMAN_CHOICES = (
+    "review_spam",
+    "flag_spam",
+    "hold",
+    "block",
+    "junk",
+    "move_junk",
+    "quarantine",
+)
+
+
+def _has_adverse_human_decision(cur, mailbox: str, message_id: str, uidvalidity: int, uid: int) -> bool:
+    """Return True if a human has already recorded an adverse mail choice (spam/hold/block) for this message."""
+    cur.execute("SELECT to_regclass('dokimasia.decision_audit') IS NOT NULL AS ok")
+    reg_val = _first_col(cur.fetchone())
+    if reg_val is not True:
+        return False
+    source_ids = [s for s in (
+        f"{int(uidvalidity)}:{int(uid)}",
+        f"uid:{int(uidvalidity)}:{int(uid)}",
+        (message_id or "").strip(),
+    ) if s]
+    if not source_ids:
+        return False
+    cur.execute(
+        """SELECT 1 FROM dokimasia.decision_audit
+        WHERE lower(mailbox) = lower(%s)
+          AND kind = 'mail'
+          AND source_id = ANY(%s)
+          AND lower(choice) = ANY(%s)
+        LIMIT 1""",
+        (mailbox, source_ids, list(_ADVERSE_HUMAN_CHOICES)),
+    )
+    row = cur.fetchone()
+    return row is not None and _first_col(row) == 1
+
+
 def _commit_deferred_thread_turn(store, mailbox: str, uidvalidity: int, uid: int) -> bool:
-    """Commit a deferred thread_turn_snapshot from mail.decision_evidence after Investigator clear (fail-open)."""
+    """Idempotently commit a deferred thread_turn_snapshot from mail.decision_evidence after Investigator clear."""
     db = getattr(store, "db", None)
     if db is None or not mailbox or uidvalidity <= 0 or uid <= 0:
         return False
     try:
-        with db.cursor() as cur:
+        tx_ctx = _pg_tx(db) if hasattr(db, "__enter__") else nullcontext()
+        with tx_ctx, db.cursor() as cur:
             cur.execute(
-                """SELECT decision_evidence FROM dokimasia.mail
-                WHERE mailbox = %s AND uidvalidity = %s AND uid = %s""",
+                """SELECT decision_evidence, message_id FROM dokimasia.mail
+                WHERE mailbox = %s AND uidvalidity = %s AND uid = %s
+                FOR UPDATE""",
                 (mailbox, int(uidvalidity), int(uid)),
             )
             mrow = cur.fetchone()
-        if not mrow:
-            return False
-        raw_ev = _first_col(mrow)
-        ev = json.loads(raw_ev) if isinstance(raw_ev, str) and raw_ev.strip().startswith("{") else (
-            raw_ev if isinstance(raw_ev, dict) else {}
-        )
-        if not isinstance(ev, dict) or ev.get("hard"):
-            return False
-        snap = ev.get("thread_turn_snapshot")
-        if not isinstance(snap, dict):
-            return False
-        if snap.get("participant_shift") or str(snap.get("dmarc") or "").lower() == "fail":
-            return False
+            if not mrow:
+                return False
+            if isinstance(mrow, dict):
+                raw_ev = mrow.get("decision_evidence")
+                row_mid = str(mrow.get("message_id") or "")
+            else:
+                raw_ev = mrow[0]
+                row_mid = str(mrow[1] or "") if len(mrow) > 1 else ""
+            ev = json.loads(raw_ev) if isinstance(raw_ev, str) and raw_ev.strip().startswith("{") else (
+                dict(raw_ev) if isinstance(raw_ev, dict) else {}
+            )
+            if not isinstance(ev, dict) or ev.get("hard") or ev.get("deferred_thread_turn_committed"):
+                return False
+            snap = ev.get("thread_turn_snapshot")
+            if not isinstance(snap, dict):
+                return False
+            if snap.get("participant_shift") or str(snap.get("dmarc") or "").lower() == "fail":
+                return False
+            mid = str(snap.get("message_id") or row_mid or "")
+            if _has_adverse_human_decision(cur, mailbox, mid, uidvalidity, uid):
+                return False
+            ev["deferred_thread_turn_committed"] = True
+            cur.execute(
+                """UPDATE dokimasia.mail
+                SET decision_evidence = %s
+                WHERE mailbox = %s AND uidvalidity = %s AND uid = %s""",
+                (json.dumps(ev, ensure_ascii=False, default=str), mailbox, int(uidvalidity), int(uid)),
+            )
         from . import conversation as conv_mod
         conv_mod.record_thread_turn(
             store,
             mailbox,
-            message_id=str(snap.get("message_id") or ""),
+            message_id=mid,
             refs=list(snap.get("refs") or ()),
             subject_key_text=str(snap.get("subject_key_text") or ""),
             from_addr=str(snap.get("from_addr") or ""),
@@ -1687,6 +2125,335 @@ def _commit_deferred_thread_turn(store, mailbox: str, uidvalidity: int, uid: int
         return False
 
 
+def _commit_deferred_learning(store, mailbox: str, uidvalidity: int, uid: int) -> bool:
+    """Idempotently commit deferred sender/domain/contact baselines after validated Investigator safe clear.
+
+    Never commits if already committed (replay-safe), if hard-flagged, or if a human already
+    recorded an adverse decision (review_spam/hold/block) for this message.
+    """
+    db = getattr(store, "db", None)
+    if db is None or not mailbox or uidvalidity <= 0 or uid <= 0:
+        return False
+    try:
+        tx_ctx = _pg_tx(db) if hasattr(db, "__enter__") else nullcontext()
+        with tx_ctx, db.cursor() as cur:
+            cur.execute(
+                """SELECT decision_evidence, message_id FROM dokimasia.mail
+                WHERE mailbox = %s AND uidvalidity = %s AND uid = %s
+                FOR UPDATE""",
+                (mailbox, int(uidvalidity), int(uid)),
+            )
+            mrow = cur.fetchone()
+            if not mrow:
+                return False
+            if isinstance(mrow, dict):
+                raw_ev = mrow.get("decision_evidence")
+                row_mid = str(mrow.get("message_id") or "")
+            else:
+                raw_ev = mrow[0]
+                row_mid = str(mrow[1] or "") if len(mrow) > 1 else ""
+            ev = json.loads(raw_ev) if isinstance(raw_ev, str) and raw_ev.strip().startswith("{") else (
+                dict(raw_ev) if isinstance(raw_ev, dict) else {}
+            )
+            if not isinstance(ev, dict) or ev.get("hard") or ev.get("deferred_learning_committed"):
+                return False
+            snap = ev.get("deferred_learning")
+            if not isinstance(snap, dict):
+                return False
+            mid = str(snap.get("message_id") or row_mid or "")
+            if _has_adverse_human_decision(cur, mailbox, mid, uidvalidity, uid):
+                return False
+            ev["deferred_learning_committed"] = True
+            cur.execute(
+                """UPDATE dokimasia.mail
+                SET decision_evidence = %s
+                WHERE mailbox = %s AND uidvalidity = %s AND uid = %s""",
+                (json.dumps(ev, ensure_ascii=False, default=str), mailbox, int(uidvalidity), int(uid)),
+            )
+
+        from_addr = str(snap.get("from_addr") or "").strip().lower()
+        domain = str(snap.get("domain") or "").strip().lower()
+        display_name = str(snap.get("display_name") or "")
+        auth_ok = bool(snap.get("auth_ok"))
+        dmarc_pass = bool(snap.get("dmarc_pass"))
+        established_contact = bool(snap.get("established_contact"))
+        asks_for = snap.get("asks_for") if isinstance(snap.get("asks_for"), dict) else {}
+        intent = str(snap.get("intent") or "")
+        infra_facts = {
+            "from_domain": str(snap.get("from_domain") or ""),
+            "registrable_domain": domain,
+        }
+        infra_override = snap.get("infra") if isinstance(snap.get("infra"), dict) else None
+        lang_override = str(snap.get("lang") or "")
+        style_feats = snap.get("style_feats") if isinstance(snap.get("style_feats"), dict) else None
+        conv_enabled = os.environ.get("DOKIMASIA_CONVERSATION_PROFILES", "1") != "0"
+
+        if auth_ok and from_addr:
+            from . import tone as tone_mod
+            try:
+                tone_mod.record_sender_infra(
+                    store,
+                    mailbox,
+                    from_addr,
+                    None,
+                    "",
+                    facts=infra_facts,
+                    infra_override=infra_override,
+                    lang_override=lang_override,
+                )
+            except Exception as exc:
+                log.warning("deferred sender_infra update unavailable: %s", type(exc).__name__)
+
+            if conv_enabled:
+                from . import conversation as conv_mod
+                if style_feats:
+                    try:
+                        conv_mod.check_and_update_sender_style(
+                            store,
+                            mailbox,
+                            from_addr,
+                            None,
+                            "",
+                            facts=infra_facts,
+                            asks_for=asks_for,
+                            intent=intent,
+                            established=established_contact,
+                            dry_run=False,
+                            feats_override=style_feats,
+                        )
+                    except Exception as exc:
+                        log.warning("deferred sender_style_profile update unavailable: %s", type(exc).__name__)
+                    if dmarc_pass and domain:
+                        try:
+                            conv_mod.check_and_update_domain_style(
+                                store,
+                                mailbox,
+                                domain,
+                                style_feats,
+                                asks_for=asks_for,
+                                dmarc_pass=True,
+                                dry_run=False,
+                            )
+                        except Exception as exc:
+                            log.warning("deferred domain_style_profile update unavailable: %s", type(exc).__name__)
+                try:
+                    conv_mod.record_contact_display_name(
+                        store,
+                        mailbox,
+                        from_addr,
+                        display_name,
+                        domain,
+                    )
+                except Exception as exc:
+                    log.warning("deferred contact_identity_graph update unavailable: %s", type(exc).__name__)
+        return True
+    except Exception:
+        try:
+            if not getattr(db, "autocommit", False):
+                db.rollback()
+        except Exception:
+            pass
+        return False
+
+
+def _is_hit_row(row) -> bool:
+    """True iff a cursor row holds an integer 1 from `SELECT 1 ...` (excludes bool True mocks)."""
+    val = _first_col(row)
+    return type(val) is int and val == 1
+
+
+def _delayed_clear_blocked_reason(
+    db,
+    mailbox: str,
+    *,
+    uidvalidity: int,
+    uid: int,
+    expected_mid: str = "",
+    from_addr: str = "",
+    job_id: int | None = None,
+    raw_flags: list[str] | tuple[str, ...] = (),
+    phase1_level: int = 0,
+) -> str | None:
+    """Block a delayed Stage-2 auto-clear if a human decision or stronger warning superseded it.
+
+    Returns 'human_decision_preserved', 'warning_superseded', or None.
+    """
+    flags_low = {str(f).strip().lower() for f in (raw_flags or ()) if f}
+    if int(phase1_level or 0) < 3 and actions.dokimasia_keyword_for(3, "red").lower() in flags_low:
+        return "warning_superseded"
+    if db is None or not mailbox or uidvalidity <= 0 or uid <= 0:
+        return None
+    source_ids = [s for s in (
+        f"{int(uidvalidity)}:{int(uid)}",
+        f"uid:{int(uidvalidity)}:{int(uid)}",
+        (expected_mid or "").strip(),
+    ) if s]
+    use_savepoint = not bool(getattr(db, "autocommit", True))
+    try:
+        with db.cursor() as cur:
+            if use_savepoint:
+                cur.execute("SAVEPOINT mg_delayed_clear_chk")
+            try:
+                cur.execute("SELECT to_regclass('dokimasia.decision_audit') IS NOT NULL AS ok")
+                if _first_col(cur.fetchone()) is True and source_ids:
+                    cur.execute(
+                        """SELECT 1 FROM dokimasia.decision_audit
+                        WHERE lower(mailbox) = lower(%s)
+                          AND kind = 'mail'
+                          AND source_id = ANY(%s)
+                          AND lower(coalesce(choice, '')) <> 'deep_investigate'
+                          AND lower(coalesce(actor, '')) NOT LIKE 'dokimasia:%%'
+                        LIMIT 1""",
+                        (mailbox, source_ids),
+                    )
+                    if _is_hit_row(cur.fetchone()):
+                        if use_savepoint:
+                            cur.execute("RELEASE SAVEPOINT mg_delayed_clear_chk")
+                        return "human_decision_preserved"
+
+                cur.execute("SELECT to_regclass('dokimasia.decision') IS NOT NULL AS ok")
+                if _first_col(cur.fetchone()) is True and source_ids:
+                    cur.execute(
+                        """SELECT 1 FROM dokimasia.decision
+                        WHERE lower(mailbox) = lower(%s)
+                          AND kind = 'mail'
+                          AND source_id = ANY(%s)
+                          AND status = 'answered'
+                          AND advice_for IS NULL
+                        LIMIT 1""",
+                        (mailbox, source_ids),
+                    )
+                    if _is_hit_row(cur.fetchone()):
+                        if use_savepoint:
+                            cur.execute("RELEASE SAVEPOINT mg_delayed_clear_chk")
+                        return "human_decision_preserved"
+
+                cur.execute("SELECT to_regclass('dokimasia.card_action') IS NOT NULL AS ok")
+                if _first_col(cur.fetchone()) is True:
+                    cur.execute(
+                        """SELECT 1 FROM dokimasia.card_action
+                        WHERE lower(mailbox) = lower(%s)
+                          AND action IN ('hold', 'junk')
+                          AND (
+                              used_at IS NOT NULL
+                              OR lower(coalesce(result, '')) IN ('wacht', 'held', 'junked', 'moved', 'flagged')
+                          )
+                          AND (
+                              (uidvalidity = %s AND uid = %s)
+                              OR (
+                                  %s <> '' AND %s <> ''
+                                  AND lower(coalesce(addr, '')) = lower(%s)
+                                  AND coalesce(mid, '') = %s
+                              )
+                          )
+                        LIMIT 1""",
+                        (
+                            mailbox,
+                            int(uidvalidity),
+                            int(uid),
+                            (from_addr or "").strip(),
+                            (expected_mid or "").strip(),
+                            (from_addr or "").strip(),
+                            (expected_mid or "").strip(),
+                        ),
+                    )
+                    if _is_hit_row(cur.fetchone()):
+                        if use_savepoint:
+                            cur.execute("RELEASE SAVEPOINT mg_delayed_clear_chk")
+                        return "human_decision_preserved"
+
+                if job_id is not None and int(job_id) > 0:
+                    cur.execute("SELECT to_regclass('dokimasia.investigator_outbox') IS NOT NULL AS ok")
+                    if _first_col(cur.fetchone()) is True:
+                        cur.execute(
+                            """SELECT 1 FROM dokimasia.investigator_outbox
+                            WHERE lower(mailbox) = lower(%s)
+                              AND uidvalidity = %s
+                              AND uid = %s
+                              AND job_id > %s
+                              AND target_level > 0
+                            LIMIT 1""",
+                            (mailbox, int(uidvalidity), int(uid), int(job_id)),
+                        )
+                        if _is_hit_row(cur.fetchone()):
+                            if use_savepoint:
+                                cur.execute("RELEASE SAVEPOINT mg_delayed_clear_chk")
+                            return "warning_superseded"
+                if use_savepoint:
+                    cur.execute("RELEASE SAVEPOINT mg_delayed_clear_chk")
+            except Exception:
+                if use_savepoint:
+                    try:
+                        cur.execute("ROLLBACK TO SAVEPOINT mg_delayed_clear_chk")
+                        cur.execute("RELEASE SAVEPOINT mg_delayed_clear_chk")
+                    except Exception:
+                        pass
+                raise
+    except Exception as exc:
+        log.warning("delayed-clear guard check unavailable (%s); preserving existing warning", type(exc).__name__)
+        return "warning_superseded"
+    return None
+
+
+def _reconcile_cleared_decision_and_notices(
+    cur,
+    mailbox: str,
+    uidvalidity: int,
+    uid: int,
+) -> tuple[int, int]:
+    """Expire still-open mail Decision Cards and cancel still-pending sole-member notice batches.
+
+    Never touches already-answered decisions or already-sent notification batches.
+    Returns (expired_decisions, cancelled_batches).
+    """
+    if not mailbox or uidvalidity <= 0 or uid <= 0:
+        return 0, 0
+    cur.execute("SELECT to_regclass('dokimasia.decision') IS NOT NULL AS ok")
+    if _first_col(cur.fetchone()) is not True:
+        return 0, 0
+    source_id = f"{int(uidvalidity)}:{int(uid)}"
+    cur.execute(
+        """UPDATE dokimasia.decision
+        SET status = 'expired'
+        WHERE lower(mailbox) = lower(%s)
+          AND kind = 'mail'
+          AND source_id = %s
+          AND status = 'open'
+          AND advice_for IS NULL
+          AND answered_at IS NULL
+          AND choice IS NULL
+          AND effect_ref IS NULL
+        RETURNING id""",
+        (mailbox, source_id),
+    )
+    expired_ids = [int(_first_col(r)) for r in cur.fetchall() if _first_col(r) is not None]
+    if not expired_ids:
+        return 0, 0
+    cancelled = 0
+    cur.execute("SELECT to_regclass('dokimasia.decision_notice_batch') IS NOT NULL AS ok")
+    has_batch = _first_col(cur.fetchone()) is True
+    cur.execute("SELECT to_regclass('dokimasia.decision_notice_member') IS NOT NULL AS ok")
+    has_member = _first_col(cur.fetchone()) is True
+    if has_batch and has_member:
+        cur.execute(
+            """UPDATE dokimasia.decision_notice_batch b
+            SET state = 'cancelled'
+            WHERE b.state = 'pending'
+              AND EXISTS (
+                  SELECT 1 FROM dokimasia.decision_notice_member m
+                  WHERE m.batch_id = b.id AND m.decision_id = ANY(%s)
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM dokimasia.decision_notice_member m2
+                  JOIN dokimasia.decision d2 ON d2.id = m2.decision_id
+                  WHERE m2.batch_id = b.id AND d2.status = 'open'
+              )""",
+            (expired_ids,),
+        )
+        cancelled = max(0, int(cur.rowcount or 0))
+    return len(expired_ids), cancelled
+
+
 def _checked_enabled(cfg) -> bool:
     acts = getattr(cfg, "actions", None)
     return bool(getattr(acts, "mark_checked", False) is True and getattr(acts, "mode", "dark") != "dark")
@@ -1699,8 +2466,12 @@ def _checked_action(*args, effects=None, **kwargs):
         reason = detail.partition(":")[0]
         if reason.startswith("checked_profile_"):
             reason = reason.removeprefix("checked_")
+        elif reason in ("checked_human_decision_preserved", "checked_warning_superseded"):
+            reason = reason.removeprefix("checked_")
         if reason.startswith("profile_"):
             effects.append("profile_restricted")
+        elif reason in ("human_decision_preserved", "warning_superseded"):
+            effects.append(reason)
         else:
             effects.append({
                 "checked": "checked_applied",
@@ -1727,12 +2498,14 @@ def _stamp_checked_after_stage2(
     expected_mid: str,
     from_addr: str = "",
     clear_owned_warning: bool = False,
+    job_id: int | None = None,
+    phase1_level: int = 0,
     effects: list[str] | None = None,
 ) -> str:
     """#106: Stage 2 reached a FINAL clean verdict — swap any owned warning for ``Dokimasia-Checked``.
 
     Runs in the single-writer main loop (never in the read-only investigator). Never touches a
-    human ``\\Flagged`` (ownership is proven by warning keywords / ledger, never by Checked).
+    human ``\\Flagged``, a later human decision, or a superseding stronger warning.
     Returns a short metadata-only detail string for evidence.
     """
     if box is None or not _checked_enabled(cfg):
@@ -1750,9 +2523,22 @@ def _stamp_checked_after_stage2(
         not state.get("message_id") or state["message_id"].strip().lower() != expected_mid.lower()
     ):
         return "checked_message_id_mismatch"
+    raw_flags = list(state.get("flags") or ())
+    delayed_block = _delayed_clear_blocked_reason(
+        db,
+        mailbox,
+        uidvalidity=uidvalidity,
+        uid=uid,
+        expected_mid=expected_mid,
+        from_addr=from_addr,
+        job_id=job_id,
+        raw_flags=raw_flags,
+        phase1_level=phase1_level,
+    )
+    if delayed_block:
+        return f"checked_{delayed_block}"
     opts = actions.label_opts(cfg)
     if clear_owned_warning:
-        raw_flags = list(state.get("flags") or ())
         supports_kw = getattr(box, "supports_custom_keywords", True) is not False
         ledger_owned = False
         if not supports_kw and any(str(f).strip().lower() == "\\flagged" for f in raw_flags):
@@ -1982,6 +2768,7 @@ def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
     # #106 ``mark_checked`` marker is enabled, in which case an owned Phase-1 warning is
     # swapped for ``Dokimasia-Checked`` (human flags are never touched).
     if outcome in ("soft_clear", "iban_verified_clear"):
+        job_id_val = int(row["job_id"]) if row.get("job_id") is not None else None
         checked_detail = ""
         effects = ["warning_held"] if hold_alert else []
         if _checked_enabled(cfg) and not catchup_observe_only and box is not None:
@@ -1993,6 +2780,8 @@ def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
                     expected_mid=expected_mid,
                     from_addr=from_addr,
                     clear_owned_warning=(phase1_level >= 1 and not hold_alert),
+                    job_id=job_id_val,
+                    phase1_level=phase1_level,
                     effects=effects,
                 )
             except Exception as exc:
@@ -2000,6 +2789,84 @@ def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
                 decision_trace.transition("investigation_effect", "checked_imap_error", level=0)
                 checked_detail = f"checked_imap_error:{type(exc).__name__}"
                 effects.append("imap_error")
+        elif (
+            phase1_level >= 2
+            and not hold_alert
+            and getattr(cfg.actions, "mode", "dark") != "dark"
+            and not catchup_observe_only
+            and box is not None
+        ):
+            # When Stage 1 immediately placed an owned orange warning (level 2, not held)
+            # and Stage 2 cleared it, remove only the Dokimasia-owned warning without setting Checked.
+            try:
+                block = _profile_imap_blocked_reason(db, mailbox, cfg, from_addr, expected_mid)
+                if block:
+                    effects.append("profile_restricted")
+                    decision_trace.transition("investigation_effect", block, action="none", level=0)
+                else:
+                    uv = box.select("INBOX", readonly=False)
+                    if uv and uidvalidity and int(uv) != int(uidvalidity):
+                        effects.append("identity_mismatch")
+                        decision_trace.transition("investigation_effect", "uidvalidity_mismatch", action="none", level=0)
+                    else:
+                        state = _peek_inbox_state(box, uid)
+                        if state is None:
+                            effects.append("message_missing")
+                            decision_trace.transition("investigation_effect", "message_not_in_inbox", action="none", level=0)
+                        elif expected_mid and (
+                            not state.get("message_id")
+                            or state["message_id"].strip().lower() != expected_mid.lower()
+                        ):
+                            effects.append("identity_mismatch")
+                            decision_trace.transition("investigation_effect", "message_id_mismatch", action="none", level=0)
+                        else:
+                            raw_flags = list(state.get("flags") or ())
+                            delayed_block = _delayed_clear_blocked_reason(
+                                db,
+                                mailbox,
+                                uidvalidity=uidvalidity,
+                                uid=uid,
+                                expected_mid=expected_mid,
+                                from_addr=from_addr,
+                                job_id=job_id_val,
+                                raw_flags=raw_flags,
+                                phase1_level=phase1_level,
+                            )
+                            if delayed_block:
+                                effects.append(delayed_block)
+                                decision_trace.transition(
+                                    "investigation_effect", delayed_block, action="none", level=0,
+                                )
+                            else:
+                                supports_kw = getattr(box, "supports_custom_keywords", True) is not False
+                                ledger_owned = False
+                                if not supports_kw and any(str(f).strip().lower() == "\\flagged" for f in raw_flags):
+                                    from . import card_intents
+                                    ledger_owned = card_intents._ledger_proves_dokimasia_flagged(
+                                        db, mailbox, expected_mid, uid=uid, uidvalidity=uidvalidity,
+                                    )
+                                opts = actions.label_opts(cfg)
+                                res = actions.clear_dokimasia_flag(
+                                    box, uid, ledger_owned=ledger_owned, opts=opts,
+                                    mark_checked_after_clear=False, effects=effects,
+                                )
+                                reason = str(res.get("reason") or "cleared")
+                                trace_reason = (
+                                    "no_change" if reason in ("cleared", "no_flags")
+                                    else "flag_failed" if reason == "remove_failed"
+                                    else reason
+                                )
+                                decision_trace.transition(
+                                    "investigation_effect",
+                                    trace_reason,
+                                    action="none", level=0,
+                                )
+            except Exception as exc:
+                log.warning("investigator outbox #%s warning-clear IMAP error (%s)", outbox_id, type(exc).__name__)
+                decision_trace.transition("investigation_effect", "imap_error", level=0)
+                effects.append("imap_error")
+            if getattr(cfg.actions, "mark_checked", False) is not True:
+                effects.append("checked_disabled")
         else:
             decision_trace.transition("investigation_effect",
                                       "catchup_observe_only" if catchup_observe_only else "checked_disabled",
@@ -2012,18 +2879,40 @@ def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
                 effects.append("dark_mode")
             if getattr(cfg.actions, "mark_checked", False) is not True:
                 effects.append("checked_disabled")
+
+        clear_superseded = bool({"human_decision_preserved", "warning_superseded"}.intersection(effects))
+        if not clear_superseded:
+            db_block = _delayed_clear_blocked_reason(
+                db,
+                mailbox,
+                uidvalidity=uidvalidity,
+                uid=uid,
+                expected_mid=expected_mid,
+                from_addr=from_addr,
+                job_id=job_id_val,
+                raw_flags=(),
+                phase1_level=phase1_level,
+            )
+            if db_block:
+                effects.append(db_block)
+                clear_superseded = True
+
         if phase1_level and not hold_alert and not {"warning_removed", "no_warning", "imap_error"}.intersection(effects):
             effects.append("warning_unchanged")
         effects = list(dict.fromkeys(effects))
+        refused_effects = {
+            "human_flag_preserved", "human_decision_preserved", "warning_superseded",
+            "profile_restricted", "identity_mismatch", "message_missing",
+        }
         action_status = ("partial" if "partial_clear" in effects else "error" if "imap_error" in effects
                          else "applied" if checked_detail == "checked" or "warning_removed" in effects
-                         else "blocked" if checked_detail else "skipped")
+                         else "blocked" if (checked_detail or refused_effects.intersection(effects)) else "skipped")
         telemetry.event("mailbox_action", action_status, 0, held=hold_alert, checked=checked_detail == "checked", level=0,
                         contract_outcome=outcome, mailbox_effects=effects)
         patch = {
             "mailbox_effects": effects,
             "outbox_id": outbox_id,
-            "job_id": int(row["job_id"]) if row.get("job_id") is not None else None,
+            "job_id": job_id_val,
             "outcome": outcome,
             "target_level": 0,
             "summary": str(row.get("summary") or ""),
@@ -2031,10 +2920,24 @@ def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
         if checked_detail:
             patch["checked"] = checked_detail == "checked"
             patch["checked_detail"] = checked_detail
+        leave_card_open = bool(
+            "warning_unchanged" in effects
+            and phase1_level >= 1
+            and not hold_alert
+            and getattr(cfg.actions, "mode", "dark") != "dark"
+            and not catchup_observe_only
+        )
         with _pg_tx(db), db.cursor() as cur:
+            if not clear_superseded and not leave_card_open:
+                exp_n, canc_n = _reconcile_cleared_decision_and_notices(cur, mailbox, uidvalidity, uid)
+                if exp_n:
+                    patch["decisions_reconciled"] = exp_n
+                    patch["notices_cancelled"] = canc_n
             _update_mail_evidence(cur, mailbox, uidvalidity, uid, patch)
             _finish_outbox(cur, outbox_id, "applied", outcome)
-        _commit_deferred_thread_turn(store, mailbox, uidvalidity, uid)
+        if not clear_superseded:
+            _commit_deferred_thread_turn(store, mailbox, uidvalidity, uid)
+            _commit_deferred_learning(store, mailbox, uidvalidity, uid)
         return {"outbox_id": outbox_id, "status": "applied", "outcome": outcome}
 
     # Upgrade / keep_human / fallback_alert: apply guarded IMAP mutation if mode permits.
@@ -2042,14 +2945,15 @@ def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
     imap_flagged = False
     imap_labelled = False
     moved_ok = False
+    level0_fail_closed = bool(phase1_level == 0 and target_level >= 1)
     should_mutate_imap = (
         cfg.actions.mode != "dark"
         and not catchup_observe_only
         and box is not None
         and target_action in ("flag_only", "move_review")
-        and (outcome == "upgrade" or hold_alert)
+        and (outcome == "upgrade" or hold_alert or level0_fail_closed)
     )
-    if catchup_observe_only and cfg.actions.mode != "dark" and (outcome == "upgrade" or hold_alert):
+    if catchup_observe_only and cfg.actions.mode != "dark" and (outcome == "upgrade" or hold_alert or level0_fail_closed):
         imap_detail = "catchup_observe_only"
     if should_mutate_imap:
         profile_block = _profile_imap_blocked_reason(db, mailbox, cfg, from_addr, expected_mid)
@@ -2176,7 +3080,7 @@ def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
     emit_card = bool(
         final_status != "skipped"
         and not already_protected_phase1
-        and (outcome == "upgrade" or hold_alert)
+        and (outcome == "upgrade" or hold_alert or level0_fail_closed)
     )
     with _pg_tx(db), db.cursor() as cur:
         if emit_card and isinstance(store, Store) and from_addr:

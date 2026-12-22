@@ -54,6 +54,13 @@ changes before merge to `dev`, batch promotion from `dev` to `main`, or release.
    - Verify relevant unit tests (`python3 -m unittest discover -s tests -t .`)
      and disposable PG tests (`python3 scripts/test_disposable_pg.py`) exist
      and match the exact reviewed commit.
+6. **Product Vision & Anti-Hardcoding Check**
+   - Confirm the change treats deterministic rules as sensors, context, and
+     narrow safety seatbelts for the AI investigation layer rather than piling
+     on SpamAssassin-style hard floors.
+   - Flag any single-case, sender-specific, provider-specific, or domain-specific
+     hardcoded rule/allowlist band-aid where a general sensor, context, or AI
+     investigation improvement belongs instead.
 
 ## Required Output Format
 

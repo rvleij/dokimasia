@@ -11,8 +11,32 @@ from . import baseline, bills, features
 
 VERSION = 2
 LINK_LIMIT = 25
+MAX_LINK_LIMIT = 100
+HREF_LIMIT = 300
+ANCHOR_LIMIT = 120
 PAYMENT_LIMIT = 10
 PAYMENT_LISTS = ("accounts", "anchors", "unknown_accounts", "attachment_coverage")
+
+
+def effective_link_limit(max_links=None) -> int:
+    """Resolve bounded snapshot link capacity honoring configured limits.max_links (25..100)."""
+    if max_links is None or isinstance(max_links, bool):
+        return LINK_LIMIT
+    try:
+        val = int(max_links)
+    except (TypeError, ValueError):
+        return LINK_LIMIT
+    return max(LINK_LIMIT, min(MAX_LINK_LIMIT, val))
+
+
+def is_payment_mail(meta: dict | None, payment: dict | None = None, verdict=None) -> bool:
+    """True when lowering checks require full link/link-history coverage for external payment links."""
+    m = meta if isinstance(meta, dict) else {}
+    return bool(
+        m.get("payment_context") is True
+        or m.get("has_invoice_data") is True
+        or (verdict is not None and bills.is_payment_context(verdict, payment))
+    )
 
 
 def configured_bill_sender(cfg, sender: str) -> bool:
@@ -49,12 +73,13 @@ def safe_auth(auth):
 
 
 def snapshot(*, signals, verdict, payment, links, history, incomplete=False, ocr_has_text=False,
-             brand_verified=False, relation=None):
+             brand_verified=False, relation=None, max_links=None):
     """Metadata for card replays. The original decision already stores asks and durable payment."""
     pay = payment or {}
     current = links or []
+    limit = effective_link_limit(max_links)
     indices = None if history is None else [
-        i for i, link in enumerate(current[:LINK_LIMIT])
+        i for i, link in enumerate(current[:limit])
         if isinstance(link, dict) and features.safe_url_hostname(link.get("href")) in history
     ]
     bill = getattr(verdict, "bill", None) or {}
@@ -81,6 +106,7 @@ def snapshot(*, signals, verdict, payment, links, history, incomplete=False, ocr
         "shape_requests_complete": bool(getattr(verdict, "shape_requests_complete", False)),
         "link_history": indices,
         "links_n": len(current),
+        "link_limit": limit,
         "ocr_has_text": bool(ocr_has_text),
         "inspection_incomplete": bool(incomplete or signals.get("inspection_incomplete")),
     }
@@ -91,8 +117,9 @@ def link_history(payload):
     meta = payload.get("investigation_evidence") or {}
     indices = meta.get("link_history")
     links = payload.get("links") or []
+    limit = effective_link_limit(meta.get("link_limit"))
     if (payload.get("version") != VERSION or meta.get("version") != VERSION or not isinstance(indices, list)
-            or len(links) != meta.get("links_n") or len(links) > LINK_LIMIT):
+            or len(links) != meta.get("links_n") or len(links) > limit):
         return None
     hosts = set()
     for i in indices:
@@ -110,34 +137,69 @@ def payment_incomplete(payment):
     pay = payment or {}
     return (any(not isinstance(pay.get(key), (list, tuple)) or len(pay[key]) > PAYMENT_LIMIT
                 for key in PAYMENT_LISTS)
+            or any(
+                key in pay and (not isinstance(pay[key], (list, tuple)) or len(pay[key]) > PAYMENT_LIMIT)
+                for key in ("observed_anchors", "revoked_anchors")
+            )
             or any(type(pay.get(key)) is not bool for key in ("changed", "uncertain"))
-            or pay.get("anchor_status") not in {"verified", "missing"}
+            or pay.get("anchor_status") not in {"verified", "observed", "revoked", "missing"}
             or any(not isinstance(item, dict) or not item.get("iban") for item in pay["accounts"])
             or any(not isinstance(item, dict) or not item.get("status") for item in pay["attachment_coverage"])
             or bool(pay.get("attachment_unknown_count")))
 
 
-def replay_complete(payload, *, cfg, mailbox, raw, msg, human, history, verdict):
-    """Reject missing, stale or clipped proof before invoking any lowering route."""
+def replay_incomplete_reasons(payload, *, cfg, mailbox, raw, msg, human, history, verdict) -> list[str]:
+    """Return finite diagnostic reasons preventing replay completeness (empty list means complete)."""
+    reasons: list[str] = []
     pay = payload.get("payment") or {}
     links = payload.get("links") or []
     if payload.get("inspection_incomplete"):
-        return False
+        raw_reasons = payload.get("inspection_incomplete_reasons")
+        if isinstance(raw_reasons, (list, tuple)) and raw_reasons:
+            reasons.extend(str(r) for r in raw_reasons if isinstance(r, str) and r)
+        else:
+            reasons.append("payload_incomplete")
+        return list(dict.fromkeys(reasons))
     if payload.get("version") == 1:
         # Legacy auto jobs have no clipping marker. At a limit, we cannot
         # distinguish a full snapshot from a missing tail.
-        return (not human and len(links) < LINK_LIMIT
-                and len((payload.get("signals") or {}).get("signal_codes") or ()) < 20
-                and all(len(pay.get(k) or ()) < PAYMENT_LIMIT for k in PAYMENT_LISTS)
-                and all(len(link.get("href") or "") < 300 and len(link.get("anchor") or "") < 80
-                        for link in links))
+        ok_v1 = (
+            not human and len(links) < LINK_LIMIT
+            and len((payload.get("signals") or {}).get("signal_codes") or ()) < 20
+            and all(len(pay.get(k) or ()) < PAYMENT_LIMIT for k in PAYMENT_LISTS)
+            and all(len(link.get("href") or "") < HREF_LIMIT and len(link.get("anchor") or "") < 80
+                    for link in links)
+        )
+        return [] if ok_v1 else ["legacy_snapshot"]
     meta = payload.get("investigation_evidence") or {}
     sig = payload.get("signals") or {}
-    return (payload.get("version") == VERSION and meta.get("version") == VERSION
-            and meta.get("inspection_incomplete") is False
-            and all(meta.get(k) == sig.get(k) for k in ("history_hits", "sent_to", "learned_spam", "rspamd_caught"))
-            and payload.get("delivery_sha256") == sha256(raw).hexdigest()
-            and meta.get("auth") == payload.get("auth") == sig.get("auth") == safe_auth(edge_auth(msg, cfg, mailbox))
-            and meta.get("links_n") == len(links) and (meta.get("link_history") is None or history is not None)
-            and not payment_incomplete(pay)
-            and meta.get("payment_context") is bills.is_payment_context(verdict, pay))
+    if payload.get("version") != VERSION or meta.get("version") != VERSION:
+        reasons.append("snapshot_version_mismatch")
+    if meta.get("inspection_incomplete") is not False:
+        reasons.append("phase1_incomplete")
+    if any(meta.get(k) != sig.get(k) for k in ("history_hits", "sent_to", "learned_spam", "rspamd_caught")):
+        reasons.append("signal_mismatch")
+    if payload.get("delivery_sha256") != sha256(raw).hexdigest():
+        reasons.append("delivery_digest_mismatch")
+    if not (meta.get("auth") == payload.get("auth") == sig.get("auth") == safe_auth(edge_auth(msg, cfg, mailbox))):
+        reasons.append("auth_mismatch")
+    if payment_incomplete(pay):
+        reasons.append("payment_incomplete")
+    if meta.get("payment_context") is not bills.is_payment_context(verdict, pay):
+        reasons.append("payment_context_mismatch")
+    # Link snapshot completeness only guards `_has_external_payment_link` on payment/bill emails;
+    # non-payment emails already ran full Phase-1 rule_signals on the raw message.
+    if is_payment_mail(meta, pay, verdict):
+        if meta.get("links_n") != len(links):
+            reasons.append("payment_links_clipped")
+        if meta.get("link_history") is not None and history is None:
+            reasons.append("link_history_invalid")
+    return list(dict.fromkeys(reasons))
+
+
+def replay_complete(payload, *, cfg, mailbox, raw, msg, human, history, verdict):
+    """Reject missing, stale or clipped proof before invoking any lowering route."""
+    return not replay_incomplete_reasons(
+        payload, cfg=cfg, mailbox=mailbox, raw=raw, msg=msg,
+        human=human, history=history, verdict=verdict,
+    )

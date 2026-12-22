@@ -130,6 +130,8 @@ class Case170InvestigatorFloorSyncPgTests(DecisionFixture, unittest.TestCase):
             "summary": "Benign commercial pitch.",
             "reasoning": ["SPF/DKIM/DMARC pass"],
         }
+        # Under Choice 3B single-pipeline, legacy inline second-opinion is retired; a soft level-1
+        # cold paid_service pitch goes straight to Stage-2 Investigator with phase1_level=1.
         run(self.store, self.cfg, raw, uid=18401, history=0, sent=0,
             baseline=self.base, verdict=v, second_opinion=ai_ok)
 
@@ -139,18 +141,17 @@ class Case170InvestigatorFloorSyncPgTests(DecisionFixture, unittest.TestCase):
         self.assertEqual(len(rows), 1)
         p1_level, gate_reasons, payload_raw = rows[0]
         payload = json.loads(payload_raw) if isinstance(payload_raw, str) else payload_raw
-        self.assertEqual(p1_level, 0)
-        self.assertEqual(payload["signals"]["floor"], "safe")
-        self.assertNotIn("phase1_review", gate_reasons)
+        self.assertEqual(p1_level, 1)
+        self.assertEqual(payload["signals"]["floor"], "review")
         self.assertIn("ask_non_mature:paid_service", gate_reasons)
 
     def test_inline_lowering_with_no_other_doubt_reason_skips_investigator_enqueue(self):
-        """When phase1_review was the sole doubt reason and inline second-opinion lowered it,
-        no redundant investigator job should be enqueued."""
+        """When a soft shape flag is deterministically lowered inline via two-way correspondence
+        with no other doubt reason, no redundant investigator job should be enqueued."""
         now = datetime.now(timezone.utc)
         self.query(
             "INSERT INTO contact(mailbox,addr,dom,kind,kind_source,first_seen,last_seen,in_n,out_n,in_junk) "
-            "VALUES('robin@example.com','news@known-org.example.net','known-org.example.net','nieuwsbrief','model',%s,%s,5,2,0)",
+            "VALUES('robin@example.com','news@known-org.example.net','known-org.example.net','collega','model',%s,%s,5,2,0)",
             (now, now),
         )
         raw = _raw_mail(
@@ -158,25 +159,20 @@ class Case170InvestigatorFloorSyncPgTests(DecisionFixture, unittest.TestCase):
             subject="Monthly update",
             body="Read our update at https://known-org.example.net/news.",
             mid="<case170-only-p1@known-org.example.net>",
-            list_unsub=True,
-            rspamd="default: False [6.50 / 8.00]; DMARC_POLICY_ALLOW(-0.5)",
+            rspamd="default: False [-2.50 / 8.00]; DMARC_POLICY_ALLOW(-0.5)",
         )
         v = _verdict(
-            verdict="review",
-            confidence=0.70,
-            category="newsletter",
+            verdict="safe",
+            confidence=0.94,
+            category="correspondence",
             asks_for={},
-            reasons=["Slightly elevated Rspamd score"],
+            reasons=["Routine correspondence"],
         )
-        ai_ok = {
-            "verdict": "legitiem",
-            "confidence": 0.94,
-            "model": "test-ai",
-            "summary": "Routine monthly newsletter from known organisation.",
-            "reasoning": ["Established sender", "SPF/DKIM/DMARC pass"],
-        }
+        rel = dict(in_n=5, out_n=2, kind="collega", dev_kinds=["nieuwe_vorm"],
+                   shapes_top=[("correspondence|a0l0|txt|in", 5)])
+        from tests.gap_fixtures import FrozenBaseline
         run(self.store, self.cfg, raw, uid=18402, history=5, sent=2,
-            baseline=self.base, verdict=v, second_opinion=ai_ok)
+            baseline=FrozenBaseline(rel), verdict=v)
 
         self.assertEqual(
             self.query("SELECT count(*) FROM investigator_job WHERE uid = 18402"),

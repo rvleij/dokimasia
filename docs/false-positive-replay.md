@@ -21,8 +21,28 @@ mailbox cases exercise the writer separately. Report review-only and total
 warning volume. Reject new harmful or ambiguous misses, changed protected
 flags and unexplained regressions even when the totals improve. Repeat the
 comparison between successive waves. The separate 2,304-case test freezes
-the original lowering outcomes, targets and primary reasons across level,
+the lowering outcomes, targets and primary reasons across level,
 confidence, authentication, request type, sent proof, history and payment URL.
+
+## Dual-lens evaluation
+
+Every replay summary also reports a dual-lens view to verify both universal
+safety and multi-mailbox adaptation:
+
+- **Safety seatbelt lens:** Tracks harmful misses (must stay at zero), benign
+  warning volume, review-only volume, first risky turns caught (with and without
+  history), and direct-versus-worker agreement across the full corpus.
+- **Multi-mailbox calibration lens:** Exercises deterministic offline probes across
+  all four mailbox policy presets (`strict_personal`, `balanced`, `business_ap`,
+  and `inbound_support`), non-Rspamd two-way correspondence parity, and missing or
+  empty tool-grounding refusal — verifying that changed bank account numbers stay
+  blocked under every preset, `strict_personal` holds both cold and inbound-only
+  first-time business IBANs without prior outbound correspondence, `business_ap`
+  allows authenticated aged first-time invoices, and `inbound_support` reduces cold
+  referral noise through the full intake flow while keeping credential requests
+  gated. When run against an earlier source tree that predates mailbox presets,
+  unsupported probes are reported explicitly instead of crashing or fabricating
+  passes.
 
 ## Shared mailbox provider checks
 

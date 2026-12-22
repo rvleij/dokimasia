@@ -171,9 +171,12 @@ def _lowering_blockers(*, report: dict, sig: dict, verdict, payment: dict,
                         brand_verified: bool = False,
                         bill_warning=None,
                         links=None,
-                        link_history=None) -> Iterator[tuple[str, str]]:
+                        link_history=None,
+                        allow_model_suspicious: bool = False) -> Iterator[tuple[str, str]]:
     """Strict safety guardrails: AI second-opinion may only lower soft level-1 review flags."""
-    if review_trace.guard("elevated_level", report['first']['level'] != 1):
+    lvl = report['first']['level']
+    elevated = lvl != 1 and not (allow_model_suspicious and lvl == 2)
+    if review_trace.guard("elevated_level", elevated):
         yield 'elevated_level', 'verhoogd risiconiveau (suspicious/phishing)'
     if review_trace.guard("hard_signal", sig.get('hard') or sig.get('hard_hits')):
         yield 'hard_signal', 'hard risicosignaal aanwezig'
@@ -187,7 +190,8 @@ def _lowering_blockers(*, report: dict, sig: dict, verdict, payment: dict,
     anchors = {''.join(str(a).split()).upper() for a in (pay.get('anchors') or ()) if a}
     bill = getattr(verdict, 'bill', None) or {}
     bill_iban = ''.join(str(bill.get('iban') or '').split()).upper() if isinstance(bill, dict) else ''
-    if pay.get('accounts'):
+    passive_iban = bool(not report['first'].get('bill') and bills.is_passive_iban(verdict, pay))
+    if pay.get('accounts') and not passive_iban:
         account_ibans = {''.join(str(a.get('iban') or '').split()).upper()
                          for a in pay['accounts'] if isinstance(a, dict)}
         unanchored = (pay.get('anchor_status') != 'verified' or pay.get('unknown_accounts')
@@ -197,7 +201,10 @@ def _lowering_blockers(*, report: dict, sig: dict, verdict, payment: dict,
     if review_trace.guard("unanchored_iban", bill_iban and (pay.get('uncertain') or bill_iban not in anchors)):
         yield 'unanchored_iban', 'ongeankerd IBAN aanwezig'
     asks = verdict.asks_for or {}
-    is_bill_or_payment = bool(report['first'].get('bill') or bills.is_payment_context(verdict, payment))
+    is_bill_or_payment = bool(
+        report['first'].get('bill')
+        or (not passive_iban and bills.is_payment_context(verdict, payment))
+    )
     if is_bill_or_payment:
         if review_trace.guard("payment_spam_score", sig.get('rspamd_caught')):
             yield 'payment_spam_score', 'Rspamd-drempel overschreden bij betaal-/factuurmail'
@@ -255,6 +262,7 @@ def _lowering_blockers(*, report: dict, sig: dict, verdict, payment: dict,
     if review_trace.guard("public_intel_match", pi.get('disposable_sender') or pi.get('openphish_hosts')):
         yield 'public_intel_match', 'publieke dreigingslijst-treffer'
     auth = sig.get('auth') or {}
+    dmarc_failed = auth.get('dmarc') == 'fail'
     if is_bill_or_payment:
         auth_ok = bool(
             (auth.get('dkim') == 'pass' and auth.get('dmarc') == 'pass')
@@ -262,8 +270,11 @@ def _lowering_blockers(*, report: dict, sig: dict, verdict, payment: dict,
             or auth.get('local_mta_injected')
         )
     else:
-        auth_ok = bool(auth.get('dkim') == 'pass' or auth.get('dmarc') == 'pass'
-                       or auth.get('local_submission') or auth.get('local_mta_injected'))
+        auth_ok = bool(
+            (not dmarc_failed and (auth.get('dkim') == 'pass' or auth.get('dmarc') == 'pass'))
+            or auth.get('local_submission')
+            or auth.get('local_mta_injected')
+        )
     if review_trace.guard("sender_auth_unverified", not auth_ok):
         yield 'sender_auth_unverified', 'geen bevestigde DKIM/DMARC-authenticatie'
 
@@ -314,8 +325,14 @@ def local(*, report, msg, facts, sig, verdict, relation, payment, vt, history, l
     soft_hits = raises[0].get('hits') or []
     is_soft_flag = soft_hits == [NEW_SHAPE] or all(str(h).startswith('te weinig data:') for h in soft_hits)
     in_n, out_n = _two_way_counts(relation)
+    rel_in_junk = int((relation or {}).get('in_junk') or 0) if isinstance(relation, dict) else 0
+    rel_blocked = bool(
+        isinstance(relation, dict)
+        and signals.human_blocked(relation.get('kind'), relation.get('kind_source'))
+    )
     rspamd = sig.get('rspamd') or {}
-    spam_score = rspamd.get('score') if rspamd.get('present') else None
+    rspamd_present = bool(rspamd.get('present'))
+    spam_score = rspamd.get('score') if rspamd_present else None
     auth_strong = bool(
         (auth.get('dkim') == 'pass' and auth.get('dmarc') == 'pass')
         or auth.get('local_submission') or auth.get('local_mta_injected')
@@ -326,22 +343,34 @@ def local(*, report, msg, facts, sig, verdict, relation, payment, vt, history, l
     )
     if not is_soft_flag:
         trace.check("two_way_lowering", "skipped", "not_applicable")
-    elif in_n < 2 or out_n < 1:
+    elif in_n < 2 or out_n < 1 or rel_in_junk > 0 or rel_blocked:
         trace.check("two_way_lowering", "insufficient_evidence", "baseline_insufficient",
                     baseline="insufficient" if in_n or out_n else "absent")
     else:
         confidence = verdict.confidence
         confident = confidence >= 0.85
         review_trace.comparison("two_way_lowering", confident, confidence, 0.85, baseline="established")
-        if confident and auth_strong and spam_score is not None and float(spam_score) < 0.0 and links_safe:
+        spam_ok = (not rspamd_present) or (spam_score is not None and float(spam_score) < 0.0)
+        if confident and auth_strong and spam_ok and not sig.get('rspamd_caught') and links_safe:
             trace.check("local_lowering", "triggered", "two_way_contact")
-            return dict(form='tweerichtings-correspondentie', method='deterministic',
-                        sender_domain=own or facts.get('from_domain', ''), in_n=in_n, out_n=out_n,
-                        spam_score=float(spam_score),
-                        check='Actieve tweerichtingsrelatie, DKIM/DMARC-pass, negatieve Rspamd-score en geen verzoeken')
+            proof = dict(
+                form='tweerichtings-correspondentie',
+                method='deterministic',
+                sender_domain=own or facts.get('from_domain', ''),
+                in_n=in_n,
+                out_n=out_n,
+                check=(
+                    'Actieve tweerichtingsrelatie, DKIM/DMARC-pass, negatieve Rspamd-score en geen verzoeken'
+                    if rspamd_present and spam_score is not None
+                    else 'Actieve tweerichtingsrelatie, DKIM/DMARC-pass en geen verzoeken (zonder Rspamd)'
+                ),
+            )
+            if rspamd_present and spam_score is not None:
+                proof['spam_score'] = float(spam_score)
+            return proof
 
         if confident:
-            trace.check("local_lowering", "insufficient_evidence" if spam_score is None else "no_match",
+            trace.check("local_lowering", "insufficient_evidence" if (rspamd_present and spam_score is None) else "no_match",
                         "sender_auth_unverified" if not auth_strong else "local_proof_unavailable")
 
     # Path B: Solitary nieuwe_vorm caused solely by a DKIM-signed List-Id with first-party links.

@@ -22,10 +22,11 @@ ENUMS: dict[str, frozenset[str]] = {
         "confirmed_safe", "phase1_confirmed", "inspection_incomplete", "elevated_phase1_level",
         "hard_signal_floor", "rdap_young_domain", "ct_young_with_ask", "public_intel_match",
         "learned_spam_floor", "insufficient_confidence", "payment_anchor_changed",
-        "impersonation_guard_blocked", "iban_website_proof_verified", "unverified_or_changed_iban",
+        "impersonation_guard_blocked", "iban_website_proof_verified", "iban_context_logical_clear",
+        "unverified_or_changed_iban",
         "sent_solicitation_proof", "org_baseline_corroboration", "passive_domain_aged_corroboration",
         "lookalike_unproven_domain", "impersonation_unproven_sender", "ai_lowering_allowed",
-        "no_deterministic_lowering_contract",
+        "grounded_ai_clear", "no_deterministic_lowering_contract",
     }),
     "blocked_reason": frozenset({
         "elevated_level", "hard_signal", "young_domain", "changed_iban", "invoice_anomaly",
@@ -33,6 +34,8 @@ ENUMS: dict[str, frozenset[str]] = {
         "external_payment_link", "credentials_requested", "personal_data_requested",
         "off_channel_requested", "manual_payment_request", "payment_request",
         "payment_request_unknown_sender", "public_intel_match", "sender_auth_unverified",
+        "dmarc_failed", "reply_redirect_sensitive_ask", "off_channel_sensitive_ask",
+        "unverified_auth_payment", "brand_mismatch_risk",
     }),
     "recheck_reason": frozenset({
         "ocr_timeout", "timeout", "budget_exceeded", "limit", "invalid_output",
@@ -43,7 +46,8 @@ ENUMS: dict[str, frozenset[str]] = {
     "profile_effect": frozenset({"flag", "move", "spam_to_junk", "restore_inbox"}),
     "operation": frozenset({"flag", "copy", "cleanup", "expunge", "checked", "move", "restore"}),
     "action_reason": frozenset({
-        "human_flag_preserved", "already_seen_flagged_only", "forbidden_target",
+        "human_flag_preserved", "human_decision_preserved", "warning_superseded",
+        "already_seen_flagged_only", "forbidden_target",
         "no_imap_change", "catchup_observe_only", "profile_card_only", "profile_outbox_halted",
         "profile_trusted_sender", "profile_human_hold", "profile_guard_unavailable",
         "uidvalidity_mismatch", "message_not_in_inbox", "message_id_mismatch",

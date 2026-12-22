@@ -203,7 +203,8 @@ class PaymentAnchorPortalPgTests(DecisionFixture, unittest.TestCase):
         self.assertEqual(data_robin["payment_anchors"][0]["iban"], IBAN_FLEVO)
         self.assertEqual(data_partner["payment_anchors"], [])
         html = portal_pages.learning(data_robin, ["robin"], "")
-        self.assertIn("Verified payment anchors (IBAN)", html)
+        self.assertIn("Payment anchors (IBAN)", html)
+        self.assertIn("Verified", html)
         self.assertIn("NL02 ABNA 0123 4567 89", html)
 
     def test_candidate_blocked_on_changed_iban_hard_signal_bad_dmarc_multiple_or_attachment_ibans(self):
@@ -450,6 +451,150 @@ class PaymentAnchorPortalPgTests(DecisionFixture, unittest.TestCase):
                         (IBAN_FLEVO,),
                     )
             conn.rollback()
+
+    def test_two_pdfs_same_unanchored_iban_offers_and_anchors_via_portal(self):
+        with closing(db()) as conn:
+            store = Store(conn.dsn)
+        self.addCleanup(store.close)
+        store.mailbox = "robin@example.com"
+        sender = "billing@energy-coop.example"
+        mid = "<two-pdfs-same-801@energy-coop.example>"
+        pay = bills.payment_deviation(
+            [
+                {"iban": IBAN_FLEVO, "quoted": False, "source": "received_attachment",
+                 "attachment": {"index": 1, "sha256": "1" * 64}},
+                {"iban": IBAN_FLEVO, "quoted": False, "source": "received_attachment",
+                 "attachment": {"index": 2, "sha256": "2" * 64}},
+            ],
+            [],
+            mailbox="robin@example.com",
+            from_addr=sender,
+            message_id=mid,
+        )
+        self.assertFalse(pay["uncertain"])
+        self.assertFalse(pay["changed"])
+        store.observe_payment(pay, "Annual settlement PDF attached.")
+
+        ident = self._seed_mail_decision(
+            uid=801,
+            mid=mid,
+            sender=sender,
+            uncertain=pay["uncertain"],
+            changed=pay["changed"],
+            obs_ibans=[],
+            att_ibans=[],
+        )
+        actor = decisions.actor_for(ROBIN, SECRET)
+        with closing(db("dokimasia_cards")) as conn:
+            d = decision_read.detail(conn, ACL, ROBIN, ident)
+        self.assertIn("review_valid_anchor", d["choices"])
+        self.assertEqual(d["anchor_candidate"]["iban"], IBAN_FLEVO)
+        basis = review_feedback.basis(SECRET, d, "review_valid_anchor", actor=actor)
+        with closing(db("dokimasia_cards")) as conn:
+            res = decisions.answer(
+                conn, acl=ACL, principal=ROBIN, key=SECRET,
+                decision_id=ident, version=1, action="review_valid_anchor",
+                review_basis=basis,
+            )
+        self.assertEqual(res["state"], "accepted")
+        self.assertEqual(
+            self.query("SELECT mailbox, from_addr, iban, source_message_id FROM payment_anchors"),
+            [("robin@example.com", sender, IBAN_FLEVO, mid)],
+        )
+        self.assertEqual(
+            self.query("SELECT choice, result FROM decision_audit WHERE decision_id=%s", (ident,)),
+            [("review_valid_anchor", "anchored")],
+        )
+
+    def test_body_and_pdf_same_unanchored_iban_offers_and_anchors_via_portal(self):
+        with closing(db()) as conn:
+            store = Store(conn.dsn)
+        self.addCleanup(store.close)
+        store.mailbox = "robin@example.com"
+        sender = "invoices@utility.example"
+        mid = "<body-pdf-same-802@utility.example>"
+        pay = bills.payment_deviation(
+            [
+                {"iban": IBAN_FLEVO, "quoted": False, "source": "received_body"},
+                {"iban": IBAN_FLEVO, "quoted": False, "source": "received_attachment",
+                 "attachment": {"index": 1, "sha256": "3" * 64}},
+            ],
+            [],
+            mailbox="robin@example.com",
+            from_addr=sender,
+            message_id=mid,
+        )
+        self.assertFalse(pay["uncertain"])
+        self.assertEqual(pay["source"], "received_mixed")
+        store.observe_payment(pay, f"Pay to {IBAN_FLEVO}")
+
+        ident = self._seed_mail_decision(
+            uid=802,
+            mid=mid,
+            sender=sender,
+            uncertain=pay["uncertain"],
+            changed=pay["changed"],
+            obs_ibans=[],
+            att_ibans=[],
+        )
+        actor = decisions.actor_for(ROBIN, SECRET)
+        with closing(db("dokimasia_cards")) as conn:
+            d = decision_read.detail(conn, ACL, ROBIN, ident)
+        self.assertIn("review_valid_anchor", d["choices"])
+        self.assertEqual(d["anchor_candidate"]["iban"], IBAN_FLEVO)
+        basis = review_feedback.basis(SECRET, d, "review_valid_anchor", actor=actor)
+        with closing(db("dokimasia_cards")) as conn:
+            res = decisions.answer(
+                conn, acl=ACL, principal=ROBIN, key=SECRET,
+                decision_id=ident, version=1, action="review_valid_anchor",
+                review_basis=basis,
+            )
+        self.assertEqual(res["state"], "accepted")
+        self.assertEqual(
+            self.query("SELECT mailbox, from_addr, iban FROM payment_anchors"),
+            [("robin@example.com", sender, IBAN_FLEVO)],
+        )
+
+    def test_two_pdfs_different_ibans_never_offer_anchor_and_reject_sql(self):
+        with closing(db()) as conn:
+            store = Store(conn.dsn)
+        self.addCleanup(store.close)
+        store.mailbox = "robin@example.com"
+        sender = "billing@energy-coop.example"
+        mid = "<two-pdfs-diff-803@energy-coop.example>"
+        pay = bills.payment_deviation(
+            [
+                {"iban": IBAN_FLEVO, "quoted": False, "source": "received_attachment",
+                 "attachment": {"index": 1, "sha256": "4" * 64}},
+                {"iban": IBAN_OTHER, "quoted": False, "source": "received_attachment",
+                 "attachment": {"index": 2, "sha256": "5" * 64}},
+            ],
+            [],
+            mailbox="robin@example.com",
+            from_addr=sender,
+            message_id=mid,
+        )
+        self.assertTrue(pay["uncertain"])
+        store.observe_payment(pay, "Two conflicting PDFs.")
+
+        ident = self._seed_mail_decision(
+            uid=803,
+            mid=mid,
+            sender=sender,
+            uncertain=pay["uncertain"],
+            changed=pay["changed"],
+            obs_ibans=[],
+            att_ibans=[],
+        )
+        with closing(db("dokimasia_cards")) as conn:
+            d = decision_read.detail(conn, ACL, ROBIN, ident)
+            self.assertNotIn("review_valid_anchor", d["choices"])
+            with conn, conn.cursor() as cur:
+                cur.execute(
+                    "SELECT dokimasia.portal_verify_payment_anchor(%s,%s,%s,%s)",
+                    (ident, "robin@example.com", IBAN_FLEVO, "actor-test"),
+                )
+                self.assertFalse(cur.fetchone()[0])
 
 
 if __name__ == "__main__":

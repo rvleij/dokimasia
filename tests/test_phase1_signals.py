@@ -176,7 +176,7 @@ class HiddenContentDetectionTests(unittest.TestCase):
         self.assertTrue(hc_long["hidden_text"])
         self.assertFalse(hc_long["prompt_injection"])
         sig = S.rule_signals(msg_long, authserv=AUTH_SERV, history_hits=5, hidden_content=hc_long)
-        self.assertEqual(sig["floor"], "review")
+        self.assertEqual(sig["floor"], "safe")
         self.assertFalse(sig["hard"])
         self.assertIn("hidden_html_text", sig["signal_codes"])
 
@@ -199,20 +199,22 @@ class HiddenContentDetectionTests(unittest.TestCase):
         hc_bom = F.detect_hidden_content(msg_bom)
         self.assertFalse(hc_bom["zero_width"])
 
-        # BiDi override (RLO) triggers immediately
+        # BiDi override (RLO) still raises review floor
         msg_bidi = _make_email(plain="Please open invoice_\u202efdp.exe")
         hc_bidi = F.detect_hidden_content(msg_bidi)
         self.assertTrue(hc_bidi["zero_width"])
+        self.assertTrue(hc_bidi["bidi_override"])
         sig_bidi = S.rule_signals(msg_bidi, authserv=AUTH_SERV, history_hits=5, hidden_content=hc_bidi)
         self.assertEqual(sig_bidi["floor"], "review")
         self.assertIn("hidden_html_text", sig_bidi["signal_codes"])
 
-        # >= 8 zero-width spaces triggers zero_width
+        # >= 8 zero-width spaces (non-BiDi) recorded as observation-only without solo review floor
         msg_zw = _make_email(plain="P\u200ba\u200by\u200bm\u200be\u200bn\u200bt \u200bn\u200bo\u200bw")
         hc_zw = F.detect_hidden_content(msg_zw)
         self.assertTrue(hc_zw["zero_width"])
+        self.assertFalse(hc_zw["bidi_override"])
         sig_zw = S.rule_signals(msg_zw, authserv=AUTH_SERV, history_hits=5, hidden_content=hc_zw)
-        self.assertEqual(sig_zw["floor"], "review")
+        self.assertEqual(sig_zw["floor"], "safe")
         self.assertIn("hidden_html_text", sig_zw["signal_codes"])
 
     def test_html_attachment_is_not_scanned_as_body_hidden_content(self):
@@ -776,13 +778,15 @@ class PersonalIdentityAndLookalikeSignalTests(unittest.TestCase):
         self.assertEqual(sig_gh["floor"], "review")
         self.assertFalse(sig_gh["hard"])
 
-        # Unestablished inbound_only (e.g. 2 days old) stays HARD L2 suspicious.
+        # Authenticated non-freemail inbound_only display collision is now soft L1 review
+        # (Investigator evaluates with passive domain intel; DMARC fail / freemail stay HARD).
         new_ctx = dict(gh_ctx, sender_domain_stats={
             "in_n": 4, "out_n": 0, "in_junk": 0, "established_days": 2.0, "has_mature_two_way": False,
         })
         sig_new = S.rule_signals(gh_msg, authserv=AUTH_SERV, history_hits=4, identity_ctx=new_ctx)
-        self.assertEqual(sig_new["floor"], "suspicious")
-        self.assertTrue(sig_new["hard"])
+        self.assertIn("personal_display_impersonation", sig_new["signal_codes"])
+        self.assertEqual(sig_new["floor"], "review")
+        self.assertFalse(sig_new["hard"])
 
         # DMARC fail on established inbound_only stays HARD L2 suspicious.
         gh_fail = _make_email(
@@ -880,7 +884,7 @@ class ThreadPivotStyleDriftAndAbusedSaasTests(unittest.TestCase):
             sent_to=5,
             style_drift={"drifted": True, "sample_n": 12, "summary": "sudden HTML-only + urgent tone"},
         )
-        self.assertEqual(sig["floor"], "review")
+        self.assertEqual(sig["floor"], "safe")
         self.assertFalse(sig["hard"])
         self.assertIn("sender_style_drift", sig["signal_codes"])
 

@@ -11,7 +11,12 @@ def expected(level, confidence, auth, kind, sent, org, link):
         return "keep_human", level, "elevated_phase1_level"
     if confidence < .85:
         return "keep_human", level, "insufficient_confidence"
-    if auth and sent and kind not in {"off_channel", "credentials", "personal_data"}:
+    if (
+        auth
+        and sent
+        and kind not in {"off_channel", "credentials", "personal_data"}
+        and not (link and kind in {"payment", "bill", "manual"})
+    ):
         return "soft_clear", 0, "sent_solicitation_proof"
     if kind in {"routine", "paid_service"} and auth:
         if org and "dmarc" in auth:
@@ -19,6 +24,12 @@ def expected(level, confidence, auth, kind, sent, org, link):
         return "soft_clear", 0, "ai_lowering_allowed"
     if kind == "bill" and org and len(auth) == 2 and not link:
         return "soft_clear", 0, "ai_lowering_allowed"
+    # Option B Contract 4 (grounded_ai_clear): single-cue non-Tier-1 soft flags clear;
+    # credentials, non-bill payment requests, unauthenticated bills, and external payment links stay blocked.
+    if kind in {"routine", "paid_service", "personal_data", "off_channel"}:
+        return "soft_clear", 0, "grounded_ai_clear"
+    if kind in {"bill", "manual"} and len(auth) == 2 and not link:
+        return "soft_clear", 0, "grounded_ai_clear"
     return "keep_human", level, "no_deterministic_lowering_contract"
 
 

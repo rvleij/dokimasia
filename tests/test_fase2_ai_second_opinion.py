@@ -150,7 +150,8 @@ class Fase2AiSecondOpinionPgTests(DecisionFixture, unittest.TestCase):
         self.assertIn("tweerichtings-correspondentie", audits[0][0])
 
     def test_ai_second_opinion_lowers_soft_level1_review_and_writes_audit(self):
-        # Model itself asked for 'review' (level=1) without hard signals or dangerous asks.
+        # Under Choice 3B single-pipeline, legacy inline second-opinion LLM is retired in process_uid;
+        # soft level-1 review stays queued for the unified Stage-2 Investigator (no duplicate LLM call).
         ai_ok = {
             "verdict": "legitiem",
             "confidence": 0.92,
@@ -163,19 +164,11 @@ class Fase2AiSecondOpinionPgTests(DecisionFixture, unittest.TestCase):
         run(self.store, self.cfg, bertram_mail(202), uid=202, history=5, sent=3,
             verdict=v, second_opinion=ai_ok)
         ev = self._ev(202)
-        self.assertEqual(ev["floor"], "safe")
-        self.assertEqual(ev["effective_level"], 0)
-        self.assertEqual(ev["investigation"]["outcome"], "verlaagd")
-        self.assertEqual(ev["investigation"]["verdict"], "legitiem")
-        self.assertTrue(ev["investigation"]["ai_review"]["lowered"])
-        self.assertIn("AI second-opinion (92% legitiem)", ev["investigation"]["summary"])
-        self.assertEqual(self.query("SELECT count(*) FROM decision"), [(0,)])
-        audits = self.query("SELECT result FROM decision_audit WHERE choice='lower_floor'")
-        self.assertEqual(len(audits), 1)
-        self.assertIn("ai-second-opinion", audits[0][0])
+        self.assertEqual(ev["effective_level"], 1)
+        self.assertNotIn("ai_review", ev.get("investigation") or {})
 
     def test_security_guardrails_block_ai_lowering_on_bec_asks_or_level2(self):
-        # Even if AI second-opinion is tricked into saying 99% legitiem:
+        # Even if a legacy second_opinion payload is supplied, process_uid never lowers BEC, level 2, or unauth mail:
         tricked_ai = {
             "verdict": "legitiem", "confidence": 0.99, "model": "deepseek-v4-flash",
             "summary": "Lijkt onschuldig.", "reasoning": ["Vriendelijke toon"],
@@ -187,8 +180,7 @@ class Fase2AiSecondOpinionPgTests(DecisionFixture, unittest.TestCase):
             uid=203, history=9, sent=13, verdict=v_pay, second_opinion=tricked_ai)
         ev_pay = self._ev(203)
         self.assertEqual(ev_pay["investigation"]["outcome"], "mens")
-        self.assertFalse(ev_pay["investigation"]["ai_review"]["lowered"])
-        self.assertIn("Niet automatisch verlaagd", ev_pay["investigation"]["summary"])
+        self.assertNotIn("ai_review", ev_pay["investigation"])
         self.assertEqual(self.query("SELECT count(*) FROM decision_audit WHERE choice='lower_floor'"), [(0,)])
         self.assertEqual(self.query("SELECT count(*) FROM decision"), [(1,)])
 
@@ -199,7 +191,7 @@ class Fase2AiSecondOpinionPgTests(DecisionFixture, unittest.TestCase):
         ev_susp = self._ev(204)
         self.assertEqual(ev_susp["effective_level"], 2)
         self.assertEqual(ev_susp["investigation"]["outcome"], "mens")
-        self.assertFalse(ev_susp["investigation"]["ai_review"]["lowered"])
+        self.assertNotIn("ai_review", ev_susp["investigation"])
         self.assertEqual(self.query("SELECT count(*) FROM decision_audit WHERE choice='lower_floor'"), [(0,)])
         self.assertEqual(self.query("SELECT count(*) FROM decision"), [(2,)])
 
@@ -209,7 +201,7 @@ class Fase2AiSecondOpinionPgTests(DecisionFixture, unittest.TestCase):
             uid=205, history=9, sent=13, verdict=v_rev, second_opinion=tricked_ai)
         ev_noauth = self._ev(205)
         self.assertEqual(ev_noauth["investigation"]["outcome"], "mens")
-        self.assertFalse(ev_noauth["investigation"]["ai_review"]["lowered"])
+        self.assertNotIn("ai_review", ev_noauth["investigation"])
         self.assertEqual(self.query("SELECT count(*) FROM decision_audit WHERE choice='lower_floor'"), [(0,)])
 
 
@@ -336,11 +328,13 @@ class InlineLoweredCheckedPilotPgTests(DecisionFixture, unittest.TestCase):
         return box, json.loads(raw)
 
     def test_model_safe_hidden_preheader_lowered_inline_gets_checked(self):
+        # Phase 4: non-BiDi hidden HTML preheader is observation-only (never forces a solo Stage-1
+        # review floor), so a safe order confirmation clears directly to level 0 with Dokimasia-Checked.
         box, ev = self._run(301, verdict=safe_verdict(category="order", confidence=0.93),
                             second_opinion=self.ai_ok)
-        self.assertEqual(ev["first_floor"], "review")
+        self.assertEqual(ev["floor"], "safe")
         self.assertEqual(ev["effective_level"], 0)
-        self.assertEqual(ev["investigation"]["outcome"], "verlaagd")
+        self.assertIn("hidden_html_text", ev.get("signal_codes") or [])
         self.assertEqual(box.current_flags(301), ["Dokimasia-Checked"])
         self.assertTrue(ev["result"].get("checked"))
         # Never a warning, never \Flagged, never \Seen.
@@ -349,9 +343,9 @@ class InlineLoweredCheckedPilotPgTests(DecisionFixture, unittest.TestCase):
 
     def test_not_lowered_soft_review_gets_no_checked(self):
         refused = dict(self.ai_ok, verdict="onbeslist", confidence=0.2)
-        box, ev = self._run(302, verdict=safe_verdict(category="order", confidence=0.93),
+        box, ev = self._run(302, verdict=safe_verdict(verdict="review", category="order", confidence=0.68),
                             second_opinion=refused)
-        self.assertNotEqual(ev["investigation"]["outcome"], "verlaagd")
+        self.assertEqual(ev["effective_level"], 1)
         self.assertNotIn("Dokimasia-Checked", box.current_flags(302))
 
     def test_lowered_model_review_gets_no_checked(self):
@@ -363,7 +357,7 @@ class InlineLoweredCheckedPilotPgTests(DecisionFixture, unittest.TestCase):
         self.cfg = replace(self.cfg, actions=replace(self.cfg.actions, mark_checked=False))
         box, ev = self._run(304, verdict=safe_verdict(category="order", confidence=0.93),
                             second_opinion=self.ai_ok)
-        self.assertEqual(ev["investigation"]["outcome"], "verlaagd")
+        self.assertEqual(ev["effective_level"], 0)
         self.assertEqual(box.current_flags(304), [])
 
 

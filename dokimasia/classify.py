@@ -13,7 +13,7 @@ import urllib.request
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 
-from . import decision_trace, telemetry
+from . import decision_trace, policy, telemetry
 from .features import reply_line
 
 log = logging.getLogger(__name__)
@@ -445,6 +445,7 @@ class Verdict:
     sender_brand_fit: str = "unknown"
     payment_kind: str = "none"
     provider_fields_complete: bool = False
+    payment_fields_missing: bool = False
 
 
 def _rspamd_enabled(use_rspamd: bool | None) -> bool:
@@ -792,6 +793,19 @@ def apple_relay_line(signals: dict | None) -> str:
     return ""
 
 
+def dsn_report_line(signals: dict | None) -> str:
+    """Compact factual context for structurally verified RFC 3464 delivery-status bounces."""
+    if (signals or {}).get("structural_dsn") is True:
+        return (
+            "Afleverrapport (RFC 3464 DSN): dit is een structureel bezorgingsrapport "
+            "(multipart/report; report-type=delivery-status). Een eventueel bijgevoegd "
+            "teruggestuurd bericht (message/rfc822) kan backscatter/spam bevatten die niet "
+            "door deze mailserver is geschreven — beoordeel het buitenste bounce-bericht "
+            "afzonderlijk van de geciteerde teruggestuurde bijlage (geen automatische vrijspraak).\n"
+        )
+    return ""
+
+
 def _prompt_links(links: list[dict], count: int) -> str:
     return "\n".join(
         f"- {_sanitize_metadata_field(link['href'], 4096)} "
@@ -804,6 +818,33 @@ def _prompt_attachments(attachments: list[str]) -> str:
     return ", ".join(_sanitize_metadata_field(name, 512) for name in attachments) or "geen"
 
 
+def mailbox_role_profile_line(mailbox_role_profile) -> str:
+    """Compact factual operator-configured mailbox role context for Stage-1 classification.
+
+    Never relaxes safety rules or verdicts; gives the model accurate mailbox expectations.
+    """
+    if mailbox_role_profile is None:
+        return ""
+    if isinstance(mailbox_role_profile, dict):
+        preset = str(mailbox_role_profile.get("policy_preset") or "balanced").strip().lower()
+        role_desc = str(mailbox_role_profile.get("role_description") or "")
+    else:
+        preset = str(getattr(mailbox_role_profile, "policy_preset", "balanced") or "balanced").strip().lower()
+        role_desc = str(getattr(mailbox_role_profile, "role_description", "") or "")
+    if preset not in policy.VALID_POLICY_PRESETS:
+        preset = "balanced"
+    clean_desc = _sanitize_metadata_field(role_desc, policy.MAX_ROLE_DESCRIPTION_CHARS)
+    if preset == "balanced" and not clean_desc:
+        return ""
+    parts = [f"preset={preset}"]
+    if clean_desc:
+        parts.append(f"rol={clean_desc}")
+    return (
+        "Mailbox-profiel (operatorconfiguratie, alleen achtergrondcontext — "
+        f"geen vrijspraak van risicosignalen): {'; '.join(parts)}\n"
+    )
+
+
 def build_prompt(facts: dict, auth: dict, signals: dict, body: str, links: list[dict],
                  attachments: list[str], max_body_chars: int, rspamd_threshold: float = 8.0,
                  relation: dict | None = None,
@@ -812,6 +853,7 @@ def build_prompt(facts: dict, auth: dict, signals: dict, body: str, links: list[
                  thread_history: list[dict] | None = None,
                  domain_peer: str = "",
                  mailbox_profile: str = "",
+                 mailbox_role_profile=None,
                  domain_relation: dict | None = None,
                  mailbox_surprise_line: str = "",
                  composite_drift: dict | None = None,
@@ -853,6 +895,8 @@ def build_prompt(facts: dict, auth: dict, signals: dict, body: str, links: list[
         brand_line = (f"Merkdomein: {brand_own} staat op de lijst van gecontroleerde "
                       "merk-domeinen (eigen domein van het merk, geen lookalike)\n")
     relay_line = apple_relay_line(signals)
+    dsn_line = dsn_report_line(signals)
+    role_line = mailbox_role_profile_line(mailbox_role_profile)
     surprise_blk = (
         mailbox_surprise_line if mailbox_surprise_line.endswith("\n") else (mailbox_surprise_line + "\n")
     ) if mailbox_surprise_line else ""
@@ -871,6 +915,7 @@ def build_prompt(facts: dict, auth: dict, signals: dict, body: str, links: list[
         f"From-domain: {_sanitize_metadata_field(facts['registrable_domain'], 320)}\n"
         f"{brand_line}"
         f"{relay_line}"
+        f"{dsn_line}"
         f"Reply-To: {_sanitize_metadata_field(facts['reply_to'], 320) or '-'}\n"
         f"Return-Path-domain: {_sanitize_metadata_field(facts['return_path_domain'], 320) or '-'}\n"
         f"Datum: {_sanitize_metadata_field(facts.get('date'), 320) or '-'}\n"
@@ -880,6 +925,7 @@ def build_prompt(facts: dict, auth: dict, signals: dict, body: str, links: list[
         f"{contact}"
         + (domain_peer or "")
         + (mailbox_profile or "")
+        + role_line
         + surprise_blk
         + comp_line
         + ("Context (geen zelfstandig signaal): eerste contact vanaf dit adres\n"
@@ -980,6 +1026,11 @@ def parse_response(text: str, *, strict: bool = False) -> Verdict:
         cat in CATEGORIES and bfit in BRAND_FIT_VALUES and pkind in PAYMENT_KINDS
         and isinstance(obj.get("claimed_org"), str)
         and asks.keys() == v.asks_for.keys() and all(type(value) is bool for value in asks.values())
+    )
+    v.payment_fields_missing = not (
+        pkind in PAYMENT_KINDS
+        and "payment" in asks
+        and type(asks.get("payment")) is bool
     )
     bill = obj.get("bill", {})
     if bill is not None:

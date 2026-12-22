@@ -48,6 +48,8 @@ SIGNAL_LABELS = {
     'ocr_lookalike_domain': 'Lookalike-domein in afbeelding (OCR)',
     'ocr_link_host': 'Externe link in afbeelding (OCR)',
     'ai_brand_domain_mismatch': 'AI merk-/domeinmismatch',
+    'lookalike_domain_soft': 'Mogelijke domeingelijkenis (controle nodig)',
+    'opaque_click_wrapper': 'Ondoorzichtige clicktracker op eigen link (controle nodig)',
 }
 
 FEED_LABELS = {
@@ -1118,31 +1120,73 @@ def learning(
         if pager:
             content.append(f'<nav class="pager" aria-label="{escape(i18n.t("portal.learning.pager_aria"))}">' + ''.join(pager) + '</nav>')
 
-    # Group 3 (#approvals): Verified payment anchors, Approved link hosts & Approved sister domains
+    # Group 3 (#approvals): Payment anchors, Approved link hosts & Approved sister domains
     content.append(f'<h2 class="section-group-head" id="approvals">{escape(i18n.t("portal.learning.group.approvals"))}</h2>')
+
+    writable_set = {str(m).strip().lower() for m in (writable_mailboxes or ()) if m}
+    can_revoke_any = bool(csrf_token and writable_set)
 
     anchors = data.get('payment_anchors') or []
     from . import bills as _bills
     if anchors:
         a_rows = []
         for a in anchors:
-            v_ts = a.get('verified_at')
+            t_state = _bills.anchor_trust_state(a)
+            state_tone = {'verified': 'ok', 'observed': 'warn', 'revoked': 'risk'}.get(t_state, 'info')
+            state_badge = dp._badge(i18n.t(f'portal.learning.anchor_state.{t_state}'), state_tone)
+            v_ts = a.get('revoked_at') if t_state == 'revoked' and a.get('revoked_at') else a.get('verified_at')
             v_str = dp.stamp(datetime.fromtimestamp(float(v_ts), timezone.utc)) if v_ts else '—'
+            prov_raw = (
+                str(a.get('revoked_by') or a.get('verified_by') or '-')
+                if t_state == 'revoked' else str(a.get('verified_by') or '-')
+            )
+            action_cell = ''
+            if can_revoke_any:
+                mb_l = str(a.get('mailbox') or '').strip().lower()
+                if csrf_token and mb_l in writable_set and a.get('from_addr') and a.get('iban'):
+                    sel_input = f'<input type="hidden" name="selected" value="{escape(selected)}">' if selected else ''
+                    base_hidden = (
+                        f'<input type="hidden" name="csrf" value="{escape(csrf_token, quote=True)}">'
+                        f'<input type="hidden" name="mailbox" value="{escape(mb_l, quote=True)}">'
+                        f'<input type="hidden" name="from_addr" value="{escape(str(a["from_addr"]), quote=True)}">'
+                        f'<input type="hidden" name="iban" value="{escape(str(a["iban"]), quote=True)}">'
+                        f'{sel_input}'
+                    )
+                    btns = []
+                    if t_state != 'verified':
+                        btns.append(
+                            '<form method="post" action="/payment-anchors/manage">'
+                            f'{base_hidden}<input type="hidden" name="action" value="verify">'
+                            f'<button class="btn-sm btn-ok" type="submit">{escape(i18n.t("portal.learning.verify_btn"))}</button></form>'
+                        )
+                    if t_state != 'revoked':
+                        btns.append(
+                            '<form method="post" action="/payment-anchors/manage">'
+                            f'{base_hidden}<input type="hidden" name="action" value="revoke">'
+                            f'<button class="btn-sm btn-risk" type="submit">{escape(i18n.t("portal.learning.revoke_btn"))}</button></form>'
+                        )
+                    action_cell = f'<td><div class="receipt-actions">{"".join(btns)}</div></td>'
+                else:
+                    action_cell = '<td>—</td>'
             a_rows.append(
                 f'<tr><td><bdi><strong>{escape(a.get("from_addr") or "-")}</strong></bdi><br>'
                 f'<small>{dp.label(a["mailbox"])}</small></td>'
                 f'<td><code>{escape(_bills.format_iban(a.get("iban") or ""))}</code></td>'
-                f'<td>{escape(str(a.get("verified_by") or "-"))}</td>'
-                f'<td>{v_str}</td></tr>'
+                f'<td>{state_badge}</td>'
+                f'<td>{escape(prov_raw)}</td>'
+                f'<td>{v_str}</td>{action_cell}</tr>'
             )
+        action_th = f'<th>{escape(i18n.t("portal.learning.col.action"))}</th>' if can_revoke_any else ''
         content.append(
             f'<section class="panel"><h3>{escape(i18n.t("portal.learning.anchors_heading"))}</h3>'
             f'<p class="muted">{escape(i18n.t("portal.learning.anchors_note"))}</p>'
             '<div class="table-wrap"><table><thead><tr>'
             f'<th>{escape(i18n.t("portal.learning.col.sender"))}</th>'
             f'<th>{escape(i18n.t("portal.learning.col.iban"))}</th>'
+            f'<th>{escape(i18n.t("portal.learning.col.status"))}</th>'
             f'<th>{escape(i18n.t("portal.learning.col.verified_by"))}</th>'
             f'<th>{escape(i18n.t("portal.learning.col.verified_at"))}</th>'
+            f'{action_th}'
             '</tr></thead><tbody>' + ''.join(a_rows) + '</tbody></table></div></section>'
         )
     else:
@@ -1150,9 +1194,6 @@ def learning(
             f'<section class="panel"><h3>{escape(i18n.t("portal.learning.anchors_heading"))}</h3>'
             f'<p class="muted">{escape(i18n.t("portal.learning.anchors_empty"))}</p></section>'
         )
-
-    writable_set = {str(m).strip().lower() for m in (writable_mailboxes or ()) if m}
-    can_revoke_any = bool(csrf_token and writable_set)
 
     def _fmt_dt(val) -> str:
         if isinstance(val, datetime):
@@ -1805,7 +1846,7 @@ def statistics(data: dict, labels, selected: str) -> str:
 
 
 _INVESTIGATOR_NOTICES = frozenset({
-    'anchored', 'dismissed', 'flagged', 'already_resolved', 'not_found', 'invalid_iban',
+    'anchored', 'dismissed', 'flagged', 'revoked', 'already_resolved', 'not_found', 'invalid_iban',
 })
 
 
@@ -1931,7 +1972,8 @@ def _render_iban_receipts_panels(
         iban_fmt = _bills.format_iban(rec.get('iban') or '')
         sender = rec.get('from_addr') or '-'
         dom = rec.get('verified_domain') or ''
-        url_html = _safe_https_link(rec.get('verified_url'), dom or str(rec.get('verified_url') or ''))
+        src = str(rec.get('receipt_source') or 'website_verified').strip().lower()
+        is_observed = src == 'observed_context'
         when_html = dp.stamp(rec['created_at']) if rec.get('created_at') else ''
         rec_mbox = str(rec.get('mailbox') or '').strip().lower()
         can_act = writable and bool(csrf_token) and (writable_set is None or rec_mbox in writable_set)
@@ -1939,27 +1981,51 @@ def _render_iban_receipts_panels(
         if can_act:
             tok_esc = escape(csrf_token, quote=True)
             form_action = f'/iban-receipts/{rid}'
-            actions_html = (
-                '<div class="receipt-actions">'
-                f'<form method="post" action="{form_action}">'
-                f'<input type="hidden" name="csrf" value="{tok_esc}">'
-                '<input type="hidden" name="action" value="anchor">'
-                f'<button type="submit" class="btn-sm btn-ok">{escape(i18n.t("portal.investigated.btn.anchor"))}</button></form>'
-                f'<form method="post" action="{form_action}">'
-                f'<input type="hidden" name="csrf" value="{tok_esc}">'
-                '<input type="hidden" name="action" value="dismiss">'
-                f'<button type="submit" class="btn-sm">{escape(i18n.t("portal.investigated.btn.dismiss"))}</button></form>'
-                f'<form method="post" action="{form_action}">'
-                f'<input type="hidden" name="csrf" value="{tok_esc}">'
-                '<input type="hidden" name="action" value="flag">'
-                f'<button type="submit" class="btn-sm btn-risk">{escape(i18n.t("portal.investigated.btn.flag"))}</button></form>'
-                '</div>'
-            )
+            if is_observed:
+                actions_html = (
+                    '<div class="receipt-actions">'
+                    f'<form method="post" action="{form_action}">'
+                    f'<input type="hidden" name="csrf" value="{tok_esc}">'
+                    '<input type="hidden" name="action" value="anchor">'
+                    f'<button type="submit" class="btn-sm btn-ok">{escape(i18n.t("portal.investigated.btn.verify_observed"))}</button></form>'
+                    f'<form method="post" action="{form_action}">'
+                    f'<input type="hidden" name="csrf" value="{tok_esc}">'
+                    '<input type="hidden" name="action" value="revoke">'
+                    f'<button type="submit" class="btn-sm btn-risk">{escape(i18n.t("portal.investigated.btn.revoke"))}</button></form>'
+                    f'<form method="post" action="{form_action}">'
+                    f'<input type="hidden" name="csrf" value="{tok_esc}">'
+                    '<input type="hidden" name="action" value="dismiss">'
+                    f'<button type="submit" class="btn-sm">{escape(i18n.t("portal.investigated.btn.dismiss"))}</button></form>'
+                    '</div>'
+                )
+            else:
+                actions_html = (
+                    '<div class="receipt-actions">'
+                    f'<form method="post" action="{form_action}">'
+                    f'<input type="hidden" name="csrf" value="{tok_esc}">'
+                    '<input type="hidden" name="action" value="anchor">'
+                    f'<button type="submit" class="btn-sm btn-ok">{escape(i18n.t("portal.investigated.btn.anchor"))}</button></form>'
+                    f'<form method="post" action="{form_action}">'
+                    f'<input type="hidden" name="csrf" value="{tok_esc}">'
+                    '<input type="hidden" name="action" value="dismiss">'
+                    f'<button type="submit" class="btn-sm">{escape(i18n.t("portal.investigated.btn.dismiss"))}</button></form>'
+                    f'<form method="post" action="{form_action}">'
+                    f'<input type="hidden" name="csrf" value="{tok_esc}">'
+                    '<input type="hidden" name="action" value="flag">'
+                    f'<button type="submit" class="btn-sm btn-risk">{escape(i18n.t("portal.investigated.btn.flag"))}</button></form>'
+                    '</div>'
+                )
+        if is_observed:
+            src_badge = dp._badge(i18n.t('portal.investigated.receipt_source.observed'), 'warn')
+            sub_html = f'{src_badge} <span>{escape(i18n.t("portal.investigated.source_observed_note"))}</span>'
+        else:
+            url_html = _safe_https_link(rec.get('verified_url'), dom or str(rec.get('verified_url') or ''))
+            sub_html = f'<span>{escape(i18n.t("portal.investigated.source_label"))}: {url_html}</span>'
         receipt_items.append(
             '<li><div class="row">'
             f'<span><code><strong>{escape(iban_fmt)}</strong></code> · <bdi><strong>{escape(sender)}</strong></bdi></span>'
             f'<span class="row-meta">{dp.label(rec["mailbox"])}' + (f' · {when_html}' if when_html else '') + '</span>'
-            f'<div class="row-sub"><span>{escape(i18n.t("portal.investigated.source_label"))}: {url_html}</span></div>'
+            f'<div class="row-sub">{sub_html}</div>'
             f'{actions_html}'
             '</div></li>'
         )

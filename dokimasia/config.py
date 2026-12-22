@@ -7,12 +7,20 @@ itself stays shareable and the secret lives in exactly one place.
 from __future__ import annotations
 
 import dataclasses
+import logging
 import math
 import os
 import pathlib
+import re
 import tomllib
+import unicodedata
 
-from .policy import DEFAULT_QUARANTINE_FOLDER, KNOWN_QUARANTINE_FOLDERS
+from .policy import (
+    DEFAULT_QUARANTINE_FOLDER,
+    KNOWN_QUARANTINE_FOLDERS,
+    MAX_ROLE_DESCRIPTION_CHARS,
+    VALID_POLICY_PRESETS,
+)
 
 MODES = ("dark", "flag_only", "move")
 VALID_REASONING_EFFORTS = ("", "none", "minimal", "low", "medium", "high", "xhigh", "max")
@@ -313,6 +321,19 @@ class DetectionPacksCfg:
 
 
 @dataclasses.dataclass(frozen=True)
+class MailboxProfileCfg:
+    """Optional operator-configured mailbox role context (`[mailbox_profile]`).
+
+    Provides background context to Stage-1 and Stage-2 AI and selects an optional
+    policy preset (`strict_personal`, `balanced`, `business_ap`, `inbound_support`).
+    Never relaxes Tier-1 safety invariants or compound risk vetoes.
+    """
+
+    role_description: str = ""
+    policy_preset: str = "balanced"
+
+
+@dataclasses.dataclass(frozen=True)
 class Config:
     imap: ImapCfg
     folders: FoldersCfg
@@ -331,6 +352,7 @@ class Config:
     web_search: WebSearchCfg = dataclasses.field(default_factory=WebSearchCfg)
     a2a_agents: tuple[A2AAgentCfg, ...] = ()
     detection_packs: DetectionPacksCfg = dataclasses.field(default_factory=DetectionPacksCfg)
+    mailbox_profile: MailboxProfileCfg = dataclasses.field(default_factory=MailboxProfileCfg)
 
 
 
@@ -435,6 +457,79 @@ def load_config(path: str | pathlib.Path) -> Config:
         web_search=_web_search(data.get("web_search")),
         a2a_agents=_a2a_agents(data.get("a2a")),
         detection_packs=_detection_packs(data.get("detection_packs")),
+        mailbox_profile=_mailbox_profile(data.get("mailbox_profile")),
+    )
+
+
+_MAX_ROLE_SCAN_CHARS = 65536
+_ROLE_DELIM_RE = re.compile(
+    r"\[\s*/?\s*(?:metadata|links|gemeten\s+feiten|fase\s+1\s+aanleiding|"
+    r"mailtekst[^\n\]]*|ocr-bijlage[^\n\]]*|ocr_excerpt|"
+    r"phase_1_dossier|untrusted_email_content)\s*\]"
+    r"|\[\s*/?\s*(?:mailtekst|ocr-bijlage|phase_1_dossier|untrusted_email_content)\b"
+    r"|<\s*/?\s*(?:mail|untrusted_[^\n>]*)\s*>"
+    r"|<\s*/?\s*untrusted_\w*",
+    re.IGNORECASE,
+)
+
+
+def _strip_role_delimiters(text: str) -> str:
+    """Strip prompt framing tags until a bounded fixed point (replacing brackets if still changing)."""
+    stripped = text
+    if "[" not in stripped and "<" not in stripped:
+        return stripped
+    for _ in range(12):
+        updated = _ROLE_DELIM_RE.sub("", stripped)
+        if updated == stripped:
+            return stripped
+        stripped = updated
+    return stripped.replace("[", "(").replace("<", "(")
+
+
+def _sanitize_role_description(raw: str) -> str:
+    """Normalize a single-line operator role description and strip Unicode Cf/Cc + framing tags."""
+    bounded = str(raw or "")[:_MAX_ROLE_SCAN_CHARS]
+    chars: list[str] = []
+    for ch in bounded:
+        if ch in ("\r", "\n", "\t"):
+            chars.append(" ")
+        elif unicodedata.category(ch) in ("Cc", "Cf"):
+            continue
+        else:
+            chars.append(ch)
+    cleaned = " ".join("".join(chars).split())
+    cleaned = _strip_role_delimiters(cleaned)
+    cleaned = " ".join(cleaned.split())[:MAX_ROLE_DESCRIPTION_CHARS]
+    cleaned = _strip_role_delimiters(cleaned)
+    return " ".join(cleaned.split()).strip()
+
+
+def _mailbox_profile(raw: object) -> MailboxProfileCfg:
+    if not raw:
+        return MailboxProfileCfg()
+    if not isinstance(raw, dict):
+        raise ValueError("[mailbox_profile] must be a TOML table")
+    for forbidden in ("api_key", "token", "secret", "password"):
+        if forbidden in raw:
+            raise ValueError(f"[mailbox_profile].{forbidden} is forbidden")
+    allowed = {"role_description", "policy_preset"}
+    unknown = sorted(set(raw.keys()) - allowed)
+    if unknown:
+        raise ValueError(f"[mailbox_profile] contains unknown key(s): {', '.join(unknown)}")
+    preset_raw = raw.get("policy_preset", "balanced")
+    if not isinstance(preset_raw, str):
+        raise ValueError("[mailbox_profile].policy_preset must be a string")
+    preset = preset_raw.strip().lower() or "balanced"
+    if preset not in VALID_POLICY_PRESETS:
+        raise ValueError(
+            f"[mailbox_profile].policy_preset must be one of {VALID_POLICY_PRESETS}, got {preset!r}"
+        )
+    desc_raw = raw.get("role_description", "")
+    if not isinstance(desc_raw, str):
+        raise ValueError("[mailbox_profile].role_description must be a string")
+    return MailboxProfileCfg(
+        role_description=_sanitize_role_description(desc_raw),
+        policy_preset=preset,
     )
 
 
@@ -817,8 +912,14 @@ def _escalation(raw: dict) -> EscalationCfg:
     """
     hook = _external_hook(raw.get("external_hook"))
     rep_path = hook.reputation_path or str(raw.get("reputation_path", "")).strip()
+    esc_enabled = bool(raw.get("enabled", False))
+    if esc_enabled or hook.enabled:
+        logging.getLogger(__name__).warning(
+            "[escalation] legacy Tier-3 escalation / external_hook is deprecated and ignored at runtime; "
+            "Dokimasia now uses the unified Stage-2 Investigator pipeline."
+        )
     return EscalationCfg(
-        enabled=bool(raw.get("enabled", False)),
+        enabled=esc_enabled,
         first_name=str(raw.get("first_name", "")).strip(),
         employers=tuple(str(e) for e in (raw.get("employers") or ()) if str(e).strip()),
         reputation_path=rep_path,
