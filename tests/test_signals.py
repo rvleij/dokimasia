@@ -780,6 +780,7 @@ class NoBaselineByteIdentityTest(unittest.TestCase):
                 expected["auth"]["dmarc"] = "none"
             # Presentation/classification metadata additions aren't part of the frozen detector contract.
             self.assertIsInstance(out.pop('signal_codes'), list, name)
+            self.assertIsInstance(out['auth'].pop('dkim_aligned'), bool, name)
             self.assertIsInstance(out['facts'].pop('subject'), str, name)
             out = {k: v for k, v in out.items() if k not in (
                 'raises', 'relation_kind', 'link_mismatch_hosts',

@@ -263,6 +263,41 @@ def _aligned_dmarc(from_addr: str, clause: str, *, require_header_from: bool) ->
     return bool(sender and sender == psl_domain(domain))
 
 
+def _aligned_dkim_clause(from_addr: str, clause: str) -> bool:
+    """Return True when a DKIM-pass clause cryptographically aligns with From's registrable domain."""
+    from_domain = (from_addr or "").rpartition("@")[2].strip().rstrip(".").lower()
+    if not from_domain:
+        return False
+    d_vals = re.findall(r"(?:^|\s)header\.d\s*=\s*([^\s]*)", clause, re.I | re.ASCII)
+    i_vals = re.findall(r"(?:^|\s)header\.i\s*=\s*([^\s]*)", clause, re.I | re.ASCII)
+    if len(d_vals) > 1 or len(i_vals) > 1:
+        return False
+    if len(d_vals) == 1:
+        dom = d_vals[0].lower().rstrip(".")
+        if not dom:
+            return False
+        if len(i_vals) == 1:
+            if "@" not in i_vals[0]:
+                return False
+            i_dom = i_vals[0].rsplit("@", 1)[1].lower().rstrip(".")
+            if not i_dom or not (i_dom == dom or i_dom.endswith("." + dom)):
+                return False
+    elif len(i_vals) == 1:
+        if "@" not in i_vals[0]:
+            return False
+        dom = i_vals[0].rsplit("@", 1)[1].lower().rstrip(".")
+        if not dom:
+            return False
+    else:
+        return False
+    if is_apple_private_relay(from_domain):
+        return dom in (APPLE_PRIVATE_RELAY_DOMAIN, "appleid.com")
+    # Include private suffixes so unrelated multi-tenant subdomains cannot spoof alignment.
+    from .public_suffix import registrable_domain as psl_domain
+    sender = psl_domain(from_domain)
+    return bool(sender and sender == psl_domain(dom))
+
+
 @dataclass(frozen=True, repr=False)
 class AuthResults:
     """Transient edge evidence. Never persist the sender or the DKIM properties."""
@@ -275,6 +310,7 @@ class AuthResults:
     dkim: str
     dmarc: str
     dkim_passes: tuple[str, ...]
+    dkim_aligned: bool = False
 
 
 def trusted_auth_results(msg: EmailMessage, authserv_id: str, *, require_header_from=False) -> AuthResults:
@@ -316,9 +352,16 @@ def trusted_auth_results(msg: EmailMessage, authserv_id: str, *, require_header_
         identities = re.findall(r"(?:^|\s)smtp\.auth=([^\s]*)", submissions[0].lower())
         if len(identities) == 1 and re.fullmatch(r"[^@\s]+@[^@\s]+", identities[0]):
             submitted_as = identities[0]
+    dkim_aligned = bool(
+        stamp == "matched"
+        and not duplicate
+        and results.get("dkim") == "pass"
+        and from_addr
+        and any(_aligned_dkim_clause(from_addr, clause) for clause in dkim_passes)
+    )
     return AuthResults(stamp, duplicate, bool(repeated & {"spf", "dkim", "dmarc"}),
                        from_addr, submitted_as, results.get("spf", "none"), results.get("dkim", "none"),
-                       results.get("dmarc", "none"), tuple(dkim_passes))
+                       results.get("dmarc", "none"), tuple(dkim_passes), dkim_aligned)
 
 
 def verified_apple_private_relay(msg: EmailMessage, authserv_id: str) -> bool:
@@ -332,7 +375,7 @@ def verified_single_from_dmarc_pass(msg, authserv_id: str, *, require_header_fro
     return trusted_auth_results(msg, authserv_id, require_header_from=require_header_from).dmarc == "pass"
 
 
-def auth_diagnostics(msg: EmailMessage, authserv_id: str, auth: dict) -> dict[str, str]:
+def auth_diagnostics(msg: EmailMessage, authserv_id: str, auth: dict) -> dict[str, object]:
     """Return only finite states, never header contents, identities or server names."""
     stamp, _, _ = _trusted_stamp(msg, authserv_id)
 
@@ -340,7 +383,12 @@ def auth_diagnostics(msg: EmailMessage, authserv_id: str, auth: dict) -> dict[st
         value = auth.get(method, "none") if stamp == "matched" else "none"
         return value if value in ("pass", "fail", "none", "temperror", "permerror") else "other"
 
-    return {"auth_stamp": stamp, "dkim_state": state("dkim"), "dmarc_state": state("dmarc")}
+    return {
+        "auth_stamp": stamp,
+        "dkim_state": state("dkim"),
+        "dmarc_state": state("dmarc"),
+        "dkim_aligned": bool(auth.get("dkim_aligned")) if stamp == "matched" else False,
+    }
 
 
 def reply_line(in_n: int, out_n: int, relation: dict | None) -> str:
@@ -543,6 +591,7 @@ def auth_summary(msg: EmailMessage, authserv_id: str, own_domain: str = "") -> d
     own = (own_domain or "").strip().lower()
     edge = trusted_auth_results(msg, authserv_id)
     out = {"spf": edge.spf, "dkim": edge.dkim, "dmarc": edge.dmarc,
+           "dkim_aligned": edge.dkim_aligned,
            "stamped": edge.stamp == "matched", "authserv": authserv_id,
            "submitted_as": edge.submitted_as,
            "local_submission": (_in_domain(edge.submitted_as, own) and _in_domain(edge.from_addr, own)),

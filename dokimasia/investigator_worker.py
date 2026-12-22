@@ -36,7 +36,7 @@ from typing import Any
 
 from psycopg2.extras import Json, RealDictCursor
 
-from . import actions, bills, clawback, decision_trace, features, imap_context, investigator, pipeline_metrics, policy, telemetry
+from . import actions, attachment_channel, bills, clawback, decision_trace, features, imap_context, investigator, pipeline_metrics, policy, telemetry
 from . import investigation_evidence as evidence
 from .classify import Verdict
 from .imap_client import Mailbox
@@ -213,7 +213,14 @@ def build_job_payload(
             if isinstance(a, dict) or (isinstance(a, str) and "".join(a.split()).upper() in accounts_by_iban)
         ],
         "attachment_coverage": [
-            {"status": str(r.get("status") or "")}
+            {
+                "status": str(r.get("status") or ""),
+                **(
+                    {"mime_bucket": str(r.get("mime_bucket"))}
+                    if r.get("mime_bucket") in attachment_channel.UNSUPPORTED_BUCKETS
+                    else {}
+                ),
+            }
             for r in (pay.get("attachment_coverage") or ())[:evidence.PAYMENT_LIMIT]
             if isinstance(r, dict)
         ],
@@ -2790,14 +2797,15 @@ def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
                 checked_detail = f"checked_imap_error:{type(exc).__name__}"
                 effects.append("imap_error")
         elif (
-            phase1_level >= 2
+            phase1_level >= 1
             and not hold_alert
             and getattr(cfg.actions, "mode", "dark") != "dark"
             and not catchup_observe_only
             and box is not None
         ):
-            # When Stage 1 immediately placed an owned orange warning (level 2, not held)
-            # and Stage 2 cleared it, remove only the Dokimasia-owned warning without setting Checked.
+            # When Stage 1 immediately placed an owned warning (level 1 under pilot or level 2
+            # model-only suspicious, not held) and Stage 2 cleared it, remove only the
+            # Dokimasia-owned warning without setting Checked.
             try:
                 block = _profile_imap_blocked_reason(db, mailbox, cfg, from_addr, expected_mid)
                 if block:

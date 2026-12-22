@@ -1104,7 +1104,7 @@ def _deep_investigate(
     # escalated. It cannot supply positive evidence for automatic clearing.
     complete = (
         digest and digest == ev.get("delivery_sha256")
-        and meta.get("auth") == evidence.safe_auth(auth)
+        and evidence.auth_matches(meta.get("auth"), evidence.safe_auth(auth))
         and meta.get("inspection_incomplete") is False
         and meta.get("bill_has_iban") is False
         and type(meta.get("has_invoice_data")) is bool

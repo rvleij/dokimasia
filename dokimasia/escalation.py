@@ -44,7 +44,7 @@ from .baseline import DORMANT_DAYS, human_trusted, own_domain_status, raising_de
 from .classify import CATEGORIES
 from .features import _words, bulk_reason
 from .signals import DEV_TEXTS
-from . import decision_trace as trace, policy
+from . import attachment_channel, bills, decision_trace as trace, policy
 
 
 def _clean_claimed_org(verdict) -> str:
@@ -290,13 +290,10 @@ def routine_established_payment(*, signals: dict, verdict, payment: dict | None,
             or getattr(verdict, "category", None) != "bill"):
         return False
 
+    pay = payment if payment is not None else (signals.get("payment") or {})
     auth = signals.get("auth") or {}
-    auth_strong = bool(
-        (auth.get("dkim") == "pass" and auth.get("dmarc") == "pass")
-        or auth.get("local_submission")
-        or auth.get("local_mta_injected")
-    )
-    if not auth_strong:
+    verified_match = bills.verified_anchor_matches_payment(verdict, pay)
+    if not bills.payment_auth_satisfied(auth, verified_anchor_match=verified_match):
         return False
 
     if (signals.get("hard") or signals.get("hard_hits")
@@ -308,14 +305,10 @@ def routine_established_payment(*, signals: dict, verdict, payment: dict | None,
     if any(asks.get(k) for k in ("credentials", "personal_data", "off_channel")):
         return False
 
-    pay = payment if payment is not None else (signals.get("payment") or {})
     if pay.get("changed") or pay.get("uncertain"):
         return False
 
-    if any(
-        isinstance(r, dict) and r.get("status") != "ok"
-        for r in (pay.get("attachment_coverage") or ())
-    ):
+    if attachment_channel.has_blocking_coverage_gap(pay.get("attachment_coverage")):
         return False
 
     accounts = pay.get("accounts") or []
@@ -431,10 +424,7 @@ def routine_newsletter_paid_service(*, signals: dict, verdict,
             or pay.get("accounts") or pay.get("unknown_accounts")):
         return False
 
-    if any(
-        isinstance(r, dict) and r.get("status") != "ok"
-        for r in (pay.get("attachment_coverage") or ())
-    ):
+    if attachment_channel.has_blocking_coverage_gap(pay.get("attachment_coverage")):
         return False
 
     from .baseline import is_shared_sender_domain

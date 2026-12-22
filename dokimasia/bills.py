@@ -4,6 +4,8 @@ from __future__ import annotations
 import re
 from datetime import date
 
+from . import attachment_channel
+
 AMOUNT = re.compile(r"(\d{1,6})[.,](\d{2})")
 ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
@@ -77,6 +79,44 @@ def anchor_trust_state(row: object) -> str:
     return "verified"
 
 
+def verified_anchor_matches_payment(verdict, payment: dict | None) -> bool:
+    """True when >=1 extracted account matches a verified anchor with zero changes/uncertainties."""
+    if not isinstance(payment, dict):
+        return False
+    if payment.get("changed") or payment.get("uncertain") or payment.get("revoked_match"):
+        return False
+    if payment.get("anchor_status") != "verified" or payment.get("unknown_accounts"):
+        return False
+    anchors = {_norm_iban(a) for a in (payment.get("anchors") or ()) if a}
+    accounts = payment.get("accounts") or ()
+    account_ibans = {_norm_iban(a.get("iban")) for a in accounts if isinstance(a, dict) and a.get("iban")}
+    if not anchors or not account_ibans or not account_ibans.issubset(anchors):
+        return False
+    bill = getattr(verdict, "bill", None) if verdict is not None else None
+    bill_iban = _norm_iban(bill.get("iban")) if isinstance(bill, dict) else ""
+    if bill_iban and bill_iban not in anchors:
+        return False
+    return True
+
+
+def payment_auth_satisfied(auth: dict | None, *, verified_anchor_match: bool = False) -> bool:
+    """Strict DKIM+DMARC pass (or local submission) by default; aligned DKIM + non-fail DMARC
+    is additionally accepted ONLY when the message matches a human-verified payment anchor."""
+    a = auth if isinstance(auth, dict) else {}
+    if a.get("local_submission") or a.get("local_mta_injected"):
+        return True
+    if a.get("dkim") == "pass" and a.get("dmarc") == "pass":
+        return True
+    if (
+        verified_anchor_match is True
+        and a.get("dkim") == "pass"
+        and a.get("dkim_aligned") is True
+        and a.get("dmarc") != "fail"
+    ):
+        return True
+    return False
+
+
 def is_passive_iban(verdict, payment: dict | None = None) -> bool:
     """True when a single unquoted body IBAN appears in a non-bill, non-payment-ask message.
 
@@ -91,7 +131,7 @@ def is_passive_iban(verdict, payment: dict | None = None) -> bool:
         return False
     if payment.get("changed") or payment.get("uncertain") or payment.get("body_truncated"):
         return False
-    if any(isinstance(r, dict) and r.get("status") != "ok" for r in (payment.get("attachment_coverage") or ())):
+    if attachment_channel.has_blocking_coverage_gap(payment.get("attachment_coverage")):
         return False
     if (
         payment.get("anchors")

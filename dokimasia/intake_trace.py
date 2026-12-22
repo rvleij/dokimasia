@@ -80,7 +80,7 @@ def payment_anchor(payment):
 
 
 def attachment_coverage(coverage, findings):
-    from . import decision_trace as trace
+    from . import attachment_channel, decision_trace as trace
     if not trace.enabled():
         return
     statuses = {row.get("status") for row in coverage}
@@ -89,7 +89,7 @@ def attachment_coverage(coverage, findings):
         trace.check("attachment_coverage", "error", "inspection_failed")
     elif statuses == {"disabled"}:
         trace.check("attachment_coverage", "skipped", "disabled")
-    elif statuses - {"ok"} or findings.get("budget_exceeded"):
+    elif attachment_channel.has_blocking_coverage_gap(coverage) or findings.get("budget_exceeded"):
         trace.check("attachment_coverage", "insufficient_evidence", "inspection_incomplete")
     elif coverage or findings.get("ocr_used"):
         trace.check("attachment_coverage", "no_match", "inspection_complete")

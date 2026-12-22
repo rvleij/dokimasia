@@ -31,7 +31,7 @@ from dokimasia import (
     flag_investigation as investigation,
     virustotal,
 )
-from dokimasia.card_server import CardHTTPServer, P0_ORIGIN
+from dokimasia.card_server import CardHTTPServer
 from dokimasia.decision_access import ForwardAuthProvider
 from dokimasia.store import Store, migrate_schema
 from tests.gap_fixtures import config, run
@@ -407,6 +407,97 @@ class PaymentFalsePositivesEndToEndPgTests(DecisionFixture, unittest.TestCase):
         ev_t = self._ev(18067)
         self.assertEqual(ev_t["effective_level"], 0)
         self.assertNotIn("thread_previously_flagged", ev_t.get("signal_codes") or [])
+
+    def test_e2e_dmarc_none_aligned_dkim_benign_xml_manual_anchor_then_routine_repeat_and_bec_swap(self):
+        now = datetime.now(timezone.utc)
+        self.query(
+            "INSERT INTO contact(mailbox,addr,dom,kind,kind_source,first_seen,last_seen,in_n,out_n,in_junk) "
+            "VALUES('robin@example.com','billing@aligned-vendor.nl','aligned-vendor.nl','organisatie','model',%s,%s,6,0,0)",
+            (now, now),
+        )
+        auth_aligned = "spf=pass; dkim=pass header.d=aligned-vendor.nl; dmarc=none"
+        benign_att_cov = [{"status": "ok"}, {"status": "unsupported", "mime_bucket": "other"}]
+        v_bill = _verdict(
+            verdict="safe", confidence=0.95, category="bill",
+            asks_for={"payment": True}, payment_kind="routine_invoice",
+            bill={"payee": "Aligned Vendor", "amount": "120.00", "currency": "EUR", "iban": IBAN_FLEVO},
+        )
+        raw_1 = _raw_mail(
+            from_hdr="Aligned Vendor <billing@aligned-vendor.nl>",
+            subject="Invoice 2026-10",
+            body=f"Please transfer EUR 120,00 to {IBAN_FLEVO}.",
+            mid="<av-1@aligned-vendor.nl>",
+            auth=auth_aligned,
+        )
+        with patch.object(attachment_text, "payment_and_qr", return_value=([], benign_att_cov, [])):
+            run(self.store, self.cfg, raw_1, uid=28100, history=6, sent=0,
+                baseline=self.base, verdict=v_bill)
+        ev1 = self._ev(28100)
+        self.assertEqual(ev1["effective_level"], 1)
+        self.assertTrue(ev1["display_risk"]["auth"].get("dkim_aligned"))
+        self.assertEqual(ev1["display_risk"]["auth"]["dmarc"], "none")
+
+        dec_id = self.query("SELECT id FROM decision WHERE source_id='1:28100'")[0][0]
+        port = self._start_portal()
+        st, hdrs, body = self._http(port, "GET", f"/decisions/{dec_id}")
+        self.assertEqual(st, 200)
+        self.assertIn('data-choice="review_valid_anchor"', body)
+        m_basis = re.search(r'data-choice="review_valid_anchor"\s+data-basis="([0-9a-f]{64})"', body)
+        m_csrf = re.search(r'name="csrf"\s+value="([^"]+)"', body)
+        self.assertIsNotNone(m_basis)
+        self.assertIsNotNone(m_csrf)
+        cookie = hdrs.get("Set-Cookie", "").split(";", 1)[0]
+        form_post = urlencode({
+            "version": "1", "action": "review_valid_anchor",
+            "csrf": m_csrf.group(1), "review_basis": m_basis.group(1),
+        })
+        st_ok, _, _ = self._http(
+            port, "POST", f"/decisions/{dec_id}/answer",
+            subject=ROBIN.subject, body=form_post,
+            headers={"Origin": "https://dokimasia.example.com", "Cookie": cookie, "Content-Type": "application/x-www-form-urlencoded"},
+        )
+        self.assertEqual(st_ok, 303)
+
+        # Next matching invoice with dmarc=none + aligned DKIM + benign unsupported .xml clears at Stage 1
+        raw_2 = _raw_mail(
+            from_hdr="Aligned Vendor <billing@aligned-vendor.nl>",
+            subject="Invoice 2026-11",
+            body=f"Please transfer EUR 120,00 to {IBAN_FLEVO}.",
+            mid="<av-2@aligned-vendor.nl>",
+            auth=auth_aligned,
+        )
+        with patch.object(attachment_text, "payment_and_qr", return_value=([], benign_att_cov, [])):
+            res2 = run(self.store, self.cfg, raw_2, uid=28200, history=7, sent=0,
+                       baseline=self.base, verdict=v_bill)
+        self.assertEqual(res2["action"], "none")
+        ev2 = self._ev(28200)
+        self.assertEqual(ev2["effective_level"], 0)
+        self.assertTrue(ev2["contact_assessment"].get("routine_payment"))
+        self.assertEqual(self.query("SELECT count(*) FROM decision WHERE source_id='1:28200'"), [(0,)])
+
+        # BEC IBAN swap from same sender must stay flagged immediately with NO anchor button
+        raw_bec = _raw_mail(
+            from_hdr="Aligned Vendor <billing@aligned-vendor.nl>",
+            subject="Invoice 2026-12 new bank account",
+            body=f"Please transfer EUR 120,00 to {IBAN_BEC}.",
+            mid="<av-bec@aligned-vendor.nl>",
+            auth=auth_aligned,
+        )
+        v_bec = _verdict(
+            verdict="safe", confidence=0.99, category="bill",
+            asks_for={"payment": True},
+            bill={"payee": "Aligned Vendor", "amount": "120.00", "currency": "EUR", "iban": IBAN_BEC},
+        )
+        with patch.object(attachment_text, "payment_and_qr", return_value=([], benign_att_cov, [])):
+            run(self.store, self.cfg, raw_bec, uid=28300, history=8, sent=0,
+                baseline=self.base, verdict=v_bec)
+        ev_bec = self._ev(28300)
+        self.assertEqual(ev_bec["effective_level"], 1)
+        self.assertTrue(ev_bec["payment"]["changed"])
+        bec_dec_id = self.query("SELECT id FROM decision WHERE source_id='1:28300'")[0][0]
+        with closing(db("dokimasia_cards")) as conn:
+            d_bec = decision_read.detail(conn, ACL, ROBIN, bec_dec_id)
+        self.assertNotIn("review_valid_anchor", d_bec["choices"])
 
 
 if __name__ == "__main__":
