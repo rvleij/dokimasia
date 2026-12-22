@@ -63,13 +63,28 @@ def edge_auth(msg, cfg, mailbox):
     return features.auth_summary(msg, authserv, domain) if authserv else {}
 
 
+_LEGACY_AUTH_KEYS = frozenset({"spf", "dkim", "dmarc", "stamped", "local_submission", "local_mta_injected"})
+_AUTH_KEYS = _LEGACY_AUTH_KEYS | {"dkim_aligned"}
+
+
 def safe_auth(auth):
     auth = auth or {}
     results = {"", "pass", "fail", "softfail", "neutral", "none", "temperror", "permerror", "policy"}
     return {
         **{k: auth[k] if auth.get(k) in results else "other" for k in ("spf", "dkim", "dmarc")},
-        **{k: auth.get(k) is True for k in ("stamped", "local_submission", "local_mta_injected")},
+        **{k: auth.get(k) is True for k in ("stamped", "local_submission", "local_mta_injected", "dkim_aligned")},
     }
+
+
+def auth_matches(recorded, current) -> bool:
+    """Compare auth snapshots while staying backwards-compatible with pre-dkim_aligned rows."""
+    if not isinstance(recorded, dict) or not isinstance(current, dict):
+        return False
+    if not (set(recorded) <= _AUTH_KEYS and set(current) <= _AUTH_KEYS):
+        return False
+    if "dkim_aligned" in recorded and "dkim_aligned" in current:
+        return recorded == current
+    return all(recorded.get(k) == current.get(k) for k in _LEGACY_AUTH_KEYS)
 
 
 def snapshot(*, signals, verdict, payment, links, history, incomplete=False, ocr_has_text=False,
@@ -181,7 +196,14 @@ def replay_incomplete_reasons(payload, *, cfg, mailbox, raw, msg, human, history
         reasons.append("signal_mismatch")
     if payload.get("delivery_sha256") != sha256(raw).hexdigest():
         reasons.append("delivery_digest_mismatch")
-    if not (meta.get("auth") == payload.get("auth") == sig.get("auth") == safe_auth(edge_auth(msg, cfg, mailbox))):
+    cur_auth = safe_auth(edge_auth(msg, cfg, mailbox))
+    if not (
+        auth_matches(meta.get("auth"), cur_auth)
+        and auth_matches(payload.get("auth"), cur_auth)
+        and auth_matches(sig.get("auth"), cur_auth)
+        and auth_matches(meta.get("auth"), payload.get("auth"))
+        and auth_matches(meta.get("auth"), sig.get("auth"))
+    ):
         reasons.append("auth_mismatch")
     if payment_incomplete(pay):
         reasons.append("payment_incomplete")

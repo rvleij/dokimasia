@@ -28,7 +28,7 @@ import urllib.request
 from typing import Any
 from urllib.parse import urlparse
 
-from . import baseline, bills, classify, config, conversation, features, flag_investigation, imap_context, public_suffix, telemetry
+from . import attachment_channel, baseline, bills, classify, config, conversation, features, flag_investigation, imap_context, public_suffix, telemetry
 from . import decision_trace as trace
 from . import policy, public_intel, review_trace
 
@@ -170,8 +170,11 @@ def _exposable_unverified_ibans(
     signals: dict | None = None,
     identity_ctx: dict | None = None,
     signal_codes: object = None,
+    auth: dict | None = None,
 ) -> list[str]:
     """Return `[iban]` only when exactly one valid unverified IBAN can safely be website-verified."""
+    if auth is not None and str((auth if isinstance(auth, dict) else {}).get("dmarc") or "").strip().lower() != "pass":
+        return []
     pay = payment if isinstance(payment, dict) else {}
     if pay.get("changed") or pay.get("uncertain"):
         return []
@@ -353,12 +356,16 @@ def evaluate_doubt_gate(
     maturity = str(id_ctx.get("maturity_tier") or "first_contact")
     trusted_fresh_two_way = bool(human_trusted and maturity == "fresh_two_way")
 
+    routine_payment = bool(sig.get("routine_payment") and level == 0)
     sensitive_asks = []
     routine_service = False
+    routine_payment_suppressed = False
     for key in SENSITIVE_ASKS:
         if asks.get(key):
             if key == "paid_service" and sig.get("routine_paid_service"):
                 routine_service = True
+            elif key == "payment" and routine_payment:
+                routine_payment_suppressed = True
             else:
                 sensitive_asks.append(key)
 
@@ -375,6 +382,8 @@ def evaluate_doubt_gate(
     if not sensitive_asks:
         if routine_service:
             trace.check("gate_non_mature_ask", "suppressed", "routine_paid_service")
+        elif routine_payment_suppressed:
+            trace.check("gate_non_mature_ask", "suppressed", "routine_billing")
         else:
             trace.check("gate_non_mature_ask", "no_match", "no_sensitive_ask")
     elif inbound_support_routine:
@@ -454,11 +463,15 @@ def evaluate_doubt_gate(
         reasons.append("composite_behavioral_drift")
 
     surprise = mailbox_surprise if isinstance(mailbox_surprise, dict) else {}
-    matched = bool(surprise.get("high_surprise"))
-    review_trace.match("gate_mailbox_surprise", matched, missing="high_surprise" not in surprise)
-    if matched:
-        s_list = [str(k) for k in (surprise.get("surprise_asks") or ()) if k]
-        reasons.append("mailbox_ask_surprise:" + ",".join(s_list) if s_list else "mailbox_ask_surprise")
+    raw_s_list = [str(k) for k in (surprise.get("surprise_asks") or ()) if k]
+    eff_s_list = [k for k in raw_s_list if not (routine_payment and k == "payment")]
+    if surprise.get("high_surprise") and raw_s_list and not eff_s_list:
+        trace.check("gate_mailbox_surprise", "suppressed", "routine_billing")
+    else:
+        matched = bool(surprise.get("high_surprise"))
+        review_trace.match("gate_mailbox_surprise", matched, missing="high_surprise" not in surprise)
+        if matched:
+            reasons.append("mailbox_ask_surprise:" + ",".join(eff_s_list) if eff_s_list else "mailbox_ask_surprise")
 
     review_trace.match("gate_buried_alert", flood_buried_alert)
     if flood_buried_alert:
@@ -2023,9 +2036,8 @@ def verify_evidence_contract(
         tool_grounded = not require_tool_grounding
 
     # Check IBAN / payment state strictly before any lowering contract.
-    unreadable_payment_att = any(
-        isinstance(r, dict) and r.get("status") != "ok"
-        for r in (pay.get("attachment_coverage") or ())
+    unreadable_payment_att = attachment_channel.has_blocking_coverage_gap(
+        pay.get("attachment_coverage")
     )
     anchors = {"".join(str(a).split()).upper() for a in (pay.get("anchors") or ()) if a}
     account_ibans = {
@@ -2073,9 +2085,9 @@ def verify_evidence_contract(
         and auth.get("dkim") == "fail"
         and auth.get("dmarc") != "pass"
     )
-    has_payment_auth = bool(
-        (auth.get("dkim") == "pass" and auth.get("dmarc") == "pass")
-        or is_local_auth
+    has_payment_auth = bills.payment_auth_satisfied(
+        auth,
+        verified_anchor_match=bills.verified_anchor_matches_payment(v_obj, pay),
     )
     active_payment_ctx = bool(not passive_iban and bills.is_payment_context(v_obj, pay))
     is_payment_like = bool(
@@ -2880,7 +2892,7 @@ def build_investigator_initial_prompt(
     if sig.get("structural_dsn") is True:
         meta_summary["structural_dsn"] = True
     if web_verify_enabled:
-        unverified_ibans = _exposable_unverified_ibans(pay, signals=sig, identity_ctx=identity_ctx)
+        unverified_ibans = _exposable_unverified_ibans(pay, signals=sig, identity_ctx=identity_ctx, auth=a)
         if unverified_ibans:
             meta_summary["payment"]["unverified_ibans"] = unverified_ibans
     if verdict_obj is not None:
@@ -3341,10 +3353,13 @@ def run_investigation(
 
     nonce = belt.nonce
     web_verify_enabled = belt._canonical_iban_verify_enabled()
+    iban_web_verify_eligible = bool(
+        web_verify_enabled and str((auth or {}).get("dmarc") or "").strip().lower() == "pass"
+    )
     sys_prompt = build_investigator_system_prompt(
         nonce,
         lang=lang,
-        web_verify_enabled=web_verify_enabled,
+        web_verify_enabled=iban_web_verify_eligible,
         web_search_enabled=belt._web_search_enabled(),
         a2a_agent_names=tuple(sorted(belt.a2a_agents)),
     )
@@ -3363,7 +3378,7 @@ def run_investigation(
         allowed_domains=belt.allowed_domains,
         max_body_chars=min(int(getattr(llm_cfg, "max_body_chars", 6000) or 6000), 16000),
         ocr_excerpt=ocr_excerpt,
-        web_verify_enabled=web_verify_enabled,
+        web_verify_enabled=iban_web_verify_eligible,
         identity_ctx=identity_ctx,
         mailbox_profile=eff_mailbox_profile,
         mailbox_norms=eff_mailbox_norms,

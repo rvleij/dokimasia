@@ -39,7 +39,7 @@ COUNTERS = codes('''
 FLAGS = codes('''
     cached ocr_used ocr_timed_out budget_exceeded hard retry escalated queued held lowered verified
     flagged moved copied checked incomplete matched ocr_attempted qr_failed links_failed hold_alert
-    recovered labelled alert_emitted has_text
+    recovered labelled alert_emitted has_text dkim_aligned
 ''')
 AUTH_STATES = codes('pass fail none temperror permerror other')
 ENUMS = {
@@ -78,7 +78,7 @@ ENUMS = {
     'dkim_state': AUTH_STATES,
     'dmarc_state': AUTH_STATES,
     'kind': codes('pdf docx xlsx pptx png jpeg svg ics other'),
-    'mime_bucket': codes('signature archive office image text message audio_video other'),
+    'mime_bucket': codes('signature archive office image text message audio_video risky other'),
     'ocr_langs': frozenset('+'.join(p) for n in (1, 2, 3) for p in permutations(('eng', 'nld', 'deu'), n)),
     'ocr_fail_reason': OCR_FAILURES,
     'choice': codes('''deep_investigate review_spam review_legitimate review_unsure review_safe

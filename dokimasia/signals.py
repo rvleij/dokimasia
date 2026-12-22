@@ -11,7 +11,7 @@ import unicodedata
 from collections.abc import Mapping
 from urllib.parse import unquote, urlparse
 
-from . import fp_domains
+from . import attachment_channel, fp_domains
 from .features import (FREEMAIL_REPLY_DOMAINS, SHORTENERS, abused_saas_hosts, auth_summary, body_analysis, bulk_reason,
                        clean_extracted_url, dsn_report_info, extract_links, independent_reply_redirect,
                        is_shared_mailbox_domain, mentions_brand, message_soft_limits, registrable_domain, reply_line,
@@ -610,7 +610,7 @@ def _tracker_coverage(msg, links, vt, intel, attachment, payment, hidden, caught
     if (msg.defects or attachment.get('ocr_timed_out') or attachment.get('budget_exceeded')
             or any(type(v.get('total')) is not int or v['total'] <= 0
                    or v.get('malicious') != 0 or v.get('suspicious') != 0 for v in vt)
-            or any(item.get('status') != 'ok' for item in payment.get('attachment_coverage') or ())):
+            or attachment_channel.has_blocking_coverage_gap(payment.get('attachment_coverage'))):
         return 'incomplete'
     coverage = shape_link_evidence(msg, vt, include_destinations=True)
     scanned = {_query_separators(link['href']) for link in links}

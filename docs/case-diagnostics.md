@@ -34,6 +34,8 @@ The database keeps the local mailbox address, UIDVALIDITY and UID in a lookup ta
 
 ## Understanding a decision
 
+For the exact end-to-end decision flowchart matching the steps recorded here, see [`docs/decision-flow.md`](decision-flow.md).
+
 After migration 010, expand **Message Analysis Timeline** and read the verdict and review summaries. Expand a run to see its checks in evaluation order and the operations timed during that run. A review request, a retry, an investigator recommendation, an accepted human choice and a verified mailbox action are separate facts. The worker can recommend an action that never succeeds. Use the actual receipt to determine what happened to the message.
 
 A check marked `triggered` satisfied its condition. This includes positive observations such as having a sender history. Look for an actual level change before attributing a warning to that check. Levels 0–3 mean safe, review, suspicious and phishing. Review the first increase and the final assessment together. A rule can raise the minimum level even when the classifier reports safe. A later check can support a warning without raising it again.

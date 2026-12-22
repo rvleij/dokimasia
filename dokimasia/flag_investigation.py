@@ -8,7 +8,7 @@ import uuid
 from typing import Any, NamedTuple
 
 from . import decision_trace as trace
-from . import bills, rdap, review_trace, signals, telemetry, virustotal
+from . import attachment_channel, bills, rdap, review_trace, signals, telemetry, virustotal
 from .decision_explanation import NEW_SHAPE, SHAPE
 from .public_suffix import registrable_domain
 
@@ -208,9 +208,8 @@ def _lowering_blockers(*, report: dict, sig: dict, verdict, payment: dict,
     if is_bill_or_payment:
         if review_trace.guard("payment_spam_score", sig.get('rspamd_caught')):
             yield 'payment_spam_score', 'Rspamd-drempel overschreden bij betaal-/factuurmail'
-        if review_trace.guard("payment_attachment_unreadable", any(
-            isinstance(r, dict) and r.get('status') != 'ok'
-            for r in (pay.get('attachment_coverage') or ())
+        if review_trace.guard("payment_attachment_unreadable", attachment_channel.has_blocking_coverage_gap(
+            pay.get('attachment_coverage')
         )):
             yield 'payment_attachment_unreadable', 'onleesbare bijlage bij betaal-/factuurmail'
         if links:
@@ -264,10 +263,9 @@ def _lowering_blockers(*, report: dict, sig: dict, verdict, payment: dict,
     auth = sig.get('auth') or {}
     dmarc_failed = auth.get('dmarc') == 'fail'
     if is_bill_or_payment:
-        auth_ok = bool(
-            (auth.get('dkim') == 'pass' and auth.get('dmarc') == 'pass')
-            or auth.get('local_submission')
-            or auth.get('local_mta_injected')
+        auth_ok = bills.payment_auth_satisfied(
+            auth,
+            verified_anchor_match=bills.verified_anchor_matches_payment(verdict, pay),
         )
     else:
         auth_ok = bool(
