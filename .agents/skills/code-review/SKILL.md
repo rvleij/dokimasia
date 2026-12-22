@@ -29,7 +29,7 @@ changes before merge to `dev`, batch promotion from `dev` to `main`, or release.
 
 1. **Mailbox Safety Guardrails**
    - `\Seen` is never set by Dokimasia.
-   - Human-applied flags are never overwritten; automated upgrades/moves on already-flagged mail are allowed only when `actions.can_modify_existing_flag()` proves Dokimasia ownership (`$Dokimasia*`/`MGAction*`/`MGInv*`/`MGClawback*` on custom-keyword servers, or PostgreSQL ledger proof on non-keyword servers such as Gmail).
+   - Human-applied flags are never overwritten; automated upgrades/moves on already-flagged mail are allowed only when `actions.can_modify_existing_flag()` proves Dokimasia ownership (active `Dokimasia-Review`/`Dokimasia-Suspicious`/`Dokimasia-Phishing` — `Dokimasia-Checked` is never ownership proof — or legacy `$Dokimasia*`/`MGAction*`/`MGInv*`/`MGClawback*` on custom-keyword servers, or PostgreSQL ledger proof on non-keyword servers such as Gmail).
    - `COPY` to `AI Quarantine` (or configured review folder) verifies `Message-ID`; uses RFC 4315 single-UID `UID EXPUNGE` when `UIDPLUS` is advertised, and guarded bare `EXPUNGE` still refuses if any other message is `\Deleted`.
    - Zero path to auto-route to `Junk` (both `policy` and `actions` locks intact).
    - No SMTP client or outbound mail sending added.

@@ -54,9 +54,9 @@ A check marked `triggered` satisfied its condition. This includes positive obser
 
 | Area | Recorded observations |
 |---|---|
-| Identity and sender | SPF, DKIM and DMARC conditions, missing authentication, display-name collisions, brand and lookalike domains, trusted sender and self-submission checks |
+| Identity and sender | SPF, DKIM and DMARC conditions (including foreign `dkim=fail` brand injection), missing authentication, display-name collisions, mixed-script or zero-width display obfuscation, brand and lookalike domains, trusted sender and self-submission checks |
 | History and conversation | Availability of correspondence and baseline evidence, thread changes, relationship maturity checks, style and infrastructure changes, unusual requests, mailbox policy preset suppressions, and prior feedback |
-| Reputation and extraction | Spam score comparisons (when Rspamd is present), public reputation results, link and attachment findings, body and OCR coverage, account availability, passive footer IBAN detection, and comparison with verified or observed baselines |
+| Reputation and extraction | Spam score comparisons (when Rspamd is present), public reputation results, link obfuscation (`url_userinfo`, `url_ip_host`) and attachment findings, body and OCR coverage (benign unsupported buckets such as `.p7s` or text are omitted from `Errors and coverage gaps` while still counted in operations), account availability, passive footer IBAN detection, and comparison with verified or observed baselines |
 | Classification and warning levels | Validated model verdict and confidence when available, rule floor changes, hard safeguards, compound risk checks, background observations, warning reductions and final assessment |
 | Reviews and delivery | Automatic and requested investigations, grounded AI clears, logical first-time IBAN clears, retry and recovery, confidence checks, lowering blockers, human choices and mailbox receipts |
 
