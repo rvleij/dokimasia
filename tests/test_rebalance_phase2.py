@@ -240,10 +240,10 @@ class Phase2RuleSofteningTests(unittest.TestCase):
                 )
                 self.assertEqual(r_bad["outcome"], "keep_human")
 
-        # 4. Upgrade corroboration still treats opaque_click_wrapper as deceptive_link if Investigator says phishing.
+        # 4. Isolated opaque_click_wrapper stays inbox-flagged red rather than independently moving to quarantine.
         self.assertEqual(
             investigator.upgrade_action(1, 3, signals=sig_soft, payment={}),
-            ("move_review", "red", "deceptive_link"),
+            ("flag_only", "red", "uncorroborated"),
         )
 
         # 5. All adversarial bypass attempts MUST stay HARD link_text_mismatch!

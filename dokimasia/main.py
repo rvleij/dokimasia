@@ -1005,7 +1005,8 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                                         facts=facts, payment=payment, relation=relation,
                                         domain_relation=domain_relation,
                                         brand_verified=brand_verified,
-                                        link_history=bill_link_history)
+                                        link_history=bill_link_history,
+                                        mailbox_profile=getattr(cfg, "mailbox_profile", None))
     independent_signals = sig
     sig, decision = escalation.contact_decision(verdict, sig, contact)
     initial_level = decision.level

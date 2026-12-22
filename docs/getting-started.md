@@ -175,9 +175,9 @@ role_description = "Personal household inbox; routine utility bills, school, and
 ```
 
 - **`balanced` (default):** Works well for most personal and mixed inboxes.
-- **`strict_personal`:** Tighter personal inbox that requires prior correspondence before automatically recording a first-time business bank account number.
+- **`strict_personal`:** Tighter personal inbox that requires genuine prior outbound correspondence (not merely inbound history over time) or explicit confirmation before automatically observing a first-time business bank account number.
 - **`business_ap`:** Billing or accounts-payable mailbox that routinely receives authenticated first-time supplier invoices.
-- **`inbound_support`:** Support or helpdesk mailbox that routinely receives cold customer inquiries and referrals (while keeping all credential, payment, personal-data, and hard security checks fully active).
+- **`inbound_support`:** Support or helpdesk mailbox that routinely receives cold customer inquiries and referrals (suppressing referral-only noise on clean, high-confidence safe mail while keeping all credential, payment, personal-data, and hard security checks fully active).
 
 ---
 
@@ -218,12 +218,12 @@ DOKIMASIA_ATTACHMENT_EXTRACTION=1 docker compose --profile attachments up -d
 
 ### Context-Aware IBAN Checks & Optional Web Search (Recommended)
 
-Dokimasia handles bank account numbers (IBANs) according to context rather than flagging every account number in sight:
+Dokimasia handles bank account numbers (IBANs) according to context rather than flagging every account number in sight, while keeping automatically observed accounts clearly separated from verified ones:
 
 - **Passive footer and newsletter IBANs are ignored:** Bank details printed in legal signatures, newsletters, promotions, or automatic-debit confirmations without a payment request do not interrupt you.
-- **Logical first-time invoices are checked automatically:** When a genuine first-time invoice arrives after a real conversation (for example, a contractor following up on work you discussed) or from an authenticated, established business domain, the background Investigator checks the conversation and domain history. If everything is clean and authenticated, Dokimasia clears the message quietly and records that account number as a locked baseline (with one-click *Verify* or *Revoke* controls in the portal). Under `strict_personal`, cold business domains still wait for prior correspondence or website confirmation.
+- **Logical first-time invoices are checked automatically:** When a genuine first-time invoice arrives after a real conversation (for example, a contractor following up on work you discussed) or from an authenticated, established business domain, the background Investigator checks the conversation and domain history. If everything is clean and authenticated, Dokimasia clears the message quietly and records that account number in an **observed** state (clearly distinct from independently verified accounts, with one-click *Verify* and *Revoke* controls in the portal). Repeat invoices with that same observed account continue clearing quietly without self-promoting to verified. Under `strict_personal`, cold or inbound-only business domains wait for genuine prior outbound correspondence or website confirmation.
 - **With web search enabled (recommended):** Dokimasia can also confirm whether a first-time IBAN is published on the sender's own official website — even when payment details sit under customer service or terms and conditions — and check unfamiliar companies automatically.
-- **What always stops and warns you:** Cold or out-of-context payment demands, unauthenticated invoices, newly registered domains, and **any changed IBAN** from a sender whose account number was already recorded or verified always stop for your review — even if a different account number appears on a website.
+- **What always stops and warns you:** Cold or out-of-context payment demands, unauthenticated invoices, incomplete body or attachment inspections, newly registered domains, revoked accounts, and **any changed IBAN** from a sender whose account number was already observed or verified always stop for your review — even if a different account number appears on a website.
 
 **Privacy guarantees:** Search queries strip out your email address, personal details, phone numbers, URLs, and the IBAN itself before leaving your server. Website checks only ever connect over HTTPS to the authenticated sender's own domain — never to links placed inside an email.
 

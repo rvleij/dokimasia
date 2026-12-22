@@ -34,12 +34,15 @@ safety and multi-mailbox adaptation:
   history), and direct-versus-worker agreement across the full corpus.
 - **Multi-mailbox calibration lens:** Exercises deterministic offline probes across
   all four mailbox policy presets (`strict_personal`, `balanced`, `business_ap`,
-  and `inbound_support`) as well as non-Rspamd two-way correspondence parity,
-  verifying that changed bank account numbers stay blocked under every preset,
-  `strict_personal` holds cold first-time business IBANs without prior
-  correspondence, `business_ap` allows authenticated aged first-time invoices,
-  and `inbound_support` reduces cold referral noise while keeping credential
-  requests gated.
+  and `inbound_support`), non-Rspamd two-way correspondence parity, and missing or
+  empty tool-grounding refusal — verifying that changed bank account numbers stay
+  blocked under every preset, `strict_personal` holds both cold and inbound-only
+  first-time business IBANs without prior outbound correspondence, `business_ap`
+  allows authenticated aged first-time invoices, and `inbound_support` reduces cold
+  referral noise through the full intake flow while keeping credential requests
+  gated. When run against an earlier source tree that predates mailbox presets,
+  unsupported probes are reported explicitly instead of crashing or fabricating
+  passes.
 
 ## Shared mailbox provider checks
 
