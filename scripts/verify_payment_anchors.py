@@ -29,8 +29,7 @@ def list_unanchored(store: Store, mailbox: str) -> list[dict]:
     if not mb:
         raise ValueError("--mailbox is required")
     store.mailbox = mb
-    rows = store._rows(
-        """
+    base_sql = """
         WITH observed AS (
             SELECT lower(from_addr) AS from_addr,
                    upper(regexp_replace(iban, '\\s+', '', 'g')) AS iban,
@@ -61,12 +60,15 @@ def list_unanchored(store: Store, mailbox: str) -> list[dict]:
             WHERE a.mailbox = ?
               AND lower(a.from_addr) = o.from_addr
               AND upper(regexp_replace(a.iban, '\\s+', '', 'g')) = o.iban
+              {extra}
         )
         GROUP BY o.from_addr, o.iban
         ORDER BY count DESC, last_seen DESC, o.from_addr, o.iban
-        """,
-        (mb, mb, mb),
-    )
+        """
+    try:
+        rows = store._rows(base_sql.replace("{extra}", "AND a.trust_state = 'verified'"), (mb, mb, mb))
+    except Exception:
+        rows = store._rows(base_sql.replace("{extra}", ""), (mb, mb, mb))
     out = []
     for r in rows:
         out.append({

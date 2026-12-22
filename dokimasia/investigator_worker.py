@@ -1312,7 +1312,7 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
                                 }
                                 revoked_ibans = set()
 
-                            if observed_iban in revoked_ibans or (active_ibans and observed_iban not in active_ibans):
+                            if revoked_ibans or (active_ibans and observed_iban not in active_ibans):
                                 outcome = "keep_human"
                                 contract = _fail_closed_iban_context(contract, "payment_anchor_changed")
                             elif not active_ibans:
@@ -1357,16 +1357,22 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
                                     existing_revoked.add(norm_a)
                                 else:
                                     existing_active.add(norm_a)
-                            if observed_iban in existing_revoked or (
+                            if existing_revoked or (
                                 existing_active and observed_iban not in existing_active
                             ):
                                 outcome = "keep_human"
                                 contract = _fail_closed_iban_context(contract, "payment_anchor_changed")
                             elif not existing_active:
-                                store.record_observed_first_iban_anchor(
-                                    observed_from_addr, observed_iban, source_message_id=src_mid,
+                                recorded = bool(
+                                    store.record_observed_first_iban_anchor(
+                                        observed_from_addr, observed_iban, source_message_id=src_mid,
+                                    )
                                 )
-                                inserted_observed_iban = True
+                                if recorded:
+                                    inserted_observed_iban = True
+                                else:
+                                    outcome = "keep_human"
+                                    contract = _fail_closed_iban_context(contract, "payment_anchor_changed")
                         else:
                             outcome = "keep_human"
                             contract = _fail_closed_iban_context(contract, "unverified_or_changed_iban")
@@ -2914,8 +2920,15 @@ def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
         if checked_detail:
             patch["checked"] = checked_detail == "checked"
             patch["checked_detail"] = checked_detail
+        leave_card_open = bool(
+            "warning_unchanged" in effects
+            and phase1_level >= 1
+            and not hold_alert
+            and getattr(cfg.actions, "mode", "dark") != "dark"
+            and not catchup_observe_only
+        )
         with _pg_tx(db), db.cursor() as cur:
-            if not clear_superseded:
+            if not clear_superseded and not leave_card_open:
                 exp_n, canc_n = _reconcile_cleared_decision_and_notices(cur, mailbox, uidvalidity, uid)
                 if exp_n:
                     patch["decisions_reconciled"] = exp_n
