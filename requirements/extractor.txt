@@ -1,5 +1,5 @@
 # Hash-pinned Python dependencies for the offline attachment extractor container.
-# Uses pymupdf-lite (zero external ML/layout deps, bundles MuPDF 1.28.6) + pyzbar.
+# Uses pymupdf-lite (zero external ML/layout deps, bundles MuPDF 1.28.7) + pyzbar.
 pymupdf-lite==2.3 \
     --hash=sha256:0125991892f743870e1821982c2c380e1885a525b9f842ae75878699e0c8ee29 \
     --hash=sha256:0356f4c4573e5d76a64ab0613377b7400a3ebce211665a1019e940f7657d376e \
