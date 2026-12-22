@@ -938,6 +938,8 @@ class CardHandler(BaseHTTPRequestHandler):
         iban_match = re.fullmatch(r'/iban-receipts/([1-9][0-9]{0,18})', self.path)
         if iban_match:
             return self._portal_iban_receipt(int(iban_match[1]))
+        if path == '/payment-anchors/manage':
+            return self._portal_manage_payment_anchor()
         lh_revoke_match = re.fullmatch(r'/trusted-link-hosts/([1-9][0-9]{0,18})/revoke', self.path)
         if lh_revoke_match:
             return self._portal_revoke_trust('link_host', int(lh_revoke_match[1]))
@@ -1792,7 +1794,7 @@ class CardHandler(BaseHTTPRequestHandler):
         if result == 'not_found':
             return self._respond(404, '')
         safe_notice = (
-            result if result in ('anchored', 'dismissed', 'flagged', 'already_resolved', 'invalid_iban')
+            result if result in ('anchored', 'dismissed', 'flagged', 'revoked', 'already_resolved', 'invalid_iban')
             else 'not_found'
         )
         return self._respond(
@@ -1800,6 +1802,65 @@ class CardHandler(BaseHTTPRequestHandler):
             '',
             headers=(('Location', f'/?weergave=onderzocht&tab=iban&melding={safe_notice}'),),
         )
+
+    def _portal_manage_payment_anchor(self):
+        self.close_connection = True
+        acl = self.server.decision_access if isinstance(self.server, CardHTTPServer) else None
+        if not self._portal_writable() or acl is None:
+            return self._respond(404, '')
+        provider, principal = self._authenticate(acl)
+        if principal is None:
+            return self._respond(401, '')
+        if not self._origin_ok(allow_missing=True):
+            return self._respond(403, decision_pages.page(
+                i18n.t('decisions.denied_title'), f'<p>{i18n.t("decisions.denied_origin")}</p>'))
+        pairs = self._bounded_form(6)
+        form = dict(pairs or [])
+        req = {'csrf', 'mailbox', 'from_addr', 'iban', 'action'}
+        if (not pairs or len(pairs) != len(form)
+                or not req.issubset(form.keys())
+                or set(form.keys()) - (req | {'selected'})
+                or form['action'] not in portal_read.PAYMENT_ANCHOR_ACTIONS):
+            return self._respond(400, '')
+        conn = None
+        try:
+            key = cards.resolve_secret()
+            if not decision_csrf.valid(key, principal, self.headers, form['csrf'], secure=self._cookie_secure(provider)):
+                return self._respond(403, decision_pages.page(
+                    i18n.t('decisions.denied_title'), f'<p>{i18n.t("decisions.denied_csrf")}</p>'))
+            from . import instance as _instance
+            mailbox = form['mailbox'].strip().lower()
+            try:
+                mb_label = _instance.label_for_mailbox(mailbox)
+            except KeyError:
+                return self._respond(403, '')
+            if not acl.allows(principal, Permission.ANSWER_DECISIONS, mb_label):
+                return self._respond(403, '')
+            actor = decisions.actor_for(principal, key)
+            conn = self.server.store_factory()
+            result = portal_read.manage_payment_anchor(
+                conn,
+                mailbox=mailbox,
+                from_addr=form['from_addr'],
+                iban=form['iban'],
+                action=form['action'],
+                actor=actor,
+            )
+        except Exception:
+            return self._respond(500, decision_pages.page(
+                i18n.t('decisions.save_failed_title'),
+                f'<p><a href="/?weergave=leren#approvals">{html.escape(i18n.t("nav.learning"))}</a>.</p>'))
+        finally:
+            if conn is not None:
+                conn.close()
+        if result == 'not_found':
+            return self._respond(404, '')
+        if result == 'invalid':
+            return self._respond(400, '')
+        read_labels = acl.mailboxes(principal, Permission.READ_DECISIONS)
+        sel = form.get('selected', '')
+        loc = '/?weergave=leren' + (f'&mailbox={urllib.parse.quote(sel, safe="")}' if sel and sel in read_labels else '') + '#approvals'
+        return self._respond(303, '', headers=(('Location', loc),))
 
     def _brand_request(self, token, action=None):
         if len(token) > MAX_TIER3_TOKEN_CHARS:

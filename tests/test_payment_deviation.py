@@ -66,13 +66,25 @@ class PaymentCases:
     def test_anchor_is_mailbox_and_sender_specific(self):
         self.anchor();r=self.inspect_run(cfg=config(B));self.assertEqual(r['signals']['floor'],'safe')
     def test_body_budget_is_a_measured_coverage_boundary(self):
-        # Approved scope is bounded received body, not the entire MIME message.
+        # Deterministic payment body scan is decoupled from cfg.llm.max_body_chars and bounded
+        # by features.PAYMENT_BODY_SCAN_CHARS (64 KiB), propagating body_truncated when exceeded.
+        from dokimasia import features
         self.anchor()
-        cfg=dataclasses.replace(config(),llm=dataclasses.replace(config().llm,max_body_chars=100))
-        raw=invoice(OLD_IBAN,extra='TEST padding '*100+' rekening: '+NEW_IBAN)
-        r=self.inspect_run(raw,cfg=cfg)
-        self.assertFalse(r['signals']['payment']['changed'])
-        self.assertEqual(r['signals']['payment']['unknown_accounts'],[])
+        cfg = dataclasses.replace(config(), llm=dataclasses.replace(config().llm, max_body_chars=100))
+        raw_within = invoice(OLD_IBAN, extra='TEST padding ' * 100 + ' rekening: ' + NEW_IBAN)
+        r_within = self.inspect_run(raw_within, cfg=cfg)
+        self.assertTrue(r_within['signals']['payment']['changed'])
+        self.assertEqual(r_within['signals']['payment']['unknown_accounts'], [NEW_IBAN])
+        self.assertFalse(r_within['signals']['payment'].get('body_truncated'))
+
+        raw_over = invoice(
+            OLD_IBAN,
+            extra='P' * (features.PAYMENT_BODY_SCAN_CHARS + 512) + ' rekening: ' + NEW_IBAN,
+        )
+        r_over = self.inspect_run(raw_over, cfg=cfg)
+        self.assertTrue(r_over['signals']['payment'].get('body_truncated'))
+        self.assertFalse(r_over['signals']['payment']['changed'])
+        self.assertEqual(r_over['signals']['payment']['unknown_accounts'], [])
     def test_model_bill_checks_precede_insert(self):
         self.anchor()
         v=classify.Verdict(verdict='safe',confidence=1,category='bill',bill={'payee':'TEST Supplier','amount':'100.00','iban':NEW_IBAN})

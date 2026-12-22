@@ -479,17 +479,22 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
     ocr_link_hosts = list(attachment_findings.get('ocr_link_hosts') or ())
     enrich_start = time.monotonic_ns()
     body_accounts: dict[str, dict] = {}
-    for part_text in (body_info["plain"], body_info["html"]):
+    payment_body = features.payment_body_parts(msg)
+    for part_text in (payment_body["plain"], payment_body["html"]):
         for item in bills.extract_body_ibans(part_text):
             prev = body_accounts.get(item["iban"])
             if prev is None:
                 body_accounts[item["iban"]] = dict(item)
             else:
-                prev["quoted"] = bool(prev["quoted"] and item["quoted"])
+                if prev["quoted"] != item["quoted"] or item.get("quote_conflict"):
+                    prev["quote_conflict"] = True
+                prev["quoted"] = bool(prev["quoted"] or item["quoted"])
     payment = bills.payment_deviation(
         list(body_accounts.values()) + attachment_accounts, store.payment_anchors(facts['from_addr']),
         mailbox=cfg.imap.mailbox, from_addr=facts['from_addr'], message_id=message_id)
     payment['attachment_coverage'] = attachment_coverage
+    if payment_body["truncated"]:
+        payment['body_truncated'] = True
     intake_trace.payment_anchor(payment)
     gaps = [r for r in attachment_coverage if r['status'] != 'ok']
     if gaps:
