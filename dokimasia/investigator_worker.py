@@ -2399,15 +2399,28 @@ def _delayed_clear_blocked_reason(
     return None
 
 
+def _table_has_column(cur, regclass: str, column: str) -> bool:
+    cur.execute(
+        """SELECT EXISTS (
+            SELECT 1 FROM pg_catalog.pg_attribute
+            WHERE attrelid = to_regclass(%s)
+              AND attname = %s
+              AND NOT attisdropped
+        ) AS ok""",
+        (regclass, column),
+    )
+    return _first_col(cur.fetchone()) is True
+
+
 def _reconcile_cleared_decision_and_notices(
     cur,
     mailbox: str,
     uidvalidity: int,
     uid: int,
 ) -> tuple[int, int]:
-    """Expire still-open mail Decision Cards and cancel still-pending sole-member notice batches.
+    """Expire still-open mail Decision Cards, suppress unsent push rows, and cancel pending sole-member batches.
 
-    Never touches already-answered decisions or already-sent notification batches.
+    Never touches already-answered decisions, already-printed alerts, or already-sent notification batches.
     Returns (expired_decisions, cancelled_batches).
     """
     if not mailbox or uidvalidity <= 0 or uid <= 0:
@@ -2415,10 +2428,101 @@ def _reconcile_cleared_decision_and_notices(
     cur.execute("SELECT to_regclass('dokimasia.decision') IS NOT NULL AS ok")
     if _first_col(cur.fetchone()) is not True:
         return 0, 0
+    cur.execute("SELECT to_regclass('dokimasia.decision_notice_batch') IS NOT NULL AS ok")
+    has_batch = _first_col(cur.fetchone()) is True
+    cur.execute("SELECT to_regclass('dokimasia.decision_notice_member') IS NOT NULL AS ok")
+    has_member = _first_col(cur.fetchone()) is True
+    cur.execute("SELECT to_regclass('dokimasia.alerts') IS NOT NULL AS ok")
+    has_alerts = _first_col(cur.fetchone()) is True
+    has_decision_suppress = _table_has_column(cur, "dokimasia.decision", "suppress_push")
+    has_alerts_suppress = has_alerts and _table_has_column(cur, "dokimasia.alerts", "suppress_push")
+
     source_id = f"{int(uidvalidity)}:{int(uid)}"
+
+    # Lock linked notice batches FIRST in deterministic b.id order (matching
+    # decision_notices._send_batch: decision_notice_batch -> alerts) to eliminate
+    # AB-BA deadlocks and ensure READ COMMITTED observes any in-flight send commit
+    # before evaluating already_sent_expr.
+    if has_batch:
+        batch_subqueries: list[str] = []
+        batch_params: list[Any] = []
+        if has_member:
+            batch_subqueries.append(
+                """SELECT m.batch_id
+                FROM dokimasia.decision d
+                JOIN dokimasia.decision_notice_member m ON m.decision_id = d.id
+                WHERE lower(d.mailbox) = lower(%s)
+                  AND d.kind = 'mail'
+                  AND d.source_id = %s
+                  AND d.status = 'open'
+                  AND d.advice_for IS NULL
+                  AND d.answered_at IS NULL
+                  AND d.choice IS NULL
+                  AND d.effect_ref IS NULL"""
+            )
+            batch_params.extend((mailbox, source_id))
+        batch_subqueries.append(
+            """SELECT b_src.id
+            FROM dokimasia.decision d
+            JOIN dokimasia.decision_notice_batch b_src ON b_src.source_alert = d.alert_id
+            WHERE lower(d.mailbox) = lower(%s)
+              AND d.kind = 'mail'
+              AND d.source_id = %s
+              AND d.status = 'open'
+              AND d.advice_for IS NULL
+              AND d.answered_at IS NULL
+              AND d.choice IS NULL
+              AND d.effect_ref IS NULL
+              AND d.alert_id IS NOT NULL"""
+        )
+        batch_params.extend((mailbox, source_id))
+        cur.execute(
+            f"""SELECT b.id
+            FROM dokimasia.decision_notice_batch b
+            WHERE b.id IN ({' UNION '.join(batch_subqueries)})
+            ORDER BY b.id
+            FOR UPDATE""",
+            tuple(batch_params),
+        )
+        cur.fetchall()
+
+    sent_clauses: list[str] = []
+    if has_batch and has_member:
+        sent_clauses.append(
+            """EXISTS (
+                SELECT 1 FROM dokimasia.decision_notice_member m_sent
+                JOIN dokimasia.decision_notice_batch b_sent ON b_sent.id = m_sent.batch_id
+                WHERE m_sent.decision_id = dokimasia.decision.id
+                  AND b_sent.state IN ('sent', 'uncertain')
+            )"""
+        )
+    if has_batch:
+        sent_clauses.append(
+            """(dokimasia.decision.alert_id IS NOT NULL AND EXISTS (
+                SELECT 1 FROM dokimasia.decision_notice_batch b_src
+                WHERE b_src.source_alert = dokimasia.decision.alert_id
+                  AND b_src.state IN ('sent', 'uncertain')
+            ))"""
+        )
+    if has_alerts:
+        sent_clauses.append(
+            """(dokimasia.decision.alert_id IS NOT NULL AND EXISTS (
+                SELECT 1 FROM dokimasia.alerts a_sent
+                WHERE a_sent.id = dokimasia.decision.alert_id
+                  AND lower(a_sent.mailbox) = lower(dokimasia.decision.mailbox)
+                  AND a_sent.printed_at IS NOT NULL
+            ))"""
+        )
+    already_sent_expr = " OR ".join(sent_clauses) if sent_clauses else "FALSE"
+
+    set_clauses = ["status = 'expired'"]
+    if has_decision_suppress:
+        set_clauses.append(
+            f"suppress_push = CASE WHEN ({already_sent_expr}) THEN suppress_push ELSE true END"
+        )
     cur.execute(
-        """UPDATE dokimasia.decision
-        SET status = 'expired'
+        f"""UPDATE dokimasia.decision
+        SET {', '.join(set_clauses)}
         WHERE lower(mailbox) = lower(%s)
           AND kind = 'mail'
           AND source_id = %s
@@ -2427,33 +2531,71 @@ def _reconcile_cleared_decision_and_notices(
           AND answered_at IS NULL
           AND choice IS NULL
           AND effect_ref IS NULL
-        RETURNING id""",
+        RETURNING id, alert_id, ({already_sent_expr}) AS already_sent""",
         (mailbox, source_id),
     )
-    expired_ids = [int(_first_col(r)) for r in cur.fetchall() if _first_col(r) is not None]
+    expired_ids: list[int] = []
+    unsent_alert_ids: list[int] = []
+    for row in cur.fetchall():
+        if isinstance(row, dict):
+            did = row.get("id")
+            aid = row.get("alert_id")
+            already_sent = bool(row.get("already_sent"))
+        else:
+            did = row[0] if len(row) > 0 else None
+            aid = row[1] if len(row) > 1 else None
+            already_sent = bool(row[2]) if len(row) > 2 else False
+        if did is not None:
+            expired_ids.append(int(did))
+        if aid is not None and not already_sent:
+            unsent_alert_ids.append(int(aid))
+
+    if unsent_alert_ids and has_alerts_suppress:
+        no_sent_source_batch = (
+            """AND NOT EXISTS (
+                SELECT 1 FROM dokimasia.decision_notice_batch b_src
+                WHERE b_src.source_alert = dokimasia.alerts.id
+                  AND b_src.state IN ('sent', 'uncertain')
+            )"""
+            if has_batch else ""
+        )
+        cur.execute(
+            f"""UPDATE dokimasia.alerts
+            SET suppress_push = true
+            WHERE id = ANY(%s)
+              AND lower(mailbox) = lower(%s)
+              AND printed_at IS NULL
+              AND suppress_push IS NOT TRUE
+              {no_sent_source_batch}""",
+            (unsent_alert_ids, mailbox),
+        )
+
     cancelled = 0
-    if expired_ids:
-        cur.execute("SELECT to_regclass('dokimasia.decision_notice_batch') IS NOT NULL AS ok")
-        has_batch = _first_col(cur.fetchone()) is True
-        cur.execute("SELECT to_regclass('dokimasia.decision_notice_member') IS NOT NULL AS ok")
-        has_member = _first_col(cur.fetchone()) is True
-        if has_batch and has_member:
-            cur.execute(
-                """UPDATE dokimasia.decision_notice_batch b
-                SET state = 'cancelled'
-                WHERE b.state = 'pending'
-                  AND EXISTS (
-                      SELECT 1 FROM dokimasia.decision_notice_member m
-                      WHERE m.batch_id = b.id AND m.decision_id = ANY(%s)
-                  )
-                  AND NOT EXISTS (
-                      SELECT 1 FROM dokimasia.decision_notice_member m2
-                      JOIN dokimasia.decision d2 ON d2.id = m2.decision_id
-                      WHERE m2.batch_id = b.id AND d2.status = 'open'
-                  )""",
-                (expired_ids,),
-            )
-            cancelled = max(0, int(cur.rowcount or 0))
+    if expired_ids and has_batch and has_member:
+        cur.execute(
+            """UPDATE dokimasia.decision_notice_batch b
+            SET state = 'cancelled'
+            WHERE b.state = 'pending'
+              AND EXISTS (
+                  SELECT 1 FROM dokimasia.decision_notice_member m
+                  WHERE m.batch_id = b.id AND m.decision_id = ANY(%s)
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM dokimasia.decision_notice_member m2
+                  JOIN dokimasia.decision d2 ON d2.id = m2.decision_id
+                  WHERE m2.batch_id = b.id
+                    AND (
+                        d2.status = 'open'
+                        OR (
+                            b.kind = 'night'
+                            AND d2.status <> 'withdrawn'
+                            AND COALESCE((to_jsonb(d2)->>'suppress_push')::boolean, false) IS NOT TRUE
+                        )
+                    )
+              )""",
+            (expired_ids,),
+        )
+        cancelled = max(0, int(cur.rowcount or 0))
     # Belt-and-suspenders: supersede any still-pending automatic Stage-1 pilot flag/move
     # for this delivery so profile_actions.drain() can never re-flag an already-cleared mail.
     cur.execute(
