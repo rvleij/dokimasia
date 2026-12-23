@@ -558,17 +558,22 @@ def _select_readonly(box, folder: str) -> bool:
         return False
 
 
-def _uid_search(box, *criteria) -> list[int]:
+def _uid_search_checked(box, *criteria) -> list[int] | None:
     if box is None or getattr(box, "conn", None) is None:
-        return []
+        return None
     try:
         typ, data = box.conn.uid("SEARCH", None, *criteria)
     except Exception as exc:
         log.debug("imap_context UID SEARCH %r failed: %s", criteria, exc)
-        return []
+        return None
     if typ != "OK":
-        return []
+        return None
     return _parse_uid_list(data)
+
+
+def _uid_search(box, *criteria) -> list[int]:
+    res = _uid_search_checked(box, *criteria)
+    return res if res is not None else []
 
 
 def _uid_search_text_or_subject(
@@ -924,14 +929,14 @@ def fetch_org_peer_history(
             continue
         sent = is_sent_folder(folder, box=box)
         field = "TO" if sent else "FROM"
-        uids: list[int] = []
+        uids: list[int] | None = None
         if quoted_sub:
-            uids = _uid_search(box, "OR", field, quoted_apex, field, quoted_sub)
-        if not uids:
-            # Fallback for servers or test doubles that do not implement IMAP OR criteria.
+            uids = _uid_search_checked(box, "OR", field, quoted_apex, field, quoted_sub)
+        if uids is None:
+            # Fallback only when OR is unsupported or failed (not when OR returned 0 matches).
             seen_u: list[int] = []
             for q in (quoted_apex, quoted_sub):
-                if not q:
+                if not q or _deadline_exceeded(deadline):
                     continue
                 for u in _uid_search(box, field, q):
                     if u not in seen_u:

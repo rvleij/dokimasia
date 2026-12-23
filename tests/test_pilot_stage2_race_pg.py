@@ -266,7 +266,7 @@ class PilotStage2RacePgTests(DecisionFixture):
         try:
             with conn.cursor() as cur:
                 cur.execute(
-                    """SELECT indexname FROM pg_indexes
+                    """SELECT indexname, indexdef FROM pg_indexes
                        WHERE schemaname = 'dokimasia' AND indexname = ANY(%s)""",
                     ([
                         "decision_audit_decision_id_idx",
@@ -276,9 +276,9 @@ class PilotStage2RacePgTests(DecisionFixture):
                         "card_action_mailbox_delivery_action_idx",
                     ],),
                 )
-                found = {r[0] for r in cur.fetchall()}
+                defs = {r[0]: r[1] for r in cur.fetchall()}
             self.assertEqual(
-                found,
+                set(defs),
                 {
                     "decision_audit_decision_id_idx",
                     "decision_review_result_mailbox_decided_idx",
@@ -287,6 +287,7 @@ class PilotStage2RacePgTests(DecisionFixture):
                     "card_action_mailbox_delivery_action_idx",
                 },
             )
+            self.assertIn("lower(mailbox)", defs["investigator_outbox_delivery_idx"].lower())
         finally:
             conn.close()
 
@@ -441,5 +442,32 @@ class PilotStage2RacePgTests(DecisionFixture):
                 )
                 pao = cur.fetchone()
                 self.assertEqual((pao["status"], pao["reason"]), ("no_effect", "decision_resolved"))
+        finally:
+            conn.close()
+
+    def test_unused_unflag_restore_row_does_not_block_pending_profile_action_flag(self):
+        """An unclicked/unused card_action row (used_at IS NULL) must not suppress pending flagging."""
+        uid = 18774
+        mid = "<case212-unused-release@sender.example>"
+        raw = f"From: billing@sender.example\r\nMessage-ID: {mid}\r\nSubject: Unused\r\n\r\nBody\r\n".encode()
+        conn = db()
+        try:
+            self._seed_pilot_delivery(
+                conn, uid=uid, mid=mid, from_addr="billing@sender.example", raw=raw, outcome="",
+            )
+            with conn, conn.cursor() as cur:
+                cur.execute(
+                    """INSERT INTO dokimasia.card_action
+                       (nonce, action, mailbox, addr, mid, minted_at, used_at, applied_at, result, source_folder, uid, uidvalidity)
+                       VALUES ('nonce-rel-unused', 'unflag_restore', %s, 'billing@sender.example', %s,
+                               now(), NULL, NULL, 'wacht', 'INBOX', %s, 1)""",
+                    (MBOX, mid, uid),
+                )
+            box = _RaceTransport(raw, uid=uid, message_id=mid, initial_flags=(r"\Recent",))
+            cfg = self._cfg(mark_checked=True)
+
+            profile_actions.drain(conn.dsn, cfg, box)
+            self.assertEqual(len(box.profile_writes), 1)
+            self.assertIn(r"\Flagged", box.flags)
         finally:
             conn.close()

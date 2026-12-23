@@ -12,7 +12,7 @@ CREATE INDEX IF NOT EXISTS profile_action_outbox_pending_idx
     WHERE status IN ('pending', 'applying', 'copy_verified', 'uncertain');
 
 CREATE INDEX IF NOT EXISTS investigator_outbox_delivery_idx
-    ON dokimasia.investigator_outbox (mailbox, uidvalidity, uid, outbox_id DESC);
+    ON dokimasia.investigator_outbox (lower(mailbox), uidvalidity, uid, outbox_id DESC);
 
 CREATE INDEX IF NOT EXISTS card_action_mailbox_delivery_action_idx
     ON dokimasia.card_action (mailbox, uidvalidity, uid, action)

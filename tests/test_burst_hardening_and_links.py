@@ -242,6 +242,112 @@ class LinkScanDecouplingTests(unittest.TestCase):
         all_links = features.extract_links(msg, scan_limit + 1, include_plain=True)
         self.assertTrue(len(all_links) > scan_limit)
 
+    def test_tail_link_past_display_cap_hits_openphish_blocks_routine_escalation_and_blocks_provider_collision(self):
+        from dokimasia import escalation, main as main_mod, public_intel
+
+        # Paired messages: 40-link benign newsletter vs. 40-link newsletter with an external shortener/phish link at #30.
+        benign_msg = _newsletter_msg(40, from_addr="digest@ground.news", subject="Weekly Update")
+        benign_msg["List-Unsubscribe"] = "<https://ground.news/unsubscribe>"
+        pivot_msg = _newsletter_msg(
+            40,
+            from_addr="digest@ground.news",
+            subject="Weekly Update",
+            extra_link_at=(30, "https://pay-external.example/checkout", "Subscribe here"),
+        )
+        pivot_msg["List-Unsubscribe"] = "<https://ground.news/unsubscribe>"
+        scan_limit = max(25, features.LINK_SCAN_LIMIT)
+        all_benign = features.extract_links(benign_msg, scan_limit + 1, include_plain=True)[:scan_limit]
+        all_pivot = features.extract_links(pivot_msg, scan_limit + 1, include_plain=True)[:scan_limit]
+        display_pivot = all_pivot[:25]
+
+        # 1. OpenPhish host check over deduplicated all_links catches tail host at #30 (missed if using display[:25]).
+        class _FakeCur:
+            def __init__(self):
+                self._res = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def execute(self, sql, params=None):
+                if "to_regclass" in sql:
+                    self._res = [(True,)]
+                else:
+                    lookup = set(params[0]) if params else set()
+                    self._res = [("openphish_host", "pay-external.example")] if "pay-external.example" in lookup else []
+
+            def fetchone(self):
+                return self._res[0]
+
+            def fetchall(self):
+                return list(self._res)
+
+        fake_store = types.SimpleNamespace(
+            dsn="postgresql://fake",
+            db=types.SimpleNamespace(cursor=lambda: _FakeCur()),
+        )
+        hosts_full = list(dict.fromkeys(h for h in (features.safe_url_hostname(l["href"]) for l in all_pivot) if h))
+        hosts_disp = list(dict.fromkeys(h for h in (features.safe_url_hostname(l["href"]) for l in display_pivot) if h))
+        self.assertEqual(public_intel.check_local(fake_store, "ground.news", hosts_disp)["openphish_hosts"], [])
+        self.assertEqual(
+            [h["host"] for h in public_intel.check_local(fake_store, "ground.news", hosts_full)["openphish_hosts"]],
+            ["pay-external.example"],
+        )
+
+        # 2. escalation.assess_contact(..., links=all_links) rejects routine_newsletter_paid_service on tail shortener.
+        benign_facts = features.sender_facts(benign_msg)
+        pivot_facts = features.sender_facts(pivot_msg)
+        benign_sig = signals.rule_signals(benign_msg, authserv="mx.example.org", max_links=scan_limit)
+        pivot_sig = signals.rule_signals(pivot_msg, authserv="mx.example.org", max_links=scan_limit)
+        verdict = classify.Verdict(
+            verdict="safe", confidence=0.95, category="newsletter",
+            asks_for={"paid_service": True},
+        )
+        rel = {"in_n": 5, "out_n": 0, "in_junk": 0}
+        dom_rel = {"dom": "ground.news", "in_n": 5, "in_junk": 0}
+        clean_pay = {"accounts": [], "anchors": [], "unknown_accounts": [], "changed": False, "uncertain": False}
+        body_txt = "Weekly digest with subscription offer"
+        c_benign = escalation.assess_contact(
+            signals=benign_sig, verdict=verdict, body=body_txt, links=all_benign,
+            attachments=[], personal_score=0, facts=benign_facts, payment=clean_pay,
+            relation=rel, domain_relation=dom_rel, brand_verified=True,
+        )
+        c_pivot_display_only = escalation.assess_contact(
+            signals=pivot_sig, verdict=verdict, body=body_txt, links=display_pivot,
+            attachments=[], personal_score=0, facts=pivot_facts, payment=clean_pay,
+            relation=rel, domain_relation=dom_rel, brand_verified=True,
+        )
+        c_pivot_full = escalation.assess_contact(
+            signals=pivot_sig, verdict=verdict, body=body_txt, links=all_pivot,
+            attachments=[], personal_score=0, facts=pivot_facts, payment=clean_pay,
+            relation=rel, domain_relation=dom_rel, brand_verified=True,
+        )
+        self.assertTrue(c_benign.get("routine_paid_service"))
+        self.assertNotIn("paid_service", c_benign["intent"])
+        self.assertTrue(c_pivot_display_only.get("routine_paid_service"))
+        self.assertFalse(c_pivot_full.get("routine_paid_service"))
+        self.assertIn("paid_service", c_pivot_full["intent"])
+
+        # 3. _provider_collision_allowed stays strict whenever len(all_links) > len(display_links).
+        provider_dom = next(p for p, _ in main_mod.fp_domains.PROVIDER_COLLISIONS)
+        v_safe = classify.Verdict(
+            verdict="safe", confidence=0.95, category="personal",
+            sender_brand_fit="matches", provider_fields_complete=True,
+        )
+        body_info = {"plain": "hi", "html": "", "text": "hi"}
+        self.assertTrue(main_mod._provider_collision_allowed(
+            facts={"from_domain": provider_dom}, verdict=v_safe, payment=clean_pay,
+            inspection=set(), body_info=body_info, body_limit=4000,
+            links_truncated=False,
+        ))
+        self.assertFalse(main_mod._provider_collision_allowed(
+            facts={"from_domain": provider_dom}, verdict=v_safe, payment=clean_pay,
+            inspection=set(), body_info=body_info, body_limit=4000,
+            links_truncated=(len(all_pivot) > len(display_pivot)),
+        ))
+
 
 class InvestigatorMultiCallToolRecoveryTests(unittest.TestCase):
     def test_recovers_first_call_tool_after_think_block_fenced_and_raw(self):
@@ -356,6 +462,23 @@ class OrgPeerSubdomainSearchTests(unittest.TestCase):
                 )
                 self.assertEqual(len(items), 1)
                 self.assertEqual(items[0]["from_addr"], "welkom@mail.telegraaf.nl")
+                if support_or:
+                    self.assertEqual(len(box.conn.searches), 1)
+                else:
+                    self.assertEqual(len(box.conn.searches), 3)
+
+    def test_fetch_org_peer_history_cold_domain_does_not_repeat_searches_when_or_succeeds_empty(self):
+        box = self._make_fake_imap_box({}, support_or=True)
+        items = imap_context.fetch_org_peer_history(
+            box,
+            registrable_domain="cold-org.example",
+            exclude_addr="info@cold-org.example",
+            own_mailbox="reader@example.org",
+            folders=("INBOX",),
+        )
+        self.assertEqual(items, [])
+        # OR succeeded with 0 matches: must NOT fall back to 2 extra searches.
+        self.assertEqual(len(box.conn.searches), 1)
 
 
 class VtRequestPruningTests(unittest.TestCase):

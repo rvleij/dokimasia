@@ -319,6 +319,7 @@ def _gate(cur, mailbox, a, cfg):
         if drow and drow['status'] in ('answered', 'expired', 'withdrawn'):
             return 'decision_resolved'
     cur.execute('''SELECT EXISTS (SELECT FROM card_action WHERE mailbox=%s AND action='unflag_restore'
+                                   AND used_at IS NOT NULL
                                    AND ((uidvalidity=%s AND uid=%s)
                                         OR (addr=%s AND mid=%s AND mid IS NOT NULL AND mid <> ''))) AS released''',
                 (mailbox, a['uidvalidity'], a['uid'], a['from_addr'], a['message_id']))

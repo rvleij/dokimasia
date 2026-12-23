@@ -568,7 +568,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                     lookup_count=len(vt), cache_hits=sum(bool(item.get("cached")) for item in vt),
                     failures=failures)
     candidates = brand_candidates.eligible(msg, vt=vt, **gate_args)
-    link_hosts_local = [h for h in (features.safe_url_hostname(l["href"]) for l in links) if h]
+    link_hosts_local = list(dict.fromkeys(h for h in (features.safe_url_hostname(l["href"]) for l in all_links) if h))
     att_link_hosts_all = list(attachment_findings.get('link_hosts') or ())
     with telemetry.span("public_intel") as step:
         pub_intel = public_intel.check_local(
@@ -618,11 +618,11 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         )
         style_drift = conv_mod.check_and_update_sender_style(
             store, cfg.imap.mailbox, facts["from_addr"], msg, body,
-            facts=facts, links=links, attachments=attachments,
+            facts=facts, links=all_links, attachments=attachments,
             established=established_contact, dry_run=True,
         )
         style_feats = (style_drift or {}).get("features") or conv_mod.extract_style_features(
-            msg, body, links, attachments, facts=facts, mailbox=cfg.imap.mailbox,
+            msg, body, all_links, attachments, facts=facts, mailbox=cfg.imap.mailbox,
         )
         domain_style = conv_mod.check_and_update_domain_style(
             store, cfg.imap.mailbox, domain, style_feats,
@@ -676,7 +676,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         )
     )
     callback_signals = features.extract_callback_signals(
-        body, links, sender_domain=domain, extra_text=ocr_excerpt,
+        body, all_links, sender_domain=domain, extra_text=ocr_excerpt,
     )
     is_cold_pre = not (known["heard_from"] or known["sent_to"])
     pre_mb_surprise = tone_mod.evaluate_mailbox_surprise(
@@ -892,7 +892,8 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         and anomaly["floor"] == "safe" and not tactic_matches
         and _provider_collision_allowed(
             facts=facts, verdict=verdict, payment=payment, inspection=inspection,
-            body_info=body_info, body_limit=cfg.llm.max_body_chars, links_truncated=links_truncated,
+            body_info=body_info, body_limit=cfg.llm.max_body_chars,
+            links_truncated=(links_truncated or len(all_links) > len(links)),
         )
     )
     _need_post_verdict_sig = bool(
@@ -998,13 +999,13 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
     brand_verified = bool(
         domain and domain in {d.strip().lower() for d in _flatten_brands(brand_sets) if d}
     )
-    has_any_bill_link = bool(links) or ('http://' in (body or '').lower() or 'https://' in (body or '').lower())
+    has_any_bill_link = bool(all_links) or ('http://' in (body or '').lower() or 'https://' in (body or '').lower())
     bill_link_history = (
         store.shape_link_history(facts['from_addr'], message_id)
         if verdict.category == 'bill' and not payment.get('accounts') and has_any_bill_link and message_id
         else None
     )
-    contact = escalation.assess_contact(signals=sig, verdict=verdict, body=body, links=links,
+    contact = escalation.assess_contact(signals=sig, verdict=verdict, body=body, links=all_links,
                                         attachments=attachments, personal_score=personal_score,
                                         facts=facts, payment=payment, relation=relation,
                                         domain_relation=domain_relation,
@@ -1214,7 +1215,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
     # Capture history before writing this message. Later manual requests must
     # never use observations made after the original decision.
     history = bill_link_history
-    if (history is None and message_id and facts["from_addr"] and links
+    if (history is None and message_id and facts["from_addr"] and all_links
             and (decision.level or investigated or (inv_gate or {}).get("investigate"))
             and hasattr(store, "shape_link_history")):
         history = store.shape_link_history(facts["from_addr"], message_id)
@@ -2044,7 +2045,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             try:
                 conv_mod.check_and_update_sender_style(
                     store, cfg.imap.mailbox, facts["from_addr"], msg, body,
-                    facts=facts, links=links, attachments=attachments,
+                    facts=facts, links=all_links, attachments=attachments,
                     asks_for=verdict.asks_for, intent=verdict.category,
                     established=established_contact, dry_run=False,
                 )
