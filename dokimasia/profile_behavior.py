@@ -563,7 +563,7 @@ def _pilot_config(cur, mailbox):
 
 def run_round(dsn, imap, review):
     mailbox = imap.mailbox
-    with transaction(dsn, readonly=True) as cur:
+    with transaction(dsn, readonly=True, statement_timeout_ms=5000, lock_timeout_ms=1000) as cur:
         config = _pilot_config(cur, mailbox) if scope(cur, mailbox) else None
         if not config:
             return None
@@ -587,7 +587,7 @@ def run_round(dsn, imap, review):
         ended, maps = now(), {}
     finally:
         box.close()
-    with transaction(dsn) as cur:
+    with transaction(dsn, statement_timeout_ms=5000, lock_timeout_ms=1000) as cur:
         return apply_round(cur, mailbox, expected, started, ended, maps, bindings)
 
 

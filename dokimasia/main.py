@@ -500,10 +500,13 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
     if gaps:
         log.warning('attachment payment coverage incomplete: %s',
                     ','.join(r['status'] for r in gaps))
-    # One look-ahead item distinguishes a complete list from a clipped one.
-    links = features.extract_links(msg, cfg.limits.max_links + 1, include_plain=True)
-    links_truncated = len(links) > cfg.limits.max_links
-    links = links[:cfg.limits.max_links]
+    # Decouple deterministic sensor scanning (LINK_SCAN_LIMIT) from prompt display (cfg.limits.max_links)
+    # while keeping a look-ahead item so truncation past the deterministic scan ceiling stays fail-closed.
+    scan_limit = max(cfg.limits.max_links, features.LINK_SCAN_LIMIT)
+    all_links = features.extract_links(msg, scan_limit + 1, include_plain=True)
+    links_truncated = len(all_links) > scan_limit
+    all_links = all_links[:scan_limit]
+    links = all_links[:cfg.limits.max_links]
     # Evidence for the model: EVERY attachment. `risky_attachments` is a signal (it feeds
     # `Regel-hits`), and using it as the attachment list made a mail with a PDF read as
     # "Bijlagen: geen" next to a text saying "Bijgaand het uitslagformulier".
@@ -565,7 +568,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                     lookup_count=len(vt), cache_hits=sum(bool(item.get("cached")) for item in vt),
                     failures=failures)
     candidates = brand_candidates.eligible(msg, vt=vt, **gate_args)
-    link_hosts_local = [h for h in (features.safe_url_hostname(l["href"]) for l in links) if h]
+    link_hosts_local = list(dict.fromkeys(h for h in (features.safe_url_hostname(l["href"]) for l in all_links) if h))
     att_link_hosts_all = list(attachment_findings.get('link_hosts') or ())
     with telemetry.span("public_intel") as step:
         pub_intel = public_intel.check_local(
@@ -615,11 +618,11 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         )
         style_drift = conv_mod.check_and_update_sender_style(
             store, cfg.imap.mailbox, facts["from_addr"], msg, body,
-            facts=facts, links=links, attachments=attachments,
+            facts=facts, links=all_links, attachments=attachments,
             established=established_contact, dry_run=True,
         )
         style_feats = (style_drift or {}).get("features") or conv_mod.extract_style_features(
-            msg, body, links, attachments, facts=facts, mailbox=cfg.imap.mailbox,
+            msg, body, all_links, attachments, facts=facts, mailbox=cfg.imap.mailbox,
         )
         domain_style = conv_mod.check_and_update_domain_style(
             store, cfg.imap.mailbox, domain, style_feats,
@@ -673,7 +676,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         )
     )
     callback_signals = features.extract_callback_signals(
-        body, links, sender_domain=domain, extra_text=ocr_excerpt,
+        body, all_links, sender_domain=domain, extra_text=ocr_excerpt,
     )
     is_cold_pre = not (known["heard_from"] or known["sent_to"])
     pre_mb_surprise = tone_mod.evaluate_mailbox_surprise(
@@ -694,7 +697,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             result = sigmod.rule_signals(msg, brands=cfg.brands.names, brand_domains=brand_sets,
                                   authserv=cfg.imap.authserv_id, history_hits=known["heard_from"],
                                   sent_to=known["sent_to"], thread_level=thread_level,
-                                  trusted=cfg.trusted_senders, max_links=cfg.limits.max_links,
+                                  trusted=cfg.trusted_senders, max_links=scan_limit,
                                   own_senders=cfg.skip_review, own_domain=own_domain(cfg),
                                   rspamd_threshold=cfg.rspamd.review_score,
                                   personal_contact=personal_score > 0,
@@ -807,7 +810,8 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                                        domain_relation=domain_relation,
                                        mailbox_surprise_line=mb_surprise_line,
                                        composite_drift=composite_drift,
-                                       ocr_excerpt=ocr_excerpt)
+                                       ocr_excerpt=ocr_excerpt,
+                                       summary_links=all_links)
         api_key = classify.api_key_from_env(cfg.llm.key_env)
     # Coverage metadata is separate from all detection and policy inputs.
     # Only real failures/truncations mark inspection incomplete; benign or expected
@@ -888,7 +892,8 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         and anomaly["floor"] == "safe" and not tactic_matches
         and _provider_collision_allowed(
             facts=facts, verdict=verdict, payment=payment, inspection=inspection,
-            body_info=body_info, body_limit=cfg.llm.max_body_chars, links_truncated=links_truncated,
+            body_info=body_info, body_limit=cfg.llm.max_body_chars,
+            links_truncated=(links_truncated or len(all_links) > len(links)),
         )
     )
     _need_post_verdict_sig = bool(
@@ -994,13 +999,13 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
     brand_verified = bool(
         domain and domain in {d.strip().lower() for d in _flatten_brands(brand_sets) if d}
     )
-    has_any_bill_link = bool(links) or ('http://' in (body or '').lower() or 'https://' in (body or '').lower())
+    has_any_bill_link = bool(all_links) or ('http://' in (body or '').lower() or 'https://' in (body or '').lower())
     bill_link_history = (
         store.shape_link_history(facts['from_addr'], message_id)
         if verdict.category == 'bill' and not payment.get('accounts') and has_any_bill_link and message_id
         else None
     )
-    contact = escalation.assess_contact(signals=sig, verdict=verdict, body=body, links=links,
+    contact = escalation.assess_contact(signals=sig, verdict=verdict, body=body, links=all_links,
                                         attachments=attachments, personal_score=personal_score,
                                         facts=facts, payment=payment, relation=relation,
                                         domain_relation=domain_relation,
@@ -1210,7 +1215,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
     # Capture history before writing this message. Later manual requests must
     # never use observations made after the original decision.
     history = bill_link_history
-    if (history is None and message_id and facts["from_addr"] and links
+    if (history is None and message_id and facts["from_addr"] and all_links
             and (decision.level or investigated or (inv_gate or {}).get("investigate"))
             and hasattr(store, "shape_link_history")):
         history = store.shape_link_history(facts["from_addr"], message_id)
@@ -1314,7 +1319,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                     pub_intel=pub_intel, learned_spam=learned_spam,
                     domain_relation=domain_relation,
                     brand_verified=brand_verified, bill_warning=pre_bill_warning,
-                    imap_context=imap_ctx, link_history=history, current_links=links)
+                    imap_context=imap_ctx, link_history=history, current_links=all_links)
                 step.finish("partial" if report.get("ai_review_error") else "ok",
                             escalated=bool(report.get("ai_escalated")))
             report['completed'] = True
@@ -1431,7 +1436,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                     action=decision.action, route=decision.route, result=done,
                     payment=attachment_text.durable_payment(payment), virustotal=vt)
     snapshot = investigation_evidence.snapshot(
-        signals=sig, verdict=verdict, payment=payment, links=links, history=history,
+        signals=sig, verdict=verdict, payment=payment, links=all_links, history=history,
         incomplete=bool(inspection - {"inspection_disabled"}), ocr_has_text=bool(ocr_excerpt),
         brand_verified=brand_verified, relation=relation,
         max_links=cfg.limits.max_links,
@@ -1752,7 +1757,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             if inv_uv > 0:
                 inv_payload = investigator_worker.build_job_payload(
                     facts=facts, auth=sig['auth'], signals=inv_sig, verdict=verdict,
-                    decision=decision, links=links, attachments=attachments,
+                    decision=decision, links=all_links, attachments=attachments,
                     payment=payment, relation=relation, domain_relation=domain_relation,
                     identity_ctx=identity_ctx, thread_pivot=thread_pivot,
                     style_drift=style_drift, infra_drift=infra_drift,
@@ -2040,7 +2045,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             try:
                 conv_mod.check_and_update_sender_style(
                     store, cfg.imap.mailbox, facts["from_addr"], msg, body,
-                    facts=facts, links=links, attachments=attachments,
+                    facts=facts, links=all_links, attachments=attachments,
                     asks_for=verdict.asks_for, intent=verdict.category,
                     established=established_contact, dry_run=False,
                 )
@@ -2519,6 +2524,8 @@ def run_once(cfg: Config, *, dry_run: bool = False) -> int:
             print(f"niets nieuws (last_uid={last})")
         if not dry_run and pilot:
             profile_actions.drain(getattr(store, 'dsn', None), cfg, box)
+        if not dry_run and isinstance(store, Store) and _investigator_harness_enabled():
+            investigator_worker.drain_outbox(store, cfg, box)
         return 0
     finally:
         box.close()
@@ -2648,10 +2655,10 @@ def run_forever(cfg: Config) -> int:
                             "catchup processed=%d skipped=%d status=%s",
                             catchup_res["processed"], catchup_res["skipped"], catchup_res["status"],
                         )
-            if isinstance(store, Store) and _investigator_harness_enabled():
-                investigator_worker.drain_outbox(store, cfg, box)
             if pilot:
                 profile_actions.drain(getattr(store, 'dsn', None), cfg, box)
+            if isinstance(store, Store) and _investigator_harness_enabled():
+                investigator_worker.drain_outbox(store, cfg, box)
             if isinstance(store, Store) and _sent_watch_enabled():
                 try:
                     from . import sent_watch
