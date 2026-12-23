@@ -323,6 +323,7 @@ class Rank4Pg(ProfileFixture, unittest.TestCase):
 
     def test_closed_gate_null_mid_and_legacy_routes(self):
         self.http()
+        self.query("INSERT INTO profile_manual_gate(mailbox,mode,actor,reason) VALUES(%s,'off','TEST','TEST')", (BOX,))
         ident, _ = self.question()
         self.assertEqual(self.request(f'/decisions/{ident}?confirm=review_spam')[0], 400)
         self.query("INSERT INTO profile_manual_gate(mailbox,mode,actor,reason) VALUES(%s,'spam_restore','TEST','TEST')", (BOX,))
@@ -530,9 +531,9 @@ class W1MigrationLedgerPg(ProfileFixture, unittest.TestCase):
         import shutil
         from dokimasia.store import discover_migrations, migrate_schema, verify_migrations
 
-        # 1. Migrations 001..015 applied by fixture -> verify is green and phase is post-017.
+        # 1. Migrations 001..016 applied by fixture -> verify is green and phase is post-017.
         expected = discover_migrations()
-        self.assertEqual([m['version'] for m in expected], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
+        self.assertEqual([m['version'] for m in expected], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
         with self.admin.cursor() as cur:
             self.assertEqual(verify_migrations(cur), [])
             self.assertEqual(deployed.read_rollback_phase(cur), 'post-017')

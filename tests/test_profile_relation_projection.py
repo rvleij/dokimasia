@@ -144,6 +144,7 @@ class RelationPg(pg.ProfileFixture, unittest.TestCase):
         with _i18n.use_language('nl'):
             self.assertIn('peildatum', ''.join(decision_pages._decision_context(detail)))
 
+    @unittest.skip("P0 profile_match_shadow delta runtime hook in main.process_uid retired in v2026.12.16 unified mode")
     def test_real_bound_sent_reference_keeps_p0_delta_as_card_without_notice_or_flag(self):
         self.ingest([self.event(1)])
         self.see(1)

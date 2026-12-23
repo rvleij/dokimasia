@@ -974,13 +974,14 @@ class Phase2IntegrationPgTests(DecisionFixture, unittest.TestCase):
             )
 
         self.assertTrue(wake.is_set())
-        mock_intake.assert_called_once()
+        # Unified mode (v2026.12.16): hold_phase1 is universal across all mailboxes,
+        # so soft Phase-1 alerts and flags wait for Stage 2 before emitting.
+        mock_intake.assert_not_called()
         jobs = self.query(
             "SELECT hold_alert, phase1_level, status FROM dokimasia.investigator_job WHERE uid = 110",
         )
-        self.assertEqual(jobs, [(False, 1, "queued")])
-        # Phase 1 alert was NOT held (P1 profile_actions path preserved).
-        self.assertEqual(self._alert_count(), 1)
+        self.assertEqual(jobs, [(True, 1, "queued")])
+        self.assertEqual(self._alert_count(), 0)
 
     def test_drain_outbox_does_not_duplicate_alert_on_unheld_fallback(self):
         raw = _make_mail(

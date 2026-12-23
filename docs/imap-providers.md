@@ -62,7 +62,8 @@ The default experience is unchanged: **no marker = nothing found**, **flag = be 
 #### Opt-in "Checked" marker (`mark_checked = true`)
 - Applied only on a **final clean verdict**: never while a deep Investigator review is pending (the Investigator stamps it when it confirms the mail is clean), never in `dark` mode, never during observe-only catch-up, and never for `skip_review` mail.
 - Never sets `\Flagged` or `\Seen`; it is removed again if the Investigator later upgrades the mail to a warning.
-- Profile-enrolled mailboxes in `card_only` policy (or with a halted/held profile outbox) skip it, like every other automatic IMAP write.
+- Mailboxes configured in `card_only` mode — or paused in `card_only` by the safety circuit-breaker / Portal pause toggle — skip `Dokimasia-Checked` like every other automatic IMAP write.
+- **Capability-adaptive durable outbox:** Every non-dark PostgreSQL mailbox uses the durable `profile_action_outbox` with crash-safe checkpoints and automatic circuit-breaker pausing on uncertain IMAP acknowledgements. Servers advertising `CONDSTORE` + `UIDPLUS` + `\*` (Dovecot, Mailcow, Fastmail, Cyrus) use **Tier A** conditional `UNCHANGEDSINCE` + `COPYUID` + `UID EXPUNGE`; Gmail (`X-GM-EXT-1`, `[Gmail]/Spam`) and generic IMAP servers use **Tier B** with SHA-256 digest readback, Gmail label mirroring, ledger-proven flag ownership, and guarded `safe_expunge`.
 
 #### Client compatibility
 

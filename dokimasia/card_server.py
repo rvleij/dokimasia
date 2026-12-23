@@ -949,6 +949,9 @@ class CardHandler(BaseHTTPRequestHandler):
         catchup_match = re.fullmatch(r'/catchup/([A-Za-z0-9._-]{1,64})', self.path)
         if catchup_match:
             return self._portal_catchup_command(catchup_match[1])
+        wp_match = re.fullmatch(r'/mailbox/([A-Za-z0-9._-]{1,64})/write-policy', self.path)
+        if wp_match:
+            return self._portal_write_policy(wp_match[1])
         if path == P0_SCOPE_PATH:
             self.close_connection = True
             return self._p0_scope(Permission.ANSWER_DECISIONS)
@@ -1230,6 +1233,74 @@ class CardHandler(BaseHTTPRequestHandler):
         loc = '/?' + '&'.join(params)
         return self._respond(303, '', headers=(('Location', loc),))
 
+    WRITE_POLICY_NOTICES = frozenset({
+        'write_policy_paused', 'write_policy_resumed', 'write_policy_blocked_uncertain',
+    })
+
+    def _portal_write_policy(self, label: str):
+        self.close_connection = True
+        acl = self.server.decision_access if isinstance(self.server, CardHTTPServer) else None
+        if not self._portal_writable() or acl is None:
+            return self._respond(404, '')
+        provider, principal = self._authenticate(acl)
+        if principal is None:
+            return self._respond(401, '')
+        if not self._origin_ok(allow_missing=False):
+            return self._respond(403, decision_pages.page(
+                i18n.t('decisions.denied_title'), f'<p>{i18n.t("decisions.denied_origin")}</p>'))
+        pairs = self._bounded_form(3)
+        form = dict(pairs or [])
+        allowed_fields = {'csrf', 'command', 'selected'}
+        if (not pairs or len(pairs) != len(form)
+                or not {'csrf', 'command'}.issubset(form.keys())
+                or set(form.keys()) - allowed_fields):
+            return self._respond(400, '')
+        cmd = form['command'].strip().lower()
+        if cmd not in portal_read.WRITE_POLICY_COMMANDS:
+            return self._respond(400, '')
+        conn = None
+        try:
+            key = cards.resolve_secret()
+            if not decision_csrf.valid(key, principal, self.headers, form['csrf'], secure=self._cookie_secure(provider)):
+                return self._respond(403, decision_pages.page(
+                    i18n.t('decisions.denied_title'), f'<p>{i18n.t("decisions.denied_csrf")}</p>'))
+            read_labels = acl.mailboxes(principal, Permission.READ_DECISIONS)
+            if label not in read_labels or not acl.allows(principal, Permission.ANSWER_DECISIONS, label):
+                return self._respond(403, '')
+            from . import instance as _instance
+            try:
+                mailbox = _instance.current_instance().address_for(label)
+            except (KeyError, RuntimeError):
+                return self._respond(404, '')
+            if not mailbox:
+                return self._respond(404, '')
+            actor = decisions.actor_for(principal, key)
+            conn = self.server.store_factory()
+            result = portal_read.execute_mailbox_write_pause(
+                conn, mailbox=mailbox, command=cmd, actor=actor,
+            )
+        except Exception:
+            return self._respond(500, decision_pages.page(
+                i18n.t('decisions.save_failed_title'),
+                f'<p><a href="/">{html.escape(i18n.t("nav.overview"))}</a></p>'))
+        finally:
+            if conn is not None:
+                conn.close()
+        notice_key = {
+            'paused': 'write_policy_paused',
+            'resumed': 'write_policy_resumed',
+            'blocked_uncertain': 'write_policy_blocked_uncertain',
+        }.get(result)
+        if not notice_key:
+            return self._respond(400, '')
+        sel = form.get('selected', '').strip()
+        params = []
+        if sel and len(read_labels) > 1 and sel in read_labels:
+            params.append(f'mailbox={urllib.parse.quote(sel, safe="")}')
+        params.append(f'melding={notice_key}')
+        loc = '/?' + '&'.join(params)
+        return self._respond(303, '', headers=(('Location', loc),))
+
     def _portal_get(self, query, decision_id=None):
         server = self.server
         if not isinstance(server, CardHTTPServer):
@@ -1443,7 +1514,7 @@ class CardHandler(BaseHTTPRequestHandler):
                 selected = mb_q
             if 'melding' in qparams:
                 m_q = qparams['melding']
-                if m_q not in self.CATCHUP_NOTICES:
+                if m_q not in (self.CATCHUP_NOTICES | self.WRITE_POLICY_NOTICES):
                     return self._respond(404, '')
                 melding = m_q
         conn = None
@@ -1463,7 +1534,10 @@ class CardHandler(BaseHTTPRequestHandler):
                 rows, recent, running, stats = decision_read.inbox(conn, scoped, actor=actor)
                 harness = stats.get('agent_harness') or {}
                 writable = frozenset()
-                if self._portal_writable() and harness.get('sent_watch_dismissible') and harness.get('sent_watch_alerts'):
+                if self._portal_writable() and (
+                    (harness.get('sent_watch_dismissible') and harness.get('sent_watch_alerts'))
+                    or harness.get('mailbox_action_status')
+                ):
                     writable = frozenset(portal_read._scope(
                         set(scoped) & acl.mailboxes(principal, Permission.ANSWER_DECISIONS)))
                 au_status = cluster_status.read_auto_update_status() if is_operator else None

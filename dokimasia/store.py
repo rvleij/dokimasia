@@ -469,13 +469,16 @@ class Store(ScopedLedger):
         row = self._one("SELECT v FROM meta WHERE k=%s", (f"uidvalidity:{mailbox}",))
         return int(row["v"]) if row else None
 
-    def set_uidvalidity(self, mailbox: str, value: int) -> None:
+    def set_uidvalidity(self, mailbox: str, value: int, *, preserve_history: bool = False) -> None:
         old = self.uidvalidity(mailbox)
         self._exec("INSERT INTO meta(k,v) VALUES(%s,%s) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
                    (f"uidvalidity:{mailbox}", str(value)))
         if old is not None and old != value:
-            # Dovecot recreated the mailbox: every stored UID is meaningless now.
-            self._exec("DELETE FROM mail WHERE mailbox=%s", (mailbox,))
+            # Dovecot recreated the mailbox: reset the UID cursor. When preserve_history is True
+            # (unified outbox mode), keep historical mail rows keyed by old uidvalidity for
+            # delivery deduplication and audit trail.
+            if not preserve_history:
+                self._exec("DELETE FROM mail WHERE mailbox=%s", (mailbox,))
             self._exec("DELETE FROM meta WHERE k=%s", (f"last_uid:{mailbox}",))
 
     def last_uid(self, mailbox: str) -> int:

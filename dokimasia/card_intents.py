@@ -584,6 +584,47 @@ def _ledger_proves_dokimasia_flagged(
                                     matched = True
                                     break
 
+                    if not matched:
+                        pao_tbl = _resolve_pg_optional_table(cur, "profile_action_outbox")
+                        par_tbl = _resolve_pg_optional_table(cur, "profile_action_receipt")
+                        pds_tbl = _resolve_pg_optional_table(cur, "profile_decision_source")
+                        if pao_tbl and par_tbl and pds_tbl:
+                            if has_uid_identity:
+                                cur.execute(
+                                    f"""SELECT r.reason, r.proof
+                                    FROM {pao_tbl} o
+                                    JOIN {par_tbl} r USING (action_id)
+                                    JOIN {pds_tbl} s ON s.mailbox = o.mailbox AND s.source_key = o.source_key
+                                    WHERE lower(o.mailbox) = %s
+                                      AND o.effective_action = 'flag'
+                                      AND o.status = 'succeeded'
+                                      AND r.status = 'succeeded'
+                                      AND s.uidvalidity = %s AND s.uid = %s""",
+                                    (mb_low, uv_val, uid_val),
+                                )
+                            elif mid_low:
+                                cur.execute(
+                                    f"""SELECT r.reason, r.proof
+                                    FROM {pao_tbl} o
+                                    JOIN {par_tbl} r USING (action_id)
+                                    JOIN {pds_tbl} s ON s.mailbox = o.mailbox AND s.source_key = o.source_key
+                                    JOIN {mail_tbl} m ON m.mailbox = s.mailbox AND m.uidvalidity = s.uidvalidity AND m.uid = s.uid
+                                    WHERE lower(o.mailbox) = %s
+                                      AND o.effective_action = 'flag'
+                                      AND o.status = 'succeeded'
+                                      AND r.status = 'succeeded'
+                                      AND lower(btrim(COALESCE(m.message_id, ''))) = %s""",
+                                    (mb_low, mid_low),
+                                )
+                            else:
+                                cur.execute("SELECT NULL, NULL WHERE false")
+                            for reason_val, proof_val in cur.fetchall() or ():
+                                if str(reason_val or "").strip() == "flag_verified":
+                                    if isinstance(proof_val, dict) and proof_val.get("flagged") is False:
+                                        continue
+                                    matched = True
+                                    break
+
                     if use_savepoint:
                         cur.execute("RELEASE SAVEPOINT mg_ledger_flag_chk")
                 except Exception:

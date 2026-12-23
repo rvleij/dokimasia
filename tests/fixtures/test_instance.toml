@@ -13,7 +13,6 @@ address = "robin@example.com"
 alert_recipient = "robin"
 role = "operator"
 enable_relation_v2 = false
-enable_profile_guard = false
 
 [mailboxes.partner]
 address = "partner@example.com"

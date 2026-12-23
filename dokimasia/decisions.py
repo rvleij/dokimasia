@@ -81,7 +81,7 @@ def manual_receipts(cur, d):
     cur.execute('SELECT * FROM profile_manual_portal WHERE mailbox=%s AND decision_id=%s', (d['mailbox'], d['id']))
     d['manual_actions'] = {r['effective_action']: r for r in cur.fetchall()}
     original = d['manual_actions'].get('spam_to_junk')
-    if (original and original['status'] == 'succeeded' and original['cohort']
+    if (original and original['status'] == 'succeeded' and original['cohort'] is not None
             and original['mode'] in ('spam_restore', 'restore_only')
             and 'restore_inbox' not in d['manual_actions']):
         from . import i18n

@@ -266,6 +266,7 @@ def _prepare(conn, recipient, kind, after, *, urgent=None, slot=None):
                              AND message_id=e.message_id AND status='classified'
                            HAVING count(*)=1) em ON TRUE
                        WHERE d.mailbox=ANY(%s) AND d.published_at >= %s AND (''' + selection + ''')
+                         AND (d.kind <> 'mail' OR d.alert_id IS NOT NULL)
                          AND COALESCE((to_jsonb(d)->>'suppress_push')::boolean, false) IS NOT TRUE
                          AND NOT EXISTS (SELECT 1 FROM decision_notice_member o
                              WHERE o.decision_id=d.id AND o.recipient=%s)
@@ -562,6 +563,7 @@ def _send_batch(conn, batch, recipient, *, scheduled=False):
         cur.execute('''SELECT d.id FROM decision_notice_member o
                        JOIN decision d ON d.id=o.decision_id
                        WHERE o.batch_id=%s AND d.status<>'withdrawn' AND to_jsonb(d)->>'advice_for' IS NULL
+                         AND (d.kind <> 'mail' OR d.alert_id IS NOT NULL)
                          AND (%s OR (d.status='open' AND d.deadline > CURRENT_TIMESTAMP))
                        ORDER BY d.id LIMIT 1''',
                     (batch, row['kind'] == 'night'))
@@ -659,6 +661,7 @@ def flush(conn, recipient, after, *, service_after=None):
         cur.execute('''SELECT
             (SELECT count(*) FROM decision d WHERE d.mailbox=ANY(%s) AND d.published_at >= %s''' + ready + '''
              AND d.status='open' AND d.deadline > CURRENT_TIMESTAMP AND to_jsonb(d)->>'advice_for' IS NULL
+             AND (d.kind <> 'mail' OR d.alert_id IS NOT NULL)
              AND COALESCE((to_jsonb(d)->>'suppress_push')::boolean, false) IS NOT TRUE
              AND NOT EXISTS (
                  SELECT 1 FROM decision_notice_member o JOIN decision_notice_batch b ON b.id=o.batch_id
@@ -677,6 +680,7 @@ def _flush_night(conn, recipient, after, boxes):
         cur.execute('''SELECT DISTINCT d.notice_due_at FROM decision d
                        WHERE d.mailbox=ANY(%s) AND d.published_at >= %s
                          AND d.status<>'withdrawn' AND d.notice_due_at <= decision_notice_clock()
+                         AND (d.kind <> 'mail' OR d.alert_id IS NOT NULL)
                          AND COALESCE((to_jsonb(d)->>'suppress_push')::boolean, false) IS NOT TRUE
                          AND NOT EXISTS (SELECT 1 FROM decision_notice_member m
                              WHERE m.decision_id=d.id AND m.recipient=%s)

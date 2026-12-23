@@ -77,6 +77,31 @@ DOKIMASIA_ATTACHMENT_EXTRACTION=1 docker compose --profile attachments up -d
 
 ---
 
+## Upgrading to `v2026.12.16` (Unified Mode Cutover Guide)
+
+`v2026.12.16` retires the historical split between **Pilot Mode** (`profile_scope` / `profile_action_outbox`) and **Standard Mode**, unifying every PostgreSQL-backed mailbox onto one single, capability-adaptive architecture. **No detection rules, AI verdicts, safety floors, or mailbox actions are removed.**
+
+### What changes automatically on upgrade (Migration `016`)
+
+1. **Single steady-state mode (`[actions].mode` in mailbox TOML):**
+   - Your mailbox TOML `[actions].mode` (`dark` | `card_only` | `flag_only` | `move`) is now the single source of truth for normal operation.
+   - **Legacy Pilot mailboxes** that previously had `profile_action_policy.mode = 'flag_only'` in PostgreSQL and `mode = "move"` in their mailbox TOML cut over cleanly to TOML `move` automatically (unread high-risk phishing moves to `AI Quarantine` via the durable outbox without needing a 14-day grant; `\Seen` messages still fall back to flagging in `INBOX`).
+   - **Paused mailboxes** currently in `profile_action_policy.mode = 'card_only'` remain paused in `card_only` until explicitly resumed in the Portal (or via `python3 -m dokimasia.profile_actions resume <mailbox>`).
+2. **Universal `hold_phase1` and live `review_feedback`:**
+   - Soft Phase-1 reviews queued for the Stage-2 Investigator now hold flags and push alerts on **all** mailboxes (preventing cleared-mail false flags during bursts), and Migration `016` automatically deactivates legacy P0 `profile_scope.active` flags (preserving all historical P0 tables intact) so former Pilot mailboxes immediately switch onto live `review_feedback` learning.
+3. **Manual *"This is spam"* + *Undo* enabled for all mailboxes:**
+   - Every non-dark mailbox gets the Portal *"This is spam"* action targeting its resolved `[folders].spam` (`\Junk`, `Junk`, `Spam`, `[Gmail]/Spam`) with *Undo* (`restore_inbox`). Set `[actions].allow_manual_spam_move = false` in a mailbox TOML to disable IMAP spam moves for that mailbox.
+4. **Default-on folder-move learning (`profile_behavior`):**
+   - Every non-dark mailbox automatically monitors confirmed human moves into `Junk`/`Spam` and `Archive` using read-only `Message-ID` header peeks (`BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]`), updating per-mailbox relation baselines (`contact.in_junk` and authenticated, non-hard `contact.in_n`) and feeding tactic/calibration learning. Set `[actions].monitor_folder_moves = false` in a mailbox TOML to opt out.
+5. **Graceful `UIDVALIDITY` recovery & Portal Pause/Resume controls:**
+   - An INBOX `UIDVALIDITY` reset supersedes stale pending outbox rows, pauses automatic writes (`card_only`), preserves mail history, and keeps read-only intake alive instead of crash-looping.
+   - Mailbox owners (with `ANSWER_DECISIONS` on their mailbox) and operators can pause, resume, or acknowledge uncertain IMAP receipts directly from the Portal Overview (or headless CLI: `python3 -m dokimasia.profile_actions status|pause|resume <mailbox>`).
+6. **Deprecated configuration cleanup:**
+   - Remove `enable_profile_guard` from `config/instance.toml` if present (it is still accepted with a deprecation warning during upgrade).
+   - Legacy P0 historical tables (`profile_scope`, `profile_observation`, `profile_delivery`, `profile_behavior_pilot`) are preserved untouched in PostgreSQL for audit history and safe rollback; no manual SQL cleanup is required.
+
+---
+
 ## Automatic Updates (Opt-In)
 
 The `ops` scheduler can periodically inspect your configured container registry (`ghcr.io/rvleij` or `docker.io/rvleij`) for new releases or `main` builds and either notify the operator (`mode = "notify_only"`, default) or automatically apply updates via a short-lived detached updater container (`mode = "apply"`).

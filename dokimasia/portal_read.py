@@ -276,6 +276,23 @@ def _inbox_catchup_rows(cur, scope: list[str]) -> list[dict]:
     return [dict(r) for r in rows]
 
 
+def _mailbox_action_status_rows(cur, scope: list[str]) -> list[dict]:
+    if not scope or not _regclass_exists(cur, 'dokimasia.mailbox_action_status'):
+        return []
+    rows = _safe_query(
+        cur,
+        '''SELECT mailbox, policy_mode, paused, policy_actor, policy_reason,
+                  policy_recorded_at, pending_count, applying_count, uncertain_count,
+                  latest_uncertain_action_id, latest_uncertain_action,
+                  latest_uncertain_reason, latest_uncertain_at, manual_gate_mode
+           FROM dokimasia.mailbox_action_status
+           WHERE mailbox = ANY(%s)
+           ORDER BY mailbox''',
+        (scope,),
+    )
+    return [dict(r) for r in (rows or ())]
+
+
 def dismiss_sent_watch_alert(conn, labels, alert_id: int, actor: str) -> bool:
     with conn, conn.cursor() as cur:
         cur.execute('SELECT dokimasia.dismiss_sent_watch_alert(%s, %s, %s)',
@@ -292,6 +309,7 @@ def overview_agent_summary(cur, scope: list[str], *, actor=None) -> dict:
         'investigator_7d': {'total': 0, 'cleared': 0, 'upgraded': 0},
         'flood_status': [],
         'inbox_catchup': [],
+        'mailbox_action_status': [],
     }
     if not scope:
         return out
@@ -349,6 +367,7 @@ def overview_agent_summary(cur, scope: list[str], *, actor=None) -> dict:
         }
     out['flood_status'] = _flood_status_rows(cur, scope)
     out['inbox_catchup'] = _inbox_catchup_rows(cur, scope)
+    out['mailbox_action_status'] = _mailbox_action_status_rows(cur, scope)
     return out
 
 
@@ -1419,4 +1438,40 @@ def execute_catchup_command(
         )
         row = cur.fetchone()
     return str(row[0]) if row and row[0] is not None else 'invalid'
+
+
+WRITE_POLICY_COMMANDS = frozenset({'pause', 'resume', 'ack_resume'})
+
+
+def execute_mailbox_write_pause(
+    conn,
+    *,
+    mailbox: str,
+    command: str,
+    actor: str,
+) -> str:
+    """Pause or resume automatic IMAP writes for a mailbox via SECURITY DEFINER RPC."""
+    cmd = (command or '').strip().lower()
+    if cmd not in WRITE_POLICY_COMMANDS:
+        return 'invalid'
+    if cmd == 'pause':
+        paused, reason, ack = True, 'portal_manual_pause', False
+    elif cmd == 'ack_resume':
+        paused, reason, ack = False, 'portal_ack_resumed', True
+    else:
+        paused, reason, ack = False, 'portal_resumed', False
+    with conn, conn.cursor() as cur:
+        cur.execute(
+            'SELECT dokimasia.set_mailbox_write_pause(%s, %s, %s, %s, %s)',
+            (mailbox, paused, actor, reason, ack),
+        )
+        row = cur.fetchone()
+    payload = row[0] if row else None
+    if isinstance(payload, dict):
+        status = str(payload.get('status') or '')
+        if status == 'uncertain_pending':
+            return 'blocked_uncertain'
+        if status in ('paused', 'resumed'):
+            return status
+    return 'invalid'
 

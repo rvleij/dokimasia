@@ -1981,24 +1981,16 @@ def _profile_imap_blocked_reason(
     from_addr: str,
     expected_mid: str,
 ) -> str | None:
-    """Enforce P1 profile_scope stop-switches (card_only, outbox halt, trusted/held) before IMAP writes."""
+    """Enforce unified mailbox write circuit breaker (card_only, outbox halt, trusted/held) before IMAP writes."""
+    if getattr(getattr(cfg, "actions", None), "mode", "dark") == "card_only":
+        return "profile_card_only"
     try:
         with db.cursor(cursor_factory=RealDictCursor) as cur:
-            cur.execute("SELECT to_regclass('dokimasia.profile_scope') IS NOT NULL AS ok")
-            if not (cur.fetchone() or {}).get("ok"):
-                return None
-            cur.execute(
-                """SELECT EXISTS (
-                    SELECT 1 FROM dokimasia.profile_scope
-                    WHERE mailbox = %s AND active AND cutoff <= clock_timestamp()
-                ) AS enrolled""",
-                (mailbox,),
-            )
-            if not (cur.fetchone() or {}).get("enrolled"):
-                return None
-            from . import profile_actions
-            if profile_actions.policy(cur, mailbox).get("mode") != "flag_only":
-                return "profile_card_only"
+            cur.execute("SELECT to_regclass('dokimasia.profile_action_policy') IS NOT NULL AS ok")
+            if (cur.fetchone() or {}).get("ok"):
+                from . import profile_actions
+                if profile_actions.is_paused(cur, mailbox):
+                    return "profile_card_only"
             cur.execute("SELECT to_regclass('dokimasia.profile_action_outbox') IS NOT NULL AS ok")
             if (cur.fetchone() or {}).get("ok"):
                 cur.execute(
@@ -2027,7 +2019,7 @@ def _profile_imap_blocked_reason(
                     if (cur.fetchone() or {}).get("held"):
                         return "profile_human_hold"
     except Exception as exc:
-        log.warning("investigator profile_scope guard check failed (%s); blocking IMAP write", type(exc).__name__)
+        log.warning("investigator mailbox write guard check failed (%s); blocking IMAP write", type(exc).__name__)
         return "profile_guard_unavailable"
     return None
 
@@ -3149,18 +3141,55 @@ def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
         _update_mail_evidence(cur, mailbox, uidvalidity, uid, inv_patch)
         if emit_card and isinstance(store, Store):
             kind, text = _format_outbox_alert(row, payload)
-            alert_kw = {"suppress_push": True} if catchup_suppress_push else {}
-            store.add_decision_alert(
-                kind,
-                text,
-                uid=uid,
-                addr=from_addr,
-                mid=expected_mid,
-                source_folder=source_folder,
-                sender_name=sender_name,
-                in_transaction=True,
-                **alert_kw,
-            )
+            snap_digest = str(payload.get("raw_sha256") or payload.get("delivery_sha256") or "").strip()
+            bound_stage2 = False
+            if snap_digest and len(snap_digest) == 64:
+                try:
+                    from . import profile_actions
+                    with db.cursor(cursor_factory=RealDictCursor) as pcur:
+                        res_s2 = profile_actions.enqueue_stage2_action(
+                            pcur,
+                            mailbox=mailbox,
+                            uv=uidvalidity,
+                            uid=uid,
+                            snapshot=snap_digest,
+                            dossier={
+                                "version": 1,
+                                "level": target_level,
+                                "hard": bool((payload.get("signals") or {}).get("hard")),
+                                "high_confidence_hard": bool(target_level >= 3),
+                                "payment_change": bool((payload.get("payment") or {}).get("changed")),
+                                "shape": False,
+                                "delta": False,
+                                "protected": False,
+                                "sender_unique": bool(from_addr and "@" in from_addr),
+                            },
+                            action=target_action,
+                            colour=target_colour,
+                            may_flag=False,
+                            may_move=False,
+                            kind=kind,
+                            text=text,
+                            sender_name=sender_name,
+                            suppress_push=bool(catchup_suppress_push),
+                            emit_alert=True,
+                        )
+                    bound_stage2 = bool(res_s2.get("decision_id"))
+                except Exception as exc:
+                    log.warning("stage2 unified card binding fallback (%s)", type(exc).__name__)
+            if not bound_stage2:
+                alert_kw = {"suppress_push": True} if catchup_suppress_push else {}
+                store.add_decision_alert(
+                    kind,
+                    text,
+                    uid=uid,
+                    addr=from_addr,
+                    mid=expected_mid,
+                    source_folder=source_folder,
+                    sender_name=sender_name,
+                    in_transaction=True,
+                    **alert_kw,
+                )
         if moved_ok:
             _update_decision_source_folder(cur, mailbox, uidvalidity, uid, source_folder)
         _finish_outbox(cur, outbox_id, final_status, imap_detail)

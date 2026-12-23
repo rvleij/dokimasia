@@ -291,60 +291,45 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
     effective_suppress_push = bool(suppress_push or catchup)
     relation_first_seen = datetime.now(timezone.utc)
     store.mailbox = cfg.imap.mailbox
-    if card_guard is None and not dry_run and isinstance(store, Store) and _profile_guard_live(cfg, store):
-        card_guard = bool(store._one("SELECT to_regclass('profile_action_outbox') AS installed")['installed'])
-    pilot = bool(card_guard) and not dry_run and (
-        (bool(PROFILE_PILOT) and cfg.imap.mailbox == PROFILE_PILOT) or _profile_guard_live(cfg, store))
-    if pilot and not isinstance(store, Store):
-        raise RuntimeError('pilot requires PostgreSQL; automatic treatment refused')
-    observer = _profile_collector(cfg, store, dry_run)
-    observed = _profile_alias(store, observer, uid)
+    if card_guard is None and not dry_run and isinstance(store, Store):
+        card_guard = _profile_guard_live(cfg, store) and hasattr(box, 'profile_probe')
+    unified_outbox = bool(card_guard) and not dry_run and isinstance(store, Store)
+    pilot = unified_outbox
     try:
         with telemetry.span("fetch", attempt=attempt, retry=attempt > 1) as step:
             raw = box.fetch_raw(uid)
             step.finish("ok", size_bytes=len(raw))
     except Exception:
-        if observed is not None and observer is not None:
-            observer.note(observed, 'fetch_error')
         raise
     try:
         with telemetry.span("parse"):
             msg = features.parse_message(raw)
             facts = features.sender_facts(msg, cfg.brands.names)
             message_id = (msg.get("Message-ID") or "").strip()
-            if pilot and (len(msg.get_all('Message-ID', [])) != 1 or not mid_digest(message_id)):
+            if unified_outbox and (len(msg.get_all('Message-ID', [])) != 1 or not mid_digest(message_id)):
                 message_id = ''  # ambiguous or missing identities cannot get an IMAP write
             auth = features.auth_summary(msg, cfg.imap.authserv_id, own_domain(cfg))
     except Exception:
-        if observed is not None and observer is not None:
-            observer.note(observed, 'parse_error')
         raise
 
     # A returned copy gets a new UID. Do not alert or move it again (CBR, 2026-11-05),
     # but Message-ID alone is not proof: a resend may contain a new payment account.
     with telemetry.span("duplicate_check") as step:
+        raw_sha256 = sha256(raw).hexdigest()
         delivery_digest = _delivery_digest(raw, msg) if message_id and not dry_run else None
         return_status = (store.manual_return_status(store.uidvalidity(cfg.imap.mailbox), uid,
-                                                  sha256(raw).hexdigest(), message_id)
-                         if pilot and isinstance(store, Store) and message_id else None)
-        if return_status == 'uncertain':
-            # Do not infer alias ownership from an uncertain COPY. Keep the hard
-            # warning path available, without adding a new learning observation.
-            if observed is not None and observer is not None:
-                observer.note(observed, 'manual_restore_uncertain')
-            observed = None
+                                                  raw_sha256, message_id)
+                         if unified_outbox and message_id else None)
         duplicate = return_status == 'verified' or (not return_status and delivery_digest
                                                   and store.judged_delivery(message_id, delivery_digest))
         step.finish("duplicate" if duplicate else "ok")
     if trace.enabled():
         settings = getattr(cfg, "actions", None)
-        trace.context(mode=getattr(settings, "mode", None), apply_imap=effective_apply_imap, profile_guard=pilot,
+        trace.context(mode=getattr(settings, "mode", None), apply_imap=effective_apply_imap, profile_guard=unified_outbox,
                       flag_review=getattr(settings, "flag_review", None),
                       escalation=getattr(getattr(cfg, "escalation", None), "enabled", None))
     if duplicate:
         intake_trace.bypass("duplicate_delivery")
-        if observed is not None and observer is not None:
-            observer.note(observed, 'duplicate_unbound', mid=mid_digest(message_id))
         print(f"{uid:>6}  {facts['from_addr'][:40]:<40} {'duplicate':<10} {'-':<12} "
               f"none  (blijft in INBOX)")
         print("        · identieke inhoud al beoordeeld onder een eerdere UID")
@@ -363,8 +348,6 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
     bypass = policy.bypass_reason(cfg.skip_review, facts["from_addr"], auth)
     if bypass:
         intake_trace.bypass("authenticated_bypass")
-        if observed is not None and observer is not None:
-            observer.note(observed, 'bypass', mid=mid_digest(message_id))
         print(f"{uid:>6}  {facts['from_addr'][:40]:<40} {'skipped':<10} {'monitoring':<12} "
               f"none  (blijft in INBOX)")
         print(f"        · {bypass}")
@@ -777,10 +760,6 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                              hard=bool(candidate["hard"]))
             return candidate
 
-    profile_signals = None
-    if observed is not None:
-        profile_signals = dict(hard=bool(sig.get('hard')), **{
-            k: tuple(sig.get(k, ())) for k in ('hits','covered','hard_hits','raises')})
     tactic_matches: list[dict] = []
     if isinstance(store, Store):
         from . import tactic_memory
@@ -932,12 +911,11 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                     and raises[0]['hits'] == [NEW_SHAPE]):
                 other = recheck("alternative", "alternative_only", drop_review_shape=True)
                 profile['isolated'] = other['floor'] == 'safe' and not other['hard']
-            if not pilot:
-                try:
-                    learning = store.review_feedback_get(facts['from_addr'], profile, message_id)
-                except (OSError, PgError) as exc:
-                    feedback_error = True
-                    log.warning('review feedback unavailable, ordinary decision kept: %s', type(exc).__name__)
+            try:
+                learning = store.review_feedback_get(facts['from_addr'], profile, message_id)
+            except (OSError, PgError) as exc:
+                feedback_error = True
+                log.warning('review feedback unavailable, ordinary decision kept: %s', type(exc).__name__)
             match, indicators = review_feedback.relation_to(learning, profile)
     omit_review_shape = bool(match == 'review_valid_learn' and profile and profile['isolated'])
     if not pg_review:
@@ -945,8 +923,6 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         trace.check("feedback_match", "skipped", "dark_mode" if dark else "disabled")
     elif not profile:
         trace.check("feedback_match", "insufficient_evidence", "profile_missing")
-    elif pilot:
-        trace.check("feedback_match", "skipped", "profile_guard")
     elif feedback_error:
         trace.check("feedback_match", "error", "feedback_unavailable")
     elif not learning:
@@ -1155,8 +1131,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         review_reason = "investigator_disabled" if gate_available else "gate_unavailable"
         trace.check("review_gate", "skipped", review_reason)
     hold_phase1 = bool(
-        not pilot
-        and 'inspection_model' not in inspection
+        'inspection_model' not in inspection
         and investigator_wake is not None
         and inv_uv > 0
         and inv_gate
@@ -1391,18 +1366,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                     moved=False, in_place=False, folder='')
     else:
         done = apply_action()
-    if observed is not None and profile_signals is not None and observer is not None:
-        def observe_assessment(cur, mailbox):
-            profile_learning.record_assessment(
-                cur, mailbox, observed, msg=msg, facts=facts, signals=profile_signals,
-                verdict=verdict, payment=payment, vt=vt, authserv=cfg.imap.authserv_id,
-                attachments=bool(attachments or any(p.get_content_disposition() == 'attachment' for p in msg.walk())),
-                max_links=cfg.limits.max_links, ordinary_action=decision.action,
-                isolated=bool(profile and profile['isolated']),
-                protected=bool((relation or {}).get('kind_source') == 'human'
-                               or facts.get('from_addr') in cfg.trusted_senders))
-        observer.run(observe_assessment)
-    delta = pilot and profile_actions.shadow_delta(observer, observed)
+    delta = False
     sig['display_risk'] = risk_snapshot(sig, verdict.asks_for, has_attachments=bool(attachments))
     ev_codes = set(sig.get('signal_codes') or ())
     ev_codes.update(inspection)
@@ -1640,7 +1604,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         if bill_warning and (kind not in {'review', 'high'} or bill_warning[0] == 'high'):
             kind = bill_warning[0]
         text = notice_context(text)
-        if pilot:
+        if unified_outbox and profile_decision is not None:
             from psycopg2.extras import RealDictCursor
             with store.db.cursor(cursor_factory=RealDictCursor) as cur:
                 profile_actions.notice(cur, mailbox=cfg.imap.mailbox, ident=profile_decision,
@@ -1777,6 +1741,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                     mailbox_profile=getattr(cfg, "mailbox_profile", None),
                     required_investigation=bool(inv_gate.get('required_investigation')),
                 )
+                inv_payload['raw_sha256'] = raw_sha256
                 if inspection - {'inspection_disabled'}:
                     inv_payload['inspection_incomplete'] = True
                     existing_reasons = list(inv_payload.get('inspection_incomplete_reasons') or ())
@@ -1920,7 +1885,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             bill_warning or (decision.alert and (report or cfg.actions.mode != 'dark' or blocked_alert))
         )
         profile_decision = None
-        if pilot:
+        if unified_outbox and not held_ok:
             from psycopg2.extras import RealDictCursor
             validity = store.uidvalidity(cfg.imap.mailbox)
             # A shape-only floor is also a card, not an automatic colour change.
@@ -1928,8 +1893,8 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                                       and not payment['changed'] and not anomaly['hits'] and not lowered)
             with store.db.cursor(cursor_factory=RealDictCursor) as cur:
                 profile_decision = profile_actions.intake(
-                    cur, mailbox=cfg.imap.mailbox, uv=validity, uid=uid, ident=observed,
-                    snapshot=sha256(raw).hexdigest(),
+                    cur, mailbox=cfg.imap.mailbox, uv=validity, uid=uid, ident=None,
+                    snapshot=raw_sha256,
                     dossier={'version': 1, 'level': decision.level, 'hard': bool(sig.get('hard')),
                              'high_confidence_hard': policy.is_high_confidence_hard(sig),
                              'payment_change': bool(payment['changed']), 'shape': weak, 'delta': bool(delta),
@@ -1941,8 +1906,10 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                                               len(features._addr_list(msg.get('From', ''))) == 1},
                     action=decision.action, colour=decision.colour, weak=weak, delta=delta,
                     want_card=bool((decision.action != 'none' and not lowered) or send_notice),
-                    may_flag=bool(effective_apply_imap and cfg.actions.flag_review and cfg.actions.mode != 'dark'),
-                    may_move=bool(effective_apply_imap and cfg.actions.mode == 'move' and cfg.folders.review in KNOWN_QUARANTINE_FOLDERS))
+                    may_flag=bool(effective_apply_imap and cfg.actions.flag_review
+                                  and cfg.actions.mode not in ('dark', 'card_only')),
+                    may_move=bool(effective_apply_imap and cfg.actions.mode == 'move'
+                                  and cfg.folders.review in KNOWN_QUARANTINE_FOLDERS))
         if flood.get('should_alert') and flood.get('alert_text') and not catchup:
             store.add_alert('high', flood['alert_text'])
         if send_notice:
@@ -1985,13 +1952,13 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         done = apply_action()
         evidence['result'] = done
         store.record_decision_evidence(uid, evidence)
-    elif (not pilot or profile_decision is None) and not unscheduled_required_investigation and _final_clean_for_checked(
+    elif (not unified_outbox or profile_decision is None) and not unscheduled_required_investigation and _final_clean_for_checked(
             cfg, decision=decision, effective_apply_imap=effective_apply_imap,
             inv_job_id=inv_job_id, send_notice=send_notice,
             lowered=lowered, model_verdict=verdict.verdict,
             hard=bool(sig.get('hard') or sig.get('hard_hits')),
             payment_changed=bool(payment.get('changed'))) and (
-            not pilot or investigator_worker._profile_imap_blocked_reason(
+            not isinstance(store, Store) or investigator_worker._profile_imap_blocked_reason(
                 store.db, cfg.imap.mailbox.strip().lower(), cfg, facts['from_addr'], message_id) is None):
         # #106: opt-in Checked marker on a FINAL clean verdict (Stage 2 would stamp it otherwise).
         with telemetry.span("checked") as step:
@@ -2291,9 +2258,8 @@ def _judge_backlog(cfg: Config, store, box, uids, baseline, *, dry_run: bool, ca
             if not dry_run:
                 store.set_last_uid(cfg.imap.mailbox, uid)
             continue
-        kw = {"uidvalidity": uv, "attempt": (uid_errors or {}).get(err_key, ("", 0))[1] + 1}
-        if card_guard:
-            kw['card_guard'] = True
+        kw = {"uidvalidity": uv, "attempt": (uid_errors or {}).get(err_key, ("", 0))[1] + 1,
+              "card_guard": bool(card_guard)}
         if investigator_wake is not None:
             kw['investigator_wake'] = investigator_wake
         try:
@@ -2407,10 +2373,26 @@ def _apply_human_intents(cfg: Config, store, box, *, investigator_wake=None) -> 
 
 
 def _set_inbox_generation(cfg, store, uv):
-    if (_profile_guard_live(cfg, store) and store.uidvalidity(cfg.imap.mailbox) not in (None, uv)):
-        # The legacy setter erases earlier ledger rows and the cursor. An
-        # unexpected generation must hold this pilot rather than lose history.
-        raise RuntimeError('pilot INBOX generation changed; reconcile before intake')
+    prev_uv = store.uidvalidity(cfg.imap.mailbox)
+    if _profile_guard_live(cfg, store) and prev_uv not in (None, uv):
+        dsn = getattr(store, 'dsn', None)
+        superseded = 0
+        if dsn:
+            try:
+                with profile_actions.obs.transaction(dsn) as cur:
+                    superseded = profile_actions.supersede_stale_uidvalidity(cur, cfg.imap.mailbox, prev_uv)
+                    profile_actions.set_phase(
+                        cur, cfg.imap.mailbox, 'card_only', 'system:uidvalidity', 'uidvalidity_changed',
+                    )
+            except Exception as exc:
+                log.warning("failed to supersede outbox or pause writes on UIDVALIDITY change (%s)", type(exc).__name__)
+        log.warning(
+            "INBOX UIDVALIDITY changed (%s -> %s) for %s: superseded %d pending outbox row(s) "
+            "and paused automatic IMAP writes (card_only)",
+            prev_uv, uv, cfg.imap.mailbox, superseded,
+        )
+        store.set_uidvalidity(cfg.imap.mailbox, uv, preserve_history=True)
+        return
     store.set_uidvalidity(cfg.imap.mailbox, uv)
 
 
@@ -2419,9 +2401,10 @@ def _final_clean_for_checked(cfg, *, decision, effective_apply_imap: bool, inv_j
                              payment_changed: bool = False) -> bool:
     """#106: may Stage 1 stamp ``Dokimasia-Checked`` on this message right now?
 
-    Only for a clean final verdict: IMAP writes allowed (not dark, not observe-only catch-up),
-    no Stage 2 job queued (the worker stamps it when the final verdict lands), and no notice
-    sent about this mail. ``skip_review`` bypass mail never reaches this point.
+    Only for a clean final verdict: IMAP writes allowed (not dark, not card_only, not
+    observe-only catch-up), no Stage 2 job queued (the worker stamps it when the final
+    verdict lands), and no notice sent about this mail. ``skip_review`` bypass mail never
+    reaches this point.
 
     A clean verdict is either a plain ``none`` plan, or a soft Phase-1 review that the inline
     flag investigation (``outcome == 'verlaagd'``) already lowered to level 0 without an alert.
@@ -2442,7 +2425,7 @@ def _final_clean_for_checked(cfg, *, decision, effective_apply_imap: bool, inv_j
     )
     return bool(
         getattr(acts, "mark_checked", False) is True
-        and getattr(acts, "mode", "dark") != "dark"
+        and getattr(acts, "mode", "dark") not in ("dark", "card_only")
         and effective_apply_imap
         and (action == "none" or lowered_clean)
         and inv_job_id is None
@@ -2451,21 +2434,14 @@ def _final_clean_for_checked(cfg, *, decision, effective_apply_imap: bool, inv_j
 
 
 def _profile_guard_live(cfg, store=None):
-    """Runtime circuit: enrolled profile_scope mailboxes never take the legacy automatic path."""
-    box = cfg.imap.mailbox
-    if bool(PROFILE_PILOT) and box == PROFILE_PILOT:
-        return True
+    """Runtime circuit: every PG-backed mailbox uses the unified durable action outbox."""
     if not isinstance(store, Store):
         return False
     try:
         row = store._one(
-            """SELECT CASE WHEN to_regclass('profile_scope') IS NULL THEN false
-               ELSE EXISTS (SELECT 1 FROM profile_scope
-                            WHERE mailbox=%s AND active AND cutoff<=clock_timestamp())
-               END AS enrolled""",
-            (box,),
+            "SELECT to_regclass('profile_action_outbox') IS NOT NULL AS installed",
         )
-        return bool(row and row['enrolled'])
+        return bool(row and row['installed'])
     except Exception:
         return False
 
@@ -2485,6 +2461,7 @@ def run_once(cfg: Config, *, dry_run: bool = False) -> int:
     box = Mailbox(cfg.imap.host, cfg.imap.port, cfg.imap.mailbox, cfg.imap.password)
     box.connect()
     try:
+        pilot = _profile_guard_live(cfg, store)
         # Human junk/hold clicks, before new mail. dark does not apply here:
         # dark governs this daemon's own automatic decisions, not a human click.
         # A dry run still changes nothing. A dead mailbox is logged, not fatal.
@@ -2493,12 +2470,13 @@ def run_once(cfg: Config, *, dry_run: bool = False) -> int:
             if isinstance(store, Store):
                 clawback.enqueue_from_investigated_escalations(store)
                 clawback.drain(store, cfg, box)
+                if pilot:
+                    profile_actions.drain(getattr(store, 'dsn', None), cfg, box)
                 if _investigator_harness_enabled():
                     investigator_worker.drain_outbox(store, cfg, box)
         uv = box.select("INBOX", readonly=dry_run)
         _set_inbox_generation(cfg, store, uv)
-        pilot = _profile_guard_live(cfg, store)
-        if not dry_run and not pilot:
+        if not dry_run and cfg.actions.mode == "move":
             box.ensure_folder(cfg.folders.review)
         if not dry_run and isinstance(store, Store):
             catchup.ensure_first_start_bootstrap(store, cfg, box, uv=uv)
@@ -2526,6 +2504,8 @@ def run_once(cfg: Config, *, dry_run: bool = False) -> int:
             profile_actions.drain(getattr(store, 'dsn', None), cfg, box)
         if not dry_run and isinstance(store, Store) and _investigator_harness_enabled():
             investigator_worker.drain_outbox(store, cfg, box)
+            if pilot:
+                profile_actions.drain(getattr(store, 'dsn', None), cfg, box)
         return 0
     finally:
         box.close()
@@ -2550,7 +2530,14 @@ def run_forever(cfg: Config) -> int:
              cfg.imap.mailbox, cfg.actions.mode, cfg.imap.idle)
     pilot = _profile_guard_live(cfg, store)
     backoff = 5
-    behavior_stop = profile_behavior.start(getattr(store, 'dsn', None), cfg.imap, cfg.folders.review)
+    monitor_enabled = (
+        cfg.actions.mode != "dark"
+        and bool(getattr(cfg.actions, "monitor_folder_moves", True))
+    )
+    behavior_stop = (
+        profile_behavior.start(getattr(store, 'dsn', None), cfg.imap, cfg.folders.review, cfg=cfg)
+        if monitor_enabled else None
+    )
     inv_stop = inv_wake = None
     if _investigator_harness_enabled() and isinstance(store, Store):
         started = investigator_worker.start_worker(
@@ -2596,8 +2583,10 @@ def run_forever(cfg: Config) -> int:
     while not stop["flag"]:
         try:
             pilot = _profile_guard_live(cfg, store)
-            if behavior_stop is None and pilot:
-                behavior_stop = profile_behavior.start(getattr(store, 'dsn', None), cfg.imap, cfg.folders.review)
+            if behavior_stop is None and monitor_enabled and isinstance(store, Store):
+                behavior_stop = profile_behavior.start(
+                    getattr(store, 'dsn', None), cfg.imap, cfg.folders.review, cfg=cfg,
+                )
             # The tier-3 worker answers through reputation.jsonl, so apply it on every wake —
             # not only when new mail arrives. Ingesting at cycle start alone leaves a finished
             # dossier in `queued`, and the worker then re-investigates the same mail every tick.
@@ -2608,7 +2597,7 @@ def run_forever(cfg: Config) -> int:
                 log.warning("reputation inlezen mislukt: %s", exc)
             if not box.alive():
                 box.connect()
-                if cfg.actions.mode != "dark" and not pilot:
+                if cfg.actions.mode == "move":
                     box.ensure_folder(cfg.folders.review)
             # Human junk/hold clicks, before new mail. dark governs this daemon's
             # OWN automatic decisions, not a human click — the intent is applied
@@ -2617,6 +2606,8 @@ def run_forever(cfg: Config) -> int:
             if isinstance(store, Store):
                 clawback.enqueue_from_investigated_escalations(store)
                 clawback.drain(store, cfg, box)
+                if pilot:
+                    profile_actions.drain(getattr(store, 'dsn', None), cfg, box)
                 if _investigator_harness_enabled():
                     investigator_worker.drain_outbox(store, cfg, box)
             uv = box.select("INBOX", readonly=False)
@@ -2627,9 +2618,6 @@ def run_forever(cfg: Config) -> int:
             live_all = box.uids_since(last)
             uids = live_all[: cfg.limits.max_mails_per_cycle]
             has_live_backlog = len(live_all) > len(uids)
-            observer = _profile_collector(cfg, store, False)
-            if observer is not None:
-                observer.run(profile_learning.project_portal)
             _judge_backlog(cfg, store, box, uids, baseline, dry_run=False, card_guard=pilot,
                            investigator_wake=inv_wake, uid_errors=live_uid_errors, uv=uv)
             if isinstance(store, Store):
@@ -2659,6 +2647,8 @@ def run_forever(cfg: Config) -> int:
                 profile_actions.drain(getattr(store, 'dsn', None), cfg, box)
             if isinstance(store, Store) and _investigator_harness_enabled():
                 investigator_worker.drain_outbox(store, cfg, box)
+                if pilot:
+                    profile_actions.drain(getattr(store, 'dsn', None), cfg, box)
             if isinstance(store, Store) and _sent_watch_enabled():
                 try:
                     from . import sent_watch

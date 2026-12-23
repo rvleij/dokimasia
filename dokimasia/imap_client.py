@@ -189,6 +189,12 @@ class ProfileProbe:
     modseq: int | None
     writable_flags: bool
     writable_deleted: bool = False
+    has_condstore: bool | None = None
+    has_uidplus: bool | None = None
+    supports_custom_keywords: bool | None = None
+    supports_gmail_labels: bool = False
+    basic_writable_flags: bool | None = None
+    basic_writable_deleted: bool | None = None
 
 
 class DualStackIMAP4SSL(imaplib.IMAP4_SSL):
@@ -760,6 +766,7 @@ class Mailbox:
             raise RuntimeError('profile UIDVALIDITY ambiguous')
         caps = {v.decode() if isinstance(v, bytes) else v for v in conn.capabilities}
         condstore = 'CONDSTORE' in caps
+        uidplus = 'UIDPLUS' in caps
         permanent = conn.untagged_responses.get('PERMANENTFLAGS') or []
         typ, data = conn.uid('FETCH', str(uid), '(UID FLAGS BODY.PEEK[]' + (' MODSEQ)' if condstore else ')'))
         if typ != 'OK':
@@ -779,10 +786,23 @@ class Mailbox:
         counter = int(modseq[0]) if modseq else None
         allowed = (set(permanent[0].strip(b'()').lower().split()) if len(permanent) == 1
                    and isinstance(permanent[0], bytes) else set())
+        custom_kw = (b'\\*' in allowed) if allowed else bool(getattr(self, 'supports_custom_keywords', True))
         writable = not readonly and condstore and bool(counter)
-        return ProfileProbe(sha256(raw).hexdigest(), tuple(v.decode('ascii') for v in flags[0].split()), counter,
-                            writable and {b'\\*', b'\\flagged'} <= allowed,
-                            writable and b'\\deleted' in allowed)
+        basic_flags = (not readonly) and (b'\\flagged' in allowed if allowed else True)
+        basic_deleted = (not readonly) and (b'\\deleted' in allowed if allowed else True)
+        return ProfileProbe(
+            sha256(raw).hexdigest(),
+            tuple(v.decode('ascii') for v in flags[0].split()),
+            counter,
+            writable and {b'\\*', b'\\flagged'} <= allowed,
+            writable and b'\\deleted' in allowed,
+            has_condstore=condstore,
+            has_uidplus=uidplus,
+            supports_custom_keywords=custom_kw,
+            supports_gmail_labels=bool(getattr(self, 'supports_gmail_labels', False)),
+            basic_writable_flags=basic_flags,
+            basic_writable_deleted=basic_deleted,
+        )
 
     def profile_flag(self, uid: int, modseq: int, flags: list[str]) -> str:
         """One atomic conditional additive STORE; never replaces any existing flags."""
@@ -816,22 +836,33 @@ class Mailbox:
             return 'modified'
         return 'accepted' if typ == 'OK' else 'rejected'
 
-    def profile_manual_target(self, folder: str, mid: str) -> tuple[int, bool]:
+    def _safe_manual_folder(self, folder: str) -> bool:
+        if not isinstance(folder, str) or not folder or folder != folder.strip() or len(folder) > 255:
+            return False
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch in '"\\' for ch in folder):
+            return False
+        low = folder.lower()
+        return low not in ('trash', 'deleted', 'deleted items', 'prullenbak', 'papierkorb', '[gmail]/trash', '[google mail]/trash')
+
+    def profile_manual_target(self, folder: str, mid: str, *, require_condstore_uidplus: bool = True) -> tuple[int, bool]:
         """Return target UIDVALIDITY and absence of a duplicate candidate.
 
         A header SEARCH may veto COPY but cannot identify an owned occurrence.
-        No UID is returned; only a tagged COPYUID with exact readback can establish
+        No UID is returned; only a tagged COPYUID or exact digest readback can establish
         ownership. A later COPY must match this generation, and the source must
         be independently proven and reselected for writing before that COPY.
         """
-        if folder not in ('Junk', 'INBOX'):
+        if not self._safe_manual_folder(folder):
             raise ValueError('manual profile target folder not allowed')
         if (not isinstance(mid, str) or len(mid) > 998
                 or not re.fullmatch(r'<[!-~]+@[!-~]+>', mid)
                 or any(ch in mid[1:-1] for ch in '<>"\\')):
             raise ValueError('manual profile target requires a safe Message-ID')
         conn = self.conn
-        if conn is None or not {'UIDPLUS', 'CONDSTORE'} <= set(conn.capabilities):
+        if conn is None:
+            raise RuntimeError('manual profile target IMAP is disconnected')
+        caps = {v.decode() if isinstance(v, bytes) else v for v in conn.capabilities}
+        if require_condstore_uidplus and not {'UIDPLUS', 'CONDSTORE'} <= caps:
             raise RuntimeError('manual profile target requires UIDPLUS and CONDSTORE')
         validity = self.select(folder, readonly=True)
         generations = conn.untagged_responses.get('UIDVALIDITY')
@@ -857,27 +888,30 @@ class Mailbox:
         """
         if type(uid) is not int or not 0 < uid < 2**32:
             raise ValueError('profile COPY requires one valid source UID')
+        if not self._safe_manual_folder(destination):
+            raise ValueError('profile COPY destination not allowed')
         is_quarantine = destination in ('AI Quarantine', 'AI Reviewed')
-        if not is_quarantine and (self.selected, destination) not in {
-            ('INBOX', 'Junk'), ('AI Reviewed', 'Junk'), ('AI Quarantine', 'Junk'),
-            ('Junk', 'INBOX'), ('AI Reviewed', 'INBOX'), ('AI Quarantine', 'INBOX'),
-        }:
+        if not is_quarantine and not (self.selected and self._safe_manual_folder(self.selected) and self.selected != destination):
             raise ValueError('profile COPY direction not allowed')
         conn = self.conn
-        if conn is None or 'UIDPLUS' not in conn.capabilities:
+        if conn is None:
             return None
-        if not is_quarantine and ('CONDSTORE' not in conn.capabilities or conn.is_readonly):
+        caps = {v.decode() if isinstance(v, bytes) else v for v in conn.capabilities}
+        if 'UIDPLUS' not in caps:
+            return None
+        if not is_quarantine and ('CONDSTORE' not in caps or conn.is_readonly):
             raise RuntimeError('human profile COPY requires a writable CONDSTORE selection')
         conn.response('COPYUID')
         tagged = None
+        quoted_dest = _quote_mailbox(destination)
         if is_quarantine:
-            typ, _ = conn.uid('COPY', str(uid), f'"{destination}"')
+            typ, _ = conn.uid('COPY', str(uid), quoted_dest)
         else:
             if conn.state != 'SELECTED':
                 raise RuntimeError('human profile COPY requires a writable selection')
             # uid() discards the tagged completion for COPY. The shared cache
             # also includes untagged OK codes, which alone aren't the COPY ACK.
-            typ, tagged = conn._simple_command('UID', 'COPY', str(uid), f'"{destination}"')
+            typ, tagged = conn._simple_command('UID', 'COPY', str(uid), quoted_dest)
         _, record = conn.response('COPYUID')
         if typ != 'OK' or not record or len(record) != 1 or not isinstance(record[0], bytes):
             return None
@@ -891,6 +925,38 @@ class Mailbox:
         if source == uid and max(validity, source, target) <= 2**32 - 1:
             return validity, target
         return None
+
+    def profile_copy_fallback(self, uid: int, *, destination: str, message_id: str, digest: str) -> tuple[int, int] | None:
+        """Tier-B COPY for servers lacking UIDPLUS/CONDSTORE: copy, search Message-ID, verify exact SHA-256 digest."""
+        if type(uid) is not int or not 0 < uid < 2**32:
+            raise ValueError('profile COPY requires one valid source UID')
+        if not self._safe_manual_folder(destination):
+            raise ValueError('profile COPY destination not allowed')
+        conn = self.conn
+        if conn is None:
+            return None
+        prev = self.selected or 'INBOX'
+        typ, _ = conn.uid('COPY', str(uid), _quote_mailbox(destination))
+        if typ != 'OK':
+            return None
+        try:
+            dest_uv = self.select(destination, readonly=True)
+            if not (isinstance(dest_uv, int) and 0 < dest_uv < 2**32):
+                return None
+            typ, data = conn.uid('SEARCH', None, 'HEADER', 'Message-ID', f'"{message_id}"')
+            if typ != 'OK' or not data or not data[0]:
+                return None
+            cand_uids = [int(tok) for tok in data[0].split() if tok.isdigit()]
+            for cand in reversed(cand_uids[-5:]):
+                probe = self.profile_probe(destination, dest_uv, cand, readonly=True)
+                if probe and probe.digest == digest:
+                    return dest_uv, cand
+            return None
+        finally:
+            try:
+                self.select(prev, readonly=False)
+            except Exception:
+                pass
 
     def profile_uid_expunge(self, uid: int):
         if type(uid) is not int or not 0 < uid < 2**32:
