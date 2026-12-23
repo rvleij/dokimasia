@@ -8,6 +8,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Sta
 
 ## Unreleased
 
+## [2026.12.15] — Pilot/Stage-2 outbox race fix, burst concurrency hardening & newsletter link-scan decoupling
+
+[Release notes and upgrade steps](docs/releases/v2026.12.15.md)
+
+### Fixed
+- **Pilot `profile_action_outbox` vs. Stage-2 `investigator_outbox` race:** Drains `profile_actions.drain()` before `investigator_worker.drain_outbox()` in both continuous and single-cycle runs, supersedes stale pending pilot actions (`stage2_cleared` / `decision_resolved`, requiring `used_at IS NOT NULL` on `card_action` `unflag_restore`) without writing stale IMAP flags, reconciles pending outbox items when Stage 2 clears a message, and fixes `actions._clear_warning_flags()` so messages carrying only non-flagged server flags (`\Recent`, `\Seen`) return `no_warning_flags` instead of `not_dokimasia_owned` while strictly preserving genuine human `\Flagged` marks ([#165](https://github.com/rvleij/dokimasia/pull/165)).
+- **Analysis telemetry resilience during multi-mail bursts:** Switched `analysis_message` lookups to read-first `SELECT`, raised writer timeouts (`1000ms` statement / `250ms` lock), isolated transient `QueryCanceled`/`LockNotAvailable` errors so a single busy flush no longer mutes a worker thread for 30 seconds, added best-effort terminal `final=True` updates so runs do not remain stuck in `outcome='running'`, and replaced immediate 30-second hard-error blackouts with progressive backoff (`5s` → `15s` → `30s`) ([#165](https://github.com/rvleij/dokimasia/pull/165)).
+- **Database contention hardening & migration `015`:** Added idempotent migration `015-concurrency-and-query-indexes.sql` with five targeted indexes (including `(lower(mailbox), uidvalidity, uid, outbox_id DESC)` on `investigator_outbox`), pruned stale `vt_requests` older than 2 hours in `vt_reserve()`, and tuned statement/lock budgets across VirusTotal, Tactic Memory, Relation Live (preserving the `1.5s` hard wall-clock budget), Profile Observation, and Profile Behavior ([#165](https://github.com/rvleij/dokimasia/pull/165)).
+- **Newsletter `links_truncated` false-incomplete guards:** Decoupled deterministic Stage-1 link-sensor scanning (`LINK_SCAN_LIMIT = 500`) from the `[limits].max_links = 25` LLM prompt display and Stage-2 snapshot cap across all deterministic link sensors (`rule_signals`, `public_intel.check_local`, `escalation.assess_contact`, style/callback profiling, `summarize_link_roles`, and `investigation.investigate`), while keeping payment-related messages fail-closed at `max_links` (`payment_links_clipped`) and keeping `_provider_collision_allowed()` strict whenever prompt links are truncated ([#165](https://github.com/rvleij/dokimasia/pull/165)).
+- **Investigator multi-object `call_tool` recovery:** Strips leading `<think>...</think>` reasoning blocks before parsing adjacent JSON or fenced `call_tool` outputs, while continuing to reject prose between fences, trailing garbage, and any mixing with `action="final"` ([#165](https://github.com/rvleij/dokimasia/pull/165)).
+
+### Improved
+- **Organization-peer subdomain IMAP search:** Expanded `imap_context.fetch_org_peer_history()` to query `OR <field> "@<dom>" <field> ".<dom>"` via `_uid_search_checked()` (single `UID SEARCH` on cold domains, with deadline-guarded fallback only on `OR` failure) while preserving `_addr_matches_domain()` post-filtering and shared-mailbox domain exclusion ([#165](https://github.com/rvleij/dokimasia/pull/165)).
+
+---
+
 ## [2026.12.14] — Aligned-DKIM IBAN anchoring, AI-first detection sensors & PyMuPDF 2.3
 
 [Release notes and upgrade steps](docs/releases/v2026.12.14.md)
