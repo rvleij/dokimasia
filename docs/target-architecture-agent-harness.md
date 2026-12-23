@@ -26,7 +26,7 @@ Every future feature, detection improvement, and bug fix must honor Dokimasia's 
 | **IMAP Context Retrieval** | Read-only header and full-body search across `INBOX`, `Archive`, and `Sent` (never marking messages as read, and strictly skipping `Trash` and `Junk`). |
 | **Outbound Web Verification** | Opt-in search API plus sandboxed official-site HTTPS lookup (verifying a newly introduced IBAN on a supplier's official website), strictly forbidding ever following raw email URLs, tracking links, or touching internal/private IP addresses. |
 | **Universal Safety Seatbelt** | **Deterministic safety boundaries around AI judgment:** Hard cryptographic, threat-feed, active-attachment, prompt-injection, high-confidence lookalike, and changed-IBAN warnings — plus three high-risk combinations (webmail reply redirect + sensitive request, off-channel move + sensitive request, unauthenticated payment demand) — can never be lowered. When none of those fire, the Investigator can quietly clear soft warnings and initial model-only suspicions after verifying context with its read-only tools at 85% confidence or higher, and can always escalate risk at 75% confidence or higher. |
-| **Context-Aware Smart IBAN** | Passive IBANs in newsletters, legal signatures, or automatic-debit receipts are ignored. Logical first-time payment IBANs verified by the Investigator (or matched on the sender's official HTTPS website) clear quietly and save a locked baseline so any later *different* IBAN triggers an immediate non-overridable warning. |
+| **Context-Aware Smart IBAN** | Passive IBANs in newsletters, legal signatures, or automatic-debit receipts are ignored. Accounts track four explicit states (`unknown`, `observed`, `verified`, `revoked`): logical first-time invoices clear quietly as `observed` under strict authentication + corroboration (with optional `dmarc=pass` official-site HTTPS verification), while manual portal anchoring accepts `dmarc=none` with aligned DKIM (`013`). Any later *different* IBAN or `revoked` sender triggers an immediate non-overridable warning. |
 | **Mailbox Role Profiles** | Optional `[mailbox_profile]` settings (`strict_personal`, `balanced`, `business_ap`, `inbound_support`, plus a short plain-language `role_description`) give both AI stages accurate mailbox expectations without ever relaxing hard security invariants. |
 | **Execution Pipeline** | Fast intake protects clear high-risk threats immediately, holds ambiguous pushes quietly until background investigation finishes, and applies mailbox updates exclusively through each mailbox's single-writer worker with conditional-store checks. |
 | **Storage & Privacy Model** | Compact behavioral, identity, style, and thread metadata live in PostgreSQL while raw email bodies are read on demand from IMAP and never persisted to the database. |
@@ -80,7 +80,7 @@ flowchart TD
     subgraph ToolBelt["Read-Only Bounded Tool Belt (9 Tools, Scoped per Mailbox)"]
         T1["Mailbox Context: Thread, Sent, Sender, Colleague, and Full-Body Search"]
         T2["Baselines & Memory: Contact Graph, Style Profiles, Payment Anchors, Tactics"]
-        T3["Passive Domain Intel: Cached RDAP + DNS MX/SPF/DMARC/CNAME + CT Logs + Optional VT"]
+        T3["Passive Domain Intel: Cached RDAP (registered_no_age vs not_found) + DNS MX/SPF/DMARC/BIMI/CNAME + CT Logs + Optional VT"]
         T4["Web Verification (Opt-In): Search API + Sandboxed Official-Site Fetch (Never Email URLs)"]
         T5["A2A Client (Opt-In, Per Mailbox): External Personal/Specialist Agents"]
     end
@@ -139,6 +139,7 @@ imap_full_body_search = true
 investigator_harness = true
 auto_profile_backfill = true
 sent_watch = true
+attachment_extractor = false      # opt-in: pair with --profile attachments and DOKIMASIA_ATTACHMENT_EXTRACTION=1
 deep_attachment_sandbox = true
 web_verification = false          # opt-in: requires [web_search] config
 a2a_agents = false                # opt-in per mailbox

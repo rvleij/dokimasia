@@ -15,7 +15,7 @@ Dokimasia watches your IMAP inbox over `IDLE` (or polling), combines **determini
 ## Why Dokimasia?
 
 - **AI judgment backed by a universal safety seatbelt:** Every message is gathered with rich, factual context (authentication headers, conversation history, domain age, link structure, attachment findings, and payment baselines) and evaluated by a fast initial AI triage plus a unified, tool-using background Investigator. Prompt injection hidden inside an email can never override a hard security safeguard (such as a failed brand authentication check, a changed bank account number, a malicious link, a punycode spoof, or an active-content attachment), nor can it bypass high-risk combinations like an unauthenticated payment demand or an off-channel credential request. At the same time, noisy heuristics and soft lookalike cues feed the Investigator as context instead of locking legitimate mail behind permanent false alarms.
-- **Context-aware bank account (IBAN) protection:** Dokimasia separates routine mentions of bank details from genuine payment risk. Passive account numbers printed in newsletters, promotional footers, legal signatures, or automatic-debit confirmations are ignored instead of interrupting you. When a real correspondent or an established, authenticated business sends a logical first-time invoice, the Investigator verifies the conversation context (and optionally checks the sender's official website), clears the message quietly, and saves that account number as a locked baseline. If that sender ever sends a *different* account number later, Dokimasia immediately triggers a non-overridable warning.
+- **Context-aware bank account (IBAN) protection:** Dokimasia separates routine mentions of bank details from genuine payment risk. Passive account numbers printed in newsletters, promotional footers, legal signatures, or automatic-debit confirmations are ignored instead of interrupting you. When a real correspondent or an established, authenticated business sends a logical first-time invoice, the Investigator verifies the conversation context (and optionally checks the sender's official website) before clearing the message quietly in an explicit **`observed`** state (`012`) — distinct from independently **`verified`** and **`revoked`** accounts — with one-click *Verify* and *Revoke* controls in **Investigations**. Explicit manual portal anchoring is also permitted for `dmarc=none` senders with aligned DKIM (`013`), while automatic observation and website verification remain gated on `dmarc=pass`. Any *different* account number from an observed or verified sender, or any sender with a revoked account, stays strictly locked for human review.
 - **Adapts to any mailbox type:** Works with full parity on standard IMAP servers (Mailcow/Dovecot, Fastmail, Gmail via App Password, and generic IMAP — with or without Rspamd). Each mailbox automatically learns its own normal traffic pattern and can optionally declare a role description and policy preset (`strict_personal`, `balanced`, `business_ap`, or `inbound_support`) so personal inboxes, billing desks, and support queues get sensible defaults without relaxing core security guarantees.
 - **Non-destructive IMAP behavior:**
   - Uses read-only inbox reads for all screening, conversation lookups, 180-day history backfills, initial 30-day catch-up, and outbound `Sent` monitoring — never marks your messages as read.
@@ -37,44 +37,44 @@ Dokimasia watches your IMAP inbox over `IDLE` (or polling), combines **determini
 
 ## Portal at a Glance
 
-*Click any thumbnail to open the full-size screenshot (mailbox names, senders, domains, and personal email subjects redacted).*
+*Click any thumbnail to open the full-size screenshot (illustrative sample data rendered from the v2026.12.14 portal — zero real mailbox data).*
 
 <table>
   <tr>
     <td align="center" width="50%">
-      <a href="docs/images/portal-overview.png"><img src="docs/images/portal-overview.png" width="420" alt="Dokimasia Portal — Overview dashboard showing pending decisions, daily volume, investigation activity, investigated warnings, and mailbox status"></a><br>
-      <sub><b>Overview</b> — Pending decisions, daily volume, deep investigation activity, investigated warnings, and mailbox status</sub>
+      <a href="docs/images/portal-overview.png"><img src="docs/images/portal-overview.png" width="420" alt="Dokimasia Portal — Overview dashboard showing an open decision, daily counters, 14-day investigated warning chart, recent receipts, and mailbox health"></a><br>
+      <sub><b>Overview</b> — Pending decisions, daily volume, 14-day investigated warnings, recent receipts, and mailbox status</sub>
     </td>
     <td align="center" width="50%">
-      <a href="docs/images/portal-mail-stream.png"><img src="docs/images/portal-mail-stream.png" width="420" alt="Dokimasia Portal — Mail Stream showing 7-day mail volume, verdict filters, SPF/DKIM/DMARC and Rspamd telemetry, and campaign indicators"></a><br>
-      <sub><b>Mail Stream</b> — 7-day mail volume, verdict filters, SPF/DKIM/DMARC &amp; Rspamd telemetry, and campaign indicators</sub>
-    </td>
-  </tr>
-  <tr>
-    <td align="center" width="50%">
-      <a href="docs/images/portal-investigations.png"><img src="docs/images/portal-investigations.png" width="420" alt="Dokimasia Portal — Investigations hub with Deep AI, IBAN Receipts, and Flag Checks tabs, execution telemetry, and Investigator reasoning"></a><br>
-      <sub><b>Investigations (Deep AI)</b> — Deep AI, IBAN Receipts, and Flag Checks hub with execution telemetry and Investigator reasoning</sub>
-    </td>
-    <td align="center" width="50%">
-      <a href="docs/images/portal-statistics.png"><img src="docs/images/portal-statistics.png" width="420" alt="Dokimasia Portal — Statistics view with mail and decision KPIs, tactic memory, RDAP and clawbacks, and 7-day verdict breakdown"></a><br>
-      <sub><b>Statistics</b> — Mail &amp; decision KPIs, tactic memory, RDAP &amp; clawbacks, behavioral baselines, and 7-day verdict breakdown</sub>
+      <a href="docs/images/portal-mail-stream.png"><img src="docs/images/portal-mail-stream.png" width="420" alt="Dokimasia Portal — Mail Stream showing 7-day mail volume, verdict filters, SPF/DKIM/DMARC telemetry, and expandable decision details"></a><br>
+      <sub><b>Mail Stream</b> — 7-day verdict filters, SPF/DKIM/DMARC telemetry, and links to Message Analysis Timeline &amp; Case Diagnostics</sub>
     </td>
   </tr>
   <tr>
     <td align="center" width="50%">
-      <a href="docs/images/portal-investigator-metrics.png"><img src="docs/images/portal-investigator-metrics.png" width="420" alt="Dokimasia Portal — 30-day Investigator outcomes, top trigger signals, Outbound Sent Watch, and contact maturity tiers"></a><br>
-      <sub><b>Investigator, Triggers &amp; Sent Watch</b> — 30-day Investigator outcomes, top trigger cues, Outbound Sent Watch, and contact maturity tiers</sub>
+      <a href="docs/images/portal-investigations.png"><img src="docs/images/portal-investigations.png" width="420" alt="Dokimasia Portal — Investigations hub with Deep AI, IBAN Receipts, and Flag Checks tabs, execution telemetry, and Investigator reasoning cards"></a><br>
+      <sub><b>Investigations (Deep AI)</b> — Deep AI, IBAN Receipts (<code>observed</code>/<code>verified</code>/<code>revoked</code>), and Flag Checks hub with execution telemetry</sub>
     </td>
     <td align="center" width="50%">
-      <a href="docs/images/portal-mailbox-baselines.png"><img src="docs/images/portal-mailbox-baselines.png" width="420" alt="Dokimasia Portal — Mailbox Baselines showing auto-learned archetype, two-way ratio, arrival p95 and flood baseline, languages, and top intents"></a><br>
-      <sub><b>Mailbox Baselines</b> — Auto-learned mailbox archetype, two-way ratio, arrival p95 / flood baseline, languages, and top intents</sub>
+      <a href="docs/images/portal-statistics.png"><img src="docs/images/portal-statistics.png" width="420" alt="Dokimasia Portal — Statistics view with mail and decision KPIs, tactic memory, behavioral calibration meters, and 7-day verdict breakdown"></a><br>
+      <sub><b>Statistics</b> — Mail &amp; decision KPIs, agent harness metrics, 7-day verdict breakdown, and calibration meters</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <a href="docs/images/portal-investigator-metrics.png"><img src="docs/images/portal-investigator-metrics.png" width="420" alt="Dokimasia Portal — 30-day Investigator outcomes, top trigger gates, Outbound Sent Watch, and contact maturity tiers"></a><br>
+      <sub><b>Investigator, Triggers &amp; Sent Watch</b> — 30-day Investigator outcomes, top gate triggers, Outbound Sent Watch, and identity maturity</sub>
+    </td>
+    <td align="center" width="50%">
+      <a href="docs/images/portal-mailbox-baselines.png"><img src="docs/images/portal-mailbox-baselines.png" width="420" alt="Dokimasia Portal — Mailbox Baselines showing mailbox profile cards, two-way ratio, arrival baseline, and conversation identity graph"></a><br>
+      <sub><b>Mailbox Baselines</b> — Mailbox profile baselines, two-way ratio, arrival thresholds, and conversation identity graph</sub>
     </td>
   </tr>
 </table>
 
 ---
 
-**Upgrading an existing deployment?** Follow the [service environment migration](docs/updating.md#service-environment-migration) before recreating containers. Keep your existing credentials, provider, mailbox modes and portal identity settings. This release needs the updated Compose files on the host as well as matching images.
+**Upgrading an existing deployment?** Follow the [service environment migration](docs/updating.md#service-environment-migration) before recreating containers. Keep your existing credentials, provider, mailbox modes and portal identity settings.
 
 ## 5-Minute Quick Start
 
@@ -116,16 +116,20 @@ Start safely in `mode = "dark"` (observe-only), verify verdicts in the portal at
 | [**IMAP Provider Setup**](docs/imap-providers.md) | Configuring Mailcow/Dovecot, Fastmail, Gmail (App Password), and generic IMAP servers (`authserv_id`, optional Rspamd, color flags vs `\Flagged`) |
 | [**LLM Models & Providers**](docs/llm-providers.md) | Choosing fast initial triage (`[llm]`) vs. reasoning investigation (`[investigator_llm]`) models, provider configs (Ollama Cloud, OpenAI, OpenRouter, DeepInfra, local Ollama/vLLM), tuning tips, and cost estimates |
 | [**Architecture**](docs/architecture.md) | System overview, single-writer safety model, two-tier triage + background Investigator pipeline, Sent Watch, and privacy-minimized storage |
+| [**Decision Flow**](docs/decision-flow.md) | End-to-end mail-processing decision flowchart across intake, rules, Stage 1, Stage 2, IBAN contracts, and IMAP actions |
 | [**Agent Harness Design**](docs/target-architecture-agent-harness.md) | Architectural design decisions, anti-injection safeguards, tool belt design, evidence verification guarantees, and configuration options |
 | [**A2A Personal & Specialist Agents**](docs/a2a-agents.md) | Connecting your own self-hosted personal AI assistant (or external specialist) over A2A JSON-RPC 2.0 (`SendMessage`) for real-world case context, privacy tiers, quotas, and wire format |
 | [**Home Assistant Alerts**](docs/home-assistant.md) | Official multi-device Home Assistant Blueprint for Android & iOS push alerts with severity channels, 1-tap decision links, and optional Matrix side-by-side delivery |
 | [**Comparison vs. Commercial Solutions**](docs/commercial-comparison.md) | Feature matrix and trade-off analysis comparing Dokimasia with Abnormal AI, Darktrace/Email, Cisco/Armorblox, Sublime Security, and SEGs |
 | [**Attachment Extraction Sandbox**](docs/attachment-extraction.md) | Hardened offline `network_mode: none` + `bubblewrap` inspection for PDF/QR/URI, offline Tesseract OCR, `.svg`, `.ics`, and Office XML |
 | [**Message Analysis Timeline and Case Diagnostics**](docs/case-diagnostics.md) | Investigate processing delays, OCR failures and repeated reviews, then copy a metadata-only issue report |
+| [**Portal Decision Choices**](docs/flag-answers.md) | What each confirmation button does, aligned-DKIM manual bank-account verification eligibility, and audit guarantees |
+| [**False-Positive Replay Suite**](docs/false-positive-replay.md) | Offline regression fixtures and paired conversation-pivot replay benchmark for scoring, baseline, and triage changes |
 | [**Threat Model**](docs/threat-model.md) | Threats mitigated, prompt-injection protections, lowering guarantees, trust boundaries, and non-goals |
 | [**Hosting with Tailscale Serve**](docs/hosting-tailscale.md) | Recommended zero-port homelab deployment with automatic HTTPS |
 | [**Hosting on LAN (`basic_session`)**](docs/hosting-lan-session.md) | Built-in password login with `scrypt` + HMAC session cookies |
 | [**Hosting behind Reverse Proxy**](docs/hosting-reverse-proxy.md) | Traefik / Caddy / Authelia / Authentik ForwardAuth setup |
+| [**Changelog**](CHANGELOG.md) & [**v2026.12.14 Release Notes**](docs/releases/v2026.12.14.md) | Full release history and `v2026.12.14` summary, verification results, and upgrade steps |
 | [**Security Policy**](SECURITY.md) | Responsible disclosure and core security invariants |
 | [**Contributing**](CONTRIBUTING.md) | Safety invariants, local tests, detection/brand pack guidelines, and migration rules |
 

@@ -24,7 +24,7 @@ Receipts from historical follow-up investigation actions remain stored in Postgr
 
 ## Least-Privilege Permissions & Retention
 
-All required portal database permissions for `/t3/<token>` are provisioned automatically by `python -m dokimasia.migrate`. The portal role (`dokimasia_cards`) has no payment-anchor write permissions and cannot overwrite or delete metadata watermarks. Never provide the writer `DOKIMASIA_DSN` to the portal service.
+All required portal database permissions for `/t3/<token>` are provisioned automatically by `python -m dokimasia.migrate`. The portal role (`dokimasia_cards`) has no direct `payment_anchors` table write permissions (standard portal IBAN verification runs through guarded `SECURITY DEFINER` RPCs, and `/t3/<token>` actions have no payment-anchor authority) and cannot overwrite or delete metadata watermarks. Never provide the writer `DOKIMASIA_DSN` to the portal service.
 
 Keep historical case and receipt records in PostgreSQL for audit continuity rather than dropping tables or restoring an older backup over active mail data.
 

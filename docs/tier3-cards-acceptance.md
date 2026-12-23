@@ -26,7 +26,7 @@ This document defines the HTTP contract, safety guarantees, and verification com
 
 ## Operational Boundaries
 
-- **Least-privilege HTTP role:** The portal runs solely under `dokimasia_cards` (no writer `DOKIMASIA_DSN`, no payment-anchor write permissions, no cursor/watermark deletion rights).
+- **Least-privilege HTTP role:** The portal runs solely under `dokimasia_cards` (no writer `DOKIMASIA_DSN`, no direct `payment_anchors` table write permissions — standard portal IBAN verification uses guarded `SECURITY DEFINER` RPCs and `/t3/<token>` has no payment-anchor authority — and no cursor/watermark deletion rights).
 - **Audit retention:** Existing historical case and receipt rows stay intact in PostgreSQL for audit history. Never restore an older database snapshot over concurrent live mail or decision data.
 
 ## Automated Verification Commands

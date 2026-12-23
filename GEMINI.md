@@ -4,7 +4,7 @@
 - Follow `docs/development-flow.md` (Optie B).
 - **Never develop features directly in canonical `main` or `dev` checkouts.** Use isolated Git worktrees (`.worktrees/<id>`, or `/swarm` workers with `workspace: "share"`), branching feature/fix worktrees from `origin/dev` (and `origin/main` only for direct urgent hotfixes or docs-only commits).
 - Always promote `dev -> main` via a **regular merge commit** (never squash `dev -> main`).
-- Avoid parallel edits that collide on `deploy/compose.yaml` or unsequenced SQL migrations under `deploy/sql/`.
+- Avoid parallel edits that collide on `compose.yaml` or unsequenced SQL migrations under `deploy/sql/`.
 - Keep docs-only commits outside attested release candidates (`docs/development-flow.md` §5) and never fast-forward `main` ahead of building the attested candidate image (causes `unrecorded-drift`).
 
 ## Verification Commands
