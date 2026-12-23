@@ -904,8 +904,9 @@ def fetch_org_peer_history(
         return []
     if box is None or getattr(box, "conn", None) is None:
         return []
-    quoted = _imap_quote(f"@{dom}")
-    if not quoted:
+    quoted_apex = _imap_quote(f"@{dom}")
+    quoted_sub = _imap_quote(f".{dom}")
+    if not quoted_apex:
         return []
     allowed = resolve_context_folders(box, preferred=folders)
     if not allowed:
@@ -922,7 +923,20 @@ def fetch_org_peer_history(
         if not _select_readonly(box, folder):
             continue
         sent = is_sent_folder(folder, box=box)
-        uids = _uid_search(box, "TO" if sent else "FROM", quoted)
+        field = "TO" if sent else "FROM"
+        uids: list[int] = []
+        if quoted_sub:
+            uids = _uid_search(box, "OR", field, quoted_apex, field, quoted_sub)
+        if not uids:
+            # Fallback for servers or test doubles that do not implement IMAP OR criteria.
+            seen_u: list[int] = []
+            for q in (quoted_apex, quoted_sub):
+                if not q:
+                    continue
+                for u in _uid_search(box, field, q):
+                    if u not in seen_u:
+                        seen_u.append(u)
+            uids = sorted(seen_u)
         if exclude_uid is not None and folder.strip('"').upper() == "INBOX":
             uids = [u for u in uids if u != exclude_uid]
         picked_here = 0

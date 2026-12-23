@@ -500,10 +500,13 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
     if gaps:
         log.warning('attachment payment coverage incomplete: %s',
                     ','.join(r['status'] for r in gaps))
-    # One look-ahead item distinguishes a complete list from a clipped one.
-    links = features.extract_links(msg, cfg.limits.max_links + 1, include_plain=True)
-    links_truncated = len(links) > cfg.limits.max_links
-    links = links[:cfg.limits.max_links]
+    # Decouple deterministic sensor scanning (LINK_SCAN_LIMIT) from prompt display (cfg.limits.max_links)
+    # while keeping a look-ahead item so truncation past the deterministic scan ceiling stays fail-closed.
+    scan_limit = max(cfg.limits.max_links, features.LINK_SCAN_LIMIT)
+    all_links = features.extract_links(msg, scan_limit + 1, include_plain=True)
+    links_truncated = len(all_links) > scan_limit
+    all_links = all_links[:scan_limit]
+    links = all_links[:cfg.limits.max_links]
     # Evidence for the model: EVERY attachment. `risky_attachments` is a signal (it feeds
     # `Regel-hits`), and using it as the attachment list made a mail with a PDF read as
     # "Bijlagen: geen" next to a text saying "Bijgaand het uitslagformulier".
@@ -694,7 +697,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             result = sigmod.rule_signals(msg, brands=cfg.brands.names, brand_domains=brand_sets,
                                   authserv=cfg.imap.authserv_id, history_hits=known["heard_from"],
                                   sent_to=known["sent_to"], thread_level=thread_level,
-                                  trusted=cfg.trusted_senders, max_links=cfg.limits.max_links,
+                                  trusted=cfg.trusted_senders, max_links=scan_limit,
                                   own_senders=cfg.skip_review, own_domain=own_domain(cfg),
                                   rspamd_threshold=cfg.rspamd.review_score,
                                   personal_contact=personal_score > 0,
@@ -807,7 +810,8 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                                        domain_relation=domain_relation,
                                        mailbox_surprise_line=mb_surprise_line,
                                        composite_drift=composite_drift,
-                                       ocr_excerpt=ocr_excerpt)
+                                       ocr_excerpt=ocr_excerpt,
+                                       summary_links=all_links)
         api_key = classify.api_key_from_env(cfg.llm.key_env)
     # Coverage metadata is separate from all detection and policy inputs.
     # Only real failures/truncations mark inspection incomplete; benign or expected
@@ -1314,7 +1318,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                     pub_intel=pub_intel, learned_spam=learned_spam,
                     domain_relation=domain_relation,
                     brand_verified=brand_verified, bill_warning=pre_bill_warning,
-                    imap_context=imap_ctx, link_history=history, current_links=links)
+                    imap_context=imap_ctx, link_history=history, current_links=all_links)
                 step.finish("partial" if report.get("ai_review_error") else "ok",
                             escalated=bool(report.get("ai_escalated")))
             report['completed'] = True
@@ -1431,7 +1435,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                     action=decision.action, route=decision.route, result=done,
                     payment=attachment_text.durable_payment(payment), virustotal=vt)
     snapshot = investigation_evidence.snapshot(
-        signals=sig, verdict=verdict, payment=payment, links=links, history=history,
+        signals=sig, verdict=verdict, payment=payment, links=all_links, history=history,
         incomplete=bool(inspection - {"inspection_disabled"}), ocr_has_text=bool(ocr_excerpt),
         brand_verified=brand_verified, relation=relation,
         max_links=cfg.limits.max_links,
@@ -1752,7 +1756,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             if inv_uv > 0:
                 inv_payload = investigator_worker.build_job_payload(
                     facts=facts, auth=sig['auth'], signals=inv_sig, verdict=verdict,
-                    decision=decision, links=links, attachments=attachments,
+                    decision=decision, links=all_links, attachments=attachments,
                     payment=payment, relation=relation, domain_relation=domain_relation,
                     identity_ctx=identity_ctx, thread_pivot=thread_pivot,
                     style_drift=style_drift, infra_drift=infra_drift,
@@ -2519,6 +2523,8 @@ def run_once(cfg: Config, *, dry_run: bool = False) -> int:
             print(f"niets nieuws (last_uid={last})")
         if not dry_run and pilot:
             profile_actions.drain(getattr(store, 'dsn', None), cfg, box)
+        if not dry_run and isinstance(store, Store) and _investigator_harness_enabled():
+            investigator_worker.drain_outbox(store, cfg, box)
         return 0
     finally:
         box.close()
@@ -2648,10 +2654,10 @@ def run_forever(cfg: Config) -> int:
                             "catchup processed=%d skipped=%d status=%s",
                             catchup_res["processed"], catchup_res["skipped"], catchup_res["status"],
                         )
-            if isinstance(store, Store) and _investigator_harness_enabled():
-                investigator_worker.drain_outbox(store, cfg, box)
             if pilot:
                 profile_actions.drain(getattr(store, 'dsn', None), cfg, box)
+            if isinstance(store, Store) and _investigator_harness_enabled():
+                investigator_worker.drain_outbox(store, cfg, box)
             if isinstance(store, Store) and _sent_watch_enabled():
                 try:
                     from . import sent_watch

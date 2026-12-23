@@ -27,9 +27,14 @@ def mid_digest(value):
 
 
 @contextmanager
-def transaction(dsn, *, readonly=False):
-    with closing(psycopg2.connect(dsn, connect_timeout=2,
-                                  options='-c search_path=dokimasia,public -c statement_timeout=500 -c lock_timeout=100')) as db:
+def transaction(dsn, *, readonly=False, statement_timeout_ms=1500, lock_timeout_ms=500):
+    st_ms = max(100, int(statement_timeout_ms))
+    lt_ms = max(50, int(lock_timeout_ms))
+    with closing(psycopg2.connect(
+        dsn,
+        connect_timeout=2,
+        options=f'-c search_path=dokimasia,public -c statement_timeout={st_ms} -c lock_timeout={lt_ms}',
+    )) as db:
         db.set_session(readonly=readonly, isolation_level='REPEATABLE READ' if readonly else 'READ COMMITTED')
         with db, db.cursor(cursor_factory=RealDictCursor) as cur:
             yield cur
@@ -193,6 +198,10 @@ class Collector:
         try:
             with transaction(self.dsn) as cur:
                 return fn(cur, self.mailbox, *args, **kwargs)
+        except (psycopg2.errors.LockNotAvailable, psycopg2.errors.QueryCanceled) as exc:
+            self.retry_at = time.monotonic() + 5
+            log.warning('profile_observation_v1 unavailable (%s); observation window incomplete', type(exc).__name__)
+            return None
         except Exception as exc:
             self.retry_at = time.monotonic() + 30
             log.warning('profile_observation_v1 unavailable (%s); observation window incomplete', type(exc).__name__)

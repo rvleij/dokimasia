@@ -669,7 +669,10 @@ def _clear_warning_flags(box, uid: int, *, opts: LabelOpts, ledger_owned: bool,
         return {"cleared": False, "reason": "no_flags"}
     supports_kw = getattr(box, "supports_custom_keywords", True) is not False
     has_flagged = any(str(f).strip().lower() == "\\flagged" for f in current)
-    if not (is_dokimasia_owned(current) or (not supports_kw and ledger_owned and has_flagged)):
+    owned = is_dokimasia_owned(current)
+    if not has_flagged and not owned:
+        return {"cleared": False, "reason": "no_flags"}
+    if not (owned or (not supports_kw and ledger_owned and has_flagged)):
         log.info("uid=%s has no Dokimasia flag ownership proof", uid)
         if effects is not None and has_flagged:
             effects.extend(("ownership_unproven", "human_flag_preserved"))

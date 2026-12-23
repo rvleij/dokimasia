@@ -98,8 +98,8 @@ class ScopedLedger:
         self._write('BEGIN' if hasattr(self, 'dsn') else 'BEGIN IMMEDIATE')
         if hasattr(self, 'dsn'):
             try:
-                self._write("SET LOCAL lock_timeout='100ms'")
-                self._write("SET LOCAL statement_timeout='500ms'")
+                self._write("SET LOCAL lock_timeout='500ms'")
+                self._write("SET LOCAL statement_timeout='1500ms'")
                 self._rows('SELECT id FROM vt_quota_state WHERE id=1 FOR UPDATE')
             except BaseException:
                 self._write('ROLLBACK')
@@ -267,6 +267,7 @@ class ScopedLedger:
                     self._vt_disable_locked(float(recent['first']) + 60, 'minute_limit', now, notify=False)
                 if status == 'ok':
                     import uuid
+                    self._write('DELETE FROM vt_requests WHERE requested_at<?', (now - 7200,))
                     self._write('INSERT INTO vt_requests(token,requested_at) VALUES(?,?)', (uuid.uuid4().hex, now))
                     for bucket, _, _ in windows:
                         self._write('INSERT INTO vt_counts(bucket,n) VALUES(?,1) ON CONFLICT(bucket) DO UPDATE SET n=vt_counts.n+1', (bucket,))

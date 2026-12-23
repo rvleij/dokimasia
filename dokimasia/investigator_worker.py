@@ -2439,30 +2439,64 @@ def _reconcile_cleared_decision_and_notices(
         (mailbox, source_id),
     )
     expired_ids = [int(_first_col(r)) for r in cur.fetchall() if _first_col(r) is not None]
-    if not expired_ids:
-        return 0, 0
     cancelled = 0
-    cur.execute("SELECT to_regclass('dokimasia.decision_notice_batch') IS NOT NULL AS ok")
-    has_batch = _first_col(cur.fetchone()) is True
-    cur.execute("SELECT to_regclass('dokimasia.decision_notice_member') IS NOT NULL AS ok")
-    has_member = _first_col(cur.fetchone()) is True
-    if has_batch and has_member:
+    if expired_ids:
+        cur.execute("SELECT to_regclass('dokimasia.decision_notice_batch') IS NOT NULL AS ok")
+        has_batch = _first_col(cur.fetchone()) is True
+        cur.execute("SELECT to_regclass('dokimasia.decision_notice_member') IS NOT NULL AS ok")
+        has_member = _first_col(cur.fetchone()) is True
+        if has_batch and has_member:
+            cur.execute(
+                """UPDATE dokimasia.decision_notice_batch b
+                SET state = 'cancelled'
+                WHERE b.state = 'pending'
+                  AND EXISTS (
+                      SELECT 1 FROM dokimasia.decision_notice_member m
+                      WHERE m.batch_id = b.id AND m.decision_id = ANY(%s)
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM dokimasia.decision_notice_member m2
+                      JOIN dokimasia.decision d2 ON d2.id = m2.decision_id
+                      WHERE m2.batch_id = b.id AND d2.status = 'open'
+                  )""",
+                (expired_ids,),
+            )
+            cancelled = max(0, int(cur.rowcount or 0))
+    # Belt-and-suspenders: supersede any still-pending automatic Stage-1 pilot flag/move
+    # for this delivery so profile_actions.drain() can never re-flag an already-cleared mail.
+    cur.execute(
+        """SELECT (to_regclass('dokimasia.profile_action_outbox') IS NOT NULL
+                   AND to_regclass('dokimasia.profile_decision_source') IS NOT NULL
+                   AND to_regclass('dokimasia.profile_action_receipt') IS NOT NULL
+                   AND to_regclass('dokimasia.profile_action_event') IS NOT NULL) AS ok"""
+    )
+    if _first_col(cur.fetchone()) is True:
         cur.execute(
-            """UPDATE dokimasia.decision_notice_batch b
-            SET state = 'cancelled'
-            WHERE b.state = 'pending'
-              AND EXISTS (
-                  SELECT 1 FROM dokimasia.decision_notice_member m
-                  WHERE m.batch_id = b.id AND m.decision_id = ANY(%s)
-              )
-              AND NOT EXISTS (
-                  SELECT 1 FROM dokimasia.decision_notice_member m2
-                  JOIN dokimasia.decision d2 ON d2.id = m2.decision_id
-                  WHERE m2.batch_id = b.id AND d2.status = 'open'
-              )""",
-            (expired_ids,),
+            """WITH superseded AS (
+                UPDATE dokimasia.profile_action_outbox o
+                SET status = 'no_effect'
+                FROM dokimasia.profile_decision_source s
+                WHERE o.mailbox = s.mailbox
+                  AND o.source_key = s.source_key
+                  AND lower(o.mailbox) = lower(%s)
+                  AND s.uidvalidity = %s
+                  AND s.uid = %s
+                  AND o.version = 'profile_action_v1'
+                  AND o.status = 'pending'
+                  AND o.effective_action IN ('flag', 'move')
+                RETURNING o.action_id
+            ),
+            rcpt AS (
+                INSERT INTO dokimasia.profile_action_receipt (action_id, status, reason, proof)
+                SELECT action_id, 'no_effect', 'stage2_cleared', '{"superseded_by":"stage2_clear"}'::jsonb
+                FROM superseded
+                ON CONFLICT (action_id) DO NOTHING
+            )
+            INSERT INTO dokimasia.profile_action_event (action_id, event, details)
+            SELECT action_id, 'stage2_cleared', '{"status":"no_effect","superseded_by":"stage2_clear"}'::jsonb
+            FROM superseded""",
+            (mailbox, int(uidvalidity), int(uid)),
         )
-        cancelled = max(0, int(cur.rowcount or 0))
     return len(expired_ids), cancelled
 
 
