@@ -1327,6 +1327,12 @@ STRINGS = {
     "portal.write_policy.notice.write_policy_resumed": "Automatic IMAP writes resumed for this mailbox.",
     "portal.write_policy.notice.write_policy_blocked_uncertain": "Uncertain IMAP receipts are still open. Use “Acknowledge & resume” after checking your mailbox.",
     "portal.write_policy.notice.write_policy_busy": "The mailbox worker is currently executing an IMAP action. Please try again in a few seconds.",
+    "portal.write_policy.mode.move": "Quarantine Move",
+    "portal.write_policy.mode.flag_only": "Flagging",
+    "portal.write_policy.mode.card_only": "Card Only",
+    "portal.write_policy.mode.dark": "Observe Only",
+    "portal.write_policy.section_heading": "Mailbox Write Policy",
+    "status.mailboxes.col.mode": "Write Mode",
 
     "portal.stream.title": "Mail Stream",
     "portal.stream.unavailable": "Mail stream overview is temporarily unavailable (database update pending).",

@@ -276,6 +276,28 @@ def _inbox_catchup_rows(cur, scope: list[str]) -> list[dict]:
     return [dict(r) for r in rows]
 
 
+def _mailbox_toml_mode(mailbox: str) -> str | None:
+    """Read only [actions].mode from a mailbox TOML when mounted/readable (fail-open, never reads secrets)."""
+    try:
+        import tomllib
+        from . import instance as _instance
+        inst = _instance.current_instance()
+        lbl = inst.label_for(mailbox)
+        entry = inst.mailboxes.get(lbl)
+        if not entry or not entry.config:
+            return None
+        path = inst.resolve_path(entry.config)
+        if not path.is_file():
+            return None
+        with open(path, 'rb') as fh:
+            raw = tomllib.load(fh)
+        acts = raw.get('actions')
+        mode = str(acts.get('mode') or '').strip().lower() if isinstance(acts, dict) else ''
+        return mode if mode in ('dark', 'card_only', 'flag_only', 'move') else None
+    except Exception:
+        return None
+
+
 def _mailbox_action_status_rows(cur, scope: list[str]) -> list[dict]:
     if not scope or not _regclass_exists(cur, 'dokimasia.mailbox_action_status'):
         return []
@@ -290,7 +312,19 @@ def _mailbox_action_status_rows(cur, scope: list[str]) -> list[dict]:
            ORDER BY mailbox''',
         (scope,),
     )
-    return [dict(r) for r in (rows or ())]
+    out = []
+    for r in (rows or ()):
+        d = dict(r)
+        toml_mode = _mailbox_toml_mode(str(d.get('mailbox') or ''))
+        d['toml_mode'] = toml_mode
+        if bool(d.get('paused')) or int(d.get('uncertain_count') or 0) > 0:
+            d['effective_mode'] = 'paused'
+        elif toml_mode:
+            d['effective_mode'] = toml_mode
+        else:
+            d['effective_mode'] = 'active'
+        out.append(d)
+    return out
 
 
 def dismiss_sent_watch_alert(conn, labels, alert_id: int, actor: str) -> bool:
@@ -759,6 +793,7 @@ def learning_overview(conn, labels, *, query: str = '', kind: str = '', offset: 
         conv_summary = _conversation_summary(cur, scope)
         backfill = _backfill_rows(cur, scope)
         inbox_catchup = _inbox_catchup_rows(cur, scope)
+        action_status = _mailbox_action_status_rows(cur, scope)
 
         return {
             'contacts': contacts,
@@ -777,6 +812,7 @@ def learning_overview(conn, labels, *, query: str = '', kind: str = '', offset: 
             'conversation_summary': conv_summary,
             'backfill': backfill,
             'inbox_catchup': inbox_catchup,
+            'mailbox_action_status': action_status,
             'detection_packs': _load_detection_packs_summary(),
         }
 

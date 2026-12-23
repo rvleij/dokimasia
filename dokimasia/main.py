@@ -292,7 +292,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
     relation_first_seen = datetime.now(timezone.utc)
     store.mailbox = cfg.imap.mailbox
     if card_guard is None and not dry_run and isinstance(store, Store):
-        card_guard = _profile_guard_live(cfg, store) and hasattr(box, 'profile_probe')
+        card_guard = _profile_guard_live(cfg, store)
     unified_outbox = bool(card_guard) and not dry_run and isinstance(store, Store)
     pilot = unified_outbox
     try:
@@ -2466,6 +2466,10 @@ def run_once(cfg: Config, *, dry_run: bool = False) -> int:
     box.connect()
     try:
         pilot = _profile_guard_live(cfg, store)
+        if not dry_run and isinstance(store, Store) and not pilot:
+            raise RuntimeError(
+                "Unified action outbox schema (profile_action_outbox) is required; run python -m dokimasia.migrate"
+            )
         # Human junk/hold clicks, before new mail. dark does not apply here:
         # dark governs this daemon's own automatic decisions, not a human click.
         # A dry run still changes nothing. A dead mailbox is logged, not fatal.
@@ -2533,6 +2537,10 @@ def run_forever(cfg: Config) -> int:
     log.info("dokimasia starting: mailbox=%s mode=%s idle=%s",
              cfg.imap.mailbox, cfg.actions.mode, cfg.imap.idle)
     pilot = _profile_guard_live(cfg, store)
+    if isinstance(store, Store) and not pilot:
+        raise RuntimeError(
+            "Unified action outbox schema (profile_action_outbox) is required; run python -m dokimasia.migrate"
+        )
     backoff = 5
     monitor_enabled = (
         cfg.actions.mode != "dark"

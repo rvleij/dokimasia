@@ -1327,6 +1327,12 @@ STRINGS = {
     "portal.write_policy.notice.write_policy_resumed": "Automatische IMAP-Aktionen für dieses Postfach fortgesetzt.",
     "portal.write_policy.notice.write_policy_blocked_uncertain": "Es sind noch unsichere IMAP-Vorgänge offen. Verwenden Sie „Bestätigen & fortsetzen“ nach Prüfung Ihres Postfachs.",
     "portal.write_policy.notice.write_policy_busy": "Der Postfach-Worker führt gerade eine IMAP-Aktion aus. Bitte versuchen Sie es in wenigen Sekunden erneut.",
+    "portal.write_policy.mode.move": "Quarantäne verschieben",
+    "portal.write_policy.mode.flag_only": "Markieren",
+    "portal.write_policy.mode.card_only": "Nur Karten",
+    "portal.write_policy.mode.dark": "Nur beobachten",
+    "portal.write_policy.section_heading": "Postfach-Schreibrichtlinie",
+    "status.mailboxes.col.mode": "Schreibmodus",
 
     "portal.stream.title": "E-Mail-Stream",
     "portal.stream.unavailable": "E-Mail-Stream-Übersicht vorübergehend nicht verfügbar (Datenbank-Update ausstehend).",

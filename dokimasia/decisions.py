@@ -455,9 +455,13 @@ def review_context(cur, d, row):
         advice = found[0] if len(found) == 1 else None
         d['advice'] = advice
         state = advice['state'] if advice else None
-        d['review_ready'] = (bool(mail_digest(cur, d, row) == d['source_digest']) if profile_source else
-                             bool(len(found) <= 1 and state not in ('queued', 'withdrawn') and (
-                                state == 'published' or (src and src['local_complete']))))
+        d['review_ready'] = (
+            bool(mail_digest(cur, d, row) == d['source_digest']
+                 and len(found) <= 1 and state not in ('queued', 'withdrawn'))
+            if profile_source else
+            bool(len(found) <= 1 and state not in ('queued', 'withdrawn') and (
+                state == 'published' or (src and src['local_complete'])))
+        )
         d['basis_reports'] = [local_basis, dict(advice) if advice else None]
     else:
         cur.execute('SELECT report FROM research_ready WHERE mailbox=%s AND escalation_id=%s AND version=%s',

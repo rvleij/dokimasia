@@ -123,6 +123,21 @@ ALTER TABLE dokimasia.profile_action_outbox
         )
     ) IS TRUE);
 
+-- Scope automatic action uniqueness to in-flight rows so a Stage-2 upgrade can enqueue
+-- a flag upgrade or quarantine move after a prior Stage-1 flag has already succeeded,
+-- while still guaranteeing at most one in-flight automatic action per decision/source.
+DROP INDEX IF EXISTS dokimasia.profile_action_auto_decision;
+CREATE UNIQUE INDEX profile_action_auto_decision
+    ON dokimasia.profile_action_outbox USING btree (decision_id)
+    WHERE (version = 'profile_action_v1'::text)
+      AND (status = ANY (ARRAY['pending'::text, 'applying'::text, 'copy_verified'::text]));
+
+DROP INDEX IF EXISTS dokimasia.profile_action_auto_source;
+CREATE UNIQUE INDEX profile_action_auto_source
+    ON dokimasia.profile_action_outbox USING btree (source_key)
+    WHERE (version = 'profile_action_v1'::text)
+      AND (status = ANY (ARRAY['pending'::text, 'applying'::text, 'copy_verified'::text]));
+
 -- 5. Unify profile_behavior_event for default-on Message-ID folder-move learning (no P0 required).
 ALTER TABLE dokimasia.profile_behavior_event
     ADD COLUMN IF NOT EXISTS message_id text,
@@ -210,8 +225,13 @@ LEFT JOIN LATERAL (
     ORDER BY o_1.snapshot_id DESC
     LIMIT 1
 ) obs ON true
-LEFT JOIN dokimasia.profile_action_outbox o
-  ON o.decision_id = d.id AND o.version = 'profile_action_v1'::text
+LEFT JOIN LATERAL (
+    SELECT o_1.action_id, o_1.status
+    FROM dokimasia.profile_action_outbox o_1
+    WHERE o_1.decision_id = d.id AND o_1.version = 'profile_action_v1'::text
+    ORDER BY o_1.action_id DESC
+    LIMIT 1
+) o ON true
 LEFT JOIN dokimasia.profile_action_receipt r
   ON r.action_id = o.action_id;
 

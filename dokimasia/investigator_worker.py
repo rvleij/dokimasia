@@ -2986,19 +2986,33 @@ def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
     moved_ok = False
     level0_fail_closed = bool(phase1_level == 0 and target_level >= 1)
     should_mutate_imap = (
-        cfg.actions.mode != "dark"
+        cfg.actions.mode not in ("dark", "card_only")
         and not catchup_observe_only
         and box is not None
         and target_action in ("flag_only", "move_review")
         and (outcome == "upgrade" or hold_alert or level0_fail_closed)
     )
-    if catchup_observe_only and cfg.actions.mode != "dark" and (outcome == "upgrade" or hold_alert or level0_fail_closed):
+    if cfg.actions.mode == "card_only" and (outcome == "upgrade" or hold_alert or level0_fail_closed):
+        imap_detail = "card_only"
+    elif catchup_observe_only and cfg.actions.mode != "dark" and (outcome == "upgrade" or hold_alert or level0_fail_closed):
         imap_detail = "catchup_observe_only"
     if should_mutate_imap:
         profile_block = _profile_imap_blocked_reason(db, mailbox, cfg, from_addr, expected_mid)
         if profile_block:
             should_mutate_imap = False
             imap_detail = profile_block
+    snap_digest = str(payload.get("raw_sha256") or "").strip().lower()
+    has_valid_snap = len(snap_digest) == 64 and all(ch in "0123456789abcdef" for ch in snap_digest)
+    defer_imap_to_outbox = bool(
+        should_mutate_imap
+        and isinstance(store, Store)
+        and box is not None
+        and hasattr(box, "profile_probe")
+        and has_valid_snap
+    )
+    if defer_imap_to_outbox:
+        should_mutate_imap = False
+        imap_detail = "outbox_queued"
     if should_mutate_imap:
         try:
             uv = box.select("INBOX", readonly=False)
@@ -3103,7 +3117,7 @@ def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
         reason = reason.removeprefix("labelled_")
     action_status = final_status
     if final_status == "applied" and not (imap_flagged or imap_labelled or moved_ok):
-        action_status = "skipped" if reason == "no_imap_change" else "blocked"
+        action_status = "skipped" if reason in ("no_imap_change", "outbox_queued") else "blocked"
     telemetry.event(
         "mailbox_action", action_status, (time.monotonic_ns() - action_start) // 1_000_000,
         action_reason=reason, flagged=imap_flagged, labelled=imap_labelled, moved=moved_ok,
@@ -3121,8 +3135,9 @@ def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
         and not already_protected_phase1
         and (outcome == "upgrade" or hold_alert or level0_fail_closed)
     )
+    stage2_action_id = None
     with _pg_tx(db), db.cursor() as cur:
-        if emit_card and isinstance(store, Store) and from_addr:
+        if (emit_card or defer_imap_to_outbox) and isinstance(store, Store) and from_addr:
             from .decisions import _same_sender_lock
             _same_sender_lock(cur, mailbox, from_addr)
         inv_patch = {
@@ -3139,11 +3154,10 @@ def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
         if imap_labelled:
             inv_patch["imap_labelled"] = True
         _update_mail_evidence(cur, mailbox, uidvalidity, uid, inv_patch)
-        if emit_card and isinstance(store, Store):
+        if (emit_card or defer_imap_to_outbox) and isinstance(store, Store):
             kind, text = _format_outbox_alert(row, payload)
-            snap_digest = str(payload.get("raw_sha256") or "").strip().lower()
             bound_stage2 = False
-            if len(snap_digest) == 64 and all(ch in "0123456789abcdef" for ch in snap_digest):
+            if has_valid_snap:
                 cur.execute("SAVEPOINT stage2_unified_card")
                 try:
                     from . import profile_actions
@@ -3167,21 +3181,27 @@ def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
                             },
                             action=target_action,
                             colour=target_colour,
-                            may_flag=False,
-                            may_move=False,
+                            may_flag=bool(defer_imap_to_outbox),
+                            may_move=bool(defer_imap_to_outbox and cfg.actions.mode == "move" and target_action == "move_review"),
                             kind=kind,
                             text=text,
                             sender_name=sender_name,
                             suppress_push=bool(catchup_suppress_push),
-                            emit_alert=True,
+                            emit_alert=bool(emit_card),
                         )
                     bound_stage2 = bool(res_s2.get("decision_id"))
+                    stage2_action_id = res_s2.get("action_id")
+                    if defer_imap_to_outbox and stage2_action_id is None:
+                        imap_detail = str(res_s2.get("skipped_reason") or "outbox_skipped")
                     cur.execute("RELEASE SAVEPOINT stage2_unified_card")
                 except Exception as exc:
                     cur.execute("ROLLBACK TO SAVEPOINT stage2_unified_card")
                     cur.execute("RELEASE SAVEPOINT stage2_unified_card")
                     log.warning("stage2 unified card binding fallback (%s)", type(exc).__name__)
-            if not bound_stage2:
+                    if defer_imap_to_outbox:
+                        imap_detail = f"outbox_enqueue_error:{type(exc).__name__}"
+                        final_status = "uncertain"
+            if emit_card and not bound_stage2:
                 alert_kw = {"suppress_push": True} if catchup_suppress_push else {}
                 store.add_decision_alert(
                     kind,
@@ -3197,6 +3217,13 @@ def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
         if moved_ok:
             _update_decision_source_folder(cur, mailbox, uidvalidity, uid, source_folder)
         _finish_outbox(cur, outbox_id, final_status, imap_detail)
+
+    if stage2_action_id is not None and box is not None and getattr(store, "dsn", None):
+        try:
+            from . import profile_actions
+            profile_actions.drain(store.dsn, cfg, box)
+        except Exception as exc:
+            log.warning("stage2 profile_actions.drain deferred (%s)", type(exc).__name__)
 
     if outcome == "upgrade" and target_level >= 2 and final_status != "skipped":
         try:

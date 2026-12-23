@@ -1248,15 +1248,16 @@ class CardHandler(BaseHTTPRequestHandler):
         if not self._origin_ok(allow_missing=False):
             return self._respond(403, decision_pages.page(
                 i18n.t('decisions.denied_title'), f'<p>{i18n.t("decisions.denied_origin")}</p>'))
-        pairs = self._bounded_form(3)
+        pairs = self._bounded_form(4)
         form = dict(pairs or [])
-        allowed_fields = {'csrf', 'command', 'selected'}
+        allowed_fields = {'csrf', 'command', 'selected', 'return_to'}
         if (not pairs or len(pairs) != len(form)
                 or not {'csrf', 'command'}.issubset(form.keys())
                 or set(form.keys()) - allowed_fields):
             return self._respond(400, '')
         cmd = form['command'].strip().lower()
-        if cmd not in portal_read.WRITE_POLICY_COMMANDS:
+        return_to = form.get('return_to', '').strip().lower()
+        if cmd not in portal_read.WRITE_POLICY_COMMANDS or return_to not in {'', 'overview', 'leren', 'status'}:
             return self._respond(400, '')
         conn = None
         try:
@@ -1296,6 +1297,8 @@ class CardHandler(BaseHTTPRequestHandler):
             return self._respond(400, '')
         sel = form.get('selected', '').strip()
         params = []
+        if return_to in ('leren', 'status'):
+            params.append(f'weergave={return_to}')
         if sel and len(read_labels) > 1 and sel in read_labels:
             params.append(f'mailbox={urllib.parse.quote(sel, safe="")}')
         params.append(f'melding={notice_key}')
@@ -1333,7 +1336,9 @@ class CardHandler(BaseHTTPRequestHandler):
                     return self._respond(404, '')
                 scoped = [selected] if selected else labels
                 if view == 'status':
-                    if set(filters) - {'weergave', 'mailbox', 'case'}:
+                    melding = filters.get('melding', '')
+                    if (set(filters) - {'weergave', 'mailbox', 'case', 'melding'}
+                            or (melding and melding not in self.WRITE_POLICY_NOTICES)):
                         return self._respond(404, '')
                     if not is_operator:
                         return self._respond(
@@ -1358,7 +1363,45 @@ class CardHandler(BaseHTTPRequestHandler):
                         )
                     with contextlib.closing(server.store_factory()) as conn:
                         data = cluster_status.build_status_snapshot(conn, labels)
-                    return self._respond(200, portal_pages.status_dashboard(data, labels, selected))
+                        mb_rows = data.get('mailboxes') or []
+                        scope_addrs = [str(r.get('mailbox') or '') for r in mb_rows if r.get('mailbox')]
+                        action_rows: list[dict] = []
+                        if scope_addrs:
+                            try:
+                                from psycopg2.extras import RealDictCursor
+                                with conn.cursor(cursor_factory=RealDictCursor) as acur:
+                                    action_rows = portal_read._mailbox_action_status_rows(acur, scope_addrs)
+                            except Exception:
+                                action_rows = []
+                        action_by_mb = {str(r.get('mailbox') or ''): r for r in action_rows}
+                        for r in mb_rows:
+                            r['action_status'] = action_by_mb.get(str(r.get('mailbox') or ''))
+                        data['mailbox_action_status'] = action_rows
+                    status_headers = ()
+                    status_csrf = ''
+                    status_writable: set[str] = set()
+                    if self._portal_writable() and data.get('mailbox_action_status'):
+                        writable_labels = acl.mailboxes(principal, Permission.ANSWER_DECISIONS)
+                        if writable_labels:
+                            from . import instance as _instance
+                            status_writable = {a.lower() for a in _instance.scope_addresses(writable_labels)}
+                            try:
+                                key = cards.resolve_secret()
+                                secure = self._cookie_secure(provider)
+                                status_csrf = decision_csrf.current(key, principal, self.headers, secure=secure)
+                                if not status_csrf:
+                                    status_csrf = decision_csrf.issue(key, principal)
+                                    status_headers = (('Set-Cookie', decision_csrf.cookie_header(status_csrf, secure=secure)),)
+                            except Exception:
+                                status_csrf = ''
+                    return self._respond(
+                        200,
+                        portal_pages.status_dashboard(
+                            data, labels, selected,
+                            writable_mailboxes=status_writable, csrf_token=status_csrf, notice=melding,
+                        ),
+                        headers=status_headers,
+                    )
                 if view == 'mailstroom':
                     verdict = filters.get('oordeel', '')
                     q = filters.get('q', '')
@@ -1393,7 +1436,7 @@ class CardHandler(BaseHTTPRequestHandler):
                     melding = filters.get('melding', '')
                     if (set(filters) - {'weergave', 'mailbox', 'soort', 'q', 'pagina', 'melding'}
                             or kind not in portal_read.KIND_FILTER_VALUES
-                            or (melding and melding not in self.CATCHUP_NOTICES)
+                            or (melding and melding not in (self.CATCHUP_NOTICES | self.WRITE_POLICY_NOTICES))
                             or len(q) > 80 or not re.fullmatch('[0-9]{1,5}', number)):
                         return self._respond(404, '')
                     with contextlib.closing(server.store_factory()) as conn:

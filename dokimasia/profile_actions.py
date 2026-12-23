@@ -49,7 +49,12 @@ def report(cur, mailbox, start, end):
                         a.action_id,a.ordinary_action,a.effective_action,a.status,r.reason AS execution_reason,
                         r.proof->'copy_verified' AS copy_verified,r.proof->'source_absent' AS source_absent
                    FROM profile_decision_source s JOIN decision d ON d.profile_source_key=s.source_key AND d.mailbox=s.mailbox
-                   LEFT JOIN profile_action_outbox a ON a.decision_id=d.id AND a.version='profile_action_v1'
+                   LEFT JOIN LATERAL (
+                       SELECT a_1.action_id, a_1.ordinary_action, a_1.effective_action, a_1.status
+                       FROM profile_action_outbox a_1
+                       WHERE a_1.decision_id=d.id AND a_1.version='profile_action_v1'
+                       ORDER BY a_1.action_id DESC LIMIT 1
+                   ) a ON true
                    LEFT JOIN profile_action_receipt r ON r.action_id=a.action_id
                    WHERE s.mailbox=%s AND s.recorded_at >= %s AND s.recorded_at < %s ORDER BY d.id''',
                 (mailbox,start,end))
@@ -340,7 +345,50 @@ def enqueue_stage2_action(
             suppress_push=suppress_push,
         )
 
-    return {'decision_id': decision_id, 'action_id': None, 'reused': reused}
+    action_id = None
+    skipped_reason = None
+    state = policy(cur, mailbox)
+    high_risk_move = bool(may_move and _is_high_risk_quarantine(dossier, action))
+    eff_action = 'move' if high_risk_move else ('flag' if (may_flag and action != 'none') else None)
+    eff_colour = colour if colour in FLAG_COLOURS else ('red' if eff_action == 'move' else 'orange')
+    if eff_action is None:
+        skipped_reason = 'no_imap_action'
+    elif state['mode'] == 'card_only':
+        skipped_reason = 'policy_stopped'
+    elif not (row and obs.mid_digest(row['message_id']) and digest is not None and dossier.get('sender_unique')):
+        skipped_reason = 'source_unbound'
+    else:
+        cur.execute('''SELECT action_id, effective_action, colour, status FROM profile_action_outbox
+                       WHERE mailbox=%s AND decision_id=%s AND version='profile_action_v1'
+                         AND status IN ('pending','applying','copy_verified')
+                       ORDER BY action_id DESC LIMIT 1''',
+                    (mailbox, decision_id))
+        in_flight = cur.fetchone()
+        if in_flight:
+            if in_flight['effective_action'] == eff_action and in_flight['colour'] == eff_colour:
+                action_id = in_flight['action_id']
+            elif in_flight['status'] == 'pending':
+                cur.execute('''UPDATE profile_action_outbox SET status='no_effect'
+                               WHERE action_id=%s AND status='pending' RETURNING action_id''',
+                            (in_flight['action_id'],))
+                stopped = cur.fetchone()
+                if stopped:
+                    cur.execute('''INSERT INTO profile_action_receipt(action_id,status,reason,proof)
+                                   VALUES(%s,'no_effect','stage2_upgraded',%s)''',
+                                (stopped['action_id'], Json({'upgraded_to': eff_action, 'colour': eff_colour})))
+                    in_flight = None
+            else:
+                # Action is actively applying/copy_verified; do not collide with in-flight write.
+                action_id = in_flight['action_id']
+        if not in_flight:
+            eff_reason = 'stage2_quarantine' if eff_action == 'move' else 'stage2_upgrade'
+            cur.execute('''INSERT INTO profile_action_outbox(mailbox,decision_id,source_key,ordinary_action,
+                            effective_action,policy_id,colour,reason,grant_id,evidence_id)
+                           VALUES(%s,%s,%s,%s,%s,%s,%s,%s,NULL,NULL) RETURNING action_id''',
+                        (mailbox, decision_id, source_key, action, eff_action, state['policy_id'],
+                         eff_colour, eff_reason))
+            action_id = cur.fetchone()['action_id']
+    return {'decision_id': decision_id, 'action_id': action_id, 'reused': reused, 'skipped_reason': skipped_reason}
 
 
 def supersede_stale_uidvalidity(cur, mailbox: str, old_uidvalidity: int) -> int:
@@ -490,6 +538,34 @@ def _gate(cur, mailbox, a, cfg):
     return None
 
 
+def _dokimasia_owned_upgrade(cur, mailbox: str, decision_id, raw_flags: list[str], supports_custom_kw: bool) -> bool:
+    """True only when an existing \\Flagged mark is proven Dokimasia-owned (keyword or prior flag_verified receipt)."""
+    ledger_owned = False
+    if not supports_custom_kw and decision_id is not None:
+        cur.execute(
+            '''SELECT EXISTS (
+                   SELECT 1 FROM profile_action_outbox o
+                   JOIN profile_action_receipt r ON r.action_id = o.action_id
+                   WHERE o.mailbox = %s AND o.decision_id = %s
+                     AND o.version = 'profile_action_v1'
+                     AND o.effective_action = 'flag'
+                     AND o.status = 'succeeded'
+                     AND r.reason = 'flag_verified'
+                     AND COALESCE((r.proof->>'flagged')::boolean, true)
+               ) AS owned''',
+            (mailbox, decision_id),
+        )
+        row = cur.fetchone()
+        ledger_owned = bool(row and row['owned'])
+    return bool(
+        _actions.can_modify_existing_flag(
+            raw_flags,
+            supports_custom_keywords=supports_custom_kw,
+            ledger_owned=ledger_owned,
+        )
+    )
+
+
 def _run_flag(db, cur, box, cfg, a):
     action = a['action_id']
     uv, uid = a['uidvalidity'], a['uid']
@@ -540,25 +616,47 @@ def _run_flag(db, cur, box, cfg, a):
         # Recovery stays strictly read-only, so _settle_flag_state is skipped here;
         # any leftover Dokimasia-Checked is harmless because warning keywords always win.
         return conclude('succeeded' if verified else 'uncertain', 'flag_verified' if verified else 'ack_unknown')
-    if current & {x.lower() for x in (r'\Flagged', *ALL_BITS, mg_kw)}:
-        return conclude('no_effect', 'existing_human_flag')
+    is_stage2_upgrade = str(a.get('action_reason') or a.get('reason') or '') in ('stage2_upgrade', 'stage2_quarantine')
+    existing_flag_hit = bool(current & {x.lower() for x in (r'\Flagged', *ALL_BITS, mg_kw)})
+    upgrade_owned = False
+    if existing_flag_hit:
+        if is_stage2_upgrade:
+            upgrade_owned = _dokimasia_owned_upgrade(
+                cur, cfg.imap.mailbox, a.get('decision_id'), list(before.flags), supports_custom_kw,
+            )
+        if not upgrade_owned:
+            return conclude('no_effect', 'existing_human_flag')
     if r'\deleted' in current:
         return conclude('no_effect', 'source_deleted')
     if not tier_a and not tier_b:
         return conclude('no_effect', 'conditional_flags_unavailable')
     proof['modseq'] = before.modseq
     proof['tier'] = 'condstore' if tier_a else 'basic'
+    if upgrade_owned:
+        proof['stage2_upgrade'] = True
     with db:
         veto = _gate(cur, cfg.imap.mailbox, a, cfg)
         if veto:
             _finish(cur, action, 'no_effect', veto, proof)
             return
         _stage(cur, action, 'applying', 'flag', proof)
+    stale_bits = [b for b in ALL_BITS if b.lower() in current and b.lower() not in wanted] if (upgrade_owned and not gmail_mode) else []
     # An exception/interruption from this point is NEVER retried as a write.
     # Recovery reads the exact source and verifies flag state.
     if tier_a:
         try:
-            result = box.profile_flag(uid, before.modseq, flags)
+            cur_modseq = before.modseq
+            if stale_bits:
+                un_res = box.profile_unflag(uid, cur_modseq, stale_bits)
+                if un_res == 'modified':
+                    return conclude('no_effect', 'flags_changed')
+                if un_res == 'rejected':
+                    return conclude('failed', 'store_rejected')
+                re_probe = box.profile_probe('INBOX', uv, uid, readonly=False)
+                if re_probe is None or re_probe.digest != a['snapshot_digest'] or re_probe.modseq is None:
+                    return conclude('uncertain', 'ack_unknown')
+                cur_modseq = re_probe.modseq
+            result = box.profile_flag(uid, cur_modseq, flags)
             after = box.profile_probe('INBOX', uv, uid, readonly=True)
         except Exception as exc:
             log.warning('profile flag acknowledgement unavailable (%s)', type(exc).__name__)
@@ -578,6 +676,9 @@ def _run_flag(db, cur, box, cfg, a):
     # Tier B (Gmail without PERMANENTFLAGS \* or generic IMAP without CONDSTORE).
     try:
         wrote_all = True
+        if stale_bits:
+            for bit_tok in stale_bits:
+                box.remove_flag(uid, bit_tok)
         if effective_flags:
             if before.modseq is not None and getattr(before, 'has_condstore', False):
                 res_b = box.profile_flag(uid, before.modseq, effective_flags)
@@ -685,9 +786,17 @@ def _run_move(db, cur, box, cfg, a):
                   and getattr(before, 'has_uidplus', True) is not False
                   and getattr(before, 'has_condstore', True) is not False)
     tier_b = bool(before and not tier_a and getattr(before, 'basic_writable_deleted', False))
-    if (not before or before.digest != digest or (not tier_a and not tier_b)
-            or {r'\deleted', r'\flagged'} & before_flags_low):
+    if not before or before.digest != digest or (not tier_a and not tier_b) or r'\deleted' in before_flags_low:
         return finish('no_effect', 'source_not_verified')
+    if r'\flagged' in before_flags_low:
+        is_stage2_move = str(a.get('action_reason') or a.get('reason') or '') in ('stage2_upgrade', 'stage2_quarantine')
+        supports_kw = getattr(before, 'supports_custom_keywords', None)
+        if supports_kw is None:
+            supports_kw = bool(getattr(box, 'supports_custom_keywords', True))
+        if not (is_stage2_move and _dokimasia_owned_upgrade(
+            cur, cfg.imap.mailbox, a.get('decision_id'), list(before.flags), supports_kw,
+        )):
+            return finish('no_effect', 'source_not_verified')
     # Unread guard: if the human already opened the message (\Seen), fall back to flagging in INBOX.
     if r'\seen' in before_flags_low and a['grant_id'] is None:
         return _run_flag(db, cur, box, cfg, a)
@@ -1256,7 +1365,7 @@ def drain(dsn, cfg, box, *, limit=30):
                 cur.execute('SELECT pg_advisory_lock(hashtextextended(%s, 0))', (key,))
                 try:
                     cur.execute('''SELECT o.status AS action_status,o.action_id,o.decision_id,o.effective_action,o.colour,o.policy_id,
-                                          o.stage,o.proof,o.grant_id,o.evidence_id,s.dossier,
+                                          o.reason AS action_reason,o.stage,o.proof,o.grant_id,o.evidence_id,s.dossier,
                                           d.source_digest,s.uidvalidity,s.uid,s.observation_id,s.snapshot_digest,
                                           m.status,m.from_addr,m.message_id,c.kind_source='human' AS protected,
                                           (EXTRACT(EPOCH FROM (now() - o.created_at)) * 1000)::bigint AS queue_ms

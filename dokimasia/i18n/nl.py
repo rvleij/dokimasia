@@ -1327,6 +1327,12 @@ STRINGS = {
     "portal.write_policy.notice.write_policy_resumed": "Automatische IMAP-acties hervat voor deze mailbox.",
     "portal.write_policy.notice.write_policy_blocked_uncertain": "Er staan nog onzekere IMAP-acties open. Gebruik “Bevestig & hervat” na controle van je mailbox.",
     "portal.write_policy.notice.write_policy_busy": "De mailbox-worker voert op dit moment een IMAP-actie uit. Probeer het over enkele seconden opnieuw.",
+    "portal.write_policy.mode.move": "Quarantaine verplaatsen",
+    "portal.write_policy.mode.flag_only": "Markeren",
+    "portal.write_policy.mode.card_only": "Alleen kaarten",
+    "portal.write_policy.mode.dark": "Alleen observeren",
+    "portal.write_policy.section_heading": "Schrijfbeleid per mailbox",
+    "status.mailboxes.col.mode": "Schrijfmodus",
 
     "portal.stream.title": "Mailstroom",
     "portal.stream.unavailable": "Mailstroom-overzicht is tijdelijk niet beschikbaar (database-update bezig).",

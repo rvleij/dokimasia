@@ -896,8 +896,11 @@ class Phase2IntegrationPgTests(DecisionFixture, unittest.TestCase):
 
         # Because enqueue_job returned None, Phase 1 MUST NOT drop the alert or IMAP flag!
         self.assertEqual(self._alert_count(), 1)
-        ev = self._evidence(108)
-        self.assertTrue(ev["result"]["flagged"], ev["result"])
+        outbox_rows = self.query(
+            "SELECT effective_action, status FROM dokimasia.profile_action_outbox WHERE mailbox = %s",
+            (self.mailbox,),
+        )
+        self.assertEqual(outbox_rows, [("flag", "pending")])
 
     def test_drain_outbox_rolls_back_atomically_under_autocommit_true(self):
         self.assertTrue(self.store.db.autocommit)
@@ -1072,7 +1075,7 @@ class Phase2IntegrationPgTests(DecisionFixture, unittest.TestCase):
                     verdict="suspicious", confidence=0.88, asks_for={"payment": True},
                     reasons=["Suspicious payment claim"])), \
                  patch.object(classify, "api_key_from_env", return_value="test-key"):
-                main.process_uid(self.cfg, self.store, box, 120, dry_run=False, investigator_wake=wake)
+                main.process_uid(self.cfg, self.store, box, 120, dry_run=False, card_guard=False, investigator_wake=wake)
 
             self.assertIn(r"\Flagged", box.current_flags(120))
             self.assertIn("$MailFlagBit0", box.current_flags(120))
@@ -1520,7 +1523,7 @@ class Phase2IntegrationPgTests(DecisionFixture, unittest.TestCase):
                     verdict="phishing", confidence=0.98, asks_for={"credentials": True},
                     reasons=["Credential phishing"])), \
                  patch.object(classify, "api_key_from_env", return_value="test-key"):
-                main.process_uid(self.cfg, self.store, box, 130, dry_run=False, investigator_wake=wake)
+                main.process_uid(self.cfg, self.store, box, 130, dry_run=False, card_guard=False, investigator_wake=wake)
 
         # Phase 1 moved mail out of INBOX into AI Quarantine before Investigator claims job.
         self.assertNotIn(130, folders["INBOX"])

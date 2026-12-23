@@ -28,6 +28,7 @@ from dokimasia import (
     deployed,
     i18n,
     instance,
+    investigator_worker,
     main as main_mod,
     portal_read,
     profile_actions,
@@ -88,6 +89,8 @@ backend = "none"
 """,
         encoding="utf-8",
     )
+    (tmp / "alice.toml").write_text('[actions]\nmode = "flag_only"\n', encoding="utf-8")
+    (tmp / "bob.toml").write_text('[actions]\nmode = "move"\n', encoding="utf-8")
     return cfg
 
 
@@ -586,9 +589,162 @@ class UnifiedModePgTests(DecisionFixture, unittest.TestCase):
                         self.assertEqual(len(rows), 1)
                         self.assertFalse(rows[0]["paused"])
                         self.assertEqual(rows[0]["uncertain_count"], 0)
+                        self.assertEqual(rows[0]["effective_mode"], "move")
+
+                    # 6. Verify Overview, Mailbox Learning (leren), and Operator Status (status) show effective-mode badges
+                    st_ov, _, html_ov = req("GET", "/", headers={"Cookie": cookie})
+                    self.assertEqual(st_ov, 200)
+                    self.assertIn("Quarantine Move", html_ov)
+
+                    st_lr, _, html_lr = req("GET", "/?weergave=leren", headers={"Cookie": cookie})
+                    self.assertEqual(st_lr, 200)
+                    self.assertIn("Quarantine Move", html_lr)
+                    self.assertIn('name="return_to" value="leren"', html_lr)
+
+                    st_pl, hdrs_pl, _ = req(
+                        "POST", "/mailbox/bob/write-policy",
+                        body=urlencode({"csrf": csrf, "command": "pause", "return_to": "leren"}),
+                        headers={"Content-Type": "application/x-www-form-urlencoded", "Cookie": cookie, "Origin": PORTAL_ORIGIN},
+                    )
+                    self.assertEqual(st_pl, 303)
+                    self.assertIn("weergave=leren", hdrs_pl.get("Location", ""))
+                    self.assertIn("melding=write_policy_paused", hdrs_pl.get("Location", ""))
+
+                    # Operator Alice opens Status Dashboard -> sees Flagging (Alice) and Writes paused (Bob)
+                    st_st, _, html_st = req("GET", "/?weergave=status", uid_hdr="alice-sub")
+                    self.assertEqual(st_st, 200)
+                    self.assertIn("Write Mode", html_st)
+                    self.assertIn("Flagging", html_st)
+                    self.assertIn("Writes paused", html_st)
                 finally:
                     srv.shutdown()
                     srv.server_close()
+
+    def test_stage2_upgrade_routes_through_profile_action_outbox_after_stage1_flag(self):
+        from tests.test_unified_outbox_imap import RAW_DIGEST, RAW_MSG, _FakeBox
+
+        box = _FakeBox(has_condstore=True, has_uidplus=True, supports_custom_keywords=True, uid=10, uv=100)
+        cfg = _fake_cfg(ALICE_MB, mode="move")
+        with closing(db()) as conn, conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+            self._seed_mail(
+                cur, mailbox=ALICE_MB, uv=100, uid=10, mid="<test-unified-1@example.test>",
+                from_addr="sender@example.test", from_domain="example.test", verdict="review",
+            )
+            dec_id = profile_actions.intake(
+                cur, mailbox=ALICE_MB, uv=100, uid=10, ident=None, snapshot=RAW_DIGEST,
+                dossier={"version": 1, "level": 1, "hard": False, "high_confidence_hard": False,
+                         "payment_change": False, "shape": False, "delta": False,
+                         "covered_hard": False, "protected": False, "sender_unique": True},
+                action="flag_only", colour="yellow", weak=False, delta=False,
+                want_card=True, may_flag=True, may_move=False,
+            )
+            self.assertIsNotNone(dec_id)
+
+        # 1. Stage-1 flag executes via unified outbox -> succeeded (yellow + Dokimasia-Review)
+        profile_actions.drain(self.dsn, cfg, box)
+        self.assertIn("Dokimasia-Review", box.folders["INBOX"][10][1])
+
+        # 2. Stage-2 Investigator upgrades the SAME delivery to Level-3 phishing (move_review, red)
+        store = Store(self.dsn)
+        self.addCleanup(store.close)
+        store.mailbox = ALICE_MB
+        store.set_uidvalidity(ALICE_MB, 100)
+        with closing(db()) as conn, conn, conn.cursor() as cur:
+            cur.execute(
+                """INSERT INTO dokimasia.investigator_job
+                       (mailbox, uidvalidity, uid, message_id, status, gate_reasons,
+                        phase1_level, phase1_verdict, phase1_confidence, hold_alert, payload)
+                   VALUES (%s, 100, 10, '<test-unified-1@example.test>', 'completed', ARRAY['phase1_review'],
+                           1, 'review', 0.65, false, %s)
+                   RETURNING job_id""",
+                (
+                    ALICE_MB,
+                    json.dumps({
+                        "raw_sha256": RAW_DIGEST,
+                        "facts": {
+                            "from_addr": "sender@example.test",
+                            "message_id": "<test-unified-1@example.test>",
+                            "subject": "Test",
+                        },
+                        "signals": {"hard": True, "signal_codes": ["openphish_host"]},
+                        "payment": {"changed": True},
+                    }),
+                ),
+            )
+            job_id = cur.fetchone()[0]
+            cur.execute(
+                """INSERT INTO dokimasia.investigator_outbox
+                       (job_id, mailbox, uidvalidity, uid, message_id, outcome, target_level,
+                        target_action, target_colour, summary, status)
+                   VALUES (%s, %s, 100, 10, '<test-unified-1@example.test>', 'upgrade', 3,
+                           'move_review', 'red', 'Confirmed phishing upgrade', 'queued')""",
+                (job_id, ALICE_MB),
+            )
+
+        drained = investigator_worker.drain_outbox(store, cfg, box)
+        self.assertEqual(len(drained), 1)
+        self.assertEqual(drained[0]["status"], "applied")
+        self.assertEqual(drained[0]["detail"], "outbox_queued")
+
+        with closing(db()) as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                "SELECT o.action_id, o.effective_action, o.reason, o.status, r.reason AS receipt_reason "
+                "FROM profile_action_outbox o LEFT JOIN profile_action_receipt r USING(action_id) "
+                "WHERE o.decision_id=%s ORDER BY o.action_id",
+                (dec_id,),
+            )
+            outbox_rows = [
+                (r["effective_action"], r["reason"], r["status"], r["receipt_reason"])
+                for r in cur.fetchall()
+            ]
+            self.assertEqual(
+                outbox_rows,
+                [
+                    ("flag", "ordinary", "succeeded", "flag_verified"),
+                    ("move", "stage2_quarantine", "succeeded", "moved_verified"),
+                ],
+                msg=f"box.calls={box.calls}",
+            )
+            cur.execute("SELECT source_folder FROM decision WHERE id=%s", (dec_id,))
+            self.assertEqual(cur.fetchone()["source_folder"], "INBOX")
+            cur.execute("SELECT folder FROM profile_manual_bound WHERE id=%s", (dec_id,))
+            self.assertEqual(cur.fetchone()["folder"], "AI Quarantine")
+            # profile_decision_portal must return exactly 1 row (the latest action) after Stage-2 upgrade.
+            cur.execute("SELECT action_status, action_reason FROM profile_decision_portal WHERE id=%s", (dec_id,))
+            portal_rows = cur.fetchall()
+            self.assertEqual(len(portal_rows), 1)
+            self.assertEqual(
+                (portal_rows[0]["action_status"], portal_rows[0]["action_reason"]),
+                ("succeeded", "moved_verified"),
+            )
+
+        # Message was moved out of INBOX into AI Quarantine via profile_action_outbox row #2!
+        self.assertNotIn(10, box.folders["INBOX"])
+        self.assertEqual(len(box.folders["AI Quarantine"]), 1)
+        self.assertEqual(next(iter(box.folders["AI Quarantine"].values()))[0], RAW_MSG)
+
+        # 3. Standalone human \Flagged (no Dokimasia keyword / no receipt) MUST NOT be moved by Stage-2 upgrade!
+        box_human = _FakeBox(
+            has_condstore=True, has_uidplus=True, supports_custom_keywords=True,
+            initial_flags={r"\Flagged"}, uid=20, uv=100,
+        )
+        with closing(db()) as conn, conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+            self._seed_mail(
+                cur, mailbox=BOB_MB, uv=100, uid=20, mid="<test-unified-1@example.test>",
+                from_addr="sender@example.test", from_domain="example.test", verdict="phishing",
+            )
+            res_h = profile_actions.enqueue_stage2_action(
+                cur, mailbox=BOB_MB, uv=100, uid=20, snapshot=RAW_DIGEST,
+                dossier={"version": 1, "level": 3, "hard": True, "high_confidence_hard": True,
+                         "payment_change": False, "shape": False, "delta": False,
+                         "protected": False, "sender_unique": True},
+                action="move_review", colour="red", may_flag=True, may_move=True,
+                kind="high", text="Phishing", emit_alert=True,
+            )
+            self.assertIsNotNone(res_h["action_id"])
+        profile_actions.drain(self.dsn, _fake_cfg(BOB_MB, mode="move"), box_human)
+        self.assertIn(20, box_human.folders["INBOX"])
+        self.assertEqual(box_human.folders["AI Quarantine"], {})
 
 
 if __name__ == "__main__":
