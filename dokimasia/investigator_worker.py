@@ -2437,6 +2437,55 @@ def _reconcile_cleared_decision_and_notices(
     has_decision_suppress = _table_has_column(cur, "dokimasia.decision", "suppress_push")
     has_alerts_suppress = has_alerts and _table_has_column(cur, "dokimasia.alerts", "suppress_push")
 
+    source_id = f"{int(uidvalidity)}:{int(uid)}"
+
+    # Lock linked notice batches FIRST in deterministic b.id order (matching
+    # decision_notices._send_batch: decision_notice_batch -> alerts) to eliminate
+    # AB-BA deadlocks and ensure READ COMMITTED observes any in-flight send commit
+    # before evaluating already_sent_expr.
+    if has_batch:
+        batch_subqueries: list[str] = []
+        batch_params: list[Any] = []
+        if has_member:
+            batch_subqueries.append(
+                """SELECT m.batch_id
+                FROM dokimasia.decision d
+                JOIN dokimasia.decision_notice_member m ON m.decision_id = d.id
+                WHERE lower(d.mailbox) = lower(%s)
+                  AND d.kind = 'mail'
+                  AND d.source_id = %s
+                  AND d.status = 'open'
+                  AND d.advice_for IS NULL
+                  AND d.answered_at IS NULL
+                  AND d.choice IS NULL
+                  AND d.effect_ref IS NULL"""
+            )
+            batch_params.extend((mailbox, source_id))
+        batch_subqueries.append(
+            """SELECT b_src.id
+            FROM dokimasia.decision d
+            JOIN dokimasia.decision_notice_batch b_src ON b_src.source_alert = d.alert_id
+            WHERE lower(d.mailbox) = lower(%s)
+              AND d.kind = 'mail'
+              AND d.source_id = %s
+              AND d.status = 'open'
+              AND d.advice_for IS NULL
+              AND d.answered_at IS NULL
+              AND d.choice IS NULL
+              AND d.effect_ref IS NULL
+              AND d.alert_id IS NOT NULL"""
+        )
+        batch_params.extend((mailbox, source_id))
+        cur.execute(
+            f"""SELECT b.id
+            FROM dokimasia.decision_notice_batch b
+            WHERE b.id IN ({' UNION '.join(batch_subqueries)})
+            ORDER BY b.id
+            FOR UPDATE""",
+            tuple(batch_params),
+        )
+        cur.fetchall()
+
     sent_clauses: list[str] = []
     if has_batch and has_member:
         sent_clauses.append(
@@ -2444,8 +2493,16 @@ def _reconcile_cleared_decision_and_notices(
                 SELECT 1 FROM dokimasia.decision_notice_member m_sent
                 JOIN dokimasia.decision_notice_batch b_sent ON b_sent.id = m_sent.batch_id
                 WHERE m_sent.decision_id = dokimasia.decision.id
-                  AND b_sent.state = 'sent'
+                  AND b_sent.state IN ('sent', 'uncertain')
             )"""
+        )
+    if has_batch:
+        sent_clauses.append(
+            """(dokimasia.decision.alert_id IS NOT NULL AND EXISTS (
+                SELECT 1 FROM dokimasia.decision_notice_batch b_src
+                WHERE b_src.source_alert = dokimasia.decision.alert_id
+                  AND b_src.state IN ('sent', 'uncertain')
+            ))"""
         )
     if has_alerts:
         sent_clauses.append(
@@ -2458,7 +2515,6 @@ def _reconcile_cleared_decision_and_notices(
         )
     already_sent_expr = " OR ".join(sent_clauses) if sent_clauses else "FALSE"
 
-    source_id = f"{int(uidvalidity)}:{int(uid)}"
     set_clauses = ["status = 'expired'"]
     if has_decision_suppress:
         set_clauses.append(
@@ -2499,7 +2555,7 @@ def _reconcile_cleared_decision_and_notices(
             """AND NOT EXISTS (
                 SELECT 1 FROM dokimasia.decision_notice_batch b_src
                 WHERE b_src.source_alert = dokimasia.alerts.id
-                  AND b_src.state = 'sent'
+                  AND b_src.state IN ('sent', 'uncertain')
             )"""
             if has_batch else ""
         )
@@ -2527,7 +2583,15 @@ def _reconcile_cleared_decision_and_notices(
               AND NOT EXISTS (
                   SELECT 1 FROM dokimasia.decision_notice_member m2
                   JOIN dokimasia.decision d2 ON d2.id = m2.decision_id
-                  WHERE m2.batch_id = b.id AND d2.status = 'open'
+                  WHERE m2.batch_id = b.id
+                    AND (
+                        d2.status = 'open'
+                        OR (
+                            b.kind = 'night'
+                            AND d2.status <> 'withdrawn'
+                            AND COALESCE((to_jsonb(d2)->>'suppress_push')::boolean, false) IS NOT TRUE
+                        )
+                    )
               )""",
             (expired_ids,),
         )

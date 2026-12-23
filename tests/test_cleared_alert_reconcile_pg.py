@@ -349,6 +349,157 @@ class ClearedAlertReconciliationPgTests(DecisionFixture, unittest.TestCase):
             {aid_keep, aid_fail},
         )
 
+    def test_preserves_uncertain_batch_without_hiding_delivery_anomaly(self):
+        base_ts = time.time() - 600.0
+        aid, did = _seed_mail_warning(self.conn, uid=501, created_at=base_ts)
+        batch_id = _attach_batch(self.conn, [did], state="uncertain", recipient="owner-uncertain")
+
+        with self.conn.cursor() as cur:
+            exp_n, canc_n = investigator_worker._reconcile_cleared_decision_and_notices(
+                cur, MBOX, 1, 501,
+            )
+        self.conn.commit()
+        self.assertEqual((exp_n, canc_n), (1, 0))
+
+        with self.conn.cursor() as cur:
+            cur.execute("SELECT status, suppress_push FROM dokimasia.decision WHERE id = %s", (did,))
+            self.assertEqual(cur.fetchone(), ("expired", False))
+            cur.execute("SELECT suppress_push FROM dokimasia.alerts WHERE id = %s", (aid,))
+            self.assertEqual(cur.fetchone(), (False,))
+            cur.execute("SELECT state FROM dokimasia.decision_notice_batch WHERE id = %s", (batch_id,))
+            self.assertEqual(cur.fetchone(), ("uncertain",))
+
+    def test_night_batch_preserves_answered_sibling_and_cancels_sole_member(self):
+        base_ts = time.time() - 600.0
+        # Night batch with cleared open decision + already-answered sibling must stay pending.
+        aid_open, did_open = _seed_mail_warning(self.conn, uid=601, created_at=base_ts)
+        aid_ans, did_ans = _seed_mail_warning(self.conn, uid=602, created_at=base_ts, answered=True)
+        mixed_night = str(uuid4())
+        with self.conn.cursor() as cur:
+            cur.execute(
+                """INSERT INTO dokimasia.decision_notice_batch
+                       (id, recipient, kind, body, state, quiet_until)
+                   VALUES (%s, 'owner-night-mix', 'night', 'Night summary', 'pending', now() + interval '1 hour')""",
+                (mixed_night,),
+            )
+            for did in (did_open, did_ans):
+                cur.execute(
+                    """INSERT INTO dokimasia.decision_notice_member (decision_id, recipient, batch_id)
+                       VALUES (%s, 'owner-night-mix', %s)""",
+                    (did, mixed_night),
+                )
+        self.conn.commit()
+
+        # Sole-member night batch must cancel when its only member clears.
+        aid_sole, did_sole = _seed_mail_warning(self.conn, uid=603, created_at=base_ts)
+        sole_night = str(uuid4())
+        with self.conn.cursor() as cur:
+            cur.execute(
+                """INSERT INTO dokimasia.decision_notice_batch
+                       (id, recipient, kind, body, state, quiet_until)
+                   VALUES (%s, 'owner-night-sole', 'night', 'Night summary', 'pending', now() + interval '1 hour')""",
+                (sole_night,),
+            )
+            cur.execute(
+                """INSERT INTO dokimasia.decision_notice_member (decision_id, recipient, batch_id)
+                   VALUES (%s, 'owner-night-sole', %s)""",
+                (did_sole, sole_night),
+            )
+        self.conn.commit()
+
+        with self.conn.cursor() as cur:
+            r_mix = investigator_worker._reconcile_cleared_decision_and_notices(cur, MBOX, 1, 601)
+            r_sole = investigator_worker._reconcile_cleared_decision_and_notices(cur, MBOX, 1, 603)
+        self.conn.commit()
+        self.assertEqual(r_mix, (1, 0))
+        self.assertEqual(r_sole, (1, 1))
+
+        with self.conn.cursor() as cur:
+            cur.execute("SELECT state FROM dokimasia.decision_notice_batch WHERE id = %s", (mixed_night,))
+            self.assertEqual(cur.fetchone(), ("pending",))
+            cur.execute("SELECT status, suppress_push FROM dokimasia.decision WHERE id = %s", (did_open,))
+            self.assertEqual(cur.fetchone(), ("expired", True))
+            cur.execute("SELECT suppress_push FROM dokimasia.alerts WHERE id = %s", (aid_open,))
+            self.assertEqual(cur.fetchone(), (True,))
+            cur.execute("SELECT suppress_push FROM dokimasia.alerts WHERE id = %s", (aid_ans,))
+            self.assertEqual(cur.fetchone(), (False,))
+
+            cur.execute("SELECT state FROM dokimasia.decision_notice_batch WHERE id = %s", (sole_night,))
+            self.assertEqual(cur.fetchone(), ("cancelled",))
+            cur.execute("SELECT suppress_push FROM dokimasia.alerts WHERE id = %s", (aid_sole,))
+            self.assertEqual(cur.fetchone(), (True,))
+
+    def test_concurrent_inflight_send_batch_no_deadlock_preserves_sent_semantics(self):
+        import threading
+
+        base_ts = time.time() - 600.0
+        aid, did = _seed_mail_warning(self.conn, uid=701, created_at=base_ts)
+        batch_id = _attach_batch(self.conn, [did], state="pending", recipient="owner-race")
+
+        sender_conn = db()
+        reconcile_conn = db()
+        reconcile_started = threading.Event()
+        reconcile_result: dict[str, object] = {}
+
+        try:
+            # Connection 1 mimics decision_notices._send_batch: locks batch row first,
+            # waits for outbound HTTP push, then marks batch 'sent' and alerts.printed_at.
+            with sender_conn.cursor() as cur:
+                cur.execute(
+                    "SELECT id FROM dokimasia.decision_notice_batch WHERE id = %s FOR UPDATE",
+                    (batch_id,),
+                )
+                self.assertIsNotNone(cur.fetchone())
+
+            def _run_reconcile():
+                try:
+                    with reconcile_conn.cursor() as cur:
+                        reconcile_started.set()
+                        res = investigator_worker._reconcile_cleared_decision_and_notices(
+                            cur, MBOX, 1, 701,
+                        )
+                    reconcile_conn.commit()
+                    reconcile_result["res"] = res
+                except Exception as exc:
+                    reconcile_conn.rollback()
+                    reconcile_result["error"] = exc
+
+            t = threading.Thread(target=_run_reconcile, daemon=True)
+            t.start()
+            self.assertTrue(reconcile_started.wait(timeout=5.0))
+            # Give Connection 2 a moment to block on decision_notice_batch FOR UPDATE.
+            time.sleep(0.15)
+            self.assertTrue(t.is_alive(), "reconcile should block on batch lock while send is in flight")
+
+            with sender_conn.cursor() as cur:
+                cur.execute(
+                    """UPDATE dokimasia.decision_notice_batch
+                       SET state = 'sent', event_id = '$evt-race', room = '!room:example', confirmed_at = now()
+                       WHERE id = %s""",
+                    (batch_id,),
+                )
+                cur.execute(
+                    "UPDATE dokimasia.alerts SET printed_at = %s WHERE id = %s",
+                    (base_ts + 30.0, aid),
+                )
+            sender_conn.commit()
+
+            t.join(timeout=10.0)
+            self.assertFalse(t.is_alive(), "reconcile thread did not finish after sender commit")
+            self.assertNotIn("error", reconcile_result, f"unexpected deadlock/error: {reconcile_result.get('error')!r}")
+            self.assertEqual(reconcile_result.get("res"), (1, 0))
+
+            with self.conn.cursor() as cur:
+                cur.execute("SELECT state FROM dokimasia.decision_notice_batch WHERE id = %s", (batch_id,))
+                self.assertEqual(cur.fetchone(), ("sent",))
+                cur.execute("SELECT status, suppress_push FROM dokimasia.decision WHERE id = %s", (did,))
+                self.assertEqual(cur.fetchone(), ("expired", False))
+                cur.execute("SELECT printed_at IS NOT NULL, suppress_push FROM dokimasia.alerts WHERE id = %s", (aid,))
+                self.assertEqual(cur.fetchone(), (True, False))
+        finally:
+            sender_conn.close()
+            reconcile_conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()
