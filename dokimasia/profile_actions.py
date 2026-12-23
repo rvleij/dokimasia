@@ -340,44 +340,7 @@ def enqueue_stage2_action(
             suppress_push=suppress_push,
         )
 
-    action_id = None
-    state = policy(cur, mailbox)
-    high_risk_move = bool(may_move and _is_high_risk_quarantine(dossier, action))
-    eff_action = 'move' if high_risk_move else ('flag' if (may_flag and action != 'none') else None)
-    eff_colour = colour if colour in FLAG_COLOURS else ('red' if eff_action == 'move' else 'orange')
-    if (eff_action is not None and row and obs.mid_digest(row['message_id'])
-            and digest is not None and dossier.get('sender_unique')
-            and state['mode'] != 'card_only'):
-        # Avoid enqueuing a duplicate active/succeeded outbox row for the same decision & effect.
-        cur.execute('''SELECT action_id FROM profile_action_outbox
-                       WHERE mailbox=%s AND decision_id=%s AND version='profile_action_v1'
-                         AND effective_action=%s
-                         AND status IN ('pending','applying','copy_verified','succeeded')
-                       ORDER BY action_id DESC LIMIT 1''',
-                    (mailbox, decision_id, eff_action))
-        dup = cur.fetchone()
-        if dup:
-            action_id = dup['action_id']
-        else:
-            # If upgrading from a pending flag to a move, supersede the pending flag first.
-            if eff_action == 'move':
-                cur.execute('''WITH stopped AS (
-                                   UPDATE profile_action_outbox SET status='no_effect'
-                                   WHERE mailbox=%s AND decision_id=%s AND version='profile_action_v1'
-                                     AND effective_action='flag' AND status='pending'
-                                   RETURNING action_id
-                               )
-                               INSERT INTO profile_action_receipt(action_id,status,reason,proof)
-                               SELECT action_id,'no_effect','stage2_upgraded',jsonb_build_object('upgraded_to','move')
-                               FROM stopped''', (mailbox, decision_id))
-            eff_reason = 'high_risk_quarantine' if eff_action == 'move' else 'stage2_upgrade'
-            cur.execute('''INSERT INTO profile_action_outbox(mailbox,decision_id,source_key,ordinary_action,
-                            effective_action,policy_id,colour,reason,grant_id,evidence_id)
-                           VALUES(%s,%s,%s,%s,%s,%s,%s,%s,NULL,NULL) RETURNING action_id''',
-                        (mailbox, decision_id, source_key, action, eff_action, state['policy_id'],
-                         eff_colour, eff_reason))
-            action_id = cur.fetchone()['action_id']
-    return {'decision_id': decision_id, 'action_id': action_id, 'reused': reused}
+    return {'decision_id': decision_id, 'action_id': None, 'reused': reused}
 
 
 def supersede_stale_uidvalidity(cur, mailbox: str, old_uidvalidity: int) -> int:
@@ -571,6 +534,8 @@ def _run_flag(db, cur, box, cfg, a):
             return (not effective_flags) or (r'\flagged' in values)
         return wanted <= values and colour_bits & wanted == colour_bits & values
     if recovering:
+        if gmail_mode and not effective_flags:
+            return conclude('uncertain', 'ack_unknown')
         verified = owns_flag(current)
         # Recovery stays strictly read-only, so _settle_flag_state is skipped here;
         # any leftover Dokimasia-Checked is harmless because warning keywords always win.
@@ -743,10 +708,13 @@ def _run_move(db, cur, box, cfg, a):
                 mapping = box.profile_copy(uid, destination=target_folder)
             else:
                 mapping = box.profile_copy(uid)
-        if not mapping and tier_b and hasattr(box, 'profile_copy_fallback'):
-            mapping = box.profile_copy_fallback(
-                uid, destination=target_folder, message_id=a['message_id'], digest=digest,
-            )
+        elif tier_b and hasattr(box, 'profile_copy_fallback'):
+            try:
+                mapping = box.profile_copy_fallback(
+                    uid, destination=target_folder, message_id=a['message_id'], digest=digest,
+                )
+            except ValueError:
+                return finish('no_effect', 'source_not_verified')
         if not mapping:
             return finish('uncertain', 'copyuid_unverified')
         proof.update(dest_validity=mapping[0], dest_uid=mapping[1])

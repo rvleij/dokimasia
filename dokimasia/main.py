@@ -2385,7 +2385,11 @@ def _set_inbox_generation(cfg, store, uv):
                         cur, cfg.imap.mailbox, 'card_only', 'system:uidvalidity', 'uidvalidity_changed',
                     )
             except Exception as exc:
-                log.warning("failed to supersede outbox or pause writes on UIDVALIDITY change (%s)", type(exc).__name__)
+                log.warning(
+                    "failed to supersede outbox or pause writes on UIDVALIDITY change (%s); refusing to advance cursor",
+                    type(exc).__name__,
+                )
+                raise
         log.warning(
             "INBOX UIDVALIDITY changed (%s -> %s) for %s: superseded %d pending outbox row(s) "
             "and paused automatic IMAP writes (card_only)",

@@ -167,7 +167,7 @@ def learn_once(conn, *, key: str | None = None, limit: int = MAX_PER_TICK,
                         WHERE e.message_id IS NOT NULL
                           AND (
                               e.kind = 'junk_transition'
-                              OR (e.kind = 'archive_kept' AND m.verdict IN ('review', 'suspicious', 'phishing'))
+                              OR (e.kind = 'archive_kept' AND e.baseline_applied AND m.verdict IN ('review', 'suspicious', 'phishing'))
                           )
                         UNION ALL
                         SELECT e.event_id, e.mailbox, e.kind, m.from_addr, m.subject,

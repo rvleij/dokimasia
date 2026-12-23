@@ -932,6 +932,10 @@ class Mailbox:
             raise ValueError('profile COPY requires one valid source UID')
         if not self._safe_manual_folder(destination):
             raise ValueError('profile COPY destination not allowed')
+        if (not isinstance(message_id, str) or len(message_id) > 998
+                or not re.fullmatch(r'<[!-~]+@[!-~]+>', message_id)
+                or any(ch in message_id[1:-1] for ch in '<>"\\')):
+            raise ValueError('profile COPY fallback requires a safe Message-ID')
         conn = self.conn
         if conn is None:
             return None

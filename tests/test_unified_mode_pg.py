@@ -385,17 +385,22 @@ class UnifiedModePgTests(DecisionFixture, unittest.TestCase):
             p2 = cur.fetchone()["id"]
 
             # Poll 4 (confirm): still in Junk / Archive -> commits confirmed events + baseline learning!
-            m3 = _maps_snapshot([], [100], [200, 201], uv=1, at=t3)
+            # Also seed an unobserved Archive arrival (never in INBOX) and a forged Message-ID with mismatched From!
+            self._seed_mail(cur, mailbox=ALICE_MB, uv=1, uid=13, mid="<unobserved-arch@legit.test>",
+                            from_addr="sieve@legit.test", from_domain="legit.test", verdict="safe")
+            m3_base = _maps_snapshot([], [100], [200, 201], uv=1, at=t3)
             target_mids = {
-                ("Junk", 1, 100): "<spam-move@bad.test>",
-                ("Archive", 1, 200): "<good-arch@legit.test>",
-                ("Archive", 1, 201): "<spoof-arch@evil.test>",
+                ("Junk", 1, 100): ("<spam-move@bad.test>", "spammer@bad.test"),
+                ("Archive", 1, 200): ("<good-arch@legit.test>", "good@legit.test"),
+                ("Archive", 1, 201): ("<spoof-arch@evil.test>", "spoof@evil.test"),
             }
             s3 = profile_behavior.apply_round(
-                cur, ALICE_MB, p2, t3, t3 + timedelta(seconds=1), m3, {},
+                cur, ALICE_MB, p2, t3, t3 + timedelta(seconds=1), m3_base, {},
                 target_mids=target_mids, unified_default=True,
             )
             self.assertEqual(s3, "complete")
+            cur.execute("SELECT max(poll_id) AS id FROM profile_behavior_poll WHERE mailbox=%s", (ALICE_MB,))
+            p3 = cur.fetchone()["id"]
 
             cur.execute(
                 "SELECT message_id, kind, baseline_applied FROM profile_behavior_event "
@@ -413,6 +418,44 @@ class UnifiedModePgTests(DecisionFixture, unittest.TestCase):
             self.assertEqual(contacts["spammer@bad.test"], (0, 1))
             self.assertEqual(contacts["good@legit.test"], (1, 0))
             self.assertNotIn("spoof@evil.test", contacts)
+
+            # Poll 5 & 6:
+            # - Re-move the SAME spam message to Junk with a new UID (105): must NOT raise UniqueViolation!
+            # - Forged Message-ID (<good-arch@legit.test>) with mismatched From (attacker@evil.test) in Junk: rejected!
+            # - Unobserved Archive arrival (UID 202, never seen in INBOX): must NOT credit contact.in_n!
+            t4 = t3 + timedelta(minutes=5)
+            t5 = t4 + timedelta(minutes=5)
+            m4 = _maps_snapshot([], [100, 105, 106], [200, 201, 202], uv=1, at=t4)
+            s4 = profile_behavior.apply_round(cur, ALICE_MB, p3, t4, t4 + timedelta(seconds=1), m4, {}, unified_default=True)
+            self.assertEqual(s4, "complete")
+            cur.execute("SELECT max(poll_id) AS id FROM profile_behavior_poll WHERE mailbox=%s", (ALICE_MB,))
+            p4 = cur.fetchone()["id"]
+
+            m5 = _maps_snapshot([], [100, 105, 106], [200, 201, 202], uv=1, at=t5)
+            s5 = profile_behavior.apply_round(
+                cur, ALICE_MB, p4, t5, t5 + timedelta(seconds=1), m5, {},
+                target_mids={
+                    ("Junk", 1, 105): ("<spam-move@bad.test>", "spammer@bad.test"),
+                    ("Junk", 1, 106): ("<good-arch@legit.test>", "attacker@evil.test"),
+                    ("Archive", 1, 202): ("<unobserved-arch@legit.test>", "sieve@legit.test"),
+                },
+                unified_default=True,
+            )
+            self.assertEqual(s5, "complete")
+            cur.execute("SELECT addr, in_n, in_junk FROM dokimasia.contact WHERE mailbox=%s", (ALICE_MB,))
+            contacts_after = {r["addr"]: (r["in_n"], r["in_junk"]) for r in cur.fetchall()}
+            self.assertEqual(contacts_after["good@legit.test"], (1, 0))
+            self.assertNotIn("sieve@legit.test", contacts_after)
+
+            # Verify PUBLIC has NO privilege on set_mailbox_write_pause or mailbox_action_status!
+            cur.execute(
+                "SELECT has_function_privilege('public', "
+                "'dokimasia.set_mailbox_write_pause(text, boolean, text, text, boolean)', 'EXECUTE') AS fn_pub, "
+                "has_table_privilege('public', 'dokimasia.mailbox_action_status', 'SELECT') AS vw_pub"
+            )
+            privs = cur.fetchone()
+            self.assertFalse(privs["fn_pub"])
+            self.assertFalse(privs["vw_pub"])
 
     def test_portal_owner_pause_resume_and_uncertain_acknowledgement(self):
         with tempfile.TemporaryDirectory() as tmp:

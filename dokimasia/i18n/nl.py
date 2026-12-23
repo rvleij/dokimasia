@@ -1326,6 +1326,7 @@ STRINGS = {
     "portal.write_policy.notice.write_policy_paused": "Automatische IMAP-acties gepauzeerd voor deze mailbox (kaarten en meldingen blijven actief).",
     "portal.write_policy.notice.write_policy_resumed": "Automatische IMAP-acties hervat voor deze mailbox.",
     "portal.write_policy.notice.write_policy_blocked_uncertain": "Er staan nog onzekere IMAP-acties open. Gebruik “Bevestig & hervat” na controle van je mailbox.",
+    "portal.write_policy.notice.write_policy_busy": "De mailbox-worker voert op dit moment een IMAP-actie uit. Probeer het over enkele seconden opnieuw.",
 
     "portal.stream.title": "Mailstroom",
     "portal.stream.unavailable": "Mailstroom-overzicht is tijdelijk niet beschikbaar (database-update bezig).",

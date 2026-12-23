@@ -680,6 +680,7 @@ _WRITE_POLICY_OVERVIEW_NOTICES = frozenset({
     'write_policy_paused',
     'write_policy_resumed',
     'write_policy_blocked_uncertain',
+    'write_policy_busy',
 })
 
 

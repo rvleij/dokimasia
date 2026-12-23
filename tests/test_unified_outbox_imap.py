@@ -466,6 +466,57 @@ class UnifiedOutboxImapTests(unittest.TestCase):
         self.assertTrue(parsed.mailboxes["alice"].enable_profile_guard)
         self.assertTrue(any("deprecated" in line.lower() for line in cm.output))
 
+    def test_profile_copy_fallback_rejects_unsafe_message_id_before_copy(self):
+        box = imap_client.Mailbox("imap.example.test", 993, "user@example.test", "secret")
+        called = []
+
+        class _Conn:
+            def uid(self, *args):
+                called.append(args)
+                return "OK", [b""]
+
+        box.conn = _Conn()
+        box.selected = "INBOX"
+        for bad_mid in (
+            '<a" OR ALL "b@evil.example>',
+            '<a\\b@evil.example>',
+            '<a b@evil.example>',
+            '<a\r\nLOGOUT@evil.example>',
+            'not-bracketed@evil.example',
+        ):
+            with self.assertRaises(ValueError):
+                box.profile_copy_fallback(
+                    42, destination="AI Quarantine", message_id=bad_mid, digest="a" * 64,
+                )
+        self.assertEqual(called, [])
+
+    def test_gmail_label_only_crash_recovery_returns_uncertain(self):
+        box = _FakeBox(
+            has_condstore=True,
+            has_uidplus=True,
+            supports_custom_keywords=False,
+            has_gmail=True,
+            spam_folder="[Gmail]/Spam",
+        )
+        import dataclasses
+        cfg = _fake_cfg(mode="flag_only")
+        cfg.actions = dataclasses.replace(cfg.actions, gmail_star_warnings=False)
+        action_row = {
+            "action_id": 88,
+            "action_status": "applying",
+            "effective_action": "flag",
+            "uidvalidity": 100,
+            "uid": 10,
+            "message_id": "<test-unified-1@example.test>",
+            "snapshot_digest": RAW_DIGEST,
+            "colour": "yellow",
+            "proof": {},
+            "grant_id": None,
+            "stage": "flag",
+        }
+        receipts = self._run_with_recorded_receipt(profile_actions._run_flag, box, cfg, action_row)
+        self.assertEqual(receipts[-1][0:3], ("finish", "uncertain", "ack_unknown"))
+
 
 if __name__ == "__main__":
     unittest.main()

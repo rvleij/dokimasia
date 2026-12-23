@@ -178,12 +178,13 @@ def scan(box, fallback, known_trash=None, *, clock=now, strict: bool = True):
 _UID_FETCH_RE = re.compile(rb'UID\s+(\d+)', re.IGNORECASE)
 
 
-def peek_message_ids(box, targets) -> dict[tuple[str, int, int], str]:
-    """Read-only BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)] for up to MAX_CHANGES targets.
+def peek_message_ids(box, targets) -> dict[tuple[str, int, int], tuple[str, str]]:
+    """Read-only BODY.PEEK[HEADER.FIELDS (MESSAGE-ID FROM)] for up to MAX_CHANGES targets.
 
-    Never sets \\Seen and never fetches message bodies. Returns ``{(folder, uv, uid): mid}``.
+    Never sets \\Seen and never fetches message bodies. Returns ``{(folder, uv, uid): (mid, from_addr)}``.
     """
     from email.parser import BytesHeaderParser
+    from email.utils import parseaddr
     if not targets:
         return {}
     by_folder: dict[tuple[str, int], list[int]] = {}
@@ -193,7 +194,7 @@ def peek_message_ids(box, targets) -> dict[tuple[str, int, int], str]:
             break
         by_folder.setdefault((folder, int(uv)), []).append(int(uid))
         count += 1
-    out: dict[tuple[str, int, int], str] = {}
+    out: dict[tuple[str, int, int], tuple[str, str]] = {}
     parser = BytesHeaderParser()
     for (folder, uv), uids in by_folder.items():
         try:
@@ -204,7 +205,7 @@ def peek_message_ids(box, targets) -> dict[tuple[str, int, int], str]:
             continue
         uid_set = ','.join(str(u) for u in sorted(set(uids)))
         try:
-            status, data = box.conn.uid('FETCH', uid_set, '(UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])')
+            status, data = box.conn.uid('FETCH', uid_set, '(UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID FROM)])')
         except Exception:
             continue
         if status != 'OK' or not data:
@@ -221,8 +222,14 @@ def peek_message_ids(box, targets) -> dict[tuple[str, int, int], str]:
             uid = int(m.group(1))
             parsed = parser.parsebytes(bytes(header_bytes))
             mids = [v.strip() for v in parsed.get_all('Message-ID', []) if v and v.strip()]
-            if len(mids) == 1:
-                out[(folder, uv, uid)] = mids[0]
+            from_hdrs = [v.strip() for v in parsed.get_all('From', []) if v and v.strip()]
+            if len(mids) != 1 or len(from_hdrs) != 1:
+                continue
+            _, parsed_addr = parseaddr(from_hdrs[0])
+            parsed_addr = (parsed_addr or '').strip().lower()
+            if not parsed_addr or '@' not in parsed_addr:
+                continue
+            out[(folder, uv, uid)] = (mids[0], parsed_addr)
     return out
 
 
@@ -791,9 +798,15 @@ def _unified_mail_events(cur, mailbox, poll, old, first, target_mids):
     live_non_target = (after.get('inbox', set()) | after.get('review', set())
                        | final.get('inbox', set()) | final.get('review', set()))
     for role, target in confirmed:
-        mid = (target_mids or {}).get(target)
-        if not mid:
+        peeked = (target_mids or {}).get(target)
+        if not peeked:
             continue
+        if isinstance(peeked, tuple):
+            mid, peeked_from = peeked[0], (peeked[1] or '').strip().lower()
+            if not mid or not peeked_from:
+                continue
+        else:
+            mid, peeked_from = str(peeked), None
         cur.execute(
             """SELECT uidvalidity, uid, message_id, from_addr, from_domain, verdict,
                       category, decision_evidence, first_seen
@@ -805,12 +818,14 @@ def _unified_mail_events(cur, mailbox, poll, old, first, target_mids):
         mail = cur.fetchone()
         if not mail:
             continue
+        if peeked_from is not None and peeked_from != (mail.get('from_addr') or '').strip().lower():
+            continue
         if role == 'junk' and _own_junk_unified(cur, mailbox, mid, poll['ended_at']):
             continue
         # Verify the message disappeared from INBOX or review folder (not a concurrent copy).
         source_folder = None
         source_alias = None
-        for srole in (('inbox', 'review') if role == 'archive' else ('inbox', 'review')):
+        for srole in ('inbox', 'review'):
             if srole not in old['maps']:
                 continue
             sfolder, suv = old['maps'][srole][0], old['maps'][srole][1]
@@ -824,24 +839,17 @@ def _unified_mail_events(cur, mailbox, poll, old, first, target_mids):
                 break
         if source_folder == '__concurrent__':
             continue
-        # If moved from review folder (different UID), also detect disappearance if source_alias wasn't in INBOX
         if source_folder is None:
-            if role == 'junk':
-                # Allow junk_transition when classified in this mailbox and no longer in INBOX.
-                inbox_folder = old['maps']['inbox'][0] if 'inbox' in old['maps'] else 'INBOX'
-                inbox_cand = (inbox_folder, int(mail['uidvalidity']), int(mail['uid']))
-                if inbox_cand in live_non_target:
-                    continue
-                source_folder = inbox_folder
-                source_alias = inbox_cand
-            else:
-                # For archive_kept, require observable departure from INBOX or review folder.
-                inbox_folder = old['maps']['inbox'][0] if 'inbox' in old['maps'] else 'INBOX'
-                inbox_cand = (inbox_folder, int(mail['uidvalidity']), int(mail['uid']))
-                if inbox_cand in live_non_target:
-                    continue
-                source_folder = inbox_folder
-                source_alias = inbox_cand
+            if role == 'archive':
+                # Anti-poisoning: require observable departure from INBOX or review folder.
+                continue
+            # Allow junk_transition when classified in this mailbox and no longer in INBOX.
+            inbox_folder = old['maps']['inbox'][0] if 'inbox' in old['maps'] else 'INBOX'
+            inbox_cand = (inbox_folder, int(mail['uidvalidity']), int(mail['uid']))
+            if inbox_cand in live_non_target:
+                continue
+            source_folder = inbox_folder
+            source_alias = inbox_cand
         kind = 'junk_transition' if role == 'junk' else 'archive_kept'
         weight = WEIGHTS[kind]
         cur.execute(
@@ -850,7 +858,7 @@ def _unified_mail_events(cur, mailbox, poll, old, first, target_mids):
                     source_alias, target_alias, message_id, from_addr, source_folder,
                     target_folder, mail_verdict, baseline_applied)
                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, false)
-               ON CONFLICT (mailbox, event_key) DO NOTHING
+               ON CONFLICT DO NOTHING
                RETURNING event_id""",
             (mailbox, poll['poll_id'], digest(['unified', list(target)]), kind, 'unified_folder_move',
              old['started_at'], first['ended_at'], weight,

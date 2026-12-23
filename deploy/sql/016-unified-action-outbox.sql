@@ -557,6 +557,10 @@ BEGIN
     );
 END $$;
 
+REVOKE ALL ON TABLE dokimasia.mailbox_action_status FROM PUBLIC;
+REVOKE ALL ON FUNCTION dokimasia.set_mailbox_write_pause(text, boolean, text, text, boolean) FROM PUBLIC;
+REVOKE ALL ON FUNCTION dokimasia.enqueue_profile_manual(bigint, text, integer, text, text, bigint, text) FROM PUBLIC;
+
 DO $$
 BEGIN
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'dokimasia_cards') THEN

@@ -3141,9 +3141,10 @@ def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
         _update_mail_evidence(cur, mailbox, uidvalidity, uid, inv_patch)
         if emit_card and isinstance(store, Store):
             kind, text = _format_outbox_alert(row, payload)
-            snap_digest = str(payload.get("raw_sha256") or payload.get("delivery_sha256") or "").strip()
+            snap_digest = str(payload.get("raw_sha256") or "").strip().lower()
             bound_stage2 = False
-            if snap_digest and len(snap_digest) == 64:
+            if len(snap_digest) == 64 and all(ch in "0123456789abcdef" for ch in snap_digest):
+                cur.execute("SAVEPOINT stage2_unified_card")
                 try:
                     from . import profile_actions
                     with db.cursor(cursor_factory=RealDictCursor) as pcur:
@@ -3175,7 +3176,10 @@ def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
                             emit_alert=True,
                         )
                     bound_stage2 = bool(res_s2.get("decision_id"))
+                    cur.execute("RELEASE SAVEPOINT stage2_unified_card")
                 except Exception as exc:
+                    cur.execute("ROLLBACK TO SAVEPOINT stage2_unified_card")
+                    cur.execute("RELEASE SAVEPOINT stage2_unified_card")
                     log.warning("stage2 unified card binding fallback (%s)", type(exc).__name__)
             if not bound_stage2:
                 alert_kw = {"suppress_push": True} if catchup_suppress_push else {}

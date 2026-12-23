@@ -1471,7 +1471,7 @@ def execute_mailbox_write_pause(
         status = str(payload.get('status') or '')
         if status == 'uncertain_pending':
             return 'blocked_uncertain'
-        if status in ('paused', 'resumed'):
+        if status in ('paused', 'resumed', 'busy'):
             return status
     return 'invalid'
 

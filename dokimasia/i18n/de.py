@@ -1326,6 +1326,7 @@ STRINGS = {
     "portal.write_policy.notice.write_policy_paused": "Automatische IMAP-Aktionen für dieses Postfach pausiert (Karten und Hinweise bleiben aktiv).",
     "portal.write_policy.notice.write_policy_resumed": "Automatische IMAP-Aktionen für dieses Postfach fortgesetzt.",
     "portal.write_policy.notice.write_policy_blocked_uncertain": "Es sind noch unsichere IMAP-Vorgänge offen. Verwenden Sie „Bestätigen & fortsetzen“ nach Prüfung Ihres Postfachs.",
+    "portal.write_policy.notice.write_policy_busy": "Der Postfach-Worker führt gerade eine IMAP-Aktion aus. Bitte versuchen Sie es in wenigen Sekunden erneut.",
 
     "portal.stream.title": "E-Mail-Stream",
     "portal.stream.unavailable": "E-Mail-Stream-Übersicht vorübergehend nicht verfügbar (Datenbank-Update ausstehend).",

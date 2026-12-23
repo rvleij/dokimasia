@@ -1234,7 +1234,7 @@ class CardHandler(BaseHTTPRequestHandler):
         return self._respond(303, '', headers=(('Location', loc),))
 
     WRITE_POLICY_NOTICES = frozenset({
-        'write_policy_paused', 'write_policy_resumed', 'write_policy_blocked_uncertain',
+        'write_policy_paused', 'write_policy_resumed', 'write_policy_blocked_uncertain', 'write_policy_busy',
     })
 
     def _portal_write_policy(self, label: str):
@@ -1290,6 +1290,7 @@ class CardHandler(BaseHTTPRequestHandler):
             'paused': 'write_policy_paused',
             'resumed': 'write_policy_resumed',
             'blocked_uncertain': 'write_policy_blocked_uncertain',
+            'busy': 'write_policy_busy',
         }.get(result)
         if not notice_key:
             return self._respond(400, '')
