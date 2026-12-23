@@ -73,5 +73,6 @@ ENUMS: dict[str, frozenset[str]] = {
         "manual_preflight_unverified", "manual_source_unverified", "manual_copyuid_unverified",
         "manual_target_unverified", "manual_gate_closed", "manual_question_changed",
         "manual_identity_invalid", "manual_restore_source_unbound", "manual_source_unbound",
+        "stage2_cleared", "decision_resolved",
     }),
 }

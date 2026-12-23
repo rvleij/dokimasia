@@ -311,7 +311,32 @@ def _gate(cur, mailbox, a, cfg):
     cur.execute('''SELECT EXISTS (SELECT FROM card_action WHERE mailbox=%s AND addr=%s AND mid=%s
                                    AND used_at IS NOT NULL AND action IN ('hold','junk')) AS held''',
                 (mailbox, a['from_addr'], a['message_id']))
-    return 'human_hold' if cur.fetchone()['held'] else None
+    if cur.fetchone()['held']:
+        return 'human_hold'
+    if a.get('decision_id') is not None:
+        cur.execute('SELECT status FROM decision WHERE id=%s AND mailbox=%s', (a['decision_id'], mailbox))
+        drow = cur.fetchone()
+        if drow and drow['status'] in ('answered', 'expired', 'withdrawn'):
+            return 'decision_resolved'
+    cur.execute('''SELECT EXISTS (SELECT FROM card_action WHERE mailbox=%s AND action='unflag_restore'
+                                   AND used_at IS NOT NULL
+                                   AND ((uidvalidity=%s AND uid=%s)
+                                        OR (addr=%s AND mid=%s AND mid IS NOT NULL AND mid <> ''))) AS released''',
+                (mailbox, a['uidvalidity'], a['uid'], a['from_addr'], a['message_id']))
+    if cur.fetchone()['released']:
+        return 'decision_resolved'
+    cur.execute("SELECT to_regclass('dokimasia.investigator_outbox') IS NOT NULL AS installed")
+    if cur.fetchone()['installed']:
+        cur.execute('''SELECT outcome, status FROM dokimasia.investigator_outbox
+                        WHERE lower(mailbox)=lower(%s) AND uidvalidity=%s AND uid=%s
+                        ORDER BY outbox_id DESC LIMIT 1''',
+                    (mailbox, a['uidvalidity'], a['uid']))
+        latest_inv = cur.fetchone()
+        if (latest_inv
+                and latest_inv['outcome'] in ('soft_clear', 'iban_verified_clear')
+                and latest_inv['status'] in ('queued', 'applied')):
+            return 'stage2_cleared'
+    return None
 
 
 def _run_flag(db, cur, box, cfg, a):
@@ -894,7 +919,7 @@ def drain(dsn, cfg, box, *, limit=30):
                 key = json.dumps(['decision-mail', mailbox, item['from_addr']])
                 cur.execute('SELECT pg_advisory_lock(hashtextextended(%s, 0))', (key,))
                 try:
-                    cur.execute('''SELECT o.status AS action_status,o.action_id,o.effective_action,o.colour,o.policy_id,
+                    cur.execute('''SELECT o.status AS action_status,o.action_id,o.decision_id,o.effective_action,o.colour,o.policy_id,
                                           o.stage,o.proof,o.grant_id,o.evidence_id,s.dossier,
                                           d.source_digest,s.uidvalidity,s.uid,s.observation_id,s.snapshot_digest,
                                           m.status,m.from_addr,m.message_id,c.kind_source='human' AS protected,

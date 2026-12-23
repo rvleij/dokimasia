@@ -56,7 +56,7 @@ def _context(dsn, mailbox, uv, uid, message_mid, first_seen, form, key, deadline
     booking,usage = [],{}
     with closing(psycopg2.connect(dsn,connect_timeout=2,application_name='dokimasia-relation-live')) as db:
         def limit(cur):
-            ms = max(1,min(700,int((deadline-monotonic())*1000)))
+            ms = max(200,min(700,int((deadline-monotonic())*1000)))
             cur.execute('SELECT set_config(%s,%s,true)', ('statement_timeout',str(ms)))
 
         def store(result):
@@ -98,7 +98,7 @@ def _context(dsn, mailbox, uv, uid, message_mid, first_seen, form, key, deadline
                     reason = 'querykopvorm_onbeslist'
                 elif not key:
                     reason = 'providerroute_niet_beschikbaar'
-                elif deadline-monotonic() < 0.12:
+                elif deadline-monotonic() < 0.25:
                     reason = 'livebudget_op'
                 else:
                     reason = emb.reserve(cur,'live',digest(f'{mailbox}:{uv}:{uid}:{emb.RECIPE}'),booking=booking)
@@ -107,7 +107,7 @@ def _context(dsn, mailbox, uv, uid, message_mid, first_seen, form, key, deadline
         if reason:
             return store(proj.claim('inbox',start,end,reason=reason,sample=sample))
         try:
-            remaining = deadline-monotonic()-0.12
+            remaining = deadline-monotonic()-0.25
             if remaining<=0:
                 raise TimeoutError()
             query = emb.embeds([emb.embedding_input(intent,form[0])[0]],key,

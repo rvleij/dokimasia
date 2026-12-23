@@ -3129,12 +3129,13 @@ def _extract_first_multi_call_tool(text: str) -> dict[str, Any] | None:
 
     Supports adjacent raw `{...}{...}` objects (optionally inside one ```json fence),
     multiple consecutive fenced ```` ```json {...} ``` ```` blocks, and JSON arrays
-    `[ {...}, {...} ]` (raw or fenced) where every element is a valid `call_tool` object.
+    `[ {...}, {...} ]` (raw or fenced), with optional leading `<think>...</think>` block,
+    where every element is a valid `call_tool` object.
 
-    Strictly refuses mixed/duplicate `final` objects or trailing non-JSON garbage so prompt
-    injection cannot smuggle conflicting verdicts.
+    Strictly refuses mixed/duplicate `final` objects, prose between fences, or trailing
+    non-JSON garbage so prompt injection cannot smuggle conflicting verdicts.
     """
-    cleaned = (text or "").strip()
+    cleaned = classify._THINK_BLOCK_RE.sub("", text or "").strip()
     if not cleaned:
         return None
     segments: list[str]

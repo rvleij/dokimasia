@@ -36,19 +36,52 @@ def _elapsed(start):
     return max(0, (time.monotonic_ns() - start) // 1_000_000)
 
 
+_TRANSIENT_DB_ERRORS = (
+    psycopg2.errors.QueryCanceled,
+    psycopg2.errors.LockNotAvailable,
+)
+
+
 def _writer(db):
     # One independent connection per worker thread. Never use the portal role
     # or open a connection for a test double / non-Postgres ledger.
     conn = getattr(_local, 'conn', None)
     if conn is None or conn.closed or _local.source is not db:
         if conn is not None:
-            conn.close()
+            try:
+                conn.close()
+            except Exception:
+                pass
         opts = db.info.options or ''
         conn = psycopg2.connect(db.dsn, password=db.info.password or None, connect_timeout=2,
-                                options=opts + ' -c statement_timeout=250 -c lock_timeout=50',
+                                options=opts + ' -c statement_timeout=1000 -c lock_timeout=250',
                                 application_name='dokimasia-analysis')
         _local.conn, _local.source = conn, db
     return conn
+
+
+def _resolve_message_ref(cur, identity):
+    """Read-first message ref lookup to avoid row-level DO UPDATE lock contention across threads."""
+    cur.execute(
+        'SELECT id FROM dokimasia.analysis_message WHERE mailbox=%s AND uidvalidity=%s AND uid=%s',
+        identity,
+    )
+    row = cur.fetchone()
+    if row:
+        return row[0]
+    cur.execute(
+        '''INSERT INTO dokimasia.analysis_message(mailbox,uidvalidity,uid)
+           VALUES (%s,%s,%s) ON CONFLICT(mailbox,uidvalidity,uid) DO NOTHING RETURNING id''',
+        identity,
+    )
+    row = cur.fetchone()
+    if row:
+        return row[0]
+    cur.execute(
+        'SELECT id FROM dokimasia.analysis_message WHERE mailbox=%s AND uidvalidity=%s AND uid=%s',
+        identity,
+    )
+    return cur.fetchone()[0]
 
 
 class _Run:
@@ -65,6 +98,20 @@ class _Run:
     def finish(self, outcome):
         self.outcome = schema.code(outcome, schema.OUTCOMES)
 
+    def _finish_terminal_only(self, conn):
+        """Best-effort terminal update so a registered run does not stay stuck in 'running'."""
+        if not getattr(self, 'registered', False):
+            return
+        try:
+            with conn, conn.cursor() as cur:
+                cur.execute(
+                    '''UPDATE dokimasia.analysis_run SET duration_ms=%s,outcome=%s,partial=true,job_id=%s
+                       WHERE id=%s''',
+                    (self.duration, self.outcome, self.job_id, self.id),
+                )
+        except Exception:
+            pass
+
     def flush(self, final=False):
         if self.db is None:
             return
@@ -76,10 +123,7 @@ class _Run:
             conn = _writer(self.db)
             with conn, conn.cursor() as cur:
                 if not getattr(self, 'registered', False):
-                    cur.execute('''INSERT INTO dokimasia.analysis_message AS m(mailbox,uidvalidity,uid)
-                                   VALUES (%s,%s,%s) ON CONFLICT(mailbox,uidvalidity,uid)
-                                   DO UPDATE SET uid=excluded.uid RETURNING m.id''', self.identity)
-                    ref = cur.fetchone()[0]
+                    ref = _resolve_message_ref(cur, self.identity)
                     cur.execute('''INSERT INTO dokimasia.analysis_run
                          (id,message_id,job_id,attempt,kind,trigger_code,started_at,outcome,version)
                          VALUES (%s,%s,%s,%s,%s,%s,%s,'running',%s)''',
@@ -113,10 +157,29 @@ class _Run:
                                    WHERE id=%s''', (self.duration, self.outcome, self.partial, self.job_id, self.id))
             self.registered = True
             self.saved = len(self.events)
+            _local.fail_streak = 0
+        except _TRANSIENT_DB_ERRORS:
+            # Transient lock/statement timeout during a burst: mark this run partial and
+            # attempt a lean terminal update without muting unrelated runs on this thread.
+            self.partial = True
+            _drop()
+            if final:
+                conn = getattr(_local, 'conn', None)
+                if conn is not None and not conn.closed:
+                    self._finish_terminal_only(conn)
         except Exception:
             self.partial = True
+            conn = getattr(_local, 'conn', None)
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                _local.conn = None
+            streak = min(int(getattr(_local, 'fail_streak', 0)) + 1, 3)
+            _local.fail_streak = streak
             _local.failed_source = self.db
-            _local.retry_after = time.monotonic() + 30
+            _local.retry_after = time.monotonic() + (5, 15, 30)[streak - 1]
             _drop()
 
 

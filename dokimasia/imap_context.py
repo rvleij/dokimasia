@@ -558,17 +558,22 @@ def _select_readonly(box, folder: str) -> bool:
         return False
 
 
-def _uid_search(box, *criteria) -> list[int]:
+def _uid_search_checked(box, *criteria) -> list[int] | None:
     if box is None or getattr(box, "conn", None) is None:
-        return []
+        return None
     try:
         typ, data = box.conn.uid("SEARCH", None, *criteria)
     except Exception as exc:
         log.debug("imap_context UID SEARCH %r failed: %s", criteria, exc)
-        return []
+        return None
     if typ != "OK":
-        return []
+        return None
     return _parse_uid_list(data)
+
+
+def _uid_search(box, *criteria) -> list[int]:
+    res = _uid_search_checked(box, *criteria)
+    return res if res is not None else []
 
 
 def _uid_search_text_or_subject(
@@ -904,8 +909,9 @@ def fetch_org_peer_history(
         return []
     if box is None or getattr(box, "conn", None) is None:
         return []
-    quoted = _imap_quote(f"@{dom}")
-    if not quoted:
+    quoted_apex = _imap_quote(f"@{dom}")
+    quoted_sub = _imap_quote(f".{dom}")
+    if not quoted_apex:
         return []
     allowed = resolve_context_folders(box, preferred=folders)
     if not allowed:
@@ -922,7 +928,20 @@ def fetch_org_peer_history(
         if not _select_readonly(box, folder):
             continue
         sent = is_sent_folder(folder, box=box)
-        uids = _uid_search(box, "TO" if sent else "FROM", quoted)
+        field = "TO" if sent else "FROM"
+        uids: list[int] | None = None
+        if quoted_sub:
+            uids = _uid_search_checked(box, "OR", field, quoted_apex, field, quoted_sub)
+        if uids is None:
+            # Fallback only when OR is unsupported or failed (not when OR returned 0 matches).
+            seen_u: list[int] = []
+            for q in (quoted_apex, quoted_sub):
+                if not q or _deadline_exceeded(deadline):
+                    continue
+                for u in _uid_search(box, field, q):
+                    if u not in seen_u:
+                        seen_u.append(u)
+            uids = sorted(seen_u)
         if exclude_uid is not None and folder.strip('"').upper() == "INBOX":
             uids = [u for u in uids if u != exclude_uid]
         picked_here = 0

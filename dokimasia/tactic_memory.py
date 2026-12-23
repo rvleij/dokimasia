@@ -409,7 +409,7 @@ def lookup_tactics(dsn: str | None, mailbox: str, query_text: str, *,
     try:
         with closing(psycopg2.connect(dsn, connect_timeout=1, application_name="dokimasia-tactic-live")) as conn:
             with conn, conn.cursor() as cur:
-                cur.execute("SET LOCAL statement_timeout = 400")
+                cur.execute("SET LOCAL statement_timeout = 800")
                 cur.execute("SELECT to_regclass('dokimasia.tactic_memory') IS NOT NULL")
                 if not cur.fetchone()[0]:
                     return []
@@ -432,8 +432,8 @@ def lookup_tactics(dsn: str | None, mailbox: str, query_text: str, *,
                 booking_id, reason = _reserve(cur, "live", dedupe_key=dedupe_key)
                 if reason:
                     return []
-            remaining = deadline - monotonic() - 0.15
-            if remaining <= 0.1:
+            remaining = deadline - monotonic() - 0.35
+            if remaining <= 0.15:
                 with conn, conn.cursor() as cur:
                     _close_booking(cur, booking_id, "timeout", usage)
                 return []
@@ -448,7 +448,7 @@ def lookup_tactics(dsn: str | None, mailbox: str, query_text: str, *,
                     _close_booking(cur, booking_id, "timeout", usage)
                 return []
             with conn, conn.cursor() as cur:
-                ms = max(50, min(400, int((deadline - monotonic()) * 1000)))
+                ms = max(300, min(800, int((deadline - monotonic()) * 1000)))
                 cur.execute("SELECT set_config('statement_timeout', %s, true)", (str(ms),))
                 matches = search_vectors(cur, box, query_vec, min_sim=min_sim) if has_personal else []
                 if has_public:

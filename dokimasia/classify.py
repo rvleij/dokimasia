@@ -857,7 +857,8 @@ def build_prompt(facts: dict, auth: dict, signals: dict, body: str, links: list[
                  domain_relation: dict | None = None,
                  mailbox_surprise_line: str = "",
                  composite_drift: dict | None = None,
-                 ocr_excerpt: str = "") -> str:
+                 ocr_excerpt: str = "",
+                 summary_links: list[dict] | None = None) -> str:
     """The classification prompt. `brand_domains` is the config's verified list of
     domains owned by known brands — the family a brand legitimately sends from.
 
@@ -917,9 +918,10 @@ def build_prompt(facts: dict, auth: dict, signals: dict, body: str, links: list[
         if foreign_dkim_obs else ""
     )
     link_summary_line = ""
-    if links:
+    _summary_src = summary_links if summary_links is not None else links
+    if _summary_src:
         ls = _feat.summarize_link_roles(
-            links,
+            _summary_src,
             from_domain=facts.get("from_domain") or "",
             ownership_sets=brand_domains if isinstance(brand_domains, Mapping) else None,
         )

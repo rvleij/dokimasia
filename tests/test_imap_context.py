@@ -176,6 +176,13 @@ class _RecordingIMAPConn:
         i = 0
         while i < len(tokens):
             key = tokens[i].upper()
+            if key == "OR" and i + 4 < len(tokens):
+                left = self._matches_criteria(msg, raw, tokens[i + 1 : i + 3])
+                right = self._matches_criteria(msg, raw, tokens[i + 3 : i + 5])
+                if not (left or right):
+                    return False
+                i += 5
+                continue
             if key == "SINCE":
                 i += 2  # skip date value in fake server
                 continue
