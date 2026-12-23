@@ -144,33 +144,89 @@ def learn_once(conn, *, key: str | None = None, limit: int = MAX_PER_TICK,
         behavior_rows = []
         if has_behavior:
             cur.execute(
-                """SELECT DISTINCT ON (e.event_id)
-                          e.event_id, e.mailbox, e.kind, m.from_addr, m.subject,
-                          m.category, m.reasons, m.verdict
-                FROM dokimasia.profile_behavior_event e
-                JOIN dokimasia.profile_behavior_pilot p
-                  ON p.mailbox = e.mailbox AND p.active AND p.archive_qualified
-                JOIN dokimasia.profile_delivery_alias a
-                  ON a.mailbox = e.mailbox AND a.observation_id = e.observation_id
-                 AND a.folder = 'INBOX'
-                JOIN dokimasia.mail m
-                  ON m.mailbox = a.mailbox AND m.uidvalidity = a.uidvalidity AND m.uid = a.uid
-                 AND m.status = 'classified'
-                WHERE e.observation_id IS NOT NULL AND e.snapshot_id IS NOT NULL
-                  AND (
-                      e.kind = 'junk_transition'
-                      OR (e.kind = 'archive_kept' AND m.verdict IN ('review', 'suspicious', 'phishing'))
-                  )
-                  AND COALESCE(lower(m.category), '') NOT IN ('newsletter', 'notification')
-                  AND NOT EXISTS (
-                      SELECT 1 FROM dokimasia.tactic_memory t
-                      WHERE t.mailbox = e.mailbox AND t.source_kind = 'behavior_promoted'
-                        AND t.source_ref = 'behavior:' || e.event_id::text
-                  )
-                ORDER BY e.event_id DESC
-                LIMIT %s""",
-                (int(limit),),
+                """SELECT EXISTS (
+                       SELECT 1 FROM information_schema.columns
+                        WHERE table_schema = 'dokimasia'
+                          AND table_name = 'profile_behavior_event'
+                          AND column_name = 'message_id'
+                   ) AS has_unified"""
             )
+            has_unified_behavior = bool(cur.fetchone()["has_unified"])
+            if has_unified_behavior:
+                cur.execute(
+                    """SELECT DISTINCT ON (event_id)
+                              event_id, mailbox, kind, from_addr, subject,
+                              category, reasons, verdict
+                    FROM (
+                        SELECT e.event_id, e.mailbox, e.kind, m.from_addr, m.subject,
+                               m.category, m.reasons, m.verdict
+                        FROM dokimasia.profile_behavior_event e
+                        JOIN dokimasia.mail m
+                          ON m.mailbox = e.mailbox AND m.message_id = e.message_id
+                         AND m.status = 'classified'
+                        WHERE e.message_id IS NOT NULL
+                          AND (
+                              e.kind = 'junk_transition'
+                              OR (e.kind = 'archive_kept' AND e.baseline_applied AND m.verdict IN ('review', 'suspicious', 'phishing'))
+                          )
+                        UNION ALL
+                        SELECT e.event_id, e.mailbox, e.kind, m.from_addr, m.subject,
+                               m.category, m.reasons, m.verdict
+                        FROM dokimasia.profile_behavior_event e
+                        JOIN dokimasia.profile_behavior_pilot p
+                          ON p.mailbox = e.mailbox AND p.active AND p.archive_qualified
+                        JOIN dokimasia.profile_delivery_alias a
+                          ON a.mailbox = e.mailbox AND a.observation_id = e.observation_id
+                         AND a.folder = 'INBOX'
+                        JOIN dokimasia.mail m
+                          ON m.mailbox = a.mailbox AND m.uidvalidity = a.uidvalidity AND m.uid = a.uid
+                         AND m.status = 'classified'
+                        WHERE e.message_id IS NULL
+                          AND e.observation_id IS NOT NULL AND e.snapshot_id IS NOT NULL
+                          AND (
+                              e.kind = 'junk_transition'
+                              OR (e.kind = 'archive_kept' AND m.verdict IN ('review', 'suspicious', 'phishing'))
+                          )
+                    ) sub
+                    WHERE COALESCE(lower(sub.category), '') NOT IN ('newsletter', 'notification')
+                      AND NOT EXISTS (
+                          SELECT 1 FROM dokimasia.tactic_memory t
+                          WHERE t.mailbox = sub.mailbox AND t.source_kind = 'behavior_promoted'
+                            AND t.source_ref = 'behavior:' || sub.event_id::text
+                      )
+                    ORDER BY event_id DESC
+                    LIMIT %s""",
+                    (int(limit),),
+                )
+            else:
+                cur.execute(
+                    """SELECT DISTINCT ON (e.event_id)
+                              e.event_id, e.mailbox, e.kind, m.from_addr, m.subject,
+                              m.category, m.reasons, m.verdict
+                    FROM dokimasia.profile_behavior_event e
+                    JOIN dokimasia.profile_behavior_pilot p
+                      ON p.mailbox = e.mailbox AND p.active AND p.archive_qualified
+                    JOIN dokimasia.profile_delivery_alias a
+                      ON a.mailbox = e.mailbox AND a.observation_id = e.observation_id
+                     AND a.folder = 'INBOX'
+                    JOIN dokimasia.mail m
+                      ON m.mailbox = a.mailbox AND m.uidvalidity = a.uidvalidity AND m.uid = a.uid
+                     AND m.status = 'classified'
+                    WHERE e.observation_id IS NOT NULL AND e.snapshot_id IS NOT NULL
+                      AND (
+                          e.kind = 'junk_transition'
+                          OR (e.kind = 'archive_kept' AND m.verdict IN ('review', 'suspicious', 'phishing'))
+                      )
+                      AND COALESCE(lower(m.category), '') NOT IN ('newsletter', 'notification')
+                      AND NOT EXISTS (
+                          SELECT 1 FROM dokimasia.tactic_memory t
+                          WHERE t.mailbox = e.mailbox AND t.source_kind = 'behavior_promoted'
+                            AND t.source_ref = 'behavior:' || e.event_id::text
+                      )
+                    ORDER BY e.event_id DESC
+                    LIMIT %s""",
+                    (int(limit),),
+                )
             behavior_rows = list(cur.fetchall())
 
     for row in review_rows:

@@ -84,7 +84,7 @@ flowchart TB
 
 ## 3. Mail Processing Pipeline
 
-For complete Mermaid decision flowcharts covering Stage 1 floors, attachment coverage buckets, `pilot` vs. `hold_phase1` routing, Stage 2 evidence contracts, the IBAN trust lifecycle, and portal manual-anchor eligibility, see [`docs/decision-flow.md`](decision-flow.md).
+For complete Mermaid decision flowcharts covering Stage 1 floors, attachment coverage buckets, unified `hold_phase1` and durable outbox routing, Stage 2 evidence contracts, the IBAN trust lifecycle, and portal manual-anchor eligibility, see [`docs/decision-flow.md`](decision-flow.md).
 
 ### Intake limits and inspection coverage
 

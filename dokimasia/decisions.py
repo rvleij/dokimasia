@@ -81,7 +81,7 @@ def manual_receipts(cur, d):
     cur.execute('SELECT * FROM profile_manual_portal WHERE mailbox=%s AND decision_id=%s', (d['mailbox'], d['id']))
     d['manual_actions'] = {r['effective_action']: r for r in cur.fetchall()}
     original = d['manual_actions'].get('spam_to_junk')
-    if (original and original['status'] == 'succeeded' and original['cohort']
+    if (original and original['status'] == 'succeeded' and original['cohort'] is not None
             and original['mode'] in ('spam_restore', 'restore_only')
             and 'restore_inbox' not in d['manual_actions']):
         from . import i18n
@@ -455,9 +455,13 @@ def review_context(cur, d, row):
         advice = found[0] if len(found) == 1 else None
         d['advice'] = advice
         state = advice['state'] if advice else None
-        d['review_ready'] = (bool(mail_digest(cur, d, row) == d['source_digest']) if profile_source else
-                             bool(len(found) <= 1 and state not in ('queued', 'withdrawn') and (
-                                state == 'published' or (src and src['local_complete']))))
+        d['review_ready'] = (
+            bool(mail_digest(cur, d, row) == d['source_digest']
+                 and len(found) <= 1 and state not in ('queued', 'withdrawn'))
+            if profile_source else
+            bool(len(found) <= 1 and state not in ('queued', 'withdrawn') and (
+                state == 'published' or (src and src['local_complete'])))
+        )
         d['basis_reports'] = [local_basis, dict(advice) if advice else None]
     else:
         cur.execute('SELECT report FROM research_ready WHERE mailbox=%s AND escalation_id=%s AND version=%s',

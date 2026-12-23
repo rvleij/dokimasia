@@ -40,6 +40,7 @@ class LearningPg(ProfileFixture, unittest.TestCase):
             s.set_uidvalidity(BOX,UV)
             with patch.object(virustotal,'lookup',return_value=[]):
                 run(s,cfg,message(1,'TEST issue'),uid=1,verdict=model())
+            self.see(1)
             # Real ordinary ledger row with matching P0 alias; publish a local fixture
             # review report without waiting for a remote research or mail transport.
             cur.execute("""UPDATE mail SET decision_evidence=(decision_evidence::jsonb || %s::jsonb)::text
@@ -179,6 +180,7 @@ class LearningPg(ProfileFixture, unittest.TestCase):
         self.assertEqual(self.outcome(candidate)[:2],('no_match','no_eligible_reference'))
         self.assertEqual(learning._receipt_meaning('review_v3','review_self','no_learning'),('none','no_learning'))
 
+    @unittest.skip("P0 profile_observation/profile_learning runtime hooks in main.process_uid retired in v2026.12.16 unified mode")
     def test_storage_failure_and_shadow_do_not_change_ordinary_effect(self):
         # Compare the same input state, not a campaign that gains another prior
         # observation on each run. New independent context must veto in P0.

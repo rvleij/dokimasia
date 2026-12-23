@@ -783,6 +783,27 @@ def learning(
     fb_html = flood_banner(data.get('flood_status'))
     if fb_html:
         content.append(fb_html)
+    wp_rows = data.get('mailbox_action_status') or []
+    wp_banner = dp._write_policy_banner(
+        {'mailbox_action_status': wp_rows}, labels, selected,
+        writable_mailboxes=writable_mailboxes, csrf_token=csrf_token or '', return_to='leren',
+    )
+    if wp_banner:
+        content.append(wp_banner)
+    if wp_rows:
+        wp_items = []
+        for wp in wp_rows:
+            mb = str(wp.get('mailbox') or '')
+            ctrl = dp.write_policy_controls(
+                wp, labels, selected,
+                writable_mailboxes=writable_mailboxes, csrf_token=csrf_token or '', return_to='leren',
+            )
+            wp_items.append(f'<li class="row"><strong>{dp.label(mb)}</strong>{ctrl}</li>')
+        content.append(
+            f'<section class="panel" aria-labelledby="leren-write-policy">'
+            f'<h3 id="leren-write-policy">{escape(i18n.t("portal.write_policy.section_heading"))}</h3>'
+            f'<ul class="rows">{"".join(wp_items)}</ul></section>'
+        )
     summary = data.get('summary') or {}
     p_tac = data.get('personal_tactics') or []
     pub_tac = data.get('public_tactics') or []
@@ -2332,7 +2353,15 @@ def _iso_or_epoch_stamp(value) -> str:
     return '—'
 
 
-def status_dashboard(data: dict, labels, selected: str = '') -> str:
+def status_dashboard(
+    data: dict,
+    labels,
+    selected: str = '',
+    *,
+    writable_mailboxes=frozenset(),
+    csrf_token: str = '',
+    notice: str = '',
+) -> str:
     """Render the operator System & Cluster Status dashboard."""
     from . import i18n
     title = i18n.t('status.title')
@@ -2347,6 +2376,19 @@ def status_dashboard(data: dict, labels, selected: str = '') -> str:
     au_status = str(au.get('status') or '').strip().lower() if isinstance(au, dict) else ''
 
     content: list[str] = []
+    notice_html = dp.catchup_notice_html(notice)
+    if notice_html:
+        content.append(notice_html)
+    wp_banner = dp._write_policy_banner(
+        {'mailbox_action_status': data.get('mailbox_action_status') or ()},
+        labels,
+        selected,
+        writable_mailboxes=writable_mailboxes,
+        csrf_token=csrf_token,
+        return_to='status',
+    )
+    if wp_banner:
+        content.append(wp_banner)
     if au_status in ('misconfigured', 'failed', 'blocked'):
         banner_cls = 'panel urgent-banner' if au_status in ('failed', 'blocked') else 'panel mailclient-banner'
         ref_bits: list[str] = []
@@ -2513,10 +2555,19 @@ def status_dashboard(data: dict, labels, selected: str = '') -> str:
             detail_txt = str(mb.get('health_detail') or '').strip()
             if detail_txt and h_ok is False:
                 h_html += f'<br><small class="muted">{escape(detail_txt[:120])}</small>'
+            wp = mb.get('action_status')
+            wp_cell = (
+                dp.write_policy_controls(
+                    wp, labels, selected,
+                    writable_mailboxes=writable_mailboxes, csrf_token=csrf_token, return_to='status',
+                )
+                if isinstance(wp, dict) else dp._badge(i18n.t('status.state.na'), 'info')
+            )
             m_rows.append(
                 '<tr>'
                 f'<td><strong>{dp.label(mb["mailbox"])}</strong><br><small class="muted">{escape(str(mb["mailbox"]))}</small></td>'
                 f'<td>{h_html}</td>'
+                f'<td>{wp_cell}</td>'
                 f'<td>{_iso_or_epoch_stamp(mb.get("poll_at"))}</td>'
                 f'<td>{_iso_or_epoch_stamp(mb.get("last_seen"))}</td>'
                 f'<td>{int(mb.get("count_24h") or 0)}</td>'
@@ -2528,6 +2579,7 @@ def status_dashboard(data: dict, labels, selected: str = '') -> str:
             '<div class="table-wrap"><table><thead><tr>'
             f'<th>{escape(i18n.t("status.mailboxes.col.mailbox"))}</th>'
             f'<th>{escape(i18n.t("status.mailboxes.col.health"))}</th>'
+            f'<th>{escape(i18n.t("status.mailboxes.col.mode"))}</th>'
             f'<th>{escape(i18n.t("status.mailboxes.col.last_poll"))}</th>'
             f'<th>{escape(i18n.t("status.mailboxes.col.last_mail"))}</th>'
             f'<th>{escape(i18n.t("status.mailboxes.col.count_24h"))}</th>'

@@ -1,6 +1,6 @@
 # Dokimasia Mail Processing Decision Flow
 
-This document maps the exact end-to-end decision flow implemented across Stage 1 intake, the Doubt Gate, `pilot` (`profile_scope`) vs. held-alert handling, Stage 2 Investigator contract verification, the IBAN trust lifecycle, and Portal human decisions.
+This document maps the exact end-to-end decision flow implemented across Stage 1 intake, the Doubt Gate, universal `hold_phase1` alert holding, the unified durable IMAP action outbox (`profile_action_outbox`), Stage 2 Investigator contract verification, the IBAN trust lifecycle, and Portal human decisions.
 
 For runtime container topology see [`docs/architecture.md`](architecture.md). For agent harness guardrails see [`docs/target-architecture-agent-harness.md`](target-architecture-agent-harness.md). For reading recorded timelines see [`docs/case-diagnostics.md`](case-diagnostics.md). For portal button effects see [`docs/flag-answers.md`](flag-answers.md).
 
@@ -12,39 +12,37 @@ For runtime container topology see [`docs/architecture.md`](architecture.md). Fo
 flowchart TD
     IMAP["IMAP INBOX (read-only EXAMINE + BODY.PEEK)"] --> Fetch["Stage 1 Intake: Fetch, Parse, Dedupe, Self-Mail Bypass"]
     Fetch -->|"Duplicate or authenticated skip_review"| DoneSkip["Log duplicate or bypass (no model call)"]
-    Fetch -->|"Process"| Stage1["Stage 1 Analysis (rules, attachment sandbox, baselines, fast LLM, contact evidence, local lowering)"]
+    Fetch -->|"Process"| Stage1["Stage 1 Analysis (rules, attachment sandbox, baselines, fast LLM, live review_feedback, contact evidence)"]
     Stage1 --> Gate{"evaluate_doubt_gate"}
 
     Gate -->|"No gate matched and level == 0"| CleanDone["Level 0 Clean (optional Checked marker, commit learning)"]
-    Gate -->|"Gate matched"| ModeSplit{"pilot (profile_scope) enrolled?"}
+    Gate -->|"Gate matched and hold_alert == True"| HoldPath["hold_phase1 (all mailboxes): Suppress Stage-1 flag & push; queue Stage 2 job (hold_alert=true)"]
+    Gate -->|"Gate matched and hold_alert == False (high risk / changed IBAN / flood / learned spam)"| ImmPath["profile_actions.intake: Create Decision Card + alert + durable profile_action_outbox; queue Stage 2"]
 
-    ModeSplit -->|"No (standard mode) and hold_alert == True"| HoldPath["hold_phase1: Suppress alert and flag; queue Stage 2 job (hold_alert=true)"]
-    ModeSplit -->|"No (standard mode) and hold_alert == False (high risk / changed IBAN / flood)"| ImmStd["Apply immediate IMAP flag or quarantine move + alert; queue Stage 2"]
-    ModeSplit -->|"Yes (pilot / profile_scope)"| PilotPath["hold_phase1 disabled: profile_actions.intake creates Decision Card + alert + profile_action_outbox; queue Stage 2 (hold_alert=false)"]
-
-    PilotPath --> ProfAct["Profile Action worker: CONDSTORE modseq-guarded IMAP flag"]
+    ImmPath --> Outbox1["Unified Durable Outbox: Tier A (CONDSTORE+UIDPLUS) or Tier B (Gmail/generic) flag or unread AI Quarantine move"]
     HoldPath --> Stage2["Stage 2 Background Investigator (read-only tool belt + verify_evidence_contract)"]
-    ImmStd --> Stage2
-    PilotPath --> Stage2
+    ImmPath --> Stage2
 
-    Stage2 --> Outbox["Queue investigator_outbox row"]
-    Outbox --> Drain{"Single-writer Outbox Drainer"}
-    Drain -->|"soft_clear or iban_verified_clear"| ClearPath["Remove Dokimasia-owned flag (phase1_level >= 1, even if mark_checked=false); optional Checked; reconcile open Decision Card unless warning_unchanged"]
-    Drain -->|"upgrade (conf >= 0.75)"| UpPath["Upgrade owned flag or quarantine move (if supported) + alert"]
-    Drain -->|"keep_human or fallback_alert"| HumanPath["Keep warning + open Decision Card"]
+    Stage2 --> Outbox2["Queue investigator_outbox row"]
+    Outbox2 --> Drain{"Single-writer Drain Order: profile_actions -> investigator_worker -> profile_actions"}
+    Drain -->|"soft_clear or iban_verified_clear"| ClearPath["Supersede pending Stage-1 outbox or remove Dokimasia-owned flag; optional Checked; expire open Decision Card unless warning_unchanged"]
+    Drain -->|"upgrade (conf >= 0.75)"| UpPath["Upgrade owned flag or unread AI Quarantine move + unified Decision Card & alert"]
+    Drain -->|"keep_human or fallback_alert"| HumanPath["Emit/keep warning + open Decision Card"]
 
-    HumanPath --> Portal["Portal Human Decision (review_valid / review_valid_anchor / review_spam / review_self)"]
-    Portal --> CardIntent["Card Intent worker: unflag_restore or spam_to_junk + closed-loop learning"]
+    HumanPath --> Portal["Portal Human Decision (review_valid / review_valid_anchor / review_spam + Undo / review_self)"]
+    Portal --> CardIntent["Durable Outbox & Card Intent worker: unflag_restore or spam_to_junk (dynamic Spam/Junk) + closed-loop learning"]
 ```
 
 ### Key runtime switches affecting flow
 
 | Switch | Where checked | Effect |
 | --- | --- | --- |
-| `pilot` (`profile_scope` active) | `main._profile_guard_live` | Routes Stage-1 flags and cards through `profile_actions.intake` / `profile_action_outbox` (`3. Profile Action`) and disables `hold_phase1` (`hold_alert=False`). |
-| `hold_phase1` | `main._process_uid` | Active when `not pilot`, Investigator enqueueable, `inv_gate["hold_alert"]` is true, and no changed IBAN, buried flood alert, or learned spam. Suppresses Stage-1 flag and push until Stage 2 finishes. |
-| `relation_pilot` | `baseline.relation_pilot` / `has_relation_scope` | Switches relationship lookup from legacy `baseline.lookup` to `profile_relation_v1` (`lookup_current`). Does **not** disable `hold_phase1`. |
-| `mark_checked` | `cfg.actions.mark_checked` | Stamps `Dokimasia-Checked` on final clean mail. Even when `false`, Stage-2 clears remove Dokimasia-owned `level >= 1` warnings and reconcile the open Decision Card (unless refusal leaves `warning_unchanged`). |
+| `[actions].mode` | Mailbox TOML (`dark` / `card_only` / `flag_only` / `move`) | Steady-state write mode for every mailbox. Every non-dark PostgreSQL mailbox routes flags, unread quarantine moves, and manual spam moves through the unified durable outbox (`profile_action_outbox`). |
+| Write pause overlay (`card_only`) | `profile_action_policy` / Portal Pause-Resume | Safety circuit-breaker (tripped automatically on `uncertain` IMAP receipts or INBOX `UIDVALIDITY` resets, or toggled manually by the mailbox owner/operator in the Portal). Pauses automatic IMAP writes while keeping read-only intake, cards, and alerts active. |
+| `hold_phase1` | `main._process_uid` | Active for **all** mailboxes whenever Investigator is enqueueable, `inv_gate["hold_alert"]` is true, and there is no changed IBAN, buried flood alert, or learned spam. Suppresses Stage-1 flags and push notifications until Stage 2 finishes, eliminating cleared-mail false-flag races. |
+| `[actions].allow_manual_spam_move` | Mailbox TOML (default `true`) | Enables the Portal *"This is spam"* move to the resolved `[folders].spam` folder (`\Junk` / `Junk` / `Spam` / `[Gmail]/Spam`) with *Undo* (`restore_inbox`). |
+| `[actions].monitor_folder_moves` | Mailbox TOML (default `true`) | Default-on background folder-move monitor (`profile_behavior`) for all non-dark mailboxes. Watches `Junk`/`Spam` and `Archive` moves via read-only `BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]` to update relation baselines (`contact.in_junk`, authenticated non-hard `contact.in_n`) and tactic/calibration learning. |
+| `mark_checked` | `cfg.actions.mark_checked` | Stamps `Dokimasia-Checked` on final clean mail (skipped in `dark` / `card_only` or when writes are paused). Even when `false`, Stage-2 clears remove Dokimasia-owned `level >= 1` warnings and expire the open Decision Card. |
 
 ---
 

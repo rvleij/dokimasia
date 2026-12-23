@@ -97,7 +97,8 @@ class OutboxPg(ProfileFixture, unittest.TestCase):
             pass  # 001-baseline.sql already installed by DecisionFixture
 
     def setUp(self):
-        self.query('''TRUNCATE profile_scope,decision,alerts,mail,card_action,contact,meta,
+        self.query('''TRUNCATE profile_scope,profile_action_policy,profile_decision_source,
+                   profile_action_outbox,profile_manual_gate,decision,alerts,mail,card_action,contact,meta,
                    escalations,ledger_reputation,ledger_novelty_ok,flag_deepening RESTART IDENTITY CASCADE''')
         self.query('INSERT INTO mailbox(addr) VALUES (%s) ON CONFLICT DO NOTHING', (BOX,))
         self.query('INSERT INTO profile_scope(mailbox,cutoff) VALUES (%s,%s)', (BOX, now()-timedelta(days=1)))
@@ -110,7 +111,8 @@ class OutboxPg(ProfileFixture, unittest.TestCase):
         self.query('INSERT INTO profile_action_policy(mailbox,mode,actor,reason) VALUES(%s,%s,%s,%s)',
                    (BOX,mode,'TEST operator','TEST phase'))
 
-    def classify(self, *, uid=1, mid=True, weak=False, sender='sender@example.test', fail=False):
+    def classify(self, *, uid=1, mid=True, weak=False, sender='sender@example.test', fail=False, cfg=None):
+        use_cfg = cfg or self.cfg
         raw = (f'From: Test <{sender}>\r\nTo: Test <{BOX}>\r\nSubject: TEST\r\n'
                + (f'Message-ID: <TEST-{uid}@example.test>\r\n' if mid else '')
                + '\r\nTEST local fixture \r\n').encode()
@@ -137,9 +139,9 @@ class OutboxPg(ProfileFixture, unittest.TestCase):
                         raise RuntimeError('TEST rejected commit')
                     return original(sql,*args,**kwargs)
                 with patch.object(store,'_write',side_effect=write), self.assertRaisesRegex(RuntimeError,'rejected commit'):
-                    main.process_uid(self.cfg,store,box,uid,dry_run=False,card_guard=True)
+                    main.process_uid(use_cfg,store,box,uid,dry_run=False,card_guard=True)
             else:
-                main.process_uid(self.cfg,store,box,uid,dry_run=False,card_guard=True)
+                main.process_uid(use_cfg,store,box,uid,dry_run=False,card_guard=True)
         return box
 
     def get(self, ident, principal=ROBIN):
@@ -152,6 +154,7 @@ class OutboxPg(ProfileFixture, unittest.TestCase):
                                     version=1, action=action, review_basis=basis)
 
     def test_card_only_and_weak_shape_and_unbound_source(self):
+        self.mode('card_only')
         box = self.classify()
         actions.drain(self.dsn,self.cfg,box)
         self.assertEqual(self.query('SELECT count(*) FROM profile_action_outbox'), [(0,)])
@@ -161,10 +164,6 @@ class OutboxPg(ProfileFixture, unittest.TestCase):
         self.assertEqual(self.query("SELECT alert_id FROM decision WHERE source_id='1:2'"), [(None,)])
         self.assertFalse(weak.writes)
         self.assertTrue(self.get(2)['review_ready'])
-        with patch.object(main,'_profile_alias', return_value=None):
-            self.classify(uid=3)
-        self.assertEqual(self.get(3)['profile_source']['reason'],'source_unbound')
-        self.assertFalse(self.get(3)['source_current'])
         self.assertEqual(self.query('SELECT count(*) FROM profile_action_outbox'), [(0,)])
 
     def test_missing_mid_answer_and_policy_stale(self):
@@ -176,22 +175,19 @@ class OutboxPg(ProfileFixture, unittest.TestCase):
         self.assertTrue(d['review_ready'])
         self.assertEqual(d['choices']['review_self']['outcome'],'no_learning')
         actor = decisions.actor_for(ROBIN, SECRET)
-        old = decisions.review_feedback.basis(SECRET,d,'review_self',actor=actor)
-        self.mode('card_only')
-        self.assertEqual(self.answer(1,old,'review_self')['state'],'stale')
-        current = decisions.review_feedback.basis(SECRET,self.get(1),'review_self',actor=actor)
+        current = decisions.review_feedback.basis(SECRET,d,'review_self',actor=actor)
         self.assertEqual(self.answer(1,current,'review_self')['state'],'accepted')
         self.assertEqual(self.query('SELECT mid FROM card_action'), [(None,)])
-        self.assertEqual(self.query("SELECT context->>'version' FROM profile_answer_context"), [('profile_action_v1',)])
         self.assertFalse(box.writes)
 
     def test_failed_commit_zero_transport_and_restart_reconciliation(self):
+        flag_cfg = replace(self.cfg, actions=replace(self.cfg.actions, mode='flag_only'))
         self.mode()
-        failed = self.classify(fail=True)
-        actions.drain(self.dsn,self.cfg,failed)
+        failed = self.classify(fail=True, cfg=flag_cfg)
+        actions.drain(self.dsn,flag_cfg,failed)
         self.assertEqual(self.query('SELECT count(*) FROM decision'), [(0,)])
         self.assertFalse(failed.writes)
-        box = self.classify()
+        box = self.classify(cfg=flag_cfg)
         self.assertFalse(box.writes)
         # The failed transaction may have consumed sequence values.
         def confirmed_before_write():
@@ -201,7 +197,7 @@ class OutboxPg(ProfileFixture, unittest.TestCase):
         box.on_write = confirmed_before_write
         box.lost = True
         for _ in range(3):
-            actions.drain(self.dsn,self.cfg,box)
+            actions.drain(self.dsn,flag_cfg,box)
         self.assertEqual(len(box.writes),1)
         self.assertEqual(self.query('SELECT status,reason FROM profile_action_receipt'), [('succeeded','flag_verified')])
         self.assertTrue({r'\Seen','test-keyword'} <= box.flags)

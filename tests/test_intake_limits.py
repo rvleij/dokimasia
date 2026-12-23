@@ -104,12 +104,9 @@ class MailboxCoverageTests(unittest.TestCase):
         box = Box(b"")
         box.fetch_raw = Mock(side_effect=[bulletin().as_bytes(), b"From: friend@example.org\n\nHello"])
         errors = {}
-        observer = Mock(mailbox=self.store.mailbox)
         with patch.object(features, "MAX_MIME_NODES", 1), \
-                patch.object(main, "_profile_collector", side_effect=[observer, None]), \
                 self.assertLogs("dokimasia", level="ERROR") as logged:
             main._judge_backlog(self.cfg, self.store, box, [3, 4], None, dry_run=False, uid_errors=errors, uv=1)
-        observer.note.assert_called_once_with(observer.alias.return_value, "parse_error")
         self.assertNotIn("Weekly schedule", str(logged.output))
         row = self.store.db.execute("SELECT status,error FROM mail WHERE uid=3").fetchone()
         self.assertEqual(tuple(row), ("error", "InspectionLimit"))

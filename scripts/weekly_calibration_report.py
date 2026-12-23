@@ -255,19 +255,42 @@ def build_report(conn, *, now: float | None = None, days: int = 7) -> dict:
                 for r in cur.fetchall()
             }
 
-        if _table_exists(cur, "dokimasia.profile_behavior_pilot") and _table_exists(cur, "dokimasia.profile_behavior_event"):
-            cur.execute(
-                """SELECT p.mailbox, p.active, p.archive_qualified,
-                          COALESCE(count(e.event_id) FILTER (
-                              WHERE e.kind IN ('junk_transition', 'archive_kept')
-                                AND e.observation_id IS NOT NULL
-                                AND e.snapshot_id IS NOT NULL
-                          ), 0)::int AS bound_transitions
-                FROM dokimasia.profile_behavior_pilot p
-                LEFT JOIN dokimasia.profile_behavior_event e ON e.mailbox = p.mailbox
-                GROUP BY p.mailbox, p.active, p.archive_qualified
-                ORDER BY p.mailbox"""
-            )
+        if _table_exists(cur, "dokimasia.profile_behavior_event"):
+            has_unified_msg = _column_exists(cur, "dokimasia.profile_behavior_event", "message_id")
+            if has_unified_msg and _table_exists(cur, "dokimasia.mailbox"):
+                cur.execute(
+                    """SELECT m.addr AS mailbox,
+                              COALESCE(p.active, true) AS active,
+                              COALESCE(p.archive_qualified, true) AS archive_qualified,
+                              COALESCE(count(e.event_id) FILTER (
+                                  WHERE e.kind IN ('junk_transition', 'archive_kept')
+                                    AND (
+                                        e.message_id IS NOT NULL
+                                        OR (e.observation_id IS NOT NULL AND e.snapshot_id IS NOT NULL)
+                                    )
+                              ), 0)::int AS bound_transitions
+                    FROM dokimasia.mailbox m
+                    LEFT JOIN dokimasia.profile_behavior_pilot p ON p.mailbox = m.addr
+                    LEFT JOIN dokimasia.profile_behavior_event e ON e.mailbox = m.addr
+                    WHERE p.mailbox IS NOT NULL OR e.mailbox IS NOT NULL
+                    GROUP BY m.addr, p.active, p.archive_qualified
+                    ORDER BY m.addr"""
+                )
+            elif _table_exists(cur, "dokimasia.profile_behavior_pilot"):
+                cur.execute(
+                    """SELECT p.mailbox, p.active, p.archive_qualified,
+                              COALESCE(count(e.event_id) FILTER (
+                                  WHERE e.kind IN ('junk_transition', 'archive_kept')
+                                    AND e.observation_id IS NOT NULL
+                                    AND e.snapshot_id IS NOT NULL
+                              ), 0)::int AS bound_transitions
+                    FROM dokimasia.profile_behavior_pilot p
+                    LEFT JOIN dokimasia.profile_behavior_event e ON e.mailbox = p.mailbox
+                    GROUP BY p.mailbox, p.active, p.archive_qualified
+                    ORDER BY p.mailbox"""
+                )
+            else:
+                cur.execute("SELECT NULL::text AS mailbox WHERE false")
             report["behavior_readiness"] = {
                 r["mailbox"]: {
                     "bound_transitions": int(r["bound_transitions"]),

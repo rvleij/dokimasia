@@ -16,13 +16,15 @@ from . import decisions, profile_observation as obs, review_feedback, telemetry
 from .features import registrable_domain
 
 log = logging.getLogger(__name__)
-BOUND = {'ordinary', 'shape_only', 'profile_delta'}
+BOUND = {'ordinary', 'shape_only', 'profile_delta', 'stage2'}
 VERSION = 'profile_action_v1'
 
 
 def set_phase(cur, mailbox, mode, actor, reason):
-    if not mailbox or '@' not in mailbox or mode not in ('card_only', 'flag_only') or not actor.strip() or not reason.strip():
-        raise ValueError('invalid pilot phase change')
+    if (not mailbox or '@' not in mailbox
+            or mode not in ('active', 'card_only', 'flag_only')
+            or not actor.strip() or not reason.strip()):
+        raise ValueError('invalid mailbox phase change')
     # Caller owns this short transaction; a successful acquire proves no
     # live executor holds this mailbox. Never overwrite an earlier policy.
     cur.execute('SELECT pg_try_advisory_xact_lock(hashtextextended(%s,0)) AS acquired',
@@ -30,12 +32,13 @@ def set_phase(cur, mailbox, mode, actor, reason):
     if not cur.fetchone()['acquired']:
         raise RuntimeError('executor busy; stop not yet confirmed')
     current = policy(cur, mailbox)
-    if current['mode'] == mode:
+    if current['mode'] == mode and current['policy_id'] is not None:
         return current
     cur.execute('''SELECT EXISTS (SELECT FROM profile_action_outbox WHERE mailbox=%s
                     AND status IN ('applying','copy_verified','uncertain')) AS unresolved''', (mailbox,))
-    if cur.fetchone()['unresolved'] and mode == 'flag_only':
+    if cur.fetchone()['unresolved'] and mode in ('active', 'flag_only'):
         raise RuntimeError('unreconciled actions; cannot enable writes')
+    cur.execute('INSERT INTO mailbox(addr) VALUES(%s) ON CONFLICT DO NOTHING', (mailbox,))
     cur.execute('INSERT INTO profile_action_policy(mailbox,mode,actor,reason) VALUES(%s,%s,%s,%s) RETURNING policy_id,mode',
                 (mailbox, mode, actor, reason))
     return cur.fetchone()
@@ -46,7 +49,12 @@ def report(cur, mailbox, start, end):
                         a.action_id,a.ordinary_action,a.effective_action,a.status,r.reason AS execution_reason,
                         r.proof->'copy_verified' AS copy_verified,r.proof->'source_absent' AS source_absent
                    FROM profile_decision_source s JOIN decision d ON d.profile_source_key=s.source_key AND d.mailbox=s.mailbox
-                   LEFT JOIN profile_action_outbox a ON a.decision_id=d.id AND a.version='profile_action_v1'
+                   LEFT JOIN LATERAL (
+                       SELECT a_1.action_id, a_1.ordinary_action, a_1.effective_action, a_1.status
+                       FROM profile_action_outbox a_1
+                       WHERE a_1.decision_id=d.id AND a_1.version='profile_action_v1'
+                       ORDER BY a_1.action_id DESC LIMIT 1
+                   ) a ON true
                    LEFT JOIN profile_action_receipt r ON r.action_id=a.action_id
                    WHERE s.mailbox=%s AND s.recorded_at >= %s AND s.recorded_at < %s ORDER BY d.id''',
                 (mailbox,start,end))
@@ -69,10 +77,25 @@ def source_digest(row, snapshot):
 
 
 def policy(cur, mailbox):
-    cur.execute('''SELECT p.policy_id,p.mode FROM profile_action_policy p JOIN profile_scope s USING(mailbox)
-                   WHERE p.mailbox=%s AND s.active AND s.cutoff<=clock_timestamp()
-                   ORDER BY p.policy_id DESC LIMIT 1''', (mailbox,))
-    return cur.fetchone() or {'policy_id': None, 'mode': 'card_only'}
+    cur.execute('''SELECT policy_id, mode FROM profile_action_policy
+                   WHERE mailbox=%s ORDER BY policy_id DESC LIMIT 1''', (mailbox,))
+    return cur.fetchone() or {'policy_id': None, 'mode': 'active'}
+
+
+def is_paused(cur, mailbox) -> bool:
+    """True when the mailbox write circuit breaker or manual pause is active (card_only)."""
+    return policy(cur, mailbox)['mode'] == 'card_only'
+
+
+def effective_mode(cur, cfg) -> str:
+    """Single effective action mode: TOML steady-state overlaid by DB card_only circuit breaker."""
+    toml_mode = getattr(getattr(cfg, 'actions', None), 'mode', 'dark') or 'dark'
+    if toml_mode == 'dark':
+        return 'dark'
+    mailbox = getattr(getattr(cfg, 'imap', None), 'mailbox', '') or ''
+    if mailbox and is_paused(cur, mailbox):
+        return 'card_only'
+    return toml_mode
 
 
 def _conflict(cur, mailbox, ident):
@@ -95,11 +118,7 @@ def daemon_manifest():
 
 
 def _grant(cur, mailbox, ident, *, grant_id=None):
-    """Operator grant plus a current, pre-delivery exact P0 spam match.
-
-    Review, seven-day cohort and real-mail authorization are operator prerequisites
-    for recording the grant. A grant cannot override identity, evidence or vetoes.
-    """
+    """Legacy P0 operator grant lookup (retained for backward compatibility with existing tests/grants)."""
     manifest = daemon_manifest()
     if not manifest:
         return None
@@ -158,8 +177,16 @@ def shadow_delta(observer, ident):
     return bool(observer.run(read))
 
 
-def intake(cur, *, mailbox, uv, uid, ident, snapshot, dossier, action, colour, weak, delta,
-           want_card, may_flag, may_move=False):
+def _is_high_risk_quarantine(dossier, action: str) -> bool:
+    return bool(
+        action in ('flag_and_move', 'move_review')
+        and (int((dossier or {}).get('level') or 0) >= 3 or bool((dossier or {}).get('high_confidence_hard')))
+        and not (dossier or {}).get('protected')
+    )
+
+
+def intake(cur, *, mailbox, uv, uid, ident=None, snapshot, dossier, action, colour, weak=False, delta=False,
+           want_card=True, may_flag=True, may_move=False, source_reason=None):
     """Caller owns the ledger transaction and sender lock. No network here."""
     cur.execute("SELECT to_regclass('profile_decision_source') IS NOT NULL AS installed")
     if not cur.fetchone()['installed']:
@@ -170,39 +197,55 @@ def intake(cur, *, mailbox, uv, uid, ident, snapshot, dossier, action, colour, w
         grant = None
     if not (want_card or weak or delta or grant):
         return None
-    # Freeze alias admission against the P0 binder. An unqualified receiver-side
-    # source is fine for an exact INBOX occurrence, not for learning or moves.
-    cur.execute('SELECT 1 FROM profile_scope WHERE mailbox=%s FOR UPDATE', (mailbox,))
-    if not cur.fetchone():
-        raise RuntimeError('profile action scope not installed')
+    cur.execute('INSERT INTO mailbox(addr) VALUES(%s) ON CONFLICT DO NOTHING', (mailbox,))
+    cur.execute('SELECT 1 FROM mailbox WHERE addr=%s FOR UPDATE', (mailbox,))
     if not isinstance(uv, int) or uv < 1:
-        obs.audit(cur, mailbox, 'action_source_generation_unavailable', review_feedback.digest([uid, snapshot]))
         return None
     row = decisions._mail_source(cur, mailbox, uv, uid)
     digest = source_digest(row, snapshot)
-    binding = _identity(cur, mailbox, uv, uid, ident)
-    reason = ('source_conflict' if ident is not None and not binding else 'source_unbound' if not binding
-              else 'sender_unbound' if digest is None or not dossier.get('sender_unique') else 'shape_only' if weak
-              else 'profile_delta' if delta and action == 'none' else 'ordinary')
+    if ident is not None:
+        binding = _identity(cur, mailbox, uv, uid, ident)
+    else:
+        binding = True
+    if ident is not None and not binding:
+        reason = 'source_conflict'
+    elif digest is None or not dossier.get('sender_unique'):
+        reason = 'sender_unbound'
+    elif source_reason == 'stage2':
+        reason = 'stage2'
+    elif weak:
+        reason = 'shape_only'
+    elif delta and action == 'none':
+        reason = 'profile_delta'
+    else:
+        reason = 'ordinary'
     alias = f'{uv}:{uid}'
-    cur.execute('''SELECT d.id,s.uidvalidity,s.uid,s.snapshot_digest FROM profile_decision_source s
-                   LEFT JOIN decision d ON d.mailbox=s.mailbox AND d.profile_source_key=s.source_key
-                   WHERE s.mailbox=%s AND (s.observation_id=%s OR (s.uidvalidity,s.uid)=(%s,%s))''',
-                (mailbox, ident, uv, uid))
+    if ident is not None:
+        cur.execute('''SELECT d.id,s.source_key,s.uidvalidity,s.uid,s.snapshot_digest FROM profile_decision_source s
+                       LEFT JOIN decision d ON d.mailbox=s.mailbox AND d.profile_source_key=s.source_key
+                       WHERE s.mailbox=%s AND (s.observation_id=%s OR (s.uidvalidity,s.uid)=(%s,%s))''',
+                    (mailbox, ident, uv, uid))
+    else:
+        cur.execute('''SELECT d.id,s.source_key,s.uidvalidity,s.uid,s.snapshot_digest FROM profile_decision_source s
+                       LEFT JOIN decision d ON d.mailbox=s.mailbox AND d.profile_source_key=s.source_key
+                       WHERE s.mailbox=%s AND (s.uidvalidity,s.uid)=(%s,%s)''',
+                    (mailbox, uv, uid))
     existing = cur.fetchall()
     if existing:
         if (len(existing) == 1 and (existing[0]['uidvalidity'],existing[0]['uid'],existing[0]['snapshot_digest'])
                 == (uv,uid,snapshot)):
             return existing[0]['id']
-        obs.audit(cur, mailbox, 'action_source_replay_conflict', review_feedback.digest([alias,snapshot]), ident)
+        if ident is not None:
+            obs.audit(cur, mailbox, 'action_source_replay_conflict', review_feedback.digest([alias,snapshot]), ident)
         return None
     # Never convert a historical decision or its receipts to the new contract.
     if decisions._question(cur, mailbox, 'mail', alias, 1):
-        obs.audit(cur, mailbox, 'action_historical_question', review_feedback.digest([alias,snapshot]), ident)
+        if ident is not None:
+            obs.audit(cur, mailbox, 'action_historical_question', review_feedback.digest([alias,snapshot]), ident)
         return None
     cur.execute('''INSERT INTO profile_decision_source(mailbox,observation_id,uidvalidity,uid,snapshot_digest,reason,dossier)
                    VALUES(%s,%s,%s,%s,%s,%s,%s) RETURNING source_key''',
-                (mailbox, ident if binding else None, uv, uid, snapshot, reason, Json(dossier)))
+                (mailbox, ident if (ident is not None and binding) else None, uv, uid, snapshot, reason, Json(dossier)))
     source_key = cur.fetchone()['source_key']
     cur.execute('''INSERT INTO decision(mailbox,kind,source_id,source_version,source_digest,source_folder,
                         profile_source_key,published_at,deadline)
@@ -211,17 +254,171 @@ def intake(cur, *, mailbox, uv, uid, ident, snapshot, dossier, action, colour, w
                 (mailbox, alias, digest or snapshot, source_key))
     decision_id = cur.fetchone()['id']
     state = policy(cur, mailbox)
+    high_risk_move = bool(may_move and _is_high_risk_quarantine(dossier, action))
     if (reason in BOUND and obs.mid_digest(row['message_id']) and may_flag
-            and (grant or (not weak and action != 'none' and colour in FLAG_COLOURS))
-            and state['mode'] == 'flag_only'):
-        eff_action = grant['effect'] if grant else 'flag'
-        eff_colour = 'orange' if grant else (colour if colour in FLAG_COLOURS else 'orange')
-        eff_reason = 'explicit_match' if grant else 'ordinary'
+            and (grant or high_risk_move or (not weak and action != 'none' and colour in FLAG_COLOURS))
+            and state['mode'] != 'card_only'):
+        if grant:
+            eff_action = grant['effect']
+            eff_colour = 'orange'
+            eff_reason = 'explicit_match'
+        elif high_risk_move:
+            eff_action = 'move'
+            eff_colour = colour if colour in FLAG_COLOURS else 'red'
+            eff_reason = 'high_risk_quarantine'
+        else:
+            eff_action = 'flag'
+            eff_colour = colour if colour in FLAG_COLOURS else 'orange'
+            eff_reason = 'stage2' if source_reason == 'stage2' else 'ordinary'
         cur.execute('''INSERT INTO profile_action_outbox(mailbox,decision_id,source_key,ordinary_action,
                         effective_action,policy_id,colour,reason,grant_id,evidence_id) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)''',
                     (mailbox, decision_id, source_key, action, eff_action, state['policy_id'],
                      eff_colour, eff_reason, grant and grant['grant_id'], grant and grant['evidence_id']))
     return decision_id
+
+
+def enqueue_stage2_action(
+    cur,
+    *,
+    mailbox: str,
+    uv: int,
+    uid: int,
+    snapshot: str,
+    dossier: dict,
+    action: str,
+    colour: str,
+    may_flag: bool,
+    may_move: bool,
+    kind: str,
+    text: str,
+    sender_name: str = '',
+    suppress_push: bool = False,
+    emit_alert: bool = True,
+) -> dict[str, Any]:
+    """Bind or reuse a unified decision card + enqueue a Stage-2 outbox action cleanly."""
+    cur.execute("SELECT to_regclass('profile_decision_source') IS NOT NULL AS installed")
+    if not cur.fetchone()['installed'] or not snapshot or not re.fullmatch(r'[a-f0-9]{64}', snapshot):
+        return {'decision_id': None, 'action_id': None, 'reused': False}
+    cur.execute('INSERT INTO mailbox(addr) VALUES(%s) ON CONFLICT DO NOTHING', (mailbox,))
+    cur.execute('SELECT 1 FROM mailbox WHERE addr=%s FOR UPDATE', (mailbox,))
+    alias = f'{uv}:{uid}'
+    row = decisions._mail_source(cur, mailbox, uv, uid)
+    digest = source_digest(row, snapshot)
+    cur.execute('''SELECT d.id, d.status, s.source_key, s.snapshot_digest
+                   FROM profile_decision_source s
+                   JOIN decision d ON d.mailbox=s.mailbox AND d.profile_source_key=s.source_key
+                   WHERE s.mailbox=%s AND s.uidvalidity=%s AND s.uid=%s
+                   ORDER BY d.id DESC LIMIT 1''', (mailbox, uv, uid))
+    existing = cur.fetchone()
+    reused = False
+    if existing:
+        decision_id = existing['id']
+        source_key = existing['source_key']
+        reused = True
+        if existing['status'] == 'open':
+            cur.execute('UPDATE profile_decision_source SET dossier=%s WHERE source_key=%s',
+                        (Json(dossier), source_key))
+    else:
+        if decisions._question(cur, mailbox, 'mail', alias, 1):
+            # Legacy non-profile decision exists for this delivery; do not collide.
+            return {'decision_id': None, 'action_id': None, 'reused': False, 'legacy_exists': True}
+        reason = 'sender_unbound' if (digest is None or not dossier.get('sender_unique')) else 'stage2'
+        cur.execute('''INSERT INTO profile_decision_source(mailbox,observation_id,uidvalidity,uid,snapshot_digest,reason,dossier)
+                       VALUES(%s,NULL,%s,%s,%s,%s,%s) RETURNING source_key''',
+                    (mailbox, uv, uid, snapshot, reason, Json(dossier)))
+        source_key = cur.fetchone()['source_key']
+        cur.execute('''INSERT INTO decision(mailbox,kind,source_id,source_version,source_digest,source_folder,
+                            profile_source_key,published_at,deadline)
+                       VALUES(%s,'mail',%s,1,%s,'INBOX',%s,statement_timestamp(),
+                              statement_timestamp()+interval '7 days') RETURNING id''',
+                    (mailbox, alias, digest or snapshot, source_key))
+        decision_id = cur.fetchone()['id']
+
+    if emit_alert and decision_id is not None:
+        notice(
+            cur,
+            mailbox=mailbox,
+            ident=decision_id,
+            kind=kind,
+            text=text,
+            sender_name=sender_name,
+            suppress_push=suppress_push,
+        )
+
+    action_id = None
+    skipped_reason = None
+    state = policy(cur, mailbox)
+    high_risk_move = bool(may_move and _is_high_risk_quarantine(dossier, action))
+    eff_action = 'move' if high_risk_move else ('flag' if (may_flag and action != 'none') else None)
+    eff_colour = colour if colour in FLAG_COLOURS else ('red' if eff_action == 'move' else 'orange')
+    if eff_action is None:
+        skipped_reason = 'no_imap_action'
+    elif state['mode'] == 'card_only':
+        skipped_reason = 'policy_stopped'
+    elif not (row and obs.mid_digest(row['message_id']) and digest is not None and dossier.get('sender_unique')):
+        skipped_reason = 'source_unbound'
+    else:
+        cur.execute('''SELECT action_id, effective_action, colour, status FROM profile_action_outbox
+                       WHERE mailbox=%s AND decision_id=%s AND version='profile_action_v1'
+                         AND status IN ('pending','applying','copy_verified')
+                       ORDER BY action_id DESC LIMIT 1''',
+                    (mailbox, decision_id))
+        in_flight = cur.fetchone()
+        if in_flight:
+            if in_flight['effective_action'] == eff_action and in_flight['colour'] == eff_colour:
+                action_id = in_flight['action_id']
+            elif in_flight['status'] == 'pending':
+                cur.execute('''UPDATE profile_action_outbox SET status='no_effect'
+                               WHERE action_id=%s AND status='pending' RETURNING action_id''',
+                            (in_flight['action_id'],))
+                stopped = cur.fetchone()
+                if stopped:
+                    cur.execute('''INSERT INTO profile_action_receipt(action_id,status,reason,proof)
+                                   VALUES(%s,'no_effect','stage2_upgraded',%s)''',
+                                (stopped['action_id'], Json({'upgraded_to': eff_action, 'colour': eff_colour})))
+                    in_flight = None
+            else:
+                # Action is actively applying/copy_verified; do not collide with in-flight write.
+                action_id = in_flight['action_id']
+        if not in_flight:
+            eff_reason = 'stage2_quarantine' if eff_action == 'move' else 'stage2_upgrade'
+            cur.execute('''INSERT INTO profile_action_outbox(mailbox,decision_id,source_key,ordinary_action,
+                            effective_action,policy_id,colour,reason,grant_id,evidence_id)
+                           VALUES(%s,%s,%s,%s,%s,%s,%s,%s,NULL,NULL) RETURNING action_id''',
+                        (mailbox, decision_id, source_key, action, eff_action, state['policy_id'],
+                         eff_colour, eff_reason))
+            action_id = cur.fetchone()['action_id']
+    return {'decision_id': decision_id, 'action_id': action_id, 'reused': reused, 'skipped_reason': skipped_reason}
+
+
+def supersede_stale_uidvalidity(cur, mailbox: str, old_uidvalidity: int) -> int:
+    """Cancel pending outbox rows referencing a superseded INBOX UIDVALIDITY."""
+    if not mailbox or not old_uidvalidity:
+        return 0
+    cur.execute("SELECT to_regclass('profile_action_outbox') IS NOT NULL AS installed")
+    if not cur.fetchone()['installed']:
+        return 0
+    cur.execute('''WITH stale AS (
+                       UPDATE profile_action_outbox o SET status='no_effect'
+                       WHERE o.mailbox=%s AND o.status='pending'
+                         AND (
+                             (o.version='profile_action_v1' AND EXISTS (
+                                 SELECT 1 FROM profile_decision_source s
+                                 WHERE s.mailbox=o.mailbox AND s.source_key=o.source_key
+                                   AND s.folder='INBOX' AND s.uidvalidity=%s
+                             ))
+                             OR (o.version='profile_manual_v1' AND o.manual_folder='INBOX'
+                                 AND o.manual_uidvalidity=%s)
+                         )
+                       RETURNING o.action_id
+                   )
+                   INSERT INTO profile_action_receipt(action_id,status,reason,proof)
+                   SELECT action_id,'no_effect','uidvalidity_changed',
+                          jsonb_build_object('old_uidvalidity',%s)
+                   FROM stale
+                   RETURNING action_id''',
+                (mailbox, int(old_uidvalidity), int(old_uidvalidity), int(old_uidvalidity)))
+    return len(cur.fetchall() or ())
 
 
 def _has_suppress_push_col(cur, table_name: str) -> bool:
@@ -280,10 +477,12 @@ def _finish(cur, action, status, reason, proof):
 
 
 def _gate(cur, mailbox, a, cfg):
-    if (policy(cur, mailbox) != {'policy_id': a['policy_id'], 'mode': 'flag_only'}
-            or cfg.actions.mode == 'dark' or not cfg.actions.flag_review):
+    cur_pol = policy(cur, mailbox)
+    if (cur_pol['mode'] == 'card_only'
+            or cfg.actions.mode in ('dark', 'card_only')
+            or not cfg.actions.flag_review):
         return 'policy_stopped'
-    if not _identity(cur, mailbox, a['uidvalidity'], a['uid'], a['observation_id']):
+    if a.get('observation_id') is not None and not _identity(cur, mailbox, a['uidvalidity'], a['uid'], a['observation_id']):
         return 'source_conflict'
     if not obs.mid_digest(a['message_id']) or source_digest(a, a['snapshot_digest']) != a['source_digest']:
         return 'source_unbound'
@@ -339,18 +538,47 @@ def _gate(cur, mailbox, a, cfg):
     return None
 
 
+def _dokimasia_owned_upgrade(cur, mailbox: str, decision_id, raw_flags: list[str], supports_custom_kw: bool) -> bool:
+    """True only when an existing \\Flagged mark is proven Dokimasia-owned (keyword or prior flag_verified receipt)."""
+    ledger_owned = False
+    if not supports_custom_kw and decision_id is not None:
+        cur.execute(
+            '''SELECT EXISTS (
+                   SELECT 1 FROM profile_action_outbox o
+                   JOIN profile_action_receipt r ON r.action_id = o.action_id
+                   WHERE o.mailbox = %s AND o.decision_id = %s
+                     AND o.version = 'profile_action_v1'
+                     AND o.effective_action = 'flag'
+                     AND o.status = 'succeeded'
+                     AND r.reason = 'flag_verified'
+                     AND COALESCE((r.proof->>'flagged')::boolean, true)
+               ) AS owned''',
+            (mailbox, decision_id),
+        )
+        row = cur.fetchone()
+        ledger_owned = bool(row and row['owned'])
+    return bool(
+        _actions.can_modify_existing_flag(
+            raw_flags,
+            supports_custom_keywords=supports_custom_kw,
+            ledger_owned=ledger_owned,
+        )
+    )
+
+
 def _run_flag(db, cur, box, cfg, a):
     action = a['action_id']
     uv, uid = a['uidvalidity'], a['uid']
     level = int((a.get('dossier') or {}).get('level') or 0) or None
     opts = _actions.label_opts(cfg)
-    # #112: the ``Dokimasia-<State>`` keyword is the ownership proof; no per-intent MGAction<id>.
+    state_level = _actions._level_for_mark(level, a['colour'])
+    # #112: the ``Dokimasia-<State>`` keyword is the ownership proof on Tier A servers.
     mg_kw = dokimasia_keyword_for(level, a['colour'])
     colour_flags = FLAG_COLOURS[a['colour']] if opts.apple_mail_colours else ()
     flags = [r'\Flagged', *colour_flags, mg_kw]
     if opts.thunderbird_labels:
         flags.append(thunderbird_label_for(level, a['colour']))
-    proof = {'uidvalidity': uv, 'uid': uid, 'requested': flags}
+    proof: dict[str, Any] = {'uidvalidity': uv, 'uid': uid, 'requested': flags}
     recovering = a['action_status'] == 'applying'
     try:
         before = box.profile_probe('INBOX', uv, uid, readonly=recovering)
@@ -363,42 +591,126 @@ def _run_flag(db, cur, box, cfg, a):
     if before is None or before.digest != a['snapshot_digest']:
         return conclude('uncertain' if recovering else 'no_effect', 'source_not_verified')
     current = {value.lower() for value in before.flags}
-    wanted = {value.lower() for value in flags}
+    supports_custom_kw = getattr(before, 'supports_custom_keywords', None)
+    if supports_custom_kw is None:
+        supports_custom_kw = bool(getattr(box, 'supports_custom_keywords', True))
+    tier_a = bool(before.writable_flags)
+    tier_b = (not tier_a) and bool(getattr(before, 'basic_writable_flags', False))
+    gmail_mode = (not supports_custom_kw)
+    if gmail_mode:
+        effective_flags = [r'\Flagged'] if opts.gmail_star_warnings else []
+        proof['requested'] = effective_flags
+        proof['custom_keywords'] = False
+    else:
+        effective_flags = list(flags)
+    wanted = {value.lower() for value in effective_flags}
     colour_bits = {value.lower() for value in ALL_BITS}
     def owns_flag(values):
+        if gmail_mode:
+            return (not effective_flags) or (r'\flagged' in values)
         return wanted <= values and colour_bits & wanted == colour_bits & values
     if recovering:
+        if gmail_mode and not effective_flags:
+            return conclude('uncertain', 'ack_unknown')
         verified = owns_flag(current)
         # Recovery stays strictly read-only, so _settle_flag_state is skipped here;
         # any leftover Dokimasia-Checked is harmless because warning keywords always win.
         return conclude('succeeded' if verified else 'uncertain', 'flag_verified' if verified else 'ack_unknown')
-    if current & {x.lower() for x in (r'\Flagged', *ALL_BITS, mg_kw)}:
-        return conclude('no_effect', 'existing_human_flag')
+    is_stage2_upgrade = str(a.get('action_reason') or a.get('reason') or '') in ('stage2_upgrade', 'stage2_quarantine')
+    existing_flag_hit = bool(current & {x.lower() for x in (r'\Flagged', *ALL_BITS, mg_kw)})
+    upgrade_owned = False
+    if existing_flag_hit:
+        if is_stage2_upgrade:
+            upgrade_owned = _dokimasia_owned_upgrade(
+                cur, cfg.imap.mailbox, a.get('decision_id'), list(before.flags), supports_custom_kw,
+            )
+        if not upgrade_owned:
+            return conclude('no_effect', 'existing_human_flag')
     if r'\deleted' in current:
         return conclude('no_effect', 'source_deleted')
-    if not before.writable_flags:
+    if not tier_a and not tier_b:
         return conclude('no_effect', 'conditional_flags_unavailable')
     proof['modseq'] = before.modseq
+    proof['tier'] = 'condstore' if tier_a else 'basic'
+    if upgrade_owned:
+        proof['stage2_upgrade'] = True
     with db:
         veto = _gate(cur, cfg.imap.mailbox, a, cfg)
         if veto:
             _finish(cur, action, 'no_effect', veto, proof)
             return
         _stage(cur, action, 'applying', 'flag', proof)
+    stale_bits = [b for b in ALL_BITS if b.lower() in current and b.lower() not in wanted] if (upgrade_owned and not gmail_mode) else []
     # An exception/interruption from this point is NEVER retried as a write.
-    # Recovery reads the exact source and the Dokimasia-<State> keyword.
+    # Recovery reads the exact source and verifies flag state.
+    if tier_a:
+        try:
+            cur_modseq = before.modseq
+            if stale_bits:
+                un_res = box.profile_unflag(uid, cur_modseq, stale_bits)
+                if un_res == 'modified':
+                    return conclude('no_effect', 'flags_changed')
+                if un_res == 'rejected':
+                    return conclude('failed', 'store_rejected')
+                re_probe = box.profile_probe('INBOX', uv, uid, readonly=False)
+                if re_probe is None or re_probe.digest != a['snapshot_digest'] or re_probe.modseq is None:
+                    return conclude('uncertain', 'ack_unknown')
+                cur_modseq = re_probe.modseq
+            result = box.profile_flag(uid, cur_modseq, flags)
+            after = box.profile_probe('INBOX', uv, uid, readonly=True)
+        except Exception as exc:
+            log.warning('profile flag acknowledgement unavailable (%s)', type(exc).__name__)
+            return
+        if after and after.digest == a['snapshot_digest'] and owns_flag({v.lower() for v in after.flags}):
+            proof['flagged'] = True
+            conclude('succeeded', 'flag_verified')
+            _settle_flag_state(box, uv, uid, after, mg_kw, state_level, opts)
+        elif result == 'modified':
+            conclude('no_effect', 'flags_changed')
+        elif result == 'rejected':
+            conclude('failed', 'store_rejected')
+        else:
+            conclude('uncertain', 'ack_unknown')
+        return
+
+    # Tier B (Gmail without PERMANENTFLAGS \* or generic IMAP without CONDSTORE).
     try:
-        result = box.profile_flag(uid, before.modseq, flags)
+        wrote_all = True
+        if stale_bits:
+            for bit_tok in stale_bits:
+                box.remove_flag(uid, bit_tok)
+        if effective_flags:
+            if before.modseq is not None and getattr(before, 'has_condstore', False):
+                res_b = box.profile_flag(uid, before.modseq, effective_flags)
+                if res_b == 'modified':
+                    return conclude('no_effect', 'flags_changed')
+                if res_b == 'rejected':
+                    return conclude('failed', 'store_rejected')
+                wrote_all = res_b == 'accepted'
+            else:
+                for flag_tok in effective_flags:
+                    if not box.add_flag(uid, flag_tok):
+                        wrote_all = False
+                        break
+        gmail_labelled = False
+        if gmail_mode or getattr(before, 'supports_gmail_labels', False):
+            try:
+                gmail_labelled = bool(_actions.apply_gmail_state_label(box, uid, state_level, opts))
+            except Exception as exc:
+                log.warning('profile flag gmail label skipped (%s)', type(exc).__name__)
         after = box.profile_probe('INBOX', uv, uid, readonly=True)
     except Exception as exc:
-        log.warning('profile flag acknowledgement unavailable (%s)', type(exc).__name__)
+        log.warning('profile tier-b flag acknowledgement unavailable (%s)', type(exc).__name__)
         return
-    if after and after.digest == a['snapshot_digest'] and owns_flag({v.lower() for v in after.flags}):
+    proof['flagged'] = bool(effective_flags and wrote_all)
+    proof['gmail_labelled'] = gmail_labelled
+    if (wrote_all and after and after.digest == a['snapshot_digest']
+            and owns_flag({v.lower() for v in after.flags})
+            and (proof['flagged'] or gmail_labelled)):
         conclude('succeeded', 'flag_verified')
-        _settle_flag_state(box, uv, uid, after, mg_kw, _actions._level_for_mark(level, a['colour']), opts)
-    elif result == 'modified':
-        conclude('no_effect', 'flags_changed')
-    elif result == 'rejected':
+        if not gmail_mode:
+            _settle_flag_state(box, uv, uid, after, mg_kw, state_level, opts)
+    elif not wrote_all:
         conclude('failed', 'store_rejected')
     else:
         conclude('uncertain', 'ack_unknown')
@@ -408,14 +720,17 @@ def _settle_flag_state(box, uv, uid, after, keep, state_level, opts):
     """Best-effort post-success cleanup: exactly one Dokimasia state (#106/#112).
 
     Strips other Dokimasia state keywords (e.g. ``Dokimasia-Checked``) with a conditional
-    subtractive STORE against the verified MODSEQ, then mirrors the state as a Gmail label.
-    Never touches ``\\Flagged``, ``\\Seen`` or non-Dokimasia keywords; failures are ignored
-    because the verified flag already stands.
+    subtractive STORE against the verified MODSEQ (or remove_flag on Tier B), then mirrors
+    the state as a Gmail label. Never touches ``\\Flagged``, ``\\Seen`` or non-Dokimasia keywords.
     """
     try:
         stale = _actions.stale_state_keywords(after.flags, keep=keep)
-        if stale and after.modseq is not None and box.select('INBOX', readonly=False) == uv:
-            box.profile_unflag(uid, after.modseq, stale)
+        if stale and box.select('INBOX', readonly=False) == uv:
+            if after.modseq is not None and getattr(after, 'has_condstore', True):
+                box.profile_unflag(uid, after.modseq, stale)
+            else:
+                for tok in stale:
+                    box.remove_flag(uid, tok)
     except Exception as exc:
         log.warning('profile flag state cleanup skipped (%s)', type(exc).__name__)
     try:
@@ -425,14 +740,16 @@ def _settle_flag_state(box, uv, uid, after, keep, state_level, opts):
 
 
 def _run_move(db, cur, box, cfg, a):
-    """COPYUID and exact readback precede a durable checkpoint, always.
+    """COPY + exact SHA-256 digest readback precede a durable checkpoint, always.
 
     A resumed attempt is read-only, even if a source still appears present.
-    Never infer ownership from a Message-ID hit or reissue an unknown COPY.
+    Uses Tier A (CONDSTORE + UIDPLUS COPYUID + UID EXPUNGE) when advertised, and
+    capability-adaptive Tier B (verified copy + digest readback + guarded safe_expunge)
+    on servers lacking CONDSTORE or UIDPLUS.
     """
     action, uv, uid = a['action_id'], a['uidvalidity'], a['uid']
     target_folder = (cfg.folders.review or DEFAULT_QUARANTINE_FOLDER).strip() or DEFAULT_QUARANTINE_FOLDER
-    proof = dict(a['proof'] or {}, uidvalidity=uv, uid=uid, target_folder=target_folder)
+    proof = dict(a['proof'] or {}, uidvalidity=uv, uid=uid, target_folder=target_folder, destination=target_folder)
     digest = a['snapshot_digest']
 
     def finish(status, reason):
@@ -465,12 +782,25 @@ def _run_move(db, cur, box, cfg, a):
     except Exception:
         return finish('no_effect', 'source_not_verified')
     before_flags_low = {v.lower() for v in before.flags} if before else set()
-    if (not before or before.digest != digest or not before.writable_flags
-            or {r'\deleted', r'\flagged'} & before_flags_low):
+    tier_a = bool(before and (before.writable_flags or before.writable_deleted)
+                  and getattr(before, 'has_uidplus', True) is not False
+                  and getattr(before, 'has_condstore', True) is not False)
+    tier_b = bool(before and not tier_a and getattr(before, 'basic_writable_deleted', False))
+    if not before or before.digest != digest or (not tier_a and not tier_b) or r'\deleted' in before_flags_low:
         return finish('no_effect', 'source_not_verified')
+    if r'\flagged' in before_flags_low:
+        is_stage2_move = str(a.get('action_reason') or a.get('reason') or '') in ('stage2_upgrade', 'stage2_quarantine')
+        supports_kw = getattr(before, 'supports_custom_keywords', None)
+        if supports_kw is None:
+            supports_kw = bool(getattr(box, 'supports_custom_keywords', True))
+        if not (is_stage2_move and _dokimasia_owned_upgrade(
+            cur, cfg.imap.mailbox, a.get('decision_id'), list(before.flags), supports_kw,
+        )):
+            return finish('no_effect', 'source_not_verified')
     # Unread guard: if the human already opened the message (\Seen), fall back to flagging in INBOX.
     if r'\seen' in before_flags_low and a['grant_id'] is None:
         return _run_flag(db, cur, box, cfg, a)
+    proof['tier'] = 'condstore' if tier_a else 'basic'
     with db:
         veto = _gate(cur, cfg.imap.mailbox, a, cfg)
         if veto:
@@ -481,10 +811,19 @@ def _run_move(db, cur, box, cfg, a):
         if hasattr(box, 'ensure_folder') and box.ensure_folder(target_folder) is False:
             return finish('uncertain', 'folder_create_failed')
         import inspect
-        if 'destination' in inspect.signature(box.profile_copy).parameters:
-            mapping = box.profile_copy(uid, destination=target_folder)
-        else:
-            mapping = box.profile_copy(uid)
+        mapping = None
+        if tier_a or getattr(before, 'has_uidplus', False):
+            if 'destination' in inspect.signature(box.profile_copy).parameters:
+                mapping = box.profile_copy(uid, destination=target_folder)
+            else:
+                mapping = box.profile_copy(uid)
+        elif tier_b and hasattr(box, 'profile_copy_fallback'):
+            try:
+                mapping = box.profile_copy_fallback(
+                    uid, destination=target_folder, message_id=a['message_id'], digest=digest,
+                )
+            except ValueError:
+                return finish('no_effect', 'source_not_verified')
         if not mapping:
             return finish('uncertain', 'copyuid_unverified')
         proof.update(dest_validity=mapping[0], dest_uid=mapping[1])
@@ -495,44 +834,66 @@ def _run_move(db, cur, box, cfg, a):
         return
     proof['copy_verified'] = True
     with db:
-        if not obs.scope(cur, cfg.imap.mailbox, lock=True):
+        if is_paused(cur, cfg.imap.mailbox):
             _finish(cur, action, 'uncertain', 'policy_stopped', proof)
             return
-        alias = (target_folder, proof['dest_validity'], proof['dest_uid'])
-        obs._bind(cur, cfg.imap.mailbox, alias, a['observation_id'])
-        if obs._alias(cur, cfg.imap.mailbox, alias) != a['observation_id']:
-            _finish(cur, action, 'uncertain', 'target_alias_conflict', proof)
-            return
+        if a.get('observation_id') is not None:
+            alias = (target_folder, proof['dest_validity'], proof['dest_uid'])
+            obs._bind(cur, cfg.imap.mailbox, alias, a['observation_id'])
+            if obs._alias(cur, cfg.imap.mailbox, alias) != a['observation_id']:
+                _finish(cur, action, 'uncertain', 'target_alias_conflict', proof)
+                return
         _stage(cur, action, 'copy_verified', 'copy', proof)
     try:
         source = box.profile_probe('INBOX', uv, uid, readonly=False)
     except Exception:
         return finish('uncertain', 'source_not_confirmed')
-    if (not source or source.digest != digest or not source.writable_flags
-            or source.modseq != before.modseq or r'\deleted' in {v.lower() for v in source.flags}):
-        return finish('uncertain', 'source_not_confirmed')
+    if tier_a:
+        if (not source or source.digest != digest
+                or not (source.writable_flags or source.writable_deleted)
+                or source.modseq != before.modseq
+                or r'\deleted' in {v.lower() for v in source.flags}):
+            return finish('uncertain', 'source_not_confirmed')
+    else:
+        if (not source or source.digest != digest
+                or not getattr(source, 'basic_writable_deleted', False)
+                or r'\deleted' in {v.lower() for v in source.flags}):
+            return finish('uncertain', 'source_not_confirmed')
     with db:
         veto = _gate(cur, cfg.imap.mailbox, a, cfg)
         if veto:
             _finish(cur, action, 'uncertain', veto, proof)
             return
         _stage(cur, action, 'applying', 'cleanup', proof)
-    # Store and expunge are distinct steps. The only deletion possible is this
-    # exact UID with a committed, verified target copy and an active grant or quarantine plan.
-    if box.profile_flag(uid, source.modseq, [r'\Deleted']) != 'accepted':
-        return finish('uncertain', 'cleanup_store_not_confirmed')
-    if not dest_ok():
-        return finish('uncertain', 'copy_not_verified')
-    source = box.profile_probe('INBOX', uv, uid, readonly=False)
-    if not source or source.digest != digest or r'\deleted' not in {v.lower() for v in source.flags}:
-        return finish('uncertain', 'cleanup_store_not_confirmed')
-    with db:
-        veto = _gate(cur, cfg.imap.mailbox, a, cfg)
-        if veto:
-            _finish(cur, action, 'uncertain', veto, proof)
-            return
-        _stage(cur, action, 'applying', 'expunge', proof)
-    box.profile_uid_expunge(uid)
+    if tier_a:
+        # Store and expunge are distinct steps. The only deletion possible is this
+        # exact UID with a committed, verified target copy and an active grant or quarantine plan.
+        if box.profile_flag(uid, source.modseq, [r'\Deleted']) != 'accepted':
+            return finish('uncertain', 'cleanup_store_not_confirmed')
+        if not dest_ok():
+            return finish('uncertain', 'copy_not_verified')
+        source = box.profile_probe('INBOX', uv, uid, readonly=False)
+        if not source or source.digest != digest or r'\deleted' not in {v.lower() for v in source.flags}:
+            return finish('uncertain', 'cleanup_store_not_confirmed')
+        with db:
+            veto = _gate(cur, cfg.imap.mailbox, a, cfg)
+            if veto:
+                _finish(cur, action, 'uncertain', veto, proof)
+                return
+            _stage(cur, action, 'applying', 'expunge', proof)
+        box.profile_uid_expunge(uid)
+    else:
+        if not dest_ok():
+            return finish('uncertain', 'copy_not_verified')
+        with db:
+            veto = _gate(cur, cfg.imap.mailbox, a, cfg)
+            if veto:
+                _finish(cur, action, 'uncertain', veto, proof)
+                return
+            _stage(cur, action, 'applying', 'expunge', proof)
+        if box.select('INBOX', readonly=False) != uv:
+            return finish('uncertain', 'source_not_confirmed')
+        box.safe_expunge(uid)
     a['stage'] = 'expunge'
     return reconcile()
 
@@ -597,8 +958,8 @@ def _manual_correct(cur, a):
     return 'prior_label_restored' if cur.rowcount == 1 else 'later_label_retained'
 
 
-def _manual_move(box, a, *, gate, checkpoint, finish):
-    """One UIDPLUS move. Checkpoints must commit before any subsequent write.
+def _manual_move(box, a, *, gate, checkpoint, finish, target_folder: str | None = None):
+    """Durable manual move (spam_to_junk / restore_inbox) with Tier A/B IMAP adaptation.
 
     Once COPY might have been sent, restart may only read back exact evidence.
     In particular neither a header match nor a source still marked Deleted is
@@ -606,10 +967,13 @@ def _manual_move(box, a, *, gate, checkpoint, finish):
     """
     source, uv, uid = a['source_folder'], a['uidvalidity'], a['uid']
     direction = a['effective_action']
-    target = {'spam_to_junk': 'Junk', 'restore_inbox': 'INBOX'}[direction]
-    if (source, target) not in {
-        ('INBOX', 'Junk'), ('AI Reviewed', 'Junk'), ('AI Quarantine', 'Junk'), ('Junk', 'INBOX'),
-    }:
+    if direction == 'restore_inbox':
+        target = 'INBOX'
+    elif direction == 'spam_to_junk':
+        target = str(target_folder or (a.get('proof') or {}).get('destination') or 'Junk').strip()
+    else:
+        raise ValueError('invalid manual move direction')
+    if not source or not target or source == target:
         raise ValueError('invalid manual move direction')
     digest = a['snapshot_digest']
     proof: dict[str, Any] = {**(a['proof'] or {}), 'uidvalidity': uv, 'uid': uid,
@@ -668,21 +1032,47 @@ def _manual_move(box, a, *, gate, checkpoint, finish):
     if veto := gate():
         return conclude('no_effect', veto)
     try:
-        target_uv, clear = box.profile_manual_target(target, a['message_id'])
+        before = probe_source(False)
+    except Exception as exc:
+        log.warning('manual move source preflight unavailable (%s)', type(exc).__name__)
+        return conclude('no_effect', 'manual_preflight_unverified')
+    tier_a = bool(
+        before and before.writable_deleted
+        and getattr(before, 'has_condstore', True) is not False
+        and getattr(before, 'has_uidplus', True) is not False
+    )
+    tier_b = bool(before and not tier_a and getattr(before, 'basic_writable_deleted', False))
+    if not before or before.digest != digest or (not tier_a and not tier_b) or deleted(before):
+        return conclude('no_effect', 'manual_source_unverified')
+    try:
+        import inspect
+        if 'require_condstore_uidplus' in inspect.signature(box.profile_manual_target).parameters:
+            target_uv, clear = box.profile_manual_target(
+                target, a['message_id'], require_condstore_uidplus=tier_a,
+            )
+        else:
+            target_uv, clear = box.profile_manual_target(target, a['message_id'])
         if not clear:
             return conclude('no_effect', 'manual_target_conflict')
         before = probe_source(False)
     except Exception as exc:
         log.warning('manual move preflight unavailable (%s)', type(exc).__name__)
         return conclude('no_effect', 'manual_preflight_unverified')
-    if not before or before.digest != digest or not before.writable_deleted or deleted(before):
+    if not before or before.digest != digest or (not tier_a and not tier_b) or deleted(before):
         return conclude('no_effect', 'manual_source_unverified')
     if veto := gate():
         return conclude('no_effect', veto)
     proof['source_modseq'] = before.modseq
+    proof['tier'] = 'condstore' if tier_a else 'basic'
     checkpoint('applying', 'copy', proof)
     try:
-        mapping = box.profile_copy(uid, destination=target)
+        mapping = None
+        if tier_a:
+            mapping = box.profile_copy(uid, destination=target)
+        elif hasattr(box, 'profile_copy_fallback'):
+            mapping = box.profile_copy_fallback(
+                uid, destination=target, message_id=a['message_id'], digest=digest,
+            )
         if not mapping or mapping[0] != target_uv:
             return conclude('uncertain', 'manual_copyuid_unverified')
         proof.update(dest_validity=mapping[0], dest_uid=mapping[1])
@@ -697,46 +1087,95 @@ def _manual_move(box, a, *, gate, checkpoint, finish):
         current = probe_source(False)
     except Exception:
         return conclude('uncertain', 'manual_source_unverified')
-    if (not current or current.digest != digest or current.modseq != before.modseq
-            or not current.writable_deleted or deleted(current)):
-        return conclude('uncertain', 'manual_source_unverified')
+    if tier_a:
+        if (not current or current.digest != digest or current.modseq != before.modseq
+                or not current.writable_deleted or deleted(current)):
+            return conclude('uncertain', 'manual_source_unverified')
+    else:
+        if (not current or current.digest != digest
+                or not getattr(current, 'basic_writable_deleted', False)
+                or deleted(current)):
+            return conclude('uncertain', 'manual_source_unverified')
     if veto := gate():
         return conclude('uncertain', veto)
     checkpoint('applying', 'cleanup', proof)
-    try:
-        if box.profile_flag(uid, current.modseq, [r'\Deleted']) != 'accepted' or not target_ok():
+    if tier_a:
+        try:
+            if box.profile_flag(uid, current.modseq, [r'\Deleted']) != 'accepted' or not target_ok():
+                return conclude('uncertain', 'manual_cleanup_unconfirmed')
+            current = probe_source(False)
+        except (OSError, RuntimeError):
             return conclude('uncertain', 'manual_cleanup_unconfirmed')
-        current = probe_source(False)
-    except (OSError, RuntimeError):
-        return conclude('uncertain', 'manual_cleanup_unconfirmed')
-    expected = {x.lower() for x in before.flags} | {r'\deleted'}
-    if (not current or current.digest != digest or not current.writable_deleted
-            or {x.lower() for x in current.flags} != expected):
-        return conclude('uncertain', 'manual_cleanup_unconfirmed')
-    if veto := gate():
-        return conclude('uncertain', veto)
-    checkpoint('applying', 'expunge', proof)
-    try:
-        box.profile_uid_expunge(uid)
-    except (OSError, RuntimeError):
-        pass  # an ACK is not the result; reconcile exact source and target
+        expected = {x.lower() for x in before.flags} | {r'\deleted'}
+        if (not current or current.digest != digest or not current.writable_deleted
+                or {x.lower() for x in current.flags} != expected):
+            return conclude('uncertain', 'manual_cleanup_unconfirmed')
+        if veto := gate():
+            return conclude('uncertain', veto)
+        checkpoint('applying', 'expunge', proof)
+        try:
+            box.profile_uid_expunge(uid)
+        except (OSError, RuntimeError):
+            pass  # an ACK is not the result; reconcile exact source and target
+    else:
+        if not target_ok():
+            return conclude('uncertain', 'manual_cleanup_unconfirmed')
+        if veto := gate():
+            return conclude('uncertain', veto)
+        checkpoint('applying', 'expunge', proof)
+        try:
+            if box.select(source, readonly=False) == uv:
+                box.safe_expunge(uid)
+        except (OSError, RuntimeError):
+            pass  # reconcile exact source and target
     return reconcile(True)
+
+
+def _resolve_manual_spam_folder(box, cfg) -> str:
+    raw = str(getattr(getattr(cfg, 'folders', None), 'spam', '') or '').strip()
+    if not raw:
+        return ''
+    if hasattr(box, 'resolve_spam_folder'):
+        try:
+            resolved = str(box.resolve_spam_folder(raw) or '').strip()
+            if resolved:
+                return resolved
+        except Exception as exc:
+            log.warning('manual spam folder resolution failed (%s)', type(exc).__name__)
+            return ''
+    return '' if raw.lower() == 'auto' else raw
 
 
 def _run_manual(db, cur, box, cfg, a):
     action, mailbox = a['action_id'], a['mailbox']
     restore = a['effective_action'] == 'restore_inbox'
+    spam_target = None if restore else _resolve_manual_spam_folder(box, cfg)
 
     def gate():
-        cur.execute('''SELECT g.mode,g.cohort,s.active,d.status,d.choice,d.effect_ref,d.source_version
-                       FROM profile_manual_gate g JOIN profile_scope s USING(mailbox)
-                       JOIN decision d USING(mailbox) WHERE d.id=%s AND g.mailbox=%s
-                       AND s.cutoff<=clock_timestamp() ORDER BY g.cohort DESC LIMIT 1''',
+        cur.execute('''SELECT COALESCE(g.cohort, 0::bigint) AS cohort,
+                              CASE
+                                  WHEN g.mode IS NOT NULL THEN g.mode
+                                  WHEN p.mode = 'card_only'::text THEN 'restore_only'::text
+                                  ELSE 'spam_restore'::text
+                              END AS mode,
+                              d.status, d.choice, d.effect_ref, d.source_version
+                       FROM decision d
+                       LEFT JOIN LATERAL (
+                           SELECT g_1.cohort, g_1.mode FROM profile_manual_gate g_1
+                           WHERE g_1.mailbox = d.mailbox ORDER BY g_1.cohort DESC LIMIT 1
+                       ) g ON true
+                       LEFT JOIN LATERAL (
+                           SELECT p_1.mode FROM profile_action_policy p_1
+                           WHERE p_1.mailbox = d.mailbox ORDER BY p_1.policy_id DESC LIMIT 1
+                       ) p ON true
+                       WHERE d.id=%s AND d.mailbox=%s''',
                     (a['decision_id'], mailbox))
         row = cur.fetchone()
-        if (not row or not row['active'] or row['cohort'] != a['manual_cohort']
+        expected_cohort = 0 if a['manual_cohort'] is None else a['manual_cohort']
+        allow_spam = bool(getattr(getattr(cfg, 'actions', None), 'allow_manual_spam_move', True))
+        if (not row or row['cohort'] != expected_cohort
                 or row['mode'] not in (('spam_restore', 'restore_only') if restore else ('spam_restore',))
-                or cfg.folders.spam != 'Junk'):
+                or (not restore and (not allow_spam or not spam_target or getattr(cfg.actions, 'mode', 'dark') == 'dark'))):
             return 'manual_gate_closed'
         if (row['status'], row['choice'], row['effect_ref'], row['source_version']) != (
                 'answered','review_spam',a['manual_effect_ref'],a['manual_version']):
@@ -748,10 +1187,10 @@ def _run_manual(db, cur, box, cfg, a):
                           WHERE f.action_id=%s AND (f.mailbox,f.decision_id,f.manual_digest,f.manual_sender,f.manual_mid)=
                             (%s,%s,%s,%s,%s) AND f.effective_action='spam_to_junk' AND r.status='succeeded'
                             AND (r.proof->>'destination',r.proof->>'dest_validity',r.proof->>'dest_uid')=
-                            ('Junk',%s,%s) AND r.proof->'target_present'='true'::jsonb
+                            (%s,%s,%s) AND r.proof->'target_present'='true'::jsonb
                             AND r.proof->>'source_state'='absent') AS bound''',
                         (a['original_action_id'],mailbox,a['decision_id'],a['snapshot_digest'],a['manual_sender'],
-                         a['message_id'],str(a['uidvalidity']),str(a['uid'])))
+                         a['message_id'],a['source_folder'],str(a['uidvalidity']),str(a['uid'])))
             if not cur.fetchone()['bound']:
                 return 'manual_restore_source_unbound'
         else:
@@ -766,20 +1205,20 @@ def _run_manual(db, cur, box, cfg, a):
     def checkpoint(status, stage, proof):
         with db:
             if status == 'copy_verified':
+                observation = None
                 if restore:
-                    observation = obs._alias(cur, mailbox, ('Junk',a['uidvalidity'],a['uid']))
+                    observation = obs._alias(cur, mailbox, (a['source_folder'], a['uidvalidity'], a['uid']))
                 else:
                     cur.execute('SELECT observation_id FROM profile_manual_bound WHERE mailbox=%s AND id=%s',
                                 (mailbox, a['decision_id']))
                     bound = cur.fetchone()
-                    if not bound or bound['observation_id'] is None:
-                        raise RuntimeError('manual source alias no longer proven')
-                    observation = bound['observation_id']
-                alias = (proof['destination'],proof['dest_validity'],proof['dest_uid'])
+                    if bound and bound['observation_id'] is not None:
+                        observation = bound['observation_id']
                 if observation is not None:
+                    alias = (proof['destination'], proof['dest_validity'], proof['dest_uid'])
                     obs._bind(cur, mailbox, alias, observation)
-                if obs._alias(cur, mailbox, alias) != observation:
-                    raise RuntimeError('manual target alias conflict')
+                    if obs._alias(cur, mailbox, alias) != observation:
+                        raise RuntimeError('manual target alias conflict')
             _stage(cur, action, status, stage, proof)
 
     def finish(status, reason, proof):
@@ -813,7 +1252,13 @@ def _run_manual(db, cur, box, cfg, a):
             if status == 'uncertain':
                 set_phase(cur, mailbox, 'card_only', 'system:profile-outbox', 'uncertain_action')
 
-    _manual_move(box, a, gate=gate, checkpoint=checkpoint, finish=finish)
+    if not restore and not bool(getattr(getattr(cfg, 'actions', None), 'allow_manual_spam_move', True)):
+        return finish('no_effect', 'manual_spam_disabled', {'uidvalidity': a['uidvalidity'], 'uid': a['uid'],
+                                                            'source_folder': a['source_folder'], 'destination': spam_target or ''})
+    if not restore and not spam_target:
+        return finish('no_effect', 'manual_gate_closed', {'uidvalidity': a['uidvalidity'], 'uid': a['uid'],
+                                                          'source_folder': a['source_folder'], 'destination': ''})
+    _manual_move(box, a, gate=gate, checkpoint=checkpoint, finish=finish, target_folder=spam_target)
 
 
 def _execute_action(db, cur, box, cfg, a, *, manual=False):
@@ -920,7 +1365,7 @@ def drain(dsn, cfg, box, *, limit=30):
                 cur.execute('SELECT pg_advisory_lock(hashtextextended(%s, 0))', (key,))
                 try:
                     cur.execute('''SELECT o.status AS action_status,o.action_id,o.decision_id,o.effective_action,o.colour,o.policy_id,
-                                          o.stage,o.proof,o.grant_id,o.evidence_id,s.dossier,
+                                          o.reason AS action_reason,o.stage,o.proof,o.grant_id,o.evidence_id,s.dossier,
                                           d.source_digest,s.uidvalidity,s.uid,s.observation_id,s.snapshot_digest,
                                           m.status,m.from_addr,m.message_id,c.kind_source='human' AS protected,
                                           (EXTRACT(EPOCH FROM (now() - o.created_at)) * 1000)::bigint AS queue_ms
@@ -944,3 +1389,54 @@ def drain(dsn, cfg, box, *, limit=30):
                 finally:
                     cur.execute('SELECT pg_advisory_unlock(hashtextextended(%s, 0))', (key,))
     box.select('INBOX', readonly=False)
+
+
+def _cli(argv: list[str] | None = None) -> int:
+    import argparse
+    from .baseline import resolve_dsn
+
+    ap = argparse.ArgumentParser(description='Inspect or pause/resume Dokimasia mailbox write circuit breaker.')
+    sub = ap.add_subparsers(dest='cmd', required=True)
+    p_status = sub.add_parser('status', help='Show mailbox write-policy and outbox status')
+    p_status.add_argument('--mailbox', default='', help='Optional mailbox address filter')
+    p_pause = sub.add_parser('pause', help='Pause automatic mailbox writes (card_only)')
+    p_pause.add_argument('--mailbox', required=True)
+    p_pause.add_argument('--reason', default='operator_cli_pause')
+    p_pause.add_argument('--actor', default='operator:cli')
+    p_resume = sub.add_parser('resume', help='Resume automatic mailbox writes (active)')
+    p_resume.add_argument('--mailbox', required=True)
+    p_resume.add_argument('--reason', default='operator_cli_resume')
+    p_resume.add_argument('--actor', default='operator:cli')
+    p_resume.add_argument('--ack-uncertain', action='store_true',
+                          help='Acknowledge unresolved uncertain outbox receipts before resuming')
+    args = ap.parse_args(argv)
+    dsn = resolve_dsn()
+    if not dsn:
+        raise SystemExit('PostgreSQL DSN not configured')
+    with closing(psycopg2.connect(dsn, connect_timeout=3,
+                                  options='-c search_path=dokimasia,public -c statement_timeout=5000')) as conn:
+        with conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+            if args.cmd == 'status':
+                if args.mailbox:
+                    cur.execute('SELECT * FROM dokimasia.mailbox_action_status WHERE mailbox=%s', (args.mailbox,))
+                else:
+                    cur.execute('SELECT * FROM dokimasia.mailbox_action_status ORDER BY mailbox')
+                print(json.dumps([dict(r) for r in cur.fetchall()], indent=2, default=str))
+                return 0
+            cur.execute(
+                'SELECT dokimasia.set_mailbox_write_pause(%s, %s, %s, %s, %s) AS result',
+                (
+                    args.mailbox,
+                    args.cmd == 'pause',
+                    args.actor,
+                    args.reason,
+                    bool(getattr(args, 'ack_uncertain', False)),
+                ),
+            )
+            res = dict(cur.fetchone()['result'])
+            print(json.dumps(res, indent=2, default=str))
+            return 0 if res.get('ok') else 2
+
+
+if __name__ == '__main__':
+    raise SystemExit(_cli())

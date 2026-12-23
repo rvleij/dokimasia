@@ -22,7 +22,7 @@ from .policy import (
     VALID_POLICY_PRESETS,
 )
 
-MODES = ("dark", "flag_only", "move")
+MODES = ("dark", "card_only", "flag_only", "move")
 VALID_REASONING_EFFORTS = ("", "none", "minimal", "low", "medium", "high", "xhigh", "max")
 
 
@@ -116,6 +116,9 @@ class ActionsCfg:
     apple_mail_colours: bool = True
     # #106: opt-in "Dokimasia-Checked" marker on final clean verdicts (never sets \Flagged).
     mark_checked: bool = False
+    # Unified mode (v2026.12.16): default-on manual Spam/Undo and 5-min read-only folder-move learning.
+    allow_manual_spam_move: bool = True
+    monitor_folder_moves: bool = True
     # Gmail X-GM-LABELS mirroring (only when the server advertises X-GM-EXT-1).
     gmail_labels: bool = True
     gmail_star_warnings: bool = True
@@ -189,6 +192,8 @@ def _actions(raw: object, mode: str) -> ActionsCfg:
         thunderbird_labels=bool(raw.get("thunderbird_labels", False)),
         apple_mail_colours=_bool_key(raw, "apple_mail_colours", True),
         mark_checked=_bool_key(raw, "mark_checked", False),
+        allow_manual_spam_move=_bool_key(raw, "allow_manual_spam_move", True),
+        monitor_folder_moves=_bool_key(raw, "monitor_folder_moves", True),
         gmail_labels=_bool_key(raw, "gmail_labels", True),
         gmail_star_warnings=_bool_key(raw, "gmail_star_warnings", True),
         gmail_label_prefix=_validate_gmail_label("gmail_label_prefix", prefix_raw),

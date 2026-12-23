@@ -24,7 +24,8 @@ class BehaviorPg(base.ProfileFixture, unittest.TestCase):
         pass  # 001-baseline.sql already installed by DecisionFixture
 
     def setUp(self):
-        self.query('''TRUNCATE profile_scope,decision,alerts,mail,card_action,contact,meta,
+        self.query('''TRUNCATE profile_scope,profile_behavior_pilot,profile_behavior_poll,profile_behavior_event,
+                       decision,alerts,mail,card_action,contact,meta,
                        escalations,ledger_reputation,ledger_novelty_ok,flag_deepening RESTART IDENTITY CASCADE''')
         self.cutoff = base.now()-timedelta(days=8)
         self.query('INSERT INTO mailbox(addr) VALUES (%s) ON CONFLICT DO NOTHING', (BOX,))
@@ -212,6 +213,7 @@ class BehaviorPg(base.ProfileFixture, unittest.TestCase):
         raw = pg_learning.message(1,'TEST issue')
         with base.closing(Store(self.dsn)) as store, patch.object(pg_learning.virustotal,'lookup',return_value=[]):
             pg_learning.run(store,pg_learning.config(BOX),raw,uid=1,verdict=pg_learning.model())
+        self.see(1, alias=('INBOX', 1, 1))
         ident = self.alias_for(1)
         self.query('UPDATE profile_observation SET recorded_at=%s WHERE observation_id=%s',(a+2*M,ident))
         self.round(a+5*M,'complete',{'inbox':[1]})

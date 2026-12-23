@@ -97,7 +97,7 @@ def mail_fixture(recipients):
                         elif args == 'DELETED':
                             uids = [uid for uid, row in current.items() if r'\Deleted' in row[1]]
                         elif args.startswith('HEADER Message-ID '):
-                            uids = [uid for uid, row in current.items() if row[2] == args.split(' ', 2)[2]]
+                            uids = [uid for uid, row in current.items() if row[2] == args.split(' ', 2)[2].strip('"')]
                         elif args.startswith(('FROM ', 'TO ')):
                             key, addr = args.split(' ', 1)
                             uids = [uid for uid, row in current.items()
@@ -110,6 +110,12 @@ def mail_fixture(recipients):
                         row = current[uid]
                         if sub == 'FETCH' and tail == '(FLAGS)':
                             self.send(f'* 1 FETCH (UID {uid} FLAGS ({" ".join(sorted(row[1]))}))')
+                        elif sub == 'FETCH' and tail == '(UID FLAGS BODY.PEEK[])':
+                            self.send(
+                                f'* 1 FETCH (UID {uid} FLAGS ({" ".join(sorted(row[1]))}) BODY[] {{{len(row[0])}}}'
+                            )
+                            self.wfile.write(row[0])
+                            self.send(')')
                         elif sub == 'FETCH' and re.fullmatch(r'\(BODY\.PEEK\[\](?:<0\.\d+>)?\)', tail):
                             events.append((recipient, 'FETCH', uid))
                             self.send(f'* 1 FETCH (UID {uid} BODY[] {{{len(row[0])}}}')
@@ -119,10 +125,13 @@ def mail_fixture(recipients):
                             dest = folders[recipient][tail.strip('"')]
                             dest[uid] = [row[0], set(row[1]), row[2]]
                             events.append((recipient, 'COPY', uid))
-                        elif sub == 'STORE' and (m := re.fullmatch(r'([+-])FLAGS \(([^()]+)\)', tail)):
-                            (row[1].add if m[1] == '+' else row[1].discard)(m[2])
+                        elif sub == 'STORE' and (m := re.fullmatch(r'([+-])FLAGS(?:\.SILENT)? \(([^()]+)\)', tail)):
+                            for tok in m[2].split():
+                                (row[1].add if m[1] == '+' else row[1].discard)(tok)
                         else:
                             status = 'BAD'
+                    elif sub == 'FETCH' and uid_text.isdecimal():
+                        pass  # RFC 3501: UID FETCH for an expunged/absent UID returns tagged OK with no untagged FETCH
                     else:
                         status = 'BAD'
                 elif cmd == 'EXPUNGE' and folder == 'INBOX' and current is not None:

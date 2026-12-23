@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from hashlib import sha256
 from html import escape
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 from zoneinfo import ZoneInfo
 
 import dokimasia as _dokimasia
@@ -177,7 +177,11 @@ td{padding:.5rem .55rem;border-bottom:1px solid var(--border);vertical-align:top
 .urgent-banner h2{color:var(--risk-fg)}
 .sent-watch-summary{flex:1 1 24rem;min-width:0;overflow-wrap:anywhere}
 .sent-watch-actions{display:flex;align-items:center;gap:.45rem .8rem;flex-wrap:wrap}
-.sent-watch-actions form{margin:0}
+.sent-watch-actions form,.inline-form{margin:0;display:inline-flex}
+.alert-banner.is-warn{border-inline-start:.45rem solid #b45309;background:var(--warn-bg);color:var(--text)}
+.alert-banner.is-warn h2{color:var(--warn-fg)}
+.write-policy-item{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.6rem 1rem;padding:.35rem 0}
+.write-policy-controls{display:inline-flex;align-items:center;gap:.45rem;flex-wrap:wrap}
 .harness-strip{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.5rem 1rem;border-inline-start:.4rem solid var(--accent);background:var(--surface-2)}
 .harness-strip-items{display:flex;flex-wrap:wrap;align-items:center;gap:.45rem .85rem}
 .lang-switch{display:inline-flex;align-items:center;gap:.2rem;padding:.15rem;border:1px solid var(--border);border-radius:.45rem;background:var(--surface-2)}
@@ -527,12 +531,16 @@ def _trend(days):
             + ''.join(values) + '</tbody></table></details>')
 
 
-def _activity(activity, complete):
+def _activity(activity, complete, *, action_status=None, labels=(), selected='',
+              writable_mailboxes=frozenset(), csrf_token=''):
     from . import i18n
     event_names = {
         'warning': i18n.t('decisions.activity.warning'),
         'question': i18n.t('decisions.activity.question'),
         'answer': i18n.t('decisions.activity.answer'),
+    }
+    status_by_mb = {
+        str(r.get('mailbox') or ''): r for r in (action_status or ()) if isinstance(r, dict)
     }
     items = []
     for mailbox, row in sorted(activity.items()):
@@ -542,9 +550,82 @@ def _activity(activity, complete):
             text = f'{title} · {stamp(at)}'
         else:
             text = i18n.t('decisions.activity.none') if complete else i18n.t('decisions.activity.partial')
-        items.append(f'<li class="row"><strong>{label(mailbox)}</strong><span>{text}</span></li>')
+        wp = status_by_mb.get(mailbox)
+        wp_html = (
+            write_policy_controls(
+                wp, labels, selected,
+                writable_mailboxes=writable_mailboxes, csrf_token=csrf_token,
+            )
+            if wp is not None else ''
+        )
+        items.append(f'<li class="row"><strong>{label(mailbox)}</strong><span>{text}</span>{wp_html}</li>')
     note = '' if complete else f'<p>{escape(i18n.t("decisions.activity.partial_note"))}</p>'
     return note + '<ul class="rows">' + ''.join(items) + '</ul>'
+
+
+def write_policy_badge(wp: dict | None) -> str:
+    """Render effective write-policy mode badge (Quarantine Move / Flagging / Card Only / Paused)."""
+    from . import i18n
+    if not isinstance(wp, dict):
+        return ''
+    paused = bool(wp.get('paused'))
+    uncertain_n = int(wp.get('uncertain_count') or 0)
+    if paused or uncertain_n > 0:
+        return _badge(i18n.t('portal.write_policy.status_paused'), 'warn')
+    eff = str(wp.get('effective_mode') or wp.get('toml_mode') or '').strip().lower()
+    if eff == 'move':
+        return _badge(i18n.t('portal.write_policy.mode.move'), 'ok')
+    if eff == 'flag_only':
+        return _badge(i18n.t('portal.write_policy.mode.flag_only'), 'ok')
+    if eff == 'card_only':
+        return _badge(i18n.t('portal.write_policy.mode.card_only'), 'info')
+    if eff == 'dark':
+        return _badge(i18n.t('portal.write_policy.mode.dark'), 'info')
+    return _badge(i18n.t('portal.write_policy.status_active'), 'ok')
+
+
+def write_policy_controls(
+    wp: dict | None,
+    labels,
+    selected: str = '',
+    *,
+    writable_mailboxes=frozenset(),
+    csrf_token: str = '',
+    return_to: str = '',
+) -> str:
+    """Render effective mode badge + optional Pause/Resume/Acknowledge button for one mailbox."""
+    from . import i18n
+    if not isinstance(wp, dict):
+        return ''
+    mailbox = str(wp.get('mailbox') or '')
+    paused = bool(wp.get('paused'))
+    uncertain_n = int(wp.get('uncertain_count') or 0)
+    pill = write_policy_badge(wp)
+    mb_label = mailbox_route_label(mailbox, labels)
+    btn_html = ''
+    writable_norm = {str(x).lower() for x in (writable_mailboxes or ())}
+    if csrf_token and mb_label and mailbox.lower() in writable_norm:
+        if paused or uncertain_n > 0:
+            cmd = 'ack_resume' if uncertain_n > 0 else 'resume'
+            btn_lbl = i18n.t(
+                'portal.write_policy.btn_ack_resume' if uncertain_n > 0
+                else 'portal.write_policy.btn_resume'
+            )
+        else:
+            cmd = 'pause'
+            btn_lbl = i18n.t('portal.write_policy.btn_pause')
+        sel_input = f'<input type="hidden" name="selected" value="{escape(selected)}">' if selected else ''
+        ret_input = f'<input type="hidden" name="return_to" value="{escape(return_to)}">' if return_to else ''
+        btn_html = (
+            f'<form method="post" action="/mailbox/{quote(mb_label, safe="")}/write-policy" '
+            f'class="inline-form">'
+            f'<input type="hidden" name="csrf" value="{escape(csrf_token)}">'
+            f'<input type="hidden" name="command" value="{cmd}">'
+            f'{sel_input}{ret_input}'
+            f'<button type="submit" class="tap">{escape(btn_lbl)}</button>'
+            f'</form>'
+        )
+    return f'<div class="write-policy-controls">{pill}{btn_html}</div>'
 
 
 def _sent_watch_banner(alerts, labels, selected='', csrf_token='', writable_mailboxes=frozenset()):
@@ -635,15 +716,90 @@ def _format_token_estimate(mail_count: int) -> str:
     return str(tokens)
 
 
+_WRITE_POLICY_OVERVIEW_NOTICES = frozenset({
+    'write_policy_paused',
+    'write_policy_resumed',
+    'write_policy_blocked_uncertain',
+    'write_policy_busy',
+})
+
+
 def catchup_notice_html(notice: str) -> str:
     from . import i18n
     clean = str(notice or '').strip()
-    if clean not in _CATCHUP_OVERVIEW_NOTICES:
+    if clean in _CATCHUP_OVERVIEW_NOTICES:
+        return (
+            f'<section class="panel catchup-notice" role="status">'
+            f'<p>{escape(i18n.t(f"portal.catchup.notice.{clean}"))}</p>'
+            f'</section>'
+        )
+    if clean in _WRITE_POLICY_OVERVIEW_NOTICES:
+        return (
+            f'<section class="panel catchup-notice" role="status">'
+            f'<p>{escape(i18n.t(f"portal.write_policy.notice.{clean}"))}</p>'
+            f'</section>'
+        )
+    return ''
+
+
+def _write_policy_banner(
+    harness,
+    labels,
+    selected,
+    *,
+    writable_mailboxes,
+    csrf_token: str,
+    return_to: str = '',
+) -> str:
+    """Amber circuit-breaker alert banner when automatic IMAP writes are paused or uncertain."""
+    from . import i18n
+    rows = harness.get('mailbox_action_status') or []
+    if not rows:
+        return ''
+    writable_norm = {str(x).lower() for x in (writable_mailboxes or ())}
+    items = []
+    for row in rows:
+        mb = str(row.get('mailbox') or '')
+        paused = bool(row.get('paused'))
+        uncertain_n = int(row.get('uncertain_count') or 0)
+        if not paused and uncertain_n <= 0:
+            continue
+        mb_label = mailbox_route_label(mb, labels)
+        display_mb = mb_label.capitalize() if mb_label else mb
+        reason = str(row.get('policy_reason') or row.get('latest_uncertain_reason') or 'safety_hold')
+        note = i18n.t('portal.write_policy.paused_note', mailbox=display_mb, reason=reason)
+        unc_line = (
+            f'<p class="muted">{escape(i18n.t("portal.write_policy.uncertain_note", n=uncertain_n))}</p>'
+            if uncertain_n > 0 else ''
+        )
+        form_html = ''
+        if csrf_token and mb_label and mb.lower() in writable_norm:
+            cmd = 'ack_resume' if uncertain_n > 0 else 'resume'
+            btn_lbl = i18n.t(
+                'portal.write_policy.btn_ack_resume' if uncertain_n > 0 else 'portal.write_policy.btn_resume'
+            )
+            sel_input = f'<input type="hidden" name="selected" value="{escape(selected)}">' if selected else ''
+            ret_input = f'<input type="hidden" name="return_to" value="{escape(return_to)}">' if return_to else ''
+            form_html = (
+                f'<form method="post" action="/mailbox/{quote(mb_label, safe="")}/write-policy" '
+                f'class="inline-form">'
+                f'<input type="hidden" name="csrf" value="{escape(csrf_token)}">'
+                f'<input type="hidden" name="command" value="{cmd}">'
+                f'{sel_input}{ret_input}'
+                f'<button type="submit" class="tap primary">{escape(btn_lbl)}</button>'
+                f'</form>'
+            )
+        items.append(
+            f'<div class="write-policy-item">'
+            f'<div><p><strong>{escape(display_mb)}</strong> — {escape(note)}</p>{unc_line}</div>'
+            f'{form_html}</div>'
+        )
+    if not items:
         return ''
     return (
-        f'<section class="panel catchup-notice" role="status">'
-        f'<p>{escape(i18n.t(f"portal.catchup.notice.{clean}"))}</p>'
-        f'</section>'
+        f'<section class="panel alert-banner is-warn" role="alert" aria-labelledby="write-policy-paused">'
+        f'<h2 id="write-policy-paused">{escape(i18n.t("portal.write_policy.paused_heading"))}</h2>'
+        f'{"".join(items)}</section>'
     )
 
 
@@ -926,6 +1082,11 @@ def inbox(rows, recent, labels, selected, running, stats, *, auto_update=None,
     fl_banner = _portal_pages.flood_banner(harness.get('flood_status') or ())
     if fl_banner:
         content.append(fl_banner)
+    wp_banner = _write_policy_banner(
+        harness, labels, selected, writable_mailboxes=writable_mailboxes, csrf_token=csrf_token,
+    )
+    if wp_banner:
+        content.append(wp_banner)
     sw_banner = _sent_watch_banner(
         harness.get('sent_watch_alerts') or (), labels, selected, csrf_token, writable_mailboxes,
     )
@@ -961,12 +1122,18 @@ def inbox(rows, recent, labels, selected, running, stats, *, auto_update=None,
         f'<a class="section-link" href="{_url(onderzoek=1, mailbox=selected)}">'
         f'{escape(i18n.t("portal.overview.flag_checks_link"))}</a>'
     )
+    activity_html = _activity(
+        stats['activity'], days is not None,
+        action_status=harness.get('mailbox_action_status') or (),
+        labels=labels, selected=selected,
+        writable_mailboxes=writable_mailboxes, csrf_token=csrf_token,
+    )
     content.extend(['<div class="status-grid">', *tiles, '</div>', au_callout, callout, '<div class="dashboard-grid"><div>',
                     _section('pending', escape(i18n.t('decisions.section.pending')), pending),
                     _section('running', escape(i18n.t('decisions.section.running')), active),
                     _section('receipts', escape(i18n.t('decisions.section.receipts')), receipts), '</div><div>',
                     _section('trend', escape(i18n.t('decisions.section.trend')), _trend(days), action_html=flags_action),
-                    _section('mailboxes', escape(i18n.t('decisions.section.mailboxes')), _activity(stats['activity'], days is not None)), '</div></div>'])
+                    _section('mailboxes', escape(i18n.t('decisions.section.mailboxes')), activity_html), '</div></div>'])
     return page(i18n.t('decisions.overview_title'), ''.join(content), wide=True, selected=selected)
 
 
