@@ -896,8 +896,11 @@ class Phase2IntegrationPgTests(DecisionFixture, unittest.TestCase):
 
         # Because enqueue_job returned None, Phase 1 MUST NOT drop the alert or IMAP flag!
         self.assertEqual(self._alert_count(), 1)
-        ev = self._evidence(108)
-        self.assertTrue(ev["result"]["flagged"], ev["result"])
+        outbox_rows = self.query(
+            "SELECT effective_action, status FROM dokimasia.profile_action_outbox WHERE mailbox = %s",
+            (self.mailbox,),
+        )
+        self.assertEqual(outbox_rows, [("flag", "pending")])
 
     def test_drain_outbox_rolls_back_atomically_under_autocommit_true(self):
         self.assertTrue(self.store.db.autocommit)
@@ -974,13 +977,14 @@ class Phase2IntegrationPgTests(DecisionFixture, unittest.TestCase):
             )
 
         self.assertTrue(wake.is_set())
-        mock_intake.assert_called_once()
+        # Unified mode (v2026.12.16): hold_phase1 is universal across all mailboxes,
+        # so soft Phase-1 alerts and flags wait for Stage 2 before emitting.
+        mock_intake.assert_not_called()
         jobs = self.query(
             "SELECT hold_alert, phase1_level, status FROM dokimasia.investigator_job WHERE uid = 110",
         )
-        self.assertEqual(jobs, [(False, 1, "queued")])
-        # Phase 1 alert was NOT held (P1 profile_actions path preserved).
-        self.assertEqual(self._alert_count(), 1)
+        self.assertEqual(jobs, [(True, 1, "queued")])
+        self.assertEqual(self._alert_count(), 0)
 
     def test_drain_outbox_does_not_duplicate_alert_on_unheld_fallback(self):
         raw = _make_mail(
@@ -1071,7 +1075,7 @@ class Phase2IntegrationPgTests(DecisionFixture, unittest.TestCase):
                     verdict="suspicious", confidence=0.88, asks_for={"payment": True},
                     reasons=["Suspicious payment claim"])), \
                  patch.object(classify, "api_key_from_env", return_value="test-key"):
-                main.process_uid(self.cfg, self.store, box, 120, dry_run=False, investigator_wake=wake)
+                main.process_uid(self.cfg, self.store, box, 120, dry_run=False, card_guard=False, investigator_wake=wake)
 
             self.assertIn(r"\Flagged", box.current_flags(120))
             self.assertIn("$MailFlagBit0", box.current_flags(120))
@@ -1519,7 +1523,7 @@ class Phase2IntegrationPgTests(DecisionFixture, unittest.TestCase):
                     verdict="phishing", confidence=0.98, asks_for={"credentials": True},
                     reasons=["Credential phishing"])), \
                  patch.object(classify, "api_key_from_env", return_value="test-key"):
-                main.process_uid(self.cfg, self.store, box, 130, dry_run=False, investigator_wake=wake)
+                main.process_uid(self.cfg, self.store, box, 130, dry_run=False, card_guard=False, investigator_wake=wake)
 
         # Phase 1 moved mail out of INBOX into AI Quarantine before Investigator claims job.
         self.assertNotIn(130, folders["INBOX"])

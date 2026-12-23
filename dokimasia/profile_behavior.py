@@ -40,7 +40,7 @@ def now():
     return datetime.now(timezone.utc)
 
 
-def discover(conn, fallback):
+def discover(conn, fallback, *, strict: bool = True):
     if conn.capability()[0] != 'OK':
         raise Incomplete('capability')
     status, data = conn.list()
@@ -50,24 +50,60 @@ def discover(conn, fallback):
     for item in data:
         m = LIST_LINE.fullmatch(item) if isinstance(item, bytes) else None
         if not m:
-            raise Incomplete('list_syntax')
+            if strict:
+                raise Incomplete('list_syntax')
+            continue
         flags = set(m[1].lower().split())
         if flags & {b'\\noselect', b'\\nonexistent', b'\\all', b'\\allmail'}:
             continue
-        name = m[2].strip(b'"').decode('ascii')
+        raw_name = m[2].strip(b'"')
+        try:
+            name = raw_name.decode('ascii')
+        except UnicodeDecodeError:
+            if strict:
+                raise Incomplete('list_syntax')
+            continue
         if name in physical:
-            raise Incomplete('duplicate_folder')
+            if strict:
+                raise Incomplete('duplicate_folder')
+            continue
         physical[name] = flags
     roles = {'inbox': 'INBOX'}
     for role, flag in ROLE_FLAGS.items():
         names = [name for name, flags in physical.items() if flag in flags]
         if len(names) > 1:
-            raise Incomplete('ambiguous_role')
-        roles[role] = names[0] if names else fallback.get(role)
+            if strict:
+                raise Incomplete('ambiguous_role')
+            names = [names[0]]
+        if names:
+            roles[role] = names[0]
+        else:
+            fb = fallback.get(role)
+            if isinstance(fb, (list, tuple)):
+                fb = next((cand for cand in fb if cand in physical), None)
+            if fb and (strict or fb in physical):
+                roles[role] = fb
+            elif strict:
+                roles[role] = fb
     if fallback.get('review') in physical:
         roles['review'] = fallback['review']
-    if any(name not in physical for name in roles.values()) or len(set(roles.values())) != len(roles):
-        raise Incomplete('unqualified_roles')
+    if strict:
+        if any(name not in physical for name in roles.values()) or len(set(roles.values())) != len(roles):
+            raise Incomplete('unqualified_roles')
+    else:
+        if 'INBOX' not in physical or not ({'junk', 'archive'} & set(roles)):
+            raise Incomplete('unqualified_roles')
+        # Ensure distinct physical folder names (never map two roles to the same folder).
+        seen_names = {'INBOX'}
+        for role in list(roles):
+            if role == 'inbox':
+                continue
+            if roles[role] in seen_names or roles[role] not in physical:
+                roles.pop(role, None)
+            else:
+                seen_names.add(roles[role])
+        if not ({'junk', 'archive'} & set(roles)):
+            raise Incomplete('unqualified_roles')
     return roles
 
 
@@ -108,10 +144,10 @@ def expand_uids(packed):
             yield from range(item[0], item[1] + 1)
 
 
-def scan(box, fallback, known_trash=None, *, clock=now):
+def scan(box, fallback, known_trash=None, *, clock=now, strict: bool = True):
     started = clock()
     deadline = time.monotonic() + MAX_SCAN.total_seconds()
-    roles = discover(box.conn, fallback)
+    roles = discover(box.conn, fallback, strict=strict)
     maps = {}
     for role, folder in roles.items():
         if role == 'trash':
@@ -137,6 +173,64 @@ def scan(box, fallback, known_trash=None, *, clock=now):
     if ended < started or ended - started > MAX_SCAN or time.monotonic() >= deadline:
         raise Incomplete('scan_duration')
     return started, ended, maps
+
+
+_UID_FETCH_RE = re.compile(rb'UID\s+(\d+)', re.IGNORECASE)
+
+
+def peek_message_ids(box, targets) -> dict[tuple[str, int, int], tuple[str, str]]:
+    """Read-only BODY.PEEK[HEADER.FIELDS (MESSAGE-ID FROM)] for up to MAX_CHANGES targets.
+
+    Never sets \\Seen and never fetches message bodies. Returns ``{(folder, uv, uid): (mid, from_addr)}``.
+    """
+    from email.parser import BytesHeaderParser
+    from email.utils import parseaddr
+    if not targets:
+        return {}
+    by_folder: dict[tuple[str, int], list[int]] = {}
+    count = 0
+    for folder, uv, uid in targets:
+        if count >= MAX_CHANGES:
+            break
+        by_folder.setdefault((folder, int(uv)), []).append(int(uid))
+        count += 1
+    out: dict[tuple[str, int, int], tuple[str, str]] = {}
+    parser = BytesHeaderParser()
+    for (folder, uv), uids in by_folder.items():
+        try:
+            cur_uv = box.select(folder, readonly=True)
+        except Exception:
+            continue
+        if cur_uv != uv:
+            continue
+        uid_set = ','.join(str(u) for u in sorted(set(uids)))
+        try:
+            status, data = box.conn.uid('FETCH', uid_set, '(UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID FROM)])')
+        except Exception:
+            continue
+        if status != 'OK' or not data:
+            continue
+        for item in data:
+            if not isinstance(item, tuple) or len(item) < 2:
+                continue
+            meta, header_bytes = item[0], item[1]
+            if not isinstance(meta, (bytes, bytearray)) or not isinstance(header_bytes, (bytes, bytearray)):
+                continue
+            m = _UID_FETCH_RE.search(bytes(meta))
+            if not m:
+                continue
+            uid = int(m.group(1))
+            parsed = parser.parsebytes(bytes(header_bytes))
+            mids = [v.strip() for v in parsed.get_all('Message-ID', []) if v and v.strip()]
+            from_hdrs = [v.strip() for v in parsed.get_all('From', []) if v and v.strip()]
+            if len(mids) != 1 or len(from_hdrs) != 1:
+                continue
+            _, parsed_addr = parseaddr(from_hdrs[0])
+            parsed_addr = (parsed_addr or '').strip().lower()
+            if not parsed_addr or '@' not in parsed_addr:
+                continue
+            out[(folder, uv, uid)] = (mids[0], parsed_addr)
+    return out
 
 
 def generations(maps):
@@ -530,29 +624,305 @@ def _score(cur, mailbox, poll, prior, bindings):
                      result, veto, project, proof, Json(detail), 'AI Reviewed' if project else None))
 
 
-def apply_round(cur, mailbox, expected, started, ended, maps, bindings_at_start):
-    if not scope(cur, mailbox, lock=True):
+_ARCHIVE_VETO_SIGNALS = frozenset({
+    'dmarc_fail', 'spf_fail_dkim_not_pass', 'foreign_brand_dkim_fail',
+    'own_address_spoof', 'payment_iban_changed', 'virustotal_malicious',
+    'openphish_host', 'human_blocked', 'weaponized_attachment_active_content',
+})
+
+
+def _confirmed_targets(old_maps, first_maps, cur_maps):
+    """Confirmed new targets in junk/archive across old -> first -> current."""
+    before, after, final = inventory(old_maps), inventory(first_maps), inventory(cur_maps)
+    targets = []
+    for role in ('junk', 'archive'):
+        if role not in before or role not in after or role not in final:
+            continue
+        markers = [first_maps[role][5], cur_maps[role][5]]
+        for target in sorted(after[role] - before[role]):
+            if target not in final[role]:
+                continue
+            if not all(available_target(marker, target[2]) for marker in markers):
+                continue
+            targets.append((role, target))
+    return targets
+
+
+def _own_junk_unified(cur, mailbox, mid, limit):
+    """True when Dokimasia itself moved this Message-ID to Junk via portal/card intent."""
+    if not mid:
+        return False
+    cur.execute(
+        '''SELECT EXISTS(
+               SELECT 1 FROM profile_action_outbox a
+                WHERE a.mailbox=%s AND a.effective_action='spam_to_junk'
+                  AND a.created_at<%s AND a.status NOT IN ('no_effect','failed')
+                  AND a.manual_mid=%s
+           ) OR EXISTS(
+               SELECT 1 FROM card_action c
+                WHERE c.mailbox=%s AND c.action='junk'
+                  AND c.used_at<%s AND c.mid=%s
+           ) AS own''',
+        (mailbox, limit, mid, mailbox, limit, mid),
+    )
+    row = cur.fetchone()
+    return bool(row and row['own'])
+
+
+def _mail_archive_eligible(evidence) -> bool:
+    """Anti-poisoning gate: only authenticated, non-hard, non-payment-change mail may credit contact.in_n."""
+    if isinstance(evidence, str):
+        import json
+        try:
+            evidence = json.loads(evidence)
+        except Exception:
+            return False
+    if not isinstance(evidence, dict):
+        return False
+    if evidence.get('hard') or evidence.get('hard_hits'):
+        return False
+    if isinstance(evidence.get('payment'), dict) and evidence['payment'].get('changed'):
+        return False
+    sig_codes = set(evidence.get('signal_codes') or ())
+    if sig_codes & _ARCHIVE_VETO_SIGNALS:
+        return False
+    inv_ev = evidence.get('investigation_evidence')
+    auth = inv_ev.get('auth') if isinstance(inv_ev, dict) else None
+    if not isinstance(auth, dict):
+        style = evidence.get('style_snapshot')
+        if isinstance(style, dict) and style.get('dmarc_pass') is True:
+            return True
+        return False
+    return bool(
+        auth.get('dmarc') == 'pass'
+        or (auth.get('dkim') == 'pass' and auth.get('dkim_aligned') is True)
+    )
+
+
+def _refresh_contact_scoped(cur, mailbox: str, addr: str, fallback_dom: str = '') -> None:
+    """Recompute derived in_n/in_junk/in_trash/first_seen/last_seen for one (mailbox, addr).
+
+    Mirrors ``scripts/rebuild_derived.py`` SCOPED_SQL while preserving human labels
+    (``kind``, ``kind_source``, ``approved_by``, ``approved_at``) and ``out_n``.
+    """
+    if not addr:
+        return
+    cur.execute(
+        """SELECT
+               count(DISTINCT c.mid) FILTER (WHERE c.folder_class IN ('inbox','archive','other'))::int AS in_n,
+               count(DISTINCT c.mid) FILTER (WHERE c.folder_class = 'junk')::int AS in_junk,
+               count(DISTINCT c.mid) FILTER (WHERE c.folder_class = 'trash')::int AS in_trash,
+               min(m.sent_at) AS first_seen,
+               max(m.sent_at) AS last_seen,
+               min(NULLIF(m.from_dom, '')) AS dom
+             FROM dokimasia.msg_copy c
+             JOIN dokimasia.msg m ON m.mid = c.mid
+            WHERE c.mailbox = %s AND m.from_addr = %s""",
+        (mailbox, addr),
+    )
+    ev = cur.fetchone()
+    if not ev or (ev['in_n'] == 0 and ev['in_junk'] == 0 and ev['in_trash'] == 0):
+        return
+    dom = ev['dom'] or fallback_dom or (addr.rsplit('@', 1)[-1] if '@' in addr else '')
+    cur.execute(
+        """UPDATE dokimasia.contact
+              SET in_n = %s,
+                  in_junk = %s,
+                  in_trash = %s,
+                  first_seen = COALESCE(LEAST(first_seen, %s), %s, first_seen),
+                  last_seen = COALESCE(GREATEST(last_seen, %s), %s, last_seen),
+                  dom = COALESCE(NULLIF(%s, ''), dom)
+            WHERE mailbox = %s AND addr = %s""",
+        (ev['in_n'], ev['in_junk'], ev['in_trash'],
+         ev['first_seen'], ev['first_seen'], ev['last_seen'], ev['last_seen'],
+         dom, mailbox, addr),
+    )
+    if cur.rowcount == 0:
+        cur.execute(
+            """INSERT INTO dokimasia.contact
+                   (mailbox, addr, dom, kind, kind_source, first_seen, last_seen,
+                    in_n, out_n, in_junk, in_trash)
+               VALUES (%s, %s, %s, 'onbekend', 'harvest', %s, %s, %s, 0, %s, %s)
+               ON CONFLICT (mailbox, addr) DO NOTHING""",
+            (mailbox, addr, dom or None, ev['first_seen'], ev['last_seen'],
+             ev['in_n'], ev['in_junk'], ev['in_trash']),
+        )
+
+
+def _apply_baseline_learning(cur, *, mailbox: str, event_id: int, kind: str,
+                             target: tuple[str, int, int], mail: dict) -> bool:
+    """Apply a confirmed folder move to msg/msg_copy/contact baseline tables."""
+    from_addr = (mail.get('from_addr') or '').strip().lower()
+    from_dom = (mail.get('from_domain') or '').strip().lower()
+    mid = (mail.get('message_id') or '').strip()
+    if not mid or not from_addr:
+        return False
+    folder_class = 'junk' if kind == 'junk_transition' else 'archive' if kind == 'archive_kept' else None
+    if not folder_class:
+        return False
+    if folder_class == 'archive' and not _mail_archive_eligible(mail.get('decision_evidence')):
+        return False
+    cur.execute("SELECT to_regclass('dokimasia.msg_copy') IS NOT NULL AND to_regclass('dokimasia.contact') IS NOT NULL AS ok")
+    if not cur.fetchone()['ok']:
+        return False
+    sent_ts = mail.get('first_seen')
+    sent_at = datetime.fromtimestamp(float(sent_ts), tz=timezone.utc) if sent_ts else now()
+    folder, uv, uid = target
+    cur.execute(
+        """INSERT INTO dokimasia.msg(mid, sent_at, from_addr, from_dom, direction)
+           VALUES (%s, %s, %s, %s, 'i')
+           ON CONFLICT (mid) DO NOTHING""",
+        (mid, sent_at, from_addr, from_dom),
+    )
+    cur.execute(
+        """INSERT INTO dokimasia.msg_copy(mailbox, folder, uid, uidvalidity, mid, folder_class, direction)
+           VALUES (%s, %s, %s, %s, %s, %s, 'i')
+           ON CONFLICT (mailbox, folder, uidvalidity, uid) DO UPDATE
+               SET mid = EXCLUDED.mid, folder_class = EXCLUDED.folder_class""",
+        (mailbox, folder, int(uid), int(uv), mid, folder_class),
+    )
+    _refresh_contact_scoped(cur, mailbox, from_addr, fallback_dom=from_dom)
+    cur.execute(
+        "UPDATE profile_behavior_event SET baseline_applied = true WHERE mailbox = %s AND event_id = %s",
+        (mailbox, event_id),
+    )
+    return True
+
+
+def _unified_mail_events(cur, mailbox, poll, old, first, target_mids):
+    """Record confirmed folder moves matched via Message-ID against dokimasia.mail."""
+    confirmed = _confirmed_targets(old['maps'], first['maps'], poll['maps'])
+    if len(confirmed) > MAX_CHANGES:
+        raise Incomplete('candidate_budget')
+    before, after, final = inventory(old['maps']), inventory(first['maps']), inventory(poll['maps'])
+    live_non_target = (after.get('inbox', set()) | after.get('review', set())
+                       | final.get('inbox', set()) | final.get('review', set()))
+    for role, target in confirmed:
+        peeked = (target_mids or {}).get(target)
+        if not peeked:
+            continue
+        if isinstance(peeked, tuple):
+            mid, peeked_from = peeked[0], (peeked[1] or '').strip().lower()
+            if not mid or not peeked_from:
+                continue
+        else:
+            mid, peeked_from = str(peeked), None
+        cur.execute(
+            """SELECT uidvalidity, uid, message_id, from_addr, from_domain, verdict,
+                      category, decision_evidence, first_seen
+                 FROM dokimasia.mail
+                WHERE mailbox = %s AND message_id = %s AND status = 'classified'
+                ORDER BY first_seen DESC LIMIT 1""",
+            (mailbox, mid),
+        )
+        mail = cur.fetchone()
+        if not mail:
+            continue
+        if peeked_from is not None and peeked_from != (mail.get('from_addr') or '').strip().lower():
+            continue
+        if role == 'junk' and _own_junk_unified(cur, mailbox, mid, poll['ended_at']):
+            continue
+        # Verify the message disappeared from INBOX or review folder (not a concurrent copy).
+        source_folder = None
+        source_alias = None
+        for srole in ('inbox', 'review'):
+            if srole not in old['maps']:
+                continue
+            sfolder, suv = old['maps'][srole][0], old['maps'][srole][1]
+            cand = (sfolder, int(mail['uidvalidity']), int(mail['uid']))
+            if cand in before.get(srole, set()):
+                if cand in live_non_target:
+                    source_folder = '__concurrent__'
+                else:
+                    source_folder = sfolder
+                    source_alias = cand
+                break
+        if source_folder == '__concurrent__':
+            continue
+        if source_folder is None:
+            if role == 'archive':
+                # Anti-poisoning: require observable departure from INBOX or review folder.
+                continue
+            # Allow junk_transition when classified in this mailbox and no longer in INBOX.
+            inbox_folder = old['maps']['inbox'][0] if 'inbox' in old['maps'] else 'INBOX'
+            inbox_cand = (inbox_folder, int(mail['uidvalidity']), int(mail['uid']))
+            if inbox_cand in live_non_target:
+                continue
+            source_folder = inbox_folder
+            source_alias = inbox_cand
+        kind = 'junk_transition' if role == 'junk' else 'archive_kept'
+        weight = WEIGHTS[kind]
+        cur.execute(
+            """INSERT INTO profile_behavior_event
+                   (mailbox, poll_id, event_key, kind, reason, starts_at, ends_at, weight,
+                    source_alias, target_alias, message_id, from_addr, source_folder,
+                    target_folder, mail_verdict, baseline_applied)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, false)
+               ON CONFLICT DO NOTHING
+               RETURNING event_id""",
+            (mailbox, poll['poll_id'], digest(['unified', list(target)]), kind, 'unified_folder_move',
+             old['started_at'], first['ended_at'], weight,
+             Json(list(source_alias)) if source_alias else None, Json(list(target)),
+             mid, mail['from_addr'], source_folder, target[0], mail['verdict']),
+        )
+        ins = cur.fetchone()
+        if ins:
+            _apply_baseline_learning(
+                cur, mailbox=mailbox, event_id=ins['event_id'],
+                kind=kind, target=target, mail=mail,
+            )
+
+
+def _pilot_row(cur, mailbox):
+    cur.execute("SELECT to_regclass('profile_behavior_pilot') IS NOT NULL AS ok")
+    if not cur.fetchone()['ok']:
         return None
+    cur.execute('SELECT * FROM profile_behavior_pilot WHERE mailbox=%s', (mailbox,))
+    return cur.fetchone()
+
+
+def apply_round(cur, mailbox, expected, started, ended, maps, bindings_at_start, *,
+                target_mids=None, unified_default: bool = False):
+    pilot_row = _pilot_row(cur, mailbox)
+    if pilot_row is not None and not pilot_row['active']:
+        return None
+    legacy_scope = bool(pilot_row is not None and pilot_row['active'] and scope(cur, mailbox, lock=True))
+    if not legacy_scope:
+        if not unified_default:
+            return None
+        cur.execute("INSERT INTO dokimasia.mailbox(addr) VALUES (%s) ON CONFLICT (addr) DO NOTHING", (mailbox,))
+        cur.execute("SELECT addr FROM dokimasia.mailbox WHERE addr=%s FOR UPDATE", (mailbox,))
+        if not cur.fetchone():
+            return None
     prior = _polls(cur, mailbox)
     previous = prior[0] if prior else None
     if (previous and previous['poll_id'] or None) != expected:
         return None  # overlapping worker/replay is not a new poll
-    config = _pilot_config(cur, mailbox)
-    if not config or started <= config['cutoff']:
-        return None
-    adjacent = bool(previous and maps and contiguous(previous, started, maps) and previous['epoch_at'] >= config['cutoff'])
+    if legacy_scope:
+        if started <= pilot_row['cutoff']:
+            return None
+        adjacent = bool(previous and maps and contiguous(previous, started, maps)
+                        and previous['epoch_at'] >= pilot_row['cutoff'])
+    else:
+        adjacent = bool(previous and maps and contiguous(previous, started, maps))
     cur.execute('''INSERT INTO profile_behavior_poll(mailbox,started_at,ended_at,epoch_at,status,maps)
                    VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING *''',
                 (mailbox, started, ended, previous['epoch_at'] if adjacent and previous else ended,
                  'complete' if adjacent else 'anchor' if maps else 'gap', Json(maps)))
     poll = cur.fetchone()
     if poll and adjacent and previous:
-        bindings = _aliases(cur, mailbox)
-        stable = {a: ident for a, ident in bindings.items() if bindings_at_start.get(a) == ident}
-        if len(prior) >= 2 and previous['status'] == 'complete' and prior[1]['epoch_at'] == poll['epoch_at']:
-            _mail_events(cur, mailbox, config, poll, prior[1], previous, stable)
-        _human_events(cur, mailbox, poll, poll['epoch_at'])
-        _score(cur, mailbox, poll, previous, stable)
+        if legacy_scope:
+            bindings = _aliases(cur, mailbox)
+            stable = {a: ident for a, ident in bindings.items() if bindings_at_start.get(a) == ident}
+            if len(prior) >= 2 and previous['status'] == 'complete' and prior[1]['epoch_at'] == poll['epoch_at']:
+                _mail_events(cur, mailbox, pilot_row, poll, prior[1], previous, stable)
+                if target_mids:
+                    _unified_mail_events(cur, mailbox, poll, prior[1], previous, target_mids)
+            _human_events(cur, mailbox, poll, poll['epoch_at'])
+            _score(cur, mailbox, poll, previous, stable)
+        else:
+            if len(prior) >= 2 and previous['status'] == 'complete' and prior[1]['epoch_at'] == poll['epoch_at']:
+                _unified_mail_events(cur, mailbox, poll, prior[1], previous, target_mids or {})
     return poll and poll['status']
 
 
@@ -561,24 +931,56 @@ def _pilot_config(cur, mailbox):
     return cur.fetchone()
 
 
-def run_round(dsn, imap, review):
+def _unified_fallback(review, cfg=None):
+    folders = getattr(cfg, 'folders', None)
+    spam_cfg = (getattr(folders, 'spam', None) or '').strip()
+    archive_cfg = (getattr(folders, 'archive', None) or '').strip()
+    junk_candidates = []
+    if spam_cfg and spam_cfg.lower() != 'auto':
+        junk_candidates.append(spam_cfg)
+    for cand in ('Junk', 'Spam', '[Gmail]/Spam', 'INBOX.Junk', 'INBOX.Spam'):
+        if cand not in junk_candidates:
+            junk_candidates.append(cand)
+    archive_candidates = []
+    if archive_cfg:
+        archive_candidates.append(archive_cfg)
+    for cand in ('Archive', 'INBOX.Archive'):
+        if cand not in archive_candidates:
+            archive_candidates.append(cand)
+    return {
+        'junk': tuple(junk_candidates),
+        'archive': tuple(archive_candidates),
+        'sent': ('Sent', 'Sent Items', 'Sent Messages', '[Gmail]/Sent Mail'),
+        'trash': ('Trash', 'Deleted Items', 'Deleted Messages', '[Gmail]/Trash'),
+        'review': review,
+    }
+
+
+def run_round(dsn, imap, review, *, cfg=None):
     mailbox = imap.mailbox
     with transaction(dsn, readonly=True, statement_timeout_ms=5000, lock_timeout_ms=1000) as cur:
-        config = _pilot_config(cur, mailbox) if scope(cur, mailbox) else None
-        if not config:
+        pilot_row = _pilot_row(cur, mailbox)
+        if pilot_row is not None and not pilot_row['active']:
             return None
+        legacy_scope = bool(pilot_row is not None and pilot_row['active'] and scope(cur, mailbox))
         previous = _polls(cur, mailbox)
         known = {}
-        bindings = _aliases(cur, mailbox)
+        bindings = _aliases(cur, mailbox) if legacy_scope else {}
         for folder, uv, uid in bindings:
             known.setdefault((folder, uv), []).append(uid)
     expected = previous[0]['poll_id'] if previous else None
-    fallback = dict(config['folders'], review=review)
+    fallback = dict(pilot_row['folders'], review=review) if legacy_scope else _unified_fallback(review, cfg=cfg)
     box = Mailbox(imap.host, imap.port, mailbox, imap.password, timeout=5)
     started = now()
+    target_mids: dict[tuple[str, int, int], str] = {}
     try:
         box.connect()
-        started, ended, maps = scan(box, fallback, known)
+        started, ended, maps = scan(box, fallback, known, strict=legacy_scope)
+        if (maps and len(previous) >= 2 and previous[0]['status'] == 'complete'
+                and contiguous(previous[0], started, maps)):
+            confirmed = _confirmed_targets(previous[1]['maps'], previous[0]['maps'], maps)
+            if 0 < len(confirmed) <= MAX_CHANGES:
+                target_mids = peek_message_ids(box, [t for _role, t in confirmed])
     except Incomplete as exc:
         log.warning('behavior_v1 IMAP gap (%s)', str(exc))  # fixed local reason codes only
         ended, maps = now(), {}
@@ -588,19 +990,19 @@ def run_round(dsn, imap, review):
     finally:
         box.close()
     with transaction(dsn, statement_timeout_ms=5000, lock_timeout_ms=1000) as cur:
-        return apply_round(cur, mailbox, expected, started, ended, maps, bindings)
+        return apply_round(
+            cur, mailbox, expected, started, ended, maps, bindings,
+            target_mids=target_mids, unified_default=True,
+        )
 
 
-def _enrolled(dsn, mailbox):
-    if not dsn or not mailbox:
+def _enrolled(dsn, mailbox, *, monitor_folder_moves: bool = True):
+    if not dsn or not mailbox or not monitor_folder_moves:
         return False
     try:
         with transaction(dsn, readonly=True) as cur:
-            cur.execute("SELECT to_regclass('profile_behavior_pilot') IS NOT NULL AS ok")
-            if not cur.fetchone()['ok']:
-                return False
-            cur.execute("SELECT 1 FROM profile_behavior_pilot WHERE mailbox=%s", (mailbox,))
-            return bool(cur.fetchone())
+            cur.execute("SELECT to_regclass('profile_behavior_poll') IS NOT NULL AS ok")
+            return bool(cur.fetchone()['ok'])
     except Exception:
         return False
 
@@ -624,9 +1026,14 @@ def _safe_exc_location(exc):
         return 'unknown'
 
 
-def start(dsn, imap, review):
+def start(dsn, imap, review, *, cfg=None):
     mailbox = getattr(imap, 'mailbox', '')
-    if not dsn or not mailbox or not _enrolled(dsn, mailbox):
+    acts = getattr(cfg, 'actions', None)
+    monitor_enabled = True if acts is None else (
+        getattr(acts, 'mode', 'move') != 'dark'
+        and bool(getattr(acts, 'monitor_folder_moves', True))
+    )
+    if not dsn or not mailbox or not _enrolled(dsn, mailbox, monitor_folder_moves=monitor_enabled):
         return None
     stop = threading.Event()
 
@@ -634,9 +1041,9 @@ def start(dsn, imap, review):
         while not stop.is_set():
             started = time.monotonic()
             try:
-                status = run_round(dsn, imap, review)
+                status = run_round(dsn, imap, review, cfg=cfg)
                 if status:
-                    log.info('behavior_v1 observation=%s (shadow only)', status)
+                    log.info('behavior_v1 observation=%s', status)
             except Exception as exc:
                 log.warning(
                     'behavior_v1 unavailable (%s at %s), no advice committed',
@@ -645,5 +1052,5 @@ def start(dsn, imap, review):
                 )
             stop.wait(max(0, CADENCE - (time.monotonic() - started)))
 
-    threading.Thread(target=loop, name='profile-behavior-shadow', daemon=True).start()
+    threading.Thread(target=loop, name='profile-behavior-monitor', daemon=True).start()
     return stop

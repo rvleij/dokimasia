@@ -332,13 +332,16 @@ Add `DOKIMASIA_A2A_PERSONAL_TOKEN` to `.env`, then run `python3 -m dokimasia.ser
 
 ---
 
-## Step 6: Safe Rollout Ramp (`dark` → `flag_only` → `move`)
+## Step 6: Safe Rollout Ramp (`dark` → `card_only` → `flag_only` → `move`)
 
-Roll out every new mailbox calmly in three stages in `config/mailboxes/primary.toml`:
+Roll out every new mailbox calmly in `config/mailboxes/primary.toml`:
 
 1. **`mode = "dark"` (Day 1–2):** Evaluates incoming mail and logs verdicts in the portal **without changing IMAP flags or folders**. Verify `SPF/DKIM/DMARC` parsing, `authserv_id`, and noise levels under **Mail Stream**.
-2. **`mode = "flag_only"` (Day 3–5):** Suspicious mail gets flagged directly in `INBOX` (`$MailFlagBit*` color flag, `Dokimasia-*` keyword, optional Thunderbird tag, or Gmail `Dokimasia/<State>` label + `\Flagged`) and stays put.
-3. **`mode = "move"` (Steady state):** Flags `suspicious` messages orange in `INBOX` (keeping Investigator-confirmed `suspicious` in `INBOX`), and moves clear `phishing` threats — as well as unread Dokimasia-flagged mail upgraded to `phishing` by the Investigator when independent evidence supports the move (safe/review → phishing upgrades without independent proof stay red-flagged in `INBOX`) — to `AI Quarantine` (or configured `[folders].review`) with `Message-ID` verification and single-UID `UID EXPUNGE` (`UIDPLUS`, or guarded `EXPUNGE`), while preserving human-set flags and unread state (`\Seen`).
+2. **`mode = "card_only"` (Optional):** Publishes Portal Decision Cards and alerts without writing automatic IMAP flags or moves. You can also pause any active mailbox into `card_only` temporarily from the Portal Overview (**Pause writes** / **Resume writes**).
+3. **`mode = "flag_only"` (Day 3–5):** Suspicious mail gets flagged directly in `INBOX` via the unified durable action outbox (`$MailFlagBit*` color flag, `Dokimasia-*` keyword, optional Thunderbird tag, or Gmail `Dokimasia/<State>` label + `\Flagged`) and stays put.
+4. **`mode = "move"` (Steady state):** Flags `suspicious` messages orange in `INBOX` (keeping Investigator-confirmed `suspicious` in `INBOX`), and moves clear `phishing` threats — as well as unread Dokimasia-flagged mail upgraded to `phishing` by the Investigator when independent evidence supports the move (safe/review → phishing upgrades without independent proof stay red-flagged in `INBOX`) — to `AI Quarantine` (or configured `[folders].review`) via the durable outbox with SHA-256/`Message-ID` verification and single-UID `UID EXPUNGE` (`UIDPLUS`, or guarded `safe_expunge`), while preserving human-set flags and unread state (`\Seen`).
+
+In every non-dark mode, Dokimasia automatically enables Portal **"This is spam"** moves (to your resolved `[folders].spam` folder, with **Undo**) and background folder-move learning (`monitor_folder_moves = true`) so moving messages into `Junk`/`Spam` or `Archive` updates per-mailbox relation baselines and false-positive calibration. Either feature can be opted out per mailbox in `[actions]` (`allow_manual_spam_move = false`, `monitor_folder_moves = false`).
 
 After changing `config/mailboxes/primary.toml`, restart the mail monitor:
 

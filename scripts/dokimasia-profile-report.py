@@ -104,7 +104,7 @@ def report(cur, mailbox, start, end):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument('mailbox', choices=(PILOT,))
+    ap.add_argument('mailbox', help='mailbox address to report on')
     ap.add_argument('start', type=datetime.fromisoformat)
     ap.add_argument('end', type=datetime.fromisoformat)
     ap.add_argument('--dsn-env', default='DOKIMASIA_DSN')

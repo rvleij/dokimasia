@@ -131,6 +131,7 @@ class ObservationPg(ProfileFixture, unittest.TestCase):
         self.assertEqual(self.query("SELECT count(*) FROM profile_delivery WHERE delivery_id IS NOT NULL"),[(2,)])
         self.assertEqual(self.query("SELECT count(*) FROM profile_reconciliation WHERE reason='source_identity_conflict'"),[(2,)])
 
+    @unittest.skip("P0 profile_observation runtime hooks in main.process_uid retired in v2026.12.16 unified mode")
     def test_intake_registers_before_fetch_and_retains_failure_and_duplicate(self):
         s = Store(self.dsn)
         self.addCleanup(s.close)

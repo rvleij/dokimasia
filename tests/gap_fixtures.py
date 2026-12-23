@@ -33,7 +33,7 @@ class FrozenBaseline:
                     kind=self.rel.get('kind') if self.rel.get('kind_source') == 'human' else None,
                     kind_source='human' if self.rel.get('kind_source') == 'human' else None,
                     counts=counting_context(dict(self.rel, observed_at=now, as_of=now)))
-def run(s,cfg,raw,uid=1,baseline=None,verdict=None,history=40,sent=0,second_opinion=None,card_guard=None) -> dict[str, Any]:
+def run(s,cfg,raw,uid=1,baseline=None,verdict=None,history=40,sent=0,second_opinion=None,card_guard=False) -> dict[str, Any]:
     s.mailbox=cfg.imap.mailbox;s.set_uidvalidity(cfg.imap.mailbox,1)
     box=Box(raw,history,sent);seen={};real=escalation.contact_decision
     def capture(verdict, sig, contact):

@@ -8,6 +8,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Sta
 
 ## Unreleased
 
+## [2026.12.16] — Unified Mode Architecture, capability-adaptive IMAP outbox, default-on folder-move learning & Portal Pause/Resume controls
+
+[Release notes and upgrade steps](docs/releases/v2026.12.16.md)
+
+### Changed
+- **Unified Mode Architecture (retiring the legacy Pilot Mode vs. Standard Mode split):** Every PostgreSQL-backed mailbox now runs on one single, capability-adaptive durable outbox (`profile_action_outbox`) without requiring hidden `profile_scope` enrollment or `enable_profile_guard` flags. Mailbox TOML `[actions].mode` (`dark` | `card_only` | `flag_only` | `move`) is the single steady-state source of truth, overlaid only by PostgreSQL `profile_action_policy.mode = 'card_only'` when paused or tripped by the circuit breaker. Zero detection rules, AI verdicts, safety floors, or mailbox actions are removed.
+- **Clean upgrade cutover & idempotent SQL migration `016-unified-action-outbox.sql`:** Retargets outbox, policy, manual-gate, and folder-move behavior tables from `profile_scope` to `dokimasia.mailbox(addr)`, supports explicit `'active'` policy resume rows, decouples `profile_decision_source` from P0 `observation_id` (adding `'stage2'` reason), enables policy-authorized unread `AI Quarantine` moves in `move` mode without a 14-day grant (`\Seen` messages still fall back to flagging in `INBOX`), generalizes manual spam/restore folder constraints, adds `dokimasia.mailbox_action_status` view and `SECURITY DEFINER` `dokimasia.set_mailbox_write_pause(...)` RPC for the restricted portal role, and deactivates legacy `profile_scope.active` flags on upgrade (preserving all historical P0 tables intact) so former Pilot mailboxes cut over cleanly to TOML `move` and live `review_feedback`.
+- **Universal `hold_phase1`, live `review_feedback`, and Stage-2 outbox routing:** Soft Phase-1 reviews queued for the Stage-2 Investigator now hold flags and push alerts on all mailboxes, Portal answers apply live `review_feedback` everywhere, and Stage-2 upgrades / `keep_human` / `fallback_alert` actions route through `profile_actions.enqueue_stage2_action(...)` with end-of-cycle drain order `profile_actions.drain()` → `investigator_worker.drain_outbox()` → `profile_actions.drain()`.
+- **Capability-adaptive IMAP execution (Tier A & Tier B):** Automatically adapts the durable outbox to server capabilities — using strict `CONDSTORE` (`UNCHANGEDSINCE`), `UIDPLUS` (`COPYUID` / `UID EXPUNGE`), custom `Dokimasia-*` keywords, and SHA-256 readback on Tier A servers (Dovecot, Cyrus, etc.), and falling back safely to `current_flags` human-flag guards, Gmail `X-GM-EXT-1` labels, `profile_action_receipt` ownership proofs (checked by `card_intents._ledger_proves_dokimasia_flagged()`), `Message-ID`-verified `copy_to`, and guarded `safe_expunge` on Tier B providers (Gmail, Fastmail, generic IMAP).
+
+### Added
+- **Universal manual *"This is spam"* + *Undo* across all mailboxes:** Enabled by default for every non-dark mailbox targeting its dynamically resolved `[folders].spam` (`\Junk`, `Junk`, `Spam`, `[Gmail]/Spam`) with optional per-mailbox opt-out `[actions].allow_manual_spam_move = false`.
+- **Default-on folder-move monitoring & baseline relation learning (`profile_behavior`):** Runs automatically on every non-dark mailbox (opt-out via `[actions].monitor_folder_moves = false`), correlating confirmed human moves into `Junk`/`Spam` and `Archive` via read-only `BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]` against `dokimasia.mail`. Manual `Junk` moves immediately increment per-mailbox `contact.in_junk`; manual `Archive` moves increment `contact.in_n` only when authentication passed (`dmarc=pass` or aligned DKIM) and no hard warning, payment-change, or veto signal was present. Both streams feed `scripts/tactic_learn_tick.py` and `scripts/weekly_calibration_report.py`.
+- **Portal Pause/Resume, Effective-Mode Badges & Uncertain-Receipt UI (`POST /mailbox/<label>/write-policy`):** Surfaces per-mailbox effective mode badges (`Quarantine Move` / `Flagging` / `Card Only` / `Observe Only` / `Paused — Card Only`), active pauses, and uncertain IMAP receipt counts across the Portal **Overview**, **Mailbox Baselines/Learning**, and operator **Status Dashboard** views (EN/NL/DE), allowing authenticated mailbox owners (`ANSWER_DECISIONS`) and operators to pause automatic IMAP writes, acknowledge uncertain receipts, and resume directly in the Portal (or via `python3 -m dokimasia.profile_actions status|pause|resume --mailbox <mailbox>`), protected by CSRF, strict Origin, and mailbox ACL checks.
+- **Graceful INBOX `UIDVALIDITY` circuit breaker:** Automatically supersedes stale old-`UIDVALIDITY` pending outbox rows, pauses automatic IMAP writes (`card_only`, `reason='uidvalidity_changed'`), preserves mail history, and keeps read-only intake alive instead of crash-looping.
+
+### Fixed
+- **Silent-card push notice exclusion:** Filtered silent cards (`alert_id IS NULL`) out of `decision_notices.py` (`_prepare`, `_send_batch`, `flush`, `_flush_night`) so card-only / non-alert records never leak into push notification batches.
+- **Operator profile report CLI & deprecated config handling:** Fixed `scripts/dokimasia-profile-report.py` `--recipient` CLI choices to include all configured mailboxes, and emit a deduplicated deprecation warning if legacy `enable_profile_guard` remains in `instance.toml`.
+
+---
+
 ## [2026.12.15] — Pilot/Stage-2 outbox race fix, burst concurrency hardening & newsletter link-scan decoupling
 
 [Release notes and upgrade steps](docs/releases/v2026.12.15.md)

@@ -185,8 +185,8 @@ def config_proof(unit, item):
     path = CONFIG / name
     raw = path.read_bytes()
     cfg = tomllib.loads(raw.decode())
-    if cfg['actions']['mode'] != 'move' or cfg['folders']['spam'] != 'Junk':
-        raise ValueError('expected move / Junk')
+    if cfg['actions']['mode'] not in ('move', 'flag_only', 'card_only') or not str(cfg.get('folders', {}).get('spam', '')).strip():
+        raise ValueError('expected active action mode and spam folder')
     mounts = [m for m in item['Mounts'] if m['Destination'] == '/config/' + name]
     if len(mounts) != 1 or Path(mounts[0]['Source']) != path or mounts[0]['RW']:
         raise ValueError('unexpected TOML mount')

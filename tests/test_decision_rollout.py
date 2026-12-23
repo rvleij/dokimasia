@@ -36,7 +36,9 @@ class RolloutPg(DecisionFixture, unittest.TestCase):
     def setUp(self):
         original = self.query
         self.query = lambda sql, params=(): original(sql.replace('TRUNCATE decision_audit',
-            'TRUNCATE decision_notice_member,decision_notice_batch,decision_audit'), params)
+            'TRUNCATE profile_action_event,profile_action_receipt,profile_action_outbox,'
+            'profile_decision_source,profile_action_policy,decision_notice_member,'
+            'decision_notice_batch,decision_audit'), params)
         self.query("UPDATE decision_rollout SET phase='legacy', cutover_at=NULL")
         super().setUp()
         self.enterContext(patch.object(cards, 'resolve_secret', return_value=SECRET))
@@ -86,7 +88,6 @@ class RolloutPg(DecisionFixture, unittest.TestCase):
             force_direct = patch.object(flag_investigation, 'required', return_value=False) if direct_move else nullcontext()
             with patch.dict('os.environ', {'P4_TEST_DSN': conn.dsn, 'SSL_CERT_FILE': cert}), \
                  force_direct, \
-                 patch.object(main, '_profile_guard_live', return_value=False), \
                  patch.object(classify, 'api_key_from_env', return_value='TEST'), \
                  patch.object(classify, 'call', return_value=classify.Verdict(
                      verdict='phishing' if direct_move else 'review', confidence=1, category='other', reasons=['TEST model verdict'])):

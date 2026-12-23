@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import dataclasses
 import ipaddress
+import logging
 import os
 import pathlib
 import re
@@ -24,6 +25,8 @@ from typing import Mapping
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+log = logging.getLogger("dokimasia.instance")
+_WARNED_DEPRECATED_KEYS: set[tuple[str, str]] = set()
 INSTANCE_CONFIG_ENV = "DOKIMASIA_INSTANCE_CONFIG"
 SUPPORTED_LANGUAGES = ("en", "nl", "de")
 SUPPORTED_ROLES = ("operator", "member")
@@ -976,6 +979,16 @@ def load_instance(path: os.PathLike[str] | str) -> InstanceConfig:
                 timeout_s=float(t_raw),
                 daily_budget=_expect_int(asec, "daily_budget", a_sec_name, 20),
             )
+        enable_profile_guard = _expect_bool(section, "enable_profile_guard", sec_name, False)
+        if "enable_profile_guard" in section:
+            warn_key = (str(file_path), sec_name)
+            if warn_key not in _WARNED_DEPRECATED_KEYS:
+                _WARNED_DEPRECATED_KEYS.add(warn_key)
+                log.warning(
+                    "[%s].enable_profile_guard is deprecated and ignored (unified mode is active by default); "
+                    "remove this key from instance.toml",
+                    sec_name,
+                )
         mailboxes[label] = MailboxEntry(
             label=label,
             address=_expect_str(section, "address", sec_name),
@@ -983,7 +996,7 @@ def load_instance(path: os.PathLike[str] | str) -> InstanceConfig:
             alert_recipient=_expect_str(section, "alert_recipient", sec_name, ""),
             role=_expect_str(section, "role", sec_name, "member"),
             enable_relation_v2=_expect_bool(section, "enable_relation_v2", sec_name, False),
-            enable_profile_guard=_expect_bool(section, "enable_profile_guard", sec_name, False),
+            enable_profile_guard=enable_profile_guard,
             portal_only=_expect_bool(section, "portal_only", sec_name, False),
             own_domain=_expect_str(section, "own_domain", sec_name, ""),
             a2a=a2a_entries,
