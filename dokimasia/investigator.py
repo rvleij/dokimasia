@@ -1935,6 +1935,7 @@ def verify_evidence_contract(
     link_history=None,
     iban_website_proof: dict | None = None,
     mailbox_profile: Any = None,
+    identity_ctx: dict | None = None,
     required_investigation: bool = False,
     require_tool_grounding: bool = False,
 ) -> dict:
@@ -2406,7 +2407,7 @@ def verify_evidence_contract(
             (ev.get("baselines") or {}).get("contact_identity_graph")
             if isinstance(ev.get("baselines"), dict)
             else None
-        )
+        ) or (identity_ctx if isinstance(identity_ctx, dict) else None)
         single_cold_thread_ev = bool(
             isinstance(cig_ev, dict)
             and str(cig_ev.get("relationship_origin") or "").strip().lower() == "cold_inbound"
@@ -2511,7 +2512,7 @@ def verify_evidence_contract(
                                blocked_reasons=["unverified_or_changed_iban", *blockers])
 
     # Contract 1: Verified Sent origin solicitation proof from Python IMAP tool.
-    sent_detail = dict.get(ev, "sent_solicitation_detail")
+    sent_detail = ev.get("sent_solicitation_detail")
     sent_proof = bool(
         ev.get("sent_solicitation_proof") is True
         and not (
@@ -2534,7 +2535,6 @@ def verify_evidence_contract(
         and not asks.get("off_channel")
     )
     # The belt initializes proof=False even when no thread tool has run.
-    sent_detail = dict.get(ev, "sent_solicitation_detail")
     sent_observed = sent_proof or (type(sent_detail) is dict and bool(sent_detail))
     trace.check("lowering_proof", "triggered" if sent_proof_ok else
                 "no_match" if sent_observed else "insufficient_evidence", "sent_solicitation_proof")
@@ -3806,6 +3806,7 @@ def run_investigation(
             link_history=link_history,
             iban_website_proof=eff_iban_proof,
             mailbox_profile=eff_mailbox_profile,
+            identity_ctx=identity_ctx,
             required_investigation=bool(required_investigation),
             require_tool_grounding=True,
         )

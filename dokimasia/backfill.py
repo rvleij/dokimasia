@@ -547,6 +547,8 @@ def process_backfill_message(
         initiated_by=initiated_by,
         has_external_links=_has_external_links(links, own_domain),
         has_attachments=bool(attachments),
+        user_participated=True,
+        extra_participants=extra_participants,
     )
     root_mid = conversation.thread_root_key(refs, message_id=message_id, subject_key_text=subj_key)
     db = getattr(store, "db", None)

@@ -691,17 +691,32 @@ def _finalize_chronological(
     limit: int,
     *,
     pin_root: bool = False,
+    root_mid: str = "",
 ) -> list[dict]:
     if not entries or limit <= 0:
         return []
     ordered = sorted(entries, key=_item_sort_key)
     if pin_root and ordered:
-        if len(ordered) > limit:
+        root_key = _normalize_mid(root_mid).lower() if root_mid else ""
+        root_idx: int | None = None
+        if root_key:
+            for idx, (_ts, _uid, item) in enumerate(ordered):
+                if _normalize_mid(str(item.get("message_id") or "")).lower() == root_key:
+                    root_idx = idx
+                    break
+        if root_idx is not None:
+            root_entry = ordered[root_idx]
+            rest = ordered[:root_idx] + ordered[root_idx + 1:]
             if limit == 1:
-                ordered = [ordered[0]]
+                chosen = [root_entry]
             else:
-                ordered = [ordered[0], *ordered[-(limit - 1):]]
-        items = [dict(item) for _ts, _uid, item in ordered]
+                chosen = [root_entry, *rest[-(limit - 1):]]
+        else:
+            if len(ordered) > limit:
+                chosen = [ordered[0]] if limit == 1 else [ordered[0], *ordered[-(limit - 1):]]
+            else:
+                chosen = ordered
+        items = [dict(item) for _ts, _uid, item in chosen]
         items[0]["is_thread_origin"] = True
         return items
     if len(ordered) > limit:
@@ -758,6 +773,7 @@ def fetch_thread_context(
     excl_mid = _normalize_mid(exclude_mid).lower()
     own_low = (own_mailbox or "").strip().lower()
     ref_list = _pin_root_refs(refs or [], max_refs=6)
+    root_mid = _normalize_mid(ref_list[0]).lower() if ref_list else ""
     entries_by_key: dict[str, tuple[float | None, int, dict]] = {}
 
     # Pass 1: exact HEADER Message-ID lookup across allowed folders.
@@ -864,7 +880,9 @@ def fetch_thread_context(
                 item["uid"] = uid
                 entries_by_key[dedupe_key] = (_parse_date_ts(msg_obj), uid, item)
 
-    return _finalize_chronological(list(entries_by_key.values()), max_messages, pin_root=True)
+    return _finalize_chronological(
+        list(entries_by_key.values()), max_messages, pin_root=True, root_mid=root_mid
+    )
 
 
 def fetch_sender_history(

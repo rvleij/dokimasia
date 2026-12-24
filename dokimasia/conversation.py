@@ -2209,6 +2209,8 @@ def record_thread_turn(
     has_external_links: bool = False,
     has_attachments: bool = False,
     origin_pretext_flags: Iterable[str] | None = None,
+    user_participated: bool | None = None,
+    extra_participants: Iterable[str] | None = None,
 ) -> None:
     """Fail-open upsert of a conversation turn into dokimasia.thread_state."""
     mb = (mailbox or "").strip().lower()
@@ -2217,13 +2219,23 @@ def record_thread_turn(
         return
 
     init_val = initiated_by if initiated_by in ("user_sent", "external", "unknown") else "external"
+    eff_user_part = (
+        bool(init_val == "user_sent")
+        if user_participated is None
+        else bool(user_participated or init_val == "user_sent")
+    )
     sk = (subject_key_text or "").strip().lower()
     addr_norm = (from_addr or "").strip().lower()
     rt_dom = _reg_domain(reply_to_domain)
     cc_clean = sorted({
         str(c).strip().lower() for c in (cc_addrs or ()) if c and str(c).strip()
     })[:MAX_ARRAY_ITEMS]
-    part_in = [p for p in ([addr_norm] + cc_clean) if p]
+    extra_clean = sorted({
+        str(p).strip().lower()
+        for p in (extra_participants or ())
+        if p and str(p).strip() and "@" in str(p)
+    })[:MAX_ARRAY_ITEMS]
+    part_in = [p for p in ([addr_norm] + extra_clean + cc_clean) if p]
     rt_in = [rt_dom] if rt_dom else []
     asks_in = (
         [str(k).strip().lower() for k, v in sorted(asks_for.items()) if v and str(k).strip()]
@@ -2245,16 +2257,30 @@ def record_thread_turn(
 
             cur.execute(
                 """SELECT COALESCE(BOOL_OR(attname = 'had_external_links'), FALSE),
-                          COALESCE(BOOL_OR(attname = 'origin_pretext_flags'), FALSE)
+                          COALESCE(BOOL_OR(attname = 'origin_pretext_flags'), FALSE),
+                          COALESCE(BOOL_OR(attname = 'user_participated'), FALSE),
+                          COALESCE(BOOL_OR(attname = 'first_turn_at'), FALSE)
                    FROM pg_catalog.pg_attribute
                    WHERE attrelid = to_regclass('dokimasia.thread_state')
-                     AND attname IN ('had_external_links', 'origin_pretext_flags')
+                     AND attname IN ('had_external_links', 'origin_pretext_flags',
+                                     'user_participated', 'first_turn_at')
                      AND NOT attisdropped"""
             )
-            col_flags = _row_values(cur.fetchone() or (False, False))
+            col_flags = _row_values(cur.fetchone() or (False, False, False, False))
             has_v2 = bool(col_flags[0]) if len(col_flags) >= 1 else False
             has_pretext = bool(col_flags[1]) if len(col_flags) >= 2 else False
-            if has_v2:
+            has_user_part = bool(col_flags[2]) if len(col_flags) >= 3 else False
+            has_first_turn = bool(col_flags[3]) if len(col_flags) >= 4 else False
+            if has_v2 and has_user_part:
+                cur.execute(
+                    """SELECT subject_key, initiated_by, participants, cc_addrs,
+                              reply_to_domains, last_asks, turn_count,
+                              had_external_links, had_attachments, user_participated
+                    FROM dokimasia.thread_state
+                    WHERE mailbox = %s AND thread_root_mid = %s""",
+                    (mb, root_mid),
+                )
+            elif has_v2:
                 cur.execute(
                     """SELECT subject_key, initiated_by, participants, cc_addrs,
                               reply_to_domains, last_asks, turn_count,
@@ -2273,11 +2299,13 @@ def record_thread_turn(
                 )
             existing = cur.fetchone()
             is_new_thread = existing is None
+            ex_user_part = False
             if existing:
                 vals = _row_values(existing)
                 (
                     ex_sk, ex_init, ex_parts, ex_cc, ex_rt, ex_asks, ex_turns,
                 ) = vals[:7]
+                ex_user_part = bool(vals[9]) if (has_v2 and has_user_part and len(vals) >= 10) else False
                 merged_sk = str(ex_sk or "") or sk
                 merged_init = str(ex_init) if ex_init in ("user_sent", "external") else init_val
                 merged_parts = _merge_bounded(ex_parts, part_in)
@@ -2285,7 +2313,38 @@ def record_thread_turn(
                 merged_rt = _merge_bounded(ex_rt, rt_in)
                 merged_asks = _merge_bounded(ex_asks, asks_in)
                 new_turns = int(ex_turns or 0) + 1
-                if has_v2:
+                merged_user_part = bool(ex_user_part or eff_user_part)
+                if has_v2 and has_user_part:
+                    ex_had_links = bool(vals[7]) if len(vals) > 7 else False
+                    ex_had_att = bool(vals[8]) if len(vals) > 8 else False
+                    cur.execute(
+                        """UPDATE dokimasia.thread_state
+                           SET subject_key = %s,
+                               initiated_by = %s,
+                               participants = %s,
+                               cc_addrs = %s,
+                               reply_to_domains = %s,
+                               last_asks = %s,
+                               turn_count = %s,
+                               had_external_links = %s,
+                               had_attachments = %s,
+                               last_cc_addrs = %s,
+                               user_participated = %s,
+                               prior_turn_gap_s = GREATEST(0.0, EXTRACT(EPOCH FROM (now() - last_turn_at))),
+                               last_turn_at = now(),
+                               updated_at = now()
+                           WHERE mailbox = %s AND thread_root_mid = %s""",
+                        (
+                            merged_sk, merged_init, merged_parts, merged_cc,
+                            merged_rt, merged_asks, new_turns,
+                            ex_had_links or has_ext,
+                            ex_had_att or has_att,
+                            cc_clean,
+                            merged_user_part,
+                            mb, root_mid,
+                        ),
+                    )
+                elif has_v2:
                     ex_had_links = bool(vals[7]) if len(vals) > 7 else False
                     ex_had_att = bool(vals[8]) if len(vals) > 8 else False
                     cur.execute(
@@ -2332,7 +2391,30 @@ def record_thread_turn(
                         ),
                     )
             else:
-                if has_v2 and has_pretext:
+                if has_v2 and has_pretext and has_user_part and has_first_turn:
+                    cur.execute(
+                        """INSERT INTO dokimasia.thread_state
+                               (mailbox, thread_root_mid, subject_key, initiated_by,
+                                participants, cc_addrs, reply_to_domains, last_asks,
+                                turn_count, had_external_links, had_attachments,
+                                last_cc_addrs, prior_turn_gap_s, origin_pretext_flags,
+                                user_participated, first_turn_at, last_turn_at, updated_at)
+                           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 1, %s, %s, %s, NULL, %s,
+                                   %s, now(), now(), now())""",
+                        (
+                            mb, root_mid, sk, init_val,
+                            _merge_bounded((), part_in),
+                            cc_clean,
+                            _merge_bounded((), rt_in),
+                            _merge_bounded((), asks_in),
+                            has_ext,
+                            has_att,
+                            cc_clean,
+                            pretext_in,
+                            eff_user_part,
+                        ),
+                    )
+                elif has_v2 and has_pretext:
                     cur.execute(
                         """INSERT INTO dokimasia.thread_state
                                (mailbox, thread_root_mid, subject_key, initiated_by,
@@ -2388,34 +2470,51 @@ def record_thread_turn(
                         ),
                     )
 
-            if is_new_thread and addr_norm and "@" in addr_norm and addr_norm != mb:
-                if _table_has_column(cur, "dokimasia.contact_identity_graph", "relationship_origin"):
-                    inferred_origin = (
-                        "user_initiated" if init_val == "user_sent"
-                        else "cold_inbound" if init_val == "external"
-                        else "unknown"
-                    )
-                    reg_dom = _reg_domain(addr_norm.rsplit("@", 1)[-1])
+            # Only threads where the mailbox owner actually participated may increment
+            # distinct_threads_n. Unsolicited inbound threads still record initial
+            # relationship_origin='cold_inbound' with distinct_threads_n=0 so an attacker
+            # cannot self-graduate to mature_two_way by sending extra ignored emails.
+            newly_participated = bool(eff_user_part and (is_new_thread or not ex_user_part))
+            if (is_new_thread or newly_participated) and _table_has_column(
+                cur, "dokimasia.contact_identity_graph", "relationship_origin"
+            ):
+                inferred_origin = (
+                    "user_initiated" if init_val == "user_sent"
+                    else "cold_inbound" if init_val == "external"
+                    else "unknown"
+                )
+                if newly_participated:
+                    targets = sorted({
+                        p for p in ([addr_norm] + extra_clean)
+                        if p and "@" in p and p != mb
+                    })
+                else:
+                    targets = [addr_norm] if (addr_norm and "@" in addr_norm and addr_norm != mb) else []
+                thr_inc = 1 if newly_participated else 0
+                for target_addr in targets:
+                    reg_dom = _reg_domain(target_addr.rsplit("@", 1)[-1])
                     cur.execute(
                         """INSERT INTO dokimasia.contact_identity_graph
                                (mailbox, addr, registrable_domain, in_n, out_n,
                                 first_seen, last_seen, maturity_tier,
                                 relationship_origin, distinct_threads_n, updated_at)
-                           VALUES (%s, %s, %s, %s, %s, now(), now(), %s, %s, 1, now())
+                           VALUES (%s, %s, %s, %s, %s, now(), now(), %s, %s, %s, now())
                            ON CONFLICT (mailbox, addr) DO UPDATE SET
                                relationship_origin = CASE
                                    WHEN dokimasia.contact_identity_graph.relationship_origin <> 'unknown'
                                    THEN dokimasia.contact_identity_graph.relationship_origin
                                    ELSE EXCLUDED.relationship_origin
                                END,
-                               distinct_threads_n = dokimasia.contact_identity_graph.distinct_threads_n + 1,
+                               distinct_threads_n = dokimasia.contact_identity_graph.distinct_threads_n + %s,
                                updated_at = now()""",
                         (
-                            mb, addr_norm, reg_dom,
+                            mb, target_addr, reg_dom,
                             0 if init_val == "user_sent" else 1,
                             1 if init_val == "user_sent" else 0,
                             "fresh_two_way" if init_val == "user_sent" else "inbound_only",
                             inferred_origin,
+                            thr_inc,
+                            thr_inc,
                         ),
                     )
             _safe_commit(store.db)
@@ -2507,27 +2606,37 @@ def refresh_contact_identity_graph(conn, *, mailbox: str | None = None) -> dict[
             if has_origin_cols:
                 cur.execute("SELECT to_regclass('dokimasia.thread_state') IS NOT NULL")
                 if _row_values(cur.fetchone())[0]:
+                    has_up = _table_has_column(cur, "dokimasia.thread_state", "user_participated")
+                    has_ft = _table_has_column(cur, "dokimasia.thread_state", "first_turn_at")
+                    cnt_expr = (
+                        "count(DISTINCT ts.thread_root_mid) FILTER (WHERE ts.user_participated)::int"
+                        if has_up else "count(DISTINCT ts.thread_root_mid)::int"
+                    )
+                    ord_expr = (
+                        "COALESCE(ts.first_turn_at, ts.last_turn_at)"
+                        if has_ft else "ts.last_turn_at"
+                    )
                     if mb_filter:
                         cur.execute(
-                            """SELECT lower(btrim(ts.mailbox)), lower(btrim(p.addr)),
-                                      count(DISTINCT ts.thread_root_mid)::int,
-                                      (array_agg(ts.initiated_by ORDER BY ts.last_turn_at ASC, ts.thread_root_mid ASC))[1]
-                                 FROM dokimasia.thread_state ts
-                                 CROSS JOIN LATERAL unnest(ts.participants) AS p(addr)
-                                WHERE lower(btrim(ts.mailbox)) = %s
-                                  AND p.addr IS NOT NULL AND btrim(p.addr) <> ''
-                                GROUP BY lower(btrim(ts.mailbox)), lower(btrim(p.addr))""",
+                            f"""SELECT lower(btrim(ts.mailbox)), lower(btrim(p.addr)),
+                                       {cnt_expr},
+                                       (array_agg(ts.initiated_by ORDER BY {ord_expr} ASC, ts.thread_root_mid ASC))[1]
+                                  FROM dokimasia.thread_state ts
+                                  CROSS JOIN LATERAL unnest(ts.participants) AS p(addr)
+                                 WHERE lower(btrim(ts.mailbox)) = %s
+                                   AND p.addr IS NOT NULL AND btrim(p.addr) <> ''
+                                 GROUP BY lower(btrim(ts.mailbox)), lower(btrim(p.addr))""",
                             (mb_filter,),
                         )
                     else:
                         cur.execute(
-                            """SELECT lower(btrim(ts.mailbox)), lower(btrim(p.addr)),
-                                      count(DISTINCT ts.thread_root_mid)::int,
-                                      (array_agg(ts.initiated_by ORDER BY ts.last_turn_at ASC, ts.thread_root_mid ASC))[1]
-                                 FROM dokimasia.thread_state ts
-                                 CROSS JOIN LATERAL unnest(ts.participants) AS p(addr)
-                                WHERE p.addr IS NOT NULL AND btrim(p.addr) <> ''
-                                GROUP BY lower(btrim(ts.mailbox)), lower(btrim(p.addr))"""
+                            f"""SELECT lower(btrim(ts.mailbox)), lower(btrim(p.addr)),
+                                       {cnt_expr},
+                                       (array_agg(ts.initiated_by ORDER BY {ord_expr} ASC, ts.thread_root_mid ASC))[1]
+                                  FROM dokimasia.thread_state ts
+                                  CROSS JOIN LATERAL unnest(ts.participants) AS p(addr)
+                                 WHERE p.addr IS NOT NULL AND btrim(p.addr) <> ''
+                                 GROUP BY lower(btrim(ts.mailbox)), lower(btrim(p.addr))"""
                         )
                     for trow in cur.fetchall():
                         t_mb, t_addr, t_cnt, t_init = _row_values(trow)

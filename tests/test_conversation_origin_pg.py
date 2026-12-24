@@ -153,6 +153,43 @@ class TurnOnePinningAndSolicitationTests(unittest.TestCase):
         self.assertIn("Hanover trade fair", items[0]["excerpt"])
         self.assertEqual(mids[-1], "<turn-7@thread.example>")
 
+    def test_fetch_thread_context_pins_root_mid_despite_forged_future_date(self):
+        # Attacker forges a future Date on Turn 1 (refs[0]) so naive Date sorting would drop or misplace it.
+        inbox: dict[int, bytes] = {}
+        refs: list[str] = []
+        for idx in range(1, 8):
+            mid = f"<forged-{idx}@thread.example>"
+            date_str = (
+                "Sun, 20 Dec 2025 10:00:00 +0000"
+                if idx == 1 else f"Mon, {idx:02d} Dec 2025 10:00:00 +0000"
+            )
+            inbox[idx] = _make_raw_mail(
+                from_addr="stranger@gmail.com",
+                to_addrs="user@mailbox.example",
+                date=date_str,
+                message_id=mid,
+                in_reply_to=refs[-1] if refs else "",
+                references=" ".join(refs),
+                body_plain="Original cold pretext turn 1" if idx == 1 else f"Later turn {idx}",
+            )
+            refs.append(mid)
+
+        conn = _StubIMAPConn({"INBOX": inbox, "Archive": {}, "Sent": {}})
+        box = _StubBox(conn)
+        items = imap_context.fetch_thread_context(
+            box,
+            refs=refs,
+            subject_key_text="nice meeting you at the trade fair",
+            exclude_mid="<forged-8@thread.example>",
+            own_mailbox="user@mailbox.example",
+            max_messages=5,
+        )
+        mids = [m["message_id"] for m in items]
+        self.assertEqual(len(mids), 5)
+        self.assertEqual(mids[0], "<forged-1@thread.example>")
+        self.assertTrue(items[0].get("is_thread_origin"))
+        self.assertIn("Original cold pretext", items[0]["excerpt"])
+
     def test_cold_inbound_user_reply_is_not_sent_solicitation_proof(self):
         # Turn 1: cold inbound from stranger. Turn 2: user replies. Turn 3: attacker pivots.
         turn1 = _make_raw_mail(
@@ -385,6 +422,32 @@ class SingleColdThreadMaturityAndContractTests(unittest.TestCase):
         self.assertEqual(res_blocked["outcome"], "keep_human")
         self.assertEqual(res_blocked["reason"], "unverified_or_changed_iban")
 
+        # Even if the LLM never called get_baselines_and_payments (no "baselines" in tool_evidence),
+        # identity_ctx passed by run_investigation() MUST still block freemail iban_verified_clear!
+        tool_ev_no_baselines = {
+            "sent_solicitation_proof": False,
+            "sent_solicitation_detail": {"verified": False, "user_initiated_thread": False, "user_replied_in_thread": True},
+            "tools_called": ["get_thread_history"],
+            "tool_outcomes": [{"tool": "get_thread_history", "status": "observed", "items": 2, "complete": True}],
+        }
+        res_blocked_via_ctx = investigator.verify_evidence_contract(
+            phase1_level=1,
+            phase1_verdict="review",
+            signals=sig,
+            verdict_obj=verdict,
+            payment=payment,
+            inv_result=inv_res,
+            tool_evidence=tool_ev_no_baselines,
+            relation={"in_n": 3, "out_n": 2, "in_junk": 0},
+            identity_ctx={
+                "maturity_tier": "fresh_two_way",
+                "relationship_origin": "cold_inbound",
+                "distinct_threads_n": 1,
+            },
+        )
+        self.assertEqual(res_blocked_via_ctx["outcome"], "keep_human")
+        self.assertEqual(res_blocked_via_ctx["reason"], "unverified_or_changed_iban")
+
         # User-initiated freemail thread (or 2+ distinct threads) still clears cleanly
         tool_ev_user_init = dict(tool_ev_single_cold)
         tool_ev_user_init["baselines"] = {
@@ -436,7 +499,7 @@ class ConversationOriginPgTests(DecisionFixture, unittest.TestCase):
         super().tearDown()
 
     def test_record_thread_turn_and_refresh_enforce_origin_and_distinct_threads(self):
-        # Turn 1 cold-inbound thread with pretext flag
+        # Turn 1 cold-inbound thread with pretext flag (unreplied -> distinct_threads_n=0)
         conv.record_thread_turn(
             self.store,
             self.mb,
@@ -449,22 +512,23 @@ class ConversationOriginPgTests(DecisionFixture, unittest.TestCase):
             initiated_by="external",
             origin_pretext_flags=["claimed_prior_encounter"],
         )
-        # Turn 2 in same thread must NOT increment distinct_threads_n or erase Turn-1 pretext flags
+        # User replies on Turn 2 -> thread becomes user_participated -> distinct_threads_n becomes 1!
         conv.record_thread_turn(
             self.store,
             self.mb,
-            message_id="<fair-t2@gmail.com>",
+            message_id="<user-reply-t2@example.com>",
             refs=["<fair-t1@gmail.com>"],
             subject_key_text="met you at the fair",
             from_addr="groomer@gmail.com",
             reply_to_domain="",
             cc_addrs=[],
             initiated_by="external",
+            user_participated=True,
         )
         pivot = conv.evaluate_thread_pivot(
             self.store,
             self.mb,
-            refs=["<fair-t1@gmail.com>", "<fair-t2@gmail.com>"],
+            refs=["<fair-t1@gmail.com>", "<user-reply-t2@example.com>"],
             subject_key_text="met you at the fair",
             from_addr="groomer@gmail.com",
             from_domain="gmail.com",
@@ -501,17 +565,44 @@ class ConversationOriginPgTests(DecisionFixture, unittest.TestCase):
         self.assertEqual(ctx["distinct_threads_n"], 1)
         self.assertEqual(ctx["maturity_tier"], "fresh_two_way")
 
-        # Now add a second distinct thread -> refreshes to mature_two_way
+        # Anti-bypass: attacker sends 2nd & 3rd unsolicited emails (empty refs, ignored by user).
+        # Unreplied cold threads MUST NOT increment distinct_threads_n or unlock mature_two_way!
+        for extra_idx in (2, 3):
+            conv.record_thread_turn(
+                self.store,
+                self.mb,
+                message_id=f"<unsolicited-{extra_idx}@gmail.com>",
+                refs=[],
+                subject_key_text=f"unsolicited ping {extra_idx}",
+                from_addr="groomer@gmail.com",
+                reply_to_domain="",
+                cc_addrs=[],
+                initiated_by="external",
+            )
+        conv.refresh_contact_identity_graph(self.conn, mailbox=self.mb)
+        ctx_bypass = conv.lookup_identity_context(
+            self.store,
+            self.mb,
+            from_addr="groomer@gmail.com",
+            display_name="Alex",
+            registrable_domain="gmail.com",
+        )
+        self.assertEqual(ctx_bypass["relationship_origin"], "cold_inbound")
+        self.assertEqual(ctx_bypass["distinct_threads_n"], 1)
+        self.assertEqual(ctx_bypass["maturity_tier"], "fresh_two_way")
+
+        # Only when the user actually participates in a 2nd distinct thread does it graduate!
         conv.record_thread_turn(
             self.store,
             self.mb,
-            message_id="<second-thread@gmail.com>",
-            refs=[],
-            subject_key_text="second topic",
+            message_id="<user-reply-second@example.com>",
+            refs=["<unsolicited-2@gmail.com>"],
+            subject_key_text="unsolicited ping 2",
             from_addr="groomer@gmail.com",
             reply_to_domain="",
             cc_addrs=[],
             initiated_by="external",
+            user_participated=True,
         )
         conv.refresh_contact_identity_graph(self.conn, mailbox=self.mb)
         ctx2 = conv.lookup_identity_context(

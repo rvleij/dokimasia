@@ -1138,51 +1138,111 @@ def _update_outbound_profiles(
     try:
         with db.cursor() as cur:
             if _table_exists(cur, "dokimasia.contact_identity_graph"):
+                has_origin = conversation._table_has_column(
+                    cur, "dokimasia.contact_identity_graph", "relationship_origin"
+                )
                 for ev in events:
                     sent_at = ev["sent_at"]
                     for addr in ev.get("recipients") or ():
                         reg_dom = _domain_of(addr)
-                        cur.execute(
-                            """INSERT INTO dokimasia.contact_identity_graph (
-                                   mailbox, addr, display_name_norm, registrable_domain,
-                                   in_n, out_n, first_seen, last_seen, maturity_tier, updated_at
-                               ) VALUES (%s, %s, '', %s, 0, 1, %s, %s, 'fresh_two_way', now())
-                               ON CONFLICT (mailbox, addr) DO UPDATE SET
-                                   registrable_domain = CASE
-                                       WHEN dokimasia.contact_identity_graph.registrable_domain = ''
-                                           THEN EXCLUDED.registrable_domain
-                                       ELSE dokimasia.contact_identity_graph.registrable_domain
-                                   END,
-                                   out_n = dokimasia.contact_identity_graph.out_n + 1,
-                                   first_seen = LEAST(
-                                       COALESCE(dokimasia.contact_identity_graph.first_seen, EXCLUDED.first_seen),
-                                       EXCLUDED.first_seen
-                                   ),
-                                   last_seen = GREATEST(
-                                       COALESCE(dokimasia.contact_identity_graph.last_seen, EXCLUDED.last_seen),
-                                       EXCLUDED.last_seen
-                                   ),
-                                   maturity_tier = CASE
-                                       WHEN COALESCE(dokimasia.contact_identity_graph.first_seen, EXCLUDED.first_seen)
-                                            <= (%s - make_interval(days => %s))
-                                        AND (dokimasia.contact_identity_graph.out_n + 1) >= %s
-                                        AND (dokimasia.contact_identity_graph.in_n + dokimasia.contact_identity_graph.out_n + 1) >= %s
-                                           THEN 'mature_two_way'
-                                       ELSE 'fresh_two_way'
-                                   END,
-                                   updated_at = now()""",
-                            (
-                                mb,
-                                addr,
-                                reg_dom,
-                                sent_at,
-                                sent_at,
-                                now_utc,
-                                conversation.MATURE_TWO_WAY_DAYS,
-                                conversation.MATURE_TWO_WAY_MIN_OUT,
-                                conversation.MATURE_TWO_WAY_MIN_TOTAL,
-                            ),
-                        )
+                        if has_origin:
+                            cur.execute(
+                                """INSERT INTO dokimasia.contact_identity_graph (
+                                       mailbox, addr, display_name_norm, registrable_domain,
+                                       in_n, out_n, first_seen, last_seen, maturity_tier,
+                                       relationship_origin, distinct_threads_n, updated_at
+                                   ) VALUES (%s, %s, '', %s, 0, 1, %s, %s, 'fresh_two_way',
+                                             'user_initiated', 0, now())
+                                   ON CONFLICT (mailbox, addr) DO UPDATE SET
+                                       registrable_domain = CASE
+                                           WHEN dokimasia.contact_identity_graph.registrable_domain = ''
+                                               THEN EXCLUDED.registrable_domain
+                                           ELSE dokimasia.contact_identity_graph.registrable_domain
+                                       END,
+                                       out_n = dokimasia.contact_identity_graph.out_n + 1,
+                                       first_seen = LEAST(
+                                           COALESCE(dokimasia.contact_identity_graph.first_seen, EXCLUDED.first_seen),
+                                           EXCLUDED.first_seen
+                                       ),
+                                       last_seen = GREATEST(
+                                           COALESCE(dokimasia.contact_identity_graph.last_seen, EXCLUDED.last_seen),
+                                           EXCLUDED.last_seen
+                                       ),
+                                       relationship_origin = CASE
+                                           WHEN dokimasia.contact_identity_graph.relationship_origin <> 'unknown'
+                                               THEN dokimasia.contact_identity_graph.relationship_origin
+                                           WHEN COALESCE(dokimasia.contact_identity_graph.in_n, 0) = 0
+                                               THEN 'user_initiated'
+                                           ELSE dokimasia.contact_identity_graph.relationship_origin
+                                       END,
+                                       maturity_tier = CASE
+                                           WHEN COALESCE(dokimasia.contact_identity_graph.first_seen, EXCLUDED.first_seen)
+                                                <= (%s - make_interval(days => %s))
+                                            AND (dokimasia.contact_identity_graph.out_n + 1) >= %s
+                                            AND (dokimasia.contact_identity_graph.in_n + dokimasia.contact_identity_graph.out_n + 1) >= %s
+                                            AND NOT (
+                                                dokimasia.contact_identity_graph.relationship_origin = 'cold_inbound'
+                                                AND dokimasia.contact_identity_graph.distinct_threads_n < %s
+                                            )
+                                               THEN 'mature_two_way'
+                                           ELSE 'fresh_two_way'
+                                       END,
+                                       updated_at = now()""",
+                                (
+                                    mb,
+                                    addr,
+                                    reg_dom,
+                                    sent_at,
+                                    sent_at,
+                                    now_utc,
+                                    conversation.MATURE_TWO_WAY_DAYS,
+                                    conversation.MATURE_TWO_WAY_MIN_OUT,
+                                    conversation.MATURE_TWO_WAY_MIN_TOTAL,
+                                    conversation.MATURE_COLD_INBOUND_MIN_THREADS,
+                                ),
+                            )
+                        else:
+                            cur.execute(
+                                """INSERT INTO dokimasia.contact_identity_graph (
+                                       mailbox, addr, display_name_norm, registrable_domain,
+                                       in_n, out_n, first_seen, last_seen, maturity_tier, updated_at
+                                   ) VALUES (%s, %s, '', %s, 0, 1, %s, %s, 'fresh_two_way', now())
+                                   ON CONFLICT (mailbox, addr) DO UPDATE SET
+                                       registrable_domain = CASE
+                                           WHEN dokimasia.contact_identity_graph.registrable_domain = ''
+                                               THEN EXCLUDED.registrable_domain
+                                           ELSE dokimasia.contact_identity_graph.registrable_domain
+                                       END,
+                                       out_n = dokimasia.contact_identity_graph.out_n + 1,
+                                       first_seen = LEAST(
+                                           COALESCE(dokimasia.contact_identity_graph.first_seen, EXCLUDED.first_seen),
+                                           EXCLUDED.first_seen
+                                       ),
+                                       last_seen = GREATEST(
+                                           COALESCE(dokimasia.contact_identity_graph.last_seen, EXCLUDED.last_seen),
+                                           EXCLUDED.last_seen
+                                       ),
+                                       maturity_tier = CASE
+                                           WHEN COALESCE(dokimasia.contact_identity_graph.first_seen, EXCLUDED.first_seen)
+                                                <= (%s - make_interval(days => %s))
+                                            AND (dokimasia.contact_identity_graph.out_n + 1) >= %s
+                                            AND (dokimasia.contact_identity_graph.in_n + dokimasia.contact_identity_graph.out_n + 1) >= %s
+                                               THEN 'mature_two_way'
+                                           ELSE 'fresh_two_way'
+                                       END,
+                                       updated_at = now()""",
+                                (
+                                    mb,
+                                    addr,
+                                    reg_dom,
+                                    sent_at,
+                                    sent_at,
+                                    now_utc,
+                                    conversation.MATURE_TWO_WAY_DAYS,
+                                    conversation.MATURE_TWO_WAY_MIN_OUT,
+                                    conversation.MATURE_TWO_WAY_MIN_TOTAL,
+                                ),
+                            )
         _safe_commit(db)
     except Exception as exc:
         _safe_rollback(db)
@@ -1193,6 +1253,7 @@ def _update_outbound_profiles(
         try:
             recipients = ev.get("recipients") or []
             primary_part = recipients[0] if recipients else mb
+            extra_parts = recipients[1:] if len(recipients) > 1 else []
             is_root = not ev.get("in_reply_to") and not ev.get("references_mids")
             conversation.record_thread_turn(
                 store,
@@ -1205,6 +1266,8 @@ def _update_outbound_profiles(
                 cc_addrs=ev.get("cc_addrs") or [],
                 asks_for={},
                 initiated_by="user_sent" if is_root else "external",
+                user_participated=True,
+                extra_participants=extra_parts,
             )
         except Exception as exc:
             log.debug("sent_watch thread_state update skipped (%s)", type(exc).__name__)
