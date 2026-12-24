@@ -131,6 +131,21 @@ DOKIMASIA_ATTACHMENT_EXTRACTION=1 docker compose --profile attachments up -d
 
 ---
 
+## Upgrading to `v2026.12.18` (Long-Tail Detection, Trust Provenance & Outbound Minimization)
+
+`v2026.12.18` upgrades smoothly from `v2026.12.17` with zero required configuration or secret changes:
+
+1. **Idempotent SQL migrations (`019`, `020`, `021`):**
+   - `migrate` automatically adds conversation origin/pretext tracking (`019-conversation-origin-and-provenance.sql`), folder-move provenance and once-per-delivery trust credit enforcement (`020-folder-move-provenance.sql`), and distinct `iban_observed_clear` outcome support (`021-iban-observed-outcome.sql`), preserving all least-privilege runtime DB role grants.
+   - Historical `iban_verified_clear` rows remain readable and filterable in the Portal alongside new `iban_observed_clear` pills.
+2. **Optional per-mailbox outbound minimization (`[mailbox_profile]`):**
+   - Raw unverified IBANs are now automatically replaced with opaque local handles (`iban_1`) in cloud Investigator prompts with no config changes needed.
+   - To additionally omit operator `role_description` or 90-day `measured_norms` from cloud LLM prompts on specific mailboxes, set `share_role_description = false` and/or `share_measured_norms = false` under `[mailbox_profile]` in `config/mailboxes/<name>.toml` (see `docs/privacy-and-outbound-data.md`).
+3. **Folder-move trust provenance:**
+   - Automated `INBOX -> Archive` moves (`< 15s` dwell or `>= 5` distinct-sender single-poll burst) are now recorded as `automated_suspect` (observation-only) rather than crediting `contact.in_n`; explicit Portal *"Legitimate / Trust"* decisions continue crediting immediately, and delayed adverse verdicts automatically revoke prior archive credit.
+
+---
+
 ## Automatic Updates (Opt-In)
 
 The `ops` scheduler can periodically inspect your configured container registry (`ghcr.io/rvleij` or `docker.io/rvleij`) for new releases or `main` builds and either notify the operator (`mode = "notify_only"`, default) or automatically apply updates via a short-lived detached updater container (`mode = "apply"`).
