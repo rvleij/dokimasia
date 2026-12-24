@@ -186,7 +186,7 @@ def extract_infra(msg, facts: dict | None = None) -> dict[str, str]:
     """Extract normalized DKIM signing domain/selector and external relay domain from headers."""
     dkim_dom = ""
     dkim_sel = ""
-    for hdr in (msg.get_all("DKIM-Signature") or []) + (msg.get_all("Authentication-Results") or []):
+    for hdr in msg.get_all("DKIM-Signature") or []:
         s = str(hdr)
         if not dkim_dom:
             m = DKIM_D_RE.search(s)
@@ -198,6 +198,31 @@ def extract_infra(msg, facts: dict | None = None) -> dict[str, str]:
                 dkim_sel = ms.group(1).lower()[:63]
         if dkim_dom and dkim_sel:
             break
+    if not (dkim_dom and dkim_sel):
+        for hdr in msg.get_all("Authentication-Results") or []:
+            body = features._split_ar_body(str(hdr))
+            if not body:
+                continue
+            for clause in features.parse_ar_clauses(body):
+                if clause.method != "dkim":
+                    continue
+                if not dkim_dom:
+                    d_vals = clause.values("header.d")
+                    if len(d_vals) == 1:
+                        cand = features._extract_ar_domain(d_vals[0], allow_address=False)
+                        if (cand and len(cand) <= 253 and "." in cand and ".." not in cand
+                                and features._DKIM_DOMAIN_RE.fullmatch(cand)):
+                            dkim_dom = cand
+                if not dkim_sel:
+                    s_vals = clause.values("header.s")
+                    if len(s_vals) == 1:
+                        cand_s = features._clean_ar_token(s_vals[0]).lower()
+                        if cand_s and re.fullmatch(r"[a-z0-9._-]{1,63}", cand_s):
+                            dkim_sel = cand_s
+                if dkim_dom and dkim_sel:
+                    break
+            if dkim_dom and dkim_sel:
+                break
 
     relay_dom = ""
     received = msg.get_all("Received") or []

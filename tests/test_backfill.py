@@ -195,6 +195,21 @@ class BackfillUnitTests(unittest.TestCase):
             backfill.should_skip_inbound(msg_df, authserv_id=""),
             (True, "dmarc_fail"),
         )
+        quoted_fail = features.parse_message(_make_raw_mail(
+            from_hdr="Spoof <spoof@partner.example>",
+            auth_results='strato.com; dmarc/1=fail header.from="partner.example"',
+        ))
+        self.assertEqual(backfill.should_skip_inbound(quoted_fail, authserv_id=""), (True, "dmarc_fail"))
+        for benign_ar in (
+            'mx.example.org; spf=pass smtp.mailfrom="; dmarc=fail"',
+            'mx.example.org (comment; dmarc=fail); dmarc=pass header.from="partner.example"',
+        ):
+            with self.subTest(benign_ar=benign_ar):
+                msg_ok = features.parse_message(_make_raw_mail(
+                    from_hdr="Partner <info@partner.example>",
+                    auth_results=benign_ar,
+                ))
+                self.assertEqual(backfill.should_skip_inbound(msg_ok, authserv_id=""), (False, ""))
 
         # Rspamd >= 8.0 skipped; 7.99 allowed
         spam_raw = _make_raw_mail(
