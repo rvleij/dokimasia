@@ -299,6 +299,7 @@ def build_job_payload(
         "reasons": list(getattr(verdict, "reasons", ()) or ())[:5],
         "asks_for": dict(getattr(verdict, "asks_for", None) or {}),
         "novelty_only": bool(getattr(verdict, "novelty_only", False)),
+        "claimed_prior_encounter": bool(getattr(verdict, "claimed_prior_encounter", False)),
         "shape_requests_complete": bool(getattr(verdict, "shape_requests_complete", False)),
         "claimed_org": str(getattr(verdict, "claimed_org", "") or "")[:120],
         "sender_brand_fit": str(getattr(verdict, "sender_brand_fit", "unknown") or "unknown"),
@@ -424,6 +425,7 @@ def _rehydrate_verdict(raw: dict | None) -> Verdict:
         asks_for=dict(v.get("asks_for") or {}),
         bill=v.get("bill") if isinstance(v.get("bill"), dict) else None,
         novelty_only=bool(v.get("novelty_only")),
+        claimed_prior_encounter=bool(v.get("claimed_prior_encounter")),
         shape_requests_complete=v.get("shape_requests_complete") is True,
         claimed_org=str(v.get("claimed_org") or ""),
         sender_brand_fit=str(v.get("sender_brand_fit") or "unknown"),
@@ -2118,6 +2120,7 @@ def _commit_deferred_thread_turn(store, mailbox: str, uidvalidity: int, uid: int
             initiated_by=str(snap.get("initiated_by") or "external"),
             has_external_links=bool(snap.get("has_external_links")),
             has_attachments=bool(snap.get("has_attachments")),
+            origin_pretext_flags=list(snap.get("origin_pretext_flags") or ()),
         )
         return True
     except Exception:

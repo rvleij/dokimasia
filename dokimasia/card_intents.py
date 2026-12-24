@@ -953,6 +953,7 @@ def _apply_valid_approval_learning(conn, row: dict, *, outcome: str = "applied")
                     initiated_by=str(turn_snap.get("initiated_by") or "external"),
                     has_external_links=bool(turn_snap.get("has_external_links")),
                     has_attachments=bool(turn_snap.get("has_attachments")),
+                    origin_pretext_flags=list(turn_snap.get("origin_pretext_flags") or ()),
                 )
                 did_any = True
 

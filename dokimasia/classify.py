@@ -99,6 +99,7 @@ Antwoord met exact één JSON-object, zonder toelichting, volgens dit schema:
  "confidence":0.0-1.0,
  "category":"bill|bank|government|recruiter|personal|correspondence|work|order|notification|newsletter|other",
  "novelty_only":false,
+ "claimed_prior_encounter":false,
  "claimed_org":"",
  "sender_brand_fit":"matches|intermediary|mismatch|unknown",
  "payment_kind":"none|autopay_or_prepaid|routine_invoice|manual_payment_request",
@@ -170,12 +171,17 @@ Beoordeel op bewijs:
   mail"), vraagt eerst om iets te bevestigen of in te loggen, of eist betaling zonder factuur, bedrag
   of onderbouwing. Een gewone periodieke tegoed-, abonnements- of factuurmail met geslaagde
   authenticatie, met een bedrag, een IBAN en een omschrijving, is dat niet.
-- `paid_service` staat los van `payment` en gaat over een **aanprijzing van een betaalde dienst**:
-  iemand biedt aan iets te doen tegen betaling, beveelt zo'n dienst aan, of noemt een tarief of
-  vergoeding ("documentation specialist", "tegen een vergoeding", "per uur", "kosten: € …"). Ook zonder
-  IBAN, factuur of concrete betaalopdracht is dat een concrete vraag om geld uit te geven. Het is
-  géén betaalverzoek in de zin hierboven en verandert het verdict niet automatisch; zet het veld aan
-  en benoem de dienst in `reasons`, zodat de reviewer het kan wegen.
+- `paid_service` staat los van `payment` en gaat over een **aanprijzing of zachte/voorwaardelijke aanbieding van een betaalde dienst**:
+  iemand biedt aan iets te doen tegen betaling, biedt aan te helpen met bijvoorbeeld je CV, carrière,
+  financiën of documentatie via een betaalde dienst/specialist, beveelt zo'n dienst aan, of noemt een
+  tarief of vergoeding ("documentation specialist", "tegen een vergoeding", "per uur", "kosten: € …").
+  Ook zonder IBAN, factuur of concrete betaalopdracht is dat een concrete vraag om geld uit te geven.
+  Het is géén betaalverzoek in de zin hierboven en verandert het verdict niet automatisch; zet het veld
+  aan en benoem de dienst in `reasons`, zodat de reviewer het kan wegen.
+- `claimed_prior_encounter`: zet op `true` als de mail een eerdere offline of sociale ontmoeting of
+  wederzijdse introductie claimt ("we hebben elkaar ontmoet op de beurs/congres", "leuk je te spreken
+  bij …", "een gezamenlijke kennis gaf mij jouw e-mailadres"). Dit is puur context en maakt een
+  verder onschuldige begroeting op zichzelf NOOIT "review" of "suspicious".
 - `claimed_org`: de organisatie of het bedrijf waarvoor de afzender claimt te handelen (leeg laten als
   er geen organisatie wordt geclaimd).
 - `sender_brand_fit`: beoordeel of het afzenderdomein past bij de geclaimde organisatie of het merk:
@@ -185,8 +191,9 @@ Beoordeel op bewijs:
   reisbureau); `mismatch` uitsluitend als de mail expliciet een bekende organisatie claimt of imiteert
   vanaf een ongerelateerd domein zonder geloofwaardige tussenpersoon-relatie; kies bij enige twijfel
   altijd `unknown` (gok nooit `mismatch`).
-- `third_party_referral`: zet op `true` als de mail een externe specialist, coach of betaalde derde
-  partij aanbeveelt (zoals een externe CV-/documentatiespecialist of registratiedienst).
+- `third_party_referral`: zet op `true` als de mail een externe specialist, coach, adviseur of betaalde
+  derde partij aanbeveelt of aanbiedt om je te introduceren (ook zachte/voorwaardelijke voorstellen
+  zoals "ik ken iemand die kan helpen met je CV / financiën / carrière, zal ik jullie koppelen?").
 - `off_channel`: zet op `true` als de mail aandringt op overstappen naar WhatsApp, Telegram, Signal,
   privételefoon of een ander kanaal buiten e-mail.
 - Lege of ontbrekende persoonsvelden (aanhef, tegoed, bedrag, datum, lidnummer) zijn een fout in het
@@ -210,6 +217,7 @@ Reply with exactly one JSON object, with no extra commentary, matching this sche
  "confidence":0.0-1.0,
  "category":"bill|bank|government|recruiter|personal|correspondence|work|order|notification|newsletter|other",
  "novelty_only":false,
+ "claimed_prior_encounter":false,
  "claimed_org":"",
  "sender_brand_fit":"matches|intermediary|mismatch|unknown",
  "payment_kind":"none|autopay_or_prepaid|routine_invoice|manual_payment_request",
@@ -268,9 +276,14 @@ Judge on evidence:
   account, applying urgency/pressure ("hours", "do not reply by email"), asking to log in or confirm
   first, or demanding payment without an invoice, amount, or basis. Ordinary recurring subscription or
   invoice mail with passing authentication, amount, account, and description is not unexpected.
-- `paid_service` is separate from `payment` and covers promoting a paid service (offering a paid
-  service, recommending a paid specialist, or quoting a fee/hourly rate). Even without an IBAN or
+- `paid_service` is separate from `payment` and covers promoting or softly/conditionally offering a
+  paid service (offering help with a CV/career/finances/documentation via a paid service or
+  specialist, recommending a paid specialist, or quoting a fee/hourly rate). Even without an IBAN or
   invoice, set `paid_service` true and mention it in `reasons`.
+- `claimed_prior_encounter`: set to `true` when the email claims a prior offline or social encounter
+  or mutual introduction ("we met at the fair/conference", "great seeing you at ...", "a mutual
+  friend gave me your email"). This is context only and must NEVER turn an otherwise benign greeting
+  into "review" or "suspicious" on its own.
 - `claimed_org`: the organization or company the sender claims to represent (empty if none).
 - `sender_brand_fit`: evaluate whether the sender domain plausibly fits the claimed organization or
   brand: `matches` when the domain belongs to that organization (including official sister or country
@@ -279,8 +292,9 @@ Judge on evidence:
   `mismatch` only when the mail explicitly claims or impersonates a known organization from an unrelated
   domain without a plausible intermediary relationship; when uncertain, always choose `unknown` (never
   guess `mismatch`).
-- `third_party_referral`: true if the mail recommends an external specialist, coach, or paid third
-  party (such as a resume/documentation specialist or registration service).
+- `third_party_referral`: true if the mail recommends or offers to introduce an external specialist,
+  coach, advisor, or paid third party (including soft/conditional offers such as "I know someone who
+  can help improve your CV / finances / career, happy to connect you").
 - `off_channel`: true if the mail pushes moving to WhatsApp, Telegram, Signal, personal phone, or
   another channel outside email.
 - Empty or missing template fields (greeting, balance, date, member number) are a sender template
@@ -440,6 +454,7 @@ class Verdict:
     tokens_out: int = 0
     latency_ms: int = 0
     novelty_only: bool = False
+    claimed_prior_encounter: bool = False
     shape_requests_complete: bool = False
     claimed_org: str = ""
     sender_brand_fit: str = "unknown"
@@ -1035,6 +1050,10 @@ def parse_response(text: str, *, strict: bool = False) -> Verdict:
     if raw_nov is not None and type(raw_nov) is not bool:
         raise InvalidModelResponse("invalid novelty flag")
     v.novelty_only = raw_nov is True
+    raw_enc = obj.get("claimed_prior_encounter", False)
+    if raw_enc is not None and type(raw_enc) is not bool:
+        raise InvalidModelResponse("invalid prior encounter flag")
+    v.claimed_prior_encounter = raw_enc is True
     v.claimed_org = response_text(obj.get("claimed_org"), 80)
     bfit = response_text(obj.get("sender_brand_fit"), 32).lower()
     v.sender_brand_fit = bfit if bfit in BRAND_FIT_VALUES else "unknown"

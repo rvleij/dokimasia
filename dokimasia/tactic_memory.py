@@ -460,3 +460,182 @@ def lookup_tactics(dsn: str | None, mailbox: str, query_text: str, *,
         return []
     finally:
         _LIVE_GATE.release()
+
+
+_OFFLINE_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9_-]{2,31}")
+_OFFLINE_STOPWORDS: frozenset[str] = frozenset({
+    "the", "and", "for", "with", "from", "that", "this", "your", "have", "are", "was", "not",
+    "een", "het", "van", "voor", "met", "dat", "dit", "niet", "zijn", "naar", "over", "maar",
+    "der", "die", "das", "und", "mit", "von", "fur", "ein", "eine", "nicht", "mail", "email",
+})
+
+
+def _offline_tokens(text: str) -> set[str]:
+    clean = sanitize_tactic_text(text, max_chars=MAX_SUMMARY_CHARS).lower()
+    return {
+        tok for tok in _OFFLINE_TOKEN_RE.findall(clean)
+        if tok not in _OFFLINE_STOPWORDS
+    }
+
+
+def _match_offline_score(
+    query_tokens: set[str],
+    query_tags: set[str],
+    summary: str,
+    item_tags: list[str] | tuple[str, ...],
+) -> float:
+    norm_item_tags = {str(t).strip().lower() for t in (item_tags or ()) if str(t).strip()}
+    item_tokens = _offline_tokens(summary) | norm_item_tags
+    tag_overlap = len(query_tags & norm_item_tags)
+    tok_overlap = len(query_tokens & item_tokens)
+    if tag_overlap == 0 and tok_overlap == 0:
+        return 0.0
+    denom = max(1, len(query_tokens | query_tags))
+    score = (2.0 * tag_overlap + 1.0 * tok_overlap) / float(denom + 2)
+    return round(min(1.0, score), 4)
+
+
+def search_offline_tactics(
+    conn_or_cur,
+    mailbox: str,
+    query_text: str,
+    *,
+    tags: list[str] | tuple[str, ...] = (),
+    limit: int = 4,
+) -> list[dict]:
+    """Strictly offline local-PG + declarative community tactic pack matching (ZERO network calls).
+
+    Safe to run after private mailbox context has been read because it performs no HTTP
+    requests and returns only PII-stripped summaries scoped to `mailbox` + curated public packs.
+    """
+    box = (mailbox or "").strip().lower()
+    cap = max(1, min(10, int(limit or 4)))
+    q_tokens = _offline_tokens(query_text)
+    q_tags = {
+        re.sub(r"[^a-z0-9_-]+", "", str(t).strip().lower())[:32]
+        for t in (tags or ())
+        if str(t).strip()
+    } - {""}
+    if not q_tokens and not q_tags:
+        return []
+
+    candidates: list[dict] = []
+
+    # 1. Local PostgreSQL mailbox-scoped tactic_memory + curated public_tactic_memory (zero HTTP).
+    if conn_or_cur is not None:
+        cur = None
+        close_cur = False
+        try:
+            if hasattr(conn_or_cur, "cursor"):
+                cur = conn_or_cur.cursor()
+                close_cur = True
+            elif hasattr(conn_or_cur, "execute"):
+                cur = conn_or_cur
+            if cur is not None:
+                if box:
+                    cur.execute("SELECT to_regclass('dokimasia.tactic_memory') IS NOT NULL")
+                    row = cur.fetchone()
+                    has_tm = bool(row[0] if not isinstance(row, dict) else next(iter(row.values()), False))
+                    if has_tm:
+                        cur.execute(
+                            """SELECT id, label, source_kind, tactic_summary, tags
+                            FROM dokimasia.tactic_memory
+                            WHERE mailbox = %s AND active
+                            ORDER BY updated_at DESC, id DESC
+                            LIMIT 100""",
+                            (box,),
+                        )
+                        for r in cur.fetchall() or ():
+                            vals = (
+                                (r["id"], r["label"], r["source_kind"], r["tactic_summary"], r["tags"])
+                                if isinstance(r, dict) else r
+                            )
+                            summary = sanitize_tactic_text(str(vals[3] or ""))
+                            item_tags = [str(t) for t in (vals[4] or ()) if str(t).strip()]
+                            score = _match_offline_score(q_tokens, q_tags, summary, item_tags)
+                            if score > 0.0:
+                                candidates.append({
+                                    "id": int(vals[0]),
+                                    "label": str(vals[1]),
+                                    "source_kind": str(vals[2]),
+                                    "tactic_summary": summary,
+                                    "tags": item_tags[:8],
+                                    "similarity": score,
+                                    "public": False,
+                                    "match_mode": "offline",
+                                })
+                cur.execute("SELECT to_regclass('dokimasia.public_tactic_memory') IS NOT NULL")
+                row = cur.fetchone()
+                has_pub = bool(row[0] if not isinstance(row, dict) else next(iter(row.values()), False))
+                if has_pub:
+                    cur.execute(
+                        """SELECT id, tactic_key, category, tactic_summary, tags
+                        FROM dokimasia.public_tactic_memory
+                        WHERE active
+                        ORDER BY updated_at DESC, id DESC
+                        LIMIT 100"""
+                    )
+                    for r in cur.fetchall() or ():
+                        vals = (
+                            (r["id"], r["tactic_key"], r["category"], r["tactic_summary"], r["tags"])
+                            if isinstance(r, dict) else r
+                        )
+                        summary = sanitize_tactic_text(str(vals[3] or ""))
+                        item_tags = [str(t) for t in (vals[4] or ()) if str(t).strip()]
+                        score = _match_offline_score(q_tokens, q_tags, summary, item_tags)
+                        if score > 0.0:
+                            candidates.append({
+                                "id": int(vals[0]),
+                                "tactic_key": str(vals[1]),
+                                "category": str(vals[2]),
+                                "label": "scam",
+                                "source_kind": "public_playbook",
+                                "tactic_summary": summary,
+                                "tags": item_tags[:8],
+                                "similarity": score,
+                                "public": True,
+                                "match_mode": "offline",
+                            })
+        except Exception as exc:
+            log.debug("offline tactic DB search unavailable: %s", type(exc).__name__)
+        finally:
+            if close_cur and cur is not None:
+                try:
+                    cur.close()
+                except Exception:
+                    pass
+
+    # 2. Local declarative community tactic pack (always available offline, zero DB/HTTP needed).
+    try:
+        from . import detection_packs
+        for rule in detection_packs.load_tactic_packs(("tactics_community",)):
+            desc = sanitize_tactic_text(str(rule.get("description") or ""))
+            rule_tags = [
+                str(rule.get("id") or ""),
+                str(rule.get("category") or ""),
+                *(str(a) for a in (rule.get("required_asks") or ())),
+            ]
+            rule_text = " ".join([
+                desc,
+                " ".join(str(p) for p in (rule.get("subject_any") or ())[:6]),
+                " ".join(str(p) for p in (rule.get("body_any") or ())[:6]),
+            ])
+            score = _match_offline_score(q_tokens, q_tags, rule_text, rule_tags)
+            if score > 0.0:
+                candidates.append({
+                    "tactic_key": str(rule.get("id") or ""),
+                    "category": str(rule.get("category") or "scam"),
+                    "label": "scam",
+                    "source_kind": "community_pack",
+                    "tactic_summary": desc,
+                    "tags": [t for t in rule_tags if t][:8],
+                    "similarity": score,
+                    "public": True,
+                    "match_mode": "offline",
+                })
+    except Exception as exc:
+        log.debug("offline community tactic pack lookup unavailable: %s", type(exc).__name__)
+
+    candidates.sort(key=lambda m: (-float(m.get("similarity") or 0.0), bool(m.get("public")), str(m.get("tactic_key") or m.get("id") or "")))
+    return candidates[:cap]
+
