@@ -79,6 +79,7 @@ services:
       PGPORT: "5432"
       PGDATABASE: ${PGDATABASE:-dokimasia}
       PGUSER: ${PGUSER:-dokimasia}
+      DOKIMASIA_COMPOSE_SCHEMA: "2"
       DOKIMASIA_MIGRATE_COMMIT: ${DOKIMASIA_IMAGE_TAG:-v2026.12.19.1}
     entrypoint: ["python", "-m", "dokimasia.migrate"]
     networks:
@@ -90,6 +91,7 @@ services:
       - dokimasia_worker_state:/state
       - dokimasia_ops_state:/state-ops
       - dokimasia_watchdog_state:/state-watchdog
+      - dokimasia_admin_pub:/admin-pub
     depends_on:
       postgres:
         condition: service_healthy
@@ -172,6 +174,7 @@ services:
       DOKIMASIA_OPS_STATE: /state-ops
       DOKIMASIA_WATCH_RUN: /state-ops/deploy
       DOKIMASIA_STATE_DIR: /state
+      DOKIMASIA_ADMIN_PUB_DIR: /admin-pub
       DOKIMASIA_OPS_PGHOST: postgres
       DOKIMASIA_OPS_PGPORT: "5432"
       DOKIMASIA_OPS_PGDATABASE: ${PGDATABASE:-dokimasia}
@@ -191,6 +194,12 @@ services:
       - type: volume
         source: dokimasia_ops_state
         target: /state-ops
+        volume:
+          nocopy: true
+      - type: volume
+        source: dokimasia_admin_pub
+        target: /admin-pub
+        read_only: true
         volume:
           nocopy: true
     depends_on:
@@ -238,6 +247,7 @@ services:
       DOKIMASIA_STATE_DIR: /state
       DOKIMASIA_OPS_STATE: /state-ops
       DOKIMASIA_WATCHDOG_STATE: /state-watchdog
+      DOKIMASIA_ADMIN_PUB_DIR: /admin-pub
       DOKIMASIA_CARDS_PGHOST: postgres
       DOKIMASIA_CARDS_PGPORT: "5432"
       DOKIMASIA_CARDS_PGDATABASE: ${PGDATABASE:-dokimasia}
@@ -271,6 +281,12 @@ services:
       - type: volume
         source: dokimasia_watchdog_state
         target: /state-watchdog
+        read_only: true
+        volume:
+          nocopy: true
+      - type: volume
+        source: dokimasia_admin_pub
+        target: /admin-pub
         read_only: true
         volume:
           nocopy: true
@@ -345,11 +361,68 @@ services:
   # -------------------------------------------------------------------------
   # Optional operator monitoring & attestation (--profile operator)
   # -------------------------------------------------------------------------
-  watchdog:
+  admin:
     profiles: ["operator"]
+    # Unified Compose-managed administrator: sole container holding `/var/run/docker.sock`
+    # (host-root equivalent), ZERO mail/LLM/DB/portal/notify secrets.
+    # Under `--profile operator` alone, `DOKIMASIA_ADMIN_APPLY_OVERLAY=0` keeps updates
+    # strictly disabled (read-only snapshots only). Layering `deploy/compose.auto-update.yaml`
+    # resets `profiles` and sets `DOKIMASIA_ADMIN_APPLY_OVERLAY=1`.
     image: ${DOKIMASIA_OPERATOR_IMAGE:-ghcr.io/rvleij/dokimasia-attested:${DOKIMASIA_IMAGE_TAG:-latest}}
     group_add:
       - "${DOCKER_GID:-989}"
+    environment:
+      DOKIMASIA_ADMIN_APPLY_OVERLAY: "0"
+      DOKIMASIA_COMPOSE_SCHEMA: "2"
+      DOKIMASIA_INSTANCE_CONFIG: /config/instance.toml
+      DOKIMASIA_ADMIN_PRIVATE_DIR: /admin-private
+      DOKIMASIA_ADMIN_PUB_DIR: /admin-pub
+      DOKIMASIA_ADMIN_BACKUPS_DIR: /admin-backups
+      TZ: ${TZ:-UTC}
+    networks:
+      - worker_egress
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - dokimasia_admin_private:/admin-private
+      - type: volume
+        source: dokimasia_admin_pub
+        target: /admin-pub
+        volume:
+          nocopy: true
+      - dokimasia_admin_backups:/admin-backups
+      - ${DOKIMASIA_CONFIG_DIR:-./config}/instance.toml:/config/instance.toml:ro
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    entrypoint: ["python", "-m", "dokimasia.admin_controller"]
+    healthcheck:
+      test: ["CMD", "python", "-m", "dokimasia.admin_controller", "--healthcheck"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 45s
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    pids_limit: 128
+    mem_limit: 512m
+    memswap_limit: 512m
+    ulimits:
+      core: 0
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    restart: unless-stopped
+
+  watchdog:
+    profiles: ["operator"]
+    image: ${DOKIMASIA_OPERATOR_IMAGE:-ghcr.io/rvleij/dokimasia-attested:${DOKIMASIA_IMAGE_TAG:-latest}}
     env_file:
       - ./deploy/env/watchdog
       - path: ${DOKIMASIA_CONFIG_DIR:-./config}/.service-env/watchdog
@@ -359,6 +432,7 @@ services:
       DOKIMASIA_WATCHDOG_STATE: /state-watchdog
       DOKIMASIA_OPS_STATE: /state-ops
       DOKIMASIA_STATE_DIR: /state
+      DOKIMASIA_ADMIN_PUB_DIR: /admin-pub
       DOKIMASIA_MONITOR_PGHOST: postgres
       DOKIMASIA_MONITOR_PGPORT: "5432"
       DOKIMASIA_MONITOR_PGDATABASE: ${PGDATABASE:-dokimasia}
@@ -367,8 +441,6 @@ services:
       - db_worker_net
       - worker_egress
     volumes:
-      # Docker socket is root-equivalent even when mounted :ro; opt-in only.
-      - /var/run/docker.sock:/var/run/docker.sock:ro
       - ${DOKIMASIA_CONFIG_DIR:-./config}:/config:ro
       - type: volume
         source: dokimasia_worker_state
@@ -385,6 +457,12 @@ services:
       - type: volume
         source: dokimasia_watchdog_state
         target: /state-watchdog
+        volume:
+          nocopy: true
+      - type: volume
+        source: dokimasia_admin_pub
+        target: /admin-pub
+        read_only: true
         volume:
           nocopy: true
     depends_on:
@@ -421,8 +499,6 @@ services:
   status:
     profiles: ["operator"]
     image: ${DOKIMASIA_OPERATOR_IMAGE:-ghcr.io/rvleij/dokimasia-attested:${DOKIMASIA_IMAGE_TAG:-latest}}
-    group_add:
-      - "${DOCKER_GID:-989}"
     env_file:
       - ./deploy/env/status
     environment:
@@ -430,6 +506,7 @@ services:
       DOKIMASIA_WATCHDOG_STATE: /state-watchdog
       DOKIMASIA_OPS_STATE: /state-ops
       DOKIMASIA_STATE_DIR: /state
+      DOKIMASIA_ADMIN_PUB_DIR: /admin-pub
       # Always listen on container port 8794 even when host port DOKIMASIA_STATUS_PORT is customized.
       DOKIMASIA_STATUS_PORT: "8794"
     ports:
@@ -437,7 +514,6 @@ services:
     networks:
       - status_net
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
       - ${DOKIMASIA_CONFIG_DIR:-./config}:/config:ro
       - type: volume
         source: dokimasia_worker_state
@@ -454,6 +530,12 @@ services:
       - type: volume
         source: dokimasia_watchdog_state
         target: /state-watchdog
+        read_only: true
+        volume:
+          nocopy: true
+      - type: volume
+        source: dokimasia_admin_pub
+        target: /admin-pub
         read_only: true
         volume:
           nocopy: true
@@ -497,7 +579,7 @@ networks:
     internal: true
   # Dedicated bridge for portal published port (compatible with remote Traefik/proxies).
   portal_ingress:
-  # Outbound IMAP/LLM/intel/notification egress for worker, ops, and watchdog.
+  # Outbound IMAP/LLM/intel/notification egress for worker, ops, watchdog, and admin.
   worker_egress:
 
 volumes:
@@ -505,6 +587,9 @@ volumes:
   dokimasia_worker_state:
   dokimasia_ops_state:
   dokimasia_watchdog_state:
+  dokimasia_admin_private:
+  dokimasia_admin_pub:
+  dokimasia_admin_backups:
   attachment-channel:
     driver: local
     driver_opts:

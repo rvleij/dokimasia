@@ -95,17 +95,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
             AUTO_UPDATE_DEGRADED_STATUSES,
             collect_docker_stack,
             is_container_ok,
+            read_admin_fleet_snapshot,
             read_auto_update_status,
             read_local_deployment_summary,
         )
         from dokimasia.integrity import read_report
         integ = read_report()
-        try:
-            containers = collect_docker_stack(integrity_report=integ)
-            docker_ok = True
-        except Exception:
-            containers = []
-            docker_ok = False
+        admin_snapshot_stale = False
+        admin_snapshot_reason = None
+        use_admin_pub = bool(os.environ.get('DOKIMASIA_ADMIN_PUB_DIR', '').strip()) or not Path('/var/run/docker.sock').exists()
+        if use_admin_pub:
+            containers, docker_ok, admin_snapshot_stale, admin_snapshot_reason = read_admin_fleet_snapshot(
+                integrity_report=integ
+            )
+        else:
+            try:
+                containers = collect_docker_stack(integrity_report=integ)
+                docker_ok = True
+            except Exception:
+                containers = []
+                docker_ok = False
         mailboxes = _mailboxes()
         with ThreadPoolExecutor(max_workers=max(1, len(mailboxes))) as pool:
             mb_results = dict(zip(mailboxes, pool.map(check_mailbox, mailboxes)))
@@ -123,11 +132,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         }
         auto_update = read_auto_update_status()
         payload = {
-            'ok': bool(docker_ok and all_containers_ok and all_mb_ok
+            'ok': bool(docker_ok and not admin_snapshot_stale and all_containers_ok and all_mb_ok
                        and (auto_update or {}).get('status') not in AUTO_UPDATE_DEGRADED_STATUSES),
             'version': mg_version,
             'checked_at': int(time.time()),
             'docker_available': docker_ok,
+            'admin_snapshot_stale': admin_snapshot_stale,
+            'admin_snapshot_reason': admin_snapshot_reason,
             'deployment': read_local_deployment_summary(),
             'integrity': integ_summary,
             'auto_update': auto_update,

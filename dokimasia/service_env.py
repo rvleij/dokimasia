@@ -377,6 +377,28 @@ def validate_rendered(config: Path, rendered: dict) -> None:
                 uval = env_map.get(user_key, "").strip().lower()
                 if uval in _FORBIDDEN_OWNER_USERS:
                     raise ValueError(f"{role} configures owner user in {user_key}")
+        if role == "admin" and spec.get("ports"):
+            raise ValueError("admin controller must not publish ports")
+        if role != "admin":
+            for vol in spec.get("volumes") or []:
+                if isinstance(vol, dict):
+                    src = str(vol.get("source") or "").strip()
+                    tgt = str(vol.get("target") or "").strip().rstrip("/")
+                else:
+                    parts = str(vol).split(":")
+                    src = parts[0].strip() if parts else ""
+                    tgt = parts[1].strip().rstrip("/") if len(parts) > 1 else ""
+                if "docker.sock" in src or "docker.sock" in tgt:
+                    raise ValueError(f"{role} must not mount Docker socket")
+                if (
+                    src in {"dokimasia_admin_private", "dokimasia_admin_backups"}
+                    or tgt in {"/admin-private", "/admin-backups"}
+                    or tgt.startswith("/admin-private/")
+                    or tgt.startswith("/admin-backups/")
+                ):
+                    raise ValueError(f"{role} must not mount privileged admin volume {src or tgt}")
+            if spec.get("group_add"):
+                raise ValueError(f"{role} must not configure group_add (Docker socket group reserved for admin)")
         if role == "attachment-extractor":
             if (env - {"DOKIMASIA_OCR_LANGS", "DOKIMASIA_EXTRACTOR_PEER_UIDS"} or spec.get("network_mode") != "none" or not spec.get("read_only")
                     or spec.get("ports") or any(m.get("target") != "/run/dokimasia-extractor"

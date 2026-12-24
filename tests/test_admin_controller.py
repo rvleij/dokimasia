@@ -1,0 +1,467 @@
+"""Tests for Compose Schema 2 unified admin controller, socketless snapshots, host upgrade bridge, and schema guard."""
+from __future__ import annotations
+
+import datetime as dt
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
+
+from dokimasia import admin_controller as ac
+from dokimasia import admin_snapshots as asn
+from dokimasia import auto_update as au
+from dokimasia import cluster_status as cs
+from dokimasia import host_upgrade as hu
+from dokimasia import instance as inst
+from dokimasia import migrate as mig
+from dokimasia import watchdog as wd
+
+ROOT = Path(__file__).resolve().parents[1]
+HAS_DOCKER_COMPOSE = shutil.which("docker") is not None
+
+
+class ComposeActivationMatrixTests(unittest.TestCase):
+    @unittest.skipUnless(HAS_DOCKER_COMPOSE, "docker CLI not available")
+    def test_admin_activation_matrix_and_zero_socket_ordinary_services(self):
+        combos = [
+            ("default", ["docker", "compose", "config", "--format", "json"], False, None),
+            ("operator", ["docker", "compose", "--profile", "operator", "config", "--format", "json"], True, "0"),
+            (
+                "apply",
+                ["docker", "compose", "-f", "compose.yaml", "-f", "deploy/compose.auto-update.yaml", "config", "--format", "json"],
+                True,
+                "1",
+            ),
+            (
+                "operator+apply",
+                [
+                    "docker", "compose", "--profile", "operator",
+                    "-f", "compose.yaml", "-f", "deploy/compose.auto-update.yaml",
+                    "config", "--format", "json",
+                ],
+                True,
+                "1",
+            ),
+            (
+                "attachments+operator+apply",
+                [
+                    "docker", "compose", "--profile", "attachments", "--profile", "operator",
+                    "-f", "compose.yaml", "-f", "deploy/compose.auto-update.yaml",
+                    "config", "--format", "json",
+                ],
+                True,
+                "1",
+            ),
+        ]
+        for label, cmd, want_admin, want_apply in combos:
+            with self.subTest(mode=label):
+                proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, check=True, timeout=30)
+                svcs = json.loads(proc.stdout)["services"]
+                self.assertEqual("admin" in svcs, want_admin)
+                if want_admin:
+                    self.assertEqual(
+                        (svcs["admin"].get("environment") or {}).get("DOKIMASIA_ADMIN_APPLY_OVERLAY"),
+                        want_apply,
+                    )
+                for svc_name, spec in svcs.items():
+                    if svc_name == "admin":
+                        continue
+                    vols = spec.get("volumes") or []
+                    for v in vols:
+                        src = v.get("source", "") if isinstance(v, dict) else str(v)
+                        tgt = v.get("target", "") if isinstance(v, dict) else str(v)
+                        self.assertNotIn("docker.sock", src, f"{label}:{svc_name}")
+                        self.assertNotIn("docker.sock", tgt, f"{label}:{svc_name}")
+                    self.assertFalse(spec.get("group_add"), f"{label}:{svc_name} has group_add")
+
+
+class AdminControllerSnapshotAndLeaseTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="dokimasia-admin-test-"))
+        self.pub = self.tmp / "admin-pub"
+        self.priv = self.tmp / "admin-private"
+        self.ops = self.tmp / "state-ops"
+        self.pub.mkdir()
+        self.priv.mkdir()
+        self.ops.mkdir()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _make_inst(self, *, au_enabled: bool, au_mode: str = "apply") -> inst.InstanceConfig:
+        cfg_file = self.tmp / f"instance-{au_enabled}-{au_mode}.toml"
+        cfg_file.write_text(
+            '[instance]\nname = "test"\n'
+            f'[auto_update]\nenabled = {"true" if au_enabled else "false"}\n'
+            f'channel = "releases"\nmode = "{au_mode}"\n'
+            '[mailboxes.primary]\naddress = "primary@example.test"\n'
+            'config = "mailboxes/primary.toml"\nalert_recipient = "primary"\n',
+            encoding="utf-8",
+        )
+        return inst.load_instance(cfg_file)
+
+    def test_operator_monitoring_never_authorizes_apply_even_when_instance_says_apply(self):
+        cfg = self._make_inst(au_enabled=True, au_mode="apply")
+        self.assertFalse(ac.is_apply_authorized(inst=cfg, environ={"DOKIMASIA_ADMIN_APPLY_OVERLAY": "0"}))
+        self.assertFalse(ac.is_apply_authorized(inst=cfg, environ={}))
+        self.assertTrue(ac.is_apply_authorized(inst=cfg, environ={"DOKIMASIA_ADMIN_APPLY_OVERLAY": "1"}))
+        cfg_notify = self._make_inst(au_enabled=True, au_mode="notify_only")
+        self.assertFalse(ac.is_apply_authorized(inst=cfg_notify, environ={"DOKIMASIA_ADMIN_APPLY_OVERLAY": "1"}))
+
+    def test_snapshot_staleness_and_socketless_watchdog_and_status_detection(self):
+        now = 1_750_000_000.0
+        started_iso = dt.datetime.fromtimestamp(now - 300, dt.timezone.utc).isoformat().replace("+00:00", "Z")
+        poll_iso = dt.datetime.fromtimestamp(now - 20, dt.timezone.utc).isoformat().replace("+00:00", "Z")
+
+        def fake_docker(cmd):
+            if cmd[:2] == ["docker", "ps"]:
+                return "a" * 64 + "\n"
+            if cmd[:2] == ["docker", "inspect"] and cmd[2] == "dokimasia-primary":
+                return json.dumps([{
+                    "Id": "a" * 64,
+                    "State": {"Running": True, "Health": {"Status": "healthy"}, "StartedAt": started_iso},
+                }])
+            if cmd[:2] == ["docker", "inspect"]:
+                return json.dumps([{
+                    "Id": "a" * 64,
+                    "Name": "/dokimasia-primary",
+                    "Image": "sha256:" + "1" * 64,
+                    "RestartCount": 0,
+                    "State": {"Running": True, "Status": "running", "ExitCode": 0, "Health": {"Status": "healthy"}, "StartedAt": started_iso},
+                    "Config": {"Image": "ghcr.io/rvleij/dokimasia:latest", "Labels": {"com.docker.compose.service": "dokimasia"}},
+                }])
+            if cmd[:2] == ["docker", "logs"]:
+                return f"{poll_iso} INFO dokimasia: ok new=1 last_uid=42 mode=move\n"
+            raise AssertionError(cmd)
+
+        cfg = self._make_inst(au_enabled=False, au_mode="notify_only")
+        res = ac.run_once(
+            pub_dir=self.pub,
+            private_dir=self.priv,
+            inst=cfg,
+            seq=1,
+            run_docker=fake_docker,
+            now=now,
+            environ={"DOKIMASIA_ADMIN_APPLY_OVERLAY": "0"},
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["mode"], "monitor")
+        self.assertEqual(ac.healthcheck(pub_dir=self.pub, now=now + 10), 0)
+
+        # Fresh socketless probe succeeds without Docker socket!
+        probed = wd.probe("primary", now=now + 10, pub_dir=self.pub)
+        self.assertTrue(probed["ok"], probed)
+        self.assertEqual(probed["health"], "healthy")
+        containers, docker_ok, stale, reason = cs.read_admin_fleet_snapshot(pub_dir=self.pub, now=now + 10)
+        self.assertTrue(docker_ok)
+        self.assertFalse(stale)
+        self.assertIsNone(reason)
+        self.assertEqual(len(containers), 1)
+
+        # Stopped/stale admin (> ttl_s) MUST surface admin_snapshot_stale loudly!
+        probed_stale = wd.probe("primary", now=now + 200, pub_dir=self.pub)
+        self.assertFalse(probed_stale["ok"])
+        self.assertIn("admin_snapshot_stale", probed_stale["reasons"])
+        containers_s, docker_ok_s, stale_s, reason_s = cs.read_admin_fleet_snapshot(pub_dir=self.pub, now=now + 200)
+        self.assertFalse(docker_ok_s)
+        self.assertTrue(stale_s)
+        self.assertEqual(reason_s, "admin_snapshot_stale")
+        self.assertEqual(containers_s, [])
+        self.assertEqual(ac.healthcheck(pub_dir=self.pub, now=now + 200), 1)
+
+    def test_single_scheduler_lease_and_ro_event_ack_cursor_retry(self):
+        now = 1_750_000_000.0
+        ac.publish_snapshot(
+            "admin-lease.json",
+            {"owner": "admin", "mode": "apply", "apply_overlay": True},
+            pub_dir=self.pub,
+            seq=1,
+            controller_image_id="sha256:" + "9" * 64,
+            ttl_s=120.0,
+            now=now,
+        )
+        self.assertTrue(asn.is_admin_apply_lease_active(pub_dir=self.pub, now=now + 10))
+        self.assertFalse(asn.is_admin_apply_lease_active(pub_dir=self.pub, now=now + 200))
+
+        ac.append_update_event(
+            {
+                "kind": "updated",
+                "channel": "releases",
+                "version": "2026.12.21",
+                "sha": "a" * 40,
+                "txn_key": "auto-update:updated:aaaaaaaaaaaa:2026-12-24",
+            },
+            pub_dir=self.pub,
+            now=now,
+        )
+
+        # First delivery fails -> recorded in ops ack cursor with backoff; second attempt succeeds!
+        ack_path = self.ops / "admin-events-acked.json"
+        sent: list[dict] = []
+        r1 = ac.consume_update_events(
+            pub_dir=self.pub,
+            ack_path=ack_path,
+            deliver_fn=lambda _ev: (_ for _ in ()).throw(RuntimeError("matrix down")),
+            now=now,
+        )
+        self.assertFalse(r1["ok"])
+        self.assertEqual(r1["delivered"], 0)
+        self.assertEqual(r1["pending"], 1)
+
+        # During backoff window, skips retry; after backoff, delivers and records ack!
+        r2 = ac.consume_update_events(pub_dir=self.pub, ack_path=ack_path, deliver_fn=sent.append, now=now + 5)
+        self.assertEqual(r2["delivered"], 0)
+        r3 = ac.consume_update_events(pub_dir=self.pub, ack_path=ack_path, deliver_fn=sent.append, now=now + 60)
+        self.assertTrue(r3["ok"])
+        self.assertEqual(r3["delivered"], 1)
+        self.assertEqual(len(sent), 1)
+        # Re-consuming is idempotent (already acked).
+        r4 = ac.consume_update_events(pub_dir=self.pub, ack_path=ack_path, deliver_fn=sent.append, now=now + 120)
+        self.assertTrue(r4["ok"])
+        self.assertEqual(r4["delivered"], 0)
+        self.assertEqual(len(sent), 1)
+
+        # Verify auto_update.run_tick inside socketless ops delegates when admin lease is active.
+        with mock.patch.dict(
+            os.environ,
+            {
+                "DOKIMASIA_ADMIN_PUB_DIR": str(self.pub),
+                "DOKIMASIA_OPS_STATE": str(self.ops),
+                "DOKIMASIA_ADMIN_APPLY_OVERLAY": "0",
+                "DOKIMASIA_AUTO_UPDATE": "1",
+                "DOKIMASIA_AUTO_UPDATE_MODE": "apply",
+            },
+        ), mock.patch("dokimasia.auto_update.check_for_update") as mock_check:
+            rc, out = au.run_tick(now=now + 10)
+        self.assertEqual(rc, 0)
+        self.assertEqual(out["status"], "delegated_to_admin")
+        mock_check.assert_not_called()
+
+    def test_reconcile_interrupted_recreating_admin_transaction(self):
+        tx_path = self.priv / "update-tx.json"
+        tx_path.write_text(json.dumps({"phase": "recreating_admin", "target_sha": "b" * 40}), encoding="utf-8")
+        res = ac.reconcile_interrupted_update(
+            private_dir=self.priv,
+            pub_dir=self.pub,
+            controller_image_id="sha256:" + "f" * 64,
+            run_docker=lambda _cmd: "",
+            now=1_750_000_100.0,
+        )
+        self.assertIsNotNone(res)
+        self.assertEqual(res["phase"], "reconciled")
+        saved = json.loads(tx_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["phase"], "reconciled")
+
+
+class PreSqlComposeSchemaGuardAndHostUpgradeTests(unittest.TestCase):
+    def test_migrate_exits_75_before_db_connect_when_compose_schema_legacy(self):
+        err_buf = io.StringIO()
+        with mock.patch.dict(
+            os.environ,
+            {"DOKIMASIA_ENFORCE_COMPOSE_SCHEMA": "1"},
+            clear=False,
+        ), mock.patch.dict(os.environ, {"DOKIMASIA_COMPOSE_SCHEMA": ""}), \
+             mock.patch("dokimasia.migrate.resolve_dsn", side_effect=AssertionError("must not open DB")), \
+             mock.patch("sys.stderr", err_buf):
+            rc = mig.main([])
+        self.assertEqual(rc, mig.EXIT_COMPOSE_SCHEMA_MISMATCH)
+        payload = json.loads(err_buf.getvalue())
+        self.assertEqual(payload["code"], "compose_schema_mismatch")
+        self.assertEqual(payload["required_compose_schema"], 2)
+
+        # Schema=2 passes guard (proceeds to resolve_dsn).
+        ok, err = mig.check_compose_schema_guard({"DOKIMASIA_ENFORCE_COMPOSE_SCHEMA": "1", "DOKIMASIA_COMPOSE_SCHEMA": "2"})
+        self.assertTrue(ok)
+        self.assertIsNone(err)
+
+    def test_host_upgrade_plan_apply_no_deps_quarantine_and_attested_bridge_hold(self):
+        tmp = Path(tempfile.mkdtemp(prefix="dokimasia-upgrade-test-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        (tmp / "compose.yaml").write_text("services: {}\n", encoding="utf-8")
+        (tmp / "compose.override.yaml").write_text("# custom override\n", encoding="utf-8")
+        env_path = tmp / ".env"
+        env_path.write_text("PGPASSWORD=existing-owner-keep\nDOKIMASIA_CARD_SECRET=existing-card-keep\n", encoding="utf-8")
+        legacy_bk = tmp / "legacy-backups"
+        legacy_bk.mkdir()
+        (legacy_bk / "old.dump").write_bytes(b"PGDMP-legacy")
+
+        # 1. --attested-bridge refuses with exit 76 when managed files have custom edits.
+        rc_hold, res_hold = hu.run_host_upgrade(
+            tmp,
+            mode="attested-bridge",
+            expected_hashes={"compose.yaml": "0" * 64},
+        )
+        self.assertEqual(rc_hold, hu.EXIT_CUSTOM_EDITS_HOLD)
+        self.assertEqual(res_hold["code"], "custom_edits_hold")
+
+        # 2. --apply preserves existing secrets, adds missing ones, quarantines legacy backups,
+        # and passes --no-deps to migrate / --verify / --verify-logins when postgres is running!
+        commands: list[list[str]] = []
+
+        def fake_run(cmd, **kwargs):
+            commands.append(list(cmd))
+            if "config" in cmd and "--format" in cmd:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps({
+                        "services": {
+                            "postgres": {},
+                            "migrate": {},
+                            "dokimasia": {},
+                            "ops": {},
+                            "portal": {},
+                            "admin": {},
+                        }
+                    }),
+                    stderr="",
+                )
+            if "ps" in cmd and "--services" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout="postgres\ndokimasia\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+        rc_ok, res_ok = hu.run_host_upgrade(
+            tmp,
+            mode="apply",
+            legacy_backup_dir=legacy_bk,
+            commit="v2026.12.20",
+            run_cmd=fake_run,
+        )
+        self.assertEqual(rc_ok, 0, res_ok)
+        self.assertTrue(res_ok["used_no_deps"])
+        self.assertEqual(res_ok["quarantined_legacy_backups"], ["old.dump"])
+        self.assertTrue((tmp / "backups-legacy-untrusted" / "old.dump").is_file())
+        self.assertFalse((legacy_bk / "old.dump").exists())
+        # Existing secrets preserved untouched; missing ones generated.
+        env_text = env_path.read_text(encoding="utf-8")
+        self.assertIn("PGPASSWORD=existing-owner-keep", env_text)
+        self.assertIn("DOKIMASIA_CARD_SECRET=existing-card-keep", env_text)
+        self.assertIn("DOKIMASIA_BACKUP_PGPASSWORD=", env_text)
+        self.assertIn("DOKIMASIA_PORTAL_SESSION_SECRET=", env_text)
+        self.assertEqual(os.stat(env_path).st_mode & 0o777, 0o600)
+
+        mig_cmds = [c for c in commands if "run" in c and "migrate" in c]
+        self.assertEqual(len(mig_cmds), 3, mig_cmds)
+        for mc in mig_cmds:
+            self.assertIn("--no-deps", mc)
+        up_cmd = [c for c in commands if "up" in c][0]
+        self.assertIn("--no-deps", up_cmd)
+        self.assertNotIn("postgres", up_cmd)
+
+        # 3. Unavailable DB during migrate aborts cleanly BEFORE `up -d`!
+        commands_fail: list[list[str]] = []
+
+        def fake_run_db_down(cmd, **kwargs):
+            commands_fail.append(list(cmd))
+            if "config" in cmd and "--format" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"services": {"postgres": {}, "migrate": {}, "dokimasia": {}}}), stderr="")
+            if "ps" in cmd and "--services" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout="postgres\n", stderr="")
+            if "run" in cmd and "migrate" in cmd:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="connection refused")
+            raise AssertionError(f"unexpected command after migrate failure: {cmd}")
+
+        rc_fail, res_fail = hu.run_host_upgrade(tmp, mode="apply", run_cmd=fake_run_db_down)
+        self.assertEqual(rc_fail, 1)
+        self.assertEqual(res_fail["code"], "migrate_failed")
+        self.assertFalse(any("up" in c for c in commands_fail))
+
+    def test_host_upgrade_main_attested_bridge_exact_cli_contract_and_deploy_schema_env(self):
+        import importlib.util
+
+        tmp = Path(tempfile.mkdtemp(prefix="dokimasia-attested-bridge-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        (tmp / "compose.yaml").write_text("services: {}\n", encoding="utf-8")
+        (tmp / ".env").write_text("PGPASSWORD=owner-keep\n", encoding="utf-8")
+
+        seen_cmds: list[list[str]] = []
+
+        def fake_run(cmd, **kwargs):
+            seen_cmds.append(list(cmd))
+            if "config" in cmd and "--format" in cmd:
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=json.dumps({"services": {"dokimasia": {}, "admin": {}}}), stderr=""
+                )
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+        out_buf = io.StringIO()
+        with mock.patch("dokimasia.host_upgrade._default_run_cmd", side_effect=fake_run), \
+             mock.patch("dokimasia.auto_update._highest_migration_in_git", return_value=24), \
+             mock.patch("dokimasia.auto_update.backup_database_if_migrating", return_value=("pre-update-1.dump", 22)), \
+             mock.patch("sys.stdout", out_buf):
+            rc = hu.main([
+                "--install-dir", str(tmp),
+                "--attested-bridge",
+                "--target-sha", "a" * 40,
+                "--tag", "dokimasia:2026.12.20",
+                "--extractor-tag", "dokimasia-extractor:2026.12.20",
+            ])
+        self.assertEqual(rc, 0, out_buf.getvalue())
+        res = json.loads(out_buf.getvalue())
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["backup_name"], "pre-update-1.dump")
+        # Verify exact deploy -> migrate -> verify -> integrity check sequence ran!
+        joined = [" ".join(c) for c in seen_cmds]
+        self.assertTrue(any("dokimasia-deploy.py deploy --tag dokimasia:2026.12.20 --extractor-tag dokimasia-extractor:2026.12.20" in s for s in joined), joined)
+        self.assertTrue(any(f"dokimasia-deploy.py migrate --commit {'a' * 40}" in s for s in joined), joined)
+        self.assertTrue(any("dokimasia-deploy.py verify" in s for s in joined), joined)
+        self.assertTrue(any("dokimasia.integrity check" in s for s in joined), joined)
+
+        # Verify scripts/dokimasia-deploy.py _stage_job_owner_env includes DOKIMASIA_COMPOSE_SCHEMA=2!
+        spec = importlib.util.spec_from_file_location("dokimasia_deploy_mod", ROOT / "scripts" / "dokimasia-deploy.py")
+        dep_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(dep_mod)
+        with mock.patch("dokimasia.migrate.resolve_dsn", return_value="postgresql://dokimasia:pw@postgres:5432/dokimasia"):
+            env_file = dep_mod._stage_job_owner_env(tmp, "deadbeef")
+        env_lines = env_file.read_text(encoding="utf-8").splitlines()
+        self.assertIn("DOKIMASIA_COMPOSE_SCHEMA=2", env_lines)
+        ok_guard, err_guard = mig.check_compose_schema_guard(
+            {"DOKIMASIA_ENFORCE_COMPOSE_SCHEMA": "1", "DOKIMASIA_COMPOSE_SCHEMA": "2"}
+        )
+        self.assertTrue(ok_guard)
+        self.assertIsNone(err_guard)
+
+    def test_reconcile_clears_stale_updating_and_consume_events_enforces_operator_only(self):
+        tmp = Path(tempfile.mkdtemp(prefix="dokimasia-reconcile-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        priv = tmp / "priv"
+        pub = tmp / "pub"
+        priv.mkdir()
+        pub.mkdir()
+        st_file = priv / "auto-update.json"
+        st_file.write_text(json.dumps({"status": "updating", "checked_at": 1_750_000_000.0}), encoding="utf-8")
+        rec = ac.reconcile_interrupted_update(
+            private_dir=priv,
+            pub_dir=pub,
+            run_docker=lambda _cmd: "",
+            now=1_750_001_500.0,
+        )
+        self.assertIsNotNone(rec)
+        self.assertEqual(json.loads(st_file.read_text(encoding="utf-8"))["status"], "failed")
+
+        # Verify default notifier path passes operator_only=True and message_kind="ops".
+        ac.append_update_event(
+            {"kind": "updated", "channel": "releases", "version": "2026.12.21", "sha": "b" * 40, "txn_key": "k1"},
+            pub_dir=pub,
+            now=1_750_001_500.0,
+        )
+        fake_notifier = mock.MagicMock()
+        with mock.patch("dokimasia.auto_update._operator_recipient", return_value="primary"), \
+             mock.patch("dokimasia.notify.backend_name", return_value="matrix"), \
+             mock.patch("dokimasia.notify.notifications_ready", return_value=True), \
+             mock.patch("dokimasia.notify.get_notifier", return_value=fake_notifier):
+            out = ac.consume_update_events(pub_dir=pub, ack_path=tmp / "ack.json", now=1_750_001_510.0)
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["delivered"], 1)
+        fake_notifier.send.assert_called_once()
+        self.assertTrue(fake_notifier.send.call_args.kwargs.get("operator_only"))
+        self.assertEqual(fake_notifier.send.call_args.kwargs.get("message_kind"), "ops")
+
+
+if __name__ == "__main__":
+    unittest.main()

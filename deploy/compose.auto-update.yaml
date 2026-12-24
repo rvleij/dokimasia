@@ -1,17 +1,23 @@
 # Opt-in overlay enabling `[auto_update].mode = "apply"` on standard Docker Compose stacks.
 #
+# Requires Docker Compose >= 2.24.0 (`profiles: !reset []` activates the single
+# Compose-managed `admin` controller without duplicating it when `--profile operator`
+# is also enabled).
+#
 # Usage:
 #   docker compose -f compose.yaml -f deploy/compose.auto-update.yaml up -d
 #
 # Security note:
 #   Mounting `/var/run/docker.sock` grants container lifecycle authority (host-root
-#   equivalent) exclusively to `ops` so it can spawn short-lived detached updaters
-#   (`auto-updater-*`) without passing secrets to the updater container. Keep using
-#   the default `compose.yaml` alone if you prefer `mode = "notify_only"` (zero socket access).
+#   equivalent) exclusively to `admin` (zero IMAP, LLM, DB, portal, or notify secrets).
+#   `ops`, `watchdog`, `status`, `portal`, and mailbox workers NEVER receive Docker
+#   socket access. Keep using `compose.yaml` alone for socket-free `notify_only` mode.
 services:
-  ops:
-    image: ${DOKIMASIA_OPERATOR_IMAGE:-ghcr.io/rvleij/dokimasia-attested:${DOKIMASIA_IMAGE_TAG:-latest}}
+  admin:
+    profiles: !reset []
     environment:
+      DOKIMASIA_ADMIN_APPLY_OVERLAY: "1"
+      DOKIMASIA_COMPOSE_SCHEMA: "2"
       DOCKER_GID: "${DOCKER_GID:-}"
       DOKIMASIA_ATTACHMENT_EXTRACTION: "${DOKIMASIA_ATTACHMENT_EXTRACTION:-}"
       DOKIMASIA_IMAGE: "${DOKIMASIA_IMAGE:-}"
@@ -24,7 +30,3 @@ services:
       DOKIMASIA_PORTAL_HOST_IP: "${DOKIMASIA_PORTAL_HOST_IP:-}"
       DOKIMASIA_PORTAL_BIND: "${DOKIMASIA_PORTAL_BIND:-}"
       DOKIMASIA_STATUS_PORT: "${DOKIMASIA_STATUS_PORT:-}"
-    group_add:
-      - "${DOCKER_GID:-989}"
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
