@@ -316,11 +316,11 @@ class PortalWriteRecoveryAndAclPgTests(DecisionFixture, unittest.TestCase):
                                 (ALICE_MB, BOB_MB))
                 from psycopg2.extras import RealDictCursor
                 with closing(db()) as conn, conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
-                    # Verify PUBLIC has zero privileges on new 017 objects
+                    # Verify PUBLIC has zero privileges on 017/023 objects
                     cur.execute(
                         "SELECT has_table_privilege('public', 'dokimasia.profile_action_recovery_ack', 'SELECT') AS t, "
                         "has_table_privilege('public', 'dokimasia.portal_uncertain_actions', 'SELECT') AS v, "
-                        "has_function_privilege('public', 'dokimasia.set_mailbox_write_pause(text, boolean, text, text, boolean, bigint[])', 'EXECUTE') AS f"
+                        "has_function_privilege('public', 'dokimasia.set_mailbox_write_pause(text, boolean, text, text, boolean, bigint, integer, text)', 'EXECUTE') AS f"
                     )
                     privs = cur.fetchone()
                     self.assertFalse(privs["t"])
@@ -370,61 +370,64 @@ class PortalWriteRecoveryAndAclPgTests(DecisionFixture, unittest.TestCase):
                     self.assertEqual(st_hp, 303)
                     self.assertIn("melding=write_policy_paused", hdrs_hp.get("Location", ""))
 
-                    # Seed uncertain action a1 and confirm 5-arg blind ack_uncertain=true is refused
+                    # Seed uncertain action a1 and confirm blind ack_uncertain=true without digest is refused
                     with closing(db()) as conn, conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
                         a1 = self._seed_uncertain(cur, mailbox=BOB_MB, uid=101, reason="copy_uncertain")
                         cur.execute(
-                            "SELECT dokimasia.set_mailbox_write_pause(%s, false, 'op', 'blind', true) AS r",
+                            "SELECT dokimasia.set_mailbox_write_pause(%s, false, 'op', 'blind', true, NULL, NULL, NULL) AS r",
                             (BOB_MB,),
                         )
                         self.assertEqual(cur.fetchone()["r"]["status"], "uncertain_set_changed")
 
-                    # Helper now opens Overview while Bob is paused + has uncertain #a1 -> sees #a1, NO resume/ack form!
+                    # Helper opens Overview while Bob is paused + has uncertain #a1 -> sees #a1, NO recovery link/form!
                     st_h, _, html_h = req("GET", "/", uid_hdr="helper-sub", headers={"Cookie": cookie_h})
                     self.assertEqual(st_h, 200)
                     self.assertIn(f"#{a1}", html_h)
-                    self.assertNotIn('value="ack_resume"', html_h)
+                    self.assertNotIn('/mailbox/bob/recovery', html_h)
                     self.assertNotIn('value="resume"', html_h)
 
-                    # Helper CANNOT resume or ack_resume Bob (403)
-                    for cmd, extra in (("resume", {}), ("ack_resume", {"expected_action_ids": str(a1)})):
-                        st_deny, _, _ = req(
-                            "POST", "/mailbox/bob/write-policy", uid_hdr="helper-sub",
-                            body=urlencode({"csrf": csrf_h, "command": cmd, **extra}),
-                            headers={"Content-Type": "application/x-www-form-urlencoded",
-                                     "Cookie": cookie_h, "Origin": PORTAL_ORIGIN},
-                        )
-                        self.assertEqual(st_deny, 403)
+                    # Helper CANNOT open /mailbox/bob/recovery or resume Bob (403)
+                    st_hrec, _, _ = req("GET", "/mailbox/bob/recovery", uid_hdr="helper-sub", headers={"Cookie": cookie_h})
+                    self.assertEqual(st_hrec, 403)
+                    st_deny, _, _ = req(
+                        "POST", "/mailbox/bob/write-policy", uid_hdr="helper-sub",
+                        body=urlencode({"csrf": csrf_h, "command": "resume"}),
+                        headers={"Content-Type": "application/x-www-form-urlencoded",
+                                 "Cookie": cookie_h, "Origin": PORTAL_ORIGIN},
+                    )
+                    self.assertEqual(st_deny, 403)
 
-                    # Bob opens Overview -> sees ack_resume form with expected_action_ids=a1
-                    st_b, hdrs_b, html_b = req("GET", "/", uid_hdr="bob-sub")
+                    # Bob opens /mailbox/bob/recovery -> sees #a1 and gets signed review_token
+                    st_b, hdrs_b, html_b = req("GET", "/mailbox/bob/recovery", uid_hdr="bob-sub")
                     self.assertEqual(st_b, 200)
-                    self.assertIn(f'name="expected_action_ids" value="{a1}"', html_b)
+                    self.assertIn(f"#{a1}", html_b)
                     csrf_b = re.search(r'name="csrf"\s+value="([^"]+)"', html_b).group(1)
+                    tok1 = re.search(r'name="review_token"\s+value="([^"]+)"', html_b).group(1)
                     cookie_b = hdrs_b["Set-Cookie"].split(";")[0]
 
-                    # Before Bob clicks, a second uncertain action a2 arrives -> stale set [a1] is rejected!
+                    # Before Bob submits, a second uncertain action a2 arrives -> stale token for [a1] is rejected!
                     with closing(db()) as conn, conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
                         a2 = self._seed_uncertain(cur, mailbox=BOB_MB, uid=102, reason="expunge_uncertain")
 
                     st_stale, hdrs_stale, _ = req(
-                        "POST", "/mailbox/bob/write-policy", uid_hdr="bob-sub",
-                        body=urlencode({"csrf": csrf_b, "command": "ack_resume", "expected_action_ids": str(a1)}),
+                        "POST", "/mailbox/bob/recovery", uid_hdr="bob-sub",
+                        body=urlencode({"csrf": csrf_b, "review_token": tok1, "confirm_reviewed": "1"}),
                         headers={"Content-Type": "application/x-www-form-urlencoded",
                                  "Cookie": cookie_b, "Origin": PORTAL_ORIGIN},
                     )
                     self.assertEqual(st_stale, 303)
                     self.assertIn("melding=write_policy_uncertain_set_changed", hdrs_stale.get("Location", ""))
 
-                    # Bob refreshes, sees both a1 and a2, submits exact set -> succeeds!
-                    st_b2, _, html_b2 = req("GET", "/", uid_hdr="bob-sub", headers={"Cookie": cookie_b})
+                    # Bob refreshes /recovery, sees both a1 and a2, submits fresh signed token -> succeeds!
+                    st_b2, _, html_b2 = req("GET", "/mailbox/bob/recovery", uid_hdr="bob-sub", headers={"Cookie": cookie_b})
                     self.assertEqual(st_b2, 200)
-                    self.assertIn(f'name="expected_action_ids" value="{a1},{a2}"', html_b2)
+                    self.assertIn(f"#{a1}", html_b2)
+                    self.assertIn(f"#{a2}", html_b2)
+                    tok2 = re.search(r'name="review_token"\s+value="([^"]+)"', html_b2).group(1)
 
                     st_ok, hdrs_ok, _ = req(
-                        "POST", "/mailbox/bob/write-policy", uid_hdr="bob-sub",
-                        body=urlencode({"csrf": csrf_b, "command": "ack_resume",
-                                        "expected_action_ids": f"{a1},{a2}"}),
+                        "POST", "/mailbox/bob/recovery", uid_hdr="bob-sub",
+                        body=urlencode({"csrf": csrf_b, "review_token": tok2, "confirm_reviewed": "1"}),
                         headers={"Content-Type": "application/x-www-form-urlencoded",
                                  "Cookie": cookie_b, "Origin": PORTAL_ORIGIN},
                     )
@@ -496,10 +499,11 @@ class PortalWriteRecoveryAndAclPgTests(DecisionFixture, unittest.TestCase):
                     srv.server_close()
                     t.join(timeout=5)
 
-                # CLI parity test: seed a3, test CLI status + resume --ack-uncertain requiring exact --action-ids
+                # CLI parity test: seed a3, test CLI status + recovery-review + zero-argv manifest resume
                 with closing(db()) as conn, conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
                     owner_dsn = conn.dsn
                     a3 = self._seed_uncertain(cur, mailbox=BOB_MB, uid=103, reason="cli_uncertain")
+                manifest_path = Path(tmp) / "cli-review.json"
                 with patch("dokimasia.baseline.resolve_dsn", return_value=owner_dsn):
                     buf = io.StringIO()
                     with patch("sys.stdout", buf):
@@ -509,24 +513,24 @@ class PortalWriteRecoveryAndAclPgTests(DecisionFixture, unittest.TestCase):
                     self.assertEqual(st_data[0]["uncertain_action_ids"], [a3])
                     self.assertEqual([u["action_id"] for u in st_data[0]["uncertain_actions"]], [a3])
 
-                    # Missing --action-ids fails cleanly
+                    # Legacy --ack-uncertain / --action-ids CLI shortcut is closed
                     with self.assertRaises(SystemExit):
-                        profile_actions._cli(["resume", "--mailbox", BOB_MB, "--ack-uncertain"])
+                        profile_actions._cli(["resume", "--mailbox", BOB_MB, "--ack-uncertain", "--action-ids", str(a3)])
 
-                    # Wrong --action-ids returns rc=2 (uncertain_set_changed)
-                    buf2 = io.StringIO()
-                    with patch("sys.stdout", buf2):
-                        rc_bad = profile_actions._cli(
-                            ["resume", "--mailbox", BOB_MB, "--ack-uncertain", "--action-ids", "999999"]
+                    # Generate 0600 manifest via recovery-review
+                    buf_rev = io.StringIO()
+                    with patch("sys.stdout", buf_rev):
+                        rc_rev = profile_actions._cli(
+                            ["recovery-review", "--mailbox", BOB_MB, "--out-manifest", str(manifest_path)]
                         )
-                    self.assertEqual(rc_bad, 2)
-                    self.assertEqual(json.loads(buf2.getvalue())["status"], "uncertain_set_changed")
+                    self.assertEqual(rc_rev, 0)
+                    self.assertEqual(manifest_path.stat().st_mode & 0o777, 0o600)
 
-                    # Exact --action-ids succeeds
+                    # Confirm via stdin without passing any token/digest in argv
                     buf3 = io.StringIO()
-                    with patch("sys.stdout", buf3):
+                    with patch("sys.stdin", io.StringIO(f"CONFIRM {BOB_MB} 1\n")), patch("sys.stdout", buf3):
                         rc_ok = profile_actions._cli(
-                            ["resume", "--mailbox", BOB_MB, "--ack-uncertain", "--action-ids", str(a3)]
+                            ["resume", "--mailbox", BOB_MB, "--review-manifest", str(manifest_path), "--confirm-stdin"]
                         )
                     self.assertEqual(rc_ok, 0)
                     self.assertEqual(json.loads(buf3.getvalue())["status"], "resumed")

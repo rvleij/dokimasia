@@ -896,6 +896,9 @@ class CardHandler(BaseHTTPRequestHandler):
         match = re.fullmatch(r'/decisions/([1-9][0-9]{0,18})', path)
         if match:
             return self._portal_get(query, int(match[1]))
+        rec_match = re.fullmatch(r'/mailbox/([A-Za-z0-9._-]{1,64})/recovery', path)
+        if rec_match:
+            return self._portal_recovery_get(rec_match[1], query)
         path = self._safe_request_path()   # preserve legacy route parsing
         if path is None:
             self._respond(400, self._page(_page_label("invalid")))
@@ -967,6 +970,9 @@ class CardHandler(BaseHTTPRequestHandler):
         wp_match = re.fullmatch(r'/mailbox/([A-Za-z0-9._-]{1,64})/write-policy', self.path)
         if wp_match:
             return self._portal_write_policy(wp_match[1])
+        rec_post_match = re.fullmatch(r'/mailbox/([A-Za-z0-9._-]{1,64})/recovery', self.path)
+        if rec_post_match:
+            return self._portal_recovery_post(rec_post_match[1])
         if path == P0_SCOPE_PATH:
             self.close_connection = True
             return self._p0_scope(Permission.ANSWER_DECISIONS)
@@ -1251,7 +1257,8 @@ class CardHandler(BaseHTTPRequestHandler):
 
     WRITE_POLICY_NOTICES = frozenset({
         'write_policy_paused', 'write_policy_resumed', 'write_policy_blocked_uncertain',
-        'write_policy_uncertain_set_changed', 'write_policy_busy',
+        'write_policy_uncertain_set_changed', 'write_policy_review_expired',
+        'write_policy_confirm_required', 'write_policy_busy',
     })
 
     def _portal_write_policy(self, label: str):
@@ -1265,9 +1272,9 @@ class CardHandler(BaseHTTPRequestHandler):
         if not self._origin_ok(allow_missing=False):
             return self._respond(403, decision_pages.page(
                 i18n.t('decisions.denied_title'), f'<p>{i18n.t("decisions.denied_origin")}</p>'))
-        pairs = self._bounded_form(5)
+        pairs = self._bounded_form(4)
         form = dict(pairs or [])
-        allowed_fields = {'csrf', 'command', 'expected_action_ids', 'selected', 'return_to'}
+        allowed_fields = {'csrf', 'command', 'selected', 'return_to'}
         if (not pairs or len(pairs) != len(form)
                 or not {'csrf', 'command'}.issubset(form.keys())
                 or set(form.keys()) - allowed_fields):
@@ -1275,18 +1282,6 @@ class CardHandler(BaseHTTPRequestHandler):
         cmd = form['command'].strip().lower()
         return_to = form.get('return_to', '').strip().lower()
         if cmd not in portal_read.WRITE_POLICY_COMMANDS or return_to not in {'', 'overview', 'leren', 'status'}:
-            return self._respond(400, '')
-        raw_exp = form.get('expected_action_ids', '').strip()
-        expected_ids: list[int] | None = None
-        if cmd == 'ack_resume':
-            if raw_exp:
-                parts = [p.strip() for p in raw_exp.split(',')]
-                if len(parts) > 200 or any(not re.fullmatch(r'[1-9][0-9]{0,18}', p) for p in parts):
-                    return self._respond(400, '')
-                expected_ids = sorted({int(p) for p in parts})
-            else:
-                expected_ids = []
-        elif raw_exp:
             return self._respond(400, '')
         conn = None
         try:
@@ -1309,7 +1304,7 @@ class CardHandler(BaseHTTPRequestHandler):
             actor = decisions.actor_for(principal, key)
             conn = self.server.store_factory()
             result = portal_read.execute_mailbox_write_pause(
-                conn, mailbox=mailbox, command=cmd, actor=actor, expected_action_ids=expected_ids,
+                conn, mailbox=mailbox, command=cmd, actor=actor,
             )
         except Exception:
             return self._respond(500, decision_pages.page(
@@ -1328,6 +1323,14 @@ class CardHandler(BaseHTTPRequestHandler):
         if not notice_key:
             return self._respond(400, '')
         sel = form.get('selected', '').strip()
+        if result == 'blocked_uncertain':
+            rec_params = [f'melding={notice_key}']
+            if sel and len(read_labels) > 1 and sel in read_labels:
+                rec_params.append(f'mailbox={urllib.parse.quote(sel, safe="")}')
+            if return_to in ('leren', 'status'):
+                rec_params.append(f'return_to={return_to}')
+            loc = f'/mailbox/{urllib.parse.quote(label, safe="")}/recovery?' + '&'.join(rec_params)
+            return self._respond(303, '', headers=(('Location', loc),))
         params = []
         if return_to in ('leren', 'status'):
             params.append(f'weergave={return_to}')
@@ -1336,6 +1339,188 @@ class CardHandler(BaseHTTPRequestHandler):
         params.append(f'melding={notice_key}')
         loc = '/?' + '&'.join(params)
         return self._respond(303, '', headers=(('Location', loc),))
+
+    def _portal_recovery_get(self, label: str, query: str):
+        server = self.server
+        if not isinstance(server, CardHTTPServer):
+            return self._respond(404, '')
+        acl = server.decision_access
+        if acl is None:
+            return self._respond(404, '')
+        provider, principal = self._authenticate(acl)
+        if principal is None:
+            if provider is not None and provider.allows_login_page:
+                return self._respond(303, '', headers=(('Location', '/login'),))
+            return self._respond(401, '')
+        read_labels = acl.mailboxes(principal, Permission.READ_DECISIONS)
+        if label not in read_labels or not acl.allows(principal, Permission.MANAGE_WRITES, label):
+            return self._respond(403, '')
+        from . import instance as _instance
+        try:
+            mailbox = _instance.current_instance().address_for(label)
+        except (KeyError, RuntimeError):
+            return self._respond(404, '')
+        if not mailbox:
+            return self._respond(404, '')
+        qs = urllib.parse.parse_qs(query, keep_blank_values=False)
+        notice = (qs.get('melding') or [''])[0].strip()
+        if notice not in self.WRITE_POLICY_NOTICES:
+            notice = ''
+        selected = (qs.get('mailbox') or [''])[0].strip()
+        if selected not in read_labels:
+            selected = ''
+        return_to = (qs.get('return_to') or [''])[0].strip().lower()
+        if return_to not in ('', 'overview', 'leren', 'status'):
+            return_to = ''
+        is_operator = self._is_portal_operator(acl, principal, read_labels)
+        conn = None
+        headers = []
+        try:
+            keys = cards.resolve_portal_session_keys()
+            csrf_token = decision_csrf.current(
+                keys, principal, self.headers, secure=self._cookie_secure(provider)
+            )
+            if not csrf_token:
+                csrf_token = decision_csrf.issue(keys[0], principal)
+                headers.append((
+                    'Set-Cookie',
+                    decision_csrf.cookie_header(csrf_token, secure=self._cookie_secure(provider)),
+                ))
+            conn = server.store_factory()
+            recovery = portal_read.mailbox_recovery_view(conn, mailbox)
+            if recovery is None:
+                return self._respond(404, '')
+            review_token = ''
+            if (
+                int(recovery.get('uncertain_count') or 0) > 0
+                and not recovery.get('exceeds_limit')
+                and recovery.get('state_digest')
+            ):
+                review_token = decision_csrf.mint_recovery_token(
+                    keys,
+                    principal=principal,
+                    mailbox=mailbox,
+                    policy_id=int(recovery['policy_id']),
+                    count=int(recovery['uncertain_count']),
+                    state_digest=str(recovery['state_digest']),
+                )
+            with decision_pages.use_portal_context(show_status=is_operator):
+                body = decision_pages.mailbox_recovery_page(
+                    recovery,
+                    mb_label=label,
+                    csrf_token=csrf_token,
+                    review_token=review_token,
+                    notice=notice,
+                    selected=selected,
+                    return_to=return_to,
+                )
+            return self._respond(200, body, headers=headers)
+        except Exception:
+            return self._respond(500, decision_pages.page(
+                i18n.t('decisions.save_failed_title'),
+                f'<p><a href="/">{html.escape(i18n.t("nav.overview"))}</a></p>'))
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def _portal_recovery_post(self, label: str):
+        self.close_connection = True
+        acl = self.server.decision_access if isinstance(self.server, CardHTTPServer) else None
+        if not self._portal_writable() or acl is None:
+            return self._respond(404, '')
+        provider, principal = self._authenticate(acl)
+        if principal is None:
+            return self._respond(401, '')
+        if not self._origin_ok(allow_missing=False):
+            return self._respond(403, decision_pages.page(
+                i18n.t('decisions.denied_title'), f'<p>{i18n.t("decisions.denied_origin")}</p>'))
+        pairs = self._bounded_form(5)
+        form = dict(pairs or [])
+        allowed_fields = {'csrf', 'review_token', 'confirm_reviewed', 'selected', 'return_to'}
+        if (not pairs or len(pairs) != len(form)
+                or not {'csrf', 'review_token'}.issubset(form.keys())
+                or set(form.keys()) - allowed_fields):
+            return self._respond(400, '')
+        return_to = form.get('return_to', '').strip().lower()
+        if return_to not in {'', 'overview', 'leren', 'status'}:
+            return self._respond(400, '')
+        conn = None
+        try:
+            keys = cards.resolve_portal_session_keys()
+            key = keys[0]
+            if not decision_csrf.valid(keys, principal, self.headers, form['csrf'], secure=self._cookie_secure(provider)):
+                return self._respond(403, decision_pages.page(
+                    i18n.t('decisions.denied_title'), f'<p>{i18n.t("decisions.denied_csrf")}</p>'))
+            read_labels = acl.mailboxes(principal, Permission.READ_DECISIONS)
+            if label not in read_labels or not acl.allows(principal, Permission.MANAGE_WRITES, label):
+                return self._respond(403, '')
+            from . import instance as _instance
+            try:
+                mailbox = _instance.current_instance().address_for(label)
+            except (KeyError, RuntimeError):
+                return self._respond(404, '')
+            if not mailbox:
+                return self._respond(404, '')
+
+            sel = form.get('selected', '').strip()
+
+            def _recovery_redirect(notice_key: str):
+                rec_params = [f'melding={notice_key}']
+                if sel and len(read_labels) > 1 and sel in read_labels:
+                    rec_params.append(f'mailbox={urllib.parse.quote(sel, safe="")}')
+                if return_to in ('leren', 'status'):
+                    rec_params.append(f'return_to={return_to}')
+                loc = f'/mailbox/{urllib.parse.quote(label, safe="")}/recovery?' + '&'.join(rec_params)
+                return self._respond(303, '', headers=(('Location', loc),))
+
+            if form.get('confirm_reviewed', '').strip() != '1':
+                return _recovery_redirect('write_policy_confirm_required')
+
+            tok_status, tok_data = decision_csrf.verify_recovery_token(
+                keys,
+                form['review_token'],
+                principal=principal,
+                mailbox=mailbox,
+            )
+            if tok_status != 'ok' or tok_data is None:
+                return _recovery_redirect('write_policy_review_expired')
+
+            actor = decisions.actor_for(principal, key)
+            conn = self.server.store_factory()
+            result = portal_read.execute_mailbox_recovery_ack(
+                conn,
+                mailbox=mailbox,
+                actor=actor,
+                policy_id=int(tok_data['policy_id']),
+                count=int(tok_data['count']),
+                state_digest=str(tok_data['state_digest']),
+            )
+        except Exception:
+            return self._respond(500, decision_pages.page(
+                i18n.t('decisions.save_failed_title'),
+                f'<p><a href="/">{html.escape(i18n.t("nav.overview"))}</a></p>'))
+        finally:
+            if conn is not None:
+                conn.close()
+
+        if result == 'resumed':
+            params = []
+            if return_to in ('leren', 'status'):
+                params.append(f'weergave={return_to}')
+            if sel and len(read_labels) > 1 and sel in read_labels:
+                params.append(f'mailbox={urllib.parse.quote(sel, safe="")}')
+            params.append('melding=write_policy_resumed')
+            loc = '/?' + '&'.join(params)
+            return self._respond(303, '', headers=(('Location', loc),))
+
+        notice_key = {
+            'blocked_uncertain': 'write_policy_blocked_uncertain',
+            'uncertain_set_changed': 'write_policy_uncertain_set_changed',
+            'busy': 'write_policy_busy',
+        }.get(result)
+        if not notice_key:
+            return self._respond(400, '')
+        return _recovery_redirect(notice_key)
 
     def _portal_get(self, query, decision_id=None):
         server = self.server

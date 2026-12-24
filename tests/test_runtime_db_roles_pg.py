@@ -223,7 +223,7 @@ class RuntimeDbRolesPrivilegePgTests(DecisionFixture, unittest.TestCase):
             )
             self._assert_denied(
                 role,
-                "SELECT dokimasia.set_mailbox_write_pause(%s, false, 'attacker', 'resume', true, ARRAY[1]::bigint[])",
+                "SELECT dokimasia.set_mailbox_write_pause(%s, false, 'attacker', 'resume', true, 0, 1, repeat('a', 64))",
                 (BOX,),
             )
 

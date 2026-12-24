@@ -273,6 +273,10 @@ progress.catchup-bar::-webkit-progress-bar{background:var(--surface-2);border-ra
 progress.catchup-bar::-webkit-progress-value{background:var(--accent);border-radius:999px}
 progress.catchup-bar::-moz-progress-bar{background:var(--accent);border-radius:999px}
 .write-policy-uncertain{margin:.25rem 0 0;font-size:.84rem;color:var(--muted)}
+.recovery-table-wrap{overflow-x:auto;margin:.75rem 0}
+.recovery-confirm{display:flex;align-items:flex-start;gap:.55rem;margin:.85rem 0;padding:.75rem;border:1px solid var(--border);border-radius:8px;background:var(--surface-2)}
+.recovery-confirm input[type=checkbox]{margin-top:.2rem;flex:0 0 auto}
+.recovery-cli{margin:.65rem 0;padding:.75rem;border-radius:8px;background:var(--surface-2);border:1px solid var(--border);overflow-x:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.84rem}
 .flex-link{text-decoration:none;flex:1 1 16rem;min-width:0}
 .chip-row{display:flex;flex-wrap:wrap;gap:.4rem .75rem;align-items:center}
 .chip-row-sm{display:flex;flex-wrap:wrap;gap:.35rem .65rem;align-items:center;margin-top:.65rem}
@@ -669,27 +673,30 @@ def write_policy_controls(
     if csrf_token and mb_label:
         if paused or uncertain_n > 0:
             if mailbox.lower() in manageable_norm:
-                cmd = 'ack_resume' if uncertain_n > 0 else 'resume'
-                btn_lbl = i18n.t(
-                    'portal.write_policy.btn_ack_resume' if uncertain_n > 0
-                    else 'portal.write_policy.btn_resume'
-                )
-                exp_ids = ','.join(str(i) for i in _uncertain_action_ids(wp))
-                exp_input = (
-                    f'<input type="hidden" name="expected_action_ids" value="{escape(exp_ids)}">'
-                    if uncertain_n > 0 and exp_ids else ''
-                )
-                sel_input = f'<input type="hidden" name="selected" value="{escape(selected)}">' if selected else ''
-                ret_input = f'<input type="hidden" name="return_to" value="{escape(return_to)}">' if return_to else ''
-                btn_html = (
-                    f'<form method="post" action="/mailbox/{quote(mb_label, safe="")}/write-policy" '
-                    f'class="inline-form">'
-                    f'<input type="hidden" name="csrf" value="{escape(csrf_token)}">'
-                    f'<input type="hidden" name="command" value="{cmd}">'
-                    f'{exp_input}{sel_input}{ret_input}'
-                    f'<button type="submit" class="tap">{escape(btn_lbl)}</button>'
-                    f'</form>'
-                )
+                if uncertain_n > 0:
+                    rec_params = []
+                    if selected:
+                        rec_params.append(f'mailbox={quote(selected, safe="")}')
+                    if return_to in ('leren', 'status'):
+                        rec_params.append(f'return_to={quote(return_to, safe="")}')
+                    rec_href = f'/mailbox/{quote(mb_label, safe="")}/recovery' + (
+                        '?' + '&'.join(rec_params) if rec_params else ''
+                    )
+                    btn_lbl = i18n.t('portal.write_policy.btn_review_uncertain', n=uncertain_n)
+                    btn_html = f'<a class="tap primary" href="{rec_href}">{escape(btn_lbl)}</a>'
+                else:
+                    btn_lbl = i18n.t('portal.write_policy.btn_resume')
+                    sel_input = f'<input type="hidden" name="selected" value="{escape(selected)}">' if selected else ''
+                    ret_input = f'<input type="hidden" name="return_to" value="{escape(return_to)}">' if return_to else ''
+                    btn_html = (
+                        f'<form method="post" action="/mailbox/{quote(mb_label, safe="")}/write-policy" '
+                        f'class="inline-form">'
+                        f'<input type="hidden" name="csrf" value="{escape(csrf_token)}">'
+                        f'<input type="hidden" name="command" value="resume">'
+                        f'{sel_input}{ret_input}'
+                        f'<button type="submit" class="tap">{escape(btn_lbl)}</button>'
+                        f'</form>'
+                    )
         elif mailbox.lower() in writable_norm:
             cmd = 'pause'
             btn_lbl = i18n.t('portal.write_policy.btn_pause')
@@ -800,6 +807,8 @@ _WRITE_POLICY_OVERVIEW_NOTICES = frozenset({
     'write_policy_resumed',
     'write_policy_blocked_uncertain',
     'write_policy_uncertain_set_changed',
+    'write_policy_review_expired',
+    'write_policy_confirm_required',
     'write_policy_busy',
 })
 
@@ -862,26 +871,30 @@ def _write_policy_banner(
                 )
         form_html = ''
         if csrf_token and mb_label and mb.lower() in manageable_norm:
-            cmd = 'ack_resume' if uncertain_n > 0 else 'resume'
-            btn_lbl = i18n.t(
-                'portal.write_policy.btn_ack_resume' if uncertain_n > 0 else 'portal.write_policy.btn_resume'
-            )
-            exp_ids = ','.join(str(i) for i in _uncertain_action_ids(row))
-            exp_input = (
-                f'<input type="hidden" name="expected_action_ids" value="{escape(exp_ids)}">'
-                if uncertain_n > 0 and exp_ids else ''
-            )
-            sel_input = f'<input type="hidden" name="selected" value="{escape(selected)}">' if selected else ''
-            ret_input = f'<input type="hidden" name="return_to" value="{escape(return_to)}">' if return_to else ''
-            form_html = (
-                f'<form method="post" action="/mailbox/{quote(mb_label, safe="")}/write-policy" '
-                f'class="inline-form">'
-                f'<input type="hidden" name="csrf" value="{escape(csrf_token)}">'
-                f'<input type="hidden" name="command" value="{cmd}">'
-                f'{exp_input}{sel_input}{ret_input}'
-                f'<button type="submit" class="tap primary">{escape(btn_lbl)}</button>'
-                f'</form>'
-            )
+            if uncertain_n > 0:
+                rec_params = []
+                if selected:
+                    rec_params.append(f'mailbox={quote(selected, safe="")}')
+                if return_to in ('leren', 'status'):
+                    rec_params.append(f'return_to={quote(return_to, safe="")}')
+                rec_href = f'/mailbox/{quote(mb_label, safe="")}/recovery' + (
+                    '?' + '&'.join(rec_params) if rec_params else ''
+                )
+                btn_lbl = i18n.t('portal.write_policy.btn_review_uncertain', n=uncertain_n)
+                form_html = f'<a class="tap primary" href="{rec_href}">{escape(btn_lbl)}</a>'
+            else:
+                btn_lbl = i18n.t('portal.write_policy.btn_resume')
+                sel_input = f'<input type="hidden" name="selected" value="{escape(selected)}">' if selected else ''
+                ret_input = f'<input type="hidden" name="return_to" value="{escape(return_to)}">' if return_to else ''
+                form_html = (
+                    f'<form method="post" action="/mailbox/{quote(mb_label, safe="")}/write-policy" '
+                    f'class="inline-form">'
+                    f'<input type="hidden" name="csrf" value="{escape(csrf_token)}">'
+                    f'<input type="hidden" name="command" value="resume">'
+                    f'{sel_input}{ret_input}'
+                    f'<button type="submit" class="tap primary">{escape(btn_lbl)}</button>'
+                    f'</form>'
+                )
         items.append(
             f'<div class="write-policy-item">'
             f'<div><p><strong>{escape(display_mb)}</strong> — {escape(note)}</p>{unc_line}</div>'
@@ -893,6 +906,131 @@ def _write_policy_banner(
         f'<section class="panel alert-banner is-warn" role="alert" aria-labelledby="write-policy-paused">'
         f'<h2 id="write-policy-paused">{escape(i18n.t("portal.write_policy.paused_heading"))}</h2>'
         f'{"".join(items)}</section>'
+    )
+
+
+def mailbox_recovery_page(
+    recovery: dict,
+    *,
+    mb_label: str,
+    csrf_token: str,
+    review_token: str = '',
+    notice: str = '',
+    selected: str = '',
+    return_to: str = '',
+) -> str:
+    """Dedicated mailbox-scoped recovery page displaying EVERY uncertain action (0..200) or CLI fallback (201+)."""
+    from . import i18n, profile_actions as _pa
+
+    mailbox = str(recovery.get('mailbox') or '')
+    display_mb = mb_label.capitalize() if mb_label else mailbox
+    policy_id = int(recovery.get('policy_id') or 0)
+    uncertain_n = int(recovery.get('uncertain_count') or 0)
+    paused = bool(recovery.get('paused'))
+    exceeds = bool(recovery.get('exceeds_limit'))
+    max_display = int(recovery.get('max_display') or _pa.MAX_PORTAL_RECOVERY_ACTIONS)
+    actions = list(recovery.get('actions') or ())
+
+    back_params = []
+    if return_to in ('leren', 'status'):
+        back_params.append(f'weergave={quote(return_to, safe="")}')
+    if selected:
+        back_params.append(f'mailbox={quote(selected, safe="")}')
+    back_href = '/?' + '&'.join(back_params) if back_params else '/'
+
+    parts = [catchup_notice_html(notice)]
+    parts.append(
+        f'<section class="panel" aria-labelledby="recovery-heading">'
+        f'<h1 id="recovery-heading">{escape(i18n.t("portal.recovery.heading", mailbox=display_mb))}</h1>'
+        f'<p class="muted">{escape(i18n.t("portal.recovery.policy_meta", policy_id=policy_id, n=uncertain_n))}</p>'
+        f'<p>{escape(i18n.t("portal.recovery.intro"))}</p>'
+    )
+
+    if uncertain_n <= 0:
+        parts.append(f'<p class="muted">{escape(i18n.t("portal.recovery.empty_note"))}</p>')
+        if paused and csrf_token:
+            sel_input = f'<input type="hidden" name="selected" value="{escape(selected)}">' if selected else ''
+            ret_input = f'<input type="hidden" name="return_to" value="{escape(return_to)}">' if return_to else ''
+            parts.append(
+                f'<form method="post" action="/mailbox/{quote(mb_label, safe="")}/write-policy" class="inline-form">'
+                f'<input type="hidden" name="csrf" value="{escape(csrf_token)}">'
+                f'<input type="hidden" name="command" value="resume">'
+                f'{sel_input}{ret_input}'
+                f'<button type="submit" class="tap primary">{escape(i18n.t("portal.write_policy.btn_resume"))}</button>'
+                f'</form>'
+            )
+        else:
+            parts.append(f'<p>{escape(i18n.t("portal.recovery.already_active"))}</p>')
+    else:
+        rows_html = []
+        for item in actions:
+            aid = int(item['action_id'])
+            eff = str(item.get('effective_action') or '')
+            created = stamp(item.get('created_at')) if item.get('created_at') else '-'
+            recorded = stamp(item.get('receipt_recorded_at')) if item.get('receipt_recorded_at') else created
+            r_status = str(item.get('receipt_status') or 'uncertain')
+            r_reason = str(item.get('receipt_reason') or '')
+            unc_text = f'{r_status}: {r_reason}' if r_reason else r_status
+            check_text = i18n.t(_pa.recovery_check_guidance_key(eff, r_reason))
+            rows_html.append(
+                f'<tr>'
+                f'<td><code>#{aid}</code></td>'
+                f'<td><code>{escape(eff)}</code></td>'
+                f'<td>{created}<br><span class="muted">{recorded}</span></td>'
+                f'<td>{escape(unc_text)}</td>'
+                f'<td>{escape(check_text)}</td>'
+                f'</tr>'
+            )
+        parts.append(
+            f'<div class="recovery-table-wrap"><table>'
+            f'<thead><tr>'
+            f'<th>{escape(i18n.t("portal.recovery.col_id"))}</th>'
+            f'<th>{escape(i18n.t("portal.recovery.col_operation"))}</th>'
+            f'<th>{escape(i18n.t("portal.recovery.col_time"))}</th>'
+            f'<th>{escape(i18n.t("portal.recovery.col_uncertainty"))}</th>'
+            f'<th>{escape(i18n.t("portal.recovery.col_check"))}</th>'
+            f'</tr></thead>'
+            f'<tbody>{"".join(rows_html)}</tbody>'
+            f'</table></div>'
+        )
+        if exceeds:
+            cli_cmd = (
+                f'python3 -m dokimasia.profile_actions recovery-review --mailbox {mailbox} '
+                f'--out-manifest /tmp/recovery-review.json\n'
+                f'printf "CONFIRM {mailbox} {uncertain_n}\\n" | '
+                f'python3 -m dokimasia.profile_actions resume --mailbox {mailbox} '
+                f'--review-manifest /tmp/recovery-review.json --confirm-stdin'
+            )
+            parts.append(
+                f'<section class="panel alert-banner is-warn" role="alert">'
+                f'<h2>{escape(i18n.t("portal.recovery.cli_limit_heading", n=uncertain_n))}</h2>'
+                f'<p>{escape(i18n.t("portal.recovery.cli_limit_note", shown=min(len(actions), max_display), n=uncertain_n))}</p>'
+                f'<pre class="recovery-cli">{escape(cli_cmd)}</pre>'
+                f'</section>'
+            )
+        elif csrf_token and review_token:
+            sel_input = f'<input type="hidden" name="selected" value="{escape(selected)}">' if selected else ''
+            ret_input = f'<input type="hidden" name="return_to" value="{escape(return_to)}">' if return_to else ''
+            parts.append(
+                f'<form method="post" action="/mailbox/{quote(mb_label, safe="")}/recovery">'
+                f'<input type="hidden" name="csrf" value="{escape(csrf_token)}">'
+                f'<input type="hidden" name="review_token" value="{escape(review_token)}">'
+                f'{sel_input}{ret_input}'
+                f'<label class="recovery-confirm">'
+                f'<input type="checkbox" name="confirm_reviewed" value="1" required>'
+                f'<span>{escape(i18n.t("portal.recovery.confirm_label", n=uncertain_n))}</span>'
+                f'</label>'
+                f'<button type="submit" class="tap primary">{escape(i18n.t("portal.recovery.btn_confirm_resume"))}</button>'
+                f'</form>'
+            )
+
+    parts.append(f'<p class="mt-md"><a href="{back_href}">{escape(i18n.t("portal.recovery.back_overview"))}</a></p></section>')
+    return page(
+        i18n.t('portal.recovery.title', mailbox=display_mb),
+        ''.join(parts),
+        wide=True,
+        selected=selected,
+        active_tab='overview',
     )
 
 
