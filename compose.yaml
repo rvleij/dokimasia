@@ -300,6 +300,9 @@ services:
       DOKIMASIA_INSTANCE_CONFIG: /config/instance.toml
       DOKIMASIA_WATCHDOG_STATE: /state/watchdog
       DOKIMASIA_STATE_DIR: /state
+      DOKIMASIA_MONITOR_PGHOST: postgres
+      DOKIMASIA_MONITOR_PGPORT: "5432"
+      DOKIMASIA_MONITOR_PGDATABASE: ${PGDATABASE:-dokimasia}
     volumes:
       # Docker socket is root-equivalent even when mounted :ro; opt-in only.
       - /var/run/docker.sock:/var/run/docker.sock:ro
@@ -350,6 +353,9 @@ services:
       DOKIMASIA_INSTANCE_CONFIG: /config/instance.toml
       DOKIMASIA_WATCHDOG_STATE: /state/watchdog
       DOKIMASIA_OPS_STATE: /state/ops
+      DOKIMASIA_MONITOR_PGHOST: postgres
+      DOKIMASIA_MONITOR_PGPORT: "5432"
+      DOKIMASIA_MONITOR_PGDATABASE: ${PGDATABASE:-dokimasia}
       # Always listen on container port 8794 even when host port DOKIMASIA_STATUS_PORT is customized.
       DOKIMASIA_STATUS_PORT: "8794"
     ports:

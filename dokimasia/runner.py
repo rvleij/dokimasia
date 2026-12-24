@@ -381,6 +381,7 @@ class Runner:
                 env["DOKIMASIA_DSN"] = resolved
                 if has_worker_role:
                     for key in (
+                        "PGUSER",
                         "PGPASSWORD",
                         "POSTGRES_PASSWORD",
                         "DOKIMASIA_WORKER_PGPASSWORD",

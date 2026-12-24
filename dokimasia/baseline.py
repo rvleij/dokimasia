@@ -697,6 +697,11 @@ def resolve_role_dsn(
     role_pw = str(environ.get(f"DOKIMASIA_{upper}_PGPASSWORD", "")).strip()
     if role_pw:
         host = str(environ.get(f"DOKIMASIA_{upper}_PGHOST", "")).strip() or str(environ.get("PGHOST", "")).strip()
+        if not host:
+            raise RuntimeError(
+                f"DOKIMASIA_{upper}_PGPASSWORD is set without DOKIMASIA_{upper}_PGHOST or PGHOST; "
+                "refusing silent fallback to owner DB credentials"
+            )
         port = (
             str(environ.get(f"DOKIMASIA_{upper}_PGPORT", "")).strip()
             or str(environ.get("PGPORT", "")).strip()
@@ -708,8 +713,7 @@ def resolve_role_dsn(
             or "dokimasia"
         )
         user = str(environ.get(f"DOKIMASIA_{upper}_PGUSER", "")).strip() or f"dokimasia_{role_key}"
-        if host:
-            return _build_pg_uri(user=user, password=role_pw, host=host, port=port, dbname=dbname)
+        return _build_pg_uri(user=user, password=role_pw, host=host, port=port, dbname=dbname)
 
     if env is not None:
         fallback_dsn = str(environ.get("DOKIMASIA_DSN", "")).strip()

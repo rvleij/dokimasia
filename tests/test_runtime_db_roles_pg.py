@@ -67,6 +67,16 @@ class RuntimeRoleDsnUnitTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             baseline.resolve_role_dsn("admin", env={})
 
+        # Fail closed when role password is set without host coordinates (never silently fall back to owner).
+        with self.assertRaises(RuntimeError):
+            baseline.resolve_role_dsn(
+                "worker",
+                env={
+                    "DOKIMASIA_WORKER_PGPASSWORD": "worker-secret",
+                    "DOKIMASIA_DSN": "postgresql://dokimasia:owner@postgres:5432/dokimasia",
+                },
+            )
+
     def test_runner_child_env_prefers_worker_role_and_strips_owner_password(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -89,6 +99,7 @@ class RuntimeRoleDsnUnitTests(unittest.TestCase):
                 child["DOKIMASIA_DSN"],
                 "postgresql://dokimasia_worker:worker-secret@postgres:5432/dokimasia",
             )
+            self.assertNotIn("PGUSER", child)
             self.assertNotIn("PGPASSWORD", child)
             self.assertNotIn("DOKIMASIA_WORKER_PGPASSWORD", child)
 
@@ -116,6 +127,7 @@ class RuntimeRoleDsnUnitTests(unittest.TestCase):
             child["DOKIMASIA_DSN"],
             "postgresql://dokimasia_ops:ops-secret@postgres:5432/dokimasia",
         )
+        self.assertNotIn("PGUSER", child)
         self.assertNotIn("PGPASSWORD", child)
         self.assertNotIn("DOKIMASIA_OPS_PGPASSWORD", child)
 
@@ -330,15 +342,45 @@ class RuntimeDbRolesPrivilegePgTests(DecisionFixture, unittest.TestCase):
             (BOX,),
         )
 
-    def test_profile_actions_auto_pause_runs_under_worker_role(self):
-        # Verify profile_actions.drain() uses worker_pause_mailbox_writes cleanly when uncertain.
+    def test_profile_actions_worker_pause_helper_manual_uidvalidity_and_reason_clamp(self):
+        import psycopg2.extras
+
+        # 1. Manual/auto uncertain pause via RealDictCursor (matches drain() / _run_manual()).
+        with closing(db("dokimasia_worker")) as conn:
+            with conn, conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                profile_actions.worker_pause_mailbox(cur, BOX, "uncertain_action")
+        pol1 = self.query(
+            "SELECT mode, actor, reason FROM dokimasia.profile_action_policy "
+            "WHERE mailbox = %s ORDER BY policy_id DESC LIMIT 1",
+            (BOX,),
+        )
+        self.assertEqual(pol1, [("card_only", "system:profile-outbox", "uncertain_action")])
+
+        # 2. UIDVALIDITY change pause via plain cursor (matches main._set_inbox_generation()).
+        self.query("DELETE FROM dokimasia.profile_action_policy WHERE mailbox = %s", (BOX,))
         with closing(db("dokimasia_worker")) as conn:
             with conn, conn.cursor() as cur:
-                cur.execute("SELECT dokimasia.worker_pause_mailbox_writes(%s, 'uncertain_action')", (BOX,))
-                res = cur.fetchone()[0]
-                self.assertTrue(res["ok"])
-        # Confirm helper exists and callable via profile_actions module reference.
-        self.assertTrue(hasattr(profile_actions, "drain"))
+                profile_actions.worker_pause_mailbox(
+                    cur, BOX, "uidvalidity_changed", fallback_actor="system:uidvalidity",
+                )
+        pol2 = self.query(
+            "SELECT mode, actor, reason FROM dokimasia.profile_action_policy "
+            "WHERE mailbox = %s ORDER BY policy_id DESC LIMIT 1",
+            (BOX,),
+        )
+        self.assertEqual(pol2, [("card_only", "system:uidvalidity", "uidvalidity_changed")])
+
+        # 3. Overlong reason is clamped to 120 characters.
+        self.query("DELETE FROM dokimasia.profile_action_policy WHERE mailbox = %s", (BOX,))
+        with closing(db("dokimasia_worker")) as conn:
+            with conn, conn.cursor() as cur:
+                profile_actions.worker_pause_mailbox(cur, BOX, "x" * 300)
+        pol3 = self.query(
+            "SELECT length(reason) FROM dokimasia.profile_action_policy "
+            "WHERE mailbox = %s ORDER BY policy_id DESC LIMIT 1",
+            (BOX,),
+        )
+        self.assertEqual(pol3, [(120,)])
 
 
 if __name__ == "__main__":

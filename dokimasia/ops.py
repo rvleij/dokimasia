@@ -341,6 +341,7 @@ def _job_env(base_env=None) -> dict[str, str]:
             env['DOKIMASIA_DSN'] = resolved
             if has_ops_role:
                 for key in (
+                    'PGUSER',
                     'PGPASSWORD',
                     'POSTGRES_PASSWORD',
                     'DOKIMASIA_OPS_PGPASSWORD',

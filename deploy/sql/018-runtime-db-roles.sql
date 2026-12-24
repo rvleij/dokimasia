@@ -18,11 +18,15 @@ CREATE OR REPLACE FUNCTION dokimasia.worker_pause_mailbox_writes(
     AS $$
 DECLARE v_policy_id bigint;
 DECLARE v_current_mode text;
+DECLARE v_reason text;
+DECLARE v_actor text;
 BEGIN
     IF p_mailbox IS NULL OR btrim(p_mailbox) = ''
        OR p_reason IS NULL OR btrim(p_reason) = '' THEN
         RAISE check_violation USING MESSAGE = 'invalid mailbox auto-pause parameters';
     END IF;
+    v_reason := left(btrim(p_reason), 120);
+    v_actor := CASE WHEN v_reason = 'uidvalidity_changed' THEN 'system:uidvalidity' ELSE 'system:profile-outbox' END;
     IF NOT EXISTS (SELECT 1 FROM dokimasia.mailbox WHERE addr = p_mailbox) THEN
         RAISE check_violation USING MESSAGE = 'unknown mailbox';
     END IF;
@@ -42,7 +46,7 @@ BEGIN
     END IF;
 
     INSERT INTO dokimasia.profile_action_policy(mailbox, mode, actor, reason)
-    VALUES (p_mailbox, 'card_only', 'system:profile-outbox', p_reason)
+    VALUES (p_mailbox, 'card_only', v_actor, v_reason)
     RETURNING policy_id INTO v_policy_id;
 
     RETURN jsonb_build_object(

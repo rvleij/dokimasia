@@ -2381,8 +2381,8 @@ def _set_inbox_generation(cfg, store, uv):
             try:
                 with profile_actions.obs.transaction(dsn) as cur:
                     superseded = profile_actions.supersede_stale_uidvalidity(cur, cfg.imap.mailbox, prev_uv)
-                    profile_actions.set_phase(
-                        cur, cfg.imap.mailbox, 'card_only', 'system:uidvalidity', 'uidvalidity_changed',
+                    profile_actions.worker_pause_mailbox(
+                        cur, cfg.imap.mailbox, 'uidvalidity_changed', fallback_actor='system:uidvalidity',
                     )
             except Exception as exc:
                 log.warning(
