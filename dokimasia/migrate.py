@@ -13,6 +13,7 @@ import argparse
 import json
 import os
 import pathlib
+import re
 import sys
 from urllib.parse import quote
 
@@ -546,6 +547,18 @@ _ROLE_LOGIN_PROBES = {
 }
 
 
+_LOGIN_CHECK_ROLES = tuple(_ROLE_LOGIN_PROBES.keys())
+_URI_CRED_RE = re.compile(r"://[^/\s@]+@")
+_KV_PW_RE = re.compile(r"(?i)(password\s*=\s*)(\S+)")
+
+
+def _sanitize_error(exc: Exception) -> str:
+    """Return a concise exception string with any embedded URI/libpq password redacted."""
+    msg = _URI_CRED_RE.sub("://***@", str(exc))
+    msg = _KV_PW_RE.sub(r"\1***", msg)
+    return f"{type(exc).__name__}: {msg}"
+
+
 def _connection_coords_from_dsn(dsn: str) -> tuple[str, str, str]:
     """Extract (host, port, dbname) from a URI or libpq key=value DSN without retaining credentials."""
     raw = (dsn or "").strip()
@@ -577,24 +590,30 @@ def verify_role_logins(
     explicit_role_dsns: dict[str, str | None] | None = None,
 ) -> dict:
     """Open real PostgreSQL connections for every configured non-owner role and verify identity & attributes."""
-    from .service_env import assert_non_owner_dsn, build_pg_uri
+    from .service_env import assert_non_owner_dsn
 
     host, port, dbname = _connection_coords_from_dsn(dsn)
     explicit = explicit_role_dsns or {}
     verified: list[dict] = []
     failures: list[dict] = []
-    for role_name, pw in role_passwords.items():
+    for role_name in _LOGIN_CHECK_ROLES:
+        pw = role_passwords.get(role_name)
         direct = (explicit.get(role_name) or "").strip()
         if not direct and not pw:
             continue
         short = role_name.removeprefix("dokimasia_")
         try:
-            role_dsn = (
-                assert_non_owner_dsn(direct, role=short)
-                if direct
-                else build_pg_uri(user=role_name, password=str(pw), host=host, port=port, dbname=dbname)
-            )
-            rconn = psycopg2.connect(role_dsn, connect_timeout=10)
+            if direct:
+                rconn = psycopg2.connect(assert_non_owner_dsn(direct, role=short), connect_timeout=10)
+            else:
+                rconn = psycopg2.connect(
+                    host=host,
+                    port=port,
+                    dbname=dbname,
+                    user=role_name,
+                    password=str(pw),
+                    connect_timeout=10,
+                )
             try:
                 rconn.set_session(readonly=True)
                 with rconn.cursor() as cur:
@@ -628,7 +647,7 @@ def verify_role_logins(
             finally:
                 rconn.close()
         except Exception as exc:
-            failures.append({"role": role_name, "error": f"{type(exc).__name__}: {exc}"})
+            failures.append({"role": role_name, "error": _sanitize_error(exc)})
     return {"ok": not failures and bool(verified), "verified": verified, "failures": failures}
 
 
@@ -772,7 +791,7 @@ def run_staged_migration_tx(
             return outcome
         except Exception as exc:
             tx["status"] = "failed"
-            tx["error"] = f"{type(exc).__name__}: {exc}"
+            tx["error"] = _sanitize_error(exc)
             _atomic_write_json(tx_path, tx)
             raise
 
@@ -1006,7 +1025,7 @@ def main(argv: list[str] | None = None) -> int:
                 sql_dir=args.sql_dir,
             )
     except Exception as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}, indent=2), file=sys.stderr)
+        print(json.dumps({"ok": False, "error": _sanitize_error(exc)}, indent=2), file=sys.stderr)
         return 1
 
     print(json.dumps(result, indent=2, default=str))
