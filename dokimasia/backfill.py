@@ -55,7 +55,6 @@ _IMAP_MONTHS = (
     "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 )
 _LIST_MAILBOX_RE = re.compile(r'\((?P<flags>[^)]*)\)\s+(?:"[^"]*"|NIL)\s+(?P<name>.+)$')
-_DMARC_FAIL_RE = re.compile(r"(?:^|[;\s])dmarc\s*=\s*fail\b", re.I)
 
 
 def _is_dmarc_pass(parsed_msg, *, authserv_id: str = "") -> bool:
@@ -279,10 +278,8 @@ def should_skip_inbound(parsed_msg, *, authserv_id: str = "") -> tuple[bool, str
             return True, "dmarc_fail"
     else:
         ar_headers = parsed_msg.get_all("Authentication-Results") or []
-        if ar_headers:
-            top_clean = features._strip_ar_comments_and_quotes(str(ar_headers[0] or "")).lower()
-            if _DMARC_FAIL_RE.search(top_clean):
-                return True, "dmarc_fail"
+        if ar_headers and features.has_unscoped_dmarc_fail(str(ar_headers[0] or "")):
+            return True, "dmarc_fail"
 
     rspamd = features.rspamd_evidence(parsed_msg)
     score = rspamd.get("score")

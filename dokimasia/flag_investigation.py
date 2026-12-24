@@ -89,10 +89,14 @@ def _signed_list(msg, edge, own):
     """Match an aligned, full-body DKIM pass to a signature covering List-Id."""
     signatures = msg.get_all('DKIM-Signature', [])
     for clause in edge.dkim_passes:
-        domains = re.findall(r'\sheader\.d=([^\s]*)', clause, re.I | re.ASCII)
-        prefixes = re.findall(r'\sheader\.b=([^\s]*)', clause, re.I | re.ASCII)
-        if (len(domains) != 1 or len(prefixes) != 1 or registrable_domain(domains[0]) != own
-                or not re.fullmatch(r'[A-Za-z0-9+/]{8,}=*', prefixes[0])):
+        domains = clause.values('header.d')
+        prefixes = clause.values('header.b')
+        if len(domains) != 1 or len(prefixes) != 1:
+            continue
+        domain = features._extract_ar_domain(domains[0], allow_address=False)
+        prefix = features._clean_ar_token(prefixes[0])
+        if (not domain or registrable_domain(domain) != own
+                or not re.fullmatch(r'[A-Za-z0-9+/]{8,}=*', prefix)):
             continue
         matches = []
         for field in signatures:
@@ -100,8 +104,8 @@ def _signed_list(msg, edge, own):
             if any(len(item) != 2 for item in pairs):
                 continue
             tags = {k.strip().lower(): re.sub(r'\s+', '', v) for k, v in pairs}
-            if (len(tags) == len(pairs) and tags.get('d', '').lower() == domains[0].lower()
-                    and tags.get('b', '').startswith(prefixes[0])):
+            if (len(tags) == len(pairs) and tags.get('d', '').lower().rstrip('.') == domain
+                    and tags.get('b', '').startswith(prefix)):
                 matches.append(tags)
         if len(matches) == 1 and 'l' not in matches[0] and {'from', 'list-id'} <= set(matches[0].get('h', '').lower().split(':')):
             return True
