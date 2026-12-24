@@ -5,6 +5,10 @@ install that version explicitly before moving to `2026.12.20`. A floating
 `latest` or `edge` can skip it. If you already run a newer version, **do not
 downgrade**. Use that release's host upgrade and recovery instructions.
 
+**Already on .19.1?** [v2026.12.19.2](releases/v2026.12.19.2.md) keeps the
+same host layout and adds migration 023 for worker decision permissions.
+Run the normal migration step even if you granted the mail lock manually.
+
 ## Choose your update path
 
 Check **Status → Automatic Updates** and the running version. The updater

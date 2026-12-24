@@ -8,6 +8,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Sta
 
 ## Unreleased
 
+## [2026.12.19.2] — Restore mailbox polling for restricted workers
+
+[Release notes](docs/releases/v2026.12.19.2.md)
+
+### Fixed
+
+- Fixed `InsufficientPrivilege: permission denied for function lock_decision_mail`
+  under `dokimasia_worker` after the least-privilege runtime role rollout.
+  Migration 023 restores decision intake, Stage 2 and decision alerts. It also
+  lets legacy feedback ingestion check for an existing review question.
+  The migration is safe after a manual mail lock grant.
+
 ## [2026.12.19.1] — Clean installs and automatic upgrade bridge
 
 [Release notes](docs/releases/v2026.12.19.1.md) · [Standard Compose recovery](docs/updating.md#standard-compose-recovery) · [Attested upgrades](docs/release-playbook.md#install-the-bridge)
