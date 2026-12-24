@@ -207,6 +207,51 @@ class RuntimeDbRolesPrivilegePgTests(DecisionFixture, unittest.TestCase):
                 with conn, conn.cursor() as cur:
                     cur.execute(sql, params)
 
+    def test_runtime_function_privileges(self):
+        # Direct application calls. Trigger functions run through their table triggers.
+        worker = "dokimasia_worker"
+        cards = "dokimasia_cards"
+        ops = "dokimasia_ops"
+        publisher = "dokimasia_research_ready"
+        roles = {worker, cards, ops, publisher, "dokimasia_monitor", "public"}
+        expected = {
+            "lock_decision_mail(text,bigint,bigint)": {worker, cards},
+            "research_has_review_question(text,bigint)": {worker, cards, publisher},
+            "lock_decision_research(text,bigint)": {cards, publisher},
+            "legacy_research_answered(text,bigint)": {publisher},
+            "worker_pause_mailbox_writes(text,text)": {worker},
+            "expire_decisions()": {ops},
+            "dismiss_sent_watch_alert(bigint,text[],text)": {cards},
+            "enqueue_profile_manual(bigint,text,integer,text,text,bigint,text)": {cards},
+            "manage_payment_anchor(text,text,text,text,text)": {cards},
+            "portal_approve_link_host(bigint,text,text,text,text)": {cards},
+            "portal_approve_sister_domain(bigint,text,text,text,text)": {cards},
+            "portal_catchup_command(text,text,text,integer,boolean,text)": {cards},
+            "portal_revoke_link_host(bigint,text,text)": {cards},
+            "portal_revoke_sister_domain(bigint,text,text)": {cards},
+            "portal_verify_payment_anchor(bigint,text,text,text)": {cards},
+            "resolve_verified_iban_receipt(text,bigint,text,text)": {cards},
+            "set_mailbox_write_pause(text,boolean,text,text,boolean,bigint,integer,text)": {cards},
+        }
+        for dropped in (
+            "set_mailbox_write_pause(text,boolean,text,text,boolean)",
+            "set_mailbox_write_pause(text,boolean,text,text,boolean,bigint[])",
+        ):
+            with self.subTest(dropped_signature=dropped):
+                row = self.query("SELECT to_regprocedure(%s)", ("dokimasia." + dropped,))
+                self.assertEqual(row, [(None,)])
+        for signature, allowed in expected.items():
+            with self.subTest(signature=signature):
+                rows = self.query(
+                    "SELECT role FROM unnest(%s::text[]) AS role "
+                    "WHERE has_function_privilege(role, %s, 'EXECUTE')",
+                    (list(roles), "dokimasia." + signature),
+                )
+                self.assertEqual({role for role, in rows}, allowed)
+        # Ops also uses these existing shared clock helpers for quiet hours.
+        with closing(db(ops)) as conn, conn.cursor() as cur:
+            cur.execute("SELECT decision_notice_quiet_end(decision_notice_clock())")
+
     def test_all_three_runtime_roles_denied_ddl_and_governance_tables(self):
         for role in ("dokimasia_worker", "dokimasia_ops", "dokimasia_monitor"):
             self._assert_denied(role, "CREATE TABLE dokimasia.evil_runtime_tbl (x int)")

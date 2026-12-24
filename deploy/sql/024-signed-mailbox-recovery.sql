@@ -1,4 +1,4 @@
--- 023-signed-mailbox-recovery.sql
+-- 024-signed-mailbox-recovery.sql
 -- Idempotent migration for:
 --   1. Append-only profile_action_receipt_resolution + immutability triggers on
 --      profile_action_receipt and profile_action_receipt_resolution.
