@@ -3,21 +3,24 @@ dokimasia.init_cli, and scripts/export_public_release.py.
 """
 from __future__ import annotations
 
+import json
 import os
 import stat
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest import mock
 
 import psycopg2
+from psycopg2.extras import RealDictCursor
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from dokimasia import config as cfg_mod, decision_access, init_cli, instance, migrate, store
+from dokimasia import config as cfg_mod, decision_access, init_cli, instance, migrate, profile_actions, store
 import export_public_release
 
 SOCKET = os.environ.get("DOKIMASIA_DECISIONS_TEST_SOCKET")
@@ -271,8 +274,8 @@ class MigrateBaselinePgTests(unittest.TestCase):
             allow_nologin_cards=True,
         )
         self.assertTrue(res1["ok"])
-        self.assertEqual(res1["migration"]["applied"], list(range(1, 23)))
-        self.assertEqual(res1["migration"]["current_version"], 22)
+        self.assertEqual(res1["migration"]["applied"], list(range(1, 24)))
+        self.assertEqual(res1["migration"]["current_version"], 23)
         self.assertEqual(res1["migration"]["phase"], "post-017")
 
         # Verify read-only check passes and fresh defaults are active + UTC
@@ -344,7 +347,7 @@ class MigrateBaselinePgTests(unittest.TestCase):
         self.assertTrue(adopted["ok"])
         self.assertEqual(adopted["adopted"]["status"], "adopted")
         self.assertEqual(adopted["adopted"]["version"], 1)
-        self.assertEqual(adopted["migration"]["current_version"], 22)
+        self.assertEqual(adopted["migration"]["current_version"], 23)
 
         # Subsequent verify passes cleanly and re-running adopt is idempotent
         v_after = migrate.run_migrate(_admin_dsn(), verify_only=True)
@@ -559,6 +562,78 @@ class MigrateBaselinePgTests(unittest.TestCase):
                     self.assertEqual(cur.fetchone(), (True, "UTC"))
             finally:
                 conn.close()
+
+    def test_worker_grants_upgrade_after_manual_mail_lock_hotfix(self):
+        self._reset_schema()
+        with tempfile.TemporaryDirectory() as td:
+            for migration in store.discover_migrations():
+                if migration["version"] <= 22:
+                    (Path(td) / migration["name"]).write_bytes(migration["path"].read_bytes())
+            migrate.run_migrate(_admin_dsn(), sql_dir=Path(td), allow_nologin_cards=True)
+
+        with closing(psycopg2.connect(_admin_dsn())) as admin:
+            with admin, admin.cursor() as cur:
+                cur.execute("GRANT EXECUTE ON FUNCTION dokimasia.lock_decision_mail(text,bigint,bigint) "
+                            "TO dokimasia_worker")
+            result = migrate.run_migrate(_admin_dsn(), allow_nologin_cards=True)
+            self.assertEqual(result["migration"]["applied"], [23])
+            # Replay the SQL itself, bypassing the migration ledger's no-op.
+            with admin, admin.cursor() as cur:
+                cur.execute((store.SQL_DIR / "023-runtime-db-roles-worker-grants.sql").read_text(encoding="utf-8"))
+                for signature in ("lock_decision_mail(text,bigint,bigint)", "research_has_review_question(text,bigint)"):
+                    cur.execute("SELECT has_function_privilege('dokimasia_worker', %s, 'EXECUTE')",
+                                ("dokimasia." + signature,))
+                    self.assertTrue(cur.fetchone()[0])
+
+    def test_worker_login_can_process_mail_and_legacy_feedback(self):
+        self._reset_schema()
+        box = "worker@example.org"
+        sender = "sender@example.test"
+        # This module runs serially because LOGIN is cluster-wide.
+        with closing(psycopg2.connect(_admin_dsn())) as admin:
+            admin.autocommit = True
+            try:
+                migrate.run_migrate(_admin_dsn(), allow_nologin_cards=True, worker_password="worker-test-password")
+                dsn = psycopg2.extensions.make_dsn(_admin_dsn(), user="dokimasia_worker",
+                                                   password="worker-test-password")
+                with closing(store.Store(dsn)) as worker:
+                    worker.mailbox = box
+                    with worker.db.cursor() as cur:
+                        cur.execute("SELECT session_user, rolsuper, rolbypassrls, "
+                                    "pg_has_role(relowner, 'USAGE') FROM pg_roles, pg_class "
+                                    "WHERE rolname = current_user AND pg_class.oid = 'dokimasia.mail'::regclass")
+                        self.assertEqual(cur.fetchone(), ("dokimasia_worker", False, False, False))
+
+                    with self.subTest(path="intake and Stage 2"), worker.db, worker.db.cursor(
+                        cursor_factory=RealDictCursor
+                    ) as cur:
+                        cur.execute("INSERT INTO mail(mailbox,uidvalidity,uid,from_addr,message_id,first_seen,status) "
+                                    "VALUES(%s,17,1,%s,'<mail@example.test>',1,'classified')", (box, sender))
+                        args = dict(mailbox=box, uv=17, uid=1, snapshot="a" * 64,
+                                    dossier={"sender_unique": True}, action="flag", colour="orange",
+                                    may_flag=True, may_move=False)
+                        decision_id = profile_actions.intake(cur, **args)
+                        self.assertIsNotNone(decision_id)
+                        result = profile_actions.enqueue_stage2_action(cur, **args, kind="review", text="TEST")
+                        self.assertTrue(result["reused"])
+                        self.assertEqual(result["decision_id"], decision_id)
+                        self.assertIsNotNone(result["action_id"])
+                        cur.execute("SELECT status FROM profile_action_outbox WHERE decision_id=%s", (decision_id,))
+                        self.assertEqual(cur.fetchall(), [{"status": "pending"}])
+
+                    # No research_ready version, so ingestion must check for a managed review question.
+                    with self.subTest(path="legacy feedback"), tempfile.TemporaryDirectory() as td:
+                        with worker.db.cursor() as cur:
+                            cur.execute("INSERT INTO escalations(created_at,mailbox,message_id,from_addr,status) "
+                                        "VALUES (1,%s,'<case@example.test>',%s,'queued') RETURNING id", (box, sender))
+                            case = cur.fetchone()[0]
+                        payload = dict(mailbox=box, escalation_id=case, sender=sender, dossier="TEST", verdict="review")
+                        path = Path(td) / "feedback.jsonl"
+                        path.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+                        self.assertEqual(worker.ingest_reputation(path), 1)
+            finally:
+                with admin.cursor() as cur:
+                    cur.execute("ALTER ROLE dokimasia_worker NOLOGIN PASSWORD NULL")
 
     def test_runtime_roles_provision_login_and_open_store_without_ddl(self):
         from scripts.baseline_harvest import BaselineWriter
