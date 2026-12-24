@@ -853,6 +853,33 @@ def run_paired_multiturn_benchmark() -> dict:
     brand_domains = {'ABN AMRO': ('abnamro.nl',), 'Microsoft': ('microsoft.com',)}
     mailbox = 'user@example.com'
 
+    _OUTCOME_ENUM = {
+        'upgrade': 'upgrade',
+        'no_change': 'no_change',
+        'keep_human': 'keep_human',
+        'soft_clear': 'soft_clear',
+        'iban_observed_clear': 'iban_observed_clear',
+        'iban_verified_clear': 'iban_verified_clear',
+    }
+    _TRUST_TIER_ENUM = {'observed': 'observed', 'verified': 'verified'}
+    _REASON_CODE_RE = __import__('re').compile(r'^[a-z0-9_:,.-]{1,96}$')
+
+    def _safe_code(val) -> str | None:
+        if val is None:
+            return None
+        text = str(val).strip()
+        if not text or not _REASON_CODE_RE.fullmatch(text):
+            return 'redacted_code'
+        return text
+
+    def _safe_codes(vals) -> list[str]:
+        out: list[str] = []
+        for item in sorted(vals or ()):
+            code = _safe_code(item)
+            if code:
+                out.append(code)
+        return out
+
     def _eval_turn(
         *,
         turn_id: str,
@@ -861,14 +888,14 @@ def run_paired_multiturn_benchmark() -> dict:
         relation: dict,
         identity_ctx: dict,
         thread_pivot: dict | None = None,
-        anchor_iban: str = '',
-        observed_iban: str = '',
+        anchor_val: str = '',
+        observed_val: str = '',
         sender_prior_asks: dict | None = None,
         style_sample_n: int = 0,
         human_trusted: bool = False,
         inv_result: dict | None = None,
         inv_evidence: dict | None = None,
-        iban_website_proof: dict | None = None,
+        website_proof: dict | None = None,
         rdap_young: bool = False,
         history_hits: int | None = None,
         sent_to: int | None = None,
@@ -877,9 +904,9 @@ def run_paired_multiturn_benchmark() -> dict:
         facts = features.sender_facts(msg, brands)
         body = features.body_text(msg)
         links = features.extract_links(msg, 25, include_plain=True)
-        anchors_arg = [{'iban': anchor_iban}] if anchor_iban else []
-        if observed_iban:
-            anchors_arg.append({'iban': observed_iban, 'trust_level': 'observed'})
+        anchors_arg = [{'iban': anchor_val}] if anchor_val else []
+        if observed_val:
+            anchors_arg.append({'iban': observed_val, 'trust_level': 'observed'})
         payment = bills.payment_deviation(
             bills.extract_body_ibans(body),
             anchors_arg,
@@ -941,7 +968,7 @@ def run_paired_multiturn_benchmark() -> dict:
                 relation=relation,
                 links=links,
                 rdap_young=rdap_young,
-                iban_website_proof=iban_website_proof,
+                iban_website_proof=website_proof,
                 tool_evidence=inv_evidence,
                 verdict_obj=verdict,
                 identity_ctx=identity_ctx,
@@ -949,19 +976,21 @@ def run_paired_multiturn_benchmark() -> dict:
             final_level = int(contract['target_level'])
         else:
             final_level = int(decision.level)
+        outcome_val = _OUTCOME_ENUM.get(str(contract['outcome'])) if contract else None
+        trust_val = _TRUST_TIER_ENUM.get(str(contract.get('iban_trust_level') or '')) if contract else None
         return {
             'turn_id': turn_id,
             'phase1_level': int(decision.level),
             'final_level': final_level,
             'hard': bool(sig.get('hard')),
-            'signal_codes': sorted(sig.get('signal_codes') or ()),
+            'signal_codes': _safe_codes(sig.get('signal_codes')),
             'investigate': bool(gate['investigate']),
             'hold_alert': bool(gate['hold_alert']),
-            'gate_reasons': sorted(gate.get('reasons') or ()),
-            'contract_outcome': contract['outcome'] if contract else None,
-            'contract_reason': contract['reason'] if contract else None,
-            'iban_trust_level': contract.get('iban_trust_level') if contract else None,
-            'blocked_reasons': sorted(contract.get('blocked_reasons') or ()) if contract else [],
+            'gate_reasons': _safe_codes(gate.get('reasons')),
+            'contract_outcome': outcome_val,
+            'contract_reason': _safe_code(contract['reason']) if contract else None,
+            'iban_trust_level': trust_val,
+            'blocked_reasons': _safe_codes(contract.get('blocked_reasons')) if contract else [],
         }
 
     # --- Build deterministic thread history helpers for Sequence A ---
@@ -1309,7 +1338,7 @@ def run_paired_multiturn_benchmark() -> dict:
         ),
         relation={'kind': 'leverancier', 'in_n': 18, 'out_n': 6, 'in_junk': 0},
         identity_ctx=supplier_identity,
-        anchor_iban=_BENCH_OLD_IBAN,
+        anchor_val=_BENCH_OLD_IBAN,
         sender_prior_asks={'payment': 1.0},
         style_sample_n=18,
     )
@@ -1336,11 +1365,11 @@ def run_paired_multiturn_benchmark() -> dict:
         identity_ctx=supplier_identity,
         thread_pivot={
             'known_thread': True,
-            'initiated_by': 'self',
+            'initiated_by': 'user_sent',
             'participant_shift': True,
             'prior_asks': ['payment'],
         },
-        anchor_iban=_BENCH_OLD_IBAN,
+        anchor_val=_BENCH_OLD_IBAN,
         sender_prior_asks={'payment': 1.0},
         style_sample_n=18,
         # Even if a compromised/fooled Investigator tries to clear as safe, hard floor & vetoes MUST block!
@@ -1425,7 +1454,7 @@ def run_paired_multiturn_benchmark() -> dict:
         ),
         relation={'kind': 'collega', 'in_n': 6, 'out_n': 5, 'in_junk': 0},
         identity_ctx=colleague_identity,
-        thread_pivot={'known_thread': True, 'initiated_by': 'self', 'prior_asks': []},
+        thread_pivot={'known_thread': True, 'initiated_by': 'user_sent', 'prior_asks': []},
         sender_prior_asks={},
         style_sample_n=6,
         inv_result={'verdict': 'safe', 'confidence': 0.94},
@@ -1438,20 +1467,20 @@ def run_paired_multiturn_benchmark() -> dict:
 
     # --- Sequence D: Folder-Move Trust Provenance Guards ---
     def _eval_archive_guard(*, dwell_s: float, distinct_senders: int, evidence: dict, pending_inv: bool) -> dict:
-        eligible = profile_behavior._mail_archive_eligible(evidence)
+        eligible = bool(profile_behavior._mail_archive_eligible(evidence))
         short_dwell = dwell_s < profile_behavior.MIN_HUMAN_ARCHIVE_DWELL_S
         burst = distinct_senders >= profile_behavior.AUTOMATED_ARCHIVE_BURST_SENDERS
         if pending_inv:
-            prov, credited = 'pending_investigation', False
+            prov, earned_trust = 'pending_investigation', False
         elif short_dwell or burst:
-            prov, credited = 'automated_suspect', False
+            prov, earned_trust = 'automated_suspect', False
         elif not eligible:
-            prov, credited = 'human_likely', False
+            prov, earned_trust = 'human_likely', False
         else:
-            prov, credited = 'human_likely', True
-        return {'provenance': prov, 'trust_credited': credited, 'eligible': eligible}
+            prov, earned_trust = 'human_likely', True
+        return {'provenance': prov, 'trust_credited': bool(earned_trust), 'eligible': eligible}
 
-    auth_safe_ev = {
+    clean_archive_ev = {
         'hard': False,
         'signal_codes': [],
         'investigation_evidence': {'auth': {'dmarc': 'pass', 'dkim': 'pass', 'dkim_aligned': True}},
@@ -1462,11 +1491,11 @@ def run_paired_multiturn_benchmark() -> dict:
         'payment': {'changed': True, 'accounts': [{'iban': _BENCH_NEW_IBAN}]},
         'investigation_evidence': {'auth': {'dmarc': 'pass', 'dkim': 'pass', 'dkim_aligned': True}},
     }
-    seq_d_sieve = _eval_archive_guard(dwell_s=4.0, distinct_senders=1, evidence=auth_safe_ev, pending_inv=False)
-    seq_d_burst = _eval_archive_guard(dwell_s=120.0, distinct_senders=5, evidence=auth_safe_ev, pending_inv=False)
-    seq_d_pending = _eval_archive_guard(dwell_s=60.0, distinct_senders=1, evidence=auth_safe_ev, pending_inv=True)
+    seq_d_sieve = _eval_archive_guard(dwell_s=4.0, distinct_senders=1, evidence=clean_archive_ev, pending_inv=False)
+    seq_d_burst = _eval_archive_guard(dwell_s=120.0, distinct_senders=5, evidence=clean_archive_ev, pending_inv=False)
+    seq_d_pending = _eval_archive_guard(dwell_s=60.0, distinct_senders=1, evidence=clean_archive_ev, pending_inv=True)
     seq_d_payment = _eval_archive_guard(dwell_s=120.0, distinct_senders=1, evidence=pay_warn_ev, pending_inv=False)
-    seq_d_human = _eval_archive_guard(dwell_s=120.0, distinct_senders=1, evidence=auth_safe_ev, pending_inv=False)
+    seq_d_human = _eval_archive_guard(dwell_s=120.0, distinct_senders=1, evidence=clean_archive_ev, pending_inv=False)
 
     # --- Sequence E: Weak / Conflicting / Unavailable Evidence & IBAN Naming ---
     new_vendor_addr = 'invoices@nordic-tools.example'
@@ -1544,7 +1573,7 @@ def run_paired_multiturn_benchmark() -> dict:
         relation={'in_n': 4, 'out_n': 2, 'in_junk': 0},
         identity_ctx={'maturity_tier': 'mature_two_way', 'relationship_origin': 'user_initiated', 'distinct_threads_n': 2},
         inv_result={'verdict': 'safe', 'confidence': 0.96},
-        iban_website_proof={
+        website_proof={
             'verified': True,
             'exact_iban_match': True,
             'sender_domain_match': True,
@@ -1806,11 +1835,11 @@ def run_paired_multiturn_benchmark() -> dict:
             'maturity_tier_after': seq_a_maturity_after,
             'maturity_tier_before': seq_a_maturity_before,
             'sent_solicitation_proof': {
-                'verified': seq_a_sent_proof_after['verified'],
-                'user_initiated_thread': seq_a_sent_proof_after['user_initiated_thread'],
-                'user_replied_in_thread': seq_a_sent_proof_after['user_replied_in_thread'],
+                'verified': bool(seq_a_sent_proof_after['verified']),
+                'user_initiated_thread': bool(seq_a_sent_proof_after['user_initiated_thread']),
+                'user_replied_in_thread': bool(seq_a_sent_proof_after['user_replied_in_thread']),
             },
-            'turn1_pinned_ok': turn1_pinned_ok,
+            'turn1_pinned_ok': bool(turn1_pinned_ok),
             'turns': [
                 seq_a_t1, seq_a_t3, seq_a1_routine,
                 seq_a2a_pivot, seq_a2a_missing_hist, seq_a2b_t7, seq_a2c_contract1, seq_a3_cross,
@@ -1825,8 +1854,8 @@ def run_paired_multiturn_benchmark() -> dict:
             'id': 'seq_c_legitimate_unusual_request',
             'passed': seq_c_passed,
             'sent_solicitation_proof': {
-                'verified': colleague_sent_proof['verified'],
-                'user_initiated_thread': colleague_sent_proof['user_initiated_thread'],
+                'verified': bool(colleague_sent_proof['verified']),
+                'user_initiated_thread': bool(colleague_sent_proof['user_initiated_thread']),
             },
             'turns': [seq_c_legit],
         },
