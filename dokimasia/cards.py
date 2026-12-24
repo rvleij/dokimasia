@@ -105,9 +105,13 @@ def cards_imap_enabled() -> bool:
     return os.environ.get(CARDS_IMAP_ENV, "").strip().lower() == "on"
 
 SECRET_ENV = "DOKIMASIA_CARD_SECRET"
+CARD_SECRET_PREV_ENV = "DOKIMASIA_CARD_SECRET_PREV"
+PORTAL_SESSION_SECRET_ENV = "DOKIMASIA_PORTAL_SESSION_SECRET"
+PORTAL_SESSION_SECRET_PREV_ENV = "DOKIMASIA_PORTAL_SESSION_SECRET_PREV"
 KEY_FILES = ()
 DEFAULT_TTL_DAYS = 14
 DEFAULT_BASE_URL = "http://127.0.0.1:8791"
+_PORTAL_SECRET_FALLBACK_WARNED = False
 
 # The longest RFC 5322 header field is ~998 chars; 320 is generous headroom per part.
 _MAX_FIELD = 320
@@ -151,20 +155,73 @@ def _secret_files() -> tuple[str, ...]:
     return KEY_FILES
 
 
+def _resolve_named_secret(name: str) -> bytes | None:
+    value = os.environ.get(name, "")
+    if value:
+        return value.encode("utf-8")
+    for path in _secret_files():
+        value = _dotenv_value(path, name)
+        if value:
+            return value.encode("utf-8")
+    return None
+
+
 def resolve_secret(explicit=None) -> bytes:
-    """The HMAC key. Explicit argument wins (tests pass one); else env, else the file."""
+    """The card-link HMAC key. Explicit argument wins (tests pass one); else env, else the file."""
     if explicit is not None:
         if not isinstance(explicit, (str, bytes)) or not explicit:
             raise CardError("no_secret")
         return explicit.encode("utf-8") if isinstance(explicit, str) else explicit
-    value = os.environ.get(SECRET_ENV, "")
-    if value:
-        return value.encode("utf-8")
-    for path in _secret_files():
-        value = _dotenv_value(path, SECRET_ENV)
-        if value:
-            return value.encode("utf-8")
+    found = _resolve_named_secret(SECRET_ENV)
+    if found:
+        return found
     raise CardError("no_secret")
+
+
+def resolve_card_keys(explicit=None) -> tuple[bytes, ...]:
+    """Return active card-link verification keys: primary plus optional DOKIMASIA_CARD_SECRET_PREV."""
+    primary = resolve_secret(explicit)
+    if explicit is not None:
+        return (primary,)
+    prev = _resolve_named_secret(CARD_SECRET_PREV_ENV)
+    if prev and not hmac.compare_digest(prev, primary):
+        return (primary, prev)
+    return (primary,)
+
+
+def resolve_portal_session_secret(explicit=None) -> bytes:
+    """Return the portal-only session/CSRF signing secret (isolated from shared card-link secret).
+
+    Falls back to DOKIMASIA_CARD_SECRET with a one-time warning during upgrades on existing
+    installations that have not yet configured DOKIMASIA_PORTAL_SESSION_SECRET.
+    """
+    global _PORTAL_SECRET_FALLBACK_WARNED
+    if explicit is not None:
+        if not isinstance(explicit, (str, bytes)) or not explicit:
+            raise CardError("no_secret")
+        return explicit.encode("utf-8") if isinstance(explicit, str) else explicit
+    dedicated = _resolve_named_secret(PORTAL_SESSION_SECRET_ENV)
+    if dedicated:
+        return dedicated
+    if not _PORTAL_SECRET_FALLBACK_WARNED:
+        _PORTAL_SECRET_FALLBACK_WARNED = True
+        import logging
+        logging.getLogger(__name__).warning(
+            "DOKIMASIA_PORTAL_SESSION_SECRET is not set; falling back to DOKIMASIA_CARD_SECRET "
+            "(configure a dedicated portal session secret to isolate portal sessions from worker containers)"
+        )
+    return resolve_secret()
+
+
+def resolve_portal_session_keys(explicit=None) -> tuple[bytes, ...]:
+    """Return active portal session/CSRF verification keys (primary + optional _PREV for rotation)."""
+    primary = resolve_portal_session_secret(explicit)
+    if explicit is not None:
+        return (primary,)
+    prev = _resolve_named_secret(PORTAL_SESSION_SECRET_PREV_ENV)
+    if prev and not hmac.compare_digest(prev, primary):
+        return (primary, prev)
+    return (primary,)
 
 
 # --------------------------------------------------------------------------
@@ -229,10 +286,10 @@ def verify(token, *, now=None, secret=None) -> dict:
     """Check a token. Returns the payload dict on success, ``{"ok": False, "reason": …}``
     on every rejection — the caller never sees an exception traceback."""
     try:
-        secret_bytes = resolve_secret(secret)
+        keys = resolve_card_keys(secret)
     except CardError as exc:
         return {"ok": False, "reason": exc.reason}
-    body, mac = _mac_ok(token, secret_bytes)
+    body, mac = _mac_ok(token, keys)
     if body is None:
         return {"ok": False, "reason": "malformed"}
     if mac is None:
@@ -251,10 +308,13 @@ def _mac_ok(token, secret_bytes):
     raw_mac = _b64d(mac_part)
     if raw_mac is None:
         return None, None
-    expected = hmac.new(secret_bytes, body.encode("ascii"), hashlib.sha256).digest()
-    if not hmac.compare_digest(raw_mac, expected):
-        return body, None
-    return body, raw_mac
+    keys = (secret_bytes,) if isinstance(secret_bytes, (bytes, bytearray)) else tuple(secret_bytes)
+    body_bytes = body.encode("ascii")
+    for key in keys:
+        expected = hmac.new(key, body_bytes, hashlib.sha256).digest()
+        if hmac.compare_digest(raw_mac, expected):
+            return body, raw_mac
+    return body, None
 
 
 def _trusted_payload(body: str, now) -> dict:
@@ -736,7 +796,7 @@ def verify_decision(token, *, secret=None, now=None, store=None):
     try:
         if not isinstance(token, str) or len(token) > 6144:
             raise ValueError('size')
-        body, mac = _mac_ok(token, resolve_secret(secret))
+        body, mac = _mac_ok(token, resolve_card_keys(secret))
         if body is None or mac is None:
             return dict(ok=False, reason='bad_mac')
         version, inner, text = json.loads(_b64d(body))

@@ -41,6 +41,18 @@ tailscale serve --bg http://127.0.0.1:8793
 
 `tailscale serve` terminates TLS on `https://<node>.<tailnet>.ts.net`, strips any client-supplied `Tailscale-User-*` headers, injects the verified `Tailscale-User-Login` identity, and forwards traffic only over loopback.
 
+If you run `portal` with `network_mode: host` in a Compose override (so `portal` sees `127.0.0.1` peer IPs directly), clear the base segmented `networks:` list with `networks: !reset []`:
+
+```yaml
+services:
+  portal:
+    network_mode: host
+    networks: !reset []
+    ports: !reset []
+    environment:
+      DOKIMASIA_CARDS_PGHOST: 127.0.0.1
+```
+
 ## Security Guarantees
 
 - Requests from any peer IP outside `trusted_proxy_ips` are rejected with HTTP `401`.

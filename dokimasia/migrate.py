@@ -117,10 +117,20 @@ def resolve_dsn(explicit_dsn: str | None = None, *, env: dict[str, str] | None =
     )
 
 
+_RUNTIME_ROLES = (
+    ("dokimasia_worker", "worker"),
+    ("dokimasia_ops", "ops"),
+    ("dokimasia_monitor", "monitor"),
+)
+
+
 def _inspect_roles_readonly(
     cur,
     *,
     cards_password: str | None = None,
+    worker_password: str | None = None,
+    ops_password: str | None = None,
+    monitor_password: str | None = None,
     allow_nologin_cards: bool = False,
     allow_existing_login_cards: bool = False,
 ) -> dict:
@@ -144,11 +154,36 @@ def _inspect_roles_readonly(
             "DOKIMASIA_CARDS_PGPASSWORD is required to provision the least-privilege "
             "`dokimasia_cards` portal role (or pass --test-roles for NOLOGIN test fixtures)"
         )
+
+    runtime_pws = {
+        "dokimasia_worker": worker_password,
+        "dokimasia_ops": ops_password,
+        "dokimasia_monitor": monitor_password,
+    }
+    runtime_roles: dict[str, dict] = {}
+    for role_name, _short in _RUNTIME_ROLES:
+        cur.execute("SELECT rolcanlogin FROM pg_roles WHERE rolname = %s", (role_name,))
+        rrow = cur.fetchone()
+        r_exists = rrow is not None
+        r_can_login = bool(rrow[0]) if rrow is not None else False
+        if runtime_pws[role_name]:
+            r_mode = "login"
+        elif r_exists and r_can_login:
+            r_mode = "existing_login"
+        else:
+            r_mode = "nologin"
+        runtime_roles[role_name] = {
+            "mode": r_mode,
+            "exists": r_exists,
+            "can_login": r_can_login,
+        }
+
     return {
         "cards_role_mode": mode,
         "cards_role_exists": cards_exists,
         "cards_role_can_login": cards_can_login,
         "research_ready_role_exists": research_exists,
+        "runtime_roles": runtime_roles,
     }
 
 
@@ -156,6 +191,9 @@ def ensure_roles_and_schema(
     conn,
     *,
     cards_password: str | None = None,
+    worker_password: str | None = None,
+    ops_password: str | None = None,
+    monitor_password: str | None = None,
     allow_nologin_cards: bool = False,
     allow_existing_login_cards: bool = False,
 ) -> dict:
@@ -167,6 +205,11 @@ def ensure_roles_and_schema(
         )
 
     result: dict = {}
+    runtime_pws = {
+        "dokimasia_worker": worker_password,
+        "dokimasia_ops": ops_password,
+        "dokimasia_monitor": monitor_password,
+    }
 
     def apply(cur):
         cur.execute("SELECT rolcanlogin FROM pg_roles WHERE rolname = 'dokimasia_cards'")
@@ -214,6 +257,40 @@ def ensure_roles_and_schema(
         cur.execute("ALTER ROLE dokimasia_research_ready SET search_path = dokimasia, public")
         result["cards_role_created"] = not cards_exists
 
+        runtime_result: dict[str, dict] = {}
+        for role_name, _short in _RUNTIME_ROLES:
+            pw = runtime_pws[role_name]
+            cur.execute("SELECT rolcanlogin FROM pg_roles WHERE rolname = %s", (role_name,))
+            rrow = cur.fetchone()
+            r_exists = rrow is not None
+            r_can_login = bool(rrow[0]) if rrow is not None else False
+            ident = pgsql.Identifier(role_name)
+            if pw:
+                r_mode = "login"
+                if r_exists:
+                    cur.execute(
+                        pgsql.SQL("ALTER ROLE {} WITH LOGIN PASSWORD {}").format(
+                            ident, pgsql.Literal(pw)
+                        )
+                    )
+                else:
+                    cur.execute(
+                        pgsql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(
+                            ident, pgsql.Literal(pw)
+                        )
+                    )
+                cur.execute(pgsql.SQL("ALTER ROLE {} SET search_path = dokimasia, public").format(ident))
+            elif r_exists and r_can_login:
+                r_mode = "existing_login"
+                cur.execute(pgsql.SQL("ALTER ROLE {} SET search_path = dokimasia, public").format(ident))
+            else:
+                r_mode = "nologin"
+                if not r_exists:
+                    cur.execute(pgsql.SQL("CREATE ROLE {} NOLOGIN").format(ident))
+                cur.execute(pgsql.SQL("ALTER ROLE {} SET search_path = dokimasia, public").format(ident))
+            runtime_result[role_name] = {"mode": r_mode, "created": not r_exists}
+        result["runtime_roles"] = runtime_result
+
     run_schema_startup(conn, apply)
     return result
 
@@ -231,7 +308,7 @@ def _check_adopt_v1_preconditions(cur, baseline: dict) -> tuple[str, list[int]]:
     rows = [(int(r[0]), str(r[1]), str(r[2])) for r in cur.fetchall()]
     versions = [v for v, _, _ in rows]
 
-    if versions and versions[0] == 1 and all(v < 17 for v in versions):
+    if 1 in versions:
         existing_sha = dict((v, s) for v, _, s in rows).get(1)
         if existing_sha != baseline["sha256"]:
             raise RuntimeError(
@@ -410,6 +487,9 @@ def run_migrate(
     *,
     commit: str = DEFAULT_COMMIT,
     cards_password: str | None = None,
+    worker_password: str | None = None,
+    ops_password: str | None = None,
+    monitor_password: str | None = None,
     allow_nologin_cards: bool = False,
     adopt_v1: bool = False,
     verify_only: bool = False,
@@ -431,6 +511,9 @@ def run_migrate(
                 roles = _inspect_roles_readonly(
                     cur,
                     cards_password=cards_password,
+                    worker_password=worker_password,
+                    ops_password=ops_password,
+                    monitor_password=monitor_password,
                     allow_nologin_cards=allow_nologin_cards,
                     allow_existing_login_cards=adopt_v1,
                 )
@@ -463,6 +546,9 @@ def run_migrate(
         roles = ensure_roles_and_schema(
             conn,
             cards_password=cards_password,
+            worker_password=worker_password,
+            ops_password=ops_password,
+            monitor_password=monitor_password,
             allow_nologin_cards=allow_nologin_cards,
             allow_existing_login_cards=adopt_v1,
         )
@@ -516,10 +602,16 @@ def main(argv: list[str] | None = None) -> int:
     try:
         dsn = resolve_dsn(args.dsn)
         cards_pw = os.environ.get("DOKIMASIA_CARDS_PGPASSWORD", "").strip() or None
+        worker_pw = os.environ.get("DOKIMASIA_WORKER_PGPASSWORD", "").strip() or None
+        ops_pw = os.environ.get("DOKIMASIA_OPS_PGPASSWORD", "").strip() or None
+        monitor_pw = os.environ.get("DOKIMASIA_MONITOR_PGPASSWORD", "").strip() or None
         result = run_migrate(
             dsn,
             commit=args.commit,
             cards_password=cards_pw,
+            worker_password=worker_pw,
+            ops_password=ops_pw,
+            monitor_password=monitor_pw,
             allow_nologin_cards=args.test_roles,
             adopt_v1=args.adopt_v1_baseline,
             verify_only=args.verify,

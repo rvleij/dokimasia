@@ -1110,6 +1110,13 @@ class BaselineWriter:
         # re-opening no-ops on the product schema. Tables land in the FIRST schema of the
         # connection's search_path: `dokimasia` by role default, or the t_<uuid> namespace a
         # test pins with options=-c search_path=t_x,public.
+        with self.db, self.db.cursor() as cur:
+            cur.execute("SELECT has_schema_privilege(current_user, current_schema(), 'CREATE')")
+            if not cur.fetchone()[0]:
+                cur.execute("SELECT to_regclass(format('%I.%I', current_schema(), 'msg_copy')) IS NOT NULL")
+                if not cur.fetchone()[0]:
+                    raise RuntimeError("schema not migrated; run `python -m dokimasia.migrate` as owner first")
+                return
         from dokimasia.store import SCHEMA_FILE, run_schema_startup
 
         schema_sql = SCHEMA_FILE.read_text(encoding="utf-8")

@@ -16,6 +16,77 @@ from .instance import load_instance
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 DEFAULT_MAILBOX_KEYS = {"OLLAMA_API_KEY", "DEEPINFRA_API_KEY", "OPENAI_API_KEY", "DOKIMASIA_IMAP_PW_PRIMARY"}
 _OWNER = {"PGPASSWORD", "POSTGRES_PASSWORD", "DOKIMASIA_DSN", "DOKIMASIA_PG_DSN"}
+_CARDS_DB = {"DOKIMASIA_CARDS_PGPASSWORD", "DOKIMASIA_CARDS_DSN"}
+_WORKER_DB = {"DOKIMASIA_WORKER_PGPASSWORD", "DOKIMASIA_WORKER_DSN"}
+_OPS_DB = {"DOKIMASIA_OPS_PGPASSWORD", "DOKIMASIA_OPS_DSN"}
+_MONITOR_DB = {"DOKIMASIA_MONITOR_PGPASSWORD", "DOKIMASIA_MONITOR_DSN"}
+_ALL_ROLE_DB = _CARDS_DB | _WORKER_DB | _OPS_DB | _MONITOR_DB
+_RUNTIME_ROLE_NAMES = frozenset({"worker", "ops", "monitor"})
+
+
+def build_pg_uri(*, user: str, password: str, host: str, port: str, dbname: str) -> str:
+    """Build a URL-quoted PostgreSQL URI for TCP hosts or Unix socket directories."""
+    from urllib.parse import quote
+    auth = f"{quote(user, safe='')}:{quote(password, safe='')}" if password else quote(user, safe="")
+    if host.startswith("/"):
+        return f"postgresql://{auth}@/{quote(dbname, safe='')}?host={quote(host, safe='')}&port={quote(port, safe='')}"
+    return f"postgresql://{auth}@{host}:{port}/{quote(dbname, safe='')}"
+
+
+def resolve_role_dsn_from_env(
+    role: str,
+    env: dict[str, str] | os._Environ,
+    *,
+    include_fallback: bool = True,
+) -> str | None:
+    """Pure-stdlib runtime PostgreSQL DSN resolution for `worker`, `ops`, or `monitor`."""
+    role_key = (role or "").strip().lower()
+    if role_key not in _RUNTIME_ROLE_NAMES:
+        raise ValueError(f"unsupported runtime DB role {role!r}; expected one of {sorted(_RUNTIME_ROLE_NAMES)}")
+    upper = role_key.upper()
+
+    direct = str(env.get(f"DOKIMASIA_{upper}_DSN", "")).strip()
+    if direct:
+        return direct
+
+    role_pw = str(env.get(f"DOKIMASIA_{upper}_PGPASSWORD", "")).strip()
+    if role_pw:
+        host = str(env.get(f"DOKIMASIA_{upper}_PGHOST", "")).strip() or str(env.get("PGHOST", "")).strip()
+        if not host:
+            raise RuntimeError(
+                f"DOKIMASIA_{upper}_PGPASSWORD is set without DOKIMASIA_{upper}_PGHOST or PGHOST; "
+                "refusing silent fallback to owner DB credentials"
+            )
+        port = (
+            str(env.get(f"DOKIMASIA_{upper}_PGPORT", "")).strip()
+            or str(env.get("PGPORT", "")).strip()
+            or "5432"
+        )
+        dbname = (
+            str(env.get(f"DOKIMASIA_{upper}_PGDATABASE", "")).strip()
+            or str(env.get("PGDATABASE", "")).strip()
+            or "dokimasia"
+        )
+        user = str(env.get(f"DOKIMASIA_{upper}_PGUSER", "")).strip() or f"dokimasia_{role_key}"
+        return build_pg_uri(user=user, password=role_pw, host=host, port=port, dbname=dbname)
+
+    if not include_fallback:
+        return None
+
+    fallback_dsn = str(env.get("DOKIMASIA_DSN", "")).strip()
+    if fallback_dsn:
+        return fallback_dsn
+    pg_keys = ("PGHOST", "PGPORT", "PGDATABASE", "PGUSER", "PGPASSWORD")
+    parts = {name: str(env.get(name, "")).strip() for name in pg_keys}
+    if all(parts.values()):
+        return build_pg_uri(
+            user=parts["PGUSER"],
+            password=parts["PGPASSWORD"],
+            host=parts["PGHOST"],
+            port=parts["PGPORT"],
+            dbname=parts["PGDATABASE"],
+        )
+    return None
 
 
 def references(table: dict) -> set[str]:
@@ -74,9 +145,9 @@ def projections(config: Path) -> dict[str, set[str]]:
         worker.update(references(raw["mailboxes"][label]))
         for section in ("imap", "db", "llm"):
             ops.update(references(cfg.get(section, {})))
-    if notify & (worker | _OWNER | DEFAULT_MAILBOX_KEYS):
+    if notify & (worker | _OWNER | _ALL_ROLE_DB | DEFAULT_MAILBOX_KEYS):
         raise ValueError("use distinct notification credentials")
-    if portal & (_OWNER | DEFAULT_MAILBOX_KEYS | worker | notify):
+    if portal & (_OWNER | _ALL_ROLE_DB | DEFAULT_MAILBOX_KEYS | worker | notify):
         raise ValueError("portal credentials must be distinct from mailbox, notification and owner credentials")
     return {"dokimasia": worker | notify, "ops": ops | notify,
             "watchdog": notify, "portal": portal}
@@ -107,22 +178,27 @@ def validate_rendered(config: Path, rendered: dict) -> None:
         raise ValueError("no Compose services")
     mappings = projections(config)
     mailbox = (mappings["dokimasia"] - mappings["watchdog"] - _OWNER) | DEFAULT_MAILBOX_KEYS
-    portal = mappings["portal"] | {"DOKIMASIA_PORTAL_PW_ADMIN", "DOKIMASIA_PORTAL_SUBJECT_ADMIN"}
+    portal = mappings["portal"] | {
+        "DOKIMASIA_PORTAL_PW_ADMIN",
+        "DOKIMASIA_PORTAL_SUBJECT_ADMIN",
+        "DOKIMASIA_PORTAL_SESSION_SECRET",
+        "DOKIMASIA_PORTAL_SESSION_SECRET_PREV",
+    }
     prohibited = {
-        "portal": mailbox | _OWNER | mappings["watchdog"],
-        "migrate": mailbox | portal | {"DOKIMASIA_CARD_SECRET"},
-        "postgres": mailbox | portal | {"DOKIMASIA_CARD_SECRET", "PGPASSWORD", "DOKIMASIA_DSN"},
-        "ops": portal,
-        "dokimasia": portal,
-        "watchdog": mailbox | portal,
-        "status": mailbox | portal,
+        "portal": mailbox | _OWNER | _WORKER_DB | _OPS_DB | _MONITOR_DB | mappings["watchdog"],
+        "migrate": mailbox | portal | {"DOKIMASIA_CARD_SECRET", "DOKIMASIA_CARD_SECRET_PREV"},
+        "postgres": mailbox | portal | _ALL_ROLE_DB | {"DOKIMASIA_CARD_SECRET", "DOKIMASIA_CARD_SECRET_PREV", "PGPASSWORD", "DOKIMASIA_DSN"},
+        "ops": portal | _CARDS_DB | _WORKER_DB | _MONITOR_DB,
+        "dokimasia": portal | _CARDS_DB | _OPS_DB | _MONITOR_DB,
+        "watchdog": mailbox | portal | _CARDS_DB | _WORKER_DB | _OPS_DB,
+        "status": mailbox | portal | _CARDS_DB | _WORKER_DB | _OPS_DB,
     }
     for role, spec in services.items():
         env = {k for k, v in (spec.get("environment") or {}).items() if v is not None}
         if env & prohibited.get(role, set()):
             raise ValueError(f"{role} receives unrelated credentials")
         if role == "attachment-extractor":
-            if (env - {"DOKIMASIA_OCR_LANGS"} or spec.get("network_mode") != "none" or not spec.get("read_only")
+            if (env - {"DOKIMASIA_OCR_LANGS", "DOKIMASIA_EXTRACTOR_PEER_UIDS"} or spec.get("network_mode") != "none" or not spec.get("read_only")
                     or spec.get("ports") or any(m.get("target") != "/run/dokimasia-extractor"
                                                for m in spec.get("volumes", []))):
                 raise ValueError("unexpected extractor access")

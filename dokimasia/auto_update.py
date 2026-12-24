@@ -1279,7 +1279,7 @@ def backup_database_if_migrating(
     if candidate_max_version <= db_ver or not cfg.backup_before_migration:
         return "", db_ver
 
-    backup_dir = _state_dir() / "backups"
+    backup_dir = _ops_state_dir() / "backups"
     backup_dir.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(backup_dir, 0o700)

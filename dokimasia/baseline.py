@@ -655,6 +655,32 @@ def resolve_dsn(env_name: str = "DOKIMASIA_DSN", *, dotenv: str | None = None,
             f"@{host}:{port}/{quote(parts['PGDATABASE'], safe='')}")
 
 
+def resolve_role_dsn(
+    role: str,
+    *,
+    env: dict[str, str] | os._Environ | None = None,
+    dotenv: str | None = None,
+    secrets_env: str | None = None,
+) -> str | None:
+    """Resolve a least-privilege runtime PostgreSQL DSN for `worker`, `ops`, or `monitor`.
+
+    Precedence:
+    1. `DOKIMASIA_<ROLE>_DSN`
+    2. `DOKIMASIA_<ROLE>_PGPASSWORD` + `DOKIMASIA_<ROLE>_PGHOST` (or `PGHOST`),
+       `DOKIMASIA_<ROLE>_PGPORT` (or `PGPORT`, default `5432`),
+       `DOKIMASIA_<ROLE>_PGDATABASE` (or `PGDATABASE`, default `dokimasia`),
+       `DOKIMASIA_<ROLE>_PGUSER` (default `dokimasia_<role>`).
+    3. Fallback to `DOKIMASIA_DSN` / `PG*` (from `env` if supplied, else `resolve_dsn()`).
+    """
+    from .service_env import resolve_role_dsn_from_env
+    if env is not None:
+        return resolve_role_dsn_from_env(role, env, include_fallback=True)
+    resolved = resolve_role_dsn_from_env(role, os.environ, include_fallback=False)
+    if resolved is not None:
+        return resolved
+    return resolve_dsn(dotenv=dotenv, secrets_env=secrets_env)
+
+
 class Baseline:
     """Read-only per-mail lookup. Any failure -> None; the daemon keeps running without."""
 

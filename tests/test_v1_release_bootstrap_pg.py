@@ -271,8 +271,8 @@ class MigrateBaselinePgTests(unittest.TestCase):
             allow_nologin_cards=True,
         )
         self.assertTrue(res1["ok"])
-        self.assertEqual(res1["migration"]["applied"], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
-        self.assertEqual(res1["migration"]["current_version"], 16)
+        self.assertEqual(res1["migration"]["applied"], list(range(1, 19)))
+        self.assertEqual(res1["migration"]["current_version"], 18)
         self.assertEqual(res1["migration"]["phase"], "post-017")
 
         # Verify read-only check passes and fresh defaults are active + UTC
@@ -344,7 +344,7 @@ class MigrateBaselinePgTests(unittest.TestCase):
         self.assertTrue(adopted["ok"])
         self.assertEqual(adopted["adopted"]["status"], "adopted")
         self.assertEqual(adopted["adopted"]["version"], 1)
-        self.assertEqual(adopted["migration"]["current_version"], 16)
+        self.assertEqual(adopted["migration"]["current_version"], 18)
 
         # Subsequent verify passes cleanly and re-running adopt is idempotent
         v_after = migrate.run_migrate(_admin_dsn(), verify_only=True)
@@ -557,6 +557,89 @@ class MigrateBaselinePgTests(unittest.TestCase):
                 with conn.cursor() as cur:
                     cur.execute("SELECT enabled, timezone FROM dokimasia.decision_notice_hours WHERE singleton")
                     self.assertEqual(cur.fetchone(), (True, "UTC"))
+            finally:
+                conn.close()
+
+    def test_runtime_roles_provision_login_and_open_store_without_ddl(self):
+        from scripts.baseline_harvest import BaselineWriter
+        from scripts.label_messages import LabelWriter
+
+        self._reset_schema()
+        try:
+            res = migrate.run_migrate(
+                _admin_dsn(),
+                commit="v2026.12.17-test",
+                allow_nologin_cards=True,
+                worker_password="worker-test-password-1",
+                ops_password="ops-test-password-1",
+                monitor_password="monitor-test-password-1",
+            )
+            self.assertTrue(res["ok"])
+            rr = res["roles"]["runtime_roles"]
+            self.assertEqual(rr["dokimasia_worker"]["mode"], "login")
+            self.assertEqual(rr["dokimasia_ops"]["mode"], "login")
+            self.assertEqual(rr["dokimasia_monitor"]["mode"], "login")
+
+            # Re-running without runtime passwords preserves existing_login roles.
+            res2 = migrate.run_migrate(
+                _admin_dsn(),
+                commit="v2026.12.17-test",
+                allow_nologin_cards=True,
+            )
+            self.assertTrue(res2["ok"])
+            self.assertEqual(res2["roles"]["runtime_roles"]["dokimasia_worker"]["mode"], "existing_login")
+            self.assertEqual(res2["roles"]["runtime_roles"]["dokimasia_ops"]["mode"], "existing_login")
+            self.assertEqual(res2["roles"]["runtime_roles"]["dokimasia_monitor"]["mode"], "existing_login")
+
+            # Real LOGIN connections as non-owner roles open cleanly without DDL.
+            sock = str(Path(SOCKET).resolve())
+            db_name = (os.environ.get("DOKIMASIA_DECISIONS_TEST_DB") or "decisions_test").strip() or "decisions_test"
+            worker_dsn = f"host={sock} dbname={db_name} user=dokimasia_worker password=worker-test-password-1"
+            ops_dsn = f"host={sock} dbname={db_name} user=dokimasia_ops password=ops-test-password-1"
+            monitor_dsn = f"host={sock} dbname={db_name} user=dokimasia_monitor password=monitor-test-password-1"
+
+            st = store.Store(worker_dsn)
+            try:
+                st.set_last_uid("runtime_role_probe@example.org", 77)
+                self.assertEqual(st.last_uid("runtime_role_probe@example.org"), 77)
+            finally:
+                st.close()
+
+            st_ops = store.Store(ops_dsn)
+            try:
+                self.assertEqual(st_ops.last_uid("runtime_role_probe@example.org"), 77)
+            finally:
+                st_ops.close()
+
+            bw = BaselineWriter(ops_dsn)
+            try:
+                self.assertEqual(bw.known_mids(["nonexistent"]), set())
+            finally:
+                bw.db.close()
+
+            lw = LabelWriter(ops_dsn)
+            try:
+                self.assertEqual(lw.known_mailboxes(), [])
+            finally:
+                lw.db.close()
+
+            mconn = psycopg2.connect(monitor_dsn)
+            try:
+                with mconn.cursor() as cur:
+                    cur.execute(
+                        "SELECT v FROM dokimasia.meta WHERE k = %s",
+                        ("last_uid:runtime_role_probe@example.org",),
+                    )
+                    self.assertEqual(cur.fetchone()[0], "77")
+            finally:
+                mconn.close()
+        finally:
+            conn = psycopg2.connect(_admin_dsn())
+            conn.autocommit = True
+            try:
+                with conn.cursor() as cur:
+                    for role_name in ("dokimasia_worker", "dokimasia_ops", "dokimasia_monitor"):
+                        cur.execute(f"ALTER ROLE {role_name} NOLOGIN")
             finally:
                 conn.close()
 

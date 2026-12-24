@@ -531,9 +531,9 @@ class W1MigrationLedgerPg(ProfileFixture, unittest.TestCase):
         import shutil
         from dokimasia.store import discover_migrations, migrate_schema, verify_migrations
 
-        # 1. Migrations 001..016 applied by fixture -> verify is green and phase is post-017.
+        # 1. Migrations 001..018 applied by fixture -> verify is green and phase is post-017.
         expected = discover_migrations()
-        self.assertEqual([m['version'] for m in expected], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+        self.assertEqual([m['version'] for m in expected], list(range(1, 19)))
         with self.admin.cursor() as cur:
             self.assertEqual(verify_migrations(cur), [])
             self.assertEqual(deployed.read_rollback_phase(cur), 'post-017')

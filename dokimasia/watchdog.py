@@ -174,9 +174,9 @@ def probe_all():
 
 def ledger_samples():
     import psycopg2
-    from .baseline import resolve_dsn
+    from .baseline import resolve_role_dsn
     samples = {}
-    with psycopg2.connect(resolve_dsn(), connect_timeout=10) as conn:
+    with psycopg2.connect(resolve_role_dsn('monitor'), connect_timeout=10) as conn:
         conn.set_session(readonly=True)
         with conn.cursor() as cur:
             cur.execute('SET LOCAL statement_timeout=10000')

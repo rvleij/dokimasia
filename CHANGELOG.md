@@ -8,6 +8,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Sta
 
 ## Unreleased
 
+## [2026.12.17] — Security Isolation & Hardening (Runtime DB Roles, Segmented Networks, Split State Volumes, Portal Secret/CSP & Anti-Exfiltration Taint Gate)
+
+[Release notes and upgrade steps](docs/releases/v2026.12.17.md)
+
+### Security & Hardening
+- **Monotonic Investigator anti-exfiltration taint gate:** Added a per-investigation taint barrier in `dokimasia/investigator.py` (`ToolBelt`) so once private mailbox context (`search_inbox_correspondence`, `get_sender_history`, `get_org_peer_history`) is read, all external network tools (`web_verify`, `verify_sender_website_iban`, `rdap_lookup`, `virustotal_lookup`) are fail-closed blocked for the rest of that investigation, closing the "lethal trifecta" prompt-injection exfiltration path ([#172](https://github.com/rvleij/dokimasia/pull/172)).
+- **Write-recovery ACL, immutable receipt audit trail & Portal secret/CSP hardening:**
+  - Migration `017-write-recovery-acknowledgements.sql` adds append-only `dokimasia.profile_action_recovery_ack`, security-barrier view `dokimasia.portal_uncertain_actions`, and 6-argument `dokimasia.set_mailbox_write_pause(..., p_expected_action_ids bigint[])`, refusing blind uncertain-receipt acknowledgements and preserving `profile_action_receipt` immutability.
+  - Added `Permission.MANAGE_WRITES` (granted to mailbox owners and operators, optionally configurable via `[portal.principals.<name>].manage_writes`) for resuming writes and acknowledging uncertain receipts while keeping fail-safe pausing on `Permission.ANSWER_DECISIONS`.
+  - Separated Portal session & CSRF HMAC signing (`DOKIMASIA_PORTAL_SESSION_SECRET`, portal-only, never shared with workers) from email action-card signing (`DOKIMASIA_CARD_SECRET`), with `_PREV` dual-key zero-downtime rotation on both secrets.
+  - Enforced strict CSP `style-src 'self'` (zero `'unsafe-inline'`, static `/portal.css` and `/card.css`, zero inline `style=` attributes across `dokimasia/`) and strict `Origin` verification (`allow_missing=False`) on `/iban-receipts/<id>` and `/payment-anchors/manage` ([#173](https://github.com/rvleij/dokimasia/pull/173)).
+- **Least-privilege non-owner runtime PostgreSQL roles (`dokimasia_worker`, `dokimasia_ops`, `dokimasia_monitor`):**
+  - Migration `018-runtime-db-roles.sql` revokes `CREATE` on schemas `dokimasia` and `public`, enforces strict `SELECT`-only on `dokimasia_monitor`, revokes DDL and governance/migration/approval table writes (`schema_migration`, `profile_action_policy`, `profile_action_recovery_ack`, `profile_action_grant*`, `profile_evidence_stop`, `profile_manual_gate`, `card_action`) from `dokimasia_worker` and `dokimasia_ops`, grants column-scoped `UPDATE (applied_at, result, skip_reason, attempts)` on `card_action` to `dokimasia_worker`, and adds narrow `SECURITY DEFINER` `dokimasia.worker_pause_mailbox_writes(p_mailbox, p_reason)` (`card_only` only, hardcoded system actor, clamped 120-char reason) used by `_run_manual()`, `drain()`, and `UIDVALIDITY` resets.
+  - `dokimasia.migrate` provisions the runtime roles automatically (`LOGIN` when `DOKIMASIA_{WORKER,OPS,MONITOR}_PGPASSWORD` is set, preserving `existing_login`, else `NOLOGIN`), `Store` / `BaselineWriter` / `LabelWriter` skip startup DDL cleanly on migrated schemas when non-owner, `service_env.resolve_role_dsn_from_env()` fails closed if a role password lacks host coordinates, and `runner` / `ops` strip `PGUSER`/`PGPASSWORD` from child environments while `service_env.validate_rendered()` blocks cross-role DB password leakage ([#174](https://github.com/rvleij/dokimasia/pull/174)).
+- **Segmented Compose networks, single-writer sibling `/state` volumes & extractor socket tightening:**
+  - Segmented `compose.yaml` into `db_worker_net` (`internal: true`), `db_portal_net` (`internal: true`), `status_net` (`internal: true`), `portal_ingress` (dedicated bridge preserving remote reverse-proxy/Traefik reachability while keeping zero shared network between `portal` and `dokimasia`/`ops`/`watchdog`/`migrate`), and `worker_egress`.
+  - Split `dokimasia_state` into single-writer sibling volumes `dokimasia_worker_state` (`/state`), `dokimasia_ops_state` (`/state-ops`), and `dokimasia_watchdog_state` (`/state-watchdog`), populated once by `migrate` with `nocopy: true` on all consumers; moved `auto_update` pre-migration `pg_dump` backups into `/state-ops/backups/` so mail workers cannot read backups.
+  - Hardened `postgres` (`cap_drop: [ALL]` + minimal `cap_add`, `pids_limit: 128`, `mem_limit: 1g`, `memswap_limit: 1g`, `ulimits.core: 0`), added `memswap_limit` parity across services, tightened `attachment-channel` tmpfs to `size=1m,uid=10001,gid=10001,mode=0770` (with rolling-upgrade compatibility in `dokimasia/integrity.py`), and tightened `attachment_server.py` UNIX socket permissions to `0o660` with strict non-root `SO_PEERCRED` allowlisting (`{10001}` inside the container) ([#175](https://github.com/rvleij/dokimasia/pull/175)).
+
+### Fixed
+- **Stage-2 cleared alert push suppression reconciliation:** Fixed `investigator_worker.py` so when Stage 2 clears a `hold_phase1` alert and withdraws the open Decision Card, undelivered push-alert rows are reliably suppressed without dropping legitimate un-cleared warnings ([#170](https://github.com/rvleij/dokimasia/issues/170), [#171](https://github.com/rvleij/dokimasia/pull/171)).
+
+---
+
 ## [2026.12.16] — Unified Mode Architecture, capability-adaptive IMAP outbox, default-on folder-move learning & Portal Pause/Resume controls
 
 [Release notes and upgrade steps](docs/releases/v2026.12.16.md)

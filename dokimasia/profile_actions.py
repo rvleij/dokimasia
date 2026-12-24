@@ -1250,7 +1250,7 @@ def _run_manual(db, cur, box, cfg, a):
             else:
                 _finish(cur, action, status, reason, proof)
             if status == 'uncertain':
-                set_phase(cur, mailbox, 'card_only', 'system:profile-outbox', 'uncertain_action')
+                worker_pause_mailbox(cur, mailbox, 'uncertain_action')
 
     if not restore and not bool(getattr(getattr(cfg, 'actions', None), 'allow_manual_spam_move', True)):
         return finish('no_effect', 'manual_spam_disabled', {'uidvalidity': a['uidvalidity'], 'uid': a['uid'],
@@ -1259,6 +1259,20 @@ def _run_manual(db, cur, box, cfg, a):
         return finish('no_effect', 'manual_gate_closed', {'uidvalidity': a['uidvalidity'], 'uid': a['uid'],
                                                           'source_folder': a['source_folder'], 'destination': ''})
     _manual_move(box, a, gate=gate, checkpoint=checkpoint, finish=finish, target_folder=spam_target)
+
+
+def worker_pause_mailbox(cur, mailbox: str, reason: str = 'uncertain_action', *,
+                         fallback_actor: str = 'system:profile-outbox') -> None:
+    """Trip the mailbox write circuit-breaker (`card_only`) using the narrow SECURITY DEFINER helper when installed."""
+    cur.execute(
+        "SELECT to_regprocedure('dokimasia.worker_pause_mailbox_writes(text, text)') IS NOT NULL AS ok"
+    )
+    row = cur.fetchone()
+    has_fn = bool(row['ok'] if isinstance(row, dict) else row[0])
+    if has_fn:
+        cur.execute('SELECT dokimasia.worker_pause_mailbox_writes(%s, %s)', (mailbox, reason))
+    else:
+        set_phase(cur, mailbox, 'card_only', fallback_actor, reason)
 
 
 def _execute_action(db, cur, box, cfg, a, *, manual=False):
@@ -1383,12 +1397,27 @@ def drain(dsn, cfg, box, *, limit=30):
                     status = _execute_action(db, cur, box, cfg, a)
                     if status == 'uncertain':
                         with db:
-                            set_phase(cur, mailbox, 'card_only', 'system:profile-outbox', 'uncertain_action')
+                            worker_pause_mailbox(cur, mailbox, 'uncertain_action')
                     if status in ('applying','copy_verified','uncertain'):
                         break  # do not start another write in the cycle of an ambiguous operation
                 finally:
                     cur.execute('SELECT pg_advisory_unlock(hashtextextended(%s, 0))', (key,))
     box.select('INBOX', readonly=False)
+
+
+def _parse_action_ids_csv(raw: str | None) -> list[int]:
+    if raw is None:
+        return []
+    text = str(raw).strip()
+    if not text:
+        return []
+    out: list[int] = []
+    for part in text.split(','):
+        tok = part.strip()
+        if not tok or not re.fullmatch(r'[1-9][0-9]{0,18}', tok):
+            raise ValueError(f'invalid action_id: {tok!r}')
+        out.append(int(tok))
+    return sorted(set(out))
 
 
 def _cli(argv: list[str] | None = None) -> int:
@@ -1409,7 +1438,25 @@ def _cli(argv: list[str] | None = None) -> int:
     p_resume.add_argument('--actor', default='operator:cli')
     p_resume.add_argument('--ack-uncertain', action='store_true',
                           help='Acknowledge unresolved uncertain outbox receipts before resuming')
+    p_resume.add_argument('--action-ids', default=None,
+                          help='Comma-separated uncertain action IDs reviewed by operator (required with --ack-uncertain)')
     args = ap.parse_args(argv)
+    expected_ids: list[int] | None = None
+    if args.cmd == 'resume':
+        if args.ack_uncertain:
+            if args.action_ids is None or not str(args.action_ids).strip():
+                raise SystemExit('--action-ids is required with --ack-uncertain (run `status` to inspect exact IDs)')
+            try:
+                expected_ids = _parse_action_ids_csv(args.action_ids)
+            except ValueError as exc:
+                raise SystemExit(str(exc)) from exc
+            if not expected_ids:
+                raise SystemExit('--action-ids must contain at least one positive action ID')
+        elif args.action_ids is not None:
+            try:
+                expected_ids = _parse_action_ids_csv(args.action_ids)
+            except ValueError as exc:
+                raise SystemExit(str(exc)) from exc
     dsn = resolve_dsn()
     if not dsn:
         raise SystemExit('PostgreSQL DSN not configured')
@@ -1421,16 +1468,32 @@ def _cli(argv: list[str] | None = None) -> int:
                     cur.execute('SELECT * FROM dokimasia.mailbox_action_status WHERE mailbox=%s', (args.mailbox,))
                 else:
                     cur.execute('SELECT * FROM dokimasia.mailbox_action_status ORDER BY mailbox')
-                print(json.dumps([dict(r) for r in cur.fetchall()], indent=2, default=str))
+                rows = [dict(r) for r in cur.fetchall()]
+                cur.execute("SELECT to_regclass('dokimasia.portal_uncertain_actions') IS NOT NULL AS ok")
+                if cur.fetchone()['ok'] and rows:
+                    mbs = [r['mailbox'] for r in rows]
+                    cur.execute(
+                        'SELECT * FROM dokimasia.portal_uncertain_actions WHERE mailbox = ANY(%s) ORDER BY action_id ASC',
+                        (mbs,),
+                    )
+                    by_mb: dict[str, list[dict]] = {}
+                    for u in cur.fetchall():
+                        by_mb.setdefault(str(u['mailbox']), []).append(dict(u))
+                    for r in rows:
+                        u_list = by_mb.get(str(r['mailbox']), [])
+                        r['uncertain_actions'] = u_list
+                        r['uncertain_action_ids'] = [int(u['action_id']) for u in u_list]
+                print(json.dumps(rows, indent=2, default=str))
                 return 0
             cur.execute(
-                'SELECT dokimasia.set_mailbox_write_pause(%s, %s, %s, %s, %s) AS result',
+                'SELECT dokimasia.set_mailbox_write_pause(%s, %s, %s, %s, %s, %s::bigint[]) AS result',
                 (
                     args.mailbox,
                     args.cmd == 'pause',
                     args.actor,
                     args.reason,
                     bool(getattr(args, 'ack_uncertain', False)),
+                    expected_ids,
                 ),
             )
             res = dict(cur.fetchone()['result'])

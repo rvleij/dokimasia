@@ -144,9 +144,15 @@ class ServiceEnvironmentTests(unittest.TestCase):
             self.assertEqual(services["attachment-extractor"]["environment"], {"DOKIMASIA_OCR_LANGS": "eng+nld"})
             for role in ("postgres", "migrate", "ops", "dokimasia", "attachment-extractor"):
                 self.assertFalse(services[role].get("ports"))
+            expected_nets = {
+                "portal": {"db_portal_net", "status_net", "portal_ingress"},
+                "ops": {"db_worker_net", "worker_egress"},
+                "dokimasia": {"db_worker_net", "worker_egress"},
+            }
             for role in ("portal", "ops", "dokimasia"):
                 mounts = {m["target"]: m for m in services[role]["volumes"]}
                 self.assertTrue(mounts["/config"]["read_only"])
                 self.assertNotIn("/var/run/docker.sock", mounts)
-                self.assertEqual(set(services[role]["networks"]), {"default"})
-            self.assertTrue(next(m for m in portal["volumes"] if m["target"] == "/state")["read_only"])
+                self.assertEqual(set(services[role]["networks"]), expected_nets[role])
+            for target in ("/state", "/state-ops", "/state-watchdog"):
+                self.assertTrue(next(m for m in portal["volumes"] if m["target"] == target)["read_only"])
