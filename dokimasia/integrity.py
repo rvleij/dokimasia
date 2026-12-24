@@ -482,8 +482,13 @@ def baked_sha(image_info,bundle,component):
         if labels.get('org.dokimasia.manifest.'+c)!=bundle['components'][c]['sha']: raise ValueError('baked-label-mismatch')
     return bundle['components'][component]['sha']
 
-def collect_unit(unit,root,transport,spec=None):
-    spec=spec or _active_units()[unit];info=transport.json(['inspect',spec['container']])[0]
+def collect_unit(unit,root,transport):
+    spec=_active_units().get(unit)
+    if spec is None and unit=='admin':
+        spec={'container':'dokimasia-admin','service':'admin','components':['plumbing']}
+    if spec is None:
+        raise KeyError(unit)
+    info=transport.json(['inspect',spec['container']])[0]
     if not info['State']['Running']: raise ValueError('container-not-running')
     identity=container_identity(info)
     image=identity['image_id']
@@ -662,7 +667,7 @@ def check(root=None,expected=None,unit=None,transport=None):
         spec=units[u];components={};image=None;declared=None
         try:
             if record_error: raise ValueError(record_error)
-            evidence=collect_unit(u,root,transport,spec=spec)
+            evidence=collect_unit(u,root,transport)
             attachment_required = attachment_required or any(e.get('attachment_required') for e in evidence.values())
             for c,e in evidence.items():
                 x=expectations.get(u)
