@@ -673,9 +673,10 @@ def resolve_role_dsn(
     3. Fallback to `DOKIMASIA_DSN` / `PG*` (from `env` if supplied, else `resolve_dsn()`).
     """
     from .service_env import resolve_role_dsn_from_env
-    environ = os.environ if env is None else env
-    resolved = resolve_role_dsn_from_env(role, environ)
-    if resolved is not None or env is not None:
+    if env is not None:
+        return resolve_role_dsn_from_env(role, env, include_fallback=True)
+    resolved = resolve_role_dsn_from_env(role, os.environ, include_fallback=False)
+    if resolved is not None:
         return resolved
     return resolve_dsn(dotenv=dotenv, secrets_env=secrets_env)
 

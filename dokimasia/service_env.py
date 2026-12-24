@@ -33,7 +33,12 @@ def build_pg_uri(*, user: str, password: str, host: str, port: str, dbname: str)
     return f"postgresql://{auth}@{host}:{port}/{quote(dbname, safe='')}"
 
 
-def resolve_role_dsn_from_env(role: str, env: dict[str, str] | os._Environ) -> str | None:
+def resolve_role_dsn_from_env(
+    role: str,
+    env: dict[str, str] | os._Environ,
+    *,
+    include_fallback: bool = True,
+) -> str | None:
     """Pure-stdlib runtime PostgreSQL DSN resolution for `worker`, `ops`, or `monitor`."""
     role_key = (role or "").strip().lower()
     if role_key not in _RUNTIME_ROLE_NAMES:
@@ -64,6 +69,9 @@ def resolve_role_dsn_from_env(role: str, env: dict[str, str] | os._Environ) -> s
         )
         user = str(env.get(f"DOKIMASIA_{upper}_PGUSER", "")).strip() or f"dokimasia_{role_key}"
         return build_pg_uri(user=user, password=role_pw, host=host, port=port, dbname=dbname)
+
+    if not include_fallback:
+        return None
 
     fallback_dsn = str(env.get("DOKIMASIA_DSN", "")).strip()
     if fallback_dsn:
