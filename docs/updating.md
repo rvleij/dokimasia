@@ -124,9 +124,10 @@ DOKIMASIA_ATTACHMENT_EXTRACTION=1 docker compose --profile attachments up -d
    - **Host-network overrides (`network_mode: host`):** If you use a Compose override with `network_mode: host` (for example same-host `tailscale serve` or `local_single_user`), add `networks: !reset []` to that service in your override so Docker Compose clears the base `networks:` list cleanly.
 4. **Single-writer `/state` volume split:**
    - The shared `dokimasia_state` volume is split into sibling single-writer volumes: `dokimasia_worker_state` (`/state`), `dokimasia_ops_state` (`/state-ops`), and `dokimasia_watchdog_state` (`/state-watchdog`). Only the owning service mounts its volume read-write; `portal` and `status` mount all three read-only. Pre-migration `pg_dump` backups now live under `/state-ops/backups/`.
-5. **Write-recovery ACL (`manage_writes`) & strict IBAN `Origin`:**
-   - Acknowledging uncertain IMAP receipts or pausing/resuming mailbox writes now requires `Permission.MANAGE_WRITES` (granted to mailbox owners and operators; optionally configurable via `[portal.principals.<name>].manage_writes`).
+5. **Write-recovery ACL (`manage_writes`), strict IBAN `Origin`, and extractor socket:**
+   - Resuming mailbox writes and acknowledging uncertain IMAP receipts now require `Permission.MANAGE_WRITES` (granted to mailbox owners and operators; optionally configurable via `[portal.principals.<name>].manage_writes`), while fail-safe pausing remains available to `Permission.ANSWER_DECISIONS`.
    - IBAN management routes require a matching `Origin` header (browsers behind Traefik/Tailscale send this automatically; ensure your reverse proxy preserves `Origin` and does not force `Referrer-Policy: no-referrer`).
+   - Existing deployments using `--profile attachments` can optionally recreate `dokimasia_attachment-channel` (`docker compose --profile attachments down && docker volume rm dokimasia_attachment-channel`) to adopt the tighter `uid=10001,gid=10001,mode=0770` tmpfs options (existing `mode=1777` volumes remain accepted during rolling upgrades).
 
 ---
 

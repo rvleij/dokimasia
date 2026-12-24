@@ -198,7 +198,7 @@ def validate_rendered(config: Path, rendered: dict) -> None:
         if env & prohibited.get(role, set()):
             raise ValueError(f"{role} receives unrelated credentials")
         if role == "attachment-extractor":
-            if (env - {"DOKIMASIA_OCR_LANGS"} or spec.get("network_mode") != "none" or not spec.get("read_only")
+            if (env - {"DOKIMASIA_OCR_LANGS", "DOKIMASIA_EXTRACTOR_PEER_UIDS"} or spec.get("network_mode") != "none" or not spec.get("read_only")
                     or spec.get("ports") or any(m.get("target") != "/run/dokimasia-extractor"
                                                for m in spec.get("volumes", []))):
                 raise ValueError("unexpected extractor access")

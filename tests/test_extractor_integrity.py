@@ -116,6 +116,16 @@ class ExtractorContract(unittest.TestCase):
             row=self.collect()
         self.assertEqual(row['state'],'ok');self.assertTrue(row['evidence']['channel_volatile'])
         self.assertEqual(row['evidence']['apparmor_profile'],'docker-default')
+        # Hardened 0770 tmpfs options must also attest cleanly; arbitrary options must fail.
+        self.volume={'Driver':'local','Options':{'type':'tmpfs','device':'tmpfs','o':'size=1m,uid=10001,gid=10001,mode=0770'}}
+        with patch.dict(os.environ, {'DOKIMASIA_INSTANCE_CONFIG': '', i.EXTRACTOR_APPARMOR_ENV: ''}):
+            row_0770=self.collect()
+        self.assertEqual(row_0770['state'],'ok');self.assertTrue(row_0770['evidence']['channel_volatile'])
+        self.volume={'Driver':'local','Options':{'type':'tmpfs','device':'tmpfs','o':'size=1m,mode=0777'}}
+        with patch.dict(os.environ, {'DOKIMASIA_INSTANCE_CONFIG': '', i.EXTRACTOR_APPARMOR_ENV: ''}):
+            with self.assertRaises(ValueError):
+                self.collect()
+        self.volume={'Driver':'local','Options':{'type':'tmpfs','device':'tmpfs','o':'size=1m,uid=10001,gid=10001,mode=0770'}}
         app={'image_id':'sha256:'+'e'*64,'state':'ok','components':{'daemon':i.verdict('ok','current')}}
         result={'units':{'a':copy.deepcopy(app),'b':copy.deepcopy(app),'attachment-extractor':row}}
         self.assertEqual(i.enforce_uniformity(result)['units']['a']['state'],'ok')
