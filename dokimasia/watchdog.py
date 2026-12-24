@@ -180,13 +180,27 @@ def ledger_samples():
         conn.set_session(readonly=True)
         with conn.cursor() as cur:
             cur.execute('SET LOCAL statement_timeout=10000')
+            cur.execute("SELECT to_regclass('dokimasia.monitor_health_summary') IS NOT NULL")
+            has_summary_view = bool(cur.fetchone()[0])
             for user in _active_users():
                 mailbox = _address_for(user)
-                cur.execute('SELECT v FROM dokimasia.meta WHERE k=%s', ('last_uid:'+mailbox,))
-                row = cur.fetchone()
-                cur.execute('SELECT count(*),max(first_seen) FROM dokimasia.mail WHERE mailbox=%s', (mailbox,))
-                counts = cur.fetchone()
-                samples[mailbox] = {'cursor': row[0] if row else None, 'mail_stamp': list(counts)}
+                if has_summary_view:
+                    cur.execute(
+                        'SELECT last_uid, mail_count, latest_mail_seen '
+                        'FROM dokimasia.monitor_health_summary WHERE mailbox=%s',
+                        (mailbox,),
+                    )
+                    row = cur.fetchone()
+                    if row is not None:
+                        samples[mailbox] = {'cursor': row[0], 'mail_stamp': [int(row[1] or 0), row[2]]}
+                    else:
+                        samples[mailbox] = {'cursor': None, 'mail_stamp': [0, None]}
+                else:
+                    cur.execute('SELECT v FROM dokimasia.meta WHERE k=%s', ('last_uid:' + mailbox,))
+                    row = cur.fetchone()
+                    cur.execute('SELECT count(*),max(first_seen) FROM dokimasia.mail WHERE mailbox=%s', (mailbox,))
+                    counts = cur.fetchone()
+                    samples[mailbox] = {'cursor': row[0] if row else None, 'mail_stamp': list(counts)}
     return samples
 
 

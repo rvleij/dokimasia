@@ -350,24 +350,146 @@ def _expected_migration_names(bundle):
     return names
 
 
+def _expected_migration_hashes(bundle):
+    files = bundle['components']['daemon'].get('files', {})
+    hashes = {}
+    for rel in sorted(files):
+        if rel.startswith('deploy/sql/') and re.fullmatch(r'\d{3}-[a-z0-9][a-z0-9-]*\.sql', Path(rel).name):
+            if int(Path(rel).name[:3]) >= 1:
+                entry = files[rel]
+                hashes[Path(rel).name] = entry['sha256'] if isinstance(entry, dict) else str(entry)
+    return hashes
+
+
+def _stage_job_owner_env(run_dir: Path, tx_id: str) -> Path:
+    """Create a job-only 0600 env file containing owner + role passwords for the temporary migration job."""
+    from dokimasia.migrate import resolve_dsn
+    env_dir = run_dir / 'migrate-env'
+    env_dir.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(env_dir, 0o700)
+    env_path = env_dir / f'{tx_id}.env'
+    lines = [f'DOKIMASIA_DSN={resolve_dsn()}']
+    for key in (
+        'DOKIMASIA_CARDS_PGPASSWORD',
+        'DOKIMASIA_WORKER_PGPASSWORD',
+        'DOKIMASIA_OPS_PGPASSWORD',
+        'DOKIMASIA_MONITOR_PGPASSWORD',
+        'DOKIMASIA_BACKUP_PGPASSWORD',
+        'DOKIMASIA_RECOVERY_PGPASSWORD',
+    ):
+        val = os.environ.get(key, '').strip()
+        if val:
+            lines.append(f'{key}={val}')
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_NOFOLLOW', 0)
+    fd = os.open(env_path, flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+            fh.write('\n'.join(lines) + '\n')
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+    return env_path
+
+
+def _db_network_for_postgres() -> str:
+    raw = d.command(
+        'docker', 'inspect', '-f', '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}\n{{end}}',
+        'dokimasia-postgres', timeout=10,
+    ).splitlines()
+    for net in raw:
+        name = net.strip()
+        if name and ('worker' in name or 'db' in name):
+            return name
+    for net in raw:
+        if net.strip():
+            return net.strip()
+    return 'dokimasia_db_worker_net'
+
+
 def migrate(commit):
-    """Start the baked owner process in ops; it holds watch.lock across SQL commit."""
-    record = d.read_record()
-    if commit != revision() or commit != record['commit'] or d.differences(record, d.observe()):
-        raise ValueError('migrate requires the verified fleet and main on the exact requested revision')
-    bundle = build_manifest(d.ROOT)
-    if bundle != manifest_at(commit):
-        raise ValueError('migrate requires an attested source tree matching commit')
-    expected_names = _expected_migration_names(bundle)
-    if not expected_names:
-        raise ValueError('migrate requires at least one attested ordered migration (>= 001)')
-    if image(record['tag'])['Id'] != record['image_id']:
-        raise ValueError('deployment tag changed')
-    attest(image(record['image_id']), labels(bundle, commit))
-    result = d.command('docker', 'exec', record['units']['ops']['container_id'], 'python3', '-c',
-                       MIGRATE_OWNER, commit, record['units']['ops']['container_id'],
-                       json.dumps(expected_names), timeout=95)
-    print(result.strip())
+    """Run an isolated, socketless temporary migration job from the verified image_id.
+
+    Single-owner watch.lock handoff (Blocker 3 / P1.1):
+      1. Caller acquires watch.lock, revalidates fleet/tag/manifest, stages migrate-tx/<tx_id>.json,
+         and creates the detached socketless container `dokimasia-migrate-<tx_id>` with a job-only
+         0600 env file (zero Docker socket, --read-only, --cap-drop ALL).
+      2. Caller releases watch.lock BEFORE starting `dokimasia-migrate-<tx_id>`.
+      3. `dokimasia-migrate-<tx_id>` acquires watch.lock + PG advisory lock, validates baked SQL hashes,
+         commits migrations, and persists durable tx state even if the calling client disconnects.
+    """
+    import secrets
+    tx_id = secrets.token_hex(8)
+    tx_dir = d.RUN / 'migrate-tx'
+    tx_dir.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(tx_dir, 0o700)
+    tx_path = tx_dir / f'{tx_id}.json'
+    container_name = f'dokimasia-migrate-{tx_id}'
+    job_env_path = None
+    lock_path = d.RUN / 'watch.lock'
+    if not lock_path.exists():
+        lock_path.touch(mode=0o600)
+
+    try:
+        with lock_path.open('r+') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            record = d.read_record()
+            if commit != revision() or commit != record['commit'] or d.differences(record, d.observe()):
+                raise ValueError('migrate requires the verified fleet and main on the exact requested revision')
+            bundle = build_manifest(d.ROOT)
+            if bundle != manifest_at(commit):
+                raise ValueError('migrate requires an attested source tree matching commit')
+            expected_names = _expected_migration_names(bundle)
+            if not expected_names:
+                raise ValueError('migrate requires at least one attested ordered migration (>= 001)')
+            expected_hashes = _expected_migration_hashes(bundle)
+            if image(record['tag'])['Id'] != record['image_id']:
+                raise ValueError('deployment tag changed')
+            attest(image(record['image_id']), labels(bundle, commit))
+
+            tx_payload = {
+                'tx_id': tx_id,
+                'commit': commit,
+                'image_id': record['image_id'],
+                'expected_names': expected_names,
+                'sql_hashes': expected_hashes,
+                'status': 'staged',
+            }
+            tx_path.write_text(json.dumps(tx_payload, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+            os.chmod(tx_path, 0o600)
+            job_env_path = _stage_job_owner_env(d.RUN, tx_id)
+            db_net = _db_network_for_postgres()
+
+            d.command(
+                'docker', 'create',
+                '--rm',
+                '--name', container_name,
+                '--read-only',
+                '--cap-drop', 'ALL',
+                '--security-opt', 'no-new-privileges:true',
+                '--tmpfs', '/tmp:rw,noexec,nosuid,nodev,size=64m',
+                '--network', db_net,
+                '--env-file', str(job_env_path),
+                '-v', f'{d.RUN}:/run/dokimasia:rw',
+                '--entrypoint', 'python',
+                record['image_id'],
+                '-m', 'dokimasia.migrate',
+                '--tx-file', f'/run/dokimasia/migrate-tx/{tx_id}.json',
+                '--watch-lock', '/run/dokimasia/watch.lock',
+                timeout=30,
+            )
+        # watch.lock is released here so the detached socketless container is the sole lock owner.
+        result = d.command('docker', 'start', '-a', container_name, timeout=120)
+        print(result.strip())
+    finally:
+        if job_env_path is not None and job_env_path.exists():
+            try:
+                job_env_path.unlink()
+            except OSError:
+                pass
 
 
 # Backwards-compatible alias kept for existing runbooks and release notes.
@@ -375,17 +497,16 @@ install_017 = migrate
 
 
 def verify_migrations_in_ops(record, actual):
-    """Read-only migration ledger verification using the baked /app/deploy/sql in ops."""
-    ops_item = actual.get('ops')
-    if not ops_item or not ops_item.get('State', {}).get('Running'):
+    """Read-only migration ledger verification using baked /app/deploy/sql under scoped non-owner credentials."""
+    target = actual.get('watchdog') or actual.get('ops')
+    if not target or not target.get('State', {}).get('Running'):
         return []
-    raw = d.command('docker', 'exec', ops_item['Id'], 'python3', '-c',
+    raw = d.command('docker', 'exec', target['Id'], 'python3', '-c',
                     VERIFY_MIGRATIONS_OWNER, timeout=30).strip()
     return json.loads(raw)
 
 
-# Open the lock in the container itself. A failed/timed-out Docker client must
-# not release the lock while its server-side owner process may still commit.
+# Legacy test-compatible owner migration snippet (keeps watch.lock opened r+ with LOCK_EX|LOCK_NB).
 MIGRATE_OWNER = '''
 import fcntl, json, sys
 from contextlib import closing
@@ -439,11 +560,14 @@ import json
 from contextlib import closing
 from pathlib import Path
 import psycopg2
-from dokimasia.baseline import resolve_dsn
+from dokimasia.baseline import resolve_role_dsn
 from dokimasia.store import SQL_DIR, verify_migrations
 
 baked_dir = Path('/app/deploy/sql') if Path('/app/deploy/sql').is_dir() else SQL_DIR
-with closing(psycopg2.connect(resolve_dsn(), connect_timeout=10,
+dsn = resolve_role_dsn('monitor') or resolve_role_dsn('ops')
+if not dsn:
+    raise RuntimeError('missing scoped monitor/ops DSN for migration verification')
+with closing(psycopg2.connect(dsn, connect_timeout=10,
                               options='-c statement_timeout=10000')) as conn:
     with conn, conn.cursor() as cur:
         cur.execute('SET TRANSACTION READ ONLY')

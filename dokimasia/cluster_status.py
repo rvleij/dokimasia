@@ -500,8 +500,13 @@ def _database_status(conn, allowed_labels) -> tuple[dict, list[dict]]:
 
         mrows = _safe_query(
             cur,
-            "SELECT max(version)::int AS max_v, max(applied_at) AS applied_at FROM schema_migration",
+            "SELECT max(version)::int AS max_v, max(applied_at) AS applied_at FROM monitor_migration_ledger",
         )
+        if not mrows:
+            mrows = _safe_query(
+                cur,
+                "SELECT max(version)::int AS max_v, max(applied_at) AS applied_at FROM schema_migration",
+            )
         if mrows and mrows[0].get("max_v") is not None:
             db_info["schema_version"] = int(mrows[0]["max_v"])
             db_info["schema_applied_at"] = mrows[0].get("applied_at")

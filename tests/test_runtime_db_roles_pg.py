@@ -51,7 +51,7 @@ class RuntimeRoleDsnUnitTests(unittest.TestCase):
             "postgresql://dokimasia_monitor:mon%2Bpw@/dokimasia?host=%2Frun%2Fpostgresql&port=5432",
         )
 
-        # Fallback to DOKIMASIA_DSN / PG* when role password is not configured.
+        # Never silently fall back to owner PG* credentials when role password is not configured.
         env_fallback = {
             "PGHOST": "postgres",
             "PGPORT": "5432",
@@ -59,10 +59,19 @@ class RuntimeRoleDsnUnitTests(unittest.TestCase):
             "PGUSER": "dokimasia",
             "PGPASSWORD": "owner-password",
         }
-        self.assertEqual(
-            baseline.resolve_role_dsn("ops", env=env_fallback),
-            "postgresql://dokimasia:owner-password@postgres:5432/dokimasia",
-        )
+        self.assertIsNone(baseline.resolve_role_dsn("ops", env=env_fallback))
+
+        # Custom DSN pointing at schema owner or postgres superuser must fail closed.
+        with self.assertRaises(RuntimeError):
+            baseline.resolve_role_dsn(
+                "worker",
+                env={"DOKIMASIA_WORKER_DSN": "postgresql://dokimasia:owner@postgres:5432/dokimasia"},
+            )
+        with self.assertRaises(RuntimeError):
+            baseline.resolve_role_dsn(
+                "ops",
+                env={"DOKIMASIA_OPS_DSN": "host=postgres dbname=dokimasia user=postgres password=pw"},
+            )
 
         with self.assertRaises(ValueError):
             baseline.resolve_role_dsn("admin", env={})
@@ -103,15 +112,14 @@ class RuntimeRoleDsnUnitTests(unittest.TestCase):
             self.assertNotIn("PGPASSWORD", child)
             self.assertNotIn("DOKIMASIA_WORKER_PGPASSWORD", child)
 
-            # Backward-compatible fallback when worker password is unset.
+            # Without worker password, owner PG* credentials are stripped and NEVER used as fallback.
             legacy_env = dict(base_env)
             legacy_env.pop("DOKIMASIA_WORKER_PGPASSWORD")
             sup_legacy = runner.Runner([("primary", mb)], instance_path=inst, env=legacy_env)
             child_legacy = sup_legacy.child_env("primary")
-            self.assertEqual(
-                child_legacy["DOKIMASIA_DSN"],
-                "postgresql://dokimasia:owner-secret@postgres:5432/dokimasia",
-            )
+            self.assertNotIn("DOKIMASIA_DSN", child_legacy)
+            self.assertNotIn("PGPASSWORD", child_legacy)
+            self.assertNotIn("PGUSER", child_legacy)
 
     def test_ops_job_env_prefers_ops_role_and_strips_owner_password(self):
         base = {
@@ -329,10 +337,15 @@ class RuntimeDbRolesPrivilegePgTests(DecisionFixture, unittest.TestCase):
     def test_monitor_role_is_strictly_select_only(self):
         with closing(db("dokimasia_monitor")) as conn:
             with conn, conn.cursor() as cur:
-                cur.execute("SELECT count(*) FROM dokimasia.meta")
-                cur.execute("SELECT count(*) FROM dokimasia.mail")
-                cur.execute("SELECT count(*) FROM dokimasia.schema_migration")
+                cur.execute("SELECT count(*) FROM dokimasia.monitor_health_summary")
+                cur.execute("SELECT count(*) FROM dokimasia.monitor_migration_ledger")
+                cur.execute("SELECT count(*) FROM dokimasia.monitor_alert_delivery")
+                cur.execute("SELECT count(*) FROM dokimasia.mailbox_action_status")
+                cur.execute("SELECT count(*) FROM dokimasia.mailbox_recovery_state")
 
+        self._assert_denied("dokimasia_monitor", "SELECT count(*) FROM dokimasia.meta")
+        self._assert_denied("dokimasia_monitor", "SELECT count(*) FROM dokimasia.mail")
+        self._assert_denied("dokimasia_monitor", "SELECT count(*) FROM dokimasia.schema_migration")
         self._assert_denied("dokimasia_monitor", "INSERT INTO dokimasia.meta(k, v) VALUES ('m', '1')")
         self._assert_denied("dokimasia_monitor", "UPDATE dokimasia.meta SET v = '2'")
         self._assert_denied("dokimasia_monitor", "DELETE FROM dokimasia.meta")
@@ -417,11 +430,8 @@ class RuntimeDbRolesPrivilegePgTests(DecisionFixture, unittest.TestCase):
                 )
                 self.assertEqual(cur.fetchone(), (True,))
 
-        # Monitor can SELECT dokimasia.decision under RLS, but cannot mutate it or expire_decisions().
-        with closing(db("dokimasia_monitor")) as conn:
-            with conn, conn.cursor() as cur:
-                cur.execute("SELECT id, status FROM dokimasia.decision WHERE id = %s", (dec_id,))
-                self.assertEqual(cur.fetchone(), (dec_id, "open"))
+        # Monitor is denied raw dokimasia.decision access as well as all writes and expire_decisions().
+        self._assert_denied("dokimasia_monitor", "SELECT id, status FROM dokimasia.decision WHERE id = %s", (dec_id,))
         self._assert_denied(
             "dokimasia_monitor",
             "INSERT INTO dokimasia.decision("
@@ -444,7 +454,13 @@ class RuntimeDbRolesPrivilegePgTests(DecisionFixture, unittest.TestCase):
         self._assert_denied("dokimasia_monitor", "SELECT dokimasia.expire_decisions()")
         self._assert_denied("dokimasia_worker", "SELECT dokimasia.expire_decisions()")
 
-        # Ops can SELECT dokimasia.decision under RLS and execute dokimasia.expire_decisions().
+        # Ops can SELECT dokimasia.decision and expire via SECURITY DEFINER expire_decisions(),
+        # while direct UPDATE/INSERT on dokimasia.decision is denied.
+        self._assert_denied(
+            "dokimasia_ops",
+            "UPDATE dokimasia.decision SET suppress_push = false WHERE id = %s",
+            (dec_id,),
+        )
         with closing(db("dokimasia_ops")) as conn:
             with conn, conn.cursor() as cur:
                 cur.execute("SELECT id, status FROM dokimasia.decision WHERE id = %s", (dec_id,))

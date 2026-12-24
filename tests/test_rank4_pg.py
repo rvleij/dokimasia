@@ -535,9 +535,9 @@ class W1MigrationLedgerPg(ProfileFixture, unittest.TestCase):
         import shutil
         from dokimasia.store import discover_migrations, migrate_schema, verify_migrations
 
-        # 1. Migrations 001..023 applied by fixture -> verify is green and phase is post-017.
+        # 1. Migrations 001..024 applied by fixture -> verify is green and phase is post-017.
         expected = discover_migrations()
-        self.assertEqual([m['version'] for m in expected], list(range(1, 24)))
+        self.assertEqual([m['version'] for m in expected], list(range(1, 25)))
         with self.admin.cursor() as cur:
             self.assertEqual(verify_migrations(cur), [])
             self.assertEqual(deployed.read_rollback_phase(cur), 'post-017')
@@ -574,7 +574,7 @@ class W1MigrationLedgerPg(ProfileFixture, unittest.TestCase):
 
         # Clean up synthetic migration row and test non-empty DB without ledger fails closed.
         self.query('DELETE FROM dokimasia.schema_migration WHERE version = %s', (next_ver,))
-        self.query('DROP TABLE dokimasia.schema_migration')
+        self.query('DROP TABLE dokimasia.schema_migration CASCADE')
         with self.assertRaisesRegex(RuntimeError, 'cannot bootstrap 001-baseline.sql'):
             migrate_schema(self.admin, commit='d' * 40)
         with self.admin.cursor() as cur:

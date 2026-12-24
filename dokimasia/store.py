@@ -201,15 +201,27 @@ def verify_migrations(cur, *, sql_dir: pathlib.Path = SQL_DIR, min_version: int 
     """Read-only comparison of baked SQL migrations (>= min_version) against schema_migration."""
     migrations = discover_migrations(sql_dir, min_version=min_version)
     by_version = {m["version"]: m for m in migrations}
-    cur.execute("SELECT to_regclass('dokimasia.schema_migration') IS NOT NULL AS has_ledger")
+    cur.execute(
+        "SELECT to_regclass('dokimasia.schema_migration') IS NOT NULL AS has_ledger, "
+        "to_regclass('dokimasia.monitor_migration_ledger') IS NOT NULL AS has_view"
+    )
     row = cur.fetchone()
-    has_ledger = bool((row["has_ledger"] if isinstance(row, dict) else row[0]) if row else False)
+    if isinstance(row, dict):
+        has_ledger = bool(row.get("has_ledger"))
+        has_view = bool(row.get("has_view"))
+    elif row:
+        has_ledger = bool(row[0])
+        has_view = bool(row[1])
+    else:
+        has_ledger = False
+        has_view = False
     if not has_ledger:
         return [
             {"reason": f"pending_migration:{m['version']}", "version": m["version"], "name": m["name"]}
             for m in migrations
         ]
-    cur.execute("SELECT version, name, sha256 FROM dokimasia.schema_migration ORDER BY version")
+    source_rel = "dokimasia.monitor_migration_ledger" if has_view else "dokimasia.schema_migration"
+    cur.execute(f"SELECT version, name, sha256 FROM {source_rel} ORDER BY version")
     applied = {}
     for rec in cur.fetchall():
         if isinstance(rec, dict):
@@ -484,7 +496,12 @@ class Store(ScopedLedger):
         row = self._one("SELECT v FROM meta WHERE k=%s", ("cache_generation",))
         if (row["v"] if row else "") == "2":
             return
-        self._exec("DELETE FROM correspondents")
+        can_del = self._one(
+            "SELECT to_regclass('dokimasia.correspondents') IS NOT NULL "
+            "AND has_table_privilege('dokimasia.correspondents', 'DELETE') AS ok"
+        )
+        if can_del and can_del.get("ok"):
+            self._exec("DELETE FROM correspondents")
         self._exec("INSERT INTO meta(k,v) VALUES(%s,%s) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
                    ("cache_generation", "2"))
 

@@ -328,27 +328,27 @@ def _quiet_idle_output(name, output, prev_rc, rc):
 
 
 def _job_env(base_env=None) -> dict[str, str]:
-    """Resolve child environment for ops jobs, preferring the least-privilege `dokimasia_ops` role."""
+    """Resolve child environment for ops jobs strictly under the least-privilege `dokimasia_ops` role."""
+    from . import service_env as _service_env
     env = dict(os.environ if base_env is None else base_env)
-    has_ops_role = bool(
-        str(env.get('DOKIMASIA_OPS_DSN', '')).strip()
-        or str(env.get('DOKIMASIA_OPS_PGPASSWORD', '')).strip()
-    )
-    if has_ops_role or not str(env.get('DOKIMASIA_DSN', '')).strip():
-        from . import service_env as _service_env
-        resolved = _service_env.resolve_role_dsn_from_env('ops', env)
-        if resolved:
-            env['DOKIMASIA_DSN'] = resolved
-            if has_ops_role:
-                for key in (
-                    'PGUSER',
-                    'PGPASSWORD',
-                    'POSTGRES_PASSWORD',
-                    'DOKIMASIA_OPS_PGPASSWORD',
-                    'DOKIMASIA_OPS_DSN',
-                    'DOKIMASIA_PG_DSN',
-                ):
-                    env.pop(key, None)
+    resolved = _service_env.resolve_role_dsn_from_env('ops', env, include_fallback=False)
+    if resolved:
+        env['DOKIMASIA_DSN'] = resolved
+    elif str(env.get('DOKIMASIA_DSN', '')).strip():
+        _service_env.assert_non_owner_dsn(env['DOKIMASIA_DSN'], role='ops', env=env)
+    for key in (
+        'PGUSER',
+        'PGPASSWORD',
+        'POSTGRES_PASSWORD',
+        'DOKIMASIA_OPS_PGPASSWORD',
+        'DOKIMASIA_OPS_DSN',
+        'DOKIMASIA_PG_DSN',
+        'DOKIMASIA_BACKUP_PGPASSWORD',
+        'DOKIMASIA_BACKUP_DSN',
+        'DOKIMASIA_RECOVERY_PGPASSWORD',
+        'DOKIMASIA_RECOVERY_DSN',
+    ):
+        env.pop(key, None)
     return env
 
 

@@ -62,12 +62,24 @@ def read_rollback_phase(cur) -> str:
     cur.execute(REVIEW_V4_PHASE_SQL)
     row = cur.fetchone()
     structural = (row['phase'] if isinstance(row, dict) else row[0]) if row else 'unknown'
-    cur.execute("SELECT to_regclass('dokimasia.schema_migration') IS NOT NULL AS has_ledger")
+    cur.execute(
+        "SELECT to_regclass('dokimasia.schema_migration') IS NOT NULL AS has_ledger, "
+        "to_regclass('dokimasia.monitor_migration_ledger') IS NOT NULL AS has_view"
+    )
     lrow = cur.fetchone()
-    has_ledger = bool(lrow.get('has_ledger') if isinstance(lrow, dict) else lrow[0]) if lrow else False
+    if isinstance(lrow, dict):
+        has_ledger = bool(lrow.get('has_ledger'))
+        has_view = bool(lrow.get('has_view'))
+    elif lrow:
+        has_ledger = bool(lrow[0])
+        has_view = bool(lrow[1])
+    else:
+        has_ledger = False
+        has_view = False
     if not has_ledger:
         return structural
-    cur.execute("SELECT COALESCE(MAX(version), 0) AS max_v FROM dokimasia.schema_migration")
+    source_rel = 'dokimasia.monitor_migration_ledger' if has_view else 'dokimasia.schema_migration'
+    cur.execute(f"SELECT COALESCE(MAX(version), 0) AS max_v FROM {source_rel}")
     vrow = cur.fetchone()
     max_v = int(vrow['max_v'] if isinstance(vrow, dict) else vrow[0]) if vrow else 0
     if max_v >= 1 and structural == 'post-017':
