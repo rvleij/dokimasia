@@ -136,7 +136,7 @@ Start safely in `mode = "dark"` (observe-only), verify verdicts in the portal at
 | [**Hosting with Tailscale Serve**](docs/hosting-tailscale.md) | Recommended zero-port homelab deployment with automatic HTTPS |
 | [**Hosting on LAN (`basic_session`)**](docs/hosting-lan-session.md) | Built-in password login with `scrypt` + HMAC session cookies |
 | [**Hosting behind Reverse Proxy**](docs/hosting-reverse-proxy.md) | Traefik / Caddy / Authelia / Authentik ForwardAuth setup |
-| [**Changelog**](CHANGELOG.md) & [**v2026.12.19.1 Release Notes**](docs/releases/v2026.12.19.1.md) | Full release history and `v2026.12.19.1` summary, verification results, and upgrade steps |
+| [**Changelog**](CHANGELOG.md) & [**v2026.12.19.2 Release Notes**](docs/releases/v2026.12.19.2.md) | Full release history and `v2026.12.19.2` summary, verification results, and upgrade steps |
 | [**Security Policy**](SECURITY.md) | Responsible disclosure and core security invariants |
 | [**Contributing**](CONTRIBUTING.md) | Safety invariants, local tests, detection/brand pack guidelines, and migration rules |
 
