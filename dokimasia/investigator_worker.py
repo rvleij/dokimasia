@@ -3370,6 +3370,16 @@ def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
         except Exception as exc:
             log.warning("stage2 profile_actions.drain deferred (%s)", type(exc).__name__)
 
+    if outcome == "upgrade" and target_level >= 1 and final_status != "skipped" and expected_mid:
+        try:
+            from . import profile_behavior
+            with _pg_tx(db), db.cursor() as rev_cur:
+                profile_behavior.reverse_adverse_archive_credit(
+                    rev_cur, mailbox, expected_mid, reason="investigator_upgrade",
+                )
+        except Exception:
+            pass
+
     if outcome == "upgrade" and target_level >= 2 and final_status != "skipped":
         try:
             from . import sent_watch

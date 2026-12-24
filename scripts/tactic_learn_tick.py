@@ -202,17 +202,36 @@ def learn_once(conn, *, key: str | None = None, limit: int = MAX_PER_TICK,
         behavior_rows = []
         if has_behavior:
             cur.execute(
-                """SELECT EXISTS (
-                       SELECT 1 FROM information_schema.columns
-                        WHERE table_schema = 'dokimasia'
-                          AND table_name = 'profile_behavior_event'
-                          AND column_name = 'message_id'
-                   ) AS has_unified"""
+                """SELECT
+                       EXISTS (
+                           SELECT 1 FROM information_schema.columns
+                            WHERE table_schema = 'dokimasia'
+                              AND table_name = 'profile_behavior_event'
+                              AND column_name = 'message_id'
+                       ) AS has_unified,
+                       EXISTS (
+                           SELECT 1 FROM information_schema.columns
+                            WHERE table_schema = 'dokimasia'
+                              AND table_name = 'profile_behavior_event'
+                              AND column_name = 'trust_credited'
+                       ) AS has_provenance"""
             )
-            has_unified_behavior = bool(cur.fetchone()["has_unified"])
+            col_flags = cur.fetchone()
+            has_unified_behavior = bool(col_flags["has_unified"])
+            has_prov_behavior = bool(col_flags["has_provenance"])
             if has_unified_behavior:
+                unified_archive_guard = (
+                    "e.trust_credited AND e.provenance = 'human_likely'"
+                    if has_prov_behavior
+                    else "e.baseline_applied"
+                )
+                legacy_archive_guard = (
+                    "e.provenance = 'human_likely'"
+                    if has_prov_behavior
+                    else "true"
+                )
                 cur.execute(
-                    """SELECT DISTINCT ON (event_id)
+                    f"""SELECT DISTINCT ON (event_id)
                               event_id, mailbox, kind, from_addr, subject,
                               category, reasons, verdict
                     FROM (
@@ -225,7 +244,7 @@ def learn_once(conn, *, key: str | None = None, limit: int = MAX_PER_TICK,
                         WHERE e.message_id IS NOT NULL
                           AND (
                               e.kind = 'junk_transition'
-                              OR (e.kind = 'archive_kept' AND e.baseline_applied AND m.verdict IN ('review', 'suspicious', 'phishing'))
+                              OR (e.kind = 'archive_kept' AND {unified_archive_guard} AND m.verdict IN ('review', 'suspicious', 'phishing'))
                           )
                         UNION ALL
                         SELECT e.event_id, e.mailbox, e.kind, m.from_addr, m.subject,
@@ -243,7 +262,7 @@ def learn_once(conn, *, key: str | None = None, limit: int = MAX_PER_TICK,
                           AND e.observation_id IS NOT NULL AND e.snapshot_id IS NOT NULL
                           AND (
                               e.kind = 'junk_transition'
-                              OR (e.kind = 'archive_kept' AND m.verdict IN ('review', 'suspicious', 'phishing'))
+                              OR (e.kind = 'archive_kept' AND {legacy_archive_guard} AND m.verdict IN ('review', 'suspicious', 'phishing'))
                           )
                     ) sub
                     WHERE COALESCE(lower(sub.category), '') NOT IN ('newsletter', 'notification')
