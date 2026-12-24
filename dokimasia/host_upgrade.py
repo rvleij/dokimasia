@@ -51,7 +51,7 @@ MANAGED_COMPOSE_FILES = (
     "deploy/env/postgres",
 )
 
-REQUIRED_ENV_SECRETS = (
+REQUIRED_ENV_KEY_NAMES = (
     "DOKIMASIA_WORKER_PGPASSWORD",
     "DOKIMASIA_OPS_PGPASSWORD",
     "DOKIMASIA_MONITOR_PGPASSWORD",
@@ -95,12 +95,12 @@ def _parse_env_keys(env_path: Path) -> set[str]:
     return keys
 
 
-def ensure_missing_env_secrets(
+def ensure_missing_env_keys(
     env_path: Path,
     *,
-    required_keys: tuple[str, ...] = REQUIRED_ENV_SECRETS,
+    required_keys: tuple[str, ...] = REQUIRED_ENV_KEY_NAMES,
 ) -> list[str]:
-    """Generate cryptographically random secrets ONLY for missing keys without touching existing values."""
+    """Generate cryptographically random values ONLY for missing env keys without touching existing values."""
     if env_path.is_symlink():
         raise ValueError("env file cannot be a symbolic link")
     existing_keys = _parse_env_keys(env_path)
@@ -176,7 +176,7 @@ def inspect_host_layout(
     cfg_dir = config_dir or (install_dir / "config")
     env_path = env_file or (install_dir / ".env")
     existing_keys = _parse_env_keys(env_path)
-    missing_secrets = [k for k in REQUIRED_ENV_SECRETS if k not in existing_keys]
+    missing_env_keys = [k for k in REQUIRED_ENV_KEY_NAMES if k not in existing_keys]
     custom_overrides = [
         name
         for name in ("compose.override.yaml", "compose.override.yml", "compose.isolated.yaml")
@@ -190,7 +190,7 @@ def inspect_host_layout(
         "install_dir": str(install_dir),
         "config_dir": str(cfg_dir),
         "env_file_exists": env_path.is_file(),
-        "missing_secret_keys": missing_secrets,
+        "missing_env_keys": missing_env_keys,
         "managed_files_present": len(managed_present),
         "custom_overrides_preserved": custom_overrides,
         "custom_managed_edits": custom_edits,
@@ -280,8 +280,8 @@ def run_host_upgrade(
                 "error": "--attested-bridge requires --target-sha and --tag",
             }
 
-    # 1. Generate missing least-privilege DB / portal secrets without overwriting existing values.
-    added_keys = ensure_missing_env_secrets(env_path)
+    # 1. Generate missing least-privilege DB / portal env values without overwriting existing ones.
+    added_keys = ensure_missing_env_keys(env_path)
 
     # 2. Quarantine untrusted legacy /state-ops/backups (never copy into dokimasia_admin_backups).
     quarantined: list[str] = []
@@ -365,7 +365,7 @@ def run_host_upgrade(
             "tag": tag.strip(),
             "extractor_tag": extractor_tag.strip(),
             "backup_name": backup_name,
-            "added_secret_keys": added_keys,
+            "added_env_keys": added_keys,
             "quarantined_legacy_backups": quarantined,
         }
 
@@ -416,7 +416,7 @@ def run_host_upgrade(
         "ok": True,
         "mode": mode,
         "target_compose_schema": COMPOSE_SCHEMA_TARGET,
-        "added_secret_keys": added_keys,
+        "added_env_keys": added_keys,
         "quarantined_legacy_backups": quarantined,
         "postgres_existing": pg_running,
         "used_no_deps": pg_running,
