@@ -155,7 +155,7 @@ class TestHardeningPrBUnit(unittest.TestCase):
                 "tool_outcomes": {"get_baselines_and_payments": {"status": "observed"}},
             },
         )
-        self.assertEqual(res["outcome"], "iban_verified_clear")
+        self.assertEqual(res["outcome"], "iban_observed_clear")
         self.assertEqual(res["reason"], "iban_context_logical_clear")
         self.assertTrue(res.get("observed_iban_existing"))
         self.assertEqual(res.get("observed_iban"), IBAN_GARDENER)
@@ -515,7 +515,7 @@ class TestHardeningPrBPg(dpg.DecisionFixture, unittest.TestCase):
         res1 = investigator_worker.process_one_job(
             store.db, cfg, box1, job1, store=store, transport=lambda _m, _c: next(calls1),
         )
-        self.assertEqual(res1["outcome"], "iban_verified_clear")
+        self.assertEqual(res1["outcome"], "iban_observed_clear")
 
         with self.admin.cursor() as cur:
             cur.execute(
@@ -560,7 +560,7 @@ class TestHardeningPrBPg(dpg.DecisionFixture, unittest.TestCase):
         res2 = investigator_worker.process_one_job(
             store.db, cfg, box2, job2, store=store, transport=lambda _m, _c: next(calls2),
         )
-        self.assertEqual(res2["outcome"], "iban_verified_clear")
+        self.assertEqual(res2["outcome"], "iban_observed_clear")
         with self.admin.cursor() as cur:
             cur.execute(
                 "SELECT trust_state FROM dokimasia.payment_anchors WHERE mailbox=%s AND from_addr=%s",

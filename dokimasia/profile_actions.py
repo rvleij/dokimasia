@@ -532,7 +532,7 @@ def _gate(cur, mailbox, a, cfg):
                     (mailbox, a['uidvalidity'], a['uid']))
         latest_inv = cur.fetchone()
         if (latest_inv
-                and latest_inv['outcome'] in ('soft_clear', 'iban_verified_clear')
+                and latest_inv['outcome'] in ('soft_clear', 'iban_verified_clear', 'iban_observed_clear')
                 and latest_inv['status'] in ('queued', 'applied')):
             return 'stage2_cleared'
     return None

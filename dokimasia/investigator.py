@@ -205,6 +205,25 @@ def _exposable_unverified_ibans(
     return all_unverified
 
 
+def _build_unverified_iban_ref_map(
+    payment: dict | None,
+    *,
+    signals: dict | None = None,
+    identity_ctx: dict | None = None,
+    auth: dict | None = None,
+    signal_codes: list[str] | tuple[str, ...] | set[str] | None = None,
+) -> dict[str, str]:
+    """Map deterministic opaque handles (`iban_1`, ...) to eligible unverified IBANs kept strictly local."""
+    exposable = _exposable_unverified_ibans(
+        payment,
+        signals=signals,
+        identity_ctx=identity_ctx,
+        auth=auth,
+        signal_codes=signal_codes,
+    )
+    return {f"iban_{idx}": iban for idx, iban in enumerate(exposable, start=1)}
+
+
 def _row_values(row: Any) -> tuple[Any, ...]:
     if isinstance(row, dict):
         return tuple(row.values())
@@ -288,6 +307,19 @@ def _resolve_mailbox_profile(mailbox_profile: Any) -> tuple[str, str]:
         preset = "balanced"
     clean_desc = config._sanitize_role_description(desc)
     return preset, clean_desc
+
+
+def _resolve_mailbox_profile_sharing(mailbox_profile: Any) -> tuple[bool, bool]:
+    """Return (share_role_description, share_measured_norms) opt-out flags (default True, True)."""
+    if mailbox_profile is None:
+        return True, True
+    if isinstance(mailbox_profile, dict):
+        share_role = mailbox_profile.get("share_role_description", True) is not False
+        share_norms = mailbox_profile.get("share_measured_norms", True) is not False
+        return share_role, share_norms
+    share_role = getattr(mailbox_profile, "share_role_description", True) is not False
+    share_norms = getattr(mailbox_profile, "share_measured_norms", True) is not False
+    return share_role, share_norms
 
 
 def evaluate_doubt_gate(
@@ -675,6 +707,7 @@ class ToolBelt:
         full_body_search: bool = True,
         readonly_imap: bool = False,
         passive_intel_cache_only: bool = False,
+        share_measured_norms: bool = True,
     ) -> None:
         self.store = store
         self.box = box
@@ -688,6 +721,7 @@ class ToolBelt:
         self.nonce = (str(nonce).strip() if nonce else "") or secrets.token_hex(6)
         self.passive_intel_fn = passive_intel_fn
         self.passive_intel_cache_only = bool(passive_intel_cache_only)
+        self.share_measured_norms = bool(share_measured_norms)
         self.web_search_cfg = web_search_cfg
         self.web_verify_iban_fn = web_verify_iban_fn
         self.web_search_fn = web_search_fn
@@ -1223,21 +1257,22 @@ class ToolBelt:
                 _safe_rollback(getattr(self.store, "db", None))
 
         # 4. Mailbox behavioral profile (auto-learned 90-day role & baseline norms)
-        try:
-            from . import tone as _tone
-            mb_prof = _tone.load_mailbox_profile(self.store, self.mailbox)
-            if isinstance(mb_prof, dict) and int(mb_prof.get("total_mails") or 0) > 0:
-                out["mailbox_profile"] = {
-                    "derived_archetype": str(mb_prof.get("derived_archetype") or "low_volume"),
-                    "total_mails": int(mb_prof.get("total_mails") or 0),
-                    "cold_rate": mb_prof.get("cold_rate"),
-                    "two_way_ratio": mb_prof.get("two_way_ratio"),
-                    "intent_dist": dict(mb_prof.get("intent_dist") or {}),
-                    "ask_rate_by_type": dict(mb_prof.get("ask_rate_by_type") or {}),
-                    "distinct_senders_15m_p95": mb_prof.get("distinct_senders_15m_p95"),
-                }
-        except Exception:
-            _safe_rollback(getattr(self.store, "db", None))
+        if self.share_measured_norms:
+            try:
+                from . import tone as _tone
+                mb_prof = _tone.load_mailbox_profile(self.store, self.mailbox)
+                if isinstance(mb_prof, dict) and int(mb_prof.get("total_mails") or 0) > 0:
+                    out["mailbox_profile"] = {
+                        "derived_archetype": str(mb_prof.get("derived_archetype") or "low_volume"),
+                        "total_mails": int(mb_prof.get("total_mails") or 0),
+                        "cold_rate": mb_prof.get("cold_rate"),
+                        "two_way_ratio": mb_prof.get("two_way_ratio"),
+                        "intent_dist": dict(mb_prof.get("intent_dist") or {}),
+                        "ask_rate_by_type": dict(mb_prof.get("ask_rate_by_type") or {}),
+                        "distinct_senders_15m_p95": mb_prof.get("distinct_senders_15m_p95"),
+                    }
+            except Exception:
+                _safe_rollback(getattr(self.store, "db", None))
 
         return out
 
@@ -1297,15 +1332,10 @@ class ToolBelt:
         self.evidence["baselines"] = baselines_data
         resp_baselines = baselines_data
         if self._canonical_iban_verify_enabled():
-            unverified = _exposable_unverified_ibans(
-                pay,
-                signals=ctx.get("signals"),
-                identity_ctx=ctx.get("identity_ctx"),
-                signal_codes=ctx.get("signal_codes"),
-            )
-            if unverified:
+            ref_map = self._get_iban_ref_map()
+            if ref_map:
                 resp_payment = dict(payment_summary)
-                resp_payment["unverified_ibans"] = unverified
+                resp_payment["unverified_iban_refs"] = list(ref_map.keys())
                 resp_baselines = dict(baselines_data)
                 resp_baselines["payment"] = resp_payment
         payload = {"ok": True, "baselines": resp_baselines}
@@ -1433,10 +1463,35 @@ class ToolBelt:
         )
         return bool(allow_fetch)
 
+    def _get_iban_ref_map(self) -> dict[str, str]:
+        ctx = self.message_context
+        pay = ctx.get("payment") if isinstance(ctx.get("payment"), dict) else {}
+        return _build_unverified_iban_ref_map(
+            pay,
+            signals=ctx.get("signals"),
+            identity_ctx=ctx.get("identity_ctx"),
+            auth=ctx.get("auth") if isinstance(ctx.get("auth"), dict) else None,
+            signal_codes=ctx.get("signal_codes"),
+        )
+
     def _tool_verify_sender_website_iban(self, args: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], int]:
         if not self._canonical_iban_verify_enabled():
             return {"ok": False, "error": "web_verification_disabled"}, {}, 0
-        raw_iban = str(args.get("iban") or "").strip()
+        ref_map = self._get_iban_ref_map()
+        raw_ref = str(args.get("iban_ref") or "").strip()
+        raw_iban_arg = str(args.get("iban") or "").strip()
+        resolved_ref = ""
+        raw_iban = ""
+        if raw_ref:
+            raw_iban = ref_map.get(raw_ref, "")
+            resolved_ref = raw_ref if raw_iban else ""
+            if not raw_iban:
+                return {"ok": False, "error": "unknown_iban_ref", "iban_ref": raw_ref[:32]}, {}, 0
+        elif raw_iban_arg in ref_map:
+            raw_iban = ref_map[raw_iban_arg]
+            resolved_ref = raw_iban_arg
+        else:
+            raw_iban = raw_iban_arg
         if not raw_iban:
             return {"ok": False, "error": "missing_iban"}, {}, 0
         facts = self.message_context.get("facts") if isinstance(self.message_context.get("facts"), dict) else {}
@@ -1463,7 +1518,7 @@ class ToolBelt:
             reason_norm = str(proof.get("reason") or "").strip().lower()
             if reason_norm in ("iban_mismatch", "different_iban_published", "contradictory_iban"):
                 self.evidence["iban_website_contradicted"] = True
-        safe_resp = {
+        safe_resp: dict[str, Any] = {
             "ok": True,
             "verified": bool(isinstance(proof, dict) and proof.get("verified") is True),
             "verified_domain": str((proof or {}).get("verified_domain") or sender_dom),
@@ -1471,6 +1526,8 @@ class ToolBelt:
             "reason": str((proof or {}).get("reason") or ""),
             "cached": bool((proof or {}).get("cached")),
         }
+        if resolved_ref:
+            safe_resp["iban_ref"] = resolved_ref
         return safe_resp, {"sender_domain": sender_dom, "verified": safe_resp["verified"]}, 1
 
     def _tool_query_web_entity(self, args: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], int]:
@@ -2532,7 +2589,9 @@ def verify_evidence_contract(
             trace.check("lowering_proof", "triggered", "iban_website_proof_verified")
             routes["iban_website"] = "success"
             refs_with_proof = evidence_refs + [f"iban_website_proof:{iban_website_proof['verified_url']}"]  # type: ignore[index]
-            return decision_result("iban_verified_clear", 0, "iban_website_proof_verified", refs_with_proof)
+            res = decision_result("iban_verified_clear", 0, "iban_website_proof_verified", refs_with_proof)
+            res["iban_trust_level"] = "verified"
+            return res
 
         routes["iban_website"] = "evaluated" if proof_present else "unavailable"
 
@@ -2675,11 +2734,12 @@ def verify_evidence_contract(
             routes["iban_context"] = "success"
             trace.check("lowering_proof", "triggered", "iban_context_logical_clear")
             res = decision_result(
-                "iban_verified_clear",
+                "iban_observed_clear",
                 0,
                 "iban_context_logical_clear",
                 evidence_refs + ["contract:iban_context_logical_clear"],
             )
+            res["iban_trust_level"] = "observed"
             res["observed_iban"] = sole_iban
             if matches_existing_observed:
                 res["observed_iban_existing"] = True
@@ -2982,8 +3042,8 @@ def build_investigator_system_prompt(
     eff_web_search = web_verify_enabled if web_search_enabled is None else bool(web_search_enabled)
     if web_verify_enabled:
         extra_tools.append(
-            f"{next_idx}. verify_sender_website_iban: args={{\"iban\": \"<IBAN-from-email>\"}} — "
-            "deterministically verify whether an IBAN is published on the authenticated sender domain's official HTTPS website.\n"
+            f"{next_idx}. verify_sender_website_iban: args={{\"iban_ref\": \"<ref-from-payment.unverified_iban_refs>\"}} — "
+            "deterministically verify whether the referenced IBAN (resolved locally on host; raw IBANs are never sent to the LLM) is published on the authenticated sender domain's official HTTPS website.\n"
         )
         next_idx += 1
     if eff_web_search:
@@ -3005,8 +3065,8 @@ def build_investigator_system_prompt(
     tool_count = 7 + len(extra_tools)
     iban_verify_nudge = (
         "When unanchored_or_changed_iban is present in doubt_reasons (with payment.changed false) "
-        "and payment.unverified_ibans contains exactly one IBAN, call verify_sender_website_iban "
-        "on that IBAN before issuing a final verdict so deterministic HTTPS website verification can run.\n"
+        "and payment.unverified_iban_refs contains an opaque handle (e.g. \"iban_1\"), call verify_sender_website_iban "
+        "with {\"iban_ref\": \"iban_1\"} before issuing a final verdict so deterministic HTTPS website verification can run locally.\n"
         if web_verify_enabled else ""
     )
     freeform_names = []
@@ -3044,7 +3104,7 @@ def build_investigator_system_prompt(
         + "MULTI-TURN GROOMING & PRETEXT CHECKS: Inspect `[THREAD_ORIGIN / TURN 1]`, `relationship_origin` (`cold_inbound` vs `user_initiated`), `origin_pretext_flags`, and `claimed_prior_encounter`. When the sender claims a prior fair/conference/event encounter or mutual introduction, use `search_mailbox_body` with non-PII event/topic keywords to check whether the mailbox actually corroborates attending that event or knowing that contact. Clear genuine corroborated acquaintances quietly as `safe`; escalate uncorroborated cold-inbound pretext -> rapport -> sudden referral/CV/coaching/paid-service/link/off-channel pivots as `review` or `suspicious` with `pivot_detected: true` and explain concisely what changed in the conversation without quoting raw email body text.\n"
         + iban_verify_nudge
         + taint_gate_rule
-        + "If `payment.accounts_n > 0` in the Phase 1 dossier or baseline summary, deterministic extraction found IBAN(s) in the email body or attachments (`payment.source`) even when `unverified_ibans` is omitted (e.g. when uncertain or website verification is disabled) — never claim no IBAN was found in that case.\n"
+        + "If `payment.accounts_n > 0` in the Phase 1 dossier or baseline summary, deterministic extraction found IBAN(s) in the email body or attachments (`payment.source`) even when `unverified_iban_refs` is omitted (e.g. when uncertain or website verification is disabled) — never claim no IBAN was found in that case.\n"
         + "Judge actual risk independently based on the evidence: return `verdict: \"safe\"` when the email is genuinely benign even if `phase1_floor` is `review` or `phase1_verdict` is `suspicious` (when `phase1_hard: false`); deterministic downstream policy enforces any mandatory safety invariants, so never hold a benign email at `review` or `suspicious` solely because of a soft Phase 1 floor or non-hard Stage 1 flag.\n"
         + "Before returning `verdict: \"safe\"` to clear a Phase 1 warning, run at least one read-only grounding tool (such as get_sender_history, get_thread_history, get_baselines_and_payments, get_org_peer_history, or get_passive_domain_intel) to verify context.\n"
         + "For a first-time IBAN (when `payment.changed` is false and `payment.accounts_n == 1` with no existing anchor), set `iban_context_logical: true` ONLY when the IBAN logically fits an authentic ongoing conversation or legitimate business billing context after verifying sender/thread/domain history; set `iban_context_logical: false` whenever the IBAN is unexpected, cold/illogical for the conversation, or changed.\n"
@@ -3240,11 +3300,12 @@ def build_investigator_initial_prompt(
     if verdict_obj is not None and bool(getattr(verdict_obj, "claimed_prior_encounter", False)):
         meta_summary["claimed_prior_encounter"] = True
     preset, role_desc = _resolve_mailbox_profile(mailbox_profile)
+    share_role, share_norms = _resolve_mailbox_profile_sharing(mailbox_profile)
     clean_desc = (
         classify._sanitize_metadata_field(role_desc, config.MAX_ROLE_DESCRIPTION_CHARS)
-        if role_desc else ""
+        if (role_desc and share_role) else ""
     )
-    compact_norms = _compact_mailbox_norms(mailbox_norms)
+    compact_norms = _compact_mailbox_norms(mailbox_norms) if share_norms else None
     if preset != "balanced" or clean_desc or compact_norms:
         mp_summary: dict[str, Any] = {
             "policy_preset": preset,
@@ -3258,9 +3319,9 @@ def build_investigator_initial_prompt(
     if sig.get("structural_dsn") is True:
         meta_summary["structural_dsn"] = True
     if web_verify_enabled:
-        unverified_ibans = _exposable_unverified_ibans(pay, signals=sig, identity_ctx=identity_ctx, auth=a)
-        if unverified_ibans:
-            meta_summary["payment"]["unverified_ibans"] = unverified_ibans
+        iban_ref_map = _build_unverified_iban_ref_map(pay, signals=sig, identity_ctx=identity_ctx, auth=a)
+        if iban_ref_map:
+            meta_summary["payment"]["unverified_iban_refs"] = list(iban_ref_map.keys())
     if verdict_obj is not None:
         co = str(getattr(verdict_obj, "claimed_org", "") or "").strip()
         sbf = str(getattr(verdict_obj, "sender_brand_fit", "unknown") or "unknown").strip().lower()
@@ -3629,10 +3690,15 @@ def run_investigation(
     inv_cfg = getattr(cfg, "investigator_llm", None) or config.InvestigatorLlmCfg()
     eff_mailbox_profile = mailbox_profile if mailbox_profile is not None else getattr(cfg, "mailbox_profile", None)
     eff_mailbox_name = mailbox or getattr(getattr(cfg, "imap", None), "mailbox", "")
+    _share_role_desc, _share_measured_norms = _resolve_mailbox_profile_sharing(eff_mailbox_profile)
     eff_mailbox_norms = (
-        mailbox_norms
-        if mailbox_norms is not None
-        else _load_compact_mailbox_norms(store, eff_mailbox_name)
+        None
+        if not _share_measured_norms
+        else (
+            mailbox_norms
+            if mailbox_norms is not None
+            else _load_compact_mailbox_norms(store, eff_mailbox_name)
+        )
     )
 
     eff_max_steps = max(
@@ -3733,6 +3799,7 @@ def run_investigation(
             full_body_search=full_body_search,
             readonly_imap=readonly_imap,
             passive_intel_cache_only=conserve_passive_quota,
+            share_measured_norms=_share_measured_norms,
         )
     else:
         belt = tool_belt

@@ -2306,8 +2306,8 @@ class IbanVerifyPromptNudgeTests(unittest.TestCase):
 
         p_on = investigator.build_investigator_system_prompt("nonce-on", web_verify_enabled=True)
         self.assertIn("unanchored_or_changed_iban", p_on)
-        self.assertIn("payment.unverified_ibans", p_on)
-        self.assertIn("exactly one IBAN", p_on)
+        self.assertIn("payment.unverified_iban_refs", p_on)
+        self.assertIn("iban_ref", p_on)
         self.assertIn("verify_sender_website_iban", p_on)
 
     def test_collect_unverified_ibans_handles_dict_str_bill_and_whitespace(self):
@@ -2362,31 +2362,33 @@ class IbanVerifyPromptNudgeTests(unittest.TestCase):
             doubt_reasons=["phase1_review", "unanchored_or_changed_iban"],
         )
 
-        # Enabled + single valid unanchored IBAN + no guards -> exposed normalized
+        # Enabled + single valid unanchored IBAN + no guards -> exposed as opaque handle (never raw IBAN)
         p_on = investigator.build_investigator_initial_prompt(
             **base_kw, payment=pay_unanchored, web_verify_enabled=True,
         )
-        self.assertEqual(self._parse_dossier_payment(p_on)["unverified_ibans"], ["NL91ABNA0417164300"])
+        self.assertEqual(self._parse_dossier_payment(p_on)["unverified_iban_refs"], ["iban_1"])
+        self.assertNotIn("unverified_ibans", self._parse_dossier_payment(p_on))
+        self.assertNotIn("NL91ABNA0417164300", p_on)
 
         # Disabled -> omitted
         p_off = investigator.build_investigator_initial_prompt(
             **base_kw, payment=pay_unanchored, web_verify_enabled=False,
         )
-        self.assertNotIn("unverified_ibans", self._parse_dossier_payment(p_off))
+        self.assertNotIn("unverified_iban_refs", self._parse_dossier_payment(p_off))
 
         # changed=True -> omitted
         pay_changed = dict(pay_unanchored, changed=True, anchor_status="changed")
         p_chg = investigator.build_investigator_initial_prompt(
             **base_kw, payment=pay_changed, web_verify_enabled=True,
         )
-        self.assertNotIn("unverified_ibans", self._parse_dossier_payment(p_chg))
+        self.assertNotIn("unverified_iban_refs", self._parse_dossier_payment(p_chg))
 
         # uncertain=True -> omitted
         pay_unc = dict(pay_unanchored, uncertain=True)
         p_unc = investigator.build_investigator_initial_prompt(
             **base_kw, payment=pay_unc, web_verify_enabled=True,
         )
-        self.assertNotIn("unverified_ibans", self._parse_dossier_payment(p_unc))
+        self.assertNotIn("unverified_iban_refs", self._parse_dossier_payment(p_unc))
 
         # Impersonation / lookalike signals -> omitted
         for code in ("personal_display_impersonation", "personal_domain_lookalike"):
@@ -2394,34 +2396,34 @@ class IbanVerifyPromptNudgeTests(unittest.TestCase):
             p_imp = investigator.build_investigator_initial_prompt(
                 **kw_imp, payment=pay_unanchored, web_verify_enabled=True,
             )
-            self.assertNotIn("unverified_ibans", self._parse_dossier_payment(p_imp), code)
+            self.assertNotIn("unverified_iban_refs", self._parse_dossier_payment(p_imp), code)
 
         # identity_ctx impersonation / lookalike -> omitted
         for key in ("impersonation", "domain_lookalike"):
             p_ic = investigator.build_investigator_initial_prompt(
                 **base_kw, payment=pay_unanchored, web_verify_enabled=True, identity_ctx={key: True},
             )
-            self.assertNotIn("unverified_ibans", self._parse_dossier_payment(p_ic), key)
+            self.assertNotIn("unverified_iban_refs", self._parse_dossier_payment(p_ic), key)
 
         # Multiple IBANs (or 1 valid + 1 malformed) -> omitted
         pay_two = dict(
             pay_unanchored,
             accounts=[{"iban": "NL91ABNA0417164300"}, {"iban": "NL02ABNA0123456789"}],
         )
-        self.assertNotIn("unverified_ibans", self._parse_dossier_payment(
+        self.assertNotIn("unverified_iban_refs", self._parse_dossier_payment(
             investigator.build_investigator_initial_prompt(**base_kw, payment=pay_two, web_verify_enabled=True)
         ))
         pay_mixed = dict(
             pay_unanchored,
             accounts=[{"iban": "NL91ABNA0417164300"}, {"iban": "BAD-STRING"}],
         )
-        self.assertNotIn("unverified_ibans", self._parse_dossier_payment(
+        self.assertNotIn("unverified_iban_refs", self._parse_dossier_payment(
             investigator.build_investigator_initial_prompt(**base_kw, payment=pay_mixed, web_verify_enabled=True)
         ))
 
         # Single malformed IBAN -> omitted
         pay_bad = dict(pay_unanchored, accounts=[{"iban": "NL00INVALID000000"}])
-        self.assertNotIn("unverified_ibans", self._parse_dossier_payment(
+        self.assertNotIn("unverified_iban_refs", self._parse_dossier_payment(
             investigator.build_investigator_initial_prompt(**base_kw, payment=pay_bad, web_verify_enabled=True)
         ))
 
@@ -2436,7 +2438,7 @@ class IbanVerifyPromptNudgeTests(unittest.TestCase):
         p_ok = investigator.build_investigator_initial_prompt(
             **base_kw, payment=pay_anchored, web_verify_enabled=True,
         )
-        self.assertNotIn("unverified_ibans", self._parse_dossier_payment(p_ok))
+        self.assertNotIn("unverified_iban_refs", self._parse_dossier_payment(p_ok))
 
     def test_baselines_tool_returns_unverified_ibans_without_persisting_in_evidence(self):
         pay = {
@@ -2463,11 +2465,13 @@ class IbanVerifyPromptNudgeTests(unittest.TestCase):
         res_on = belt_on.call("get_baselines_and_payments", {})
         self.assertTrue(res_on["ok"])
         self.assertEqual(
-            res_on["baselines"]["payment"]["unverified_ibans"],
-            ["NL91ABNA0417164300"],
+            res_on["baselines"]["payment"]["unverified_iban_refs"],
+            ["iban_1"],
         )
-        # Keep raw IBAN out of belt.evidence["baselines"]
-        self.assertNotIn("unverified_ibans", belt_on.evidence["baselines"]["payment"])
+        # Keep raw IBAN out of both LLM tool response and belt.evidence["baselines"]
+        self.assertNotIn("unverified_ibans", res_on["baselines"]["payment"])
+        self.assertNotIn("NL91ABNA0417164300", json.dumps(res_on))
+        self.assertNotIn("unverified_iban_refs", belt_on.evidence["baselines"]["payment"])
 
         belt_off = investigator.ToolBelt(
             store=None,
@@ -2478,7 +2482,7 @@ class IbanVerifyPromptNudgeTests(unittest.TestCase):
             web_search_cfg={"allow_canonical_domain_fetch": False},
         )
         res_off = belt_off.call("get_baselines_and_payments", {})
-        self.assertNotIn("unverified_ibans", res_off["baselines"]["payment"])
+        self.assertNotIn("unverified_iban_refs", res_off["baselines"]["payment"])
 
         for bad_ctx in (
             dict(ctx, payment=dict(pay, changed=True)),
@@ -2496,7 +2500,7 @@ class IbanVerifyPromptNudgeTests(unittest.TestCase):
                 web_search_cfg={"allow_canonical_domain_fetch": True},
             )
             res_skip = belt_skip.call("get_baselines_and_payments", {})
-            self.assertNotIn("unverified_ibans", res_skip["baselines"]["payment"])
+            self.assertNotIn("unverified_iban_refs", res_skip["baselines"]["payment"])
 
     def test_run_investigation_exposes_attachment_iban_and_verifies(self):
         captured_prompts: list[str] = []
@@ -2526,7 +2530,7 @@ class IbanVerifyPromptNudgeTests(unittest.TestCase):
                     "choices": [{"message": {"content": json.dumps({
                         "action": "call_tool",
                         "tool": "verify_sender_website_iban",
-                        "args": {"iban": "NL91ABNA0417164300"},
+                        "args": {"iban_ref": "iban_1"},
                     })}}],
                     "usage": {"prompt_tokens": 100, "completion_tokens": 20},
                     "model": "test",
@@ -2571,9 +2575,12 @@ class IbanVerifyPromptNudgeTests(unittest.TestCase):
             transport=transport,
         )
         self.assertIn("unanchored_or_changed_iban", captured_prompts[0])
-        self.assertIn("NL91ABNA0417164300", captured_prompts[1])
+        self.assertIn("unverified_iban_refs", captured_prompts[1])
+        self.assertIn("iban_1", captured_prompts[1])
+        self.assertNotIn("NL91ABNA0417164300", captured_prompts[1])
         self.assertEqual(res["contract"]["outcome"], "iban_verified_clear")
         self.assertEqual(res["contract"]["reason"], "iban_website_proof_verified")
+        self.assertEqual(res["contract"]["iban_trust_level"], "verified")
 
     def test_duplicate_identical_iban_across_two_pdfs_exposes_and_verifies_iban_clear(self):
         from dokimasia import bills

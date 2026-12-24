@@ -211,7 +211,7 @@ class StrictPersonalReciprocityTest(unittest.TestCase):
             mailbox_profile=config.MailboxProfileCfg(policy_preset="balanced"),
             require_tool_grounding=True,
         )
-        self.assertEqual(balanced_res["outcome"], "iban_verified_clear")
+        self.assertEqual(balanced_res["outcome"], "iban_observed_clear")
         self.assertEqual(balanced_res["reason"], "iban_context_logical_clear")
 
         # Outbound reciprocity on the domain (out_n >= 1) unlocks strict_personal.
@@ -228,7 +228,7 @@ class StrictPersonalReciprocityTest(unittest.TestCase):
             mailbox_profile=config.MailboxProfileCfg(policy_preset="strict_personal"),
             require_tool_grounding=True,
         )
-        self.assertEqual(strict_dom_out["outcome"], "iban_verified_clear")
+        self.assertEqual(strict_dom_out["outcome"], "iban_observed_clear")
 
         # Direct two-way contact OR Sent solicitation proof also unlocks strict_personal.
         strict_two_way = investigator.verify_evidence_contract(
@@ -243,7 +243,7 @@ class StrictPersonalReciprocityTest(unittest.TestCase):
             mailbox_profile=config.MailboxProfileCfg(policy_preset="strict_personal"),
             require_tool_grounding=True,
         )
-        self.assertEqual(strict_two_way["outcome"], "iban_verified_clear")
+        self.assertEqual(strict_two_way["outcome"], "iban_observed_clear")
 
         strict_sent = investigator.verify_evidence_contract(
             phase1_level=1,
@@ -256,7 +256,7 @@ class StrictPersonalReciprocityTest(unittest.TestCase):
             mailbox_profile=config.MailboxProfileCfg(policy_preset="strict_personal"),
             require_tool_grounding=True,
         )
-        self.assertEqual(strict_sent["outcome"], "iban_verified_clear")
+        self.assertEqual(strict_sent["outcome"], "iban_observed_clear")
 
 
 class UpgradeAuthorityTest(unittest.TestCase):

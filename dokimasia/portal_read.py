@@ -16,7 +16,7 @@ MIN_BOUND_TRANSITIONS = 20
 VERDICT_FILTER_VALUES = frozenset({'', 'safe', 'review', 'suspicious', 'phishing', 'flagged'})
 KIND_FILTER_VALUES = frozenset({'', 'persoonlijk', 'organisatie', 'nieuwsbrief', 'marketing', 'vertrouwd', 'geblokkeerd'})
 INVESTIGATOR_OUTCOME_FILTERS = frozenset({
-    '', 'active', 'soft_clear', 'iban_verified_clear', 'upgrade', 'keep_human', 'no_change', 'error',
+    '', 'active', 'soft_clear', 'iban_verified_clear', 'iban_observed_clear', 'upgrade', 'keep_human', 'no_change', 'error',
 })
 IBAN_RECEIPT_ACTIONS = frozenset({'anchor', 'dismiss', 'flag', 'revoke'})
 PAYMENT_ANCHOR_ACTIONS = frozenset({'verify', 'revoke'})
@@ -409,7 +409,7 @@ def overview_agent_summary(cur, scope: list[str], *, actor=None) -> dict:
         '''SELECT count(*) FILTER (WHERE job_status IN ('queued', 'running'))::int AS active_n,
                   count(*) FILTER (WHERE job_created_at >= now() - interval '7 days')::int AS total_7d,
                   count(*) FILTER (WHERE job_created_at >= now() - interval '7 days'
-                                     AND contract_outcome IN ('soft_clear', 'iban_verified_clear'))::int AS cleared_7d,
+                                     AND contract_outcome IN ('soft_clear', 'iban_verified_clear', 'iban_observed_clear'))::int AS cleared_7d,
                   count(*) FILTER (WHERE job_created_at >= now() - interval '7 days'
                                      AND contract_outcome = 'upgrade')::int AS upgraded_7d
            FROM portal_investigator_runs
@@ -1085,7 +1085,7 @@ def statistics_overview(conn, labels) -> dict:
                 by_out30[oc] = by_out30.get(oc, 0) + n30
                 tot7 += n7
                 tot30 += n30
-                if oc in ('soft_clear', 'iban_verified_clear'):
+                if oc in ('soft_clear', 'iban_verified_clear', 'iban_observed_clear'):
                     clr7 += n7
                 elif oc == 'upgrade':
                     upg7 += n7

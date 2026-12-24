@@ -2143,7 +2143,11 @@ def investigated(
 
     counts_7d = data.get('counts_7d') or {}
     tot7 = sum(int(v or 0) for v in counts_7d.values())
-    cleared7 = int(counts_7d.get('soft_clear') or 0) + int(counts_7d.get('iban_verified_clear') or 0)
+    cleared7 = (
+        int(counts_7d.get('soft_clear') or 0)
+        + int(counts_7d.get('iban_verified_clear') or 0)
+        + int(counts_7d.get('iban_observed_clear') or 0)
+    )
     upgraded7 = int(counts_7d.get('upgrade') or 0)
 
     iban_href = dp._url('/', weergave='onderzocht', tab='iban', mailbox=selected)
@@ -2190,6 +2194,7 @@ def investigated(
         ('active', 'portal.investigated.pill.active'),
         ('soft_clear', 'portal.investigated.pill.soft_clear'),
         ('iban_verified_clear', 'portal.investigated.pill.iban_verified_clear'),
+        ('iban_observed_clear', 'portal.investigated.pill.iban_observed_clear'),
         ('upgrade', 'portal.investigated.pill.upgrade'),
         ('keep_human', 'portal.investigated.pill.keep_human'),
         ('no_change', 'portal.investigated.pill.no_change'),

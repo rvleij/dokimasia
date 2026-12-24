@@ -423,7 +423,7 @@ class PendingLevel0InvestigationTests(unittest.TestCase):
             inv_result={"verdict": "safe", "confidence": 0.95, "iban_context_logical": True},
             **base_kwargs,
         )
-        self.assertEqual(res_logical["outcome"], "iban_verified_clear")
+        self.assertEqual(res_logical["outcome"], "iban_observed_clear")
         self.assertEqual(res_logical["target_level"], 0)
         self.assertEqual(res_logical["reason"], "iban_context_logical_clear")
         self.assertEqual(res_logical["observed_iban"], SYNTH_IBAN_A)
