@@ -8,6 +8,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Sta
 
 ## Unreleased
 
+### Fixed
+
+- Migrations now install the `rel_effective` view for sender and domain
+  history and label reports. Workers can read enrollment and snapshot
+  claims again. `--verify-logins` checks view access for worker and Ops
+  connections without returning contact data.
+
 ## [2026.12.19.1] — Clean installs and automatic upgrade bridge
 
 [Release notes](docs/releases/v2026.12.19.1.md) · [Standard Compose recovery](docs/updating.md#standard-compose-recovery) · [Attested upgrades](docs/release-playbook.md#install-the-bridge)

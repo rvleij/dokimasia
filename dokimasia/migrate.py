@@ -638,6 +638,10 @@ def verify_role_logins(
                     if probe:
                         cur.execute(probe)
                         cur.fetchone()
+                    if role_name in ("dokimasia_worker", "dokimasia_ops"):
+                        # Check the migrated view and caller permissions without reading contact data.
+                        cur.execute("SELECT mailbox, addr, in_n, out_n, in_junk, in_trash, replied, last_seen "
+                                    "FROM dokimasia.rel_effective LIMIT 0")
                     verified.append({
                         "role": role_name,
                         "current_user": cur_u,

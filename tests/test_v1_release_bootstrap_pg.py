@@ -271,8 +271,8 @@ class MigrateBaselinePgTests(unittest.TestCase):
             allow_nologin_cards=True,
         )
         self.assertTrue(res1["ok"])
-        self.assertEqual(res1["migration"]["applied"], list(range(1, 25)))
-        self.assertEqual(res1["migration"]["current_version"], 24)
+        self.assertEqual(res1["migration"]["applied"], list(range(1, 26)))
+        self.assertEqual(res1["migration"]["current_version"], 25)
         self.assertEqual(res1["migration"]["phase"], "post-017")
 
         # Verify read-only check passes and fresh defaults are active + UTC
@@ -344,7 +344,7 @@ class MigrateBaselinePgTests(unittest.TestCase):
         self.assertTrue(adopted["ok"])
         self.assertEqual(adopted["adopted"]["status"], "adopted")
         self.assertEqual(adopted["adopted"]["version"], 1)
-        self.assertEqual(adopted["migration"]["current_version"], 24)
+        self.assertEqual(adopted["migration"]["current_version"], 25)
 
         # Subsequent verify passes cleanly and re-running adopt is idempotent
         v_after = migrate.run_migrate(_admin_dsn(), verify_only=True)
@@ -560,6 +560,78 @@ class MigrateBaselinePgTests(unittest.TestCase):
             finally:
                 conn.close()
 
+    def test_existing_relation_view_survives_upgrade_and_grant_replay(self):
+        from contextlib import closing
+
+        self._reset_schema()
+        with tempfile.TemporaryDirectory() as td:
+            for migration in store.discover_migrations():
+                if migration["version"] <= 22:
+                    (Path(td) / migration["name"]).write_bytes(migration["path"].read_bytes())
+            migrate.run_migrate(_admin_dsn(), sql_dir=Path(td), allow_nologin_cards=True)
+
+        with closing(psycopg2.connect(_admin_dsn())) as admin:
+            with admin, admin.cursor() as cur:
+                # A pre-role owner writer installed this view outside the ledger.
+                cur.execute("""CREATE VIEW dokimasia.rel_effective AS
+                    SELECT mailbox, addr, in_n, out_n, in_junk, in_trash, (out_n > 0) AS replied, last_seen
+                    FROM dokimasia.contact""")
+                cur.execute("INSERT INTO dokimasia.contact(mailbox,addr,kind,kind_source,in_n,out_n) "
+                            "VALUES ('box@example.org','sender@example.test','onbekend','label',3,1)")
+                cur.execute("SELECT 'dokimasia.rel_effective'::regclass::oid")
+                oid = cur.fetchone()[0]
+            migrate.run_migrate(_admin_dsn(), allow_nologin_cards=True)
+            self.assertTrue(migrate.reapply_grants(admin)["ok"])
+            with admin, admin.cursor() as cur:
+                cur.execute("SELECT oid,reloptions FROM pg_class WHERE oid='dokimasia.rel_effective'::regclass")
+                current_oid, options = cur.fetchone()
+                self.assertEqual(current_oid, oid)
+                self.assertIn("security_invoker=true", options)
+                cur.execute("SET LOCAL ROLE dokimasia_worker")
+                cur.execute("SELECT in_n, out_n, replied FROM dokimasia.rel_effective")
+                self.assertEqual(cur.fetchall(), [(3, 1, True)])
+
+    def _check_relation_baselines(self, worker_dsn, labels):
+        from dokimasia.baseline import Baseline
+
+        # No owner writer or test-created view. The runtime roles must work on migrations alone.
+        box, other = "runtime_role_probe@example.org", "other@example.org"
+        sender = "sender@vendor.example"
+        with labels.db, labels.db.cursor() as cur:
+            cur.execute("""
+                INSERT INTO dokimasia.contact
+                    (mailbox,addr,dom,kind,kind_source,in_n,out_n,in_junk,in_trash,replied,last_seen)
+                VALUES (%s,%s,'vendor.example','geblokkeerd','human',4,2,0,9,false,now()),
+                       (%s,%s,'vendor.example','onbekend','label',0,0,8,7,true,now())
+            """, (box, sender, other, sender))
+            cur.execute("INSERT INTO dokimasia.relation_scope_v2(mailbox,sent_folder,collect,starts) "
+                        "VALUES (%s,'Sent',true,true)", (other,))
+            cur.execute("""
+                INSERT INTO dokimasia.relation_snapshot_v2(mailbox,addr,definition_version,revision,sources,claims)
+                VALUES (%s,%s,'test',1,'{}',jsonb_build_object('initiations',jsonb_build_object(
+                    'status','actueel','as_of',now(),'value',jsonb_build_object('aantal',1,'basis',3))))
+            """, (other, sender))
+
+        reader = Baseline(worker_dsn)
+        self.addCleanup(reader.close)
+        with self.subTest(path="sender history"):
+            rel = reader.lookup(box, sender, "vendor.example")
+            self.assertIsNotNone(rel)
+            self.assertEqual((rel["in_n"], rel["out_n"], rel["replied"]), (4, 2, True))
+            self.assertEqual((rel["kind"], rel["kind_source"]), ("geblokkeerd", "human"))
+            self.assertFalse(reader.lookup(other, sender, "vendor.example")["replied"])
+        with self.subTest(path="domain history"):
+            domain = reader.lookup_domain_relation(box, "vendor.example")
+            self.assertIsNotNone(domain)
+            self.assertEqual((domain["addr_count"], domain["in_n"], domain["out_n"]), (1, 4, 2))
+            self.assertIsNone(reader.lookup_domain_relation(other, "vendor.example"))
+        with self.subTest(path="enrolled mailbox"):
+            self.assertTrue(reader.has_relation_scope(other))
+            self.assertEqual(reader.lookup_current(other, sender)["v2_claims"]["initiations"],
+                             {"aantal": 1, "basis": 3})
+        with self.subTest(path="label report"):
+            self.assertEqual(labels.rel_counts(), {"rows": 2, "two_way": {box: 1}})
+
     def test_runtime_roles_provision_login_and_open_store_without_ddl(self):
         from scripts.baseline_harvest import BaselineWriter
         from scripts.label_messages import LabelWriter
@@ -624,6 +696,7 @@ class MigrateBaselinePgTests(unittest.TestCase):
             lw = LabelWriter(ops_dsn)
             try:
                 self.assertEqual(lw.known_mailboxes(), [])
+                self._check_relation_baselines(worker_dsn, lw)
             finally:
                 lw.db.close()
 

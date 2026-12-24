@@ -852,7 +852,7 @@ class BaselineWriter:
     # with Robin's sharpened rule the policy has no conditional left: trash-never too, the
     # reply in Sent is the proof. Fase C builds on this view, not on the raw counters.
     VIEW_SQL = (
-        "CREATE OR REPLACE VIEW rel_effective AS "
+        "CREATE OR REPLACE VIEW rel_effective WITH (security_invoker = true) AS "
         "SELECT mailbox, addr, in_n, out_n, in_junk, in_trash, (out_n > 0) AS replied, "
         "last_seen FROM contact"
     )
