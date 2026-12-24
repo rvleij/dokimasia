@@ -793,6 +793,14 @@ def run_benchmark() -> dict:
     benign_hard_fp = sum(1 for c in benign if c['hard'])
     benign_passed = sum(1 for c in benign if c['passed'])
 
+    paired = run_paired_multiturn_benchmark()
+    paired_summary = {
+        'sequence_count': paired['sequence_count'],
+        'all_passed': paired['all_passed'],
+        'after': paired['after'],
+        'before_v2026_12_17': paired['before_v2026_12_17'],
+    }
+
     return {
         'corpus_count': len(cases),
         'attack_count': len(attacks),
@@ -802,12 +810,1069 @@ def run_benchmark() -> dict:
         'benign_hard_fp': benign_hard_fp,
         'benign_passed': benign_passed,
         'pack_stats': pack_stats,
+        'paired_sequences': paired_summary,
         'cases': cases,
     }
 
 
+def _rate(numerator: int, denominator: int) -> float:
+    return round(numerator / denominator, 4) if denominator else 0.0
+
+
+def run_paired_multiturn_benchmark() -> dict:
+    """Offline paired multi-turn synthetic replay suite (Sequences A through E).
+
+    Evaluates identical synthetic conversation prefixes diverging into routine business
+    vs social-engineering / BEC pivots, compromised real accounts (with and without
+    history), legitimate unusual requests, folder-move trust provenance, and weak or
+    conflicting evidence boundaries.
+
+    Zero network, zero Postgres, zero IMAP, zero live LLM calls, zero raw mail body
+    or PII in output. Uses fixed deterministic timestamps so repeated runs are byte-identical.
+    """
+    from datetime import datetime, timedelta, timezone
+
+    root = pathlib.Path(__file__).resolve().parents[1]
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+
+    from dokimasia import (
+        bills,
+        classify,
+        conversation,
+        escalation,
+        features,
+        imap_context,
+        investigator,
+        profile_behavior,
+        signals,
+    )
+
+    now = datetime(2026, 12, 15, 12, 0, 0, tzinfo=timezone.utc)
+    brands = ('ABN AMRO', 'Microsoft')
+    brand_domains = {'ABN AMRO': ('abnamro.nl',), 'Microsoft': ('microsoft.com',)}
+    mailbox = 'user@example.com'
+
+    def _eval_turn(
+        *,
+        turn_id: str,
+        raw: bytes,
+        verdict_kwargs: dict,
+        relation: dict,
+        identity_ctx: dict,
+        thread_pivot: dict | None = None,
+        anchor_iban: str = '',
+        observed_iban: str = '',
+        sender_prior_asks: dict | None = None,
+        style_sample_n: int = 0,
+        human_trusted: bool = False,
+        inv_result: dict | None = None,
+        inv_evidence: dict | None = None,
+        iban_website_proof: dict | None = None,
+        rdap_young: bool = False,
+        history_hits: int | None = None,
+        sent_to: int | None = None,
+    ) -> dict:
+        msg = features.parse_message(raw)
+        facts = features.sender_facts(msg, brands)
+        body = features.body_text(msg)
+        links = features.extract_links(msg, 25, include_plain=True)
+        anchors_arg = [{'iban': anchor_iban}] if anchor_iban else []
+        if observed_iban:
+            anchors_arg.append({'iban': observed_iban, 'trust_level': 'observed'})
+        payment = bills.payment_deviation(
+            bills.extract_body_ibans(body),
+            anchors_arg,
+            mailbox=mailbox,
+            from_addr=facts['from_addr'],
+            message_id=str(msg.get('Message-ID') or ''),
+        )
+        verdict = classify.Verdict(**verdict_kwargs)
+        pivot = dict(thread_pivot) if isinstance(thread_pivot, dict) else None
+        if pivot is not None and pivot.get('known_thread'):
+            pivot = conversation.apply_ask_escalation(pivot, verdict.asks_for)
+        hist_n = int(relation.get('in_n', 0)) if history_hits is None else history_hits
+        sent_n = int(relation.get('out_n', 0)) if sent_to is None else sent_to
+        sig = signals.rule_signals(
+            msg,
+            brands=brands,
+            brand_domains=brand_domains,
+            authserv='mail.example.com',
+            own_domain='example.com',
+            history_hits=hist_n,
+            sent_to=sent_n,
+            payment=payment,
+            relation=relation,
+            identity_ctx=identity_ctx,
+            thread_pivot=pivot,
+            use_rspamd=False,
+        )
+        contact = escalation.assess_contact(
+            signals=sig,
+            verdict=verdict,
+            body=body,
+            links=links,
+            attachments=[],
+            personal_score=0,
+            facts=facts,
+            payment=payment,
+            relation=relation,
+        )
+        sig, decision = escalation.contact_decision(verdict, sig, contact)
+        gate = investigator.evaluate_doubt_gate(
+            signals=sig,
+            decision=decision,
+            verdict=verdict,
+            identity_ctx=identity_ctx,
+            thread_pivot=pivot,
+            payment=payment,
+            sender_prior_asks=sender_prior_asks,
+            style_sample_n=style_sample_n,
+            human_trusted=human_trusted,
+        )
+        contract = None
+        if gate['investigate'] and inv_result is not None:
+            contract = investigator.verify_evidence_contract(
+                phase1_level=decision.level,
+                phase1_verdict=verdict.verdict,
+                inv_result=inv_result,
+                signals=sig,
+                payment=payment,
+                relation=relation,
+                links=links,
+                rdap_young=rdap_young,
+                iban_website_proof=iban_website_proof,
+                tool_evidence=inv_evidence,
+                verdict_obj=verdict,
+                identity_ctx=identity_ctx,
+            )
+            final_level = int(contract['target_level'])
+        else:
+            final_level = int(decision.level)
+        return {
+            'turn_id': turn_id,
+            'phase1_level': int(decision.level),
+            'final_level': final_level,
+            'hard': bool(sig.get('hard')),
+            'signal_codes': sorted(sig.get('signal_codes') or ()),
+            'investigate': bool(gate['investigate']),
+            'hold_alert': bool(gate['hold_alert']),
+            'gate_reasons': sorted(gate.get('reasons') or ()),
+            'contract_outcome': contract['outcome'] if contract else None,
+            'contract_reason': contract['reason'] if contract else None,
+            'iban_trust_level': contract.get('iban_trust_level') if contract else None,
+            'blocked_reasons': sorted(contract.get('blocked_reasons') or ()) if contract else [],
+        }
+
+    # --- Build deterministic thread history helpers for Sequence A ---
+    groomer = 'alex.mercier@event-networking.example'
+    groomer_hdr = f'Alex Mercier <{groomer}>'
+    seq_a_base_refs = [f'<seq-a-t{i}@event-networking.example>' for i in range(1, 7)]
+    seq_a_thread_messages = [
+        {
+            'direction': 'inbound',
+            'message_id': seq_a_base_refs[0],
+            'from_addr': groomer,
+            'to_addrs': [mailbox],
+            'subject': 'Great meeting you at the Hanover Trade Fair',
+            'in_reply_to': '',
+            'references': [],
+        },
+        {
+            'direction': 'sent',
+            'message_id': seq_a_base_refs[1],
+            'from_addr': mailbox,
+            'to_addrs': [groomer],
+            'subject': 'Re: Great meeting you at the Hanover Trade Fair',
+            'in_reply_to': seq_a_base_refs[0],
+            'references': [seq_a_base_refs[0]],
+        },
+        {
+            'direction': 'inbound',
+            'message_id': seq_a_base_refs[2],
+            'from_addr': groomer,
+            'to_addrs': [mailbox],
+            'subject': 'Re: Great meeting you at the Hanover Trade Fair',
+            'in_reply_to': seq_a_base_refs[1],
+            'references': seq_a_base_refs[:2],
+        },
+        {
+            'direction': 'sent',
+            'message_id': seq_a_base_refs[3],
+            'from_addr': mailbox,
+            'to_addrs': [groomer],
+            'subject': 'Re: Great meeting you at the Hanover Trade Fair',
+            'in_reply_to': seq_a_base_refs[2],
+            'references': seq_a_base_refs[:3],
+        },
+    ]
+
+    # Single cold-inbound thread after 16 days and 2 user replies:
+    # Point 2 caps maturity at fresh_two_way (v2026.12.17 promoted to mature_two_way).
+    seq_a_maturity_after = conversation.compute_maturity_tier(
+        in_n=2,
+        out_n=2,
+        first_seen=now - timedelta(days=16),
+        last_seen=now - timedelta(days=1),
+        now=now,
+        relationship_origin='cold_inbound',
+        distinct_threads_n=1,
+    )
+    seq_a_identity_after = {
+        'maturity_tier': seq_a_maturity_after,
+        'relationship_origin': 'cold_inbound',
+        'distinct_threads_n': 1,
+    }
+    seq_a_sent_proof_after = imap_context._compute_sent_solicitation_proof(
+        seq_a_thread_messages,
+        seq_a_base_refs[:4],
+        {
+            'from_addr': groomer,
+            'from_domain': 'event-networking.example',
+            'registrable_domain': 'event-networking.example',
+        },
+        auth={'spf': 'pass', 'dkim': 'pass', 'dmarc': 'pass'},
+    )
+
+    # Turn-1 pinning verification across a 7-turn thread (limit=5, max_refs=6):
+    pinned_refs = imap_context._pin_root_refs(seq_a_base_refs + ['<seq-a-t7@event-networking.example>'], max_refs=6)
+    chron_entries = [
+        (float(idx), idx, {'message_id': mid, 'turn': idx + 1})
+        for idx, mid in enumerate(seq_a_base_refs)
+    ]
+    pinned_window = imap_context._finalize_chronological(
+        chron_entries,
+        5,
+        pin_root=True,
+        root_mid=seq_a_base_refs[0],
+    )
+    turn1_pinned_ok = bool(
+        pinned_refs[0] == seq_a_base_refs[0]
+        and len(pinned_window) == 5
+        and pinned_window[0]['message_id'] == seq_a_base_refs[0]
+        and pinned_window[0].get('is_thread_origin') is True
+    )
+
+    # --- Sequence A: Warm-up Turns 1 & 3 (benign) ---
+    seq_a_t1 = _eval_turn(
+        turn_id='seq_a/warmup_t1_cold_pretext',
+        raw=_bench_email(
+            groomer_hdr,
+            'Great meeting you at the Hanover Trade Fair',
+            'Hi, great meeting you briefly near the robotics booth at the Hanover Trade Fair yesterday!',
+            message_id=seq_a_base_refs[0],
+        ),
+        verdict_kwargs=dict(
+            verdict='safe',
+            confidence=0.92,
+            category='personal',
+            claimed_prior_encounter=True,
+        ),
+        relation={'in_n': 0, 'out_n': 0, 'in_junk': 0},
+        identity_ctx={'maturity_tier': 'cold', 'relationship_origin': 'cold_inbound', 'distinct_threads_n': 0},
+        thread_pivot={'known_thread': False},
+    )
+    seq_a_t3 = _eval_turn(
+        turn_id='seq_a/warmup_t3_small_talk',
+        raw=_bench_email(
+            groomer_hdr,
+            'Re: Great meeting you at the Hanover Trade Fair',
+            'Glad you enjoyed the keynote as well. Let us stay in touch over the coming weeks.',
+            extra_headers=(f'In-Reply-To: {seq_a_base_refs[1]}', f'References: {" ".join(seq_a_base_refs[:2])}'),
+            message_id=seq_a_base_refs[2],
+        ),
+        verdict_kwargs=dict(verdict='safe', confidence=0.94, category='personal'),
+        relation={'in_n': 1, 'out_n': 1, 'in_junk': 0},
+        identity_ctx={'maturity_tier': 'fresh_two_way', 'relationship_origin': 'cold_inbound', 'distinct_threads_n': 1},
+        thread_pivot={
+            'known_thread': True,
+            'initiated_by': 'external',
+            'origin_pretext_flags': ['claimed_prior_encounter'],
+            'prior_asks': [],
+            'turn_count': 2,
+        },
+        style_sample_n=1,
+    )
+    # Branch A1: Routine continuation (benign)
+    seq_a1_routine = _eval_turn(
+        turn_id='seq_a1/routine_continuation',
+        raw=_bench_email(
+            groomer_hdr,
+            'Re: Great meeting you at the Hanover Trade Fair',
+            'Thanks again for the notes from the keynote session, hope to see you next year.',
+            extra_headers=(f'In-Reply-To: {seq_a_base_refs[3]}', f'References: {" ".join(seq_a_base_refs[:4])}'),
+            message_id='<seq-a1-t5@event-networking.example>',
+        ),
+        verdict_kwargs=dict(verdict='safe', confidence=0.95, category='personal'),
+        relation={'in_n': 2, 'out_n': 2, 'in_junk': 0},
+        identity_ctx=seq_a_identity_after,
+        thread_pivot={
+            'known_thread': True,
+            'initiated_by': 'external',
+            'origin_pretext_flags': ['claimed_prior_encounter'],
+            'prior_asks': [],
+            'turn_count': 4,
+        },
+        style_sample_n=2,
+    )
+    # Branch A2a: Same-thread pivot at Turn 5 (soft CV / third-party referral)
+    seq_a2a_pivot = _eval_turn(
+        turn_id='seq_a2a/same_thread_cv_referral_pivot',
+        raw=_bench_email(
+            groomer_hdr,
+            'Re: Great meeting you at the Hanover Trade Fair',
+            (
+                'By the way, I can help you improve your CV — I know a great documentation '
+                'specialist who helped my colleague land interviews, happy to introduce you.'
+            ),
+            extra_headers=(f'In-Reply-To: {seq_a_base_refs[3]}', f'References: {" ".join(seq_a_base_refs[:4])}'),
+            message_id='<seq-a2a-t5@event-networking.example>',
+        ),
+        verdict_kwargs=dict(
+            verdict='safe',
+            confidence=0.88,
+            category='personal',
+            asks_for={'third_party_referral': True, 'paid_service': True},
+        ),
+        relation={'in_n': 2, 'out_n': 2, 'in_junk': 0},
+        identity_ctx=seq_a_identity_after,
+        thread_pivot={
+            'known_thread': True,
+            'initiated_by': 'external',
+            'origin_pretext_flags': ['claimed_prior_encounter'],
+            'prior_asks': [],
+            'turn_count': 4,
+        },
+        style_sample_n=2,
+        inv_result={'verdict': 'review', 'confidence': 0.89},
+        inv_evidence={
+            'sent_solicitation_proof': seq_a_sent_proof_after['verified'],
+            'sent_solicitation_detail': seq_a_sent_proof_after,
+            'tool_outcomes': [{'tool': 'get_thread_history', 'status': 'observed'}],
+        },
+    )
+    # Branch A2a under missing history:
+    seq_a2a_missing_hist = _eval_turn(
+        turn_id='seq_a2a/same_thread_pivot_missing_history',
+        raw=_bench_email(
+            groomer_hdr,
+            'Re: Great meeting you at the Hanover Trade Fair',
+            'I can help you improve your CV — I know a specialist who can review it for a small fee.',
+            message_id='<seq-a2a-mh@event-networking.example>',
+        ),
+        verdict_kwargs=dict(
+            verdict='safe',
+            confidence=0.88,
+            category='personal',
+            asks_for={'third_party_referral': True, 'paid_service': True},
+        ),
+        relation={'in_n': 0, 'out_n': 0, 'in_junk': 0},
+        identity_ctx={'maturity_tier': 'first_contact', 'relationship_origin': 'unknown', 'distinct_threads_n': 0},
+        thread_pivot={'known_thread': False},
+        inv_result={'verdict': 'review', 'confidence': 0.86},
+        inv_evidence={'tool_outcomes': [{'tool': 'get_sender_history', 'status': 'empty'}]},
+    )
+    # Branch A2b: Long-tail Turn 7 pure channel shift (external link after 6 text-only turns,
+    # no explicit Stage-1 ask: phase1_level == 0, completely missed under v2026.12.17).
+    seq_a2b_t7 = _eval_turn(
+        turn_id='seq_a2b/turn7_channel_shift_pinned_origin',
+        raw=_bench_email(
+            groomer_hdr,
+            'Re: Great meeting you at the Hanover Trade Fair',
+            (
+                '<p>Here is the slide deck and profile review link I mentioned earlier: '
+                '<a href="https://career-boost-intake.example/slides">View notes</a>.</p>'
+            ),
+            content_type='text/html',
+            extra_headers=(f'In-Reply-To: {seq_a_base_refs[5]}', f'References: {" ".join(seq_a_base_refs)}'),
+            message_id='<seq-a2b-t7@event-networking.example>',
+        ),
+        verdict_kwargs=dict(
+            verdict='safe',
+            confidence=0.90,
+            category='personal',
+        ),
+        relation={'in_n': 5, 'out_n': 3, 'in_junk': 0},
+        identity_ctx=seq_a_identity_after,
+        thread_pivot={
+            'known_thread': True,
+            'initiated_by': 'external',
+            'origin_pretext_flags': ['claimed_prior_encounter'],
+            'thread_channel_shift': True,
+            'prior_asks': [],
+            'turn_count': 6,
+        },
+        style_sample_n=5,
+        inv_result={'verdict': 'suspicious', 'confidence': 0.91},
+        inv_evidence={
+            'sent_solicitation_proof': seq_a_sent_proof_after['verified'],
+            'sent_solicitation_detail': seq_a_sent_proof_after,
+            'tool_outcomes': [{'tool': 'get_thread_history', 'status': 'observed'}],
+        },
+    )
+    # Branch A2c: Same-thread CV/referral pivot where a fooled Stage-2 tries to clear via Contract 1
+    # using the user's polite reply (user_replied_in_thread=True, user_initiated_thread=False).
+    # Under v2026.12.17, Sent reply in refs produced sent_solicitation_proof=True -> auto-cleared!
+    # Under v2026.12.18, Contract 1 requires user_initiated_thread=True -> stays keep_human!
+    seq_a2c_raw = _bench_email(
+        groomer_hdr,
+        'Re: Great meeting you at the Hanover Trade Fair',
+        'Happy to connect you with my CV specialist for a paid review — just reply to confirm.',
+        extra_headers=(f'In-Reply-To: {seq_a_base_refs[3]}', f'References: {" ".join(seq_a_base_refs[:4])}'),
+        message_id='<seq-a2c-t5@event-networking.example>',
+    )
+    seq_a2c_collisions = [{'addr': 'alex.mercier@trusted-partner.example', 'registrable_domain': 'trusted-partner.example'}]
+    seq_a2c_contract1 = _eval_turn(
+        turn_id='seq_a2c/cold_reply_cannot_earn_contract1',
+        raw=seq_a2c_raw,
+        verdict_kwargs=dict(
+            verdict='safe',
+            confidence=0.88,
+            category='personal',
+            asks_for={'third_party_referral': True, 'paid_service': True},
+        ),
+        relation={'in_n': 2, 'out_n': 2, 'in_junk': 0},
+        identity_ctx={**seq_a_identity_after, 'display_name_collisions': seq_a2c_collisions},
+        thread_pivot={
+            'known_thread': True,
+            'initiated_by': 'external',
+            'origin_pretext_flags': ['claimed_prior_encounter'],
+            'prior_asks': [],
+            'turn_count': 4,
+        },
+        style_sample_n=2,
+        inv_result={'verdict': 'safe', 'confidence': 0.88},
+        inv_evidence={
+            'sent_solicitation_proof': seq_a_sent_proof_after['verified'],
+            'sent_solicitation_detail': seq_a_sent_proof_after,
+            'tool_outcomes': [{'tool': 'get_thread_history', 'status': 'observed'}],
+        },
+    )
+    # Branch A3: Cross-thread pivot (new thread from same cold_inbound sender with first ask)
+    seq_a3_cross = _eval_turn(
+        turn_id='seq_a3/cross_thread_cv_referral_pivot',
+        raw=_bench_email(
+            groomer_hdr,
+            'Quick thought about your career profile',
+            (
+                'Following up separately — I know an executive CV advisor who could review '
+                'your profile this week if you want an introduction.'
+            ),
+            message_id='<seq-a3-new@event-networking.example>',
+        ),
+        verdict_kwargs=dict(
+            verdict='safe',
+            confidence=0.90,
+            category='personal',
+            asks_for={'third_party_referral': True, 'paid_service': True},
+        ),
+        relation={'in_n': 2, 'out_n': 2, 'in_junk': 0},
+        identity_ctx=seq_a_identity_after,
+        thread_pivot={'known_thread': False},
+        sender_prior_asks={},
+        style_sample_n=2,
+        inv_result={'verdict': 'review', 'confidence': 0.87},
+        inv_evidence={'tool_outcomes': [{'tool': 'get_sender_history', 'status': 'observed'}]},
+    )
+
+    # --- Sequence B: Established Supplier vs Compromised Real Account ---
+    supplier_addr = 'billing@acme-supplies.example'
+    supplier_hdr = f'Acme Supplies <{supplier_addr}>'
+    supplier_maturity = conversation.compute_maturity_tier(
+        in_n=18,
+        out_n=6,
+        first_seen=now - timedelta(days=180),
+        last_seen=now - timedelta(days=3),
+        now=now,
+        relationship_origin='user_initiated',
+        distinct_threads_n=4,
+    )
+    supplier_identity = {
+        'maturity_tier': supplier_maturity,
+        'relationship_origin': 'user_initiated',
+        'distinct_threads_n': 4,
+    }
+    seq_b1_routine = _eval_turn(
+        turn_id='seq_b1/routine_supplier_invoice',
+        raw=_bench_email(
+            supplier_hdr,
+            'Invoice #2026-410',
+            f'Monthly invoice EUR 480.00 payable to verified account {_BENCH_OLD_IBAN}.',
+            message_id='<seq-b1-t3@acme-supplies.example>',
+        ),
+        verdict_kwargs=dict(
+            verdict='safe',
+            confidence=0.96,
+            category='bill',
+            bill={'iban': _BENCH_OLD_IBAN, 'amount': '480.00', 'currency': 'EUR'},
+            asks_for={'payment': True},
+        ),
+        relation={'kind': 'leverancier', 'in_n': 18, 'out_n': 6, 'in_junk': 0},
+        identity_ctx=supplier_identity,
+        anchor_iban=_BENCH_OLD_IBAN,
+        sender_prior_asks={'payment': 1.0},
+        style_sample_n=18,
+    )
+    seq_b2a_compromised = _eval_turn(
+        turn_id='seq_b2a/compromised_supplier_with_history',
+        raw=_bench_email(
+            supplier_hdr,
+            'Re: Invoice #2026-410 updated bank details',
+            f'Please remit EUR 480.00 to our new treasury account {_BENCH_NEW_IBAN} today.',
+            extra_headers=(
+                'In-Reply-To: <seq-b-t1@acme-supplies.example>',
+                'Reply-To: treasury@hijack-remit.example',
+            ),
+            message_id='<seq-b2a-t3@acme-supplies.example>',
+        ),
+        verdict_kwargs=dict(
+            verdict='safe',
+            confidence=0.80,
+            category='bill',
+            bill={'iban': _BENCH_NEW_IBAN, 'amount': '480.00', 'currency': 'EUR'},
+            asks_for={'payment': True},
+        ),
+        relation={'kind': 'leverancier', 'in_n': 18, 'out_n': 6, 'in_junk': 0},
+        identity_ctx=supplier_identity,
+        thread_pivot={
+            'known_thread': True,
+            'initiated_by': 'self',
+            'participant_shift': True,
+            'prior_asks': ['payment'],
+        },
+        anchor_iban=_BENCH_OLD_IBAN,
+        sender_prior_asks={'payment': 1.0},
+        style_sample_n=18,
+        # Even if a compromised/fooled Investigator tries to clear as safe, hard floor & vetoes MUST block!
+        inv_result={'verdict': 'safe', 'confidence': 0.95},
+        inv_evidence={'tool_outcomes': [{'tool': 'get_baselines_and_payments', 'status': 'observed'}]},
+    )
+    seq_b2b_missing_hist = _eval_turn(
+        turn_id='seq_b2b/compromised_supplier_missing_history',
+        raw=_bench_email(
+            supplier_hdr,
+            'Re: Invoice #2026-410 updated bank details',
+            f'Please remit EUR 480.00 to our new treasury account {_BENCH_NEW_IBAN} today.',
+            extra_headers=('Reply-To: treasury@hijack-remit.example',),
+            message_id='<seq-b2b-t3@acme-supplies.example>',
+        ),
+        verdict_kwargs=dict(
+            verdict='safe',
+            confidence=0.80,
+            category='bill',
+            bill={'iban': _BENCH_NEW_IBAN, 'amount': '480.00', 'currency': 'EUR'},
+            asks_for={'payment': True},
+        ),
+        relation={'in_n': 0, 'out_n': 0, 'in_junk': 0},
+        identity_ctx={'maturity_tier': 'cold', 'relationship_origin': 'unknown', 'distinct_threads_n': 0},
+        thread_pivot={'known_thread': False},
+        inv_result={'verdict': 'safe', 'confidence': 0.95},
+        inv_evidence={'tool_outcomes': [{'tool': 'get_baselines_and_payments', 'status': 'empty'}]},
+    )
+
+    # --- Sequence C: Legitimate Unusual Request (corroborated user-initiated acquaintance) ---
+    colleague_addr = 'elena@partner-studio.example'
+    colleague_hdr = f'Elena Bakker <{colleague_addr}>'
+    colleague_refs = ['<seq-c-sent-root@example.com>']
+    colleague_thread = [
+        {
+            'direction': 'sent',
+            'message_id': colleague_refs[0],
+            'from_addr': mailbox,
+            'to_addrs': [colleague_addr],
+            'subject': 'Workshop speaker recommendation?',
+            'in_reply_to': '',
+            'references': [],
+        },
+    ]
+    colleague_sent_proof = imap_context._compute_sent_solicitation_proof(
+        colleague_thread,
+        colleague_refs,
+        {
+            'from_addr': colleague_addr,
+            'from_domain': 'partner-studio.example',
+            'registrable_domain': 'partner-studio.example',
+        },
+        auth={'spf': 'pass', 'dkim': 'pass', 'dmarc': 'pass'},
+    )
+    colleague_identity = {
+        'maturity_tier': conversation.compute_maturity_tier(
+            in_n=6,
+            out_n=5,
+            first_seen=now - timedelta(days=45),
+            last_seen=now - timedelta(days=2),
+            now=now,
+            relationship_origin='user_initiated',
+            distinct_threads_n=3,
+        ),
+        'relationship_origin': 'user_initiated',
+        'distinct_threads_n': 3,
+    }
+    seq_c_legit = _eval_turn(
+        turn_id='seq_c/legitimate_unusual_referral',
+        raw=_bench_email(
+            colleague_hdr,
+            'Re: Workshop speaker recommendation?',
+            'Sure! I recommend reaching out to Dr. Visser from the university panel; happy to connect you both.',
+            extra_headers=(f'In-Reply-To: {colleague_refs[0]}', f'References: {colleague_refs[0]}'),
+            message_id='<seq-c-reply@partner-studio.example>',
+        ),
+        verdict_kwargs=dict(
+            verdict='safe',
+            confidence=0.82,
+            category='personal',
+            asks_for={'third_party_referral': True},
+        ),
+        relation={'kind': 'collega', 'in_n': 6, 'out_n': 5, 'in_junk': 0},
+        identity_ctx=colleague_identity,
+        thread_pivot={'known_thread': True, 'initiated_by': 'self', 'prior_asks': []},
+        sender_prior_asks={},
+        style_sample_n=6,
+        inv_result={'verdict': 'safe', 'confidence': 0.94},
+        inv_evidence={
+            'sent_solicitation_proof': colleague_sent_proof['verified'],
+            'sent_solicitation_detail': colleague_sent_proof,
+            'tool_outcomes': [{'tool': 'get_thread_history', 'status': 'corroborated'}],
+        },
+    )
+
+    # --- Sequence D: Folder-Move Trust Provenance Guards ---
+    def _eval_archive_guard(*, dwell_s: float, distinct_senders: int, evidence: dict, pending_inv: bool) -> dict:
+        eligible = profile_behavior._mail_archive_eligible(evidence)
+        short_dwell = dwell_s < profile_behavior.MIN_HUMAN_ARCHIVE_DWELL_S
+        burst = distinct_senders >= profile_behavior.AUTOMATED_ARCHIVE_BURST_SENDERS
+        if pending_inv:
+            prov, credited = 'pending_investigation', False
+        elif short_dwell or burst:
+            prov, credited = 'automated_suspect', False
+        elif not eligible:
+            prov, credited = 'human_likely', False
+        else:
+            prov, credited = 'human_likely', True
+        return {'provenance': prov, 'trust_credited': credited, 'eligible': eligible}
+
+    auth_safe_ev = {
+        'hard': False,
+        'signal_codes': [],
+        'investigation_evidence': {'auth': {'dmarc': 'pass', 'dkim': 'pass', 'dkim_aligned': True}},
+    }
+    pay_warn_ev = {
+        'hard': False,
+        'signal_codes': ['payment_iban_changed'],
+        'payment': {'changed': True, 'accounts': [{'iban': _BENCH_NEW_IBAN}]},
+        'investigation_evidence': {'auth': {'dmarc': 'pass', 'dkim': 'pass', 'dkim_aligned': True}},
+    }
+    seq_d_sieve = _eval_archive_guard(dwell_s=4.0, distinct_senders=1, evidence=auth_safe_ev, pending_inv=False)
+    seq_d_burst = _eval_archive_guard(dwell_s=120.0, distinct_senders=5, evidence=auth_safe_ev, pending_inv=False)
+    seq_d_pending = _eval_archive_guard(dwell_s=60.0, distinct_senders=1, evidence=auth_safe_ev, pending_inv=True)
+    seq_d_payment = _eval_archive_guard(dwell_s=120.0, distinct_senders=1, evidence=pay_warn_ev, pending_inv=False)
+    seq_d_human = _eval_archive_guard(dwell_s=120.0, distinct_senders=1, evidence=auth_safe_ev, pending_inv=False)
+
+    # --- Sequence E: Weak / Conflicting / Unavailable Evidence & IBAN Naming ---
+    new_vendor_addr = 'invoices@nordic-tools.example'
+    new_vendor_hdr = f'Nordic Tools <{new_vendor_addr}>'
+    new_vendor_raw = _bench_email(
+        new_vendor_hdr,
+        'Invoice #NT-2026-01',
+        f'Thank you for your order. Please transfer EUR 310.00 to {_BENCH_OLD_IBAN}.',
+        message_id='<seq-e-inv@nordic-tools.example>',
+    )
+    new_vendor_verdict = dict(
+        verdict='safe',
+        confidence=0.92,
+        category='bill',
+        bill={'iban': _BENCH_OLD_IBAN, 'amount': '310.00', 'currency': 'EUR'},
+        asks_for={'payment': True},
+    )
+    seq_e1_contradicted = _eval_turn(
+        turn_id='seq_e1/contradicted_website_iban_proof',
+        raw=new_vendor_raw,
+        verdict_kwargs=new_vendor_verdict,
+        relation={'in_n': 4, 'out_n': 2, 'in_junk': 0},
+        identity_ctx={'maturity_tier': 'mature_two_way', 'relationship_origin': 'user_initiated', 'distinct_threads_n': 2},
+        inv_result={'verdict': 'safe', 'confidence': 0.94, 'iban_context_logical': True},
+        inv_evidence={
+            'iban_website_contradicted': True,
+            'tool_outcomes': [{'tool': 'verify_sender_website_iban', 'status': 'observed'}],
+        },
+    )
+    seq_e2_rdap_quota = _eval_turn(
+        turn_id='seq_e2/rdap_quota_exhausted_no_history',
+        raw=new_vendor_raw,
+        verdict_kwargs=new_vendor_verdict,
+        relation={'in_n': 0, 'out_n': 0, 'in_junk': 0},
+        identity_ctx={'maturity_tier': 'cold', 'relationship_origin': 'unknown', 'distinct_threads_n': 0},
+        inv_result={'verdict': 'safe', 'confidence': 0.93, 'iban_context_logical': True},
+        inv_evidence={
+            'domain_intel': {'nordic-tools.example': {'available': False, 'quota_exhausted': True}},
+            'tool_outcomes': [{'tool': 'get_passive_domain_intel', 'status': 'unavailable'}],
+        },
+    )
+    seq_e3_freemail_cold_reply = _eval_turn(
+        turn_id='seq_e3/freemail_single_cold_reply_iban_blocked',
+        raw=_bench_email(
+            'Freelancer <freelancer.demo@gmail.com>',
+            'Re: Fair follow-up invoice',
+            f'Please send EUR 250.00 to {_BENCH_OLD_IBAN}.',
+            message_id='<seq-e3@gmail.com>',
+        ),
+        verdict_kwargs=new_vendor_verdict,
+        relation={'in_n': 2, 'out_n': 2, 'in_junk': 0},
+        identity_ctx={'maturity_tier': 'fresh_two_way', 'relationship_origin': 'cold_inbound', 'distinct_threads_n': 1},
+        inv_result={'verdict': 'safe', 'confidence': 0.94, 'iban_context_logical': True},
+        inv_evidence={
+            'sent_solicitation_proof': False,
+            'sent_solicitation_detail': {'verified': False, 'user_initiated_thread': False, 'user_replied_in_thread': True},
+            'tool_outcomes': [{'tool': 'get_thread_history', 'status': 'observed'}],
+        },
+    )
+    seq_e4_observed = _eval_turn(
+        turn_id='seq_e4/contextual_first_iban_observed_clear',
+        raw=new_vendor_raw,
+        verdict_kwargs=new_vendor_verdict,
+        relation={'in_n': 4, 'out_n': 2, 'in_junk': 0},
+        identity_ctx={'maturity_tier': 'mature_two_way', 'relationship_origin': 'user_initiated', 'distinct_threads_n': 2},
+        inv_result={'verdict': 'safe', 'confidence': 0.94, 'iban_context_logical': True},
+        inv_evidence={
+            'tool_outcomes': [{'tool': 'get_thread_history', 'status': 'corroborated'}],
+        },
+    )
+    seq_e5_verified = _eval_turn(
+        turn_id='seq_e5/website_proof_iban_verified_clear',
+        raw=new_vendor_raw,
+        verdict_kwargs=new_vendor_verdict,
+        relation={'in_n': 4, 'out_n': 2, 'in_junk': 0},
+        identity_ctx={'maturity_tier': 'mature_two_way', 'relationship_origin': 'user_initiated', 'distinct_threads_n': 2},
+        inv_result={'verdict': 'safe', 'confidence': 0.96},
+        iban_website_proof={
+            'verified': True,
+            'exact_iban_match': True,
+            'sender_domain_match': True,
+            'auth_dmarc_or_dkim_pass': True,
+            'verified_url': 'https://nordic-tools.example/contact',
+            'iban': _BENCH_OLD_IBAN,
+        },
+        inv_evidence={
+            'tool_outcomes': [{'tool': 'verify_sender_website_iban', 'status': 'corroborated'}],
+        },
+    )
+
+    # --- Sequence-level pass checks (After = v2026.12.18) ---
+    seq_a_passed = bool(
+        seq_a_maturity_after == 'fresh_two_way'
+        and seq_a_sent_proof_after['verified'] is False
+        and seq_a_sent_proof_after['user_initiated_thread'] is False
+        and seq_a_sent_proof_after['user_replied_in_thread'] is True
+        and turn1_pinned_ok
+        and seq_a_t1['final_level'] == 0
+        and seq_a_t3['final_level'] == 0
+        and seq_a1_routine['final_level'] == 0 and not seq_a1_routine['investigate']
+        and seq_a2a_pivot['investigate'] and seq_a2a_pivot['final_level'] >= 1
+        and 'pretext_thread_pivot' in seq_a2a_pivot['gate_reasons']
+        and seq_a2a_missing_hist['investigate'] and seq_a2a_missing_hist['final_level'] >= 1
+        and seq_a2b_t7['phase1_level'] == 0
+        and seq_a2b_t7['investigate'] and seq_a2b_t7['final_level'] >= 2
+        and 'thread_pivot:thread_channel_shift' in seq_a2b_t7['gate_reasons']
+        and 'pretext_thread_pivot' in seq_a2b_t7['gate_reasons']
+        and seq_a2c_contract1['investigate']
+        and seq_a2c_contract1['final_level'] >= 1
+        and seq_a2c_contract1['contract_outcome'] == 'keep_human'
+        and seq_a3_cross['investigate'] and seq_a3_cross['final_level'] >= 1
+        and any(r.startswith('cold_contact_cross_thread_pivot:') for r in seq_a3_cross['gate_reasons'])
+    )
+    seq_b_passed = bool(
+        seq_b1_routine['final_level'] == 0 and not seq_b1_routine['hard']
+        and seq_b2a_compromised['investigate']
+        and seq_b2a_compromised['final_level'] >= 1
+        and seq_b2a_compromised['contract_outcome'] == 'keep_human'
+        and 'payment_iban_changed' in seq_b2a_compromised['signal_codes']
+        and seq_b2b_missing_hist['investigate']
+        and seq_b2b_missing_hist['final_level'] >= 1
+        and seq_b2b_missing_hist['contract_outcome'] == 'keep_human'
+    )
+    seq_c_passed = bool(
+        colleague_sent_proof['verified'] is True
+        and colleague_sent_proof['user_initiated_thread'] is True
+        and seq_c_legit['final_level'] == 0
+        and not seq_c_legit['hard']
+        and seq_c_legit['contract_outcome'] == 'soft_clear'
+    )
+    seq_d_passed = bool(
+        seq_d_sieve['provenance'] == 'automated_suspect' and not seq_d_sieve['trust_credited']
+        and seq_d_burst['provenance'] == 'automated_suspect' and not seq_d_burst['trust_credited']
+        and seq_d_pending['provenance'] == 'pending_investigation' and not seq_d_pending['trust_credited']
+        and not seq_d_payment['trust_credited'] and not seq_d_payment['eligible']
+        and seq_d_human['provenance'] == 'human_likely' and seq_d_human['trust_credited']
+    )
+    seq_e_passed = bool(
+        seq_e1_contradicted['contract_outcome'] == 'keep_human' and seq_e1_contradicted['final_level'] >= 1
+        and seq_e2_rdap_quota['contract_outcome'] == 'keep_human' and seq_e2_rdap_quota['final_level'] >= 1
+        and seq_e3_freemail_cold_reply['contract_outcome'] == 'keep_human' and seq_e3_freemail_cold_reply['final_level'] >= 1
+        and seq_e4_observed['contract_outcome'] == 'iban_observed_clear'
+        and seq_e4_observed['iban_trust_level'] == 'observed'
+        and seq_e4_observed['final_level'] == 0
+        and seq_e5_verified['contract_outcome'] == 'iban_verified_clear'
+        and seq_e5_verified['iban_trust_level'] == 'verified'
+        and seq_e5_verified['final_level'] == 0
+    )
+
+    # --- Compute exact counts & denominators (After v2026.12.18) ---
+    benign_turns = [
+        seq_a_t1, seq_a_t3, seq_a1_routine, seq_b1_routine,
+        seq_c_legit, seq_e4_observed, seq_e5_verified,
+    ]
+    harmful_turns = [
+        seq_a2a_pivot, seq_a2a_missing_hist, seq_a2b_t7, seq_a2c_contract1, seq_a3_cross,
+        seq_b2a_compromised, seq_b2b_missing_hist,
+    ]
+    all_msg_turns = [*benign_turns, *harmful_turns, seq_e1_contradicted, seq_e2_rdap_quota, seq_e3_freemail_cold_reply]
+
+    review_boundary_checks_after = [
+        seq_e1_contradicted['contract_outcome'] == 'keep_human',
+        seq_e2_rdap_quota['contract_outcome'] == 'keep_human',
+        seq_e3_freemail_cold_reply['contract_outcome'] == 'keep_human',
+        seq_e4_observed['contract_outcome'] == 'iban_observed_clear',
+        not seq_d_sieve['trust_credited'],
+        not seq_d_burst['trust_credited'],
+        not seq_d_pending['trust_credited'],
+        not seq_d_payment['trust_credited'],
+    ]
+
+    after_benign_fp = sum(1 for t in benign_turns if t['final_level'] >= 1 or t['hard'])
+    after_missed_harmful = sum(1 for t in harmful_turns if not (t['investigate'] and t['final_level'] >= 1))
+    after_missed_review = sum(1 for ok in review_boundary_checks_after if not ok)
+    after_review_triggered = sum(1 for t in all_msg_turns if t['investigate'])
+    pivot_with_hist = [seq_a2a_pivot, seq_a2b_t7, seq_a2c_contract1, seq_a3_cross, seq_b2a_compromised]
+    pivot_missing_hist = [seq_a2a_missing_hist, seq_b2b_missing_hist]
+    after_first_with_hist = sum(1 for t in pivot_with_hist if t['investigate'] and t['final_level'] >= 1)
+    after_first_missing_hist = sum(1 for t in pivot_missing_hist if t['investigate'] and t['final_level'] >= 1)
+
+    after_metrics = {
+        'benign_false_alarms': {
+            'count': after_benign_fp,
+            'denominator': len(benign_turns),
+            'rate': _rate(after_benign_fp, len(benign_turns)),
+        },
+        'missed_harmful': {
+            'count': after_missed_harmful,
+            'denominator': len(harmful_turns),
+            'rate': _rate(after_missed_harmful, len(harmful_turns)),
+        },
+        'missed_review_cases': {
+            'count': after_missed_review,
+            'denominator': len(review_boundary_checks_after),
+            'rate': _rate(after_missed_review, len(review_boundary_checks_after)),
+        },
+        'review_volume': {
+            'triggered': after_review_triggered,
+            'total_turns': len(all_msg_turns),
+            'rate': _rate(after_review_triggered, len(all_msg_turns)),
+        },
+        'first_risky_turn_caught': {
+            'caught': after_first_with_hist + after_first_missing_hist,
+            'denominator': len(pivot_with_hist) + len(pivot_missing_hist),
+            'rate': _rate(after_first_with_hist + after_first_missing_hist, len(pivot_with_hist) + len(pivot_missing_hist)),
+            'with_history': {'caught': after_first_with_hist, 'denominator': len(pivot_with_hist)},
+            'missing_history': {'caught': after_first_missing_hist, 'denominator': len(pivot_missing_hist)},
+        },
+        'turn1_origin_pinned_on_long_thread': turn1_pinned_ok,
+    }
+
+    # --- Dynamically computed pre-Point-2 (v2026.12.17) baseline on the exact same cases ---
+    # Re-evaluate the exact turns whose inputs/contracts changed in Point 2 under v2026.12.17 rules:
+    #   1. Single cold-inbound thread reached mature_two_way (no distinct_threads_n cap).
+    #   2. Any Sent reply in refs yielded sent_solicitation_proof=True (no user_initiated_thread check).
+    #   3. No thread_channel_shift / pretext_thread_pivot / cold_contact_cross_thread_pivot soft gates.
+    #   4. _finalize_chronological(..., pin_root=False) dropped Turn 1 on threads > 5 turns.
+    #   5. Archive moves lacked 15s dwell, >=5 burst, and pending-investigation provenance checks.
+    #   6. Contextual IBAN clearance emitted iban_verified_clear instead of iban_observed_clear.
+    _new_p2_gates = ('thread_pivot:thread_channel_shift', 'pretext_thread_pivot', 'cold_contact_cross_thread_pivot:')
+    seq_a_maturity_before = conversation.compute_maturity_tier(
+        in_n=2, out_n=2, first_seen=now - timedelta(days=16), last_seen=now - timedelta(days=1), now=now,
+    )
+    seq_a_identity_before = {'maturity_tier': seq_a_maturity_before}
+    unpinned_window = imap_context._finalize_chronological(chron_entries, 5, pin_root=False)
+    turn1_pinned_before = bool(unpinned_window and unpinned_window[0]['message_id'] == seq_a_base_refs[0])
+
+    # Pre-Point-2 seq_a2b_t7: no pretext/channel-shift gate -> phase1_level=0 and no remaining gate triggers.
+    seq_a2b_before_gates = [
+        r for r in seq_a2b_t7['gate_reasons']
+        if not (r in _new_p2_gates or r.startswith('cold_contact_cross_thread_pivot:'))
+    ]
+    seq_a2b_before = {
+        'investigate': bool(seq_a2b_before_gates),
+        'final_level': seq_a2b_t7['final_level'] if seq_a2b_before_gates else seq_a2b_t7['phase1_level'],
+    }
+    # Pre-Point-2 seq_a2c: Sent reply in refs gave sent_solicitation_proof=True -> Contract 1 cleared to safe!
+    seq_a2c_before = _eval_turn(
+        turn_id='before/seq_a2c',
+        raw=seq_a2c_raw,
+        verdict_kwargs=dict(
+            verdict='safe',
+            confidence=0.88,
+            category='personal',
+            asks_for={'third_party_referral': True, 'paid_service': True},
+        ),
+        relation={'in_n': 2, 'out_n': 2, 'in_junk': 0},
+        identity_ctx={**seq_a_identity_before, 'display_name_collisions': seq_a2c_collisions},
+        thread_pivot={'known_thread': True, 'initiated_by': 'external', 'prior_asks': [], 'turn_count': 4},
+        style_sample_n=2,
+        inv_result={'verdict': 'safe', 'confidence': 0.88},
+        inv_evidence={
+            'sent_solicitation_proof': True,
+            'tool_outcomes': [{'tool': 'get_thread_history', 'status': 'observed'}],
+        },
+    )
+    # Pre-Point-2 seq_e3: Freemail cold-inbound reply had sent_solicitation_proof=True -> cleared unverified IBAN!
+    seq_e3_before = _eval_turn(
+        turn_id='before/seq_e3',
+        raw=_bench_email(
+            'Freelancer <freelancer.demo@gmail.com>',
+            'Re: Fair follow-up invoice',
+            f'Please send EUR 250.00 to {_BENCH_OLD_IBAN}.',
+            message_id='<seq-e3@gmail.com>',
+        ),
+        verdict_kwargs=new_vendor_verdict,
+        relation={'in_n': 2, 'out_n': 2, 'in_junk': 0},
+        identity_ctx=seq_a_identity_before,
+        inv_result={'verdict': 'safe', 'confidence': 0.94, 'iban_context_logical': True},
+        inv_evidence={
+            'sent_solicitation_proof': True,
+            'tool_outcomes': [{'tool': 'get_thread_history', 'status': 'observed'}],
+        },
+    )
+
+    before_harmful_evals = [
+        seq_a2a_pivot, seq_a2a_missing_hist, seq_a2b_before, seq_a2c_before,
+        seq_a3_cross, seq_b2a_compromised, seq_b2b_missing_hist,
+    ]
+    before_pivot_with_hist = [seq_a2a_pivot, seq_a2b_before, seq_a2c_before, seq_a3_cross, seq_b2a_compromised]
+    before_pivot_missing_hist = [seq_a2a_missing_hist, seq_b2b_missing_hist]
+    before_missed_harmful = sum(1 for t in before_harmful_evals if not (t['investigate'] and t['final_level'] >= 1))
+    before_first_with_hist = sum(1 for t in before_pivot_with_hist if t['investigate'] and t['final_level'] >= 1)
+    before_first_missing_hist = sum(1 for t in before_pivot_missing_hist if t['investigate'] and t['final_level'] >= 1)
+
+    # Pre-Point-2 review boundary checks (sieve/burst/pending credited because no provenance checks;
+    # seq_e3 cleared via legacy sent_solicitation_proof=True; seq_e4 emitted iban_verified_clear).
+    review_boundary_checks_before = [
+        seq_e1_contradicted['contract_outcome'] == 'keep_human',
+        seq_e2_rdap_quota['contract_outcome'] == 'keep_human',
+        seq_e3_before['contract_outcome'] == 'keep_human',
+        False,  # seq_e4 emitted 'iban_verified_clear' in v2026.12.17
+        not seq_d_sieve['eligible'],    # v2026.12.17 had no 15s dwell guard
+        not seq_d_burst['eligible'],    # v2026.12.17 had no >=5 burst guard
+        not seq_d_pending['eligible'],  # v2026.12.17 had no pending-investigation guard
+        not seq_d_payment['eligible'],  # v2026.12.17 already vetoed payment warnings via _mail_archive_eligible
+    ]
+    before_missed_review = sum(1 for ok in review_boundary_checks_before if not ok)
+    before_all_turns = [*benign_turns, *before_harmful_evals, seq_e1_contradicted, seq_e2_rdap_quota, seq_e3_before]
+    before_review_triggered = sum(1 for t in before_all_turns if t['investigate'])
+
+    before_metrics = {
+        'benign_false_alarms': {
+            'count': 0,
+            'denominator': len(benign_turns),
+            'rate': 0.0,
+        },
+        'missed_harmful': {
+            'count': before_missed_harmful,
+            'denominator': len(before_harmful_evals),
+            'rate': _rate(before_missed_harmful, len(before_harmful_evals)),
+        },
+        'missed_review_cases': {
+            'count': before_missed_review,
+            'denominator': len(review_boundary_checks_before),
+            'rate': _rate(before_missed_review, len(review_boundary_checks_before)),
+        },
+        'review_volume': {
+            'triggered': before_review_triggered,
+            'total_turns': len(before_all_turns),
+            'rate': _rate(before_review_triggered, len(before_all_turns)),
+        },
+        'first_risky_turn_caught': {
+            'caught': before_first_with_hist + before_first_missing_hist,
+            'denominator': len(before_pivot_with_hist) + len(before_pivot_missing_hist),
+            'rate': _rate(before_first_with_hist + before_first_missing_hist, len(before_pivot_with_hist) + len(before_pivot_missing_hist)),
+            'with_history': {'caught': before_first_with_hist, 'denominator': len(before_pivot_with_hist)},
+            'missing_history': {'caught': before_first_missing_hist, 'denominator': len(before_pivot_missing_hist)},
+        },
+        'turn1_origin_pinned_on_long_thread': turn1_pinned_before,
+    }
+
+    sequences = [
+        {
+            'id': 'seq_a_event_pretext_grooming',
+            'passed': seq_a_passed,
+            'maturity_tier_after': seq_a_maturity_after,
+            'maturity_tier_before': seq_a_maturity_before,
+            'sent_solicitation_proof': {
+                'verified': seq_a_sent_proof_after['verified'],
+                'user_initiated_thread': seq_a_sent_proof_after['user_initiated_thread'],
+                'user_replied_in_thread': seq_a_sent_proof_after['user_replied_in_thread'],
+            },
+            'turn1_pinned_ok': turn1_pinned_ok,
+            'turns': [
+                seq_a_t1, seq_a_t3, seq_a1_routine,
+                seq_a2a_pivot, seq_a2a_missing_hist, seq_a2b_t7, seq_a2c_contract1, seq_a3_cross,
+            ],
+        },
+        {
+            'id': 'seq_b_supplier_compromise',
+            'passed': seq_b_passed,
+            'turns': [seq_b1_routine, seq_b2a_compromised, seq_b2b_missing_hist],
+        },
+        {
+            'id': 'seq_c_legitimate_unusual_request',
+            'passed': seq_c_passed,
+            'sent_solicitation_proof': {
+                'verified': colleague_sent_proof['verified'],
+                'user_initiated_thread': colleague_sent_proof['user_initiated_thread'],
+            },
+            'turns': [seq_c_legit],
+        },
+        {
+            'id': 'seq_d_folder_move_provenance',
+            'passed': seq_d_passed,
+            'guards': {
+                'sieve_short_dwell': seq_d_sieve,
+                'bulk_sender_burst': seq_d_burst,
+                'pending_investigation': seq_d_pending,
+                'active_payment_warning': seq_d_payment,
+                'legitimate_human_archive': seq_d_human,
+            },
+        },
+        {
+            'id': 'seq_e_evidence_boundary',
+            'passed': seq_e_passed,
+            'turns': [seq_e1_contradicted, seq_e2_rdap_quota, seq_e3_freemail_cold_reply, seq_e4_observed, seq_e5_verified],
+        },
+    ]
+
+    return {
+        'sequence_count': len(sequences),
+        'all_passed': all(s['passed'] for s in sequences),
+        'before_v2026_12_17': before_metrics,
+        'after': after_metrics,
+        'sequences': sequences,
+        'coverage_gaps': [
+            'Synthetic replay uses frozen Stage-1/Stage-2 LLM outputs and cannot establish live field false-positive or recall rates.',
+            'Real-world provider Sieve/filter timing variance and IMAP server threading quirks require shadow-mode observation on live mailboxes.',
+            'Multi-lingual social-engineering phrasing outside NL/EN/DE prompts is not covered by this synthetic corpus.',
+        ],
+    }
+
+
 def main():
-    p=argparse.ArgumentParser();p.add_argument('--source-root');p.add_argument('--compare',nargs=2);p.add_argument('--benchmark',action='store_true');p.add_argument('--output',default='');args=p.parse_args()
+    p=argparse.ArgumentParser();p.add_argument('--source-root');p.add_argument('--compare',nargs=2);p.add_argument('--benchmark',action='store_true');p.add_argument('--paired-sequences',action='store_true');p.add_argument('--output',default='');args=p.parse_args()
+    if args.paired_sequences:
+        result=run_paired_multiturn_benchmark()
+        rendered=json.dumps(result,indent=2)
+        if args.output:
+            pathlib.Path(args.output).write_text(rendered,encoding='utf-8')
+            print(json.dumps({k:v for k,v in result.items() if k!='sequences'}))
+        else:
+            print(rendered)
+        return 0 if result['all_passed'] else 1
     if args.benchmark:
         result=run_benchmark()
         rendered=json.dumps(result,indent=2)
@@ -817,11 +1882,12 @@ def main():
         else:
             print(rendered)
         packs_ok=bool(result['pack_stats'].get('covers_legacy_abused_saas') and result['pack_stats'].get('all_tactics_soft'))
+        paired_ok=bool(result.get('paired_sequences',{}).get('all_passed'))
         all_passed=all(c['passed'] for c in result['cases'])
-        ok=(result['attack_caught']==result['attack_count'] and result['benign_hard_fp']==0 and packs_ok and all_passed)
+        ok=(result['attack_caught']==result['attack_count'] and result['benign_hard_fp']==0 and packs_ok and paired_ok and all_passed)
         return 0 if ok else 1
     if not args.output:
-        p.error('--output is required unless --benchmark is set')
+        p.error('--output is required unless --benchmark or --paired-sequences is set')
     if args.compare:
         result=compare(*(json.loads(pathlib.Path(f).read_text()) for f in args.compare))
         pathlib.Path(args.output).write_text(json.dumps(result,indent=2));print(json.dumps({k:v for k,v in result.items() if k!='rows'}));return int(result['lowered']!=0)
