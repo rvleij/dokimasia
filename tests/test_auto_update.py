@@ -2159,21 +2159,80 @@ class ComposeUpdateTests(AutoUpdateTestBase):
             stepping_stone_tag="",
         )
 
-        def fake_inspect(prefix, img, ref, **kwargs):
-            return step_v20 if ref == "2026.12.20" else cand_v21
-
+        # 1. Standard Compose holds cleanly with action_required (0 SHA block) and persists min_upgrade_from in cached_tag_meta.
         with mock.patch.dict(os.environ, {"DOKIMASIA_COMPOSE_SCHEMA": "2"}), \
              mock.patch("dokimasia.auto_update._current_identity", return_value=(SHA_A, "2026.12.19.1")), \
              mock.patch("dokimasia.auto_update.detect_deployment_mode", return_value="compose"), \
              mock.patch("dokimasia.auto_update.is_extractor_active", return_value=False), \
-             mock.patch("dokimasia.auto_update.inspect_remote_image", side_effect=fake_inspect):
-            st = au.check_for_update(cfg=cfg, now=1_700_000_500.0)
+             mock.patch("dokimasia.auto_update.inspect_remote_image", return_value=cand_v21):
+            st_compose = au.check_for_update(cfg=cfg, now=1_700_000_500.0)
+        self.assertEqual(st_compose["status"], "action_required")
+        self.assertEqual(st_compose["cached_tag_meta"]["min_upgrade_from"], "2026.12.20")
+        self.assertEqual(st_compose["cached_tag_meta"]["stepping_stone_tag"], "2026.12.20")
 
-        self.assertEqual(st["status"], "update_available")
-        self.assertTrue(st["stepping_stone_active"])
-        self.assertEqual(st["stepping_stone_tag"], "2026.12.20")
-        self.assertEqual(st["available_sha"], SHA_B)
-        self.assertEqual(st["available_version"], "2026.12.20")
+        # 2. Attested mode inspects stepping-stone tag AND verifies :sha-<step_sha> before returning update_available.
+        seen_refs: list[str] = []
+
+        def fake_attested_inspect(prefix, img, ref, **kwargs):
+            seen_refs.append(ref)
+            if ref in ("2026.12.20", f"sha-{SHA_B}"):
+                return step_v20
+            return cand_v21
+
+        with mock.patch.dict(os.environ, {"DOKIMASIA_COMPOSE_SCHEMA": "2"}), \
+             mock.patch("dokimasia.auto_update._current_identity", return_value=(SHA_A, "2026.12.19.1")), \
+             mock.patch("dokimasia.auto_update.detect_deployment_mode", return_value="attested"), \
+             mock.patch("dokimasia.auto_update.is_extractor_active", return_value=False), \
+             mock.patch("dokimasia.auto_update.inspect_remote_image", side_effect=fake_attested_inspect):
+            st_att = au.check_for_update(cfg=cfg, now=1_700_000_600.0)
+
+        self.assertEqual(st_att["status"], "update_available")
+        self.assertTrue(st_att["stepping_stone_active"])
+        self.assertEqual(st_att["stepping_stone_tag"], "2026.12.20")
+        self.assertEqual(st_att["available_sha"], SHA_B)
+        self.assertEqual(st_att["available_version"], "2026.12.20")
+        self.assertIn(f"sha-{SHA_B}", seen_refs)
+
+    def test_admin_detached_updater_forwards_instance_toml_parent_dir_and_uses_admin_dirs(self):
+        with mock.patch.dict(
+            os.environ,
+            {
+                "DOKIMASIA_ADMIN_PRIVATE_DIR": "/admin-private",
+                "DOKIMASIA_ADMIN_BACKUPS_DIR": "/admin-backups",
+                "DOKIMASIA_OPS_STATE": "",
+                "DOKIMASIA_WATCH_RUN": "",
+            },
+        ):
+            self.assertEqual(au._backups_dir(), Path("/admin-backups"))
+            self.assertEqual(au._deploy_run_dir(), Path("/admin-private/deploy"))
+
+        self_info = {
+            "Image": DIGEST_AMD64,
+            "Config": {
+                "User": "10001:10001",
+                "Labels": {
+                    "com.docker.compose.project": "dokimasia",
+                    "com.docker.compose.project.working_dir": "/srv/dokimasia",
+                    "com.docker.compose.project.config_files": "/srv/dokimasia/compose.yaml,/srv/dokimasia/deploy/compose.auto-update.yaml",
+                },
+            },
+            "HostConfig": {"GroupAdd": ["994"]},
+            "Mounts": [
+                {"Type": "bind", "Source": "/var/run/docker.sock", "Destination": "/var/run/docker.sock", "RW": True},
+                {"Type": "bind", "Source": "/etc/dokimasia-cfg/instance.toml", "Destination": "/config/instance.toml", "RW": False},
+                {"Type": "volume", "Name": "dokimasia_admin_private", "Destination": "/admin-private", "RW": True},
+            ],
+        }
+        cmd, _cname, _meta = au.build_detached_updater_cmd(
+            self_info,
+            deployment_mode="compose",
+            target_sha=SHA_B,
+            target_version="2026.12.21",
+            channel="releases",
+            app_ref="ghcr.io/rvleij/dokimasia:latest",
+            environ={"DOKIMASIA_COMPOSE_SCHEMA": "2"},
+        )
+        self.assertIn("type=bind,source=/etc/dokimasia-cfg,target=/etc/dokimasia-cfg,readonly", cmd)
 
 
 if __name__ == "__main__":

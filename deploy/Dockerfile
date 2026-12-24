@@ -89,7 +89,7 @@ RUN apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates && \
     rm -rf /var/lib/apt/lists/*
 
-# Baked CLI + Compose, not host-mounted binaries. Only operator ops/status/watchdog get the socket.
+# Baked CLI + Compose, not host-mounted binaries. Only the unified admin controller gets the socket.
 COPY --from=docker-tools /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=docker-tools /usr/local/libexec/docker/cli-plugins/docker-compose /usr/local/libexec/docker/cli-plugins/docker-compose
 COPY deploy/ /app/deploy/

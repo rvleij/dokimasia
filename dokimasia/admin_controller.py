@@ -197,9 +197,11 @@ def consume_update_events(
 ) -> dict:
     """Socketless `ops` consumer for `dokimasia_admin_pub/update-events.json` (:ro).
 
-    Delivers unacknowledged events and stores ack/retry cursor strictly in `ack_path`
-    (inside `/state-ops`, never writing to `admin_pub` or `admin_private`).
+    Serializes concurrent consumers with an exclusive `flock` on `ack_path.with_suffix('.lock')`,
+    enforces operator-only privacy/routing guards (`operator_only=True, message_kind='ops'`),
+    and stores ack/retry cursor strictly in `ack_path` (never writing to `admin_pub` or `admin_private`).
     """
+    import fcntl
     from . import auto_update as _auto_update
     from . import notify as _notify
 
@@ -209,7 +211,8 @@ def consume_update_events(
     if path.is_symlink() or not path.is_file():
         return {"ok": True, "delivered": 0, "pending": 0}
     try:
-        raw = path.read_bytes()
+        with path.open("rb") as fh:
+            raw = fh.read(MAX_SNAPSHOT_BYTES + 1)
         if len(raw) > MAX_SNAPSHOT_BYTES:
             return {"ok": False, "delivered": 0, "pending": 0, "error": "events_oversized"}
         doc = json.loads(raw.decode("utf-8"))
@@ -217,71 +220,122 @@ def consume_update_events(
         return {"ok": False, "delivered": 0, "pending": 0, "error": "events_unreadable"}
 
     events = [e for e in (doc.get("events") or []) if isinstance(e, dict)]
-    ack_state: dict = {"acked_keys": [], "retries": {}}
-    if ack_path.is_file() and not ack_path.is_symlink():
-        try:
-            loaded = json.loads(ack_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                ack_state["acked_keys"] = list(loaded.get("acked_keys") or [])[-500:]
-                ack_state["retries"] = dict(loaded.get("retries") or {})
-        except (OSError, ValueError):
-            pass
+    ack_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_file = ack_path.with_suffix(".lock")
+    lock_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    lock_fd = os.open(lock_file, lock_flags, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        ack_state: dict = {"acked_keys": [], "retries": {}}
+        if ack_path.is_file() and not ack_path.is_symlink():
+            try:
+                loaded = json.loads(ack_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    ack_state["acked_keys"] = list(loaded.get("acked_keys") or [])[-500:]
+                    ack_state["retries"] = dict(loaded.get("retries") or {})
+            except (OSError, ValueError):
+                pass
 
-    acked = set(ack_state["acked_keys"])
-    retries: dict[str, dict] = ack_state["retries"]
-    delivered = 0
-    pending = 0
-    changed = False
+        acked = set(ack_state["acked_keys"])
+        retries: dict[str, dict] = ack_state["retries"]
+        delivered = 0
+        pending = 0
+        changed = False
 
-    def _default_deliver(ev: dict) -> None:
-        portal_link = _auto_update._portal_link()
-        text = _auto_update._format_notification(
-            str(ev.get("kind") or "failed"),
-            channel=str(ev.get("channel") or "unknown"),
-            version=str(ev.get("version") or ""),
-            sha=str(ev.get("sha") or ""),
-            detail=str(ev.get("detail") or ""),
-            backup_name=str(ev.get("backup_name") or ""),
-            portal_link=portal_link,
+        resolved = (
+            inst
+            if inst is not None
+            else (_instance.current_instance() if _instance.has_explicit_instance() else None)
         )
-        resolved = inst if inst is not None else (_instance.current_instance() if _instance.has_explicit_instance() else None)
-        recipient = _auto_update._operator_recipient(resolved)
-        _notify.get_notifier(recipient=recipient).send(recipient, text, txn_key=str(ev["txn_key"]))
+        recipient = ""
+        notifier = None
+        if deliver_fn is None:
+            recipient = _auto_update._operator_recipient(resolved)
+            if not recipient or _notify.backend_name(inst=resolved, recipient=recipient) == "none":
+                # Zero-operator or notifications=none: acknowledge without retry loop.
+                for ev in events:
+                    tkey = str(ev.get("txn_key") or "").strip()
+                    if tkey and tkey not in acked:
+                        acked.add(tkey)
+                        ack_state["acked_keys"].append(tkey)
+                        retries.pop(tkey, None)
+                        changed = True
+                if changed:
+                    ack_state["acked_keys"] = ack_state["acked_keys"][-500:]
+                    ack_state["updated_at"] = round(ts, 3)
+                    _atomic_private_json(ack_path, ack_state)
+                return {"ok": True, "delivered": 0, "pending": 0}
+            if not _notify.notifications_ready(inst=resolved, recipient=recipient):
+                unacked_count = sum(
+                    1 for ev in events if str(ev.get("txn_key") or "").strip() and str(ev.get("txn_key")) not in acked
+                )
+                return {"ok": unacked_count == 0, "delivered": 0, "pending": unacked_count}
+            notifier = _notify.get_notifier(inst=resolved, recipient=recipient)
 
-    sender = deliver_fn or _default_deliver
+        def _default_deliver(ev: dict) -> None:
+            portal_link = _auto_update._portal_link()
+            text = _auto_update._format_notification(
+                str(ev.get("kind") or "failed"),
+                channel=str(ev.get("channel") or "unknown"),
+                version=str(ev.get("version") or ""),
+                sha=str(ev.get("sha") or ""),
+                detail=str(ev.get("detail") or ""),
+                backup_name=str(ev.get("backup_name") or ""),
+                portal_link=portal_link,
+            )
+            notifier.send(
+                recipient,
+                text,
+                txn_key=str(ev["txn_key"]),
+                operator_only=True,
+                message_kind="ops",
+            )
 
-    for ev in events:
-        tkey = str(ev.get("txn_key") or "").strip()
-        if not tkey or tkey in acked:
-            continue
-        rinfo = retries.get(tkey) or {}
-        if float(rinfo.get("next_retry_at") or 0) > ts:
-            pending += 1
-            continue
+        sender = deliver_fn or _default_deliver
+
+        for ev in events:
+            tkey = str(ev.get("txn_key") or "").strip()
+            if not tkey or tkey in acked:
+                continue
+            rinfo = retries.get(tkey) or {}
+            if float(rinfo.get("next_retry_at") or 0) > ts:
+                pending += 1
+                continue
+            try:
+                sender(ev)
+                acked.add(tkey)
+                ack_state["acked_keys"].append(tkey)
+                retries.pop(tkey, None)
+                delivered += 1
+                changed = True
+            except _notify.NotifyRoutingError:
+                # Non-retryable routing restriction: acknowledge to prevent infinite loop.
+                acked.add(tkey)
+                ack_state["acked_keys"].append(tkey)
+                retries.pop(tkey, None)
+                changed = True
+            except Exception as exc:
+                attempts = int(rinfo.get("attempts") or 0) + 1
+                backoff = min(3600.0, 30.0 * (2 ** min(attempts - 1, 6)))
+                retries[tkey] = {
+                    "attempts": attempts,
+                    "next_retry_at": round(ts + backoff, 3),
+                    "last_error": type(exc).__name__,
+                }
+                pending += 1
+                changed = True
+
+        if changed:
+            ack_state["acked_keys"] = ack_state["acked_keys"][-500:]
+            ack_state["updated_at"] = round(ts, 3)
+            _atomic_private_json(ack_path, ack_state)
+
+        return {"ok": pending == 0, "delivered": delivered, "pending": pending}
+    finally:
         try:
-            sender(ev)
-            acked.add(tkey)
-            ack_state["acked_keys"].append(tkey)
-            retries.pop(tkey, None)
-            delivered += 1
-            changed = True
-        except Exception as exc:
-            attempts = int(rinfo.get("attempts") or 0) + 1
-            backoff = min(3600.0, 30.0 * (2 ** min(attempts - 1, 6)))
-            retries[tkey] = {
-                "attempts": attempts,
-                "next_retry_at": round(ts + backoff, 3),
-                "last_error": type(exc).__name__,
-            }
-            pending += 1
-            changed = True
-
-    if changed:
-        ack_state["acked_keys"] = ack_state["acked_keys"][-500:]
-        ack_state["updated_at"] = round(ts, 3)
-        _atomic_private_json(ack_path, ack_state)
-
-    return {"ok": pending == 0, "delivered": delivered, "pending": pending}
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
 
 
 def _run_docker(args: list[str], *, timeout: int = 15) -> str:
@@ -387,29 +441,49 @@ def reconcile_interrupted_update(
 ) -> dict | None:
     """Reconcile interrupted `recreating_admin` or stale `updating` transactions on boot/tick."""
     ts = time.time() if now is None else float(now)
-    tx_path = private_dir / "update-tx.json"
-    if not tx_path.is_file() or tx_path.is_symlink():
-        return None
-    try:
-        tx = json.loads(tx_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(tx, dict):
-        return None
-    if tx.get("phase") != "recreating_admin":
-        return None
-    # Check whether an updater executor is still running before marking reconciled.
+    # Check whether an updater executor is still running before reconciling.
     try:
         running = run_docker(["docker", "ps", "-q", "--filter", "label=org.dokimasia.role=auto-updater"]).strip()
     except Exception:
         running = ""
     if running:
         return None
-    tx["phase"] = "reconciled"
-    tx["reconciled_at"] = round(ts, 3)
-    tx["controller_image_id"] = controller_image_id
-    _atomic_private_json(tx_path, tx)
-    return tx
+
+    reconciled_tx = None
+    tx_path = private_dir / "update-tx.json"
+    if tx_path.is_file() and not tx_path.is_symlink():
+        try:
+            tx = json.loads(tx_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            tx = None
+        if isinstance(tx, dict) and tx.get("phase") == "recreating_admin":
+            tx["phase"] = "reconciled"
+            tx["reconciled_at"] = round(ts, 3)
+            tx["controller_image_id"] = controller_image_id
+            _atomic_private_json(tx_path, tx)
+            reconciled_tx = tx
+
+    # Also clear a stale `status == "updating"` older than STALE_UPDATING_TIMEOUT_S when no updater runs.
+    state_file = private_dir / "auto-update.json"
+    if state_file.is_file() and not state_file.is_symlink():
+        try:
+            st = json.loads(state_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            st = None
+        if isinstance(st, dict) and st.get("status") == "updating":
+            checked = float(st.get("checked_at") or 0.0)
+            if reconciled_tx is not None or (checked > 0 and (ts - checked) > STALE_UPDATING_TIMEOUT_S):
+                st["status"] = "failed" if reconciled_tx is None else "updated"
+                st["last_result"] = (
+                    "reconciled interrupted admin recreate"
+                    if reconciled_tx is not None
+                    else "stale updating state cleared after executor exit"
+                )
+                st["checked_at"] = round(ts, 3)
+                _atomic_private_json(state_file, st)
+                if reconciled_tx is None:
+                    reconciled_tx = {"phase": "stale_updating_cleared", "checked_at": round(ts, 3)}
+    return reconciled_tx
 
 
 def _active_users(inst: _instance.InstanceConfig | None = None) -> tuple[str, ...]:
@@ -547,6 +621,7 @@ def run_once(
         redacted_status = {
             k: update_summary.get(k)
             for k in (
+                "enabled",
                 "status",
                 "channel",
                 "mode",
@@ -567,6 +642,10 @@ def run_once(
             )
             if k in update_summary
         }
+        redacted_status.setdefault("enabled", bool(au.enabled))
+        raw_bk = str(update_summary.get("last_backup") or "").strip()
+        if raw_bk:
+            redacted_status["last_backup"] = Path(raw_bk).name[:120]
         publish_snapshot(
             "admin-update-status.json",
             {"auto_update": redacted_status},

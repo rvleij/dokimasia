@@ -239,9 +239,18 @@ def run_host_upgrade(
     legacy_backup_dir: Path | None = None,
     expected_hashes: dict[str, str] | None = None,
     commit: str = "",
-    run_cmd=_default_run_cmd,
+    target_sha: str = "",
+    tag: str = "",
+    extractor_tag: str = "",
+    run_cmd=None,
 ) -> tuple[int, dict]:
-    """Execute `--plan`, `--apply`, or `--attested-bridge` transition to Compose Schema 2."""
+    """Execute `--plan`, `--apply`, or `--attested-bridge` transition to Compose Schema 2.
+
+    Note: `--plan` runs cleanly inside the socketless runtime image; `--apply` and
+    `--attested-bridge` invoke `docker compose` / `dokimasia-deploy.py` and therefore
+    require host Python (or the attested operator image).
+    """
+    run_cmd = _default_run_cmd if run_cmd is None else run_cmd
     install_dir = install_dir.resolve()
     cfg_dir = (config_dir or (install_dir / "config")).resolve()
     env_path = (env_file or (install_dir / ".env")).resolve()
@@ -255,13 +264,21 @@ def run_host_upgrade(
     if mode == "plan":
         return 0, plan
 
-    if mode == "attested-bridge" and plan["custom_managed_edits"]:
-        return EXIT_CUSTOM_EDITS_HOLD, {
-            "ok": False,
-            "code": "custom_edits_hold",
-            "custom_managed_edits": plan["custom_managed_edits"],
-            "error": "Refusing automatic attested bridge because managed Compose files have custom local edits.",
-        }
+    if mode == "attested-bridge":
+        if plan["custom_managed_edits"]:
+            return EXIT_CUSTOM_EDITS_HOLD, {
+                "ok": False,
+                "code": "custom_edits_hold",
+                "custom_managed_edits": plan["custom_managed_edits"],
+                "error": "Refusing automatic attested bridge because managed Compose files have custom local edits.",
+            }
+        effective_sha = (target_sha or commit).strip()
+        if not effective_sha or not tag.strip():
+            return 1, {
+                "ok": False,
+                "code": "attested_bridge_missing_args",
+                "error": "--attested-bridge requires --target-sha and --tag",
+            }
 
     # 1. Generate missing least-privilege DB / portal secrets without overwriting existing values.
     added_keys = ensure_missing_env_secrets(env_path)
@@ -287,6 +304,71 @@ def run_host_upgrade(
     if (cfg_dir / "instance.toml").is_file():
         _service_env.validate_rendered(cfg_dir, rendered)
 
+    if mode == "attested-bridge":
+        effective_sha = (target_sha or commit).strip()
+        bridge_env = {**os.environ, "DOKIMASIA_COMPOSE_SCHEMA": str(COMPOSE_SCHEMA_TARGET)}
+        # 4a. Take pre-migration PostgreSQL backup before touching attested services or schema.
+        backup_name = ""
+        try:
+            from . import auto_update as _auto_update
+
+            au_cfg = _auto_update.resolve_config()
+            cand_mig = _auto_update._highest_migration_in_git(install_dir, effective_sha)
+            backup_name, _db_ver = _auto_update.backup_database_if_migrating(
+                candidate_max_version=cand_mig,
+                target_sha=effective_sha,
+                cfg=au_cfg,
+            )
+        except Exception as exc:
+            return 1, {
+                "ok": False,
+                "code": "attested_bridge_backup_failed",
+                "error": f"pre-migration backup failed ({type(exc).__name__})",
+            }
+
+        # 4b. Deploy attested tag (+ optional extractor tag), run socketless migrate, verify & integrity check.
+        deploy_script = str(install_dir / "scripts" / "dokimasia-deploy.py")
+        deploy_cmd = [sys.executable, deploy_script, "deploy", "--tag", tag.strip()]
+        if extractor_tag.strip():
+            deploy_cmd.extend(["--extractor-tag", extractor_tag.strip()])
+        dep_proc = run_cmd(deploy_cmd, cwd=install_dir, env=bridge_env, timeout=900)
+        if dep_proc.returncode != 0:
+            return 1, {"ok": False, "code": "attested_deploy_failed", "error": f"deploy failed (rc={dep_proc.returncode})"}
+
+        mig_proc = run_cmd(
+            [sys.executable, deploy_script, "migrate", "--commit", effective_sha],
+            cwd=install_dir,
+            env=bridge_env,
+            timeout=240,
+        )
+        if mig_proc.returncode != 0:
+            return 1, {"ok": False, "code": "attested_migrate_failed", "error": f"migrate failed (rc={mig_proc.returncode})"}
+
+        ver_proc = run_cmd([sys.executable, deploy_script, "verify"], cwd=install_dir, env=bridge_env, timeout=120)
+        if ver_proc.returncode != 0:
+            return 1, {"ok": False, "code": "attested_verify_failed", "error": f"verify failed (rc={ver_proc.returncode})"}
+
+        integ_proc = run_cmd(
+            [sys.executable, "-m", "dokimasia.integrity", "check"],
+            cwd=install_dir,
+            env=bridge_env,
+            timeout=120,
+        )
+        if integ_proc.returncode != 0:
+            return 1, {"ok": False, "code": "attested_integrity_failed", "error": f"integrity check failed (rc={integ_proc.returncode})"}
+
+        return 0, {
+            "ok": True,
+            "mode": mode,
+            "target_compose_schema": COMPOSE_SCHEMA_TARGET,
+            "target_sha": effective_sha,
+            "tag": tag.strip(),
+            "extractor_tag": extractor_tag.strip(),
+            "backup_name": backup_name,
+            "added_secret_keys": added_keys,
+            "quarantined_legacy_backups": quarantined,
+        }
+
     # 4. Run one-shot migrate with `--no-deps` whenever PostgreSQL is already running so
     # existing PostgreSQL is NEVER unnecessarily recreated across differing Compose versions.
     # If PostgreSQL is unavailable/unhealthy during an existing-stack upgrade, migrate fails
@@ -294,8 +376,9 @@ def run_host_upgrade(
     pg_running = is_postgres_running(base_cmd, cwd=install_dir, run_cmd=run_cmd)
     mig_flags = ["run", "--rm", "--no-deps"] if pg_running else ["run", "--rm"]
     mig_env_args = ["-e", f"DOKIMASIA_COMPOSE_SCHEMA={COMPOSE_SCHEMA_TARGET}"]
-    if commit:
-        mig_env_args.extend(["-e", f"DOKIMASIA_MIGRATE_COMMIT={commit}"])
+    effective_commit = (commit or target_sha).strip()
+    if effective_commit:
+        mig_env_args.extend(["-e", f"DOKIMASIA_MIGRATE_COMMIT={effective_commit}"])
 
     mig_proc = run_cmd([*base_cmd, *mig_flags, *mig_env_args, "migrate"], cwd=install_dir, timeout=240)
     if mig_proc.returncode != 0:
@@ -350,6 +433,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--profile", action="append", default=[], help="Compose profile(s) to enable")
     ap.add_argument("--legacy-backup-dir", type=Path, default=None, help="Optional legacy /state-ops/backups path to quarantine")
     ap.add_argument("--commit", default="", help="Optional commit/tag recorded in schema_migration")
+    ap.add_argument("--target-sha", default="", help="Target Git commit SHA (passed by attested bridge)")
+    ap.add_argument("--tag", default="", help="Pulled attested image tag (passed by attested bridge)")
+    ap.add_argument("--extractor-tag", default="", help="Optional pulled attested extractor tag (passed by attested bridge)")
     mode_grp = ap.add_mutually_exclusive_group()
     mode_grp.add_argument("--plan", action="store_true", help="Inspect host layout and print upgrade plan without mutating")
     mode_grp.add_argument("--apply", action="store_true", help="Apply verified host transition to Compose Schema 2")
@@ -370,6 +456,9 @@ def main(argv: list[str] | None = None) -> int:
         profiles=tuple(args.profile or ()),
         legacy_backup_dir=args.legacy_backup_dir,
         commit=args.commit,
+        target_sha=args.target_sha,
+        tag=args.tag,
+        extractor_tag=args.extractor_tag,
     )
     print(json.dumps(result, indent=2, sort_keys=True))
     return rc

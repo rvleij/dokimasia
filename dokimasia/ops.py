@@ -172,7 +172,8 @@ def due(name, spec, state, now, *, boot_at=0.0, locked=None):
         if boot_at > 0 and 0 <= now - boot_at < health_rampup_s():
             return False
     if name == 'auto-update' and ((STATE / 'auto-update-notify-outbox.json').exists()
-                                  or (STATE / 'ops' / 'auto-update-notify-outbox.json').exists()):
+                                  or (STATE / 'ops' / 'auto-update-notify-outbox.json').exists()
+                                  or _has_unacked_admin_events()):
         return True
     if name == 'digest':
         local = dt.datetime.fromtimestamp(now, _ops_tz())
@@ -480,19 +481,30 @@ def main(argv=None):
             state['heartbeat'] = now
             atomic(path, state)
             last_heartbeat_write = now
-            pub_raw = os.environ.get('DOKIMASIA_ADMIN_PUB_DIR', '').strip()
-            if pub_raw and (Path(pub_raw) / 'update-events.json').is_file():
-                try:
-                    from . import admin_controller as _admin_controller
-                    _admin_controller.consume_update_events(
-                        pub_dir=Path(pub_raw),
-                        ack_path=STATE / 'admin-events-acked.json',
-                        now=now,
-                    )
-                except Exception:
-                    pass
         time.sleep(1)
     return 0
+
+
+def _has_unacked_admin_events() -> bool:
+    """Local disk check only (zero network I/O) to trigger async auto-update event delivery."""
+    pub_raw = os.environ.get('DOKIMASIA_ADMIN_PUB_DIR', '').strip()
+    if not pub_raw:
+        return False
+    ev_path = Path(pub_raw) / 'update-events.json'
+    if ev_path.is_symlink() or not ev_path.is_file():
+        return False
+    try:
+        doc = json.loads(ev_path.read_text(encoding='utf-8'))
+        events = [e for e in (doc.get('events') or []) if isinstance(e, dict) and e.get('txn_key')]
+        if not events:
+            return False
+        ack_path = STATE / 'admin-events-acked.json'
+        acked = set()
+        if ack_path.is_file() and not ack_path.is_symlink():
+            acked = set(json.loads(ack_path.read_text(encoding='utf-8')).get('acked_keys') or [])
+        return any(str(e.get('txn_key')) not in acked for e in events)
+    except (OSError, ValueError):
+        return False
 
 
 if __name__ == '__main__':

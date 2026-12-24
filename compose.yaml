@@ -384,9 +384,16 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - dokimasia_admin_private:/admin-private
-      - dokimasia_admin_pub:/admin-pub
+      - type: volume
+        source: dokimasia_admin_pub
+        target: /admin-pub
+        volume:
+          nocopy: true
       - dokimasia_admin_backups:/admin-backups
       - ${DOKIMASIA_CONFIG_DIR:-./config}/instance.toml:/config/instance.toml:ro
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
     entrypoint: ["python", "-m", "dokimasia.admin_controller"]
     healthcheck:
       test: ["CMD", "python", "-m", "dokimasia.admin_controller", "--healthcheck"]

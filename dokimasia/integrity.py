@@ -79,7 +79,7 @@ PORTAL_ASSETS = ['dokimasia/decision-confirm.js', BASELINE_MIGRATION, TAXONOMY_M
 PLUMBING = sorted(set(DAEMON + NOTIFY_MODULES + modules('ops auto_update admin_controller admin_snapshots decision_notices lane_source matrix_send silence cards card_server decision_access decisions decision_csrf decision_pages decision_read tier3_cards typed_feedback watchdog healthcheck integrity release_auth deployed relation_worker') + PORTAL_ASSETS + SCHEDULED + ['deploy/public-tactics.json', *TACTIC_PACKS] + ['scripts/'+n+'.py' for n in ('baseline_harvest','rebuild_derived')]))
 COMPONENTS = {
     'daemon': {'currency':'strict','files':sorted(set(DAEMON)),'entrypoints':['dokimasia/main.py', 'dokimasia/runner.py']},
-    'plumbing': {'currency':'informational','files':PLUMBING,'entrypoints':['dokimasia/ops.py','dokimasia/decision_notices.py','dokimasia/telemetry.py',*SCHEDULED]},
+    'plumbing': {'currency':'informational','files':PLUMBING,'entrypoints':['dokimasia/ops.py','dokimasia/admin_controller.py','dokimasia/decision_notices.py','dokimasia/telemetry.py',*SCHEDULED]},
     'health': {'currency':'informational','files':sorted(set(modules('__init__ instance service_env healthcheck imap_client integrity watchdog admin_snapshots silence matrix_send baseline detection_packs features taxonomy brand_domains public_suffix')+NOTIFY_MODULES+I18N_MODULES+['scripts/dokimasia-healthcheck-cron.py', 'dokimasia/public_suffix_list.dat', *BRAND_PACKS, *DETECTION_PACKS])),'entrypoints':['dokimasia/healthcheck.py','scripts/dokimasia-healthcheck-cron.py']},
     'cards': {'currency':'informational','files':sorted(set(modules('__init__ instance service_env card_server decision_access decisions decision_csrf decision_explanation decision_gate decision_pages decision_read cards tier3_cards typed_feedback lane_source baseline taxonomy store scoped_ledger campaign_metadata detection_packs public_suffix feedback features bills card_intents card_effects actions policy brand_domains brand_candidates signals review_feedback escalation classify conversation tone')+I18N_MODULES+PORTAL_ASSETS+['dokimasia/schema.sql', 'dokimasia/public_suffix_list.dat', *BRAND_PACKS, *DETECTION_PACKS])),'entrypoints':['dokimasia/card_server.py']},
     'status': {'currency':'informational','files':sorted(set(modules('__init__ instance service_env integrity cluster_status admin_snapshots watchdog silence matrix_send baseline detection_packs features taxonomy brand_domains public_suffix')+NOTIFY_MODULES+I18N_MODULES+['scripts/dokimasia_status.py', 'dokimasia/public_suffix_list.dat', *BRAND_PACKS, *DETECTION_PACKS])),'entrypoints':['scripts/dokimasia_status.py']},
@@ -482,8 +482,8 @@ def baked_sha(image_info,bundle,component):
         if labels.get('org.dokimasia.manifest.'+c)!=bundle['components'][c]['sha']: raise ValueError('baked-label-mismatch')
     return bundle['components'][component]['sha']
 
-def collect_unit(unit,root,transport):
-    spec=_active_units()[unit];info=transport.json(['inspect',spec['container']])[0]
+def collect_unit(unit,root,transport,spec=None):
+    spec=spec or _active_units()[unit];info=transport.json(['inspect',spec['container']])[0]
     if not info['State']['Running']: raise ValueError('container-not-running')
     identity=container_identity(info)
     image=identity['image_id']
@@ -649,7 +649,12 @@ def check(root=None,expected=None,unit=None,transport=None):
     try:
         running=transport.json(['ps','--filter','name=dokimasia-','--format','{{.Names}}'])
         ignored=set(filter(None,os.environ.get('DOKIMASIA_INTEGRITY_IGNORE','').split(',')))
-        known={u['container'] for u in units.values()} | {'dokimasia-postgres', EXTRACTOR_NAME}
+        known={u['container'] for u in units.values()} | {'dokimasia-postgres', EXTRACTOR_NAME, 'dokimasia-admin'}
+        if 'dokimasia-admin' in running and 'admin' not in units:
+            units = dict(units)
+            units['admin'] = {'container': 'dokimasia-admin', 'service': 'admin', 'components': ['plumbing']}
+            if not unit:
+                selected = [*selected, 'admin']
         for name in running:
             if name.startswith('dokimasia-') and name not in known|ignored: result['units'][name]=verdict('unproven','unregistered-unit',container=name,components={})
     except Exception: result['units']['discovery']=verdict('unproven','discovery-failed',components={})
@@ -657,7 +662,7 @@ def check(root=None,expected=None,unit=None,transport=None):
         spec=units[u];components={};image=None;declared=None
         try:
             if record_error: raise ValueError(record_error)
-            evidence=collect_unit(u,root,transport)
+            evidence=collect_unit(u,root,transport,spec=spec)
             attachment_required = attachment_required or any(e.get('attachment_required') for e in evidence.values())
             for c,e in evidence.items():
                 x=expectations.get(u)

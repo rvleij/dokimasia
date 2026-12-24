@@ -697,8 +697,11 @@ def build_status_snapshot(
     auto_update = (cluster or {}).get("auto_update") or local_state.get("auto_update")
     au_status = str(auto_update.get("status") or "").strip().lower() if isinstance(auto_update, dict) else ""
 
+    admin_stale = bool((cluster or {}).get("admin_snapshot_stale"))
+
     if (
         not db_info.get("ok")
+        or admin_stale
         or c_unhealthy > 0
         or (mb_checked and mb_ok < len(mb_checked))
         or integ_verdict in ("drift", "degraded", "unproven", "warning")
@@ -716,6 +719,7 @@ def build_status_snapshot(
         "deployment": deployment,
         "database": db_info,
         "cluster_available": cluster is not None,
+        "admin_snapshot_stale": admin_stale,
         "containers": containers,
         "containers_total": c_total,
         "containers_running": c_running,

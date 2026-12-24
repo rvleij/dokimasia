@@ -363,12 +363,13 @@ def _expected_migration_hashes(bundle):
 
 def _stage_job_owner_env(run_dir: Path, tx_id: str) -> Path:
     """Create a job-only 0600 env file containing owner + role passwords for the temporary migration job."""
-    from dokimasia.migrate import resolve_dsn
+    from dokimasia.migrate import REQUIRED_COMPOSE_SCHEMA, resolve_dsn
     env_dir = run_dir / 'migrate-env'
     env_dir.mkdir(mode=0o700, exist_ok=True)
     os.chmod(env_dir, 0o700)
     env_path = env_dir / f'{tx_id}.env'
-    lines = [f'DOKIMASIA_DSN={resolve_dsn()}']
+    compose_schema = os.environ.get('DOKIMASIA_COMPOSE_SCHEMA', '').strip() or str(REQUIRED_COMPOSE_SCHEMA)
+    lines = [f'DOKIMASIA_DSN={resolve_dsn()}', f'DOKIMASIA_COMPOSE_SCHEMA={compose_schema}']
     for key in (
         'DOKIMASIA_CARDS_PGPASSWORD',
         'DOKIMASIA_WORKER_PGPASSWORD',

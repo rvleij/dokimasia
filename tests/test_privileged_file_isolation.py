@@ -147,6 +147,28 @@ class PrivilegedFileIsolationCanaryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "privileged admin volume"):
             service_env.validate_rendered(self.config, bad_vol)
 
+        bad_str_vol = {
+            "services": {
+                "ops": {
+                    "environment": {"DOKIMASIA_OPS_PGPASSWORD": "pw"},
+                    "volumes": ["custom_vol:/admin-backups:ro"],
+                }
+            }
+        }
+        with self.assertRaisesRegex(ValueError, "privileged admin volume"):
+            service_env.validate_rendered(self.config, bad_str_vol)
+
+        bad_admin_port = {
+            "services": {
+                "admin": {
+                    "environment": {"DOKIMASIA_COMPOSE_SCHEMA": "2"},
+                    "ports": [{"target": 8080, "published": "8080"}],
+                }
+            }
+        }
+        with self.assertRaisesRegex(ValueError, "must not publish ports"):
+            service_env.validate_rendered(self.config, bad_admin_port)
+
     def test_non_root_uid_10001_readability_under_umask_022_and_077_and_atomic_replace(self):
         for mask in (0o022, 0o077):
             with self.subTest(umask=oct(mask)):

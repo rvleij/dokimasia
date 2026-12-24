@@ -371,6 +371,97 @@ class PreSqlComposeSchemaGuardAndHostUpgradeTests(unittest.TestCase):
         self.assertEqual(res_fail["code"], "migrate_failed")
         self.assertFalse(any("up" in c for c in commands_fail))
 
+    def test_host_upgrade_main_attested_bridge_exact_cli_contract_and_deploy_schema_env(self):
+        import importlib.util
+
+        tmp = Path(tempfile.mkdtemp(prefix="dokimasia-attested-bridge-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        (tmp / "compose.yaml").write_text("services: {}\n", encoding="utf-8")
+        (tmp / ".env").write_text("PGPASSWORD=owner-keep\n", encoding="utf-8")
+
+        seen_cmds: list[list[str]] = []
+
+        def fake_run(cmd, **kwargs):
+            seen_cmds.append(list(cmd))
+            if "config" in cmd and "--format" in cmd:
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=json.dumps({"services": {"dokimasia": {}, "admin": {}}}), stderr=""
+                )
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+        out_buf = io.StringIO()
+        with mock.patch("dokimasia.host_upgrade._default_run_cmd", side_effect=fake_run), \
+             mock.patch("dokimasia.auto_update._highest_migration_in_git", return_value=24), \
+             mock.patch("dokimasia.auto_update.backup_database_if_migrating", return_value=("pre-update-1.dump", 22)), \
+             mock.patch("sys.stdout", out_buf):
+            rc = hu.main([
+                "--install-dir", str(tmp),
+                "--attested-bridge",
+                "--target-sha", "a" * 40,
+                "--tag", "dokimasia:2026.12.20",
+                "--extractor-tag", "dokimasia-extractor:2026.12.20",
+            ])
+        self.assertEqual(rc, 0, out_buf.getvalue())
+        res = json.loads(out_buf.getvalue())
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["backup_name"], "pre-update-1.dump")
+        # Verify exact deploy -> migrate -> verify -> integrity check sequence ran!
+        joined = [" ".join(c) for c in seen_cmds]
+        self.assertTrue(any("dokimasia-deploy.py deploy --tag dokimasia:2026.12.20 --extractor-tag dokimasia-extractor:2026.12.20" in s for s in joined), joined)
+        self.assertTrue(any(f"dokimasia-deploy.py migrate --commit {'a' * 40}" in s for s in joined), joined)
+        self.assertTrue(any("dokimasia-deploy.py verify" in s for s in joined), joined)
+        self.assertTrue(any("dokimasia.integrity check" in s for s in joined), joined)
+
+        # Verify scripts/dokimasia-deploy.py _stage_job_owner_env includes DOKIMASIA_COMPOSE_SCHEMA=2!
+        spec = importlib.util.spec_from_file_location("dokimasia_deploy_mod", ROOT / "scripts" / "dokimasia-deploy.py")
+        dep_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(dep_mod)
+        with mock.patch("dokimasia.migrate.resolve_dsn", return_value="postgresql://dokimasia:pw@postgres:5432/dokimasia"):
+            env_file = dep_mod._stage_job_owner_env(tmp, "deadbeef")
+        env_lines = env_file.read_text(encoding="utf-8").splitlines()
+        self.assertIn("DOKIMASIA_COMPOSE_SCHEMA=2", env_lines)
+        ok_guard, err_guard = mig.check_compose_schema_guard(
+            {"DOKIMASIA_ENFORCE_COMPOSE_SCHEMA": "1", "DOKIMASIA_COMPOSE_SCHEMA": "2"}
+        )
+        self.assertTrue(ok_guard)
+        self.assertIsNone(err_guard)
+
+    def test_reconcile_clears_stale_updating_and_consume_events_enforces_operator_only(self):
+        tmp = Path(tempfile.mkdtemp(prefix="dokimasia-reconcile-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        priv = tmp / "priv"
+        pub = tmp / "pub"
+        priv.mkdir()
+        pub.mkdir()
+        st_file = priv / "auto-update.json"
+        st_file.write_text(json.dumps({"status": "updating", "checked_at": 1_750_000_000.0}), encoding="utf-8")
+        rec = ac.reconcile_interrupted_update(
+            private_dir=priv,
+            pub_dir=pub,
+            run_docker=lambda _cmd: "",
+            now=1_750_001_500.0,
+        )
+        self.assertIsNotNone(rec)
+        self.assertEqual(json.loads(st_file.read_text(encoding="utf-8"))["status"], "failed")
+
+        # Verify default notifier path passes operator_only=True and message_kind="ops".
+        ac.append_update_event(
+            {"kind": "updated", "channel": "releases", "version": "2026.12.21", "sha": "b" * 40, "txn_key": "k1"},
+            pub_dir=pub,
+            now=1_750_001_500.0,
+        )
+        fake_notifier = mock.MagicMock()
+        with mock.patch("dokimasia.auto_update._operator_recipient", return_value="primary"), \
+             mock.patch("dokimasia.notify.backend_name", return_value="matrix"), \
+             mock.patch("dokimasia.notify.notifications_ready", return_value=True), \
+             mock.patch("dokimasia.notify.get_notifier", return_value=fake_notifier):
+            out = ac.consume_update_events(pub_dir=pub, ack_path=tmp / "ack.json", now=1_750_001_510.0)
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["delivered"], 1)
+        fake_notifier.send.assert_called_once()
+        self.assertTrue(fake_notifier.send.call_args.kwargs.get("operator_only"))
+        self.assertEqual(fake_notifier.send.call_args.kwargs.get("message_kind"), "ops")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -161,12 +161,25 @@ def _admin_pub_dir() -> Path | None:
     return Path(raw) if raw else None
 
 
+def _backups_dir() -> Path:
+    explicit = os.environ.get("DOKIMASIA_ADMIN_BACKUPS_DIR", "").strip()
+    if explicit:
+        return Path(explicit)
+    return _ops_state_dir() / "backups"
+
+
 def _config_dir() -> Path:
     return Path(os.environ.get("DOKIMASIA_CONFIG_DIR", "/config"))
 
 
 def _deploy_run_dir() -> Path:
-    return Path(os.environ.get("DOKIMASIA_WATCH_RUN", str(_state_dir() / "deploy")))
+    explicit = os.environ.get("DOKIMASIA_WATCH_RUN", "").strip()
+    if explicit:
+        return Path(explicit)
+    admin_priv = os.environ.get("DOKIMASIA_ADMIN_PRIVATE_DIR", "").strip()
+    if admin_priv and not os.environ.get("DOKIMASIA_OPS_STATE", "").strip():
+        return Path(admin_priv) / "deploy"
+    return _state_dir() / "deploy"
 
 
 def _watch_root() -> Path:
@@ -600,9 +613,12 @@ def inspect_remote_image(
         isinstance(cached_meta, dict)
         and cached_meta.get("repo_tag") == repo_tag
         and cached_meta.get("digest") == top_digest
-        # Older updaters cached the digest without inspecting this label.
+        # Older updaters cached the digest without inspecting these labels.
         and type(cached_meta.get("requires_compose_schema")) is int
         and 1 <= cached_meta["requires_compose_schema"] <= 999
+        and isinstance(cached_meta.get("min_upgrade_from"), str)
+        and isinstance(cached_meta.get("stepping_stone_tag"), str)
+        and isinstance(cached_meta.get("rollback_compatible_min_ver"), str)
         and _SHA40_RE.fullmatch(str(cached_meta.get("sha") or ""))
     ):
         return {
@@ -615,6 +631,9 @@ def inspect_remote_image(
             "extractor_source_sha": str(cached_meta.get("extractor_source_sha") or ""),
             "created_ts": cached_meta.get("created_ts"),
             "requires_compose_schema": cached_meta["requires_compose_schema"],
+            "min_upgrade_from": str(cached_meta.get("min_upgrade_from") or ""),
+            "stepping_stone_tag": str(cached_meta.get("stepping_stone_tag") or ""),
+            "rollback_compatible_min_ver": str(cached_meta.get("rollback_compatible_min_ver") or ""),
             "cached": True,
         }
 
@@ -938,6 +957,9 @@ def check_for_update(
         "extractor_source_sha": cand["extractor_source_sha"],
         "created_ts": cand["created_ts"],
         "requires_compose_schema": cand.get("requires_compose_schema", 1),
+        "min_upgrade_from": str(cand.get("min_upgrade_from") or ""),
+        "stepping_stone_tag": str(cand.get("stepping_stone_tag") or ""),
+        "rollback_compatible_min_ver": str(cand.get("rollback_compatible_min_ver") or ""),
     }
     cand_sha = cand["sha"]
     cand_ver = cand["version"] or current_version
@@ -974,6 +996,56 @@ def check_for_update(
         if age < au.settle_seconds:
             base_state["status"] = "waiting_settle"
             return _commit_check_state(base_state, prev_updated_at=prev_updated_at, prev_checked_at=prev_checked_at, cand_sha=cand_sha, check_blocked=True, check_updater=True)
+
+    # Enforce optional `org.dokimasia.min_upgrade_from` / `org.dokimasia.stepping_stone_tag`
+    # baseline prerequisite BEFORE attested sha/extractor checks so stepping-stone targets
+    # receive full sha-<step_sha> and extractor verification.
+    host_schema = _current_compose_schema()
+    min_from = str(cand.get("min_upgrade_from") or "").strip()
+    step_tag = str(cand.get("stepping_stone_tag") or "").strip()
+    cur_v = _parse_ver(current_version)
+    min_v = _parse_ver(min_from) if min_from else None
+    stepping_stone_active = False
+    if min_v is not None and cur_v is not None and cur_v < min_v:
+        # Standard Compose pins :latest/:edge in compose.yaml and cannot pull an arbitrary
+        # older tag via apply_compose_update; hold cleanly with action_required (0 SHA block).
+        if dep_mode == "attested" and step_tag:
+            try:
+                step_cand = inspect_remote_image(
+                    au.registry_prefix, app_img, step_tag, http_get=http_get
+                )
+                step_req = int(step_cand.get("requires_compose_schema", 1))
+                step_v = _parse_ver(str(step_cand.get("version") or ""))
+                if (
+                    step_req <= host_schema
+                    and step_cand.get("sha")
+                    and (step_v is None or step_v > cur_v)
+                ):
+                    cand = step_cand
+                    cand_sha = step_cand["sha"]
+                    cand_ver = step_cand.get("version") or step_tag
+                    base_state["available_version"] = cand_ver
+                    base_state["available_sha"] = cand_sha
+                    base_state["stepping_stone_active"] = True
+                    base_state["stepping_stone_tag"] = step_tag
+                    stepping_stone_active = True
+            except RegistryError:
+                pass
+        if not stepping_stone_active:
+            base_state["status"] = "action_required"
+            base_state["available_requires_compose_schema"] = int(cand.get("requires_compose_schema", 1))
+            base_state["host_compose_schema"] = host_schema
+            if step_tag:
+                base_state["stepping_stone_tag"] = step_tag
+            base_state["last_result"] = f"baseline upgrade to {min_from} required first; see docs/updating.md"
+            return _commit_check_state(
+                base_state,
+                prev_updated_at=prev_updated_at,
+                prev_checked_at=prev_checked_at,
+                cand_sha=cand_sha,
+                check_blocked=True,
+                check_updater=True,
+            )
 
     # In attested mode, verify immutable :sha-<sha> tag is published and matches :<tag>'s commit/manifest.
     # (No-cache vYYYY.M.N tag builds on the same commit can yield a newer arch_digest for :sha-<sha>
@@ -1013,54 +1085,7 @@ def check_for_update(
     base_state["status"] = "update_available"
     base_state["extractor_active"] = ext_active
     cand_req = int(cand.get("requires_compose_schema", 1))
-    host_schema = _current_compose_schema()
     base_state.update(available_requires_compose_schema=cand_req, host_compose_schema=host_schema)
-
-    # Enforce optional `org.dokimasia.min_upgrade_from` / `org.dokimasia.stepping_stone_tag`
-    # baseline prerequisite for future releases (v2026.12.20+).
-    min_from = str(cand.get("min_upgrade_from") or "").strip()
-    step_tag = str(cand.get("stepping_stone_tag") or "").strip()
-    cur_v = _parse_ver(current_version)
-    min_v = _parse_ver(min_from) if min_from else None
-    if min_v is not None and cur_v is not None and cur_v < min_v:
-        if step_tag:
-            try:
-                step_cand = inspect_remote_image(
-                    au.registry_prefix, app_img, step_tag, http_get=http_get
-                )
-                step_req = int(step_cand.get("requires_compose_schema", 1))
-                step_v = _parse_ver(str(step_cand.get("version") or ""))
-                if (
-                    step_req <= host_schema
-                    and step_cand.get("sha")
-                    and (step_v is None or step_v > cur_v)
-                ):
-                    base_state["available_version"] = step_cand.get("version") or step_tag
-                    base_state["available_sha"] = step_cand["sha"]
-                    base_state["available_requires_compose_schema"] = step_req
-                    base_state["stepping_stone_active"] = True
-                    base_state["stepping_stone_tag"] = step_tag
-                    return _commit_check_state(
-                        base_state,
-                        prev_updated_at=prev_updated_at,
-                        prev_checked_at=prev_checked_at,
-                        cand_sha=step_cand["sha"],
-                        check_blocked=True,
-                        check_updater=True,
-                    )
-            except RegistryError:
-                pass
-        base_state["status"] = "action_required"
-        base_state["last_result"] = f"baseline upgrade to {min_from} required first; see docs/updating.md"
-        return _commit_check_state(
-            base_state,
-            prev_updated_at=prev_updated_at,
-            prev_checked_at=prev_checked_at,
-            cand_sha=cand_sha,
-            check_blocked=True,
-            check_updater=True,
-        )
-
     if cand_req > host_schema and (dep_mode == "compose" or au.mode != "apply"):
         base_state["status"] = "action_required"
         base_state["last_result"] = f"host compose upgrade required (schema {host_schema} to {cand_req}); see docs/updating.md"
@@ -1449,7 +1474,7 @@ def backup_database_if_migrating(
     if candidate_max_version <= db_ver or not cfg.backup_before_migration:
         return "", db_ver
 
-    backup_dir = _ops_state_dir() / "backups"
+    backup_dir = _backups_dir()
     backup_dir.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(backup_dir, 0o700)
@@ -1613,11 +1638,18 @@ def build_detached_updater_cmd(
                 mounted_targets.add(cf)
         # Compose resolves optional per-service lists at the host config path.
         for mount in self_info.get("Mounts") or []:
-            if mount.get("Type") == "bind" and mount.get("Destination") == "/config":
+            if mount.get("Type") != "bind":
+                continue
+            dest = str(mount.get("Destination") or "")
+            if dest == "/config":
                 src = _validate_host_path(str(mount["Source"]), "config directory")
-                if not any(Path(src).is_relative_to(t) for t in mounted_targets):
-                    cmd.extend(["--mount", f"type=bind,source={src},target={src},readonly"])
-                    mounted_targets.add(src)
+            elif dest == "/config/instance.toml":
+                src = _validate_host_path(str(Path(str(mount["Source"])).parent), "config directory")
+            else:
+                continue
+            if not any(Path(src).is_relative_to(t) for t in mounted_targets):
+                cmd.extend(["--mount", f"type=bind,source={src},target={src},readonly"])
+                mounted_targets.add(src)
         for env_key in ("DOKIMASIA_ENV_FILE", "DOKIMASIA_PORTAL_ENV_FILE", "DOKIMASIA_SECRETS_FILE"):
             raw_ef = str(env.get(env_key) or "").strip()
             if not raw_ef:
@@ -2571,7 +2603,7 @@ def _infer_compose_env(insp: list[dict], compose_wd: str, base_env=None) -> dict
             if not out.get("DOKIMASIA_IMAGE") and repo_part and repo_part != "ghcr.io/rvleij/dokimasia":
                 out["DOKIMASIA_IMAGE"] = app_img
 
-    ops_c = by_svc.get("ops")
+    ops_c = by_svc.get("admin") or by_svc.get("ops")
     if ops_c:
         gids = [str(g).strip() for g in ((ops_c.get("HostConfig") or {}).get("GroupAdd") or []) if str(g).strip()]
         if not out.get("DOCKER_GID") and gids and gids[0].isdigit():
