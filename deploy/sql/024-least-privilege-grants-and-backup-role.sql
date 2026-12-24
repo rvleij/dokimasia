@@ -528,10 +528,174 @@ BEGIN
             FOR SELECT TO dokimasia_ops USING (true);
     END IF;
 
-    -- ---- dokimasia_cards: allow reading monitor_migration_ledger for cluster status ----
+    -- ---- dokimasia_cards: complete explicit least-privilege Portal grants (idempotent after --no-privileges restore) ----
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'dokimasia_cards') THEN
-        GRANT SELECT ON TABLE dokimasia.monitor_migration_ledger TO dokimasia_cards;
+        REVOKE CREATE ON SCHEMA dokimasia FROM dokimasia_cards;
+        REVOKE CREATE ON SCHEMA public FROM dokimasia_cards;
+        GRANT USAGE ON SCHEMA dokimasia TO dokimasia_cards;
+        REVOKE ALL ON ALL TABLES IN SCHEMA dokimasia FROM dokimasia_cards;
+        REVOKE ALL ON ALL SEQUENCES IN SCHEMA dokimasia FROM dokimasia_cards;
+        REVOKE ALL ON ALL FUNCTIONS IN SCHEMA dokimasia FROM dokimasia_cards;
+
+        -- Read-only Portal views and reference tables
+        FOREACH v_tbl IN ARRAY ARRAY[
+            'contact_identity_graph',
+            'decision_mail_explanation',
+            'decision_open_queue',
+            'decision_review_advice',
+            'decision_review_source',
+            'decision_rollout',
+            'flag_dashboard',
+            'mailbox_action_status',
+            'mailbox_profile',
+            'mailbox_recovery_state',
+            'monitor_migration_ledger',
+            'portal_a2a_usage',
+            'portal_agent_telemetry',
+            'portal_analysis_decisions',
+            'portal_analysis_events',
+            'portal_analysis_links',
+            'portal_analysis_runs',
+            'portal_behavior_readiness',
+            'portal_decision_mailclient_state',
+            'portal_domain_style_profiles',
+            'portal_flood_status',
+            'portal_inbox_catchup',
+            'portal_intel_cache_stats',
+            'portal_investigator_outbox_stats',
+            'portal_investigator_runs',
+            'portal_link_host_candidate',
+            'portal_mail_stream',
+            'portal_mailbox_profiles',
+            'portal_payment_anchor_candidate',
+            'portal_payment_anchors',
+            'portal_sent_watch_alerts',
+            'portal_sent_watch_dismissals',
+            'portal_sent_watch_status',
+            'portal_sister_domain_candidate',
+            'portal_tactic_memory',
+            'portal_trusted_link_hosts',
+            'portal_trusted_sister_domains',
+            'portal_uncertain_actions',
+            'portal_verified_iban_receipts',
+            'profile_action_receipt_effective',
+            'profile_action_receipt_resolution',
+            'profile_action_recovery_ack',
+            'profile_answer_policy',
+            'profile_backfill_state',
+            'profile_decision_portal',
+            'profile_manual_portal',
+            'profile_manual_source',
+            'public_feed_sync',
+            'public_tactic_memory',
+            'public_threat_host',
+            'rdap_cache',
+            'relation_case_v2',
+            'relation_run_v2',
+            'relation_scope_v2',
+            'relation_snapshot_v2',
+            'research_ready',
+            'sender_infra',
+            'sender_style_profile',
+            'thread_state',
+            'tier3_clawback_outbox'
+        ] LOOP
+            IF to_regclass('dokimasia.' || v_tbl) IS NOT NULL THEN
+                EXECUTE format('GRANT SELECT ON TABLE dokimasia.%I TO dokimasia_cards', v_tbl);
+            END IF;
+        END LOOP;
+
+        -- Explicit Portal table & column-level write grants
+        GRANT INSERT (created_at, kind, text, mailbox) ON TABLE dokimasia.alerts TO dokimasia_cards;
+        GRANT USAGE ON SEQUENCE dokimasia.alerts_id_seq TO dokimasia_cards;
+
+        GRANT SELECT, INSERT, UPDATE ON TABLE dokimasia.card_action TO dokimasia_cards;
+
+        GRANT SELECT ON TABLE dokimasia.contact TO dokimasia_cards;
+        GRANT INSERT (mailbox, addr, dom, kind, kind_source, approved_by, approved_at, first_seen, last_seen)
+            ON TABLE dokimasia.contact TO dokimasia_cards;
+        GRANT UPDATE (kind, kind_source, approved_by, approved_at)
+            ON TABLE dokimasia.contact TO dokimasia_cards;
+
+        GRANT SELECT, UPDATE (status, answered_at, choice, effect_ref) ON TABLE dokimasia.decision TO dokimasia_cards;
+        GRANT INSERT ON TABLE dokimasia.decision_audit TO dokimasia_cards;
+        GRANT SELECT, INSERT ON TABLE dokimasia.decision_review_result TO dokimasia_cards;
+
+        GRANT SELECT ON TABLE dokimasia.escalations TO dokimasia_cards;
+        GRANT INSERT (created_at, mailbox, message_id, from_addr, trigger_reasons, status)
+            ON TABLE dokimasia.escalations TO dokimasia_cards;
+        GRANT UPDATE (status, dossier, tier3_verdict, tier3_action, investigated_at)
+            ON TABLE dokimasia.escalations TO dokimasia_cards;
+        GRANT USAGE ON SEQUENCE dokimasia.escalations_id_seq TO dokimasia_cards;
+
+        GRANT SELECT, INSERT, UPDATE ON TABLE dokimasia.ledger_novelty_ok TO dokimasia_cards;
+        GRANT SELECT ON TABLE dokimasia.ledger_reputation TO dokimasia_cards;
+        GRANT INSERT (mailbox, key_type, key, verdict, stage, action, dossier, updated_at)
+            ON TABLE dokimasia.ledger_reputation TO dokimasia_cards;
+        GRANT UPDATE (verdict, stage, action, dossier, updated_at)
+            ON TABLE dokimasia.ledger_reputation TO dokimasia_cards;
+
+        GRANT SELECT (mailbox, uidvalidity, uid, message_id, from_addr, subject, status)
+            ON TABLE dokimasia.mail TO dokimasia_cards;
+        GRANT SELECT, INSERT ON TABLE dokimasia.meta TO dokimasia_cards;
+        GRANT SELECT, INSERT ON TABLE dokimasia.profile_answer_context TO dokimasia_cards;
+        GRANT SELECT (mailbox, lane, item, revision, done_revision, due)
+            ON TABLE dokimasia.relation_work_v2 TO dokimasia_cards;
+
+        -- Explicit Portal RPC grants
+        FOREACH v_tbl IN ARRAY ARRAY[
+            'dismiss_sent_watch_alert(bigint, text[], text)',
+            'enqueue_profile_manual(bigint, text, integer, text, text, bigint, text)',
+            'lock_decision_mail(text, bigint, bigint)',
+            'lock_decision_research(text, bigint)',
+            'manage_payment_anchor(text, text, text, text, text)',
+            'portal_approve_link_host(bigint, text, text, text, text)',
+            'portal_approve_sister_domain(bigint, text, text, text, text)',
+            'portal_catchup_command(text, text, text, integer, boolean, text)',
+            'portal_revoke_link_host(bigint, text, text)',
+            'portal_revoke_sister_domain(bigint, text, text)',
+            'portal_verify_payment_anchor(bigint, text, text, text)',
+            'research_has_review_question(text, bigint)',
+            'resolve_verified_iban_receipt(text, bigint, text, text)',
+            'set_mailbox_write_pause(text, boolean, text, text, boolean, bigint, integer, text)'
+        ] LOOP
+            IF to_regprocedure('dokimasia.' || v_tbl) IS NOT NULL THEN
+                EXECUTE format('GRANT EXECUTE ON FUNCTION dokimasia.%s TO dokimasia_cards', v_tbl);
+            END IF;
+        END LOOP;
     END IF;
+
+    -- ---- dokimasia_research_ready: complete explicit research publication grants ----
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'dokimasia_research_ready') THEN
+        REVOKE CREATE ON SCHEMA dokimasia FROM dokimasia_research_ready;
+        REVOKE CREATE ON SCHEMA public FROM dokimasia_research_ready;
+        GRANT USAGE ON SCHEMA dokimasia TO dokimasia_research_ready;
+        REVOKE ALL ON ALL TABLES IN SCHEMA dokimasia FROM dokimasia_research_ready;
+        REVOKE ALL ON ALL SEQUENCES IN SCHEMA dokimasia FROM dokimasia_research_ready;
+        REVOKE ALL ON ALL FUNCTIONS IN SCHEMA dokimasia FROM dokimasia_research_ready;
+
+        GRANT SELECT ON TABLE dokimasia.decision, dokimasia.decision_rollout TO dokimasia_research_ready;
+        GRANT INSERT (mailbox, kind, source_id, source_version, source_digest, alert_id, source_folder, published_at, deadline)
+            ON TABLE dokimasia.decision TO dokimasia_research_ready;
+        GRANT SELECT, INSERT ON TABLE dokimasia.research_ready TO dokimasia_research_ready;
+        GRANT SELECT, INSERT ON TABLE dokimasia.tier3_clawback_outbox TO dokimasia_research_ready;
+        GRANT USAGE ON SEQUENCE dokimasia.tier3_clawback_outbox_clawback_id_seq TO dokimasia_research_ready;
+
+        FOREACH v_tbl IN ARRAY ARRAY[
+            'legacy_research_answered(text, bigint)',
+            'lock_decision_research(text, bigint)',
+            'research_has_review_question(text, bigint)'
+        ] LOOP
+            IF to_regprocedure('dokimasia.' || v_tbl) IS NOT NULL THEN
+                EXECUTE format('GRANT EXECUTE ON FUNCTION dokimasia.%s TO dokimasia_research_ready', v_tbl);
+            END IF;
+        END LOOP;
+    END IF;
+
+    -- ---- Revoke PUBLIC on all tables/sequences/functions in dokimasia ----
+    REVOKE ALL ON ALL TABLES IN SCHEMA dokimasia FROM PUBLIC;
+    REVOKE ALL ON ALL SEQUENCES IN SCHEMA dokimasia FROM PUBLIC;
+    REVOKE ALL ON ALL FUNCTIONS IN SCHEMA dokimasia FROM PUBLIC;
 
     -- ---- dokimasia_backup: read-all + BYPASSRLS for isolated pg_dump job ONLY ----
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'dokimasia_backup') THEN

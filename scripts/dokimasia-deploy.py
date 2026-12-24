@@ -384,14 +384,12 @@ def _stage_job_owner_env(run_dir: Path, tx_id: str) -> Path:
     fd = os.open(env_path, flags, 0o600)
     try:
         os.fchmod(fd, 0o600)
-        with os.fdopen(fd, 'w', encoding='utf-8') as fh:
-            fh.write('\n'.join(lines) + '\n')
+        fh = os.fdopen(fd, 'w', encoding='utf-8')
     except Exception:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        os.close(fd)
         raise
+    with fh:
+        fh.write('\n'.join(lines) + '\n')
     return env_path
 
 
@@ -424,12 +422,19 @@ def migrate(commit):
     import secrets
     tx_id = secrets.token_hex(8)
     tx_dir = d.RUN / 'migrate-tx'
+    if tx_dir.is_symlink():
+        raise ValueError('migrate-tx directory cannot be a symlink')
     tx_dir.mkdir(mode=0o700, exist_ok=True)
     os.chmod(tx_dir, 0o700)
     tx_path = tx_dir / f'{tx_id}.json'
+    if tx_path.is_symlink():
+        raise ValueError('migration tx file cannot be a symlink')
     container_name = f'dokimasia-migrate-{tx_id}'
     job_env_path = None
+    container_created = False
     lock_path = d.RUN / 'watch.lock'
+    if lock_path.is_symlink():
+        raise ValueError('watch.lock cannot be a symlink')
     if not lock_path.exists():
         lock_path.touch(mode=0o600)
 
@@ -463,10 +468,20 @@ def migrate(commit):
             job_env_path = _stage_job_owner_env(d.RUN, tx_id)
             db_net = _db_network_for_postgres()
 
+            # Ensure non-root container UID matches ownership of 0700/0600 migrate-tx and watch.lock.
+            uid, gid = os.getuid(), os.getgid()
+            user_args: list[str] = []
+            if uid == 0:
+                for p in (tx_dir, tx_path, lock_path):
+                    os.chown(p, 10001, 10001)
+            else:
+                user_args = ['--user', f'{uid}:{gid}']
+
             d.command(
                 'docker', 'create',
                 '--rm',
                 '--name', container_name,
+                *user_args,
                 '--read-only',
                 '--cap-drop', 'ALL',
                 '--security-opt', 'no-new-privileges:true',
@@ -481,10 +496,18 @@ def migrate(commit):
                 '--watch-lock', '/run/dokimasia/watch.lock',
                 timeout=30,
             )
+            container_created = True
         # watch.lock is released here so the detached socketless container is the sole lock owner.
         result = d.command('docker', 'start', '-a', container_name, timeout=120)
         print(result.strip())
     finally:
+        if container_created:
+            try:
+                # Non-force `docker rm` cleans up any unstarted/exited container (and its env)
+                # while never killing an actively running detached migration after client timeout.
+                d.command('docker', 'rm', container_name, timeout=15)
+            except Exception:
+                pass
         if job_env_path is not None and job_env_path.exists():
             try:
                 job_env_path.unlink()

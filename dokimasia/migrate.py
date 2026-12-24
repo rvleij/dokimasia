@@ -655,14 +655,12 @@ def _atomic_write_json(path: pathlib.Path, payload: dict) -> None:
     fd = os.open(tmp, flags, 0o600)
     try:
         os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps(payload, indent=2, sort_keys=True, default=str) + "\n")
+        fh = os.fdopen(fd, "w", encoding="utf-8")
     except Exception:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        os.close(fd)
         raise
+    with fh:
+        fh.write(json.dumps(payload, indent=2, sort_keys=True, default=str) + "\n")
     os.replace(tmp, path)
 
 

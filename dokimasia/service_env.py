@@ -422,7 +422,7 @@ def main() -> None:
     if args.check:
         try:
             validate_rendered(args.config_dir, json.load(sys.stdin))
-        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
             parser.error("Preflight failed. Re-run preparation and check credentials, principal mapping, overrides and host IP in docs/updating.md.")
         print("Service environment and Compose access checks passed.")
         return

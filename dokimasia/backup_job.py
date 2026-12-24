@@ -100,14 +100,12 @@ def _write_private_text(path: Path, text: str) -> None:
     fd = os.open(tmp, flags, 0o600)
     try:
         os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
+        fh = os.fdopen(fd, "w", encoding="utf-8")
     except Exception:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        os.close(fd)
         raise
+    with fh:
+        fh.write(text)
     os.replace(tmp, path)
 
 
@@ -331,9 +329,13 @@ def quarantine_legacy_backups(legacy_dir: Path, quarantine_dir: Path) -> dict:
             skipped.append(item.name)
             continue
         dest = quarantine_dir / item.name
+        if dest.is_symlink():
+            raise BackupError(f"quarantine destination must not be a symlink: {dest}")
         if dest.exists():
             stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
             dest = quarantine_dir / f"{stamp}-{item.name}"
+            if dest.is_symlink():
+                raise BackupError(f"quarantine destination must not be a symlink: {dest}")
         shutil.move(str(item), str(dest))
         if os.name == "posix":
             os.chmod(dest, 0o600)

@@ -33,7 +33,7 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 # hadolint ignore=DL3008
 RUN apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends && \
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libpq5 && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libpq5 postgresql-client-17 && \
     rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /wheels /tmp/wheels

@@ -63,9 +63,39 @@ class BackupRetentionAndQuarantineUnitTests(unittest.TestCase):
             )
 
 
+def _native_pg17_tool(name: str) -> str | None:
+    path = shutil.which(name)
+    if not path:
+        return None
+    import subprocess
+    try:
+        out = subprocess.check_output([path, "--version"], text=True, timeout=5)
+    except Exception:
+        return None
+    return path if " 17." in out or " 18." in out else None
+
+
+def _make_docker_pg17_wrapper(wrapper_dir: Path, tool: str, *, sock: str, mount_dir: Path) -> str:
+    img = os.environ.get(
+        "DOKIMASIA_TEST_PG_IMAGE",
+        "pgvector/pgvector:0.8.7-pg17-trixie@sha256:89947206f52eac3a9df9b663df7e76987cbdc623be6576b3a524953d568700d7",
+    )
+    script = wrapper_dir / f"wrap-{tool}.sh"
+    script.write_text(
+        "#!/bin/sh\n"
+        f'exec docker run --rm --network none --user "{os.getuid()}:{os.getgid()}" '
+        "-e PGHOST -e PGPORT -e PGDATABASE -e PGUSER -e PGPASSWORD -e PGOPTIONS "
+        f'-v "{sock}:{sock}" -v "{mount_dir}:{mount_dir}" '
+        f'"{img}" "{tool}" "$@"\n',
+        encoding="utf-8",
+    )
+    os.chmod(script, 0o700)
+    return str(script)
+
+
 @unittest.skipUnless(
-    SOCKET and shutil.which("pg_dump") and shutil.which("pg_restore"),
-    "PostgreSQL test server + pg_dump/pg_restore required",
+    SOCKET and ((_native_pg17_tool("pg_dump") and _native_pg17_tool("pg_restore")) or shutil.which("docker")),
+    "PostgreSQL test server + PG17 pg_dump/pg_restore or Docker required",
 )
 class BackupAndThreeStepRestorePGTests(DecisionFixture, unittest.TestCase):
     def test_bypassrls_backup_and_full_three_step_restore_with_two_mailboxes(self):
@@ -117,19 +147,20 @@ class BackupAndThreeStepRestorePGTests(DecisionFixture, unittest.TestCase):
                         (mb, idx, mid),
                     )
                     cur.execute(
-                        "INSERT INTO dokimasia.msg(mid, sender, date_ts) VALUES (%s, 'vendor@partner.test', 1790000000) "
+                        "INSERT INTO dokimasia.msg(mid, sent_at, from_addr, from_dom) "
+                        "VALUES (%s, now(), 'vendor@partner.test', 'partner.test') "
                         "ON CONFLICT (mid) DO NOTHING",
                         (mid,),
                     )
                     cur.execute(
-                        "INSERT INTO dokimasia.msg_copy(mailbox, mid, folder, uidvalidity, uid) "
-                        "VALUES (%s, %s, 'INBOX', 1, %s)",
-                        (mb, mid, idx),
+                        "INSERT INTO dokimasia.msg_copy(mailbox, folder, uid, uidvalidity, mid, folder_class, direction) "
+                        "VALUES (%s, 'INBOX', %s, 1, %s, 'inbox', 'i')",
+                        (mb, idx, mid),
                     )
                     cur.execute(
-                        "INSERT INTO dokimasia.payment_anchors(mailbox, from_addr, from_domain, iban, iban_hash, source, verified) "
-                        "VALUES (%s, 'vendor@partner.test', 'partner.test', %s, %s, 'manual', true)",
-                        (mb, f"NL91ABNA041716430{idx}", sha256(f"iban-{idx}".encode()).hexdigest()),
+                        "INSERT INTO dokimasia.payment_anchors(mailbox, from_addr, iban, verified_by, source_message_id, verified_at) "
+                        "VALUES (%s, 'vendor@partner.test', %s, 'manual', %s, 1790000000.0)",
+                        (mb, f"NL91ABNA041716430{idx}", mid),
                     )
                     dec_id = profile_actions.intake(
                         cur, mailbox=mb, uv=1, uid=idx, ident=None,
@@ -160,10 +191,18 @@ class BackupAndThreeStepRestorePGTests(DecisionFixture, unittest.TestCase):
             )
 
             with tempfile.TemporaryDirectory() as td:
-                bdir = Path(td) / "admin-backups"
+                td_path = Path(td)
+                bdir = td_path / "admin-backups"
+                pg_dump_bin = _native_pg17_tool("pg_dump") or _make_docker_pg17_wrapper(
+                    td_path, "pg_dump", sock=sock, mount_dir=td_path,
+                )
+                pg_restore_bin = _native_pg17_tool("pg_restore") or _make_docker_pg17_wrapper(
+                    td_path, "pg_restore", sock=sock, mount_dir=td_path,
+                )
                 # 1. Dump strictly as dokimasia_backup (BYPASSRLS, NOSUPERUSER) -> must include RLS decision rows!
                 b_res = backup_job.create_backup(
-                    bdir, dsn=backup_dsn, from_version="2026.12.19.1", to_version="2026.12.20", target_sha="abcdef123456",
+                    bdir, dsn=backup_dsn, from_version="2026.12.19.1", to_version="2026.12.20",
+                    target_sha="abcdef123456", pg_dump_bin=pg_dump_bin,
                 )
                 self.assertTrue(b_res["ok"])
                 dump_path = Path(b_res["dump_path"])
@@ -186,6 +225,7 @@ class BackupAndThreeStepRestorePGTests(DecisionFixture, unittest.TestCase):
                     dump_path,
                     target_owner_dsn=admin_dst_dsn,
                     role_passwords=role_pws,
+                    pg_restore_bin=pg_restore_bin,
                 )
                 self.assertTrue(r_res["ok"])
 
@@ -193,19 +233,46 @@ class BackupAndThreeStepRestorePGTests(DecisionFixture, unittest.TestCase):
                 with closing(psycopg2.connect(admin_dst_dsn, options="-c search_path=dokimasia,public")) as dconn:
                     with dconn.cursor() as dcur:
                         self.assertEqual(verify_migrations(dcur), [])
-                        for tbl in (
-                            "decision",
-                            "mail",
-                            "msg_copy",
-                            "payment_anchors",
-                            "profile_action_outbox",
-                        ):
+                        expected_counts = {
+                            "decision": [(ALICE_MB, 1), (BOB_MB, 1)],
+                            "mail": [(ALICE_MB, 1), (BOB_MB, 1)],
+                            "msg_copy": [(ALICE_MB, 1), (BOB_MB, 1)],
+                            "payment_anchors": [(ALICE_MB, 1), (BOB_MB, 1)],
+                            "profile_action_outbox": [(ALICE_MB, 2), (BOB_MB, 2)],
+                        }
+                        for tbl, expected in expected_counts.items():
                             dcur.execute(f"SELECT mailbox, count(*) FROM dokimasia.{tbl} GROUP BY mailbox ORDER BY mailbox")
-                            self.assertEqual(dcur.fetchall(), [(ALICE_MB, 1), (BOB_MB, 1)], f"mismatch in {tbl}")
+                            self.assertEqual(dcur.fetchall(), expected, f"mismatch in {tbl}")
                         dcur.execute("SELECT count(*) FROM dokimasia.profile_action_receipt")
                         self.assertEqual(dcur.fetchone()[0], 2)
 
-                # 4. Verify post-restore least-privilege denials hold on the restored database!
+                # 4. Verify post-restore least-privilege logins, Portal views/RPCs, and monitor denials!
+                v_logins = migrate.verify_role_logins(admin_dst_dsn, role_passwords=role_pws)
+                self.assertTrue(v_logins["ok"], v_logins)
+
+                cards_dst_dsn = service_env.build_pg_uri(
+                    user="dokimasia_cards", password=role_pws["dokimasia_cards"],
+                    host=sock, port="5432", dbname=restore_db,
+                )
+                with closing(psycopg2.connect(cards_dst_dsn)) as cconn:
+                    with cconn, cconn.cursor() as ccur:
+                        for view_name in (
+                            "mailbox_action_status",
+                            "mailbox_recovery_state",
+                            "portal_mail_stream",
+                            "decision_open_queue",
+                            "portal_uncertain_actions",
+                            "monitor_migration_ledger",
+                        ):
+                            ccur.execute(f"SELECT count(*) FROM dokimasia.{view_name}")
+                            ccur.fetchone()
+                        ccur.execute(
+                            "SELECT dokimasia.set_mailbox_write_pause(%s, true, 'restore-test', 'verify', false, NULL, NULL, NULL)",
+                            (ALICE_MB,),
+                        )
+                        rpc_res = ccur.fetchone()[0]
+                        self.assertEqual(rpc_res["status"], "paused")
+
                 mon_dst_dsn = service_env.build_pg_uri(
                     user="dokimasia_monitor", password=role_pws["dokimasia_monitor"],
                     host=sock, port="5432", dbname=restore_db,
