@@ -347,8 +347,15 @@ def normalize_display_name(name: str) -> str:
     return norm
 
 
+MATURE_COLD_INBOUND_MIN_THREADS = 2
+VALID_RELATIONSHIP_ORIGINS = frozenset({"unknown", "user_initiated", "cold_inbound"})
+VALID_PRETEXT_FLAGS = frozenset({"claimed_prior_encounter", "cold_personal_intro"})
+
+
 def compute_maturity_tier(*, in_n: int, out_n: int, first_seen=None,
-                          last_seen=None, now=None) -> str:
+                          last_seen=None, now=None,
+                          relationship_origin: str = "unknown",
+                          distinct_threads_n: int | None = None) -> str:
     """Classify a per-mailbox contact relationship into a discrete maturity tier."""
     in_cnt = int(in_n or 0)
     out_cnt = int(out_n or 0)
@@ -366,6 +373,13 @@ def compute_maturity_tier(*, in_n: int, out_n: int, first_seen=None,
             and first_dt is not None
             and (now_dt - first_dt).days >= MATURE_TWO_WAY_DAYS
         ):
+            origin_norm = str(relationship_origin or "unknown").strip().lower()
+            if (
+                origin_norm == "cold_inbound"
+                and distinct_threads_n is not None
+                and int(distinct_threads_n) < MATURE_COLD_INBOUND_MIN_THREADS
+            ):
+                return "fresh_two_way"
             return "mature_two_way"
         return "fresh_two_way"
     return "inbound_only"
@@ -653,6 +667,8 @@ def lookup_identity_context(
     }
     default: dict[str, Any] = {
         "maturity_tier": "cold",
+        "relationship_origin": "unknown",
+        "distinct_threads_n": 0,
         "display_name_norm": dn_norm,
         "sender_display_name_norm": "",
         "sender_in_junk": 0,
@@ -674,19 +690,42 @@ def lookup_identity_context(
 
             tier = "cold"
             sender_dn_norm = ""
+            rel_origin = "unknown"
+            distinct_threads_n = 0
             if addr_norm:
-                cur.execute(
-                    """SELECT maturity_tier, COALESCE(display_name_norm, '')
-                    FROM dokimasia.contact_identity_graph
-                    WHERE mailbox = %s AND addr = %s""",
-                    (mb, addr_norm),
-                )
+                has_origin = _table_has_column(cur, "dokimasia.contact_identity_graph", "relationship_origin")
+                if has_origin:
+                    cur.execute(
+                        """SELECT maturity_tier, COALESCE(display_name_norm, ''),
+                                  COALESCE(relationship_origin, 'unknown'),
+                                  COALESCE(distinct_threads_n, 0)
+                        FROM dokimasia.contact_identity_graph
+                        WHERE mailbox = %s AND addr = %s""",
+                        (mb, addr_norm),
+                    )
+                else:
+                    cur.execute(
+                        """SELECT maturity_tier, COALESCE(display_name_norm, '')
+                        FROM dokimasia.contact_identity_graph
+                        WHERE mailbox = %s AND addr = %s""",
+                        (mb, addr_norm),
+                    )
                 row = cur.fetchone()
                 if row:
                     rvals = _row_values(row)
                     tier = str(rvals[0] or "cold")
                     if len(rvals) > 1:
                         sender_dn_norm = str(rvals[1] or "").strip().lower()
+                    if has_origin and len(rvals) >= 4:
+                        cand_origin = str(rvals[2] or "unknown").strip().lower()
+                        rel_origin = cand_origin if cand_origin in VALID_RELATIONSHIP_ORIGINS else "unknown"
+                        distinct_threads_n = max(0, int(rvals[3] or 0))
+                        if (
+                            tier == "mature_two_way"
+                            and rel_origin == "cold_inbound"
+                            and distinct_threads_n < MATURE_COLD_INBOUND_MIN_THREADS
+                        ):
+                            tier = "fresh_two_way"
 
             collisions: list[dict[str, Any]] = []
             if dn_norm:
@@ -801,6 +840,8 @@ def lookup_identity_context(
 
             return {
                 "maturity_tier": tier,
+                "relationship_origin": rel_origin,
+                "distinct_threads_n": distinct_threads_n,
                 "display_name_norm": dn_norm,
                 "sender_display_name_norm": sender_dn_norm,
                 "sender_in_junk": sender_in_junk,
@@ -1907,6 +1948,7 @@ def evaluate_thread_pivot(
         "thread_root_mid": root_mid,
         "initiated_by": "unknown",
         "prior_turn_count": 0,
+        "origin_pretext_flags": [],
         "cc_drop": False,
         "dropped_cc": [],
         "partial_cc_drop": False,
@@ -1932,15 +1974,35 @@ def evaluate_thread_pivot(
             if not _row_values(cur.fetchone())[0]:
                 return default
 
-            has_v2 = _table_has_column(cur, "dokimasia.thread_state", "had_external_links")
-            cols_sql = (
-                "thread_root_mid, initiated_by, participants, cc_addrs, "
-                "reply_to_domains, last_asks, turn_count, last_turn_at, "
-                "had_external_links, had_attachments, last_cc_addrs, prior_turn_gap_s"
-                if has_v2 else
-                "thread_root_mid, initiated_by, participants, cc_addrs, "
-                "reply_to_domains, last_asks, turn_count, last_turn_at"
+            cur.execute(
+                """SELECT COALESCE(BOOL_OR(attname = 'had_external_links'), FALSE),
+                          COALESCE(BOOL_OR(attname = 'origin_pretext_flags'), FALSE)
+                   FROM pg_catalog.pg_attribute
+                   WHERE attrelid = to_regclass('dokimasia.thread_state')
+                     AND attname IN ('had_external_links', 'origin_pretext_flags')
+                     AND NOT attisdropped"""
             )
+            col_flags = _row_values(cur.fetchone() or (False, False))
+            has_v2 = bool(col_flags[0]) if len(col_flags) >= 1 else False
+            has_pretext = bool(col_flags[1]) if len(col_flags) >= 2 else False
+            if has_v2 and has_pretext:
+                cols_sql = (
+                    "thread_root_mid, initiated_by, participants, cc_addrs, "
+                    "reply_to_domains, last_asks, turn_count, last_turn_at, "
+                    "had_external_links, had_attachments, last_cc_addrs, prior_turn_gap_s, "
+                    "origin_pretext_flags"
+                )
+            elif has_v2:
+                cols_sql = (
+                    "thread_root_mid, initiated_by, participants, cc_addrs, "
+                    "reply_to_domains, last_asks, turn_count, last_turn_at, "
+                    "had_external_links, had_attachments, last_cc_addrs, prior_turn_gap_s"
+                )
+            else:
+                cols_sql = (
+                    "thread_root_mid, initiated_by, participants, cc_addrs, "
+                    "reply_to_domains, last_asks, turn_count, last_turn_at"
+                )
 
             row = None
             if root_mid:
@@ -1977,6 +2039,15 @@ def evaluate_thread_pivot(
                 prior_had_links = prior_had_attaches = False
                 prior_last_cc_raw = ()
                 prior_turn_gap_s = None
+            origin_pretext_flags = (
+                sorted({
+                    str(fl).strip().lower()
+                    for fl in (vals[12] or ())
+                    if str(fl or "").strip().lower() in VALID_PRETEXT_FLAGS
+                })
+                if (has_v2 and has_pretext and len(vals) >= 13)
+                else []
+            )
 
             prior_participants = [
                 str(p).strip().lower() for p in (prior_participants_raw or ()) if p and str(p).strip()
@@ -2101,6 +2172,7 @@ def evaluate_thread_pivot(
                 "thread_root_mid": str(found_root),
                 "initiated_by": str(initiated_by or "unknown"),
                 "prior_turn_count": turns_n,
+                "origin_pretext_flags": origin_pretext_flags,
                 "cc_drop": cc_drop,
                 "dropped_cc": dropped_cc,
                 "partial_cc_drop": partial_cc_drop,
@@ -2136,6 +2208,7 @@ def record_thread_turn(
     initiated_by: str = "external",
     has_external_links: bool = False,
     has_attachments: bool = False,
+    origin_pretext_flags: Iterable[str] | None = None,
 ) -> None:
     """Fail-open upsert of a conversation turn into dokimasia.thread_state."""
     mb = (mailbox or "").strip().lower()
@@ -2156,6 +2229,11 @@ def record_thread_turn(
         [str(k).strip().lower() for k, v in sorted(asks_for.items()) if v and str(k).strip()]
         if isinstance(asks_for, dict) else []
     )
+    pretext_in = sorted({
+        str(fl).strip().lower()
+        for fl in (origin_pretext_flags or ())
+        if str(fl or "").strip().lower() in VALID_PRETEXT_FLAGS
+    })
     has_ext = bool(has_external_links)
     has_att = bool(has_attachments)
 
@@ -2165,7 +2243,17 @@ def record_thread_turn(
             if not _row_values(cur.fetchone())[0]:
                 return
 
-            has_v2 = _table_has_column(cur, "dokimasia.thread_state", "had_external_links")
+            cur.execute(
+                """SELECT COALESCE(BOOL_OR(attname = 'had_external_links'), FALSE),
+                          COALESCE(BOOL_OR(attname = 'origin_pretext_flags'), FALSE)
+                   FROM pg_catalog.pg_attribute
+                   WHERE attrelid = to_regclass('dokimasia.thread_state')
+                     AND attname IN ('had_external_links', 'origin_pretext_flags')
+                     AND NOT attisdropped"""
+            )
+            col_flags = _row_values(cur.fetchone() or (False, False))
+            has_v2 = bool(col_flags[0]) if len(col_flags) >= 1 else False
+            has_pretext = bool(col_flags[1]) if len(col_flags) >= 2 else False
             if has_v2:
                 cur.execute(
                     """SELECT subject_key, initiated_by, participants, cc_addrs,
@@ -2184,6 +2272,7 @@ def record_thread_turn(
                     (mb, root_mid),
                 )
             existing = cur.fetchone()
+            is_new_thread = existing is None
             if existing:
                 vals = _row_values(existing)
                 (
@@ -2243,7 +2332,28 @@ def record_thread_turn(
                         ),
                     )
             else:
-                if has_v2:
+                if has_v2 and has_pretext:
+                    cur.execute(
+                        """INSERT INTO dokimasia.thread_state
+                               (mailbox, thread_root_mid, subject_key, initiated_by,
+                                participants, cc_addrs, reply_to_domains, last_asks,
+                                turn_count, had_external_links, had_attachments,
+                                last_cc_addrs, prior_turn_gap_s, origin_pretext_flags,
+                                last_turn_at, updated_at)
+                           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 1, %s, %s, %s, NULL, %s, now(), now())""",
+                        (
+                            mb, root_mid, sk, init_val,
+                            _merge_bounded((), part_in),
+                            cc_clean,
+                            _merge_bounded((), rt_in),
+                            _merge_bounded((), asks_in),
+                            has_ext,
+                            has_att,
+                            cc_clean,
+                            pretext_in,
+                        ),
+                    )
+                elif has_v2:
                     cur.execute(
                         """INSERT INTO dokimasia.thread_state
                                (mailbox, thread_root_mid, subject_key, initiated_by,
@@ -2275,6 +2385,37 @@ def record_thread_turn(
                             cc_clean,
                             _merge_bounded((), rt_in),
                             _merge_bounded((), asks_in),
+                        ),
+                    )
+
+            if is_new_thread and addr_norm and "@" in addr_norm and addr_norm != mb:
+                if _table_has_column(cur, "dokimasia.contact_identity_graph", "relationship_origin"):
+                    inferred_origin = (
+                        "user_initiated" if init_val == "user_sent"
+                        else "cold_inbound" if init_val == "external"
+                        else "unknown"
+                    )
+                    reg_dom = _reg_domain(addr_norm.rsplit("@", 1)[-1])
+                    cur.execute(
+                        """INSERT INTO dokimasia.contact_identity_graph
+                               (mailbox, addr, registrable_domain, in_n, out_n,
+                                first_seen, last_seen, maturity_tier,
+                                relationship_origin, distinct_threads_n, updated_at)
+                           VALUES (%s, %s, %s, %s, %s, now(), now(), %s, %s, 1, now())
+                           ON CONFLICT (mailbox, addr) DO UPDATE SET
+                               relationship_origin = CASE
+                                   WHEN dokimasia.contact_identity_graph.relationship_origin <> 'unknown'
+                                   THEN dokimasia.contact_identity_graph.relationship_origin
+                                   ELSE EXCLUDED.relationship_origin
+                               END,
+                               distinct_threads_n = dokimasia.contact_identity_graph.distinct_threads_n + 1,
+                               updated_at = now()""",
+                        (
+                            mb, addr_norm, reg_dom,
+                            0 if init_val == "user_sent" else 1,
+                            1 if init_val == "user_sent" else 0,
+                            "fresh_two_way" if init_val == "user_sent" else "inbound_only",
+                            inferred_origin,
                         ),
                     )
             _safe_commit(store.db)
@@ -2360,6 +2501,56 @@ def refresh_contact_identity_graph(conn, *, mailbox: str | None = None) -> dict[
                     dom_norm = str(m_dom or "").strip().lower()
                     mail_meta[(str(m_mb), str(m_addr))] = (dn_norm, dom_norm)
 
+            has_origin_cols = _table_has_column(cur, "dokimasia.contact_identity_graph", "relationship_origin")
+            thread_stats: dict[tuple[str, str], tuple[int, str]] = {}
+            existing_origins: dict[tuple[str, str], tuple[str, int]] = {}
+            if has_origin_cols:
+                cur.execute("SELECT to_regclass('dokimasia.thread_state') IS NOT NULL")
+                if _row_values(cur.fetchone())[0]:
+                    if mb_filter:
+                        cur.execute(
+                            """SELECT lower(btrim(ts.mailbox)), lower(btrim(p.addr)),
+                                      count(DISTINCT ts.thread_root_mid)::int,
+                                      (array_agg(ts.initiated_by ORDER BY ts.last_turn_at ASC, ts.thread_root_mid ASC))[1]
+                                 FROM dokimasia.thread_state ts
+                                 CROSS JOIN LATERAL unnest(ts.participants) AS p(addr)
+                                WHERE lower(btrim(ts.mailbox)) = %s
+                                  AND p.addr IS NOT NULL AND btrim(p.addr) <> ''
+                                GROUP BY lower(btrim(ts.mailbox)), lower(btrim(p.addr))""",
+                            (mb_filter,),
+                        )
+                    else:
+                        cur.execute(
+                            """SELECT lower(btrim(ts.mailbox)), lower(btrim(p.addr)),
+                                      count(DISTINCT ts.thread_root_mid)::int,
+                                      (array_agg(ts.initiated_by ORDER BY ts.last_turn_at ASC, ts.thread_root_mid ASC))[1]
+                                 FROM dokimasia.thread_state ts
+                                 CROSS JOIN LATERAL unnest(ts.participants) AS p(addr)
+                                WHERE p.addr IS NOT NULL AND btrim(p.addr) <> ''
+                                GROUP BY lower(btrim(ts.mailbox)), lower(btrim(p.addr))"""
+                        )
+                    for trow in cur.fetchall():
+                        t_mb, t_addr, t_cnt, t_init = _row_values(trow)
+                        thread_stats[(str(t_mb), str(t_addr))] = (int(t_cnt or 0), str(t_init or "unknown"))
+
+                if mb_filter:
+                    cur.execute(
+                        """SELECT mailbox, addr, COALESCE(relationship_origin, 'unknown'),
+                                  COALESCE(distinct_threads_n, 0)
+                           FROM dokimasia.contact_identity_graph
+                           WHERE mailbox = %s""",
+                        (mb_filter,),
+                    )
+                else:
+                    cur.execute(
+                        """SELECT mailbox, addr, COALESCE(relationship_origin, 'unknown'),
+                                  COALESCE(distinct_threads_n, 0)
+                           FROM dokimasia.contact_identity_graph"""
+                    )
+                for erow in cur.fetchall():
+                    e_mb, e_addr, e_orig, e_thr = _row_values(erow)
+                    existing_origins[(str(e_mb), str(e_addr))] = (str(e_orig or "unknown"), int(e_thr or 0))
+
             if mb_filter:
                 cur.execute(
                     """SELECT lower(btrim(mailbox)), lower(btrim(addr)), dom,
@@ -2393,39 +2584,100 @@ def refresh_contact_identity_graph(conn, *, mailbox: str | None = None) -> dict[
                     continue
                 dn_norm, mail_dom = mail_meta.get((mb_val, addr_val), ("", ""))
                 reg_dom = _reg_domain(mail_dom or str(c_dom or "") or addr_val)
-                tier = compute_maturity_tier(
-                    in_n=int(in_n or 0),
-                    out_n=int(out_n or 0),
-                    first_seen=first_seen,
-                    last_seen=last_seen,
-                    now=now,
-                )
-                cur.execute(
-                    """INSERT INTO dokimasia.contact_identity_graph
-                           (mailbox, addr, display_name_norm, registrable_domain,
-                            in_n, out_n, first_seen, last_seen, maturity_tier, updated_at)
-                       VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, now())
-                       ON CONFLICT (mailbox, addr) DO UPDATE SET
-                           display_name_norm = CASE
-                               WHEN EXCLUDED.display_name_norm <> '' THEN EXCLUDED.display_name_norm
-                               ELSE dokimasia.contact_identity_graph.display_name_norm
-                           END,
-                           registrable_domain = CASE
-                               WHEN EXCLUDED.registrable_domain <> '' THEN EXCLUDED.registrable_domain
-                               ELSE dokimasia.contact_identity_graph.registrable_domain
-                           END,
-                           in_n = EXCLUDED.in_n,
-                           out_n = EXCLUDED.out_n,
-                           first_seen = EXCLUDED.first_seen,
-                           last_seen = EXCLUDED.last_seen,
-                           maturity_tier = EXCLUDED.maturity_tier,
-                           updated_at = now()""",
-                    (
-                        mb_val, addr_val, dn_norm, reg_dom,
-                        int(in_n or 0), int(out_n or 0),
-                        first_seen, last_seen, tier,
-                    ),
-                )
+                if has_origin_cols:
+                    prev_origin, prev_thr = existing_origins.get((mb_val, addr_val), ("unknown", 0))
+                    ts_cnt, ts_init = thread_stats.get((mb_val, addr_val), (0, "unknown"))
+                    eff_threads = max(prev_thr, ts_cnt)
+                    if prev_origin in ("user_initiated", "cold_inbound"):
+                        eff_origin = prev_origin
+                    elif ts_init == "user_sent":
+                        eff_origin = "user_initiated"
+                    elif ts_init == "external":
+                        eff_origin = "cold_inbound"
+                    elif int(out_n or 0) > 0 and int(in_n or 0) == 0:
+                        eff_origin = "user_initiated"
+                    else:
+                        eff_origin = "unknown"
+                    tier = compute_maturity_tier(
+                        in_n=int(in_n or 0),
+                        out_n=int(out_n or 0),
+                        first_seen=first_seen,
+                        last_seen=last_seen,
+                        now=now,
+                        relationship_origin=eff_origin,
+                        distinct_threads_n=eff_threads,
+                    )
+                    cur.execute(
+                        """INSERT INTO dokimasia.contact_identity_graph
+                               (mailbox, addr, display_name_norm, registrable_domain,
+                                in_n, out_n, first_seen, last_seen, maturity_tier,
+                                relationship_origin, distinct_threads_n, updated_at)
+                           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now())
+                           ON CONFLICT (mailbox, addr) DO UPDATE SET
+                               display_name_norm = CASE
+                                   WHEN EXCLUDED.display_name_norm <> '' THEN EXCLUDED.display_name_norm
+                                   ELSE dokimasia.contact_identity_graph.display_name_norm
+                               END,
+                               registrable_domain = CASE
+                                   WHEN EXCLUDED.registrable_domain <> '' THEN EXCLUDED.registrable_domain
+                                   ELSE dokimasia.contact_identity_graph.registrable_domain
+                               END,
+                               in_n = EXCLUDED.in_n,
+                               out_n = EXCLUDED.out_n,
+                               first_seen = EXCLUDED.first_seen,
+                               last_seen = EXCLUDED.last_seen,
+                               maturity_tier = EXCLUDED.maturity_tier,
+                               relationship_origin = CASE
+                                   WHEN dokimasia.contact_identity_graph.relationship_origin <> 'unknown'
+                                   THEN dokimasia.contact_identity_graph.relationship_origin
+                                   ELSE EXCLUDED.relationship_origin
+                               END,
+                               distinct_threads_n = GREATEST(
+                                   dokimasia.contact_identity_graph.distinct_threads_n,
+                                   EXCLUDED.distinct_threads_n
+                               ),
+                               updated_at = now()""",
+                        (
+                            mb_val, addr_val, dn_norm, reg_dom,
+                            int(in_n or 0), int(out_n or 0),
+                            first_seen, last_seen, tier,
+                            eff_origin, eff_threads,
+                        ),
+                    )
+                else:
+                    tier = compute_maturity_tier(
+                        in_n=int(in_n or 0),
+                        out_n=int(out_n or 0),
+                        first_seen=first_seen,
+                        last_seen=last_seen,
+                        now=now,
+                    )
+                    cur.execute(
+                        """INSERT INTO dokimasia.contact_identity_graph
+                               (mailbox, addr, display_name_norm, registrable_domain,
+                                in_n, out_n, first_seen, last_seen, maturity_tier, updated_at)
+                           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, now())
+                           ON CONFLICT (mailbox, addr) DO UPDATE SET
+                               display_name_norm = CASE
+                                   WHEN EXCLUDED.display_name_norm <> '' THEN EXCLUDED.display_name_norm
+                                   ELSE dokimasia.contact_identity_graph.display_name_norm
+                               END,
+                               registrable_domain = CASE
+                                   WHEN EXCLUDED.registrable_domain <> '' THEN EXCLUDED.registrable_domain
+                                   ELSE dokimasia.contact_identity_graph.registrable_domain
+                               END,
+                               in_n = EXCLUDED.in_n,
+                               out_n = EXCLUDED.out_n,
+                               first_seen = EXCLUDED.first_seen,
+                               last_seen = EXCLUDED.last_seen,
+                               maturity_tier = EXCLUDED.maturity_tier,
+                               updated_at = now()""",
+                        (
+                            mb_val, addr_val, dn_norm, reg_dom,
+                            int(in_n or 0), int(out_n or 0),
+                            first_seen, last_seen, tier,
+                        ),
+                    )
                 updated += 1
                 seen_mailboxes.add(mb_val)
 
@@ -2490,43 +2742,88 @@ def record_outbound_contacts(
             else:
                 return 0
 
+            has_origin_cols = _table_has_column(cur, table, "relationship_origin")
             tier_init = compute_maturity_tier(
                 in_n=0, out_n=1, first_seen=sent_dt, last_seen=sent_dt, now=ref_now,
+                relationship_origin="user_initiated", distinct_threads_n=1,
             )
             for addr in clean_recips:
                 reg_dom = _reg_domain(addr.rsplit("@", 1)[-1])
-                cur.execute(
-                    f"""INSERT INTO {table} (
-                            mailbox, addr, registrable_domain,
-                            in_n, out_n, first_seen, last_seen, maturity_tier, updated_at
-                        ) VALUES (%s, %s, %s, 0, 1, %s, %s, %s, now())
-                        ON CONFLICT (mailbox, addr) DO UPDATE SET
-                            out_n = {table}.out_n + 1,
-                            first_seen = CASE
-                                WHEN {table}.first_seen IS NULL THEN EXCLUDED.first_seen
-                                ELSE LEAST({table}.first_seen, EXCLUDED.first_seen)
-                            END,
-                            last_seen = CASE
-                                WHEN {table}.last_seen IS NULL THEN EXCLUDED.last_seen
-                                ELSE GREATEST({table}.last_seen, EXCLUDED.last_seen)
-                            END,
-                            registrable_domain = CASE
-                                WHEN EXCLUDED.registrable_domain <> '' AND COALESCE({table}.registrable_domain, '') = ''
-                                THEN EXCLUDED.registrable_domain
-                                ELSE {table}.registrable_domain
-                            END,
-                            updated_at = now()
-                        RETURNING in_n, out_n, first_seen, last_seen, maturity_tier""",
-                    (mb, addr, reg_dom, sent_dt, sent_dt, tier_init),
-                )
-                r_in, r_out, r_first, r_last, r_tier = _row_values(cur.fetchone())
-                new_tier = compute_maturity_tier(
-                    in_n=int(r_in or 0),
-                    out_n=int(r_out or 0),
-                    first_seen=r_first,
-                    last_seen=r_last,
-                    now=ref_now,
-                )
+                if has_origin_cols:
+                    cur.execute(
+                        f"""INSERT INTO {table} (
+                                mailbox, addr, registrable_domain,
+                                in_n, out_n, first_seen, last_seen, maturity_tier,
+                                relationship_origin, distinct_threads_n, updated_at
+                            ) VALUES (%s, %s, %s, 0, 1, %s, %s, %s, 'user_initiated', 1, now())
+                            ON CONFLICT (mailbox, addr) DO UPDATE SET
+                                out_n = {table}.out_n + 1,
+                                first_seen = CASE
+                                    WHEN {table}.first_seen IS NULL THEN EXCLUDED.first_seen
+                                    ELSE LEAST({table}.first_seen, EXCLUDED.first_seen)
+                                END,
+                                last_seen = CASE
+                                    WHEN {table}.last_seen IS NULL THEN EXCLUDED.last_seen
+                                    ELSE GREATEST({table}.last_seen, EXCLUDED.last_seen)
+                                END,
+                                registrable_domain = CASE
+                                    WHEN EXCLUDED.registrable_domain <> '' AND COALESCE({table}.registrable_domain, '') = ''
+                                    THEN EXCLUDED.registrable_domain
+                                    ELSE {table}.registrable_domain
+                                END,
+                                relationship_origin = CASE
+                                    WHEN {table}.relationship_origin <> 'unknown' THEN {table}.relationship_origin
+                                    WHEN COALESCE({table}.in_n, 0) = 0 THEN 'user_initiated'
+                                    ELSE {table}.relationship_origin
+                                END,
+                                updated_at = now()
+                            RETURNING in_n, out_n, first_seen, last_seen, maturity_tier,
+                                      relationship_origin, distinct_threads_n""",
+                        (mb, addr, reg_dom, sent_dt, sent_dt, tier_init),
+                    )
+                    r_in, r_out, r_first, r_last, r_tier, r_orig, r_thr = _row_values(cur.fetchone())
+                    new_tier = compute_maturity_tier(
+                        in_n=int(r_in or 0),
+                        out_n=int(r_out or 0),
+                        first_seen=r_first,
+                        last_seen=r_last,
+                        now=ref_now,
+                        relationship_origin=str(r_orig or "unknown"),
+                        distinct_threads_n=int(r_thr or 0),
+                    )
+                else:
+                    cur.execute(
+                        f"""INSERT INTO {table} (
+                                mailbox, addr, registrable_domain,
+                                in_n, out_n, first_seen, last_seen, maturity_tier, updated_at
+                            ) VALUES (%s, %s, %s, 0, 1, %s, %s, %s, now())
+                            ON CONFLICT (mailbox, addr) DO UPDATE SET
+                                out_n = {table}.out_n + 1,
+                                first_seen = CASE
+                                    WHEN {table}.first_seen IS NULL THEN EXCLUDED.first_seen
+                                    ELSE LEAST({table}.first_seen, EXCLUDED.first_seen)
+                                END,
+                                last_seen = CASE
+                                    WHEN {table}.last_seen IS NULL THEN EXCLUDED.last_seen
+                                    ELSE GREATEST({table}.last_seen, EXCLUDED.last_seen)
+                                END,
+                                registrable_domain = CASE
+                                    WHEN EXCLUDED.registrable_domain <> '' AND COALESCE({table}.registrable_domain, '') = ''
+                                    THEN EXCLUDED.registrable_domain
+                                    ELSE {table}.registrable_domain
+                                END,
+                                updated_at = now()
+                            RETURNING in_n, out_n, first_seen, last_seen, maturity_tier""",
+                        (mb, addr, reg_dom, sent_dt, sent_dt, tier_init),
+                    )
+                    r_in, r_out, r_first, r_last, r_tier = _row_values(cur.fetchone())
+                    new_tier = compute_maturity_tier(
+                        in_n=int(r_in or 0),
+                        out_n=int(r_out or 0),
+                        first_seen=r_first,
+                        last_seen=r_last,
+                        now=ref_now,
+                    )
                 if new_tier != str(r_tier or ""):
                     cur.execute(
                         f"UPDATE {table} SET maturity_tier = %s WHERE mailbox = %s AND addr = %s",

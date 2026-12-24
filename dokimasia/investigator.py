@@ -370,6 +370,15 @@ def evaluate_doubt_gate(
 
     id_ctx = identity_ctx if isinstance(identity_ctx, dict) else {}
     maturity = str(id_ctx.get("maturity_tier") or "first_contact")
+    rel_origin = str(id_ctx.get("relationship_origin") or "unknown").strip().lower()
+    raw_distinct_threads = id_ctx.get("distinct_threads_n")
+    single_cold_thread = bool(
+        rel_origin == "cold_inbound"
+        and raw_distinct_threads is not None
+        and int(raw_distinct_threads or 0) < conversation.MATURE_COLD_INBOUND_MIN_THREADS
+    )
+    if maturity == "mature_two_way" and single_cold_thread:
+        maturity = "fresh_two_way"
     trusted_fresh_two_way = bool(human_trusted and maturity == "fresh_two_way")
 
     routine_payment = bool(sig.get("routine_payment") and level == 0)
@@ -394,7 +403,7 @@ def evaluate_doubt_gate(
         and sensitive_asks == ["third_party_referral"]
     )
 
-    mature = maturity == "mature_two_way"
+    mature = maturity == "mature_two_way" and not single_cold_thread
     if not sensitive_asks:
         if routine_service:
             trace.check("gate_non_mature_ask", "suppressed", "routine_paid_service")
@@ -667,7 +676,7 @@ class ToolBelt:
                 continue
             raw_excerpt = str(item.get("excerpt") or "")[:snippet_cap]
             raw_subject = str(item.get("subject") or "")[:160]
-            wrapped.append({
+            entry = {
                 "direction": str(item.get("direction") or "inbound"),
                 "folder": str(item.get("folder") or ""),
                 "date": str(item.get("date") or ""),
@@ -678,7 +687,10 @@ class ToolBelt:
                 "subject": self.wrap_untrusted(raw_subject) if raw_subject else "",
                 "message_id": str(item.get("message_id") or ""),
                 "excerpt": self.wrap_untrusted(raw_excerpt),
-            })
+            }
+            if item.get("is_thread_origin"):
+                entry["is_thread_origin"] = True
+            wrapped.append(entry)
         return wrapped
 
     def _enforce_size_cap(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -711,7 +723,14 @@ class ToolBelt:
                 if len(json.dumps(trimmed, ensure_ascii=False, default=str)) <= self.max_tool_chars:
                     return trimmed
             while len(trimmed["messages"]) > 1:
-                trimmed["messages"] = trimmed["messages"][:-1]
+                if (
+                    len(trimmed["messages"]) > 2
+                    and isinstance(trimmed["messages"][0], dict)
+                    and trimmed["messages"][0].get("is_thread_origin")
+                ):
+                    trimmed["messages"] = [trimmed["messages"][0], *trimmed["messages"][2:]]
+                else:
+                    trimmed["messages"] = trimmed["messages"][:-1]
                 trimmed["truncated"] = True
                 if len(json.dumps(trimmed, ensure_ascii=False, default=str)) <= self.max_tool_chars:
                     return trimmed
@@ -972,6 +991,8 @@ class ToolBelt:
                 )
                 out["contact_identity_graph"] = {
                     "maturity_tier": id_ctx.get("maturity_tier", "cold"),
+                    "relationship_origin": id_ctx.get("relationship_origin", "unknown"),
+                    "distinct_threads_n": int(id_ctx.get("distinct_threads_n") or 0),
                     "display_name_norm": id_ctx.get("display_name_norm", ""),
                     "display_name_collisions_n": len(id_ctx.get("display_name_collisions") or ()),
                     "personal_vendor_domains_n": len(id_ctx.get("personal_vendor_domains") or ()),
@@ -1078,17 +1099,31 @@ class ToolBelt:
                     cur.execute("SELECT to_regclass('dokimasia.thread_state') IS NOT NULL")
                     row_exists = cur.fetchone()
                     if row_exists and _row_values(row_exists)[0]:
-                        cur.execute(
-                            """SELECT initiated_by, participants, cc_addrs,
-                                      reply_to_domains, last_asks, turn_count
-                               FROM dokimasia.thread_state
-                               WHERE mailbox = %s AND thread_root_mid = %s""",
-                            (self.mailbox, root_mid),
+                        has_pretext = conversation._table_has_column(
+                            cur, "dokimasia.thread_state", "origin_pretext_flags"
                         )
+                        if has_pretext:
+                            cur.execute(
+                                """SELECT initiated_by, participants, cc_addrs,
+                                          reply_to_domains, last_asks, turn_count,
+                                          origin_pretext_flags
+                                   FROM dokimasia.thread_state
+                                   WHERE mailbox = %s AND thread_root_mid = %s""",
+                                (self.mailbox, root_mid),
+                            )
+                        else:
+                            cur.execute(
+                                """SELECT initiated_by, participants, cc_addrs,
+                                          reply_to_domains, last_asks, turn_count
+                                   FROM dokimasia.thread_state
+                                   WHERE mailbox = %s AND thread_root_mid = %s""",
+                                (self.mailbox, root_mid),
+                            )
                         trow = cur.fetchone()
                         if trow:
-                            init_by, parts, ccs, rt_doms, last_asks, turns = _row_values(trow)
-                            out["thread_state"] = {
+                            tvals = _row_values(trow)
+                            init_by, parts, ccs, rt_doms, last_asks, turns = tvals[:6]
+                            ts_out = {
                                 "initiated_by": str(init_by or "unknown"),
                                 "participants": list(parts or ())[:10],
                                 "cc_addrs": list(ccs or ())[:10],
@@ -1096,6 +1131,9 @@ class ToolBelt:
                                 "last_asks": list(last_asks or ())[:10],
                                 "turn_count": int(turns or 0),
                             }
+                            if has_pretext and len(tvals) >= 7:
+                                ts_out["origin_pretext_flags"] = list(tvals[6] or ())[:10]
+                            out["thread_state"] = ts_out
             except Exception:
                 _safe_rollback(getattr(self.store, "db", None))
 
@@ -2356,10 +2394,29 @@ def verify_evidence_contract(
         strong_iban_auth = bool(
             is_local_auth or (auth.get("dmarc") == "pass" and auth.get("dkim") == "pass")
         )
-        sent_proof_ctx = ev.get("sent_solicitation_proof") is True
+        sent_detail_ctx = ev.get("sent_solicitation_detail")
+        sent_proof_ctx = bool(
+            ev.get("sent_solicitation_proof") is True
+            and not (
+                isinstance(sent_detail_ctx, dict)
+                and sent_detail_ctx.get("user_initiated_thread") is False
+            )
+        )
+        cig_ev = (
+            (ev.get("baselines") or {}).get("contact_identity_graph")
+            if isinstance(ev.get("baselines"), dict)
+            else None
+        )
+        single_cold_thread_ev = bool(
+            isinstance(cig_ev, dict)
+            and str(cig_ev.get("relationship_origin") or "").strip().lower() == "cold_inbound"
+            and cig_ev.get("distinct_threads_n") is not None
+            and int(cig_ev.get("distinct_threads_n") or 0) < conversation.MATURE_COLD_INBOUND_MIN_THREADS
+        )
         rel_in, rel_out = flag_investigation._two_way_counts(relation)
         rel_junk = int((relation or {}).get("in_junk") or 0)
         two_way_contact = bool(rel_out >= 1 and rel_in >= 1 and rel_junk == 0)
+        freemail_two_way_ok = bool(two_way_contact and not single_cold_thread_ev)
         dom_est_days_ctx = _domain_relation_established_days(dom_rel)
         policy_preset, _ = _resolve_mailbox_profile(mailbox_profile)
         dom_out_n = int(dom_rel.get("out_n") or 0)
@@ -2386,7 +2443,7 @@ def verify_evidence_contract(
             and _valid_aged_domain_proof(*aged_entry) is not None
         )
         if is_freemail_or_shared:
-            context_corroborated = bool(sent_proof_ctx or two_way_contact)
+            context_corroborated = bool(sent_proof_ctx or freemail_two_way_ok)
         elif bool(sender_reg):
             context_corroborated = bool(sent_proof_ctx or two_way_contact or established_org or aged_business)
         else:
@@ -2453,8 +2510,15 @@ def verify_evidence_contract(
         return decision_result("keep_human", keep_level, "unverified_or_changed_iban", evidence_refs,
                                blocked_reasons=["unverified_or_changed_iban", *blockers])
 
-    # Contract 1: Verified Sent solicitation proof from Python IMAP tool.
-    sent_proof = ev.get("sent_solicitation_proof") is True
+    # Contract 1: Verified Sent origin solicitation proof from Python IMAP tool.
+    sent_detail = dict.get(ev, "sent_solicitation_detail")
+    sent_proof = bool(
+        ev.get("sent_solicitation_proof") is True
+        and not (
+            isinstance(sent_detail, dict)
+            and sent_detail.get("user_initiated_thread") is False
+        )
+    )
     sent_auth_ok = bool(
         (auth.get("dmarc") != "fail" and (auth.get("dkim") == "pass" or auth.get("dmarc") == "pass"))
         or is_local_auth
@@ -2972,6 +3036,13 @@ def build_investigator_initial_prompt(
         "attachments_count": len(attachments or ()),
         "queryable_domains": sorted(allowed_domains or set())[:20],
     }
+    if isinstance(identity_ctx, dict):
+        rel_orig = str(identity_ctx.get("relationship_origin") or "").strip().lower()
+        if rel_orig in ("user_initiated", "cold_inbound"):
+            meta_summary["relationship_origin"] = rel_orig
+        dist_thr = identity_ctx.get("distinct_threads_n")
+        if dist_thr is not None and int(dist_thr or 0) > 0:
+            meta_summary["distinct_threads_n"] = int(dist_thr)
     preset, role_desc = _resolve_mailbox_profile(mailbox_profile)
     clean_desc = (
         classify._sanitize_metadata_field(role_desc, config.MAX_ROLE_DESCRIPTION_CHARS)

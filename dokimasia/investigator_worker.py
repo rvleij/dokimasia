@@ -359,7 +359,7 @@ def build_job_payload(
         "rdap_young": bool(rdap_young),
         "brand_verified": bool(brand_verified),
         "bill_warning": bill_warning,
-        "refs": [str(r)[:200] for r in (refs or ())[:12]],
+        "refs": [str(r)[:200] for r in imap_context._pin_root_refs(list(refs or ()), max_refs=12)],
         "subject_key_text": str(subject_key_text or "")[:120],
     }
     if delivery_sha256:

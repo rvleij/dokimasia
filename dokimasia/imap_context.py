@@ -350,6 +350,7 @@ def sanitize_excerpt(raw_bytes: bytes, *, max_chars: int = 1500) -> dict:
 def _format_message_entry(item: dict, *, lang: str) -> str:
     is_sent = item.get("direction") == "sent"
     tag = "[VERZONDEN DOOR GEBRUIKER / SENT]" if is_sent else "[ONTVANGEN / INBOUND]"
+    origin_tag = "[THREAD_ORIGIN / TURN 1]" if item.get("is_thread_origin") else ""
     folder = strip_invisible_text(str(item.get("folder") or ""))
     date = strip_invisible_text(str(item.get("date") or ""))
     from_addr = strip_invisible_text(str(item.get("from_addr") or ""))
@@ -359,7 +360,7 @@ def _format_message_entry(item: dict, *, lang: str) -> str:
     subject = strip_invisible_text(str(item.get("subject") or ""))
     excerpt = strip_invisible_text(str(item.get("excerpt") or ""))
 
-    header_parts = [tag]
+    header_parts = [p for p in (origin_tag, tag) if p]
     if folder:
         header_parts.append(f"({folder})")
     if date:
@@ -456,6 +457,19 @@ def format_untrusted_context(context: dict, *, lang: str = "nl") -> tuple[str, s
                 f"Geverifieerd eerder verzonden bericht in Sent: JA (ref {matched_ref}"
                 + (f", verzonden {sent_date}" if sent_date else "")
                 + ")"
+            )
+    elif proof.get("user_replied_in_thread"):
+        if is_en:
+            lines.append(
+                "Verified user solicitation in Sent: NO (user replied inside a thread initiated by the external sender)"
+            )
+        elif is_de:
+            lines.append(
+                "Bestätigte eigene Anfrage in Gesendet: NEIN (Antwort auf einen vom externen Absender begonnenen Thread)"
+            )
+        else:
+            lines.append(
+                "Geverifieerd eerder verzonden startbericht in Sent: NEE (gebruiker antwoordde in een door de externe afzender gestarte thread)"
             )
 
     if is_en:
@@ -652,10 +666,44 @@ def _item_sort_key(entry: tuple[float | None, int, dict]) -> tuple[int, float, i
     return (0, ts, uid)
 
 
-def _finalize_chronological(entries: list[tuple[float | None, int, dict]], limit: int) -> list[dict]:
+def _pin_root_refs(refs: list[str] | tuple[str, ...] | None, *, max_refs: int = 6) -> list[str]:
+    """Keep the thread root (refs[0]) plus the most recent refs up to max_refs without duplicates."""
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in (refs or ()):
+        norm = _normalize_mid(str(raw or ""))
+        if not norm:
+            continue
+        key = norm.lower()
+        if key not in seen:
+            seen.add(key)
+            cleaned.append(norm)
+    cap = max(1, int(max_refs))
+    if len(cleaned) <= cap:
+        return cleaned
+    if cap == 1:
+        return [cleaned[0]]
+    return [cleaned[0], *cleaned[-(cap - 1):]]
+
+
+def _finalize_chronological(
+    entries: list[tuple[float | None, int, dict]],
+    limit: int,
+    *,
+    pin_root: bool = False,
+) -> list[dict]:
     if not entries or limit <= 0:
         return []
     ordered = sorted(entries, key=_item_sort_key)
+    if pin_root and ordered:
+        if len(ordered) > limit:
+            if limit == 1:
+                ordered = [ordered[0]]
+            else:
+                ordered = [ordered[0], *ordered[-(limit - 1):]]
+        items = [dict(item) for _ts, _uid, item in ordered]
+        items[0]["is_thread_origin"] = True
+        return items
     if len(ordered) > limit:
         ordered = ordered[-limit:]
     return [item for _ts, _uid, item in ordered]
@@ -709,7 +757,7 @@ def fetch_thread_context(
 
     excl_mid = _normalize_mid(exclude_mid).lower()
     own_low = (own_mailbox or "").strip().lower()
-    ref_list = [r for r in (refs or [])[-6:] if _normalize_mid(r)]
+    ref_list = _pin_root_refs(refs or [], max_refs=6)
     entries_by_key: dict[str, tuple[float | None, int, dict]] = {}
 
     # Pass 1: exact HEADER Message-ID lookup across allowed folders.
@@ -816,7 +864,7 @@ def fetch_thread_context(
                 item["uid"] = uid
                 entries_by_key[dedupe_key] = (_parse_date_ts(msg_obj), uid, item)
 
-    return _finalize_chronological(list(entries_by_key.values()), max_messages)
+    return _finalize_chronological(list(entries_by_key.values()), max_messages, pin_root=True)
 
 
 def fetch_sender_history(
@@ -1088,21 +1136,30 @@ def _compute_sent_solicitation_proof(
     *,
     auth: dict | None = None,
 ) -> dict:
-    """Verify whether a Sent-folder thread message matches a ref AND targets this sender.
+    """Verify whether a Sent-folder thread origin matches refs[0] AND targets this sender.
 
-    Strict criteria:
+    Strict criteria for ``verified=True`` (``user_initiated_thread=True``):
     - When `auth` is supplied, sender authentication must pass (`dkim=pass`, `dmarc=pass`,
       `local_submission`, or `local_mta_injected`).
     - Message MUST come from a Sent folder (`direction == "sent"`).
-    - Message's `message_id` MUST match one of `refs`.
+    - Message's `message_id` MUST match the thread root (`refs[0]`), MUST NOT itself be a
+      reply (`in_reply_to` and `references` empty), and MUST NOT be preceded by an earlier
+      inbound message in `thread_messages`.
     - Message's To/Cc recipients MUST include `facts["from_addr"]` directly, OR share the
       same non-shared `registrable_domain`.
+
+    If the user merely replied inside a thread initiated by an external sender, returns
+    ``verified=False, user_initiated_thread=False, user_replied_in_thread=True``.
     """
     empty = {
         "verified": False,
+        "user_initiated_thread": False,
+        "user_replied_in_thread": False,
         "sent_message_id": "",
         "matched_ref": "",
         "sent_date": "",
+        "reply_message_id": "",
+        "reply_date": "",
     }
     if auth is not None:
         local_auth = bool(auth.get("local_submission") or auth.get("local_mta_injected"))
@@ -1119,11 +1176,15 @@ def _compute_sent_solicitation_proof(
         return empty
 
     ref_map: dict[str, str] = {}
+    root_ref = ""
     for ref in refs:
         norm = _normalize_mid(ref)
         if norm:
-            ref_map[norm.lower()] = norm
-    if not ref_map:
+            low = norm.lower()
+            if not root_ref:
+                root_ref = low
+            ref_map[low] = norm
+    if not ref_map or not root_ref:
         return empty
 
     from_addr = ((facts or {}).get("from_addr") or "").strip().lower()
@@ -1142,8 +1203,11 @@ def _compute_sent_solicitation_proof(
     if not from_addr and not allow_domain_match:
         return empty
 
-    for item in reversed(thread_messages):
+    saw_earlier_inbound = False
+    latest_reply: tuple[str, str] | None = None
+    for item in thread_messages:
         if item.get("direction") != "sent":
+            saw_earlier_inbound = True
             continue
         sent_mid = _normalize_mid(item.get("message_id") or "")
         if not sent_mid:
@@ -1160,13 +1224,45 @@ def _compute_sent_solicitation_proof(
             continue
         direct_hit = bool(from_addr) and from_addr in recips
         domain_hit = allow_domain_match and any(_addr_matches_domain(r, reg_dom) for r in recips)
-        if direct_hit or domain_hit:
+        if not (direct_hit or domain_hit):
+            continue
+
+        item_irt = _normalize_mid(str(item.get("in_reply_to") or ""))
+        item_refs = [
+            _normalize_mid(str(r or ""))
+            for r in (item.get("references") or ())
+            if _normalize_mid(str(r or ""))
+        ]
+        is_origin_sent = (
+            sent_mid.lower() == root_ref
+            and not item_irt
+            and not item_refs
+            and not saw_earlier_inbound
+        )
+        if is_origin_sent:
             return {
                 "verified": True,
+                "user_initiated_thread": True,
+                "user_replied_in_thread": False,
                 "sent_message_id": sent_mid,
                 "matched_ref": matched_ref,
                 "sent_date": str(item.get("date") or ""),
+                "reply_message_id": "",
+                "reply_date": "",
             }
+        latest_reply = (sent_mid, str(item.get("date") or ""))
+
+    if latest_reply is not None:
+        return {
+            "verified": False,
+            "user_initiated_thread": False,
+            "user_replied_in_thread": True,
+            "sent_message_id": "",
+            "matched_ref": "",
+            "sent_date": "",
+            "reply_message_id": latest_reply[0],
+            "reply_date": latest_reply[1],
+        }
     return empty
 
 
