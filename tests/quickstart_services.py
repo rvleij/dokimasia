@@ -89,6 +89,7 @@ class Model(http.server.BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.minimum_version = ssl.TLSVersion.TLSv1_2
     tls.load_cert_chain("/fixture/ca.pem", "/fixture/key.pem")
     model = http.server.ThreadingHTTPServer(("", 8080), Model)
     threading.Thread(target=model.serve_forever, daemon=True).start()

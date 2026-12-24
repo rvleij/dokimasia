@@ -383,8 +383,7 @@ def update_mailbox(args, mailbox: str, writer, thread_map: dict, pairs: set,
         imap_domain=getattr(args, "imap_domain", ""),
     )
     mailbox = address
-    password, key_source = resolve_imap_key(label)      # the NAME+source printed, never the value
-    say(quiet, f"[{mailbox}] imap key ok: {key_source}", flush=True)
+    password, _ = resolve_imap_key(label)
     src = ImapSource(host=host, port=port, user=mailbox, password=password)
     stats = new_stats()
     try:

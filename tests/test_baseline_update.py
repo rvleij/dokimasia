@@ -312,6 +312,7 @@ class ConfiguredBootstrapTest(unittest.TestCase):
     def test_empty_cursor_uses_configured_mailbox_and_bounded_date_floor(self):
         code, output = self.invoke()
         self.assertEqual(code, 0, output)
+        self.assertNotIn("DOKIMASIA_IMAP_PW_PRIMARY", output)
         self.writer.return_value.cursor_mailboxes.assert_not_called()
         self.source.assert_called_once_with(host="imap.example.org", port=1993,
                                             user="alice@example.org", password="fixture-current")
@@ -370,9 +371,9 @@ class ConfiguredBootstrapTest(unittest.TestCase):
     def test_explicit_alias_limits_selection_and_uses_file_reference(self):
         with self.instance.open("a") as stream:
             stream.write('[mailboxes.extra]\naddress = "extra@example.org"\n')
-        secret = self.config.parent / "fixture-private"
-        secret.write_text("fixture-current\n")
-        self.config.write_text(f'[imap]\nhost = "imap.example.org"\npassword_file = "{secret}"\n')
+        fixture_path = self.config.parent / "fixture-private"
+        fixture_path.write_text("fixture-current\n")
+        self.config.write_text(f'[imap]\nhost = "imap.example.org"\npassword_file = "{fixture_path}"\n')
         code, output = self.invoke("--mailbox", "primary", "--dry-run")
         self.assertEqual(code, 0, output)
         self.source.assert_called_once_with(host="imap.example.org", port=993,

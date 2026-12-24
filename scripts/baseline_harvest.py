@@ -106,8 +106,7 @@ class MissingCredentials(RuntimeError):
     """The mailbox or credential is unavailable. Only include safe diagnostics."""
 
 
-# App-password sources per mailbox, in lookup order. The name of the resolved source is
-# PRINTED (never the value); a mailbox without a key is skipped with that name on screen.
+# App-password sources per mailbox, in lookup order. Keep resolved sources private.
 KEY_FILES: tuple[Path, ...] = tuple(
     Path(p) for p in (os.environ.get("DOKIMASIA_ENV_FILE", ""),
                       os.environ.get("DOKIMASIA_SECRETS_FILE", "")) if p
@@ -217,7 +216,7 @@ def resolve_imap_key(name: str, *, legacy_only: bool = False) -> tuple[str, str]
     """Honor configured IMAP references before the legacy per-label convention.
 
     An unavailable explicit reference must never silently select another credential.
-    The second return value is safe to log.
+    Keep both the value and the source description out of job logs.
     """
     if legacy_only:
         # A local part alone cannot establish which account owns a TOML secret.
@@ -1595,9 +1594,7 @@ def run_backfill(args, name: str, writer) -> dict:
     label, address, host, port = resolve_imap_target(
         name, imap_host=args.imap_host, imap_port=args.imap_port, imap_domain=args.imap_domain
     )
-    password, key_source = resolve_imap_key(label)
-    # the NAME and the source are printed, never the value
-    print(f"[{address}] imap key ok: {key_source}", flush=True)
+    password, _ = resolve_imap_key(label)
     src = ImapSource(host=host, port=port, user=address, password=password)
     try:
         return backfill_mailbox_recipients(src, address, writer,
@@ -1612,9 +1609,7 @@ def run_mailbox(args, name: str, writer, thread_map: dict) -> dict:
     label, address, host, port = resolve_imap_target(
         name, imap_host=args.imap_host, imap_port=args.imap_port, imap_domain=args.imap_domain
     )
-    password, key_source = resolve_imap_key(label)
-    # the NAME and the source are printed, never the value
-    print(f"[{address}] imap key ok: {key_source}", flush=True)
+    password, _ = resolve_imap_key(label)
     src = ImapSource(host=host, port=port, user=address, password=password)
     try:
         folders = src.list_folders()
