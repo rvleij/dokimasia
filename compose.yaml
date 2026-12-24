@@ -118,11 +118,11 @@ services:
       DOKIMASIA_INSTANCE_CONFIG: /config/instance.toml
       DOKIMASIA_STATE_DIR: /state
       DOKIMASIA_ATTACHMENT_EXTRACTION: ${DOKIMASIA_ATTACHMENT_EXTRACTION:-0}
-      PGHOST: postgres
-      PGPORT: "5432"
-      PGDATABASE: ${PGDATABASE:-dokimasia}
-      PGUSER: ${PGUSER:-dokimasia}
-    # Direct Python exec (no shell password interpolation; runner + baseline URL-quote PG* when DOKIMASIA_DSN is unset).
+      DOKIMASIA_WORKER_PGHOST: postgres
+      DOKIMASIA_WORKER_PGPORT: "5432"
+      DOKIMASIA_WORKER_PGDATABASE: ${PGDATABASE:-dokimasia}
+      DOKIMASIA_WORKER_PGUSER: dokimasia_worker
+    # Direct Python exec (no shell password interpolation; runner resolves least-privilege worker DSN).
     entrypoint: ["python", "-m", "dokimasia.runner"]
     command: ["--instance", "/config/instance.toml"]
     networks:
@@ -172,10 +172,10 @@ services:
       DOKIMASIA_OPS_STATE: /state-ops
       DOKIMASIA_WATCH_RUN: /state-ops/deploy
       DOKIMASIA_STATE_DIR: /state
-      PGHOST: postgres
-      PGPORT: "5432"
-      PGDATABASE: ${PGDATABASE:-dokimasia}
-      PGUSER: ${PGUSER:-dokimasia}
+      DOKIMASIA_OPS_PGHOST: postgres
+      DOKIMASIA_OPS_PGPORT: "5432"
+      DOKIMASIA_OPS_PGDATABASE: ${PGDATABASE:-dokimasia}
+      DOKIMASIA_OPS_PGUSER: dokimasia_ops
     entrypoint: ["python", "-m", "dokimasia.ops"]
     networks:
       - db_worker_net
@@ -362,6 +362,7 @@ services:
       DOKIMASIA_MONITOR_PGHOST: postgres
       DOKIMASIA_MONITOR_PGPORT: "5432"
       DOKIMASIA_MONITOR_PGDATABASE: ${PGDATABASE:-dokimasia}
+      DOKIMASIA_MONITOR_PGUSER: dokimasia_monitor
     networks:
       - db_worker_net
       - worker_egress

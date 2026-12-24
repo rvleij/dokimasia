@@ -23,8 +23,63 @@ _CARDS_DB = {"DOKIMASIA_CARDS_PGPASSWORD", "DOKIMASIA_CARDS_DSN"}
 _WORKER_DB = {"DOKIMASIA_WORKER_PGPASSWORD", "DOKIMASIA_WORKER_DSN"}
 _OPS_DB = {"DOKIMASIA_OPS_PGPASSWORD", "DOKIMASIA_OPS_DSN"}
 _MONITOR_DB = {"DOKIMASIA_MONITOR_PGPASSWORD", "DOKIMASIA_MONITOR_DSN"}
-_ALL_ROLE_DB = _CARDS_DB | _WORKER_DB | _OPS_DB | _MONITOR_DB
-_RUNTIME_ROLE_NAMES = frozenset({"worker", "ops", "monitor"})
+_BACKUP_DB = {"DOKIMASIA_BACKUP_PGPASSWORD", "DOKIMASIA_BACKUP_DSN"}
+_RECOVERY_DB = {"DOKIMASIA_RECOVERY_PGPASSWORD", "DOKIMASIA_RECOVERY_DSN"}
+_ALL_ROLE_DB = _CARDS_DB | _WORKER_DB | _OPS_DB | _MONITOR_DB | _BACKUP_DB | _RECOVERY_DB
+_RUNTIME_ROLE_NAMES = frozenset({"worker", "ops", "monitor", "backup"})
+_FORBIDDEN_OWNER_USERS = frozenset({"dokimasia", "postgres"})
+
+
+def extract_dsn_user(dsn: str) -> str | None:
+    """Extract the PostgreSQL login username from a URI or libpq key=value DSN."""
+    raw = (dsn or "").strip()
+    if not raw:
+        return None
+    if "://" in raw:
+        from urllib.parse import unquote, urlsplit, parse_qs
+        parsed = urlsplit(raw)
+        if parsed.username:
+            return unquote(parsed.username).strip()
+        qs = parse_qs(parsed.query)
+        if qs.get("user"):
+            return str(qs["user"][0]).strip()
+        return None
+    import shlex
+    try:
+        tokens = shlex.split(raw)
+    except ValueError:
+        tokens = raw.split()
+    for tok in tokens:
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            if k.strip().lower() == "user":
+                return v.strip()
+    return None
+
+
+def assert_non_owner_dsn(
+    dsn: str,
+    *,
+    role: str,
+    env: dict[str, str] | os._Environ | None = None,
+) -> str:
+    """Fail closed if a runtime DSN authenticates as the schema owner or postgres superuser."""
+    user = extract_dsn_user(dsn)
+    forbidden = set(_FORBIDDEN_OWNER_USERS)
+    if env is not None:
+        for owner_key in ("PGUSER", "POSTGRES_USER"):
+            val = str(env.get(owner_key, "")).strip()
+            if val:
+                forbidden.add(val)
+    if not user:
+        raise RuntimeError(
+            f"custom {role} DSN must specify an explicit non-owner login user"
+        )
+    if user.lower() in {u.lower() for u in forbidden}:
+        raise RuntimeError(
+            f"refusing owner/superuser DB login {user!r} for runtime role {role!r}"
+        )
+    return dsn
 
 
 def build_pg_uri(*, user: str, password: str, host: str, port: str, dbname: str) -> str:
@@ -40,9 +95,13 @@ def resolve_role_dsn_from_env(
     role: str,
     env: dict[str, str] | os._Environ,
     *,
-    include_fallback: bool = True,
+    include_fallback: bool = False,
 ) -> str | None:
-    """Pure-stdlib runtime PostgreSQL DSN resolution for `worker`, `ops`, or `monitor`."""
+    """Pure-stdlib runtime PostgreSQL DSN resolution for `worker`, `ops`, `monitor`, or `backup`.
+
+    Never silently falls back to owner credentials (`DOKIMASIA_DSN` / `PGPASSWORD`)
+    and rejects any custom DSN or role user pointing at the schema owner (`dokimasia` / `postgres`).
+    """
     role_key = (role or "").strip().lower()
     if role_key not in _RUNTIME_ROLE_NAMES:
         raise ValueError(f"unsupported runtime DB role {role!r}; expected one of {sorted(_RUNTIME_ROLE_NAMES)}")
@@ -50,7 +109,7 @@ def resolve_role_dsn_from_env(
 
     direct = str(env.get(f"DOKIMASIA_{upper}_DSN", "")).strip()
     if direct:
-        return direct
+        return assert_non_owner_dsn(direct, role=role_key, env=env)
 
     role_pw = str(env.get(f"DOKIMASIA_{upper}_PGPASSWORD", "")).strip()
     if role_pw:
@@ -71,7 +130,8 @@ def resolve_role_dsn_from_env(
             or "dokimasia"
         )
         user = str(env.get(f"DOKIMASIA_{upper}_PGUSER", "")).strip() or f"dokimasia_{role_key}"
-        return build_pg_uri(user=user, password=role_pw, host=host, port=port, dbname=dbname)
+        uri = build_pg_uri(user=user, password=role_pw, host=host, port=port, dbname=dbname)
+        return assert_non_owner_dsn(uri, role=role_key, env=env)
 
     if not include_fallback:
         return None
@@ -138,20 +198,31 @@ def projections(config: Path) -> dict[str, set[str]]:
     portal = references(raw.get("portal", {}))
     notify = references(raw.get("notifications", {}))
     worker = references(raw.get("web_search", {}))
-    # The scheduler still runs baseline, backfill, and configured model jobs.
+    # The scheduler still runs baseline, backfill, and configured model jobs until PR 3.4.
     ops = set()
     for label, entry in inst.mailboxes.items():
         path = mailbox_path(config, label, entry.config)
         with path.open("rb") as stream:
             cfg = tomllib.load(stream)
-        worker.update(references(cfg))
+        # `[db].dsn_env = "DOKIMASIA_DSN"` is the child-process lookup name synthesized
+        # inside the container by runner/ops from least-privilege role credentials — never
+        # project host-level `DOKIMASIA_DSN` into `.service-env/{dokimasia,ops}`.
+        cfg_for_host = dict(cfg)
+        db_sec = cfg_for_host.get("db")
+        if isinstance(db_sec, dict) and db_sec.get("dsn_env") == "DOKIMASIA_DSN":
+            db_copy = dict(db_sec)
+            db_copy.pop("dsn_env", None)
+            cfg_for_host["db"] = db_copy
+        worker.update(references(cfg_for_host))
         worker.update(references(raw["mailboxes"][label]))
         for section in ("imap", "db", "llm"):
-            ops.update(references(cfg.get(section, {})))
+            ops.update(references(cfg_for_host.get(section, {})))
     if notify & (worker | _OWNER | _ALL_ROLE_DB | DEFAULT_MAILBOX_KEYS):
         raise ValueError("use distinct notification credentials")
     if portal & (_OWNER | _ALL_ROLE_DB | DEFAULT_MAILBOX_KEYS | worker | notify):
         raise ValueError("portal credentials must be distinct from mailbox, notification and owner credentials")
+    if (worker | ops) & (_OWNER | _BACKUP_DB | _RECOVERY_DB):
+        raise ValueError("runtime services must not reference owner, backup, or recovery credentials")
     return {"dokimasia": worker | notify, "ops": ops | notify,
             "watchdog": notify, "portal": portal}
 
@@ -190,6 +261,39 @@ def _prepare_initdb(root: Path) -> None:
                 os.fchmod(fd, 0o644)
 
 
+def write_container_manifest(path: Path, payload: dict) -> None:
+    """Atomically write a non-secret container-mounted JSON manifest readable by UID 10001 under any umask."""
+    parent = path.parent
+    if parent.is_symlink():
+        raise ValueError("manifest parent directory cannot be a symbolic link")
+    if path.is_symlink():
+        raise ValueError("manifest path cannot be a symbolic link")
+    parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        os.chmod(parent, 0o755)
+    text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    if path.is_file() and not path.is_symlink() and path.read_text(encoding="utf-8") == text:
+        if os.name == "posix":
+            os.chmod(path, 0o644)
+        return
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=parent, delete=False) as tmp:
+            tmp_path = tmp.name
+            tmp.write(text)
+            tmp.flush()
+            if os.name == "posix":
+                os.fchmod(tmp.fileno(), 0o644)
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
 def prepare(config: Path) -> None:
     mappings = projections(config)
     _prepare_initdb(config.parent)
@@ -201,12 +305,27 @@ def prepare(config: Path) -> None:
     for service, names in mappings.items():
         text = "".join(name + "\n" for name in sorted(names))
         path = dest / service
-        if not path.is_symlink() and path.is_file() and path.read_text() == text:
+        if path.is_symlink():
+            raise ValueError(f"service environment file cannot be a symbolic link: {service}")
+        if path.is_file() and path.read_text() == text:
             path.chmod(0o600)
             continue
-        with tempfile.NamedTemporaryFile("w", dir=dest, delete=False) as tmp:
-            tmp.write(text)
-        os.replace(tmp.name, path)
+        tmp_path: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile("w", dir=dest, delete=False) as tmp:
+                tmp_path = tmp.name
+                tmp.write(text)
+                tmp.flush()
+                if os.name == "posix":
+                    os.fchmod(tmp.fileno(), 0o600)
+            os.replace(tmp_path, path)
+            tmp_path = None
+        finally:
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
 
 
 def validate_rendered(config: Path, rendered: dict) -> None:
@@ -223,18 +342,41 @@ def validate_rendered(config: Path, rendered: dict) -> None:
         "DOKIMASIA_PORTAL_SESSION_SECRET_PREV",
     }
     prohibited = {
-        "portal": mailbox | _OWNER | _WORKER_DB | _OPS_DB | _MONITOR_DB | mappings["watchdog"],
+        "portal": mailbox | _OWNER | _WORKER_DB | _OPS_DB | _MONITOR_DB | _BACKUP_DB | _RECOVERY_DB | mappings["watchdog"],
         "migrate": mailbox | portal | {"DOKIMASIA_CARD_SECRET", "DOKIMASIA_CARD_SECRET_PREV"},
         "postgres": mailbox | portal | _ALL_ROLE_DB | {"DOKIMASIA_CARD_SECRET", "DOKIMASIA_CARD_SECRET_PREV", "PGPASSWORD", "DOKIMASIA_DSN"},
-        "ops": portal | _CARDS_DB | _WORKER_DB | _MONITOR_DB,
-        "dokimasia": portal | _CARDS_DB | _OPS_DB | _MONITOR_DB,
-        "watchdog": mailbox | portal | _CARDS_DB | _WORKER_DB | _OPS_DB,
-        "status": mailbox | portal | _CARDS_DB | _WORKER_DB | _OPS_DB,
+        "ops": portal | _OWNER | _CARDS_DB | _WORKER_DB | _MONITOR_DB | _BACKUP_DB | _RECOVERY_DB,
+        "dokimasia": portal | _OWNER | _CARDS_DB | _OPS_DB | _MONITOR_DB | _BACKUP_DB | _RECOVERY_DB,
+        "watchdog": mailbox | portal | _OWNER | _CARDS_DB | _WORKER_DB | _OPS_DB | _BACKUP_DB | _RECOVERY_DB,
+        "status": mailbox | portal | _OWNER | _CARDS_DB | _WORKER_DB | _OPS_DB | _BACKUP_DB | _RECOVERY_DB,
+        "egress-proxy": mailbox | portal | _OWNER | _ALL_ROLE_DB | mappings["watchdog"] | {"DOKIMASIA_CARD_SECRET", "DOKIMASIA_CARD_SECRET_PREV"},
+        "admin": mailbox | portal | _OWNER | _ALL_ROLE_DB | mappings["watchdog"] | {"DOKIMASIA_CARD_SECRET", "DOKIMASIA_CARD_SECRET_PREV"},
     }
+    _runtime_non_owner_services = {"portal", "ops", "dokimasia", "watchdog", "status", "egress-proxy", "admin"}
     for role, spec in services.items():
-        env = {k for k, v in (spec.get("environment") or {}).items() if v is not None}
-        if env & prohibited.get(role, set()):
-            raise ValueError(f"{role} receives unrelated credentials")
+        env_map = {k: str(v) for k, v in (spec.get("environment") or {}).items() if v is not None}
+        env = set(env_map)
+        banned = prohibited.get(role, set())
+        if role.startswith("dokimasia-"):
+            banned = prohibited["dokimasia"]
+        if env & banned:
+            raise ValueError(f"{role} receives unrelated or owner credentials")
+        if role in _runtime_non_owner_services or role.startswith("dokimasia-"):
+            pg_user = env_map.get("PGUSER", "").strip().lower()
+            if pg_user in _FORBIDDEN_OWNER_USERS:
+                raise ValueError(f"{role} receives owner PGUSER={pg_user!r}")
+            for dsn_key, role_tag in (
+                ("DOKIMASIA_WORKER_DSN", "worker"),
+                ("DOKIMASIA_OPS_DSN", "ops"),
+                ("DOKIMASIA_MONITOR_DSN", "monitor"),
+                ("DOKIMASIA_CARDS_DSN", "cards"),
+            ):
+                if env_map.get(dsn_key, "").strip():
+                    assert_non_owner_dsn(env_map[dsn_key], role=role_tag, env=env_map)
+            for user_key in ("DOKIMASIA_WORKER_PGUSER", "DOKIMASIA_OPS_PGUSER", "DOKIMASIA_MONITOR_PGUSER", "DOKIMASIA_CARDS_PGUSER"):
+                uval = env_map.get(user_key, "").strip().lower()
+                if uval in _FORBIDDEN_OWNER_USERS:
+                    raise ValueError(f"{role} configures owner user in {user_key}")
         if role == "attachment-extractor":
             if (env - {"DOKIMASIA_OCR_LANGS", "DOKIMASIA_EXTRACTOR_PEER_UIDS"} or spec.get("network_mode") != "none" or not spec.get("read_only")
                     or spec.get("ports") or any(m.get("target") != "/run/dokimasia-extractor"
@@ -280,7 +422,7 @@ def main() -> None:
     if args.check:
         try:
             validate_rendered(args.config_dir, json.load(sys.stdin))
-        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
             parser.error("Preflight failed. Re-run preparation and check credentials, principal mapping, overrides and host IP in docs/updating.md.")
         print("Service environment and Compose access checks passed.")
         return

@@ -370,24 +370,24 @@ class Runner:
         env["DOKIMASIA_USER"] = label
         if self.instance_path is not None:
             env[_instance.INSTANCE_CONFIG_ENV] = str(self.instance_path)
-        has_worker_role = bool(
-            str(env.get("DOKIMASIA_WORKER_DSN", "")).strip()
-            or str(env.get("DOKIMASIA_WORKER_PGPASSWORD", "")).strip()
-        )
-        if has_worker_role or not str(env.get("DOKIMASIA_DSN", "")).strip():
-            resolved = service_env.resolve_role_dsn_from_env("worker", env)
-            if resolved:
-                env["DOKIMASIA_DSN"] = resolved
-                if has_worker_role:
-                    for key in (
-                        "PGUSER",
-                        "PGPASSWORD",
-                        "POSTGRES_PASSWORD",
-                        "DOKIMASIA_WORKER_PGPASSWORD",
-                        "DOKIMASIA_WORKER_DSN",
-                        "DOKIMASIA_PG_DSN",
-                    ):
-                        env.pop(key, None)
+        resolved = service_env.resolve_role_dsn_from_env("worker", env, include_fallback=False)
+        if resolved:
+            env["DOKIMASIA_DSN"] = resolved
+        elif str(env.get("DOKIMASIA_DSN", "")).strip():
+            service_env.assert_non_owner_dsn(env["DOKIMASIA_DSN"], role="worker", env=env)
+        for key in (
+            "PGUSER",
+            "PGPASSWORD",
+            "POSTGRES_PASSWORD",
+            "DOKIMASIA_WORKER_PGPASSWORD",
+            "DOKIMASIA_WORKER_DSN",
+            "DOKIMASIA_PG_DSN",
+            "DOKIMASIA_BACKUP_PGPASSWORD",
+            "DOKIMASIA_BACKUP_DSN",
+            "DOKIMASIA_RECOVERY_PGPASSWORD",
+            "DOKIMASIA_RECOVERY_DSN",
+        ):
+            env.pop(key, None)
         return env
 
     def request_stop(self, *_args) -> None:

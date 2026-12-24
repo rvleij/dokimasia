@@ -13,6 +13,7 @@ import argparse
 import json
 import os
 import pathlib
+import re
 import sys
 from urllib.parse import quote
 
@@ -121,6 +122,8 @@ _RUNTIME_ROLES = (
     ("dokimasia_worker", "worker"),
     ("dokimasia_ops", "ops"),
     ("dokimasia_monitor", "monitor"),
+    ("dokimasia_backup", "backup"),
+    ("dokimasia_recovery", "recovery"),
 )
 
 
@@ -131,6 +134,8 @@ def _inspect_roles_readonly(
     worker_password: str | None = None,
     ops_password: str | None = None,
     monitor_password: str | None = None,
+    backup_password: str | None = None,
+    recovery_password: str | None = None,
     allow_nologin_cards: bool = False,
     allow_existing_login_cards: bool = False,
 ) -> dict:
@@ -159,13 +164,16 @@ def _inspect_roles_readonly(
         "dokimasia_worker": worker_password,
         "dokimasia_ops": ops_password,
         "dokimasia_monitor": monitor_password,
+        "dokimasia_backup": backup_password,
+        "dokimasia_recovery": recovery_password,
     }
     runtime_roles: dict[str, dict] = {}
     for role_name, _short in _RUNTIME_ROLES:
-        cur.execute("SELECT rolcanlogin FROM pg_roles WHERE rolname = %s", (role_name,))
+        cur.execute("SELECT rolcanlogin, rolbypassrls FROM pg_roles WHERE rolname = %s", (role_name,))
         rrow = cur.fetchone()
         r_exists = rrow is not None
         r_can_login = bool(rrow[0]) if rrow is not None else False
+        r_bypass = bool(rrow[1]) if rrow is not None else False
         if runtime_pws[role_name]:
             r_mode = "login"
         elif r_exists and r_can_login:
@@ -176,6 +184,7 @@ def _inspect_roles_readonly(
             "mode": r_mode,
             "exists": r_exists,
             "can_login": r_can_login,
+            "bypassrls": r_bypass,
         }
 
     return {
@@ -194,6 +203,8 @@ def ensure_roles_and_schema(
     worker_password: str | None = None,
     ops_password: str | None = None,
     monitor_password: str | None = None,
+    backup_password: str | None = None,
+    recovery_password: str | None = None,
     allow_nologin_cards: bool = False,
     allow_existing_login_cards: bool = False,
 ) -> dict:
@@ -209,6 +220,8 @@ def ensure_roles_and_schema(
         "dokimasia_worker": worker_password,
         "dokimasia_ops": ops_password,
         "dokimasia_monitor": monitor_password,
+        "dokimasia_backup": backup_password,
+        "dokimasia_recovery": recovery_password,
     }
 
     def apply(cur):
@@ -232,15 +245,17 @@ def ensure_roles_and_schema(
             result["cards_role_mode"] = "login"
             if cards_exists:
                 cur.execute(
-                    pgsql.SQL("ALTER ROLE dokimasia_cards WITH LOGIN PASSWORD {}").format(
-                        pgsql.Literal(cards_password)
-                    )
+                    pgsql.SQL(
+                        "ALTER ROLE dokimasia_cards WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
+                        "NOREPLICATION NOBYPASSRLS PASSWORD {}"
+                    ).format(pgsql.Literal(cards_password))
                 )
             else:
                 cur.execute(
-                    pgsql.SQL("CREATE ROLE dokimasia_cards LOGIN PASSWORD {}").format(
-                        pgsql.Literal(cards_password)
-                    )
+                    pgsql.SQL(
+                        "CREATE ROLE dokimasia_cards LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
+                        "NOREPLICATION NOBYPASSRLS PASSWORD {}"
+                    ).format(pgsql.Literal(cards_password))
                 )
             cur.execute("ALTER ROLE dokimasia_cards SET search_path = dokimasia, public")
         elif allow_existing_login_cards and cards_exists and cards_can_login:
@@ -248,13 +263,26 @@ def ensure_roles_and_schema(
         else:
             result["cards_role_mode"] = "nologin"
             if not cards_exists:
-                cur.execute("CREATE ROLE dokimasia_cards NOLOGIN")
+                cur.execute(
+                    "CREATE ROLE dokimasia_cards NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
+                    "NOREPLICATION NOBYPASSRLS"
+                )
             cur.execute("ALTER ROLE dokimasia_cards SET search_path = dokimasia, public")
 
-        cur.execute("SELECT 1 FROM pg_roles WHERE rolname = 'dokimasia_research_ready'")
-        if cur.fetchone() is None:
-            cur.execute("CREATE ROLE dokimasia_research_ready NOLOGIN")
-        cur.execute("ALTER ROLE dokimasia_research_ready SET search_path = dokimasia, public")
+        for nologin_role in ("dokimasia_research_ready", "dokimasia_mailbox_worker_base"):
+            cur.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (nologin_role,))
+            if cur.fetchone() is None:
+                cur.execute(
+                    pgsql.SQL(
+                        "CREATE ROLE {} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
+                        "NOREPLICATION NOBYPASSRLS"
+                    ).format(pgsql.Identifier(nologin_role))
+                )
+            cur.execute(
+                pgsql.SQL("ALTER ROLE {} SET search_path = dokimasia, public").format(
+                    pgsql.Identifier(nologin_role)
+                )
+            )
         result["cards_role_created"] = not cards_exists
 
         runtime_result: dict[str, dict] = {}
@@ -265,30 +293,57 @@ def ensure_roles_and_schema(
             r_exists = rrow is not None
             r_can_login = bool(rrow[0]) if rrow is not None else False
             ident = pgsql.Identifier(role_name)
+            rls_attr = "BYPASSRLS" if role_name == "dokimasia_backup" else "NOBYPASSRLS"
             if pw:
                 r_mode = "login"
                 if r_exists:
                     cur.execute(
-                        pgsql.SQL("ALTER ROLE {} WITH LOGIN PASSWORD {}").format(
-                            ident, pgsql.Literal(pw)
-                        )
+                        pgsql.SQL(
+                            f"ALTER ROLE {{}} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
+                            f"NOREPLICATION {rls_attr} PASSWORD {{}}"
+                        ).format(ident, pgsql.Literal(pw))
                     )
                 else:
                     cur.execute(
-                        pgsql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(
-                            ident, pgsql.Literal(pw)
-                        )
+                        pgsql.SQL(
+                            f"CREATE ROLE {{}} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
+                            f"NOREPLICATION {rls_attr} PASSWORD {{}}"
+                        ).format(ident, pgsql.Literal(pw))
                     )
                 cur.execute(pgsql.SQL("ALTER ROLE {} SET search_path = dokimasia, public").format(ident))
             elif r_exists and r_can_login:
                 r_mode = "existing_login"
+                cur.execute(
+                    pgsql.SQL(
+                        f"ALTER ROLE {{}} WITH NOSUPERUSER NOCREATEDB NOCREATEROLE "
+                        f"NOREPLICATION {rls_attr}"
+                    ).format(ident)
+                )
                 cur.execute(pgsql.SQL("ALTER ROLE {} SET search_path = dokimasia, public").format(ident))
             else:
                 r_mode = "nologin"
                 if not r_exists:
-                    cur.execute(pgsql.SQL("CREATE ROLE {} NOLOGIN").format(ident))
+                    cur.execute(
+                        pgsql.SQL(
+                            f"CREATE ROLE {{}} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
+                            f"NOREPLICATION {rls_attr}"
+                        ).format(ident)
+                    )
+                else:
+                    cur.execute(
+                        pgsql.SQL(
+                            f"ALTER ROLE {{}} WITH NOSUPERUSER NOCREATEDB NOCREATEROLE "
+                            f"NOREPLICATION {rls_attr}"
+                        ).format(ident)
+                    )
                 cur.execute(pgsql.SQL("ALTER ROLE {} SET search_path = dokimasia, public").format(ident))
-            runtime_result[role_name] = {"mode": r_mode, "created": not r_exists}
+            if role_name == "dokimasia_backup":
+                cur.execute("GRANT pg_read_all_data TO dokimasia_backup")
+            runtime_result[role_name] = {
+                "mode": r_mode,
+                "created": not r_exists,
+                "bypassrls": role_name == "dokimasia_backup",
+            }
         result["runtime_roles"] = runtime_result
 
     run_schema_startup(conn, apply)
@@ -482,6 +537,265 @@ def _sync_default_notice_timezone(conn, *, dry_run: bool = False) -> dict | None
     return outcome
 
 
+_ROLE_LOGIN_PROBES = {
+    "dokimasia_monitor": "SELECT count(*) FROM dokimasia.monitor_migration_ledger",
+    "dokimasia_cards": "SELECT count(*) FROM dokimasia.mailbox_action_status",
+    "dokimasia_worker": "SELECT count(*) FROM dokimasia.mailbox",
+    "dokimasia_ops": "SELECT count(*) FROM dokimasia.mailbox",
+    "dokimasia_backup": "SELECT count(*) FROM dokimasia.decision",
+    "dokimasia_recovery": "SELECT count(*) FROM dokimasia.mailbox_recovery_state",
+}
+
+
+_LOGIN_CHECK_ROLES = tuple(_ROLE_LOGIN_PROBES.keys())
+_URI_CRED_RE = re.compile(r"://[^/\s@]+@")
+_KV_PW_RE = re.compile(r"(?i)(password\s*=\s*)(\S+)")
+
+
+def _sanitize_error(exc: Exception) -> str:
+    """Return a concise exception string with any embedded URI/libpq password redacted."""
+    msg = _URI_CRED_RE.sub("://***@", str(exc))
+    msg = _KV_PW_RE.sub(r"\1***", msg)
+    return f"{type(exc).__name__}: {msg}"
+
+
+def _connection_coords_from_dsn(dsn: str) -> tuple[str, str, str]:
+    """Extract (host, port, dbname) from a URI or libpq key=value DSN without retaining credentials."""
+    raw = (dsn or "").strip()
+    if "://" in raw:
+        from urllib.parse import parse_qs, unquote, urlsplit
+        parsed = urlsplit(raw)
+        qs = parse_qs(parsed.query)
+        host = unquote(qs["host"][0]) if qs.get("host") else (parsed.hostname or "localhost")
+        port = str(qs["port"][0]) if qs.get("port") else str(parsed.port or 5432)
+        dbname = unquote(parsed.path.lstrip("/")) or "dokimasia"
+        return host, port, dbname
+    import shlex
+    parts: dict[str, str] = {}
+    for tok in shlex.split(raw):
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            parts[k.strip().lower()] = v.strip()
+    return (
+        parts.get("host") or "localhost",
+        parts.get("port") or "5432",
+        parts.get("dbname") or "dokimasia",
+    )
+
+
+def verify_role_logins(
+    dsn: str,
+    *,
+    role_passwords: dict[str, str | None],
+    explicit_role_dsns: dict[str, str | None] | None = None,
+) -> dict:
+    """Open real PostgreSQL connections for every configured non-owner role and verify identity & attributes."""
+    from .service_env import assert_non_owner_dsn
+
+    host, port, dbname = _connection_coords_from_dsn(dsn)
+    explicit = explicit_role_dsns or {}
+    verified: list[dict] = []
+    failures: list[dict] = []
+    for role_name in _LOGIN_CHECK_ROLES:
+        pw = role_passwords.get(role_name)
+        direct = (explicit.get(role_name) or "").strip()
+        if not direct and not pw:
+            continue
+        short = role_name.removeprefix("dokimasia_")
+        try:
+            if direct:
+                rconn = psycopg2.connect(assert_non_owner_dsn(direct, role=short), connect_timeout=10)
+            else:
+                rconn = psycopg2.connect(
+                    host=host,
+                    port=port,
+                    dbname=dbname,
+                    user=role_name,
+                    password=str(pw),
+                    connect_timeout=10,
+                )
+            try:
+                rconn.set_session(readonly=True)
+                with rconn.cursor() as cur:
+                    cur.execute(
+                        "SELECT current_user, session_user, r.rolsuper, r.rolbypassrls "
+                        "FROM pg_roles r WHERE r.rolname = current_user"
+                    )
+                    row = cur.fetchone()
+                    if row is None:
+                        raise RuntimeError("pg_roles lookup returned no row")
+                    cur_u, sess_u, is_super, is_bypass = str(row[0]), str(row[1]), bool(row[2]), bool(row[3])
+                    expected_bypass = role_name == "dokimasia_backup"
+                    if cur_u != role_name or sess_u != role_name:
+                        raise RuntimeError(f"unexpected login identity {cur_u}/{sess_u} (expected {role_name})")
+                    if is_super:
+                        raise RuntimeError(f"runtime role {role_name} must not be superuser")
+                    if is_bypass != expected_bypass:
+                        raise RuntimeError(
+                            f"runtime role {role_name} rolbypassrls={is_bypass} (expected {expected_bypass})"
+                        )
+                    probe = _ROLE_LOGIN_PROBES.get(role_name)
+                    if probe:
+                        cur.execute(probe)
+                        cur.fetchone()
+                    verified.append({
+                        "role": role_name,
+                        "current_user": cur_u,
+                        "rolsuper": is_super,
+                        "rolbypassrls": is_bypass,
+                    })
+            finally:
+                rconn.close()
+        except Exception as exc:
+            failures.append({"role": role_name, "error": _sanitize_error(exc)})
+    return {"ok": not failures and bool(verified), "verified": verified, "failures": failures}
+
+
+def reapply_grants(conn, *, sql_dir: pathlib.Path = SQL_DIR, min_version: int = 23) -> dict:
+    """Re-execute idempotent post-restore grant/RLS migrations (>= 023) without modifying schema_migration."""
+    migrations = [m for m in discover_migrations(sql_dir, min_version=ORDERED_MIGRATION_MIN) if m["version"] >= min_version]
+    reapplied: list[int] = []
+
+    def apply(cur):
+        for m in migrations:
+            cur.execute(m["path"].read_text(encoding="utf-8"))
+            reapplied.append(int(m["version"]))
+
+    run_schema_startup(conn, apply)
+    with conn, conn.cursor() as cur:
+        cur.execute("SET TRANSACTION READ ONLY")
+        failures = verify_migrations(cur, sql_dir=sql_dir, min_version=ORDERED_MIGRATION_MIN)
+    return {"ok": not failures, "reapplied": reapplied, "failures": failures}
+
+
+def _atomic_write_json(path: pathlib.Path, payload: dict) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp, flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        fh = os.fdopen(fd, "w", encoding="utf-8")
+    except Exception:
+        os.close(fd)
+        raise
+    with fh:
+        fh.write(json.dumps(payload, indent=2, sort_keys=True, default=str) + "\n")
+    os.replace(tmp, path)
+
+
+def run_staged_migration_tx(
+    tx_path: pathlib.Path,
+    *,
+    dsn: str,
+    sql_dir: pathlib.Path = SQL_DIR,
+    watch_lock_path: pathlib.Path | None = None,
+    cards_password: str | None = None,
+    worker_password: str | None = None,
+    ops_password: str | None = None,
+    monitor_password: str | None = None,
+    backup_password: str | None = None,
+    recovery_password: str | None = None,
+    allow_nologin_cards: bool = False,
+) -> dict:
+    """Execute a staged, socketless one-shot migration transaction while holding watch.lock across SQL commit.
+
+    Designed to run inside a temporary container with ZERO Docker socket access.
+    Even if the calling client disconnects mid-run, this process keeps watch.lock
+    and PostgreSQL's schema advisory lock held until commit/rollback finishes and
+    records the durable outcome back into `tx_path`.
+    """
+    import fcntl
+    from . import deployed as _deployed
+
+    if tx_path.is_symlink():
+        raise RuntimeError("migration tx file must not be a symlink")
+    tx = json.loads(tx_path.read_text(encoding="utf-8"))
+    tx_id = str(tx.get("tx_id") or "").strip()
+    commit = str(tx.get("commit") or "").strip()
+    expected_names = tx.get("expected_names")
+    expected_hashes = tx.get("sql_hashes") or {}
+    if not tx_id or not commit:
+        raise RuntimeError("staged migration tx missing tx_id or commit")
+    if tx.get("status") == "committed":
+        return {"ok": True, "tx_id": tx_id, "status": "already_committed", "tx": tx}
+
+    lock_target = watch_lock_path or pathlib.Path(tx.get("watch_lock") or (_deployed.RUN / "watch.lock"))
+    lock_target.parent.mkdir(parents=True, exist_ok=True)
+    if not lock_target.exists():
+        lock_target.touch(mode=0o600)
+
+    with lock_target.open("r+") as lock_fh:
+        fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            tx["status"] = "running"
+            _atomic_write_json(tx_path, tx)
+
+            baked = discover_migrations(sql_dir, min_version=ORDERED_MIGRATION_MIN)
+            baked_by_name = {m["name"]: m["sha256"] for m in baked}
+            if expected_names is not None:
+                missing = sorted(set(expected_names) - set(baked_by_name))
+                if missing:
+                    raise RuntimeError("image missing migration file(s): " + ", ".join(missing))
+            for name, want_sha in expected_hashes.items():
+                got_sha = baked_by_name.get(name)
+                if got_sha != want_sha:
+                    raise RuntimeError(f"baked SQL hash mismatch for {name}")
+
+            conn = psycopg2.connect(dsn, connect_timeout=10, options="-c statement_timeout=30000")
+            try:
+                with conn, conn.cursor() as cur:
+                    cur.execute("SET TRANSACTION READ ONLY")
+                    before = _deployed.read_rollback_phase(cur)
+                    if before not in {"pre-017", "post-017"}:
+                        raise RuntimeError("schema phase is uncertain: " + before)
+                roles = None
+                if any((cards_password, worker_password, ops_password, monitor_password, backup_password, recovery_password, allow_nologin_cards)):
+                    roles = ensure_roles_and_schema(
+                        conn,
+                        cards_password=cards_password,
+                        worker_password=worker_password,
+                        ops_password=ops_password,
+                        monitor_password=monitor_password,
+                        backup_password=backup_password,
+                        recovery_password=recovery_password,
+                        allow_nologin_cards=allow_nologin_cards,
+                        allow_existing_login_cards=True,
+                    )
+                summary = migrate_schema(conn, commit=commit, sql_dir=sql_dir, min_version=ORDERED_MIGRATION_MIN)
+                with conn, conn.cursor() as cur:
+                    cur.execute("SET TRANSACTION READ ONLY")
+                    leftover = verify_migrations(cur, sql_dir=sql_dir, min_version=ORDERED_MIGRATION_MIN)
+                    if leftover:
+                        raise RuntimeError("migration verification failed after commit: " + json.dumps(leftover))
+                    after = _deployed.read_rollback_phase(cur)
+                    if after != "post-017":
+                        raise RuntimeError("post-017 phase not confirmed: " + after)
+            finally:
+                conn.close()
+
+            outcome = {
+                "ok": True,
+                "tx_id": tx_id,
+                "commit": commit,
+                "status": "committed",
+                "017_before": before,
+                "017_after": after,
+                "bootstrapped": summary["bootstrapped"],
+                "applied": summary["applied"],
+                "current_version": summary["current_version"],
+                "automatic_restore": False,
+                "roles": roles,
+            }
+            tx.update(outcome)
+            _atomic_write_json(tx_path, tx)
+            return outcome
+        except Exception as exc:
+            tx["status"] = "failed"
+            tx["error"] = _sanitize_error(exc)
+            _atomic_write_json(tx_path, tx)
+            raise
+
+
 def run_migrate(
     dsn: str,
     *,
@@ -490,13 +804,17 @@ def run_migrate(
     worker_password: str | None = None,
     ops_password: str | None = None,
     monitor_password: str | None = None,
+    backup_password: str | None = None,
+    recovery_password: str | None = None,
     allow_nologin_cards: bool = False,
     adopt_v1: bool = False,
     verify_only: bool = False,
     dry_run: bool = False,
+    provision_roles_only: bool = False,
+    do_reapply_grants: bool = False,
     sql_dir: pathlib.Path = SQL_DIR,
 ) -> dict:
-    """Connect to PostgreSQL and execute verify, dry-run plan, adopt-v1-baseline, or full bootstrap+migrate."""
+    """Connect to PostgreSQL and execute verify, dry-run plan, role bootstrap, grant reapply, or full migrate."""
     conn = psycopg2.connect(dsn)
     try:
         if verify_only:
@@ -504,6 +822,23 @@ def run_migrate(
             with conn.cursor() as cur:
                 failures = verify_migrations(cur, sql_dir=sql_dir, min_version=ORDERED_MIGRATION_MIN)
             return {"ok": not failures, "failures": failures}
+
+        if provision_roles_only:
+            roles = ensure_roles_and_schema(
+                conn,
+                cards_password=cards_password,
+                worker_password=worker_password,
+                ops_password=ops_password,
+                monitor_password=monitor_password,
+                backup_password=backup_password,
+                recovery_password=recovery_password,
+                allow_nologin_cards=allow_nologin_cards,
+                allow_existing_login_cards=True,
+            )
+            return {"ok": True, "roles": roles}
+
+        if do_reapply_grants:
+            return reapply_grants(conn, sql_dir=sql_dir)
 
         if dry_run:
             conn.set_session(readonly=True)
@@ -514,6 +849,8 @@ def run_migrate(
                     worker_password=worker_password,
                     ops_password=ops_password,
                     monitor_password=monitor_password,
+                    backup_password=backup_password,
+                    recovery_password=recovery_password,
                     allow_nologin_cards=allow_nologin_cards,
                     allow_existing_login_cards=adopt_v1,
                 )
@@ -549,6 +886,8 @@ def run_migrate(
             worker_password=worker_password,
             ops_password=ops_password,
             monitor_password=monitor_password,
+            backup_password=backup_password,
+            recovery_password=recovery_password,
             allow_nologin_cards=allow_nologin_cards,
             allow_existing_login_cards=adopt_v1,
         )
@@ -583,6 +922,33 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--sql-dir", type=pathlib.Path, default=SQL_DIR, help="Directory containing ordered SQL migrations")
     ap.add_argument("--verify", action="store_true", help="Read-only verification of applied migrations")
     ap.add_argument(
+        "--verify-logins",
+        action="store_true",
+        help="Open real PostgreSQL connections for configured non-owner runtime roles and verify identity/attributes",
+    )
+    ap.add_argument(
+        "--provision-roles-only",
+        action="store_true",
+        help="Create/sync extensions and least-privilege roles without running SQL migrations (restore step 1)",
+    )
+    ap.add_argument(
+        "--reapply-grants",
+        action="store_true",
+        help="Re-apply deterministic post-restore grants/RLS without mutating schema_migration (restore step 3)",
+    )
+    ap.add_argument(
+        "--tx-file",
+        type=pathlib.Path,
+        default=None,
+        help="Execute a staged socketless migration transaction JSON while holding watch.lock across SQL commit",
+    )
+    ap.add_argument(
+        "--watch-lock",
+        type=pathlib.Path,
+        default=None,
+        help="Optional explicit watch.lock path when running --tx-file",
+    )
+    ap.add_argument(
         "--dry-run",
         action="store_true",
         help="Run all precondition checks in a read-only transaction and print the JSON plan without mutating PG",
@@ -605,21 +971,61 @@ def main(argv: list[str] | None = None) -> int:
         worker_pw = os.environ.get("DOKIMASIA_WORKER_PGPASSWORD", "").strip() or None
         ops_pw = os.environ.get("DOKIMASIA_OPS_PGPASSWORD", "").strip() or None
         monitor_pw = os.environ.get("DOKIMASIA_MONITOR_PGPASSWORD", "").strip() or None
-        result = run_migrate(
-            dsn,
-            commit=args.commit,
-            cards_password=cards_pw,
-            worker_password=worker_pw,
-            ops_password=ops_pw,
-            monitor_password=monitor_pw,
-            allow_nologin_cards=args.test_roles,
-            adopt_v1=args.adopt_v1_baseline,
-            verify_only=args.verify,
-            dry_run=args.dry_run,
-            sql_dir=args.sql_dir,
-        )
+        backup_pw = os.environ.get("DOKIMASIA_BACKUP_PGPASSWORD", "").strip() or None
+        recovery_pw = os.environ.get("DOKIMASIA_RECOVERY_PGPASSWORD", "").strip() or None
+        if args.tx_file is not None:
+            result = run_staged_migration_tx(
+                args.tx_file,
+                dsn=dsn,
+                sql_dir=args.sql_dir,
+                watch_lock_path=args.watch_lock,
+                cards_password=cards_pw,
+                worker_password=worker_pw,
+                ops_password=ops_pw,
+                monitor_password=monitor_pw,
+                backup_password=backup_pw,
+                recovery_password=recovery_pw,
+                allow_nologin_cards=args.test_roles,
+            )
+        elif args.verify_logins:
+            result = verify_role_logins(
+                dsn,
+                role_passwords={
+                    "dokimasia_cards": cards_pw,
+                    "dokimasia_worker": worker_pw,
+                    "dokimasia_ops": ops_pw,
+                    "dokimasia_monitor": monitor_pw,
+                    "dokimasia_backup": backup_pw,
+                    "dokimasia_recovery": recovery_pw,
+                },
+                explicit_role_dsns={
+                    "dokimasia_cards": os.environ.get("DOKIMASIA_CARDS_DSN", "").strip() or None,
+                    "dokimasia_worker": os.environ.get("DOKIMASIA_WORKER_DSN", "").strip() or None,
+                    "dokimasia_ops": os.environ.get("DOKIMASIA_OPS_DSN", "").strip() or None,
+                    "dokimasia_monitor": os.environ.get("DOKIMASIA_MONITOR_DSN", "").strip() or None,
+                    "dokimasia_backup": os.environ.get("DOKIMASIA_BACKUP_DSN", "").strip() or None,
+                },
+            )
+        else:
+            result = run_migrate(
+                dsn,
+                commit=args.commit,
+                cards_password=cards_pw,
+                worker_password=worker_pw,
+                ops_password=ops_pw,
+                monitor_password=monitor_pw,
+                backup_password=backup_pw,
+                recovery_password=recovery_pw,
+                allow_nologin_cards=args.test_roles,
+                adopt_v1=args.adopt_v1_baseline,
+                verify_only=args.verify,
+                dry_run=args.dry_run,
+                provision_roles_only=args.provision_roles_only,
+                do_reapply_grants=args.reapply_grants,
+                sql_dir=args.sql_dir,
+            )
     except Exception as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}, indent=2), file=sys.stderr)
+        print(json.dumps({"ok": False, "error": _sanitize_error(exc)}, indent=2), file=sys.stderr)
         return 1
 
     print(json.dumps(result, indent=2, default=str))

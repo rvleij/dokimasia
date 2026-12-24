@@ -75,6 +75,9 @@ def db(role=None):
             'dokimasia_worker',
             'dokimasia_ops',
             'dokimasia_monitor',
+            'dokimasia_backup',
+            'dokimasia_recovery',
+            'dokimasia_mailbox_worker_base',
         )
         with conn, conn.cursor() as cur:
             cur.execute('SET ROLE ' + role)
@@ -158,10 +161,11 @@ def schema_fingerprint(cur) -> str:
     cur.execute("SELECT version, name, sha256 FROM dokimasia.schema_migration ORDER BY version")
     parts['migs'] = cur.fetchall()
     cur.execute(
-        "SELECT rolname, rolcanlogin, COALESCE(rolconfig, ARRAY[]::text[]) "
+        "SELECT rolname, rolcanlogin, rolbypassrls, COALESCE(rolconfig, ARRAY[]::text[]) "
         "FROM pg_roles WHERE rolname IN ("
-        "'dokimasia_cards', 'dokimasia_research_ready', "
-        "'dokimasia_worker', 'dokimasia_ops', 'dokimasia_monitor'"
+        "'dokimasia_cards', 'dokimasia_research_ready', 'dokimasia_mailbox_worker_base', "
+        "'dokimasia_worker', 'dokimasia_ops', 'dokimasia_monitor', "
+        "'dokimasia_backup', 'dokimasia_recovery'"
         ") ORDER BY 1"
     )
     parts['roles'] = cur.fetchall()
@@ -172,9 +176,12 @@ def _roles_ready(cur) -> bool:
     expected_roles = (
         'dokimasia_cards',
         'dokimasia_research_ready',
+        'dokimasia_mailbox_worker_base',
         'dokimasia_worker',
         'dokimasia_ops',
         'dokimasia_monitor',
+        'dokimasia_backup',
+        'dokimasia_recovery',
     )
     cur.execute(
         "SELECT rolname, rolcanlogin, COALESCE(rolconfig, ARRAY[]::text[]) "

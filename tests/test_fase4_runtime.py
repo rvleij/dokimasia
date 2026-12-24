@@ -153,11 +153,11 @@ class MultiMailboxRunnerTests(unittest.TestCase):
             dry_run=True,
             env={
                 "PATH": "/usr/bin",
-                "PGHOST": "postgres",
-                "PGPORT": "5432",
-                "PGDATABASE": "dokimasia",
-                "PGUSER": "dokimasia",
-                "PGPASSWORD": "p@ss:w/rd#?%&",
+                "DOKIMASIA_WORKER_PGHOST": "postgres",
+                "DOKIMASIA_WORKER_PGPORT": "5432",
+                "DOKIMASIA_WORKER_PGDATABASE": "dokimasia",
+                "DOKIMASIA_WORKER_PGUSER": "dokimasia_worker",
+                "DOKIMASIA_WORKER_PGPASSWORD": "p@ss:w/rd#?%&",
             },
             spawn=fake_spawn,
         )
@@ -172,7 +172,7 @@ class MultiMailboxRunnerTests(unittest.TestCase):
         self.assertEqual(spawned[0][1][instmod.INSTANCE_CONFIG_ENV], str(inst_path))
         self.assertEqual(
             spawned[0][1]["DOKIMASIA_DSN"],
-            "postgresql://dokimasia:p%40ss%3Aw%2Frd%23%3F%25%26@postgres:5432/dokimasia",
+            "postgresql://dokimasia_worker:p%40ss%3Aw%2Frd%23%3F%25%26@postgres:5432/dokimasia",
         )
         self.assertEqual(spawned[1][1]["DOKIMASIA_USER"], "bob")
 

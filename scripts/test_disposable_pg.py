@@ -34,7 +34,11 @@ PG_IMAGE = os.environ.get(
 )
 # Test modules that mutate cluster-global PostgreSQL roles (e.g. ALTER ROLE dokimasia_cards LOGIN/NOLOGIN)
 # and therefore must run serially after parallel workers complete.
-SERIAL_TEST_NAMES = frozenset({"test_v1_release_bootstrap_pg.py"})
+SERIAL_TEST_NAMES = frozenset({
+    "test_v1_release_bootstrap_pg.py",
+    "test_least_privilege_grants_pg.py",
+    "test_backup_restore_pg.py",
+})
 _PG_MARKER_RE = re.compile(r"DecisionFixture|DOKIMASIA_DECISIONS_TEST_SOCKET")
 _HEAVY_SUBPROC_RE = re.compile(r"extract_sandboxed|pymupdf|tesseract|bwrap|attachment_text")
 

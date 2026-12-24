@@ -271,8 +271,8 @@ class MigrateBaselinePgTests(unittest.TestCase):
             allow_nologin_cards=True,
         )
         self.assertTrue(res1["ok"])
-        self.assertEqual(res1["migration"]["applied"], list(range(1, 24)))
-        self.assertEqual(res1["migration"]["current_version"], 23)
+        self.assertEqual(res1["migration"]["applied"], list(range(1, 25)))
+        self.assertEqual(res1["migration"]["current_version"], 24)
         self.assertEqual(res1["migration"]["phase"], "post-017")
 
         # Verify read-only check passes and fresh defaults are active + UTC
@@ -344,7 +344,7 @@ class MigrateBaselinePgTests(unittest.TestCase):
         self.assertTrue(adopted["ok"])
         self.assertEqual(adopted["adopted"]["status"], "adopted")
         self.assertEqual(adopted["adopted"]["version"], 1)
-        self.assertEqual(adopted["migration"]["current_version"], 23)
+        self.assertEqual(adopted["migration"]["current_version"], 24)
 
         # Subsequent verify passes cleanly and re-running adopt is idempotent
         v_after = migrate.run_migrate(_admin_dsn(), verify_only=True)
@@ -600,6 +600,10 @@ class MigrateBaselinePgTests(unittest.TestCase):
 
             st = store.Store(worker_dsn)
             try:
+                st._exec(
+                    "INSERT INTO dokimasia.mailbox(addr) VALUES (%s) ON CONFLICT DO NOTHING",
+                    ("runtime_role_probe@example.org",),
+                )
                 st.set_last_uid("runtime_role_probe@example.org", 77)
                 self.assertEqual(st.last_uid("runtime_role_probe@example.org"), 77)
             finally:
@@ -627,10 +631,15 @@ class MigrateBaselinePgTests(unittest.TestCase):
             try:
                 with mconn.cursor() as cur:
                     cur.execute(
+                        "SELECT last_uid FROM dokimasia.monitor_health_summary WHERE mailbox = %s",
+                        ("runtime_role_probe@example.org",),
+                    )
+                    self.assertEqual(cur.fetchone()[0], "77")
+                with self.assertRaises(psycopg2.errors.InsufficientPrivilege), mconn.cursor() as cur:
+                    cur.execute(
                         "SELECT v FROM dokimasia.meta WHERE k = %s",
                         ("last_uid:runtime_role_probe@example.org",),
                     )
-                    self.assertEqual(cur.fetchone()[0], "77")
             finally:
                 mconn.close()
         finally:
