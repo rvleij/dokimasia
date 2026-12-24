@@ -118,6 +118,43 @@ class SenderFactsTest(unittest.TestCase):
         msg = F.parse_message(load("newsletter.eml"))
         self.assertEqual(F.bulk_reason(msg), "list-unsubscribe")
 
+    def test_tone_extract_infra_handles_quoted_ar_and_ignores_smuggled_values(self):
+        from dokimasia import tone
+
+        msg = EmailMessage()
+        msg["From"] = "News <news@example.org>"
+        msg["Authentication-Results"] = (
+            'strato.com; dmarc=pass header.from="example.org"; '
+            'dkim=pass header.d="example.org" header.s="s1"'
+        )
+        infra = tone.extract_infra(msg)
+        self.assertEqual(infra["dkim_domain"], "example.org")
+        self.assertEqual(infra["dkim_selector"], "s1")
+
+        # Comments and quoted values on other properties must not smuggle dkim_domain or selector.
+        smuggled = EmailMessage()
+        smuggled["From"] = "News <news@example.org>"
+        smuggled["Authentication-Results"] = (
+            'strato.com; spf=pass smtp.mailfrom="header.d=evil.example header.s=bad"; '
+            'dkim=pass (header.d=comment.example header.s=c1) '
+            'reason="header.d=reason.example header.s=r1"'
+        )
+        infra_smuggled = tone.extract_infra(smuggled)
+        self.assertEqual(infra_smuggled["dkim_domain"], "")
+        self.assertEqual(infra_smuggled["dkim_selector"], "")
+
+        # Malformed double-dot domain is rejected; punycode TLD and deep adjacent quotes do not crash.
+        many_quotes = '""' * 2000
+        bad_dom = EmailMessage()
+        bad_dom["From"] = "News <news@example.org>"
+        bad_dom["Authentication-Results"] = f'strato.com; spf=pass smtp.mailfrom={many_quotes}; dkim=pass header.d="..example.org"'
+        self.assertEqual(tone.extract_infra(bad_dom)["dkim_domain"], "")
+
+        puny = EmailMessage()
+        puny["From"] = "News <news@example.xn--p1ai>"
+        puny["Authentication-Results"] = 'strato.com; dkim=pass header.d="example.xn--p1ai" header.s="s1"'
+        self.assertEqual(tone.extract_infra(puny)["dkim_domain"], "example.xn--p1ai")
+
 
 class BrandMentionTest(unittest.TestCase):
     """A brand is named in whole words. A substring test flagged innocent mail (2026-11-05)."""

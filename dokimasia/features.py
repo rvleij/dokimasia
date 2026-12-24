@@ -216,48 +216,458 @@ def is_apple_private_relay(host_or_addr: str) -> bool:
     return val.rstrip(".") == APPLE_PRIVATE_RELAY_DOMAIN
 
 
-def _strip_ar_comments_and_quotes(value: str) -> str:
-    """Replace RFC 8601/5322 quoted strings and `(...)` comments with spaces.
+_AR_IDENT_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
+_AR_VERSION_RE = re.compile(r"[0-9]+")
+_AR_PROP_START_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*\.[A-Za-z][A-Za-z0-9_-]*=")
+_AR_FORBIDDEN_VALUE_CHARS = frozenset(',<>"\\;()')
+_AR_DELIM_CHARS = frozenset(" \t\r\n;(")
 
-    Prevents attacker-controlled local-parts or comments (e.g.
-    `smtp.mailfrom="x; dmarc=pass"@evil.example` or `(; dmarc=pass)`) from smuggling
-    synthetic authentication clauses into `Authentication-Results` parsing.
-    Unclosed quotes or comments fail closed by masking the remainder of the value.
+
+@dataclass(frozen=True, repr=False)
+class ArClause:
+    """One parsed RFC 8601 Authentication-Results clause (transient; never persist)."""
+    method: str
+    result: str
+    props: tuple[tuple[str, tuple[str | None, ...]], ...]
+    standalone_smtp_auth: bool = False
+    truncated: bool = False
+
+    def values(self, name: str) -> tuple[str | None, ...]:
+        target = name.lower()
+        for key, vals in self.props:
+            if key == target:
+                return vals
+        return ()
+
+
+def _skip_ar_cfws(text: str, pos: int) -> tuple[int, bool]:
+    """Skip RFC 8601/5322 whitespace and nested `(...)` comments.
+
+    Returns `(new_pos, True)` on success, or `(len(text), False)` on an unclosed
+    comment so callers fail closed on the remainder of the header.
     """
-    out: list[str] = []
-    in_quote = False
-    escape = False
-    comment_depth = 0
-    for ch in value or "":
-        if in_quote:
-            if escape:
-                escape = False
-            elif ch == "\\":
-                escape = True
-            elif ch == '"':
-                in_quote = False
-            out.append(" ")
+    n = len(text)
+    while pos < n:
+        ch = text[pos]
+        if ch in " \t\r\n":
+            pos += 1
             continue
-        if comment_depth:
-            if escape:
-                escape = False
-            elif ch == "\\":
-                escape = True
-            elif ch == "(":
-                comment_depth += 1
-            elif ch == ")":
-                comment_depth -= 1
-            out.append(" ")
+        if ch == "(":
+            depth = 1
+            pos += 1
+            while pos < n and depth > 0:
+                c = text[pos]
+                if c == "\\":
+                    pos += 2
+                elif c == "(":
+                    depth += 1
+                    pos += 1
+                elif c == ")":
+                    depth -= 1
+                    pos += 1
+                else:
+                    pos += 1
+            if depth > 0:
+                return n, False
             continue
-        if ch == '"':
-            in_quote = True
-            out.append(" ")
-        elif ch == "(":
-            comment_depth = 1
-            out.append(" ")
+        break
+    return pos, True
+
+
+def _scan_ar_quoted_segment(text: str, pos: int) -> tuple[str | None, int, bool]:
+    """Scan a single RFC 8601/5322 quoted string starting at `pos` (`text[pos] == '"'`).
+
+    Strictly non-recursive. Respects `\\` escapes while locating the closing quote
+    so `\\"` cannot break out to smuggle clauses. Returns `(None, new_pos, True)`
+    if any escape sequence occurred, `(raw_inner, new_pos, True)` for a clean
+    quoted string, or `(None, len(text), False)` if the quote is unclosed.
+    """
+    n = len(text)
+    pos += 1
+    start = pos
+    has_escape = False
+    while pos < n:
+        ch = text[pos]
+        if ch == "\\":
+            has_escape = True
+            pos += 2
+        elif ch == '"':
+            raw_inner = text[start:pos]
+            return (None if has_escape else raw_inner), pos + 1, True
         else:
-            out.append(ch)
-    return "".join(out)
+            pos += 1
+    return None, n, False
+
+
+def _consume_ar_glued_tail(text: str, pos: int) -> tuple[int, bool, bool]:
+    """Iteratively consume any contiguous non-delimiter characters (including adjacent quotes).
+
+    Only whitespace, `;`, and `(` terminate an AR token; bare `)` is NOT a delimiter.
+    Returns `(new_pos, had_tail, ok)` with O(1) stack depth.
+    """
+    n = len(text)
+    had_tail = False
+    while pos < n and text[pos] not in _AR_DELIM_CHARS:
+        had_tail = True
+        if text[pos] == '"':
+            _, pos, ok = _scan_ar_quoted_segment(text, pos)
+            if not ok:
+                return n, True, False
+        else:
+            pos += 1
+    return pos, had_tail, True
+
+
+def _read_ar_quoted(text: str, pos: int) -> tuple[str | None, int, bool]:
+    """Read an RFC 8601/5322 quoted string and fail closed on escapes or glued trailing text."""
+    val, pos, ok = _scan_ar_quoted_segment(text, pos)
+    if not ok:
+        return None, pos, False
+    pos, had_tail, ok = _consume_ar_glued_tail(text, pos)
+    if not ok:
+        return None, pos, False
+    if had_tail:
+        return None, pos, True
+    return val, pos, True
+
+
+def _read_ar_unquoted(text: str, pos: int) -> tuple[str, int]:
+    """Read contiguous unquoted non-delimiter characters (`)` stays part of the token)."""
+    n = len(text)
+    start = pos
+    while pos < n and text[pos] not in _AR_DELIM_CHARS and text[pos] != '"':
+        pos += 1
+    return text[start:pos], pos
+
+
+def _read_ar_pvalue(text: str, pos: int, *, allow_empty_before_prop: bool) -> tuple[str | None, int, bool]:
+    """Read one RFC 8601 `pvalue` after `=` and optional CFWS."""
+    n = len(text)
+    if pos >= n or text[pos] == ";":
+        return "", pos, True
+    if text[pos] == '"':
+        return _read_ar_quoted(text, pos)
+    tok, end = _read_ar_unquoted(text, pos)
+    if allow_empty_before_prop and (_AR_PROP_START_RE.match(tok) or tok.lower().startswith("reason=")):
+        return "", pos, True
+    if end < n and text[end] == '"':
+        # Reject adjacent quote glued to unquoted text while consuming it safely.
+        end, _, ok = _consume_ar_glued_tail(text, end)
+        return None, end, ok
+    return tok, end, True
+
+
+def _skip_ar_token(text: str, pos: int) -> tuple[int, bool]:
+    """Consume the remainder of a malformed non-delimiter token (quote-aware)."""
+    pos, _, ok = _consume_ar_glued_tail(text, pos)
+    return pos, ok
+
+
+def _skip_to_ar_semicolon(text: str, pos: int) -> tuple[int, bool]:
+    """Advance past the next top-level `;` outside comments and quoted strings."""
+    n = len(text)
+    while pos < n:
+        pos, ok = _skip_ar_cfws(text, pos)
+        if not ok:
+            return n, False
+        if pos >= n:
+            return n, True
+        if text[pos] == ";":
+            return pos + 1, True
+        if text[pos] == '"':
+            _, pos, ok = _read_ar_quoted(text, pos)
+            if not ok:
+                return n, False
+        else:
+            pos += 1
+    return n, True
+
+
+def _split_ar_body(raw_header: str) -> str:
+    """Return the portion of an Authentication-Results header after the first top-level `;`."""
+    text = raw_header or ""
+    pos, n = 0, len(text)
+    while pos < n:
+        pos, ok = _skip_ar_cfws(text, pos)
+        if not ok or pos >= n:
+            return ""
+        if text[pos] == ";":
+            return text[pos + 1:]
+        if text[pos] == '"':
+            _, pos, ok = _read_ar_quoted(text, pos)
+            if not ok:
+                return ""
+        else:
+            pos += 1
+    return ""
+
+
+def parse_ar_clauses(body: str) -> tuple[ArClause, ...]:
+    """Parse semicolon-delimited RFC 8601 `resinfo` clauses in linear time.
+
+    Strips `(...)` comments as CFWS, splits `;` strictly outside comments and
+    quoted strings, enforces CFWS boundaries between properties, supports
+    optional `method/version` and quoted `pvalue` tokens, and fails closed on
+    unclosed quotes or comments.
+    """
+    text = body or ""
+    n = len(text)
+    pos = 0
+    clauses: list[ArClause] = []
+
+    while pos < n:
+        pos, ok = _skip_ar_cfws(text, pos)
+        if not ok or pos >= n:
+            break
+        if text[pos] == ";":
+            pos += 1
+            continue
+
+        m = _AR_IDENT_RE.match(text, pos)
+        if not m:
+            pos, ok = _skip_to_ar_semicolon(text, pos)
+            if not ok:
+                break
+            continue
+
+        head_kw = m.group(0)
+        pos = m.end()
+        pos, ok = _skip_ar_cfws(text, pos)
+        if not ok:
+            break
+
+        method = ""
+        result = ""
+        standalone_smtp_auth = False
+        prop_map: dict[str, list[str | None]] = {}
+        abort = False
+
+        if pos < n and text[pos] == ".":
+            # Possible standalone `smtp.auth=...` clause.
+            pos += 1
+            pos, ok = _skip_ar_cfws(text, pos)
+            if not ok:
+                break
+            m2 = _AR_IDENT_RE.match(text, pos)
+            if not m2:
+                pos, ok = _skip_to_ar_semicolon(text, pos)
+                if not ok:
+                    break
+                continue
+            prop_name = f"{head_kw}.{m2.group(0)}".lower()
+            pos = m2.end()
+            pos, ok = _skip_ar_cfws(text, pos)
+            if not ok:
+                break
+            if pos >= n or text[pos] != "=":
+                pos, ok = _skip_to_ar_semicolon(text, pos)
+                if not ok:
+                    break
+                continue
+            after_eq = pos + 1
+            pos, ok = _skip_ar_cfws(text, after_eq)
+            if not ok:
+                if prop_name == "smtp.auth":
+                    clauses.append(ArClause("", "", ((prop_name, (None,)),), True, True))
+                break
+            val, pos, ok = _read_ar_pvalue(text, pos, allow_empty_before_prop=(pos > after_eq))
+            if prop_name != "smtp.auth":
+                if not ok:
+                    break
+                pos, ok = _skip_to_ar_semicolon(text, pos)
+                if not ok:
+                    break
+                continue
+            standalone_smtp_auth = True
+            prop_map[prop_name] = [val]
+            if not ok:
+                abort = True
+        else:
+            if pos < n and text[pos] == "/":
+                pos += 1
+                pos, ok = _skip_ar_cfws(text, pos)
+                if not ok:
+                    break
+                vm = _AR_VERSION_RE.match(text, pos)
+                if not vm:
+                    pos, ok = _skip_to_ar_semicolon(text, pos)
+                    if not ok:
+                        break
+                    continue
+                pos = vm.end()
+                pos, ok = _skip_ar_cfws(text, pos)
+                if not ok:
+                    break
+            if pos >= n or text[pos] != "=":
+                pos, ok = _skip_to_ar_semicolon(text, pos)
+                if not ok:
+                    break
+                continue
+            after_eq = pos + 1
+            pos, ok = _skip_ar_cfws(text, after_eq)
+            if not ok:
+                clauses.append(ArClause(head_kw.lower(), "", (), False, True))
+                break
+            had_cfws_after_eq = pos > after_eq
+            method = head_kw.lower()
+            if pos < n and text[pos] == '"':
+                # RFC 8601 `result` is an unquoted Keyword; consume safely and map to invalid.
+                _, pos, ok = _read_ar_quoted(text, pos)
+                result = ""
+                if not ok:
+                    abort = True
+            else:
+                res_tok, res_end = _read_ar_unquoted(text, pos)
+                if had_cfws_after_eq and (_AR_PROP_START_RE.match(res_tok) or res_tok.lower().startswith("reason=")):
+                    result = ""
+                elif res_end < n and text[res_end] == '"':
+                    pos, _, ok = _consume_ar_glued_tail(text, res_end)
+                    result = ""
+                    if not ok:
+                        abort = True
+                else:
+                    result = res_tok.lower()
+                    pos = res_end
+
+        while not abort and pos < n:
+            pos, ok = _skip_ar_cfws(text, pos)
+            if not ok:
+                abort = True
+                break
+            if pos >= n:
+                break
+            if text[pos] == ";":
+                pos += 1
+                break
+            if text[pos] == '"':
+                _, pos, ok = _read_ar_quoted(text, pos)
+                if not ok:
+                    abort = True
+                    break
+                continue
+            m1 = _AR_IDENT_RE.match(text, pos)
+            if not m1:
+                pos, ok = _skip_ar_token(text, pos)
+                if not ok:
+                    abort = True
+                    break
+                continue
+            k1 = m1.group(0)
+            p_after = m1.end()
+            p_next, ok = _skip_ar_cfws(text, p_after)
+            if not ok:
+                abort = True
+                break
+            had_cfws_after_key = p_next > p_after
+            full_key = k1.lower()
+            if p_next < n and text[p_next] == ".":
+                p_dot = p_next + 1
+                p_dot_cfws, ok = _skip_ar_cfws(text, p_dot)
+                if not ok:
+                    abort = True
+                    break
+                m2 = _AR_IDENT_RE.match(text, p_dot_cfws)
+                if m2:
+                    full_key = f"{k1}.{m2.group(0)}".lower()
+                    p_after = m2.end()
+                    p_next, ok = _skip_ar_cfws(text, p_after)
+                    if not ok:
+                        abort = True
+                        break
+                    had_cfws_after_key = p_next > p_after
+                else:
+                    pos, ok = _skip_ar_token(text, p_dot_cfws)
+                    if not ok:
+                        abort = True
+                        break
+                    continue
+            if p_next < n and text[p_next] == "=":
+                after_eq = p_next + 1
+                pos, ok = _skip_ar_cfws(text, after_eq)
+                if not ok:
+                    prop_map.setdefault(full_key, []).append(None)
+                    abort = True
+                    break
+                val, pos, ok = _read_ar_pvalue(text, pos, allow_empty_before_prop=(pos > after_eq))
+                prop_map.setdefault(full_key, []).append(val)
+                if not ok:
+                    abort = True
+                    break
+            elif had_cfws_after_key or p_next >= n or text[p_next] == ";":
+                pos = p_next
+            else:
+                pos, ok = _skip_ar_token(text, p_after)
+                if not ok:
+                    abort = True
+                    break
+
+        clauses.append(
+            ArClause(
+                method,
+                result,
+                tuple((k, tuple(v)) for k, v in prop_map.items()),
+                standalone_smtp_auth,
+                abort,
+            )
+        )
+        if abort:
+            break
+
+    return tuple(clauses)
+
+
+def has_unscoped_dmarc_fail(raw_header: str) -> bool:
+    """Return True when an Authentication-Results header contains a top-level `dmarc=fail` clause."""
+    body = _split_ar_body(raw_header)
+    if not body:
+        return False
+    return any(clause.method == "dmarc" and clause.result == "fail" for clause in parse_ar_clauses(body))
+
+
+def _clean_ar_token(value: str | None) -> str:
+    """Validate a strict fail-closed AR property value.
+
+    Rejects empty/None values, whitespace, C0/DEL/C1 controls, surrogateescape
+    code points, invisible Unicode format characters, and structural delimiters.
+    """
+    if not isinstance(value, str) or not value:
+        return ""
+    for ch in value:
+        code = ord(ch)
+        if (
+            ch.isspace()
+            or code < 32
+            or 0x7F <= code <= 0x9F
+            or 0xD800 <= code <= 0xDFFF
+            or ch in _AR_FORBIDDEN_VALUE_CHARS
+            or unicodedata.category(ch) in ("Cc", "Cf", "Cs")
+        ):
+            return ""
+    return value
+
+
+def _strip_single_trailing_dot(domain: str) -> str:
+    return domain[:-1] if domain.endswith(".") else domain
+
+
+def _extract_ar_domain(value: str | None, *, allow_address: bool = False,
+                       require_at: bool = False, allow_empty_local: bool = False) -> str:
+    """Extract a normalized domain from a validated AR property value, or '' on any anomaly."""
+    clean = _clean_ar_token(value)
+    if not clean:
+        return ""
+    if "@" in clean:
+        if not (allow_address or require_at) or clean.count("@") != 1:
+            return ""
+        local, dom = clean.split("@", 1)
+        if (not local and not allow_empty_local) or not dom:
+            return ""
+    else:
+        if require_at:
+            return ""
+        dom = clean
+    dom = _strip_single_trailing_dot(dom).lower()
+    return dom if dom and not dom.endswith(".") else ""
 
 
 def _trusted_stamp(msg: EmailMessage, authserv_id: str) -> tuple[str, str, bool]:
@@ -309,17 +719,19 @@ def independent_reply_redirect(msg: EmailMessage) -> bool:
                 and not is_shared_mailbox_domain(sender))
 
 
-def _aligned_dmarc(from_addr: str, clause: str, *, require_header_from: bool) -> bool:
+def _aligned_dmarc(from_addr: str, clause: ArClause, *, require_header_from: bool) -> bool:
     """A trusted DMARC pass binds one From. Validate header.from whenever supplied."""
     from_domain = from_addr.rpartition("@")[2].rstrip(".")
     if not from_domain:
         return False
-    values = re.findall(r"(?:^|\s)header\.from\s*=\s*([^\s]*)", clause, re.I | re.ASCII)
+    values = clause.values("header.from")
     if not values:
         return not require_header_from
-    if len(values) != 1 or not values[0]:
+    if len(values) != 1:
         return False
-    domain = values[0].lower().rstrip(".")
+    domain = _extract_ar_domain(values[0], allow_address=True, allow_empty_local=False)
+    if not domain:
+        return False
     if is_apple_private_relay(from_domain):
         return domain in (APPLE_PRIVATE_RELAY_DOMAIN, "appleid.com")
     # Include private suffixes so unrelated tenants can't share an alignment.
@@ -328,29 +740,25 @@ def _aligned_dmarc(from_addr: str, clause: str, *, require_header_from: bool) ->
     return bool(sender and sender == psl_domain(domain))
 
 
-def _aligned_dkim_clause(from_addr: str, clause: str) -> bool:
+def _aligned_dkim_clause(from_addr: str, clause: ArClause) -> bool:
     """Return True when a DKIM-pass clause cryptographically aligns with From's registrable domain."""
     from_domain = (from_addr or "").rpartition("@")[2].strip().rstrip(".").lower()
     if not from_domain:
         return False
-    d_vals = re.findall(r"(?:^|\s)header\.d\s*=\s*([^\s]*)", clause, re.I | re.ASCII)
-    i_vals = re.findall(r"(?:^|\s)header\.i\s*=\s*([^\s]*)", clause, re.I | re.ASCII)
+    d_vals = clause.values("header.d")
+    i_vals = clause.values("header.i")
     if len(d_vals) > 1 or len(i_vals) > 1:
         return False
     if len(d_vals) == 1:
-        dom = d_vals[0].lower().rstrip(".")
+        dom = _extract_ar_domain(d_vals[0], allow_address=False)
         if not dom:
             return False
         if len(i_vals) == 1:
-            if "@" not in i_vals[0]:
-                return False
-            i_dom = i_vals[0].rsplit("@", 1)[1].lower().rstrip(".")
+            i_dom = _extract_ar_domain(i_vals[0], require_at=True, allow_empty_local=True)
             if not i_dom or not (i_dom == dom or i_dom.endswith("." + dom)):
                 return False
     elif len(i_vals) == 1:
-        if "@" not in i_vals[0]:
-            return False
-        dom = i_vals[0].rsplit("@", 1)[1].lower().rstrip(".")
+        dom = _extract_ar_domain(i_vals[0], require_at=True, allow_empty_local=True)
         if not dom:
             return False
     else:
@@ -366,16 +774,16 @@ def _aligned_dkim_clause(from_addr: str, clause: str) -> bool:
 _DKIM_DOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$")
 
 
-def _extract_dkim_clause_domain(clause: str) -> str:
+def _extract_dkim_clause_domain(clause: ArClause) -> str:
     """Extract normalized header.d (or header.i domain only) from a DKIM Authentication-Results clause."""
-    d_vals = re.findall(r"(?:^|\s)header\.d\s*=\s*([^\s]*)", clause, re.I | re.ASCII)
+    d_vals = clause.values("header.d")
     if len(d_vals) == 1:
-        dom = d_vals[0].strip().lower().rstrip(".")
+        dom = _extract_ar_domain(d_vals[0], allow_address=False)
         if dom and len(dom) <= 253 and _DKIM_DOMAIN_RE.fullmatch(dom) and "." in dom:
             return dom
-    i_vals = re.findall(r"(?:^|\s)header\.i\s*=\s*([^\s]*)", clause, re.I | re.ASCII)
-    if len(i_vals) == 1 and "@" in i_vals[0]:
-        dom = i_vals[0].rsplit("@", 1)[1].strip().lower().rstrip(".")
+    i_vals = clause.values("header.i")
+    if len(i_vals) == 1:
+        dom = _extract_ar_domain(i_vals[0], require_at=True, allow_empty_local=True)
         if dom and len(dom) <= 253 and _DKIM_DOMAIN_RE.fullmatch(dom) and "." in dom:
             return dom
     return ""
@@ -392,7 +800,7 @@ class AuthResults:
     spf: str
     dkim: str
     dmarc: str
-    dkim_passes: tuple[str, ...]
+    dkim_passes: tuple[ArClause, ...]
     dkim_aligned: bool = False
     dkim_fails: tuple[str, ...] = ()
 
@@ -403,22 +811,21 @@ def trusted_auth_results(msg: EmailMessage, authserv_id: str, *, require_header_
     from_addr = _single_from(msg)
     results = {}
     repeated = set()
-    dkim_passes = []
+    dkim_passes: list[ArClause] = []
     dkim_fails: list[str] = []
-    submissions = []
-    for part in _strip_ar_comments_and_quotes(body).split(";"):
-        clause = part.strip()
-        match = re.match(r"(spf|dkim|dmarc|auth)\s*=\s*(\S*)", clause, re.I | re.ASCII)
-        if not match:
-            # Some edges write a standalone smtp.auth property.
-            if clause.lower().startswith("smtp.auth="):
-                submissions.append(clause)
+    submissions: list[ArClause] = []
+    for clause in parse_ar_clauses(body):
+        if clause.standalone_smtp_auth:
+            submissions.append(clause)
             continue
-        method, value = (s.lower() for s in match.groups())
+        method = clause.method
+        if method not in ("spf", "dkim", "dmarc", "auth"):
+            continue
+        value = clause.result
         if method in results:
             repeated.add(method)
         results.setdefault(method, value if re.fullmatch(r"[a-z0-9_]+", value) else "other")
-        if method == "dkim" and value == "pass":
+        if method == "dkim" and value == "pass" and not clause.truncated:
             dkim_passes.append(clause)
         elif method == "dkim" and value == "fail":
             fail_dom = _extract_dkim_clause_domain(clause)
@@ -427,8 +834,9 @@ def trusted_auth_results(msg: EmailMessage, authserv_id: str, *, require_header_
         if method == "dmarc":
             if value == "fail":
                 results["dmarc"] = "fail"
-            elif value == "pass" and results["dmarc"] == "pass" and not _aligned_dmarc(
-                    from_addr, clause, require_header_from=require_header_from):
+            elif value == "pass" and results["dmarc"] == "pass" and (
+                    clause.truncated or not _aligned_dmarc(
+                        from_addr, clause, require_header_from=require_header_from)):
                 results["dmarc"] = "none"
         if method == "auth" and value == "pass":
             submissions.append(clause)
@@ -437,10 +845,13 @@ def trusted_auth_results(msg: EmailMessage, authserv_id: str, *, require_header_
     if "dmarc" in repeated and results["dmarc"] == "pass":
         results["dmarc"] = "none"
     submitted_as = ""
-    if from_addr and len(submissions) == 1 and "auth" not in repeated and results.get("auth", "pass") == "pass":
-        identities = re.findall(r"(?:^|\s)smtp\.auth=([^\s]*)", submissions[0].lower())
-        if len(identities) == 1 and re.fullmatch(r"[^@\s]+@[^@\s]+", identities[0]):
-            submitted_as = identities[0]
+    if (from_addr and len(submissions) == 1 and not submissions[0].truncated
+            and "auth" not in repeated and results.get("auth", "pass") == "pass"):
+        identities = submissions[0].values("smtp.auth")
+        if len(identities) == 1:
+            clean_id = _clean_ar_token(identities[0]).lower()
+            if clean_id and clean_id.count("@") == 1 and re.fullmatch(r"[^@\s]+@[^@\s]+", clean_id):
+                submitted_as = clean_id
     dkim_aligned = bool(
         stamp == "matched"
         and not duplicate
