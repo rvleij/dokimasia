@@ -354,9 +354,9 @@ class UnifiedModePgTests(DecisionFixture, unittest.TestCase):
             # 1) spammer@bad.test -> moved to Junk (must increment contact.in_junk)
             self._seed_mail(cur, mailbox=ALICE_MB, uv=1, uid=10, mid="<spam-move@bad.test>",
                             from_addr="spammer@bad.test", from_domain="bad.test", verdict="safe")
-            # 2) good@legit.test (dmarc=pass, hard=False) -> moved to Archive (must increment contact.in_n)
+            # 2) good@legit.test (safe, dmarc=pass, hard=False) -> moved to Archive (must increment contact.in_n)
             self._seed_mail(cur, mailbox=ALICE_MB, uv=1, uid=11, mid="<good-arch@legit.test>",
-                            from_addr="good@legit.test", from_domain="legit.test", verdict="review")
+                            from_addr="good@legit.test", from_domain="legit.test", verdict="safe")
             # 3) spoof@evil.test (dmarc=fail, hard=True) -> moved to Archive (anti-poisoning: MUST NOT increment in_n!)
             self._seed_mail(cur, mailbox=ALICE_MB, uv=1, uid=12, mid="<spoof-arch@evil.test>",
                             from_addr="spoof@evil.test", from_domain="evil.test", verdict="phishing",
