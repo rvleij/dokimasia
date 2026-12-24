@@ -384,6 +384,14 @@ def main(argv=None):
     STATE.mkdir(parents=True, exist_ok=True)
     lock = (STATE/'scheduler.lock').open('a')
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    if os.environ.get('DOKIMASIA_OPS_STATE'):
+        # Establish the floor even when the first digest is hours away.
+        from .lane_source import alerts_after
+        try:
+            alerts_after()
+        except (ValueError, RuntimeError):
+            # Consumers independently fail closed. Keep unrelated scheduled work running.
+            print('Alert cutoff unavailable. Check Ops state and DOKIMASIA_ALERTS_AFTER.', flush=True)
     path = STATE/'scheduler.json'
     state: dict = json.loads(path.read_text()) if path.exists() else {'jobs':{}}
     for row in state['jobs'].values():

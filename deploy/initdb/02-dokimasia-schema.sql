@@ -9,4 +9,4 @@
 -- applied automatically by `python -m dokimasia.migrate` (the `migrate` init
 -- service in `compose.yaml`).
 CREATE SCHEMA IF NOT EXISTS dokimasia;
-ALTER ROLE dokimasia SET search_path = dokimasia, public;
+ALTER ROLE CURRENT_USER SET search_path = dokimasia, public;

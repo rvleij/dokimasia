@@ -74,11 +74,15 @@ Dokimasia watches your IMAP inbox over `IDLE` (or polling), combines **determini
 
 ---
 
-**Upgrading an existing deployment?** Follow the [service environment migration](docs/updating.md#service-environment-migration) before recreating containers. Keep your existing credentials, provider, mailbox modes and portal identity settings.
+**Already installed?** [Choose the correct upgrade path](docs/updating.md#choose-your-update-path)
+before pulling images. Install the **v2026.12.19.1** bridge before v2026.12.20.
+For a missed release, use [standard Compose recovery](docs/updating.md#standard-compose-recovery)
+or the [attested release train](docs/release-playbook.md#install-the-bridge).
+Attested v2026.12.18 release-channel installations need the v2026.12.19 step first.
 
 ## 5-Minute Quick Start
 
-You need **Docker Compose 2.24 or newer**, an **IMAP mailbox** (your own IMAP server / Fastmail with an IMAP-only app password, or Gmail with a Google App Password), and an **OpenAI-compatible LLM API key** (Ollama Cloud, OpenAI, DeepInfra, OpenRouter, or local Ollama).
+You need **Docker Compose >= 2.24.0**, an **IMAP mailbox** (your own IMAP server / Fastmail with an IMAP-only app password, or Gmail with a Google App Password), and an **OpenAI-compatible LLM API key** (Ollama Cloud, OpenAI, DeepInfra, OpenRouter, or local Ollama).
 
 Prebuilt multi-arch (`linux/amd64` + `linux/arm64`) images are published on GitHub Container Registry (`ghcr.io/rvleij/dokimasia` and `ghcr.io/rvleij/dokimasia-extractor`, default) and mirrored on Docker Hub (`docker.io/rvleij/dokimasia` and `docker.io/rvleij/dokimasia-extractor`). Database setup and schema migrations run automatically on startup.
 
@@ -94,8 +98,11 @@ python3 -m dokimasia.init_cli
 
 # 3. Start PostgreSQL, run automatic DB setup/migrations, and launch Dokimasia + Ops + Portal
 docker compose up -d
-docker compose ps && curl -fsS http://127.0.0.1:8793/healthz
+docker compose ps -a
+curl --retry 30 --retry-connrefused --retry-all-errors --retry-delay 2 --max-time 5 -fsS http://127.0.0.1:8793/healthz
 ```
+
+A ready portal confirms HTTP access. [Check the first scheduled jobs](docs/getting-started.md#verify-scheduled-work) to confirm mailbox monitoring.
 
 *(Prefer to build from local source instead of pulling GHCR images? Run `docker compose -f compose.yaml -f compose.build.yaml up -d --build`.)*
 
@@ -112,7 +119,7 @@ Start safely in `mode = "dark"` (observe-only), verify verdicts in the portal at
 | Guide | What it covers |
 |---|---|
 | [**Getting Started & Installation**](docs/getting-started.md) | Complete installation with the interactive setup wizard, Docker Compose, automatic PostgreSQL + pgvector setup, `instance.toml`, mailbox config, portal login, alerts, and safe rollout |
-| [**Updating & Rollback**](docs/updating.md) | Safe upgrades (`docker compose pull && docker compose up -d`), backups, automatic database migrations, 180-day profile backfill, secret rotation, and rollback |
+| [**Updating & Rollback**](docs/updating.md) | Pinned upgrades and recovery for both deployment types, backups, automatic database migrations, 180-day profile backfill, secret rotation, and rollback |
 | [**IMAP Provider Setup**](docs/imap-providers.md) | Configuring Mailcow/Dovecot, Fastmail, Gmail (App Password), and generic IMAP servers (`authserv_id`, optional Rspamd, color flags vs `\Flagged`) |
 | [**LLM Models & Providers**](docs/llm-providers.md) | Choosing fast initial triage (`[llm]`) vs. reasoning investigation (`[investigator_llm]`) models, provider configs (Ollama Cloud, OpenAI, OpenRouter, DeepInfra, local Ollama/vLLM), tuning tips, and cost estimates |
 | [**Architecture**](docs/architecture.md) | System overview, single-writer safety model, two-tier triage + background Investigator pipeline, Sent Watch, and privacy-minimized storage |
@@ -129,7 +136,7 @@ Start safely in `mode = "dark"` (observe-only), verify verdicts in the portal at
 | [**Hosting with Tailscale Serve**](docs/hosting-tailscale.md) | Recommended zero-port homelab deployment with automatic HTTPS |
 | [**Hosting on LAN (`basic_session`)**](docs/hosting-lan-session.md) | Built-in password login with `scrypt` + HMAC session cookies |
 | [**Hosting behind Reverse Proxy**](docs/hosting-reverse-proxy.md) | Traefik / Caddy / Authelia / Authentik ForwardAuth setup |
-| [**Changelog**](CHANGELOG.md) & [**v2026.12.14 Release Notes**](docs/releases/v2026.12.14.md) | Full release history and `v2026.12.14` summary, verification results, and upgrade steps |
+| [**Changelog**](CHANGELOG.md) & [**v2026.12.19.1 Release Notes**](docs/releases/v2026.12.19.1.md) | Full release history and `v2026.12.19.1` summary, verification results, and upgrade steps |
 | [**Security Policy**](SECURITY.md) | Responsible disclosure and core security invariants |
 | [**Contributing**](CONTRIBUTING.md) | Safety invariants, local tests, detection/brand pack guidelines, and migration rules |
 

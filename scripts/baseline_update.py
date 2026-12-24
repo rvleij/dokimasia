@@ -35,10 +35,9 @@ leaves every not-yet-committed folder's cursor where it was — the next run ret
 there — and writes ONE alert row kind='ingest' into dokimasia.alerts AND the SQLite
 alert lane the deployed flush shim reads (skill lesson 8: an alert written where no lane
 reads is a page that never fires). An unselectable folder, a mailbox without credentials
-and a candidate set over --folder-cap (default 500 — a number that large means the cursor
-is WRONG, e.g. a bulk import) are all reported as failures, never silently skipped: the
-Fase F7 healthcheck's cursor_age is only a 48h backstop, this lane must be honest on its
-own.
+and an existing cursor with more than --folder-cap candidates all trigger a failure.
+A folder with no cursor is seeded from the newest candidates up to that cap (default 500).
+Configured instances discover eligible mailboxes even before any cursors exist.
 
 Derived state: after each mailbox's folders, ONLY the contacts whose derivation the new
 copies can change are rebuilt — rebuild_derived.rebuild_derived_scoped over the run's
@@ -75,7 +74,7 @@ from baseline_harvest import (  # noqa: E402
 )
 from rebuild_derived import rebuild_derived_scoped                 # noqa: E402
 from dokimasia.baseline import resolve_dsn                         # noqa: E402
-from dokimasia import relation_facts as rank2
+from dokimasia import instance, relation_facts as rank2
 from dokimasia.profile_observation import harvest_seen              # noqa: E402
 
 DATE_FLOOR_DAYS = 7          # the uidvalidity-change / never-harvested fallback window
@@ -207,7 +206,8 @@ def update_folder(src, mailbox: str, folder: str, writer, *, window: dt.date,
         print(f"[{mailbox}] {folder}: FAIL {len(uids)} candidates > cap {folder_cap} "
               f"— cursor untouched, manual harvest --resume advised", flush=True)
         return fl
-    if writer is not None and must_reset:
+    # Leave an unanchored folder retryable until the first batch commits.
+    if writer is not None and cursor is not None and must_reset:
         writer.reset_cursor(mailbox, folder)     # invalidate the stale uid space first
     legacy_uids = set(uids)
     batches = batch_uids(sorted(legacy_uids | measured), batch_size)
@@ -383,8 +383,7 @@ def update_mailbox(args, mailbox: str, writer, thread_map: dict, pairs: set,
         imap_domain=getattr(args, "imap_domain", ""),
     )
     mailbox = address
-    password, key_source = resolve_imap_key(label)      # the NAME+source printed, never the value
-    say(quiet, f"[{mailbox}] imap key ok: {key_source}", flush=True)
+    password, _ = resolve_imap_key(label)
     src = ImapSource(host=host, port=port, user=mailbox, password=password)
     stats = new_stats()
     try:
@@ -451,17 +450,35 @@ def print_summary(per_mailbox: dict, stats: dict, elapsed: float) -> None:
           f"in {elapsed:.1f}s", flush=True)
 
 
+def _selected_mailboxes(requested: str) -> list[str] | None:
+    """Return authorized targets, or None for legacy cursor-based discovery."""
+    names = [name.strip().lower() for name in requested.split(",") if name.strip()]
+    if requested.strip() and not names:
+        raise ValueError("empty mailbox selection")
+    if not instance.has_explicit_instance():
+        return names or None
+
+    inst = instance.current_instance()
+    active = [entry.address for entry in inst.mailboxes.values() if not entry.portal_only]
+    if not names:
+        return active
+    addresses = [inst.mailbox_route(name)[0] for name in names]
+    if not set(addresses).issubset(active):
+        raise ValueError("portal-only mailbox")
+    return list(dict.fromkeys(addresses))
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="hourly incremental baseline harvest: fetch "
                                              "only what the cursor has not seen, rebuild "
                                              "only the affected contacts")
     ap.add_argument("--mailbox", default="",
-                    help="comma-separated mailbox addresses; default: the mailboxes the "
-                         "cursor table proves the baseline covers")
+                    help="comma-separated mailbox labels or addresses; defaults to configured "
+                         "non-portal mailboxes or legacy cursor discovery without an instance")
     ap.add_argument("--dsn-env", default="DOKIMASIA_DSN",
                     help="env var holding the DSN (never the DSN itself as an argument)")
     ap.add_argument("--schema", default="dokimasia", help="also the alerts table's schema")
-    ap.add_argument("--imap-host", default=os.environ.get("DOKIMASIA_IMAP_HOST", ""))
+    ap.add_argument("--imap-host", default="")
     ap.add_argument("--imap-port", type=int, default=None)
     ap.add_argument("--imap-domain", default=os.environ.get("DOKIMASIA_IMAP_DOMAIN", ""))
     ap.add_argument("--rate", type=float, default=DEFAULT_RATE, help="msg/s ceiling")
@@ -472,8 +489,8 @@ def main(argv=None) -> int:
     ap.add_argument("--date-floor-days", type=int, default=DATE_FLOOR_DAYS,
                     help="fallback window when UIDVALIDITY changed or a folder has no cursor")
     ap.add_argument("--folder-cap", type=int, default=FOLDER_CAP,
-                    help="per-folder candidate ceiling; above it the cursor is presumed "
-                         "wrong: the folder is skipped and an ingest alert fires")
+                    help="use the newest candidates up to this limit on first run; "
+                         "skip and alert above it on subsequent runs")
     ap.add_argument("--quiet", action="store_true",
                     help="cron mode: no per-folder output; prints only when new mail was "
                          "ingested or the run failed")
@@ -490,6 +507,13 @@ def main(argv=None) -> int:
     say(quiet, f"update spec: {FETCH_ITEMS} (readonly SELECT, header-only peek)",
         flush=True)
 
+    try:
+        names = _selected_mailboxes(args.mailbox)
+    except (OSError, RuntimeError, TypeError, ValueError):
+        print("error: invalid instance configuration or unavailable mailbox selection", file=sys.stderr)
+        return 2
+    if names == []:  # portal-only instance
+        return 0
     dsn = resolve_dsn(args.dsn_env)
     if not dsn:
         print(f"error: no DSN resolvable via {args.dsn_env} (set DOKIMASIA_DSN or PG* "
@@ -499,11 +523,9 @@ def main(argv=None) -> int:
     writer = None
     try:
         if args.dry_run:
-            return dry_run(args, dsn, today, quiet)
+            return dry_run(args, dsn, today, quiet, names)
         writer = BaselineWriter(dsn, schema=args.schema)
-        if args.mailbox.strip():
-            names = [m.strip() for m in args.mailbox.split(",") if m.strip()]
-        else:
+        if names is None:
             names = writer.cursor_mailboxes()
             writer.db.commit()
         if not names:
@@ -516,13 +538,7 @@ def main(argv=None) -> int:
         per_mailbox: dict[str, dict] = {}
         failures: list[str] = []
         stats = new_stats()
-        for raw_mb in names:
-            _, mailbox, _, _ = resolve_imap_target(
-                raw_mb,
-                imap_host=args.imap_host,
-                imap_port=args.imap_port,
-                imap_domain=args.imap_domain,
-            )
+        for mailbox in names:
             try:
                 ms = update_mailbox(args, mailbox, writer, thread_map, pairs, quiet, today)
                 per_mailbox[mailbox] = ms
@@ -532,8 +548,8 @@ def main(argv=None) -> int:
                 failures.append(str(exc))
                 print(str(exc), flush=True)
             except Exception as exc:                    # noqa: BLE001
-                failures.append(f"{mailbox}: {type(exc).__name__}: {exc}")
-                print(f"error: mailbox {mailbox} failed: {type(exc).__name__}: {exc}",
+                failures.append(f"{mailbox}: {type(exc).__name__}")
+                print(f"error: mailbox {mailbox} failed: {type(exc).__name__}",
                       flush=True)
         if stats["copies"]:
             say(quiet, f"dom recomputed from msg: {writer.recompute_dom()} domains",
@@ -591,32 +607,31 @@ def main(argv=None) -> int:
             writer.close()
 
 
-def dry_run(args, dsn: str, today: dt.date, quiet: bool) -> int:
+def dry_run(args, dsn: str, today: dt.date, quiet: bool, names: list[str] | None) -> int:
     """Count candidates per (mailbox, folder) with read-only SELECTs and no IMAP writes;
     a real BaselineWriter is deliberately NOT opened (its schema apply writes)."""
     import psycopg2                                    # noqa: PLC0415
     conn = psycopg2.connect(dsn, options=f"-c search_path={args.schema},public")
     total = 0
     cap_hits = 0
+    failed = False
     try:
-        with conn.cursor() as cur:
-            cur.execute(f"SELECT DISTINCT mailbox FROM {args.schema}.cursor "
-                         "WHERE mailbox IS NOT NULL ORDER BY 1")
-            names = [r[0] for r in cur.fetchall()]
+        if names is None:
+            with conn.cursor() as cur:
+                cur.execute(f"SELECT DISTINCT mailbox FROM {args.schema}.cursor "
+                            "WHERE mailbox IS NOT NULL ORDER BY 1")
+                names = [r[0] for r in cur.fetchall()]
         for raw_mb in names:
-            label, mailbox, host, port = resolve_imap_target(
-                raw_mb,
-                imap_host=args.imap_host,
-                imap_port=args.imap_port,
-                imap_domain=args.imap_domain,
-            )
+            src = None
             try:
-                password, key_source = resolve_imap_key(label)
-            except MissingCredentials as exc:
-                print(str(exc), flush=True)
-                continue
-            src = ImapSource(host=host, port=port, user=mailbox, password=password)
-            try:
+                label, mailbox, host, port = resolve_imap_target(
+                    raw_mb,
+                    imap_host=args.imap_host,
+                    imap_port=args.imap_port,
+                    imap_domain=args.imap_domain,
+                )
+                password, _ = resolve_imap_key(label)
+                src = ImapSource(host=host, port=port, user=mailbox, password=password)
                 for folder in relationship_folders(src.list_folders_detailed()):
                     with conn.cursor() as cur:
                         cur.execute(f"SELECT uidvalidity, last_uid FROM "
@@ -629,18 +644,26 @@ def dry_run(args, dsn: str, today: dt.date, quiet: bool) -> int:
                         floor_days=args.date_floor_days)
                     total += len(uids)
                     flag = ""
-                    if len(uids) > args.folder_cap:
+                    if args.folder_cap and len(uids) > args.folder_cap:
                         cap_hits += 1
-                        flag = f"  ** OVER CAP {args.folder_cap} — would skip"
+                        flag = (f"  ** would seed newest {args.folder_cap}" if cursor is None
+                                else f"  ** OVER CAP {args.folder_cap} — would skip")
                     print(f"[{mailbox}] {folder}: {mode} -> {len(uids)} candidates{flag}",
                           flush=True)
+            except MissingCredentials as exc:
+                print(str(exc), flush=True)
+                failed = True
+            except Exception as exc:  # noqa: BLE001
+                print(f"error: mailbox {raw_mb} failed: {type(exc).__name__}", flush=True)
+                failed = True
             finally:
-                src.close()
+                if src is not None:
+                    src.close()
     finally:
         conn.close()
     print(f"dry-run: nothing written; {total} candidates across all folders "
           f"({cap_hits} over cap)", flush=True)
-    return 0
+    return int(failed)
 
 
 if __name__ == "__main__":

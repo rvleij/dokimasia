@@ -90,6 +90,10 @@ class ComposeIsolationTests(unittest.TestCase):
             self.assertFalse(nets["worker_egress"].get("internal"))
 
             services = doc["services"]
+            # A socket probe succeeds on initdb's temporary server before TCP is ready.
+            probe = services["postgres"]["healthcheck"]["test"]
+            self.assertIn("pg_isready -h 127.0.0.1", " ".join(probe))
+            self.assertEqual(services["migrate"]["depends_on"]["postgres"]["condition"], "service_healthy")
             # Zero internet egress for postgres, migrate, status
             for svc in ("postgres", "migrate", "status"):
                 svc_nets = set(services[svc]["networks"])

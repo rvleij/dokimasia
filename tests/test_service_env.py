@@ -33,6 +33,35 @@ class ServiceEnvironmentTests(unittest.TestCase):
             out.write("\nSECOND_PASSWORD=mail-marker\nSECOND_CLOUD=cloud-marker\nUNRELATED=private-marker\n")
         return second
 
+    def test_wizard_prepares_only_known_public_postgres_hooks(self):
+        dest = self.root / "restrictive"
+        hooks = dest / "deploy/initdb"
+        hooks.mkdir(parents=True)
+        for src in (ROOT / "deploy/initdb").glob("*.sql"):
+            (hooks / src.name).write_bytes(src.read_bytes())
+            (hooks / src.name).chmod(0o600)
+        init_cli.initialize_workspace(dest)
+        for name in ("01-dokimasia.sql", "02-dokimasia-schema.sql"):
+            self.assertEqual((hooks / name).stat().st_mode & 0o777, 0o644)
+        self.assertEqual((dest / ".env").stat().st_mode & 0o777, 0o600)
+
+    def test_no_permission_changes_to_custom_or_linked_hooks(self):
+        hooks = self.root / "deploy/initdb"
+        hooks.mkdir(parents=True)
+        hook = hooks / "01-dokimasia.sql"
+        hook.write_text("-- private customization")
+        hook.chmod(0o600)
+        service_env.prepare(self.config)
+        self.assertEqual(hook.stat().st_mode & 0o777, 0o600)
+        hook.unlink()
+        other = self.root / "source"
+        other.write_bytes((ROOT / "deploy/initdb" / hook.name).read_bytes())
+        other.chmod(0o600)
+        hook.symlink_to(other)
+        with self.assertRaises((ValueError, OSError)):
+            service_env.prepare(self.config)
+        self.assertEqual(other.stat().st_mode & 0o777, 0o600)
+
     def test_existing_config_and_multiple_workers(self):
         second = self.customize()
         original = self.env.read_bytes()

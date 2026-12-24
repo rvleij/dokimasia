@@ -25,6 +25,8 @@ RUN python -m pip wheel --no-cache-dir --no-deps --require-hashes --no-binary ps
 # ---------------------------------------------------------------------------
 FROM python:3.14.10-slim-trixie@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604 AS base
 
+LABEL org.dokimasia.requires_compose_schema="1"
+
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 # Keep OS security packages current (e.g. libpq5, openssl, libc6, zlib1g, libzstd1).
@@ -49,6 +51,9 @@ COPY scripts/ /app/scripts/
 COPY deploy/sql/ /app/deploy/sql/
 COPY deploy/tactics/ /app/deploy/tactics/
 COPY deploy/public-tactics.json /app/deploy/public-tactics.json
+# A local checkout under umask 077 has owner-only source files. Keep root
+# ownership while allowing the runtime UID to read only the packaged assets.
+RUN chmod -R a+rX /app/dokimasia /app/scripts /app/deploy
 
 ARG BUILD_REVISION=""
 ENV PYTHONUNBUFFERED=1 \
@@ -89,7 +94,8 @@ ARG MANIFEST_HEALTH
 ARG MANIFEST_CARDS
 ARG MANIFEST_STATUS
 ARG MANIFEST_WATCHDOG
-RUN python -m dokimasia.integrity build --root /app --out /app/build-manifest.json && \
+RUN chmod -R a+rX /app/deploy /app/tests && \
+    python -m dokimasia.integrity build --root /app --out /app/build-manifest.json && \
     python -c 'import sys; from dokimasia.integrity import read_json,manifest_sha,validate_bundle; b=validate_bundle(read_json("/app/build-manifest.json")); expected=[manifest_sha(b)]+[b["components"][c]["sha"] for c in ("daemon","plumbing","health","cards","status","watchdog")]; assert sys.argv[1:]==expected, "missing/stale manifest build args"' \
     "$MANIFEST_SHA" "$MANIFEST_DAEMON" "$MANIFEST_PLUMBING" "$MANIFEST_HEALTH" "$MANIFEST_CARDS" "$MANIFEST_STATUS" "$MANIFEST_WATCHDOG" && \
     chmod 0444 /app/build-manifest.json

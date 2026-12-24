@@ -1043,7 +1043,7 @@ class PrivacyRuntimeTest(unittest.TestCase):
 # the CLI wiring (still socket-free via the fake source)
 # ===========================================================================
 class KeyResolutionTest(unittest.TestCase):
-    """The four-mailbox name→env-var mapping; the used key NAME is printed, never the value."""
+    """Resolve per-mailbox credentials without logging values or source paths."""
 
     def test_all_four_mailboxes_map_to_their_env_var(self):
         for name in ("robin", "partner", "child1", "child2"):
@@ -1079,7 +1079,7 @@ class KeyResolutionTest(unittest.TestCase):
             self.assertIn("the environment", str(caught.exception))
             self.assertNotIn("file-value-42", str(caught.exception))
 
-    def test_run_prints_the_key_name_and_never_its_value(self):
+    def test_run_keeps_key_name_path_and_value_private(self):
         with tempfile.TemporaryDirectory() as tmp:
             house = pathlib.Path(tmp) / "dokimasia.env"
             house.write_text("DOKIMASIA_PARTNER_KEY=very-secret-kanaarie-99\n", encoding="utf-8")
@@ -1096,7 +1096,8 @@ class KeyResolutionTest(unittest.TestCase):
                     "partner", FakeWriter(), {})
             self.assertEqual(stats["in_window"], 4)
             out_text = out.getvalue()
-            self.assertIn("DOKIMASIA_PARTNER_KEY", out_text)   # the NAME, for the operator
+            self.assertNotIn("DOKIMASIA_PARTNER_KEY", out_text)
+            self.assertNotIn(str(house), out_text)
             self.assertNotIn("very-secret-kanaarie-99", out_text)   # never the value
 
 

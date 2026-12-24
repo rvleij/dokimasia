@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
+import hashlib
 import ipaddress
 import json
 import os
 import sys
 from pathlib import Path
 import re
+import stat
 import tempfile
 import tomllib
 
@@ -153,8 +156,43 @@ def projections(config: Path) -> dict[str, set[str]]:
             "watchdog": notify, "portal": portal}
 
 
+# Only these shipped, nonsecret hook contents may be made world-readable.
+_PUBLIC_INITDB = {
+    "01-dokimasia.sql": "9e9b2cfec47519f49ee73cb533c459e22f8ca54fe5ba1cbec59f3d5883fe191c",
+    "02-dokimasia-schema.sql": "fbc81379070bd8423be746758662e6f1290ca23391688d6ea85e1c5713f118d5",
+}
+
+
+def _prepare_initdb(root: Path) -> None:
+    """Postgres reads bind-mounted SQL as a different UID, even on a 077 checkout."""
+    if os.name != "posix":
+        return
+    with ExitStack() as stack:
+        parent = None
+        for component in (root, "deploy", "initdb"):
+            try:
+                parent = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            except FileNotFoundError:
+                return  # Standalone configuration, without the Compose checkout.
+            stack.callback(os.close, parent)
+        for name, digest in _PUBLIC_INITDB.items():
+            try:
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            except FileNotFoundError:
+                continue
+            stack.callback(os.close, fd)
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError("expected a regular initdb file with one link")
+            if info.st_mode & stat.S_IROTH:
+                continue
+            if hashlib.sha256(os.read(fd, 4096)).hexdigest() == digest and info.st_size < 4096:
+                os.fchmod(fd, 0o644)
+
+
 def prepare(config: Path) -> None:
     mappings = projections(config)
+    _prepare_initdb(config.parent)
     dest = config / ".service-env"
     if dest.is_symlink():
         raise ValueError("service environment directory cannot be a symbolic link")
