@@ -1697,6 +1697,15 @@ class ComposeUpdateTests(AutoUpdateTestBase):
         payload2 = json.loads(err_buf2.getvalue().strip())
         self.assertEqual(payload2["status"], "error")
 
+    def test_four_part_hotfix_release_tag_support(self):
+        for valid in ("v2026.12.19", "v2026.12.19.1", "v2026.12.19.12"):
+            self.assertIsNotNone(au._STABLE_RELEASE_TAG_RE.fullmatch(valid), valid)
+        for invalid in ("v2026.12", "v2026.12.19-rc1", "v2026.12.19.1-rc1", "2026.12.19.1", "v2026.12.19.1.2"):
+            self.assertIsNone(au._STABLE_RELEASE_TAG_RE.fullmatch(invalid), invalid)
+        self.assertLess(au._parse_ver("2026.12.19"), au._parse_ver("2026.12.19.1"))
+        self.assertLess(au._parse_ver("2026.12.19.1"), au._parse_ver("2026.12.19.2"))
+        self.assertLess(au._parse_ver("2026.12.19.9"), au._parse_ver("2026.12.20"))
+
 
 if __name__ == "__main__":
     unittest.main()

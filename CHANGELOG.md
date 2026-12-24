@@ -8,6 +8,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Sta
 
 ## Unreleased
 
+## [2026.12.19] — RFC 8601 Quoted Authentication-Results Parser, Runtime DB Role RLS Fix & Hotfix Tag Support
+
+[Release notes and upgrade steps](docs/releases/v2026.12.19.md)
+
+### Fixed
+- **RFC 8601 quoted `Authentication-Results` properties ([#178](https://github.com/rvleij/dokimasia/issues/178), [#186](https://github.com/rvleij/dokimasia/pull/186)):**
+  - Replaced regex-over-quote-stripped-string `Authentication-Results` parsing with a strictly iterative, linear-time (`O(n)`, `O(1)` stack depth) RFC 8601 clause and property parser (`ArClause`, `parse_ar_clauses`, `has_unscoped_dmarc_fail`) in `dokimasia/features.py`.
+  - Properly parses valid RFC 8601 quoted values emitted by MTAs such as Strato (`header.from="example.com"`, `header.d="example.com"`, `header.i="@example.com"`, `header.b="ABC/eF+h=="`, `smtp.auth="ops@example.com"`), plus optional `method/version` (`dmarc/1=pass`) and single `local@domain` `header.from`, eliminating false `dmarc=none` downgrades and newsletter click-tracking hard hits.
+  - Preserves and tightens fail-closed security invariants: blocks clause/property smuggling across comments, escaped/adjacent/stray quotes, unanchored `=` without CFWS, bare `)`, C0/DEL/C1/surrogate/Unicode format chars, duplicate properties, and mid-clause truncated quotes/comments.
+  - Routed `flag_investigation._signed_list`, `backfill.should_skip_inbound` unscoped fallback, and `tone.extract_infra` AR fallback through the shared structured parser.
+- **Runtime DB role RLS policies & `expire_decisions()` execute grant (`022-runtime-db-roles-decision-rls.sql`, [#187](https://github.com/rvleij/dokimasia/pull/187)):**
+  - Added missing row-level security policies on `dokimasia.decision` for the least-privilege runtime DB roles introduced in `018-runtime-db-roles.sql` (`dokimasia_worker`, `dokimasia_ops`, `dokimasia_monitor`) and granted `EXECUTE` on `dokimasia.expire_decisions()` to `dokimasia_ops` (used by `decision_notices`).
+
+### Improved
+- **4-part CalVer hotfix release tag support (`vYYYY.M.N.P`):**
+  - Updated `dokimasia/auto_update.py` (`_STABLE_RELEASE_TAG_RE`) and `.github/workflows/release.yml` (GHCR multi-arch tag generation and Docker Hub mirroring) so future point hotfix releases (e.g. `v2026.12.19.1`) publish full OCI tags and pass attested `channel = "releases"` auto-updater verification seamlessly.
+
+---
+
 ## [2026.12.18] — Long-Tail Multi-Turn Detection, Trust Provenance, Explicit IBAN Evidence & Outbound Minimization
 
 [Release notes and upgrade steps](docs/releases/v2026.12.18.md)

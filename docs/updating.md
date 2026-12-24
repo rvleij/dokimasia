@@ -146,6 +146,19 @@ DOKIMASIA_ATTACHMENT_EXTRACTION=1 docker compose --profile attachments up -d
 
 ---
 
+## Upgrading to `v2026.12.19` (RFC 8601 Quoted Authentication-Results & Runtime DB Role RLS Fix)
+
+`v2026.12.19` is a bugfix release that upgrades smoothly from `v2026.12.18` with zero required configuration or secret changes:
+
+1. **Idempotent SQL migration (`022`):**
+   - `migrate` automatically applies `022-runtime-db-roles-decision-rls.sql`, adding the missing RLS policies on `dokimasia.decision` for `dokimasia_worker`, `dokimasia_ops`, and `dokimasia_monitor` and granting `EXECUTE` on `dokimasia.expire_decisions()` to `dokimasia_ops`.
+2. **RFC 8601 quoted `Authentication-Results` headers:**
+   - Mailboxes hosted on MTAs that quote `Authentication-Results` property values (such as Strato's `header.from="example.com"` and `header.d="example.com"`) now receive accurate `dmarc=pass`, `dkim_aligned`, `_signed_list`, `smtp.auth`, and `tone.extract_infra` parsing automatically with no config changes.
+3. **Future `.P` hotfix release tags (`vYYYY.M.N.P`):**
+   - Starting with `v2026.12.19`, both `auto_update` (`channel = "releases"`) and the container release workflow support optional 4-part hotfix tags such as `v2026.12.19.1`.
+
+---
+
 ## Automatic Updates (Opt-In)
 
 The `ops` scheduler can periodically inspect your configured container registry (`ghcr.io/rvleij` or `docker.io/rvleij`) for new releases or `main` builds and either notify the operator (`mode = "notify_only"`, default) or automatically apply updates via a short-lived detached updater container (`mode = "apply"`).
