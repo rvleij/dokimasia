@@ -467,7 +467,7 @@ class SingleColdThreadMaturityAndContractTests(unittest.TestCase):
             tool_evidence=tool_ev_user_init,
             relation={"in_n": 3, "out_n": 2, "in_junk": 0},
         )
-        self.assertEqual(res_ok["outcome"], "iban_verified_clear")
+        self.assertEqual(res_ok["outcome"], "iban_observed_clear")
         self.assertEqual(res_ok["observed_iban"], iban)
 
 

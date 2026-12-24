@@ -336,6 +336,8 @@ class MailboxProfileCfg:
 
     role_description: str = ""
     policy_preset: str = "balanced"
+    share_role_description: bool = True
+    share_measured_norms: bool = True
 
 
 @dataclasses.dataclass(frozen=True)
@@ -517,7 +519,7 @@ def _mailbox_profile(raw: object) -> MailboxProfileCfg:
     for forbidden in ("api_key", "token", "secret", "password"):
         if forbidden in raw:
             raise ValueError(f"[mailbox_profile].{forbidden} is forbidden")
-    allowed = {"role_description", "policy_preset"}
+    allowed = {"role_description", "policy_preset", "share_role_description", "share_measured_norms"}
     unknown = sorted(set(raw.keys()) - allowed)
     if unknown:
         raise ValueError(f"[mailbox_profile] contains unknown key(s): {', '.join(unknown)}")
@@ -532,9 +534,17 @@ def _mailbox_profile(raw: object) -> MailboxProfileCfg:
     desc_raw = raw.get("role_description", "")
     if not isinstance(desc_raw, str):
         raise ValueError("[mailbox_profile].role_description must be a string")
+    share_role = raw.get("share_role_description", True)
+    if type(share_role) is not bool:
+        raise ValueError("[mailbox_profile].share_role_description must be a boolean")
+    share_norms = raw.get("share_measured_norms", True)
+    if type(share_norms) is not bool:
+        raise ValueError("[mailbox_profile].share_measured_norms must be a boolean")
     return MailboxProfileCfg(
         role_description=_sanitize_role_description(desc_raw),
         policy_preset=preset,
+        share_role_description=share_role,
+        share_measured_norms=share_norms,
     )
 
 

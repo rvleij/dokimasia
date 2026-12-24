@@ -369,10 +369,15 @@ def build_job_payload(
         out["required_investigation"] = True
     if mailbox_profile is not None:
         preset, role_desc = investigator._resolve_mailbox_profile(mailbox_profile)
-        if preset != "balanced" or role_desc:
-            mp_out: dict[str, str] = {"policy_preset": preset}
-            if role_desc:
+        share_role, share_norms = investigator._resolve_mailbox_profile_sharing(mailbox_profile)
+        if preset != "balanced" or role_desc or not share_role or not share_norms:
+            mp_out: dict[str, Any] = {"policy_preset": preset}
+            if role_desc and share_role:
                 mp_out["role_description"] = role_desc
+            if not share_role:
+                mp_out["share_role_description"] = False
+            if not share_norms:
+                mp_out["share_measured_norms"] = False
             out["mailbox_profile"] = mp_out
     # The capped representation must never erase a blocker in the tail.
     # Link snapshot completeness only guards `_has_external_payment_link` on payment/bill
@@ -1274,7 +1279,7 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
                 observed_iban = ""
                 observed_from_addr = ""
                 if (
-                    outcome == "iban_verified_clear"
+                    outcome in ("iban_observed_clear", "iban_verified_clear")
                     and str(contract.get("reason") or "") == "iban_context_logical_clear"
                 ):
                     observed_iban = str(contract.get("observed_iban") or "").replace(" ", "").upper()
@@ -1423,7 +1428,7 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
                 # when a first-time IBAN was recorded from conversation context.
                 if (
                     inserted_observed_iban
-                    and outcome == "iban_verified_clear"
+                    and outcome in ("iban_observed_clear", "iban_verified_clear")
                     and str(contract.get("reason") or "") == "iban_context_logical_clear"
                     and observed_from_addr
                     and observed_iban
@@ -1506,7 +1511,7 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
                             )
 
                 # Determine whether an outbox action is required for the single-writer main loop.
-                if outcome in ("upgrade", "soft_clear", "iban_verified_clear"):
+                if outcome in ("upgrade", "soft_clear", "iban_verified_clear", "iban_observed_clear"):
                     outbox_outcome = outcome
                 elif outcome == "keep_human" and (hold_alert or int(job["phase1_level"]) >= 1 or is_required):
                     outbox_outcome = "keep_human"
@@ -2950,7 +2955,7 @@ def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
     # Quiet auto-clear path: zero nagging push alert. Zero IMAP mutation unless the opt-in
     # #106 ``mark_checked`` marker is enabled, in which case an owned Phase-1 warning is
     # swapped for ``Dokimasia-Checked`` (human flags are never touched).
-    if outcome in ("soft_clear", "iban_verified_clear"):
+    if outcome in ("soft_clear", "iban_verified_clear", "iban_observed_clear"):
         job_id_val = int(row["job_id"]) if row.get("job_id") is not None else None
         checked_detail = ""
         effects = ["warning_held"] if hold_alert else []
@@ -3101,6 +3106,10 @@ def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
             "target_level": 0,
             "summary": str(row.get("summary") or ""),
         }
+        if outcome == "iban_verified_clear":
+            patch["iban_trust_level"] = "verified"
+        elif outcome == "iban_observed_clear":
+            patch["iban_trust_level"] = "observed"
         if checked_detail:
             patch["checked"] = checked_detail == "checked"
             patch["checked_detail"] = checked_detail

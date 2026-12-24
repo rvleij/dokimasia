@@ -331,12 +331,14 @@ class PromptAndDoubtGateImprovementsTests(unittest.TestCase):
 
         sys_none, user_none = captured_prompts[0][0]["content"], captured_prompts[0][1]["content"]
         self.assertNotIn("verify_sender_website_iban", sys_none)
+        self.assertNotIn("unverified_iban_refs", user_none)
         self.assertNotIn("unverified_ibans", user_none)
         self.assertIn("query_web_entity", sys_none)
 
         sys_pass, user_pass = captured_prompts[1][0]["content"], captured_prompts[1][1]["content"]
         self.assertIn("verify_sender_website_iban", sys_pass)
-        self.assertIn("unverified_ibans", user_pass)
+        self.assertIn("unverified_iban_refs", user_pass)
+        self.assertNotIn("unverified_ibans", user_pass)
 
     def test_doubt_gate_suppresses_routine_payment_only_at_level_zero(self):
         v_pay = _bill_verdict()

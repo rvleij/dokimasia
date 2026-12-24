@@ -842,10 +842,12 @@ def mailbox_role_profile_line(mailbox_role_profile) -> str:
         return ""
     if isinstance(mailbox_role_profile, dict):
         preset = str(mailbox_role_profile.get("policy_preset") or "balanced").strip().lower()
-        role_desc = str(mailbox_role_profile.get("role_description") or "")
+        share_role = mailbox_role_profile.get("share_role_description", True) is not False
+        role_desc = str(mailbox_role_profile.get("role_description") or "") if share_role else ""
     else:
         preset = str(getattr(mailbox_role_profile, "policy_preset", "balanced") or "balanced").strip().lower()
-        role_desc = str(getattr(mailbox_role_profile, "role_description", "") or "")
+        share_role = getattr(mailbox_role_profile, "share_role_description", True) is not False
+        role_desc = str(getattr(mailbox_role_profile, "role_description", "") or "") if share_role else ""
     if preset not in policy.VALID_POLICY_PRESETS:
         preset = "balanced"
     clean_desc = _sanitize_metadata_field(role_desc, policy.MAX_ROLE_DESCRIPTION_CHARS)

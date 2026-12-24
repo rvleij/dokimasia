@@ -12,7 +12,7 @@ ENUMS: dict[str, frozenset[str]] = {
         "search_tactic_memory",
     }),
     "contract_outcome": frozenset({
-        "upgrade", "no_change", "soft_clear", "iban_verified_clear", "keep_human", "fallback_alert",
+        "upgrade", "no_change", "soft_clear", "iban_verified_clear", "iban_observed_clear", "keep_human", "fallback_alert",
     }),
     "upgrade_basis": frozenset({
         "review", "suspicious", "uncorroborated", "prior_suspicious",
