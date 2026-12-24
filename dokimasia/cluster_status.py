@@ -46,6 +46,7 @@ _SERVICE_ORDER = {
     "portal": 30,
     "cards": 30,
     "ops": 40,
+    "admin": 45,
     "watchdog": 50,
     "status": 60,
     "attachment-extractor": 70,
@@ -413,27 +414,80 @@ def read_local_state_fallback(
     }
 
 
+def read_admin_fleet_snapshot(
+    *,
+    pub_dir: Path | None = None,
+    now: float | None = None,
+    integrity_report: dict | None = None,
+) -> tuple[list[dict], bool, bool, str | None]:
+    """Read socketless fleet metadata from `dokimasia_admin_pub/admin-fleet.json`.
+
+    Returns `(containers, docker_available, stale, reason)`.
+    """
+    from . import admin_snapshots as _admin_snapshots
+
+    snap, stale, reason = _admin_snapshots.read_admin_snapshot("admin-fleet.json", pub_dir=pub_dir, now=now)
+    if stale or not isinstance(snap, dict):
+        return [], False, True, reason or "admin_snapshot_stale"
+    raw_containers = snap.get("containers")
+    if not isinstance(raw_containers, list):
+        return [], False, True, "admin_snapshot_malformed"
+    integ_by_container: dict[str, str] = {}
+    if isinstance(integrity_report, dict):
+        for row in (integrity_report.get("units") or {}).values():
+            if isinstance(row, dict) and row.get("container") and row.get("state"):
+                integ_by_container[str(row["container"])] = str(row["state"])
+    containers: list[dict] = []
+    for item in raw_containers:
+        if not isinstance(item, dict):
+            continue
+        row = dict(item)
+        name = str(row.get("name") or "")
+        if name and name in integ_by_container:
+            row["integrity_state"] = integ_by_container[name]
+        containers.append(row)
+    containers.sort(key=_container_sort_key)
+    return containers, bool(snap.get("docker_available", True)), False, None
+
+
 def read_auto_update_status(
     *,
     state_dir: Path | None = None,
+    pub_dir: Path | None = None,
     now: float | None = None,
 ) -> dict | None:
-    """Read strictly allowlisted non-secret auto-update status from /state/ops/auto-update.json."""
-    del now  # kept for symmetric call signature with state readers
-    root = state_dir or Path(os.environ.get("DOKIMASIA_STATE_DIR", "/state"))
-    ops_override = os.environ.get("DOKIMASIA_OPS_STATE", "").strip() if state_dir is None else ""
-    candidates = (
-        [Path(ops_override) / "auto-update.json"]
-        if ops_override
-        else [root / "ops" / "auto-update.json", root / "auto-update.json"]
-    )
-    path = next((p for p in candidates if p.is_file()), None)
-    if path is None:
-        return None
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict):
+    """Read strictly allowlisted non-secret auto-update status from admin-pub or /state/ops/auto-update.json."""
+    raw = None
+    if pub_dir is not None or (state_dir is None and os.environ.get("DOKIMASIA_ADMIN_PUB_DIR", "").strip()):
+        from . import admin_snapshots as _admin_snapshots
+
+        snap, stale, _reason = _admin_snapshots.read_admin_snapshot(
+            "admin-update-status.json",
+            pub_dir=pub_dir,
+            now=now,
+        )
+        if not stale and isinstance(snap, dict) and isinstance(snap.get("auto_update"), dict):
+            raw = snap["auto_update"]
+
+    if raw is None:
+        root = state_dir or Path(os.environ.get("DOKIMASIA_STATE_DIR", "/state"))
+        ops_override = os.environ.get("DOKIMASIA_OPS_STATE", "").strip() if state_dir is None else ""
+        candidates = (
+            [Path(ops_override) / "auto-update.json"]
+            if ops_override
+            else [root / "ops" / "auto-update.json", root / "auto-update.json"]
+        )
+        path = next((p for p in candidates if p.is_file()), None)
+        if path is None:
             return None
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(loaded, dict):
+                return None
+            raw = loaded
+        except (OSError, ValueError, TypeError):
+            return None
+    try:
         status = str(raw.get("status") or "").strip()[:32]
         if not status:
             return None
@@ -643,8 +697,11 @@ def build_status_snapshot(
     auto_update = (cluster or {}).get("auto_update") or local_state.get("auto_update")
     au_status = str(auto_update.get("status") or "").strip().lower() if isinstance(auto_update, dict) else ""
 
+    admin_stale = bool((cluster or {}).get("admin_snapshot_stale"))
+
     if (
         not db_info.get("ok")
+        or admin_stale
         or c_unhealthy > 0
         or (mb_checked and mb_ok < len(mb_checked))
         or integ_verdict in ("drift", "degraded", "unproven", "warning")
@@ -662,6 +719,7 @@ def build_status_snapshot(
         "deployment": deployment,
         "database": db_info,
         "cluster_available": cluster is not None,
+        "admin_snapshot_stale": admin_stale,
         "containers": containers,
         "containers_total": c_total,
         "containers_running": c_running,

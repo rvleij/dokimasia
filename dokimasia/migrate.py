@@ -904,6 +904,40 @@ def run_migrate(
         conn.close()
 
 
+REQUIRED_COMPOSE_SCHEMA = 2
+EXIT_COMPOSE_SCHEMA_MISMATCH = 75
+
+
+def check_compose_schema_guard(environ: dict[str, str] | os._Environ | None = None) -> tuple[bool, dict | None]:
+    """Fail closed BEFORE opening any PostgreSQL write connection when running on legacy Compose schema.
+
+    Enforced whenever `DOKIMASIA_ENFORCE_COMPOSE_SCHEMA=1` (baked into v2026.12.20+ container
+    images) OR whenever `DOKIMASIA_COMPOSE_SCHEMA` is explicitly present in the environment.
+    Hosts that skipped the v2026.12.19.1 bridge exit 75 before any SQL transaction opens.
+    """
+    env = os.environ if environ is None else environ
+    enforce = str(env.get("DOKIMASIA_ENFORCE_COMPOSE_SCHEMA") or "").strip().lower() in {"1", "true", "yes"}
+    raw_schema = env.get("DOKIMASIA_COMPOSE_SCHEMA")
+    if not enforce and raw_schema is None:
+        return True, None
+    cleaned = str(raw_schema or "").strip()
+    if cleaned.isdigit() and int(cleaned) >= REQUIRED_COMPOSE_SCHEMA:
+        return True, None
+    host_schema = int(cleaned) if cleaned.isdigit() else 1
+    return False, {
+        "ok": False,
+        "code": "compose_schema_mismatch",
+        "required_compose_schema": REQUIRED_COMPOSE_SCHEMA,
+        "host_compose_schema": host_schema,
+        "error": (
+            f"Host Compose schema ({host_schema}) is older than required schema "
+            f"({REQUIRED_COMPOSE_SCHEMA}); refusing to open PostgreSQL write transaction. "
+            "Run `git pull --ff-only && python3 scripts/dokimasia-upgrade-host.py --apply` "
+            "(or see docs/updating.md)."
+        ),
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         prog="dokimasia-migrate",
@@ -963,7 +997,19 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Allow NOLOGIN dokimasia_cards role without DOKIMASIA_CARDS_PGPASSWORD (for local test fixtures)",
     )
+    ap.add_argument(
+        "--allow-legacy-compose-schema",
+        action="store_true",
+        help="Bypass the pre-SQL DOKIMASIA_COMPOSE_SCHEMA guard (emergency operator override only)",
+    )
     args = ap.parse_args(argv)
+
+    # Mandatory pre-SQL guard for legacy hosts that skipped the v2026.12.19.1 Compose bridge.
+    if not (args.verify or args.dry_run or args.verify_logins or args.allow_legacy_compose_schema):
+        schema_ok, schema_err = check_compose_schema_guard()
+        if not schema_ok and schema_err is not None:
+            print(json.dumps(schema_err, indent=2), file=sys.stderr)
+            return EXIT_COMPOSE_SCHEMA_MISMATCH
 
     try:
         dsn = resolve_dsn(args.dsn)
