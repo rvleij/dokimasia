@@ -25,7 +25,13 @@ RUN python -m pip wheel --no-cache-dir --no-deps --require-hashes --no-binary ps
 # ---------------------------------------------------------------------------
 FROM python:3.14.10-slim-trixie@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604 AS base
 
-LABEL org.dokimasia.requires_compose_schema="1"
+ARG MIN_UPGRADE_FROM="2026.12.19.1"
+ARG STEPPING_STONE_TAG="2026.12.19.1"
+
+LABEL org.dokimasia.requires_compose_schema="2" \
+      org.dokimasia.compose_schema="2" \
+      org.dokimasia.min_upgrade_from=$MIN_UPGRADE_FROM \
+      org.dokimasia.stepping_stone_tag=$STEPPING_STONE_TAG
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
@@ -41,9 +47,12 @@ RUN python -m pip install --no-cache-dir --no-index --no-deps /tmp/wheels/*.whl 
     python -m pip uninstall -y pip && \
     rm -rf /tmp/wheels /usr/local/lib/python3.14/ensurepip /root/.cache
 
-# Non-root runtime user (uid 10001) and writable sibling state mountpoint defaults
+# Non-root runtime user (uid 10001) and writable sibling state / admin mountpoint defaults
 RUN groupadd -g 10001 dokimasia && useradd -u 10001 -g dokimasia -m dokimasia && \
-    mkdir -p /state /state-ops /state-watchdog && chown -R dokimasia:dokimasia /state /state-ops /state-watchdog
+    mkdir -p /state /state-ops /state-watchdog /admin-private /admin-pub /admin-backups && \
+    chown -R dokimasia:dokimasia /state /state-ops /state-watchdog /admin-private /admin-pub /admin-backups && \
+    chmod 0700 /admin-private /admin-backups && \
+    chmod 0755 /admin-pub
 
 WORKDIR /app
 COPY dokimasia/ /app/dokimasia/
@@ -58,6 +67,7 @@ RUN chmod -R a+rX /app/dokimasia /app/scripts /app/deploy
 ARG BUILD_REVISION=""
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
+    DOKIMASIA_ENFORCE_COMPOSE_SCHEMA=1 \
     DOKIMASIA_BUILD_REVISION=${BUILD_REVISION}
 
 LABEL org.opencontainers.image.title="Dokimasia" \

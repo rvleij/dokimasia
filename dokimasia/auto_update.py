@@ -72,6 +72,10 @@ NON_SECRET_UPDATER_ENV = (
     "DOKIMASIA_CONFIG_DIR",
     "DOKIMASIA_STATE_DIR",
     "DOKIMASIA_OPS_STATE",
+    "DOKIMASIA_ADMIN_PRIVATE_DIR",
+    "DOKIMASIA_ADMIN_PUB_DIR",
+    "DOKIMASIA_ADMIN_BACKUPS_DIR",
+    "DOKIMASIA_ADMIN_APPLY_OVERLAY",
     "DOKIMASIA_WATCH_ROOT",
     "DOKIMASIA_WATCH_RUN",
     "DOKIMASIA_COMPOSE_BASE",
@@ -143,7 +147,18 @@ def _state_dir() -> Path:
 
 
 def _ops_state_dir() -> Path:
-    return Path(os.environ.get("DOKIMASIA_OPS_STATE", str(_state_dir() / "ops")))
+    explicit_ops = os.environ.get("DOKIMASIA_OPS_STATE", "").strip()
+    if explicit_ops:
+        return Path(explicit_ops)
+    admin_priv = os.environ.get("DOKIMASIA_ADMIN_PRIVATE_DIR", "").strip()
+    if admin_priv:
+        return Path(admin_priv)
+    return _state_dir() / "ops"
+
+
+def _admin_pub_dir() -> Path | None:
+    raw = os.environ.get("DOKIMASIA_ADMIN_PUB_DIR", "").strip()
+    return Path(raw) if raw else None
 
 
 def _config_dir() -> Path:
@@ -682,6 +697,12 @@ def inspect_remote_image(
     required = labels.get("org.dokimasia.requires_compose_schema", "")
     if required is None:
         raise RegistryError("invalid required Compose schema")
+    raw_min_from = str(labels.get("org.dokimasia.min_upgrade_from") or "").strip()
+    min_upgrade_from = raw_min_from if (raw_min_from and _CALVER_RE.fullmatch(raw_min_from)) else ""
+    raw_step_tag = str(labels.get("org.dokimasia.stepping_stone_tag") or "").strip()
+    stepping_stone_tag = raw_step_tag if (raw_step_tag and _SAFE_NAME_RE.fullmatch(raw_step_tag)) else ""
+    raw_rb_min = str(labels.get("org.dokimasia.rollback_compatible_min_ver") or "").strip()
+    rollback_compatible_min_ver = raw_rb_min if (raw_rb_min and _CALVER_RE.fullmatch(raw_rb_min)) else ""
 
     return {
         "repo_tag": repo_tag,
@@ -693,6 +714,9 @@ def inspect_remote_image(
         "extractor_source_sha": extractor_sha,
         "created_ts": created_ts,
         "requires_compose_schema": _parse_compose_schema(required),
+        "min_upgrade_from": min_upgrade_from,
+        "stepping_stone_tag": stepping_stone_tag,
+        "rollback_compatible_min_ver": rollback_compatible_min_ver,
         "cached": False,
     }
 
@@ -708,8 +732,9 @@ def _inspect_self_container() -> dict | None:
     hn = socket.gethostname().strip()
     if hn:
         candidates.append(hn)
-    if "dokimasia-ops" not in candidates:
-        candidates.append("dokimasia-ops")
+    for fallback_name in ("dokimasia-admin", "dokimasia-ops"):
+        if fallback_name not in candidates:
+            candidates.append(fallback_name)
     for name in candidates:
         proc = _run_cmd(["docker", "inspect", name], timeout=10, check=False)
         if proc.returncode == 0 and proc.stdout.strip().startswith("["):
@@ -990,6 +1015,52 @@ def check_for_update(
     cand_req = int(cand.get("requires_compose_schema", 1))
     host_schema = _current_compose_schema()
     base_state.update(available_requires_compose_schema=cand_req, host_compose_schema=host_schema)
+
+    # Enforce optional `org.dokimasia.min_upgrade_from` / `org.dokimasia.stepping_stone_tag`
+    # baseline prerequisite for future releases (v2026.12.20+).
+    min_from = str(cand.get("min_upgrade_from") or "").strip()
+    step_tag = str(cand.get("stepping_stone_tag") or "").strip()
+    cur_v = _parse_ver(current_version)
+    min_v = _parse_ver(min_from) if min_from else None
+    if min_v is not None and cur_v is not None and cur_v < min_v:
+        if step_tag:
+            try:
+                step_cand = inspect_remote_image(
+                    au.registry_prefix, app_img, step_tag, http_get=http_get
+                )
+                step_req = int(step_cand.get("requires_compose_schema", 1))
+                step_v = _parse_ver(str(step_cand.get("version") or ""))
+                if (
+                    step_req <= host_schema
+                    and step_cand.get("sha")
+                    and (step_v is None or step_v > cur_v)
+                ):
+                    base_state["available_version"] = step_cand.get("version") or step_tag
+                    base_state["available_sha"] = step_cand["sha"]
+                    base_state["available_requires_compose_schema"] = step_req
+                    base_state["stepping_stone_active"] = True
+                    base_state["stepping_stone_tag"] = step_tag
+                    return _commit_check_state(
+                        base_state,
+                        prev_updated_at=prev_updated_at,
+                        prev_checked_at=prev_checked_at,
+                        cand_sha=step_cand["sha"],
+                        check_blocked=True,
+                        check_updater=True,
+                    )
+            except RegistryError:
+                pass
+        base_state["status"] = "action_required"
+        base_state["last_result"] = f"baseline upgrade to {min_from} required first; see docs/updating.md"
+        return _commit_check_state(
+            base_state,
+            prev_updated_at=prev_updated_at,
+            prev_checked_at=prev_checked_at,
+            cand_sha=cand_sha,
+            check_blocked=True,
+            check_updater=True,
+        )
+
     if cand_req > host_schema and (dep_mode == "compose" or au.mode != "apply"):
         base_state["status"] = "action_required"
         base_state["last_result"] = f"host compose upgrade required (schema {host_schema} to {cand_req}); see docs/updating.md"
@@ -1138,6 +1209,26 @@ def enqueue_notification(
             "created_at": ts,
         })
     _atomic_json(outbox_path(), {"version": 1, "items": items[-10:]})
+    pub = _admin_pub_dir()
+    if pub is not None and pub.is_dir() and os.access(pub, os.W_OK):
+        try:
+            from . import admin_controller as _admin_controller
+
+            _admin_controller.append_update_event(
+                {
+                    "kind": event,
+                    "channel": channel,
+                    "version": version,
+                    "sha": sha,
+                    "detail": detail,
+                    "backup_name": backup_name,
+                    "txn_key": txn_key,
+                },
+                pub_dir=pub,
+                now=ts,
+            )
+        except OSError:
+            pass
     return items[-1]
 
 
@@ -2717,9 +2808,11 @@ def apply_compose_update(
             pg_db=pg_db_cfg,
         )
 
-        # 5. Run one-shot migrate, then recreate application services (--no-deps, never touching postgres).
+        # 5. Run one-shot migrate (--no-deps so existing postgres is never recreated across
+        # differing host/container Compose config hashes), then recreate application services
+        # (--no-deps, never touching postgres).
         mig_proc = _run_cmd(
-            [*base_cmd, "run", "--rm", "-e", f"DOKIMASIA_MIGRATE_COMMIT={target_sha}", "migrate"],
+            [*base_cmd, "run", "--rm", "--no-deps", "-e", f"DOKIMASIA_MIGRATE_COMMIT={target_sha}", "migrate"],
             timeout=180, check=False, env=compose_env,
         )
         if mig_proc.returncode != 0:
@@ -2754,19 +2847,68 @@ def apply_compose_update(
             )
             raise PermanentUpdateError(reason)
 
-        up_proc = _run_cmd(
-            [*base_cmd, "up", "-d", "--no-deps", "--pull", "never", *target_services],
-            timeout=600, check=False, env=compose_env,
-        )
-        new_cids = _collect_service_cids(compose_project, expected_svc_image_ids)
+        # Recreate ordinary services BEFORE `admin` so the controller is replaced LAST,
+        # minimizing the interruption window if the detached executor dies mid-recreate.
+        app_targets = [svc for svc in target_services if svc != "admin"]
+        replace_admin = "admin" in target_services
 
-        healthy_ok = (
-            up_proc.returncode == 0
-            and len(new_cids) == len(target_services)
-            and _wait_compose_services_healthy(new_cids, expected_images=expected_svc_image_ids, timeout_s=180)
+        if app_targets:
+            up_proc = _run_cmd(
+                [*base_cmd, "up", "-d", "--no-deps", "--pull", "never", *app_targets],
+                timeout=600, check=False, env=compose_env,
+            )
+            expected_app_ids = {svc: expected_svc_image_ids[svc] for svc in app_targets}
+            new_app_cids = _collect_service_cids(compose_project, expected_app_ids)
+            healthy_ok = (
+                up_proc.returncode == 0
+                and len(new_app_cids) == len(app_targets)
+                and _wait_compose_services_healthy(new_app_cids, expected_images=expected_app_ids, timeout_s=180)
+            )
+        else:
+            healthy_ok = True
+
+        ver_proc = (
+            _run_cmd([*base_cmd, "run", "--rm", "--no-deps", "migrate", "--verify"], timeout=60, check=False, env=compose_env)
+            if healthy_ok
+            else None
         )
-        ver_proc = _run_cmd([*base_cmd, "run", "--rm", "migrate", "--verify"], timeout=60, check=False, env=compose_env) if healthy_ok else None
-        if not healthy_ok or (ver_proc is not None and ver_proc.returncode != 0):
+        ver_ok = healthy_ok and (ver_proc is not None and ver_proc.returncode == 0)
+
+        admin_ok = True
+        tx_path = _ops_state_dir() / "update-tx.json"
+        if ver_ok and replace_admin:
+            _atomic_json(
+                tx_path,
+                {
+                    "phase": "recreating_admin",
+                    "target_sha": target_sha,
+                    "target_version": target_version,
+                    "started_at": time.time(),
+                },
+            )
+            adm_up = _run_cmd(
+                [*base_cmd, "up", "-d", "--no-deps", "--pull", "never", "admin"],
+                timeout=300, check=False, env=compose_env,
+            )
+            adm_expected = {"admin": expected_svc_image_ids["admin"]}
+            adm_cids = _collect_service_cids(compose_project, adm_expected)
+            admin_ok = (
+                adm_up.returncode == 0
+                and len(adm_cids) == 1
+                and _wait_compose_services_healthy(adm_cids, expected_images=adm_expected, timeout_s=180)
+            )
+            if admin_ok:
+                _atomic_json(
+                    tx_path,
+                    {
+                        "phase": "completed",
+                        "target_sha": target_sha,
+                        "target_version": target_version,
+                        "completed_at": time.time(),
+                    },
+                )
+
+        if not ver_ok or not admin_ok:
             pg_container = _discover_postgres_container(compose_project=compose_project)
             pg_user = str(compose_env.get("PGUSER", os.environ.get("PGUSER", "dokimasia")) or "dokimasia").strip()
             pg_db = str(compose_env.get("PGDATABASE", os.environ.get("PGDATABASE", "dokimasia")) or "dokimasia").strip()
@@ -2880,6 +3022,26 @@ def run_tick(*, now: float | None = None, http_get=None) -> tuple[int, dict]:
     cfg = resolve_config(inst=inst)
     if not cfg.enabled:
         return 0, {"status": "disabled"}
+
+    # Single-scheduler invariant: when `admin` holds an active apply lease, socketless
+    # `ops` never duplicates registry checks or spawn attempts; it only delivers redacted
+    # update events from `dokimasia_admin_pub/update-events.json` (:ro).
+    if os.environ.get("DOKIMASIA_ADMIN_APPLY_OVERLAY", "").strip() != "1":
+        pub = _admin_pub_dir()
+        if pub is not None:
+            from . import admin_controller as _admin_controller
+
+            if _admin_controller.is_admin_apply_lease_active(pub_dir=pub, now=ts):
+                ev_res = _admin_controller.consume_update_events(
+                    pub_dir=pub,
+                    ack_path=_ops_state_dir() / "admin-events-acked.json",
+                    inst=inst,
+                    now=ts,
+                )
+                return (0 if ev_res.get("ok") else 1), {
+                    "status": "delegated_to_admin",
+                    "admin_events": ev_res,
+                }
 
     if had_outbox:
         with _state_lock():

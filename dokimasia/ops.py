@@ -480,6 +480,17 @@ def main(argv=None):
             state['heartbeat'] = now
             atomic(path, state)
             last_heartbeat_write = now
+            pub_raw = os.environ.get('DOKIMASIA_ADMIN_PUB_DIR', '').strip()
+            if pub_raw and (Path(pub_raw) / 'update-events.json').is_file():
+                try:
+                    from . import admin_controller as _admin_controller
+                    _admin_controller.consume_update_events(
+                        pub_dir=Path(pub_raw),
+                        ack_path=STATE / 'admin-events-acked.json',
+                        now=now,
+                    )
+                except Exception:
+                    pass
         time.sleep(1)
     return 0
 

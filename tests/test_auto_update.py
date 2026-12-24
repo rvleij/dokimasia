@@ -2000,6 +2000,181 @@ class ComposeUpdateTests(AutoUpdateTestBase):
         self.assertLess(au._parse_ver("2026.12.19.1"), au._parse_ver("2026.12.19.2"))
         self.assertLess(au._parse_ver("2026.12.19.9"), au._parse_ver("2026.12.20"))
 
+    def test_compose_update_uses_no_deps_for_both_migrate_commands_and_recreates_admin_last(self):
+        cfg = inst.AutoUpdateCfg(enabled=True, channel="releases", mode="apply")
+        prev_app = "sha256:" + "1" * 64
+        prev_ops = "sha256:" + "2" * 64
+        prev_adm = "sha256:" + "3" * 64
+        new_app = "sha256:" + "a" * 64
+        new_ops = "sha256:" + "b" * 64
+        new_adm = "sha256:" + "c" * 64
+
+        recorded: list[list[str]] = []
+        stage = {"n": 0}
+
+        def fake_run(cmd, **kwargs):
+            recorded.append(list(cmd))
+            if cmd[:2] == ["docker", "ps"]:
+                return _completed(cmd, stdout="cid-app\ncid-ops\ncid-adm\n")
+            if cmd[:2] == ["docker", "inspect"]:
+                if stage["n"] == 0:
+                    stage["n"] = 1
+                    return _completed(cmd, stdout=json.dumps([
+                        {"Id": "cid-app", "Image": prev_app, "Config": {"Labels": {"com.docker.compose.service": "dokimasia"}}},
+                        {"Id": "cid-ops", "Image": prev_ops, "Config": {"Labels": {"com.docker.compose.service": "ops"}}},
+                        {"Id": "cid-adm", "Image": prev_adm, "Config": {"Labels": {"com.docker.compose.service": "admin"}}},
+                    ]))
+                return _completed(cmd, stdout=json.dumps([
+                    {"Id": "cid-app", "Image": new_app, "Config": {"Labels": {"com.docker.compose.service": "dokimasia"}}},
+                    {"Id": "cid-ops", "Image": new_ops, "Config": {"Labels": {"com.docker.compose.service": "ops"}}},
+                    {"Id": "cid-adm", "Image": new_adm, "Config": {"Labels": {"com.docker.compose.service": "admin"}}},
+                ]))
+            if "config" in cmd and "--format" in cmd:
+                return _completed(cmd, stdout=json.dumps({
+                    "services": {
+                        "dokimasia": {"image": "ghcr.io/rvleij/dokimasia:latest"},
+                        "ops": {"image": "ghcr.io/rvleij/dokimasia:latest"},
+                        "admin": {"image": "ghcr.io/rvleij/dokimasia-attested:latest"},
+                        "migrate": {"image": "ghcr.io/rvleij/dokimasia:latest"},
+                    }
+                }))
+            if cmd[:2] == ["docker", "pull"]:
+                return _completed(cmd, rc=0)
+            if cmd[:3] == ["docker", "image", "inspect"]:
+                img_id = new_adm if "attested" in cmd[3] else new_app
+                return _completed(cmd, stdout=json.dumps([{
+                    "Id": img_id,
+                    "Config": {"Labels": {"org.opencontainers.image.revision": SHA_B}},
+                }]))
+            if "run" in cmd and "migrate" in cmd:
+                return _completed(cmd, rc=0)
+            if "up" in cmd:
+                return _completed(cmd, rc=0)
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        with mock.patch("dokimasia.auto_update._run_cmd", side_effect=fake_run), \
+             mock.patch("dokimasia.auto_update._highest_migration_in_image", return_value=24), \
+             mock.patch("dokimasia.auto_update.backup_database_if_migrating", return_value=("pre-update-1.dump", 24)), \
+             mock.patch("dokimasia.auto_update._wait_compose_services_healthy", return_value=True):
+            res = au.apply_compose_update(
+                target_sha=SHA_B, target_version="2026.12.21", channel="releases",
+                compose_project="dokimasia", compose_wd="/srv/dokimasia",
+                compose_files=["/srv/dokimasia/compose.yaml", "/srv/dokimasia/deploy/compose.auto-update.yaml"],
+                cfg=cfg,
+            )
+
+        self.assertEqual(res["status"], "updated")
+        mig_cmds = [c for c in recorded if "run" in c and "migrate" in c]
+        self.assertEqual(len(mig_cmds), 2, mig_cmds)
+        mig_apply, mig_verify = mig_cmds[0], mig_cmds[1]
+        # Both one-shot migrate commands MUST pass --no-deps so postgres is never recreated.
+        self.assertIn("--no-deps", mig_apply)
+        self.assertIn(f"DOKIMASIA_MIGRATE_COMMIT={SHA_B}", mig_apply)
+        self.assertIn("--no-deps", mig_verify)
+        self.assertIn("--verify", mig_verify)
+
+        # Admin MUST be recreated LAST after non-admin services and migrate --verify!
+        up_cmds = [c for c in recorded if "up" in c]
+        self.assertEqual(len(up_cmds), 2, up_cmds)
+        self.assertNotIn("admin", up_cmds[0])
+        self.assertEqual(up_cmds[1][-1], "admin")
+        self.assertLess(recorded.index(mig_verify), recorded.index(up_cmds[1]))
+        tx = json.loads((au._ops_state_dir() / "update-tx.json").read_text(encoding="utf-8"))
+        self.assertEqual(tx["phase"], "completed")
+
+    def test_compose_update_unavailable_db_fails_safely_before_app_cutover(self):
+        cfg = inst.AutoUpdateCfg(enabled=True, channel="releases", mode="apply")
+        prev_app = "sha256:" + "1" * 64
+        new_app = "sha256:" + "a" * 64
+        recorded: list[list[str]] = []
+
+        def fake_run(cmd, **kwargs):
+            recorded.append(list(cmd))
+            if cmd[:2] == ["docker", "ps"]:
+                return _completed(cmd, stdout="cid-app\n")
+            if cmd[:2] == ["docker", "inspect"]:
+                return _completed(cmd, stdout=json.dumps([
+                    {"Id": "cid-app", "Image": prev_app, "Config": {"Labels": {"com.docker.compose.service": "dokimasia"}}},
+                ]))
+            if "config" in cmd and "--format" in cmd:
+                return _completed(cmd, stdout=json.dumps({
+                    "services": {
+                        "dokimasia": {"image": "ghcr.io/rvleij/dokimasia:latest"},
+                        "migrate": {"image": "ghcr.io/rvleij/dokimasia:latest"},
+                    }
+                }))
+            if cmd[:2] == ["docker", "pull"]:
+                return _completed(cmd, rc=0)
+            if cmd[:3] == ["docker", "image", "inspect"]:
+                return _completed(cmd, stdout=json.dumps([{
+                    "Id": new_app,
+                    "Config": {"Labels": {"org.opencontainers.image.revision": SHA_B}},
+                }]))
+            if "run" in cmd and "migrate" in cmd:
+                self.assertIn("--no-deps", cmd)
+                return _completed(cmd, rc=1, stderr="could not connect to server: Connection refused")
+            if cmd[:2] == ["docker", "tag"]:
+                return _completed(cmd, rc=0)
+            raise AssertionError(f"unexpected cmd after DB failure: {cmd}")
+
+        with mock.patch("dokimasia.auto_update._run_cmd", side_effect=fake_run), \
+             mock.patch("dokimasia.auto_update._highest_migration_in_image", return_value=24), \
+             mock.patch("dokimasia.auto_update.backup_database_if_migrating", return_value=("", 24)), \
+             mock.patch("dokimasia.auto_update._discover_postgres_container", return_value="pg1"), \
+             mock.patch("dokimasia.auto_update._query_db_migration_version", return_value=24):
+            with self.assertRaises(au.PermanentUpdateError):
+                au.apply_compose_update(
+                    target_sha=SHA_B, target_version="2026.12.21", channel="releases",
+                    compose_project="dokimasia", compose_wd="/srv/dokimasia",
+                    compose_files=["/srv/dokimasia/compose.yaml"], cfg=cfg,
+                )
+
+        # Must NEVER invoke `docker compose up` when migrate failed due to unavailable DB!
+        self.assertFalse(any("up" in c for c in recorded), recorded)
+        self.assertTrue(any(c[:2] == ["docker", "tag"] for c in recorded))
+
+    def test_min_upgrade_from_and_stepping_stone_tag_selection(self):
+        cfg = inst.AutoUpdateCfg(enabled=True, channel="releases", mode="apply", settle_seconds=0)
+        cand_v21 = {
+            "repo_tag": "ghcr.io/rvleij/dokimasia:latest",
+            "digest": DIGEST_AMD64,
+            "arch_digest": DIGEST_AMD64,
+            "sha": SHA_C,
+            "version": "2026.12.21",
+            "manifest_sha": "",
+            "extractor_source_sha": "",
+            "created_ts": 1_700_000_000.0,
+            "requires_compose_schema": 2,
+            "min_upgrade_from": "2026.12.20",
+            "stepping_stone_tag": "2026.12.20",
+            "rollback_compatible_min_ver": "",
+            "cached": False,
+        }
+        step_v20 = dict(
+            cand_v21,
+            repo_tag="ghcr.io/rvleij/dokimasia:2026.12.20",
+            sha=SHA_B,
+            version="2026.12.20",
+            min_upgrade_from="",
+            stepping_stone_tag="",
+        )
+
+        def fake_inspect(prefix, img, ref, **kwargs):
+            return step_v20 if ref == "2026.12.20" else cand_v21
+
+        with mock.patch.dict(os.environ, {"DOKIMASIA_COMPOSE_SCHEMA": "2"}), \
+             mock.patch("dokimasia.auto_update._current_identity", return_value=(SHA_A, "2026.12.19.1")), \
+             mock.patch("dokimasia.auto_update.detect_deployment_mode", return_value="compose"), \
+             mock.patch("dokimasia.auto_update.is_extractor_active", return_value=False), \
+             mock.patch("dokimasia.auto_update.inspect_remote_image", side_effect=fake_inspect):
+            st = au.check_for_update(cfg=cfg, now=1_700_000_500.0)
+
+        self.assertEqual(st["status"], "update_available")
+        self.assertTrue(st["stepping_stone_active"])
+        self.assertEqual(st["stepping_stone_tag"], "2026.12.20")
+        self.assertEqual(st["available_sha"], SHA_B)
+        self.assertEqual(st["available_version"], "2026.12.20")
+
 
 if __name__ == "__main__":
     unittest.main()

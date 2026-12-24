@@ -1,0 +1,379 @@
+"""Verified host upgrade helper for transitioning Dokimasia to Compose Schema 2.
+
+Runnable both from a verified Git checkout (`python3 scripts/dokimasia-upgrade-host.py`)
+and directly from a digest-pinned image for non-Git installs:
+
+    docker run --rm -v "$PWD:/host-install" -w /host-install \\
+      --entrypoint python ghcr.io/rvleij/dokimasia@sha256:<digest> \\
+      -m dokimasia.host_upgrade --plan
+
+Guarantees:
+  - Preserves custom overrides (`compose.override.yaml`, `compose.isolated.yaml`) and all
+    existing `.env` credentials without overwriting them.
+  - Generates ONLY missing runtime role passwords / portal secrets with `0600` permissions.
+  - Quarantines legacy `/state-ops/backups` dumps into host-only `0700`
+    `./backups-legacy-untrusted/` (never copying untrusted dumps into `dokimasia_admin_backups`).
+  - Runs `service_env.prepare()` and `service_env.validate_rendered()` before cutover.
+  - Uses `--no-deps` on `migrate`, `migrate --verify`, and `migrate --verify-logins`
+    whenever PostgreSQL is already running so existing PostgreSQL containers are NEVER
+    recreated across differing host/container Docker Compose config hashes, while failing
+    safely before application cutover if the database is unavailable.
+  - In `--attested-bridge` mode, exits `76` (`custom_edits_hold`) without mutating files
+    if local custom edits exist on managed Compose files.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import sys
+
+from . import backup_job as _backup_job
+from . import service_env as _service_env
+
+EXIT_CUSTOM_EDITS_HOLD = 76
+COMPOSE_SCHEMA_TARGET = 2
+
+MANAGED_COMPOSE_FILES = (
+    "compose.yaml",
+    "deploy/compose.auto-update.yaml",
+    "deploy/env/shared",
+    "deploy/env/dokimasia",
+    "deploy/env/ops",
+    "deploy/env/portal",
+    "deploy/env/watchdog",
+    "deploy/env/status",
+    "deploy/env/migrate",
+    "deploy/env/postgres",
+)
+
+REQUIRED_ENV_SECRETS = (
+    "DOKIMASIA_WORKER_PGPASSWORD",
+    "DOKIMASIA_OPS_PGPASSWORD",
+    "DOKIMASIA_MONITOR_PGPASSWORD",
+    "DOKIMASIA_CARDS_PGPASSWORD",
+    "DOKIMASIA_BACKUP_PGPASSWORD",
+    "DOKIMASIA_PORTAL_SESSION_SECRET",
+    "DOKIMASIA_CARD_SECRET",
+)
+
+
+def _default_run_cmd(
+    cmd: list[str],
+    *,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    timeout: int = 300,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd,
+        cwd=str(cwd) if cwd else None,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        shell=False,
+    )
+
+
+def _parse_env_keys(env_path: Path) -> set[str]:
+    keys: set[str] = set()
+    if not env_path.is_file() or env_path.is_symlink():
+        return keys
+    for line in env_path.read_text(encoding="utf-8").splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or "=" not in s:
+            continue
+        k, v = s.split("=", 1)
+        k = k.strip()
+        if k and v.strip():
+            keys.add(k)
+    return keys
+
+
+def ensure_missing_env_secrets(
+    env_path: Path,
+    *,
+    required_keys: tuple[str, ...] = REQUIRED_ENV_SECRETS,
+) -> list[str]:
+    """Generate cryptographically random secrets ONLY for missing keys without touching existing values."""
+    if env_path.is_symlink():
+        raise ValueError("env file cannot be a symbolic link")
+    existing_keys = _parse_env_keys(env_path)
+    missing = [k for k in required_keys if k not in existing_keys]
+    if not missing:
+        if env_path.is_file() and os.name == "posix":
+            os.chmod(env_path, 0o600)
+        return []
+    existing_text = env_path.read_text(encoding="utf-8") if env_path.is_file() else ""
+    lines = [existing_text.rstrip("\n")] if existing_text.strip() else []
+    lines.append("# Added by dokimasia.host_upgrade (Compose Schema 2 least-privilege roles)")
+    for key in missing:
+        lines.append(f"{key}={secrets.token_urlsafe(32)}")
+    new_text = "\n".join(lines) + "\n"
+    tmp = env_path.with_suffix(env_path.suffix + ".upgrade.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp, flags, 0o600)
+    try:
+        if os.name == "posix":
+            os.fchmod(fd, 0o600)
+        fh = os.fdopen(fd, "w", encoding="utf-8")
+    except Exception:
+        os.close(fd)
+        raise
+    try:
+        with fh:
+            fh.write(new_text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        tmp.replace(env_path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return missing
+
+
+def detect_custom_managed_edits(
+    install_dir: Path,
+    *,
+    expected_hashes: dict[str, str] | None = None,
+    run_cmd=_default_run_cmd,
+) -> list[str]:
+    """Return managed files modified locally (protecting custom operator edits in bridge mode)."""
+    modified: list[str] = []
+    if expected_hashes is not None:
+        for rel, want in sorted(expected_hashes.items()):
+            p = install_dir / rel
+            if not p.is_file():
+                modified.append(rel)
+                continue
+            got = hashlib.sha256(p.read_bytes()).hexdigest()
+            if got != want:
+                modified.append(rel)
+        return modified
+    if (install_dir / ".git").exists():
+        proc = run_cmd(["git", "status", "--porcelain", "--", *MANAGED_COMPOSE_FILES], cwd=install_dir, timeout=15)
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                if len(line) >= 4:
+                    modified.append(line[3:].strip())
+    return sorted(set(modified))
+
+
+def inspect_host_layout(
+    install_dir: Path,
+    *,
+    config_dir: Path | None = None,
+    env_file: Path | None = None,
+    expected_hashes: dict[str, str] | None = None,
+    run_cmd=_default_run_cmd,
+) -> dict:
+    """Return a read-only zero-secret upgrade plan for the host install directory."""
+    cfg_dir = config_dir or (install_dir / "config")
+    env_path = env_file or (install_dir / ".env")
+    existing_keys = _parse_env_keys(env_path)
+    missing_secrets = [k for k in REQUIRED_ENV_SECRETS if k not in existing_keys]
+    custom_overrides = [
+        name
+        for name in ("compose.override.yaml", "compose.override.yml", "compose.isolated.yaml")
+        if (install_dir / name).is_file()
+    ]
+    managed_present = [rel for rel in MANAGED_COMPOSE_FILES if (install_dir / rel).is_file()]
+    custom_edits = detect_custom_managed_edits(install_dir, expected_hashes=expected_hashes, run_cmd=run_cmd)
+    return {
+        "ok": True,
+        "target_compose_schema": COMPOSE_SCHEMA_TARGET,
+        "install_dir": str(install_dir),
+        "config_dir": str(cfg_dir),
+        "env_file_exists": env_path.is_file(),
+        "missing_secret_keys": missing_secrets,
+        "managed_files_present": len(managed_present),
+        "custom_overrides_preserved": custom_overrides,
+        "custom_managed_edits": custom_edits,
+        "attested": (cfg_dir / "deployed.json").is_file(),
+    }
+
+
+def _compose_cmd(
+    install_dir: Path,
+    *,
+    compose_files: list[str] | None = None,
+    env_file: Path | None = None,
+    profiles: tuple[str, ...] = (),
+) -> list[str]:
+    cmd = ["docker", "compose", "--project-directory", str(install_dir)]
+    files = list(compose_files) if compose_files else ["compose.yaml"]
+    if not compose_files and (install_dir / "compose.override.yaml").is_file():
+        files.append("compose.override.yaml")
+    for cf in files:
+        p = Path(cf)
+        cmd.extend(["-f", str(p if p.is_absolute() else (install_dir / p))])
+    if env_file is not None and env_file.is_file():
+        cmd.extend(["--env-file", str(env_file)])
+    for prof in profiles:
+        cmd.extend(["--profile", prof])
+    return cmd
+
+
+def is_postgres_running(base_cmd: list[str], *, cwd: Path, run_cmd=_default_run_cmd) -> bool:
+    """True when an existing PostgreSQL container is already running in this Compose project."""
+    proc = run_cmd([*base_cmd, "ps", "--status", "running", "--services"], cwd=cwd, timeout=20)
+    if proc.returncode != 0:
+        return False
+    running = {ln.strip() for ln in proc.stdout.splitlines() if ln.strip()}
+    return "postgres" in running
+
+
+def run_host_upgrade(
+    install_dir: Path,
+    *,
+    mode: str = "plan",
+    config_dir: Path | None = None,
+    env_file: Path | None = None,
+    compose_files: list[str] | None = None,
+    profiles: tuple[str, ...] = (),
+    legacy_backup_dir: Path | None = None,
+    expected_hashes: dict[str, str] | None = None,
+    commit: str = "",
+    run_cmd=_default_run_cmd,
+) -> tuple[int, dict]:
+    """Execute `--plan`, `--apply`, or `--attested-bridge` transition to Compose Schema 2."""
+    install_dir = install_dir.resolve()
+    cfg_dir = (config_dir or (install_dir / "config")).resolve()
+    env_path = (env_file or (install_dir / ".env")).resolve()
+    plan = inspect_host_layout(
+        install_dir,
+        config_dir=cfg_dir,
+        env_file=env_path,
+        expected_hashes=expected_hashes,
+        run_cmd=run_cmd,
+    )
+    if mode == "plan":
+        return 0, plan
+
+    if mode == "attested-bridge" and plan["custom_managed_edits"]:
+        return EXIT_CUSTOM_EDITS_HOLD, {
+            "ok": False,
+            "code": "custom_edits_hold",
+            "custom_managed_edits": plan["custom_managed_edits"],
+            "error": "Refusing automatic attested bridge because managed Compose files have custom local edits.",
+        }
+
+    # 1. Generate missing least-privilege DB / portal secrets without overwriting existing values.
+    added_keys = ensure_missing_env_secrets(env_path)
+
+    # 2. Quarantine untrusted legacy /state-ops/backups (never copy into dokimasia_admin_backups).
+    quarantined: list[str] = []
+    if legacy_backup_dir is not None and legacy_backup_dir.is_dir():
+        q_res = _backup_job.quarantine_legacy_backups(
+            legacy_backup_dir,
+            install_dir / "backups-legacy-untrusted",
+        )
+        quarantined = list(q_res.get("moved") or []) if isinstance(q_res, dict) else list(q_res)
+
+    # 3. Prepare host service env projections & verify rendered Compose config BEFORE cutover.
+    if (cfg_dir / "instance.toml").is_file():
+        _service_env.prepare(cfg_dir)
+
+    base_cmd = _compose_cmd(install_dir, compose_files=compose_files, env_file=env_path, profiles=profiles)
+    cfg_proc = run_cmd([*base_cmd, "config", "--format", "json"], cwd=install_dir, timeout=60)
+    if cfg_proc.returncode != 0:
+        return 1, {"ok": False, "code": "compose_config_failed", "error": "docker compose config failed"}
+    rendered = json.loads(cfg_proc.stdout)
+    if (cfg_dir / "instance.toml").is_file():
+        _service_env.validate_rendered(cfg_dir, rendered)
+
+    # 4. Run one-shot migrate with `--no-deps` whenever PostgreSQL is already running so
+    # existing PostgreSQL is NEVER unnecessarily recreated across differing Compose versions.
+    # If PostgreSQL is unavailable/unhealthy during an existing-stack upgrade, migrate fails
+    # safely BEFORE application cutover (`up -d`).
+    pg_running = is_postgres_running(base_cmd, cwd=install_dir, run_cmd=run_cmd)
+    mig_flags = ["run", "--rm", "--no-deps"] if pg_running else ["run", "--rm"]
+    mig_env_args = ["-e", f"DOKIMASIA_COMPOSE_SCHEMA={COMPOSE_SCHEMA_TARGET}"]
+    if commit:
+        mig_env_args.extend(["-e", f"DOKIMASIA_MIGRATE_COMMIT={commit}"])
+
+    mig_proc = run_cmd([*base_cmd, *mig_flags, *mig_env_args, "migrate"], cwd=install_dir, timeout=240)
+    if mig_proc.returncode != 0:
+        return 1, {
+            "ok": False,
+            "code": "migrate_failed",
+            "postgres_existing": pg_running,
+            "used_no_deps": pg_running,
+            "error": f"migrate failed (rc={mig_proc.returncode}); application cutover aborted",
+        }
+
+    # Verify applied migrations and runtime non-owner logins using `--no-deps` on existing PG.
+    ver_proc = run_cmd([*base_cmd, "run", "--rm", "--no-deps", "migrate", "--verify"], cwd=install_dir, timeout=60)
+    if ver_proc.returncode != 0:
+        return 1, {"ok": False, "code": "migrate_verify_failed", "error": "migrate --verify failed"}
+
+    login_proc = run_cmd([*base_cmd, "run", "--rm", "--no-deps", "migrate", "--verify-logins"], cwd=install_dir, timeout=60)
+    if login_proc.returncode != 0:
+        return 1, {"ok": False, "code": "verify_logins_failed", "error": "migrate --verify-logins failed"}
+
+    # 5. Cut over services to Compose Schema 2 (without touching existing postgres if already up).
+    services_to_start = sorted(
+        svc for svc in (rendered.get("services") or {}) if svc not in ("migrate", "postgres")
+    )
+    up_cmd = (
+        [*base_cmd, "up", "-d", "--no-deps", *services_to_start]
+        if (pg_running and services_to_start)
+        else [*base_cmd, "up", "-d"]
+    )
+    up_proc = run_cmd(up_cmd, cwd=install_dir, timeout=600)
+    if up_proc.returncode != 0:
+        return 1, {"ok": False, "code": "compose_up_failed", "error": "docker compose up -d failed"}
+
+    return 0, {
+        "ok": True,
+        "mode": mode,
+        "target_compose_schema": COMPOSE_SCHEMA_TARGET,
+        "added_secret_keys": added_keys,
+        "quarantined_legacy_backups": quarantined,
+        "postgres_existing": pg_running,
+        "used_no_deps": pg_running,
+        "services_started": services_to_start,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Verified Dokimasia Compose Schema 2 host upgrade helper.")
+    ap.add_argument("--install-dir", type=Path, default=Path.cwd(), help="Dokimasia host install directory")
+    ap.add_argument("--config-dir", type=Path, default=None, help="Config directory (default: <install-dir>/config)")
+    ap.add_argument("--env-file", type=Path, default=None, help="Host .env file (default: <install-dir>/.env)")
+    ap.add_argument("-f", "--compose-file", action="append", default=None, help="Compose file(s) to include")
+    ap.add_argument("--profile", action="append", default=[], help="Compose profile(s) to enable")
+    ap.add_argument("--legacy-backup-dir", type=Path, default=None, help="Optional legacy /state-ops/backups path to quarantine")
+    ap.add_argument("--commit", default="", help="Optional commit/tag recorded in schema_migration")
+    mode_grp = ap.add_mutually_exclusive_group()
+    mode_grp.add_argument("--plan", action="store_true", help="Inspect host layout and print upgrade plan without mutating")
+    mode_grp.add_argument("--apply", action="store_true", help="Apply verified host transition to Compose Schema 2")
+    mode_grp.add_argument(
+        "--attested-bridge",
+        action="store_true",
+        help="Attested bridge mode (fails closed with exit 76 if managed Compose files have local custom edits)",
+    )
+    args = ap.parse_args(argv)
+
+    mode = "apply" if args.apply else ("attested-bridge" if args.attested_bridge else "plan")
+    rc, result = run_host_upgrade(
+        args.install_dir,
+        mode=mode,
+        config_dir=args.config_dir,
+        env_file=args.env_file,
+        compose_files=args.compose_file,
+        profiles=tuple(args.profile or ()),
+        legacy_backup_dir=args.legacy_backup_dir,
+        commit=args.commit,
+    )
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
