@@ -10,6 +10,9 @@ import threading
 
 class Mail(socketserver.StreamRequestHandler):
     def setup(self):
+        tls = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+        tls.minimum_version = ssl.TLSVersion.TLSv1_2
+        tls.load_cert_chain("/fixture/ca.pem", "/fixture/key.pem")
         self.request = tls.wrap_socket(self.request, server_side=True)
         super().setup()
 
@@ -88,9 +91,6 @@ class Model(http.server.BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    tls.minimum_version = ssl.TLSVersion.TLSv1_2
-    tls.load_cert_chain("/fixture/ca.pem", "/fixture/key.pem")
     model = http.server.ThreadingHTTPServer(("", 8080), Model)
     threading.Thread(target=model.serve_forever, daemon=True).start()
     with socketserver.ThreadingTCPServer(("", 1993), Mail) as server:
