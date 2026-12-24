@@ -1,2 +1,2 @@
 """dokimasia — AI review of one mailbox. Two write operations only: flag, move."""
-__version__ = "2026.12.17"
+__version__ = "2026.12.18"
