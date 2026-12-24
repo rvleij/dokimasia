@@ -1,9 +1,9 @@
--- 024-least-privilege-grants-and-backup-role.sql
+-- 025-least-privilege-grants-and-backup-role.sql
 -- Idempotent migration replacing broad ALL TABLES runtime grants with explicit,
 -- task-justified permissions, narrow monitoring views, isolated BYPASSRLS
 -- backup grants, NOLOGIN mailbox-worker template role, and future-grant lockdown.
 --
--- Safe on fresh databases (after 001..023) and idempotent on re-run / v1-adopt replay.
+-- Safe on fresh databases (after 001..024) and idempotent on re-run / v1-adopt replay.
 
 -- 1. Narrow security_barrier monitoring views for dokimasia_monitor (zero PII/bodies/IBANs).
 CREATE OR REPLACE VIEW dokimasia.monitor_migration_ledger
@@ -453,14 +453,8 @@ BEGIN
             IF to_regprocedure('dokimasia.lock_decision_mail(text, bigint, bigint)') IS NOT NULL THEN
                 EXECUTE format('GRANT EXECUTE ON FUNCTION dokimasia.lock_decision_mail(text, bigint, bigint) TO %I', v_role);
             END IF;
-            IF to_regprocedure('dokimasia.lock_decision_research(text, bigint)') IS NOT NULL THEN
-                EXECUTE format('GRANT EXECUTE ON FUNCTION dokimasia.lock_decision_research(text, bigint) TO %I', v_role);
-            END IF;
             IF to_regprocedure('dokimasia.research_has_review_question(text, bigint)') IS NOT NULL THEN
                 EXECUTE format('GRANT EXECUTE ON FUNCTION dokimasia.research_has_review_question(text, bigint) TO %I', v_role);
-            END IF;
-            IF to_regprocedure('dokimasia.legacy_research_answered(text, bigint)') IS NOT NULL THEN
-                EXECUTE format('GRANT EXECUTE ON FUNCTION dokimasia.legacy_research_answered(text, bigint) TO %I', v_role);
             END IF;
         END IF;
     END LOOP;
