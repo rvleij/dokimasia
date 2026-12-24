@@ -116,6 +116,8 @@ class Layer1UrlAndHeaderHardeningTests(unittest.TestCase):
 
         sig = signals.rule_signals(msg, authserv="mail.example.com", own_domain="example.com")
         self.assertEqual(sig["floor"], "safe")
+        self.assertEqual(sig["auth"]["dmarc"], "pass")
+        self.assertTrue(sig["auth"]["dkim_aligned"])
         self.assertFalse(escalation._has_external_payment_link(links, "shop.example", body=body))
 
         with tempfile.TemporaryDirectory() as d:

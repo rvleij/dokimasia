@@ -200,19 +200,46 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Extract Docker metadata (${{ matrix.image.name }})
+      - name: Compute Docker release tags (${{ matrix.image.name }})
         id: meta
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
-        with:
-          images: ${{ steps.repo.outputs.name }}
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}}
-            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-') }}
-            type=raw,value=edge,enable=${{ github.ref == 'refs/heads/main' || (startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-')) }}
-            type=sha,prefix=sha-
-            type=raw,value=sha-${{ github.sha }}
+        env:
+          IMAGE_REPO: ${{ steps.repo.outputs.name }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          short_sha="${GITHUB_SHA:0:7}"
+          suffixes=()
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            tag="${GITHUB_REF#refs/tags/}"
+            if [[ "$tag" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)(\.[0-9]+)?(-[0-9A-Za-z.-]+)?$ ]]; then
+              major="${BASH_REMATCH[1]}"
+              minor="${BASH_REMATCH[2]}"
+              prerelease="${BASH_REMATCH[5]}"
+              version="${tag#v}"
+              suffixes+=("$version")
+              if [ -z "$prerelease" ]; then
+                suffixes+=("${major}.${minor}")
+                if [ "$major" != "0" ]; then
+                  suffixes+=("${major}")
+                fi
+                suffixes+=("latest" "edge")
+              fi
+            else
+              echo "unsupported release tag format: $tag" >&2
+              exit 1
+            fi
+          elif [[ "$GITHUB_REF" == "refs/heads/main" ]]; then
+            suffixes+=("edge")
+          fi
+          suffixes+=("sha-${short_sha}" "sha-${GITHUB_SHA}")
+          {
+            echo "tags<<EOF_TAGS"
+            for s in "${suffixes[@]}"; do
+              echo "${IMAGE_REPO}:${s}"
+            done
+            echo "EOF_TAGS"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Create and push multi-arch manifest list (GHCR)
         id: ghcr_merge
@@ -359,22 +386,22 @@ jobs:
             echo "DOCKERHUB_USERNAME and DOCKERHUB_TOKEN secrets must be configured." >&2
             exit 1
           fi
-          [[ "$RELEASE_TAG" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?$ ]] || {
-            echo "mirror_ghcr_release must be a SemVer tag like v1.0.2 (got: $RELEASE_TAG)" >&2
+          [[ "$RELEASE_TAG" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)(\.[0-9]+)?(-[0-9A-Za-z.-]+)?$ ]] || {
+            echo "mirror_ghcr_release must be a release tag like v2026.12.19 or v2026.12.19.1 (got: $RELEASE_TAG)" >&2
             exit 1
           }
           major="${BASH_REMATCH[1]}"
           minor="${BASH_REMATCH[2]}"
-          prerelease="${BASH_REMATCH[4]}"
+          prerelease="${BASH_REMATCH[5]}"
           version="${RELEASE_TAG#v}"
           full_sha="$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")"
           short_sha="${full_sha:0:7}"
 
           tags=("$version" "sha-${short_sha}" "sha-${full_sha}")
           if [ -z "$prerelease" ]; then
-            latest_minor="$(git tag --list "v${major}.${minor}.*" --sort=-v:refname | grep -E "^v${major}\.${minor}\.[0-9]+$" | head -n 1 || true)"
-            latest_major="$(git tag --list "v${major}.*" --sort=-v:refname | grep -E "^v${major}\.[0-9]+\.[0-9]+$" | head -n 1 || true)"
-            latest_stable="$(git tag --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)"
+            latest_minor="$(git tag --list "v${major}.${minor}.*" --sort=-v:refname | grep -E "^v${major}\.${minor}\.[0-9]+(\.[0-9]+)?$" | head -n 1 || true)"
+            latest_major="$(git tag --list "v${major}.*" --sort=-v:refname | grep -E "^v${major}\.[0-9]+\.[0-9]+(\.[0-9]+)?$" | head -n 1 || true)"
+            latest_stable="$(git tag --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$' | head -n 1 || true)"
             if [ "$RELEASE_TAG" = "$latest_minor" ]; then
               tags+=("${major}.${minor}")
             fi
