@@ -375,8 +375,7 @@ class Runner:
             or str(env.get("DOKIMASIA_WORKER_PGPASSWORD", "")).strip()
         )
         if has_worker_role or not str(env.get("DOKIMASIA_DSN", "")).strip():
-            from . import baseline as _baseline
-            resolved = _baseline.resolve_role_dsn("worker", env=env)
+            resolved = service_env.resolve_role_dsn_from_env("worker", env)
             if resolved:
                 env["DOKIMASIA_DSN"] = resolved
                 if has_worker_role:

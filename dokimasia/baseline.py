@@ -655,18 +655,6 @@ def resolve_dsn(env_name: str = "DOKIMASIA_DSN", *, dotenv: str | None = None,
             f"@{host}:{port}/{quote(parts['PGDATABASE'], safe='')}")
 
 
-_RUNTIME_ROLE_NAMES = frozenset({"worker", "ops", "monitor"})
-
-
-def _build_pg_uri(*, user: str, password: str, host: str, port: str, dbname: str) -> str:
-    from urllib.parse import quote
-    if host.startswith("/"):
-        auth = f"{quote(user, safe='')}:{quote(password, safe='')}" if password else quote(user, safe="")
-        return f"postgresql://{auth}@/{quote(dbname, safe='')}?host={quote(host, safe='')}&port={quote(port, safe='')}"
-    auth = f"{quote(user, safe='')}:{quote(password, safe='')}" if password else quote(user, safe="")
-    return f"postgresql://{auth}@{host}:{port}/{quote(dbname, safe='')}"
-
-
 def resolve_role_dsn(
     role: str,
     *,
@@ -684,52 +672,11 @@ def resolve_role_dsn(
        `DOKIMASIA_<ROLE>_PGUSER` (default `dokimasia_<role>`).
     3. Fallback to `DOKIMASIA_DSN` / `PG*` (from `env` if supplied, else `resolve_dsn()`).
     """
-    role_key = (role or "").strip().lower()
-    if role_key not in _RUNTIME_ROLE_NAMES:
-        raise ValueError(f"unsupported runtime DB role {role!r}; expected one of {sorted(_RUNTIME_ROLE_NAMES)}")
-    upper = role_key.upper()
+    from .service_env import resolve_role_dsn_from_env
     environ = os.environ if env is None else env
-
-    direct = str(environ.get(f"DOKIMASIA_{upper}_DSN", "")).strip()
-    if direct:
-        return direct
-
-    role_pw = str(environ.get(f"DOKIMASIA_{upper}_PGPASSWORD", "")).strip()
-    if role_pw:
-        host = str(environ.get(f"DOKIMASIA_{upper}_PGHOST", "")).strip() or str(environ.get("PGHOST", "")).strip()
-        if not host:
-            raise RuntimeError(
-                f"DOKIMASIA_{upper}_PGPASSWORD is set without DOKIMASIA_{upper}_PGHOST or PGHOST; "
-                "refusing silent fallback to owner DB credentials"
-            )
-        port = (
-            str(environ.get(f"DOKIMASIA_{upper}_PGPORT", "")).strip()
-            or str(environ.get("PGPORT", "")).strip()
-            or "5432"
-        )
-        dbname = (
-            str(environ.get(f"DOKIMASIA_{upper}_PGDATABASE", "")).strip()
-            or str(environ.get("PGDATABASE", "")).strip()
-            or "dokimasia"
-        )
-        user = str(environ.get(f"DOKIMASIA_{upper}_PGUSER", "")).strip() or f"dokimasia_{role_key}"
-        return _build_pg_uri(user=user, password=role_pw, host=host, port=port, dbname=dbname)
-
-    if env is not None:
-        fallback_dsn = str(environ.get("DOKIMASIA_DSN", "")).strip()
-        if fallback_dsn:
-            return fallback_dsn
-        pg_keys = ("PGHOST", "PGPORT", "PGDATABASE", "PGUSER", "PGPASSWORD")
-        parts = {name: str(environ.get(name, "")).strip() for name in pg_keys}
-        if all(parts.values()):
-            return _build_pg_uri(
-                user=parts["PGUSER"],
-                password=parts["PGPASSWORD"],
-                host=parts["PGHOST"],
-                port=parts["PGPORT"],
-                dbname=parts["PGDATABASE"],
-            )
-        return None
+    resolved = resolve_role_dsn_from_env(role, environ)
+    if resolved is not None or env is not None:
+        return resolved
     return resolve_dsn(dotenv=dotenv, secrets_env=secrets_env)
 
 

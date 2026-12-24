@@ -21,6 +21,64 @@ _WORKER_DB = {"DOKIMASIA_WORKER_PGPASSWORD", "DOKIMASIA_WORKER_DSN"}
 _OPS_DB = {"DOKIMASIA_OPS_PGPASSWORD", "DOKIMASIA_OPS_DSN"}
 _MONITOR_DB = {"DOKIMASIA_MONITOR_PGPASSWORD", "DOKIMASIA_MONITOR_DSN"}
 _ALL_ROLE_DB = _CARDS_DB | _WORKER_DB | _OPS_DB | _MONITOR_DB
+_RUNTIME_ROLE_NAMES = frozenset({"worker", "ops", "monitor"})
+
+
+def build_pg_uri(*, user: str, password: str, host: str, port: str, dbname: str) -> str:
+    """Build a URL-quoted PostgreSQL URI for TCP hosts or Unix socket directories."""
+    from urllib.parse import quote
+    auth = f"{quote(user, safe='')}:{quote(password, safe='')}" if password else quote(user, safe="")
+    if host.startswith("/"):
+        return f"postgresql://{auth}@/{quote(dbname, safe='')}?host={quote(host, safe='')}&port={quote(port, safe='')}"
+    return f"postgresql://{auth}@{host}:{port}/{quote(dbname, safe='')}"
+
+
+def resolve_role_dsn_from_env(role: str, env: dict[str, str] | os._Environ) -> str | None:
+    """Pure-stdlib runtime PostgreSQL DSN resolution for `worker`, `ops`, or `monitor`."""
+    role_key = (role or "").strip().lower()
+    if role_key not in _RUNTIME_ROLE_NAMES:
+        raise ValueError(f"unsupported runtime DB role {role!r}; expected one of {sorted(_RUNTIME_ROLE_NAMES)}")
+    upper = role_key.upper()
+
+    direct = str(env.get(f"DOKIMASIA_{upper}_DSN", "")).strip()
+    if direct:
+        return direct
+
+    role_pw = str(env.get(f"DOKIMASIA_{upper}_PGPASSWORD", "")).strip()
+    if role_pw:
+        host = str(env.get(f"DOKIMASIA_{upper}_PGHOST", "")).strip() or str(env.get("PGHOST", "")).strip()
+        if not host:
+            raise RuntimeError(
+                f"DOKIMASIA_{upper}_PGPASSWORD is set without DOKIMASIA_{upper}_PGHOST or PGHOST; "
+                "refusing silent fallback to owner DB credentials"
+            )
+        port = (
+            str(env.get(f"DOKIMASIA_{upper}_PGPORT", "")).strip()
+            or str(env.get("PGPORT", "")).strip()
+            or "5432"
+        )
+        dbname = (
+            str(env.get(f"DOKIMASIA_{upper}_PGDATABASE", "")).strip()
+            or str(env.get("PGDATABASE", "")).strip()
+            or "dokimasia"
+        )
+        user = str(env.get(f"DOKIMASIA_{upper}_PGUSER", "")).strip() or f"dokimasia_{role_key}"
+        return build_pg_uri(user=user, password=role_pw, host=host, port=port, dbname=dbname)
+
+    fallback_dsn = str(env.get("DOKIMASIA_DSN", "")).strip()
+    if fallback_dsn:
+        return fallback_dsn
+    pg_keys = ("PGHOST", "PGPORT", "PGDATABASE", "PGUSER", "PGPASSWORD")
+    parts = {name: str(env.get(name, "")).strip() for name in pg_keys}
+    if all(parts.values()):
+        return build_pg_uri(
+            user=parts["PGUSER"],
+            password=parts["PGPASSWORD"],
+            host=parts["PGHOST"],
+            port=parts["PGPORT"],
+            dbname=parts["PGDATABASE"],
+        )
+    return None
 
 
 def references(table: dict) -> set[str]:

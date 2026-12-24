@@ -335,8 +335,8 @@ def _job_env(base_env=None) -> dict[str, str]:
         or str(env.get('DOKIMASIA_OPS_PGPASSWORD', '')).strip()
     )
     if has_ops_role or not str(env.get('DOKIMASIA_DSN', '')).strip():
-        from . import baseline as _baseline
-        resolved = _baseline.resolve_role_dsn('ops', env=env)
+        from . import service_env as _service_env
+        resolved = _service_env.resolve_role_dsn_from_env('ops', env)
         if resolved:
             env['DOKIMASIA_DSN'] = resolved
             if has_ops_role:
