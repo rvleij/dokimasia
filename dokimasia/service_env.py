@@ -16,6 +16,11 @@ from .instance import load_instance
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 DEFAULT_MAILBOX_KEYS = {"OLLAMA_API_KEY", "DEEPINFRA_API_KEY", "OPENAI_API_KEY", "DOKIMASIA_IMAP_PW_PRIMARY"}
 _OWNER = {"PGPASSWORD", "POSTGRES_PASSWORD", "DOKIMASIA_DSN", "DOKIMASIA_PG_DSN"}
+_CARDS_DB = {"DOKIMASIA_CARDS_PGPASSWORD", "DOKIMASIA_CARDS_DSN"}
+_WORKER_DB = {"DOKIMASIA_WORKER_PGPASSWORD", "DOKIMASIA_WORKER_DSN"}
+_OPS_DB = {"DOKIMASIA_OPS_PGPASSWORD", "DOKIMASIA_OPS_DSN"}
+_MONITOR_DB = {"DOKIMASIA_MONITOR_PGPASSWORD", "DOKIMASIA_MONITOR_DSN"}
+_ALL_ROLE_DB = _CARDS_DB | _WORKER_DB | _OPS_DB | _MONITOR_DB
 
 
 def references(table: dict) -> set[str]:
@@ -74,9 +79,9 @@ def projections(config: Path) -> dict[str, set[str]]:
         worker.update(references(raw["mailboxes"][label]))
         for section in ("imap", "db", "llm"):
             ops.update(references(cfg.get(section, {})))
-    if notify & (worker | _OWNER | DEFAULT_MAILBOX_KEYS):
+    if notify & (worker | _OWNER | _ALL_ROLE_DB | DEFAULT_MAILBOX_KEYS):
         raise ValueError("use distinct notification credentials")
-    if portal & (_OWNER | DEFAULT_MAILBOX_KEYS | worker | notify):
+    if portal & (_OWNER | _ALL_ROLE_DB | DEFAULT_MAILBOX_KEYS | worker | notify):
         raise ValueError("portal credentials must be distinct from mailbox, notification and owner credentials")
     return {"dokimasia": worker | notify, "ops": ops | notify,
             "watchdog": notify, "portal": portal}
@@ -114,13 +119,13 @@ def validate_rendered(config: Path, rendered: dict) -> None:
         "DOKIMASIA_PORTAL_SESSION_SECRET_PREV",
     }
     prohibited = {
-        "portal": mailbox | _OWNER | mappings["watchdog"],
+        "portal": mailbox | _OWNER | _WORKER_DB | _OPS_DB | _MONITOR_DB | mappings["watchdog"],
         "migrate": mailbox | portal | {"DOKIMASIA_CARD_SECRET", "DOKIMASIA_CARD_SECRET_PREV"},
-        "postgres": mailbox | portal | {"DOKIMASIA_CARD_SECRET", "DOKIMASIA_CARD_SECRET_PREV", "PGPASSWORD", "DOKIMASIA_DSN"},
-        "ops": portal,
-        "dokimasia": portal,
-        "watchdog": mailbox | portal,
-        "status": mailbox | portal,
+        "postgres": mailbox | portal | _ALL_ROLE_DB | {"DOKIMASIA_CARD_SECRET", "DOKIMASIA_CARD_SECRET_PREV", "PGPASSWORD", "DOKIMASIA_DSN"},
+        "ops": portal | _CARDS_DB | _WORKER_DB | _MONITOR_DB,
+        "dokimasia": portal | _CARDS_DB | _OPS_DB | _MONITOR_DB,
+        "watchdog": mailbox | portal | _CARDS_DB | _WORKER_DB | _OPS_DB,
+        "status": mailbox | portal | _CARDS_DB | _WORKER_DB | _OPS_DB,
     }
     for role, spec in services.items():
         env = {k for k, v in (spec.get("environment") or {}).items() if v is not None}

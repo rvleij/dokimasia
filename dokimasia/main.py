@@ -2092,7 +2092,7 @@ def build_store(cfg: Config) -> Store:
                 "(SQLite runtime support has been removed)"
             )
     else:
-        dsn = (baseline_mod.resolve_dsn() or "").strip()
+        dsn = (baseline_mod.resolve_role_dsn("worker") or "").strip()
         if not dsn:
             raise RuntimeError(
                 "PostgreSQL DSN is required (set [db].dsn_env or DOKIMASIA_DSN; "

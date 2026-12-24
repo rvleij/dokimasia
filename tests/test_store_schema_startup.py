@@ -56,6 +56,7 @@ class SchemaRetryTest(unittest.TestCase):
                 self.assertEqual(db.__exit__.call_args_list[1], call(None, None, None))
                 timeout = call("SET LOCAL lock_timeout = %s", (store._SCHEMA_DDL_LOCK_TIMEOUT,))
                 self.assertEqual(cur.execute.call_args_list, [
+                    call("SELECT has_schema_privilege(current_user, current_schema(), 'CREATE')"),
                     call("SELECT pg_advisory_lock(%s, %s)", store._SCHEMA_LOCK),
                     timeout, call(attempts[0]), timeout, call(attempts[0]), call(store.PG_SCOPED_SCHEMA),
                     call("SELECT pg_advisory_unlock(%s, %s)", store._SCHEMA_LOCK),

@@ -655,6 +655,80 @@ def resolve_dsn(env_name: str = "DOKIMASIA_DSN", *, dotenv: str | None = None,
             f"@{host}:{port}/{quote(parts['PGDATABASE'], safe='')}")
 
 
+_RUNTIME_ROLE_NAMES = frozenset({"worker", "ops", "monitor"})
+
+
+def _build_pg_uri(*, user: str, password: str, host: str, port: str, dbname: str) -> str:
+    from urllib.parse import quote
+    if host.startswith("/"):
+        auth = f"{quote(user, safe='')}:{quote(password, safe='')}" if password else quote(user, safe="")
+        return f"postgresql://{auth}@/{quote(dbname, safe='')}?host={quote(host, safe='')}&port={quote(port, safe='')}"
+    auth = f"{quote(user, safe='')}:{quote(password, safe='')}" if password else quote(user, safe="")
+    return f"postgresql://{auth}@{host}:{port}/{quote(dbname, safe='')}"
+
+
+def resolve_role_dsn(
+    role: str,
+    *,
+    env: dict[str, str] | os._Environ | None = None,
+    dotenv: str | None = None,
+    secrets_env: str | None = None,
+) -> str | None:
+    """Resolve a least-privilege runtime PostgreSQL DSN for `worker`, `ops`, or `monitor`.
+
+    Precedence:
+    1. `DOKIMASIA_<ROLE>_DSN`
+    2. `DOKIMASIA_<ROLE>_PGPASSWORD` + `DOKIMASIA_<ROLE>_PGHOST` (or `PGHOST`),
+       `DOKIMASIA_<ROLE>_PGPORT` (or `PGPORT`, default `5432`),
+       `DOKIMASIA_<ROLE>_PGDATABASE` (or `PGDATABASE`, default `dokimasia`),
+       `DOKIMASIA_<ROLE>_PGUSER` (default `dokimasia_<role>`).
+    3. Fallback to `DOKIMASIA_DSN` / `PG*` (from `env` if supplied, else `resolve_dsn()`).
+    """
+    role_key = (role or "").strip().lower()
+    if role_key not in _RUNTIME_ROLE_NAMES:
+        raise ValueError(f"unsupported runtime DB role {role!r}; expected one of {sorted(_RUNTIME_ROLE_NAMES)}")
+    upper = role_key.upper()
+    environ = os.environ if env is None else env
+
+    direct = str(environ.get(f"DOKIMASIA_{upper}_DSN", "")).strip()
+    if direct:
+        return direct
+
+    role_pw = str(environ.get(f"DOKIMASIA_{upper}_PGPASSWORD", "")).strip()
+    if role_pw:
+        host = str(environ.get(f"DOKIMASIA_{upper}_PGHOST", "")).strip() or str(environ.get("PGHOST", "")).strip()
+        port = (
+            str(environ.get(f"DOKIMASIA_{upper}_PGPORT", "")).strip()
+            or str(environ.get("PGPORT", "")).strip()
+            or "5432"
+        )
+        dbname = (
+            str(environ.get(f"DOKIMASIA_{upper}_PGDATABASE", "")).strip()
+            or str(environ.get("PGDATABASE", "")).strip()
+            or "dokimasia"
+        )
+        user = str(environ.get(f"DOKIMASIA_{upper}_PGUSER", "")).strip() or f"dokimasia_{role_key}"
+        if host:
+            return _build_pg_uri(user=user, password=role_pw, host=host, port=port, dbname=dbname)
+
+    if env is not None:
+        fallback_dsn = str(environ.get("DOKIMASIA_DSN", "")).strip()
+        if fallback_dsn:
+            return fallback_dsn
+        pg_keys = ("PGHOST", "PGPORT", "PGDATABASE", "PGUSER", "PGPASSWORD")
+        parts = {name: str(environ.get(name, "")).strip() for name in pg_keys}
+        if all(parts.values()):
+            return _build_pg_uri(
+                user=parts["PGUSER"],
+                password=parts["PGPASSWORD"],
+                host=parts["PGHOST"],
+                port=parts["PGPORT"],
+                dbname=parts["PGDATABASE"],
+            )
+        return None
+    return resolve_dsn(dotenv=dotenv, secrets_env=secrets_env)
+
+
 class Baseline:
     """Read-only per-mail lookup. Any failure -> None; the daemon keeps running without."""
 

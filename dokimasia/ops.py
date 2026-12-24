@@ -327,6 +327,30 @@ def _quiet_idle_output(name, output, prev_rc, rc):
     return False
 
 
+def _job_env(base_env=None) -> dict[str, str]:
+    """Resolve child environment for ops jobs, preferring the least-privilege `dokimasia_ops` role."""
+    env = dict(os.environ if base_env is None else base_env)
+    has_ops_role = bool(
+        str(env.get('DOKIMASIA_OPS_DSN', '')).strip()
+        or str(env.get('DOKIMASIA_OPS_PGPASSWORD', '')).strip()
+    )
+    if has_ops_role or not str(env.get('DOKIMASIA_DSN', '')).strip():
+        from . import baseline as _baseline
+        resolved = _baseline.resolve_role_dsn('ops', env=env)
+        if resolved:
+            env['DOKIMASIA_DSN'] = resolved
+            if has_ops_role:
+                for key in (
+                    'PGPASSWORD',
+                    'POSTGRES_PASSWORD',
+                    'DOKIMASIA_OPS_PGPASSWORD',
+                    'DOKIMASIA_OPS_DSN',
+                    'DOKIMASIA_PG_DSN',
+                ):
+                    env.pop(key, None)
+    return env
+
+
 def _quiet_relation(row, output, prev_rc, rc, now):
     """Keep initial state, transitions, failures, recovery and an hourly heartbeat."""
     try:
@@ -437,7 +461,7 @@ def main(argv=None):
                 continue
             log = (STATE/(name+'.log')).open('w+')
             proc = subprocess.Popen(spec['command'], stdout=log, stderr=subprocess.STDOUT,
-                                    cwd=APP, start_new_session=True)
+                                    cwd=APP, env=_job_env(), start_new_session=True)
             running[name] = (proc, log, now)
             row['running_since'] = now
             dirty = True

@@ -1383,7 +1383,16 @@ def drain(dsn, cfg, box, *, limit=30):
                     status = _execute_action(db, cur, box, cfg, a)
                     if status == 'uncertain':
                         with db:
-                            set_phase(cur, mailbox, 'card_only', 'system:profile-outbox', 'uncertain_action')
+                            cur.execute(
+                                "SELECT to_regprocedure('dokimasia.worker_pause_mailbox_writes(text, text)') IS NOT NULL AS ok"
+                            )
+                            if cur.fetchone()['ok']:
+                                cur.execute(
+                                    'SELECT dokimasia.worker_pause_mailbox_writes(%s, %s)',
+                                    (mailbox, 'uncertain_action'),
+                                )
+                            else:
+                                set_phase(cur, mailbox, 'card_only', 'system:profile-outbox', 'uncertain_action')
                     if status in ('applying','copy_verified','uncertain'):
                         break  # do not start another write in the cycle of an ambiguous operation
                 finally:
