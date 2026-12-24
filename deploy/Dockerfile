@@ -39,9 +39,9 @@ RUN python -m pip install --no-cache-dir --no-index --no-deps /tmp/wheels/*.whl 
     python -m pip uninstall -y pip && \
     rm -rf /tmp/wheels /usr/local/lib/python3.14/ensurepip /root/.cache
 
-# Non-root runtime user (uid 10001) and writable state mountpoint defaults
+# Non-root runtime user (uid 10001) and writable sibling state mountpoint defaults
 RUN groupadd -g 10001 dokimasia && useradd -u 10001 -g dokimasia -m dokimasia && \
-    mkdir -p /state/ops /state/watchdog && chown -R dokimasia:dokimasia /state
+    mkdir -p /state /state-ops /state-watchdog && chown -R dokimasia:dokimasia /state /state-ops /state-watchdog
 
 WORKDIR /app
 COPY dokimasia/ /app/dokimasia/

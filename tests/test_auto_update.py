@@ -820,7 +820,7 @@ class BackupTests(AutoUpdateTestBase):
         dump_run.assert_not_called()
 
         # Pre-seed 2 older dumps so retention=2 prunes the oldest after writing the new one
-        bdir = self.state_dir / "backups"
+        bdir = self.ops_dir / "backups"
         bdir.mkdir(parents=True, exist_ok=True)
         for i in (1, 2):
             p = bdir / f"pre-update-2026010{i}T000000Z-v0-to-v1-000000{i}.dump"

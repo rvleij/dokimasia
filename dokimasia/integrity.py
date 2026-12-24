@@ -579,7 +579,13 @@ def collect_extractor(root, transport):
             or mounts[0].get('Name') != 'dokimasia_attachment-channel' or not mounts[0].get('RW')):
         raise ValueError('extractor-mount-mismatch')
     volume = transport.json(['volume', 'inspect', mounts[0]['Name']])[0]
-    if volume.get('Driver') != 'local' or volume.get('Options') != {'type': 'tmpfs', 'device': 'tmpfs', 'o': 'size=1m,mode=1777'}:
+    vol_opts = volume.get('Options') or {}
+    valid_tmpfs_o = {'size=1m,uid=10001,gid=10001,mode=0770', 'size=1m,mode=1777'}
+    if (volume.get('Driver') != 'local'
+            or set(vol_opts.keys()) != {'type', 'device', 'o'}
+            or vol_opts.get('type') != 'tmpfs'
+            or vol_opts.get('device') != 'tmpfs'
+            or vol_opts.get('o') not in valid_tmpfs_o):
         raise ValueError('extractor-channel-not-volatile')
     verify_identity(transport, EXTRACTOR_NAME, identity)
     return verdict('ok', 'current', container=EXTRACTOR_NAME, components={},

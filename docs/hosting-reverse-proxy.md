@@ -45,9 +45,10 @@ DOKIMASIA_SUBJECT_BOB=<opaque-idp-uid-for-bob>
 ## 2. Reverse Proxy Requirements
 
 1. **Strip untrusted client headers:** Your proxy must strip any incoming `uid_header` sent by clients and set it strictly from the verified login session.
-2. **Preserve `Origin`, `Referrer-Policy`, and cookies:** Forward `Origin` and `Cookie` headers unchanged; Dokimasia verifies exact `Origin` matching against `instance.public_url` alongside signed double-submit CSRF tokens (`__Host-dokimasia-csrf`). Do not overwrite Dokimasia's `Referrer-Policy: same-origin` header with `no-referrer` (keep `same-origin` or `strict-origin-when-cross-origin`): `Referrer-Policy: no-referrer` causes modern browsers to send `Origin: null` on HTML form `POST` submissions and breaks `/login`, `/logout`, and `/brand/<token>`.
+2. **Preserve `Origin`, `Referrer-Policy`, and cookies:** Forward `Origin` and `Cookie` headers unchanged; Dokimasia verifies exact `Origin` matching against `instance.public_url` alongside signed double-submit CSRF tokens (`__Host-dokimasia-csrf`) on login, logout, brand approval, and IBAN management routes. Do not overwrite Dokimasia's `Referrer-Policy: same-origin` header with `no-referrer` (keep `same-origin` or `strict-origin-when-cross-origin`): `Referrer-Policy: no-referrer` causes modern browsers to send `Origin: null` on HTML form `POST` submissions and breaks protected state-changing endpoints.
 3. **Avoid logging bearer action tokens** in reverse-proxy access logs if legacy `/c/` links remain active.
 4. **mTLS client-certificate pinning:** When `proxy_cert_sha256` is configured, the portal listener must terminate TLS with mandatory client-certificate verification; plain HTTP requests fail closed with `401`.
+5. **Remote reverse proxy networking (`portal_ingress`):** In `compose.yaml`, `portal` connects to PostgreSQL over an internal-only `db_portal_net` (isolated from `dokimasia` and `ops`) and publishes its port over a dedicated `portal_ingress` bridge so a remote Traefik/Caddy/Nginx host can reach `${DOKIMASIA_PORTAL_HOST_IP}:${DOKIMASIA_PORTAL_PORT:-8793}` cleanly. If you instead run `portal` with `network_mode: host` in a Compose override, include `networks: !reset []` on `portal` in that override.
 
 ## Security Guarantees
 

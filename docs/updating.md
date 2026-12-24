@@ -102,6 +102,35 @@ DOKIMASIA_ATTACHMENT_EXTRACTION=1 docker compose --profile attachments up -d
 
 ---
 
+## Upgrading to `v2026.12.17` (Container, Network & Role Isolation Hardening)
+
+`v2026.12.17` strengthens blast-radius containment across database roles, Docker networks, `/state` volumes, Portal session signing, and the attachment extractor without changing detection behavior or breaking existing upgrades.
+
+### What to add in `.env` (optional on upgrade, recommended)
+
+1. **Dedicated Portal session/CSRF secret (`DOKIMASIA_PORTAL_SESSION_SECRET`):**
+   - Generate a distinct key (`openssl rand -hex 32`) and add `DOKIMASIA_PORTAL_SESSION_SECRET` to `.env` (and `.env.portal` if used). When omitted during a rolling upgrade, `portal` falls back to `DOKIMASIA_CARD_SECRET` so existing deployments keep running until rotated.
+   - Zero-downtime rotation is supported via `DOKIMASIA_PORTAL_SESSION_SECRET_PREV` and `DOKIMASIA_CARD_SECRET_PREV`.
+2. **Dedicated least-privilege runtime PostgreSQL roles (`dokimasia_worker`, `dokimasia_ops`, `dokimasia_monitor`):**
+   - Add three distinct random passwords (`openssl rand -hex 24`) to `.env`:
+     ```dotenv
+     DOKIMASIA_WORKER_PGPASSWORD=<random-48-hex>
+     DOKIMASIA_OPS_PGPASSWORD=<random-48-hex>
+     DOKIMASIA_MONITOR_PGPASSWORD=<random-48-hex>
+     ```
+   - On startup, `migrate` provisions these non-owner roles (`018-runtime-db-roles.sql`), and `dokimasia`, `ops`, and `watchdog` switch automatically while stripping `PGUSER`/`PGPASSWORD` from child workers. If omitted during an upgrade, services keep working via the existing `PG*` fallback until configured.
+3. **Segmented Docker networks & reverse-proxy / `network_mode: host` overrides:**
+   - `compose.yaml` isolates `postgres` on internal-only networks (`db_worker_net` and `db_portal_net`), places `portal` on a dedicated `portal_ingress` bridge (so remote reverse proxies such as Traefik on another host continue reaching the published port while `dokimasia` and `ops` have zero network path to `portal`), and puts `portal <-> status` on an internal `status_net`.
+   - **Host-network overrides (`network_mode: host`):** If you use a Compose override with `network_mode: host` (for example same-host `tailscale serve` or `local_single_user`), add `networks: !reset []` to that service in your override so Docker Compose clears the base `networks:` list cleanly.
+4. **Single-writer `/state` volume split:**
+   - The shared `dokimasia_state` volume is split into sibling single-writer volumes: `dokimasia_worker_state` (`/state`), `dokimasia_ops_state` (`/state-ops`), and `dokimasia_watchdog_state` (`/state-watchdog`). Only the owning service mounts its volume read-write; `portal` and `status` mount all three read-only. Pre-migration `pg_dump` backups now live under `/state-ops/backups/`.
+5. **Write-recovery ACL (`manage_writes`), strict IBAN `Origin`, and extractor socket:**
+   - Resuming mailbox writes and acknowledging uncertain IMAP receipts now require `Permission.MANAGE_WRITES` (granted to mailbox owners and operators; optionally configurable via `[portal.principals.<name>].manage_writes`), while fail-safe pausing remains available to `Permission.ANSWER_DECISIONS`.
+   - IBAN management routes require a matching `Origin` header (browsers behind Traefik/Tailscale send this automatically; ensure your reverse proxy preserves `Origin` and does not force `Referrer-Policy: no-referrer`).
+   - Existing deployments using `--profile attachments` can optionally recreate `dokimasia_attachment-channel` (`docker compose --profile attachments down && docker volume rm dokimasia_attachment-channel`) to adopt the tighter `uid=10001,gid=10001,mode=0770` tmpfs options (existing `mode=1777` volumes remain accepted during rolling upgrades).
+
+---
+
 ## Automatic Updates (Opt-In)
 
 The `ops` scheduler can periodically inspect your configured container registry (`ghcr.io/rvleij` or `docker.io/rvleij`) for new releases or `main` builds and either notify the operator (`mode = "notify_only"`, default) or automatically apply updates via a short-lived detached updater container (`mode = "apply"`).
@@ -116,7 +145,7 @@ mode = "notify_only"                 # "notify_only" (no Docker socket) or "appl
 check_interval_minutes = 60          # 15..1440
 registry_prefix = "ghcr.io/rvleij"   # or "docker.io/rvleij"
 backup_before_migration = true       # automatic pg_dump before new SQL migrations
-backup_retain = 5                    # keep last N pre-migration dumps under /state/backups/
+backup_retain = 5                    # keep last N pre-migration dumps under /state-ops/backups/
 settle_seconds = 120                 # wait after publish so multi-arch + extractor images settle
 ```
 
@@ -137,10 +166,10 @@ settle_seconds = 120                 # wait after publish so multi-arch + extrac
 
 ### Built-In Safety Guardrails & Recovery
 
-- **Detached updater isolation:** Updates run inside a temporary `auto-updater-*` container spawned from the current trusted `ops` image (no secrets passed via CLI/env) so recreating `ops` mid-cutover never aborts verification or rollback. Post-cutover notifications flush via `/state/ops/auto-update-notify-outbox.json` once `ops` boots.
+- **Detached updater isolation:** Updates run inside a temporary `auto-updater-*` container spawned from the current trusted `ops` image (no secrets passed via CLI/env) so recreating `ops` mid-cutover never aborts verification or rollback. Post-cutover notifications flush via `/state-ops/auto-update-notify-outbox.json` once `ops` boots.
 - **Multi-image consistency & `:edge` rebuild matching:** If attachment extraction is active, updates wait until the extractor image matches the exact candidate commit revision. On `channel = "edge"`, same-commit `v*` release rebuilds match `:sha-<40hex>` by commit SHA and `manifest_sha` rather than raw digest so stable tag rebuilds never leave `:edge` stuck in `waiting_settle`.
-- **Automatic pre-migration backups:** Whenever a candidate includes newer `deploy/sql/NNN-*.sql` migrations (currently `001`–`014`), Dokimasia writes a verified custom-format `pg_dump` to `/state/backups/pre-update-*.dump` (`0600`) inside the `dokimasia_state` volume and aborts before changing `main` or containers if backup fails.
-- **Circuit breaker:** If a candidate fails verification, cutover, or healthchecks, its commit SHA is recorded in `blocked_shas` (`/state/ops/auto-update.json`) so Dokimasia never retry-loops on a broken build. A newer commit supersedes the block automatically, or you can clear it manually after fixing the cause:
+- **Automatic pre-migration backups:** Whenever a candidate includes newer `deploy/sql/NNN-*.sql` migrations (currently `001`–`018`), Dokimasia writes a verified custom-format `pg_dump` to `/state-ops/backups/pre-update-*.dump` (`0600`) inside the `dokimasia_ops_state` volume (inaccessible to mail workers) and aborts before changing `main` or containers if backup fails.
+- **Circuit breaker:** If a candidate fails verification, cutover, or healthchecks, its commit SHA is recorded in `blocked_shas` (`/state-ops/auto-update.json`) so Dokimasia never retry-loops on a broken build. A newer commit supersedes the block automatically, or you can clear it manually after fixing the cause:
   ```bash
   docker compose exec ops python3 -m dokimasia.auto_update --clear-blocked
   ```
@@ -189,8 +218,10 @@ All secrets stay inside `.env` (or `.env.portal`) and are never baked into conta
 |---|---|
 | `OPENAI_API_KEY` / LLM key | Update in `.env`, then `docker compose up -d dokimasia ops` |
 | `DOKIMASIA_IMAP_PW_*` | Issue a new IMAP-only app password at your provider, update `.env`, then `docker compose up -d dokimasia` |
-| `DOKIMASIA_CARD_SECRET` | Update in `.env` (`openssl rand -hex 32`), then `docker compose up -d dokimasia ops portal` *(logs out active portal sessions and invalidates previously issued email card links)* |
+| `DOKIMASIA_CARD_SECRET` | Copy old key to `DOKIMASIA_CARD_SECRET_PREV`, set new key (`openssl rand -hex 32`), then `docker compose up -d dokimasia ops portal` *(zero-downtime rotation for issued email card links; does not log out portal sessions when `DOKIMASIA_PORTAL_SESSION_SECRET` is set)* |
+| `DOKIMASIA_PORTAL_SESSION_SECRET` | Copy old key to `DOKIMASIA_PORTAL_SESSION_SECRET_PREV`, set new key (`openssl rand -hex 32`) in `.env`/`.env.portal`, then `docker compose up -d portal` *(zero-logout portal session/CSRF rotation)* |
 | `DOKIMASIA_CARDS_PGPASSWORD` | Update in `.env` / `.env.portal`, then `docker compose up -d` (`migrate` syncs the portal database password automatically before starting `portal`) |
+| `DOKIMASIA_{WORKER,OPS,MONITOR}_PGPASSWORD` | Update in `.env`, then `docker compose up -d` (`migrate` syncs the non-owner runtime DB role passwords before restarting `dokimasia`, `ops`, and `watchdog`) |
 | `DOKIMASIA_PORTAL_PW_*` | Generate a fresh `scrypt` hash with `python3 -m dokimasia.decision_access --hash-password`, update `.env`, then `docker compose up -d portal` |
 
 ---
