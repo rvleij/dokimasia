@@ -69,7 +69,13 @@ def db(role=None):
         raise RuntimeError('expected task-owned fixture socket')
     conn = psycopg2.connect(host=str(sock), dbname=test_db_name(), user='postgres', options='-c search_path=dokimasia,public')
     if role:
-        assert role in ('dokimasia_cards', 'dokimasia_research_ready')
+        assert role in (
+            'dokimasia_cards',
+            'dokimasia_research_ready',
+            'dokimasia_worker',
+            'dokimasia_ops',
+            'dokimasia_monitor',
+        )
         with conn, conn.cursor() as cur:
             cur.execute('SET ROLE ' + role)
     return conn
@@ -153,26 +159,34 @@ def schema_fingerprint(cur) -> str:
     parts['migs'] = cur.fetchall()
     cur.execute(
         "SELECT rolname, rolcanlogin, COALESCE(rolconfig, ARRAY[]::text[]) "
-        "FROM pg_roles WHERE rolname IN ('dokimasia_cards', 'dokimasia_research_ready') "
-        "ORDER BY 1"
+        "FROM pg_roles WHERE rolname IN ("
+        "'dokimasia_cards', 'dokimasia_research_ready', "
+        "'dokimasia_worker', 'dokimasia_ops', 'dokimasia_monitor'"
+        ") ORDER BY 1"
     )
     parts['roles'] = cur.fetchall()
     return hashlib.sha256(json.dumps(parts, sort_keys=True, default=str).encode('utf-8')).hexdigest()
 
 
 def _roles_ready(cur) -> bool:
+    expected_roles = (
+        'dokimasia_cards',
+        'dokimasia_research_ready',
+        'dokimasia_worker',
+        'dokimasia_ops',
+        'dokimasia_monitor',
+    )
     cur.execute(
         "SELECT rolname, rolcanlogin, COALESCE(rolconfig, ARRAY[]::text[]) "
-        "FROM pg_roles WHERE rolname IN ('dokimasia_cards', 'dokimasia_research_ready')"
+        "FROM pg_roles WHERE rolname = ANY(%s)",
+        (list(expected_roles),),
     )
     rows = {name: (bool(can_login), list(cfg)) for name, can_login, cfg in cur.fetchall()}
-    return (
-        'dokimasia_cards' in rows
-        and 'dokimasia_research_ready' in rows
-        and not rows['dokimasia_cards'][0]
-        and not rows['dokimasia_research_ready'][0]
-        and any(c.startswith('search_path=') and 'dokimasia' in c for c in rows['dokimasia_cards'][1])
-        and any(c.startswith('search_path=') and 'dokimasia' in c for c in rows['dokimasia_research_ready'][1])
+    return all(
+        role in rows
+        and not rows[role][0]
+        and any(c.startswith('search_path=') and 'dokimasia' in c for c in rows[role][1])
+        for role in expected_roles
     )
 
 

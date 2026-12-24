@@ -370,17 +370,24 @@ class Runner:
         env["DOKIMASIA_USER"] = label
         if self.instance_path is not None:
             env[_instance.INSTANCE_CONFIG_ENV] = str(self.instance_path)
-        if not str(env.get("DOKIMASIA_DSN", "")).strip():
-            pg_keys = ("PGHOST", "PGPORT", "PGDATABASE", "PGUSER", "PGPASSWORD")
-            parts = {k: str(env.get(k, "")).strip() for k in pg_keys}
-            if all(parts.values()):
-                from urllib.parse import quote
-                env["DOKIMASIA_DSN"] = (
-                    f"postgresql://{quote(parts['PGUSER'], safe='')}:"
-                    f"{quote(parts['PGPASSWORD'], safe='')}"
-                    f"@{parts['PGHOST']}:{parts['PGPORT']}/"
-                    f"{quote(parts['PGDATABASE'], safe='')}"
-                )
+        has_worker_role = bool(
+            str(env.get("DOKIMASIA_WORKER_DSN", "")).strip()
+            or str(env.get("DOKIMASIA_WORKER_PGPASSWORD", "")).strip()
+        )
+        if has_worker_role or not str(env.get("DOKIMASIA_DSN", "")).strip():
+            resolved = service_env.resolve_role_dsn_from_env("worker", env)
+            if resolved:
+                env["DOKIMASIA_DSN"] = resolved
+                if has_worker_role:
+                    for key in (
+                        "PGUSER",
+                        "PGPASSWORD",
+                        "POSTGRES_PASSWORD",
+                        "DOKIMASIA_WORKER_PGPASSWORD",
+                        "DOKIMASIA_WORKER_DSN",
+                        "DOKIMASIA_PG_DSN",
+                    ):
+                        env.pop(key, None)
         return env
 
     def request_stop(self, *_args) -> None:

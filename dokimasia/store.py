@@ -363,7 +363,31 @@ class Store(ScopedLedger):
         return row
 
     def apply_schema(self) -> None:
-        """Serialize both idempotent startup DDL batches on the Store's session."""
+        """Serialize both idempotent startup DDL batches on the Store's session.
+
+        Non-owner runtime roles (e.g. `dokimasia_worker`, `dokimasia_ops`) have no
+        CREATE privilege on the schema; verify that core tables already exist
+        (provisioned by `dokimasia.migrate`) and skip DDL cleanly.
+        """
+        with self.db.cursor() as cur:
+            cur.execute("SELECT has_schema_privilege(current_user, current_schema(), 'CREATE')")
+            can_create = bool(cur.fetchone()[0])
+            if not can_create:
+                missing = []
+                for tbl in ("mail", "alerts", "meta", "correspondents", "card_action", "schema_migration"):
+                    cur.execute(
+                        "SELECT to_regclass(quote_ident(current_schema()) || '.' || quote_ident(%s)) IS NOT NULL",
+                        (tbl,),
+                    )
+                    if not cur.fetchone()[0]:
+                        missing.append(tbl)
+                if missing:
+                    raise RuntimeError(
+                        f"schema not migrated (missing tables: {', '.join(missing)}); "
+                        "run `python -m dokimasia.migrate` as owner first"
+                    )
+                return
+
         schema = SCHEMA_FILE.read_text(encoding="utf-8")
 
         def apply(cur):

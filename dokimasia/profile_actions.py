@@ -1250,7 +1250,7 @@ def _run_manual(db, cur, box, cfg, a):
             else:
                 _finish(cur, action, status, reason, proof)
             if status == 'uncertain':
-                set_phase(cur, mailbox, 'card_only', 'system:profile-outbox', 'uncertain_action')
+                worker_pause_mailbox(cur, mailbox, 'uncertain_action')
 
     if not restore and not bool(getattr(getattr(cfg, 'actions', None), 'allow_manual_spam_move', True)):
         return finish('no_effect', 'manual_spam_disabled', {'uidvalidity': a['uidvalidity'], 'uid': a['uid'],
@@ -1259,6 +1259,20 @@ def _run_manual(db, cur, box, cfg, a):
         return finish('no_effect', 'manual_gate_closed', {'uidvalidity': a['uidvalidity'], 'uid': a['uid'],
                                                           'source_folder': a['source_folder'], 'destination': ''})
     _manual_move(box, a, gate=gate, checkpoint=checkpoint, finish=finish, target_folder=spam_target)
+
+
+def worker_pause_mailbox(cur, mailbox: str, reason: str = 'uncertain_action', *,
+                         fallback_actor: str = 'system:profile-outbox') -> None:
+    """Trip the mailbox write circuit-breaker (`card_only`) using the narrow SECURITY DEFINER helper when installed."""
+    cur.execute(
+        "SELECT to_regprocedure('dokimasia.worker_pause_mailbox_writes(text, text)') IS NOT NULL AS ok"
+    )
+    row = cur.fetchone()
+    has_fn = bool(row['ok'] if isinstance(row, dict) else row[0])
+    if has_fn:
+        cur.execute('SELECT dokimasia.worker_pause_mailbox_writes(%s, %s)', (mailbox, reason))
+    else:
+        set_phase(cur, mailbox, 'card_only', fallback_actor, reason)
 
 
 def _execute_action(db, cur, box, cfg, a, *, manual=False):
@@ -1383,7 +1397,7 @@ def drain(dsn, cfg, box, *, limit=30):
                     status = _execute_action(db, cur, box, cfg, a)
                     if status == 'uncertain':
                         with db:
-                            set_phase(cur, mailbox, 'card_only', 'system:profile-outbox', 'uncertain_action')
+                            worker_pause_mailbox(cur, mailbox, 'uncertain_action')
                     if status in ('applying','copy_verified','uncertain'):
                         break  # do not start another write in the cycle of an ambiguous operation
                 finally:

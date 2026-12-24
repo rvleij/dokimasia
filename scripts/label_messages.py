@@ -83,6 +83,13 @@ class LabelWriter:
             raise
 
     def _apply_schema(self) -> None:
+        with self.db, self.db.cursor() as cur:
+            cur.execute("SELECT has_schema_privilege(current_user, current_schema(), 'CREATE')")
+            if not cur.fetchone()[0]:
+                cur.execute("SELECT to_regclass(format('%I.%I', current_schema(), 'msg_copy')) IS NOT NULL")
+                if not cur.fetchone()[0]:
+                    raise RuntimeError("schema not migrated; run `python -m dokimasia.migrate` as owner first")
+                return
         from dokimasia.store import SCHEMA_FILE, run_schema_startup
 
         schema_sql = SCHEMA_FILE.read_text(encoding="utf-8")
