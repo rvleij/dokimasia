@@ -32,7 +32,7 @@ class PackagingAndExamplesTests(unittest.TestCase):
         proj = data["project"]
         self.assertEqual(proj["name"], "dokimasia")
         self.assertEqual(proj["version"], dokimasia.__version__)
-        self.assertRegex(proj["version"], r"^\d+\.\d+\.\d+$")
+        self.assertRegex(proj["version"], r"^\d+\.\d+\.\d+(?:\.\d+)?$")
         self.assertEqual(proj["license"]["text"], "AGPL-3.0-or-later")
         self.assertIn("psycopg2-binary>=2.9.13", proj["dependencies"])
         self.assertIn("pymupdf-lite==2.2", proj["optional-dependencies"]["extractor"])
@@ -118,7 +118,8 @@ class PackagingAndExamplesTests(unittest.TestCase):
         self.assertIn("dokimasia-extractor-attested", rel_text)
         self.assertIn("MANIFEST_SHA=", rel_text)
         self.assertIn("EXTRACTOR_SOURCE_SHA=", rel_text)
-        self.assertIn("type=raw,value=sha-${{ github.sha }}", rel_text)
+        self.assertIn('suffixes+=("sha-${short_sha}" "sha-${GITHUB_SHA}")', rel_text)
+        self.assertIn(r'^v([0-9]+)\.([0-9]+)\.([0-9]+)(\.[0-9]+)?(-[0-9A-Za-z.-]+)?$', rel_text)
         self.assertIn("DOCKERHUB_USERNAME", rel_text)
         self.assertIn("DOCKERHUB_TOKEN", rel_text)
         self.assertIn("docker.io/${dh_ns}/${IMAGE_NAME}", rel_text)

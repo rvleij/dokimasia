@@ -51,7 +51,7 @@ from . import notify as _notify
 APP = Path(__file__).resolve().parents[1]
 _SHA40_RE = re.compile(r"^[0-9a-f]{40}\Z")
 _DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}\Z")
-_STABLE_RELEASE_TAG_RE = re.compile(r"^v\d+\.\d+\.\d+\Z")
+_STABLE_RELEASE_TAG_RE = re.compile(r"^v\d+\.\d+\.\d+(?:\.\d+)?\Z")
 _MIGRATION_FILE_RE = re.compile(r"^(\d{3})-[a-z0-9][a-z0-9-]*\.sql\Z")
 _CALVER_RE = re.compile(r"^v?(\d+(?:\.\d+)*)\Z")
 _AUTH_PARAM_RE = re.compile(r'([a-zA-Z0-9_]+)=("([^"]*)"|([^,\s]+))')
@@ -1891,7 +1891,7 @@ def apply_attested_update(
             )
             tags = [t.strip() for t in tags_proc.stdout.splitlines() if t.strip()]
             if not any(_STABLE_RELEASE_TAG_RE.fullmatch(t) for t in tags):
-                raise MisconfiguredError(f"commit {target_sha[:7]} has no stable vYYYY.M.N git tag")
+                raise MisconfiguredError(f"commit {target_sha[:7]} has no stable vYYYY.M.N[.P] git tag")
 
         _check_diff_paths_writable(repo_root, old_main, target_sha)
 
