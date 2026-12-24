@@ -9,9 +9,10 @@ ENUMS: dict[str, frozenset[str]] = {
         "get_thread_history", "get_sender_history", "get_org_peer_history",
         "search_mailbox_body", "get_baselines_and_payments", "get_passive_domain_intel",
         "verify_sender_website_iban", "query_web_entity", "ask_external_agent",
+        "search_tactic_memory",
     }),
     "contract_outcome": frozenset({
-        "upgrade", "no_change", "soft_clear", "iban_verified_clear", "keep_human", "fallback_alert",
+        "upgrade", "no_change", "soft_clear", "iban_verified_clear", "iban_observed_clear", "keep_human", "fallback_alert",
     }),
     "upgrade_basis": frozenset({
         "review", "suspicious", "uncorroborated", "prior_suspicious",

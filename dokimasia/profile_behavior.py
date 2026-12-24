@@ -626,9 +626,17 @@ def _score(cur, mailbox, poll, prior, bindings):
 
 _ARCHIVE_VETO_SIGNALS = frozenset({
     'dmarc_fail', 'spf_fail_dkim_not_pass', 'foreign_brand_dkim_fail',
-    'own_address_spoof', 'payment_iban_changed', 'virustotal_malicious',
+    'own_address_spoof', 'payment_iban_changed', 'unanchored_iban',
+    'unanchored_or_changed_iban', 'virustotal_malicious',
     'openphish_host', 'human_blocked', 'weaponized_attachment_active_content',
 })
+
+MIN_HUMAN_ARCHIVE_DWELL_S = 15.0
+AUTOMATED_ARCHIVE_BURST_SENDERS = 5
+_PORTAL_VALID_CHOICES = (
+    'review_valid', 'review_valid_anchor', 'review_valid_link_host',
+    'review_valid_sister_domain', 'review_valid_learn',
+)
 
 
 def _confirmed_targets(old_maps, first_maps, cur_maps):
@@ -670,7 +678,7 @@ def _own_junk_unified(cur, mailbox, mid, limit):
 
 
 def _mail_archive_eligible(evidence) -> bool:
-    """Anti-poisoning gate: only authenticated, non-hard, non-payment-change mail may credit contact.in_n."""
+    """Anti-poisoning gate: only authenticated, non-hard, non-payment-warning mail may credit contact.in_n."""
     if isinstance(evidence, str):
         import json
         try:
@@ -681,8 +689,12 @@ def _mail_archive_eligible(evidence) -> bool:
         return False
     if evidence.get('hard') or evidence.get('hard_hits'):
         return False
-    if isinstance(evidence.get('payment'), dict) and evidence['payment'].get('changed'):
-        return False
+    pay = evidence.get('payment')
+    if isinstance(pay, dict):
+        if pay.get('changed') or pay.get('unknown_accounts'):
+            return False
+        if pay.get('accounts') and pay.get('anchor_status') != 'verified' and not evidence.get('passive_iban'):
+            return False
     sig_codes = set(evidence.get('signal_codes') or ())
     if sig_codes & _ARCHIVE_VETO_SIGNALS:
         return False
@@ -699,7 +711,85 @@ def _mail_archive_eligible(evidence) -> bool:
     )
 
 
-def _refresh_contact_scoped(cur, mailbox: str, addr: str, fallback_dom: str = '') -> None:
+def _first_val(row):
+    if row is None:
+        return None
+    if isinstance(row, dict):
+        return next(iter(row.values()), None)
+    return row[0]
+
+
+def _has_provenance_columns(cur) -> bool:
+    cur.execute(
+        """SELECT count(*)::int
+             FROM pg_attribute a
+             JOIN pg_class c ON c.oid = a.attrelid
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = 'dokimasia'
+              AND c.relname = 'profile_behavior_event'
+              AND a.attname IN ('provenance', 'trust_credited')
+              AND NOT a.attisdropped"""
+    )
+    return int(_first_val(cur.fetchone()) or 0) == 2
+
+
+def _has_pending_investigation(cur, mailbox: str, mid: str) -> bool:
+    if not mid:
+        return False
+    cur.execute("SELECT to_regclass('dokimasia.investigator_job') IS NOT NULL")
+    if not bool(_first_val(cur.fetchone())):
+        return False
+    cur.execute(
+        """SELECT EXISTS(
+               SELECT 1 FROM dokimasia.investigator_job
+                WHERE mailbox = %s AND message_id = %s
+                  AND status IN ('queued', 'running')
+           )""",
+        (mailbox, mid),
+    )
+    return bool(_first_val(cur.fetchone()))
+
+
+def _mail_portal_review_state(cur, mailbox: str, uidvalidity: int, uid: int, mid: str) -> str:
+    """Return 'adverse', 'approved', or 'none' from the latest explicit portal decision."""
+    cur.execute("SELECT to_regclass('dokimasia.decision_review_result') IS NOT NULL")
+    if not bool(_first_val(cur.fetchone())):
+        return 'none'
+    source_id = f'{int(uidvalidity)}:{int(uid)}'
+    cur.execute(
+        """SELECT r.choice
+             FROM dokimasia.decision_review_result r
+             JOIN dokimasia.decision d
+               ON d.id = r.decision_id AND d.mailbox = r.mailbox
+            WHERE r.mailbox = %s
+              AND (
+                  d.source_id = %s
+                  OR (
+                      %s <> '' AND EXISTS (
+                          SELECT 1 FROM dokimasia.mail m
+                           WHERE m.mailbox = r.mailbox
+                             AND m.message_id = %s
+                             AND (m.uidvalidity::text || ':' || m.uid::text) = d.source_id
+                      )
+                  )
+              )
+            ORDER BY r.decided_at DESC, r.decision_id DESC
+            LIMIT 1""",
+        (mailbox, source_id, mid or '', mid or ''),
+    )
+    row = cur.fetchone()
+    if not row:
+        return 'none'
+    choice = str(row['choice'] if isinstance(row, dict) else row[0] or '').strip().lower()
+    if choice == 'review_spam':
+        return 'adverse'
+    if choice in _PORTAL_VALID_CHOICES:
+        return 'approved'
+    return 'none'
+
+
+def _refresh_contact_scoped(cur, mailbox: str, addr: str, fallback_dom: str = '', *,
+                            allow_zero: bool = False) -> None:
     """Recompute derived in_n/in_junk/in_trash/first_seen/last_seen for one (mailbox, addr).
 
     Mirrors ``scripts/rebuild_derived.py`` SCOPED_SQL while preserving human labels
@@ -721,9 +811,24 @@ def _refresh_contact_scoped(cur, mailbox: str, addr: str, fallback_dom: str = ''
         (mailbox, addr),
     )
     ev = cur.fetchone()
-    if not ev or (ev['in_n'] == 0 and ev['in_junk'] == 0 and ev['in_trash'] == 0):
+    if not ev:
         return
-    dom = ev['dom'] or fallback_dom or (addr.rsplit('@', 1)[-1] if '@' in addr else '')
+    if isinstance(ev, dict):
+        in_n, in_junk, in_trash = int(ev['in_n'] or 0), int(ev['in_junk'] or 0), int(ev['in_trash'] or 0)
+        first_seen, last_seen, ev_dom = ev['first_seen'], ev['last_seen'], ev['dom']
+    else:
+        in_n, in_junk, in_trash = int(ev[0] or 0), int(ev[1] or 0), int(ev[2] or 0)
+        first_seen, last_seen, ev_dom = ev[3], ev[4], ev[5]
+    if in_n == 0 and in_junk == 0 and in_trash == 0:
+        if allow_zero:
+            cur.execute(
+                """UPDATE dokimasia.contact
+                      SET in_n = 0, in_junk = 0, in_trash = 0
+                    WHERE mailbox = %s AND addr = %s""",
+                (mailbox, addr),
+            )
+        return
+    dom = ev_dom or fallback_dom or (addr.rsplit('@', 1)[-1] if '@' in addr else '')
     cur.execute(
         """UPDATE dokimasia.contact
               SET in_n = %s,
@@ -733,8 +838,8 @@ def _refresh_contact_scoped(cur, mailbox: str, addr: str, fallback_dom: str = ''
                   last_seen = COALESCE(GREATEST(last_seen, %s), %s, last_seen),
                   dom = COALESCE(NULLIF(%s, ''), dom)
             WHERE mailbox = %s AND addr = %s""",
-        (ev['in_n'], ev['in_junk'], ev['in_trash'],
-         ev['first_seen'], ev['first_seen'], ev['last_seen'], ev['last_seen'],
+        (in_n, in_junk, in_trash,
+         first_seen, first_seen, last_seen, last_seen,
          dom, mailbox, addr),
     )
     if cur.rowcount == 0:
@@ -744,13 +849,121 @@ def _refresh_contact_scoped(cur, mailbox: str, addr: str, fallback_dom: str = ''
                     in_n, out_n, in_junk, in_trash)
                VALUES (%s, %s, %s, 'onbekend', 'harvest', %s, %s, %s, 0, %s, %s)
                ON CONFLICT (mailbox, addr) DO NOTHING""",
-            (mailbox, addr, dom or None, ev['first_seen'], ev['last_seen'],
-             ev['in_n'], ev['in_junk'], ev['in_trash']),
+            (mailbox, addr, dom or None, first_seen, last_seen,
+             in_n, in_junk, in_trash),
         )
 
 
+def reverse_adverse_archive_credit(cur, mailbox: str, message_id: str, *,
+                                   reason: str = 'adverse_verdict') -> int:
+    """Revoke prior archive_kept trust credit for (mailbox, message_id) after a delayed adverse verdict.
+
+    Marks prior archive_kept events as provenance='reversed_adverse', trust_credited=false,
+    baseline_applied=false, removes synthetic archive msg_copy entries for this mailbox+mid,
+    and refreshes scoped dokimasia.contact counters (dropping in_n back to 0 when warranted).
+    Strictly mailbox-scoped and idempotent.
+    """
+    mb = (mailbox or '').strip().lower()
+    mid = (message_id or '').strip()
+    if not mb or not mid:
+        return 0
+    cur.execute("SELECT to_regclass('dokimasia.profile_behavior_event') IS NOT NULL")
+    if not bool(_first_val(cur.fetchone())):
+        return 0
+    has_prov = _has_provenance_columns(cur)
+    if has_prov:
+        cur.execute(
+            """UPDATE dokimasia.profile_behavior_event
+                  SET provenance = 'reversed_adverse',
+                      trust_credited = false,
+                      baseline_applied = false
+                WHERE mailbox = %s
+                  AND message_id = %s
+                  AND kind = 'archive_kept'
+                  AND (trust_credited = true OR baseline_applied = true OR provenance <> 'reversed_adverse')
+            RETURNING event_id, from_addr""",
+            (mb, mid),
+        )
+    else:
+        cur.execute(
+            """UPDATE dokimasia.profile_behavior_event
+                  SET baseline_applied = false
+                WHERE mailbox = %s
+                  AND message_id = %s
+                  AND kind = 'archive_kept'
+                  AND baseline_applied = true
+            RETURNING event_id, from_addr""",
+            (mb, mid),
+        )
+    rows = cur.fetchall() or ()
+    addrs: set[str] = set()
+    for r in rows:
+        addr = str((r['from_addr'] if isinstance(r, dict) else r[1]) or '').strip().lower()
+        if addr:
+            addrs.add(addr)
+    cur.execute("SELECT to_regclass('dokimasia.msg_copy') IS NOT NULL")
+    if bool(_first_val(cur.fetchone())):
+        cur.execute(
+            """DELETE FROM dokimasia.msg_copy
+                WHERE mailbox = %s AND mid = %s AND folder_class = 'archive'""",
+            (mb, mid),
+        )
+        deleted_copies = cur.rowcount or 0
+        if deleted_copies > 0 and not addrs:
+            cur.execute("SELECT from_addr FROM dokimasia.msg WHERE mid = %s", (mid,))
+            mrow = cur.fetchone()
+            maddr = str(_first_val(mrow) or '').strip().lower()
+            if maddr:
+                addrs.add(maddr)
+    if addrs:
+        cur.execute("SELECT to_regclass('dokimasia.contact') IS NOT NULL")
+        if bool(_first_val(cur.fetchone())):
+            for addr in sorted(addrs):
+                _refresh_contact_scoped(cur, mb, addr, allow_zero=True)
+    if rows:
+        log.info(
+            "reversed %d archive_kept credit(s) mailbox=%s reason=%s",
+            len(rows), mb, reason,
+        )
+    return len(rows)
+
+
+def _reconcile_adverse_reviews(cur, mailbox: str) -> int:
+    """Revoke any credited archive_kept rows whose message was later marked review_spam in the portal."""
+    if not _has_provenance_columns(cur):
+        return 0
+    cur.execute("SELECT to_regclass('dokimasia.decision_review_result') IS NOT NULL")
+    if not bool(_first_val(cur.fetchone())):
+        return 0
+    cur.execute(
+        """SELECT DISTINCT e.message_id
+             FROM dokimasia.profile_behavior_event e
+             JOIN dokimasia.mail m
+               ON m.mailbox = e.mailbox AND m.message_id = e.message_id
+             JOIN dokimasia.decision d
+               ON d.mailbox = e.mailbox
+              AND d.source_id = (m.uidvalidity::text || ':' || m.uid::text)
+             JOIN dokimasia.decision_review_result r
+               ON r.decision_id = d.id AND r.mailbox = d.mailbox
+            WHERE e.mailbox = %s
+              AND e.kind = 'archive_kept'
+              AND e.trust_credited = true
+              AND e.message_id IS NOT NULL
+              AND r.choice = 'review_spam'
+            LIMIT 50""",
+        (mailbox,),
+    )
+    total = 0
+    for r in cur.fetchall() or ():
+        mid = str(_first_val(r) or '').strip()
+        if mid:
+            total += reverse_adverse_archive_credit(cur, mailbox, mid, reason='review_spam')
+    return total
+
+
 def _apply_baseline_learning(cur, *, mailbox: str, event_id: int, kind: str,
-                             target: tuple[str, int, int], mail: dict) -> bool:
+                             target: tuple[str, int, int], mail: dict,
+                             mark_trust_credited: bool = False) -> bool:
     """Apply a confirmed folder move to msg/msg_copy/contact baseline tables."""
     from_addr = (mail.get('from_addr') or '').strip().lower()
     from_dom = (mail.get('from_domain') or '').strip().lower()
@@ -763,8 +976,24 @@ def _apply_baseline_learning(cur, *, mailbox: str, event_id: int, kind: str,
     if folder_class == 'archive' and not _mail_archive_eligible(mail.get('decision_evidence')):
         return False
     cur.execute("SELECT to_regclass('dokimasia.msg_copy') IS NOT NULL AND to_regclass('dokimasia.contact') IS NOT NULL AS ok")
-    if not cur.fetchone()['ok']:
+    if not bool(_first_val(cur.fetchone())):
         return False
+    has_prov = _has_provenance_columns(cur)
+    if folder_class == 'archive' and mark_trust_credited and has_prov:
+        cur.execute("SAVEPOINT archive_credit_sp")
+        try:
+            cur.execute(
+                """UPDATE profile_behavior_event
+                      SET baseline_applied = true,
+                          trust_credited = true
+                    WHERE mailbox = %s AND event_id = %s""",
+                (mailbox, event_id),
+            )
+            cur.execute("RELEASE SAVEPOINT archive_credit_sp")
+        except Exception:
+            cur.execute("ROLLBACK TO SAVEPOINT archive_credit_sp")
+            cur.execute("RELEASE SAVEPOINT archive_credit_sp")
+            return False
     sent_ts = mail.get('first_seen')
     sent_at = datetime.fromtimestamp(float(sent_ts), tz=timezone.utc) if sent_ts else now()
     folder, uv, uid = target
@@ -782,21 +1011,24 @@ def _apply_baseline_learning(cur, *, mailbox: str, event_id: int, kind: str,
         (mailbox, folder, int(uid), int(uv), mid, folder_class),
     )
     _refresh_contact_scoped(cur, mailbox, from_addr, fallback_dom=from_dom)
-    cur.execute(
-        "UPDATE profile_behavior_event SET baseline_applied = true WHERE mailbox = %s AND event_id = %s",
-        (mailbox, event_id),
-    )
+    if not (folder_class == 'archive' and mark_trust_credited and has_prov):
+        cur.execute(
+            "UPDATE profile_behavior_event SET baseline_applied = true WHERE mailbox = %s AND event_id = %s",
+            (mailbox, event_id),
+        )
     return True
 
 
 def _unified_mail_events(cur, mailbox, poll, old, first, target_mids):
     """Record confirmed folder moves matched via Message-ID against dokimasia.mail."""
+    _reconcile_adverse_reviews(cur, mailbox)
     confirmed = _confirmed_targets(old['maps'], first['maps'], poll['maps'])
     if len(confirmed) > MAX_CHANGES:
         raise Incomplete('candidate_budget')
     before, after, final = inventory(old['maps']), inventory(first['maps']), inventory(poll['maps'])
     live_non_target = (after.get('inbox', set()) | after.get('review', set())
                        | final.get('inbox', set()) | final.get('review', set()))
+    candidates = []
     for role, target in confirmed:
         peeked = (target_mids or {}).get(target)
         if not peeked:
@@ -850,26 +1082,104 @@ def _unified_mail_events(cur, mailbox, poll, old, first, target_mids):
                 continue
             source_folder = inbox_folder
             source_alias = inbox_cand
+        candidates.append((role, target, mid, mail, source_folder, source_alias))
+
+    archive_distinct_senders = {
+        (m.get('from_addr') or '').strip().lower()
+        for role, _target, _mid, m, _sf, _sa in candidates
+        if role == 'archive' and (m.get('from_addr') or '').strip()
+    }
+    archive_burst = len(archive_distinct_senders) >= AUTOMATED_ARCHIVE_BURST_SENDERS
+    has_prov = _has_provenance_columns(cur)
+    move_ts = first['ended_at'].timestamp() if first.get('ended_at') is not None else None
+    old_ts = old['started_at'].timestamp() if old.get('started_at') is not None else None
+
+    for role, target, mid, mail, source_folder, source_alias in candidates:
         kind = 'junk_transition' if role == 'junk' else 'archive_kept'
         weight = WEIGHTS[kind]
-        cur.execute(
-            """INSERT INTO profile_behavior_event
-                   (mailbox, poll_id, event_key, kind, reason, starts_at, ends_at, weight,
-                    source_alias, target_alias, message_id, from_addr, source_folder,
-                    target_folder, mail_verdict, baseline_applied)
-               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, false)
-               ON CONFLICT DO NOTHING
-               RETURNING event_id""",
-            (mailbox, poll['poll_id'], digest(['unified', list(target)]), kind, 'unified_folder_move',
-             old['started_at'], first['ended_at'], weight,
-             Json(list(source_alias)) if source_alias else None, Json(list(target)),
-             mid, mail['from_addr'], source_folder, target[0], mail['verdict']),
-        )
+        provenance = 'human_likely'
+        may_credit = False
+
+        if role == 'archive':
+            portal_state = _mail_portal_review_state(
+                cur, mailbox, int(mail['uidvalidity']), int(mail['uid']), mid,
+            )
+            pending_inv = _has_pending_investigation(cur, mailbox, mid)
+            first_seen_ts = float(mail['first_seen']) if mail.get('first_seen') is not None else None
+            short_dwell = False
+            if first_seen_ts is not None and move_ts is not None and move_ts >= first_seen_ts:
+                if (move_ts - first_seen_ts) < MIN_HUMAN_ARCHIVE_DWELL_S:
+                    short_dwell = True
+            elif old_ts is not None and move_ts is not None and (move_ts - old_ts) < MIN_HUMAN_ARCHIVE_DWELL_S:
+                short_dwell = True
+
+            if portal_state == 'adverse':
+                provenance = 'reversed_adverse'
+                may_credit = False
+            elif pending_inv:
+                provenance = 'pending_investigation'
+                may_credit = False
+            elif short_dwell or archive_burst:
+                provenance = 'automated_suspect'
+                may_credit = False
+            else:
+                verdict_lc = str(mail.get('verdict') or '').strip().lower()
+                verdict_ok = (verdict_lc == 'safe') or (portal_state == 'approved')
+                may_credit = bool(verdict_ok and _mail_archive_eligible(mail.get('decision_evidence')))
+                if may_credit and has_prov:
+                    cur.execute(
+                        """SELECT EXISTS(
+                               SELECT 1 FROM profile_behavior_event
+                                WHERE mailbox = %s AND message_id = %s
+                                  AND (trust_credited = true OR provenance = 'reversed_adverse')
+                           )""",
+                        (mailbox, mid),
+                    )
+                    if bool(_first_val(cur.fetchone())):
+                        may_credit = False
+
+        if has_prov:
+            cur.execute(
+                """INSERT INTO profile_behavior_event
+                       (mailbox, poll_id, event_key, kind, reason, starts_at, ends_at, weight,
+                        source_alias, target_alias, message_id, from_addr, source_folder,
+                        target_folder, mail_verdict, baseline_applied, provenance, trust_credited)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, false, %s, false)
+                   ON CONFLICT DO NOTHING
+                   RETURNING event_id""",
+                (mailbox, poll['poll_id'], digest(['unified', list(target)]), kind, 'unified_folder_move',
+                 old['started_at'], first['ended_at'], weight,
+                 Json(list(source_alias)) if source_alias else None, Json(list(target)),
+                 mid, mail['from_addr'], source_folder, target[0], mail['verdict'], provenance),
+            )
+        else:
+            cur.execute(
+                """INSERT INTO profile_behavior_event
+                       (mailbox, poll_id, event_key, kind, reason, starts_at, ends_at, weight,
+                        source_alias, target_alias, message_id, from_addr, source_folder,
+                        target_folder, mail_verdict, baseline_applied)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, false)
+                   ON CONFLICT DO NOTHING
+                   RETURNING event_id""",
+                (mailbox, poll['poll_id'], digest(['unified', list(target)]), kind, 'unified_folder_move',
+                 old['started_at'], first['ended_at'], weight,
+                 Json(list(source_alias)) if source_alias else None, Json(list(target)),
+                 mid, mail['from_addr'], source_folder, target[0], mail['verdict']),
+            )
         ins = cur.fetchone()
-        if ins:
+        if not ins:
+            continue
+        if role == 'junk':
+            reverse_adverse_archive_credit(cur, mailbox, mid, reason='junk_transition')
             _apply_baseline_learning(
                 cur, mailbox=mailbox, event_id=ins['event_id'],
                 kind=kind, target=target, mail=mail,
+            )
+        elif may_credit:
+            _apply_baseline_learning(
+                cur, mailbox=mailbox, event_id=ins['event_id'],
+                kind=kind, target=target, mail=mail,
+                mark_trust_credited=True,
             )
 
 

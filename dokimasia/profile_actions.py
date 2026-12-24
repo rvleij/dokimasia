@@ -532,7 +532,7 @@ def _gate(cur, mailbox, a, cfg):
                     (mailbox, a['uidvalidity'], a['uid']))
         latest_inv = cur.fetchone()
         if (latest_inv
-                and latest_inv['outcome'] in ('soft_clear', 'iban_verified_clear')
+                and latest_inv['outcome'] in ('soft_clear', 'iban_verified_clear', 'iban_observed_clear')
                 and latest_inv['status'] in ('queued', 'applied')):
             return 'stage2_cleared'
     return None
@@ -1275,6 +1275,65 @@ def worker_pause_mailbox(cur, mailbox: str, reason: str = 'uncertain_action', *,
         set_phase(cur, mailbox, 'card_only', fallback_actor, reason)
 
 
+def _reverse_archive_credit_sql(cur, mailbox: str, message_id: str) -> None:
+    """Pure-SQL reversal of prior archive_kept credit after manual spam_to_junk (zero IMAP import)."""
+    mb = (mailbox or '').strip().lower()
+    mid = (message_id or '').strip()
+    if not mb or not mid:
+        return
+    try:
+        cur.execute("SAVEPOINT rev_arch_credit_sp")
+        cur.execute(
+            """UPDATE dokimasia.profile_behavior_event
+                  SET provenance = 'reversed_adverse',
+                      trust_credited = false,
+                      baseline_applied = false
+                WHERE mailbox = %s AND message_id = %s AND kind = 'archive_kept'
+                  AND (trust_credited = true OR baseline_applied = true OR provenance <> 'reversed_adverse')
+            RETURNING from_addr""",
+            (mb, mid),
+        )
+        rows = cur.fetchall() or ()
+        addrs = {
+            str((r['from_addr'] if isinstance(r, dict) else r[0]) or '').strip().lower()
+            for r in rows
+            if (r['from_addr'] if isinstance(r, dict) else r[0])
+        }
+        cur.execute(
+            "DELETE FROM dokimasia.msg_copy WHERE mailbox = %s AND mid = %s AND folder_class = 'archive'",
+            (mb, mid),
+        )
+        for addr in sorted(addrs):
+            cur.execute(
+                """SELECT
+                       count(DISTINCT c.mid) FILTER (WHERE c.folder_class IN ('inbox','archive','other'))::int AS in_n,
+                       count(DISTINCT c.mid) FILTER (WHERE c.folder_class = 'junk')::int AS in_junk,
+                       count(DISTINCT c.mid) FILTER (WHERE c.folder_class = 'trash')::int AS in_trash
+                     FROM dokimasia.msg_copy c
+                     JOIN dokimasia.msg m ON m.mid = c.mid
+                    WHERE c.mailbox = %s AND m.from_addr = %s""",
+                (mb, addr),
+            )
+            ev = cur.fetchone()
+            if ev is not None:
+                in_n = int((ev['in_n'] if isinstance(ev, dict) else ev[0]) or 0)
+                in_junk = int((ev['in_junk'] if isinstance(ev, dict) else ev[1]) or 0)
+                in_trash = int((ev['in_trash'] if isinstance(ev, dict) else ev[2]) or 0)
+                cur.execute(
+                    """UPDATE dokimasia.contact
+                          SET in_n = %s, in_junk = %s, in_trash = %s
+                        WHERE mailbox = %s AND addr = %s""",
+                    (in_n, in_junk, in_trash, mb, addr),
+                )
+        cur.execute("RELEASE SAVEPOINT rev_arch_credit_sp")
+    except Exception:
+        try:
+            cur.execute("ROLLBACK TO SAVEPOINT rev_arch_credit_sp")
+            cur.execute("RELEASE SAVEPOINT rev_arch_credit_sp")
+        except Exception:
+            pass
+
+
 def _execute_action(db, cur, box, cfg, a, *, manual=False):
     """Time one executor pass and report the durable result, including read-only recovery."""
     recovering = a["action_status"] != "pending"
@@ -1302,6 +1361,8 @@ def _execute_action(db, cur, box, cfg, a, *, manual=False):
                            WHERE o.action_id=%s""", (a["action_id"],))
             receipt = cur.fetchone()
             status = receipt["status"]
+            if manual and effect == "spam_to_junk" and status == "succeeded" and a.get("message_id"):
+                _reverse_archive_credit_sql(cur, cfg.imap.mailbox, a["message_id"])
             step.finish(status, profile_effect=effect, recovered=recovering,
                         action_reason=receipt.get("reason"), verified=status == "succeeded")
         run.finish(status)

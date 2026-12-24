@@ -299,6 +299,7 @@ def build_job_payload(
         "reasons": list(getattr(verdict, "reasons", ()) or ())[:5],
         "asks_for": dict(getattr(verdict, "asks_for", None) or {}),
         "novelty_only": bool(getattr(verdict, "novelty_only", False)),
+        "claimed_prior_encounter": bool(getattr(verdict, "claimed_prior_encounter", False)),
         "shape_requests_complete": bool(getattr(verdict, "shape_requests_complete", False)),
         "claimed_org": str(getattr(verdict, "claimed_org", "") or "")[:120],
         "sender_brand_fit": str(getattr(verdict, "sender_brand_fit", "unknown") or "unknown"),
@@ -359,7 +360,7 @@ def build_job_payload(
         "rdap_young": bool(rdap_young),
         "brand_verified": bool(brand_verified),
         "bill_warning": bill_warning,
-        "refs": [str(r)[:200] for r in (refs or ())[:12]],
+        "refs": [str(r)[:200] for r in imap_context._pin_root_refs(list(refs or ()), max_refs=12)],
         "subject_key_text": str(subject_key_text or "")[:120],
     }
     if delivery_sha256:
@@ -368,10 +369,15 @@ def build_job_payload(
         out["required_investigation"] = True
     if mailbox_profile is not None:
         preset, role_desc = investigator._resolve_mailbox_profile(mailbox_profile)
-        if preset != "balanced" or role_desc:
-            mp_out: dict[str, str] = {"policy_preset": preset}
-            if role_desc:
+        share_role, share_norms = investigator._resolve_mailbox_profile_sharing(mailbox_profile)
+        if preset != "balanced" or role_desc or not share_role or not share_norms:
+            mp_out: dict[str, Any] = {"policy_preset": preset}
+            if role_desc and share_role:
                 mp_out["role_description"] = role_desc
+            if not share_role:
+                mp_out["share_role_description"] = False
+            if not share_norms:
+                mp_out["share_measured_norms"] = False
             out["mailbox_profile"] = mp_out
     # The capped representation must never erase a blocker in the tail.
     # Link snapshot completeness only guards `_has_external_payment_link` on payment/bill
@@ -424,6 +430,7 @@ def _rehydrate_verdict(raw: dict | None) -> Verdict:
         asks_for=dict(v.get("asks_for") or {}),
         bill=v.get("bill") if isinstance(v.get("bill"), dict) else None,
         novelty_only=bool(v.get("novelty_only")),
+        claimed_prior_encounter=bool(v.get("claimed_prior_encounter")),
         shape_requests_complete=v.get("shape_requests_complete") is True,
         claimed_org=str(v.get("claimed_org") or ""),
         sender_brand_fit=str(v.get("sender_brand_fit") or "unknown"),
@@ -1272,7 +1279,7 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
                 observed_iban = ""
                 observed_from_addr = ""
                 if (
-                    outcome == "iban_verified_clear"
+                    outcome in ("iban_observed_clear", "iban_verified_clear")
                     and str(contract.get("reason") or "") == "iban_context_logical_clear"
                 ):
                     observed_iban = str(contract.get("observed_iban") or "").replace(" ", "").upper()
@@ -1421,7 +1428,7 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
                 # when a first-time IBAN was recorded from conversation context.
                 if (
                     inserted_observed_iban
-                    and outcome == "iban_verified_clear"
+                    and outcome in ("iban_observed_clear", "iban_verified_clear")
                     and str(contract.get("reason") or "") == "iban_context_logical_clear"
                     and observed_from_addr
                     and observed_iban
@@ -1504,7 +1511,7 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
                             )
 
                 # Determine whether an outbox action is required for the single-writer main loop.
-                if outcome in ("upgrade", "soft_clear", "iban_verified_clear"):
+                if outcome in ("upgrade", "soft_clear", "iban_verified_clear", "iban_observed_clear"):
                     outbox_outcome = outcome
                 elif outcome == "keep_human" and (hold_alert or int(job["phase1_level"]) >= 1 or is_required):
                     outbox_outcome = "keep_human"
@@ -2118,6 +2125,7 @@ def _commit_deferred_thread_turn(store, mailbox: str, uidvalidity: int, uid: int
             initiated_by=str(snap.get("initiated_by") or "external"),
             has_external_links=bool(snap.get("has_external_links")),
             has_attachments=bool(snap.get("has_attachments")),
+            origin_pretext_flags=list(snap.get("origin_pretext_flags") or ()),
         )
         return True
     except Exception:
@@ -2947,7 +2955,7 @@ def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
     # Quiet auto-clear path: zero nagging push alert. Zero IMAP mutation unless the opt-in
     # #106 ``mark_checked`` marker is enabled, in which case an owned Phase-1 warning is
     # swapped for ``Dokimasia-Checked`` (human flags are never touched).
-    if outcome in ("soft_clear", "iban_verified_clear"):
+    if outcome in ("soft_clear", "iban_verified_clear", "iban_observed_clear"):
         job_id_val = int(row["job_id"]) if row.get("job_id") is not None else None
         checked_detail = ""
         effects = ["warning_held"] if hold_alert else []
@@ -3098,6 +3106,10 @@ def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
             "target_level": 0,
             "summary": str(row.get("summary") or ""),
         }
+        if outcome == "iban_verified_clear":
+            patch["iban_trust_level"] = "verified"
+        elif outcome == "iban_observed_clear":
+            patch["iban_trust_level"] = "observed"
         if checked_detail:
             patch["checked"] = checked_detail == "checked"
             patch["checked_detail"] = checked_detail
@@ -3366,6 +3378,16 @@ def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
             profile_actions.drain(store.dsn, cfg, box)
         except Exception as exc:
             log.warning("stage2 profile_actions.drain deferred (%s)", type(exc).__name__)
+
+    if outcome == "upgrade" and target_level >= 1 and final_status != "skipped" and expected_mid:
+        try:
+            from . import profile_behavior
+            with _pg_tx(db), db.cursor() as rev_cur:
+                profile_behavior.reverse_adverse_archive_credit(
+                    rev_cur, mailbox, expected_mid, reason="investigator_upgrade",
+                )
+        except Exception:
+            pass
 
     if outcome == "upgrade" and target_level >= 2 and final_status != "skipped":
         try:

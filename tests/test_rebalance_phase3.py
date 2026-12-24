@@ -178,7 +178,7 @@ class TestSmartIbanPairedSequences(unittest.TestCase):
             inv_result={"verdict": "safe", "confidence": 0.94, "iban_context_logical": True},
             tool_evidence={"sent_solicitation_proof": True, "tools_called": ["get_thread_history"]},
         )
-        self.assertEqual(res1["outcome"], "iban_verified_clear")
+        self.assertEqual(res1["outcome"], "iban_observed_clear")
         self.assertEqual(res1["reason"], "iban_context_logical_clear")
         self.assertEqual(res1["target_level"], 0)
         self.assertEqual(res1.get("observed_iban"), IBAN_GARDENER)
@@ -270,7 +270,7 @@ class TestSmartIbanPairedSequences(unittest.TestCase):
                 },
             },
         )
-        self.assertEqual(res["outcome"], "iban_verified_clear")
+        self.assertEqual(res["outcome"], "iban_observed_clear")
         self.assertEqual(res["reason"], "iban_context_logical_clear")
         self.assertEqual(res.get("observed_iban"), IBAN_GARDENER)
 
@@ -552,13 +552,13 @@ class TestRebalancePhase3PG(DecisionFixture, unittest.TestCase):
             store.db, cfg, box, job1, store=store,
             transport=lambda _m, _c: next(calls1),
         )
-        self.assertEqual(res1["outcome"], "iban_verified_clear")
+        self.assertEqual(res1["outcome"], "iban_observed_clear")
 
         with self.admin.cursor() as cur:
             cur.execute(
                 "SELECT contract_outcome, contract_reason FROM dokimasia.investigator_trace ORDER BY trace_id DESC LIMIT 1"
             )
-            self.assertEqual(cur.fetchone(), ("iban_verified_clear", "iban_context_logical_clear"))
+            self.assertEqual(cur.fetchone(), ("iban_observed_clear", "iban_context_logical_clear"))
             cur.execute(
                 "SELECT from_addr, iban, verified_by, source_message_id FROM dokimasia.payment_anchors WHERE mailbox = %s",
                 (mailbox,),

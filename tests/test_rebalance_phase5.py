@@ -274,7 +274,7 @@ class PolicyPresetBehaviorTest(unittest.TestCase):
             relation={"in_n": 2, "out_n": 1, "in_junk": 0},
             mailbox_profile=strict,
         )
-        self.assertEqual(two_way_res["outcome"], "iban_verified_clear")
+        self.assertEqual(two_way_res["outcome"], "iban_observed_clear")
         self.assertEqual(two_way_res["reason"], "iban_context_logical_clear")
         self.assertEqual(two_way_res["observed_iban"], "NL91ABNA0417164300")
 
@@ -289,7 +289,7 @@ class PolicyPresetBehaviorTest(unittest.TestCase):
             tool_evidence=sent_ev,
             mailbox_profile=strict,
         )
-        self.assertEqual(sent_res["outcome"], "iban_verified_clear")
+        self.assertEqual(sent_res["outcome"], "iban_observed_clear")
         self.assertEqual(sent_res["reason"], "iban_context_logical_clear")
 
         est_org_res = investigator.verify_evidence_contract(
@@ -303,7 +303,7 @@ class PolicyPresetBehaviorTest(unittest.TestCase):
             domain_relation={"dom": "gardener.example", "in_n": 5, "out_n": 1, "in_junk": 0},
             mailbox_profile=strict,
         )
-        self.assertEqual(est_org_res["outcome"], "iban_verified_clear")
+        self.assertEqual(est_org_res["outcome"], "iban_observed_clear")
         self.assertEqual(est_org_res["reason"], "iban_context_logical_clear")
 
     def test_business_ap_and_balanced_allow_cold_aged_first_iban_but_block_changed_iban(self):
@@ -320,7 +320,7 @@ class PolicyPresetBehaviorTest(unittest.TestCase):
                     tool_evidence=aged_ev,
                     mailbox_profile=config.MailboxProfileCfg(policy_preset=preset),
                 )
-                self.assertEqual(res["outcome"], "iban_verified_clear")
+                self.assertEqual(res["outcome"], "iban_observed_clear")
                 self.assertEqual(res["reason"], "iban_context_logical_clear")
 
         changed_pay = dict(pay, changed=True, anchors=["NL20INGB0001234567"])
