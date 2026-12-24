@@ -285,8 +285,8 @@ def _sent_watch_badge(alert_kind: str | None) -> str:
 
 def _bar(pct: float, tone: str = '') -> str:
     clamped = max(0.0, min(100.0, float(pct)))
-    cls = f'bar-fill {tone}'.strip()
-    return f'<div class="bar-track" aria-hidden="true"><div class="{cls}" style="width:{clamped:.1f}%"></div></div>'
+    cls = f'bar-meter {tone}'.strip()
+    return f'<progress class="{cls}" max="100" value="{clamped:.1f}" aria-hidden="true"></progress>'
 
 
 def _short_measured_line(measured: dict | None) -> str:
@@ -421,7 +421,7 @@ def mail_stream(data: dict, labels, selected: str, *, verdict: str = '', query: 
                 inv_badge = ' ' + _outcome_badge(inv_info['outcome'])
             items.append(
                 '<li><div class="row">'
-                f'<a href="{detail_url}" style="text-decoration:none;flex:1 1 16rem;min-width:0">'
+                f'<a href="{detail_url}" class="flex-link">'
                 f'{_verdict_badge(r.get("verdict"))}{inv_badge} <bdi>{subj}</bdi></a>'
                 f'<span class="row-meta">{dp.label(r["mailbox"])} · {escape(i18n.t("time.ago", elapsed=dp._elapsed(age_s)))}</span>'
                 f'<div class="row-sub"><span><strong>{escape(sender)}</strong> · {escape(cat)}</span>'
@@ -771,6 +771,7 @@ def learning(
     kind: str = '',
     page_num: int = 0,
     writable_mailboxes=(),
+    write_manageable_mailboxes=None,
     csrf_token: str | None = None,
     can_manage_catchup: bool = False,
     notice: str = '',
@@ -786,7 +787,9 @@ def learning(
     wp_rows = data.get('mailbox_action_status') or []
     wp_banner = dp._write_policy_banner(
         {'mailbox_action_status': wp_rows}, labels, selected,
-        writable_mailboxes=writable_mailboxes, csrf_token=csrf_token or '', return_to='leren',
+        writable_mailboxes=writable_mailboxes,
+        write_manageable_mailboxes=write_manageable_mailboxes,
+        csrf_token=csrf_token or '', return_to='leren',
     )
     if wp_banner:
         content.append(wp_banner)
@@ -796,7 +799,9 @@ def learning(
             mb = str(wp.get('mailbox') or '')
             ctrl = dp.write_policy_controls(
                 wp, labels, selected,
-                writable_mailboxes=writable_mailboxes, csrf_token=csrf_token or '', return_to='leren',
+                writable_mailboxes=writable_mailboxes,
+                write_manageable_mailboxes=write_manageable_mailboxes,
+                csrf_token=csrf_token or '', return_to='leren',
             )
             wp_items.append(f'<li class="row"><strong>{dp.label(mb)}</strong>{ctrl}</li>')
         content.append(
@@ -969,7 +974,7 @@ def learning(
         content.append(
             f'<section class="panel"><h3>{escape(i18n.t("portal.learning.conv_heading"))}</h3>'
             f'<p class="muted">{escape(i18n.t("portal.learning.conv_note"))}</p>'
-            + (f'<p style="display:flex;flex-wrap:wrap;gap:.4rem .75rem;align-items:center">{mat_chips}</p>'
+            + (f'<p class="chip-row">{mat_chips}</p>'
                if mat_chips else f'<p class="muted">{escape(i18n.t("portal.learning.conv_empty"))}</p>')
             + f'<p class="muted">{escape(thr_line)}</p></section>'
         )
@@ -1504,7 +1509,7 @@ def statistics(data: dict, labels, selected: str) -> str:
         pct = 100.0 * n / tot7 if v7.get('total') else 0.0
         v_rows.append(
             f'<tr><td>{dp._badge(lbl, tone)}</td><td><strong>{n}</strong> ({pct:.1f}%)</td>'
-            f'<td style="width:45%">{_bar(pct, tone)}</td></tr>'
+            f'<td class="col-bar-45">{_bar(pct, tone)}</td></tr>'
         )
     verdict_panel = (
         f'<section class="panel"><h3>{escape(i18n.t("portal.stats.verdict_heading"))}</h3>'
@@ -1521,7 +1526,7 @@ def statistics(data: dict, labels, selected: str) -> str:
         beh_rows.append(
             f'<tr><td><strong>{dp.label(b["mailbox"])}</strong></td>'
             f'<td>{st}<br><small>{escape(i18n.t("portal.stats.behavior_counts", junk=int(b.get("junk_transitions") or 0), archive=int(b.get("archive_kept") or 0)))}</small></td>'
-            f'<td style="width:42%">{_bar(pct, "ok" if bt >= 20 else "")}</td></tr>'
+            f'<td class="col-bar-42">{_bar(pct, "ok" if bt >= 20 else "")}</td></tr>'
         )
     beh_panel = (
         f'<section class="panel"><h3>{escape(i18n.t("portal.stats.behavior_heading"))}</h3>'
@@ -1547,7 +1552,7 @@ def statistics(data: dict, labels, selected: str) -> str:
             tone = meta[1] if meta else 'info'
             out_rows.append(
                 f'<tr><td>{_outcome_badge(oc)}</td><td><strong>{int(n)}</strong> ({pct:.1f}%)</td>'
-                f'<td style="width:42%">{_bar(pct, tone)}</td></tr>'
+                f'<td class="col-bar-42">{_bar(pct, tone)}</td></tr>'
             )
         inv_meta_line = i18n.t(
             'portal.stats.inv_meta',
@@ -1561,7 +1566,7 @@ def statistics(data: dict, labels, selected: str) -> str:
             f'<div class="table-wrap"><table><thead><tr><th>{escape(i18n.t("portal.stats.col.outcome"))}</th>'
             f'<th>{escape(i18n.t("portal.stats.col.count"))}</th><th>{escape(i18n.t("portal.stats.col.share"))}</th></tr></thead>'
             f'<tbody>{"".join(out_rows)}</tbody></table></div>'
-            f'<p class="muted" style="margin-top:.6rem">{escape(inv_meta_line)}</p>'
+            f'<p class="muted mt-md">{escape(inv_meta_line)}</p>'
         )
     else:
         inv_body = f'<p class="muted">{escape(i18n.t("portal.stats.inv_empty"))}</p>'
@@ -1580,7 +1585,7 @@ def statistics(data: dict, labels, selected: str) -> str:
         g_rows = [
             f'<tr><td><span class="chip">{escape(str(g["reason"]))}</span></td>'
             f'<td><strong>{int(g["count"])}</strong></td>'
-            f'<td style="width:40%">{_bar(100.0 * int(g["count"]) / g_max, "info")}</td></tr>'
+            f'<td class="col-bar-40">{_bar(100.0 * int(g["count"]) / g_max, "info")}</td></tr>'
             for g in gate_list
         ]
         gate_body = (
@@ -1655,7 +1660,7 @@ def statistics(data: dict, labels, selected: str) -> str:
         tone = meta[1] if meta else 'info'
         mat_rows.append(
             f'<tr><td>{_maturity_badge(tier)}</td><td><strong>{n}</strong> ({pct:.1f}%)</td>'
-            f'<td style="width:42%">{_bar(pct, tone)}</td></tr>'
+            f'<td class="col-bar-42">{_bar(pct, tone)}</td></tr>'
         )
     bf_list = data.get('backfill') or []
     bf_chips = ' '.join(
@@ -1668,7 +1673,7 @@ def statistics(data: dict, labels, selected: str) -> str:
            f'<th>{escape(i18n.t("portal.stats.col.count"))}</th><th>{escape(i18n.t("portal.stats.col.share"))}</th></tr></thead>'
            f'<tbody>{"".join(mat_rows)}</tbody></table></div>'
            if mat_rows else f'<p class="muted">{escape(i18n.t("portal.stats.maturity_empty"))}</p>')
-        + (f'<p style="display:flex;flex-wrap:wrap;gap:.35rem .65rem;align-items:center;margin-top:.65rem">{bf_chips}</p>' if bf_chips else '')
+        + (f'<p class="chip-row-sm">{bf_chips}</p>' if bf_chips else '')
         + '</section>'
     )
     content.append(f'<div class="two-col">{sw_panel}{mat_panel}</div>')
@@ -1721,7 +1726,7 @@ def statistics(data: dict, labels, selected: str) -> str:
             for a in a2a_agents
         ]
         a2a_html = (
-            f'<div class="table-wrap" style="margin-top:.5rem"><table><thead><tr>'
+            f'<div class="table-wrap mt-sm"><table><thead><tr>'
             f'<th>{escape(i18n.t("portal.stats.col.agent"))}</th>'
             f'<th>{escape(i18n.t("portal.stats.col.calls"))}</th></tr></thead>'
             f'<tbody>{"".join(a2a_rows)}</tbody></table></div>'
@@ -1777,7 +1782,7 @@ def statistics(data: dict, labels, selected: str) -> str:
             sa_rows.append(
                 f'<tr><td><strong>{escape(sig_lbl)}</strong> <small><code>{escape(tag)}</code></small></td>'
                 f'<td>{tot}</td><td>{fl}</td>'
-                f'<td style="width:32%">{_bar(pct, "warn" if fl else "info")}</td></tr>'
+                f'<td class="col-bar-32">{_bar(pct, "warn" if fl else "info")}</td></tr>'
             )
         sa_body = (
             f'<p class="muted">{escape(i18n.t("portal.stats.signal_all_note"))}</p>'
@@ -1808,7 +1813,7 @@ def statistics(data: dict, labels, selected: str) -> str:
             s_rows.append(
                 f'<tr><td><strong>{escape(sig_lbl)}</strong></td>'
                 f'<td>{tot}</td><td>{sc}</td><td>{val}</td>'
-                f'<td style="width:32%">{_bar(prec, "ok" if prec >= 50 else "warn")}</td></tr>'
+                f'<td class="col-bar-32">{_bar(prec, "ok" if prec >= 50 else "warn")}</td></tr>'
             )
         s_body = (
             '<div class="table-wrap"><table><thead><tr>'
@@ -2241,7 +2246,7 @@ def investigated(
             summary_txt = localize_research_text(str(r.get('summary') or '').strip(), lang)
             reasoning = [localize_research_text(str(x).strip(), lang) for x in (r.get('reasoning') or ()) if str(x).strip()]
             reasoning_html = (
-                '<ul style="margin:.35rem 0 0 1.1rem">'
+                '<ul class="compact-list">'
                 + ''.join(f'<li>{escape(x)}</li>' for x in reasoning[:5])
                 + '</ul>'
                 if reasoning else ''
@@ -2255,7 +2260,7 @@ def investigated(
             )
             run_items.append(
                 '<li><div class="row">'
-                f'<a href="{detail_url}" style="text-decoration:none;flex:1 1 16rem;min-width:0">'
+                f'<a href="{detail_url}" class="flex-link">'
                 f'{_outcome_badge(out_key)} <bdi>{subj}</bdi></a>'
                 f'<span class="row-meta">{dp.label(mb_raw)}' + (f' · {when_html}' if when_html else '') + '</span>'
                 f'<div class="row-sub"><span><strong>{escape(sender)}</strong></span>'
@@ -2359,6 +2364,7 @@ def status_dashboard(
     selected: str = '',
     *,
     writable_mailboxes=frozenset(),
+    write_manageable_mailboxes=None,
     csrf_token: str = '',
     notice: str = '',
 ) -> str:
@@ -2384,6 +2390,7 @@ def status_dashboard(
         labels,
         selected,
         writable_mailboxes=writable_mailboxes,
+        write_manageable_mailboxes=write_manageable_mailboxes,
         csrf_token=csrf_token,
         return_to='status',
     )
@@ -2461,7 +2468,7 @@ def status_dashboard(
         f'<div class="{mb_tile_cls}"><strong>{escape(i18n.t("status.tile.mailboxes"))}</strong>'
         f'<span class="metric">{escape(mb_metric)}</span><small>{escape(mb_sub)}</small></div>',
         f'<div class="{integ_tile_cls}"><strong>{escape(i18n.t("status.tile.integrity"))}</strong>'
-        f'<span class="metric" style="font-size:1.1rem;padding:.35rem 0">{integ_metric}</span>'
+        f'<span class="metric metric-badge">{integ_metric}</span>'
         f'<small>{escape(integ_sub)}</small></div>',
     ]
     content.append('<div class="status-grid">' + ''.join(tiles) + '</div>')
@@ -2559,7 +2566,9 @@ def status_dashboard(
             wp_cell = (
                 dp.write_policy_controls(
                     wp, labels, selected,
-                    writable_mailboxes=writable_mailboxes, csrf_token=csrf_token, return_to='status',
+                    writable_mailboxes=writable_mailboxes,
+                    write_manageable_mailboxes=write_manageable_mailboxes,
+                    csrf_token=csrf_token, return_to='status',
                 )
                 if isinstance(wp, dict) else dp._badge(i18n.t('status.state.na'), 'info')
             )

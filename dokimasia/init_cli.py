@@ -230,14 +230,17 @@ def _render_env(
     pg_password: str,
     cards_pg_password: str,
     card_secret: str,
+    portal_session_secret: str = "",
     portal_pw_hash: str,
     imap_password: str,
     llm_api_key: str,
 ) -> str:
+    resolved_portal_secret = portal_session_secret or secrets.token_hex(32)
     for field_name, val in (
         ("pg_password", pg_password),
         ("cards_pg_password", cards_pg_password),
         ("card_secret", card_secret),
+        ("portal_session_secret", resolved_portal_secret),
         ("portal_pw_hash", portal_pw_hash),
         ("imap_password", imap_password),
         ("llm_api_key", llm_api_key),
@@ -257,8 +260,10 @@ def _render_env(
         f"PGPASSWORD={pg_password}\n\n"
         "# Least-privilege PostgreSQL role for the web portal (dokimasia_cards)\n"
         f"DOKIMASIA_CARDS_PGPASSWORD={cards_pg_password}\n\n"
-        "# Portal HMAC signing secret (session cookies, CSRF tokens, action cards)\n"
+        "# Action-card HMAC signing secret (shared by worker and portal for signed card links)\n"
         f"DOKIMASIA_CARD_SECRET={card_secret}\n\n"
+        "# Dedicated Portal session & CSRF HMAC secret (portal-only; never shared with workers)\n"
+        f"DOKIMASIA_PORTAL_SESSION_SECRET={resolved_portal_secret}\n\n"
         "# Portal login scrypt hash (used by basic_session auth_mode)\n"
         f"{pw_line}\n"
         "# LLM API key (matches [llm].key_env in config/mailboxes/primary.toml)\n"
@@ -381,6 +386,7 @@ def initialize_workspace(
         pg_password=secrets.token_hex(24),
         cards_pg_password=secrets.token_hex(24),
         card_secret=secrets.token_hex(32),
+        portal_session_secret=secrets.token_hex(32),
         portal_pw_hash=portal_pw_hash,
         imap_password=imap_password,
         llm_api_key=llm_api_key,

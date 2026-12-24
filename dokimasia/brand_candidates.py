@@ -129,7 +129,7 @@ def propose(store, p, *, now=None, secret=None):
 def _verify(cur, token, now, secret):
     from . import cards
     try:
-        body, mac = cards._mac_ok(token, cards.resolve_secret(secret))
+        body, mac = cards._mac_ok(token, cards.resolve_card_keys(secret))
         if not body or mac is None:
             return None
         raw = cards._b64d(body)

@@ -32,6 +32,7 @@ import urllib.parse
 class Permission(Enum):
     READ_DECISIONS = "read_decisions"
     ANSWER_DECISIONS = "answer_decisions"
+    MANAGE_WRITES = "manage_writes"
     # List management is deliberately not granted by this ACL.
     MANAGE_LISTS = "manage_lists"
 
@@ -228,7 +229,9 @@ class DecisionAccess:
     issuer: str
     provider: str
     principals: Mapping[str, frozenset[str]] | None = None
+    write_managers: Mapping[str, frozenset[str]] | None = None
     _bindings: Mapping[str, frozenset[str]] = field(init=False, repr=False, compare=False)
+    _write_managers: Mapping[str, frozenset[str]] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self):
         if not _identifier(self.issuer) or not _identifier(self.provider):
@@ -243,6 +246,17 @@ class DecisionAccess:
                 norm = frozenset(str(m).strip().lower() for m in labels if str(m).strip())
                 bindings[subject] = norm
         object.__setattr__(self, "_bindings", MappingProxyType(bindings))
+        wm: dict[str, frozenset[str]] = {}
+        if self.write_managers is not None:
+            for subject, labels in self.write_managers.items():
+                if not _identifier(subject):
+                    raise ValueError("invalid write-manager account binding")
+                if isinstance(labels, (str, bytes)):
+                    raise ValueError("write_managers mailboxes must be an iterable of labels")
+                allowed = bindings.get(subject, _NO_MAILBOXES)
+                norm = frozenset(str(m).strip().lower() for m in labels if str(m).strip()) & allowed
+                wm[subject] = norm
+        object.__setattr__(self, "_write_managers", MappingProxyType(wm))
 
     @classmethod
     def from_instance(cls, inst, *, lookup=None, env: Mapping[str, str] | None = None) -> DecisionAccess:
@@ -251,8 +265,10 @@ class DecisionAccess:
         issuer, provider = provider_context_for_instance(inst)
         mode = inst.portal.auth_mode
         if not inst.portal.enabled or mode == "disabled":
-            return cls(issuer=issuer, provider=provider, principals={})
+            return cls(issuer=issuer, provider=provider, principals={}, write_managers={})
         bindings: dict[str, frozenset[str]] = {}
+        write_managers: dict[str, frozenset[str]] = {}
+        operator_labels = set(getattr(inst, "operator_labels", ()) or ())
         for cfg in inst.portal.principals.values():
             subject = ""
             if mode == "basic_session":
@@ -271,14 +287,30 @@ class DecisionAccess:
                 continue
             if subject in bindings:
                 raise ValueError("decision account bindings must be distinct")
-            bindings[subject] = frozenset(cfg.mailboxes)
-        return cls(issuer=issuer, provider=provider, principals=bindings)
+            mb_set = frozenset(cfg.mailboxes)
+            bindings[subject] = mb_set
+            # Write resume/ack ACL: explicit manage_writes wins; otherwise operators and
+            # local_single_user manage writes for their scoped mailboxes, while non-operator
+            # principals default strictly to their own mailbox (cfg.name == mailbox label).
+            # Delegated reviewers can pause (ANSWER_DECISIONS) but cannot resume/ack writes.
+            if getattr(cfg, "manage_writes", None) is not None:
+                write_managers[subject] = frozenset(cfg.manage_writes) & mb_set
+            elif mode == "local_single_user" or bool(mb_set & operator_labels):
+                write_managers[subject] = mb_set
+            else:
+                write_managers[subject] = frozenset({cfg.name}) & mb_set
+        return cls(issuer=issuer, provider=provider, principals=bindings, write_managers=write_managers)
 
     def mailboxes(self, principal: Principal | None, permission: Permission) -> frozenset[str]:
         """Return scope for a specific operation, or the empty scope on denial."""
         if not isinstance(principal, Principal) or (
             principal.issuer, principal.provider
         ) != (self.issuer, self.provider):
+            return _NO_MAILBOXES
+        if permission is Permission.MANAGE_WRITES:
+            for expected, boxes in self._write_managers.items():
+                if compare_digest(principal.subject, expected):
+                    return boxes
             return _NO_MAILBOXES
         if permission not in (Permission.READ_DECISIONS, Permission.ANSWER_DECISIONS):
             return _NO_MAILBOXES
@@ -490,6 +522,7 @@ class SessionAuthProvider(IdentityProvider):
         provider: str = "dokimasia-basic-session",
         login_hash_envs: Mapping[str, str],
         secret_resolver: Callable[[], bytes],
+        verify_secrets_resolver: Callable[[], tuple[bytes, ...]] | None = None,
         hash_lookup: Callable[[str], str],
         session_ttl_seconds: int = 43200,
         max_login_attempts: int = 10,
@@ -511,6 +544,7 @@ class SessionAuthProvider(IdentityProvider):
             normalized_map[login] = env_name
         self._login_hash_envs = MappingProxyType(normalized_map)
         self._secret_resolver = secret_resolver
+        self._verify_secrets_resolver = verify_secrets_resolver
         self._hash_lookup = hash_lookup
         self.session_ttl_seconds = int(session_ttl_seconds)
         self.max_login_attempts = int(max_login_attempts)
@@ -652,10 +686,14 @@ class SessionAuthProvider(IdentityProvider):
         if not pw_digest:
             return None
         try:
-            key = self._secret_resolver()
+            keys = (
+                self._verify_secrets_resolver()
+                if self._verify_secrets_resolver is not None
+                else (self._secret_resolver(),)
+            )
         except Exception:
             return None
-        if not compare_digest(digest, self._mac(key, subject, stamp, nonce, pw_digest)):
+        if not any(compare_digest(digest, self._mac(key, subject, stamp, nonce, pw_digest)) for key in keys):
             return None
         return Principal(self.issuer, self.provider, subject)
 
@@ -708,6 +746,7 @@ def identity_provider_from_instance(
     acl: DecisionAccess,
     *,
     secret_resolver: Callable[[], bytes] | None = None,
+    verify_secrets_resolver: Callable[[], tuple[bytes, ...]] | None = None,
     hash_lookup: Callable[[str], str] | None = None,
     secure: bool = True,
 ) -> IdentityProvider | None:
@@ -747,6 +786,7 @@ def identity_provider_from_instance(
             provider=acl.provider,
             login_hash_envs=login_hash_envs,
             secret_resolver=secret_resolver,
+            verify_secrets_resolver=verify_secrets_resolver,
             hash_lookup=hash_lookup,
             session_ttl_seconds=bs.session_ttl_seconds,
             max_login_attempts=bs.max_login_attempts,

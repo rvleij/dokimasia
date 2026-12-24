@@ -231,7 +231,7 @@ def _check_adopt_v1_preconditions(cur, baseline: dict) -> tuple[str, list[int]]:
     rows = [(int(r[0]), str(r[1]), str(r[2])) for r in cur.fetchall()]
     versions = [v for v, _, _ in rows]
 
-    if versions and versions[0] == 1 and all(v < 17 for v in versions):
+    if 1 in versions:
         existing_sha = dict((v, s) for v, _, s in rows).get(1)
         if existing_sha != baseline["sha256"]:
             raise RuntimeError(

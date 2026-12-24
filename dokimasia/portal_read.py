@@ -312,11 +312,36 @@ def _mailbox_action_status_rows(cur, scope: list[str]) -> list[dict]:
            ORDER BY mailbox''',
         (scope,),
     )
+    uncertain_by_mb: dict[str, list[dict]] = {}
+    if rows and _regclass_exists(cur, 'dokimasia.portal_uncertain_actions'):
+        u_rows = _safe_query(
+            cur,
+            '''SELECT action_id, mailbox, effective_action, created_at,
+                      receipt_status, receipt_reason, receipt_recorded_at
+               FROM dokimasia.portal_uncertain_actions
+               WHERE mailbox = ANY(%s)
+               ORDER BY action_id ASC''',
+            (scope,),
+        )
+        for ur in (u_rows or ()):
+            uncertain_by_mb.setdefault(str(ur['mailbox']), []).append(dict(ur))
     out = []
     for r in (rows or ()):
         d = dict(r)
-        toml_mode = _mailbox_toml_mode(str(d.get('mailbox') or ''))
+        mb_str = str(d.get('mailbox') or '')
+        toml_mode = _mailbox_toml_mode(mb_str)
         d['toml_mode'] = toml_mode
+        u_list = uncertain_by_mb.get(mb_str, [])
+        d['uncertain_actions'] = u_list
+        raw_ids = d.get('uncertain_action_ids')
+        if raw_ids is not None:
+            d['uncertain_action_ids'] = sorted(int(x) for x in raw_ids if x is not None)
+        elif u_list:
+            d['uncertain_action_ids'] = sorted(int(u['action_id']) for u in u_list)
+        elif d.get('latest_uncertain_action_id') is not None:
+            d['uncertain_action_ids'] = [int(d['latest_uncertain_action_id'])]
+        else:
+            d['uncertain_action_ids'] = []
         if bool(d.get('paused')) or int(d.get('uncertain_count') or 0) > 0:
             d['effective_mode'] = 'paused'
         elif toml_mode:
@@ -1485,6 +1510,7 @@ def execute_mailbox_write_pause(
     mailbox: str,
     command: str,
     actor: str,
+    expected_action_ids: list[int] | None = None,
 ) -> str:
     """Pause or resume automatic IMAP writes for a mailbox via SECURITY DEFINER RPC."""
     cmd = (command or '').strip().lower()
@@ -1492,14 +1518,24 @@ def execute_mailbox_write_pause(
         return 'invalid'
     if cmd == 'pause':
         paused, reason, ack = True, 'portal_manual_pause', False
+        exp_ids = None
     elif cmd == 'ack_resume':
         paused, reason, ack = False, 'portal_ack_resumed', True
+        if not expected_action_ids:
+            return 'uncertain_set_changed'
+        exp_ids = sorted({int(x) for x in expected_action_ids if int(x) > 0})
+        if not exp_ids:
+            return 'uncertain_set_changed'
     else:
         paused, reason, ack = False, 'portal_resumed', False
+        exp_ids = (
+            sorted({int(x) for x in expected_action_ids if int(x) > 0})
+            if expected_action_ids is not None else None
+        )
     with conn, conn.cursor() as cur:
         cur.execute(
-            'SELECT dokimasia.set_mailbox_write_pause(%s, %s, %s, %s, %s)',
-            (mailbox, paused, actor, reason, ack),
+            'SELECT dokimasia.set_mailbox_write_pause(%s, %s, %s, %s, %s, %s::bigint[])',
+            (mailbox, paused, actor, reason, ack, exp_ids),
         )
         row = cur.fetchone()
     payload = row[0] if row else None
@@ -1507,6 +1543,8 @@ def execute_mailbox_write_pause(
         status = str(payload.get('status') or '')
         if status == 'uncertain_pending':
             return 'blocked_uncertain'
+        if status == 'uncertain_set_changed':
+            return 'uncertain_set_changed'
         if status in ('paused', 'resumed', 'busy'):
             return status
     return 'invalid'
