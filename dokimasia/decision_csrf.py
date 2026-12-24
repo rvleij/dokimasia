@@ -61,13 +61,21 @@ def _extract_cookie(headers, cookie_name: str) -> str | None:
     return candidates[0]
 
 
+def _iter_keys(key):
+    if isinstance(key, (bytes, bytearray)):
+        return (bytes(key),)
+    return tuple(bytes(k) for k in key if k)
+
+
 def current(key, principal, headers, *, now=None, secure: bool = True):
     raw = _extract_cookie(headers, _cookie_name(secure))
     if raw is None:
         return None
     stamp, nonce, digest = raw.split('.')
     age = (time.time() if now is None else now) - int(stamp)
-    if 0 <= age < MAX_AGE and hmac.compare_digest(digest, _mac(key, principal, stamp, nonce)):
+    if 0 <= age < MAX_AGE and any(
+        hmac.compare_digest(digest, _mac(k, principal, stamp, nonce)) for k in _iter_keys(key)
+    ):
         return raw
     return None
 
@@ -100,6 +108,9 @@ def valid_login(key, headers, form_token, *, now=None, secure: bool = True):
         return False
     stamp, nonce, digest = raw.split('.')
     age = (time.time() if now is None else now) - int(stamp)
-    if not (0 <= age < LOGIN_MAX_AGE and hmac.compare_digest(digest, _login_mac(key, stamp, nonce))):
+    if not (
+        0 <= age < LOGIN_MAX_AGE
+        and any(hmac.compare_digest(digest, _login_mac(k, stamp, nonce)) for k in _iter_keys(key))
+    ):
         return False
     return bool(isinstance(form_token, str) and form_token.isascii() and hmac.compare_digest(raw, form_token))

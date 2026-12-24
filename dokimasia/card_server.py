@@ -95,7 +95,7 @@ SECURITY_HEADERS = (
     ("Referrer-Policy", "same-origin"),
     ("X-Robots-Tag", "noindex"),
     ("X-Content-Type-Options", "nosniff"),
-    ("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; "
+    ("Content-Security-Policy", "default-src 'none'; style-src 'self'; "
      "img-src 'self'; manifest-src 'self'; "
      "form-action 'self'; base-uri 'none'; frame-ancestors 'none'"),
 )
@@ -117,7 +117,8 @@ _PAGES = {
 _CONFIRM_BUTTON = "Ja, uitvoeren"
 
 # No remote assets, scripts or tracking. Same layout for both decision stages.
-_PAGE_CSS = '''<style>
+CARD_CSS_PATH = "/card.css"
+_CARD_CSS = '''\
 :root{color-scheme:light dark;font:17px/1.55 system-ui,sans-serif}
 body{margin:0;background:#edf2f7;color:#182637;padding:max(24px,env(safe-area-inset-top)) max(24px,env(safe-area-inset-right)) max(24px,env(safe-area-inset-bottom)) max(24px,env(safe-area-inset-left))}
 main{max-width:780px;margin:auto;background:white;border-radius:20px;padding:28px;
@@ -135,7 +136,8 @@ p,dd{overflow-wrap:anywhere}.muted{color:#526779}small{font-size:.9rem}
 main{background:#1b2835}section{border-color:#526779}.muted{color:#b6c7d8}
 input{background:#152030;color:#e9eff5;border-color:#435875}}
 @media(max-width:540px){body{padding:max(10px,env(safe-area-inset-top)) max(10px,env(safe-area-inset-right)) max(10px,env(safe-area-inset-bottom)) max(10px,env(safe-area-inset-left))}main{padding:18px}button{width:100%}}
-</style>'''
+'''
+_PAGE_CSS = f'<link rel="stylesheet" href="{CARD_CSS_PATH}">'
 _PAGE_STYLE = '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">\n' + _PAGE_CSS
 
 _INITIAL_CHOICES = (
@@ -414,7 +416,8 @@ def _configured_identity_provider(acl: DecisionAccess | None) -> IdentityProvide
         return identity_provider_from_instance(
             inst,
             acl,
-            secret_resolver=cards.resolve_secret,
+            secret_resolver=cards.resolve_portal_session_secret,
+            verify_secrets_resolver=cards.resolve_portal_session_keys,
             hash_lookup=_secret_lookup,
             secure=_portal_secure(),
         )
@@ -727,7 +730,7 @@ class CardHandler(BaseHTTPRequestHandler):
         if acl is None or not isinstance(provider, SessionAuthProvider):
             return self._respond(404, '')
         try:
-            key = cards.resolve_secret()
+            key = cards.resolve_portal_session_secret()
         except cards.CardError:
             return self._respond(503, self._page(i18n.t('decisions.tile.unavailable_note')))
         secure = provider.secure
@@ -755,11 +758,12 @@ class CardHandler(BaseHTTPRequestHandler):
         if len(pairs or []) != 3 or form.keys() != {'username', 'password', 'csrf'}:
             return self._respond(400, '')
         try:
-            key = cards.resolve_secret()
+            keys = cards.resolve_portal_session_keys()
+            key = keys[0]
         except cards.CardError:
             return self._respond(503, self._page(i18n.t('decisions.tile.unavailable_note')))
         secure = provider.secure
-        if not decision_csrf.valid_login(key, self.headers, form['csrf'], secure=secure):
+        if not decision_csrf.valid_login(keys, self.headers, form['csrf'], secure=secure):
             return self._respond(403, self._page(i18n.t('decisions.denied_title')))
         try:
             principal = provider.authenticate_credentials(
@@ -858,6 +862,17 @@ class CardHandler(BaseHTTPRequestHandler):
 
     def _dispatch_get(self):
         path, sep, query = self.path.partition('?')
+        if path in (decision_pages.PORTAL_CSS_PATH, CARD_CSS_PATH):
+            if sep:
+                self._respond(404, self._page(_page_label("invalid")))
+                return
+            css_body = decision_pages.STYLE if path == decision_pages.PORTAL_CSS_PATH else _CARD_CSS
+            return self._respond(
+                200,
+                css_body,
+                'text/css; charset=utf-8',
+                cache_control=portal_assets.STATIC_CACHE_CONTROL,
+            )
         static_asset = portal_assets.STATIC_ASSETS.get(path)
         if static_asset is not None:
             if sep:
@@ -1184,8 +1199,9 @@ class CardHandler(BaseHTTPRequestHandler):
 
         conn = None
         try:
-            key = cards.resolve_secret()
-            if not decision_csrf.valid(key, principal, self.headers, form['csrf'], secure=self._cookie_secure(provider)):
+            keys = cards.resolve_portal_session_keys()
+            key = keys[0]
+            if not decision_csrf.valid(keys, principal, self.headers, form['csrf'], secure=self._cookie_secure(provider)):
                 return self._respond(403, decision_pages.page(
                     i18n.t('decisions.denied_title'), f'<p>{i18n.t("decisions.denied_csrf")}</p>'))
             read_labels = acl.mailboxes(principal, Permission.READ_DECISIONS)
@@ -1234,7 +1250,8 @@ class CardHandler(BaseHTTPRequestHandler):
         return self._respond(303, '', headers=(('Location', loc),))
 
     WRITE_POLICY_NOTICES = frozenset({
-        'write_policy_paused', 'write_policy_resumed', 'write_policy_blocked_uncertain', 'write_policy_busy',
+        'write_policy_paused', 'write_policy_resumed', 'write_policy_blocked_uncertain',
+        'write_policy_uncertain_set_changed', 'write_policy_busy',
     })
 
     def _portal_write_policy(self, label: str):
@@ -1248,9 +1265,9 @@ class CardHandler(BaseHTTPRequestHandler):
         if not self._origin_ok(allow_missing=False):
             return self._respond(403, decision_pages.page(
                 i18n.t('decisions.denied_title'), f'<p>{i18n.t("decisions.denied_origin")}</p>'))
-        pairs = self._bounded_form(4)
+        pairs = self._bounded_form(5)
         form = dict(pairs or [])
-        allowed_fields = {'csrf', 'command', 'selected', 'return_to'}
+        allowed_fields = {'csrf', 'command', 'expected_action_ids', 'selected', 'return_to'}
         if (not pairs or len(pairs) != len(form)
                 or not {'csrf', 'command'}.issubset(form.keys())
                 or set(form.keys()) - allowed_fields):
@@ -1259,14 +1276,28 @@ class CardHandler(BaseHTTPRequestHandler):
         return_to = form.get('return_to', '').strip().lower()
         if cmd not in portal_read.WRITE_POLICY_COMMANDS or return_to not in {'', 'overview', 'leren', 'status'}:
             return self._respond(400, '')
+        raw_exp = form.get('expected_action_ids', '').strip()
+        expected_ids: list[int] | None = None
+        if cmd == 'ack_resume':
+            if raw_exp:
+                parts = [p.strip() for p in raw_exp.split(',')]
+                if len(parts) > 200 or any(not re.fullmatch(r'[1-9][0-9]{0,18}', p) for p in parts):
+                    return self._respond(400, '')
+                expected_ids = sorted({int(p) for p in parts})
+            else:
+                expected_ids = []
+        elif raw_exp:
+            return self._respond(400, '')
         conn = None
         try:
-            key = cards.resolve_secret()
-            if not decision_csrf.valid(key, principal, self.headers, form['csrf'], secure=self._cookie_secure(provider)):
+            keys = cards.resolve_portal_session_keys()
+            key = keys[0]
+            if not decision_csrf.valid(keys, principal, self.headers, form['csrf'], secure=self._cookie_secure(provider)):
                 return self._respond(403, decision_pages.page(
                     i18n.t('decisions.denied_title'), f'<p>{i18n.t("decisions.denied_csrf")}</p>'))
             read_labels = acl.mailboxes(principal, Permission.READ_DECISIONS)
-            if label not in read_labels or not acl.allows(principal, Permission.ANSWER_DECISIONS, label):
+            required_perm = Permission.ANSWER_DECISIONS if cmd == 'pause' else Permission.MANAGE_WRITES
+            if label not in read_labels or not acl.allows(principal, required_perm, label):
                 return self._respond(403, '')
             from . import instance as _instance
             try:
@@ -1278,7 +1309,7 @@ class CardHandler(BaseHTTPRequestHandler):
             actor = decisions.actor_for(principal, key)
             conn = self.server.store_factory()
             result = portal_read.execute_mailbox_write_pause(
-                conn, mailbox=mailbox, command=cmd, actor=actor,
+                conn, mailbox=mailbox, command=cmd, actor=actor, expected_action_ids=expected_ids,
             )
         except Exception:
             return self._respond(500, decision_pages.page(
@@ -1291,6 +1322,7 @@ class CardHandler(BaseHTTPRequestHandler):
             'paused': 'write_policy_paused',
             'resumed': 'write_policy_resumed',
             'blocked_uncertain': 'write_policy_blocked_uncertain',
+            'uncertain_set_changed': 'write_policy_uncertain_set_changed',
             'busy': 'write_policy_busy',
         }.get(result)
         if not notice_key:
@@ -1380,15 +1412,19 @@ class CardHandler(BaseHTTPRequestHandler):
                     status_headers = ()
                     status_csrf = ''
                     status_writable: set[str] = set()
+                    status_write_manageable: set[str] = set()
                     if self._portal_writable() and data.get('mailbox_action_status'):
                         writable_labels = acl.mailboxes(principal, Permission.ANSWER_DECISIONS)
-                        if writable_labels:
+                        manageable_labels = acl.mailboxes(principal, Permission.MANAGE_WRITES)
+                        if writable_labels or manageable_labels:
                             from . import instance as _instance
                             status_writable = {a.lower() for a in _instance.scope_addresses(writable_labels)}
+                            status_write_manageable = {a.lower() for a in _instance.scope_addresses(manageable_labels)}
                             try:
-                                key = cards.resolve_secret()
+                                keys = cards.resolve_portal_session_keys()
+                                key = keys[0]
                                 secure = self._cookie_secure(provider)
-                                status_csrf = decision_csrf.current(key, principal, self.headers, secure=secure)
+                                status_csrf = decision_csrf.current(keys, principal, self.headers, secure=secure)
                                 if not status_csrf:
                                     status_csrf = decision_csrf.issue(key, principal)
                                     status_headers = (('Set-Cookie', decision_csrf.cookie_header(status_csrf, secure=secure)),)
@@ -1398,7 +1434,9 @@ class CardHandler(BaseHTTPRequestHandler):
                         200,
                         portal_pages.status_dashboard(
                             data, labels, selected,
-                            writable_mailboxes=status_writable, csrf_token=status_csrf, notice=melding,
+                            writable_mailboxes=status_writable,
+                            write_manageable_mailboxes=status_write_manageable,
+                            csrf_token=status_csrf, notice=melding,
                         ),
                         headers=status_headers,
                     )
@@ -1444,14 +1482,18 @@ class CardHandler(BaseHTTPRequestHandler):
                     leren_headers = ()
                     csrf_token = None
                     writable_addrs: set[str] = set()
+                    write_manageable_addrs: set[str] = set()
                     if self._portal_writable():
                         writable_labels = acl.mailboxes(principal, Permission.ANSWER_DECISIONS)
-                        if writable_labels:
+                        manageable_labels = acl.mailboxes(principal, Permission.MANAGE_WRITES)
+                        if writable_labels or manageable_labels:
                             from . import instance as _instance
                             writable_addrs = {a.lower() for a in _instance.scope_addresses(writable_labels)}
-                            key = cards.resolve_secret()
+                            write_manageable_addrs = {a.lower() for a in _instance.scope_addresses(manageable_labels)}
+                            keys = cards.resolve_portal_session_keys()
+                            key = keys[0]
                             secure = self._cookie_secure(provider)
-                            csrf_token = decision_csrf.current(key, principal, self.headers, secure=secure)
+                            csrf_token = decision_csrf.current(keys, principal, self.headers, secure=secure)
                             if not csrf_token:
                                 csrf_token = decision_csrf.issue(key, principal)
                                 leren_headers = (('Set-Cookie', decision_csrf.cookie_header(csrf_token, secure=secure)),)
@@ -1460,7 +1502,9 @@ class CardHandler(BaseHTTPRequestHandler):
                         200,
                         portal_pages.learning(
                             data, labels, selected, query=q, kind=kind, page_num=int(number),
-                            writable_mailboxes=writable_addrs, csrf_token=csrf_token,
+                            writable_mailboxes=writable_addrs,
+                            write_manageable_mailboxes=write_manageable_addrs,
+                            csrf_token=csrf_token,
                             can_manage_catchup=can_manage_catchup, notice=melding,
                         ),
                         headers=leren_headers,
@@ -1493,9 +1537,10 @@ class CardHandler(BaseHTTPRequestHandler):
                     csrf_token = ''
                     resp_headers = ()
                     if writable:
-                        key = cards.resolve_secret()
+                        keys = cards.resolve_portal_session_keys()
+                        key = keys[0]
                         secure = self._cookie_secure(provider)
-                        csrf_token = decision_csrf.current(key, principal, self.headers, secure=secure)
+                        csrf_token = decision_csrf.current(keys, principal, self.headers, secure=secure)
                         if not csrf_token:
                             csrf_token = decision_csrf.issue(key, principal)
                             resp_headers = (('Set-Cookie', decision_csrf.cookie_header(csrf_token, secure=secure)),)
@@ -1571,26 +1616,32 @@ class CardHandler(BaseHTTPRequestHandler):
             if decision_id is None:
                 scoped = [selected] if selected else labels
                 try:
-                    key = cards.resolve_secret()
+                    keys = cards.resolve_portal_session_keys()
+                    key = keys[0]
                     actor = decisions.actor_for(principal, key)
                 except Exception:
+                    keys = ()
+                    key = None
                     actor = None
                 rows, recent, running, stats = decision_read.inbox(conn, scoped, actor=actor)
                 harness = stats.get('agent_harness') or {}
                 writable = frozenset()
+                write_manageable = frozenset()
                 if self._portal_writable() and (
                     (harness.get('sent_watch_dismissible') and harness.get('sent_watch_alerts'))
                     or harness.get('mailbox_action_status')
                 ):
                     writable = frozenset(portal_read._scope(
                         set(scoped) & acl.mailboxes(principal, Permission.ANSWER_DECISIONS)))
+                    write_manageable = frozenset(portal_read._scope(
+                        set(scoped) & acl.mailboxes(principal, Permission.MANAGE_WRITES)))
                 au_status = cluster_status.read_auto_update_status() if is_operator else None
                 can_manage_catchup = self._can_manage_catchup(acl, principal, labels)
                 csrf_token = ''
-                if actor and (can_manage_catchup or writable):
+                if actor and (can_manage_catchup or writable or write_manageable):
                     try:
                         secure = self._cookie_secure(provider)
-                        csrf_token = decision_csrf.current(key, principal, self.headers, secure=secure)
+                        csrf_token = decision_csrf.current(keys, principal, self.headers, secure=secure)
                         if not csrf_token:
                             csrf_token = decision_csrf.issue(key, principal)
                             headers = (('Set-Cookie', decision_csrf.cookie_header(csrf_token, secure=secure)),)
@@ -1601,6 +1652,7 @@ class CardHandler(BaseHTTPRequestHandler):
                     rows, recent, labels, selected, running, stats,
                     auto_update=au_status,
                     writable_mailboxes=writable,
+                    write_manageable_mailboxes=write_manageable,
                     can_manage_catchup=can_manage_catchup,
                     csrf_token=csrf_token,
                     notice=melding,
@@ -1648,7 +1700,8 @@ class CardHandler(BaseHTTPRequestHandler):
                     code = 410
                 elif may_answer and ((d['status'] == 'open' and d['source_current'] and d.get('review_ready'))
                                      or (d['status'] == 'answered' and 'restore_inbox' in d.get('choices', {}))):
-                    key = cards.resolve_secret()
+                    keys = cards.resolve_portal_session_keys()
+                    key = keys[0]
                     if (not d['choices'] or not d['choices'].keys() <= decisions.PORTAL_CHOICES
                             or (d.get('answer_contract') != decisions.review_feedback.REVIEW_V4
                                 and not d.get('profile_answer_context') and
@@ -1661,7 +1714,7 @@ class CardHandler(BaseHTTPRequestHandler):
                     if not all(re.fullmatch('[0-9a-f]{64}', b) for b in d['choice_bases'].values()):
                         raise ValueError('invalid decision basis')
                     secure = self._cookie_secure(provider)
-                    token = decision_csrf.current(key, principal, self.headers, secure=secure)
+                    token = decision_csrf.current(keys, principal, self.headers, secure=secure)
                     if not token:
                         token = decision_csrf.issue(key, principal)
                         headers = (('Set-Cookie', decision_csrf.cookie_header(token, secure=secure)),)
@@ -1705,8 +1758,9 @@ class CardHandler(BaseHTTPRequestHandler):
             return self._respond(400, decision_pages.unknown_choice(decision_id, {}))
         conn = None
         try:
-            key = cards.resolve_secret()
-            if not decision_csrf.valid(key, principal, self.headers, form['csrf'], secure=self._cookie_secure(provider)):
+            keys = cards.resolve_portal_session_keys()
+            key = keys[0]
+            if not decision_csrf.valid(keys, principal, self.headers, form['csrf'], secure=self._cookie_secure(provider)):
                 return self._respond(403, decision_pages.page(
                     i18n.t('decisions.denied_title'), f'<p>{i18n.t("decisions.denied_csrf")}</p>'))
             conn = self.server.store_factory()
@@ -1754,8 +1808,9 @@ class CardHandler(BaseHTTPRequestHandler):
             return self._respond(400, '')
         conn = None
         try:
-            key = cards.resolve_secret()
-            if not decision_csrf.valid(key, principal, self.headers, form['csrf'], secure=self._cookie_secure(provider)):
+            keys = cards.resolve_portal_session_keys()
+            key = keys[0]
+            if not decision_csrf.valid(keys, principal, self.headers, form['csrf'], secure=self._cookie_secure(provider)):
                 return self._respond(403, decision_pages.page(
                     i18n.t('decisions.denied_title'), f'<p>{i18n.t("decisions.denied_csrf")}</p>'))
             conn = self.server.store_factory()
@@ -1796,8 +1851,9 @@ class CardHandler(BaseHTTPRequestHandler):
             return self._respond(400, '')
         conn = None
         try:
-            key = cards.resolve_secret()
-            if not decision_csrf.valid(key, principal, self.headers, form['csrf'], secure=self._cookie_secure(provider)):
+            keys = cards.resolve_portal_session_keys()
+            key = keys[0]
+            if not decision_csrf.valid(keys, principal, self.headers, form['csrf'], secure=self._cookie_secure(provider)):
                 return self._respond(403, decision_pages.page(
                     i18n.t('decisions.denied_title'),
                     f'<p>{i18n.t("decisions.denied_csrf")}</p>',
@@ -1844,8 +1900,9 @@ class CardHandler(BaseHTTPRequestHandler):
         if not writable or (selected and selected not in writable):
             return self._respond(403, '')
         try:
-            key = cards.resolve_secret()
-            if not decision_csrf.valid(key, principal, self.headers, form['csrf'], secure=self._cookie_secure(provider)):
+            keys = cards.resolve_portal_session_keys()
+            key = keys[0]
+            if not decision_csrf.valid(keys, principal, self.headers, form['csrf'], secure=self._cookie_secure(provider)):
                 return self._respond(403, '')
             with contextlib.closing(self.server.store_factory()) as conn:
                 if not portal_read.dismiss_sent_watch_alert(
@@ -1867,9 +1924,7 @@ class CardHandler(BaseHTTPRequestHandler):
         provider, principal = self._authenticate(acl)
         if principal is None:
             return self._respond(401, '')
-        # Some webviews omit Origin or send literal null; principal-bound signed
-        # double-submit CSRF is still enforced below.
-        if not self._origin_ok(allow_missing=True):
+        if not self._origin_ok(allow_missing=False):
             return self._respond(403, decision_pages.page(
                 i18n.t('decisions.denied_title'), f'<p>{i18n.t("decisions.denied_origin")}</p>'))
         pairs = self._bounded_form(2)
@@ -1880,8 +1935,9 @@ class CardHandler(BaseHTTPRequestHandler):
             return self._respond(400, '')
         conn = None
         try:
-            key = cards.resolve_secret()
-            if not decision_csrf.valid(key, principal, self.headers, form['csrf'], secure=self._cookie_secure(provider)):
+            keys = cards.resolve_portal_session_keys()
+            key = keys[0]
+            if not decision_csrf.valid(keys, principal, self.headers, form['csrf'], secure=self._cookie_secure(provider)):
                 return self._respond(403, decision_pages.page(
                     i18n.t('decisions.denied_title'), f'<p>{i18n.t("decisions.denied_csrf")}</p>'))
             answer_labels = acl.mailboxes(principal, Permission.ANSWER_DECISIONS)
@@ -1929,7 +1985,7 @@ class CardHandler(BaseHTTPRequestHandler):
         provider, principal = self._authenticate(acl)
         if principal is None:
             return self._respond(401, '')
-        if not self._origin_ok(allow_missing=True):
+        if not self._origin_ok(allow_missing=False):
             return self._respond(403, decision_pages.page(
                 i18n.t('decisions.denied_title'), f'<p>{i18n.t("decisions.denied_origin")}</p>'))
         pairs = self._bounded_form(6)
@@ -1942,8 +1998,9 @@ class CardHandler(BaseHTTPRequestHandler):
             return self._respond(400, '')
         conn = None
         try:
-            key = cards.resolve_secret()
-            if not decision_csrf.valid(key, principal, self.headers, form['csrf'], secure=self._cookie_secure(provider)):
+            keys = cards.resolve_portal_session_keys()
+            key = keys[0]
+            if not decision_csrf.valid(keys, principal, self.headers, form['csrf'], secure=self._cookie_secure(provider)):
                 return self._respond(403, decision_pages.page(
                     i18n.t('decisions.denied_title'), f'<p>{i18n.t("decisions.denied_csrf")}</p>'))
             from . import instance as _instance

@@ -598,14 +598,28 @@ class Phase3PortalPgTests(DecisionFixture, unittest.TestCase):
         self.assertEqual(self.query("SELECT status FROM dokimasia.verified_iban_receipt WHERE receipt_id=%s", (rid_a,)), [("anchored",)])
         self.assertEqual(self.query("SELECT iban FROM dokimasia.payment_anchors WHERE mailbox=%s", (ALICE_MB,)), [(IBAN_A,)])
 
-        # 5b. Origin: null with valid signed CSRF still succeeds (webview fallback -> already_resolved)
-        st_null_ok, h_null_ok, _ = self._http(
+        # 5b. Origin: null and missing Origin are strictly rejected (403) even with valid signed CSRF
+        st_null_rej, _, _ = self._http(
             server, f"/iban-receipts/{rid_a}", uid="sub-alice-1", method="POST",
             body=urlencode({"action": "dismiss", "csrf": csrf_tok}),
             **{"Content-Type": "application/x-www-form-urlencoded", "Origin": "null", "Cookie": cookie_header},
         )
-        self.assertEqual(st_null_ok, 303)
-        self.assertEqual(h_null_ok.get("Location"), "/?weergave=onderzocht&tab=iban&melding=already_resolved")
+        self.assertEqual(st_null_rej, 403)
+        st_miss_rej, _, _ = self._http(
+            server, f"/iban-receipts/{rid_a}", uid="sub-alice-1", method="POST",
+            body=urlencode({"action": "dismiss", "csrf": csrf_tok}),
+            **{"Content-Type": "application/x-www-form-urlencoded", "Cookie": cookie_header},
+        )
+        self.assertEqual(st_miss_rej, 403)
+
+        # 5c. Repeating action with valid Origin returns already_resolved
+        st_dup, h_dup, _ = self._http(
+            server, f"/iban-receipts/{rid_a}", uid="sub-alice-1", method="POST",
+            body=urlencode({"action": "dismiss", "csrf": csrf_tok}),
+            **{"Content-Type": "application/x-www-form-urlencoded", "Origin": PORTAL_ORIGIN, "Cookie": cookie_header},
+        )
+        self.assertEqual(st_dup, 303)
+        self.assertEqual(h_dup.get("Location"), "/?weergave=onderzocht&tab=iban&melding=already_resolved")
 
         # Following the redirect shows confirmation banner
         st_after, _, body_after = self._http(server, "/?weergave=onderzocht&tab=iban&melding=anchored", uid="sub-alice-1")

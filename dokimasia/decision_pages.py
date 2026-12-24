@@ -34,7 +34,10 @@ WHY = {'mail': 'Dokimasia heeft deze mail gemarkeerd voor je beoordeling.',
        'research': 'Het onderzoek is klaar en wacht op jouw oordeel.'}
 
 
-STYLE = '''<style>
+PORTAL_CSS_PATH = '/portal.css'
+STYLE_LINK = f'<link rel="stylesheet" href="{PORTAL_CSS_PATH}">'
+
+STYLE = '''\
 :root{color-scheme:light dark;--bg:#f5f7fb;--surface:#ffffff;--surface-2:#f8fafd;--border:#d4dde8;--border-strong:#aebcd0;--text:#162234;--muted:#4d5f78;--accent:#165293;--accent-hover:#0f3e73;--accent-soft:#e8f1fc;--ok-bg:#e3f5ea;--ok-fg:#12562f;--warn-bg:#fff4d6;--warn-fg:#7c4d00;--risk-bg:#fde8e8;--risk-fg:#961a1a;--info-bg:#e7f0fb;--info-fg:#144985;--shadow:0 1px 3px #0f1b2d0d,0 4px 14px #0f1b2d08}
 @media(prefers-color-scheme:dark){:root{--bg:#0e1520;--surface:#152030;--surface-2:#1b283b;--border:#2b3b52;--border-strong:#435875;--text:#eaf0f8;--muted:#9fb0c7;--accent:#5ca3f0;--accent-hover:#7bb6f5;--accent-soft:#19304d;--ok-bg:#143625;--ok-fg:#8be3ae;--warn-bg:#3b2d0e;--warn-fg:#f6cb6a;--risk-bg:#3f181c;--risk-fg:#f79a9a;--info-bg:#162f4d;--info-fg:#8fc2ff;--shadow:0 2px 10px #00000040}}
 *{box-sizing:border-box}
@@ -257,11 +260,35 @@ a.badge-link:hover{filter:brightness(.94);text-decoration:underline}
 #investigations details>summary .row{flex:1 1 auto;min-width:0;padding:.6rem 0}
 .flag-filter-reset{display:inline-flex;align-items:center;min-height:40px;padding:.25rem .45rem;font-size:.88rem;font-weight:600;color:var(--muted);text-decoration:none}
 .flag-filter-reset:hover{color:var(--accent);text-decoration:underline}
+progress.bar-meter{-webkit-appearance:none;appearance:none;display:block;width:100%;height:.55rem;min-width:4rem;border-radius:999px;background:var(--surface-2);border:1px solid var(--border);overflow:hidden}
+progress.bar-meter::-webkit-progress-bar{background:var(--surface-2);border-radius:999px}
+progress.bar-meter::-webkit-progress-value{background:var(--accent);border-radius:999px}
+progress.bar-meter::-moz-progress-bar{background:var(--accent);border-radius:999px}
+progress.bar-meter.ok::-webkit-progress-value,progress.bar-meter.ok::-moz-progress-bar{background:#1e8e4f}
+progress.bar-meter.warn::-webkit-progress-value,progress.bar-meter.warn::-moz-progress-bar{background:#d97706}
+progress.bar-meter.risk::-webkit-progress-value,progress.bar-meter.risk::-moz-progress-bar{background:#c82829}
+progress.bar-meter.info::-webkit-progress-value,progress.bar-meter.info::-moz-progress-bar{background:var(--accent)}
+progress.catchup-bar{-webkit-appearance:none;appearance:none;display:block;width:100%;height:.55rem;background:var(--surface-2);border:1px solid var(--border);border-radius:999px;overflow:hidden;margin:.35rem 0}
+progress.catchup-bar::-webkit-progress-bar{background:var(--surface-2);border-radius:999px}
+progress.catchup-bar::-webkit-progress-value{background:var(--accent);border-radius:999px}
+progress.catchup-bar::-moz-progress-bar{background:var(--accent);border-radius:999px}
+.write-policy-uncertain{margin:.25rem 0 0;font-size:.84rem;color:var(--muted)}
+.flex-link{text-decoration:none;flex:1 1 16rem;min-width:0}
+.chip-row{display:flex;flex-wrap:wrap;gap:.4rem .75rem;align-items:center}
+.chip-row-sm{display:flex;flex-wrap:wrap;gap:.35rem .65rem;align-items:center;margin-top:.65rem}
+.col-bar-45{width:45%}
+.col-bar-42{width:42%}
+.col-bar-40{width:40%}
+.col-bar-32{width:32%}
+.mt-sm{margin-top:.5rem}
+.mt-md{margin-top:.6rem}
+.compact-list{margin:.35rem 0 0 1.1rem}
+.metric-badge{font-size:1.1rem;padding:.35rem 0}
 @media(pointer:coarse){.tabs a,nav.mail-filter a,.sub-tabs a,.pill-group a,.jump-nav a,.lang-switch a,.btn-sm,.tap,.filter-bar button,.filters button,.filter-bar select,.filter-bar input[type=search],.checks,.flag-filter-reset,.dialog-actions button{min-height:44px}.lang-switch a{padding:.15rem .55rem}}
 @media(max-width:54rem){html{scroll-padding-top:calc(6.5rem + env(safe-area-inset-top))}[id]{scroll-margin-top:calc(6.5rem + env(safe-area-inset-top))}.nav-bar{gap:.45rem .75rem}.tabs{order:3;flex:1 0 100%;flex-wrap:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none;scroll-snap-type:x proximity;padding:.1rem .25rem;margin:0 -.25rem}.tabs::-webkit-scrollbar{display:none}.tabs a{flex:0 0 auto;white-space:nowrap;scroll-snap-align:start}.filter-bar input[type=search],.filter-bar select,.filters select{font-size:16px}.dashboard-grid,.two-col{grid-template-columns:minmax(0,1fr)}.status-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.measured-list,.rel-list{grid-template-columns:minmax(0,1fr)}.nav-divider{display:none}}
 @media(max-width:36rem){.checks-grid,.norm-stats{grid-template-columns:minmax(0,1fr)}table{font-size:.86rem}th,td{padding:.42rem .45rem}}
 @media(max-width:28rem){.nav-bar{gap:.35rem .45rem}.brand{font-size:.96rem;gap:.35rem}.status-tile{padding:.75rem}.row bdi{flex-basis:100%}}
-</style>'''
+'''
 TIMEZONE = ZoneInfo('Europe/Amsterdam')
 CONFIRM_SCRIPT_PATH = '/decisions/confirm-choice.js'
 CONFIRM_SCRIPT = Path(__file__).with_name('decision-confirm.js').read_text(encoding='utf-8')
@@ -290,7 +317,7 @@ def page(title, content, *, confirm_script=False, diagnostics_script=False, wide
     footer = f'<footer class="portal-footer"><span>{footer_lbl}</span>{footer_right}</footer>'
     return (f'<!doctype html><html lang="{lang}"><head><meta charset="utf-8">'
             f'{portal_assets.APP_HEAD_META}'
-            f'<title>{escape(title)} — Dokimasia</title>{STYLE}{script}</head><body>'
+            f'<title>{escape(title)} — Dokimasia</title>{STYLE_LINK}{script}</head><body>'
             f'{_navigation(selected, active_tab=tab, trail=trail, show_status=status_visible)}<main{main_class}>'
             f'<h1>{escape(title)}</h1>{content}</main>{footer}'
             + (f'<script>{diagnostics_pages.COPY_SCRIPT}</script>' if diagnostics_script else '')
@@ -531,8 +558,38 @@ def _trend(days):
             + ''.join(values) + '</tbody></table></details>')
 
 
-def _activity(activity, complete, *, action_status=None, labels=(), selected='',
-              writable_mailboxes=frozenset(), csrf_token=''):
+def _uncertain_action_ids(row: dict) -> list[int]:
+    raw = row.get('uncertain_action_ids')
+    if raw:
+        return sorted({int(x) for x in raw if x is not None and int(x) > 0})
+    actions = row.get('uncertain_actions') or ()
+    if actions:
+        return sorted({int(a['action_id']) for a in actions if a.get('action_id') is not None})
+    latest = row.get('latest_uncertain_action_id')
+    if latest is not None and int(latest) > 0:
+        return [int(latest)]
+    return []
+
+
+def _format_uncertain_items(row: dict) -> str:
+    actions = row.get('uncertain_actions') or ()
+    if actions:
+        parts = []
+        for a in actions[:10]:
+            aid = int(a['action_id'])
+            eff = str(a.get('effective_action') or '').strip()
+            rsn = str(a.get('receipt_reason') or '').strip()
+            meta = ': '.join(x for x in (eff, rsn) if x)
+            parts.append(f'#{aid} ({meta})' if meta else f'#{aid}')
+        if len(actions) > 10:
+            parts.append(f'+{len(actions) - 10}')
+        return ', '.join(parts)
+    ids = _uncertain_action_ids(row)
+    return ', '.join(f'#{i}' for i in ids[:10]) + (f', +{len(ids) - 10}' if len(ids) > 10 else '')
+
+
+def _activity(activity, complete, *, action_status=(), labels=(), selected='',
+              writable_mailboxes=frozenset(), write_manageable_mailboxes=None, csrf_token=''):
     from . import i18n
     event_names = {
         'warning': i18n.t('decisions.activity.warning'),
@@ -554,7 +611,9 @@ def _activity(activity, complete, *, action_status=None, labels=(), selected='',
         wp_html = (
             write_policy_controls(
                 wp, labels, selected,
-                writable_mailboxes=writable_mailboxes, csrf_token=csrf_token,
+                writable_mailboxes=writable_mailboxes,
+                write_manageable_mailboxes=write_manageable_mailboxes,
+                csrf_token=csrf_token,
             )
             if wp is not None else ''
         )
@@ -590,6 +649,7 @@ def write_policy_controls(
     selected: str = '',
     *,
     writable_mailboxes=frozenset(),
+    write_manageable_mailboxes=None,
     csrf_token: str = '',
     return_to: str = '',
 ) -> str:
@@ -604,27 +664,46 @@ def write_policy_controls(
     mb_label = mailbox_route_label(mailbox, labels)
     btn_html = ''
     writable_norm = {str(x).lower() for x in (writable_mailboxes or ())}
-    if csrf_token and mb_label and mailbox.lower() in writable_norm:
+    manageable_src = writable_mailboxes if write_manageable_mailboxes is None else write_manageable_mailboxes
+    manageable_norm = {str(x).lower() for x in (manageable_src or ())}
+    if csrf_token and mb_label:
         if paused or uncertain_n > 0:
-            cmd = 'ack_resume' if uncertain_n > 0 else 'resume'
-            btn_lbl = i18n.t(
-                'portal.write_policy.btn_ack_resume' if uncertain_n > 0
-                else 'portal.write_policy.btn_resume'
-            )
-        else:
+            if mailbox.lower() in manageable_norm:
+                cmd = 'ack_resume' if uncertain_n > 0 else 'resume'
+                btn_lbl = i18n.t(
+                    'portal.write_policy.btn_ack_resume' if uncertain_n > 0
+                    else 'portal.write_policy.btn_resume'
+                )
+                exp_ids = ','.join(str(i) for i in _uncertain_action_ids(wp))
+                exp_input = (
+                    f'<input type="hidden" name="expected_action_ids" value="{escape(exp_ids)}">'
+                    if uncertain_n > 0 and exp_ids else ''
+                )
+                sel_input = f'<input type="hidden" name="selected" value="{escape(selected)}">' if selected else ''
+                ret_input = f'<input type="hidden" name="return_to" value="{escape(return_to)}">' if return_to else ''
+                btn_html = (
+                    f'<form method="post" action="/mailbox/{quote(mb_label, safe="")}/write-policy" '
+                    f'class="inline-form">'
+                    f'<input type="hidden" name="csrf" value="{escape(csrf_token)}">'
+                    f'<input type="hidden" name="command" value="{cmd}">'
+                    f'{exp_input}{sel_input}{ret_input}'
+                    f'<button type="submit" class="tap">{escape(btn_lbl)}</button>'
+                    f'</form>'
+                )
+        elif mailbox.lower() in writable_norm:
             cmd = 'pause'
             btn_lbl = i18n.t('portal.write_policy.btn_pause')
-        sel_input = f'<input type="hidden" name="selected" value="{escape(selected)}">' if selected else ''
-        ret_input = f'<input type="hidden" name="return_to" value="{escape(return_to)}">' if return_to else ''
-        btn_html = (
-            f'<form method="post" action="/mailbox/{quote(mb_label, safe="")}/write-policy" '
-            f'class="inline-form">'
-            f'<input type="hidden" name="csrf" value="{escape(csrf_token)}">'
-            f'<input type="hidden" name="command" value="{cmd}">'
-            f'{sel_input}{ret_input}'
-            f'<button type="submit" class="tap">{escape(btn_lbl)}</button>'
-            f'</form>'
-        )
+            sel_input = f'<input type="hidden" name="selected" value="{escape(selected)}">' if selected else ''
+            ret_input = f'<input type="hidden" name="return_to" value="{escape(return_to)}">' if return_to else ''
+            btn_html = (
+                f'<form method="post" action="/mailbox/{quote(mb_label, safe="")}/write-policy" '
+                f'class="inline-form">'
+                f'<input type="hidden" name="csrf" value="{escape(csrf_token)}">'
+                f'<input type="hidden" name="command" value="{cmd}">'
+                f'{sel_input}{ret_input}'
+                f'<button type="submit" class="tap">{escape(btn_lbl)}</button>'
+                f'</form>'
+            )
     return f'<div class="write-policy-controls">{pill}{btn_html}</div>'
 
 
@@ -720,6 +799,7 @@ _WRITE_POLICY_OVERVIEW_NOTICES = frozenset({
     'write_policy_paused',
     'write_policy_resumed',
     'write_policy_blocked_uncertain',
+    'write_policy_uncertain_set_changed',
     'write_policy_busy',
 })
 
@@ -748,6 +828,7 @@ def _write_policy_banner(
     selected,
     *,
     writable_mailboxes,
+    write_manageable_mailboxes=None,
     csrf_token: str,
     return_to: str = '',
 ) -> str:
@@ -756,7 +837,8 @@ def _write_policy_banner(
     rows = harness.get('mailbox_action_status') or []
     if not rows:
         return ''
-    writable_norm = {str(x).lower() for x in (writable_mailboxes or ())}
+    manageable_src = writable_mailboxes if write_manageable_mailboxes is None else write_manageable_mailboxes
+    manageable_norm = {str(x).lower() for x in (manageable_src or ())}
     items = []
     for row in rows:
         mb = str(row.get('mailbox') or '')
@@ -768,15 +850,26 @@ def _write_policy_banner(
         display_mb = mb_label.capitalize() if mb_label else mb
         reason = str(row.get('policy_reason') or row.get('latest_uncertain_reason') or 'safety_hold')
         note = i18n.t('portal.write_policy.paused_note', mailbox=display_mb, reason=reason)
-        unc_line = (
-            f'<p class="muted">{escape(i18n.t("portal.write_policy.uncertain_note", n=uncertain_n))}</p>'
-            if uncertain_n > 0 else ''
-        )
+        unc_line = ''
+        if uncertain_n > 0:
+            unc_line = f'<p class="muted">{escape(i18n.t("portal.write_policy.uncertain_note", n=uncertain_n))}</p>'
+            unc_items_txt = _format_uncertain_items(row)
+            if unc_items_txt:
+                unc_line += (
+                    f'<p class="write-policy-uncertain">'
+                    f'{escape(i18n.t("portal.write_policy.uncertain_list_label", items=unc_items_txt))}'
+                    f'</p>'
+                )
         form_html = ''
-        if csrf_token and mb_label and mb.lower() in writable_norm:
+        if csrf_token and mb_label and mb.lower() in manageable_norm:
             cmd = 'ack_resume' if uncertain_n > 0 else 'resume'
             btn_lbl = i18n.t(
                 'portal.write_policy.btn_ack_resume' if uncertain_n > 0 else 'portal.write_policy.btn_resume'
+            )
+            exp_ids = ','.join(str(i) for i in _uncertain_action_ids(row))
+            exp_input = (
+                f'<input type="hidden" name="expected_action_ids" value="{escape(exp_ids)}">'
+                if uncertain_n > 0 and exp_ids else ''
             )
             sel_input = f'<input type="hidden" name="selected" value="{escape(selected)}">' if selected else ''
             ret_input = f'<input type="hidden" name="return_to" value="{escape(return_to)}">' if return_to else ''
@@ -785,7 +878,7 @@ def _write_policy_banner(
                 f'class="inline-form">'
                 f'<input type="hidden" name="csrf" value="{escape(csrf_token)}">'
                 f'<input type="hidden" name="command" value="{cmd}">'
-                f'{sel_input}{ret_input}'
+                f'{exp_input}{sel_input}{ret_input}'
                 f'<button type="submit" class="tap primary">{escape(btn_lbl)}</button>'
                 f'</form>'
             )
@@ -847,7 +940,7 @@ def render_catchup_card(
         )
         body_parts.append(
             f'<div class="catchup-progress">'
-            f'<div class="catchup-bar" aria-hidden="true"><div class="catchup-bar-fill" style="width:{pct}%"></div></div>'
+            f'<progress class="catchup-bar" max="100" value="{pct}" aria-hidden="true"></progress>'
             f'<p class="muted">{escape(prog_text)}</p>'
             f'</div>'
         )
@@ -1068,7 +1161,8 @@ def _auto_update_callout(auto_update, selected):
 
 
 def inbox(rows, recent, labels, selected, running, stats, *, auto_update=None,
-          writable_mailboxes=frozenset(), can_manage_catchup: bool = False, csrf_token: str = '', notice: str = ''):
+          writable_mailboxes=frozenset(), write_manageable_mailboxes=None,
+          can_manage_catchup: bool = False, csrf_token: str = '', notice: str = ''):
     from . import i18n
     content = []
     if len(labels) > 1:
@@ -1083,7 +1177,10 @@ def inbox(rows, recent, labels, selected, running, stats, *, auto_update=None,
     if fl_banner:
         content.append(fl_banner)
     wp_banner = _write_policy_banner(
-        harness, labels, selected, writable_mailboxes=writable_mailboxes, csrf_token=csrf_token,
+        harness, labels, selected,
+        writable_mailboxes=writable_mailboxes,
+        write_manageable_mailboxes=write_manageable_mailboxes,
+        csrf_token=csrf_token,
     )
     if wp_banner:
         content.append(wp_banner)
@@ -1126,7 +1223,9 @@ def inbox(rows, recent, labels, selected, running, stats, *, auto_update=None,
         stats['activity'], days is not None,
         action_status=harness.get('mailbox_action_status') or (),
         labels=labels, selected=selected,
-        writable_mailboxes=writable_mailboxes, csrf_token=csrf_token,
+        writable_mailboxes=writable_mailboxes,
+        write_manageable_mailboxes=write_manageable_mailboxes,
+        csrf_token=csrf_token,
     )
     content.extend(['<div class="status-grid">', *tiles, '</div>', au_callout, callout, '<div class="dashboard-grid"><div>',
                     _section('pending', escape(i18n.t('decisions.section.pending')), pending),

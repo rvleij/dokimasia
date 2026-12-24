@@ -77,7 +77,7 @@ _FORWARD_AUTH_KEYS = frozenset({
 })
 _TAILSCALE_AUTH_KEYS = frozenset({"trusted_proxy_ips", "login_header"})
 _BASIC_SESSION_KEYS = frozenset({"session_ttl_seconds", "max_login_attempts", "lockout_window_seconds"})
-_PRINCIPAL_KEYS = frozenset({"mailboxes", "subject_env", "login", "password_hash_env"})
+_PRINCIPAL_KEYS = frozenset({"mailboxes", "manage_writes", "subject_env", "login", "password_hash_env"})
 _NOTIFICATIONS_KEYS = frozenset({
     "backend", "push_min_severity", "recipients",
     "digest_recipients", "weekly_calibration_recipients",
@@ -451,6 +451,7 @@ class PortalPrincipalCfg:
     subject_env: str = ""
     login: str = ""
     password_hash_env: str = ""
+    manage_writes: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "name", _norm_label(self.name, "portal.principals"))
@@ -459,6 +460,22 @@ class PortalPrincipalCfg:
         labels = tuple(dict.fromkeys(_norm_label(m, f"portal.principals.{self.name}.mailboxes")
                                      for m in self.mailboxes))
         object.__setattr__(self, "mailboxes", labels)
+        if self.manage_writes is not None:
+            if isinstance(self.manage_writes, (str, bytes)):
+                raise ValueError(
+                    f"portal.principals.{self.name}.manage_writes must be a sequence of strings"
+                )
+            mw_labels = tuple(dict.fromkeys(
+                _norm_label(m, f"portal.principals.{self.name}.manage_writes")
+                for m in self.manage_writes
+            ))
+            extra = set(mw_labels) - set(labels)
+            if extra:
+                raise ValueError(
+                    f"portal.principals.{self.name}.manage_writes contains mailbox(es) not in mailboxes: "
+                    f"{sorted(extra)}"
+                )
+            object.__setattr__(self, "manage_writes", mw_labels)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1035,12 +1052,17 @@ def load_instance(path: os.PathLike[str] | str) -> InstanceConfig:
             raise ValueError(f"[portal.principals.{name}] must be a TOML table")
         p_name = f"portal.principals.{name}"
         _reject_unknown_keys(psec, _PRINCIPAL_KEYS, p_name)
+        manage_writes = (
+            _expect_str_list(psec, "manage_writes", p_name)
+            if "manage_writes" in psec else None
+        )
         principals[name] = PortalPrincipalCfg(
             name=name,
             mailboxes=_expect_str_list(psec, "mailboxes", p_name),
             subject_env=_expect_str(psec, "subject_env", p_name, ""),
             login=_expect_str(psec, "login", p_name, ""),
             password_hash_env=_expect_str(psec, "password_hash_env", p_name, ""),
+            manage_writes=manage_writes,
         )
     portal = PortalCfg(
         enabled=_expect_bool(portal_raw, "enabled", "portal", False),

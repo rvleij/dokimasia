@@ -333,7 +333,7 @@ mailboxes = ["alice"]
                 self.assertIn(csrf_exp, body_c)
                 self.assertEqual(st_n, 403)
                 self.assertIn(title_exp, body_n)
-                self.assertIn(csrf_exp, body_n)
+                self.assertIn(origin_exp, body_n)
 
             # Authenticated GET /__p0/scope and GET / succeed with session cookie
             st, _, body = req("GET", "/__p0/scope", headers={"Cookie": f"dokimasia-session={session_tok}"})

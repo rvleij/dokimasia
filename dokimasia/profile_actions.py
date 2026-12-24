@@ -1391,6 +1391,21 @@ def drain(dsn, cfg, box, *, limit=30):
     box.select('INBOX', readonly=False)
 
 
+def _parse_action_ids_csv(raw: str | None) -> list[int]:
+    if raw is None:
+        return []
+    text = str(raw).strip()
+    if not text:
+        return []
+    out: list[int] = []
+    for part in text.split(','):
+        tok = part.strip()
+        if not tok or not re.fullmatch(r'[1-9][0-9]{0,18}', tok):
+            raise ValueError(f'invalid action_id: {tok!r}')
+        out.append(int(tok))
+    return sorted(set(out))
+
+
 def _cli(argv: list[str] | None = None) -> int:
     import argparse
     from .baseline import resolve_dsn
@@ -1409,7 +1424,25 @@ def _cli(argv: list[str] | None = None) -> int:
     p_resume.add_argument('--actor', default='operator:cli')
     p_resume.add_argument('--ack-uncertain', action='store_true',
                           help='Acknowledge unresolved uncertain outbox receipts before resuming')
+    p_resume.add_argument('--action-ids', default=None,
+                          help='Comma-separated uncertain action IDs reviewed by operator (required with --ack-uncertain)')
     args = ap.parse_args(argv)
+    expected_ids: list[int] | None = None
+    if args.cmd == 'resume':
+        if args.ack_uncertain:
+            if args.action_ids is None or not str(args.action_ids).strip():
+                raise SystemExit('--action-ids is required with --ack-uncertain (run `status` to inspect exact IDs)')
+            try:
+                expected_ids = _parse_action_ids_csv(args.action_ids)
+            except ValueError as exc:
+                raise SystemExit(str(exc)) from exc
+            if not expected_ids:
+                raise SystemExit('--action-ids must contain at least one positive action ID')
+        elif args.action_ids is not None:
+            try:
+                expected_ids = _parse_action_ids_csv(args.action_ids)
+            except ValueError as exc:
+                raise SystemExit(str(exc)) from exc
     dsn = resolve_dsn()
     if not dsn:
         raise SystemExit('PostgreSQL DSN not configured')
@@ -1421,16 +1454,32 @@ def _cli(argv: list[str] | None = None) -> int:
                     cur.execute('SELECT * FROM dokimasia.mailbox_action_status WHERE mailbox=%s', (args.mailbox,))
                 else:
                     cur.execute('SELECT * FROM dokimasia.mailbox_action_status ORDER BY mailbox')
-                print(json.dumps([dict(r) for r in cur.fetchall()], indent=2, default=str))
+                rows = [dict(r) for r in cur.fetchall()]
+                cur.execute("SELECT to_regclass('dokimasia.portal_uncertain_actions') IS NOT NULL AS ok")
+                if cur.fetchone()['ok'] and rows:
+                    mbs = [r['mailbox'] for r in rows]
+                    cur.execute(
+                        'SELECT * FROM dokimasia.portal_uncertain_actions WHERE mailbox = ANY(%s) ORDER BY action_id ASC',
+                        (mbs,),
+                    )
+                    by_mb: dict[str, list[dict]] = {}
+                    for u in cur.fetchall():
+                        by_mb.setdefault(str(u['mailbox']), []).append(dict(u))
+                    for r in rows:
+                        u_list = by_mb.get(str(r['mailbox']), [])
+                        r['uncertain_actions'] = u_list
+                        r['uncertain_action_ids'] = [int(u['action_id']) for u in u_list]
+                print(json.dumps(rows, indent=2, default=str))
                 return 0
             cur.execute(
-                'SELECT dokimasia.set_mailbox_write_pause(%s, %s, %s, %s, %s) AS result',
+                'SELECT dokimasia.set_mailbox_write_pause(%s, %s, %s, %s, %s, %s::bigint[]) AS result',
                 (
                     args.mailbox,
                     args.cmd == 'pause',
                     args.actor,
                     args.reason,
                     bool(getattr(args, 'ack_uncertain', False)),
+                    expected_ids,
                 ),
             )
             res = dict(cur.fetchone()['result'])

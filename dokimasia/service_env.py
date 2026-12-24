@@ -107,11 +107,16 @@ def validate_rendered(config: Path, rendered: dict) -> None:
         raise ValueError("no Compose services")
     mappings = projections(config)
     mailbox = (mappings["dokimasia"] - mappings["watchdog"] - _OWNER) | DEFAULT_MAILBOX_KEYS
-    portal = mappings["portal"] | {"DOKIMASIA_PORTAL_PW_ADMIN", "DOKIMASIA_PORTAL_SUBJECT_ADMIN"}
+    portal = mappings["portal"] | {
+        "DOKIMASIA_PORTAL_PW_ADMIN",
+        "DOKIMASIA_PORTAL_SUBJECT_ADMIN",
+        "DOKIMASIA_PORTAL_SESSION_SECRET",
+        "DOKIMASIA_PORTAL_SESSION_SECRET_PREV",
+    }
     prohibited = {
         "portal": mailbox | _OWNER | mappings["watchdog"],
-        "migrate": mailbox | portal | {"DOKIMASIA_CARD_SECRET"},
-        "postgres": mailbox | portal | {"DOKIMASIA_CARD_SECRET", "PGPASSWORD", "DOKIMASIA_DSN"},
+        "migrate": mailbox | portal | {"DOKIMASIA_CARD_SECRET", "DOKIMASIA_CARD_SECRET_PREV"},
+        "postgres": mailbox | portal | {"DOKIMASIA_CARD_SECRET", "DOKIMASIA_CARD_SECRET_PREV", "PGPASSWORD", "DOKIMASIA_DSN"},
         "ops": portal,
         "dokimasia": portal,
         "watchdog": mailbox | portal,

@@ -576,9 +576,23 @@ class UnifiedModePgTests(DecisionFixture, unittest.TestCase):
                     self.assertEqual(st_blk, 303)
                     self.assertIn("melding=write_policy_blocked_uncertain", hdrs_blk.get("Location", ""))
 
-                    st_ack, hdrs_ack, _ = req(
+                    # Blind ack_resume without expected_action_ids is rejected with uncertain_set_changed
+                    st_blind, hdrs_blind, _ = req(
                         "POST", "/mailbox/bob/write-policy",
                         body=urlencode({"csrf": csrf, "command": "ack_resume"}),
+                        headers={"Content-Type": "application/x-www-form-urlencoded", "Cookie": cookie, "Origin": PORTAL_ORIGIN},
+                    )
+                    self.assertEqual(st_blind, 303)
+                    self.assertIn("melding=write_policy_uncertain_set_changed", hdrs_blind.get("Location", ""))
+
+                    # Rendered overview includes the exact expected_action_ids for Bob
+                    st_ov_u, _, html_ov_u = req("GET", "/", headers={"Cookie": cookie})
+                    self.assertEqual(st_ov_u, 200)
+                    self.assertIn(f'name="expected_action_ids" value="{aid}"', html_ov_u)
+
+                    st_ack, hdrs_ack, _ = req(
+                        "POST", "/mailbox/bob/write-policy",
+                        body=urlencode({"csrf": csrf, "command": "ack_resume", "expected_action_ids": str(aid)}),
                         headers={"Content-Type": "application/x-www-form-urlencoded", "Cookie": cookie, "Origin": PORTAL_ORIGIN},
                     )
                     self.assertEqual(st_ack, 303)
