@@ -39,7 +39,7 @@ ALLOWED_STATUS_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "status", "do
 DEFAULT_STATUS_CANDIDATES = ("http://127.0.0.1:8794", "http://status:8794")
 MAX_STATUS_RESPONSE_BYTES = 262_144
 DEFAULT_STATUS_TIMEOUT_S = 1.5
-AUTO_UPDATE_DEGRADED_STATUSES = frozenset({"misconfigured", "failed", "blocked"})
+AUTO_UPDATE_DEGRADED_STATUSES = frozenset({"misconfigured", "failed", "blocked", "action_required"})
 _CONTAINER_ID_RE = re.compile(r"^[0-9a-f]{12,64}\Z")
 _SERVICE_ORDER = {
     "dokimasia": 10,

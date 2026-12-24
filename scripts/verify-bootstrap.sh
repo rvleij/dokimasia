@@ -197,7 +197,7 @@ PY
 assert_mode "${DIR_A}/.env" "600"
 HASH_A="$(grep '^DOKIMASIA_PORTAL_PW_ADMIN=' "${DIR_A}/.env" | cut -d= -f2-)"
 if [[ "${HASH_A}" == *'$'* ]]; then
-  echo "FAIL: generated hash contains unescaped \$: ${HASH_A}" >&2
+  echo "FAIL: generated hash contains unescaped \$" >&2
   exit 1
 fi
 
@@ -243,7 +243,7 @@ fi
 # Confirm container env matches generated hash verbatim (Defect 2 regression check)
 CONT_HASH_A="$(docker exec "${PROJ_A}-portal-1" python -c "import os; print(os.environ['DOKIMASIA_PORTAL_PW_ADMIN'])")"
 if [[ "${CONT_HASH_A}" != "${HASH_A}" ]]; then
-  echo "FAIL: Defect 2 regression — portal env hash mismatch (expected ${HASH_A}, got ${CONT_HASH_A})" >&2
+  echo "FAIL: Defect 2 regression — portal env hash mismatch" >&2
   exit 1
 fi
 
@@ -270,8 +270,8 @@ for idx in $(seq 1 20); do
 import sys
 h = sys.argv[1]
 parts = h.split(":")
-assert "$" not in h, f"unexpected $ in {h}"
-assert [len(s) for s in parts] == [6, 5, 1, 1, 32, 64], f"unexpected segment lengths: {parts}"
+assert "$" not in h, "unexpected $ in hash"
+assert [len(s) for s in parts] == [6, 5, 1, 1, 32, 64], "unexpected hash segment lengths"
 PY
   SALT_FIRST="$(python3 -c 'import sys; print(sys.argv[1].split(":")[4][0])' "${HASH_I}")"
   DK_FIRST="$(python3 -c 'import sys; print(sys.argv[1].split(":")[5][0])' "${HASH_I}")"
@@ -298,7 +298,7 @@ PY
     exit 1
   fi
   if [[ "${CONT_HASH_I}" != "${HASH_I}" ]]; then
-    echo "FAIL: generation ${idx} mismatch (expected ${HASH_I}, got ${CONT_HASH_I})" >&2
+    echo "FAIL: generation ${idx} mismatch" >&2
     exit 1
   fi
   if [[ "${idx}" -eq 1 || "${idx}" -eq 20 ]]; then

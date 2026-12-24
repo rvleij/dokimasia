@@ -379,7 +379,7 @@ class ClusterStatusUnitTests(unittest.TestCase):
 
     def test_build_status_snapshot_degrades_overall_on_auto_update_failures(self):
         app_ok = {"name": "dokimasia-portal-1", "service": "portal", "status": "running", "running": True, "exit_code": 0, "health": "healthy"}
-        for bad_au in ("misconfigured", "failed", "blocked"):
+        for bad_au in ("misconfigured", "failed", "blocked", "action_required"):
             with self.subTest(status=bad_au), mock.patch.object(
                 cluster_status,
                 "fetch_status_service",

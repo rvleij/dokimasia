@@ -146,7 +146,7 @@ def _resolve_imap_settings(
                 sys.path.insert(0, scripts_dir)
             from baseline_harvest import resolve_imap_key  # noqa: PLC0415
 
-            password, _source = resolve_imap_key(mailbox.split("@", 1)[0])
+            password, _source = resolve_imap_key(mailbox.split("@", 1)[0], legacy_only=True)
         except Exception:
             password = ""
 

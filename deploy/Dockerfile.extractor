@@ -23,6 +23,7 @@ RUN python -m pip install --no-cache-dir --no-deps --require-hashes --only-binar
 
 WORKDIR /app
 COPY dokimasia/__init__.py dokimasia/bills.py dokimasia/attachment_*.py /app/dokimasia/
+RUN chmod -R a+rX /app/dokimasia
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
 

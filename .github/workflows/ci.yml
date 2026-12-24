@@ -370,6 +370,12 @@ jobs:
           DOKIMASIA_IMAGE: dokimasia:ci-runtime
         run: bash scripts/verify-bootstrap.sh
 
+      - name: Verify clean installs and scheduled jobs (022 and 077, local TLS IMAP)
+        if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || needs.changes.outputs.code == 'true'
+        env:
+          DOKIMASIA_IMAGE: dokimasia:ci-runtime
+        run: python3 tests/verify_fresh_install.py
+
       - name: Generate Trivy SARIF for dokimasia runtime image
         if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || needs.changes.outputs.code == 'true'
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0

@@ -1133,10 +1133,12 @@ def _auto_update_callout(auto_update, selected):
     if not isinstance(auto_update, dict):
         return ''
     st = str(auto_update.get('status') or '').strip().lower()
-    if st not in ('update_available', 'blocked', 'failed', 'misconfigured'):
+    if st not in ('update_available', 'blocked', 'failed', 'misconfigured', 'action_required'):
         return ''
     if st == 'update_available':
         badge_html = _badge(i18n.t('portal.overview.auto_update_available'), 'info')
+    elif st == 'action_required':
+        badge_html = _badge(i18n.t('status.auto_update.state.action_required'), 'warn')
     elif st == 'misconfigured':
         badge_html = _badge(i18n.t('portal.overview.auto_update_misconfigured'), 'warn')
     else:

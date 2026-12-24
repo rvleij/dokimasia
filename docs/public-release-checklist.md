@@ -31,10 +31,45 @@ python3 scripts/test_disposable_pg.py
 
 ## 3. Tag & Publish `vYYYY.M.N` (After Explicit Approval)
 
+For a hotfix use the complete `vYYYY.M.N.P` throughout, including the
+optional fourth part in the tag, version checks and notes filename.
+Image tags omit the `v`. The image workflow does **not** create a GitHub
+Release. After image publication, prepare the GitHub Release against the
+existing tag using `docs/releases/<tag>.md` as the body. Check that the
+pinned upgrade links open on GitHub and that app, extractor and attested
+tags match the release commit. Publish only with explicit approval.
+
+For v2026.12.19.1 include [the bridge instructions](releases/v2026.12.19.1.md).
+Use the reviewed promotion merge on `main` as the release commit. A feature
+branch based on `dev` can have exactly the previous release's files without
+including its merge commit. After promotion, set `RELEASE_SHA` to the full
+approved merge commit ID and `RELEASE_TAG` to the full tag in the current
+shell. For this hotfix, set `RELEASE_TAG=v2026.12.19.1` and check that
+the approved commit includes the .19 release and the new notes.
+
 ```bash
-git tag -a vYYYY.M.N -m "Dokimasia vYYYY.M.N"
-git push origin main
-git push origin vYYYY.M.N
+git fetch origin main &&
+  test "${RELEASE_TAG:?}" = v2026.12.19.1 &&
+  test "${RELEASE_SHA:?}" = "$(git rev-parse origin/main)" &&
+  git merge-base --is-ancestor 'refs/tags/v2026.12.19^{commit}' "$RELEASE_SHA" &&
+  git cat-file -e "$RELEASE_SHA:docs/releases/$RELEASE_TAG.md"
+```
+
+Stop if any check fails. Confirm the release commit also includes the
+reviewed fixes, the upgrade guides and the four-part version. Check the release body against the tag
+before publishing. Do not tag an intermediate worktree commit.
+
+Before advancing either channel to a new host schema, confirm bridge
+adoption on managed installations and document the missed-release path
+for self-hosters. An older updater cannot enforce a required intermediate
+version.
+
+After approval, tag the exact reviewed commit and push only that tag.
+
+```bash
+test "${RELEASE_SHA:?}" = "$(git rev-parse origin/main)" &&
+  git tag -a "${RELEASE_TAG:?}" -m "Dokimasia $RELEASE_TAG" "$RELEASE_SHA" &&
+  git push origin "refs/tags/$RELEASE_TAG"
 ```
 
 Pushing a Calendar Versioning tag (`vYYYY.M.N`) triggers `.github/workflows/release.yml`, building multi-arch (`linux/amd64`, `linux/arm64`) standard and attested images on GHCR (`ghcr.io/rvleij/dokimasia`, `ghcr.io/rvleij/dokimasia-extractor`, `ghcr.io/rvleij/dokimasia-attested`, and `ghcr.io/rvleij/dokimasia-extractor-attested`) and mirroring identical manifests and tags (`YYYY.M.N`, `YYYY.M`, `YYYY`, `latest`, `edge`, and `sha-*`) to Docker Hub (`docker.io/rvleij/dokimasia*`). *(To mirror an existing GHCR tag to Docker Hub without rebuilding, dispatch `release.yml` with `mirror_ghcr_release=vYYYY.M.N`.)*

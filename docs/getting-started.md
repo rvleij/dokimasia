@@ -8,7 +8,7 @@ Dokimasia uses **PostgreSQL + pgvector** (bundled cleanly in [`compose.yaml`](..
 
 ## Prerequisites
 
-1. **Docker Engine + Docker Compose 2.24 or newer** (`docker compose version`).
+1. **Docker Engine + Docker Compose >= 2.24.0** (`docker compose version`).
 2. **An IMAP mailbox** — works with standard IMAP servers (Mailcow/Dovecot, Fastmail, generic IMAP with an **IMAP-only app password**) and **Gmail / Google Workspace** (App Password). *(Not supported: **Outlook.com / Hotmail / Microsoft 365**, which require OAuth2.)* See [**IMAP Provider Setup**](imap-providers.md) for setup details and App Password notes.
 3. **An OpenAI-compatible LLM API key** (e.g. Ollama Cloud, OpenAI, OpenRouter, DeepInfra, or a local Ollama/vLLM server). See [**LLM Models & Provider Guide**](llm-providers.md) for recommended `[llm]` / `[investigator_llm]` setups and monthly cost estimates.
 
@@ -108,7 +108,7 @@ Rules of thumb before you start:
 
 ```bash
 docker compose up -d
-docker compose ps
+docker compose ps -a
 ```
 
 On startup, Docker Compose automatically:
@@ -121,12 +121,39 @@ On startup, Docker Compose automatically:
 Verify health and logs:
 
 ```bash
-docker compose logs -f dokimasia ops portal
-curl -fsS http://127.0.0.1:8793/healthz
+curl --retry 30 --retry-connrefused --retry-all-errors --retry-delay 2 --max-time 5 -fsS http://127.0.0.1:8793/healthz
 # Expected: ok
 ```
 
-> **Note on dummy/placeholder IMAP configs:** If you start the stack with placeholder IMAP settings (like `imap.example.com`) before configuring a real mailbox, `postgres`, `migrate`, `portal`, and `dokimasia` (staying up fail-closed while logging IMAP errors) remain running, while `ops` reports `unhealthy` until at least one mailbox connects cleanly for scheduled baseline jobs.
+### Verify scheduled work
+
+A response of `ok` confirms portal readiness. Allow the worker to connect and the
+first scheduled jobs to finish. Check that `migrate` exited with code 0, PostgreSQL
+did not restart, and the worker, portal and Ops stay healthy. The following
+command prints only job names, return codes and completion timestamps.
+
+```bash
+docker compose exec -T ops python - <<'PY'
+import json
+from pathlib import Path
+jobs = json.loads(Path("/state-ops/scheduler.json").read_text())["jobs"]
+for name in ("baseline", "profile-backfill", "digest"):
+    job = jobs.get(name, {})
+    print(name, job.get("returncode"), job.get("finished_at"), job.get("success_at"))
+PY
+```
+
+Look for code 0 and matching completion and success timestamps. Missing values
+mean the first run has not completed. Digest first runs at or after 08:00 in the
+configured time zone. Empty folders are valid and need no manual harvest.
+For failures, inspect `docker compose logs --tail=80 ops dokimasia` locally.
+Keep logs and rendered configuration private.
+
+Placeholder credentials can leave the portal working while scheduled jobs fail.
+Verify the IMAP endpoint, app password and provider settings in the wizard files.
+After correcting credentials run `python3 -m dokimasia.service_env` and
+`docker compose up -d`, then confirm the next successful job. For a PostgreSQL
+restart during initialization see [bootstrap recovery](updating.md#interrupted-postgresql-bootstrap).
 
 Open `http://127.0.0.1:8793/` in your browser (or over SSH port forward / Tailscale Serve) to inspect **Overview**, **Mail Stream**, **Investigations**, **Senders & Learning**, and **Statistics**:
 
@@ -355,7 +382,7 @@ docker compose restart dokimasia
 
 - **`dokimasia`, `ops`, or `portal` crash-loops with `PermissionError: [Errno 13] Permission denied: '/config/instance.toml'`:**
   - *Cause:* Containers run as non-root UID `10001`, so `./config` folders (`0700`) or TOML files (`0600`) owned by another host UID cannot be read.
-  - *Fix:* `config/` holds no secrets (all secrets stay in `.env` at mode `0600`). Make `config/` world-readable (`chmod 755 config config/mailboxes && chmod 644 config/instance.toml config/mailboxes/*.toml`) or re-run `python3 -m dokimasia.init_cli --force`, then run `docker compose restart dokimasia ops portal`.
+  - *Fix:* Check the deployment account and read permissions on the generated TOML files. Run `python3 -m dokimasia.service_env` and `docker compose up -d`. Preserve existing credentials and keep secret files private.
 - **`migrate` fails with `DOKIMASIA_CARDS_PGPASSWORD is required`:** Set `DOKIMASIA_CARDS_PGPASSWORD` in `.env` and re-run `docker compose up -d`.
 - **Portal rejects your `basic_session` login with `401 Invalid credentials` (and Compose warns about unset variables):**
   - *Cause:* Docker Compose treats `$...` inside `.env` / `.env.portal` as variable interpolation, stripping segments of legacy `scrypt$...` hashes starting with `a`–`f`.

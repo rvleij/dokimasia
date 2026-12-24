@@ -75,7 +75,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from dokimasia.features import registrable_domain  # noqa: E402  (one shared definition)
 from dokimasia.imap_client import DualStackIMAP4SSL
 from dokimasia.profile_observation import Collector, PILOT, harvest_seen
-from dokimasia import relation_facts as rank2
+from dokimasia import instance, relation_facts as rank2
+from dokimasia.service_env import mailbox_path
 
 HEADER_FIELDS = ("FROM", "TO", "CC", "BCC", "DATE", "SUBJECT", "MESSAGE-ID",
                  "IN-REPLY-TO", "REFERENCES", "LIST-ID", "CONTENT-TYPE")
@@ -102,17 +103,14 @@ _LIST_LINE = re.compile(r'\(([^)]*)\)\s+(?:"([^"]*)"|NIL)\s+(".+"|\S+)\s*$')
 
 
 class MissingCredentials(RuntimeError):
-    """DOKIMASIA_<NAME>_KEY is not resolvable — skippable, not a failure of the whole run."""
+    """The mailbox or credential is unavailable. Only include safe diagnostics."""
 
 
-# App-password sources per mailbox, in lookup order. The name of the resolved source is
-# PRINTED (never the value); a mailbox without a key is skipped with that name on screen.
+# App-password sources per mailbox, in lookup order. Keep resolved sources private.
 KEY_FILES: tuple[Path, ...] = tuple(
     Path(p) for p in (os.environ.get("DOKIMASIA_ENV_FILE", ""),
                       os.environ.get("DOKIMASIA_SECRETS_FILE", "")) if p
 )
-
-_SAFE_LABEL_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}\Z")
 
 
 def _resolve_key_files() -> tuple[Path, ...]:
@@ -125,10 +123,9 @@ def _resolve_key_files() -> tuple[Path, ...]:
     for candidate in KEY_FILES:
         raw_paths.append(Path(candidate).expanduser())
     try:
-        from dokimasia import instance as _instance  # noqa: PLC0415
-        if _instance.has_explicit_instance():
-            inst = _instance.current_instance()
-            for raw in (_instance.env_file_path(inst=inst), _instance.secrets_file_path(inst=inst)):
+        if instance.has_explicit_instance():
+            inst = instance.current_instance()
+            for raw in (instance.env_file_path(inst=inst), instance.secrets_file_path(inst=inst)):
                 if raw:
                     raw_paths.append(inst.resolve_path(raw))
     except Exception:
@@ -143,64 +140,34 @@ def _resolve_key_files() -> tuple[Path, ...]:
     return tuple(out)
 
 
-def resolve_mailbox_label(mailbox_or_name: str) -> str:
-    """Resolve canonical mailbox label via instance.toml when configured, else local-part."""
-    raw = str(mailbox_or_name or "").strip().lower()
-    if not raw:
-        return ""
+def _mailbox_imap(name: str, domain: str = "", *, key_only: bool = False) -> tuple[str, str, dict]:
+    """Resolve the same mailbox TOML for both the endpoint and credential reference."""
+    raw = name.strip().lower()
+    if not instance.has_explicit_instance():
+        return raw.split("@", 1)[0], raw if "@" in raw else f"{raw}@{domain}", {}
+
     try:
-        from dokimasia import instance as _instance  # noqa: PLC0415
-        if _instance.has_explicit_instance():
-            inst = _instance.current_instance()
-            if raw in inst.mailboxes:
-                return raw
-            if "@" in raw:
-                try:
-                    return inst.label_for(raw)
-                except KeyError:
-                    pass
-    except Exception:
-        pass
-    return raw.split("@", 1)[0]
-
-
-def _read_mailbox_imap_toml(label: str, entry, inst) -> tuple[str, int | None]:
-    """Read [imap].host and [imap].port from a mailbox's TOML config via stdlib tomllib."""
-    candidates: list[Path] = []
-    if entry is not None and entry.config:
-        candidates.append(inst.resolve_path(entry.config))
-    if _SAFE_LABEL_RE.fullmatch(label):
-        candidates.append(Path(f"/config/{label}-pg.toml"))
-        candidates.append((inst.config_dir / f"{label}-pg.toml").resolve())
-    seen: set[str] = set()
-    for path in candidates:
-        key = str(path)
-        if key in seen:
-            continue
-        seen.add(key)
-        if not path.is_file():
-            continue
+        inst = instance.current_instance()
+        # Older standalone callers pass only a local part for legacy key lookup.
+        # This cannot authorize a target or select a different mailbox's TOML.
+        if key_only and "@" not in raw and raw not in inst.mailboxes:
+            return raw, "", {}
+        label = raw if raw in inst.mailboxes else inst.label_for(raw)
+        entry = inst.mailboxes[label]
+        if entry.portal_only:
+            raise MissingCredentials("skip portal-only mailbox")
         try:
-            with path.open("rb") as fh:
-                raw = tomllib.load(fh)
-        except (OSError, ValueError):
-            continue
-        imap_cfg = raw.get("imap")
-        if not isinstance(imap_cfg, dict):
-            continue
-        host = str(imap_cfg.get("host", "") or "").strip()
-        port: int | None = None
-        raw_port = imap_cfg.get("port")
-        if raw_port is not None and not isinstance(raw_port, bool):
-            try:
-                parsed = int(raw_port)
-            except (TypeError, ValueError):
-                parsed = 0
-            if 1 <= parsed <= 65535:
-                port = parsed
-        if host:
-            return host, port
-    return "", None
+            path = mailbox_path(inst.config_dir, label, os.path.expanduser(entry.config))
+        except FileNotFoundError:
+            # Legacy instances can supply everything via the environment.
+            return label, entry.address, {}
+        with path.open("rb") as stream:
+            imap = tomllib.load(stream).get("imap", {})
+        if not isinstance(imap, dict) or str(imap.get("mailbox", entry.address)).strip().lower() != entry.address:
+            raise MissingCredentials(f"skip {label}: invalid or mismatched IMAP configuration")
+        return label, entry.address, imap
+    except (OSError, KeyError, ValueError, TypeError):
+        raise MissingCredentials("skip mailbox: unable to load IMAP configuration") from None
 
 
 def resolve_imap_target(
@@ -211,41 +178,8 @@ def resolve_imap_target(
     imap_domain: str = "",
 ) -> tuple[str, str, str, int]:
     """Resolve (label, address, host, port) from CLI/env or instance.toml + mailbox TOML."""
-    raw = str(mailbox_or_name or "").strip().lower()
-    inst = None
-    try:
-        from dokimasia import instance as _instance  # noqa: PLC0415
-        if _instance.has_explicit_instance():
-            inst = _instance.current_instance()
-    except Exception:
-        inst = None
-
-    entry = None
-    if inst is not None:
-        if raw in inst.mailboxes:
-            label = raw
-            entry = inst.mailboxes[raw]
-            address = entry.address
-        elif "@" in raw:
-            try:
-                label = inst.label_for(raw)
-                entry = inst.mailboxes[label]
-                address = entry.address
-            except KeyError:
-                label = raw.split("@", 1)[0]
-                address = raw
-        else:
-            label = raw
-            address = f"{raw}@{imap_domain}" if imap_domain else raw
-    else:
-        if "@" in raw:
-            label = raw.split("@", 1)[0]
-            address = raw
-        else:
-            label = raw
-            address = f"{raw}@{imap_domain}"
-
-    host = (imap_host or "").strip() or os.environ.get("DOKIMASIA_IMAP_HOST", "").strip()
+    label, address, imap = _mailbox_imap(mailbox_or_name, imap_domain)
+    env_host = os.environ.get("DOKIMASIA_IMAP_HOST", "").strip()
     env_port_raw = os.environ.get("DOKIMASIA_IMAP_PORT", "").strip()
     env_port: int | None = None
     if env_port_raw:
@@ -256,33 +190,53 @@ def resolve_imap_target(
         if 1 <= parsed <= 65535:
             env_port = parsed
 
-    toml_host = ""
-    toml_port: int | None = None
-    if (not host or imap_port is None) and inst is not None:
-        toml_host, toml_port = _read_mailbox_imap_toml(label, entry, inst)
+    toml_host = str(imap.get("host", "") or "").strip()
+    toml_port = None
+    raw_port = imap.get("port")
+    if raw_port is not None and not isinstance(raw_port, bool):
+        try:
+            parsed = int(raw_port)
+        except (TypeError, ValueError):
+            parsed = 0
+        if 1 <= parsed <= 65535:
+            toml_port = parsed
 
-    final_host = host or toml_host
+    # An inherited provider endpoint must not receive another mailbox's secret.
+    final_host = (imap_host or "").strip() or toml_host or env_host
     if imap_port is not None:
         final_port = int(imap_port)
-    elif env_port is not None:
-        final_port = env_port
-    elif toml_port is not None:
-        final_port = toml_port
+    elif toml_host:
+        final_port = toml_port or 993
     else:
-        final_port = 993
+        final_port = toml_port or env_port or 993
     return label, address, final_host, final_port
 
 
-def resolve_imap_key(name: str) -> tuple[str, str]:
-    """The mailbox's IMAP app password, resolved by env-var NAME only.
+def resolve_imap_key(name: str, *, legacy_only: bool = False) -> tuple[str, str]:
+    """Honor configured IMAP references before the legacy per-label convention.
 
-    Lookup order: the live environment first (what the daemon is given), then
-    DOKIMASIA_ENV_FILE / DOKIMASIA_SECRETS_FILE, then instance.toml's env_file /
-    secrets_file. The value is never logged, never put in argv; the caller prints
-    only the variable name and the source path.
+    An unavailable explicit reference must never silently select another credential.
+    Keep both the value and the source description out of job logs.
     """
-    label = resolve_mailbox_label(name) if "@" in str(name) else str(name).strip().lower()
-    key_env = f"DOKIMASIA_{label.upper()}_KEY"
+    if legacy_only:
+        # A local part alone cannot establish which account owns a TOML secret.
+        label, imap = name.strip().lower(), {}
+    else:
+        label, _, imap = _mailbox_imap(name, key_only=True)
+    if "password_env" in imap:
+        key_env = imap["password_env"]
+        if not isinstance(key_env, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key_env):
+            raise MissingCredentials(f"skip {label}: invalid IMAP password_env")
+    elif "password_file" in imap:
+        try:
+            value = Path(imap["password_file"]).expanduser().read_text(encoding="utf-8").strip()
+        except (OSError, RuntimeError, TypeError, ValueError):
+            value = ""
+        if not value:
+            raise MissingCredentials(f"skip {label}: IMAP password_file is unavailable or empty")
+        return value, "IMAP password_file"
+    else:
+        key_env = f"DOKIMASIA_{label.upper()}_KEY"
     value = os.environ.get(key_env, "").strip()
     if value:
         return value, f"environment ({key_env})"
@@ -299,9 +253,10 @@ def resolve_imap_key(name: str) -> tuple[str, str]:
                         return value, f"{key_env} ({p})"
         except OSError:
             continue
+    if "password_env" in imap:
+        raise MissingCredentials(f"skip {label}: configured IMAP password_env is unavailable")
     raise MissingCredentials(
-        f"skip {label}: {key_env} is not set (checked: the environment"
-        + (", " + ", ".join(str(p) for p in key_files) if key_files else "") + ")")
+        f"skip {label}: {key_env} is not set in the environment or configured files")
 
 
 # ===========================================================================
@@ -1639,9 +1594,7 @@ def run_backfill(args, name: str, writer) -> dict:
     label, address, host, port = resolve_imap_target(
         name, imap_host=args.imap_host, imap_port=args.imap_port, imap_domain=args.imap_domain
     )
-    password, key_source = resolve_imap_key(label)
-    # the NAME and the source are printed, never the value
-    print(f"[{address}] imap key ok: {key_source}", flush=True)
+    password, _ = resolve_imap_key(label)
     src = ImapSource(host=host, port=port, user=address, password=password)
     try:
         return backfill_mailbox_recipients(src, address, writer,
@@ -1656,9 +1609,7 @@ def run_mailbox(args, name: str, writer, thread_map: dict) -> dict:
     label, address, host, port = resolve_imap_target(
         name, imap_host=args.imap_host, imap_port=args.imap_port, imap_domain=args.imap_domain
     )
-    password, key_source = resolve_imap_key(label)
-    # the NAME and the source are printed, never the value
-    print(f"[{address}] imap key ok: {key_source}", flush=True)
+    password, _ = resolve_imap_key(label)
     src = ImapSource(host=host, port=port, user=address, password=password)
     try:
         folders = src.list_folders()
@@ -1713,7 +1664,7 @@ def main(argv=None) -> int:
     ap.add_argument("--dsn-env", default="DOKIMASIA_DSN",
                     help="env var holding the DSN (never the DSN itself as an argument)")
     ap.add_argument("--schema", default="dokimasia", help="only used by tests")
-    ap.add_argument("--imap-host", default=os.environ.get("DOKIMASIA_IMAP_HOST", ""))
+    ap.add_argument("--imap-host", default="")
     ap.add_argument("--imap-port", type=int, default=None)
     ap.add_argument("--imap-domain", default=os.environ.get("DOKIMASIA_IMAP_DOMAIN", ""))
     ap.add_argument("--rate", type=float, default=DEFAULT_RATE, help="msg/s ceiling")
@@ -1739,7 +1690,7 @@ def main(argv=None) -> int:
         try:
             writer = BaselineWriter(dsn, schema=args.schema)
         except Exception as exc:
-            print(f"error: could not open the baseline database: {type(exc).__name__}: {exc}",
+            print(f"error: could not open the baseline database: {type(exc).__name__}",
                   file=sys.stderr)
             return 2
         if args.backfill_recipients:
@@ -1775,7 +1726,7 @@ def main(argv=None) -> int:
                 print(str(exc), flush=True)
                 skipped.append(name)
             except Exception as exc:
-                print(f"error: mailbox {name} failed: {type(exc).__name__}: {exc}", flush=True)
+                print(f"error: mailbox {name} failed: {type(exc).__name__}", flush=True)
                 failed.append(name)
         if writer is not None and harvested and not args.backfill_recipients:
             print(f"dom recomputed from msg: {writer.recompute_dom()} domains", flush=True)

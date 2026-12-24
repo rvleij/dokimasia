@@ -8,6 +8,35 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Sta
 
 ## Unreleased
 
+## [2026.12.19.1] — Clean installs and automatic upgrade bridge
+
+[Release notes](docs/releases/v2026.12.19.1.md) · [Standard Compose recovery](docs/updating.md#standard-compose-recovery) · [Attested upgrades](docs/release-playbook.md#install-the-bridge)
+
+**Install before v2026.12.20.** Standard Compose on v2026.12.18 or
+v2026.12.19 and attested v2026.12.19 can apply this hotfix unattended
+while it is current. Attested v2026.12.18 on the releases channel needs
+v2026.12.19 first or a verified manual upgrade. The hotfix adds no settings
+or SQL migrations. Upgrades from v2026.12.18 still apply migration 022.
+
+### Fixed
+
+- Scheduled baseline now uses configured mailbox credentials, initializes
+  empty folders and recovers missing cursors. Ops preserves one alert cutoff
+  on writable storage across restarts.
+- Fixed stock PostgreSQL initialization and local image readability under
+  restrictive permissions. Migrations wait for PostgreSQL TCP readiness.
+  Fresh-install CI checks both umasks, actual
+  scheduled jobs, authenticated pages and recreation.
+
+### Added
+
+- Runtime and attested images advertise Compose schema 1. Standard Compose
+  and notification-only installations hold newer schemas before pulling,
+  with one localized operator notice per revision. Attested apply delegates
+  to a verified candidate helper on managed hosts. External layouts, missing
+  helpers or safely restored local edits require operator action.
+- Documented Docker Compose >= 2.24.0 and first-run verification.
+
 ## [2026.12.19] — RFC 8601 Quoted Authentication-Results Parser, Runtime DB Role RLS Fix & Hotfix Tag Support
 
 [Release notes and upgrade steps](docs/releases/v2026.12.19.md)
