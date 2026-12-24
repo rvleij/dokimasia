@@ -1569,6 +1569,9 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             ),
             'has_external_links': bool(has_ext_links_pre),
             'has_attachments': bool(has_attachments_pre),
+            'origin_pretext_flags': (
+                ['claimed_prior_encounter'] if getattr(verdict, 'claimed_prior_encounter', False) else []
+            ),
             'dmarc': str((sig.get('auth') or {}).get('dmarc') or ''),
             'participant_shift': False,
         }
@@ -1831,6 +1834,9 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                     ),
                     'has_external_links': bool(has_ext_links_pre),
                     'has_attachments': bool(has_attachments_pre),
+                    'origin_pretext_flags': (
+                        ['claimed_prior_encounter'] if getattr(verdict, 'claimed_prior_encounter', False) else []
+                    ),
                     'dmarc': str((sig.get('auth') or {}).get('dmarc') or ''),
                     'participant_shift': False,
                 }
@@ -2042,6 +2048,11 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                     if (thread_pivot or {}).get("initiated_by") == "user_sent"
                     else "external"
                 )
+                _pretext_flags = (
+                    ["claimed_prior_encounter"]
+                    if getattr(verdict, "claimed_prior_encounter", False)
+                    else ()
+                )
                 conv_mod.record_thread_turn(
                     store, cfg.imap.mailbox,
                     message_id=message_id,
@@ -2054,6 +2065,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                     initiated_by=_init_by,
                     has_external_links=has_ext_links_pre,
                     has_attachments=has_attachments_pre,
+                    origin_pretext_flags=_pretext_flags,
                 )
             except Exception as exc:
                 log.warning('thread_state update unavailable: %s', type(exc).__name__)

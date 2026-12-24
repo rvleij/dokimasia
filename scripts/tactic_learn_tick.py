@@ -30,19 +30,71 @@ def _classify_tier3_verdict(verdict_text: str) -> str | None:
     return None
 
 
+_ARC_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "pretext_to_referral",
+        (
+            "pretext_thread_pivot", "claimed_prior_encounter", "third_party_referral",
+            "documentation specialist", "cv specialist", "resume", "beurs", "trade fair",
+            "mutual friend", "ontmoet op",
+        ),
+    ),
+    (
+        "cold_inbound_pivot",
+        (
+            "cold_contact_cross_thread_pivot", "ask_escalation", "cold_inbound",
+            "eerste gevoelige verzoek", "first sensitive", "verzoek werd gevoeliger",
+        ),
+    ),
+    (
+        "channel_shift_pivot",
+        (
+            "thread_channel_shift", "off_channel", "whatsapp", "telegram", "signal",
+            "plotse link", "link of bijlage",
+        ),
+    ),
+    (
+        "dormant_revival_ask",
+        (
+            "dormant_revival", "stilgevallen gesprek", "inactive conversation",
+            "slapend", "ruhende konversation",
+        ),
+    ),
+)
+
+
+def _derive_arc_tags(*texts: object) -> list[str]:
+    """Derive bounded structural multi-turn arc tags from sanitized metadata (zero PII)."""
+    haystack = " ".join(
+        tm.sanitize_tactic_text(str(t or ""), max_chars=300).lower()
+        for t in texts
+        if t
+    )
+    if not haystack:
+        return []
+    found: list[str] = []
+    for tag, needles in _ARC_PATTERNS:
+        if any(needle in haystack for needle in needles):
+            found.append(tag)
+    return found
+
+
 def _review_summary(row: dict) -> tuple[str, list[str]]:
     cat = (row.get("category") or "other").strip().lower()
     s_cls = subject_class(row.get("subject") or "")
     a_cls = address_class(row.get("from_addr") or "")
     reasons = tm.sanitize_tactic_text(row.get("reasons") or "", max_chars=220)
     choice = row.get("choice") or ""
+    arc_tags = _derive_arc_tags(reasons, row.get("subject"))
     lead = "Bevestigde spam/scam-tactiek" if choice == "review_spam" else "Bevestigd vals-positief patroon"
     parts = [f"{lead} ({cat})", f"adrespatroon {a_cls}"]
     if s_cls:
         parts.append(f"onderwerpvorm '{s_cls}'")
+    if arc_tags:
+        parts.append("gespreksverloop: " + ",".join(arc_tags))
     if reasons:
         parts.append(f"kenmerken: {reasons}")
-    tags = [cat, "review_feedback", choice]
+    tags = [cat, "review_feedback", choice, *arc_tags]
     return tm.sanitize_tactic_text("; ".join(parts)), tags
 
 
@@ -52,15 +104,18 @@ def _escalation_summary(row: dict, label: str) -> tuple[str, list[str]]:
     a_cls = address_class(row.get("from_addr") or "")
     trig = tm.sanitize_tactic_text(row.get("trigger_reasons") or "", max_chars=140)
     m_reasons = tm.sanitize_tactic_text(row.get("model_reasons") or "", max_chars=140)
+    arc_tags = _derive_arc_tags(trig, m_reasons, row.get("subject"))
     lead = f"Tier-3 bevestigde scam ({row.get('tier3_verdict')})" if label == "scam" else f"Tier-3 vrijgesproken ({row.get('tier3_verdict')})"
     parts = [f"{lead} ({cat})", f"adrespatroon {a_cls}"]
     if s_cls:
         parts.append(f"onderwerpvorm '{s_cls}'")
+    if arc_tags:
+        parts.append("gespreksverloop: " + ",".join(arc_tags))
     if trig:
         parts.append(f"triggers: {trig}")
     if m_reasons:
         parts.append(f"signalen: {m_reasons}")
-    tags = [cat, "dossier", str(row.get("tier3_verdict") or "")]
+    tags = [cat, "dossier", str(row.get("tier3_verdict") or ""), *arc_tags]
     return tm.sanitize_tactic_text("; ".join(parts)), tags
 
 
@@ -69,6 +124,7 @@ def _behavior_summary(row: dict, label: str) -> tuple[str, list[str]]:
     s_cls = subject_class(row.get("subject") or "")
     a_cls = address_class(row.get("from_addr") or "")
     reasons = tm.sanitize_tactic_text(row.get("reasons") or "", max_chars=200)
+    arc_tags = _derive_arc_tags(reasons, row.get("subject"))
     lead = (
         "Door gebruikersgedrag bevestigde spam/scam (verplaatst naar Junk)"
         if label == "scam"
@@ -77,9 +133,11 @@ def _behavior_summary(row: dict, label: str) -> tuple[str, list[str]]:
     parts = [f"{lead} ({cat})", f"adrespatroon {a_cls}"]
     if s_cls:
         parts.append(f"onderwerpvorm '{s_cls}'")
+    if arc_tags:
+        parts.append("gespreksverloop: " + ",".join(arc_tags))
     if reasons:
         parts.append(f"kenmerken: {reasons}")
-    tags = [cat, "behavior_promoted", str(row.get("kind") or "")]
+    tags = [cat, "behavior_promoted", str(row.get("kind") or ""), *arc_tags]
     return tm.sanitize_tactic_text("; ".join(parts)), tags
 
 
