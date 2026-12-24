@@ -71,6 +71,13 @@ class IntegrityTest(unittest.TestCase):
         (self.root/'escape').symlink_to('/etc/passwd')
         with self.assertRaises(ValueError):i.file_manifest(self.root,['escape'])
 
+    def test_ordered_migrations_are_attested(self):
+        migrations = {str(path.relative_to(ROOT)) for path in (ROOT / 'deploy/sql').glob('[0-9][0-9][0-9]-*.sql')}
+        self.assertTrue(migrations)
+        for component in ('daemon', 'plumbing', 'cards'):
+            with self.subTest(component=component):
+                self.assertEqual(migrations.difference(self.i.COMPONENTS[component]['files']), set())
+
     def test_component_scope_and_required_closure(self):
         i=self.i
         self.assertNotIn('dokimasia/ops.py',i.COMPONENTS['daemon']['files'])
