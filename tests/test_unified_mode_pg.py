@@ -453,7 +453,7 @@ class UnifiedModePgTests(DecisionFixture, unittest.TestCase):
             # Verify PUBLIC has NO privilege on set_mailbox_write_pause or mailbox_action_status!
             cur.execute(
                 "SELECT has_function_privilege('public', "
-                "'dokimasia.set_mailbox_write_pause(text, boolean, text, text, boolean)', 'EXECUTE') AS fn_pub, "
+                "'dokimasia.set_mailbox_write_pause(text, boolean, text, text, boolean, bigint, integer, text)', 'EXECUTE') AS fn_pub, "
                 "has_table_privilege('public', 'dokimasia.mailbox_action_status', 'SELECT') AS vw_pub"
             )
             privs = cur.fetchone()
@@ -574,25 +574,31 @@ class UnifiedModePgTests(DecisionFixture, unittest.TestCase):
                         headers={"Content-Type": "application/x-www-form-urlencoded", "Cookie": cookie, "Origin": PORTAL_ORIGIN},
                     )
                     self.assertEqual(st_blk, 303)
+                    self.assertIn("/mailbox/bob/recovery", hdrs_blk.get("Location", ""))
                     self.assertIn("melding=write_policy_blocked_uncertain", hdrs_blk.get("Location", ""))
 
-                    # Blind ack_resume without expected_action_ids is rejected with uncertain_set_changed
-                    st_blind, hdrs_blind, _ = req(
+                    # Legacy inline ack_resume shortcut on /write-policy is rejected (400)
+                    st_blind, _, _ = req(
                         "POST", "/mailbox/bob/write-policy",
                         body=urlencode({"csrf": csrf, "command": "ack_resume"}),
                         headers={"Content-Type": "application/x-www-form-urlencoded", "Cookie": cookie, "Origin": PORTAL_ORIGIN},
                     )
-                    self.assertEqual(st_blind, 303)
-                    self.assertIn("melding=write_policy_uncertain_set_changed", hdrs_blind.get("Location", ""))
+                    self.assertEqual(st_blind, 400)
 
-                    # Rendered overview includes the exact expected_action_ids for Bob
+                    # Rendered overview links to /mailbox/bob/recovery instead of inline expected_action_ids shortcut
                     st_ov_u, _, html_ov_u = req("GET", "/", headers={"Cookie": cookie})
                     self.assertEqual(st_ov_u, 200)
-                    self.assertIn(f'name="expected_action_ids" value="{aid}"', html_ov_u)
+                    self.assertIn('/mailbox/bob/recovery', html_ov_u)
+                    self.assertNotIn('name="expected_action_ids"', html_ov_u)
+
+                    st_rec, _, html_rec = req("GET", "/mailbox/bob/recovery", headers={"Cookie": cookie})
+                    self.assertEqual(st_rec, 200)
+                    self.assertIn(f"#{aid}", html_rec)
+                    tok = re.search(r'name="review_token"\s+value="([^"]+)"', html_rec).group(1)
 
                     st_ack, hdrs_ack, _ = req(
-                        "POST", "/mailbox/bob/write-policy",
-                        body=urlencode({"csrf": csrf, "command": "ack_resume", "expected_action_ids": str(aid)}),
+                        "POST", "/mailbox/bob/recovery",
+                        body=urlencode({"csrf": csrf, "review_token": tok, "confirm_reviewed": "1"}),
                         headers={"Content-Type": "application/x-www-form-urlencoded", "Cookie": cookie, "Origin": PORTAL_ORIGIN},
                     )
                     self.assertEqual(st_ack, 303)
