@@ -1098,6 +1098,15 @@ class BaselineWriter:
                         "ELSE 'i' END")
             cur.execute("ALTER TABLE msg_copy ALTER COLUMN folder_class SET NOT NULL")
             cur.execute(self.VIEW_SQL)
+            # Standalone owner schemas lack the profile block FK. Leave the
+            # migrated cleanup view and its additional guard intact.
+            cur.execute("SELECT to_regclass(format('%I.%I', current_schema(), 'contact_harvest_cleanup'))")
+            if cur.fetchone()[0] is None:
+                cur.execute("""CREATE VIEW contact_harvest_cleanup AS
+                    SELECT mailbox, addr FROM contact
+                    WHERE kind_source = 'harvest' AND kind = 'onbekend'
+                      AND approved_by IS NULL AND approved_at IS NULL
+                      AND in_n = 0 AND out_n = 0 AND in_junk = 0 AND in_trash = 0""")
         run_schema_startup(self.db, apply)
 
     # --- reads ------------------------------------------------------------

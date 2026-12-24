@@ -186,6 +186,9 @@ def run_install(root, image, mask, ref):
             raise RuntimeError("missing or incorrect baseline progress")
         if query("SELECT count(*) FROM dokimasia.msg_copy") != str(populated):
             raise RuntimeError("unexpected message count")
+        if populated and query("SELECT addr,in_n,out_n FROM dokimasia.rel_effective "
+                               "WHERE mailbox='new@example.invalid'") != "sender@example.invalid|1|0":
+            raise RuntimeError("incorrect sender history or stale inbound recipient after baseline rebuild")
         stamp = compose("exec", "-T", "ops", "cat", "/state-ops/alerts-watermark")
         if not float(stamp) > 0:
             raise RuntimeError("missing cutoff")

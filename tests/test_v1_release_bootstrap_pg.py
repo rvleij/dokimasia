@@ -747,6 +747,35 @@ class MigrateBaselinePgTests(unittest.TestCase):
         with self.subTest(path="label report"):
             self.assertEqual(labels.rel_counts(), {"rows": 2, "two_way": {box: 1}})
 
+    def _check_populated_baseline(self, writer):
+        from scripts.rebuild_derived import rebuild_derived_scoped
+
+        box, other = "archive@example.org", "untouched@example.org"
+        mid = "fixture-archive"
+        with writer.db, writer.db.cursor() as cur:
+            cur.execute("INSERT INTO msg(mid, sent_at, from_addr, from_dom) "
+                        "VALUES (%s, now(), 'from@vendor.example', 'vendor.example')", (mid,))
+            cur.execute("INSERT INTO msg_copy(mailbox,folder,uidvalidity,uid,mid,folder_class) "
+                        "VALUES (%s,'Archive',1,1,%s,'archive')", (box, mid))
+            cur.executemany("INSERT INTO msg_recip(mid,addr,kind) VALUES (%s,%s,'to')",
+                            [(mid, addr) for addr in ('empty@example.org', 'blocked@example.org')])
+            cur.execute("""INSERT INTO contact(mailbox,addr,kind,kind_source,out_n) VALUES
+                (%s,'empty@example.org','onbekend','harvest',0),
+                (%s,'blocked@example.org','geblokkeerd','human',1),
+                (%s,'empty@example.org','onbekend','harvest',0)""", (box, box, other))
+
+        result = rebuild_derived_scoped(writer, [(box, mid)])
+        self.assertEqual(result["deleted"], 1)
+        self.assertEqual(rebuild_derived_scoped(writer, [(box, mid)])["deleted"], 0)
+        with writer.db, writer.db.cursor() as cur:
+            cur.execute("SELECT mailbox, addr, kind, in_n, out_n FROM contact "
+                        "WHERE mailbox IN (%s,%s) ORDER BY mailbox, addr", (box, other))
+            self.assertEqual(cur.fetchall(), [
+                (box, 'blocked@example.org', 'geblokkeerd', 0, 0),
+                (box, 'from@vendor.example', 'onbekend', 1, 0),
+                (other, 'empty@example.org', 'onbekend', 0, 0),
+            ])
+
     def test_runtime_roles_provision_login_and_open_store_without_ddl(self):
         from scripts.baseline_harvest import BaselineWriter
         from scripts.label_messages import LabelWriter
@@ -802,18 +831,16 @@ class MigrateBaselinePgTests(unittest.TestCase):
             finally:
                 st_ops.close()
 
-            bw = BaselineWriter(ops_dsn)
-            try:
-                self.assertEqual(bw.known_mids(["nonexistent"]), set())
-            finally:
-                bw.db.close()
-
             lw = LabelWriter(ops_dsn)
             try:
                 self.assertEqual(lw.known_mailboxes(), [])
                 self._check_relation_baselines(worker_dsn, lw)
             finally:
                 lw.db.close()
+
+            with closing(BaselineWriter(ops_dsn)) as bw:
+                self.assertEqual(bw.known_mids(["nonexistent"]), set())
+                self._check_populated_baseline(bw)
 
             mconn = psycopg2.connect(monitor_dsn)
             try:

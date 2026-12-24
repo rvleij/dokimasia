@@ -205,6 +205,21 @@ class LeastPrivilegeGrantsPGTests(DecisionFixture, unittest.TestCase):
         for role in ("dokimasia_monitor", "dokimasia_cards", "dokimasia_recovery"):
             self._assert_denied(role, "SELECT * FROM dokimasia.rel_effective")
 
+    def test_contact_cleanup_is_limited_to_ops_and_empty_harvest_rows(self):
+        for role in ("dokimasia_worker", "dokimasia_mailbox_worker_base", "dokimasia_monitor",
+                     "dokimasia_cards", "dokimasia_recovery", "dokimasia_ops"):
+            self._assert_denied(role, "DELETE FROM dokimasia.contact WHERE false")
+            self._assert_denied(role, "DELETE FROM dokimasia.rel_effective WHERE false")
+            if role != "dokimasia_ops":
+                self._assert_denied(role, "DELETE FROM dokimasia.contact_harvest_cleanup WHERE false")
+        with closing(db("dokimasia_ops")) as conn, conn.cursor() as cur:
+            cur.execute("""INSERT INTO contact(mailbox,addr,kind,kind_source,in_n,approved_by) VALUES
+                (%s,'active@example.org','onbekend','harvest',1,NULL),
+                (%s,'approved@example.org','onbekend','harvest',0,'operator'),
+                (%s,'empty@example.org','onbekend','harvest',0,NULL)""", (ALICE_MB,) * 3)
+            cur.execute("DELETE FROM contact_harvest_cleanup WHERE mailbox=%s RETURNING addr", (ALICE_MB,))
+            self.assertEqual(cur.fetchall(), [('empty@example.org',)])
+
     def test_denied_operations_legacy_tables_and_future_grants_lockdown(self):
         # 1. Monitor denied raw PII/business tables
         for tbl in ("mail", "msg", "payment_anchors", "contact", "tactic_memory", "card_action", "decision", "schema_migration"):

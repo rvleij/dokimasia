@@ -8,6 +8,17 @@ FROM dokimasia.contact;
 
 REVOKE ALL ON dokimasia.rel_effective FROM PUBLIC;
 
+-- A populated baseline run must prune empty recipient rows. This separate,
+-- automatically updatable view uses owner privileges for the filtered DELETE.
+-- Ops has no DELETE on contact itself or on the read-only history view.
+CREATE OR REPLACE VIEW dokimasia.contact_harvest_cleanup AS
+SELECT mailbox, addr FROM dokimasia.contact
+WHERE kind_source = 'harvest' AND kind = 'onbekend'
+  AND approved_by IS NULL AND approved_at IS NULL AND profile_block_owner IS NULL
+  AND in_n = 0 AND out_n = 0 AND in_junk = 0 AND in_trash = 0;
+
+REVOKE ALL ON dokimasia.contact_harvest_cleanup FROM PUBLIC;
+
 DO $$
 DECLARE
     reader text;
@@ -16,7 +27,9 @@ BEGIN
         IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = reader) THEN
             -- Baseline.lookup, lookup_domain_relation and LabelWriter.rel_counts.
             EXECUTE format('GRANT SELECT ON dokimasia.rel_effective TO %I', reader);
-            IF reader <> 'dokimasia_ops' THEN
+            IF reader = 'dokimasia_ops' THEN
+                GRANT SELECT, DELETE ON dokimasia.contact_harvest_cleanup TO dokimasia_ops;
+            ELSE
                 -- The worker checks enrollment before deciding which baseline to read.
                 EXECUTE format('GRANT SELECT (mailbox, collect, shapes, replies, starts)
                                 ON dokimasia.relation_scope_v2 TO %I', reader);
