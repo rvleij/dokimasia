@@ -32,6 +32,9 @@ services:
       - shared_buffers=256MB
       - -c
       - work_mem=32MB
+    networks:
+      - db_worker_net
+      - db_portal_net
     volumes:
       - dokimasia_pgdata:/var/lib/postgresql/data
       - ./deploy/initdb/01-dokimasia.sql:/docker-entrypoint-initdb.d/01-dokimasia.sql:ro
@@ -43,6 +46,19 @@ services:
       retries: 5
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    pids_limit: 128
+    mem_limit: 1g
+    memswap_limit: 1g
+    ulimits:
+      core: 0
     logging:
       driver: json-file
       options:
@@ -51,8 +67,8 @@ services:
     restart: unless-stopped
 
   # One-shot idempotent database bootstrap & migration runner:
-  # creates/syncs least-privilege `dokimasia_cards` + `dokimasia_research_ready` roles
-  # and applies ordered SQL migrations (001-baseline.sql and future 002+ upgrades).
+  # creates/syncs least-privilege `dokimasia_cards`, `dokimasia_worker`, `dokimasia_ops`,
+  # `dokimasia_monitor`, and `dokimasia_research_ready` roles and applies ordered SQL migrations.
   migrate:
     image: ${DOKIMASIA_IMAGE:-ghcr.io/rvleij/dokimasia:${DOKIMASIA_IMAGE_TAG:-latest}}
     env_file:
@@ -64,11 +80,15 @@ services:
       PGUSER: ${PGUSER:-dokimasia}
       DOKIMASIA_MIGRATE_COMMIT: ${DOKIMASIA_IMAGE_TAG:-v2026.12.16}
     entrypoint: ["python", "-m", "dokimasia.migrate"]
+    networks:
+      - db_worker_net
     volumes:
-      # Single-owner copy-up: populates /state, /state/ops, and /state/watchdog
-      # (UID 10001) once before dependent services start with nocopy: true,
-      # preventing concurrent Docker volume copy-up EEXIST races on fresh stacks.
-      - dokimasia_state:/state
+      # Single-owner copy-up: populates each sibling state volume (UID 10001) once before
+      # dependent services start with nocopy: true, preventing copy-up races and read-only
+      # nested-mountpoint failures during `--no-deps` runs.
+      - dokimasia_worker_state:/state
+      - dokimasia_ops_state:/state-ops
+      - dokimasia_watchdog_state:/state-watchdog
     depends_on:
       postgres:
         condition: service_healthy
@@ -81,6 +101,7 @@ services:
       - ALL
     pids_limit: 64
     mem_limit: 512m
+    memswap_limit: 512m
     ulimits:
       core: 0
     restart: "no"
@@ -103,10 +124,13 @@ services:
     # Direct Python exec (no shell password interpolation; runner + baseline URL-quote PG* when DOKIMASIA_DSN is unset).
     entrypoint: ["python", "-m", "dokimasia.runner"]
     command: ["--instance", "/config/instance.toml"]
+    networks:
+      - db_worker_net
+      - worker_egress
     volumes:
       - ${DOKIMASIA_CONFIG_DIR:-./config}:/config:ro
       - type: volume
-        source: dokimasia_state
+        source: dokimasia_worker_state
         target: /state
         volume:
           nocopy: true
@@ -125,6 +149,7 @@ services:
       - ALL
     pids_limit: 128
     mem_limit: 1g
+    memswap_limit: 1g
     ulimits:
       core: 0
     logging:
@@ -143,18 +168,28 @@ services:
         required: false
     environment:
       DOKIMASIA_INSTANCE_CONFIG: /config/instance.toml
-      DOKIMASIA_OPS_STATE: /state/ops
+      DOKIMASIA_OPS_STATE: /state-ops
+      DOKIMASIA_WATCH_RUN: /state-ops/deploy
       DOKIMASIA_STATE_DIR: /state
       PGHOST: postgres
       PGPORT: "5432"
       PGDATABASE: ${PGDATABASE:-dokimasia}
       PGUSER: ${PGUSER:-dokimasia}
     entrypoint: ["python", "-m", "dokimasia.ops"]
+    networks:
+      - db_worker_net
+      - worker_egress
     volumes:
       - ${DOKIMASIA_CONFIG_DIR:-./config}:/config:ro
       - type: volume
-        source: dokimasia_state
+        source: dokimasia_worker_state
         target: /state
+        read_only: true
+        volume:
+          nocopy: true
+      - type: volume
+        source: dokimasia_ops_state
+        target: /state-ops
         volume:
           nocopy: true
     depends_on:
@@ -178,6 +213,7 @@ services:
       - ALL
     pids_limit: 128
     mem_limit: 1g
+    memswap_limit: 1g
     ulimits:
       core: 0
     logging:
@@ -199,21 +235,41 @@ services:
     environment:
       DOKIMASIA_INSTANCE_CONFIG: /config/instance.toml
       DOKIMASIA_STATE_DIR: /state
+      DOKIMASIA_OPS_STATE: /state-ops
+      DOKIMASIA_WATCHDOG_STATE: /state-watchdog
       DOKIMASIA_CARDS_PGHOST: postgres
       DOKIMASIA_CARDS_PGPORT: "5432"
       DOKIMASIA_CARDS_PGDATABASE: ${PGDATABASE:-dokimasia}
     # Host exposure is loopback-only by default. For `tailscale` or `local_single_user`
     # auth modes (which verify a 127.0.0.1 peer IP), run with `network_mode: host`
-    # via an override (see docs/hosting-tailscale.md).
+    # plus `networks: !reset []` via an override (see docs/hosting-tailscale.md).
+    # Remote reverse proxies (e.g., Traefik on another host) reach this published port
+    # over `portal_ingress` while `portal` remains network-isolated from `dokimasia` and `ops`.
     ports:
       - "${DOKIMASIA_PORTAL_HOST_IP:-127.0.0.1}:${DOKIMASIA_PORTAL_PORT:-8793}:8793"
     entrypoint: ["python", "-m", "dokimasia.card_server"]
     command: ["--bind", "${DOKIMASIA_PORTAL_BIND:-0.0.0.0}", "--port", "8793"]
+    networks:
+      - db_portal_net
+      - status_net
+      - portal_ingress
     volumes:
       - ${DOKIMASIA_CONFIG_DIR:-./config}:/config:ro
       - type: volume
-        source: dokimasia_state
+        source: dokimasia_worker_state
         target: /state
+        read_only: true
+        volume:
+          nocopy: true
+      - type: volume
+        source: dokimasia_ops_state
+        target: /state-ops
+        read_only: true
+        volume:
+          nocopy: true
+      - type: volume
+        source: dokimasia_watchdog_state
+        target: /state-watchdog
         read_only: true
         volume:
           nocopy: true
@@ -236,6 +292,7 @@ services:
       - ALL
     pids_limit: 64
     mem_limit: 512m
+    memswap_limit: 512m
     ulimits:
       core: 0
     logging:
@@ -298,18 +355,34 @@ services:
         required: false
     environment:
       DOKIMASIA_INSTANCE_CONFIG: /config/instance.toml
-      DOKIMASIA_WATCHDOG_STATE: /state/watchdog
+      DOKIMASIA_WATCHDOG_STATE: /state-watchdog
+      DOKIMASIA_OPS_STATE: /state-ops
       DOKIMASIA_STATE_DIR: /state
       DOKIMASIA_MONITOR_PGHOST: postgres
       DOKIMASIA_MONITOR_PGPORT: "5432"
       DOKIMASIA_MONITOR_PGDATABASE: ${PGDATABASE:-dokimasia}
+    networks:
+      - db_worker_net
+      - worker_egress
     volumes:
       # Docker socket is root-equivalent even when mounted :ro; opt-in only.
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - ${DOKIMASIA_CONFIG_DIR:-./config}:/config:ro
       - type: volume
-        source: dokimasia_state
+        source: dokimasia_worker_state
         target: /state
+        read_only: true
+        volume:
+          nocopy: true
+      - type: volume
+        source: dokimasia_ops_state
+        target: /state-ops
+        read_only: true
+        volume:
+          nocopy: true
+      - type: volume
+        source: dokimasia_watchdog_state
+        target: /state-watchdog
         volume:
           nocopy: true
     depends_on:
@@ -333,6 +406,7 @@ services:
       - ALL
     pids_limit: 128
     mem_limit: 512m
+    memswap_limit: 512m
     ulimits:
       core: 0
     logging:
@@ -351,8 +425,9 @@ services:
       - ./deploy/env/status
     environment:
       DOKIMASIA_INSTANCE_CONFIG: /config/instance.toml
-      DOKIMASIA_WATCHDOG_STATE: /state/watchdog
-      DOKIMASIA_OPS_STATE: /state/ops
+      DOKIMASIA_WATCHDOG_STATE: /state-watchdog
+      DOKIMASIA_OPS_STATE: /state-ops
+      DOKIMASIA_STATE_DIR: /state
       DOKIMASIA_MONITOR_PGHOST: postgres
       DOKIMASIA_MONITOR_PGPORT: "5432"
       DOKIMASIA_MONITOR_PGDATABASE: ${PGDATABASE:-dokimasia}
@@ -360,12 +435,26 @@ services:
       DOKIMASIA_STATUS_PORT: "8794"
     ports:
       - "127.0.0.1:${DOKIMASIA_STATUS_PORT:-8794}:8794"
+    networks:
+      - status_net
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - ${DOKIMASIA_CONFIG_DIR:-./config}:/config:ro
       - type: volume
-        source: dokimasia_state
+        source: dokimasia_worker_state
         target: /state
+        read_only: true
+        volume:
+          nocopy: true
+      - type: volume
+        source: dokimasia_ops_state
+        target: /state-ops
+        read_only: true
+        volume:
+          nocopy: true
+      - type: volume
+        source: dokimasia_watchdog_state
+        target: /state-watchdog
         read_only: true
         volume:
           nocopy: true
@@ -387,6 +476,7 @@ services:
       - ALL
     pids_limit: 128
     mem_limit: 512m
+    memswap_limit: 512m
     ulimits:
       core: 0
     logging:
@@ -396,12 +486,29 @@ services:
         max-file: "3"
     restart: unless-stopped
 
+networks:
+  # Internal DB plane for worker/ops/migrate/watchdog — no internet egress.
+  db_worker_net:
+    internal: true
+  # Internal DB plane for portal <-> postgres only — isolates portal from workers.
+  db_portal_net:
+    internal: true
+  # Internal portal <-> status health plane — no internet egress.
+  status_net:
+    internal: true
+  # Dedicated bridge for portal published port (compatible with remote Traefik/proxies).
+  portal_ingress:
+  # Outbound IMAP/LLM/intel/notification egress for worker, ops, and watchdog.
+  worker_egress:
+
 volumes:
   dokimasia_pgdata:
-  dokimasia_state:
+  dokimasia_worker_state:
+  dokimasia_ops_state:
+  dokimasia_watchdog_state:
   attachment-channel:
     driver: local
     driver_opts:
       type: tmpfs
       device: tmpfs
-      o: size=1m,mode=1777
+      o: size=1m,uid=10001,gid=10001,mode=0770

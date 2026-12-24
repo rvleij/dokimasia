@@ -323,12 +323,16 @@ def read_local_state_fallback(
     state_dir: Path | None = None,
     now: float | None = None,
 ) -> dict:
-    """Read safe read-only heartbeat/integrity snapshots from /state when mounted."""
+    """Read safe read-only heartbeat/integrity snapshots from /state, /state-ops, and /state-watchdog."""
     root = state_dir or Path(os.environ.get("DOKIMASIA_STATE_DIR", "/state"))
+    ops_override = os.environ.get("DOKIMASIA_OPS_STATE", "").strip() if state_dir is None else ""
+    wd_override = os.environ.get("DOKIMASIA_WATCHDOG_STATE", "").strip() if state_dir is None else ""
+    ops_root = Path(ops_override) if ops_override else (root / "ops")
+    wd_root = Path(wd_override) if wd_override else (root / "watchdog")
     ts = time.time() if now is None else float(now)
 
     ops_info = None
-    sched_path = root / "ops" / "scheduler.json"
+    sched_path = ops_root / "scheduler.json"
     if not sched_path.is_file():
         sched_path = root / "scheduler.json"
     try:
@@ -358,7 +362,7 @@ def read_local_state_fallback(
         ops_info = None
 
     integrity_info = None
-    integ_path = root / "ops" / "integrity.json"
+    integ_path = ops_root / "integrity.json"
     if not integ_path.is_file():
         integ_path = root / "integrity.json"
     if integ_path.is_file():
@@ -376,7 +380,7 @@ def read_local_state_fallback(
             }
 
     watchdog_info = None
-    wd_path = root / "watchdog" / "state.json"
+    wd_path = wd_root / "state.json"
     try:
         if wd_path.is_file():
             raw = json.loads(wd_path.read_text(encoding="utf-8"))
@@ -405,7 +409,7 @@ def read_local_state_fallback(
         "ops": ops_info,
         "integrity": integrity_info,
         "watchdog": watchdog_info,
-        "auto_update": read_auto_update_status(state_dir=root, now=ts),
+        "auto_update": read_auto_update_status(state_dir=state_dir, now=ts),
     }
 
 

@@ -11,8 +11,34 @@ from .attachment_channel import MAX_INPUT, MAX_OUTPUT, MAX_DIAGNOSTICS, DEADLINE
 from .attachment_text import TIMEOUT, extract_sandboxed
 
 
+def _allowed_peer_uids() -> frozenset[int]:
+    """Return allowed non-root peer UIDs for the extractor UNIX socket.
+
+    Inside the hardened UID 10001 container this resolves strictly to `{10001}`.
+    Optional `DOKIMASIA_EXTRACTOR_PEER_UIDS` (comma-separated positive integers)
+    allows legacy host UIDs explicitly; root UID 0 is always rejected.
+    """
+    raw = os.environ.get('DOKIMASIA_EXTRACTOR_PEER_UIDS', '').strip()
+    if raw:
+        parsed: set[int] = set()
+        for tok in raw.split(','):
+            tok = tok.strip()
+            if not tok:
+                continue
+            try:
+                uid = int(tok, 10)
+            except ValueError:
+                continue
+            if uid > 0:
+                parsed.add(uid)
+        if parsed:
+            return frozenset(parsed)
+    return frozenset(uid for uid in (os.getuid(), 10001) if uid > 0)
+
+
 def serve():
     path = os.environ.get('DOKIMASIA_EXTRACTOR_SOCKET', SOCKET)
+    allowed_uids = _allowed_peer_uids()
     # Only the task I/O volume is writable. A lock prevents two owners, including
     # after a crash leaves a stale socket; never unlink another UID's object.
     lock_fd = os.open(path + '.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
@@ -27,7 +53,7 @@ def serve():
         os.unlink(path)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
         server.bind(path)
-        os.chmod(path, 0o666)  # Volume is shared only with the four mailbox daemons.
+        os.chmod(path, 0o660)  # Owner/group (10001:10001) only; shared only with mailbox daemons.
         server.listen(4)
         conn_slots = threading.BoundedSemaphore(3)
         work_lock = threading.Lock()
@@ -39,7 +65,7 @@ def serve():
                     started = time.monotonic()
                     deadline = started + DEADLINE
                     _, uid, _ = struct.unpack('3i', conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
-                    if uid not in (1000, 10001):  # Existing deployment UIDs; no root peers.
+                    if uid <= 0 or uid not in allowed_uids:
                         return
                     payload = receive(conn, MAX_INPUT + 5, deadline)
                     kind, sep, data = payload.partition(b'\n')
