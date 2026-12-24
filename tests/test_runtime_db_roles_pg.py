@@ -382,6 +382,79 @@ class RuntimeDbRolesPrivilegePgTests(DecisionFixture, unittest.TestCase):
         )
         self.assertEqual(pol3, [(120,)])
 
+    def test_decision_rls_and_expire_decisions_permissions_across_runtime_roles(self):
+        # Clean up any leftover fixture rows for BOX so the test is self-contained.
+        self.query("DELETE FROM dokimasia.decision_audit WHERE mailbox = %s", (BOX,))
+        self.query("DELETE FROM dokimasia.decision WHERE mailbox = %s", (BOX,))
+        self.query("DELETE FROM dokimasia.alerts WHERE mailbox = %s", (BOX,))
+
+        alert_rows = self.query(
+            "INSERT INTO dokimasia.alerts(created_at, kind, text, mailbox, decision_candidate) "
+            "VALUES (1700000000, 'review', 'test-rls-alert', %s, true) RETURNING id",
+            (BOX,),
+        )
+        alert_id = alert_rows[0][0]
+
+        # Worker can INSERT, SELECT, and UPDATE dokimasia.decision under RLS.
+        with closing(db("dokimasia_worker")) as conn:
+            with conn, conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO dokimasia.decision("
+                    "mailbox, kind, source_id, source_version, source_digest, alert_id, "
+                    "source_folder, published_at, deadline"
+                    ") VALUES ("
+                    "%s, 'mail', 'rls-test-src', 1, 'digest', %s, 'INBOX', "
+                    "now() - interval '2 hours', now() - interval '1 hour'"
+                    ") RETURNING id",
+                    (BOX, alert_id),
+                )
+                dec_id = cur.fetchone()[0]
+                cur.execute("SELECT status FROM dokimasia.decision WHERE id = %s", (dec_id,))
+                self.assertEqual(cur.fetchone(), ("open",))
+                cur.execute(
+                    "UPDATE dokimasia.decision SET suppress_push = true WHERE id = %s RETURNING suppress_push",
+                    (dec_id,),
+                )
+                self.assertEqual(cur.fetchone(), (True,))
+
+        # Monitor can SELECT dokimasia.decision under RLS, but cannot mutate it or expire_decisions().
+        with closing(db("dokimasia_monitor")) as conn:
+            with conn, conn.cursor() as cur:
+                cur.execute("SELECT id, status FROM dokimasia.decision WHERE id = %s", (dec_id,))
+                self.assertEqual(cur.fetchone(), (dec_id, "open"))
+        self._assert_denied(
+            "dokimasia_monitor",
+            "INSERT INTO dokimasia.decision("
+            "mailbox, kind, source_id, source_version, source_digest, alert_id, "
+            "source_folder, published_at, deadline"
+            ") VALUES (%s, 'mail', 'rls-mon-ins', 1, 'digest', %s, 'INBOX', "
+            "now() - interval '2 hours', now() - interval '1 hour')",
+            (BOX, alert_id),
+        )
+        self._assert_denied(
+            "dokimasia_monitor",
+            "UPDATE dokimasia.decision SET suppress_push = false WHERE id = %s",
+            (dec_id,),
+        )
+        self._assert_denied(
+            "dokimasia_monitor",
+            "DELETE FROM dokimasia.decision WHERE id = %s",
+            (dec_id,),
+        )
+        self._assert_denied("dokimasia_monitor", "SELECT dokimasia.expire_decisions()")
+        self._assert_denied("dokimasia_worker", "SELECT dokimasia.expire_decisions()")
+
+        # Ops can SELECT dokimasia.decision under RLS and execute dokimasia.expire_decisions().
+        with closing(db("dokimasia_ops")) as conn:
+            with conn, conn.cursor() as cur:
+                cur.execute("SELECT id, status FROM dokimasia.decision WHERE id = %s", (dec_id,))
+                self.assertEqual(cur.fetchone(), (dec_id, "open"))
+                cur.execute("SELECT dokimasia.expire_decisions()")
+                expired_count = cur.fetchone()[0]
+                self.assertGreaterEqual(expired_count, 1)
+                cur.execute("SELECT status FROM dokimasia.decision WHERE id = %s", (dec_id,))
+                self.assertEqual(cur.fetchone(), ("expired",))
+
 
 if __name__ == "__main__":
     unittest.main()
