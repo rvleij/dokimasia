@@ -565,7 +565,7 @@ class BodyReader:
         conn = self.sources.get(mailbox)
         if conn is not None:
             return conn
-        password, _ = resolve_imap_key(mailbox.split("@", 1)[0])
+        password, _ = resolve_imap_key(mailbox.split("@", 1)[0], legacy_only=True)
         conn = imaplib.IMAP4_SSL(self.host, self.port,
                                  ssl_context=ssl.create_default_context())
         conn.login(mailbox, password)

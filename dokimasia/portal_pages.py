@@ -2401,7 +2401,7 @@ def status_dashboard(
     )
     if wp_banner:
         content.append(wp_banner)
-    if au_status in ('misconfigured', 'failed', 'blocked'):
+    if au_status in ('misconfigured', 'failed', 'blocked', 'action_required'):
         banner_cls = 'panel urgent-banner' if au_status in ('failed', 'blocked') else 'panel mailclient-banner'
         ref_bits: list[str] = []
         avail_ver = str(au.get('available_version') or '').strip()
@@ -2729,6 +2729,7 @@ def _auto_update_badge(status: str | None) -> str:
         'up_to_date': ('status.auto_update.state.up_to_date', 'ok'),
         'updated': ('status.auto_update.state.updated', 'ok'),
         'update_available': ('status.auto_update.state.update_available', 'info'),
+        'action_required': ('status.auto_update.state.action_required', 'warn'),
         'updating': ('status.auto_update.state.updating', 'info'),
         'waiting_settle': ('status.auto_update.state.waiting_settle', 'info'),
         'waiting_extractor': ('status.auto_update.state.waiting_extractor', 'info'),

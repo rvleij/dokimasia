@@ -19,6 +19,7 @@ delivery script.
                         escalation becomes a dossier, byte-identical to the --no-baseline
                         shape; the pre-watermark row never appears.
 """
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import importlib.util
 import io
@@ -124,7 +125,7 @@ class WatermarkTest(unittest.TestCase):
         self.assertFalse(self.stamp.exists(), "an explicit watermark needs no stamp file")
 
     def test_zero_negative_and_garbage_raise(self):
-        for raw in ("0", "-5", "gisteren"):
+        for raw in ("0", "-5", "gisteren", "nan", "inf"):
             with self.assertRaises(ValueError, msg=raw):
                 lane_source.alerts_after(**self.base,
                                          env={"DOKIMASIA_ALERTS_AFTER": raw})
@@ -149,6 +150,32 @@ class WatermarkTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             lane_source.alerts_after(env={}, dotenv=self.base["dotenv"],
                                      stamp=ro / "alerts-watermark", now=3333.0)
+
+    def test_ops_migrates_legacy_floor_once_without_writing_worker_state(self):
+        ops = self.stamp.parent / "ops"
+        env = {"DOKIMASIA_OPS_STATE": str(ops), "DOKIMASIA_STATE_DIR": self.tmp.name}
+        self.stamp.write_text("121.25\n")
+        self.assertEqual(lane_source.alerts_after(env=env, now=222), 121.25)
+        self.assertEqual(self.stamp.read_text(), "121.25\n")
+        self.stamp.write_text("999\n")
+        self.assertEqual(lane_source.alerts_after(env=env, now=333), 121.25)
+        env["DOKIMASIA_ALERTS_AFTER"] = "500"
+        self.assertEqual(lane_source.alerts_after(env=env), 500)
+        self.assertEqual(float((ops / self.stamp.name).read_text()), 121.25)
+
+    def test_concurrent_ops_consumers_share_one_persistent_cutoff(self):
+        ops = self.stamp.parent / "ops"
+        env = {"DOKIMASIA_OPS_STATE": str(ops), "DOKIMASIA_STATE_DIR": self.tmp.name}
+        with ThreadPoolExecutor(8) as pool:
+            values = list(pool.map(lambda t: lane_source.alerts_after(env=env, now=t), range(100, 120)))
+        self.assertEqual(len(set(values)), 1)
+        target = ops / self.stamp.name
+        self.assertEqual(float(target.read_text()), values[0])
+        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+        self.assertFalse(self.stamp.exists())
+        target.write_text("damaged")
+        with self.assertRaises(RuntimeError):
+            lane_source.alerts_after(env=env, now=999)
 
 
 # ============================================================================ #

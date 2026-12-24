@@ -1,28 +1,252 @@
-# Updating & Rollback Guide
+# Updating and recovering Dokimasia
 
-This guide explains how to safely upgrade a Docker Compose Dokimasia deployment, including database backups, automatic schema migrations, secret rotation, and rollbacks.
+**Missed the bridge?** If the running version is older than `2026.12.19.1`,
+install that version explicitly before moving to `2026.12.20`. A floating
+`latest` or `edge` can skip it. If you already run a newer version, **do not
+downgrade**. Use that release's host upgrade and recovery instructions.
 
-> **Attested operator deployments:** If you run `--profile operator` with integrity attestation and deploy-watch supervision, also read [`docs/release-playbook.md`](release-playbook.md) alongside [`scripts/dokimasia-release-train.py`](../scripts/dokimasia-release-train.py).
+## Choose your update path
 
----
+Check **Status → Automatic Updates** and the running version. The updater
+uses `deployed.json` in the active configuration directory to identify a
+managed, attested deployment. The `operator` profile or an attested Ops
+image alone is insufficient. Standard Compose with the auto-update overlay
+still uses the standard path. If your deployment normally has a record and
+it is missing, stop and investigate it as an attested deployment.
 
-## Before You Upgrade
+For a second check, run this inside the existing Ops container. It reads
+only the installed version and deployment type. For a managed fleet use
+`docker exec dokimasia-ops` in place of `docker compose exec -T ops`.
+If the old image lacks the updater module, check the installed version and
+original installation procedure before continuing.
 
-1. **Check [`CHANGELOG.md`](../CHANGELOG.md)** for new optional settings in `config/instance.toml` or new release notes.
-2. **Save your current commit / tag** so rollback takes one command:
-   ```bash
-   git rev-parse HEAD > .last-known-good-sha
-   ```
-3. **Take a PostgreSQL backup** before updating:
-   ```bash
-   set -a && source .env && set +a
-   mkdir -p backups
-   docker compose exec -T postgres pg_dump -U "$PGUSER" -d "$PGDATABASE" --format=custom \
-     > "backups/dokimasia-$(date -u +%Y%m%dT%H%M%SZ).dump"
-   ls -lh backups/ | tail -n 5
-   ```
+```bash
+docker compose exec -T ops python -c 'import dokimasia; from dokimasia.auto_update import detect_deployment_mode; print(dokimasia.__version__, detect_deployment_mode())'
+```
 
----
+| Running installation | Next step |
+|---|---|
+| Standard Compose .18 or .19 | Working `apply` can take .19.1 while it is current. For manual, pinned, offline or notification-only installs use [standard recovery](#standard-compose-recovery). |
+| Attested .18, releases channel | The old updater accepts only three-part tags. Use the [attested procedure](release-playbook.md#install-the-bridge) for .19 and then .19.1. |
+| Attested .19 | Working `apply` can take .19.1 while current. Otherwise use the [attested procedure](release-playbook.md#install-the-bridge) for .19.1. |
+| .17 or older, or customized host layout | Read the intervening sections below first, especially .16 mailbox modes and .17 network, state volume and role changes. Back up the old volumes. Reconcile local files with the matching release templates before using either procedure. |
+| Already on .19.1 | Check [updater status](#recover-a-stalled-update). Follow the target release instructions when it requires a new host layout. |
+
+`v2026.12.19.1` is the Git tag. `2026.12.19.1` is the image tag. The final
+`.1` is a hotfix number. Keep all four parts. The hotfix adds **no SQL
+migration**. A move from .18 still applies .19's migration 022. Docker
+Compose **>= 2.24.0**, Dokimasia's host layout level **1**, and the database
+migration number **022** are three independent checks.
+
+## Before you upgrade
+
+1. Use the original deployment account and checkout. Check `docker compose version`,
+   `git status --short` and `git rev-parse HEAD`. Save the current commit,
+   running version, image IDs and original startup command. Resolve local
+   changes separately. Avoid forced checkouts. Back up configuration, environment
+   files, secret references and overrides privately, outside the checkout.
+2. Keep the same Compose project, profiles, ordered `-f` files and `--env-file`
+   options on **every** Compose command below. Examples assume the default
+   project. Keep `DOKIMASIA_CONFIG_DIR` pointed at the existing host config.
+   Never change mailbox write modes to complete an upgrade.
+3. Schedule a quiet window. Wait for any detached updater to exit. If automatic
+   apply is enabled, pause it through your usual configuration procedure
+   before manual recovery. A defined `[auto_update]` table takes precedence
+   over environment variables. For standard Compose set `enabled = false`
+   in that table, or set `DOKIMASIA_AUTO_UPDATE=0` if the table is absent.
+   For standard Compose, stop Ops with `docker compose stop ops` during
+   the manual update. This pauses scheduled jobs until the startup step.
+   If you abort, leave Ops stopped until you can start the compatible
+   pinned version or have verified that the old container will load a
+   disabled update policy. `docker compose start ops` reuses its original
+   environment and can resume automatic apply despite a change to `.env`.
+   On an attested host use the managed configuration workflow. Do not edit
+   the deployment record.
+4. Save a verified database backup. This example uses the running standard
+   Compose PostgreSQL service and its existing owner settings, without
+   evaluating the host environment file as shell code. On an attested host
+   use the corresponding [operator backup](release-playbook.md#install-the-bridge).
+   For an external database use its established backup and restore process.
+
+```bash
+(
+  set -eu
+  umask 077
+  mkdir -p backups
+  dump=$(mktemp backups/pre-upgrade.XXXXXXXX)
+  docker compose exec -T postgres sh -ec 'pg_dump -Fc -U "$POSTGRES_USER" -d "$POSTGRES_DB"' > "$dump"
+  docker compose exec -T postgres pg_restore --list < "$dump" > /dev/null
+  printf 'Backup archive checked %s\n' "$dump"
+)
+```
+
+Stop on any error. Listing the archive checks its contents index. A restore
+test in a separate database is the stronger check. Keep an off-host copy
+and record the filename with the saved revision.
+
+## Standard Compose recovery
+
+Use these steps for **standard Compose only**. They also work when the
+updater was disabled or missed a release. This example targets the bridge
+on a clean Git checkout. If the tag or matching images have not yet been
+published, wait. Never substitute `main`, `edge` or `latest`.
+
+**1. Select the host files.** Complete the [backup](#before-you-upgrade).
+Fetch the exact tag from the official repository and check its commit
+against the release. A detached checkout is expected here. For an archive
+installation, use the matching release archive and preserve the original
+project directory, configuration and overrides.
+
+```bash
+(
+  set -eu
+  git fetch origin tag v2026.12.19.1
+  git rev-parse 'refs/tags/v2026.12.19.1^{commit}'
+  git status --short
+)
+```
+
+Proceed only if the checkout is clean, the release commit is correct and
+the host is not already ahead of it. Keep custom Compose changes separate.
+
+```bash
+git switch --detach refs/tags/v2026.12.19.1
+```
+
+**2. Pin the images.** In your existing project environment file set
+`DOKIMASIA_IMAGE_TAG=2026.12.19.1`. Full image references in `DOKIMASIA_IMAGE`,
+`DOKIMASIA_OPERATOR_IMAGE` or `DOKIMASIA_EXTRACTOR_IMAGE` override that setting.
+Align any such references and remove conflicting shell overrides. Preserve
+your registry. Use the same version for Ops, the worker, portal, migration
+and any enabled extractor or operator images. Preserve the PostgreSQL pin.
+
+**3. Prepare and inspect.** Use host Python 3.12 or newer. Keep the
+[existing service settings](#service-environment-migration). For example,
+if your original command included `-f compose.yaml -f deploy/compose.auto-update.yaml`
+or `--profile attachments`, put those options immediately after
+`docker compose` throughout. Keep attachment extraction at its original setting.
+
+```bash
+(
+  set -eu
+  set -o pipefail
+  python3 -m dokimasia.service_env
+  docker compose config --format json | python3 -m dokimasia.service_env --check
+  docker compose config --images
+)
+```
+
+Stop if validation fails or any application image is still floating or
+mismatched. Keep rendered configuration private. Do not rerun the wizard.
+
+**4. Pull, start and verify.** Expect a brief interruption. An existing
+volume stays in place. The one-shot migration must exit successfully.
+
+```bash
+(
+  set -eu
+  docker compose pull
+  docker compose up -d
+  docker compose ps -a
+  docker compose exec -T ops python -c 'import dokimasia; print(dokimasia.__version__); raise SystemExit(dokimasia.__version__ != "2026.12.19.1")'
+  docker compose run --rm --no-deps migrate --verify
+  docker compose exec -T ops python -m dokimasia.ops --healthcheck
+)
+```
+
+Expect `2026.12.19.1`, a successful verification through 022 and healthy
+services. Allow time for startup and [verify scheduled work](getting-started.md#verify-scheduled-work).
+Check the portal through its original URL. If PostgreSQL previously skipped
+initialization, see [bootstrap recovery](#interrupted-postgresql-bootstrap).
+
+**5. Choose how to stay current.** A fixed tag is suitable for manual updates
+or `notify_only`. Automatic apply requires all active application references
+to match its channel. Restore `latest` for `releases` or `edge` for `edge`
+and the existing apply settings **only while that channel is compatible
+with your host**. Recreate with the same Compose options and verify again.
+If the channel already requires a newer layout, keep the pin and follow
+that release's host procedure first. A manual `docker compose pull` bypasses
+the updater's compatibility check.
+
+## Recover a stalled update
+
+For installations with the updater module, inspect saved state locally.
+On attested installations replace `docker compose exec -T ops` with
+`docker exec dokimasia-ops`. An empty result can mean no check has run.
+
+```bash
+docker compose exec -T ops python -m dokimasia.auto_update --status
+```
+
+| Status or symptom | What to do |
+|---|---|
+| `action_required` | Keep the current services running. Check the target release guide for host files or custom edits. A notification is sent once per revision when configured. Clearing blocks or changing `DOKIMASIA_COMPOSE_SCHEMA` cannot upgrade the host. |
+| `misconfigured` or an unreadable environment | Check the selected track, pin, mounts and service preflight. For an attested .18 tag rejection use the .19 step. Preserve private file permissions. |
+| `waiting_settle` or `waiting_extractor` | Wait for matching images and the next check. Avoid mixing revisions. |
+| `blocked` or `failed` | Check the last result, actual running images, database ledger and backup. On attested hosts follow [cutover recovery](release-playbook.md#recovery-if-cutover-times-out). Prefer a corrected release. |
+| Portal works but a job fails | Inspect [job results](getting-started.md#verify-scheduled-work). Check credentials and cutoff storage. Repeated restarts cannot repair missing settings. |
+| Newer version already partly installed | Stop further changes and compare the checkout, image labels, volumes and migration history. Use the target release's recovery guide. Do not force the bridge over a newer database. |
+
+After fixing the cause, `python -m dokimasia.auto_update --check` in Ops
+refreshes registry status without applying or notifying. It updates saved
+state. Inspect the returned status even if the command exits successfully.
+`--apply` is a real deployment request. No universal repair command can
+safely infer local edits, the intended mailbox mode or the correct database
+backup. Never use `down -v`, a hard reset or an edited migration ledger as
+a shortcut.
+
+## Automatic updates through v2026.12.19.1
+
+The hotfix teaches the updater how to recognize a future host layout.
+Automatic apply can install it only while the configured channel still
+offers it. Confirm the running version. Older updaters cannot enforce the stop.
+An image-only update leaves host files, including the PostgreSQL readiness
+probe, unchanged. Use [standard recovery](#standard-compose-recovery)
+to bring a standard checkout into sync.
+
+The updater checks `org.dokimasia.requires_compose_schema` before applying an
+update. This release requires level 1. Missing or empty labels mean level 1.
+Malformed labels stop the check. Standard Compose and notification-only setups
+show `action_required` for newer levels and send one operator notice per revision
+when notifications are configured. The current services continue running.
+Follow the target release's guide to upgrade the host files. Do not set
+`DOKIMASIA_COMPOSE_SCHEMA` by hand to bypass this check or clear blocked commits.
+
+Attested apply can hand off to a verified candidate's host upgrade helper.
+External Compose layouts, missing helpers and safely rolled-back local edits
+require operator action. Review local customizations, preserve overrides and
+credentials, then follow that release's host instructions. A failed cutover
+or an unverified rollback still requires investigation before retrying.
+
+## Interrupted PostgreSQL bootstrap
+
+If a fresh installation previously logged permission errors for the database
+init scripts, take a backup first. A healthy restart can skip those scripts
+on an existing volume. Use the fixed checkout and check the owner session.
+
+```bash
+python3 -m dokimasia.service_env
+docker compose exec -T postgres sh -c 'psql -X -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SHOW search_path" -c "\\dx vector"'
+```
+
+For the bundled database expect `dokimasia, public` and the vector extension.
+Only for an interrupted stock installation with missing defaults, review
+the two shipped hooks and replay them in order using the bootstrap owner.
+Keep any intentional custom search path and consult your database administrator
+for externally managed databases.
+
+```bash
+for hook in deploy/initdb/01-dokimasia.sql deploy/initdb/02-dokimasia-schema.sql; do
+  docker compose exec -T postgres sh -c 'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < "$hook" || exit 1
+done
+docker compose up -d
+docker compose ps -a
+```
+
+Recheck in a new session and [verify scheduled work](getting-started.md#verify-scheduled-work).
+Keep the existing volume, mailbox settings and alert watermark. An image update
+alone cannot replay host init scripts. For an unreadable or damaged alert cutoff,
+restore the last known good value from backup before resuming delivery.
 
 ## Service environment migration
 
@@ -51,31 +275,14 @@ After recreating services, check health, an ordinary synthetic message, an autho
 
 ## Standard Upgrade Procedure (Prebuilt GHCR Images)
 
-```bash
-# 1. Fetch updated compose definitions and release tags (or check out a tag such as v2026.12.14)
-git fetch origin
-git pull --ff-only origin main
-
-# 2. Prepare and validate with the same options used for startup. Stop on failure.
-python3 -m dokimasia.service_env || exit 1
-docker compose config --format json | python3 -m dokimasia.service_env --check || exit 1
-
-# 3. Pull updated multi-arch images and restart
-#    The one-shot `migrate` service automatically applies any pending SQL migrations
-#    before `dokimasia`, `ops`, and `portal` start.
-docker compose pull
-docker compose up -d
-
-# If using the offline attachment sandbox profile:
-DOKIMASIA_ATTACHMENT_EXTRACTION=1 docker compose --profile attachments pull
-DOKIMASIA_ATTACHMENT_EXTRACTION=1 docker compose --profile attachments up -d
-```
-
-*(To pin a release tag, run `git checkout vYYYY.M.N`. By default `compose.yaml` tracks the stable `:latest` tag, which advances only on tagged releases. To test merged fixes on `main` between releases, set `DOKIMASIA_IMAGE_TAG=edge` or an immutable `sha-<short>` tag in `.env` before pulling. To use Docker Hub instead of GHCR, set `DOKIMASIA_IMAGE=docker.io/rvleij/dokimasia:latest` — plus `DOKIMASIA_EXTRACTOR_IMAGE` / `DOKIMASIA_OPERATOR_IMAGE` if used — in `.env`. If building locally from source, run `docker compose -f compose.yaml -f compose.build.yaml build --pull && docker compose -f compose.yaml -f compose.build.yaml up -d` so base Debian/security updates stay current.)*
-
-> **Attested operator deployments with attachments enabled:** Standard installs pull `ghcr.io/rvleij/dokimasia-extractor` cleanly via `--profile attachments`. Attested operator fleets run `scripts/dokimasia-release-train.py release --branch origin/main --pull-image` (or `pull-extractor`), which pulls and verifies both attested images and manifests from clean `git archive` (pass `--registry-prefix docker.io/rvleij` to pull from Docker Hub). When building attested images locally, run `build-extractor` and pass `--extractor-tag` to `release` whenever extractor code or `requirements/extractor.txt` changed.
-
----
+Use [standard Compose recovery](#standard-compose-recovery) for the bridge.
+For a subsequent upgrade, read the target release instructions **before**
+changing host files. Keep the Git tag and all images on one release.
+A Git checkout alone does not pin images. The default `latest` advances
+independently, and `edge` tracks builds between releases. Immutable commit
+tags use `sha-` and the full 40-character commit. Docker Hub users can
+keep the `docker.io/rvleij` prefix. For local builds use the matching
+source revision and your existing `compose.build.yaml` override.
 
 ## Upgrading to `v2026.12.16` (Unified Mode Cutover Guide)
 
@@ -168,7 +375,7 @@ The `ops` scheduler can periodically inspect your configured container registry 
 ```toml
 [auto_update]
 enabled = true
-channel = "releases"                 # "releases" (:latest / vYYYY.M.N) or "edge" (main / :edge)
+channel = "releases"                 # "releases" (:latest / vYYYY.M.N or vYYYY.M.N.P) or "edge" (main / :edge)
 mode = "notify_only"                 # "notify_only" (no Docker socket) or "apply" (detached updater)
 check_interval_minutes = 60          # 15..1440
 registry_prefix = "ghcr.io/rvleij"   # or "docker.io/rvleij"
@@ -189,15 +396,18 @@ settle_seconds = 120                 # wait after publish so multi-arch + extrac
      ```bash
      docker compose -f compose.yaml -f deploy/compose.auto-update.yaml up -d
      ```
-     Ensure `.env` stays readable by UID `10001` (or set `user:` accordingly) so `docker compose` inside the detached updater can parse `env_file`, and ensure `DOKIMASIA_IMAGE_TAG` matches your configured channel (`latest` for `releases`, `edge` for `edge`).
+     Ensure the deployment account and actual updater UID can read the correct environment file without granting world access so `docker compose` inside the detached updater can parse `env_file`, and ensure `DOKIMASIA_IMAGE_TAG` matches your configured channel (`latest` for `releases`, `edge` for `edge`).
    - **Attested operator deployments:** When `deployed.json` is present, the detached updater automatically fetches `origin`, verifies clean `main` fast-forward and release tag constraints, runs `scripts/dokimasia-release-train.py pull` (and `pull-extractor` when needed) before touching `main`, backs up PostgreSQL before new SQL migrations, and executes `git merge --ff-only` -> `dokimasia-deploy.py deploy|migrate|verify` (plus `dokimasia.integrity check` when `[features].operator_integrity = true` or `instance.toml` is absent, respecting `[features].extractor_apparmor` / `DOKIMASIA_EXTRACTOR_APPARMOR`). Both `DOKIMASIA_WATCH_ROOT` (also passed as `DOKIMASIA_HEALTH_SOURCE_ROOT` to `integrity check`, representing the writable Git checkout) and `DOKIMASIA_CONFIG_DIR` (`/config`) must be mounted writable on `ops` (and therefore on the spawned updater), and `watch.lock` must be writable by UID `10001` (exclusive `LOCK_EX` callers open it read-write `'r+'` or `'a'` for NFSv4 compatibility).
 
 ### Built-In Safety Guardrails & Recovery
 
 - **Detached updater isolation:** Updates run inside a temporary `auto-updater-*` container spawned from the current trusted `ops` image (no secrets passed via CLI/env) so recreating `ops` mid-cutover never aborts verification or rollback. Post-cutover notifications flush via `/state-ops/auto-update-notify-outbox.json` once `ops` boots.
 - **Multi-image consistency & `:edge` rebuild matching:** If attachment extraction is active, updates wait until the extractor image matches the exact candidate commit revision. On `channel = "edge"`, same-commit `v*` release rebuilds match `:sha-<40hex>` by commit SHA and `manifest_sha` rather than raw digest so stable tag rebuilds never leave `:edge` stuck in `waiting_settle`.
-- **Automatic pre-migration backups:** Whenever a candidate includes newer `deploy/sql/NNN-*.sql` migrations (currently `001`–`018`), Dokimasia writes a verified custom-format `pg_dump` to `/state-ops/backups/pre-update-*.dump` (`0600`) inside the `dokimasia_ops_state` volume (inaccessible to mail workers) and aborts before changing `main` or containers if backup fails.
-- **Circuit breaker:** If a candidate fails verification, cutover, or healthchecks, its commit SHA is recorded in `blocked_shas` (`/state-ops/auto-update.json`) so Dokimasia never retry-loops on a broken build. A newer commit supersedes the block automatically, or you can clear it manually after fixing the cause:
+- **Automatic pre-migration backups:** Whenever a candidate includes newer `deploy/sql/NNN-*.sql` migrations (currently `001`–`022`), Dokimasia writes a verified custom-format `pg_dump` to `/state-ops/backups/pre-update-*.dump` (`0600`) inside the `dokimasia_ops_state` volume (inaccessible to mail workers) and aborts before changing `main` or containers if backup fails.
+- **Circuit breaker:** If a candidate fails verification, cutover, or healthchecks, its commit SHA is recorded in `blocked_shas` (`/state-ops/auto-update.json`) so Dokimasia never retry-loops on a broken build. A newer commit supersedes the block automatically, or you can retry the same revision after fixing and verifying the cause.
+  The command below clears **all** stored blocks. Use it only after
+  reviewing every blocked revision. It cannot resolve `action_required`.
+  Use the attested container form on managed deployments.
   ```bash
   docker compose exec ops python3 -m dokimasia.auto_update --clear-blocked
   ```
@@ -206,15 +416,19 @@ settle_seconds = 120                 # wait after publish so multi-arch + extrac
 
 ## Post-Upgrade Verification Checklist
 
+For standard Compose, use your original deployment options. For attested
+deployments use [the release proof](release-playbook.md#install-the-bridge).
+Keep diagnostic output private.
+
 ```bash
 # 1. Confirm all expected containers are running and healthy
-docker compose ps
+docker compose ps -a
 
 # 2. Confirm database migration status matches the running image
-docker compose run --rm migrate --verify
+docker compose run --rm --no-deps migrate --verify
 
 # 3. Use the actual host IP or proxy route for your portal
-curl -fsS http://127.0.0.1:8793/healthz
+curl --retry 30 --retry-connrefused --retry-all-errors --retry-delay 2 --max-time 5 -fsS http://127.0.0.1:8793/healthz
 
 # 4. Confirm ops scheduler healthcheck exits 0
 docker compose exec ops python -m dokimasia.ops --healthcheck
@@ -256,34 +470,28 @@ All secrets stay inside `.env` (or `.env.portal`) and are never baked into conta
 
 ## Rollback Procedure
 
+Pause automatic apply and record the actual running versions and migration
+state. Use [attested cutover recovery](release-playbook.md#recovery-if-cutover-times-out)
+for managed deployments. The following guidance is for standard Compose.
+
 ### Image / Code-Only Rollback (No Schema Changes)
 
 When rolling back between two releases on the **same** schema version (for example, after a code-only patch), restore the saved checkout, matching image references, overrides and original host binding together while preserving volumes and credentials. Recent releases such as `v2026.12.13` (`012-observed-iban-lifecycle.sql`) and `v2026.12.14` (`013-aligned-dkim-manual-anchor.sql`, `014-rdap-no-age-and-bimi.sql`) **do** apply schema migrations — use the **Full Database + Code Rollback** section below with your pre-upgrade dump when rolling back across those migrations. Older Compose definitions may pass the entire project environment to services again. Verify access before reopening the portal and check the worker and extractor revisions. The generated name lists can remain in place.
 
-Set `DOKIMASIA_IMAGE_TAG=<previous-version>` in `.env` (or `git checkout "$(cat .last-known-good-sha)"`), then run:
-
-```bash
-docker compose up -d
-```
+For example, .19.1 and .19 share migration 022. Restore **both** the saved
+host revision and the matching image tags, including overrides. Repeat
+the preparation, validation and health checks from [standard recovery](#standard-compose-recovery).
+Keep automatic apply paused if you return to a version without the bridge.
 
 ### Full Database + Code Rollback
 
-```bash
-set -a && source .env && set +a
-
-# 1. Stop application writers
-docker compose stop dokimasia ops portal
-
-# 2. Restore the pre-upgrade dump into a clean database
-docker compose exec -T postgres psql -U "$PGUSER" -d postgres \
-  -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '$PGDATABASE' AND pid <> pg_backend_pid();"
-docker compose exec -T postgres dropdb -U "$PGUSER" --if-exists "$PGDATABASE"
-docker compose exec -T postgres createdb -U "$PGUSER" "$PGDATABASE"
-docker compose exec -T postgres psql -U "$PGUSER" -d "$PGDATABASE" -c "CREATE EXTENSION IF NOT EXISTS vector;"
-docker compose exec -T postgres pg_restore -U "$PGUSER" -d "$PGDATABASE" --no-owner \
-  < backups/dokimasia-YYYYMMDDTHHMMSSZ.dump
-
-# 3. Restore previous image tag / commit and restart
-git checkout "$(cat .last-known-good-sha)"
-docker compose up -d
-```
+A return from .19.1 to .18 crosses migration 022. Avoid an image-only
+downgrade. Prefer a forward fix when possible. A database restore can
+discard newer messages, decisions and mailbox receipts. Arrange a maintenance
+window, stop writers, preserve the current database and snapshot all state
+volumes. Restore the verified pre-upgrade dump into a **separate clean
+database** with the corresponding roles, extensions and permissions.
+Validate it against the saved application version before switching the
+connection. Reconcile any mailbox changes and uncertain write receipts
+since the backup before resuming writes. Never drop the running database
+to troubleshoot an update.

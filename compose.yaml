@@ -40,7 +40,8 @@ services:
       - ./deploy/initdb/01-dokimasia.sql:/docker-entrypoint-initdb.d/01-dokimasia.sql:ro
       - ./deploy/initdb/02-dokimasia-schema.sql:/docker-entrypoint-initdb.d/02-dokimasia-schema.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-dokimasia} -d $${POSTGRES_DB:-dokimasia}"]
+      # The temporary initdb server accepts Unix sockets before migrations can connect.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $${POSTGRES_USER:-dokimasia} -d $${POSTGRES_DB:-dokimasia}"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -78,7 +79,7 @@ services:
       PGPORT: "5432"
       PGDATABASE: ${PGDATABASE:-dokimasia}
       PGUSER: ${PGUSER:-dokimasia}
-      DOKIMASIA_MIGRATE_COMMIT: ${DOKIMASIA_IMAGE_TAG:-v2026.12.19}
+      DOKIMASIA_MIGRATE_COMMIT: ${DOKIMASIA_IMAGE_TAG:-v2026.12.19.1}
     entrypoint: ["python", "-m", "dokimasia.migrate"]
     networks:
       - db_worker_net

@@ -177,6 +177,17 @@ class FolderPolicyTest(unittest.TestCase):
 # the incremental cursor logic
 # ===========================================================================
 class CursorLogicTest(unittest.TestCase):
+    def test_initial_fetch_failure_keeps_bounded_seed_retryable(self):
+        writer = UpdateWriter()
+        src = UpdateSource(update_folders())
+        with mock.patch.object(src, "fetch_uids", side_effect=ConnectionError):
+            with self.assertRaises(ConnectionError):
+                run_folder(src, writer, "INBOX", cap=2)
+        self.assertNotIn((ROBIN, "INBOX"), writer.cursors)
+        stats = run_folder(src, writer, "INBOX", cap=2)
+        self.assertEqual((stats["cap_hits"], stats["copies"]), (0, 2))
+        self.assertEqual(writer.cursors[(ROBIN, "INBOX")], (UV_INBOX, 3))
+
     def test_uid_path_fetches_only_above_the_cursor(self):
         writer = UpdateWriter()
         src = UpdateSource(update_folders())
@@ -247,6 +258,180 @@ class CursorLogicTest(unittest.TestCase):
         self.assertEqual(src.conn.fetch_log, [])               # never fetched
         self.assertEqual(writer.cursors[("robin@example.com", "INBOX")], (UV_INBOX, 1))
         self.assertEqual(writer.msg, {})                      # and wrote nothing
+
+
+class ConfiguredBootstrapTest(unittest.TestCase):
+    """Installer-style configuration with no existing folder cursors or live services."""
+
+    def setUp(self):
+        root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.instance = root / "instance.toml"
+        self.instance.write_text(
+            '[instance]\nname = "Fixture"\n'
+            '[mailboxes.primary]\naddress = "alice@example.org"\n'
+            'config = "/config/mailboxes/primary.toml"\n'
+            '[mailboxes.viewer]\naddress = "viewer@example.org"\nportal_only = true\n')
+        self.config = root / "mailboxes" / "primary.toml"
+        self.config.parent.mkdir()
+        self.config.write_text(
+            '[imap]\nhost = "imap.example.org"\nport = 1993\nmailbox = "alice@example.org"\n'
+            'password_env = "DOKIMASIA_IMAP_PW_PRIMARY"\n')
+        self.enterContext(mock.patch.dict(os.environ, {
+            "DOKIMASIA_INSTANCE_CONFIG": str(self.instance),
+            "DOKIMASIA_IMAP_PW_PRIMARY": "fixture-current",
+            "DOKIMASIA_PRIMARY_KEY": "fixture-obsolete",
+        }, clear=True))
+        self.enterContext(mock.patch.object(UPDATE, "dt", wraps=dt)).date.today.return_value = TODAY
+        self.enterContext(mock.patch.object(UPDATE, "resolve_dsn", return_value="fake"))
+        self.enterContext(mock.patch("dokimasia.tone.refresh_mailbox_profiles"))
+        self.enterContext(mock.patch("dokimasia.conversation.refresh_contact_identity_graph"))
+        self.alert = self.enterContext(mock.patch.object(UPDATE, "pg_ingest_alert"))
+        self.writer = self.enterContext(mock.patch.object(UPDATE, "BaselineWriter"))
+        self.writer.return_value.cursor_mailboxes.return_value = []
+        self.writer.return_value.get_cursor.return_value = None
+        writer_cur = self.writer.return_value.db.cursor.return_value.__enter__.return_value
+        writer_cur.fetchone.return_value = (False,)
+        self.connect = self.enterContext(mock.patch.object(psycopg2, "connect"))
+        self.cur = self.connect.return_value.cursor.return_value.__enter__.return_value
+        self.cur.fetchall.return_value = []
+        self.cur.fetchone.return_value = None
+        self.source = self.enterContext(mock.patch.object(UPDATE, "ImapSource"))
+        self.source.return_value.list_folders_detailed.return_value = [("", "INBOX")]
+        self.source.return_value.select_folder.return_value = (UV_INBOX, 0)
+        self.source.return_value.search_since.return_value = []
+
+    def invoke(self, *args):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            code = UPDATE.main(["--no-lane-alert", *args])
+        output = buf.getvalue()
+        for value in ("fixture-current", "fixture-obsolete", "fixture-private"):
+            self.assertNotIn(value, output + str(self.alert.call_args))
+        return code, output
+
+    def test_empty_cursor_uses_configured_mailbox_and_bounded_date_floor(self):
+        code, output = self.invoke()
+        self.assertEqual(code, 0, output)
+        self.writer.return_value.cursor_mailboxes.assert_not_called()
+        self.source.assert_called_once_with(host="imap.example.org", port=1993,
+                                            user="alice@example.org", password="fixture-current")
+        self.source.return_value.search_since.assert_called_once_with("09-Nov-2026")
+        self.assertEqual(UPDATE.FOLDER_CAP, 500)
+        self.writer.return_value.reset_cursor.assert_not_called()
+        self.assertEqual(self.writer.return_value.write_batch.call_args.kwargs["last_uid"], 0)
+
+    def test_dry_run_ignores_removed_mailboxes_and_reads_only(self):
+        self.cur.fetchall.return_value = [("removed@example.org",)]
+        code, output = self.invoke("--dry-run")
+        self.assertEqual(code, 0, output)
+        self.writer.assert_not_called()
+        self.source.assert_called_once_with(host="imap.example.org", port=1993,
+                                            user="alice@example.org", password="fixture-current")
+        self.cur.execute.assert_called_once()
+        self.assertTrue(self.cur.execute.call_args.args[0].startswith("SELECT uidvalidity"))
+        self.assertIn("date-floor 7d", output)
+
+    def test_first_run_preview_matches_newest_500_seed(self):
+        src = self.source.return_value
+        src.search_since.return_value = list(range(1, 502))
+        src.fetch_uids.return_value = []
+        code, output = self.invoke("--dry-run")
+        self.assertEqual(code, 0, output)
+        self.assertIn("newest 500", output)
+        src.fetch_uids.assert_not_called()
+        code, output = self.invoke()
+        self.assertEqual(code, 0, output)
+        fetched = [uid for call in src.fetch_uids.call_args_list for uid in call.args[0]]
+        self.assertEqual(fetched, list(range(2, 502)))
+
+    def test_new_configured_mailbox_joins_existing_cursor_without_stale_targets(self):
+        with self.instance.open("a") as stream:
+            stream.write('[mailboxes.extra]\naddress = "extra@example.org"\n')
+        self.config.with_name("extra.toml").write_text(
+            '[imap]\nhost = "other.example.org"\npassword_env = "FIXTURE_IMAP"\n')
+        os.environ["FIXTURE_IMAP"] = "fixture-private"
+        writer = self.writer.return_value
+        os.environ.update(DOKIMASIA_IMAP_HOST="stale.example.org", DOKIMASIA_IMAP_PORT="2993")
+        writer.cursor_mailboxes.return_value = ["alice@example.org", "removed@example.org"]
+        writer.get_cursor.side_effect = [(UV_INBOX, 42), None]
+        src = self.source.return_value
+        src.search_uid_after.return_value = []
+        code, output = self.invoke()
+        self.assertEqual(code, 0, output)
+        self.assertEqual([call.kwargs["user"] for call in self.source.call_args_list],
+                         ["alice@example.org", "extra@example.org"])
+        self.assertEqual([(c.kwargs["host"], c.kwargs["port"], c.kwargs["password"])
+                          for c in self.source.call_args_list],
+                         [("imap.example.org", 1993, "fixture-current"),
+                          ("other.example.org", 993, "fixture-private")])
+        src.search_uid_after.assert_called_once_with(42)
+        src.search_since.assert_called_once()
+
+    def test_explicit_alias_limits_selection_and_uses_file_reference(self):
+        with self.instance.open("a") as stream:
+            stream.write('[mailboxes.extra]\naddress = "extra@example.org"\n')
+        secret = self.config.parent / "fixture-private"
+        secret.write_text("fixture-current\n")
+        self.config.write_text(f'[imap]\nhost = "imap.example.org"\npassword_file = "{secret}"\n')
+        code, output = self.invoke("--mailbox", "primary", "--dry-run")
+        self.assertEqual(code, 0, output)
+        self.source.assert_called_once_with(host="imap.example.org", port=993,
+                                            user="alice@example.org", password="fixture-current")
+
+    def test_unknown_or_portal_only_selection_never_connects(self):
+        for target in ("viewer", "viewer@example.org", "primary@elsewhere.example"):
+            with self.subTest(target=target):
+                code, output = self.invoke("--mailbox", target)
+                self.assertEqual(code, 2, output)
+                self.source.assert_not_called()
+
+    def test_unavailable_reference_never_falls_back_to_legacy_key(self):
+        del os.environ["DOKIMASIA_IMAP_PW_PRIMARY"]
+        code, output = self.invoke("--mailbox", "alice@example.org")
+        self.assertEqual(code, 1, output)
+        self.source.assert_not_called()
+        self.alert.assert_called_once()
+
+    def test_unavailable_file_or_mismatched_address_fails_closed(self):
+        for config in ('password_file = "fixture-private"', 'mailbox = "wrong@example.org"',
+                       'password_env = "fixture-private"', 'invalid = "fixture-private'):
+            with self.subTest(config=config):
+                self.config.write_text(f'[imap]\nhost = "imap.example.org"\n{config}\n')
+                code, output = self.invoke("--dry-run")
+                self.assertEqual(code, 1, output)
+                self.source.assert_not_called()
+
+    def test_config_error_does_not_log_private_contents_or_use_stale_cursors(self):
+        self.instance.write_text('[instance]\nfixture-private = "broken"\n')
+        self.writer.return_value.cursor_mailboxes.return_value = ["primary@example.org"]
+        code, output = self.invoke()
+        self.assertEqual(code, 2, output)
+        self.source.assert_not_called()
+
+    def test_connection_errors_do_not_expose_secret_in_alert(self):
+        self.source.side_effect = ConnectionError("fixture-private")
+        code, output = self.invoke("--mailbox", "primary")
+        self.assertEqual(code, 1, output)
+        self.assertIn("ConnectionError", output)
+
+    def test_legacy_local_part_key_lookup_does_not_authorize_an_alias(self):
+        self.assertEqual(UPDATE.resolve_imap_key("primary", legacy_only=True)[0], "fixture-obsolete")
+        os.environ["DOKIMASIA_ALICE_KEY"] = "fixture-obsolete"
+        self.assertEqual(UPDATE.resolve_imap_key("alice")[0], "fixture-obsolete")
+        code, output = self.invoke("--mailbox", "alice")
+        self.assertEqual(code, 2, output)
+        self.source.assert_not_called()
+
+    def test_legacy_cursor_and_explicit_alias_with_domain(self):
+        del os.environ["DOKIMASIA_INSTANCE_CONFIG"]
+        self.writer.return_value.cursor_mailboxes.return_value = ["primary@example.org"]
+        for args in ([], ["--dry-run", "--mailbox", "primary", "--imap-domain", "example.org"]):
+            with self.subTest(args=args):
+                self.source.reset_mock()
+                code, output = self.invoke("--imap-host", "imap.example.org", *args)
+                self.assertEqual(code, 0, output)
+                self.source.assert_called_once_with(host="imap.example.org", port=993,
+                                                    user="primary@example.org", password="fixture-obsolete")
 
 
 # ===========================================================================

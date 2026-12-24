@@ -92,6 +92,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         import dokimasia
         mg_version = dokimasia.__version__
         from dokimasia.cluster_status import (
+            AUTO_UPDATE_DEGRADED_STATUSES,
             collect_docker_stack,
             is_container_ok,
             read_auto_update_status,
@@ -120,14 +121,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if isinstance(v, dict)
             },
         }
+        auto_update = read_auto_update_status()
         payload = {
-            'ok': bool(docker_ok and all_containers_ok and all_mb_ok),
+            'ok': bool(docker_ok and all_containers_ok and all_mb_ok
+                       and (auto_update or {}).get('status') not in AUTO_UPDATE_DEGRADED_STATUSES),
             'version': mg_version,
             'checked_at': int(time.time()),
             'docker_available': docker_ok,
             'deployment': read_local_deployment_summary(),
             'integrity': integ_summary,
-            'auto_update': read_auto_update_status(),
+            'auto_update': auto_update,
             'containers': containers,
             'mailboxes': mb_results,
         }

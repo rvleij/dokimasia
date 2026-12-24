@@ -10,8 +10,10 @@ The scheduled delivery lanes read the PostgreSQL ledger through this module:
 """
 from __future__ import annotations
 
+import math
 import os
 import pathlib
+import tempfile
 import time
 
 from .baseline import DOTENV, _dotenv, resolve_dsn
@@ -91,6 +93,41 @@ def ledger_mode(*, env=None, dotenv: str | None = None) -> str:
     )
 
 
+def _ops_watermark(directory: pathlib.Path, legacy: pathlib.Path, now: float | None) -> float:
+    """Import the old read-only stamp once. Never move a damaged cutoff forward."""
+    path = directory / "alerts-watermark"
+
+    def read(source: pathlib.Path) -> float:
+        value = float(source.read_text(encoding="ascii").strip())
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError("invalid cutoff")
+        return value
+
+    try:
+        try:
+            return read(path)
+        except FileNotFoundError:
+            pass
+        try:
+            value = read(legacy)
+        except FileNotFoundError:
+            value = time.time() if now is None else now
+        directory.mkdir(parents=True, exist_ok=True)
+        # Publish only a complete 0600 file. A concurrent first reader may win.
+        with tempfile.NamedTemporaryFile(dir=directory, mode="w", encoding="ascii") as tmp:
+            tmp.write(f"{value}\n")
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            try:
+                os.link(tmp.name, path)
+            except FileExistsError:
+                pass
+        return read(path)
+    except (OSError, ValueError) as exc:
+        raise RuntimeError("Cannot load or persist alert cutoff. Check Ops state and the legacy "
+                           "watermark or set DOKIMASIA_ALERTS_AFTER explicitly.") from exc
+
+
 def alerts_after(*, env=None, dotenv: str | None = None,
                  stamp: os.PathLike | str | None = None, now: float | None = None) -> float:
     """The delivery floor for the pg alert path: nothing created before it is ever delivered.
@@ -112,13 +149,16 @@ def alerts_after(*, env=None, dotenv: str | None = None,
             raise ValueError(
                 f"{WATERMARK_ENV}={raw!r}: geen epoch-tijdstip — verwacht seconden sinds "
                 "1970, bijvoorbeeld `date +%s` op het moment van de omschakeling.") from None
-        if value <= 0:
+        if not math.isfinite(value) or value <= 0:
             raise ValueError(
                 f"{WATERMARK_ENV}={raw!r}: een watermark van 0 of negatief betekent "
                 "'lever alles', ook de test- en backfill-rijen — weiger hard.")
         return value
 
     if stamp is None:
+        ops_root = (os.environ if env is None else env).get("DOKIMASIA_OPS_STATE", "").strip()
+        if ops_root:
+            return _ops_watermark(pathlib.Path(ops_root), state_dir(env=env) / "alerts-watermark", now)
         path = (state_dir(env=env) / "alerts-watermark") if _instance.has_explicit_instance(env=env) else WATERMARK_STAMP
     else:
         path = pathlib.Path(stamp)

@@ -75,6 +75,7 @@ NON_SECRET_UPDATER_ENV = (
     "DOKIMASIA_WATCH_ROOT",
     "DOKIMASIA_WATCH_RUN",
     "DOKIMASIA_COMPOSE_BASE",
+    "DOKIMASIA_COMPOSE_SCHEMA",
     "DOKIMASIA_COMPOSE_OVERLAY",
     "DOKIMASIA_INTEGRITY_EXPECTED_STATE",
     "DOKIMASIA_EXPECTED_STATE",
@@ -538,6 +539,21 @@ def _registry_get(
     return resp_headers, body, auth_token
 
 
+def _parse_compose_schema(raw: str | None) -> int:
+    if raw is None or raw == "":
+        return 1
+    if not isinstance(raw, str) or not re.fullmatch(r"[1-9][0-9]{0,2}", raw):
+        raise RegistryError("invalid required Compose schema")
+    return int(raw)
+
+
+def _current_compose_schema(env=None) -> int:
+    try:
+        return _parse_compose_schema((os.environ if env is None else env).get("DOKIMASIA_COMPOSE_SCHEMA"))
+    except RegistryError:
+        return 1
+
+
 def inspect_remote_image(
     repo_prefix: str,
     image_name: str,
@@ -569,6 +585,9 @@ def inspect_remote_image(
         isinstance(cached_meta, dict)
         and cached_meta.get("repo_tag") == repo_tag
         and cached_meta.get("digest") == top_digest
+        # Older updaters cached the digest without inspecting this label.
+        and type(cached_meta.get("requires_compose_schema")) is int
+        and 1 <= cached_meta["requires_compose_schema"] <= 999
         and _SHA40_RE.fullmatch(str(cached_meta.get("sha") or ""))
     ):
         return {
@@ -580,6 +599,7 @@ def inspect_remote_image(
             "manifest_sha": str(cached_meta.get("manifest_sha") or ""),
             "extractor_source_sha": str(cached_meta.get("extractor_source_sha") or ""),
             "created_ts": cached_meta.get("created_ts"),
+            "requires_compose_schema": cached_meta["requires_compose_schema"],
             "cached": True,
         }
 
@@ -659,6 +679,9 @@ def inspect_remote_image(
     manifest_sha = str(labels.get("org.dokimasia.build.manifest_sha") or "").strip()
     extractor_sha = str(labels.get("org.dokimasia.extractor.source_sha") or "").strip()
     created_ts = _parse_iso_ts(cfg_json.get("created") or "")
+    required = labels.get("org.dokimasia.requires_compose_schema", "")
+    if required is None:
+        raise RegistryError("invalid required Compose schema")
 
     return {
         "repo_tag": repo_tag,
@@ -669,6 +692,7 @@ def inspect_remote_image(
         "manifest_sha": manifest_sha,
         "extractor_source_sha": extractor_sha,
         "created_ts": created_ts,
+        "requires_compose_schema": _parse_compose_schema(required),
         "cached": False,
     }
 
@@ -788,10 +812,12 @@ def _commit_check_state(
             merged["last_backup"] = latest["last_backup"]
         if latest.get("last_notified_sha"):
             merged["last_notified_sha"] = latest["last_notified_sha"]
+        if latest.get("last_action_required_sha"):
+            merged["last_action_required_sha"] = latest["last_action_required_sha"]
 
         concurrent_outcome = (
             (latest.get("last_updated_at") != prev_updated_at or latest.get("checked_at") != prev_checked_at)
-            and latest.get("status") in ("updated", "blocked", "failed", "misconfigured")
+            and latest.get("status") in ("updated", "blocked", "failed", "misconfigured", "action_required")
         )
         if latest.get("status") == "updating" and updater_active:
             merged["status"] = "updating"
@@ -886,6 +912,7 @@ def check_for_update(
         "manifest_sha": cand["manifest_sha"],
         "extractor_source_sha": cand["extractor_source_sha"],
         "created_ts": cand["created_ts"],
+        "requires_compose_schema": cand.get("requires_compose_schema", 1),
     }
     cand_sha = cand["sha"]
     cand_ver = cand["version"] or current_version
@@ -960,6 +987,12 @@ def check_for_update(
 
     base_state["status"] = "update_available"
     base_state["extractor_active"] = ext_active
+    cand_req = int(cand.get("requires_compose_schema", 1))
+    host_schema = _current_compose_schema()
+    base_state.update(available_requires_compose_schema=cand_req, host_compose_schema=host_schema)
+    if cand_req > host_schema and (dep_mode == "compose" or au.mode != "apply"):
+        base_state["status"] = "action_required"
+        base_state["last_result"] = f"host compose upgrade required (schema {host_schema} to {cand_req}); see docs/updating.md"
     return _commit_check_state(base_state, prev_updated_at=prev_updated_at, prev_checked_at=prev_checked_at, cand_sha=cand_sha, check_blocked=True, check_updater=True)
 
 
@@ -983,18 +1016,31 @@ def _validate_notification_text(text: str, *, portal_link: str = "") -> str:
     for url in re.findall(r"https?://\S+", body, flags=re.I):
         if not portal_link or url != portal_link:
             raise ValueError("auto-update notice contains unexpected URL")
+    non_url = body.replace(portal_link, "") if portal_link else body
+    if "/" in non_url or "\\" in non_url or re.search(r"\b[\w.-]+\s*=", non_url):
+        raise ValueError("auto-update notice contains a path or assignment")
     return body
 
 
 def _sanitize_notice_detail(detail: str) -> str:
-    raw = re.sub(r"[\r\n\t]+", " ", str(detail or ""))
-    raw = re.sub(r"https?://\S+", "[url]", raw, flags=re.I)
-    for ch in ("@", "$", "€", "£"):
-        raw = raw.replace(ch, "_")
-    raw = re.sub(r"\b(?:EUR|USD|GBP)\b", "[cur]", raw)
-    raw = re.sub(r"\b[A-Z]{2}\d{2}[A-Z0-9]{10,30}\b", "[iban]", raw)
-    raw = re.sub(r"\b(?:PGPASSWORD|OPENAI_API_KEY|CARD_SECRET|IMAP_PW)\b", "[redacted]", raw, flags=re.I)
-    return raw.strip()[:160]
+    """Only fixed local outcomes can be exposed. Commands may contain credentials."""
+    if detail.startswith("unexpected updater error (OSError)"):
+        return "OSError"
+    if detail in (
+        "deploy failed; previous containers and main restored",
+        "deploy failed mid-cutover",
+        "database migrate failed after deploy",
+        "post-update verify and integrity check failed",
+        "post-update verify failed",
+        "post-update integrity check failed",
+        "pre-start migrate failed; existing containers untouched",
+        "post-update health check failed; previous images restored",
+        "post-update health check failed; rollback incomplete",
+        "post-migration verification failed; schema migrated so rollback skipped",
+    ):
+        return detail
+    from . import i18n
+    return i18n.t("auto_update.reason.status")
 
 
 def _format_notification(
@@ -1008,11 +1054,29 @@ def _format_notification(
     portal_link: str = "",
 ) -> str:
     from . import i18n
+    if channel not in ("edge", "releases"):
+        channel = "unknown"
+    if not _SHA40_RE.fullmatch(sha):
+        sha = ""
+    if len(version) > 48 or not _CALVER_RE.fullmatch(version) or not version.isascii():
+        version = ""
     ver_disp = version if not version or version.startswith("v") else f"v{version}"
     ref = f"{ver_disp} ({sha[:7]})" if (ver_disp and sha) else (sha[:7] or ver_disp or "unknown")
     clean_detail = _sanitize_notice_detail(detail)
     clean_backup = Path(backup_name).name if backup_name else ""
-    if event == "update_available":
+    if not re.fullmatch(r"pre-update-[0-9]+(?:T[0-9]{6}Z-v[0-9]+-to-v[0-9]+-[a-f0-9]{7})?\.dump", clean_backup):
+        clean_backup = ""
+    if event == "action_required":
+        # Never interpolate command output, checkout paths or arbitrary image labels.
+        reason_key = {
+            "external compose layout": "external",
+            "missing host upgrade helper": "missing",
+            "custom managed files": "custom",
+        }.get(detail, "schema")
+        reason = i18n.t(f"auto_update.reason.{reason_key}")
+        clean_backup = ""
+        lines = [i18n.t("auto_update.notify.action_required", ref=ref, reason=reason)]
+    elif event == "update_available":
         lines = [i18n.t("auto_update.notify.available", ref=ref, channel=channel)]
     elif event == "updated":
         lines = [i18n.t("auto_update.notify.updated", ref=ref, channel=channel)]
@@ -1057,6 +1121,8 @@ def enqueue_notification(
         txn_key = f"auto-update:misconfigured:{digest12}:{day}"
     elif event == "update_available":
         txn_key = f"auto-update:available:{sha[:12]}"
+    elif event == "action_required":
+        txn_key = f"auto-update:action_required:{sha}"
     else:
         txn_key = f"auto-update:{event}:{sha[:12]}:{day}"
 
@@ -1073,6 +1139,22 @@ def enqueue_notification(
         })
     _atomic_json(outbox_path(), {"version": 1, "items": items[-10:]})
     return items[-1]
+
+
+def _notify_action_required(state: dict, *, now=None) -> dict:
+    sha = state.get("available_sha")
+    with _state_lock():
+        latest = _read_json_dict(state_path()) or dict(state)
+        if (not sha or latest.get("available_sha") != sha or latest.get("status") != "action_required"
+                or latest.get("last_action_required_sha") == sha):
+            return latest
+        enqueue_notification(
+            "action_required", channel=latest["channel"], version=latest.get("available_version") or "",
+            sha=sha, detail=latest.get("last_result", ""), now=now,
+        )
+        latest["last_action_required_sha"] = sha
+        _atomic_json(state_path(), latest)
+        return latest
 
 
 def _operator_recipient(inst: _instance.InstanceConfig | None) -> str | None:
@@ -1123,10 +1205,7 @@ def flush_notification_outbox(*, inst: _instance.InstanceConfig | None = None) -
         if not isinstance(item, dict) or not item.get("text"):
             continue
         try:
-            text = _validate_notification_text(
-                str(item["text"]),
-                portal_link=str(item.get("portal_link") or ""),
-            )
+            text = _validate_notification_text(str(item["text"]), portal_link=_portal_link())
         except ValueError:
             # Drop malformed/legacy unverified payload rather than retrying forever.
             continue
@@ -1464,6 +1543,8 @@ def build_detached_updater_cmd(
     # Pass ONLY non-secret operational env vars; secrets never appear in docker inspect Env/Cmd.
     for key in NON_SECRET_UPDATER_ENV:
         val = str(env.get(key) or "").strip()
+        if key == "DOKIMASIA_COMPOSE_SCHEMA" and val:
+            val = str(_current_compose_schema(env))
         if val:
             cmd.extend(["-e", f"{key}={val}"])
 
@@ -1501,6 +1582,10 @@ def _save_spawn_state(check_state: dict, *, status: str, last_result: str | None
         latest = _read_json_dict(state_path())
         merged = dict(check_state)
         if latest:
+            if (latest.get("status") == "action_required"
+                    and latest.get("available_sha") == check_state.get("available_sha")
+                    and latest.get("checked_at") != check_state.get("checked_at")):
+                return latest
             merged["blocked_shas"] = _blocked_shas(latest)
             if latest.get("last_updated_at") is not None:
                 merged["last_updated_at"] = latest["last_updated_at"]
@@ -1508,6 +1593,8 @@ def _save_spawn_state(check_state: dict, *, status: str, last_result: str | None
                 merged["last_backup"] = latest["last_backup"]
             if latest.get("last_notified_sha"):
                 merged["last_notified_sha"] = latest["last_notified_sha"]
+            if latest.get("last_action_required_sha"):
+                merged["last_action_required_sha"] = latest["last_action_required_sha"]
             if latest.get("blocked_sha"):
                 merged["blocked_sha"] = latest["blocked_sha"]
                 merged["blocked_reason"] = str(latest.get("blocked_reason") or "")[:160]
@@ -1714,6 +1801,10 @@ def _record_outcome(
         })
         if backup_name:
             state["last_backup"] = Path(backup_name).name
+        if status == "action_required":
+            state.update(available_sha=target_sha, available_version=target_version)
+            state.pop("blocked_sha", None)
+            state.pop("blocked_reason", None)
         if status == "updated":
             state["current_sha"] = target_sha
             state["current_version"] = target_version or state.get("current_version", _dokimasia.__version__)
@@ -1800,6 +1891,34 @@ def _operator_integrity_enabled(*, cfg_dir: Path, env: dict[str, str] | None = N
     return True
 
 
+def _attested_compose_schema(tag: str, image_id: str) -> int:
+    """Bind the schema to the image verified by the release train, even if retagged."""
+    fmt = '{{.Id}} {{json (index .Config.Labels "org.dokimasia.requires_compose_schema")}}'
+    proc = _run_cmd(["docker", "image", "inspect", "-f", fmt, tag], timeout=15, check=False)
+    if proc.returncode != 0:
+        raise RegistryError("could not inspect attested image")
+    actual_id, _, raw = proc.stdout.partition(" ")
+    if actual_id != image_id:
+        raise RegistryError("attested image identity changed after verification")
+    try:
+        label = json.loads(raw)
+    except ValueError:
+        raise RegistryError("invalid attested image inspection result") from None
+    return _parse_compose_schema(label)
+
+
+def _has_host_bridge(repo_root: Path, target_sha: str, helper: str) -> bool:
+    git = ["git", "-c", f"safe.directory={repo_root}"]
+    exists = _run_cmd([*git, "cat-file", "-e", f"{target_sha}:{helper}"],
+                      cwd=repo_root, timeout=10, check=False)
+    if exists.returncode != 0:
+        return False
+    # cat-file also accepts symlinks. Only run a regular file from the verified tree.
+    entry = _run_cmd([*git, "ls-tree", target_sha, "--", helper],
+                     cwd=repo_root, timeout=10, check=False)
+    return entry.returncode == 0 and entry.stdout.startswith(("100644 blob ", "100755 blob "))
+
+
 def apply_attested_update(
     *,
     target_sha: str,
@@ -1811,10 +1930,41 @@ def apply_attested_update(
     cfg: _instance.AutoUpdateCfg | None = None,
 ) -> dict:
     """Execute the full attested release-train cutover inside the detached updater."""
+    from . import deployed
+
+    if not _SHA40_RE.fullmatch(target_sha):
+        raise MisconfiguredError("attested update requires a full candidate commit")
     au = cfg or resolve_config()
     repo_root = _watch_root().resolve()
     cfg_dir = _config_dir().resolve()
     backup_name = ""
+
+    def hold(reason: str) -> dict:
+        state = _record_outcome(
+            status="action_required", channel=channel, deployment_mode="attested",
+            target_sha=target_sha, target_version=target_version, last_result=reason, block_sha=False,
+        )
+        return _notify_action_required(state)
+
+    def updated() -> dict:
+        res = _record_outcome(
+            status="updated",
+            channel=channel,
+            deployment_mode="attested",
+            target_sha=target_sha,
+            target_version=target_version,
+            last_result=f"updated to {target_version or target_sha[:7]} ({target_sha[:7]})",
+            backup_name=backup_name,
+            clear_blocked=True,
+        )
+        enqueue_notification(
+            "updated",
+            channel=channel,
+            version=target_version,
+            sha=target_sha,
+            backup_name=backup_name,
+        )
+        return res
 
     with _auto_update_lock():
         # 1. Preflight writability & clean predecessor checks (never trips SHA breaker).
@@ -1826,7 +1976,6 @@ def apply_attested_update(
             raise MisconfiguredError("DOKIMASIA_WATCH_ROOT (.git) is not writable for attested auto-update")
         if not os.access(cfg_dir, os.W_OK):
             raise MisconfiguredError("DOKIMASIA_CONFIG_DIR is not writable for attested auto-update")
-        _check_attested_compose_writable(repo_root, cfg_dir)
         cur_branch = _run_cmd(
             ["git", "-c", f"safe.directory={repo_root}", "rev-parse", "--abbrev-ref", "HEAD"],
             cwd=repo_root, timeout=10, check=False,
@@ -1905,15 +2054,34 @@ def apply_attested_update(
         if pull_proc.returncode != 0:
             err = (pull_proc.stderr or pull_proc.stdout or "").strip()
             if "dubious ownership" in err.lower():
-                raise MisconfiguredError(f"git dubious ownership error in {repo_root}: {err[:120]}")
+                raise MisconfiguredError("git dubious ownership error in attested checkout")
             if "failed to pull attested image" in err:
-                raise RegistryError(f"failed to pull {app_ref}")
-            raise PermanentUpdateError(f"attested pull verification failed: {err[:140]}")
+                raise RegistryError("failed to pull attested image")
+            raise PermanentUpdateError("attested pull verification failed")
         try:
             pulled_info = json.loads(pull_proc.stdout.strip().splitlines()[-1])
-            pulled_tag = str(pulled_info["tag"])
-        except (ValueError, KeyError, IndexError) as exc:
-            raise PermanentUpdateError("missing pulled_and_verified output from release-train") from exc
+            pulled_tag = pulled_info["tag"]
+            pulled_id = pulled_info["image_id"]
+            if (pulled_info["sha"] != target_sha or not deployed.TAG.fullmatch(pulled_tag)
+                    or not _DIGEST_RE.fullmatch(pulled_id)):
+                raise ValueError
+        except (ValueError, TypeError, KeyError, IndexError):
+            raise PermanentUpdateError("invalid pulled_and_verified output from release-train") from None
+
+        bridge = _attested_compose_schema(pulled_tag, pulled_id) > _current_compose_schema()
+        helper = "scripts/dokimasia-upgrade-host.py"
+        if bridge:
+            try:
+                # Deployment commands run with cwd=repo_root, including relative overrides.
+                base = (repo_root / deployed.base_compose_path()).resolve()
+                managed = base.is_relative_to(repo_root)
+            except (OSError, RuntimeError):
+                managed = False
+            if not managed:
+                return hold("external compose layout")
+            if not _has_host_bridge(repo_root, target_sha, helper):
+                return hold("missing host upgrade helper")
+        _check_attested_compose_writable(repo_root, cfg_dir)
 
         ext_tag = ""
         if extractor_ref:
@@ -1982,24 +2150,27 @@ def apply_attested_update(
                 if ext_proc.returncode != 0:
                     err = (ext_proc.stderr or ext_proc.stdout or "").strip()
                     if "dubious ownership" in err.lower():
-                        raise MisconfiguredError(f"git dubious ownership error in {repo_root}: {err[:120]}")
+                        raise MisconfiguredError("git dubious ownership error in attested checkout")
                     if "failed to pull attested extractor image" in err:
-                        raise RegistryError(f"failed to pull {extractor_ref}")
-                    raise PermanentUpdateError(f"extractor verification failed: {err[:140]}")
+                        raise RegistryError("failed to pull attested extractor image")
+                    raise PermanentUpdateError("extractor verification failed")
                 try:
                     ext_info = json.loads(ext_proc.stdout.strip().splitlines()[-1])
-                    ext_tag = str(ext_info["tag"])
-                except (ValueError, KeyError, IndexError) as exc:
-                    raise PermanentUpdateError("missing extractor_pulled_and_verified output") from exc
+                    ext_tag = ext_info["tag"]
+                    if not deployed.TAG.fullmatch(ext_tag):
+                        raise ValueError
+                except (ValueError, TypeError, KeyError, IndexError):
+                    raise PermanentUpdateError("invalid extractor_pulled_and_verified output") from None
 
-        # 4. Pre-migration PostgreSQL backup BEFORE advancing main.
-        cand_mig = _highest_migration_in_git(repo_root, target_sha)
-        backup_name, _db_ver = backup_database_if_migrating(
-            candidate_max_version=cand_mig,
-            target_sha=target_sha,
-            cfg=au,
-            compose_project=compose_project,
-        )
+        # 4. A bridge owns its backup and migration sequence.
+        if not bridge:
+            cand_mig = _highest_migration_in_git(repo_root, target_sha)
+            backup_name, _db_ver = backup_database_if_migrating(
+                candidate_max_version=cand_mig,
+                target_sha=target_sha,
+                cfg=au,
+                compose_project=compose_project,
+            )
 
         # 5. Uninterrupted main swap + deploy.
         ff_proc = _run_cmd(
@@ -2014,25 +2185,36 @@ def apply_attested_update(
         post_deploy_script = repo_root / "scripts/dokimasia-deploy.py"
         post_verify_cmd = [sys.executable, str(post_deploy_script), "verify"]
 
-        deploy_cmd = [
-            sys.executable, str(post_deploy_script),
-            "deploy", "--tag", pulled_tag,
-        ]
+        if bridge:
+            deploy_cmd = [
+                sys.executable, str(repo_root / helper), "--attested-bridge",
+                "--target-sha", target_sha, "--tag", pulled_tag,
+            ]
+            cutover_env = {**deploy_env, "DOKIMASIA_BRIDGE_MODE": "1"}
+        else:
+            deploy_cmd = [sys.executable, str(post_deploy_script), "deploy", "--tag", pulled_tag]
+            cutover_env = deploy_env
         if ext_tag:
             deploy_cmd.extend(["--extractor-tag", ext_tag])
-        dep_proc = _run_cmd(deploy_cmd, cwd=repo_root, timeout=900, check=False, env=deploy_env)
-        if dep_proc.returncode != 0:
+        def cutover_rc(cmd, env, timeout):
+            try:
+                return _run_cmd(cmd, cwd=repo_root, timeout=timeout, check=False, env=env).returncode
+            except (OSError, subprocess.TimeoutExpired):
+                # Launch and timeout errors must pass the same rollback checks.
+                return -1
+
+        deploy_rc = cutover_rc(deploy_cmd, cutover_env, 900)
+        if deploy_rc != 0:
             rec_after = _read_json_dict(cfg_dir / "deployed.json")
             # Only reset main and report rolled_back when the ENTIRE prior deployment
             # (every container identity/health, mounted configs, and Compose files)
             # still passes pre-cutover verify on old_main.
-            ver_rollback = _run_cmd(verify_cmd, cwd=repo_root, timeout=60, check=False, env=deploy_env)
-            if str(rec_after.get("commit") or "").lower() == old_main and ver_rollback.returncode == 0:
-                reset_proc = _run_cmd(
-                    ["git", "-c", f"safe.directory={repo_root}", "reset", "--hard", old_main],
-                    cwd=repo_root, timeout=30, check=False,
-                )
-                if reset_proc.returncode == 0:
+            if (str(rec_after.get("commit") or "").lower() == old_main
+                    and cutover_rc(verify_cmd, deploy_env, 60) == 0):
+                reset_cmd = ["git", "-c", f"safe.directory={repo_root}", "reset", "--hard", old_main]
+                if cutover_rc(reset_cmd, deploy_env, 30) == 0:
+                    if bridge and deploy_rc == 76:
+                        return hold("custom managed files")
                     reason = "deploy failed; previous containers and main restored"
                     _record_outcome(
                         status="blocked",
@@ -2054,7 +2236,7 @@ def apply_attested_update(
                         backup_name=backup_name,
                     )
                     raise PermanentUpdateError(reason)
-            reason = f"deploy failed mid-cutover: {(dep_proc.stderr or '').strip()[:100]}"
+            reason = "deploy failed mid-cutover"
             _record_outcome(
                 status="failed",
                 channel=channel,
@@ -2075,6 +2257,10 @@ def apply_attested_update(
                 backup_name=backup_name,
             )
             raise PermanentUpdateError(reason)
+
+        if bridge:
+            # The verified candidate owns post-cutover verification and service names.
+            return updated()
 
         # 6. Migrate, verify, and integrity check.
         mig_proc = _run_cmd(
@@ -2158,24 +2344,7 @@ def apply_attested_update(
             )
             raise PermanentUpdateError(reason)
 
-        res = _record_outcome(
-            status="updated",
-            channel=channel,
-            deployment_mode="attested",
-            target_sha=target_sha,
-            target_version=target_version,
-            last_result=f"updated to {target_version or target_sha[:7]} ({target_sha[:7]})",
-            backup_name=backup_name,
-            clear_blocked=True,
-        )
-        enqueue_notification(
-            "updated",
-            channel=channel,
-            version=target_version,
-            sha=target_sha,
-            backup_name=backup_name,
-        )
-        return res
+        return updated()
 
 
 def _split_image_tag(image_ref: str) -> tuple[str, bool]:
@@ -2721,7 +2890,10 @@ def run_tick(*, now: float | None = None, http_get=None) -> tuple[int, dict]:
 
     state = check_for_update(cfg, inst=inst, now=ts, http_get=http_get)
     st = state.get("status")
-    if st == "update_available":
+    if st == "action_required":
+        state = _notify_action_required(state, now=ts)
+        _sent, remaining = flush_notification_outbox(inst=inst)
+    elif st == "update_available":
         if cfg.mode == "notify_only":
             cand_sha = str(state.get("available_sha") or "")
             if cand_sha and cand_sha != state.get("last_notified_sha"):
@@ -2866,7 +3038,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"status": "failed", "detail": str(exc)}, sort_keys=True), file=sys.stderr)
             return 1
         except Exception as exc:
-            detail = f"unexpected updater error ({type(exc).__name__}): {exc}"
+            detail = f"unexpected updater error ({type(exc).__name__})"
             res = _record_outcome(
                 status="error",
                 channel=args.channel,
