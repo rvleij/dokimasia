@@ -134,8 +134,8 @@ class ServiceEnvironmentTests(unittest.TestCase):
             service_env.validate_rendered(self.config, config)
 
     @unittest.skipUnless(os.environ.get("COMPOSE_CLI"), "set COMPOSE_CLI to run Compose config")
-    def test_isolated_cutover_config_and_role_probes(self):
-        from dokimasia import compose_isolation, migrate
+    def test_isolated_cutover_config(self):
+        from dokimasia import compose_isolation
 
         self.customize()
         overlay = self.root / "isolated.yaml"
@@ -156,17 +156,14 @@ class ServiceEnvironmentTests(unittest.TestCase):
         self.assertNotIn("dokimasia", services)
         env = services["migrate"]["environment"]
         self.assertEqual(env["DOKIMASIA_VERIFY_MAILBOX_ROLES"], "1")
-        env["DOKIMASIA_INSTANCE_CONFIG"] = str(self.instance)
-        specs = migrate._configured_mailbox_role_specs(env)
-        self.assertEqual([x[0] for x in specs], ["primary", "second"])
-        for label, _, pw in specs:
+        self.assertEqual(env["DOKIMASIA_INSTANCE_CONFIG"], "/config/instance.toml")
+        for label in ("primary", "second"):
+            pw = env[service_env.mailbox_db_env_key(label)]
+            self.assertTrue(pw)
             worker = services["dokimasia-" + label]["environment"]
             self.assertEqual(worker["DOKIMASIA_WORKER_PGPASSWORD"], pw)
             self.assertEqual(worker["DOKIMASIA_RELATION_LIVE_KEY"], "fixture")
             self.assertEqual(worker["DOKIMASIA_RELATION_LIVE_LIMIT_HOUR"], "2")
-        del env["DOKIMASIA_MB_SECOND_PGPASSWORD"]
-        with self.assertRaises(RuntimeError):
-            migrate._configured_mailbox_role_specs(env)
 
     @unittest.skipUnless(os.environ.get("COMPOSE_CLI"), "set COMPOSE_CLI to run Compose config")
     def test_effective_compose_profiles_and_dedicated_portal_file(self):

@@ -124,6 +124,18 @@ class WorkerJobsAndIsolationUnitTests(unittest.TestCase):
                 sorted(res["added_env_keys"]),
                 ["DOKIMASIA_MB_PRIMARY_PGPASSWORD", "DOKIMASIA_MB_SECOND_PGPASSWORD"],
             )
+            # Login discovery runs in the migration image, where psycopg2 is installed.
+            env = {
+                "DOKIMASIA_INSTANCE_CONFIG": str(cfg_dir / "instance.toml"),
+                "DOKIMASIA_VERIFY_MAILBOX_ROLES": "1",
+                "DOKIMASIA_MB_PRIMARY_PGPASSWORD": "primary-fixture",
+                "DOKIMASIA_MB_SECOND_PGPASSWORD": "second-fixture",
+            }
+            specs = migrate._configured_mailbox_role_specs(env)
+            self.assertEqual([x[0] for x in specs], ["primary", "second"])
+            del env["DOKIMASIA_MB_SECOND_PGPASSWORD"]
+            with self.assertRaises(RuntimeError):
+                migrate._configured_mailbox_role_specs(env)
             yaml_text = out_yaml.read_text(encoding="utf-8")
             self.assertIn('profiles: ["shared-disabled"]', yaml_text)
             self.assertIn("dokimasia-primary:", yaml_text)
