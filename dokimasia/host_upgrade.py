@@ -449,7 +449,7 @@ def run_host_upgrade(
             return 1, {"ok": False, "code": "attested_verify_failed", "error": f"verify failed (rc={ver_proc.returncode})"}
 
         integ_proc = run_cmd(
-            [sys.executable, "-m", "dokimasia.integrity", "check"],
+            [sys.executable, "-m", "dokimasia.integrity", "check", "--dry-run"],
             cwd=install_dir,
             env=deploy_env,
             timeout=120,

@@ -403,5 +403,280 @@ class ReleaseTrainModularTests(unittest.TestCase):
             self.assertEqual(seen, [target, target])
 
 
+class InfraSidecarAttestedDeployTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "repo"
+        self.cfg_dir = Path(self.tmp.name) / "extcfg"
+        self.root.mkdir()
+        self.cfg_dir.mkdir()
+        (self.root / "deploy").mkdir()
+        (self.root / d.BASE).write_text("services:\n  ops:\n    image: dokimasia:old\n", encoding="utf-8")
+        (self.root / d.OVERLAY).write_text("services:\n  attachment-extractor:\n    image: dokimasia:ext-old\n", encoding="utf-8")
+        self.inst_file = self.cfg_dir / "instance.toml"
+        self.inst_file.write_text(MINIMAL_INSTANCE_TOML, encoding="utf-8")
+        (self.cfg_dir / "brands-custom.toml").write_text('[brands]\n"CustomCorp" = ["customcorp.example"]\n', encoding="utf-8")
+        self.prod_compose = self.cfg_dir / "compose.prod.yaml"
+        self.prod_overlay = self.cfg_dir / "compose.attachments.yaml"
+        self.prod_overlay.write_text("services:\n  attachment-extractor:\n    image: dokimasia:extractor-old\n", encoding="utf-8")
+
+    def _write_prod_compose(self, tag: str, *, include_infra: tuple[str, ...] = ("egress-proxy", "migrate", "admin")):
+        svcs = [s for s in d.active_services().values() if s != d.EXTRACTOR] + list(include_infra)
+        self.prod_compose.write_text(
+            "services:\n" + "".join(f"  {s}:\n    image: {tag}\n" for s in svcs),
+            encoding="utf-8",
+        )
+
+    def _make_item(self, name: str, image_id: str, *, include_inst: bool = True, healthy: bool = True):
+        return {
+            "Id": f"{name}-{image_id[-6:]}",
+            "Image": image_id,
+            "State": {
+                "StartedAt": "2026-01-01T00:00:00Z",
+                "Running": True,
+                "Health": {"Status": "healthy" if healthy else "starting"},
+            },
+            "Config": {
+                "Env": (
+                    ["DOKIMASIA_ATTACHMENT_EXTRACTION=1", "DOKIMASIA_INSTANCE_CONFIG=/config/instance.toml"]
+                    if include_inst else []
+                ),
+            },
+            "Mounts": (
+                [{"Source": str(self.inst_file), "Destination": "/config/instance.toml", "RW": False}]
+                if include_inst else []
+            ),
+            "RestartCount": 0,
+        }
+
+    def test_deploy_upgrades_egress_first_migrate_tag_only_and_admin_last_and_records_infra_units(self):
+        old_app = "sha256:" + "1" * 64
+        new_app = "sha256:" + "2" * 64
+        ext_img = "sha256:" + "3" * 64
+        commit = "c" * 40
+        bundle = {"components": {"daemon": {"sha": "a" * 64}}}
+        with patch.multiple(d, ROOT=self.root, CONFIG=self.cfg_dir, RUN=self.cfg_dir), patch.dict(
+            os.environ,
+            {"DOKIMASIA_COMPOSE_BASE": "", "DOKIMASIA_COMPOSE_OVERLAY": "", "DOKIMASIA_INSTANCE_CONFIG": str(self.inst_file)},
+            clear=False,
+        ):
+            self._write_prod_compose("dokimasia:deploy-old")
+            runtime = {u: self._make_item(u, ext_img if u == d.EXTRACTOR else old_app, include_inst=(u != d.EXTRACTOR))
+                       for u in d.active_names()}
+            infra_runtime = {u: self._make_item(u, old_app, include_inst=False) for u in d.INFRA_CONTAINERS}
+            pre_rec = {
+                "at": 100, "tag": "dokimasia:deploy-old", "commit": "a" * 40,
+                "image_id": old_app, "mode": "move",
+                "units": {k: d.identity(v) for k, v in runtime.items()},
+                "infra_units": {k: d.identity(v) for k, v in infra_runtime.items()},
+                "configs": dict.fromkeys(d.active_daemons(), "ok"),
+                "compose": {d.BASE: "old1", d.OVERLAY: "old2"},
+            }
+            (self.cfg_dir / "deployed.json").write_text(json.dumps(pre_rec), encoding="utf-8")
+            (self.cfg_dir / "deployed-history.jsonl").write_text(
+                json.dumps({"event": "record", **pre_rec}, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+            built_imgs = {
+                "dokimasia:deploy-new": {"Id": new_app, "Config": {"Labels": deploy_cli.labels(bundle, commit)}},
+                "dokimasia:extractor-old": {"Id": ext_img},
+            }
+            up_order: list[list[str]] = []
+
+            def fake_up(images, *, restoring=False, force_recreate=False):
+                self.assertNotIn("migrate", images)
+                up_order.append(sorted(images.keys()))
+                for u, img in images.items():
+                    if u in d.INFRA_CONTAINERS:
+                        infra_runtime[u] = self._make_item(u, img, include_inst=False)
+                    else:
+                        runtime[u] = self._make_item(u, img, include_inst=(u != d.EXTRACTOR))
+
+            def fake_compose_images():
+                out = dict.fromkeys(d.active_units(), "dokimasia:deploy-old") | {d.EXTRACTOR: "dokimasia:extractor-old"}
+                for svc in d.INFRA_SERVICES:
+                    out[svc] = "dokimasia:deploy-old"
+                return out
+
+            def fake_observed(tag, cmt, images, *, wait, origin):
+                # Admin must NOT have been recreated yet while waiting for app units!
+                self.assertEqual(infra_runtime["admin"]["Image"], old_app)
+                self.assertEqual(infra_runtime["egress-proxy"]["Image"], new_app)
+                return (
+                    dict(
+                        at=123, tag=tag, commit=cmt, image_id=images["ops"], mode="move",
+                        units={k: d.identity(v) for k, v in runtime.items()},
+                        configs=dict.fromkeys(d.active_daemons(), "ok"),
+                        compose=d.compose_proof(),
+                        origin=origin,
+                    ),
+                    {},
+                )
+
+            with patch.multiple(
+                deploy_cli,
+                revision=lambda: commit,
+                manifest_at=lambda _: bundle,
+                build_manifest=lambda _: bundle,
+                image=built_imgs.__getitem__,
+                compose_images=fake_compose_images,
+                observed_record=fake_observed,
+                review_v4_phase=lambda: "pre-017",
+                up=fake_up,
+            ), patch.object(d, "observe", side_effect=lambda: runtime), patch.object(
+                d, "observe_infra", side_effect=lambda: infra_runtime
+            ), patch.object(
+                d, "config_proof", return_value="ok"
+            ), patch.object(
+                d, "mounted_config_proof", return_value="ok"
+            ):
+                deploy_cli.deploy("dokimasia:deploy-new")
+                self.assertEqual(up_order[0], ["egress-proxy"])
+                self.assertEqual(up_order[-1], ["admin"])
+                self.assertEqual(len(up_order), 3)
+                self.assertNotIn("egress-proxy", up_order[1])
+                self.assertNotIn("admin", up_order[1])
+                patched_text = self.prod_compose.read_text(encoding="utf-8")
+                self.assertNotIn("dokimasia:deploy-old", patched_text)
+                self.assertIn("  migrate:\n    image: dokimasia:deploy-new\n", patched_text)
+                self.assertIn("  egress-proxy:\n    image: dokimasia:deploy-new\n", patched_text)
+                self.assertIn("  admin:\n    image: dokimasia:deploy-new\n", patched_text)
+                saved = d.read_record()
+                self.assertEqual(set(saved["infra_units"].keys()), {"egress-proxy", "admin"})
+                self.assertEqual(saved["infra_units"]["admin"]["image_id"], new_app)
+                self.assertEqual(saved["infra_units"]["egress-proxy"]["image_id"], new_app)
+                self.assertEqual(d.differences(saved, runtime, infra_actual=infra_runtime), [])
+
+                # Drift on admin or egress-proxy is caught by differences()
+                drifted_infra = dict(infra_runtime, admin=self._make_item("admin", old_app, include_inst=False))
+                diffs = d.differences(saved, runtime, infra_actual=drifted_infra)
+                self.assertTrue(any(f["unit"] == "admin" and f["reason"] == "image_id_drift" for f in diffs))
+
+    def test_validate_attested_services_enforces_admin_secret_and_port_isolation(self):
+        base = {s: {} for s in d.active_services().values()}
+        base["migrate"] = {"environment": {"DOKIMASIA_COMPOSE_SCHEMA": "2"}}
+        base["admin"] = {"environment": {
+            "DOKIMASIA_EGRESS_TOKEN_ADMIN": "ok-admin-token",
+            "HTTP_PROXY": "http://admin:ok-admin-token@egress-proxy:3131",
+            "HTTPS_PROXY": "http://admin:ok-admin-token@egress-proxy:3131",
+        }}
+        d.validate_attested_services(base)
+
+        for secret_key in (
+            "PGPASSWORD",
+            "DOKIMASIA_WORKER_PGPASSWORD",
+            "OPENAI_API_KEY",
+            "DEEPINFRA_API_KEY",
+            "VIRUSTOTAL_API_KEY",
+            "DOKIMASIA_EGRESS_FETCH_TOKEN",
+            "DOKIMASIA_TELEGRAM_BOT_TOKEN",
+            "DOKIMASIA_IMAP_PW_ALPHA",
+            "DOKIMASIA_EGRESS_TOKEN_WORKER",
+        ):
+            bad = dict(base, admin={"environment": {secret_key: "super-secret-leak"}})
+            with self.subTest(secret_key=secret_key), self.assertRaises(ValueError) as ctx:
+                d.validate_attested_services(bad)
+            self.assertNotIn("super-secret-leak", str(ctx.exception))
+
+        # List-form admin.environment
+        valid_list = dict(base, admin={"environment": [
+            "DOKIMASIA_EGRESS_TOKEN_ADMIN=ok",
+            "HTTP_PROXY=http://admin:ok@egress-proxy:3131",
+            "PLAIN_FLAG",
+        ]})
+        d.validate_attested_services(valid_list)
+
+        for entry in (
+            "PGPASSWORD=super-secret-leak",
+            "DEEPINFRA_API_KEY=super-secret-leak",
+            "DOKIMASIA_IMAP_PW_ALPHA=super-secret-leak",
+        ):
+            bad_list = dict(base, admin={"environment": [entry]})
+            with self.subTest(list_entry=entry.split("=", 1)[0]), self.assertRaises(ValueError) as ctx:
+                d.validate_attested_services(bad_list)
+            self.assertNotIn("super-secret-leak", str(ctx.exception))
+
+        for bad_shape in ("bad-string", [123]):
+            bad_env = dict(base, admin={"environment": bad_shape})
+            with self.subTest(bad_shape=bad_shape), self.assertRaises(ValueError):
+                d.validate_attested_services(bad_env)
+
+        bad_port = dict(base, admin={"ports": [{"published": "9000"}]})
+        with self.assertRaisesRegex(ValueError, "must not publish ports"):
+            d.validate_attested_services(bad_port)
+
+    def test_patch_application_images_rejects_literal_infra_image_in_base_when_target_is_overlay(self):
+        with patch.multiple(d, ROOT=self.root, CONFIG=self.cfg_dir, RUN=self.cfg_dir), patch.dict(
+            os.environ, {"DOKIMASIA_INSTANCE_CONFIG": str(self.inst_file)}, clear=False
+        ):
+            base_lines = ["services:"]
+            for svc in d.active_services().values():
+                if svc != d.EXTRACTOR:
+                    base_lines += [f"  {svc}:", "    image: ${DOKIMASIA_IMAGE:-dokimasia:old}"]
+            base_lines += [
+                "  admin:",
+                "    image: ghcr.io/rvleij/dokimasia-attested:old",
+            ]
+            overlay_lines = ["services:"]
+            for svc in d.active_services().values():
+                if svc != d.EXTRACTOR:
+                    overlay_lines += [f"  {svc}:", "    image: dokimasia:old"]
+            base_raw = ("\n".join(base_lines) + "\n").encode("utf-8")
+            overlay_raw = ("\n".join(overlay_lines) + "\n").encode("utf-8")
+            tags = {s: "dokimasia:old" for s in d.active_services().values() if s != d.EXTRACTOR}
+            with self.assertRaisesRegex(ValueError, r"incomplete Compose application image declarations: admin"):
+                deploy_cli.patch_application_images(
+                    base_raw, overlay_raw, tags, "dokimasia:new",
+                    infra={"admin": "ghcr.io/rvleij/dokimasia-attested:old"},
+                )
+
+    def test_verify_catches_infra_drift_on_legacy_deployed_json_and_patch_is_backward_compat(self):
+        old_app = "sha256:" + "1" * 64
+        new_app = "sha256:" + "2" * 64
+        ext_img = "sha256:" + "3" * 64
+        (self.cfg_dir / "watch.lock").write_text("", encoding="utf-8")
+        with patch.multiple(d, ROOT=self.root, CONFIG=self.cfg_dir, RUN=self.cfg_dir), patch.dict(
+            os.environ, {"DOKIMASIA_INSTANCE_CONFIG": str(self.inst_file)}, clear=False
+        ):
+            # Patch works cleanly when optional sidecars are absent from compose.prod.yaml
+            self._write_prod_compose("dokimasia:old", include_infra=())
+            base_raw = self.prod_compose.read_bytes()
+            overlay_raw = self.prod_overlay.read_bytes()
+            tags = {s: "dokimasia:old" for s in d.active_services().values() if s != d.EXTRACTOR}
+            new_base, new_overlay = deploy_cli.patch_application_images(
+                base_raw, overlay_raw, tags, "dokimasia:new", infra={"migrate": "dokimasia:old"},
+            )
+            self.assertIn(b"dokimasia:new", new_base)
+            self.assertEqual(new_overlay, overlay_raw)
+
+            # Legacy deployed.json without infra_units still flags drifting running admin/egress-proxy in verify
+            runtime = {u: self._make_item(u, ext_img if u == d.EXTRACTOR else new_app, include_inst=(u != d.EXTRACTOR))
+                       for u in d.active_names()}
+            legacy_rec = {
+                "at": 100, "tag": "dokimasia:new", "commit": "a" * 40,
+                "image_id": new_app, "mode": "move",
+                "units": {k: d.identity(v) for k, v in runtime.items()},
+                "configs": dict.fromkeys(d.active_daemons(), "ok"),
+                "compose": d.compose_proof(),
+            }
+            (self.cfg_dir / "deployed.json").write_text(json.dumps(legacy_rec), encoding="utf-8")
+            drifted = {
+                "admin": self._make_item("admin", old_app, include_inst=False),
+                "egress-proxy": self._make_item("egress-proxy", new_app, include_inst=False),
+            }
+            out_buf = __import__("io").StringIO()
+            with patch.object(d, "observe", return_value=runtime), \
+                 patch.object(d, "observe_infra", return_value=drifted), \
+                 patch.object(d, "config_proof", return_value="ok"), \
+                 patch.object(d, "mounted_config_proof", return_value="ok"), \
+                 patch("sys.argv", ["dokimasia-deploy.py", "verify"]), \
+                 patch("sys.stdout", out_buf):
+                rc = deploy_cli.main()
+            self.assertEqual(rc, 1)
+            payload = json.loads(out_buf.getvalue())
+            self.assertTrue(any(f["unit"] == "admin" and f["reason"] == "image_id_drift" for f in payload["failures"]))
+
+
 if __name__ == "__main__":
     unittest.main()

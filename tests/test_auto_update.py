@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import socket
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -931,22 +932,25 @@ class BackupTests(AutoUpdateTestBase):
             return _completed(cmd, stdout="t\n")
         if "MAX(version)" in " ".join(cmd):
             return _completed(cmd, stdout=f"{self.version}\n")
+        if "rolcanlogin" in " ".join(cmd):
+            return _completed(cmd, stdout=f"{getattr(self, 'backup_role_login', 't')}\n")
         raise AssertionError(cmd)
 
     def fake_job(self, cmd, **kwargs):
         name = f"pre-update-20261220T000000Z-v{self.version}-to-v30-{SHA_B[:7]}.dump"
         return _completed(cmd, stdout=json.dumps({
-            "ok": True, "sha256": "a" * 64, "sha256_path": f"/admin-backups/{name}.sha256",
+            "ok": True, "sha256": "a" * 64, "size_bytes": 123456,
+            "sha256_path": f"/admin-backups/{name}.sha256",
             "metadata": {
-                "filename": name, "schema_version": self.version,
+                "filename": name, "schema_version": self.version, "size_bytes": 123456,
                 "backup_role": "owner" if self.version < 25 else "dokimasia_backup",
             },
         }))
 
-    def run_backup(self, candidate=30):
+    def run_backup(self, candidate=30, stats_out=None):
         return au.backup_database_if_migrating(
             candidate_max_version=candidate, target_sha=SHA_B, cfg=self.cfg,
-            backup_image=DIGEST_AMD64, rendered=self.rendered,
+            backup_image=DIGEST_AMD64, rendered=self.rendered, stats_out=stats_out,
         )
 
     def test_backup_runs_only_for_new_migrations_in_a_private_socketless_job(self):
@@ -962,6 +966,8 @@ class BackupTests(AutoUpdateTestBase):
         self.assertIn("--dsn-stdin", cmd)
         self.assertNotIn("--bootstrap-readonly", cmd)
         self.assertEqual(cmd[cmd.index("--retain") + 1], "2")
+        self.assertEqual(cmd[cmd.index("--timeout") + 1], "1200")
+        self.assertEqual(self.job.call_args.kwargs["timeout"], 1230)
         self.assertEqual(cmd[cmd.index("--network") + 1], "project_worker")
         self.assertEqual(cmd.count("--mount"), 1)
         self.assertIn("type=volume,source=private_backups,target=/admin-backups", cmd)
@@ -1014,9 +1020,72 @@ class BackupTests(AutoUpdateTestBase):
         self.assertEqual(self.job.call_args.kwargs["input"], "postgresql://owner:owner-only@postgres:5432/mail_db")
         self.version = 25
         self.source.pop("DOKIMASIA_BACKUP_PGPASSWORD")
-        with self.assertRaises(au.BackupError):
+        with self.assertRaises(au.BackupMisconfiguredError) as ctx:
             self.run_backup()
+        self.assertIsInstance(ctx.exception, au.MisconfiguredError)
+        self.assertIsInstance(ctx.exception, au.BackupError)
+        self.assertIn("DOKIMASIA_BACKUP_PGPASSWORD", str(ctx.exception))
+        self.assertNotIn("owner-only", str(ctx.exception))
         self.job.assert_called_once()
+
+    def test_preflight_rejects_missing_password_and_nologin_or_missing_role_without_leaking_secrets(self):
+        self.version = 25
+        # Code-only update skips backup preflight even without password
+        self.source.pop("DOKIMASIA_BACKUP_PGPASSWORD")
+        res_skip = au.preflight_backup_readiness(
+            candidate_max_version=25, cfg=self.cfg, rendered=self.rendered,
+        )
+        self.assertTrue(res_skip["ok"])
+        self.assertFalse(res_skip["migration_needed"])
+
+        # Migration with missing DOKIMASIA_BACKUP_PGPASSWORD fails as BackupMisconfiguredError
+        with self.assertRaises(au.BackupMisconfiguredError) as ctx_pw:
+            au.preflight_backup_readiness(
+                candidate_max_version=30, cfg=self.cfg, rendered=self.rendered,
+            )
+        self.assertIn("DOKIMASIA_BACKUP_PGPASSWORD", str(ctx_pw.exception))
+        self.assertNotIn("owner-only", str(ctx_pw.exception))
+
+        # Restore password, test NOLOGIN and missing role
+        self.source["DOKIMASIA_BACKUP_PGPASSWORD"] = "backup-secret-value"
+        for val, expected in (("f", "NOLOGIN"), ("missing", "missing")):
+            self.backup_role_login = val
+            with self.subTest(rolcanlogin=val):
+                with self.assertRaises(au.BackupMisconfiguredError) as ctx_role:
+                    au.preflight_backup_readiness(
+                        candidate_max_version=30, cfg=self.cfg, rendered=self.rendered,
+                    )
+                self.assertIn(expected, str(ctx_role.exception))
+                self.assertNotIn("backup-secret-value", str(ctx_role.exception))
+                self.assertNotIn("owner-only", str(ctx_role.exception))
+
+        # Healthy role passes preflight
+        self.backup_role_login = "t"
+        res_ok = au.preflight_backup_readiness(
+            candidate_max_version=30, cfg=self.cfg, rendered=self.rendered,
+        )
+        self.assertEqual(res_ok, {"ok": True, "migration_needed": True, "db_ver": 25, "role_ready": True})
+
+    def test_configurable_backup_timeout_and_telemetry(self):
+        self.cfg = inst.AutoUpdateCfg(
+            enabled=True, backup_before_migration=True, backup_retain=2, backup_timeout_seconds=1800,
+        )
+        stats: dict = {}
+        name, ver = self.run_backup(stats_out=stats)
+        self.assertEqual(ver, 29)
+        self.assertTrue(name.endswith(".dump"))
+        cmd = self.job.call_args.args[0]
+        self.assertEqual(cmd[cmd.index("--timeout") + 1], "1800")
+        self.assertEqual(self.job.call_args.kwargs["timeout"], 1830)
+        self.assertEqual(stats.get("size_bytes"), 123456)
+        self.assertIn("elapsed_s", stats)
+
+        # Timeout reports elapsed and limit cleanly
+        self.job.side_effect = subprocess.TimeoutExpired(cmd, 1800)
+        with self.assertRaises(au.BackupError) as raised:
+            self.run_backup()
+        self.assertIn("limit 1800s", str(raised.exception))
+        self.assertIn("timed out", str(raised.exception))
 
     def test_failed_or_unverified_job_aborts_without_retry_or_leaking_output(self):
         for result in (_completed([], rc=1, stderr="private"), _completed([], stdout='{"ok": true}')):
@@ -1107,12 +1176,21 @@ class DetachedSpawnerTests(AutoUpdateTestBase):
             res = au.spawn_updater(check_state, cfg, now=1800000000.0)
         self.assertEqual(res["status"], "misconfigured")
         self.assertEqual(res.get("blocked_shas"), {})
+        self.assertGreater(res.get("next_retry_at", 0), 1800000000.0)
         self.assertTrue(au.outbox_path().is_file())
         au.outbox_path().unlink()
 
+        # Within backoff window, spawn_updater refuses to respawn tightly.
+        with mock.patch("dokimasia.auto_update._docker_available", return_value=True), \
+             mock.patch("dokimasia.auto_update._run_cmd") as mock_ps:
+            res_backoff = au.spawn_updater(check_state, cfg, now=1800000060.0)
+        self.assertEqual(res_backoff["status"], "misconfigured")
+        mock_ps.assert_not_called()
+
+        # After backoff expires, spawn_updater proceeds normally.
         with mock.patch("dokimasia.auto_update._docker_available", return_value=True), \
              mock.patch("dokimasia.auto_update._run_cmd", return_value=_completed([], stdout="updater-cid\n")):
-            res2 = au.spawn_updater(check_state, cfg, now=1800000000.0)
+            res2 = au.spawn_updater(check_state, cfg, now=float(res["next_retry_at"]) + 1.0)
         self.assertEqual(res2["status"], "updating")
 
     def test_updater_running_and_spawn_handle_docker_ps_failures(self):
@@ -1154,6 +1232,7 @@ class AttestedUpdateTests(AutoUpdateTestBase):
             "UNRELATED_SECRET": "not-for-migration",
         }}}}
         self.enterContext(mock.patch.object(au, "_attested_backup_config", return_value=rendered))
+        self.enterContext(mock.patch.object(au, "preflight_backup_readiness", return_value={"ok": True}))
 
     def _init_git_repo(self, *, bridge=False) -> tuple[str, str]:
         git_base = ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com"]
@@ -1515,7 +1594,12 @@ class AttestedUpdateTests(AutoUpdateTestBase):
             if len(cmd) >= 4 and cmd[0] == "git" and cmd[3] == "merge":
                 seq.append("git:merge")
                 return real_run(cmd, **kwargs)
+            if cmd[:3] == ["docker", "inspect", "-f"] and cmd[-1] == "dokimasia-admin":
+                return _completed(cmd, rc=0, stdout=f"true {DIGEST_IDX}\n")
             if cmd[:2] == ["docker", "exec"] and "dokimasia.integrity" in cmd:
+                self.assertIn("dokimasia-admin", cmd)
+                self.assertNotIn("dokimasia-ops", cmd)
+                self.assertIn("--dry-run", cmd)
                 seq.append("integrity:check")
                 return _completed(cmd, rc=0, stdout=json.dumps({"verdict": "ok"}))
             return real_run(cmd, **kwargs)
@@ -1553,6 +1637,9 @@ class AttestedUpdateTests(AutoUpdateTestBase):
             )
         )
         integ_cmd = next(c for c in captured_cmds if c[:2] == ["docker", "exec"] and "dokimasia.integrity" in c)
+        self.assertIn("dokimasia-admin", integ_cmd)
+        self.assertNotIn("dokimasia-ops", integ_cmd)
+        self.assertIn("--dry-run", integ_cmd)
         self.assertIn(f"DOKIMASIA_HEALTH_SOURCE_ROOT={resolved_root}", integ_cmd)
 
     def test_attested_update_skips_integrity_when_operator_integrity_false(self):
@@ -1593,7 +1680,7 @@ class AttestedUpdateTests(AutoUpdateTestBase):
             if len(cmd) >= 4 and cmd[0] == "git" and cmd[3] == "merge":
                 seq.append("git:merge")
                 return real_run(cmd, **kwargs)
-            if cmd[:2] == ["docker", "exec"] and "dokimasia.integrity" in cmd:
+            if "dokimasia.integrity" in cmd:
                 raise AssertionError("integrity check must not run when operator_integrity = false")
             return real_run(cmd, **kwargs)
 
@@ -1627,7 +1714,7 @@ class AttestedUpdateTests(AutoUpdateTestBase):
                 return _completed(cmd, stdout=f'{DIGEST_IDX} ""\n')
             if len(cmd) >= 4 and cmd[0] == "git" and cmd[3] == "fetch":
                 return _completed(cmd, rc=0)
-            if cmd[:2] == ["docker", "exec"] and "dokimasia.integrity" in cmd:
+            if "dokimasia.integrity" in cmd:
                 raise AssertionError("integrity check must not run when operator_integrity = false")
             return real_run(cmd, **kwargs)
 
@@ -1674,7 +1761,12 @@ class AttestedUpdateTests(AutoUpdateTestBase):
                 return _completed(cmd, stdout=f'{DIGEST_IDX} ""\n')
             if len(cmd) >= 4 and cmd[0] == "git" and cmd[3] == "fetch":
                 return _completed(cmd, rc=0)
+            if cmd[:3] == ["docker", "inspect", "-f"] and cmd[-1] == "dokimasia-admin":
+                return _completed(cmd, rc=0, stdout=f"true {DIGEST_IDX}\n")
             if cmd[:2] == ["docker", "exec"] and "dokimasia.integrity" in cmd:
+                self.assertIn("dokimasia-admin", cmd)
+                self.assertNotIn("dokimasia-ops", cmd)
+                self.assertIn("--dry-run", cmd)
                 return _completed(cmd, rc=1, stdout=json.dumps({"verdict": "unproven"}))
             return real_run(cmd, **kwargs)
 
@@ -2356,6 +2448,591 @@ class ComposeUpdateTests(AutoUpdateTestBase):
             environ={"DOKIMASIA_COMPOSE_SCHEMA": "2"},
         )
         self.assertIn("type=bind,source=/etc/dokimasia-cfg,target=/etc/dokimasia-cfg,readonly", cmd)
+
+
+class AttestedReliabilityRegressionTests(AutoUpdateTestBase):
+    def _init_git_repo(self) -> tuple[str, str]:
+        git_base = ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com"]
+        subprocess.run(["git", "init", "-b", "main"], cwd=self.watch_root, check=True, capture_output=True)
+        (self.watch_root / "deploy" / "sql").mkdir(parents=True, exist_ok=True)
+        (self.watch_root / "deploy" / "sql" / "001-baseline.sql").write_text("-- 1\n", encoding="utf-8")
+        (self.watch_root / "deploy" / "sql" / "025-roles.sql").write_text("-- 25\n", encoding="utf-8")
+        subprocess.run([*git_base, "add", "."], cwd=self.watch_root, check=True, capture_output=True)
+        subprocess.run([*git_base, "commit", "-m", "v1"], cwd=self.watch_root, check=True, capture_output=True)
+        old_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.watch_root, text=True).strip()
+        (self.watch_root / "deploy" / "sql" / "032-next.sql").write_text("-- 32\n", encoding="utf-8")
+        subprocess.run([*git_base, "add", "."], cwd=self.watch_root, check=True, capture_output=True)
+        subprocess.run([*git_base, "commit", "-m", "v2"], cwd=self.watch_root, check=True, capture_output=True)
+        new_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.watch_root, text=True).strip()
+        subprocess.run(["git", "tag", "v2026.12.21", new_sha], cwd=self.watch_root, check=True, capture_output=True)
+        subprocess.run(["git", "reset", "--hard", old_sha], cwd=self.watch_root, check=True, capture_output=True)
+        subprocess.run(["git", "remote", "add", "origin", "https://github.com/rvleij/dokimasia.git"], cwd=self.watch_root, check=True, capture_output=True)
+        return old_sha, new_sha
+
+    def test_verify_post_update_integrity_waits_for_fresh_admin_snapshot_and_fails_closed_when_stale(self):
+        import time
+
+        pub_dir = Path(self._tmp.name) / "admin-pub"
+        pub_dir.mkdir(parents=True, exist_ok=True)
+        now = time.time()
+        snap_path = pub_dir / "admin-integrity.json"
+        # Stale snapshot generated before cutover must fail closed
+        snap_path.write_text(json.dumps({
+            "schema_version": 1,
+            "generated_at": now - 60.0,
+            "ttl_s": 600.0,
+            "seq": 1,
+            "controller_image_id": DIGEST_AMD64,
+            "report": {"version": 1, "generated_at": now - 60.0, "verdict": "ok", "units": {}},
+        }), encoding="utf-8")
+
+        captured: list[list[str]] = []
+
+        def fake_admin_exec(cmd, **kwargs):
+            captured.append(list(cmd))
+            if cmd[:3] == ["docker", "inspect", "-f"]:
+                return _completed(cmd, stdout=f"true {DIGEST_AMD64}\n")
+            if cmd[:2] == ["docker", "exec"]:
+                return _completed(cmd, stdout=json.dumps({"verdict": "ok"}))
+            raise AssertionError(cmd)
+
+        with mock.patch.dict(os.environ, {"DOKIMASIA_ADMIN_PUB_DIR": str(pub_dir)}), \
+             mock.patch.object(au, "_run_cmd", side_effect=fake_admin_exec):
+            ok_stale = au._verify_post_update_integrity(
+                repo_root=self.watch_root,
+                deploy_env=dict(os.environ),
+                target_image_id=DIGEST_AMD64,
+                min_ts=now,
+                timeout_s=0.05,
+                poll_s=0.05,
+            )
+        self.assertFalse(ok_stale)
+        self.assertFalse(any(c[:2] == ["docker", "exec"] for c in captured))
+
+        # Fresh snapshot matching target_image_id proceeds to docker exec dokimasia-admin --dry-run
+        snap_path.write_text(json.dumps({
+            "schema_version": 1,
+            "generated_at": now + 1.0,
+            "ttl_s": 600.0,
+            "seq": 2,
+            "controller_image_id": DIGEST_AMD64,
+            "report": {"version": 1, "generated_at": now + 1.0, "verdict": "ok", "units": {}},
+        }), encoding="utf-8")
+        captured.clear()
+        with mock.patch.dict(os.environ, {"DOKIMASIA_ADMIN_PUB_DIR": str(pub_dir)}), \
+             mock.patch.object(au, "_run_cmd", side_effect=fake_admin_exec):
+            ok_fresh = au._verify_post_update_integrity(
+                repo_root=self.watch_root,
+                deploy_env=dict(os.environ),
+                target_image_id=DIGEST_AMD64,
+                min_ts=now,
+                timeout_s=0.1,
+                poll_s=0.05,
+            )
+        self.assertTrue(ok_fresh)
+        exec_cmd = next(c for c in captured if c[:2] == ["docker", "exec"])
+        self.assertIn("dokimasia-admin", exec_cmd)
+        self.assertNotIn("dokimasia-ops", exec_cmd)
+        self.assertIn("--dry-run", exec_cmd)
+
+    def test_verify_post_update_integrity_falls_back_to_local_updater_when_admin_absent(self):
+        import time
+
+        captured: list[tuple[list[str], dict]] = []
+
+        def fake_no_admin(cmd, **kwargs):
+            captured.append((list(cmd), dict(kwargs.get("env") or {})))
+            if cmd[:3] == ["docker", "inspect", "-f"]:
+                return _completed(cmd, rc=1, stdout="")
+            if "dokimasia.integrity" in cmd:
+                return _completed(cmd, stdout=json.dumps({"verdict": "ok"}))
+            raise AssertionError(cmd)
+
+        with mock.patch.object(au, "_run_cmd", side_effect=fake_no_admin):
+            ok = au._verify_post_update_integrity(
+                repo_root=self.watch_root,
+                deploy_env={"PYTHONPATH": "/existing/path"},
+                target_image_id=DIGEST_AMD64,
+                min_ts=time.time(),
+            )
+        self.assertTrue(ok)
+        integ_cmd, integ_env = next((c, e) for c, e in captured if "dokimasia.integrity" in c)
+        self.assertNotIn("dokimasia-ops", integ_cmd)
+        self.assertIn("--dry-run", integ_cmd)
+        self.assertIn("--root", integ_cmd)
+        self.assertTrue(integ_env["PYTHONPATH"].startswith(f"{self.watch_root}:"))
+
+    def test_apply_attested_update_preflights_backup_before_pulling_images(self):
+        old_sha, new_sha = self._init_git_repo()
+        (self.cfg_dir / "deployed.json").write_text(json.dumps({"commit": old_sha, "image_id": DIGEST_IDX}), encoding="utf-8")
+        cfg = inst.AutoUpdateCfg(enabled=True, channel="releases", mode="apply")
+        real_run = au._run_cmd
+        rendered = {"services": {"migrate": {"environment": {
+            "PGHOST": "postgres", "PGUSER": "owner", "PGDATABASE": "mail_db",
+            "PGPASSWORD": "owner-secret-value",
+        }}}}
+
+        def fake_run(cmd, **kwargs):
+            if len(cmd) >= 3 and Path(cmd[1]).name == "dokimasia-deploy.py" and cmd[2] == "verify":
+                return _completed(cmd, rc=0)
+            if len(cmd) >= 4 and cmd[0] == "git" and cmd[3] == "fetch":
+                return _completed(cmd, rc=0)
+            if len(cmd) >= 4 and Path(cmd[1]).name == "dokimasia-release-train.py":
+                raise AssertionError("release-train pull must NOT run when backup preflight fails")
+            if cmd[:2] == ["docker", "ps"]:
+                return _completed(cmd, stdout="pg-cid-1\n")
+            if "to_regclass" in " ".join(cmd):
+                return _completed(cmd, stdout="t\n")
+            if "MAX(version)" in " ".join(cmd):
+                return _completed(cmd, stdout="31\n")
+            if "rolcanlogin" in " ".join(cmd):
+                return _completed(cmd, stdout="f\n")
+            return real_run(cmd, **kwargs)
+
+        with mock.patch.dict(os.environ, {"DOKIMASIA_COMPOSE_SCHEMA": "2"}), \
+             mock.patch.object(au, "_attested_backup_config", return_value=rendered), \
+             mock.patch.object(au, "_run_cmd", side_effect=fake_run):
+            with self.assertRaises(au.BackupMisconfiguredError) as ctx_pw:
+                au.apply_attested_update(
+                    target_sha=new_sha, target_version="2026.12.21", channel="releases",
+                    app_ref=f"ghcr.io/rvleij/dokimasia-attested:sha-{new_sha}", cfg=cfg,
+                )
+            self.assertIn("DOKIMASIA_BACKUP_PGPASSWORD", str(ctx_pw.exception))
+            self.assertNotIn("owner-secret-value", str(ctx_pw.exception))
+
+            rendered["services"]["migrate"]["environment"]["DOKIMASIA_BACKUP_PGPASSWORD"] = "bk-secret-value"
+            with self.assertRaises(au.BackupMisconfiguredError) as ctx_role:
+                au.apply_attested_update(
+                    target_sha=new_sha, target_version="2026.12.21", channel="releases",
+                    app_ref=f"ghcr.io/rvleij/dokimasia-attested:sha-{new_sha}", cfg=cfg,
+                )
+            self.assertIn("NOLOGIN", str(ctx_role.exception))
+            self.assertNotIn("bk-secret-value", str(ctx_role.exception))
+
+    def test_misconfigured_backoff_persists_across_check_and_resets_on_clear_blocked(self):
+        cfg = inst.AutoUpdateCfg(enabled=True, channel="releases", mode="apply", settle_seconds=0)
+        cand = {
+            "repo_tag": "ghcr.io/rvleij/dokimasia-attested:latest",
+            "digest": DIGEST_IDX,
+            "arch_digest": DIGEST_AMD64,
+            "sha": SHA_B,
+            "version": "2026.12.21",
+            "manifest_sha": "m" * 64,
+            "extractor_source_sha": "",
+            "created_ts": 1_700_000_000.0,
+            "requires_compose_schema": 2,
+        }
+        now = 1_700_001_000.0
+        st_misc = au._record_outcome(
+            status="misconfigured",
+            channel="releases",
+            deployment_mode="attested",
+            target_sha=SHA_B,
+            target_version="2026.12.21",
+            last_result="pre-migration backup misconfigured: missing DOKIMASIA_BACKUP_PGPASSWORD in migrate service env (see docs/updating.md)",
+            now=now,
+        )
+        self.assertEqual(st_misc["status"], "misconfigured")
+        self.assertEqual(st_misc["misconfigured_sha"], SHA_B)
+        self.assertEqual(st_misc["misconfigured_attempts"], 1)
+        self.assertGreater(st_misc["next_retry_at"], now)
+
+        with mock.patch.dict(os.environ, {"DOKIMASIA_COMPOSE_SCHEMA": "2"}), \
+             mock.patch.object(au, "_current_identity", return_value=(SHA_A, "2026.12.20.1")), \
+             mock.patch.object(au, "detect_deployment_mode", return_value="attested"), \
+             mock.patch.object(au, "is_extractor_active", return_value=False), \
+             mock.patch.object(au, "inspect_remote_image", return_value=cand):
+            st_during = au.check_for_update(cfg=cfg, now=now + 60.0)
+            self.assertEqual(st_during["status"], "misconfigured")
+            self.assertEqual(st_during["misconfigured_sha"], SHA_B)
+
+            # Once cleared by operator, check_for_update offers update_available immediately
+            au.clear_blocked(now=now + 120.0)
+            st_after_clear = au.check_for_update(cfg=cfg, now=now + 130.0)
+            self.assertEqual(st_after_clear["status"], "update_available")
+
+        # Exponential backoff increases on repeated misconfigured outcome
+        st1 = au._record_outcome(
+            status="misconfigured", channel="releases", deployment_mode="attested",
+            target_sha=SHA_B, target_version="2026.12.21", last_result="missing", now=now,
+        )
+        st2 = au._record_outcome(
+            status="misconfigured", channel="releases", deployment_mode="attested",
+            target_sha=SHA_B, target_version="2026.12.21", last_result="missing", now=now + 10.0,
+        )
+        self.assertEqual(st2["misconfigured_attempts"], 2)
+        self.assertGreater(st2["next_retry_at"] - (now + 10.0), st1["next_retry_at"] - now)
+
+    def test_misconfigured_backup_notifications_pass_privacy_validation(self):
+        cases = (
+            (
+                "pre-migration backup misconfigured: missing DOKIMASIA_BACKUP_PGPASSWORD in migrate service env (see docs/updating.md)",
+                "missing DOKIMASIA_BACKUP_PGPASSWORD in migrate service env",
+                None,
+            ),
+            (
+                "pre-migration backup misconfigured: PostgreSQL role dokimasia_backup is NOLOGIN; set DOKIMASIA_BACKUP_PGPASSWORD on migrate and re-run migrate (see docs/updating.md)",
+                "PostgreSQL role dokimasia_backup is missing or NOLOGIN",
+                "missing DOKIMASIA_BACKUP_PGPASSWORD",
+            ),
+            (
+                "pre-migration backup misconfigured: PostgreSQL role dokimasia_backup is missing (see docs/updating.md)",
+                "PostgreSQL role dokimasia_backup is missing or NOLOGIN",
+                "missing DOKIMASIA_BACKUP_PGPASSWORD",
+            ),
+        )
+        for detail, expected, forbidden in cases:
+            with self.subTest(expected=expected):
+                item = au.enqueue_notification(
+                    "misconfigured", channel="releases", version="2026.12.21", sha=SHA_B, detail=detail,
+                )
+                self.assertIn("auto-update", item["text"].lower())
+                self.assertIn(expected, item["text"])
+                if forbidden:
+                    self.assertNotIn(forbidden, item["text"])
+
+    def test_misconfigured_backoff_escalates_across_check_spawn_and_outcome_cycle(self):
+        cfg = inst.AutoUpdateCfg(enabled=True, channel="releases", mode="apply", settle_seconds=0)
+        cand = {
+            "repo_tag": "ghcr.io/rvleij/dokimasia-attested:latest",
+            "digest": DIGEST_IDX,
+            "arch_digest": DIGEST_AMD64,
+            "sha": SHA_B,
+            "version": "2026.12.21",
+            "manifest_sha": "m" * 64,
+            "extractor_source_sha": "",
+            "created_ts": 1_700_000_000.0,
+            "requires_compose_schema": 2,
+        }
+        now = 1_700_001_000.0
+        st1 = au._record_outcome(
+            status="misconfigured", channel="releases", deployment_mode="attested",
+            target_sha=SHA_B, target_version="2026.12.21", last_result="missing", now=now,
+        )
+        self.assertEqual(st1["misconfigured_attempts"], 1)
+        self.assertEqual(st1["next_retry_at"], now + 1800.0)
+
+        now2 = now + 2000.0
+        with mock.patch.dict(os.environ, {"DOKIMASIA_COMPOSE_SCHEMA": "2"}), \
+             mock.patch.object(au, "_current_identity", return_value=(SHA_A, "2026.12.20.1")), \
+             mock.patch.object(au, "detect_deployment_mode", return_value="attested"), \
+             mock.patch.object(au, "is_extractor_active", return_value=False), \
+             mock.patch.object(au, "inspect_remote_image", return_value=cand):
+            st_avail = au.check_for_update(cfg=cfg, now=now2)
+        self.assertEqual(st_avail["status"], "update_available")
+        self.assertEqual(st_avail["misconfigured_sha"], SHA_B)
+        self.assertEqual(st_avail["misconfigured_attempts"], 1)
+
+        st_spawn = au._save_spawn_state(st_avail, status="updating", last_result="updating", now=now2 + 1.0)
+        self.assertEqual(st_spawn["status"], "updating")
+        self.assertEqual(st_spawn["misconfigured_sha"], SHA_B)
+        self.assertEqual(st_spawn["misconfigured_attempts"], 1)
+
+        st2 = au._record_outcome(
+            status="misconfigured", channel="releases", deployment_mode="attested",
+            target_sha=SHA_B, target_version="2026.12.21", last_result="missing", now=now2 + 5.0,
+        )
+        self.assertEqual(st2["misconfigured_attempts"], 2)
+        self.assertEqual(st2["next_retry_at"], (now2 + 5.0) + 3600.0)
+
+    def test_apply_attested_update_skips_pre_pull_backup_preflight_on_schema_1(self):
+        old_sha, new_sha = self._init_git_repo()
+        (self.cfg_dir / "deployed.json").write_text(json.dumps({"commit": old_sha, "image_id": DIGEST_IDX}), encoding="utf-8")
+        cfg = inst.AutoUpdateCfg(enabled=True, channel="releases", mode="apply")
+        real_run = au._run_cmd
+        pull_called = False
+
+        def fake_run(cmd, **kwargs):
+            nonlocal pull_called
+            if len(cmd) >= 3 and Path(cmd[1]).name == "dokimasia-deploy.py" and cmd[2] == "verify":
+                return _completed(cmd, rc=0)
+            if len(cmd) >= 4 and cmd[0] == "git" and cmd[3] == "fetch":
+                return _completed(cmd, rc=0)
+            if len(cmd) >= 4 and Path(cmd[1]).name == "dokimasia-release-train.py":
+                pull_called = True
+                return _completed(cmd, rc=1, stderr="failed to pull attested image")
+            return real_run(cmd, **kwargs)
+
+        with mock.patch.dict(os.environ, {"DOKIMASIA_COMPOSE_SCHEMA": "1"}), \
+             mock.patch.object(au, "preflight_backup_readiness", side_effect=AssertionError("must not run on schema 1")) as mock_pf, \
+             mock.patch.object(au, "_run_cmd", side_effect=fake_run):
+            with self.assertRaises(au.RegistryError):
+                au.apply_attested_update(
+                    target_sha=new_sha, target_version="2026.12.21", channel="releases",
+                    app_ref=f"ghcr.io/rvleij/dokimasia-attested:sha-{new_sha}", cfg=cfg,
+                )
+        mock_pf.assert_not_called()
+        self.assertTrue(pull_called)
+
+    def test_verify_post_update_integrity_rejects_empty_controller_id_and_wrong_admin_image(self):
+        import time
+
+        pub_dir = Path(self._tmp.name) / "admin-pub-hardening"
+        pub_dir.mkdir(parents=True, exist_ok=True)
+        now = time.time()
+        snap_path = pub_dir / "admin-integrity.json"
+        snap_path.write_text(json.dumps({
+            "schema_version": 1,
+            "generated_at": now + 1.0,
+            "ttl_s": 600.0,
+            "seq": 1,
+            "controller_image_id": "",
+            "report": {"version": 1, "generated_at": now + 1.0, "verdict": "ok", "units": {}},
+        }), encoding="utf-8")
+
+        captured: list[list[str]] = []
+
+        def fake_match_admin(cmd, **kwargs):
+            captured.append(list(cmd))
+            if cmd[:3] == ["docker", "inspect", "-f"]:
+                return _completed(cmd, stdout=f"true {DIGEST_AMD64}\n")
+            raise AssertionError(cmd)
+
+        with mock.patch.dict(os.environ, {"DOKIMASIA_ADMIN_PUB_DIR": str(pub_dir)}), \
+             mock.patch.object(au, "_run_cmd", side_effect=fake_match_admin):
+            ok_empty_ctrl = au._verify_post_update_integrity(
+                repo_root=self.watch_root,
+                deploy_env=dict(os.environ),
+                target_image_id=DIGEST_AMD64,
+                min_ts=now,
+                timeout_s=0.05,
+                poll_s=0.05,
+            )
+        self.assertFalse(ok_empty_ctrl)
+        self.assertFalse(any(c[:2] == ["docker", "exec"] for c in captured))
+
+        # Running dokimasia-admin with a different image ID must fail immediately without docker exec
+        wrong_img = "sha256:" + "9" * 64
+        captured.clear()
+
+        def fake_wrong_admin(cmd, **kwargs):
+            captured.append(list(cmd))
+            if cmd[:3] == ["docker", "inspect", "-f"]:
+                return _completed(cmd, stdout=f"true {wrong_img}\n")
+            raise AssertionError(cmd)
+
+        with mock.patch.dict(os.environ, {"DOKIMASIA_ADMIN_PUB_DIR": str(pub_dir)}), \
+             mock.patch.object(au, "_run_cmd", side_effect=fake_wrong_admin):
+            ok_wrong_img = au._verify_post_update_integrity(
+                repo_root=self.watch_root,
+                deploy_env=dict(os.environ),
+                target_image_id=DIGEST_AMD64,
+                min_ts=now,
+                timeout_s=0.05,
+                poll_s=0.05,
+            )
+        self.assertFalse(ok_wrong_img)
+        self.assertFalse(any(c[:2] == ["docker", "exec"] for c in captured))
+
+    def test_verify_post_update_integrity_source_missing_fallback_and_no_fallback_on_drift(self):
+        import time
+
+        source_missing_report = json.dumps({
+            "verdict": "unproven",
+            "units": {
+                "ops": {
+                    "state": "unproven",
+                    "components": {
+                        "health": {"state": "unproven", "reasons": [{"code": "source-missing"}]},
+                        "plumbing": {"state": "ok", "reasons": [{"code": "current"}]},
+                    },
+                },
+            },
+        })
+        drift_report = json.dumps({
+            "verdict": "drift",
+            "units": {
+                "ops": {
+                    "state": "drift",
+                    "components": {
+                        "health": {"state": "drift", "reasons": [{"code": "runtime-mismatch"}]},
+                    },
+                },
+            },
+        })
+
+        captured: list[list[str]] = []
+
+        def fake_source_missing(cmd, **kwargs):
+            captured.append(list(cmd))
+            if cmd[:3] == ["docker", "inspect", "-f"]:
+                return _completed(cmd, stdout=f"true {DIGEST_AMD64}\n")
+            if cmd[:2] == ["docker", "exec"]:
+                return _completed(cmd, rc=1, stdout=source_missing_report)
+            if "dokimasia.integrity" in cmd:
+                return _completed(cmd, rc=0, stdout=json.dumps({"verdict": "ok"}))
+            raise AssertionError(cmd)
+
+        env_no_pub = {k: v for k, v in os.environ.items() if k != "DOKIMASIA_ADMIN_PUB_DIR"}
+        with mock.patch.dict(os.environ, env_no_pub, clear=True), \
+             mock.patch.object(au, "_run_cmd", side_effect=fake_source_missing):
+            ok_fb = au._verify_post_update_integrity(
+                repo_root=self.watch_root,
+                deploy_env=env_no_pub,
+                target_image_id=DIGEST_AMD64,
+                min_ts=time.time(),
+            )
+        self.assertTrue(ok_fb)
+        self.assertTrue(any(c[:2] == ["docker", "exec"] and "dokimasia-admin" in c for c in captured))
+        self.assertTrue(any(c[0] == sys.executable and "--dry-run" in c and "--root" in c for c in captured))
+
+        # Drift / non-source-missing must NOT fall back to local updater
+        captured.clear()
+
+        def fake_drift(cmd, **kwargs):
+            captured.append(list(cmd))
+            if cmd[:3] == ["docker", "inspect", "-f"]:
+                return _completed(cmd, stdout=f"true {DIGEST_AMD64}\n")
+            if cmd[:2] == ["docker", "exec"]:
+                return _completed(cmd, rc=1, stdout=drift_report)
+            raise AssertionError(f"must not fall back on drift: {cmd}")
+
+        with mock.patch.dict(os.environ, env_no_pub, clear=True), \
+             mock.patch.object(au, "_run_cmd", side_effect=fake_drift):
+            ok_drift = au._verify_post_update_integrity(
+                repo_root=self.watch_root,
+                deploy_env=env_no_pub,
+                target_image_id=DIGEST_AMD64,
+                min_ts=time.time(),
+            )
+        self.assertFalse(ok_drift)
+        self.assertFalse(any(c[0] == sys.executable for c in captured))
+
+    def test_check_for_update_clears_stale_error_last_result_when_up_to_date(self):
+        cfg = inst.AutoUpdateCfg(enabled=True, channel="releases", mode="apply", settle_seconds=0)
+        au._atomic_json(au.state_path(), {
+            "version": 1,
+            "enabled": True,
+            "channel": "releases",
+            "mode": "apply",
+            "deployment_mode": "attested",
+            "status": "error",
+            "current_sha": SHA_A,
+            "current_version": "2026.12.21",
+            "last_result": "registry check failed: URLError(<urlopen error connection refused>)",
+            "blocked_shas": {},
+        })
+        cand = {
+            "repo_tag": "ghcr.io/rvleij/dokimasia-attested:latest",
+            "digest": DIGEST_IDX,
+            "arch_digest": DIGEST_AMD64,
+            "sha": SHA_A,
+            "version": "2026.12.21",
+            "manifest_sha": "m" * 64,
+            "extractor_source_sha": "",
+            "created_ts": 1_700_000_000.0,
+            "requires_compose_schema": 2,
+        }
+        with mock.patch.object(au, "_current_identity", return_value=(SHA_A, "2026.12.21")), \
+             mock.patch.object(au, "detect_deployment_mode", return_value="attested"), \
+             mock.patch.object(au, "inspect_remote_image", return_value=cand):
+            st = au.check_for_update(cfg=cfg, now=1_700_000_500.0)
+        self.assertEqual(st["status"], "up_to_date")
+        self.assertEqual(st["last_result"], "")
+
+    def test_backup_timeout_config_validation_and_backup_job_cli_flag(self):
+        from dokimasia import backup_job
+
+        with mock.patch.dict(os.environ, {"DOKIMASIA_AUTO_UPDATE_BACKUP_TIMEOUT_SECONDS": "2400"}):
+            self.assertEqual(au.resolve_config(env=os.environ).backup_timeout_seconds, 2400)
+        with self.assertRaises(ValueError):
+            inst.AutoUpdateCfg(backup_timeout_seconds=60)
+        with self.assertRaises(ValueError):
+            inst.AutoUpdateCfg(backup_timeout_seconds=99999)
+
+        self._write_instance(
+            """
+            [instance]
+            name = "Test"
+            language = "en"
+            public_url = "https://portal.example.com"
+
+            [mailboxes.op]
+            address = "op@example.com"
+            role = "operator"
+            config = "mailboxes/op.toml"
+
+            [auto_update]
+            enabled = true
+            backup_timeout_seconds = 1800
+            """
+        )
+        loaded = inst.load_instance(self.cfg_dir / "instance.toml")
+        self.assertEqual(loaded.auto_update.backup_timeout_seconds, 1800)
+
+        with mock.patch.object(backup_job, "create_backup", return_value={"ok": True}) as mock_create, \
+             mock.patch("sys.stdout"):
+            rc = backup_job.main([
+                "create", "--backup-dir", str(self._tmp.name),
+                "--dsn", "postgresql://dokimasia_backup:pw@postgres:5432/dokimasia",
+                "--timeout", "1800",
+            ])
+        self.assertEqual(rc, 0)
+        self.assertEqual(mock_create.call_args.kwargs["timeout_s"], 1800)
+
+    def test_attested_detached_updater_mounts_configured_env_file_readonly(self):
+        self_info = {
+            "Image": DIGEST_AMD64,
+            "Config": {
+                "User": "10001:10001",
+                "Labels": {
+                    "com.docker.compose.project": "dokimasia",
+                    "com.docker.compose.project.working_dir": "/srv/dokimasia",
+                    "com.docker.compose.project.config_files": "/etc/dokimasia-cfg/compose.prod.yaml",
+                },
+            },
+            "HostConfig": {"GroupAdd": ["994"]},
+            "Mounts": [
+                {"Type": "bind", "Source": "/var/run/docker.sock", "Destination": "/var/run/docker.sock", "RW": True},
+                {"Type": "bind", "Source": "/etc/dokimasia-cfg", "Destination": "/config", "RW": True},
+            ],
+        }
+        cmd, _cname, _meta = au.build_detached_updater_cmd(
+            self_info,
+            deployment_mode="attested",
+            target_sha=SHA_B,
+            target_version="2026.12.21",
+            channel="releases",
+            app_ref=f"ghcr.io/rvleij/dokimasia-attested:sha-{SHA_B}",
+            environ={
+                "DOKIMASIA_COMPOSE_SCHEMA": "2",
+                "DOKIMASIA_ENV_FILE": "/srv/secrets/dokimasia.env",
+                "DOKIMASIA_SECRETS_FILE": "/srv/secrets/secrets.env",
+            },
+        )
+        self.assertIn("type=bind,source=/srv/secrets/dokimasia.env,target=/srv/secrets/dokimasia.env,readonly", cmd)
+        self.assertIn("type=bind,source=/srv/secrets/secrets.env,target=/srv/secrets/secrets.env,readonly", cmd)
+
+        # Relative env/secrets file without compose working_dir must fail as MisconfiguredError
+        self_info_no_wd = {
+            "Image": DIGEST_AMD64,
+            "Config": {
+                "User": "10001:10001",
+                "Labels": {
+                    "com.docker.compose.project": "dokimasia",
+                    "com.docker.compose.project.config_files": "/etc/dokimasia-cfg/compose.prod.yaml",
+                },
+            },
+            "HostConfig": {"GroupAdd": ["994"]},
+            "Mounts": [
+                {"Type": "bind", "Source": "/var/run/docker.sock", "Destination": "/var/run/docker.sock", "RW": True},
+                {"Type": "bind", "Source": "/etc/dokimasia-cfg", "Destination": "/config", "RW": True},
+            ],
+        }
+        for env_key in ("DOKIMASIA_ENV_FILE", "DOKIMASIA_SECRETS_FILE"):
+            with self.subTest(env_key=env_key), self.assertRaises(au.MisconfiguredError):
+                au.build_detached_updater_cmd(
+                    self_info_no_wd,
+                    deployment_mode="attested",
+                    target_sha=SHA_B,
+                    target_version="2026.12.21",
+                    channel="releases",
+                    app_ref=f"ghcr.io/rvleij/dokimasia-attested:sha-{SHA_B}",
+                    environ={
+                        "DOKIMASIA_COMPOSE_SCHEMA": "2",
+                        env_key: "secrets/relative.env",
+                    },
+                )
 
 
 if __name__ == "__main__":

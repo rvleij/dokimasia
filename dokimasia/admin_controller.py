@@ -791,18 +791,27 @@ def _dw_host_toml_meta(user: str, config_dir: Path) -> tuple[bool | None, str]:
         return False, "AI Reviewed"
 
 
-def _observe_deployed_units(run_docker=_run_docker) -> dict[str, dict | None]:
+def _observe_deployed_fleet(
+    run_docker=_run_docker,
+) -> tuple[dict[str, dict | None], dict[str, dict | None]]:
     from . import deployed as _deployed
 
     if run_docker is _run_docker:
-        return _deployed.observe()
-    ids_raw = run_docker(
-        ["docker", "ps", "-aq", "--no-trunc", "--filter", "label=com.docker.compose.project=dokimasia"]
-    )
-    ids = sorted({line.strip() for line in ids_raw.splitlines() if line.strip()})
-    actual = json.loads(run_docker(["docker", "inspect", *ids])) if ids else []
-    by_name = {item["Name"].lstrip("/"): item for item in actual if isinstance(item, dict) and item.get("Name")}
-    return {unit: by_name.get(name) for unit, name in _deployed.active_names().items()}
+        by_name = _deployed._inspect_project_containers()
+    else:
+        ids_raw = run_docker(
+            ["docker", "ps", "-aq", "--no-trunc", "--filter", "label=com.docker.compose.project=dokimasia"]
+        )
+        ids = sorted({line.strip() for line in ids_raw.splitlines() if line.strip()})
+        actual = json.loads(run_docker(["docker", "inspect", *ids])) if ids else []
+        by_name = {item["Name"].lstrip("/"): item for item in actual if isinstance(item, dict) and item.get("Name")}
+    units_actual = {unit: by_name.get(name) for unit, name in _deployed.active_names().items()}
+    infra_actual = {unit: by_name.get(name) for unit, name in _deployed.INFRA_CONTAINERS.items()}
+    return units_actual, infra_actual
+
+
+def _observe_deployed_units(run_docker=_run_docker) -> dict[str, dict | None]:
+    return _observe_deployed_fleet(run_docker=run_docker)[0]
 
 
 def collect_deploy_watch_snapshot(
@@ -844,7 +853,7 @@ def collect_deploy_watch_snapshot(
     except (OSError, ValueError, KeyError, TypeError):
         record_error = "deployed_record_invalid"
 
-    actual = _observe_deployed_units(run_docker=run_docker)
+    actual, infra_actual = _observe_deployed_fleet(run_docker=run_docker)
     approved = _dw_approved_hashes(src_root)
     approved_digest = hashlib.sha256(json.dumps(approved, sort_keys=True).encode("utf-8")).hexdigest()
 
@@ -872,7 +881,10 @@ def collect_deploy_watch_snapshot(
     drift: list[dict] = []
     rebooted: list[str] = []
     if record is not None:
-        drift = _deployed.differences(record, actual, supervisor=True, skip_mounted_exec=skip_mounted_exec)
+        drift = _deployed.differences(
+            record, actual, supervisor=True, skip_mounted_exec=skip_mounted_exec,
+            infra_actual=infra_actual,
+        )
         drift_units = {f.get("unit") for f in drift if isinstance(f, dict)}
         for unit, user in _deployed.active_daemons().items():
             item = actual.get(unit)

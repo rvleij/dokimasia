@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Sta
 
 ---
 
+## [2026.12.21.1] — Attested Auto-Update Reliability
+
+[Release notes](docs/releases/v2026.12.21.1.md) · [Upgrade guide](docs/updating.md) · [Attested Operator Flow](docs/deployment-integrity-operations.md#schema-2-socketless--imap-free-operator_integrity-v202612201)
+
+Standard in-place patch release for `v2026.12.21` (no new SQL migrations or Compose schema changes). Includes 1 pull request (linked in the release notes).
+
+### Fixed
+
+- **Post-update integrity checks off socketless `ops`:** Attested auto-updates no longer run `dokimasia.integrity check` inside socketless `dokimasia-ops` (which previously caused false `unproven` failures, blocked valid release SHAs, and overwrote `/state/integrity.json`). Checks now wait for a fresh `/admin-pub/admin-integrity.json` matching the target image and execute through socket-holding `dokimasia-admin`, falling back to the socket-holding detached updater only when `admin` lacks the source checkout mount.
+- **Attested sidecar upgrades (`egress-proxy`, `migrate`, `admin`):** `scripts/dokimasia-deploy.py deploy` and `verify` now upgrade and drift-check `egress-proxy`, `migrate`, and `admin` alongside application services (`egress-proxy` first, `admin` last, `migrate` tag-only), record `infra_units` in `deployed.json`, roll back cleanly on failure, and enforce zero DB/mail/LLM/portal secrets and zero published ports on `admin` (including list-form environment declarations).
+- **Pre-migration backup preflight & exponential backoff:** Before pulling images for a migration update on Compose Schema 2+ hosts (`schema_migration >= 25`), `auto_update` now verifies `DOKIMASIA_BACKUP_PGPASSWORD` is present on `migrate` and that PostgreSQL role `dokimasia_backup` exists with `rolcanlogin = true`, documenting split `secrets/` layouts in `docs/updating.md`. Missing credentials or a `NOLOGIN` role report `misconfigured` with persistent exponential backoff (`30m` up to `6h`) instead of respawning updater containers in a tight loop.
+- **Configurable backup timeout, telemetry & clean recovery status:** Pre-migration backups now default to `1200s` (configurable via `[auto_update].backup_timeout_seconds` / `DOKIMASIA_AUTO_UPDATE_BACKUP_TIMEOUT_SECONDS`, range `300..7200`, and `backup_job.py --timeout`) with a `+30s` outer grace buffer and non-secret elapsed/size status reporting. Returning to `up_to_date` clears stale transient error strings from `last_result`.
+
 ## [2026.12.21] — Smarter Detection, Fewer False Alarms & Reliable Quarantine Actions
 
 [Release notes](docs/releases/v2026.12.21.md) · [Upgrade guide](docs/updating.md)

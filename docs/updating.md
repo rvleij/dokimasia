@@ -142,11 +142,18 @@ check_interval_minutes = 60
 registry_prefix = "ghcr.io/rvleij"   # or "docker.io/rvleij"
 backup_before_migration = true
 backup_retain = 5
+backup_timeout_seconds = 1200        # 300..7200s; raise for large databases
 settle_seconds = 120
 ```
 
 - **`mode = "notify_only"`:** Runs inside socketless `ops` via `egress-proxy` and notifies once per new release.
-- **`mode = "apply"`:** Layer `deploy/compose.auto-update.yaml` to activate the secret-free `admin` controller (only container with `/var/run/docker.sock`). Runs a detached executor from the prior trusted image, waits for matching extractor revisions, takes an isolated `dokimasia_backup` (`BYPASSRLS`) dump into `dokimasia_admin_backups` (`0700`) before new migrations, runs `migrate --no-deps`, and records failed SHAs in `blocked_shas` to prevent retry loops.
+- **`mode = "apply"`:** Layer `deploy/compose.auto-update.yaml` to activate the secret-free `admin` controller (only container with `/var/run/docker.sock`). Runs a detached executor from the prior trusted image, waits for matching extractor revisions, takes an isolated `dokimasia_backup` (`BYPASSRLS`) dump into `dokimasia_admin_backups` (`0700`) before new migrations (bounded by `backup_timeout_seconds`, or `DOKIMASIA_AUTO_UPDATE_BACKUP_TIMEOUT_SECONDS` when `[auto_update]` is omitted), runs `migrate --no-deps`, and records failed SHAs in `blocked_shas` to prevent retry loops.
+
+#### Least-privilege `secrets/` splits and pre-migration backups
+
+Hosts that split secrets out of a monolithic `.env` **must** include `DOKIMASIA_BACKUP_PGPASSWORD` in the `migrate` service environment (for example, via a dedicated `0600` `secrets/backup-pg.env` listed under `migrate.env_file`). Do not grant `DOKIMASIA_BACKUP_PGPASSWORD` to runtime services (`dokimasia`, `ops`, `portal`, `watchdog`, `status`, `egress-proxy`, or `admin`).
+
+Before pulling images for a migration update when `schema_migration >= 25`, `auto_update` verifies both that `DOKIMASIA_BACKUP_PGPASSWORD` is present on `migrate` and that PostgreSQL role `dokimasia_backup` exists with `rolcanlogin = true`. If `dokimasia_backup` is missing or `NOLOGIN`, add `DOKIMASIA_BACKUP_PGPASSWORD` to `migrate` and re-run `migrate` so the role is updated to `LOGIN` + `BYPASSRLS`.
 
 ### Recover a stalled update
 
@@ -158,7 +165,7 @@ docker compose exec -T ops python -m dokimasia.auto_update --status
 | Status | Action |
 |---|---|
 | `action_required` | Host Compose schema upgrade needed — run the target release's host upgrade helper rather than editing `DOKIMASIA_COMPOSE_SCHEMA`. |
-| `misconfigured` | Check channel, image pins, file permissions, and `service_env --check`. |
+| `misconfigured` | Check channel, image pins, file permissions, `service_env --check`, and (for migrations on schema `>= 25`) `DOKIMASIA_BACKUP_PGPASSWORD` on `migrate` plus `dokimasia_backup` `LOGIN`. Repeated `misconfigured` outcomes back off automatically (30m up to 6h) instead of respawning updaters in a tight loop; after fixing the cause, run `--clear-blocked` to reset the backoff immediately. |
 | `waiting_settle` / `waiting_extractor` | Wait for multi-arch/extractor images to finish publishing. |
 | `blocked` / `failed` | Inspect logs, DB ledger, and backups. After fixing the cause, clear stored blocks with `docker compose exec admin python3 -m dokimasia.auto_update --clear-blocked`. |
 
