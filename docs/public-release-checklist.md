@@ -80,6 +80,7 @@ Pushing a Calendar Versioning tag (`vYYYY.M.N`) triggers `.github/workflows/rele
 
 - [ ] `LICENSE` is verbatim **GNU AGPL-3.0**.
 - [ ] `pyproject.toml` (`version`), `dokimasia/__init__.py` (`__version__`), `compose.yaml` (`DOKIMASIA_MIGRATE_COMMIT`), and `CHANGELOG.md` entry match `vYYYY.M.N`.
+- [ ] `docs/releases/<tag>.md` follows [`docs/releases/TEMPLATE.md`](releases/TEMPLATE.md): plain-language functional overview mentioning total PR count in the intro, with individual PR links grouped at the bottom.
 - [ ] `ruff check dokimasia scripts tests` passes (`All checks passed!`).
 - [ ] `scripts/oss_privacy_audit.py --strict-export` exits `0` (**0 findings**).
 - [ ] `scripts/validate_detection_packs.py --json` and `scripts/replay_gap_suite.py --benchmark` pass.
