@@ -395,7 +395,7 @@ source revision and your existing `compose.build.yaml` override.
    - Quarantines any legacy `/state-ops/backups` files into host-only `0700` `./backups-legacy-untrusted/` rather than copying untrusted history into `dokimasia_admin_backups`.
    - Runs `python3 -m dokimasia.service_env` to generate `.service-env/*`, `.ops-manifest.json`, `.portal-manifest.json`, and `.egress-allowlist.json` (`0644` for non-root UID `10001`).
    - Runs `migrate`, `migrate --verify`, and `migrate --verify-logins` with `--no-deps` so your existing PostgreSQL container is never recreated unnecessarily across differing Compose versions (while failing closed before cutover if PostgreSQL is unreachable).
-   - Applies migrations `024`–`028` and starts the Compose Schema 2 stack (including `egress-proxy`).
+   - Applies migrations `024`–`029` and starts the Compose Schema 2 stack (including `egress-proxy`).
 
 ### Optional Post-Upgrade Hardening
 
@@ -448,7 +448,7 @@ settle_seconds = 120                 # wait after publish so multi-arch + extrac
 - **Detached executor outside the replacement set:** Updates run inside a temporary executor spawned from the previous trusted `admin` image (zero application secrets) so replacing `admin` itself mid-cutover never aborts verification or rollback. Status snapshots and notification events publish read-only via `dokimasia_admin_pub` (`admin_snapshot_stale` alerts if `admin` stops updating).
 - **Non-destructive PostgreSQL migrations (`--no-deps`):** Both `migrate` and `migrate --verify` run with `--no-deps` so differing host vs. container Compose versions never trigger unnecessary PostgreSQL recreation, while still failing closed if PostgreSQL is unreachable.
 - **Multi-image consistency & `:edge` rebuild matching:** If attachment extraction is active, updates wait until the extractor image matches the exact candidate commit revision.
-- **Automatic private pre-migration backups:** Whenever a candidate includes newer `deploy/sql/NNN-*.sql` migrations (currently `001`–`028`), an isolated `dokimasia_backup` (`BYPASSRLS`) job writes a verified custom-format `pg_dump` to private `dokimasia_admin_backups` (`0700`, invisible to runtime services) and aborts before cutover if backup fails.
+- **Automatic private pre-migration backups:** Whenever a candidate includes newer `deploy/sql/NNN-*.sql` migrations (currently `001`–`029`), an isolated `dokimasia_backup` (`BYPASSRLS`) job writes a verified custom-format `pg_dump` to private `dokimasia_admin_backups` (`0700`, invisible to runtime services) and aborts before cutover if backup fails.
 - **Circuit breaker:** If a candidate fails verification, cutover, or healthchecks, its commit SHA is recorded in `blocked_shas` inside `dokimasia_admin_private` so Dokimasia never retry-loops on a broken build. A newer commit supersedes the block automatically, or after reviewing the cause you can clear stored blocks via `admin`:
   ```bash
   docker compose exec admin python3 -m dokimasia.auto_update --clear-blocked
