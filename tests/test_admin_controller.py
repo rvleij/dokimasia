@@ -438,8 +438,17 @@ class PreSqlComposeSchemaGuardAndHostUpgradeTests(unittest.TestCase):
             seen_cmds.append(list(cmd))
             if "config" in cmd and "--format" in cmd:
                 return subprocess.CompletedProcess(
-                    cmd, 0, stdout=json.dumps({"services": {"dokimasia": {}, "admin": {}}}), stderr=""
+                    cmd, 0, stdout=json.dumps({"services": {"dokimasia": {}, "admin": {}, "migrate": {
+                        "environment": {"PGPASSWORD": "test-owner", "DOKIMASIA_WORKER_PGPASSWORD": "test-worker"}
+                    }}}), stderr=""
                 )
+            env = kwargs.get("env") or {}
+            if "migrate" in cmd:
+                self.assertIn("test-owner@postgres:5432", env["DOKIMASIA_DSN"])
+                self.assertEqual(env["DOKIMASIA_WORKER_PGPASSWORD"], "test-worker")
+            else:
+                self.assertNotIn("test-owner", env.get("DOKIMASIA_DSN", ""))
+                self.assertNotEqual(env.get("DOKIMASIA_WORKER_PGPASSWORD"), "test-worker")
             return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
 
         out_buf = io.StringIO()

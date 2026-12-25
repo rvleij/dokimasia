@@ -385,7 +385,7 @@ def run_host_upgrade(
 
     if mode == "attested-bridge":
         effective_sha = (target_sha or commit).strip()
-        bridge_env = {**os.environ, "DOKIMASIA_COMPOSE_SCHEMA": str(COMPOSE_SCHEMA_TARGET)}
+        deploy_env = {**os.environ, "DOKIMASIA_COMPOSE_SCHEMA": str(COMPOSE_SCHEMA_TARGET)}
         # 4a. Take pre-migration PostgreSQL backup before touching attested services or schema.
         backup_name = ""
         try:
@@ -408,32 +408,35 @@ def run_host_upgrade(
                 "error": f"pre-migration backup failed ({type(exc).__name__})",
             }
 
+        # Only the migration subprocess receives the rendered database credentials.
+        bridge_env = _service_env.migration_job_environment(deploy_env, rendered)
+
         # 4b. Deploy attested tag (+ optional extractor tag), run socketless migrate, verify & integrity check.
         deploy_script = str(install_dir / "scripts" / "dokimasia-deploy.py")
         deploy_cmd = [sys.executable, deploy_script, "deploy", "--tag", tag.strip()]
         if extractor_tag.strip():
             deploy_cmd.extend(["--extractor-tag", extractor_tag.strip()])
-        dep_proc = run_cmd(deploy_cmd, cwd=install_dir, env=bridge_env, timeout=900)
+        dep_proc = run_cmd(deploy_cmd, cwd=install_dir, env=deploy_env, timeout=900)
         if dep_proc.returncode != 0:
             return 1, {"ok": False, "code": "attested_deploy_failed", "error": f"deploy failed (rc={dep_proc.returncode})"}
 
         mig_proc = run_cmd(
             [sys.executable, deploy_script, "migrate", "--commit", effective_sha],
             cwd=install_dir,
-            env=_service_env.migration_job_environment(bridge_env, rendered),
+            env=bridge_env,
             timeout=240,
         )
         if mig_proc.returncode != 0:
             return 1, {"ok": False, "code": "attested_migrate_failed", "error": f"migrate failed (rc={mig_proc.returncode})"}
 
-        ver_proc = run_cmd([sys.executable, deploy_script, "verify"], cwd=install_dir, env=bridge_env, timeout=120)
+        ver_proc = run_cmd([sys.executable, deploy_script, "verify"], cwd=install_dir, env=deploy_env, timeout=120)
         if ver_proc.returncode != 0:
             return 1, {"ok": False, "code": "attested_verify_failed", "error": f"verify failed (rc={ver_proc.returncode})"}
 
         integ_proc = run_cmd(
             [sys.executable, "-m", "dokimasia.integrity", "check"],
             cwd=install_dir,
-            env=bridge_env,
+            env=deploy_env,
             timeout=120,
         )
         if integ_proc.returncode != 0:
