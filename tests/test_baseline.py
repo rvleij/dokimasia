@@ -224,8 +224,8 @@ class _SchemaTestCase(unittest.TestCase):
             (mailbox, folder_class, abs(hash((mid, folder_class))) % 100000, mid,
              folder_class, "o" if folder_class in ("sent", "draft") else "i"))
         for rcpt in recipients:
-            cur.execute(f"INSERT INTO {self.schema}.msg_recip (mid, addr, kind) "
-                        f"VALUES (%s,%s,'to') ON CONFLICT DO NOTHING", (mid, rcpt))
+            cur.execute(f"INSERT INTO {self.schema}.msg_recip (mailbox, mid, addr, kind) "
+                        f"VALUES (%s,%s,%s,'to') ON CONFLICT DO NOTHING", (mailbox, mid, rcpt))
         self.writer.db.commit()
 
 

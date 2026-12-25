@@ -80,10 +80,21 @@ def campaign(store, domain, shape, message_id, *, now=None, write=False, in_tran
             # One permanent lock row also serializes expiry with inserts. No unbounded
             # domain lock registry, no delete/recreate lock race across PG processes.
             store._write("INSERT INTO campaign_locks(sender_domain,shape) VALUES('global','v1') ON CONFLICT(sender_domain,shape) DO NOTHING")
+            prune_globally = False
             if hasattr(store, 'dsn'):
-                store._rows("SELECT shape FROM campaign_locks WHERE sender_domain='global' AND shape='v1' FOR UPDATE")
-            store._write('DELETE FROM campaign_observations WHERE observed_at<?', (now-30*DAY,))
-            store._write('DELETE FROM shared_campaigns WHERE anchored_at<? AND NOT EXISTS (SELECT 1 FROM campaign_observations o WHERE o.ref=shared_campaigns.ref)', (now-30*DAY,))
+                lock = store._rows(
+                    "SELECT to_regprocedure('prune_shared_campaigns(double precision)') IS NOT NULL AS installed "
+                    "FROM campaign_locks WHERE sender_domain='global' AND shape='v1' FOR UPDATE"
+                )
+                prune_globally = lock[0]['installed']
+            cutoff = now - 30 * DAY
+            store._write('DELETE FROM campaign_observations WHERE observed_at<?', (cutoff,))
+            if prune_globally:
+                store._write('SELECT prune_shared_campaigns(?)', (cutoff,))
+            else:
+                # SQLite and standalone schemas have no mailbox RLS.
+                store._write('DELETE FROM shared_campaigns WHERE anchored_at<? AND NOT EXISTS '
+                             '(SELECT 1 FROM campaign_observations o WHERE o.ref=shared_campaigns.ref)', (cutoff,))
         rows = store._rows('SELECT c.* FROM shared_campaigns c JOIN campaign_observations o ON o.ref=c.ref WHERE o.mailbox=? AND o.message_token=?', (box, token))
         if not rows:
             rows = store._rows('SELECT c.* FROM shared_campaigns c JOIN campaign_observations o ON o.ref=c.ref WHERE c.sender_domain=? AND c.shape=? AND o.observed_at>? AND o.observed_at<=? GROUP BY c.ref,c.sender_domain,c.shape,c.anchored_at ORDER BY MAX(o.observed_at) DESC,c.ref LIMIT 1', (domain, shape, now-DAY, now))

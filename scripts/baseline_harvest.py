@@ -23,7 +23,7 @@ scoped to ONE mailbox, and scripts/rebuild_derived.py recomputes the derivable c
 Fase B3 recipients: the To/Cc (and Bcc, when the header carries addresses) of EVERY copy —
 sent or inbound — are parsed into individual bare addresses (lowercase, display names
 stripped, quoted local parts kept whole) and stored in plain text in msg_recip, one row per
-(copy message, address, kind). This is deliberately NOT a hash and is approved by the
+(mailbox, message, address, kind). This is deliberately NOT a hash and is approved by the
 owner (Robin, 14-11-2026): mail and database both live on his own infrastructure, real
 addresses are what make To-to-From coupling for classification possible, and hashing added
 nothing on data that never leaves his servers. msg.to_hash keeps its historical values and
@@ -582,9 +582,11 @@ def resolve_message(entry: dict, header: dict, mailbox: str, folder: str, uidval
     no_mid = not header["message_id"]
     mid = (synthetic_mid(mailbox, folder, uidvalidity, entry["uid"]) if no_mid
            else mid_hash(header["message_id"]))
-    participants = sorted({a for a in [header["from_addr"], *header["to"], *header["cc"],
-                                       *header["bcc"]] if a})
-    recipients = sorted({*header["to"], *header["cc"], *header["bcc"]})
+    # The thread and legacy recipient digest live on the shared message.
+    # Bcc belongs only to the mailbox that actually observed that header.
+    visible = sorted({*header["to"], *header["cc"]})
+    participants = sorted({a for a in [header["from_addr"], *visible] if a})
+    recipients = sorted({*visible, *header["bcc"]})
     # Fase B3: every copy stores its recipients (kind stays attached; Bcc only yields rows
     # when the header actually carries addresses). Inbound copies store their To/Cc too —
     # context ("this mail was addressed to mailbox A AND mailbox B"), while relation evidence
@@ -596,8 +598,8 @@ def resolve_message(entry: dict, header: dict, mailbox: str, folder: str, uidval
         "from_addr": header["from_addr"],
         "from_dom": registrable_domain(header["from_addr"].rsplit("@", 1)[-1]
                                        if "@" in header["from_addr"] else ""),
-        "to_hash": (hashlib.sha256(",".join(recipients).encode()).hexdigest()[:32]
-                    if recipients else ""),
+        "to_hash": (hashlib.sha256(",".join(visible).encode()).hexdigest()[:32]
+                    if visible else ""),
         "subj_key": normalise_subject_key(header["subject"]),
         "participants": participants, "recipients": recipients, "recips": recips,
         "recip_skipped": (header["to_skipped"] + header["cc_skipped"]
@@ -1220,7 +1222,7 @@ class BaselineWriter:
         in the same INSERT (sent/draft -> 'o', everything else 'i'). msg.direction stays the
         message-level, first-write-wins hint — the truth per mailbox is msg_copy.direction.
         `recips` are (mid, addr, kind) rows for the batch's copies, upserted idempotently
-        (ON CONFLICT (mid, addr, kind) DO NOTHING). Contact rows are keyed (mailbox, addr):
+        within the source mailbox. Contact rows are keyed (mailbox, addr):
         every counter in a contact row belongs to exactly one mailbox; `dom` and the dom
         TABLE stay global."""
         t_msg, t_copy = self._t("msg"), self._t("msg_copy")
@@ -1281,8 +1283,9 @@ class BaselineWriter:
                             "direction=EXCLUDED.direction", copies)
                     if recips:
                         self._extras.execute_batch(cur, f"INSERT INTO {t_recip}"
-                            "(mid, addr, kind) VALUES(%s,%s,%s) "
-                            "ON CONFLICT (mid, addr, kind) DO NOTHING", recips)
+                            "(mailbox, mid, addr, kind) VALUES(%s,%s,%s,%s) "
+                            "ON CONFLICT (mailbox, mid, addr, kind) DO NOTHING",
+                            [(mailbox, *row) for row in recips])
                 if contacts:
                     rowset = [{**rec, "mailbox": mailbox} for rec in contacts.values()]
                     self._extras.execute_batch(cur, f"INSERT INTO {t_contact}"
@@ -1312,7 +1315,7 @@ class BaselineWriter:
             self.db.rollback()
             raise
 
-    def write_recip_batch(self, rows: list[tuple], *, mailbox: str | None = None) -> int:
+    def write_recip_batch(self, rows: list[tuple], *, mailbox: str) -> int:
         """Upsert (mid, addr, kind) recipient rows in ONE transaction; returns the actually
         inserted count (a replay of the same copies inserts nothing again)."""
         if not rows:
@@ -1320,7 +1323,7 @@ class BaselineWriter:
         t_recip = self._t("msg_recip")
         try:
             with self.db.cursor() as cur:
-                if mailbox and self.schema == "dokimasia":
+                if self.schema == "dokimasia":
                     cur.execute(
                         "SELECT to_regprocedure('dokimasia.upsert_mailbox_msg_recip(text,text,text,text)') IS NOT NULL"
                     )
@@ -1338,8 +1341,9 @@ class BaselineWriter:
                 cur.execute(f"SELECT count(*) FROM {t_recip}")
                 before = int(cur.fetchone()[0])
                 self._extras.execute_batch(
-                    cur, f"INSERT INTO {t_recip}(mid, addr, kind) VALUES(%s,%s,%s) "
-                    "ON CONFLICT (mid, addr, kind) DO NOTHING", rows)
+                    cur, f"INSERT INTO {t_recip}(mailbox, mid, addr, kind) VALUES(%s,%s,%s,%s) "
+                    "ON CONFLICT (mailbox, mid, addr, kind) DO NOTHING",
+                    [(mailbox, *row) for row in rows])
                 cur.execute(f"SELECT count(*) FROM {t_recip}")
                 inserted = int(cur.fetchone()[0]) - before
             self.db.commit()
@@ -1476,7 +1480,7 @@ def harvest_folder(src, mailbox: str, folder: str, window: dt.date, writer,
                        direction_of_class(m["folder_class"])) for e, m in msgs]
             # Fase B3: the recipients of every in-window copy, stored plaintext; the
             # per-message (mid, addr, kind) set is the unit — duplicate copies of the same
-            # Message-ID contribute their shared rows once (PK dedupe).
+            # Message-ID contribute rows once within this mailbox (PK dedupe).
             recips = sorted({(m["mid"], addr, kind)
                              for _e, m in msgs for addr, kind in m["recips"]})
             fl["recip_skipped"] += sum(m["recip_skipped"] for _e, m in msgs)
@@ -1620,7 +1624,7 @@ def backfill_mailbox_recipients(src, mailbox: str, writer,
             if rows_out:
                 rows_out = sorted(set(rows_out))   # (mid, addr, kind) set: one row per key
                 stats["recip_rows"] += len(rows_out)
-                inserted = writer.write_recip_batch(rows_out)
+                inserted = writer.write_recip_batch(rows_out, mailbox=mailbox)
             stats["recip_new"] += inserted
             stats["batches"] += 1
             elapsed = time.monotonic() - t0

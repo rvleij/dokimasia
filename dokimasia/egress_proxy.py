@@ -31,10 +31,13 @@ from __future__ import annotations
 import argparse
 import base64
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from functools import lru_cache
 import hmac
 import http.client
 import ipaddress
+from itertools import count
 import json
 import logging
 import os
@@ -83,13 +86,17 @@ _REDIRECT_CODES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
 _MAX_WEBSITE_BYTES = 262_144
 _MAX_RDAP_BYTES = 65_536
 _MAX_WEBSITE_REDIRECTS = 2
-_MAX_RDAP_REDIRECTS = 1
+_MAX_RDAP_REDIRECTS = rdap.MAX_REFERRALS
 _MAX_BROKER_REQ_BYTES = 4_096
 _MAX_HTTP_HEADER_BYTES = 32_768
 _MAX_HTTP_BODY_BYTES = 16 * 1024 * 1024  # 16 MiB cap on Path A plain-HTTP LLM requests
 _CONNECT_IDLE_TIMEOUT_S = 1800.0  # 30 min so IMAP IDLE sessions stay alive
 _CONNECT_UPSTREAM_TIMEOUT_S = 15.0
 _FETCH_TIMEOUT_S = 8.0
+_MAX_CONNECT_ATTEMPTS = 8
+_ALTERNATE_DELAY_S = 1.0  # leave time for a second family even for short RDAP requests
+_DNS_SLOTS = threading.BoundedSemaphore(16)
+_DNS_POOL = ThreadPoolExecutor(max_workers=16, thread_name_prefix="egress-resolve")
 _FETCH_HOURLY_LIMIT_PER_MAILBOX = 60
 _FETCH_DAILY_LIMIT_PER_MAILBOX = 200
 _DNS_ALLOWED_QTYPES: frozenset[int] = frozenset({
@@ -354,6 +361,73 @@ def _check_role_auth(
     return False
 
 
+def _remaining(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("egress connection deadline expired")
+    return remaining
+
+
+def _resolve_before(host: str, port: int, deadline: float, resolver=None) -> list[tuple[int, str]]:
+    """Bound the caller's wait and the number of outstanding blocking getaddrinfo calls."""
+    if not _DNS_SLOTS.acquire(timeout=_remaining(deadline)):
+        raise TimeoutError("egress resolver busy")
+    try:
+        job = _DNS_POOL.submit(resolve_host_ips, host, port, resolver=resolver)
+    except BaseException:
+        _DNS_SLOTS.release()
+        raise
+    job.add_done_callback(lambda _: _DNS_SLOTS.release())
+    return job.result(timeout=_remaining(deadline))
+
+
+@lru_cache(maxsize=256)
+def _rotation(_key: int):
+    # Keep only a bounded counter per hashed answer set, never reusable DNS pins.
+    return count()
+
+
+def _ordered_ips(host: str, port: int, resolved: list[tuple[int, str]]) -> list[str]:
+    """Rotate fresh DNS answers, alternating families before trying more of the same."""
+    if not resolved:
+        raise OSError("no egress addresses")
+    if len(resolved) == 1:
+        return [resolved[0][1]]
+    offset = next(_rotation(hash((host, port, tuple(resolved))))) % len(resolved)
+    rotated = resolved[offset:] + resolved[:offset]
+    first = rotated[0][0]
+    primary = deque(ip for family, ip in rotated if family == first)
+    alternate = deque(ip for family, ip in rotated if family != first)
+    ordered = []
+    while primary or alternate:
+        if primary:
+            ordered.append(primary.popleft())
+        if alternate:
+            ordered.append(alternate.popleft())
+    return ordered[:_MAX_CONNECT_ATTEMPTS]
+
+
+class _ProxyRejected(OSError):
+    """A policy or authentication refusal must never be retried on another address."""
+
+
+def _connect_candidates(host, port, resolved, deadline, connect):
+    """Try validated addresses within one budget, only before application data is sent."""
+    ips = _ordered_ips(host, port, resolved)
+    for index, ip in enumerate(ips):
+        timeout = _remaining(deadline)
+        last = index == len(ips) - 1
+        if not last:
+            timeout = min(_ALTERNATE_DELAY_S, timeout / 2)
+        try:
+            return connect(ip, timeout)
+        except (ssl.SSLCertVerificationError, _ProxyRejected):
+            raise
+        except OSError:
+            if last:
+                raise
+
+
 def _open_upstream_connect_tunnel(
     upstream: dict[str, Any],
     target_host: str,
@@ -362,7 +436,22 @@ def _open_upstream_connect_tunnel(
     timeout: float = _CONNECT_UPSTREAM_TIMEOUT_S,
 ) -> socket.socket:
     """Open an HTTP CONNECT tunnel through `DOKIMASIA_UPSTREAM_PROXY`."""
-    sock = socket.create_connection((upstream["host"], upstream["port"]), timeout=timeout)
+    deadline = time.monotonic() + timeout
+    host, port = upstream["host"], upstream["port"]
+    resolved = _resolve_before(host, port, deadline)
+    # The explicitly configured corporate proxy can be a local service.
+    if any(not is_allowed_ip(ip, allow_private=True, allow_loopback=True) for _, ip in resolved):
+        raise _ProxyRejected("invalid upstream proxy address")
+
+    def connect(ip, budget):
+        return _connect_proxy_address(ip, port, target_host, target_port, upstream.get("auth_header"), budget)
+
+    return _connect_candidates(host, port, resolved, deadline, connect)
+
+
+def _connect_proxy_address(ip, port, target_host, target_port, auth_header, timeout):
+    deadline = time.monotonic() + timeout
+    sock = socket.create_connection((ip, port), timeout=timeout)
     try:
         target = f"[{target_host}]:{target_port}" if ":" in target_host else f"{target_host}:{target_port}"
         req_lines = [
@@ -370,12 +459,14 @@ def _open_upstream_connect_tunnel(
             f"Host: {target}",
             "Proxy-Connection: Keep-Alive",
         ]
-        if upstream.get("auth_header"):
-            req_lines.append(f"Proxy-Authorization: {upstream['auth_header']}")
+        if auth_header:
+            req_lines.append(f"Proxy-Authorization: {auth_header}")
+        sock.settimeout(_remaining(deadline))
         sock.sendall(("\r\n".join(req_lines) + "\r\n\r\n").encode("ascii"))
         # Read 1 byte at a time until \r\n\r\n so coalesced post-header bytes are never consumed.
         buf = bytearray()
         while not buf.endswith(b"\r\n\r\n"):
+            sock.settimeout(_remaining(deadline))
             chunk = sock.recv(1)
             if not chunk:
                 raise OSError("upstream proxy closed during CONNECT")
@@ -384,8 +475,10 @@ def _open_upstream_connect_tunnel(
                 raise OSError("upstream proxy response headers too large")
         status_line = buf.split(b"\r\n", 1)[0].decode("latin-1", errors="replace")
         parts = status_line.split(" ", 2)
+        if len(parts) >= 2 and parts[1] in ("502", "503", "504"):
+            raise OSError("upstream proxy unavailable")
         if len(parts) < 2 or parts[1] != "200":
-            raise OSError(f"upstream proxy rejected CONNECT ({parts[1] if len(parts) >= 2 else 'malformed'})")
+            raise _ProxyRejected("upstream proxy rejected CONNECT")
         return sock
     except BaseException:
         sock.close()
@@ -450,13 +543,13 @@ class _FetchRateLimiter:
 
 
 class _PinnedTLSConnection(http.client.HTTPSConnection):
-    """HTTPSConnection pinned to a pre-validated IP (or upstream proxy tunnel) with SNI verification."""
+    """Connect to a validated IP directly or through a tunnel, retaining the hostname for TLS."""
 
     def __init__(
         self,
         *,
         server_hostname: str,
-        pinned_ip: str | None = None,
+        pinned_ip: str,
         port: int = 443,
         upstream_proxy: dict[str, Any] | None = None,
         timeout: float = _FETCH_TIMEOUT_S,
@@ -469,22 +562,67 @@ class _PinnedTLSConnection(http.client.HTTPSConnection):
         self._upstream_proxy = upstream_proxy
 
     def connect(self) -> None:
+        if not is_strictly_public_ip(self._pinned_ip):
+            raise OSError("missing or non-public pinned IP")
+        deadline = time.monotonic() + self.timeout
         if self._upstream_proxy is not None:
             raw_sock = _open_upstream_connect_tunnel(
                 self._upstream_proxy,
-                self._server_hostname,
+                self._pinned_ip,
                 self.port,
                 timeout=self.timeout or _FETCH_TIMEOUT_S,
             )
         else:
-            if not self._pinned_ip:
-                raise OSError("missing pinned IP")
             raw_sock = socket.create_connection((self._pinned_ip, self.port), self.timeout)
         try:
+            raw_sock.settimeout(_remaining(deadline))
             self.sock = self._context.wrap_socket(raw_sock, server_hostname=self._server_hostname)
         except BaseException:
             raw_sock.close()
             raise
+
+
+def _public_get_response(host, path, headers, resolved, deadline, max_bytes, upstream_proxy, ssl_context, https_fetch):
+    if https_fetch is not None:
+        # The synthetic transport models a connection failure with OSError.
+        return _connect_candidates(host, 443, resolved, deadline,
+                                   lambda ip, timeout: https_fetch(ip, host, path, timeout, headers))
+
+    context = ssl_context if ssl_context is not None else ssl.create_default_context()
+
+    def connect(ip, timeout):
+        conn = _PinnedTLSConnection(server_hostname=host, pinned_ip=ip, upstream_proxy=upstream_proxy,
+                                    timeout=timeout, ssl_context=context)
+        conn.connect()
+        return conn
+
+    # Connection setup includes TLS, but the request itself must never be replayed.
+    conn = _connect_candidates(host, 443, resolved, deadline, connect)
+    sock = conn.sock
+
+    def expire():
+        # A socket timeout alone resets on every read of a slow response.
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    try:
+        timer = threading.Timer(_remaining(deadline), expire)
+        timer.daemon = True
+        timer.start()
+        try:
+            sock.settimeout(_remaining(deadline))
+            conn.request("GET", path, headers=headers)
+            with conn.getresponse() as resp:
+                return int(resp.status), dict(resp.getheaders()), resp.read(max_bytes + 1)
+        except (OSError, http.client.HTTPException):
+            _remaining(deadline)
+            raise
+        finally:
+            timer.cancel()
+    finally:
+        conn.close()
 
 
 def _validate_path_b_url(
@@ -504,12 +642,16 @@ def _validate_path_b_url(
     s = str(url or "").strip()
     if not s or len(s) > 2048 or any(ch in s for ch in ("\r", "\n", "\x00", "\t", " ")):
         return False, "invalid_url", "", "", ""
-    parsed = urlsplit(s)
+    try:
+        parsed = urlsplit(s)
+        port = parsed.port
+    except ValueError:
+        return False, "invalid_url", "", "", ""
     if parsed.scheme.lower() != "https":
         return False, "https_required", "", "", ""
     if parsed.username is not None or parsed.password is not None:
         return False, "url_credentials_forbidden", "", "", ""
-    if parsed.port is not None and parsed.port != 443:
+    if port not in (None, 443):
         return False, "non_443_port_forbidden", "", "", ""
     host = normalize_host(parsed.hostname or "")
     if not host:
@@ -543,7 +685,7 @@ def _validate_path_b_url(
 
     # purpose == "rdap": hop 0 strictly pinned to the exact authoritative RFC 9224 IANA
     # bootstrap URL (dokimasia/rdap_bootstrap_dns.json) or rdap.org/domain/<reg_domain> fallback;
-    # hop 1 redirect MUST remain an RDAP /.../domain/<same_reg_domain> lookup on a public HTTPS host.
+    # each referral MUST remain an RDAP /.../domain/<same_reg_domain> lookup on a public HTTPS host.
     if ".." in raw_path:
         return False, "invalid_rdap_path", "", "", ""
     rdap_any_re = re.compile(r"^/(?:[a-z0-9._-]+/)*domain/([a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)$", re.IGNORECASE)
@@ -564,11 +706,7 @@ def _validate_path_b_url(
     else:
         if not requested_rdap_domain:
             return False, "invalid_rdap_redirect_path", "", "", ""
-        redir_re = re.compile(
-            rf"^/(?:[a-z0-9._-]+/)*domain/{re.escape(requested_rdap_domain)}$",
-            re.IGNORECASE,
-        )
-        if not redir_re.fullmatch(raw_path):
+        if not rdap.referral_path(raw_path, requested_rdap_domain):
             return False, "invalid_rdap_redirect_path", "", "", ""
     return True, "", host, raw_path, canonical
 
@@ -604,7 +742,10 @@ def execute_public_get_fetch(
     )
     ua_hdr = "dokimasia-web-verify/1.0" if purpose == "sender_website" else "dokimasia-rdap/1.0"
 
+    deadline = time.monotonic() + _FETCH_TIMEOUT_S
     current_url = url
+    seen: set[str] = set()
+    referred_by_registry = False
     requested_rdap_domain = ""
     for hop in range(max_redirects + 1):
         ok_u, reason_u, host, path, canonical_url = _validate_path_b_url(
@@ -620,6 +761,10 @@ def execute_public_get_fetch(
                 "reason": "unsafe_redirect" if hop > 0 else reason_u,
                 "url": canonical_url or url,
             }
+        if purpose == "rdap":
+            if canonical_url in seen:
+                return {"ok": False, "reason": "referral_loop", "url": canonical_url}
+            seen.add(canonical_url)
         if hop == 0 and purpose == "rdap":
             m_rdap = re.fullmatch(r"^/(?:[a-z0-9._-]+/)*domain/([a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)$", path, re.IGNORECASE)
             requested_rdap_domain = m_rdap.group(1).lower() if m_rdap else ""
@@ -627,62 +772,28 @@ def execute_public_get_fetch(
             from . import public_suffix
             expected_domain = public_suffix.registrable_domain(host) or host
 
-        pinned_ip: str | None = None
-        if upstream_proxy is None or https_fetch is not None:
-            try:
-                resolved = resolve_host_ips(host, 443, resolver=resolver)
-            except OSError:
-                return {"ok": False, "reason": "dns_failed", "url": canonical_url}
-            if not resolved:
-                return {"ok": False, "reason": "dns_failed", "url": canonical_url}
-            # EVERY resolved IP MUST be strictly public unicast (zero mixed public/private DNS rebinding!)
-            for _fam, ip_str in resolved:
-                if not is_strictly_public_ip(ip_str):
-                    return {
-                        "ok": False,
-                        "reason": "unsafe_redirect" if hop > 0 else "private_ip_blocked",
-                        "url": canonical_url,
-                    }
-            pinned_ip = resolved[0][1]
-
+        # Validate every answer on every hop. An upstream CONNECT tunnel must use
+        # this same numeric address, never a second resolution of the hostname.
         try:
-            if https_fetch is not None:
-                status_code, resp_headers, raw_body = https_fetch(
-                    pinned_ip or "",
-                    host,
-                    path,
-                    _FETCH_TIMEOUT_S,
-                    {"Host": host, "Accept": accept_hdr, "User-Agent": ua_hdr, "Connection": "close"},
-                )
-            else:
-                conn = _PinnedTLSConnection(
-                    server_hostname=host,
-                    pinned_ip=pinned_ip,
-                    port=443,
-                    upstream_proxy=upstream_proxy,
-                    timeout=_FETCH_TIMEOUT_S,
-                    ssl_context=ssl_context,
-                )
-                try:
-                    conn.request(
-                        "GET",
-                        path,
-                        headers={
-                            "Host": host,
-                            "Accept": accept_hdr,
-                            "User-Agent": ua_hdr,
-                            "Connection": "close",
-                        },
-                    )
-                    resp = conn.getresponse()
-                    status_code = int(resp.status)
-                    resp_headers = {k.lower(): v for k, v in resp.getheaders()}
-                    raw_body = resp.read(max_bytes + 1)
-                finally:
-                    try:
-                        conn.close()
-                    except Exception:
-                        pass
+            resolved = _resolve_before(host, 443, deadline, resolver)
+        except TimeoutError:
+            return {"ok": False, "reason": "timeout", "url": canonical_url}
+        except OSError:
+            return {"ok": False, "reason": "dns_failed", "url": canonical_url}
+        if not resolved:
+            return {"ok": False, "reason": "dns_failed", "url": canonical_url}
+        if any(not is_strictly_public_ip(ip) for _family, ip in resolved):
+            return {
+                "ok": False,
+                "reason": "unsafe_redirect" if hop > 0 else "private_ip_blocked",
+                "url": canonical_url,
+            }
+        try:
+            status_code, resp_headers, raw_body = _public_get_response(
+                host, path, {"Host": host, "Accept": accept_hdr, "User-Agent": ua_hdr, "Connection": "close"},
+                resolved, deadline, max_bytes, upstream_proxy, ssl_context, https_fetch,
+            )
+            _remaining(deadline)
         except TimeoutError:
             return {"ok": False, "reason": "timeout", "url": canonical_url}
         except Exception:
@@ -695,11 +806,27 @@ def execute_public_get_fetch(
             location = norm_headers.get("location", "").strip()
             if not location:
                 return {"ok": False, "reason": "unsafe_redirect", "url": canonical_url}
-            current_url = urljoin(canonical_url, location)
+            try:
+                current_url = urljoin(canonical_url, location)
+            except ValueError:
+                return {"ok": False, "reason": "unsafe_redirect", "url": canonical_url}
             continue
 
+        if referred_by_registry and status_code == 404:
+            # Registry confirmation takes precedence over a missing registrar record.
+            return {"ok": False, "reason": "referral_unavailable", "url": canonical_url}
         if len(raw_body) > max_bytes:
             return {"ok": False, "reason": "response_too_large", "status": status_code, "url": canonical_url}
+
+        if purpose == "rdap":
+            if status_code == 200:
+                referral = rdap.related_service(raw_body, requested_rdap_domain)
+                if referral:
+                    if hop >= max_redirects:
+                        return {"ok": False, "reason": "too_many_redirects", "url": canonical_url}
+                    referred_by_registry = True
+                    current_url = referral
+                    continue
 
         safe_headers: dict[str, str] = {}
         if "content-type" in norm_headers:
@@ -880,6 +1007,8 @@ class _RoleProxyServer(socketserver.ThreadingTCPServer):
         dns_port_ref: Callable[[], int] | None = None,
     ) -> None:
         self.role = role
+        self._warning_lock = threading.Lock()
+        self._warnings: dict[tuple[str, str], float] = {}
         self.policy = policy
         self.expected_token = expected_token
         self.require_auth = require_auth
@@ -897,60 +1026,64 @@ class _RoleProxyServer(socketserver.ThreadingTCPServer):
         super().__init__(server_address, _RoleProxyHandler)
 
 
+    def warn_failure(self, channel: str, reason: str) -> None:
+        """Only fixed categories enter logs. Never include a URL, a mailbox or a credential."""
+        key = (channel, reason)
+        now = time.monotonic()
+        with self._warning_lock:
+            if self._warnings.get(key, 0) > now:
+                return
+            self._warnings[key] = now + 60
+        log.warning("egress failure role=%s channel=%s reason=%s", self.role, channel, reason)
+
+
 class _RoleProxyHandler(socketserver.BaseRequestHandler):
     def _open_validated_upstream(self, entry: AllowEntry) -> tuple[socket.socket | None, int, str]:
         """Connect to allowlisted `(entry.host, entry.port)` directly or via upstream proxy."""
         srv: _RoleProxyServer = self.server  # type: ignore[assignment]
-        # Decide whether this target is a configured LAN endpoint (bypasses upstream proxy)
-        is_private_target = False
-        resolved: list[tuple[int, str]] = []
-        if srv.upstream_proxy is not None:
-            literal = _unwrap_ip(entry.host)
-            if literal is not None:
-                if not is_allowed_ip(entry.host, allow_private=entry.allow_private, allow_loopback=srv.allow_loopback):
-                    return None, 403, "ip_blocked"
-                is_private_target = not is_strictly_public_ip(entry.host)
-                if is_private_target:
-                    resolved = [(socket.AF_INET6 if literal.version == 6 else socket.AF_INET, str(literal))]
-            elif entry.allow_private:
-                try:
-                    cand = resolve_host_ips(entry.host, entry.port, resolver=srv.resolver)
-                    if cand and any(not is_strictly_public_ip(ip) for _f, ip in cand):
-                        for _f, ip in cand:
-                            if not is_allowed_ip(ip, allow_private=True, allow_loopback=srv.allow_loopback):
-                                return None, 403, "ip_blocked"
-                        is_private_target = True
-                        resolved = cand
-                except OSError:
-                    pass
-
-        if srv.upstream_proxy is not None and not is_private_target:
+        deadline = time.monotonic() + _CONNECT_UPSTREAM_TIMEOUT_S
+        # A configured corporate proxy owns DNS for static public hostnames.
+        # Literal addresses and configured LAN destinations are always checked here.
+        literal = _unwrap_ip(entry.host)
+        resolved = []
+        if literal is not None:
+            resolved = [(socket.AF_INET6 if literal.version == 6 else socket.AF_INET, str(literal))]
+        elif srv.upstream_proxy is None or entry.allow_private:
+            # Check for split-horizon LAN answers before delegating a configured
+            # hostname to the corporate proxy. Never delegate a rejected address.
+            local_deadline = deadline
+            if srv.upstream_proxy:
+                local_deadline -= _CONNECT_UPSTREAM_TIMEOUT_S / 2
             try:
-                sock = _open_upstream_connect_tunnel(srv.upstream_proxy, entry.host, entry.port)
+                resolved = _resolve_before(entry.host, entry.port, local_deadline, srv.resolver)
+            except OSError:
+                pass
+        if not resolved:
+            if srv.upstream_proxy is None:
+                return None, 502, "dns_resolution_failed"
+            try:
+                sock = _open_upstream_connect_tunnel(srv.upstream_proxy, entry.host, entry.port,
+                                                     timeout=_remaining(deadline))
+                sock.settimeout(_CONNECT_UPSTREAM_TIMEOUT_S)
                 return sock, 200, ""
             except OSError:
                 return None, 502, "upstream_proxy_unavailable"
+        if any(not is_allowed_ip(ip, allow_private=entry.allow_private, allow_loopback=srv.allow_loopback)
+               for _, ip in resolved):
+            return None, 403, "ip_blocked"
 
-        if not resolved:
-            try:
-                resolved = resolve_host_ips(entry.host, entry.port, resolver=srv.resolver)
-            except OSError:
-                return None, 502, "dns_resolution_failed"
-            if not resolved:
-                return None, 502, "dns_resolution_failed"
-            for _fam, ip_str in resolved:
-                if not is_allowed_ip(ip_str, allow_private=entry.allow_private, allow_loopback=srv.allow_loopback):
-                    return None, 403, "ip_blocked"
+        def connect(ip, timeout):
+            if srv.upstream_proxy is not None and is_strictly_public_ip(ip):
+                return _open_upstream_connect_tunnel(srv.upstream_proxy, ip, entry.port, timeout=timeout)
+            return socket.create_connection((ip, entry.port), timeout=timeout)
 
-        last_err: OSError | None = None
-        for _fam, ip_str in resolved:
-            try:
-                sock = socket.create_connection((ip_str, entry.port), timeout=_CONNECT_UPSTREAM_TIMEOUT_S)
-                return sock, 200, ""
-            except OSError as exc:
-                last_err = exc
-        log.debug("upstream connect failed for %s:%s (%s)", entry.host, entry.port, type(last_err).__name__)
-        return None, 502, "upstream_unavailable"
+        try:
+            sock = _connect_candidates(entry.host, entry.port, resolved, deadline, connect)
+            sock.settimeout(_CONNECT_UPSTREAM_TIMEOUT_S)
+            return sock, 200, ""
+        except OSError as exc:
+            log.debug("upstream connect failed for %s:%s (%s)", entry.host, entry.port, type(exc).__name__)
+            return None, 502, "upstream_unavailable"
 
     def _read_exact_body(self, headers: dict[str, str], leftover: bytes, *, max_bytes: int) -> bytes:
         cl_raw = headers.get("content-length", "0").strip()
@@ -994,6 +1127,10 @@ class _RoleProxyHandler(socketserver.BaseRequestHandler):
             upstream_proxy=srv.upstream_proxy,
             rate_limiter=srv.rate_limiter,
         )
+        if not res["ok"] or int(res.get("status", 0)) >= 500 or res.get("status") in (401, 403, 429):
+            purpose = payload.get("purpose") if isinstance(payload, dict) else None
+            channel = purpose if purpose in ("sender_website", "rdap") else "broker"
+            srv.warn_failure(channel, res.get("reason") or "provider_error")
         _send_http_json(self.request, 200, res)
 
     def _handle_plain_http_proxy(self, method: str, target: str, version: str, headers: dict[str, str], leftover: bytes) -> None:
@@ -1012,6 +1149,7 @@ class _RoleProxyHandler(socketserver.BaseRequestHandler):
         port = parsed.port or 80
         entry = srv.policy.lookup(srv.role, host, port)
         if entry is None:
+            srv.warn_failure("http", "host_not_allowlisted")
             _send_http_error(self.request, 403, "host_not_allowlisted")
             return
         if "transfer-encoding" in headers:
@@ -1025,6 +1163,7 @@ class _RoleProxyHandler(socketserver.BaseRequestHandler):
 
         upstream_sock, status, err = self._open_validated_upstream(entry)
         if upstream_sock is None:
+            srv.warn_failure("http", err)
             _send_http_error(self.request, status, err)
             return
         try:
@@ -1040,7 +1179,8 @@ class _RoleProxyHandler(socketserver.BaseRequestHandler):
                 if tok.strip()
             }
             strip_set = _HOP_BY_HOP_HEADERS | conn_listed | {"host"}
-            host_hdr = f"{entry.host}:{entry.port}" if entry.port != 80 else entry.host
+            authority = f"[{entry.host}]" if ":" in entry.host else entry.host
+            host_hdr = f"{authority}:{entry.port}" if entry.port != 80 else authority
             out_lines = [f"{method} {rel_path} {version}", f"Host: {host_hdr}"]
             for k, v in headers.items():
                 if k in strip_set:
@@ -1048,13 +1188,14 @@ class _RoleProxyHandler(socketserver.BaseRequestHandler):
                 out_lines.append(f"{k}: {v}")
             out_lines.append("Connection: close")
             upstream_sock.sendall(("\r\n".join(out_lines) + "\r\n\r\n").encode("latin-1") + body)
-            upstream_sock.settimeout(60.0)
+            upstream_sock.settimeout(srv.connect_idle_timeout)
             while True:
                 chunk = upstream_sock.recv(65536)
                 if not chunk:
                     break
                 self.request.sendall(chunk)
         except OSError:
+            srv.warn_failure("http", "upstream_io_error")
             _send_http_error(self.request, 502, "upstream_io_error")
         finally:
             upstream_sock.close()
@@ -1107,10 +1248,12 @@ class _RoleProxyHandler(socketserver.BaseRequestHandler):
                 return
             entry = srv.policy.lookup(srv.role, host, port)
             if entry is None:
+                srv.warn_failure("connect", "host_not_allowlisted")
                 _send_http_error(self.request, 403, "host_not_allowlisted")
                 return
             upstream_sock, status, err = self._open_validated_upstream(entry)
             if upstream_sock is None:
+                srv.warn_failure("connect", err)
                 _send_http_error(self.request, status, err)
                 return
             try:

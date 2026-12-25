@@ -169,8 +169,11 @@ services:
       DOKIMASIA_WORKER_PGDATABASE: ${PGDATABASE:-dokimasia}
       DOKIMASIA_WORKER_PGUSER: dokimasia_worker
       HTTP_PROXY: http://worker:${DOKIMASIA_EGRESS_TOKEN_WORKER:-}@egress-proxy:3128
+      http_proxy: http://worker:${DOKIMASIA_EGRESS_TOKEN_WORKER:-}@egress-proxy:3128
       HTTPS_PROXY: http://worker:${DOKIMASIA_EGRESS_TOKEN_WORKER:-}@egress-proxy:3128
+      https_proxy: http://worker:${DOKIMASIA_EGRESS_TOKEN_WORKER:-}@egress-proxy:3128
       NO_PROXY: postgres,egress-proxy,localhost,127.0.0.1
+      no_proxy: postgres,egress-proxy,localhost,127.0.0.1
       DOKIMASIA_IMAP_PROXY: http://worker:${DOKIMASIA_EGRESS_TOKEN_WORKER:-}@egress-proxy:3128
       DOKIMASIA_EGRESS_FETCH_URL: http://egress-proxy:3128/fetch/public-get
       DOKIMASIA_EGRESS_FETCH_TOKEN: ${DOKIMASIA_EGRESS_TOKEN_WORKER:-}
@@ -235,8 +238,11 @@ services:
       DOKIMASIA_OPS_PGDATABASE: ${PGDATABASE:-dokimasia}
       DOKIMASIA_OPS_PGUSER: dokimasia_ops
       HTTP_PROXY: http://ops:${DOKIMASIA_EGRESS_TOKEN_OPS:-}@egress-proxy:3129
+      http_proxy: http://ops:${DOKIMASIA_EGRESS_TOKEN_OPS:-}@egress-proxy:3129
       HTTPS_PROXY: http://ops:${DOKIMASIA_EGRESS_TOKEN_OPS:-}@egress-proxy:3129
+      https_proxy: http://ops:${DOKIMASIA_EGRESS_TOKEN_OPS:-}@egress-proxy:3129
       NO_PROXY: postgres,egress-proxy,localhost,127.0.0.1
+      no_proxy: postgres,egress-proxy,localhost,127.0.0.1
     entrypoint: ["python", "-m", "dokimasia.ops"]
     networks:
       - db_worker_net
@@ -441,8 +447,11 @@ services:
       DOKIMASIA_ADMIN_PUB_DIR: /admin-pub
       DOKIMASIA_ADMIN_BACKUPS_DIR: /admin-backups
       HTTP_PROXY: http://admin:${DOKIMASIA_EGRESS_TOKEN_ADMIN:-}@egress-proxy:3131
+      http_proxy: http://admin:${DOKIMASIA_EGRESS_TOKEN_ADMIN:-}@egress-proxy:3131
       HTTPS_PROXY: http://admin:${DOKIMASIA_EGRESS_TOKEN_ADMIN:-}@egress-proxy:3131
+      https_proxy: http://admin:${DOKIMASIA_EGRESS_TOKEN_ADMIN:-}@egress-proxy:3131
       NO_PROXY: postgres,egress-proxy,localhost,127.0.0.1
+      no_proxy: postgres,egress-proxy,localhost,127.0.0.1
       TZ: ${TZ:-UTC}
     networks:
       - egress_net
@@ -506,8 +515,11 @@ services:
       DOKIMASIA_MONITOR_PGDATABASE: ${PGDATABASE:-dokimasia}
       DOKIMASIA_MONITOR_PGUSER: dokimasia_monitor
       HTTP_PROXY: http://watchdog:${DOKIMASIA_EGRESS_TOKEN_WATCHDOG:-}@egress-proxy:3130
+      http_proxy: http://watchdog:${DOKIMASIA_EGRESS_TOKEN_WATCHDOG:-}@egress-proxy:3130
       HTTPS_PROXY: http://watchdog:${DOKIMASIA_EGRESS_TOKEN_WATCHDOG:-}@egress-proxy:3130
+      https_proxy: http://watchdog:${DOKIMASIA_EGRESS_TOKEN_WATCHDOG:-}@egress-proxy:3130
       NO_PROXY: postgres,egress-proxy,localhost,127.0.0.1
+      no_proxy: postgres,egress-proxy,localhost,127.0.0.1
     networks:
       - db_worker_net
       - egress_net

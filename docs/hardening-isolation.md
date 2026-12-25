@@ -1,6 +1,6 @@
 # Container, Database, Egress & Host Isolation (`v2026.12.20` / Compose Schema 2)
 
-Starting with **`v2026.12.20`** (Compose Schema 2), Dokimasia enforces defense-in-depth compartmentalization across runtime containers, PostgreSQL roles, outbound network egress, kernel syscalls, and Docker administration so that compromising any single ordinary runtime service cannot escalate to host control, owner database privileges, sibling mailboxes, or arbitrary LAN/internet pivoting.
+Starting with **v2026.12.20** (Compose Schema 2), PostgreSQL roles, network policy, kernel filters and separate Docker administration limit the privileges of each service. The network policy controls destinations. Application credentials and mailbox isolation remain separate controls.
 
 ---
 
@@ -25,7 +25,7 @@ Starting with **`v2026.12.20`** (Compose Schema 2), Dokimasia enforces defense-i
 ## 2. Zero Owner Credentials & Least-Privilege PostgreSQL Roles
 
 - **Runtime services never receive owner credentials:** `PGPASSWORD`, `POSTGRES_PASSWORD`, and owner `DOKIMASIA_DSN` values are projected exclusively to `postgres` and the one-shot `migrate` job (`deploy/env/*` + `dokimasia/service_env.py`). `service_env.validate_rendered()` and `migrate --verify-logins` fail closed if any runtime service references an owner role or custom owner DSN.
-- **Scoped task-justified roles (`025`–`029`):**
+- **Scoped task-justified roles (`025`–`031`):**
   - `dokimasia_worker` (default quickstart) / `dokimasia_mb_<slug>` (isolated per-mailbox mode, inheriting `dokimasia_mailbox_worker_base`): scoped mail, baseline, decision, review-feedback (`profile_manual_portal` non-proof columns only, `029`), and opt-in live-relation access (with shared `lane='live'` provider budget and parent-FK RLS on `relation_corpus_v2`, `029`); `028-mailbox-rls-isolation.sql` enforces PostgreSQL 17 **`RESTRICTIVE` Row-Level Security** bound to `session_user` via `STABLE` lookup (never `IMMUTABLE`, never trusting mutable `current_user` inside `SECURITY DEFINER`), preventing Mailbox A from reading or mutating Mailbox B's mail, history, contacts, decisions, relation corpus, or notice batches.
   - `dokimasia_ops`: scheduled digest/telemetry/feed/cleanup jobs with **zero IMAP credentials** and zero direct mailbox writes.
   - `dokimasia_monitor`: read-only health/monitoring views for `watchdog`.
@@ -40,8 +40,9 @@ Starting with **`v2026.12.20`** (Compose Schema 2), Dokimasia enforces defense-i
 - **Opt-in per-mailbox Compose isolation:** For multi-mailbox installations that want container-level secret, volume, and RLS isolation between mailboxes:
   ```bash
   python3 -m dokimasia.compose_isolation generate --write-env
-  docker compose -f compose.yaml -f compose.isolated.yaml up -d
+  python3 scripts/dokimasia-upgrade-host.py --apply -f compose.yaml -f compose.isolated.yaml
   ```
+  - Include any existing override files and profiles during cutover. The helper checks each login against its expected mailbox and confirms the old shared worker has stopped before starting isolated workers. A profile change alone leaves existing containers running.
   - Generates `compose.isolated.yaml` with one hardened `dokimasia-<label>` container per mailbox (dedicated `dokimasia_mb_<slug>` DB login, single mounted `<mailbox>.toml`, own `dokimasia_state_<slug>` state volume, own `.service-env/dokimasia-<label>` projection, and `deploy/seccomp-app.json`).
   - To revoke a mailbox role cleanly when removing a mailbox:
     ```bash
@@ -52,7 +53,7 @@ Starting with **`v2026.12.20`** (Compose Schema 2), Dokimasia enforces defense-i
 
 ## 4. Default-On Two-Path Egress Proxy & Bounded Local DNS Forwarder
 
-All runtime containers (`dokimasia`, `ops`, `watchdog`, `admin`) run on an **`internal: true` Docker network (`egress_net`)** with zero direct internet or LAN route. All permitted outbound connections traverse `egress-proxy` (non-root, read-only, `cap_drop: [ALL]`, zero published host ports):
+The worker, ops, watchdog and admin services run on an **`internal: true` Docker network (`egress_net`)** with zero direct internet or LAN route. All permitted outbound connections traverse `egress-proxy` (non-root, read-only, `cap_drop: [ALL]`, zero published host ports):
 
 1. **Path A — Per-role static allowlist proxy:**
    - Dedicated authenticated listeners per role (`:3128` worker, `:3129` ops, `:3130` watchdog, `:3131` admin), each requiring its own per-role `DOKIMASIA_EGRESS_TOKEN_<ROLE>`.
@@ -66,6 +67,16 @@ All runtime containers (`dokimasia`, `ops`, `watchdog`, `admin`) run on an **`in
 3. **Bounded UDP + TCP Local DNS Forwarder (`:5353`, zero DoH):**
    - Respects your host/LAN `/etc/resolv.conf` upstream DNS resolvers without using DNS-over-HTTPS.
    - Allows only `A`, `AAAA`, `TXT`, `MX`, `NS`, `CNAME`, `SOA`, `CAA` queries (`IN` class, `OPCODE=0`, `QDCOUNT=1`), refuses `ANY`/`AXFR`/`IXFR`/`NULL`/`PTR` (`RCODE=5`), verifies upstream transaction IDs, automatically falls back to TCP on `TC=1` (large SPF/DKIM TXT records), and rate-limits per client.
+
+### Checking that sensors can reach their providers
+
+Configure the provider hostname and port, including the scheme for HTTP APIs. Use a routable LAN address or service DNS name for an internal model. Loopback inside a container refers to that container. Generate the policy again after changing providers, review the role entries in `config/.egress-allowlist.json`, then recreate the affected services and proxy. The proxy loads the policy at startup.
+
+- The proxy resolves hostnames on each new direct connection. It validates the answers and tries alternate addresses across address families within a limited time. It keeps the original TLS name and never replays a submitted request. A configured corporate proxy resolves static public hosts when handling their CONNECT requests.
+- RDAP starts at the bundled registry endpoint or the bootstrap fallback. Up to five redirects or typed RDAP referrals can reach other public providers for the same domain. Each hop gets fresh address checks. A registrar's missing entry after registry confirmation does not mean the domain is unregistered.
+- Review `docker compose logs --since 30m egress-proxy` for `egress failure`. Warnings identify the role, channel and reason without disclosing mailbox names, URLs or credentials. Repeated warnings for the same category are limited to one per minute. A healthy proxy alone cannot confirm provider availability, valid API keys or model responses.
+- After changing a provider, use synthetic input to check actual classifier and investigation results, DNS, domain age and any enabled search, reputation and embedding jobs. Check both shared and isolated workers. A timeout or unavailable result means evidence is missing.
+- For a new integration, add its effective endpoint and required credentials to the relevant role projection, including any client subprocess. Cover successful requests and denied destinations with local fixtures before enabling it. An unrelated public domain never becomes reachable solely because a provider mentioned it.
 
 ---
 

@@ -771,6 +771,7 @@ STRINGS = {
         "invalid_confidence": "Ongeldige zekerheid",
         "ocr_timeout": "OCR-time-out",
         "catchup_observe_only": "Postvak wordt alleen geobserveerd",
+        "outbox_queued": "Postvakactie in de wachtrij",
         "no_imap_change": "Geen IMAP-wijziging",
         "preserved_existing_flag": "Bestaande markering behouden",
         "uidvalidity_mismatch": "Postbusidentiteit gewijzigd",

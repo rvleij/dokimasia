@@ -297,7 +297,7 @@ class FakeWriter:
                         "mid": mid, "folder_class": folder_class})
         return sorted(out, key=lambda r: (r["folder"], r["uidvalidity"], r["uid"]))
 
-    def write_recip_batch(self, rows):
+    def write_recip_batch(self, rows, *, mailbox):
         self.bound_params.append(("recip-batch", len(rows)))
         self.bound_params.extend(tuple(row) for row in rows)
         new = 0
@@ -658,6 +658,20 @@ class RecipientStorageTest(unittest.TestCase):
         before = dict(writer.recips)
         self.store_harvest(writer=writer)
         self.assertEqual(dict(writer.recips), before)
+
+    def test_private_bcc_does_not_change_shared_recipient_or_thread_metadata(self):
+        headers = ["From: sender@example.test", "To: receiver@example.test", "Subject: Test",
+                   "Message-ID: <shared@example.test>"]
+        def resolve(box, folder, *extra):
+            parsed = MODULE.parse_headers(raw(*headers, *extra))
+            return MODULE.resolve_message({"uid": 1, "size": 200}, parsed, box, folder, 1,
+                                          direction=MODULE.folder_direction(folder))
+        sent = resolve("sender@example.test", "Sent", "Bcc: hidden@example.test")
+        delivered = resolve("receiver@example.test", "INBOX")
+        self.assertIn(("hidden@example.test", "bcc"), sent["recips"])
+        self.assertNotIn(("hidden@example.test", "bcc"), delivered["recips"])
+        for key in ("to_hash", "participants"):
+            self.assertEqual(sent[key], delivered[key])
 
     def test_bcc_rows_only_when_header_carries_addresses(self):
         folders = {
@@ -1596,14 +1610,14 @@ class RecipientsBackfillPostgresTest(unittest.TestCase):
             recip_harvest = REBUILD.snapshot(self.writer)["msg_recip"]
             # the family mail went to partner; her own inbox copy carries the same To row
             family = MODULE.mid_hash("<family-1@example.com>")
-            family_rows = sorted((r[1], r[2]) for r in self.rows(
-                "msg_recip", "mid, addr, kind", "WHERE mid = %s", (family,)))
-            self.assertEqual(family_rows, [(PARTNER, "to")])
+            family_rows = self.rows("msg_recip", "mailbox, addr, kind", "WHERE mid = %s", (family,))
+            self.assertCountEqual(family_rows, [(box, PARTNER, "to") for box in (ROBIN, PARTNER)])
             # the friend mail's copy has BOTH family addressees on To
-            friend_rows = sorted((r[1], r[2]) for r in self.rows(
-                "msg_recip", "mid, addr, kind", "WHERE mid = %s",
-                (MODULE.mid_hash("<friend-1@neighbours.example.org>"),)))
-            self.assertEqual(friend_rows, [(PARTNER, "to"), (ROBIN, "to")])
+            friend_rows = self.rows(
+                "msg_recip", "mailbox, addr, kind", "WHERE mid = %s",
+                (MODULE.mid_hash("<friend-1@neighbours.example.org>"),))
+            self.assertCountEqual(friend_rows, [(box, addr, "to") for box in (ROBIN, PARTNER)
+                                                for addr in (ROBIN, PARTNER)])
             # simulate the pre-B3 store (B2 shipped with out_n=0 everywhere)
             cur = self.writer.db.cursor()
             cur.execute(f'DELETE FROM "{self.schema}"."msg_recip"')
@@ -1654,8 +1668,8 @@ class RecipientsBackfillPostgresTest(unittest.TestCase):
             family = MODULE.mid_hash("<family-1@example.com>")
             cur = self.writer.db.cursor()
             with self.assertRaises(psycopg2.errors.CheckViolation):
-                cur.execute(f'INSERT INTO "{self.schema}"."msg_recip"(mid, addr, kind) '
-                            "VALUES (%s, %s, %s)", (family, "x@y.example", "secret"))
+                cur.execute(f'INSERT INTO "{self.schema}"."msg_recip"(mailbox, mid, addr, kind) '
+                            "VALUES (%s, %s, %s, %s)", (ROBIN, family, "x@y.example", "secret"))
             self.writer.db.rollback()
             # FK cascade: delete the msg row, its recipient rows go with it
             cur.execute(f'SELECT count(*) FROM "{self.schema}"."msg_recip" WHERE mid = %s',

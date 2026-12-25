@@ -21,6 +21,23 @@ def answer(ident, choice):
                                 version=1, action=choice, review_basis=offer(ident, choice))['state']
 
 
+class TimelinePrecision(unittest.TestCase):
+    def test_human_precedes_card_worker_in_same_millisecond(self):
+        from datetime import datetime, timedelta, timezone
+        start = datetime.now(timezone.utc)
+        for micros in (200, 201):
+            rows = [dict(ref=1, run_id=key, started_at=start + timedelta(microseconds=offset),
+                         duration_ms=0, kind=kind, trigger_code=kind, outcome='ok',
+                         version='1', partial=False, attempt=1)
+                    for key, offset, kind in [('worker', micros, 'card_intent'), ('first', 0, 'initial')]]
+            human = dict(seq=1, occurred_at=start + timedelta(microseconds=200),
+                         choice='review_valid', result='accepted')
+            with patch.object(diagnostics, '_query', side_effect=[rows, [], [human], []]):
+                runs = diagnostics.history(None, MB, 17, 1)['runs']
+            self.assertEqual([r['kind'] for r in runs], ['initial', 'human', 'card_intent'])
+            self.assertTrue(all('started' not in r and r['offset_ms'] == 0 for r in runs))
+
+
 @unittest.skipUnless(SOCKET, 'requires disposable decision PostgreSQL socket')
 class AnalysisLinksPg(DecisionFixture, unittest.TestCase):
     def setUp(self):

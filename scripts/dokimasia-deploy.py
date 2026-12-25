@@ -19,6 +19,10 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from dokimasia import deployed as d
+from dokimasia.service_env import (
+    _parse_libpq_kv_dsn as _parse_libpq_kv_dsn,
+    container_dsn_for_migrate as _container_dsn_for_migrate,
+)
 from dokimasia.integrity import (
     EXTRACTOR_FILES, EXTRACTOR_LABEL, IMAGE, PROFILE_MANUAL_MIGRATION,
     REVIEW_V3_MIGRATION, atomic_json, build_manifest, file_manifest, manifest_sha,
@@ -175,8 +179,25 @@ def patched_compose(raw, current, tag):
     return ''.join(lines).encode()
 
 
+def patch_application_images(base, overlay, current, tag):
+    """Update one complete set of literal fleet declarations, preserving the public base.
+
+    Older operator layouts own all app tags in their base. A managed overlay on
+    top of the public runner must own the complete attested fleet instead.
+    Refuse partial ownership before writing either declaration.
+    """
+    unit = None
+    for line in overlay.decode().splitlines():
+        if match := re.fullmatch(r'  ([\w-]+):\s*', line):
+            unit = match[1]
+        if unit in current and line.startswith('    image: '):
+            return base, patched_compose(overlay, current, tag)
+    return patched_compose(base, current, tag), overlay
+
+
 def compose_images():
     services = json.loads(d.command(*d.compose(), 'config', '--format', 'json'))['services']
+    d.validate_attested_services(services)
     return {u: services[s]['image'] for u, s in d.active_services().items()}
 
 
@@ -361,15 +382,39 @@ def _expected_migration_hashes(bundle):
     return hashes
 
 
-def _stage_job_owner_env(run_dir: Path, tx_id: str) -> Path:
+MIGRATE_LOCK_TIMEOUT_S = 15.0
+MIGRATE_LOCK_POLL_S = 0.25
+
+
+def _acquire_exclusive_lock(
+    lock_fh,
+    *,
+    timeout_s: float = MIGRATE_LOCK_TIMEOUT_S,
+    poll_s: float = MIGRATE_LOCK_POLL_S,
+) -> None:
+    """Acquire non-blocking exclusive watch.lock with bounded retry to absorb brief ops/watch handoff contention."""
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    while True:
+        try:
+            fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            time.sleep(min(max(0.01, float(poll_s)), remaining))
+
+
+def _stage_job_owner_env(run_dir: Path, tx_id: str, *, pg_host: str = 'postgres') -> Path:
     """Create a job-only 0600 env file containing owner + role passwords for the temporary migration job."""
-    from dokimasia.migrate import REQUIRED_COMPOSE_SCHEMA, resolve_dsn
+    compose_schema = d.require_host_schema(os.environ.get('DOKIMASIA_COMPOSE_SCHEMA'))
+    from dokimasia.migrate import resolve_dsn
     env_dir = run_dir / 'migrate-env'
     env_dir.mkdir(mode=0o700, exist_ok=True)
     os.chmod(env_dir, 0o700)
     env_path = env_dir / f'{tx_id}.env'
-    compose_schema = os.environ.get('DOKIMASIA_COMPOSE_SCHEMA', '').strip() or str(REQUIRED_COMPOSE_SCHEMA)
-    lines = [f'DOKIMASIA_DSN={resolve_dsn()}', f'DOKIMASIA_COMPOSE_SCHEMA={compose_schema}']
+    dsn = _container_dsn_for_migrate(resolve_dsn(host_side=False), pg_host=pg_host)
+    lines = [f'DOKIMASIA_DSN={dsn}', f'DOKIMASIA_COMPOSE_SCHEMA={compose_schema}']
     for key in (
         'DOKIMASIA_CARDS_PGPASSWORD',
         'DOKIMASIA_WORKER_PGPASSWORD',
@@ -381,6 +426,8 @@ def _stage_job_owner_env(run_dir: Path, tx_id: str) -> Path:
         val = os.environ.get(key, '').strip()
         if val:
             lines.append(f'{key}={val}')
+    if any('\n' in line or '\r' in line for line in lines):
+        raise ValueError('invalid migration job environment')
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_NOFOLLOW', 0)
     fd = os.open(env_path, flags, 0o600)
     try:
@@ -394,19 +441,45 @@ def _stage_job_owner_env(run_dir: Path, tx_id: str) -> Path:
     return env_path
 
 
+def _discover_postgres_target() -> tuple[str, str]:
+    """Discover `(db_network, pg_host)` from the live PostgreSQL container across Compose topologies."""
+    ids = d.command(
+        'docker', 'ps', '-q',
+        '--filter', 'label=com.docker.compose.project=dokimasia',
+        '--filter', 'label=com.docker.compose.service=postgres',
+        timeout=10,
+    ).split()
+    if len(ids) != 1:
+        raise ValueError('expected exactly one running postgres in the selected Compose project')
+    inspected = json.loads(d.command('docker', 'inspect', ids[0], timeout=10))
+    if not isinstance(inspected, list) or len(inspected) != 1 or not isinstance(inspected[0], dict):
+        raise ValueError('cannot verify the selected postgres container')
+    info = inspected[0]
+    nets = (info.get('NetworkSettings') or {}).get('Networks') or {}
+    # Docker often returns the portal network first. Prefer the same worker
+    # network used for the pre-migration backup.
+    candidates = ([name for name in nets if name.endswith('db_worker_net')]
+                  or [name for name in nets if 'worker' in name]
+                  or [name for name in nets if 'db' in name]
+                  or list(nets))
+    if len(candidates) != 1:
+        raise ValueError('cannot identify a unique postgres migration network')
+    db_net = candidates[0]
+    labels = (info.get('Config') or {}).get('Labels') or {}
+    service_name = str(labels.get('com.docker.compose.service') or '').strip()
+    aliases = [str(a).strip() for a in ((nets.get(db_net) or {}).get('Aliases') or []) if str(a).strip()]
+    short_id = str(info.get('Id') or '')[:12]
+    container_name = str(info.get('Name') or '').lstrip('/').strip()
+    if service_name and (service_name in aliases or not aliases):
+        pg_host = service_name
+    else:
+        named_aliases = [a for a in aliases if a != short_id]
+        pg_host = named_aliases[0] if named_aliases else (container_name or service_name or 'postgres')
+    return db_net, pg_host
+
+
 def _db_network_for_postgres() -> str:
-    raw = d.command(
-        'docker', 'inspect', '-f', '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}\n{{end}}',
-        'dokimasia-postgres', timeout=10,
-    ).splitlines()
-    for net in raw:
-        name = net.strip()
-        if name and ('worker' in name or 'db' in name):
-            return name
-    for net in raw:
-        if net.strip():
-            return net.strip()
-    return 'dokimasia_db_worker_net'
+    return _discover_postgres_target()[0]
 
 
 def migrate(commit):
@@ -441,7 +514,7 @@ def migrate(commit):
 
     try:
         with lock_path.open('r+') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _acquire_exclusive_lock(lock)
             record = d.read_record()
             if commit != revision() or commit != record['commit'] or d.differences(record, d.observe()):
                 raise ValueError('migrate requires the verified fleet and main on the exact requested revision')
@@ -466,8 +539,8 @@ def migrate(commit):
             }
             tx_path.write_text(json.dumps(tx_payload, indent=2, sort_keys=True) + '\n', encoding='utf-8')
             os.chmod(tx_path, 0o600)
-            job_env_path = _stage_job_owner_env(d.RUN, tx_id)
-            db_net = _db_network_for_postgres()
+            db_net, pg_host = _discover_postgres_target()
+            job_env_path = _stage_job_owner_env(d.RUN, tx_id, pg_host=pg_host)
 
             # Ensure non-root container UID matches ownership of 0700/0600 migrate-tx and watch.lock.
             uid, gid = os.getuid(), os.getgid()
@@ -642,6 +715,9 @@ def deploy(tag, *, network_compose=None, rename_daemons=False, extractor_tag=Non
     d.instance_config_proof()
     path = d.base_compose_path()
     ext_path = d.overlay_compose_path()
+    if not ext_path.is_file():
+        raise ValueError('attested deployment requires the managed attachment overlay. '
+                         'Use the standard host helper for public Compose installations.')
     original = path.read_bytes()
     ext_original = ext_path.read_bytes()
     staged = network_compose.read_bytes() if network_compose else original
@@ -658,7 +734,9 @@ def deploy(tag, *, network_compose=None, rename_daemons=False, extractor_tag=Non
         ext_image = image(current_ext_tag)['Id']
         ext_candidate = ext_original
     images = dict.fromkeys(compose, built['Id']) | {d.EXTRACTOR: ext_image}
-    candidate = patched_compose(staged, {d.active_services()[u]: v for u, v in compose.items()}, tag)
+    candidate, ext_candidate = patch_application_images(
+        staged, ext_candidate, {d.active_services()[u]: v for u, v in compose.items()}, tag,
+    )
     existing = (d.CONFIG / 'deployed.json').exists()
     record = d.read_record() if existing else None
     actual = d.observe()
@@ -942,6 +1020,27 @@ def apply_config(*, restart_daemons=False, restart_all=False, dry_run=False):
     return result
 
 
+def _recover_legacy_handoff():
+    """Only the old detached updater can request recovery of its own fast-forward.
+
+    An interactive invocation with a missing schema must never move a checkout.
+    The recovery helper independently verifies Git ancestry and the live fleet.
+    """
+    if not os.environ.get('DOKIMASIA_WATCH_ROOT'):
+        return
+    try:
+        args = Path(f'/proc/{os.getppid()}/cmdline').read_bytes().split(b'\0')
+        module = args.index(b'-m')
+        if args[module + 1:module + 5] != [b'dokimasia.auto_update', b'--run-detached', b'--track', b'attested']:
+            return
+        target = args[args.index(b'--target-sha') + 1].decode('ascii')
+    except (OSError, ValueError, IndexError):
+        return
+    if d.COMMIT.fullmatch(target):
+        from dokimasia.host_upgrade import restore_attested_predecessor
+        restore_attested_predecessor(d.ROOT, target)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='verb', required=True)
@@ -970,6 +1069,14 @@ def main():
     sub.add_parser('verify')
     args = parser.parse_args()
     try:
+        if args.verb in ('deploy', 'migrate', 'install-017'):
+            try:
+                d.require_host_schema(os.environ.get('DOKIMASIA_COMPOSE_SCHEMA'))
+            except ValueError as exc:
+                print('dokimasia-deploy: ' + str(exc), file=sys.stderr)
+                if args.verb == 'deploy':
+                    _recover_legacy_handoff()
+                return 75
         if args.verb in ('migrate', 'install-017'):
             migrate(args.commit)
             return 0
