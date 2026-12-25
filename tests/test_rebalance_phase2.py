@@ -63,7 +63,7 @@ class Phase2RuleSofteningTests(unittest.TestCase):
             ("token_containment", _msg(domain="supplier-nl.com"), ["supplier.nl"]),
             ("hyphen_insert", _msg(domain="my-vendor.nl"), ["myvendor.nl"]),
             ("dmarc_none", _msg(domain="mijnkluis.nl", auth=f"{EDGE}; spf=pass; dkim=pass; dmarc=none"), ["mijnhuis.nl"]),
-            ("shared_provider", _msg(domain="posteo.de"), ["postnl.nl"]),
+            ("shared_provider_unauth", _msg(domain="posteo.de", auth=f"{EDGE}; spf=pass; dkim=none; dmarc=none"), ["postnl.nl"]),
         )
         for name, msg, vendors in hard_cases:
             with self.subTest(case=name):
@@ -74,6 +74,15 @@ class Phase2RuleSofteningTests(unittest.TestCase):
                 self.assertIn("personal_domain_lookalike", sig["signal_codes"])
                 self.assertEqual(sig["floor"], "suspicious")
                 self.assertTrue(sig["hard"])
+
+        # §3.1: authenticated consumer mailbox provider (posteo.de with DMARC pass) stops firing
+        # personal_domain_lookalike against unrelated personal vendors (postnl.nl).
+        sig_auth_shared = signals.rule_signals(
+            _msg(domain="posteo.de", auth=f"{EDGE}; spf=pass; dkim=pass; dmarc=pass header.from=posteo.de"),
+            authserv=EDGE, brand_domains=PACK,
+            identity_ctx={"personal_vendor_domains": ["postnl.nl"], "maturity_tier": "cold"},
+        )
+        self.assertNotIn("personal_domain_lookalike", sig_auth_shared["signal_codes"])
 
     def test_personal_display_impersonation_soft_for_authenticated_business_hard_for_freemail_or_unauth(self):
         collisions = [{"addr": "jan@bekend-bedrijf.nl", "registrable_domain": "bekend-bedrijf.nl"}]

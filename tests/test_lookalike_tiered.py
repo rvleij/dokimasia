@@ -64,8 +64,17 @@ class LookalikeTwoTierTests(unittest.TestCase):
         self.assertNotIn("lookalike_domain", sig["signal_codes"])
 
     def test_dist1_homoglyph_digit_brand_claim_and_unauth_stay_hard(self):
+        # §3.2: non-visual DMARC=pass dist1 free of brand claims routes to lookalike_domain_soft.
+        sig_soft_d1 = signals.rule_signals(_mail(domain="mercuriz.example"), authserv=EDGE, brand_domains=BRANDS)
+        self.assertEqual(sig_soft_d1["floor"], "review")
+        self.assertFalse(sig_soft_d1["hard"])
+        self.assertIn("lookalike_domain_soft", sig_soft_d1["signal_codes"])
+        self.assertNotIn("lookalike_domain", sig_soft_d1["signal_codes"])
+
         hard_cases = (
-            ("dist1", _mail(domain="mercuriz.example")),
+            ("unauth_dist1", _mail(domain="mercuriz.example", auth=f"{EDGE}; spf=pass; dkim=pass; dmarc=none")),
+            ("visual_dist1_l_i", _mail(domain="mercurls.example")),
+            ("digit_dist1", _mail(domain="mercur1s.example")),
             ("exact_sld_diff_tld", _mail(domain="mercuris.net")),
             ("token_containment", _mail(domain="mercuris-billing.example")),
             ("digit_spoof_g00gle", _mail(domain="g00gle.com")),

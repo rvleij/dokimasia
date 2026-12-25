@@ -200,6 +200,11 @@ def build_job_payload(
         "has_invoice_data": snapshot.get("has_invoice_data") is True,
         "anchor_status": str(pay.get("anchor_status") or ""),
         "uncertain": bool(pay.get("uncertain")),
+        **(
+            {"uncertain_reason": str(pay.get("uncertain_reason"))}
+            if str(pay.get("uncertain_reason") or "").strip()
+            else {}
+        ),
         "body_truncated": bool(pay.get("body_truncated")),
         "source": safe_source,
         "anchors": list(pay.get("anchors") or ())[:evidence.PAYMENT_LIMIT],
@@ -242,6 +247,14 @@ def build_job_payload(
         "signal_codes": list(signals.get("signal_codes") or ())[:20],
         "raises": list(signals.get("raises") or ())[:12],
         "bulk": bool(signals.get("bulk")),
+        **(
+            {"bulk_esp_header": True}
+            if (
+                signals.get("bulk_esp_header") is True
+                or str(signals.get("bulk") or "").strip().lower() in ("list-unsubscribe", "list-id", "feedback-id")
+            )
+            else {}
+        ),
         "rspamd_caught": bool(signals.get("rspamd_caught")),
         "learned_spam": bool(signals.get("learned_spam")),
         "history_hits": int(signals.get("history_hits") or 0),
@@ -1408,12 +1421,19 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
         )
         snapshot = payload.get("investigation_evidence") or {}
         link_history = evidence.link_history(payload)
+        effective_links = payload.get("links")
         # Replays can lose trust (configuration changed), but never gain it.
         signals["trusted_bill"] = (
             signals.get("trusted_bill") is True and snapshot.get("trusted_bill") is True
             and evidence.configured_bill_sender(cfg, facts.get("from_addr"))
         )
         verdict_obj = _rehydrate_verdict(payload.get("verdict"))
+        recon_links, recon_history, cleared_clipping = evidence.reconstruct_payment_links(
+            payload, cfg=cfg, mailbox=mailbox, raw=raw, msg=msg, verdict=verdict_obj,
+        )
+        if cleared_clipping and recon_links is not None:
+            effective_links = recon_links
+            link_history = recon_history
         worker_incomplete_reasons: list[str] = []
         if ocr_recheck_failed:
             worker_incomplete_reasons.append("ocr_recheck_failed")
@@ -1426,12 +1446,15 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
                 payload, cfg=cfg, mailbox=mailbox, raw=raw, msg=msg,
                 human="human_requested" in (job.get("gate_reasons") or ()),
                 history=link_history, verdict=verdict_obj,
+                reconstructed_links=recon_links if cleared_clipping else None,
             )
         )
         if worker_incomplete_reasons:
             signals["inspection_incomplete"] = True
             signals["trusted_bill"] = False
             link_history = None
+        elif cleared_clipping and not (payload.get("signals") or {}).get("inspection_incomplete"):
+            signals.pop("inspection_incomplete", None)
         if signals.get("inspection_incomplete"):
             reasons = list(dict.fromkeys(
                 worker_incomplete_reasons
@@ -1486,7 +1509,7 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
             pdf_text_excerpt=pdf_excerpt,
             link_summary=payload.get("link_summary"),
             dsn_sent_status=dsn_sent_status,
-            links=payload.get("links"),
+            links=effective_links,
             link_history=link_history,
             attachments=payload.get("attachments"),
             payment=payload.get("payment"),

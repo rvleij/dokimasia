@@ -263,15 +263,27 @@ def payment_deviation(accounts, anchors, *, mailbox, from_addr, message_id):
         isinstance(r, dict) and bool(r.get("quote_conflict"))
         for r in accounts
     )
+    has_quoted_iban = any(
+        isinstance(r, dict) and bool(r.get("quoted"))
+        for r in accounts
+    )
+    multi_iban = len(distinct_ibans) > 1
     uncertain = (
         has_missing_iban
-        or len(distinct_ibans) > 1
+        or multi_iban
         or quote_conflict
-        or any(
-            isinstance(r, dict) and bool(r.get("quoted"))
-            for r in accounts
-        )
+        or has_quoted_iban
     )
+    if quote_conflict:
+        uncertain_reason = "quote_conflict"
+    elif multi_iban:
+        uncertain_reason = "multi_iban_ambiguous"
+    elif has_quoted_iban:
+        uncertain_reason = "quoted_iban"
+    elif has_missing_iban:
+        uncertain_reason = "missing_iban"
+    else:
+        uncertain_reason = ""
     if verified:
         anchor_status = "verified"
     elif observed:
@@ -289,6 +301,11 @@ def payment_deviation(accounts, anchors, *, mailbox, from_addr, message_id):
             f"onbekend IBAN tegenover {anchor_kind}; rekeninghouder niet bewezen"
             + ("; meerdere/gequote accounts, context onzeker" if uncertain else "")
         )
+    elif multi_iban:
+        explanation = (
+            f"meerdere verschillende IBANs ({len(distinct_ibans)}) in hetzelfde bericht; "
+            "handmatige controle vereist (automatisch vastleggen uitgeschakeld)"
+        )
     elif verified:
         explanation = "geen onbekend IBAN"
     elif observed:
@@ -296,7 +313,7 @@ def payment_deviation(accounts, anchors, *, mailbox, from_addr, message_id):
     else:
         explanation = "geen geverifieerd betaalanker; wijziging niet vast te stellen"
 
-    return dict(
+    out = dict(
         mailbox=mailbox,
         from_addr=from_addr,
         message_id=message_id,
@@ -318,4 +335,30 @@ def payment_deviation(accounts, anchors, *, mailbox, from_addr, message_id):
         changed=bool(unknown),
         uncertain=uncertain,
         explanation=explanation,
+    )
+    if uncertain_reason:
+        out["uncertain_reason"] = uncertain_reason
+    return out
+
+
+def payment_auth_shadow_candidate(auth: dict | None, payment: dict | None, verdict=None) -> bool:
+    """Shadow-only (§3.6) indicator for routine non-IBAN bills with explicit dmarc=none + SPF=pass + aligned DKIM=pass.
+
+    Never alters live `payment_auth_satisfied()` decisions; used strictly for telemetry evaluation.
+    """
+    a = auth if isinstance(auth, dict) else {}
+    pay = payment if isinstance(payment, dict) else {}
+    if payment_auth_satisfied(a, verified_anchor_match=False):
+        return False
+    if pay.get("accounts") or pay.get("unknown_accounts") or pay.get("changed") or pay.get("uncertain"):
+        return False
+    bill = getattr(verdict, "bill", None) if verdict is not None else None
+    if isinstance(bill, dict) and str(bill.get("iban") or "").strip():
+        return False
+    return bool(
+        a.get("dmarc") == "none"
+        and str(a.get("dmarc_reason") or "").strip().lower() == "explicit_none"
+        and a.get("spf") == "pass"
+        and a.get("dkim") == "pass"
+        and a.get("dkim_aligned") is True
     )

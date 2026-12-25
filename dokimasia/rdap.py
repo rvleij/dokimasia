@@ -38,6 +38,7 @@ MAX_BYTES = 65_536
 MAX_REFERRALS = 5
 CACHE_TTL_DAYS = 7
 NEG_CACHE_HOURS = 24
+TRANSIENT_RETRY_MINUTES = 20
 DAILY_QUOTA = 15
 YOUNG_DOMAIN_DAYS = 90
 _BOOTSTRAP_UNSUPPORTED_STATUS = 501
@@ -283,7 +284,10 @@ def fetch_domain_age(domain: str, *, timeout: float = TIMEOUT_S,
                      bootstrap: Mapping[str, str] | None = None) -> dict:
     dom = (domain or "").strip().lower().rstrip(".")
     if not public_registration(dom):
-        return {"domain": dom, "status": "unavailable", "created_at": None, "age_days": None, "young": False}
+        return {
+            "domain": dom, "status": "unavailable", "reason": "non_public_domain",
+            "created_at": None, "age_days": None, "young": False,
+        }
     now_dt = now or datetime.now(timezone.utc)
     url, _is_redirector = resolve_rdap_url(dom, bootstrap=bootstrap)
     if url is None:
@@ -298,7 +302,10 @@ def fetch_domain_age(domain: str, *, timeout: float = TIMEOUT_S,
     try:
         status_code, raw = transport(url, timeout)
     except Exception:
-        return {"domain": dom, "status": "unavailable", "created_at": None, "age_days": None, "young": False}
+        return {
+            "domain": dom, "status": "unavailable", "reason": "network_error",
+            "created_at": None, "age_days": None, "young": False,
+        }
     if status_code == _BOOTSTRAP_UNSUPPORTED_STATUS and raw == _BOOTSTRAP_UNSUPPORTED_MARKER:
         return {
             "domain": dom,
@@ -309,20 +316,46 @@ def fetch_domain_age(domain: str, *, timeout: float = TIMEOUT_S,
             "young": False,
         }
     if status_code == 404:
-        return {"domain": dom, "status": "not_found", "created_at": None, "age_days": None, "young": False}
+        return {
+            "domain": dom, "status": "not_found", "reason": "authoritative_not_found",
+            "created_at": None, "age_days": None, "young": False,
+        }
+    if 500 <= status_code < 600:
+        return {
+            "domain": dom, "status": "unavailable", "reason": "http_5xx",
+            "created_at": None, "age_days": None, "young": False,
+        }
+    if status_code == 429:
+        return {
+            "domain": dom, "status": "unavailable", "reason": "http_429",
+            "created_at": None, "age_days": None, "young": False,
+        }
     if status_code != 200 or not raw or len(raw) > MAX_BYTES:
-        return {"domain": dom, "status": "unavailable", "created_at": None, "age_days": None, "young": False}
+        return {
+            "domain": dom, "status": "unavailable",
+            "reason": "http_error" if status_code != 200 else "invalid_response",
+            "created_at": None, "age_days": None, "young": False,
+        }
     try:
         payload = json.loads(raw.decode("utf-8", errors="replace"))
     except (ValueError, RecursionError):
-        return {"domain": dom, "status": "unavailable", "created_at": None, "age_days": None, "young": False}
+        return {
+            "domain": dom, "status": "unavailable", "reason": "invalid_response",
+            "created_at": None, "age_days": None, "young": False,
+        }
     if (not isinstance(payload, dict) or payload.get("objectClassName", "domain") != "domain"
             or str(payload.get("ldhName", dom)).lower().rstrip(".") != dom
             or not isinstance(payload.get("events", []), list)):
-        return {"domain": dom, "status": "unavailable", "created_at": None, "age_days": None, "young": False}
+        return {
+            "domain": dom, "status": "unavailable", "reason": "invalid_response",
+            "created_at": None, "age_days": None, "young": False,
+        }
     created = parse_registration_date(payload)
     if created is None:
-        return {"domain": dom, "status": "registered_no_age", "created_at": None, "age_days": None, "young": False}
+        return {
+            "domain": dom, "status": "registered_no_age", "reason": "registered_no_age",
+            "created_at": None, "age_days": None, "young": False,
+        }
     age_days = max(0, int((now_dt - created).total_seconds() // 86400))
     return {
         "domain": dom,
@@ -353,7 +386,7 @@ def lookup_domain_age(store, domain: str, *, transport=_default_transport,
     dom = (domain or "").strip().lower().rstrip(".")
     empty = {"domain": dom, "status": "unavailable", "created_at": None, "age_days": None, "cached": False, "young": False}
     if not public_registration(dom):
-        return empty
+        return {**empty, "reason": "non_public_domain"}
     # Short-circuit TLDs absent from IANA's RDAP bootstrap before touching PG or consuming quota.
     # This also immediately bypasses any stale negative `not_found` cache entries for ccTLDs like .de/.at/.ch.
     url, _ = resolve_rdap_url(dom)
@@ -380,11 +413,12 @@ def lookup_domain_age(store, domain: str, *, transport=_default_transport,
                     (cached["created_at"], cached["age_days"], cached["status"], cached["checked_at"])
                     if isinstance(cached, dict) else cached
                 )
-                ttl = (
-                    timedelta(days=CACHE_TTL_DAYS)
-                    if c_status in ("ok", "registered_no_age")
-                    else timedelta(hours=NEG_CACHE_HOURS)
-                )
+                if c_status in ("ok", "registered_no_age"):
+                    ttl = timedelta(days=CACHE_TTL_DAYS)
+                elif c_status == "not_found":
+                    ttl = timedelta(hours=NEG_CACHE_HOURS)
+                else:
+                    ttl = timedelta(minutes=TRANSIENT_RETRY_MINUTES)
                 if c_checked and now_dt - c_checked <= ttl:
                     age = (
                         max(0, int((now_dt - c_created).total_seconds() // 86400))
