@@ -60,31 +60,42 @@ def edge_auth(msg, cfg, mailbox):
     domain = mailbox.rpartition("@")[2] if "@" in mailbox else ""
     if baseline.is_shared_mailbox_domain(domain):
         domain = ""
-    return features.auth_summary(msg, authserv, domain) if authserv else {}
+    if not authserv:
+        return {}
+    out = features.auth_summary(msg, authserv, domain)
+    out["dmarc_reason"] = features.dmarc_reason(msg, authserv)
+    return out
 
 
 _LEGACY_AUTH_KEYS = frozenset({"spf", "dkim", "dmarc", "stamped", "local_submission", "local_mta_injected"})
-_AUTH_KEYS = _LEGACY_AUTH_KEYS | {"dkim_aligned"}
+_AUTH_KEYS = _LEGACY_AUTH_KEYS | {"dkim_aligned", "dmarc_reason"}
+_DMARC_REASONS = frozenset({"pass", "fail", "explicit_none", "absent", "alignment_rejected", "malformed", "unavailable"})
 
 
 def safe_auth(auth):
     auth = auth or {}
     results = {"", "pass", "fail", "softfail", "neutral", "none", "temperror", "permerror", "policy"}
-    return {
+    raw_reason = str(auth.get("dmarc_reason") or "").strip().lower()
+    out = {
         **{k: auth[k] if auth.get(k) in results else "other" for k in ("spf", "dkim", "dmarc")},
         **{k: auth.get(k) is True for k in ("stamped", "local_submission", "local_mta_injected", "dkim_aligned")},
     }
+    if raw_reason in _DMARC_REASONS:
+        out["dmarc_reason"] = raw_reason
+    return out
 
 
 def auth_matches(recorded, current) -> bool:
-    """Compare auth snapshots while staying backwards-compatible with pre-dkim_aligned rows."""
+    """Compare auth snapshots while staying backwards-compatible with pre-dkim_aligned/dmarc_reason rows."""
     if not isinstance(recorded, dict) or not isinstance(current, dict):
         return False
     if not (set(recorded) <= _AUTH_KEYS and set(current) <= _AUTH_KEYS):
         return False
-    if "dkim_aligned" in recorded and "dkim_aligned" in current:
-        return recorded == current
-    return all(recorded.get(k) == current.get(k) for k in _LEGACY_AUTH_KEYS)
+    shared_keys = set(_LEGACY_AUTH_KEYS)
+    for opt in ("dkim_aligned", "dmarc_reason"):
+        if opt in recorded and opt in current:
+            shared_keys.add(opt)
+    return all(recorded.get(k) == current.get(k) for k in shared_keys)
 
 
 def snapshot(*, signals, verdict, payment, links, history, incomplete=False, ocr_has_text=False,

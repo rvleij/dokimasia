@@ -169,7 +169,12 @@ class OutboxPg(ProfileFixture, unittest.TestCase):
     def test_missing_mid_answer_and_policy_stale(self):
         self.mode()
         box = self.classify(uid=17574,mid=False)
-        self.assertEqual(self.query('SELECT count(*) FROM profile_action_outbox'), [(0,)])
+        # High-risk phishing with missing Message-ID enqueues an unbound protective action
+        # without unlocking portal binding, learning, or grants.
+        self.assertEqual(
+            self.query('SELECT effective_action, reason FROM profile_action_outbox'),
+            [('move', 'unbound_high_risk_quarantine')],
+        )
         d = self.get(1)
         self.assertIsNone(self.get(1, PARTNER))
         self.assertTrue(d['review_ready'])

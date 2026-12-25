@@ -1659,10 +1659,12 @@ STRINGS = {
         "off_channel_sensitive_ask": "The message asks to move off-channel while requesting sensitive data or payment.",
         "unverified_auth_payment": "This payment or invoice request lacked verified sender authentication.",
         "brand_mismatch_risk": "The claimed brand does not match the sender domain alongside a sensitive request or webmail sender.",
+        "pivot_unresolved": "An unresolved conversation pivot contradicts automatic clearance and requires human review.",
     },
     "CONTRACT_REASONS": {
         "unverified_or_changed_iban": "An unverified IBAN was found — it did not match a saved payment anchor and was not verified on the sender's website.",
         "payment_anchor_changed": "The IBAN differs from a previously verified payment anchor for this sender.",
+        "pivot_unresolved": "An unresolved conversation pivot prevents automatic clearance and keeps this message for human review.",
         "hard_signal_floor": "A hard safety rule matched and cannot be lowered automatically.",
         "rdap_young_domain": "The sender domain was recently registered (RDAP check).",
         "ct_young_with_ask": "The sender domain's TLS certificate is very recent and the message asks for an action.",

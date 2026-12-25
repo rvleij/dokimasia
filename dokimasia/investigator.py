@@ -2337,6 +2337,9 @@ def verify_evidence_contract(
         # A changed verified anchor always wins, even with exact website proof.
         if review_trace.guard("payment_anchor_changed", pay.get("changed")):
             yield "payment_anchor_changed"
+        # An unresolved conversation pivot contradicts a safe clearance across every route.
+        if review_trace.guard("pivot_unresolved", bool(inv.get("pivot_detected"))):
+            yield "pivot_unresolved"
 
     blockers = flag_investigation.collect_vetoes(universal_blockers())
     if blockers:
