@@ -780,7 +780,12 @@ def contact_decision(verdict, signals: dict, assessment: dict) -> tuple[dict, po
     soft_lk = sig.get('lookalike_soft_detail')
     asks = getattr(verdict, 'asks_for', None) or {}
     if isinstance(soft_lk, dict) and 'lookalike_domain_soft' in (sig.get('signal_codes') or ()):
-        has_risky_ask = any(asks.get(k) for k in ('credentials', 'payment', 'personal_data', 'off_channel'))
+        pay_d = sig.get('payment') if isinstance(sig.get('payment'), dict) else {}
+        has_risky_ask = bool(
+            any(asks.get(k) for k in ('credentials', 'payment', 'personal_data', 'off_channel'))
+            or getattr(verdict, 'payment_kind', 'none') == 'manual_payment_request'
+            or pay_d.get('changed') is True
+        )
         brand_conflict = bool(
             assessment.get('ai_brand_mismatch')
             or getattr(verdict, 'sender_brand_fit', None) == 'mismatch'
@@ -792,7 +797,14 @@ def contact_decision(verdict, signals: dict, assessment: dict) -> tuple[dict, po
             hard_hit_line = f"lijken-op-domein {s_dom} ~ {t_dom}" if (s_dom and t_dom) else hard_label
             sig['hard_hits'] = list(dict.fromkeys([*(sig.get('hard_hits') or ()), hard_label]))
             sig['hard'] = True
-            sig['hits'] = [hard_hit_line, *[h for h in (sig.get('hits') or ()) if h != hard_hit_line]]
+            sig['hits'] = [
+                hard_hit_line,
+                *[
+                    h for h in (sig.get('hits') or ())
+                    if h != hard_hit_line and not str(h).startswith('mogelijk lijken-op-domein (controle nodig)')
+                ],
+            ]
+            sig.pop('lookalike_soft_detail', None)
             codes = [c for c in (sig.get('signal_codes') or ()) if c != 'lookalike_domain_soft']
             if 'lookalike_domain' not in codes:
                 codes.append('lookalike_domain')

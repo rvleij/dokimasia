@@ -3039,16 +3039,24 @@ def verify_evidence_contract(
         rel_in, _rel_out = flag_investigation._two_way_counts(relation)
         rel_junk = int((relation or {}).get("in_junk") or 0)
         established_sender = rel_in >= 3 and rel_junk == 0
+        dom_rel_name = str((domain_relation or {}).get("dom") or "").strip().lower() if isinstance(domain_relation, dict) else ""
         dom_rel_in = int((domain_relation or {}).get("in_n") or 0) if isinstance(domain_relation, dict) else 0
         dom_rel_junk = int((domain_relation or {}).get("in_junk") or 0) if isinstance(domain_relation, dict) else 0
-        established_org = bool(dom_rel_in >= 3 and dom_rel_junk == 0 and rel_junk == 0)
+        established_org = bool(
+            not is_freemail_or_shared
+            and bool(sender_reg)
+            and dom_rel_name == sender_reg
+            and dom_rel_in >= 3
+            and dom_rel_junk == 0
+            and rel_junk == 0
+        )
         cname_entries = sig.get("link_host_enrichment") or sig.get("link_host_cname_context") or ()
         mismatch_hosts = {
             str(h).strip().lower().rstrip(".")
             for h in (sig.get("link_mismatch_hosts") or ())
             if str(h or "").strip()
         }
-        single_tracker_ok = len(mismatch_hosts) <= 1
+        single_tracker_ok = len(mismatch_hosts) == 1
         cname_esp_ok = bool(
             cname_entries
             and mismatch_hosts
@@ -3066,6 +3074,17 @@ def verify_evidence_contract(
         )
         sender_age_entry = _aged_domain_entry(ev, sender_reg)
         sender_aged_ok = bool(sender_age_entry and _valid_aged_domain_proof(*sender_age_entry) is not None)
+        mismatch_hosts_aged_ok = bool(
+            mismatch_hosts
+            and all(
+                (bool(sender_reg) and features.registrable_domain(h) == sender_reg)
+                or (
+                    (_m_entry := _aged_domain_entry(ev, h)) is not None
+                    and _valid_aged_domain_proof(*_m_entry) is not None
+                )
+                for h in mismatch_hosts
+            )
+        )
         from . import signals as _sig_mod
         same_sld_hosts_ok = bool(
             mismatch_hosts
@@ -3076,8 +3095,13 @@ def verify_evidence_contract(
                 for h in mismatch_hosts
             )
         )
-        is_bulk_mail = bool(sig.get("bulk") or (sig.get("facts") or {}).get("bulk"))
-        bulk_aged_ok = bool(is_bulk_mail and len(mismatch_hosts) == 1 and sender_aged_ok)
+        raw_bulk = sig.get("bulk")
+        is_bulk_esp_mail = bool(
+            sig.get("bulk_esp_header") is True
+            or (isinstance(raw_bulk, str) and raw_bulk.strip().lower() in ("list-unsubscribe", "list-id", "feedback-id"))
+        )
+        bulk_aged_ok = bool(is_bulk_esp_mail and single_tracker_ok and sender_aged_ok and mismatch_hosts_aged_ok)
+        same_sld_aged_ok = bool(same_sld_hosts_ok and sender_aged_ok and mismatch_hosts_aged_ok)
         wrapper_clean = bool(
             auth.get("dmarc") == "pass"
             and bool(sender_reg)
@@ -3093,7 +3117,7 @@ def verify_evidence_contract(
             established_sender
             or established_org
             or (cname_esp_ok and sender_aged_ok)
-            or (same_sld_hosts_ok and sender_aged_ok)
+            or same_sld_aged_ok
             or bulk_aged_ok
         )
         if not (wrapper_clean and tool_grounded and corroborated):

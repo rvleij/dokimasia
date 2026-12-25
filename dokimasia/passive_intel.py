@@ -973,6 +973,7 @@ def lookup_domain_bundle(store, domain: str, *, dns_query=None, ct_transport=Non
                     c_ct_status not in ("ok", "not_found")
                     and checked_dt is not None
                     and now_dt - checked_dt <= timedelta(hours=NEG_CACHE_HOURS)
+                    and any((dns_cached["has_mx"], dns_cached["has_spf"], dns_cached["has_dmarc"]))
                 ):
                     preserved_dns_cached = dns_cached
 

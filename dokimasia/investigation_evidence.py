@@ -222,8 +222,10 @@ def reconstruct_payment_links(
     if meta.get("links_n") != len(stored_links) or len(stored_links) > limit:
         return None, None, False
     scan_limit = max(limit, features.LINK_SCAN_LIMIT)
-    full_all = features.extract_links(msg, scan_limit + 1, include_plain=True)
-    if len(full_all) > scan_limit or features.message_soft_limits():
+    with features.message_decoding():
+        full_all = features.extract_links(msg, scan_limit + 1, include_plain=True)
+        soft_limits = features.message_soft_limits()
+    if len(full_all) > scan_limit or soft_limits:
         return None, None, False
     if len(full_all) != len(stored_links):
         return None, None, False

@@ -9,6 +9,7 @@ import json
 import os
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from dokimasia import (
     bills,
@@ -200,10 +201,21 @@ class TestPR3EvidenceBasedReview(unittest.TestCase):
         self.assertTrue(sig_rehard["hard"])
         self.assertEqual(sig_rehard["floor"], "suspicious")
         self.assertEqual(dec_rehard.level, 2)
+        self.assertNotIn("lookalike_soft_detail", sig_rehard)
+        self.assertFalse(any(str(h).startswith("mogelijk lijken-op-domein (controle nodig)") for h in sig_rehard["hits"]))
+
+        # Re-hardening also fires on manual_payment_request even if asks_for["payment"] is False.
+        v_manual_pay = classify.Verdict(verdict="safe", confidence=0.85, payment_kind="manual_payment_request")
+        sig_mp, dec_mp = escalation.contact_decision(v_manual_pay, sig_tui, {"evidence": []})
+        self.assertIn("lookalike_domain", sig_mp["signal_codes"])
+        self.assertTrue(sig_mp["hard"])
+        self.assertEqual(dec_mp.level, 2)
 
         # Adversarial phishing domains stay HARD immediately (even with DMARC=pass and neutral display name!):
         for label, dom, auth_hdr in (
             ("lure_token_verify", "paypal-verify.com", f"{EDGE}; dmarc=pass header.from=paypal-verify.com"),
+            ("lure_token_de_paket", "paypal-paket.de", f"{EDGE}; dmarc=pass header.from=paypal-paket.de"),
+            ("lure_token_nl_veilig", "paypal-veilig.nl", f"{EDGE}; dmarc=pass header.from=paypal-veilig.nl"),
             ("visual_homoglyph", "rnicrosoft.com", f"{EDGE}; dmarc=pass header.from=rnicrosoft.com"),
             ("punycode", "xn--paypal-x.com", f"{EDGE}; dmarc=pass header.from=xn--paypal-x.com"),
             ("unauth_dist1", "sonos.com", f"{EDGE}; dmarc=none"),
@@ -288,10 +300,22 @@ class TestPR3EvidenceBasedReview(unittest.TestCase):
         self.assertIn("link_text_mismatch", sig_unwrap["signal_codes"])
         self.assertTrue(sig_unwrap["hard"])
 
-        # Stage-2 clearance for DMARC=pass bulk newsletter with ZERO Sent replies when sender domain is proven aged!
+        # 4. Multi-tenant hosting suffix (e.g. azurewebsites.net) MUST stay HARD link_text_mismatch!
+        m_mt = _mail(
+            from_hdr="Shop News <news@shop-alpha.org>",
+            auth_hdr=f"{EDGE}; spf=pass; dkim=pass header.d=shop-alpha.org; dmarc=pass header.from=shop-alpha.org",
+            extra_headers="List-Unsubscribe: <mailto:unsub@shop-alpha.org>\r\n",
+            html='<html><body><a href="https://evil.azurewebsites.net/trk/1">https://www.partner-blog.org/b</a></body></html>',
+        )
+        sig_mt = signals.rule_signals(m_mt, authserv=EDGE, brands=tuple(PACK.keys()), brand_domains=PACK)
+        self.assertIn("link_text_mismatch", sig_mt["signal_codes"])
+        self.assertTrue(sig_mt["hard"])
+
+        # Stage-2 clearance for DMARC=pass bulk newsletter with ZERO Sent replies:
+        # 1) Cold aged sender ONLY (unproven click-tracker host esp-alpha.org) MUST NOT clear!
         v_safe = classify.Verdict(verdict="safe", confidence=0.92, category="newsletter")
         inv_safe = {"verdict": "safe", "confidence": 0.93, "summary": "Legitimate newsletter.", "reasoning": [], "evidence_refs": []}
-        aged_ev = {
+        sender_only_ev = {
             "tool_outcomes": [
                 {"tool": "get_passive_domain_intel", "status": "observed", "items": 1, "complete": True},
             ],
@@ -305,14 +329,46 @@ class TestPR3EvidenceBasedReview(unittest.TestCase):
                 },
             },
         }
+        res_unproven_tracker = investigator.verify_evidence_contract(
+            phase1_level=1, phase1_verdict="review", signals=sig_news, verdict_obj=v_safe,
+            payment={}, inv_result=inv_safe, tool_evidence=sender_only_ev,
+            relation={"in_n": 1, "out_n": 0, "in_junk": 0},
+        )
+        self.assertEqual(res_unproven_tracker["outcome"], "keep_human")
+
+        # 2) Both sender domain AND click-tracker host proven aged -> clears with ZERO Sent replies!
+        aged_both_ev = {
+            "tool_outcomes": [
+                {"tool": "get_passive_domain_intel", "status": "observed", "items": 2, "complete": True},
+            ],
+            "domain_intel": {
+                **sender_only_ev["domain_intel"],
+                "esp-alpha.org": {
+                    "public": True,
+                    "rdap": {"status": "ok", "age_days": 1200, "young": False},
+                    "dns": {"has_mx": True, "has_spf": True, "has_dmarc": True, "dmarc_policy": "reject"},
+                    "ct": {"ct_status": "ok", "ct_age_days": 1100, "ct_young": False},
+                    "young_domain": False,
+                },
+            },
+        }
         res_clear = investigator.verify_evidence_contract(
             phase1_level=1, phase1_verdict="review", signals=sig_news, verdict_obj=v_safe,
-            payment={}, inv_result=inv_safe, tool_evidence=aged_ev,
+            payment={}, inv_result=inv_safe, tool_evidence=aged_both_ev,
             relation={"in_n": 1, "out_n": 0, "in_junk": 0},
         )
         self.assertEqual(res_clear["outcome"], "soft_clear")
 
-        # Outage safety (§3.4): if RDAP and CT are unavailable (5xx outage), MUST NOT clear!
+        # 3) Precedence: bulk alone (without List-Unsubscribe/List-Id/Feedback-ID) MUST NOT satisfy bulk_aged_ok!
+        sig_prec_only = {**sig_news, "bulk": "precedence", "bulk_esp_header": False}
+        res_prec = investigator.verify_evidence_contract(
+            phase1_level=1, phase1_verdict="review", signals=sig_prec_only, verdict_obj=v_safe,
+            payment={}, inv_result=inv_safe, tool_evidence=aged_both_ev,
+            relation={"in_n": 1, "out_n": 0, "in_junk": 0},
+        )
+        self.assertEqual(res_prec["outcome"], "keep_human")
+
+        # 4) Outage safety (§3.4): if RDAP and CT are unavailable (5xx outage), MUST NOT clear!
         outage_ev = {
             "tool_outcomes": [
                 {"tool": "get_passive_domain_intel", "status": "observed", "items": 1, "complete": True},
@@ -511,6 +567,19 @@ class TestPR3EvidenceBasedReview(unittest.TestCase):
         )
         self.assertFalse(cleared_tampered)
 
+        # Adversarial 3: soft-limit truncation during replay extraction MUST fail closed (features.message_decoding active)!
+        orig_extract = features.extract_links
+
+        def _extract_with_soft_limit(*args, **kwargs):
+            features._note_soft_limit("url_count")
+            return orig_extract(*args, **kwargs)
+
+        with patch.object(features, "extract_links", side_effect=_extract_with_soft_limit):
+            _, _, cleared_soft_limit = investigation_evidence.reconstruct_payment_links(
+                payload, cfg=cfg, mailbox="user@example.test", raw=raw_bytes, msg=msg, verdict=verdict,
+            )
+        self.assertFalse(cleared_soft_limit)
+
     def test_36_multi_iban_clarity_and_shadow_non_iban_auth(self):
         # Repeated copies of ONE IBAN (body + attachment) -> clean (uncertain=False)!
         iban_a = "NL91ABNA0417164300"
@@ -550,11 +619,22 @@ class TestPR3EvidenceBasedReview(unittest.TestCase):
         )
         self.assertEqual(res_multi["outcome"], "keep_human")
 
-        # Live payment_auth_satisfied stays strict for dmarc=none without verified anchor; shadow helper detects candidate!
-        auth_dmarc_none = {"spf": "pass", "dkim": "pass", "dkim_aligned": True, "dmarc": "none", "stamped": True}
+        # Live payment_auth_satisfied stays strict for dmarc=none without verified anchor; shadow helper requires explicit_none!
+        auth_dmarc_none = {
+            "spf": "pass", "dkim": "pass", "dkim_aligned": True,
+            "dmarc": "none", "dmarc_reason": "explicit_none", "stamped": True,
+        }
         self.assertFalse(bills.payment_auth_satisfied(auth_dmarc_none, verified_anchor_match=False))
         self.assertTrue(bills.payment_auth_shadow_candidate(auth_dmarc_none, {"accounts": []}, v_bill))
         self.assertFalse(bills.payment_auth_shadow_candidate(auth_dmarc_none, pay_dup, v_bill))
+        self.assertFalse(bills.payment_auth_shadow_candidate(auth_dmarc_none, {"accounts": [], "uncertain": True}, v_bill))
+        for bad_reason in ("absent", "alignment_rejected", "malformed", "unavailable", ""):
+            self.assertFalse(
+                bills.payment_auth_shadow_candidate(
+                    {**auth_dmarc_none, "dmarc_reason": bad_reason}, {"accounts": []}, v_bill,
+                ),
+                bad_reason,
+            )
 
 
 if __name__ == "__main__":

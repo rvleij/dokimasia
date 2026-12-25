@@ -882,38 +882,8 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             for k in _verdict_sens
         )
     )
-    # Keep the initial hard comparison in the prompt. Re-evaluate only an
-    # isolated provider collision for full suppression, or a reviewed provider
-    # collision with no other hard hits for soft-review routing to Stage 2.
-    initial_codes = set(sig.get("signal_codes") or ())
-    collision_codes = {"lookalike_domain", "personal_domain_lookalike"}
-    other_hard_hits = [
-        h for h in (sig.get("hard_hits") or ())
-        if not (str(h).startswith("lijken-op-domein ") or str(h).startswith("lookalike van bekend contactdomein "))
-    ]
-    provider_model_ok = _provider_collision_allowed(
-        facts=facts, verdict=verdict, payment=payment, inspection=inspection,
-        body_info=body_info, body_limit=cfg.llm.max_body_chars,
-        links_truncated=(links_truncated or len(all_links) > len(links)),
-    )
-    provider_collision_allowed = bool(
-        initial_codes and initial_codes <= collision_codes
-        and anomaly["floor"] == "safe" and not tactic_matches
-        and provider_model_ok
-    )
-    provider_collision_soft_allowed = bool(
-        provider_collision_allowed
-        or (
-            initial_codes & collision_codes
-            and not other_hard_hits
-            and anomaly["floor"] in ("safe", "review") and not tactic_matches
-            and provider_model_ok
-        )
-    )
     _need_post_verdict_sig = bool(
-        provider_collision_allowed
-        or provider_collision_soft_allowed
-        or (thread_pivot and (
+        (thread_pivot and (
             (thread_pivot.get("partial_cc_drop") and "thread_partial_cc_drop" not in (sig.get("signal_codes") or ()))
             or (thread_pivot.get("dormant_revival") and "thread_dormant_revival" not in (sig.get("signal_codes") or ()))
         ))

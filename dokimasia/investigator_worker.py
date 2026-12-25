@@ -200,6 +200,11 @@ def build_job_payload(
         "has_invoice_data": snapshot.get("has_invoice_data") is True,
         "anchor_status": str(pay.get("anchor_status") or ""),
         "uncertain": bool(pay.get("uncertain")),
+        **(
+            {"uncertain_reason": str(pay.get("uncertain_reason"))}
+            if str(pay.get("uncertain_reason") or "").strip()
+            else {}
+        ),
         "body_truncated": bool(pay.get("body_truncated")),
         "source": safe_source,
         "anchors": list(pay.get("anchors") or ())[:evidence.PAYMENT_LIMIT],
@@ -242,6 +247,7 @@ def build_job_payload(
         "signal_codes": list(signals.get("signal_codes") or ())[:20],
         "raises": list(signals.get("raises") or ())[:12],
         "bulk": bool(signals.get("bulk")),
+        **({"bulk_esp_header": True} if signals.get("bulk_esp_header") is True else {}),
         "rspamd_caught": bool(signals.get("rspamd_caught")),
         "learned_spam": bool(signals.get("learned_spam")),
         "history_hits": int(signals.get("history_hits") or 0),

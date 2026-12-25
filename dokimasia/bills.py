@@ -342,7 +342,7 @@ def payment_deviation(accounts, anchors, *, mailbox, from_addr, message_id):
 
 
 def payment_auth_shadow_candidate(auth: dict | None, payment: dict | None, verdict=None) -> bool:
-    """Shadow-only (§3.6) indicator for routine non-IBAN bills with dmarc=none + SPF=pass + aligned DKIM=pass.
+    """Shadow-only (§3.6) indicator for routine non-IBAN bills with explicit dmarc=none + SPF=pass + aligned DKIM=pass.
 
     Never alters live `payment_auth_satisfied()` decisions; used strictly for telemetry evaluation.
     """
@@ -350,13 +350,14 @@ def payment_auth_shadow_candidate(auth: dict | None, payment: dict | None, verdi
     pay = payment if isinstance(payment, dict) else {}
     if payment_auth_satisfied(a, verified_anchor_match=False):
         return False
-    if pay.get("accounts") or pay.get("unknown_accounts") or pay.get("changed"):
+    if pay.get("accounts") or pay.get("unknown_accounts") or pay.get("changed") or pay.get("uncertain"):
         return False
     bill = getattr(verdict, "bill", None) if verdict is not None else None
     if isinstance(bill, dict) and str(bill.get("iban") or "").strip():
         return False
     return bool(
         a.get("dmarc") == "none"
+        and str(a.get("dmarc_reason") or "").strip().lower() == "explicit_none"
         and a.get("spf") == "pass"
         and a.get("dkim") == "pass"
         and a.get("dkim_aligned") is True
