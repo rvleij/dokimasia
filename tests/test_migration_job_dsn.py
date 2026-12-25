@@ -6,7 +6,7 @@ from unittest import mock
 
 from psycopg2.extensions import parse_dsn
 
-from dokimasia import migrate, service_env
+from dokimasia import auto_update, migrate, service_env
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'scripts' / 'dokimasia-deploy.py'
 spec = importlib.util.spec_from_file_location('deploy_for_migration_dsn', SCRIPT)
@@ -85,7 +85,7 @@ class MigrationJobDsnTests(unittest.TestCase):
         env = dict(PGUSER="owner", PGPASSWORD="fixture", PGHOST="postgres", PGDATABASE="app")
         rendered = {"services": {"migrate": {"environment": env}}}
         env["DOKIMASIA_DSN"] = "dbname=app"
-        check = service_env.project_migration_credentials
+        check = auto_update.project_migration_credentials
         self.assertEqual(check(rendered, attested=False), ("owner", "app", "fixture"))
         env["DOKIMASIA_DSN"] = "host=localhost port=5544 user=owner password=fixture dbname=app"
         with self.assertRaises(ValueError):

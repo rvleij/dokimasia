@@ -271,54 +271,6 @@ def migration_job_environment(parent: dict, rendered: dict) -> dict:
     return env
 
 
-def project_migration_credentials(rendered: dict, *, attested: bool) -> tuple[str, str, str]:
-    """Bind the owner login, ledger query and dump to the same Compose database.
-
-    Only the attested CLI rewrites operator loopback/socket endpoints. The
-    normal Compose migrator consumes the service environment as rendered.
-    """
-    import psycopg2
-    from psycopg2.extensions import parse_dsn
-
-    source = rendered["services"]["migrate"]["environment"]
-    if attested:
-        # The detached job receives only this explicit DSN, never ambient PG*.
-        raw = container_dsn_for_migrate(migration_job_environment({}, rendered).get("DOKIMASIA_DSN", ""))
-        defaults = {}
-    else:
-        from .migrate import resolve_dsn
-
-        direct = any((source.get(k) or "").strip() for k in ("DOKIMASIA_DSN", "DOKIMASIA_PG_DSN"))
-        if source.get("PGHOSTADDR") or source.get("PGSERVICE"):
-            raise ValueError("ambiguous migration environment")
-        if not direct and not all((source.get(k) or "").strip() for k in ("PGHOST", "PGUSER", "PGDATABASE")):
-            raise ValueError("missing rendered migration credentials")
-        raw = resolve_dsn(env=source, host_side=False)
-        defaults = source
-    try:
-        options = parse_dsn(raw)
-    except (psycopg2.Error, ValueError):
-        raise ValueError("invalid project migration DSN") from None
-
-    # hostaddr supersedes host. Never infer that a remote IP or service file
-    # names the container selected by the Compose project and service labels.
-    if ("service" in options or options.get("hostaddr")
-            or (options.get("host") or defaults.get("PGHOST") or "").lower() != "postgres"
-            or (options.get("port") or defaults.get("PGPORT") or "5432") != "5432"):
-        raise ValueError("migration must target the project's postgres service")
-    owner = options.get("user") or defaults.get("PGUSER")
-    database = options.get("dbname") or defaults.get("PGDATABASE") or owner
-    password = options.get("password") or defaults.get("PGPASSWORD")
-    if not owner or not database or not password:
-        raise ValueError("missing migration owner or credentials")
-    # psql treats a database name containing '=' or a URI as connection
-    # parameters. Such a value cannot safely be used for the ledger probe.
-    if ("=" in database or database.startswith(("postgres://", "postgresql://"))
-            or (source.get("PGDATABASE") and source["PGDATABASE"] != database)):
-        raise ValueError("migration database differs from project database")
-    return owner, database, password
-
-
 def resolve_role_dsn_from_env(
     role: str,
     env: dict[str, str] | os._Environ,
