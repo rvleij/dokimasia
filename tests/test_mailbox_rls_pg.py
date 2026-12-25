@@ -566,15 +566,53 @@ class MailboxRlsIsolationPgTests(DecisionFixture, unittest.TestCase):
         self.assertNotEqual(service_env._mailbox_slug("alice-work"), service_env._mailbox_slug("alice_work"))
         self.assertNotEqual(service_env.mailbox_db_role("alice-work"), service_env.mailbox_db_role("alice_work"))
 
-        # Unbound role sees 0 rows everywhere and cannot write
+        # Seed an in-flight live relation_call_v2 reservation to verify unbound role cannot read/burn/mutate it
+        with closing(psycopg2.connect(_admin_dsn())) as admin_conn:
+            with admin_conn, admin_conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO dokimasia.relation_call_v2(lane, live_key, result) "
+                    "VALUES ('live', 'inflight-unbound-guard-key', NULL) RETURNING id"
+                )
+                inflight_call_id = cur.fetchone()[0]
+
+        # Unbound role sees 0 rows everywhere (including relation_call_v2, relation_corpus_v2, profile_manual_portal)
+        # and cannot write meta or burn/finish relation_call_v2 live budget
         with closing(psycopg2.connect(_login_dsn("dokimasia_mb_unbound", UNBOUND_PW))) as uconn:
             with uconn.cursor() as cur:
-                for tbl in ("decision", "mail", "msg", "msg_copy", "meta", "mailbox", "decision_notice_batch"):
+                for tbl in (
+                    "decision",
+                    "mail",
+                    "msg",
+                    "msg_copy",
+                    "meta",
+                    "mailbox",
+                    "decision_notice_batch",
+                    "relation_call_v2",
+                    "relation_corpus_v2",
+                    "profile_manual_portal",
+                ):
                     cur.execute(f"SELECT count(*) FROM dokimasia.{tbl}")
                     self.assertEqual(cur.fetchone()[0], 0, f"unbound role saw rows in {tbl}")
             with self.assertRaises(psycopg2.errors.InsufficientPrivilege):
                 with uconn, uconn.cursor() as cur:
                     cur.execute("INSERT INTO dokimasia.meta(k, v) VALUES ('cache_generation', '99')")
+            with self.assertRaises(psycopg2.errors.InsufficientPrivilege):
+                with uconn, uconn.cursor() as cur:
+                    cur.execute(
+                        "INSERT INTO dokimasia.relation_call_v2(lane, live_key) "
+                        "VALUES ('live', 'unbound-should-be-denied')"
+                    )
+            with uconn, uconn.cursor() as cur:
+                cur.execute(
+                    "UPDATE dokimasia.relation_call_v2 SET result = 'failed' WHERE id = %s",
+                    (inflight_call_id,),
+                )
+                self.assertEqual(cur.rowcount, 0)
+        with closing(psycopg2.connect(_admin_dsn())) as admin_conn:
+            with admin_conn, admin_conn.cursor() as cur:
+                cur.execute("SELECT result FROM dokimasia.relation_call_v2 WHERE id = %s", (inflight_call_id,))
+                self.assertEqual(cur.fetchone(), (None,))
+                cur.execute("DELETE FROM dokimasia.relation_call_v2 WHERE id = %s", (inflight_call_id,))
 
         # Open an active session as Alice, then revoke Alice -> active session terminated & relogin fails
         active_alice = psycopg2.connect(_login_dsn("dokimasia_mb_alice", ALICE_PW))

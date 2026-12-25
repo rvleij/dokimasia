@@ -36,6 +36,50 @@ WHERE o.version = 'profile_manual_v1'::text
 
 REVOKE ALL ON TABLE dokimasia.profile_manual_portal FROM PUBLIC;
 
+-- 1b. Trustworthy STABLE SECURITY DEFINER predicate checking whether the
+--     authenticated session_user holds an active, non-revoked binding in
+--     dokimasia.mailbox_role_binding (mirrors 028's session_user / rolsuper
+--     semantics and fails closed for unbound/revoked roles or non-superuser
+--     SET ROLE contexts).
+CREATE OR REPLACE FUNCTION dokimasia.rls_has_active_mailbox_binding(
+    p_invoker_role text DEFAULT NULL
+)
+RETURNS boolean
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+    v_eff_role text;
+    v_session_is_super boolean;
+BEGIN
+    SELECT COALESCE(r.rolsuper, false)
+    INTO v_session_is_super
+    FROM pg_catalog.pg_roles r
+    WHERE r.rolname = session_user;
+
+    IF p_invoker_role IS NOT NULL AND p_invoker_role <> session_user THEN
+        IF NOT COALESCE(v_session_is_super, false) THEN
+            RETURN false;
+        END IF;
+        v_eff_role := p_invoker_role;
+    ELSE
+        v_eff_role := session_user;
+    END IF;
+
+    RETURN EXISTS (
+        SELECT 1
+        FROM dokimasia.mailbox_role_binding b
+        WHERE b.role_name = v_eff_role
+          AND b.active = true
+          AND b.revoked_at IS NULL
+    );
+END;
+$$;
+
+REVOKE ALL ON FUNCTION dokimasia.rls_has_active_mailbox_binding(text) FROM PUBLIC;
+
 DO $$
 DECLARE
     v_role text;
@@ -60,6 +104,23 @@ BEGIN
         'dokimasia_worker',
         'dokimasia_mailbox_worker_base'
     ]);
+
+    FOREACH v_role IN ARRAY ARRAY[
+        'dokimasia_worker',
+        'dokimasia_mailbox_worker_base',
+        'dokimasia_ops',
+        'dokimasia_monitor',
+        'dokimasia_cards',
+        'dokimasia_recovery',
+        'dokimasia_research_ready'
+    ] LOOP
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_role) THEN
+            EXECUTE format(
+                'GRANT EXECUTE ON FUNCTION dokimasia.rls_has_active_mailbox_binding(text) TO %I',
+                v_role
+            );
+        END IF;
+    END LOOP;
 
     -- 2. Preserve full SELECT on profile_manual_portal for Portal (dokimasia_cards).
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'dokimasia_cards') THEN
@@ -114,7 +175,8 @@ BEGIN
     --    for per-mailbox isolated workers (dokimasia_mailbox_worker_base).
     --    All mailbox-bearing tables are already protected by 028 RESTRICTIVE RLS;
     --    relation_corpus_v2 is protected by parent-FK RESTRICTIVE RLS above;
-    --    relation_call_v2 enforces one shared lane='live' provider budget.
+    --    relation_call_v2 enforces one shared lane='live' provider budget gated
+    --    strictly on active, non-revoked mailbox bindings.
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'dokimasia_mailbox_worker_base') THEN
         IF to_regclass('dokimasia.relation_scope_v2') IS NOT NULL THEN
             GRANT SELECT (live_nn, activated_at)
@@ -143,17 +205,32 @@ BEGIN
         END IF;
         IF to_regclass('dokimasia.relation_call_v2') IS NOT NULL THEN
             ALTER TABLE dokimasia.relation_call_v2 ENABLE ROW LEVEL SECURITY;
+            DROP POLICY IF EXISTS live_call_active_binding_restrictive ON dokimasia.relation_call_v2;
+            CREATE POLICY live_call_active_binding_restrictive ON dokimasia.relation_call_v2
+                AS RESTRICTIVE FOR ALL TO dokimasia_mailbox_worker_base
+                USING (lane = 'live' AND dokimasia.rls_has_active_mailbox_binding(current_user))
+                WITH CHECK (lane = 'live' AND dokimasia.rls_has_active_mailbox_binding(current_user));
             DROP POLICY IF EXISTS live_call_read_mb ON dokimasia.relation_call_v2;
             CREATE POLICY live_call_read_mb ON dokimasia.relation_call_v2
-                FOR SELECT TO dokimasia_mailbox_worker_base USING (lane = 'live');
+                FOR SELECT TO dokimasia_mailbox_worker_base
+                USING (lane = 'live' AND dokimasia.rls_has_active_mailbox_binding(current_user));
             DROP POLICY IF EXISTS live_call_reserve_mb ON dokimasia.relation_call_v2;
             CREATE POLICY live_call_reserve_mb ON dokimasia.relation_call_v2
-                FOR INSERT TO dokimasia_mailbox_worker_base WITH CHECK (lane = 'live');
+                FOR INSERT TO dokimasia_mailbox_worker_base
+                WITH CHECK (lane = 'live' AND dokimasia.rls_has_active_mailbox_binding(current_user));
             DROP POLICY IF EXISTS live_call_finish_mb ON dokimasia.relation_call_v2;
             CREATE POLICY live_call_finish_mb ON dokimasia.relation_call_v2
                 FOR UPDATE TO dokimasia_mailbox_worker_base
-                USING (lane = 'live' AND result IS NULL)
-                WITH CHECK (lane = 'live' AND result IS NOT NULL);
+                USING (
+                    lane = 'live'
+                    AND result IS NULL
+                    AND dokimasia.rls_has_active_mailbox_binding(current_user)
+                )
+                WITH CHECK (
+                    lane = 'live'
+                    AND result IS NOT NULL
+                    AND dokimasia.rls_has_active_mailbox_binding(current_user)
+                );
             GRANT SELECT (id, lane, live_key, reserved_at, result),
                   INSERT (lane, live_key),
                   UPDATE (result, input_tokens, output_tokens)
