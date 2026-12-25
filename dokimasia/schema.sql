@@ -205,7 +205,7 @@ DO $$ BEGIN IF to_regclass(format('%I.%I', current_schema(), 'msg_recip_addr')) 
 -- archive/other copies; and the junk/trash copies as behavioural evidence), while out_n
 -- is derived (Fase B3) from msg_recip × sent/draft msg_copy rows: the reply stored in
 -- Sent is the proof of the relation. The relation policy (junk and trash never count)
--- lives in the rel_effective view, created on every writer open.
+-- lives in the rel_effective view, installed by migration or standalone owner setup.
 CREATE TABLE IF NOT EXISTS contact (
   mailbox text NOT NULL,
   addr text NOT NULL,

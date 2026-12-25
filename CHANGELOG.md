@@ -8,6 +8,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Sta
 
 ## Unreleased
 
+### Fixed
+
+- Migrations now install the `rel_effective` view for sender and domain
+  history and label reports. Workers can read enrollment and snapshot
+  claims again. `--verify-logins` checks view access for worker and Ops
+  connections without returning contact data.
+- Scheduled baseline updates can remove empty harvest records after
+  processing mail while retaining human labels and approvals.
+
 ## [2026.12.19.2] — Restore mailbox polling for restricted workers
 
 [Release notes](docs/releases/v2026.12.19.2.md)

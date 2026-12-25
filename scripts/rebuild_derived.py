@@ -104,6 +104,11 @@ DERIVE_SQL = (
 # The full rebuild resets kind to 'onbekend' by design — that was right BEFORE Fase C1
 # classified and Fase E approved; running it today would wipe the label layer. Scoped only
 # ever touches in_n/out_n/in_junk/in_trash/first_seen/last_seen/dom.
+_NO_EVIDENCE = (
+    "EXISTS (SELECT 1 FROM {s}_sd_aff a WHERE a.mailbox = c.mailbox AND a.addr = c.addr) "
+    "AND NOT EXISTS (SELECT 1 FROM {s}_sd_derived s "
+    "                 WHERE s.mailbox = c.mailbox AND s.addr = c.addr)"
+)
 SCOPED_SQL = (
     # the (mailbox, mid) pairs whose copies this run wrote
     "CREATE TEMP TABLE {s}_sd_written ON COMMIT DROP AS "
@@ -159,12 +164,11 @@ SCOPED_SQL = (
     "s.in_n, s.out_n, s.in_junk, s.in_trash "
     "FROM {s}_sd_derived s WHERE NOT EXISTS ("
     "  SELECT 1 FROM contact c WHERE c.mailbox = s.mailbox AND c.addr = s.addr)",
-    # 3. affected pairs that derive to NOTHING lose their row — exactly what the full
-    #    rebuild does to the harvest's 0/0 inbound-recipient skeleton rows, kept consistent
-    "DELETE FROM contact c WHERE "
-    "EXISTS (SELECT 1 FROM {s}_sd_aff a WHERE a.mailbox = c.mailbox AND a.addr = c.addr) "
-    "AND NOT EXISTS (SELECT 1 FROM {s}_sd_derived s "
-    "                 WHERE s.mailbox = c.mailbox AND s.addr = c.addr)",
+    # 3. A client duplicate can invalidate the last outbound credit. Clear stale
+    #    counters, then remove only unlabelled harvest rows via the restricted view.
+    "UPDATE contact c SET in_n=0, out_n=0, in_junk=0, in_trash=0 "
+    "WHERE (in_n, out_n, in_junk, in_trash) IS DISTINCT FROM (0,0,0,0) AND " + _NO_EVIDENCE,
+    "DELETE FROM contact_harvest_cleanup c WHERE " + _NO_EVIDENCE,
 )
 
 
@@ -192,10 +196,10 @@ def rebuild_derived_scoped(writer: BaselineWriter, written: list[tuple[str, str]
             cur.execute(statement.replace("{s}", writer.schema),
                         {"mailboxes": mailboxes, "mids": mids})
             if statement.startswith("UPDATE contact"):
-                out["updated"] = cur.rowcount
+                out["updated"] += cur.rowcount
             elif statement.startswith("INSERT INTO contact"):
                 out["inserted"] = cur.rowcount
-            elif statement.startswith("DELETE FROM contact"):
+            elif statement.startswith("DELETE FROM contact_harvest_cleanup"):
                 out["deleted"] = cur.rowcount
         cur.execute(f"SELECT count(*) FROM {writer.schema}_sd_aff")
         out["pairs"] = int(cur.fetchone()[0])
