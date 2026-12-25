@@ -108,11 +108,15 @@ NON_SECRET_UPDATER_ENV = (
     "DOKIMASIA_AUTO_UPDATE_GIT_REMOTE_URL",
     "DOKIMASIA_AUTO_UPDATE_BACKUP_BEFORE_MIGRATION",
     "DOKIMASIA_AUTO_UPDATE_BACKUP_RETAIN",
+    "DOKIMASIA_AUTO_UPDATE_BACKUP_TIMEOUT_SECONDS",
     "DOKIMASIA_AUTO_UPDATE_SETTLE_SECONDS",
     "PGDATABASE",
     "PGUSER",
     "TZ",
 )
+
+MISCONFIGURED_BASE_BACKOFF_S = 1800.0
+MISCONFIGURED_MAX_BACKOFF_S = 21600.0
 
 MANIFEST_ACCEPT = ", ".join([
     "application/vnd.oci.image.index.v1+json",
@@ -136,6 +140,10 @@ class MisconfiguredError(AutoUpdateError):
 
 class BackupError(AutoUpdateError):
     """Pre-migration PostgreSQL backup failure (aborts before cutover)."""
+
+
+class BackupMisconfiguredError(MisconfiguredError, BackupError):
+    """Backup credential or role configuration error (treated as misconfigured with backoff)."""
 
 
 class PermanentUpdateError(AutoUpdateError):
@@ -290,6 +298,10 @@ def resolve_config(*, inst: _instance.InstanceConfig | None = None, env=None) ->
     retain = _parse_int_env(retain_raw, "DOKIMASIA_AUTO_UPDATE_BACKUP_RETAIN") if retain_raw else 5
     settle_raw = str(environ.get("DOKIMASIA_AUTO_UPDATE_SETTLE_SECONDS", "")).strip()
     settle = _parse_int_env(settle_raw, "DOKIMASIA_AUTO_UPDATE_SETTLE_SECONDS") if settle_raw else 120
+    timeout_raw = str(environ.get("DOKIMASIA_AUTO_UPDATE_BACKUP_TIMEOUT_SECONDS", "")).strip()
+    backup_timeout = (
+        _parse_int_env(timeout_raw, "DOKIMASIA_AUTO_UPDATE_BACKUP_TIMEOUT_SECONDS") if timeout_raw else 1200
+    )
 
     return _instance.AutoUpdateCfg(
         enabled=enabled,
@@ -301,6 +313,7 @@ def resolve_config(*, inst: _instance.InstanceConfig | None = None, env=None) ->
         backup_before_migration=backup_mig,
         backup_retain=retain,
         settle_seconds=settle,
+        backup_timeout_seconds=backup_timeout,
     )
 
 
@@ -855,6 +868,22 @@ def _updater_running() -> bool:
     return proc.returncode == 0 and bool(proc.stdout.strip())
 
 
+def _misconfigured_backoff_fields(prev_state: dict, target_sha: str, ts: float) -> dict:
+    if prev_state.get("misconfigured_sha") == target_sha:
+        try:
+            attempts = max(1, int(prev_state.get("misconfigured_attempts") or 0) + 1)
+        except (TypeError, ValueError):
+            attempts = 1
+    else:
+        attempts = 1
+    backoff_s = min(MISCONFIGURED_MAX_BACKOFF_S, MISCONFIGURED_BASE_BACKOFF_S * (2 ** min(attempts - 1, 5)))
+    return {
+        "misconfigured_sha": target_sha,
+        "misconfigured_attempts": attempts,
+        "next_retry_at": round(ts + backoff_s, 3),
+    }
+
+
 def _commit_check_state(
     candidate: dict,
     *,
@@ -874,6 +903,10 @@ def _commit_check_state(
             merged["last_updated_at"] = latest["last_updated_at"]
         if latest.get("last_backup"):
             merged["last_backup"] = latest["last_backup"]
+        if latest.get("last_backup_elapsed_s") is not None:
+            merged["last_backup_elapsed_s"] = latest["last_backup_elapsed_s"]
+        if latest.get("last_backup_size_bytes") is not None:
+            merged["last_backup_size_bytes"] = latest["last_backup_size_bytes"]
         if latest.get("last_notified_sha"):
             merged["last_notified_sha"] = latest["last_notified_sha"]
         if latest.get("last_action_required_sha"):
@@ -901,6 +934,10 @@ def _commit_check_state(
             if latest.get("blocked_sha"):
                 merged["blocked_sha"] = latest["blocked_sha"]
                 merged["blocked_reason"] = str(latest.get("blocked_reason") or "")[:160]
+            if latest.get("misconfigured_sha"):
+                merged["misconfigured_sha"] = latest["misconfigured_sha"]
+                merged["misconfigured_attempts"] = latest.get("misconfigured_attempts", 1)
+                merged["next_retry_at"] = latest.get("next_retry_at", 0.0)
         _atomic_json(state_path(), merged)
         return merged
 
@@ -923,6 +960,8 @@ def check_for_update(
         state = _read_json_dict(state_path())
     prev_updated_at = state.get("last_updated_at")
     prev_checked_at = state.get("checked_at")
+    prev_status = str(state.get("status") or "")
+    prev_result = str(state.get("last_result") or "")
     current_sha, current_version = _current_identity(dep_mode, state=state)
     blocked = _blocked_shas(state)
 
@@ -986,6 +1025,9 @@ def check_for_update(
     base_state["available_version"] = cand_ver
     base_state["available_sha"] = cand_sha
 
+    if prev_status == "error" and prev_result.startswith("registry check failed:"):
+        base_state["last_result"] = ""
+
     # Check if already current or if release tag points to an older version (never downgrade).
     up_to_date = False
     if current_sha and cand_sha == current_sha:
@@ -999,6 +1041,12 @@ def check_for_update(
 
     if up_to_date:
         base_state["status"] = "up_to_date"
+        if not (
+            prev_status in ("updated", "up_to_date")
+            and state.get("current_sha") == current_sha
+            and prev_result.startswith("updated to ")
+        ):
+            base_state["last_result"] = ""
         return _commit_check_state(base_state, prev_updated_at=prev_updated_at, prev_checked_at=prev_checked_at, cand_sha=cand_sha, check_updater=True)
 
     # Circuit breaker for permanent failures on this exact SHA.
@@ -1007,6 +1055,19 @@ def check_for_update(
         base_state["status"] = "blocked"
         base_state["blocked_sha"] = cand_sha
         base_state["blocked_reason"] = str(b_info.get("reason") or "previous update failed")[:160]
+        return _commit_check_state(base_state, prev_updated_at=prev_updated_at, prev_checked_at=prev_checked_at, cand_sha=cand_sha, check_blocked=True, check_updater=True)
+
+    # Backoff gate for repeated misconfigured failures on this exact SHA.
+    if (
+        prev_status == "misconfigured"
+        and state.get("misconfigured_sha") == cand_sha
+        and float(state.get("next_retry_at") or 0.0) > ts
+    ):
+        base_state["status"] = "misconfigured"
+        base_state["last_result"] = prev_result[:160]
+        base_state["misconfigured_sha"] = cand_sha
+        base_state["misconfigured_attempts"] = int(state.get("misconfigured_attempts") or 1)
+        base_state["next_retry_at"] = float(state.get("next_retry_at") or 0.0)
         return _commit_check_state(base_state, prev_updated_at=prev_updated_at, prev_checked_at=prev_checked_at, cand_sha=cand_sha, check_blocked=True, check_updater=True)
 
     # Settle window gate (gives multi-arch + extractor workflows time to settle).
@@ -1142,6 +1203,10 @@ def _sanitize_notice_detail(detail: str) -> str:
     """Only fixed local outcomes can be exposed. Commands may contain credentials."""
     if detail.startswith("unexpected updater error (OSError)"):
         return "OSError"
+    if "DOKIMASIA_BACKUP_PGPASSWORD" in detail:
+        return "missing DOKIMASIA_BACKUP_PGPASSWORD in migrate service env"
+    if "dokimasia_backup" in detail:
+        return "PostgreSQL role dokimasia_backup is missing or NOLOGIN"
     if detail in (
         "deploy failed; previous containers and main restored",
         "deploy failed mid-cutover",
@@ -1520,6 +1585,65 @@ def project_migration_credentials(rendered: dict, *, attested: bool) -> tuple[st
     return owner, database, password
 
 
+def _check_backup_role_login(pg_container: str, *, pg_user: str, pg_db: str) -> None:
+    """Verify `dokimasia_backup` exists and has `rolcanlogin = true` (read-only probe)."""
+    proc = _run_cmd(
+        [
+            "docker", "exec", pg_container, "psql", "-X", "-U", pg_user, "-d", pg_db,
+            "-v", "ON_ERROR_STOP=1", "-Atqc",
+            "BEGIN READ ONLY; SET LOCAL statement_timeout=5000; "
+            "SELECT COALESCE((SELECT rolcanlogin::text FROM pg_catalog.pg_roles "
+            "WHERE rolname = 'dokimasia_backup'), 'missing'); ROLLBACK;",
+        ],
+        timeout=15, check=False,
+    )
+    if proc.returncode != 0:
+        raise BackupError("failed to query dokimasia_backup role status")
+    lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    ans = lines[-1] if lines else ""
+    if ans == "missing":
+        raise BackupMisconfiguredError(
+            "pre-migration backup misconfigured: PostgreSQL role dokimasia_backup is missing; "
+            "set DOKIMASIA_BACKUP_PGPASSWORD on migrate and re-run migrate (see docs/updating.md)"
+        )
+    if ans == "f":
+        raise BackupMisconfiguredError(
+            "pre-migration backup misconfigured: PostgreSQL role dokimasia_backup is NOLOGIN; "
+            "set DOKIMASIA_BACKUP_PGPASSWORD on migrate and re-run migrate (see docs/updating.md)"
+        )
+    if ans != "t":
+        raise BackupError("unexpected dokimasia_backup role probe output")
+
+
+def preflight_backup_readiness(
+    *,
+    candidate_max_version: int | None,
+    cfg: _instance.AutoUpdateCfg,
+    compose_project: str = "dokimasia",
+    attested: bool = True,
+    rendered: dict | None = None,
+) -> dict:
+    """Fail fast before pulling images if a migration backup requires missing creds or a NOLOGIN role."""
+    if not cfg.backup_before_migration:
+        return {"ok": True, "skipped": True}
+    if rendered is None:
+        rendered = _attested_backup_config()
+    owner, database, _owner_password = project_migration_credentials(rendered, attested=attested)
+    pg_container = _discover_postgres_container(compose_project=compose_project)
+    db_ver = _query_db_migration_version(pg_container, pg_user=owner, pg_db=database)
+    if candidate_max_version is not None and candidate_max_version <= db_ver:
+        return {"ok": True, "migration_needed": False, "db_ver": db_ver}
+    if db_ver >= 25:
+        source = rendered["services"]["migrate"]["environment"]
+        if not str(source.get("DOKIMASIA_BACKUP_PGPASSWORD") or "").strip():
+            raise BackupMisconfiguredError(
+                "pre-migration backup misconfigured: missing DOKIMASIA_BACKUP_PGPASSWORD "
+                "in migrate service env (see docs/updating.md)"
+            )
+        _check_backup_role_login(pg_container, pg_user=owner, pg_db=database)
+    return {"ok": True, "migration_needed": True, "db_ver": db_ver, "role_ready": db_ver >= 25}
+
+
 def backup_database_if_migrating(
     *,
     candidate_max_version: int,
@@ -1529,6 +1653,7 @@ def backup_database_if_migrating(
     backup_image: str,
     attested: bool = True,
     rendered: dict | None = None,
+    stats_out: dict | None = None,
 ) -> tuple[str, int]:
     """Run a socketless dump job before a schema change, returning its basename and source version."""
     from .service_env import build_pg_uri
@@ -1550,7 +1675,13 @@ def backup_database_if_migrating(
         key = "PGPASSWORD" if bootstrap else "DOKIMASIA_BACKUP_PGPASSWORD"
         password = owner_password if bootstrap else source.get(key)
         if not password:
-            raise BackupError(f"missing {key} for pre-migration backup")
+            if bootstrap:
+                raise BackupError(f"missing {key} for pre-migration backup")
+            raise BackupMisconfiguredError(
+                f"missing {key} in migrate service env for pre-migration backup (see docs/updating.md)"
+            )
+        if not bootstrap:
+            _check_backup_role_login(pg_container, pg_user=owner, pg_db=database)
         db_net = rendered.get("networks", {}).get("db_worker_net") or {}
         admin_volume = rendered.get("volumes", {}).get("dokimasia_admin_backups") or {}
         network = db_net.get("name") or f"{compose_project}_db_worker_net"
@@ -1568,6 +1699,7 @@ def backup_database_if_migrating(
             backup_image, _, revision = image.stdout.strip().partition(" ")
             if image.returncode or not _DIGEST_RE.fullmatch(backup_image) or revision != target_sha:
                 raise BackupError("backup image missing or revision changed")
+        backup_timeout = int(getattr(cfg, "backup_timeout_seconds", 1200) or 1200)
         cmd = [
             "docker", "run", "--rm", "-i", "--pull", "never", "--read-only",
             "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
@@ -1579,13 +1711,22 @@ def backup_database_if_migrating(
             "--expected-schema-version", str(db_ver),
             "--from-version", str(db_ver), "--to-version", str(candidate_max_version),
             "--target-sha", target_sha, "--retain", str(cfg.backup_retain),
+            "--timeout", str(backup_timeout),
         ]
         if bootstrap:
             cmd.append("--bootstrap-readonly")
         # No credentials on argv, Docker inspect, or a persisted env file.
-        proc = subprocess.run(cmd, input=dsn, capture_output=True, text=True, timeout=600, check=False)
+        started = time.monotonic()
+        try:
+            proc = subprocess.run(cmd, input=dsn, capture_output=True, text=True, timeout=backup_timeout, check=False)
+        except subprocess.TimeoutExpired:
+            elapsed_s = time.monotonic() - started
+            raise BackupError(
+                f"pre-migration backup timed out after {elapsed_s:.1f}s (limit {backup_timeout}s)"
+            ) from None
+        elapsed_s = round(time.monotonic() - started, 1)
         if proc.returncode:
-            raise BackupError(f"isolated backup failed (rc={proc.returncode})")
+            raise BackupError(f"isolated backup failed (rc={proc.returncode}, elapsed {elapsed_s:.1f}s)")
         result = json.loads(proc.stdout)
         name = result["metadata"]["filename"]
         if (result["ok"] is not True
@@ -1595,8 +1736,17 @@ def backup_database_if_migrating(
                 or result["sha256_path"] != f"/admin-backups/{name}.sha256"
                 or not re.fullmatch("[a-f0-9]{64}", result["sha256"])):
             raise BackupError("invalid isolated backup result")
+        if stats_out is not None:
+            stats_out["elapsed_s"] = elapsed_s
+            size_bytes = result.get("size_bytes")
+            if not isinstance(size_bytes, int) or isinstance(size_bytes, bool):
+                size_bytes = (result.get("metadata") or {}).get("size_bytes")
+            if isinstance(size_bytes, int) and not isinstance(size_bytes, bool) and size_bytes >= 0:
+                stats_out["size_bytes"] = size_bytes
         return name, db_ver
-    except (OSError, ValueError, TypeError, AttributeError, KeyError, subprocess.TimeoutExpired) as exc:
+    except BackupMisconfiguredError:
+        raise
+    except (OSError, ValueError, TypeError, AttributeError, KeyError) as exc:
         raise BackupError(f"pre-migration backup failed ({type(exc).__name__})") from None
 
 
@@ -1747,6 +1897,18 @@ def build_detached_updater_cmd(
             if not any(Path(t) == ef_obj or ef_obj.is_relative_to(Path(t)) for t in mounted_targets):
                 cmd.extend(["--mount", f"type=bind,source={ef_str},target={ef_str},readonly"])
                 mounted_targets.add(ef_str)
+    else:
+        raw_ef = str(env.get("DOKIMASIA_ENV_FILE") or "").strip()
+        if raw_ef:
+            ef_path = Path(raw_ef)
+            if not ef_path.is_absolute() and compose_wd:
+                ef_path = Path(compose_wd) / ef_path
+            if ef_path.is_absolute():
+                ef_str = _validate_host_path(str(ef_path), "DOKIMASIA_ENV_FILE")
+                ef_obj = Path(ef_str)
+                if not any(Path(t) == ef_obj or ef_obj.is_relative_to(Path(t)) for t in mounted_targets):
+                    cmd.extend(["--mount", f"type=bind,source={ef_str},target={ef_str},readonly"])
+                    mounted_targets.add(ef_str)
 
     # Pass ONLY non-secret operational env vars; secrets never appear in docker inspect Env/Cmd.
     for key in NON_SECRET_UPDATER_ENV:
@@ -1785,7 +1947,14 @@ def build_detached_updater_cmd(
     return cmd, container_name, meta
 
 
-def _save_spawn_state(check_state: dict, *, status: str, last_result: str | None = None) -> dict:
+def _save_spawn_state(
+    check_state: dict,
+    *,
+    status: str,
+    last_result: str | None = None,
+    now: float | None = None,
+) -> dict:
+    ts = time.time() if now is None else float(now)
     with _state_lock():
         latest = _read_json_dict(state_path())
         merged = dict(check_state)
@@ -1799,6 +1968,10 @@ def _save_spawn_state(check_state: dict, *, status: str, last_result: str | None
                 merged["last_updated_at"] = latest["last_updated_at"]
             if latest.get("last_backup"):
                 merged["last_backup"] = latest["last_backup"]
+            if latest.get("last_backup_elapsed_s") is not None:
+                merged["last_backup_elapsed_s"] = latest["last_backup_elapsed_s"]
+            if latest.get("last_backup_size_bytes") is not None:
+                merged["last_backup_size_bytes"] = latest["last_backup_size_bytes"]
             if latest.get("last_notified_sha"):
                 merged["last_notified_sha"] = latest["last_notified_sha"]
             if latest.get("last_action_required_sha"):
@@ -1809,6 +1982,9 @@ def _save_spawn_state(check_state: dict, *, status: str, last_result: str | None
         merged["status"] = status
         if last_result is not None:
             merged["last_result"] = last_result[:160]
+        target_sha = str(merged.get("available_sha") or "").strip().lower()
+        if status == "misconfigured" and _SHA40_RE.fullmatch(target_sha):
+            merged.update(_misconfigured_backoff_fields(latest or check_state, target_sha, ts))
         _atomic_json(state_path(), merged)
         return merged
 
@@ -1825,9 +2001,19 @@ def spawn_updater(
     target_sha = str(check_state.get("available_sha") or "").strip().lower()
     target_version = str(check_state.get("available_version") or "").strip()
 
+    if target_sha:
+        with _state_lock():
+            latest = _read_json_dict(state_path())
+        if (
+            latest.get("status") == "misconfigured"
+            and latest.get("misconfigured_sha") == target_sha
+            and float(latest.get("next_retry_at") or 0.0) > ts
+        ):
+            return latest
+
     if not _docker_available():
         msg = "apply mode requires /var/run/docker.sock access (see docs/updating.md)"
-        state = _save_spawn_state(check_state, status="misconfigured", last_result=msg)
+        state = _save_spawn_state(check_state, status="misconfigured", last_result=msg, now=ts)
         enqueue_notification(
             "misconfigured",
             channel=cfg.channel,
@@ -1845,14 +2031,14 @@ def spawn_updater(
         )
     except (subprocess.TimeoutExpired, OSError) as exc:
         msg = f"docker ps failed while checking active updaters: {type(exc).__name__}"
-        return _save_spawn_state(check_state, status="error", last_result=msg)
+        return _save_spawn_state(check_state, status="error", last_result=msg, now=ts)
     if running.returncode == 0 and running.stdout.strip():
-        return _save_spawn_state(check_state, status="updating")
+        return _save_spawn_state(check_state, status="updating", now=ts)
 
     self_info = _inspect_self_container()
     if not self_info:
         msg = "unable to inspect current ops container via Docker socket"
-        state = _save_spawn_state(check_state, status="misconfigured", last_result=msg)
+        state = _save_spawn_state(check_state, status="misconfigured", last_result=msg, now=ts)
         enqueue_notification(
             "misconfigured",
             channel=cfg.channel,
@@ -1882,7 +2068,7 @@ def spawn_updater(
             now=ts,
         )
     except MisconfiguredError as exc:
-        state = _save_spawn_state(check_state, status="misconfigured", last_result=str(exc))
+        state = _save_spawn_state(check_state, status="misconfigured", last_result=str(exc), now=ts)
         enqueue_notification(
             "misconfigured",
             channel=cfg.channel,
@@ -1896,9 +2082,9 @@ def spawn_updater(
     proc = _run_cmd(cmd, timeout=30, check=False)
     if proc.returncode != 0:
         msg = f"failed to spawn detached updater {cname} (rc={proc.returncode})"
-        return _save_spawn_state(check_state, status="error", last_result=msg)
+        return _save_spawn_state(check_state, status="error", last_result=msg, now=ts)
 
-    return _save_spawn_state(check_state, status="updating", last_result=f"spawned {cname}")
+    return _save_spawn_state(check_state, status="updating", last_result=f"spawned {cname}", now=ts)
 
 
 @contextmanager
@@ -1980,6 +2166,7 @@ def _record_outcome(
     target_version: str,
     last_result: str,
     backup_name: str = "",
+    backup_stats: dict | None = None,
     block_sha: bool = False,
     block_reason: str = "",
     clear_blocked: bool = False,
@@ -2007,8 +2194,19 @@ def _record_outcome(
             "last_result": last_result[:160],
             "blocked_shas": blocked,
         })
+        if status == "misconfigured" and _SHA40_RE.fullmatch(target_sha):
+            state.update(_misconfigured_backoff_fields(state, target_sha, ts))
+        elif status == "updated" or clear_blocked:
+            state.pop("misconfigured_sha", None)
+            state.pop("misconfigured_attempts", None)
+            state.pop("next_retry_at", None)
         if backup_name:
             state["last_backup"] = Path(backup_name).name
+        if isinstance(backup_stats, dict):
+            if backup_stats.get("elapsed_s") is not None:
+                state["last_backup_elapsed_s"] = backup_stats["elapsed_s"]
+            if backup_stats.get("size_bytes") is not None:
+                state["last_backup_size_bytes"] = backup_stats["size_bytes"]
         if status == "action_required":
             state.update(available_sha=target_sha, available_version=target_version)
             state.pop("blocked_sha", None)
@@ -2148,6 +2346,87 @@ def _restore_verified_main(root: Path, old_main: str, target_sha: str) -> bool:
         return False
 
 
+def _wait_for_admin_integrity(
+    pub_dir: Path,
+    *,
+    target_image_id: str,
+    min_ts: float,
+    timeout_s: float = 90.0,
+    poll_s: float = 2.0,
+) -> dict | None:
+    """Wait for `dokimasia-admin` to publish a fresh `admin-integrity.json` post-cutover."""
+    from . import admin_snapshots as _admin_snapshots
+
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    last_fresh: dict | None = None
+    while True:
+        snap, stale, _reason = _admin_snapshots.read_admin_snapshot("admin-integrity.json", pub_dir=pub_dir)
+        if not stale and isinstance(snap, dict):
+            gen_at = float(snap.get("generated_at") or 0.0)
+            ctrl_img = str(snap.get("controller_image_id") or "")
+            img_ok = not target_image_id or not ctrl_img or ctrl_img == target_image_id
+            if gen_at >= min_ts and img_ok:
+                report = snap.get("report")
+                if isinstance(report, dict):
+                    last_fresh = report
+                    if report.get("verdict") == "ok":
+                        return report
+        if time.monotonic() >= deadline:
+            return last_fresh
+        time.sleep(max(0.05, float(poll_s)))
+
+
+def _verify_post_update_integrity(
+    *,
+    repo_root: Path,
+    deploy_env: dict[str, str],
+    target_image_id: str,
+    min_ts: float,
+    timeout_s: float = 90.0,
+    poll_s: float = 2.0,
+) -> bool:
+    """Verify post-update integrity via socket-holding `dokimasia-admin` or local updater, never `dokimasia-ops`."""
+    adm = _run_cmd(
+        ["docker", "inspect", "-f", "{{.State.Running}} {{.Image}}", "dokimasia-admin"],
+        timeout=15, check=False,
+    )
+    admin_running = adm.returncode == 0 and adm.stdout.strip().lower().startswith("true")
+    if admin_running:
+        pub_dir = _admin_pub_dir()
+        if pub_dir is not None and pub_dir.is_dir():
+            fresh = _wait_for_admin_integrity(
+                pub_dir,
+                target_image_id=target_image_id,
+                min_ts=min_ts,
+                timeout_s=timeout_s,
+                poll_s=poll_s,
+            )
+            if not fresh or fresh.get("verdict") != "ok":
+                return False
+        integ_proc = _run_cmd(
+            [
+                "docker", "exec",
+                "-e", f"DOKIMASIA_HEALTH_SOURCE_ROOT={repo_root}",
+                "dokimasia-admin", "python3", "-m", "dokimasia.integrity", "check", "--dry-run",
+            ],
+            timeout=60, check=False,
+        )
+    else:
+        integ_env = dict(deploy_env)
+        prev_pp = integ_env.get("PYTHONPATH", "").strip()
+        integ_env["PYTHONPATH"] = f"{repo_root}:{prev_pp}" if prev_pp else str(repo_root)
+        integ_proc = _run_cmd(
+            [sys.executable, "-m", "dokimasia.integrity", "check", "--dry-run", "--root", str(repo_root)],
+            cwd=repo_root, timeout=60, check=False, env=integ_env,
+        )
+    if integ_proc.returncode == 0 and integ_proc.stdout.strip().startswith("{"):
+        try:
+            return json.loads(integ_proc.stdout).get("verdict") == "ok"
+        except ValueError:
+            return False
+    return False
+
+
 def apply_attested_update(
     *,
     target_sha: str,
@@ -2167,6 +2446,7 @@ def apply_attested_update(
     repo_root = _watch_root().resolve()
     cfg_dir = _config_dir().resolve()
     backup_name = ""
+    backup_stats: dict = {}
 
     def hold(reason: str) -> dict:
         state = _record_outcome(
@@ -2176,14 +2456,23 @@ def apply_attested_update(
         return _notify_action_required(state)
 
     def updated() -> dict:
+        summary = f"updated to {target_version or target_sha[:7]} ({target_sha[:7]})"
+        if backup_name and backup_stats.get("elapsed_s") is not None:
+            elapsed_s = float(backup_stats["elapsed_s"])
+            size_bytes = backup_stats.get("size_bytes")
+            if isinstance(size_bytes, int) and size_bytes >= 0:
+                summary += f" (backup {size_bytes / (1024 * 1024):.1f} MB in {elapsed_s:.1f}s)"
+            else:
+                summary += f" (backup in {elapsed_s:.1f}s)"
         res = _record_outcome(
             status="updated",
             channel=channel,
             deployment_mode="attested",
             target_sha=target_sha,
             target_version=target_version,
-            last_result=f"updated to {target_version or target_sha[:7]} ({target_sha[:7]})",
+            last_result=summary,
             backup_name=backup_name,
+            backup_stats=backup_stats or None,
             clear_blocked=True,
         )
         enqueue_notification(
@@ -2272,6 +2561,17 @@ def apply_attested_update(
                 raise MisconfiguredError(f"commit {target_sha[:7]} has no stable vYYYY.M.N[.P] git tag")
 
         _check_diff_paths_writable(repo_root, old_main, target_sha)
+
+        # Preflight backup credentials & dokimasia_backup LOGIN before pulling images.
+        cand_mig = _highest_migration_in_git(repo_root, target_sha)
+        rendered = _attested_backup_config()
+        preflight_backup_readiness(
+            candidate_max_version=cand_mig,
+            cfg=au,
+            compose_project=compose_project,
+            attested=True,
+            rendered=rendered,
+        )
 
         # 3. Pull & verify attested app (+ extractor if changed) BEFORE touching main.
         pull_cmd = [
@@ -2402,9 +2702,9 @@ def apply_attested_update(
         # 4. A bridge owns its backup and migration sequence.
         if not bridge:
             from .service_env import migration_job_environment
-            rendered = _attested_backup_config()
+            if rendered is None:
+                rendered = _attested_backup_config()
             migration_env = migration_job_environment(deploy_env, rendered)
-            cand_mig = _highest_migration_in_git(repo_root, target_sha)
             backup_name, _db_ver = backup_database_if_migrating(
                 candidate_max_version=cand_mig,
                 backup_image=pulled_id,
@@ -2412,6 +2712,7 @@ def apply_attested_update(
                 target_sha=target_sha,
                 cfg=au,
                 compose_project=compose_project,
+                stats_out=backup_stats,
             )
 
         # 5. Uninterrupted main swap + deploy.
@@ -2445,6 +2746,7 @@ def apply_attested_update(
                 # Launch and timeout errors must pass the same rollback checks.
                 return -1
 
+        cutover_started_at = time.time()
         deploy_rc = cutover_rc(deploy_cmd, cutover_env, 900)
         if deploy_rc != 0:
             rec_after = _read_json_dict(cfg_dir / "deployed.json")
@@ -2540,20 +2842,12 @@ def apply_attested_update(
         ver_post = _run_cmd(post_verify_cmd, cwd=repo_root, timeout=60, check=False, env=deploy_env)
         require_integrity = _operator_integrity_enabled(cfg_dir=cfg_dir, env=deploy_env)
         if require_integrity:
-            integ_proc = _run_cmd(
-                [
-                    "docker", "exec",
-                    "-e", f"DOKIMASIA_HEALTH_SOURCE_ROOT={repo_root}",
-                    "dokimasia-ops", "python3", "-m", "dokimasia.integrity", "check",
-                ],
-                timeout=60, check=False,
+            integ_ok = _verify_post_update_integrity(
+                repo_root=repo_root,
+                deploy_env=deploy_env,
+                target_image_id=pulled_id,
+                min_ts=cutover_started_at,
             )
-            integ_ok = False
-            if integ_proc.returncode == 0 and integ_proc.stdout.strip().startswith("{"):
-                try:
-                    integ_ok = json.loads(integ_proc.stdout).get("verdict") == "ok"
-                except ValueError:
-                    integ_ok = False
         else:
             integ_ok = True
 
@@ -3150,6 +3444,9 @@ def clear_blocked(*, now: float | None = None) -> dict:
         state["blocked_shas"] = {}
         state.pop("blocked_sha", None)
         state.pop("blocked_reason", None)
+        state.pop("misconfigured_sha", None)
+        state.pop("misconfigured_attempts", None)
+        state.pop("next_retry_at", None)
         if state.get("status") in ("blocked", "failed", "misconfigured"):
             state["status"] = "idle"
         state["checked_at"] = ts

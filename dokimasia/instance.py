@@ -106,6 +106,7 @@ _DETECTION_PACKS_KEYS = frozenset({
 _AUTO_UPDATE_KEYS = frozenset({
     "enabled", "channel", "mode", "check_interval_minutes", "registry_prefix",
     "git_remote_url", "backup_before_migration", "backup_retain", "settle_seconds",
+    "backup_timeout_seconds",
 })
 
 
@@ -783,6 +784,7 @@ class AutoUpdateCfg:
     backup_before_migration: bool = True
     backup_retain: int = 5
     settle_seconds: int = 120
+    backup_timeout_seconds: int = 1200
 
     def __post_init__(self) -> None:
         if not isinstance(self.enabled, bool):
@@ -807,6 +809,7 @@ class AutoUpdateCfg:
             ("check_interval_minutes", 15, 1440),
             ("backup_retain", 1, 50),
             ("settle_seconds", 0, 3600),
+            ("backup_timeout_seconds", 300, 7200),
         ):
             val = getattr(self, attr)
             if isinstance(val, bool) or not isinstance(val, int) or not (lo <= val <= hi):
@@ -1235,6 +1238,7 @@ def load_instance(path: os.PathLike[str] | str) -> InstanceConfig:
         backup_before_migration=_expect_bool(au_raw, "backup_before_migration", "auto_update", True),
         backup_retain=_expect_int(au_raw, "backup_retain", "auto_update", 5),
         settle_seconds=_expect_int(au_raw, "settle_seconds", "auto_update", 120),
+        backup_timeout_seconds=_expect_int(au_raw, "backup_timeout_seconds", "auto_update", 1200),
     )
 
     pi_raw = _expect_table(raw, "passive_intel", "passive_intel")
