@@ -1,10 +1,10 @@
--- 027-mailbox-rls-isolation.sql
+-- 028-mailbox-rls-isolation.sql
 -- Per-mailbox PostgreSQL 17 RESTRICTIVE Row-Level Security, trustworthy
 -- session_user mailbox bindings, shared msg/msg_recip SECURITY DEFINER upsert
 -- helpers, view hardening, and Option B revocation of IMAP-ingest writes from
 -- dokimasia_ops.
 --
--- Safe on fresh databases (after 001..026) and idempotent on re-run / restore
+-- Safe on fresh databases (after 001..027) and idempotent on re-run / restore
 -- grant replay (`dokimasia.migrate --reapply-grants`).
 
 -- 1. Mailbox role binding table (owner-managed; invisible to runtime roles).
@@ -1173,30 +1173,6 @@ BEGIN
                  || 'WHERE a.alert_id = sent_watch_dismissals.alert_id AND dokimasia.rls_mailbox_allowed(a.mailbox, current_user))) '
                  || 'WITH CHECK (EXISTS (SELECT 1 FROM dokimasia.sent_watch_alerts a '
                  || 'WHERE a.alert_id = sent_watch_dismissals.alert_id AND dokimasia.rls_mailbox_allowed(a.mailbox, current_user)))';
-        END IF;
-    END IF;
-
-    -- decision_notice_member -> decision
-    IF to_regclass('dokimasia.decision_notice_member') IS NOT NULL THEN
-        ALTER TABLE dokimasia.decision_notice_member ENABLE ROW LEVEL SECURITY;
-        IF v_sys_roles IS NOT NULL AND v_sys_roles <> '' THEN
-            DROP POLICY IF EXISTS rls_system_roles ON dokimasia.decision_notice_member;
-            EXECUTE 'CREATE POLICY rls_system_roles ON dokimasia.decision_notice_member AS PERMISSIVE FOR ALL TO '
-                 || v_sys_roles || ' USING (true) WITH CHECK (true)';
-        END IF;
-        IF v_worker_roles IS NOT NULL AND v_worker_roles <> '' THEN
-            DROP POLICY IF EXISTS rls_worker_parent ON dokimasia.decision_notice_member;
-            EXECUTE 'CREATE POLICY rls_worker_parent ON dokimasia.decision_notice_member AS PERMISSIVE FOR ALL TO '
-                 || v_worker_roles || ' USING (EXISTS (SELECT 1 FROM dokimasia.decision d '
-                 || 'WHERE d.id = decision_notice_member.decision_id AND dokimasia.rls_mailbox_allowed(d.mailbox, current_user))) '
-                 || 'WITH CHECK (EXISTS (SELECT 1 FROM dokimasia.decision d '
-                 || 'WHERE d.id = decision_notice_member.decision_id AND dokimasia.rls_mailbox_allowed(d.mailbox, current_user)))';
-            DROP POLICY IF EXISTS rls_worker_parent_restrictive ON dokimasia.decision_notice_member;
-            EXECUTE 'CREATE POLICY rls_worker_parent_restrictive ON dokimasia.decision_notice_member AS RESTRICTIVE FOR ALL TO '
-                 || v_worker_roles || ' USING (EXISTS (SELECT 1 FROM dokimasia.decision d '
-                 || 'WHERE d.id = decision_notice_member.decision_id AND dokimasia.rls_mailbox_allowed(d.mailbox, current_user))) '
-                 || 'WITH CHECK (EXISTS (SELECT 1 FROM dokimasia.decision d '
-                 || 'WHERE d.id = decision_notice_member.decision_id AND dokimasia.rls_mailbox_allowed(d.mailbox, current_user)))';
         END IF;
     END IF;
 

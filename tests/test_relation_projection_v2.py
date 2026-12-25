@@ -497,6 +497,12 @@ class Daemon(p2.pg.ProfileFixture, unittest.TestCase):
         self.assertEqual(self.query('SELECT count(*) FROM relation_msg_v2 WHERE uid=99'),[(0,)])
         self.assertEqual(self.query('SELECT count(*) FROM contact WHERE addr=%s',(p2.SENDER,)),[(0,)])
         raw=p2.message(99,'<a href="https://evil.example.net/x">https://example.org</a>',html=True)
+        # Capture opens its own connection. Carry the restricted role through the DSN.
+        self.dsn = psycopg2.extensions.make_dsn(
+            self.dsn, options='-c search_path=dokimasia,public -c role=dokimasia_worker')
+        with closing(psycopg2.connect(self.dsn)) as conn, conn.cursor() as cur:
+            cur.execute("SELECT current_user, rolsuper, rolbypassrls FROM pg_roles WHERE rolname=current_user")
+            self.assertEqual(cur.fetchone(), ('dokimasia_worker', False, False))
         original=L.capture
         with patch.dict(os.environ,{'DOKIMASIA_RELATION_LIVE_ENABLED':'1'}), \
                 patch.object(L,'capture',side_effect=lambda *a:original(*a,key='TEST',transport=transport)) as run:
@@ -505,7 +511,12 @@ class Daemon(p2.pg.ProfileFixture, unittest.TestCase):
         self.assertFalse(box.writes)
         self.assertNotIn('relation_context_v2',evidence)
         self.assertNotIn('Meest vergelijkbare kopvorm',prompt)
-        outcome=self.query('SELECT claim FROM relation_case_v2 WHERE uid=99')[0][0]
+        cases = self.query('SELECT claim FROM relation_case_v2 WHERE uid=99')
+        self.assertEqual(len(cases), 1, "restricted worker failed to persist live context")
+        outcome = cases[0][0]
+        self.assertEqual(self.query("SELECT result FROM relation_call_v2 WHERE lane='live'"), [('ok',)])
+        # A retry must see the stored case through the worker's separate connection.
+        self.assertIsNone(original(*run.call_args.args, key='TEST', transport=transport))
         self.assertEqual((outcome['status'],outcome['value']),('actueel','order/delivery|a0l0|txt|in'))
         self.assertEqual(len(calls),2)
         self.assertEqual(len(calls[-1]['input']),1)

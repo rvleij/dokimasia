@@ -213,40 +213,31 @@ def _run_cancellable(
     proc = subprocess.Popen(
         cmd,
         env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
     )
     deadline = time.monotonic() + float(timeout)
-    try:
-        while True:
-            rc = proc.poll()
-            if rc is not None:
-                return int(rc)
-            if stop_ev is not None and stop_ev.is_set():
-                proc.terminate()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=5)
-                return 143
-            if time.monotonic() >= deadline:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=5)
-                raise subprocess.TimeoutExpired(cmd, timeout)
-            time.sleep(0.25)
-    finally:
-        for stream in (proc.stdout, proc.stderr):
-            if stream is not None:
-                try:
-                    stream.close()
-                except OSError:
-                    pass
+    while True:
+        rc = proc.poll()
+        if rc is not None:
+            return int(rc)
+        if stop_ev is not None and stop_ev.is_set():
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+            return 143
+        if time.monotonic() >= deadline:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        time.sleep(0.25)
 
 
 def run_due_once(

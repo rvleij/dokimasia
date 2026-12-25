@@ -274,8 +274,8 @@ class MigrateBaselinePgTests(unittest.TestCase):
             allow_nologin_cards=True,
         )
         self.assertTrue(res1["ok"])
-        self.assertEqual(res1["migration"]["applied"], list(range(1, 28)))
-        self.assertEqual(res1["migration"]["current_version"], 27)
+        self.assertEqual(res1["migration"]["applied"], list(range(1, 29)))
+        self.assertEqual(res1["migration"]["current_version"], 28)
         self.assertEqual(res1["migration"]["phase"], "post-017")
 
         # Verify read-only check passes and fresh defaults are active + UTC
@@ -347,7 +347,7 @@ class MigrateBaselinePgTests(unittest.TestCase):
         self.assertTrue(adopted["ok"])
         self.assertEqual(adopted["adopted"]["status"], "adopted")
         self.assertEqual(adopted["adopted"]["version"], 1)
-        self.assertEqual(adopted["migration"]["current_version"], 27)
+        self.assertEqual(adopted["migration"]["current_version"], 28)
 
         # Subsequent verify passes cleanly and re-running adopt is idempotent
         v_after = migrate.run_migrate(_admin_dsn(), verify_only=True)
@@ -680,6 +680,49 @@ class MigrateBaselinePgTests(unittest.TestCase):
             path.write_text(json.dumps(payload) + "\n", encoding="utf-8")
             self.assertEqual(worker.ingest_reputation(path), 1)
 
+    def test_live_relation_worker_upgrade_and_replay(self):
+        from datetime import datetime, timezone
+        from email.message import EmailMessage
+
+        from dokimasia import relation_live
+
+        worker = self._worker_login(self._sql_through(26))
+        result = migrate.run_migrate(_admin_dsn(), allow_nologin_cards=True)
+        self.assertEqual(result["migration"]["applied"], [27, 28])
+        box = "live@example.org"
+        msg = EmailMessage()
+        msg["Subject"] = "Bestelling"
+        facts = dict(from_addr="peer@example.test", registrable_domain="example.test")
+        transport = mock.Mock(side_effect=AssertionError("no published corpus"))
+
+        def capture():
+            return relation_live.capture(worker.dsn, box, 17, 1, "<live@example.test>",
+                                         datetime.now(timezone.utc), msg, facts, key="TEST", transport=transport)
+
+        with closing(psycopg2.connect(_admin_dsn())) as admin:
+            with admin, admin.cursor() as cur:
+                cur.execute("INSERT INTO dokimasia.relation_scope_v2(mailbox,sent_folder,collect,live_nn) "
+                            "VALUES (%s,'Sent',true,false)", (box,))
+                cur.execute("INSERT INTO dokimasia.mail(mailbox,uidvalidity,uid,first_seen,status) "
+                            "VALUES (%s,17,1,1,'classified')", (box,))
+            self.assertIsNone(capture())
+            with admin, admin.cursor() as cur:
+                cur.execute("SELECT count(*) FROM dokimasia.relation_case_v2")
+                self.assertEqual(cur.fetchone()[0], 0)
+                cur.execute("UPDATE dokimasia.relation_scope_v2 SET live_nn=true WHERE mailbox=%s", (box,))
+            self.assertEqual(capture()["reason"], "corpus_onvolledig")
+            self.assertTrue(migrate.reapply_grants(admin)["ok"])
+            with worker.db.cursor() as cur:
+                cur.execute("SELECT uid FROM relation_case_v2 WHERE mailbox=%s", (box,))
+                self.assertEqual(cur.fetchall(), [(1,)])
+            self.assertIsNone(capture())
+            transport.assert_not_called()
+            with admin.cursor() as cur:
+                cur.execute("SELECT claim->>'reason' FROM dokimasia.relation_case_v2 WHERE mailbox=%s", (box,))
+                self.assertEqual(cur.fetchall(), [("corpus_onvolledig",)])
+                cur.execute("SELECT count(*) FROM dokimasia.relation_call_v2")
+                self.assertEqual(cur.fetchone()[0], 0)
+
     def test_existing_relation_view_survives_upgrade_and_grant_replay(self):
         self._reset_schema()
         migrate.run_migrate(_admin_dsn(), sql_dir=self._sql_through(23), allow_nologin_cards=True)
@@ -695,7 +738,7 @@ class MigrateBaselinePgTests(unittest.TestCase):
                 cur.execute("SELECT 'dokimasia.rel_effective'::regclass::oid")
                 oid = cur.fetchone()[0]
             result = migrate.run_migrate(_admin_dsn(), allow_nologin_cards=True)
-            self.assertEqual(result["migration"]["applied"], [24, 25, 26, 27])
+            self.assertEqual(result["migration"]["applied"], [24, 25, 26, 27, 28])
             self.assertTrue(migrate.reapply_grants(admin)["ok"])
             with admin, admin.cursor() as cur:
                 cur.execute("SELECT oid,reloptions FROM pg_class WHERE oid='dokimasia.rel_effective'::regclass")

@@ -139,7 +139,8 @@ class ServiceEnvironmentTests(unittest.TestCase):
         service_env.prepare(self.config)
         for dedicated in (False, True):
             env = {"PATH": os.environ["PATH"], "HOME": str(self.root), "DOKIMASIA_CONFIG_DIR": str(self.config),
-                   "DOKIMASIA_OCR_LANGS": "eng+nld"}
+                   "DOKIMASIA_OCR_LANGS": "eng+nld", "DOKIMASIA_RELATION_LIVE_ENABLED": "1",
+                   "DOKIMASIA_RELATION_LIVE_LIMIT_HOUR": "2", "DOKIMASIA_RELATION_LIVE_LIMIT_DAY": "6"}
             if dedicated:
                 portal = self.root / ".env.portal"
                 portal.write_text("DOKIMASIA_PORTAL_PW_ADMIN=dedicated-marker\n"
@@ -153,6 +154,9 @@ class ServiceEnvironmentTests(unittest.TestCase):
             doc = json.loads(result.stdout)
             service_env.validate_rendered(self.config, doc)
             services = doc["services"]
+            for key in ("DOKIMASIA_RELATION_LIVE_ENABLED", "DOKIMASIA_RELATION_LIVE_LIMIT_HOUR",
+                        "DOKIMASIA_RELATION_LIVE_LIMIT_DAY"):
+                self.assertEqual(services["dokimasia"]["environment"][key], env[key])
             for role, spec in services.items():
                 values = spec.get("environment", {})
                 self.assertNotIn("UNRELATED", values)
