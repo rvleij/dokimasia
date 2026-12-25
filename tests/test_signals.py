@@ -749,11 +749,6 @@ class NoBaselineByteIdentityTest(unittest.TestCase):
                 dict(history_hits=0, sent_to=0, own_domain="example.com")
             out = rule_signals(msg, brands=BRANDS, brand_domains=DOMAINS,
                                authserv="mail.example.com", **kwargs)
-            # Brand-set rule: a lookalike keeps its HARD suspicious signal, not
-            # the redundant soft display-name mismatch. All other bytes stay frozen.
-            if any(h.startswith('lijken-op-domein ') for h in expected['hard_hits']):
-                expected['hits'] = [h for h in expected['hits']
-                                    if not h.startswith('displaynaam noemt een merk, domein ')]
             # Project just the intentionally retired novelty floor back into the
             # historical representation. All other fields still match exactly.
             old_novelty_hit = 'eerste contact vanaf dit adres'

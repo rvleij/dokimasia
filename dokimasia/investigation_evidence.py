@@ -60,31 +60,42 @@ def edge_auth(msg, cfg, mailbox):
     domain = mailbox.rpartition("@")[2] if "@" in mailbox else ""
     if baseline.is_shared_mailbox_domain(domain):
         domain = ""
-    return features.auth_summary(msg, authserv, domain) if authserv else {}
+    if not authserv:
+        return {}
+    out = features.auth_summary(msg, authserv, domain)
+    out["dmarc_reason"] = features.dmarc_reason(msg, authserv)
+    return out
 
 
 _LEGACY_AUTH_KEYS = frozenset({"spf", "dkim", "dmarc", "stamped", "local_submission", "local_mta_injected"})
-_AUTH_KEYS = _LEGACY_AUTH_KEYS | {"dkim_aligned"}
+_AUTH_KEYS = _LEGACY_AUTH_KEYS | {"dkim_aligned", "dmarc_reason"}
+_DMARC_REASONS = frozenset({"pass", "fail", "explicit_none", "absent", "alignment_rejected", "malformed", "unavailable"})
 
 
 def safe_auth(auth):
     auth = auth or {}
     results = {"", "pass", "fail", "softfail", "neutral", "none", "temperror", "permerror", "policy"}
-    return {
+    raw_reason = str(auth.get("dmarc_reason") or "").strip().lower()
+    out = {
         **{k: auth[k] if auth.get(k) in results else "other" for k in ("spf", "dkim", "dmarc")},
         **{k: auth.get(k) is True for k in ("stamped", "local_submission", "local_mta_injected", "dkim_aligned")},
     }
+    if raw_reason in _DMARC_REASONS:
+        out["dmarc_reason"] = raw_reason
+    return out
 
 
 def auth_matches(recorded, current) -> bool:
-    """Compare auth snapshots while staying backwards-compatible with pre-dkim_aligned rows."""
+    """Compare auth snapshots while staying backwards-compatible with pre-dkim_aligned/dmarc_reason rows."""
     if not isinstance(recorded, dict) or not isinstance(current, dict):
         return False
     if not (set(recorded) <= _AUTH_KEYS and set(current) <= _AUTH_KEYS):
         return False
-    if "dkim_aligned" in recorded and "dkim_aligned" in current:
-        return recorded == current
-    return all(recorded.get(k) == current.get(k) for k in _LEGACY_AUTH_KEYS)
+    shared_keys = set(_LEGACY_AUTH_KEYS)
+    for opt in ("dkim_aligned", "dmarc_reason"):
+        if opt in recorded and opt in current:
+            shared_keys.add(opt)
+    return all(recorded.get(k) == current.get(k) for k in shared_keys)
 
 
 def snapshot(*, signals, verdict, payment, links, history, incomplete=False, ocr_has_text=False,
@@ -163,7 +174,108 @@ def payment_incomplete(payment):
             or bool(pay.get("attachment_unknown_count")))
 
 
-def replay_incomplete_reasons(payload, *, cfg, mailbox, raw, msg, human, history, verdict) -> list[str]:
+def reconstruct_payment_links(
+    payload,
+    *,
+    cfg,
+    mailbox: str,
+    raw: bytes | None,
+    msg,
+    verdict,
+) -> tuple[list[dict] | None, set[str] | None, bool]:
+    """Transiently rebuild full payment links/anchors on replay when `payment_link_text_clipped` fired.
+
+    Verifies snapshot version, delivery SHA-256, edge auth, extraction completeness, exact count,
+    prefix/anchor match, host mapping, and intake-only link_history indices. Returns
+    `(full_links, reconstructed_history, True)` only when every check succeeds; otherwise fails
+    closed with `(None, None, False)`. Full URLs are strictly transient and never persisted.
+    """
+    if not isinstance(payload, dict) or raw is None or msg is None:
+        return None, None, False
+    raw_reasons = payload.get("inspection_incomplete_reasons")
+    if not (isinstance(raw_reasons, (list, tuple)) and "payment_link_text_clipped" in raw_reasons):
+        return None, None, False
+    meta = payload.get("investigation_evidence") or {}
+    sig = payload.get("signals") or {}
+    pay = payload.get("payment") or {}
+    if payload.get("version") != VERSION or meta.get("version") != VERSION:
+        return None, None, False
+    if meta.get("inspection_incomplete") is not False:
+        return None, None, False
+    if payload.get("delivery_sha256") != sha256(raw).hexdigest():
+        return None, None, False
+    cur_auth = safe_auth(edge_auth(msg, cfg, mailbox))
+    if not (
+        auth_matches(meta.get("auth"), cur_auth)
+        and auth_matches(payload.get("auth"), cur_auth)
+        and auth_matches(sig.get("auth"), cur_auth)
+        and auth_matches(meta.get("auth"), payload.get("auth"))
+        and auth_matches(meta.get("auth"), sig.get("auth"))
+    ):
+        return None, None, False
+    if meta.get("payment_context") is not bills.is_payment_context(verdict, pay):
+        return None, None, False
+    stored_links = payload.get("links")
+    if not isinstance(stored_links, list) or not stored_links:
+        return None, None, False
+    limit = effective_link_limit(meta.get("link_limit"))
+    if meta.get("links_n") != len(stored_links) or len(stored_links) > limit:
+        return None, None, False
+    scan_limit = max(limit, features.LINK_SCAN_LIMIT)
+    with features.message_decoding():
+        full_all = features.extract_links(msg, scan_limit + 1, include_plain=True)
+        soft_limits = features.message_soft_limits()
+    if len(full_all) > scan_limit or soft_limits:
+        return None, None, False
+    if len(full_all) != len(stored_links):
+        return None, None, False
+    full_links: list[dict] = []
+    for stored, full in zip(stored_links, full_all):
+        if not isinstance(stored, dict) or not isinstance(full, dict):
+            return None, None, False
+        s_href = str(stored.get("href") or "")
+        f_href = str(full.get("href") or "")
+        s_anc = str(stored.get("anchor") or "")
+        f_anc = str(full.get("anchor") or "")
+        if s_href != f_href[:HREF_LIMIT] or s_anc != f_anc[:ANCHOR_LIMIT]:
+            return None, None, False
+        if features.safe_urlparse(f_href) is None:
+            return None, None, False
+        s_host = features.safe_url_hostname(s_href)
+        f_host = features.safe_url_hostname(f_href)
+        if not f_host or s_host != f_host:
+            return None, None, False
+        full_links.append({"href": f_href, "anchor": f_anc})
+    indices = meta.get("link_history")
+    if indices is None:
+        recon_history: set[str] | None = None
+    elif isinstance(indices, list):
+        hosts: set[str] = set()
+        for idx in indices:
+            if type(idx) is not int or not 0 <= idx < len(full_links):
+                return None, None, False
+            host = features.safe_url_hostname(full_links[idx]["href"])
+            if not host:
+                return None, None, False
+            hosts.add(host)
+        recon_history = hosts
+    else:
+        return None, None, False
+    return full_links, recon_history, True
+
+
+def replay_incomplete_reasons(
+    payload,
+    *,
+    cfg,
+    mailbox,
+    raw,
+    msg,
+    human,
+    history,
+    verdict,
+    reconstructed_links=None,
+) -> list[str]:
     """Return finite diagnostic reasons preventing replay completeness (empty list means complete)."""
     reasons: list[str] = []
     pay = payload.get("payment") or {}
@@ -171,10 +283,15 @@ def replay_incomplete_reasons(payload, *, cfg, mailbox, raw, msg, human, history
     if payload.get("inspection_incomplete"):
         raw_reasons = payload.get("inspection_incomplete_reasons")
         if isinstance(raw_reasons, (list, tuple)) and raw_reasons:
-            reasons.extend(str(r) for r in raw_reasons if isinstance(r, str) and r)
+            kept = [str(r) for r in raw_reasons if isinstance(r, str) and r]
+            if reconstructed_links is not None and "payment_link_text_clipped" in kept:
+                kept = [r for r in kept if r != "payment_link_text_clipped"]
+            if kept:
+                reasons.extend(kept)
+                return list(dict.fromkeys(reasons))
         else:
             reasons.append("payload_incomplete")
-        return list(dict.fromkeys(reasons))
+            return list(dict.fromkeys(reasons))
     if payload.get("version") == 1:
         # Legacy auto jobs have no clipping marker. At a limit, we cannot
         # distinguish a full snapshot from a missing tail.
@@ -219,9 +336,10 @@ def replay_incomplete_reasons(payload, *, cfg, mailbox, raw, msg, human, history
     return list(dict.fromkeys(reasons))
 
 
-def replay_complete(payload, *, cfg, mailbox, raw, msg, human, history, verdict):
+def replay_complete(payload, *, cfg, mailbox, raw, msg, human, history, verdict, reconstructed_links=None):
     """Reject missing, stale or clipped proof before invoking any lowering route."""
     return not replay_incomplete_reasons(
         payload, cfg=cfg, mailbox=mailbox, raw=raw, msg=msg,
         human=human, history=history, verdict=verdict,
+        reconstructed_links=reconstructed_links,
     )

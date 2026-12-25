@@ -106,7 +106,7 @@ flowchart TD
     Val -->|"verdict != safe or conf < 0.85"| LowKeep["keep_human (low_confidence)"]
     Val -->|"safe and conf >= 0.85"| HardGuards{"Hard Lowering Guards?"}
 
-    HardGuards -->|"inspection_incomplete, elevated_phase1_level (non-model-only), hard_signal_floor, rdap_young, ct_young_with_ask, public_intel_match, learned_spam_floor, payment_anchor_changed"| GuardKeep["keep_human (non-overridable)"]
+    HardGuards -->|"pivot_detected, inspection_incomplete (unless payment_link_text_clipped reconstructed), elevated_phase1_level (non-model-only), hard_signal_floor, rdap_young, ct_young_with_ask, public_intel_match, learned_spam_floor, payment_anchor_changed"| GuardKeep["keep_human (non-overridable)"]
     HardGuards -->|"Clear"| Compound["Compute shared_compound_vetoes (dmarc_failed, dkim_failed_unaligned, reply_redirect_sensitive_ask, off_channel_sensitive_ask, external_payment_link, brand_mismatch_risk)"]
 
     Compound --> Identity{"impersonation or lookalike signal?"}
@@ -123,11 +123,11 @@ flowchart TD
     SentC1 -->|"Yes"| SoftClear["soft_clear (level 0)"]
     SentC1 -->|"No"| OrgC2{"Contract 2: org_baseline_corroboration (DMARC pass, non-shared, in_n >= 3)?"}
     OrgC2 -->|"Yes"| SoftClear
-    OrgC2 -->|"No"| AgedC2b{"Contract 2b: aged_domain (soft lookalike; non-shared/non-multi-tenant; RDAP not_found blocks CT-only, registered_no_age allows CT fallback)?"}
+    OrgC2 -->|"No"| AgedC2b{"Contract 2b: aged_domain (soft lookalike; non-shared/non-multi-tenant; RDAP not_found blocks CT-only, registered_no_age/unsupported_tld allows CT fallback; outages never bypass)?"}
     AgedC2b -->|"Yes"| SoftClear
     AgedC2b -->|"No"| ImpBlock{"impersonation / lookalike still active?"}
     ImpBlock -->|"Yes"| UnprovenKeep["keep_human (unproven domain/sender)"]
-    ImpBlock -->|"No"| WrapCheck{"opaque_click_wrapper corroborated?"}
+    ImpBlock -->|"No"| WrapCheck{"opaque_click_wrapper corroborated (established sender/org, CNAME ESP + aged, same-SLD TLD + aged, or bulk single-tracker + aged)?"}
     WrapCheck -->|"No"| NoDetKeep["keep_human"]
     WrapCheck -->|"Yes"| C3{"Contract 3: ai_lowering_allowed (payment_auth_satisfied accepts aligned DKIM + dmarc != fail ONLY on verified anchor match)?"}
     C3 -->|"Yes"| SoftClear

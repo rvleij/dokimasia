@@ -26,7 +26,9 @@ from . import instance as _instance
 from . import investigator as investigator_mod
 from . import investigation_evidence, investigator_worker
 from . import signals as sigmod
-from .config import Config, KNOWN_QUARANTINE_FOLDERS, effective_investigator_llm, load_config
+from .config import (
+    Config, KNOWN_QUARANTINE_FOLDERS, effective_investigator_llm, load_config, share_pdf_text_enabled,
+)
 from .imap_client import Mailbox
 from .store import Store
 from .profile_observation import Collector as ProfileCollector, PILOT as PROFILE_PILOT, mid_digest
@@ -444,7 +446,9 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             attachment_accounts, attachment_coverage, qr_hosts = attachment_text.payment_and_qr(msg)
             attachment_findings = empty_att_findings
         else:
-            attachment_accounts, attachment_coverage, qr_hosts, attachment_findings = attachment_text.inspect_attachments(msg)
+            attachment_accounts, attachment_coverage, qr_hosts, attachment_findings = (
+                attachment_text.inspect_attachments(msg, include_pdf_text=share_pdf_text_enabled(cfg))
+            )
         att_count = len(attachment_coverage)
         att_ok = sum(item.get("status") == "ok" for item in attachment_coverage)
         step.finish("ok" if att_count or attachment_findings.get("ocr_used") else "skipped",
@@ -459,6 +463,10 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
     if not deep_attachments:
         attachment_findings = empty_att_findings
     ocr_excerpt = str(attachment_findings.get('ocr_text_excerpt') or '')
+    pdf_text_excerpt = (
+        str(attachment_findings.get('pdf_text_excerpt') or '')
+        if share_pdf_text_enabled(cfg) else ''
+    )
     ocr_link_hosts = list(attachment_findings.get('ocr_link_hosts') or ())
     enrich_start = time.monotonic_ns()
     body_accounts: dict[str, dict] = {}
@@ -490,6 +498,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
     links_truncated = len(all_links) > scan_limit
     all_links = all_links[:scan_limit]
     links = all_links[:cfg.limits.max_links]
+    ordered_summary_links = features.extract_ordered_content_links(msg, max(scan_limit, 100))
     # Evidence for the model: EVERY attachment. `risky_attachments` is a signal (it feeds
     # `Regel-hits`), and using it as the attachment list made a mail with a PDF read as
     # "Bijlagen: geen" next to a text saying "Bijgaand het uitslagformulier".
@@ -781,6 +790,11 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             and auth.get('dmarc') == 'pass' and domain):
         raw_dom_rel = baseline.lookup_domain_relation(cfg.imap.mailbox, domain)
         domain_relation = baseline_mod.eligible_domain_relation(raw_dom_rel, auth=auth, from_dom=domain)
+    link_summary = features.summarize_link_roles(
+        ordered_summary_links or all_links,
+        from_domain=facts.get("from_domain") or "",
+        ownership_sets=brand_sets if isinstance(brand_sets, dict) else None,
+    )
     with telemetry.span("prompt"):
         prompt = classify.build_prompt(facts, sig["auth"], sig, body, links, attachments,
                                        cfg.llm.max_body_chars, cfg.rspamd.review_score,
@@ -792,7 +806,10 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                                        mailbox_surprise_line=mb_surprise_line,
                                        composite_drift=composite_drift,
                                        ocr_excerpt=ocr_excerpt,
-                                       summary_links=all_links)
+                                       pdf_text_excerpt=pdf_text_excerpt,
+                                       attachment_coverage_status=sig.get("attachment_coverage_status") or "",
+                                       summary_links=ordered_summary_links or all_links,
+                                       link_summary=link_summary)
         api_key = classify.api_key_from_env(cfg.llm.key_env)
     # Coverage metadata is separate from all detection and policy inputs.
     # Only real failures/truncations mark inspection incomplete; benign or expected
@@ -865,38 +882,8 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             for k in _verdict_sens
         )
     )
-    # Keep the initial hard comparison in the prompt. Re-evaluate only an
-    # isolated provider collision for full suppression, or a reviewed provider
-    # collision with no other hard hits for soft-review routing to Stage 2.
-    initial_codes = set(sig.get("signal_codes") or ())
-    collision_codes = {"lookalike_domain", "personal_domain_lookalike"}
-    other_hard_hits = [
-        h for h in (sig.get("hard_hits") or ())
-        if not (str(h).startswith("lijken-op-domein ") or str(h).startswith("lookalike van bekend contactdomein "))
-    ]
-    provider_model_ok = _provider_collision_allowed(
-        facts=facts, verdict=verdict, payment=payment, inspection=inspection,
-        body_info=body_info, body_limit=cfg.llm.max_body_chars,
-        links_truncated=(links_truncated or len(all_links) > len(links)),
-    )
-    provider_collision_allowed = bool(
-        initial_codes and initial_codes <= collision_codes
-        and anomaly["floor"] == "safe" and not tactic_matches
-        and provider_model_ok
-    )
-    provider_collision_soft_allowed = bool(
-        provider_collision_allowed
-        or (
-            initial_codes & collision_codes
-            and not other_hard_hits
-            and anomaly["floor"] in ("safe", "review") and not tactic_matches
-            and provider_model_ok
-        )
-    )
     _need_post_verdict_sig = bool(
-        provider_collision_allowed
-        or provider_collision_soft_allowed
-        or (thread_pivot and (
+        (thread_pivot and (
             (thread_pivot.get("partial_cc_drop") and "thread_partial_cc_drop" not in (sig.get("signal_codes") or ()))
             or (thread_pivot.get("dormant_revival") and "thread_dormant_revival" not in (sig.get("signal_codes") or ()))
         ))
@@ -1758,6 +1745,8 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                     ocr_used=bool(attachment_findings.get('ocr_used')),
                     ocr_has_text=bool(ocr_excerpt),
                     ocr_timed_out=bool(attachment_findings.get('ocr_timed_out')),
+                    pdf_has_text=bool(attachment_findings.get('pdf_has_text')),
+                    link_summary=link_summary if link_summary.get('total') else None,
                     source_folder=(done['folder'] if done.get('moved') and done.get('folder') else ''),
                     max_links=cfg.limits.max_links,
                     mailbox_profile=getattr(cfg, "mailbox_profile", None),

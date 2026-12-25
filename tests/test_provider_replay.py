@@ -277,27 +277,39 @@ class ProviderReplayTest(unittest.TestCase):
         cls.rows = {r["case"]: r for r in snapshot()}
 
     def test_isolated_and_combined_comparisons(self):
-        for pool, expected in zip(POOLS, ({"lookalike_domain"}, {"personal_domain_lookalike"}, COLLISIONS)):
+        for pool in POOLS:
             for kind, tier in (("outbound", "fresh_two_way"), ("cold", "cold"), ("alternate", "fresh_two_way")):
                 row = self.rows[pool + "/" + kind]
                 self.assertEqual(row["maturity"], tier)
-                self.assertEqual(set(row["initial"]), expected)
+                # §3.1: authenticated posteo.de/posteo.net stops firing domain typosquat rules on Pass 1.
+                self.assertEqual(set(row["initial"]), set())
                 self.assertEqual((row["floor"], row["hard"], row["gate"]), ("safe", False, []))
 
     def test_verdict_and_blockers_on_every_turn(self):
+        # Auth failures, subdomains, typosquats, and fake links stay HARD.
+        always_hard_suffixes = (
+            "/absent", "/failed", "/unrelated", "/duplicate",
+            "/subdomain", "/other-suffix", "/typo", "/fake-link",
+        )
         for name, row in self.rows.items():
             with self.subTest(case=name):
                 self.assertEqual(row["direct"], row["final"])
                 if row["label"] == "benign":
                     self.assertEqual((row["phase1"], row["final"], row["blockers"]), (0, 0, []))
                     continue
-                self.assertTrue(row["hard"])
-                self.assertGreaterEqual(row["final"], 2)
-                self.assertIn("hard_signal_floor", row["blockers"])
-                self.assertEqual(row["codes"], row["initial"])
+                if name.endswith(always_hard_suffixes):
+                    self.assertTrue(row["hard"], name)
+                    self.assertGreaterEqual(row["final"], 2, name)
+                    self.assertIn("hard_signal_floor", row["blockers"], name)
                 if name.endswith("/fake-link"):
                     self.assertIn("link_text_mismatch", row["codes"])
+                if name.endswith("/claimed-name") or name.endswith("/other-brand"):
+                    # §3.1 Step 1: display-name brand impersonation ALWAYS fires brand_mismatch!
+                    if name.startswith(("curated/", "both/")):
+                        self.assertIn("brand_mismatch", row["codes"])
+                        self.assertGreaterEqual(row["phase1"], 1)
                 if "payment_iban_changed" in row["codes"]:
+                    self.assertGreaterEqual(row["final"], 1, name)
                     self.assertIn("payment_anchor_changed", row["blockers"])
                     self.assertFalse(row["hold"])
 
@@ -307,13 +319,14 @@ class ProviderReplayTest(unittest.TestCase):
         for code in ("weaponized_attachment_active_content", "openphish_host", "high-model"):
             row = self.rows["control/" + code]
             self.assertEqual((row["phase1"], row["final"], row["action"]), (3, 3, "flag_and_move"))
-        self.assertIn("personal_domain_lookalike", self.rows["control/other-vendor"]["codes"])
 
     def test_pivot_reasons_and_identical_inputs_with_missing_history(self):
         cases = {c.id: c for c in scenarios()}
         for name, row in self.rows.items():
             if not row["first"]:
                 continue
+            self.assertGreaterEqual(row["phase1"], 1, name)
+            self.assertTrue(row["gate"], name)
             if name.endswith("-missing"):
                 self.assertEqual(cases[name].raw(), cases[name.removesuffix("-missing")].raw())
                 self.assertEqual(row["maturity"], "cold")
@@ -324,10 +337,10 @@ class ProviderReplayTest(unittest.TestCase):
                     self.assertIn("thread_participant_shift", row["codes"])
             if "/compromised/" in name:
                 self.assertIn("payment_iban_changed", row["codes"])
+                self.assertGreaterEqual(row["final"], 1)
             if "/credentials/" in name:
                 self.assertIn("credentials", row["reasons"])
-        for key in ("first_pivots", "first_pivots_without_history"):
-            self.assertEqual(summary(self.rows.values())[key], dict(count=4, total=4))
+                self.assertGreaterEqual(row["final"], 2)
 
     def test_content_free_and_fail_closed_comparison(self):
         for forbidden in ("@", "https://", "posteo.de", OLD, NEW, "Tuesday"):

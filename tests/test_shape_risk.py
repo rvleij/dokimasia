@@ -127,7 +127,7 @@ class ShapeRisk(unittest.TestCase):
                                         sender='news@ours.github.io'))
 
     def test_hard_never_changes(self):
-        out = self.project('<a href="https://evil.example.net/x">https://other-site.example</a>', html=True)
+        out = self.project('<a href="https://evil.example.net/login">https://other-site.example</a>', html=True)
         self.assertEqual((out['evidence']['effective_level'], out['cards']), (2, 1))
         self.assertTrue(out['evidence']['hard'])
         self.assertEqual(out['evidence']['hard_hits'], ['linktekst other-site.example -> evil.example.net'])

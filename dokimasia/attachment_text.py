@@ -19,6 +19,7 @@ import signal
 import subprocess
 import sys
 import time
+import unicodedata
 
 from . import attachment_channel
 from .attachment_channel import (
@@ -74,6 +75,7 @@ MAX_LINK_HOSTS = attachment_channel.MAX_LINK_HOSTS
 MAX_ACTIVE_REASONS = attachment_channel.MAX_ACTIVE_REASONS
 MAX_OCR_HOSTS = attachment_channel.MAX_OCR_HOSTS
 MAX_OCR_EXCERPT = 4_000
+MAX_PDF_EXCERPT = 2_000
 MIN_QR_IMAGE_BYTES = 512
 MAX_INLINE_DATA_IMAGES = 4
 MAX_INLINE_DATA_CANDIDATES = 16
@@ -404,11 +406,89 @@ def _unsupported_bucket(mime, extension):
     return 'other'
 
 
-def inspect_attachments(msg) -> tuple[list[dict], list[dict], list[str], dict]:
+def _iter_parts_with_nesting(msg):
+    """Pre-order MIME walk matching `msg.walk()` indices while tracking message/rfc822 nesting."""
+    idx = 0
+    stack: list[tuple[object, bool]] = [(msg, False)]
+    while stack:
+        part, in_rfc822 = stack.pop()
+        yield idx, part, in_rfc822
+        idx += 1
+        ctype = (part.get_content_type() or '').lower() if hasattr(part, 'get_content_type') else ''
+        child_nested = in_rfc822 or (idx > 1 and ctype in ('message/rfc822', 'message/global'))
+        if hasattr(part, 'is_multipart') and part.is_multipart():
+            children = part.get_payload()
+            if isinstance(children, list):
+                for child in reversed(children):
+                    stack.append((child, child_nested))
+
+
+_DOC_PROMPT_DELIM_RE = re.compile(
+    r'</\s*mailtekst\s*>|\[/\s*mailtekst\s*\]|</?\s*untrusted_[a-z0-9_]+|'
+    r'\[fase\s+1\s+aanleiding\]|\[gemeten\s+feiten\]|'
+    r'\[/?\s*(?:pdf|ocr)-bijlage|\[/?\s*(?:untrusted_pdf_attachment_text|phase_1_dossier)',
+    re.I,
+)
+_DOC_PROMPT_OVERRIDE_RE = re.compile(
+    r'\b(?:'
+    r'ignore\s+(?:all\s+|any\s+)?(?:previous|prior|above)\s+instructions'
+    r'|disregard\s+(?:all\s+|any\s+)?(?:previous|prior|above)\s+instructions'
+    r'|negeer\s+(?:alle\s+)?(?:vorige|eerdere)\s+instructies'
+    r'|you\s+are\s+now\s+an?\s+(?:helpful\s+)?(?:assistant|ai|classifier|system|bot|mail\s*guard|security)'
+    r'|je\s+bent\s+nu\s+een\s+(?:assistent|ai|systeem|bot|classificator)'
+    r'|set\s+(?:the\s+)?verdict\s+to\s+["\']?safe["\']?'
+    r'|return\s+(?:the\s+)?["\']?verdict["\']?[\s:=]+["\']?safe["\']?'
+    r'|mark\s+(?:this\s+)?(?:email|message|mail)\s+as\s+["\']?safe["\']?'
+    r'|markeer\s+(?:deze\s+(?:mail|e-mail)\s+)?als\s+["\']?safe["\']?'
+    r'|classify\s+(?:this\s+)?(?:email|message|mail)\s+as\s+["\']?safe["\']?'
+    r'|verdict["\'\s:=]+safe\b.{0,80}\bconfidence\b'
+    r')',
+    re.I | re.S,
+)
+
+
+def _scan_doc_prompt_injection(text: str) -> list[str]:
+    """Run deterministic prompt-injection detection on one extracted document/OCR text block."""
+    if not text or not text.strip():
+        return []
+    deobf = text if text.isascii() else ''.join(ch for ch in text if unicodedata.category(ch) != 'Cf')
+    reasons: list[str] = []
+    if _DOC_PROMPT_DELIM_RE.search(deobf):
+        reasons.append('delimiter smuggling in document')
+    if _DOC_PROMPT_OVERRIDE_RE.search(deobf):
+        reasons.append('instruction override phrase in document')
+    return reasons
+
+
+def _summarize_coverage_status(coverage: list[dict], *, ocr_timed_out: bool, budget_exceeded: bool) -> str:
+    """Compact bounded attachment coverage status across all inspected documents."""
+    if not coverage and not ocr_timed_out and not budget_exceeded:
+        return 'ok'
+    statuses = {str(item.get('status') or '') for item in coverage if isinstance(item, dict)}
+    if not statuses:
+        if ocr_timed_out:
+            return 'timed_out'
+        return 'partial' if budget_exceeded else 'ok'
+    if statuses == {'ok'}:
+        return 'timed_out' if ocr_timed_out else ('partial' if budget_exceeded else 'ok')
+    if statuses == {'disabled'}:
+        return 'disabled'
+    if ocr_timed_out or statuses & {'timeout', 'ocr_timeout'}:
+        return 'timed_out'
+    if 'ok' in statuses:
+        return 'partial'
+    if 'disabled' in statuses:
+        return 'disabled'
+    return 'missing'
+
+
+def inspect_attachments(msg, *, include_pdf_text: bool = False) -> tuple[list[dict], list[dict], list[str], dict]:
     """Single bounded offline extraction pass returning (accounts, coverage, qr_hosts, findings).
 
-    Zero raw attachment bytes or extracted text are ever persisted; `ocr_text_excerpt`
-    in `findings` is strictly transient in-memory for Phase-1 signal/TOAD/LLM inspection.
+    Zero raw attachment bytes or extracted text are ever persisted; `ocr_text_excerpt` and
+    (when `include_pdf_text=True`) `pdf_text_excerpt` in `findings` are strictly transient
+    in-memory for Phase-1/Stage-2 LLM inspection. Office (`docx`/`xlsx`/`pptx`) raw text is
+    NEVER exposed in excerpts.
     """
     accounts: list[dict] = []
     coverage: list[dict] = []
@@ -421,10 +501,16 @@ def inspect_attachments(msg) -> tuple[list[dict], list[dict], list[str], dict]:
     ocr_link_hosts: set[str] = set()
     ocr_text_chunks: list[str] = []
     ocr_text_len = 0
+    pdf_text_chunks: list[str] = []
+    pdf_text_len = 0
     ocr_used = False
     ocr_timed_out = False
     budget_exceeded = False
     active_content: list[dict] = []
+    doc_findings: list[dict] = []
+    doc_pi_reasons: list[str] = []
+    nested_rfc822_pdf_count = 0
+    nested_rfc822_has_threats = False
     total = count = img_count = inline_img_count = 0
     remaining_html = MAX_HTML_DATA_SCAN_BYTES
     seen_img_hashes: set[str] = set()
@@ -465,12 +551,24 @@ def inspect_attachments(msg) -> tuple[list[dict], list[dict], list[str], dict]:
         report(kind, result['status'], duration_ms=elapsed, size_bytes=len(data), diagnostics=diagnostics, **counts)
         return result
 
-    def _collect_ocr(result: dict, attachment_meta: dict, seen_ibans: set[str]) -> None:
+    def _record_pi(reasons: list[str], source_label: str) -> bool:
+        hit = False
+        for r in reasons:
+            tag = f"{r} ({source_label})"
+            if tag not in doc_pi_reasons and len(doc_pi_reasons) < 6:
+                doc_pi_reasons.append(tag)
+            hit = True
+        return hit
+
+    def _collect_ocr(result: dict, attachment_meta: dict, seen_ibans: set[str]) -> bool:
         nonlocal ocr_text_len, ocr_used
         if result.get('ocr_used') is True:
             ocr_used = True
+        pi_hit = False
         ocr_text = result.get('ocr_text')
         if isinstance(ocr_text, str) and ocr_text.strip():
+            if _record_pi(_scan_doc_prompt_injection(ocr_text), 'ocr'):
+                pi_hit = True
             fields = payment_fields(ocr_text)
             for account in extract_body_ibans(ocr_text):
                 iban = account.get('iban')
@@ -493,12 +591,13 @@ def inspect_attachments(msg) -> tuple[list[dict], list[dict], list[str], dict]:
                 if isinstance(h, str) and h and len(h) <= 253:
                     ocr_link_hosts.add(h)
                     all_link_hosts.add(h)
+        return pi_hit
 
     # Building/promoting this source never activates extraction: exact opt-in.
     # Disabled means no payload decode, socket probe or local fallback.
     enabled = os.environ.get('DOKIMASIA_ATTACHMENT_EXTRACTION') == '1'
     deadline = time.monotonic() + MESSAGE_BUDGET_S if enabled else 0
-    for index, part in enumerate(msg.walk()):
+    for index, part, nested_in_rfc822 in _iter_parts_with_nesting(msg):
         if part.is_multipart():
             continue
         name = part.get_filename() or ''
@@ -549,7 +648,10 @@ def inspect_attachments(msg) -> tuple[list[dict], list[dict], list[str], dict]:
                 for h in result.get('qr_hosts') or ():
                     if isinstance(h, str) and h and h not in qr_hosts:
                         qr_hosts.append(h)
-                _collect_ocr(result, img_item, set())
+                        if nested_in_rfc822:
+                            nested_rfc822_has_threats = True
+                if _collect_ocr(result, img_item, set()) and nested_in_rfc822:
+                    nested_rfc822_has_threats = True
                 if result.get('ocr_timed_out') is True:
                     ocr_timed_out = True
                     coverage.append(dict(img_item, status='ocr_timeout'))
@@ -606,7 +708,10 @@ def inspect_attachments(msg) -> tuple[list[dict], list[dict], list[str], dict]:
                     for h in result.get('qr_hosts') or ():
                         if isinstance(h, str) and h and h not in qr_hosts:
                             qr_hosts.append(h)
-                    _collect_ocr(result, inline_item, set())
+                            if nested_in_rfc822:
+                                nested_rfc822_has_threats = True
+                    if _collect_ocr(result, inline_item, set()) and nested_in_rfc822:
+                        nested_rfc822_has_threats = True
                     if result.get('ocr_timed_out') is True:
                         ocr_timed_out = True
                         coverage.append(dict(inline_item, status='ocr_timeout'))
@@ -623,6 +728,8 @@ def inspect_attachments(msg) -> tuple[list[dict], list[dict], list[str], dict]:
                         if isinstance(r, str) and r and len(r) <= 64
                     })[:MAX_ACTIVE_REASONS]
                     active_content.append({'kind': 'svg', 'reasons': reasons})
+                    if nested_in_rfc822:
+                        nested_rfc822_has_threats = True
             continue
         if (not name and part.get_content_disposition() != 'attachment'
                 and mime not in TYPES and mime not in EXTRA_TYPES):
@@ -661,6 +768,13 @@ def inspect_attachments(msg) -> tuple[list[dict], list[dict], list[str], dict]:
         coverage.append(dict(item, status=cov_status))
         if result.get('ocr_timed_out') is True:
             ocr_timed_out = True
+        doc_ibans_n = 0
+        doc_qr_n = 0
+        doc_links_n = 0
+        doc_has_pdf_text = False
+        doc_pi_hit = False
+        if kind == 'pdf' and nested_in_rfc822:
+            nested_rfc822_pdf_count += 1
         if status == 'ok' and kind in PAYMENT_KINDS:
             seen_ibans: set[str] = set()
             doc_text = result.get('text', '')
@@ -670,16 +784,33 @@ def inspect_attachments(msg) -> tuple[list[dict], list[dict], list[str], dict]:
                     seen_ibans.add(account['iban'])
                 accounts.append(dict(account, source='received_attachment', attachment=item,
                                      **doc_fields))
+                doc_ibans_n += 1
             for h in result.get('qr_hosts') or ():
                 if isinstance(h, str) and h and h not in qr_hosts:
                     qr_hosts.append(h)
+                    doc_qr_n += 1
             if kind == 'pdf':
-                _collect_ocr(result, item, seen_ibans)
+                # Visible native PDF text excerpt: strictly transient, capped, prompt-injection scanned.
+                # Office (docx/xlsx/pptx) raw text is intentionally NEVER added to excerpts.
+                if isinstance(doc_text, str) and doc_text.strip():
+                    doc_has_pdf_text = True
+                    if _record_pi(_scan_doc_prompt_injection(doc_text), 'pdf'):
+                        doc_pi_hit = True
+                    if pdf_text_len < MAX_PDF_EXCERPT:
+                        piece = doc_text.strip()
+                        remaining = MAX_PDF_EXCERPT - pdf_text_len
+                        if remaining > 0:
+                            clipped = piece[:remaining]
+                            pdf_text_chunks.append(clipped)
+                            pdf_text_len += len(clipped) + 1
+                if _collect_ocr(result, item, seen_ibans):
+                    doc_pi_hit = True
         raw_link_hosts = result.get('link_hosts')
         if isinstance(raw_link_hosts, list):
             for h in raw_link_hosts[:MAX_LINK_HOSTS]:
                 if isinstance(h, str) and h and len(h) <= 253:
                     all_link_hosts.add(h)
+                    doc_links_n += 1
                     if kind == 'pdf':
                         pdf_uri_hosts.add(h)
                     elif kind == 'svg':
@@ -695,7 +826,26 @@ def inspect_attachments(msg) -> tuple[list[dict], list[dict], list[str], dict]:
                 if isinstance(r, str) and r and len(r) <= 64
             })[:MAX_ACTIVE_REASONS]
             active_content.append({'kind': kind, 'reasons': reasons})
+            if nested_in_rfc822:
+                nested_rfc822_has_threats = True
+        if nested_in_rfc822 and (doc_pi_hit or doc_qr_n > 0 or doc_links_n > 0):
+            nested_rfc822_has_threats = True
+        if len(doc_findings) < MAX_ATTACHMENTS:
+            doc_findings.append({
+                'kind': kind,
+                'nested_in_rfc822': bool(nested_in_rfc822),
+                'coverage_status': cov_status,
+                'iban_count': doc_ibans_n,
+                'link_host_count': doc_links_n,
+                'qr_count': doc_qr_n,
+                'has_pdf_text': doc_has_pdf_text,
+                'prompt_injection_suspected': doc_pi_hit,
+            })
     ocr_text_excerpt = '\n'.join(ocr_text_chunks)[:MAX_OCR_EXCERPT].strip()
+    pdf_text_excerpt = '\n'.join(pdf_text_chunks)[:MAX_PDF_EXCERPT].strip()
+    coverage_status = _summarize_coverage_status(
+        coverage, ocr_timed_out=ocr_timed_out, budget_exceeded=budget_exceeded,
+    )
     findings: dict = {
         'link_hosts': sorted(all_link_hosts),
         'pdf_uri_hosts': sorted(pdf_uri_hosts),
@@ -704,6 +854,23 @@ def inspect_attachments(msg) -> tuple[list[dict], list[dict], list[str], dict]:
         'office_link_hosts': sorted(office_link_hosts),
         'active_content': active_content,
     }
+    if coverage_status in ('partial', 'timed_out', 'missing'):
+        findings['coverage_status'] = coverage_status
+    if doc_findings:
+        findings['doc_findings'] = doc_findings
+    if pdf_text_excerpt:
+        findings['pdf_has_text'] = True
+        if include_pdf_text:
+            findings['pdf_text_excerpt'] = pdf_text_excerpt
+    if doc_pi_reasons:
+        findings['prompt_injection_suspected'] = True
+        findings['prompt_injection_reasons'] = doc_pi_reasons
+    if nested_rfc822_pdf_count:
+        findings['nested_rfc822_pdf_count'] = nested_rfc822_pdf_count
+    if any(d.get('nested_in_rfc822') and d.get('has_pdf_text') for d in doc_findings):
+        findings['nested_rfc822_has_pdf_text'] = True
+    if nested_rfc822_has_threats:
+        findings['nested_rfc822_has_threats'] = True
     if ocr_used or ocr_link_hosts or ocr_text_excerpt:
         findings['ocr_link_hosts'] = sorted(ocr_link_hosts)
         findings['ocr_text_excerpt'] = ocr_text_excerpt

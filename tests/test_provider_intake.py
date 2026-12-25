@@ -22,7 +22,7 @@ def opinion(**changes):
 
 
 class ProviderIntakeTests(unittest.TestCase):
-    def process(self, verdict):
+    def process(self, verdict, *, sent=1):
         cfg = replace(config(), brands=BrandsCfg(domains={"PostNL": ("postnl.nl",)}))
         msg = EmailMessage()
         msg["From"] = "Example <person@posteo.de>"
@@ -48,33 +48,44 @@ class ProviderIntakeTests(unittest.TestCase):
         with patch.object(virustotal, "lookup", return_value=[]), \
                 patch.object(conversation, "lookup_identity_context", return_value=ctx), \
                 patch.object(signals, "rule_signals", side_effect=observe):
-            result = run(store, cfg, msg.as_bytes(), history=0, sent=1, verdict=verdict)
+            result = run(store, cfg, msg.as_bytes(), history=0, sent=sent, verdict=verdict)
         return result, passes
 
     def test_outbound_only(self):
         result, passes = self.process(opinion())
-        self.assertEqual(passes, [{"personal_domain_lookalike", "lookalike_domain"}, set()])
+        # §3.1: authenticated posteo.de stops firing domain-typosquat rules on Pass 1.
+        self.assertEqual(passes, [set()])
         self.assertEqual(result["modelcalls"], 1)
         self.assertEqual(result["signals"]["floor"], "safe")
         self.assertEqual((result["signals"]["history_hits"], result["signals"]["sent_to"]), (0, 1))
         self.assertEqual(result["action"], "none")
         self.assertFalse({"FLAG", "REMOVE_FLAG", "COPY"} & {call[0] for call in result["imap"]})
 
-    def test_incomplete_or_contradictory_opinion_preserves_both_comparisons(self):
-        partial = opinion().asks_for.copy()
-        del partial["off_channel"]
-        self.assertTrue(opinion(asks_for=partial).shape_requests_complete)
-        for changes in (dict(asks_for=partial), dict(sender_brand_fit="mismatch"),
-                        dict(asks_for={**partial, "off_channel": True}),
-                        dict(payment_kind="unknown"), dict(sender_brand_fit=None),
-                        dict(payment_kind="routine_invoice"), dict(category="bank"),
-                        dict(bill={"amount": "1.25"}), dict(verdict="review")):
-            with self.subTest(changes=changes):
+    def test_content_and_ai_risks_still_flag_shared_provider_mail(self):
+        # §3.1: stopping domain-typosquat lookalike NEVER excuses content/brand/ask/verdict risks.
+        for changes in (
+            dict(asks_for={**opinion().asks_for, "off_channel": True}),
+            dict(asks_for={**opinion().asks_for, "credentials": True}),
+            dict(asks_for={**opinion().asks_for, "payment": True}),
+            dict(verdict="review"),
+        ):
+            with self.subTest(sent=1, changes=changes):
                 result, passes = self.process(opinion(**changes))
-                self.assertEqual(passes, [{"personal_domain_lookalike", "lookalike_domain"}])
-                self.assertTrue(result["signals"]["hard"])
-                self.assertEqual(result["signals"]["floor"], "suspicious")
-                self.assertIn("FLAG", [call[0] for call in result["imap"]])
+                self.assertEqual(passes, [set()])
+                self.assertTrue(
+                    "FLAG" in [call[0] for call in result["imap"]]
+                    or result["signals"]["floor"] in ("review", "suspicious"),
+                    (changes, result["signals"]["floor"], result["imap"]),
+                )
+
+        # Cold inbound (sent=0) claiming an organization/brand mismatch flags via ai_brand_domain_mismatch.
+        cold_res, cold_passes = self.process(
+            opinion(sender_brand_fit="mismatch", claimed_org="PostNL"),
+            sent=0,
+        )
+        self.assertEqual(cold_passes, [set()])
+        self.assertIn("FLAG", [call[0] for call in cold_res["imap"]])
+        self.assertEqual(cold_res["signals"]["floor"], "review")
 
     def test_boundary_and_coverage(self):
         inputs = dict(facts={"from_domain": "posteo.de"}, verdict=opinion(confidence=.85),

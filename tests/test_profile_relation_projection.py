@@ -122,7 +122,7 @@ class RelationPg(pg.ProfileFixture, unittest.TestCase):
     def test_hard_hit_and_notices_survive_with_and_without_relation(self):
         self.seed_old()
         def hard(uid, sender=SENDER):
-            return message(uid, '<a href="https://evil.example.net/x">https://other-site.example</a>', html=True, sender=sender)
+            return message(uid, '<a href="https://evil.example.net/login">https://other-site.example</a>', html=True, sender=sender)
         action, box, ev, prompt = self.intake(1, hard(1), reader=self.reader)
         control, _, before, _ = self.intake(2, hard(2), reader=None)
         self.assertTrue(ev['hard_hits'])

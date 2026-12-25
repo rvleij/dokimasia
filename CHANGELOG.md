@@ -6,6 +6,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Sta
 
 ---
 
+## [2026.12.21] — Smarter Detection, Fewer False Alarms & Reliable Quarantine Actions
+
+[Release notes](docs/releases/v2026.12.21.md) · [Upgrade guide](docs/updating.md)
+
+Standard in-place upgrade from `v2026.12.20` / `v2026.12.20.1` (Docker Compose >= 2.24.0; includes migration `032` for durable quarantine flag/label marking with PostgreSQL 17 mailbox isolation). Includes 5 pull requests (linked in the release notes).
+
+### Detection & Accuracy
+
+- **Transient native PDF text for AI review:** Regular text from PDF attachments is now passed transiently to the AI reviewer during analysis (`[llm].share_pdf_text = true` by default) without being stored in PostgreSQL or logs, closing the blind spot on text-only scam PDFs while stripping hidden prompt-injection attempts as a hard warning.
+- **Scams inside bounce messages & newsletter-stuffed lures:** Delivery failure notifications carrying a phishing message or scam PDF inside the returned mail are now checked against your Sent folder and assessed on the attached content; link summaries preserve link order and separate quoted replies/footers; unauthenticated opening-link splits raise a review cue; both AI stages share consistent 4-level threat definitions; and authenticated model-only suspicion requires independent confirmation before moving to quarantine.
+- **Fewer false alarms on everyday mail:** Authenticated mail from shared consumer email providers (such as Posteo) no longer triggers repeated domain-typosquat collisions while keeping all impersonation, link, attachment, and AI checks active; short 2-letter domains no longer collide with normal domains; non-lure authenticated lookalikes and single-tracker bulk newsletter partner links (plus same-brand cross-TLD links) route to soft review with corroborated Stage-2 clearance (re-hardening automatically on credential/payment/off-channel asks); payment emails with >300-character tracking links reconstruct full links transiently in memory without staying stuck as incomplete inspection; and multi-IBAN invoices show a clear explanation while keeping automatic account learning off.
+
+### Reliability & Security
+
+- **Reliable quarantine actions & durable labels (`032`):** Phishing emails with broken `Message-ID` or `From` headers can no longer evade quarantine or flags (using UIDVALIDITY + UID + message hash safely outside sender history), and every quarantined message reliably receives a red flag and `Dokimasia-Phishing` label via an RLS-isolated durable retry queue.
+- **Outage-safe lookups, DMARC recovery & pivot protection:** Temporary RDAP and Certificate Transparency outages are separated from real "not found" results and retried after 20 minutes while keeping fresh observed DNS records; valid `DMARC=pass` headers survive display-only `From` defects; multi-part public suffixes (such as `.com.ar`, `.com.np`, and `myfritz.net`) are parsed accurately; and any Stage-2 conversation-pivot flag holds the message for human review across all clearance paths.
+
 ## [2026.12.20.1] — Socketless & IMAP-Free Operator Integrity
 
 [Release notes](docs/releases/v2026.12.20.1.md) · [Attested Operator Flow](docs/deployment-integrity-operations.md#schema-2-socketless--imap-free-operator_integrity-v202612201) · [Hardening & Isolation Guide](docs/hardening-isolation.md)

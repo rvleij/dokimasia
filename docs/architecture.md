@@ -95,12 +95,12 @@ On startup, Dokimasia anchors at the inbox tip so new mail is screened in under 
 
 1. **Authenticated self-mail skip:** `[skip_review].addresses` bypasses review only when your receiving server stamped `smtp.auth=`.
 2. **Four signal tiers:**
-   - **Hard safety invariants (non-lowerable):** Failed brand auth, own-address spoofing, threat-feed hits, active attachment payloads, prompt injection/bidi overrides, punycode/high-confidence lookalikes, conflicting link text, changed/revoked IBANs.
-   - **Soft warnings (require Stage 2 to clear):** Display-name/domain collisions, isolated cousin domains, opaque first-party click wrappers, `foreign_brand_dkim_fail`, `url_userinfo`, `url_ip_host`, `mixed_script_display`, first-time payment IBANs, unverified sensitive asks, Stage-1 model-only suspicions.
+   - **Hard safety invariants (non-lowerable):** Failed brand auth, own-address spoofing, threat-feed hits, active attachment payloads, prompt injection/bidi overrides (body, HTML, OCR, or PDF), punycode/visual/lure/unauthenticated lookalikes, conflicting link text, changed/revoked IBANs.
+   - **Soft warnings (require Stage 2 to clear):** Display-name/domain `brand_mismatch` (evaluated independently of lookalike rules, including on shared consumer mailbox providers whose domain-typosquat noise is suppressed when authenticated), non-visual `DMARC=pass` distance-1/2 or non-lure `<brand>-<word>` cousin domains (`lookalike_domain_soft`, re-hardened if risky asks appear), `DMARC=pass` bulk single-tracker or same-SLD TLD `opaque_click_wrapper`, unauthenticated `lead_link_content_split`, `foreign_brand_dkim_fail`, `url_userinfo`, `url_ip_host`, `mixed_script_display`, first-time payment IBANs, unverified sensitive asks, Stage-1 model-only suspicions.
    - **Observations triggering quiet investigation (`hold_phase1`):** Subtle style/infra shifts, thread participant/topic pivots, buried flood alerts, ambiguous first-time invoices.
-   - **Advisory context:** Ordinary hidden formatting, non-lookalike OCR/PDF links from established contacts, `registered_no_age` vs `not_found`, advisory BIMI TXT posture, local-part role context.
+   - **Advisory context:** Ordinary hidden formatting, non-lookalike OCR/PDF links from established contacts, `registered_no_age` / `unsupported_tld` vs `not_found`, advisory BIMI TXT posture, local-part role context.
 3. **Behavioral baselines & `[mailbox_profile]`:** Tracks per-mailbox contact maturity (180-day `Sent` reciprocity), 90-day decaying sender/org norms, thread state, email-bombing floods, and optional presets (`strict_personal`, `balanced`, `business_ap`, `inbound_support`). Baselines stay read-only until a message finishes cleanly or is human-approved.
-4. **Optional offline attachment/OCR sandbox:** Inspects PDFs, QR codes, images via offline Tesseract OCR (`eng`/`nld`/`deu`), SVGs, `.ics`, and Office XML without storing raw OCR text or bytes.
+4. **Optional offline attachment/OCR sandbox:** Inspects PDFs, QR codes, images via offline Tesseract OCR (`eng`/`nld`/`deu`), SVGs, `.ics`, and Office XML without storing raw PDF/OCR text or bytes. Visible native PDF text excerpts are shared transiently with `[llm]`/`[investigator_llm]` by default (`[llm].share_pdf_text = true`, opt-out supported; Office raw text is never shared).
 5. **Fast AI triage (`[llm]`):** Runs one schema-validated call (localized in `en`, `nl`, or `de`). Clear threats receive immediate protection; uncertain cases hold quietly for Stage 2.
 
 ### Stage 2: Unified Background Investigator
@@ -109,18 +109,18 @@ Dokimasia runs **one unified background Investigator** (`[investigator_llm]`, in
 
 - **Mailbox context (4):** thread history, sender history, colleague/org history, and bounded full-body search across `INBOX`, `Archive`, and `Sent` (delimiters randomized per run; `Trash`/`Junk` skipped).
 - **Baselines, payments & tactic memory (2):** contact/org/mailbox norms + opaque IBAN handles (`iban_1`) and `search_tactic_memory` (remote embeddings run only before private reads; offline local matching thereafter).
-- **Passive domain posture (1):** cached RDAP (`registered_no_age` vs `not_found`), DNS/CNAME/BIMI TXT (never fetches `l=`/`a=`), CT logs, optional VirusTotal.
+- **Passive domain posture (1):** cached RDAP (`registered_no_age` / `unsupported_tld` vs `not_found`, short 20-minute retry TTL on transient 5xx outages), DNS/CNAME/BIMI TXT (never fetches `l=`/`a=`), CT logs (20-minute retry TTL on transient `crt.sh` 5xx while preserving cached DNS posture), optional VirusTotal. Outages never relax domain-age clearance gates.
 - **Opt-in web verification (2):** PII-stripped search queries (`query_web_entity`) and IP-pinned official-site HTTPS IBAN verification (`verify_sender_website_iban`, `dmarc=pass` only; never follows email links).
 - **Opt-in A2A agents (1):** advisory JSON-RPC 2.0 queries per mailbox ([`docs/a2a-agents.md`](a2a-agents.md)).
 
 **Universal Safety Seatbelt & Delayed Clear:**
-- Hard invariants, Stage-1 phishing verdicts, young domains, threat-intel hits, confirmed spam, incomplete inspections, changed/revoked IBANs, and three compound risk vetoes (webmail reply redirect + sensitive ask, off-channel move + sensitive ask, unauthenticated payment demand) can **never** be lowered.
-- Quiet clearing requires `safe` at `>= 0.85` confidence plus affirmative read-only tool grounding. Upgrades (`>= 0.75` confidence) apply owned inbox flags or unread `AI Quarantine` moves when independently supported. Before any delayed clear removes an earlier warning, Dokimasia re-verifies mailbox, UID/identity, and flag ownership so newer human decisions or stronger warnings are never overwritten.
+- Hard invariants, Stage-1 phishing verdicts, `pivot_detected=true`, young domains, threat-intel hits, confirmed spam, incomplete inspections (with verified transient full-URL reconstruction allowed strictly for `payment_link_text_clipped`), changed/revoked IBANs, and three compound risk vetoes (webmail reply redirect + sensitive ask, off-channel move + sensitive ask, unauthenticated payment demand) can **never** be lowered.
+- Quiet clearing requires `safe` at `>= 0.85` confidence plus affirmative read-only tool grounding. Upgrades (`>= 0.75` confidence) apply owned inbox flags or unread `AI Quarantine` moves when independently supported (capping uncorroborated model-only `DMARC=pass` Stage-1 `suspicious` at red inbox flag, and allowing explicit `dsn_encapsulated_phishing` quarantine lift only when live read-only `Sent` reconciliation confirms `searched_no_match`). Before any delayed clear removes an earlier warning, Dokimasia re-verifies mailbox, UID/identity, and flag ownership so newer human decisions or stronger warnings are never overwritten.
 
 ### Smart IBAN Lifecycle
 
 Four states: `unknown`, `observed`, `verified`, `revoked`:
-- **Passive/footer IBANs** (no payment request, complete inspection) stay quiet.
+- **Passive/footer IBANs** (no payment request, complete inspection) stay quiet. Repeated copies of one IBAN on the same invoice stay clean; multiple distinct IBANs are marked `multi_iban_ambiguous` (`uncertain=true`) and never auto-observed.
 - **First-time logical invoices** clear quietly as `observed` under strict `dkim=pass` + `dmarc=pass` (or local submission), non-young domain, zero risk signals, and positive corroboration (`strict_personal` requires prior outbound correspondence or website proof). Repeat matches stay `observed` (never self-promote) and show one-click *Verify* / *Revoke* controls in the portal.
 - **Manual portal anchoring** (`review_valid_anchor`) accepts `dmarc=pass` or aligned `dkim=pass` with `dmarc != fail`.
 - **Changed or `revoked` IBANs** always stay locked for human review.

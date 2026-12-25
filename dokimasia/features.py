@@ -692,12 +692,98 @@ def _trusted_stamp(msg: EmailMessage, authserv_id: str) -> tuple[str, str, bool]
     return status, first, False
 
 
-def _single_from(msg: EmailMessage) -> str:
+_BENIGN_FROM_DISPLAY_DEFECTS = frozenset({
+    "encoded word inside quoted string",
+    "missing trailing whitespace after encoded-word",
+    "missing leading whitespace before encoded-word",
+    "period in 'phrase'",
+})
+
+_STRICT_ASCII_ADDR_RE = re.compile(
+    r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+\.(?:[A-Za-z]{2,}|xn--[A-Za-z0-9-]{2,})$"
+)
+
+
+def _single_from(msg: EmailMessage, *, allow_display_defects: bool = False) -> str:
+    """Return one unambiguous From addr-spec, rejecting groups, multi-address, and syntax defects.
+
+    When `allow_display_defects=True` (used solely alongside an explicit matching edge
+    `header.from` for DMARC/DKIM alignment), tolerate only Python's known cosmetic
+    display-name phrase defects (quoted RFC 2047 encoded-word or unquoted dot in phrase)
+    provided both stdlib parsers agree on one valid ASCII addr-spec and no group syntax exists.
+    """
+    from .public_suffix import ascii_host
+
     fields = msg.get_all("From", [])
-    if len(fields) != 1 or getattr(fields[0], "defects", ()):
+    if len(fields) != 1:
         return ""
-    pairs = _addr_list(str(fields[0]))
-    return pairs[0][1] if len(pairs) == 1 and "@" in pairs[0][1] else ""
+    header = fields[0]
+    defects = tuple(getattr(header, "defects", ()) or ())
+    if defects:
+        if not allow_display_defects:
+            return ""
+        if not all(str(d).strip() in _BENIGN_FROM_DISPLAY_DEFECTS for d in defects):
+            return ""
+    groups = getattr(header, "groups", ()) or ()
+    if groups and (len(groups) != 1 or groups[0].display_name is not None):
+        return ""
+    addresses = getattr(header, "addresses", ()) or ()
+    if len(addresses) != 1:
+        return ""
+    addr_obj = addresses[0]
+    if not addr_obj.username or not addr_obj.domain:
+        return ""
+    raw_spec = str(addr_obj.addr_spec or "").strip().lower()
+    if not raw_spec or raw_spec.count("@") != 1:
+        return ""
+    local_part, dom_part = raw_spec.split("@", 1)
+    norm_dom = ascii_host(dom_part)
+    if not local_part or not norm_dom:
+        return ""
+    norm_spec = f"{local_part}@{norm_dom}"
+    if allow_display_defects:
+        if not raw_spec.isascii() or not _STRICT_ASCII_ADDR_RE.fullmatch(norm_spec):
+            return ""
+    elif not _STRICT_ASCII_ADDR_RE.fullmatch(norm_spec):
+        # Allow UTF-8 local/IDN on strict zero-defect headers if local has no whitespace/controls.
+        if any(ch.isspace() or ord(ch) < 32 for ch in local_part) or not re.fullmatch(
+            r"[A-Za-z0-9.-]+\.(?:[A-Za-z]{2,}|xn--[A-Za-z0-9-]{2,})", norm_dom
+        ):
+            return ""
+    pairs = _addr_list(str(header))
+    if len(pairs) != 1:
+        return ""
+    pair_addr = pairs[0][1]
+    if pair_addr.count("@") != 1:
+        return ""
+    p_local, p_dom = pair_addr.split("@", 1)
+    if f"{p_local}@{ascii_host(p_dom)}" != norm_spec:
+        return ""
+    return norm_spec
+
+
+def _same_aligned_domain(from_domain: str, other_domain: str) -> bool:
+    """Compare two validated domains for DMARC/DKIM alignment using Mozilla PSL with private suffixes.
+
+    Private-suffix tenants (e.g. a.myfritz.net vs b.myfritz.net) never align with each other or
+    with the apex. An exact match at a validated private-suffix apex itself (myfritz.net ==
+    myfritz.net) aligns only when both hosts are identical valid public domains.
+    """
+    from .public_suffix import ascii_host, registrable_domain as psl_domain
+
+    f_host = ascii_host(from_domain)
+    o_host = ascii_host(other_domain)
+    if not f_host or not o_host:
+        return False
+    sender = psl_domain(f_host, include_private=True)
+    target = psl_domain(o_host, include_private=True)
+    if sender and target:
+        return sender == target
+    # Exact match at a confirmed private-suffix apex (e.g. myfritz.net == myfritz.net)
+    # where include_private=True returns None for both because the host itself is a private suffix.
+    if sender is None and target is None and f_host == o_host:
+        return bool(psl_domain(f_host, include_private=False, require_known_suffix=True) == f_host)
+    return False
 
 
 def independent_reply_redirect(msg: EmailMessage) -> bool:
@@ -734,10 +820,7 @@ def _aligned_dmarc(from_addr: str, clause: ArClause, *, require_header_from: boo
         return False
     if is_apple_private_relay(from_domain):
         return domain in (APPLE_PRIVATE_RELAY_DOMAIN, "appleid.com")
-    # Include private suffixes so unrelated tenants can't share an alignment.
-    from .public_suffix import registrable_domain as psl_domain
-    sender = psl_domain(from_domain)
-    return bool(sender and sender == psl_domain(domain))
+    return _same_aligned_domain(from_domain, domain)
 
 
 def _aligned_dkim_clause(from_addr: str, clause: ArClause) -> bool:
@@ -765,10 +848,7 @@ def _aligned_dkim_clause(from_addr: str, clause: ArClause) -> bool:
         return False
     if is_apple_private_relay(from_domain):
         return dom in (APPLE_PRIVATE_RELAY_DOMAIN, "appleid.com")
-    # Include private suffixes so unrelated multi-tenant subdomains cannot spoof alignment.
-    from .public_suffix import registrable_domain as psl_domain
-    sender = psl_domain(from_domain)
-    return bool(sender and sender == psl_domain(dom))
+    return _same_aligned_domain(from_domain, dom)
 
 
 _DKIM_DOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$")
@@ -803,17 +883,25 @@ class AuthResults:
     dkim_passes: tuple[ArClause, ...]
     dkim_aligned: bool = False
     dkim_fails: tuple[str, ...] = ()
+    dmarc_reason: str = "absent"
 
 
 def trusted_auth_results(msg: EmailMessage, authserv_id: str, *, require_header_from=False) -> AuthResults:
     """Use one edge stamp for all methods. Preserve DKIM signature prefix case."""
     stamp, body, duplicate = _trusted_stamp(msg, authserv_id)
-    from_addr = _single_from(msg)
+    strict_from = _single_from(msg, allow_display_defects=False)
+    relaxed_from = strict_from or _single_from(msg, allow_display_defects=True)
+    # Display-only defect recovery requires an explicit matching header.from; strict_from stays
+    # mandatory for smtp.auth / self-mail submission and when header.from is omitted.
+    from_addr = strict_from
     results = {}
     repeated = set()
     dkim_passes: list[ArClause] = []
     dkim_fails: list[str] = []
     submissions: list[ArClause] = []
+    dmarc_seen = False
+    dmarc_reason = "absent"
+
     for clause in parse_ar_clauses(body):
         if clause.standalone_smtp_auth:
             submissions.append(clause)
@@ -832,37 +920,72 @@ def trusted_auth_results(msg: EmailMessage, authserv_id: str, *, require_header_
             if fail_dom and fail_dom not in dkim_fails:
                 dkim_fails.append(fail_dom)
         if method == "dmarc":
+            dmarc_seen = True
             if value == "fail":
                 results["dmarc"] = "fail"
-            elif value == "pass" and results["dmarc"] == "pass" and (
-                    clause.truncated or not _aligned_dmarc(
-                        from_addr, clause, require_header_from=require_header_from)):
-                results["dmarc"] = "none"
+                dmarc_reason = "fail"
+            elif value == "pass" and results["dmarc"] == "pass":
+                if clause.truncated:
+                    results["dmarc"] = "none"
+                    dmarc_reason = "malformed"
+                elif strict_from and _aligned_dmarc(
+                    strict_from, clause, require_header_from=require_header_from
+                ):
+                    dmarc_reason = "pass"
+                elif (
+                    not strict_from
+                    and relaxed_from
+                    and _aligned_dmarc(relaxed_from, clause, require_header_from=True)
+                ):
+                    from_addr = relaxed_from
+                    dmarc_reason = "pass"
+                else:
+                    results["dmarc"] = "none"
+                    dmarc_reason = "alignment_rejected" if relaxed_from else "malformed"
+            elif value == "none" and results["dmarc"] == "none" and dmarc_reason == "absent":
+                dmarc_reason = "explicit_none"
+            elif value in ("temperror", "permerror") and dmarc_reason == "absent":
+                dmarc_reason = "unavailable"
+            elif dmarc_reason == "absent":
+                dmarc_reason = "malformed"
         if method == "auth" and value == "pass":
             submissions.append(clause)
 
-    # Don't allow a conflicting second result to establish provenance.
-    if "dmarc" in repeated and results["dmarc"] == "pass":
+    # Don't allow a conflicting second result or duplicate/unmatched stamp to establish provenance.
+    if duplicate or stamp in ("unmatched", "invalid"):
+        dmarc_reason = "unavailable"
+    elif "dmarc" in repeated and results["dmarc"] == "pass":
         results["dmarc"] = "none"
+        dmarc_reason = "malformed"
+    elif stamp == "matched" and not dmarc_seen:
+        dmarc_reason = "absent"
+
     submitted_as = ""
-    if (from_addr and len(submissions) == 1 and not submissions[0].truncated
+    # Authenticated self-mail / local submission strictly requires defect-free strict_from.
+    if (strict_from and len(submissions) == 1 and not submissions[0].truncated
             and "auth" not in repeated and results.get("auth", "pass") == "pass"):
         identities = submissions[0].values("smtp.auth")
         if len(identities) == 1:
             clean_id = _clean_ar_token(identities[0]).lower()
             if clean_id and clean_id.count("@") == 1 and re.fullmatch(r"[^@\s]+@[^@\s]+", clean_id):
                 submitted_as = clean_id
+    dkim_align_addr = strict_from or (
+        relaxed_from
+        if (stamp == "matched" and not duplicate and relaxed_from)
+        else ""
+    )
     dkim_aligned = bool(
         stamp == "matched"
         and not duplicate
         and results.get("dkim") == "pass"
-        and from_addr
-        and any(_aligned_dkim_clause(from_addr, clause) for clause in dkim_passes)
+        and dkim_align_addr
+        and any(_aligned_dkim_clause(dkim_align_addr, clause) for clause in dkim_passes)
     )
     trusted_fails = tuple(dkim_fails) if (stamp == "matched" and not duplicate) else ()
     return AuthResults(stamp, duplicate, bool(repeated & {"spf", "dkim", "dmarc"}),
                        from_addr, submitted_as, results.get("spf", "none"), results.get("dkim", "none"),
-                       results.get("dmarc", "none"), tuple(dkim_passes), dkim_aligned, trusted_fails)
+                       results.get("dmarc", "none"), tuple(dkim_passes), dkim_aligned, trusted_fails,
+                       dmarc_reason)
 
 
 _DKIM_DATED_RE = re.compile(r"(?:^|[^0-9])20[0-3][0-9](?:[-_]?(?:0[1-9]|1[0-2])(?:[-_]?(?:0[1-9]|[12][0-9]|3[01]))?)?(?:$|[^0-9])")
@@ -1016,13 +1139,55 @@ def parse_message(raw: bytes) -> EmailMessage:
 
 
 def registrable_domain(host: str) -> str:
-    host = (host or "").strip(".").lower()
+    """Resolve registrable domain using bundled Mozilla PSL (ICANN section) with safe fallback.
+
+    Fixes multi-label country suffixes (e.g. .com.ar, .com.np, .co.id) without altering
+    legacy private-suffix storage keys; use `tenant_registrable_domain()` when tenant
+    isolation across private suffixes (e.g. pages.dev, myfritz.net) is required.
+    """
+    host = (host or "").strip().strip(".").lower()
     if not host or host.replace(".", "").isdigit():
         return host
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+        return host
+    except ValueError:
+        pass
+    from .public_suffix import registrable_domain as psl_domain
+    icann = psl_domain(host, include_private=False, require_known_suffix=True)
+    if icann:
+        return icann
     parts = host.split(".")
     if len(parts) >= 3 and ".".join(parts[-2:]) in MULTI_SUFFIX:
         return ".".join(parts[-3:])
     return ".".join(parts[-2:])
+
+
+def tenant_registrable_domain(host: str) -> str:
+    """Resolve tenant domain using Mozilla PSL including private suffixes.
+
+    Keeps sibling tenants separate (e.g. a.myfritz.net != b.myfritz.net, a.pages.dev != b.pages.dev),
+    resolves exact private-suffix apexes to themselves (myfritz.net -> myfritz.net), and falls back
+    cleanly for IP literals or unknown local suffixes.
+    """
+    clean = (host or "").strip().strip(".").lower()
+    if not clean or clean.replace(".", "").isdigit():
+        return clean
+    try:
+        ipaddress.ip_address(clean.strip("[]"))
+        return clean
+    except ValueError:
+        pass
+    from .public_suffix import ascii_host, registrable_domain as psl_domain
+    norm = ascii_host(clean)
+    if norm:
+        priv = psl_domain(norm, include_private=True, require_known_suffix=True)
+        if priv:
+            return priv
+        # Exact private-suffix apex (e.g. myfritz.net): keep apex distinct from subdomains.
+        if psl_domain(norm, include_private=False, require_known_suffix=True) == norm:
+            return norm
+    return registrable_domain(clean)
 
 
 def _addr_list(value: str) -> list[tuple[str, str]]:
@@ -1248,6 +1413,11 @@ def auth_summary(msg: EmailMessage, authserv_id: str, own_domain: str = "") -> d
     if edge.stamp == "absent" and _in_domain(edge.from_addr, own) and not has_external_hop(msg):
         out["local_mta_injected"] = True
     return out
+
+
+def dmarc_reason(msg: EmailMessage, authserv_id: str) -> str:
+    """Return bounded DMARC reason code (pass, fail, explicit_none, absent, alignment_rejected, malformed, unavailable)."""
+    return trusted_auth_results(msg, authserv_id).dmarc_reason
 
 
 def rspamd_evidence(msg: EmailMessage) -> dict:
@@ -1906,8 +2076,163 @@ def encapsulated_messages(
     return out
 
 
+_NEUTRAL_DSN_HELP_DOMAINS = frozenset({
+    "rfc-editor.org",
+    "ietf.org",
+    "iana.org",
+})
+_NEUTRAL_DSN_HELP_SUBDOMAIN_PREFIXES = (
+    "support.",
+    "help.",
+    "postmaster.",
+    "docs.",
+    "kb.",
+    "faq.",
+    "abuse.",
+    "status.",
+)
+_DSN_REDIRECT_PATH_TOKENS = (
+    "/url",
+    "/redirect",
+    "/redir",
+    "/out/",
+    "/go/",
+    "/click",
+    "/track",
+    "/l/",
+)
+_DSN_REDIRECT_QUERY_KEYS = frozenset({
+    "url", "u", "q", "target", "dest", "destination", "redirect",
+    "redir", "next", "return", "returnurl", "continue", "to", "goto", "link",
+})
+
+
+def _is_ip_literal(host: str) -> bool:
+    try:
+        ipaddress.ip_address((host or "").strip("[]"))
+        return True
+    except ValueError:
+        return False
+
+
+def is_neutral_dsn_help_link(
+    href: str,
+    bounce_from_domain: str = "",
+    *,
+    bounce_authenticated: bool = False,
+) -> bool:
+    """True when an outer DSN notice link is strictly an informational help/postmaster URL.
+
+    Rejects non-HTTP(S) schemes, userinfo, redirect paths/queries, bare apex URLs,
+    unauthenticated From: self-whitelisting, IP literals, shorteners, SaaS hosts, and
+    sensitive login/payment paths.
+    """
+    from urllib.parse import parse_qsl
+    from .brand_domains import VERIFIED
+
+    raw = str(href or "").strip()
+    if not raw:
+        return False
+    parsed = safe_urlparse(raw)
+    host = safe_url_hostname(raw)
+    if not host or parsed is None:
+        return False
+    if (parsed.scheme or "").lower() not in ("http", "https"):
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if _is_ip_literal(host) or _is_user_hosted_or_saas(host):
+        return False
+    path_l = (parsed.path or "").lower()
+    query_l = (parsed.query or "").lower()
+    if any(tok in path_l or tok in query_l for tok in _SENSITIVE_PATH_TOKENS):
+        return False
+    if any(path_l == tok or path_l.startswith(tok + "/") or tok in path_l for tok in _DSN_REDIRECT_PATH_TOKENS):
+        return False
+    if "http://" in query_l or "https://" in query_l or "//" in query_l:
+        return False
+    for qk, qv in parse_qsl(parsed.query or "", keep_blank_values=True):
+        if qk.strip().lower() in _DSN_REDIRECT_QUERY_KEYS:
+            return False
+        qv_l = (qv or "").strip().lower()
+        if "http://" in qv_l or "https://" in qv_l or qv_l.startswith("//"):
+            return False
+    link_reg = tenant_registrable_domain(host)
+    if not link_reg or link_reg in SHORTENERS:
+        return False
+    if link_reg in _NEUTRAL_DSN_HELP_DOMAINS:
+        return True
+    # Provider-matched help links require authenticated bounce alignment AND an explicit
+    # help/postmaster subdomain (never bare apex host == link_reg, never unauthenticated From:).
+    if not bounce_authenticated:
+        return False
+    if host == link_reg or not host.startswith(_NEUTRAL_DSN_HELP_SUBDOMAIN_PREFIXES):
+        return False
+    bounce_reg = tenant_registrable_domain((bounce_from_domain or "").strip().lower().rstrip("."))
+    if not bounce_reg:
+        return False
+    if link_reg == bounce_reg:
+        return True
+    _bounce_alias = {
+        "googlemail.com": "google.com",
+        "gmail.com": "google.com",
+        "outlook.com": "microsoft.com",
+        "office365.com": "microsoft.com",
+    }
+    if _bounce_alias.get(bounce_reg) == link_reg:
+        return True
+    for doms in VERIFIED.values():
+        norm = {tenant_registrable_domain(str(d).lower()) for d in doms if d}
+        if bounce_reg in norm and link_reg in norm:
+            return True
+    return False
+
+
+def _parse_delivery_status_part(part: EmailMessage) -> dict:
+    """Extract non-PII RFC 3464 status metadata and recipient addresses from message/delivery-status."""
+    raw_text = ""
+    try:
+        payload = part.get_payload()
+        if isinstance(payload, list):
+            chunks = []
+            for sub in payload[:4]:
+                try:
+                    chunks.append(sub.as_string())
+                except Exception:
+                    pass
+            raw_text = "\n\n".join(chunks)
+        else:
+            raw_text = _decode_text_part(part)
+    except Exception:
+        raw_text = ""
+    action = ""
+    status = ""
+    recipients: list[str] = []
+    for line in (raw_text or "").splitlines()[:120]:
+        if ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        kl = k.strip().lower()
+        val = v.strip()
+        if kl == "action" and not action:
+            action = val.lower()[:32]
+        elif kl == "status" and not status:
+            m_st = re.search(r"\b([245]\.\d{1,3}\.\d{1,3})\b", val)
+            if m_st:
+                status = m_st.group(1)
+        elif kl in ("final-recipient", "original-recipient") and len(recipients) < 8:
+            addr_part = val.split(";", 1)[-1].strip().lower()
+            if "@" in addr_part and addr_part not in recipients:
+                recipients.append(addr_part[:200])
+    return {
+        "delivery_action": action,
+        "delivery_status": status,
+        "recipients": recipients,
+    }
+
+
 def dsn_report_info(msg: EmailMessage) -> dict:
-    """Strictly structural RFC 3464 Delivery Status Notification check.
+    """Strictly structural RFC 3464 Delivery Status Notification check with part attribution.
 
     Never trusts display names like 'Mail Delivery Subsystem' or subject prose alone.
     Requires outer multipart/report with report-type=delivery-status, a direct
@@ -1919,6 +2244,12 @@ def dsn_report_info(msg: EmailMessage) -> dict:
     is_report = ctype == "multipart/report" and report_type == "delivery-status"
     has_delivery_status = False
     has_encapsulated_orig = False
+    has_full_encapsulated = False
+    headers_only_encapsulated = False
+    encapsulated_message_id = ""
+    encapsulated_recipients: list[str] = []
+    delivery_action = ""
+    delivery_status = ""
     if is_report and msg.is_multipart():
         for child in msg.get_payload() or ():
             if not hasattr(child, "get_content_type"):
@@ -1926,8 +2257,31 @@ def dsn_report_info(msg: EmailMessage) -> dict:
             cc = (child.get_content_type() or "").lower()
             if cc == "message/delivery-status":
                 has_delivery_status = True
+                ds = _parse_delivery_status_part(child)
+                if not delivery_action:
+                    delivery_action = ds["delivery_action"]
+                if not delivery_status:
+                    delivery_status = ds["delivery_status"]
+                for r in ds["recipients"]:
+                    if r not in encapsulated_recipients and len(encapsulated_recipients) < 8:
+                        encapsulated_recipients.append(r)
             elif cc in _ENCAPSULATED_MSG_TYPES or cc == "text/rfc822-headers":
                 has_encapsulated_orig = True
+                if cc in _ENCAPSULATED_MSG_TYPES:
+                    has_full_encapsulated = True
+                elif not has_full_encapsulated:
+                    headers_only_encapsulated = True
+                for inner in _unwrap_encapsulated_messages(child)[:1]:
+                    if not encapsulated_message_id:
+                        enc_mid = str(inner.get("Message-ID") or "").strip()
+                        if enc_mid and len(enc_mid) <= 320:
+                            encapsulated_message_id = enc_mid
+                    for hdr in ("To", "Cc"):
+                        for _, addr in _addr_list(str(inner.get(hdr) or "")):
+                            if addr and addr not in encapsulated_recipients and len(encapsulated_recipients) < 8:
+                                encapsulated_recipients.append(addr)
+    if has_full_encapsulated:
+        headers_only_encapsulated = False
     rp_raw = msg.get("Return-Path")
     rp = str(rp_raw or "").strip()
     null_return_path = rp_raw is not None and rp in ("<>", "")
@@ -1938,6 +2292,12 @@ def dsn_report_info(msg: EmailMessage) -> dict:
         "is_dsn": is_dsn,
         "has_delivery_status": has_delivery_status,
         "has_encapsulated_orig": has_encapsulated_orig,
+        "has_full_encapsulated": has_full_encapsulated,
+        "headers_only_encapsulated": headers_only_encapsulated,
+        "encapsulated_message_id": encapsulated_message_id,
+        "encapsulated_recipients": encapsulated_recipients,
+        "delivery_action": delivery_action,
+        "delivery_status": delivery_status,
         "null_return_path": null_return_path,
         "auto_generated": auto_generated,
     }
@@ -2210,11 +2570,14 @@ class _AnchorLinkParser(HTMLParser):
 
     SKIP = frozenset({"script", "style"})
     _MAX_IMG_ALTS = 8
+    _QUOTE_CLASS_TOKENS = frozenset({"gmail_quote", "yahoo_quoted", "moz-cite-prefix"})
 
-    def __init__(self, *, max_candidates: int):
+    def __init__(self, *, max_candidates: int, skip_quoted: bool = False):
         super().__init__(convert_charrefs=True)
         self._max_candidates = max(0, int(max_candidates))
+        self._skip_quoted = bool(skip_quoted)
         self._skip_depth = 0
+        self._quote_stack: list[str] = []
         self._cur_href: str | None = None
         self._cur_text: list[str] = []
         self._cur_alts: list[str] = []
@@ -2251,6 +2614,23 @@ class _AnchorLinkParser(HTMLParser):
         if tag_l in self.SKIP:
             self._skip_depth += 1
             return
+        if self._skip_quoted:
+            if self._quote_stack:
+                if tag_l == self._quote_stack[-1][0]:
+                    self._quote_stack[-1][1] += 1
+                return
+            is_quote = tag_l == "blockquote"
+            if not is_quote and attrs:
+                for k, v in attrs:
+                    if (k or "").lower() == "class" and v:
+                        cls_toks = {t.strip().lower() for t in str(v).split()}
+                        if cls_toks & self._QUOTE_CLASS_TOKENS:
+                            is_quote = True
+                            break
+            if is_quote:
+                self._flush_anchor()
+                self._quote_stack.append([tag_l, 1])
+                return
         if self._skip_depth > 0:
             return
         if tag_l == "a":
@@ -2280,11 +2660,17 @@ class _AnchorLinkParser(HTMLParser):
             if self._skip_depth > 0:
                 self._skip_depth -= 1
             return
+        if self._skip_quoted and self._quote_stack:
+            if self._quote_stack[-1][0] == tag_l:
+                self._quote_stack[-1][1] -= 1
+                if self._quote_stack[-1][1] <= 0:
+                    self._quote_stack.pop()
+            return
         if tag_l == "a" and self._skip_depth == 0:
             self._flush_anchor()
 
     def handle_data(self, data):
-        if self._skip_depth > 0 or self._cur_href is None or not data:
+        if self._skip_depth > 0 or self._quote_stack or self._cur_href is None or not data:
             return
         self._cur_text.append(data)
 
@@ -2335,56 +2721,150 @@ def _is_user_hosted_or_saas(host: str) -> bool:
     return is_multi_tenant_host(h)
 
 
+def _strip_quoted_plain_lines(text: str) -> str:
+    """Drop quoted reply lines and common reply dividers from plain text before ordered link scanning."""
+    kept: list[str] = []
+    for line in (text or "").splitlines():
+        stripped = line.strip()
+        if stripped.startswith(">"):
+            continue
+        if re.match(r"^-{2,}\s*(original message|oorspronkelijk bericht|urspr[üu]ngliche nachricht)\s*-{2,}$", stripped, re.I):
+            break
+        kept.append(line)
+    return "\n".join(kept)
+
+
+def extract_ordered_content_links(
+    msg: EmailMessage,
+    max_links: int = 120,
+    *,
+    skip_dsn_encapsulated: bool = False,
+) -> list[dict]:
+    """Extract ordered, non-deduplicated links from the primary unquoted representation.
+
+    Prefers HTML parts over plain-text alternatives so `multipart/alternative` duplicates
+    and quoted reply history cannot inflate counts or manufacture structural splits.
+    """
+    leaves = list(_iter_content_leaf_parts(msg, include_dsn_encapsulated=not skip_dsn_encapsulated))
+    html_links: list[dict] = []
+    remaining = max(max_links * 2, MAX_URL_CANDIDATES)
+    for part in leaves:
+        if part.get_content_type() != "text/html":
+            continue
+        html = _decode_text_part(part)
+        if not html:
+            continue
+        parser = _AnchorLinkParser(max_candidates=remaining, skip_quoted=True)
+        try:
+            parser.feed(html)
+            parser.close()
+        except Exception:
+            pass
+        for href, text in parser.anchors:
+            remaining -= 1
+            if remaining < 0:
+                return html_links
+            if not href.lower().startswith(("http://", "https://")):
+                continue
+            html_links.append({"href": href, "anchor": text[:120], "source": "html"})
+            if len(html_links) >= max_links:
+                return html_links
+    if html_links:
+        return html_links
+    plain_links: list[dict] = []
+    for part in leaves:
+        if part.get_content_type() != "text/plain":
+            continue
+        if "attachment" in (part.get("Content-Disposition") or "").lower():
+            continue
+        text = _decode_text_part(part)
+        if not text:
+            continue
+        unquoted = _strip_quoted_plain_lines(text)
+        for href in _plain_urls(unquoted):
+            plain_links.append({"href": href, "anchor": "", "source": "plain"})
+            if len(plain_links) >= max_links:
+                return plain_links
+    return plain_links
+
+
 def summarize_link_roles(
     links: list[dict],
     *,
     from_domain: str = "",
     ownership_sets=None,
 ) -> dict:
-    """Compact factual URL-level role & destination breakdown (zero raw URLs/paths/PII).
+    """Compact factual ordered URL-level role & destination breakdown (zero raw URLs/paths/PII).
 
-    User-hosted storage/hosting buckets (GCS, Firebase, Azure Blob, S3, R2, etc.) and
-    abused SaaS / multi-tenant hosts are always counted as user_hosted_saas_links,
-    never treated as benign CDN/infra.
+    Shared by Stage 1 (`Link-overzicht`) and Stage 2 (`link_summary`) using identical
+    Mozilla PSL private-suffix tenant boundaries and brand ownership sets. Records leading
+    destinations in document order before footer filtering and deduplication, and computes
+    the general `lead_link_content_split` structural sensor.
     """
-    from_reg = registrable_domain((from_domain or "").strip().lower().rstrip("."))
+    from_reg = tenant_registrable_domain((from_domain or "").strip().lower().rstrip("."))
     sender_owners: set[str] = set()
-    if ownership_sets and from_domain:
-        from .brand_domains import VERIFIED
-        sets_map = ownership_sets if isinstance(ownership_sets, dict) else {}
-        if sets_map:
-            for name, doms in sets_map.items():
-                if from_reg and from_reg in {registrable_domain(str(d).lower()) for d in (doms or ())}:
+    sets_map: dict[str, set[str]] = {}
+    from .brand_domains import VERIFIED
+    if isinstance(ownership_sets, dict):
+        for name, doms in ownership_sets.items():
+            norm = {tenant_registrable_domain(str(d).lower()) for d in (doms or ()) if d}
+            norm.discard("")
+            if norm:
+                sets_map[name] = norm
+                if from_reg and from_reg in norm:
                     sender_owners.add(name)
-        if not sender_owners and from_reg:
-            for name, doms in VERIFIED.items():
-                if from_reg in doms:
-                    sender_owners.add(name)
+    if not sender_owners and from_reg:
+        for name, doms in VERIFIED.items():
+            norm = {tenant_registrable_domain(str(d).lower()) for d in (doms or ()) if d}
+            if from_reg in norm:
+                sender_owners.add(name)
+                sets_map.setdefault(name, norm)
 
     def _same_brand(h: str, h_reg: str) -> bool:
         if from_reg and h_reg == from_reg:
             return True
-        if not sender_owners or not ownership_sets or not isinstance(ownership_sets, dict):
+        if not sender_owners:
             return False
         for name in sender_owners:
-            doms = ownership_sets.get(name) or ()
-            if h_reg in {registrable_domain(str(d).lower()) for d in doms}:
+            if h_reg in sets_map.get(name, ()):
                 return True
-            if h in {str(d).lower().rstrip(".") for d in doms}:
+            if isinstance(ownership_sets, dict):
+                doms = ownership_sets.get(name) or ()
+                if h in {str(d).lower().rstrip(".") for d in doms}:
+                    return True
+        return False
+
+    def _domains_share_brand(d1: str, d2: str) -> bool:
+        if not d1 or not d2:
+            return False
+        if d1 == d2:
+            return True
+        for doms in sets_map.values():
+            if d1 in doms and d2 in doms:
+                return True
+        for doms in VERIFIED.values():
+            if d1 in doms and d2 in doms:
                 return True
         return False
 
     total = 0
+    unique_hrefs: set[str] = set()
     content_links = 0
     footer_links = 0
     same_sender_or_brand = 0
     external_content_links = 0
     user_hosted_saas_links = 0
     sensitive_path_links = 0
-    external_domains: set[str] = set()
     saas_hosts: set[str] = set()
 
-    for link in (links or ())[:50]:
+    # Ordered external domain tracking (first-seen position, total occurrences, unique URLs).
+    ext_stats: dict[str, dict] = {}
+    ext_order: list[str] = []
+    # Ordered content-link sequence of (role, domain_key) for structural split analysis.
+    # Recorded in document order before deduplication; footer links excluded from split sequence.
+    ordered_content_seq: list[tuple[str, str]] = []
+
+    for pos, link in enumerate((links or ())[:50]):
         if not isinstance(link, dict):
             continue
         href = str(link.get("href") or "").strip()
@@ -2395,6 +2875,7 @@ def summarize_link_roles(
         if not host:
             continue
         total += 1
+        unique_hrefs.add(href)
         path_l = (parsed.path or "").lower() if parsed is not None else ""
         anchor_l = str(link.get("anchor") or "").strip().lower()
         is_footer = (
@@ -2407,28 +2888,164 @@ def summarize_link_roles(
         content_links += 1
         if any(tok in path_l for tok in _SENSITIVE_PATH_TOKENS):
             sensitive_path_links += 1
-        h_reg = registrable_domain(host)
+        h_reg = tenant_registrable_domain(host) or host
         if _is_user_hosted_or_saas(host):
             user_hosted_saas_links += 1
             saas_hosts.add(host)
+            ordered_content_seq.append(("saas", host))
+            if host not in ext_stats:
+                ext_stats[host] = {"domain": host, "count": 0, "unique_hrefs": set(), "first_pos": pos}
+                ext_order.append(host)
+            ext_stats[host]["count"] += 1
+            ext_stats[host]["unique_hrefs"].add(href)
         elif _same_brand(host, h_reg):
             same_sender_or_brand += 1
+            ordered_content_seq.append(("own", h_reg))
         else:
             external_content_links += 1
-            if h_reg:
-                external_domains.add(h_reg)
+            ordered_content_seq.append(("ext", h_reg))
+            if h_reg not in ext_stats:
+                ext_stats[h_reg] = {"domain": h_reg, "count": 0, "unique_hrefs": set(), "first_pos": pos}
+                ext_order.append(h_reg)
+            ext_stats[h_reg]["count"] += 1
+            ext_stats[h_reg]["unique_hrefs"].add(href)
 
+    ordered_external_counts = [
+        {
+            "domain": dom,
+            "count": ext_stats[dom]["count"],
+            "unique": len(ext_stats[dom]["unique_hrefs"]),
+            "first_pos": ext_stats[dom]["first_pos"],
+        }
+        for dom in ext_order[:8]
+    ]
+    leading_external_domains: list[dict] = []
+    if ordered_content_seq and ordered_content_seq[0][0] in ("ext", "saas"):
+        lead_dom = ordered_content_seq[0][1]
+        lead_run = 0
+        for role, dom in ordered_content_seq:
+            if role in ("ext", "saas") and dom == lead_dom:
+                lead_run += 1
+            else:
+                break
+        leading_external_domains.append({"domain": lead_dom, "count": lead_run})
+
+    # Structural sensor: lead_link_content_split (copied-newsletter hashbusting).
+    # 1..2 leading external links to domain A (not sender/brand, low total recurrence <= 2)
+    # followed by >= 5 trailing content links >= 60% dominated by unrelated external domain B.
+    split_info: dict = {
+        "detected": False,
+        "lead_domain": "",
+        "lead_count": 0,
+        "trailing_domain": "",
+        "trailing_count": 0,
+        "trailing_total": 0,
+        "trailing_share": 0.0,
+    }
+    trailing_dom = ""
+    trailing_cnt = 0
+    trailing_tot = 0
+    trailing_share = 0.0
+    if leading_external_domains:
+        lead_dom = leading_external_domains[0]["domain"]
+        lead_run = leading_external_domains[0]["count"]
+        total_lead_occ = sum(1 for _, d in ordered_content_seq if d == lead_dom)
+        trailing_seq = ordered_content_seq[lead_run:]
+        trailing_tot = len(trailing_seq)
+        if trailing_tot >= 1:
+            t_counts: dict[str, int] = {}
+            for role, dom in trailing_seq:
+                if role in ("ext", "saas") and dom and dom != lead_dom and not _domains_share_brand(lead_dom, dom):
+                    t_counts[dom] = t_counts.get(dom, 0) + 1
+            if t_counts:
+                trailing_dom, trailing_cnt = max(t_counts.items(), key=lambda kv: (kv[1], kv[0]))
+                trailing_share = round(trailing_cnt / trailing_tot, 3)
+        if (
+            1 <= lead_run <= 2
+            and total_lead_occ <= 2
+            and trailing_tot >= 5
+            and trailing_dom
+            and trailing_share >= 0.60
+        ):
+            split_info = {
+                "detected": True,
+                "lead_domain": lead_dom,
+                "lead_count": lead_run,
+                "trailing_domain": trailing_dom,
+                "trailing_count": trailing_cnt,
+                "trailing_total": trailing_tot,
+                "trailing_share": trailing_share,
+            }
+
+    ext_only_domains = [
+        dom for dom in ext_order if dom not in saas_hosts
+    ]
     return {
         "total": total,
+        "unique_urls": len(unique_hrefs),
         "content_links": content_links,
         "footer_links": footer_links,
         "same_sender_or_brand": same_sender_or_brand,
         "external_content_links": external_content_links,
         "user_hosted_saas_links": user_hosted_saas_links,
         "sensitive_path_links": sensitive_path_links,
-        "external_content_domains": sorted(external_domains)[:5],
+        "external_content_domains": ext_only_domains[:6],
         "user_hosted_saas_hosts": sorted(saas_hosts)[:5],
+        "ordered_external_counts": ordered_external_counts,
+        "leading_external_domains": leading_external_domains,
+        "trailing_dominant_domain": trailing_dom,
+        "trailing_dominant_share": trailing_share,
+        "trailing_link_count": trailing_tot,
+        "lead_link_content_split": split_info,
     }
+
+
+def format_link_summary_line(ls: dict | None) -> str:
+    """Format compact factual Link-overzicht line omitting zero counters and showing ordered counts."""
+    if not isinstance(ls, dict) or int(ls.get("total") or 0) <= 0:
+        return ""
+    total = int(ls.get("total") or 0)
+    content = int(ls.get("content_links") or 0)
+    counts = [f"totaal={total}"]
+    if content > 0:
+        counts.append(f"inhoud={content}")
+    role_parts: list[str] = []
+    if int(ls.get("same_sender_or_brand") or 0) > 0:
+        role_parts.append(f"eigen/merk={int(ls['same_sender_or_brand'])}")
+    if int(ls.get("external_content_links") or 0) > 0:
+        role_parts.append(f"extern={int(ls['external_content_links'])}")
+    if int(ls.get("user_hosted_saas_links") or 0) > 0:
+        role_parts.append(f"cloud/saas={int(ls['user_hosted_saas_links'])}")
+    if int(ls.get("sensitive_path_links") or 0) > 0:
+        role_parts.append(f"inlog/betaal-pad={int(ls['sensitive_path_links'])}")
+    if role_parts:
+        counts.append(f"({', '.join(role_parts)})")
+    if int(ls.get("footer_links") or 0) > 0:
+        counts.append(f"voettekst={int(ls['footer_links'])}")
+
+    extra_parts: list[str] = []
+    ordered = ls.get("ordered_external_counts")
+    leading = ls.get("leading_external_domains") or ()
+    lead_dom = ""
+    if leading and isinstance(leading[0], dict) and leading[0].get("domain"):
+        lead_dom = str(leading[0]["domain"])
+        lead_n = int(leading[0].get("count") or 1)
+        extra_parts.append(f"eerste link: {lead_dom} ({lead_n}x)")
+    if isinstance(ordered, list) and ordered:
+        rest = [
+            f"{item['domain']} ({int(item.get('count') or 1)}x)"
+            for item in ordered
+            if isinstance(item, dict) and item.get("domain") and item["domain"] != lead_dom
+        ][:5]
+        if rest:
+            label = "overig extern" if lead_dom else "extern"
+            extra_parts.append(f"{label}: {', '.join(rest)}")
+    elif ls.get("external_content_domains"):
+        extra_parts.append("extern: " + ", ".join(str(d) for d in ls["external_content_domains"][:5]))
+    if ls.get("user_hosted_saas_hosts"):
+        extra_parts.append("cloud/saas: " + ", ".join(str(h) for h in ls["user_hosted_saas_hosts"][:5]))
+    suffix = ("; " + "; ".join(extra_parts)) if extra_parts else ""
+    return f"Link-overzicht: {', '.join(counts)}{suffix}\n"
 
 
 def clean_extracted_url(raw: str) -> str:

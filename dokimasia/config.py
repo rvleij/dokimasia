@@ -69,6 +69,9 @@ class LlmCfg:
     max_tokens: int = 2000
     reasoning_effort: str = ""
     temperature: float | None = 0.0
+    # Default-on transient visible PDF text excerpt in prompts when DOKIMASIA_ATTACHMENT_EXTRACTION=1.
+    # Set false (or DOKIMASIA_SHARE_PDF_TEXT=0) to opt out; Office raw text is never sent.
+    share_pdf_text: bool = True
 
 
 @dataclasses.dataclass(frozen=True)
@@ -790,6 +793,9 @@ def _llm(raw: object) -> LlmCfg:
         temperature, _ = _parse_temperature(raw["temperature"], "llm")
     else:
         temperature = LlmCfg.temperature
+    share_pdf_text = raw.get("share_pdf_text", LlmCfg.share_pdf_text)
+    if not isinstance(share_pdf_text, bool):
+        raise ValueError(f"[llm].share_pdf_text must be true or false, got {share_pdf_text!r}")
     return LlmCfg(
         base_url=str(raw["base_url"]).strip() if "base_url" in raw else LlmCfg.base_url,
         model=str(raw["model"]).strip() if "model" in raw else LlmCfg.model,
@@ -799,7 +805,23 @@ def _llm(raw: object) -> LlmCfg:
         max_tokens=max_tokens,
         reasoning_effort=reasoning_effort,
         temperature=temperature,
+        share_pdf_text=share_pdf_text,
     )
+
+
+def share_pdf_text_enabled(cfg: object = None) -> bool:
+    """True when transient visible native PDF text excerpts may be included in LLM prompts.
+
+    Default-on when DOKIMASIA_ATTACHMENT_EXTRACTION=1; operators can opt out via
+    `[llm].share_pdf_text = false` or `DOKIMASIA_SHARE_PDF_TEXT=0`.
+    """
+    env_flag = os.environ.get("DOKIMASIA_SHARE_PDF_TEXT", "").strip().lower()
+    if env_flag in ("0", "false", "no", "off"):
+        return False
+    llm_cfg = getattr(cfg, "llm", None) if cfg is not None else None
+    if llm_cfg is not None and getattr(llm_cfg, "share_pdf_text", True) is False:
+        return False
+    return True
 
 
 def _investigator_llm(raw: object) -> InvestigatorLlmCfg:

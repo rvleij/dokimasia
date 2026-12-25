@@ -17,12 +17,14 @@ ENUMS: dict[str, frozenset[str]] = {
     "upgrade_basis": frozenset({
         "review", "suspicious", "uncorroborated", "prior_suspicious",
         "known_threat", "payment_change", "impersonation", "deceptive_link", "reply_redirect",
+        "young_domain", "dsn_encapsulated_phishing",
     }),
     "contract_reason": frozenset({
         "investigator_error", "investigator_upgrade", "low_confidence_upgrade_ignored",
+        "dsn_encapsulated_phishing",
         "confirmed_safe", "phase1_confirmed", "inspection_incomplete", "elevated_phase1_level",
         "hard_signal_floor", "rdap_young_domain", "ct_young_with_ask", "public_intel_match",
-        "learned_spam_floor", "insufficient_confidence", "payment_anchor_changed",
+        "learned_spam_floor", "insufficient_confidence", "payment_anchor_changed", "pivot_unresolved",
         "impersonation_guard_blocked", "iban_website_proof_verified", "iban_context_logical_clear",
         "unverified_or_changed_iban",
         "sent_solicitation_proof", "org_baseline_corroboration", "passive_domain_aged_corroboration",
@@ -36,7 +38,7 @@ ENUMS: dict[str, frozenset[str]] = {
         "off_channel_requested", "manual_payment_request", "payment_request",
         "payment_request_unknown_sender", "public_intel_match", "sender_auth_unverified",
         "dmarc_failed", "reply_redirect_sensitive_ask", "off_channel_sensitive_ask",
-        "unverified_auth_payment", "brand_mismatch_risk",
+        "unverified_auth_payment", "brand_mismatch_risk", "pivot_unresolved",
     }),
     "recheck_reason": frozenset({
         "ocr_timeout", "timeout", "budget_exceeded", "limit", "invalid_output",
@@ -44,8 +46,8 @@ ENUMS: dict[str, frozenset[str]] = {
         "disabled", "exception",
     }),
     "intent": frozenset({"deep_investigate", "junk", "hold", "unflag_restore"}),
-    "profile_effect": frozenset({"flag", "move", "spam_to_junk", "restore_inbox"}),
-    "operation": frozenset({"flag", "copy", "cleanup", "expunge", "checked", "move", "restore"}),
+    "profile_effect": frozenset({"flag", "move", "spam_to_junk", "restore_inbox", "mark_quarantine"}),
+    "operation": frozenset({"flag", "copy", "cleanup", "expunge", "checked", "move", "restore", "mark_quarantine"}),
     "action_reason": frozenset({
         "human_flag_preserved", "human_decision_preserved", "warning_superseded",
         "already_seen_flagged_only", "forbidden_target",
