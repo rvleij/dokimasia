@@ -182,6 +182,7 @@ def render_isolated_compose(config_dir: Path) -> tuple[str, list[dict[str, str]]
             f"      DOKIMASIA_WORKER_PGPASSWORD: ${{{env_key}:?Set {env_key} in .env}}",
             "      DOKIMASIA_CARD_SECRET: ${DOKIMASIA_CARD_SECRET:?Set DOKIMASIA_CARD_SECRET in .env}",
             "      DOKIMASIA_CARD_SECRET_PREV: ${DOKIMASIA_CARD_SECRET_PREV:-}",
+            "      DOKIMASIA_RELATION_LIVE_KEY: ${DOKIMASIA_RELATION_LIVE_KEY:-}",
             "      DOKIMASIA_EXTRACTOR_SOCKET: /run/dokimasia-extractor/extractor.sock",
             "      HTTP_PROXY: http://worker:${DOKIMASIA_EGRESS_TOKEN_WORKER:-}@egress-proxy:3128",
             "      HTTPS_PROXY: http://worker:${DOKIMASIA_EGRESS_TOKEN_WORKER:-}@egress-proxy:3128",
