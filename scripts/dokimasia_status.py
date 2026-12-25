@@ -60,8 +60,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         mg_version = dokimasia.__version__
         path = (self.path or '/').split('?', 1)[0].rstrip('/') or '/'
         if path == '/integrity':
-            from dokimasia.integrity import read_report
-            rep = dict(read_report())
+            from dokimasia.integrity import read_effective_report
+            rep = dict(read_effective_report())
             rep['version'] = mg_version
             return self._send(200, rep)
         if path == '/cluster':
@@ -99,8 +99,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             read_auto_update_status,
             read_local_deployment_summary,
         )
-        from dokimasia.integrity import read_report
-        integ = read_report()
+        from dokimasia.integrity import read_effective_report
+        integ = read_effective_report()
         admin_snapshot_stale = False
         admin_snapshot_reason = None
         use_admin_pub = bool(os.environ.get('DOKIMASIA_ADMIN_PUB_DIR', '').strip()) or not Path('/var/run/docker.sock').exists()

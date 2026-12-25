@@ -255,7 +255,8 @@ def main() -> int:
             report = {'verdict': 'ok', 'units': {}}
         elif any(ln.startswith('FAIL integrity:') for ln in lines):
             report = read_report(report_path())
-            if report['stale'] or report.get('generated_at', 0) < started or report['verdict'] in ('ok', 'warning'):
+            fresh_ts = max(float(report.get('generated_at', 0) or 0), float(report.get('observed_at', 0) or 0))
+            if report['stale'] or fresh_ts < started or report['verdict'] in ('ok', 'warning'):
                 # Do not dedupe against an obsolete rollback report.
                 report = {'verdict':'unproven', 'units':{'report':{'state':'unproven', 'reasons':[{'code':'report-missing-or-corrupt'}]}}}
         else:

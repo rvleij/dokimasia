@@ -493,6 +493,8 @@ def collect_unit(unit,root,transport):
     spec=_active_units().get(unit)
     if spec is None and unit=='admin':
         spec={'container':'dokimasia-admin','service':'admin','components':['plumbing']}
+    elif spec is None and unit=='egress-proxy':
+        spec={'container':'dokimasia-egress-proxy','service':'egress-proxy','components':['plumbing']}
     if spec is None:
         raise KeyError(unit)
     info=transport.json(['inspect',spec['container']])[0]
@@ -661,12 +663,17 @@ def check(root=None,expected=None,unit=None,transport=None):
     try:
         running=transport.json(['ps','--filter','name=dokimasia-','--format','{{.Names}}'])
         ignored=set(filter(None,os.environ.get('DOKIMASIA_INTEGRITY_IGNORE','').split(',')))
-        known={u['container'] for u in units.values()} | {'dokimasia-postgres', EXTRACTOR_NAME, 'dokimasia-admin'}
+        known={u['container'] for u in units.values()} | {'dokimasia-postgres', EXTRACTOR_NAME, 'dokimasia-admin', 'dokimasia-egress-proxy'}
         if 'dokimasia-admin' in running and 'admin' not in units:
             units = dict(units)
             units['admin'] = {'container': 'dokimasia-admin', 'service': 'admin', 'components': ['plumbing']}
             if not unit:
                 selected = [*selected, 'admin']
+        if 'dokimasia-egress-proxy' in running and 'egress-proxy' not in units:
+            units = dict(units)
+            units['egress-proxy'] = {'container': 'dokimasia-egress-proxy', 'service': 'egress-proxy', 'components': ['plumbing']}
+            if not unit:
+                selected = [*selected, 'egress-proxy']
         for name in running:
             if name.startswith('dokimasia-') and name not in known|ignored: result['units'][name]=verdict('unproven','unregistered-unit',container=name,components={})
     except Exception: result['units']['discovery']=verdict('unproven','discovery-failed',components={})
@@ -711,23 +718,62 @@ def atomic_json(path,data):
 
 def report_path(): return Path(os.environ.get('DOKIMASIA_OPS_STATE','/state'))/'integrity.json'
 
+def validate_report_data(data,now=None):
+    if not isinstance(data,dict) or data.get('verdict') not in STATES or not isinstance(data.get('units'),dict) or type(data.get('generated_at')) not in (float,int) or not math.isfinite(data['generated_at']): raise ValueError('bad report')
+    def valid_verdict(row):
+        if not isinstance(row,dict) or row.get('state') not in STATES: return False
+        reasons=row.get('reasons')
+        return isinstance(reasons,list) and bool(reasons) and all(isinstance(r,dict) and isinstance(r.get('code'),str) and r['code'] for r in reasons)
+    for row in data['units'].values():
+        if not isinstance(row,dict) or row.get('state') not in STATES or not isinstance(row.get('components'),dict): raise ValueError('bad unit')
+        if row['components']:
+            if any(c not in COMPONENTS or not valid_verdict(v) for c,v in row['components'].items()) or row['state']!=worst(v['state'] for v in row['components'].values()): raise ValueError('bad component verdict')
+        elif not valid_verdict(row): raise ValueError('bad unit verdict')
+    if data['verdict']!=worst(v['state'] for v in data['units'].values()): raise ValueError('bad aggregate')
+    age=(time.time() if now is None else now)-data['generated_at']
+    return dict(data,stale=age>1800 or age< -60)
+
 def read_report(path=None,now=None):
     try:
         data=read_json(path or report_path())
-        if not isinstance(data,dict) or data.get('verdict') not in STATES or not isinstance(data.get('units'),dict) or type(data.get('generated_at')) not in (float,int) or not math.isfinite(data['generated_at']): raise ValueError('bad report')
-        def valid_verdict(row):
-            if not isinstance(row,dict) or row.get('state') not in STATES: return False
-            reasons=row.get('reasons')
-            return isinstance(reasons,list) and bool(reasons) and all(isinstance(r,dict) and isinstance(r.get('code'),str) and r['code'] for r in reasons)
-        for row in data['units'].values():
-            if not isinstance(row,dict) or row.get('state') not in STATES or not isinstance(row.get('components'),dict): raise ValueError('bad unit')
-            if row['components']:
-                if any(c not in COMPONENTS or not valid_verdict(v) for c,v in row['components'].items()) or row['state']!=worst(v['state'] for v in row['components'].values()): raise ValueError('bad component verdict')
-            elif not valid_verdict(row): raise ValueError('bad unit verdict')
-        if data['verdict']!=worst(v['state'] for v in data['units'].values()): raise ValueError('bad aggregate')
-        age=(time.time() if now is None else now)-data['generated_at']
-        return dict(data,stale=age>1800 or age< -60)
+        return validate_report_data(data,now=now)
     except (OSError,ValueError,TypeError): return {'verdict':'unproven','units':{},'stale':True,'reasons':[{'code':'report-missing-or-corrupt'}]}
+
+def read_admin_report(pub_dir=None,now=None):
+    """Read and validate `admin-integrity.json` from `dokimasia_admin_pub` (fail-closed)."""
+    from . import admin_snapshots as _admin_snapshots
+    ts = time.time() if now is None else float(now)
+    snap, stale, reason = _admin_snapshots.read_admin_snapshot('admin-integrity.json', pub_dir=pub_dir, now=ts)
+    if stale or not isinstance(snap, dict):
+        code = reason or 'admin_snapshot_stale'
+        return {'verdict':'unproven','units':{'admin':verdict('unproven',code,container='dokimasia-admin',components={})},'stale':True,'generated_at':ts,'reasons':[{'code':code}]}, True, code
+    raw_report = snap.get('report')
+    try:
+        validated = validate_report_data(raw_report, now=ts)
+    except (ValueError, TypeError):
+        code = 'admin_snapshot_malformed'
+        return {'verdict':'unproven','units':{'admin':verdict('unproven',code,container='dokimasia-admin',components={})},'stale':True,'generated_at':ts,'reasons':[{'code':code}]}, True, code
+    if validated.get('stale'):
+        code = 'admin_snapshot_stale'
+        return validated, True, code
+    return validated, False, None
+
+def read_effective_report(path=None,pub_dir=None,now=None):
+    """Return the freshest valid integrity report from local state or `admin-integrity.json`."""
+    ts = time.time() if now is None else float(now)
+    local = read_report(path=path, now=ts)
+    use_pub = pub_dir is not None or bool(os.environ.get('DOKIMASIA_ADMIN_PUB_DIR', '').strip())
+    if not use_pub:
+        return local
+    admin_rep, admin_stale, _reason = read_admin_report(pub_dir=pub_dir, now=ts)
+    if admin_stale:
+        return local
+    local_valid = bool(local.get('units') or local.get('verdict') != 'unproven') and not local.get('stale')
+    if not local_valid:
+        return admin_rep
+    if float(admin_rep.get('generated_at') or 0) >= float(local.get('generated_at') or 0):
+        return admin_rep
+    return local
 
 def main(argv=None):
     p=argparse.ArgumentParser(description=__doc__);sub=p.add_subparsers(dest='cmd',required=True)

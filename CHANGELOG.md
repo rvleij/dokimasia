@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Sta
 
 ---
 
+## [2026.12.20.1] — Socketless & IMAP-Free Operator Integrity
+
+[Release notes](docs/releases/v2026.12.20.1.md) · [Attested Operator Flow](docs/deployment-integrity-operations.md#schema-2-socketless--imap-free-operator_integrity-v202612201) · [Hardening & Isolation Guide](docs/hardening-isolation.md)
+
+Standard in-place patch release for `v2026.12.20` (no new SQL migrations or Compose schema changes). Enables `operator_integrity = true` deployments to remove `/var/run/docker.sock` and IMAP credentials from `ops` without turning `ops` unhealthy or triggering false `RED` alarms.
+
+### Fixed
+
+- **Socketless component integrity & deploy-watch (`admin` → `/admin-pub` → `ops`):** When `[features].operator_integrity = true`, the secret-free `admin` controller now publishes bounded, redacted `/admin-pub/admin-integrity.json` and `/admin-pub/admin-deploy-watch.json` snapshots (throttled, refreshed on `deployed.json` changes, deferred while `watch.lock` is held, and fail-closed on errors). Socketless `ops` (`health` and `deploy-watch`), `status`, and `portal` consume these snapshots without needing `/var/run/docker.sock`.
+- **IMAP-free moved-message verification:** Moved-message review-folder verification now runs inside each mailbox worker using read-only IMAP `EXAMINE` (never setting `\Seen` or altering flags) and stores redacted outcomes in the worker's RLS-scoped `dokimasia.meta` key (`review_verify:<mailbox>`), allowing `ops` `deploy-watch` to catch missing moved messages without holding IMAP passwords or mailbox config files.
+- **`egress-proxy` integrity attestation:** `dokimasia.integrity.check()` now recognizes and attests `dokimasia-egress-proxy` alongside `dokimasia-admin` instead of reporting it as an unregistered container on Schema 2 hosts.
+
 ## [2026.12.20] — Container, Network, Database & Mailbox Isolation
 
 [Release notes](docs/releases/v2026.12.20.md) · [Hardening & Isolation Guide](docs/hardening-isolation.md) · [Upgrade guide](docs/updating.md#upgrading-to-v20261220-security-isolation-compose-schema-2-egress-proxy--mailbox-rls)
