@@ -692,12 +692,74 @@ def _trusted_stamp(msg: EmailMessage, authserv_id: str) -> tuple[str, str, bool]
     return status, first, False
 
 
-def _single_from(msg: EmailMessage) -> str:
+_BENIGN_FROM_DISPLAY_DEFECTS = frozenset({
+    "encoded word inside quoted string",
+    "missing trailing whitespace after encoded-word",
+    "missing leading whitespace before encoded-word",
+    "period in 'phrase'",
+})
+
+_STRICT_ASCII_ADDR_RE = re.compile(r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
+
+
+def _single_from(msg: EmailMessage, *, allow_display_defects: bool = False) -> str:
+    """Return one unambiguous From addr-spec, rejecting groups, multi-address, and syntax defects.
+
+    When `allow_display_defects=True` (used solely alongside an explicit matching edge
+    `header.from` for DMARC/DKIM alignment), tolerate only Python's known cosmetic
+    display-name phrase defects (quoted RFC 2047 encoded-word or unquoted dot in phrase)
+    provided both stdlib parsers agree on one valid ASCII addr-spec and no group syntax exists.
+    """
     fields = msg.get_all("From", [])
-    if len(fields) != 1 or getattr(fields[0], "defects", ()):
+    if len(fields) != 1:
         return ""
-    pairs = _addr_list(str(fields[0]))
-    return pairs[0][1] if len(pairs) == 1 and "@" in pairs[0][1] else ""
+    header = fields[0]
+    defects = tuple(getattr(header, "defects", ()) or ())
+    if defects:
+        if not allow_display_defects:
+            return ""
+        if not all(str(d).strip() in _BENIGN_FROM_DISPLAY_DEFECTS for d in defects):
+            return ""
+    groups = getattr(header, "groups", ()) or ()
+    if groups and (len(groups) != 1 or groups[0].display_name is not None):
+        return ""
+    addresses = getattr(header, "addresses", ()) or ()
+    if len(addresses) != 1:
+        return ""
+    addr_obj = addresses[0]
+    if not addr_obj.username or not addr_obj.domain:
+        return ""
+    addr_spec = str(addr_obj.addr_spec or "").strip().lower()
+    if not addr_spec or not addr_spec.isascii() or not _STRICT_ASCII_ADDR_RE.fullmatch(addr_spec):
+        return ""
+    pairs = _addr_list(str(header))
+    if len(pairs) != 1 or pairs[0][1] != addr_spec:
+        return ""
+    return addr_spec
+
+
+def _same_aligned_domain(from_domain: str, other_domain: str) -> bool:
+    """Compare two validated domains for DMARC/DKIM alignment using Mozilla PSL with private suffixes.
+
+    Private-suffix tenants (e.g. a.myfritz.net vs b.myfritz.net) never align with each other or
+    with the apex. An exact match at a validated private-suffix apex itself (myfritz.net ==
+    myfritz.net) aligns only when both hosts are identical valid public domains.
+    """
+    from .public_suffix import ascii_host, registrable_domain as psl_domain
+
+    f_host = ascii_host(from_domain)
+    o_host = ascii_host(other_domain)
+    if not f_host or not o_host:
+        return False
+    sender = psl_domain(f_host, include_private=True)
+    target = psl_domain(o_host, include_private=True)
+    if sender and target:
+        return sender == target
+    # Exact match at a confirmed private-suffix apex (e.g. myfritz.net == myfritz.net)
+    # where include_private=True returns None for both because the host itself is a private suffix.
+    if sender is None and target is None and f_host == o_host:
+        return bool(psl_domain(f_host, include_private=False, require_known_suffix=True) == f_host)
+    return False
 
 
 def independent_reply_redirect(msg: EmailMessage) -> bool:
@@ -734,10 +796,7 @@ def _aligned_dmarc(from_addr: str, clause: ArClause, *, require_header_from: boo
         return False
     if is_apple_private_relay(from_domain):
         return domain in (APPLE_PRIVATE_RELAY_DOMAIN, "appleid.com")
-    # Include private suffixes so unrelated tenants can't share an alignment.
-    from .public_suffix import registrable_domain as psl_domain
-    sender = psl_domain(from_domain)
-    return bool(sender and sender == psl_domain(domain))
+    return _same_aligned_domain(from_domain, domain)
 
 
 def _aligned_dkim_clause(from_addr: str, clause: ArClause) -> bool:
@@ -765,10 +824,7 @@ def _aligned_dkim_clause(from_addr: str, clause: ArClause) -> bool:
         return False
     if is_apple_private_relay(from_domain):
         return dom in (APPLE_PRIVATE_RELAY_DOMAIN, "appleid.com")
-    # Include private suffixes so unrelated multi-tenant subdomains cannot spoof alignment.
-    from .public_suffix import registrable_domain as psl_domain
-    sender = psl_domain(from_domain)
-    return bool(sender and sender == psl_domain(dom))
+    return _same_aligned_domain(from_domain, dom)
 
 
 _DKIM_DOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$")
@@ -803,17 +859,29 @@ class AuthResults:
     dkim_passes: tuple[ArClause, ...]
     dkim_aligned: bool = False
     dkim_fails: tuple[str, ...] = ()
+    dmarc_reason: str = "absent"
 
 
 def trusted_auth_results(msg: EmailMessage, authserv_id: str, *, require_header_from=False) -> AuthResults:
     """Use one edge stamp for all methods. Preserve DKIM signature prefix case."""
     stamp, body, duplicate = _trusted_stamp(msg, authserv_id)
-    from_addr = _single_from(msg)
+    strict_from = _single_from(msg, allow_display_defects=False)
+    relaxed_from = strict_from or _single_from(msg, allow_display_defects=True)
+    # Display-only defect recovery requires an explicit matching header.from; strict_from stays
+    # mandatory for smtp.auth / self-mail submission and when header.from is omitted.
+    from_addr = strict_from
     results = {}
     repeated = set()
     dkim_passes: list[ArClause] = []
     dkim_fails: list[str] = []
     submissions: list[ArClause] = []
+    dmarc_seen = False
+    dmarc_reason = "absent" if stamp != "matched" else "absent"
+    if duplicate:
+        dmarc_reason = "unavailable"
+    elif stamp in ("unmatched", "invalid"):
+        dmarc_reason = "unavailable"
+
     for clause in parse_ar_clauses(body):
         if clause.standalone_smtp_auth:
             submissions.append(clause)
@@ -832,37 +900,70 @@ def trusted_auth_results(msg: EmailMessage, authserv_id: str, *, require_header_
             if fail_dom and fail_dom not in dkim_fails:
                 dkim_fails.append(fail_dom)
         if method == "dmarc":
+            dmarc_seen = True
             if value == "fail":
                 results["dmarc"] = "fail"
-            elif value == "pass" and results["dmarc"] == "pass" and (
-                    clause.truncated or not _aligned_dmarc(
-                        from_addr, clause, require_header_from=require_header_from)):
-                results["dmarc"] = "none"
+                dmarc_reason = "fail"
+            elif value == "pass" and results["dmarc"] == "pass":
+                if clause.truncated:
+                    results["dmarc"] = "none"
+                    dmarc_reason = "malformed"
+                elif strict_from and _aligned_dmarc(
+                    strict_from, clause, require_header_from=require_header_from
+                ):
+                    dmarc_reason = "pass"
+                elif (
+                    not strict_from
+                    and relaxed_from
+                    and _aligned_dmarc(relaxed_from, clause, require_header_from=True)
+                ):
+                    from_addr = relaxed_from
+                    dmarc_reason = "pass"
+                else:
+                    results["dmarc"] = "none"
+                    dmarc_reason = "alignment_rejected" if relaxed_from else "malformed"
+            elif value == "none" and results["dmarc"] == "none" and dmarc_reason == "absent":
+                dmarc_reason = "explicit_none"
+            elif value in ("temperror", "permerror") and dmarc_reason == "absent":
+                dmarc_reason = "unavailable"
+            elif dmarc_reason == "absent":
+                dmarc_reason = "malformed"
         if method == "auth" and value == "pass":
             submissions.append(clause)
 
     # Don't allow a conflicting second result to establish provenance.
     if "dmarc" in repeated and results["dmarc"] == "pass":
         results["dmarc"] = "none"
+        dmarc_reason = "malformed"
+    elif stamp == "matched" and not duplicate and not dmarc_seen:
+        dmarc_reason = "absent"
+
     submitted_as = ""
-    if (from_addr and len(submissions) == 1 and not submissions[0].truncated
+    # Authenticated self-mail / local submission strictly requires defect-free strict_from.
+    if (strict_from and len(submissions) == 1 and not submissions[0].truncated
             and "auth" not in repeated and results.get("auth", "pass") == "pass"):
         identities = submissions[0].values("smtp.auth")
         if len(identities) == 1:
             clean_id = _clean_ar_token(identities[0]).lower()
             if clean_id and clean_id.count("@") == 1 and re.fullmatch(r"[^@\s]+@[^@\s]+", clean_id):
                 submitted_as = clean_id
+    dkim_align_addr = strict_from or (
+        relaxed_from
+        if (stamp == "matched" and not duplicate and relaxed_from)
+        else ""
+    )
     dkim_aligned = bool(
         stamp == "matched"
         and not duplicate
         and results.get("dkim") == "pass"
-        and from_addr
-        and any(_aligned_dkim_clause(from_addr, clause) for clause in dkim_passes)
+        and dkim_align_addr
+        and any(_aligned_dkim_clause(dkim_align_addr, clause) for clause in dkim_passes)
     )
     trusted_fails = tuple(dkim_fails) if (stamp == "matched" and not duplicate) else ()
     return AuthResults(stamp, duplicate, bool(repeated & {"spf", "dkim", "dmarc"}),
                        from_addr, submitted_as, results.get("spf", "none"), results.get("dkim", "none"),
-                       results.get("dmarc", "none"), tuple(dkim_passes), dkim_aligned, trusted_fails)
+                       results.get("dmarc", "none"), tuple(dkim_passes), dkim_aligned, trusted_fails,
+                       dmarc_reason)
 
 
 _DKIM_DATED_RE = re.compile(r"(?:^|[^0-9])20[0-3][0-9](?:[-_]?(?:0[1-9]|1[0-2])(?:[-_]?(?:0[1-9]|[12][0-9]|3[01]))?)?(?:$|[^0-9])")
@@ -1016,13 +1117,55 @@ def parse_message(raw: bytes) -> EmailMessage:
 
 
 def registrable_domain(host: str) -> str:
-    host = (host or "").strip(".").lower()
+    """Resolve registrable domain using bundled Mozilla PSL (ICANN section) with safe fallback.
+
+    Fixes multi-label country suffixes (e.g. .com.ar, .com.np, .co.id) without altering
+    legacy private-suffix storage keys; use `tenant_registrable_domain()` when tenant
+    isolation across private suffixes (e.g. pages.dev, myfritz.net) is required.
+    """
+    host = (host or "").strip().strip(".").lower()
     if not host or host.replace(".", "").isdigit():
         return host
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+        return host
+    except ValueError:
+        pass
+    from .public_suffix import registrable_domain as psl_domain
+    icann = psl_domain(host, include_private=False, require_known_suffix=True)
+    if icann:
+        return icann
     parts = host.split(".")
     if len(parts) >= 3 and ".".join(parts[-2:]) in MULTI_SUFFIX:
         return ".".join(parts[-3:])
     return ".".join(parts[-2:])
+
+
+def tenant_registrable_domain(host: str) -> str:
+    """Resolve tenant domain using Mozilla PSL including private suffixes.
+
+    Keeps sibling tenants separate (e.g. a.myfritz.net != b.myfritz.net, a.pages.dev != b.pages.dev),
+    resolves exact private-suffix apexes to themselves (myfritz.net -> myfritz.net), and falls back
+    cleanly for IP literals or unknown local suffixes.
+    """
+    clean = (host or "").strip().strip(".").lower()
+    if not clean or clean.replace(".", "").isdigit():
+        return clean
+    try:
+        ipaddress.ip_address(clean.strip("[]"))
+        return clean
+    except ValueError:
+        pass
+    from .public_suffix import ascii_host, registrable_domain as psl_domain
+    norm = ascii_host(clean)
+    if norm:
+        priv = psl_domain(norm, include_private=True, require_known_suffix=True)
+        if priv:
+            return priv
+        # Exact private-suffix apex (e.g. myfritz.net): keep apex distinct from subdomains.
+        if psl_domain(norm, include_private=False, require_known_suffix=True) == norm:
+            return norm
+    return registrable_domain(clean)
 
 
 def _addr_list(value: str) -> list[tuple[str, str]]:
@@ -1248,6 +1391,11 @@ def auth_summary(msg: EmailMessage, authserv_id: str, own_domain: str = "") -> d
     if edge.stamp == "absent" and _in_domain(edge.from_addr, own) and not has_external_hop(msg):
         out["local_mta_injected"] = True
     return out
+
+
+def dmarc_reason(msg: EmailMessage, authserv_id: str) -> str:
+    """Return bounded DMARC reason code (pass, fail, explicit_none, absent, alignment_rejected, malformed, unavailable)."""
+    return trusted_auth_results(msg, authserv_id).dmarc_reason
 
 
 def rspamd_evidence(msg: EmailMessage) -> dict:
@@ -2347,14 +2495,14 @@ def summarize_link_roles(
     abused SaaS / multi-tenant hosts are always counted as user_hosted_saas_links,
     never treated as benign CDN/infra.
     """
-    from_reg = registrable_domain((from_domain or "").strip().lower().rstrip("."))
+    from_reg = tenant_registrable_domain((from_domain or "").strip().lower().rstrip("."))
     sender_owners: set[str] = set()
     if ownership_sets and from_domain:
         from .brand_domains import VERIFIED
         sets_map = ownership_sets if isinstance(ownership_sets, dict) else {}
         if sets_map:
             for name, doms in sets_map.items():
-                if from_reg and from_reg in {registrable_domain(str(d).lower()) for d in (doms or ())}:
+                if from_reg and from_reg in {tenant_registrable_domain(str(d).lower()) for d in (doms or ())}:
                     sender_owners.add(name)
         if not sender_owners and from_reg:
             for name, doms in VERIFIED.items():
@@ -2368,7 +2516,7 @@ def summarize_link_roles(
             return False
         for name in sender_owners:
             doms = ownership_sets.get(name) or ()
-            if h_reg in {registrable_domain(str(d).lower()) for d in doms}:
+            if h_reg in {tenant_registrable_domain(str(d).lower()) for d in doms}:
                 return True
             if h in {str(d).lower().rstrip(".") for d in doms}:
                 return True
@@ -2407,7 +2555,7 @@ def summarize_link_roles(
         content_links += 1
         if any(tok in path_l for tok in _SENSITIVE_PATH_TOKENS):
             sensitive_path_links += 1
-        h_reg = registrable_domain(host)
+        h_reg = tenant_registrable_domain(host)
         if _is_user_hosted_or_saas(host):
             user_hosted_saas_links += 1
             saas_hosts.add(host)

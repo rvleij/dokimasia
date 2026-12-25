@@ -3332,8 +3332,14 @@ def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
                                 "payment_change": bool((payload.get("payment") or {}).get("changed")),
                                 "shape": False,
                                 "delta": False,
-                                "protected": False,
-                                "sender_unique": bool(from_addr and "@" in from_addr),
+                                "protected": bool(
+                                    (payload.get("relation") or {}).get("kind_source") == "human"
+                                    or (from_addr and from_addr in getattr(cfg, "trusted_senders", ()))
+                                ),
+                                "sender_unique": bool(
+                                    profile_actions.sender_ok(from_addr)
+                                    and (payload.get("facts") or {}).get("sender_unique", True) is not False
+                                ),
                             },
                             action=target_action,
                             colour=target_colour,

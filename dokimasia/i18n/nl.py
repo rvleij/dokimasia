@@ -1659,10 +1659,12 @@ STRINGS = {
         "off_channel_sensitive_ask": "Het bericht vraagt over te stappen naar een ander kanaal gecombineerd met een gevoelig verzoek.",
         "unverified_auth_payment": "Dit betaal- of factuurverzoek miste geverifieerde afzenderauthenticatie.",
         "brand_mismatch_risk": "Het geclaimde merk past niet bij het afzenderdomein in combinatie met een gevoelig verzoek of webmailafzender.",
+        "pivot_unresolved": "Een onopgeloste gesprekswending spreekt automatische vrijgave tegen en vereist menselijke controle.",
     },
     "CONTRACT_REASONS": {
         "unverified_or_changed_iban": "Er is een ongeverifieerd IBAN gevonden — het komt niet overeen met een opgeslagen betaalanker en is niet op de website van de afzender geverifieerd.",
         "payment_anchor_changed": "Het IBAN wijkt af van een eerder geverifieerd betaalanker voor deze afzender.",
+        "pivot_unresolved": "Een onopgeloste gesprekswending voorkomt automatische vrijgave en houdt dit bericht vast voor controle.",
         "hard_signal_floor": "Een harde veiligheidsregel sloeg aan en mag niet automatisch worden verlaagd.",
         "rdap_young_domain": "Het afzenderdomein is recent geregistreerd (RDAP-controle).",
         "ct_young_with_ask": "Het TLS-certificaat van het domein is zeer recent en de mail vraagt om een actie.",

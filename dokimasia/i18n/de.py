@@ -1659,10 +1659,12 @@ STRINGS = {
         "off_channel_sensitive_ask": "Die Nachricht bittet um einen Kanalwechsel in Verbindung mit einer sensiblen Anfrage.",
         "unverified_auth_payment": "Dieser Zahlungs- oder Rechnungsanfrage fehlte eine bestätigte Absenderauthentifizierung.",
         "brand_mismatch_risk": "Die angegebene Marke passt nicht zur Absenderdomain bei einer sensiblen Anfrage oder einem Webmail-Absender.",
+        "pivot_unresolved": "Eine ungeklärte Gesprächswendung widerspricht einer automatischen Freigabe und erfordert menschliche Prüfung.",
     },
     "CONTRACT_REASONS": {
         "unverified_or_changed_iban": "Eine nicht verifizierte IBAN wurde gefunden — sie stimmt mit keinem gespeicherten Zahlungsanker überein und wurde nicht auf der Website des Absenders bestätigt.",
         "payment_anchor_changed": "Die IBAN weicht von einem zuvor verifizierten Zahlungsanker für diesen Absender ab.",
+        "pivot_unresolved": "Eine ungeklärte Gesprächswendung verhindert die automatische Freigabe und hält diese Nachricht zur Prüfung fest.",
         "hard_signal_floor": "Eine harte Sicherheitsregel wurde ausgelöst und kann nicht automatisch herabgestuft werden.",
         "rdap_young_domain": "Die Absenderdomain wurde erst kürzlich registriert (RDAP-Prüfung).",
         "ct_young_with_ask": "Das TLS-Zertifikat der Domain ist sehr neu und die Nachricht fordert eine Aktion.",

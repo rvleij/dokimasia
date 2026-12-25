@@ -22,7 +22,29 @@ from .features import registrable_domain
 
 log = logging.getLogger(__name__)
 BOUND = {'ordinary', 'shape_only', 'profile_delta', 'stage2'}
+UNBOUND_PROTECTIVE_REASONS = frozenset({
+    'unbound_protective_flag',
+    'unbound_high_risk_quarantine',
+    'stage2_unbound_flag',
+    'stage2_unbound_quarantine',
+})
+MAX_QUARANTINE_MARK_ATTEMPTS = 5
 VERSION = 'profile_action_v1'
+
+
+def protective_delivery_digest(mailbox: str, uv: int, uid: int, snapshot: str) -> str | None:
+    """Cryptographic binding for protective IMAP actions on unbound/malformed headers.
+
+    Kept strictly separate from the shared portal/learning `source_digest` so malformed
+    Message-ID or From headers can still receive protective flags / Tier-A UIDPLUS quarantine
+    moves without ever unlocking learning, grants, payment anchors, or portal authority.
+    """
+    if not mailbox or not isinstance(uv, int) or uv < 1 or not isinstance(uid, int) or uid < 1:
+        return None
+    snap = str(snapshot or '')
+    if not re.fullmatch(r'[a-f0-9]{64}', snap):
+        return None
+    return review_feedback.digest(['profile_protective_delivery_v1', mailbox, int(uv), int(uid), snap])
 
 
 def set_phase(cur, mailbox, mode, actor, reason):
@@ -208,6 +230,8 @@ def intake(cur, *, mailbox, uv, uid, ident=None, snapshot, dossier, action, colo
         return None
     row = decisions._mail_source(cur, mailbox, uv, uid)
     digest = source_digest(row, snapshot)
+    mid_valid = bool(row and obs.mid_digest(row['message_id']))
+    sender_valid = bool(row and sender_ok(row['from_addr']) and dossier.get('sender_unique'))
     if ident is not None:
         binding = _identity(cur, mailbox, uv, uid, ident)
     else:
@@ -224,6 +248,18 @@ def intake(cur, *, mailbox, uv, uid, ident=None, snapshot, dossier, action, colo
         reason = 'profile_delta'
     else:
         reason = 'ordinary'
+    identity_bound = bool(reason in BOUND and mid_valid and sender_valid and digest is not None)
+    dossier_out = dict(dossier or {})
+    if not identity_bound:
+        if reason == 'source_conflict':
+            dossier_out['identity_issue'] = 'source_conflict'
+        elif not mid_valid:
+            dossier_out['identity_issue'] = 'invalid_message_id'
+        else:
+            dossier_out['identity_issue'] = 'unbound_sender'
+        p_dig = protective_delivery_digest(mailbox, uv, uid, snapshot)
+        if p_dig:
+            dossier_out['protective_digest'] = p_dig
     alias = f'{uv}:{uid}'
     if ident is not None:
         cur.execute('''SELECT d.id,s.source_key,s.uidvalidity,s.uid,s.snapshot_digest FROM profile_decision_source s
@@ -250,7 +286,7 @@ def intake(cur, *, mailbox, uv, uid, ident=None, snapshot, dossier, action, colo
         return None
     cur.execute('''INSERT INTO profile_decision_source(mailbox,observation_id,uidvalidity,uid,snapshot_digest,reason,dossier)
                    VALUES(%s,%s,%s,%s,%s,%s,%s) RETURNING source_key''',
-                (mailbox, ident if (ident is not None and binding) else None, uv, uid, snapshot, reason, Json(dossier)))
+                (mailbox, ident if (ident is not None and binding) else None, uv, uid, snapshot, reason, Json(dossier_out)))
     source_key = cur.fetchone()['source_key']
     cur.execute('''INSERT INTO decision(mailbox,kind,source_id,source_version,source_digest,source_folder,
                         profile_source_key,published_at,deadline)
@@ -259,10 +295,28 @@ def intake(cur, *, mailbox, uv, uid, ident=None, snapshot, dossier, action, colo
                 (mailbox, alias, digest or snapshot, source_key))
     decision_id = cur.fetchone()['id']
     state = policy(cur, mailbox)
-    high_risk_move = bool(may_move and _is_high_risk_quarantine(dossier, action))
-    if (reason in BOUND and obs.mid_digest(row['message_id']) and may_flag
-            and (grant or high_risk_move or (not weak and action != 'none' and colour in FLAG_COLOURS))
-            and state['mode'] != 'card_only'):
+    high_risk_move = bool(may_move and _is_high_risk_quarantine(dossier_out, action))
+    is_high_risk_threat = bool(
+        int(dossier_out.get('level') or 0) >= 3 or bool(dossier_out.get('high_confidence_hard'))
+    )
+    can_ordinary_write = bool(
+        identity_bound
+        and may_flag
+        and (grant or high_risk_move or (not weak and action != 'none' and colour in FLAG_COLOURS))
+        and state['mode'] != 'card_only'
+    )
+    can_unbound_protective = bool(
+        not identity_bound
+        and reason != 'source_conflict'
+        and is_high_risk_threat
+        and row and row['status'] == 'classified'
+        and bool(dossier_out.get('protective_digest'))
+        and not dossier_out.get('protected')
+        and may_flag
+        and (high_risk_move or (not weak and action != 'none' and colour in FLAG_COLOURS))
+        and state['mode'] != 'card_only'
+    )
+    if can_ordinary_write:
         if grant:
             eff_action = grant['effect']
             eff_colour = 'orange'
@@ -279,6 +333,19 @@ def intake(cur, *, mailbox, uv, uid, ident=None, snapshot, dossier, action, colo
                         effective_action,policy_id,colour,reason,grant_id,evidence_id) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)''',
                     (mailbox, decision_id, source_key, action, eff_action, state['policy_id'],
                      eff_colour, eff_reason, grant and grant['grant_id'], grant and grant['evidence_id']))
+    elif can_unbound_protective:
+        if high_risk_move:
+            eff_action = 'move'
+            eff_colour = colour if colour in FLAG_COLOURS else 'red'
+            eff_reason = 'stage2_unbound_quarantine' if source_reason == 'stage2' else 'unbound_high_risk_quarantine'
+        else:
+            eff_action = 'flag'
+            eff_colour = colour if colour in FLAG_COLOURS else 'red'
+            eff_reason = 'stage2_unbound_flag' if source_reason == 'stage2' else 'unbound_protective_flag'
+        cur.execute('''INSERT INTO profile_action_outbox(mailbox,decision_id,source_key,ordinary_action,
+                        effective_action,policy_id,colour,reason,grant_id,evidence_id) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,NULL,NULL)''',
+                    (mailbox, decision_id, source_key, action, eff_action, state['policy_id'],
+                     eff_colour, eff_reason))
     return decision_id
 
 
@@ -309,28 +376,39 @@ def enqueue_stage2_action(
     alias = f'{uv}:{uid}'
     row = decisions._mail_source(cur, mailbox, uv, uid)
     digest = source_digest(row, snapshot)
-    cur.execute('''SELECT d.id, d.status, s.source_key, s.snapshot_digest
+    mid_valid = bool(row and obs.mid_digest(row['message_id']))
+    sender_valid = bool(row and sender_ok(row['from_addr']) and dossier.get('sender_unique'))
+    identity_bound = bool(row and mid_valid and sender_valid and digest is not None)
+    dossier_out = dict(dossier or {})
+    if not identity_bound:
+        dossier_out['identity_issue'] = 'invalid_message_id' if not mid_valid else 'unbound_sender'
+        p_dig = protective_delivery_digest(mailbox, uv, uid, snapshot)
+        if p_dig:
+            dossier_out['protective_digest'] = p_dig
+    cur.execute('''SELECT d.id, d.status, s.source_key, s.snapshot_digest, s.reason AS source_reason
                    FROM profile_decision_source s
                    JOIN decision d ON d.mailbox=s.mailbox AND d.profile_source_key=s.source_key
                    WHERE s.mailbox=%s AND s.uidvalidity=%s AND s.uid=%s
                    ORDER BY d.id DESC LIMIT 1''', (mailbox, uv, uid))
     existing = cur.fetchone()
     reused = False
+    existing_conflict = False
     if existing:
         decision_id = existing['id']
         source_key = existing['source_key']
+        existing_conflict = existing.get('source_reason') == 'source_conflict'
         reused = True
         if existing['status'] == 'open':
             cur.execute('UPDATE profile_decision_source SET dossier=%s WHERE source_key=%s',
-                        (Json(dossier), source_key))
+                        (Json(dossier_out), source_key))
     else:
         if decisions._question(cur, mailbox, 'mail', alias, 1):
             # Legacy non-profile decision exists for this delivery; do not collide.
             return {'decision_id': None, 'action_id': None, 'reused': False, 'legacy_exists': True}
-        reason = 'sender_unbound' if (digest is None or not dossier.get('sender_unique')) else 'stage2'
+        reason = 'sender_unbound' if (not sender_valid or digest is None) else 'stage2'
         cur.execute('''INSERT INTO profile_decision_source(mailbox,observation_id,uidvalidity,uid,snapshot_digest,reason,dossier)
                        VALUES(%s,NULL,%s,%s,%s,%s,%s) RETURNING source_key''',
-                    (mailbox, uv, uid, snapshot, reason, Json(dossier)))
+                    (mailbox, uv, uid, snapshot, reason, Json(dossier_out)))
         source_key = cur.fetchone()['source_key']
         cur.execute('''INSERT INTO decision(mailbox,kind,source_id,source_version,source_digest,source_folder,
                             profile_source_key,published_at,deadline)
@@ -353,14 +431,27 @@ def enqueue_stage2_action(
     action_id = None
     skipped_reason = None
     state = policy(cur, mailbox)
-    high_risk_move = bool(may_move and _is_high_risk_quarantine(dossier, action))
+    high_risk_move = bool(may_move and _is_high_risk_quarantine(dossier_out, action))
+    is_high_risk_threat = bool(
+        int(dossier_out.get('level') or 0) >= 3 or bool(dossier_out.get('high_confidence_hard'))
+    )
     eff_action = 'move' if high_risk_move else ('flag' if (may_flag and action != 'none') else None)
     eff_colour = colour if colour in FLAG_COLOURS else ('red' if eff_action == 'move' else 'orange')
+    unbound_ok = bool(
+        not identity_bound
+        and not existing_conflict
+        and is_high_risk_threat
+        and row and row['status'] == 'classified'
+        and bool(dossier_out.get('protective_digest'))
+        and not dossier_out.get('protected')
+    )
     if eff_action is None:
         skipped_reason = 'no_imap_action'
     elif state['mode'] == 'card_only':
         skipped_reason = 'policy_stopped'
-    elif not (row and obs.mid_digest(row['message_id']) and digest is not None and dossier.get('sender_unique')):
+    elif existing_conflict:
+        skipped_reason = 'source_conflict'
+    elif not identity_bound and not unbound_ok:
         skipped_reason = 'source_unbound'
     else:
         cur.execute('''SELECT action_id, effective_action, colour, status FROM profile_action_outbox
@@ -386,7 +477,10 @@ def enqueue_stage2_action(
                 # Action is actively applying/copy_verified; do not collide with in-flight write.
                 action_id = in_flight['action_id']
         if not in_flight:
-            eff_reason = 'stage2_quarantine' if eff_action == 'move' else 'stage2_upgrade'
+            if identity_bound:
+                eff_reason = 'stage2_quarantine' if eff_action == 'move' else 'stage2_upgrade'
+            else:
+                eff_reason = 'stage2_unbound_quarantine' if eff_action == 'move' else 'stage2_unbound_flag'
             cur.execute('''INSERT INTO profile_action_outbox(mailbox,decision_id,source_key,ordinary_action,
                             effective_action,policy_id,colour,reason,grant_id,evidence_id)
                            VALUES(%s,%s,%s,%s,%s,%s,%s,%s,NULL,NULL) RETURNING action_id''',
@@ -489,11 +583,22 @@ def _gate(cur, mailbox, a, cfg):
         return 'policy_stopped'
     if a.get('observation_id') is not None and not _identity(cur, mailbox, a['uidvalidity'], a['uid'], a['observation_id']):
         return 'source_conflict'
-    if not obs.mid_digest(a['message_id']) or source_digest(a, a['snapshot_digest']) != a['source_digest']:
-        return 'source_unbound'
-    if a['from_addr'] in cfg.trusted_senders or a['protected']:
-        return 'protected_contact'
     dossier = a.get('dossier') or {}
+    action_reason = str(a.get('action_reason') or a.get('reason') or '')
+    is_unbound_protective = (
+        action_reason in UNBOUND_PROTECTIVE_REASONS
+        and a.get('grant_id') is None
+    )
+    if is_unbound_protective:
+        expected_pdig = protective_delivery_digest(mailbox, a['uidvalidity'], a['uid'], a['snapshot_digest'])
+        if (a.get('status') != 'classified'
+                or not expected_pdig
+                or dossier.get('protective_digest') != expected_pdig):
+            return 'source_unbound'
+    elif not obs.mid_digest(a['message_id']) or source_digest(a, a['snapshot_digest']) != a['source_digest']:
+        return 'source_unbound'
+    if (a.get('from_addr') and a['from_addr'] in cfg.trusted_senders) or a['protected']:
+        return 'protected_contact'
     high_risk_quarantine = (
         a['grant_id'] is None
         and a['effective_action'] == 'move'
@@ -512,9 +617,11 @@ def _gate(cur, mailbox, a, cfg):
         or cfg.folders.review not in KNOWN_QUARANTINE_FOLDERS
     ):
         return 'move_not_enabled'
-    cur.execute('''SELECT EXISTS (SELECT FROM card_action WHERE mailbox=%s AND addr=%s AND mid=%s
-                                   AND used_at IS NOT NULL AND action IN ('hold','junk')) AS held''',
-                (mailbox, a['from_addr'], a['message_id']))
+    cur.execute('''SELECT EXISTS (SELECT FROM card_action WHERE mailbox=%s
+                                   AND used_at IS NOT NULL AND action IN ('hold','junk')
+                                   AND ((uidvalidity=%s AND uid=%s)
+                                        OR (addr=%s AND mid=%s AND mid IS NOT NULL AND mid <> ''))) AS held''',
+                (mailbox, a['uidvalidity'], a['uid'], a['from_addr'], a['message_id']))
     if cur.fetchone()['held']:
         return 'human_hold'
     if a.get('decision_id') is not None:
@@ -571,7 +678,7 @@ def _dokimasia_owned_upgrade(cur, mailbox: str, decision_id, raw_flags: list[str
     )
 
 
-def _run_flag(db, cur, box, cfg, a):
+def _run_flag(db, cur, box, cfg, a, *, fallback_reason: str = ''):
     action = a['action_id']
     uv, uid = a['uidvalidity'], a['uid']
     level = int((a.get('dossier') or {}).get('level') or 0) or None
@@ -584,6 +691,8 @@ def _run_flag(db, cur, box, cfg, a):
     if opts.thunderbird_labels:
         flags.append(thunderbird_label_for(level, a['colour']))
     proof: dict[str, Any] = {'uidvalidity': uv, 'uid': uid, 'requested': flags}
+    if fallback_reason:
+        proof['fallback_reason'] = fallback_reason
     recovering = a['action_status'] == 'applying'
     try:
         before = box.profile_probe('INBOX', uv, uid, readonly=recovering)
@@ -621,7 +730,9 @@ def _run_flag(db, cur, box, cfg, a):
         # Recovery stays strictly read-only, so _settle_flag_state is skipped here;
         # any leftover Dokimasia-Checked is harmless because warning keywords always win.
         return conclude('succeeded' if verified else 'uncertain', 'flag_verified' if verified else 'ack_unknown')
-    is_stage2_upgrade = str(a.get('action_reason') or a.get('reason') or '') in ('stage2_upgrade', 'stage2_quarantine')
+    is_stage2_upgrade = str(a.get('action_reason') or a.get('reason') or '') in (
+        'stage2_upgrade', 'stage2_quarantine', 'stage2_unbound_flag', 'stage2_unbound_quarantine',
+    )
     existing_flag_hit = bool(current & {x.lower() for x in (r'\Flagged', *ALL_BITS, mg_kw)})
     upgrade_owned = False
     if existing_flag_hit:
@@ -721,7 +832,7 @@ def _run_flag(db, cur, box, cfg, a):
         conclude('uncertain', 'ack_unknown')
 
 
-def _settle_flag_state(box, uv, uid, after, keep, state_level, opts):
+def _settle_flag_state(box, uv, uid, after, keep, state_level, opts, *, folder: str = 'INBOX'):
     """Best-effort post-success cleanup: exactly one Dokimasia state (#106/#112).
 
     Strips other Dokimasia state keywords (e.g. ``Dokimasia-Checked``) with a conditional
@@ -730,7 +841,7 @@ def _settle_flag_state(box, uv, uid, after, keep, state_level, opts):
     """
     try:
         stale = _actions.stale_state_keywords(after.flags, keep=keep)
-        if stale and box.select('INBOX', readonly=False) == uv:
+        if stale and box.select(folder, readonly=False) == uv:
             if after.modseq is not None and getattr(after, 'has_condstore', True):
                 box.profile_unflag(uid, after.modseq, stale)
             else:
@@ -742,6 +853,238 @@ def _settle_flag_state(box, uv, uid, after, keep, state_level, opts):
         _actions.apply_gmail_state_label(box, uid, state_level, opts)
     except Exception as exc:
         log.warning('profile flag gmail label skipped (%s)', type(exc).__name__)
+
+
+def _enqueue_quarantine_mark(cur, mailbox: str, a: dict[str, Any], proof: dict[str, Any]) -> None:
+    """Persist one deduplicated post-move marking request alongside a verified quarantine move."""
+    dest_uv = proof.get('dest_validity')
+    dest_uid = proof.get('dest_uid')
+    target_folder = str(proof.get('target_folder') or proof.get('destination') or '').strip()
+    digest = str(a.get('snapshot_digest') or '').strip()
+    if (not mailbox or not target_folder or not isinstance(dest_uv, int) or dest_uv < 1
+            or not isinstance(dest_uid, int) or dest_uid < 1
+            or not re.fullmatch(r'[0-9a-f]{64}', digest)):
+        return
+    cur.execute("SELECT to_regclass('profile_quarantine_mark') IS NOT NULL AS installed")
+    installed_row = cur.fetchone()
+    if not (installed_row and installed_row.get('installed')):
+        return
+    dossier = a.get('dossier') or {}
+    raw_colour = str(a.get('colour') or 'red').strip().lower()
+    eff_colour = raw_colour if raw_colour in FLAG_COLOURS else 'red'
+    raw_level = int(dossier.get('level') or 0)
+    eff_level = max(1, min(3, raw_level if raw_level > 0 else _actions._level_for_mark(None, eff_colour)))
+    cur.execute(
+        '''INSERT INTO profile_quarantine_mark
+               (mailbox, original_action_id, decision_id, target_folder, dest_validity,
+                dest_uid, snapshot_digest, colour, level, status, reason, proof)
+           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'pending', 'move_verified', %s)
+           ON CONFLICT (mailbox, original_action_id) DO NOTHING''',
+        (mailbox, a['action_id'], a.get('decision_id'), target_folder, dest_uv, dest_uid,
+         digest, eff_colour, eff_level, Json({'source_action_id': a['action_id']})),
+    )
+
+
+def _run_quarantine_mark(db, cur, box, cfg, m: dict[str, Any]) -> str:
+    """Apply and verify destination red flag / Dokimasia-Phishing keyword on a quarantined copy.
+
+    Never repeats COPY or EXPUNGE, never sets \\Seen, and never overwrites a human flag.
+    """
+    mark_id = m['mark_id']
+    mailbox = m['mailbox']
+    folder = str(m['target_folder'] or DEFAULT_QUARANTINE_FOLDER).strip() or DEFAULT_QUARANTINE_FOLDER
+    dest_uv = int(m['dest_validity'])
+    dest_uid = int(m['dest_uid'])
+    digest = str(m['snapshot_digest'] or '')
+    colour = str(m['colour'] or 'red')
+    level = int(m['level'] or 3)
+    attempts = int(m.get('attempts') or 0) + 1
+    opts = _actions.label_opts(cfg)
+    state_level = _actions._level_for_mark(level, colour)
+    mg_kw = dokimasia_keyword_for(level, colour)
+    colour_flags = FLAG_COLOURS[colour] if opts.apple_mail_colours else ()
+    flags = [r'\Flagged', *colour_flags, mg_kw]
+    if opts.thunderbird_labels:
+        flags.append(thunderbird_label_for(level, colour))
+    proof: dict[str, Any] = {
+        **(m.get('proof') or {}),
+        'target_folder': folder,
+        'dest_validity': dest_uv,
+        'dest_uid': dest_uid,
+        'requested': flags,
+        'attempts': attempts,
+    }
+
+    def save(status: str, reason: str) -> str:
+        with db:
+            cur.execute(
+                '''UPDATE profile_quarantine_mark
+                      SET status=%s, reason=%s, attempts=%s, proof=%s, updated_at=now()
+                    WHERE mark_id=%s AND mailbox=%s''',
+                (status, reason, attempts, Json(proof), mark_id, mailbox),
+            )
+            _event(cur, m['original_action_id'], f'quarantine_mark:{reason}', {
+                'status': status, 'mark_id': mark_id, **proof,
+            })
+        return status
+
+    def retry_or_fail(reason: str) -> str:
+        if attempts >= MAX_QUARANTINE_MARK_ATTEMPTS:
+            return save('failed', f'{reason}_exhausted')
+        return save('pending', reason)
+
+    if effective_mode(cur, cfg) in ('dark', 'card_only') or not cfg.actions.flag_review:
+        return 'pending'
+    if m.get('decision_id') is not None:
+        cur.execute('SELECT status FROM decision WHERE id=%s AND mailbox=%s', (m['decision_id'], mailbox))
+        drow = cur.fetchone()
+        if drow and drow['status'] in ('answered', 'expired', 'withdrawn'):
+            return save('superseded', 'decision_resolved')
+
+    try:
+        before = box.profile_probe(folder, dest_uv, dest_uid, readonly=False)
+    except Exception as exc:
+        log.warning('quarantine mark probe failed (%s)', type(exc).__name__)
+        return retry_or_fail('retryable_probe_error')
+    if before is None or before.digest != digest:
+        return save('superseded', 'dest_absent')
+    current = {value.lower() for value in before.flags}
+    if r'\deleted' in current:
+        return save('superseded', 'source_deleted')
+
+    supports_custom_kw = getattr(before, 'supports_custom_keywords', None)
+    if supports_custom_kw is None:
+        supports_custom_kw = bool(getattr(box, 'supports_custom_keywords', True))
+    tier_a = bool(before.writable_flags)
+    tier_b = (not tier_a) and bool(getattr(before, 'basic_writable_flags', False))
+    gmail_mode = (not supports_custom_kw)
+    if gmail_mode:
+        effective_flags = [r'\Flagged'] if opts.gmail_star_warnings else []
+        proof['requested'] = effective_flags
+        proof['custom_keywords'] = False
+    else:
+        effective_flags = list(flags)
+    wanted = {value.lower() for value in effective_flags}
+    colour_bits = {value.lower() for value in ALL_BITS}
+
+    def owns_flag(values: set[str]) -> bool:
+        if gmail_mode:
+            return (not effective_flags) or (r'\flagged' in values)
+        return wanted <= values and (colour_bits & wanted) == (colour_bits & values)
+
+    if owns_flag(current) and not _actions.stale_state_keywords(before.flags, keep=mg_kw):
+        proof['already_marked'] = True
+        return save('verified', 'mark_verified')
+
+    # Never overwrite an existing human flag; only modify when unflagged or proven Dokimasia-owned.
+    existing_flag_hit = bool(current & {x.lower() for x in (r'\Flagged', *ALL_BITS, mg_kw)})
+    dokimasia_owned = False
+    if existing_flag_hit:
+        dokimasia_owned = _dokimasia_owned_upgrade(
+            cur, mailbox, m.get('decision_id'), list(before.flags), supports_custom_kw,
+        )
+        if not dokimasia_owned:
+            return save('superseded', 'existing_human_flag')
+
+    can_gmail = bool(gmail_mode or getattr(before, 'supports_gmail_labels', False))
+    if not tier_a and not tier_b and not can_gmail:
+        return save('unsupported', 'flags_unsupported')
+
+    stale_bits = (
+        [b for b in ALL_BITS if b.lower() in current and b.lower() not in wanted]
+        if (dokimasia_owned and not gmail_mode) else []
+    )
+    stale_kw = (
+        _actions.stale_state_keywords(before.flags, keep=mg_kw)
+        if not gmail_mode else []
+    )
+    to_remove = list(dict.fromkeys([*stale_bits, *stale_kw]))
+
+    try:
+        if tier_a:
+            cur_modseq = before.modseq
+            if to_remove:
+                un_res = box.profile_unflag(dest_uid, cur_modseq, to_remove)
+                if un_res == 'modified':
+                    return retry_or_fail('retryable_flags_changed')
+                if un_res == 'rejected':
+                    return save('unsupported', 'store_rejected')
+                re_probe = box.profile_probe(folder, dest_uv, dest_uid, readonly=False)
+                if re_probe is None or re_probe.digest != digest or re_probe.modseq is None:
+                    return retry_or_fail('retryable_reprobe_failed')
+                cur_modseq = re_probe.modseq
+            res = box.profile_flag(dest_uid, cur_modseq, effective_flags)
+            if res == 'modified':
+                return retry_or_fail('retryable_flags_changed')
+            if res == 'rejected':
+                return save('unsupported', 'store_rejected')
+            after = box.profile_probe(folder, dest_uv, dest_uid, readonly=True)
+            if after and after.digest == digest and owns_flag({v.lower() for v in after.flags}):
+                proof['flagged'] = True
+                _settle_flag_state(box, dest_uv, dest_uid, after, mg_kw, state_level, opts, folder=folder)
+                return save('verified', 'mark_verified')
+            return retry_or_fail('retryable_readback_mismatch')
+
+        # Tier B or Gmail fallback.
+        wrote_all = True
+        if tier_b:
+            if to_remove:
+                for tok in to_remove:
+                    box.remove_flag(dest_uid, tok)
+            if effective_flags:
+                if before.modseq is not None and getattr(before, 'has_condstore', False):
+                    res_b = box.profile_flag(dest_uid, before.modseq, effective_flags)
+                    if res_b == 'modified':
+                        return retry_or_fail('retryable_flags_changed')
+                    if res_b == 'rejected':
+                        return save('unsupported', 'store_rejected')
+                    wrote_all = res_b == 'accepted'
+                else:
+                    for flag_tok in effective_flags:
+                        if not box.add_flag(dest_uid, flag_tok):
+                            wrote_all = False
+                            break
+        gmail_labelled = False
+        if can_gmail:
+            try:
+                gmail_labelled = bool(_actions.apply_gmail_state_label(box, dest_uid, state_level, opts))
+            except Exception as exc:
+                log.warning('quarantine mark gmail label skipped (%s)', type(exc).__name__)
+        after = box.profile_probe(folder, dest_uv, dest_uid, readonly=True)
+        proof['flagged'] = bool(tier_b and effective_flags and wrote_all)
+        proof['gmail_labelled'] = gmail_labelled
+        if (after and after.digest == digest
+                and (not tier_b or (wrote_all and owns_flag({v.lower() for v in after.flags})))
+                and (proof['flagged'] or gmail_labelled)):
+            if tier_b and not gmail_mode:
+                _settle_flag_state(box, dest_uv, dest_uid, after, mg_kw, state_level, opts, folder=folder)
+            return save('verified', 'mark_verified')
+        if not wrote_all and not gmail_labelled:
+            return save('unsupported', 'store_rejected')
+        return retry_or_fail('retryable_readback_mismatch')
+    except Exception as exc:
+        log.warning('quarantine mark execution error (%s)', type(exc).__name__)
+        return retry_or_fail('retryable_imap_error')
+
+
+def _drain_quarantine_marks(db, cur, mailbox: str, cfg, box, limit: int) -> None:
+    """Process pending durable quarantine marking requests independently of COPY/EXPUNGE."""
+    cur.execute("SELECT to_regclass('profile_quarantine_mark') IS NOT NULL AS installed")
+    row = cur.fetchone()
+    if not (row and row.get('installed')):
+        return
+    if effective_mode(cur, cfg) in ('dark', 'card_only') or not cfg.actions.flag_review:
+        return
+    cur.execute(
+        '''SELECT * FROM profile_quarantine_mark
+            WHERE mailbox=%s AND status='pending'
+            ORDER BY mark_id LIMIT %s''',
+        (mailbox, limit),
+    )
+    for m in cur.fetchall() or ():
+        with telemetry.span('profile_action', profile_effect='mark_quarantine') as step:
+            st = _run_quarantine_mark(db, cur, box, cfg, m)
+            step.finish('ok' if st == 'verified' else st, profile_effect='mark_quarantine', verified=st == 'verified')
 
 
 def _run_move(db, cur, box, cfg, a):
@@ -757,9 +1100,11 @@ def _run_move(db, cur, box, cfg, a):
     proof = dict(a['proof'] or {}, uidvalidity=uv, uid=uid, target_folder=target_folder, destination=target_folder)
     digest = a['snapshot_digest']
 
-    def finish(status, reason):
+    def finish(status, reason, *, enqueue_mark: bool = False):
         with db:
             _finish(cur, action, status, reason, proof)
+            if enqueue_mark and status == 'succeeded' and reason == 'moved_verified':
+                _enqueue_quarantine_mark(cur, cfg.imap.mailbox, a, proof)
 
     def dest_ok():
         folder = proof.get('target_folder') or target_folder
@@ -777,7 +1122,7 @@ def _run_move(db, cur, box, cfg, a):
             return finish('uncertain', 'move_readback_unavailable')
         proof.update(copy_verified=bool(copied), source_absent=bool(copied and src is None))
         if copied and src is None and a['stage'] == 'expunge':
-            return finish('succeeded', 'moved_verified')
+            return finish('succeeded', 'moved_verified', enqueue_mark=True)
         return finish('uncertain', 'source_not_confirmed' if copied else 'copy_not_verified')
 
     if a['action_status'] != 'pending':
@@ -794,7 +1139,9 @@ def _run_move(db, cur, box, cfg, a):
     if not before or before.digest != digest or (not tier_a and not tier_b) or r'\deleted' in before_flags_low:
         return finish('no_effect', 'source_not_verified')
     if r'\flagged' in before_flags_low:
-        is_stage2_move = str(a.get('action_reason') or a.get('reason') or '') in ('stage2_upgrade', 'stage2_quarantine')
+        is_stage2_move = str(a.get('action_reason') or a.get('reason') or '') in (
+            'stage2_upgrade', 'stage2_quarantine', 'stage2_unbound_quarantine',
+        )
         supports_kw = getattr(before, 'supports_custom_keywords', None)
         if supports_kw is None:
             supports_kw = bool(getattr(box, 'supports_custom_keywords', True))
@@ -804,7 +1151,12 @@ def _run_move(db, cur, box, cfg, a):
             return finish('no_effect', 'source_not_verified')
     # Unread guard: if the human already opened the message (\Seen), fall back to flagging in INBOX.
     if r'\seen' in before_flags_low and a['grant_id'] is None:
-        return _run_flag(db, cur, box, cfg, a)
+        return _run_flag(db, cur, box, cfg, a, fallback_reason='already_seen')
+    # Tier-B (no UIDPLUS COPYUID) requires a valid Message-ID to prove destination identity;
+    # never infer a copy by scanning recent UIDs for identical bytes — fall back to INBOX flag.
+    has_uidplus_copy = bool(tier_a or getattr(before, 'has_uidplus', False))
+    if not has_uidplus_copy and not obs.mid_digest(a.get('message_id')):
+        return _run_flag(db, cur, box, cfg, a, fallback_reason='tier_b_unbound_flag_only')
     proof['tier'] = 'condstore' if tier_a else 'basic'
     with db:
         veto = _gate(cur, cfg.imap.mailbox, a, cfg)
@@ -817,7 +1169,7 @@ def _run_move(db, cur, box, cfg, a):
             return finish('uncertain', 'folder_create_failed')
         import inspect
         mapping = None
-        if tier_a or getattr(before, 'has_uidplus', False):
+        if has_uidplus_copy:
             if 'destination' in inspect.signature(box.profile_copy).parameters:
                 mapping = box.profile_copy(uid, destination=target_folder)
             else:
@@ -860,9 +1212,13 @@ def _run_move(db, cur, box, cfg, a):
                 or r'\deleted' in {v.lower() for v in source.flags}):
             return finish('uncertain', 'source_not_confirmed')
     else:
+        src_flags_low = {v.lower() for v in source.flags} if source else set()
+        # Even without CONDSTORE, recheck source flags for human read/flag/delete changes before cleanup.
         if (not source or source.digest != digest
                 or not getattr(source, 'basic_writable_deleted', False)
-                or r'\deleted' in {v.lower() for v in source.flags}):
+                or r'\deleted' in src_flags_low
+                or (r'\seen' in src_flags_low and r'\seen' not in before_flags_low)
+                or (r'\flagged' in src_flags_low and r'\flagged' not in before_flags_low)):
             return finish('uncertain', 'source_not_confirmed')
     with db:
         veto = _gate(cur, cfg.imap.mailbox, a, cfg)
@@ -1444,8 +1800,10 @@ def drain(dsn, cfg, box, *, limit=30):
                            WHERE o.mailbox=%s AND o.status IN ('pending','applying','copy_verified')
                            ORDER BY (o.status='pending'),o.action_id LIMIT %s''', (mailbox, limit))
             todo = cur.fetchall()
+            halted = False
             for item in todo:
-                key = json.dumps(['decision-mail', mailbox, item['from_addr']])
+                lock_sender = item['from_addr'] if item['from_addr'] else f"uid:{item['uidvalidity']}:{item['uid']}"
+                key = json.dumps(['decision-mail', mailbox, lock_sender])
                 cur.execute('SELECT pg_advisory_lock(hashtextextended(%s, 0))', (key,))
                 try:
                     cur.execute('''SELECT o.status AS action_status,o.action_id,o.decision_id,o.effective_action,o.colour,o.policy_id,
@@ -1469,9 +1827,12 @@ def drain(dsn, cfg, box, *, limit=30):
                         with db:
                             worker_pause_mailbox(cur, mailbox, 'uncertain_action')
                     if status in ('applying','copy_verified','uncertain'):
+                        halted = True
                         break  # do not start another write in the cycle of an ambiguous operation
                 finally:
                     cur.execute('SELECT pg_advisory_unlock(hashtextextended(%s, 0))', (key,))
+            if not halted:
+                _drain_quarantine_marks(db, cur, mailbox, cfg, box, limit)
     box.select('INBOX', readonly=False)
 
 
