@@ -41,7 +41,7 @@ NEG_CACHE_HOURS = 24
 CT_DAILY_QUOTA = 20
 CT_YOUNG_DAYS = 30
 
-_QTYPE_MAP = {"CNAME": 5, "MX": 15, "TXT": 16}
+_QTYPE_MAP = {"A": 1, "CNAME": 5, "MX": 15, "TXT": 16}
 _HOSTNAME_RE = re.compile(
     r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
 )
@@ -268,7 +268,11 @@ def _parse_dns_response(packet: bytes, expected_txid: int, qtype: int) -> list[s
             raise ValueError("truncated DNS rdata")
 
         if rclass == 1 and rtype == qtype:
-            if qtype == 5:  # CNAME
+            if qtype == 1:  # A
+                if rdlength != 4:
+                    raise ValueError("invalid A rdata")
+                records.append(socket.inet_ntoa(packet[offset:rdata_end]))
+            elif qtype == 5:  # CNAME
                 if rdlength < 1:
                     raise ValueError("truncated CNAME rdata")
                 target, _ = _decode_dns_name(packet, offset)
@@ -362,7 +366,7 @@ def _tcp_dns_query(ns: str, port: int, query: bytes, *, timeout: float) -> bytes
 
 def _udp_dns_query(name: str, qtype: str | int, *, timeout: float = DNS_TIMEOUT_S,
                    nameservers: list[str] | tuple[str, ...] | None = None) -> list[str] | None:
-    """Compact RFC 1035 pure-stdlib UDP (with TCP TC=1 fallback) DNS query for CNAME (5), MX (15), or TXT (16).
+    """Compact RFC 1035 pure-stdlib UDP (with TCP TC=1 fallback) DNS query for A, CNAME, MX, or TXT.
 
     Returns list[str] on a valid response (including NXDOMAIN -> []), or None on
     any socket, timeout, or parse error (fail-open).
@@ -370,7 +374,7 @@ def _udp_dns_query(name: str, qtype: str | int, *, timeout: float = DNS_TIMEOUT_
     if isinstance(qtype, str):
         qtype_num = _QTYPE_MAP.get(qtype.strip().upper())
     else:
-        qtype_num = int(qtype) if int(qtype) in (5, 15, 16) else None
+        qtype_num = int(qtype) if int(qtype) in _QTYPE_MAP.values() else None
     if qtype_num is None:
         return None
     try:

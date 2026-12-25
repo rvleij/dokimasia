@@ -177,6 +177,7 @@ def patched_compose(raw, current, tag):
 
 def compose_images():
     services = json.loads(d.command(*d.compose(), 'config', '--format', 'json'))['services']
+    d.validate_attested_services(services)
     return {u: services[s]['image'] for u, s in d.active_services().items()}
 
 
@@ -454,52 +455,63 @@ def _container_dsn_for_migrate(
     pg_host: str = 'postgres',
     pg_port: int = 5432,
 ) -> str:
-    """Ensure the DSN passed to containerized `dokimasia-migrate` targets the Compose DB host, not loopback."""
-    from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
+    """Translate a single local libpq endpoint for the migration container."""
+    from urllib.parse import unquote
+    import psycopg2
+    from psycopg2.extensions import parse_dsn
+
     raw = str(dsn or '').strip()
-    if not raw:
+    if not raw or any(c in dsn for c in ('\x00', '\r', '\n')):
+        raise ValueError('invalid migration DSN')
+    try:
+        options = parse_dsn(raw)
+    except (psycopg2.Error, ValueError):
+        # libpq errors can quote the original DSN, including secrets.
+        raise ValueError('invalid migration DSN') from None
+
+    # A service file or failover list cannot be mapped to a single Compose
+    # endpoint without potentially migrating the wrong database.
+    targets = ('host', 'hostaddr', 'port')
+    if 'service' in options or any(',' in options.get(k, '') for k in targets):
+        raise ValueError('migration DSN requires a single explicit database target')
+    addr = options.get('hostaddr')
+    if addr:
+        try:
+            ipaddress.ip_address(addr)
+        except ValueError:
+            raise ValueError('invalid migration hostaddr') from None
+    # hostaddr selects the network address even if host also names a TLS peer.
+    if not _is_loopback_pg_host(addr or options.get('host', '')):
         return raw
-    host_fmt = f'[{pg_host}]' if (':' in pg_host and not pg_host.startswith('[')) else pg_host
-    if raw.lower().startswith(('postgres://', 'postgresql://')):
-        parsed = urlsplit(raw)
-        q_pairs = parse_qsl(parsed.query, keep_blank_values=True)
-        q_host = next((v.strip() for k, v in q_pairs if k == 'host'), '')
-        q_hostaddr = next((v.strip() for k, v in q_pairs if k == 'hostaddr'), '')
-        eff_host = q_host or (parsed.hostname or '')
-        if not _is_loopback_pg_host(eff_host) and (not q_hostaddr or not _is_loopback_pg_host(q_hostaddr)):
-            return raw
-        userinfo, sep, _hostport = parsed.netloc.rpartition('@')
-        new_netloc = f'{userinfo}@{host_fmt}:{pg_port}' if sep else f'{host_fmt}:{pg_port}'
-        filtered_q = [(k, v) for k, v in q_pairs if k not in ('host', 'port', 'hostaddr')]
-        return urlunsplit((
-            parsed.scheme,
-            new_netloc,
-            parsed.path,
-            urlencode(filtered_q, quote_via=quote),
-            parsed.fragment,
-        ))
-    pairs = _parse_libpq_kv_dsn(raw)
-    if pairs is None:
-        return raw
-    kv: dict[str, str] = {}
-    order: list[str] = []
-    for k, v in pairs:
-        kl = k.lower()
-        if kl not in kv:
-            order.append(kl)
-        kv[kl] = v
-    eff_host = kv.get('host', '')
-    eff_hostaddr = kv.get('hostaddr', '')
-    if not _is_loopback_pg_host(eff_host) and (not eff_hostaddr or not _is_loopback_pg_host(eff_hostaddr)):
-        return raw
-    kv['host'] = pg_host
-    kv['port'] = str(pg_port)
-    kv.pop('hostaddr', None)
-    order = [k for k in order if k != 'hostaddr']
-    for k in ('host', 'port'):
-        if k not in order:
-            order.append(k)
-    return ' '.join(f'{k}={_format_libpq_value(kv[k])}' for k in order)
+
+    expected = {k: v for k, v in options.items() if k != 'hostaddr'}
+    expected.update(host=pg_host, port=str(pg_port))
+    if raw.startswith(('postgres://', 'postgresql://')):
+        # Preserve libpq URI syntax verbatim for non-target fields. Unlike
+        # form encoding, a literal "+" is data and "#" is not a fragment.
+        scheme, _, rest = raw.partition('://')
+        location, _, query = rest.partition('?')
+        authority, slash, path = location.partition('/')
+        userinfo, at, _ = authority.rpartition('@')
+        host = f'[{pg_host}]' if ':' in pg_host else pg_host
+        result = f'{scheme}://{userinfo}{at}{host}:{pg_port}{slash}{path}'
+        retained = [part for part in query.split('&')
+                    if part and unquote(part.partition('=')[0]) not in targets]
+        if retained:
+            result += '?' + '&'.join(retained)
+    else:
+        pairs = _parse_libpq_kv_dsn(raw)
+        if pairs is None:
+            raise ValueError('invalid migration DSN')
+        order = dict.fromkeys([k for k, _ in pairs] + ['host', 'port'])
+        result = ' '.join(f'{k}={_format_libpq_value(expected[k])}' for k in order if k in expected)
+
+    try:
+        if parse_dsn(result) != expected:
+            raise ValueError('migration DSN rewrite changed connection parameters')
+    except psycopg2.Error:
+        raise ValueError('invalid rewritten migration DSN') from None
+    return result
 
 
 def _acquire_exclusive_lock(
@@ -523,12 +535,12 @@ def _acquire_exclusive_lock(
 
 def _stage_job_owner_env(run_dir: Path, tx_id: str, *, pg_host: str = 'postgres') -> Path:
     """Create a job-only 0600 env file containing owner + role passwords for the temporary migration job."""
-    from dokimasia.migrate import REQUIRED_COMPOSE_SCHEMA, resolve_dsn
+    compose_schema = d.require_host_schema(os.environ.get('DOKIMASIA_COMPOSE_SCHEMA'))
+    from dokimasia.migrate import resolve_dsn
     env_dir = run_dir / 'migrate-env'
     env_dir.mkdir(mode=0o700, exist_ok=True)
     os.chmod(env_dir, 0o700)
     env_path = env_dir / f'{tx_id}.env'
-    compose_schema = os.environ.get('DOKIMASIA_COMPOSE_SCHEMA', '').strip() or str(REQUIRED_COMPOSE_SCHEMA)
     dsn = _container_dsn_for_migrate(resolve_dsn(host_side=False), pg_host=pg_host)
     lines = [f'DOKIMASIA_DSN={dsn}', f'DOKIMASIA_COMPOSE_SCHEMA={compose_schema}']
     for key in (
@@ -847,6 +859,9 @@ def deploy(tag, *, network_compose=None, rename_daemons=False, extractor_tag=Non
     d.instance_config_proof()
     path = d.base_compose_path()
     ext_path = d.overlay_compose_path()
+    if not ext_path.is_file():
+        raise ValueError('attested deployment requires the managed attachment overlay. '
+                         'Use the standard host helper for public Compose installations.')
     original = path.read_bytes()
     ext_original = ext_path.read_bytes()
     staged = network_compose.read_bytes() if network_compose else original
@@ -1147,6 +1162,27 @@ def apply_config(*, restart_daemons=False, restart_all=False, dry_run=False):
     return result
 
 
+def _recover_legacy_handoff():
+    """Only the old detached updater can request recovery of its own fast-forward.
+
+    An interactive invocation with a missing schema must never move a checkout.
+    The recovery helper independently verifies Git ancestry and the live fleet.
+    """
+    if not os.environ.get('DOKIMASIA_WATCH_ROOT'):
+        return
+    try:
+        args = Path(f'/proc/{os.getppid()}/cmdline').read_bytes().split(b'\0')
+        module = args.index(b'-m')
+        if args[module + 1:module + 5] != [b'dokimasia.auto_update', b'--run-detached', b'--track', b'attested']:
+            return
+        target = args[args.index(b'--target-sha') + 1].decode('ascii')
+    except (OSError, ValueError, IndexError):
+        return
+    if d.COMMIT.fullmatch(target):
+        from dokimasia.host_upgrade import restore_attested_predecessor
+        restore_attested_predecessor(d.ROOT, target)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='verb', required=True)
@@ -1175,6 +1211,14 @@ def main():
     sub.add_parser('verify')
     args = parser.parse_args()
     try:
+        if args.verb in ('deploy', 'migrate', 'install-017'):
+            try:
+                d.require_host_schema(os.environ.get('DOKIMASIA_COMPOSE_SCHEMA'))
+            except ValueError as exc:
+                print('dokimasia-deploy: ' + str(exc), file=sys.stderr)
+                if args.verb == 'deploy':
+                    _recover_legacy_handoff()
+                return 75
         if args.verb in ('migrate', 'install-017'):
             migrate(args.commit)
             return 0

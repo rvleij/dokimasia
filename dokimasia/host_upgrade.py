@@ -32,13 +32,15 @@ import re
 import secrets
 import subprocess
 import sys
+import tempfile
 import time
 
+from . import deployed
 from . import legacy_backups as _backup_job
 from . import service_env as _service_env
 
 EXIT_CUSTOM_EDITS_HOLD = 76
-COMPOSE_SCHEMA_TARGET = 2
+COMPOSE_SCHEMA_TARGET = _service_env.COMPOSE_SCHEMA_TARGET
 BRIDGE_MIGRATE_RETRY_DELAY_S = 4.0
 
 MANAGED_COMPOSE_FILES = (
@@ -167,10 +169,11 @@ def detect_custom_managed_edits(
         return modified
     if (install_dir / ".git").exists():
         proc = run_cmd(["git", "status", "--porcelain", "--", *MANAGED_COMPOSE_FILES], cwd=install_dir, timeout=15)
-        if proc.returncode == 0:
-            for line in proc.stdout.splitlines():
-                if len(line) >= 4:
-                    modified.append(line[3:].strip())
+        if proc.returncode != 0:
+            return list(MANAGED_COMPOSE_FILES)
+        for line in proc.stdout.splitlines():
+            if len(line) >= 4:
+                modified.append(line[3:].strip())
     return sorted(set(modified))
 
 
@@ -288,6 +291,77 @@ def _stop_shared_writer(base_cmd, cwd, run_cmd):
     return not check.returncode and not check.stdout.strip()
 
 
+def _effective_compose(root: Path, config: Path) -> tuple[Path, Path]:
+    return tuple((root / resolver(root=root, config=config)).resolve()
+                 for resolver in (deployed.base_compose_path, deployed.overlay_compose_path))
+
+
+def restore_attested_predecessor(install_dir: Path, target_sha: str, *, run_cmd=None) -> bool:
+    """Undo an updater fast-forward only before deployment and after full predecessor proof.
+
+    Older updaters verify the predecessor *after* merging the target. Supply the
+    verifier with the predecessor's tracked Compose files in a private directory
+    while retaining the actual Docker fleet, mounted configs and deployment record.
+    The calling updater verifies again against the real checkout on return.
+    """
+    run_cmd = run_cmd or _default_run_cmd
+    root = install_dir.resolve()
+    if (not deployed.COMMIT.fullmatch(target_sha) or
+            Path(os.environ.get("DOKIMASIA_WATCH_ROOT") or "/").resolve() != root):
+        return False
+
+    def git(*args):
+        proc = run_cmd(["git", "-c", f"safe.directory={root}", *args], cwd=root, timeout=30)
+        proc.check_returncode()
+        return proc.stdout
+
+    try:
+        config = Path(os.environ["DOKIMASIA_CONFIG_DIR"]).resolve()
+        record_path = config / "deployed.json"
+        record = record_path.read_bytes()
+        old = json.loads(record)["commit"]
+        if not deployed.COMMIT.fullmatch(old) or old == target_sha:
+            return False
+
+        def unchanged():
+            return (git("rev-parse", "--abbrev-ref", "HEAD").strip() == "main"
+                    and git("rev-parse", "HEAD", "ORIG_HEAD").splitlines() == [target_sha, old]
+                    and not git("status", "--porcelain", "--untracked-files=no")
+                    and record_path.read_bytes() == record)
+
+        if not unchanged():
+            return False
+        git("merge-base", "--is-ancestor", old, target_sha)
+        with tempfile.TemporaryDirectory(prefix="dokimasia-verify-") as tmp:
+            env = {**os.environ, "DOKIMASIA_WATCH_ROOT": tmp, "DOKIMASIA_CONFIG_DIR": str(config)}
+            paths = _effective_compose(root, config)
+            originals = {path: path.read_bytes() for path in paths}
+            for key, path in zip(("DOKIMASIA_COMPOSE_BASE", "DOKIMASIA_COMPOSE_OVERLAY"), paths):
+                if not path.is_relative_to(root):
+                    env[key] = str(path)
+                    continue
+                rel = path.relative_to(root)
+                proof = Path(tmp) / rel
+                proof.parent.mkdir(parents=True, exist_ok=True)
+                if git("ls-tree", old, "--", str(rel)):
+                    proof.write_text(git("cat-file", "blob", f"{old}:{rel}"), encoding="utf-8")
+                elif not git("ls-tree", target_sha, "--", str(rel)):
+                    # Preserve the actual site's untracked overlay, never a default.
+                    proof.write_bytes(originals[path])
+                else:
+                    return False
+                env[key] = str(proof)
+            verify = run_cmd([sys.executable, str(root / "scripts/dokimasia-deploy.py"), "verify"],
+                             cwd=root, env=env, timeout=60)
+            if (verify.returncode or not unchanged() or paths != _effective_compose(root, config)
+                    or any(path.read_bytes() != content for path, content in originals.items())):
+                return False
+            git("reset", "--keep", old)
+            return True
+    except (OSError, KeyError, ValueError, TypeError, RuntimeError, subprocess.SubprocessError):
+        return False
+
+
 def run_host_upgrade(
     install_dir: Path,
     *,
@@ -312,8 +386,12 @@ def run_host_upgrade(
     """
     run_cmd = _default_run_cmd if run_cmd is None else run_cmd
     install_dir = install_dir.resolve()
+    if mode == "attested-bridge":
+        config_dir = config_dir or Path(os.environ.get("DOKIMASIA_CONFIG_DIR") or "config")
+        env_file = env_file or Path(os.environ.get("DOKIMASIA_ENV_FILE") or ".env")
+        config_dir, env_file = install_dir / config_dir, install_dir / env_file
     cfg_dir = (config_dir or (install_dir / "config")).resolve()
-    env_path = (env_file or (install_dir / ".env")).resolve()
+    env_path = (env_file or (install_dir / ".env")).absolute()
     plan = inspect_host_layout(
         install_dir,
         config_dir=cfg_dir,
@@ -325,94 +403,28 @@ def run_host_upgrade(
         return 0, plan
 
     if mode == "attested-bridge":
-        if plan["custom_managed_edits"]:
-            return EXIT_CUSTOM_EDITS_HOLD, {
-                "ok": False,
-                "code": "custom_edits_hold",
-                "custom_managed_edits": plan["custom_managed_edits"],
-                "error": "Refusing automatic attested bridge because managed Compose files have custom local edits.",
-            }
         effective_sha = (target_sha or commit).strip()
-        if not effective_sha or not tag.strip():
-            return 1, {
-                "ok": False,
-                "code": "attested_bridge_missing_args",
-                "error": "--attested-bridge requires --target-sha and --tag",
-            }
-
-    # 1. Generate missing least-privilege DB / portal env values without overwriting existing ones.
-    added_keys = ensure_missing_env_keys(env_path)
-
-    # 2. Prepare host service env projections & verify rendered Compose config BEFORE cutover.
-    if (cfg_dir / "instance.toml").is_file():
-        _service_env.prepare(cfg_dir, env_file=env_path)
-
-    if config_dir is not None:
-        run_cmd = partial(run_cmd, env={**os.environ, "DOKIMASIA_CONFIG_DIR": str(cfg_dir)})
-    base_cmd = _compose_cmd(install_dir, compose_files=compose_files, env_file=env_path, profiles=profiles)
-    cfg_proc = run_cmd([*base_cmd, "config", "--format", "json"], cwd=install_dir, timeout=60)
-    if cfg_proc.returncode != 0:
-        return 1, {"ok": False, "code": "compose_config_failed", "error": "docker compose config failed"}
-    rendered = json.loads(cfg_proc.stdout)
-    if (cfg_dir / "instance.toml").is_file():
-        _service_env.validate_rendered(cfg_dir, rendered, env_file=env_path)
-
-    services = rendered["services"]
-    isolated = any((svc.get("environment") or {}).get("DOKIMASIA_MAILBOX_LABEL")
-                   for svc in services.values())
-    if not isolated and "compose.isolated.yaml" in plan["custom_overrides_preserved"]:
-        return 1, {"ok": False, "code": "isolated_overlay_omitted",
-                   "error": "Include -f compose.yaml -f compose.isolated.yaml and your other overrides."}
-    if isolated:
-        verify = services.get("migrate", {}).get("environment", {}).get("DOKIMASIA_VERIFY_MAILBOX_ROLES")
-        if verify != "1" or "dokimasia" in services or mode == "attested-bridge":
-            return 1, {"ok": False, "code": "regenerate_isolated_overlay",
-                       "error": "Regenerate the isolation overlay and use the explicit Compose cutover."}
-
-    # 3. Quarantine before any schema change. Custom bind mounts require the host path.
-    try:
-        if legacy_backup_dir is None:
-            quarantined = _quarantine_ops_volume(
-                rendered, tag.strip() if mode == "attested-bridge" else "", install_dir, run_cmd)
-        else:
-            if not legacy_backup_dir.is_dir():
-                raise _backup_job.BackupError("legacy directory unavailable")
-            result = _backup_job.quarantine_legacy_backups(legacy_backup_dir, install_dir / "backups-legacy-untrusted")
-            if result["skipped"]:
-                raise _backup_job.BackupError("unexpected legacy backup entries")
-            quarantined = result["moved"]
-    except (OSError, KeyError, ValueError, _backup_job.BackupError, subprocess.TimeoutExpired):
-        return 1, {"ok": False, "code": "legacy_quarantine_failed",
-                   "error": "Check the ops volume or supply --legacy-backup-dir for custom storage."}
-
-    if mode == "attested-bridge":
-        effective_sha = (target_sha or commit).strip()
-        deploy_env = {**os.environ, "DOKIMASIA_COMPOSE_SCHEMA": str(COMPOSE_SCHEMA_TARGET)}
-        # 4a. Take pre-migration PostgreSQL backup before touching attested services or schema.
-        backup_name = ""
+        deploy_env = {**os.environ, "DOKIMASIA_COMPOSE_SCHEMA": str(COMPOSE_SCHEMA_TARGET),
+                      "DOKIMASIA_CONFIG_DIR": str(cfg_dir), "DOKIMASIA_WATCH_ROOT": str(install_dir),
+                      "DOKIMASIA_ENV_FILE": str(env_path)}
         try:
-            from . import auto_update as _auto_update
-
-            au_cfg = _auto_update.resolve_config()
-            cand_mig = _auto_update._highest_migration_in_git(install_dir, effective_sha)
-            backup_name, _db_ver = _auto_update.backup_database_if_migrating(
-                candidate_max_version=cand_mig,
-                target_sha=effective_sha,
-                cfg=au_cfg,
-                backup_image=tag.strip(),
-                rendered=rendered,
-                compose_project=rendered.get("name") or "dokimasia",
+            rc, result = _prepare_bridge(
+                install_dir, cfg_dir, env_path, plan, compose_files, profiles, legacy_backup_dir,
+                effective_sha, tag.strip(), deploy_env, run_cmd,
             )
-        except Exception as exc:
-            return 1, {
-                "ok": False,
-                "code": "attested_bridge_backup_failed",
-                "error": f"pre-migration backup failed ({type(exc).__name__})",
+        except (OSError, KeyError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            rc, result = 1, {
+                "ok": False, "code": "attested_preflight_failed",
+                "error": f"Attested bridge preflight failed ({type(exc).__name__}).",
             }
+        if rc:
+            if os.environ.get("DOKIMASIA_BRIDGE_MODE") == "1":
+                result["predecessor_restored"] = restore_attested_predecessor(
+                    install_dir, effective_sha, run_cmd=run_cmd)
+            return rc, result
 
-        # Only the migration subprocess receives the rendered database credentials.
-        bridge_env = _service_env.migration_job_environment(deploy_env, rendered)
-
+        bridge_env = result.pop("migration_env")
+        # Deployment may change running services. Never use preflight recovery past this point.
         # 4b. Deploy attested tag (+ optional extractor tag), run socketless migrate, verify & integrity check.
         deploy_script = str(install_dir / "scripts" / "dokimasia-deploy.py")
         deploy_cmd = [sys.executable, deploy_script, "deploy", "--tag", tag.strip()]
@@ -451,11 +463,18 @@ def run_host_upgrade(
             "target_sha": effective_sha,
             "tag": tag.strip(),
             "extractor_tag": extractor_tag.strip(),
-            "backup_name": backup_name,
-            "added_env_keys": added_keys,
-            "quarantined_legacy_backups": quarantined,
+            **result,
         }
 
+    if config_dir is not None:
+        run_cmd = partial(run_cmd, env={**os.environ, "DOKIMASIA_CONFIG_DIR": str(cfg_dir)})
+    rc, result = _prepare_upgrade(
+        install_dir, cfg_dir, env_path, plan, compose_files, profiles, legacy_backup_dir, run_cmd,
+    )
+    if rc:
+        return rc, result
+    base_cmd, services = result["base_cmd"], result["rendered"]["services"]
+    isolated = result["isolated"]
     # 4. Run one-shot migrate with `--no-deps` whenever PostgreSQL is already running so
     # existing PostgreSQL is NEVER unnecessarily recreated across differing Compose versions.
     # If PostgreSQL is unavailable/unhealthy during an existing-stack upgrade, migrate fails
@@ -491,7 +510,7 @@ def run_host_upgrade(
 
     # 5. Cut over services to Compose Schema 2 (without touching existing postgres if already up).
     services_to_start = sorted(
-        svc for svc in (rendered.get("services") or {}) if svc not in ("migrate", "postgres")
+        svc for svc in services if svc not in ("migrate", "postgres")
     )
     up_cmd = (
         [*base_cmd, "up", "-d", "--no-deps", *services_to_start]
@@ -506,12 +525,160 @@ def run_host_upgrade(
         "ok": True,
         "mode": mode,
         "target_compose_schema": COMPOSE_SCHEMA_TARGET,
-        "added_env_keys": added_keys,
-        "quarantined_legacy_backups": quarantined,
+        "added_env_keys": result["added_env_keys"],
+        "quarantined_legacy_backups": result["quarantined_legacy_backups"],
         "postgres_existing": pg_running,
         "used_no_deps": pg_running,
         "services_started": services_to_start,
     }
+
+
+def _prepare_upgrade(install_dir, cfg_dir, env_path, plan, compose_files, profiles,
+                     legacy_backup_dir, run_cmd, *, tag="", effective_sha=""):
+    bridge = bool(effective_sha)
+    # 1. Generate missing least-privilege DB / portal env values without overwriting existing ones.
+    added_keys = ensure_missing_env_keys(env_path)
+
+    # 2. Prepare host service env projections & verify rendered Compose config BEFORE cutover.
+    if (cfg_dir / "instance.toml").is_file():
+        _service_env.prepare(cfg_dir, env_file=env_path)
+
+    base_cmd = _compose_cmd(install_dir, compose_files=compose_files, env_file=env_path, profiles=profiles)
+    if bridge:
+        base_cmd.extend(["--project-name", "dokimasia"])
+    cfg_proc = run_cmd([*base_cmd, "config", "--format", "json"], cwd=install_dir, timeout=60)
+    if cfg_proc.returncode != 0:
+        return 1, {"ok": False, "code": "compose_config_failed", "error": "docker compose config failed"}
+    rendered = json.loads(cfg_proc.stdout)
+    if bridge:
+        try:
+            deployed.validate_attested_services(rendered["services"])
+        except (KeyError, ValueError):
+            return EXIT_CUSTOM_EDITS_HOLD, {
+                "ok": False, "code": "attested_services_hold",
+                "error": "The effective Compose services do not match the attested fleet and migration schema.",
+            }
+    if (cfg_dir / "instance.toml").is_file():
+        _service_env.validate_rendered(cfg_dir, rendered, env_file=env_path)
+
+    services = rendered["services"]
+    isolated = any((svc.get("environment") or {}).get("DOKIMASIA_MAILBOX_LABEL")
+                   for svc in services.values())
+    if not isolated and "compose.isolated.yaml" in plan["custom_overrides_preserved"]:
+        return 1, {"ok": False, "code": "isolated_overlay_omitted",
+                   "error": "Include -f compose.yaml -f compose.isolated.yaml and your other overrides."}
+    if isolated:
+        verify = services.get("migrate", {}).get("environment", {}).get("DOKIMASIA_VERIFY_MAILBOX_ROLES")
+        if verify != "1" or "dokimasia" in services or bridge:
+            return 1, {"ok": False, "code": "regenerate_isolated_overlay",
+                       "error": "Regenerate the isolation overlay and use the explicit Compose cutover."}
+
+    backup_name = ""
+    if bridge:
+        # Finish read-only checks and backup before quarantine or host file writes.
+        try:
+            from . import auto_update as _auto_update
+
+            au_cfg = _auto_update.resolve_config()
+            cand_mig = _auto_update._highest_migration_in_git(install_dir, effective_sha)
+            backup_name, _db_ver = _auto_update.backup_database_if_migrating(
+                candidate_max_version=cand_mig,
+                target_sha=effective_sha,
+                cfg=au_cfg,
+                backup_image=tag.strip(),
+                rendered=rendered,
+                compose_project=rendered.get("name") or "dokimasia",
+            )
+        except Exception as exc:
+            return 1, {
+                "ok": False,
+                "code": "attested_bridge_backup_failed",
+                "error": f"pre-migration backup failed ({type(exc).__name__})",
+            }
+
+    # 3. Quarantine before any schema change. Custom bind mounts require the host path.
+    try:
+        if legacy_backup_dir is None:
+            quarantined = _quarantine_ops_volume(
+                rendered, tag, install_dir, run_cmd)
+        else:
+            if not legacy_backup_dir.is_dir():
+                raise _backup_job.BackupError("legacy directory unavailable")
+            result = _backup_job.quarantine_legacy_backups(legacy_backup_dir, install_dir / "backups-legacy-untrusted")
+            if result["skipped"]:
+                raise _backup_job.BackupError("unexpected legacy backup entries")
+            quarantined = result["moved"]
+    except (OSError, KeyError, ValueError, _backup_job.BackupError, subprocess.TimeoutExpired):
+        return 1, {"ok": False, "code": "legacy_quarantine_failed",
+                   "error": "Check the ops volume or supply --legacy-backup-dir for custom storage."}
+
+    return 0, {
+        "base_cmd": base_cmd, "backup_name": backup_name, "rendered": rendered, "isolated": isolated,
+        "added_env_keys": added_keys, "quarantined_legacy_backups": quarantined,
+    }
+
+
+def _prepare_bridge(install_dir, cfg_dir, env_path, plan, compose_files, profiles,
+                    legacy_backup_dir, effective_sha, tag, deploy_env, run_cmd):
+    if plan["custom_managed_edits"]:
+        return EXIT_CUSTOM_EDITS_HOLD, {
+            "ok": False, "code": "custom_edits_hold",
+            "custom_managed_edits": plan["custom_managed_edits"],
+            "error": "Refusing automatic attested bridge because managed Compose files have custom local edits.",
+        }
+    if not effective_sha or not tag:
+        return 1, {
+            "ok": False, "code": "attested_bridge_missing_args",
+            "error": "--attested-bridge requires --target-sha and --tag",
+        }
+
+    # The installed updater may predate the canonical-path guard. Check the
+    # paths the deployed CLI actually uses, including private config fallbacks.
+    expected = (install_dir / deployed.BASE, install_dir / deployed.OVERLAY)
+    requested = tuple((install_dir / p).resolve() for p in compose_files) if compose_files else expected
+    if (requested != expected or _effective_compose(install_dir, cfg_dir) != expected
+            or not all(p.is_file() for p in expected)
+            or env_path.is_symlink() or profiles):
+        return EXIT_CUSTOM_EDITS_HOLD, {
+            "ok": False, "code": "attested_layout_hold",
+            "error": "Automatic bridging requires the managed base, attachment overlay and .env layout.",
+        }
+
+    # Keep generated passwords and projections private until the database backup
+    # and migration environment checks pass. Never replace a concurrent edit.
+    original = env_path.read_bytes() if env_path.exists() else None
+    with tempfile.TemporaryDirectory(dir=env_path.parent, prefix=".bridge-") as tmp:
+        staged_env = Path(tmp) / ".env"
+        if original is not None:
+            staged_env.write_bytes(original)
+        staged_cfg = Path(tmp) / "config"
+        staged_cfg.mkdir()
+        if cfg_dir.is_dir():
+            for child in cfg_dir.iterdir():
+                if child.name not in {".service-env", ".egress-allowlist.json", ".ops-manifest.json", ".portal-manifest.json"}:
+                    (staged_cfg / child.name).symlink_to(child)
+        stage_env = {**deploy_env, "DOKIMASIA_CONFIG_DIR": str(staged_cfg), "DOKIMASIA_ENV_FILE": str(staged_env)}
+        rc, result = _prepare_upgrade(
+            install_dir, staged_cfg, staged_env, plan, list(expected), profiles, legacy_backup_dir,
+            partial(run_cmd, env=stage_env), tag=tag, effective_sha=effective_sha,
+        )
+        if rc:
+            return rc, result
+        rendered = result["rendered"]
+        migration_env = _service_env.migration_job_environment(deploy_env, rendered)
+        if env_path.is_symlink() or (env_path.read_bytes() if env_path.exists() else None) != original:
+            return EXIT_CUSTOM_EDITS_HOLD, {
+                "ok": False, "code": "custom_edits_hold", "error": "Host .env changed during preflight.",
+            }
+        if (cfg_dir / "instance.toml").is_file():
+            _service_env.prepare(cfg_dir, env_file=staged_env)
+            _service_env.validate_rendered(cfg_dir, rendered, env_file=staged_env)
+        staged_env.replace(env_path)
+        return 0, {
+            "migration_env": migration_env, "backup_name": result["backup_name"],
+            "added_env_keys": result["added_env_keys"],
+            "quarantined_legacy_backups": result["quarantined_legacy_backups"],
+        }
 
 
 def main(argv: list[str] | None = None) -> int:

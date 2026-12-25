@@ -771,6 +771,7 @@ STRINGS = {
         "invalid_confidence": "Ungültige Konfidenz",
         "ocr_timeout": "OCR-Zeitüberschreitung",
         "catchup_observe_only": "Posteingang wird nur beobachtet",
+        "outbox_queued": "Postfachaktion in der Warteschlange",
         "no_imap_change": "Keine IMAP-Änderung",
         "preserved_existing_flag": "Vorhandene Markierung beibehalten",
         "uidvalidity_mismatch": "Postfachkennung geändert",

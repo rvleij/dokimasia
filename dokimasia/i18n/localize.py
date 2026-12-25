@@ -367,6 +367,7 @@ _ATTACHMENT_REASON_LABELS: dict[str, tuple[str, str]] = {
 
 # Fixed-token linear regexes (no overlapping wildcards or nested quantifiers)
 _DNS_FOUND_RE = re.compile(r"DNS voor ([^:\s]{1,255}): adres gevonden\.")
+_DNS_NO_A_RE = re.compile(r"DNS voor ([^:\s]{1,255}): geen A-record\.")
 _DNS_NONE_RE = re.compile(r"DNS voor ([^:\s]{1,255}): geen bruikbaar antwoord\.")
 _YOUNG_DOMAIN_RE = re.compile(
     r"Domein ([^\s]{1,255}) is pas (\d{1,6}) dagen geleden geregistreerd \(<(\d{1,6}) dagen\)\."
@@ -1599,7 +1600,7 @@ def _strip_trailing_clauses(text: str) -> tuple[str, str]:
                 break
         if matched:
             continue
-        for dns_tail in (": adres gevonden.", ": geen bruikbaar antwoord."):
+        for dns_tail in (": adres gevonden.", ": geen A-record.", ": geen bruikbaar antwoord."):
             if rest.endswith(dns_tail):
                 head = rest[:-len(dns_tail)]
                 before, sep, dom = head.rpartition(" DNS voor ")
@@ -1656,6 +1657,10 @@ def _translate_composite_clauses(text: str, active: str) -> str:
     if "DNS voor " in out:
         out = _DNS_FOUND_RE.sub(
             r"DNS für \1: Adresse gefunden." if active == "de" else r"DNS for \1: address found.",
+            out,
+        )
+        out = _DNS_NO_A_RE.sub(
+            r"DNS für \1: kein A-Eintrag." if active == "de" else r"DNS for \1: no A record.",
             out,
         )
         out = _DNS_NONE_RE.sub(

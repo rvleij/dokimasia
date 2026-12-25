@@ -1293,7 +1293,7 @@ class AttestedUpdateTests(AutoUpdateTestBase):
         self._bridge_fixture(exit_code=76)
         self._assert_hold("custom managed files")
         self.assertEqual(self.verifies, 2)
-        self.assertIn(["reset", "--hard", self.old], [cmd[3:] for cmd in self.calls])
+        self.assertIn(["reset", "--keep", self.old], [cmd[3:] for cmd in self.calls])
 
     def _assert_bridge_failure(self, status, head):
         with self.assertRaises(au.PermanentUpdateError):
@@ -1303,6 +1303,22 @@ class AttestedUpdateTests(AutoUpdateTestBase):
         self.assertEqual(state["status"], status)
         self.assertIn(self.target, state["blocked_shas"])
         self.assertNotIn("fixture-private", au.state_path().read_text() + au.outbox_path().read_text())
+
+    def test_bridge_preserves_tracked_edits_made_during_cutover(self):
+        self._bridge_fixture(exit_code=1)
+        tracked = self.watch_root / "deploy/sql/001-baseline.sql"
+        run = au._run_cmd
+
+        def concurrent_edit(cmd, **kwargs):
+            proc = run(cmd, **kwargs)
+            if "--attested-bridge" in cmd:
+                tracked.write_text("-- operator edit\n")
+            return proc
+
+        with mock.patch.object(au, "_run_cmd", side_effect=concurrent_edit):
+            self._assert_bridge_failure("failed", self.target)
+        self.assertEqual(tracked.read_text(), "-- operator edit\n")
+        self.assertFalse(any("reset" in cmd for cmd in self.calls))
 
     def test_bridge_timeout_follows_verified_rollback(self):
         self._bridge_fixture(exit_code=subprocess.TimeoutExpired(["/local/fixture-private"], 900))
@@ -1382,7 +1398,7 @@ class AttestedUpdateTests(AutoUpdateTestBase):
                 )
         subprocess.run(["git", "tag", "v2026.5.2", new_sha], cwd=self.watch_root, check=True, capture_output=True)
 
-        # 2. Deploy failure when deployed.json + ops stay on old_sha -> git reset --hard old_sha + rolled_back
+        # 2. Deploy failure when deployed.json + ops stay on old_sha -> git reset --keep old_sha + rolled_back
         calls: list[list[str]] = []
 
         def fake_run_rollback(cmd, **kwargs):

@@ -290,6 +290,10 @@ class PortalTrilingualLocalizationTests(unittest.TestCase):
             "DNS für example.net: keine brauchbare Antwort. Dies beweist weder Eigentümerschaft noch Sicherheit.",
         )
 
+        negative = hard_dns.replace("geen bruikbaar antwoord", "geen A-record")
+        self.assertIn("DNS for example.net: no A record.", localize_research_text(negative, "en"))
+        self.assertIn("DNS für example.net: kein A-Eintrag.", localize_research_text(negative, "de"))
+
     def test_signal_localization_covers_core_rule_templates(self):
         samples = [
             "dmarc=fail (rspamd liet het door)",

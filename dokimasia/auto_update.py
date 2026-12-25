@@ -1470,9 +1470,6 @@ def _attested_backup_config() -> dict:
     from . import deployed
 
     cmd = list(deployed.compose(overlay=(_watch_root() / deployed.overlay_compose_path()).is_file()))
-    env_file = os.environ.get("DOKIMASIA_ENV_FILE")
-    if env_file:
-        cmd.extend(["--env-file", env_file])
     proc = _run_cmd([*cmd, "config", "--format", "json"], cwd=_watch_root(), timeout=30, check=False)
     if proc.returncode:
         raise BackupError("failed to render attested backup configuration")
@@ -2089,6 +2086,27 @@ def _has_host_bridge(repo_root: Path, target_sha: str, helper: str) -> bool:
     return entry.returncode == 0 and entry.stdout.startswith(("100644 blob ", "100755 blob "))
 
 
+def _restore_verified_main(root: Path, old_main: str, target_sha: str) -> bool:
+    """After verification, preserve edits and accept an already restored bridge."""
+    def git(*args):
+        return _run_cmd(["git", "-c", f"safe.directory={root}", *args], cwd=root,
+                        timeout=30, check=True).stdout.strip()
+
+    try:
+        if (git("rev-parse", "--abbrev-ref", "HEAD") != "main"
+                or git("status", "--porcelain", "--untracked-files=no")):
+            return False
+        head = git("rev-parse", "HEAD")
+        if head == old_main:
+            return True
+        if head != target_sha:
+            return False
+        git("reset", "--keep", old_main)
+        return True
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def apply_attested_update(
     *,
     target_sha: str,
@@ -2394,8 +2412,7 @@ def apply_attested_update(
             # still passes pre-cutover verify on old_main.
             if (str(rec_after.get("commit") or "").lower() == old_main
                     and cutover_rc(verify_cmd, deploy_env, 60) == 0):
-                reset_cmd = ["git", "-c", f"safe.directory={repo_root}", "reset", "--hard", old_main]
-                if cutover_rc(reset_cmd, deploy_env, 30) == 0:
+                if _restore_verified_main(repo_root, old_main, target_sha):
                     if bridge and deploy_rc == 76:
                         return hold("custom managed files")
                     reason = "deploy failed; previous containers and main restored"

@@ -114,11 +114,17 @@ def fetch(host, api_key):
     code = ('import sys,json; sys.path.insert(0,sys.argv[1]); '
             'from dokimasia.virustotal import _fetch_http; '
             'v=json.load(sys.stdin); print(json.dumps(_fetch_http(v["host"],v["key"])))')
+    # Give the isolated HTTPS client only its route and certificate trust.
+    # Do not inherit provider, mailbox or database credentials.
+    env = {'PATH': os.defpath, 'PYTHONDONTWRITEBYTECODE': '1'}
+    for name in ('HTTPS_PROXY', 'https_proxy', 'SSL_CERT_FILE', 'SSL_CERT_DIR'):
+        if name in os.environ:
+            env[name] = os.environ[name]
     try:
         result = subprocess.run([sys.executable, '-I', '-c', code, str(Path(__file__).resolve().parent.parent)],
                                 input=json.dumps({'host': host, 'key': api_key}), text=True,
                                 capture_output=True, timeout=1.8,
-                                env={'PATH': os.defpath, 'PYTHONDONTWRITEBYTECODE': '1'})
+                                env=env)
         if result.returncode:
             return {'host': host, 'status': 'api_error'}
         return json.loads(result.stdout)
