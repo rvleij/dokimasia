@@ -2213,8 +2213,11 @@ def apply_attested_update(
         if bridge:
             try:
                 # Deployment commands run with cwd=repo_root, including relative overrides.
+                # Only the canonical Git-managed compose.yaml can be bridged automatically;
+                # custom/private Compose files inside repo_root (e.g. config/compose.prod.yaml)
+                # must hold cleanly instead of running host_upgrade against default compose.yaml/.env.
                 base = (repo_root / deployed.base_compose_path()).resolve()
-                managed = base.is_relative_to(repo_root)
+                managed = base == (repo_root / deployed.BASE).resolve()
             except (OSError, RuntimeError):
                 managed = False
             if not managed:

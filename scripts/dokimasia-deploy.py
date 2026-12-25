@@ -361,6 +361,75 @@ def _expected_migration_hashes(bundle):
     return hashes
 
 
+_LOOPBACK_PG_HOSTS = frozenset({'', '127.0.0.1', 'localhost', '::1', '0.0.0.0'})
+MIGRATE_LOCK_TIMEOUT_S = 15.0
+MIGRATE_LOCK_POLL_S = 0.25
+
+
+def _container_dsn_for_migrate(
+    dsn: str,
+    *,
+    pg_host: str = 'dokimasia-postgres',
+    pg_port: int = 5432,
+) -> str:
+    """Ensure the DSN passed to containerized `dokimasia-migrate` targets the Compose DB host, not loopback."""
+    from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+    raw = str(dsn or '').strip()
+    if not raw:
+        return raw
+    if '://' in raw:
+        parsed = urlsplit(raw)
+        q_pairs = parse_qsl(parsed.query, keep_blank_values=True)
+        q_host = next((v.strip() for k, v in q_pairs if k == 'host'), '')
+        host = (q_host or parsed.hostname or '').strip().lower()
+        if host not in _LOOPBACK_PG_HOSTS and not host.startswith('/'):
+            return raw
+        userinfo, sep, _hostport = parsed.netloc.rpartition('@')
+        new_netloc = f'{userinfo}@{pg_host}:{pg_port}' if sep else f'{pg_host}:{pg_port}'
+        filtered_q = [(k, v) for k, v in q_pairs if k not in ('host', 'port')]
+        return urlunsplit((parsed.scheme, new_netloc, parsed.path, urlencode(filtered_q), parsed.fragment))
+    import shlex
+    tokens = shlex.split(raw)
+    kv: dict[str, str] = {}
+    order: list[str] = []
+    for tok in tokens:
+        if '=' not in tok:
+            return raw
+        k, v = tok.split('=', 1)
+        kl = k.strip().lower()
+        if kl not in kv:
+            order.append(kl)
+        kv[kl] = v
+    host = kv.get('host', '').strip().lower()
+    if host not in _LOOPBACK_PG_HOSTS and not host.startswith('/'):
+        return raw
+    kv['host'] = pg_host
+    kv['port'] = str(pg_port)
+    for k in ('host', 'port'):
+        if k not in order:
+            order.append(k)
+    return ' '.join(f'{k}={shlex.quote(kv[k])}' for k in order)
+
+
+def _acquire_exclusive_lock(
+    lock_fh,
+    *,
+    timeout_s: float = MIGRATE_LOCK_TIMEOUT_S,
+    poll_s: float = MIGRATE_LOCK_POLL_S,
+) -> None:
+    """Acquire non-blocking exclusive watch.lock with bounded retry to absorb brief ops/watch handoff contention."""
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    while True:
+        try:
+            fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            time.sleep(min(max(0.01, float(poll_s)), remaining))
+
+
 def _stage_job_owner_env(run_dir: Path, tx_id: str) -> Path:
     """Create a job-only 0600 env file containing owner + role passwords for the temporary migration job."""
     from dokimasia.migrate import REQUIRED_COMPOSE_SCHEMA, resolve_dsn
@@ -369,7 +438,8 @@ def _stage_job_owner_env(run_dir: Path, tx_id: str) -> Path:
     os.chmod(env_dir, 0o700)
     env_path = env_dir / f'{tx_id}.env'
     compose_schema = os.environ.get('DOKIMASIA_COMPOSE_SCHEMA', '').strip() or str(REQUIRED_COMPOSE_SCHEMA)
-    lines = [f'DOKIMASIA_DSN={resolve_dsn()}', f'DOKIMASIA_COMPOSE_SCHEMA={compose_schema}']
+    dsn = _container_dsn_for_migrate(resolve_dsn(host_side=False))
+    lines = [f'DOKIMASIA_DSN={dsn}', f'DOKIMASIA_COMPOSE_SCHEMA={compose_schema}']
     for key in (
         'DOKIMASIA_CARDS_PGPASSWORD',
         'DOKIMASIA_WORKER_PGPASSWORD',
@@ -441,7 +511,7 @@ def migrate(commit):
 
     try:
         with lock_path.open('r+') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _acquire_exclusive_lock(lock)
             record = d.read_record()
             if commit != revision() or commit != record['commit'] or d.differences(record, d.observe()):
                 raise ValueError('migrate requires the verified fleet and main on the exact requested revision')

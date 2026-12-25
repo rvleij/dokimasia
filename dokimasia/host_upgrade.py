@@ -31,12 +31,14 @@ from pathlib import Path
 import secrets
 import subprocess
 import sys
+import time
 
 from . import backup_job as _backup_job
 from . import service_env as _service_env
 
 EXIT_CUSTOM_EDITS_HOLD = 76
 COMPOSE_SCHEMA_TARGET = 2
+BRIDGE_MIGRATE_RETRY_DELAY_S = 4.0
 
 MANAGED_COMPOSE_FILES = (
     "compose.yaml",
@@ -342,12 +344,12 @@ def run_host_upgrade(
         if dep_proc.returncode != 0:
             return 1, {"ok": False, "code": "attested_deploy_failed", "error": f"deploy failed (rc={dep_proc.returncode})"}
 
-        mig_proc = run_cmd(
-            [sys.executable, deploy_script, "migrate", "--commit", effective_sha],
-            cwd=install_dir,
-            env=bridge_env,
-            timeout=240,
-        )
+        mig_cmd = [sys.executable, deploy_script, "migrate", "--commit", effective_sha]
+        mig_proc = run_cmd(mig_cmd, cwd=install_dir, env=bridge_env, timeout=240)
+        if mig_proc.returncode != 0:
+            if BRIDGE_MIGRATE_RETRY_DELAY_S > 0:
+                time.sleep(BRIDGE_MIGRATE_RETRY_DELAY_S)
+            mig_proc = run_cmd(mig_cmd, cwd=install_dir, env=bridge_env, timeout=240)
         if mig_proc.returncode != 0:
             return 1, {"ok": False, "code": "attested_migrate_failed", "error": f"migrate failed (rc={mig_proc.returncode})"}
 

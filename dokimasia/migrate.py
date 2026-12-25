@@ -48,7 +48,11 @@ _REQUIRED_V1_OBJECTS = (
 )
 
 
-def _resolve_dsn_from_instance_files(environ: dict[str, str] | os._Environ) -> str | None:
+def _resolve_dsn_from_instance_files(
+    environ: dict[str, str] | os._Environ,
+    *,
+    host_side: bool = True,
+) -> str | None:
     """Resolve DSN via instance.toml / secrets_file using baseline's parser without leaking os.environ."""
     from . import baseline as _baseline  # noqa: PLC0415
     from . import instance as _instance  # noqa: PLC0415
@@ -74,7 +78,10 @@ def _resolve_dsn_from_instance_files(environ: dict[str, str] | os._Environ) -> s
                 break
             parts[name] = val
         if parts:
-            host, port = _baseline._host_side(parts["PGHOST"], parts["PGPORT"])
+            if host_side:
+                host, port = _baseline._host_side(parts["PGHOST"], parts["PGPORT"])
+            else:
+                host, port = parts["PGHOST"].strip(), parts["PGPORT"].strip() or "5432"
             return (
                 f"postgresql://{quote(parts['PGUSER'], safe='')}:"
                 f"{quote(parts['PGPASSWORD'], safe='')}"
@@ -83,7 +90,12 @@ def _resolve_dsn_from_instance_files(environ: dict[str, str] | os._Environ) -> s
     return None
 
 
-def resolve_dsn(explicit_dsn: str | None = None, *, env: dict[str, str] | None = None) -> str:
+def resolve_dsn(
+    explicit_dsn: str | None = None,
+    *,
+    env: dict[str, str] | None = None,
+    host_side: bool = True,
+) -> str:
     """Resolve the owner PostgreSQL DSN from CLI arg, DOKIMASIA_DSN, PG* env vars, or instance.toml/baseline."""
     if explicit_dsn and explicit_dsn.strip():
         return explicit_dsn.strip()
@@ -103,7 +115,7 @@ def resolve_dsn(explicit_dsn: str | None = None, *, env: dict[str, str] | None =
         auth = f"{quote(user, safe='')}:{quote(password, safe='')}" if password else quote(user, safe="")
         return f"postgresql://{auth}@{host}:{port}/{quote(dbname, safe='')}"
 
-    fallback = _resolve_dsn_from_instance_files(environ)
+    fallback = _resolve_dsn_from_instance_files(environ, host_side=host_side)
     if fallback:
         return fallback
     if env is None:
