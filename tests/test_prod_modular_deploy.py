@@ -563,15 +563,73 @@ class InfraSidecarAttestedDeployTests(unittest.TestCase):
         }}
         d.validate_attested_services(base)
 
-        for secret_key in ("PGPASSWORD", "DOKIMASIA_WORKER_PGPASSWORD", "OPENAI_API_KEY", "DOKIMASIA_IMAP_PW_ALPHA", "DOKIMASIA_EGRESS_TOKEN_WORKER"):
+        for secret_key in (
+            "PGPASSWORD",
+            "DOKIMASIA_WORKER_PGPASSWORD",
+            "OPENAI_API_KEY",
+            "DEEPINFRA_API_KEY",
+            "VIRUSTOTAL_API_KEY",
+            "DOKIMASIA_EGRESS_FETCH_TOKEN",
+            "DOKIMASIA_TELEGRAM_BOT_TOKEN",
+            "DOKIMASIA_IMAP_PW_ALPHA",
+            "DOKIMASIA_EGRESS_TOKEN_WORKER",
+        ):
             bad = dict(base, admin={"environment": {secret_key: "super-secret-leak"}})
             with self.subTest(secret_key=secret_key), self.assertRaises(ValueError) as ctx:
                 d.validate_attested_services(bad)
             self.assertNotIn("super-secret-leak", str(ctx.exception))
 
+        # List-form admin.environment
+        valid_list = dict(base, admin={"environment": [
+            "DOKIMASIA_EGRESS_TOKEN_ADMIN=ok",
+            "HTTP_PROXY=http://admin:ok@egress-proxy:3131",
+            "PLAIN_FLAG",
+        ]})
+        d.validate_attested_services(valid_list)
+
+        for entry in (
+            "PGPASSWORD=super-secret-leak",
+            "DEEPINFRA_API_KEY=super-secret-leak",
+            "DOKIMASIA_IMAP_PW_ALPHA=super-secret-leak",
+        ):
+            bad_list = dict(base, admin={"environment": [entry]})
+            with self.subTest(list_entry=entry.split("=", 1)[0]), self.assertRaises(ValueError) as ctx:
+                d.validate_attested_services(bad_list)
+            self.assertNotIn("super-secret-leak", str(ctx.exception))
+
+        for bad_shape in ("bad-string", [123]):
+            bad_env = dict(base, admin={"environment": bad_shape})
+            with self.subTest(bad_shape=bad_shape), self.assertRaises(ValueError):
+                d.validate_attested_services(bad_env)
+
         bad_port = dict(base, admin={"ports": [{"published": "9000"}]})
         with self.assertRaisesRegex(ValueError, "must not publish ports"):
             d.validate_attested_services(bad_port)
+
+    def test_patch_application_images_rejects_literal_infra_image_in_base_when_target_is_overlay(self):
+        with patch.multiple(d, ROOT=self.root, CONFIG=self.cfg_dir, RUN=self.cfg_dir), patch.dict(
+            os.environ, {"DOKIMASIA_INSTANCE_CONFIG": str(self.inst_file)}, clear=False
+        ):
+            base_lines = ["services:"]
+            for svc in d.active_services().values():
+                if svc != d.EXTRACTOR:
+                    base_lines += [f"  {svc}:", "    image: ${DOKIMASIA_IMAGE:-dokimasia:old}"]
+            base_lines += [
+                "  admin:",
+                "    image: ghcr.io/rvleij/dokimasia-attested:old",
+            ]
+            overlay_lines = ["services:"]
+            for svc in d.active_services().values():
+                if svc != d.EXTRACTOR:
+                    overlay_lines += [f"  {svc}:", "    image: dokimasia:old"]
+            base_raw = ("\n".join(base_lines) + "\n").encode("utf-8")
+            overlay_raw = ("\n".join(overlay_lines) + "\n").encode("utf-8")
+            tags = {s: "dokimasia:old" for s in d.active_services().values() if s != d.EXTRACTOR}
+            with self.assertRaisesRegex(ValueError, r"incomplete Compose application image declarations: admin"):
+                deploy_cli.patch_application_images(
+                    base_raw, overlay_raw, tags, "dokimasia:new",
+                    infra={"admin": "ghcr.io/rvleij/dokimasia-attested:old"},
+                )
 
     def test_verify_catches_infra_drift_on_legacy_deployed_json_and_patch_is_backward_compat(self):
         old_app = "sha256:" + "1" * 64

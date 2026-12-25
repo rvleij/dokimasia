@@ -938,6 +938,16 @@ def _commit_check_state(
                 merged["misconfigured_sha"] = latest["misconfigured_sha"]
                 merged["misconfigured_attempts"] = latest.get("misconfigured_attempts", 1)
                 merged["next_retry_at"] = latest.get("next_retry_at", 0.0)
+        if (
+            merged.get("status") not in ("up_to_date", "updated")
+            and cand_sha
+            and latest.get("misconfigured_sha") == cand_sha
+            and "misconfigured_sha" not in merged
+        ):
+            merged["misconfigured_sha"] = latest["misconfigured_sha"]
+            merged["misconfigured_attempts"] = int(latest.get("misconfigured_attempts") or 1)
+            if latest.get("next_retry_at") is not None:
+                merged["next_retry_at"] = float(latest["next_retry_at"])
         _atomic_json(state_path(), merged)
         return merged
 
@@ -1203,10 +1213,10 @@ def _sanitize_notice_detail(detail: str) -> str:
     """Only fixed local outcomes can be exposed. Commands may contain credentials."""
     if detail.startswith("unexpected updater error (OSError)"):
         return "OSError"
-    if "DOKIMASIA_BACKUP_PGPASSWORD" in detail:
-        return "missing DOKIMASIA_BACKUP_PGPASSWORD in migrate service env"
     if "dokimasia_backup" in detail:
         return "PostgreSQL role dokimasia_backup is missing or NOLOGIN"
+    if "DOKIMASIA_BACKUP_PGPASSWORD" in detail:
+        return "missing DOKIMASIA_BACKUP_PGPASSWORD in migrate service env"
     if detail in (
         "deploy failed; previous containers and main restored",
         "deploy failed mid-cutover",
@@ -1718,7 +1728,7 @@ def backup_database_if_migrating(
         # No credentials on argv, Docker inspect, or a persisted env file.
         started = time.monotonic()
         try:
-            proc = subprocess.run(cmd, input=dsn, capture_output=True, text=True, timeout=backup_timeout, check=False)
+            proc = subprocess.run(cmd, input=dsn, capture_output=True, text=True, timeout=backup_timeout + 30, check=False)
         except subprocess.TimeoutExpired:
             elapsed_s = time.monotonic() - started
             raise BackupError(
@@ -1898,17 +1908,20 @@ def build_detached_updater_cmd(
                 cmd.extend(["--mount", f"type=bind,source={ef_str},target={ef_str},readonly"])
                 mounted_targets.add(ef_str)
     else:
-        raw_ef = str(env.get("DOKIMASIA_ENV_FILE") or "").strip()
-        if raw_ef:
+        for env_key in ("DOKIMASIA_ENV_FILE", "DOKIMASIA_SECRETS_FILE"):
+            raw_ef = str(env.get(env_key) or "").strip()
+            if not raw_ef:
+                continue
             ef_path = Path(raw_ef)
-            if not ef_path.is_absolute() and compose_wd:
+            if not ef_path.is_absolute():
+                if not compose_wd:
+                    raise MisconfiguredError(f"relative {env_key} requires compose working_dir")
                 ef_path = Path(compose_wd) / ef_path
-            if ef_path.is_absolute():
-                ef_str = _validate_host_path(str(ef_path), "DOKIMASIA_ENV_FILE")
-                ef_obj = Path(ef_str)
-                if not any(Path(t) == ef_obj or ef_obj.is_relative_to(Path(t)) for t in mounted_targets):
-                    cmd.extend(["--mount", f"type=bind,source={ef_str},target={ef_str},readonly"])
-                    mounted_targets.add(ef_str)
+            ef_str = _validate_host_path(str(ef_path), env_key)
+            ef_obj = Path(ef_str)
+            if not any(Path(t) == ef_obj or ef_obj.is_relative_to(Path(t)) for t in mounted_targets):
+                cmd.extend(["--mount", f"type=bind,source={ef_str},target={ef_str},readonly"])
+                mounted_targets.add(ef_str)
 
     # Pass ONLY non-secret operational env vars; secrets never appear in docker inspect Env/Cmd.
     for key in NON_SECRET_UPDATER_ENV:
@@ -1979,6 +1992,14 @@ def _save_spawn_state(
             if latest.get("blocked_sha"):
                 merged["blocked_sha"] = latest["blocked_sha"]
                 merged["blocked_reason"] = str(latest.get("blocked_reason") or "")[:160]
+            if (
+                latest.get("misconfigured_sha")
+                and latest.get("misconfigured_sha") == str(merged.get("available_sha") or "").strip().lower()
+            ):
+                merged["misconfigured_sha"] = latest["misconfigured_sha"]
+                merged["misconfigured_attempts"] = int(latest.get("misconfigured_attempts") or 1)
+                if latest.get("next_retry_at") is not None:
+                    merged["next_retry_at"] = float(latest["next_retry_at"])
         merged["status"] = status
         if last_result is not None:
             merged["last_result"] = last_result[:160]
@@ -2364,7 +2385,7 @@ def _wait_for_admin_integrity(
         if not stale and isinstance(snap, dict):
             gen_at = float(snap.get("generated_at") or 0.0)
             ctrl_img = str(snap.get("controller_image_id") or "")
-            img_ok = not target_image_id or not ctrl_img or ctrl_img == target_image_id
+            img_ok = (not target_image_id) or (ctrl_img == target_image_id)
             if gen_at >= min_ts and img_ok:
                 report = snap.get("report")
                 if isinstance(report, dict):
@@ -2374,6 +2395,44 @@ def _wait_for_admin_integrity(
         if time.monotonic() >= deadline:
             return last_fresh
         time.sleep(max(0.05, float(poll_s)))
+
+
+def _is_source_missing_report(stdout: str) -> bool:
+    if not stdout.strip().startswith("{"):
+        return False
+    try:
+        data = json.loads(stdout)
+    except ValueError:
+        return False
+    units = data.get("units")
+    if not isinstance(units, dict) or not units:
+        return False
+    saw_source_missing = False
+    for row in units.values():
+        if not isinstance(row, dict):
+            return False
+        comps = row.get("components")
+        if isinstance(comps, dict) and comps:
+            for c in comps.values():
+                if not isinstance(c, dict) or c.get("state") == "ok":
+                    continue
+                codes = {r.get("code") for r in (c.get("reasons") or []) if isinstance(r, dict)}
+                if codes != {"source-missing"}:
+                    return False
+                saw_source_missing = True
+        elif row.get("state") != "ok":
+            return False
+    return saw_source_missing
+
+
+def _run_local_integrity_check(repo_root: Path, deploy_env: dict[str, str]) -> subprocess.CompletedProcess:
+    integ_env = dict(deploy_env)
+    prev_pp = integ_env.get("PYTHONPATH", "").strip()
+    integ_env["PYTHONPATH"] = f"{repo_root}:{prev_pp}" if prev_pp else str(repo_root)
+    return _run_cmd(
+        [sys.executable, "-m", "dokimasia.integrity", "check", "--dry-run", "--root", str(repo_root)],
+        cwd=repo_root, timeout=60, check=False, env=integ_env,
+    )
 
 
 def _verify_post_update_integrity(
@@ -2390,8 +2449,11 @@ def _verify_post_update_integrity(
         ["docker", "inspect", "-f", "{{.State.Running}} {{.Image}}", "dokimasia-admin"],
         timeout=15, check=False,
     )
-    admin_running = adm.returncode == 0 and adm.stdout.strip().lower().startswith("true")
+    running_str, _, running_img = adm.stdout.strip().partition(" ")
+    admin_running = adm.returncode == 0 and running_str.lower() == "true"
     if admin_running:
+        if target_image_id and running_img != target_image_id:
+            return False
         pub_dir = _admin_pub_dir()
         if pub_dir is not None and pub_dir.is_dir():
             fresh = _wait_for_admin_integrity(
@@ -2411,14 +2473,12 @@ def _verify_post_update_integrity(
             ],
             timeout=60, check=False,
         )
+        # Default compose.yaml does not bind-mount repo_root into dokimasia-admin;
+        # fall back to running the candidate check inside the socket-holding detached updater.
+        if integ_proc.returncode != 0 and _is_source_missing_report(integ_proc.stdout):
+            integ_proc = _run_local_integrity_check(repo_root, deploy_env)
     else:
-        integ_env = dict(deploy_env)
-        prev_pp = integ_env.get("PYTHONPATH", "").strip()
-        integ_env["PYTHONPATH"] = f"{repo_root}:{prev_pp}" if prev_pp else str(repo_root)
-        integ_proc = _run_cmd(
-            [sys.executable, "-m", "dokimasia.integrity", "check", "--dry-run", "--root", str(repo_root)],
-            cwd=repo_root, timeout=60, check=False, env=integ_env,
-        )
+        integ_proc = _run_local_integrity_check(repo_root, deploy_env)
     if integ_proc.returncode == 0 and integ_proc.stdout.strip().startswith("{"):
         try:
             return json.loads(integ_proc.stdout).get("verdict") == "ok"
@@ -2562,16 +2622,19 @@ def apply_attested_update(
 
         _check_diff_paths_writable(repo_root, old_main, target_sha)
 
-        # Preflight backup credentials & dokimasia_backup LOGIN before pulling images.
+        # Preflight backup credentials & dokimasia_backup LOGIN before pulling images (Schema 2+ only;
+        # Schema 1 bridge hosts do not yet have a `migrate` service).
         cand_mig = _highest_migration_in_git(repo_root, target_sha)
-        rendered = _attested_backup_config()
-        preflight_backup_readiness(
-            candidate_max_version=cand_mig,
-            cfg=au,
-            compose_project=compose_project,
-            attested=True,
-            rendered=rendered,
-        )
+        rendered = None
+        if _current_compose_schema() >= 2:
+            rendered = _attested_backup_config()
+            preflight_backup_readiness(
+                candidate_max_version=cand_mig,
+                cfg=au,
+                compose_project=compose_project,
+                attested=True,
+                rendered=rendered,
+            )
 
         # 3. Pull & verify attested app (+ extractor if changed) BEFORE touching main.
         pull_cmd = [

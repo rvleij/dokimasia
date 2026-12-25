@@ -222,7 +222,7 @@ def patch_application_images(base, overlay, current, tag, *, infra=None):
             targets[svc] = expected_img
         elif target_is_overlay:
             other_vals = other_decls.get(svc) or []
-            if any('${' not in v and v.startswith('dokimasia:') for v in other_vals):
+            if other_vals and not all('${' in v for v in other_vals):
                 raise ValueError('incomplete Compose application image declarations: ' + svc)
         else:
             other_vals = other_decls.get(svc) or []
@@ -978,15 +978,23 @@ def deploy(tag, *, network_compose=None, rename_daemons=False, extractor_tag=Non
             ext_path.write_bytes(ext_original)
         if attempted:
             try:
-                if 'egress-proxy' in previous_infra:
+                if egress_needs_up and 'egress-proxy' in previous_infra:
                     up({'egress-proxy': previous_infra['egress-proxy']}, restoring=True)
+                    wait_for_infra_unit('egress-proxy', previous_infra['egress-proxy'])
                 up({u: i for u, i in previous.items() if u in targets}, restoring=True)
-                if 'admin' in previous_infra:
+                if admin_needs_up and 'admin' in previous_infra:
                     up({'admin': previous_infra['admin']}, restoring=True)
+                    wait_for_infra_unit('admin', previous_infra['admin'])
                 restored = d.observe()
                 if any(not restored[u] or restored[u]['Image'] != i
                        or not restored[u]['State']['Running'] for u, i in previous.items()):
                     raise RuntimeError('previous running images did not converge')
+                if infra_runtime:
+                    restored_infra = d.observe_infra()
+                    for u, prev_img in previous_infra.items():
+                        item = restored_infra.get(u)
+                        if not item or item['Image'] != prev_img or not item['State']['Running']:
+                            raise RuntimeError(f'previous {u} image did not converge')
             except Exception as exc:
                 raise RuntimeError('cutover failed; previous runtime could not be restored; run verify') from exc
             raise RuntimeError('cutover failed; previous running images restored, no deployment recorded; run verify') from failure

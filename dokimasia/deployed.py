@@ -37,8 +37,10 @@ _ADMIN_FORBIDDEN_ENV = frozenset({
     'DOKIMASIA_CARD_SECRET', 'DOKIMASIA_CARD_SECRET_PREV',
     'DOKIMASIA_PORTAL_SESSION_SECRET', 'DOKIMASIA_PORTAL_SESSION_SECRET_PREV',
     'OPENAI_API_KEY', 'OLLAMA_API_KEY', 'ANTHROPIC_API_KEY',
+    'DEEPINFRA_API_KEY', 'VIRUSTOTAL_API_KEY',
     'DOKIMASIA_EGRESS_TOKEN_WORKER', 'DOKIMASIA_EGRESS_TOKEN_OPS',
-    'DOKIMASIA_EGRESS_TOKEN_WATCHDOG', 'DOKIMASIA_MATRIX_ACCESS_TOKEN',
+    'DOKIMASIA_EGRESS_TOKEN_WATCHDOG', 'DOKIMASIA_EGRESS_FETCH_TOKEN',
+    'DOKIMASIA_MATRIX_ACCESS_TOKEN', 'DOKIMASIA_TELEGRAM_BOT_TOKEN',
 })
 _ADMIN_FORBIDDEN_PREFIXES = ('DOKIMASIA_IMAP_PW_', 'DOKIMASIA_PORTAL_PW_', 'DOKIMASIA_MB_')
 
@@ -78,15 +80,28 @@ def validate_attested_services(services: dict) -> None:
         admin_spec = services['admin'] or {}
         if admin_spec.get('ports'):
             raise ValueError('admin service must not publish ports')
-        admin_env = admin_spec.get('environment') or {}
-        if isinstance(admin_env, dict):
-            forbidden = [
-                k for k, v in admin_env.items()
-                if v is not None and str(v) != ''
-                and (k in _ADMIN_FORBIDDEN_ENV or k.startswith(_ADMIN_FORBIDDEN_PREFIXES))
-            ]
-            if forbidden:
-                raise ValueError('admin service receives forbidden secret environment keys')
+        admin_env = admin_spec.get('environment')
+        if admin_env is None:
+            env_pairs: list[tuple[str, str]] = []
+        elif isinstance(admin_env, dict):
+            env_pairs = [(str(k), '' if v is None else str(v)) for k, v in admin_env.items()]
+        elif isinstance(admin_env, list):
+            env_pairs = []
+            for entry in admin_env:
+                if not isinstance(entry, str):
+                    raise ValueError('admin service environment entries must be strings')
+                if '=' not in entry:
+                    continue
+                k, _, v = entry.partition('=')
+                env_pairs.append((k.strip(), v))
+        else:
+            raise ValueError('admin service environment must be a mapping or list')
+        forbidden = [
+            k for k, v in env_pairs
+            if v != '' and (k in _ADMIN_FORBIDDEN_ENV or k.startswith(_ADMIN_FORBIDDEN_PREFIXES))
+        ]
+        if forbidden:
+            raise ValueError('admin service receives forbidden secret environment keys')
 
 
 def active_daemons() -> dict[str, str]:
