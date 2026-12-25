@@ -652,10 +652,303 @@ class MailboxRlsIsolationPgTests(DecisionFixture, unittest.TestCase):
             cur.execute("SELECT DISTINCT mailbox FROM dokimasia.mail ORDER BY mailbox")
             self.assertEqual(cur.fetchall(), [(ALICE_MB,), (BOB_MB,)])
 
-        # Post-restore reapply_grants preserves 027 RLS idempotently
+        # Post-restore reapply_grants preserves 028/029 RLS idempotently
         with closing(psycopg2.connect(_admin_dsn())) as admin_conn:
             res = migrate.reapply_grants(admin_conn)
             self.assertTrue(res["ok"], res)
         with closing(psycopg2.connect(_login_dsn("dokimasia_mb_bob", BOB_PW))) as bconn, bconn.cursor() as cur:
             cur.execute("SELECT DISTINCT mailbox FROM dokimasia.decision")
             self.assertEqual(cur.fetchall(), [(BOB_MB,)])
+
+    def test_bound_mailbox_worker_live_relation_isolation_and_shared_budget(self):
+        from datetime import datetime, timedelta, timezone
+        from email.message import EmailMessage
+        import os
+
+        from dokimasia import relation_embeddings as emb
+        from dokimasia import relation_facts as rf
+        from dokimasia import relation_live
+
+        now = datetime.now(timezone.utc)
+        activated = now - timedelta(hours=2)
+        scan_start = now - timedelta(minutes=30)
+        measure_start = now - timedelta(days=30)
+        published_at = now - timedelta(minutes=20)
+        vec_lit = "[" + ",".join(["1.0"] + ["0.0"] * 1023) + "]"
+
+        with closing(psycopg2.connect(_admin_dsn())) as admin_conn:
+            with admin_conn, admin_conn.cursor() as cur:
+                cur.execute("DELETE FROM dokimasia.relation_call_v2")
+                cur.execute("DELETE FROM dokimasia.relation_case_v2")
+                cur.execute("DELETE FROM dokimasia.relation_corpus_item_v2")
+                cur.execute("DELETE FROM dokimasia.relation_corpus_v2")
+                cur.execute("DELETE FROM dokimasia.shape_vec_v2")
+                cur.execute("DELETE FROM dokimasia.relation_msg_v2")
+                cur.execute("DELETE FROM dokimasia.relation_run_v2")
+                cur.execute("DELETE FROM dokimasia.relation_scope_v2")
+
+                # Seed live-enabled corpora for BOTH Alice and Bob (6 vectors each).
+                for mb, sent_folder, shape in (
+                    (ALICE_MB, "Sent-Alice", "order/delivery|a0l0|txt|in"),
+                    (BOB_MB, "Sent-Bob", "billing/invoice|a0l0|txt|in"),
+                ):
+                    cur.execute(
+                        """INSERT INTO dokimasia.relation_scope_v2(
+                               mailbox, sent_folder, collect, shapes, replies, starts, live_nn, activated_at
+                           ) VALUES (%s, %s, true, true, true, true, true, %s)""",
+                        (mb, sent_folder, activated),
+                    )
+                    cur.execute(
+                        """INSERT INTO dokimasia.relation_run_v2(
+                               mailbox, folder, source, period, uidvalidity, floor_uid, ceiling_uid,
+                               scan_start, measure_start, ended_at, processed_at, state, candidates, candidate_uids
+                           ) VALUES (%s, 'INBOX', 'inbox', 1, 1, 1, 50, %s, %s, %s, %s, 'complete', 6, ARRAY[1,2,3,4,5,6]::bigint[])
+                           RETURNING id""",
+                        (mb, scan_start, measure_start, scan_start, scan_start),
+                    )
+                    run_id = cur.fetchone()[0]
+                    cur.execute(
+                        """INSERT INTO dokimasia.relation_corpus_v2(
+                               run_id, recipe_version, published_at, coverage
+                           ) VALUES (%s, %s, %s, %s::jsonb)""",
+                        (run_id, emb.RECIPE, published_at, json.dumps({"gelabeld": 6, "totaal": 6})),
+                    )
+                    for idx in range(1, 7):
+                        mid_hash = rf.mid(f"<corpus-{mb.split('@')[0]}-{idx}@example.test>")
+                        in_digest = rf.digest(f"{mb}:{idx}")
+                        cur.execute(
+                            """INSERT INTO dokimasia.relation_msg_v2(
+                                   mailbox, folder, uidvalidity, uid, run_id, mid, observed_at,
+                                   peer, root, fingerprint, features, label_state, intent, shape, provenance
+                               ) VALUES (%s, 'INBOX', 1, %s, %s, %s, %s, 'peer@example.test',
+                                         true, %s, '{}'::jsonb, 'labeled', 'order/delivery', %s, 'rule')""",
+                            (mb, idx, run_id, mid_hash, measure_start, in_digest, shape),
+                        )
+                        cur.execute(
+                            """INSERT INTO dokimasia.shape_vec_v2(
+                                   mailbox, recipe_version, mid, input_digest, embedding
+                               ) VALUES (%s, %s, %s, %s, %s::vector)""",
+                            (mb, emb.RECIPE, mid_hash, in_digest, vec_lit),
+                        )
+                        cur.execute(
+                            """INSERT INTO dokimasia.relation_corpus_item_v2(
+                                   run_id, mailbox, recipe_version, mid, input_digest, shape
+                               ) VALUES (%s, %s, %s, %s, %s, %s)""",
+                            (run_id, mb, emb.RECIPE, mid_hash, in_digest, shape),
+                        )
+                # Seed an offline 'embed' call to verify isolated worker cannot see offline lanes.
+                cur.execute(
+                    "INSERT INTO dokimasia.relation_call_v2(lane, live_key, result) VALUES ('embed', NULL, 'ok')"
+                )
+
+        # Bound Alice login sees ONLY Alice's relation_* rows (including parent-FK relation_corpus_v2)
+        with closing(psycopg2.connect(_login_dsn("dokimasia_mb_alice", ALICE_PW))) as aconn, aconn.cursor() as cur:
+            cur.execute("SELECT mailbox FROM dokimasia.relation_scope_v2")
+            self.assertEqual(cur.fetchall(), [(ALICE_MB,)])
+            cur.execute("SELECT mailbox FROM dokimasia.relation_run_v2")
+            self.assertEqual(cur.fetchall(), [(ALICE_MB,)])
+            cur.execute("SELECT count(*) FROM dokimasia.relation_corpus_v2")
+            self.assertEqual(cur.fetchone()[0], 1)
+            cur.execute("SELECT DISTINCT mailbox FROM dokimasia.relation_corpus_item_v2")
+            self.assertEqual(cur.fetchall(), [(ALICE_MB,)])
+            cur.execute("SELECT DISTINCT mailbox FROM dokimasia.shape_vec_v2")
+            self.assertEqual(cur.fetchall(), [(ALICE_MB,)])
+            cur.execute("SELECT DISTINCT lane FROM dokimasia.relation_call_v2")
+            self.assertEqual(cur.fetchall(), [])
+
+        # Restricted columns & cross-mailbox relation_case_v2 inserts must fail closed
+        for sql, params in (
+            ("SELECT sent_folder FROM dokimasia.relation_scope_v2", ()),
+            ("SELECT peer FROM dokimasia.relation_msg_v2", ()),
+            ("SELECT claim FROM dokimasia.relation_case_v2", ()),
+            ("INSERT INTO dokimasia.relation_call_v2(lane) VALUES ('embed')", ()),
+            (
+                "INSERT INTO dokimasia.relation_case_v2(mailbox, uidvalidity, uid, definition_version, source_digest, claim) "
+                "VALUES (%s, 1, 202, %s, 'x', '{}'::jsonb)",
+                (BOB_MB, rf.DEFINITION),
+            ),
+        ):
+            with closing(psycopg2.connect(_login_dsn("dokimasia_mb_alice", ALICE_PW))) as aconn:
+                with self.assertRaises(psycopg2.errors.InsufficientPrivilege, msg=f"alice should be denied: {sql}"):
+                    with aconn, aconn.cursor() as cur:
+                        cur.execute(sql, params)
+
+        # Run real relation_live.capture() as bound Alice and bound Bob under shared hourly budget = 1
+        transport_calls = []
+
+        def fake_transport(url, key, payload, timeout):
+            transport_calls.append(payload)
+            return {"data": [{"index": 0, "embedding": [1.0] + [0.0] * 1023}]}
+
+        alice_msg = EmailMessage()
+        alice_msg["Subject"] = "Your order confirmation #101"
+        alice_msg["From"] = "orders@shop.example.test"
+        alice_msg["Content-Type"] = "text/plain; charset=utf-8"
+
+        bob_msg = EmailMessage()
+        bob_msg["Subject"] = "Your order confirmation #202"
+        bob_msg["From"] = "orders@shop.example.test"
+        bob_msg["Content-Type"] = "text/plain; charset=utf-8"
+
+        with mock.patch.dict(os.environ, {"DOKIMASIA_RELATION_LIVE_LIMIT_HOUR": "1"}):
+            alice_claim = relation_live.capture(
+                _login_dsn("dokimasia_mb_alice", ALICE_PW),
+                ALICE_MB,
+                1,
+                101,
+                "<alice-1@example.test>",
+                now,
+                alice_msg,
+                {"from_addr": "orders@shop.example.test", "registrable_domain": "shop.example.test"},
+                key="TEST-KEY",
+                transport=fake_transport,
+            )
+            self.assertIsNotNone(alice_claim)
+            self.assertEqual(alice_claim["status"], "actueel")
+            self.assertEqual(alice_claim["value"], "order/delivery|a0l0|txt|in")
+            self.assertEqual(len(transport_calls), 1)
+
+            # Bob shares the same single live provider budget -> hits embeddingbudget_op with 0 extra calls
+            bob_claim = relation_live.capture(
+                _login_dsn("dokimasia_mb_bob", BOB_PW),
+                BOB_MB,
+                1,
+                202,
+                "<bob-1@example.test>",
+                now,
+                bob_msg,
+                {"from_addr": "orders@shop.example.test", "registrable_domain": "shop.example.test"},
+                key="TEST-KEY",
+                transport=fake_transport,
+            )
+            self.assertIsNotNone(bob_claim)
+            self.assertEqual(bob_claim["status"], "niet_beschikbaar")
+            self.assertEqual(bob_claim["reason"], "embeddingbudget_op")
+            self.assertEqual(len(transport_calls), 1)
+
+        # Verify persisted cases are strictly isolated per mailbox
+        with closing(psycopg2.connect(_admin_dsn())) as admin_conn, admin_conn.cursor() as cur:
+            cur.execute(
+                "SELECT mailbox, claim->>'status', claim->>'value', claim->>'reason' "
+                "FROM dokimasia.relation_case_v2 ORDER BY mailbox"
+            )
+            self.assertEqual(
+                cur.fetchall(),
+                [
+                    (ALICE_MB, "actueel", "order/delivery|a0l0|txt|in", None),
+                    (BOB_MB, "niet_beschikbaar", None, "embeddingbudget_op"),
+                ],
+            )
+        with closing(psycopg2.connect(_login_dsn("dokimasia_mb_alice", ALICE_PW))) as aconn, aconn.cursor() as cur:
+            cur.execute("SELECT mailbox, uid FROM dokimasia.relation_case_v2")
+            self.assertEqual(cur.fetchall(), [(ALICE_MB, 101)])
+
+    def test_review_feedback_latest_rule_v4_profile_manual_portal_under_worker_and_bound_logins(self):
+        from psycopg2.extras import RealDictCursor
+
+        from dokimasia import review_feedback
+
+        profile = {
+            "version": 1,
+            "pattern_key": "pat-v4-test",
+            "isolated": True,
+            "veto": False,
+        }
+        comparison = {"veto": False, "domain": "example.test"}
+
+        with closing(psycopg2.connect(_admin_dsn())) as admin_conn:
+            with admin_conn, admin_conn.cursor() as cur:
+                for mb, uid, sender, mid, digest_hex, eff_ref in (
+                    (ALICE_MB, 101, "spam-a@example.test", "<alice-1@example.test>", "1" * 64, "eff-a-1"),
+                    (BOB_MB, 202, "spam-b@example.test", "<bob-1@example.test>", "2" * 64, "eff-b-1"),
+                ):
+                    cur.execute(
+                        "SELECT id FROM dokimasia.decision WHERE mailbox = %s ORDER BY id DESC LIMIT 1",
+                        (mb,),
+                    )
+                    dec_id = cur.fetchone()[0]
+                    cur.execute(
+                        """INSERT INTO dokimasia.card_action(
+                               nonce, action, mailbox, addr, mid, minted_at, used_at, applied_at, result
+                           ) VALUES (%s, 'review_spam', %s, %s, %s, now(), now(), now(), 'review_saved')
+                           ON CONFLICT (nonce) DO NOTHING""",
+                        (eff_ref, mb, sender, mid),
+                    )
+                    cur.execute(
+                        """INSERT INTO dokimasia.decision_review_result(
+                               decision_id, mailbox, answer_contract, choice, effect_ref,
+                               outcome, reason, label, effect_text, sender, profile_v, pattern_key, comparison
+                           ) VALUES (
+                               %s, %s, 'review_v4', 'review_spam', %s,
+                               'learned', 'explicit', 'Spam', 'Move to Junk', %s, 1, %s, %s::jsonb
+                           ) ON CONFLICT (decision_id) DO NOTHING""",
+                        (dec_id, mb, eff_ref, sender, profile["pattern_key"], json.dumps(comparison)),
+                    )
+                    cur.execute(
+                        """INSERT INTO dokimasia.profile_action_outbox(
+                               mailbox, decision_id, version, effective_action, status, reason, proof,
+                               manual_folder, manual_uidvalidity, manual_uid, manual_digest,
+                               manual_sender, manual_mid, manual_version, manual_effect_ref, manual_cohort
+                           ) VALUES (
+                               %s, %s, 'profile_manual_v1', 'spam_to_junk', 'succeeded', 'manual_spam',
+                               '{"secret_proof":"redact-me"}'::jsonb,
+                               'INBOX', 1, %s, %s, %s, %s, 1, %s, 1
+                           ) RETURNING action_id""",
+                        (mb, dec_id, uid, digest_hex, sender, mid, eff_ref),
+                    )
+                    act_id = cur.fetchone()[0]
+                    cur.execute(
+                        """INSERT INTO dokimasia.profile_action_receipt(action_id, status, reason, proof)
+                           VALUES (%s, 'succeeded', 'moved', '{"copy_verified":true}'::jsonb)
+                           ON CONFLICT DO NOTHING""",
+                        (act_id,),
+                    )
+
+        # 1. Shared worker (dokimasia_worker) can execute LATEST_RULE_V4 for Alice & Bob
+        with closing(db("dokimasia_worker")) as wconn, wconn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                review_feedback.LATEST_RULE_V4,
+                review_feedback.rule_params(ALICE_MB, "spam-a@example.test", profile, v4=True),
+            )
+            row = cur.fetchone()
+            self.assertIsNotNone(row)
+            self.assertEqual(row["answer_contract"], "review_v4")
+            self.assertEqual(row["choice"], "review_spam")
+
+        # 2. Bound mailbox worker (dokimasia_mb_alice) gets Alice's rule, gets None for Bob,
+        #    and sees ONLY Alice's rows in profile_manual_portal.
+        with closing(psycopg2.connect(_login_dsn("dokimasia_mb_alice", ALICE_PW))) as aconn:
+            with aconn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute(
+                    review_feedback.LATEST_RULE_V4,
+                    review_feedback.rule_params(ALICE_MB, "spam-a@example.test", profile, v4=True),
+                )
+                row = cur.fetchone()
+                self.assertIsNotNone(row)
+                self.assertEqual(row["choice"], "review_spam")
+
+                cur.execute(
+                    review_feedback.LATEST_RULE_V4,
+                    review_feedback.rule_params(BOB_MB, "spam-b@example.test", profile, v4=True),
+                )
+                self.assertIsNone(cur.fetchone())
+
+                cur.execute("SELECT DISTINCT mailbox FROM dokimasia.profile_manual_portal")
+                self.assertEqual([r["mailbox"] for r in cur.fetchall()], [ALICE_MB])
+
+        # 3. Proof/reason/recorded_at/cohort/mode columns on profile_manual_portal are DENIED
+        #    to BOTH shared and bound worker roles, while Portal (dokimasia_cards) retains full SELECT.
+        for col in ("proof", "reason", "recorded_at", "cohort", "mode"):
+            with closing(db("dokimasia_worker")) as wconn:
+                with self.assertRaises(psycopg2.errors.InsufficientPrivilege):
+                    with wconn, wconn.cursor() as cur:
+                        cur.execute(f"SELECT {col} FROM dokimasia.profile_manual_portal LIMIT 1")
+            with closing(psycopg2.connect(_login_dsn("dokimasia_mb_alice", ALICE_PW))) as aconn:
+                with self.assertRaises(psycopg2.errors.InsufficientPrivilege):
+                    with aconn, aconn.cursor() as cur:
+                        cur.execute(f"SELECT {col} FROM dokimasia.profile_manual_portal LIMIT 1")
+
+        with closing(db("dokimasia_cards")) as cconn, cconn.cursor() as cur:
+            cur.execute("SELECT count(DISTINCT mailbox), count(proof) FROM dokimasia.profile_manual_portal")
+            self.assertEqual(cur.fetchone(), (2, 2))
+

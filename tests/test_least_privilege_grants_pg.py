@@ -249,10 +249,30 @@ class LeastPrivilegeGrantsPGTests(DecisionFixture, unittest.TestCase):
         ):
             with self.subTest(sql=sql):
                 self._assert_denied(worker, sql)
-        for role in ("dokimasia_mailbox_worker_base", "dokimasia_monitor", "dokimasia_recovery"):
+        for role in ("dokimasia_monitor", "dokimasia_recovery"):
             self._assert_denied(role, "SELECT features FROM relation_msg_v2")
             self._assert_denied(role, "SELECT id FROM relation_call_v2")
             self._assert_denied(role, "INSERT INTO relation_case_v2 DEFAULT VALUES")
+        # Migration 029 grants RLS-scoped live relation columns + non-proof profile_manual_portal
+        # columns to dokimasia_mailbox_worker_base; restricted columns & offline lanes remain denied.
+        for sql in (
+            "INSERT INTO relation_call_v2(lane) VALUES ('embed')",
+            "INSERT INTO relation_call_v2(lane) VALUES ('label')",
+            "UPDATE relation_call_v2 SET reserved_at=now()",
+            "DELETE FROM relation_call_v2",
+            "UPDATE relation_case_v2 SET claim='{}'",
+            "DELETE FROM relation_case_v2",
+            "SELECT claim FROM relation_case_v2",
+            "SELECT peer FROM relation_msg_v2",
+            "SELECT candidate_uids FROM relation_run_v2",
+            "SELECT sent_folder FROM relation_scope_v2",
+            "SELECT proof FROM profile_manual_portal",
+            "SELECT reason FROM profile_manual_portal",
+        ):
+            with self.subTest(role="dokimasia_mailbox_worker_base", sql=sql):
+                self._assert_denied("dokimasia_mailbox_worker_base", sql)
+        for col in ("proof", "reason", "recorded_at", "cohort", "mode"):
+            self._assert_denied(worker, f"SELECT {col} FROM profile_manual_portal")
 
     def test_contact_cleanup_is_limited_to_workers_and_empty_harvest_rows(self):
         for role in ("dokimasia_worker", "dokimasia_mailbox_worker_base", "dokimasia_monitor",
