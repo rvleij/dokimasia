@@ -212,17 +212,41 @@ class AttachmentPayment(unittest.TestCase):
         self.assertEqual(self.s.pending_escalations(), [])
 
     def test_extracted_text_never_reaches_model_prompt(self):
+        import dataclasses
         require_extractor_socket(self)
         self.anchor()
         original = classify.build_prompt
         prompts = []
+
         def capture(*args, **kwargs):
             result = original(*args, **kwargs); prompts.append(str(result)); return result
+
+        # 1. Office attachment text MUST NEVER reach the model prompt (even with default share_pdf_text=True).
         with patch.object(classify, 'build_prompt', side_effect=capture):
-            self.inspect('PRIVATE_TEXT ' + NEW_IBAN)
+            run(self.s, config(), mail(office('docx', 'PRIVATE_OFFICE ' + NEW_IBAN), 'docx',
+                                       mid='<TEST-office-prompt@test>').as_bytes(), uid=1)
         self.assertEqual(len(prompts), 1)
-        self.assertNotIn('PRIVATE_TEXT', prompts[0])
+        self.assertNotIn('PRIVATE_OFFICE', prompts[0])
         self.assertNotIn(NEW_IBAN, prompts[0])
+
+        # 2. Native PDF text MUST NEVER reach the model prompt when share_pdf_text=False (opt-out).
+        cfg_no_pdf = dataclasses.replace(config(), llm=dataclasses.replace(config().llm, share_pdf_text=False))
+        with patch.object(classify, 'build_prompt', side_effect=capture):
+            run(self.s, cfg_no_pdf, mail(pdf('PRIVATE_TEXT ' + NEW_IBAN), 'pdf',
+                                         mid='<TEST-pdf-optout@test>').as_bytes(), uid=2)
+        self.assertEqual(len(prompts), 2)
+        self.assertNotIn('PRIVATE_TEXT', prompts[1])
+        self.assertNotIn(NEW_IBAN, prompts[1])
+
+        # 3. Default share_pdf_text=True shares visible PDF text transiently in [PDF-BIJLAGE] and NEVER persists it.
+        with patch.object(classify, 'build_prompt', side_effect=capture):
+            run(self.s, config(), mail(pdf('PRIVATE_TEXT ' + NEW_IBAN), 'pdf',
+                                       mid='<TEST-pdf-transient@test>').as_bytes(), uid=3)
+        self.assertEqual(len(prompts), 3)
+        self.assertIn('[PDF-BIJLAGE', prompts[2])
+        self.assertIn('PRIVATE_TEXT', prompts[2])
+        rows = self.s._rows('SELECT decision_evidence FROM mail WHERE mailbox=? AND uid=?', (A, 3))
+        self.assertNotIn('PRIVATE_TEXT', str(rows[0]['decision_evidence']))
 
     def test_repeated_attachment_never_becomes_anchor(self):
         require_extractor_socket(self)
