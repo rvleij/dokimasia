@@ -8,11 +8,11 @@ Starting with **`v2026.12.20`** (Compose Schema 2), Dokimasia enforces defense-i
 
 | Service | Network Access | PostgreSQL Login | IMAP / LLM / Portal Secrets | Docker Socket | Seccomp Profile |
 |---|---|---|---|---|---|
-| **`dokimasia`** *(or `dokimasia-<slug>`)* | `db_worker_net` + `egress_net` (internal) | `dokimasia_worker` *(or `dokimasia_mb_<slug>` with PG17 `RESTRICTIVE` RLS)* | Own mailbox IMAP + LLM keys only | **None** | `deploy/seccomp-app.json` |
+| **`dokimasia`** *(or `dokimasia-<label>`)* | `db_worker_net` + `egress_net` (internal) | `dokimasia_worker` *(or `dokimasia_mb_<slug>` with PG17 `RESTRICTIVE` RLS)* | Own mailbox IMAP + LLM keys only | **None** | `deploy/seccomp-app.json` |
 | **`ops`** | `db_worker_net` + `egress_net` (internal) | `dokimasia_ops` (no IMAP, no owner) | **Zero IMAP**, LLM/embeddings + notify only | **None** | `deploy/seccomp-app.json` |
-| **`portal`** | `db_portal_net` + `portal_ingress` | `dokimasia_cards` (views + RPCs only) | Portal session & card signing keys only | **None** | `deploy/seccomp-app.json` |
+| **`portal`** | `db_portal_net` + `status_net` + `portal_ingress` | `dokimasia_cards` (views + RPCs only) | Portal session & card signing keys only | **None** | `deploy/seccomp-app.json` |
 | **`watchdog`** *(operator profile)* | `db_worker_net` + `egress_net` (internal) | `dokimasia_monitor` (read-only) | Notify credentials only | **None** | `deploy/seccomp-app.json` |
-| **`status`** *(operator profile)* | `status_net` + `db_worker_net` | `dokimasia_monitor` (read-only) | **None** | **None** | `deploy/seccomp-app.json` |
+| **`status`** *(operator profile)* | `status_net` (internal) | **None** *(reads read-only state/admin-pub volumes)* | **None** | **None** | `deploy/seccomp-app.json` |
 | **`egress-proxy`** | `egress_net` (internal) + `worker_egress` (outbound) | **None** | Per-role proxy auth tokens only | **None** | `deploy/seccomp-app.json` |
 | **`attachment-extractor`** *(attachments profile)* | `network_mode: none` | **None** | **None** | **None** | `deploy/seccomp-extractor.json` |
 | **`migrate`** *(one-shot)* | `db_worker_net` | Owner (`dokimasia`) during migration only | **Zero IMAP / LLM / portal secrets** | **None** | `deploy/seccomp-app.json` |
@@ -28,7 +28,7 @@ Starting with **`v2026.12.20`** (Compose Schema 2), Dokimasia enforces defense-i
 - **Scoped task-justified roles (`025`–`028`):**
   - `dokimasia_worker` (default quickstart) / `dokimasia_mb_<slug>` (isolated per-mailbox mode, inheriting `dokimasia_mailbox_worker_base`): scoped mail, baseline, decision, and opt-in live-relation access; `028-mailbox-rls-isolation.sql` enforces PostgreSQL 17 **`RESTRICTIVE` Row-Level Security** bound to `session_user` via `STABLE` lookup (never `IMMUTABLE`, never trusting mutable `current_user` inside `SECURITY DEFINER`), preventing Mailbox A from reading or mutating Mailbox B's mail, history, contacts, decisions, or notice batches.
   - `dokimasia_ops`: scheduled digest/telemetry/feed/cleanup jobs with **zero IMAP credentials** and zero direct mailbox writes.
-  - `dokimasia_monitor`: read-only health/monitoring views for `watchdog` and `status`.
+  - `dokimasia_monitor`: read-only health/monitoring views for `watchdog`.
   - `dokimasia_cards`: portal security-barrier views and narrowly scoped decision/recovery RPCs.
   - `dokimasia_backup`: isolated `BYPASSRLS` read-only role used exclusively by one-shot `dokimasia.backup_job` dumps into `dokimasia_admin_backups` (`0700` private volume invisible to runtime services) and verified via `scripts/dokimasia-restore-verify.py`.
 
@@ -42,7 +42,7 @@ Starting with **`v2026.12.20`** (Compose Schema 2), Dokimasia enforces defense-i
   python3 -m dokimasia.compose_isolation generate --write-env
   docker compose -f compose.yaml -f compose.isolated.yaml up -d
   ```
-  - Generates `compose.isolated.yaml` with one hardened `dokimasia-<slug>` container per mailbox (dedicated `dokimasia_mb_<slug>` DB login, single mounted `<mailbox>.toml`, own state volume, own `.service-env/dokimasia-<slug>` projection, and `deploy/seccomp-app.json`).
+  - Generates `compose.isolated.yaml` with one hardened `dokimasia-<label>` container per mailbox (dedicated `dokimasia_mb_<slug>` DB login, single mounted `<mailbox>.toml`, own `dokimasia_state_<slug>` state volume, own `.service-env/dokimasia-<label>` projection, and `deploy/seccomp-app.json`).
   - To revoke a mailbox role cleanly when removing a mailbox:
     ```bash
     docker compose run --rm --no-deps migrate --revoke-mailbox <label>
@@ -65,13 +65,13 @@ All runtime containers (`dokimasia`, `ops`, `watchdog`, `admin`) run on an **`in
    - Enforces HTTPS-only port 443, zero query strings, canonical paths (`sender_website`) or exact IANA bootstrap / `rdap.org` URLs (`rdap`), strictly public unicast IP pinning (blocking private, loopback, ULA, IPv4-mapped, 6to4/Teredo private, and mixed public/private DNS rebinding), bounded redirects, response size limits, and per-mailbox + global rate limits.
 3. **Bounded UDP + TCP Local DNS Forwarder (`:5353`, zero DoH):**
    - Respects your host/LAN `/etc/resolv.conf` upstream DNS resolvers without using DNS-over-HTTPS.
-   - Allows only `A`, `AAAA`, `TXT`, `MX`, `NS`, `CNAME`, `SOA`, `PTR` queries (`IN` class, `OPCODE=0`, `QDCOUNT=1`), refuses `ANY`/`AXFR`/`IXFR`/`NULL` (`RCODE=5`), verifies upstream transaction IDs, automatically falls back to TCP on `TC=1` (large SPF/DKIM TXT records), and rate-limits per client.
+   - Allows only `A`, `AAAA`, `TXT`, `MX`, `NS`, `CNAME`, `SOA`, `CAA` queries (`IN` class, `OPCODE=0`, `QDCOUNT=1`), refuses `ANY`/`AXFR`/`IXFR`/`NULL`/`PTR` (`RCODE=5`), verifies upstream transaction IDs, automatically falls back to TCP on `TC=1` (large SPF/DKIM TXT records), and rate-limits per client.
 
 ---
 
 ## 5. Multi-Arch Application Seccomp & Extractor Fairness
 
-- **Default-on `deploy/seccomp-app.json`:** Applied to all 8 runtime services (`migrate`, `egress-proxy`, `dokimasia`, `ops`, `portal`, `admin`, `watchdog`, `status`) and generated `dokimasia-<slug>` workers on both `linux/amd64` and `linux/arm64`.
+- **Default-on `deploy/seccomp-app.json`:** Applied to all 8 runtime services (`migrate`, `egress-proxy`, `dokimasia`, `ops`, `portal`, `admin`, `watchdog`, `status`) and generated `dokimasia-<label>` workers on both `linux/amd64` and `linux/arm64`.
   - Default-deny (`SCMP_ACT_ERRNO`, `EPERM`), zero cap-gated rules, blocks `ptrace`, `process_vm_*`, `mount`/`umount2`, `bpf`, `kexec_load*`, `perf_event_open`, `userfaultfd`, `keyctl`/`add_key`/`request_key`, kernel modules, `setns`/`unshare`/`pivot_root`/`chroot`, `io_uring_*`, `open_by_handle_at`, `modify_ldt`, `syslog`, `kcmp`, `socketcall`, `memfd_create`, `memfd_secret`, `execveat`, and all exotic socket families (permits only `AF_UNIX`, `AF_INET`, `AF_INET6`, `AF_NETLINK`).
   - Blocks all `CLONE_NEW*` flags via `SCMP_CMP_MASKED_EQ` on `clone` and returns `ENOSYS` (38) on `clone3` for clean glibc 2.34+ fallback.
   - **Escape hatch:** Set `DOKIMASIA_APP_SECCOMP=unconfined` in `.env` if an unusual kernel requires disabling the app seccomp profile (preserved automatically across auto-updates).
@@ -86,4 +86,4 @@ All runtime containers (`dokimasia`, `ops`, `watchdog`, `admin`) run on an **`in
 - Resuming a mailbox paused on uncertain IMAP action receipts requires reviewing **every** unacknowledged action (ID, operation, timestamp, uncertainty reason, and verification checklist) under `MANAGE_WRITES`, strict `Origin`, and CSRF protection.
 - Confirmations are bound via a compact, expiring HMAC review token to the principal, mailbox, policy generation, and exact set of action IDs and receipt states, rechecked atomically under the mailbox lock.
 - Original `profile_action_receipt` rows are immutable; acknowledgements are recorded in `profile_action_receipt_resolution` (`024`) alongside a separate audit record, with zero retry or undo of past moves.
-- For mailboxes exceeding the portal's compact single-page confirmation threshold, use the separately authorized zero-argv operator CLI fallback (`python3 -m dokimasia.profile_actions review --mailbox <addr> --out-manifest -` followed by `resume --mailbox <addr> --review-manifest - --confirm-stdin`).
+- For mailboxes exceeding the portal's compact single-page confirmation threshold, use the separately authorized zero-argv operator CLI fallback (`python3 -m dokimasia.profile_actions recovery-review --mailbox <addr> --out-manifest /tmp/recovery.json` followed by `python3 -m dokimasia.profile_actions resume --mailbox <addr> --review-manifest /tmp/recovery.json --confirm-stdin`).
