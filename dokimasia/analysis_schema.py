@@ -68,7 +68,7 @@ ENUMS = {
         payment_incomplete payment_body_truncated unknown_accounts_clipped signal_codes_clipped
         payment_links_clipped payment_link_text_clipped link_history_invalid
         payment_context_mismatch signal_mismatch delivery_digest_mismatch
-        auth_mismatch ocr_recheck_failed ocr_text_missing
+        auth_mismatch ocr_recheck_failed ocr_text_missing pdf_text_missing
     '''),
     'tracker_decisions': fp_domains.TRACKER_DECISIONS,
     'collision_decisions': fp_domains.COLLISION_DECISIONS,

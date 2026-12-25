@@ -50,6 +50,7 @@ ENUMS = {
         "inspection_model", "inspection_investigation", "off_channel", "rdap_young", "mailbox_ask_surprise",
         "sender_first_time_sensitive_ask", "public_tactic_memory", "tactic_memory",
         "foreign_brand_dkim_fail", "url_userinfo", "url_ip_host", "mixed_script_display",
+        "lead_link_content_split",
     }),
 }
 

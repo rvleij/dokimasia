@@ -812,6 +812,8 @@ STRINGS = {
         "impersonation": "an impersonation signal corroborates the increase to Phishing",
         "reply_redirect": "a request for sensitive information directs replies to an unrelated webmail provider",
         "deceptive_link": "a sign of a deceptive link corroborates the increase to Phishing",
+        "young_domain": "a newly registered or newly issued domain corroborates the increase to Phishing",
+        "dsn_encapsulated_phishing": "confirmed phishing inside an encapsulated bounce payload not matching Sent mail",
     },
     "DIAGNOSTICS_OPINIONS": {
         "legitiem": "legitimate",
@@ -912,6 +914,7 @@ STRINGS = {
         "auth_mismatch": "authentication summary changed on replay",
         "ocr_recheck_failed": "OCR recheck failed",
         "ocr_text_missing": "OCR text unavailable on replay",
+        "pdf_text_missing": "PDF attachment text unavailable on replay",
     },
     "DIAGNOSTICS_BUCKETS": {
         "audio_video": "Audio or video",
@@ -1195,6 +1198,7 @@ STRINGS = {
         "url_userinfo": "URL authority userinfo/@",
         "url_ip_host": "Direct IP address URL host",
         "mixed_script_display": "Mixed-script or invisible display name",
+        "lead_link_content_split": "Unrelated leading link above copied external link block",
     },
     "MAILBOX_ARCHETYPE_META": {
         "low_volume": ("Learning baseline (<30 mails)", "info"),
@@ -1677,6 +1681,7 @@ STRINGS = {
         "impersonation_unproven_sender": "A display-name impersonation signal lacked sufficient sender proof.",
         "lookalike_unproven_domain": "A lookalike-domain signal lacked sufficient domain-age or baseline proof.",
         "phase1_confirmed": "The investigator confirmed the initial review flag.",
+        "dsn_encapsulated_phishing": "The investigator confirmed phishing inside an encapsulated bounce payload not matching Sent mail and requested quarantine.",
         "low_confidence_upgrade_ignored": "A low-confidence upgrade was ignored, leaving the initial flag for review.",
         "investigator_error": "The AI investigator encountered an error and left this message for your review.",
         "investigator_upgrade": "The investigator recommended raising the risk level.",
