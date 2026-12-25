@@ -340,10 +340,40 @@ jobs:
       - name: Smoke-test hardened runtime & attested containers (Python 3.14, non-root, no pip, system libpq5, bwrap + seccomp, manifest attestation)
         if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || needs.changes.outputs.code == 'true'
         run: |
-          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+          docker run --rm -i --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+            --security-opt "seccomp=${GITHUB_WORKSPACE}/deploy/seccomp-app.json" \
             --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m \
-            --entrypoint python dokimasia:ci-runtime -c \
-            "import os, sys, importlib.util, subprocess, psycopg2, psycopg2._psycopg; assert os.getuid() == 10001; assert sys.version_info[:2] == (3, 14); assert importlib.util.find_spec('pip') is None; ldd = subprocess.check_output(['ldd', psycopg2._psycopg.__file__], text=True); assert 'libpq.so.5' in ldd and 'psycopg2_binary.libs' not in ldd; print('dokimasia runtime ok:', sys.version.split()[0], psycopg2.__version__)"
+            --entrypoint python dokimasia:ci-runtime - <<'PY'
+          import ctypes, errno, importlib.util, os, socket, ssl, subprocess, sys, threading
+          import psycopg2, psycopg2._psycopg
+
+          assert os.getuid() == 10001
+          assert sys.version_info[:2] == (3, 14)
+          assert importlib.util.find_spec("pip") is None
+          ldd = subprocess.check_output(["ldd", psycopg2._psycopg.__file__], text=True)
+          assert "libpq.so.5" in ldd and "psycopg2_binary.libs" not in ldd
+
+          done = []
+          t = threading.Thread(target=lambda: done.append(1))
+          t.start()
+          t.join(5)
+          assert done == [1], "threading clone fallback failed under seccomp-app.json"
+
+          for af in (socket.AF_UNIX, socket.AF_INET, socket.AF_INET6):
+              with socket.socket(af, socket.SOCK_STREAM):
+                  pass
+
+          try:
+              with socket.socket(socket.AF_PACKET, socket.SOCK_RAW):
+                  raise AssertionError("AF_PACKET unexpectedly allowed")
+          except OSError as exc:
+              assert exc.errno == errno.EPERM, f"expected EPERM for AF_PACKET, got {exc.errno}"
+
+          libc = ctypes.CDLL(None, use_errno=True)
+          assert libc.unshare(0x10000000) == -1 and ctypes.get_errno() == errno.EPERM
+          assert libc.ptrace(0, 0, 0, 0) == -1 and ctypes.get_errno() == errno.EPERM
+          print("dokimasia runtime + seccomp-app ok:", sys.version.split()[0], psycopg2.__version__, os.uname().machine)
+          PY
           docker run --rm --network none --user 10001:10001 \
             --entrypoint python dokimasia:ci-attested \
             -m unittest tests/test_release_image_contract.py

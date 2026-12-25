@@ -1,9 +1,14 @@
 """P1 intake and durable flag executor. The pilot never calls the legacy mover."""
 from contextlib import closing
+from datetime import datetime, timezone
+import hashlib
 import json
 import logging
+import os
 from pathlib import Path
 import re
+import sys
+import tempfile
 from typing import Any
 
 import psycopg2
@@ -1183,7 +1188,7 @@ def _run_manual(db, cur, box, cfg, a):
         if not sender_ok(a['manual_sender']) or not obs.mid_digest(a['message_id']):
             return 'manual_identity_invalid'
         if restore:
-            cur.execute('''SELECT EXISTS(SELECT FROM profile_action_outbox f JOIN profile_action_receipt r USING(action_id)
+            cur.execute('''SELECT EXISTS(SELECT FROM profile_action_outbox f JOIN profile_action_receipt_effective r USING(action_id)
                           WHERE f.action_id=%s AND (f.mailbox,f.decision_id,f.manual_digest,f.manual_sender,f.manual_mid)=
                             (%s,%s,%s,%s,%s) AND f.effective_action='spam_to_junk' AND r.status='succeeded'
                             AND (r.proof->>'destination',r.proof->>'dest_validity',r.proof->>'dest_uid')=
@@ -1226,8 +1231,9 @@ def _run_manual(db, cur, box, cfg, a):
             proof = dict(proof, rspamd='not_measured')
             recovering = a['action_status'] == 'uncertain'
             if recovering:
-                # Under the same mailbox/session lock. Keep the original
-                # uncertainty event, and resolve only its exact receipt.
+                # Under the same mailbox/session lock. Preserve the original
+                # profile_action_receipt immutably and append reconciliation to
+                # profile_action_receipt_resolution.
                 if status != 'succeeded' or a['stage'] != 'expunge':
                     raise RuntimeError('invalid manual reconciliation')
                 cur.execute('''UPDATE profile_action_outbox SET status='succeeded' WHERE action_id=%s
@@ -1241,8 +1247,11 @@ def _run_manual(db, cur, box, cfg, a):
                     _manual_block(cur, a)
                     proof['block'] = 'owned_reason_applied'
             if recovering:
-                cur.execute('''UPDATE profile_action_receipt SET status=%s,reason=%s,proof=%s,
-                               recorded_at=clock_timestamp() WHERE action_id=%s AND status='uncertain' ''',
+                cur.execute('''INSERT INTO profile_action_receipt_resolution
+                                   (action_id, status, reason, proof, recorded_at)
+                               SELECT action_id, %s, %s, %s, clock_timestamp()
+                               FROM profile_action_receipt
+                               WHERE action_id=%s AND status='uncertain' ''',
                             (status, reason, Json(proof), action))
                 if cur.rowcount != 1:
                     raise RuntimeError('manual reconciliation receipt missing')
@@ -1357,7 +1366,7 @@ def _execute_action(db, cur, box, cfg, a, *, manual=False):
             elif effect == "move":
                 _run_move(db, cur, box, cfg, a)
             cur.execute("""SELECT o.status, r.reason FROM profile_action_outbox o
-                           LEFT JOIN profile_action_receipt r USING(action_id)
+                           LEFT JOIN profile_action_receipt_effective r USING(action_id)
                            WHERE o.action_id=%s""", (a["action_id"],))
             receipt = cur.fetchone()
             status = receipt["status"]
@@ -1466,63 +1475,210 @@ def drain(dsn, cfg, box, *, limit=30):
     box.select('INBOX', readonly=False)
 
 
-def _parse_action_ids_csv(raw: str | None) -> list[int]:
-    if raw is None:
-        return []
-    text = str(raw).strip()
-    if not text:
-        return []
-    out: list[int] = []
-    for part in text.split(','):
-        tok = part.strip()
-        if not tok or not re.fullmatch(r'[1-9][0-9]{0,18}', tok):
-            raise ValueError(f'invalid action_id: {tok!r}')
-        out.append(int(tok))
-    return sorted(set(out))
+MAX_PORTAL_RECOVERY_ACTIONS = 200
+_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def timestamp_epoch_us(value: Any) -> int:
+    """Convert a UTC-aware datetime, ISO-8601 string, or integer microseconds to exact integer UTC microseconds."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        raw = value.strip()
+        if raw.endswith('Z'):
+            raw = raw[:-1] + '+00:00'
+        dt = datetime.fromisoformat(raw)
+    elif isinstance(value, datetime):
+        dt = value
+    else:
+        raise ValueError(f'unsupported timestamp value: {type(value).__name__}')
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    delta = dt - _EPOCH_UTC
+    return (delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds
+
+
+def canonical_recovery_digest(mailbox: str, policy_id: int, items: list[dict[str, Any]]) -> str:
+    """Compute the exact SHA-256 digest matching dokimasia.set_mailbox_write_pause in PostgreSQL."""
+    lines: list[str] = []
+    for item in sorted(items, key=lambda r: int(r['action_id'])):
+        aid = int(item['action_id'])
+        eff = str(item.get('effective_action') or '')
+        created_us = (
+            int(item['created_at_us'])
+            if item.get('created_at_us') is not None
+            else timestamp_epoch_us(item['created_at'])
+        )
+        r_status = str(item.get('receipt_status') or 'none')
+        r_reason = str(item.get('receipt_reason') or '')
+        if item.get('receipt_recorded_at_us') is not None:
+            rec_us = int(item['receipt_recorded_at_us'])
+        else:
+            rec_at = item.get('receipt_recorded_at') or item['created_at']
+            rec_us = timestamp_epoch_us(rec_at)
+        lines.append(f'{aid}|{eff}|{created_us}|{r_status}|{r_reason}|{rec_us}')
+    payload = f'v1\n{mailbox}\n{int(policy_id)}\n{len(lines)}\n' + '\n'.join(lines)
+    return hashlib.sha256(payload.encode('utf-8')).hexdigest()
+
+
+def recovery_check_guidance_key(effective_action: str, receipt_reason: str = '') -> str:
+    """Return an i18n key explaining what the user should verify in their mail client for an uncertain action."""
+    eff = str(effective_action or '').strip().lower()
+    if eff in ('move', 'move_to_review'):
+        return 'portal.recovery.check_move'
+    if eff in ('spam_to_junk',):
+        return 'portal.recovery.check_spam_to_junk'
+    if eff in ('restore_inbox',):
+        return 'portal.recovery.check_restore_inbox'
+    if eff in ('flag', 'flag_only', 'flag_warning'):
+        return 'portal.recovery.check_flag'
+    return 'portal.recovery.check_generic'
+
+
+def build_recovery_manifest(mailbox: str, policy_id: int, items: list[dict[str, Any]]) -> dict[str, Any]:
+    """Build a canonical, deterministic full-set recovery manifest (used by operator CLI, zero portal secrets)."""
+    normalized: list[dict[str, Any]] = []
+    for item in sorted(items, key=lambda r: int(r['action_id'])):
+        created_at = item['created_at']
+        rec_at = item.get('receipt_recorded_at') or created_at
+        normalized.append({
+            'action_id': int(item['action_id']),
+            'effective_action': str(item.get('effective_action') or ''),
+            'created_at': created_at.isoformat() if isinstance(created_at, datetime) else str(created_at),
+            'created_at_us': timestamp_epoch_us(created_at),
+            'receipt_status': str(item.get('receipt_status') or 'none'),
+            'receipt_reason': str(item.get('receipt_reason') or ''),
+            'receipt_recorded_at': rec_at.isoformat() if isinstance(rec_at, datetime) else str(rec_at),
+            'receipt_recorded_at_us': timestamp_epoch_us(rec_at),
+        })
+    digest = canonical_recovery_digest(mailbox, int(policy_id), normalized)
+    return {
+        'version': 'v1',
+        'mailbox': mailbox,
+        'policy_id': int(policy_id),
+        'count': len(normalized),
+        'action_ids': [row['action_id'] for row in normalized],
+        'state_digest': digest,
+        'items': normalized,
+    }
+
+
+def _write_manifest_atomic(path: Path, payload: dict[str, Any]) -> None:
+    if path.is_symlink():
+        raise ValueError('refusing to write manifest through a symlink')
+    if path.parent.is_symlink():
+        raise ValueError('refusing to write manifest inside a symlink directory')
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(payload, indent=2, sort_keys=True) + '\n'
+    fd, tmp_name = tempfile.mkstemp(prefix='.recovery-manifest-', dir=str(path.parent))
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _load_and_verify_manifest(raw_text: str, expected_mailbox: str) -> dict[str, Any]:
+    data = json.loads(raw_text)
+    if not isinstance(data, dict) or data.get('version') != 'v1':
+        raise ValueError('invalid recovery manifest format')
+    mb = str(data.get('mailbox') or '')
+    if mb != expected_mailbox:
+        raise ValueError('recovery manifest mailbox does not match --mailbox')
+    policy_id = int(data['policy_id'])
+    items = data.get('items')
+    if not isinstance(items, list) or not items:
+        raise ValueError('recovery manifest must contain at least one uncertain action')
+    count = int(data['count'])
+    if count != len(items):
+        raise ValueError('recovery manifest count mismatch')
+    recomputed = canonical_recovery_digest(mb, policy_id, items)
+    provided = str(data.get('state_digest') or '').strip().lower()
+    if provided != recomputed:
+        raise ValueError('recovery manifest digest integrity check failed')
+    return {
+        'mailbox': mb,
+        'policy_id': policy_id,
+        'count': count,
+        'state_digest': recomputed,
+        'action_ids': sorted(int(r['action_id']) for r in items),
+    }
+
+
+def _fetch_mailbox_recovery_rows(cur, mailbox: str) -> tuple[int, list[dict[str, Any]]]:
+    cur.execute(
+        'SELECT policy_id FROM dokimasia.mailbox_recovery_state WHERE mailbox=%s',
+        (mailbox,),
+    )
+    row = cur.fetchone()
+    if row is None:
+        raise ValueError('unknown mailbox')
+    policy_id = int(row['policy_id'] or 0)
+    cur.execute(
+        '''SELECT action_id, mailbox, effective_action, created_at,
+                  receipt_status, receipt_reason, receipt_recorded_at
+           FROM dokimasia.portal_uncertain_actions
+           WHERE mailbox=%s
+           ORDER BY action_id ASC''',
+        (mailbox,),
+    )
+    items = [dict(r) for r in cur.fetchall()]
+    return policy_id, items
 
 
 def _cli(argv: list[str] | None = None) -> int:
     import argparse
     from .baseline import resolve_dsn
 
-    ap = argparse.ArgumentParser(description='Inspect or pause/resume Dokimasia mailbox write circuit breaker.')
+    ap = argparse.ArgumentParser(
+        description='Inspect, review, pause, or resume Dokimasia mailbox write circuit breaker (zero portal signing keys, zero argv tokens).'
+    )
     sub = ap.add_subparsers(dest='cmd', required=True)
     p_status = sub.add_parser('status', help='Show mailbox write-policy and outbox status')
     p_status.add_argument('--mailbox', default='', help='Optional mailbox address filter')
+
     p_pause = sub.add_parser('pause', help='Pause automatic mailbox writes (card_only)')
     p_pause.add_argument('--mailbox', required=True)
     p_pause.add_argument('--reason', default='operator_cli_pause')
     p_pause.add_argument('--actor', default='operator:cli')
-    p_resume = sub.add_parser('resume', help='Resume automatic mailbox writes (active)')
+
+    p_review = sub.add_parser(
+        'recovery-review',
+        help='Display every unresolved uncertain action for a mailbox and optionally write a 0600 full-set manifest',
+    )
+    p_review.add_argument('--mailbox', required=True)
+    p_review.add_argument('--out-manifest', type=Path, default=None,
+                          help='Write canonical full-set recovery manifest JSON to this 0600 file (no symlinks)')
+
+    p_resume = sub.add_parser(
+        'resume',
+        help='Resume automatic mailbox writes (requires --review-manifest and stdin confirmation when uncertain actions exist)',
+    )
     p_resume.add_argument('--mailbox', required=True)
     p_resume.add_argument('--reason', default='operator_cli_resume')
     p_resume.add_argument('--actor', default='operator:cli')
-    p_resume.add_argument('--ack-uncertain', action='store_true',
-                          help='Acknowledge unresolved uncertain outbox receipts before resuming')
-    p_resume.add_argument('--action-ids', default=None,
-                          help='Comma-separated uncertain action IDs reviewed by operator (required with --ack-uncertain)')
+    p_resume.add_argument('--review-manifest', default=None,
+                          help='Path to 0600 manifest from `recovery-review`, or `-` to read manifest JSON from stdin')
+    p_resume.add_argument('--confirm-stdin', action='store_true',
+                          help='Read explicit confirmation line `CONFIRM <mailbox> <count>` from stdin (required with --review-manifest when non-interactive)')
+
     args = ap.parse_args(argv)
-    expected_ids: list[int] | None = None
-    if args.cmd == 'resume':
-        if args.ack_uncertain:
-            if args.action_ids is None or not str(args.action_ids).strip():
-                raise SystemExit('--action-ids is required with --ack-uncertain (run `status` to inspect exact IDs)')
-            try:
-                expected_ids = _parse_action_ids_csv(args.action_ids)
-            except ValueError as exc:
-                raise SystemExit(str(exc)) from exc
-            if not expected_ids:
-                raise SystemExit('--action-ids must contain at least one positive action ID')
-        elif args.action_ids is not None:
-            try:
-                expected_ids = _parse_action_ids_csv(args.action_ids)
-            except ValueError as exc:
-                raise SystemExit(str(exc)) from exc
     dsn = resolve_dsn()
     if not dsn:
         raise SystemExit('PostgreSQL DSN not configured')
+
     with closing(psycopg2.connect(dsn, connect_timeout=3,
-                                  options='-c search_path=dokimasia,public -c statement_timeout=5000')) as conn:
+                                  options='-c search_path=dokimasia,public -c statement_timeout=10000')) as conn:
         with conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
             if args.cmd == 'status':
                 if args.mailbox:
@@ -1530,8 +1686,7 @@ def _cli(argv: list[str] | None = None) -> int:
                 else:
                     cur.execute('SELECT * FROM dokimasia.mailbox_action_status ORDER BY mailbox')
                 rows = [dict(r) for r in cur.fetchall()]
-                cur.execute("SELECT to_regclass('dokimasia.portal_uncertain_actions') IS NOT NULL AS ok")
-                if cur.fetchone()['ok'] and rows:
+                if rows:
                     mbs = [r['mailbox'] for r in rows]
                     cur.execute(
                         'SELECT * FROM dokimasia.portal_uncertain_actions WHERE mailbox = ANY(%s) ORDER BY action_id ASC',
@@ -1546,15 +1701,85 @@ def _cli(argv: list[str] | None = None) -> int:
                         r['uncertain_action_ids'] = [int(u['action_id']) for u in u_list]
                 print(json.dumps(rows, indent=2, default=str))
                 return 0
+
+            if args.cmd == 'recovery-review':
+                try:
+                    policy_id, items = _fetch_mailbox_recovery_rows(cur, args.mailbox)
+                except ValueError as exc:
+                    raise SystemExit(str(exc)) from exc
+                manifest = build_recovery_manifest(args.mailbox, policy_id, items)
+                if args.out_manifest is not None:
+                    try:
+                        _write_manifest_atomic(args.out_manifest, manifest)
+                    except (OSError, ValueError) as exc:
+                        raise SystemExit(f'cannot write manifest: {exc}') from exc
+                print(json.dumps(manifest, indent=2, default=str))
+                return 0
+
+            if args.cmd == 'pause':
+                cur.execute(
+                    'SELECT dokimasia.set_mailbox_write_pause(%s, true, %s, %s, false, NULL, NULL, NULL) AS result',
+                    (args.mailbox, args.actor, args.reason),
+                )
+                res = dict(cur.fetchone()['result'])
+                print(json.dumps(res, indent=2, default=str))
+                return 0 if res.get('ok') else 2
+
+            # cmd == 'resume'
+            ack_uncertain = False
+            exp_policy_id: int | None = None
+            exp_count: int | None = None
+            exp_digest: str | None = None
+            if args.review_manifest is not None:
+                try:
+                    if args.review_manifest == '-':
+                        raw_manifest = sys.stdin.read()
+                        if not args.confirm_stdin:
+                            raise SystemExit('--confirm-stdin is required when reading --review-manifest from stdin')
+                        # Expect first line `CONFIRM <mailbox> <count>` followed by JSON, or JSON-only rejected
+                        first_line, sep, rest = raw_manifest.partition('\n')
+                        manifest = _load_and_verify_manifest(rest if sep else '', args.mailbox)
+                        expected_confirm = f'CONFIRM {manifest["mailbox"]} {manifest["count"]}'
+                        if first_line.strip() != expected_confirm:
+                            raise SystemExit(f'explicit confirmation required: first stdin line must be `{expected_confirm}`')
+                    else:
+                        mpath = Path(args.review_manifest)
+                        if mpath.is_symlink() or not mpath.is_file():
+                            raise SystemExit('review manifest must be a regular non-symlink file')
+                        manifest = _load_and_verify_manifest(mpath.read_text(encoding='utf-8'), args.mailbox)
+                        expected_confirm = f'CONFIRM {manifest["mailbox"]} {manifest["count"]}'
+                        if args.confirm_stdin:
+                            line = sys.stdin.readline().strip()
+                        elif sys.stdin.isatty():
+                            sys.stderr.write(
+                                f'Type `{expected_confirm}` to acknowledge all {manifest["count"]} reviewed actions '
+                                f'(Dokimasia will never retry or undo moves): '
+                            )
+                            sys.stderr.flush()
+                            line = sys.stdin.readline().strip()
+                        else:
+                            raise SystemExit(
+                                f'explicit confirmation required: pass --confirm-stdin and pipe `{expected_confirm}`'
+                            )
+                        if line != expected_confirm:
+                            raise SystemExit(f'confirmation mismatch; expected `{expected_confirm}`')
+                except (OSError, ValueError, KeyError) as exc:
+                    raise SystemExit(f'invalid recovery manifest: {exc}') from exc
+                ack_uncertain = True
+                exp_policy_id = manifest['policy_id']
+                exp_count = manifest['count']
+                exp_digest = manifest['state_digest']
+
             cur.execute(
-                'SELECT dokimasia.set_mailbox_write_pause(%s, %s, %s, %s, %s, %s::bigint[]) AS result',
+                'SELECT dokimasia.set_mailbox_write_pause(%s, false, %s, %s, %s, %s, %s, %s) AS result',
                 (
                     args.mailbox,
-                    args.cmd == 'pause',
                     args.actor,
                     args.reason,
-                    bool(getattr(args, 'ack_uncertain', False)),
-                    expected_ids,
+                    ack_uncertain,
+                    exp_policy_id,
+                    exp_count,
+                    exp_digest,
                 ),
             )
             res = dict(cur.fetchone()['result'])
@@ -1564,3 +1789,4 @@ def _cli(argv: list[str] | None = None) -> int:
 
 if __name__ == '__main__':
     raise SystemExit(_cli())
+

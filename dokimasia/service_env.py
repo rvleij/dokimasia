@@ -23,8 +23,63 @@ _CARDS_DB = {"DOKIMASIA_CARDS_PGPASSWORD", "DOKIMASIA_CARDS_DSN"}
 _WORKER_DB = {"DOKIMASIA_WORKER_PGPASSWORD", "DOKIMASIA_WORKER_DSN"}
 _OPS_DB = {"DOKIMASIA_OPS_PGPASSWORD", "DOKIMASIA_OPS_DSN"}
 _MONITOR_DB = {"DOKIMASIA_MONITOR_PGPASSWORD", "DOKIMASIA_MONITOR_DSN"}
-_ALL_ROLE_DB = _CARDS_DB | _WORKER_DB | _OPS_DB | _MONITOR_DB
-_RUNTIME_ROLE_NAMES = frozenset({"worker", "ops", "monitor"})
+_BACKUP_DB = {"DOKIMASIA_BACKUP_PGPASSWORD", "DOKIMASIA_BACKUP_DSN"}
+_RECOVERY_DB = {"DOKIMASIA_RECOVERY_PGPASSWORD", "DOKIMASIA_RECOVERY_DSN"}
+_ALL_ROLE_DB = _CARDS_DB | _WORKER_DB | _OPS_DB | _MONITOR_DB | _BACKUP_DB | _RECOVERY_DB
+_RUNTIME_ROLE_NAMES = frozenset({"worker", "ops", "monitor", "backup"})
+_FORBIDDEN_OWNER_USERS = frozenset({"dokimasia", "postgres"})
+
+
+def extract_dsn_user(dsn: str) -> str | None:
+    """Extract the PostgreSQL login username from a URI or libpq key=value DSN."""
+    raw = (dsn or "").strip()
+    if not raw:
+        return None
+    if "://" in raw:
+        from urllib.parse import unquote, urlsplit, parse_qs
+        parsed = urlsplit(raw)
+        if parsed.username:
+            return unquote(parsed.username).strip()
+        qs = parse_qs(parsed.query)
+        if qs.get("user"):
+            return str(qs["user"][0]).strip()
+        return None
+    import shlex
+    try:
+        tokens = shlex.split(raw)
+    except ValueError:
+        tokens = raw.split()
+    for tok in tokens:
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            if k.strip().lower() == "user":
+                return v.strip()
+    return None
+
+
+def assert_non_owner_dsn(
+    dsn: str,
+    *,
+    role: str,
+    env: dict[str, str] | os._Environ | None = None,
+) -> str:
+    """Fail closed if a runtime DSN authenticates as the schema owner or postgres superuser."""
+    user = extract_dsn_user(dsn)
+    forbidden = set(_FORBIDDEN_OWNER_USERS)
+    if env is not None:
+        for owner_key in ("PGUSER", "POSTGRES_USER"):
+            val = str(env.get(owner_key, "")).strip()
+            if val:
+                forbidden.add(val)
+    if not user:
+        raise RuntimeError(
+            f"custom {role} DSN must specify an explicit non-owner login user"
+        )
+    if user.lower() in {u.lower() for u in forbidden}:
+        raise RuntimeError(
+            f"refusing owner/superuser DB login {user!r} for runtime role {role!r}"
+        )
+    return dsn
 
 
 def build_pg_uri(*, user: str, password: str, host: str, port: str, dbname: str) -> str:
@@ -40,9 +95,13 @@ def resolve_role_dsn_from_env(
     role: str,
     env: dict[str, str] | os._Environ,
     *,
-    include_fallback: bool = True,
+    include_fallback: bool = False,
 ) -> str | None:
-    """Pure-stdlib runtime PostgreSQL DSN resolution for `worker`, `ops`, or `monitor`."""
+    """Pure-stdlib runtime PostgreSQL DSN resolution for `worker`, `ops`, `monitor`, or `backup`.
+
+    Never silently falls back to owner credentials (`DOKIMASIA_DSN` / `PGPASSWORD`)
+    and rejects any custom DSN or role user pointing at the schema owner (`dokimasia` / `postgres`).
+    """
     role_key = (role or "").strip().lower()
     if role_key not in _RUNTIME_ROLE_NAMES:
         raise ValueError(f"unsupported runtime DB role {role!r}; expected one of {sorted(_RUNTIME_ROLE_NAMES)}")
@@ -50,7 +109,7 @@ def resolve_role_dsn_from_env(
 
     direct = str(env.get(f"DOKIMASIA_{upper}_DSN", "")).strip()
     if direct:
-        return direct
+        return assert_non_owner_dsn(direct, role=role_key, env=env)
 
     role_pw = str(env.get(f"DOKIMASIA_{upper}_PGPASSWORD", "")).strip()
     if role_pw:
@@ -71,7 +130,8 @@ def resolve_role_dsn_from_env(
             or "dokimasia"
         )
         user = str(env.get(f"DOKIMASIA_{upper}_PGUSER", "")).strip() or f"dokimasia_{role_key}"
-        return build_pg_uri(user=user, password=role_pw, host=host, port=port, dbname=dbname)
+        uri = build_pg_uri(user=user, password=role_pw, host=host, port=port, dbname=dbname)
+        return assert_non_owner_dsn(uri, role=role_key, env=env)
 
     if not include_fallback:
         return None
@@ -130,6 +190,74 @@ def mailbox_path(config: Path, label: str, configured: str) -> Path:
     raise FileNotFoundError("missing mailbox TOML")
 
 
+def _mailbox_slug(label: str) -> str:
+    raw = (label or "").strip().lower()
+    slug = re.sub(r"[^a-z0-9_]+", "_", raw).strip("_")
+    if not slug or not re.match(r"^[a-z]", slug):
+        slug = "mb_" + slug
+    if slug != raw or len(slug) > 40:
+        suffix = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
+        slug = f"{slug[:31]}_{suffix}"
+    return slug
+
+
+def mailbox_db_role(label: str) -> str:
+    """Deterministic PostgreSQL login role name for an isolated per-mailbox worker."""
+    return f"dokimasia_mb_{_mailbox_slug(label)}"
+
+
+def mailbox_db_env_key(label: str) -> str:
+    """Host .env variable name holding the isolated per-mailbox worker PostgreSQL password."""
+    return f"DOKIMASIA_MB_{_mailbox_slug(label).upper()}_PGPASSWORD"
+
+
+def _load_mailbox_raw_for_host(config: Path, label: str, configured: str) -> dict:
+    path = mailbox_path(config, label, configured)
+    with path.open("rb") as stream:
+        cfg = tomllib.load(stream)
+    # `[db].dsn_env = "DOKIMASIA_DSN"` is the child-process lookup name synthesized
+    # inside the container by runner/ops from least-privilege role credentials — never
+    # project host-level `DOKIMASIA_DSN` into `.service-env/{dokimasia,ops}`.
+    cfg_for_host = dict(cfg)
+    db_sec = cfg_for_host.get("db")
+    if isinstance(db_sec, dict) and db_sec.get("dsn_env") == "DOKIMASIA_DSN":
+        db_copy = dict(db_sec)
+        db_copy.pop("dsn_env", None)
+        cfg_for_host["db"] = db_copy
+    return cfg_for_host
+
+
+def imap_credential_names(config: Path) -> set[str]:
+    """Return every configured IMAP credential env var name across all mailboxes."""
+    instance = config / "instance.toml"
+    inst = load_instance(instance)
+    imap_keys: set[str] = {"DOKIMASIA_IMAP_PW_PRIMARY"}
+    for label, entry in inst.mailboxes.items():
+        cfg = _load_mailbox_raw_for_host(config, label, entry.config)
+        imap_keys.update(references(cfg.get("imap", {})))
+    return imap_keys
+
+
+def mailbox_projections(config: Path) -> dict[str, set[str]]:
+    """Return per-mailbox worker env var projections (`dokimasia-<label>` -> var names)."""
+    instance = config / "instance.toml"
+    inst = load_instance(instance)
+    with instance.open("rb") as stream:
+        raw = tomllib.load(stream)
+    notify = references(raw.get("notifications", {}))
+    web_search = references(raw.get("web_search", {}))
+    per_mb: dict[str, set[str]] = {}
+    for label, entry in inst.mailboxes.items():
+        cfg_for_host = _load_mailbox_raw_for_host(config, label, entry.config)
+        names = set(web_search) | set(notify)
+        names.update(references(cfg_for_host))
+        names.update(references(raw["mailboxes"][label]))
+        if names & (_OWNER | _BACKUP_DB | _RECOVERY_DB):
+            raise ValueError(f"mailbox {label!r} must not reference owner, backup, or recovery credentials")
+        per_mb[label] = names
+    return per_mb
+
+
 def projections(config: Path) -> dict[str, set[str]]:
     instance = config / "instance.toml"
     inst = load_instance(instance)
@@ -138,20 +266,24 @@ def projections(config: Path) -> dict[str, set[str]]:
     portal = references(raw.get("portal", {}))
     notify = references(raw.get("notifications", {}))
     worker = references(raw.get("web_search", {}))
-    # The scheduler still runs baseline, backfill, and configured model jobs.
-    ops = set()
+    # Option B: ops is IMAP-free (baseline and profile-backfill run in mailbox workers).
+    ops: set[str] = set()
+    imap_keys: set[str] = set()
     for label, entry in inst.mailboxes.items():
-        path = mailbox_path(config, label, entry.config)
-        with path.open("rb") as stream:
-            cfg = tomllib.load(stream)
-        worker.update(references(cfg))
+        cfg_for_host = _load_mailbox_raw_for_host(config, label, entry.config)
+        worker.update(references(cfg_for_host))
         worker.update(references(raw["mailboxes"][label]))
-        for section in ("imap", "db", "llm"):
-            ops.update(references(cfg.get(section, {})))
+        imap_keys.update(references(cfg_for_host.get("imap", {})))
+        for section in ("db", "llm"):
+            ops.update(references(cfg_for_host.get(section, {})))
     if notify & (worker | _OWNER | _ALL_ROLE_DB | DEFAULT_MAILBOX_KEYS):
         raise ValueError("use distinct notification credentials")
     if portal & (_OWNER | _ALL_ROLE_DB | DEFAULT_MAILBOX_KEYS | worker | notify):
         raise ValueError("portal credentials must be distinct from mailbox, notification and owner credentials")
+    if (worker | ops) & (_OWNER | _BACKUP_DB | _RECOVERY_DB):
+        raise ValueError("runtime services must not reference owner, backup, or recovery credentials")
+    if ops & imap_keys:
+        raise ValueError("ops credentials must be distinct from mailbox IMAP credentials")
     return {"dokimasia": worker | notify, "ops": ops | notify,
             "watchdog": notify, "portal": portal}
 
@@ -190,23 +322,409 @@ def _prepare_initdb(root: Path) -> None:
                 os.fchmod(fd, 0o644)
 
 
+def write_container_manifest(path: Path, payload: dict) -> None:
+    """Atomically write a non-secret container-mounted JSON manifest readable by UID 10001 under any umask."""
+    parent = path.parent
+    if parent.is_symlink():
+        raise ValueError("manifest parent directory cannot be a symbolic link")
+    if path.is_symlink():
+        raise ValueError("manifest path cannot be a symbolic link")
+    parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        os.chmod(parent, 0o755)
+    text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    if path.is_file() and not path.is_symlink() and path.read_text(encoding="utf-8") == text:
+        if os.name == "posix":
+            os.chmod(path, 0o644)
+        return
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=parent, delete=False) as tmp:
+            tmp_path = tmp.name
+            tmp.write(text)
+            tmp.flush()
+            if os.name == "posix":
+                os.fchmod(tmp.fileno(), 0o644)
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def build_nonsecret_manifests(config: Path) -> tuple[dict, dict]:
+    """Build non-secret ops & portal metadata manifests (zero passwords/API keys/IMAP hosts)."""
+    inst = load_instance(config / "instance.toml")
+    ops_mailboxes: dict[str, dict] = {}
+    portal_mailboxes: dict[str, dict] = {}
+    for label, entry in sorted(inst.mailboxes.items()):
+        cfg = _load_mailbox_raw_for_host(config, label, entry.config)
+        acts = cfg.get("actions") if isinstance(cfg.get("actions"), dict) else {}
+        mode = str(acts.get("mode") or "").strip().lower()
+        if mode not in ("dark", "card_only", "flag_only", "move"):
+            mode = ""
+        db_cfg = cfg.get("db") if isinstance(cfg.get("db"), dict) else {}
+        imap_cfg = cfg.get("imap") if isinstance(cfg.get("imap"), dict) else {}
+        health_path = str(db_cfg.get("health_path") or "").strip()
+        if not health_path and imap_cfg.get("db_path"):
+            health_path = str(imap_cfg["db_path"]) + ".health"
+        try:
+            idle_s = int(imap_cfg.get("idle_seconds", 1500))
+        except (TypeError, ValueError):
+            idle_s = 1500
+        try:
+            poll_s = int(imap_cfg.get("poll_seconds", 10))
+        except (TypeError, ValueError):
+            poll_s = 10
+        ops_mailboxes[label] = {
+            "address": entry.address,
+            "mode": mode,
+            "health_path": health_path,
+            "idle_seconds": idle_s,
+            "poll_seconds": poll_s,
+        }
+        portal_mailboxes[label] = {
+            "address": entry.address,
+            "mode": mode,
+            "health_path": health_path,
+        }
+    return (
+        {"schema": 1, "mailboxes": ops_mailboxes},
+        {"schema": 1, "mailboxes": portal_mailboxes},
+    )
+
+
+_EGRESS_TOKEN_KEYS = {
+    "DOKIMASIA_EGRESS_TOKEN_WORKER",
+    "DOKIMASIA_EGRESS_TOKEN_OPS",
+    "DOKIMASIA_EGRESS_TOKEN_WATCHDOG",
+    "DOKIMASIA_EGRESS_TOKEN_ADMIN",
+}
+_LLM_PROVIDER_DEFAULT_URLS: dict[str, str] = {
+    "openai": "https://api.openai.com/v1",
+    "deepinfra": "https://api.deepinfra.com/v1/openai",
+    "anthropic": "https://api.anthropic.com/v1",
+    "gemini": "https://generativelanguage.googleapis.com/v1beta",
+    "ollama": "http://127.0.0.1:11434/v1",
+}
+_FIXED_PUBLIC_HOSTS: frozenset[str] = frozenset({
+    "api.openai.com",
+    "api.deepinfra.com",
+    "api.anthropic.com",
+    "generativelanguage.googleapis.com",
+    "api.telegram.org",
+    "api.search.brave.com",
+    "api.tavily.com",
+    "www.virustotal.com",
+    "crt.sh",
+    "data.iana.org",
+    "ghcr.io",
+    "pkg-containers.githubusercontent.com",
+    "registry-1.docker.io",
+    "auth.docker.io",
+    "production.cloudflare.docker.com",
+    "api.github.com",
+    "github.com",
+    "raw.githubusercontent.com",
+    "urlhaus.abuse.ch",
+    "openphish.com",
+})
+
+
+def _extract_url_endpoint(raw_url: str) -> tuple[str, int] | None:
+    from urllib.parse import urlsplit
+
+    s = str(raw_url or "").strip()
+    if not s:
+        return None
+    if "://" not in s:
+        s = "https://" + s
+    parsed = urlsplit(s)
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host or any(ch in host for ch in ("\r", "\n", "\x00", " ", "@", "*")):
+        return None
+    port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+    if not (1 <= int(port) <= 65535):
+        return None
+    return host, int(port)
+
+
+def _add_egress_entry(
+    bucket: dict[tuple[str, int], bool],
+    host: str,
+    port: int,
+    *,
+    allow_private: bool | None = None,
+) -> None:
+    norm = str(host or "").strip().lower().rstrip(".")
+    if not norm or not (1 <= int(port) <= 65535):
+        return
+    eff_priv = (norm not in _FIXED_PUBLIC_HOSTS) if allow_private is None else bool(allow_private)
+    key = (norm, int(port))
+    bucket[key] = bool(bucket.get(key, False) or eff_priv)
+
+
+def _load_dotenv_lookup(env_file: Path) -> dict[str, str]:
+    """Read simple KEY=VALUE lines from `.env` without modifying process env or logging secrets."""
+    out: dict[str, str] = {}
+    if not env_file.is_file() or env_file.is_symlink():
+        return out
+    try:
+        for raw_line in env_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip().strip('"').strip("'")
+            if k:
+                out[k] = v
+    except OSError:
+        pass
+    return out
+
+
+def _collect_notify_endpoints(
+    raw_inst: dict,
+    bucket: dict[tuple[str, int], bool],
+    env_lookup: dict[str, str] | None = None,
+) -> None:
+    lookup = env_lookup if env_lookup is not None else dict(os.environ)
+    notify = raw_inst.get("notifications")
+    if isinstance(notify, dict):
+        for key in ("homeserver", "url", "webhook_url", "ntfy_url", "matrix_homeserver"):
+            ep = _extract_url_endpoint(str(notify.get(key) or ""))
+            if ep:
+                _add_egress_entry(bucket, ep[0], ep[1])
+        for sub_name in ("matrix", "ntfy", "webhook", "telegram"):
+            sub = notify.get(sub_name)
+            if not isinstance(sub, dict):
+                continue
+            if sub_name == "telegram" and sub.get("enabled", True) and (sub.get("bot_token_env") or sub.get("chat_id")):
+                _add_egress_entry(bucket, "api.telegram.org", 443, allow_private=False)
+            for field_name in ("homeserver", "url", "base_url", "endpoint"):
+                ep = _extract_url_endpoint(str(sub.get(field_name) or ""))
+                if ep:
+                    _add_egress_entry(bucket, ep[0], ep[1])
+            for env_field in ("homeserver_env", "url_env"):
+                env_name = str(sub.get(env_field) or "").strip()
+                if env_name:
+                    ep = _extract_url_endpoint(lookup.get(env_name, ""))
+                    if ep:
+                        _add_egress_entry(bucket, ep[0], ep[1])
+        backend = str(notify.get("backend") or "").strip().lower()
+        if backend == "telegram":
+            _add_egress_entry(bucket, "api.telegram.org", 443, allow_private=False)
+    env_hs = str(lookup.get("DOKIMASIA_MATRIX_HOMESERVER") or "").strip()
+    if env_hs:
+        ep = _extract_url_endpoint(env_hs)
+        if ep:
+            _add_egress_entry(bucket, ep[0], ep[1])
+
+
+def _collect_llm_endpoints(section: object, bucket: dict[tuple[str, int], bool]) -> None:
+    if not isinstance(section, dict):
+        return
+    base_url = str(section.get("base_url") or section.get("url") or "").strip()
+    if base_url:
+        ep = _extract_url_endpoint(base_url)
+        if ep:
+            _add_egress_entry(bucket, ep[0], ep[1])
+        return
+    provider = str(section.get("provider") or "").strip().lower()
+    default_url = _LLM_PROVIDER_DEFAULT_URLS.get(provider)
+    if default_url:
+        ep = _extract_url_endpoint(default_url)
+        if ep:
+            _add_egress_entry(bucket, ep[0], ep[1])
+
+
+def build_egress_allowlist(config: Path, *, env_map: dict[str, str] | None = None) -> dict:
+    """Derive non-secret per-role egress allowlist from `instance.toml` + `mailboxes/*.toml`."""
+    inst_path = config / "instance.toml"
+    inst = load_instance(inst_path)
+    with inst_path.open("rb") as stream:
+        raw_inst = tomllib.load(stream)
+
+    if env_map is not None:
+        env_lookup = dict(env_map)
+    else:
+        env_lookup = _load_dotenv_lookup(config.parent / ".env")
+        env_lookup.update(os.environ)
+
+    worker_eps: dict[tuple[str, int], bool] = {}
+    ops_eps: dict[tuple[str, int], bool] = {}
+    watchdog_eps: dict[tuple[str, int], bool] = {}
+    admin_eps: dict[tuple[str, int], bool] = {}
+    per_mailbox_eps: dict[str, list[dict[str, object]]] = {}
+
+    # Notifications (shared across worker, ops, watchdog; never admin)
+    for b in (worker_eps, ops_eps, watchdog_eps):
+        _collect_notify_endpoints(raw_inst, b, env_lookup)
+
+    # Fixed worker passive-intel endpoints (strictly public)
+    _add_egress_entry(worker_eps, "crt.sh", 443, allow_private=False)
+    _add_egress_entry(worker_eps, "data.iana.org", 443, allow_private=False)
+
+    # Semantic tactic_memory & relation embeddings default to DeepInfra when enabled
+    features_sec = raw_inst.get("features") if isinstance(raw_inst.get("features"), dict) else {}
+    tactic_memory_enabled = bool(features_sec.get("tactic_memory", True))
+    if tactic_memory_enabled:
+        _add_egress_entry(worker_eps, "api.deepinfra.com", 443, allow_private=False)
+        _add_egress_entry(ops_eps, "api.deepinfra.com", 443, allow_private=False)
+
+    # Web search (worker only)
+    ws = raw_inst.get("web_search")
+    if isinstance(ws, dict):
+        ws_prov = str(ws.get("provider") or "").strip().lower()
+        if ws_prov == "brave":
+            _add_egress_entry(worker_eps, "api.search.brave.com", 443, allow_private=False)
+        elif ws_prov == "tavily":
+            _add_egress_entry(worker_eps, "api.tavily.com", 443, allow_private=False)
+        elif ws.get("base_url"):
+            ep = _extract_url_endpoint(str(ws.get("base_url")))
+            if ep:
+                _add_egress_entry(worker_eps, ep[0], ep[1])
+
+    # Public threat feeds (ops only)
+    pub_intel = raw_inst.get("public_intel")
+    if isinstance(pub_intel, dict) and pub_intel.get("enabled", True):
+        for fixed_feed in ("raw.githubusercontent.com", "urlhaus.abuse.ch", "openphish.com"):
+            _add_egress_entry(ops_eps, fixed_feed, 443, allow_private=False)
+        for feed_key in ("feed_url", "tactics_url", "hosts_url"):
+            ep = _extract_url_endpoint(str(pub_intel.get(feed_key) or ""))
+            if ep:
+                _add_egress_entry(ops_eps, ep[0], ep[1])
+
+    # OCI registries: admin always; ops ONLY when auto_update notify_only is enabled
+    au = raw_inst.get("auto_update")
+    au_enabled = isinstance(au, dict) and bool(au.get("enabled", False))
+    au_mode = str(au.get("mode") or "notify_only").strip().lower() if isinstance(au, dict) else "disabled"
+    oci_hosts = [
+        ("ghcr.io", 443),
+        ("pkg-containers.githubusercontent.com", 443),
+        ("registry-1.docker.io", 443),
+        ("auth.docker.io", 443),
+        ("production.cloudflare.docker.com", 443),
+    ]
+    if isinstance(au, dict) and au.get("registry"):
+        ep = _extract_url_endpoint(str(au.get("registry")))
+        if ep:
+            oci_hosts.append(ep)
+    for h, p in oci_hosts:
+        _add_egress_entry(admin_eps, h, p, allow_private=(h not in _FIXED_PUBLIC_HOSTS))
+        if au_enabled and au_mode == "notify_only":
+            _add_egress_entry(ops_eps, h, p, allow_private=(h not in _FIXED_PUBLIC_HOSTS))
+    _add_egress_entry(admin_eps, "api.github.com", 443, allow_private=False)
+    _add_egress_entry(admin_eps, "github.com", 443, allow_private=False)
+
+    # Per-mailbox IMAP (worker ONLY — NEVER ops!), LLM, investigator_llm, VT, A2A
+    for label, entry in sorted(inst.mailboxes.items()):
+        cfg = _load_mailbox_raw_for_host(config, label, entry.config)
+        mb_bucket: dict[tuple[str, int], bool] = {}
+        _collect_notify_endpoints(raw_inst, mb_bucket, env_lookup)
+        _add_egress_entry(mb_bucket, "crt.sh", 443, allow_private=False)
+        _add_egress_entry(mb_bucket, "data.iana.org", 443, allow_private=False)
+        if tactic_memory_enabled:
+            _add_egress_entry(mb_bucket, "api.deepinfra.com", 443, allow_private=False)
+
+        imap_sec = cfg.get("imap")
+        if isinstance(imap_sec, dict) and imap_sec.get("host"):
+            try:
+                imap_port = int(imap_sec.get("port", 993))
+            except (TypeError, ValueError):
+                imap_port = 993
+            _add_egress_entry(worker_eps, str(imap_sec["host"]), imap_port)
+            _add_egress_entry(mb_bucket, str(imap_sec["host"]), imap_port)
+
+        for llm_key in ("llm", "investigator_llm", "embeddings"):
+            _collect_llm_endpoints(cfg.get(llm_key), worker_eps)
+            _collect_llm_endpoints(cfg.get(llm_key), mb_bucket)
+            if llm_key in ("llm", "embeddings"):
+                _collect_llm_endpoints(cfg.get(llm_key), ops_eps)
+
+        # VirusTotal is enabled via VIRUSTOTAL_API_KEY in .env without requiring a [virustotal] TOML table
+        vt_sec = cfg.get("virustotal")
+        vt_disabled = isinstance(vt_sec, dict) and vt_sec.get("enabled") is False
+        if not vt_disabled:
+            _add_egress_entry(worker_eps, "www.virustotal.com", 443, allow_private=False)
+            _add_egress_entry(mb_bucket, "www.virustotal.com", 443, allow_private=False)
+
+        a2a_sec = cfg.get("a2a")
+        if isinstance(a2a_sec, dict) and a2a_sec.get("enabled"):
+            for peer_url in (a2a_sec.get("peers") or []):
+                ep = _extract_url_endpoint(str(peer_url))
+                if ep:
+                    _add_egress_entry(worker_eps, ep[0], ep[1])
+                    _add_egress_entry(mb_bucket, ep[0], ep[1])
+
+        per_mailbox_eps[label] = [
+            {"host": h, "port": p, "allow_private": priv}
+            for (h, p), priv in sorted(mb_bucket.items())
+        ]
+
+    def _serialize(bucket: dict[tuple[str, int], bool]) -> list[dict[str, object]]:
+        return [
+            {"host": h, "port": p, "allow_private": priv}
+            for (h, p), priv in sorted(bucket.items())
+        ]
+
+    return {
+        "schema_version": 1,
+        "roles": {
+            "worker": _serialize(worker_eps),
+            "ops": _serialize(ops_eps),
+            "watchdog": _serialize(watchdog_eps),
+            "admin": _serialize(admin_eps),
+        },
+        "mailboxes": per_mailbox_eps,
+    }
+
+
 def prepare(config: Path) -> None:
     mappings = projections(config)
+    per_mb = mailbox_projections(config)
     _prepare_initdb(config.parent)
     dest = config / ".service-env"
     if dest.is_symlink():
         raise ValueError("service environment directory cannot be a symbolic link")
     dest.mkdir(mode=0o700, exist_ok=True)
     dest.chmod(0o700)
-    for service, names in mappings.items():
+    all_env_files = dict(mappings)
+    for label, names in per_mb.items():
+        all_env_files[f"dokimasia-{label}"] = names
+    for service, names in all_env_files.items():
         text = "".join(name + "\n" for name in sorted(names))
         path = dest / service
-        if not path.is_symlink() and path.is_file() and path.read_text() == text:
+        if path.is_symlink():
+            raise ValueError(f"service environment file cannot be a symbolic link: {service}")
+        if path.is_file() and path.read_text() == text:
             path.chmod(0o600)
             continue
-        with tempfile.NamedTemporaryFile("w", dir=dest, delete=False) as tmp:
-            tmp.write(text)
-        os.replace(tmp.name, path)
+        tmp_path: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile("w", dir=dest, delete=False) as tmp:
+                tmp_path = tmp.name
+                tmp.write(text)
+                tmp.flush()
+                if os.name == "posix":
+                    os.fchmod(tmp.fileno(), 0o600)
+            os.replace(tmp_path, path)
+            tmp_path = None
+        finally:
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+    ops_manifest, portal_manifest = build_nonsecret_manifests(config)
+    write_container_manifest(config / ".ops-manifest.json", ops_manifest)
+    write_container_manifest(config / ".portal-manifest.json", portal_manifest)
+    egress_allowlist = build_egress_allowlist(config)
+    write_container_manifest(config / ".egress-allowlist.json", egress_allowlist)
 
 
 def validate_rendered(config: Path, rendered: dict) -> None:
@@ -215,6 +733,9 @@ def validate_rendered(config: Path, rendered: dict) -> None:
     if not services:
         raise ValueError("no Compose services")
     mappings = projections(config)
+    per_mb = mailbox_projections(config)
+    all_mb_db_keys = {mailbox_db_env_key(lbl) for lbl in per_mb}
+    imap_keys = imap_credential_names(config)
     mailbox = (mappings["dokimasia"] - mappings["watchdog"] - _OWNER) | DEFAULT_MAILBOX_KEYS
     portal = mappings["portal"] | {
         "DOKIMASIA_PORTAL_PW_ADMIN",
@@ -223,18 +744,89 @@ def validate_rendered(config: Path, rendered: dict) -> None:
         "DOKIMASIA_PORTAL_SESSION_SECRET_PREV",
     }
     prohibited = {
-        "portal": mailbox | _OWNER | _WORKER_DB | _OPS_DB | _MONITOR_DB | mappings["watchdog"],
-        "migrate": mailbox | portal | {"DOKIMASIA_CARD_SECRET", "DOKIMASIA_CARD_SECRET_PREV"},
-        "postgres": mailbox | portal | _ALL_ROLE_DB | {"DOKIMASIA_CARD_SECRET", "DOKIMASIA_CARD_SECRET_PREV", "PGPASSWORD", "DOKIMASIA_DSN"},
-        "ops": portal | _CARDS_DB | _WORKER_DB | _MONITOR_DB,
-        "dokimasia": portal | _CARDS_DB | _OPS_DB | _MONITOR_DB,
-        "watchdog": mailbox | portal | _CARDS_DB | _WORKER_DB | _OPS_DB,
-        "status": mailbox | portal | _CARDS_DB | _WORKER_DB | _OPS_DB,
+        "portal": mailbox | _OWNER | _WORKER_DB | _OPS_DB | _MONITOR_DB | _BACKUP_DB | _RECOVERY_DB | all_mb_db_keys | _EGRESS_TOKEN_KEYS | mappings["watchdog"],
+        "migrate": mailbox | portal | _EGRESS_TOKEN_KEYS | {"DOKIMASIA_CARD_SECRET", "DOKIMASIA_CARD_SECRET_PREV"},
+        "postgres": mailbox | portal | _ALL_ROLE_DB | all_mb_db_keys | _EGRESS_TOKEN_KEYS | {"DOKIMASIA_CARD_SECRET", "DOKIMASIA_CARD_SECRET_PREV", "PGPASSWORD", "DOKIMASIA_DSN"},
+        "ops": imap_keys | portal | _OWNER | _CARDS_DB | _WORKER_DB | _MONITOR_DB | _BACKUP_DB | _RECOVERY_DB | all_mb_db_keys | (_EGRESS_TOKEN_KEYS - {"DOKIMASIA_EGRESS_TOKEN_OPS"}),
+        "dokimasia": portal | _OWNER | _CARDS_DB | _OPS_DB | _MONITOR_DB | _BACKUP_DB | _RECOVERY_DB | all_mb_db_keys | (_EGRESS_TOKEN_KEYS - {"DOKIMASIA_EGRESS_TOKEN_WORKER"}),
+        "watchdog": mailbox | portal | _OWNER | _CARDS_DB | _WORKER_DB | _OPS_DB | _BACKUP_DB | _RECOVERY_DB | all_mb_db_keys | (_EGRESS_TOKEN_KEYS - {"DOKIMASIA_EGRESS_TOKEN_WATCHDOG"}),
+        "status": mailbox | portal | _OWNER | _CARDS_DB | _WORKER_DB | _OPS_DB | _BACKUP_DB | _RECOVERY_DB | all_mb_db_keys | _EGRESS_TOKEN_KEYS,
+        "egress-proxy": mailbox | portal | _OWNER | _ALL_ROLE_DB | all_mb_db_keys | mappings["watchdog"] | {"DOKIMASIA_CARD_SECRET", "DOKIMASIA_CARD_SECRET_PREV"},
+        "admin": mailbox | portal | _OWNER | _ALL_ROLE_DB | all_mb_db_keys | mappings["watchdog"] | (_EGRESS_TOKEN_KEYS - {"DOKIMASIA_EGRESS_TOKEN_ADMIN"}) | {"DOKIMASIA_CARD_SECRET", "DOKIMASIA_CARD_SECRET_PREV"},
     }
+    _runtime_non_owner_services = {"portal", "ops", "dokimasia", "watchdog", "status", "egress-proxy", "admin"}
     for role, spec in services.items():
-        env = {k for k, v in (spec.get("environment") or {}).items() if v is not None}
-        if env & prohibited.get(role, set()):
-            raise ValueError(f"{role} receives unrelated credentials")
+        env_map = {k: str(v) for k, v in (spec.get("environment") or {}).items() if v is not None}
+        env = set(env_map)
+        banned = set(prohibited.get(role, set()))
+        if role.startswith("dokimasia-"):
+            mb_label = role[len("dokimasia-"):]
+            banned |= (prohibited["dokimasia"] - {mailbox_db_env_key(mb_label)})
+            if mb_label in per_mb:
+                own_keys = per_mb[mb_label]
+                for other_label, other_keys in per_mb.items():
+                    if other_label != mb_label:
+                        banned |= (other_keys - own_keys)
+                        banned.add(mailbox_db_env_key(other_label))
+        if env & banned:
+            raise ValueError(f"{role} receives unrelated or owner credentials")
+        if role in _runtime_non_owner_services or role.startswith("dokimasia-"):
+            pg_user = env_map.get("PGUSER", "").strip().lower()
+            if pg_user in _FORBIDDEN_OWNER_USERS:
+                raise ValueError(f"{role} receives owner PGUSER={pg_user!r}")
+            for dsn_key, role_tag in (
+                ("DOKIMASIA_WORKER_DSN", "worker"),
+                ("DOKIMASIA_OPS_DSN", "ops"),
+                ("DOKIMASIA_MONITOR_DSN", "monitor"),
+                ("DOKIMASIA_CARDS_DSN", "cards"),
+            ):
+                if env_map.get(dsn_key, "").strip():
+                    assert_non_owner_dsn(env_map[dsn_key], role=role_tag, env=env_map)
+            for user_key in ("DOKIMASIA_WORKER_PGUSER", "DOKIMASIA_OPS_PGUSER", "DOKIMASIA_MONITOR_PGUSER", "DOKIMASIA_CARDS_PGUSER"):
+                uval = env_map.get(user_key, "").strip().lower()
+                if uval in _FORBIDDEN_OWNER_USERS:
+                    raise ValueError(f"{role} configures owner user in {user_key}")
+        if role == "admin" and spec.get("ports"):
+            raise ValueError("admin controller must not publish ports")
+        if role == "egress-proxy":
+            if spec.get("ports") or not spec.get("read_only"):
+                raise ValueError("egress-proxy must be read-only with zero published ports")
+        if role != "admin":
+            for vol in spec.get("volumes") or []:
+                if isinstance(vol, dict):
+                    src = str(vol.get("source") or "").strip()
+                    tgt = str(vol.get("target") or "").strip().rstrip("/")
+                else:
+                    parts = str(vol).split(":")
+                    src = parts[0].strip() if parts else ""
+                    tgt = parts[1].strip().rstrip("/") if len(parts) > 1 else ""
+                if "docker.sock" in src or "docker.sock" in tgt:
+                    raise ValueError(f"{role} must not mount Docker socket")
+                if (
+                    src in {"dokimasia_admin_private", "dokimasia_admin_backups"}
+                    or tgt in {"/admin-private", "/admin-backups"}
+                    or tgt.startswith("/admin-private/")
+                    or tgt.startswith("/admin-backups/")
+                ):
+                    raise ValueError(f"{role} must not mount privileged admin volume {src or tgt}")
+                if role in {"ops", "portal", "watchdog", "status", "egress-proxy"}:
+                    if "/mailboxes" in tgt or tgt.endswith(".service-env") or "/.service-env" in tgt:
+                        raise ValueError(f"{role} must not mount mailbox configs or .service-env ({tgt})")
+                if role.startswith("dokimasia-"):
+                    mb_label = role[len("dokimasia-"):]
+                    if mb_label in per_mb:
+                        if tgt in {"/config", "/config/mailboxes"} or "/.service-env" in tgt:
+                            raise ValueError(f"{role} must mount only its own mailbox TOML, not {tgt}")
+                        for other_label in per_mb:
+                            if other_label != mb_label and (
+                                tgt.endswith(f"/{other_label}.toml")
+                                or tgt.endswith(f"/{other_label}-pg.toml")
+                                or src.endswith(f"/{other_label}.toml")
+                                or src.endswith(f"/{other_label}-pg.toml")
+                            ):
+                                raise ValueError(f"{role} must not mount sibling mailbox config ({other_label})")
+            if spec.get("group_add"):
+                raise ValueError(f"{role} must not configure group_add (Docker socket group reserved for admin)")
         if role == "attachment-extractor":
             if (env - {"DOKIMASIA_OCR_LANGS", "DOKIMASIA_EXTRACTOR_PEER_UIDS"} or spec.get("network_mode") != "none" or not spec.get("read_only")
                     or spec.get("ports") or any(m.get("target") != "/run/dokimasia-extractor"
@@ -270,6 +862,18 @@ def validate_rendered(config: Path, rendered: dict) -> None:
         path = config / ".service-env" / role
         if not path.is_file() or path.read_text().splitlines() != sorted(names):
             raise ValueError("stale service variable names")
+    for label, names in per_mb.items():
+        svc_name = f"dokimasia-{label}"
+        if svc_name not in services:
+            continue
+        path = config / ".service-env" / svc_name
+        if not path.is_file() or path.read_text().splitlines() != sorted(names):
+            raise ValueError(f"stale per-mailbox service variable names for {svc_name}")
+    if "egress-proxy" in services:
+        allow_path = config / ".egress-allowlist.json"
+        expected_allow = json.dumps(build_egress_allowlist(config), indent=2, sort_keys=True) + "\n"
+        if not allow_path.is_file() or allow_path.read_text(encoding="utf-8") != expected_allow:
+            raise ValueError("stale .egress-allowlist.json; re-run python -m dokimasia.service_env")
 
 
 def main() -> None:
@@ -280,7 +884,7 @@ def main() -> None:
     if args.check:
         try:
             validate_rendered(args.config_dir, json.load(sys.stdin))
-        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
             parser.error("Preflight failed. Re-run preparation and check credentials, principal mapping, overrides and host IP in docs/updating.md.")
         print("Service environment and Compose access checks passed.")
         return

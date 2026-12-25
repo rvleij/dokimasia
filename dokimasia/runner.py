@@ -78,15 +78,25 @@ def resolve_mailboxes(
     *,
     instance_path: str | Path | None = None,
     mailboxes_dir: str | Path | None = None,
+    mailbox_label: str | None = None,
     env: Mapping[str, str] | None = None,
 ) -> list[tuple[str, Path]]:
     """Resolve `(label, config_path)` pairs from InstanceConfig or a directory of TOMLs.
+
+    When `mailbox_label` (or `DOKIMASIA_MAILBOX_LABEL`) is specified, only that
+    single mailbox is resolved so per-mailbox isolated containers never require
+    sibling mailbox TOML files to be mounted.
 
     Fail-closed: raises ValueError or FileNotFoundError when zero mailboxes are
     found, a configured mailbox file is missing, or two mailboxes map to the
     same configuration file.
     """
     environ = os.environ if env is None else env
+    only_label = (
+        str(mailbox_label).strip().lower()
+        if mailbox_label
+        else str(environ.get("DOKIMASIA_MAILBOX_LABEL", "")).strip().lower()
+    )
     inst_file = (
         Path(os.path.expanduser(str(instance_path))).resolve()
         if instance_path
@@ -114,7 +124,12 @@ def resolve_mailboxes(
     if inst_file is not None:
         inst = _instance.load_instance(inst_file)
         inst_dir = inst_file.parent
-        for label in sorted(inst.mailboxes):
+        labels = sorted(inst.mailboxes)
+        if only_label:
+            if only_label not in inst.mailboxes:
+                raise ValueError(f"configured mailbox label {only_label!r} not found in instance.toml")
+            labels = [only_label]
+        for label in labels:
             entry = inst.mailboxes[label]
             cfg_path = _resolve_single_config(
                 label,
@@ -144,6 +159,8 @@ def resolve_mailboxes(
                 continue
             stem = path.stem
             label = stem[:-3] if stem.endswith("-pg") and len(stem) > 3 else stem
+            if only_label and label.lower() != only_label:
+                continue
             canon = path.resolve()
             if canon in seen_paths:
                 continue
@@ -368,26 +385,27 @@ class Runner:
         for key in self._private_names - self._mailbox_names[label]:
             env.pop(key, None)
         env["DOKIMASIA_USER"] = label
+        env["DOKIMASIA_MAILBOX_LABEL"] = label
         if self.instance_path is not None:
             env[_instance.INSTANCE_CONFIG_ENV] = str(self.instance_path)
-        has_worker_role = bool(
-            str(env.get("DOKIMASIA_WORKER_DSN", "")).strip()
-            or str(env.get("DOKIMASIA_WORKER_PGPASSWORD", "")).strip()
-        )
-        if has_worker_role or not str(env.get("DOKIMASIA_DSN", "")).strip():
-            resolved = service_env.resolve_role_dsn_from_env("worker", env)
-            if resolved:
-                env["DOKIMASIA_DSN"] = resolved
-                if has_worker_role:
-                    for key in (
-                        "PGUSER",
-                        "PGPASSWORD",
-                        "POSTGRES_PASSWORD",
-                        "DOKIMASIA_WORKER_PGPASSWORD",
-                        "DOKIMASIA_WORKER_DSN",
-                        "DOKIMASIA_PG_DSN",
-                    ):
-                        env.pop(key, None)
+        resolved = service_env.resolve_role_dsn_from_env("worker", env, include_fallback=False)
+        if resolved:
+            env["DOKIMASIA_DSN"] = resolved
+        elif str(env.get("DOKIMASIA_DSN", "")).strip():
+            service_env.assert_non_owner_dsn(env["DOKIMASIA_DSN"], role="worker", env=env)
+        for key in (
+            "PGUSER",
+            "PGPASSWORD",
+            "POSTGRES_PASSWORD",
+            "DOKIMASIA_WORKER_PGPASSWORD",
+            "DOKIMASIA_WORKER_DSN",
+            "DOKIMASIA_PG_DSN",
+            "DOKIMASIA_BACKUP_PGPASSWORD",
+            "DOKIMASIA_BACKUP_DSN",
+            "DOKIMASIA_RECOVERY_PGPASSWORD",
+            "DOKIMASIA_RECOVERY_DSN",
+        ):
+            env.pop(key, None)
         return env
 
     def request_stop(self, *_args) -> None:
@@ -529,6 +547,11 @@ def main(argv: list[str] | None = None) -> int:
         default="",
         help="directory containing per-mailbox *.toml configs (defaults to DOKIMASIA_MAILBOXES_DIR)",
     )
+    parser.add_argument(
+        "--mailbox",
+        default="",
+        help="run only this single configured mailbox label (defaults to DOKIMASIA_MAILBOX_LABEL)",
+    )
     parser.add_argument("--once", action="store_true", help="run one cycle per mailbox and exit")
     parser.add_argument("--dry-run", action="store_true", help="pass --dry-run to every mailbox worker")
     parser.add_argument(
@@ -559,6 +582,7 @@ def main(argv: list[str] | None = None) -> int:
         mailboxes = resolve_mailboxes(
             instance_path=args.instance or None,
             mailboxes_dir=args.mailboxes_dir or None,
+            mailbox_label=args.mailbox or None,
         )
     except (OSError, ValueError) as exc:
         print(f"dokimasia.runner: {exc}", file=sys.stderr)

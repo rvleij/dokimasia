@@ -960,6 +960,11 @@ class SentWatchPgTests(DecisionFixture, unittest.TestCase):
                 self.assertIn(marker, baseline_sql)
                 grant_block = baseline_sql.split(marker, 1)[1].split("END $$;", 1)[0] + "END $$;"
                 cur.execute(grant_block)
+                for sw_tbl in ("sent_watch_state", "sent_watch_events", "sent_watch_alerts"):
+                    cur.execute(
+                        f"CREATE POLICY test_legacy_writer ON dokimasia.{sw_tbl} "
+                        "AS PERMISSIVE FOR ALL TO dokimasia_writer USING (true) WITH CHECK (true)"
+                    )
                 cur.execute("SET LOCAL ROLE dokimasia_writer")
                 cur.execute(
                     "INSERT INTO dokimasia.sent_watch_state(mailbox, sent_folder, uidvalidity, last_uid) "

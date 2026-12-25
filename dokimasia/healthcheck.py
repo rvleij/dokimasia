@@ -188,6 +188,16 @@ def _resolve_in_container_health_file() -> pathlib.Path | None:
         if entry is None and "@" in norm:
             label = inst.label_for(norm)
             entry = inst.mailboxes.get(label)
+        for mf in (inst.config_dir / ".ops-manifest.json", pathlib.Path("/config/.ops-manifest.json")):
+            if mf.is_file():
+                try:
+                    mdata = json.loads(mf.read_text(encoding="utf-8"))
+                    mb_info = (mdata.get("mailboxes") or {}).get(label) if isinstance(mdata, dict) else None
+                    hp = str((mb_info or {}).get("health_path") or "").strip()
+                    if hp:
+                        return pathlib.Path(hp)
+                except (OSError, ValueError):
+                    pass
         candidates: list[pathlib.Path] = []
         if entry is not None and entry.config:
             candidates.append(inst.resolve_path(entry.config))
@@ -208,6 +218,11 @@ def _resolve_in_container_health_file() -> pathlib.Path | None:
             hp = str(db_cfg.get("health_path", "") or "").strip()
             if hp:
                 return pathlib.Path(hp)
+        if _SAFE_LABEL_RE.fullmatch(label):
+            state_root = pathlib.Path(os.environ.get("DOKIMASIA_STATE_DIR", "/state"))
+            for cand in (state_root / f"{label}.db.health", state_root / f"{label}.health"):
+                if cand.is_file():
+                    return cand
     except Exception:
         return None
     return None

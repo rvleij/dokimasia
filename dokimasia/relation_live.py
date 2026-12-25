@@ -26,8 +26,16 @@ def match(cur, corpus, mailbox, query, message_mid):
 
 
 def prepare(cur, mailbox, uv, uid, message_mid, first_seen):
-    scope,sources = proj.source_rows(cur,mailbox)
-    if not scope or not scope['collect'] or not scope['live_nn']:
+    # Live matching needs only the active Inbox generation. The projection
+    # worker's source_rows also reads Sent configuration and processing state.
+    cur.execute('''SELECT i.period, i.state FROM relation_scope_v2 s
+        LEFT JOIN LATERAL (
+            SELECT period, state FROM relation_run_v2
+            WHERE mailbox=s.mailbox AND folder='INBOX' AND scan_start>=s.activated_at
+            ORDER BY id DESC LIMIT 1
+        ) i ON true WHERE s.mailbox=%s AND s.collect AND s.live_nn''', (mailbox,))
+    active = cur.fetchone()
+    if not active:
         return None,None,None,'uitgeschakeld'
     cur.execute('''SELECT f.mid,f.observed_at,f.intent,f.features,r.state
         FROM relation_msg_v2 f JOIN relation_run_v2 r ON r.id=f.run_id
@@ -44,10 +52,10 @@ def prepare(cur, mailbox, uv, uid, message_mid, first_seen):
     cur.execute('''SELECT r.id,r.scan_start,r.measure_start,r.state,c.published_at,c.coverage
         FROM relation_run_v2 r LEFT JOIN relation_corpus_v2 c ON c.run_id=r.id AND c.recipe_version=%s
         WHERE r.mailbox=%s AND r.folder='INBOX' AND r.period=%s AND r.uidvalidity=%s AND r.scan_start<=%s
-        ORDER BY r.id DESC LIMIT 1''',(emb.RECIPE,mailbox,sources['inbox'][1],uv,first_seen))
+        ORDER BY r.id DESC LIMIT 1''',(emb.RECIPE,mailbox,active[0],uv,first_seen))
     row = cur.fetchone()
     if (not row or row[3]!='complete' or not row[4] or row[4]>=first_seen or
-            sources['inbox'][4] not in ('complete','open')):
+            active[1] not in ('complete','open')):
         return None,None,None,'corpus_onvolledig'
     return row,(exact[2:4] if exact and exact[4]=='complete' and exact[2] else None),None,None
 

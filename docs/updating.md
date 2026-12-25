@@ -370,9 +370,49 @@ source revision and your existing `compose.build.yaml` override.
 
 ---
 
+## Upgrading to `v2026.12.20` (Security Isolation, Compose Schema 2, Egress Proxy & Mailbox RLS)
+
+`v2026.12.20` introduces **Compose Schema 2**, zero runtime owner DB credentials, the isolated `admin` Docker controller, IMAP-free `ops`, PostgreSQL 17 `RESTRICTIVE` mailbox RLS (`028`), default-on `egress-proxy` + bounded local DNS forwarder (zero DoH), and multi-arch `deploy/seccomp-app.json`. See [Container, Database, Egress & Host Isolation](hardening-isolation.md) for the full architecture.
+
+### Prerequisites
+
+1. **Docker Compose >= 2.24.0** (`docker compose version`).
+2. **Fresh install OR already upgraded to `v2026.12.19.1` or `v2026.12.19.2`.** Hosts on `.19.1`/`.19.2` hold cleanly on Compose Schema 2 until the one-time host upgrade helper runs (or bridge automatically on verified managed attested deployments without custom Compose edits).
+
+### Standard Compose Upgrade (One-Time Schema 1 -> Schema 2 Helper)
+
+1. Complete the [pre-upgrade backup](#before-you-upgrade).
+2. Fetch and inspect `v2026.12.20`, then preview and apply with the verified host upgrade helper:
+   ```bash
+   git fetch origin tag v2026.12.20
+   git switch --detach refs/tags/v2026.12.20
+   python3 scripts/dokimasia-upgrade-host.py --plan
+   python3 scripts/dokimasia-upgrade-host.py --apply
+   ```
+   *(Non-Git installations can run the exact same helper from a digest-pinned `ghcr.io/rvleij/dokimasia` image: `docker run --rm -v "$PWD:/host-install" -w /host-install --entrypoint python ghcr.io/rvleij/dokimasia@sha256:<digest> -m dokimasia.host_upgrade --plan`.)*
+3. What the helper does automatically (preserving your `.env` credentials and custom `compose.override.yaml` / `compose.isolated.yaml`):
+   - Generates only missing runtime DB role passwords, portal keys, and per-role egress tokens (`0600`).
+   - Quarantines any legacy `/state-ops/backups` files into host-only `0700` `./backups-legacy-untrusted/` rather than copying untrusted history into `dokimasia_admin_backups`.
+   - Runs `python3 -m dokimasia.service_env` to generate `.service-env/*`, `.ops-manifest.json`, `.portal-manifest.json`, and `.egress-allowlist.json` (`0644` for non-root UID `10001`).
+   - Runs `migrate`, `migrate --verify`, and `migrate --verify-logins` with `--no-deps` so your existing PostgreSQL container is never recreated unnecessarily across differing Compose versions (while failing closed before cutover if PostgreSQL is unreachable).
+   - Applies migrations `024`–`028` and starts the Compose Schema 2 stack (including `egress-proxy`).
+
+### Optional Post-Upgrade Hardening
+
+- **Per-mailbox container isolation (multi-mailbox hosts):**
+  ```bash
+  python3 -m dokimasia.compose_isolation generate --write-env
+  docker compose -f compose.yaml -f compose.isolated.yaml up -d
+  ```
+  Revoke a removed mailbox's DB role via `docker compose run --rm --no-deps migrate --revoke-mailbox <label>`.
+- **Corporate upstream proxy:** Set `DOKIMASIA_UPSTREAM_PROXY=http://user:pass@proxy.corp:3128` in `.env`; configured LAN Ollama/IMAP endpoints bypass the upstream proxy automatically.
+- **App seccomp escape hatch:** All 8 runtime services enforce `deploy/seccomp-app.json` by default (`linux/amd64` and `linux/arm64`). If an older or custom kernel requires disabling it, set `DOKIMASIA_APP_SECCOMP=unconfined` in `.env`.
+
+---
+
 ## Automatic Updates (Opt-In)
 
-The `ops` scheduler can periodically inspect your configured container registry (`ghcr.io/rvleij` or `docker.io/rvleij`) for new releases or `main` builds and either notify the operator (`mode = "notify_only"`, default) or automatically apply updates via a short-lived detached updater container (`mode = "apply"`).
+Dokimasia supports either socketless update notifications (`mode = "notify_only"`, default when enabled) or unattended updates via the isolated **`admin` controller** (`mode = "apply"`).
 
 ### Configuration (`config/instance.toml`)
 
@@ -380,11 +420,11 @@ The `ops` scheduler can periodically inspect your configured container registry 
 [auto_update]
 enabled = true
 channel = "releases"                 # "releases" (:latest / vYYYY.M.N or vYYYY.M.N.P) or "edge" (main / :edge)
-mode = "notify_only"                 # "notify_only" (no Docker socket) or "apply" (detached updater)
+mode = "notify_only"                 # "notify_only" (no Docker socket) or "apply" (isolated admin controller)
 check_interval_minutes = 60          # 15..1440
 registry_prefix = "ghcr.io/rvleij"   # or "docker.io/rvleij"
-backup_before_migration = true       # automatic pg_dump before new SQL migrations
-backup_retain = 5                    # keep last N pre-migration dumps under /state-ops/backups/
+backup_before_migration = true       # automatic BYPASSRLS pg_dump into dokimasia_admin_backups
+backup_retain = 5                    # keep last N pre-migration dumps under /admin-backups/
 settle_seconds = 120                 # wait after publish so multi-arch + extractor images settle
 ```
 
@@ -393,27 +433,25 @@ settle_seconds = 120                 # wait after publish so multi-arch + extrac
 ### Two Operating Modes
 
 1. **Notifications only (`mode = "notify_only"` — zero Docker socket access):**
-   - Runs inside the standard `ops` container without any Docker socket mount.
-   - Polls the registry over HTTPS, enforces the settle window and extractor consistency gate, and notifies the operator once per new version.
+   - Runs inside `ops` without any Docker socket mount.
+   - Polls the registry through `egress-proxy`, enforces the settle window and extractor consistency gate, and notifies the operator once per new version.
 2. **Automatic cutover (`mode = "apply"`):**
-   - **Standard Docker Compose:** Layer [`deploy/compose.auto-update.yaml`](../deploy/compose.auto-update.yaml) alongside [`compose.yaml`](../compose.yaml) so `ops` runs on the `dokimasia-attested` image with `/var/run/docker.sock` access:
+   - **Standard Docker Compose:** Layer [`deploy/compose.auto-update.yaml`](../deploy/compose.auto-update.yaml) alongside [`compose.yaml`](../compose.yaml). This activates the single Compose-managed **`admin`** controller (`profiles: !reset []`, requires Docker Compose >= 2.24.0) with `/var/run/docker.sock` and **zero IMAP, LLM, DB, portal, or notification secrets** — `ops`, `watchdog`, `status`, `portal`, and workers never mount the Docker socket:
      ```bash
      docker compose -f compose.yaml -f deploy/compose.auto-update.yaml up -d
      ```
-     Ensure the deployment account and actual updater UID can read the correct environment file without granting world access so `docker compose` inside the detached updater can parse `env_file`, and ensure `DOKIMASIA_IMAGE_TAG` matches your configured channel (`latest` for `releases`, `edge` for `edge`).
-   - **Attested operator deployments:** When `deployed.json` is present, the detached updater automatically fetches `origin`, verifies clean `main` fast-forward and release tag constraints, runs `scripts/dokimasia-release-train.py pull` (and `pull-extractor` when needed) before touching `main`, backs up PostgreSQL before new SQL migrations, and executes `git merge --ff-only` -> `dokimasia-deploy.py deploy|migrate|verify` (plus `dokimasia.integrity check` when `[features].operator_integrity = true` or `instance.toml` is absent, respecting `[features].extractor_apparmor` / `DOKIMASIA_EXTRACTOR_APPARMOR`). Both `DOKIMASIA_WATCH_ROOT` (also passed as `DOKIMASIA_HEALTH_SOURCE_ROOT` to `integrity check`, representing the writable Git checkout) and `DOKIMASIA_CONFIG_DIR` (`/config`) must be mounted writable on `ops` (and therefore on the spawned updater), and `watch.lock` must be writable by UID `10001` (exclusive `LOCK_EX` callers open it read-write `'r+'` or `'a'` for NFSv4 compatibility).
+     Ensure `DOKIMASIA_IMAGE_TAG` matches your configured channel (`latest` for `releases`, `edge` for `edge`).
+   - **Attested operator deployments:** When `deployed.json` is present, `admin`'s detached executor fetches `origin`, verifies digest-pinned OCI provenance and release tag constraints, runs `scripts/dokimasia-release-train.py pull` (and `pull-extractor` when needed) before touching `main`, runs an isolated `dokimasia.backup_job` (`BYPASSRLS`) dump into `dokimasia_admin_backups` before new SQL migrations, and executes `git merge --ff-only` -> socketless `migrate` (`--no-deps`) -> `dokimasia-deploy.py deploy|verify`.
 
 ### Built-In Safety Guardrails & Recovery
 
-- **Detached updater isolation:** Updates run inside a temporary `auto-updater-*` container spawned from the current trusted `ops` image (no secrets passed via CLI/env) so recreating `ops` mid-cutover never aborts verification or rollback. Post-cutover notifications flush via `/state-ops/auto-update-notify-outbox.json` once `ops` boots.
-- **Multi-image consistency & `:edge` rebuild matching:** If attachment extraction is active, updates wait until the extractor image matches the exact candidate commit revision. On `channel = "edge"`, same-commit `v*` release rebuilds match `:sha-<40hex>` by commit SHA and `manifest_sha` rather than raw digest so stable tag rebuilds never leave `:edge` stuck in `waiting_settle`.
-- **Automatic pre-migration backups:** Whenever a candidate includes newer `deploy/sql/NNN-*.sql` migrations (currently `001`–`022`), Dokimasia writes a verified custom-format `pg_dump` to `/state-ops/backups/pre-update-*.dump` (`0600`) inside the `dokimasia_ops_state` volume (inaccessible to mail workers) and aborts before changing `main` or containers if backup fails.
-- **Circuit breaker:** If a candidate fails verification, cutover, or healthchecks, its commit SHA is recorded in `blocked_shas` (`/state-ops/auto-update.json`) so Dokimasia never retry-loops on a broken build. A newer commit supersedes the block automatically, or you can retry the same revision after fixing and verifying the cause.
-  The command below clears **all** stored blocks. Use it only after
-  reviewing every blocked revision. It cannot resolve `action_required`.
-  Use the attested container form on managed deployments.
+- **Detached executor outside the replacement set:** Updates run inside a temporary executor spawned from the previous trusted `admin` image (zero application secrets) so replacing `admin` itself mid-cutover never aborts verification or rollback. Status snapshots and notification events publish read-only via `dokimasia_admin_pub` (`admin_snapshot_stale` alerts if `admin` stops updating).
+- **Non-destructive PostgreSQL migrations (`--no-deps`):** Both `migrate` and `migrate --verify` run with `--no-deps` so differing host vs. container Compose versions never trigger unnecessary PostgreSQL recreation, while still failing closed if PostgreSQL is unreachable.
+- **Multi-image consistency & `:edge` rebuild matching:** If attachment extraction is active, updates wait until the extractor image matches the exact candidate commit revision.
+- **Automatic private pre-migration backups:** Whenever a candidate includes newer `deploy/sql/NNN-*.sql` migrations (currently `001`–`028`), an isolated `dokimasia_backup` (`BYPASSRLS`) job writes a verified custom-format `pg_dump` to private `dokimasia_admin_backups` (`0700`, invisible to runtime services) and aborts before cutover if backup fails.
+- **Circuit breaker:** If a candidate fails verification, cutover, or healthchecks, its commit SHA is recorded in `blocked_shas` inside `dokimasia_admin_private` so Dokimasia never retry-loops on a broken build. A newer commit supersedes the block automatically, or after reviewing the cause you can clear stored blocks via `admin`:
   ```bash
-  docker compose exec ops python3 -m dokimasia.auto_update --clear-blocked
+  docker compose exec admin python3 -m dokimasia.auto_update --clear-blocked
   ```
 
 ---
@@ -425,11 +463,12 @@ deployments use [the release proof](release-playbook.md#install-the-bridge).
 Keep diagnostic output private.
 
 ```bash
-# 1. Confirm all expected containers are running and healthy
+# 1. Confirm all expected containers (including egress-proxy) are running and healthy
 docker compose ps -a
 
-# 2. Confirm database migration status matches the running image
+# 2. Confirm database migration status and least-privilege runtime logins match the running image
 docker compose run --rm --no-deps migrate --verify
+docker compose run --rm --no-deps migrate --verify-logins
 
 # 3. Use the actual host IP or proxy route for your portal
 curl --retry 30 --retry-connrefused --retry-all-errors --retry-delay 2 --max-time 5 -fsS http://127.0.0.1:8793/healthz
@@ -438,7 +477,7 @@ curl --retry 30 --retry-connrefused --retry-all-errors --retry-delay 2 --max-tim
 docker compose exec ops python -m dokimasia.ops --healthcheck
 
 # 5. Check recent logs for errors
-docker compose logs --since 5m dokimasia ops portal
+docker compose logs --since 5m dokimasia ops portal egress-proxy
 ```
 
 Open the portal and verify that **Overview**, **Mail Stream**, **Investigations**, **Senders & Learning**, and **Statistics** load cleanly.

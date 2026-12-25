@@ -139,7 +139,8 @@ class ServiceEnvironmentTests(unittest.TestCase):
         service_env.prepare(self.config)
         for dedicated in (False, True):
             env = {"PATH": os.environ["PATH"], "HOME": str(self.root), "DOKIMASIA_CONFIG_DIR": str(self.config),
-                   "DOKIMASIA_OCR_LANGS": "eng+nld"}
+                   "DOKIMASIA_OCR_LANGS": "eng+nld", "DOKIMASIA_RELATION_LIVE_ENABLED": "1",
+                   "DOKIMASIA_RELATION_LIVE_LIMIT_HOUR": "2", "DOKIMASIA_RELATION_LIVE_LIMIT_DAY": "6"}
             if dedicated:
                 portal = self.root / ".env.portal"
                 portal.write_text("DOKIMASIA_PORTAL_PW_ADMIN=dedicated-marker\n"
@@ -153,12 +154,18 @@ class ServiceEnvironmentTests(unittest.TestCase):
             doc = json.loads(result.stdout)
             service_env.validate_rendered(self.config, doc)
             services = doc["services"]
+            for key in ("DOKIMASIA_RELATION_LIVE_ENABLED", "DOKIMASIA_RELATION_LIVE_LIMIT_HOUR",
+                        "DOKIMASIA_RELATION_LIVE_LIMIT_DAY"):
+                self.assertEqual(services["dokimasia"]["environment"][key], env[key])
             for role, spec in services.items():
                 values = spec.get("environment", {})
                 self.assertNotIn("UNRELATED", values)
-                if role in {"ops", "dokimasia"}:
+                if role == "dokimasia":
                     self.assertTrue(values.get("SECOND_CLOUD") == "cloud-marker")
                     self.assertTrue(values.get("SECOND_PASSWORD") == "mail-marker")
+                elif role == "ops":
+                    self.assertTrue(values.get("SECOND_CLOUD") == "cloud-marker")
+                    self.assertNotIn("SECOND_PASSWORD", values)
                 else:
                     self.assertNotIn("SECOND_PASSWORD", values)
                     self.assertNotIn("SECOND_CLOUD", values)
@@ -171,17 +178,27 @@ class ServiceEnvironmentTests(unittest.TestCase):
             self.assertEqual(portal["environment"]["DOKIMASIA_PORTAL_PW_ADMIN"] == "dedicated-marker", dedicated)
             self.assertNotIn("PGPASSWORD", portal["environment"])
             self.assertEqual(services["attachment-extractor"]["environment"], {"DOKIMASIA_OCR_LANGS": "eng+nld"})
-            for role in ("postgres", "migrate", "ops", "dokimasia", "attachment-extractor"):
+            for role in ("postgres", "migrate", "egress-proxy", "ops", "dokimasia", "attachment-extractor"):
                 self.assertFalse(services[role].get("ports"))
             expected_nets = {
                 "portal": {"db_portal_net", "status_net", "portal_ingress"},
-                "ops": {"db_worker_net", "worker_egress"},
-                "dokimasia": {"db_worker_net", "worker_egress"},
+                "ops": {"db_worker_net", "egress_net"},
+                "dokimasia": {"db_worker_net", "egress_net"},
+                "watchdog": {"db_worker_net", "egress_net"},
+                "admin": {"egress_net"},
+                "egress-proxy": {"egress_net", "worker_egress"},
             }
             for role in ("portal", "ops", "dokimasia"):
                 mounts = {m["target"]: m for m in services[role]["volumes"]}
-                self.assertTrue(mounts["/config"]["read_only"])
+                self.assertTrue(mounts["/config/instance.toml"]["read_only"])
+                self.assertNotIn("/config", mounts)
+                if role in ("portal", "ops"):
+                    self.assertNotIn("/config/mailboxes", mounts)
+                else:
+                    self.assertTrue(mounts["/config/mailboxes"]["read_only"])
                 self.assertNotIn("/var/run/docker.sock", mounts)
+                self.assertEqual(set(services[role]["networks"]), expected_nets[role])
+            for role in ("watchdog", "admin", "egress-proxy"):
                 self.assertEqual(set(services[role]["networks"]), expected_nets[role])
             for target in ("/state", "/state-ops", "/state-watchdog"):
                 self.assertTrue(next(m for m in portal["volumes"] if m["target"] == target)["read_only"])

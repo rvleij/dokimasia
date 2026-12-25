@@ -1,0 +1,7 @@
+# Non-secret shared operational flags for isolated per-mailbox worker containers.
+# Compose resolves these names from the project environment. Never put secrets or API keys here;
+# per-mailbox credentials are projected strictly via .service-env/dokimasia-<label>.
+DOKIMASIA_ALERTS_AFTER
+DOKIMASIA_ATTACHMENT_EXTRACTION
+DOKIMASIA_AUTHSERV_ID
+DOKIMASIA_RELATION_LIVE_ENABLED

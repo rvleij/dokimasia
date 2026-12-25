@@ -6,7 +6,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Sta
 
 ---
 
-## Unreleased
+## [2026.12.20] — Security Isolation, Compose Schema 2, Egress Proxy & Mailbox RLS
+
+[Release notes](docs/releases/v2026.12.20.md) · [Hardening & Isolation Guide](docs/hardening-isolation.md) · [Upgrade guide](docs/updating.md#upgrading-to-v20261220-security-isolation-compose-schema-2-egress-proxy--mailbox-rls)
+
+**Requires Docker Compose >= 2.24.0** and either a fresh install or an existing host already on `v2026.12.19.1` / `v2026.12.19.2`. Standard Compose hosts transition via `python3 scripts/dokimasia-upgrade-host.py --apply`.
+
+### Security & Isolation
+
+- **Complete signed mailbox recovery (`024-signed-mailbox-recovery.sql`, #192):** Replaced legacy 5-argument recovery shortcuts with immutable `profile_action_receipt` evidence + `profile_action_receipt_resolution`, compact expiring signed portal review bound to principal/mailbox/policy generation/exact IDs & receipt states under atomic mailbox locks, and a zero-argv operator CLI fallback.
+- **Zero runtime owner DB credentials, task-justified grants & isolated backups (`025-least-privilege-grants-and-backup-role.sql`, #193):** Removed owner PostgreSQL credentials from all runtime services, enforced live login verification (`migrate --verify-logins`), added isolated `dokimasia_backup` (`BYPASSRLS`) one-shot backups into private `dokimasia_admin_backups` (`0700`) with `scripts/dokimasia-restore-verify.py`, and fixed non-root UID `10001` manifest permissions under `umask 022`/`077`.
+- **Unified Compose-managed `admin` controller & host upgrade bridge (#195):** Removed `/var/run/docker.sock` and `group_add` from `ops`, `watchdog`, `status`, `portal`, and workers; consolidated optional Docker administration into one secret-free `admin` controller shared by `--profile operator` and `deploy/compose.auto-update.yaml`; added `dokimasia.host_upgrade` / `scripts/dokimasia-upgrade-host.py` for Schema 1 -> Schema 2 upgrades; and added `--no-deps` to `migrate` and `migrate --verify` so differing host/container Compose versions never unnecessarily recreate PostgreSQL.
+- **IMAP-free `ops`, PG17 `RESTRICTIVE` mailbox RLS & per-mailbox Compose isolation (`028-mailbox-rls-isolation.sql`, #198):** Moved hourly `baseline` and 15-minute `profile-backfill` into mailbox workers (`dokimasia/worker_jobs.py`), removed IMAP credentials and mailbox TOMLs from `ops`, enforced `RESTRICTIVE` `session_user` RLS across all mailbox-scoped tables, and added `python3 -m dokimasia.compose_isolation generate --write-env` + `migrate --revoke-mailbox`.
+- **Default-on two-path `egress-proxy` & bounded UDP/TCP DNS forwarder (#201):** Isolated runtime services on internal `egress_net` (`internal: true`) behind per-role authenticated static allowlist proxies (Path A, auto-allowing configured LAN Ollama/IMAP with optional `DOKIMASIA_UPSTREAM_PROXY` chaining), a worker-only `GET`-only broker (Path B for `sender_website` & RDAP with strict public-IP pinning and rate limits), and a bounded UDP/TCP `:5353` DNS forwarder respecting host `/etc/resolv.conf` (zero DoH).
+- **Multi-arch application seccomp & extractor fairness (#202):** Added default-on `deploy/seccomp-app.json` (`linux/amd64` + `linux/arm64`, escape hatch `DOKIMASIA_APP_SECCOMP=unconfined`) across all 8 runtime services and generated per-mailbox workers; decoupled extractor health probes (`probe_slots`) from `work_slots` (`< 200ms` under saturation) and added header-first per-mailbox fairness (`max_per_mailbox = 2`, round-robin turns, fail-closed `status: "busy"`).
+
+### Fixed
+
+- **RFC 9224 IANA RDAP bootstrap & provider collision handling (#200):** Bundled `dokimasia/rdap_bootstrap_dns.json` so domain-age lookups query authoritative TLD RDAP servers directly (eliminating false `not_found` on unsupported ccTLDs), improved reviewed provider collision handling, and added 4-part version parsing in diagnostics.
+- Migration `027-live-relation-worker-grants.sql` (#199) restores optional live relation matching for the mailbox worker and forwards hourly/daily live embedding limits.
+- Migration `026-relation-baseline-view.sql` (#196) installs the `rel_effective` view for non-owner sender/domain history and label reports, and allows scoped empty-harvest cleanup without table `DELETE`.
 
 ## [2026.12.19.2] — Restore mailbox polling for restricted workers
 

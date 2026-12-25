@@ -52,11 +52,7 @@ def jobs():
         command=[sys.executable, '-m', 'dokimasia.telemetry'])
     scheduled = (
         ('health', 600, 'dokimasia-healthcheck-cron.py', [], 150, (not explicit) or feat.operator_integrity),
-        ('baseline', 3600, 'baseline_update.py', ['--quiet'], 3000, True),
         ('baseline-relation', 300, 'baseline_relation_tick.py', [], 180, True),
-        ('profile-backfill', 900, 'backfill_conversation_profiles.py',
-         ['--quiet', '--max-messages', '250', '--max-seconds', '90'], 150,
-         (not explicit) or feat.auto_profile_backfill),
         ('tactic-learn', 900, 'tactic_learn_tick.py', [], 180, (not explicit) or feat.tactic_memory),
         ('public-intel-sync', 21600, 'public_intel_sync.py', [], 120, (not explicit) or feat.public_intel_feeds),
         ('weekly-calibration', 604800, 'weekly_calibration_report.py', [], 120, (not explicit) or feat.weekly_calibration),
@@ -172,7 +168,8 @@ def due(name, spec, state, now, *, boot_at=0.0, locked=None):
         if boot_at > 0 and 0 <= now - boot_at < health_rampup_s():
             return False
     if name == 'auto-update' and ((STATE / 'auto-update-notify-outbox.json').exists()
-                                  or (STATE / 'ops' / 'auto-update-notify-outbox.json').exists()):
+                                  or (STATE / 'ops' / 'auto-update-notify-outbox.json').exists()
+                                  or _has_unacked_admin_events()):
         return True
     if name == 'digest':
         local = dt.datetime.fromtimestamp(now, _ops_tz())
@@ -184,9 +181,6 @@ def due(name, spec, state, now, *, boot_at=0.0, locked=None):
         return (local.weekday() == 0
                 and (local.hour, local.minute) >= (8, 15)
                 and state.get('week') != week_key)
-    if name == 'baseline':
-        # Hourly at :00, catch up once after restart, never repeat a completed hour.
-        return state.get('slot') != int(now//3600)
     if name == 'deploy-watch':
         return now - state.get('success_at', 0) >= deploy_watch_interval(now)
     return now - state.get('success_at', 0) >= spec['interval']
@@ -262,7 +256,7 @@ def healthcheck():
         return int(any(s.get('running_since', time.time()) + jobs()[n]['timeout'] + 30 < time.time()
                        or (s.get('returncode', 0) != 0 and not (
                            n == 'deploy-watch' and deployment_locked()))
-                       for n,s in state['jobs'].items() if n in required and n not in ('telemetry-cleanup', 'baseline-relation', 'profile-backfill', 'tactic-learn', 'public-intel-sync', 'weekly-calibration', 'auto-update')))
+                       for n,s in state['jobs'].items() if n in required and n not in ('telemetry-cleanup', 'baseline-relation', 'tactic-learn', 'public-intel-sync', 'weekly-calibration', 'auto-update')))
     except (OSError, ValueError, KeyError):
         return 1
 
@@ -319,7 +313,7 @@ def _quiet_idle_output(name, output, prev_rc, rc):
         return False
     if name == 'deploy-watch':
         return True
-    if name in ('profile-backfill', 'auto-update'):
+    if name == 'auto-update':
         return output.strip() == ''
     if name.startswith('decision-notices-'):
         text = output.strip()
@@ -328,27 +322,27 @@ def _quiet_idle_output(name, output, prev_rc, rc):
 
 
 def _job_env(base_env=None) -> dict[str, str]:
-    """Resolve child environment for ops jobs, preferring the least-privilege `dokimasia_ops` role."""
+    """Resolve child environment for ops jobs strictly under the least-privilege `dokimasia_ops` role."""
+    from . import service_env as _service_env
     env = dict(os.environ if base_env is None else base_env)
-    has_ops_role = bool(
-        str(env.get('DOKIMASIA_OPS_DSN', '')).strip()
-        or str(env.get('DOKIMASIA_OPS_PGPASSWORD', '')).strip()
-    )
-    if has_ops_role or not str(env.get('DOKIMASIA_DSN', '')).strip():
-        from . import service_env as _service_env
-        resolved = _service_env.resolve_role_dsn_from_env('ops', env)
-        if resolved:
-            env['DOKIMASIA_DSN'] = resolved
-            if has_ops_role:
-                for key in (
-                    'PGUSER',
-                    'PGPASSWORD',
-                    'POSTGRES_PASSWORD',
-                    'DOKIMASIA_OPS_PGPASSWORD',
-                    'DOKIMASIA_OPS_DSN',
-                    'DOKIMASIA_PG_DSN',
-                ):
-                    env.pop(key, None)
+    resolved = _service_env.resolve_role_dsn_from_env('ops', env, include_fallback=False)
+    if resolved:
+        env['DOKIMASIA_DSN'] = resolved
+    elif str(env.get('DOKIMASIA_DSN', '')).strip():
+        _service_env.assert_non_owner_dsn(env['DOKIMASIA_DSN'], role='ops', env=env)
+    for key in (
+        'PGUSER',
+        'PGPASSWORD',
+        'POSTGRES_PASSWORD',
+        'DOKIMASIA_OPS_PGPASSWORD',
+        'DOKIMASIA_OPS_DSN',
+        'DOKIMASIA_PG_DSN',
+        'DOKIMASIA_BACKUP_PGPASSWORD',
+        'DOKIMASIA_BACKUP_DSN',
+        'DOKIMASIA_RECOVERY_PGPASSWORD',
+        'DOKIMASIA_RECOVERY_DSN',
+    ):
+        env.pop(key, None)
     return env
 
 
@@ -482,6 +476,28 @@ def main(argv=None):
             last_heartbeat_write = now
         time.sleep(1)
     return 0
+
+
+def _has_unacked_admin_events() -> bool:
+    """Local disk check only (zero network I/O) to trigger async auto-update event delivery."""
+    pub_raw = os.environ.get('DOKIMASIA_ADMIN_PUB_DIR', '').strip()
+    if not pub_raw:
+        return False
+    ev_path = Path(pub_raw) / 'update-events.json'
+    if ev_path.is_symlink() or not ev_path.is_file():
+        return False
+    try:
+        doc = json.loads(ev_path.read_text(encoding='utf-8'))
+        events = [e for e in (doc.get('events') or []) if isinstance(e, dict) and e.get('txn_key')]
+        if not events:
+            return False
+        ack_path = STATE / 'admin-events-acked.json'
+        acked = set()
+        if ack_path.is_file() and not ack_path.is_symlink():
+            acked = set(json.loads(ack_path.read_text(encoding='utf-8')).get('acked_keys') or [])
+        return any(str(e.get('txn_key')) not in acked for e in events)
+    except (OSError, ValueError):
+        return False
 
 
 if __name__ == '__main__':

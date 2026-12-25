@@ -16,7 +16,9 @@ import time
 import urllib.parse
 import urllib.request
 
-JOBS = ("baseline", "profile-backfill", "digest")
+OPS_JOBS = ("digest",)
+WORKER_JOBS = ("baseline", "profile-backfill")
+JOBS = OPS_JOBS + WORKER_JOBS
 OVERLAY = """
 networks:
   worker_egress:
@@ -69,9 +71,9 @@ def portal(base, password):
                 raise RuntimeError(f"portal authentication or view failed: {page}")
 
 
-def jobs_complete(jobs, started=0):
+def jobs_complete(jobs, started=0, expected_jobs=JOBS):
     ready = True
-    for name in JOBS:
+    for name in expected_jobs:
         job = jobs.get(name, {})
         if job.get("returncode", 0):
             raise RuntimeError(f"{name} exited {job['returncode']}")
@@ -147,16 +149,24 @@ def run_install(root, image, mask, ref):
             nodes = {item["Config"]["Labels"]["com.docker.compose.service"]: item for item in containers}
             if nodes["postgres"]["RestartCount"]:
                 raise RuntimeError("postgres restarted during initialization")
-            if any(nodes[name]["Image"] != image_id for name in ("migrate", "ops", "dokimasia", "portal")):
+            if any(nodes[name]["Image"] != image_id for name in ("migrate", "egress-proxy", "ops", "dokimasia", "portal")):
                 raise RuntimeError("unexpected runtime image")
             migrate = nodes["migrate"]["State"]
             if migrate["Status"] != "exited" or migrate["ExitCode"] != 0:
                 raise RuntimeError("migration did not complete successfully")
-            jobs = json.loads(compose("exec", "-T", "ops", "python", "-c",
-                              "import json,pathlib; p=pathlib.Path('/state-ops/scheduler.json'); "
-                              "print(json.dumps(json.loads(p.read_text())['jobs'] if p.exists() else {}))"))
-            health = {n: nodes[n]["State"]["Health"]["Status"] for n in ("postgres", "dokimasia", "ops", "portal")}
-            if jobs_complete(jobs, started) and all(v == "healthy" for v in health.values()):
+            ops_env = nodes["ops"]["Config"].get("Env") or []
+            if any(e.startswith("DOKIMASIA_IMAP_PW_") for e in ops_env):
+                raise RuntimeError("Option B regression: ops container received IMAP credentials")
+            ops_jobs = json.loads(compose("exec", "-T", "ops", "python", "-c",
+                                  "import json,pathlib; p=pathlib.Path('/state-ops/scheduler.json'); "
+                                  "print(json.dumps(json.loads(p.read_text())['jobs'] if p.exists() else {}))"))
+            worker_jobs = json.loads(compose("exec", "-T", "dokimasia", "python", "-c",
+                                     "import json,pathlib; p=pathlib.Path('/state/worker-scheduler.json'); "
+                                     "print(json.dumps(json.loads(p.read_text())['jobs'] if p.exists() else {}))"))
+            health = {n: nodes[n]["State"]["Health"]["Status"] for n in ("postgres", "egress-proxy", "dokimasia", "ops", "portal")}
+            if (jobs_complete(ops_jobs, started, OPS_JOBS)
+                    and jobs_complete(worker_jobs, started, WORKER_JOBS)
+                    and all(v == "healthy" for v in health.values())):
                 events = compose("logs", "fixture")
                 if "unexpected operation" in events:
                     raise RuntimeError("unexpected IMAP operation")
@@ -170,7 +180,10 @@ def run_install(root, image, mask, ref):
                 healthy_since = None
             time.sleep(2)
         else:
-            raise RuntimeError(f"timeout {health}, jobs {[(n, jobs.get(n, {}).get('returncode')) for n in JOBS]}")
+            raise RuntimeError(
+                f"timeout {health}, ops_jobs {[(n, ops_jobs.get(n, {}).get('returncode')) for n in OPS_JOBS]}, "
+                f"worker_jobs {[(n, worker_jobs.get(n, {}).get('returncode')) for n in WORKER_JOBS]}"
+            )
         base = "http://" + compose("port", "portal", "8793")
         portal(base, password)
         if query("SHOW search_path") != "dokimasia, public" or not query(
@@ -186,6 +199,9 @@ def run_install(root, image, mask, ref):
             raise RuntimeError("missing or incorrect baseline progress")
         if query("SELECT count(*) FROM dokimasia.msg_copy") != str(populated):
             raise RuntimeError("unexpected message count")
+        if populated and query("SELECT addr,in_n,out_n FROM dokimasia.rel_effective "
+                               "WHERE mailbox='new@example.invalid'") != "sender@example.invalid|1|0":
+            raise RuntimeError("incorrect sender history or stale inbound recipient after baseline rebuild")
         stamp = compose("exec", "-T", "ops", "cat", "/state-ops/alerts-watermark")
         if not float(stamp) > 0:
             raise RuntimeError("missing cutoff")

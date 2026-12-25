@@ -297,8 +297,12 @@ class Rank4Pg(ProfileFixture, unittest.TestCase):
         self.assertEqual(self.query('SELECT count(*) FROM profile_manual_correction'), [(0,)])
         drain()
         drain()
-        after = self.query(state, (action,))[0]
+        # Original receipt row remains immutable ('uncertain'), while effective receipt resolves cleanly.
+        self.assertEqual(self.query(state, (action,)), initial)
+        eff_state = 'SELECT status,reason,proof,reconciled FROM profile_action_receipt_effective WHERE action_id=%s'
+        after = self.query(eff_state, (action,))[0]
         self.assertEqual(after[:2], ('succeeded', 'manual_move_verified'))
+        self.assertTrue(after[3])
         self.assertEqual({k: after[2][k] for k in ('source_state','target_state','dest_uid','rspamd')},
                          dict(source_state='absent',target_state='present',dest_uid=dest_uid,rspamd='not_measured'))
         self.assertEqual(self.query('SELECT event FROM profile_action_event WHERE action_id=%s AND event IN '
@@ -531,9 +535,9 @@ class W1MigrationLedgerPg(ProfileFixture, unittest.TestCase):
         import shutil
         from dokimasia.store import discover_migrations, migrate_schema, verify_migrations
 
-        # 1. Migrations 001..023 applied by fixture -> verify is green and phase is post-017.
+        # 1. Migrations 001..027 applied by fixture -> verify is green and phase is post-017.
         expected = discover_migrations()
-        self.assertEqual([m['version'] for m in expected], list(range(1, 24)))
+        self.assertEqual([m['version'] for m in expected], list(range(1, 29)))
         with self.admin.cursor() as cur:
             self.assertEqual(verify_migrations(cur), [])
             self.assertEqual(deployed.read_rollback_phase(cur), 'post-017')
@@ -570,7 +574,7 @@ class W1MigrationLedgerPg(ProfileFixture, unittest.TestCase):
 
         # Clean up synthetic migration row and test non-empty DB without ledger fails closed.
         self.query('DELETE FROM dokimasia.schema_migration WHERE version = %s', (next_ver,))
-        self.query('DROP TABLE dokimasia.schema_migration')
+        self.query('DROP TABLE dokimasia.schema_migration CASCADE')
         with self.assertRaisesRegex(RuntimeError, 'cannot bootstrap 001-baseline.sql'):
             migrate_schema(self.admin, commit='d' * 40)
         with self.admin.cursor() as cur:

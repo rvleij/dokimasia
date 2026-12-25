@@ -277,23 +277,51 @@ def _inbox_catchup_rows(cur, scope: list[str]) -> list[dict]:
 
 
 def _mailbox_toml_mode(mailbox: str) -> str | None:
-    """Read only [actions].mode from a mailbox TOML when mounted/readable (fail-open, never reads secrets)."""
+    """Read only [actions].mode from non-secret manifest, worker health file, or mailbox TOML (never secrets)."""
     try:
+        import json
+        import os
+        from pathlib import Path
         import tomllib
         from . import instance as _instance
         inst = _instance.current_instance()
         lbl = inst.label_for(mailbox)
         entry = inst.mailboxes.get(lbl)
-        if not entry or not entry.config:
+        if not entry:
             return None
-        path = inst.resolve_path(entry.config)
-        if not path.is_file():
-            return None
-        with open(path, 'rb') as fh:
-            raw = tomllib.load(fh)
-        acts = raw.get('actions')
-        mode = str(acts.get('mode') or '').strip().lower() if isinstance(acts, dict) else ''
-        return mode if mode in ('dark', 'card_only', 'flag_only', 'move') else None
+        # 1. Prefer non-secret .portal-manifest.json when mounted (zero mailbox TOML mount required).
+        for mf in (inst.config_dir / '.portal-manifest.json', Path('/config/.portal-manifest.json')):
+            if mf.is_file():
+                try:
+                    data = json.loads(mf.read_text(encoding='utf-8'))
+                    mb = (data.get('mailboxes') or {}).get(lbl) if isinstance(data, dict) else None
+                    mode = str((mb or {}).get('mode') or '').strip().lower()
+                    if mode in ('dark', 'card_only', 'flag_only', 'move'):
+                        return mode
+                except (OSError, ValueError):
+                    pass
+        # 2. Fall back to mounted mailbox TOML if present.
+        if entry.config:
+            path = inst.resolve_path(entry.config)
+            if path.is_file():
+                with open(path, 'rb') as fh:
+                    raw = tomllib.load(fh)
+                acts = raw.get('actions')
+                mode = str(acts.get('mode') or '').strip().lower() if isinstance(acts, dict) else ''
+                if mode in ('dark', 'card_only', 'flag_only', 'move'):
+                    return mode
+        # 3. Fall back to worker health file in read-only state dir.
+        state_dir = Path(os.environ.get('DOKIMASIA_STATE_DIR', '/state'))
+        for cand in (state_dir / f'{lbl}.db.health', state_dir / f'{lbl}.health'):
+            if cand.is_file():
+                try:
+                    hdata = json.loads(cand.read_text(encoding='utf-8'))
+                    mode = str(hdata.get('mode') or '').strip().lower() if isinstance(hdata, dict) else ''
+                    if mode in ('dark', 'card_only', 'flag_only', 'move'):
+                        return mode
+                except (OSError, ValueError):
+                    pass
+        return None
     except Exception:
         return None
 
@@ -1501,7 +1529,69 @@ def execute_catchup_command(
     return str(row[0]) if row and row[0] is not None else 'invalid'
 
 
-WRITE_POLICY_COMMANDS = frozenset({'pause', 'resume', 'ack_resume'})
+WRITE_POLICY_COMMANDS = frozenset({'pause', 'resume'})
+
+
+def mailbox_recovery_view(conn, mailbox: str, *, max_display: int = 200) -> dict | None:
+    """Read complete mailbox recovery state inside one REPEATABLE READ snapshot.
+
+    Displays up to `max_display` (default 200) uncertain actions in full; when
+    more than `max_display` exist, omits `state_digest` so the browser can never
+    submit a partial acknowledgement and routes the operator to the full-set CLI.
+    """
+    from . import profile_actions as _pa
+
+    lim = max(1, int(max_display))
+    with conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
+        rows = _safe_query(
+            cur,
+            '''SELECT mailbox, policy_id, policy_mode, paused, policy_actor, policy_reason,
+                      policy_recorded_at, applying_count, uncertain_count
+               FROM dokimasia.mailbox_recovery_state
+               WHERE mailbox = %s
+               LIMIT 1''',
+            (mailbox,),
+        )
+        if not rows:
+            return None
+        status_row = dict(rows[0])
+        policy_id = int(status_row.get('policy_id') or 0)
+        uncertain_total = int(status_row.get('uncertain_count') or 0)
+        u_rows = _safe_query(
+            cur,
+            '''SELECT action_id, mailbox, effective_action, created_at,
+                      receipt_status, receipt_reason, receipt_recorded_at
+               FROM dokimasia.portal_uncertain_actions
+               WHERE mailbox = %s
+               ORDER BY action_id ASC
+               LIMIT %s''',
+            (mailbox, lim + 1),
+        ) or []
+        actions = [dict(r) for r in u_rows]
+        exceeds_limit = len(actions) > lim or uncertain_total > lim
+        displayed = actions[:lim]
+        total_count = max(uncertain_total, len(actions))
+        state_digest = (
+            None
+            if exceeds_limit
+            else _pa.canonical_recovery_digest(mailbox, policy_id, displayed)
+        )
+        return {
+            'mailbox': mailbox,
+            'policy_id': policy_id,
+            'policy_mode': str(status_row.get('policy_mode') or 'active'),
+            'paused': bool(status_row.get('paused')),
+            'policy_actor': status_row.get('policy_actor'),
+            'policy_reason': status_row.get('policy_reason'),
+            'policy_recorded_at': status_row.get('policy_recorded_at'),
+            'applying_count': int(status_row.get('applying_count') or 0),
+            'uncertain_count': total_count,
+            'max_display': lim,
+            'exceeds_limit': exceeds_limit,
+            'actions': displayed,
+            'state_digest': state_digest,
+        }
 
 
 def execute_mailbox_write_pause(
@@ -1510,32 +1600,19 @@ def execute_mailbox_write_pause(
     mailbox: str,
     command: str,
     actor: str,
-    expected_action_ids: list[int] | None = None,
 ) -> str:
-    """Pause or resume automatic IMAP writes for a mailbox via SECURITY DEFINER RPC."""
+    """Pause or cleanly resume (0 uncertain actions) automatic IMAP writes via hardened 8-arg RPC."""
     cmd = (command or '').strip().lower()
     if cmd not in WRITE_POLICY_COMMANDS:
         return 'invalid'
     if cmd == 'pause':
-        paused, reason, ack = True, 'portal_manual_pause', False
-        exp_ids = None
-    elif cmd == 'ack_resume':
-        paused, reason, ack = False, 'portal_ack_resumed', True
-        if not expected_action_ids:
-            return 'uncertain_set_changed'
-        exp_ids = sorted({int(x) for x in expected_action_ids if int(x) > 0})
-        if not exp_ids:
-            return 'uncertain_set_changed'
+        paused, reason = True, 'portal_manual_pause'
     else:
-        paused, reason, ack = False, 'portal_resumed', False
-        exp_ids = (
-            sorted({int(x) for x in expected_action_ids if int(x) > 0})
-            if expected_action_ids is not None else None
-        )
+        paused, reason = False, 'portal_resumed'
     with conn, conn.cursor() as cur:
         cur.execute(
-            'SELECT dokimasia.set_mailbox_write_pause(%s, %s, %s, %s, %s, %s::bigint[])',
-            (mailbox, paused, actor, reason, ack, exp_ids),
+            'SELECT dokimasia.set_mailbox_write_pause(%s, %s, %s, %s, false, NULL, NULL, NULL)',
+            (mailbox, paused, actor, reason),
         )
         row = cur.fetchone()
     payload = row[0] if row else None
@@ -1548,4 +1625,36 @@ def execute_mailbox_write_pause(
         if status in ('paused', 'resumed', 'busy'):
             return status
     return 'invalid'
+
+
+def execute_mailbox_recovery_ack(
+    conn,
+    *,
+    mailbox: str,
+    actor: str,
+    policy_id: int,
+    count: int,
+    state_digest: str,
+    reason: str = 'portal_ack_resumed',
+) -> str:
+    """Acknowledge a complete, digest-verified uncertain action set and resume writes atomically."""
+    if int(count) <= 0 or not state_digest or len(str(state_digest).strip()) != 64:
+        return 'uncertain_set_changed'
+    with conn, conn.cursor() as cur:
+        cur.execute(
+            'SELECT dokimasia.set_mailbox_write_pause(%s, false, %s, %s, true, %s, %s, %s)',
+            (mailbox, actor, reason, int(policy_id), int(count), str(state_digest).strip().lower()),
+        )
+        row = cur.fetchone()
+    payload = row[0] if row else None
+    if isinstance(payload, dict):
+        status = str(payload.get('status') or '')
+        if status == 'uncertain_pending':
+            return 'blocked_uncertain'
+        if status == 'uncertain_set_changed':
+            return 'uncertain_set_changed'
+        if status in ('resumed', 'busy'):
+            return status
+    return 'invalid'
+
 

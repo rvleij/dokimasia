@@ -338,6 +338,13 @@ def _host_alert_mailbox() -> str:
     return ""
 
 
+_ACTIVE_ALERT_MAILBOX: str = ""
+
+
+def _effective_alert_mailbox() -> str:
+    return _ACTIVE_ALERT_MAILBOX or _host_alert_mailbox()
+
+
 def pg_ingest_alert(dsn: str, text: str, schema: str = "dokimasia") -> None:
     """One kind='ingest' row into <schema>.alerts. Own connection: the run's writer
     may be dead or mid-rollback when this fires."""
@@ -345,10 +352,10 @@ def pg_ingest_alert(dsn: str, text: str, schema: str = "dokimasia") -> None:
     conn = psycopg2.connect(dsn, connect_timeout=10)
     try:
         with conn.cursor() as cur:
-            # Aggregate ingestion is a host alert; never create an ownerless alarm.
+            # Scope to single target mailbox when running per-mailbox under RLS.
             cur.execute(f"INSERT INTO {schema}.alerts(created_at, kind, text, mailbox) "
                         "VALUES (extract(epoch from now()), 'ingest', %s, %s)",
-                        (text, _host_alert_mailbox()))
+                        (text, _effective_alert_mailbox()))
         conn.commit()
     finally:
         conn.close()
@@ -392,9 +399,18 @@ def update_mailbox(args, mailbox: str, writer, thread_map: dict, pairs: set,
             with writer.db, writer.db.cursor() as cur:
                 cur.execute("SELECT to_regclass('relation_scope_v2') IS NOT NULL")
                 if cur.fetchone()[0]:
-                    cur.execute('SELECT sent_folder FROM relation_scope_v2 WHERE mailbox=%s AND collect', (mailbox,))
-                    scope = cur.fetchone()
-                    relation_sent = scope[0] if scope else None
+                    cur.execute('SELECT 1 FROM relation_scope_v2 WHERE mailbox=%s AND collect', (mailbox,))
+                    if cur.fetchone() is not None:
+                        cur.execute('SAVEPOINT _rel_scope_sent')
+                        try:
+                            cur.execute('SELECT sent_folder FROM relation_scope_v2 WHERE mailbox=%s AND collect', (mailbox,))
+                            scope = cur.fetchone()
+                            relation_sent = scope[0] if scope else None
+                        except Exception:
+                            cur.execute('ROLLBACK TO SAVEPOINT _rel_scope_sent')
+                            relation_sent = None
+                        finally:
+                            cur.execute('RELEASE SAVEPOINT _rel_scope_sent')
         folders = relationship_folders(src.list_folders_detailed())
         if relation_sent:
             with writer.db, writer.db.cursor() as cur:
@@ -583,15 +599,21 @@ def main(argv=None) -> int:
             text = ("[dokimasia ingest] FAIL " + " | ".join(causes)
                     + " — cursor not advanced past unwritten rows; next run retries")
             print(text, flush=True)
-            if args.no_lane_alert:
-                try:
-                    pg_ingest_alert(dsn, text, args.schema)
-                    print(f"alert written to {args.schema}.alerts", flush=True)
-                except Exception as exc:                 # noqa: BLE001
-                    print(f"alert to {args.schema}.alerts FAILED: {type(exc).__name__}",
-                          flush=True)
-            else:
-                write_alerts(dsn, text, schema=args.schema, lane_db=LANE_DB, quiet=quiet)
+            global _ACTIVE_ALERT_MAILBOX
+            _prev_alert_mb = _ACTIVE_ALERT_MAILBOX
+            _ACTIVE_ALERT_MAILBOX = names[0] if len(names) == 1 else ""
+            try:
+                if args.no_lane_alert:
+                    try:
+                        pg_ingest_alert(dsn, text, args.schema)
+                        print(f"alert written to {args.schema}.alerts", flush=True)
+                    except Exception as exc:                 # noqa: BLE001
+                        print(f"alert to {args.schema}.alerts FAILED: {type(exc).__name__}",
+                              flush=True)
+                else:
+                    write_alerts(dsn, text, schema=args.schema, lane_db=LANE_DB, quiet=quiet)
+            finally:
+                _ACTIVE_ALERT_MAILBOX = _prev_alert_mb
             return 1
         if quiet:
             if stats["new_msg"] or stats["copies"]:

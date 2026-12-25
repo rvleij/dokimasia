@@ -675,6 +675,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
     telemetry.event("enrich", "ok", (time.monotonic_ns() - enrich_start) // 1_000_000)
     sender_ask_novel = False
     provider_collision_allowed = False
+    provider_collision_soft_allowed = False
     def rule_signals(*, benign_shape=False, drop_review_shape=False, ask_novel=None):
         with telemetry.span("rules") as step:
             result = sigmod.rule_signals(msg, brands=cfg.brands.names, brand_domains=brand_sets,
@@ -703,7 +704,8 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                                   flood_buried_alert=flood_buried_alert,
                                   sender_ask_novel=sender_ask_novel if ask_novel is None else bool(ask_novel),
                                   composite_drift=composite_drift,
-                                  provider_collision_allowed=provider_collision_allowed)
+                                  provider_collision_allowed=provider_collision_allowed,
+                                  provider_collision_soft_allowed=provider_collision_soft_allowed)
             step.finish("ok", floor=result["floor"], hard=bool(result.get("hard")),
                         hits=len(result["hits"]), signals=result.get("signal_codes") or [],
                         tracker_decisions=result.get("tracker_decisions"),
@@ -864,19 +866,36 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         )
     )
     # Keep the initial hard comparison in the prompt. Re-evaluate only an
-    # isolated provider collision, never a separate warning or a payment risk.
+    # isolated provider collision for full suppression, or a reviewed provider
+    # collision with no other hard hits for soft-review routing to Stage 2.
     initial_codes = set(sig.get("signal_codes") or ())
+    collision_codes = {"lookalike_domain", "personal_domain_lookalike"}
+    other_hard_hits = [
+        h for h in (sig.get("hard_hits") or ())
+        if not (str(h).startswith("lijken-op-domein ") or str(h).startswith("lookalike van bekend contactdomein "))
+    ]
+    provider_model_ok = _provider_collision_allowed(
+        facts=facts, verdict=verdict, payment=payment, inspection=inspection,
+        body_info=body_info, body_limit=cfg.llm.max_body_chars,
+        links_truncated=(links_truncated or len(all_links) > len(links)),
+    )
     provider_collision_allowed = bool(
-        initial_codes and initial_codes <= {"lookalike_domain", "personal_domain_lookalike"}
+        initial_codes and initial_codes <= collision_codes
         and anomaly["floor"] == "safe" and not tactic_matches
-        and _provider_collision_allowed(
-            facts=facts, verdict=verdict, payment=payment, inspection=inspection,
-            body_info=body_info, body_limit=cfg.llm.max_body_chars,
-            links_truncated=(links_truncated or len(all_links) > len(links)),
+        and provider_model_ok
+    )
+    provider_collision_soft_allowed = bool(
+        provider_collision_allowed
+        or (
+            initial_codes & collision_codes
+            and not other_hard_hits
+            and anomaly["floor"] in ("safe", "review") and not tactic_matches
+            and provider_model_ok
         )
     )
     _need_post_verdict_sig = bool(
         provider_collision_allowed
+        or provider_collision_soft_allowed
         or (thread_pivot and (
             (thread_pivot.get("partial_cc_drop") and "thread_partial_cc_drop" not in (sig.get("signal_codes") or ()))
             or (thread_pivot.get("dormant_revival") and "thread_dormant_revival" not in (sig.get("signal_codes") or ()))
@@ -2569,6 +2588,12 @@ def run_forever(cfg: Config) -> int:
         )
         if started is not None:
             inv_stop, inv_wake, _inv_thread = started
+    maint_stop = None
+    if isinstance(store, Store):
+        from . import worker_jobs as _worker_jobs
+        maint_started = _worker_jobs.start_maintenance_worker(cfg, getattr(store, 'dsn', None))
+        if maint_started is not None:
+            maint_stop, _maint_thread = maint_started
     last_ok_log = (0.0, None, None)
     had_cycle_error = False
     last_ok_poll = 0.0
@@ -2743,6 +2768,8 @@ def run_forever(cfg: Config) -> int:
         behavior_stop.set()
     if inv_stop is not None:
         inv_stop.set()
+    if maint_stop is not None:
+        maint_stop.set()
     box.close()
     store.close()
     if baseline is not None:

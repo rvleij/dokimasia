@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dokimasia"
-version = "2026.12.19.2"
+version = "2026.12.20"
 description = "Self-hosted AI + deterministic IMAP email security reviewer with PostgreSQL + pgvector baselines"
 readme = "README.md"
 license = {text = "AGPL-3.0-or-later"}
@@ -60,6 +60,7 @@ dokimasia = [
     "schema.sql",
     "decision-confirm.js",
     "public_suffix_list.dat",
+    "rdap_bootstrap_dns.json",
     "brands/*.json",
     "packs/*.json",
 ]

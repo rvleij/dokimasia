@@ -104,14 +104,96 @@ def successful_poll(logs):
     return max(stamps) if stamps else None
 
 
-def probe(user, *, now=None, run=command):
+def _probe_from_admin_snapshot(canonical: str, *, now: float | None = None, pub_dir: Path | None = None) -> dict:
+    from . import admin_snapshots as _admin_snapshots
+
+    ts = time.time() if now is None else float(now)
+    snap, stale, stale_reason = _admin_snapshots.read_admin_snapshot(
+        "admin-logs-summary.json",
+        pub_dir=pub_dir,
+        now=ts,
+    )
+    if stale or not isinstance(snap, dict):
+        return {
+            'ok': False,
+            'reasons': ['admin_snapshot_stale'],
+            'admin_snapshot_reason': stale_reason or 'admin_snapshot_stale',
+            'poll_at': None,
+        }
+    row = (snap.get('mailboxes') or {}).get(canonical)
+    if not isinstance(row, dict):
+        return {'ok': False, 'reasons': ['probe_failed'], 'poll_at': None}
+    if row.get('error_type'):
+        return {'ok': False, 'reasons': ['probe_failed'], 'error_type': str(row['error_type']), 'poll_at': None}
+
+    reasons = []
+    running = bool(row.get('running'))
+    if not running:
+        reasons.append('container_stopped')
+    health = str(row.get('health') or 'none')
+    started_raw = str(row.get('started_at') or '')
+    if not started_raw:
+        return {'ok': False, 'reasons': ['probe_failed'], 'poll_at': None}
+    started_at = dt.datetime.fromisoformat(started_raw.replace('Z', '+00:00'))
+    if started_at.tzinfo is None:
+        return {'ok': False, 'reasons': ['probe_failed'], 'poll_at': None}
+    started = started_at.timestamp()
+    age = ts - started
+    if started <= 0 or age < 0:
+        return {'ok': False, 'reasons': ['probe_failed'], 'poll_at': None}
+    grace = bool(running and health in ('starting', 'healthy') and 0 <= age < STARTUP_LIMIT)
+    if health == 'none':
+        reasons.append('container_health_missing')
+    elif health == 'starting':
+        if not grace:
+            reasons.append('container_start_timeout')
+    elif health != 'healthy':
+        reasons.append('container_not_healthy')
+    poll = row.get('poll_at')
+    if poll is not None:
+        poll = float(poll)
+    if poll is not None and poll > ts + 5:
+        reasons.append('future_poll')
+    elif poll is None or poll < started:
+        if not grace:
+            reasons.append('missing_successful_poll')
+    elif ts - poll >= STALE and not grace:
+        reasons.append('stale_successful_poll')
+    return {
+        'ok': not reasons,
+        'reasons': reasons,
+        'poll_at': poll,
+        'container_id': str(row.get('container_id') or ''),
+        'health': health,
+        'startup_grace': grace,
+        'startup_age_s': round(age, 3),
+        'startup_limit_s': STARTUP_LIMIT,
+    }
+
+
+def probe(user, *, now=None, run=None, pub_dir=None):
     canonical = next((u for u in _active_users() if u == user), None)
     if canonical is None:
         raise ValueError('unknown mailbox')
+    use_snapshot = (
+        run is None
+        and (
+            pub_dir is not None
+            or bool(os.environ.get('DOKIMASIA_ADMIN_PUB_DIR', '').strip())
+            or not Path('/var/run/docker.sock').exists()
+        )
+    )
+    if use_snapshot:
+        try:
+            return _probe_from_admin_snapshot(canonical, now=now, pub_dir=pub_dir)
+        except Exception as exc:
+            return {'ok': False, 'reasons': ['probe_failed'], 'error_type': type(exc).__name__, 'poll_at': None}
+
+    runner = command if run is None else run
     live_now = now is None
     try:
         container = 'dokimasia-' + canonical
-        info = json.loads(run(['docker', 'inspect', container]))[0]
+        info = json.loads(runner(['docker', 'inspect', container]))[0]
         # Capture wall clock after docker inspect when live so a sibling starting
         # during inspect cannot look like a future StartedAt.
         now = time.time() if live_now else now
@@ -135,7 +217,7 @@ def probe(user, *, now=None, run=command):
                 reasons.append('container_start_timeout')
         elif health != 'healthy':
             reasons.append('container_not_healthy')
-        poll = successful_poll(run(['docker', 'logs', '--timestamps', '--tail', '300', container]))
+        poll = successful_poll(runner(['docker', 'logs', '--timestamps', '--tail', '300', container]))
         # Previous container-instance logs must never prove a restarted loop is live.
         # Only missing/stale polls get grace; unhealthy, future polls, stopped
         # containers and independent ledger/state failures remain loud.
@@ -180,13 +262,27 @@ def ledger_samples():
         conn.set_session(readonly=True)
         with conn.cursor() as cur:
             cur.execute('SET LOCAL statement_timeout=10000')
+            cur.execute("SELECT to_regclass('dokimasia.monitor_health_summary') IS NOT NULL")
+            has_summary_view = bool(cur.fetchone()[0])
             for user in _active_users():
                 mailbox = _address_for(user)
-                cur.execute('SELECT v FROM dokimasia.meta WHERE k=%s', ('last_uid:'+mailbox,))
-                row = cur.fetchone()
-                cur.execute('SELECT count(*),max(first_seen) FROM dokimasia.mail WHERE mailbox=%s', (mailbox,))
-                counts = cur.fetchone()
-                samples[mailbox] = {'cursor': row[0] if row else None, 'mail_stamp': list(counts)}
+                if has_summary_view:
+                    cur.execute(
+                        'SELECT last_uid, mail_count, latest_mail_seen '
+                        'FROM dokimasia.monitor_health_summary WHERE mailbox=%s',
+                        (mailbox,),
+                    )
+                    row = cur.fetchone()
+                    if row is not None:
+                        samples[mailbox] = {'cursor': row[0], 'mail_stamp': [int(row[1] or 0), row[2]]}
+                    else:
+                        samples[mailbox] = {'cursor': None, 'mail_stamp': [0, None]}
+                else:
+                    cur.execute('SELECT v FROM dokimasia.meta WHERE k=%s', ('last_uid:' + mailbox,))
+                    row = cur.fetchone()
+                    cur.execute('SELECT count(*),max(first_seen) FROM dokimasia.mail WHERE mailbox=%s', (mailbox,))
+                    counts = cur.fetchone()
+                    samples[mailbox] = {'cursor': row[0] if row else None, 'mail_stamp': list(counts)}
     return samples
 
 

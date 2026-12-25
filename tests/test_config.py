@@ -137,11 +137,11 @@ class BuildStoreTest(unittest.TestCase):
     def test_without_a_db_block_uses_resolved_dsn_or_raises_without_sqlite_fallback(self):
         from dokimasia import main
         cfg = self._cfg()
-        with mock.patch.object(main.baseline_mod, "resolve_dsn", return_value="postgresql://u:p@h/db"), \
+        with mock.patch.object(main.baseline_mod, "resolve_role_dsn", return_value="postgresql://u:p@h/db"), \
                 mock.patch.object(main, "Store") as pg:
             store = main.build_store(cfg)
         self.assertIs(store, pg.return_value)
         pg.assert_called_once_with("postgresql://u:p@h/db")
-        with mock.patch.object(main.baseline_mod, "resolve_dsn", return_value=None):
+        with mock.patch.object(main.baseline_mod, "resolve_role_dsn", return_value=None):
             with self.assertRaisesRegex(RuntimeError, "PostgreSQL DSN is required"):
                 main.build_store(cfg)

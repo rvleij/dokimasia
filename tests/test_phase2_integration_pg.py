@@ -206,9 +206,12 @@ class _RealProtocolBox(Box):
 
 class Phase2OpsAndSafetyUnitTests(unittest.TestCase):
     def test_ops_schedules_profile_backfill_job(self):
-        scheduled = ops.jobs()
-        self.assertIn("profile-backfill", scheduled)
-        cmd = scheduled["profile-backfill"]["command"]
+        from dokimasia import worker_jobs
+        scheduled_ops = ops.jobs()
+        self.assertNotIn("profile-backfill", scheduled_ops)
+        scheduled_worker = worker_jobs.maintenance_jobs("alice@example.test")
+        self.assertIn("profile-backfill", scheduled_worker)
+        cmd = scheduled_worker["profile-backfill"]["command"]
         self.assertTrue(any("backfill_conversation_profiles.py" in part for part in cmd))
         self.assertIn("--quiet", cmd)
 

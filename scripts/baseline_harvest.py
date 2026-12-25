@@ -852,7 +852,7 @@ class BaselineWriter:
     # with Robin's sharpened rule the policy has no conditional left: trash-never too, the
     # reply in Sent is the proof. Fase C builds on this view, not on the raw counters.
     VIEW_SQL = (
-        "CREATE OR REPLACE VIEW rel_effective AS "
+        "CREATE OR REPLACE VIEW rel_effective WITH (security_invoker = true) AS "
         "SELECT mailbox, addr, in_n, out_n, in_junk, in_trash, (out_n > 0) AS replied, "
         "last_seen FROM contact"
     )
@@ -1098,6 +1098,15 @@ class BaselineWriter:
                         "ELSE 'i' END")
             cur.execute("ALTER TABLE msg_copy ALTER COLUMN folder_class SET NOT NULL")
             cur.execute(self.VIEW_SQL)
+            # Standalone owner schemas lack the profile block FK. Leave the
+            # migrated cleanup view and its additional guard intact.
+            cur.execute("SELECT to_regclass(format('%I.%I', current_schema(), 'contact_harvest_cleanup'))")
+            if cur.fetchone()[0] is None:
+                cur.execute("""CREATE VIEW contact_harvest_cleanup AS
+                    SELECT mailbox, addr FROM contact
+                    WHERE kind_source = 'harvest' AND kind = 'onbekend'
+                      AND approved_by IS NULL AND approved_at IS NULL
+                      AND in_n = 0 AND out_n = 0 AND in_junk = 0 AND in_trash = 0""")
         run_schema_startup(self.db, apply)
 
     # --- reads ------------------------------------------------------------
@@ -1219,30 +1228,61 @@ class BaselineWriter:
         t_recip = self._t("msg_recip")
         try:
             with self.db.cursor() as cur:
-                self._extras.execute_batch(cur, f"INSERT INTO {t_msg}"
-                    "(mid,sent_at,from_addr,from_dom,to_hash,subj_key,thread,has_attach,is_list,"
-                    "size,direction,in_reply_to) VALUES"
-                    "(%(mid)s,%(sent_at)s,%(from_addr)s,%(from_dom)s,%(to_hash)s,%(subj_key)s,"
-                    "%(thread)s,%(has_attach)s,%(is_list)s,%(size)s,%(direction)s,"
-                    "%(in_reply_to)s) "
-                    "ON CONFLICT (mid) DO UPDATE SET sent_at=EXCLUDED.sent_at, "
-                    "from_addr=EXCLUDED.from_addr, from_dom=EXCLUDED.from_dom, "
-                    "to_hash=EXCLUDED.to_hash, subj_key=EXCLUDED.subj_key, "
-                    "thread=EXCLUDED.thread, has_attach=EXCLUDED.has_attach, "
-                    "is_list=EXCLUDED.is_list, size=EXCLUDED.size, "
-                    "direction=COALESCE(msg.direction, EXCLUDED.direction), "
-                    "in_reply_to=EXCLUDED.in_reply_to", msgs)
-                if copies:
-                    self._extras.execute_batch(cur, f"INSERT INTO {t_copy}"
-                        "(mailbox,folder,uidvalidity,uid,mid,folder_class,direction) "
-                        "VALUES(%s,%s,%s,%s,%s,%s,%s) "
-                        "ON CONFLICT (mailbox,folder,uidvalidity,uid) DO UPDATE SET "
-                        "mid=EXCLUDED.mid, folder_class=EXCLUDED.folder_class, "
-                        "direction=EXCLUDED.direction", copies)
-                if recips:
-                    self._extras.execute_batch(cur, f"INSERT INTO {t_recip}"
-                        "(mid, addr, kind) VALUES(%s,%s,%s) "
-                        "ON CONFLICT (mid, addr, kind) DO NOTHING", recips)
+                cur.execute(
+                    "SELECT to_regprocedure('dokimasia.upsert_mailbox_msg("
+                    "text,text,bigint,bigint,text,text,text,timestamptz,text,text,"
+                    "text,text,text,boolean,boolean,integer,text,boolean)') IS NOT NULL"
+                )
+                use_rls_rpc = bool(cur.fetchone()[0]) and self.schema == "dokimasia"
+                if use_rls_rpc and copies:
+                    msg_by_mid = {m["mid"]: m for m in msgs}
+                    rpc_rows = []
+                    for c_mb, c_folder, c_uv, c_uid, c_mid, c_fclass, c_dir in copies:
+                        m = msg_by_mid.get(c_mid) or {}
+                        rpc_rows.append((
+                            c_mb, c_folder, int(c_uv), int(c_uid), c_mid, c_fclass, c_dir,
+                            m.get("sent_at"), m.get("from_addr"), m.get("from_dom"),
+                            m.get("to_hash"), m.get("subj_key"), m.get("thread"),
+                            bool(m.get("has_attach", False)), bool(m.get("is_list", False)),
+                            m.get("size"), m.get("in_reply_to"), True,
+                        ))
+                    self._extras.execute_batch(
+                        cur,
+                        "SELECT dokimasia.upsert_mailbox_msg("
+                        "%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                        rpc_rows,
+                    )
+                    if recips:
+                        self._extras.execute_batch(
+                            cur,
+                            "SELECT dokimasia.upsert_mailbox_msg_recip(%s,%s,%s,%s)",
+                            [(mailbox, r_mid, r_addr, r_kind) for r_mid, r_addr, r_kind in recips],
+                        )
+                else:
+                    self._extras.execute_batch(cur, f"INSERT INTO {t_msg}"
+                        "(mid,sent_at,from_addr,from_dom,to_hash,subj_key,thread,has_attach,is_list,"
+                        "size,direction,in_reply_to) VALUES"
+                        "(%(mid)s,%(sent_at)s,%(from_addr)s,%(from_dom)s,%(to_hash)s,%(subj_key)s,"
+                        "%(thread)s,%(has_attach)s,%(is_list)s,%(size)s,%(direction)s,"
+                        "%(in_reply_to)s) "
+                        "ON CONFLICT (mid) DO UPDATE SET sent_at=EXCLUDED.sent_at, "
+                        "from_addr=EXCLUDED.from_addr, from_dom=EXCLUDED.from_dom, "
+                        "to_hash=EXCLUDED.to_hash, subj_key=EXCLUDED.subj_key, "
+                        "thread=EXCLUDED.thread, has_attach=EXCLUDED.has_attach, "
+                        "is_list=EXCLUDED.is_list, size=EXCLUDED.size, "
+                        "direction=COALESCE(msg.direction, EXCLUDED.direction), "
+                        "in_reply_to=EXCLUDED.in_reply_to", msgs)
+                    if copies:
+                        self._extras.execute_batch(cur, f"INSERT INTO {t_copy}"
+                            "(mailbox,folder,uidvalidity,uid,mid,folder_class,direction) "
+                            "VALUES(%s,%s,%s,%s,%s,%s,%s) "
+                            "ON CONFLICT (mailbox,folder,uidvalidity,uid) DO UPDATE SET "
+                            "mid=EXCLUDED.mid, folder_class=EXCLUDED.folder_class, "
+                            "direction=EXCLUDED.direction", copies)
+                    if recips:
+                        self._extras.execute_batch(cur, f"INSERT INTO {t_recip}"
+                            "(mid, addr, kind) VALUES(%s,%s,%s) "
+                            "ON CONFLICT (mid, addr, kind) DO NOTHING", recips)
                 if contacts:
                     rowset = [{**rec, "mailbox": mailbox} for rec in contacts.values()]
                     self._extras.execute_batch(cur, f"INSERT INTO {t_contact}"
@@ -1272,7 +1312,7 @@ class BaselineWriter:
             self.db.rollback()
             raise
 
-    def write_recip_batch(self, rows: list[tuple]) -> int:
+    def write_recip_batch(self, rows: list[tuple], *, mailbox: str | None = None) -> int:
         """Upsert (mid, addr, kind) recipient rows in ONE transaction; returns the actually
         inserted count (a replay of the same copies inserts nothing again)."""
         if not rows:
@@ -1280,6 +1320,21 @@ class BaselineWriter:
         t_recip = self._t("msg_recip")
         try:
             with self.db.cursor() as cur:
+                if mailbox and self.schema == "dokimasia":
+                    cur.execute(
+                        "SELECT to_regprocedure('dokimasia.upsert_mailbox_msg_recip(text,text,text,text)') IS NOT NULL"
+                    )
+                    if cur.fetchone()[0]:
+                        inserted = 0
+                        for r_mid, r_addr, r_kind in rows:
+                            cur.execute(
+                                "SELECT dokimasia.upsert_mailbox_msg_recip(%s,%s,%s,%s)",
+                                (mailbox, r_mid, r_addr, r_kind),
+                            )
+                            if cur.fetchone()[0]:
+                                inserted += 1
+                        self.db.commit()
+                        return inserted
                 cur.execute(f"SELECT count(*) FROM {t_recip}")
                 before = int(cur.fetchone()[0])
                 self._extras.execute_batch(
@@ -1294,13 +1349,15 @@ class BaselineWriter:
         return inserted
 
     def recompute_dom(self) -> int:
-        """dom counters derive from msg wholesale, so any re-run stays exactly idempotent."""
+        """dom counters derive from msg; monotonic under isolated mailbox RLS."""
         with self.db.cursor() as cur:
             cur.execute(f"INSERT INTO {self._t('dom')}(dom, first_seen, last_seen, n) "
                         f"SELECT from_dom, min(sent_at), max(sent_at), count(*) "
                         f"FROM {self._t('msg')} WHERE from_dom <> '' GROUP BY from_dom "
-                        "ON CONFLICT (dom) DO UPDATE SET first_seen=EXCLUDED.first_seen, "
-                        "last_seen=EXCLUDED.last_seen, n=EXCLUDED.n")
+                        "ON CONFLICT (dom) DO UPDATE SET "
+                        "first_seen=LEAST(dom.first_seen, EXCLUDED.first_seen), "
+                        "last_seen=GREATEST(dom.last_seen, EXCLUDED.last_seen), "
+                        "n=GREATEST(dom.n, EXCLUDED.n)")
             cur.execute(f"SELECT count(*) FROM {self._t('dom')}")
             n = int(cur.fetchone()[0])
         self.db.commit()

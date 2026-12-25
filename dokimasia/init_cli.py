@@ -232,6 +232,7 @@ def _render_env(
     worker_pg_password: str = "",
     ops_pg_password: str = "",
     monitor_pg_password: str = "",
+    backup_pg_password: str = "",
     card_secret: str,
     portal_session_secret: str = "",
     portal_pw_hash: str,
@@ -241,13 +242,19 @@ def _render_env(
     resolved_worker_pw = worker_pg_password or secrets.token_hex(24)
     resolved_ops_pw = ops_pg_password or secrets.token_hex(24)
     resolved_monitor_pw = monitor_pg_password or secrets.token_hex(24)
+    resolved_backup_pw = backup_pg_password or secrets.token_hex(24)
     resolved_portal_secret = portal_session_secret or secrets.token_hex(32)
+    egress_worker_tok = secrets.token_hex(24)
+    egress_ops_tok = secrets.token_hex(24)
+    egress_watchdog_tok = secrets.token_hex(24)
+    egress_admin_tok = secrets.token_hex(24)
     for field_name, val in (
         ("pg_password", pg_password),
         ("cards_pg_password", cards_pg_password),
         ("worker_pg_password", resolved_worker_pw),
         ("ops_pg_password", resolved_ops_pw),
         ("monitor_pg_password", resolved_monitor_pw),
+        ("backup_pg_password", resolved_backup_pw),
         ("card_secret", card_secret),
         ("portal_session_secret", resolved_portal_secret),
         ("portal_pw_hash", portal_pw_hash),
@@ -272,7 +279,14 @@ def _render_env(
         "# Least-privilege runtime PostgreSQL roles (non-owner DML / read-only)\n"
         f"DOKIMASIA_WORKER_PGPASSWORD={resolved_worker_pw}\n"
         f"DOKIMASIA_OPS_PGPASSWORD={resolved_ops_pw}\n"
-        f"DOKIMASIA_MONITOR_PGPASSWORD={resolved_monitor_pw}\n\n"
+        f"DOKIMASIA_MONITOR_PGPASSWORD={resolved_monitor_pw}\n"
+        "# Isolated read-all BYPASSRLS backup role (one-shot backup job only)\n"
+        f"DOKIMASIA_BACKUP_PGPASSWORD={resolved_backup_pw}\n\n"
+        "# Per-role egress-proxy authentication nonces (zero mail/LLM/DB secrets in proxy)\n"
+        f"DOKIMASIA_EGRESS_TOKEN_WORKER={egress_worker_tok}\n"
+        f"DOKIMASIA_EGRESS_TOKEN_OPS={egress_ops_tok}\n"
+        f"DOKIMASIA_EGRESS_TOKEN_WATCHDOG={egress_watchdog_tok}\n"
+        f"DOKIMASIA_EGRESS_TOKEN_ADMIN={egress_admin_tok}\n\n"
         "# Action-card HMAC signing secret (shared by worker and portal for signed card links)\n"
         f"DOKIMASIA_CARD_SECRET={card_secret}\n\n"
         "# Dedicated Portal session & CSRF HMAC secret (portal-only; never shared with workers)\n"

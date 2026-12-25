@@ -79,7 +79,8 @@ services:
       PGPORT: "5432"
       PGDATABASE: ${PGDATABASE:-dokimasia}
       PGUSER: ${PGUSER:-dokimasia}
-      DOKIMASIA_MIGRATE_COMMIT: ${DOKIMASIA_IMAGE_TAG:-v2026.12.19.2}
+      DOKIMASIA_COMPOSE_SCHEMA: "2"
+      DOKIMASIA_MIGRATE_COMMIT: ${DOKIMASIA_IMAGE_TAG:-v2026.12.20}
     entrypoint: ["python", "-m", "dokimasia.migrate"]
     networks:
       - db_worker_net
@@ -90,6 +91,7 @@ services:
       - dokimasia_worker_state:/state
       - dokimasia_ops_state:/state-ops
       - dokimasia_watchdog_state:/state-watchdog
+      - dokimasia_admin_pub:/admin-pub
     depends_on:
       postgres:
         condition: service_healthy
@@ -98,6 +100,7 @@ services:
       - /tmp:rw,noexec,nosuid,nodev,size=64m
     security_opt:
       - no-new-privileges:true
+      - seccomp=${DOKIMASIA_APP_SECCOMP:-./deploy/seccomp-app.json}
     cap_drop:
       - ALL
     pids_limit: 64
@@ -106,6 +109,49 @@ services:
     ulimits:
       core: 0
     restart: "no"
+
+  # Default-on two-path constrained egress proxy & bounded local DNS forwarder:
+  # sole outbound hop bridging internal `egress_net` <-> `worker_egress`.
+  # Holds ZERO mail, LLM, DB, portal, or notification secrets.
+  egress-proxy:
+    image: ${DOKIMASIA_IMAGE:-ghcr.io/rvleij/dokimasia:${DOKIMASIA_IMAGE_TAG:-latest}}
+    env_file:
+      - ./deploy/env/egress-proxy
+    environment:
+      DOKIMASIA_EGRESS_ALLOWLIST: /config/.egress-allowlist.json
+      DOKIMASIA_EGRESS_DNS_PORT: ${DOKIMASIA_EGRESS_DNS_PORT:-5353}
+      DOKIMASIA_EGRESS_REQUIRE_AUTH: ${DOKIMASIA_EGRESS_REQUIRE_AUTH:-1}
+    entrypoint: ["python", "-m", "dokimasia.egress_proxy"]
+    networks:
+      - egress_net
+      - worker_egress
+    volumes:
+      - ${DOKIMASIA_CONFIG_DIR:-./config}/.egress-allowlist.json:/config/.egress-allowlist.json:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:3128/healthz',timeout=5).read()"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=${DOKIMASIA_APP_SECCOMP:-./deploy/seccomp-app.json}
+    cap_drop:
+      - ALL
+    pids_limit: 128
+    mem_limit: 256m
+    memswap_limit: 256m
+    ulimits:
+      core: 0
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    restart: unless-stopped
 
   dokimasia:
     image: ${DOKIMASIA_IMAGE:-ghcr.io/rvleij/dokimasia:${DOKIMASIA_IMAGE_TAG:-latest}}
@@ -118,18 +164,26 @@ services:
       DOKIMASIA_INSTANCE_CONFIG: /config/instance.toml
       DOKIMASIA_STATE_DIR: /state
       DOKIMASIA_ATTACHMENT_EXTRACTION: ${DOKIMASIA_ATTACHMENT_EXTRACTION:-0}
-      PGHOST: postgres
-      PGPORT: "5432"
-      PGDATABASE: ${PGDATABASE:-dokimasia}
-      PGUSER: ${PGUSER:-dokimasia}
-    # Direct Python exec (no shell password interpolation; runner + baseline URL-quote PG* when DOKIMASIA_DSN is unset).
+      DOKIMASIA_WORKER_PGHOST: postgres
+      DOKIMASIA_WORKER_PGPORT: "5432"
+      DOKIMASIA_WORKER_PGDATABASE: ${PGDATABASE:-dokimasia}
+      DOKIMASIA_WORKER_PGUSER: dokimasia_worker
+      HTTP_PROXY: http://worker:${DOKIMASIA_EGRESS_TOKEN_WORKER:-}@egress-proxy:3128
+      HTTPS_PROXY: http://worker:${DOKIMASIA_EGRESS_TOKEN_WORKER:-}@egress-proxy:3128
+      NO_PROXY: postgres,egress-proxy,localhost,127.0.0.1
+      DOKIMASIA_IMAP_PROXY: http://worker:${DOKIMASIA_EGRESS_TOKEN_WORKER:-}@egress-proxy:3128
+      DOKIMASIA_EGRESS_FETCH_URL: http://egress-proxy:3128/fetch/public-get
+      DOKIMASIA_EGRESS_FETCH_TOKEN: ${DOKIMASIA_EGRESS_TOKEN_WORKER:-}
+      DOKIMASIA_DNS_SERVERS: egress-proxy:${DOKIMASIA_EGRESS_DNS_PORT:-5353}
+    # Direct Python exec (no shell password interpolation; runner resolves least-privilege worker DSN).
     entrypoint: ["python", "-m", "dokimasia.runner"]
     command: ["--instance", "/config/instance.toml"]
     networks:
       - db_worker_net
-      - worker_egress
+      - egress_net
     volumes:
-      - ${DOKIMASIA_CONFIG_DIR:-./config}:/config:ro
+      - ${DOKIMASIA_CONFIG_DIR:-./config}/instance.toml:/config/instance.toml:ro
+      - ${DOKIMASIA_CONFIG_DIR:-./config}/mailboxes:/config/mailboxes:ro
       - type: volume
         source: dokimasia_worker_state
         target: /state
@@ -141,11 +195,14 @@ services:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
+      egress-proxy:
+        condition: service_healthy
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=64m
     security_opt:
       - no-new-privileges:true
+      - seccomp=${DOKIMASIA_APP_SECCOMP:-./deploy/seccomp-app.json}
     cap_drop:
       - ALL
     pids_limit: 128
@@ -172,16 +229,20 @@ services:
       DOKIMASIA_OPS_STATE: /state-ops
       DOKIMASIA_WATCH_RUN: /state-ops/deploy
       DOKIMASIA_STATE_DIR: /state
-      PGHOST: postgres
-      PGPORT: "5432"
-      PGDATABASE: ${PGDATABASE:-dokimasia}
-      PGUSER: ${PGUSER:-dokimasia}
+      DOKIMASIA_ADMIN_PUB_DIR: /admin-pub
+      DOKIMASIA_OPS_PGHOST: postgres
+      DOKIMASIA_OPS_PGPORT: "5432"
+      DOKIMASIA_OPS_PGDATABASE: ${PGDATABASE:-dokimasia}
+      DOKIMASIA_OPS_PGUSER: dokimasia_ops
+      HTTP_PROXY: http://ops:${DOKIMASIA_EGRESS_TOKEN_OPS:-}@egress-proxy:3129
+      HTTPS_PROXY: http://ops:${DOKIMASIA_EGRESS_TOKEN_OPS:-}@egress-proxy:3129
+      NO_PROXY: postgres,egress-proxy,localhost,127.0.0.1
     entrypoint: ["python", "-m", "dokimasia.ops"]
     networks:
       - db_worker_net
-      - worker_egress
+      - egress_net
     volumes:
-      - ${DOKIMASIA_CONFIG_DIR:-./config}:/config:ro
+      - ${DOKIMASIA_CONFIG_DIR:-./config}/instance.toml:/config/instance.toml:ro
       - type: volume
         source: dokimasia_worker_state
         target: /state
@@ -193,11 +254,19 @@ services:
         target: /state-ops
         volume:
           nocopy: true
+      - type: volume
+        source: dokimasia_admin_pub
+        target: /admin-pub
+        read_only: true
+        volume:
+          nocopy: true
     depends_on:
       postgres:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
+      egress-proxy:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "python", "-m", "dokimasia.ops", "--healthcheck"]
       interval: 30s
@@ -210,6 +279,7 @@ services:
       - /tmp:rw,noexec,nosuid,nodev,size=64m
     security_opt:
       - no-new-privileges:true
+      - seccomp=${DOKIMASIA_APP_SECCOMP:-./deploy/seccomp-app.json}
     cap_drop:
       - ALL
     pids_limit: 128
@@ -238,6 +308,7 @@ services:
       DOKIMASIA_STATE_DIR: /state
       DOKIMASIA_OPS_STATE: /state-ops
       DOKIMASIA_WATCHDOG_STATE: /state-watchdog
+      DOKIMASIA_ADMIN_PUB_DIR: /admin-pub
       DOKIMASIA_CARDS_PGHOST: postgres
       DOKIMASIA_CARDS_PGPORT: "5432"
       DOKIMASIA_CARDS_PGDATABASE: ${PGDATABASE:-dokimasia}
@@ -255,7 +326,7 @@ services:
       - status_net
       - portal_ingress
     volumes:
-      - ${DOKIMASIA_CONFIG_DIR:-./config}:/config:ro
+      - ${DOKIMASIA_CONFIG_DIR:-./config}/instance.toml:/config/instance.toml:ro
       - type: volume
         source: dokimasia_worker_state
         target: /state
@@ -274,6 +345,12 @@ services:
         read_only: true
         volume:
           nocopy: true
+      - type: volume
+        source: dokimasia_admin_pub
+        target: /admin-pub
+        read_only: true
+        volume:
+          nocopy: true
     depends_on:
       postgres:
         condition: service_healthy
@@ -289,6 +366,7 @@ services:
       - /tmp:rw,noexec,nosuid,nodev,size=64m
     security_opt:
       - no-new-privileges:true
+      - seccomp=${DOKIMASIA_APP_SECCOMP:-./deploy/seccomp-app.json}
     cap_drop:
       - ALL
     pids_limit: 64
@@ -345,11 +423,74 @@ services:
   # -------------------------------------------------------------------------
   # Optional operator monitoring & attestation (--profile operator)
   # -------------------------------------------------------------------------
-  watchdog:
+  admin:
     profiles: ["operator"]
+    # Unified Compose-managed administrator: sole container holding `/var/run/docker.sock`
+    # (host-root equivalent), ZERO mail/LLM/DB/portal/notify secrets.
+    # Under `--profile operator` alone, `DOKIMASIA_ADMIN_APPLY_OVERLAY=0` keeps updates
+    # strictly disabled (read-only snapshots only). Layering `deploy/compose.auto-update.yaml`
+    # resets `profiles` and sets `DOKIMASIA_ADMIN_APPLY_OVERLAY=1`.
     image: ${DOKIMASIA_OPERATOR_IMAGE:-ghcr.io/rvleij/dokimasia-attested:${DOKIMASIA_IMAGE_TAG:-latest}}
     group_add:
       - "${DOCKER_GID:-989}"
+    environment:
+      DOKIMASIA_ADMIN_APPLY_OVERLAY: "0"
+      DOKIMASIA_COMPOSE_SCHEMA: "2"
+      DOKIMASIA_INSTANCE_CONFIG: /config/instance.toml
+      DOKIMASIA_ADMIN_PRIVATE_DIR: /admin-private
+      DOKIMASIA_ADMIN_PUB_DIR: /admin-pub
+      DOKIMASIA_ADMIN_BACKUPS_DIR: /admin-backups
+      HTTP_PROXY: http://admin:${DOKIMASIA_EGRESS_TOKEN_ADMIN:-}@egress-proxy:3131
+      HTTPS_PROXY: http://admin:${DOKIMASIA_EGRESS_TOKEN_ADMIN:-}@egress-proxy:3131
+      NO_PROXY: postgres,egress-proxy,localhost,127.0.0.1
+      TZ: ${TZ:-UTC}
+    networks:
+      - egress_net
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - dokimasia_admin_private:/admin-private
+      - type: volume
+        source: dokimasia_admin_pub
+        target: /admin-pub
+        volume:
+          nocopy: true
+      - dokimasia_admin_backups:/admin-backups
+      - ${DOKIMASIA_CONFIG_DIR:-./config}/instance.toml:/config/instance.toml:ro
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      egress-proxy:
+        condition: service_healthy
+    entrypoint: ["python", "-m", "dokimasia.admin_controller"]
+    healthcheck:
+      test: ["CMD", "python", "-m", "dokimasia.admin_controller", "--healthcheck"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 45s
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=${DOKIMASIA_APP_SECCOMP:-./deploy/seccomp-app.json}
+    cap_drop:
+      - ALL
+    pids_limit: 128
+    mem_limit: 512m
+    memswap_limit: 512m
+    ulimits:
+      core: 0
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    restart: unless-stopped
+
+  watchdog:
+    profiles: ["operator"]
+    image: ${DOKIMASIA_OPERATOR_IMAGE:-ghcr.io/rvleij/dokimasia-attested:${DOKIMASIA_IMAGE_TAG:-latest}}
     env_file:
       - ./deploy/env/watchdog
       - path: ${DOKIMASIA_CONFIG_DIR:-./config}/.service-env/watchdog
@@ -359,16 +500,19 @@ services:
       DOKIMASIA_WATCHDOG_STATE: /state-watchdog
       DOKIMASIA_OPS_STATE: /state-ops
       DOKIMASIA_STATE_DIR: /state
+      DOKIMASIA_ADMIN_PUB_DIR: /admin-pub
       DOKIMASIA_MONITOR_PGHOST: postgres
       DOKIMASIA_MONITOR_PGPORT: "5432"
       DOKIMASIA_MONITOR_PGDATABASE: ${PGDATABASE:-dokimasia}
+      DOKIMASIA_MONITOR_PGUSER: dokimasia_monitor
+      HTTP_PROXY: http://watchdog:${DOKIMASIA_EGRESS_TOKEN_WATCHDOG:-}@egress-proxy:3130
+      HTTPS_PROXY: http://watchdog:${DOKIMASIA_EGRESS_TOKEN_WATCHDOG:-}@egress-proxy:3130
+      NO_PROXY: postgres,egress-proxy,localhost,127.0.0.1
     networks:
       - db_worker_net
-      - worker_egress
+      - egress_net
     volumes:
-      # Docker socket is root-equivalent even when mounted :ro; opt-in only.
-      - /var/run/docker.sock:/var/run/docker.sock:ro
-      - ${DOKIMASIA_CONFIG_DIR:-./config}:/config:ro
+      - ${DOKIMASIA_CONFIG_DIR:-./config}/instance.toml:/config/instance.toml:ro
       - type: volume
         source: dokimasia_worker_state
         target: /state
@@ -386,11 +530,19 @@ services:
         target: /state-watchdog
         volume:
           nocopy: true
+      - type: volume
+        source: dokimasia_admin_pub
+        target: /admin-pub
+        read_only: true
+        volume:
+          nocopy: true
     depends_on:
       postgres:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
+      egress-proxy:
+        condition: service_healthy
     entrypoint: ["python", "-m", "dokimasia.watchdog"]
     healthcheck:
       test: ["CMD", "python", "-m", "dokimasia.watchdog", "--healthcheck"]
@@ -403,6 +555,7 @@ services:
       - /tmp:rw,noexec,nosuid,nodev,size=64m
     security_opt:
       - no-new-privileges:true
+      - seccomp=${DOKIMASIA_APP_SECCOMP:-./deploy/seccomp-app.json}
     cap_drop:
       - ALL
     pids_limit: 128
@@ -420,8 +573,6 @@ services:
   status:
     profiles: ["operator"]
     image: ${DOKIMASIA_OPERATOR_IMAGE:-ghcr.io/rvleij/dokimasia-attested:${DOKIMASIA_IMAGE_TAG:-latest}}
-    group_add:
-      - "${DOCKER_GID:-989}"
     env_file:
       - ./deploy/env/status
     environment:
@@ -429,6 +580,7 @@ services:
       DOKIMASIA_WATCHDOG_STATE: /state-watchdog
       DOKIMASIA_OPS_STATE: /state-ops
       DOKIMASIA_STATE_DIR: /state
+      DOKIMASIA_ADMIN_PUB_DIR: /admin-pub
       # Always listen on container port 8794 even when host port DOKIMASIA_STATUS_PORT is customized.
       DOKIMASIA_STATUS_PORT: "8794"
     ports:
@@ -436,8 +588,7 @@ services:
     networks:
       - status_net
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
-      - ${DOKIMASIA_CONFIG_DIR:-./config}:/config:ro
+      - ${DOKIMASIA_CONFIG_DIR:-./config}/instance.toml:/config/instance.toml:ro
       - type: volume
         source: dokimasia_worker_state
         target: /state
@@ -456,6 +607,12 @@ services:
         read_only: true
         volume:
           nocopy: true
+      - type: volume
+        source: dokimasia_admin_pub
+        target: /admin-pub
+        read_only: true
+        volume:
+          nocopy: true
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -470,6 +627,7 @@ services:
       - /tmp:rw,noexec,nosuid,nodev,size=64m
     security_opt:
       - no-new-privileges:true
+      - seccomp=${DOKIMASIA_APP_SECCOMP:-./deploy/seccomp-app.json}
     cap_drop:
       - ALL
     pids_limit: 128
@@ -496,7 +654,10 @@ networks:
     internal: true
   # Dedicated bridge for portal published port (compatible with remote Traefik/proxies).
   portal_ingress:
-  # Outbound IMAP/LLM/intel/notification egress for worker, ops, and watchdog.
+  # Internal egress plane: workers, ops, watchdog, and admin reach ONLY egress-proxy.
+  egress_net:
+    internal: true
+  # Outbound network attached ONLY to egress-proxy (sole hop to internet / configured LAN endpoints).
   worker_egress:
 
 volumes:
@@ -504,6 +665,9 @@ volumes:
   dokimasia_worker_state:
   dokimasia_ops_state:
   dokimasia_watchdog_state:
+  dokimasia_admin_private:
+  dokimasia_admin_pub:
+  dokimasia_admin_backups:
   attachment-channel:
     driver: local
     driver_opts:
