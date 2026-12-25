@@ -354,6 +354,7 @@ STRINGS = {
         "active_content": "Active content detected",
         "external_resource": "External resource detected",
         "extractor_unavailable": "Extractor unavailable",
+        "busy": "Extractor busy",
         "budget_exceeded": "Attachment budget exceeded",
         "disabled": "Disabled",
         "attachment_count_limit": "Attachment count limit reached",

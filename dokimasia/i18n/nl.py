@@ -354,6 +354,7 @@ STRINGS = {
         "active_content": "Actieve inhoud gedetecteerd",
         "external_resource": "Externe bron gedetecteerd",
         "extractor_unavailable": "Bijlage-extractor niet beschikbaar",
+        "busy": "Bijlage-extractor bezet",
         "budget_exceeded": "Bijlagelimiet overschreden",
         "disabled": "Uitgeschakeld",
         "attachment_count_limit": "Maximumaantal bijlagen bereikt",

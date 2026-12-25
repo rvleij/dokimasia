@@ -354,6 +354,7 @@ STRINGS = {
         "active_content": "Aktive Inhalte erkannt",
         "external_resource": "Externe Ressource erkannt",
         "extractor_unavailable": "Anhangsextraktion nicht verfügbar",
+        "busy": "Anhangsextraktion ausgelastet",
         "budget_exceeded": "Anhangsbudget überschritten",
         "disabled": "Deaktiviert",
         "attachment_count_limit": "Maximale Anhangsanzahl erreicht",
