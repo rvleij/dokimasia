@@ -12,13 +12,14 @@ import time
 import unittest
 from unittest.mock import patch
 
+from dokimasia import analysis_schema, auto_update, pipeline_metrics
 from dokimasia import attachment_channel as channel
 from dokimasia import attachment_server as server
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def _start_test_extractor_server(sock_path: str, fake_sandboxed):
+def _start_test_extractor_server(sock_path: str, fake_sandboxed, *, peer_pid: int = 0):
     """Run real `attachment_server.serve()` on a stoppable Unix socket for deterministic tests."""
     stop_event = threading.Event()
     ready_event = threading.Event()
@@ -68,7 +69,7 @@ def _start_test_extractor_server(sock_path: str, fake_sandboxed):
 
     ctx_env = patch.dict(os.environ, {"DOKIMASIA_EXTRACTOR_SOCKET": sock_path})
     ctx_sock = patch.object(server, "socket", _ServerSocketMod)
-    ctx_cred = patch.object(server.struct, "unpack", return_value=(1234, 10001, 10001))
+    ctx_cred = patch.object(server.struct, "unpack", return_value=(peer_pid, 10001, 10001))
     ctx_ext = patch.object(server, "extract_sandboxed", side_effect=fake_sandboxed)
     ctx_env.start()
     ctx_sock.start()
@@ -115,7 +116,7 @@ class ExtractorFairnessAndSeccompTests(unittest.TestCase):
                     with guard:
                         state["active"] -= 1
 
-            cleanup = _start_test_extractor_server(sock_path, fake_sandboxed)
+            cleanup = _start_test_extractor_server(sock_path, fake_sandboxed, peer_pid=0)
             self.addCleanup(cleanup)
 
             results: dict[str, dict] = {}
@@ -181,7 +182,7 @@ class ExtractorFairnessAndSeccompTests(unittest.TestCase):
                     with guard:
                         state["active"] -= 1
 
-            cleanup = _start_test_extractor_server(sock_path, fake_sandboxed)
+            cleanup = _start_test_extractor_server(sock_path, fake_sandboxed, peer_pid=0)
             self.addCleanup(cleanup)
 
             alpha_results: list[dict] = [{} for _ in range(20)]
@@ -229,6 +230,45 @@ class ExtractorFairnessAndSeccompTests(unittest.TestCase):
             self.assertEqual(exec_order[1], "beta-1")
             self.assertEqual(state["max_active"], 1)
 
+    def test_same_pid_spoof_cannot_bypass_per_mailbox_cap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sock_path = os.path.join(tmp, "ext.sock")
+            first_started = threading.Event()
+            release_work = threading.Event()
+
+            def fake_sandboxed(kind, data, *, timeout=None, diagnostics=None):
+                first_started.set()
+                release_work.wait(timeout=2.0)
+                return {"status": "ok", "text": "ok"}
+
+            # Simulate shared PID namespace where a single local PID tries spoofing 3 distinct ;mb= tags
+            cleanup = _start_test_extractor_server(sock_path, fake_sandboxed, peer_pid=4242)
+            self.addCleanup(cleanup)
+
+            res: dict[str, dict] = {}
+            t1 = threading.Thread(
+                target=lambda: res.__setitem__("1", channel.extract_external("pdf", b"a", mailbox="spoof-1")),
+                daemon=True,
+            )
+            t1.start()
+            self.assertTrue(first_started.wait(timeout=2.0))
+            t2 = threading.Thread(
+                target=lambda: res.__setitem__("2", channel.extract_external("pdf", b"b", mailbox="spoof-2")),
+                daemon=True,
+            )
+            t2.start()
+            time.sleep(0.1)
+
+            # 3rd concurrent request from the SAME peer PID must fast-fail with 'busy' despite distinct ;mb= tag!
+            r3 = channel.extract_external("pdf", b"c", mailbox="spoof-3")
+            self.assertEqual(r3, {"status": "busy"})
+
+            release_work.set()
+            t1.join(timeout=3.0)
+            t2.join(timeout=3.0)
+            self.assertEqual(res.get("1", {}).get("status"), "ok")
+            self.assertEqual(res.get("2", {}).get("status"), "ok")
+
     def test_header_parsing_rejects_malformed_mailbox_tags_and_client_falls_back(self):
         self.assertEqual(server._parse_frame_header(b"pdf;mb=primary", True), (b"pdf", False, "primary"))
         self.assertEqual(server._parse_frame_header(b"PDF;mb=mb_1.prod", True), (b"pdf", True, "mb_1.prod"))
@@ -250,6 +290,20 @@ class ExtractorFairnessAndSeccompTests(unittest.TestCase):
         self.assertEqual(res, {"status": "ok", "text": "hi"})
         sent_frames = [call.args[1] for call in m_send.call_args_list]
         self.assertEqual(sent_frames, [b"pdf;mb=primary\ndata", b"pdf\ndata"])
+
+        # Verify fallback to DOKIMASIA_USER when DOKIMASIA_MAILBOX_LABEL is unset (default compose.yaml runner)
+        with patch.dict(os.environ, {"DOKIMASIA_MAILBOX_LABEL": "", "DOKIMASIA_USER": "work"}, clear=False), \
+             patch.object(channel, "socket"), \
+             patch.object(channel, "send") as m_send2, \
+             patch.object(channel, "receive", return_value=b'{"status":"ok","text":"hi"}'):
+            res2 = channel.extract_external("pdf", b"data")
+        self.assertEqual(res2, {"status": "ok", "text": "hi"})
+        self.assertEqual(m_send2.call_args_list[0].args[1], b"pdf;mb=work\ndata")
+
+        # Verify telemetry enum and updater env propagation
+        self.assertIn("busy", analysis_schema.OUTCOMES)
+        self.assertIn("busy", pipeline_metrics.ENUMS["att_statuses"])
+        self.assertIn("DOKIMASIA_APP_SECCOMP", auto_update.NON_SECRET_UPDATER_ENV)
 
     def test_seccomp_app_profile_multiarch_and_forbidden_syscalls(self):
         profile_path = ROOT / "deploy/seccomp-app.json"
@@ -302,7 +356,7 @@ class ExtractorFairnessAndSeccompTests(unittest.TestCase):
         self.assertTrue(has_arm64_syscalls)
         self.assertEqual(socket_families, {1, 2, 10, 16})
 
-        # Strictly forbidden high-risk syscalls
+        # Strictly forbidden high-risk syscalls (including socketcall/memfd/execveat)
         forbidden = (
             "ptrace", "process_vm_readv", "process_vm_writev",
             "mount", "umount2", "bpf", "kexec_load", "kexec_file_load",
@@ -311,6 +365,7 @@ class ExtractorFairnessAndSeccompTests(unittest.TestCase):
             "setns", "unshare", "pivot_root", "chroot", "reboot",
             "swapon", "swapoff", "io_uring_setup", "io_uring_enter", "io_uring_register",
             "open_by_handle_at", "name_to_handle_at", "modify_ldt", "syslog", "kcmp",
+            "socketcall", "memfd_create", "memfd_secret", "execveat",
         )
         for bad in forbidden:
             self.assertNotIn(bad, allowed_names, f"forbidden syscall allowed in seccomp-app.json: {bad}")

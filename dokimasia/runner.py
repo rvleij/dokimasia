@@ -385,6 +385,7 @@ class Runner:
         for key in self._private_names - self._mailbox_names[label]:
             env.pop(key, None)
         env["DOKIMASIA_USER"] = label
+        env["DOKIMASIA_MAILBOX_LABEL"] = label
         if self.instance_path is not None:
             env[_instance.INSTANCE_CONFIG_ENV] = str(self.instance_path)
         resolved = service_env.resolve_role_dsn_from_env("worker", env, include_fallback=False)

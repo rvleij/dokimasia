@@ -14,7 +14,7 @@ ENUMS = {
     "att_statuses": frozenset({
         "ok", "no_text", "active_content", "external_resource", "limit", "encrypted", "invalid",
         "unsupported", "invalid_output", "timeout", "sandbox_failed", "sandbox_unavailable",
-        "invalid_request", "extractor_unavailable", "budget_exceeded", "disabled",
+        "invalid_request", "extractor_unavailable", "busy", "budget_exceeded", "disabled",
         "attachment_count_limit", "image_count_limit", "ocr_timeout",
     }),
     "blocker": review_metrics.ENUMS["blocked_reason"] | frozenset({

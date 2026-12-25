@@ -27,7 +27,7 @@ OUTCOMES = OCR_FAILURES | codes('''
     isolated safe review suspicious phishing retry failed applied uncertain succeeded no_effect
     applying copy_verified expired message_unavailable malformed_json network_error queued
     incomplete limit encrypted unsupported invalid_output sandbox_failed sandbox_unavailable
-    invalid_request no_text active_content external_resource extractor_unavailable
+    invalid_request no_text active_content external_resource extractor_unavailable busy
     budget_exceeded disabled attachment_count_limit image_count_limit ocr_timeout
     accepted learned anchored link_host_approved sister_domain_approved recorded rejected
 ''')

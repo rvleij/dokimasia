@@ -255,7 +255,9 @@ def extract_external(kind, data, *, deadline=None, diagnostics=None, mailbox=Non
     try:
         request = kind.encode('ascii')
         mb_tag = normalize_mailbox_tag(
-            mailbox if mailbox is not None else os.environ.get('DOKIMASIA_MAILBOX_LABEL', '')
+            mailbox
+            if mailbox is not None
+            else (os.environ.get('DOKIMASIA_MAILBOX_LABEL') or os.environ.get('DOKIMASIA_USER', ''))
         ) if data else ''
         if diagnostics is not None and data:
             base_versions = (request.upper(), request)

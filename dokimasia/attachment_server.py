@@ -17,7 +17,7 @@ from .attachment_channel import (
     SOCKET,
     V2_KINDS,
     normalize_mailbox_tag,
-    receive,
+    read_exact,
     send,
 )
 from .attachment_text import TIMEOUT, extract_sandboxed
@@ -25,7 +25,8 @@ from .attachment_text import TIMEOUT, extract_sandboxed
 _ALLOWED_KIND_BYTES = frozenset(k.encode('ascii') for k in ALLOWED_KINDS)
 MAX_WORK_SLOTS = 3
 MAX_PER_MAILBOX_INFLIGHT = 2
-MAX_ACCEPT_SLOTS = 16
+MAX_ACCEPT_SLOTS = 8
+HEADER_TIMEOUT_S = 2.0
 
 
 class _FairWorkScheduler:
@@ -33,8 +34,9 @@ class _FairWorkScheduler:
 
     Invariants:
     - At most `max_work_slots` (default 3) work requests may be queued or running in total.
-    - At most `max_per_mailbox` (default 2) work requests per fairness key may be in-flight at once,
-      reserving capacity for other mailboxes; excess requests fast-fail with `status: "busy"`.
+    - At most `max_per_mailbox` (default 2) work requests per fairness key (and per peer PID when
+      `peer_pid > 0` in a shared PID namespace) may be in-flight at once, reserving capacity for
+      other mailboxes; excess requests fast-fail with `status: "busy"` before allocating body buffers.
     - At most 1 sandboxed parser executes at a time (bounded container RAM/CPU).
     - When the active parser completes, a waiting key different from `last_served_key` is served next.
     """
@@ -45,19 +47,24 @@ class _FairWorkScheduler:
         self._cond = threading.Condition()
         self._total_inflight = 0
         self._inflight_by_key: dict[str, int] = {}
+        self._inflight_by_pid: dict[int, int] = {}
         self._executing = False
         self._last_served_key = ''
         self._seq = 0
         self._waiters: list[tuple[int, str]] = []
 
-    def try_enter(self, key: str) -> bool:
+    def try_enter(self, key: str, *, peer_pid: int = 0) -> bool:
         with self._cond:
             if self._total_inflight >= self.max_work_slots:
                 return False
             if self._inflight_by_key.get(key, 0) >= self.max_per_mailbox:
                 return False
+            if peer_pid > 0 and self._inflight_by_pid.get(peer_pid, 0) >= self.max_per_mailbox:
+                return False
             self._total_inflight += 1
             self._inflight_by_key[key] = self._inflight_by_key.get(key, 0) + 1
+            if peer_pid > 0:
+                self._inflight_by_pid[peer_pid] = self._inflight_by_pid.get(peer_pid, 0) + 1
             return True
 
     def _is_my_turn(self, seq: int) -> bool:
@@ -92,7 +99,7 @@ class _FairWorkScheduler:
                 if not self._executing:
                     self._cond.notify_all()
 
-    def leave(self, key: str, *, release_exec: bool) -> None:
+    def leave(self, key: str, *, peer_pid: int = 0, release_exec: bool) -> None:
         with self._cond:
             if release_exec:
                 self._executing = False
@@ -102,6 +109,12 @@ class _FairWorkScheduler:
                 self._inflight_by_key.pop(key, None)
             else:
                 self._inflight_by_key[key] = cur
+            if peer_pid > 0:
+                pcur = self._inflight_by_pid.get(peer_pid, 0) - 1
+                if pcur <= 0:
+                    self._inflight_by_pid.pop(peer_pid, None)
+                else:
+                    self._inflight_by_pid[peer_pid] = pcur
             self._cond.notify_all()
 
 
@@ -124,6 +137,27 @@ def _parse_frame_header(header: bytes, has_data: bool) -> tuple[bytes, bool, str
     if kind not in _ALLOWED_KIND_BYTES:
         return None
     return kind, v2, mb_tag
+
+
+def _receive_frame_head(conn, header_deadline: float) -> tuple[bytes, bytes, int]:
+    """Read frame length + bounded header prefix under a short deadline before any body allocation.
+
+    Returns `(header_bytes, body_prefix_bytes, remaining_body_bytes)`.
+    Raises `ValueError`/`TimeoutError`/`OSError` on oversized, malformed, or slow headers.
+    """
+    frame_size = int.from_bytes(read_exact(conn, 4, header_deadline), 'big')
+    if frame_size > MAX_INPUT + MAX_HEADER_EXTRA + 1:
+        raise ValueError('oversized frame')
+    head_read_len = min(frame_size, MAX_HEADER_EXTRA + 1)
+    initial = read_exact(conn, head_read_len, header_deadline)
+    header, sep, prefix = initial.partition(b'\n')
+    if not sep:
+        return b'', b'', -1
+    remaining_body = frame_size - head_read_len
+    total_body = len(prefix) + remaining_body
+    if total_body > MAX_INPUT:
+        return b'', b'', -1
+    return header, prefix, remaining_body
 
 
 def _allowed_peer_uids() -> frozenset[int]:
@@ -169,7 +203,7 @@ def serve():
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
         server.bind(path)
         os.chmod(path, 0o660)  # Owner/group (10001:10001) only; shared only with mailbox daemons.
-        server.listen(MAX_ACCEPT_SLOTS)
+        server.listen(MAX_ACCEPT_SLOTS * 2)
         accept_slots = threading.BoundedSemaphore(MAX_ACCEPT_SLOTS)
         # Reserved probe capacity is checked completely independently of work slots so
         # health probes never block behind saturated PDF/OCR workloads.
@@ -184,16 +218,17 @@ def serve():
                 with conn:
                     started = time.monotonic()
                     deadline = started + DEADLINE
+                    header_deadline = min(deadline, started + HEADER_TIMEOUT_S)
                     peer_pid, uid, _ = struct.unpack('3i', conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
                     if uid <= 0 or uid not in allowed_uids:
                         return
-                    payload = receive(conn, MAX_INPUT + MAX_HEADER_EXTRA + 1, deadline)
-                    header, sep, data = payload.partition(b'\n')
-                    parsed = _parse_frame_header(header, bool(data)) if sep else None
+                    header, prefix, remaining_body = _receive_frame_head(conn, header_deadline)
+                    total_body_len = len(prefix) + remaining_body if remaining_body >= 0 else -1
+                    parsed = _parse_frame_header(header, total_body_len > 0) if remaining_body >= 0 else None
                     diagnostics = {}
-                    if parsed is None or len(data) > MAX_INPUT:
+                    if parsed is None or total_body_len < 0 or total_body_len > MAX_INPUT:
                         result = {'status': 'invalid_request'}
-                    elif len(data) == 0:
+                    elif total_body_len == 0:
                         kind, _v2, _mb = parsed
                         lock_wait = max(0.0, deadline - time.monotonic() - 0.5)
                         if not probe_slots.acquire(timeout=lock_wait):
@@ -206,7 +241,7 @@ def serve():
                                 else:
                                     result = extract_sandboxed(
                                         kind.decode('ascii'),
-                                        data,
+                                        b'',
                                         timeout=min(TIMEOUT, remaining),
                                     )
                             finally:
@@ -214,11 +249,13 @@ def serve():
                     else:
                         kind, v2, mb_tag = parsed
                         fair_key = f'mb:{mb_tag}' if mb_tag else f'pid:{peer_pid}'
-                        if not scheduler.try_enter(fair_key):
+                        if not scheduler.try_enter(fair_key, peer_pid=peer_pid):
+                            # Fast-fail BEFORE reading/allocating multi-MB attachment body!
                             result = {'status': 'busy'}
                         else:
                             acquired_exec = False
                             try:
+                                data = prefix + (read_exact(conn, remaining_body, deadline) if remaining_body > 0 else b'')
                                 before_lock = time.monotonic()
                                 lock_wait = max(0.0, deadline - before_lock - 1.0)
                                 acquired_exec = scheduler.acquire_exec(fair_key, timeout=lock_wait)
@@ -246,7 +283,7 @@ def serve():
                                         total_ms=int((time.monotonic() - started) * 1000),
                                     )
                             finally:
-                                scheduler.leave(fair_key, release_exec=acquired_exec)
+                                scheduler.leave(fair_key, peer_pid=peer_pid, release_exec=acquired_exec)
                     output = json.dumps(result).encode()
                     if len(output) > MAX_OUTPUT:
                         output = b'{"status":"limit"}'
@@ -255,19 +292,34 @@ def serve():
                         if len(extra) <= MAX_DIAGNOSTICS and len(output) + 1 + len(extra) <= MAX_OUTPUT:
                             output += b'\x1e' + extra
                     send(conn, output, deadline)
-            except (OSError, ValueError):
+            except (OSError, ValueError, TimeoutError):
                 pass  # Never log request data or parser output.
             finally:
                 accept_slots.release()
 
         try:
             while True:
-                # Bound accepted connections/threads without starving health probes behind work_slots.
+                # Bound accepted connections/threads safely inside pids_limit without starving probes.
                 accept_slots.acquire()
+                conn = None
                 try:
                     conn, _ = server.accept()
                     threading.Thread(target=handle, args=(conn,), daemon=True).start()
+                except (RuntimeError, OSError):
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except OSError:
+                            pass
+                    accept_slots.release()
+                    if isinstance(conn, type(None)):
+                        raise
                 except BaseException:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except OSError:
+                            pass
                     accept_slots.release()
                     raise
         finally:
