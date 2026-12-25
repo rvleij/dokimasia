@@ -40,6 +40,7 @@ MAX_BYTES = 131_072
 MAX_MX_HOSTS = 3
 CACHE_TTL_DAYS = 7
 NEG_CACHE_HOURS = 24
+TRANSIENT_CT_RETRY_MINUTES = 20
 CT_DAILY_QUOTA = 20
 CT_YOUNG_DAYS = 30
 
@@ -656,7 +657,7 @@ def fetch_ct_first_seen(domain: str, *, timeout: float = CT_TIMEOUT_S,
     dom = _norm_domain(domain)
     empty = _empty_ct(dom)
     if not rdap.public_registration(dom):
-        return empty
+        return {**empty, "reason": "non_public_domain"}
 
     now_dt = _parse_iso_utc(now) if now is not None else datetime.now(timezone.utc)
     if now_dt is None:
@@ -667,18 +668,22 @@ def fetch_ct_first_seen(domain: str, *, timeout: float = CT_TIMEOUT_S,
     try:
         status_code, raw = fetch_fn(url, timeout)
     except Exception:
-        return empty
+        return {**empty, "reason": "network_error"}
 
     if status_code == 404:
-        return {**empty, "ct_status": "not_found"}
+        return {**empty, "ct_status": "not_found", "reason": "ct_empty"}
+    if 500 <= status_code < 600:
+        return {**empty, "reason": "http_5xx"}
+    if status_code == 429:
+        return {**empty, "reason": "http_429"}
     if status_code != 200 or not raw:
-        return empty
+        return {**empty, "reason": "http_error" if status_code != 200 else "invalid_response"}
 
     kind, dates = _extract_ct_dates(raw)
     if kind == "not_found":
-        return {**empty, "ct_status": "not_found"}
+        return {**empty, "ct_status": "not_found", "reason": "ct_empty"}
     if kind != "ok" or not dates:
-        return empty
+        return {**empty, "reason": "invalid_response"}
 
     earliest = min(dates)
     age_days = max(0, int((now_dt - earliest).total_seconds() // 86400))
@@ -854,6 +859,7 @@ def lookup_domain_bundle(store, domain: str, *, dns_query=None, ct_transport=Non
     ct_quota_ok = False
     ct_quota_exhausted = False
     ct_budget_conserved = False
+    preserved_dns_cached: dict | None = None
     try:
         with db, db.cursor() as cur:
             cur.execute("SELECT to_regclass('dokimasia.passive_domain_cache') IS NOT NULL")
@@ -921,8 +927,23 @@ def lookup_domain_bundle(store, domain: str, *, dns_query=None, ct_transport=Non
                     c_has_bimi = False
                     c_bimi_has_vmc = False
 
+                dns_cached = {
+                    "has_mx": bool(c_has_mx),
+                    "mx_hosts": _normalize_mx_hosts(c_mx_hosts),
+                    "has_spf": bool(c_has_spf),
+                    "spf_policy": str(c_spf_policy or "none"),
+                    "has_dmarc": bool(c_has_dmarc),
+                    "dmarc_policy": str(c_dmarc_policy or "missing"),
+                    "has_bimi": bool(c_has_bimi),
+                    "bimi_has_vmc": bool(c_bimi_has_vmc),
+                }
                 checked_dt = _parse_iso_utc(c_checked)
-                ttl = timedelta(days=CACHE_TTL_DAYS) if c_ct_status == "ok" else timedelta(hours=NEG_CACHE_HOURS)
+                if c_ct_status == "ok":
+                    ttl = timedelta(days=CACHE_TTL_DAYS)
+                elif c_ct_status == "not_found":
+                    ttl = timedelta(hours=NEG_CACHE_HOURS)
+                else:
+                    ttl = timedelta(minutes=TRANSIENT_CT_RETRY_MINUTES)
                 if checked_dt is not None and now_dt - checked_dt <= ttl:
                     first_dt = _parse_iso_utc(c_ct_first)
                     if first_dt is not None:
@@ -932,16 +953,6 @@ def lookup_domain_bundle(store, domain: str, *, dns_query=None, ct_transport=Non
                         ct_age = c_ct_age
                         ct_first_iso = None
                     ct_young = bool(c_ct_status == "ok" and ct_age is not None and ct_age < CT_YOUNG_DAYS)
-                    dns_cached = {
-                        "has_mx": bool(c_has_mx),
-                        "mx_hosts": _normalize_mx_hosts(c_mx_hosts),
-                        "has_spf": bool(c_has_spf),
-                        "spf_policy": str(c_spf_policy or "none"),
-                        "has_dmarc": bool(c_has_dmarc),
-                        "dmarc_policy": str(c_dmarc_policy or "missing"),
-                        "has_bimi": bool(c_has_bimi),
-                        "bimi_has_vmc": bool(c_bimi_has_vmc),
-                    }
                     ct_cached = {
                         "ct_status": str(c_ct_status or "unavailable"),
                         "ct_first_seen": ct_first_iso,
@@ -958,6 +969,12 @@ def lookup_domain_bundle(store, domain: str, *, dns_query=None, ct_transport=Non
                         "vt": vt_res,
                         "young_domain": bool(rdap_res.get("young") or ct_young),
                     }
+                if (
+                    c_ct_status not in ("ok", "not_found")
+                    and checked_dt is not None
+                    and now_dt - checked_dt <= timedelta(hours=NEG_CACHE_HOURS)
+                ):
+                    preserved_dns_cached = dns_cached
 
             if cache_only:
                 ct_budget_conserved = True
@@ -996,7 +1013,9 @@ def lookup_domain_bundle(store, domain: str, *, dns_query=None, ct_transport=Non
         }
 
     # Step 2: Live lookups outside the PG transaction.
-    if cache_only or ct_budget_conserved:
+    if preserved_dns_cached is not None:
+        dns_res = preserved_dns_cached
+    elif cache_only or ct_budget_conserved:
         dns_res = empty_dns
     else:
         dns_full = dns_mail_posture(dom, dns_query=dns_query)

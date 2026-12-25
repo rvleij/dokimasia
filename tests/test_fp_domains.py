@@ -171,16 +171,32 @@ class SenderComparisons(unittest.TestCase):
         self.assertIn("lookalike_domain_soft", sub_sig["signal_codes"])
         self.assertEqual(sub_sig["floor"], "review")
         self.assertFalse(sub_sig["hard"])
-        for domain in ("deka.net", "edekx.de", "telek0m.de"):
-            sig = check(message(domain, href=""))
-            self.assertIn("lookalike_domain", sig["signal_codes"])
-            self.assertTrue(sig["hard"])
+        # Visual/digit substitution stays hard even with DMARC pass.
+        sig_digit = check(message("telek0m.de", href=""))
+        self.assertIn("lookalike_domain", sig_digit["signal_codes"])
+        self.assertTrue(sig_digit["hard"])
+        # Non-visual dist1 with DMARC pass and zero brand claims softens to lookalike_domain_soft (§3.2),
+        # while unauthenticated dist1 stays strictly hard.
+        for domain in ("deka.net", "edekx.de"):
+            sig_soft = check(message(domain, href=""))
+            self.assertIn("lookalike_domain_soft", sig_soft["signal_codes"])
+            self.assertEqual(sig_soft["floor"], "review")
+            self.assertFalse(sig_soft["hard"])
+            sig_unauth = check(message(domain, href="", auth=""))
+            self.assertIn("lookalike_domain", sig_unauth["signal_codes"])
+            self.assertTrue(sig_unauth["hard"])
 
     def test_other_brand_and_payment_still_fire(self):
         msg = message("deka.de", href="")
+        # Non-visual dist1 vs another brand softens on DMARC pass (still flags review and cites zdeka.de),
+        # and stays hard when unauthenticated.
         sig = signals.rule_signals(msg, brand_domains={**PACK, "Another": ["zdeka.de"]})
-        self.assertIn("lookalike_domain", sig["signal_codes"])
+        self.assertIn("lookalike_domain_soft", sig["signal_codes"])
+        self.assertEqual(sig["floor"], "review")
         self.assertTrue(any("~ zdeka.de" in hit for hit in sig["hits"]))
+        sig_unauth = signals.rule_signals(message("deka.de", href="", auth=""), brand_domains={**PACK, "Another": ["zdeka.de"]})
+        self.assertIn("lookalike_domain", sig_unauth["signal_codes"])
+        self.assertTrue(sig_unauth["hard"])
         sig = check(msg, payment={"changed": True, "explanation": "new beneficiary"})
         self.assertIn("payment_iban_changed", sig["signal_codes"])
         self.assertEqual(sig["floor"], "review")
