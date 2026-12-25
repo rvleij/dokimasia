@@ -19,6 +19,7 @@ import signal
 import subprocess
 import sys
 import time
+import unicodedata
 
 from . import attachment_channel
 from .attachment_channel import (
@@ -422,10 +423,10 @@ def _iter_parts_with_nesting(msg):
                     stack.append((child, child_nested))
 
 
-_DOC_ZERO_WIDTH_RE = re.compile(r'[\u200b\u200c\u200d\ufeff\u2060\u202a-\u202e\u2066-\u2069]')
 _DOC_PROMPT_DELIM_RE = re.compile(
     r'</\s*mailtekst\s*>|\[/\s*mailtekst\s*\]|</?\s*untrusted_[a-z0-9_]+|'
-    r'\[fase\s+1\s+aanleiding\]|\[gemeten\s+feiten\]|\[pdf-bijlage',
+    r'\[fase\s+1\s+aanleiding\]|\[gemeten\s+feiten\]|'
+    r'\[/?\s*(?:pdf|ocr)-bijlage|\[/?\s*(?:untrusted_pdf_attachment_text|phase_1_dossier)',
     re.I,
 )
 _DOC_PROMPT_OVERRIDE_RE = re.compile(
@@ -450,7 +451,7 @@ def _scan_doc_prompt_injection(text: str) -> list[str]:
     """Run deterministic prompt-injection detection on one extracted document/OCR text block."""
     if not text or not text.strip():
         return []
-    deobf = _DOC_ZERO_WIDTH_RE.sub('', text)
+    deobf = text if text.isascii() else ''.join(ch for ch in text if unicodedata.category(ch) != 'Cf')
     reasons: list[str] = []
     if _DOC_PROMPT_DELIM_RE.search(deobf):
         reasons.append('delimiter smuggling in document')

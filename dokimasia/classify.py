@@ -26,7 +26,7 @@ BRAND_FIT_VALUES = ("matches", "intermediary", "mismatch", "unknown")
 
 
 _META_DELIM_RE = re.compile(
-    r"\[/?\s*(?:links|gemeten feiten|fase 1 aanleiding)\s*\]|</?\s*mail\s*>|\[/?\s*mailtekst[^\n\]]*\]|\[/?\s*ocr-bijlage(?:[^\n\]]*\]|\b)|\[/?\s*metadata\s*\]",
+    r"\[/?\s*(?:links|gemeten feiten|fase 1 aanleiding)\s*\]|</?\s*mail\s*>|\[/?\s*mailtekst[^\n\]]*\]|\[/?\s*(?:ocr|pdf)-bijlage(?:[^\n\]]*\]|\b)|\[/?\s*metadata\s*\]",
     re.IGNORECASE,
 )
 

@@ -2222,7 +2222,7 @@ def upgrade_action(
             or auth_d.get("local_mta_injected") is True
         )
         forged_outer_dsn = bool(
-            sig.get("structural_dsn") is True and sig.get("dsn_outer_clean") is False
+            sig.get("structural_dsn") is True and sig.get("dsn_outer_clean") is not True
         )
         model_only_auth_suspicious = bool(
             floor_level < 2 and not has_hard and auth_passed and not forged_outer_dsn

@@ -2091,20 +2091,20 @@ _NEUTRAL_DSN_HELP_SUBDOMAIN_PREFIXES = (
     "abuse.",
     "status.",
 )
-_BOUNCE_PROVIDER_BRAND_GROUPS = (
-    frozenset({"google.com", "googlemail.com", "gmail.com"}),
-    frozenset({"microsoft.com", "outlook.com", "office365.com", "protection.outlook.com", "live.com"}),
-    frozenset({"yahoo.com", "yahoodns.net"}),
-    frozenset({"strato.de", "strato.com", "rzone.de"}),
-    frozenset({"ionos.de", "ionos.com", "1und1.de", "kundenserver.de"}),
-    frozenset({"gmx.net", "gmx.de", "web.de", "mail.com", "ui-portal.de"}),
-    frozenset({"t-online.de", "telekom.de"}),
-    frozenset({"apple.com", "icloud.com", "me.com"}),
-    frozenset({"posteo.de", "posteo.net"}),
-    frozenset({"mailbox.org", "heinlein-support.de"}),
-    frozenset({"fastmail.com", "messagingengine.com"}),
-    frozenset({"proton.me", "protonmail.com", "proton.ch"}),
+_DSN_REDIRECT_PATH_TOKENS = (
+    "/url",
+    "/redirect",
+    "/redir",
+    "/out/",
+    "/go/",
+    "/click",
+    "/track",
+    "/l/",
 )
+_DSN_REDIRECT_QUERY_KEYS = frozenset({
+    "url", "u", "q", "target", "dest", "destination", "redirect",
+    "redir", "next", "return", "returnurl", "continue", "to", "goto", "link",
+})
 
 
 def _is_ip_literal(host: str) -> bool:
@@ -2115,13 +2115,21 @@ def _is_ip_literal(host: str) -> bool:
         return False
 
 
-def is_neutral_dsn_help_link(href: str, bounce_from_domain: str = "") -> bool:
-    """True when an outer DSN notice link is purely an informational help/postmaster URL.
+def is_neutral_dsn_help_link(
+    href: str,
+    bounce_from_domain: str = "",
+    *,
+    bounce_authenticated: bool = False,
+) -> bool:
+    """True when an outer DSN notice link is strictly an informational help/postmaster URL.
 
-    Prevents neutral bounce help links (e.g. support.google.com/mail/?p=NoSuchUser on a
-    Google bounce) from flipping `dsn_outer_clean` to False while rejecting external
-    phishing/SaaS/IP/shortener/sensitive-path URLs in outer bounce text.
+    Rejects non-HTTP(S) schemes, userinfo, redirect paths/queries, bare apex URLs,
+    unauthenticated From: self-whitelisting, IP literals, shorteners, SaaS hosts, and
+    sensitive login/payment paths.
     """
+    from urllib.parse import parse_qsl
+    from .brand_domains import VERIFIED
+
     raw = str(href or "").strip()
     if not raw:
         return False
@@ -2129,30 +2137,55 @@ def is_neutral_dsn_help_link(href: str, bounce_from_domain: str = "") -> bool:
     host = safe_url_hostname(raw)
     if not host or parsed is None:
         return False
+    if (parsed.scheme or "").lower() not in ("http", "https"):
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
     if _is_ip_literal(host) or _is_user_hosted_or_saas(host):
         return False
     path_l = (parsed.path or "").lower()
-    if any(tok in path_l for tok in _SENSITIVE_PATH_TOKENS):
+    query_l = (parsed.query or "").lower()
+    if any(tok in path_l or tok in query_l for tok in _SENSITIVE_PATH_TOKENS):
         return False
+    if any(path_l == tok or path_l.startswith(tok + "/") or tok in path_l for tok in _DSN_REDIRECT_PATH_TOKENS):
+        return False
+    if "http://" in query_l or "https://" in query_l or "//" in query_l:
+        return False
+    for qk, qv in parse_qsl(parsed.query or "", keep_blank_values=True):
+        if qk.strip().lower() in _DSN_REDIRECT_QUERY_KEYS:
+            return False
+        qv_l = (qv or "").strip().lower()
+        if "http://" in qv_l or "https://" in qv_l or qv_l.startswith("//"):
+            return False
     link_reg = tenant_registrable_domain(host)
-    if not link_reg:
+    if not link_reg or link_reg in SHORTENERS:
         return False
     if link_reg in _NEUTRAL_DSN_HELP_DOMAINS:
         return True
+    # Provider-matched help links require authenticated bounce alignment AND an explicit
+    # help/postmaster subdomain (never bare apex host == link_reg, never unauthenticated From:).
+    if not bounce_authenticated:
+        return False
+    if host == link_reg or not host.startswith(_NEUTRAL_DSN_HELP_SUBDOMAIN_PREFIXES):
+        return False
     bounce_reg = tenant_registrable_domain((bounce_from_domain or "").strip().lower().rstrip("."))
     if not bounce_reg:
         return False
-    same_provider = link_reg == bounce_reg
-    if not same_provider:
-        for grp in _BOUNCE_PROVIDER_BRAND_GROUPS:
-            if bounce_reg in grp and link_reg in grp:
-                same_provider = True
-                break
-    if not same_provider:
-        return False
-    if host == link_reg or host.startswith(_NEUTRAL_DSN_HELP_SUBDOMAIN_PREFIXES):
+    if link_reg == bounce_reg:
         return True
-    return any(tok in path_l for tok in ("/help", "/support", "/postmaster", "/mail/", "/error", "/bounce", "/faq"))
+    _bounce_alias = {
+        "googlemail.com": "google.com",
+        "gmail.com": "google.com",
+        "outlook.com": "microsoft.com",
+        "office365.com": "microsoft.com",
+    }
+    if _bounce_alias.get(bounce_reg) == link_reg:
+        return True
+    for doms in VERIFIED.values():
+        norm = {tenant_registrable_domain(str(d).lower()) for d in doms if d}
+        if bounce_reg in norm and link_reg in norm:
+            return True
+    return False
 
 
 def _parse_delivery_status_part(part: EmailMessage) -> dict:
@@ -2582,6 +2615,10 @@ class _AnchorLinkParser(HTMLParser):
             self._skip_depth += 1
             return
         if self._skip_quoted:
+            if self._quote_stack:
+                if tag_l == self._quote_stack[-1][0]:
+                    self._quote_stack[-1][1] += 1
+                return
             is_quote = tag_l == "blockquote"
             if not is_quote and attrs:
                 for k, v in attrs:
@@ -2592,9 +2629,7 @@ class _AnchorLinkParser(HTMLParser):
                             break
             if is_quote:
                 self._flush_anchor()
-                self._quote_stack.append(tag_l)
-                return
-            if self._quote_stack:
+                self._quote_stack.append([tag_l, 1])
                 return
         if self._skip_depth > 0:
             return
@@ -2626,8 +2661,10 @@ class _AnchorLinkParser(HTMLParser):
                 self._skip_depth -= 1
             return
         if self._skip_quoted and self._quote_stack:
-            if self._quote_stack[-1] == tag_l:
-                self._quote_stack.pop()
+            if self._quote_stack[-1][0] == tag_l:
+                self._quote_stack[-1][1] -= 1
+                if self._quote_stack[-1][1] <= 0:
+                    self._quote_stack.pop()
             return
         if tag_l == "a" and self._skip_depth == 0:
             self._flush_anchor()
@@ -2969,7 +3006,9 @@ def format_link_summary_line(ls: dict | None) -> str:
         return ""
     total = int(ls.get("total") or 0)
     content = int(ls.get("content_links") or 0)
-    counts = [f"totaal={total}", f"inhoud={content}"]
+    counts = [f"totaal={total}"]
+    if content > 0:
+        counts.append(f"inhoud={content}")
     role_parts: list[str] = []
     if int(ls.get("same_sender_or_brand") or 0) > 0:
         role_parts.append(f"eigen/merk={int(ls['same_sender_or_brand'])}")

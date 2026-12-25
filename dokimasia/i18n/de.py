@@ -914,6 +914,7 @@ STRINGS = {
         "auth_mismatch": "Authentifizierung bei Nachprüfung geändert",
         "ocr_recheck_failed": "OCR-Nachprüfung fehlgeschlagen",
         "ocr_text_missing": "OCR-Text bei Nachprüfung nicht verfügbar",
+        "pdf_text_missing": "PDF-Anhangtext bei Nachprüfung nicht verfügbar",
     },
     "DIAGNOSTICS_BUCKETS": {
         "audio_video": "Audio oder Video",

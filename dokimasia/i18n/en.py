@@ -914,6 +914,7 @@ STRINGS = {
         "auth_mismatch": "authentication summary changed on replay",
         "ocr_recheck_failed": "OCR recheck failed",
         "ocr_text_missing": "OCR text unavailable on replay",
+        "pdf_text_missing": "PDF attachment text unavailable on replay",
     },
     "DIAGNOSTICS_BUCKETS": {
         "audio_video": "Audio or video",

@@ -277,8 +277,7 @@ def build_job_payload(
     }
     if signals.get("structural_dsn") is True:
         safe_sig["structural_dsn"] = True
-        if signals.get("dsn_outer_clean") is True:
-            safe_sig["dsn_outer_clean"] = True
+        safe_sig["dsn_outer_clean"] = bool(signals.get("dsn_outer_clean"))
         if isinstance(signals.get("dsn_parts"), dict):
             dp = signals["dsn_parts"]
             safe_sig["dsn_parts"] = {
@@ -1046,7 +1045,7 @@ def _recheck_attachment_text(
             result = attachment_text.inspect_attachments(msg, include_pdf_text=bool(share_pdf_text))
             if not (isinstance(result, tuple) and len(result) >= 4 and isinstance(result[3], dict)):
                 step.finish("incomplete", recheck_reason="invalid_output")
-                return "", "", False
+                return "", "", True
             coverage = result[1] if isinstance(result[1], list) else ()
             findings = result[3]
             ocr_excerpt = str(findings.get("ocr_text_excerpt") or "")[:2000]
@@ -1083,10 +1082,12 @@ def _reconcile_dsn_sent_status(db, store, box, mailbox: str, msg, cfg) -> str:
     """Reconcile a returned DSN's encapsulated message against this mailbox's Sent records.
 
     Returns tri-state:
-      - 'matched': authentic user-sent mail found in Sent (never quarantine the bounce)
-      - 'searched_no_match': Sent lookup executed cleanly and found zero match
-      - 'unknown': lookup skipped, missing identifying headers, or errored (fail-closed)
+      - 'matched': authentic user-sent mail found in PG Sent baseline or live IMAP Sent (never quarantine)
+      - 'searched_no_match': live read-only IMAP Sent lookup executed cleanly (`OK`) with zero match
+      - 'unknown': lookup skipped, missing identifying Message-ID, or errored (fail-closed)
     """
+    from . import baseline as _baseline
+
     try:
         dsn_info = features.dsn_report_info(msg)
     except Exception:
@@ -1098,25 +1099,40 @@ def _reconcile_dsn_sent_status(db, store, box, mailbox: str, msg, cfg) -> str:
     if not enc_mid and not enc_recips:
         return "unknown"
 
-    searched_db = False
+    norm_mid = imap_context._normalize_mid(enc_mid) if enc_mid else ""
+    mid_hashes: list[str] = []
+    for cand in (enc_mid, norm_mid, enc_mid.lower(), norm_mid.lower()):
+        if cand:
+            h = _baseline.mid_hash(cand)
+            if h not in mid_hashes:
+                mid_hashes.append(h)
+
+    # Step 1: Fast-path positive match against harvested PG Sent records (uses mid_hash, not raw Message-ID).
+    # PG msg_copy is harvested asynchronously, so absence in PG NEVER proves searched_no_match.
     conn = db if db is not None else getattr(store, "db", None)
     if conn is not None:
+        used_savepoint = False
         try:
+            in_tx = not bool(getattr(conn, "autocommit", False))
             with conn.cursor() as cur:
+                if in_tx:
+                    cur.execute("SAVEPOINT sp_dsn_sent_reconcile")
+                    used_savepoint = True
                 cur.execute("SELECT to_regclass('dokimasia.msg_copy') IS NOT NULL AS ok")
                 if _first_col(cur.fetchone()) is True:
-                    if enc_mid:
+                    if mid_hashes:
                         cur.execute(
                             """SELECT 1 FROM dokimasia.msg_copy
                                WHERE lower(mailbox) = lower(%s)
                                  AND folder_class = 'sent'
-                                 AND lower(mid) = lower(%s)
+                                 AND mid = ANY(%s)
                                LIMIT 1""",
-                            (mailbox, enc_mid),
+                            (mailbox, mid_hashes),
                         )
                         if cur.fetchone() is not None:
+                            if used_savepoint:
+                                cur.execute("RELEASE SAVEPOINT sp_dsn_sent_reconcile")
                             return "matched"
-                        searched_db = True
                     elif enc_recips:
                         cur.execute("SELECT to_regclass('dokimasia.msg_recip') IS NOT NULL AS ok")
                         if _first_col(cur.fetchone()) is True:
@@ -1132,29 +1148,67 @@ def _reconcile_dsn_sent_status(db, store, box, mailbox: str, msg, cfg) -> str:
                                 (mailbox, enc_recips),
                             )
                             if cur.fetchone() is not None:
+                                if used_savepoint:
+                                    cur.execute("RELEASE SAVEPOINT sp_dsn_sent_reconcile")
                                 return "matched"
-                            searched_db = True
+                if used_savepoint:
+                    cur.execute("RELEASE SAVEPOINT sp_dsn_sent_reconcile")
         except Exception:
+            if used_savepoint:
+                try:
+                    with conn.cursor() as cur:
+                        cur.execute("ROLLBACK TO SAVEPOINT sp_dsn_sent_reconcile")
+                        cur.execute("RELEASE SAVEPOINT sp_dsn_sent_reconcile")
+                except Exception:
+                    pass
             return "unknown"
 
-    # Optional read-only IMAP Sent verification if the mailbox transport exposes search_message_id.
-    sent_folder = str(getattr(getattr(cfg, "folders", None), "sent", "") or "").strip()
-    if box is not None and sent_folder and enc_mid and hasattr(box, "search_message_id"):
-        try:
-            hit = box.search_message_id(sent_folder, enc_mid, readonly=True)
-            if hit:
-                return "matched"
-            searched_db = True
-        except Exception:
-            return "unknown"
+    # Step 2: Live read-only IMAP Sent verification (EXAMINE + UID SEARCH HEADER Message-ID).
+    # Only a clean OK search with zero matches across all resolved Sent folders yields 'searched_no_match'.
+    if box is None or getattr(box, "conn", None) is None or not norm_mid:
+        return "unknown"
+    quoted = imap_context._imap_quote(norm_mid)
+    if not quoted:
+        return "unknown"
 
-    return "searched_no_match" if searched_db else "unknown"
+    configured_sent = str(getattr(getattr(cfg, "folders", None), "sent", "") or "").strip()
+    sent_folders: list[str] = []
+    try:
+        if hasattr(box, "resolve_sent_folder"):
+            resolved = str(box.resolve_sent_folder(configured_sent) or "").strip()
+            if resolved:
+                sent_folders.append(resolved)
+        elif configured_sent and configured_sent.lower() != "auto":
+            sent_folders.append(configured_sent)
+        for folder in imap_context.resolve_context_folders(box, preferred=tuple(sent_folders)):
+            if imap_context.is_sent_folder(folder, box=box) and folder not in sent_folders:
+                sent_folders.append(folder)
+    except Exception:
+        return "unknown"
+
+    if not sent_folders:
+        return "unknown"
+
+    searched_any = False
+    for folder in sent_folders:
+        if not imap_context._select_readonly(box, folder):
+            return "unknown"
+        uids = imap_context._uid_search_checked(box, "HEADER", "Message-ID", quoted)
+        if uids is None:
+            return "unknown"
+        if uids:
+            return "matched"
+        searched_any = True
+
+    return "searched_no_match" if searched_any else "unknown"
 
 
 def _upgrade_signals(job, payload, raw=None):
     """Use only the original delivery's rule evidence for a new quarantine move."""
     stored = payload.get("signals")
     signals = dict(stored) if isinstance(stored, dict) else {}
+    if payload.get("inspection_incomplete") is True:
+        signals["inspection_incomplete"] = True
     digest = payload.get("delivery_sha256")
     # Older manual snapshots may refer to a different delivery. Complete
     # snapshots had an exact binding check before enqueueing.

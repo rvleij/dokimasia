@@ -2645,7 +2645,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                 trace.check(
                     "lead_link_content_split",
                     "suppressed",
-                    "aligned_auth" if aligned_auth else "human_trusted",
+                    "auth_passed" if aligned_auth else "human_trusted",
                 )
         else:
             trace.check("lead_link_content_split", "no_match", "criteria_not_met")
@@ -2671,9 +2671,14 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
     if is_dsn:
         result["structural_dsn"] = True
         outer_links_all = extract_links(msg, max_links, include_plain=True, skip_dsn_encapsulated=True)
+        bounce_auth_ok = bool(auth.get("dmarc") == "pass" or auth.get("dkim_aligned") is True)
         outer_links_non_help = [
             lnk for lnk in outer_links_all
-            if not is_neutral_dsn_help_link(lnk.get("href") or "", facts["from_domain"])
+            if not is_neutral_dsn_help_link(
+                lnk.get("href") or "",
+                facts["from_domain"],
+                bounce_authenticated=bounce_auth_ok,
+            )
         ]
         all_dsn_links = extract_links(msg, max_links, include_plain=True, skip_dsn_encapsulated=False)
         outer_hrefs = {str(lnk.get("href") or "") for lnk in outer_links_all}

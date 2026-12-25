@@ -914,6 +914,7 @@ STRINGS = {
         "auth_mismatch": "authenticatie-uitkomst gewijzigd bij hercontrole",
         "ocr_recheck_failed": "OCR-hercontrole mislukt",
         "ocr_text_missing": "OCR-tekst niet beschikbaar bij hercontrole",
+        "pdf_text_missing": "PDF-bijlagetekst niet beschikbaar bij hercontrole",
     },
     "DIAGNOSTICS_BUCKETS": {
         "audio_video": "Audio of video",
