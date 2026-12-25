@@ -176,6 +176,18 @@ class DiagnosticsPagesTest(unittest.TestCase):
         self.assertIn('7 dagen', status)
         self.assertIn('<dd>0</dd>', status)
 
+    def test_version_accepts_three_and_four_part_hotfix_versions(self):
+        for valid in ('2026.12.19', 'v2026.12.19', '2026.12.19.1', 'v2026.12.19.1', '2026.12.19.12'):
+            with self.subTest(valid=valid):
+                self.assertEqual(analysis_schema.version(valid), valid)
+        for invalid in (
+            '', '   ', 'unknown', '2026.12', 'v2026.12',
+            '2026.12.19.1.2', 'v2026.12.19.1.2', '2026.12.19-rc1',
+            'vv2026.12.19', '2026.12.19.1; DROP TABLE x', None, 2026,
+        ):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(analysis_schema.version(invalid), 'unknown')
+
 
 if __name__ == '__main__':
     unittest.main()

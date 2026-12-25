@@ -60,6 +60,7 @@ dokimasia = [
     "schema.sql",
     "decision-confirm.js",
     "public_suffix_list.dat",
+    "rdap_bootstrap_dns.json",
     "brands/*.json",
     "packs/*.json",
 ]

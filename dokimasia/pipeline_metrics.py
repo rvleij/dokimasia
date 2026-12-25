@@ -77,6 +77,8 @@ def timed_lookup(stage):
                 outcome = "ok"
                 if result.get("reason") == "quota":
                     outcome = "limit"
+                elif stage == "rdap" and result.get("reason") == "unsupported_tld":
+                    outcome = "skipped"
                 elif stage == "rdap" and result.get("status") == "registered_no_age":
                     outcome = "partial"
                 elif stage == "rdap" and result.get("status") != "ok":

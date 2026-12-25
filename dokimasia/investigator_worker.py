@@ -279,6 +279,8 @@ def build_job_payload(
             safe_sig["dsn_outer_clean"] = True
     if signals.get("independent_reply_redirect") is True:
         safe_sig["independent_reply_redirect"] = True
+    if signals.get("reviewed_provider_collision") is True:
+        safe_sig["reviewed_provider_collision"] = True
     if "upgrade_evidence_bound" in signals:
         safe_sig["upgrade_evidence_bound"] = signals["upgrade_evidence_bound"] is True
     safe_facts = {
