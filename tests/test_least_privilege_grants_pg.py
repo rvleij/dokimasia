@@ -254,14 +254,14 @@ class LeastPrivilegeGrantsPGTests(DecisionFixture, unittest.TestCase):
             self._assert_denied(role, "SELECT id FROM relation_call_v2")
             self._assert_denied(role, "INSERT INTO relation_case_v2 DEFAULT VALUES")
 
-    def test_contact_cleanup_is_limited_to_ops_and_empty_harvest_rows(self):
+    def test_contact_cleanup_is_limited_to_workers_and_empty_harvest_rows(self):
         for role in ("dokimasia_worker", "dokimasia_mailbox_worker_base", "dokimasia_monitor",
                      "dokimasia_cards", "dokimasia_recovery", "dokimasia_ops"):
             self._assert_denied(role, "DELETE FROM dokimasia.contact WHERE false")
             self._assert_denied(role, "DELETE FROM dokimasia.rel_effective WHERE false")
-            if role != "dokimasia_ops":
+            if role not in ("dokimasia_worker", "dokimasia_mailbox_worker_base"):
                 self._assert_denied(role, "DELETE FROM dokimasia.contact_harvest_cleanup WHERE false")
-        with closing(db("dokimasia_ops")) as conn, conn.cursor() as cur:
+        with closing(db("dokimasia_worker")) as conn, conn.cursor() as cur:
             cur.execute("""INSERT INTO contact(mailbox,addr,kind,kind_source,in_n,approved_by) VALUES
                 (%s,'active@example.org','onbekend','harvest',1,NULL),
                 (%s,'approved@example.org','onbekend','harvest',0,'operator'),

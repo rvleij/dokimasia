@@ -160,9 +160,12 @@ class ServiceEnvironmentTests(unittest.TestCase):
             for role, spec in services.items():
                 values = spec.get("environment", {})
                 self.assertNotIn("UNRELATED", values)
-                if role in {"ops", "dokimasia"}:
+                if role == "dokimasia":
                     self.assertTrue(values.get("SECOND_CLOUD") == "cloud-marker")
                     self.assertTrue(values.get("SECOND_PASSWORD") == "mail-marker")
+                elif role == "ops":
+                    self.assertTrue(values.get("SECOND_CLOUD") == "cloud-marker")
+                    self.assertNotIn("SECOND_PASSWORD", values)
                 else:
                     self.assertNotIn("SECOND_PASSWORD", values)
                     self.assertNotIn("SECOND_CLOUD", values)
@@ -184,7 +187,12 @@ class ServiceEnvironmentTests(unittest.TestCase):
             }
             for role in ("portal", "ops", "dokimasia"):
                 mounts = {m["target"]: m for m in services[role]["volumes"]}
-                self.assertTrue(mounts["/config"]["read_only"])
+                self.assertTrue(mounts["/config/instance.toml"]["read_only"])
+                self.assertNotIn("/config", mounts)
+                if role in ("portal", "ops"):
+                    self.assertNotIn("/config/mailboxes", mounts)
+                else:
+                    self.assertTrue(mounts["/config/mailboxes"]["read_only"])
                 self.assertNotIn("/var/run/docker.sock", mounts)
                 self.assertEqual(set(services[role]["networks"]), expected_nets[role])
             for target in ("/state", "/state-ops", "/state-watchdog"):

@@ -190,6 +190,74 @@ def mailbox_path(config: Path, label: str, configured: str) -> Path:
     raise FileNotFoundError("missing mailbox TOML")
 
 
+def _mailbox_slug(label: str) -> str:
+    raw = (label or "").strip().lower()
+    slug = re.sub(r"[^a-z0-9_]+", "_", raw).strip("_")
+    if not slug or not re.match(r"^[a-z]", slug):
+        slug = "mb_" + slug
+    if slug != raw or len(slug) > 40:
+        suffix = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
+        slug = f"{slug[:31]}_{suffix}"
+    return slug
+
+
+def mailbox_db_role(label: str) -> str:
+    """Deterministic PostgreSQL login role name for an isolated per-mailbox worker."""
+    return f"dokimasia_mb_{_mailbox_slug(label)}"
+
+
+def mailbox_db_env_key(label: str) -> str:
+    """Host .env variable name holding the isolated per-mailbox worker PostgreSQL password."""
+    return f"DOKIMASIA_MB_{_mailbox_slug(label).upper()}_PGPASSWORD"
+
+
+def _load_mailbox_raw_for_host(config: Path, label: str, configured: str) -> dict:
+    path = mailbox_path(config, label, configured)
+    with path.open("rb") as stream:
+        cfg = tomllib.load(stream)
+    # `[db].dsn_env = "DOKIMASIA_DSN"` is the child-process lookup name synthesized
+    # inside the container by runner/ops from least-privilege role credentials — never
+    # project host-level `DOKIMASIA_DSN` into `.service-env/{dokimasia,ops}`.
+    cfg_for_host = dict(cfg)
+    db_sec = cfg_for_host.get("db")
+    if isinstance(db_sec, dict) and db_sec.get("dsn_env") == "DOKIMASIA_DSN":
+        db_copy = dict(db_sec)
+        db_copy.pop("dsn_env", None)
+        cfg_for_host["db"] = db_copy
+    return cfg_for_host
+
+
+def imap_credential_names(config: Path) -> set[str]:
+    """Return every configured IMAP credential env var name across all mailboxes."""
+    instance = config / "instance.toml"
+    inst = load_instance(instance)
+    imap_keys: set[str] = {"DOKIMASIA_IMAP_PW_PRIMARY"}
+    for label, entry in inst.mailboxes.items():
+        cfg = _load_mailbox_raw_for_host(config, label, entry.config)
+        imap_keys.update(references(cfg.get("imap", {})))
+    return imap_keys
+
+
+def mailbox_projections(config: Path) -> dict[str, set[str]]:
+    """Return per-mailbox worker env var projections (`dokimasia-<label>` -> var names)."""
+    instance = config / "instance.toml"
+    inst = load_instance(instance)
+    with instance.open("rb") as stream:
+        raw = tomllib.load(stream)
+    notify = references(raw.get("notifications", {}))
+    web_search = references(raw.get("web_search", {}))
+    per_mb: dict[str, set[str]] = {}
+    for label, entry in inst.mailboxes.items():
+        cfg_for_host = _load_mailbox_raw_for_host(config, label, entry.config)
+        names = set(web_search) | set(notify)
+        names.update(references(cfg_for_host))
+        names.update(references(raw["mailboxes"][label]))
+        if names & (_OWNER | _BACKUP_DB | _RECOVERY_DB):
+            raise ValueError(f"mailbox {label!r} must not reference owner, backup, or recovery credentials")
+        per_mb[label] = names
+    return per_mb
+
+
 def projections(config: Path) -> dict[str, set[str]]:
     instance = config / "instance.toml"
     inst = load_instance(instance)
@@ -198,24 +266,15 @@ def projections(config: Path) -> dict[str, set[str]]:
     portal = references(raw.get("portal", {}))
     notify = references(raw.get("notifications", {}))
     worker = references(raw.get("web_search", {}))
-    # The scheduler still runs baseline, backfill, and configured model jobs until PR 3.4.
-    ops = set()
+    # Option B: ops is IMAP-free (baseline and profile-backfill run in mailbox workers).
+    ops: set[str] = set()
+    imap_keys: set[str] = set()
     for label, entry in inst.mailboxes.items():
-        path = mailbox_path(config, label, entry.config)
-        with path.open("rb") as stream:
-            cfg = tomllib.load(stream)
-        # `[db].dsn_env = "DOKIMASIA_DSN"` is the child-process lookup name synthesized
-        # inside the container by runner/ops from least-privilege role credentials — never
-        # project host-level `DOKIMASIA_DSN` into `.service-env/{dokimasia,ops}`.
-        cfg_for_host = dict(cfg)
-        db_sec = cfg_for_host.get("db")
-        if isinstance(db_sec, dict) and db_sec.get("dsn_env") == "DOKIMASIA_DSN":
-            db_copy = dict(db_sec)
-            db_copy.pop("dsn_env", None)
-            cfg_for_host["db"] = db_copy
+        cfg_for_host = _load_mailbox_raw_for_host(config, label, entry.config)
         worker.update(references(cfg_for_host))
         worker.update(references(raw["mailboxes"][label]))
-        for section in ("imap", "db", "llm"):
+        imap_keys.update(references(cfg_for_host.get("imap", {})))
+        for section in ("db", "llm"):
             ops.update(references(cfg_for_host.get(section, {})))
     if notify & (worker | _OWNER | _ALL_ROLE_DB | DEFAULT_MAILBOX_KEYS):
         raise ValueError("use distinct notification credentials")
@@ -223,6 +282,8 @@ def projections(config: Path) -> dict[str, set[str]]:
         raise ValueError("portal credentials must be distinct from mailbox, notification and owner credentials")
     if (worker | ops) & (_OWNER | _BACKUP_DB | _RECOVERY_DB):
         raise ValueError("runtime services must not reference owner, backup, or recovery credentials")
+    if ops & imap_keys:
+        raise ValueError("ops credentials must be distinct from mailbox IMAP credentials")
     return {"dokimasia": worker | notify, "ops": ops | notify,
             "watchdog": notify, "portal": portal}
 
@@ -294,15 +355,61 @@ def write_container_manifest(path: Path, payload: dict) -> None:
                 pass
 
 
+def build_nonsecret_manifests(config: Path) -> tuple[dict, dict]:
+    """Build non-secret ops & portal metadata manifests (zero passwords/API keys/IMAP hosts)."""
+    inst = load_instance(config / "instance.toml")
+    ops_mailboxes: dict[str, dict] = {}
+    portal_mailboxes: dict[str, dict] = {}
+    for label, entry in sorted(inst.mailboxes.items()):
+        cfg = _load_mailbox_raw_for_host(config, label, entry.config)
+        acts = cfg.get("actions") if isinstance(cfg.get("actions"), dict) else {}
+        mode = str(acts.get("mode") or "").strip().lower()
+        if mode not in ("dark", "card_only", "flag_only", "move"):
+            mode = ""
+        db_cfg = cfg.get("db") if isinstance(cfg.get("db"), dict) else {}
+        imap_cfg = cfg.get("imap") if isinstance(cfg.get("imap"), dict) else {}
+        health_path = str(db_cfg.get("health_path") or "").strip()
+        if not health_path and imap_cfg.get("db_path"):
+            health_path = str(imap_cfg["db_path"]) + ".health"
+        try:
+            idle_s = int(imap_cfg.get("idle_seconds", 1500))
+        except (TypeError, ValueError):
+            idle_s = 1500
+        try:
+            poll_s = int(imap_cfg.get("poll_seconds", 10))
+        except (TypeError, ValueError):
+            poll_s = 10
+        ops_mailboxes[label] = {
+            "address": entry.address,
+            "mode": mode,
+            "health_path": health_path,
+            "idle_seconds": idle_s,
+            "poll_seconds": poll_s,
+        }
+        portal_mailboxes[label] = {
+            "address": entry.address,
+            "mode": mode,
+            "health_path": health_path,
+        }
+    return (
+        {"schema": 1, "mailboxes": ops_mailboxes},
+        {"schema": 1, "mailboxes": portal_mailboxes},
+    )
+
+
 def prepare(config: Path) -> None:
     mappings = projections(config)
+    per_mb = mailbox_projections(config)
     _prepare_initdb(config.parent)
     dest = config / ".service-env"
     if dest.is_symlink():
         raise ValueError("service environment directory cannot be a symbolic link")
     dest.mkdir(mode=0o700, exist_ok=True)
     dest.chmod(0o700)
-    for service, names in mappings.items():
+    all_env_files = dict(mappings)
+    for label, names in per_mb.items():
+        all_env_files[f"dokimasia-{label}"] = names
+    for service, names in all_env_files.items():
         text = "".join(name + "\n" for name in sorted(names))
         path = dest / service
         if path.is_symlink():
@@ -326,6 +433,9 @@ def prepare(config: Path) -> None:
                     os.unlink(tmp_path)
                 except OSError:
                     pass
+    ops_manifest, portal_manifest = build_nonsecret_manifests(config)
+    write_container_manifest(config / ".ops-manifest.json", ops_manifest)
+    write_container_manifest(config / ".portal-manifest.json", portal_manifest)
 
 
 def validate_rendered(config: Path, rendered: dict) -> None:
@@ -334,6 +444,9 @@ def validate_rendered(config: Path, rendered: dict) -> None:
     if not services:
         raise ValueError("no Compose services")
     mappings = projections(config)
+    per_mb = mailbox_projections(config)
+    all_mb_db_keys = {mailbox_db_env_key(lbl) for lbl in per_mb}
+    imap_keys = imap_credential_names(config)
     mailbox = (mappings["dokimasia"] - mappings["watchdog"] - _OWNER) | DEFAULT_MAILBOX_KEYS
     portal = mappings["portal"] | {
         "DOKIMASIA_PORTAL_PW_ADMIN",
@@ -342,23 +455,30 @@ def validate_rendered(config: Path, rendered: dict) -> None:
         "DOKIMASIA_PORTAL_SESSION_SECRET_PREV",
     }
     prohibited = {
-        "portal": mailbox | _OWNER | _WORKER_DB | _OPS_DB | _MONITOR_DB | _BACKUP_DB | _RECOVERY_DB | mappings["watchdog"],
+        "portal": mailbox | _OWNER | _WORKER_DB | _OPS_DB | _MONITOR_DB | _BACKUP_DB | _RECOVERY_DB | all_mb_db_keys | mappings["watchdog"],
         "migrate": mailbox | portal | {"DOKIMASIA_CARD_SECRET", "DOKIMASIA_CARD_SECRET_PREV"},
-        "postgres": mailbox | portal | _ALL_ROLE_DB | {"DOKIMASIA_CARD_SECRET", "DOKIMASIA_CARD_SECRET_PREV", "PGPASSWORD", "DOKIMASIA_DSN"},
-        "ops": portal | _OWNER | _CARDS_DB | _WORKER_DB | _MONITOR_DB | _BACKUP_DB | _RECOVERY_DB,
-        "dokimasia": portal | _OWNER | _CARDS_DB | _OPS_DB | _MONITOR_DB | _BACKUP_DB | _RECOVERY_DB,
-        "watchdog": mailbox | portal | _OWNER | _CARDS_DB | _WORKER_DB | _OPS_DB | _BACKUP_DB | _RECOVERY_DB,
-        "status": mailbox | portal | _OWNER | _CARDS_DB | _WORKER_DB | _OPS_DB | _BACKUP_DB | _RECOVERY_DB,
-        "egress-proxy": mailbox | portal | _OWNER | _ALL_ROLE_DB | mappings["watchdog"] | {"DOKIMASIA_CARD_SECRET", "DOKIMASIA_CARD_SECRET_PREV"},
-        "admin": mailbox | portal | _OWNER | _ALL_ROLE_DB | mappings["watchdog"] | {"DOKIMASIA_CARD_SECRET", "DOKIMASIA_CARD_SECRET_PREV"},
+        "postgres": mailbox | portal | _ALL_ROLE_DB | all_mb_db_keys | {"DOKIMASIA_CARD_SECRET", "DOKIMASIA_CARD_SECRET_PREV", "PGPASSWORD", "DOKIMASIA_DSN"},
+        "ops": imap_keys | portal | _OWNER | _CARDS_DB | _WORKER_DB | _MONITOR_DB | _BACKUP_DB | _RECOVERY_DB | all_mb_db_keys,
+        "dokimasia": portal | _OWNER | _CARDS_DB | _OPS_DB | _MONITOR_DB | _BACKUP_DB | _RECOVERY_DB | all_mb_db_keys,
+        "watchdog": mailbox | portal | _OWNER | _CARDS_DB | _WORKER_DB | _OPS_DB | _BACKUP_DB | _RECOVERY_DB | all_mb_db_keys,
+        "status": mailbox | portal | _OWNER | _CARDS_DB | _WORKER_DB | _OPS_DB | _BACKUP_DB | _RECOVERY_DB | all_mb_db_keys,
+        "egress-proxy": mailbox | portal | _OWNER | _ALL_ROLE_DB | all_mb_db_keys | mappings["watchdog"] | {"DOKIMASIA_CARD_SECRET", "DOKIMASIA_CARD_SECRET_PREV"},
+        "admin": mailbox | portal | _OWNER | _ALL_ROLE_DB | all_mb_db_keys | mappings["watchdog"] | {"DOKIMASIA_CARD_SECRET", "DOKIMASIA_CARD_SECRET_PREV"},
     }
     _runtime_non_owner_services = {"portal", "ops", "dokimasia", "watchdog", "status", "egress-proxy", "admin"}
     for role, spec in services.items():
         env_map = {k: str(v) for k, v in (spec.get("environment") or {}).items() if v is not None}
         env = set(env_map)
-        banned = prohibited.get(role, set())
+        banned = set(prohibited.get(role, set()))
         if role.startswith("dokimasia-"):
-            banned = prohibited["dokimasia"]
+            mb_label = role[len("dokimasia-"):]
+            banned |= (prohibited["dokimasia"] - {mailbox_db_env_key(mb_label)})
+            if mb_label in per_mb:
+                own_keys = per_mb[mb_label]
+                for other_label, other_keys in per_mb.items():
+                    if other_label != mb_label:
+                        banned |= (other_keys - own_keys)
+                        banned.add(mailbox_db_env_key(other_label))
         if env & banned:
             raise ValueError(f"{role} receives unrelated or owner credentials")
         if role in _runtime_non_owner_services or role.startswith("dokimasia-"):
@@ -397,6 +517,22 @@ def validate_rendered(config: Path, rendered: dict) -> None:
                     or tgt.startswith("/admin-backups/")
                 ):
                     raise ValueError(f"{role} must not mount privileged admin volume {src or tgt}")
+                if role in {"ops", "portal", "watchdog", "status"}:
+                    if "/mailboxes" in tgt or tgt.endswith(".service-env") or "/.service-env" in tgt:
+                        raise ValueError(f"{role} must not mount mailbox configs or .service-env ({tgt})")
+                if role.startswith("dokimasia-"):
+                    mb_label = role[len("dokimasia-"):]
+                    if mb_label in per_mb:
+                        if tgt in {"/config", "/config/mailboxes"} or "/.service-env" in tgt:
+                            raise ValueError(f"{role} must mount only its own mailbox TOML, not {tgt}")
+                        for other_label in per_mb:
+                            if other_label != mb_label and (
+                                tgt.endswith(f"/{other_label}.toml")
+                                or tgt.endswith(f"/{other_label}-pg.toml")
+                                or src.endswith(f"/{other_label}.toml")
+                                or src.endswith(f"/{other_label}-pg.toml")
+                            ):
+                                raise ValueError(f"{role} must not mount sibling mailbox config ({other_label})")
             if spec.get("group_add"):
                 raise ValueError(f"{role} must not configure group_add (Docker socket group reserved for admin)")
         if role == "attachment-extractor":
@@ -434,6 +570,13 @@ def validate_rendered(config: Path, rendered: dict) -> None:
         path = config / ".service-env" / role
         if not path.is_file() or path.read_text().splitlines() != sorted(names):
             raise ValueError("stale service variable names")
+    for label, names in per_mb.items():
+        svc_name = f"dokimasia-{label}"
+        if svc_name not in services:
+            continue
+        path = config / ".service-env" / svc_name
+        if not path.is_file() or path.read_text().splitlines() != sorted(names):
+            raise ValueError(f"stale per-mailbox service variable names for {svc_name}")
 
 
 def main() -> None:

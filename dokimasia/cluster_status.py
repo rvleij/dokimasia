@@ -614,15 +614,36 @@ def _telemetry_health(labels, ops, state_dir):
         return {}
     root = (state_dir or Path(os.environ.get("DOKIMASIA_STATE_DIR", "/state"))).resolve()
     drops = []
+    manifest_map: dict = {}
+    for mf_name in ('.ops-manifest.json', '.portal-manifest.json'):
+        for mf in (inst.config_dir / mf_name, Path('/config') / mf_name):
+            if mf.is_file():
+                try:
+                    parsed = json.loads(mf.read_text(encoding='utf-8'))
+                    if isinstance(parsed, dict) and isinstance(parsed.get('mailboxes'), dict):
+                        manifest_map = parsed['mailboxes']
+                        break
+                except (OSError, ValueError):
+                    pass
+        if manifest_map:
+            break
     for label in labels:
         try:
-            config = inst.mailboxes[label].config
-            path = inst.resolve_path(config or f'mailboxes/{label}.toml')
-            with path.open('rb') as f:
-                raw = tomllib.load(f)
-            file = raw.get('db', {}).get('health_path')
-            if not file and raw.get('imap', {}).get('db_path'):
-                file = raw['imap']['db_path'] + '.health'
+            file = str((manifest_map.get(label) or {}).get('health_path') or '').strip()
+            if not file:
+                config = inst.mailboxes[label].config
+                path = inst.resolve_path(config or f'mailboxes/{label}.toml')
+                if path.is_file():
+                    with path.open('rb') as f:
+                        raw = tomllib.load(f)
+                    file = raw.get('db', {}).get('health_path')
+                    if not file and raw.get('imap', {}).get('db_path'):
+                        file = raw['imap']['db_path'] + '.health'
+            if not file:
+                for cand in (root / f'{label}.db.health', root / f'{label}.health'):
+                    if cand.is_file():
+                        file = str(cand)
+                        break
             if not file:
                 continue
             health = Path(file).resolve()

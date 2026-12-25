@@ -2588,6 +2588,12 @@ def run_forever(cfg: Config) -> int:
         )
         if started is not None:
             inv_stop, inv_wake, _inv_thread = started
+    maint_stop = None
+    if isinstance(store, Store):
+        from . import worker_jobs as _worker_jobs
+        maint_started = _worker_jobs.start_maintenance_worker(cfg, getattr(store, 'dsn', None))
+        if maint_started is not None:
+            maint_stop, _maint_thread = maint_started
     last_ok_log = (0.0, None, None)
     had_cycle_error = False
     last_ok_poll = 0.0
@@ -2762,6 +2768,8 @@ def run_forever(cfg: Config) -> int:
         behavior_stop.set()
     if inv_stop is not None:
         inv_stop.set()
+    if maint_stop is not None:
+        maint_stop.set()
     box.close()
     store.close()
     if baseline is not None:
