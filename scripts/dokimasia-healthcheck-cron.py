@@ -254,8 +254,14 @@ def main() -> int:
         if os.environ.get('DOKIMASIA_INTEGRITY_MODE', 'component') == 'legacy':
             report = {'verdict': 'ok', 'units': {}}
         elif any(ln.startswith('FAIL integrity:') for ln in lines):
+            import math  # noqa: PLC0415
             report = read_report(report_path())
-            if report['stale'] or report.get('generated_at', 0) < started or report['verdict'] in ('ok', 'warning'):
+            gen_raw = report.get('generated_at', 0)
+            obs_raw = report.get('observed_at', 0)
+            gen_ts = float(gen_raw) if isinstance(gen_raw, (int, float)) and not isinstance(gen_raw, bool) and math.isfinite(gen_raw) else 0.0
+            obs_ts = float(obs_raw) if isinstance(obs_raw, (int, float)) and not isinstance(obs_raw, bool) and math.isfinite(obs_raw) else 0.0
+            fresh_ts = max(gen_ts, obs_ts)
+            if report['stale'] or fresh_ts < started or report['verdict'] in ('ok', 'warning'):
                 # Do not dedupe against an obsolete rollback report.
                 report = {'verdict':'unproven', 'units':{'report':{'state':'unproven', 'reasons':[{'code':'report-missing-or-corrupt'}]}}}
         else:

@@ -1085,3 +1085,61 @@ class MailboxRlsIsolationPgTests(DecisionFixture, unittest.TestCase):
             cur.execute("SELECT count(DISTINCT mailbox), count(proof) FROM dokimasia.profile_manual_portal")
             self.assertEqual(cur.fetchone(), (2, 2))
 
+    def test_worker_review_verify_rls_and_ops_read(self):
+        import types
+        from dokimasia import worker_jobs as wj
+
+        with closing(psycopg2.connect(_admin_dsn())) as admin_conn:
+            with admin_conn, admin_conn.cursor() as cur:
+                cur.execute(
+                    """INSERT INTO dokimasia.mail(
+                           mailbox, uidvalidity, uid, message_id, status, first_seen, decision_evidence
+                       ) VALUES (%s, 1, 901, '<alice-moved@example.test>', 'classified', 200, %s)
+                       ON CONFLICT DO NOTHING""",
+                    (ALICE_MB, json.dumps({"result": {"copied": True, "moved": True, "folder": "AI Reviewed"}})),
+                )
+
+        class _FakeConn:
+            def uid(self, _cmd, _unused, _hdr, _field, mid):
+                return ("OK", [b"777"]) if mid == "<alice-moved@example.test>" else ("OK", [b""])
+
+        class _FakeBox:
+            def __init__(self):
+                self.conn = _FakeConn()
+
+            def connect(self):
+                pass
+
+            def select(self, _folder, readonly=False):
+                assert readonly is True
+
+            def close(self):
+                pass
+
+        cfg = types.SimpleNamespace(
+            imap=types.SimpleNamespace(host="imap.example", port=993, mailbox=ALICE_MB, password="pw"),
+            folders=types.SimpleNamespace(review="AI Reviewed"),
+        )
+        alice_dsn = _login_dsn("dokimasia_mb_alice", ALICE_PW)
+        res = wj.verify_moved_reviews_once(cfg, alice_dsn, now=1_750_000_000.0, mailbox_factory=lambda _c: _FakeBox())
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["checked"], 1)
+
+        # Bound Alice worker CANNOT write Bob's review_verify key.
+        bob_cfg = types.SimpleNamespace(
+            imap=types.SimpleNamespace(host="imap.example", port=993, mailbox=BOB_MB, password="pw"),
+            folders=types.SimpleNamespace(review="AI Reviewed"),
+        )
+        with self.assertRaises(psycopg2.errors.InsufficientPrivilege):
+            wj.verify_moved_reviews_once(bob_cfg, alice_dsn, now=1_750_000_000.0, mailbox_factory=lambda _c: _FakeBox())
+
+        # dokimasia_ops CAN read Alice's review_verify receipt cleanly (zero IMAP on ops).
+        with closing(db("dokimasia_ops")) as oconn, oconn.cursor() as cur:
+            cur.execute("SELECT v FROM dokimasia.meta WHERE k=%s", (f"review_verify:{ALICE_MB}",))
+            row = cur.fetchone()
+            self.assertIsNotNone(row)
+            doc = json.loads(row[0])
+            self.assertEqual(doc["items"]["1:901"]["outcome"], "review_verified")
+            self.assertNotIn("<alice-moved@example.test>", row[0])
+
+

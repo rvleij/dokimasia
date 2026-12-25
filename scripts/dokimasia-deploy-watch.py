@@ -593,6 +593,12 @@ def report_drift(result, drift):
     result['drift_alarm'] = alarm
 
 
+def _use_admin_pub() -> bool:
+    if os.environ.get('DOKIMASIA_ADMIN_PUB_DIR', '').strip():
+        return True
+    return not Path('/var/run/docker.sock').exists() and Path('/admin-pub').is_dir()
+
+
 def tick():
     import hashlib
     import psycopg2
@@ -606,66 +612,88 @@ def tick():
     log_cursors = cache.setdefault('log_cursors', {})
     exec_cache = cache.setdefault('exec_cache', {})
     imap_cache = cache.setdefault('imap_cache', {})
-    record = deployment.read_record()
-    actual = deployment.observe()
+    use_admin_pub = _use_admin_pub()
     now = time.time()
 
-    # Determine which daemons already passed docker-exec config/runtime verification within TTL.
-    approved = approved_hashes()
-    approved_digest = hashlib.sha256(json.dumps(approved, sort_keys=True).encode()).hexdigest()
+    record = None
+    actual = {}
     host_toml_hashes = {}
-    skip_mounted_exec = []
-    for unit, user in deployment.active_daemons().items():
-        item = actual.get(unit)
-        if not item:
-            continue
-        try:
-            toml_sha = deployment.config_proof(unit, item)
-        except Exception:
-            toml_sha = None
-        host_toml_hashes[user] = toml_sha
-        ent = exec_cache.get(unit) or {}
-        if (toml_sha and ent.get('container_id') == item.get('Id')
-                and ent.get('image_id') == item.get('Image')
-                and ent.get('toml_sha') == toml_sha
-                and now - float(ent.get('mounted_at') or 0) < EXEC_CACHE_TTL_S):
-            skip_mounted_exec.append(unit)
+    approved_digest = ''
+    active_log_results = {}
+    mb_snaps = {}
 
-    drift = deployment.differences(record, actual, supervisor=True, skip_mounted_exec=skip_mounted_exec)
-    drift_units = {f.get('unit') for f in drift}
-    for unit, user in deployment.active_daemons().items():
-        item = actual.get(unit)
-        toml_sha = host_toml_hashes.get(user)
-        if item and toml_sha and unit not in skip_mounted_exec and unit not in drift_units:
-            ent = exec_cache.setdefault(unit, {})
-            ent.update(container_id=item.get('Id'), image_id=item.get('Image'),
-                       toml_sha=toml_sha, mounted_at=now)
+    if use_admin_pub:
+        from dokimasia import admin_snapshots as _admin_snapshots
+        snap, snap_stale, snap_reason = _admin_snapshots.read_admin_snapshot('admin-deploy-watch.json', now=now)
+        if snap_stale or not isinstance(snap, dict):
+            drift = [{'unit': 'admin', 'reason': snap_reason or 'admin_snapshot_stale'}]
+            rebooted = []
+        else:
+            drift = list(snap.get('drift') or [])
+            if snap.get('record_error'):
+                drift = [{'unit': 'deployed.json', 'reason': str(snap['record_error'])}] + drift
+            rebooted = list(snap.get('rebooted_units') or [])
+            if isinstance(snap.get('mailboxes'), dict):
+                mb_snaps = snap['mailboxes']
+    else:
+        record = deployment.read_record()
+        actual = deployment.observe()
 
-    rebooted = deployment.rebooted_units(record, actual) if hasattr(deployment, 'rebooted_units') and record else []
+        # Determine which daemons already passed docker-exec config/runtime verification within TTL.
+        approved = approved_hashes()
+        approved_digest = hashlib.sha256(json.dumps(approved, sort_keys=True).encode()).hexdigest()
+        skip_mounted_exec = []
+        for unit, user in deployment.active_daemons().items():
+            item = actual.get(unit)
+            if not item:
+                continue
+            try:
+                toml_sha = deployment.config_proof(unit, item)
+            except Exception:
+                toml_sha = None
+            host_toml_hashes[user] = toml_sha
+            ent = exec_cache.get(unit) or {}
+            if (toml_sha and ent.get('container_id') == item.get('Id')
+                    and ent.get('image_id') == item.get('Image')
+                    and ent.get('toml_sha') == toml_sha
+                    and now - float(ent.get('mounted_at') or 0) < EXEC_CACHE_TTL_S):
+                skip_mounted_exec.append(unit)
+
+        drift = deployment.differences(record, actual, supervisor=True, skip_mounted_exec=skip_mounted_exec)
+        drift_units = {f.get('unit') for f in drift}
+        for unit, user in deployment.active_daemons().items():
+            item = actual.get(unit)
+            toml_sha = host_toml_hashes.get(user)
+            if item and toml_sha and unit not in skip_mounted_exec and unit not in drift_units:
+                ent = exec_cache.setdefault(unit, {})
+                ent.update(container_id=item.get('Id'), image_id=item.get('Image'),
+                           toml_sha=toml_sha, mounted_at=now)
+
+        rebooted = deployment.rebooted_units(record, actual) if hasattr(deployment, 'rebooted_units') and record else []
+
+        # Incremental single-pass docker logs scan per active daemon (feeds both poll_at and log_failures).
+        for user, start in settings['active'].items():
+            item = actual.get('daemon-' + user)
+            if not item:
+                continue
+            cid = item['Id']
+            since_arg = _log_since_arg(log_cursors.get(user), container_id=cid, start_ts=int(start))
+            p = subprocess.run(['docker', 'logs', '--timestamps', '--since', since_arg, cid],
+                               capture_output=True, text=True, timeout=30)
+            if p.returncode:
+                raise RuntimeError('logs unavailable')
+            combined = (p.stdout or '') + '\n' + (p.stderr or '')
+            cur_state = update_log_cursor(log_cursors.get(user), combined, container_id=cid, start_ts=int(start))
+            log_cursors[user] = cur_state
+            notes = []
+            l_fail = cursor_log_failures(cur_state, notes=notes)
+            active_log_results[user] = (l_fail, notes, cur_state.get('last_poll_at'))
+
     samples, rows_by_user = {}, {}
     failures = list(drift)
     drift_result = {}
     report_drift(drift_result, drift)
     pilot_guard = False
-
-    # Incremental single-pass docker logs scan per active daemon (feeds both poll_at and log_failures).
-    active_log_results = {}
-    for user, start in settings['active'].items():
-        item = actual.get('daemon-' + user)
-        if not item:
-            continue
-        cid = item['Id']
-        since_arg = _log_since_arg(log_cursors.get(user), container_id=cid, start_ts=int(start))
-        p = subprocess.run(['docker', 'logs', '--timestamps', '--since', since_arg, cid],
-                           capture_output=True, text=True, timeout=30)
-        if p.returncode:
-            raise RuntimeError('logs unavailable')
-        combined = (p.stdout or '') + '\n' + (p.stderr or '')
-        cur_state = update_log_cursor(log_cursors.get(user), combined, container_id=cid, start_ts=int(start))
-        log_cursors[user] = cur_state
-        notes = []
-        l_fail = cursor_log_failures(cur_state, notes=notes)
-        active_log_results[user] = (l_fail, notes, cur_state.get('last_poll_at'))
 
     with psycopg2.connect(resolve_dsn(), connect_timeout=10) as conn:
         conn.set_session(readonly=True)
@@ -685,10 +713,13 @@ def tick():
                 counts = cur.fetchone()
                 if user == op_user:
                     pilot_guard = bool(counts.get('profile_guard'))
-                if user in active_log_results and active_log_results[user][2] is not None:
+                if use_admin_pub:
+                    mb_info = mb_snaps.get(user)
+                    poll = mb_info.get('last_poll_at') if isinstance(mb_info, dict) else None
+                elif user in active_log_results and active_log_results[user][2] is not None:
                     poll = active_log_results[user][2]
                 else:
-                    poll = last_successful_poll(user) if actual['daemon-' + user] else None
+                    poll = last_successful_poll(user) if actual.get('daemon-' + user) else None
                 samples[mailbox] = {'cursor':cursor['v'] if cursor else None,'mail_stamp':[counts['n'],counts['last']], 'poll_at':poll}
             # Human-closed alerts are excluded from INPUT only; their rows stay untouched.
             exempt = exempt_ids(settings)
@@ -716,36 +747,6 @@ def tick():
                      'first_seen': r['first_seen'],
                      'reason': 'pre_release_missing_decision_evidence'} for r in legacy]
                 local = decision_failures([r for r in rows if r not in legacy])
-                cfg = config(user)
-                if cfg.actions.mode != 'move' or cfg.folders.spam != 'Junk':
-                    local.append({'reason':'unsafe_config'})
-                item = actual['daemon-' + user]
-                if item:
-                    l_fail, notes, _ = active_log_results[user]
-                    local += l_fail
-                    if notes:
-                        rows_by_user[user]['log_notes'] = notes
-                    if item['State']['Running']:
-                        unit = 'daemon-' + user
-                        toml_sha = host_toml_hashes.get(user)
-                        ent = exec_cache.get(unit) or {}
-                        runtime_cached = (
-                            bool(toml_sha)
-                            and ent.get('container_id') == item.get('Id')
-                            and ent.get('image_id') == item.get('Image')
-                            and ent.get('toml_sha') == toml_sha
-                            and ent.get('approved_digest') == approved_digest
-                            and ent.get('runtime_ok') is True
-                            and now - float(ent.get('runtime_at') or 0) < EXEC_CACHE_TTL_S
-                        )
-                        if not runtime_cached:
-                            rf = runtime_failures(runtime_config(user))
-                            local += rf
-                            if not rf and toml_sha:
-                                ent = exec_cache.setdefault(unit, {})
-                                ent.update(container_id=item.get('Id'), image_id=item.get('Image'),
-                                           toml_sha=toml_sha, approved_digest=approved_digest,
-                                           runtime_ok=True, runtime_at=now)
                 outcomes = []
                 for row in rows:
                     try:
@@ -754,55 +755,150 @@ def tick():
                             outcomes.append((row, outcome))
                     except (ValueError, KeyError, TypeError):
                         pass  # decision_failures already reported it
-                moved = [
-                    (r, outcome.get('folder') or cfg.folders.review or 'AI Reviewed')
-                    for r, outcome in outcomes
-                    if outcome.get('moved') and r.get('message_id')
-                ]
-                rows_by_user[user]['moved'] = len(moved)
-                rows_by_user[user]['copied'] = sum(bool(outcome.get('copied')) for _, outcome in outcomes)
-                to_verify = []
-                for row, target_folder in moved:
-                    ikey = f"{mailbox}:{row.get('uidvalidity')}:{row['uid']}:{row['message_id']}"
-                    cached_loc = imap_cache.get(ikey)
-                    if cached_loc and (
-                        cached_loc.get('outcome') == 'operator_relocated'
-                        or (cached_loc.get('outcome') == 'review_verified'
-                            and now - float(cached_loc.get('verified_at') or 0) < IMAP_VERIFY_TTL_S)
-                    ):
-                        if cached_loc['outcome'] == 'review_verified':
-                            rows_by_user[user]['review_verified'].append(row['uid'])
-                        else:
-                            rows_by_user[user]['operator_relocated'].append({
-                                'uid': row['uid'], 'folder': cached_loc['folder'],
-                                'found_uids': cached_loc['found_uids']})
+
+                if use_admin_pub:
+                    mb_info = mb_snaps.get(user)
+                    if not isinstance(mb_info, dict):
+                        local.append({'reason': 'missing_admin_mailbox_snapshot'})
+                        default_review = 'AI Reviewed'
                     else:
-                        to_verify.append((row, ikey, target_folder))
-                if to_verify:
-                    from dokimasia.imap_client import Mailbox
-                    box = Mailbox(cfg.imap.host,cfg.imap.port,cfg.imap.mailbox,cfg.imap.password)
-                    try:
-                        box.connect()
-                        for row, ikey, target_folder in to_verify:
-                            location = verify_review_location(box, row['message_id'], review_folder=target_folder)
-                            if location['outcome'] == 'moved_message_missing_in_review':
-                                local.append({'reason':'moved_message_missing_in_review','uid':row['uid']})
-                                imap_cache.pop(ikey, None)
-                            elif location['outcome'] == 'review_verified':
+                        default_review = str(mb_info.get('review_folder') or 'AI Reviewed')
+                        if not mb_info.get('config_safe'):
+                            local.append({'reason': 'unsafe_config'})
+                        local.extend(mb_info.get('log_failures') or [])
+                        if mb_info.get('log_notes'):
+                            rows_by_user[user]['log_notes'] = list(mb_info['log_notes'])
+                        if mb_info.get('running'):
+                            local.extend(mb_info.get('runtime_failures') or [])
+                    moved = [
+                        (r, outcome.get('folder') or default_review)
+                        for r, outcome in outcomes
+                        if outcome.get('moved') and r.get('message_id')
+                    ]
+                    rows_by_user[user]['moved'] = len(moved)
+                    rows_by_user[user]['copied'] = sum(bool(outcome.get('copied')) for _, outcome in outcomes)
+                    if moved:
+                        cur.execute('SELECT v FROM dokimasia.meta WHERE k=%s', ('review_verify:' + mailbox.lower(),))
+                        rv_row = cur.fetchone()
+                        rv_items = {}
+                        rv_corrupt = False
+                        if rv_row and rv_row.get('v') is not None:
+                            if not isinstance(rv_row.get('v'), str):
+                                rv_corrupt = True
+                            else:
+                                try:
+                                    rv_doc = json.loads(rv_row['v'])
+                                    if isinstance(rv_doc, dict) and isinstance(rv_doc.get('items'), dict):
+                                        rv_items = rv_doc['items']
+                                    else:
+                                        rv_corrupt = True
+                                except ValueError:
+                                    rv_corrupt = True
+                        if rv_corrupt:
+                            local.append({'reason': 'review_verify_corrupt'})
+                        recent_moved = moved[-200:]
+                        for row, _target_folder in recent_moved:
+                            rkey = f"{row.get('uidvalidity')}:{row['uid']}"
+                            rv = rv_items.get(rkey)
+                            if not isinstance(rv, dict):
+                                raw_seen = row.get('first_seen')
+                                age_s = (now - float(raw_seen)) if isinstance(raw_seen, (int, float)) else 0.0
+                                if age_s > 1200.0:
+                                    local.append({'reason': 'review_verify_missing_or_stale', 'uid': row['uid']})
+                                else:
+                                    rows_by_user[user].setdefault('review_verify_pending', []).append(row['uid'])
+                            elif rv.get('outcome') == 'moved_message_missing_in_review':
+                                local.append({'reason': 'moved_message_missing_in_review', 'uid': row['uid']})
+                            elif rv.get('outcome') == 'review_verified':
                                 rows_by_user[user]['review_verified'].append(row['uid'])
-                                imap_cache[ikey] = {'outcome': 'review_verified', 'verified_at': now}
+                            elif rv.get('outcome') == 'operator_relocated':
+                                rows_by_user[user]['operator_relocated'].append({
+                                    'uid': row['uid'],
+                                    'folder': str(rv.get('folder') or ''),
+                                    'found_uids': list(rv.get('found_uids') or []),
+                                })
+                            else:
+                                local.append({'reason': 'review_verify_invalid_outcome', 'uid': row['uid']})
+                else:
+                    cfg = config(user)
+                    if cfg.actions.mode != 'move' or cfg.folders.spam != 'Junk':
+                        local.append({'reason':'unsafe_config'})
+                    item = actual['daemon-' + user]
+                    if item:
+                        l_fail, notes, _ = active_log_results[user]
+                        local += l_fail
+                        if notes:
+                            rows_by_user[user]['log_notes'] = notes
+                        if item['State']['Running']:
+                            unit = 'daemon-' + user
+                            toml_sha = host_toml_hashes.get(user)
+                            ent = exec_cache.get(unit) or {}
+                            runtime_cached = (
+                                bool(toml_sha)
+                                and ent.get('container_id') == item.get('Id')
+                                and ent.get('image_id') == item.get('Image')
+                                and ent.get('toml_sha') == toml_sha
+                                and ent.get('approved_digest') == approved_digest
+                                and ent.get('runtime_ok') is True
+                                and now - float(ent.get('runtime_at') or 0) < EXEC_CACHE_TTL_S
+                            )
+                            if not runtime_cached:
+                                rf = runtime_failures(runtime_config(user))
+                                local += rf
+                                if not rf and toml_sha:
+                                    ent = exec_cache.setdefault(unit, {})
+                                    ent.update(container_id=item.get('Id'), image_id=item.get('Image'),
+                                               toml_sha=toml_sha, approved_digest=approved_digest,
+                                               runtime_ok=True, runtime_at=now)
+                    moved = [
+                        (r, outcome.get('folder') or cfg.folders.review or 'AI Reviewed')
+                        for r, outcome in outcomes
+                        if outcome.get('moved') and r.get('message_id')
+                    ]
+                    rows_by_user[user]['moved'] = len(moved)
+                    rows_by_user[user]['copied'] = sum(bool(outcome.get('copied')) for _, outcome in outcomes)
+                    to_verify = []
+                    for row, target_folder in moved:
+                        ikey = f"{mailbox}:{row.get('uidvalidity')}:{row['uid']}:{row['message_id']}"
+                        cached_loc = imap_cache.get(ikey)
+                        if cached_loc and (
+                            cached_loc.get('outcome') == 'operator_relocated'
+                            or (cached_loc.get('outcome') == 'review_verified'
+                                and now - float(cached_loc.get('verified_at') or 0) < IMAP_VERIFY_TTL_S)
+                        ):
+                            if cached_loc['outcome'] == 'review_verified':
+                                rows_by_user[user]['review_verified'].append(row['uid'])
                             else:
                                 rows_by_user[user]['operator_relocated'].append({
-                                    'uid': row['uid'], 'folder': location['folder'],
-                                    'found_uids': location['found_uids']})
-                                imap_cache[ikey] = {
-                                    'outcome': 'operator_relocated',
-                                    'folder': location['folder'],
-                                    'found_uids': location['found_uids'],
-                                    'verified_at': now,
-                                }
-                    finally:
-                        box.close()
+                                    'uid': row['uid'], 'folder': cached_loc['folder'],
+                                    'found_uids': cached_loc['found_uids']})
+                        else:
+                            to_verify.append((row, ikey, target_folder))
+                    if to_verify:
+                        from dokimasia.imap_client import Mailbox
+                        box = Mailbox(cfg.imap.host,cfg.imap.port,cfg.imap.mailbox,cfg.imap.password)
+                        try:
+                            box.connect()
+                            for row, ikey, target_folder in to_verify:
+                                location = verify_review_location(box, row['message_id'], review_folder=target_folder)
+                                if location['outcome'] == 'moved_message_missing_in_review':
+                                    local.append({'reason':'moved_message_missing_in_review','uid':row['uid']})
+                                    imap_cache.pop(ikey, None)
+                                elif location['outcome'] == 'review_verified':
+                                    rows_by_user[user]['review_verified'].append(row['uid'])
+                                    imap_cache[ikey] = {'outcome': 'review_verified', 'verified_at': now}
+                                else:
+                                    rows_by_user[user]['operator_relocated'].append({
+                                        'uid': row['uid'], 'folder': location['folder'],
+                                        'found_uids': location['found_uids']})
+                                    imap_cache[ikey] = {
+                                        'outcome': 'operator_relocated',
+                                        'folder': location['folder'],
+                                        'found_uids': location['found_uids'],
+                                        'verified_at': now,
+                                    }
+                        finally:
+                            box.close()
                 failures.extend(dict(f,mailbox=mailbox) for f in local)
     save(RUN/'watch-state.json',state)
     if json.dumps(verified, sort_keys=True) != verified_before or not (RUN/'receipts.json').exists():
@@ -817,7 +913,7 @@ def tick():
             # Visible, never authoritative: an ownerless alert cannot pick a mailbox.
             result['unowned_failures'] = unowned
         result['rollback'] = {}
-        restore_allowed = rollback_phase == 'pre-017'
+        restore_allowed = (rollback_phase == 'pre-017') and (not use_admin_pub)
         if targets and not restore_allowed:
             result['rollback_held'] = sorted(targets)
         for user in sorted(targets) if restore_allowed else ():

@@ -524,24 +524,62 @@ def check_image_freshness(repo: str | None = None,
     return True, f"ok image {container} is newer than {worst}"
 
 
+def _use_admin_pub() -> bool:
+    if os.environ.get("DOKIMASIA_ADMIN_PUB_DIR", "").strip():
+        return True
+    return not pathlib.Path("/var/run/docker.sock").exists() and pathlib.Path("/admin-pub").is_dir()
+
+
+def _format_integrity_result(result: dict) -> tuple[bool, str]:
+    from .integrity import exit_code
+
+    details = []
+    for unit, row in result["units"].items():
+        for component, evidence in row.get("components", {}).items():
+            codes = ",".join(r["code"] for r in evidence["reasons"])
+            details.append(unit + "/" + component + "=" + evidence["state"] + ":" + codes)
+        if not row.get("components"):
+            details.append(unit + "=" + row["state"] + ":" + ",".join(r["code"] for r in row.get("reasons", [])))
+    passed = not exit_code(result["verdict"])
+    return passed, ("ok" if passed else "FAIL") + " integrity: " + result["verdict"] + " | " + " | ".join(details)
+
+
 def check_deployment_integrity() -> tuple[bool, str]:
     if os.environ.get('DOKIMASIA_INTEGRITY_MODE', 'component') == 'legacy':
         return check_image_freshness()
     if os.environ.get('DOKIMASIA_HEALTH_IN_CONTAINER'):
         return True, 'skip deployment integrity (in-container)'
-    from .integrity import check, atomic_json, report_path, exit_code
+    from .integrity import VERSION, check, atomic_json, read_admin_report, report_path
+    import time as _time
     try:
+        if _use_admin_pub():
+            report, stale, reason = read_admin_report()
+            observed = _time.time()
+            if stale:
+                unproven = {
+                    'version': VERSION,
+                    'generated_at': observed,
+                    'observed_at': observed,
+                    'verdict': 'unproven',
+                    'units': {
+                        'admin': {
+                            'container': 'dokimasia-admin',
+                            'state': 'unproven',
+                            'components': {},
+                            'reasons': [{'code': reason or 'admin_snapshot_stale'}],
+                        }
+                    },
+                }
+                atomic_json(report_path(), unproven)
+                return False, f"FAIL integrity: unproven {reason or 'admin_snapshot_stale'}"
+            persisted = dict(report)
+            persisted.pop('stale', None)
+            persisted['observed_at'] = observed
+            atomic_json(report_path(), persisted)
+            return _format_integrity_result(persisted)
         result = check()
         atomic_json(report_path(), result)
-        details = []
-        for unit, row in result['units'].items():
-            for component, evidence in row.get('components', {}).items():
-                codes = ','.join(r['code'] for r in evidence['reasons'])
-                details.append(unit+'/'+component+'='+evidence['state']+':'+codes)
-            if not row.get('components'):
-                details.append(unit+'='+row['state']+':'+','.join(r['code'] for r in row.get('reasons', [])))
-        passed = not exit_code(result['verdict'])
-        return passed, ('ok' if passed else 'FAIL')+' integrity: '+result['verdict']+' | '+' | '.join(details)
+        return _format_integrity_result(result)
     except Exception as exc:
         return False, 'FAIL integrity: unproven '+type(exc).__name__
 

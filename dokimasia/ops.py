@@ -154,7 +154,15 @@ def deploy_watch_interval(now, *, deployed_path=None):
         if 0 <= age < POST_DEPLOY_FAST_WINDOW_S:
             return POST_DEPLOY_WATCH_INTERVAL_S
     except OSError:
-        pass
+        if os.environ.get('DOKIMASIA_ADMIN_PUB_DIR', '').strip():
+            from . import admin_snapshots as _admin_snapshots
+            snap, stale, _reason = _admin_snapshots.read_admin_snapshot('admin-deploy-watch.json', now=now)
+            if not stale and isinstance(snap, dict):
+                dep_at = snap.get('deployed_at')
+                if isinstance(dep_at, (int, float)) and not isinstance(dep_at, bool):
+                    age = now - float(dep_at)
+                    if 0 <= age < POST_DEPLOY_FAST_WINDOW_S:
+                        return POST_DEPLOY_WATCH_INTERVAL_S
     return STEADY_WATCH_INTERVAL_S
 
 
