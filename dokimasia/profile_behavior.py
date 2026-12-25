@@ -998,18 +998,32 @@ def _apply_baseline_learning(cur, *, mailbox: str, event_id: int, kind: str,
     sent_at = datetime.fromtimestamp(float(sent_ts), tz=timezone.utc) if sent_ts else now()
     folder, uv, uid = target
     cur.execute(
-        """INSERT INTO dokimasia.msg(mid, sent_at, from_addr, from_dom, direction)
-           VALUES (%s, %s, %s, %s, 'i')
-           ON CONFLICT (mid) DO NOTHING""",
-        (mid, sent_at, from_addr, from_dom),
+        "SELECT to_regprocedure('dokimasia.upsert_mailbox_msg("
+        "text,text,bigint,bigint,text,text,text,timestamptz,text,text,"
+        "text,text,text,boolean,boolean,integer,text,boolean)') IS NOT NULL"
     )
-    cur.execute(
-        """INSERT INTO dokimasia.msg_copy(mailbox, folder, uid, uidvalidity, mid, folder_class, direction)
-           VALUES (%s, %s, %s, %s, %s, %s, 'i')
-           ON CONFLICT (mailbox, folder, uidvalidity, uid) DO UPDATE
-               SET mid = EXCLUDED.mid, folder_class = EXCLUDED.folder_class""",
-        (mailbox, folder, int(uid), int(uv), mid, folder_class),
-    )
+    if bool(_first_val(cur.fetchone())):
+        cur.execute(
+            """SELECT dokimasia.upsert_mailbox_msg(
+                   %s, %s, %s, %s, %s, %s, 'i',
+                   %s, %s, %s, NULL, NULL, NULL, false, false, NULL, NULL, false
+               )""",
+            (mailbox, folder, int(uv), int(uid), mid, folder_class, sent_at, from_addr, from_dom),
+        )
+    else:
+        cur.execute(
+            """INSERT INTO dokimasia.msg(mid, sent_at, from_addr, from_dom, direction)
+               VALUES (%s, %s, %s, %s, 'i')
+               ON CONFLICT (mid) DO NOTHING""",
+            (mid, sent_at, from_addr, from_dom),
+        )
+        cur.execute(
+            """INSERT INTO dokimasia.msg_copy(mailbox, folder, uid, uidvalidity, mid, folder_class, direction)
+               VALUES (%s, %s, %s, %s, %s, %s, 'i')
+               ON CONFLICT (mailbox, folder, uidvalidity, uid) DO UPDATE
+                   SET mid = EXCLUDED.mid, folder_class = EXCLUDED.folder_class""",
+            (mailbox, folder, int(uid), int(uv), mid, folder_class),
+        )
     _refresh_contact_scoped(cur, mailbox, from_addr, fallback_dom=from_dom)
     if not (folder_class == 'archive' and mark_trust_credited and has_prov):
         cur.execute(

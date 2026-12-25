@@ -131,7 +131,8 @@ services:
       - db_worker_net
       - worker_egress
     volumes:
-      - ${DOKIMASIA_CONFIG_DIR:-./config}:/config:ro
+      - ${DOKIMASIA_CONFIG_DIR:-./config}/instance.toml:/config/instance.toml:ro
+      - ${DOKIMASIA_CONFIG_DIR:-./config}/mailboxes:/config/mailboxes:ro
       - type: volume
         source: dokimasia_worker_state
         target: /state
@@ -184,7 +185,7 @@ services:
       - db_worker_net
       - worker_egress
     volumes:
-      - ${DOKIMASIA_CONFIG_DIR:-./config}:/config:ro
+      - ${DOKIMASIA_CONFIG_DIR:-./config}/instance.toml:/config/instance.toml:ro
       - type: volume
         source: dokimasia_worker_state
         target: /state
@@ -265,7 +266,7 @@ services:
       - status_net
       - portal_ingress
     volumes:
-      - ${DOKIMASIA_CONFIG_DIR:-./config}:/config:ro
+      - ${DOKIMASIA_CONFIG_DIR:-./config}/instance.toml:/config/instance.toml:ro
       - type: volume
         source: dokimasia_worker_state
         target: /state
@@ -441,7 +442,7 @@ services:
       - db_worker_net
       - worker_egress
     volumes:
-      - ${DOKIMASIA_CONFIG_DIR:-./config}:/config:ro
+      - ${DOKIMASIA_CONFIG_DIR:-./config}/instance.toml:/config/instance.toml:ro
       - type: volume
         source: dokimasia_worker_state
         target: /state
@@ -514,7 +515,7 @@ services:
     networks:
       - status_net
     volumes:
-      - ${DOKIMASIA_CONFIG_DIR:-./config}:/config:ro
+      - ${DOKIMASIA_CONFIG_DIR:-./config}/instance.toml:/config/instance.toml:ro
       - type: volume
         source: dokimasia_worker_state
         target: /state

@@ -38,6 +38,7 @@ SERIAL_TEST_NAMES = frozenset({
     "test_v1_release_bootstrap_pg.py",
     "test_least_privilege_grants_pg.py",
     "test_backup_restore_pg.py",
+    "test_mailbox_rls_pg.py",
 })
 _PG_MARKER_RE = re.compile(r"DecisionFixture|DOKIMASIA_DECISIONS_TEST_SOCKET")
 _HEAVY_SUBPROC_RE = re.compile(r"extract_sandboxed|pymupdf|tesseract|bwrap|attachment_text")
