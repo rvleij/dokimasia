@@ -10,6 +10,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Sta
 
 ### Fixed
 
+- Migration 027 restores optional live relation matching for the mailbox
+  worker. Compose now forwards hourly and daily live embedding limits to
+  the worker. Live matching remains opt-in and runs after assessment.
 - Migrations now install the `rel_effective` view for sender and domain
   history and label reports. Workers can read enrollment and snapshot
   claims again. `--verify-logins` checks view access for worker and Ops
