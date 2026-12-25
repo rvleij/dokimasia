@@ -346,7 +346,7 @@ def run_host_upgrade(
 
         mig_cmd = [sys.executable, deploy_script, "migrate", "--commit", effective_sha]
         mig_proc = run_cmd(mig_cmd, cwd=install_dir, env=bridge_env, timeout=240)
-        if mig_proc.returncode != 0:
+        if mig_proc.returncode not in (0, 75):
             if BRIDGE_MIGRATE_RETRY_DELAY_S > 0:
                 time.sleep(BRIDGE_MIGRATE_RETRY_DELAY_S)
             mig_proc = run_cmd(mig_cmd, cwd=install_dir, env=bridge_env, timeout=240)

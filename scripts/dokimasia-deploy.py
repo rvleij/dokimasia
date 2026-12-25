@@ -361,54 +361,145 @@ def _expected_migration_hashes(bundle):
     return hashes
 
 
-_LOOPBACK_PG_HOSTS = frozenset({'', '127.0.0.1', 'localhost', '::1', '0.0.0.0'})
 MIGRATE_LOCK_TIMEOUT_S = 15.0
 MIGRATE_LOCK_POLL_S = 0.25
+
+
+def _is_loopback_pg_host(raw_host: str) -> bool:
+    """Return True if a PostgreSQL host/hostaddr points to local loopback, unspecified, or a Unix socket."""
+    h = str(raw_host or '').strip()
+    if not h or h.startswith('/'):
+        return True
+    unbracketed = h[1:-1] if (h.startswith('[') and h.endswith(']')) else h
+    if unbracketed.rstrip('.').lower() == 'localhost':
+        return True
+    try:
+        ip = ipaddress.ip_address(unbracketed)
+        ip = getattr(ip, 'ipv4_mapped', None) or ip
+        return bool(ip.is_loopback or ip.is_unspecified)
+    except ValueError:
+        return False
+
+
+def _parse_libpq_kv_dsn(raw: str) -> list[tuple[str, str]] | None:
+    """Parse a libpq keyword=value DSN respecting spaces around '=' and single-quoted \\' / \\\\ escapes."""
+    n = len(raw)
+    i = 0
+    pairs: list[tuple[str, str]] = []
+    while i < n:
+        while i < n and raw[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        k_start = i
+        while i < n and not raw[i].isspace() and raw[i] != '=':
+            i += 1
+        key = raw[k_start:i]
+        if not key:
+            return None
+        while i < n and raw[i].isspace():
+            i += 1
+        if i >= n or raw[i] != '=':
+            return None
+        i += 1  # consume '='
+        while i < n and raw[i].isspace():
+            i += 1
+        if i >= n:
+            pairs.append((key, ''))
+            break
+        if raw[i] == "'":
+            i += 1
+            val_chars: list[str] = []
+            closed = False
+            while i < n:
+                ch = raw[i]
+                if ch == '\\' and i + 1 < n:
+                    val_chars.append(raw[i + 1])
+                    i += 2
+                    continue
+                if ch == "'":
+                    i += 1
+                    closed = True
+                    break
+                val_chars.append(ch)
+                i += 1
+            if not closed:
+                return None
+            pairs.append((key, ''.join(val_chars)))
+        else:
+            val_chars = []
+            while i < n and not raw[i].isspace():
+                ch = raw[i]
+                if ch == '\\' and i + 1 < n:
+                    val_chars.append(raw[i + 1])
+                    i += 2
+                    continue
+                val_chars.append(ch)
+                i += 1
+            pairs.append((key, ''.join(val_chars)))
+    return pairs
+
+
+def _format_libpq_value(val: str) -> str:
+    """Format a libpq keyword/value string using PostgreSQL single-quote escaping."""
+    if not val or any(c.isspace() or c in ("'", '\\') for c in val):
+        escaped = val.replace('\\', '\\\\').replace("'", "\\'")
+        return f"'{escaped}'"
+    return val
 
 
 def _container_dsn_for_migrate(
     dsn: str,
     *,
-    pg_host: str = 'dokimasia-postgres',
+    pg_host: str = 'postgres',
     pg_port: int = 5432,
 ) -> str:
     """Ensure the DSN passed to containerized `dokimasia-migrate` targets the Compose DB host, not loopback."""
-    from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+    from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
     raw = str(dsn or '').strip()
     if not raw:
         return raw
-    if '://' in raw:
+    host_fmt = f'[{pg_host}]' if (':' in pg_host and not pg_host.startswith('[')) else pg_host
+    if raw.lower().startswith(('postgres://', 'postgresql://')):
         parsed = urlsplit(raw)
         q_pairs = parse_qsl(parsed.query, keep_blank_values=True)
         q_host = next((v.strip() for k, v in q_pairs if k == 'host'), '')
-        host = (q_host or parsed.hostname or '').strip().lower()
-        if host not in _LOOPBACK_PG_HOSTS and not host.startswith('/'):
+        q_hostaddr = next((v.strip() for k, v in q_pairs if k == 'hostaddr'), '')
+        eff_host = q_host or (parsed.hostname or '')
+        if not _is_loopback_pg_host(eff_host) and (not q_hostaddr or not _is_loopback_pg_host(q_hostaddr)):
             return raw
         userinfo, sep, _hostport = parsed.netloc.rpartition('@')
-        new_netloc = f'{userinfo}@{pg_host}:{pg_port}' if sep else f'{pg_host}:{pg_port}'
-        filtered_q = [(k, v) for k, v in q_pairs if k not in ('host', 'port')]
-        return urlunsplit((parsed.scheme, new_netloc, parsed.path, urlencode(filtered_q), parsed.fragment))
-    import shlex
-    tokens = shlex.split(raw)
+        new_netloc = f'{userinfo}@{host_fmt}:{pg_port}' if sep else f'{host_fmt}:{pg_port}'
+        filtered_q = [(k, v) for k, v in q_pairs if k not in ('host', 'port', 'hostaddr')]
+        return urlunsplit((
+            parsed.scheme,
+            new_netloc,
+            parsed.path,
+            urlencode(filtered_q, quote_via=quote),
+            parsed.fragment,
+        ))
+    pairs = _parse_libpq_kv_dsn(raw)
+    if pairs is None:
+        return raw
     kv: dict[str, str] = {}
     order: list[str] = []
-    for tok in tokens:
-        if '=' not in tok:
-            return raw
-        k, v = tok.split('=', 1)
-        kl = k.strip().lower()
+    for k, v in pairs:
+        kl = k.lower()
         if kl not in kv:
             order.append(kl)
         kv[kl] = v
-    host = kv.get('host', '').strip().lower()
-    if host not in _LOOPBACK_PG_HOSTS and not host.startswith('/'):
+    eff_host = kv.get('host', '')
+    eff_hostaddr = kv.get('hostaddr', '')
+    if not _is_loopback_pg_host(eff_host) and (not eff_hostaddr or not _is_loopback_pg_host(eff_hostaddr)):
         return raw
     kv['host'] = pg_host
     kv['port'] = str(pg_port)
+    kv.pop('hostaddr', None)
+    order = [k for k in order if k != 'hostaddr']
     for k in ('host', 'port'):
         if k not in order:
             order.append(k)
-    return ' '.join(f'{k}={shlex.quote(kv[k])}' for k in order)
+    return ' '.join(f'{k}={_format_libpq_value(kv[k])}' for k in order)
 
 
 def _acquire_exclusive_lock(
@@ -430,7 +521,7 @@ def _acquire_exclusive_lock(
             time.sleep(min(max(0.01, float(poll_s)), remaining))
 
 
-def _stage_job_owner_env(run_dir: Path, tx_id: str) -> Path:
+def _stage_job_owner_env(run_dir: Path, tx_id: str, *, pg_host: str = 'postgres') -> Path:
     """Create a job-only 0600 env file containing owner + role passwords for the temporary migration job."""
     from dokimasia.migrate import REQUIRED_COMPOSE_SCHEMA, resolve_dsn
     env_dir = run_dir / 'migrate-env'
@@ -438,7 +529,7 @@ def _stage_job_owner_env(run_dir: Path, tx_id: str) -> Path:
     os.chmod(env_dir, 0o700)
     env_path = env_dir / f'{tx_id}.env'
     compose_schema = os.environ.get('DOKIMASIA_COMPOSE_SCHEMA', '').strip() or str(REQUIRED_COMPOSE_SCHEMA)
-    dsn = _container_dsn_for_migrate(resolve_dsn(host_side=False))
+    dsn = _container_dsn_for_migrate(resolve_dsn(host_side=False), pg_host=pg_host)
     lines = [f'DOKIMASIA_DSN={dsn}', f'DOKIMASIA_COMPOSE_SCHEMA={compose_schema}']
     for key in (
         'DOKIMASIA_CARDS_PGPASSWORD',
@@ -464,19 +555,61 @@ def _stage_job_owner_env(run_dir: Path, tx_id: str) -> Path:
     return env_path
 
 
-def _db_network_for_postgres() -> str:
-    raw = d.command(
-        'docker', 'inspect', '-f', '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}\n{{end}}',
-        'dokimasia-postgres', timeout=10,
-    ).splitlines()
-    for net in raw:
-        name = net.strip()
+def _discover_postgres_target() -> tuple[str, str]:
+    """Discover `(db_network, pg_host)` from the live PostgreSQL container across Compose topologies."""
+    container_ref = ''
+    try:
+        ids = [
+            ln.strip() for ln in d.command(
+                'docker', 'ps', '-q',
+                '--filter', 'label=com.docker.compose.project=dokimasia',
+                '--filter', 'label=com.docker.compose.service=postgres',
+                timeout=10,
+            ).splitlines() if ln.strip()
+        ]
+        if ids:
+            container_ref = ids[0]
+    except subprocess.SubprocessError:
+        container_ref = ''
+    if not container_ref:
+        container_ref = 'dokimasia-postgres'
+
+    try:
+        inspected = json.loads(d.command('docker', 'inspect', container_ref, timeout=10))
+    except (subprocess.SubprocessError, ValueError):
+        return 'dokimasia_db_worker_net', 'postgres'
+    if not isinstance(inspected, list) or not inspected or not isinstance(inspected[0], dict):
+        return 'dokimasia_db_worker_net', 'postgres'
+    info = inspected[0]
+    nets = (info.get('NetworkSettings') or {}).get('Networks') or {}
+    db_net = ''
+    for name in nets:
         if name and ('worker' in name or 'db' in name):
-            return name
-    for net in raw:
-        if net.strip():
-            return net.strip()
-    return 'dokimasia_db_worker_net'
+            db_net = name
+            break
+    if not db_net:
+        for name in nets:
+            if name:
+                db_net = name
+                break
+    if not db_net:
+        db_net = 'dokimasia_db_worker_net'
+
+    labels = (info.get('Config') or {}).get('Labels') or {}
+    service_name = str(labels.get('com.docker.compose.service') or '').strip()
+    aliases = [str(a).strip() for a in ((nets.get(db_net) or {}).get('Aliases') or []) if str(a).strip()]
+    short_id = str(info.get('Id') or '')[:12]
+    container_name = str(info.get('Name') or '').lstrip('/').strip()
+    if service_name and (service_name in aliases or not aliases):
+        pg_host = service_name
+    else:
+        named_aliases = [a for a in aliases if a != short_id]
+        pg_host = named_aliases[0] if named_aliases else (container_name or service_name or 'postgres')
+    return db_net, pg_host
+
+
+def _db_network_for_postgres() -> str:
+    return _discover_postgres_target()[0]
 
 
 def migrate(commit):
@@ -536,8 +669,8 @@ def migrate(commit):
             }
             tx_path.write_text(json.dumps(tx_payload, indent=2, sort_keys=True) + '\n', encoding='utf-8')
             os.chmod(tx_path, 0o600)
-            job_env_path = _stage_job_owner_env(d.RUN, tx_id)
-            db_net = _db_network_for_postgres()
+            db_net, pg_host = _discover_postgres_target()
+            job_env_path = _stage_job_owner_env(d.RUN, tx_id, pg_host=pg_host)
 
             # Ensure non-root container UID matches ownership of 0700/0600 migrate-tx and watch.lock.
             uid, gid = os.getuid(), os.getgid()

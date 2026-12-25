@@ -48,6 +48,21 @@ _REQUIRED_V1_OBJECTS = (
 )
 
 
+def _format_pg_uri(user: str, password: str, host: str, port: str, dbname: str) -> str:
+    """Build a valid PostgreSQL URI handling IPv6 brackets and Unix socket paths."""
+    auth = f"{quote(user, safe='')}:{quote(password, safe='')}" if password else quote(user, safe="")
+    db_q = quote(dbname, safe="")
+    host_clean = host.strip()
+    port_clean = str(port or "5432").strip() or "5432"
+    if host_clean.startswith("/"):
+        return f"postgresql://{auth}@/{db_q}?host={quote(host_clean, safe='')}&port={quote(port_clean, safe='')}"
+    if ":" in host_clean and not host_clean.startswith("["):
+        host_fmt = f"[{host_clean}]"
+    else:
+        host_fmt = host_clean
+    return f"postgresql://{auth}@{host_fmt}:{port_clean}/{db_q}"
+
+
 def _resolve_dsn_from_instance_files(
     environ: dict[str, str] | os._Environ,
     *,
@@ -82,11 +97,7 @@ def _resolve_dsn_from_instance_files(
                 host, port = _baseline._host_side(parts["PGHOST"], parts["PGPORT"])
             else:
                 host, port = parts["PGHOST"].strip(), parts["PGPORT"].strip() or "5432"
-            return (
-                f"postgresql://{quote(parts['PGUSER'], safe='')}:"
-                f"{quote(parts['PGPASSWORD'], safe='')}"
-                f"@{host}:{port}/{quote(parts['PGDATABASE'], safe='')}"
-            )
+            return _format_pg_uri(parts["PGUSER"], parts["PGPASSWORD"], host, port, parts["PGDATABASE"])
     return None
 
 
@@ -110,10 +121,9 @@ def resolve_dsn(
     port = str(environ.get("PGPORT", "5432")).strip() or "5432"
     password = str(environ.get("PGPASSWORD", "") or environ.get("POSTGRES_PASSWORD", ""))
     if host and user and dbname:
-        if host.startswith("/"):
+        if host.startswith("/") and not password:
             return f"host={host} port={port} dbname={dbname} user={user}"
-        auth = f"{quote(user, safe='')}:{quote(password, safe='')}" if password else quote(user, safe="")
-        return f"postgresql://{auth}@{host}:{port}/{quote(dbname, safe='')}"
+        return _format_pg_uri(user, password, host, port, dbname)
 
     fallback = _resolve_dsn_from_instance_files(environ, host_side=host_side)
     if fallback:
@@ -931,12 +941,30 @@ def _atomic_write_json(path: pathlib.Path, payload: dict) -> None:
     os.replace(tmp, path)
 
 
+def _acquire_watch_lock(lock_fh, *, timeout_s: float = 0.0, poll_s: float = 0.2) -> None:
+    """Acquire non-blocking exclusive watch.lock with optional bounded retry (fail-closed BlockingIOError)."""
+    import fcntl
+    import time
+
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    while True:
+        try:
+            fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            time.sleep(min(max(0.01, float(poll_s)), remaining))
+
+
 def run_staged_migration_tx(
     tx_path: pathlib.Path,
     *,
     dsn: str,
     sql_dir: pathlib.Path = SQL_DIR,
     watch_lock_path: pathlib.Path | None = None,
+    watch_lock_timeout_s: float = 0.0,
     cards_password: str | None = None,
     worker_password: str | None = None,
     ops_password: str | None = None,
@@ -952,7 +980,6 @@ def run_staged_migration_tx(
     and PostgreSQL's schema advisory lock held until commit/rollback finishes and
     records the durable outcome back into `tx_path`.
     """
-    import fcntl
     from . import deployed as _deployed
 
     if tx_path.is_symlink():
@@ -973,7 +1000,7 @@ def run_staged_migration_tx(
         lock_target.touch(mode=0o600)
 
     with lock_target.open("r+") as lock_fh:
-        fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _acquire_watch_lock(lock_fh, timeout_s=watch_lock_timeout_s)
         try:
             tx["status"] = "running"
             _atomic_write_json(tx_path, tx)
@@ -1242,6 +1269,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional explicit watch.lock path when running --tx-file",
     )
     ap.add_argument(
+        "--watch-lock-timeout",
+        type=float,
+        default=10.0,
+        help="Seconds to retry exclusive watch.lock acquisition in --tx-file mode before failing closed (default: 10.0)",
+    )
+    ap.add_argument(
         "--dry-run",
         action="store_true",
         help="Run all precondition checks in a read-only transaction and print the JSON plan without mutating PG",
@@ -1290,6 +1323,7 @@ def main(argv: list[str] | None = None) -> int:
                 dsn=dsn,
                 sql_dir=args.sql_dir,
                 watch_lock_path=args.watch_lock,
+                watch_lock_timeout_s=max(0.0, float(args.watch_lock_timeout)),
                 cards_password=cards_pw,
                 worker_password=worker_pw,
                 ops_password=ops_pw,

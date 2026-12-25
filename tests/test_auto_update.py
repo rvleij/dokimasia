@@ -1204,6 +1204,14 @@ class AttestedUpdateTests(AutoUpdateTestBase):
         in_repo_cfg.mkdir(exist_ok=True)
         (in_repo_cfg / "compose.prod.yaml").write_text("# private prod compose inside repo\n")
         (in_repo_cfg / "deployed.json").write_text(json.dumps({"commit": self.old}))
+        # 1. Auto-detected CONFIG/compose.prod.yaml with DOKIMASIA_COMPOSE_BASE unset.
+        with mock.patch.object(deployed, "CONFIG", in_repo_cfg), \
+             mock.patch.dict(os.environ, {
+                 "DOKIMASIA_CONFIG_DIR": str(in_repo_cfg),
+                 "DOKIMASIA_COMPOSE_BASE": "",
+             }):
+            self._assert_hold("external compose layout")
+        # 2. Explicit DOKIMASIA_COMPOSE_BASE pointing to private in-repo Compose file.
         with mock.patch.object(deployed, "CONFIG", in_repo_cfg), \
              mock.patch.dict(os.environ, {
                  "DOKIMASIA_CONFIG_DIR": str(in_repo_cfg),

@@ -458,13 +458,40 @@ class PreSqlComposeSchemaGuardAndHostUpgradeTests(unittest.TestCase):
         self.assertEqual(rc, 0, res)
         self.assertEqual(mig_attempts, 2)
 
+        # Deterministic schema mismatch exit 75 does not waste a retry.
+        mig_75_attempts = 0
+
+        def fake_run_75(cmd, **kwargs):
+            nonlocal mig_75_attempts
+            if "config" in cmd and "--format" in cmd:
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=json.dumps({"services": {"dokimasia": {}, "admin": {}}}), stderr=""
+                )
+            if len(cmd) >= 3 and Path(cmd[1]).name == "dokimasia-deploy.py" and cmd[2] == "migrate":
+                mig_75_attempts += 1
+                return subprocess.CompletedProcess(cmd, 75, stdout="", stderr="schema mismatch")
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+        with mock.patch("dokimasia.host_upgrade.BRIDGE_MIGRATE_RETRY_DELAY_S", 0.0), \
+             mock.patch("dokimasia.auto_update._highest_migration_in_git", return_value=28), \
+             mock.patch("dokimasia.auto_update.backup_database_if_migrating", return_value=("pre-update.dump", 23)):
+            rc75, res75 = hu.run_host_upgrade(
+                tmp,
+                mode="attested-bridge",
+                target_sha="c" * 40,
+                tag="dokimasia:2026.12.20",
+                run_cmd=fake_run_75,
+            )
+        self.assertEqual(rc75, 1, res75)
+        self.assertEqual(mig_75_attempts, 1)
+
     def test_stage_job_owner_env_rewrites_loopback_dsn_and_preserves_container_dsn(self):
         import importlib.util
 
         tmp = Path(tempfile.mkdtemp(prefix="dokimasia-migrate-dsn-"))
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
 
-        # 1. migrate.resolve_dsn(host_side=False) preserves container PGHOST/PGPORT from secrets_file.
+        # 1. migrate.resolve_dsn(host_side=False) preserves container PGHOST/PGPORT, IPv6 brackets, and Unix sockets.
         sec = tmp / "dokimasia.env"
         sec.write_text(
             "PGHOST=dokimasia-postgres\nPGPORT=5432\nPGDATABASE=dokimasia\n"
@@ -480,34 +507,102 @@ class PreSqlComposeSchemaGuardAndHostUpgradeTests(unittest.TestCase):
             mig.resolve_dsn(env=env, host_side=False),
             "postgresql://dokimasia:secret%40pw@dokimasia-postgres:5432/dokimasia",
         )
+        sec_v6 = tmp / "v6.env"
+        sec_v6.write_text(
+            "PGHOST=fd00::1\nPGPORT=5432\nPGDATABASE=dokimasia\nPGUSER=dokimasia\nPGPASSWORD=pw\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            mig.resolve_dsn(env={"DOKIMASIA_SECRETS_FILE": str(sec_v6)}, host_side=False),
+            "postgresql://dokimasia:pw@[fd00::1]:5432/dokimasia",
+        )
+        sec_sock = tmp / "sock.env"
+        sec_sock.write_text(
+            "PGHOST=/var/run/postgresql\nPGPORT=5432\nPGDATABASE=dokimasia\nPGUSER=dokimasia\nPGPASSWORD=pw\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            mig.resolve_dsn(env={"DOKIMASIA_SECRETS_FILE": str(sec_sock)}, host_side=False),
+            "postgresql://dokimasia:pw@/dokimasia?host=%2Fvar%2Frun%2Fpostgresql&port=5432",
+        )
 
-        # 2. _container_dsn_for_migrate / _stage_job_owner_env rewrites loopback DSNs to container host.
+        # 2. _container_dsn_for_migrate / _stage_job_owner_env handles URI & libpq edge cases safely.
         spec = importlib.util.spec_from_file_location("dokimasia_deploy_mod2", ROOT / "scripts" / "dokimasia-deploy.py")
         dep_mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(dep_mod)
 
+        # URI loopback rewrites preserve %20 query params and strip hostaddr.
         self.assertEqual(
-            dep_mod._container_dsn_for_migrate("postgresql://dokimasia:p%40w@127.0.0.1:5433/dokimasia?sslmode=disable"),
-            "postgresql://dokimasia:p%40w@dokimasia-postgres:5432/dokimasia?sslmode=disable",
+            dep_mod._container_dsn_for_migrate(
+                "postgresql://dokimasia:p%40w@127.0.0.1:5433/dokimasia?options=-c%20statement_timeout%3D5000&hostaddr=127.0.0.1"
+            ),
+            "postgresql://dokimasia:p%40w@postgres:5432/dokimasia?options=-c%20statement_timeout%3D5000",
         )
         self.assertEqual(
-            dep_mod._container_dsn_for_migrate("postgresql://dokimasia:pw@localhost:5433/dokimasia"),
-            "postgresql://dokimasia:pw@dokimasia-postgres:5432/dokimasia",
+            dep_mod._container_dsn_for_migrate("postgresql://dokimasia:pw@localhost.:5433/dokimasia"),
+            "postgresql://dokimasia:pw@postgres:5432/dokimasia",
+        )
+        self.assertEqual(
+            dep_mod._container_dsn_for_migrate("postgresql://dokimasia:pw@127.0.1.1:5433/dokimasia"),
+            "postgresql://dokimasia:pw@postgres:5432/dokimasia",
+        )
+        self.assertEqual(
+            dep_mod._container_dsn_for_migrate("postgresql://dokimasia:pw@[::1]:5433/dokimasia"),
+            "postgresql://dokimasia:pw@postgres:5432/dokimasia",
+        )
+        self.assertEqual(
+            dep_mod._container_dsn_for_migrate("postgresql://dokimasia:pw@db.example.com:5432/dokimasia?hostaddr=127.0.0.1"),
+            "postgresql://dokimasia:pw@postgres:5432/dokimasia",
         )
         self.assertEqual(
             dep_mod._container_dsn_for_migrate("postgresql://dokimasia:pw@postgres:5432/dokimasia"),
             "postgresql://dokimasia:pw@postgres:5432/dokimasia",
         )
-        self.assertEqual(
-            dep_mod._container_dsn_for_migrate("host=127.0.0.1 port=5433 dbname=dokimasia user=dokimasia"),
-            "host=dokimasia-postgres port=5432 dbname=dokimasia user=dokimasia",
+
+        # libpq keyword=value DSNs with special password chars (://, \', \\) and spaces around '='.
+        remote_kv = "host=db.example.com port=5432 user=dokimasia password='a://b' dbname=dokimasia"
+        self.assertEqual(dep_mod._container_dsn_for_migrate(remote_kv), remote_kv)
+
+        rewritten_kv = dep_mod._container_dsn_for_migrate(
+            "host = 127.0.0.1 port = 5433 hostaddr=127.0.0.1 dbname=dokimasia user=dokimasia password='a\\'b\\\\c://d'"
         )
+        self.assertEqual(
+            rewritten_kv,
+            "host=postgres port=5432 dbname=dokimasia user=dokimasia password='a\\'b\\\\c://d'",
+        )
+        # Verify round-trip parse of rewritten libpq DSN recovers exact password bytes.
+        parsed_back = dict(dep_mod._parse_libpq_kv_dsn(rewritten_kv))
+        self.assertEqual(parsed_back["host"], "postgres")
+        self.assertEqual(parsed_back["port"], "5432")
+        self.assertEqual(parsed_back["password"], "a'b\\c://d")
+        self.assertNotIn("hostaddr", parsed_back)
+
         with mock.patch("dokimasia.migrate.resolve_dsn", return_value="postgresql://dokimasia:p%40w@127.0.0.1:5433/dokimasia"):
-            env_file = dep_mod._stage_job_owner_env(tmp, "feedface")
+            env_file = dep_mod._stage_job_owner_env(tmp, "feedface", pg_host="postgres")
         self.assertIn(
-            "DOKIMASIA_DSN=postgresql://dokimasia:p%40w@dokimasia-postgres:5432/dokimasia",
+            "DOKIMASIA_DSN=postgresql://dokimasia:p%40w@postgres:5432/dokimasia",
             env_file.read_text(encoding="utf-8").splitlines(),
         )
+
+        # 3. _discover_postgres_target resolves canonical compose.yaml service alias dynamically.
+        def fake_docker_cmd(*args, **kwargs):
+            if args[:2] == ("docker", "ps"):
+                return "abc123456789\n"
+            if args[:2] == ("docker", "inspect"):
+                return json.dumps([{
+                    "Id": "abc123456789deadbeef",
+                    "Name": "/dokimasia-postgres-1",
+                    "Config": {"Labels": {"com.docker.compose.service": "postgres"}},
+                    "NetworkSettings": {
+                        "Networks": {
+                            "dokimasia_db_worker_net": {"Aliases": ["dokimasia-postgres-1", "postgres", "abc123456789"]}
+                        }
+                    },
+                }])
+            raise AssertionError(f"unexpected docker call: {args}")
+
+        with mock.patch.object(dep_mod.d, "command", side_effect=fake_docker_cmd):
+            self.assertEqual(dep_mod._discover_postgres_target(), ("dokimasia_db_worker_net", "postgres"))
 
     def test_deploy_acquire_exclusive_lock_absorbs_brief_contention_and_times_out(self):
         import fcntl
@@ -524,23 +619,27 @@ class PreSqlComposeSchemaGuardAndHostUpgradeTests(unittest.TestCase):
         dep_mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(dep_mod)
 
-        # 1. Brief lock contention resolves cleanly within timeout.
-        holder = lock_path.open("r+")
-        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # 1. Brief lock contention resolves cleanly within timeout (both host deploy.py & container migrate.py).
+        for lock_fn in (
+            lambda fh: dep_mod._acquire_exclusive_lock(fh, timeout_s=1.0, poll_s=0.01),
+            lambda fh: mig._acquire_watch_lock(fh, timeout_s=1.0, poll_s=0.01),
+        ):
+            holder = lock_path.open("r+")
+            fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
-        def release_soon():
-            time.sleep(0.05)
-            fcntl.flock(holder, fcntl.LOCK_UN)
-            holder.close()
+            def release_soon(h=holder):
+                time.sleep(0.05)
+                fcntl.flock(h, fcntl.LOCK_UN)
+                h.close()
 
-        t = threading.Thread(target=release_soon)
-        t.start()
-        try:
-            with lock_path.open("r+") as waiter:
-                dep_mod._acquire_exclusive_lock(waiter, timeout_s=1.0, poll_s=0.01)
-                fcntl.flock(waiter, fcntl.LOCK_UN)
-        finally:
-            t.join()
+            t = threading.Thread(target=release_soon)
+            t.start()
+            try:
+                with lock_path.open("r+") as waiter:
+                    lock_fn(waiter)
+                    fcntl.flock(waiter, fcntl.LOCK_UN)
+            finally:
+                t.join()
 
         # 2. Persistent lock holder still fails closed with BlockingIOError.
         with lock_path.open("r+") as held:
@@ -548,6 +647,10 @@ class PreSqlComposeSchemaGuardAndHostUpgradeTests(unittest.TestCase):
             with lock_path.open("r+") as waiter:
                 with self.assertRaises(BlockingIOError):
                     dep_mod._acquire_exclusive_lock(waiter, timeout_s=0.04, poll_s=0.01)
+                with self.assertRaises(BlockingIOError):
+                    mig._acquire_watch_lock(waiter, timeout_s=0.0, poll_s=0.01)
+                with self.assertRaises(BlockingIOError):
+                    mig._acquire_watch_lock(waiter, timeout_s=0.04, poll_s=0.01)
 
     def test_reconcile_clears_stale_updating_and_consume_events_enforces_operator_only(self):
         tmp = Path(tempfile.mkdtemp(prefix="dokimasia-reconcile-"))
