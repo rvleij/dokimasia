@@ -26,5 +26,6 @@ README.md
 .env.*
 config/
 backups/
+backups-legacy-untrusted/
 .worktrees/
 .last-known-good-sha

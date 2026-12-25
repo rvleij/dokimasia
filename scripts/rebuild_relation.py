@@ -298,7 +298,7 @@ def load_rows(writer, schema):
     cur.execute(
         f"SELECT DISTINCT ON (c.mailbox, r.addr, m.mid) c.mailbox, r.addr, m.mid, m.thread, "
         f"m.sent_at FROM {schema}.msg_recip r JOIN {schema}.msg m ON m.mid = r.mid "
-        f"JOIN {schema}.msg_copy c ON c.mid = m.mid AND c.folder_class = ANY(%s) "
+        f"JOIN {schema}.msg_copy c ON c.mid = m.mid AND c.mailbox = r.mailbox AND c.folder_class = ANY(%s) "
         f"WHERE r.addr <> '' AND NOT EXISTS (SELECT 1 FROM {schema}.msg_copy i "
         f"WHERE i.mailbox = c.mailbox AND i.mid = c.mid AND i.folder_class = ANY(%s))",
         (list(OUT_CLASSES), list(IN_BUCKETS)))

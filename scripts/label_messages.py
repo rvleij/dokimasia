@@ -154,12 +154,17 @@ class LabelWriter:
             out[mid].sort(key=lambda c: c["rank"])
         return out
 
-    def recipient_domains(self, mids: list[str]) -> dict[str, list[str]]:
+    def recipient_domains(self, mids: list[str], mailboxes: list[str] | None = None) -> dict[str, list[str]]:
         if not mids:
             return {}
         with self.db.cursor() as cur:
-            cur.execute(f"SELECT mid, addr FROM {self._t('msg_recip')} WHERE mid = ANY(%s)",
-                        (list(mids),))
+            # Shared labels must never derive from a private Bcc list.
+            sql = f"SELECT mid, addr FROM {self._t('msg_recip')} WHERE mid = ANY(%s) AND kind IN ('to','cc')"
+            args = [list(mids)]
+            if mailboxes is not None:
+                sql += " AND mailbox = ANY(%s)"
+                args.append(list(mailboxes))
+            cur.execute(sql, tuple(args))
             out: dict[str, list[str]] = collections.defaultdict(list)
             for mid, addr in cur.fetchall():
                 dom_part = addr.rpartition("@")[1].strip("<>").replace(">", "")
@@ -188,7 +193,7 @@ class LabelWriter:
             "    WHERE c.mailbox = ANY(%s) AND c.folder_class IN ('inbox','archive','other')"
             "  UNION ALL"
             f"  SELECT c.mailbox, r.addr AS addr, r.mid, m.intent"
-            f"    FROM {t_c} c JOIN {t_r} r ON r.mid = c.mid JOIN {t_m} m ON m.mid = c.mid"
+            f"    FROM {t_c} c JOIN {t_r} r ON r.mid = c.mid AND r.mailbox = c.mailbox JOIN {t_m} m ON m.mid = c.mid"
             "    WHERE c.mailbox = ANY(%s) AND c.folder_class IN ('sent','draft')"
             ") q"
         )
@@ -339,7 +344,7 @@ def run(store, *, mailboxes: list[str] | None, relabel: bool = False,
     #    --dry-run, or without a model: those just report the split) ---------------
     if remaining and write and not rules_only and model is not None:
         mids = [m["mid"] for m in remaining if m.get("from_addr")]
-        recipients_by_mid = store.recipient_domains(mids)
+        recipients_by_mid = store.recipient_domains(mids, mailboxes)
         copies_by_mid = store.copies_of(mids, mailboxes) if bodies is not None else {}
         pending: list[dict] = []
         for m in remaining:

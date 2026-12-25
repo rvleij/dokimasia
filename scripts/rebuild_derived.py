@@ -63,7 +63,7 @@ DERIVE_SQL = (
     "         (c.folder_class = 'trash') AS is_trash "
     "  FROM msg_copy c JOIN msg m ON m.mid = c.mid WHERE m.from_addr <> ''), "
     "outm AS (SELECT DISTINCT c.mailbox, r.addr, c.mid "
-    "  FROM msg_recip r JOIN msg_copy c ON c.mid = r.mid "
+    "  FROM msg_recip r JOIN msg_copy c ON c.mailbox = r.mailbox AND c.mid = r.mid "
     "  WHERE c.folder_class IN ('sent','draft') "
     "    AND NOT EXISTS (SELECT 1 FROM msg_copy i WHERE i.mailbox = c.mailbox "
     "                    AND i.mid = c.mid AND i.folder_class IN ('inbox','archive','other'))), "
@@ -119,7 +119,7 @@ SCOPED_SQL = (
     "SELECT w.mailbox, m.from_addr AS addr FROM {s}_sd_written w "
     "JOIN msg m ON m.mid = w.mid WHERE m.from_addr <> '' "
     "UNION "
-    "SELECT w.mailbox, r.addr FROM {s}_sd_written w JOIN msg_recip r ON r.mid = w.mid",
+    "SELECT w.mailbox, r.addr FROM {s}_sd_written w JOIN msg_recip r ON r.mailbox = w.mailbox AND r.mid = w.mid",
     # the same derivation as DERIVE_SQL, restricted to the affected pairs
     "CREATE TEMP TABLE {s}_sd_derived ON COMMIT DROP AS "
     "WITH sender AS ("
@@ -131,7 +131,7 @@ SCOPED_SQL = (
     "  JOIN {s}_sd_aff a ON a.mailbox = c.mailbox AND a.addr = m.from_addr "
     "  WHERE m.from_addr <> ''), "
     "outm AS (SELECT DISTINCT c.mailbox, r.addr, c.mid "
-    "  FROM msg_recip r JOIN msg_copy c ON c.mid = r.mid "
+    "  FROM msg_recip r JOIN msg_copy c ON c.mailbox = r.mailbox AND c.mid = r.mid "
     "  JOIN {s}_sd_aff a ON a.mailbox = c.mailbox AND a.addr = r.addr "
     "  WHERE c.folder_class IN ('sent','draft') "
     "    AND NOT EXISTS (SELECT 1 FROM msg_copy i WHERE i.mailbox = c.mailbox "

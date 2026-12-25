@@ -491,6 +491,7 @@ class RegistryClientTests(AutoUpdateTestBase):
                     with self.assertRaises(au.RegistryError):
                         au.validate_registry_url("https://ghcr.io/v2/", allowed_hosts={"ghcr.io"}, check_dns=True)
 
+    @mock.patch.dict(os.environ, {"HTTPS_PROXY": "", "https_proxy": ""})
     def test_blob_redirect_strips_bearer_cross_host_and_blocks_private_redirect(self):
         seen_headers: list[dict[str, str]] = []
 
@@ -906,62 +907,90 @@ class NotificationAndOutboxTests(AutoUpdateTestBase):
 
 
 class BackupTests(AutoUpdateTestBase):
-    def test_backup_skips_creates_verifies_and_prunes(self):
-        cfg = inst.AutoUpdateCfg(enabled=True, backup_before_migration=True, backup_retain=2)
+    def setUp(self):
+        super().setUp()
+        self.version = 29
+        self.cfg = inst.AutoUpdateCfg(enabled=True, backup_before_migration=True, backup_retain=2)
+        self.source = {
+            "PGHOST": "postgres", "PGUSER": "owner", "PGDATABASE": "mail_db",
+            "PGPASSWORD": "owner-only", "DOKIMASIA_BACKUP_PGPASSWORD": "backup-only",
+            "DOKIMASIA_WORKER_PGPASSWORD": "unused-worker",
+        }
+        self.rendered = {
+            "services": {"migrate": {"environment": self.source}},
+            "networks": {"db_worker_net": {"name": "project_worker"}},
+            "volumes": {"dokimasia_admin_backups": {"name": "private_backups"}},
+        }
+        self.enterContext(mock.patch.object(au, "_run_cmd", side_effect=self.probe))
+        self.job = self.enterContext(mock.patch.object(au.subprocess, "run", side_effect=self.fake_job))
 
-        def fake_psql_and_dump(cmd, **kwargs):
-            if cmd[:2] == ["docker", "ps"]:
-                return _completed(cmd, stdout="pg-cid-1\n")
-            if "to_regclass" in " ".join(cmd):
-                return _completed(cmd, stdout="t\n")
-            if "MAX(version)" in " ".join(cmd):
-                return _completed(cmd, stdout="5\n")
-            raise AssertionError(cmd)
+    def probe(self, cmd, **kwargs):
+        if cmd[:2] == ["docker", "ps"]:
+            return _completed(cmd, stdout="pg-cid-1\n")
+        if "to_regclass" in " ".join(cmd):
+            return _completed(cmd, stdout="t\n")
+        if "MAX(version)" in " ".join(cmd):
+            return _completed(cmd, stdout=f"{self.version}\n")
+        raise AssertionError(cmd)
 
-        # 1. No newer migration -> skip without running pg_dump
-        with mock.patch("dokimasia.auto_update._run_cmd", side_effect=fake_psql_and_dump), \
-             mock.patch("dokimasia.auto_update.subprocess.run") as dump_run:
-            name, ver = au.backup_database_if_migrating(candidate_max_version=5, target_sha=SHA_B, cfg=cfg)
-        self.assertEqual((name, ver), ("", 5))
-        dump_run.assert_not_called()
+    def fake_job(self, cmd, **kwargs):
+        name = f"pre-update-20261220T000000Z-v{self.version}-to-v30-{SHA_B[:7]}.dump"
+        return _completed(cmd, stdout=json.dumps({
+            "ok": True, "sha256": "a" * 64, "sha256_path": f"/admin-backups/{name}.sha256",
+            "metadata": {
+                "filename": name, "schema_version": self.version,
+                "backup_role": "owner" if self.version < 25 else "dokimasia_backup",
+            },
+        }))
 
-        # Pre-seed 2 older dumps so retention=2 prunes the oldest after writing the new one
-        bdir = self.ops_dir / "backups"
-        bdir.mkdir(parents=True, exist_ok=True)
-        for i in (1, 2):
-            p = bdir / f"pre-update-2026010{i}T000000Z-v0-to-v1-000000{i}.dump"
-            p.write_bytes(b"PGDMP" + b"0" * 32)
-            os.utime(p, (1000 + i, 1000 + i))
+    def run_backup(self, candidate=30):
+        return au.backup_database_if_migrating(
+            candidate_max_version=candidate, target_sha=SHA_B, cfg=self.cfg,
+            backup_image=DIGEST_AMD64, rendered=self.rendered,
+        )
 
-        # 2. Newer migration -> creates 0600 PGDMP dump & prunes to retain=2
-        def fake_pg_dump(cmd, stdout=None, **kwargs):
-            stdout.write(b"PGDMP" + b"x" * 64)
-            stdout.flush()
-            return _completed(cmd, rc=0)
+    def test_backup_runs_only_for_new_migrations_in_a_private_socketless_job(self):
+        self.assertEqual(self.run_backup(candidate=29), ("", 29))
+        self.job.assert_not_called()
+        name, ver = self.run_backup()
+        self.assertEqual(ver, 29)
+        self.assertTrue(name.endswith("-v29-to-v30-bbbbbbb.dump"))
+        cmd = self.job.call_args.args[0]
+        self.assertEqual(cmd[:4], ["docker", "run", "--rm", "-i"])
+        self.assertIn(DIGEST_AMD64, cmd)
+        self.assertIn("dokimasia.backup_job", cmd)
+        self.assertIn("--dsn-stdin", cmd)
+        self.assertNotIn("--bootstrap-readonly", cmd)
+        self.assertEqual(cmd[cmd.index("--retain") + 1], "2")
+        self.assertEqual(cmd[cmd.index("--network") + 1], "project_worker")
+        self.assertEqual(cmd.count("--mount"), 1)
+        self.assertIn("type=volume,source=private_backups,target=/admin-backups", cmd)
+        self.assertNotIn("docker.sock", str(cmd))
+        self.assertNotIn("owner-only", str(self.job.call_args))
+        self.assertNotIn("unused-worker", str(self.job.call_args))
+        self.assertNotIn("backup-only", str(cmd))
+        self.assertEqual(self.job.call_args.kwargs["input"], "postgresql://dokimasia_backup:backup-only@postgres:5432/mail_db")
 
-        with mock.patch("dokimasia.auto_update._run_cmd", side_effect=fake_psql_and_dump), \
-             mock.patch("dokimasia.auto_update.subprocess.run", side_effect=fake_pg_dump):
-            name, ver = au.backup_database_if_migrating(candidate_max_version=6, target_sha=SHA_B, cfg=cfg)
-        self.assertEqual(ver, 5)
-        self.assertTrue(name.startswith("pre-update-") and name.endswith(".dump"))
-        created = bdir / name
-        self.assertTrue(created.is_file())
-        self.assertEqual(created.stat().st_mode & 0o777, 0o600)
-        remaining = sorted(p.name for p in bdir.glob("pre-update-*.dump"))
-        self.assertEqual(len(remaining), 2)
-        self.assertIn(name, remaining)
+    def test_only_legacy_schema_permits_read_only_bootstrap(self):
+        self.version = 23
+        self.run_backup()
+        self.assertIn("--bootstrap-readonly", self.job.call_args.args[0])
+        self.assertEqual(self.job.call_args.kwargs["input"], "postgresql://owner:owner-only@postgres:5432/mail_db")
+        self.version = 25
+        self.source.pop("DOKIMASIA_BACKUP_PGPASSWORD")
+        with self.assertRaises(au.BackupError):
+            self.run_backup()
+        self.job.assert_called_once()
 
-        # 3. Missing PGDMP header aborts with BackupError and leaves no partial file
-        def fake_bad_dump(cmd, stdout=None, **kwargs):
-            stdout.write(b"NOTPGDMP0000000000000000")
-            stdout.flush()
-            return _completed(cmd, rc=0)
-
-        with mock.patch("dokimasia.auto_update._run_cmd", side_effect=fake_psql_and_dump), \
-             mock.patch("dokimasia.auto_update.subprocess.run", side_effect=fake_bad_dump):
-            with self.assertRaises(au.BackupError):
-                au.backup_database_if_migrating(candidate_max_version=7, target_sha=SHA_C, cfg=cfg)
-        self.assertEqual(list(bdir.glob("*.tmp")), [])
+    def test_failed_or_unverified_job_aborts_without_retry_or_leaking_output(self):
+        for result in (_completed([], rc=1, stderr="private"), _completed([], stdout='{"ok": true}')):
+            self.job.reset_mock()
+            self.job.side_effect = None
+            self.job.return_value = result
+            with self.assertRaises(au.BackupError) as raised:
+                self.run_backup()
+            self.assertNotIn("private", str(raised.exception))
+            self.job.assert_called_once()
 
 
 class DetachedSpawnerTests(AutoUpdateTestBase):
@@ -1082,6 +1111,14 @@ class DetachedSpawnerTests(AutoUpdateTestBase):
 
 
 class AttestedUpdateTests(AutoUpdateTestBase):
+    def setUp(self):
+        super().setUp()
+        rendered = {"services": {"migrate": {"environment": {
+            "PGPASSWORD": "owner-fixture", "DOKIMASIA_WORKER_PGPASSWORD": "worker-fixture",
+            "UNRELATED_SECRET": "not-for-migration",
+        }}}}
+        self.enterContext(mock.patch.object(au, "_attested_backup_config", return_value=rendered))
+
     def _init_git_repo(self, *, bridge=False) -> tuple[str, str]:
         git_base = ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com"]
         subprocess.run(["git", "init", "-b", "main"], cwd=self.watch_root, check=True, capture_output=True)
@@ -1404,6 +1441,13 @@ class AttestedUpdateTests(AutoUpdateTestBase):
         def fake_run_happy(cmd, **kwargs):
             captured_cmds.append(cmd)
             if len(cmd) >= 3 and Path(cmd[1]).name == "dokimasia-deploy.py":
+                env = kwargs["env"]
+                if cmd[2] == "migrate":
+                    self.assertIn("owner-fixture", env["DOKIMASIA_DSN"])
+                    self.assertEqual(env["DOKIMASIA_WORKER_PGPASSWORD"], "worker-fixture")
+                    self.assertNotIn("UNRELATED_SECRET", env)
+                else:
+                    self.assertNotIn("owner-fixture", str(env))
                 seq.append(f"deploy:{cmd[2]}")
                 return _completed(cmd, rc=0)
             if len(cmd) >= 4 and Path(cmd[1]).name == "dokimasia-release-train.py":

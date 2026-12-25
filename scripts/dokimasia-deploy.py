@@ -542,6 +542,8 @@ def _stage_job_owner_env(run_dir: Path, tx_id: str, *, pg_host: str = 'postgres'
         val = os.environ.get(key, '').strip()
         if val:
             lines.append(f'{key}={val}')
+    if any('\n' in line or '\r' in line for line in lines):
+        raise ValueError('invalid migration job environment')
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_NOFOLLOW', 0)
     fd = os.open(env_path, flags, 0o600)
     try:

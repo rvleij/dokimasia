@@ -345,9 +345,9 @@ class RebuildRelationPostgresTest(unittest.TestCase):
 
     def insert_recip(self, mid, addr, kind="to"):
         cur = self.writer.db.cursor()
-        cur.execute(f'INSERT INTO "{self.schema}"."msg_recip" (mid, addr, kind) '
-                    "VALUES (%s,%s,%s) ON CONFLICT (mid, addr, kind) DO NOTHING",
-                    (mid, addr, kind))
+        cur.execute(f'INSERT INTO "{self.schema}"."msg_recip" (mailbox, mid, addr, kind) '
+                    "VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING",
+                    (self.MAIL, mid, addr, kind))
         cur.close()
 
     def insert_contact(self, mailbox, addr, kind="onbekend", kind_source="harvest",

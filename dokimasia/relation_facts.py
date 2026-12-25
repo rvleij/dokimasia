@@ -129,7 +129,27 @@ def enqueue(cur, mailbox, lane, item):
         due=clock_timestamp(), reason=NULL''', (mailbox,lane,item))
 
 
+def _managed(cur):
+    # Standalone owner-created harvest schemas have no runtime roles or RPCs.
+    cur.execute("SELECT current_schema() = 'dokimasia'")
+    return cur.fetchone()[0]
+
+
+def collection_scope(cur, mailbox, *, exclusive=False):
+    if _managed(cur):
+        cur.execute('SELECT * FROM dokimasia.relation_collection_scope(%s, %s)', (mailbox, exclusive))
+    else:
+        cur.execute('SELECT activated_at,sent_folder FROM relation_scope_v2 WHERE mailbox=%s AND collect '
+                    + ('FOR UPDATE' if exclusive else 'FOR SHARE'), (mailbox,))
+    return cur.fetchone()
+
+
 def latest(cur, mailbox, folder):
+    if _managed(cur):
+        cur.execute("""SELECT id,period,uidvalidity,ceiling_uid,measure_start,state,scan_start,source,
+            coalesce(dokimasia.relation_collection_candidates(mailbox, folder, id), '{}'::bigint[])
+            FROM relation_run_v2 WHERE mailbox=%s AND folder=%s ORDER BY id DESC LIMIT 1""", (mailbox,folder))
+        return cur.fetchone()
     cur.execute('''SELECT id,period,uidvalidity,ceiling_uid,measure_start,state,scan_start,source,candidate_uids
         FROM relation_run_v2 WHERE mailbox=%s AND folder=%s ORDER BY id DESC LIMIT 1''', (mailbox,folder))
     return cur.fetchone()
@@ -145,8 +165,7 @@ def invalidate_generation(cur, mailbox):
 
 
 def start(cur, mailbox, folder, source, scan, generation, ceiling, candidates, previous, *, reason=None):
-    cur.execute('SELECT activated_at FROM relation_scope_v2 WHERE mailbox=%s AND collect FOR UPDATE', (mailbox,))
-    scope = cur.fetchone()
+    scope = collection_scope(cur, mailbox, exclusive=True)
     if not scope or scope[0]>scan:
         return None,'disabled'
     if latest(cur, mailbox, folder) != previous:
@@ -179,7 +198,8 @@ def start(cur, mailbox, folder, source, scan, generation, ceiling, candidates, p
 
 
 def record(cur, mailbox, folder, uv, run, rows):
-    cur.execute('SELECT 1 FROM relation_scope_v2 WHERE mailbox=%s FOR SHARE', (mailbox,))
+    if not collection_scope(cur, mailbox):
+        return
     for row in rows:
         cur.execute('''INSERT INTO relation_msg_v2(mailbox,folder,uidvalidity,run_id,uid,mid,copy_at,
             peer,parent,root,failure,fingerprint,features,label_state,intent,shape,provenance)
@@ -190,16 +210,20 @@ def record(cur, mailbox, folder, uv, run, rows):
 
 
 def finish(cur, mailbox, run):
-    cur.execute('SELECT 1 FROM relation_scope_v2 WHERE mailbox=%s FOR SHARE', (mailbox,))
+    if not collection_scope(cur, mailbox):
+        return
     cur.execute('''UPDATE relation_run_v2 r SET state=CASE WHEN candidates=(SELECT count(*)
         FROM relation_msg_v2 f WHERE f.run_id=r.id) THEN 'complete' ELSE 'gap' END,
         ended_at=clock_timestamp() WHERE id=%s AND state='open' RETURNING state,source''', (run,))
     result = cur.fetchone()
     if not result or result[0] != 'complete':
         return
-    cur.execute('''SELECT DISTINCT o.peer,f.mid,f.label_state,f.failure
-        FROM relation_msg_v2 f LEFT JOIN relation_msg_v2 o ON o.mailbox=f.mailbox
-          AND (o.mid=f.mid OR o.parent=f.mid) WHERE f.run_id=%s''', (run,))
+    if _managed(cur):
+        cur.execute('SELECT * FROM dokimasia.relation_collection_work(%s, %s)', (mailbox, run))
+    else:
+        cur.execute('''SELECT DISTINCT o.peer,f.mid,f.label_state,f.failure
+            FROM relation_msg_v2 f LEFT JOIN relation_msg_v2 o ON o.mailbox=f.mailbox
+              AND (o.mid=f.mid OR o.parent=f.mid) WHERE f.run_id=%s AND f.mailbox=%s''', (run, mailbox))
     rows = cur.fetchall()
     # Requeue after publication even if a prior tick overlapped the open round.
     for peer in {r[0] for r in rows}:

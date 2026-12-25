@@ -361,7 +361,7 @@ class FakeStore:
             msgs = [m for m in msgs if m.get("mailbox") in mailboxes]
         return [dict(m) for m in sorted(msgs, key=lambda m: (m["from_addr"], m["mid"]))]
 
-    def recipient_domains(self, mids):
+    def recipient_domains(self, mids, mailboxes=None):
         return {}
 
     def copies_of(self, mids, mailboxes):
@@ -735,8 +735,8 @@ class TaxonomyPostgresTest(unittest.TestCase):
                     " 'harvest', 5, 0),"
                     "(%s, 'partner@x.nl', 'x.nl', 'collega', 'human', 3, 0)",
                     (ROBIN, ROBIN, ROBIN, ROBIN))
-        cur.execute(f"INSERT INTO {t('msg_recip')}(mid, addr, kind) VALUES"
-                    "(%s, 'natuur@example.org', 'to')", (self.seed_mid2,))
+        cur.execute(f"INSERT INTO {t('msg_recip')}(mailbox, mid, addr, kind) VALUES"
+                    "(%s, %s, 'natuur@example.org', 'to')", (ROBIN, self.seed_mid2))
         self.store.db.commit()
         cur.close()
 

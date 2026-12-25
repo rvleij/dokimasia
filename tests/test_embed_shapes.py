@@ -280,8 +280,8 @@ class EmbedShapesPostgresTest(unittest.TestCase):
                         "uidvalidity, uid, mid, folder_class, direction) "
                         "VALUES (%s,%s,%s,%s,%s,%s,%s)",
                         (self.MAIL, "INBOX", 42, uid, mid, "inbox", "i"))
-            cur.execute(f'INSERT INTO "{self.schema}"."msg_recip" (mid, addr, kind) '
-                        "VALUES (%s,%s,%s)", (mid, self.MAIL, "to"))
+            cur.execute(f'INSERT INTO "{self.schema}"."msg_recip" (mailbox, mid, addr, kind) '
+                        "VALUES (%s,%s,%s,%s)", (self.MAIL, mid, self.MAIL, "to"))
             cur.close()
         cur = self.writer.db.cursor()
         for addr, kind in (("hello@mailer-a.example", "nieuwsbrief"),

@@ -152,14 +152,14 @@ def load_pairs(writer, schema) -> list[dict]:
     pairs = [dict(zip(("mailbox", "mid", "subj_key", "intent", "shape", "from_addr",
                        "genuine"), row)) for row in cur.fetchall()]
     cur.execute(
-        f"SELECT DISTINCT ON (mid) mid, addr FROM {schema}.msg_recip "
-        f"WHERE kind IN ('to','cc') AND addr <> '' ORDER BY mid, (kind = 'to') DESC, addr")
-    first_recip = {mid: addr for mid, addr in cur.fetchall()}
+        f"SELECT DISTINCT ON (mailbox, mid) mailbox, mid, addr FROM {schema}.msg_recip "
+        f"WHERE kind IN ('to','cc') AND addr <> '' ORDER BY mailbox, mid, (kind = 'to') DESC, addr")
+    first_recip = {(box, mid): addr for box, mid, addr in cur.fetchall()}
     cur.execute(f"SELECT mailbox, addr, kind FROM {schema}.contact")
     kinds = {(mailbox, addr): kind for mailbox, addr, kind in cur.fetchall()}
     cur.close()
     for pair in pairs:
-        recipient = first_recip.get(pair["mid"], "")
+        recipient = first_recip.get((pair["mailbox"], pair["mid"]), "")
         pair["first_dom"] = registrable_domain(recipient.rsplit("@", 1)[-1]) if recipient else ""
         pair["addr"] = (pair["from_addr"] or "") if pair["genuine"] else recipient
         pair["kind"] = kinds.get((pair["mailbox"], pair["addr"]), "onbekend")

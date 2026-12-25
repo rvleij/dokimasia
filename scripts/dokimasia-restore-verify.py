@@ -26,6 +26,10 @@ def main(argv: list[str] | None = None) -> int:
         help="Owner PostgreSQL DSN for the disposable restore target database",
     )
     ap.add_argument(
+        "--sql-dir", type=Path, default=backup_job.SQL_DIR,
+        help="Trusted deploy/sql directory from the release that created the backup",
+    )
+    ap.add_argument(
         "--test-roles",
         action="store_true",
         help="Allow NOLOGIN dokimasia_cards role if DOKIMASIA_CARDS_PGPASSWORD is unset",
@@ -47,6 +51,7 @@ def main(argv: list[str] | None = None) -> int:
         res = backup_job.restore_backup_three_step(
             args.dump_path,
             target_owner_dsn=args.target_dsn.strip(),
+            sql_dir=args.sql_dir,
             role_passwords=role_pws,
             allow_nologin_cards=args.test_roles,
         )

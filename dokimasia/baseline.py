@@ -522,9 +522,9 @@ last_in AS (
 last_out AS (
     SELECT m.sent_at::date AS d, m.intent
     FROM {s}.msg m
-    WHERE EXISTS (SELECT 1 FROM {s}.msg_recip r WHERE r.mid = m.mid AND r.addr = %s)
-      AND EXISTS (SELECT 1 FROM {s}.msg_copy c
-                  WHERE c.mid = m.mid AND c.mailbox = %s
+    WHERE EXISTS (SELECT 1 FROM {s}.msg_recip r
+                  JOIN {s}.msg_copy c ON c.mailbox = r.mailbox AND c.mid = r.mid
+                  WHERE r.mid = m.mid AND r.addr = %s AND c.mailbox = %s
                     AND c.folder_class IN ('sent', 'draft'))
     ORDER BY m.sent_at DESC NULLS LAST
     LIMIT 1

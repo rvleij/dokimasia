@@ -14,7 +14,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -23,14 +22,11 @@ import psycopg2
 
 from . import migrate as _migrate
 from . import service_env as _service_env
-from .store import SQL_DIR
+from .legacy_backups import BackupError, quarantine_legacy_backups
+from .store import SQL_DIR, discover_migrations
 
 PGDMP_MAGIC = b"PGDMP"
 _SAFE_LABEL = re.compile(r"[^A-Za-z0-9._-]+")
-
-
-class BackupError(RuntimeError):
-    """Raised when backup creation, verification, quarantine, or restore fails."""
 
 
 def _sanitize_token(raw: str, default: str = "unknown") -> str:
@@ -124,6 +120,8 @@ def _inspect_source_db(dsn: str, *, bootstrap_readonly: bool) -> dict:
                 raise BackupError("failed to inspect backup database role")
             role_name, is_super, is_bypass, pg_ver = str(row[0]), bool(row[1]), bool(row[2]), str(row[3])
             if not bootstrap_readonly:
+                if role_name != "dokimasia_backup":
+                    raise BackupError("expected the dedicated dokimasia_backup login")
                 if is_super:
                     raise BackupError(f"backup role {role_name!r} must not be superuser")
                 if not is_bypass:
@@ -145,6 +143,8 @@ def _inspect_source_db(dsn: str, *, bootstrap_readonly: bool) -> dict:
             elif has_tbl:
                 cur.execute("SELECT COALESCE(MAX(version), 0) FROM dokimasia.schema_migration")
                 schema_ver = int(cur.fetchone()[0] or 0)
+            if bootstrap_readonly and schema_ver >= 25:
+                raise BackupError("read-only owner bootstrap is only permitted before migration 025")
             return {
                 "backup_role": role_name,
                 "rolsuper": is_super,
@@ -162,6 +162,7 @@ def create_backup(
     *,
     dsn: str | None = None,
     bootstrap_readonly: bool = False,
+    expected_schema_version: int | None = None,
     from_version: str = "current",
     to_version: str = "next",
     target_sha: str = "manual",
@@ -188,6 +189,8 @@ def create_backup(
         )
 
     meta_db = _inspect_source_db(resolved_dsn, bootstrap_readonly=bootstrap_readonly)
+    if expected_schema_version is not None and meta_db["schema_version"] != expected_schema_version:
+        raise BackupError("migration version changed before backup")
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     fname = (
         f"pre-update-{stamp}-v{_sanitize_token(from_version)}"
@@ -200,7 +203,7 @@ def create_backup(
 
     pg_env, _user = _dsn_to_pg_env(
         resolved_dsn,
-        extra_pgoptions="-c default_transaction_read_only=on" if bootstrap_readonly else "",
+        extra_pgoptions="-c default_transaction_read_only=on",
     )
     cmd_env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
@@ -211,7 +214,8 @@ def create_backup(
         pg_dump_bin,
         "--format=custom",
         "--no-owner",
-        "--no-privileges",
+        # Before 025 there is no complete grant replay. Preserve ACLs for that version.
+        *([] if bootstrap_readonly else ["--no-privileges"]),
         "--file",
         str(tmp_dump),
     ]
@@ -313,36 +317,6 @@ def prune_backups(backup_dir: Path, *, retain: int = 5) -> list[str]:
     return removed
 
 
-def quarantine_legacy_backups(legacy_dir: Path, quarantine_dir: Path) -> dict:
-    """Move legacy `/state-ops/backups` files into host-only `0700` quarantine (never into admin_backups)."""
-    if legacy_dir.is_symlink() or quarantine_dir.is_symlink():
-        raise BackupError("legacy and quarantine backup directories must not be symlinks")
-    if not legacy_dir.exists() or not legacy_dir.is_dir():
-        return {"ok": True, "moved": [], "skipped": []}
-    quarantine_dir.mkdir(parents=True, exist_ok=True)
-    if os.name == "posix":
-        os.chmod(quarantine_dir, 0o700)
-    moved: list[str] = []
-    skipped: list[str] = []
-    for item in sorted(legacy_dir.iterdir()):
-        if item.is_symlink() or not item.is_file():
-            skipped.append(item.name)
-            continue
-        dest = quarantine_dir / item.name
-        if dest.is_symlink():
-            raise BackupError(f"quarantine destination must not be a symlink: {dest}")
-        if dest.exists():
-            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-            dest = quarantine_dir / f"{stamp}-{item.name}"
-            if dest.is_symlink():
-                raise BackupError(f"quarantine destination must not be a symlink: {dest}")
-        shutil.move(str(item), str(dest))
-        if os.name == "posix":
-            os.chmod(dest, 0o600)
-        moved.append(dest.name)
-    return {"ok": True, "moved": moved, "skipped": skipped, "quarantine_dir": str(quarantine_dir)}
-
-
 def restore_backup_three_step(
     dump_path: Path,
     *,
@@ -360,6 +334,10 @@ def restore_backup_three_step(
     3. Re-apply idempotent grants/RLS (`--reapply-grants`) and verify `schema_migration`.
     """
     verify_backup(dump_path)
+    migrations = discover_migrations(sql_dir)
+    if not migrations:
+        raise BackupError("missing migration files for restore")
+    legacy_grants = migrations[-1]["version"] < 25
     pws = role_passwords or {}
     step1 = _migrate.run_migrate(
         target_owner_dsn,
@@ -387,7 +365,7 @@ def restore_backup_three_step(
         "--clean",
         "--if-exists",
         "--no-owner",
-        "--no-privileges",
+        *([] if legacy_grants else ["--no-privileges"]),
         "--exit-on-error",
         "--dbname",
         pg_env.get("PGDATABASE", "dokimasia"),
@@ -404,6 +382,11 @@ def restore_backup_three_step(
         err_tail = (proc.stderr or "").strip().splitlines()[-3:] or ["pg_restore exited non-zero"]
         raise BackupError(f"pg_restore exited {proc.returncode}: {' | '.join(err_tail)}")
 
+    # Replaying SQL from a newer release would mutate the restored schema before
+    # reporting a mismatch. Verify the complete source ledger first.
+    checked = _migrate.run_migrate(target_owner_dsn, verify_only=True, sql_dir=sql_dir)
+    if not checked.get("ok"):
+        raise BackupError("restored migration ledger does not match --sql-dir")
     step3 = _migrate.run_migrate(
         target_owner_dsn,
         do_reapply_grants=True,
@@ -424,7 +407,10 @@ def main(argv: list[str] | None = None) -> int:
 
     p_create = sub.add_parser("create", help="Create and verify a custom-format PostgreSQL dump")
     p_create.add_argument("--backup-dir", type=Path, required=True)
-    p_create.add_argument("--dsn", default="")
+    source = p_create.add_mutually_exclusive_group()
+    source.add_argument("--dsn", default="")
+    source.add_argument("--dsn-stdin", action="store_true", help="Read a single DSN from stdin")
+    p_create.add_argument("--expected-schema-version", type=int)
     p_create.add_argument("--bootstrap-readonly", action="store_true")
     p_create.add_argument("--from-version", default="current")
     p_create.add_argument("--to-version", default="next")
@@ -443,7 +429,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "create":
             res = create_backup(
                 args.backup_dir,
-                dsn=args.dsn or None,
+                dsn=sys.stdin.read().strip() if args.dsn_stdin else args.dsn or None,
+                expected_schema_version=args.expected_schema_version,
                 bootstrap_readonly=args.bootstrap_readonly,
                 from_version=args.from_version,
                 to_version=args.to_version,

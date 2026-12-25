@@ -134,6 +134,38 @@ class ServiceEnvironmentTests(unittest.TestCase):
             service_env.validate_rendered(self.config, config)
 
     @unittest.skipUnless(os.environ.get("COMPOSE_CLI"), "set COMPOSE_CLI to run Compose config")
+    def test_isolated_cutover_config(self):
+        from dokimasia import compose_isolation
+
+        self.customize()
+        overlay = self.root / "isolated.yaml"
+        compose_isolation.generate_isolated_overlay(self.config, output_path=overlay, env_file=self.env,
+                                                    write_env=True)
+        cmd = shlex.split(os.environ["COMPOSE_CLI"])
+        result = subprocess.run([*cmd, "--env-file", str(self.env), "-f", "compose.yaml",
+                                 "-f", str(overlay), "config", "--format", "json"], cwd=ROOT, timeout=30,
+                                env={"PATH": os.environ["PATH"], "HOME": str(self.root),
+                                     "DOKIMASIA_CONFIG_DIR": str(self.config),
+                                     "DOKIMASIA_RELATION_LIVE_ENABLED": "1",
+                                     "DOKIMASIA_RELATION_LIVE_KEY": "fixture",
+                                     "DOKIMASIA_RELATION_LIVE_LIMIT_HOUR": "2"},
+                                capture_output=True, check=True)
+        doc = json.loads(result.stdout)
+        service_env.validate_rendered(self.config, doc)
+        services = doc["services"]
+        self.assertNotIn("dokimasia", services)
+        env = services["migrate"]["environment"]
+        self.assertEqual(env["DOKIMASIA_VERIFY_MAILBOX_ROLES"], "1")
+        self.assertEqual(env["DOKIMASIA_INSTANCE_CONFIG"], "/config/instance.toml")
+        for label in ("primary", "second"):
+            pw = env[service_env.mailbox_db_env_key(label)]
+            self.assertTrue(pw)
+            worker = services["dokimasia-" + label]["environment"]
+            self.assertEqual(worker["DOKIMASIA_WORKER_PGPASSWORD"], pw)
+            self.assertEqual(worker["DOKIMASIA_RELATION_LIVE_KEY"], "fixture")
+            self.assertEqual(worker["DOKIMASIA_RELATION_LIVE_LIMIT_HOUR"], "2")
+
+    @unittest.skipUnless(os.environ.get("COMPOSE_CLI"), "set COMPOSE_CLI to run Compose config")
     def test_effective_compose_profiles_and_dedicated_portal_file(self):
         self.customize()
         service_env.prepare(self.config)

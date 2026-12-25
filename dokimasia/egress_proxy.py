@@ -450,13 +450,13 @@ class _FetchRateLimiter:
 
 
 class _PinnedTLSConnection(http.client.HTTPSConnection):
-    """HTTPSConnection pinned to a pre-validated IP (or upstream proxy tunnel) with SNI verification."""
+    """Connect to a validated IP directly or through a tunnel, retaining the hostname for TLS."""
 
     def __init__(
         self,
         *,
         server_hostname: str,
-        pinned_ip: str | None = None,
+        pinned_ip: str,
         port: int = 443,
         upstream_proxy: dict[str, Any] | None = None,
         timeout: float = _FETCH_TIMEOUT_S,
@@ -469,16 +469,16 @@ class _PinnedTLSConnection(http.client.HTTPSConnection):
         self._upstream_proxy = upstream_proxy
 
     def connect(self) -> None:
+        if not is_strictly_public_ip(self._pinned_ip):
+            raise OSError("missing or non-public pinned IP")
         if self._upstream_proxy is not None:
             raw_sock = _open_upstream_connect_tunnel(
                 self._upstream_proxy,
-                self._server_hostname,
+                self._pinned_ip,
                 self.port,
                 timeout=self.timeout or _FETCH_TIMEOUT_S,
             )
         else:
-            if not self._pinned_ip:
-                raise OSError("missing pinned IP")
             raw_sock = socket.create_connection((self._pinned_ip, self.port), self.timeout)
         try:
             self.sock = self._context.wrap_socket(raw_sock, server_hostname=self._server_hostname)
@@ -627,28 +627,26 @@ def execute_public_get_fetch(
             from . import public_suffix
             expected_domain = public_suffix.registrable_domain(host) or host
 
-        pinned_ip: str | None = None
-        if upstream_proxy is None or https_fetch is not None:
-            try:
-                resolved = resolve_host_ips(host, 443, resolver=resolver)
-            except OSError:
-                return {"ok": False, "reason": "dns_failed", "url": canonical_url}
-            if not resolved:
-                return {"ok": False, "reason": "dns_failed", "url": canonical_url}
-            # EVERY resolved IP MUST be strictly public unicast (zero mixed public/private DNS rebinding!)
-            for _fam, ip_str in resolved:
-                if not is_strictly_public_ip(ip_str):
-                    return {
-                        "ok": False,
-                        "reason": "unsafe_redirect" if hop > 0 else "private_ip_blocked",
-                        "url": canonical_url,
-                    }
-            pinned_ip = resolved[0][1]
+        # Validate every answer on every hop. An upstream CONNECT tunnel must use
+        # this same numeric address, never a second resolution of the hostname.
+        try:
+            resolved = resolve_host_ips(host, 443, resolver=resolver)
+        except OSError:
+            return {"ok": False, "reason": "dns_failed", "url": canonical_url}
+        if not resolved:
+            return {"ok": False, "reason": "dns_failed", "url": canonical_url}
+        if any(not is_strictly_public_ip(ip) for _family, ip in resolved):
+            return {
+                "ok": False,
+                "reason": "unsafe_redirect" if hop > 0 else "private_ip_blocked",
+                "url": canonical_url,
+            }
+        pinned_ip = resolved[0][1]
 
         try:
             if https_fetch is not None:
                 status_code, resp_headers, raw_body = https_fetch(
-                    pinned_ip or "",
+                    pinned_ip,
                     host,
                     path,
                     _FETCH_TIMEOUT_S,

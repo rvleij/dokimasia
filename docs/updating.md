@@ -392,18 +392,22 @@ source revision and your existing `compose.build.yaml` override.
    *(Non-Git installations can run the exact same helper from a digest-pinned `ghcr.io/rvleij/dokimasia` image: `docker run --rm -v "$PWD:/host-install" -w /host-install --entrypoint python ghcr.io/rvleij/dokimasia@sha256:<digest> -m dokimasia.host_upgrade --plan`.)*
 3. What the helper does automatically (preserving your `.env` credentials and custom `compose.override.yaml` / `compose.isolated.yaml`):
    - Generates only missing runtime DB role passwords, portal keys, and per-role egress tokens (`0600`).
-   - Quarantines any legacy `/state-ops/backups` files into host-only `0700` `./backups-legacy-untrusted/` rather than copying untrusted history into `dokimasia_admin_backups`.
+   - Moves old `/state-ops/backups` files into a separate volume named `<ops-volume-name>_legacy_untrusted`, under `backups-legacy-untrusted/` (mode `0700`). No runtime service mounts this volume. For custom bind mounts, specify `--legacy-backup-dir /absolute/path/to/backups` to quarantine files in the installation's `./backups-legacy-untrusted/`. Inspect skipped links or unexpected entries before retrying. Treat these dumps as untrusted.
    - Runs `python3 -m dokimasia.service_env` to generate `.service-env/*`, `.ops-manifest.json`, `.portal-manifest.json`, and `.egress-allowlist.json` (`0644` for non-root UID `10001`).
    - Runs `migrate`, `migrate --verify`, and `migrate --verify-logins` with `--no-deps` so your existing PostgreSQL container is never recreated unnecessarily across differing Compose versions (while failing closed before cutover if PostgreSQL is unreachable).
-   - Applies migrations `024`–`029` and starts the Compose Schema 2 stack (including `egress-proxy`).
+   - Applies migrations `024`–`031` and starts the Compose Schema 2 stack (including `egress-proxy`).
+
+Migration `030` keeps recipient rows with a single identifiable mailbox. It archives ambiguous rows in `dokimasia.msg_recip_unattributed` outside worker access. For shared historical messages, run the existing `scripts/baseline_harvest.py --backfill-recipients` workflow per mailbox to recover headers still available over IMAP before rebuilding derived counts. Review archived entries separately if the original copies are gone.
 
 ### Optional Post-Upgrade Hardening
 
 - **Per-mailbox container isolation (multi-mailbox hosts):**
   ```bash
   python3 -m dokimasia.compose_isolation generate --write-env
-  docker compose -f compose.yaml -f compose.isolated.yaml up -d
+  python3 scripts/dokimasia-upgrade-host.py --apply -f compose.yaml -f compose.isolated.yaml
   ```
+  Include your existing override files and profiles in this command. The helper verifies each active mailbox login and stops the shared worker before it starts isolated workers. If the stop check fails, it leaves the isolated workers stopped. Keep using the same Compose files for subsequent operations.
+
   Revoke a removed mailbox's DB role via `docker compose run --rm --no-deps migrate --revoke-mailbox <label>`.
 - **Corporate upstream proxy:** Set `DOKIMASIA_UPSTREAM_PROXY=http://user:pass@proxy.corp:3128` in `.env`; configured LAN Ollama/IMAP endpoints bypass the upstream proxy automatically.
 - **App seccomp escape hatch:** All 8 runtime services enforce `deploy/seccomp-app.json` by default (`linux/amd64` and `linux/arm64`). If an older or custom kernel requires disabling it, set `DOKIMASIA_APP_SECCOMP=unconfined` in `.env`.
@@ -448,7 +452,8 @@ settle_seconds = 120                 # wait after publish so multi-arch + extrac
 - **Detached executor outside the replacement set:** Updates run inside a temporary executor spawned from the previous trusted `admin` image (zero application secrets) so replacing `admin` itself mid-cutover never aborts verification or rollback. Status snapshots and notification events publish read-only via `dokimasia_admin_pub` (`admin_snapshot_stale` alerts if `admin` stops updating).
 - **Non-destructive PostgreSQL migrations (`--no-deps`):** Both `migrate` and `migrate --verify` run with `--no-deps` so differing host vs. container Compose versions never trigger unnecessary PostgreSQL recreation, while still failing closed if PostgreSQL is unreachable.
 - **Multi-image consistency & `:edge` rebuild matching:** If attachment extraction is active, updates wait until the extractor image matches the exact candidate commit revision.
-- **Automatic private pre-migration backups:** Whenever a candidate includes newer `deploy/sql/NNN-*.sql` migrations (currently `001`–`029`), an isolated `dokimasia_backup` (`BYPASSRLS`) job writes a verified custom-format `pg_dump` to private `dokimasia_admin_backups` (`0700`, invisible to runtime services) and aborts before cutover if backup fails.
+- **Restoring across releases** requires the trusted `deploy/sql` directory matching the source database. Pass it to `scripts/dokimasia-restore-verify.py` via `--sql-dir` and use a disposable PostgreSQL cluster. The verifier checks the restored ledger before grant replay. For source schemas below `025`, the backup job uses a read-only owner connection and preserves legacy privileges. From `025` onward, configure a distinct `DOKIMASIA_BACKUP_PGPASSWORD` and keep that credential out of runtime services.
+- **Automatic private pre-migration backups:** Whenever a candidate includes newer `deploy/sql/NNN-*.sql` migrations (currently `001`–`031`), an isolated `dokimasia_backup` (`BYPASSRLS`) job writes a verified custom-format `pg_dump` to private `dokimasia_admin_backups` (`0700`, invisible to runtime services) and aborts before cutover if backup fails.
 - **Circuit breaker:** If a candidate fails verification, cutover, or healthchecks, its commit SHA is recorded in `blocked_shas` inside `dokimasia_admin_private` so Dokimasia never retry-loops on a broken build. A newer commit supersedes the block automatically, or after reviewing the cause you can clear stored blocks via `admin`:
   ```bash
   docker compose exec admin python3 -m dokimasia.auto_update --clear-blocked
