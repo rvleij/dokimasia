@@ -10,6 +10,8 @@ This guide covers provider-specific settings for:
 
 *(Not supported: **Outlook.com / Hotmail / Microsoft 365** — Microsoft retired Basic Auth / App Passwords for IMAP and requires OAuth2. Microsoft OAuth2 will only be considered if users explicitly request it.)*
 
+*(After adding or changing `[imap].host` / `port`, run `python3 -m dokimasia.service_env` and recreate `egress-proxy` + `dokimasia` so the egress proxy permits the new IMAP endpoint.)*
+
 ---
 
 ## Key Provider Differences

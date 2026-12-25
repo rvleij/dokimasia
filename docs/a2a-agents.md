@@ -61,11 +61,11 @@ Add any referenced Bearer token environment variable to `.env` (never inline in 
 DOKIMASIA_A2A_PERSONAL_TOKEN=replace-with-random-shared-bearer-token
 ```
 
-Then regenerate the scoped service environment list and recreate `dokimasia` so the new environment variable is loaded:
+Then regenerate the scoped service environment and egress allowlist, and recreate `egress-proxy` and `dokimasia`:
 
 ```bash
 python3 -m dokimasia.service_env
-docker compose up -d dokimasia
+docker compose up -d egress-proxy dokimasia
 ```
 
 > **Per-mailbox TOML alternative:** You can also define `[a2a.<agent_name>]` inside `config/mailboxes/<label>.toml`. When `config/instance.toml` is present, `[features].a2a_agents = true` must still be enabled for A2A calls to run.
