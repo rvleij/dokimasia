@@ -133,6 +133,7 @@ class EgressPolicy:
     """Immutable-per-load egress policy loaded from `.egress-allowlist.json`."""
 
     role_entries: dict[str, dict[tuple[str, int], AllowEntry]] = field(default_factory=dict)
+    known_mailboxes: frozenset[str] = field(default_factory=frozenset)
 
     def lookup(self, role: str, host: str, port: int) -> AllowEntry | None:
         norm_host = normalize_host(host)
@@ -188,7 +189,13 @@ def load_policy(path: Path | None) -> EgressPolicy:
             existing = bucket.get(key)
             if existing is None or (allow_priv and not existing.allow_private):
                 bucket[key] = AllowEntry(host=host, port=port, allow_private=allow_priv)
-    return EgressPolicy(role_entries=role_entries)
+    mbs_raw = raw.get("mailboxes")
+    known_mbs = (
+        frozenset(str(k).strip().lower() for k in mbs_raw if str(k).strip())
+        if isinstance(mbs_raw, dict)
+        else frozenset()
+    )
+    return EgressPolicy(role_entries=role_entries, known_mailboxes=known_mbs)
 
 
 def _unwrap_ip(raw_ip: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
@@ -244,8 +251,9 @@ def is_strictly_public_ip(raw_ip: str) -> bool:
     )
 
 
-def is_allowed_ip(raw_ip: str, *, allow_private: bool) -> bool:
-    """Validate an IP for Path A: always block metadata/link-local/multicast/unspecified; allow LAN only if configured."""
+def is_allowed_ip(raw_ip: str, *, allow_private: bool, allow_loopback: bool = False) -> bool:
+    """Validate an IP for Path A: always block metadata/link-local/multicast/unspecified;
+    reject loopback by default (prevents container-self SSRF); allow RFC1918/ULA only if configured."""
     eff = _unwrap_ip(raw_ip)
     if eff is None:
         return False
@@ -254,12 +262,15 @@ def is_allowed_ip(raw_ip: str, *, allow_private: bool) -> bool:
             return False
     if eff.is_multicast or eff.is_unspecified or eff.is_link_local:
         return False
-    if is_strictly_public_ip(str(eff)):
+    # Check original raw_ip so IPv6 sixtofour/teredo embedded-private checks always execute
+    if is_strictly_public_ip(raw_ip):
         return True
     if not allow_private:
         return False
-    # Explicitly configured LAN / loopback endpoint (e.g. LAN Ollama, LAN IMAP, test fixture)
-    return bool(eff.is_private or eff.is_loopback)
+    if eff.is_loopback:
+        return bool(allow_loopback)
+    # Explicitly configured LAN endpoint (RFC1918 / IPv6 ULA — e.g. LAN Ollama, LAN IMAP, Docker fixture)
+    return bool(eff.is_private)
 
 
 def resolve_host_ips(
@@ -362,9 +373,10 @@ def _open_upstream_connect_tunnel(
         if upstream.get("auth_header"):
             req_lines.append(f"Proxy-Authorization: {upstream['auth_header']}")
         sock.sendall(("\r\n".join(req_lines) + "\r\n\r\n").encode("ascii"))
+        # Read 1 byte at a time until \r\n\r\n so coalesced post-header bytes are never consumed.
         buf = bytearray()
-        while b"\r\n\r\n" not in buf:
-            chunk = sock.recv(4096)
+        while not buf.endswith(b"\r\n\r\n"):
+            chunk = sock.recv(1)
             if not chunk:
                 raise OSError("upstream proxy closed during CONNECT")
             buf.extend(chunk)
@@ -381,34 +393,55 @@ def _open_upstream_connect_tunnel(
 
 
 class _FetchRateLimiter:
-    """In-memory per-mailbox hourly & daily rate limiter for Path B public-get."""
+    """Bounded per-mailbox + global hourly & daily rate limiter for Path B public-get."""
 
     def __init__(
         self,
         *,
         hourly_limit: int = _FETCH_HOURLY_LIMIT_PER_MAILBOX,
         daily_limit: int = _FETCH_DAILY_LIMIT_PER_MAILBOX,
+        known_mailboxes: frozenset[str] = frozenset(),
+        global_hourly_limit: int | None = None,
+        global_daily_limit: int | None = None,
     ) -> None:
         self.hourly_limit = max(1, int(hourly_limit))
         self.daily_limit = max(1, int(daily_limit))
+        self.known_mailboxes = frozenset(m.strip().lower() for m in known_mailboxes if m and m.strip())
+        mult = max(2, len(self.known_mailboxes) + 1)
+        self.global_hourly_limit = max(self.hourly_limit, int(global_hourly_limit or (self.hourly_limit * mult)))
+        self.global_daily_limit = max(self.daily_limit, int(global_daily_limit or (self.daily_limit * mult)))
         self._lock = threading.Lock()
         self._hits: dict[str, deque[float]] = {}
+        self._global_hits: deque[float] = deque()
+
+    def _bucket_key(self, mailbox_key: str) -> str:
+        norm = (mailbox_key or "").strip().lower()[:128]
+        if self.known_mailboxes:
+            return norm if norm in self.known_mailboxes else "_unknown"
+        return norm or "_default"
 
     def allow(self, mailbox_key: str, *, now: float | None = None) -> bool:
         t = time.monotonic() if now is None else float(now)
-        key = (mailbox_key or "_default").strip().lower()[:128]
+        key = self._bucket_key(mailbox_key)
+        day_cutoff = t - 86400.0
+        hour_cutoff = t - 3600.0
         with self._lock:
+            while self._global_hits and self._global_hits[0] < day_cutoff:
+                self._global_hits.popleft()
+            if len(self._global_hits) >= self.global_daily_limit:
+                return False
+            if sum(1 for ts in self._global_hits if ts >= hour_cutoff) >= self.global_hourly_limit:
+                return False
+
             dq = self._hits.setdefault(key, deque())
-            day_cutoff = t - 86400.0
             while dq and dq[0] < day_cutoff:
                 dq.popleft()
             if len(dq) >= self.daily_limit:
                 return False
-            hour_cutoff = t - 3600.0
-            hourly = sum(1 for ts in dq if ts >= hour_cutoff)
-            if hourly >= self.hourly_limit:
+            if sum(1 for ts in dq if ts >= hour_cutoff) >= self.hourly_limit:
                 return False
             dq.append(t)
+            self._global_hits.append(t)
             return True
 
 
@@ -456,6 +489,7 @@ def _validate_path_b_url(
     purpose: str,
     expected_domain: str = "",
     hop: int = 0,
+    requested_rdap_domain: str = "",
 ) -> tuple[bool, str, str, str, str]:
     """Validate URL for Path B `GET`-only broker.
 
@@ -503,16 +537,22 @@ def _validate_path_b_url(
         canonical = f"https://{host}{norm_path}"
         return True, "", host, norm_path, canonical
 
-    # purpose == "rdap"
+    # purpose == "rdap": hop 0 strictly pinned to rdap.org/domain/<reg_domain>;
+    # hop 1 redirect MUST remain an RDAP /.../domain/<same_reg_domain> lookup on a public HTTPS host.
     if hop == 0:
-        if host != "rdap.org" and not host.startswith("rdap.") and "rdap" not in host:
+        if host != "rdap.org":
             return False, "rdap_host_not_allowed", "", "", ""
         m = _RDAP_PATH_RE.fullmatch(raw_path)
         if not m or not rdap.public_registration(m.group(1)):
             return False, "invalid_rdap_path", "", "", ""
     else:
-        # Redirect hop on RDAP (e.g. rdap.org -> registry RDAP server) must still be public HTTPS /domain/...
-        if ".." in raw_path or not raw_path.startswith("/"):
+        if ".." in raw_path or not requested_rdap_domain:
+            return False, "invalid_rdap_redirect_path", "", "", ""
+        redir_re = re.compile(
+            rf"^/(?:[a-z0-9._-]+/)*domain/{re.escape(requested_rdap_domain)}$",
+            re.IGNORECASE,
+        )
+        if not redir_re.fullmatch(raw_path):
             return False, "invalid_rdap_redirect_path", "", "", ""
     canonical = f"https://{host}{raw_path}"
     return True, "", host, raw_path, canonical
@@ -550,12 +590,14 @@ def execute_public_get_fetch(
     ua_hdr = "dokimasia-web-verify/1.0" if purpose == "sender_website" else "dokimasia-rdap/1.0"
 
     current_url = url
+    requested_rdap_domain = ""
     for hop in range(max_redirects + 1):
         ok_u, reason_u, host, path, canonical_url = _validate_path_b_url(
             current_url,
             purpose=purpose,
             expected_domain=expected_domain,
             hop=hop,
+            requested_rdap_domain=requested_rdap_domain,
         )
         if not ok_u:
             return {
@@ -563,6 +605,9 @@ def execute_public_get_fetch(
                 "reason": "unsafe_redirect" if hop > 0 else reason_u,
                 "url": canonical_url or url,
             }
+        if hop == 0 and purpose == "rdap":
+            m_rdap = _RDAP_PATH_RE.fullmatch(path)
+            requested_rdap_domain = m_rdap.group(1).lower() if m_rdap else ""
         if hop == 0 and purpose == "sender_website" and not expected_domain:
             from . import public_suffix
             expected_domain = public_suffix.registrable_domain(host) or host
@@ -677,8 +722,24 @@ def _parse_connect_authority(target: str) -> tuple[str, int]:
     return host, port
 
 
+_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+_HOP_BY_HOP_HEADERS = frozenset({
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "trailers",
+    "transfer-encoding",
+    "upgrade",
+    "x-dokimasia-egress-token",
+})
+
+
 def _read_http_request_head(sock: socket.socket) -> tuple[str, dict[str, str], bytes]:
-    """Read HTTP request line + headers (bounded to 32 KiB) and return `(req_line, headers, leftover_body)`."""
+    """Read HTTP request line + headers (bounded to 32 KiB) with strict anti-smuggling checks."""
     buf = bytearray()
     while b"\r\n\r\n" not in buf:
         chunk = sock.recv(4096)
@@ -688,16 +749,30 @@ def _read_http_request_head(sock: socket.socket) -> tuple[str, dict[str, str], b
         if len(buf) > _MAX_HTTP_HEADER_BYTES:
             raise ValueError("HTTP headers too large")
     head_bytes, leftover = bytes(buf).split(b"\r\n\r\n", 1)
-    lines = head_bytes.decode("latin-1", errors="replace").split("\r\n")
-    if not lines or not lines[0].strip():
+    if b"\x00" in head_bytes:
+        raise ValueError("NUL byte in HTTP headers")
+    raw_lines = head_bytes.decode("latin-1", errors="strict").split("\r\n")
+    if not raw_lines or not raw_lines[0].strip():
         raise ValueError("empty request line")
+    req_line = raw_lines[0].strip()
+    if "\r" in req_line or "\n" in req_line:
+        raise ValueError("bare CR/LF in request line")
     headers: dict[str, str] = {}
-    for line in lines[1:]:
-        if ":" not in line:
-            continue
-        k, v = line.split(":", 1)
-        headers[k.strip().lower()] = v.strip()
-    return lines[0].strip(), headers, leftover
+    for line in raw_lines[1:]:
+        if "\r" in line or "\n" in line or ":" not in line:
+            raise ValueError("malformed HTTP header line")
+        raw_k, raw_v = line.split(":", 1)
+        if not _HEADER_NAME_RE.fullmatch(raw_k):
+            raise ValueError("invalid HTTP header name")
+        k = raw_k.lower()
+        v = raw_v.strip()
+        if k in ("content-length", "transfer-encoding") and k in headers:
+            raise ValueError(f"duplicate {k} header forbidden")
+        if k in headers:
+            headers[k] = f"{headers[k]}, {v}"
+        else:
+            headers[k] = v
+    return req_line, headers, leftover
 
 
 def _send_http_error(sock: socket.socket, status: int, reason: str, *, extra_headers: dict[str, str] | None = None) -> None:
@@ -781,6 +856,7 @@ class _RoleProxyServer(socketserver.ThreadingTCPServer):
         policy: EgressPolicy,
         expected_token: str,
         require_auth: bool = True,
+        allow_loopback: bool = False,
         upstream_proxy: dict[str, Any] | None = None,
         resolver: Callable[..., list[Any]] | None = None,
         path_b_https_fetch: Callable[..., tuple[int, dict[str, str], bytes]] | None = None,
@@ -792,10 +868,15 @@ class _RoleProxyServer(socketserver.ThreadingTCPServer):
         self.policy = policy
         self.expected_token = expected_token
         self.require_auth = require_auth
+        self.allow_loopback = bool(allow_loopback)
         self.upstream_proxy = upstream_proxy
         self.resolver = resolver
         self.path_b_https_fetch = path_b_https_fetch
-        self.rate_limiter = rate_limiter if rate_limiter is not None else _FetchRateLimiter()
+        self.rate_limiter = (
+            rate_limiter
+            if rate_limiter is not None
+            else _FetchRateLimiter(known_mailboxes=policy.known_mailboxes)
+        )
         self.connect_idle_timeout = connect_idle_timeout
         self.dns_port_ref = dns_port_ref
         super().__init__(server_address, _RoleProxyHandler)
@@ -809,12 +890,11 @@ class _RoleProxyHandler(socketserver.BaseRequestHandler):
         is_private_target = False
         resolved: list[tuple[int, str]] = []
         if srv.upstream_proxy is not None:
-            # Check if literal private IP or resolves locally to private IP (e.g. LAN Ollama)
             literal = _unwrap_ip(entry.host)
             if literal is not None:
-                if not is_allowed_ip(str(literal), allow_private=entry.allow_private):
+                if not is_allowed_ip(entry.host, allow_private=entry.allow_private, allow_loopback=srv.allow_loopback):
                     return None, 403, "ip_blocked"
-                is_private_target = not is_strictly_public_ip(str(literal))
+                is_private_target = not is_strictly_public_ip(entry.host)
                 if is_private_target:
                     resolved = [(socket.AF_INET6 if literal.version == 6 else socket.AF_INET, str(literal))]
             elif entry.allow_private:
@@ -822,7 +902,7 @@ class _RoleProxyHandler(socketserver.BaseRequestHandler):
                     cand = resolve_host_ips(entry.host, entry.port, resolver=srv.resolver)
                     if cand and any(not is_strictly_public_ip(ip) for _f, ip in cand):
                         for _f, ip in cand:
-                            if not is_allowed_ip(ip, allow_private=True):
+                            if not is_allowed_ip(ip, allow_private=True, allow_loopback=srv.allow_loopback):
                                 return None, 403, "ip_blocked"
                         is_private_target = True
                         resolved = cand
@@ -844,7 +924,7 @@ class _RoleProxyHandler(socketserver.BaseRequestHandler):
             if not resolved:
                 return None, 502, "dns_resolution_failed"
             for _fam, ip_str in resolved:
-                if not is_allowed_ip(ip_str, allow_private=entry.allow_private):
+                if not is_allowed_ip(ip_str, allow_private=entry.allow_private, allow_loopback=srv.allow_loopback):
                     return None, 403, "ip_blocked"
 
         last_err: OSError | None = None
@@ -903,6 +983,12 @@ class _RoleProxyHandler(socketserver.BaseRequestHandler):
 
     def _handle_plain_http_proxy(self, method: str, target: str, version: str, headers: dict[str, str], leftover: bytes) -> None:
         srv: _RoleProxyServer = self.server  # type: ignore[assignment]
+        if version not in ("HTTP/1.0", "HTTP/1.1"):
+            _send_http_error(self.request, 400, "unsupported_http_version")
+            return
+        if any(ch in target for ch in ("\r", "\n", "\x00", " ")):
+            _send_http_error(self.request, 400, "invalid_request_target")
+            return
         parsed = urlsplit(target)
         if parsed.scheme.lower() != "http":
             _send_http_error(self.request, 403, "only_http_or_connect_allowed")
@@ -930,17 +1016,21 @@ class _RoleProxyHandler(socketserver.BaseRequestHandler):
             rel_path = parsed.path or "/"
             if parsed.query:
                 rel_path = f"{rel_path}?{parsed.query}"
-            out_lines = [f"{method} {rel_path} {version}"]
-            has_host = False
+            if any(ch in rel_path for ch in ("\r", "\n", "\x00", " ")):
+                _send_http_error(self.request, 400, "invalid_request_path")
+                return
+            conn_listed = {
+                tok.strip().lower()
+                for tok in headers.get("connection", "").split(",")
+                if tok.strip()
+            }
+            strip_set = _HOP_BY_HOP_HEADERS | conn_listed | {"host"}
+            host_hdr = f"{entry.host}:{entry.port}" if entry.port != 80 else entry.host
+            out_lines = [f"{method} {rel_path} {version}", f"Host: {host_hdr}"]
             for k, v in headers.items():
-                if k in ("proxy-authorization", "proxy-connection", "connection"):
+                if k in strip_set:
                     continue
-                if k == "host":
-                    has_host = True
                 out_lines.append(f"{k}: {v}")
-            if not has_host:
-                host_hdr = f"{host}:{port}" if port != 80 else host
-                out_lines.append(f"Host: {host_hdr}")
             out_lines.append("Connection: close")
             upstream_sock.sendall(("\r\n".join(out_lines) + "\r\n\r\n").encode("latin-1") + body)
             upstream_sock.settimeout(60.0)
@@ -959,6 +1049,9 @@ class _RoleProxyHandler(socketserver.BaseRequestHandler):
         self.request.settimeout(30.0)
         try:
             req_line, headers, leftover = _read_http_request_head(self.request)
+        except ValueError:
+            _send_http_error(self.request, 400, "malformed_request")
+            return
         except Exception:
             return
         parts = req_line.split(" ", 2)
@@ -1223,18 +1316,24 @@ class BoundedDNSForwarder:
             return build_dns_error_response(query, err_rcode)
         if not self.upstreams:
             return build_dns_error_response(query, 2)  # SERVFAIL
+        q_txid = query[:2]
         for upstream in self.upstreams[:2]:
             try:
                 if via_tcp:
-                    return _forward_dns_tcp(query, upstream, timeout=self.timeout)
+                    resp = _forward_dns_tcp(query, upstream, timeout=self.timeout)
+                    if len(resp) < 12 or resp[:2] != q_txid:
+                        continue
+                    return resp
                 resp = _forward_dns_udp(query, upstream, timeout=self.timeout)
+                if len(resp) < 12 or resp[:2] != q_txid:
+                    continue
                 # Automatic TCP fallback on TC=1 (truncated large SPF/DKIM TXT)
-                if len(resp) >= 12 and (struct.unpack("!H", resp[2:4])[0] & 0x0200):
+                if struct.unpack("!H", resp[2:4])[0] & 0x0200:
                     try:
                         tcp_resp = _forward_dns_tcp(query, upstream, timeout=self.timeout)
-                        if len(tcp_resp) <= _DNS_MAX_UDP_BYTES:
+                        if len(tcp_resp) >= 12 and tcp_resp[:2] == q_txid and len(tcp_resp) <= _DNS_MAX_UDP_BYTES:
                             return tcp_resp
-                        # Response exceeds UDP cap; return TC=1 so client retries over TCP
+                        # Response exceeds UDP cap or txid mismatch; return TC=1 so client retries over TCP
                         return resp
                     except OSError:
                         return resp
@@ -1338,6 +1437,7 @@ class EgressProxyService:
         dns_port: int | None = DEFAULT_DNS_PORT,
         dns_upstreams: list[tuple[str, int]] | None = None,
         require_auth: bool = True,
+        allow_loopback: bool = False,
         upstream_proxy_url: str = "",
         resolver: Callable[..., list[Any]] | None = None,
         path_b_https_fetch: Callable[..., tuple[int, dict[str, str], bytes]] | None = None,
@@ -1353,12 +1453,14 @@ class EgressProxyService:
         if role_ports:
             self.requested_ports.update(role_ports)
         self.require_auth = bool(require_auth)
+        self.allow_loopback = bool(allow_loopback)
         self.upstream_proxy = parse_upstream_proxy(upstream_proxy_url) if upstream_proxy_url else None
         self.resolver = resolver
         self.path_b_https_fetch = path_b_https_fetch
         self.rate_limiter = _FetchRateLimiter(
             hourly_limit=fetch_hourly_limit,
             daily_limit=fetch_daily_limit,
+            known_mailboxes=policy.known_mailboxes,
         )
         self.connect_idle_timeout = float(connect_idle_timeout)
         self.dns_forwarder: BoundedDNSForwarder | None = (
@@ -1386,6 +1488,7 @@ class EgressProxyService:
                 policy=self.policy,
                 expected_token=self.role_tokens[role],
                 require_auth=self.require_auth,
+                allow_loopback=self.allow_loopback,
                 upstream_proxy=self.upstream_proxy,
                 resolver=self.resolver,
                 path_b_https_fetch=self.path_b_https_fetch,

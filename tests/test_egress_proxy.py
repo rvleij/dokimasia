@@ -16,7 +16,7 @@ from unittest import mock
 from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 
-from dokimasia import egress_proxy, imap_client, init_cli, passive_intel, rdap, service_env, web_verify
+from dokimasia import auto_update, egress_proxy, imap_client, init_cli, passive_intel, rdap, service_env, web_verify
 
 
 def _basic_auth(user: str, token: str) -> str:
@@ -95,7 +95,14 @@ class _SimpleHTTPHandler(http.server.BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         cl = int(self.headers.get("Content-Length") or "0")
         body = self.rfile.read(cl) if cl > 0 else b""
-        resp = json.dumps({"ok": True, "path": self.path, "len": len(body)}).encode("utf-8")
+        resp = json.dumps({
+            "ok": True,
+            "path": self.path,
+            "len": len(body),
+            "host": self.headers.get("Host", ""),
+            "has_egress_token": "x-dokimasia-egress-token" in {k.lower() for k in self.headers.keys()},
+            "has_secret_hop": "x-secret-hop" in {k.lower() for k in self.headers.keys()},
+        }).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(resp)))
@@ -256,6 +263,7 @@ class EgressProxyAndDnsTests(unittest.TestCase):
             role_ports={r: 0 for r in egress_proxy.ROLES},
             dns_port=None,
             require_auth=True,
+            allow_loopback=True,
             resolver=fake_resolver,
             connect_idle_timeout=5.0,
         )
@@ -357,6 +365,7 @@ class EgressProxyAndDnsTests(unittest.TestCase):
             bind_host="127.0.0.1",
             role_ports={r: 0 for r in egress_proxy.ROLES},
             dns_port=None,
+            allow_loopback=True,
             upstream_proxy_url=f"http://corp:pass@127.0.0.1:{up_port}",
             resolver=lan_resolver,
             connect_idle_timeout=5.0,
@@ -582,6 +591,202 @@ class EgressProxyAndDnsTests(unittest.TestCase):
         r2 = rl_fwd.handle_packet(ok_q, "10.0.0.5")
         self.assertEqual(struct.unpack("!H", r1[2:4])[0] & 0x0F, 0)
         self.assertEqual(struct.unpack("!H", r2[2:4])[0] & 0x0F, 5)
+
+    def test_blocker1_loopback_and_6to4_private_rejected_by_default(self):
+        # Loopback is rejected by default even when allow_private=True
+        self.assertFalse(egress_proxy.is_allowed_ip("127.0.0.1", allow_private=True))
+        self.assertFalse(egress_proxy.is_allowed_ip("::1", allow_private=True))
+        self.assertFalse(egress_proxy.is_allowed_ip("::ffff:127.0.0.1", allow_private=True))
+        self.assertTrue(egress_proxy.is_allowed_ip("127.0.0.1", allow_private=True, allow_loopback=True))
+        # 6to4 encoding RFC1918 10.0.0.1 must be rejected for strictly public destinations
+        self.assertFalse(egress_proxy.is_allowed_ip("2002:0a00:0001::1", allow_private=False))
+        self.assertFalse(egress_proxy.is_strictly_public_ip("2002:0a00:0001::1"))
+
+        policy = egress_proxy.EgressPolicy(role_entries={
+            "worker": {("lan-loop.local", 443): egress_proxy.AllowEntry("lan-loop.local", 443, allow_private=True)},
+            "ops": {}, "watchdog": {}, "admin": {},
+        })
+        svc = egress_proxy.EgressProxyService(
+            policy=policy,
+            role_tokens={"worker": "tok", "ops": "o", "watchdog": "wd", "admin": "a"},
+            bind_host="127.0.0.1",
+            role_ports={r: 0 for r in egress_proxy.ROLES},
+            dns_port=None,
+            resolver=lambda host, port, *_a, **_k: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))],
+        )
+        svc.start()
+        self.addCleanup(svc.stop)
+        code, s = _raw_connect(svc.bound_ports["worker"], "lan-loop.local:443", _basic_auth("worker", "tok"))
+        s.close()
+        self.assertEqual(code, 403)
+
+    def test_blocker2_rdap_strict_origin_and_redirect_path_pinning(self):
+        dns_map = {
+            "rdap.org": [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.35", 443))],
+            "evil-rdap.example.com": [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.37", 443))],
+            "rdap.sidn.nl": [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.36", 443))],
+        }
+
+        def fake_https(_ip, host, path, _t, _h):
+            if host == "rdap.org" and path == "/domain/cross.nl":
+                return 302, {"location": "https://rdap.sidn.nl/domain/other.nl"}, b""
+            if host == "rdap.org" and path == "/domain/badpath.nl":
+                return 302, {"location": "https://rdap.sidn.nl/admin"}, b""
+            return 404, {}, b""
+
+        # Hop 0 must be rdap.org strictly
+        res_non_bootstrap = egress_proxy.execute_public_get_fetch(
+            {"purpose": "rdap", "url": "https://evil-rdap.example.com/domain/vendor.nl"},
+            resolver=lambda h, p, *_a, **_k: dns_map[h],
+            https_fetch=fake_https,
+        )
+        self.assertFalse(res_non_bootstrap["ok"])
+        self.assertEqual(res_non_bootstrap["reason"], "rdap_host_not_allowed")
+
+        # Redirect changing requested domain must be rejected
+        res_cross_dom = egress_proxy.execute_public_get_fetch(
+            {"purpose": "rdap", "url": "https://rdap.org/domain/cross.nl"},
+            resolver=lambda h, p, *_a, **_k: dns_map[h],
+            https_fetch=fake_https,
+        )
+        self.assertFalse(res_cross_dom["ok"])
+        self.assertEqual(res_cross_dom["reason"], "unsafe_redirect")
+
+        # Redirect to non-/domain/<domain> path must be rejected
+        res_bad_path = egress_proxy.execute_public_get_fetch(
+            {"purpose": "rdap", "url": "https://rdap.org/domain/badpath.nl"},
+            resolver=lambda h, p, *_a, **_k: dns_map[h],
+            https_fetch=fake_https,
+        )
+        self.assertFalse(res_bad_path["ok"])
+        self.assertEqual(res_bad_path["reason"], "unsafe_redirect")
+
+    def test_blocker3_plain_http_sanitization_and_smuggling_rejection(self):
+        http_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _SimpleHTTPHandler)
+        http_port = http_srv.server_address[1]
+        threading.Thread(target=http_srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
+        self.addCleanup(lambda: (http_srv.shutdown(), http_srv.server_close()))
+
+        policy = egress_proxy.EgressPolicy(role_entries={
+            "worker": {("lan-ollama.local", http_port): egress_proxy.AllowEntry("lan-ollama.local", http_port, allow_private=True)},
+            "ops": {}, "watchdog": {}, "admin": {},
+        })
+        svc = egress_proxy.EgressProxyService(
+            policy=policy,
+            role_tokens={"worker": "w-tok", "ops": "o", "watchdog": "wd", "admin": "a"},
+            bind_host="127.0.0.1",
+            role_ports={r: 0 for r in egress_proxy.ROLES},
+            dns_port=None,
+            allow_loopback=True,
+            resolver=lambda h, p, *_a, **_k: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", p))],
+        )
+        svc.start()
+        self.addCleanup(svc.stop)
+        w_port = svc.bound_ports["worker"]
+
+        # 1. Spoofed Host + X-Dokimasia-Egress-Token + Connection-listed hop header must be canonicalized/stripped
+        with socket.create_connection(("127.0.0.1", w_port), timeout=5.0) as s:
+            body = b'{"ok":1}'
+            raw = (
+                f"POST http://lan-ollama.local:{http_port}/v1/chat HTTP/1.1\r\n"
+                f"Host: evil-spoof.local:9999\r\n"
+                f"Proxy-Authorization: {_basic_auth('worker', 'w-tok')}\r\n"
+                f"X-Dokimasia-Egress-Token: secret-leak\r\n"
+                f"Connection: close, X-Secret-Hop\r\n"
+                f"X-Secret-Hop: must-not-forward\r\n"
+                f"Content-Length: {len(body)}\r\n"
+                f"\r\n"
+            ).encode("ascii") + body
+            s.sendall(raw)
+            chunks = []
+            while True:
+                d = s.recv(4096)
+                if not d:
+                    break
+                chunks.append(d)
+        raw_resp = b"".join(chunks)
+        head, resp_body = raw_resp.split(b"\r\n\r\n", 1)
+        self.assertIn(b"200 ", head.split(b"\r\n", 1)[0])
+        parsed = json.loads(resp_body.decode("utf-8"))
+        self.assertEqual(parsed["host"], f"lan-ollama.local:{http_port}")
+        self.assertFalse(parsed["has_egress_token"])
+        self.assertFalse(parsed["has_secret_hop"])
+
+        # 2. Duplicate Content-Length smuggling attempt must be rejected with 400
+        with socket.create_connection(("127.0.0.1", w_port), timeout=5.0) as s:
+            raw_bad = (
+                f"POST http://lan-ollama.local:{http_port}/v1/chat HTTP/1.1\r\n"
+                f"Host: lan-ollama.local:{http_port}\r\n"
+                f"Proxy-Authorization: {_basic_auth('worker', 'w-tok')}\r\n"
+                f"Content-Length: 4\r\n"
+                f"Content-Length: 8\r\n"
+                f"\r\n"
+                f"test"
+            ).encode("ascii")
+            s.sendall(raw_bad)
+            first_line = s.recv(1024).split(b"\r\n", 1)[0]
+        self.assertIn(b"400 ", first_line)
+
+    def test_blocker4_auto_update_proxy_env_opener(self):
+        with mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://admin:tok@egress-proxy:3131"}, clear=False):
+            _opener, using_proxy = auto_update._http_opener_for_env()
+            self.assertTrue(using_proxy)
+        with mock.patch.dict(os.environ, {"HTTPS_PROXY": "", "https_proxy": "", "HTTP_PROXY": "", "http_proxy": ""}, clear=False):
+            _opener, using_proxy = auto_update._http_opener_for_env()
+            self.assertFalse(using_proxy)
+
+    def test_blocker5_allowlist_covers_vt_deepinfra_and_matrix_homeserver(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            init_cli.initialize_workspace(root, auth_mode="local_single_user")
+            cfg = root / "config"
+            env_map = {"DOKIMASIA_MATRIX_HOMESERVER": "https://matrix.example.org"}
+            allow = service_env.build_egress_allowlist(cfg, env_map=env_map)
+            worker_hosts = {(e["host"], e["port"]) for e in allow["roles"]["worker"]}
+            ops_hosts = {(e["host"], e["port"]) for e in allow["roles"]["ops"]}
+            wd_hosts = {(e["host"], e["port"]) for e in allow["roles"]["watchdog"]}
+            self.assertIn(("www.virustotal.com", 443), worker_hosts)
+            self.assertIn(("api.deepinfra.com", 443), worker_hosts)
+            self.assertIn(("api.deepinfra.com", 443), ops_hosts)
+            self.assertIn(("matrix.example.org", 443), ops_hosts)
+            self.assertIn(("matrix.example.org", 443), wd_hosts)
+
+    def test_blocker6_rate_limiter_known_mailboxes_and_global_cap(self):
+        rl = egress_proxy._FetchRateLimiter(
+            hourly_limit=2,
+            daily_limit=10,
+            global_hourly_limit=3,
+            global_daily_limit=10,
+            known_mailboxes=frozenset({"primary"}),
+        )
+        # Arbitrary unknown mailbox names collapse into the single "_unknown" bucket
+        self.assertTrue(rl.allow("attacker-1", now=100.0))
+        self.assertTrue(rl.allow("attacker-2", now=101.0))
+        self.assertFalse(rl.allow("attacker-3", now=102.0))
+        # Known mailbox still gets 1 slot until global_hourly_limit=3 is reached
+        self.assertTrue(rl.allow("primary", now=103.0))
+        self.assertFalse(rl.allow("primary", now=104.0))
+
+    def test_dns_forwarder_rejects_mismatched_txid(self):
+        class _BadTxidUDP(socketserver.UDPServer):
+            allow_reuse_address = True
+
+        class _BadTxidHandler(socketserver.BaseRequestHandler):
+            def handle(self) -> None:
+                data, sock = self.request
+                good = _build_dns_txt_reply(data, "v=spf1 -all")
+                spoofed = b"\x99\x99" + good[2:]
+                sock.sendto(spoofed, self.client_address)
+
+        up = _BadTxidUDP(("127.0.0.1", 0), _BadTxidHandler)
+        up_port = up.server_address[1]
+        threading.Thread(target=up.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
+        self.addCleanup(lambda: (up.shutdown(), up.server_close()))
+
+        fwd = egress_proxy.BoundedDNSForwarder(bind_host="127.0.0.1", port=0, upstreams=[("127.0.0.1", up_port)])
+        q = _build_dns_packet("normal.example", 16, txid=0x1111)
+        resp = fwd.handle_packet(q, "10.0.0.9")
+        self.assertEqual(struct.unpack("!H", resp[2:4])[0] & 0x0F, 2)  # SERVFAIL
 
 
 if __name__ == "__main__":

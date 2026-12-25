@@ -467,27 +467,62 @@ def _add_egress_entry(
     bucket[key] = bool(bucket.get(key, False) or eff_priv)
 
 
-def _collect_notify_endpoints(raw_inst: dict, bucket: dict[tuple[str, int], bool]) -> None:
+def _load_dotenv_lookup(env_file: Path) -> dict[str, str]:
+    """Read simple KEY=VALUE lines from `.env` without modifying process env or logging secrets."""
+    out: dict[str, str] = {}
+    if not env_file.is_file() or env_file.is_symlink():
+        return out
+    try:
+        for raw_line in env_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip().strip('"').strip("'")
+            if k:
+                out[k] = v
+    except OSError:
+        pass
+    return out
+
+
+def _collect_notify_endpoints(
+    raw_inst: dict,
+    bucket: dict[tuple[str, int], bool],
+    env_lookup: dict[str, str] | None = None,
+) -> None:
+    lookup = env_lookup if env_lookup is not None else dict(os.environ)
     notify = raw_inst.get("notifications")
-    if not isinstance(notify, dict):
-        return
-    for key in ("homeserver", "url", "webhook_url", "ntfy_url", "matrix_homeserver"):
-        ep = _extract_url_endpoint(str(notify.get(key) or ""))
-        if ep:
-            _add_egress_entry(bucket, ep[0], ep[1])
-    for sub_name in ("matrix", "ntfy", "webhook", "telegram"):
-        sub = notify.get(sub_name)
-        if not isinstance(sub, dict):
-            continue
-        if sub_name == "telegram" and sub.get("enabled", True) and (sub.get("bot_token_env") or sub.get("chat_id")):
-            _add_egress_entry(bucket, "api.telegram.org", 443, allow_private=False)
-        for field_name in ("homeserver", "url", "base_url", "endpoint"):
-            ep = _extract_url_endpoint(str(sub.get(field_name) or ""))
+    if isinstance(notify, dict):
+        for key in ("homeserver", "url", "webhook_url", "ntfy_url", "matrix_homeserver"):
+            ep = _extract_url_endpoint(str(notify.get(key) or ""))
             if ep:
                 _add_egress_entry(bucket, ep[0], ep[1])
-    backend = str(notify.get("backend") or "").strip().lower()
-    if backend == "telegram":
-        _add_egress_entry(bucket, "api.telegram.org", 443, allow_private=False)
+        for sub_name in ("matrix", "ntfy", "webhook", "telegram"):
+            sub = notify.get(sub_name)
+            if not isinstance(sub, dict):
+                continue
+            if sub_name == "telegram" and sub.get("enabled", True) and (sub.get("bot_token_env") or sub.get("chat_id")):
+                _add_egress_entry(bucket, "api.telegram.org", 443, allow_private=False)
+            for field_name in ("homeserver", "url", "base_url", "endpoint"):
+                ep = _extract_url_endpoint(str(sub.get(field_name) or ""))
+                if ep:
+                    _add_egress_entry(bucket, ep[0], ep[1])
+            for env_field in ("homeserver_env", "url_env"):
+                env_name = str(sub.get(env_field) or "").strip()
+                if env_name:
+                    ep = _extract_url_endpoint(lookup.get(env_name, ""))
+                    if ep:
+                        _add_egress_entry(bucket, ep[0], ep[1])
+        backend = str(notify.get("backend") or "").strip().lower()
+        if backend == "telegram":
+            _add_egress_entry(bucket, "api.telegram.org", 443, allow_private=False)
+    env_hs = str(lookup.get("DOKIMASIA_MATRIX_HOMESERVER") or "").strip()
+    if env_hs:
+        ep = _extract_url_endpoint(env_hs)
+        if ep:
+            _add_egress_entry(bucket, ep[0], ep[1])
 
 
 def _collect_llm_endpoints(section: object, bucket: dict[tuple[str, int], bool]) -> None:
@@ -507,12 +542,18 @@ def _collect_llm_endpoints(section: object, bucket: dict[tuple[str, int], bool])
             _add_egress_entry(bucket, ep[0], ep[1])
 
 
-def build_egress_allowlist(config: Path) -> dict:
+def build_egress_allowlist(config: Path, *, env_map: dict[str, str] | None = None) -> dict:
     """Derive non-secret per-role egress allowlist from `instance.toml` + `mailboxes/*.toml`."""
     inst_path = config / "instance.toml"
     inst = load_instance(inst_path)
     with inst_path.open("rb") as stream:
         raw_inst = tomllib.load(stream)
+
+    if env_map is not None:
+        env_lookup = dict(env_map)
+    else:
+        env_lookup = _load_dotenv_lookup(config.parent / ".env")
+        env_lookup.update(os.environ)
 
     worker_eps: dict[tuple[str, int], bool] = {}
     ops_eps: dict[tuple[str, int], bool] = {}
@@ -522,11 +563,18 @@ def build_egress_allowlist(config: Path) -> dict:
 
     # Notifications (shared across worker, ops, watchdog; never admin)
     for b in (worker_eps, ops_eps, watchdog_eps):
-        _collect_notify_endpoints(raw_inst, b)
+        _collect_notify_endpoints(raw_inst, b, env_lookup)
 
     # Fixed worker passive-intel endpoints (strictly public)
     _add_egress_entry(worker_eps, "crt.sh", 443, allow_private=False)
     _add_egress_entry(worker_eps, "data.iana.org", 443, allow_private=False)
+
+    # Semantic tactic_memory & relation embeddings default to DeepInfra when enabled
+    features_sec = raw_inst.get("features") if isinstance(raw_inst.get("features"), dict) else {}
+    tactic_memory_enabled = bool(features_sec.get("tactic_memory", True))
+    if tactic_memory_enabled:
+        _add_egress_entry(worker_eps, "api.deepinfra.com", 443, allow_private=False)
+        _add_egress_entry(ops_eps, "api.deepinfra.com", 443, allow_private=False)
 
     # Web search (worker only)
     ws = raw_inst.get("web_search")
@@ -577,9 +625,11 @@ def build_egress_allowlist(config: Path) -> dict:
     for label, entry in sorted(inst.mailboxes.items()):
         cfg = _load_mailbox_raw_for_host(config, label, entry.config)
         mb_bucket: dict[tuple[str, int], bool] = {}
-        _collect_notify_endpoints(raw_inst, mb_bucket)
+        _collect_notify_endpoints(raw_inst, mb_bucket, env_lookup)
         _add_egress_entry(mb_bucket, "crt.sh", 443, allow_private=False)
         _add_egress_entry(mb_bucket, "data.iana.org", 443, allow_private=False)
+        if tactic_memory_enabled:
+            _add_egress_entry(mb_bucket, "api.deepinfra.com", 443, allow_private=False)
 
         imap_sec = cfg.get("imap")
         if isinstance(imap_sec, dict) and imap_sec.get("host"):
@@ -596,8 +646,10 @@ def build_egress_allowlist(config: Path) -> dict:
             if llm_key in ("llm", "embeddings"):
                 _collect_llm_endpoints(cfg.get(llm_key), ops_eps)
 
+        # VirusTotal is enabled via VIRUSTOTAL_API_KEY in .env without requiring a [virustotal] TOML table
         vt_sec = cfg.get("virustotal")
-        if isinstance(vt_sec, dict) and (vt_sec.get("enabled") or vt_sec.get("api_key_env")):
+        vt_disabled = isinstance(vt_sec, dict) and vt_sec.get("enabled") is False
+        if not vt_disabled:
             _add_egress_entry(worker_eps, "www.virustotal.com", 443, allow_private=False)
             _add_egress_entry(mb_bucket, "www.virustotal.com", 443, allow_private=False)
 
@@ -817,6 +869,11 @@ def validate_rendered(config: Path, rendered: dict) -> None:
         path = config / ".service-env" / svc_name
         if not path.is_file() or path.read_text().splitlines() != sorted(names):
             raise ValueError(f"stale per-mailbox service variable names for {svc_name}")
+    if "egress-proxy" in services:
+        allow_path = config / ".egress-allowlist.json"
+        expected_allow = json.dumps(build_egress_allowlist(config), indent=2, sort_keys=True) + "\n"
+        if not allow_path.is_file() or allow_path.read_text(encoding="utf-8") != expected_allow:
+            raise ValueError("stale .egress-allowlist.json; re-run python -m dokimasia.service_env")
 
 
 def main() -> None:

@@ -39,9 +39,14 @@ NETWORK_TOKENS = ("urlopen(", "requests.get(", "requests.post(", "http.client.",
 # A2A client (Phase 3, opt-in) posts ONLY to operator-configured per-mailbox agent endpoints.
 # Auto-update (opt-in) queries ONLY operator-configured HTTPS OCI Distribution v2 registries
 # and public-IP-validated HTTPS blob redirects (never email content or mail links).
+# Egress proxy (Point 3 / PR 3.5) enforces static config-derived CONNECT allowlists and
+# Path B canonical GET-only lookups (never visits arbitrary email links).
+# IMAP client (Point 3 / PR 3.5) uses socket.create_connection ONLY to open the operator's
+# configured DOKIMASIA_IMAP_PROXY CONNECT tunnel before wrapping end-to-end IMAP TLS.
 NETWORK_ALLOWED = (
-    "a2a_client.py", "auto_update.py", "classify.py", "investigator.py",
-    "matrix_send.py", "passive_intel.py", "rdap.py", "virustotal.py", "web_verify.py",
+    "a2a_client.py", "auto_update.py", "classify.py", "egress_proxy.py", "imap_client.py",
+    "investigator.py", "matrix_send.py", "passive_intel.py", "rdap.py", "virustotal.py",
+    "web_verify.py",
 )
 
 

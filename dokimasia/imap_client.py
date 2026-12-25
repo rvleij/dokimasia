@@ -201,6 +201,10 @@ def _open_imap_via_connect_proxy(proxy_url: str, host: str, port: int, timeout: 
     """Open a TCP tunnel to `(host, port)` through an HTTP CONNECT proxy (DOKIMASIA_IMAP_PROXY)."""
     from urllib.parse import unquote, urlsplit
 
+    clean_host = str(host or "").strip()
+    if not clean_host or any(ch in clean_host for ch in ("\r", "\n", "\x00", "\t", " ")) or not (1 <= int(port) <= 65535):
+        raise OSError("invalid IMAP target host or port for CONNECT proxy")
+
     parsed = urlsplit(proxy_url.strip())
     if parsed.scheme.lower() not in ("http", ""):
         raise OSError("DOKIMASIA_IMAP_PROXY must use http:// scheme")
@@ -212,7 +216,7 @@ def _open_imap_via_connect_proxy(proxy_url: str, host: str, port: int, timeout: 
     eff_timeout = 30.0 if timeout is None else float(timeout)
     sock = socket.create_connection((proxy_host, int(proxy_port)), timeout=eff_timeout)
     try:
-        authority = f"[{host}]:{int(port)}" if ":" in host else f"{host}:{int(port)}"
+        authority = f"[{clean_host}]:{int(port)}" if ":" in clean_host else f"{clean_host}:{int(port)}"
         lines = [
             f"CONNECT {authority} HTTP/1.1",
             f"Host: {authority}",
@@ -224,9 +228,10 @@ def _open_imap_via_connect_proxy(proxy_url: str, host: str, port: int, timeout: 
             token = base64.b64encode(f"{user}:{pw}".encode("utf-8")).decode("ascii")
             lines.append(f"Proxy-Authorization: Basic {token}")
         sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("ascii"))
+        # Read 1 byte at a time until \r\n\r\n so coalesced post-header tunnel bytes are never consumed.
         buf = bytearray()
-        while b"\r\n\r\n" not in buf:
-            chunk = sock.recv(4096)
+        while not buf.endswith(b"\r\n\r\n"):
+            chunk = sock.recv(1)
             if not chunk:
                 raise OSError("IMAP egress proxy closed connection during CONNECT")
             buf.extend(chunk)
