@@ -54,6 +54,7 @@ SIGNAL_LABELS = {
     'url_userinfo': 'Link met gebruikersnaam/@ in adresautoriteit',
     'url_ip_host': 'Link naar direct IP-adres',
     'mixed_script_display': 'Gemengd schrift of onzichtbare tekens in afzendernaam',
+    'lead_link_content_split': 'Afwijkende eerste link boven gekopieerde externe linkgroep',
 }
 
 FEED_LABELS = {

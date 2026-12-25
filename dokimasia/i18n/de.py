@@ -812,6 +812,8 @@ STRINGS = {
         "impersonation": "ein Anzeichen für eine vorgetäuschte Absenderidentität stützt die Hochstufung auf Phishing",
         "reply_redirect": "eine Anfrage nach sensiblen Daten leitet Antworten an einen fremden Webmail-Anbieter",
         "deceptive_link": "ein Hinweis auf einen irreführenden Link stützt die Hochstufung auf Phishing",
+        "young_domain": "eine neu registrierte Domain stützt die Hochstufung auf Phishing",
+        "dsn_encapsulated_phishing": "bestätigtes Phishing in einer angehängten Bounce-Nachricht ohne Übereinstimmung in Gesendet",
     },
     "DIAGNOSTICS_OPINIONS": {
         "legitiem": "legitim",
@@ -1195,6 +1197,7 @@ STRINGS = {
         "url_userinfo": "Link mit Benutzername/@ in der Adressautorität",
         "url_ip_host": "Link auf direkte IP-Adresse",
         "mixed_script_display": "Gemischte Schriften oder unsichtbare Zeichen im Absendernamen",
+        "lead_link_content_split": "Abweichender erster Link über kopierter externer Linkgruppe",
     },
     "MAILBOX_ARCHETYPE_META": {
         "low_volume": ("Basislinie im Aufbau (<30 Mails)", "info"),
@@ -1677,6 +1680,7 @@ STRINGS = {
         "impersonation_unproven_sender": "Bei einer Anzeigenamen-Imitation fehlte ein ausreichender Absendernachweis.",
         "lookalike_unproven_domain": "Bei einer Lookalike-Domain fehlte ein ausreichender Alters- oder Verlaufsnachweis.",
         "phase1_confirmed": "Der Investigator hat die ursprüngliche Prüfmarkierung bestätigt.",
+        "dsn_encapsulated_phishing": "Der Investigator bestätigte Phishing in einer angehängten Bounce-Nachricht ohne Übereinstimmung in Gesendet und forderte Quarantäne an.",
         "low_confidence_upgrade_ignored": "Eine Hochstufung mit geringer Sicherheit wurde ignoriert; die ursprüngliche Markierung bleibt zur Prüfung.",
         "investigator_error": "Beim KI-Investigator trat ein Fehler auf; diese Nachricht bleibt zur manuellen Prüfung.",
         "investigator_upgrade": "Die Untersuchung empfahl, die Risikostufe anzuheben.",

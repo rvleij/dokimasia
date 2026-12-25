@@ -111,7 +111,9 @@ def upgrade_rows():
         decision = policy.decide(verdict, sig)
         opinion = dict(verdict=item.secondary, confidence=item.confidence)
         row = decide(sig, verdict, decision, {}, opinion, identity={"maturity_tier": "cold"}, quota=item.quota)
-        yield dict(row, label=label, fingerprint=replay.digest(asdict(item)))
+        model_only_auth = bool(policy.ORDER.get(floor, 0) < 2 and not hard and auth.get("dmarc") == "pass")
+        yield dict(row, label=label, model_only_auth_suspicious=model_only_auth,
+                   fingerprint=replay.digest(asdict(item)))
 
 
 # Replay shared synthetic exchanges with frozen second opinions. This includes
@@ -211,6 +213,10 @@ def expected_action(row):
     if row["level"] == 2:
         return "flag_only", "orange", "suspicious"
     if row["initial"] == 2:
+        # §2.6: model-only Stage-1 suspicious on DMARC=pass mail without deterministic
+        # corroboration (only ai_brand_domain_mismatch, no hard hits) stays red flag_only.
+        if row.get("model_only_auth_suspicious"):
+            return "flag_only", "red", "uncorroborated"
         return "move_review", "red", "prior_suspicious"
     if "payment_iban_changed" in row["codes"]:
         return "move_review", "red", "payment_change"
@@ -252,7 +258,7 @@ class UpgradeReplayTest(unittest.TestCase):
             self.assertEqual((row["action"], row["colour"], row["basis"]), expected_action(row))
         counts = summary(self.groups)["upgrades"]
         self.assertEqual(counts["benign_quarantine"], {"count": 1, "total": 4})
-        self.assertEqual(counts["unwanted_quarantine"], {"count": 9, "total": 9})
+        self.assertEqual(counts["unwanted_quarantine"], {"count": 8, "total": 9})
         self.assertEqual(counts["warnings"], {"count": 13, "total": 13})
 
     def test_threshold_weak_evidence_and_corroboration(self):

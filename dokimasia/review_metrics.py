@@ -17,9 +17,11 @@ ENUMS: dict[str, frozenset[str]] = {
     "upgrade_basis": frozenset({
         "review", "suspicious", "uncorroborated", "prior_suspicious",
         "known_threat", "payment_change", "impersonation", "deceptive_link", "reply_redirect",
+        "young_domain", "dsn_encapsulated_phishing",
     }),
     "contract_reason": frozenset({
         "investigator_error", "investigator_upgrade", "low_confidence_upgrade_ignored",
+        "dsn_encapsulated_phishing",
         "confirmed_safe", "phase1_confirmed", "inspection_incomplete", "elevated_phase1_level",
         "hard_signal_floor", "rdap_young_domain", "ct_young_with_ask", "public_intel_match",
         "learned_spam_floor", "insufficient_confidence", "payment_anchor_changed", "pivot_unresolved",

@@ -16,9 +16,10 @@ from urllib.parse import unquote, urlparse
 from . import attachment_channel, fp_domains
 from .features import (FREEMAIL_REPLY_DOMAINS, SHORTENERS, abused_saas_hosts, auth_summary, body_analysis, bulk_reason,
                        clean_extracted_url, detect_display_script_obfuscation, dsn_report_info, extract_links,
-                       independent_reply_redirect, is_shared_mailbox_domain, mentions_brand, message_soft_limits,
-                       registrable_domain, reply_line, risky_attachments, rspamd_evidence, safe_url_hostname,
-                       safe_urlparse, sender_facts, trusted_auth_results, verified_apple_private_relay,
+                       extract_ordered_content_links, independent_reply_redirect, is_neutral_dsn_help_link,
+                       is_shared_mailbox_domain, mentions_brand, message_soft_limits, registrable_domain, reply_line,
+                       risky_attachments, rspamd_evidence, safe_url_hostname, safe_urlparse, sender_facts,
+                       summarize_link_roles, trusted_auth_results, verified_apple_private_relay,
                        verified_single_from_dmarc_pass)
 
 from .baseline import (RAISING_DEVS, blocked_notice, human_blocked,
@@ -1261,7 +1262,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
             )
             if (provider_collision_allowed is True
                     and tier1_msg_ok
-                    and not any(att_f.values())
+                    and not any(v for k, v in att_f.items() if k != "coverage_status")
                     and not pay_cov):
                 reviewed_targets = set(candidate_provider_targets)
             elif tier2_msg_ok:
@@ -2321,6 +2322,16 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
             att_link_hosts_ext.append(h_clean)
             has_untyped_att_link = True
 
+    # Per-document PDF/OCR prompt-injection directives stay strictly hard (same invariant as body/HTML).
+    if att_findings.get("prompt_injection_suspected"):
+        doc_pi = [str(r) for r in (att_findings.get("prompt_injection_reasons") or ())[:2] if r]
+        pi_detail = "; ".join(doc_pi) if doc_pi else "instructie-override of delimiter-smokkel in bijlage"
+        hard_pi_msg = f"vermoedelijke prompt-injectie in bijlagetekst ({pi_detail})"
+        hits.insert(0, hard_pi_msg)
+        signal_codes.add("prompt_injection_suspected")
+        mark_hard(hard_pi_msg)
+        raise_to("prompt_injection_suspected", "suspicious", hard_pi_msg, hard=True)
+
     # Offline Tesseract OCR hosts from images / scanned PDFs.
     ocr_hosts_external: list[str] = []
     ocr_lookalike_domains: list[str] = []
@@ -2584,6 +2595,63 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
     else:
         trace.check("url_ip_host", "skipped", "no_links")
 
+    # General structural sensor (v2026.12.21 §2.4): copied-newsletter hashbusting split.
+    # 1..2 leading external links to domain A followed by >=5 trailing links >=60% to unrelated domain B.
+    # Separates aligned auth (DMARC=pass or aligned DKIM=pass or own_auth) from explicit failure or missing auth.
+    lead_split_meta: dict | None = None
+    ordered_content_links = extract_ordered_content_links(
+        msg, max(max_links, 100), skip_dsn_encapsulated=bool(is_dsn),
+    )
+    if ordered_content_links:
+        ls_ordered = summarize_link_roles(
+            ordered_content_links,
+            from_domain=facts["from_domain"],
+            ownership_sets=sets if isinstance(sets, Mapping) else None,
+        )
+        split_cand = ls_ordered.get("lead_link_content_split") or {}
+        if split_cand.get("detected"):
+            aligned_auth = bool(
+                auth.get("dmarc") == "pass"
+                or auth.get("dkim_aligned") is True
+                or is_own_auth
+            )
+            explicit_auth_fail = bool(
+                auth.get("dmarc") == "fail"
+                or auth.get("spf") == "fail"
+                or auth.get("dkim") == "fail"
+            )
+            auth_state = "aligned" if aligned_auth else ("fail" if explicit_auth_fail else "missing")
+            if not aligned_auth and not is_human_trusted:
+                lead_dom = str(split_cand.get("lead_domain") or "")
+                trail_dom = str(split_cand.get("trailing_domain") or "")
+                trail_pct = int(round(float(split_cand.get("trailing_share") or 0.0) * 100))
+                split_msg = (
+                    f"afwijkende eerste link ({lead_dom}) boven gekopieerde externe linkgroep "
+                    f"({trail_dom}, {trail_pct}%, auth={auth_state})"
+                )
+                hits.append(split_msg)
+                signal_codes.add("lead_link_content_split")
+                raise_to("lead_link_content_split", "review", split_msg)
+                lead_split_meta = {
+                    "lead_domain": lead_dom,
+                    "lead_count": int(split_cand.get("lead_count") or 0),
+                    "trailing_domain": trail_dom,
+                    "trailing_count": int(split_cand.get("trailing_count") or 0),
+                    "trailing_total": int(split_cand.get("trailing_total") or 0),
+                    "trailing_share": float(split_cand.get("trailing_share") or 0.0),
+                    "auth_state": auth_state,
+                }
+            else:
+                trace.check(
+                    "lead_link_content_split",
+                    "suppressed",
+                    "aligned_auth" if aligned_auth else "human_trusted",
+                )
+        else:
+            trace.check("lead_link_content_split", "no_match", "criteria_not_met")
+    else:
+        trace.check("lead_link_content_split", "skipped", "no_links")
+
     result = {**display, "relation_kind": rel_kind,
             "facts": facts, "auth": auth, "hits": hits, "hard_hits": hard_hits,
             "signal_codes": sorted(signal_codes),
@@ -2596,15 +2664,24 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
             "credible_link": credible_link}
     if foreign_other_fails:
         result["foreign_dkim_fail_domains"] = foreign_other_fails[:3]
+    if lead_split_meta is not None:
+        result["lead_link_content_split"] = lead_split_meta
     if "freemail_reply_to" in signal_codes and independent_reply_redirect(msg):
         result["independent_reply_redirect"] = True
     if is_dsn:
         result["structural_dsn"] = True
-        outer_links = extract_links(msg, max_links, include_plain=True, skip_dsn_encapsulated=True)
+        outer_links_all = extract_links(msg, max_links, include_plain=True, skip_dsn_encapsulated=True)
+        outer_links_non_help = [
+            lnk for lnk in outer_links_all
+            if not is_neutral_dsn_help_link(lnk.get("href") or "", facts["from_domain"])
+        ]
+        all_dsn_links = extract_links(msg, max_links, include_plain=True, skip_dsn_encapsulated=False)
+        outer_hrefs = {str(lnk.get("href") or "") for lnk in outer_links_all}
+        encap_links = [lnk for lnk in all_dsn_links if str(lnk.get("href") or "") not in outer_hrefs]
         result["dsn_outer_clean"] = bool(
             dsn_info.get("has_encapsulated_orig")
             and not hard_hits
-            and not outer_links
+            and not outer_links_non_help
             and not qr_hosts
             and not att_link_hosts_ext
             and not att_link_hosts_first_party
@@ -2613,6 +2690,20 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
             and not saas_novel
             and not (isinstance(hidden_content, Mapping) and hidden_content.get("prompt_injection"))
         )
+        result["dsn_parts"] = {
+            "has_full_encapsulated": bool(dsn_info.get("has_full_encapsulated")),
+            "headers_only_encapsulated": bool(dsn_info.get("headers_only_encapsulated")),
+            "outer_has_non_help_links": bool(outer_links_non_help),
+            "encapsulated_has_links": bool(encap_links),
+            "encapsulated_has_pdf": bool(att_findings.get("nested_rfc822_pdf_count")),
+            "encapsulated_has_pdf_text": bool(att_findings.get("nested_rfc822_has_pdf_text")),
+            "encapsulated_has_threats": bool(att_findings.get("nested_rfc822_has_threats")),
+            "delivery_action": str(dsn_info.get("delivery_action") or ""),
+            "delivery_status": str(dsn_info.get("delivery_status") or ""),
+        }
+    att_cov_status = str(att_findings.get("coverage_status") or "")
+    if att_cov_status and att_cov_status != "ok":
+        result["attachment_coverage_status"] = att_cov_status
     if tracker_decisions: result['tracker_decisions'] = sorted(tracker_decisions)
     if collision_decisions: result['collision_decisions'] = sorted(collision_decisions)
     if ((curated_reviewed_provider_soft or personal_reviewed_provider_soft)
@@ -2727,6 +2818,7 @@ CALIBRATION_SIGNAL_CODES = frozenset({
     "ocr_lookalike_domain",
     "ocr_link_host",
     "ai_brand_domain_mismatch",
+    "lead_link_content_split",
 })
 
 

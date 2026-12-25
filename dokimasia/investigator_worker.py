@@ -143,6 +143,8 @@ def build_job_payload(
     ocr_used: bool = False,
     ocr_has_text: bool = False,
     ocr_timed_out: bool = False,
+    pdf_has_text: bool = False,
+    link_summary: dict | None = None,
     source_folder: str = "",
     link_history=None,
     evidence_snapshot: dict | None = None,
@@ -277,6 +279,33 @@ def build_job_payload(
         safe_sig["structural_dsn"] = True
         if signals.get("dsn_outer_clean") is True:
             safe_sig["dsn_outer_clean"] = True
+        if isinstance(signals.get("dsn_parts"), dict):
+            dp = signals["dsn_parts"]
+            safe_sig["dsn_parts"] = {
+                "has_full_encapsulated": bool(dp.get("has_full_encapsulated")),
+                "headers_only_encapsulated": bool(dp.get("headers_only_encapsulated")),
+                "outer_has_non_help_links": bool(dp.get("outer_has_non_help_links")),
+                "encapsulated_has_links": bool(dp.get("encapsulated_has_links")),
+                "encapsulated_has_pdf": bool(dp.get("encapsulated_has_pdf")),
+                "encapsulated_has_pdf_text": bool(dp.get("encapsulated_has_pdf_text")),
+                "encapsulated_has_threats": bool(dp.get("encapsulated_has_threats")),
+                "delivery_action": str(dp.get("delivery_action") or "")[:32],
+                "delivery_status": str(dp.get("delivery_status") or "")[:16],
+            }
+    if isinstance(signals.get("lead_link_content_split"), dict):
+        sp = signals["lead_link_content_split"]
+        safe_sig["lead_link_content_split"] = {
+            "lead_domain": str(sp.get("lead_domain") or "")[:120],
+            "lead_count": int(sp.get("lead_count") or 0),
+            "trailing_domain": str(sp.get("trailing_domain") or "")[:120],
+            "trailing_count": int(sp.get("trailing_count") or 0),
+            "trailing_total": int(sp.get("trailing_total") or 0),
+            "trailing_share": float(sp.get("trailing_share") or 0.0),
+            "auth_state": str(sp.get("auth_state") or "")[:16],
+        }
+    att_cov = str(signals.get("attachment_coverage_status") or "").strip().lower()
+    if att_cov and att_cov != "ok":
+        safe_sig["attachment_coverage_status"] = att_cov[:32]
     if signals.get("independent_reply_redirect") is True:
         safe_sig["independent_reply_redirect"] = True
     if signals.get("reviewed_provider_collision") is True:
@@ -419,6 +448,39 @@ def build_job_payload(
         out["ocr_has_text"] = True
     if ocr_timed_out:
         out["ocr_timed_out"] = True
+    if pdf_has_text:
+        out["pdf_has_text"] = True
+    if isinstance(link_summary, dict) and int(link_summary.get("total") or 0) > 0:
+        out["link_summary"] = {
+            "total": int(link_summary.get("total") or 0),
+            "unique_urls": int(link_summary.get("unique_urls") or 0),
+            "content_links": int(link_summary.get("content_links") or 0),
+            "footer_links": int(link_summary.get("footer_links") or 0),
+            "same_sender_or_brand": int(link_summary.get("same_sender_or_brand") or 0),
+            "external_content_links": int(link_summary.get("external_content_links") or 0),
+            "user_hosted_saas_links": int(link_summary.get("user_hosted_saas_links") or 0),
+            "sensitive_path_links": int(link_summary.get("sensitive_path_links") or 0),
+            "external_content_domains": [str(d)[:120] for d in (link_summary.get("external_content_domains") or ())[:6] if d],
+            "user_hosted_saas_hosts": [str(h)[:120] for h in (link_summary.get("user_hosted_saas_hosts") or ())[:5] if h],
+            "ordered_external_counts": [
+                {
+                    "domain": str(it.get("domain") or "")[:120],
+                    "count": int(it.get("count") or 0),
+                    "unique": int(it.get("unique") or 0),
+                    "first_pos": int(it.get("first_pos") or 0),
+                }
+                for it in (link_summary.get("ordered_external_counts") or ())[:8]
+                if isinstance(it, dict) and it.get("domain")
+            ],
+            "leading_external_domains": [
+                {"domain": str(it.get("domain") or "")[:120], "count": int(it.get("count") or 0)}
+                for it in (link_summary.get("leading_external_domains") or ())[:2]
+                if isinstance(it, dict) and it.get("domain")
+            ],
+            "trailing_dominant_domain": str(link_summary.get("trailing_dominant_domain") or "")[:120],
+            "trailing_dominant_share": float(link_summary.get("trailing_dominant_share") or 0.0),
+            "trailing_link_count": int(link_summary.get("trailing_link_count") or 0),
+        }
     return out
 
 
@@ -970,6 +1032,125 @@ def _recheck_ocr(msg, expected_text: bool) -> tuple[str, bool]:
         return excerpt, bool(reason)
 
 
+def _recheck_attachment_text(
+    msg,
+    *,
+    expected_ocr_text: bool,
+    expected_pdf_text: bool,
+    share_pdf_text: bool,
+) -> tuple[str, str, bool]:
+    """Single transient replay pass returning (ocr_excerpt, pdf_excerpt, recheck_failed)."""
+    with telemetry.span("ocr_recheck") as step:
+        try:
+            from . import attachment_text
+            result = attachment_text.inspect_attachments(msg, include_pdf_text=bool(share_pdf_text))
+            if not (isinstance(result, tuple) and len(result) >= 4 and isinstance(result[3], dict)):
+                step.finish("incomplete", recheck_reason="invalid_output")
+                return "", "", False
+            coverage = result[1] if isinstance(result[1], list) else ()
+            findings = result[3]
+            ocr_excerpt = str(findings.get("ocr_text_excerpt") or "")[:2000]
+            pdf_excerpt = (
+                str(findings.get("pdf_text_excerpt") or "")[:2000]
+                if share_pdf_text else ""
+            )
+            if findings.get("ocr_timed_out"):
+                reason = "ocr_timeout"
+            elif findings.get("budget_exceeded"):
+                reason = "budget_exceeded"
+            else:
+                reason = next((
+                    r["status"] for r in coverage if isinstance(r, dict) and r.get("status") in (
+                        "timeout", "ocr_timeout", "budget_exceeded", "limit",
+                        "invalid_output", "sandbox_failed", "sandbox_unavailable",
+                        "extractor_unavailable",
+                    )
+                ), None)
+        except Exception:
+            step.finish("error", recheck_reason="exception")
+            return "", "", True
+        if reason:
+            outcome = "timeout" if reason in ("timeout", "ocr_timeout") else "incomplete"
+            step.finish(outcome, recheck_reason=reason, has_text=bool(ocr_excerpt or pdf_excerpt))
+        elif (expected_ocr_text and not ocr_excerpt) or (expected_pdf_text and share_pdf_text and not pdf_excerpt):
+            step.finish("incomplete", recheck_reason="no_text", has_text=bool(ocr_excerpt or pdf_excerpt))
+        else:
+            step.finish("ok", has_text=bool(ocr_excerpt or pdf_excerpt))
+        return ocr_excerpt, pdf_excerpt, bool(reason)
+
+
+def _reconcile_dsn_sent_status(db, store, box, mailbox: str, msg, cfg) -> str:
+    """Reconcile a returned DSN's encapsulated message against this mailbox's Sent records.
+
+    Returns tri-state:
+      - 'matched': authentic user-sent mail found in Sent (never quarantine the bounce)
+      - 'searched_no_match': Sent lookup executed cleanly and found zero match
+      - 'unknown': lookup skipped, missing identifying headers, or errored (fail-closed)
+    """
+    try:
+        dsn_info = features.dsn_report_info(msg)
+    except Exception:
+        return "unknown"
+    if not dsn_info.get("is_dsn"):
+        return "unknown"
+    enc_mid = str(dsn_info.get("encapsulated_message_id") or "").strip()
+    enc_recips = [str(r).strip().lower() for r in (dsn_info.get("encapsulated_recipients") or ()) if str(r).strip()]
+    if not enc_mid and not enc_recips:
+        return "unknown"
+
+    searched_db = False
+    conn = db if db is not None else getattr(store, "db", None)
+    if conn is not None:
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT to_regclass('dokimasia.msg_copy') IS NOT NULL AS ok")
+                if _first_col(cur.fetchone()) is True:
+                    if enc_mid:
+                        cur.execute(
+                            """SELECT 1 FROM dokimasia.msg_copy
+                               WHERE lower(mailbox) = lower(%s)
+                                 AND folder_class = 'sent'
+                                 AND lower(mid) = lower(%s)
+                               LIMIT 1""",
+                            (mailbox, enc_mid),
+                        )
+                        if cur.fetchone() is not None:
+                            return "matched"
+                        searched_db = True
+                    elif enc_recips:
+                        cur.execute("SELECT to_regclass('dokimasia.msg_recip') IS NOT NULL AS ok")
+                        if _first_col(cur.fetchone()) is True:
+                            cur.execute(
+                                """SELECT 1
+                                     FROM dokimasia.msg_copy c
+                                     JOIN dokimasia.msg_recip r
+                                       ON r.mailbox = c.mailbox AND r.mid = c.mid
+                                    WHERE lower(c.mailbox) = lower(%s)
+                                      AND c.folder_class = 'sent'
+                                      AND lower(r.addr) = ANY(%s)
+                                    LIMIT 1""",
+                                (mailbox, enc_recips),
+                            )
+                            if cur.fetchone() is not None:
+                                return "matched"
+                            searched_db = True
+        except Exception:
+            return "unknown"
+
+    # Optional read-only IMAP Sent verification if the mailbox transport exposes search_message_id.
+    sent_folder = str(getattr(getattr(cfg, "folders", None), "sent", "") or "").strip()
+    if box is not None and sent_folder and enc_mid and hasattr(box, "search_message_id"):
+        try:
+            hit = box.search_message_id(sent_folder, enc_mid, readonly=True)
+            if hit:
+                return "matched"
+            searched_db = True
+        except Exception:
+            return "unknown"
+
+    return "searched_no_match" if searched_db else "unknown"
+
+
 def _upgrade_signals(job, payload, raw=None):
     """Use only the original delivery's rule evidence for a new quarantine move."""
     stored = payload.get("signals")
@@ -1124,17 +1305,40 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
 
         msg = features.parse_message(raw)
         body = features.body_text(msg)
+        from . import config as _cfg_mod
+        share_pdf = _cfg_mod.share_pdf_text_enabled(cfg)
         ocr_excerpt = ""
+        pdf_excerpt = ""
         ocr_recheck_failed = False
-        if (payload.get("ocr_used") or payload.get("ocr_timed_out")) and os.environ.get("DOKIMASIA_ATTACHMENT_EXTRACTION") == "1":
+        need_ocr_recheck = bool(payload.get("ocr_used") or payload.get("ocr_timed_out"))
+        need_pdf_recheck = bool(
+            share_pdf and (
+                payload.get("pdf_has_text")
+                or any(".pdf" in str(a).lower() or "application/pdf" in str(a).lower()
+                       for a in (payload.get("attachments") or ()))
+            )
+        )
+        att_extract_on = os.environ.get("DOKIMASIA_ATTACHMENT_EXTRACTION") == "1"
+        if att_extract_on and need_pdf_recheck:
+            ocr_excerpt, pdf_excerpt, ocr_recheck_failed = _recheck_attachment_text(
+                msg,
+                expected_ocr_text=bool(payload.get("ocr_has_text")),
+                expected_pdf_text=bool(payload.get("pdf_has_text")),
+                share_pdf_text=share_pdf,
+            )
+        elif att_extract_on and need_ocr_recheck:
             ocr_excerpt, ocr_recheck_failed = _recheck_ocr(msg, bool(payload.get("ocr_has_text")))
-        elif payload.get("ocr_has_text") and os.environ.get("DOKIMASIA_ATTACHMENT_EXTRACTION") != "1":
+        elif (payload.get("ocr_has_text") or (payload.get("pdf_has_text") and share_pdf)) and not att_extract_on:
             telemetry.event("ocr_recheck", "skipped", 0, recheck_reason="disabled")
             ocr_recheck_failed = True
         telemetry.checkpoint()
         facts = payload.get("facts") or {}
         auth = payload.get("auth") or {}
         signals = _upgrade_signals(job, payload, raw)
+        dsn_sent_status = (
+            _reconcile_dsn_sent_status(db, store, box, mailbox, msg, cfg)
+            if signals.get("structural_dsn") is True else "unknown"
+        )
         snapshot = payload.get("investigation_evidence") or {}
         link_history = evidence.link_history(payload)
         # Replays can lose trust (configuration changed), but never gain it.
@@ -1148,6 +1352,8 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
             worker_incomplete_reasons.append("ocr_recheck_failed")
         if payload.get("ocr_has_text") and not ocr_excerpt:
             worker_incomplete_reasons.append("ocr_text_missing")
+        if payload.get("pdf_has_text") and share_pdf and not pdf_excerpt:
+            worker_incomplete_reasons.append("pdf_text_missing")
         worker_incomplete_reasons.extend(
             evidence.replay_incomplete_reasons(
                 payload, cfg=cfg, mailbox=mailbox, raw=raw, msg=msg,
@@ -1194,7 +1400,6 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
             "infra_drift": payload.get("infra_drift"),
         }
 
-        from . import config as _cfg_mod
         eff_web_search = _cfg_mod.effective_web_search(cfg) if hasattr(cfg, "imap") else None
         eff_a2a_agents = _cfg_mod.effective_a2a_agents(cfg) if hasattr(cfg, "imap") else ()
 
@@ -1211,6 +1416,9 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
             decision=decision_obj,
             body=body,
             ocr_excerpt=ocr_excerpt,
+            pdf_text_excerpt=pdf_excerpt,
+            link_summary=payload.get("link_summary"),
+            dsn_sent_status=dsn_sent_status,
             links=payload.get("links"),
             link_history=link_history,
             attachments=payload.get("attachments"),
@@ -1549,12 +1757,32 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
                     )
                     inserted = cur.rowcount == 1
 
-                cur.execute(
-                    """UPDATE dokimasia.investigator_job
-                    SET status = 'completed', lease_until = NULL, finished_at = now()
-                    WHERE job_id = %s""",
-                    (job_id,),
-                )
+                if outbox_outcome == "upgrade":
+                    tool_rdap_y, tool_ct_y = investigator._extract_tool_domain_young_flags(
+                        trace.get("tool_evidence") or {}
+                    )
+                    upgrade_meta = {
+                        "version": 1,
+                        "inv_conf": round(max(0.0, min(1.0, float(trace.get("confidence") or 0.0))), 4),
+                        "dsn_sent_status": dsn_sent_status,
+                        "rdap_young": bool(payload.get("rdap_young") or tool_rdap_y),
+                        "ct_young": bool(tool_ct_y),
+                        "upgrade_basis": str(contract.get("upgrade_basis") or ""),
+                    }
+                    cur.execute(
+                        """UPDATE dokimasia.investigator_job
+                        SET status = 'completed', lease_until = NULL, finished_at = now(),
+                            payload = jsonb_set(COALESCE(payload, '{}'::jsonb), '{stage2_upgrade_meta}', %s::jsonb, true)
+                        WHERE job_id = %s""",
+                        (_pg_json(upgrade_meta), job_id),
+                    )
+                else:
+                    cur.execute(
+                        """UPDATE dokimasia.investigator_job
+                        SET status = 'completed', lease_until = NULL, finished_at = now()
+                        WHERE job_id = %s""",
+                        (job_id,),
+                    )
 
         if lease_lost:
             telemetry.event("job_status", "skipped", 0, contract_outcome=outcome, hold_alert=hold_alert)
@@ -2929,10 +3157,15 @@ def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
             upgrade_info["upgrade_basis"] = "uncorroborated"
     elif outcome == "upgrade" and target_level in (1, 2, 3):
         primary = payload.get("verdict")
+        u_meta = payload.get("stage2_upgrade_meta") if isinstance(payload.get("stage2_upgrade_meta"), dict) else {}
         allowed, target_colour, basis = investigator.upgrade_action(
             phase1_level, target_level, signals=_upgrade_signals(row, payload),
             payment=payload.get("payment"), pub_intel=payload.get("pub_intel"),
             asks=primary.get("asks_for") if isinstance(primary, dict) else None,
+            rdap_young=bool(u_meta.get("rdap_young") or payload.get("rdap_young")),
+            ct_young=bool(u_meta.get("ct_young")),
+            inv_conf=float(u_meta["inv_conf"]) if isinstance(u_meta.get("inv_conf"), (int, float)) else None,
+            dsn_sent_status=str(u_meta.get("dsn_sent_status") or "unknown"),
         )
         upgrade_info["upgrade_basis"] = basis
         if target_action == "move_review":

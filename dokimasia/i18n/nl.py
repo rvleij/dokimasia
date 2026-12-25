@@ -812,6 +812,8 @@ STRINGS = {
         "impersonation": "een aanwijzing voor afzenderimitatie ondersteunt de opschaling naar Phishing",
         "reply_redirect": "een verzoek om gevoelige informatie stuurt antwoorden naar een andere webmailprovider",
         "deceptive_link": "een aanwijzing voor een misleidende link ondersteunt de opschaling naar Phishing",
+        "young_domain": "een pas geregistreerd of nieuw domein ondersteunt de opschaling naar Phishing",
+        "dsn_encapsulated_phishing": "bevestigde phishing in een meegestuurd bounce-bericht zonder overeenkomst in Verzonden",
     },
     "DIAGNOSTICS_OPINIONS": {
         "legitiem": "legitiem",
@@ -1195,6 +1197,7 @@ STRINGS = {
         "url_userinfo": "Link met gebruikersnaam/@ in adresautoriteit",
         "url_ip_host": "Link naar direct IP-adres",
         "mixed_script_display": "Gemengd schrift of onzichtbare tekens in afzendernaam",
+        "lead_link_content_split": "Afwijkende eerste link boven gekopieerde externe linkgroep",
     },
     "MAILBOX_ARCHETYPE_META": {
         "low_volume": ("Leert basislijn (<30 mails)", "info"),
@@ -1677,6 +1680,7 @@ STRINGS = {
         "impersonation_unproven_sender": "Bij een weergavenaam-imitatie ontbrak voldoende bewijs voor de afzender.",
         "lookalike_unproven_domain": "Bij een lookalike-domein ontbrak voldoende bewijs voor domeinleeftijd of relatie.",
         "phase1_confirmed": "De investigator bevestigde de eerste review-markering.",
+        "dsn_encapsulated_phishing": "De investigator bevestigde phishing in een meegestuurd bounce-bericht zonder overeenkomst in Verzonden en vroeg quarantaine aan.",
         "low_confidence_upgrade_ignored": "Een opschaling met lage zekerheid is genegeerd; de oorspronkelijke markering blijft ter controle.",
         "investigator_error": "De AI Investigator gaf een fout en liet dit bericht staan voor jouw controle.",
         "investigator_upgrade": "De onderzoeker adviseerde het risiconiveau te verhogen.",
