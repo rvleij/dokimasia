@@ -1234,6 +1234,30 @@ class AttestedUpdateTests(AutoUpdateTestBase):
         self._assert_hold("external compose layout")
         self.assertFalse(any("--ff-only" in cmd for cmd in self.calls))
 
+    def test_bridge_private_compose_inside_repo_holds_before_merge(self):
+        self._bridge_fixture()
+        from dokimasia import deployed
+        in_repo_cfg = self.watch_root / "config"
+        in_repo_cfg.mkdir(exist_ok=True)
+        (in_repo_cfg / "compose.prod.yaml").write_text("# private prod compose inside repo\n")
+        (in_repo_cfg / "deployed.json").write_text(json.dumps({"commit": self.old}))
+        # 1. Auto-detected CONFIG/compose.prod.yaml with DOKIMASIA_COMPOSE_BASE unset.
+        with mock.patch.object(deployed, "CONFIG", in_repo_cfg), \
+             mock.patch.dict(os.environ, {
+                 "DOKIMASIA_CONFIG_DIR": str(in_repo_cfg),
+                 "DOKIMASIA_COMPOSE_BASE": "",
+             }):
+            self._assert_hold("external compose layout")
+        # 2. Explicit DOKIMASIA_COMPOSE_BASE pointing to private in-repo Compose file.
+        with mock.patch.object(deployed, "CONFIG", in_repo_cfg), \
+             mock.patch.dict(os.environ, {
+                 "DOKIMASIA_CONFIG_DIR": str(in_repo_cfg),
+                 "DOKIMASIA_COMPOSE_BASE": str(in_repo_cfg / "compose.prod.yaml"),
+             }):
+            self._assert_hold("external compose layout")
+        self.assertFalse(any("--ff-only" in cmd for cmd in self.calls))
+        self.assertFalse((self.watch_root / ".env").exists())
+
     def test_bridge_missing_candidate_helper_holds_before_merge(self):
         self._bridge_fixture(helper=False)
         self._assert_hold("missing host upgrade helper")
