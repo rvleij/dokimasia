@@ -1,80 +1,73 @@
 # Contributing to Dokimasia
 
-Thank you for contributing to **[Dokimasia](https://dokimasia.dev)**! For general questions, bug reports, or feature requests, reach out via [GitHub Issues](https://github.com/rvleij/dokimasia/issues).
+Thank you for contributing to **[Dokimasia](https://dokimasia.dev)**! For questions, bug reports, or feature requests, open a [GitHub Issue](https://github.com/rvleij/dokimasia/issues).
 
 ## Core Safety Invariants (Non-Negotiable)
 
-Every pull request must preserve Dokimasia's foundational safety boundaries:
-
-1. **Zero SMTP / Outbound Mail Capability:** Never add SMTP sending, autonomous replies, or outbound credentials.
-2. **Non-Destructive IMAP Operations:**
-   - All inbox/thread/Sent/backfill reads must use read-only `EXAMINE` + `BODY.PEEK[]` — never modify `\Seen`.
+1. **Zero SMTP / Outbound Mail:** Never add SMTP sending, auto-replies, or outbound mail credentials.
+2. **Non-Destructive IMAP:**
+   - Read via `EXAMINE` + `BODY.PEEK[]` — never set `\Seen`.
    - Never overwrite human-set `\Flagged`.
-   - Quarantine moves must verify the destination `Message-ID` before running guarded `EXPUNGE`.
-   - Never auto-move mail to `Junk` — only an explicit human click in the portal may queue a move to `Junk`.
-3. **Monotonic Deterministic Safety Floor:** Preserve `final = max(model_verdict, rule_floor)`. Prompt injection inside an untrusted email must never lower a hard rule floor or payment/IBAN deviation floor.
-4. **Least-Privilege Portal & Privacy Isolation:**
-   - The web portal connects solely under the restricted `dokimasia_cards` PostgreSQL role and never opens IMAP connections.
-   - Never allow inline secrets in `instance.toml` (`*_env` / `*_file` references only).
-   - Keep mailbox boundaries strict across alerts, portal views, and investigation/A2A contexts.
+   - Quarantine moves must verify destination `Message-ID` before single-UID `UID EXPUNGE` (or guarded fallback).
+   - Never auto-move mail to `Junk` (only an explicit human portal click queues a move to `Junk`).
+3. **Deterministic Safety Floor:** Preserve `final = max(model_verdict, rule_floor)`. Untrusted email content must never lower hard invariants or changed-IBAN floors.
+4. **Least-Privilege & Isolation (`v2026.12.20`+):**
+   - Portal connects solely as `dokimasia_cards` (no IMAP access). Runtime containers (`dokimasia`, `ops`, `portal`, `watchdog`, `status`) never receive DB owner credentials or `/var/run/docker.sock`, and `ops` holds zero IMAP credentials.
+   - New outbound endpoints must route through `dokimasia/service_env.py` and `egress-proxy` allowlists without enabling arbitrary URL fetching or DoH.
+   - Never allow inline secrets in TOML (`*_env` / `*_file` only), keep mailbox isolation strict (PG17 `RESTRICTIVE` RLS, portal, alerts, A2A), and classify new runtime/non-runtime files in `dokimasia/integrity.py`.
 
 ---
 
 ## Product Vision & Anti-Hardcoding Discipline
 
-Every feature and bug fix must align with Dokimasia's core architecture (see [`docs/architecture.md`](docs/architecture.md)):
+Align every change with [`docs/architecture.md`](docs/architecture.md):
 
-- **Deterministic checks act as sensors and context for AI:** Use deterministic code to gather verified facts, lookups, mailbox profiles, baselines, and historical data from PostgreSQL and read-only IMAP.
-- **Let AI judge contextual threat:** When those sensors indicate investigation is warranted, trigger the unified Investigator and let the AI weigh the full context to determine the threat level.
-- **Keep non-lowerable floors narrow:** Preserve the documented non-lowerable safety invariants and compound risk vetoes; keep contextual and behavioral cues lowerable by a grounded Investigator rather than piling on new hard floors.
-- **No single-domain or single-case hardcoded patches:** Do not fix false positives or edge cases with domain-specific allowlists, sender hacks, or brittle one-off rules. Build general mechanisms that improve sensors, context, or AI reasoning across all domains and mailbox types.
+- **Deterministic rules are sensors, context, and narrow seatbelts:** Gather verified facts, lookups, mailbox profiles, baselines, and history from PostgreSQL and read-only IMAP.
+- **Let AI judge contextual risk:** Route contextual/ambiguous cases to the unified Investigator with full gathered evidence.
+- **Keep non-lowerable floors narrow:** Preserve documented hard invariants and compound vetoes; keep contextual cues lowerable with grounded evidence.
+- **No single-case or domain-specific hacks:** Never add sender/domain allowlists or one-off rules for a single false positive; improve general sensors, context, or AI reasoning across all domains and mailbox types.
 
 ---
 
 ## Development Setup
 
-Open pull requests for features and bugfixes against **`dev`** (docs-only updates and urgent security hotfixes may target `main`).
+Open feature and bugfix PRs against **`dev`** (standalone docs updates and urgent hotfixes may target `main`; see [`docs/development-flow.md`](docs/development-flow.md)). Always work in an isolated branch/worktree:
 
 ```bash
-# 1. Clone and create a feature branch off dev
 git clone https://github.com/rvleij/dokimasia.git
 cd dokimasia
 git fetch origin dev
-git checkout -b feat/my-change origin/dev
+git worktree add -b feat/my-change .worktrees/my-change origin/dev
+cd .worktrees/my-change
 
-# 2. Run fast unit tests (no PostgreSQL required)
-python3 -m unittest discover -s tests -t .
-
-# 3. Run the full isolated PostgreSQL + pgvector test suite (requires Docker)
-python3 scripts/test_disposable_pg.py
-
-# 4. Run Ruff lints, privacy/secrets audit & detection pack validation
+# Local verification checks
 ruff check dokimasia scripts tests
+python3 -m unittest discover -s tests -t .
+python3 scripts/test_disposable_pg.py
 python3 scripts/oss_privacy_audit.py --strict-export
 python3 scripts/validate_detection_packs.py --json
+python3 scripts/replay_gap_suite.py --benchmark
 ```
+
+For scoring, baseline, or triage changes, also run `python3 scripts/replay_false_positives.py` and include paired synthetic multi-turn sequences.
 
 ---
 
-## Adding Detection Packs, Brand Packs, or Translations
+## Detection Packs, Brands & Translations
 
-- **Community detection packs** live under `dokimasia/packs/` (such as SaaS abuse domains, community tactic rules, and regional taxonomy packs). Run `python3 scripts/validate_detection_packs.py --json` and `python3 scripts/replay_gap_suite.py --benchmark` to verify schema safety, ReDoS protection, and zero regressions.
-- **Brand domain packs** live under `dokimasia/brands/`.
-- **Translations** live under `dokimasia/i18n/` (`en`, `nl`, `de`).
+- **Community detection packs:** `dokimasia/packs/` (validate with `validate_detection_packs.py --json` and `replay_gap_suite.py --benchmark`).
+- **Brand packs:** `dokimasia/brands/`.
+- **Translations:** `dokimasia/i18n/` (`en`, `nl`, `de`).
 
 ---
 
 ## SQL Migrations
 
-- Ordered database migrations live under `deploy/sql/`.
-- Never edit an already-released migration file after release; add the next sequential numbered migration instead, and verify idempotency alongside read/portal grants for `dokimasia_cards`.
+- Ordered migrations live under `deploy/sql/`.
+- Never edit an already-released migration; add the next sequential file, verify idempotency, and preserve PG17 `RESTRICTIVE` RLS and grants for `dokimasia_worker`, `dokimasia_mb_<slug>`, `dokimasia_ops`, `dokimasia_monitor`, `dokimasia_cards`, and `dokimasia_backup`.
 
 ---
 
-## Security Issues
+## Security & License
 
-Please do **not** open public GitHub issues for security vulnerabilities. Follow [`SECURITY.md`](SECURITY.md) to report vulnerabilities privately via GitHub Security Advisories.
-
-## License
-
-By contributing, you agree that your contributions will be licensed under the **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)** as specified in [`LICENSE`](LICENSE).
+Do **not** open public issues for vulnerabilities — follow [`SECURITY.md`](SECURITY.md). Contributions are licensed under **GNU AGPL-3.0-or-later** ([`LICENSE`](LICENSE)).

@@ -31,7 +31,7 @@ Dokimasia ships reproducible offline replay suites (`scripts/replay_false_positi
 | **Multi-mailbox policy & IMAP safety probes** | **8 / 8** preset probes passed<br>**14 / 14** mailbox safety checks passed | Adaptation across personal, billing, and support mailboxes; zero `\Seen` or human-flag mutations |
 | **Attack & benign gap suite** (28 cases) | **20 / 20** attacks caught (**100%**)<br>**0 / 8** benign false alarms | QR/OCR lookalikes, Office remote templates, abused SaaS links, callback phishing, dormant threads, email bombing |
 | **Multi-turn conversation-pivot replay** (5 paired sequences, 17 turns) | **7 / 7** first risky turns caught<br>**0 / 7** missed harmful · **0 / 7** benign false alarms | Benign relationship buildup that later pivots to BEC, credential theft, or scam vs. routine continuation (with and without history) |
-| **Automated test suite** | **3,100+** unit & PostgreSQL 17 integration tests | Includes a 2,304-case deterministic lowering contract matrix and real non-superuser DB role isolation tests |
+| **Automated test suite** | **3,200+** unit & **3,300** PostgreSQL 17 integration tests | Includes a 2,304-case deterministic lowering contract matrix and real non-superuser DB role isolation tests |
 
 *Note: Offline replay suites use synthetic fixtures with fixed model opinions to prevent regressions and cannot by themselves establish live field rates across every real mailbox.*
 
@@ -150,11 +150,11 @@ Start in `mode = "dark"` (observe-only), review verdicts at `http://127.0.0.1:87
 | [**Getting Started**](docs/getting-started.md) | Step-by-step install, setup wizard, Compose profiles, alerts, and safe rollout |
 | [**Updating & Rollback**](docs/updating.md) | Safe upgrades, host schema transitions, backups, secret rotation, and rollback |
 | [**Architecture**](docs/architecture.md) & [**Decision Flow**](docs/decision-flow.md) | System design, two-tier AI pipeline, single-writer IMAP model, and decision flowcharts |
-| [**Hardening & Isolation**](docs/hardening-isolation.md) & [**Threat Model**](docs/threat-model.md) | Container/network/DB/seccomp isolation, egress proxy, per-mailbox RLS, and trust boundaries |
+| [**Hardening & Isolation**](docs/hardening-isolation.md) & [**Threat Model**](docs/threat-model.md) | Container/network/DB/seccomp isolation, egress proxy, per-mailbox RLS, and [outbound data matrix](docs/privacy-and-outbound-data.md) |
 | [**IMAP Providers**](docs/imap-providers.md) & [**LLM Providers**](docs/llm-providers.md) | Mailcow/Dovecot, Fastmail, Gmail setup; triage & investigator model selection and costs |
 | [**Attachment Sandbox**](docs/attachment-extraction.md) & [**A2A Agents**](docs/a2a-agents.md) | Offline PDF/OCR/Office extraction sandbox and optional personal/specialist agent integration |
 | [**Hosting Guides**](docs/hosting-tailscale.md) | [Tailscale Serve](docs/hosting-tailscale.md), [LAN password login](docs/hosting-lan-session.md), [Reverse Proxy / SSO](docs/hosting-reverse-proxy.md), and [Home Assistant Alerts](docs/home-assistant.md) |
-| [**Benchmarks & Diagnostics**](docs/false-positive-replay.md) | [False-positive replay](docs/false-positive-replay.md), [Case Diagnostics](docs/case-diagnostics.md), [Portal Choices](docs/flag-answers.md), and [Commercial Comparison](docs/commercial-comparison.md) |
+| [**Detection, Benchmarks & Diagnostics**](docs/false-positive-replay.md) | [Campaigns & Floods](docs/campaign-metadata.md), [False-positive replay](docs/false-positive-replay.md), [Case Diagnostics](docs/case-diagnostics.md), [Portal Choices](docs/flag-answers.md), and [Commercial Comparison](docs/commercial-comparison.md) |
 | [**Changelog**](CHANGELOG.md) & [**Release Notes**](docs/releases/v2026.12.20.md) | Release history, latest notes, and [`docs/releases/TEMPLATE.md`](docs/releases/TEMPLATE.md) |
 | [**Security Policy**](SECURITY.md) & [**Contributing**](CONTRIBUTING.md) | Responsible disclosure, safety invariants, tests, and [`docs/development-flow.md`](docs/development-flow.md) |
 
