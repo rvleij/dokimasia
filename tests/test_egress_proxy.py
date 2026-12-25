@@ -510,6 +510,39 @@ class EgressProxyAndDnsTests(unittest.TestCase):
         self.assertFalse(rl_limiter.allow("mb-a", now=102.0))
         self.assertTrue(rl_limiter.allow("mb-b", now=102.0))
 
+    def test_investigation_uses_forwarder_and_distinguishes_negative_from_unavailable(self):
+        from dokimasia import flag_investigation
+
+        seen = []
+
+        def upstream(query, *args, **kwargs):
+            ok, _, domain, qtype = egress_proxy.validate_dns_query(query)
+            seen.append((ok, domain, qtype))
+            rcode = {"absent.nl": 3, "unavailable.nl": 2}.get(domain, 0)
+            answer = b""
+            if not rcode:
+                ip = socket.inet_aton("192.0.2.1")
+                if domain == "malformed.nl":
+                    ip = ip[:-1]
+                answer = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 60, len(ip)) + ip
+            return query[:2] + struct.pack("!HHHHH", 0x8180 | rcode, 1, bool(answer), 0, 0) + query[12:] + answer
+
+        fwd = egress_proxy.BoundedDNSForwarder(
+            bind_host="127.0.0.1", port=0, upstreams=[("127.0.0.1", 53)],
+        )
+        fwd.start()
+        self.addCleanup(fwd.stop)
+        cases = {"vendor.nl": True, "absent.nl": False, "unavailable.nl": None, "malformed.nl": None}
+        with (
+            mock.patch.dict(os.environ, {"DOKIMASIA_DNS_SERVERS": f"127.0.0.1:{fwd.udp_port}"}),
+            mock.patch.object(egress_proxy, "_forward_dns_udp", side_effect=upstream),
+            mock.patch.object(socket, "getaddrinfo", side_effect=AssertionError("unexpected system lookup")),
+        ):
+            for domain, expected in cases.items():
+                self.assertIs(flag_investigation.dns_address(domain), expected)
+            self.assertIsNone(flag_investigation.dns_address("localhost"))
+        self.assertEqual(seen, [(True, domain, 1) for domain in cases])
+
     def test_bounded_dns_forwarder_udp_tcp_tc_fallback_and_refusals(self):
         # Synthetic upstream UDP + TCP DNS server returning TC=1 on UDP for "bigspf.example" and full TXT on TCP
         class _MockUpUDP(socketserver.UDPServer):

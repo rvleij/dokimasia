@@ -634,8 +634,11 @@ def cmd_release(
         else:
             ext_built = cmd_build_extractor(branch, tag=extractor_tag, cwd=cwd)
 
-    # Steps 1 -> 4 -> 3 -> 5 uninterrupted (0 ms gap between main swap and deploy!)
+    # Reject a legacy host before moving main, just as the candidate deploy CLI does.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from dokimasia.deployed import require_host_schema
     env = _deploy_env()
+    require_host_schema(env.get("DOKIMASIA_COMPOSE_SCHEMA"))
     if history_switch:
         _run(["git", "branch", "-f", backup_branch, old_main], cwd=cwd)
         _clean_untracked_overlap(built["sha"], cwd=cwd)

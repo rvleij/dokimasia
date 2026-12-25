@@ -23,6 +23,15 @@ class ServiceEnvironmentTests(unittest.TestCase):
         init_cli.initialize_workspace(self.root, portal_host_ip="192.0.2.10")
         self.env = self.root / ".env"
 
+    def assert_proxy_pair(self, env, role, port):
+        # Docker client defaults can fill in missing lowercase keys. urllib prefers them.
+        for key in ("HTTP_PROXY", "HTTPS_PROXY"):
+            self.assertEqual(env[key.lower()], env[key])
+            self.assertTrue(env[key].startswith(f"http://{role}:"))
+            self.assertTrue(env[key].endswith(f"@egress-proxy:{port}"))
+        self.assertEqual(env["no_proxy"], env["NO_PROXY"])
+        self.assertIn("egress-proxy", env["no_proxy"].split(","))
+
     def customize(self):
         second = self.first.with_name("second.toml")
         second.write_text(self.first.read_text().replace("DOKIMASIA_IMAP_PW_PRIMARY", "SECOND_PASSWORD")
@@ -32,6 +41,15 @@ class ServiceEnvironmentTests(unittest.TestCase):
         with self.env.open("a") as out:
             out.write("\nSECOND_PASSWORD=mail-marker\nSECOND_CLOUD=cloud-marker\nUNRELATED=private-marker\n")
         return second
+
+    def test_managed_daemons_and_cards_enforce_runtime_credential_boundaries(self):
+        services = {"primary": {}, "cards": {}, "attachment-extractor": {"network_mode": "none", "read_only": True}}
+        for name, key in (("primary", "PGPASSWORD"), ("cards", "DOKIMASIA_WORKER_PGPASSWORD"),
+                          ("cards", "DOKIMASIA_IMAP_PW_PRIMARY"), ("primary", "DOKIMASIA_CARDS_DSN")):
+            with self.subTest(service=name, key=key):
+                service = {"environment": {key: "synthetic"}}
+                with self.assertRaisesRegex(ValueError, "unrelated or owner"):
+                    service_env.validate_rendered(self.config, {"services": {**services, name: service}})
 
     def test_wizard_prepares_only_known_public_postgres_hooks(self):
         dest = self.root / "restrictive"
@@ -161,6 +179,7 @@ class ServiceEnvironmentTests(unittest.TestCase):
             pw = env[service_env.mailbox_db_env_key(label)]
             self.assertTrue(pw)
             worker = services["dokimasia-" + label]["environment"]
+            self.assert_proxy_pair(worker, "worker", 3128)
             self.assertEqual(worker["DOKIMASIA_WORKER_PGPASSWORD"], pw)
             self.assertEqual(worker["DOKIMASIA_RELATION_LIVE_KEY"], "fixture")
             self.assertEqual(worker["DOKIMASIA_RELATION_LIVE_LIMIT_HOUR"], "2")
@@ -186,6 +205,9 @@ class ServiceEnvironmentTests(unittest.TestCase):
             doc = json.loads(result.stdout)
             service_env.validate_rendered(self.config, doc)
             services = doc["services"]
+            for role, port in (("worker", 3128), ("ops", 3129), ("watchdog", 3130), ("admin", 3131)):
+                service = "dokimasia" if role == "worker" else role
+                self.assert_proxy_pair(services[service]["environment"], role, port)
             for key in ("DOKIMASIA_RELATION_LIVE_ENABLED", "DOKIMASIA_RELATION_LIVE_LIMIT_HOUR",
                         "DOKIMASIA_RELATION_LIVE_LIMIT_DAY"):
                 self.assertEqual(services["dokimasia"]["environment"][key], env[key])

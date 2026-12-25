@@ -6,6 +6,8 @@ import json
 import socket
 import struct
 import tempfile
+import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -351,6 +353,60 @@ class Rfc1035DnsPacketTests(unittest.TestCase):
 
         with mock.patch("dokimasia.passive_intel.socket.socket", return_value=_TimeoutSock()):
             self.assertIsNone(pi._udp_dns_query("example.org", "MX", timeout=0.1, nameservers=["198.51.100.53"]))
+
+    def test_dns_deadline_includes_forwarder_resolution(self):
+        release = threading.Event()
+
+        def stalled(*args):
+            release.wait(2)
+            return []
+
+        with (
+            mock.patch.dict(pi.os.environ, {"DOKIMASIA_DNS_SERVERS": "egress-proxy:5353"}),
+            mock.patch.object(socket, "getaddrinfo", side_effect=stalled) as resolve,
+            mock.patch.object(socket, "socket") as opened,
+        ):
+            try:
+                start = time.monotonic()
+                self.assertIsNone(pi._udp_dns_query("vendor.nl", "A", timeout=0.1))
+                self.assertLess(time.monotonic() - start, 1)
+                resolve.assert_called_once_with("egress-proxy", 5353, socket.AF_UNSPEC, socket.SOCK_DGRAM)
+                opened.assert_not_called()
+            finally:
+                release.set()
+
+    def test_dns_deadline_shared_by_resolution_udp_and_partial_tcp_reads(self):
+        clock = mock.Mock()
+        clock.monotonic.return_value = 0.0
+        udp, tcp = mock.MagicMock(), mock.MagicMock()
+        udp.__enter__.return_value = udp
+        tcp.__enter__.return_value = tcp
+
+        def resolve(*args):
+            clock.monotonic.return_value += 0.25
+            return [(socket.AF_INET, socket.SOCK_DGRAM, 0, "", ("127.0.0.1", 5353))]
+
+        def truncated(_length):
+            clock.monotonic.return_value += 0.25
+            return udp.send.call_args.args[0][:2] + struct.pack("!HHHHH", 0x8380, 1, 0, 0, 0)
+
+        parts = iter((b"\x00", b"\x0c", b"ab", b"cd"))
+
+        def trickle(_length):
+            clock.monotonic.return_value += 0.125
+            return next(parts)
+
+        udp.recv.side_effect = truncated
+        tcp.recv.side_effect = trickle
+        with (
+            mock.patch.object(pi, "time", clock),
+            mock.patch.object(socket, "getaddrinfo", side_effect=resolve),
+            mock.patch.object(socket, "socket", side_effect=[udp, tcp]),
+        ):
+            self.assertIsNone(pi._udp_dns_query("vendor.nl", "A", timeout=1, nameservers=["egress-proxy:5353"]))
+        udp.settimeout.assert_called_with(0.75)
+        self.assertEqual(tcp.recv.call_count, 4)
+        self.assertEqual([call.args[0] for call in tcp.settimeout.call_args_list[-4:]], [0.5, 0.375, 0.25, 0.125])
 
     def test_udp_dns_query_roundtrip_with_mock_socket(self):
         captured = {}

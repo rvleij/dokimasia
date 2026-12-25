@@ -771,6 +771,7 @@ STRINGS = {
         "invalid_confidence": "Invalid confidence",
         "ocr_timeout": "OCR timed out",
         "catchup_observe_only": "Catch-up in observe-only mode",
+        "outbox_queued": "Mailbox action queued",
         "no_imap_change": "No IMAP change",
         "preserved_existing_flag": "Existing flag preserved",
         "uidvalidity_mismatch": "Mailbox identity changed",

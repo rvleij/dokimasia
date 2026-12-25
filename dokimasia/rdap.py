@@ -8,7 +8,7 @@ Strict safety contract:
 - TLDs absent from IANA's RDAP bootstrap (e.g. `.de`, `.at`, `.ch`, `.be`) fail open
   immediately as `status='unavailable', reason='unsupported_tld'` without network I/O,
   without burning daily quota, and without conflating unsupported TLDs with `not_found`.
-- Allows at most 1 HTTPS redirect to a verified public host (required for fallback bootstrap).
+- Allows a bounded chain of public HTTPS referrals for the same domain.
 - Strict 2.5s timeout, 64 KB response cap, 7-day PG cache (24h negative cache), 15/day/mailbox quota.
 - Always fails open to status='unavailable' without stalling mail processing.
 """
@@ -19,6 +19,7 @@ from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 import json
 import logging
+import re
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlparse
@@ -34,6 +35,7 @@ RDAP_URL_TEMPLATE = "https://rdap.org/domain/{domain}"
 RDAP_BOOTSTRAP_FILENAME = "rdap_bootstrap_dns.json"
 TIMEOUT_S = 2.5
 MAX_BYTES = 65_536
+MAX_REFERRALS = 5
 CACHE_TTL_DAYS = 7
 NEG_CACHE_HOURS = 24
 DAILY_QUOTA = 15
@@ -136,10 +138,45 @@ def resolve_rdap_url(domain: str, *, bootstrap: Mapping[str, str] | None = None)
     return None, False
 
 
-class _SafeRdapRedirect(HTTPRedirectHandler):
-    """Allow at most one HTTPS redirect to a verified public host for IANA RDAP bootstrap."""
+def referral_path(path: str, domain: str) -> bool:
+    """Registries may delegate to another provider or normalize case and trailing slashes."""
+    return bool(domain and ".." not in path and re.fullmatch(
+        rf"/(?:[a-z0-9._~-]+/)*domain/{re.escape(domain)}\.?/?", path, re.IGNORECASE | re.ASCII))
 
-    def __init__(self, max_hops: int = 1):
+
+def related_service(raw: bytes, domain: str) -> str | None:
+    """Only follow an RDAP domain object's typed registry-to-registrar referral.
+
+    The broker independently validates and resolves every URL before opening a socket.
+    No links from notices, entities, or arbitrary documents are eligible.
+    """
+    try:
+        obj = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(obj, dict) or obj.get("objectClassName") != "domain":
+        return None
+    if str(obj.get("ldhName") or "").lower().rstrip(".") != domain:
+        return None
+    links = obj.get("links")
+    if not isinstance(links, list):
+        return None
+    if isinstance(obj.get("events"), list) and parse_registration_date(obj):
+        return None
+    for link in links:
+        if not isinstance(link, dict) or link.get("rel") != "related":
+            continue
+        media_type = str(link.get("type") or "").split(";", 1)[0].strip().lower()
+        href = link.get("href")
+        if media_type == "application/rdap+json" and isinstance(href, str) and href:
+            return href
+    return None
+
+
+class _SafeRdapRedirect(HTTPRedirectHandler):
+    """Keep redirects on a public HTTPS RDAP domain lookup."""
+
+    def __init__(self, max_hops: int = MAX_REFERRALS):
         self.max_hops = max_hops
         self.hops = 0
 
@@ -149,12 +186,19 @@ class _SafeRdapRedirect(HTTPRedirectHandler):
         try:
             parsed = urlparse(newurl)
             host = parsed.hostname
+            if (parsed.port not in (None, 443) or parsed.username is not None
+                    or parsed.password is not None or parsed.query or parsed.params):
+                return None
         except ValueError:
             return None
         if parsed.scheme != "https" or not host:
             return None
         if virustotal.public_host(f"https://{host}") != host.lower():
             return None
+        if req is not None:
+            original = urlparse(req.full_url).path.rstrip("/").rsplit("/", 1)[-1].lower().rstrip(".")
+            if not referral_path(parsed.path, original):
+                return None
         self.hops += 1
         return Request(newurl, headers={"Accept": "application/rdap+json, application/json", "User-Agent": "dokimasia-rdap/1.0"})
 
@@ -162,7 +206,10 @@ class _SafeRdapRedirect(HTTPRedirectHandler):
 def parse_registration_date(payload: dict) -> datetime | None:
     if not isinstance(payload, dict):
         return None
-    for ev in payload.get("events") or ():
+    events = payload.get("events")
+    if not isinstance(events, list):
+        return None
+    for ev in events:
         if not isinstance(ev, dict):
             continue
         action = str(ev.get("eventAction") or "").strip().lower()
@@ -177,7 +224,7 @@ def parse_registration_date(payload: dict) -> datetime | None:
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=timezone.utc)
             return dt.astimezone(timezone.utc)
-        except ValueError:
+        except (ValueError, OverflowError):
             continue
     return None
 
@@ -207,18 +254,16 @@ def _default_transport(url: str, timeout: float) -> tuple[int, bytes]:
         opener = build_opener(ProxyHandler({}))
         with opener.open(req, timeout=timeout) as resp:
             data = json.loads(resp.read(MAX_BYTES * 2).decode("utf-8", errors="replace"))
-        if not isinstance(data, dict):
+        if not isinstance(data, dict) or data.get("ok") is not True:
             return 502, b""
-        code = int(data.get("status") or (200 if data.get("ok") else 502))
+        code = int(data.get("status") or 200)
         final_host = (urlparse(str(data.get("url") or url)).hostname or "").strip().lower().rstrip(".")
         if code == 404 and host == "rdap.org" and final_host == "rdap.org":
             return _BOOTSTRAP_UNSUPPORTED_STATUS, _BOOTSTRAP_UNSUPPORTED_MARKER
-        if not data.get("ok"):
-            return code, b""
         return code, base64.b64decode(str(data.get("body_b64") or ""), validate=True)
 
     req = Request(url, headers={"Accept": "application/rdap+json, application/json", "User-Agent": "dokimasia-rdap/1.0"})
-    redirect_handler = _SafeRdapRedirect(max_hops=1)
+    redirect_handler = _SafeRdapRedirect()
     opener = build_opener(redirect_handler)
     try:
         with opener.open(req, timeout=timeout) as resp:
@@ -269,9 +314,11 @@ def fetch_domain_age(domain: str, *, timeout: float = TIMEOUT_S,
         return {"domain": dom, "status": "unavailable", "created_at": None, "age_days": None, "young": False}
     try:
         payload = json.loads(raw.decode("utf-8", errors="replace"))
-    except ValueError:
+    except (ValueError, RecursionError):
         return {"domain": dom, "status": "unavailable", "created_at": None, "age_days": None, "young": False}
-    if not isinstance(payload, dict):
+    if (not isinstance(payload, dict) or payload.get("objectClassName", "domain") != "domain"
+            or str(payload.get("ldhName", dom)).lower().rstrip(".") != dom
+            or not isinstance(payload.get("events", []), list)):
         return {"domain": dom, "status": "unavailable", "created_at": None, "age_days": None, "young": False}
     created = parse_registration_date(payload)
     if created is None:

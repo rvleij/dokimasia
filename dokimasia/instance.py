@@ -36,6 +36,8 @@ SUPPORTED_PUSH_SEVERITIES = ("review", "suspicious", "urgent", "none")
 SUPPORTED_UPDATE_CHANNELS = ("releases", "edge")
 SUPPORTED_UPDATE_MODES = ("notify_only", "apply")
 DEFAULT_EXTRACTOR_APPARMOR = "docker-default"
+DEFAULT_LLM_BASE_URL = "https://ollama.com/v1"
+DEFAULT_LLM_KEY_ENV = "OLLAMA_API_KEY"
 
 _LABEL_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}\Z")
 _EMAIL_RE = re.compile(r"^[^@\s<>]+@[^@\s<>]+\Z")
@@ -723,6 +725,15 @@ class InstanceWebSearchCfg:
         object.__setattr__(self, "provider", prov)
         object.__setattr__(self, "base_url", url)
         object.__setattr__(self, "timeout_s", float(self.timeout_s))
+
+
+def inherited_web_search(inst: InstanceConfig, provider: str, canonical_fetch: bool) -> InstanceWebSearchCfg | None:
+    """Return the instance settings to apply, or None to keep the mailbox settings."""
+    if not inst.features.web_verification:
+        return InstanceWebSearchCfg()
+    if not provider and not canonical_fetch and (inst.web_search.provider or inst.web_search.allow_canonical_domain_fetch):
+        return inst.web_search
+    return None
 
 
 @dataclasses.dataclass(frozen=True)

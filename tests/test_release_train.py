@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -144,6 +145,7 @@ class ReleaseToolingTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             train.main(["release", "--branch", "origin/main", "--run-tests", "--skip-tests"])
 
+    @mock.patch.dict(os.environ, {"DOKIMASIA_COMPOSE_SCHEMA": "2"})
     def test_cmd_release_does_not_run_disposable_pg_by_default_but_still_builds_and_deploys(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
@@ -173,6 +175,7 @@ class ReleaseToolingTests(unittest.TestCase):
             build_mock.assert_called_once_with("origin/main", tag=None, cwd=repo)
             self.assertFalse(any("test_disposable_pg.py" in " ".join(c) for c in calls))
 
+    @mock.patch.dict(os.environ, {"DOKIMASIA_COMPOSE_SCHEMA": "2"})
     def test_cmd_release_opt_in_run_tests_and_legacy_skip_tests_false_execute_disposable_pg(self):
         with self.assertRaisesRegex(ValueError, "both run_tests=True and skip_tests=True"):
             train.cmd_release("origin/main", run_tests=True, skip_tests=True)
@@ -442,6 +445,7 @@ class ReleaseToolingTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "build-manifest.json is not a regular file"):
                 train._verify_extracted_app_contents(extracted, margs, archive_dir=ROOT)
 
+    @mock.patch.dict(os.environ, {"DOKIMASIA_COMPOSE_SCHEMA": "2"})
     def test_cmd_release_pull_image_uses_cmd_pull_and_cmd_pull_extractor(self):
         with self.assertRaisesRegex(ValueError, "require --pull-image"):
             train.cmd_release("origin/main", image_ref="ghcr.io/rvleij/dokimasia-attested:latest")

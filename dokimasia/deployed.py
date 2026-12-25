@@ -37,6 +37,25 @@ def active_services() -> dict[str, str]:
     return {unit: spec['service'] for unit, spec in units.items()} | {EXTRACTOR: EXTRACTOR}
 
 
+def require_host_schema(value: str | None) -> str:
+    """Never infer a completed host transition from the candidate image."""
+    from .service_env import COMPOSE_SCHEMA_TARGET
+    schema = value.strip() if isinstance(value, str) else ''
+    if not re.fullmatch(r'[1-9][0-9]{0,2}', schema) or int(schema) < COMPOSE_SCHEMA_TARGET:
+        raise ValueError(f'Host Compose schema {COMPOSE_SCHEMA_TARGET} required. '
+                         'Complete the host transition in docs/updating.md before deploying.')
+    return schema
+
+
+def validate_attested_services(services: dict) -> None:
+    """The public runner and portal do not constitute an attested mailbox fleet."""
+    required = set(active_services().values()) | {'migrate'}
+    missing = required.difference(services)
+    if missing:
+        raise ValueError('incomplete attested Compose layout, missing services: ' + ', '.join(sorted(missing)))
+    require_host_schema((services['migrate'].get('environment') or {}).get('DOKIMASIA_COMPOSE_SCHEMA'))
+
+
 def active_daemons() -> dict[str, str]:
     units = active_units()
     return {unit: spec['service'] for unit, spec in units.items() if unit.startswith('daemon-')}
@@ -97,24 +116,24 @@ def _compose_key(path: Path) -> str:
     return str(resolved)
 
 
-def base_compose_path() -> Path:
+def base_compose_path(*, root: Path | None = None, config: Path | None = None) -> Path:
     env = os.environ.get('DOKIMASIA_COMPOSE_BASE', '').strip()
     if env:
         return Path(env)
-    ext = CONFIG / 'compose.prod.yaml'
+    ext = (config or CONFIG) / 'compose.prod.yaml'
     if ext.is_file():
         return ext
-    return ROOT / BASE
+    return (root or ROOT) / BASE
 
 
-def overlay_compose_path() -> Path:
+def overlay_compose_path(*, root: Path | None = None, config: Path | None = None) -> Path:
     env = os.environ.get('DOKIMASIA_COMPOSE_OVERLAY', '').strip()
     if env:
         return Path(env)
-    ext = CONFIG / 'compose.attachments.yaml'
+    ext = (config or CONFIG) / 'compose.attachments.yaml'
     if ext.is_file():
         return ext
-    return ROOT / OVERLAY
+    return (root or ROOT) / OVERLAY
 
 
 def compose_keys() -> tuple[str, str]:
@@ -169,7 +188,8 @@ def command(*args, timeout=45):
 
 def compose(*extra, overlay=True):
     base, over = compose_keys()
-    return ('docker', 'compose', '-f', base, *(('-f', over) if overlay else ()),
+    env_file = os.environ.get('DOKIMASIA_ENV_FILE')
+    return ('docker', 'compose', *(('--env-file', env_file) if env_file else ()), '-f', base, *(('-f', over) if overlay else ()),
             *extra, '--project-name', 'dokimasia')
 
 

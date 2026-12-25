@@ -15,8 +15,11 @@ import stat
 import tempfile
 import tomllib
 
-from .instance import AutoUpdateCfg, NotificationsCfg, load_instance
+from .instance import (
+    DEFAULT_LLM_BASE_URL, DEFAULT_LLM_KEY_ENV, AutoUpdateCfg, NotificationsCfg, inherited_web_search, load_instance,
+)
 
+COMPOSE_SCHEMA_TARGET = 2
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 DEFAULT_MAILBOX_KEYS = {"OLLAMA_API_KEY", "DEEPINFRA_API_KEY", "OPENAI_API_KEY", "DOKIMASIA_IMAP_PW_PRIMARY"}
 _OWNER = {"PGPASSWORD", "POSTGRES_PASSWORD", "DOKIMASIA_DSN", "DOKIMASIA_PG_DSN"}
@@ -92,16 +95,175 @@ def build_pg_uri(*, user: str, password: str, host: str, port: str, dbname: str)
     return f"postgresql://{auth}@{host}:{port}/{quote(dbname, safe='')}"
 
 
+def _is_loopback_pg_host(raw_host: str) -> bool:
+    """Return True if a PostgreSQL host/hostaddr points to local loopback, unspecified, or a Unix socket."""
+    h = str(raw_host or '').strip()
+    if not h or h.startswith('/'):
+        return True
+    unbracketed = h[1:-1] if (h.startswith('[') and h.endswith(']')) else h
+    if unbracketed.rstrip('.').lower() == 'localhost':
+        return True
+    try:
+        ip = ipaddress.ip_address(unbracketed)
+        ip = getattr(ip, 'ipv4_mapped', None) or ip
+        return bool(ip.is_loopback or ip.is_unspecified)
+    except ValueError:
+        return False
+
+
+def _parse_libpq_kv_dsn(raw: str) -> list[tuple[str, str]] | None:
+    """Parse a libpq keyword=value DSN respecting spaces around '=' and single-quoted \\' / \\\\ escapes."""
+    n = len(raw)
+    i = 0
+    pairs: list[tuple[str, str]] = []
+    while i < n:
+        while i < n and raw[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        k_start = i
+        while i < n and not raw[i].isspace() and raw[i] != '=':
+            i += 1
+        key = raw[k_start:i]
+        if not key:
+            return None
+        while i < n and raw[i].isspace():
+            i += 1
+        if i >= n or raw[i] != '=':
+            return None
+        i += 1  # consume '='
+        while i < n and raw[i].isspace():
+            i += 1
+        if i >= n:
+            pairs.append((key, ''))
+            break
+        if raw[i] == "'":
+            i += 1
+            val_chars: list[str] = []
+            closed = False
+            while i < n:
+                ch = raw[i]
+                if ch == '\\' and i + 1 < n:
+                    val_chars.append(raw[i + 1])
+                    i += 2
+                    continue
+                if ch == "'":
+                    i += 1
+                    closed = True
+                    break
+                val_chars.append(ch)
+                i += 1
+            if not closed:
+                return None
+            pairs.append((key, ''.join(val_chars)))
+        else:
+            val_chars = []
+            while i < n and not raw[i].isspace():
+                ch = raw[i]
+                if ch == '\\' and i + 1 < n:
+                    val_chars.append(raw[i + 1])
+                    i += 2
+                    continue
+                val_chars.append(ch)
+                i += 1
+            pairs.append((key, ''.join(val_chars)))
+    return pairs
+
+
+def _format_libpq_value(val: str) -> str:
+    """Format a libpq keyword/value string using PostgreSQL single-quote escaping."""
+    if not val or any(c.isspace() or c in ("'", '\\') for c in val):
+        escaped = val.replace('\\', '\\\\').replace("'", "\\'")
+        return f"'{escaped}'"
+    return val
+
+
+def container_dsn_for_migrate(
+    dsn: str,
+    *,
+    pg_host: str = 'postgres',
+    pg_port: int = 5432,
+) -> str:
+    """Translate a single local libpq endpoint for the migration container."""
+    from urllib.parse import unquote
+    import psycopg2
+    from psycopg2.extensions import parse_dsn
+
+    raw = str(dsn or '').strip()
+    if not raw or any(c in dsn for c in ('\x00', '\r', '\n')):
+        raise ValueError('invalid migration DSN')
+    try:
+        options = parse_dsn(raw)
+    except (psycopg2.Error, ValueError):
+        # libpq errors can quote the original DSN, including secrets.
+        raise ValueError('invalid migration DSN') from None
+
+    # A service file or failover list cannot be mapped to a single Compose
+    # endpoint without potentially migrating the wrong database.
+    targets = ('host', 'hostaddr', 'port')
+    if 'service' in options or any(',' in options.get(k, '') for k in targets):
+        raise ValueError('migration DSN requires a single explicit database target')
+    addr = options.get('hostaddr')
+    if addr:
+        try:
+            ipaddress.ip_address(addr)
+        except ValueError:
+            raise ValueError('invalid migration hostaddr') from None
+    # hostaddr selects the network address even if host also names a TLS peer.
+    if not _is_loopback_pg_host(addr or options.get('host', '')):
+        return raw
+
+    expected = {k: v for k, v in options.items() if k != 'hostaddr'}
+    expected.update(host=pg_host, port=str(pg_port))
+    if raw.startswith(('postgres://', 'postgresql://')):
+        # Preserve libpq URI syntax verbatim for non-target fields. Unlike
+        # form encoding, a literal "+" is data and "#" is not a fragment.
+        scheme, _, rest = raw.partition('://')
+        location, _, query = rest.partition('?')
+        authority, slash, path = location.partition('/')
+        userinfo, at, _ = authority.rpartition('@')
+        host = f'[{pg_host}]' if ':' in pg_host else pg_host
+        result = f'{scheme}://{userinfo}{at}{host}:{pg_port}{slash}{path}'
+        retained = [part for part in query.split('&')
+                    if part and unquote(part.partition('=')[0]) not in targets]
+        if retained:
+            result += '?' + '&'.join(retained)
+    else:
+        pairs = _parse_libpq_kv_dsn(raw)
+        if pairs is None:
+            raise ValueError('invalid migration DSN')
+        order = dict.fromkeys([k for k, _ in pairs] + ['host', 'port'])
+        result = ' '.join(f'{k}={_format_libpq_value(expected[k])}' for k in order if k in expected)
+
+    try:
+        if parse_dsn(result) != expected:
+            raise ValueError('migration DSN rewrite changed connection parameters')
+    except psycopg2.Error:
+        raise ValueError('invalid rewritten migration DSN') from None
+    return result
+
+
 def migration_job_environment(parent: dict, rendered: dict) -> dict:
     """Pass only database credentials to the short-lived migration subprocess."""
     env = dict(parent)
     source = rendered.get("services", {}).get("migrate", {}).get("environment", {})
-    if source.get("PGPASSWORD"):
+    # Resolve the selected Compose service first, in migrate.resolve_dsn order.
+    # An inherited DSN may describe a different project.
+    direct = next((str(source[key]).strip() for key in ("DOKIMASIA_DSN", "DOKIMASIA_PG_DSN")
+                   if source.get(key) and str(source[key]).strip()), "")
+    if direct:
+        env["DOKIMASIA_DSN"] = direct
+    elif source.get("PGPASSWORD"):
+        host = source.get("PGHOST") or "postgres"
+        if ":" in host and not host.startswith(("/", "[")):
+            host = f"[{host}]"
         env["DOKIMASIA_DSN"] = build_pg_uri(
             user=source.get("PGUSER") or "dokimasia", password=source["PGPASSWORD"],
-            host=source.get("PGHOST") or "postgres", port=source.get("PGPORT") or "5432",
+            host=host, port=str(source.get("PGPORT") or "5432"),
             dbname=source.get("PGDATABASE") or "dokimasia",
         )
+    if direct or source.get("PGPASSWORD"):
+        env.pop("DOKIMASIA_PG_DSN", None)
     for role in ("CARDS", "WORKER", "OPS", "MONITOR", "BACKUP", "RECOVERY"):
         key = f"DOKIMASIA_{role}_PGPASSWORD"
         if source.get(key):
@@ -256,7 +418,7 @@ def imap_credential_names(config: Path) -> set[str]:
     return imap_keys
 
 
-def mailbox_projections(config: Path) -> dict[str, set[str]]:
+def mailbox_projections(config: Path, *, env_file: Path | None = None) -> dict[str, set[str]]:
     """Return per-mailbox worker env var projections (`dokimasia-<label>` -> var names)."""
     instance = config / "instance.toml"
     inst = load_instance(instance)
@@ -264,11 +426,21 @@ def mailbox_projections(config: Path) -> dict[str, set[str]]:
         raw = tomllib.load(stream)
     notify = references(raw.get("notifications", {}))
     web_search = references(raw.get("web_search", {}))
+    env = _load_dotenv_lookup(env_file or config.parent / ".env")
+    env.update(os.environ)
     per_mb: dict[str, set[str]] = {}
     for label, entry in inst.mailboxes.items():
         cfg_for_host = _load_mailbox_raw_for_host(config, label, entry.config)
         names = set(web_search) | set(notify)
         names.update(references(cfg_for_host))
+        if "key_env" not in cfg_for_host.get("llm", {}):
+            names.add(DEFAULT_LLM_KEY_ENV)
+        # Isolated workers do not inherit deploy/env/dokimasia.
+        if (inst.features.tactic_memory and not env.get("DOKIMASIA_RELATION_LIVE_KEY")
+                and env.get("DEEPINFRA_API_KEY")):
+            names.add("DEEPINFRA_API_KEY")
+        if inst.features.virustotal and _vt_allowed(cfg_for_host):
+            names.add("VIRUSTOTAL_API_KEY")
         names.update(references(raw["mailboxes"][label]))
         if names & (_OWNER | _BACKUP_DB | _RECOVERY_DB):
             raise ValueError(f"mailbox {label!r} must not reference owner, backup, or recovery credentials")
@@ -429,6 +601,7 @@ _LLM_PROVIDER_DEFAULT_URLS: dict[str, str] = {
     "ollama": "http://127.0.0.1:11434/v1",
 }
 _FIXED_PUBLIC_HOSTS: frozenset[str] = frozenset({
+    "ollama.com",
     "api.openai.com",
     "api.deepinfra.com",
     "api.anthropic.com",
@@ -541,6 +714,11 @@ def _notification_endpoints(
     return bucket
 
 
+def _vt_allowed(cfg: dict) -> bool:
+    section = cfg.get("virustotal")
+    return not isinstance(section, dict) or section.get("enabled") is not False
+
+
 def _collect_llm_endpoints(section: object, bucket: dict[tuple[str, int], bool]) -> None:
     if not isinstance(section, dict):
         return
@@ -583,25 +761,18 @@ def build_egress_allowlist(config: Path, *, env_map: dict[str, str] | None = Non
     _add_egress_entry(worker_eps, "crt.sh", 443, allow_private=False)
     _add_egress_entry(worker_eps, "data.iana.org", 443, allow_private=False)
 
-    # Semantic tactic_memory & relation embeddings default to DeepInfra when enabled
-    features_sec = raw_inst.get("features") if isinstance(raw_inst.get("features"), dict) else {}
+    # Live relation lookups and scheduled corpus embedding can run independently
+    # of tactic memory. The ops labeler has its own OpenAI-compatible base URL.
+    features_sec = raw_inst.get("features") or {}
     tactic_memory_enabled = bool(features_sec.get("tactic_memory", True))
-    if tactic_memory_enabled:
+    worker_embeddings = tactic_memory_enabled or env_lookup.get("DOKIMASIA_RELATION_LIVE_ENABLED") == "1"
+    if worker_embeddings:
         _add_egress_entry(worker_eps, "api.deepinfra.com", 443, allow_private=False)
+    if tactic_memory_enabled or env_lookup.get("DOKIMASIA_RELATION_CORPUS_KEY"):
         _add_egress_entry(ops_eps, "api.deepinfra.com", 443, allow_private=False)
-
-    # Web search (worker only)
-    ws = raw_inst.get("web_search")
-    if isinstance(ws, dict):
-        ws_prov = str(ws.get("provider") or "").strip().lower()
-        if ws_prov == "brave":
-            _add_egress_entry(worker_eps, "api.search.brave.com", 443, allow_private=False)
-        elif ws_prov == "tavily":
-            _add_egress_entry(worker_eps, "api.tavily.com", 443, allow_private=False)
-        elif ws.get("base_url"):
-            ep = _extract_url_endpoint(str(ws.get("base_url")))
-            if ep:
-                _add_egress_entry(worker_eps, ep[0], ep[1])
+    label_endpoint = _extract_url_endpoint(env_lookup.get("DOKIMASIA_RELATION_LABEL_BASE", ""))
+    if label_endpoint:
+        _add_egress_entry(ops_eps, *label_endpoint)
 
     # Both feeds in scripts/public_intel_sync.py use this single origin.
     if inst.features.public_intel_feeds:
@@ -639,7 +810,7 @@ def build_egress_allowlist(config: Path, *, env_map: dict[str, str] | None = Non
         mb_bucket = notify_eps.copy()
         _add_egress_entry(mb_bucket, "crt.sh", 443, allow_private=False)
         _add_egress_entry(mb_bucket, "data.iana.org", 443, allow_private=False)
-        if tactic_memory_enabled:
+        if worker_embeddings:
             _add_egress_entry(mb_bucket, "api.deepinfra.com", 443, allow_private=False)
 
         imap_sec = cfg.get("imap")
@@ -651,16 +822,30 @@ def build_egress_allowlist(config: Path, *, env_map: dict[str, str] | None = Non
             _add_egress_entry(worker_eps, str(imap_sec["host"]), imap_port)
             _add_egress_entry(mb_bucket, str(imap_sec["host"]), imap_port)
 
-        for llm_key in ("llm", "investigator_llm", "embeddings"):
-            _collect_llm_endpoints(cfg.get(llm_key), worker_eps)
-            _collect_llm_endpoints(cfg.get(llm_key), mb_bucket)
-            if llm_key in ("llm", "embeddings"):
-                _collect_llm_endpoints(cfg.get(llm_key), ops_eps)
+        # Select the same primary endpoint as config.load_config even without [llm].
+        llm_url = cfg.get("llm", {}).get("base_url", DEFAULT_LLM_BASE_URL)
+        for bucket in (worker_eps, mb_bucket, ops_eps):
+            _collect_llm_endpoints({"base_url": llm_url}, bucket)
+            _collect_llm_endpoints(cfg.get("embeddings"), bucket)
+        for bucket in (worker_eps, mb_bucket):
+            _collect_llm_endpoints(cfg.get("investigator_llm"), bucket)
+
+        ws = cfg.get("web_search") or {}
+        provider = str(ws.get("provider", "")).strip().lower()
+        inherited = inherited_web_search(inst, provider, ws.get("allow_canonical_domain_fetch", bool(provider)))
+        if inherited is not None:
+            provider = inherited.provider
+        if provider:
+            base_url = {"brave": "https://api.search.brave.com", "tavily": "https://api.tavily.com"}.get(
+                provider, inherited.base_url if inherited is not None else ws.get("base_url", ""),
+            )
+            endpoint = _extract_url_endpoint(base_url)
+            if endpoint:
+                _add_egress_entry(worker_eps, *endpoint)
+                _add_egress_entry(mb_bucket, *endpoint)
 
         # VirusTotal is enabled via VIRUSTOTAL_API_KEY in .env without requiring a [virustotal] TOML table
-        vt_sec = cfg.get("virustotal")
-        vt_disabled = isinstance(vt_sec, dict) and vt_sec.get("enabled") is False
-        if not vt_disabled:
+        if _vt_allowed(cfg):
             _add_egress_entry(worker_eps, "www.virustotal.com", 443, allow_private=False)
             _add_egress_entry(mb_bucket, "www.virustotal.com", 443, allow_private=False)
 
@@ -706,7 +891,7 @@ def build_egress_allowlist(config: Path, *, env_map: dict[str, str] | None = Non
 
 def prepare(config: Path, *, env_file: Path | None = None) -> None:
     mappings = projections(config)
-    per_mb = mailbox_projections(config)
+    per_mb = mailbox_projections(config, env_file=env_file)
     _prepare_initdb(config.parent)
     dest = config / ".service-env"
     if dest.is_symlink():
@@ -753,7 +938,7 @@ def validate_rendered(config: Path, rendered: dict, *, env_file: Path | None = N
     if not services:
         raise ValueError("no Compose services")
     mappings = projections(config)
-    per_mb = mailbox_projections(config)
+    per_mb = mailbox_projections(config, env_file=env_file)
     all_mb_db_keys = {mailbox_db_env_key(lbl) for lbl in per_mb}
     imap_keys = imap_credential_names(config)
     mailbox = (mappings["dokimasia"] - mappings["watchdog"] - _OWNER) | DEFAULT_MAILBOX_KEYS
@@ -775,7 +960,15 @@ def validate_rendered(config: Path, rendered: dict, *, env_file: Path | None = N
         "admin": mailbox | portal | _OWNER | _ALL_ROLE_DB | all_mb_db_keys | mappings["watchdog"] | (_EGRESS_TOKEN_KEYS - {"DOKIMASIA_EGRESS_TOKEN_ADMIN"}) | {"DOKIMASIA_CARD_SECRET", "DOKIMASIA_CARD_SECRET_PREV"},
     }
     _runtime_non_owner_services = {"portal", "ops", "dokimasia", "watchdog", "status", "egress-proxy", "admin"}
-    for role, spec in services.items():
+    # Managed deployments name each daemon after its mailbox and the portal "cards".
+    # Apply the same restrictions even though their Compose names differ.
+    managed = "cards" in services and "attachment-extractor" in services
+    for service, spec in services.items():
+        role = service
+        if managed and service == "cards":
+            role = "portal"
+        elif managed and service in per_mb and service not in prohibited:
+            role = f"dokimasia-{service}"
         env_map = {k: str(v) for k, v in (spec.get("environment") or {}).items() if v is not None}
         env = set(env_map)
         banned = set(prohibited.get(role, set()))

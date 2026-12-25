@@ -15,6 +15,7 @@ import re
 import tomllib
 import unicodedata
 
+from .instance import DEFAULT_LLM_BASE_URL, DEFAULT_LLM_KEY_ENV
 from .policy import (
     DEFAULT_QUARANTINE_FOLDER,
     KNOWN_QUARANTINE_FOLDERS,
@@ -58,9 +59,9 @@ class DeliveryCfg:
 
 @dataclasses.dataclass(frozen=True)
 class LlmCfg:
-    base_url: str = "https://ollama.com/v1"
+    base_url: str = DEFAULT_LLM_BASE_URL
     model: str = "deepseek-v4.1-flash"
-    key_env: str = "OLLAMA_API_KEY"
+    key_env: str = DEFAULT_LLM_KEY_ENV
     timeout: int = 45
     max_body_chars: int = 6000
     # A cap, not a spend: 0 means unlimited (omit max_tokens from request payload), which avoids
@@ -657,13 +658,8 @@ def effective_web_search(cfg: Config) -> WebSearchCfg:
     ws = getattr(cfg, "web_search", None) or WebSearchCfg()
     from . import instance as _instance
     if _instance.has_explicit_instance():
-        inst = _instance.current_instance()
-        if not inst.features.web_verification:
-            return WebSearchCfg()
-        if not ws.provider and not ws.allow_canonical_domain_fetch and (
-            inst.web_search.provider or inst.web_search.allow_canonical_domain_fetch
-        ):
-            iws = inst.web_search
+        iws = _instance.inherited_web_search(_instance.current_instance(), ws.provider, ws.allow_canonical_domain_fetch)
+        if iws is not None:
             return WebSearchCfg(
                 provider=iws.provider,
                 base_url=iws.base_url,

@@ -16,6 +16,7 @@ from dokimasia import admin_controller as ac
 from dokimasia import admin_snapshots as asn
 from dokimasia import auto_update as au
 from dokimasia import cluster_status as cs
+from dokimasia import deployed
 from dokimasia import host_upgrade as hu
 from dokimasia import instance as inst
 from dokimasia import migrate as mig
@@ -258,6 +259,210 @@ class AdminControllerSnapshotAndLeaseTests(unittest.TestCase):
         self.assertEqual(saved["phase"], "reconciled")
 
 
+def _attested_render():
+    services = {name: {} for name in ("primary", "ops", "cards", "status", "watchdog", "attachment-extractor")}
+    services["attachment-extractor"] = {"network_mode": "none", "read_only": True}
+    services["migrate"] = {"environment": {
+        "DOKIMASIA_COMPOSE_SCHEMA": "2", "PGPASSWORD": "test-owner", "DOKIMASIA_WORKER_PGPASSWORD": "test-worker",
+    }}
+    return json.dumps({"services": services})
+
+
+class AttestedBridgePreflightTests(unittest.TestCase):
+    """Simulate the installed updater's handoff immediately after git merge --ff-only."""
+
+    def setUp(self):
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = self.tmp / "main"
+        self.cfg = self.root / "private-config"
+        self.cfg.mkdir(parents=True)
+        self.enterContext(mock.patch.dict(os.environ, {
+            "DOKIMASIA_WATCH_ROOT": str(self.root), "DOKIMASIA_CONFIG_DIR": str(self.cfg),
+            "DOKIMASIA_COMPOSE_BASE": "", "DOKIMASIA_COMPOSE_OVERLAY": "", "DOKIMASIA_BRIDGE_MODE": "1",
+            "DOKIMASIA_ENV_FILE": str(self.tmp / "host.env"),
+        }))
+        self.enterContext(mock.patch.object(deployed, "ROOT", self.root))
+        self.enterContext(mock.patch.object(deployed, "CONFIG", self.cfg))
+        self.base = self.root / deployed.BASE
+        self.overlay = self.root / deployed.OVERLAY
+        self.overlay.parent.mkdir()
+        self.overlay.write_text("# site overlay\n")
+        self.env = self.tmp / "host.env"
+        self.env.write_text("PGPASSWORD=previous\n")
+        self.git("init", "-b", "main")
+        self.base.write_text("# previous\n")
+        self.git("add", "compose.yaml")
+        self.git("commit", "-m", "previous")
+        self.old = self.git("rev-parse", "HEAD")
+        self.record = {"commit": self.old, "compose": deployed.compose_proof()}
+        (self.cfg / "deployed.json").write_text(json.dumps(self.record))
+        self.base.write_text("# new\n")
+        self.git("commit", "-am", "candidate")
+        self.target = self.git("rev-parse", "HEAD")
+        self.git("reset", "--keep", self.old)
+        self.git("merge", "--ff-only", self.target)
+        self.enterContext(mock.patch.object(au, "_highest_migration_in_git", return_value=31))
+        self.backup = self.enterContext(mock.patch.object(au, "backup_database_if_migrating",
+                                                          side_effect=RuntimeError("private backup error")))
+        self.render = _attested_render()
+        self.verify_rc = 0
+        self.verifies = 0
+
+    def git(self, *args):
+        return subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", *args],
+                              cwd=self.root, text=True, capture_output=True, check=True).stdout.strip()
+
+    def run_cmd(self, cmd, **kwargs):
+        if cmd[0] == "git":
+            self.assertNotIn("--hard", cmd)
+            return hu._default_run_cmd(cmd, **kwargs)
+        env = kwargs["env"]
+        if cmd[:2] == ["docker", "compose"]:
+            files = [cmd[i + 1] for i, part in enumerate(cmd) if part == "-f"]
+            self.assertEqual(files, [str(self.base), str(self.overlay)])
+            self.assertEqual(cmd[cmd.index("--project-name") + 1], "dokimasia")
+            staged = Path(cmd[cmd.index("--env-file") + 1])
+            self.assertNotEqual(staged, self.env)
+            self.assertIn("DOKIMASIA_BACKUP_PGPASSWORD=", staged.read_text())
+            self.assertEqual(self.env.read_text(), "PGPASSWORD=previous\n")
+            return subprocess.CompletedProcess(cmd, 0, stdout=self.render)
+        self.assertEqual(cmd[1:], [str(self.root / "scripts/dokimasia-deploy.py"), "verify"])
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.target)
+        self.assertEqual(env["DOKIMASIA_CONFIG_DIR"], str(self.cfg))
+        self.verifies += 1
+        with mock.patch.dict(os.environ, env), mock.patch.object(deployed, "ROOT", Path(env["DOKIMASIA_WATCH_ROOT"])):
+            failures = deployed.differences(self.record, {})
+        return subprocess.CompletedProcess(cmd, 1 if failures else self.verify_rc)
+
+    def bridge(self):
+        return hu.run_host_upgrade(self.root, mode="attested-bridge", target_sha=self.target,
+                                   tag="dokimasia:candidate", run_cmd=self.run_cmd)
+
+    def _configured_site(self):
+        shutil.copyfile(ROOT / "config/instance.example.toml", self.cfg / "instance.toml")
+        (self.cfg / "mailboxes").mkdir()
+        shutil.copyfile(ROOT / "config/mailbox.example.toml", self.cfg / "mailboxes/primary.toml")
+        (self.cfg / ".ops-manifest.json").write_text("previous")
+
+    def test_publish_failure_restores_previous_projections_and_removes_new_files(self):
+        self._configured_site()
+        self.backup.side_effect = None
+        self.backup.return_value = ("pre.dump", 22)
+        self.cfg.chmod(0o750)
+        directory = self.cfg / ".service-env"
+        directory.mkdir(mode=0o700)
+        prior = directory / "ops"
+        prior.write_text("OLD_OPS_KEY\n")
+        prior.chmod(0o640)
+        previous_inode = prior.stat().st_ino
+        replace = Path.replace
+
+        def fail_publication(path, target):
+            if target == self.env:
+                self.assertNotEqual(prior.read_text(), "OLD_OPS_KEY\n")
+                self.assertTrue((directory / "dokimasia-primary").exists())
+                raise PermissionError("test failed publish")
+            return replace(path, target)
+
+        with mock.patch.object(Path, "replace", fail_publication):
+            rc, result = self.bridge()
+        self.assertEqual((rc, result["code"]), (1, "attested_preflight_failed"))
+        self.assertTrue(result["predecessor_restored"])
+        self.assertEqual(self.env.read_text(), "PGPASSWORD=previous\n")
+        self.assertEqual((self.cfg / ".ops-manifest.json").read_text(), "previous")
+        self.assertFalse((self.cfg / ".portal-manifest.json").exists())
+        self.assertFalse((self.cfg / ".egress-allowlist.json").exists())
+        self.assertEqual(list(directory.iterdir()), [prior])
+        self.assertEqual(prior.read_text(), "OLD_OPS_KEY\n")
+        self.assertEqual(prior.stat().st_ino, previous_inode)
+        self.assertEqual(prior.stat().st_mode & 0o777, 0o640)
+        self.assertEqual(self.cfg.stat().st_mode & 0o777, 0o750)
+        self.assertFalse(list(self.cfg.glob(".bridge-*")))
+
+    def test_env_edit_during_final_validation_holds_and_preserves_operator_changes(self):
+        self._configured_site()
+        self.backup.side_effect = None
+        self.backup.return_value = ("pre.dump", 22)
+        validate = hu._service_env.validate_rendered
+
+        def edit(config, *args, **kwargs):
+            validate(config, *args, **kwargs)
+            if config == self.cfg:
+                self.env.write_text("OPERATOR_EDIT=1\n")
+                (self.cfg / ".portal-manifest.json").write_text("operator edit")
+
+        with mock.patch.object(hu._service_env, "validate_rendered", side_effect=edit):
+            rc, result = self.bridge()
+        self.assertEqual((rc, result["code"]), (76, "custom_edits_hold"))
+        self.assertTrue(result["predecessor_restored"])
+        self.assertEqual(self.env.read_text(), "OPERATOR_EDIT=1\n")
+        self.assertEqual((self.cfg / ".portal-manifest.json").read_text(), "operator edit")
+        self.assertEqual((self.cfg / ".ops-manifest.json").read_text(), "previous")
+        self.assertFalse((self.cfg / ".service-env").exists())
+
+    def test_backup_failure_restores_verified_predecessor_and_discards_staged_config(self):
+        self._configured_site()
+        self.assertEqual(deployed.differences(self.record, {})[0]["reason"], "compose_drift")
+        with mock.patch.object(hu, "_quarantine_ops_volume") as quarantine:
+            rc, result = self.bridge()
+        quarantine.assert_not_called()
+        self.assertEqual(rc, 1, result)
+        self.assertEqual(result["code"], "attested_bridge_backup_failed", result)
+        self.backup.assert_called_once()
+        self.assertNotIn("private backup error", str(result))
+        self.assertTrue(result["predecessor_restored"])
+        self.assertEqual(self.verifies, 1)
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.old)
+        self.assertEqual(deployed.differences(self.record, {}), [])
+        self.assertEqual(self.env.read_text(), "PGPASSWORD=previous\n")
+        self.assertEqual((self.cfg / ".ops-manifest.json").read_text(), "previous")
+        self.assertFalse((self.cfg / ".service-env").exists())
+        self.assertFalse(list(self.tmp.glob(".bridge-*")))
+        self.assertFalse((self.root / ".env").exists())
+
+    def test_failed_live_verification_prevents_reset(self):
+        self.verify_rc = 1
+        rc, result = self.bridge()
+        self.assertEqual(rc, 1)
+        self.assertFalse(result["predecessor_restored"])
+        self.assertEqual(self.verifies, 1)
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.target)
+
+    def test_concurrent_tracked_edit_prevents_reset(self):
+        def edit(**kwargs):
+            self.base.write_text("# operator edit\n")
+            raise RuntimeError
+
+        self.backup.side_effect = edit
+        rc, result = self.bridge()
+        self.assertEqual(rc, 1)
+        self.assertFalse(result["predecessor_restored"])
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.target)
+        self.assertEqual(self.base.read_text(), "# operator edit\n")
+
+    def test_incomplete_fleet_holds_before_backup(self):
+        self.render = json.dumps({"services": {"dokimasia": {}, "portal": {}}})
+        rc, result = self.bridge()
+        self.assertEqual((rc, result["code"]), (76, "attested_services_hold"))
+        self.assertTrue(result["predecessor_restored"])
+        self.assertEqual(self.env.read_text(), "PGPASSWORD=previous\n")
+        self.backup.assert_not_called()
+
+    def test_private_base_or_overlay_holds_before_preparation(self):
+        for key, name in (("DOKIMASIA_COMPOSE_BASE", "compose.prod.yaml"),
+                          ("DOKIMASIA_COMPOSE_OVERLAY", "compose.attachments.yaml")):
+            for override in ("", "private-config/" + name, str(self.tmp / name)):
+                with self.subTest(key=key, override=override), mock.patch.dict(os.environ, {key: override}), \
+                     mock.patch.object(hu, "ensure_missing_env_keys") as prepare:
+                    path = (self.root / override) if override else (self.cfg / name)
+                    path.write_text("# site file\n")
+                    rc, result = self.bridge()
+                    self.assertEqual((rc, result["code"]), (76, "attested_layout_hold"))
+                    prepare.assert_not_called()
+                    path.unlink()
+        self.backup.assert_not_called()
+
+
 class PreSqlComposeSchemaGuardAndHostUpgradeTests(unittest.TestCase):
     def test_migrate_exits_75_before_db_connect_when_compose_schema_legacy(self):
         err_buf = io.StringIO()
@@ -429,6 +634,8 @@ class PreSqlComposeSchemaGuardAndHostUpgradeTests(unittest.TestCase):
 
         tmp = Path(tempfile.mkdtemp(prefix="dokimasia-attested-bridge-"))
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        (tmp / "deploy").mkdir()
+        (tmp / "deploy/compose.attachments.yaml").write_text("services: {}\n")
         (tmp / "compose.yaml").write_text("services: {}\n", encoding="utf-8")
         (tmp / ".env").write_text("PGPASSWORD=owner-keep\n", encoding="utf-8")
 
@@ -438,9 +645,7 @@ class PreSqlComposeSchemaGuardAndHostUpgradeTests(unittest.TestCase):
             seen_cmds.append(list(cmd))
             if "config" in cmd and "--format" in cmd:
                 return subprocess.CompletedProcess(
-                    cmd, 0, stdout=json.dumps({"services": {"dokimasia": {}, "admin": {}, "migrate": {
-                        "environment": {"PGPASSWORD": "test-owner", "DOKIMASIA_WORKER_PGPASSWORD": "test-worker"}
-                    }}}), stderr=""
+                    cmd, 0, stdout=_attested_render(), stderr=""
                 )
             env = kwargs.get("env") or {}
             if "migrate" in cmd:
@@ -478,7 +683,8 @@ class PreSqlComposeSchemaGuardAndHostUpgradeTests(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("dokimasia_deploy_mod", ROOT / "scripts" / "dokimasia-deploy.py")
         dep_mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(dep_mod)
-        with mock.patch("dokimasia.migrate.resolve_dsn", return_value="postgresql://dokimasia:pw@postgres:5432/dokimasia"):
+        with mock.patch.dict(os.environ, {"DOKIMASIA_COMPOSE_SCHEMA": "2"}), \
+             mock.patch("dokimasia.migrate.resolve_dsn", return_value="postgresql://dokimasia:pw@postgres:5432/dokimasia"):
             env_file = dep_mod._stage_job_owner_env(tmp, "deadbeef")
         env_lines = env_file.read_text(encoding="utf-8").splitlines()
         self.assertIn("DOKIMASIA_COMPOSE_SCHEMA=2", env_lines)
@@ -491,6 +697,8 @@ class PreSqlComposeSchemaGuardAndHostUpgradeTests(unittest.TestCase):
     def test_host_upgrade_attested_bridge_retries_transient_migrate_failure(self):
         tmp = Path(tempfile.mkdtemp(prefix="dokimasia-bridge-retry-"))
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        (tmp / "deploy").mkdir()
+        (tmp / "deploy/compose.attachments.yaml").write_text("services: {}\n")
         (tmp / "compose.yaml").write_text("services: {}\n", encoding="utf-8")
         (tmp / ".env").write_text("PGPASSWORD=owner-keep\n", encoding="utf-8")
 
@@ -500,7 +708,7 @@ class PreSqlComposeSchemaGuardAndHostUpgradeTests(unittest.TestCase):
             nonlocal mig_attempts
             if "config" in cmd and "--format" in cmd:
                 return subprocess.CompletedProcess(
-                    cmd, 0, stdout=json.dumps({"services": {"dokimasia": {}, "admin": {}}}), stderr=""
+                    cmd, 0, stdout=_attested_render(), stderr=""
                 )
             if len(cmd) >= 3 and Path(cmd[1]).name == "dokimasia-deploy.py" and cmd[2] == "migrate":
                 mig_attempts += 1
@@ -527,7 +735,7 @@ class PreSqlComposeSchemaGuardAndHostUpgradeTests(unittest.TestCase):
             nonlocal mig_75_attempts
             if "config" in cmd and "--format" in cmd:
                 return subprocess.CompletedProcess(
-                    cmd, 0, stdout=json.dumps({"services": {"dokimasia": {}, "admin": {}}}), stderr=""
+                    cmd, 0, stdout=_attested_render(), stderr=""
                 )
             if len(cmd) >= 3 and Path(cmd[1]).name == "dokimasia-deploy.py" and cmd[2] == "migrate":
                 mig_75_attempts += 1
@@ -639,7 +847,8 @@ class PreSqlComposeSchemaGuardAndHostUpgradeTests(unittest.TestCase):
         self.assertEqual(parsed_back["password"], "a'b\\c://d")
         self.assertNotIn("hostaddr", parsed_back)
 
-        with mock.patch("dokimasia.migrate.resolve_dsn", return_value="postgresql://dokimasia:p%40w@127.0.0.1:5433/dokimasia"):
+        with mock.patch.dict(os.environ, {"DOKIMASIA_COMPOSE_SCHEMA": "2"}), \
+             mock.patch("dokimasia.migrate.resolve_dsn", return_value="postgresql://dokimasia:p%40w@127.0.0.1:5433/dokimasia"):
             env_file = dep_mod._stage_job_owner_env(tmp, "feedface", pg_host="postgres")
         self.assertIn(
             "DOKIMASIA_DSN=postgresql://dokimasia:p%40w@postgres:5432/dokimasia",

@@ -1372,26 +1372,20 @@ def flush_notification_outbox(*, inst: _instance.InstanceConfig | None = None) -
 
 
 def _discover_postgres_container(compose_project: str = "dokimasia") -> str:
-    if compose_project:
-        proc = _run_cmd(
-            [
-                "docker", "ps", "-q",
-                "--filter", f"label=com.docker.compose.project={compose_project}",
-                "--filter", "label=com.docker.compose.service=postgres",
-            ],
-            timeout=10, check=False,
-        )
-        ids = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
-        if ids:
-            return ids[0]
-    fallback = _run_cmd(
-        ["docker", "ps", "-q", "--filter", "name=^/dokimasia-postgres$"],
+    if not compose_project:
+        raise BackupError("missing Compose database project")
+    proc = _run_cmd(
+        [
+            "docker", "ps", "-q",
+            "--filter", f"label=com.docker.compose.project={compose_project}",
+            "--filter", "label=com.docker.compose.service=postgres",
+        ],
         timeout=10, check=False,
     )
-    ids = [ln.strip() for ln in fallback.stdout.splitlines() if ln.strip()]
-    if ids:
-        return ids[0]
-    raise BackupError("running postgres container not found for pre-migration backup")
+    ids = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    if proc.returncode or len(ids) != 1:
+        raise BackupError("expected exactly one running postgres in the selected Compose project")
+    return ids[0]
 
 
 def _query_db_migration_version(pg_container: str, *, pg_user: str, pg_db: str) -> int:
@@ -1470,13 +1464,60 @@ def _attested_backup_config() -> dict:
     from . import deployed
 
     cmd = list(deployed.compose(overlay=(_watch_root() / deployed.overlay_compose_path()).is_file()))
-    env_file = os.environ.get("DOKIMASIA_ENV_FILE")
-    if env_file:
-        cmd.extend(["--env-file", env_file])
     proc = _run_cmd([*cmd, "config", "--format", "json"], cwd=_watch_root(), timeout=30, check=False)
     if proc.returncode:
         raise BackupError("failed to render attested backup configuration")
     return json.loads(proc.stdout)
+
+
+def project_migration_credentials(rendered: dict, *, attested: bool) -> tuple[str, str, str]:
+    """Bind the owner login, ledger query and dump to the same Compose database.
+
+    Only the attested CLI rewrites operator loopback/socket endpoints. The
+    normal Compose migrator consumes the service environment as rendered.
+    """
+    import psycopg2
+    from psycopg2.extensions import parse_dsn
+
+    from .service_env import container_dsn_for_migrate, migration_job_environment
+
+    source = rendered["services"]["migrate"]["environment"]
+    if attested:
+        # The detached job receives only this explicit DSN, never ambient PG*.
+        raw = container_dsn_for_migrate(migration_job_environment({}, rendered).get("DOKIMASIA_DSN", ""))
+        defaults = {}
+    else:
+        from .migrate import resolve_dsn
+
+        direct = any((source.get(k) or "").strip() for k in ("DOKIMASIA_DSN", "DOKIMASIA_PG_DSN"))
+        if source.get("PGHOSTADDR") or source.get("PGSERVICE"):
+            raise ValueError("ambiguous migration environment")
+        if not direct and not all((source.get(k) or "").strip() for k in ("PGHOST", "PGUSER", "PGDATABASE")):
+            raise ValueError("missing rendered migration credentials")
+        raw = resolve_dsn(env=source, host_side=False)
+        defaults = source
+    try:
+        options = parse_dsn(raw)
+    except (psycopg2.Error, ValueError):
+        raise ValueError("invalid project migration DSN") from None
+
+    # hostaddr supersedes host. Never infer that a remote IP or service file
+    # names the container selected by the Compose project and service labels.
+    if ("service" in options or options.get("hostaddr")
+            or (options.get("host") or defaults.get("PGHOST") or "").lower() != "postgres"
+            or (options.get("port") or defaults.get("PGPORT") or "5432") != "5432"):
+        raise ValueError("migration must target the project's postgres service")
+    owner = options.get("user") or defaults.get("PGUSER")
+    database = options.get("dbname") or defaults.get("PGDATABASE") or owner
+    password = options.get("password") or defaults.get("PGPASSWORD")
+    if not owner or not database or not password:
+        raise ValueError("missing migration owner or credentials")
+    # psql treats a database name containing '=' or a URI as connection
+    # parameters. Such a value cannot safely be used for the ledger probe.
+    if ("=" in database or database.startswith(("postgres://", "postgresql://"))
+            or (source.get("PGDATABASE") and source["PGDATABASE"] != database)):
+        raise ValueError("migration database differs from project database")
+    return owner, database, password
 
 
 def backup_database_if_migrating(
@@ -1486,8 +1527,7 @@ def backup_database_if_migrating(
     cfg: _instance.AutoUpdateCfg,
     compose_project: str = "dokimasia",
     backup_image: str,
-    pg_user: str | None = None,
-    pg_db: str | None = None,
+    attested: bool = True,
     rendered: dict | None = None,
 ) -> tuple[str, int]:
     """Run a socketless dump job before a schema change, returning its basename and source version."""
@@ -1497,8 +1537,7 @@ def backup_database_if_migrating(
         if rendered is None:
             rendered = _attested_backup_config()
         source = rendered["services"]["migrate"]["environment"]
-        owner = source.get("PGUSER") or pg_user or os.environ.get("PGUSER") or "dokimasia"
-        database = source.get("PGDATABASE") or pg_db or os.environ.get("PGDATABASE") or "dokimasia"
+        owner, database, owner_password = project_migration_credentials(rendered, attested=attested)
         pg_container = _discover_postgres_container(compose_project=compose_project)
         db_ver = _query_db_migration_version(pg_container, pg_user=owner, pg_db=database)
         if candidate_max_version <= db_ver or not cfg.backup_before_migration:
@@ -1509,7 +1548,7 @@ def backup_database_if_migrating(
         bootstrap = db_ver < 25
         role = owner if bootstrap else "dokimasia_backup"
         key = "PGPASSWORD" if bootstrap else "DOKIMASIA_BACKUP_PGPASSWORD"
-        password = source.get(key)
+        password = owner_password if bootstrap else source.get(key)
         if not password:
             raise BackupError(f"missing {key} for pre-migration backup")
         db_net = rendered.get("networks", {}).get("db_worker_net") or {}
@@ -1519,8 +1558,7 @@ def backup_database_if_migrating(
         if not _SAFE_NAME_RE.fullmatch(volume) or not _SAFE_NAME_RE.fullmatch(network):
             raise BackupError("invalid backup volume or database network")
         dsn = build_pg_uri(
-            user=role, password=password, host=source.get("PGHOST") or "postgres",
-            port=source.get("PGPORT") or "5432", dbname=database,
+            user=role, password=password, host="postgres", port="5432", dbname=database,
         )
         # Bridge callers provide the verified attested tag. Resolve it once so
         # the job always runs by immutable image ID, without a pull.
@@ -2089,6 +2127,27 @@ def _has_host_bridge(repo_root: Path, target_sha: str, helper: str) -> bool:
     return entry.returncode == 0 and entry.stdout.startswith(("100644 blob ", "100755 blob "))
 
 
+def _restore_verified_main(root: Path, old_main: str, target_sha: str) -> bool:
+    """After verification, preserve edits and accept an already restored bridge."""
+    def git(*args):
+        return _run_cmd(["git", "-c", f"safe.directory={root}", *args], cwd=root,
+                        timeout=30, check=True).stdout.strip()
+
+    try:
+        if (git("rev-parse", "--abbrev-ref", "HEAD") != "main"
+                or git("status", "--porcelain", "--untracked-files=no")):
+            return False
+        head = git("rev-parse", "HEAD")
+        if head == old_main:
+            return True
+        if head != target_sha:
+            return False
+        git("reset", "--keep", old_main)
+        return True
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def apply_attested_update(
     *,
     target_sha: str,
@@ -2394,8 +2453,7 @@ def apply_attested_update(
             # still passes pre-cutover verify on old_main.
             if (str(rec_after.get("commit") or "").lower() == old_main
                     and cutover_rc(verify_cmd, deploy_env, 60) == 0):
-                reset_cmd = ["git", "-c", f"safe.directory={repo_root}", "reset", "--hard", old_main]
-                if cutover_rc(reset_cmd, deploy_env, 30) == 0:
+                if _restore_verified_main(repo_root, old_main, target_sha):
                     if bridge and deploy_rc == 76:
                         return hold("custom managed files")
                     reason = "deploy failed; previous containers and main restored"
@@ -2845,6 +2903,10 @@ def apply_compose_update(
 
         if "migrate" not in services_cfg:
             raise MisconfiguredError("Compose declaration is missing required 'migrate' service")
+        try:
+            pg_user, pg_db, _ = project_migration_credentials(rendered, attested=False)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            raise MisconfiguredError("Cannot verify the rendered database target for auto-update") from None
         pull_services = [*target_services, "migrate"]
 
         service_image_refs: dict[str, str] = {}
@@ -2889,8 +2951,6 @@ def apply_compose_update(
         # 4. Pre-migration PostgreSQL backup.
         migration_image = pulled_ids[service_image_refs["migrate"]]
         cand_mig = _highest_migration_in_image(migration_image)
-        pg_user_cfg = str(compose_env.get("PGUSER", os.environ.get("PGUSER", "dokimasia")) or "dokimasia").strip()
-        pg_db_cfg = str(compose_env.get("PGDATABASE", os.environ.get("PGDATABASE", "dokimasia")) or "dokimasia").strip()
         try:
             backup_name, db_ver_before = backup_database_if_migrating(
                 candidate_max_version=cand_mig,
@@ -2899,8 +2959,7 @@ def apply_compose_update(
                 target_sha=target_sha,
                 cfg=au,
                 compose_project=compose_project,
-                pg_user=pg_user_cfg,
-                pg_db=pg_db_cfg,
+                attested=False,
             )
         except BackupError:
             _restore_compose_tags(service_image_refs, previous_images, target_services, pulled_refs=pulled_refs)
@@ -2915,8 +2974,6 @@ def apply_compose_update(
         )
         if mig_proc.returncode != 0:
             pg_container = _discover_postgres_container(compose_project=compose_project)
-            pg_user = str(compose_env.get("PGUSER", os.environ.get("PGUSER", "dokimasia")) or "dokimasia").strip()
-            pg_db = str(compose_env.get("PGDATABASE", os.environ.get("PGDATABASE", "dokimasia")) or "dokimasia").strip()
             db_ver_after = _query_db_migration_version(pg_container, pg_user=pg_user, pg_db=pg_db)
             reason = f"migrate failed (rc={mig_proc.returncode})"
             status = "failed"
@@ -3008,8 +3065,6 @@ def apply_compose_update(
 
         if not ver_ok or not admin_ok:
             pg_container = _discover_postgres_container(compose_project=compose_project)
-            pg_user = str(compose_env.get("PGUSER", os.environ.get("PGUSER", "dokimasia")) or "dokimasia").strip()
-            pg_db = str(compose_env.get("PGDATABASE", os.environ.get("PGDATABASE", "dokimasia")) or "dokimasia").strip()
             db_ver_after = _query_db_migration_version(pg_container, pg_user=pg_user, pg_db=pg_db)
             if db_ver_after == db_ver_before:
                 uniform, tag_ok = _restore_compose_tags(service_image_refs, previous_images, target_services)

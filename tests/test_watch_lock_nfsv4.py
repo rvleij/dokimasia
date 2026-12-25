@@ -106,6 +106,7 @@ class TestWatchLockNfsv4(unittest.TestCase):
                 mock.patch.object(mod.d, "observe", return_value={}),
                 mock.patch.object(mod.d, "differences", return_value=[]),
                 mock.patch.object(mod, "verify_migrations_in_ops", return_value=[]),
+                mock.patch.dict(os.environ, {"DOKIMASIA_COMPOSE_SCHEMA": "2"}),
                 mock.patch.object(mod, "deploy") as mock_deploy,
                 mock.patch.object(mod.fcntl, "flock", side_effect=_strict_nfsv4_flock()),
             ):

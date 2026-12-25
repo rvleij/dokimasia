@@ -379,6 +379,14 @@ source revision and your existing `compose.build.yaml` override.
 1. **Docker Compose >= 2.24.0** (`docker compose version`).
 2. **Fresh install OR already upgraded to `v2026.12.19.1` or `v2026.12.19.2`.** Hosts on `.19.1`/`.19.2` hold cleanly on Compose Schema 2 until the one-time host upgrade helper runs (or bridge automatically on verified managed attested deployments without custom Compose edits).
 
+### Attested update checks
+
+The updater installed on .19 does not understand the Schema 2 handoff. Install the documented bridge release first. A direct legacy attested deploy or migration with missing or obsolete schema evidence stops with exit 75 before service changes or database writes. Do not set the marker manually to skip the transition.
+
+The attested bridge expects the operator's managed base and attachment overlay, including a daemon per mailbox label, cards, ops, status, watchdog, extractor and the Schema 2 migration service. The standard public runner and portal use the standard helper below. An absent overlay, private Compose path or incompatible service set requires operator review. Do not create an empty overlay to bypass this check.
+
+Preflight stages credentials and checks the effective layout before publishing new settings. If backup fails after a fast-forward, the helper can return a clean checkout to its recorded predecessor only after verifying the original deployment and unchanged files. If verification fails or cutover has started, inspect Git HEAD, the deployment record, running image IDs, migration ledger and backups before retrying. Treat a blocked SHA as requiring investigation even when the previous checkout was restored.
+
 ### Standard Compose Upgrade (One-Time Schema 1 -> Schema 2 Helper)
 
 1. Complete the [pre-upgrade backup](#before-you-upgrade).

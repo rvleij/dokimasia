@@ -2,13 +2,11 @@
 from collections.abc import Iterator
 import json
 import re
-import subprocess
-import sys
 import uuid
 from typing import Any, NamedTuple
 
 from . import decision_trace as trace
-from . import attachment_channel, bills, features, rdap, review_trace, signals, telemetry, virustotal
+from . import attachment_channel, bills, features, passive_intel, rdap, review_trace, signals, telemetry, virustotal
 from .decision_explanation import NEW_SHAPE, SHAPE
 from .public_suffix import registrable_domain
 
@@ -33,16 +31,12 @@ def dossier(decision, sig) -> dict[str, Any]:
                 outcome='mens', rule=None, checks=[])
 
 
-def dns_address(domain):
-    """Resolver-only A lookup, absolute registrable name, hard wall clock; no URL."""
+def dns_address(domain: str) -> bool | None:
+    """Check for an A record through the configured bounded resolver. None means unavailable."""
     if not public_registration(domain):
-        return False
-    try:
-        return subprocess.run([sys.executable, '-I', '-c',
-            'import socket,sys; socket.getaddrinfo(sys.argv[1],None,socket.AF_INET)', domain + '.'],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2, check=False).returncode == 0
-    except (OSError, subprocess.TimeoutExpired):
-        return False
+        return None
+    records = passive_intel._udp_dns_query(domain, "A")
+    return bool(records) if records is not None else None
 
 
 def _resolve_db_timezone(cur, fallback_tz: str) -> str:
@@ -493,10 +487,10 @@ def investigate(store, *, uid, validity, msg, facts, sig, decision, verdict, rel
             elif claim == 'claimed':
                 with telemetry.span("dns") as step:
                     resolved = dns_address(targets[0])
-                    step.finish("ok" if resolved else "unavailable")
+                    step.finish("unavailable" if resolved is None else "ok")
                 report['checks'].append(dict(source='DNS A', domain=targets[0], answered=resolved))
-                report['summary'] += (f' DNS voor {targets[0]}: adres gevonden.' if resolved else
-                                      f' DNS voor {targets[0]}: geen bruikbaar antwoord.')
+                result = {True: 'adres gevonden', False: 'geen A-record', None: 'geen bruikbaar antwoord'}
+                report['summary'] += f' DNS voor {targets[0]}: {result[resolved]}.'
                 report['summary'] += ' Dit bewijst geen eigendom of veiligheid.'
             else:
                 report['summary'] += ' Geen nieuwe externe controle; jij beslist.'
