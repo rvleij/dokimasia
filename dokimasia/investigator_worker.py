@@ -1112,10 +1112,14 @@ def _reconcile_dsn_sent_status(db, store, box, mailbox: str, msg, cfg) -> str:
     conn = db if db is not None else getattr(store, "db", None)
     if conn is not None:
         used_savepoint = False
+        started_tx = False
         try:
-            in_tx = not bool(getattr(conn, "autocommit", False))
+            autocommit = bool(getattr(conn, "autocommit", False))
+            tx_status = getattr(getattr(conn, "info", None), "transaction_status", None)
+            already_in_tx = (not autocommit) and (tx_status == 2)
+            started_tx = (not autocommit) and (not already_in_tx)
             with conn.cursor() as cur:
-                if in_tx:
+                if already_in_tx:
                     cur.execute("SAVEPOINT sp_dsn_sent_reconcile")
                     used_savepoint = True
                 cur.execute("SELECT to_regclass('dokimasia.msg_copy') IS NOT NULL AS ok")
@@ -1132,6 +1136,7 @@ def _reconcile_dsn_sent_status(db, store, box, mailbox: str, msg, cfg) -> str:
                         if cur.fetchone() is not None:
                             if used_savepoint:
                                 cur.execute("RELEASE SAVEPOINT sp_dsn_sent_reconcile")
+                                used_savepoint = False
                             return "matched"
                     elif enc_recips:
                         cur.execute("SELECT to_regclass('dokimasia.msg_recip') IS NOT NULL AS ok")
@@ -1140,7 +1145,7 @@ def _reconcile_dsn_sent_status(db, store, box, mailbox: str, msg, cfg) -> str:
                                 """SELECT 1
                                      FROM dokimasia.msg_copy c
                                      JOIN dokimasia.msg_recip r
-                                       ON r.mailbox = c.mailbox AND r.mid = c.mid
+                                       ON r.mid = c.mid
                                     WHERE lower(c.mailbox) = lower(%s)
                                       AND c.folder_class = 'sent'
                                       AND lower(r.addr) = ANY(%s)
@@ -1150,9 +1155,11 @@ def _reconcile_dsn_sent_status(db, store, box, mailbox: str, msg, cfg) -> str:
                             if cur.fetchone() is not None:
                                 if used_savepoint:
                                     cur.execute("RELEASE SAVEPOINT sp_dsn_sent_reconcile")
+                                    used_savepoint = False
                                 return "matched"
                 if used_savepoint:
                     cur.execute("RELEASE SAVEPOINT sp_dsn_sent_reconcile")
+                    used_savepoint = False
         except Exception:
             if used_savepoint:
                 try:
@@ -1162,6 +1169,12 @@ def _reconcile_dsn_sent_status(db, store, box, mailbox: str, msg, cfg) -> str:
                 except Exception:
                     pass
             return "unknown"
+        finally:
+            if started_tx:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
 
     # Step 2: Live read-only IMAP Sent verification (EXAMINE + UID SEARCH HEADER Message-ID).
     # Only a clean OK search with zero matches across all resolved Sent folders yields 'searched_no_match'.

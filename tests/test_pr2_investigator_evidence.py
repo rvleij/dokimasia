@@ -528,6 +528,15 @@ class TestPR2InvestigatorEvidence(unittest.TestCase):
         dsn = os.environ.get("DOKIMASIA_DSN", "").strip()
         if dsn:
             import psycopg2
+            from dokimasia import migrate
+            from dokimasia.store import migrate_schema
+            init_conn = psycopg2.connect(dsn)
+            try:
+                init_conn.autocommit = True
+                migrate.ensure_roles_and_schema(init_conn, allow_nologin_cards=True)
+                migrate_schema(init_conn, commit="test-pr2")
+            finally:
+                init_conn.close()
             conn = psycopg2.connect(dsn)
             try:
                 mb = "pr2-dsn-reconcile@example.test"
@@ -535,30 +544,35 @@ class TestPR2InvestigatorEvidence(unittest.TestCase):
                 mh = baseline.mid_hash(mid)
                 with conn, conn.cursor() as cur:
                     cur.execute("DELETE FROM dokimasia.msg_copy WHERE mailbox = %s", (mb,))
-                    cur.execute("DELETE FROM dokimasia.msg WHERE mailbox = %s", (mb,))
+                    cur.execute("DELETE FROM dokimasia.msg WHERE mid = %s", (mh,))
                     cur.execute(
-                        "INSERT INTO dokimasia.msg (mailbox, mid, from_addr, ts) VALUES (%s, %s, %s, now())",
-                        (mb, mh, mb),
+                        "INSERT INTO dokimasia.msg (mid, sent_at, from_addr, from_dom, direction) "
+                        "VALUES (%s, now(), %s, %s, 'o')",
+                        (mh, mb, "example.test"),
                     )
                     cur.execute(
-                        "INSERT INTO dokimasia.msg_copy (mailbox, mid, folder, folder_class, uid) VALUES (%s, %s, 'Sent', 'sent', 1)",
+                        "INSERT INTO dokimasia.msg_copy (mailbox, folder, uid, uidvalidity, mid, folder_class, direction) "
+                        "VALUES (%s, 'Sent', 1, 1001, %s, 'sent', 'o')",
                         (mb, mh),
                     )
+                self.assertEqual(conn.info.transaction_status, 0)  # IDLE before call
                 dsn_sent = _dsn_msg(outer_body="Undelivered.", inner_body="Hi", inner_mid=mid)
-                # Positive match in PG msg_copy via mid_hash -> matched immediately!
+                # Positive match in PG msg_copy via mid_hash -> matched immediately without leaking tx!
                 self.assertEqual(
                     investigator_worker._reconcile_dsn_sent_status(conn, None, None, mb, dsn_sent, cfg_stub),
                     "matched",
                 )
-                # Unmatched in PG without live IMAP -> stays unknown (never false searched_no_match)!
+                self.assertEqual(conn.info.transaction_status, 0)  # Must remain IDLE, never IDLE IN TRANSACTION
+                # Unmatched in PG without live IMAP -> stays unknown (never false searched_no_match) and IDLE!
                 dsn_unmatched = _dsn_msg(outer_body="Undelivered.", inner_body="Hi", inner_mid="<other-88@example.test>")
                 self.assertEqual(
                     investigator_worker._reconcile_dsn_sent_status(conn, None, None, mb, dsn_unmatched, cfg_stub),
                     "unknown",
                 )
+                self.assertEqual(conn.info.transaction_status, 0)
                 with conn, conn.cursor() as cur:
                     cur.execute("DELETE FROM dokimasia.msg_copy WHERE mailbox = %s", (mb,))
-                    cur.execute("DELETE FROM dokimasia.msg WHERE mailbox = %s", (mb,))
+                    cur.execute("DELETE FROM dokimasia.msg WHERE mid = %s", (mh,))
             finally:
                 conn.close()
 
