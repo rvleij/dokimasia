@@ -298,9 +298,71 @@ def _parse_dns_response(packet: bytes, expected_txid: int, qtype: int) -> list[s
     return records
 
 
+def _parse_nameserver_entry(raw: str) -> tuple[str, int] | None:
+    s = str(raw or "").strip()
+    if not s or "%" in s:
+        return None
+    host = s
+    port = 53
+    if s.startswith("["):
+        end = s.find("]")
+        if end < 0:
+            return None
+        host = s[1:end]
+        rest = s[end + 1:]
+        if rest.startswith(":"):
+            try:
+                port = int(rest[1:])
+            except ValueError:
+                return None
+    elif s.count(":") == 1:
+        h_part, p_part = s.rsplit(":", 1)
+        if p_part.isdigit():
+            host = h_part
+            port = int(p_part)
+    if not (1 <= port <= 65535):
+        return None
+    try:
+        ipaddress.ip_address(host)
+        return host, port
+    except ValueError:
+        try:
+            infos = socket.getaddrinfo(host, port, socket.AF_UNSPEC, socket.SOCK_DGRAM)
+            if infos:
+                return str(infos[0][4][0]), port
+        except OSError:
+            return None
+    return None
+
+
+def _tcp_dns_query(ns: str, port: int, query: bytes, *, timeout: float) -> bytes:
+    ns_ip = ipaddress.ip_address(ns)
+    af = socket.AF_INET6 if ns_ip.version == 6 else socket.AF_INET
+    with socket.socket(af, socket.SOCK_STREAM) as sock:
+        sock.settimeout(timeout)
+        sock.connect((ns, port))
+        sock.sendall(struct.pack("!H", len(query)) + query)
+        hdr = b""
+        while len(hdr) < 2:
+            chunk = sock.recv(2 - len(hdr))
+            if not chunk:
+                raise OSError("TCP DNS EOF")
+            hdr += chunk
+        length = struct.unpack("!H", hdr)[0]
+        if length < 12 or length > 65535:
+            raise OSError("invalid TCP DNS length")
+        body = bytearray()
+        while len(body) < length:
+            chunk = sock.recv(min(65536, length - len(body)))
+            if not chunk:
+                raise OSError("TCP DNS truncated")
+            body.extend(chunk)
+        return bytes(body)
+
+
 def _udp_dns_query(name: str, qtype: str | int, *, timeout: float = DNS_TIMEOUT_S,
                    nameservers: list[str] | tuple[str, ...] | None = None) -> list[str] | None:
-    """Compact RFC 1035 pure-stdlib UDP DNS query for CNAME (5), MX (15), or TXT (16).
+    """Compact RFC 1035 pure-stdlib UDP (with TCP TC=1 fallback) DNS query for CNAME (5), MX (15), or TXT (16).
 
     Returns list[str] on a valid response (including NXDOMAIN -> []), or None on
     any socket, timeout, or parse error (fail-open).
@@ -316,13 +378,28 @@ def _udp_dns_query(name: str, qtype: str | int, *, timeout: float = DNS_TIMEOUT_
     except ValueError:
         return None
 
-    servers = list(nameservers) if nameservers is not None else _read_nameservers()
+    if nameservers is not None:
+        raw_servers = list(nameservers)
+    else:
+        env_dns = os.environ.get("DOKIMASIA_DNS_SERVERS", "").strip()
+        if env_dns:
+            raw_servers = [item.strip() for item in env_dns.split(",") if item.strip()]
+        else:
+            raw_servers = _read_nameservers()
+    servers: list[tuple[str, int]] = []
+    for item in raw_servers:
+        if isinstance(item, tuple) and len(item) == 2:
+            servers.append((str(item[0]), int(item[1])))
+        else:
+            parsed = _parse_nameserver_entry(str(item))
+            if parsed is not None:
+                servers.append(parsed)
     if not servers:
         return None
     servers = servers[:2]
 
     deadline = time.monotonic() + max(0.05, float(timeout))
-    for idx, ns in enumerate(servers):
+    for idx, (ns, port) in enumerate(servers):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
@@ -335,9 +412,12 @@ def _udp_dns_query(name: str, qtype: str | int, *, timeout: float = DNS_TIMEOUT_
         try:
             with socket.socket(af, socket.SOCK_DGRAM) as sock:
                 sock.settimeout(per_try)
-                sock.connect((ns, 53))
+                sock.connect((ns, port))
                 sock.send(query)
                 resp = sock.recv(4096)
+            if len(resp) >= 12 and (struct.unpack("!H", resp[2:4])[0] & 0x0200):
+                rem_tcp = max(0.05, deadline - time.monotonic())
+                resp = _tcp_dns_query(ns, port, query, timeout=rem_tcp)
             return _parse_dns_response(resp, txid, qtype_num)
         except (OSError, TimeoutError, ValueError):
             continue

@@ -43,6 +43,8 @@ MANAGED_COMPOSE_FILES = (
     "deploy/compose.auto-update.yaml",
     "deploy/env/shared",
     "deploy/env/dokimasia",
+    "deploy/env/egress-proxy",
+    "deploy/env/worker-common",
     "deploy/env/ops",
     "deploy/env/portal",
     "deploy/env/watchdog",
@@ -59,6 +61,10 @@ REQUIRED_ENV_KEY_NAMES = (
     "DOKIMASIA_BACKUP_PGPASSWORD",
     "DOKIMASIA_PORTAL_SESSION_SECRET",
     "DOKIMASIA_CARD_SECRET",
+    "DOKIMASIA_EGRESS_TOKEN_WORKER",
+    "DOKIMASIA_EGRESS_TOKEN_OPS",
+    "DOKIMASIA_EGRESS_TOKEN_WATCHDOG",
+    "DOKIMASIA_EGRESS_TOKEN_ADMIN",
 )
 
 

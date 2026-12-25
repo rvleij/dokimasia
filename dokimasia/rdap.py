@@ -87,6 +87,29 @@ def parse_registration_date(payload: dict) -> datetime | None:
 
 
 def _default_transport(url: str, timeout: float) -> tuple[int, bytes]:
+    import base64
+    import os
+    from urllib.request import ProxyHandler
+
+    broker_url = os.environ.get("DOKIMASIA_EGRESS_FETCH_URL", "").strip()
+    if broker_url:
+        token = os.environ.get("DOKIMASIA_EGRESS_FETCH_TOKEN", "").strip()
+        body = json.dumps({
+            "purpose": "rdap",
+            "url": url,
+            "mailbox": os.environ.get("DOKIMASIA_MAILBOX_LABEL", ""),
+        }).encode("utf-8")
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        if token:
+            headers["X-Dokimasia-Egress-Token"] = token
+        req = Request(broker_url, data=body, headers=headers, method="POST")
+        opener = build_opener(ProxyHandler({}))
+        with opener.open(req, timeout=timeout) as resp:
+            data = json.loads(resp.read(MAX_BYTES * 2).decode("utf-8", errors="replace"))
+        if not isinstance(data, dict) or not data.get("ok"):
+            return int((data or {}).get("status") or 502), b""
+        return int(data.get("status") or 200), base64.b64decode(str(data.get("body_b64") or ""), validate=True)
+
     req = Request(url, headers={"Accept": "application/rdap+json, application/json", "User-Agent": "dokimasia-rdap/1.0"})
     opener = build_opener(_SafeRdapRedirect(max_hops=1))
     try:

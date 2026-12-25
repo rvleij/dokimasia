@@ -197,13 +197,77 @@ class ProfileProbe:
     basic_writable_deleted: bool | None = None
 
 
+def _open_imap_via_connect_proxy(proxy_url: str, host: str, port: int, timeout: float | None) -> socket.socket:
+    """Open a TCP tunnel to `(host, port)` through an HTTP CONNECT proxy (DOKIMASIA_IMAP_PROXY)."""
+    from urllib.parse import unquote, urlsplit
+
+    parsed = urlsplit(proxy_url.strip())
+    if parsed.scheme.lower() not in ("http", ""):
+        raise OSError("DOKIMASIA_IMAP_PROXY must use http:// scheme")
+    proxy_host = parsed.hostname
+    proxy_port = parsed.port or 3128
+    if not proxy_host:
+        raise OSError("invalid DOKIMASIA_IMAP_PROXY host")
+
+    eff_timeout = 30.0 if timeout is None else float(timeout)
+    sock = socket.create_connection((proxy_host, int(proxy_port)), timeout=eff_timeout)
+    try:
+        authority = f"[{host}]:{int(port)}" if ":" in host else f"{host}:{int(port)}"
+        lines = [
+            f"CONNECT {authority} HTTP/1.1",
+            f"Host: {authority}",
+            "Proxy-Connection: Keep-Alive",
+        ]
+        if parsed.username is not None or parsed.password is not None:
+            user = unquote(parsed.username or "")
+            pw = unquote(parsed.password or "")
+            token = base64.b64encode(f"{user}:{pw}".encode("utf-8")).decode("ascii")
+            lines.append(f"Proxy-Authorization: Basic {token}")
+        sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("ascii"))
+        buf = bytearray()
+        while b"\r\n\r\n" not in buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise OSError("IMAP egress proxy closed connection during CONNECT")
+            buf.extend(chunk)
+            if len(buf) > 32768:
+                raise OSError("IMAP egress proxy response headers too large")
+        status_line = buf.split(b"\r\n", 1)[0].decode("latin-1", errors="replace")
+        parts = status_line.split(" ", 2)
+        if len(parts) < 2 or parts[1] != "200":
+            code = parts[1] if len(parts) >= 2 else "malformed"
+            raise OSError(f"IMAP egress proxy rejected CONNECT ({code})")
+        if timeout is not None:
+            sock.settimeout(timeout)
+        return sock
+    except BaseException:
+        sock.close()
+        raise
+
+
 class DualStackIMAP4SSL(imaplib.IMAP4_SSL):
-    """Prefer IPv6 where configured; fall back to IPv4 on TCP failure only."""
+    """Prefer IPv6 where configured; fall back to IPv4 on TCP failure only.
+
+    When `DOKIMASIA_IMAP_PROXY` is set, tunnels raw TCP via HTTP `CONNECT` through
+    the constrained egress proxy and terminates TLS end-to-end with the IMAP server.
+    """
 
     def _create_socket(self, timeout):
+        import os
+
         if timeout == 0:
             raise ValueError('Non-blocking socket (timeout=0) is not supported')
         sys.audit('imaplib.open', self, self.host, self.port)
+
+        proxy_url = os.environ.get('DOKIMASIA_IMAP_PROXY', '').strip()
+        if proxy_url:
+            sock = _open_imap_via_connect_proxy(proxy_url, self.host, self.port, timeout)
+            try:
+                return self.ssl_context.wrap_socket(sock, server_hostname=self.host)
+            except BaseException:
+                sock.close()
+                raise
+
         last_error = None
         addresses = socket.getaddrinfo(self.host, self.port, socket.AF_UNSPEC,
                                        socket.SOCK_STREAM, 0, socket.AI_ADDRCONFIG)
