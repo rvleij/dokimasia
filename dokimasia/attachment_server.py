@@ -8,7 +8,6 @@ import struct
 import threading
 import time
 from .attachment_channel import (
-    ALLOWED_KINDS,
     DEADLINE,
     MAX_DIAGNOSTICS,
     MAX_HEADER_EXTRA,
@@ -22,7 +21,7 @@ from .attachment_channel import (
 )
 from .attachment_text import TIMEOUT, extract_sandboxed
 
-_ALLOWED_KIND_BYTES = frozenset(k.encode('ascii') for k in ALLOWED_KINDS)
+_ALLOWED_KIND_BYTES = frozenset((b'pdf', b'docx', b'xlsx', b'pptx', b'png', b'jpeg', b'svg', b'ics'))
 MAX_WORK_SLOTS = 3
 MAX_PER_MAILBOX_INFLIGHT = 2
 MAX_ACCEPT_SLOTS = 8
