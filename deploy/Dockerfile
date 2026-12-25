@@ -26,7 +26,7 @@ RUN python -m pip wheel --no-cache-dir --no-deps --require-hashes --no-binary ps
 FROM python:3.14.10-slim-trixie@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604 AS base
 
 ARG MIN_UPGRADE_FROM="2026.12.19.1"
-ARG STEPPING_STONE_TAG="2026.12.19.1"
+ARG STEPPING_STONE_TAG="2026.12.19.2"
 
 LABEL org.dokimasia.requires_compose_schema="2" \
       org.dokimasia.compose_schema="2" \
