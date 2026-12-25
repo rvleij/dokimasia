@@ -461,7 +461,10 @@ def cmd_proof(*, cwd: Path = ROOT) -> int:
 
     env = _deploy_env()
     ver = _run([sys.executable, "scripts/dokimasia-deploy.py", "verify"], cwd=cwd, capture=True, check=False, env=env)
-    integ_raw = _run(["docker", "exec", "dokimasia-ops", "python3", "-m", "dokimasia.integrity", "check"], capture=True, check=False)
+    integ_raw = _run(
+        [sys.executable, "-m", "dokimasia.integrity", "check", "--dry-run", "--root", str(cwd)],
+        cwd=cwd, capture=True, check=False, env=env,
+    )
     integ = json.loads(integ_raw.stdout) if integ_raw.stdout.strip().startswith("{") else {"verdict": "error", "units": {}}
     units = {k: v.get("state") for k, v in sorted((integ.get("units") or {}).items())}
 

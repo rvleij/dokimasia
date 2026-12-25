@@ -168,9 +168,11 @@ def create_backup(
     target_sha: str = "manual",
     retain: int = 5,
     pg_dump_bin: str = "pg_dump",
-    timeout_s: int = 300,
+    timeout_s: int = 1200,
 ) -> dict:
     """Run an isolated custom-format `pg_dump`, write `.sha256` & `.meta.json`, verify, and prune."""
+    if isinstance(timeout_s, bool) or not isinstance(timeout_s, int) or timeout_s < 60:
+        raise BackupError("invalid backup timeout")
     if backup_dir.is_symlink():
         raise BackupError("backup directory must not be a symbolic link")
     backup_dir.mkdir(parents=True, exist_ok=True)
@@ -416,6 +418,7 @@ def main(argv: list[str] | None = None) -> int:
     p_create.add_argument("--to-version", default="next")
     p_create.add_argument("--target-sha", default="manual")
     p_create.add_argument("--retain", type=int, default=5)
+    p_create.add_argument("--timeout", type=int, default=1200)
 
     p_verify = sub.add_parser("verify", help="Verify backup PGDMP header and sha256 sidecar")
     p_verify.add_argument("dump_path", type=Path)
@@ -436,6 +439,7 @@ def main(argv: list[str] | None = None) -> int:
                 to_version=args.to_version,
                 target_sha=args.target_sha,
                 retain=args.retain,
+                timeout_s=args.timeout,
             )
         elif args.cmd == "verify":
             res = verify_backup(args.dump_path)

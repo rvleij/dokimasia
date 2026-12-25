@@ -21,6 +21,28 @@ SERVICES = {unit: spec['service'] for unit, spec in UNITS.items()} | {EXTRACTOR:
 DAEMONS = {unit: spec['service'] for unit, spec in UNITS.items() if unit.startswith('daemon-')}
 TAG = re.compile(r'dokimasia:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}\Z')
 COMMIT = re.compile(r'(?:[0-9a-f]{40}|[0-9a-f]{64})\Z')
+INFRA_SERVICES = ('egress-proxy', 'migrate', 'admin')
+INFRA_CONTAINERS = {
+    'egress-proxy': 'dokimasia-egress-proxy',
+    'admin': 'dokimasia-admin',
+}
+_ADMIN_FORBIDDEN_ENV = frozenset({
+    'PGPASSWORD', 'POSTGRES_PASSWORD', 'DOKIMASIA_DSN', 'DOKIMASIA_PG_DSN',
+    'DOKIMASIA_WORKER_PGPASSWORD', 'DOKIMASIA_WORKER_DSN',
+    'DOKIMASIA_OPS_PGPASSWORD', 'DOKIMASIA_OPS_DSN',
+    'DOKIMASIA_MONITOR_PGPASSWORD', 'DOKIMASIA_MONITOR_DSN',
+    'DOKIMASIA_CARDS_PGPASSWORD', 'DOKIMASIA_CARDS_DSN',
+    'DOKIMASIA_BACKUP_PGPASSWORD', 'DOKIMASIA_BACKUP_DSN',
+    'DOKIMASIA_RECOVERY_PGPASSWORD', 'DOKIMASIA_RECOVERY_DSN',
+    'DOKIMASIA_CARD_SECRET', 'DOKIMASIA_CARD_SECRET_PREV',
+    'DOKIMASIA_PORTAL_SESSION_SECRET', 'DOKIMASIA_PORTAL_SESSION_SECRET_PREV',
+    'OPENAI_API_KEY', 'OLLAMA_API_KEY', 'ANTHROPIC_API_KEY',
+    'DEEPINFRA_API_KEY', 'VIRUSTOTAL_API_KEY',
+    'DOKIMASIA_EGRESS_TOKEN_WORKER', 'DOKIMASIA_EGRESS_TOKEN_OPS',
+    'DOKIMASIA_EGRESS_TOKEN_WATCHDOG', 'DOKIMASIA_EGRESS_FETCH_TOKEN',
+    'DOKIMASIA_MATRIX_ACCESS_TOKEN', 'DOKIMASIA_TELEGRAM_BOT_TOKEN',
+})
+_ADMIN_FORBIDDEN_PREFIXES = ('DOKIMASIA_IMAP_PW_', 'DOKIMASIA_PORTAL_PW_', 'DOKIMASIA_MB_')
 
 
 def active_units() -> dict[str, dict]:
@@ -54,6 +76,32 @@ def validate_attested_services(services: dict) -> None:
     if missing:
         raise ValueError('incomplete attested Compose layout, missing services: ' + ', '.join(sorted(missing)))
     require_host_schema((services['migrate'].get('environment') or {}).get('DOKIMASIA_COMPOSE_SCHEMA'))
+    if 'admin' in services:
+        admin_spec = services['admin'] or {}
+        if admin_spec.get('ports'):
+            raise ValueError('admin service must not publish ports')
+        admin_env = admin_spec.get('environment')
+        if admin_env is None:
+            env_pairs: list[tuple[str, str]] = []
+        elif isinstance(admin_env, dict):
+            env_pairs = [(str(k), '' if v is None else str(v)) for k, v in admin_env.items()]
+        elif isinstance(admin_env, list):
+            env_pairs = []
+            for entry in admin_env:
+                if not isinstance(entry, str):
+                    raise ValueError('admin service environment entries must be strings')
+                if '=' not in entry:
+                    continue
+                k, _, v = entry.partition('=')
+                env_pairs.append((k.strip(), v))
+        else:
+            raise ValueError('admin service environment must be a mapping or list')
+        forbidden = [
+            k for k, v in env_pairs
+            if v != '' and (k in _ADMIN_FORBIDDEN_ENV or k.startswith(_ADMIN_FORBIDDEN_PREFIXES))
+        ]
+        if forbidden:
+            raise ValueError('admin service receives forbidden secret environment keys')
 
 
 def active_daemons() -> dict[str, str]:
@@ -193,13 +241,23 @@ def compose(*extra, overlay=True):
             *extra, '--project-name', 'dokimasia')
 
 
-def observe():
-    """Missing units stay visible while other units remain inspectable."""
+def _inspect_project_containers() -> dict[str, dict]:
     ids = set(command('docker', 'ps', '-aq', '--no-trunc', '--filter',
                       'label=com.docker.compose.project=dokimasia').splitlines())
     actual = json.loads(command('docker', 'inspect', *sorted(ids))) if ids else []
-    by_name = {item['Name'].lstrip('/'): item for item in actual}
+    return {item['Name'].lstrip('/'): item for item in actual}
+
+
+def observe():
+    """Missing units stay visible while other units remain inspectable."""
+    by_name = _inspect_project_containers()
     return {unit: by_name.get(name) for unit, name in active_names().items()}
+
+
+def observe_infra() -> dict[str, dict | None]:
+    """Observe optional attested infra sidecars (`egress-proxy`, `admin`)."""
+    by_name = _inspect_project_containers()
+    return {unit: by_name.get(name) for unit, name in INFRA_CONTAINERS.items()}
 
 
 def identity(item):
@@ -252,10 +310,20 @@ def read_record():
             or any(unit != EXTRACTOR and v['image_id'] != record['image_id']
                    for unit, v in record['units'].items())):
         raise ValueError('invalid deployed.json')
+    if 'infra_units' in record:
+        infra = record['infra_units']
+        if (not isinstance(infra, dict)
+                or not set(infra).issubset(INFRA_CONTAINERS)
+                or any(not isinstance(v, dict)
+                       or v.get('image_id') != record['image_id']
+                       or not v.get('container_id')
+                       or not v.get('started')
+                       for v in infra.values())):
+            raise ValueError('invalid deployed.json')
     return record
 
 
-def differences(record, actual, *, supervisor=False, skip_mounted_exec=()):
+def differences(record, actual, *, supervisor=False, skip_mounted_exec=(), infra_actual=None):
     failures = []
     skip_set = set(skip_mounted_exec)
     daemons = active_daemons()
@@ -297,6 +365,28 @@ def differences(record, actual, *, supervisor=False, skip_mounted_exec=()):
                     failures.append({'unit': unit, 'reason': 'instance_config_drift'})
             except (OSError, ValueError, KeyError, subprocess.SubprocessError):
                 failures.append({'unit': unit, 'reason': 'unsafe_instance_config'})
+    if record.get('infra_units') and infra_actual is not None:
+        for unit, expected_unit in record['infra_units'].items():
+            item = infra_actual.get(unit)
+            if not item:
+                failures.append({'unit': unit, 'reason': 'missing_unit'})
+                continue
+            ident = identity(item)
+            unit_ok = healthy(item) or (supervisor and unit == 'admin'
+                                        and item['State']['Running'] and not item['RestartCount'])
+            clean_reboot = (
+                ident['container_id'] == expected_unit['container_id']
+                and ident['image_id'] == expected_unit['image_id']
+                and item['State']['Running'] and not item['RestartCount'] and unit_ok
+            )
+            for key, value in ident.items():
+                expected = expected_unit[key]
+                if expected != value:
+                    if key == 'started' and clean_reboot:
+                        continue
+                    failures.append({'unit': unit, 'reason': key + '_drift', 'expected': expected, 'actual': value})
+            if not unit_ok:
+                failures.append({'unit': unit, 'reason': 'not_healthy'})
     if expected_inst:
         try:
             if instance_config_proof() != expected_inst:

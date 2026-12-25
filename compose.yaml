@@ -80,7 +80,7 @@ services:
       PGDATABASE: ${PGDATABASE:-dokimasia}
       PGUSER: ${PGUSER:-dokimasia}
       DOKIMASIA_COMPOSE_SCHEMA: "2"
-      DOKIMASIA_MIGRATE_COMMIT: ${DOKIMASIA_IMAGE_TAG:-v2026.12.21}
+      DOKIMASIA_MIGRATE_COMMIT: ${DOKIMASIA_IMAGE_TAG:-v2026.12.21.1}
     entrypoint: ["python", "-m", "dokimasia.migrate"]
     networks:
       - db_worker_net

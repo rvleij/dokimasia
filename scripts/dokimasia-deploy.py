@@ -140,6 +140,15 @@ def poll(item, *, latest=False):
     return None
 
 
+def _service_name(unit):
+    services = d.active_services()
+    if unit in services:
+        return services[unit]
+    if unit in d.INFRA_CONTAINERS:
+        return unit
+    raise KeyError(unit)
+
+
 def up(images, *, restoring=False, force_recreate=False):
     # /integrity follows Docker's Compose config_files label. Normal cutovers
     # must reference the actual declarations, not an unlinked temporary file.
@@ -150,18 +159,29 @@ def up(images, *, restoring=False, force_recreate=False):
         # Restoration after pre-existing drift can require a mixed image set.
         # Keep this non-secret declaration for /integrity as long as it is in use.
         override = d.RUN / ('deploy-restore-' + str(time.time_ns()) + '.json')
-        atomic_json(override, {'services': {d.active_services()[u]: {'image': i} for u, i in images.items()}})
+        atomic_json(override, {'services': {_service_name(u): {'image': i} for u, i in images.items()}})
         args = d.compose('-f', str(override))
     else:
         raise ValueError('Compose image tags no longer resolve to the attested IDs')
     cmd = [*args, 'up', '-d', '--no-deps', '--pull', 'never']
     if force_recreate:
         cmd.append('--force-recreate')
-    d.command(*cmd, *(d.active_services()[u] for u in images), timeout=3200)
+    d.command(*cmd, *(_service_name(u) for u in images), timeout=3200)
+
+
+def _declared_service_images(raw: bytes) -> dict[str, list[str]]:
+    found: dict[str, list[str]] = {}
+    unit = None
+    for line in raw.decode().splitlines():
+        if match := re.fullmatch(r'  ([\w-]+):\s*', line):
+            unit = match[1]
+        elif unit and line.startswith('    image: '):
+            found.setdefault(unit, []).append(line.split('image:', 1)[1].strip())
+    return found
 
 
 def patched_compose(raw, current, tag):
-    # Only the eight known declarations can be updated. Refuse structural
+    # Only the known declarations can be updated. Refuse structural
     # changes when the simple edit no longer describes the file.
     lines = raw.decode().splitlines(keepends=True)
     unit = None
@@ -179,26 +199,62 @@ def patched_compose(raw, current, tag):
     return ''.join(lines).encode()
 
 
-def patch_application_images(base, overlay, current, tag):
+def patch_application_images(base, overlay, current, tag, *, infra=None):
     """Update one complete set of literal fleet declarations, preserving the public base.
 
     Older operator layouts own all app tags in their base. A managed overlay on
     top of the public runner must own the complete attested fleet instead.
     Refuse partial ownership before writing either declaration.
     """
-    unit = None
-    for line in overlay.decode().splitlines():
-        if match := re.fullmatch(r'  ([\w-]+):\s*', line):
-            unit = match[1]
-        if unit in current and line.startswith('    image: '):
-            return base, patched_compose(overlay, current, tag)
-    return patched_compose(base, current, tag), overlay
+    overlay_decls = _declared_service_images(overlay)
+    base_decls = _declared_service_images(base)
+    target_is_overlay = any(svc in overlay_decls for svc in current)
+    target_decls = overlay_decls if target_is_overlay else base_decls
+    other_decls = base_decls if target_is_overlay else overlay_decls
+
+    targets = dict(current)
+    other_targets: dict[str, str] = {}
+    for svc, expected_img in (infra or {}).items():
+        if svc in target_decls:
+            vals = target_decls[svc]
+            if all('${' in v for v in vals):
+                continue
+            targets[svc] = expected_img
+        elif target_is_overlay:
+            other_vals = other_decls.get(svc) or []
+            if other_vals and not all('${' in v for v in other_vals):
+                raise ValueError('incomplete Compose application image declarations: ' + svc)
+        else:
+            other_vals = other_decls.get(svc) or []
+            if other_vals and not all('${' in v for v in other_vals):
+                other_targets[svc] = expected_img
+
+    if target_is_overlay:
+        return base, patched_compose(overlay, targets, tag)
+    new_base = patched_compose(base, targets, tag)
+    new_overlay = patched_compose(overlay, other_targets, tag) if other_targets else overlay
+    return new_base, new_overlay
 
 
 def compose_images():
     services = json.loads(d.command(*d.compose(), 'config', '--format', 'json'))['services']
     d.validate_attested_services(services)
-    return {u: services[s]['image'] for u, s in d.active_services().items()}
+    out = {u: services[s]['image'] for u, s in d.active_services().items()}
+    for svc in d.INFRA_SERVICES:
+        if svc in services and services[svc].get('image'):
+            out[svc] = services[svc]['image']
+    return out
+
+
+def wait_for_infra_unit(unit, expected_image_id, *, timeout_s=180):
+    deadline = time.monotonic() + timeout_s
+    while True:
+        item = d.observe_infra().get(unit)
+        if item and d.healthy(item) and item['Image'] == expected_image_id:
+            return item
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f'{unit} did not become healthy on attested image')
+        time.sleep(2)
 
 
 def wait_for_daemons(images):
@@ -724,6 +780,8 @@ def deploy(tag, *, network_compose=None, rename_daemons=False, extractor_tag=Non
     ipv6 = network_delta(original, staged) if network_compose else None
     compose = compose_images()
     current_ext_tag = compose.pop(d.EXTRACTOR)
+    infra_compose = {svc: compose.pop(svc) for svc in d.INFRA_SERVICES if svc in compose}
+    infra_runtime = tuple(u for u in ('egress-proxy', 'admin') if u in infra_compose)
     if extractor_tag is not None:
         ext_built = image(extractor_tag)
         expected_ext_sha = extractor_source_sha_at(commit)
@@ -736,10 +794,12 @@ def deploy(tag, *, network_compose=None, rename_daemons=False, extractor_tag=Non
     images = dict.fromkeys(compose, built['Id']) | {d.EXTRACTOR: ext_image}
     candidate, ext_candidate = patch_application_images(
         staged, ext_candidate, {d.active_services()[u]: v for u, v in compose.items()}, tag,
+        infra=infra_compose,
     )
     existing = (d.CONFIG / 'deployed.json').exists()
     record = d.read_record() if existing else None
     actual = d.observe()
+    infra_actual = d.observe_infra() if infra_runtime else {}
     retiring = {}
     if rename_daemons:
         if network_compose or not record or record['image_id'] == built['Id']:
@@ -748,15 +808,23 @@ def deploy(tag, *, network_compose=None, rename_daemons=False, extractor_tag=Non
     if any(item is None for item in actual.values()):
         raise ValueError('missing unit: cannot snapshot a restorable deployment')
     if network_compose:
-        if not record or d.differences(record, actual, supervisor=True):
+        if not record or d.differences(record, actual, supervisor=True, infra_actual=infra_actual):
             raise ValueError('network migration requires an intact prior deployment record and runtime')
         pg = d.command(*d.compose(), 'ps', '--format', 'json', 'postgres').splitlines()
         if len(pg) != 1 or json.loads(pg[0]).get('Health') != 'healthy':
             raise ValueError('network migration requires healthy PostgreSQL')
         bridge_preflight(ipv6)
     previous = {u: v['Image'] for u, v in actual.items()}
+    previous_infra = {u: infra_actual[u]['Image'] for u in infra_runtime if infra_actual.get(u)}
+    infra_current = all(
+        infra_actual.get(u) and d.healthy(infra_actual[u]) and infra_actual[u]['Image'] == built['Id']
+        for u in infra_runtime
+    )
     if (not network_compose and extractor_tag is None and record
-            and record['image_id'] == built['Id'] and not d.differences(record, actual)):
+            and candidate == original and ext_candidate == ext_original
+            and record['image_id'] == built['Id']
+            and not d.differences(record, actual, infra_actual=infra_actual)
+            and infra_current):
         print(json.dumps({'noop': True, 'image_id': built['Id']}))
         return
     # The deploy command cannot silently remove a safety rollback or put a
@@ -784,6 +852,22 @@ def deploy(tag, *, network_compose=None, rename_daemons=False, extractor_tag=Non
     targets = set(images) - {d.EXTRACTOR}
     if previous[d.EXTRACTOR] != ext_image or not d.healthy(actual[d.EXTRACTOR]):
         targets.add(d.EXTRACTOR)
+    egress_needs_up = (
+        'egress-proxy' in infra_runtime
+        and (
+            previous_infra.get('egress-proxy') != built['Id']
+            or not d.healthy(infra_actual.get('egress-proxy'))
+            or candidate != original
+        )
+    )
+    admin_needs_up = (
+        'admin' in infra_runtime
+        and (
+            previous_infra.get('admin') != built['Id']
+            or not d.healthy(infra_actual.get('admin'))
+            or candidate != original
+        )
+    )
     prior_record = record or baseline
     v3_cutover = False
     if REVIEW_V3_MIGRATION in bundle['components']['daemon'].get('files', {}):
@@ -808,19 +892,37 @@ def deploy(tag, *, network_compose=None, rename_daemons=False, extractor_tag=Non
             network_down()
             d.command(*d.compose(), 'up', '-d', '--pull', 'never', timeout=3300)
             bridge_postconditions(ipv6)
+            for u in infra_runtime:
+                wait_for_infra_unit(u, built['Id'])
         elif (previous != images or candidate != original or ext_candidate != ext_original
-              or retiring or not proof(actual, images)):
+              or retiring or egress_needs_up or admin_needs_up or not proof(actual, images)):
             attempted = True
-            if v3_cutover:
-                # The first daemon applies 012 and fences out v2 writes. Do
-                # not expose the v3 portal until every daemon can read v3.
-                up({u: i for u, i in images.items() if u in targets and u != 'cards'})
-                wait_for_daemons(images)
-                up({'cards': images['cards']})
-            else:
-                up({u: i for u, i in images.items() if u in targets})
+            if egress_needs_up:
+                up({'egress-proxy': built['Id']})
+                wait_for_infra_unit('egress-proxy', built['Id'])
+            if (previous != images or candidate != original or ext_candidate != ext_original
+                    or retiring or not proof(actual, images)):
+                if v3_cutover:
+                    # The first daemon applies 012 and fences out v2 writes. Do
+                    # not expose the v3 portal until every daemon can read v3.
+                    up({u: i for u, i in images.items() if u in targets and u != 'cards'})
+                    wait_for_daemons(images)
+                    up({'cards': images['cards']})
+                else:
+                    up({u: i for u, i in images.items() if u in targets})
         new, polls = observed_record(tag, commit, images, wait=True,
                                      origin='deploy' if existing or baseline else 'migration: verified live deployment')
+        if not network_compose and admin_needs_up:
+            attempted = True
+            up({'admin': built['Id']})
+            wait_for_infra_unit('admin', built['Id'])
+        if infra_runtime:
+            final_infra = d.observe_infra()
+            for u in infra_runtime:
+                item = final_infra.get(u)
+                if not item or not d.healthy(item) or item['Image'] != built['Id']:
+                    raise RuntimeError(f'{u} did not converge on attested image')
+            new['infra_units'] = {u: d.identity(final_infra[u]) for u in sorted(infra_runtime)}
         if retiring:
             if any(polls[u]['last_uid'] < previous_polls[u]['last_uid'] for u in retiring):
                 raise ValueError('move cursor went backwards during daemon rename')
@@ -876,11 +978,23 @@ def deploy(tag, *, network_compose=None, rename_daemons=False, extractor_tag=Non
             ext_path.write_bytes(ext_original)
         if attempted:
             try:
+                if egress_needs_up and 'egress-proxy' in previous_infra:
+                    up({'egress-proxy': previous_infra['egress-proxy']}, restoring=True)
+                    wait_for_infra_unit('egress-proxy', previous_infra['egress-proxy'])
                 up({u: i for u, i in previous.items() if u in targets}, restoring=True)
+                if admin_needs_up and 'admin' in previous_infra:
+                    up({'admin': previous_infra['admin']}, restoring=True)
+                    wait_for_infra_unit('admin', previous_infra['admin'])
                 restored = d.observe()
                 if any(not restored[u] or restored[u]['Image'] != i
                        or not restored[u]['State']['Running'] for u, i in previous.items()):
                     raise RuntimeError('previous running images did not converge')
+                if infra_runtime:
+                    restored_infra = d.observe_infra()
+                    for u, prev_img in previous_infra.items():
+                        item = restored_infra.get(u)
+                        if not item or item['Image'] != prev_img or not item['State']['Running']:
+                            raise RuntimeError(f'previous {u} image did not converge')
             except Exception as exc:
                 raise RuntimeError('cutover failed; previous runtime could not be restored; run verify') from exc
             raise RuntimeError('cutover failed; previous running images restored, no deployment recorded; run verify') from failure
@@ -941,7 +1055,10 @@ def apply_config(*, restart_daemons=False, restart_all=False, dry_run=False):
     host_configs = {u: d.config_proof(u, actual[u]) for u in d.active_daemons()}
     configs_changed = sorted(u for u in d.active_daemons() if host_configs[u] != record['configs'][u])
 
-    diffs = d.differences(record, actual, skip_mounted_exec=tuple(d.active_daemons()))
+    diffs = d.differences(
+        record, actual, skip_mounted_exec=tuple(d.active_daemons()),
+        infra_actual=d.observe_infra() if record.get('infra_units') else None,
+    )
     allowed_drift = {'toml_drift', 'instance_config_drift', 'not_healthy', 'started_drift'}
     unexpected = [f for f in diffs if f['reason'] not in allowed_drift]
     if unexpected:
@@ -1006,6 +1123,8 @@ def apply_config(*, restart_daemons=False, restart_all=False, dry_run=False):
                 raise ValueError('mounted instance.toml bytes differ after apply-config: ' + u)
     if record.get('previous_image_id'):
         new['previous_image_id'] = record['previous_image_id']
+    if record.get('infra_units'):
+        new['infra_units'] = dict(record['infra_units'])
     publish(new)
     result = {
         'applied': True,
@@ -1095,7 +1214,18 @@ def main():
 
             record = d.read_record()
             actual = d.observe()
-            failures = d.differences(record, actual)
+            infra_actual = d.observe_infra()
+            failures = d.differences(record, actual, infra_actual=infra_actual)
+            if not record.get('infra_units'):
+                for u in d.INFRA_CONTAINERS:
+                    item = infra_actual.get(u)
+                    if item and item.get('State', {}).get('Running') and item.get('Image') != record['image_id']:
+                        failures.append({
+                            'unit': u,
+                            'reason': 'image_id_drift',
+                            'expected': record['image_id'],
+                            'actual': item.get('Image'),
+                        })
             if not failures:
                 failures.extend(verify_migrations_in_ops(record, actual))
             print(json.dumps({'failures': failures}, sort_keys=True))

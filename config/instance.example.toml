@@ -113,6 +113,7 @@ packs = ["global"]            # Add "nl" or "de" for regional banks/government/t
 # git_remote_url = ""                  # Optional HTTPS clone URL override for attested mode
 # backup_before_migration = true
 # backup_retain = 5
+# backup_timeout_seconds = 1200        # 300..7200s; raise for large databases
 # settle_seconds = 120
 
 # ---------------------------------------------------------------------------
