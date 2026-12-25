@@ -149,7 +149,7 @@ def run_install(root, image, mask, ref):
             nodes = {item["Config"]["Labels"]["com.docker.compose.service"]: item for item in containers}
             if nodes["postgres"]["RestartCount"]:
                 raise RuntimeError("postgres restarted during initialization")
-            if any(nodes[name]["Image"] != image_id for name in ("migrate", "ops", "dokimasia", "portal")):
+            if any(nodes[name]["Image"] != image_id for name in ("migrate", "egress-proxy", "ops", "dokimasia", "portal")):
                 raise RuntimeError("unexpected runtime image")
             migrate = nodes["migrate"]["State"]
             if migrate["Status"] != "exited" or migrate["ExitCode"] != 0:
@@ -163,7 +163,7 @@ def run_install(root, image, mask, ref):
             worker_jobs = json.loads(compose("exec", "-T", "dokimasia", "python", "-c",
                                      "import json,pathlib; p=pathlib.Path('/state/worker-scheduler.json'); "
                                      "print(json.dumps(json.loads(p.read_text())['jobs'] if p.exists() else {}))"))
-            health = {n: nodes[n]["State"]["Health"]["Status"] for n in ("postgres", "dokimasia", "ops", "portal")}
+            health = {n: nodes[n]["State"]["Health"]["Status"] for n in ("postgres", "egress-proxy", "dokimasia", "ops", "portal")}
             if (jobs_complete(ops_jobs, started, OPS_JOBS)
                     and jobs_complete(worker_jobs, started, WORKER_JOBS)
                     and all(v == "healthy" for v in health.values())):

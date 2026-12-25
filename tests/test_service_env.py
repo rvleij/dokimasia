@@ -178,12 +178,15 @@ class ServiceEnvironmentTests(unittest.TestCase):
             self.assertEqual(portal["environment"]["DOKIMASIA_PORTAL_PW_ADMIN"] == "dedicated-marker", dedicated)
             self.assertNotIn("PGPASSWORD", portal["environment"])
             self.assertEqual(services["attachment-extractor"]["environment"], {"DOKIMASIA_OCR_LANGS": "eng+nld"})
-            for role in ("postgres", "migrate", "ops", "dokimasia", "attachment-extractor"):
+            for role in ("postgres", "migrate", "egress-proxy", "ops", "dokimasia", "attachment-extractor"):
                 self.assertFalse(services[role].get("ports"))
             expected_nets = {
                 "portal": {"db_portal_net", "status_net", "portal_ingress"},
-                "ops": {"db_worker_net", "worker_egress"},
-                "dokimasia": {"db_worker_net", "worker_egress"},
+                "ops": {"db_worker_net", "egress_net"},
+                "dokimasia": {"db_worker_net", "egress_net"},
+                "watchdog": {"db_worker_net", "egress_net"},
+                "admin": {"egress_net"},
+                "egress-proxy": {"egress_net", "worker_egress"},
             }
             for role in ("portal", "ops", "dokimasia"):
                 mounts = {m["target"]: m for m in services[role]["volumes"]}
@@ -194,6 +197,8 @@ class ServiceEnvironmentTests(unittest.TestCase):
                 else:
                     self.assertTrue(mounts["/config/mailboxes"]["read_only"])
                 self.assertNotIn("/var/run/docker.sock", mounts)
+                self.assertEqual(set(services[role]["networks"]), expected_nets[role])
+            for role in ("watchdog", "admin", "egress-proxy"):
                 self.assertEqual(set(services[role]["networks"]), expected_nets[role])
             for target in ("/state", "/state-ops", "/state-watchdog"):
                 self.assertTrue(next(m for m in portal["volumes"] if m["target"] == target)["read_only"])

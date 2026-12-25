@@ -1,0 +1,10 @@
+# Compose resolves these names from the project environment. Never put values here.
+# egress-proxy holds ONLY per-role proxy auth nonces and upstream proxy settings —
+# ZERO IMAP, LLM, DB, portal, or notification secrets.
+DOKIMASIA_EGRESS_DNS_PORT
+DOKIMASIA_EGRESS_REQUIRE_AUTH
+DOKIMASIA_EGRESS_TOKEN_ADMIN
+DOKIMASIA_EGRESS_TOKEN_OPS
+DOKIMASIA_EGRESS_TOKEN_WATCHDOG
+DOKIMASIA_EGRESS_TOKEN_WORKER
+DOKIMASIA_UPSTREAM_PROXY

@@ -27,6 +27,7 @@ import http.client
 import ipaddress
 import json
 import logging
+import os
 import re
 import socket
 import ssl
@@ -798,6 +799,75 @@ def _decode_page_bytes(raw: bytes, content_type_header: str) -> str:
     return raw.decode(charset, errors="replace")
 
 
+def _fetch_via_egress_broker(
+    broker_url: str,
+    *,
+    url: str,
+    expected_domain: str,
+    timeout_s: float,
+    mailbox: str = "",
+) -> dict[str, Any]:
+    """Delegate canonical sender-website HTTPS GET to egress-proxy Path B broker."""
+    import base64 as _base64
+    from urllib.request import ProxyHandler
+
+    token = os.environ.get("DOKIMASIA_EGRESS_FETCH_TOKEN", "").strip()
+    body = json.dumps({
+        "purpose": "sender_website",
+        "url": url,
+        "expected_domain": expected_domain,
+        "mailbox": mailbox,
+    }).encode("utf-8")
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    if token:
+        headers["X-Dokimasia-Egress-Token"] = token
+    req = Request(broker_url, data=body, headers=headers, method="POST")
+    opener = build_opener(ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout_s) as resp:
+            data = json.loads(resp.read(MAX_PAGE_BYTES * 2).decode("utf-8", errors="replace"))
+    except TimeoutError:
+        return {"ok": False, "reason": "timeout", "url": url}
+    except Exception:
+        return {"ok": False, "reason": "fetch_error", "url": url}
+
+    if not isinstance(data, dict) or not data.get("ok"):
+        return {
+            "ok": False,
+            "reason": str((data or {}).get("reason") or "fetch_error"),
+            "url": str((data or {}).get("url") or url),
+        }
+    status_code = int(data.get("status") or 0)
+    canonical_url = str(data.get("url") or url)
+    if status_code != 200:
+        return {"ok": False, "reason": f"http_{status_code}", "url": canonical_url}
+    resp_headers = {str(k).lower(): str(v) for k, v in (data.get("headers") or {}).items()}
+    ctype_full = resp_headers.get("content-type", "")
+    ctype = ctype_full.split(";", 1)[0].strip().lower()
+    if ctype not in ("text/html", "text/plain"):
+        return {"ok": False, "reason": "unsupported_content_type", "url": canonical_url}
+    try:
+        raw_body = _base64.b64decode(str(data.get("body_b64") or ""), validate=True)
+    except Exception:
+        return {"ok": False, "reason": "fetch_error", "url": canonical_url}
+    if len(raw_body) > MAX_PAGE_BYTES:
+        return {"ok": False, "reason": "page_too_large", "url": canonical_url}
+    decoded = _decode_page_bytes(raw_body, ctype_full)
+    if ctype == "text/html":
+        clean_text = _html_to_visible_text(decoded)
+    else:
+        norm_plain = decoded.replace("\u00a0", " ").replace("\u2009", " ").replace("\u202f", " ")
+        lines = [re.sub(r"[ \t]+", " ", line).strip() for line in norm_plain.splitlines()]
+        clean_text = "\n".join(line for line in lines if line)
+    return {
+        "ok": True,
+        "url": canonical_url,
+        "domain": expected_domain,
+        "text": clean_text,
+        "status": 200,
+    }
+
+
 def fetch_canonical_domain_page(
     url: str,
     *,
@@ -816,6 +886,19 @@ def fetch_canonical_domain_page(
     except (TypeError, ValueError):
         eff_timeout = DEFAULT_TIMEOUT_S
     eff_timeout = min(MAX_TIMEOUT_S, max(0.1, eff_timeout if eff_timeout > 0 else DEFAULT_TIMEOUT_S))
+
+    broker_url = os.environ.get("DOKIMASIA_EGRESS_FETCH_URL", "").strip()
+    if broker_url and https_fetch is None and resolver is None:
+        ok_u, u_reason, _h, _p, canon = _validate_canonical_url(str(url or ""), exp_dom)
+        if not ok_u:
+            return {"ok": False, "reason": u_reason, "url": str(url or "")}
+        return _fetch_via_egress_broker(
+            broker_url,
+            url=canon,
+            expected_domain=exp_dom,
+            timeout_s=eff_timeout,
+            mailbox=os.environ.get("DOKIMASIA_MAILBOX_LABEL", ""),
+        )
 
     fetch_fn = https_fetch if https_fetch is not None else _default_https_fetch
     current_url = str(url or "")

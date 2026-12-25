@@ -414,6 +414,21 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 _STRICT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
 
 
+def _http_opener_for_env() -> tuple[urllib.request.OpenerDirector, bool]:
+    """Return `(opener, using_proxy)`. Honors configured HTTPS_PROXY/HTTP_PROXY (egress-proxy)
+    while keeping ProxyHandler({}) + local public-IP DNS verification when running direct."""
+    https_proxy = (os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or "").strip()
+    http_proxy = (os.environ.get("HTTP_PROXY") or os.environ.get("http_proxy") or "").strip()
+    if https_proxy or http_proxy:
+        proxies: dict[str, str] = {}
+        if https_proxy:
+            proxies["https"] = https_proxy
+        if http_proxy:
+            proxies["http"] = http_proxy
+        return urllib.request.build_opener(urllib.request.ProxyHandler(proxies), _NoRedirectHandler()), True
+    return _STRICT_OPENER, False
+
+
 def _default_http_get(
     url: str,
     *,
@@ -422,12 +437,13 @@ def _default_http_get(
     allow_blob_redirects: bool = False,
     timeout: float = DEFAULT_HTTP_TIMEOUT_S,
 ) -> tuple[int, dict[str, str], bytes]:
-    cur_url = validate_registry_url(url, allowed_hosts=allowed_hosts, check_dns=True)
+    opener, using_proxy = _http_opener_for_env()
+    cur_url = validate_registry_url(url, allowed_hosts=allowed_hosts, check_dns=not using_proxy)
     cur_headers = dict(headers or {})
     for hop in range(MAX_BLOB_REDIRECTS + 1):
         req = urllib.request.Request(cur_url, headers=cur_headers, method="GET")
         try:
-            with _STRICT_OPENER.open(req, timeout=timeout) as resp:
+            with opener.open(req, timeout=timeout) as resp:
                 status = int(getattr(resp, "status", None) or resp.getcode())
                 resp_headers = {k.lower(): v for k, v in resp.headers.items()}
                 body = resp.read(MAX_REGISTRY_RESPONSE_BYTES + 1)
@@ -446,7 +462,7 @@ def _default_http_get(
                 if not loc:
                     raise RegistryError(f"registry redirect ({code}) missing Location") from None
                 next_url = urllib.parse.urljoin(cur_url, loc)
-                cur_url = validate_registry_url(next_url, allowed_hosts=None, check_dns=True)
+                cur_url = validate_registry_url(next_url, allowed_hosts=None, check_dns=not using_proxy)
                 # Never forward registry Bearer tokens to third-party CDN redirects.
                 if urllib.parse.urlsplit(cur_url).netloc.lower() != urllib.parse.urlsplit(url).netloc.lower():
                     cur_headers.pop("Authorization", None)

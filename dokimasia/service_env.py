@@ -397,6 +397,293 @@ def build_nonsecret_manifests(config: Path) -> tuple[dict, dict]:
     )
 
 
+_EGRESS_TOKEN_KEYS = {
+    "DOKIMASIA_EGRESS_TOKEN_WORKER",
+    "DOKIMASIA_EGRESS_TOKEN_OPS",
+    "DOKIMASIA_EGRESS_TOKEN_WATCHDOG",
+    "DOKIMASIA_EGRESS_TOKEN_ADMIN",
+}
+_LLM_PROVIDER_DEFAULT_URLS: dict[str, str] = {
+    "openai": "https://api.openai.com/v1",
+    "deepinfra": "https://api.deepinfra.com/v1/openai",
+    "anthropic": "https://api.anthropic.com/v1",
+    "gemini": "https://generativelanguage.googleapis.com/v1beta",
+    "ollama": "http://127.0.0.1:11434/v1",
+}
+_FIXED_PUBLIC_HOSTS: frozenset[str] = frozenset({
+    "api.openai.com",
+    "api.deepinfra.com",
+    "api.anthropic.com",
+    "generativelanguage.googleapis.com",
+    "api.telegram.org",
+    "api.search.brave.com",
+    "api.tavily.com",
+    "www.virustotal.com",
+    "crt.sh",
+    "data.iana.org",
+    "ghcr.io",
+    "pkg-containers.githubusercontent.com",
+    "registry-1.docker.io",
+    "auth.docker.io",
+    "production.cloudflare.docker.com",
+    "api.github.com",
+    "github.com",
+    "raw.githubusercontent.com",
+    "urlhaus.abuse.ch",
+    "openphish.com",
+})
+
+
+def _extract_url_endpoint(raw_url: str) -> tuple[str, int] | None:
+    from urllib.parse import urlsplit
+
+    s = str(raw_url or "").strip()
+    if not s:
+        return None
+    if "://" not in s:
+        s = "https://" + s
+    parsed = urlsplit(s)
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host or any(ch in host for ch in ("\r", "\n", "\x00", " ", "@", "*")):
+        return None
+    port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+    if not (1 <= int(port) <= 65535):
+        return None
+    return host, int(port)
+
+
+def _add_egress_entry(
+    bucket: dict[tuple[str, int], bool],
+    host: str,
+    port: int,
+    *,
+    allow_private: bool | None = None,
+) -> None:
+    norm = str(host or "").strip().lower().rstrip(".")
+    if not norm or not (1 <= int(port) <= 65535):
+        return
+    eff_priv = (norm not in _FIXED_PUBLIC_HOSTS) if allow_private is None else bool(allow_private)
+    key = (norm, int(port))
+    bucket[key] = bool(bucket.get(key, False) or eff_priv)
+
+
+def _load_dotenv_lookup(env_file: Path) -> dict[str, str]:
+    """Read simple KEY=VALUE lines from `.env` without modifying process env or logging secrets."""
+    out: dict[str, str] = {}
+    if not env_file.is_file() or env_file.is_symlink():
+        return out
+    try:
+        for raw_line in env_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip().strip('"').strip("'")
+            if k:
+                out[k] = v
+    except OSError:
+        pass
+    return out
+
+
+def _collect_notify_endpoints(
+    raw_inst: dict,
+    bucket: dict[tuple[str, int], bool],
+    env_lookup: dict[str, str] | None = None,
+) -> None:
+    lookup = env_lookup if env_lookup is not None else dict(os.environ)
+    notify = raw_inst.get("notifications")
+    if isinstance(notify, dict):
+        for key in ("homeserver", "url", "webhook_url", "ntfy_url", "matrix_homeserver"):
+            ep = _extract_url_endpoint(str(notify.get(key) or ""))
+            if ep:
+                _add_egress_entry(bucket, ep[0], ep[1])
+        for sub_name in ("matrix", "ntfy", "webhook", "telegram"):
+            sub = notify.get(sub_name)
+            if not isinstance(sub, dict):
+                continue
+            if sub_name == "telegram" and sub.get("enabled", True) and (sub.get("bot_token_env") or sub.get("chat_id")):
+                _add_egress_entry(bucket, "api.telegram.org", 443, allow_private=False)
+            for field_name in ("homeserver", "url", "base_url", "endpoint"):
+                ep = _extract_url_endpoint(str(sub.get(field_name) or ""))
+                if ep:
+                    _add_egress_entry(bucket, ep[0], ep[1])
+            for env_field in ("homeserver_env", "url_env"):
+                env_name = str(sub.get(env_field) or "").strip()
+                if env_name:
+                    ep = _extract_url_endpoint(lookup.get(env_name, ""))
+                    if ep:
+                        _add_egress_entry(bucket, ep[0], ep[1])
+        backend = str(notify.get("backend") or "").strip().lower()
+        if backend == "telegram":
+            _add_egress_entry(bucket, "api.telegram.org", 443, allow_private=False)
+    env_hs = str(lookup.get("DOKIMASIA_MATRIX_HOMESERVER") or "").strip()
+    if env_hs:
+        ep = _extract_url_endpoint(env_hs)
+        if ep:
+            _add_egress_entry(bucket, ep[0], ep[1])
+
+
+def _collect_llm_endpoints(section: object, bucket: dict[tuple[str, int], bool]) -> None:
+    if not isinstance(section, dict):
+        return
+    base_url = str(section.get("base_url") or section.get("url") or "").strip()
+    if base_url:
+        ep = _extract_url_endpoint(base_url)
+        if ep:
+            _add_egress_entry(bucket, ep[0], ep[1])
+        return
+    provider = str(section.get("provider") or "").strip().lower()
+    default_url = _LLM_PROVIDER_DEFAULT_URLS.get(provider)
+    if default_url:
+        ep = _extract_url_endpoint(default_url)
+        if ep:
+            _add_egress_entry(bucket, ep[0], ep[1])
+
+
+def build_egress_allowlist(config: Path, *, env_map: dict[str, str] | None = None) -> dict:
+    """Derive non-secret per-role egress allowlist from `instance.toml` + `mailboxes/*.toml`."""
+    inst_path = config / "instance.toml"
+    inst = load_instance(inst_path)
+    with inst_path.open("rb") as stream:
+        raw_inst = tomllib.load(stream)
+
+    if env_map is not None:
+        env_lookup = dict(env_map)
+    else:
+        env_lookup = _load_dotenv_lookup(config.parent / ".env")
+        env_lookup.update(os.environ)
+
+    worker_eps: dict[tuple[str, int], bool] = {}
+    ops_eps: dict[tuple[str, int], bool] = {}
+    watchdog_eps: dict[tuple[str, int], bool] = {}
+    admin_eps: dict[tuple[str, int], bool] = {}
+    per_mailbox_eps: dict[str, list[dict[str, object]]] = {}
+
+    # Notifications (shared across worker, ops, watchdog; never admin)
+    for b in (worker_eps, ops_eps, watchdog_eps):
+        _collect_notify_endpoints(raw_inst, b, env_lookup)
+
+    # Fixed worker passive-intel endpoints (strictly public)
+    _add_egress_entry(worker_eps, "crt.sh", 443, allow_private=False)
+    _add_egress_entry(worker_eps, "data.iana.org", 443, allow_private=False)
+
+    # Semantic tactic_memory & relation embeddings default to DeepInfra when enabled
+    features_sec = raw_inst.get("features") if isinstance(raw_inst.get("features"), dict) else {}
+    tactic_memory_enabled = bool(features_sec.get("tactic_memory", True))
+    if tactic_memory_enabled:
+        _add_egress_entry(worker_eps, "api.deepinfra.com", 443, allow_private=False)
+        _add_egress_entry(ops_eps, "api.deepinfra.com", 443, allow_private=False)
+
+    # Web search (worker only)
+    ws = raw_inst.get("web_search")
+    if isinstance(ws, dict):
+        ws_prov = str(ws.get("provider") or "").strip().lower()
+        if ws_prov == "brave":
+            _add_egress_entry(worker_eps, "api.search.brave.com", 443, allow_private=False)
+        elif ws_prov == "tavily":
+            _add_egress_entry(worker_eps, "api.tavily.com", 443, allow_private=False)
+        elif ws.get("base_url"):
+            ep = _extract_url_endpoint(str(ws.get("base_url")))
+            if ep:
+                _add_egress_entry(worker_eps, ep[0], ep[1])
+
+    # Public threat feeds (ops only)
+    pub_intel = raw_inst.get("public_intel")
+    if isinstance(pub_intel, dict) and pub_intel.get("enabled", True):
+        for fixed_feed in ("raw.githubusercontent.com", "urlhaus.abuse.ch", "openphish.com"):
+            _add_egress_entry(ops_eps, fixed_feed, 443, allow_private=False)
+        for feed_key in ("feed_url", "tactics_url", "hosts_url"):
+            ep = _extract_url_endpoint(str(pub_intel.get(feed_key) or ""))
+            if ep:
+                _add_egress_entry(ops_eps, ep[0], ep[1])
+
+    # OCI registries: admin always; ops ONLY when auto_update notify_only is enabled
+    au = raw_inst.get("auto_update")
+    au_enabled = isinstance(au, dict) and bool(au.get("enabled", False))
+    au_mode = str(au.get("mode") or "notify_only").strip().lower() if isinstance(au, dict) else "disabled"
+    oci_hosts = [
+        ("ghcr.io", 443),
+        ("pkg-containers.githubusercontent.com", 443),
+        ("registry-1.docker.io", 443),
+        ("auth.docker.io", 443),
+        ("production.cloudflare.docker.com", 443),
+    ]
+    if isinstance(au, dict) and au.get("registry"):
+        ep = _extract_url_endpoint(str(au.get("registry")))
+        if ep:
+            oci_hosts.append(ep)
+    for h, p in oci_hosts:
+        _add_egress_entry(admin_eps, h, p, allow_private=(h not in _FIXED_PUBLIC_HOSTS))
+        if au_enabled and au_mode == "notify_only":
+            _add_egress_entry(ops_eps, h, p, allow_private=(h not in _FIXED_PUBLIC_HOSTS))
+    _add_egress_entry(admin_eps, "api.github.com", 443, allow_private=False)
+    _add_egress_entry(admin_eps, "github.com", 443, allow_private=False)
+
+    # Per-mailbox IMAP (worker ONLY — NEVER ops!), LLM, investigator_llm, VT, A2A
+    for label, entry in sorted(inst.mailboxes.items()):
+        cfg = _load_mailbox_raw_for_host(config, label, entry.config)
+        mb_bucket: dict[tuple[str, int], bool] = {}
+        _collect_notify_endpoints(raw_inst, mb_bucket, env_lookup)
+        _add_egress_entry(mb_bucket, "crt.sh", 443, allow_private=False)
+        _add_egress_entry(mb_bucket, "data.iana.org", 443, allow_private=False)
+        if tactic_memory_enabled:
+            _add_egress_entry(mb_bucket, "api.deepinfra.com", 443, allow_private=False)
+
+        imap_sec = cfg.get("imap")
+        if isinstance(imap_sec, dict) and imap_sec.get("host"):
+            try:
+                imap_port = int(imap_sec.get("port", 993))
+            except (TypeError, ValueError):
+                imap_port = 993
+            _add_egress_entry(worker_eps, str(imap_sec["host"]), imap_port)
+            _add_egress_entry(mb_bucket, str(imap_sec["host"]), imap_port)
+
+        for llm_key in ("llm", "investigator_llm", "embeddings"):
+            _collect_llm_endpoints(cfg.get(llm_key), worker_eps)
+            _collect_llm_endpoints(cfg.get(llm_key), mb_bucket)
+            if llm_key in ("llm", "embeddings"):
+                _collect_llm_endpoints(cfg.get(llm_key), ops_eps)
+
+        # VirusTotal is enabled via VIRUSTOTAL_API_KEY in .env without requiring a [virustotal] TOML table
+        vt_sec = cfg.get("virustotal")
+        vt_disabled = isinstance(vt_sec, dict) and vt_sec.get("enabled") is False
+        if not vt_disabled:
+            _add_egress_entry(worker_eps, "www.virustotal.com", 443, allow_private=False)
+            _add_egress_entry(mb_bucket, "www.virustotal.com", 443, allow_private=False)
+
+        a2a_sec = cfg.get("a2a")
+        if isinstance(a2a_sec, dict) and a2a_sec.get("enabled"):
+            for peer_url in (a2a_sec.get("peers") or []):
+                ep = _extract_url_endpoint(str(peer_url))
+                if ep:
+                    _add_egress_entry(worker_eps, ep[0], ep[1])
+                    _add_egress_entry(mb_bucket, ep[0], ep[1])
+
+        per_mailbox_eps[label] = [
+            {"host": h, "port": p, "allow_private": priv}
+            for (h, p), priv in sorted(mb_bucket.items())
+        ]
+
+    def _serialize(bucket: dict[tuple[str, int], bool]) -> list[dict[str, object]]:
+        return [
+            {"host": h, "port": p, "allow_private": priv}
+            for (h, p), priv in sorted(bucket.items())
+        ]
+
+    return {
+        "schema_version": 1,
+        "roles": {
+            "worker": _serialize(worker_eps),
+            "ops": _serialize(ops_eps),
+            "watchdog": _serialize(watchdog_eps),
+            "admin": _serialize(admin_eps),
+        },
+        "mailboxes": per_mailbox_eps,
+    }
+
+
 def prepare(config: Path) -> None:
     mappings = projections(config)
     per_mb = mailbox_projections(config)
@@ -436,6 +723,8 @@ def prepare(config: Path) -> None:
     ops_manifest, portal_manifest = build_nonsecret_manifests(config)
     write_container_manifest(config / ".ops-manifest.json", ops_manifest)
     write_container_manifest(config / ".portal-manifest.json", portal_manifest)
+    egress_allowlist = build_egress_allowlist(config)
+    write_container_manifest(config / ".egress-allowlist.json", egress_allowlist)
 
 
 def validate_rendered(config: Path, rendered: dict) -> None:
@@ -455,15 +744,15 @@ def validate_rendered(config: Path, rendered: dict) -> None:
         "DOKIMASIA_PORTAL_SESSION_SECRET_PREV",
     }
     prohibited = {
-        "portal": mailbox | _OWNER | _WORKER_DB | _OPS_DB | _MONITOR_DB | _BACKUP_DB | _RECOVERY_DB | all_mb_db_keys | mappings["watchdog"],
-        "migrate": mailbox | portal | {"DOKIMASIA_CARD_SECRET", "DOKIMASIA_CARD_SECRET_PREV"},
-        "postgres": mailbox | portal | _ALL_ROLE_DB | all_mb_db_keys | {"DOKIMASIA_CARD_SECRET", "DOKIMASIA_CARD_SECRET_PREV", "PGPASSWORD", "DOKIMASIA_DSN"},
-        "ops": imap_keys | portal | _OWNER | _CARDS_DB | _WORKER_DB | _MONITOR_DB | _BACKUP_DB | _RECOVERY_DB | all_mb_db_keys,
-        "dokimasia": portal | _OWNER | _CARDS_DB | _OPS_DB | _MONITOR_DB | _BACKUP_DB | _RECOVERY_DB | all_mb_db_keys,
-        "watchdog": mailbox | portal | _OWNER | _CARDS_DB | _WORKER_DB | _OPS_DB | _BACKUP_DB | _RECOVERY_DB | all_mb_db_keys,
-        "status": mailbox | portal | _OWNER | _CARDS_DB | _WORKER_DB | _OPS_DB | _BACKUP_DB | _RECOVERY_DB | all_mb_db_keys,
+        "portal": mailbox | _OWNER | _WORKER_DB | _OPS_DB | _MONITOR_DB | _BACKUP_DB | _RECOVERY_DB | all_mb_db_keys | _EGRESS_TOKEN_KEYS | mappings["watchdog"],
+        "migrate": mailbox | portal | _EGRESS_TOKEN_KEYS | {"DOKIMASIA_CARD_SECRET", "DOKIMASIA_CARD_SECRET_PREV"},
+        "postgres": mailbox | portal | _ALL_ROLE_DB | all_mb_db_keys | _EGRESS_TOKEN_KEYS | {"DOKIMASIA_CARD_SECRET", "DOKIMASIA_CARD_SECRET_PREV", "PGPASSWORD", "DOKIMASIA_DSN"},
+        "ops": imap_keys | portal | _OWNER | _CARDS_DB | _WORKER_DB | _MONITOR_DB | _BACKUP_DB | _RECOVERY_DB | all_mb_db_keys | (_EGRESS_TOKEN_KEYS - {"DOKIMASIA_EGRESS_TOKEN_OPS"}),
+        "dokimasia": portal | _OWNER | _CARDS_DB | _OPS_DB | _MONITOR_DB | _BACKUP_DB | _RECOVERY_DB | all_mb_db_keys | (_EGRESS_TOKEN_KEYS - {"DOKIMASIA_EGRESS_TOKEN_WORKER"}),
+        "watchdog": mailbox | portal | _OWNER | _CARDS_DB | _WORKER_DB | _OPS_DB | _BACKUP_DB | _RECOVERY_DB | all_mb_db_keys | (_EGRESS_TOKEN_KEYS - {"DOKIMASIA_EGRESS_TOKEN_WATCHDOG"}),
+        "status": mailbox | portal | _OWNER | _CARDS_DB | _WORKER_DB | _OPS_DB | _BACKUP_DB | _RECOVERY_DB | all_mb_db_keys | _EGRESS_TOKEN_KEYS,
         "egress-proxy": mailbox | portal | _OWNER | _ALL_ROLE_DB | all_mb_db_keys | mappings["watchdog"] | {"DOKIMASIA_CARD_SECRET", "DOKIMASIA_CARD_SECRET_PREV"},
-        "admin": mailbox | portal | _OWNER | _ALL_ROLE_DB | all_mb_db_keys | mappings["watchdog"] | {"DOKIMASIA_CARD_SECRET", "DOKIMASIA_CARD_SECRET_PREV"},
+        "admin": mailbox | portal | _OWNER | _ALL_ROLE_DB | all_mb_db_keys | mappings["watchdog"] | (_EGRESS_TOKEN_KEYS - {"DOKIMASIA_EGRESS_TOKEN_ADMIN"}) | {"DOKIMASIA_CARD_SECRET", "DOKIMASIA_CARD_SECRET_PREV"},
     }
     _runtime_non_owner_services = {"portal", "ops", "dokimasia", "watchdog", "status", "egress-proxy", "admin"}
     for role, spec in services.items():
@@ -499,6 +788,9 @@ def validate_rendered(config: Path, rendered: dict) -> None:
                     raise ValueError(f"{role} configures owner user in {user_key}")
         if role == "admin" and spec.get("ports"):
             raise ValueError("admin controller must not publish ports")
+        if role == "egress-proxy":
+            if spec.get("ports") or not spec.get("read_only"):
+                raise ValueError("egress-proxy must be read-only with zero published ports")
         if role != "admin":
             for vol in spec.get("volumes") or []:
                 if isinstance(vol, dict):
@@ -517,7 +809,7 @@ def validate_rendered(config: Path, rendered: dict) -> None:
                     or tgt.startswith("/admin-backups/")
                 ):
                     raise ValueError(f"{role} must not mount privileged admin volume {src or tgt}")
-                if role in {"ops", "portal", "watchdog", "status"}:
+                if role in {"ops", "portal", "watchdog", "status", "egress-proxy"}:
                     if "/mailboxes" in tgt or tgt.endswith(".service-env") or "/.service-env" in tgt:
                         raise ValueError(f"{role} must not mount mailbox configs or .service-env ({tgt})")
                 if role.startswith("dokimasia-"):
@@ -577,6 +869,11 @@ def validate_rendered(config: Path, rendered: dict) -> None:
         path = config / ".service-env" / svc_name
         if not path.is_file() or path.read_text().splitlines() != sorted(names):
             raise ValueError(f"stale per-mailbox service variable names for {svc_name}")
+    if "egress-proxy" in services:
+        allow_path = config / ".egress-allowlist.json"
+        expected_allow = json.dumps(build_egress_allowlist(config), indent=2, sort_keys=True) + "\n"
+        if not allow_path.is_file() or allow_path.read_text(encoding="utf-8") != expected_allow:
+            raise ValueError("stale .egress-allowlist.json; re-run python -m dokimasia.service_env")
 
 
 def main() -> None:
