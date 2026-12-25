@@ -277,23 +277,51 @@ def _inbox_catchup_rows(cur, scope: list[str]) -> list[dict]:
 
 
 def _mailbox_toml_mode(mailbox: str) -> str | None:
-    """Read only [actions].mode from a mailbox TOML when mounted/readable (fail-open, never reads secrets)."""
+    """Read only [actions].mode from non-secret manifest, worker health file, or mailbox TOML (never secrets)."""
     try:
+        import json
+        import os
+        from pathlib import Path
         import tomllib
         from . import instance as _instance
         inst = _instance.current_instance()
         lbl = inst.label_for(mailbox)
         entry = inst.mailboxes.get(lbl)
-        if not entry or not entry.config:
+        if not entry:
             return None
-        path = inst.resolve_path(entry.config)
-        if not path.is_file():
-            return None
-        with open(path, 'rb') as fh:
-            raw = tomllib.load(fh)
-        acts = raw.get('actions')
-        mode = str(acts.get('mode') or '').strip().lower() if isinstance(acts, dict) else ''
-        return mode if mode in ('dark', 'card_only', 'flag_only', 'move') else None
+        # 1. Prefer non-secret .portal-manifest.json when mounted (zero mailbox TOML mount required).
+        for mf in (inst.config_dir / '.portal-manifest.json', Path('/config/.portal-manifest.json')):
+            if mf.is_file():
+                try:
+                    data = json.loads(mf.read_text(encoding='utf-8'))
+                    mb = (data.get('mailboxes') or {}).get(lbl) if isinstance(data, dict) else None
+                    mode = str((mb or {}).get('mode') or '').strip().lower()
+                    if mode in ('dark', 'card_only', 'flag_only', 'move'):
+                        return mode
+                except (OSError, ValueError):
+                    pass
+        # 2. Fall back to mounted mailbox TOML if present.
+        if entry.config:
+            path = inst.resolve_path(entry.config)
+            if path.is_file():
+                with open(path, 'rb') as fh:
+                    raw = tomllib.load(fh)
+                acts = raw.get('actions')
+                mode = str(acts.get('mode') or '').strip().lower() if isinstance(acts, dict) else ''
+                if mode in ('dark', 'card_only', 'flag_only', 'move'):
+                    return mode
+        # 3. Fall back to worker health file in read-only state dir.
+        state_dir = Path(os.environ.get('DOKIMASIA_STATE_DIR', '/state'))
+        for cand in (state_dir / f'{lbl}.db.health', state_dir / f'{lbl}.health'):
+            if cand.is_file():
+                try:
+                    hdata = json.loads(cand.read_text(encoding='utf-8'))
+                    mode = str(hdata.get('mode') or '').strip().lower() if isinstance(hdata, dict) else ''
+                    if mode in ('dark', 'card_only', 'flag_only', 'move'):
+                        return mode
+                except (OSError, ValueError):
+                    pass
+        return None
     except Exception:
         return None
 

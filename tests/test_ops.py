@@ -11,12 +11,10 @@ from dokimasia import ops
 class OpsTests(unittest.TestCase):
     def test_existing_cadences_and_routing(self):
         jobs = ops.jobs()
-        self.assertEqual(set(jobs), {'telemetry-cleanup','health','baseline','baseline-relation','profile-backfill','tactic-learn','public-intel-sync','weekly-calibration','deploy-watch','digest',
+        self.assertEqual(set(jobs), {'telemetry-cleanup','health','baseline-relation','tactic-learn','public-intel-sync','weekly-calibration','deploy-watch','digest',
                                      'decision-notices-robin','decision-notices-partner'})
         self.assertEqual(jobs['health']['interval'], 600)
-        self.assertEqual(jobs['baseline']['interval'], 3600)
         self.assertEqual(jobs['baseline-relation']['interval'], 300)
-        self.assertEqual(jobs['profile-backfill']['interval'], 900)
         self.assertEqual(jobs['tactic-learn']['interval'], 900)
         self.assertEqual(jobs['public-intel-sync']['interval'], 21600)
         self.assertEqual(jobs['weekly-calibration']['interval'], 604800)
@@ -32,7 +30,7 @@ class OpsTests(unittest.TestCase):
         for job in serialized:
             for active in serialized:
                 self.assertTrue(ops.ledger_busy(job, {active: object()}))
-            self.assertFalse(ops.ledger_busy(job, {'baseline': object()}))
+            self.assertFalse(ops.ledger_busy(job, {'baseline-relation': object()}))
             self.assertFalse(ops.ledger_busy(job, {}))
         self.assertFalse(ops.ledger_busy('health', {'digest': object()}))
 
@@ -42,10 +40,11 @@ class OpsTests(unittest.TestCase):
         self.assertTrue(ops.due('decision-notices-robin', spec, {'success_at':100}, 160))
         self.assertFalse(ops.due('decision-notices-robin', spec, {'retry_at':200}, 199))
 
-    def test_hourly_restart_catchup(self):
-        spec = {'interval':3600}
-        self.assertFalse(ops.due('baseline', spec, {'slot':2}, 7201))
-        self.assertTrue(ops.due('baseline', spec, {'slot':1}, 7201))
+    def test_hourly_restart_catchup_in_worker_jobs(self):
+        from dokimasia import worker_jobs
+        spec = {'interval': 3600}
+        self.assertFalse(worker_jobs.job_due('baseline', spec, {'slot': 2}, 7201))
+        self.assertTrue(worker_jobs.job_due('baseline', spec, {'slot': 1}, 7201))
 
     def test_digest_amsterdam_daily(self):
         now = dt.datetime(2026,11,17,7,0,tzinfo=dt.timezone.utc).timestamp()

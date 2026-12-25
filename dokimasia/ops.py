@@ -52,11 +52,7 @@ def jobs():
         command=[sys.executable, '-m', 'dokimasia.telemetry'])
     scheduled = (
         ('health', 600, 'dokimasia-healthcheck-cron.py', [], 150, (not explicit) or feat.operator_integrity),
-        ('baseline', 3600, 'baseline_update.py', ['--quiet'], 3000, True),
         ('baseline-relation', 300, 'baseline_relation_tick.py', [], 180, True),
-        ('profile-backfill', 900, 'backfill_conversation_profiles.py',
-         ['--quiet', '--max-messages', '250', '--max-seconds', '90'], 150,
-         (not explicit) or feat.auto_profile_backfill),
         ('tactic-learn', 900, 'tactic_learn_tick.py', [], 180, (not explicit) or feat.tactic_memory),
         ('public-intel-sync', 21600, 'public_intel_sync.py', [], 120, (not explicit) or feat.public_intel_feeds),
         ('weekly-calibration', 604800, 'weekly_calibration_report.py', [], 120, (not explicit) or feat.weekly_calibration),
@@ -185,9 +181,6 @@ def due(name, spec, state, now, *, boot_at=0.0, locked=None):
         return (local.weekday() == 0
                 and (local.hour, local.minute) >= (8, 15)
                 and state.get('week') != week_key)
-    if name == 'baseline':
-        # Hourly at :00, catch up once after restart, never repeat a completed hour.
-        return state.get('slot') != int(now//3600)
     if name == 'deploy-watch':
         return now - state.get('success_at', 0) >= deploy_watch_interval(now)
     return now - state.get('success_at', 0) >= spec['interval']
@@ -263,7 +256,7 @@ def healthcheck():
         return int(any(s.get('running_since', time.time()) + jobs()[n]['timeout'] + 30 < time.time()
                        or (s.get('returncode', 0) != 0 and not (
                            n == 'deploy-watch' and deployment_locked()))
-                       for n,s in state['jobs'].items() if n in required and n not in ('telemetry-cleanup', 'baseline-relation', 'profile-backfill', 'tactic-learn', 'public-intel-sync', 'weekly-calibration', 'auto-update')))
+                       for n,s in state['jobs'].items() if n in required and n not in ('telemetry-cleanup', 'baseline-relation', 'tactic-learn', 'public-intel-sync', 'weekly-calibration', 'auto-update')))
     except (OSError, ValueError, KeyError):
         return 1
 
@@ -320,7 +313,7 @@ def _quiet_idle_output(name, output, prev_rc, rc):
         return False
     if name == 'deploy-watch':
         return True
-    if name in ('profile-backfill', 'auto-update'):
+    if name == 'auto-update':
         return output.strip() == ''
     if name.startswith('decision-notices-'):
         text = output.strip()
