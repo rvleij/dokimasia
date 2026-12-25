@@ -29,3 +29,9 @@
 ## Pre-Live Code Review Requirement
 - Run the dedicated **read-only** `code-review` skill (`.agents/skills/code-review/SKILL.md`), the read-only `code-reviewer` subagent, or a read-only `/swarm` verifier against the **exact candidate commit SHA** both **before merging any feature/fix branch into `dev`** and as a **final batch audit on `dev -> main`** before merging into `main` or running `scripts/dokimasia-release-train.py release` / `scripts/dokimasia-deploy.py`.
 - Never push, merge to `dev` or `main`, or deploy without explicit human approval.
+
+## Release Documentation
+- Write every `docs/releases/vYYYY.M.N.md` (and `vYYYY.M.N.P`) release note from `docs/releases/TEMPLATE.md`.
+- Describe changes in **plain, concrete language grouped by functionality** (what changed for users and operators, not internal PR labels or commit-by-commit jargon).
+- Mention the **total number of pull requests** in the opening summary and place all individual PR links strictly in the **Pull Requests Included** section at the bottom.
+
