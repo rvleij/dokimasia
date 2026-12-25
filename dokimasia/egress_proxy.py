@@ -418,7 +418,11 @@ class _FetchRateLimiter:
         norm = (mailbox_key or "").strip().lower()[:128]
         if self.known_mailboxes:
             return norm if norm in self.known_mailboxes else "_unknown"
-        return norm or "_default"
+        if not norm:
+            return "_default"
+        if norm in self._hits or len(self._hits) < 64:
+            return norm
+        return "_unknown"
 
     def allow(self, mailbox_key: str, *, now: float | None = None) -> bool:
         t = time.monotonic() if now is None else float(now)

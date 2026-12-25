@@ -788,6 +788,38 @@ class EgressProxyAndDnsTests(unittest.TestCase):
         resp = fwd.handle_packet(q, "10.0.0.9")
         self.assertEqual(struct.unpack("!H", resp[2:4])[0] & 0x0F, 2)  # SERVFAIL
 
+    def test_rdap_broker_direct_404_maps_to_unsupported_tld(self):
+        dns_map = {"rdap.org": [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.35", 443))]}
+
+        def fake_https(_ip, host, path, _t, _h):
+            if host == "rdap.org" and path == "/domain/example.de":
+                return 404, {"content-type": "application/json"}, b'{"errorCode":404}'
+            return 500, {}, b""
+
+        svc = egress_proxy.EgressProxyService(
+            policy=egress_proxy.EgressPolicy(role_entries={r: {} for r in egress_proxy.ROLES}),
+            role_tokens={"worker": "w-secret", "ops": "o", "watchdog": "wd", "admin": "a"},
+            bind_host="127.0.0.1",
+            role_ports={r: 0 for r in egress_proxy.ROLES},
+            dns_port=None,
+            resolver=lambda h, p, *_a, **_k: dns_map[h],
+            path_b_https_fetch=fake_https,
+        )
+        svc.start()
+        self.addCleanup(svc.stop)
+        w_url = f"http://127.0.0.1:{svc.bound_ports['worker']}/fetch/public-get"
+
+        with mock.patch.dict(os.environ, {
+            "DOKIMASIA_EGRESS_FETCH_URL": w_url,
+            "DOKIMASIA_EGRESS_FETCH_TOKEN": "w-secret",
+            "DOKIMASIA_MAILBOX_LABEL": "primary",
+        }):
+            # Simulate fallback to rdap.org (bootstrap=None -> _load_iana_bootstrap returns None)
+            with mock.patch.object(rdap, "_load_iana_bootstrap", return_value=None):
+                res = rdap.fetch_domain_age("example.de")
+        self.assertEqual(res["status"], "unavailable")
+        self.assertEqual(res.get("reason"), "unsupported_tld")
+
 
 if __name__ == "__main__":
     unittest.main()

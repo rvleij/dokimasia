@@ -207,13 +207,15 @@ def _default_transport(url: str, timeout: float) -> tuple[int, bytes]:
         opener = build_opener(ProxyHandler({}))
         with opener.open(req, timeout=timeout) as resp:
             data = json.loads(resp.read(MAX_BYTES * 2).decode("utf-8", errors="replace"))
-        if not isinstance(data, dict) or not data.get("ok"):
-            code = int((data or {}).get("status") or 502)
-            final_host = (urlparse(str((data or {}).get("url") or url)).hostname or "").strip().lower().rstrip(".")
-            if code == 404 and host == "rdap.org" and final_host == "rdap.org":
-                return _BOOTSTRAP_UNSUPPORTED_STATUS, _BOOTSTRAP_UNSUPPORTED_MARKER
+        if not isinstance(data, dict):
+            return 502, b""
+        code = int(data.get("status") or (200 if data.get("ok") else 502))
+        final_host = (urlparse(str(data.get("url") or url)).hostname or "").strip().lower().rstrip(".")
+        if code == 404 and host == "rdap.org" and final_host == "rdap.org":
+            return _BOOTSTRAP_UNSUPPORTED_STATUS, _BOOTSTRAP_UNSUPPORTED_MARKER
+        if not data.get("ok"):
             return code, b""
-        return int(data.get("status") or 200), base64.b64decode(str(data.get("body_b64") or ""), validate=True)
+        return code, base64.b64decode(str(data.get("body_b64") or ""), validate=True)
 
     req = Request(url, headers={"Accept": "application/rdap+json, application/json", "User-Agent": "dokimasia-rdap/1.0"})
     redirect_handler = _SafeRdapRedirect(max_hops=1)
