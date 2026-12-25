@@ -205,6 +205,7 @@ class EgressFailoverTests(unittest.TestCase):
                             "-subj", "/CN=secure.vendor.nl", "-addext", "subjectAltName=DNS:secure.vendor.nl",
                             "-keyout", str(key), "-out", str(cert)], capture_output=True, check=True)
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
             ctx.load_cert_chain(cert, key)
             ctx.set_servername_callback(lambda sock, name, ctx: names.append(name))
             client_tls = ssl.create_default_context(cafile=str(cert))
