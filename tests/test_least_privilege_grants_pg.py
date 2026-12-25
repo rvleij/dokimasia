@@ -205,6 +205,55 @@ class LeastPrivilegeGrantsPGTests(DecisionFixture, unittest.TestCase):
         for role in ("dokimasia_monitor", "dokimasia_cards", "dokimasia_recovery"):
             self._assert_denied(role, "SELECT * FROM dokimasia.rel_effective")
 
+    def test_live_call_budget_is_isolated_and_cases_are_append_only(self):
+        from unittest.mock import patch
+
+        from dokimasia import relation_embeddings as emb
+
+        worker = "dokimasia_worker"
+        with closing(db("dokimasia_ops")) as ops_db, ops_db, ops_db.cursor() as cur:
+            for lane in ("embed", "label"):
+                self.assertIsNone(emb.reserve(cur, lane))
+        with closing(db(worker)) as conn, conn, conn.cursor() as cur:
+            cur.execute("SELECT count(*) FROM relation_call_v2 WHERE lane <> 'live'")
+            self.assertEqual(cur.fetchone()[0], 0)
+            cur.execute("UPDATE relation_call_v2 SET result='failed' WHERE lane <> 'live'")
+            self.assertEqual(cur.rowcount, 0)
+            booking = []
+            self.assertIsNone(emb.reserve(cur, "live", "first", booking=booking))
+            self.assertEqual(emb.reserve(cur, "live", "first"), "poging_al_gereserveerd")
+            emb.close_booking(cur, booking, "ok", {"input": 12, "output": 0})
+            self.assertEqual(cur.rowcount, 1)
+            cur.execute("UPDATE relation_call_v2 SET result='failed' WHERE id=%s", (booking[0],))
+            self.assertEqual(cur.rowcount, 0)
+        with closing(db(worker)) as conn, conn.cursor() as cur, patch.dict(
+                os.environ, {"DOKIMASIA_RELATION_LIVE_LIMIT_HOUR": "1"}):
+            self.assertEqual(emb.reserve(cur, "live", "second"), "embeddingbudget_op")
+        with closing(db("dokimasia_ops")) as ops_db, ops_db.cursor() as cur:
+            cur.execute("SELECT lane,result,input_tokens FROM relation_call_v2 ORDER BY id")
+            self.assertEqual(cur.fetchall(), [("embed", None, None), ("label", None, None), ("live", "ok", 12)])
+        for sql in (
+            "INSERT INTO relation_call_v2(lane) VALUES ('embed')",
+            "INSERT INTO relation_call_v2(lane) VALUES ('label')",
+            "UPDATE relation_call_v2 SET reserved_at=now()",
+            "DELETE FROM relation_call_v2",
+            "UPDATE relation_case_v2 SET claim='{}'",
+            "DELETE FROM relation_case_v2",
+            "SELECT claim FROM relation_case_v2",
+            "SELECT peer FROM relation_msg_v2",
+            "SELECT candidate_uids FROM relation_run_v2",
+            "UPDATE relation_scope_v2 SET live_nn=true",
+            "DELETE FROM relation_corpus_item_v2",
+            "INSERT INTO relation_corpus_v2 DEFAULT VALUES",
+            "UPDATE relation_msg_v2 SET intent=NULL",
+        ):
+            with self.subTest(sql=sql):
+                self._assert_denied(worker, sql)
+        for role in ("dokimasia_mailbox_worker_base", "dokimasia_monitor", "dokimasia_recovery"):
+            self._assert_denied(role, "SELECT features FROM relation_msg_v2")
+            self._assert_denied(role, "SELECT id FROM relation_call_v2")
+            self._assert_denied(role, "INSERT INTO relation_case_v2 DEFAULT VALUES")
+
     def test_contact_cleanup_is_limited_to_ops_and_empty_harvest_rows(self):
         for role in ("dokimasia_worker", "dokimasia_mailbox_worker_base", "dokimasia_monitor",
                      "dokimasia_cards", "dokimasia_recovery", "dokimasia_ops"):
