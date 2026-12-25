@@ -98,7 +98,7 @@ flowchart TD
 ```mermaid
 flowchart TD
     Job["Claimed investigator_job (refetch raw message via read-only IMAP)"] --> Prompt["Build prompt: expose verify_sender_website_iban and payment.unverified_ibans ONLY when auth.dmarc == pass"]
-    Prompt --> Loop["Bounded multi-step LLM loop (up to max_steps / wall_clock_s, 9 read-only tools)"]
+    Prompt --> Loop["Bounded multi-step LLM loop (up to max_steps / wall_clock_s, 10 read-only tools)"]
     Loop --> Val{"Valid verdict + confidence?"}
 
     Val -->|"Error / malformed / timeout"| ErrKeep["keep_human (or fallback_alert if hold_alert=true)"]

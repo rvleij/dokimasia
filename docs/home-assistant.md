@@ -92,12 +92,13 @@ Notes when running Matrix + Home Assistant side-by-side:
 - **Keep digests in Matrix, live threats on phones:** Scheduled daily digests, weekly scorecards, and watchdog alerts omit `severity` in webhook payloads, which the blueprint maps to `info`. Leaving **Minimum severity to notify** at `review` (or `suspicious`) keeps routine digests in Matrix without buzzing phones. *(If you run `--profile operator` with `webhook` as the operator's only channel and want watchdog alerts in Home Assistant, either keep Matrix/ntfy alongside it or configure an operator automation with `min_severity: info`.)*
 - **Retry & deduplication safety:** Each fan-out channel receives its own deduplication key, hashed into a deterministic `idempotency_key` (`mg-<32hex>`), and the blueprint sets `tag: "{{ trigger.json.idempotency_key }}"` on Companion App alerts so retries update in place instead of duplicating. Every channel listed for a recipient must succeed before a notification batch completes, so keep Home Assistant reliably reachable on the same host or LAN.
 
-Recreate `ops` so it loads the new `.env` variable and `config/instance.toml`:
+Regenerate the egress allowlist and recreate `egress-proxy` and `ops` so the new webhook URL and `.env` variable take effect:
 
 ```bash
-docker compose up -d ops
+python3 -m dokimasia.service_env
+docker compose up -d egress-proxy ops
 # Or, if you run the optional watchdog/status profile (`--profile operator`):
-docker compose --profile operator up -d ops watchdog
+docker compose --profile operator up -d egress-proxy ops watchdog
 ```
 
 ---
