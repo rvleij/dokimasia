@@ -377,6 +377,22 @@ def _run_docker(args: list[str], *, timeout: int = 15) -> str:
     return proc.stdout + proc.stderr
 
 
+def _run_docker_stdout(args: list[str], *, timeout: int = 45) -> str:
+    """Run a JSON-returning Docker command and return stdout only (warnings on stderr never break JSON)."""
+    proc = subprocess.run(args, capture_output=True, text=True, timeout=timeout, shell=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"docker command failed: {args[:2]}")
+    return proc.stdout
+
+
+def _run_docker_logs(args: list[str], *, timeout: int = 30) -> str:
+    """Run `docker logs` and join stdout/stderr with a newline so line timestamps stay intact."""
+    proc = subprocess.run(args, capture_output=True, text=True, timeout=timeout, shell=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"docker command failed: {args[:2]}")
+    return (proc.stdout or "") + "\n" + (proc.stderr or "")
+
+
 def _self_image_id(run_docker=_run_docker) -> str:
     hn = socket.gethostname().strip()
     for candidate in (hn, "dokimasia-admin"):
@@ -526,23 +542,38 @@ def _active_users(inst: _instance.InstanceConfig | None = None) -> tuple[str, ..
     return ("primary",)
 
 
-def _deployed_mtime(config_dir: Path | None = None) -> float | None:
-    cfg_dir = config_dir or Path(os.environ.get("DOKIMASIA_CONFIG_DIR", "/config"))
+def _deployed_mtime(
+    config_dir: Path | None = None,
+    *,
+    environ: dict[str, str] | os._Environ | None = None,
+) -> float | None:
+    env = os.environ if environ is None else environ
+    cfg_dir = config_dir or Path(str(env.get("DOKIMASIA_CONFIG_DIR") or "/config"))
     try:
         return round(float((cfg_dir / "deployed.json").stat().st_mtime), 3)
     except OSError:
         return None
 
 
-def _tick_interval(now: float, *, config_dir: Path | None = None) -> float:
-    mtime = _deployed_mtime(config_dir=config_dir)
+def _tick_interval(
+    now: float,
+    *,
+    config_dir: Path | None = None,
+    environ: dict[str, str] | os._Environ | None = None,
+) -> float:
+    mtime = _deployed_mtime(config_dir=config_dir, environ=environ)
     if mtime is not None and 0 <= (now - mtime) < POST_DEPLOY_FAST_WINDOW_S:
         return FAST_TICK_INTERVAL_S
     return STEADY_TICK_INTERVAL_S
 
 
-def _deploy_watch_interval(now: float, *, config_dir: Path | None = None) -> float:
-    mtime = _deployed_mtime(config_dir=config_dir)
+def _deploy_watch_interval(
+    now: float,
+    *,
+    config_dir: Path | None = None,
+    environ: dict[str, str] | os._Environ | None = None,
+) -> float:
+    mtime = _deployed_mtime(config_dir=config_dir, environ=environ)
     if mtime is not None and 0 <= (now - mtime) < POST_DEPLOY_FAST_WINDOW_S:
         return DEPLOY_WATCH_FAST_INTERVAL_S
     return DEPLOY_WATCH_STEADY_INTERVAL_S
@@ -555,16 +586,20 @@ def _deployment_locked(environ: dict[str, str] | os._Environ | None = None) -> b
     if not run_raw:
         return False
     lock_path = Path(run_raw) / "watch.lock"
-    if lock_path.is_symlink() or not lock_path.is_file():
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(lock_path, flags)
+    except OSError:
         return False
     try:
-        with lock_path.open("r") as lock:
-            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
         return False
     except BlockingIOError:
         return True
     except OSError:
         return False
+    finally:
+        os.close(fd)
 
 
 def _read_private_meta(path: Path) -> dict:
@@ -724,7 +759,8 @@ def _dw_runtime_config(user: str, *, run_docker=_run_docker) -> dict:
         "'source_hashes':{n:hashlib.sha256(pathlib.Path(m.__file__).read_bytes()).hexdigest() "
         "for n,m in [('actions',a),('policy',p),('card_intents',c)]}}))"
     )
-    out = run_docker(["docker", "exec", f"dokimasia-{user}", "python", "-c", code])
+    exec_runner = _run_docker_stdout if run_docker is _run_docker else run_docker
+    out = exec_runner(["docker", "exec", f"dokimasia-{user}", "python", "-c", code])
     return json.loads(out)
 
 
@@ -884,7 +920,8 @@ def collect_deploy_watch_snapshot(
 
         since_arg = _dw_log_since_arg(log_cursors.get(user), container_id=cid, start_ts=start_ts)
         try:
-            combined = run_docker(["docker", "logs", "--timestamps", "--since", since_arg, cid])
+            logs_runner = _run_docker_logs if run_docker is _run_docker else run_docker
+            combined = logs_runner(["docker", "logs", "--timestamps", "--since", since_arg, cid])
             cur_state = _dw_update_log_cursor(log_cursors.get(user), combined, container_id=cid, start_ts=start_ts)
             log_cursors[user] = cur_state
             log_failures, log_notes = _dw_cursor_log_failures(cur_state)
@@ -959,7 +996,7 @@ def collect_deploy_watch_snapshot(
     return {
         "record_error": record_error,
         "record_meta": record_meta,
-        "deployed_at": _deployed_mtime(config_dir=cfg_dir),
+        "deployed_at": _deployed_mtime(config_dir=cfg_dir, environ=env),
         "drift": drift,
         "rebooted_units": rebooted,
         "mailboxes": mailboxes_out,
@@ -1048,7 +1085,7 @@ def run_once(
     integrity_verdict: str | None = None
     deploy_watch_ok: bool | None = None
     if operator_integrity_enabled(inst=inst, environ=env) and not _deployment_locked(env):
-        dep_mtime = _deployed_mtime(config_dir=config_dir)
+        dep_mtime = _deployed_mtime(config_dir=config_dir, environ=env)
 
         integ_meta_path = priv / "admin-integrity-meta.json"
         integ_meta = _read_private_meta(integ_meta_path)
@@ -1057,6 +1094,7 @@ def run_once(
         integ_due = (
             integ_missing
             or integ_meta.get("deployed_mtime") != dep_mtime
+            or ts < integ_last
             or (ts - integ_last) >= INTEGRITY_INTERVAL_S
         )
         if integ_due:
@@ -1097,11 +1135,12 @@ def run_once(
         dw_meta_path = priv / "admin-deploy-watch-meta.json"
         dw_meta = _read_private_meta(dw_meta_path)
         dw_last = float(dw_meta.get("at") or 0.0)
-        dw_interval = _deploy_watch_interval(ts, config_dir=config_dir)
+        dw_interval = _deploy_watch_interval(ts, config_dir=config_dir, environ=env)
         dw_missing = not (pub / "admin-deploy-watch.json").is_file()
         dw_due = (
             dw_missing
             or dw_meta.get("deployed_mtime") != dep_mtime
+            or ts < dw_last
             or (ts - dw_last) >= dw_interval
         )
         if dw_due:
@@ -1127,7 +1166,21 @@ def run_once(
                     "rebooted_units": [],
                     "mailboxes": {},
                 }
-            deploy_watch_ok = not dw_payload.get("record_error") and not dw_payload.get("drift")
+            mb_map = dw_payload.get("mailboxes") if isinstance(dw_payload.get("mailboxes"), dict) else {}
+            mb_healthy = all(
+                isinstance(m, dict)
+                and m.get("present")
+                and m.get("running")
+                and m.get("config_safe")
+                and not m.get("runtime_failures")
+                and not m.get("log_failures")
+                for m in mb_map.values()
+            )
+            deploy_watch_ok = (
+                not dw_payload.get("record_error")
+                and not dw_payload.get("drift")
+                and mb_healthy
+            )
             publish_snapshot(
                 "admin-deploy-watch.json",
                 dw_payload,

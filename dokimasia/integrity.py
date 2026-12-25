@@ -86,7 +86,7 @@ PORTAL_ASSETS = ['dokimasia/decision-confirm.js', *PROFILE_ASSETS] + modules('at
 PLUMBING = sorted(set(DAEMON + NOTIFY_MODULES + modules('ops auto_update admin_controller admin_snapshots compose_isolation egress_proxy decision_notices lane_source matrix_send silence cards card_server decision_access decisions decision_csrf decision_pages decision_read tier3_cards typed_feedback watchdog healthcheck integrity release_auth deployed relation_worker') + PORTAL_ASSETS + SCHEDULED + ['deploy/public-tactics.json', *TACTIC_PACKS] + ['scripts/'+n+'.py' for n in ('baseline_harvest','rebuild_derived')]))
 COMPONENTS = {
     'daemon': {'currency':'strict','files':sorted(set(DAEMON)),'entrypoints':['dokimasia/main.py', 'dokimasia/runner.py']},
-    'plumbing': {'currency':'informational','files':PLUMBING,'entrypoints':['dokimasia/ops.py','dokimasia/admin_controller.py','dokimasia/decision_notices.py','dokimasia/telemetry.py',*SCHEDULED]},
+    'plumbing': {'currency':'informational','files':PLUMBING,'entrypoints':['dokimasia/ops.py','dokimasia/admin_controller.py','dokimasia/egress_proxy.py','dokimasia/decision_notices.py','dokimasia/telemetry.py',*SCHEDULED]},
     'health': {'currency':'informational','files':sorted(set(modules('__init__ instance service_env healthcheck imap_client integrity watchdog admin_snapshots silence matrix_send baseline detection_packs features taxonomy brand_domains public_suffix')+NOTIFY_MODULES+I18N_MODULES+['scripts/dokimasia-healthcheck-cron.py', 'dokimasia/public_suffix_list.dat', *BRAND_PACKS, *DETECTION_PACKS])),'entrypoints':['dokimasia/healthcheck.py','scripts/dokimasia-healthcheck-cron.py']},
     'cards': {'currency':'informational','files':sorted(set(modules('__init__ instance service_env card_server decision_access decisions decision_csrf decision_explanation decision_gate decision_pages decision_read cards tier3_cards typed_feedback lane_source baseline taxonomy store scoped_ledger campaign_metadata detection_packs public_suffix feedback features bills card_intents card_effects actions policy brand_domains brand_candidates signals review_feedback escalation classify conversation tone')+I18N_MODULES+PORTAL_ASSETS+['dokimasia/schema.sql', 'dokimasia/public_suffix_list.dat', *BRAND_PACKS, *DETECTION_PACKS])),'entrypoints':['dokimasia/card_server.py']},
     'status': {'currency':'informational','files':sorted(set(modules('__init__ instance service_env integrity cluster_status admin_snapshots watchdog silence matrix_send baseline detection_packs features taxonomy brand_domains public_suffix')+NOTIFY_MODULES+I18N_MODULES+['scripts/dokimasia_status.py', 'dokimasia/public_suffix_list.dat', *BRAND_PACKS, *DETECTION_PACKS])),'entrypoints':['scripts/dokimasia_status.py']},
@@ -657,6 +657,12 @@ def check(root=None,expected=None,unit=None,transport=None):
     try: expectations=load_expectation(expected);record_error=None
     except (OSError,ValueError): expectations={};record_error='expectation-invalid'
     selected=[unit] if unit else list(units)
+    if unit == 'admin' and 'admin' not in units:
+        units = dict(units)
+        units['admin'] = {'container': 'dokimasia-admin', 'service': 'admin', 'components': ['plumbing']}
+    elif unit == 'egress-proxy' and 'egress-proxy' not in units:
+        units = dict(units)
+        units['egress-proxy'] = {'container': 'dokimasia-egress-proxy', 'service': 'egress-proxy', 'components': ['plumbing']}
     if any(u not in units for u in selected): raise ValueError('unknown requested unit')
     running = []
     attachment_required = False
@@ -746,28 +752,30 @@ def read_admin_report(pub_dir=None,now=None):
     snap, stale, reason = _admin_snapshots.read_admin_snapshot('admin-integrity.json', pub_dir=pub_dir, now=ts)
     if stale or not isinstance(snap, dict):
         code = reason or 'admin_snapshot_stale'
-        return {'verdict':'unproven','units':{'admin':verdict('unproven',code,container='dokimasia-admin',components={})},'stale':True,'generated_at':ts,'reasons':[{'code':code}]}, True, code
+        return {'version':VERSION,'verdict':'unproven','units':{'admin':verdict('unproven',code,container='dokimasia-admin',components={})},'stale':True,'generated_at':ts,'reasons':[{'code':code}]}, True, code
     raw_report = snap.get('report')
     try:
         validated = validate_report_data(raw_report, now=ts)
     except (ValueError, TypeError):
         code = 'admin_snapshot_malformed'
-        return {'verdict':'unproven','units':{'admin':verdict('unproven',code,container='dokimasia-admin',components={})},'stale':True,'generated_at':ts,'reasons':[{'code':code}]}, True, code
+        return {'version':VERSION,'verdict':'unproven','units':{'admin':verdict('unproven',code,container='dokimasia-admin',components={})},'stale':True,'generated_at':ts,'reasons':[{'code':code}]}, True, code
     if validated.get('stale'):
         code = 'admin_snapshot_stale'
-        return validated, True, code
+        return {'version':VERSION,'verdict':'unproven','units':{'admin':verdict('unproven',code,container='dokimasia-admin',components={})},'stale':True,'generated_at':ts,'reasons':[{'code':code}]}, True, code
     return validated, False, None
 
 def read_effective_report(path=None,pub_dir=None,now=None):
-    """Return the freshest valid integrity report from local state or `admin-integrity.json`."""
+    """Return the freshest valid integrity report, failing closed on stale/malformed admin snapshots."""
     ts = time.time() if now is None else float(now)
     local = read_report(path=path, now=ts)
     use_pub = pub_dir is not None or bool(os.environ.get('DOKIMASIA_ADMIN_PUB_DIR', '').strip())
     if not use_pub:
         return local
-    admin_rep, admin_stale, _reason = read_admin_report(pub_dir=pub_dir, now=ts)
+    admin_rep, admin_stale, admin_reason = read_admin_report(pub_dir=pub_dir, now=ts)
     if admin_stale:
-        return local
+        if admin_reason == 'admin_snapshot_missing':
+            return local
+        return admin_rep
     local_valid = bool(local.get('units') or local.get('verdict') != 'unproven') and not local.get('stale')
     if not local_valid:
         return admin_rep

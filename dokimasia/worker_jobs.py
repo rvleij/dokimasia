@@ -395,9 +395,10 @@ def verify_moved_reviews_once(
             cur.execute(
                 """SELECT uid, uidvalidity, message_id, decision_evidence, first_seen
                    FROM dokimasia.mail
-                   WHERE mailbox=%s
+                   WHERE lower(mailbox)=%s
                      AND status='classified'
-                     AND decision_evidence LIKE '%%"moved": true%%'
+                     AND pg_input_is_valid(decision_evidence, 'jsonb')
+                     AND decision_evidence::jsonb #> '{result,moved}' = 'true'::jsonb
                    ORDER BY first_seen DESC
                    LIMIT %s""",
                 (mailbox, REVIEW_VERIFY_MAX_ITEMS),

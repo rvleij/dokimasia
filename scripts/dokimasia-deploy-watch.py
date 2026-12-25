@@ -781,18 +781,32 @@ def tick():
                         cur.execute('SELECT v FROM dokimasia.meta WHERE k=%s', ('review_verify:' + mailbox.lower(),))
                         rv_row = cur.fetchone()
                         rv_items = {}
-                        if rv_row and isinstance(rv_row.get('v'), str):
-                            try:
-                                rv_doc = json.loads(rv_row['v'])
-                                if isinstance(rv_doc, dict) and isinstance(rv_doc.get('items'), dict):
-                                    rv_items = rv_doc['items']
-                            except ValueError:
-                                rv_items = {}
-                        for row, _target_folder in moved:
+                        rv_corrupt = False
+                        if rv_row and rv_row.get('v') is not None:
+                            if not isinstance(rv_row.get('v'), str):
+                                rv_corrupt = True
+                            else:
+                                try:
+                                    rv_doc = json.loads(rv_row['v'])
+                                    if isinstance(rv_doc, dict) and isinstance(rv_doc.get('items'), dict):
+                                        rv_items = rv_doc['items']
+                                    else:
+                                        rv_corrupt = True
+                                except ValueError:
+                                    rv_corrupt = True
+                        if rv_corrupt:
+                            local.append({'reason': 'review_verify_corrupt'})
+                        recent_moved = moved[-200:]
+                        for row, _target_folder in recent_moved:
                             rkey = f"{row.get('uidvalidity')}:{row['uid']}"
                             rv = rv_items.get(rkey)
                             if not isinstance(rv, dict):
-                                rows_by_user[user].setdefault('review_verify_pending', []).append(row['uid'])
+                                raw_seen = row.get('first_seen')
+                                age_s = (now - float(raw_seen)) if isinstance(raw_seen, (int, float)) else 0.0
+                                if age_s > 1200.0:
+                                    local.append({'reason': 'review_verify_missing_or_stale', 'uid': row['uid']})
+                                else:
+                                    rows_by_user[user].setdefault('review_verify_pending', []).append(row['uid'])
                             elif rv.get('outcome') == 'moved_message_missing_in_review':
                                 local.append({'reason': 'moved_message_missing_in_review', 'uid': row['uid']})
                             elif rv.get('outcome') == 'review_verified':
@@ -803,6 +817,8 @@ def tick():
                                     'folder': str(rv.get('folder') or ''),
                                     'found_uids': list(rv.get('found_uids') or []),
                                 })
+                            else:
+                                local.append({'reason': 'review_verify_invalid_outcome', 'uid': row['uid']})
                 else:
                     cfg = config(user)
                     if cfg.actions.mode != 'move' or cfg.folders.spam != 'Junk':

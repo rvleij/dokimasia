@@ -162,7 +162,109 @@ class TestIntegrityEgressProxyAndAdminReport(unittest.TestCase):
             )
             rep, stale, reason = ig.read_admin_report(pub_dir=pub, now=now)
             self.assertTrue(stale)
+            self.assertEqual(rep["verdict"], "unproven")
             self.assertEqual(reason, "admin_snapshot_malformed")
+
+            # Fresh outer envelope wrapping a stale inner report (>1800s) MUST return verdict='unproven'.
+            ac.publish_snapshot(
+                "admin-integrity.json",
+                {"report": _sample_integrity_report(now - 3600.0, verdict="ok")},
+                pub_dir=pub,
+                seq=3,
+                ttl_s=600.0,
+                now=now,
+            )
+            rep, stale, reason = ig.read_admin_report(pub_dir=pub, now=now)
+            self.assertTrue(stale)
+            self.assertEqual(rep["verdict"], "unproven")
+            self.assertEqual(reason, "admin_snapshot_stale")
+
+    def test_read_effective_report_fails_closed_when_admin_stale_or_malformed_even_with_green_local(self):
+        from dokimasia import admin_controller as ac
+        from dokimasia import integrity as ig
+
+        now = 1_750_000_000.0
+        with tempfile.TemporaryDirectory() as tmp:
+            pub = Path(tmp) / "pub"
+            pub.mkdir()
+            local_path = Path(tmp) / "integrity.json"
+            # Local report is still within the 1800s read_report window (700s old), green.
+            ig.atomic_json(local_path, _sample_integrity_report(now - 700.0, verdict="ok"))
+
+            # When admin-integrity.json does NOT exist (operator_integrity = false), falls back to local.
+            eff_missing = ig.read_effective_report(path=local_path, pub_dir=pub, now=now)
+            self.assertEqual(eff_missing["verdict"], "ok")
+            self.assertFalse(eff_missing["stale"])
+
+            # When admin-integrity.json exists and is stale (>600s TTL), MUST fail closed to unproven (not stale green local!).
+            ac.publish_snapshot(
+                "admin-integrity.json",
+                {"report": _sample_integrity_report(now - 700.0, verdict="ok")},
+                pub_dir=pub,
+                seq=1,
+                ttl_s=600.0,
+                now=now - 700.0,
+            )
+            eff_stale = ig.read_effective_report(path=local_path, pub_dir=pub, now=now)
+            self.assertEqual(eff_stale["verdict"], "unproven")
+            self.assertTrue(eff_stale["stale"])
+
+            # When admin-integrity.json is malformed, MUST fail closed to unproven.
+            ac.publish_snapshot(
+                "admin-integrity.json",
+                {"report": {"verdict": "corrupt", "units": {}}},
+                pub_dir=pub,
+                seq=2,
+                ttl_s=600.0,
+                now=now,
+            )
+            eff_bad = ig.read_effective_report(path=local_path, pub_dir=pub, now=now)
+            self.assertEqual(eff_bad["verdict"], "unproven")
+            self.assertTrue(eff_bad["stale"])
+
+    def test_check_accepts_explicit_egress_proxy_unit(self):
+        from dokimasia import integrity as ig
+
+        img_id = "sha256:" + "2" * 64
+
+        class _FakeTransport:
+            def json(self, args):
+                if args[0] == "ps":
+                    return ["dokimasia-egress-proxy"]
+                raise AssertionError(f"unexpected docker call: {args}")
+
+        def _fake_collect(unit, root, transport):
+            self.assertEqual(unit, "egress-proxy")
+            return {
+                "plumbing": {
+                    "attachment_required": False,
+                    "component": "plumbing",
+                    "actual_image_id": img_id,
+                    "declared_image_id": img_id,
+                    "attested_sha": "b" * 64,
+                    "baked_sha": "b" * 64,
+                    "source_sha": "b" * 64,
+                    "declared_sha": "b" * 64,
+                    "files": 1,
+                    "missing": 0,
+                    "different": 0,
+                    "legacy_limitation": False,
+                }
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(ig, "collect_unit", side_effect=_fake_collect), mock.patch.dict(
+                os.environ, {}, clear=False
+            ):
+                os.environ.pop("DOKIMASIA_INSTANCE_CONFIG", None)
+                rep = ig.check(
+                    root=str(ROOT),
+                    expected=str(Path(tmp) / "expected.json"),
+                    unit="egress-proxy",
+                    transport=_FakeTransport(),
+                )
+        self.assertEqual(rep["verdict"], "ok")
+        self.assertEqual(list(rep["units"].keys()), ["egress-proxy"])
 
 
 class TestAdminControllerOperatorIntegritySnapshots(unittest.TestCase):
@@ -655,7 +757,7 @@ class TestDeployWatchSocketlessAdminPub(unittest.TestCase):
                     "message_id": "<m3@example.test>",
                     "decision_evidence": json.dumps({"result": {"copied": True, "moved": True, "folder": "AI Reviewed"}}),
                     "status": "classified",
-                    "first_seen": 202,
+                    "first_seen": now - 60.0,
                 },
             ]
             rv_doc = {
@@ -674,6 +776,80 @@ class TestDeployWatchSocketlessAdminPub(unittest.TestCase):
             self.assertEqual(latest["mailboxes"]["primary"]["operator_relocated"][0]["folder"], "Junk")
             self.assertEqual(latest["mailboxes"]["primary"]["review_verify_pending"], [103])
             self.assertEqual(alarms, [])
+
+    def test_socketless_deploy_watch_fails_closed_on_stale_pending_corrupt_or_invalid_review_verify(self):
+        from dokimasia import admin_controller as ac
+
+        now = time.time()
+        with tempfile.TemporaryDirectory() as tmp:
+            pub = Path(tmp) / "pub"
+            run_dir = Path(tmp) / "run"
+            pub.mkdir()
+            run_dir.mkdir()
+            ac.publish_snapshot(
+                "admin-deploy-watch.json",
+                {
+                    "record_error": None,
+                    "record_meta": None,
+                    "deployed_at": now,
+                    "drift": [],
+                    "rebooted_units": [],
+                    "mailboxes": {
+                        "primary": {
+                            "present": True,
+                            "running": True,
+                            "config_safe": True,
+                            "review_folder": "AI Reviewed",
+                            "runtime_failures": [],
+                            "log_failures": [],
+                            "log_notes": [],
+                            "last_poll_at": now - 10.0,
+                        }
+                    },
+                },
+                pub_dir=pub,
+                seq=1,
+                ttl_s=360.0,
+                now=now,
+            )
+            stale_row = [
+                {
+                    "uid": 301,
+                    "uidvalidity": 7,
+                    "message_id": "<stale@example.test>",
+                    "decision_evidence": json.dumps({"result": {"copied": True, "moved": True, "folder": "AI Reviewed"}}),
+                    "status": "classified",
+                    "first_seen": now - 3600.0,
+                },
+                {
+                    "uid": 302,
+                    "uidvalidity": 7,
+                    "message_id": "<bad@example.test>",
+                    "decision_evidence": json.dumps({"result": {"copied": True, "moved": True, "folder": "AI Reviewed"}}),
+                    "status": "classified",
+                    "first_seen": now - 60.0,
+                },
+            ]
+            # 1. Stale unverified row (> 1200s) + unknown outcome both fail loudly without rollback.
+            rv_doc = {
+                "checked_at": now,
+                "items": {"7:302": {"outcome": "bogus_status", "verified_at": now}},
+            }
+            rc, latest, _alarms = self._run_socketless_tick(
+                pub_dir=pub, run_dir=run_dir, mail_rows=stale_row, review_verify_doc=rv_doc, rollback_phase="pre-017"
+            )
+            self.assertEqual(rc, 1)
+            reasons = {f["reason"] for f in latest["failures"]}
+            self.assertIn("review_verify_missing_or_stale", reasons)
+            self.assertIn("review_verify_invalid_outcome", reasons)
+            self.assertEqual(latest.get("rollback"), {})
+
+            # 2. Corrupt review_verify JSON fails loudly.
+            rc2, latest2, _ = self._run_socketless_tick(
+                pub_dir=pub, run_dir=run_dir, mail_rows=stale_row[:1], review_verify_doc="not-a-dict", rollback_phase="pre-017"
+            )
+            self.assertEqual(rc2, 1)
+            self.assertTrue(any(f["reason"] == "review_verify_corrupt" for f in latest2["failures"]))
 
     def test_socketless_deploy_watch_catches_missing_moved_mail_and_holds_rollback(self):
         from dokimasia import admin_controller as ac
