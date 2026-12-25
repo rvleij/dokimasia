@@ -184,7 +184,7 @@ def update_folder(src, mailbox: str, folder: str, writer, *, window: dt.date,
         if previous and previous[2] == uv and previous[5] in ('complete','anchor') and previous[3] < next_uid:
             floor = previous[3]
             # Reuse the legacy search when its positive UID lower bound covers the entire v2 range.
-            raw = uids if not must_reset and cursor[1] <= floor else src.search_uid_after(max(1, floor + 1))
+            raw = uids if cursor and not must_reset and cursor[1] <= floor else src.search_uid_after(max(1, floor + 1))
             measured = {uid for uid in raw if floor < uid < next_uid}
         with writer.db, writer.db.cursor() as cur:
             if previous and previous[5]=='open':
@@ -399,18 +399,8 @@ def update_mailbox(args, mailbox: str, writer, thread_map: dict, pairs: set,
             with writer.db, writer.db.cursor() as cur:
                 cur.execute("SELECT to_regclass('relation_scope_v2') IS NOT NULL")
                 if cur.fetchone()[0]:
-                    cur.execute('SELECT 1 FROM relation_scope_v2 WHERE mailbox=%s AND collect', (mailbox,))
-                    if cur.fetchone() is not None:
-                        cur.execute('SAVEPOINT _rel_scope_sent')
-                        try:
-                            cur.execute('SELECT sent_folder FROM relation_scope_v2 WHERE mailbox=%s AND collect', (mailbox,))
-                            scope = cur.fetchone()
-                            relation_sent = scope[0] if scope else None
-                        except Exception:
-                            cur.execute('ROLLBACK TO SAVEPOINT _rel_scope_sent')
-                            relation_sent = None
-                        finally:
-                            cur.execute('RELEASE SAVEPOINT _rel_scope_sent')
+                    scope = rank2.collection_scope(cur, mailbox)
+                    relation_sent = scope[1] if scope else None
         folders = relationship_folders(src.list_folders_detailed())
         if relation_sent:
             with writer.db, writer.db.cursor() as cur:

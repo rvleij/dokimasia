@@ -19,6 +19,7 @@ build/
 state/
 dossiers/
 backups/
+backups-legacy-untrusted/
 .p0-runtime/
 .last-known-good-sha
 

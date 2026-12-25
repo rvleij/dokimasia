@@ -185,7 +185,7 @@ CREATE TABLE IF NOT EXISTS msg_copy (
   PRIMARY KEY (mailbox, folder, uidvalidity, uid));
 
 -- The recipients of every copy, as REAL addresses (lowercase, display names stripped),
--- one row per (copy-message, address, kind). Deliberately plaintext for deterministic
+-- one row per (mailbox, message, address, kind). Deliberately plaintext for deterministic
 -- (14-11-2026): mail and DB both live on his own infrastructure, and plain addresses are
 -- the only way to couple To to From for classification (hashing would make that impossible
 -- and adds nothing on privately-held data). The still-standing hard limits are unchanged:
@@ -193,10 +193,11 @@ CREATE TABLE IF NOT EXISTS msg_copy (
 -- eleven header fields the harvester fetches. BCC is stored only when the header carries
 -- addresses. This table supersedes msg.to_hash (kept below, no longer used for derivation).
 CREATE TABLE IF NOT EXISTS msg_recip (
+  mailbox text NOT NULL,
   mid text REFERENCES msg(mid) ON DELETE CASCADE,
   addr text NOT NULL,
   kind text NOT NULL CHECK (kind IN ('to', 'cc', 'bcc')),
-  PRIMARY KEY (mid, addr, kind));
+  PRIMARY KEY (mailbox, mid, addr, kind));
 DO $$ BEGIN IF to_regclass(format('%I.%I', current_schema(), 'msg_recip_addr')) IS NULL THEN CREATE INDEX IF NOT EXISTS msg_recip_addr ON msg_recip(addr, mid); END IF; END $$;
 
 -- The relation skeleton: ONE row per (mailbox, addr) — an address that only ever mails

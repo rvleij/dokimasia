@@ -300,10 +300,10 @@ class MailboxRlsIsolationPgTests(DecisionFixture, unittest.TestCase):
                         (mb, uid, mid),
                     )
                     cur.execute(
-                        """INSERT INTO dokimasia.msg_recip(mid, addr, kind)
-                           VALUES (%s, %s, 'to')
+                        """INSERT INTO dokimasia.msg_recip(mailbox, mid, addr, kind)
+                           VALUES (%s, %s, %s, 'to')
                            ON CONFLICT DO NOTHING""",
-                        (mid, mb),
+                        (mb, mid, mb),
                     )
                     cur.execute(
                         "SELECT action_id FROM dokimasia.profile_action_outbox WHERE mailbox = %s AND decision_id = %s ORDER BY action_id DESC LIMIT 1",
@@ -348,6 +348,86 @@ class MailboxRlsIsolationPgTests(DecisionFixture, unittest.TestCase):
                     )
                     cur.execute("DELETE FROM dokimasia.mailbox_role_binding WHERE role_name = %s", (role,))
                     cur.execute(f"DROP ROLE IF EXISTS {role}")
+
+    def test_verify_logins_checks_each_mailbox_and_expected_binding(self):
+        specs = [("alice", ALICE_MB, ALICE_PW), ("bob", BOB_MB, BOB_PW)]
+        result = migrate.verify_role_logins(_admin_dsn(), role_passwords={}, mailbox_specs=specs)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual([x["role"] for x in result["verified"]], self._created_roles[:2])
+        for bad in [("alice", BOB_MB, ALICE_PW), ("unbound", ALICE_MB, UNBOUND_PW),
+                    ("alice", ALICE_MB, None)]:
+            result = migrate.verify_role_logins(_admin_dsn(), role_passwords={}, mailbox_specs=[bad])
+            self.assertFalse(result["ok"])
+            self.assertNotIn(ALICE_PW, str(result))
+
+    def test_enrolled_collection_and_publication_with_worker_permissions(self):
+        from datetime import datetime, timezone
+        from psycopg2.extras import Json
+        from dokimasia import relation_facts as facts
+
+        with closing(db()) as admin, admin, admin.cursor() as cur:
+            cur.execute("TRUNCATE relation_scope_v2, relation_run_v2 CASCADE")
+            for address in (ALICE_MB, BOB_MB):
+                cur.execute("""INSERT INTO relation_scope_v2(mailbox, sent_folder, collect)
+                    VALUES (%s, 'Sent', true) ON CONFLICT(mailbox) DO UPDATE SET collect=true""", (address,))
+            cur.execute("ALTER ROLE dokimasia_worker LOGIN PASSWORD 'shared-worker-fixture'")
+        def reset_login():
+            with closing(db()) as admin, admin, admin.cursor() as cur:
+                cur.execute("ALTER ROLE dokimasia_worker NOLOGIN PASSWORD NULL")
+        self.addCleanup(reset_login)
+        for login, pw, folder in (("dokimasia_mb_alice", ALICE_PW, "INBOX"),
+                                  ("dokimasia_worker", "shared-worker-fixture", "Sent")):
+            with closing(psycopg2.connect(_login_dsn(login, pw))) as conn, conn.cursor() as cur:
+                if login == "dokimasia_mb_alice":
+                    self.assertIsNone(facts.collection_scope(cur, BOB_MB, exclusive=True))
+                self.assertEqual(facts.collection_scope(cur, ALICE_MB)[1], "Sent")
+                stamp = datetime.now(timezone.utc)
+                args = (cur, ALICE_MB, folder, folder.lower(), stamp, 777)
+                self.assertEqual(facts.start(*args, 1, [], None)[1], "anchor")
+                previous = facts.latest(cur, ALICE_MB, folder)
+                run, state = facts.start(*args, 2, [2], previous)
+                self.assertEqual(state, "open")
+                self.assertEqual(facts.latest(cur, ALICE_MB, folder)[8], [2])
+                row = (2, "message", stamp, "peer@example.test", None, True, None, "digest",
+                       Json({}), "pending", None, None, None)
+                facts.record(cur, ALICE_MB, folder, 777, run, [row])
+                facts.finish(cur, ALICE_MB, run)
+                self.assertEqual(facts.latest(cur, ALICE_MB, folder)[5], "complete")
+                cur.execute("SELECT item FROM relation_work_v2 WHERE mailbox=%s AND lane='label'", (ALICE_MB,))
+                self.assertIn(("message",), cur.fetchall())
+                with self.assertRaises(psycopg2.errors.InsufficientPrivilege):
+                    facts.record(cur, ALICE_MB, folder, 777, run, [row])
+
+    def test_stale_round_cannot_append_or_publish_after_reenrollment(self):
+        from dokimasia import relation_facts as facts
+        from psycopg2.extras import Json
+        with closing(db()) as admin, admin, admin.cursor() as cur:
+            cur.execute("TRUNCATE relation_scope_v2, relation_run_v2 CASCADE")
+            cur.execute("INSERT INTO relation_scope_v2(mailbox,sent_folder,collect) VALUES (%s,'Sent',true)",
+                        (ALICE_MB,))
+        with closing(psycopg2.connect(_login_dsn("dokimasia_mb_alice", ALICE_PW))) as conn:
+            with conn, conn.cursor() as cur:
+                ids = []
+                for uid in (12, 13):
+                    cur.execute("""INSERT INTO relation_run_v2(mailbox,folder,source,period,uidvalidity,
+                                floor_uid,ceiling_uid,scan_start,measure_start,state,candidates,candidate_uids)
+                                VALUES (%s,'INBOX','inbox',1,1,1,13,now(),now(),'open',1,ARRAY[%s]) RETURNING id""",
+                                (ALICE_MB,uid))
+                    ids.append(cur.fetchone()[0])
+            row = (13, "fixture", None, None, None, True, None, "digest", Json({}), "pending", None, None, None)
+            with self.assertRaises(psycopg2.errors.InsufficientPrivilege), conn, conn.cursor() as cur:
+                facts.record(cur, ALICE_MB, "INBOX", 1, ids[0], [row])
+            with conn, conn.cursor() as cur:
+                facts.record(cur, ALICE_MB, "INBOX", 1, ids[1], [row])
+            with closing(db()) as admin, admin, admin.cursor() as cur:
+                cur.execute("UPDATE relation_scope_v2 SET sent_folder='New Sent' WHERE mailbox=%s", (ALICE_MB,))
+            with self.assertRaises(psycopg2.errors.InsufficientPrivilege), conn, conn.cursor() as cur:
+                facts.record(cur, ALICE_MB, "INBOX", 1, ids[1], [row])
+            with self.assertRaises(psycopg2.errors.InsufficientPrivilege), conn, conn.cursor() as cur:
+                facts.finish(cur, ALICE_MB, ids[1])
+            with conn, conn.cursor() as cur:
+                cur.execute("UPDATE relation_run_v2 SET state='gap',ended_at=now() WHERE id=ANY(%s)", (ids,))
+                self.assertEqual(cur.rowcount, 2)
 
     def test_real_login_mailbox_a_cannot_see_or_mutate_mailbox_b_across_tables_views_and_rpcs(self):
         with closing(psycopg2.connect(_login_dsn("dokimasia_mb_alice", ALICE_PW))) as aconn:
@@ -458,12 +538,15 @@ class MailboxRlsIsolationPgTests(DecisionFixture, unittest.TestCase):
             with closing(psycopg2.connect(_admin_dsn())) as admin_conn, admin_conn.cursor() as acur:
                 acur.execute("SELECT from_addr FROM dokimasia.msg WHERE mid = '<bob-1@example.test>'")
                 self.assertEqual(acur.fetchone()[0], "sender-b@example.test")
-            with self.assertRaises(psycopg2.errors.InsufficientPrivilege):
-                with aconn, aconn.cursor() as cur:
-                    cur.execute(
-                        "SELECT dokimasia.upsert_mailbox_msg_recip(%s, '<bob-1@example.test>', 'forged@evil.test', 'to')",
-                        (ALICE_MB,),
-                    )
+            with aconn, aconn.cursor() as cur:
+                cur.execute(
+                    "SELECT dokimasia.upsert_mailbox_msg_recip(%s, '<bob-1@example.test>', 'forged@evil.test', 'to')",
+                    (ALICE_MB,),
+                )
+                self.assertTrue(cur.fetchone()[0])
+            with closing(psycopg2.connect(_login_dsn("dokimasia_mb_bob", BOB_PW))) as bob, bob.cursor() as cur:
+                cur.execute("SELECT addr FROM dokimasia.msg_recip WHERE mid = '<bob-1@example.test>'")
+                self.assertEqual(cur.fetchall(), [(BOB_MB,)])
             # Alice CAN record her own address on a shared CC'd message
             with aconn, aconn.cursor() as cur:
                 cur.execute(

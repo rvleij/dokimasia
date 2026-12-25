@@ -588,15 +588,25 @@ def verify_role_logins(
     *,
     role_passwords: dict[str, str | None],
     explicit_role_dsns: dict[str, str | None] | None = None,
+    mailbox_specs: list[tuple[str, str, str | None]] | None = None,
 ) -> dict:
     """Open real PostgreSQL connections for every configured non-owner role and verify identity & attributes."""
-    from .service_env import assert_non_owner_dsn
+    from .service_env import assert_non_owner_dsn, mailbox_db_role
 
     host, port, dbname = _connection_coords_from_dsn(dsn)
     explicit = explicit_role_dsns or {}
     verified: list[dict] = []
     failures: list[dict] = []
-    for role_name in _LOGIN_CHECK_ROLES:
+    role_passwords = dict(role_passwords)
+    expected_mailboxes = {}
+    for label, address, password in mailbox_specs or ():
+        role = mailbox_db_role(label)
+        if role in expected_mailboxes or not address.strip() or not password:
+            failures.append({"role": role, "error": "missing or duplicate mailbox login configuration"})
+            continue
+        expected_mailboxes[role] = address.strip().lower()
+        role_passwords[role] = password
+    for role_name in (*_LOGIN_CHECK_ROLES, *expected_mailboxes):
         pw = role_passwords.get(role_name)
         direct = (explicit.get(role_name) or "").strip()
         if not direct and not pw:
@@ -638,7 +648,23 @@ def verify_role_logins(
                     if probe:
                         cur.execute(probe)
                         cur.fetchone()
-                    if role_name in ("dokimasia_worker", "dokimasia_ops"):
+                    if role_name in expected_mailboxes:
+                        cur.execute("SELECT addr FROM dokimasia.mailbox LIMIT 2")
+                        if cur.fetchall() != [(expected_mailboxes[role_name],)]:
+                            raise RuntimeError("mailbox login scope mismatch")
+                        cur.execute("SELECT dokimasia.rls_has_active_mailbox_binding(current_user)")
+                        if not cur.fetchone()[0]:
+                            raise RuntimeError("mailbox login is not active")
+                    if role_name in expected_mailboxes or role_name == "dokimasia_worker":
+                        cur.execute("SELECT decision_id, mailbox, action_id, original_action_id, effective_action, "
+                                    "status FROM dokimasia.profile_manual_portal LIMIT 0")
+                        cur.execute("SELECT mailbox, uidvalidity, uid, definition_version "
+                                    "FROM dokimasia.relation_case_v2 LIMIT 0")
+                        cur.execute("SELECT has_function_privilege("
+                                    "'dokimasia.relation_collection_scope(text,boolean)', 'EXECUTE')")
+                        if not cur.fetchone()[0]:
+                            raise RuntimeError("missing relation collection permission")
+                    if role_name in expected_mailboxes or role_name in ("dokimasia_worker", "dokimasia_ops"):
                         # Check the migrated view and caller permissions without reading contact data.
                         cur.execute("SELECT mailbox, addr, in_n, out_n, in_junk, in_trash, replied, last_seen "
                                     "FROM dokimasia.rel_effective LIMIT 0")
@@ -872,18 +898,22 @@ def _configured_mailbox_role_specs(env: dict[str, str] | os._Environ | None = No
 
     environ = os.environ if env is None else env
     specs: list[tuple[str, str, str | None]] = []
-    try:
-        if not _instance.has_explicit_instance():
-            return specs
-        inst = _instance.current_instance()
-    except Exception:
+    required = environ.get("DOKIMASIA_VERIFY_MAILBOX_ROLES") == "1"
+    if not _instance.has_explicit_instance(env=environ):
+        if required:
+            raise RuntimeError("isolated workers require an instance configuration")
         return specs
+    inst = _instance.current_instance(env=environ)
     for label, entry in sorted(inst.mailboxes.items()):
         if getattr(entry, "portal_only", False) or not getattr(entry, "address", ""):
             continue
         pw = str(environ.get(mailbox_db_env_key(label), "")).strip() or None
+        if required and not pw:
+            raise RuntimeError(f"missing isolated worker credential for {label}")
         if pw is not None:
             specs.append((label, entry.address, pw))
+    if required and not specs:
+        raise RuntimeError("no isolated worker roles configured")
     return specs
 
 
@@ -1289,6 +1319,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.verify_logins:
             result = verify_role_logins(
                 dsn,
+                mailbox_specs=_configured_mailbox_role_specs(),
                 role_passwords={
                     "dokimasia_cards": cards_pw,
                     "dokimasia_worker": worker_pw,

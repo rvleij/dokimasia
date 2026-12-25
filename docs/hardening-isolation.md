@@ -25,7 +25,7 @@ Starting with **`v2026.12.20`** (Compose Schema 2), Dokimasia enforces defense-i
 ## 2. Zero Owner Credentials & Least-Privilege PostgreSQL Roles
 
 - **Runtime services never receive owner credentials:** `PGPASSWORD`, `POSTGRES_PASSWORD`, and owner `DOKIMASIA_DSN` values are projected exclusively to `postgres` and the one-shot `migrate` job (`deploy/env/*` + `dokimasia/service_env.py`). `service_env.validate_rendered()` and `migrate --verify-logins` fail closed if any runtime service references an owner role or custom owner DSN.
-- **Scoped task-justified roles (`025`–`029`):**
+- **Scoped task-justified roles (`025`–`031`):**
   - `dokimasia_worker` (default quickstart) / `dokimasia_mb_<slug>` (isolated per-mailbox mode, inheriting `dokimasia_mailbox_worker_base`): scoped mail, baseline, decision, review-feedback (`profile_manual_portal` non-proof columns only, `029`), and opt-in live-relation access (with shared `lane='live'` provider budget and parent-FK RLS on `relation_corpus_v2`, `029`); `028-mailbox-rls-isolation.sql` enforces PostgreSQL 17 **`RESTRICTIVE` Row-Level Security** bound to `session_user` via `STABLE` lookup (never `IMMUTABLE`, never trusting mutable `current_user` inside `SECURITY DEFINER`), preventing Mailbox A from reading or mutating Mailbox B's mail, history, contacts, decisions, relation corpus, or notice batches.
   - `dokimasia_ops`: scheduled digest/telemetry/feed/cleanup jobs with **zero IMAP credentials** and zero direct mailbox writes.
   - `dokimasia_monitor`: read-only health/monitoring views for `watchdog`.
@@ -40,8 +40,9 @@ Starting with **`v2026.12.20`** (Compose Schema 2), Dokimasia enforces defense-i
 - **Opt-in per-mailbox Compose isolation:** For multi-mailbox installations that want container-level secret, volume, and RLS isolation between mailboxes:
   ```bash
   python3 -m dokimasia.compose_isolation generate --write-env
-  docker compose -f compose.yaml -f compose.isolated.yaml up -d
+  python3 scripts/dokimasia-upgrade-host.py --apply -f compose.yaml -f compose.isolated.yaml
   ```
+  - Include any existing override files and profiles during cutover. The helper checks each login against its expected mailbox and confirms the old shared worker has stopped before starting isolated workers. A profile change alone leaves existing containers running.
   - Generates `compose.isolated.yaml` with one hardened `dokimasia-<label>` container per mailbox (dedicated `dokimasia_mb_<slug>` DB login, single mounted `<mailbox>.toml`, own `dokimasia_state_<slug>` state volume, own `.service-env/dokimasia-<label>` projection, and `deploy/seccomp-app.json`).
   - To revoke a mailbox role cleanly when removing a mailbox:
     ```bash

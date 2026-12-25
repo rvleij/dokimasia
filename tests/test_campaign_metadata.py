@@ -308,6 +308,7 @@ class CampaignTests(unittest.TestCase):
         from dokimasia.store import Store as PgStore
         pg = PgStore.__new__(PgStore)
         pg.dsn = 'TEST-NOT-A-CONNECTION'; pg.mailbox = self.s.mailbox
+        self.s.db.create_function('to_regprocedure', 1, lambda _name: None)
         calls = []
         def execute(sql, params=()):
             calls.append((sql, params))

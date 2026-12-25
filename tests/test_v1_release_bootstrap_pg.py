@@ -274,8 +274,8 @@ class MigrateBaselinePgTests(unittest.TestCase):
             allow_nologin_cards=True,
         )
         self.assertTrue(res1["ok"])
-        self.assertEqual(res1["migration"]["applied"], list(range(1, 30)))
-        self.assertEqual(res1["migration"]["current_version"], 29)
+        self.assertEqual(res1["migration"]["applied"], list(range(1, 32)))
+        self.assertEqual(res1["migration"]["current_version"], 31)
         self.assertEqual(res1["migration"]["phase"], "post-017")
 
         # Verify read-only check passes and fresh defaults are active + UTC
@@ -347,7 +347,7 @@ class MigrateBaselinePgTests(unittest.TestCase):
         self.assertTrue(adopted["ok"])
         self.assertEqual(adopted["adopted"]["status"], "adopted")
         self.assertEqual(adopted["adopted"]["version"], 1)
-        self.assertEqual(adopted["migration"]["current_version"], 29)
+        self.assertEqual(adopted["migration"]["current_version"], 31)
 
         # Subsequent verify passes cleanly and re-running adopt is idempotent
         v_after = migrate.run_migrate(_admin_dsn(), verify_only=True)
@@ -688,7 +688,7 @@ class MigrateBaselinePgTests(unittest.TestCase):
 
         worker = self._worker_login(self._sql_through(26))
         result = migrate.run_migrate(_admin_dsn(), allow_nologin_cards=True)
-        self.assertEqual(result["migration"]["applied"], [27, 28, 29])
+        self.assertEqual(result["migration"]["applied"], [27, 28, 29, 30, 31])
         box = "live@example.org"
         msg = EmailMessage()
         msg["Subject"] = "Bestelling"
@@ -738,7 +738,7 @@ class MigrateBaselinePgTests(unittest.TestCase):
                 cur.execute("SELECT 'dokimasia.rel_effective'::regclass::oid")
                 oid = cur.fetchone()[0]
             result = migrate.run_migrate(_admin_dsn(), allow_nologin_cards=True)
-            self.assertEqual(result["migration"]["applied"], [24, 25, 26, 27, 28, 29])
+            self.assertEqual(result["migration"]["applied"], [24, 25, 26, 27, 28, 29, 30, 31])
             self.assertTrue(migrate.reapply_grants(admin)["ok"])
             with admin, admin.cursor() as cur:
                 cur.execute("SELECT oid,reloptions FROM pg_class WHERE oid='dokimasia.rel_effective'::regclass")
@@ -802,8 +802,8 @@ class MigrateBaselinePgTests(unittest.TestCase):
                         "VALUES (%s, now(), 'from@vendor.example', 'vendor.example')", (mid,))
             cur.execute("INSERT INTO msg_copy(mailbox,folder,uidvalidity,uid,mid,folder_class) "
                         "VALUES (%s,'Archive',1,1,%s,'archive')", (box, mid))
-            cur.executemany("INSERT INTO msg_recip(mid,addr,kind) VALUES (%s,%s,'to')",
-                            [(mid, addr) for addr in ('empty@example.org', 'blocked@example.org')])
+            cur.executemany("INSERT INTO msg_recip(mailbox,mid,addr,kind) VALUES (%s,%s,%s,'to')",
+                            [(box, mid, addr) for addr in ('empty@example.org', 'blocked@example.org')])
             cur.execute("""INSERT INTO contact(mailbox,addr,kind,kind_source,out_n) VALUES
                 (%s,'empty@example.org','onbekend','harvest',0),
                 (%s,'blocked@example.org','geblokkeerd','human',1),

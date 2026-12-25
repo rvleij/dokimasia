@@ -5,12 +5,14 @@ from __future__ import annotations
 
 from contextlib import closing
 from hashlib import sha256
+import io
 import json
 import os
 from pathlib import Path
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 
 import psycopg2
 import psycopg2.errors
@@ -25,6 +27,55 @@ BOB_MB = "bob-bkp@example.test"
 
 
 class BackupRetentionAndQuarantineUnitTests(unittest.TestCase):
+    def test_create_job_reads_dsn_from_stdin_and_checksums_before_restore(self):
+        with tempfile.TemporaryDirectory() as td:
+            backup_dir = Path(td)
+            dsn = "postgresql://dokimasia_backup:private@postgres:5432/mail_db"
+            def dump(cmd, **kwargs):
+                self.assertEqual(kwargs["env"]["PGUSER"], "dokimasia_backup")
+                self.assertEqual(kwargs["env"]["PGOPTIONS"], "-c default_transaction_read_only=on")
+                self.assertNotIn("private", str(cmd))
+                Path(cmd[cmd.index("--file") + 1]).write_bytes(b"PGDMP" + b"x" * 64)
+                return mock.Mock(returncode=0)
+
+            meta = {"backup_role": "dokimasia_backup", "schema_version": 29}
+            out = io.StringIO()
+            with mock.patch.object(backup_job, "_inspect_source_db", return_value=meta) as inspect, \
+                    mock.patch.object(backup_job.subprocess, "run", side_effect=dump), \
+                    mock.patch("sys.stdin", io.StringIO(dsn)), mock.patch("sys.stdout", out):
+                self.assertEqual(backup_job.main([
+                    "create", "--backup-dir", td, "--dsn-stdin", "--expected-schema-version", "29",
+                ]), 0)
+            inspect.assert_called_once_with(dsn, bootstrap_readonly=False)
+            self.assertNotIn("private", out.getvalue())
+            result = json.loads(out.getvalue())
+            path = Path(result["dump_path"])
+            self.assertEqual(path.parent, backup_dir)
+            self.assertEqual(backup_dir.stat().st_mode & 0o777, 0o700)
+            for key in ("dump_path", "meta_path", "sha256_path"):
+                self.assertEqual(Path(result[key]).stat().st_mode & 0o777, 0o600)
+            self.assertEqual(backup_job.verify_backup(path)["sha256"], result["sha256"])
+            path.write_bytes(b"PGDMP-mutated")
+            with mock.patch.object(migrate, "run_migrate") as migrate_run:
+                with self.assertRaisesRegex(backup_job.BackupError, "sha256 mismatch"):
+                    backup_job.restore_backup_three_step(path, target_owner_dsn="dbname=disposable")
+                Path(result["sha256_path"]).unlink()
+                with self.assertRaisesRegex(backup_job.BackupError, "sidecar missing"):
+                    backup_job.restore_backup_three_step(path, target_owner_dsn="dbname=disposable")
+                migrate_run.assert_not_called()
+
+    def test_restore_does_not_apply_sql_from_a_newer_release(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "legacy.dump"
+            path.write_bytes(b"PGDMP" + b"x" * 64)
+            path.with_suffix(".dump.sha256").write_text(sha256(path.read_bytes()).hexdigest())
+            with mock.patch.object(migrate, "run_migrate", side_effect=[{"ok": True}, {"ok": False}]) as run, \
+                    mock.patch.object(backup_job.subprocess, "run", return_value=mock.Mock(returncode=0)):
+                with self.assertRaisesRegex(backup_job.BackupError, "--sql-dir"):
+                    backup_job.restore_backup_three_step(path, target_owner_dsn="dbname=disposable")
+            self.assertEqual(run.call_count, 2)
+            self.assertTrue(run.call_args.kwargs["verify_only"])
+
     def test_quarantine_legacy_backups_moves_to_0700_and_skips_symlinks(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -98,6 +149,49 @@ def _make_docker_pg17_wrapper(wrapper_dir: Path, tool: str, *, sock: str, mount_
     "PostgreSQL test server + PG17 pg_dump/pg_restore or Docker required",
 )
 class BackupAndThreeStepRestorePGTests(DecisionFixture, unittest.TestCase):
+    def test_pre_025_readonly_bootstrap_restores_at_source_version_with_original_grants(self):
+        sock = str(Path(SOCKET).resolve())
+        source, target = (f"{test_db_name()}_{suffix}" for suffix in ("prev", "prev_verify"))
+        source_dsn = f"host={sock} dbname={source} user=postgres"
+        target_dsn = f"host={sock} dbname={target} user=postgres"
+        with closing(psycopg2.connect(host=sock, dbname="postgres", user="postgres")) as admin:
+            admin.autocommit = True
+            with admin.cursor() as cur, tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                sql = root / "sql"
+                sql.mkdir()
+                for path in backup_job.SQL_DIR.glob("[0-9][0-9][0-9]-*.sql"):
+                    if int(path.name[:3]) <= 23:
+                        shutil.copyfile(path, sql / path.name)
+                try:
+                    for dbname in (source, target):
+                        cur.execute(f'CREATE DATABASE "{dbname}"')
+                    migrate.run_migrate(source_dsn, sql_dir=sql, allow_nologin_cards=True)
+                    pg_dump = _native_pg17_tool("pg_dump") or _make_docker_pg17_wrapper(
+                        root, "pg_dump", sock=sock, mount_dir=root,
+                    )
+                    pg_restore = _native_pg17_tool("pg_restore") or _make_docker_pg17_wrapper(
+                        root, "pg_restore", sock=sock, mount_dir=root,
+                    )
+                    result = backup_job.create_backup(
+                        root / "admin-backups", dsn=source_dsn, pg_dump_bin=pg_dump,
+                        bootstrap_readonly=True, expected_schema_version=23,
+                    )
+                    restored = backup_job.restore_backup_three_step(
+                        Path(result["dump_path"]), target_owner_dsn=target_dsn,
+                        allow_nologin_cards=True, sql_dir=sql, pg_restore_bin=pg_restore,
+                    )
+                    self.assertTrue(restored["ok"])
+                    self.assertEqual(restored["step3_grants"]["reapplied"], [23])
+                    with closing(psycopg2.connect(target_dsn)) as conn, conn.cursor() as restored_cur:
+                        restored_cur.execute("SELECT max(version) FROM dokimasia.schema_migration")
+                        self.assertEqual(restored_cur.fetchone()[0], 23)
+                        restored_cur.execute("SELECT has_table_privilege('dokimasia_worker', 'dokimasia.mail', 'SELECT')")
+                        self.assertTrue(restored_cur.fetchone()[0])
+                finally:
+                    for dbname in (source, target):
+                        cur.execute(f'DROP DATABASE IF EXISTS "{dbname}"')
+
     def test_bypassrls_backup_and_full_three_step_restore_with_two_mailboxes(self):
         sock = str(Path(SOCKET).resolve())
         src_db = test_db_name()

@@ -279,6 +279,59 @@ class PreSqlComposeSchemaGuardAndHostUpgradeTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertIsNone(err)
 
+    def test_omitted_or_stale_isolation_overlay_rejected_before_quarantine_and_migration(self):
+        for name, reason in (("dokimasia", "isolated_overlay_omitted"),
+                             ("dokimasia-primary", "regenerate_isolated_overlay")):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as root:
+                (Path(root) / "compose.isolated.yaml").write_text("services: {}")
+                env = {} if name == "dokimasia" else {"DOKIMASIA_MAILBOX_LABEL": "primary"}
+                doc = {"services": {"migrate": {}, name: {"environment": env}}}
+                run = mock.Mock(return_value=subprocess.CompletedProcess([], 0, stdout=json.dumps(doc)))
+                rc, result = hu.run_host_upgrade(Path(root), mode="apply", run_cmd=run)
+                self.assertEqual((rc, result["code"]), (1, reason))
+                run.assert_called_once()
+                self.assertIn("config", run.call_args.args[0])
+
+    def test_default_quarantine_and_isolation_transition_fail_closed(self):
+        rendered = {"services": {
+            "migrate": {"image": "fixture", "volumes": [
+                {"type": "volume", "source": "dokimasia_ops_state", "target": "/state-ops"}],
+                "environment": {"DOKIMASIA_VERIFY_MAILBOX_ROLES": "1", "PGPASSWORD": "owner-fixture"}},
+            "dokimasia-primary": {"environment": {"DOKIMASIA_MAILBOX_LABEL": "primary"}}},
+            "volumes": {"dokimasia_ops_state": {"name": "example_ops"}}}
+        for failure in ("quarantine", "login", "stop", "running", None):
+            seen = []
+            def fake_run(cmd, **kwargs):
+                seen.append(cmd)
+                if "config" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(rendered))
+                if cmd[:2] == ["docker", "run"]:
+                    self.assertIn("type=volume,source=example_ops_legacy_untrusted,target=/state", cmd)
+                    self.assertIn("none", cmd)
+                    self.assertNotIn("owner-fixture", str(cmd))
+                    self.assertNotIn("/admin-backups", str(cmd))
+                    return subprocess.CompletedProcess(cmd, int(failure == "quarantine"), stdout='["old.dump"]')
+                if "--services" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="postgres")
+                if "--verify-logins" in cmd:
+                    return subprocess.CompletedProcess(cmd, int(failure == "login"))
+                if "stop" in cmd:
+                    self.assertEqual(cmd[-1], "dokimasia")
+                    return subprocess.CompletedProcess(cmd, int(failure == "stop"))
+                if "ps" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="abc" if failure == "running" else "")
+                return subprocess.CompletedProcess(cmd, 0, stdout="")
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as root:
+                rc, result = hu.run_host_upgrade(Path(root), mode="apply", run_cmd=fake_run)
+                self.assertEqual(rc == 0, failure is None, result)
+                self.assertEqual(any("up" in cmd for cmd in seen), failure is None)
+                if failure is None:
+                    self.assertEqual(result["quarantined_legacy_backups"], ["old.dump"])
+                    self.assertIn("ps", seen[-2])
+                    self.assertIn("stop", seen[-3])
+                if failure in ("quarantine", "login"):
+                    self.assertFalse(any("stop" in cmd for cmd in seen))
+
     def test_host_upgrade_plan_apply_no_deps_quarantine_and_attested_bridge_hold(self):
         tmp = Path(tempfile.mkdtemp(prefix="dokimasia-upgrade-test-"))
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)

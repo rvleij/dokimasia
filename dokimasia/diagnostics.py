@@ -121,7 +121,7 @@ def history(cur, mailbox, validity, uid):
         if incomplete:
             partial = True
         by_run[row['run_id']] = dict(
-            trace=[], coverage='partial' if incomplete else 'recorded',
+            started=row['started_at'], trace=[], coverage='partial' if incomplete else 'recorded',
             kind=kind, trigger=schema.code(row['trigger_code'], schema.TRIGGERS),
             outcome=schema.code(row['outcome'], schema.OUTCOMES), version=schema.version(row['version']),
             attempt=row['attempt'], duration_ms=row['duration_ms'],
@@ -177,15 +177,18 @@ def history(cur, mailbox, validity, uid):
     for row in (decisions or [])[:64][::-1]:
         ms = round((row['occurred_at'] - epoch).total_seconds() * 1000)
         outcome = schema.code(row['result'], schema.OUTCOMES)
-        runs.append(dict(kind='human', trigger='human', outcome=outcome, duration_ms=None,
+        runs.append(dict(started=row['occurred_at'], kind='human', trigger='human', outcome=outcome, duration_ms=None,
                          offset_ms=ms, events=[dict(stage='decision', outcome=outcome,
                          duration_ms=None, offset_ms=ms, metrics=schema.metrics({'choice': row['choice']}))]))
         humans[row['seq']] = runs[-1]
-    runs.sort(key=lambda r: r['offset_ms'])
+    # Keep database precision until numbering. A decision and the worker
+    # consuming it often share the same rounded millisecond.
+    runs.sort(key=lambda r: (r['started'], {'initial': 0, 'human': 1}.get(r['kind'], 2)))
     # A requested review can be the first instrumented run of an older
     # delivery. Its initiating human decision precedes the worker's start.
     shift = -runs[0]['offset_ms']
     for index, run in enumerate(runs, 1):
+        del run['started']
         run['number'] = index
         if shift:
             run['offset_ms'] += shift

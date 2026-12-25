@@ -11,8 +11,7 @@ Guarantees:
   - Preserves custom overrides (`compose.override.yaml`, `compose.isolated.yaml`) and all
     existing `.env` credentials without overwriting them.
   - Generates ONLY missing runtime role passwords / portal secrets with `0600` permissions.
-  - Quarantines legacy `/state-ops/backups` dumps into host-only `0700`
-    `./backups-legacy-untrusted/` (never copying untrusted dumps into `dokimasia_admin_backups`).
+  - Quarantines legacy dumps in a separate private volume or an explicit host directory.
   - Runs `service_env.prepare()` and `service_env.validate_rendered()` before cutover.
   - Uses `--no-deps` on `migrate`, `migrate --verify`, and `migrate --verify-logins`
     whenever PostgreSQL is already running so existing PostgreSQL containers are NEVER
@@ -24,15 +23,17 @@ Guarantees:
 from __future__ import annotations
 
 import argparse
+from functools import partial
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import subprocess
 import sys
 
-from . import backup_job as _backup_job
+from . import legacy_backups as _backup_job
 from . import service_env as _service_env
 
 EXIT_CUSTOM_EDITS_HOLD = 76
@@ -235,6 +236,56 @@ def is_postgres_running(base_cmd: list[str], *, cwd: Path, run_cmd=_default_run_
     return "postgres" in running
 
 
+def _quarantine_ops_volume(rendered, image, cwd, run_cmd):
+    """Move old dumps without exposing them to a runtime service or the trusted backup volume."""
+    migrate = rendered.get("services", {}).get("migrate", {})
+    mounts = [v for v in migrate.get("volumes", []) if v.get("target") == "/state-ops"]
+    volumes = rendered.get("volumes", {})
+    if not mounts and "dokimasia_ops_state" not in volumes:
+        return []
+    if len(mounts) != 1 or mounts[0].get("type") != "volume":
+        raise _backup_job.BackupError("use --legacy-backup-dir for custom ops storage")
+    source = (volumes.get(mounts[0]["source"]) or {}).get("name", "")
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", source):
+        raise _backup_job.BackupError("invalid ops volume")
+    destination = source + "_legacy_untrusted"
+    if any((v or {}).get("name") == destination for v in volumes.values()):
+        raise _backup_job.BackupError("quarantine volume is mounted by this project")
+    # Use the verified host implementation even if an older image is cached.
+    # Both .19 and .20 have a UID 10001-owned /state for Docker volume copy-up.
+    program = Path(_backup_job.__file__).read_text(encoding="utf-8") + """
+import json
+result = quarantine_legacy_backups(Path('/state-ops/backups'), Path('/state/backups-legacy-untrusted'))
+if result['skipped']:
+    raise BackupError('unexpected legacy backup entries')
+print(json.dumps(result['moved']))
+"""
+    proc = run_cmd([
+        "docker", "run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL",
+        "--security-opt", "no-new-privileges:true", "--user", "10001:10001", "--no-healthcheck",
+        "--mount", f"type=volume,source={source},target=/state-ops",
+        "--mount", f"type=volume,source={destination},target=/state",
+        "--entrypoint", "python", image or migrate["image"], "-I", "-c", program,
+    ], cwd=cwd, timeout=600)
+    if proc.returncode:
+        raise _backup_job.BackupError("legacy backup quarantine failed")
+    moved = json.loads(proc.stdout)
+    if not isinstance(moved, list) or not all(isinstance(item, str) for item in moved):
+        raise _backup_job.BackupError("invalid quarantine result")
+    return moved
+
+
+def _stop_shared_writer(base_cmd, cwd, run_cmd):
+    # Explicitly activate the disabled service for stop/ps only. A profile
+    # change alone leaves a previous deployment's shared writer running.
+    cmd = [*base_cmd, "--profile", "shared-disabled"]
+    stopped = run_cmd([*cmd, "stop", "dokimasia"], cwd=cwd, timeout=120)
+    if stopped.returncode:
+        return False
+    check = run_cmd([*cmd, "ps", "-q", "--status", "running", "dokimasia"], cwd=cwd, timeout=30)
+    return not check.returncode and not check.stdout.strip()
+
+
 def run_host_upgrade(
     install_dir: Path,
     *,
@@ -290,26 +341,47 @@ def run_host_upgrade(
     # 1. Generate missing least-privilege DB / portal env values without overwriting existing ones.
     added_keys = ensure_missing_env_keys(env_path)
 
-    # 2. Quarantine untrusted legacy /state-ops/backups (never copy into dokimasia_admin_backups).
-    quarantined: list[str] = []
-    if legacy_backup_dir is not None and legacy_backup_dir.is_dir():
-        q_res = _backup_job.quarantine_legacy_backups(
-            legacy_backup_dir,
-            install_dir / "backups-legacy-untrusted",
-        )
-        quarantined = list(q_res.get("moved") or []) if isinstance(q_res, dict) else list(q_res)
-
-    # 3. Prepare host service env projections & verify rendered Compose config BEFORE cutover.
+    # 2. Prepare host service env projections & verify rendered Compose config BEFORE cutover.
     if (cfg_dir / "instance.toml").is_file():
-        _service_env.prepare(cfg_dir)
+        _service_env.prepare(cfg_dir, env_file=env_path)
 
+    if config_dir is not None:
+        run_cmd = partial(run_cmd, env={**os.environ, "DOKIMASIA_CONFIG_DIR": str(cfg_dir)})
     base_cmd = _compose_cmd(install_dir, compose_files=compose_files, env_file=env_path, profiles=profiles)
     cfg_proc = run_cmd([*base_cmd, "config", "--format", "json"], cwd=install_dir, timeout=60)
     if cfg_proc.returncode != 0:
         return 1, {"ok": False, "code": "compose_config_failed", "error": "docker compose config failed"}
     rendered = json.loads(cfg_proc.stdout)
     if (cfg_dir / "instance.toml").is_file():
-        _service_env.validate_rendered(cfg_dir, rendered)
+        _service_env.validate_rendered(cfg_dir, rendered, env_file=env_path)
+
+    services = rendered["services"]
+    isolated = any((svc.get("environment") or {}).get("DOKIMASIA_MAILBOX_LABEL")
+                   for svc in services.values())
+    if not isolated and "compose.isolated.yaml" in plan["custom_overrides_preserved"]:
+        return 1, {"ok": False, "code": "isolated_overlay_omitted",
+                   "error": "Include -f compose.yaml -f compose.isolated.yaml and your other overrides."}
+    if isolated:
+        verify = services.get("migrate", {}).get("environment", {}).get("DOKIMASIA_VERIFY_MAILBOX_ROLES")
+        if verify != "1" or "dokimasia" in services or mode == "attested-bridge":
+            return 1, {"ok": False, "code": "regenerate_isolated_overlay",
+                       "error": "Regenerate the isolation overlay and use the explicit Compose cutover."}
+
+    # 3. Quarantine before any schema change. Custom bind mounts require the host path.
+    try:
+        if legacy_backup_dir is None:
+            quarantined = _quarantine_ops_volume(
+                rendered, tag.strip() if mode == "attested-bridge" else "", install_dir, run_cmd)
+        else:
+            if not legacy_backup_dir.is_dir():
+                raise _backup_job.BackupError("legacy directory unavailable")
+            result = _backup_job.quarantine_legacy_backups(legacy_backup_dir, install_dir / "backups-legacy-untrusted")
+            if result["skipped"]:
+                raise _backup_job.BackupError("unexpected legacy backup entries")
+            quarantined = result["moved"]
+    except (OSError, KeyError, ValueError, _backup_job.BackupError, subprocess.TimeoutExpired):
+        return 1, {"ok": False, "code": "legacy_quarantine_failed",
+                   "error": "Check the ops volume or supply --legacy-backup-dir for custom storage."}
 
     if mode == "attested-bridge":
         effective_sha = (target_sha or commit).strip()
@@ -325,6 +397,9 @@ def run_host_upgrade(
                 candidate_max_version=cand_mig,
                 target_sha=effective_sha,
                 cfg=au_cfg,
+                backup_image=tag.strip(),
+                rendered=rendered,
+                compose_project=rendered.get("name") or "dokimasia",
             )
         except Exception as exc:
             return 1, {
@@ -345,7 +420,7 @@ def run_host_upgrade(
         mig_proc = run_cmd(
             [sys.executable, deploy_script, "migrate", "--commit", effective_sha],
             cwd=install_dir,
-            env=bridge_env,
+            env=_service_env.migration_job_environment(bridge_env, rendered),
             timeout=240,
         )
         if mig_proc.returncode != 0:
@@ -405,6 +480,9 @@ def run_host_upgrade(
     login_proc = run_cmd([*base_cmd, "run", "--rm", "--no-deps", "migrate", "--verify-logins"], cwd=install_dir, timeout=60)
     if login_proc.returncode != 0:
         return 1, {"ok": False, "code": "verify_logins_failed", "error": "migrate --verify-logins failed"}
+
+    if isolated and not _stop_shared_writer(base_cmd, install_dir, run_cmd):
+        return 1, {"ok": False, "code": "shared_worker_still_running"}
 
     # 5. Cut over services to Compose Schema 2 (without touching existing postgres if already up).
     services_to_start = sorted(

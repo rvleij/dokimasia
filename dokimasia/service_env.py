@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 from contextlib import ExitStack
 import hashlib
 import ipaddress
@@ -14,7 +15,7 @@ import stat
 import tempfile
 import tomllib
 
-from .instance import load_instance
+from .instance import AutoUpdateCfg, NotificationsCfg, load_instance
 
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 DEFAULT_MAILBOX_KEYS = {"OLLAMA_API_KEY", "DEEPINFRA_API_KEY", "OPENAI_API_KEY", "DOKIMASIA_IMAP_PW_PRIMARY"}
@@ -89,6 +90,23 @@ def build_pg_uri(*, user: str, password: str, host: str, port: str, dbname: str)
     if host.startswith("/"):
         return f"postgresql://{auth}@/{quote(dbname, safe='')}?host={quote(host, safe='')}&port={quote(port, safe='')}"
     return f"postgresql://{auth}@{host}:{port}/{quote(dbname, safe='')}"
+
+
+def migration_job_environment(parent: dict, rendered: dict) -> dict:
+    """Pass only database credentials to the short-lived migration subprocess."""
+    env = dict(parent)
+    source = rendered.get("services", {}).get("migrate", {}).get("environment", {})
+    if source.get("PGPASSWORD"):
+        env["DOKIMASIA_DSN"] = build_pg_uri(
+            user=source.get("PGUSER") or "dokimasia", password=source["PGPASSWORD"],
+            host=source.get("PGHOST") or "postgres", port=source.get("PGPORT") or "5432",
+            dbname=source.get("PGDATABASE") or "dokimasia",
+        )
+    for role in ("CARDS", "WORKER", "OPS", "MONITOR", "BACKUP", "RECOVERY"):
+        key = f"DOKIMASIA_{role}_PGPASSWORD"
+        if source.get(key):
+            env[key] = source[key]
+    return env
 
 
 def resolve_role_dsn_from_env(
@@ -416,6 +434,7 @@ _FIXED_PUBLIC_HOSTS: frozenset[str] = frozenset({
     "api.anthropic.com",
     "generativelanguage.googleapis.com",
     "api.telegram.org",
+    "ntfy.sh",
     "api.search.brave.com",
     "api.tavily.com",
     "www.virustotal.com",
@@ -487,42 +506,39 @@ def _load_dotenv_lookup(env_file: Path) -> dict[str, str]:
     return out
 
 
-def _collect_notify_endpoints(
-    raw_inst: dict,
-    bucket: dict[tuple[str, int], bool],
-    env_lookup: dict[str, str] | None = None,
-) -> None:
-    lookup = env_lookup if env_lookup is not None else dict(os.environ)
-    notify = raw_inst.get("notifications")
-    if isinstance(notify, dict):
-        for key in ("homeserver", "url", "webhook_url", "ntfy_url", "matrix_homeserver"):
-            ep = _extract_url_endpoint(str(notify.get(key) or ""))
-            if ep:
-                _add_egress_entry(bucket, ep[0], ep[1])
-        for sub_name in ("matrix", "ntfy", "webhook", "telegram"):
-            sub = notify.get(sub_name)
-            if not isinstance(sub, dict):
+def _notification_endpoints(
+    notify: NotificationsCfg, env_lookup: dict[str, str],
+) -> dict[tuple[str, int], bool]:
+    """Project only the destination host and port, never a webhook path, token or topic."""
+    bucket: dict[tuple[str, int], bool] = {}
+    backends = {notify.backend}
+    for recipient in notify.recipients.values():
+        backends.update(recipient.backends)
+
+    def add_url(value: object) -> None:
+        if not isinstance(value, str) or not value.strip().lower().startswith(("http://", "https://")):
+            return
+        try:
+            endpoint = _extract_url_endpoint(value)
+        except ValueError:
+            raise ValueError("invalid notification endpoint") from None
+        if endpoint:
+            _add_egress_entry(bucket, *endpoint)
+
+    add_url(notify.matrix.homeserver)
+    add_url(env_lookup.get("DOKIMASIA_MATRIX_HOMESERVER"))
+    if "telegram" in backends:
+        _add_egress_entry(bucket, "api.telegram.org", 443, allow_private=False)
+    if "ntfy" in backends:
+        add_url(notify.ntfy.get("server", "https://ntfy.sh"))
+    recipients = notify.webhook.get("recipients")
+    if isinstance(recipients, Mapping):
+        for label, entry in recipients.items():
+            if not isinstance(entry, Mapping) or "webhook" not in notify.backends_for(label):
                 continue
-            if sub_name == "telegram" and sub.get("enabled", True) and (sub.get("bot_token_env") or sub.get("chat_id")):
-                _add_egress_entry(bucket, "api.telegram.org", 443, allow_private=False)
-            for field_name in ("homeserver", "url", "base_url", "endpoint"):
-                ep = _extract_url_endpoint(str(sub.get(field_name) or ""))
-                if ep:
-                    _add_egress_entry(bucket, ep[0], ep[1])
-            for env_field in ("homeserver_env", "url_env"):
-                env_name = str(sub.get(env_field) or "").strip()
-                if env_name:
-                    ep = _extract_url_endpoint(lookup.get(env_name, ""))
-                    if ep:
-                        _add_egress_entry(bucket, ep[0], ep[1])
-        backend = str(notify.get("backend") or "").strip().lower()
-        if backend == "telegram":
-            _add_egress_entry(bucket, "api.telegram.org", 443, allow_private=False)
-    env_hs = str(lookup.get("DOKIMASIA_MATRIX_HOMESERVER") or "").strip()
-    if env_hs:
-        ep = _extract_url_endpoint(env_hs)
-        if ep:
-            _add_egress_entry(bucket, ep[0], ep[1])
+            key = entry.get("url_env")
+            add_url(env_lookup.get(key) if isinstance(key, str) and key else entry.get("url"))
+    return bucket
 
 
 def _collect_llm_endpoints(section: object, bucket: dict[tuple[str, int], bool]) -> None:
@@ -542,7 +558,8 @@ def _collect_llm_endpoints(section: object, bucket: dict[tuple[str, int], bool])
             _add_egress_entry(bucket, ep[0], ep[1])
 
 
-def build_egress_allowlist(config: Path, *, env_map: dict[str, str] | None = None) -> dict:
+def build_egress_allowlist(config: Path, *, env_map: dict[str, str] | None = None,
+                           env_file: Path | None = None) -> dict:
     """Derive non-secret per-role egress allowlist from `instance.toml` + `mailboxes/*.toml`."""
     inst_path = config / "instance.toml"
     inst = load_instance(inst_path)
@@ -552,18 +569,15 @@ def build_egress_allowlist(config: Path, *, env_map: dict[str, str] | None = Non
     if env_map is not None:
         env_lookup = dict(env_map)
     else:
-        env_lookup = _load_dotenv_lookup(config.parent / ".env")
+        env_lookup = _load_dotenv_lookup(env_file or config.parent / ".env")
         env_lookup.update(os.environ)
 
-    worker_eps: dict[tuple[str, int], bool] = {}
-    ops_eps: dict[tuple[str, int], bool] = {}
-    watchdog_eps: dict[tuple[str, int], bool] = {}
+    notify_eps = _notification_endpoints(inst.notifications, env_lookup)
+    worker_eps = notify_eps.copy()
+    ops_eps = notify_eps.copy()
+    watchdog_eps = notify_eps.copy()
     admin_eps: dict[tuple[str, int], bool] = {}
     per_mailbox_eps: dict[str, list[dict[str, object]]] = {}
-
-    # Notifications (shared across worker, ops, watchdog; never admin)
-    for b in (worker_eps, ops_eps, watchdog_eps):
-        _collect_notify_endpoints(raw_inst, b, env_lookup)
 
     # Fixed worker passive-intel endpoints (strictly public)
     _add_egress_entry(worker_eps, "crt.sh", 443, allow_private=False)
@@ -589,20 +603,19 @@ def build_egress_allowlist(config: Path, *, env_map: dict[str, str] | None = Non
             if ep:
                 _add_egress_entry(worker_eps, ep[0], ep[1])
 
-    # Public threat feeds (ops only)
-    pub_intel = raw_inst.get("public_intel")
-    if isinstance(pub_intel, dict) and pub_intel.get("enabled", True):
-        for fixed_feed in ("raw.githubusercontent.com", "urlhaus.abuse.ch", "openphish.com"):
-            _add_egress_entry(ops_eps, fixed_feed, 443, allow_private=False)
-        for feed_key in ("feed_url", "tactics_url", "hosts_url"):
-            ep = _extract_url_endpoint(str(pub_intel.get(feed_key) or ""))
-            if ep:
-                _add_egress_entry(ops_eps, ep[0], ep[1])
+    # Both feeds in scripts/public_intel_sync.py use this single origin.
+    if inst.features.public_intel_feeds:
+        _add_egress_entry(ops_eps, "raw.githubusercontent.com", 443, allow_private=False)
 
-    # OCI registries: admin always; ops ONLY when auto_update notify_only is enabled
-    au = raw_inst.get("auto_update")
-    au_enabled = isinstance(au, dict) and bool(au.get("enabled", False))
-    au_mode = str(au.get("mode") or "notify_only").strip().lower() if isinstance(au, dict) else "disabled"
+    # Match the updater's TOML precedence and env fallback without importing
+    # the runtime notification/database dependencies on the Compose host.
+    au = inst.auto_update
+    if not inst.auto_update_explicit:
+        au = AutoUpdateCfg(
+            enabled=env_lookup.get("DOKIMASIA_AUTO_UPDATE", "").strip().lower() in {"1", "true", "yes", "on"},
+            mode=env_lookup.get("DOKIMASIA_AUTO_UPDATE_MODE") or au.mode,
+            registry_prefix=env_lookup.get("DOKIMASIA_AUTO_UPDATE_REGISTRY_PREFIX") or au.registry_prefix,
+        )
     oci_hosts = [
         ("ghcr.io", 443),
         ("pkg-containers.githubusercontent.com", 443),
@@ -610,22 +623,20 @@ def build_egress_allowlist(config: Path, *, env_map: dict[str, str] | None = Non
         ("auth.docker.io", 443),
         ("production.cloudflare.docker.com", 443),
     ]
-    if isinstance(au, dict) and au.get("registry"):
-        ep = _extract_url_endpoint(str(au.get("registry")))
-        if ep:
-            oci_hosts.append(ep)
+    registry = _extract_url_endpoint(au.registry_prefix)
+    if au.enabled and registry and registry[0] != "docker.io":
+        oci_hosts.append(registry)
     for h, p in oci_hosts:
-        _add_egress_entry(admin_eps, h, p, allow_private=(h not in _FIXED_PUBLIC_HOSTS))
-        if au_enabled and au_mode == "notify_only":
-            _add_egress_entry(ops_eps, h, p, allow_private=(h not in _FIXED_PUBLIC_HOSTS))
+        _add_egress_entry(admin_eps, h, p, allow_private=False)
+        if au.enabled and au.mode == "notify_only":
+            _add_egress_entry(ops_eps, h, p, allow_private=False)
     _add_egress_entry(admin_eps, "api.github.com", 443, allow_private=False)
     _add_egress_entry(admin_eps, "github.com", 443, allow_private=False)
 
     # Per-mailbox IMAP (worker ONLY — NEVER ops!), LLM, investigator_llm, VT, A2A
     for label, entry in sorted(inst.mailboxes.items()):
         cfg = _load_mailbox_raw_for_host(config, label, entry.config)
-        mb_bucket: dict[tuple[str, int], bool] = {}
-        _collect_notify_endpoints(raw_inst, mb_bucket, env_lookup)
+        mb_bucket = notify_eps.copy()
         _add_egress_entry(mb_bucket, "crt.sh", 443, allow_private=False)
         _add_egress_entry(mb_bucket, "data.iana.org", 443, allow_private=False)
         if tactic_memory_enabled:
@@ -653,13 +664,22 @@ def build_egress_allowlist(config: Path, *, env_map: dict[str, str] | None = Non
             _add_egress_entry(worker_eps, "www.virustotal.com", 443, allow_private=False)
             _add_egress_entry(mb_bucket, "www.virustotal.com", 443, allow_private=False)
 
-        a2a_sec = cfg.get("a2a")
-        if isinstance(a2a_sec, dict) and a2a_sec.get("enabled"):
-            for peer_url in (a2a_sec.get("peers") or []):
-                ep = _extract_url_endpoint(str(peer_url))
+        if inst.features.a2a_agents:
+            # Match config.effective_a2a_agents: mailbox TOML overrides the
+            # same named agent under [mailboxes.<label>.a2a] in instance.toml.
+            agents = {name: agent.endpoint for name, agent in entry.a2a.items()}
+            mailbox_agents = cfg.get("a2a", {})
+            if not isinstance(mailbox_agents, dict):
+                raise ValueError("[a2a] must contain named agent tables")
+            for name, agent in mailbox_agents.items():
+                if not isinstance(agent, dict) or not isinstance(agent.get("endpoint"), str):
+                    raise ValueError("each named A2A agent requires an endpoint")
+                agents[name] = agent["endpoint"]
+            for url in agents.values():
+                ep = _extract_url_endpoint(url)
                 if ep:
-                    _add_egress_entry(worker_eps, ep[0], ep[1])
-                    _add_egress_entry(mb_bucket, ep[0], ep[1])
+                    _add_egress_entry(worker_eps, *ep)
+                    _add_egress_entry(mb_bucket, *ep)
 
         per_mailbox_eps[label] = [
             {"host": h, "port": p, "allow_private": priv}
@@ -684,7 +704,7 @@ def build_egress_allowlist(config: Path, *, env_map: dict[str, str] | None = Non
     }
 
 
-def prepare(config: Path) -> None:
+def prepare(config: Path, *, env_file: Path | None = None) -> None:
     mappings = projections(config)
     per_mb = mailbox_projections(config)
     _prepare_initdb(config.parent)
@@ -723,11 +743,11 @@ def prepare(config: Path) -> None:
     ops_manifest, portal_manifest = build_nonsecret_manifests(config)
     write_container_manifest(config / ".ops-manifest.json", ops_manifest)
     write_container_manifest(config / ".portal-manifest.json", portal_manifest)
-    egress_allowlist = build_egress_allowlist(config)
+    egress_allowlist = build_egress_allowlist(config, env_file=env_file)
     write_container_manifest(config / ".egress-allowlist.json", egress_allowlist)
 
 
-def validate_rendered(config: Path, rendered: dict) -> None:
+def validate_rendered(config: Path, rendered: dict, *, env_file: Path | None = None) -> None:
     """Check effective Compose configuration in memory. Never log the input."""
     services = rendered["services"]
     if not services:
@@ -871,7 +891,7 @@ def validate_rendered(config: Path, rendered: dict) -> None:
             raise ValueError(f"stale per-mailbox service variable names for {svc_name}")
     if "egress-proxy" in services:
         allow_path = config / ".egress-allowlist.json"
-        expected_allow = json.dumps(build_egress_allowlist(config), indent=2, sort_keys=True) + "\n"
+        expected_allow = json.dumps(build_egress_allowlist(config, env_file=env_file), indent=2, sort_keys=True) + "\n"
         if not allow_path.is_file() or allow_path.read_text(encoding="utf-8") != expected_allow:
             raise ValueError("stale .egress-allowlist.json; re-run python -m dokimasia.service_env")
 
@@ -879,17 +899,18 @@ def validate_rendered(config: Path, rendered: dict) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config-dir", type=Path, default=Path(os.environ.get("DOKIMASIA_CONFIG_DIR") or "config"))
+    parser.add_argument("--env-file", type=Path, help="Compose environment file for endpoint selection")
     parser.add_argument("--check", action="store_true", help="validate docker compose config --format json on stdin")
     args = parser.parse_args()
     if args.check:
         try:
-            validate_rendered(args.config_dir, json.load(sys.stdin))
+            validate_rendered(args.config_dir, json.load(sys.stdin), env_file=args.env_file)
         except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
             parser.error("Preflight failed. Re-run preparation and check credentials, principal mapping, overrides and host IP in docs/updating.md.")
         print("Service environment and Compose access checks passed.")
         return
     try:
-        prepare(args.config_dir)
+        prepare(args.config_dir, env_file=args.env_file)
     except (OSError, ValueError, TypeError, KeyError) as exc:
         # Never echo a TOML fragment or the contents of a secret file.
         parser.error(f"Cannot prepare service variable names ({type(exc).__name__}). Check instance and mailbox TOML.")
