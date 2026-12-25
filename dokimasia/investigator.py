@@ -28,7 +28,7 @@ import urllib.request
 from typing import Any
 from urllib.parse import urlparse
 
-from . import attachment_channel, baseline, bills, classify, config, conversation, features, flag_investigation, imap_context, public_suffix, telemetry
+from . import attachment_channel, baseline, bills, classify, config, conversation, features, flag_investigation, fp_domains, imap_context, public_suffix, telemetry
 from . import decision_trace as trace
 from . import policy, public_intel, review_trace
 
@@ -1993,11 +1993,12 @@ def _aged_domain_entry(tool_evidence: dict | None, sender_domain: str) -> tuple[
 def _valid_aged_domain_proof(sender_reg: str, entry: dict) -> dict[str, Any] | None:
     """Verify deterministic passive-intel proof for an aged, well-configured domain.
 
-    Accepts RDAP registration age >= AGED_DOMAIN_MIN_DAYS, or (for EU/GDPR TLDs like .nl/.de/.be
-    where RDAP returns HTTP 200 without creation dates) Certificate Transparency first-seen age
-    >= AGED_DOMAIN_MIN_DAYS, provided neither RDAP nor CT flags the domain as young, the domain
-    is not a shared/multi-tenant platform, RDAP did not return HTTP 404 not_found, and DNS + VT
-    posture are clean.
+    Accepts RDAP registration age >= AGED_DOMAIN_MIN_DAYS, or (for EU/GDPR TLDs like .nl where
+    RDAP returns HTTP 200 without creation dates, and ccTLDs like .de/.at/.ch/.be absent from
+    IANA's RDAP bootstrap where RDAP returns `unavailable` with `reason='unsupported_tld'`)
+    Certificate Transparency first-seen age >= AGED_DOMAIN_MIN_DAYS, provided neither RDAP nor
+    CT flags the domain as young, the domain is not a shared/multi-tenant platform, an
+    authoritative RDAP registry did not return HTTP 404 `not_found`, and DNS + VT posture are clean.
     """
     norm_reg = _normalize_domain(sender_reg)
     if (
@@ -2523,6 +2524,17 @@ def verify_evidence_contract(
 
     shared_compound_vetoes = tuple(flag_investigation.collect_vetoes(_shared_compound_blockers()))
 
+    # Exact reviewed consumer-provider collisions (e.g. posteo.de/posteo.net <-> postnl.nl)
+    # that Phase-1 post-model rules verified as non-impersonating soft lookalikes may proceed
+    # through Stage-2 evidence verification without tripping identity_domain_shared.
+    from_dom_exact = str(sig_facts.get("from_domain") or "").strip().lower().rstrip(".")
+    reviewed_provider_lookalike = bool(
+        has_lookalike_sig
+        and not has_impersonation_sig
+        and sig.get("reviewed_provider_collision") is True
+        and any(from_dom_exact == provider for provider, _ in fp_domains.PROVIDER_COLLISIONS)
+    )
+
     # The identity guard must precede website proof. A lookalike domain cannot
     # establish trust by publishing an account number on its own website.
     if has_impersonation_sig or has_lookalike_sig:
@@ -2531,7 +2543,7 @@ def verify_evidence_contract(
                 yield "identity_dmarc_unverified"
             if not sender_reg:
                 yield "identity_domain_unavailable"
-            if is_freemail_or_shared:
+            if is_freemail_or_shared and not reviewed_provider_lookalike:
                 yield "identity_domain_shared"
             if bill_warning:
                 yield "invoice_anomaly"
@@ -2850,11 +2862,45 @@ def verify_evidence_contract(
             )
 
     # Soft personal impersonation / lookalike signals never fall through to generic Contract 3
-    # without positive Sent, org-baseline, or (for lookalike) aged-domain proof above.
+    # without positive Sent, org-baseline, aged-domain, or (for exact reviewed consumer-provider
+    # collisions only) exact-sender two-way / grounded high-confidence safe corroboration.
     if has_impersonation_sig or has_lookalike_sig:
-        reason = "lookalike_unproven_domain" if has_lookalike_sig else "impersonation_unproven_sender"
-        return decision_result("keep_human", keep_level, reason, evidence_refs,
-                               blocked_reasons=[reason, *shared_compound_vetoes])
+        reviewed_provider_c3_ok = False
+        if reviewed_provider_lookalike and not shared_compound_vetoes and not inv.get("pivot_detected"):
+            rel_in_rp, rel_out_rp = flag_investigation._two_way_counts(relation)
+            rel_junk_rp = int((relation or {}).get("in_junk") or 0)
+            cig_rp = (
+                (ev.get("baselines") or {}).get("contact_identity_graph")
+                if isinstance(ev.get("baselines"), dict)
+                else None
+            ) or (identity_ctx if isinstance(identity_ctx, dict) else None)
+            single_cold_rp = bool(
+                isinstance(cig_rp, dict)
+                and str(cig_rp.get("relationship_origin") or "").strip().lower() == "cold_inbound"
+                and cig_rp.get("distinct_threads_n") is not None
+                and int(cig_rp.get("distinct_threads_n") or 0) < conversation.MATURE_COLD_INBOUND_MIN_THREADS
+            )
+            exact_sender_two_way_rp = bool(
+                rel_in_rp >= 1 and rel_out_rp >= 1 and rel_junk_rp == 0 and not single_cold_rp
+            )
+            grounded_safe_rp = bool(
+                v_obj.verdict == "safe"
+                and inv_conf >= 0.85
+                and not inv.get("pivot_detected")
+                and tool_grounded
+                and not eff_rdap_young
+                and not eff_ct_young
+                and not any(asks.values())
+                and not is_payment_like
+                and not sig.get("rspamd_caught")
+                and not sig.get("ocr_link_hosts")
+                and not sig.get("qr_hosts_external")
+            )
+            reviewed_provider_c3_ok = bool(exact_sender_two_way_rp or grounded_safe_rp)
+        if not reviewed_provider_c3_ok:
+            reason = "lookalike_unproven_domain" if has_lookalike_sig else "impersonation_unproven_sender"
+            return decision_result("keep_human", keep_level, reason, evidence_refs,
+                                   blocked_reasons=[reason, *shared_compound_vetoes])
 
     # Opaque first-party click wrappers must never auto-clear on a cold unproven sender:
     # require DMARC pass, non-freemail/non-shared, zero sensitive asks/payment anomalies, AND
@@ -3101,6 +3147,7 @@ def build_investigator_system_prompt(
         + "Treat BIMI (`has_bimi`/`bimi_has_vmc`), `dkim_selector`, and `dual_use_sender.local_part_role` strictly as advisory context: compromised mature domains still pass BIMI/selector checks, so never clear hard risks on those alone. When get_passive_domain_intel returns `shared_platform: true` (`age_not_tenant_specific: true`), do not treat the platform root domain's age as the tenant's age.\n"
         + "When personal_domain_lookalike or lookalike_domain_soft is present in phase1_signal_codes, call get_passive_domain_intel on the sender's registrable_domain before issuing a final verdict.\n"
         + "If get_passive_domain_intel returns quota_exhausted: true or budget_conserved: true (reason 'quota' or 'cache_only_budget_conserved'), domain age is unknown only because the daily lookup budget was reached or conserved — treat it as missing data, NEVER as evidence of a young or suspicious domain, and do not penalize verdict confidence solely for budget limits.\n"
+        + "Similarly, if get_passive_domain_intel returns rdap.status 'unavailable' (including reason 'unsupported_tld' for ccTLDs absent from the IANA RDAP bootstrap such as .de, .at, .ch, or .be) or 'registered_no_age', registration age is simply not published via IANA RDAP — NEVER describe the domain as unregistered or suspicious on that basis; rely on Certificate Transparency (ct_age_days), DNS posture, and mailbox history instead.\n"
         + "MULTI-TURN GROOMING & PRETEXT CHECKS: Inspect `[THREAD_ORIGIN / TURN 1]`, `relationship_origin` (`cold_inbound` vs `user_initiated`), `origin_pretext_flags`, and `claimed_prior_encounter`. When the sender claims a prior fair/conference/event encounter or mutual introduction, use `search_mailbox_body` with non-PII event/topic keywords to check whether the mailbox actually corroborates attending that event or knowing that contact. Clear genuine corroborated acquaintances quietly as `safe`; escalate uncorroborated cold-inbound pretext -> rapport -> sudden referral/CV/coaching/paid-service/link/off-channel pivots as `review` or `suspicious` with `pivot_detected: true` and explain concisely what changed in the conversation without quoting raw email body text.\n"
         + iban_verify_nudge
         + taint_gate_rule

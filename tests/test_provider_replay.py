@@ -66,6 +66,17 @@ def scenarios():
         yield first
         yield replace(first, id=pool + "/cold", sent=0)
         yield replace(first, id=pool + "/alternate", sender="test-contact@posteo.net")
+        yield replace(first, id=pool + "/own-reply", extra=("Reply-To: Test Contact <test-contact@posteo.de>",))
+        yield replace(
+            first,
+            id=pool + "/reply-quote-abbrev-zip-brand",
+            body="Hallo, d.w.z. postcode 12345 (z.B. Apple laptop).\n> On Tue, Alice <alice@example.org> wrote:\n> Tot dinsdag!",
+        )
+        yield replace(
+            first,
+            id=pool + "/aligned-dkim-no-hfrom",
+            auth=EDGE + "; spf=pass; dkim=pass header.d=posteo.de; dmarc=pass",
+        )
         for name, changes in [
             ("absent", dict(auth="")),
             ("failed", dict(auth=EDGE + "; dmarc=fail header.from=posteo.de")),

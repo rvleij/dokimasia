@@ -2,15 +2,24 @@
 
 Strict safety contract:
 - Only public registrable domains pass `public_registration(domain)`.
-- Allows at most 1 HTTPS redirect to a verified public host (required for rdap.org IANA bootstrap).
+- Resolves authoritative HTTPS RDAP servers directly from the bundled RFC 9224 IANA
+  bootstrap snapshot (`rdap_bootstrap_dns.json`), falling back to `rdap.org` only when
+  the local bootstrap file is unavailable.
+- TLDs absent from IANA's RDAP bootstrap (e.g. `.de`, `.at`, `.ch`, `.be`) fail open
+  immediately as `status='unavailable', reason='unsupported_tld'` without network I/O,
+  without burning daily quota, and without conflating unsupported TLDs with `not_found`.
+- Allows at most 1 HTTPS redirect to a verified public host (required for fallback bootstrap).
 - Strict 2.5s timeout, 64 KB response cap, 7-day PG cache (24h negative cache), 15/day/mailbox quota.
 - Always fails open to status='unavailable' without stalling mail processing.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 import json
 import logging
+from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -22,12 +31,15 @@ from .public_suffix import registrable_domain
 log = logging.getLogger(__name__)
 
 RDAP_URL_TEMPLATE = "https://rdap.org/domain/{domain}"
+RDAP_BOOTSTRAP_FILENAME = "rdap_bootstrap_dns.json"
 TIMEOUT_S = 2.5
 MAX_BYTES = 65_536
 CACHE_TTL_DAYS = 7
 NEG_CACHE_HOURS = 24
 DAILY_QUOTA = 15
 YOUNG_DOMAIN_DAYS = 90
+_BOOTSTRAP_UNSUPPORTED_STATUS = 501
+_BOOTSTRAP_UNSUPPORTED_MARKER = b"unsupported_tld"
 
 
 def public_registration(domain: str) -> bool:
@@ -38,6 +50,90 @@ def public_registration(domain: str) -> bool:
         and dom == registrable_domain(dom)
         and virustotal.public_host("https://" + dom) == dom
     )
+
+
+def _valid_rdap_base_url(raw_url: str) -> str | None:
+    if not isinstance(raw_url, str):
+        return None
+    candidate = raw_url.strip()
+    if not candidate:
+        return None
+    try:
+        parsed = urlparse(candidate)
+    except ValueError:
+        return None
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if (parsed.scheme != "https" or not host or parsed.username or parsed.password
+            or parsed.port is not None or parsed.query or parsed.fragment
+            or virustotal.public_host(f"https://{host}") != host):
+        return None
+    return candidate.rstrip("/")
+
+
+@lru_cache(maxsize=1)
+def _load_iana_bootstrap() -> dict[str, str] | None:
+    """Load RFC 9224 IANA DNS RDAP bootstrap map (tld -> HTTPS base URL).
+
+    Returns None only if the bundled bootstrap file is unreadable or malformed,
+    so callers can degrade safely to the rdap.org redirector with 404 guards.
+    """
+    path = Path(__file__).with_name(RDAP_BOOTSTRAP_FILENAME)
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        log.warning("IANA RDAP bootstrap file unavailable; falling back to rdap.org redirector")
+        return None
+    services = payload.get("services") if isinstance(payload, dict) else None
+    if not isinstance(services, list) or not services:
+        return None
+    mapping: dict[str, str] = {}
+    for entry in services:
+        if not isinstance(entry, list) or len(entry) < 2:
+            continue
+        tlds, urls = entry[0], entry[1]
+        if not isinstance(tlds, list) or not isinstance(urls, list):
+            continue
+        https_base = None
+        for raw_url in urls:
+            valid = _valid_rdap_base_url(raw_url)
+            if valid is not None:
+                https_base = valid
+                break
+        if not https_base:
+            continue
+        for raw_tld in tlds:
+            if not isinstance(raw_tld, str):
+                continue
+            tld = raw_tld.strip().lower().rstrip(".")
+            if tld:
+                mapping[tld] = https_base
+    return mapping or None
+
+
+def resolve_rdap_url(domain: str, *, bootstrap: Mapping[str, str] | None = None) -> tuple[str | None, bool]:
+    """Resolve an authoritative RDAP domain URL via RFC 9224 IANA bootstrap.
+
+    Returns `(url, is_bootstrap_redirector)`:
+    - `(authoritative_url, False)` when the TLD is present in the IANA bootstrap registry.
+    - `(None, False)` when the IANA bootstrap registry is loaded and the TLD has no RDAP service.
+    - `(rdap_org_url, True)` only when the local bootstrap registry could not be loaded.
+    """
+    dom = (domain or "").strip().lower().rstrip(".")
+    if not dom:
+        return None, False
+    table = bootstrap if bootstrap is not None else _load_iana_bootstrap()
+    if table is None:
+        return RDAP_URL_TEMPLATE.format(domain=dom), True
+    labels = dom.split(".")
+    # RFC 9224 longest-suffix label match (typically TLD = labels[-1]).
+    for i in range(1, len(labels)):
+        suffix = ".".join(labels[i:])
+        base = table.get(suffix)
+        if base:
+            valid = _valid_rdap_base_url(base)
+            if valid:
+                return f"{valid}/domain/{dom}", False
+    return None, False
 
 
 class _SafeRdapRedirect(HTTPRedirectHandler):
@@ -91,6 +187,11 @@ def _default_transport(url: str, timeout: float) -> tuple[int, bytes]:
     import os
     from urllib.request import ProxyHandler
 
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if parsed.scheme != "https" or not host or virustotal.public_host(f"https://{host}") != host:
+        return 0, b""
+
     broker_url = os.environ.get("DOKIMASIA_EGRESS_FETCH_URL", "").strip()
     if broker_url:
         token = os.environ.get("DOKIMASIA_EGRESS_FETCH_TOKEN", "").strip()
@@ -107,29 +208,59 @@ def _default_transport(url: str, timeout: float) -> tuple[int, bytes]:
         with opener.open(req, timeout=timeout) as resp:
             data = json.loads(resp.read(MAX_BYTES * 2).decode("utf-8", errors="replace"))
         if not isinstance(data, dict) or not data.get("ok"):
-            return int((data or {}).get("status") or 502), b""
+            code = int((data or {}).get("status") or 502)
+            final_host = (urlparse(str((data or {}).get("url") or url)).hostname or "").strip().lower().rstrip(".")
+            if code == 404 and host == "rdap.org" and final_host == "rdap.org":
+                return _BOOTSTRAP_UNSUPPORTED_STATUS, _BOOTSTRAP_UNSUPPORTED_MARKER
+            return code, b""
         return int(data.get("status") or 200), base64.b64decode(str(data.get("body_b64") or ""), validate=True)
 
     req = Request(url, headers={"Accept": "application/rdap+json, application/json", "User-Agent": "dokimasia-rdap/1.0"})
-    opener = build_opener(_SafeRdapRedirect(max_hops=1))
+    redirect_handler = _SafeRdapRedirect(max_hops=1)
+    opener = build_opener(redirect_handler)
     try:
         with opener.open(req, timeout=timeout) as resp:
             return int(getattr(resp, "status", 200)), resp.read(MAX_BYTES + 1)
     except HTTPError as err:
-        return int(err.code), b""
+        code = int(err.code)
+        err_host = (urlparse(getattr(err, "url", "") or url).hostname or "").strip().lower().rstrip(".")
+        # rdap.org returns 404 directly (without redirecting) when a TLD is absent from IANA's
+        # bootstrap registry. Never conflate that with an authoritative registry 404 (not_found).
+        if code == 404 and host == "rdap.org" and (redirect_handler.hops == 0 or err_host == "rdap.org"):
+            return _BOOTSTRAP_UNSUPPORTED_STATUS, _BOOTSTRAP_UNSUPPORTED_MARKER
+        return code, b""
 
 
 def fetch_domain_age(domain: str, *, timeout: float = TIMEOUT_S,
-                     transport=_default_transport, now: datetime | None = None) -> dict:
+                     transport=_default_transport, now: datetime | None = None,
+                     bootstrap: Mapping[str, str] | None = None) -> dict:
     dom = (domain or "").strip().lower().rstrip(".")
     if not public_registration(dom):
         return {"domain": dom, "status": "unavailable", "created_at": None, "age_days": None, "young": False}
     now_dt = now or datetime.now(timezone.utc)
-    url = RDAP_URL_TEMPLATE.format(domain=dom)
+    url, _is_redirector = resolve_rdap_url(dom, bootstrap=bootstrap)
+    if url is None:
+        return {
+            "domain": dom,
+            "status": "unavailable",
+            "reason": "unsupported_tld",
+            "created_at": None,
+            "age_days": None,
+            "young": False,
+        }
     try:
         status_code, raw = transport(url, timeout)
     except Exception:
         return {"domain": dom, "status": "unavailable", "created_at": None, "age_days": None, "young": False}
+    if status_code == _BOOTSTRAP_UNSUPPORTED_STATUS and raw == _BOOTSTRAP_UNSUPPORTED_MARKER:
+        return {
+            "domain": dom,
+            "status": "unavailable",
+            "reason": "unsupported_tld",
+            "created_at": None,
+            "age_days": None,
+            "young": False,
+        }
     if status_code == 404:
         return {"domain": dom, "status": "not_found", "created_at": None, "age_days": None, "young": False}
     if status_code != 200 or not raw or len(raw) > MAX_BYTES:
@@ -174,6 +305,11 @@ def lookup_domain_age(store, domain: str, *, transport=_default_transport,
     empty = {"domain": dom, "status": "unavailable", "created_at": None, "age_days": None, "cached": False, "young": False}
     if not public_registration(dom):
         return empty
+    # Short-circuit TLDs absent from IANA's RDAP bootstrap before touching PG or consuming quota.
+    # This also immediately bypasses any stale negative `not_found` cache entries for ccTLDs like .de/.at/.ch.
+    url, _ = resolve_rdap_url(dom)
+    if url is None:
+        return {**empty, "reason": "unsupported_tld"}
     db = getattr(store, "db", None)
     mailbox = getattr(store, "mailbox", "") or ""
     if db is None or not getattr(store, "dsn", None):

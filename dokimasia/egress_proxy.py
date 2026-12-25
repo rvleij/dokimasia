@@ -537,16 +537,28 @@ def _validate_path_b_url(
         canonical = f"https://{host}{norm_path}"
         return True, "", host, norm_path, canonical
 
-    # purpose == "rdap": hop 0 strictly pinned to rdap.org/domain/<reg_domain>;
+    # purpose == "rdap": hop 0 strictly pinned to the exact authoritative RFC 9224 IANA
+    # bootstrap URL (dokimasia/rdap_bootstrap_dns.json) or rdap.org/domain/<reg_domain> fallback;
     # hop 1 redirect MUST remain an RDAP /.../domain/<same_reg_domain> lookup on a public HTTPS host.
+    if ".." in raw_path:
+        return False, "invalid_rdap_path", "", "", ""
+    rdap_any_re = re.compile(r"^/(?:[a-z0-9._-]+/)*domain/([a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)$", re.IGNORECASE)
+    canonical = f"https://{host}{raw_path}"
     if hop == 0:
-        if host != "rdap.org":
-            return False, "rdap_host_not_allowed", "", "", ""
-        m = _RDAP_PATH_RE.fullmatch(raw_path)
-        if not m or not rdap.public_registration(m.group(1)):
+        m = rdap_any_re.fullmatch(raw_path)
+        if not m:
             return False, "invalid_rdap_path", "", "", ""
+        dom = m.group(1).lower()
+        if not rdap.public_registration(dom):
+            return False, "invalid_rdap_path", "", "", ""
+        allowed_hop0: set[str] = {f"https://rdap.org/domain/{dom}"}
+        auth_url, _is_redir = rdap.resolve_rdap_url(dom)
+        if auth_url:
+            allowed_hop0.add(auth_url.lower())
+        if canonical.lower() not in allowed_hop0:
+            return False, "rdap_host_not_allowed", "", "", ""
     else:
-        if ".." in raw_path or not requested_rdap_domain:
+        if not requested_rdap_domain:
             return False, "invalid_rdap_redirect_path", "", "", ""
         redir_re = re.compile(
             rf"^/(?:[a-z0-9._-]+/)*domain/{re.escape(requested_rdap_domain)}$",
@@ -554,7 +566,6 @@ def _validate_path_b_url(
         )
         if not redir_re.fullmatch(raw_path):
             return False, "invalid_rdap_redirect_path", "", "", ""
-    canonical = f"https://{host}{raw_path}"
     return True, "", host, raw_path, canonical
 
 
@@ -606,7 +617,7 @@ def execute_public_get_fetch(
                 "url": canonical_url or url,
             }
         if hop == 0 and purpose == "rdap":
-            m_rdap = _RDAP_PATH_RE.fullmatch(path)
+            m_rdap = re.fullmatch(r"^/(?:[a-z0-9._-]+/)*domain/([a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)$", path, re.IGNORECASE)
             requested_rdap_domain = m_rdap.group(1).lower() if m_rdap else ""
         if hop == 0 and purpose == "sender_website" and not expected_domain:
             from . import public_suffix
