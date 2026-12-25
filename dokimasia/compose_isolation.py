@@ -217,6 +217,7 @@ def render_isolated_compose(config_dir: Path) -> tuple[str, list[dict[str, str]]
             "      - /tmp:rw,noexec,nosuid,nodev,size=64m",
             "    security_opt:",
             "      - no-new-privileges:true",
+            "      - seccomp=${DOKIMASIA_APP_SECCOMP:-./deploy/seccomp-app.json}",
             "    cap_drop:",
             "      - ALL",
             "    pids_limit: 128",

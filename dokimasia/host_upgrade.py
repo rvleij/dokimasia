@@ -41,6 +41,7 @@ COMPOSE_SCHEMA_TARGET = 2
 MANAGED_COMPOSE_FILES = (
     "compose.yaml",
     "deploy/compose.auto-update.yaml",
+    "deploy/seccomp-app.json",
     "deploy/env/shared",
     "deploy/env/dokimasia",
     "deploy/env/egress-proxy",
