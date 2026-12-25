@@ -100,6 +100,7 @@ services:
       - /tmp:rw,noexec,nosuid,nodev,size=64m
     security_opt:
       - no-new-privileges:true
+      - seccomp=${DOKIMASIA_APP_SECCOMP:-./deploy/seccomp-app.json}
     cap_drop:
       - ALL
     pids_limit: 64
@@ -137,6 +138,7 @@ services:
       - /tmp:rw,noexec,nosuid,nodev,size=32m
     security_opt:
       - no-new-privileges:true
+      - seccomp=${DOKIMASIA_APP_SECCOMP:-./deploy/seccomp-app.json}
     cap_drop:
       - ALL
     pids_limit: 128
@@ -200,6 +202,7 @@ services:
       - /tmp:rw,noexec,nosuid,nodev,size=64m
     security_opt:
       - no-new-privileges:true
+      - seccomp=${DOKIMASIA_APP_SECCOMP:-./deploy/seccomp-app.json}
     cap_drop:
       - ALL
     pids_limit: 128
@@ -276,6 +279,7 @@ services:
       - /tmp:rw,noexec,nosuid,nodev,size=64m
     security_opt:
       - no-new-privileges:true
+      - seccomp=${DOKIMASIA_APP_SECCOMP:-./deploy/seccomp-app.json}
     cap_drop:
       - ALL
     pids_limit: 128
@@ -362,6 +366,7 @@ services:
       - /tmp:rw,noexec,nosuid,nodev,size=64m
     security_opt:
       - no-new-privileges:true
+      - seccomp=${DOKIMASIA_APP_SECCOMP:-./deploy/seccomp-app.json}
     cap_drop:
       - ALL
     pids_limit: 64
@@ -468,6 +473,7 @@ services:
       - /tmp:rw,noexec,nosuid,nodev,size=64m
     security_opt:
       - no-new-privileges:true
+      - seccomp=${DOKIMASIA_APP_SECCOMP:-./deploy/seccomp-app.json}
     cap_drop:
       - ALL
     pids_limit: 128
@@ -549,6 +555,7 @@ services:
       - /tmp:rw,noexec,nosuid,nodev,size=64m
     security_opt:
       - no-new-privileges:true
+      - seccomp=${DOKIMASIA_APP_SECCOMP:-./deploy/seccomp-app.json}
     cap_drop:
       - ALL
     pids_limit: 128
@@ -620,6 +627,7 @@ services:
       - /tmp:rw,noexec,nosuid,nodev,size=64m
     security_opt:
       - no-new-privileges:true
+      - seccomp=${DOKIMASIA_APP_SECCOMP:-./deploy/seccomp-app.json}
     cap_drop:
       - ALL
     pids_limit: 128

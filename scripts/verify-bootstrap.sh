@@ -55,6 +55,7 @@ stage_repo_skeleton() {
   cp -a "${ROOT_DIR}/config/mailbox.example.toml" "${dest}/config/mailbox.example.toml"
   cp -a "${ROOT_DIR}/deploy/env" "${dest}/deploy/env"
   cp -a "${ROOT_DIR}/deploy/initdb" "${dest}/deploy/initdb"
+  cp -a "${ROOT_DIR}/deploy/seccomp-app.json" "${dest}/deploy/seccomp-app.json"
   cp -a "${ROOT_DIR}/dokimasia" "${dest}/dokimasia"
 }
 

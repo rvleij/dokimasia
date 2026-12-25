@@ -84,10 +84,20 @@ _RESULT_FIELDS = {
 }
 _EMPTY_RESULTS = {
     'limit', 'encrypted', 'invalid', 'unsupported', 'invalid_output', 'timeout',
-    'sandbox_failed', 'sandbox_unavailable', 'invalid_request',
+    'sandbox_failed', 'sandbox_unavailable', 'invalid_request', 'busy',
 }
 _HOST = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+')
 _REASON = re.compile(r'[a-z0-9_]{1,64}')
+_MAILBOX_TAG = re.compile(r'[a-z0-9][a-z0-9._-]{0,47}')
+MAX_HEADER_EXTRA = 64
+
+
+def normalize_mailbox_tag(raw) -> str:
+    """Return a bounded ASCII mailbox fairness tag, or '' when absent/invalid."""
+    if not isinstance(raw, str):
+        return ''
+    cand = raw.strip().lower()
+    return cand if _MAILBOX_TAG.fullmatch(cand) else ''
 
 
 def _unique_fields(pairs):
@@ -235,7 +245,7 @@ def report_attachment(number, kind, status, duration_ms=0, *, diagnostics=None, 
         pass  # Diagnostics must not change coverage or verdicts.
 
 
-def extract_external(kind, data, *, deadline=None, diagnostics=None):
+def extract_external(kind, data, *, deadline=None, diagnostics=None, mailbox=None):
     if kind not in ALLOWED_KINDS or len(data) > MAX_INPUT:
         return {'status': 'limit'}
     now = time.monotonic()
@@ -244,8 +254,19 @@ def extract_external(kind, data, *, deadline=None, diagnostics=None):
         return {'status': 'timeout'}
     try:
         request = kind.encode('ascii')
-        versions = (request.upper(), request) if diagnostics is not None and data else (request,)
-        for wire_kind in versions:
+        mb_tag = normalize_mailbox_tag(
+            mailbox if mailbox is not None else os.environ.get('DOKIMASIA_MAILBOX_LABEL', '')
+        ) if data else ''
+        if diagnostics is not None and data:
+            base_versions = (request.upper(), request)
+        else:
+            base_versions = (request,)
+        if mb_tag:
+            tagged = base_versions[0] + b';mb=' + mb_tag.encode('ascii')
+            versions = (tagged, *base_versions)
+        else:
+            versions = base_versions
+        for idx, wire_kind in enumerate(versions):
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -254,12 +275,13 @@ def extract_external(kind, data, *, deadline=None, diagnostics=None):
                 sock.connect(os.environ.get('DOKIMASIA_EXTRACTOR_SOCKET', SOCKET))
                 send(sock, wire_kind + b'\n' + data, deadline)
                 raw = receive(sock, MAX_OUTPUT, deadline)
+            is_last = idx == len(versions) - 1
             if wire_kind == request:
                 return decode_result(raw)
             result = decode_frame(raw, diagnostics, from_server=True)
-            if result != {'status': 'invalid_request'} or b'\x1e' in raw:
+            if is_last or result != {'status': 'invalid_request'} or b'\x1e' in raw:
                 return result
-            # Only an explicit v1 refusal retries, sharing the initial deadline.
+            # Only an explicit refusal from an older server retries, sharing the initial deadline.
     except TimeoutError:
         return {'status': 'timeout'}
     except (OSError, ValueError):
