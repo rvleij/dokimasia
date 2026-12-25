@@ -2423,7 +2423,9 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
         result["attachment_coverage_status"] = att_cov_status
     if tracker_decisions: result['tracker_decisions'] = sorted(tracker_decisions)
     if collision_decisions: result['collision_decisions'] = sorted(collision_decisions)
-    if msg.get("List-Unsubscribe") or msg.get("List-ID") or msg.get("Feedback-ID"):
+    if "opaque_click_wrapper" in signal_codes and (
+        msg.get("List-Unsubscribe") or msg.get("List-ID") or msg.get("Feedback-ID")
+    ):
         result["bulk_esp_header"] = True
     if vt_context: result['vt_context'] = vt_context
     if payment is not None: result['payment'] = payment

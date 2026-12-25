@@ -247,7 +247,14 @@ def build_job_payload(
         "signal_codes": list(signals.get("signal_codes") or ())[:20],
         "raises": list(signals.get("raises") or ())[:12],
         "bulk": bool(signals.get("bulk")),
-        **({"bulk_esp_header": True} if signals.get("bulk_esp_header") is True else {}),
+        **(
+            {"bulk_esp_header": True}
+            if (
+                signals.get("bulk_esp_header") is True
+                or str(signals.get("bulk") or "").strip().lower() in ("list-unsubscribe", "list-id", "feedback-id")
+            )
+            else {}
+        ),
         "rspamd_caught": bool(signals.get("rspamd_caught")),
         "learned_spam": bool(signals.get("learned_spam")),
         "history_hits": int(signals.get("history_hits") or 0),
