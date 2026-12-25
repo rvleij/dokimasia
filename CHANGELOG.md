@@ -10,7 +10,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Sta
 
 [Release notes](docs/releases/v2026.12.21.md) · [Upgrade guide](docs/updating.md)
 
-Standard in-place upgrade from `v2026.12.20` / `v2026.12.20.1` (Docker Compose >= 2.24.0; includes migration `032` for durable quarantine flag/label marking with PostgreSQL 17 mailbox isolation). Includes 4 pull requests (linked in the release notes).
+Standard in-place upgrade from `v2026.12.20` / `v2026.12.20.1` (Docker Compose >= 2.24.0; includes migration `032` for durable quarantine flag/label marking with PostgreSQL 17 mailbox isolation). Includes 5 pull requests (linked in the release notes).
 
 ### Detection & Accuracy
 
