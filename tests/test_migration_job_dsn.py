@@ -2,6 +2,7 @@
 import importlib.util
 from pathlib import Path
 import unittest
+from unittest import mock
 
 from psycopg2.extensions import parse_dsn
 
@@ -78,3 +79,30 @@ class MigrationJobDsnTests(unittest.TestCase):
                     self.assertNotIn('DOKIMASIA_WORKER_PGPASSWORD', parent)
         fallback = {'DOKIMASIA_PG_DSN': alternate}
         self.assertEqual(service_env.migration_job_environment(fallback, {}), fallback)
+
+
+    def test_compose_uses_service_defaults_while_attested_jobs_rewrite_loopback(self):
+        env = dict(PGUSER="owner", PGPASSWORD="fixture", PGHOST="postgres", PGDATABASE="app")
+        rendered = {"services": {"migrate": {"environment": env}}}
+        env["DOKIMASIA_DSN"] = "dbname=app"
+        check = service_env.project_migration_credentials
+        self.assertEqual(check(rendered, attested=False), ("owner", "app", "fixture"))
+        env["DOKIMASIA_DSN"] = "host=localhost port=5544 user=owner password=fixture dbname=app"
+        with self.assertRaises(ValueError):
+            check(rendered, attested=False)
+        self.assertEqual(check(rendered, attested=True), ("owner", "app", "fixture"))
+        env["PGHOSTADDR"] = "192.0.2.1"
+        env["DOKIMASIA_DSN"] = "dbname=app"
+        with self.assertRaises(ValueError):
+            check(rendered, attested=False)
+
+    def test_discovery_refuses_ambiguous_projects_and_prefers_worker_over_portal(self):
+        for result in ("", "pg1\npg2\n"):
+            with mock.patch.object(deploy.d, "command", return_value=result) as command:
+                with self.assertRaises(ValueError):
+                    deploy._discover_postgres_target()
+                command.assert_called_once()
+        info = ('[{"Config":{"Labels":{"com.docker.compose.service":"postgres"}},'
+                '"NetworkSettings":{"Networks":{"app_db_portal_net":{},"app_db_worker_net":{}}}}]')
+        with mock.patch.object(deploy.d, "command", side_effect=["pg1", info]):
+            self.assertEqual(deploy._discover_postgres_target(), ("app_db_worker_net", "postgres"))

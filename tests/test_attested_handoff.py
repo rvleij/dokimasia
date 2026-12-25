@@ -58,6 +58,20 @@ class AttestedHandoffTests(unittest.TestCase):
             services['migrate']['environment'] = {'DOKIMASIA_COMPOSE_SCHEMA': '2'}
             deployed.validate_attested_services(services)
 
+    def test_complete_managed_overlay_keeps_public_base_and_extractor_intact(self):
+        base = (ROOT / 'compose.yaml').read_bytes()
+        tags = {name: 'dokimasia:old' for name in deployed.active_services().values()
+                if name != deployed.EXTRACTOR}
+        extractor = b"  attachment-extractor:\n    image: dokimasia:extractor\n"
+        declarations = ''.join(f'  {name}:\n    image: {tag}\n' for name, tag in tags.items()).encode()
+        overlay = b'services:\n' + declarations + extractor
+        unchanged, patched = cli.patch_application_images(base, overlay, tags, 'dokimasia:new')
+        self.assertEqual(unchanged, base)
+        self.assertEqual(patched, overlay.replace(b'dokimasia:old', b'dokimasia:new'))
+        with self.assertRaises(ValueError):
+            cli.patch_application_images(base, overlay.replace(b'dokimasia:old', b'dokimasia:drift', 1),
+                                         tags, 'dokimasia:new')
+
     def test_compose_uses_configured_env_file_for_all_operations(self):
         with patch.dict(os.environ, {'DOKIMASIA_ENV_FILE': '/config/external.env'}):
             for operation in ('up', 'config', 'ps'):

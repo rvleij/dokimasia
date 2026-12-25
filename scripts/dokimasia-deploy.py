@@ -19,6 +19,10 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from dokimasia import deployed as d
+from dokimasia.service_env import (
+    _parse_libpq_kv_dsn as _parse_libpq_kv_dsn,
+    container_dsn_for_migrate as _container_dsn_for_migrate,
+)
 from dokimasia.integrity import (
     EXTRACTOR_FILES, EXTRACTOR_LABEL, IMAGE, PROFILE_MANUAL_MIGRATION,
     REVIEW_V3_MIGRATION, atomic_json, build_manifest, file_manifest, manifest_sha,
@@ -173,6 +177,22 @@ def patched_compose(raw, current, tag):
     if changed != set(current):
         raise ValueError('incomplete Compose application image declarations')
     return ''.join(lines).encode()
+
+
+def patch_application_images(base, overlay, current, tag):
+    """Update one complete set of literal fleet declarations, preserving the public base.
+
+    Older operator layouts own all app tags in their base. A managed overlay on
+    top of the public runner must own the complete attested fleet instead.
+    Refuse partial ownership before writing either declaration.
+    """
+    unit = None
+    for line in overlay.decode().splitlines():
+        if match := re.fullmatch(r'  ([\w-]+):\s*', line):
+            unit = match[1]
+        if unit in current and line.startswith('    image: '):
+            return base, patched_compose(overlay, current, tag)
+    return patched_compose(base, current, tag), overlay
 
 
 def compose_images():
@@ -366,154 +386,6 @@ MIGRATE_LOCK_TIMEOUT_S = 15.0
 MIGRATE_LOCK_POLL_S = 0.25
 
 
-def _is_loopback_pg_host(raw_host: str) -> bool:
-    """Return True if a PostgreSQL host/hostaddr points to local loopback, unspecified, or a Unix socket."""
-    h = str(raw_host or '').strip()
-    if not h or h.startswith('/'):
-        return True
-    unbracketed = h[1:-1] if (h.startswith('[') and h.endswith(']')) else h
-    if unbracketed.rstrip('.').lower() == 'localhost':
-        return True
-    try:
-        ip = ipaddress.ip_address(unbracketed)
-        ip = getattr(ip, 'ipv4_mapped', None) or ip
-        return bool(ip.is_loopback or ip.is_unspecified)
-    except ValueError:
-        return False
-
-
-def _parse_libpq_kv_dsn(raw: str) -> list[tuple[str, str]] | None:
-    """Parse a libpq keyword=value DSN respecting spaces around '=' and single-quoted \\' / \\\\ escapes."""
-    n = len(raw)
-    i = 0
-    pairs: list[tuple[str, str]] = []
-    while i < n:
-        while i < n and raw[i].isspace():
-            i += 1
-        if i >= n:
-            break
-        k_start = i
-        while i < n and not raw[i].isspace() and raw[i] != '=':
-            i += 1
-        key = raw[k_start:i]
-        if not key:
-            return None
-        while i < n and raw[i].isspace():
-            i += 1
-        if i >= n or raw[i] != '=':
-            return None
-        i += 1  # consume '='
-        while i < n and raw[i].isspace():
-            i += 1
-        if i >= n:
-            pairs.append((key, ''))
-            break
-        if raw[i] == "'":
-            i += 1
-            val_chars: list[str] = []
-            closed = False
-            while i < n:
-                ch = raw[i]
-                if ch == '\\' and i + 1 < n:
-                    val_chars.append(raw[i + 1])
-                    i += 2
-                    continue
-                if ch == "'":
-                    i += 1
-                    closed = True
-                    break
-                val_chars.append(ch)
-                i += 1
-            if not closed:
-                return None
-            pairs.append((key, ''.join(val_chars)))
-        else:
-            val_chars = []
-            while i < n and not raw[i].isspace():
-                ch = raw[i]
-                if ch == '\\' and i + 1 < n:
-                    val_chars.append(raw[i + 1])
-                    i += 2
-                    continue
-                val_chars.append(ch)
-                i += 1
-            pairs.append((key, ''.join(val_chars)))
-    return pairs
-
-
-def _format_libpq_value(val: str) -> str:
-    """Format a libpq keyword/value string using PostgreSQL single-quote escaping."""
-    if not val or any(c.isspace() or c in ("'", '\\') for c in val):
-        escaped = val.replace('\\', '\\\\').replace("'", "\\'")
-        return f"'{escaped}'"
-    return val
-
-
-def _container_dsn_for_migrate(
-    dsn: str,
-    *,
-    pg_host: str = 'postgres',
-    pg_port: int = 5432,
-) -> str:
-    """Translate a single local libpq endpoint for the migration container."""
-    from urllib.parse import unquote
-    import psycopg2
-    from psycopg2.extensions import parse_dsn
-
-    raw = str(dsn or '').strip()
-    if not raw or any(c in dsn for c in ('\x00', '\r', '\n')):
-        raise ValueError('invalid migration DSN')
-    try:
-        options = parse_dsn(raw)
-    except (psycopg2.Error, ValueError):
-        # libpq errors can quote the original DSN, including secrets.
-        raise ValueError('invalid migration DSN') from None
-
-    # A service file or failover list cannot be mapped to a single Compose
-    # endpoint without potentially migrating the wrong database.
-    targets = ('host', 'hostaddr', 'port')
-    if 'service' in options or any(',' in options.get(k, '') for k in targets):
-        raise ValueError('migration DSN requires a single explicit database target')
-    addr = options.get('hostaddr')
-    if addr:
-        try:
-            ipaddress.ip_address(addr)
-        except ValueError:
-            raise ValueError('invalid migration hostaddr') from None
-    # hostaddr selects the network address even if host also names a TLS peer.
-    if not _is_loopback_pg_host(addr or options.get('host', '')):
-        return raw
-
-    expected = {k: v for k, v in options.items() if k != 'hostaddr'}
-    expected.update(host=pg_host, port=str(pg_port))
-    if raw.startswith(('postgres://', 'postgresql://')):
-        # Preserve libpq URI syntax verbatim for non-target fields. Unlike
-        # form encoding, a literal "+" is data and "#" is not a fragment.
-        scheme, _, rest = raw.partition('://')
-        location, _, query = rest.partition('?')
-        authority, slash, path = location.partition('/')
-        userinfo, at, _ = authority.rpartition('@')
-        host = f'[{pg_host}]' if ':' in pg_host else pg_host
-        result = f'{scheme}://{userinfo}{at}{host}:{pg_port}{slash}{path}'
-        retained = [part for part in query.split('&')
-                    if part and unquote(part.partition('=')[0]) not in targets]
-        if retained:
-            result += '?' + '&'.join(retained)
-    else:
-        pairs = _parse_libpq_kv_dsn(raw)
-        if pairs is None:
-            raise ValueError('invalid migration DSN')
-        order = dict.fromkeys([k for k, _ in pairs] + ['host', 'port'])
-        result = ' '.join(f'{k}={_format_libpq_value(expected[k])}' for k in order if k in expected)
-
-    try:
-        if parse_dsn(result) != expected:
-            raise ValueError('migration DSN rewrite changed connection parameters')
-    except psycopg2.Error:
-        raise ValueError('invalid rewritten migration DSN') from None
-    return result
-
-
 def _acquire_exclusive_lock(
     lock_fh,
     *,
@@ -571,44 +443,28 @@ def _stage_job_owner_env(run_dir: Path, tx_id: str, *, pg_host: str = 'postgres'
 
 def _discover_postgres_target() -> tuple[str, str]:
     """Discover `(db_network, pg_host)` from the live PostgreSQL container across Compose topologies."""
-    container_ref = ''
-    try:
-        ids = [
-            ln.strip() for ln in d.command(
-                'docker', 'ps', '-q',
-                '--filter', 'label=com.docker.compose.project=dokimasia',
-                '--filter', 'label=com.docker.compose.service=postgres',
-                timeout=10,
-            ).splitlines() if ln.strip()
-        ]
-        if ids:
-            container_ref = ids[0]
-    except subprocess.SubprocessError:
-        container_ref = ''
-    if not container_ref:
-        container_ref = 'dokimasia-postgres'
-
-    try:
-        inspected = json.loads(d.command('docker', 'inspect', container_ref, timeout=10))
-    except (subprocess.SubprocessError, ValueError):
-        return 'dokimasia_db_worker_net', 'postgres'
-    if not isinstance(inspected, list) or not inspected or not isinstance(inspected[0], dict):
-        return 'dokimasia_db_worker_net', 'postgres'
+    ids = d.command(
+        'docker', 'ps', '-q',
+        '--filter', 'label=com.docker.compose.project=dokimasia',
+        '--filter', 'label=com.docker.compose.service=postgres',
+        timeout=10,
+    ).split()
+    if len(ids) != 1:
+        raise ValueError('expected exactly one running postgres in the selected Compose project')
+    inspected = json.loads(d.command('docker', 'inspect', ids[0], timeout=10))
+    if not isinstance(inspected, list) or len(inspected) != 1 or not isinstance(inspected[0], dict):
+        raise ValueError('cannot verify the selected postgres container')
     info = inspected[0]
     nets = (info.get('NetworkSettings') or {}).get('Networks') or {}
-    db_net = ''
-    for name in nets:
-        if name and ('worker' in name or 'db' in name):
-            db_net = name
-            break
-    if not db_net:
-        for name in nets:
-            if name:
-                db_net = name
-                break
-    if not db_net:
-        db_net = 'dokimasia_db_worker_net'
-
+    # Docker often returns the portal network first. Prefer the same worker
+    # network used for the pre-migration backup.
+    candidates = ([name for name in nets if name.endswith('db_worker_net')]
+                  or [name for name in nets if 'worker' in name]
+                  or [name for name in nets if 'db' in name]
+                  or list(nets))
+    if len(candidates) != 1:
+        raise ValueError('cannot identify a unique postgres migration network')
+    db_net = candidates[0]
     labels = (info.get('Config') or {}).get('Labels') or {}
     service_name = str(labels.get('com.docker.compose.service') or '').strip()
     aliases = [str(a).strip() for a in ((nets.get(db_net) or {}).get('Aliases') or []) if str(a).strip()]
@@ -878,7 +734,9 @@ def deploy(tag, *, network_compose=None, rename_daemons=False, extractor_tag=Non
         ext_image = image(current_ext_tag)['Id']
         ext_candidate = ext_original
     images = dict.fromkeys(compose, built['Id']) | {d.EXTRACTOR: ext_image}
-    candidate = patched_compose(staged, {d.active_services()[u]: v for u, v in compose.items()}, tag)
+    candidate, ext_candidate = patch_application_images(
+        staged, ext_candidate, {d.active_services()[u]: v for u, v in compose.items()}, tag,
+    )
     existing = (d.CONFIG / 'deployed.json').exists()
     record = d.read_record() if existing else None
     actual = d.observe()

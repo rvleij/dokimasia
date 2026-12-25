@@ -812,14 +812,13 @@ def execute_public_get_fetch(
                 return {"ok": False, "reason": "unsafe_redirect", "url": canonical_url}
             continue
 
+        if referred_by_registry and status_code == 404:
+            # Registry confirmation takes precedence over a missing registrar record.
+            return {"ok": False, "reason": "referral_unavailable", "url": canonical_url}
         if len(raw_body) > max_bytes:
             return {"ok": False, "reason": "response_too_large", "status": status_code, "url": canonical_url}
 
         if purpose == "rdap":
-            # A registry already confirmed existence. A registrar's missing entry
-            # must never become evidence of an unregistered sender domain.
-            if referred_by_registry and status_code == 404:
-                return {"ok": False, "reason": "referral_unavailable", "url": canonical_url}
             if status_code == 200:
                 referral = rdap.related_service(raw_body, requested_rdap_domain)
                 if referral:
@@ -1046,9 +1045,22 @@ class _RoleProxyHandler(socketserver.BaseRequestHandler):
         # A configured corporate proxy owns DNS for static public hostnames.
         # Literal addresses and configured LAN destinations are always checked here.
         literal = _unwrap_ip(entry.host)
+        resolved = []
         if literal is not None:
             resolved = [(socket.AF_INET6 if literal.version == 6 else socket.AF_INET, str(literal))]
-        elif srv.upstream_proxy is not None and not entry.allow_private:
+        elif srv.upstream_proxy is None or entry.allow_private:
+            # Check for split-horizon LAN answers before delegating a configured
+            # hostname to the corporate proxy. Never delegate a rejected address.
+            local_deadline = deadline
+            if srv.upstream_proxy:
+                local_deadline -= _CONNECT_UPSTREAM_TIMEOUT_S / 2
+            try:
+                resolved = _resolve_before(entry.host, entry.port, local_deadline, srv.resolver)
+            except OSError:
+                pass
+        if not resolved:
+            if srv.upstream_proxy is None:
+                return None, 502, "dns_resolution_failed"
             try:
                 sock = _open_upstream_connect_tunnel(srv.upstream_proxy, entry.host, entry.port,
                                                      timeout=_remaining(deadline))
@@ -1056,13 +1068,6 @@ class _RoleProxyHandler(socketserver.BaseRequestHandler):
                 return sock, 200, ""
             except OSError:
                 return None, 502, "upstream_proxy_unavailable"
-        else:
-            try:
-                resolved = _resolve_before(entry.host, entry.port, deadline, srv.resolver)
-            except OSError:
-                return None, 502, "dns_resolution_failed"
-            if not resolved:
-                return None, 502, "dns_resolution_failed"
         if any(not is_allowed_ip(ip, allow_private=entry.allow_private, allow_loopback=srv.allow_loopback)
                for _, ip in resolved):
             return None, 403, "ip_blocked"

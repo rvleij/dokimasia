@@ -338,11 +338,70 @@ class AttestedBridgePreflightTests(unittest.TestCase):
         return hu.run_host_upgrade(self.root, mode="attested-bridge", target_sha=self.target,
                                    tag="dokimasia:candidate", run_cmd=self.run_cmd)
 
-    def test_backup_failure_restores_verified_predecessor_and_discards_staged_config(self):
+    def _configured_site(self):
         shutil.copyfile(ROOT / "config/instance.example.toml", self.cfg / "instance.toml")
         (self.cfg / "mailboxes").mkdir()
         shutil.copyfile(ROOT / "config/mailbox.example.toml", self.cfg / "mailboxes/primary.toml")
         (self.cfg / ".ops-manifest.json").write_text("previous")
+
+    def test_publish_failure_restores_previous_projections_and_removes_new_files(self):
+        self._configured_site()
+        self.backup.side_effect = None
+        self.backup.return_value = ("pre.dump", 22)
+        self.cfg.chmod(0o750)
+        directory = self.cfg / ".service-env"
+        directory.mkdir(mode=0o700)
+        prior = directory / "ops"
+        prior.write_text("OLD_OPS_KEY\n")
+        prior.chmod(0o640)
+        previous_inode = prior.stat().st_ino
+        replace = Path.replace
+
+        def fail_publication(path, target):
+            if target == self.env:
+                self.assertNotEqual(prior.read_text(), "OLD_OPS_KEY\n")
+                self.assertTrue((directory / "dokimasia-primary").exists())
+                raise PermissionError("test failed publish")
+            return replace(path, target)
+
+        with mock.patch.object(Path, "replace", fail_publication):
+            rc, result = self.bridge()
+        self.assertEqual((rc, result["code"]), (1, "attested_preflight_failed"))
+        self.assertTrue(result["predecessor_restored"])
+        self.assertEqual(self.env.read_text(), "PGPASSWORD=previous\n")
+        self.assertEqual((self.cfg / ".ops-manifest.json").read_text(), "previous")
+        self.assertFalse((self.cfg / ".portal-manifest.json").exists())
+        self.assertFalse((self.cfg / ".egress-allowlist.json").exists())
+        self.assertEqual(list(directory.iterdir()), [prior])
+        self.assertEqual(prior.read_text(), "OLD_OPS_KEY\n")
+        self.assertEqual(prior.stat().st_ino, previous_inode)
+        self.assertEqual(prior.stat().st_mode & 0o777, 0o640)
+        self.assertEqual(self.cfg.stat().st_mode & 0o777, 0o750)
+        self.assertFalse(list(self.cfg.glob(".bridge-*")))
+
+    def test_env_edit_during_final_validation_holds_and_preserves_operator_changes(self):
+        self._configured_site()
+        self.backup.side_effect = None
+        self.backup.return_value = ("pre.dump", 22)
+        validate = hu._service_env.validate_rendered
+
+        def edit(config, *args, **kwargs):
+            validate(config, *args, **kwargs)
+            if config == self.cfg:
+                self.env.write_text("OPERATOR_EDIT=1\n")
+                (self.cfg / ".portal-manifest.json").write_text("operator edit")
+
+        with mock.patch.object(hu._service_env, "validate_rendered", side_effect=edit):
+            rc, result = self.bridge()
+        self.assertEqual((rc, result["code"]), (76, "custom_edits_hold"))
+        self.assertTrue(result["predecessor_restored"])
+        self.assertEqual(self.env.read_text(), "OPERATOR_EDIT=1\n")
+        self.assertEqual((self.cfg / ".portal-manifest.json").read_text(), "operator edit")
+        self.assertEqual((self.cfg / ".ops-manifest.json").read_text(), "previous")
+        self.assertFalse((self.cfg / ".service-env").exists())
+
+    def test_backup_failure_restores_verified_predecessor_and_discards_staged_config(self):
+        self._configured_site()
         self.assertEqual(deployed.differences(self.record, {})[0]["reason"], "compose_drift")
         with mock.patch.object(hu, "_quarantine_ops_volume") as quarantine:
             rc, result = self.bridge()

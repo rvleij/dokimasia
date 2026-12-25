@@ -23,6 +23,7 @@ Guarantees:
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 from functools import partial
 import hashlib
 import json
@@ -30,6 +31,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import stat
 import subprocess
 import sys
 import tempfile
@@ -618,6 +620,56 @@ def _prepare_upgrade(install_dir, cfg_dir, env_path, plan, compose_files, profil
     }
 
 
+_BRIDGE_MANIFESTS = (".egress-allowlist.json", ".ops-manifest.json", ".portal-manifest.json")
+
+
+def _save_bridge_projections(rollback: ExitStack, config: Path, staged: Path, saved: Path) -> None:
+    """Keep prior files on their own filesystem until publishing the host .env succeeds.
+
+    prepare() changes modes in place or atomically replaces generated files. Hard
+    links preserve the previous inodes, ownership and mount targets for rollback.
+    Never overwrite unrelated or concurrently changed files while unwinding.
+    """
+    def restore_file(path, prior, mode, generated):
+        if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
+            return
+        if prior.exists() and path.samefile(prior):
+            if stat.S_IMODE(path.stat().st_mode) != mode:
+                path.chmod(mode)
+        elif path.read_bytes() == generated:
+            if prior.exists():
+                os.replace(prior, path)
+            else:
+                path.unlink()
+
+    def restore_directory(path, mode):
+        if path.is_symlink() or not path.is_dir():
+            return
+        if mode is None:
+            if not any(path.iterdir()):
+                path.rmdir()
+        elif stat.S_IMODE(path.stat().st_mode) != mode:
+            path.chmod(mode)
+
+    for directory in (config, config / ".service-env"):
+        if directory.is_symlink():
+            raise ValueError("unsafe projection directory")
+        mode = stat.S_IMODE(directory.stat().st_mode) if directory.exists() else None
+        rollback.callback(restore_directory, directory, mode)
+    files = [staged / name for name in _BRIDGE_MANIFESTS]
+    files.extend((staged / ".service-env").iterdir())
+    for i, generated in enumerate(files):
+        path = config / generated.relative_to(staged)
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise ValueError("unsafe projection file")
+        prior = saved / str(i)
+        mode = None
+        if path.exists():
+            mode = stat.S_IMODE(path.stat().st_mode)
+            os.link(path, prior, follow_symlinks=False)
+        rollback.callback(restore_file, path, prior, mode, generated.read_bytes())
+
+
 def _prepare_bridge(install_dir, cfg_dir, env_path, plan, compose_files, profiles,
                     legacy_backup_dir, effective_sha, tag, deploy_env, run_cmd):
     if plan["custom_managed_edits"]:
@@ -655,7 +707,7 @@ def _prepare_bridge(install_dir, cfg_dir, env_path, plan, compose_files, profile
         staged_cfg.mkdir()
         if cfg_dir.is_dir():
             for child in cfg_dir.iterdir():
-                if child.name not in {".service-env", ".egress-allowlist.json", ".ops-manifest.json", ".portal-manifest.json"}:
+                if child.name not in (".service-env", *_BRIDGE_MANIFESTS):
                     (staged_cfg / child.name).symlink_to(child)
         stage_env = {**deploy_env, "DOKIMASIA_CONFIG_DIR": str(staged_cfg), "DOKIMASIA_ENV_FILE": str(staged_env)}
         rc, result = _prepare_upgrade(
@@ -666,14 +718,22 @@ def _prepare_bridge(install_dir, cfg_dir, env_path, plan, compose_files, profile
             return rc, result
         rendered = result["rendered"]
         migration_env = _service_env.migration_job_environment(deploy_env, rendered)
-        if env_path.is_symlink() or (env_path.read_bytes() if env_path.exists() else None) != original:
-            return EXIT_CUSTOM_EDITS_HOLD, {
-                "ok": False, "code": "custom_edits_hold", "error": "Host .env changed during preflight.",
-            }
-        if (cfg_dir / "instance.toml").is_file():
-            _service_env.prepare(cfg_dir, env_file=staged_env)
-            _service_env.validate_rendered(cfg_dir, rendered, env_file=staged_env)
-        staged_env.replace(env_path)
+        def env_changed():
+            return env_path.is_symlink() or (env_path.read_bytes() if env_path.exists() else None) != original
+
+        hold = {"ok": False, "code": "custom_edits_hold", "error": "Host .env changed during preflight."}
+        if env_changed():
+            return EXIT_CUSTOM_EDITS_HOLD, hold
+        with ExitStack() as cleanup, ExitStack() as rollback:
+            if (staged_cfg / ".service-env").is_dir():
+                saved = cleanup.enter_context(tempfile.TemporaryDirectory(dir=cfg_dir, prefix=".bridge-save-"))
+                _save_bridge_projections(rollback, cfg_dir, staged_cfg, Path(saved))
+                _service_env.prepare(cfg_dir, env_file=staged_env)
+                _service_env.validate_rendered(cfg_dir, rendered, env_file=staged_env)
+            if env_changed():
+                return EXIT_CUSTOM_EDITS_HOLD, hold
+            staged_env.replace(env_path)
+            rollback.pop_all()
         return 0, {
             "migration_env": migration_env, "backup_name": result["backup_name"],
             "added_env_keys": result["added_env_keys"],

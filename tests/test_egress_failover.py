@@ -74,6 +74,19 @@ class EgressFailoverTests(unittest.TestCase):
         self.assertTrue(connected.sendall.call_args.args[0].endswith(b"\r\n\r\ntest"))
         connected.close.assert_called_once()
 
+    def test_split_dns_static_fallback_only_for_unresolved_configured_host(self):
+        upstream = {"host": "proxy.example.test", "port": 3128}
+        entry = proxy.AllowEntry("mail.example.net", 993, allow_private=True)
+        client = handler(mock.Mock(side_effect=[socket.gaierror(), answers("169.254.169.254")]), upstream=upstream)
+        with mock.patch.object(proxy, "_open_upstream_connect_tunnel") as dial:
+            self.assertEqual(client._open_validated_upstream(entry)[1], 200)
+            self.assertEqual(client._open_validated_upstream(entry)[1], 403)
+            dial.assert_called_once()
+            self.assertEqual(dial.call_args.args, (upstream, entry.host, 993))
+            result = fetch("other.vendor.nl", mock.Mock(side_effect=socket.gaierror()), upstream_proxy=upstream)
+            self.assertEqual(result["reason"], "dns_failed")
+            dial.assert_called_once()
+
     def test_upstream_connect_uses_next_proxy_address_but_never_bypasses_auth(self):
         upstream = {"host": "proxy.example.test", "port": 3128}
         sock = mock.Mock()

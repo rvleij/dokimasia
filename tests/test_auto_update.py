@@ -971,6 +971,42 @@ class BackupTests(AutoUpdateTestBase):
         self.assertNotIn("backup-only", str(cmd))
         self.assertEqual(self.job.call_args.kwargs["input"], "postgresql://dokimasia_backup:backup-only@postgres:5432/mail_db")
 
+    def test_ledger_and_dump_follow_the_selected_operator_dsn(self):
+        self.version = 24
+        self.source.clear()
+        self.source["DOKIMASIA_PG_DSN"] = "postgresql://owner@localhost:5544/other_db?password=plus+value"
+        with mock.patch.object(au, "_query_db_migration_version", return_value=self.version) as probe:
+            self.run_backup()
+        probe.assert_called_once_with("pg-cid-1", pg_user="owner", pg_db="other_db")
+        self.assertEqual(self.job.call_args.kwargs["input"], "postgresql://owner:plus%2Bvalue@postgres:5432/other_db")
+
+    def test_unverified_endpoint_or_database_fails_before_ledger_even_if_backup_skipped(self):
+        for dsn in (
+            "postgresql://owner:SECRET@postgres/other",
+            "postgresql://owner:SECRET@postgres/mail_db?dbname=other",
+            "postgresql://owner:SECRET@postgres/mail_db?hostaddr=192.0.2.1",
+            "postgresql://owner:SECRET@postgres:5544/mail_db",
+            "host=elsewhere user=owner password=SECRET dbname=mail_db",
+            "host=postgres,localhost user=owner password=SECRET dbname=mail_db",
+            "service=foreign password=SECRET",
+            "host=localhost password='SECRET",
+        ):
+            self.source["DOKIMASIA_DSN"] = dsn
+            with self.subTest(dsn=dsn), mock.patch.object(au, "_discover_postgres_container") as discover:
+                with self.assertRaises(au.BackupError) as raised:
+                    self.run_backup(candidate=29)
+                self.assertNotIn("SECRET", str(raised.exception))
+                discover.assert_not_called()
+        self.job.assert_not_called()
+
+    def test_missing_or_ambiguous_project_postgres_aborts_without_name_fallback(self):
+        for stdout in ("", "pg-a\npg-b\n"):
+            with mock.patch.object(au, "_run_cmd", return_value=_completed([], stdout=stdout)) as run:
+                with self.assertRaises(au.BackupError):
+                    self.run_backup()
+                run.assert_called_once()
+        self.job.assert_not_called()
+
     def test_only_legacy_schema_permits_read_only_bootstrap(self):
         self.version = 23
         self.run_backup()
@@ -1721,13 +1757,15 @@ class AttestedUpdateTests(AutoUpdateTestBase):
 
 
 class ComposeUpdateTests(AutoUpdateTestBase):
+    MIGRATION_ENV = dict(PGHOST="postgres", PGUSER="dokimasia", PGPASSWORD="fixture", PGDATABASE="dokimasia")
+
     def _compose_config_json(self, tag="latest", *, include_migrate=True):
         svcs = {
             "dokimasia": {"image": f"ghcr.io/rvleij/dokimasia:{tag}"},
             "ops": {"image": f"ghcr.io/rvleij/dokimasia-attested:{tag}"},
         }
         if include_migrate:
-            svcs["migrate"] = {"image": f"ghcr.io/rvleij/dokimasia:{tag}"}
+            svcs["migrate"] = {"image": f"ghcr.io/rvleij/dokimasia:{tag}", "environment": self.MIGRATION_ENV}
         return json.dumps({"services": svcs})
 
     def test_legacy_host_environment_blocks_update_before_pull(self):
@@ -1995,7 +2033,8 @@ class ComposeUpdateTests(AutoUpdateTestBase):
                         "ops": {"image": "ghcr.io/rvleij/dokimasia-attested:edge"},
                         "attachment-extractor": {"image": "ghcr.io/rvleij/dokimasia-extractor:edge"},
                         "portal": {"image": "ghcr.io/rvleij/dokimasia:edge"},
-                        "migrate": {"image": "ghcr.io/rvleij/dokimasia:edge"},
+                        "migrate": {"image": "ghcr.io/rvleij/dokimasia:edge",
+                                    "environment": dict(self.MIGRATION_ENV, PGUSER=kwargs["env"]["PGUSER"])},
                     }
                 }))
             if cmd[:2] == ["docker", "pull"]:
@@ -2023,7 +2062,7 @@ class ComposeUpdateTests(AutoUpdateTestBase):
                     compose_files=["/srv/dokimasia/compose.yaml"], cfg=cfg,
                 )
 
-        self.assertEqual(mock_bk.call_args.kwargs.get("pg_user"), "customuser")
+        self.assertEqual(mock_bk.call_args.kwargs["rendered"]["services"]["migrate"]["environment"]["PGUSER"], "customuser")
 
         self.assertTrue(len(captured_compose_envs) >= 2)
         cenv = captured_compose_envs[0]
@@ -2119,7 +2158,7 @@ class ComposeUpdateTests(AutoUpdateTestBase):
                         "dokimasia": {"image": "ghcr.io/rvleij/dokimasia:latest"},
                         "ops": {"image": "ghcr.io/rvleij/dokimasia:latest"},
                         "admin": {"image": "ghcr.io/rvleij/dokimasia-attested:latest"},
-                        "migrate": {"image": "ghcr.io/rvleij/dokimasia:latest"},
+                        "migrate": {"image": "ghcr.io/rvleij/dokimasia:latest", "environment": self.MIGRATION_ENV},
                     }
                 }))
             if cmd[:2] == ["docker", "pull"]:
@@ -2184,7 +2223,7 @@ class ComposeUpdateTests(AutoUpdateTestBase):
                 return _completed(cmd, stdout=json.dumps({
                     "services": {
                         "dokimasia": {"image": "ghcr.io/rvleij/dokimasia:latest"},
-                        "migrate": {"image": "ghcr.io/rvleij/dokimasia:latest"},
+                        "migrate": {"image": "ghcr.io/rvleij/dokimasia:latest", "environment": self.MIGRATION_ENV},
                     }
                 }))
             if cmd[:2] == ["docker", "pull"]:

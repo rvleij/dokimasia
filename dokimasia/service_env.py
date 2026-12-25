@@ -95,6 +95,154 @@ def build_pg_uri(*, user: str, password: str, host: str, port: str, dbname: str)
     return f"postgresql://{auth}@{host}:{port}/{quote(dbname, safe='')}"
 
 
+def _is_loopback_pg_host(raw_host: str) -> bool:
+    """Return True if a PostgreSQL host/hostaddr points to local loopback, unspecified, or a Unix socket."""
+    h = str(raw_host or '').strip()
+    if not h or h.startswith('/'):
+        return True
+    unbracketed = h[1:-1] if (h.startswith('[') and h.endswith(']')) else h
+    if unbracketed.rstrip('.').lower() == 'localhost':
+        return True
+    try:
+        ip = ipaddress.ip_address(unbracketed)
+        ip = getattr(ip, 'ipv4_mapped', None) or ip
+        return bool(ip.is_loopback or ip.is_unspecified)
+    except ValueError:
+        return False
+
+
+def _parse_libpq_kv_dsn(raw: str) -> list[tuple[str, str]] | None:
+    """Parse a libpq keyword=value DSN respecting spaces around '=' and single-quoted \\' / \\\\ escapes."""
+    n = len(raw)
+    i = 0
+    pairs: list[tuple[str, str]] = []
+    while i < n:
+        while i < n and raw[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        k_start = i
+        while i < n and not raw[i].isspace() and raw[i] != '=':
+            i += 1
+        key = raw[k_start:i]
+        if not key:
+            return None
+        while i < n and raw[i].isspace():
+            i += 1
+        if i >= n or raw[i] != '=':
+            return None
+        i += 1  # consume '='
+        while i < n and raw[i].isspace():
+            i += 1
+        if i >= n:
+            pairs.append((key, ''))
+            break
+        if raw[i] == "'":
+            i += 1
+            val_chars: list[str] = []
+            closed = False
+            while i < n:
+                ch = raw[i]
+                if ch == '\\' and i + 1 < n:
+                    val_chars.append(raw[i + 1])
+                    i += 2
+                    continue
+                if ch == "'":
+                    i += 1
+                    closed = True
+                    break
+                val_chars.append(ch)
+                i += 1
+            if not closed:
+                return None
+            pairs.append((key, ''.join(val_chars)))
+        else:
+            val_chars = []
+            while i < n and not raw[i].isspace():
+                ch = raw[i]
+                if ch == '\\' and i + 1 < n:
+                    val_chars.append(raw[i + 1])
+                    i += 2
+                    continue
+                val_chars.append(ch)
+                i += 1
+            pairs.append((key, ''.join(val_chars)))
+    return pairs
+
+
+def _format_libpq_value(val: str) -> str:
+    """Format a libpq keyword/value string using PostgreSQL single-quote escaping."""
+    if not val or any(c.isspace() or c in ("'", '\\') for c in val):
+        escaped = val.replace('\\', '\\\\').replace("'", "\\'")
+        return f"'{escaped}'"
+    return val
+
+
+def container_dsn_for_migrate(
+    dsn: str,
+    *,
+    pg_host: str = 'postgres',
+    pg_port: int = 5432,
+) -> str:
+    """Translate a single local libpq endpoint for the migration container."""
+    from urllib.parse import unquote
+    import psycopg2
+    from psycopg2.extensions import parse_dsn
+
+    raw = str(dsn or '').strip()
+    if not raw or any(c in dsn for c in ('\x00', '\r', '\n')):
+        raise ValueError('invalid migration DSN')
+    try:
+        options = parse_dsn(raw)
+    except (psycopg2.Error, ValueError):
+        # libpq errors can quote the original DSN, including secrets.
+        raise ValueError('invalid migration DSN') from None
+
+    # A service file or failover list cannot be mapped to a single Compose
+    # endpoint without potentially migrating the wrong database.
+    targets = ('host', 'hostaddr', 'port')
+    if 'service' in options or any(',' in options.get(k, '') for k in targets):
+        raise ValueError('migration DSN requires a single explicit database target')
+    addr = options.get('hostaddr')
+    if addr:
+        try:
+            ipaddress.ip_address(addr)
+        except ValueError:
+            raise ValueError('invalid migration hostaddr') from None
+    # hostaddr selects the network address even if host also names a TLS peer.
+    if not _is_loopback_pg_host(addr or options.get('host', '')):
+        return raw
+
+    expected = {k: v for k, v in options.items() if k != 'hostaddr'}
+    expected.update(host=pg_host, port=str(pg_port))
+    if raw.startswith(('postgres://', 'postgresql://')):
+        # Preserve libpq URI syntax verbatim for non-target fields. Unlike
+        # form encoding, a literal "+" is data and "#" is not a fragment.
+        scheme, _, rest = raw.partition('://')
+        location, _, query = rest.partition('?')
+        authority, slash, path = location.partition('/')
+        userinfo, at, _ = authority.rpartition('@')
+        host = f'[{pg_host}]' if ':' in pg_host else pg_host
+        result = f'{scheme}://{userinfo}{at}{host}:{pg_port}{slash}{path}'
+        retained = [part for part in query.split('&')
+                    if part and unquote(part.partition('=')[0]) not in targets]
+        if retained:
+            result += '?' + '&'.join(retained)
+    else:
+        pairs = _parse_libpq_kv_dsn(raw)
+        if pairs is None:
+            raise ValueError('invalid migration DSN')
+        order = dict.fromkeys([k for k, _ in pairs] + ['host', 'port'])
+        result = ' '.join(f'{k}={_format_libpq_value(expected[k])}' for k in order if k in expected)
+
+    try:
+        if parse_dsn(result) != expected:
+            raise ValueError('migration DSN rewrite changed connection parameters')
+    except psycopg2.Error:
+        raise ValueError('invalid rewritten migration DSN') from None
+    return result
+
+
 def migration_job_environment(parent: dict, rendered: dict) -> dict:
     """Pass only database credentials to the short-lived migration subprocess."""
     env = dict(parent)
@@ -121,6 +269,54 @@ def migration_job_environment(parent: dict, rendered: dict) -> dict:
         if source.get(key):
             env[key] = source[key]
     return env
+
+
+def project_migration_credentials(rendered: dict, *, attested: bool) -> tuple[str, str, str]:
+    """Bind the owner login, ledger query and dump to the same Compose database.
+
+    Only the attested CLI rewrites operator loopback/socket endpoints. The
+    normal Compose migrator consumes the service environment as rendered.
+    """
+    import psycopg2
+    from psycopg2.extensions import parse_dsn
+
+    source = rendered["services"]["migrate"]["environment"]
+    if attested:
+        # The detached job receives only this explicit DSN, never ambient PG*.
+        raw = container_dsn_for_migrate(migration_job_environment({}, rendered).get("DOKIMASIA_DSN", ""))
+        defaults = {}
+    else:
+        from .migrate import resolve_dsn
+
+        direct = any((source.get(k) or "").strip() for k in ("DOKIMASIA_DSN", "DOKIMASIA_PG_DSN"))
+        if source.get("PGHOSTADDR") or source.get("PGSERVICE"):
+            raise ValueError("ambiguous migration environment")
+        if not direct and not all((source.get(k) or "").strip() for k in ("PGHOST", "PGUSER", "PGDATABASE")):
+            raise ValueError("missing rendered migration credentials")
+        raw = resolve_dsn(env=source, host_side=False)
+        defaults = source
+    try:
+        options = parse_dsn(raw)
+    except (psycopg2.Error, ValueError):
+        raise ValueError("invalid project migration DSN") from None
+
+    # hostaddr supersedes host. Never infer that a remote IP or service file
+    # names the container selected by the Compose project and service labels.
+    if ("service" in options or options.get("hostaddr")
+            or (options.get("host") or defaults.get("PGHOST") or "").lower() != "postgres"
+            or (options.get("port") or defaults.get("PGPORT") or "5432") != "5432"):
+        raise ValueError("migration must target the project's postgres service")
+    owner = options.get("user") or defaults.get("PGUSER")
+    database = options.get("dbname") or defaults.get("PGDATABASE") or owner
+    password = options.get("password") or defaults.get("PGPASSWORD")
+    if not owner or not database or not password:
+        raise ValueError("missing migration owner or credentials")
+    # psql treats a database name containing '=' or a URI as connection
+    # parameters. Such a value cannot safely be used for the ledger probe.
+    if ("=" in database or database.startswith(("postgres://", "postgresql://"))
+            or (source.get("PGDATABASE") and source["PGDATABASE"] != database)):
+        raise ValueError("migration database differs from project database")
+    return owner, database, password
 
 
 def resolve_role_dsn_from_env(

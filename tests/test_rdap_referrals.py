@@ -1,6 +1,9 @@
 """Public lookup continuity without opening arbitrary URLs from a message."""
 import base64
+import io
 import json
+import os
+from unittest import mock
 import socket
 import unittest
 
@@ -70,6 +73,23 @@ class RdapReferralTests(unittest.TestCase):
         result, _ = self.fetch([self.referral('https://rdap.example.net/domain/vendor.nl'), (404, {}, b'')])
         self.assertFalse(result['ok'])
         self.assertNotIn('status', result)
+
+    def test_broker_error_never_becomes_a_negative_registration(self):
+        result, _ = self.fetch([self.referral('https://rdap.example.net/domain/vendor.nl'),
+                                (404, {}, b'x' * (rdap.MAX_BYTES+1))])
+        self.assertEqual(result['reason'], 'referral_unavailable')
+        with mock.patch.dict(os.environ, {'DOKIMASIA_EGRESS_FETCH_URL': 'http://proxy.test/fetch'}), \
+                mock.patch.object(rdap, 'build_opener') as opener:
+            opener.return_value.open.return_value = io.BytesIO(b'{"ok":false,"status":404}')
+            self.assertEqual(rdap.fetch_domain_age('vendor.nl')['status'], 'unavailable')
+
+    def test_wrong_object_or_malformed_events_are_not_sender_evidence(self):
+        data = {'events': [{'eventAction': 'registration', 'eventDate': '2024-01-01T00:00:00Z'}]}
+        for fields in ({'events': True}, {'ldhName': 'other.nl'}, {'objectClassName': 'entity'}):
+            with self.subTest(fields=fields):
+                raw = json.dumps({**data, **fields}).encode()
+                result = rdap.fetch_domain_age('vendor.nl', transport=lambda *args: (200, raw))
+                self.assertEqual(result['status'], 'unavailable')
 
     def test_loop_and_hop_limit(self):
         result, seen = self.fetch([(302, {'location': '/domain/vendor.nl'}, b'')])

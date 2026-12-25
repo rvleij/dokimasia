@@ -206,7 +206,10 @@ class _SafeRdapRedirect(HTTPRedirectHandler):
 def parse_registration_date(payload: dict) -> datetime | None:
     if not isinstance(payload, dict):
         return None
-    for ev in payload.get("events") or ():
+    events = payload.get("events")
+    if not isinstance(events, list):
+        return None
+    for ev in events:
         if not isinstance(ev, dict):
             continue
         action = str(ev.get("eventAction") or "").strip().lower()
@@ -221,7 +224,7 @@ def parse_registration_date(payload: dict) -> datetime | None:
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=timezone.utc)
             return dt.astimezone(timezone.utc)
-        except ValueError:
+        except (ValueError, OverflowError):
             continue
     return None
 
@@ -251,14 +254,12 @@ def _default_transport(url: str, timeout: float) -> tuple[int, bytes]:
         opener = build_opener(ProxyHandler({}))
         with opener.open(req, timeout=timeout) as resp:
             data = json.loads(resp.read(MAX_BYTES * 2).decode("utf-8", errors="replace"))
-        if not isinstance(data, dict):
+        if not isinstance(data, dict) or data.get("ok") is not True:
             return 502, b""
-        code = int(data.get("status") or (200 if data.get("ok") else 502))
+        code = int(data.get("status") or 200)
         final_host = (urlparse(str(data.get("url") or url)).hostname or "").strip().lower().rstrip(".")
         if code == 404 and host == "rdap.org" and final_host == "rdap.org":
             return _BOOTSTRAP_UNSUPPORTED_STATUS, _BOOTSTRAP_UNSUPPORTED_MARKER
-        if not data.get("ok"):
-            return code, b""
         return code, base64.b64decode(str(data.get("body_b64") or ""), validate=True)
 
     req = Request(url, headers={"Accept": "application/rdap+json, application/json", "User-Agent": "dokimasia-rdap/1.0"})
@@ -313,9 +314,11 @@ def fetch_domain_age(domain: str, *, timeout: float = TIMEOUT_S,
         return {"domain": dom, "status": "unavailable", "created_at": None, "age_days": None, "young": False}
     try:
         payload = json.loads(raw.decode("utf-8", errors="replace"))
-    except ValueError:
+    except (ValueError, RecursionError):
         return {"domain": dom, "status": "unavailable", "created_at": None, "age_days": None, "young": False}
-    if not isinstance(payload, dict):
+    if (not isinstance(payload, dict) or payload.get("objectClassName", "domain") != "domain"
+            or str(payload.get("ldhName", dom)).lower().rstrip(".") != dom
+            or not isinstance(payload.get("events", []), list)):
         return {"domain": dom, "status": "unavailable", "created_at": None, "age_days": None, "young": False}
     created = parse_registration_date(payload)
     if created is None:
