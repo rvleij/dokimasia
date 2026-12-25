@@ -274,8 +274,8 @@ class MigrateBaselinePgTests(unittest.TestCase):
             allow_nologin_cards=True,
         )
         self.assertTrue(res1["ok"])
-        self.assertEqual(res1["migration"]["applied"], list(range(1, 26)))
-        self.assertEqual(res1["migration"]["current_version"], 25)
+        self.assertEqual(res1["migration"]["applied"], list(range(1, 28)))
+        self.assertEqual(res1["migration"]["current_version"], 27)
         self.assertEqual(res1["migration"]["phase"], "post-017")
 
         # Verify read-only check passes and fresh defaults are active + UTC
@@ -347,7 +347,7 @@ class MigrateBaselinePgTests(unittest.TestCase):
         self.assertTrue(adopted["ok"])
         self.assertEqual(adopted["adopted"]["status"], "adopted")
         self.assertEqual(adopted["adopted"]["version"], 1)
-        self.assertEqual(adopted["migration"]["current_version"], 25)
+        self.assertEqual(adopted["migration"]["current_version"], 27)
 
         # Subsequent verify passes cleanly and re-running adopt is idempotent
         v_after = migrate.run_migrate(_admin_dsn(), verify_only=True)
@@ -563,16 +563,16 @@ class MigrateBaselinePgTests(unittest.TestCase):
             finally:
                 conn.close()
 
-    def _sql_through_022(self):
+    def _sql_through(self, version):
         path = Path(self.enterContext(tempfile.TemporaryDirectory()))
         for migration in store.discover_migrations():
-            if migration["version"] <= 22:
+            if migration["version"] <= version:
                 (path / migration["name"]).write_bytes(migration["path"].read_bytes())
         return path
 
     def test_worker_grants_upgrade_after_manual_mail_lock_hotfix(self):
         self._reset_schema()
-        migrate.run_migrate(_admin_dsn(), sql_dir=self._sql_through_022(), allow_nologin_cards=True)
+        migrate.run_migrate(_admin_dsn(), sql_dir=self._sql_through(22), allow_nologin_cards=True)
         with closing(psycopg2.connect(_admin_dsn())) as admin:
             with admin, admin.cursor() as cur:
                 cur.execute("GRANT EXECUTE ON FUNCTION dokimasia.lock_decision_mail(text,bigint,bigint) "
@@ -615,7 +615,7 @@ class MigrateBaselinePgTests(unittest.TestCase):
         from tests.p4_mail_fixture import mail_fixture
 
         box = "worker@example.org"
-        worker = self._worker_login(self._sql_through_022())
+        worker = self._worker_login(self._sql_through(22))
         worker.set_uidvalidity(box, 17)
         worker.set_last_uid(box, 1)
         result = migrate.run_migrate(_admin_dsn(), allow_nologin_cards=True)
@@ -680,6 +680,145 @@ class MigrateBaselinePgTests(unittest.TestCase):
             path.write_text(json.dumps(payload) + "\n", encoding="utf-8")
             self.assertEqual(worker.ingest_reputation(path), 1)
 
+    def test_live_relation_worker_upgrade_and_replay(self):
+        from datetime import datetime, timezone
+        from email.message import EmailMessage
+
+        from dokimasia import relation_live
+
+        worker = self._worker_login(self._sql_through(26))
+        result = migrate.run_migrate(_admin_dsn(), allow_nologin_cards=True)
+        self.assertEqual(result["migration"]["applied"], [27])
+        box = "live@example.org"
+        msg = EmailMessage()
+        msg["Subject"] = "Bestelling"
+        facts = dict(from_addr="peer@example.test", registrable_domain="example.test")
+        transport = mock.Mock(side_effect=AssertionError("no published corpus"))
+
+        def capture():
+            return relation_live.capture(worker.dsn, box, 17, 1, "<live@example.test>",
+                                         datetime.now(timezone.utc), msg, facts, key="TEST", transport=transport)
+
+        with closing(psycopg2.connect(_admin_dsn())) as admin:
+            with admin, admin.cursor() as cur:
+                cur.execute("INSERT INTO dokimasia.relation_scope_v2(mailbox,sent_folder,collect,live_nn) "
+                            "VALUES (%s,'Sent',true,false)", (box,))
+                cur.execute("INSERT INTO dokimasia.mail(mailbox,uidvalidity,uid,first_seen,status) "
+                            "VALUES (%s,17,1,1,'classified')", (box,))
+            self.assertIsNone(capture())
+            with admin, admin.cursor() as cur:
+                cur.execute("SELECT count(*) FROM dokimasia.relation_case_v2")
+                self.assertEqual(cur.fetchone()[0], 0)
+                cur.execute("UPDATE dokimasia.relation_scope_v2 SET live_nn=true WHERE mailbox=%s", (box,))
+            self.assertEqual(capture()["reason"], "corpus_onvolledig")
+            self.assertTrue(migrate.reapply_grants(admin)["ok"])
+            with worker.db.cursor() as cur:
+                cur.execute("SELECT uid FROM relation_case_v2 WHERE mailbox=%s", (box,))
+                self.assertEqual(cur.fetchall(), [(1,)])
+            self.assertIsNone(capture())
+            transport.assert_not_called()
+            with admin.cursor() as cur:
+                cur.execute("SELECT claim->>'reason' FROM dokimasia.relation_case_v2 WHERE mailbox=%s", (box,))
+                self.assertEqual(cur.fetchall(), [("corpus_onvolledig",)])
+                cur.execute("SELECT count(*) FROM dokimasia.relation_call_v2")
+                self.assertEqual(cur.fetchone()[0], 0)
+
+    def test_existing_relation_view_survives_upgrade_and_grant_replay(self):
+        self._reset_schema()
+        migrate.run_migrate(_admin_dsn(), sql_dir=self._sql_through(23), allow_nologin_cards=True)
+
+        with closing(psycopg2.connect(_admin_dsn())) as admin:
+            with admin, admin.cursor() as cur:
+                # A pre-role owner writer installed this view outside the ledger.
+                cur.execute("""CREATE VIEW dokimasia.rel_effective AS
+                    SELECT mailbox, addr, in_n, out_n, in_junk, in_trash, (out_n > 0) AS replied, last_seen
+                    FROM dokimasia.contact""")
+                cur.execute("INSERT INTO dokimasia.contact(mailbox,addr,kind,kind_source,in_n,out_n) "
+                            "VALUES ('box@example.org','sender@example.test','onbekend','label',3,1)")
+                cur.execute("SELECT 'dokimasia.rel_effective'::regclass::oid")
+                oid = cur.fetchone()[0]
+            result = migrate.run_migrate(_admin_dsn(), allow_nologin_cards=True)
+            self.assertEqual(result["migration"]["applied"], [24, 25, 26, 27])
+            self.assertTrue(migrate.reapply_grants(admin)["ok"])
+            with admin, admin.cursor() as cur:
+                cur.execute("SELECT oid,reloptions FROM pg_class WHERE oid='dokimasia.rel_effective'::regclass")
+                current_oid, options = cur.fetchone()
+                self.assertEqual(current_oid, oid)
+                self.assertIn("security_invoker=true", options)
+                cur.execute("SET LOCAL ROLE dokimasia_worker")
+                cur.execute("SELECT in_n, out_n, replied FROM dokimasia.rel_effective")
+                self.assertEqual(cur.fetchall(), [(3, 1, True)])
+
+    def _check_relation_baselines(self, worker_dsn, labels):
+        from dokimasia.baseline import Baseline
+
+        # No owner writer or test-created view. The runtime roles must work on migrations alone.
+        box, other = "runtime_role_probe@example.org", "other@example.org"
+        sender = "sender@vendor.example"
+        with labels.db, labels.db.cursor() as cur:
+            cur.execute("""
+                INSERT INTO dokimasia.contact
+                    (mailbox,addr,dom,kind,kind_source,in_n,out_n,in_junk,in_trash,replied,last_seen)
+                VALUES (%s,%s,'vendor.example','geblokkeerd','human',4,2,0,9,false,now()),
+                       (%s,%s,'vendor.example','onbekend','label',0,0,8,7,true,now())
+            """, (box, sender, other, sender))
+            cur.execute("INSERT INTO dokimasia.relation_scope_v2(mailbox,sent_folder,collect,starts) "
+                        "VALUES (%s,'Sent',true,true)", (other,))
+            cur.execute("""
+                INSERT INTO dokimasia.relation_snapshot_v2(mailbox,addr,definition_version,revision,sources,claims)
+                VALUES (%s,%s,'test',1,'{}',jsonb_build_object('initiations',jsonb_build_object(
+                    'status','actueel','as_of',now(),'value',jsonb_build_object('aantal',1,'basis',3))))
+            """, (other, sender))
+
+        reader = Baseline(worker_dsn)
+        self.addCleanup(reader.close)
+        with self.subTest(path="sender history"):
+            rel = reader.lookup(box, sender, "vendor.example")
+            self.assertIsNotNone(rel)
+            self.assertEqual((rel["in_n"], rel["out_n"], rel["replied"]), (4, 2, True))
+            self.assertEqual((rel["kind"], rel["kind_source"]), ("geblokkeerd", "human"))
+            self.assertFalse(reader.lookup(other, sender, "vendor.example")["replied"])
+        with self.subTest(path="domain history"):
+            domain = reader.lookup_domain_relation(box, "vendor.example")
+            self.assertIsNotNone(domain)
+            self.assertEqual((domain["addr_count"], domain["in_n"], domain["out_n"]), (1, 4, 2))
+            self.assertIsNone(reader.lookup_domain_relation(other, "vendor.example"))
+        with self.subTest(path="enrolled mailbox"):
+            self.assertTrue(reader.has_relation_scope(other))
+            self.assertEqual(reader.lookup_current(other, sender)["v2_claims"]["initiations"],
+                             {"aantal": 1, "basis": 3})
+        with self.subTest(path="label report"):
+            self.assertEqual(labels.rel_counts(), {"rows": 2, "two_way": {box: 1}})
+
+    def _check_populated_baseline(self, writer):
+        from scripts.rebuild_derived import rebuild_derived_scoped
+
+        box, other = "archive@example.org", "untouched@example.org"
+        mid = "fixture-archive"
+        with writer.db, writer.db.cursor() as cur:
+            cur.execute("INSERT INTO msg(mid, sent_at, from_addr, from_dom) "
+                        "VALUES (%s, now(), 'from@vendor.example', 'vendor.example')", (mid,))
+            cur.execute("INSERT INTO msg_copy(mailbox,folder,uidvalidity,uid,mid,folder_class) "
+                        "VALUES (%s,'Archive',1,1,%s,'archive')", (box, mid))
+            cur.executemany("INSERT INTO msg_recip(mid,addr,kind) VALUES (%s,%s,'to')",
+                            [(mid, addr) for addr in ('empty@example.org', 'blocked@example.org')])
+            cur.execute("""INSERT INTO contact(mailbox,addr,kind,kind_source,out_n) VALUES
+                (%s,'empty@example.org','onbekend','harvest',0),
+                (%s,'blocked@example.org','geblokkeerd','human',1),
+                (%s,'empty@example.org','onbekend','harvest',0)""", (box, box, other))
+
+        result = rebuild_derived_scoped(writer, [(box, mid)])
+        self.assertEqual(result["deleted"], 1)
+        self.assertEqual(rebuild_derived_scoped(writer, [(box, mid)])["deleted"], 0)
+        with writer.db, writer.db.cursor() as cur:
+            cur.execute("SELECT mailbox, addr, kind, in_n, out_n FROM contact "
+                        "WHERE mailbox IN (%s,%s) ORDER BY mailbox, addr", (box, other))
+            self.assertEqual(cur.fetchall(), [
+                (box, 'blocked@example.org', 'geblokkeerd', 0, 0),
+                (box, 'from@vendor.example', 'onbekend', 1, 0),
+                (other, 'empty@example.org', 'onbekend', 0, 0),
+            ])
+
     def test_runtime_roles_provision_login_and_open_store_without_ddl(self):
         from scripts.baseline_harvest import BaselineWriter
         from scripts.label_messages import LabelWriter
@@ -735,17 +874,16 @@ class MigrateBaselinePgTests(unittest.TestCase):
             finally:
                 st_ops.close()
 
-            bw = BaselineWriter(ops_dsn)
-            try:
-                self.assertEqual(bw.known_mids(["nonexistent"]), set())
-            finally:
-                bw.db.close()
-
             lw = LabelWriter(ops_dsn)
             try:
                 self.assertEqual(lw.known_mailboxes(), [])
+                self._check_relation_baselines(worker_dsn, lw)
             finally:
                 lw.db.close()
+
+            with closing(BaselineWriter(ops_dsn)) as bw:
+                self.assertEqual(bw.known_mids(["nonexistent"]), set())
+                self._check_populated_baseline(bw)
 
             mconn = psycopg2.connect(monitor_dsn)
             try:

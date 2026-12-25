@@ -17,8 +17,8 @@ Pipeline (one invocation, resumable by design):
 Idempotency + safety (all enforced at the SQL level as well as in flow):
   * a message with a non-NULL intent is never re-labelled unless --relabel;
   * contact rows with kind_source='human' are never overwritten (WHERE guard too);
-  * contact counters and rel_effective are never touched — only kind/kind_source
-    (this writer does not even re-create the rel_effective view; the harvest owns it);
+  * labeling updates only kind/kind_source on contacts and preserves counters.
+    Non-owner runs rely on the migrated rel_effective view;
   * --dry-run writes nothing and makes no model calls; --dryrun-estimate prints the
     per-mailbox rules/model split + the token/cost estimate BEFORE any model spend.
 
@@ -98,10 +98,7 @@ class LabelWriter:
             cur.execute(schema_sql)
             for statement in self.MIGRATION_SQL:
                 cur.execute(statement)
-            # rel_effective exists only after a harvest-writer open; the labeler's
-            # reports read it, so a fresh schema gets the SAME definition from the SAME
-            # constant. CREATE OR REPLACE with the identical text is a definitional
-            # no-op on the live schema — the definition itself is never touched here.
+            # Standalone owner-created schemas use the same projection as the ordered migration.
             cur.execute(BaselineWriter.VIEW_SQL)
         run_schema_startup(self.db, apply)
 

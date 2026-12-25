@@ -72,12 +72,6 @@ class Case170InvestigatorFloorSyncPgTests(DecisionFixture, unittest.TestCase):
     def setUpClass(cls):
         super().setUpClass()
         cls.install_review()
-        with cls.admin.cursor() as cur:
-            cur.execute(
-                "CREATE OR REPLACE VIEW dokimasia.rel_effective AS "
-                "SELECT mailbox, addr, in_n, out_n, in_junk, in_trash, (out_n > 0) AS replied, last_seen "
-                "FROM dokimasia.contact"
-            )
         migrate_schema(cls.admin, commit="test-case170-pg")
 
     def setUp(self):

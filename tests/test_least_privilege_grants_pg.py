@@ -163,6 +163,18 @@ class LeastPrivilegeGrantsPGTests(DecisionFixture, unittest.TestCase):
                 self.assertFalse(info["rolsuper"])
                 self.assertEqual(info["rolbypassrls"], role == "dokimasia_backup")
 
+            # A matching migration ledger does not guarantee that the view is readable.
+            with closing(psycopg2.connect(admin_dsn)) as conn:
+                conn.autocommit = True
+                with conn.cursor() as cur:
+                    cur.execute("REVOKE SELECT ON dokimasia.rel_effective FROM dokimasia_worker, dokimasia_ops")
+                    try:
+                        denied = migrate.verify_role_logins(admin_dsn, role_passwords=role_pws)
+                        self.assertFalse(denied["ok"])
+                        self.assertEqual({r["role"] for r in denied["failures"]}, {"dokimasia_worker", "dokimasia_ops"})
+                    finally:
+                        cur.execute("GRANT SELECT ON dokimasia.rel_effective TO dokimasia_worker, dokimasia_ops")
+
             # Monitor real login can run verify_migrations() cleanly using monitor_migration_ledger!
             mon_dsn = service_env.build_pg_uri(
                 user="dokimasia_monitor", password=role_pws["dokimasia_monitor"],
@@ -178,6 +190,84 @@ class LeastPrivilegeGrantsPGTests(DecisionFixture, unittest.TestCase):
                 with conn.cursor() as cur:
                     for r in role_pws:
                         cur.execute(f"ALTER ROLE {r} NOLOGIN PASSWORD NULL")
+
+    def test_relation_view_readers_cannot_write_through_it(self):
+        for role in ("dokimasia_worker", "dokimasia_mailbox_worker_base", "dokimasia_ops"):
+            with self.subTest(role=role):
+                with closing(db(role)) as conn, conn.cursor() as cur:
+                    cur.execute("SELECT replied FROM dokimasia.rel_effective LIMIT 0")
+                self._assert_denied(role, "UPDATE dokimasia.rel_effective SET out_n = 99 WHERE false")
+        for role in ("dokimasia_worker", "dokimasia_mailbox_worker_base"):
+            self._assert_denied(role, "SELECT sent_folder FROM dokimasia.relation_scope_v2")
+            self._assert_denied(role, "SELECT sources FROM dokimasia.relation_snapshot_v2")
+            self._assert_denied(role, "UPDATE dokimasia.relation_scope_v2 SET collect = true WHERE false")
+            self._assert_denied(role, "DELETE FROM dokimasia.relation_snapshot_v2 WHERE false")
+        for role in ("dokimasia_monitor", "dokimasia_cards", "dokimasia_recovery"):
+            self._assert_denied(role, "SELECT * FROM dokimasia.rel_effective")
+
+    def test_live_call_budget_is_isolated_and_cases_are_append_only(self):
+        from unittest.mock import patch
+
+        from dokimasia import relation_embeddings as emb
+
+        worker = "dokimasia_worker"
+        with closing(db("dokimasia_ops")) as ops_db, ops_db, ops_db.cursor() as cur:
+            for lane in ("embed", "label"):
+                self.assertIsNone(emb.reserve(cur, lane))
+        with closing(db(worker)) as conn, conn, conn.cursor() as cur:
+            cur.execute("SELECT count(*) FROM relation_call_v2 WHERE lane <> 'live'")
+            self.assertEqual(cur.fetchone()[0], 0)
+            cur.execute("UPDATE relation_call_v2 SET result='failed' WHERE lane <> 'live'")
+            self.assertEqual(cur.rowcount, 0)
+            booking = []
+            self.assertIsNone(emb.reserve(cur, "live", "first", booking=booking))
+            self.assertEqual(emb.reserve(cur, "live", "first"), "poging_al_gereserveerd")
+            emb.close_booking(cur, booking, "ok", {"input": 12, "output": 0})
+            self.assertEqual(cur.rowcount, 1)
+            cur.execute("UPDATE relation_call_v2 SET result='failed' WHERE id=%s", (booking[0],))
+            self.assertEqual(cur.rowcount, 0)
+        with closing(db(worker)) as conn, conn.cursor() as cur, patch.dict(
+                os.environ, {"DOKIMASIA_RELATION_LIVE_LIMIT_HOUR": "1"}):
+            self.assertEqual(emb.reserve(cur, "live", "second"), "embeddingbudget_op")
+        with closing(db("dokimasia_ops")) as ops_db, ops_db.cursor() as cur:
+            cur.execute("SELECT lane,result,input_tokens FROM relation_call_v2 ORDER BY id")
+            self.assertEqual(cur.fetchall(), [("embed", None, None), ("label", None, None), ("live", "ok", 12)])
+        for sql in (
+            "INSERT INTO relation_call_v2(lane) VALUES ('embed')",
+            "INSERT INTO relation_call_v2(lane) VALUES ('label')",
+            "UPDATE relation_call_v2 SET reserved_at=now()",
+            "DELETE FROM relation_call_v2",
+            "UPDATE relation_case_v2 SET claim='{}'",
+            "DELETE FROM relation_case_v2",
+            "SELECT claim FROM relation_case_v2",
+            "SELECT peer FROM relation_msg_v2",
+            "SELECT candidate_uids FROM relation_run_v2",
+            "UPDATE relation_scope_v2 SET live_nn=true",
+            "DELETE FROM relation_corpus_item_v2",
+            "INSERT INTO relation_corpus_v2 DEFAULT VALUES",
+            "UPDATE relation_msg_v2 SET intent=NULL",
+        ):
+            with self.subTest(sql=sql):
+                self._assert_denied(worker, sql)
+        for role in ("dokimasia_mailbox_worker_base", "dokimasia_monitor", "dokimasia_recovery"):
+            self._assert_denied(role, "SELECT features FROM relation_msg_v2")
+            self._assert_denied(role, "SELECT id FROM relation_call_v2")
+            self._assert_denied(role, "INSERT INTO relation_case_v2 DEFAULT VALUES")
+
+    def test_contact_cleanup_is_limited_to_ops_and_empty_harvest_rows(self):
+        for role in ("dokimasia_worker", "dokimasia_mailbox_worker_base", "dokimasia_monitor",
+                     "dokimasia_cards", "dokimasia_recovery", "dokimasia_ops"):
+            self._assert_denied(role, "DELETE FROM dokimasia.contact WHERE false")
+            self._assert_denied(role, "DELETE FROM dokimasia.rel_effective WHERE false")
+            if role != "dokimasia_ops":
+                self._assert_denied(role, "DELETE FROM dokimasia.contact_harvest_cleanup WHERE false")
+        with closing(db("dokimasia_ops")) as conn, conn.cursor() as cur:
+            cur.execute("""INSERT INTO contact(mailbox,addr,kind,kind_source,in_n,approved_by) VALUES
+                (%s,'active@example.org','onbekend','harvest',1,NULL),
+                (%s,'approved@example.org','onbekend','harvest',0,'operator'),
+                (%s,'empty@example.org','onbekend','harvest',0,NULL)""", (ALICE_MB,) * 3)
+            cur.execute("DELETE FROM contact_harvest_cleanup WHERE mailbox=%s RETURNING addr", (ALICE_MB,))
+            self.assertEqual(cur.fetchall(), [('empty@example.org',)])
 
     def test_denied_operations_legacy_tables_and_future_grants_lockdown(self):
         # 1. Monitor denied raw PII/business tables

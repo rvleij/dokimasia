@@ -78,7 +78,6 @@ class RelationPg(pg.ProfileFixture, unittest.TestCase):
             self.query('INSERT INTO rel_dev(mailbox,addr,kind,at,detail) VALUES(%s,%s,%s,now(),%s)',
                        (pg.BOX, SENDER, kind, 'mid=' + baseline.mid_hash('<shape-1@example.org>')))
         self.query("INSERT INTO cursor(mailbox,folder,uidvalidity,last_uid) VALUES(%s,'INBOX',%s,9)", (pg.BOX, pg.UV))
-        self.query("CREATE OR REPLACE VIEW rel_effective AS SELECT mailbox, addr, in_n, out_n, in_junk, in_trash, (out_n > 0) AS replied, last_seen FROM contact")
 
     def intake(self, uid, raw, *, reader=None, card_guard=True):
         box = p1.Transport(raw)
