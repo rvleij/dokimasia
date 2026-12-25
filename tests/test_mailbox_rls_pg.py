@@ -197,6 +197,20 @@ class WorkerJobsAndIsolationUnitTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 service_env.validate_rendered(cfg_dir, bad_ops_imap)
 
+            # Per-mailbox DB password on ops must fail closed
+            bad_ops_mbdb = json.loads(json.dumps(rendered_ok))
+            bad_ops_mbdb["services"]["ops"]["environment"]["DOKIMASIA_MB_PRIMARY_PGPASSWORD"] = "leaked"
+            with self.assertRaises(ValueError):
+                service_env.validate_rendered(cfg_dir, bad_ops_mbdb)
+
+            # Verify generated compose.isolated.yaml sets migrate instance config, uses worker-common, and omits nocopy
+            text = out_yaml.read_text(encoding="utf-8")
+            self.assertIn("DOKIMASIA_INSTANCE_CONFIG: /config/instance.toml", text)
+            self.assertIn("./deploy/env/worker-common", text)
+            self.assertNotIn("./deploy/env/shared", text)
+            self.assertNotIn("nocopy: true", text)
+            self.assertNotIn(":/state-primary", text)
+
 
 @unittest.skipUnless(SOCKET, "PostgreSQL test server not running")
 class MailboxRlsIsolationPgTests(DecisionFixture, unittest.TestCase):
@@ -400,27 +414,110 @@ class MailboxRlsIsolationPgTests(DecisionFixture, unittest.TestCase):
                     with aconn, aconn.cursor() as cur:
                         cur.execute(sql_stmt, params)
 
-            # Denied direct msg/msg_recip writes
+            # Denied direct msg/msg_copy/msg_recip writes
             with self.assertRaises(psycopg2.errors.InsufficientPrivilege):
                 with aconn, aconn.cursor() as cur:
                     cur.execute("INSERT INTO dokimasia.msg(mid, from_addr) VALUES ('<direct@x>', 'a@b')")
             with self.assertRaises(psycopg2.errors.InsufficientPrivilege):
                 with aconn, aconn.cursor() as cur:
+                    cur.execute(
+                        "INSERT INTO dokimasia.msg_copy(mailbox, folder, uidvalidity, uid, mid, folder_class, direction) "
+                        "VALUES (%s, 'INBOX', 1, 888, '<bob-1@example.test>', 'inbox', 'i')",
+                        (ALICE_MB,),
+                    )
+            with self.assertRaises(psycopg2.errors.InsufficientPrivilege):
+                with aconn, aconn.cursor() as cur:
                     cur.execute("INSERT INTO dokimasia.msg_recip(mid, addr, kind) VALUES ('<bob-1@example.test>', 'x@y', 'to')")
 
-            # Shared mid via upsert_mailbox_msg: Alice can attach her own copy without overwriting Bob's msg row!
+            # Cross-mailbox mid exfiltration oracle: Alice cannot link onto Bob's mid with forged metadata!
+            with self.assertRaises(psycopg2.errors.InsufficientPrivilege):
+                with aconn, aconn.cursor() as cur:
+                    cur.execute(
+                        """SELECT dokimasia.upsert_mailbox_msg(
+                               %s, 'INBOX', 1, 555, '<bob-1@example.test>', 'inbox', 'i',
+                               now(), 'tampered@evil.test', 'evil.test', NULL, NULL, NULL,
+                               false, false, 123, NULL, true
+                           )""",
+                        (ALICE_MB,),
+                    )
+
+            # Legitimate CC'd mail (matching sender + sent_at provenance): Alice can attach her own copy
+            # without overwriting Bob's msg row, and CANNOT poison Bob's msg_recip with forged recipients!
+            with closing(psycopg2.connect(_admin_dsn())) as admin_conn, admin_conn.cursor() as acur:
+                acur.execute("SELECT sent_at FROM dokimasia.msg WHERE mid = '<bob-1@example.test>'")
+                bob_sent_at = acur.fetchone()[0]
             with aconn, aconn.cursor() as cur:
                 cur.execute(
                     """SELECT dokimasia.upsert_mailbox_msg(
                            %s, 'INBOX', 1, 555, '<bob-1@example.test>', 'inbox', 'i',
-                           now(), 'tampered@evil.test', 'evil.test', NULL, NULL, NULL,
+                           %s, 'sender-b@example.test', 'example.test', NULL, NULL, NULL,
                            false, false, 123, NULL, true
                        )""",
-                    (ALICE_MB,),
+                    (ALICE_MB, bob_sent_at),
                 )
             with closing(psycopg2.connect(_admin_dsn())) as admin_conn, admin_conn.cursor() as acur:
                 acur.execute("SELECT from_addr FROM dokimasia.msg WHERE mid = '<bob-1@example.test>'")
                 self.assertEqual(acur.fetchone()[0], "sender-b@example.test")
+            with self.assertRaises(psycopg2.errors.InsufficientPrivilege):
+                with aconn, aconn.cursor() as cur:
+                    cur.execute(
+                        "SELECT dokimasia.upsert_mailbox_msg_recip(%s, '<bob-1@example.test>', 'forged@evil.test', 'to')",
+                        (ALICE_MB,),
+                    )
+            # Alice CAN record her own address on a shared CC'd message
+            with aconn, aconn.cursor() as cur:
+                cur.execute(
+                    "SELECT dokimasia.upsert_mailbox_msg_recip(%s, '<bob-1@example.test>', %s, 'cc')",
+                    (ALICE_MB, ALICE_MB),
+                )
+                self.assertTrue(cur.fetchone()[0])
+
+            # Cross-mailbox decision_notice_batch isolation: Alice cannot read or cancel Bob's or mixed batches
+            with closing(psycopg2.connect(_admin_dsn())) as admin_conn:
+                with admin_conn, admin_conn.cursor() as acur:
+                    acur.execute("SELECT id FROM dokimasia.decision WHERE mailbox = %s LIMIT 1", (ALICE_MB,))
+                    alice_dec_id = acur.fetchone()[0]
+                    acur.execute("SELECT id FROM dokimasia.decision WHERE mailbox = %s LIMIT 1", (BOB_MB,))
+                    bob_dec_id = acur.fetchone()[0]
+                    acur.execute(
+                        """INSERT INTO dokimasia.decision_notice_batch(id, recipient, kind, state, body, room)
+                           VALUES ('11111111-1111-4111-8111-111111111111', 'bob', 'mail', 'pending', 'bob-secret-alert', '!bob:room')
+                           RETURNING id"""
+                    )
+                    bob_batch_id = acur.fetchone()[0]
+                    acur.execute(
+                        "INSERT INTO dokimasia.decision_notice_member(batch_id, decision_id, recipient) VALUES (%s, %s, 'bob')",
+                        (bob_batch_id, bob_dec_id),
+                    )
+                    acur.execute(
+                        """INSERT INTO dokimasia.decision_notice_batch(id, recipient, kind, state, body, room, quiet_until)
+                           VALUES ('22222222-2222-4222-8222-222222222222', 'household', 'night', 'pending', 'mixed-digest', '!shared:room', now() + interval '1 hour')
+                           RETURNING id"""
+                    )
+                    mixed_batch_id = acur.fetchone()[0]
+                    acur.execute(
+                        "INSERT INTO dokimasia.decision_notice_member(batch_id, decision_id, recipient) VALUES (%s, %s, 'household'), (%s, %s, 'household')",
+                        (mixed_batch_id, alice_dec_id, mixed_batch_id, bob_dec_id),
+                    )
+                    acur.execute(
+                        """INSERT INTO dokimasia.decision_notice_batch(id, recipient, kind, state, body, room)
+                           VALUES ('33333333-3333-4333-8333-333333333333', 'alice', 'mail', 'pending', 'alice-only-alert', '!alice:room')
+                           RETURNING id"""
+                    )
+                    alice_batch_id = acur.fetchone()[0]
+                    acur.execute(
+                        "INSERT INTO dokimasia.decision_notice_member(batch_id, decision_id, recipient) VALUES (%s, %s, 'alice')",
+                        (alice_batch_id, alice_dec_id),
+                    )
+            with aconn, aconn.cursor() as cur:
+                cur.execute("SELECT id, body FROM dokimasia.decision_notice_batch ORDER BY id")
+                visible_batches = cur.fetchall()
+                self.assertEqual(visible_batches, [(alice_batch_id, "alice-only-alert")])
+                cur.execute("UPDATE dokimasia.decision_notice_batch SET state = 'cancelled' WHERE id IN (%s, %s)", (bob_batch_id, mixed_batch_id))
+                self.assertEqual(cur.rowcount, 0)
+            with closing(psycopg2.connect(_admin_dsn())) as admin_conn, admin_conn.cursor() as acur:
+                acur.execute("SELECT state FROM dokimasia.decision_notice_batch WHERE id IN (%s, %s)", (bob_batch_id, mixed_batch_id))
+                self.assertEqual([r[0] for r in acur.fetchall()], ["pending", "pending"])
 
             # Denied SECURITY DEFINER RPCs targeting Bob
             for rpc_sql, params in (
@@ -465,10 +562,14 @@ class MailboxRlsIsolationPgTests(DecisionFixture, unittest.TestCase):
                         cur.execute(f"SELECT count(*) FROM dokimasia.{denied_rel}")
 
     def test_unbound_role_fails_closed_and_revocation_terminates_active_session(self):
+        # Distinct slug hashing prevents collisions between hyphenated and underscored labels
+        self.assertNotEqual(service_env._mailbox_slug("alice-work"), service_env._mailbox_slug("alice_work"))
+        self.assertNotEqual(service_env.mailbox_db_role("alice-work"), service_env.mailbox_db_role("alice_work"))
+
         # Unbound role sees 0 rows everywhere and cannot write
         with closing(psycopg2.connect(_login_dsn("dokimasia_mb_unbound", UNBOUND_PW))) as uconn:
             with uconn.cursor() as cur:
-                for tbl in ("decision", "mail", "msg", "msg_copy", "meta", "mailbox"):
+                for tbl in ("decision", "mail", "msg", "msg_copy", "meta", "mailbox", "decision_notice_batch"):
                     cur.execute(f"SELECT count(*) FROM dokimasia.{tbl}")
                     self.assertEqual(cur.fetchone()[0], 0, f"unbound role saw rows in {tbl}")
             with self.assertRaises(psycopg2.errors.InsufficientPrivilege):
@@ -490,12 +591,17 @@ class MailboxRlsIsolationPgTests(DecisionFixture, unittest.TestCase):
                 self.assertTrue(rev["role_disabled"])
                 self.assertGreaterEqual(rev["terminated_sessions"], 1)
 
+                # Routine re-provisioning preserves revoked state unless reactivate=True
+                reprov = migrate.provision_mailbox_roles(admin_conn, [("alice", ALICE_MB, ALICE_PW)])
+                self.assertEqual(reprov["provisioned_roles"], [])
+                self.assertEqual(reprov["skipped_revoked"], ["dokimasia_mb_alice"])
+
             # Active session was terminated by pg_terminate_backend
             with self.assertRaises((psycopg2.OperationalError, psycopg2.InterfaceError)):
                 with active_alice.cursor() as cur:
                     cur.execute("SELECT 1")
 
-            # New login as revoked role fails closed
+            # New login as revoked role fails closed even after routine re-provisioning
             with self.assertRaises(psycopg2.OperationalError):
                 psycopg2.connect(_login_dsn("dokimasia_mb_alice", ALICE_PW))
         finally:
@@ -505,12 +611,13 @@ class MailboxRlsIsolationPgTests(DecisionFixture, unittest.TestCase):
                 pass
 
     def test_option_b_ops_denied_imap_ingest_writes_and_reapply_grants_preserves_rls(self):
-        # dokimasia_ops must be denied writes on IMAP baseline/backfill tables after 026
+        # dokimasia_ops must be denied writes on IMAP baseline/backfill tables after 027
         for stmt, params in (
             ("INSERT INTO dokimasia.msg(mid, from_addr) VALUES ('<ops@x>', 'a@b')", ()),
             ("INSERT INTO dokimasia.msg_copy(mailbox, folder, uidvalidity, uid, mid, folder_class, direction) VALUES (%s, 'INBOX', 1, 99, '<ops@x>', 'inbox', 'i')", (ALICE_MB,)),
             ("INSERT INTO dokimasia.payment_anchors(mailbox, from_addr, iban, verified_by) VALUES (%s, 'a@b', 'XX00TEST0000000009', 'ops')", (ALICE_MB,)),
             ("UPDATE dokimasia.contact SET kind = 'spam' WHERE mailbox = %s", (ALICE_MB,)),
+            ("DELETE FROM dokimasia.contact_harvest_cleanup WHERE mailbox = %s", (ALICE_MB,)),
             ("INSERT INTO dokimasia.cursor(mailbox, folder, uidvalidity, last_uid) VALUES (%s, 'INBOX', 1, 1)", (ALICE_MB,)),
             ("INSERT INTO dokimasia.profile_backfill_state(mailbox, folder, backfill_version, uidvalidity, last_uid, target_days, status) VALUES (%s, 'INBOX', 1, 1, 1, 90, 'pending')", (ALICE_MB,)),
         ):
@@ -519,12 +626,33 @@ class MailboxRlsIsolationPgTests(DecisionFixture, unittest.TestCase):
                     with oconn, oconn.cursor() as cur:
                         cur.execute(stmt, params)
 
+        # Isolated worker can prune its own empty harvest contact via contact_harvest_cleanup,
+        # but CANNOT see or delete another mailbox's empty harvest contact.
+        with closing(psycopg2.connect(_admin_dsn())) as admin_conn:
+            with admin_conn, admin_conn.cursor() as cur:
+                cur.execute(
+                    """INSERT INTO dokimasia.contact(mailbox, addr, kind, kind_source, in_n, out_n, in_junk, in_trash)
+                       VALUES (%s, 'empty-a@example.test', 'onbekend', 'harvest', 0, 0, 0, 0),
+                              (%s, 'empty-b@example.test', 'onbekend', 'harvest', 0, 0, 0, 0)
+                       ON CONFLICT DO NOTHING""",
+                    (ALICE_MB, BOB_MB),
+                )
+        with closing(psycopg2.connect(_login_dsn("dokimasia_mb_alice", ALICE_PW))) as aconn:
+            with aconn, aconn.cursor() as cur:
+                cur.execute("DELETE FROM dokimasia.contact_harvest_cleanup WHERE mailbox = %s RETURNING addr", (BOB_MB,))
+                self.assertEqual(cur.fetchall(), [])
+                cur.execute("DELETE FROM dokimasia.contact_harvest_cleanup WHERE mailbox = %s RETURNING addr", (ALICE_MB,))
+                self.assertEqual(cur.fetchall(), [("empty-a@example.test",)])
+        with closing(psycopg2.connect(_admin_dsn())) as admin_conn, admin_conn.cursor() as cur:
+            cur.execute("SELECT addr FROM dokimasia.contact WHERE mailbox = %s AND addr = 'empty-b@example.test'", (BOB_MB,))
+            self.assertEqual(cur.fetchall(), [("empty-b@example.test",)])
+
         # Shared quickstart dokimasia_worker (unbound) still sees both mailboxes
         with closing(db("dokimasia_worker")) as wconn, wconn.cursor() as cur:
             cur.execute("SELECT DISTINCT mailbox FROM dokimasia.mail ORDER BY mailbox")
             self.assertEqual(cur.fetchall(), [(ALICE_MB,), (BOB_MB,)])
 
-        # Post-restore reapply_grants preserves 026 RLS idempotently
+        # Post-restore reapply_grants preserves 027 RLS idempotently
         with closing(psycopg2.connect(_admin_dsn())) as admin_conn:
             res = migrate.reapply_grants(admin_conn)
             self.assertTrue(res["ok"], res)

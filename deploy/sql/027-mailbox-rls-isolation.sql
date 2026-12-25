@@ -1,10 +1,10 @@
--- 026-mailbox-rls-isolation.sql
+-- 027-mailbox-rls-isolation.sql
 -- Per-mailbox PostgreSQL 17 RESTRICTIVE Row-Level Security, trustworthy
 -- session_user mailbox bindings, shared msg/msg_recip SECURITY DEFINER upsert
 -- helpers, view hardening, and Option B revocation of IMAP-ingest writes from
 -- dokimasia_ops.
 --
--- Safe on fresh databases (after 001..025) and idempotent on re-run / restore
+-- Safe on fresh databases (after 001..026) and idempotent on re-run / restore
 -- grant replay (`dokimasia.migrate --reapply-grants`).
 
 -- 1. Mailbox role binding table (owner-managed; invisible to runtime roles).
@@ -311,9 +311,74 @@ BEGIN
 END;
 $$;
 
+-- 3b. Notice batch RLS predicate: an isolated mailbox worker may ONLY see or
+--     update a decision_notice_batch when it has at least one linked decision
+--     or source alert AND zero linked decisions/alerts belonging to other mailboxes.
+CREATE OR REPLACE FUNCTION dokimasia.rls_notice_batch_allowed(
+    p_batch_id uuid,
+    p_invoker_role text DEFAULT NULL
+)
+RETURNS boolean
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+    v_eff_role text;
+    v_session_is_super boolean;
+    v_total integer := 0;
+    v_all_allowed boolean := false;
+BEGIN
+    IF p_batch_id IS NULL THEN
+        RETURN false;
+    END IF;
+
+    SELECT COALESCE(r.rolsuper, false)
+    INTO v_session_is_super
+    FROM pg_catalog.pg_roles r
+    WHERE r.rolname = session_user;
+
+    IF p_invoker_role IS NOT NULL AND p_invoker_role <> session_user THEN
+        IF NOT COALESCE(v_session_is_super, false) THEN
+            RETURN false;
+        END IF;
+        v_eff_role := p_invoker_role;
+    ELSE
+        v_eff_role := session_user;
+    END IF;
+
+    IF dokimasia.rls_is_unbound_shared_worker(v_eff_role) THEN
+        RETURN true;
+    END IF;
+
+    WITH linked AS (
+        SELECT d.mailbox AS mb
+        FROM dokimasia.decision_notice_member m
+        JOIN dokimasia.decision d ON d.id = m.decision_id
+        WHERE m.batch_id = p_batch_id
+        UNION ALL
+        SELECT a.mailbox AS mb
+        FROM dokimasia.decision_notice_batch b
+        JOIN dokimasia.alerts a ON a.id = b.source_alert
+        WHERE b.id = p_batch_id
+          AND b.source_alert IS NOT NULL
+    )
+    SELECT COUNT(*)::integer, COALESCE(BOOL_AND(dokimasia.rls_mailbox_allowed(mb, v_eff_role)), false)
+    INTO v_total, v_all_allowed
+    FROM linked;
+
+    RETURN v_total > 0 AND v_all_allowed;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION dokimasia.rls_notice_batch_allowed(uuid, text) FROM PUBLIC;
+
 -- 4. Narrow SECURITY DEFINER helpers for shared msg / msg_recip writes.
---    Validates rls_mailbox_allowed(p_mailbox) and prevents Mailbox A from
---    overwriting an existing msg row owned by Mailbox B.
+--    Validates rls_mailbox_allowed(p_mailbox), requires message provenance
+--    when linking onto a mid already owned by another mailbox (preventing
+--    cross-mailbox msg/msg_recip exfiltration oracles), and blocks foreign
+--    recipient poisoning on shared mids.
 CREATE OR REPLACE FUNCTION dokimasia.upsert_mailbox_msg(
     p_mailbox text,
     p_folder text,
@@ -339,6 +404,11 @@ CREATE OR REPLACE FUNCTION dokimasia.upsert_mailbox_msg(
     AS $$
 DECLARE
     v_other_owner boolean;
+    v_own_copy boolean;
+    v_existing_from text;
+    v_existing_sent_at timestamptz;
+    v_existing_subj_key text;
+    v_msg_exists boolean := false;
 BEGIN
     IF NOT dokimasia.rls_mailbox_allowed(p_mailbox) THEN
         RAISE insufficient_privilege USING MESSAGE = 'upsert_mailbox_msg denied for session';
@@ -353,6 +423,41 @@ BEGIN
         WHERE mc.mid = p_mid
           AND lower(mc.mailbox) <> lower(p_mailbox)
     ) INTO v_other_owner;
+
+    SELECT EXISTS (
+        SELECT 1
+        FROM dokimasia.msg_copy mc
+        WHERE mc.mid = p_mid
+          AND lower(mc.mailbox) = lower(p_mailbox)
+    ) INTO v_own_copy;
+
+    SELECT true, m.from_addr, m.sent_at, m.subj_key
+    INTO v_msg_exists, v_existing_from, v_existing_sent_at, v_existing_subj_key
+    FROM dokimasia.msg m
+    WHERE m.mid = p_mid;
+
+    -- When another mailbox already owns this mid and the caller does not yet
+    -- hold a copy, require proof of message provenance (matching sender and
+    -- sent_at/subj_key when recorded) so a compromised worker cannot forge a
+    -- msg_copy link to exfiltrate another mailbox's msg/msg_recip metadata.
+    IF v_other_owner AND NOT v_own_copy THEN
+        IF NOT COALESCE(v_msg_exists, false)
+           OR v_existing_from IS NULL OR btrim(v_existing_from) = ''
+           OR p_from_addr IS NULL OR btrim(p_from_addr) = ''
+           OR lower(btrim(v_existing_from)) <> lower(btrim(p_from_addr)) THEN
+            RAISE insufficient_privilege USING MESSAGE = 'msg provenance mismatch for cross-mailbox mid';
+        END IF;
+        IF v_existing_sent_at IS NOT NULL THEN
+            IF p_sent_at IS NULL
+               OR ABS(EXTRACT(EPOCH FROM (v_existing_sent_at - p_sent_at))) > 60 THEN
+                RAISE insufficient_privilege USING MESSAGE = 'msg timestamp provenance mismatch for cross-mailbox mid';
+            END IF;
+        END IF;
+        IF v_existing_subj_key IS NOT NULL AND p_subj_key IS NOT NULL
+           AND v_existing_subj_key <> p_subj_key THEN
+            RAISE insufficient_privilege USING MESSAGE = 'msg subject provenance mismatch for cross-mailbox mid';
+        END IF;
+    END IF;
 
     IF p_update_msg AND NOT v_other_owner THEN
         INSERT INTO dokimasia.msg(
@@ -413,6 +518,7 @@ CREATE OR REPLACE FUNCTION dokimasia.upsert_mailbox_msg_recip(
     AS $$
 DECLARE
     v_inserted integer;
+    v_other_owner boolean;
 BEGIN
     IF NOT dokimasia.rls_mailbox_allowed(p_mailbox) THEN
         RAISE insufficient_privilege USING MESSAGE = 'upsert_mailbox_msg_recip denied for session';
@@ -424,6 +530,25 @@ BEGIN
           AND mc.mid = p_mid
     ) THEN
         RAISE insufficient_privilege USING MESSAGE = 'msg_copy not owned by mailbox';
+    END IF;
+    -- Idempotent no-op if this recipient row already exists (e.g. legitimate CC'd mail).
+    IF EXISTS (
+        SELECT 1
+        FROM dokimasia.msg_recip mr
+        WHERE mr.mid = p_mid
+          AND mr.addr = p_addr
+          AND mr.kind = p_kind
+    ) THEN
+        RETURN false;
+    END IF;
+    SELECT EXISTS (
+        SELECT 1
+        FROM dokimasia.msg_copy mc
+        WHERE mc.mid = p_mid
+          AND lower(mc.mailbox) <> lower(p_mailbox)
+    ) INTO v_other_owner;
+    IF v_other_owner AND lower(COALESCE(p_addr, '')) <> lower(p_mailbox) THEN
+        RAISE insufficient_privilege USING MESSAGE = 'cannot insert foreign recipient on cross-mailbox mid';
     END IF;
     INSERT INTO dokimasia.msg_recip(mid, addr, kind)
     VALUES (p_mid, p_addr, p_kind)
@@ -637,6 +762,30 @@ WITH (security_barrier = true) AS
                 END AS data) p)
   WHERE ((m.uid IS NOT NULL) OR (d.kind = 'research'::text))
     AND dokimasia.rls_mailbox_allowed(d.mailbox);
+
+-- Harden rel_effective (introduced in 026-relation-baseline-view.sql) with
+-- security_barrier = true alongside security_invoker = true so query-planner
+-- predicate pushdown cannot observe cross-mailbox contact rows.
+CREATE OR REPLACE VIEW dokimasia.rel_effective
+WITH (security_invoker = true, security_barrier = true) AS
+SELECT mailbox, addr, in_n, out_n, in_junk, in_trash,
+       (out_n > 0) AS replied, last_seen
+FROM dokimasia.contact;
+
+REVOKE ALL ON dokimasia.rel_effective FROM PUBLIC;
+
+-- Harden contact_harvest_cleanup (introduced in 026-relation-baseline-view.sql)
+-- with security_barrier and per-mailbox RLS so isolated workers can only prune
+-- empty harvest rows for their own mailbox.
+CREATE OR REPLACE VIEW dokimasia.contact_harvest_cleanup
+WITH (security_barrier = true) AS
+SELECT mailbox, addr FROM dokimasia.contact
+WHERE kind_source = 'harvest' AND kind = 'onbekend'
+  AND approved_by IS NULL AND approved_at IS NULL AND profile_block_owner IS NULL
+  AND in_n = 0 AND out_n = 0 AND in_junk = 0 AND in_trash = 0
+  AND dokimasia.rls_mailbox_allowed(mailbox);
+
+REVOKE ALL ON dokimasia.contact_harvest_cleanup FROM PUBLIC;
 
 -- 6. Enable RESTRICTIVE + PERMISSIVE RLS across all mailbox-scoped tables,
 --    parent-FK child tables, mailbox, meta, msg, and msg_recip, plus tighten
@@ -1027,6 +1176,51 @@ BEGIN
         END IF;
     END IF;
 
+    -- decision_notice_member -> decision
+    IF to_regclass('dokimasia.decision_notice_member') IS NOT NULL THEN
+        ALTER TABLE dokimasia.decision_notice_member ENABLE ROW LEVEL SECURITY;
+        IF v_sys_roles IS NOT NULL AND v_sys_roles <> '' THEN
+            DROP POLICY IF EXISTS rls_system_roles ON dokimasia.decision_notice_member;
+            EXECUTE 'CREATE POLICY rls_system_roles ON dokimasia.decision_notice_member AS PERMISSIVE FOR ALL TO '
+                 || v_sys_roles || ' USING (true) WITH CHECK (true)';
+        END IF;
+        IF v_worker_roles IS NOT NULL AND v_worker_roles <> '' THEN
+            DROP POLICY IF EXISTS rls_worker_parent ON dokimasia.decision_notice_member;
+            EXECUTE 'CREATE POLICY rls_worker_parent ON dokimasia.decision_notice_member AS PERMISSIVE FOR ALL TO '
+                 || v_worker_roles || ' USING (EXISTS (SELECT 1 FROM dokimasia.decision d '
+                 || 'WHERE d.id = decision_notice_member.decision_id AND dokimasia.rls_mailbox_allowed(d.mailbox, current_user))) '
+                 || 'WITH CHECK (EXISTS (SELECT 1 FROM dokimasia.decision d '
+                 || 'WHERE d.id = decision_notice_member.decision_id AND dokimasia.rls_mailbox_allowed(d.mailbox, current_user)))';
+            DROP POLICY IF EXISTS rls_worker_parent_restrictive ON dokimasia.decision_notice_member;
+            EXECUTE 'CREATE POLICY rls_worker_parent_restrictive ON dokimasia.decision_notice_member AS RESTRICTIVE FOR ALL TO '
+                 || v_worker_roles || ' USING (EXISTS (SELECT 1 FROM dokimasia.decision d '
+                 || 'WHERE d.id = decision_notice_member.decision_id AND dokimasia.rls_mailbox_allowed(d.mailbox, current_user))) '
+                 || 'WITH CHECK (EXISTS (SELECT 1 FROM dokimasia.decision d '
+                 || 'WHERE d.id = decision_notice_member.decision_id AND dokimasia.rls_mailbox_allowed(d.mailbox, current_user)))';
+        END IF;
+    END IF;
+
+    -- decision_notice_batch: isolated workers may only read/cancel batches linked
+    -- exclusively to their own mailbox (zero cross-mailbox members or source alerts).
+    IF to_regclass('dokimasia.decision_notice_batch') IS NOT NULL THEN
+        ALTER TABLE dokimasia.decision_notice_batch ENABLE ROW LEVEL SECURITY;
+        IF v_sys_roles IS NOT NULL AND v_sys_roles <> '' THEN
+            DROP POLICY IF EXISTS rls_system_roles ON dokimasia.decision_notice_batch;
+            EXECUTE 'CREATE POLICY rls_system_roles ON dokimasia.decision_notice_batch AS PERMISSIVE FOR ALL TO '
+                 || v_sys_roles || ' USING (true) WITH CHECK (true)';
+        END IF;
+        IF v_worker_roles IS NOT NULL AND v_worker_roles <> '' THEN
+            DROP POLICY IF EXISTS rls_worker_notice_batch ON dokimasia.decision_notice_batch;
+            EXECUTE 'CREATE POLICY rls_worker_notice_batch ON dokimasia.decision_notice_batch AS PERMISSIVE FOR ALL TO '
+                 || v_worker_roles || ' USING (dokimasia.rls_notice_batch_allowed(id, current_user)) '
+                 || 'WITH CHECK (dokimasia.rls_notice_batch_allowed(id, current_user))';
+            DROP POLICY IF EXISTS rls_worker_notice_batch_restrictive ON dokimasia.decision_notice_batch;
+            EXECUTE 'CREATE POLICY rls_worker_notice_batch_restrictive ON dokimasia.decision_notice_batch AS RESTRICTIVE FOR ALL TO '
+                 || v_worker_roles || ' USING (dokimasia.rls_notice_batch_allowed(id, current_user)) '
+                 || 'WITH CHECK (dokimasia.rls_notice_batch_allowed(id, current_user))';
+        END IF;
+    END IF;
+
     -- 6f. Grant EXECUTE on RLS helpers to runtime roles (needed when evaluating policies/views)
     --     and grant upsert_mailbox_msg* strictly to worker roles.
     FOREACH v_role IN ARRAY ARRAY[
@@ -1042,12 +1236,21 @@ BEGIN
             EXECUTE format('GRANT EXECUTE ON FUNCTION dokimasia.rls_mailbox_allowed(text, text) TO %I', v_role);
             EXECUTE format('GRANT EXECUTE ON FUNCTION dokimasia.rls_meta_key_allowed(text, text) TO %I', v_role);
             EXECUTE format('GRANT EXECUTE ON FUNCTION dokimasia.rls_is_unbound_shared_worker(text) TO %I', v_role);
+            EXECUTE format('GRANT EXECUTE ON FUNCTION dokimasia.rls_notice_batch_allowed(uuid, text) TO %I', v_role);
             EXECUTE format('REVOKE ALL ON TABLE dokimasia.mailbox_role_binding FROM %I', v_role);
             FOREACH v_tbl IN ARRAY ARRAY['bills', 'correspondents', 'own_domain_floor', 'reputation'] LOOP
                 IF to_regclass('dokimasia.' || v_tbl) IS NOT NULL THEN
                     EXECUTE format('REVOKE ALL ON TABLE dokimasia.%I FROM %I', v_tbl, v_role);
                 END IF;
             END LOOP;
+        END IF;
+    END LOOP;
+
+    FOREACH v_role IN ARRAY ARRAY['dokimasia_worker', 'dokimasia_mailbox_worker_base', 'dokimasia_ops'] LOOP
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_role) THEN
+            IF to_regclass('dokimasia.rel_effective') IS NOT NULL THEN
+                EXECUTE format('GRANT SELECT ON dokimasia.rel_effective TO %I', v_role);
+            END IF;
         END IF;
     END LOOP;
 
@@ -1060,13 +1263,18 @@ BEGIN
                 v_role
             );
             EXECUTE format('GRANT EXECUTE ON FUNCTION dokimasia.upsert_mailbox_msg_recip(text, text, text, text) TO %I', v_role);
+            IF to_regclass('dokimasia.contact_harvest_cleanup') IS NOT NULL THEN
+                EXECUTE format('GRANT SELECT, DELETE ON dokimasia.contact_harvest_cleanup TO %I', v_role);
+            END IF;
         END IF;
     END LOOP;
 
-    -- Isolated mailbox workers must write msg & msg_recip ONLY through upsert_mailbox_msg*
+    -- Isolated mailbox workers must write msg, msg_copy, and msg_recip ONLY through
+    -- upsert_mailbox_msg* (preventing FK existence oracles & forged msg_copy links)
     -- and cannot read cross-mailbox Portal/Monitor views.
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'dokimasia_mailbox_worker_base') THEN
         REVOKE INSERT, UPDATE, DELETE ON TABLE dokimasia.msg FROM dokimasia_mailbox_worker_base;
+        REVOKE INSERT, UPDATE ON TABLE dokimasia.msg_copy FROM dokimasia_mailbox_worker_base;
         REVOKE INSERT, UPDATE, DELETE ON TABLE dokimasia.msg_recip FROM dokimasia_mailbox_worker_base;
         FOREACH v_tbl IN ARRAY v_portal_only_views LOOP
             IF to_regclass('dokimasia.' || v_tbl) IS NOT NULL THEN
@@ -1082,5 +1290,8 @@ BEGIN
                 EXECUTE format('REVOKE INSERT, UPDATE, DELETE ON TABLE dokimasia.%I FROM dokimasia_ops', v_tbl);
             END IF;
         END LOOP;
+        IF to_regclass('dokimasia.contact_harvest_cleanup') IS NOT NULL THEN
+            REVOKE ALL ON dokimasia.contact_harvest_cleanup FROM dokimasia_ops;
+        END IF;
     END IF;
 END $$;

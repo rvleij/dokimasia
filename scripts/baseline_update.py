@@ -399,9 +399,18 @@ def update_mailbox(args, mailbox: str, writer, thread_map: dict, pairs: set,
             with writer.db, writer.db.cursor() as cur:
                 cur.execute("SELECT to_regclass('relation_scope_v2') IS NOT NULL")
                 if cur.fetchone()[0]:
-                    cur.execute('SELECT sent_folder FROM relation_scope_v2 WHERE mailbox=%s AND collect', (mailbox,))
-                    scope = cur.fetchone()
-                    relation_sent = scope[0] if scope else None
+                    cur.execute('SELECT 1 FROM relation_scope_v2 WHERE mailbox=%s AND collect', (mailbox,))
+                    if cur.fetchone() is not None:
+                        cur.execute('SAVEPOINT _rel_scope_sent')
+                        try:
+                            cur.execute('SELECT sent_folder FROM relation_scope_v2 WHERE mailbox=%s AND collect', (mailbox,))
+                            scope = cur.fetchone()
+                            relation_sent = scope[0] if scope else None
+                        except Exception:
+                            cur.execute('ROLLBACK TO SAVEPOINT _rel_scope_sent')
+                            relation_sent = None
+                        finally:
+                            cur.execute('RELEASE SAVEPOINT _rel_scope_sent')
         folders = relationship_folders(src.list_folders_detailed())
         if relation_sent:
             with writer.db, writer.db.cursor() as cur:

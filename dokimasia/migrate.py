@@ -638,6 +638,10 @@ def verify_role_logins(
                     if probe:
                         cur.execute(probe)
                         cur.fetchone()
+                    if role_name in ("dokimasia_worker", "dokimasia_ops"):
+                        # Check the migrated view and caller permissions without reading contact data.
+                        cur.execute("SELECT mailbox, addr, in_n, out_n, in_junk, in_trash, replied, last_seen "
+                                    "FROM dokimasia.rel_effective LIMIT 0")
                     verified.append({
                         "role": role_name,
                         "current_user": cur_u,
@@ -657,6 +661,8 @@ _MAILBOX_ROLE_RE = re.compile(r"^dokimasia_mb_[a-z][a-z0-9_]{0,45}$")
 def provision_mailbox_roles(
     conn,
     mailbox_specs: list[tuple[str, str, str | None]],
+    *,
+    reactivate: bool = False,
 ) -> dict:
     """Pre-seed dokimasia.mailbox(addr), provision dokimasia_mb_<slug> roles with
     PG16+ `WITH INHERIT TRUE, SET FALSE, ADMIN FALSE`, and bind them in
@@ -666,8 +672,18 @@ def provision_mailbox_roles(
     from .service_env import mailbox_db_role
 
     provisioned: list[str] = []
+    skipped_revoked: list[str] = []
     if not mailbox_specs:
-        return {"provisioned_roles": provisioned}
+        return {"provisioned_roles": provisioned, "skipped_revoked": skipped_revoked}
+
+    seen_roles: dict[str, str] = {}
+    for label, _raw_address, _role_pw in mailbox_specs:
+        role_name = mailbox_db_role(label)
+        if role_name in seen_roles:
+            raise ValueError(
+                f"mailbox DB role collision between {seen_roles[role_name]!r} and {label!r}: {role_name}"
+            )
+        seen_roles[role_name] = label
 
     def apply(cur):
         cur.execute("SELECT 1 FROM pg_roles WHERE rolname = 'dokimasia_mailbox_worker_base'")
@@ -678,11 +694,9 @@ def provision_mailbox_roles(
             )
             cur.execute("ALTER ROLE dokimasia_mailbox_worker_base SET search_path = dokimasia, public")
 
-        has_mailbox_tbl = False
         cur.execute("SELECT to_regclass('dokimasia.mailbox') IS NOT NULL")
         has_mailbox_tbl = bool(cur.fetchone()[0])
 
-        has_binding_tbl = False
         cur.execute("SELECT to_regclass('dokimasia.mailbox_role_binding') IS NOT NULL")
         has_binding_tbl = bool(cur.fetchone()[0])
 
@@ -694,6 +708,16 @@ def provision_mailbox_roles(
             if not _MAILBOX_ROLE_RE.fullmatch(role_name):
                 raise ValueError(f"invalid mailbox DB role identifier: {role_name!r}")
 
+            is_revoked = False
+            if has_binding_tbl and not reactivate:
+                cur.execute(
+                    "SELECT active, revoked_at FROM dokimasia.mailbox_role_binding WHERE role_name = %s",
+                    (role_name,),
+                )
+                row = cur.fetchone()
+                if row is not None and (not bool(row[0]) or row[1] is not None):
+                    is_revoked = True
+
             # Pre-seed dokimasia.mailbox(addr) BEFORE mailbox_role_binding FK insert.
             if has_mailbox_tbl:
                 cur.execute(
@@ -704,6 +728,17 @@ def provision_mailbox_roles(
             cur.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (role_name,))
             exists = cur.fetchone() is not None
             ident = sql.Identifier(role_name)
+            if is_revoked:
+                if exists:
+                    cur.execute(
+                        sql.SQL(
+                            "ALTER ROLE {} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
+                            "NOREPLICATION NOBYPASSRLS"
+                        ).format(ident)
+                    )
+                skipped_revoked.append(role_name)
+                continue
+
             if not exists:
                 if role_pw:
                     cur.execute(
@@ -776,7 +811,7 @@ def provision_mailbox_roles(
             provisioned.append(role_name)
 
     run_schema_startup(conn, apply)
-    return {"provisioned_roles": provisioned}
+    return {"provisioned_roles": provisioned, "skipped_revoked": skipped_revoked}
 
 
 def revoke_mailbox_role(conn, slug_or_label: str) -> dict:
@@ -833,7 +868,7 @@ def revoke_mailbox_role(conn, slug_or_label: str) -> dict:
 def _configured_mailbox_role_specs(env: dict[str, str] | os._Environ | None = None) -> list[tuple[str, str, str | None]]:
     """Collect `(label, address, pw)` for configured mailboxes that have a per-mailbox DB key set."""
     from . import instance as _instance
-    from .service_env import mailbox_db_password_env
+    from .service_env import mailbox_db_env_key
 
     environ = os.environ if env is None else env
     specs: list[tuple[str, str, str | None]] = []
@@ -846,7 +881,7 @@ def _configured_mailbox_role_specs(env: dict[str, str] | os._Environ | None = No
     for label, entry in sorted(inst.mailboxes.items()):
         if getattr(entry, "portal_only", False) or not getattr(entry, "address", ""):
             continue
-        pw = str(environ.get(mailbox_db_password_env(label), "")).strip() or None
+        pw = str(environ.get(mailbox_db_env_key(label), "")).strip() or None
         if pw is not None:
             specs.append((label, entry.address, pw))
     return specs
@@ -1036,7 +1071,9 @@ def run_migrate(
                 allow_nologin_cards=allow_nologin_cards,
                 allow_existing_login_cards=True,
             )
-            return {"ok": True, "roles": roles}
+            mb_specs = _configured_mailbox_role_specs()
+            mb_res = provision_mailbox_roles(conn, mb_specs) if mb_specs else {"provisioned_roles": [], "skipped_revoked": []}
+            return {"ok": True, "roles": roles, "mailbox_roles": mb_res}
 
         if do_reapply_grants:
             return reapply_grants(conn, sql_dir=sql_dir)

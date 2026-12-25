@@ -203,14 +203,61 @@ def build_child_env(store_dsn: str, base_env: dict[str, str] | None = None) -> d
     return env
 
 
+def _run_cancellable(
+    cmd: list[str],
+    *,
+    env: dict[str, str],
+    timeout: float,
+    stop_ev: threading.Event | None,
+) -> int:
+    proc = subprocess.Popen(
+        cmd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    deadline = time.monotonic() + float(timeout)
+    try:
+        while True:
+            rc = proc.poll()
+            if rc is not None:
+                return int(rc)
+            if stop_ev is not None and stop_ev.is_set():
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                return 143
+            if time.monotonic() >= deadline:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            time.sleep(0.25)
+    finally:
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+
 def run_due_once(
     mailbox: str,
     store_dsn: str,
     *,
     state_dir: Path,
     now_fn: Callable[[], float] = time.time,
-    run_fn: Callable[..., Any] = subprocess.run,
+    run_fn: Callable[..., Any] | None = None,
     env: dict[str, str] | None = None,
+    stop_ev: threading.Event | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Run any due per-mailbox maintenance jobs sequentially and persist scheduler evidence."""
     specs = maintenance_jobs(mailbox)
@@ -219,6 +266,8 @@ def run_due_once(
     changed = False
 
     for name, spec in specs.items():
+        if stop_ev is not None and stop_ev.is_set():
+            break
         job_state = dict(state.get(name) or {})
         now = float(now_fn())
         if not job_due(name, spec, job_state, now):
@@ -229,15 +278,23 @@ def run_due_once(
         _merge_mailbox_state(state_dir, mailbox, state)
         changed = True
         try:
-            proc = run_fn(
-                spec["command"],
-                env=child_env,
-                timeout=spec["timeout"],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            rc = int(getattr(proc, "returncode", 1))
+            if run_fn is not None:
+                proc = run_fn(
+                    spec["command"],
+                    env=child_env,
+                    timeout=spec["timeout"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                rc = int(getattr(proc, "returncode", 1))
+            else:
+                rc = _run_cancellable(
+                    spec["command"],
+                    env=child_env,
+                    timeout=spec["timeout"],
+                    stop_ev=stop_ev,
+                )
         except subprocess.TimeoutExpired:
             rc = 124
             log.warning("worker maintenance job %s timed out for %s", name, mailbox)
@@ -283,7 +340,7 @@ def start_maintenance_worker(
     def _loop() -> None:
         while not stop_ev.is_set():
             try:
-                run_due_once(mailbox, store_dsn, state_dir=base_dir)
+                run_due_once(mailbox, store_dsn, state_dir=base_dir, stop_ev=stop_ev)
             except Exception as exc:
                 log.warning("worker maintenance loop error (%s)", type(exc).__name__)
             stop_ev.wait(POLL_TICK_S)

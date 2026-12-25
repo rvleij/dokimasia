@@ -191,10 +191,14 @@ def mailbox_path(config: Path, label: str, configured: str) -> Path:
 
 
 def _mailbox_slug(label: str) -> str:
-    slug = re.sub(r"[^a-z0-9_]+", "_", (label or "").strip().lower()).strip("_")
+    raw = (label or "").strip().lower()
+    slug = re.sub(r"[^a-z0-9_]+", "_", raw).strip("_")
     if not slug or not re.match(r"^[a-z]", slug):
         slug = "mb_" + slug
-    return slug[:40]
+    if slug != raw or len(slug) > 40:
+        suffix = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
+        slug = f"{slug[:31]}_{suffix}"
+    return slug
 
 
 def mailbox_db_role(label: str) -> str:
@@ -202,7 +206,7 @@ def mailbox_db_role(label: str) -> str:
     return f"dokimasia_mb_{_mailbox_slug(label)}"
 
 
-def mailbox_db_password_env(label: str) -> str:
+def mailbox_db_env_key(label: str) -> str:
     """Host .env variable name holding the isolated per-mailbox worker PostgreSQL password."""
     return f"DOKIMASIA_MB_{_mailbox_slug(label).upper()}_PGPASSWORD"
 
@@ -441,6 +445,7 @@ def validate_rendered(config: Path, rendered: dict) -> None:
         raise ValueError("no Compose services")
     mappings = projections(config)
     per_mb = mailbox_projections(config)
+    all_mb_db_keys = {mailbox_db_env_key(lbl) for lbl in per_mb}
     imap_keys = imap_credential_names(config)
     mailbox = (mappings["dokimasia"] - mappings["watchdog"] - _OWNER) | DEFAULT_MAILBOX_KEYS
     portal = mappings["portal"] | {
@@ -450,15 +455,15 @@ def validate_rendered(config: Path, rendered: dict) -> None:
         "DOKIMASIA_PORTAL_SESSION_SECRET_PREV",
     }
     prohibited = {
-        "portal": mailbox | _OWNER | _WORKER_DB | _OPS_DB | _MONITOR_DB | _BACKUP_DB | _RECOVERY_DB | mappings["watchdog"],
+        "portal": mailbox | _OWNER | _WORKER_DB | _OPS_DB | _MONITOR_DB | _BACKUP_DB | _RECOVERY_DB | all_mb_db_keys | mappings["watchdog"],
         "migrate": mailbox | portal | {"DOKIMASIA_CARD_SECRET", "DOKIMASIA_CARD_SECRET_PREV"},
-        "postgres": mailbox | portal | _ALL_ROLE_DB | {"DOKIMASIA_CARD_SECRET", "DOKIMASIA_CARD_SECRET_PREV", "PGPASSWORD", "DOKIMASIA_DSN"},
-        "ops": imap_keys | portal | _OWNER | _CARDS_DB | _WORKER_DB | _MONITOR_DB | _BACKUP_DB | _RECOVERY_DB,
-        "dokimasia": portal | _OWNER | _CARDS_DB | _OPS_DB | _MONITOR_DB | _BACKUP_DB | _RECOVERY_DB,
-        "watchdog": mailbox | portal | _OWNER | _CARDS_DB | _WORKER_DB | _OPS_DB | _BACKUP_DB | _RECOVERY_DB,
-        "status": mailbox | portal | _OWNER | _CARDS_DB | _WORKER_DB | _OPS_DB | _BACKUP_DB | _RECOVERY_DB,
-        "egress-proxy": mailbox | portal | _OWNER | _ALL_ROLE_DB | mappings["watchdog"] | {"DOKIMASIA_CARD_SECRET", "DOKIMASIA_CARD_SECRET_PREV"},
-        "admin": mailbox | portal | _OWNER | _ALL_ROLE_DB | mappings["watchdog"] | {"DOKIMASIA_CARD_SECRET", "DOKIMASIA_CARD_SECRET_PREV"},
+        "postgres": mailbox | portal | _ALL_ROLE_DB | all_mb_db_keys | {"DOKIMASIA_CARD_SECRET", "DOKIMASIA_CARD_SECRET_PREV", "PGPASSWORD", "DOKIMASIA_DSN"},
+        "ops": imap_keys | portal | _OWNER | _CARDS_DB | _WORKER_DB | _MONITOR_DB | _BACKUP_DB | _RECOVERY_DB | all_mb_db_keys,
+        "dokimasia": portal | _OWNER | _CARDS_DB | _OPS_DB | _MONITOR_DB | _BACKUP_DB | _RECOVERY_DB | all_mb_db_keys,
+        "watchdog": mailbox | portal | _OWNER | _CARDS_DB | _WORKER_DB | _OPS_DB | _BACKUP_DB | _RECOVERY_DB | all_mb_db_keys,
+        "status": mailbox | portal | _OWNER | _CARDS_DB | _WORKER_DB | _OPS_DB | _BACKUP_DB | _RECOVERY_DB | all_mb_db_keys,
+        "egress-proxy": mailbox | portal | _OWNER | _ALL_ROLE_DB | all_mb_db_keys | mappings["watchdog"] | {"DOKIMASIA_CARD_SECRET", "DOKIMASIA_CARD_SECRET_PREV"},
+        "admin": mailbox | portal | _OWNER | _ALL_ROLE_DB | all_mb_db_keys | mappings["watchdog"] | {"DOKIMASIA_CARD_SECRET", "DOKIMASIA_CARD_SECRET_PREV"},
     }
     _runtime_non_owner_services = {"portal", "ops", "dokimasia", "watchdog", "status", "egress-proxy", "admin"}
     for role, spec in services.items():
@@ -467,13 +472,13 @@ def validate_rendered(config: Path, rendered: dict) -> None:
         banned = set(prohibited.get(role, set()))
         if role.startswith("dokimasia-"):
             mb_label = role[len("dokimasia-"):]
-            banned |= prohibited["dokimasia"]
+            banned |= (prohibited["dokimasia"] - {mailbox_db_env_key(mb_label)})
             if mb_label in per_mb:
                 own_keys = per_mb[mb_label]
                 for other_label, other_keys in per_mb.items():
                     if other_label != mb_label:
                         banned |= (other_keys - own_keys)
-                        banned.add(mailbox_db_password_env(other_label))
+                        banned.add(mailbox_db_env_key(other_label))
         if env & banned:
             raise ValueError(f"{role} receives unrelated or owner credentials")
         if role in _runtime_non_owner_services or role.startswith("dokimasia-"):
@@ -565,6 +570,13 @@ def validate_rendered(config: Path, rendered: dict) -> None:
         path = config / ".service-env" / role
         if not path.is_file() or path.read_text().splitlines() != sorted(names):
             raise ValueError("stale service variable names")
+    for label, names in per_mb.items():
+        svc_name = f"dokimasia-{label}"
+        if svc_name not in services:
+            continue
+        path = config / ".service-env" / svc_name
+        if not path.is_file() or path.read_text().splitlines() != sorted(names):
+            raise ValueError(f"stale per-mailbox service variable names for {svc_name}")
 
 
 def main() -> None:

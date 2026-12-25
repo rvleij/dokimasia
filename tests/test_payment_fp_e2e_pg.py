@@ -85,19 +85,6 @@ class PaymentFalsePositivesEndToEndPgTests(DecisionFixture, unittest.TestCase):
     def setUpClass(cls):
         super().setUpClass()
         cls.install_review()
-        with cls.admin.cursor() as cur:
-            for name in (
-                "013-profile-observation-evidence.sql",
-                "014-profile-action-outbox.sql",
-                "015-profile-behavior-shadow.sql",
-                "016-relation-baseline-v2.sql",
-            ):
-                pass  # schema already installed by 001-baseline.sql
-            cur.execute(
-                "CREATE OR REPLACE VIEW dokimasia.rel_effective AS "
-                "SELECT mailbox, addr, in_n, out_n, in_junk, in_trash, (out_n > 0) AS replied, last_seen "
-                "FROM dokimasia.contact"
-            )
         migrate_schema(cls.admin, commit="test-e2e-payment-fp")
 
     def setUp(self):
