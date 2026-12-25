@@ -311,6 +311,172 @@ def run_due_once(
     return state
 
 
+REVIEW_VERIFY_INTERVAL_S = 300.0
+REVIEW_VERIFY_TTL_S = 21600.0
+REVIEW_VERIFY_MAX_ITEMS = 200
+
+
+def _operator_integrity_enabled() -> bool:
+    try:
+        from . import instance as _instance
+
+        if _instance.has_explicit_instance():
+            return bool(_instance.current_instance().features.operator_integrity)
+    except Exception:
+        pass
+    return False
+
+
+def _verify_review_location_ro(box: Any, message_id: str, *, review_folder: str = "AI Reviewed") -> dict[str, Any]:
+    """Read-only EXAMINE check confirming a moved message's location (never alters flags)."""
+    from .policy import KNOWN_QUARANTINE_FOLDERS
+
+    if not isinstance(message_id, str) or not message_id.strip():
+        raise ValueError("missing Message-ID for review verification")
+    primary = review_folder if review_folder in KNOWN_QUARANTINE_FOLDERS else "AI Reviewed"
+    for folder in (primary, "Junk", "Trash", "INBOX"):
+        box.select(folder, readonly=True)
+        typ, data = box.conn.uid("SEARCH", None, "HEADER", "Message-ID", message_id)
+        if typ != "OK" or not data or not isinstance(data[0], bytes):
+            raise RuntimeError("review location SEARCH failed in " + folder)
+        tokens = data[0].split()
+        if any(not token.isdigit() or int(token) < 1 for token in tokens):
+            raise RuntimeError("invalid review location SEARCH result in " + folder)
+        if tokens:
+            return {
+                "outcome": "review_verified" if folder in KNOWN_QUARANTINE_FOLDERS else "operator_relocated",
+                "folder": folder,
+                "found_uids": sorted({int(token) for token in tokens}),
+            }
+    return {"outcome": "moved_message_missing_in_review"}
+
+
+def verify_moved_reviews_once(
+    cfg: Any,
+    store_dsn: str,
+    *,
+    now: float | None = None,
+    mailbox_factory: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Verify moved messages for this mailbox via read-only IMAP and persist redacted proof in dokimasia.meta.
+
+    Stores strictly redacted outcomes under RLS-scoped key `review_verify:<mailbox>`
+    (no Message-IDs, subjects, or bodies) so socketless, IMAP-free `ops` deploy-watch
+    can detect `moved_message_missing_in_review` without holding IMAP credentials.
+    """
+    import psycopg2
+    from psycopg2.extras import RealDictCursor
+
+    ts = time.time() if now is None else float(now)
+    mailbox = str(getattr(getattr(cfg, "imap", None), "mailbox", "") or "").strip().lower()
+    if not mailbox:
+        return {"ok": False, "checked": 0, "reason": "missing_mailbox"}
+    meta_key = f"review_verify:{mailbox}"
+    default_review = str(getattr(getattr(cfg, "folders", None), "review", "") or "AI Reviewed").strip() or "AI Reviewed"
+
+    existing_items: dict[str, dict[str, Any]] = {}
+    moved_rows: list[tuple[dict[str, Any], str, str]] = []
+    with psycopg2.connect(store_dsn, connect_timeout=10) as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute("SET LOCAL statement_timeout=10000")
+            cur.execute("SELECT v FROM dokimasia.meta WHERE k=%s", (meta_key,))
+            mrow = cur.fetchone()
+            if mrow and isinstance(mrow.get("v"), str):
+                try:
+                    loaded = json.loads(mrow["v"])
+                    if isinstance(loaded, dict) and isinstance(loaded.get("items"), dict):
+                        existing_items = {
+                            str(k): dict(v)
+                            for k, v in loaded["items"].items()
+                            if isinstance(v, dict)
+                        }
+                except ValueError:
+                    existing_items = {}
+            cur.execute(
+                """SELECT uid, uidvalidity, message_id, decision_evidence, first_seen
+                   FROM dokimasia.mail
+                   WHERE lower(mailbox)=%s
+                     AND status='classified'
+                     AND pg_input_is_valid(decision_evidence, 'jsonb')
+                     AND decision_evidence::jsonb #> '{result,moved}' = 'true'::jsonb
+                   ORDER BY first_seen DESC
+                   LIMIT %s""",
+                (mailbox, REVIEW_VERIFY_MAX_ITEMS),
+            )
+            for row in cur.fetchall():
+                try:
+                    ev = json.loads(row.get("decision_evidence") or "{}")
+                    result = ev.get("result") if isinstance(ev, dict) else None
+                except (ValueError, TypeError):
+                    continue
+                if not isinstance(result, dict) or not result.get("moved"):
+                    continue
+                mid = str(row.get("message_id") or "").strip()
+                if not mid:
+                    continue
+                target_folder = str(result.get("folder") or default_review).strip() or default_review
+                ikey = f"{row.get('uidvalidity')}:{row.get('uid')}"
+                moved_rows.append((dict(row), ikey, target_folder))
+
+    to_verify: list[tuple[dict[str, Any], str, str]] = []
+    updated_items: dict[str, dict[str, Any]] = {}
+    for row, ikey, target_folder in moved_rows:
+        cached = existing_items.get(ikey)
+        if cached and (
+            cached.get("outcome") == "operator_relocated"
+            or (
+                cached.get("outcome") == "review_verified"
+                and (ts - float(cached.get("verified_at") or 0.0)) < REVIEW_VERIFY_TTL_S
+            )
+        ):
+            updated_items[ikey] = cached
+        else:
+            to_verify.append((row, ikey, target_folder))
+
+    checked = 0
+    if to_verify:
+        if mailbox_factory is None:
+            from .imap_client import Mailbox
+
+            box = Mailbox(cfg.imap.host, cfg.imap.port, cfg.imap.mailbox, cfg.imap.password)
+        else:
+            box = mailbox_factory(cfg)
+        try:
+            box.connect()
+            for row, ikey, target_folder in to_verify:
+                loc = _verify_review_location_ro(box, row["message_id"], review_folder=target_folder)
+                checked += 1
+                entry: dict[str, Any] = {
+                    "outcome": loc["outcome"],
+                    "verified_at": round(ts, 3),
+                }
+                if loc.get("folder"):
+                    entry["folder"] = str(loc["folder"])[:64]
+                if loc.get("found_uids"):
+                    entry["found_uids"] = [int(u) for u in loc["found_uids"][:10]]
+                updated_items[ikey] = entry
+        finally:
+            box.close()
+
+    # Keep bounded redacted state in dokimasia.meta (only the latest REVIEW_VERIFY_MAX_ITEMS keys).
+    trimmed = dict(list(updated_items.items())[:REVIEW_VERIFY_MAX_ITEMS])
+    payload = {
+        "checked_at": round(ts, 3),
+        "items": trimmed,
+    }
+    encoded = json.dumps(payload, sort_keys=True)
+    with psycopg2.connect(store_dsn, connect_timeout=10) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SET LOCAL statement_timeout=10000")
+            cur.execute(
+                """INSERT INTO dokimasia.meta(k, v) VALUES (%s, %s)
+                   ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v""",
+                (meta_key, encoded),
+            )
+        conn.commit()
+    return {"ok": True, "checked": checked, "tracked": len(trimmed)}
+
+
 def start_maintenance_worker(
     cfg: Any,
     store_dsn: str | None,
@@ -329,11 +495,20 @@ def start_maintenance_worker(
     stop_ev = threading.Event()
 
     def _loop() -> None:
+        last_rv = 0.0
         while not stop_ev.is_set():
             try:
                 run_due_once(mailbox, store_dsn, state_dir=base_dir, stop_ev=stop_ev)
             except Exception as exc:
                 log.warning("worker maintenance loop error (%s)", type(exc).__name__)
+            if not stop_ev.is_set() and _operator_integrity_enabled():
+                now_ts = time.time()
+                if (now_ts - last_rv) >= REVIEW_VERIFY_INTERVAL_S:
+                    try:
+                        verify_moved_reviews_once(cfg, store_dsn, now=now_ts)
+                    except Exception as exc:
+                        log.warning("worker review-verify error (%s)", type(exc).__name__)
+                    last_rv = now_ts
             stop_ev.wait(POLL_TICK_S)
 
     thread = threading.Thread(

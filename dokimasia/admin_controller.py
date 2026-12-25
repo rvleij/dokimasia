@@ -24,6 +24,8 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -33,6 +35,7 @@ import socket
 import subprocess
 import sys
 import time
+import tomllib
 
 from . import admin_snapshots as _admin_snapshots
 from . import cluster_status as _cluster_status
@@ -54,10 +57,21 @@ FAST_TICK_INTERVAL_S = 10.0
 STEADY_TICK_INTERVAL_S = 15.0
 STALE_UPDATING_TIMEOUT_S = 900.0
 HEALTH_MAX_AGE_S = 60.0
+INTEGRITY_INTERVAL_S = 180.0
+INTEGRITY_SNAPSHOT_TTL_S = 600.0
+DEPLOY_WATCH_FAST_INTERVAL_S = 60.0
+DEPLOY_WATCH_STEADY_INTERVAL_S = 120.0
+DEPLOY_WATCH_SNAPSHOT_TTL_S = 360.0
+EXEC_CACHE_TTL_S = 3600.0
 
 _SAFE_SNAPSHOT_RE = _admin_snapshots._SAFE_SNAPSHOT_RE
+_SAFE_USER_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}\Z")
 _CONTAINER_RE = re.compile(r"^dokimasia-[a-z0-9][a-z0-9_-]{0,63}\Z")
 _POLL_RE = re.compile(r"\bINFO dokimasia: ok new=\d+ last_uid=\d+ mode=\w+\s*$")
+_DW_LOG_HEADER = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d+ (\w+) ([\w.]+): (.*)$")
+_DW_LOG_STAMP = re.compile(r"^\d{4}-\d\d-\d\dT\S+ ")
+_DW_LOG_ERROR = re.compile(r"Traceback|ERROR|CRITICAL|cycle failed|Exception")
+_DW_COMPLETED_POLL = re.compile(r"ok new=\d+ last_uid=\d+ mode=\w+")
 _ERR_REASON_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("imap_connection_error", re.compile(r"\b(?:IMAP4\.error|imap.*(?:failed|error|timeout))\b", re.I)),
     ("db_connection_error", re.compile(r"\b(?:OperationalError|InterfaceError|psycopg2.*error)\b")),
@@ -76,6 +90,24 @@ def admin_backups_dir() -> Path:
 def apply_overlay_enabled(environ: dict[str, str] | os._Environ | None = None) -> bool:
     env = os.environ if environ is None else environ
     return str(env.get("DOKIMASIA_ADMIN_APPLY_OVERLAY") or "").strip() == "1"
+
+
+def operator_integrity_enabled(
+    *,
+    inst: _instance.InstanceConfig | None = None,
+    environ: dict[str, str] | os._Environ | None = None,
+) -> bool:
+    """True when attested operator integrity/deploy-watch snapshots should be published."""
+    env = os.environ if environ is None else environ
+    override = str(env.get("DOKIMASIA_ADMIN_OPERATOR_INTEGRITY") or "").strip().lower()
+    if override in ("1", "true", "yes"):
+        return True
+    if override in ("0", "false", "no"):
+        return False
+    resolved = inst
+    if resolved is None and _instance.has_explicit_instance(env=env):
+        resolved = _instance.current_instance(env=env)
+    return bool(resolved and resolved.features.operator_integrity)
 
 
 def is_apply_authorized(
@@ -345,6 +377,22 @@ def _run_docker(args: list[str], *, timeout: int = 15) -> str:
     return proc.stdout + proc.stderr
 
 
+def _run_docker_stdout(args: list[str], *, timeout: int = 45) -> str:
+    """Run a JSON-returning Docker command and return stdout only (warnings on stderr never break JSON)."""
+    proc = subprocess.run(args, capture_output=True, text=True, timeout=timeout, shell=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"docker command failed: {args[:2]}")
+    return proc.stdout
+
+
+def _run_docker_logs(args: list[str], *, timeout: int = 30) -> str:
+    """Run `docker logs` and join stdout/stderr with a newline so line timestamps stay intact."""
+    proc = subprocess.run(args, capture_output=True, text=True, timeout=timeout, shell=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"docker command failed: {args[:2]}")
+    return (proc.stdout or "") + "\n" + (proc.stderr or "")
+
+
 def _self_image_id(run_docker=_run_docker) -> str:
     hn = socket.gethostname().strip()
     for candidate in (hn, "dokimasia-admin"):
@@ -494,16 +542,465 @@ def _active_users(inst: _instance.InstanceConfig | None = None) -> tuple[str, ..
     return ("primary",)
 
 
-def _tick_interval(now: float, *, config_dir: Path | None = None) -> float:
-    cfg_dir = config_dir or Path(os.environ.get("DOKIMASIA_CONFIG_DIR", "/config"))
-    deployed = cfg_dir / "deployed.json"
+def _deployed_mtime(
+    config_dir: Path | None = None,
+    *,
+    environ: dict[str, str] | os._Environ | None = None,
+) -> float | None:
+    env = os.environ if environ is None else environ
+    cfg_dir = config_dir or Path(str(env.get("DOKIMASIA_CONFIG_DIR") or "/config"))
     try:
-        age = now - deployed.stat().st_mtime
-        if 0 <= age < POST_DEPLOY_FAST_WINDOW_S:
-            return FAST_TICK_INTERVAL_S
+        return round(float((cfg_dir / "deployed.json").stat().st_mtime), 3)
     except OSError:
-        pass
+        return None
+
+
+def _tick_interval(
+    now: float,
+    *,
+    config_dir: Path | None = None,
+    environ: dict[str, str] | os._Environ | None = None,
+) -> float:
+    mtime = _deployed_mtime(config_dir=config_dir, environ=environ)
+    if mtime is not None and 0 <= (now - mtime) < POST_DEPLOY_FAST_WINDOW_S:
+        return FAST_TICK_INTERVAL_S
     return STEADY_TICK_INTERVAL_S
+
+
+def _deploy_watch_interval(
+    now: float,
+    *,
+    config_dir: Path | None = None,
+    environ: dict[str, str] | os._Environ | None = None,
+) -> float:
+    mtime = _deployed_mtime(config_dir=config_dir, environ=environ)
+    if mtime is not None and 0 <= (now - mtime) < POST_DEPLOY_FAST_WINDOW_S:
+        return DEPLOY_WATCH_FAST_INTERVAL_S
+    return DEPLOY_WATCH_STEADY_INTERVAL_S
+
+
+def _deployment_locked(environ: dict[str, str] | os._Environ | None = None) -> bool:
+    """Non-blocking shared-lock probe on `watch.lock` when mounted into `admin`."""
+    env = os.environ if environ is None else environ
+    run_raw = str(env.get("DOKIMASIA_WATCH_RUN") or "").strip()
+    if not run_raw:
+        return False
+    lock_path = Path(run_raw) / "watch.lock"
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(lock_path, flags)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return False
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def _read_private_meta(path: Path) -> dict:
+    if path.is_symlink() or not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+class _RunDockerTransport:
+    """Adapter matching `integrity.Docker.json()` for custom/mocked `run_docker` callers."""
+
+    def __init__(self, run_docker):
+        self._run_docker = run_docker
+
+    def json(self, args: list[str]):
+        from . import integrity as _integrity
+
+        out = self._run_docker(["docker", *args])
+        if args and args[0] == "ps":
+            return [line for line in out.splitlines() if line.strip()]
+        return _integrity.parse_json(out)
+
+
+def collect_integrity_report(
+    *,
+    run_docker=_run_docker,
+    source_root: Path | None = None,
+    expected_path: Path | None = None,
+) -> dict:
+    """Collect component deployment integrity report via Docker socket (zero app secrets)."""
+    from . import integrity as _integrity
+
+    transport = _integrity.Docker() if run_docker is _run_docker else _RunDockerTransport(run_docker)
+    return _integrity.check(
+        root=str(source_root) if source_root is not None else None,
+        expected=str(expected_path) if expected_path is not None else None,
+        transport=transport,
+    )
+
+
+def _parse_docker_ts(stamp: str) -> float | None:
+    try:
+        return dt.datetime.fromisoformat(stamp.strip().replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _dw_update_log_cursor(cursor: dict | None, logs: str, *, container_id: str, start_ts: int) -> dict:
+    """Incrementally advance per-container deploy-watch log state (zero raw log retention)."""
+    if (
+        not isinstance(cursor, dict)
+        or cursor.get("container_id") != container_id
+        or cursor.get("start_ts") != int(start_ts)
+    ):
+        state: dict = {
+            "container_id": container_id,
+            "start_ts": int(start_ts),
+            "last_ts": "",
+            "standalone_error": False,
+            "in_cycle_trace": False,
+            "pending": 0,
+            "recovered": 0,
+            "moved_counts": {},
+            "last_poll_at": None,
+        }
+    else:
+        state = dict(cursor)
+        state["moved_counts"] = dict(cursor.get("moved_counts") or {})
+
+    last_ts = str(state.get("last_ts") or "")
+    for line in sorted(logs.splitlines()):
+        if not line:
+            continue
+        m_ts = _DW_LOG_STAMP.match(line)
+        ts_str = m_ts.group(0).strip() if m_ts else ""
+        if ts_str and last_ts and ts_str <= last_ts:
+            continue
+        text = line[m_ts.end() :] if m_ts else line
+        header = _DW_LOG_HEADER.fullmatch(text)
+        if header:
+            level, logger, message = header.groups()
+            state["in_cycle_trace"] = (
+                level == "ERROR" and logger == "dokimasia" and message.startswith("cycle failed: ")
+            )
+            if state["in_cycle_trace"]:
+                state["pending"] += 1
+            elif level == "INFO" and logger == "dokimasia" and _DW_COMPLETED_POLL.fullmatch(message):
+                state["recovered"] += state["pending"]
+                state["pending"] = 0
+                if ts_str:
+                    pt = _parse_docker_ts(ts_str)
+                    if pt is not None and (state["last_poll_at"] is None or pt > state["last_poll_at"]):
+                        state["last_poll_at"] = pt
+            elif _DW_LOG_ERROR.search(text):
+                state["standalone_error"] = True
+        elif not state["in_cycle_trace"] and _DW_LOG_ERROR.search(text):
+            state["standalone_error"] = True
+        if "'moved': True" in line:
+            m_uid = re.search(r"uid=(\d+)", line)
+            if m_uid:
+                uid_k = m_uid[1]
+                state["moved_counts"][uid_k] = int(state["moved_counts"].get(uid_k, 0)) + 1
+        if ts_str and ts_str > last_ts:
+            last_ts = ts_str
+    state["last_ts"] = last_ts
+    return state
+
+
+def _dw_cursor_log_failures(cursor: dict) -> tuple[list[dict], list[dict]]:
+    failures: list[dict] = []
+    notes: list[dict] = []
+    if cursor.get("pending") or cursor.get("standalone_error"):
+        failures.append({"reason": "daemon_exception"})
+    if cursor.get("recovered"):
+        notes.append({"reason": "recovered_cycle_failures", "count": int(cursor["recovered"])})
+    if any(int(n) > 1 for n in (cursor.get("moved_counts") or {}).values()):
+        failures.append({"reason": "duplicate_uid_move"})
+    return failures, notes
+
+
+def _dw_log_since_arg(cursor: dict | None, *, container_id: str, start_ts: int) -> str:
+    if (
+        isinstance(cursor, dict)
+        and cursor.get("container_id") == container_id
+        and cursor.get("start_ts") == int(start_ts)
+        and cursor.get("last_ts")
+    ):
+        pt = _parse_docker_ts(str(cursor["last_ts"]))
+        if pt is not None:
+            return str(max(int(start_ts), int(pt) - 1))
+    return str(int(start_ts))
+
+
+def _dw_approved_hashes(source_root: Path) -> dict[str, str]:
+    pkg_dir = source_root / "dokimasia"
+    if not (pkg_dir / "actions.py").is_file():
+        pkg_dir = Path(__file__).resolve().parent
+    return {
+        name: hashlib.sha256((pkg_dir / (name + ".py")).read_bytes()).hexdigest()
+        for name in ("actions", "policy", "card_intents")
+    }
+
+
+def _dw_runtime_config(user: str, *, run_docker=_run_docker) -> dict:
+    if not _SAFE_USER_RE.fullmatch(user or ""):
+        raise ValueError("invalid mailbox label")
+    code = (
+        "import json,pathlib,hashlib; from dokimasia.config import load_config; "
+        "import dokimasia.actions as a,dokimasia.policy as p,dokimasia.card_intents as c; "
+        f"cfg=load_config('/config/{user}-pg.toml'); "
+        "print(json.dumps({'mode':cfg.actions.mode,'spam':cfg.folders.spam,"
+        "'review':(cfg.folders.review or 'AI Reviewed'),"
+        "'source_hashes':{n:hashlib.sha256(pathlib.Path(m.__file__).read_bytes()).hexdigest() "
+        "for n,m in [('actions',a),('policy',p),('card_intents',c)]}}))"
+    )
+    exec_runner = _run_docker_stdout if run_docker is _run_docker else run_docker
+    out = exec_runner(["docker", "exec", f"dokimasia-{user}", "python", "-c", code])
+    return json.loads(out)
+
+
+def _dw_runtime_failures(actual: dict, approved: dict[str, str]) -> list[dict]:
+    failures: list[dict] = []
+    if actual.get("mode") != "move" or actual.get("spam") != "Junk":
+        failures.append({"reason": "unsafe_container_config"})
+    if actual.get("source_hashes") != approved:
+        failures.append({"reason": "unsafe_container_code"})
+    return failures
+
+
+def _dw_host_toml_meta(user: str, config_dir: Path) -> tuple[bool | None, str]:
+    """Inspect non-secret mode/folder keys from host-mounted `:ro` TOML (never reads passwords)."""
+    if not _SAFE_USER_RE.fullmatch(user or ""):
+        return False, "AI Reviewed"
+    path = config_dir / f"{user}-pg.toml"
+    if path.is_symlink() or not path.is_file():
+        return None, "AI Reviewed"
+    try:
+        raw = tomllib.loads(path.read_text(encoding="utf-8"))
+        mode = str((raw.get("actions") or {}).get("mode") or "")
+        folders = raw.get("folders") or {}
+        spam = str(folders.get("spam") or "")
+        review = str(folders.get("review") or "AI Reviewed").strip() or "AI Reviewed"
+        return (mode == "move" and spam == "Junk"), review
+    except (OSError, ValueError, TypeError):
+        return False, "AI Reviewed"
+
+
+def _observe_deployed_units(run_docker=_run_docker) -> dict[str, dict | None]:
+    from . import deployed as _deployed
+
+    if run_docker is _run_docker:
+        return _deployed.observe()
+    ids_raw = run_docker(
+        ["docker", "ps", "-aq", "--no-trunc", "--filter", "label=com.docker.compose.project=dokimasia"]
+    )
+    ids = sorted({line.strip() for line in ids_raw.splitlines() if line.strip()})
+    actual = json.loads(run_docker(["docker", "inspect", *ids])) if ids else []
+    by_name = {item["Name"].lstrip("/"): item for item in actual if isinstance(item, dict) and item.get("Name")}
+    return {unit: by_name.get(name) for unit, name in _deployed.active_names().items()}
+
+
+def collect_deploy_watch_snapshot(
+    users: tuple[str, ...],
+    *,
+    private_dir: Path,
+    run_docker=_run_docker,
+    config_dir: Path | None = None,
+    source_root: Path | None = None,
+    now: float | None = None,
+    environ: dict[str, str] | os._Environ | None = None,
+) -> dict:
+    """Collect redacted Docker/config drift & log-cursor facts for socketless `ops` deploy-watch."""
+    from . import deployed as _deployed
+
+    ts = time.time() if now is None else float(now)
+    env = os.environ if environ is None else environ
+    cfg_dir = config_dir or Path(str(env.get("DOKIMASIA_CONFIG_DIR") or _deployed.CONFIG))
+    src_root = source_root or Path(str(env.get("DOKIMASIA_WATCH_ROOT") or env.get("DOKIMASIA_HEALTH_SOURCE_ROOT") or _deployed.ROOT))
+
+    cache_path = private_dir / "deploy-watch-cache.json"
+    cache = _read_private_meta(cache_path)
+    log_cursors = cache.setdefault("log_cursors", {})
+    exec_cache = cache.setdefault("exec_cache", {})
+
+    record: dict | None = None
+    record_error: str | None = None
+    record_meta: dict | None = None
+    try:
+        record = _deployed.read_record()
+        record_meta = {
+            "commit": str(record.get("commit") or "")[:64],
+            "tag": str(record.get("tag") or "")[:128],
+            "image_id": str(record.get("image_id") or "")[:71],
+            "at": record.get("at"),
+        }
+    except FileNotFoundError:
+        record_error = "deployed_record_missing"
+    except (OSError, ValueError, KeyError, TypeError):
+        record_error = "deployed_record_invalid"
+
+    actual = _observe_deployed_units(run_docker=run_docker)
+    approved = _dw_approved_hashes(src_root)
+    approved_digest = hashlib.sha256(json.dumps(approved, sort_keys=True).encode("utf-8")).hexdigest()
+
+    host_toml_hashes: dict[str, str | None] = {}
+    skip_mounted_exec: list[str] = []
+    for unit, user in _deployed.active_daemons().items():
+        item = actual.get(unit)
+        if not item:
+            continue
+        try:
+            toml_sha = _deployed.config_proof(unit, item)
+        except Exception:
+            toml_sha = None
+        host_toml_hashes[user] = toml_sha
+        ent = exec_cache.get(unit) or {}
+        if (
+            toml_sha
+            and ent.get("container_id") == item.get("Id")
+            and ent.get("image_id") == item.get("Image")
+            and ent.get("toml_sha") == toml_sha
+            and (ts - float(ent.get("mounted_at") or 0.0)) < EXEC_CACHE_TTL_S
+        ):
+            skip_mounted_exec.append(unit)
+
+    drift: list[dict] = []
+    rebooted: list[str] = []
+    if record is not None:
+        drift = _deployed.differences(record, actual, supervisor=True, skip_mounted_exec=skip_mounted_exec)
+        drift_units = {f.get("unit") for f in drift if isinstance(f, dict)}
+        for unit, user in _deployed.active_daemons().items():
+            item = actual.get(unit)
+            toml_sha = host_toml_hashes.get(user)
+            if item and toml_sha and unit not in skip_mounted_exec and unit not in drift_units:
+                ent = exec_cache.setdefault(unit, {})
+                ent.update(
+                    container_id=item.get("Id"),
+                    image_id=item.get("Image"),
+                    toml_sha=toml_sha,
+                    mounted_at=round(ts, 3),
+                )
+        if hasattr(_deployed, "rebooted_units"):
+            rebooted = _deployed.rebooted_units(record, actual)
+
+    mailboxes_out: dict[str, dict] = {}
+    for user in users:
+        if not _SAFE_USER_RE.fullmatch(user or ""):
+            continue
+        unit = f"daemon-{user}"
+        item = actual.get(unit)
+        host_safe, review_folder = _dw_host_toml_meta(user, cfg_dir)
+        if not item:
+            mailboxes_out[user] = {
+                "present": False,
+                "running": False,
+                "container_id": "",
+                "image_id": "",
+                "started_at": "",
+                "config_safe": bool(host_safe) if host_safe is not None else False,
+                "review_folder": review_folder,
+                "runtime_failures": [],
+                "log_failures": [],
+                "log_notes": [],
+                "last_poll_at": None,
+            }
+            continue
+
+        cid = str(item.get("Id") or "")
+        img = str(item.get("Image") or "")
+        state = item.get("State") or {}
+        running = bool(state.get("Running"))
+        started_raw = str(state.get("StartedAt") or "")
+        start_ts = int(_parse_docker_ts(started_raw) or 0)
+
+        since_arg = _dw_log_since_arg(log_cursors.get(user), container_id=cid, start_ts=start_ts)
+        try:
+            logs_runner = _run_docker_logs if run_docker is _run_docker else run_docker
+            combined = logs_runner(["docker", "logs", "--timestamps", "--since", since_arg, cid])
+            cur_state = _dw_update_log_cursor(log_cursors.get(user), combined, container_id=cid, start_ts=start_ts)
+            log_cursors[user] = cur_state
+            log_failures, log_notes = _dw_cursor_log_failures(cur_state)
+            last_poll_at = cur_state.get("last_poll_at")
+        except Exception:
+            log_failures = [{"reason": "logs_unavailable"}]
+            log_notes = []
+            last_poll_at = None
+
+        runtime_failures: list[dict] = []
+        runtime_safe: bool | None = None
+        if running:
+            toml_sha = host_toml_hashes.get(user)
+            ent = exec_cache.get(unit) or {}
+            runtime_cached = (
+                bool(toml_sha)
+                and ent.get("container_id") == cid
+                and ent.get("image_id") == img
+                and ent.get("toml_sha") == toml_sha
+                and ent.get("approved_digest") == approved_digest
+                and ent.get("runtime_ok") is True
+                and (ts - float(ent.get("runtime_at") or 0.0)) < EXEC_CACHE_TTL_S
+            )
+            if runtime_cached:
+                runtime_safe = True
+                if isinstance(ent.get("review_folder"), str) and ent["review_folder"].strip():
+                    review_folder = ent["review_folder"].strip()
+            else:
+                try:
+                    rcfg = _dw_runtime_config(user, run_docker=run_docker)
+                    runtime_failures = _dw_runtime_failures(rcfg, approved)
+                    runtime_safe = rcfg.get("mode") == "move" and rcfg.get("spam") == "Junk"
+                    if isinstance(rcfg.get("review"), str) and rcfg["review"].strip():
+                        review_folder = rcfg["review"].strip()
+                    if not runtime_failures and toml_sha:
+                        ent = exec_cache.setdefault(unit, {})
+                        ent.update(
+                            container_id=cid,
+                            image_id=img,
+                            toml_sha=toml_sha,
+                            approved_digest=approved_digest,
+                            runtime_ok=True,
+                            runtime_at=round(ts, 3),
+                            review_folder=review_folder,
+                        )
+                except Exception:
+                    runtime_failures = [{"reason": "runtime_probe_failed"}]
+                    runtime_safe = False
+
+        if host_safe is not None:
+            config_safe = bool(host_safe)
+        elif runtime_safe is not None:
+            config_safe = bool(runtime_safe)
+        else:
+            config_safe = False
+
+        mailboxes_out[user] = {
+            "present": True,
+            "running": running,
+            "container_id": cid[:64],
+            "image_id": img[:71],
+            "started_at": started_raw,
+            "config_safe": config_safe,
+            "review_folder": review_folder[:64],
+            "runtime_failures": runtime_failures,
+            "log_failures": log_failures,
+            "log_notes": log_notes,
+            "last_poll_at": round(float(last_poll_at), 3) if last_poll_at is not None else None,
+        }
+
+    _atomic_private_json(cache_path, cache)
+    return {
+        "record_error": record_error,
+        "record_meta": record_meta,
+        "deployed_at": _deployed_mtime(config_dir=cfg_dir, environ=env),
+        "drift": drift,
+        "rebooted_units": rebooted,
+        "mailboxes": mailboxes_out,
+    }
 
 
 def run_once(
@@ -516,6 +1013,10 @@ def run_once(
     http_get=None,
     now: float | None = None,
     environ: dict[str, str] | os._Environ | None = None,
+    config_dir: Path | None = None,
+    source_root: Path | None = None,
+    integrity_fn=None,
+    deploy_watch_fn=None,
 ) -> dict:
     """Execute one bounded controller tick and atomically publish all RO snapshots."""
     ts = time.time() if now is None else float(now)
@@ -579,6 +1080,120 @@ def run_once(
         ttl_s=DEFAULT_LEASE_TTL_S,
         now=ts,
     )
+
+    # 3b & 3c. Attested operator_integrity snapshots (throttled; deferred while watch.lock is held).
+    integrity_verdict: str | None = None
+    deploy_watch_ok: bool | None = None
+    if operator_integrity_enabled(inst=inst, environ=env) and not _deployment_locked(env):
+        dep_mtime = _deployed_mtime(config_dir=config_dir, environ=env)
+
+        integ_meta_path = priv / "admin-integrity-meta.json"
+        integ_meta = _read_private_meta(integ_meta_path)
+        integ_last = float(integ_meta.get("at") or 0.0)
+        integ_missing = not (pub / "admin-integrity.json").is_file()
+        integ_due = (
+            integ_missing
+            or integ_meta.get("deployed_mtime") != dep_mtime
+            or ts < integ_last
+            or (ts - integ_last) >= INTEGRITY_INTERVAL_S
+        )
+        if integ_due:
+            try:
+                if integrity_fn is not None:
+                    report = integrity_fn()
+                else:
+                    report = collect_integrity_report(run_docker=run_docker, source_root=source_root)
+            except Exception as exc:
+                report = {
+                    "version": 1,
+                    "generated_at": round(ts, 3),
+                    "verdict": "unproven",
+                    "units": {
+                        "admin": {
+                            "container": "dokimasia-admin",
+                            "state": "unproven",
+                            "components": {},
+                            "reasons": [{"code": f"collector_error:{type(exc).__name__}"}],
+                        }
+                    },
+                }
+            integrity_verdict = str(report.get("verdict") or "unproven")
+            publish_snapshot(
+                "admin-integrity.json",
+                {"report": report},
+                pub_dir=pub,
+                seq=seq,
+                controller_image_id=ctrl_img,
+                ttl_s=INTEGRITY_SNAPSHOT_TTL_S,
+                now=ts,
+            )
+            _atomic_private_json(
+                integ_meta_path,
+                {"at": round(ts, 3), "deployed_mtime": dep_mtime, "verdict": integrity_verdict},
+            )
+
+        dw_meta_path = priv / "admin-deploy-watch-meta.json"
+        dw_meta = _read_private_meta(dw_meta_path)
+        dw_last = float(dw_meta.get("at") or 0.0)
+        dw_interval = _deploy_watch_interval(ts, config_dir=config_dir, environ=env)
+        dw_missing = not (pub / "admin-deploy-watch.json").is_file()
+        dw_due = (
+            dw_missing
+            or dw_meta.get("deployed_mtime") != dep_mtime
+            or ts < dw_last
+            or (ts - dw_last) >= dw_interval
+        )
+        if dw_due:
+            try:
+                if deploy_watch_fn is not None:
+                    dw_payload = deploy_watch_fn()
+                else:
+                    dw_payload = collect_deploy_watch_snapshot(
+                        users,
+                        private_dir=priv,
+                        run_docker=run_docker,
+                        config_dir=config_dir,
+                        source_root=source_root,
+                        now=ts,
+                        environ=env,
+                    )
+            except Exception as exc:
+                dw_payload = {
+                    "record_error": f"collector_error:{type(exc).__name__}",
+                    "record_meta": None,
+                    "deployed_at": dep_mtime,
+                    "drift": [],
+                    "rebooted_units": [],
+                    "mailboxes": {},
+                }
+            mb_map = dw_payload.get("mailboxes") if isinstance(dw_payload.get("mailboxes"), dict) else {}
+            mb_healthy = all(
+                isinstance(m, dict)
+                and m.get("present")
+                and m.get("running")
+                and m.get("config_safe")
+                and not m.get("runtime_failures")
+                and not m.get("log_failures")
+                for m in mb_map.values()
+            )
+            deploy_watch_ok = (
+                not dw_payload.get("record_error")
+                and not dw_payload.get("drift")
+                and mb_healthy
+            )
+            publish_snapshot(
+                "admin-deploy-watch.json",
+                dw_payload,
+                pub_dir=pub,
+                seq=seq,
+                controller_image_id=ctrl_img,
+                ttl_s=DEPLOY_WATCH_SNAPSHOT_TTL_S,
+                now=ts,
+            )
+            _atomic_private_json(
+                dw_meta_path,
+                {"at": round(ts, 3), "deployed_mtime": dep_mtime, "ok": deploy_watch_ok},
+            )
 
     # 4. In authorized apply mode only, run update check / detached executor scheduling.
     update_summary: dict | None = None
@@ -656,7 +1271,7 @@ def run_once(
             now=ts,
         )
 
-    return {
+    res = {
         "ok": docker_ok,
         "seq": seq,
         "mode": lease_mode,
@@ -664,6 +1279,11 @@ def run_once(
         "reconciled": bool(reconciled),
         "update_status": (update_summary or {}).get("status"),
     }
+    if integrity_verdict is not None:
+        res["integrity_verdict"] = integrity_verdict
+    if deploy_watch_ok is not None:
+        res["deploy_watch_ok"] = deploy_watch_ok
+    return res
 
 
 def healthcheck(*, pub_dir: Path | None = None, now: float | None = None) -> int:

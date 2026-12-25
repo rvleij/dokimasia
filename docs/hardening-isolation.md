@@ -36,7 +36,7 @@ Starting with **v2026.12.20** (Compose Schema 2), PostgreSQL roles, network boun
 
 ## 3. IMAP-Free `ops` & Per-Mailbox Container Isolation
 
-- **IMAP-free `ops`:** Hourly `baseline` and 15-minute `profile-backfill` jobs run inside each mailbox worker (`dokimasia/worker_jobs.py`), keeping one writer per mailbox and removing all IMAP secrets and mailbox configs from `ops`.
+- **IMAP-free `ops`:** Hourly `baseline`, 15-minute `profile-backfill`, and (when `operator_integrity = true`) periodic read-only `EXAMINE` moved-message review verification (`review_verify:<mailbox>` in RLS-scoped `dokimasia.meta`) run inside each mailbox worker (`dokimasia/worker_jobs.py`), keeping one writer per mailbox and removing all IMAP secrets and mailbox configs from `ops`. Docker-side integrity and deploy-watch observations for `operator_integrity = true` run inside the secret-free `admin` controller and publish read-only snapshots (`/admin-pub/admin-integrity.json`, `/admin-pub/admin-deploy-watch.json`) consumed by socketless `ops`, `status`, and `portal`.
 - **Opt-in per-mailbox containers:** Multi-mailbox hosts can run one isolated container, state volume, and `dokimasia_mb_<slug>` login per mailbox:
   ```bash
   python3 -m dokimasia.compose_isolation generate --write-env

@@ -366,19 +366,18 @@ def read_local_state_fallback(
     integ_path = ops_root / "integrity.json"
     if not integ_path.is_file():
         integ_path = root / "integrity.json"
-    if integ_path.is_file():
-        rep = _integrity.read_report(integ_path, now=ts)
-        if rep.get("units") or rep.get("verdict") != "unproven":
-            integrity_info = {
-                "verdict": rep.get("verdict", "unproven"),
-                "stale": bool(rep.get("stale", True)),
-                "generated_at": _finite_number(rep.get("generated_at")),
-                "units": {
-                    k: {"container": v.get("container"), "state": v.get("state")}
-                    for k, v in sorted((rep.get("units") or {}).items())
-                    if isinstance(v, dict)
-                },
-            }
+    rep = _integrity.read_effective_report(path=integ_path, now=ts)
+    if rep.get("units") or rep.get("verdict") != "unproven":
+        integrity_info = {
+            "verdict": rep.get("verdict", "unproven"),
+            "stale": bool(rep.get("stale", True)),
+            "generated_at": _finite_number(rep.get("generated_at")),
+            "units": {
+                k: {"container": v.get("container"), "state": v.get("state")}
+                for k, v in sorted((rep.get("units") or {}).items())
+                if isinstance(v, dict)
+            },
+        }
 
     watchdog_info = None
     wd_path = wd_root / "state.json"

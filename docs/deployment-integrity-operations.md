@@ -28,12 +28,26 @@ Initialize an empty operator-owned `release-history.jsonl` (`DOKIMASIA_RELEASE_H
 
 [`deploy/release-overlays.json`](../deploy/release-overlays.json) controls optional overlays (such as `{"attachments": true}`). Missing or non-boolean values fail closed. Previews bind the overlay policy, ordered Compose file list, and file SHA-256 digests so `authorize` and `apply` fail closed on drift. On cutover or post-start verification failure, rollback restores the prior immutable image and overlay policy automatically under `watch.lock`.
 
+## Schema 2 Socketless & IMAP-Free `operator_integrity` (`v2026.12.20.1+`)
+
+Under Compose Schema 2, `/var/run/docker.sock` stays exclusively on the secret-free `admin` controller and `ops` holds zero Docker socket access, zero mailbox TOML mounts, and zero IMAP credentials:
+
+- **`admin` (`dokimasia.admin_controller`):** When `[features].operator_integrity = true` in `/config/instance.toml` (or `DOKIMASIA_ADMIN_OPERATOR_INTEGRITY=1`), `admin` runs `dokimasia.integrity.check()` (attesting `dokimasia-egress-proxy` alongside `dokimasia-admin` and all configured units) and collects redacted deploy-watch drift, runtime code/config proof, and incremental log-cursor metadata, publishing bounded read-only snapshots to `/admin-pub/admin-integrity.json` and `/admin-pub/admin-deploy-watch.json`. Both refresh on throttled cadences, refresh immediately when `deployed.json` changes, defer while `watch.lock` is held, and fail closed loudly on errors.
+  - Mount the non-secret attested files **read-only at host-identical mirror paths** into `admin` in your attested Compose overlay (`compose.prod.yaml`), and set `DOKIMASIA_INSTANCE_CONFIG: ${DOKIMASIA_CONFIG_DIR}/instance.toml` on `admin` (overriding the base `/config/instance.toml` default so `deployed.container_instance_proof()`, `config_proof()`, and `integrity.declaration_paths()` match host mount `Source` paths verbatim):
+    - Host checkout (`:ro`, host-identical path) at `DOKIMASIA_HEALTH_SOURCE_ROOT` (and `DOKIMASIA_WATCH_ROOT` if different)
+    - Non-secret config directory (`:ro`, host-identical path, excluding `.env` and `.service-env`) at `DOKIMASIA_CONFIG_DIR` containing `instance.toml`, `deployed.json`, `compose.prod.yaml`, `compose.attachments.yaml`, and non-secret `<mailbox>-pg.toml` files
+    - `DOKIMASIA_EXPECTED_STATE` (`:ro`) if kept outside `DOKIMASIA_CONFIG_DIR`
+    - Optional `:ro` mount of `DOKIMASIA_WATCH_RUN` so `admin` can probe `watch.lock` (`LOCK_SH`) and defer snapshot refreshes during active cutovers
+- **Mailbox workers (`dokimasia.worker_jobs`):** When `operator_integrity = true`, each mailbox worker periodically verifies its own recently moved messages using read-only IMAP `EXAMINE` (`readonly=True`, never setting `\Seen` or modifying flags) and writes strictly redacted outcomes (no subjects, bodies, or Message-IDs) to its RLS-scoped `dokimasia.meta` key `review_verify:<mailbox>`.
+- **`ops` (`health` & `deploy-watch`) and `status`/`portal`:** Read `/admin-pub/admin-integrity.json`, `/admin-pub/admin-deploy-watch.json`, and `dokimasia.meta` (`review_verify:<mailbox>`) without Docker or IMAP access. Missing or stale `/admin-pub` snapshots fail closed loudly (`admin_snapshot_missing` / `admin_snapshot_stale`), and socketless `ops` always holds automatic container rollback while raising the operator alarm.
+
 ## Verification Tests
 
 ```bash
 python3 -m unittest \
   tests/test_integrity.py \
   tests/test_integrity_release.py \
+  tests/test_operator_integrity_admin_pub.py \
   tests/test_release_auth.py \
   tests/test_release_overlays.py \
   tests/test_release_train.py \
