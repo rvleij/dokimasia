@@ -266,7 +266,7 @@ class TestPR1DeliverySafety(unittest.TestCase):
             "observation_id": None,
             "snapshot_digest": snap,
             "status": "classified",
-            "from_addr": "noreply@adac.de #jbcd",
+            "from_addr": "noreply@brand.example #test",
             "message_id": "",
             "protected": False,
         }
@@ -358,6 +358,75 @@ class TestPR1DeliverySafety(unittest.TestCase):
         self.assertEqual(mark_h["reason"], "existing_human_flag")
         self.assertIn("$MailFlagBit2", box_human.dest_flags)
 
+    def test_quarantine_mark_applies_gmail_label_under_readwrite_selection(self):
+        snap = hashlib.sha256(b"gmail-no-star").hexdigest()
+        db, cur = _FakeDB(), _FakeCursor()
+
+        class _GmailBox(_FakeMailbox):
+            def __init__(self):
+                super().__init__(snap, tier_a=True)
+                self.dest_present = True
+                self.supports_custom_keywords = False
+                self.supports_gmail_labels = True
+                self.readonly = False
+                self.gmail_labels_added: list[tuple[int, list[str], bool]] = []
+
+            def select(self, folder: str, readonly: bool = False):
+                self.readonly = readonly
+                return super().select(folder, readonly=readonly)
+
+            def profile_probe(self, folder: str, uv: int, uid: int, readonly: bool = True):
+                self.readonly = readonly
+                p = super().profile_probe(folder, uv, uid, readonly=readonly)
+                if p is not None:
+                    p.supports_custom_keywords = False
+                    p.supports_gmail_labels = True
+                return p
+
+            def fetch_gmail_labels(self, uid: int):
+                return []
+
+            def add_gmail_labels(self, uid: int, labels: list[str]):
+                self.gmail_labels_added.append((uid, list(labels), self.readonly))
+                return not self.readonly
+
+        class _GmailCfg(_FakeCfg):
+            class actions(_FakeCfg.actions):
+                gmail_labels = True
+                gmail_star_warnings = False
+
+        box = _GmailBox()
+        mark = {
+            "mark_id": 4, "mailbox": "user@example.com", "original_action_id": 40, "decision_id": 41,
+            "target_folder": "AI Quarantine", "dest_validity": 200, "dest_uid": 55,
+            "snapshot_digest": snap, "colour": "red", "level": 3, "attempts": 0, "proof": {},
+        }
+        cur.marks[40] = mark
+        st = profile_actions._run_quarantine_mark(db, cur, box, _GmailCfg(), mark)
+        self.assertEqual(st, "verified")
+        self.assertEqual(len(box.gmail_labels_added), 1)
+        uid_g, labels_g, was_readonly = box.gmail_labels_added[0]
+        self.assertEqual(uid_g, 55)
+        self.assertFalse(was_readonly)
+        self.assertTrue(any("Phishing" in lbl for lbl in labels_g))
+
+    def test_gate_rejects_low_risk_or_protected_unbound_protective_flag(self):
+        snap = hashlib.sha256(b"low-risk-unbound").hexdigest()
+        pdig = profile_actions.protective_delivery_digest("user@example.com", 100, 42, snap)
+        cur = _FakeCursor()
+        base = {
+            "action_id": 9, "decision_id": 15, "action_status": "pending",
+            "effective_action": "flag", "colour": "red", "action_reason": "unbound_protective_flag",
+            "stage": None, "proof": {}, "grant_id": None, "evidence_id": None,
+            "source_digest": snap, "uidvalidity": 100, "uid": 42, "observation_id": None,
+            "snapshot_digest": snap, "status": "classified", "from_addr": "sender@example.test",
+            "message_id": "", "protected": False,
+        }
+        low_risk = dict(base, dossier={"level": 1, "high_confidence_hard": False, "protected": False, "protective_digest": pdig})
+        self.assertEqual(profile_actions._gate(cur, "user@example.com", low_risk, _FakeCfg()), "risk_veto")
+        prot = dict(base, dossier={"level": 3, "high_confidence_hard": True, "protected": True, "protective_digest": pdig})
+        self.assertEqual(profile_actions._gate(cur, "user@example.com", prot, _FakeCfg()), "protected_contact")
+
     def test_quarantine_mark_retries_only_marking_on_timeout_and_bounds_attempts(self):
         snap = hashlib.sha256(b"timeout-mark").hexdigest()
         db, cur = _FakeDB(), _FakeCursor()
@@ -412,6 +481,32 @@ class TestPR1DeliverySafety(unittest.TestCase):
         self.assertEqual(a3["submitted_as"], "")
         self.assertFalse(a3["local_submission"])
 
+        # Punycode TLD and UTF-8 IDN domain remain accepted on strict zero-defect From
+        m_puny = _msg(
+            'From: Sender <info@example.xn--p1ai>\r\n'
+            'Authentication-Results: mx.local; dmarc=pass header.from=example.xn--p1ai\r\n'
+            '\r\nhello'
+        )
+        self.assertEqual(features.auth_summary(m_puny, "mx.local")["dmarc"], "pass")
+
+        from email import message_from_string
+        m_idn = message_from_string(
+            'From: Sender <info@b\u00fccher.example>\r\n'
+            'Authentication-Results: mx.local; dmarc=pass header.from=xn--bcher-kva.example\r\n'
+            '\r\nhello',
+            policy=email.policy.default,
+        )
+        self.assertEqual(features.auth_summary(m_idn, "mx.local")["dmarc"], "pass")
+
+        # Duplicate matching edge stamps MUST keep dmarc_reason == "unavailable"
+        m_dup = _msg(
+            'From: Sender <info@example.de>\r\n'
+            'Authentication-Results: mx.local; dmarc=pass header.from=example.de\r\n'
+            'Authentication-Results: mx.local; dmarc=fail header.from=example.de\r\n'
+            '\r\nhello'
+        )
+        self.assertEqual(features.dmarc_reason(m_dup, "mx.local"), "unavailable")
+
         # Group syntax and malformed From stay rejected
         m_grp = _msg(
             'From: team: info@example.de;\r\n'
@@ -421,8 +516,8 @@ class TestPR1DeliverySafety(unittest.TestCase):
         self.assertEqual(features.auth_summary(m_grp, "mx.local")["dmarc"], "none")
 
         m_bad = _msg(
-            'From: "noreply@adac.de"(ADAC) #JBCD [ <noreplyadacde@example.de>\r\n'
-            'Authentication-Results: mx.local; dmarc=pass header.from=example.de\r\n'
+            'From: "noreply@brand.example"(Brand) #TEST [ <spoof@example.test>\r\n'
+            'Authentication-Results: mx.local; dmarc=pass header.from=example.test\r\n'
             '\r\nhello'
         )
         self.assertEqual(features.auth_summary(m_bad, "mx.local")["dmarc"], "none")

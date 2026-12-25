@@ -699,7 +699,9 @@ _BENIGN_FROM_DISPLAY_DEFECTS = frozenset({
     "period in 'phrase'",
 })
 
-_STRICT_ASCII_ADDR_RE = re.compile(r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
+_STRICT_ASCII_ADDR_RE = re.compile(
+    r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+\.(?:[A-Za-z]{2,}|xn--[A-Za-z0-9-]{2,})$"
+)
 
 
 def _single_from(msg: EmailMessage, *, allow_display_defects: bool = False) -> str:
@@ -710,6 +712,8 @@ def _single_from(msg: EmailMessage, *, allow_display_defects: bool = False) -> s
     display-name phrase defects (quoted RFC 2047 encoded-word or unquoted dot in phrase)
     provided both stdlib parsers agree on one valid ASCII addr-spec and no group syntax exists.
     """
+    from .public_suffix import ascii_host
+
     fields = msg.get_all("From", [])
     if len(fields) != 1:
         return ""
@@ -729,13 +733,33 @@ def _single_from(msg: EmailMessage, *, allow_display_defects: bool = False) -> s
     addr_obj = addresses[0]
     if not addr_obj.username or not addr_obj.domain:
         return ""
-    addr_spec = str(addr_obj.addr_spec or "").strip().lower()
-    if not addr_spec or not addr_spec.isascii() or not _STRICT_ASCII_ADDR_RE.fullmatch(addr_spec):
+    raw_spec = str(addr_obj.addr_spec or "").strip().lower()
+    if not raw_spec or raw_spec.count("@") != 1:
         return ""
+    local_part, dom_part = raw_spec.split("@", 1)
+    norm_dom = ascii_host(dom_part)
+    if not local_part or not norm_dom:
+        return ""
+    norm_spec = f"{local_part}@{norm_dom}"
+    if allow_display_defects:
+        if not raw_spec.isascii() or not _STRICT_ASCII_ADDR_RE.fullmatch(norm_spec):
+            return ""
+    elif not _STRICT_ASCII_ADDR_RE.fullmatch(norm_spec):
+        # Allow UTF-8 local/IDN on strict zero-defect headers if local has no whitespace/controls.
+        if any(ch.isspace() or ord(ch) < 32 for ch in local_part) or not re.fullmatch(
+            r"[A-Za-z0-9.-]+\.(?:[A-Za-z]{2,}|xn--[A-Za-z0-9-]{2,})", norm_dom
+        ):
+            return ""
     pairs = _addr_list(str(header))
-    if len(pairs) != 1 or pairs[0][1] != addr_spec:
+    if len(pairs) != 1:
         return ""
-    return addr_spec
+    pair_addr = pairs[0][1]
+    if pair_addr.count("@") != 1:
+        return ""
+    p_local, p_dom = pair_addr.split("@", 1)
+    if f"{p_local}@{ascii_host(p_dom)}" != norm_spec:
+        return ""
+    return norm_spec
 
 
 def _same_aligned_domain(from_domain: str, other_domain: str) -> bool:
@@ -876,11 +900,7 @@ def trusted_auth_results(msg: EmailMessage, authserv_id: str, *, require_header_
     dkim_fails: list[str] = []
     submissions: list[ArClause] = []
     dmarc_seen = False
-    dmarc_reason = "absent" if stamp != "matched" else "absent"
-    if duplicate:
-        dmarc_reason = "unavailable"
-    elif stamp in ("unmatched", "invalid"):
-        dmarc_reason = "unavailable"
+    dmarc_reason = "absent"
 
     for clause in parse_ar_clauses(body):
         if clause.standalone_smtp_auth:
@@ -931,11 +951,13 @@ def trusted_auth_results(msg: EmailMessage, authserv_id: str, *, require_header_
         if method == "auth" and value == "pass":
             submissions.append(clause)
 
-    # Don't allow a conflicting second result to establish provenance.
-    if "dmarc" in repeated and results["dmarc"] == "pass":
+    # Don't allow a conflicting second result or duplicate/unmatched stamp to establish provenance.
+    if duplicate or stamp in ("unmatched", "invalid"):
+        dmarc_reason = "unavailable"
+    elif "dmarc" in repeated and results["dmarc"] == "pass":
         results["dmarc"] = "none"
         dmarc_reason = "malformed"
-    elif stamp == "matched" and not duplicate and not dmarc_seen:
+    elif stamp == "matched" and not dmarc_seen:
         dmarc_reason = "absent"
 
     submitted_as = ""

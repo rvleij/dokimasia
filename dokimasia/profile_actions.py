@@ -595,6 +595,10 @@ def _gate(cur, mailbox, a, cfg):
                 or not expected_pdig
                 or dossier.get('protective_digest') != expected_pdig):
             return 'source_unbound'
+        if dossier.get('protected'):
+            return 'protected_contact'
+        if not (int(dossier.get('level') or 0) >= 3 or bool(dossier.get('high_confidence_hard'))):
+            return 'risk_veto'
     elif not obs.mid_digest(a['message_id']) or source_digest(a, a['snapshot_digest']) != a['source_digest']:
         return 'source_unbound'
     if (a.get('from_addr') and a['from_addr'] in cfg.trusted_senders) or a['protected']:
@@ -691,6 +695,8 @@ def _run_flag(db, cur, box, cfg, a, *, fallback_reason: str = ''):
     if opts.thunderbird_labels:
         flags.append(thunderbird_label_for(level, a['colour']))
     proof: dict[str, Any] = {'uidvalidity': uv, 'uid': uid, 'requested': flags}
+    if not fallback_reason and isinstance(a.get('proof'), dict) and a['proof'].get('fallback_reason'):
+        fallback_reason = str(a['proof']['fallback_reason'])
     if fallback_reason:
         proof['fallback_reason'] = fallback_reason
     recovering = a['action_status'] == 'applying'
@@ -839,9 +845,11 @@ def _settle_flag_state(box, uv, uid, after, keep, state_level, opts, *, folder: 
     subtractive STORE against the verified MODSEQ (or remove_flag on Tier B), then mirrors
     the state as a Gmail label. Never touches ``\\Flagged``, ``\\Seen`` or non-Dokimasia keywords.
     """
+    selected_rw = False
     try:
         stale = _actions.stale_state_keywords(after.flags, keep=keep)
         if stale and box.select(folder, readonly=False) == uv:
+            selected_rw = True
             if after.modseq is not None and getattr(after, 'has_condstore', True):
                 box.profile_unflag(uid, after.modseq, stale)
             else:
@@ -850,7 +858,10 @@ def _settle_flag_state(box, uv, uid, after, keep, state_level, opts, *, folder: 
     except Exception as exc:
         log.warning('profile flag state cleanup skipped (%s)', type(exc).__name__)
     try:
-        _actions.apply_gmail_state_label(box, uid, state_level, opts)
+        if _actions._gmail_active(box, opts):
+            if not selected_rw and box.select(folder, readonly=False) != uv:
+                return
+            _actions.apply_gmail_state_label(box, uid, state_level, opts)
     except Exception as exc:
         log.warning('profile flag gmail label skipped (%s)', type(exc).__name__)
 
@@ -958,6 +969,11 @@ def _run_quarantine_mark(db, cur, box, cfg, m: dict[str, Any]) -> str:
     tier_a = bool(before.writable_flags)
     tier_b = (not tier_a) and bool(getattr(before, 'basic_writable_flags', False))
     gmail_mode = (not supports_custom_kw)
+    gmail_labels_active = bool(
+        _actions._gmail_active(box, opts)
+        or (opts.gmail_labels and getattr(before, 'supports_gmail_labels', False))
+    )
+    can_gmail = bool(gmail_labels_active or (gmail_mode and opts.gmail_labels))
     if gmail_mode:
         effective_flags = [r'\Flagged'] if opts.gmail_star_warnings else []
         proof['requested'] = effective_flags
@@ -972,7 +988,9 @@ def _run_quarantine_mark(db, cur, box, cfg, m: dict[str, Any]) -> str:
             return (not effective_flags) or (r'\flagged' in values)
         return wanted <= values and (colour_bits & wanted) == (colour_bits & values)
 
-    if owns_flag(current) and not _actions.stale_state_keywords(before.flags, keep=mg_kw):
+    if (owns_flag(current)
+            and not _actions.stale_state_keywords(before.flags, keep=mg_kw)
+            and not can_gmail):
         proof['already_marked'] = True
         return save('verified', 'mark_verified')
 
@@ -986,7 +1004,6 @@ def _run_quarantine_mark(db, cur, box, cfg, m: dict[str, Any]) -> str:
         if not dokimasia_owned:
             return save('superseded', 'existing_human_flag')
 
-    can_gmail = bool(gmail_mode or getattr(before, 'supports_gmail_labels', False))
     if not tier_a and not tier_b and not can_gmail:
         return save('unsupported', 'flags_unsupported')
 
@@ -1013,27 +1030,44 @@ def _run_quarantine_mark(db, cur, box, cfg, m: dict[str, Any]) -> str:
                 if re_probe is None or re_probe.digest != digest or re_probe.modseq is None:
                     return retry_or_fail('retryable_reprobe_failed')
                 cur_modseq = re_probe.modseq
-            res = box.profile_flag(dest_uid, cur_modseq, effective_flags)
-            if res == 'modified':
-                return retry_or_fail('retryable_flags_changed')
-            if res == 'rejected':
-                return save('unsupported', 'store_rejected')
+            if effective_flags:
+                res = box.profile_flag(dest_uid, cur_modseq, effective_flags)
+                if res == 'modified':
+                    return retry_or_fail('retryable_flags_changed')
+                if res == 'rejected':
+                    return save('unsupported', 'store_rejected')
+            gmail_labelled = False
+            if can_gmail and not effective_flags:
+                if box.select(folder, readonly=False) == dest_uv:
+                    gmail_labelled = bool(_actions.apply_gmail_state_label(box, dest_uid, state_level, opts))
+                proof['gmail_labelled'] = gmail_labelled
             after = box.profile_probe(folder, dest_uv, dest_uid, readonly=True)
             if after and after.digest == digest and owns_flag({v.lower() for v in after.flags}):
-                proof['flagged'] = True
-                _settle_flag_state(box, dest_uv, dest_uid, after, mg_kw, state_level, opts, folder=folder)
-                return save('verified', 'mark_verified')
+                if effective_flags:
+                    proof['flagged'] = True
+                    _settle_flag_state(box, dest_uv, dest_uid, after, mg_kw, state_level, opts, folder=folder)
+                    return save('verified', 'mark_verified')
+                if gmail_labelled:
+                    return save('verified', 'mark_verified')
+                return retry_or_fail('retryable_gmail_label_failed')
             return retry_or_fail('retryable_readback_mismatch')
 
         # Tier B or Gmail fallback.
         wrote_all = True
         if tier_b:
+            cur_modseq_b = before.modseq
             if to_remove:
                 for tok in to_remove:
                     box.remove_flag(dest_uid, tok)
+                re_probe_b = box.profile_probe(folder, dest_uv, dest_uid, readonly=False)
+                cur_modseq_b = (
+                    re_probe_b.modseq
+                    if (re_probe_b is not None and re_probe_b.digest == digest)
+                    else None
+                )
             if effective_flags:
-                if before.modseq is not None and getattr(before, 'has_condstore', False):
-                    res_b = box.profile_flag(dest_uid, before.modseq, effective_flags)
+                if cur_modseq_b is not None and getattr(before, 'has_condstore', False):
+                    res_b = box.profile_flag(dest_uid, cur_modseq_b, effective_flags)
                     if res_b == 'modified':
                         return retry_or_fail('retryable_flags_changed')
                     if res_b == 'rejected':
@@ -1047,7 +1081,8 @@ def _run_quarantine_mark(db, cur, box, cfg, m: dict[str, Any]) -> str:
         gmail_labelled = False
         if can_gmail:
             try:
-                gmail_labelled = bool(_actions.apply_gmail_state_label(box, dest_uid, state_level, opts))
+                if box.select(folder, readonly=False) == dest_uv:
+                    gmail_labelled = bool(_actions.apply_gmail_state_label(box, dest_uid, state_level, opts))
             except Exception as exc:
                 log.warning('quarantine mark gmail label skipped (%s)', type(exc).__name__)
         after = box.profile_probe(folder, dest_uv, dest_uid, readonly=True)
@@ -1717,7 +1752,7 @@ def _execute_action(db, cur, box, cfg, a, *, manual=False):
         with telemetry.span("profile_action", profile_effect=effect) as step:
             if manual:
                 _run_manual(db, cur, box, cfg, a)
-            elif effect == "flag" and a["action_status"] != "copy_verified":
+            elif (effect == "flag" or a.get("stage") == "flag") and a["action_status"] != "copy_verified":
                 _run_flag(db, cur, box, cfg, a)
             elif effect == "move":
                 _run_move(db, cur, box, cfg, a)
