@@ -216,6 +216,66 @@ class Wave4PortalPgTests(DecisionFixture, unittest.TestCase):
         det = decision_read.detail(cards_conn, ACL, ROBIN, dec_id)
         self.assertEqual(det['mailclient_state']['kind'], 'junk_transition')
 
+    def test_mail_stream_counts_and_filters_auto_cleared_as_cards_role(self):
+        now = time.time()
+        with self.admin.cursor() as cur:
+            cur.execute("INSERT INTO dokimasia.mailbox (addr) VALUES ('robin@example.com'), ('partner@example.com') ON CONFLICT DO NOTHING")
+            cur.execute(
+                """INSERT INTO dokimasia.mail (mailbox, uidvalidity, uid, first_seen, from_addr, from_domain, subject, message_id, verdict, confidence, category, status, decision_evidence)
+                VALUES ('robin@example.com', 21, 911, %s, 'notice@service.test', 'service.test', 'Cleared update', '<clr-911@service.test>', 'review', 0.71, 'notification', 'classified', '{"floor":"review"}'::text),
+                       ('robin@example.com', 21, 912, %s, 'billing@vendor.test', 'vendor.test', 'Held invoice', '<hld-912@vendor.test>', 'review', 0.65, 'bill', 'classified', '{"floor":"review"}'::text),
+                       ('partner@example.com', 21, 913, %s, 'other@service.test', 'service.test', 'Partner cleared', '<clr-913@service.test>', 'review', 0.70, 'notification', 'classified', '{"floor":"review"}'::text)
+                ON CONFLICT DO NOTHING""",
+                (now - 20, now - 10, now - 5),
+            )
+            cur.execute(
+                """INSERT INTO dokimasia.investigator_job (mailbox, uidvalidity, uid, message_id, phase1_level, phase1_verdict, phase1_confidence, hold_alert, status, finished_at)
+                VALUES ('robin@example.com', 21, 911, '<clr-911@service.test>', 1, 'review', 0.71, true, 'completed', now())
+                RETURNING job_id"""
+            )
+            job_clear = cur.fetchone()[0]
+            cur.execute(
+                """INSERT INTO dokimasia.investigator_trace (job_id, mailbox, verdict, confidence, contract_outcome, contract_reason, summary, reasoning)
+                VALUES (%s, 'robin@example.com', 'safe', 0.95, 'soft_clear', 'soft_warning_cleared', 'Harmless update.', ARRAY['Auth passed.'])""",
+                (job_clear,),
+            )
+            cur.execute(
+                """INSERT INTO dokimasia.investigator_job (mailbox, uidvalidity, uid, message_id, phase1_level, phase1_verdict, phase1_confidence, hold_alert, status, finished_at)
+                VALUES ('robin@example.com', 21, 912, '<hld-912@vendor.test>', 1, 'review', 0.65, true, 'completed', now())
+                RETURNING job_id"""
+            )
+            job_held = cur.fetchone()[0]
+            cur.execute(
+                """INSERT INTO dokimasia.investigator_trace (job_id, mailbox, verdict, confidence, contract_outcome, contract_reason, summary, reasoning)
+                VALUES (%s, 'robin@example.com', 'safe', 0.92, 'keep_human', 'unverified_or_changed_iban', 'Needs human check.', ARRAY['IBAN unverified.'])""",
+                (job_held,),
+            )
+        self.admin.commit()
+
+        cards_conn = db('dokimasia_cards')
+        self.addCleanup(cards_conn.close)
+
+        all_stream = portal_read.mail_stream(cards_conn, ['robin'])
+        self.assertEqual(all_stream['counts'].get('safe'), 1)
+        self.assertEqual(all_stream['counts'].get('review'), 1)
+        self.assertEqual({r['subject'] for r in all_stream['rows']}, {'Cleared update', 'Held invoice'})
+
+        safe_stream = portal_read.mail_stream(cards_conn, ['robin'], verdict='safe')
+        self.assertEqual([r['subject'] for r in safe_stream['rows']], ['Cleared update'])
+
+        review_stream = portal_read.mail_stream(cards_conn, ['robin'], verdict='review')
+        self.assertEqual([r['subject'] for r in review_stream['rows']], ['Held invoice'])
+
+        flagged_stream = portal_read.mail_stream(cards_conn, ['robin'], verdict='flagged')
+        self.assertEqual([r['subject'] for r in flagged_stream['rows']], ['Held invoice'])
+
+        stream_html = portal_pages.mail_stream(all_stream, ['robin'], '')
+        cleared_li = stream_html.split('Cleared update', 1)[0].rsplit('<li>', 1)[1]
+        held_li = stream_html.split('Held invoice', 1)[0].rsplit('<li>', 1)[1]
+        self.assertIn('Safe</span>', cleared_li)
+        self.assertNotIn('Review</span>', cleared_li)
+        self.assertIn('Review</span>', held_li)
+
 
 if __name__ == "__main__":
     unittest.main()

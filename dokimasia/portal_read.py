@@ -490,70 +490,112 @@ def mail_stream(conn, labels, *, verdict: str = '', query: str = '', offset: int
     with conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
         cur.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
         since_7d = time.time() - 7 * 86400
-        counts_rows = _safe_query(
-            cur,
-            '''SELECT COALESCE(verdict, 'overig') AS verdict, count(*)::int AS n
-               FROM portal_mail_stream
-               WHERE mailbox = ANY(%s) AND first_seen >= %s
-               GROUP BY COALESCE(verdict, 'overig')''',
-            (scope, since_7d),
+        has_inv = _regclass_exists(cur, 'portal_investigator_runs')
+        eff_expr = (
+            "CASE WHEN ir.contract_outcome IN ('soft_clear', 'iban_verified_clear', 'iban_observed_clear') "
+            "AND ir.verdict IS NOT NULL THEN ir.verdict ELSE ms.verdict END"
         )
+        inv_join = (
+            'LEFT JOIN portal_investigator_runs ir '
+            'ON ir.mailbox = ms.mailbox AND ir.uidvalidity = ms.uidvalidity AND ir.uid = ms.uid'
+        )
+        counts_rows = None
+        if has_inv:
+            counts_rows = _safe_query(
+                cur,
+                f'''SELECT COALESCE({eff_expr}, 'overig') AS verdict, count(*)::int AS n
+                    FROM portal_mail_stream ms
+                    {inv_join}
+                    WHERE ms.mailbox = ANY(%s) AND ms.first_seen >= %s
+                    GROUP BY COALESCE({eff_expr}, 'overig')''',
+                (scope, since_7d),
+            )
+            if counts_rows is None:
+                has_inv = False
+        if not has_inv:
+            counts_rows = _safe_query(
+                cur,
+                '''SELECT COALESCE(verdict, 'overig') AS verdict, count(*)::int AS n
+                   FROM portal_mail_stream
+                   WHERE mailbox = ANY(%s) AND first_seen >= %s
+                   GROUP BY COALESCE(verdict, 'overig')''',
+                (scope, since_7d),
+            )
         if counts_rows is None:
             return {'available': False, 'rows': [], 'counts': {}, 'has_more': False}
         counts = {r['verdict']: int(r['n']) for r in counts_rows}
 
-        clauses = ['mailbox = ANY(%s)']
-        params: list = [scope]
-        if verdict == 'flagged':
-            clauses.append("verdict IN ('review', 'suspicious', 'phishing')")
-        elif verdict in ('safe', 'review', 'suspicious', 'phishing'):
-            clauses.append('verdict = %s')
-            params.append(verdict)
-        if like_pat:
-            clauses.append('(from_addr ILIKE %s OR from_domain ILIKE %s OR COALESCE(subject, \'\') ILIKE %s)')
-            params.extend([like_pat, like_pat, like_pat])
-        params.extend([lim + 1, off])
+        if has_inv:
+            clauses = ['ms.mailbox = ANY(%s)']
+            params: list = [scope]
+            if verdict == 'flagged':
+                clauses.append(f"{eff_expr} IN ('review', 'suspicious', 'phishing')")
+            elif verdict in ('safe', 'review', 'suspicious', 'phishing'):
+                clauses.append(f'{eff_expr} = %s')
+                params.append(verdict)
+            if like_pat:
+                clauses.append('(ms.from_addr ILIKE %s OR ms.from_domain ILIKE %s OR COALESCE(ms.subject, \'\') ILIKE %s)')
+                params.extend([like_pat, like_pat, like_pat])
+            params.extend([lim + 1, off])
 
-        rows = _safe_query(
-            cur,
-            f'''SELECT mailbox, uidvalidity, uid, first_seen, from_addr, from_domain, subject,
-                       verdict, confidence, category, model, latency_ms,
-                       decision_id, decision_status, decision_choice, measured
-                FROM portal_mail_stream
-                WHERE {' AND '.join(clauses)}
-                ORDER BY first_seen DESC, uid DESC
-                LIMIT %s OFFSET %s''',
-            tuple(params),
-        ) or []
-        has_more = len(rows) > lim
-        page_rows = [dict(r) for r in rows[:lim]]
-
-        # Batch-enrich visible page rows with Investigator outcome (single query, zero N+1).
-        if page_rows:
-            uids = sorted({int(r['uid']) for r in page_rows if r.get('uid') is not None})
-            inv_rows = _safe_query(
+            rows = _safe_query(
                 cur,
-                '''SELECT DISTINCT ON (mailbox, uidvalidity, uid)
-                          mailbox, uidvalidity, uid, contract_outcome, job_status,
-                          verdict, pivot_detected
-                   FROM portal_investigator_runs
-                   WHERE mailbox = ANY(%s) AND uid = ANY(%s)
-                   ORDER BY mailbox, uidvalidity, uid, job_created_at DESC, job_id DESC''',
-                (scope, uids),
+                f'''SELECT ms.mailbox, ms.uidvalidity, ms.uid, ms.first_seen, ms.from_addr, ms.from_domain, ms.subject,
+                           ms.verdict, ms.confidence, ms.category, ms.model, ms.latency_ms,
+                           ms.decision_id, ms.decision_status, ms.decision_choice, ms.measured,
+                           ir.job_id AS inv_job_id, ir.contract_outcome AS inv_contract_outcome,
+                           ir.job_status AS inv_job_status, ir.verdict AS inv_verdict,
+                           ir.pivot_detected AS inv_pivot_detected
+                    FROM portal_mail_stream ms
+                    {inv_join}
+                    WHERE {' AND '.join(clauses)}
+                    ORDER BY ms.first_seen DESC, ms.uid DESC
+                    LIMIT %s OFFSET %s''',
+                tuple(params),
             ) or []
-            inv_map = {
-                (r['mailbox'], int(r['uidvalidity']), int(r['uid'])): {
-                    'outcome': r['contract_outcome'] or r['job_status'],
-                    'status': r['job_status'],
-                    'verdict': r['verdict'],
-                    'pivot_detected': bool(r['pivot_detected']),
-                }
-                for r in inv_rows
-            }
-            for r in page_rows:
-                key = (r['mailbox'], int(r['uidvalidity']), int(r['uid']))
-                if key in inv_map:
-                    r['investigator'] = inv_map[key]
+            has_more = len(rows) > lim
+            page_rows = []
+            for r in rows[:lim]:
+                row = dict(r)
+                inv_job_id = row.pop('inv_job_id', None)
+                inv_outcome = row.pop('inv_contract_outcome', None)
+                inv_status = row.pop('inv_job_status', None)
+                inv_verdict = row.pop('inv_verdict', None)
+                inv_pivot = row.pop('inv_pivot_detected', None)
+                if inv_job_id is not None or inv_outcome or inv_status:
+                    row['investigator'] = {
+                        'outcome': inv_outcome or inv_status,
+                        'status': inv_status,
+                        'verdict': inv_verdict,
+                        'pivot_detected': bool(inv_pivot),
+                    }
+                page_rows.append(row)
+        else:
+            clauses = ['mailbox = ANY(%s)']
+            params = [scope]
+            if verdict == 'flagged':
+                clauses.append("verdict IN ('review', 'suspicious', 'phishing')")
+            elif verdict in ('safe', 'review', 'suspicious', 'phishing'):
+                clauses.append('verdict = %s')
+                params.append(verdict)
+            if like_pat:
+                clauses.append('(from_addr ILIKE %s OR from_domain ILIKE %s OR COALESCE(subject, \'\') ILIKE %s)')
+                params.extend([like_pat, like_pat, like_pat])
+            params.extend([lim + 1, off])
+
+            rows = _safe_query(
+                cur,
+                f'''SELECT mailbox, uidvalidity, uid, first_seen, from_addr, from_domain, subject,
+                           verdict, confidence, category, model, latency_ms,
+                           decision_id, decision_status, decision_choice, measured
+                    FROM portal_mail_stream
+                    WHERE {' AND '.join(clauses)}
+                    ORDER BY first_seen DESC, uid DESC
+                    LIMIT %s OFFSET %s''',
+                tuple(params),
+            ) or []
+            has_more = len(rows) > lim
+            page_rows = [dict(r) for r in rows[:lim]]
 
         return {
             'available': True,

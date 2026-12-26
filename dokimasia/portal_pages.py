@@ -420,10 +420,11 @@ def mail_stream(data: dict, labels, selected: str, *, verdict: str = '', query: 
             inv_info = r.get('investigator')
             if isinstance(inv_info, dict) and inv_info.get('outcome'):
                 inv_badge = ' ' + _outcome_badge(inv_info['outcome'])
+            display_verdict = dp._final_verdict(r.get('verdict'), inv_info)
             items.append(
                 '<li><div class="row">'
                 f'<a href="{detail_url}" class="flex-link">'
-                f'{_verdict_badge(r.get("verdict"))}{inv_badge} <bdi>{subj}</bdi></a>'
+                f'{_verdict_badge(display_verdict)}{inv_badge} <bdi>{subj}</bdi></a>'
                 f'<span class="row-meta">{dp.label(r["mailbox"])} · {escape(i18n.t("time.ago", elapsed=dp._elapsed(age_s)))}</span>'
                 f'<div class="row-sub"><span><strong>{escape(sender)}</strong> · {escape(cat)}</span>'
                 f'<span>{escape(summary_txt)}{dec_link}</span></div>'
@@ -482,7 +483,8 @@ def mail_detail(row: dict, labels, selected: str, *, is_operator: bool = False) 
     measured = row.get('measured') if isinstance(row.get('measured'), dict) else {}
     inv = row.get('investigator') if isinstance(row.get('investigator'), dict) and row.get('investigator') else None
     fl = measured.get('floor') if measured else None
-    hero_tone = dp._verdict_severity_tone(inv.get('verdict') if inv else row.get('verdict'), fl)
+    auto_cleared = dp._is_auto_cleared(inv)
+    hero_tone = dp._verdict_severity_tone(inv.get('verdict') if inv else row.get('verdict'), None if auto_cleared else fl)
     badges = []
     if inv:
         if inv.get('verdict'):
@@ -495,14 +497,14 @@ def mail_detail(row: dict, labels, selected: str, *, is_operator: bool = False) 
         outcome_key = inv.get('contract_outcome') or inv.get('job_status') or ''
         if outcome_key:
             badges.append(_outcome_badge(outcome_key))
-        fl_lbl = dp._rule_floor_label(measured)
+        fl_lbl = dp._rule_floor_label(measured, cleared=auto_cleared)
         if fl_lbl:
             badges.append(dp._badge(fl_lbl, 'info'))
         if inv.get('pivot_detected'):
             badges.append(dp._badge(i18n.t('portal.investigated.chip.pivot'), 'risk'))
         if inv.get('solicitation_verified'):
             badges.append(dp._badge(i18n.t('portal.investigated.chip.solicitation'), 'ok'))
-        if inv.get('hold_alert'):
+        if inv.get('hold_alert') and not auto_cleared:
             badges.append(dp._badge(i18n.t('portal.investigated.chip.held'), 'info'))
     else:
         v_key = str(row.get('verdict') or '').strip().lower()
@@ -529,10 +531,13 @@ def mail_detail(row: dict, labels, selected: str, *, is_operator: bool = False) 
                     seen_triggers.add(loc_r)
                     hold_triggers.append(loc_r)
     hold_html, hold_ai_cleared = dp._held_reason_callout(inv, hold_triggers, mv=row.get('verdict'), lang=lang)
+    triggers_cleared = bool(hold_triggers) and not hold_html and (
+        auto_cleared or (not inv and hero_tone == 'ok')
+    )
 
     hero_bullets = []
     seen_bullets = set()
-    if not hold_html:
+    if not hold_html and not triggers_cleared:
         for item in hold_triggers:
             if item and item not in seen_bullets:
                 seen_bullets.add(item)
@@ -545,8 +550,9 @@ def mail_detail(row: dict, labels, selected: str, *, is_operator: bool = False) 
                 hero_bullets.append(loc_r)
     reasons_html = ''
     if hero_bullets:
+        heading_key = 'decisions.why_cleared_heading' if (auto_cleared or (not inv and hero_tone == 'ok')) else 'decisions.why_review_heading'
         reasons_html = (
-            f'<div class="hero-reasons"><h2>{escape(i18n.t("decisions.why_review_heading"))}</h2>'
+            f'<div class="hero-reasons"><h2>{escape(i18n.t(heading_key))}</h2>'
             f'<ul>{"".join(f"<li>{escape(b)}</li>" for b in hero_bullets)}</ul></div>'
         )
     asks_html = dp._asks_pills(measured, lang)
@@ -569,7 +575,11 @@ def mail_detail(row: dict, labels, selected: str, *, is_operator: bool = False) 
     # 4. Collapsible Audit Drawers (AI Investigator, Sender Profile, Technical Details)
     analysis = row.get('analysis')
     drawers = [diagnostics_pages.timeline(analysis, show_status=is_operator)]
-    inv_drawer = dp._investigator_drawer_html(inv, lang=lang)
+    inv_drawer = dp._investigator_drawer_html(
+        inv,
+        lang=lang,
+        cleared_triggers=hold_triggers if (inv and triggers_cleared) else None,
+    )
     if inv_drawer:
         drawers.append(inv_drawer)
 
@@ -663,12 +673,29 @@ def mail_detail(row: dict, labels, selected: str, *, is_operator: bool = False) 
         f'<div class="audit-body"><dl class="measured-list">{"".join(sender_bits)}</dl></div></details>'
     )
 
+    final_verdict = dp._final_verdict(row.get('verdict'), inv)
+    final_conf = (
+        i18n.t('portal.detail.confidence', pct=int(round(float(inv['confidence']) * 100)))
+        if (auto_cleared and inv and inv.get('confidence') is not None) else conf
+    )
+    verdict_cell = f'{_verdict_badge(final_verdict)}{escape(final_conf)}'
+    if auto_cleared and row.get('verdict') and str(final_verdict or '').strip().lower() != str(row.get('verdict') or '').strip().lower():
+        p1_meta = i18n.lookup('VERDICT_META', str(row['verdict']).strip().lower())
+        fin_meta = i18n.lookup('VERDICT_META', str(final_verdict).strip().lower())
+        p1_lbl = p1_meta[0] if p1_meta is not None else str(row['verdict'])
+        fin_lbl = fin_meta[0] if fin_meta is not None else str(final_verdict)
+        verdict_cell += ' <span class="chip">' + escape(i18n.t('portal.investigated.phase1_arrow', p1=p1_lbl, final=fin_lbl)) + '</span>'
     tech_rows = [
         f'<dt>{escape(i18n.t("portal.detail.domain"))}</dt><dd>{escape(row.get("from_domain") or "-")}</dd>',
-        f'<dt>{escape(i18n.t("portal.detail.verdict"))}</dt><dd>{_verdict_badge(row.get("verdict"))}{escape(conf)}</dd>',
+        f'<dt>{escape(i18n.t("portal.detail.verdict"))}</dt><dd>{verdict_cell}</dd>',
         f'<dt>{escape(i18n.t("portal.detail.category_model"))}</dt><dd>{escape(str(row.get("category") or "-"))} · '
         f'<code>{escape(str(row.get("model") or "-"))}</code>{escape(lat)}</dd>',
     ]
+    if not inv and triggers_cleared and hold_triggers:
+        tech_rows.append(
+            f'<dt>{escape(i18n.t("decisions.cleared_initial_trigger"))}</dt>'
+            f'<dd>{escape("; ".join(hold_triggers[:6]))}</dd>'
+        )
     gate = measured.get('investigator_gate')
     if isinstance(gate, dict) and gate.get('investigate'):
         g_badge = (
@@ -1913,7 +1940,10 @@ def _investigator_chips(inv: dict) -> str:
     if inv.get('solicitation_verified'):
         chips.append(dp._badge(i18n.t('portal.investigated.chip.solicitation'), 'ok'))
     if inv.get('hold_alert'):
-        chips.append(dp._badge(i18n.t('portal.investigated.chip.held'), 'info'))
+        if dp._is_auto_cleared(inv):
+            chips.append(dp._badge(i18n.t('portal.investigated.chip.held_released'), 'ok'))
+        else:
+            chips.append(dp._badge(i18n.t('portal.investigated.chip.held'), 'info'))
     for reason in (inv.get('gate_reasons') or ())[:4]:
         chips.append(f'<span class="chip">{escape(str(reason))}</span>')
     return ' '.join(chips)
