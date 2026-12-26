@@ -229,7 +229,7 @@ details.audit-drawer>summary{display:flex;align-items:center;justify-content:spa
 details.audit-drawer>summary::-webkit-details-marker{display:none}
 details.audit-drawer>summary::after{content:"▸";color:var(--muted);font-size:.85rem;transition:transform .15s ease}
 details.audit-drawer[open]>summary::after{transform:rotate(90deg)}
-.audit-body{padding:.75rem 1rem .95rem;border-top:1px solid var(--border);font-size:.9rem;display:flex;flex-direction:column;gap:.65rem;content-visibility:auto;contain-intrinsic-size:auto 160px}
+.audit-body{padding:.75rem 1rem .95rem;border-top:1px solid var(--border);font-size:.9rem;display:flex;flex-direction:column;gap:.65rem}
 .audit-body p,.audit-body ul{margin:0}
 .audit-body ul{padding-left:1.25rem;display:flex;flex-direction:column;gap:.3rem}
 .rel-empty{background:var(--surface-2);border:1px solid var(--border);border-radius:.55rem;padding:.7rem .85rem;display:flex;flex-direction:column;gap:.25rem}
@@ -1859,6 +1859,31 @@ def _relation_context(claims, *, as_drawer=False):
     )
 
 
+AUTO_CLEAR_OUTCOMES = frozenset(('soft_clear', 'iban_verified_clear', 'iban_observed_clear'))
+
+
+def _is_auto_cleared(inv):
+    if not isinstance(inv, dict):
+        return False
+    outcome = str(inv.get('contract_outcome') or inv.get('outcome') or '').strip().lower()
+    return outcome in AUTO_CLEAR_OUTCOMES
+
+
+def _is_inline_lowered(evidence, verdict=None):
+    if not isinstance(evidence, dict):
+        return False
+    fl = str(evidence.get('floor') or '').strip().lower()
+    first_fl = str(evidence.get('first_floor') or '').strip().lower()
+    v_ok = verdict is None or str(verdict or '').strip().lower() == 'safe'
+    return v_ok and fl == 'safe' and bool(first_fl) and first_fl != 'safe'
+
+
+def _final_verdict(row_verdict, inv):
+    if _is_auto_cleared(inv) and inv.get('verdict'):
+        return inv.get('verdict')
+    return row_verdict
+
+
 def _verdict_severity_tone(verdict, floor=None):
     rank = {'safe': 0, 'review': 1, 'suspicious': 2, 'phishing': 3}
     v = str(verdict or '').strip().lower()
@@ -1873,7 +1898,7 @@ def _verdict_severity_tone(verdict, floor=None):
     return 'info'
 
 
-def _rule_floor_label(evidence):
+def _rule_floor_label(evidence, *, cleared=False):
     if not isinstance(evidence, dict):
         return ''
     fl = evidence.get('floor')
@@ -1883,6 +1908,8 @@ def _rule_floor_label(evidence):
     first_fl = evidence.get('first_floor')
     if first_fl and first_fl != fl:
         return i18n.t('portal.measured.rule_floor_transition', first_fl=first_fl, fl=fl)
+    if cleared and str(fl).strip().lower() != 'safe':
+        return i18n.t('portal.measured.rule_floor_transition', first_fl=fl, fl='safe')
     return i18n.t('portal.measured.rule_floor', fl=fl)
 
 
@@ -1966,7 +1993,7 @@ def _held_reason_callout(inv, triggers, *, mv=None, lang='en'):
     return html, ai_cleared
 
 
-def _investigator_drawer_html(inv, *, local=None, local_verdict=None, report=None, advice=None, lang='en'):
+def _investigator_drawer_html(inv, *, local=None, local_verdict=None, report=None, advice=None, lang='en', cleared_triggers=None):
     from . import i18n, portal_pages as _portal_pages
     from .i18n.localize import localize_research_text
     parts = []
@@ -1979,6 +2006,12 @@ def _investigator_drawer_html(inv, *, local=None, local_verdict=None, report=Non
                     if inv.get('confidence') is not None else '')
             meta_bits.append(_portal_pages._verdict_badge(inv.get('verdict')) + escape(conf))
         parts.append('<p>' + ' · '.join(meta_bits) + '</p>')
+        cleaned_triggers = [str(t).strip() for t in (cleared_triggers or ()) if str(t).strip()]
+        if cleaned_triggers:
+            parts.append(
+                f'<p class="muted"><strong>{escape(i18n.t("decisions.cleared_initial_trigger", lang=lang))}</strong> '
+                f'{escape("; ".join(cleaned_triggers[:6]))}</p>'
+            )
         reasoning = [localize_research_text(str(r).strip(), lang) for r in (inv.get('reasoning') or ()) if str(r).strip()]
         if reasoning:
             parts.append(
@@ -1994,6 +2027,13 @@ def _investigator_drawer_html(inv, *, local=None, local_verdict=None, report=Non
         if exec_meta or gate_chips:
             tail = f' · {gate_chips}' if gate_chips else ''
             parts.append(f'<p class="muted"><strong>{escape(i18n.t("portal.detail.investigator_meta"))}:</strong> {exec_meta}{tail}</p>')
+    else:
+        cleaned_triggers = [str(t).strip() for t in (cleared_triggers or ()) if str(t).strip()]
+        if cleaned_triggers:
+            parts.append(
+                f'<p class="muted"><strong>{escape(i18n.t("decisions.cleared_initial_trigger", lang=lang))}</strong> '
+                f'{escape("; ".join(cleaned_triggers[:6]))}</p>'
+            )
     if local:
         verdict_txt = (i18n.lookup('FLAG_VERDICTS', local_verdict, '') if local_verdict else '')
         v_tail = f' ({verdict_txt})' if verdict_txt else ''
@@ -2063,7 +2103,8 @@ def _render_decision_sections(d, *, is_receipt=False):
     # Unified Verdict & Assessment Hero Card
     mv = d.get('model_verdict') or (evidence.get('model_verdict') if evidence else None)
     fl = evidence.get('floor') if evidence else None
-    hero_tone = _verdict_severity_tone(inv.get('verdict') if inv else mv, fl)
+    auto_cleared = _is_auto_cleared(inv)
+    hero_tone = _verdict_severity_tone(inv.get('verdict') if inv else mv, None if auto_cleared else fl)
 
     badges = []
     if inv:
@@ -2077,14 +2118,14 @@ def _render_decision_sections(d, *, is_receipt=False):
         outcome_key = inv.get('contract_outcome') or inv.get('job_status') or ''
         if outcome_key:
             badges.append(_portal_pages._outcome_badge(outcome_key))
-        fl_lbl = _rule_floor_label(evidence)
+        fl_lbl = _rule_floor_label(evidence, cleared=auto_cleared)
         if fl_lbl:
             badges.append(_badge(fl_lbl, 'info'))
         if inv.get('pivot_detected'):
             badges.append(_badge(i18n.t('portal.investigated.chip.pivot'), 'risk'))
         if inv.get('solicitation_verified'):
             badges.append(_badge(i18n.t('portal.investigated.chip.solicitation'), 'ok'))
-        if inv.get('hold_alert'):
+        if inv.get('hold_alert') and not auto_cleared:
             badges.append(_badge(i18n.t('portal.investigated.chip.held'), 'info'))
     else:
         if mv or fl:
@@ -2118,11 +2159,15 @@ def _render_decision_sections(d, *, is_receipt=False):
     # Prominent hold-reason callout when kept for human review (especially when AI cleared it)
     hold_triggers = list(dict.fromkeys([*raises, *loc_hard]))
     hold_html, hold_ai_cleared = _held_reason_callout(inv, hold_triggers, mv=mv, lang=lang)
+    triggers_cleared = bool(hold_triggers) and not hold_html and (
+        auto_cleared or (not inv and hero_tone == 'ok')
+    )
 
-    # Key reasons in Hero Card: skip redundant triggers/AI-safe prose when hold callout already explains why
+    # Key reasons in Hero Card: skip redundant triggers/AI-safe prose when hold callout already explains why,
+    # and skip stale Phase 1 triggers when the final result is cleared/safe.
     hero_bullets = []
     seen_bullets = set()
-    if not hold_html:
+    if not hold_html and not triggers_cleared:
         for item in hold_triggers:
             if item and item not in seen_bullets:
                 seen_bullets.add(item)
@@ -2139,12 +2184,17 @@ def _render_decision_sections(d, *, is_receipt=False):
             if loc_r and loc_r not in seen_bullets and len(hero_bullets) < 6:
                 seen_bullets.add(loc_r)
                 hero_bullets.append(loc_r)
-    if not hero_bullets and not hold_html and loc_extra:
+    if not hero_bullets and not hold_html and not triggers_cleared and loc_extra:
         hero_bullets.extend(loc_extra[:4])
 
     reasons_html = ''
     if hero_bullets:
-        heading_txt = i18n.t('explain.raise_title') if (raises and not hold_html) else i18n.t('decisions.why_review_heading')
+        if auto_cleared:
+            heading_txt = i18n.t('decisions.why_cleared_heading')
+        elif raises and not hold_html:
+            heading_txt = i18n.t('explain.raise_title')
+        else:
+            heading_txt = i18n.t('decisions.why_review_heading')
         reasons_html = (
             f'<div class="hero-reasons"><h2>{escape(heading_txt)}</h2>'
             f'<ul>{"".join(f"<li>{escape(b)}</li>" for b in hero_bullets)}</ul></div>'
@@ -2174,6 +2224,7 @@ def _render_decision_sections(d, *, is_receipt=False):
         report=report,
         advice=advice,
         lang=lang,
+        cleared_triggers=hold_triggers if triggers_cleared else None,
     )
     if inv_drawer:
         drawers.append(inv_drawer)
