@@ -6,6 +6,33 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Sta
 
 ---
 
+## [2026.12.23] — Blinded Two-Round Investigation, Full-Body Coverage & Grounded Context
+
+[Release notes](docs/releases/v2026.12.23.md) · [Upgrade guide](docs/updating.md)
+
+Standard in-place upgrade from `v2026.12.20` through `v2026.12.22` (Docker Compose >= 2.24.0; no new SQL migrations or Compose schema changes). Includes 5 pull requests (linked in the release notes).
+
+### Two-Round Architecture & Prompt Calibration
+
+- **Blinded independent Round-1 to Round-2 handoff:** Added `dokimasia/round_handoff.py` separating delivery binding, an allowlisted `IndependentModelView` (deterministic facts, pre-model observations, and permitted message content — completely excluding Round-1 AI verdict, confidence, reasons, and model-derived labels), Python-only adjudication inputs, and transient private evidence. Stage 2 now judges messages independently without anchoring bias while Python enforces all authoritative Round-1 floors, asks, and vetoes.
+- **Aligned multilingual prompts & grounded evidence boundaries:** Aligned English, Dutch, and German Stage-1 prompts to extract category, org fit, asks, payment kind, and bill evidence before verdict and confidence with explicit confidence-band calibration guidance. Stage-2 prompts now request independent `asks_for`, `pivot_detected`, and `iban_context_logical` findings; unresolved material sensitive asks missed in Stage 1 block silent clearance (`unresolved_sensitive_ask`), empty baselines no longer count as positive grounding, and one bounded evidence-reminder turn is offered when a first-turn `safe` answer lacks tool grounding.
+
+### Full-Body Coverage & Inspection Safety
+
+- **Expanded configurable body budgets (`24,000` / `48,000` chars) & `read_message_segment`:** Raised defaults to `24,000` characters for `[llm].max_body_chars` and `48,000` characters for `[investigator_llm].max_body_chars` against a `131,072`-character deterministic scan ceiling. Messages exceeding the Stage-1 limit are explicitly flagged `body_truncated_phase1` (`inspection_incomplete`) and routed to Stage 2, where the new read-only `read_message_segment` tool fetches remaining body ranges; clearance requires full contiguous `[0, total_chars)` coverage and never resolves deterministic truncation.
+- **Fail-closed review lifecycle & authenticated bulk-header suppression:** Preserved `body_truncated_phase1` through hold-alert expiry and fallback paths, and restricted bulk-header suppression (`List-Unsubscribe` / `Precedence: bulk`) to messages with verified `SPF=pass`, `DKIM=pass`, or `DMARC=pass`.
+
+### Grounded Context, Contextual Signals & Website IBAN Proof
+
+- **Enriched pre-delivery PostgreSQL & IMAP context:** Expanded Stage-2 `get_baselines_and_payments` with trusted pre-delivery receipt cutoffs (`prior_mail_summary`, `ledger_bills` with opaque IBAN handles, live `payment_anchors` supporting verified vendor IBAN rotation while keeping revocations authoritative, display-name collisions, review feedback, reputation, and trusted link/sister domains) strictly behind authorized read-only tools under the anti-exfiltration taint latch. Upgraded `Sent` solicitation lookup to `OR TO/CC` with automatic fallback, exact recipient checks, and UTF-8/NFKD search fallback (`inconclusive=true` on folded misses).
+- **Round-1 contextual sensors & bounded sender posture:** Added contextual `cross_domain_reply_to` and `cold_attachment_open_limited` investigation triggers, propagated verified attachment-only public link hosts to Stage-2 passive intel, and added cache-first + bounded (`<=2s`) selective live RDAP/DNS sender domain posture on cold custom domains (strictly main-thread DB cache/quota, never spending CT quota in Round 1, preserving distinct `rdap_young` vs `ct_young` enforcement).
+- **Complete 7-path canonical website IBAN proof ordering:** Reordered official-site canonical IBAN fetches to `/contact`, `/betalen`, `/factuur`, `/impressum`, `/`, `/over-ons`, `/about` with `MAX_CANONICAL_FETCHES = 7` and `MAX_SEARCH_CANDIDATES = 3` under the existing 25/day budget so zero working proof paths are displaced.
+
+### Performance & Reliability
+
+- **Scoped per-delivery parse caching:** Cached `dsn_report_info`, 2-level `body_analysis`, `extract_links`, and `extract_ordered_content_links` inside `features.message_decoding()` with defensive copies and exact soft-limit replay, cutting synthetic intake parse/analysis latency by `42.6%` at p50 (`94.89 ms → 54.42 ms`) and `54.1%` at p95 (`141.83 ms → 65.05 ms`) at a `69.9%` cache hit rate with bit-for-bit identical outputs.
+- **Dead inline AI cleanup & offline evaluations:** Removed provably unreachable retired inline second-opinion AI branches in `main.py` while preserving inline `flag_investigation` RDAP young-domain escalation and fallback evidence, and added offline-only evaluation suites for pending owner-approval proposals (`A2`, `A4`, `A6`, `A7`) with safe defaults retained in live runtime.
+
 ## [2026.12.22] — Newsletter Link Safety, Custom Pack Mounts & Auto-Cleared Portal UX
 
 [Release notes](docs/releases/v2026.12.22.md) · [Upgrade guide](docs/updating.md)

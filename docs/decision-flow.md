@@ -59,9 +59,9 @@ flowchart TD
     AttCov -->|"ok or unsupported in benign bucket (signature, image, audio_video, text, other)"| AttClean["Non-blocking for payment/lowering checks"]
     AttCov -->|"unsupported in blocking bucket (archive, office, message, risky) or missing mime_bucket or error/timeout/limit/encrypted/disabled"| AttGap["Blocking coverage gap (payment_attachment_unreadable / incomplete)"]
 
-    AttClean --> Rules["Deterministic rule_signals (incl. lowerable foreign_brand_dkim_fail, url_userinfo, url_ip_host, mixed_script_display + homoglyph folding, img-alt link_summary, dual-use local_part_role) + Volume + Public Intel + Drift + Flood"]
+    AttClean --> Rules["Deterministic rule_signals (incl. lowerable foreign_brand_dkim_fail, url_userinfo, url_ip_host, mixed_script_display + homoglyph folding, img-alt link_summary, dual-use local_part_role, cross_domain_reply_to, authenticated-only bulk-header suppression) + Cache-first/bounded RDAP+DNS Sender Posture + Volume + Public Intel + Drift + Flood"]
     AttGap --> Rules
-    Rules --> FastLLM["Stage 1 Fast AI Triage ([llm]) -> verdict, confidence, asks_for, bill, payment_kind"]
+    Rules --> FastLLM["Stage 1 Fast AI Triage ([llm], default 24,000-char body budget; >limit sets body_truncated_phase1) -> category, org fit, asks_for, bill, payment_kind, verdict, confidence"]
     FastLLM --> PostModel["Optional post_model recheck (provider collision, thread pivot, novel sensitive ask)"]
     PostModel --> Feedback["Review feedback match + benign shape relaxation"]
 
@@ -78,7 +78,7 @@ flowchart TD
     LocalLow -->|"No proof"| DoubtGate["evaluate_doubt_gate"]
     Lowered --> DoubtGate
 
-    DoubtGate --> GateList["Checks: high_risk (level>=2 or hard) | phase1_review | low_confidence_safe | ask_non_mature (suppresses payment if routine_payment at level 0) | first_sensitive_ask / sparse_mature_ask | thread pivots | style/infra/composite drift | mailbox_ask_surprise (suppresses payment-only if routine_payment at level 0) | buried_alert | saas_novelty | payment_anchor_changed | unanchored_or_changed_iban | identity_impersonation"]
+    DoubtGate --> GateList["Checks: high_risk (level>=2 or hard) | phase1_review | body_truncated_phase1 / inspection_incomplete | low_confidence_safe | ask_non_mature (suppresses payment if routine_payment at level 0) | first_sensitive_ask / sparse_mature_ask | cold_attachment_open_limited | cross_domain_reply_to | thread pivots | style/infra/composite drift | mailbox_ask_surprise (suppresses payment-only if routine_payment at level 0) | buried_alert | saas_novelty | payment_anchor_changed | unanchored_or_changed_iban | identity_impersonation"]
 ```
 
 ### Attachment coverage buckets (`dokimasia/attachment_channel.py`)
@@ -97,23 +97,23 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    Job["Claimed investigator_job (refetch raw message via read-only IMAP)"] --> Prompt["Build prompt: expose verify_sender_website_iban and payment.unverified_ibans ONLY when auth.dmarc == pass"]
-    Prompt --> Loop["Bounded multi-step LLM loop (up to max_steps / wall_clock_s, 10 read-only tools)"]
-    Loop --> Val{"Valid verdict + confidence?"}
+    Job["Claimed investigator_job (refetch raw message via read-only IMAP; verify delivery digest + snapshot)"] --> Prompt["Build blinded IndependentModelView (round_handoff): deterministic facts, pre-model observations & 48,000-char body WITHOUT Round-1 AI verdict/reasons; expose verify_sender_website_iban ONLY when auth.dmarc == pass"]
+    Prompt --> Loop["Bounded multi-step LLM loop (up to max_steps / wall_clock_s, 11 read-only tools incl. read_message_segment, pre-delivery PG baselines, Sent OR TO/CC search, 7-path canonical IBAN proof)"]
+    Loop --> Val{"Valid independent verdict, asks_for & confidence?"}
 
     Val -->|"Error / malformed / timeout"| ErrKeep["keep_human (or fallback_alert if hold_alert=true)"]
     Val -->|"Higher risk and conf >= 0.75"| Upgrade["upgrade (level 1/2/3; quarantine move only if independently supported, incl. url_userinfo deceptive_link)"]
     Val -->|"verdict != safe or conf < 0.85"| LowKeep["keep_human (low_confidence)"]
-    Val -->|"safe and conf >= 0.85"| HardGuards{"Hard Lowering Guards?"}
+    Val -->|"safe and conf >= 0.85"| HardGuards{"Hard Lowering Guards (Python retains authoritative Round-1 floors/vetoes)?"}
 
-    HardGuards -->|"pivot_detected, inspection_incomplete (unless payment_link_text_clipped reconstructed), elevated_phase1_level (non-model-only), hard_signal_floor, rdap_young, ct_young_with_ask, public_intel_match, learned_spam_floor, payment_anchor_changed"| GuardKeep["keep_human (non-overridable)"]
+    HardGuards -->|"pivot_detected, unresolved_sensitive_ask, inspection_incomplete (unless body_truncated_phase1 achieved full contiguous [0, total_chars) coverage or payment_link_text_clipped reconstructed), elevated_phase1_level (non-model-only), hard_signal_floor, rdap_young, ct_young_with_ask, public_intel_match, learned_spam_floor, payment_anchor_changed (incl. live PG revocation)"| GuardKeep["keep_human (non-overridable)"]
     HardGuards -->|"Clear"| Compound["Compute shared_compound_vetoes (dmarc_failed, dkim_failed_unaligned, reply_redirect_sensitive_ask, off_channel_sensitive_ask, external_payment_link, brand_mismatch_risk)"]
 
     Compound --> Identity{"impersonation or lookalike signal?"}
     Identity -->|"Yes and blockers present"| ImpKeep["keep_human (impersonation_guard_blocked)"]
     Identity -->|"No (or clean)"| IbanBranch{"iban_needs_verification?"}
 
-    IbanBranch -->|"Yes (early-return branch)"| WebProof{"Valid website IBAN proof (dmarc=pass, HTTPS own domain) and no blockers?"}
+    IbanBranch -->|"Yes (early-return branch)"| WebProof{"Valid website IBAN proof (dmarc=pass, HTTPS own domain, 7-path canonical order) and no blockers?"}
     WebProof -->|"Yes"| WebClear["iban_verified_clear (level 0) + website receipt"]
     WebProof -->|"No"| CtxCheck{"iban_context_ok? (iban_context_logical, strict DKIM+DMARC pass or local, no veto/changed/revoked/truncated/blocking att, sole valid unquoted IBAN, positive corroboration, tool_grounded)"}
     CtxCheck -->|"Yes"| CtxClear["iban_verified_clear (level 0) + save observed anchor + observed receipt"]
@@ -131,7 +131,7 @@ flowchart TD
     WrapCheck -->|"No"| NoDetKeep["keep_human"]
     WrapCheck -->|"Yes"| C3{"Contract 3: ai_lowering_allowed (payment_auth_satisfied accepts aligned DKIM + dmarc != fail ONLY on verified anchor match)?"}
     C3 -->|"Yes"| SoftClear
-    C3 -->|"No"| C4{"Contract 4: grounded_ai_clear (no Tier-1/compound veto and tool_grounded)?"}
+    C3 -->|"No"| C4{"Contract 4: grounded_ai_clear (no Tier-1/compound veto and non-empty tool_grounded)?"}
     C4 -->|"Yes"| SoftClear
     C4 -->|"No"| FinalKeep["keep_human (no_deterministic_lowering_contract)"]
 ```

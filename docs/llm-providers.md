@@ -11,7 +11,7 @@ Configure both tiers in `config/mailboxes/<label>.toml`:
 | Workload | Config / Env | Traffic Share | Ideal Model Class |
 |---|---|---|---|
 | **Fast Intake Triage** | `[llm]` | ~100% of non-skipped mail | Fast, low-cost non-reasoning chat model (`< 2s`, strict JSON, reliable `en`/`nl`/`de`) |
-| **Deep Investigation** | `[investigator_llm]` *(unset fields inherit `[llm]`)* | ~5–15% uncertain / pivot slice | Reasoning or frontier model (up to 8–10 steps across **10 read-only tools**) |
+| **Deep Investigation** | `[investigator_llm]` *(unset fields inherit `[llm]`)* | ~5–15% uncertain / pivot slice | Reasoning or frontier model (up to 8–10 steps across **11 read-only tools**) |
 | **Semantic Tactic Memory** *(optional)* | `DOKIMASIA_RELATION_LIVE_KEY` / `DEEPINFRA_API_KEY` | Cold/flagged/drifting mail | `BAAI/bge-m3` embeddings (`1024`-d, 1.5s fail-open) |
 | **Batch Intent Labeling** *(optional, `ops`)* | `DOKIMASIA_RELATION_LABEL_*` | Unmatched headers only (4/hr, 48/day) | Fast JSON model (default: `deepseek-v4-flash`) |
 
@@ -62,7 +62,7 @@ base_url = "https://ollama.com/v1"
 model = "deepseek-v4.1-flash"
 key_env = "OLLAMA_API_KEY"
 timeout = 45
-max_body_chars = 6000
+max_body_chars = 24000                 # default; lower for tighter context/token budgets
 max_tokens = 0                         # safe if "low" emits thinking tokens (or 2000 with "none")
 reasoning_effort = "low"               # set "none" or "low" explicitly on hybrid models
 temperature = 0.0
@@ -71,6 +71,7 @@ temperature = 0.0
 # Inherits base_url / key_env from [llm] unless overridden
 model = "glm-5.4"                      # or e.g. "openai/gpt-6.1-sol" via OpenRouter
 timeout = 180
+max_body_chars = 48000                 # default Stage-2 budget; tails fetched via read_message_segment
 max_tokens = 0                         # prevent thinking tokens from truncating JSON
 reasoning_effort = "high"              # "low" | "medium" | "high"
 temperature = "omit"                   # omit for reasoning endpoints that reject temperature
@@ -86,13 +87,14 @@ base_url = "https://api.openai.com/v1"
 model = "gpt-4o-mini"
 key_env = "OPENAI_API_KEY"
 timeout = 45
-max_body_chars = 6000
+max_body_chars = 24000
 max_tokens = 2000
 temperature = 0.0
 
 [investigator_llm]
 model = "o4-mini"
 timeout = 180
+max_body_chars = 48000
 max_tokens = 0
 reasoning_effort = "medium"
 temperature = "omit"
@@ -108,13 +110,14 @@ base_url = "http://192.168.1.50:11434/v1"   # routable LAN IP or Compose service
 model = "qwen3:14b"
 key_env = "OLLAMA_API_KEY"                  # set OLLAMA_API_KEY=ollama in .env
 timeout = 90
-max_body_chars = 6000
+max_body_chars = 24000                      # or lower (e.g. 8000–12000) for small-context local models
 max_tokens = 2000
 temperature = 0.0
 
 # [investigator_llm]
 # model = "qwen3:32b"
 # timeout = 180
+# max_body_chars = 48000
 # max_tokens = 0
 # max_steps = 6
 # wall_clock_s = 300.0
@@ -122,13 +125,14 @@ temperature = 0.0
 
 ---
 
-## 5. Tuning Tips & Common Pitfalls
+## 5. Tuning Tips & Body Size Limits
 
-1. **Keep `[llm]` fast and non-reasoning:** Hybrid models like `deepseek-v4.1-flash-1214` default to `high` thinking if `reasoning_effort` is omitted — set `reasoning_effort = "none"` or `"low"` explicitly in `[llm]`.
-2. **Use `max_tokens = 0` and `temperature = "omit"` in `[investigator_llm]`:** Hidden thinking tokens count toward `max_tokens` and can truncate JSON (`finish_reason = "length"`). Start `reasoning_effort` at `"medium"` or `"high"` (`"max"`/`"xhigh"` can time out or fail on some proxies).
-3. **Cross-family diversity & low hallucination matter most:** The Investigator runs a sequential one-JSON-object-per-turn loop and can clear soft warnings in the portal — pick low-hallucination models over pure coding-benchmark rank.
-4. **Prompt caching & local sizing:** Providers with prefix caching cut input cost significantly. For local models, **8B–14B (Q4_K_M+)** is the practical floor for `[llm]` (especially for `nl`/`de` accuracy), and **24B–32B+** for `[investigator_llm]`. Test new models in `mode = "dark"` for 24–48 hours first.
-5. **Why not classification-only models?** They cannot output structured explanations, claimed orgs, or parsed invoice fields, nor drive multi-step tool calls.
+1. **Body size limits (`max_body_chars`) and over-limit behavior:** By default, Stage 1 reads up to **`24,000` characters** (`[llm].max_body_chars`) and Stage 2 reads up to **`48,000` characters** (`[investigator_llm].max_body_chars`, defaulting to `max(48000, [llm].max_body_chars)` when unset) against a `131,072`-character deterministic body scan ceiling. You can lower either limit for smaller local models or tighter token budgets (minimum `256`). Whenever a message exceeds `[llm].max_body_chars`, Dokimasia never silently truncates and clears it: Stage 1 records `body_truncated_phase1` (`inspection_incomplete`) and routes the message to Stage 2, where the Investigator can inspect remaining body ranges via `read_message_segment`. Clearance is permitted only after contiguous `[0, total_chars)` coverage is confirmed; if any tail remains unread or exceeds the deterministic scan ceiling, the message stays fail-closed for human review.
+2. **Keep `[llm]` fast and non-reasoning:** Hybrid models like `deepseek-v4.1-flash-1214` default to `high` thinking if `reasoning_effort` is omitted — set `reasoning_effort = "none"` or `"low"` explicitly in `[llm]`.
+3. **Use `max_tokens = 0` and `temperature = "omit"` in `[investigator_llm]`:** Hidden thinking tokens count toward `max_tokens` and can truncate JSON (`finish_reason = "length"`). Start `reasoning_effort` at `"medium"` or `"high"` (`"max"`/`"xhigh"` can time out or fail on some proxies).
+4. **Cross-family diversity & low hallucination matter most:** The Investigator runs a sequential one-JSON-object-per-turn loop and can clear soft warnings in the portal — pick low-hallucination models over pure coding-benchmark rank.
+5. **Prompt caching & local sizing:** Providers with prefix caching cut input cost significantly. For local models, **8B–14B (Q4_K_M+)** is the practical floor for `[llm]` (especially for `nl`/`de` accuracy), and **24B–32B+** for `[investigator_llm]`. Test new models in `mode = "dark"` for 24–48 hours first.
+6. **Why not classification-only models?** They cannot output structured explanations, claimed orgs, or parsed invoice fields, nor drive multi-step tool calls.
 
 ---
 
