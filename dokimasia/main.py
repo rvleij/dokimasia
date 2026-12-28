@@ -24,7 +24,7 @@ from . import decision_trace as trace, intake_trace
 from . import fp_domains
 from . import instance as _instance
 from . import investigator as investigator_mod
-from . import investigation_evidence, investigator_worker
+from . import investigation_evidence, investigator_worker, round_handoff
 from . import signals as sigmod
 from .config import (
     Config, KNOWN_QUARANTINE_FOLDERS, effective_investigator_llm, load_config, share_pdf_text_enabled,
@@ -842,6 +842,12 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                     'extractor_unavailable', 'invalid_request'}:
             inspection.add('inspection_attachment')
     telemetry.checkpoint()
+    pre_model = round_handoff.capture_pre_model_snapshot(
+        facts=facts,
+        signals=sig,
+        thread_pivot=thread_pivot,
+        msg=msg,
+    )
     with telemetry.span("llm") as step:
         try:
             verdict = classify.call(cfg.llm, prompt, api_key)
@@ -1777,6 +1783,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                     max_links=cfg.limits.max_links,
                     mailbox_profile=getattr(cfg, "mailbox_profile", None),
                     required_investigation=bool(inv_gate.get('required_investigation')),
+                    pre_model=pre_model,
                 )
                 inv_payload['raw_sha256'] = raw_sha256
                 if inspection - {'inspection_disabled'}:
@@ -2362,6 +2369,7 @@ def _enqueue_human_investigation(
     ocr_has_text=False,
     max_links: int | None = None,
     mailbox_profile=None,
+    pre_model=None,
 ):
     payload = investigator_worker.build_job_payload(
         facts=facts, auth=auth, signals=signals_dict, verdict=verdict,
@@ -2375,6 +2383,7 @@ def _enqueue_human_investigation(
         source_folder=source_folder,
         max_links=max_links,
         mailbox_profile=mailbox_profile,
+        pre_model=pre_model,
     )
     return investigator_worker.enqueue_job(
         store,

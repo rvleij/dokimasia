@@ -315,7 +315,37 @@ class StructuredToolGroundingTests(unittest.TestCase):
         self.assertEqual(res["outcome"], "keep_human")
 
     def test_baselines_lookup_or_real_passive_intel_grounds_legitimate_cold_mail(self):
-        belt = self._make_belt()
+        # Wave 2C: an all-empty baseline result must classify as 'empty' and cannot grant free grounding.
+        empty_belt = self._make_belt()
+        empty_belt.call("get_baselines_and_payments", {})
+        self.assertEqual(empty_belt.evidence["tool_outcomes"][-1]["status"], "empty")
+        res_empty = investigator.verify_evidence_contract(
+            phase1_level=1,
+            phase1_verdict="review",
+            signals={"auth": {}, "floor": "review", "facts": {"from_domain": "partner.example"}},
+            verdict_obj=classify.Verdict(asks_for={"personal_data": True}),
+            payment={},
+            inv_result={"verdict": "safe", "confidence": 0.95},
+            tool_evidence=empty_belt.evidence,
+        )
+        self.assertEqual(res_empty["outcome"], "keep_human")
+
+        # Real observed baseline data (e.g. measured relation history) classifies as 'observed' and grounds clearance.
+        belt = investigator.ToolBelt(
+            store=None,
+            box=None,
+            mailbox="user@home.example",
+            message_context={
+                "facts": {
+                    "from_addr": "alice@partner.example",
+                    "from_domain": "partner.example",
+                    "registrable_domain": "partner.example",
+                },
+                "auth": AUTH,
+                "relation": {"kind": "correspondent", "in_n": 3, "out_n": 1, "in_junk": 0},
+            },
+            allowed_domains={"partner.example"},
+        )
         belt.call("get_baselines_and_payments", {})
         self.assertEqual(belt.evidence["tool_outcomes"][-1]["status"], "observed")
         res = investigator.verify_evidence_contract(

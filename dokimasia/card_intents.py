@@ -993,7 +993,7 @@ def _deep_investigate(
     if not _is_pg(conn) or store is None or enqueue_investigator is None:
         return _skip(conn, row, "investigator_unavailable")
     from hashlib import sha256
-    from . import actions, features, investigation_evidence as evidence
+    from . import actions, features, investigation_evidence as evidence, round_handoff
     from .classify import PAYMENT_KINDS, Verdict
     from .policy import Decision
 
@@ -1065,6 +1065,7 @@ def _deep_investigate(
     refs = ()
     subj_key = features.subject_key(facts["subject"])
     digest = None
+    fetched_msg = None
     if not source_forbidden:
         selected_non_inbox = norm_source.upper() != "INBOX" and box is not None
         try:
@@ -1074,6 +1075,7 @@ def _deep_investigate(
                     box.select(source, readonly=True)
                     raw = box.fetch_raw(found[0])
                     msg = features.parse_message(raw)
+                    fetched_msg = msg
                     brand_names = getattr(getattr(cfg, "brands", None), "names", ()) if cfg else ()
                     parsed_facts = features.sender_facts(msg, brand_names)
                     parsed_facts["subject"] = str(msg.get("Subject", "") or facts["subject"])
@@ -1183,6 +1185,11 @@ def _deep_investigate(
     }
     if sig["upgrade_evidence_bound"] and "freemail_reply_to" in sig["signal_codes"]:
         sig["independent_reply_redirect"] = features.independent_reply_redirect(msg)
+    pre_model = round_handoff.capture_pre_model_snapshot(
+        facts=facts,
+        signals=sig,
+        msg=fetched_msg,
+    )
     import inspect as _inspect
     extra_kw: dict = {}
     try:
@@ -1204,6 +1211,7 @@ def _deep_investigate(
                 getattr(getattr(cfg, "limits", None), "max_links", None)
             ),
             "mailbox_profile": getattr(cfg, "mailbox_profile", None),
+            "pre_model": pre_model,
         }
         extra_kw = {key: value for key, value in options.items() if has_varkw or key in params}
     except (TypeError, ValueError):

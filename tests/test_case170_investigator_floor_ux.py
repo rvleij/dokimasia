@@ -151,8 +151,9 @@ class InvestigatorPromptSoftFloorTests(unittest.TestCase):
     def test_system_prompt_instructs_independent_safe_verdict_on_soft_floor(self):
         prompt = investigator.build_investigator_system_prompt("nonce-170")
         self.assertIn('verdict: "safe"', prompt)
-        self.assertIn("phase1_hard: false", prompt)
-        self.assertIn("soft Phase 1 floor", prompt)
+        self.assertIn("without any prior AI opinion", prompt)
+        self.assertNotIn("phase1_hard", prompt)
+        self.assertNotIn("phase1_floor", prompt)
 
 
 class Case170UxRenderingTests(unittest.TestCase):

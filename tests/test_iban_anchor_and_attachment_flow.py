@@ -299,7 +299,8 @@ class PromptAndDoubtGateImprovementsTests(unittest.TestCase):
         captured_prompts: list[list[dict[str, str]]] = []
 
         def fake_transport(messages, _cfg):
-            captured_prompts.append(messages)
+            if len(messages) == 2:
+                captured_prompts.append(messages)
             return {
                 "action": "final", "verdict": "safe", "confidence": 0.92,
                 "pivot_detected": False, "solicitation_verified": False,

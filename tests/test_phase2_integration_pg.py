@@ -662,11 +662,14 @@ class Phase2IntegrationPgTests(DecisionFixture, unittest.TestCase):
         self.assertNotIn("Dokimasia-Checked", box.current_flags(112))
         job = investigator_worker.claim_next_job(self.store.db, self.mailbox)
         self.assertIsNotNone(job)
-        turns = [{
-            "action": "final", "verdict": "safe", "confidence": 0.95, "pivot_detected": False,
-            "solicitation_verified": True, "summary": "Direct reply to user's own Sent email.",
-            "reasoning": ["Matched Sent root Message-ID"], "evidence_refs": ["sent:<sent-root-2@example.org>"],
-        }]
+        turns = [
+            {"action": "call_tool", "tool": "get_thread_history", "args": {"max_messages": 5}},
+            {
+                "action": "final", "verdict": "safe", "confidence": 0.95, "pivot_detected": False,
+                "solicitation_verified": True, "summary": "Direct reply to user's own Sent email.",
+                "reasoning": ["Matched Sent root Message-ID"], "evidence_refs": ["sent:<sent-root-2@example.org>"],
+            },
+        ]
         fake_thread_items = [{
             "direction": "outbound", "folder": "Sent", "message_id": "<sent-root-2@example.org>",
             "from_addr": "user@example.org", "to_addrs": ["alice@supplier.example"],

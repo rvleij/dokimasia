@@ -294,7 +294,7 @@ class MultiTurnPivotsUnitTests(unittest.TestCase):
         sys_p = investigator.build_investigator_system_prompt("abc123")
         self.assertIn("search_tactic_memory", sys_p)
         self.assertIn("[THREAD_ORIGIN / TURN 1]", sys_p)
-        self.assertIn("claimed_prior_encounter", sys_p)
+        self.assertIn("prior fair/conference/event encounter", sys_p)
 
         v = classify.Verdict(verdict="safe", confidence=0.9, claimed_prior_encounter=True)
         init_p = investigator.build_investigator_initial_prompt(
@@ -305,10 +305,12 @@ class MultiTurnPivotsUnitTests(unittest.TestCase):
             verdict_obj=v,
             decision=_fake_decision(0),
             body="Want me to introduce you to a CV specialist?",
-            thread_pivot={"origin_pretext_flags": ["claimed_prior_encounter"]},
+            thread_pivot={"initiated_by": "external", "origin_pretext_flags": ["claimed_prior_encounter"]},
         )
-        self.assertIn('"claimed_prior_encounter": true', init_p)
-        self.assertIn('"origin_pretext_flags": [\n    "claimed_prior_encounter"\n  ]', init_p)
+        # Wave 2A: Stage-1 AI opinion (claimed_prior_encounter) is strictly blinded from Stage-2 dossier.
+        self.assertNotIn("claimed_prior_encounter", init_p)
+        self.assertNotIn("origin_pretext_flags", init_p)
+        self.assertIn('"initiated_by": "external"', init_p)
 
     def test_tactic_learn_tick_derives_structural_arc_tags(self) -> None:
         summary, tags = tactic_learn_tick._review_summary({

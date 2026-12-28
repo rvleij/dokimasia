@@ -497,9 +497,13 @@ def load_config(path: str | pathlib.Path) -> Config:
 _MAX_ROLE_SCAN_CHARS = 65536
 _ROLE_DELIM_RE = re.compile(
     r"\[\s*/?\s*(?:metadata|links|gemeten\s+feiten|fase\s+1\s+aanleiding|"
-    r"mailtekst[^\n\]]*|ocr-bijlage[^\n\]]*|ocr_excerpt|"
-    r"phase_1_dossier|untrusted_email_content)\s*\]"
-    r"|\[\s*/?\s*(?:mailtekst|ocr-bijlage|phase_1_dossier|untrusted_email_content)\b"
+    r"mailtekst[^\n\]]*|email_body[^\n\]]*|e-mail-text[^\n\]]*|"
+    r"ocr-bijlage[^\n\]]*|ocr_attachment[^\n\]]*|ocr-anhang[^\n\]]*|ocr_excerpt|"
+    r"pdf-bijlage[^\n\]]*|pdf_attachment[^\n\]]*|pdf-anhang[^\n\]]*|"
+    r"bijgevoegd\s+bericht|attached\s+message|angehängte\s+nachricht|"
+    r"phase_1_dossier|investigation_dossier|untrusted_email_content)\s*\]"
+    r"|\[\s*/?\s*(?:mailtekst|email_body|e-mail-text|ocr-bijlage|ocr_attachment|ocr-anhang|"
+    r"pdf-bijlage|pdf_attachment|pdf-anhang|phase_1_dossier|investigation_dossier|untrusted_email_content)\b"
     r"|<\s*/?\s*(?:mail|untrusted_[^\n>]*)\s*>"
     r"|<\s*/?\s*untrusted_\w*",
     re.IGNORECASE,
