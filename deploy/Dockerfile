@@ -6,7 +6,7 @@
 # Builder stage: compile psycopg2 from hash-verified sdist against Debian libpq
 # so OS security upgrades patch OpenSSL/libpq (unlike psycopg2-binary wheels).
 # ---------------------------------------------------------------------------
-FROM python:3.14.10-slim-trixie@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604 AS builder
+FROM python:3.14.11-slim-trixie@sha256:6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0 AS builder
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
@@ -23,7 +23,7 @@ RUN python -m pip wheel --no-cache-dir --no-deps --require-hashes --no-binary ps
 # ---------------------------------------------------------------------------
 # Shared hardened runtime base (no compiler, no headers, no pip/ensurepip)
 # ---------------------------------------------------------------------------
-FROM python:3.14.10-slim-trixie@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604 AS base
+FROM python:3.14.11-slim-trixie@sha256:6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0 AS base
 
 ARG MIN_UPGRADE_FROM="2026.12.19.1"
 ARG STEPPING_STONE_TAG="2026.12.19.2"
