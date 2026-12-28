@@ -1662,7 +1662,10 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
 
     flood_suppress_push = False
     with _decision_transaction(store, payment, body):
-        if isinstance(store, Store) and (pilot or decision.bill or decision.alert):
+        if isinstance(store, Store) and getattr(store, "dsn", None) and (
+            pilot or decision.bill or decision.alert
+            or (inv_gate and inv_gate.get('required_investigation'))
+        ):
             # The portal takes the sender lock before the source row lock.
             with store.db.cursor() as cur:
                 from .decisions import _same_sender_lock
@@ -1909,7 +1912,9 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         if flood_suppress_push:
             evidence['flood_suppressed_push'] = True
         store.record_decision_evidence(uid, evidence)
-        lowered = lowered_inline
+        lowered = False if required_fail_closed_level0 else lowered_inline
+        if required_fail_closed_level0 and report and report.get('outcome') == 'verlaagd':
+            report = None
         held_ok = bool(hold_phase1 and inv_job_id is not None and not bill_warning)
         send_notice = False if (held_ok or flood_suppress_push) else bool(
             bill_warning or (decision.alert and (report or cfg.actions.mode != 'dark' or blocked_alert))

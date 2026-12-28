@@ -4302,7 +4302,7 @@ def run_investigation(
     if eff_det_trunc:
         eff_total_chars: int | None = None
     elif type(body_chars_total) is int and body_chars_total >= 0:
-        eff_total_chars = body_chars_total
+        eff_total_chars = max(body_chars_total, len(effective_full))
     elif type(sig_in.get("body_chars_total")) is int and sig_in["body_chars_total"] >= 0:
         eff_total_chars = max(int(sig_in["body_chars_total"]), len(effective_full))
     else:
@@ -4379,7 +4379,10 @@ def run_investigation(
             model=getattr(base_cfg, "model", ""),
             key_env=getattr(base_cfg, "key_env", ""),
             timeout=int(getattr(base_cfg, "timeout", 45) or 45),
-            max_body_chars=int(getattr(base_cfg, "max_body_chars", 6000) or 6000),
+            max_body_chars=int(
+                getattr(base_cfg, "max_body_chars", config.DEFAULT_INVESTIGATOR_MAX_BODY_CHARS)
+                or config.DEFAULT_INVESTIGATOR_MAX_BODY_CHARS
+            ),
             max_tokens=0,
             reasoning_effort=str(getattr(base_cfg, "reasoning_effort", "") or ""),
             temperature=getattr(base_cfg, "temperature", 0.0),
@@ -4398,7 +4401,10 @@ def run_investigation(
             model=getattr(base_cfg, "model", ""),
             key_env=getattr(base_cfg, "key_env", ""),
             timeout=int(getattr(base_cfg, "timeout", 45) or 45),
-            max_body_chars=int(getattr(base_cfg, "max_body_chars", 6000) or 6000),
+            max_body_chars=int(
+                getattr(base_cfg, "max_body_chars", config.DEFAULT_INVESTIGATOR_MAX_BODY_CHARS)
+                or config.DEFAULT_INVESTIGATOR_MAX_BODY_CHARS
+            ),
             max_tokens=int(getattr(base_cfg, "max_tokens", 0) or 0),
             reasoning_effort=str(getattr(base_cfg, "reasoning_effort", "") or ""),
             temperature=0.2,

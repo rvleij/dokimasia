@@ -2513,6 +2513,11 @@ def body_analysis(
     outer_full_text, outer_divergent, outer_full_clipped = _merge_body_alternatives_info(
         outer_plain, outer_html, scan_cap
     )
+    outer_full_clipped = bool(
+        outer_full_clipped
+        or len(outer_plain) > scan_cap
+        or len(outer_html) > scan_cap
+    )
     outer_plain_b = outer_plain[:max_chars]
     outer_html_b = outer_html[:max_chars]
     outer_text, outer_div_bounded, outer_bounded_clipped = _merge_body_alternatives_info(

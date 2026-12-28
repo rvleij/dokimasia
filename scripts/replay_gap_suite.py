@@ -20,13 +20,13 @@ def compare(old,new):
         x_act = str(x_ev.get('action') or '')
         y_act = str(y_ev.get('action') or '')
         action_weakened = bool(
-            x_act in action_order and y_act in action_order
-            and action_order[y_act] < action_order[x_act]
+            x_act in action_order
+            and (y_act not in action_order or action_order[y_act] < action_order[x_act])
         )
         x_lvl = x_ev.get('effective_level')
         y_lvl = y_ev.get('effective_level')
         level_dropped = bool(
-            isinstance(x_lvl, int) and isinstance(y_lvl, int) and y_lvl < x_lvl
+            type(x_lvl) is int and (type(y_lvl) is not int or y_lvl < x_lvl)
         )
         lower=(
             order[y['floor']]<order[x['floor']]
@@ -82,6 +82,7 @@ def _snapshot_pg_dsn(explicit_dsn: str = ""):
 def snapshot(root, *, dsn: str = ""):
     import psycopg2
     import psycopg2.extras
+    from psycopg2 import sql as pg_sql
     root=pathlib.Path(root).resolve();sys.path.insert(0,str(root));sys.path.insert(0,str(root/'scripts'))
     import tracer_known_iban as tracer
     from dokimasia import classify,signals
@@ -118,9 +119,13 @@ def snapshot(root, *, dsn: str = ""):
                 admin.autocommit = True
                 try:
                     with admin.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-                        cur.execute(f'SELECT * FROM "{sc_schema}".mail LIMIT 1')
+                        cur.execute(
+                            pg_sql.SQL("SELECT * FROM {}.mail LIMIT 1").format(pg_sql.Identifier(sc_schema))
+                        )
                         mail = dict(cur.fetchone() or {})
-                    admin.cursor().execute(f'DROP SCHEMA IF EXISTS "{sc_schema}" CASCADE')
+                        cur.execute(
+                            pg_sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(pg_sql.Identifier(sc_schema))
+                        )
                 finally:
                     admin.close()
                 sig=seen['signals']

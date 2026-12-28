@@ -266,6 +266,39 @@ mode = "flag_only"
         found_ibans = [item["iban"] for item in bills.extract_body_ibans(pay_body["plain"])]
         self.assertIn(iban, found_ibans)
 
+    def test_multipart_alternative_non_chosen_part_over_scan_cap_marks_deterministic_truncated(self):
+        # Short benign HTML + long plain alternative repeating HTML words past scan_cap with a tail lure.
+        benign_sentence = "Quarterly account update and standard terms for your review. "
+        html_part = f"<p>{benign_sentence * 6}</p>"
+        plain_part = (benign_sentence * 2300) + "\nHIDDEN_MALICIOUS_TAIL_REQUEST"
+        self.assertGreater(len(plain_part), features.DETERMINISTIC_BODY_SCAN_CHARS)
+        msg = _make_email(body=plain_part, html=html_part)
+        with features.message_decoding():
+            info = features.body_analysis(
+                msg,
+                max_chars=24000,
+                scan_chars=features.DETERMINISTIC_BODY_SCAN_CHARS,
+            )
+        self.assertTrue(info["deterministic_truncated"])
+        self.assertTrue(info["body_truncated"])
+        self.assertIsNone(info["body_chars_total"])
+        self.assertIn("body_scan_limit", info["omitted_parts"])
+
+        # Symmetric case: long HTML part > scan_cap when plain is chosen.
+        html_long = "<p>" + (benign_sentence * 2300) + "HIDDEN_HTML_TAIL</p>"
+        plain_short = benign_sentence * 6
+        msg_sym = _make_email(body=plain_short, html=html_long)
+        with features.message_decoding():
+            info_sym = features.body_analysis(
+                msg_sym,
+                max_chars=24000,
+                scan_chars=features.DETERMINISTIC_BODY_SCAN_CHARS,
+            )
+        self.assertTrue(info_sym["deterministic_truncated"])
+        self.assertTrue(info_sym["body_truncated"])
+        self.assertIsNone(info_sym["body_chars_total"])
+        self.assertIn("body_scan_limit", info_sym["omitted_parts"])
+
     def test_decoupled_links_attachments_and_body_budgets(self):
         long_links = [
             {"href": f"https://docs.partner.example/path/{i}/" + ("a" * 180), "anchor": f"Link {i}"}
