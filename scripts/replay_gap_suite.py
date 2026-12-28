@@ -3,57 +3,131 @@
 Run snapshot once with each source tree; compare refuses ANY floor/hard-hit loss.
 """
 from __future__ import annotations
-import argparse, pathlib, json, sys, hashlib, importlib.util, dataclasses, time, sqlite3
+import argparse, contextlib, dataclasses, hashlib, json, os, pathlib, shutil, subprocess, sys, tempfile, time
 
 def compare(old,new):
     order={'safe':0,'review':1,'suspicious':2,'phishing':3}
-    a={r['id']:r for r in old['rows']};b={r['id']:r for r in new['rows']}
+    action_order={'none':0,'flag_only':1,'flag_and_move':2}
+    a={r['id']:r for r in old.get('rows') or ()};b={r['id']:r for r in new.get('rows') or ()}
+    if not a:raise ValueError('empty corpus')
     if a.keys()!=b.keys():raise ValueError('corpus mismatch')
     rows=[]
     for key in sorted(a):
         x,y=a[key],b[key]
         if x['input_sha256']!=y['input_sha256']:raise ValueError('input mismatch')
-        lower=(order[y['floor']]<order[x['floor']] or (x['hard'] and not y['hard']) or not set(x['hard_hits']).issubset(y['hard_hits']) or not set(x['covered']).issubset(y['covered']))
+        x_ev = x.get('evidence') if isinstance(x.get('evidence'), dict) else {}
+        y_ev = y.get('evidence') if isinstance(y.get('evidence'), dict) else {}
+        x_act = str(x_ev.get('action') or '')
+        y_act = str(y_ev.get('action') or '')
+        action_weakened = bool(
+            x_act in action_order and y_act in action_order
+            and action_order[y_act] < action_order[x_act]
+        )
+        x_lvl = x_ev.get('effective_level')
+        y_lvl = y_ev.get('effective_level')
+        level_dropped = bool(
+            isinstance(x_lvl, int) and isinstance(y_lvl, int) and y_lvl < x_lvl
+        )
+        lower=(
+            order[y['floor']]<order[x['floor']]
+            or (x['hard'] and not y['hard'])
+            or not set(x['hard_hits']).issubset(y['hard_hits'])
+            or not set(x['covered']).issubset(y['covered'])
+            or action_weakened
+            or level_dropped
+        )
         rows.append(dict(id=key,old=x,new=y,lowered=lower,raised=order[y['floor']]>order[x['floor']]))
     return dict(corpus_count=len(rows),raised=sum(r['raised'] for r in rows),lowered=sum(r['lowered'] for r in rows),rows=rows)
 
-def snapshot(root):
+
+@contextlib.contextmanager
+def _snapshot_pg_dsn(explicit_dsn: str = ""):
+    dsn = (explicit_dsn or os.environ.get("DOKIMASIA_DSN") or "").strip()
+    if dsn:
+        yield dsn
+        return
+    import psycopg2
+    scripts_dir = str(pathlib.Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import test_disposable_pg as dpg
+    sock_dir = pathlib.Path(tempfile.mkdtemp(prefix="gap-pg-sock-"))
+    os.chmod(sock_dir, 0o777)
+    cname = f"pg-disposable-gap-{os.getpid()}-{int(time.time() * 1000) % 100000}"
+    started = False
+    try:
+        cmd = dpg.build_docker_run_cmd(cname, sock_dir)
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if res.returncode != 0:
+            raise RuntimeError(f"disposable PG start failed: {(res.stderr or res.stdout).strip()[:300]}")
+        started = True
+        pg_dsn = f"postgresql://postgres@/decisions_test?host={sock_dir}"
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            try:
+                conn = psycopg2.connect(pg_dsn)
+                conn.close()
+                break
+            except Exception:
+                time.sleep(0.25)
+        else:
+            raise RuntimeError("disposable PG did not become ready within 30s")
+        yield pg_dsn
+    finally:
+        if started:
+            subprocess.run(["docker", "rm", "-f", cname], capture_output=True, check=False)
+        shutil.rmtree(sock_dir, ignore_errors=True)
+
+
+def snapshot(root, *, dsn: str = ""):
+    import psycopg2
+    import psycopg2.extras
     root=pathlib.Path(root).resolve();sys.path.insert(0,str(root));sys.path.insert(0,str(root/'scripts'))
     import tracer_known_iban as tracer
-    from dokimasia import classify,signals,policy
+    from dokimasia import classify,signals
     # Synthetic fixture generation is shared by both sources, never production mail.
-    sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]/'tests'))
+    driver_root = pathlib.Path(__file__).resolve().parents[1]
+    sys.path.insert(0,str(driver_root/'tests'))
     from gap_fixtures import config,invoice,OLD_IBAN,NEW_IBAN,SENDER,FrozenBaseline
     from dokimasia.config import BrandsCfg
     from unittest.mock import patch
-    cases=[(p.name,p.read_bytes(),False) for p in sorted((root/'tests/fixtures').glob('*.eml'))]
+    cases=[(p.name,p.read_bytes(),False) for p in sorted((driver_root/'tests/fixtures').glob('*.eml'))]
     cases += [('payment-old',invoice(OLD_IBAN),True),('payment-new',invoice(NEW_IBAN),True)]
     def plain(sender,body,auth='dmarc=pass; spf=pass; dkim=pass'):
         return (f'From: ABN AMRO <{sender}>\nTo: user@example.com\nSubject: TEST account notice\nMessage-ID: <hard-test@example.org>\nAuthentication-Results: mail.example.com; {auth}\nContent-Type: text/html; charset=utf-8\n\n{body}').encode()
     cases += [('hard-lookalike',plain('service@abnamr0.nl','TEST notice'),False),('hard-punycode',plain('service@xn--abnamr-9za.nl','TEST notice'),False),('hard-linktext',plain('service@example.org','<a href="https://evil.example.org">https://abnamro.nl/login</a>'),False),('auth-dmarc-fail',plain('service@abnamro.nl','TEST notice','dmarc=fail; spf=fail; dkim=fail'),False)]
     cfg=dataclasses.replace(config(mode='dark'),brands=BrandsCfg(('ABN AMRO','Kendrion'),('abnamro.nl','kendrion.com','ing.nl')))
     original_store=tracer.Store;real_signals=signals.rule_signals;rows=[]
-    for variant in ('absent','frozen-supplier'):
-        for name,raw,anchor in cases:
-            seen={}
-            def factory(path):
-                s=original_store(path);s.mailbox=cfg.imap.mailbox
-                if anchor:
-                    if hasattr(s,'verify_payment_anchor'):s.verify_payment_anchor(SENDER,OLD_IBAN,verified_by='TEST verified replay anchor',source_message_id='<TEST anchor>')
-                    else:
-                        s.db.execute('CREATE TABLE IF NOT EXISTS payment_anchors(mailbox TEXT,from_addr TEXT,iban TEXT,verified_by TEXT,source_message_id TEXT,verified_at REAL)')
-                        s.db.execute('INSERT INTO payment_anchors VALUES(?,?,?,?,?,?)',(cfg.imap.mailbox,SENDER,OLD_IBAN,'TEST verified replay anchor','<TEST anchor>',1))
-                return s
-            def capture(*a,**kw):seen['signals']=real_signals(*a,**kw);return seen['signals']
-            baseline=None if variant=='absent' else FrozenBaseline(dict(kind='leverancier',in_n=40,out_n=0,days_since=1,dormant=False,dev_kinds=[],shapes_top=[('factuur|a1l0|att|in',40)]))
-            start=time.perf_counter()
-            with patch.object(tracer,'Store',side_effect=factory),patch.object(signals,'rule_signals',side_effect=capture),patch.object(classify,'api_key_from_env',return_value='TEST'),patch.object(classify,'call',return_value=classify.Verdict(verdict='safe',confidence=1,category='bill',bill={},reasons=['TEST frozen model input'])):
-                result=tracer.run_scenario(cfg,raw,baseline=baseline,tag='gap')
-            sig=seen['signals'];path=pathlib.Path(result['tmp'])/'tracer.db'
-            with sqlite3.connect('file:'+str(path)+'?mode=ro',uri=True) as db:
-                db.row_factory=sqlite3.Row;mail=dict(db.execute('SELECT * FROM mail').fetchone())
-            rows.append(dict(id=variant+'/'+name,input_sha256=hashlib.sha256(raw).hexdigest(),mailbox=cfg.imap.mailbox,floor=sig['floor'],hard=sig['hard'],hard_hits=sig['hard_hits'],covered=sig['covered'],action_journal=result['journal'],queue=len(result['pending']),evidence=json.loads(mail.get('decision_evidence') or '{}'),latency_ms=(time.perf_counter()-start)*1000))
-    return dict(source=str(root),fixture_files=len(list((root/'tests/fixtures').glob('*.eml'))),synthetic_cases=6,rows=rows)
+    with _snapshot_pg_dsn(dsn) as active_dsn:
+        kw = psycopg2.extensions.parse_dsn(active_dsn)
+        for variant in ('absent','frozen-supplier'):
+            for name,raw,anchor in cases:
+                seen={}
+                def factory(store_dsn):
+                    s=original_store(store_dsn);s.mailbox=cfg.imap.mailbox
+                    if anchor:
+                        s.verify_payment_anchor(SENDER,OLD_IBAN,verified_by='TEST verified replay anchor',source_message_id='<TEST anchor>')
+                    return s
+                def capture(*a,**kw_s):seen['signals']=real_signals(*a,**kw_s);return seen['signals']
+                baseline=None if variant=='absent' else FrozenBaseline(dict(kind='leverancier',in_n=40,out_n=0,days_since=1,dormant=False,dev_kinds=[],shapes_top=[('factuur|a1l0|att|in',40)]))
+                start=time.perf_counter()
+                with patch.object(tracer,'Store',side_effect=factory),patch.object(signals,'rule_signals',side_effect=capture),patch.object(classify,'api_key_from_env',return_value='TEST'),patch.object(classify,'call',return_value=classify.Verdict(verdict='safe',confidence=1,category='bill',bill={},reasons=['TEST frozen model input'])):
+                    result=tracer.run_scenario(cfg,raw,dsn=active_dsn,baseline=baseline,tag='gap',keep=True)
+                sc_schema = result['schema']
+                admin = psycopg2.connect(psycopg2.extensions.make_dsn(**kw))
+                admin.autocommit = True
+                try:
+                    with admin.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                        cur.execute(f'SELECT * FROM "{sc_schema}".mail LIMIT 1')
+                        mail = dict(cur.fetchone() or {})
+                    admin.cursor().execute(f'DROP SCHEMA IF EXISTS "{sc_schema}" CASCADE')
+                finally:
+                    admin.close()
+                sig=seen['signals']
+                raw_ev = mail.get('decision_evidence')
+                ev_obj = raw_ev if isinstance(raw_ev, dict) else json.loads(raw_ev or '{}')
+                rows.append(dict(id=variant+'/'+name,input_sha256=hashlib.sha256(raw).hexdigest(),mailbox=cfg.imap.mailbox,floor=sig['floor'],hard=sig['hard'],hard_hits=sig['hard_hits'],covered=sig['covered'],action_journal=result['journal'],queue=len(result['pending']),evidence=ev_obj,latency_ms=(time.perf_counter()-start)*1000))
+    return dict(source=str(root),fixture_files=len(list((driver_root/'tests/fixtures').glob('*.eml'))),synthetic_cases=6,rows=rows)
 
 _BENCH_ORDER = {'safe': 0, 'review': 1, 'suspicious': 2, 'phishing': 3}
 _BENCH_OLD_IBAN = 'NL01TEST1000000027'
@@ -1892,7 +1966,7 @@ def run_paired_multiturn_benchmark() -> dict:
 
 
 def main():
-    p=argparse.ArgumentParser();p.add_argument('--source-root');p.add_argument('--compare',nargs=2);p.add_argument('--benchmark',action='store_true');p.add_argument('--paired-sequences',action='store_true');p.add_argument('--output',default='');args=p.parse_args()
+    p=argparse.ArgumentParser();p.add_argument('--source-root');p.add_argument('--dsn',default='');p.add_argument('--compare',nargs=2);p.add_argument('--benchmark',action='store_true');p.add_argument('--paired-sequences',action='store_true');p.add_argument('--output',default='');args=p.parse_args()
     if args.paired_sequences:
         result=run_paired_multiturn_benchmark()
         rendered=json.dumps(result,indent=2)
@@ -1920,5 +1994,5 @@ def main():
     if args.compare:
         result=compare(*(json.loads(pathlib.Path(f).read_text()) for f in args.compare))
         pathlib.Path(args.output).write_text(json.dumps(result,indent=2));print(json.dumps({k:v for k,v in result.items() if k!='rows'}));return int(result['lowered']!=0)
-    result=snapshot(args.source_root);pathlib.Path(args.output).write_text(json.dumps(result,indent=2));print(json.dumps(dict(rows=len(result['rows']),fixture_files=result['fixture_files'],synthetic_cases=result['synthetic_cases'])));return 0
+    result=snapshot(args.source_root,dsn=args.dsn);pathlib.Path(args.output).write_text(json.dumps(result,indent=2));print(json.dumps(dict(rows=len(result['rows']),fixture_files=result['fixture_files'],synthetic_cases=result['synthetic_cases'])));return 0
 if __name__=='__main__':raise SystemExit(main())

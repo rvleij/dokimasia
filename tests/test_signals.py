@@ -780,7 +780,7 @@ class NoBaselineByteIdentityTest(unittest.TestCase):
             out = {k: v for k, v in out.items() if k not in (
                 'raises', 'relation_kind', 'link_mismatch_hosts', 'link_mismatch_reasons',
                 'link_occurrences_incomplete', 'link_host_candidates', 'sister_domain_candidates',
-                'own_auth',
+                'own_auth', 'trusted_bulk',
             )}
             self.assertEqual(json.loads(json.dumps(out, default=str, sort_keys=True)),
                              expected, f"{name} drifted from the pre-baseline snapshot")

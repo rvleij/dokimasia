@@ -247,6 +247,23 @@ def build_job_payload(
         "signal_codes": list(signals.get("signal_codes") or ())[:20],
         "raises": list(signals.get("raises") or ())[:12],
         "bulk": bool(signals.get("bulk")),
+        **({"trusted_bulk": bool(signals.get("trusted_bulk"))} if "trusted_bulk" in signals else {}),
+        **({"body_truncated_phase1": True} if signals.get("body_truncated_phase1") else {}),
+        **({"body_deterministic_truncated": True} if signals.get("body_deterministic_truncated") else {}),
+        **(
+            {"body_chars_total": int(signals["body_chars_total"])}
+            if type(signals.get("body_chars_total")) is int and signals["body_chars_total"] >= 0
+            else {}
+        ),
+        **(
+            {"body_omitted_parts": [
+                str(p).strip().lower()[:48]
+                for p in (signals.get("body_omitted_parts") or ())[:8]
+                if str(p).strip()
+            ]}
+            if signals.get("body_omitted_parts")
+            else {}
+        ),
         **(
             {"bulk_esp_header": True}
             if (
@@ -1389,9 +1406,31 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
             run.finish("message_unavailable")
             return {"job_id": job_id, "status": "completed", "outcome": "message_unavailable"}
 
-        msg = features.parse_message(raw)
-        body = features.body_text(msg)
         from . import config as _cfg_mod
+        eff_inv_llm = _cfg_mod.effective_investigator_llm(cfg)
+        stage2_body_budget = min(
+            int(
+                getattr(eff_inv_llm, "max_body_chars", _cfg_mod.DEFAULT_INVESTIGATOR_MAX_BODY_CHARS)
+                or _cfg_mod.DEFAULT_INVESTIGATOR_MAX_BODY_CHARS
+            ),
+            features.DETERMINISTIC_BODY_SCAN_CHARS,
+        )
+        with features.message_decoding():
+            msg = features.parse_message(raw)
+            body_info = features.body_analysis(
+                msg,
+                stage2_body_budget,
+                scan_chars=features.DETERMINISTIC_BODY_SCAN_CHARS,
+            )
+            rehydrate_soft_limits = features.message_soft_limits()
+        body = body_info["text"]
+        body_full = body_info["full_text"]
+        body_chars_total = body_info["body_chars_total"]
+        body_det_truncated = bool(
+            body_info.get("deterministic_truncated")
+            or rehydrate_soft_limits
+            or (payload.get("signals") or {}).get("body_deterministic_truncated")
+        )
         share_pdf = _cfg_mod.share_pdf_text_enabled(cfg)
         ocr_excerpt = ""
         pdf_excerpt = ""
@@ -1441,6 +1480,8 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
             effective_links = recon_links
             link_history = recon_history
         worker_incomplete_reasons: list[str] = []
+        if body_det_truncated:
+            worker_incomplete_reasons.append("body_truncated_deterministic")
         if ocr_recheck_failed:
             worker_incomplete_reasons.append("ocr_recheck_failed")
         if payload.get("ocr_has_text") and not ocr_excerpt:
@@ -1511,6 +1552,9 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
             verdict_obj=verdict_obj,
             decision=decision_obj,
             body=body,
+            body_full=body_full,
+            body_chars_total=body_chars_total,
+            body_deterministic_truncated=body_det_truncated,
             ocr_excerpt=ocr_excerpt,
             pdf_text_excerpt=pdf_excerpt,
             link_summary=payload.get("link_summary"),

@@ -1575,6 +1575,20 @@ def bulk_reason(msg: EmailMessage) -> str | None:
     return None
 
 
+def bulk_suppression_authenticated(auth: dict | None) -> bool:
+    """True iff verified current-message auth or validated local provenance permits bulk suppression.
+
+    Never relies on established_contact, a model newsletter category, or raw bulk/unsubscribe headers.
+    """
+    if not isinstance(auth, dict):
+        return False
+    return bool(
+        auth.get("dmarc") == "pass"
+        or auth.get("local_submission") is True
+        or auth.get("local_mta_injected") is True
+    )
+
+
 _UNICODE_HSPACE = r" \t\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000"
 _INVISIBLE_PADDING_RE = re.compile(r"[\u00ad\u034f\u200b\u200c\u200d\ufeff\u2060]+")
 _BLANK_LINE_CHARS_RE = re.compile(rf"^[{_UNICODE_HSPACE}]+$", re.M)
@@ -1923,6 +1937,13 @@ def _decode_uncached(part: EmailMessage) -> str:
 class _BodyBudget:
     def __init__(self):
         self.remaining = MAX_BODY_CHARS
+        self.truncated = False
+        self.omitted_parts: list[str] = []
+
+    def mark_omitted(self, reason: str) -> None:
+        self.truncated = True
+        if reason and reason not in self.omitted_parts:
+            self.omitted_parts.append(reason)
 
 
 def _own_body_parts(msg: EmailMessage, budget: _BodyBudget | None = None) -> tuple[str, str]:
@@ -1958,6 +1979,7 @@ def _own_body_parts(msg: EmailMessage, budget: _BodyBudget | None = None) -> tup
             content = _decode_text_part(part)
             budget.remaining -= len(content)
             if budget.remaining < 0:
+                budget.mark_omitted("decoded_body_limit")
                 raise InspectionLimit("decoded body")
             if content.strip():
                 if ctype == "text/plain":
@@ -1970,6 +1992,8 @@ def _own_body_parts(msg: EmailMessage, budget: _BodyBudget | None = None) -> tup
             raise
         except Exception:
             continue
+    if stack:
+        budget.mark_omitted("mime_node_limit")
     return (
         _normalise_body_text("\n\n".join(plain_chunks)),
         _normalise_body_text("\n\n".join(html_chunks)),
@@ -2057,13 +2081,15 @@ def _combine_alternatives(plain_b: str, html_b: str, max_chars: int, sep: str) -
     return (plain_b[:p_take] + sep + html_b[:h_take])[:max_chars]
 
 
-def _merge_body_alternatives(plain: str, html: str, max_chars: int) -> tuple[str, bool]:
-    """Combine plain/HTML text for one message level and flag strong alternative divergence."""
+def _merge_body_alternatives_info(plain: str, html: str, max_chars: int) -> tuple[str, bool, bool]:
+    """Combine plain/HTML text for one message level and report (text, divergent, clipped)."""
     max_chars = max(0, int(max_chars))
     plain_b = plain[:max_chars]
     html_b = html[:max_chars]
     if not plain_b or not html_b:
-        return plain_b or html_b, False
+        raw_src = plain if plain else html
+        out = plain_b or html_b
+        return out, False, len(raw_src) > len(out)
 
     p_folded = _fold_compare_text(plain_b)
     h_folded = _fold_compare_text(html_b)
@@ -2083,7 +2109,7 @@ def _merge_body_alternatives(plain: str, html: str, max_chars: int) -> tuple[str
     h_substantive = len(h_tokens) >= 12 or h_eff_nonws >= 80
 
     if _is_html_fallback_stub(plain_b, p_tokens) and (h_substantive or len(html_b) >= len(plain_b)):
-        return html_b, False
+        return html_b, False, len(html) > len(html_b)
 
     p_word_set, h_word_set = set(p_all_words), set(h_all_words)
     if p_substantive and h_substantive:
@@ -2102,7 +2128,10 @@ def _merge_body_alternatives(plain: str, html: str, max_chars: int) -> tuple[str
         divergent = False
 
     if divergent:
-        return _combine_alternatives(plain_b, html_b, max_chars, "\n\n[HTML-versie wijkt af]\n"), True
+        sep = "\n\n[HTML-versie wijkt af]\n"
+        combined = _combine_alternatives(plain_b, html_b, max_chars, sep)
+        clipped = (len(plain) + len(html) + len(sep)) > max_chars
+        return combined, True, clipped
 
     p_in_h = (
         (len(p_cmp & h_cmp) / len(p_cmp))
@@ -2114,10 +2143,19 @@ def _merge_body_alternatives(plain: str, html: str, max_chars: int) -> tuple[str
     )
     if plain_has_uncovered:
         if h_cmp <= p_cmp and h_word_set <= p_word_set:
-            return plain_b, False
-        return _combine_alternatives(plain_b, html_b, max_chars, "\n\n[HTML-versie]\n"), False
+            return plain_b, False, len(plain) > len(plain_b)
+        sep = "\n\n[HTML-versie]\n"
+        combined = _combine_alternatives(plain_b, html_b, max_chars, sep)
+        clipped = (len(plain) + len(html) + len(sep)) > max_chars
+        return combined, False, clipped
 
-    return html_b, False
+    return html_b, False, len(html) > len(html_b)
+
+
+def _merge_body_alternatives(plain: str, html: str, max_chars: int) -> tuple[str, bool]:
+    """Combine plain/HTML text for one message level and flag strong alternative divergence."""
+    text, divergent, _clipped = _merge_body_alternatives_info(plain, html, max_chars)
+    return text, divergent
 
 
 def encapsulated_messages(
@@ -2135,7 +2173,7 @@ def encapsulated_messages(
     stack: list[tuple[EmailMessage, int, bool]] = [(msg, 0, True)]
     visited_nodes = 0
     max_nodes = MAX_CONTENT_LEAF_PARTS * 4
-    while stack and len(out) < max_messages and visited_nodes < max_nodes:
+    while stack and visited_nodes < max_nodes:
         node, depth, is_root = stack.pop()
         visited_nodes += 1
         ctype = (node.get_content_type() or "").lower()
@@ -2143,14 +2181,20 @@ def encapsulated_messages(
             continue
         if not is_root and ctype in _ENCAPSULATED_MSG_TYPES:
             if depth >= max_depth:
+                budget.mark_omitted("encapsulated_depth_limit")
+                continue
+            unwrapped = _unwrap_encapsulated_messages(node)
+            if not unwrapped:
+                budget.mark_omitted("encapsulated_unreadable")
                 continue
             to_push: list[tuple[EmailMessage, int, bool]] = []
-            for inner in _unwrap_encapsulated_messages(node):
+            for inner in unwrapped:
                 if len(out) >= max_messages:
+                    budget.mark_omitted("encapsulated_count_limit")
                     break
                 inner_plain, inner_html = _own_body_parts(inner, budget)
-                inner_text, inner_div = _merge_body_alternatives(
-                    inner_plain[:max_chars], inner_html[:max_chars], max_chars
+                inner_text, inner_div, inner_clipped = _merge_body_alternatives_info(
+                    inner_plain, inner_html, max_chars
                 )
                 inner_text = _ENCAP_DELIM_RE.sub("", inner_text).strip()
                 out.append({
@@ -2163,9 +2207,16 @@ def encapsulated_messages(
                     "html": inner_html[:max_chars],
                     "divergent": inner_div,
                     "text": inner_text,
+                    "clipped": bool(inner_clipped or len(inner_plain) > max_chars or len(inner_html) > max_chars),
                 })
                 if depth + 1 < max_depth:
                     to_push.append((inner, depth + 1, True))
+                elif any(
+                    (child.get_content_type() or "").lower() in _ENCAPSULATED_MSG_TYPES
+                    for child in (inner.walk() if hasattr(inner, "walk") else ())
+                    if child is not inner
+                ):
+                    budget.mark_omitted("encapsulated_depth_limit")
             stack.extend(reversed(to_push))
             continue
         if node.is_multipart():
@@ -2176,6 +2227,8 @@ def encapsulated_messages(
                     for child in reversed(children)
                     if hasattr(child, "get_content_type")
                 )
+    if stack:
+        budget.mark_omitted("encapsulated_node_limit")
     return out
 
 
@@ -2406,37 +2459,103 @@ def dsn_report_info(msg: EmailMessage) -> dict:
     }
 
 
-def body_analysis(msg: EmailMessage, max_chars: int = 6000) -> dict:
-    """Extract bounded plain/HTML text, encapsulated bounces/forwards, and alternative divergence.
+DETERMINISTIC_BODY_SCAN_CHARS = 131_072
+
+
+def _combine_encapsulated_text(
+    outer_text: str,
+    entries: list[str],
+    max_chars: int,
+    *,
+    is_dsn: bool,
+) -> tuple[str, bool]:
+    """Assemble outer + encapsulated entries inside `max_chars` and report whether clipping occurred."""
+    if not entries:
+        return outer_text[:max_chars], len(outer_text) > max_chars
+    unbounded = "\n\n".join(([outer_text] if outer_text else []) + entries)
+    if len(unbounded) <= max_chars:
+        return unbounded, False
+    outer_cap = max(0, (max_chars * 2) // 3) if is_dsn else max(0, max_chars // 3)
+    outer_slice = outer_text[:outer_cap].rstrip() if len(outer_text) > outer_cap else outer_text
+    blocks: list[str] = []
+    sep_overhead = (2 if outer_slice else 0) + 2 * max(0, len(entries) - 1)
+    avail = max(0, max_chars - len(outer_slice) - sep_overhead)
+    per_item = avail // len(entries)
+    if per_item > 0:
+        for entry in entries:
+            piece = entry[:per_item].rstrip()
+            if piece:
+                blocks.append(piece)
+    parts_out = ([outer_slice] if outer_slice else []) + blocks
+    return "\n\n".join(parts_out)[:max_chars], True
+
+
+def body_analysis(
+    msg: EmailMessage,
+    max_chars: int = 6000,
+    *,
+    scan_chars: int | None = None,
+) -> dict:
+    """Extract bounded plain/HTML text, encapsulated bounces/forwards, divergence, and exact coverage.
 
     Prefers visible HTML text when both parts match, ignores short HTML-fallback plain stubs,
     exposes both parts whenever plain text has uncovered content or alternatives strongly diverge,
-    and flags divergence for two substantive low-overlap parts or unmatched stubs.
+    and computes pre-slice Unicode character counts up to `scan_cap` (default 131,072 chars) so
+    truncation is never inferred from a slice ending at its budget.
     """
     max_chars = max(0, int(max_chars))
+    scan_cap = max(
+        max_chars,
+        DETERMINISTIC_BODY_SCAN_CHARS if scan_chars is None else max(max_chars, int(scan_chars)),
+    )
     budget = _BodyBudget()
     outer_plain, outer_html = _own_body_parts(msg, budget)
+    outer_full_text, outer_divergent, outer_full_clipped = _merge_body_alternatives_info(
+        outer_plain, outer_html, scan_cap
+    )
     outer_plain_b = outer_plain[:max_chars]
     outer_html_b = outer_html[:max_chars]
-    outer_text, outer_divergent = _merge_body_alternatives(outer_plain_b, outer_html_b, max_chars)
-    encap = encapsulated_messages(msg, max_chars=max_chars, budget=budget)
-    if not encap:
+    outer_text, outer_div_bounded, outer_bounded_clipped = _merge_body_alternatives_info(
+        outer_plain, outer_html, max_chars
+    )
+    outer_divergent = bool(outer_divergent or outer_div_bounded)
+    encap_full = encapsulated_messages(msg, max_chars=scan_cap, budget=budget)
+    soft_limited = bool(message_soft_limits())
+    if soft_limited:
+        budget.mark_omitted("message_soft_limit")
+
+    if not encap_full:
+        if outer_full_clipped:
+            budget.mark_omitted("body_scan_limit")
+        det_clipped = bool(outer_full_clipped or budget.truncated or soft_limited)
+        total_chars: int | None = None if det_clipped else len(outer_full_text)
+        returned_chars = len(outer_text)
+        body_truncated = bool(
+            det_clipped
+            or outer_bounded_clipped
+            or (total_chars is not None and returned_chars < total_chars)
+        )
         return {
             "text": outer_text,
             "plain": outer_plain_b,
             "html": outer_html_b,
             "divergent": outer_divergent,
             "encapsulated": [],
+            "full_text": outer_full_text,
+            "body_chars_returned": returned_chars,
+            "body_chars_total": total_chars,
+            "body_truncated": body_truncated,
+            "deterministic_truncated": det_clipped,
+            "omitted_parts": list(dict.fromkeys(budget.omitted_parts)),
         }
 
     is_dsn = dsn_report_info(msg)["is_dsn"]
     # For structural RFC 3464 bounces, prioritize the outer mail-server notice (2/3 budget)
     # and label the returned original message clearly so bounced spam prose never masquerades
     # as text authored by the bounce sender.
-    outer_cap = max(0, (max_chars * 2) // 3) if is_dsn else max(0, max_chars // 3)
-    outer_slice = outer_text[:outer_cap].rstrip() if len(outer_text) > outer_cap else outer_text
-    entries: list[str] = []
-    for item in encap:
+    entries_full: list[str] = []
+    encap_bounded: list[dict] = []
+    for item in encap_full:
         banner = (
             f"[BIJGEVOEGD BERICHT — {item['content_type']}] "
             "(teruggestuurd oorspronkelijk bericht in bounce — NIET van deze mailserver)"
@@ -2452,35 +2571,64 @@ def body_analysis(msg: EmailMessage, max_chars: int = 6000) -> dict:
             header_lines.append(f"Subject: {item['subject']}")
         if item["text"] or len(header_lines) > 1:
             head = "\n".join(header_lines)
-            entries.append(f"{head}\n\n{item['text']}" if item["text"] else head)
+            entries_full.append(f"{head}\n\n{item['text']}" if item["text"] else head)
+        encap_bounded.append({
+            "content_type": item["content_type"],
+            "from": item["from"],
+            "to": item["to"],
+            "subject": item["subject"],
+            "date": item["date"],
+            "plain": item["plain"][:max_chars],
+            "html": item["html"][:max_chars],
+            "divergent": item["divergent"],
+            "text": item["text"][:max_chars],
+        })
 
-    blocks: list[str] = []
-    if entries:
-        sep_overhead = (2 if outer_slice else 0) + 2 * max(0, len(entries) - 1)
-        avail = max(0, max_chars - len(outer_slice) - sep_overhead)
-        per_item = avail // len(entries)
-        if per_item > 0:
-            for entry in entries:
-                piece = entry[:per_item].rstrip()
-                if piece:
-                    blocks.append(piece)
+    full_combined, full_encap_clipped = _combine_encapsulated_text(
+        outer_full_text, entries_full, scan_cap, is_dsn=is_dsn
+    )
+    combined_text, bounded_encap_clipped = _combine_encapsulated_text(
+        outer_text, entries_full, max_chars, is_dsn=is_dsn
+    )
 
-    parts_out = ([outer_slice] if outer_slice else []) + blocks
-    combined_text = "\n\n".join(parts_out)[:max_chars]
-
+    outer_cap = max(0, (max_chars * 2) // 3) if is_dsn else max(0, max_chars // 3)
     plain_cap = outer_plain_b[:outer_cap].rstrip() if len(outer_plain_b) > outer_cap else outer_plain_b
     html_cap = outer_html_b[:outer_cap].rstrip() if len(outer_html_b) > outer_cap else outer_html_b
-    plain_chunks = ([plain_cap] if plain_cap else []) + [item["plain"] for item in encap if item["plain"]]
-    html_chunks = ([html_cap] if html_cap else []) + [item["html"] for item in encap if item["html"]]
+    plain_chunks = ([plain_cap] if plain_cap else []) + [item["plain"] for item in encap_bounded if item["plain"]]
+    html_chunks = ([html_cap] if html_cap else []) + [item["html"] for item in encap_bounded if item["html"]]
     plain_out = "\n\n".join(plain_chunks)[:max_chars]
     html_out = "\n\n".join(html_chunks)[:max_chars]
-    divergent = outer_divergent if is_dsn else (outer_divergent or any(item["divergent"] for item in encap))
+    divergent = outer_divergent if is_dsn else (outer_divergent or any(item["divergent"] for item in encap_full))
+
+    if outer_full_clipped or full_encap_clipped:
+        budget.mark_omitted("body_scan_limit")
+    det_clipped = bool(
+        outer_full_clipped
+        or full_encap_clipped
+        or budget.truncated
+        or soft_limited
+        or any(item.get("clipped") for item in encap_full)
+    )
+    total_chars = None if det_clipped else len(full_combined)
+    returned_chars = len(combined_text)
+    body_truncated = bool(
+        det_clipped
+        or outer_bounded_clipped
+        or bounded_encap_clipped
+        or (total_chars is not None and returned_chars < total_chars)
+    )
     return {
         "text": combined_text,
         "plain": plain_out,
         "html": html_out,
         "divergent": divergent,
-        "encapsulated": encap,
+        "encapsulated": encap_bounded,
+        "full_text": full_combined,
+        "body_chars_returned": returned_chars,
+        "body_chars_total": total_chars,
+        "body_truncated": body_truncated,
+        "deterministic_truncated": det_clipped,
+        "omitted_parts": list(dict.fromkeys(budget.omitted_parts)),
     }
 
 
@@ -2488,7 +2636,7 @@ def body_text(msg: EmailMessage, max_chars: int = 6000) -> str:
     return body_analysis(msg, max_chars)["text"]
 
 
-PAYMENT_BODY_SCAN_CHARS = 65536
+PAYMENT_BODY_SCAN_CHARS = DETERMINISTIC_BODY_SCAN_CHARS
 
 
 def payment_body_parts(msg: EmailMessage, max_chars: int = PAYMENT_BODY_SCAN_CHARS) -> dict:

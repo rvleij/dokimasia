@@ -42,7 +42,7 @@ from dataclasses import replace
 # broke the first time (commit ca6af66).
 from .baseline import DORMANT_DAYS, human_trusted, own_domain_status, raising_devs
 from .classify import CATEGORIES
-from .features import _words, bulk_reason
+from .features import _words, bulk_reason, bulk_suppression_authenticated
 from .signals import DEV_TEXTS
 from . import attachment_channel, bills, decision_trace as trace, policy
 
@@ -649,7 +649,9 @@ def assess_contact(*, signals: dict, verdict, body: str, links, attachments,
     )
     uncertain = low_conf_or_invalid or other_uncertain
     wants, _ = channel_signals(verdict=verdict, body=body, links=links, attachments=attachments)
-    routine = bool(signals.get('bulk')) or verdict.category in ('notification', 'newsletter', 'bill')
+    _sig_auth = signals.get('auth') if isinstance(signals.get('auth'), dict) else {}
+    _trusted_bulk = bool(signals.get('bulk') and bulk_suppression_authenticated(_sig_auth))
+    routine = _trusted_bulk or verdict.category in ('notification', 'newsletter', 'bill')
     changed = pay.get('changed')
     if changed or any(key != 'attachment_open' for key in severer):
         kind = 'D'
@@ -932,7 +934,7 @@ def should_escalate(*, msg, facts: dict, verdict, auth: dict, history_hits: int,
             # decides after the shared sanity gates.
 
     bulk = bulk_reason(msg)
-    if bulk:
+    if bulk and bulk_suppression_authenticated(auth):
         trace.check("escalation", "suppressed", "bulk_mail")
         return False, [f"bulkmail ({bulk})"]
     if getattr(verdict, "category", "") in ("newsletter", "notification"):

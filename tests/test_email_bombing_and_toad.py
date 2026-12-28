@@ -625,11 +625,18 @@ class TacticMemoryShouldLookupTests(unittest.TestCase):
             composite_drift={"composite_triggered": True},
             first_time_sensitive_ask=True,
         )
-        # bulk
+        # authenticated bulk suppresses; unauthenticated bulk does not
         self.assertFalse(
             tm.should_lookup(
                 facts=self.facts_ext,
-                signals={**self.established_signals, "bulk": "list-id"},
+                signals={**self.established_signals, "bulk": "list-id", "auth": {"dmarc": "pass"}},
+                **kwargs,
+            )
+        )
+        self.assertTrue(
+            tm.should_lookup(
+                facts=self.facts_ext,
+                signals={**self.established_signals, "bulk": "list-id", "auth": {}},
                 **kwargs,
             )
         )

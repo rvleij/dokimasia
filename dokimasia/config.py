@@ -57,13 +57,18 @@ class DeliveryCfg:
     matrix_dm: str = ""
 
 
+DEFAULT_LLM_MAX_BODY_CHARS = 24000
+DEFAULT_INVESTIGATOR_MAX_BODY_CHARS = 48000
+MAX_CONFIGURED_BODY_CHARS = 131_072
+
+
 @dataclasses.dataclass(frozen=True)
 class LlmCfg:
     base_url: str = DEFAULT_LLM_BASE_URL
     model: str = "deepseek-v4.1-flash"
     key_env: str = DEFAULT_LLM_KEY_ENV
     timeout: int = 45
-    max_body_chars: int = 6000
+    max_body_chars: int = DEFAULT_LLM_MAX_BODY_CHARS
     # A cap, not a spend: 0 means unlimited (omit max_tokens from request payload), which avoids
     # truncating reasoning models whose hidden thinking tokens count against completion_tokens.
     max_tokens: int = 2000
@@ -72,6 +77,9 @@ class LlmCfg:
     # Default-on transient visible PDF text excerpt in prompts when DOKIMASIA_ATTACHMENT_EXTRACTION=1.
     # Set false (or DOKIMASIA_SHARE_PDF_TEXT=0) to opt out; Office raw text is never sent.
     share_pdf_text: bool = True
+    # Tracks whether [llm].max_body_chars was explicitly configured so Round 2 never silently
+    # enlarges an operator's explicit body/sharing limit when [investigator_llm].max_body_chars is omitted.
+    max_body_chars_explicit: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -79,15 +87,20 @@ class InvestigatorLlmCfg:
     """Optional dedicated LLM config for the Phase-2 investigator harness (`[investigator_llm]`).
 
     Unset (`""` / `None`) fields fall back field-by-field to `[llm]` via
-    `effective_investigator_llm(cfg)`. Explicit `max_tokens = 0` means unlimited (omit cap),
-    and explicit `temperature = "omit"` sets `temperature_omit = True` so `[investigator_llm]`
-    can omit `temperature` even when `[llm]` specifies a numeric value.
+    `effective_investigator_llm(cfg)`, except `max_body_chars`: when neither `[llm]` nor
+    `[investigator_llm]` specifies an explicit limit, Round 2 resolves independently to
+    `DEFAULT_INVESTIGATOR_MAX_BODY_CHARS` (48,000); when `[llm].max_body_chars` is explicitly
+    configured, Round 2 preserves it unless `[investigator_llm].max_body_chars` overrides it.
+    Explicit `max_tokens = 0` means unlimited (omit cap), and explicit `temperature = "omit"`
+    sets `temperature_omit = True` so `[investigator_llm]` can omit `temperature` even when
+    `[llm]` specifies a numeric value.
     """
 
     base_url: str = ""
     model: str = ""
     key_env: str = ""
     timeout: int | None = None
+    max_body_chars: int | None = None
     max_tokens: int | None = None
     max_steps: int = 8
     wall_clock_s: float = 300.0
@@ -799,9 +812,10 @@ def _llm(raw: object) -> LlmCfg:
     timeout = raw.get("timeout", LlmCfg.timeout)
     if type(timeout) is not int or timeout < 1:
         raise ValueError("[llm].timeout must be an integer >= 1")
+    max_body_chars_explicit = "max_body_chars" in raw
     max_body_chars = raw.get("max_body_chars", LlmCfg.max_body_chars)
-    if type(max_body_chars) is not int or max_body_chars < 1:
-        raise ValueError("[llm].max_body_chars must be an integer >= 1")
+    if type(max_body_chars) is not int or max_body_chars < 1 or max_body_chars > MAX_CONFIGURED_BODY_CHARS:
+        raise ValueError(f"[llm].max_body_chars must be an integer between 1 and {MAX_CONFIGURED_BODY_CHARS}")
     max_tokens = raw.get("max_tokens", LlmCfg.max_tokens)
     if type(max_tokens) is not int or max_tokens < 0:
         raise ValueError("[llm].max_tokens must be an integer >= 0")
@@ -823,6 +837,7 @@ def _llm(raw: object) -> LlmCfg:
         reasoning_effort=reasoning_effort,
         temperature=temperature,
         share_pdf_text=share_pdf_text,
+        max_body_chars_explicit=max_body_chars_explicit,
     )
 
 
@@ -852,6 +867,14 @@ def _investigator_llm(raw: object) -> InvestigatorLlmCfg:
         if type(t_raw) is not int or t_raw < 0:
             raise ValueError("[investigator_llm].timeout must be an integer >= 0")
         timeout = t_raw if t_raw > 0 else None
+    max_body_chars: int | None = None
+    if "max_body_chars" in raw:
+        mb_raw = raw["max_body_chars"]
+        if type(mb_raw) is not int or mb_raw < 1 or mb_raw > MAX_CONFIGURED_BODY_CHARS:
+            raise ValueError(
+                f"[investigator_llm].max_body_chars must be an integer between 1 and {MAX_CONFIGURED_BODY_CHARS}"
+            )
+        max_body_chars = mb_raw
     max_tokens: int | None = None
     if "max_tokens" in raw:
         mt_raw = raw["max_tokens"]
@@ -883,6 +906,7 @@ def _investigator_llm(raw: object) -> InvestigatorLlmCfg:
         model=str(raw.get("model", "")).strip(),
         key_env=str(raw.get("key_env", "")).strip(),
         timeout=timeout,
+        max_body_chars=max_body_chars,
         max_tokens=max_tokens,
         max_steps=max_steps,
         wall_clock_s=float(wall_clock_s),
@@ -893,7 +917,12 @@ def _investigator_llm(raw: object) -> InvestigatorLlmCfg:
 
 
 def effective_investigator_llm(cfg: Config) -> LlmCfg:
-    """Resolve the effective LlmCfg for Phase-2 lanes, falling back field-by-field to `cfg.llm`."""
+    """Resolve the effective LlmCfg for Phase-2 lanes, falling back field-by-field to `cfg.llm`.
+
+    When `[investigator_llm].max_body_chars` is omitted, preserve any explicit `[llm].max_body_chars`
+    (including small local-model limits and explicit data-sharing bounds); otherwise default
+    independently to `DEFAULT_INVESTIGATOR_MAX_BODY_CHARS` (48,000).
+    """
     inv = getattr(cfg, "investigator_llm", None) or InvestigatorLlmCfg()
     base = cfg.llm
     eff_timeout = (
@@ -906,6 +935,18 @@ def effective_investigator_llm(cfg: Config) -> LlmCfg:
         if inv.max_tokens is not None
         else base.max_tokens
     )
+    inv_body = getattr(inv, "max_body_chars", None)
+    base_body = int(getattr(base, "max_body_chars", DEFAULT_LLM_MAX_BODY_CHARS) or DEFAULT_LLM_MAX_BODY_CHARS)
+    base_body_explicit = bool(
+        getattr(base, "max_body_chars_explicit", False)
+        or base_body != DEFAULT_LLM_MAX_BODY_CHARS
+    )
+    if inv_body is not None:
+        eff_max_body_chars = int(inv_body)
+    elif base_body_explicit:
+        eff_max_body_chars = base_body
+    else:
+        eff_max_body_chars = DEFAULT_INVESTIGATOR_MAX_BODY_CHARS
     eff_effort = (
         (getattr(inv, "reasoning_effort", "") or "").strip().lower()
         or (getattr(base, "reasoning_effort", "") or "").strip().lower()
@@ -921,10 +962,12 @@ def effective_investigator_llm(cfg: Config) -> LlmCfg:
         model=(inv.model or "").strip() or base.model,
         key_env=(inv.key_env or "").strip() or base.key_env,
         timeout=eff_timeout,
-        max_body_chars=base.max_body_chars,
+        max_body_chars=eff_max_body_chars,
         max_tokens=eff_max_tokens,
         reasoning_effort=eff_effort,
         temperature=eff_temperature,
+        share_pdf_text=getattr(base, "share_pdf_text", True),
+        max_body_chars_explicit=bool(inv_body is not None or base_body_explicit),
     )
 
 

@@ -522,12 +522,13 @@ class TestBehavioralV2EndToEnd(unittest.TestCase):
             return action, captured, store
 
         # 1. Auto-labeled sparse mature contact -> human_trusted=False -> ask_sparse_mature
+        #    With can_enqueue=0 (queue unavailable), required level-0 review fails closed to flag_only.
         action1, cap1, _ = _run_case(
             relation={"kind": "collega", "kind_source": "auto", "in_n": 4, "out_n": 2, "dev_kinds": []},
         )
         self.assertEqual(len(cap1), 1)
         kw1, res1 = cap1[0]
-        self.assertEqual(action1, "none")
+        self.assertEqual(action1, "flag_only")
         self.assertFalse(kw1["human_trusted"])
         self.assertTrue(res1["investigate"])
         self.assertTrue(res1["hold_alert"])
@@ -540,7 +541,7 @@ class TestBehavioralV2EndToEnd(unittest.TestCase):
         )
         self.assertEqual(len(cap1b), 1)
         kw1b, res1b = cap1b[0]
-        self.assertEqual(action1b, "none")
+        self.assertEqual(action1b, "flag_only")
         self.assertFalse(kw1b["human_trusted"])
         self.assertTrue(res1b["investigate"])
         self.assertEqual(res1b["reasons"], ["ask_sparse_mature:off_channel"])

@@ -139,11 +139,12 @@ class TriggerTest(unittest.TestCase):
         self.assertIn("reply", joined)
 
     def test_generic_vendor_marketing_does_not(self):
-        """haimaker.ai: real company, real offer, no dossier. The List-Unsubscribe header is
-        what makes it bulk; phase 0 measured that escalating this class is pure waste."""
+        """haimaker.ai: real company, real offer, no dossier. Authenticated List-Unsubscribe
+        is what makes it trusted bulk; phase 0 measured that escalating this class is pure waste."""
         ok, reasons = escalate(msg_from("haimaker <support@hello.haimaker.ai>",
                                         "Early access: dedicated GPUs", HAIMAKER,
-                                        List_Unsubscribe="<https://unsubscribe.resend.com/x>"))
+                                        List_Unsubscribe="<https://unsubscribe.resend.com/x>"),
+                               auth={"dmarc": "pass"})
         self.assertFalse(ok)
         self.assertIn("bulkmail", " ".join(reasons))
 

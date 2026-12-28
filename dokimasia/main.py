@@ -434,7 +434,11 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             thread_hist = []
             trace.check("thread_history", "skipped", "history_unavailable", level=thread_level)
     with telemetry.span("body"):
-        body_info = features.body_analysis(msg, cfg.llm.max_body_chars)
+        body_info = features.body_analysis(
+            msg,
+            cfg.llm.max_body_chars,
+            scan_chars=features.DETERMINISTIC_BODY_SCAN_CHARS,
+        )
     body = body_info["text"]
     from . import attachment_text
     empty_att_findings = {
@@ -637,7 +641,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             thread_pivot=thread_pivot,
             trusted_link_hosts=[h for s, h in trusted_link_hosts if s == domain],
             sender_domain=domain,
-            is_bulk=bool(features.bulk_reason(msg)),
+            is_bulk=bool(features.bulk_reason(msg) and features.bulk_suppression_authenticated(auth)),
         )
     sender_known_links = (style_drift or {}).get("known_link_domains")
     domain_known_links = (domain_style or {}).get("known_link_domains")
@@ -818,15 +822,16 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
     # Office links, encrypted PDFs, active_content already escalated, and >8 inline
     # images) remain in attachment_coverage without blocking learning or auto-clearing.
     inspection = set()
-    if features.message_soft_limits():
+    body_truncated_p1 = bool(body_info.get("body_truncated"))
+    body_det_truncated = bool(body_info.get("deterministic_truncated"))
+    body_chars_total = body_info.get("body_chars_total")
+    body_omitted_parts = list(body_info.get("omitted_parts") or ())
+    if features.message_soft_limits() or body_det_truncated:
         inspection.add('inspection_limit')
         trace.check("body_coverage", "insufficient_evidence", "inspection_incomplete")
-    elif trace.enabled() and type(cfg.llm.max_body_chars) is int:
-        # The extractor returns a bounded slice, not proof that the full body
-        # was decoded. A slice ending exactly at the budget might be truncated.
-        bounded = max(len(body_info[key]) for key in ("plain", "html", "text")) >= cfg.llm.max_body_chars
-        trace.check("body_coverage", "insufficient_evidence" if bounded else "no_match",
-                    "body_limit_reached" if bounded else "no_limit_reported")
+    elif trace.enabled():
+        trace.check("body_coverage", "insufficient_evidence" if body_truncated_p1 else "no_match",
+                    "body_limit_reached" if body_truncated_p1 else "no_limit_reported")
     for gap in gaps:
         st = gap.get('status')
         if st == 'disabled':
@@ -1112,20 +1117,46 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             mailbox_profile=getattr(cfg, "mailbox_profile", None),
         )
 
+    sig["learned_spam"] = learned_spam
+    if body_truncated_p1:
+        sig["body_truncated_phase1"] = True
+    if body_det_truncated:
+        sig["body_deterministic_truncated"] = True
+    if body_chars_total is not None:
+        sig["body_chars_total"] = body_chars_total
+    if body_omitted_parts:
+        sig["body_omitted_parts"] = body_omitted_parts
+    p1_incomplete_reasons: list[str] = []
+    if "inspection_limit" in inspection:
+        p1_incomplete_reasons.append("soft_limit")
+    if "inspection_attachment" in inspection:
+        p1_incomplete_reasons.append("attachment_gap")
+    if "inspection_model" in inspection:
+        p1_incomplete_reasons.append("model_invalid")
+    if links_truncated:
+        p1_incomplete_reasons.append("links_truncated")
+    if sig.get("link_occurrences_incomplete"):
+        p1_incomplete_reasons.append("link_occurrences_truncated")
+    if body_det_truncated:
+        p1_incomplete_reasons.append("body_truncated_deterministic")
+    sig["inspection_incomplete"] = bool(p1_incomplete_reasons)
+    if p1_incomplete_reasons:
+        sig["inspection_incomplete_reasons"] = p1_incomplete_reasons
+
     gate_available = isinstance(store, Store)
     gate_enabled = gate_available and _investigator_harness_enabled()
     if gate_available:
         trace.context(investigator=gate_enabled)
-    if gate_enabled:
-        _from_addr_lc = str(facts.get('from_addr') or '').strip().lower()
-        _trusted_lc = {str(a).strip().lower() for a in (cfg.trusted_senders or ()) if str(a).strip()}
-        _inv_human_trusted = bool(
-            baseline_mod.human_trusted(
-                (relation or {}).get('kind'),
-                (relation or {}).get('kind_source'),
-            )
-            or (_from_addr_lc and _from_addr_lc in _trusted_lc)
+    _from_addr_lc = str(facts.get('from_addr') or '').strip().lower()
+    _trusted_lc = {str(a).strip().lower() for a in (cfg.trusted_senders or ()) if str(a).strip()}
+    _inv_human_trusted = bool(
+        baseline_mod.human_trusted(
+            (relation or {}).get('kind'),
+            (relation or {}).get('kind_source'),
         )
+        or (_from_addr_lc and _from_addr_lc in _trusted_lc)
+    )
+    if gate_enabled:
         inv_gate = evaluate_gate(sig)
         if inv_gate.get('investigate'):
             review_reason = "gate_triggered"
@@ -1135,10 +1166,14 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             review_reason = "no_gate_matched"
             trace.check("review_gate", "no_match", review_reason)
     else:
+        # Evaluate Doubt Gate even when Investigator is disabled so required level-0
+        # reviews fail closed to visible human review instead of silently exiting clean.
+        inv_gate = evaluate_gate(sig) if gate_available else None
         review_reason = "investigator_disabled" if gate_available else "gate_unavailable"
         trace.check("review_gate", "skipped", review_reason)
     hold_phase1 = bool(
-        'inspection_model' not in inspection
+        gate_enabled
+        and 'inspection_model' not in inspection
         and investigator_wake is not None
         and inv_uv > 0
         and inv_gate
@@ -1201,21 +1236,6 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             and (decision.level or investigated or (inv_gate or {}).get("investigate"))
             and hasattr(store, "shape_link_history")):
         history = store.shape_link_history(facts["from_addr"], message_id)
-    sig["learned_spam"] = learned_spam
-    p1_incomplete_reasons: list[str] = []
-    if "inspection_limit" in inspection:
-        p1_incomplete_reasons.append("soft_limit")
-    if "inspection_attachment" in inspection:
-        p1_incomplete_reasons.append("attachment_gap")
-    if "inspection_model" in inspection:
-        p1_incomplete_reasons.append("model_invalid")
-    if links_truncated:
-        p1_incomplete_reasons.append("links_truncated")
-    if sig.get("link_occurrences_incomplete"):
-        p1_incomplete_reasons.append("link_occurrences_truncated")
-    sig["inspection_incomplete"] = bool(p1_incomplete_reasons)
-    if p1_incomplete_reasons:
-        sig["inspection_incomplete_reasons"] = p1_incomplete_reasons
     if not investigated:
         telemetry.event("flag_investigation", "skipped", 0, held=hold_phase1)
     if investigated:
@@ -1727,10 +1747,10 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         inv_job_id = None
         if inv_gate and inv_gate.get('investigate'):
             evidence['investigator_gate'] = dict(inv_gate, hold_active=hold_phase1)
-            if inv_uv <= 0:
+            if gate_enabled and inv_uv <= 0:
                 review_reason = "queue_unavailable"
                 telemetry.event("enqueue", "unavailable", 0, queued=False, gates=pipeline_metrics.gate_codes(inv_gate))
-            if inv_uv > 0:
+            if gate_enabled and inv_uv > 0:
                 inv_payload = investigator_worker.build_job_payload(
                     facts=facts, auth=sig['auth'], signals=inv_sig, verdict=verdict,
                     decision=decision, links=all_links, attachments=attachments,
@@ -1792,20 +1812,13 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         unscheduled_required_investigation = bool(
             inv_job_id is None and inv_gate and inv_gate.get('required_investigation')
         )
-        queue_rejected_required = bool(
-            inv_uv > 0 and unscheduled_required_investigation
-        )
-        # Fail-closed when a required level-0 investigation is rejected by the DB queue (or
-        # cannot enqueue for an unanchored/changed IBAN): escalate to level-1 human review
-        # so the message is never silently cleared or stamped Checked.
+        # Fail-closed whenever a required level-0 investigation cannot be durably scheduled
+        # (worker disabled, missing UIDVALIDITY, queue unavailable/rejected, or unconfirmed
+        # duplicate insert): escalate to level-1 human review so the message is never silently
+        # cleared, learned, or stamped Checked. Stronger actions remain untouched.
         required_fail_closed_level0 = bool(
             decision.level == 0
             and unscheduled_required_investigation
-            and (
-                queue_rejected_required
-                or "unanchored_or_changed_iban" in (inv_gate.get('reasons') or ())
-                or "payment_anchor_changed" in (inv_gate.get('reasons') or ())
-            )
         )
         if required_fail_closed_level0:
             fail_reasons = list(decision.reasons) + [

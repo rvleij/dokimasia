@@ -48,7 +48,7 @@ class ReviewTraceTests(unittest.TestCase):
         self.assertEqual(gate["reasons"], ["sender_first_time_sensitive_ask:credentials"])
         self.assertEqual(records(events, "gate_first_sensitive_ask")[0]["baseline"], "established")
 
-        args.update(signals={"bulk": True}, verdict=replace(verdict, confidence=0.5))
+        args.update(signals={"bulk": True, "auth": {"dmarc": "pass"}}, verdict=replace(verdict, confidence=0.5))
         gate, events = self.parity(lambda: investigator.evaluate_doubt_gate(**args))
         self.assertFalse(gate["investigate"])
         self.assertEqual(records(events, "gate_low_confidence")[0]["reason"], "bulk")

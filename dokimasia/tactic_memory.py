@@ -74,9 +74,15 @@ def should_lookup(
     first_time_sensitive_ask: bool = False,
 ) -> bool:
     """Only spend a live RAG query on cold, personal-approach, rule-flagged, or drifting mail."""
-    if signals.get("bulk"):
-        return False
+    from . import features
     auth = signals.get("auth") or {}
+    trusted_bulk = signals.get("trusted_bulk")
+    if trusted_bulk is None:
+        trusted_bulk = bool(signals.get("bulk") and features.bulk_suppression_authenticated(auth))
+    else:
+        trusted_bulk = bool(trusted_bulk and features.bulk_suppression_authenticated(auth))
+    if trusted_bulk:
+        return False
     if auth.get("local_submission") or auth.get("local_mta_injected"):
         return False
     own = (own_domain or "").strip().lower()

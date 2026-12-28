@@ -197,7 +197,7 @@ def _render_mailbox_toml(
         f"model = {_toml_str(llm_model)}\n"
         'key_env = "OPENAI_API_KEY"\n'
         "timeout = 45\n"
-        "max_body_chars = 6000\n"
+        "# max_body_chars = 24000  # defaults: 24000 (Round 1), 48000 (Round 2 [investigator_llm])\n"
         "max_tokens = 2000\n\n"
         "[actions]\n"
         f"mode = {_toml_str(mode)}\n"

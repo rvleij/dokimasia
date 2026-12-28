@@ -29,6 +29,7 @@ ENUMS = {
         "sender_style_drift", "infra_drift", "composite_behavioral_drift",
         "mailbox_ask_surprise", "flood_buried_alert_candidate", "abused_saas_novelty",
         "payment_anchor_changed", "unanchored_or_changed_iban", "identity_impersonation",
+        "body_truncated_phase1", "inspection_incomplete",
     }),
     "signals": frozenset({
         "dmarc_fail", "brand_dmarc_fail", "spf_fail_dkim_not_pass", "missing_auth_results",

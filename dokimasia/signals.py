@@ -13,8 +13,8 @@ from urllib.parse import unquote, urlparse
 
 from . import attachment_channel, fp_domains
 from .features import (FREEMAIL_REPLY_DOMAINS, SHORTENERS, abused_saas_hosts, auth_summary, body_analysis, bulk_reason,
-                       clean_extracted_url, detect_display_script_obfuscation, dsn_report_info,
-                       extract_link_occurrences, extract_links,
+                       bulk_suppression_authenticated, clean_extracted_url, detect_display_script_obfuscation,
+                       dsn_report_info, extract_link_occurrences, extract_links,
                        extract_ordered_content_links, independent_reply_redirect, is_multi_tenant_host,
                        is_neutral_dsn_help_link, is_shared_mailbox_domain, mentions_brand, message_soft_limits,
                        registrable_domain, reply_line, risky_attachments, rspamd_evidence, safe_url_hostname,
@@ -1762,6 +1762,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
 
     is_own_auth = own_domain_status(facts["from_addr"], own_domain, auth) == "authenticated"
     bulk_val = bulk_reason(msg)
+    trusted_bulk = bool(bulk_val and bulk_suppression_authenticated(auth))
 
     # Phase 1: Hidden HTML / zero-width / prompt-injection signals (monotonic).
     if isinstance(hidden_content, Mapping):
@@ -1776,7 +1777,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
         else:
             trace.check("prompt_injection_suspected", "no_match", "criteria_not_met")
             hidden = hidden_content.get("hidden_text") or hidden_content.get("zero_width")
-            if hidden and not bulk_val and not is_human_trusted and not is_own_auth:
+            if hidden and not trusted_bulk and not is_human_trusted and not is_own_auth:
                 hc_parts: list[str] = []
                 if hidden_content.get("hidden_text"):
                     hc_parts.append("verborgen HTML-tekst")
@@ -1795,7 +1796,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                 else:
                     trace.check("hidden_html_text", "triggered", "observation_only")
             elif hidden:
-                signal_trace.soft_suppressed("hidden_html_text", bulk_val, is_human_trusted)
+                signal_trace.soft_suppressed("hidden_html_text", trusted_bulk, is_human_trusted)
             else:
                 trace.check("hidden_html_text", "no_match", "criteria_not_met")
     else:
@@ -2176,7 +2177,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
             if h_ascii not in ocr_hosts_external:
                 ocr_hosts_external.append(h_ascii)
 
-    if ocr_hosts_external and not bulk_val and not is_human_trusted and not is_own_auth:
+    if ocr_hosts_external and not trusted_bulk and not is_human_trusted and not is_own_auth:
         ocr_msg = "externe link in afbeelding/gescande bijlage (OCR): " + ", ".join(ocr_hosts_external[:3])
         hits.append(ocr_msg)
         signal_codes.add("ocr_link_host")
@@ -2186,7 +2187,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
         else:
             trace.check("ocr_link_host", "triggered", "observation_only")
     elif ocr_hosts_external:
-        signal_trace.soft_suppressed("ocr_link_host", bulk_val, is_human_trusted)
+        signal_trace.soft_suppressed("ocr_link_host", trusted_bulk, is_human_trusted)
     elif att_findings.get("ocr_timed_out") or att_findings.get("budget_exceeded"):
         trace.check("ocr_link_host", "insufficient_evidence", "inspection_incomplete")
     elif att_findings.get("ocr_used"):
@@ -2194,7 +2195,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
     else:
         trace.check("ocr_link_host", "skipped", "input_unavailable")
 
-    if att_link_hosts_ext and not bulk_val and not is_human_trusted and not is_own_auth:
+    if att_link_hosts_ext and not trusted_bulk and not is_human_trusted and not is_own_auth:
         att_msg = "externe link in bijlage: " + ", ".join(att_link_hosts_ext[:3])
         hits.append(att_msg)
         signal_codes.add("attachment_external_link")
@@ -2228,7 +2229,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
             hits.append(sh_msg)
             raise_to("attachment_shortened_link", "review", sh_msg)
     elif att_link_hosts_ext:
-        signal_trace.soft_suppressed("attachment_external_link", bulk_val, is_human_trusted)
+        signal_trace.soft_suppressed("attachment_external_link", trusted_bulk, is_human_trusted)
     elif att_link_suppressed_reasons:
         trace.check("attachment_external_link", "suppressed", sorted(att_link_suppressed_reasons)[0])
     elif "link_hosts" in att_findings:
@@ -2244,7 +2245,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
         extra_domains=extra_saas_domains or (),
     )
     saas_novel: list[str] = []
-    if saas_raw and not bulk_val and not is_human_trusted and not is_own_auth:
+    if saas_raw and not trusted_bulk and not is_human_trusted and not is_own_auth:
         known_link_doms = {
             registrable_domain(str(d))
             for d in (*(sender_known_link_domains or ()), *(domain_known_link_domains or ()))
@@ -2272,13 +2273,13 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
         else:
             trace.check("abused_saas_novelty", "no_match", "known_hosts")
     elif saas_raw:
-        signal_trace.soft_suppressed("abused_saas_novelty", bulk_val, is_human_trusted)
+        signal_trace.soft_suppressed("abused_saas_novelty", trusted_bulk, is_human_trusted)
     else:
         trace.check("abused_saas_novelty", "no_match", "criteria_not_met")
 
     # Phase 4 + v2: Declarative community tactic pack evaluation (soft signals only; ReDoS-free).
     community_tactic_hits: list[dict] = []
-    if tactic_rules and not bulk_val and not is_human_trusted and not is_own_auth:
+    if tactic_rules and not trusted_bulk and not is_human_trusted and not is_own_auth:
         from . import detection_packs as _dp
         att_exts = sorted({
             "." + (part.get_filename() or "").rsplit(".", 1)[-1].lower()
@@ -2324,7 +2325,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
         else:
             trace.check("community_tactic_match", "no_match", "criteria_not_met")
     elif tactic_rules:
-        signal_trace.soft_suppressed("community_tactic_match", bulk_val, is_human_trusted)
+        signal_trace.soft_suppressed("community_tactic_match", trusted_bulk, is_human_trusted)
     else:
         trace.check("community_tactic_match", "skipped", "input_unavailable")
 
@@ -2333,7 +2334,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
     callback_matched = isinstance(callback_signals, Mapping) and callback_signals.get("matched")
     if (
         callback_matched
-        and not bulk_val
+        and not trusted_bulk
         and not is_human_trusted
         and not is_own_auth
         and (
@@ -2470,7 +2471,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
             "facts": facts, "auth": auth, "hits": hits, "hard_hits": hard_hits,
             "signal_codes": sorted(signal_codes),
             "hard": bool(hard_hits), "floor": floor, "covered": covered,
-            "bulk": bulk_val, "spam_score": score, "rspamd": ra,
+            "bulk": bulk_val, "trusted_bulk": trusted_bulk, "spam_score": score, "rspamd": ra,
             "rspamd_caught": caught,
             "history_hits": history_hits, "sent_to": sent_to,
             "first_contact": first_contact and personal_contact,

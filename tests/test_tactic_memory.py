@@ -42,7 +42,12 @@ class TacticMemoryOfflineTests(unittest.TestCase):
             facts=facts_ext, signals={"first_contact": False, "floor": "review", "auth": {}},
             personal_score=0, own_domain="example.com"))
         self.assertFalse(tm.should_lookup(
-            facts=facts_ext, signals={"first_contact": True, "bulk": "list-id", "floor": "safe", "auth": {}},
+            facts=facts_ext,
+            signals={"first_contact": True, "bulk": "list-id", "floor": "safe", "auth": {"dmarc": "pass"}},
+            personal_score=1, own_domain="example.com"))
+        self.assertTrue(tm.should_lookup(
+            facts=facts_ext,
+            signals={"first_contact": True, "bulk": "list-id", "floor": "safe", "auth": {}},
             personal_score=1, own_domain="example.com"))
         self.assertFalse(tm.should_lookup(
             facts=facts_own, signals={"first_contact": True, "floor": "review", "auth": {}},

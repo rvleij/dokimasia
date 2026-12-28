@@ -87,7 +87,7 @@ mode = "flag_only"
         self.assertEqual(eff.key_env, "PRIMARY_API_KEY")
         self.assertEqual(eff.timeout, 35)
         self.assertEqual(eff.max_tokens, 1900)
-        self.assertEqual(eff.max_body_chars, cfg.llm.max_body_chars)
+        self.assertEqual(eff.max_body_chars, config.DEFAULT_INVESTIGATOR_MAX_BODY_CHARS)
 
     def test_partial_investigator_llm_merges_field_by_field(self):
         cfg = self._load(
@@ -197,10 +197,17 @@ class DoubtGateTests(unittest.TestCase):
     def test_bulk_newsletter_low_confidence_skips_investigation(self):
         v = classify.Verdict(verdict="safe", confidence=0.60, category="newsletter")
         d = policy.Decision(action="none", level=0)
-        res = investigator.evaluate_doubt_gate(verdict=v, signals={"bulk": True}, decision=d)
+        res = investigator.evaluate_doubt_gate(
+            verdict=v, signals={"bulk": True, "auth": {"dmarc": "pass"}}, decision=d
+        )
         self.assertFalse(res["investigate"])
         self.assertFalse(res["hold_alert"])
         self.assertEqual(res["reasons"], [])
+        res_unauth = investigator.evaluate_doubt_gate(
+            verdict=v, signals={"bulk": True, "auth": {"dmarc": "fail"}}, decision=d
+        )
+        self.assertTrue(res_unauth["investigate"])
+        self.assertIn("low_confidence_safe", res_unauth["reasons"])
 
     def test_low_confidence_non_bulk_safe_investigates_and_holds_alert(self):
         v = classify.Verdict(verdict="safe", confidence=0.72, category="correspondence")
@@ -322,10 +329,10 @@ class DoubtGateTests(unittest.TestCase):
         )
         self.assertFalse(res_trusted["investigate"])
 
-        # Bulk sparse mature contact -> exempted from ask_sparse_mature
+        # Authenticated bulk sparse mature contact -> exempted from ask_sparse_mature
         res_bulk = investigator.evaluate_doubt_gate(
             verdict=v,
-            signals={"bulk": True},
+            signals={"bulk": True, "auth": {"dmarc": "pass"}},
             decision=d,
             identity_ctx={"maturity_tier": "mature_two_way"},
             sender_prior_asks={},
@@ -333,6 +340,16 @@ class DoubtGateTests(unittest.TestCase):
             style_sample_n=2,
         )
         self.assertFalse(res_bulk["investigate"])
+        res_bulk_unauth = investigator.evaluate_doubt_gate(
+            verdict=v,
+            signals={"bulk": True, "auth": {"dmarc": "none"}},
+            decision=d,
+            identity_ctx={"maturity_tier": "mature_two_way"},
+            sender_prior_asks={},
+            domain_prior_asks={},
+            style_sample_n=2,
+        )
+        self.assertTrue(res_bulk_unauth["investigate"])
 
         # Established (style_sample_n >= 5) human-trusted contact STILL triggers
         # sender_first_time_sensitive_ask (preserves BEC/VEC protection on established contacts)
