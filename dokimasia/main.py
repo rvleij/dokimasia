@@ -1274,34 +1274,6 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
     if not investigated:
         telemetry.event("flag_investigation", "skipped", 0, held=hold_phase1)
     if investigated:
-        imap_ctx = None
-        if (_imap_context_enabled() and _second_opinion_ai_enabled()
-                and box is not None and getattr(box, 'conn', None) is not None):
-            from . import imap_context as _imap_ctx
-            try:
-                from . import i18n as _i18n
-                with telemetry.span("imap_context"):
-                    imap_ctx = _imap_ctx.gather_doubt_context(
-                        box,
-                        msg=msg,
-                        facts=facts,
-                        refs=refs,
-                        subject_key_text=subj_key,
-                        exclude_uid=uid,
-                        exclude_mid=message_id,
-                        claimed_org=verdict.claimed_org,
-                        auth=sig['auth'],
-                        enable_full_body=_imap_full_body_enabled(),
-                        lang=_i18n.active_language(),
-                    )
-                if imap_ctx and imap_ctx.get('inspection_limit'):
-                    inspection.add('inspection_limit')
-            except _imap_ctx.ImapRestoreError:
-                raise
-            except Exception as exc:
-                log.warning('imap doubt context unavailable: %s', type(exc).__name__)
-                imap_ctx = None
-
         def no_other_floor():
             other = recheck("alternative", "alternative_only", benign_shape=True)
             clear = (not indicators and not learned_spam and other['floor'] == 'safe' and not other['hard']
@@ -1309,31 +1281,6 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             trace.check("independent_floor", "no_match" if clear else "triggered",
                         "no_other_floor" if clear else "independent_warning", floor=other["floor"])
             return clear
-
-        def ai_reviewer(cur_report):
-            so_llm = effective_investigator_llm(cfg)
-            so_prompt = classify.build_second_opinion_prompt(
-                facts=facts, auth=sig['auth'], sig=sig, verdict=verdict,
-                relation=relation, payment=payment, vt=vt,
-                raises=cur_report.get('raises'), body=body, links=links,
-                attachments=attachments, max_body_chars=so_llm.max_body_chars,
-                rspamd_threshold=cfg.rspamd.review_score,
-                domain_relation=domain_relation,
-                thread_history=thread_hist,
-                tactics=tactic_matches,
-                infra_drift=infra_drift,
-                style_drift=style_drift,
-                thread_pivot=thread_pivot,
-                composite_drift=composite_drift,
-                imap_context=imap_ctx,
-            )
-            so_key = api_key
-            if so_llm.key_env and so_llm.key_env != cfg.llm.key_env:
-                try:
-                    so_key = classify.api_key_from_env(so_llm.key_env)
-                except classify.ClassifierError:
-                    return {"error": "missing_api_key"}
-            return classify.second_opinion(so_llm, so_prompt, so_key)
 
         pre_bill_warning = None
         if decision.bill:
@@ -1345,8 +1292,10 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                     pre_bill_warning = 'amount_outlier'
         try:
             with telemetry.span("flag_investigation") as step:
-                second_opinion = _second_opinion_ai_enabled()
-                trace.context(second_opinion=second_opinion)
+                # Legacy inline second-opinion LLM is retired (_second_opinion_ai_enabled() == False);
+                # deterministic inline DNS/RDAP young-domain escalation, lowering proofs, and fallback
+                # evidence remain active when background Stage-2 investigation is unavailable.
+                trace.context(second_opinion=False)
                 report, proof = investigation.investigate(
                     store, uid=uid, validity=validity, msg=msg, facts=facts, sig=sig,
                     decision=decision, verdict=verdict, relation=relation, payment=payment,
@@ -1354,11 +1303,11 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                     attachments=attachments or any(p.get_content_disposition() == 'attachment' for p in msg.walk()),
                     verify_floor=no_other_floor, authserv=cfg.imap.authserv_id, own_domain=own_domain(cfg),
                     allow_dns=not (learned_spam or indicators),
-                    ai_reviewer=(ai_reviewer if second_opinion else None),
+                    ai_reviewer=None,
                     pub_intel=pub_intel, learned_spam=learned_spam,
                     domain_relation=domain_relation,
                     brand_verified=brand_verified, bill_warning=pre_bill_warning,
-                    imap_context=imap_ctx, link_history=history, current_links=all_links)
+                    imap_context=None, link_history=history, current_links=all_links)
                 step.finish("partial" if report.get("ai_review_error") else "ok",
                             escalated=bool(report.get("ai_escalated")))
             report['completed'] = True

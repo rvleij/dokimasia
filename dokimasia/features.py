@@ -1861,11 +1861,13 @@ def _sanitize_encap_header(value: str, limit: int = 160) -> str:
 
 
 # The same immutable message feeds body analysis, link checks and multiple
-# policy evaluations. Scope decoded text and soft limit flags to that call.
+# policy evaluations. Scope decoded text, soft limit flags, and parsed outputs to that call.
 _decoded_parts: ContextVar[dict | None] = ContextVar("decoded_parts", default=None)
 _soft_limits: ContextVar[set[str] | None] = ContextVar("soft_limits", default=None)
+_parse_cache: ContextVar[dict | None] = ContextVar("parse_cache", default=None)
 MAX_CACHED_PARTS = 16
 MAX_CACHED_CHARS_PER_PART = 64 * 1024
+MAX_CACHED_PARSE_ENTRIES = 16
 
 
 def _note_soft_limit(kind: str) -> None:
@@ -1880,19 +1882,57 @@ def message_soft_limits() -> set[str]:
     return set(limits) if limits else set()
 
 
+def parse_cache_stats() -> dict[str, int]:
+    """Return hit/miss counters for the active message_decoding() parse cache."""
+    pc = _parse_cache.get()
+    if not isinstance(pc, dict):
+        return {"hits": 0, "misses": 0}
+    stats = pc.get("stats") or {}
+    return {"hits": int(stats.get("hits", 0)), "misses": int(stats.get("misses", 0))}
+
+
+def _cache_key_usable(obj) -> bool:
+    try:
+        hash(obj)
+        return True
+    except TypeError:
+        return False
+
+
+def _bump_parse_stat(pc: dict | None, kind: str) -> None:
+    if isinstance(pc, dict):
+        stats = pc.get("stats")
+        if isinstance(stats, dict):
+            stats[kind] = int(stats.get(kind, 0)) + 1
+
+
 @contextmanager
 def message_decoding():
     cache = {}
     limits: set[str] = set()
+    pc: dict = {
+        "dsn": {},
+        "body_raw": {},
+        "body_final": {},
+        "links": {},
+        "ordered_links": {},
+        "stats": {"hits": 0, "misses": 0},
+    }
     token = _decoded_parts.set(cache)
     limit_token = _soft_limits.set(limits)
+    parse_token = _parse_cache.set(pc)
     try:
         yield
     finally:
         cache.clear()
         limits.clear()
+        for bucket in pc.values():
+            if isinstance(bucket, dict):
+                bucket.clear()
+        pc.clear()
         _decoded_parts.reset(token)
         _soft_limits.reset(limit_token)
+        _parse_cache.reset(parse_token)
 
 
 def _decode_text_part(part: EmailMessage) -> str:
@@ -2395,6 +2435,15 @@ def dsn_report_info(msg: EmailMessage) -> dict:
     message/delivery-status child part, and an auto-generated envelope indicator
     (empty Return-Path <> or Auto-Submitted: auto-replied/auto-generated).
     """
+    pc = _parse_cache.get()
+    dsn_bucket = pc.get("dsn") if isinstance(pc, dict) else None
+    can_cache = isinstance(dsn_bucket, dict) and _cache_key_usable(msg)
+    if can_cache and msg in dsn_bucket:
+        _bump_parse_stat(pc, "hits")
+        cached = dsn_bucket[msg]
+        return {**cached, "encapsulated_recipients": list(cached["encapsulated_recipients"])}
+    if can_cache:
+        _bump_parse_stat(pc, "misses")
     ctype = (msg.get_content_type() or "").lower()
     report_type = (msg.get_param("report-type") or "").strip().lower()
     is_report = ctype == "multipart/report" and report_type == "delivery-status"
@@ -2444,7 +2493,7 @@ def dsn_report_info(msg: EmailMessage) -> dict:
     auto_sub = str(msg.get("Auto-Submitted") or "").strip().lower()
     auto_generated = auto_sub.startswith(("auto-replied", "auto-generated"))
     is_dsn = bool(is_report and has_delivery_status and (null_return_path or auto_generated))
-    return {
+    res = {
         "is_dsn": is_dsn,
         "has_delivery_status": has_delivery_status,
         "has_encapsulated_orig": has_encapsulated_orig,
@@ -2457,6 +2506,9 @@ def dsn_report_info(msg: EmailMessage) -> dict:
         "null_return_path": null_return_path,
         "auto_generated": auto_generated,
     }
+    if can_cache and len(dsn_bucket) < MAX_CACHED_PARSE_ENTRIES:
+        dsn_bucket[msg] = {**res, "encapsulated_recipients": tuple(encapsulated_recipients)}
+    return res
 
 
 DETERMINISTIC_BODY_SCAN_CHARS = 131_072
@@ -2490,6 +2542,14 @@ def _combine_encapsulated_text(
     return "\n\n".join(parts_out)[:max_chars], True
 
 
+def _copy_body_analysis_result(res: dict) -> dict:
+    return {
+        **res,
+        "encapsulated": [dict(item) for item in (res.get("encapsulated") or ())],
+        "omitted_parts": list(res.get("omitted_parts") or ()),
+    }
+
+
 def body_analysis(
     msg: EmailMessage,
     max_chars: int = 6000,
@@ -2508,23 +2568,76 @@ def body_analysis(
         max_chars,
         DETERMINISTIC_BODY_SCAN_CHARS if scan_chars is None else max(max_chars, int(scan_chars)),
     )
+    pc = _parse_cache.get()
+    body_final_bucket = pc.get("body_final") if isinstance(pc, dict) else None
+    body_raw_bucket = pc.get("body_raw") if isinstance(pc, dict) else None
+    can_cache = (
+        isinstance(body_final_bucket, dict)
+        and isinstance(body_raw_bucket, dict)
+        and _cache_key_usable(msg)
+    )
+    pre_soft_limits = message_soft_limits()
+    final_key = (msg, max_chars, scan_cap, bool(pre_soft_limits))
+    if can_cache and final_key in body_final_bucket:
+        cached_res, added_limits = body_final_bucket[final_key]
+        for kind in added_limits:
+            _note_soft_limit(kind)
+        _bump_parse_stat(pc, "hits")
+        return _copy_body_analysis_result(cached_res)
+
+    raw_key = (msg, scan_cap)
     budget = _BodyBudget()
-    outer_plain, outer_html = _own_body_parts(msg, budget)
-    outer_full_text, outer_divergent, outer_full_clipped = _merge_body_alternatives_info(
-        outer_plain, outer_html, scan_cap
-    )
-    outer_full_clipped = bool(
-        outer_full_clipped
-        or len(outer_plain) > scan_cap
-        or len(outer_html) > scan_cap
-    )
+    if can_cache and raw_key in body_raw_bucket:
+        (
+            outer_plain,
+            outer_html,
+            outer_full_text,
+            outer_divergent_full,
+            outer_full_clipped,
+            encap_full_tup,
+            raw_budget_truncated,
+            raw_budget_omitted,
+            raw_added_limits,
+        ) = body_raw_bucket[raw_key]
+        for kind in raw_added_limits:
+            _note_soft_limit(kind)
+        budget.truncated = raw_budget_truncated
+        budget.omitted_parts = list(raw_budget_omitted)
+        encap_full = [dict(item) for item in encap_full_tup]
+        _bump_parse_stat(pc, "hits")
+    else:
+        if can_cache:
+            _bump_parse_stat(pc, "misses")
+        outer_plain, outer_html = _own_body_parts(msg, budget)
+        outer_full_text, outer_divergent_full, outer_full_clipped = _merge_body_alternatives_info(
+            outer_plain, outer_html, scan_cap
+        )
+        outer_full_clipped = bool(
+            outer_full_clipped
+            or len(outer_plain) > scan_cap
+            or len(outer_html) > scan_cap
+        )
+        encap_full = encapsulated_messages(msg, max_chars=scan_cap, budget=budget)
+        raw_added_limits = tuple(sorted(message_soft_limits() - pre_soft_limits))
+        if can_cache and len(body_raw_bucket) < MAX_CACHED_PARSE_ENTRIES:
+            body_raw_bucket[raw_key] = (
+                outer_plain,
+                outer_html,
+                outer_full_text,
+                outer_divergent_full,
+                outer_full_clipped,
+                tuple(dict(item) for item in encap_full),
+                budget.truncated,
+                tuple(budget.omitted_parts),
+                raw_added_limits,
+            )
+
     outer_plain_b = outer_plain[:max_chars]
     outer_html_b = outer_html[:max_chars]
     outer_text, outer_div_bounded, outer_bounded_clipped = _merge_body_alternatives_info(
         outer_plain, outer_html, max_chars
     )
-    outer_divergent = bool(outer_divergent or outer_div_bounded)
-    encap_full = encapsulated_messages(msg, max_chars=scan_cap, budget=budget)
+    outer_divergent = bool(outer_divergent_full or outer_div_bounded)
     soft_limited = bool(message_soft_limits())
     if soft_limited:
         budget.mark_omitted("message_soft_limit")
@@ -2540,7 +2653,7 @@ def body_analysis(
             or outer_bounded_clipped
             or (total_chars is not None and returned_chars < total_chars)
         )
-        return {
+        res = {
             "text": outer_text,
             "plain": outer_plain_b,
             "html": outer_html_b,
@@ -2553,6 +2666,9 @@ def body_analysis(
             "deterministic_truncated": det_clipped,
             "omitted_parts": list(dict.fromkeys(budget.omitted_parts)),
         }
+        if can_cache and len(body_final_bucket) < MAX_CACHED_PARSE_ENTRIES * 2:
+            body_final_bucket[final_key] = (_copy_body_analysis_result(res), raw_added_limits)
+        return res
 
     is_dsn = dsn_report_info(msg)["is_dsn"]
     # For structural RFC 3464 bounces, prioritize the outer mail-server notice (2/3 budget)
@@ -2622,7 +2738,7 @@ def body_analysis(
         or bounded_encap_clipped
         or (total_chars is not None and returned_chars < total_chars)
     )
-    return {
+    res = {
         "text": combined_text,
         "plain": plain_out,
         "html": html_out,
@@ -2635,6 +2751,9 @@ def body_analysis(
         "deterministic_truncated": det_clipped,
         "omitted_parts": list(dict.fromkeys(budget.omitted_parts)),
     }
+    if can_cache and len(body_final_bucket) < MAX_CACHED_PARSE_ENTRIES * 2:
+        body_final_bucket[final_key] = (_copy_body_analysis_result(res), raw_added_limits)
+    return res
 
 
 def body_text(msg: EmailMessage, max_chars: int = 6000) -> str:
@@ -2990,20 +3109,16 @@ def _strip_quoted_plain_lines(text: str) -> str:
     return "\n".join(kept)
 
 
-def extract_ordered_content_links(
+def _extract_ordered_content_links_uncached(
     msg: EmailMessage,
     max_links: int = 120,
     *,
     skip_dsn_encapsulated: bool = False,
-) -> list[dict]:
-    """Extract ordered, non-deduplicated links from the primary unquoted representation.
-
-    Prefers HTML parts over plain-text alternatives so `multipart/alternative` duplicates
-    and quoted reply history cannot inflate counts or manufacture structural splits.
-    """
+) -> tuple[list[dict], bool]:
     leaves = list(_iter_content_leaf_parts(msg, include_dsn_encapsulated=not skip_dsn_encapsulated))
     html_links: list[dict] = []
     remaining = max(max_links * 2, MAX_URL_CANDIDATES)
+    hit_limit = False
     for part in leaves:
         if part.get_content_type() != "text/html":
             continue
@@ -3019,14 +3134,17 @@ def extract_ordered_content_links(
         for href, text in parser.anchors:
             remaining -= 1
             if remaining < 0:
-                return html_links
+                hit_limit = True
+                return html_links, hit_limit
             if not href.lower().startswith(("http://", "https://")):
                 continue
             html_links.append({"href": href, "anchor": text[:120], "source": "html"})
             if len(html_links) >= max_links:
-                return html_links
+                return html_links, hit_limit
+        if parser.truncated:
+            hit_limit = True
     if html_links:
-        return html_links
+        return html_links, hit_limit
     plain_links: list[dict] = []
     for part in leaves:
         if part.get_content_type() != "text/plain":
@@ -3040,8 +3158,52 @@ def extract_ordered_content_links(
         for href in _plain_urls(unquoted):
             plain_links.append({"href": href, "anchor": "", "source": "plain"})
             if len(plain_links) >= max_links:
-                return plain_links
-    return plain_links
+                return plain_links, hit_limit
+    return plain_links, hit_limit
+
+
+def extract_ordered_content_links(
+    msg: EmailMessage,
+    max_links: int = 120,
+    *,
+    skip_dsn_encapsulated: bool = False,
+) -> list[dict]:
+    """Extract ordered, non-deduplicated links from the primary unquoted representation.
+
+    Prefers HTML parts over plain-text alternatives so `multipart/alternative` duplicates
+    and quoted reply history cannot inflate counts or manufacture structural splits.
+    """
+    pc = _parse_cache.get()
+    bucket = pc.get("ordered_links") if isinstance(pc, dict) else None
+    can_cache = isinstance(bucket, dict) and _cache_key_usable(msg)
+    key = (msg, bool(skip_dsn_encapsulated))
+    if can_cache and key in bucket:
+        entry = bucket[key]
+        exact = entry["exact"]
+        if max_links in exact:
+            _bump_parse_stat(pc, "hits")
+            return [dict(item) for item in exact[max_links]]
+        best = entry.get("best_clean")
+        if best is not None and max_links >= 1:
+            best_max, best_links = best
+            if best_max >= max_links or len(best_links) < best_max:
+                _bump_parse_stat(pc, "hits")
+                return [dict(item) for item in best_links[:max_links]]
+    if can_cache:
+        _bump_parse_stat(pc, "misses")
+    found, hit_limit = _extract_ordered_content_links_uncached(
+        msg, max_links, skip_dsn_encapsulated=skip_dsn_encapsulated,
+    )
+    if can_cache and (key in bucket or len(bucket) < MAX_CACHED_PARSE_ENTRIES):
+        entry = bucket.setdefault(key, {"exact": {}, "best_clean": None})
+        frozen = tuple(dict(item) for item in found)
+        if len(entry["exact"]) < MAX_CACHED_PARSE_ENTRIES:
+            entry["exact"][max_links] = frozen
+        if not hit_limit and max_links >= 1:
+            prev_best = entry.get("best_clean")
+            if prev_best is None or max_links > prev_best[0]:
+                entry["best_clean"] = (max_links, frozen)
+    return found
 
 
 def summarize_link_roles(
@@ -3383,14 +3545,13 @@ def safe_url_hostname(raw: str) -> str:
     return host
 
 
-def extract_links(
+def _extract_links_uncached(
     msg: EmailMessage,
     max_links: int = 25,
     *,
     include_plain: bool = False,
     skip_dsn_encapsulated: bool = False,
-) -> list[dict]:
-    """[{href, anchor}] — HTML anchors are extracted first so plain URLs never shadow anchor mismatches."""
+) -> tuple[list[dict], bool]:
     found: list[dict] = []
     seen: set[str] = set()
     leaves = list(_iter_content_leaf_parts(msg, include_dsn_encapsulated=not skip_dsn_encapsulated))
@@ -3411,18 +3572,18 @@ def extract_links(
             remaining -= 1
             if remaining < 0:
                 _note_soft_limit("url_count")
-                return found
+                return found, True
             if not href.lower().startswith(("http://", "https://")) or href in seen:
                 continue
             seen.add(href)
             found.append({"href": href, "anchor": text[:120]})
             if len(found) >= max_links:
-                return found
+                return found, False
         if parser.truncated:
             _note_soft_limit("url_count")
-            return found
+            return found, True
     if not include_plain:
-        return found
+        return found, False
     for part in leaves:
         if part.get_content_type() != "text/plain":
             continue
@@ -3435,12 +3596,59 @@ def extract_links(
             remaining -= 1
             if remaining < 0:
                 _note_soft_limit("url_count")
-                return found
+                return found, True
             if href not in seen:
                 seen.add(href)
                 found.append({"href": href, "anchor": ""})
                 if len(found) >= max_links:
-                    return found
+                    return found, False
+    return found, False
+
+
+def extract_links(
+    msg: EmailMessage,
+    max_links: int = 25,
+    *,
+    include_plain: bool = False,
+    skip_dsn_encapsulated: bool = False,
+) -> list[dict]:
+    """[{href, anchor}] — HTML anchors are extracted first so plain URLs never shadow anchor mismatches."""
+    pc = _parse_cache.get()
+    bucket = pc.get("links") if isinstance(pc, dict) else None
+    can_cache = isinstance(bucket, dict) and _cache_key_usable(msg)
+    key = (msg, bool(include_plain), bool(skip_dsn_encapsulated))
+    if can_cache and key in bucket:
+        entry = bucket[key]
+        exact = entry["exact"]
+        if max_links in exact:
+            cached_links, hit_url_limit = exact[max_links]
+            if hit_url_limit:
+                _note_soft_limit("url_count")
+            _bump_parse_stat(pc, "hits")
+            return [dict(item) for item in cached_links]
+        best = entry.get("best_clean")
+        if best is not None and max_links >= 1:
+            best_max, best_links = best
+            if best_max >= max_links or len(best_links) < best_max:
+                _bump_parse_stat(pc, "hits")
+                return [dict(item) for item in best_links[:max_links]]
+    if can_cache:
+        _bump_parse_stat(pc, "misses")
+    found, hit_url_limit = _extract_links_uncached(
+        msg,
+        max_links,
+        include_plain=include_plain,
+        skip_dsn_encapsulated=skip_dsn_encapsulated,
+    )
+    if can_cache and (key in bucket or len(bucket) < MAX_CACHED_PARSE_ENTRIES):
+        entry = bucket.setdefault(key, {"exact": {}, "best_clean": None})
+        frozen = tuple(dict(item) for item in found)
+        if len(entry["exact"]) < MAX_CACHED_PARSE_ENTRIES:
+            entry["exact"][max_links] = (frozen, hit_url_limit)
+        if not hit_url_limit and max_links >= 1:
+            prev_best = entry.get("best_clean")
+            if prev_best is None or max_links > prev_best[0]:
+                entry["best_clean"] = (max_links, frozen)
     return found
 
 
