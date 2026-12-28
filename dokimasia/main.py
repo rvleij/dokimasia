@@ -1611,6 +1611,13 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             'participant_shift': False,
         }
     evidence['contact_assessment'] = contact
+    evidence['pre_model'] = {
+        'signal_codes': list(pre_model.get('signal_codes') or ()),
+        'hits': list(pre_model.get('hits') or ()),
+        'verified_apple_relay': pre_model.get('verified_apple_relay') is True,
+        **({'thread_pivot': pre_model['thread_pivot']} if isinstance(pre_model.get('thread_pivot'), dict) else {}),
+        **({'rspamd': pre_model['rspamd']} if isinstance(pre_model.get('rspamd'), dict) else {}),
+    }
     if contact['first_contact'] and contact['kind'] == 'A' and decision.action == 'none':
         evidence['contact_assessment']['note'] = 'eerste contact, geen verder signaal'
     evidence['model_contact'] = dict(asks_for=verdict.asks_for, novelty_only=verdict.novelty_only,

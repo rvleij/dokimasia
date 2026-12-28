@@ -33,16 +33,20 @@ POST_MODEL_SIGNAL_CODES: frozenset[str] = frozenset({
     "sender_ask_novel",
     "sender_first_time_sensitive_ask",
     "thread_ask_escalation",
+    "thread_partial_cc_drop",
+    "thread_dormant_revival",
     "mailbox_ask_surprise",
     "mailbox_high_surprise",
 })
 
-# Substrings identifying Stage-1 AI-derived hit text in legacy payloads lacking `pre_model`.
+# Substrings identifying Stage-1 AI-derived hit text in legacy/manual payloads lacking `pre_model`.
 _POST_MODEL_HIT_MARKERS: tuple[str, ...] = (
     "ai_brand_domain_mismatch",
     "sender_ask_novel",
     "sender_first_time_sensitive_ask",
     "thread_ask_escalation",
+    "thread_partial_cc_drop",
+    "thread_dormant_revival",
     "mailbox_ask_surprise",
     "mailbox_high_surprise",
     "beweerde organisatie",
@@ -50,6 +54,17 @@ _POST_MODEL_HIT_MARKERS: tuple[str, ...] = (
     "eerste gevoelig verzoek",
     "nieuwe gevoelige vraag",
     "ongebruikelijk verzoek",
+    "vraagt om:",
+    "prijst een betaalde dienst aan",
+    "verwijst door naar een externe dienst",
+    "vraagt om overstap naar een ander communicatiekanaal",
+    "claimt organisatie ",
+    "afzenderdomein past niet bij geclaimd merk",
+    "te weinig data: categorie onbekend of model onvoldoende zeker",
+    "herhaalde wervingscampagne:",
+    "routinematige factuur/incasso van bekende afzender",
+    "bij gevoelige vraag",
+    "slapende thread heropend",
 )
 
 # Deterministic, non-AI-opinion gate reasons allowed in Stage-2 `review_focus`.
@@ -237,6 +252,8 @@ def sanitize_pre_model_thread_pivot(thread_pivot: Any) -> dict[str, Any] | None:
     for flag in ("cc_drop", "participant_shift", "channel_shift", "previously_flagged"):
         if thread_pivot.get(flag) is True:
             out[flag] = True
+    if thread_pivot.get("thread_channel_shift") is True:
+        out["channel_shift"] = True
     # Only keep deterministic structural dormancies/partial drops when NOT ask-gated.
     if thread_pivot.get("dormant_days") is not None and not isinstance(thread_pivot.get("dormant_days"), bool):
         try:
@@ -245,9 +262,12 @@ def sanitize_pre_model_thread_pivot(thread_pivot: Any) -> dict[str, Any] | None:
                 out["dormant_days"] = days
         except (TypeError, ValueError):
             pass
-    if thread_pivot.get("turn_count") is not None and not isinstance(thread_pivot.get("turn_count"), bool):
+    raw_turns = thread_pivot.get("turn_count")
+    if raw_turns is None:
+        raw_turns = thread_pivot.get("prior_turn_count")
+    if raw_turns is not None and not isinstance(raw_turns, bool):
         try:
-            tc = int(thread_pivot["turn_count"])
+            tc = int(raw_turns)
             if tc > 0:
                 out["turn_count"] = tc
         except (TypeError, ValueError):
@@ -708,13 +728,14 @@ def load_handoff(
     raw_snap = payload.get("investigation_evidence")
     snap = dict(raw_snap) if isinstance(raw_snap, dict) else {}
     snap_version = snap.get("version")
+    absent_legacy_snap = raw_snap is None or (isinstance(raw_snap, dict) and not raw_snap)
 
     is_legacy = False
     corrupt_version = False
     parsed_version: int | None = None
-    if raw_version is None and not snap:
+    if raw_version is None and absent_legacy_snap:
         is_legacy = True
-    elif type(raw_version) is int and raw_version == 1 and not snap:
+    elif type(raw_version) is int and raw_version == 1 and absent_legacy_snap:
         is_legacy = True
         parsed_version = 1
     elif type(raw_version) is int and raw_version == evidence.VERSION:

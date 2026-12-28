@@ -1185,11 +1185,27 @@ def _deep_investigate(
     }
     if sig["upgrade_evidence_bound"] and "freemail_reply_to" in sig["signal_codes"]:
         sig["independent_reply_redirect"] = features.independent_reply_redirect(msg)
-    pre_model = round_handoff.capture_pre_model_snapshot(
+    fresh_pre = round_handoff.capture_pre_model_snapshot(
         facts=facts,
         signals=sig,
         msg=fetched_msg,
     )
+    stored_pre = ev.get("pre_model") if isinstance(ev.get("pre_model"), dict) else None
+    if stored_pre is not None:
+        pre_model = {
+            **fresh_pre,
+            "signal_codes": round_handoff.filter_deterministic_signal_codes(stored_pre.get("signal_codes") or ()),
+            "hits": round_handoff.filter_deterministic_hits(stored_pre.get("hits") or ()),
+            "verified_apple_relay": stored_pre.get("verified_apple_relay") is True,
+        }
+        if isinstance(stored_pre.get("thread_pivot"), dict):
+            pre_model["thread_pivot"] = round_handoff.sanitize_pre_model_thread_pivot(stored_pre["thread_pivot"])
+        if isinstance(stored_pre.get("rspamd"), dict):
+            pre_model["rspamd"] = round_handoff.compact_rspamd(
+                stored_pre["rspamd"], caught=bool(sig.get("rspamd_caught"))
+            )
+    else:
+        pre_model = fresh_pre
     import inspect as _inspect
     extra_kw: dict = {}
     try:

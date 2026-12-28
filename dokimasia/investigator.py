@@ -1896,25 +1896,26 @@ class ToolBelt:
 
     @staticmethod
     def _has_meaningful_baseline_evidence(baselines: Any) -> bool:
-        """Return True only when baselines contain real observed history/profile/payment data."""
+        """Return True only when baselines contain real observed sender/thread/payment history."""
         if not isinstance(baselines, dict) or not baselines:
             return False
         pay = baselines.get("payment")
         if isinstance(pay, dict):
             if (
                 int(pay.get("anchors_n") or 0) > 0
-                or int(pay.get("accounts_n") or 0) > 0
                 or pay.get("changed") is True
                 or str(pay.get("anchor_status") or "").strip().lower() in ("verified", "observed", "revoked", "changed")
             ):
                 return True
         rel = baselines.get("relation")
         if isinstance(rel, dict):
+            rel_kind = str(rel.get("kind") or "").strip().lower()
+            rel_src = str(rel.get("kind_source") or "").strip().lower()
             if (
                 int(rel.get("in_n") or 0) > 0
                 or int(rel.get("out_n") or 0) > 0
                 or int(rel.get("in_junk") or 0) > 0
-                or bool(str(rel.get("kind") or "").strip())
+                or (rel_kind not in ("", "onbekend", "unknown", "none") and rel_src == "human")
             ):
                 return True
         dom_rel = baselines.get("domain_relation")
@@ -1928,12 +1929,13 @@ class ToolBelt:
         cig = baselines.get("contact_identity_graph")
         if isinstance(cig, dict):
             tier = str(cig.get("maturity_tier") or "").strip().lower()
+            rel_orig = str(cig.get("relationship_origin") or "").strip().lower()
             if (
-                (tier and tier not in ("cold", "unknown"))
+                (tier and tier not in ("cold", "unknown", "none"))
                 or cig.get("impersonation") is True
                 or cig.get("domain_lookalike") is True
                 or int(cig.get("distinct_threads_n") or 0) > 0
-                or bool(str(cig.get("relationship_origin") or "").strip())
+                or rel_orig == "user_initiated"
             ):
                 return True
         for style_key in ("sender_style_profile", "domain_style_profile"):
@@ -1942,9 +1944,6 @@ class ToolBelt:
                 return True
         ts = baselines.get("thread_state")
         if isinstance(ts, dict) and int(ts.get("turn_count") or 0) > 0:
-            return True
-        mp = baselines.get("mailbox_profile")
-        if isinstance(mp, dict) and int(mp.get("total_mails") or 0) > 0:
             return True
         for list_key in (
             "prior_mails", "recent_mails", "ledger_bills", "payment_anchors",
@@ -4275,17 +4274,21 @@ def run_investigation(
             merged_ctx.setdefault("pre_model", eff_pre_model)
         if isinstance(eff_pre_model, dict) and isinstance(eff_pre_model.get("signal_codes"), (list, tuple)):
             merged_ctx["signal_codes"] = round_handoff.filter_deterministic_signal_codes(eff_pre_model["signal_codes"])
+        elif isinstance(merged_ctx.get("signal_codes"), (list, tuple)):
+            merged_ctx["signal_codes"] = round_handoff.filter_deterministic_signal_codes(merged_ctx["signal_codes"])
         elif isinstance(signals, dict):
             sig_codes = list(signals.get("signal_codes") or ())
             if not sig_codes:
                 seen_codes: list[str] = []
                 for k in ("hard_hits", "hits", "raises"):
                     for item in (signals.get(k) or ()):
-                        code = str(item.get("code") if isinstance(item, dict) else item).strip()
+                        if not isinstance(item, dict):
+                            continue
+                        code = str(item.get("code") or "").strip()
                         if code and code not in seen_codes:
                             seen_codes.append(code)
                 sig_codes = seen_codes
-            merged_ctx.setdefault("signal_codes", round_handoff.filter_deterministic_signal_codes(sig_codes))
+            merged_ctx["signal_codes"] = round_handoff.filter_deterministic_signal_codes(sig_codes)
         if body:
             merged_ctx.setdefault("body_excerpt", str(body)[:1500])
         if payment is not None:

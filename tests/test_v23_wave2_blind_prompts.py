@@ -534,6 +534,156 @@ class Wave2CEvidenceConflictingAsksAndThresholdsTests(unittest.TestCase):
             )
             self.assertEqual(c["outcome"], expected, f"dsn conf={conf}")
 
+    def test_post_model_dutch_hits_and_signal_codes_stripped_without_pre_model(self) -> None:
+        """Real escalation.assess_contact/contact_decision Dutch hits and post-model signal codes
+        must be stripped in build_independent_model_view(..., pre_model=None) and merged_ctx['signal_codes']."""
+        from dokimasia import escalation
+
+        facts = {
+            "from_addr": "x@gmail.com",
+            "from_domain": "gmail.com",
+            "registrable_domain": "gmail.com",
+            "freemail": True,
+        }
+        base_sig = {
+            "floor": "safe",
+            "hard": False,
+            "hard_hits": [],
+            "hits": ["cold sender context"],
+            "signal_codes": ["eerste_contact", "thread_partial_cc_drop", "thread_dormant_revival"],
+            "first_contact": True,
+            "new_sender": True,
+            "auth": {"spf": "pass", "dkim": "pass", "dmarc": "pass"},
+            "facts": facts,
+        }
+        ai_verdict = classify.Verdict(
+            verdict="review",
+            confidence=0.52,
+            category="other",
+            claimed_org="MegaBank",
+            sender_brand_fit="mismatch",
+            asks_for={
+                "payment": True,
+                "paid_service": True,
+                "third_party_referral": True,
+                "off_channel": True,
+            },
+        )
+        assessment = escalation.assess_contact(
+            verdict=ai_verdict,
+            signals=base_sig,
+            personal_score=1,
+            facts=facts,
+            body="Please pay and call me on WhatsApp.",
+            links=[],
+            attachments=[],
+        )
+        post_sig, _dec = escalation.contact_decision(ai_verdict, base_sig, assessment)
+        # Sanity check: escalation really did add Dutch post-model hits
+        self.assertGreater(len(post_sig["hits"]), 1)
+
+        view = round_handoff.build_independent_model_view(
+            facts=facts,
+            auth={"spf": "pass", "dkim": "pass", "dmarc": "pass"},
+            signals=post_sig,
+            pre_model=None,
+            thread_pivot={"initiated_by": "external", "thread_channel_shift": True, "prior_turn_count": 4},
+        )
+        self.assertEqual(view.dossier["deterministic_signal_codes"], ["eerste_contact"])
+        self.assertEqual(view.dossier["deterministic_hits"], ["cold sender context"])
+        self.assertEqual(view.dossier["thread_pivot"], {
+            "initiated_by": "external",
+            "channel_shift": True,
+            "turn_count": 4,
+        })
+
+        # Verify merged_ctx['signal_codes'] is filtered even when message_context pre-populates it
+        leaked_codes = list(post_sig["signal_codes"]) + ["ai_brand_domain_mismatch", "sender_ask_novel"]
+        a2a_seen: list[dict] = []
+
+        def fake_a2a(_store, _mb, _agent, *, question, context, nonce):
+            a2a_seen.append(dict(context))
+            return {"ok": True, "risk_hint": "low", "answer": "ok"}
+
+        steps = iter([
+            {"action": "call_tool", "tool": "ask_external_agent", "args": {"agent_name": "soc", "question": "check"}},
+            {"action": "final", "verdict": "review", "confidence": 0.6, "summary": "hold", "reasoning": [], "evidence_refs": []},
+        ])
+        investigator.run_investigation(
+            cfg=_make_cfg(max_steps=4),
+            store=None,
+            box=None,
+            mailbox="alice@example.org",
+            facts=facts,
+            auth={"spf": "pass", "dkim": "pass", "dmarc": "pass"},
+            signals=post_sig,
+            verdict_obj=ai_verdict,
+            decision=policy.Decision(level=1, action="flag_only"),
+            body="Hello",
+            a2a_agents=[SimpleNamespace(name="soc")],
+            a2a_query_fn=fake_a2a,
+            transport=lambda _m, _c: next(steps),
+            message_context={"signal_codes": leaked_codes},
+        )
+        self.assertEqual(a2a_seen[0]["signal_codes"], ["eerste_contact"])
+
+    def test_live_pg_shaped_empty_cold_baseline_returns_empty_and_cannot_ground(self) -> None:
+        """A cold sender whose PG baseline only has default/empty metadata (relationship_origin=unknown,
+        kind=onbekend, non-empty mailbox_profile, incoming payment accounts without anchor) must
+        return status='empty' and MUST NOT satisfy tool_grounded."""
+        belt = investigator.ToolBelt(
+            store=None,
+            box=None,
+            mailbox="alice@example.org",
+            message_context={
+                "facts": {"from_addr": "cold@stranger.example", "registrable_domain": "stranger.example"},
+                "relation": {"kind": "onbekend", "in_n": 0, "out_n": 0, "in_junk": 0},
+                "domain_relation": {"dom": "stranger.example", "in_n": 0, "out_n": 0, "in_junk": 0},
+                "payment": {"accounts": [{"iban": "NL91ABNA0417164300"}], "anchors": [], "anchor_status": "missing"},
+                "identity_ctx": {
+                    "maturity_tier": "cold",
+                    "relationship_origin": "unknown",
+                    "distinct_threads_n": 0,
+                    "user_initiated": False,
+                },
+                "mailbox_profile": {"total_mails": 50, "has_history": True},
+            },
+            allowed_domains={"stranger.example"},
+        )
+        out = belt.call("get_baselines_and_payments", {})
+        self.assertTrue(out["ok"])
+        self.assertEqual(belt.evidence["tool_outcomes"][-1]["status"], "empty")
+        contract = investigator.verify_evidence_contract(
+            phase1_level=1,
+            phase1_verdict="review",
+            signals={
+                "auth": {"spf": "pass", "dkim": "none", "dmarc": "none"},
+                "floor": "review",
+                "hard": False,
+                "first_contact": True,
+                "new_sender": True,
+                "signal_codes": ["eerste_contact"],
+            },
+            verdict_obj=classify.Verdict(verdict="review"),
+            payment={},
+            inv_result={"verdict": "safe", "confidence": 0.95},
+            tool_evidence={
+                "tools_called": belt.evidence["tools_called"],
+                "tool_outcomes": belt.evidence["tool_outcomes"],
+            },
+            require_tool_grounding=True,
+        )
+        self.assertEqual(contract["outcome"], "keep_human")
+        self.assertEqual(contract["reason"], "no_deterministic_lowering_contract")
+        self.assertIn("grounded_ai_unavailable", contract["evidence_routes"])
+
+    def test_load_handoff_rejects_non_dict_corrupt_snapshot_on_v1(self) -> None:
+        h = round_handoff.load_handoff({"version": 1, "investigation_evidence": "corrupt"})
+        self.assertFalse(h.is_legacy)
+        self.assertTrue(h.corrupt_version)
+        self.assertTrue(h.adjudication.inspection_incomplete)
+        self.assertIn("corrupt_handoff_version", h.adjudication.inspection_incomplete_reasons)
+
 
 if __name__ == "__main__":
     unittest.main()
