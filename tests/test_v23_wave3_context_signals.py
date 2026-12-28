@@ -554,17 +554,15 @@ class Wave3BContextualSignalsTests(unittest.TestCase):
 
         with mock.patch.object(
             passive_intel, "fetch_ct_first_seen", side_effect=AssertionError("Round 1 must NEVER spend CT quota"),
-        ), mock.patch.object(
-            passive_intel,
-            "_lookup_rdap_safe",
-            side_effect=lambda _s, d, **kw: (
-                {"domain": d, "status": "unavailable", "created_at": None, "age_days": None, "cached": False, "young": False, "reason": "cache_only_budget_conserved"}
-                if kw.get("cache_only")
-                else rdap.fetch_domain_age(d, transport=lambda _u, _t: (200, fake_rdap_payload), now=now_dt)
-            ),
         ):
             posture = passive_intel.lookup_sender_age_posture_r1(
-                None, "brandnew-vendor.com", live_budget_s=1.0, allow_live=True, dns_query=fake_dns, now=now_dt,
+                None,
+                "brandnew-vendor.com",
+                live_budget_s=1.0,
+                allow_live=True,
+                dns_query=fake_dns,
+                rdap_transport=lambda _u, _t: (200, fake_rdap_payload),
+                now=now_dt,
             )
         self.assertTrue(posture["eligible"])
         self.assertTrue(posture["rdap_young"])
@@ -783,6 +781,353 @@ class Wave3APgBaselinesIntegrationTests(
         res_rev = belt.call("get_baselines_and_payments", {})
         self.assertEqual(res_rev["baselines"]["payment_anchors"][0]["trust_state"], "revoked")
         self.assertEqual(belt.evidence["tool_outcomes"][-1]["status"], "contradictory")
+
+
+class Wave3ReviewHardeningRegressionTests(unittest.TestCase):
+    """Regression tests for Wave 3 code-review findings (P1 #1-#3, P2 #1-#4)."""
+
+    def test_p1_1_r1_posture_never_touches_store_db_off_main_thread(self) -> None:
+        import threading
+        import time
+        from datetime import date
+
+        main_tid = threading.get_ident()
+        touched_threads: list[int] = []
+        writes: list[tuple] = []
+
+        class _ThreadCheckingCursor:
+            def __enter__(self):
+                touched_threads.append(threading.get_ident())
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def execute(self, sql, params=None):
+                touched_threads.append(threading.get_ident())
+                if "INSERT INTO dokimasia.rdap_cache" in sql:
+                    writes.append(params)
+                self._last_sql = sql
+
+            def fetchone(self):
+                touched_threads.append(threading.get_ident())
+                sql = getattr(self, "_last_sql", "")
+                if "to_regclass" in sql:
+                    return (True,)
+                if "clock_timestamp" in sql:
+                    return (date(2026, 12, 28),)
+                if "SELECT calls FROM dokimasia.rdap_quota" in sql:
+                    return (0,)
+                return None
+
+        class _ThreadCheckingDB:
+            def __enter__(self):
+                touched_threads.append(threading.get_ident())
+                return self
+
+            def __exit__(self, *_a):
+                touched_threads.append(threading.get_ident())
+                return False
+
+            def cursor(self):
+                touched_threads.append(threading.get_ident())
+                return _ThreadCheckingCursor()
+
+            def commit(self):
+                touched_threads.append(threading.get_ident())
+
+            def rollback(self):
+                touched_threads.append(threading.get_ident())
+
+        class _FakeStore:
+            def __init__(self):
+                self.db = _ThreadCheckingDB()
+                self.dsn = "postgresql://fake/test"
+                self.mailbox = "alice@example.org"
+
+        # Case 1: RDAP blocks past timeout -> worker thread must NEVER touch store.db
+        # and no cache write should happen for the timed-out lookup.
+        unblock = threading.Event()
+        ok_body = json.dumps({
+            "objectClassName": "domain",
+            "ldhName": "fast-vendor.com",
+            "events": [{"eventAction": "registration", "eventDate": "2020-01-01T00:00:00Z"}],
+        }).encode("utf-8")
+
+        def slow_transport(_url, _timeout):
+            unblock.wait(0.5)
+            return 200, ok_body
+
+        store1 = _FakeStore()
+        try:
+            res_timeout = passive_intel.lookup_sender_age_posture_r1(
+                store1,
+                "slow-vendor.com",
+                live_budget_s=0.05,
+                allow_live=True,
+                rdap_transport=slow_transport,
+                dns_query=lambda _n, _t, _to: [],
+            )
+            self.assertTrue(res_timeout["eligible"])
+            self.assertTrue(res_timeout.get("timed_out"))
+            self.assertTrue(all(tid == main_tid for tid in touched_threads), f"off-thread DB access: {touched_threads}")
+            self.assertEqual(writes, [])
+        finally:
+            unblock.set()
+
+        # Case 2: Fast completion -> DB read + cache write both occur strictly on main thread.
+        touched_threads.clear()
+        writes.clear()
+        store2 = _FakeStore()
+        res_fast = passive_intel.lookup_sender_age_posture_r1(
+            store2,
+            "fast-vendor.com",
+            live_budget_s=1.0,
+            allow_live=True,
+            rdap_transport=lambda _url, _timeout: (200, ok_body),
+            dns_query=lambda _n, _t, _to: ["v=spf1 -all"] if _t == "TXT" else [],
+        )
+        self.assertEqual(res_fast["rdap"]["status"], "ok")
+        self.assertGreater(res_fast["rdap"]["age_days"], 365)
+        self.assertTrue(all(tid == main_tid for tid in touched_threads), f"off-thread DB access: {touched_threads}")
+        self.assertEqual(len(writes), 1)
+        time.sleep(0.02)
+
+    def test_p1_2_and_p2_4_cached_r1_ct_young_blocks_clearance_and_preserves_known_refs(self) -> None:
+        from types import SimpleNamespace
+        from dokimasia import config
+
+        posture = {
+            "domain": "aged-reused.com",
+            "cached": True,
+            "rdap": {"status": "ok", "age_days": 1500, "young": False},
+            "ct": {"ct_status": "ok", "ct_age_days": 3, "ct_young": True},
+            "dns": {"has_mx": True, "has_spf": True, "spf_policy": "hardfail", "has_dmarc": True, "dmarc_policy": "reject", "has_bimi": False},
+        }
+        pre_model = {
+            "schema_version": 1,
+            "sender_domain_posture": posture,
+            "signal_codes": ["new_sender"],
+        }
+        verdict_obj = SimpleNamespace(
+            verdict="review",
+            confidence=0.8,
+            category="bill",
+            asks_for={"payment": True},
+            bill=None,
+            reasons=["new_sender"],
+        )
+        decision = SimpleNamespace(level=1, action="flag_only")
+        calls = iter([
+            {"action": "call_tool", "tool": "get_baselines_and_payments", "args": {}},
+            {
+                "action": "final",
+                "verdict": "safe",
+                "confidence": 0.95,
+                "pivot_detected": False,
+                "solicitation_verified": False,
+                "iban_context_logical": False,
+                "summary": "Claims safe despite cached CT young cert.",
+                "reasoning": ["Checked baselines."],
+                "evidence_refs": ["rdap:aged-reused.com", "ct:aged-reused.com", "contract:forged"],
+            },
+        ])
+        cfg = SimpleNamespace(
+            imap=config.ImapCfg(
+                host="imap.example.org", port=993, mailbox="alice@example.org",
+                password="test", authserv_id="mx.example.org",
+            ),
+            llm=config.LlmCfg(
+                base_url="http://127.0.0.1:9999/v1", model="test-model",
+                key_env="LLM_KEY", timeout=5, max_body_chars=24000,
+            ),
+            investigator_llm=config.InvestigatorLlmCfg(
+                max_steps=4, wall_clock_s=10.0, max_body_chars=48000,
+            ),
+            folders=config.FoldersCfg(review="AI Quarantine", sent="Sent", archive="Archive"),
+            actions=config.ActionsCfg(mode="flag_only", flag_review=True),
+            limits=config.LimitsCfg(max_links=25),
+            mailbox_profile=config.MailboxProfileCfg(),
+        )
+        res = investigator.run_investigation(
+            cfg=cfg,
+            store=None,
+            box=None,
+            mailbox="alice@example.org",
+            facts={"from_addr": "billing@aged-reused.com", "from_domain": "aged-reused.com", "registrable_domain": "aged-reused.com"},
+            auth={"spf": "pass", "dkim": "pass", "dmarc": "pass"},
+            signals={"signal_codes": ["new_sender"], "soft": ["new_sender"], "floor": "review"},
+            verdict_obj=verdict_obj,
+            decision=decision,
+            body="Please pay invoice 123.",
+            body_full="Please pay invoice 123.",
+            body_chars_total=23,
+            message_context={"pre_model": pre_model},
+            transport=lambda _m, _c: next(calls),
+        )
+        # Stage 2 never called get_passive_domain_intel, yet cached R1 ct_young=True + ask MUST block clearance!
+        self.assertEqual(res["contract"]["outcome"], "keep_human")
+        self.assertEqual(res["contract"]["reason"], "ct_young_with_ask")
+        # Valid rdap:/ct: refs from Round-1 posture MUST survive known_refs filtering, while forged refs are stripped.
+        self.assertIn("rdap:aged-reused.com", res["evidence_refs"])
+        self.assertIn("ct:aged-reused.com", res["evidence_refs"])
+        self.assertNotIn("contract:forged", res["evidence_refs"])
+
+    def test_p1_3_build_job_payload_preserves_attachment_link_hosts_for_allowed_domains(self) -> None:
+        from types import SimpleNamespace
+        from dokimasia import investigator_worker
+
+        payload = investigator_worker.build_job_payload(
+            facts={"from_addr": "billing@vendor.com", "from_domain": "vendor.com", "registrable_domain": "vendor.com"},
+            auth={"dmarc": "pass", "dkim": "pass"},
+            signals={
+                "signal_codes": ["new_sender"],
+                "soft": ["new_sender"],
+                "attachment_link_hosts_external": ["portal.pdf-target.com", "track.external-site.org"],
+                "attachment_link_hosts_first_party": ["docs.vendor.com"],
+            },
+            verdict=SimpleNamespace(verdict="review", confidence=0.8, category="bill", asks_for={}, reasons=[]),
+            decision=SimpleNamespace(level=1, action="flag_only", reasons=[]),
+            links=[],
+        )
+        self.assertEqual(payload["signals"]["attachment_link_hosts_external"], ["portal.pdf-target.com", "track.external-site.org"])
+        self.assertEqual(payload["signals"]["attachment_link_hosts_first_party"], ["docs.vendor.com"])
+
+        allowed = investigator._derive_allowed_domains(
+            facts=payload["facts"],
+            links=payload["links"],
+            signals=payload["signals"],
+        )
+        self.assertIn("pdf-target.com", allowed)
+        self.assertIn("external-site.org", allowed)
+        self.assertIn("vendor.com", allowed)
+
+    def test_p2_1_vendor_iban_rotation_and_bill_iban_only_revocation(self) -> None:
+        from types import SimpleNamespace
+
+        iban_old = "NL91ABNA0417164300"
+        iban_new = "NL20INGB0001234567"
+        iban_evil = "NL02ABNA0123456789"
+        anchors = [
+            {"iban_ref": investigator.ToolBelt._opaque_iban_handle(iban_old), "trust_state": "revoked"},
+            {"iban_ref": investigator.ToolBelt._opaque_iban_handle(iban_new), "trust_state": "verified"},
+        ]
+
+        # _has_adverse_baseline_only must NOT flag rotated vendor (old revoked + new verified) as adverse-only.
+        self.assertFalse(investigator.ToolBelt._has_adverse_baseline_only({"payment_anchors": anchors}))
+        self.assertTrue(investigator.ToolBelt._has_adverse_baseline_only({"payment_anchors": [anchors[0]]}))
+
+        base_inv = {
+            "verdict": "safe", "confidence": 0.95, "pivot_detected": False,
+            "solicitation_verified": False, "iban_context_logical": True,
+            "summary": "Verified.", "reasoning": ["ok"], "evidence_refs": [],
+        }
+        base_sig = {
+            "signal_codes": ["new_sender"], "soft": ["new_sender"], "floor": "review",
+            "auth": {"spf": "pass", "dkim": "pass", "dmarc": "pass"},
+            "facts": {"from_addr": "billing@vendor.com", "registrable_domain": "vendor.com"},
+        }
+        tool_ev = {
+            "baselines": {"payment_anchors": anchors},
+            "tool_outcomes": [{"tool": "get_baselines_and_payments", "status": "observed"}],
+        }
+
+        # 1. Incoming with verified rotated IBAN -> NOT blocked by payment_anchor_changed!
+        c_new = investigator.verify_evidence_contract(
+            phase1_level=1, phase1_verdict="review", signals=base_sig,
+            verdict_obj=SimpleNamespace(verdict="review", asks_for={"payment": True}, bill={"iban": iban_new}),
+            payment={"accounts": [iban_new], "changed": False, "anchor_status": "verified"},
+            inv_result=base_inv, tool_evidence=tool_ev,
+            relation={"seen_before": True, "reply_history": True, "count": 5},
+            domain_relation={"dom": "vendor.com", "seen_before": True, "count": 5},
+        )
+        self.assertNotIn("payment_anchor_changed", c_new.get("blocked_reasons") or ())
+
+        # 2. Incoming with old revoked IBAN -> MUST block with payment_anchor_changed!
+        c_old = investigator.verify_evidence_contract(
+            phase1_level=1, phase1_verdict="review", signals=base_sig,
+            verdict_obj=SimpleNamespace(verdict="review", asks_for={"payment": True}, bill={"iban": iban_old}),
+            payment={"accounts": [iban_old], "changed": False, "anchor_status": "missing"},
+            inv_result=base_inv, tool_evidence=tool_ev,
+        )
+        self.assertEqual(c_old["outcome"], "keep_human")
+        self.assertEqual(c_old["reason"], "payment_anchor_changed")
+
+        # 3. Incoming with unverified third IBAN after prior revocation -> MUST block with payment_anchor_changed!
+        c_evil = investigator.verify_evidence_contract(
+            phase1_level=1, phase1_verdict="review", signals=base_sig,
+            verdict_obj=SimpleNamespace(verdict="review", asks_for={"payment": True}, bill={"iban": iban_evil}),
+            payment={"accounts": [iban_evil], "changed": False, "anchor_status": "missing"},
+            inv_result=base_inv, tool_evidence=tool_ev,
+        )
+        self.assertEqual(c_evil["outcome"], "keep_human")
+        self.assertEqual(c_evil["reason"], "payment_anchor_changed")
+
+        # 4. Empty payment.accounts, ONLY verdict_obj.bill["iban"] has revoked IBAN -> MUST block!
+        c_bill_only = investigator.verify_evidence_contract(
+            phase1_level=1, phase1_verdict="review", signals=base_sig,
+            verdict_obj=SimpleNamespace(verdict="review", asks_for={"payment": True}, bill={"iban": iban_old}),
+            payment={"accounts": [], "changed": False, "anchor_status": "missing"},
+            inv_result=base_inv, tool_evidence=tool_ev,
+        )
+        self.assertEqual(c_bill_only["outcome"], "keep_human")
+        self.assertEqual(c_bill_only["reason"], "payment_anchor_changed")
+
+    def test_p2_2_unicode_search_term_and_inconclusive_body_search_flag(self) -> None:
+        self.assertEqual(investigator.sanitize_search_term("März"), "März")
+        self.assertEqual(investigator.sanitize_search_term("請求書確認"), "請求書確認")
+
+        # Server rejects UTF-8 charset and NFKD ASCII fallback misses the exact Unicode message -> inconclusive=True.
+        raw_msg = _eml(
+            from_hdr="billing@vendor.com",
+            to_hdr="alice@example.org",
+            subject="Rechnung",
+            mid="<m1@vendor.com>",
+            body="Bitte zahlen Sie bis März.",
+        )
+        box = _FakeBox({"INBOX": {1: raw_msg}}, support_utf8=False)
+        belt = investigator.ToolBelt(
+            store=None,
+            box=box,
+            mailbox="alice@example.org",
+            message_context={"facts": {"from_addr": "a@vendor.com", "registrable_domain": "vendor.com"}},
+            allowed_domains={"vendor.com"},
+            full_body_search=True,
+        )
+        res = belt.call("search_mailbox_body", {"term": "März", "limit": 2})
+        self.assertTrue(res["ok"])
+        self.assertTrue(res.get("inconclusive"))
+        self.assertTrue(belt.context_budget.inconclusive_search)
+
+    def test_p2_3_org_peer_summary_top_level_strictly_bound_to_sender_domain(self) -> None:
+        peer_msg = _eml(
+            from_hdr="bob@other-reply.com",
+            to_hdr="alice@example.org",
+            subject="Prior chat",
+            mid="<peer1@other-reply.com>",
+            body="Hi Alice, following up.",
+        )
+        box = _FakeBox({"INBOX": {1: peer_msg}})
+        belt = investigator.ToolBelt(
+            store=None,
+            box=box,
+            mailbox="alice@example.org",
+            message_context={
+                "facts": {
+                    "from_addr": "alice@sender-zero-peers.com",
+                    "registrable_domain": "sender-zero-peers.com",
+                    "reply_to_addr": "bob@other-reply.com",
+                },
+            },
+            allowed_domains={"sender-zero-peers.com", "other-reply.com"},
+        )
+        res = belt.call("get_org_peer_history", {"domain": "other-reply.com"})
+        self.assertTrue(res["ok"])
+        ops = belt.evidence["org_peer_summary"]
+        self.assertEqual(ops["count"], 0)
+        self.assertEqual(ops["peers"], [])
+        self.assertIn("other-reply.com", ops["by_domain"])
+        self.assertEqual(ops["by_domain"]["other-reply.com"]["count"], 1)
 
 
 if __name__ == "__main__":

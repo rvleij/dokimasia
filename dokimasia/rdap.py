@@ -478,3 +478,111 @@ def lookup_domain_age(store, domain: str, *, transport=_default_transport,
     except Exception as exc:
         log.warning("rdap cache write skipped (%s)", type(exc).__name__)
     return {**result, "cached": False}
+
+
+def reserve_live_rdap_slot(store, domain: str, *, now: datetime | None = None) -> tuple[bool, dict]:
+    """Main-thread helper: check RDAP eligibility/cache and atomically reserve 1 daily quota slot.
+
+    Returns `(should_fetch_live, pre_result)`:
+    - `(False, result)` when domain is ineligible, unsupported_tld, fresh in cache, or quota-exhausted.
+    - `(True, {})` when caller should perform a network-only `fetch_domain_age()` call and then
+      persist the result via `write_rdap_cache()` on the main thread.
+    """
+    dom = (domain or "").strip().lower().rstrip(".")
+    empty = {"domain": dom, "status": "unavailable", "created_at": None, "age_days": None, "cached": False, "young": False}
+    if not public_registration(dom):
+        return False, {**empty, "reason": "non_public_domain"}
+    url, _ = resolve_rdap_url(dom)
+    if url is None:
+        return False, {**empty, "reason": "unsupported_tld"}
+    db = getattr(store, "db", None)
+    mailbox = getattr(store, "mailbox", "") or ""
+    if db is None or not getattr(store, "dsn", None):
+        return True, {}
+
+    now_dt = now or datetime.now(timezone.utc)
+    try:
+        with db, db.cursor() as cur:
+            cur.execute("SELECT to_regclass('dokimasia.rdap_cache') IS NOT NULL")
+            if not cur.fetchone()[0]:
+                return False, empty
+            cur.execute(
+                "SELECT created_at, age_days, status, checked_at FROM dokimasia.rdap_cache WHERE domain = %s",
+                (dom,),
+            )
+            cached = cur.fetchone()
+            if cached:
+                c_created, c_age, c_status, c_checked = (
+                    (cached["created_at"], cached["age_days"], cached["status"], cached["checked_at"])
+                    if isinstance(cached, dict) else cached
+                )
+                if c_status in ("ok", "registered_no_age"):
+                    ttl = timedelta(days=CACHE_TTL_DAYS)
+                elif c_status == "not_found":
+                    ttl = timedelta(hours=NEG_CACHE_HOURS)
+                else:
+                    ttl = timedelta(minutes=TRANSIENT_RETRY_MINUTES)
+                if c_checked and now_dt - c_checked <= ttl:
+                    age = (
+                        max(0, int((now_dt - c_created).total_seconds() // 86400))
+                        if c_created is not None else c_age
+                    )
+                    return False, {
+                        "domain": dom,
+                        "status": c_status,
+                        "created_at": c_created.isoformat() if c_created else None,
+                        "age_days": age,
+                        "cached": True,
+                        "young": bool(c_status == "ok" and age is not None and age < YOUNG_DOMAIN_DAYS),
+                    }
+
+            from . import instance as _instance
+            tz_name = _instance.current_instance().instance.timezone if _instance.has_explicit_instance() else "UTC"
+            cur.execute("SELECT (clock_timestamp() AT TIME ZONE %s)::date", (tz_name,))
+            day = cur.fetchone()[0]
+            cur.execute("SELECT pg_advisory_xact_lock(824821, hashtext(%s))", (mailbox,))
+            cur.execute(
+                """INSERT INTO dokimasia.rdap_quota(mailbox, day, calls) VALUES (%s, %s, 0)
+                ON CONFLICT (mailbox, day) DO NOTHING""",
+                (mailbox, day),
+            )
+            cur.execute(
+                "SELECT calls FROM dokimasia.rdap_quota WHERE mailbox = %s AND day = %s FOR UPDATE",
+                (mailbox, day),
+            )
+            used = int(cur.fetchone()[0])
+            if used >= _effective_daily_quota():
+                return False, {**empty, "reason": "quota"}
+            cur.execute(
+                "UPDATE dokimasia.rdap_quota SET calls = calls + 1 WHERE mailbox = %s AND day = %s",
+                (mailbox, day),
+            )
+            return True, {}
+    except Exception as exc:
+        log.warning("rdap cache/quota unavailable (%s); continuing fail-open", type(exc).__name__)
+        return False, empty
+
+
+def write_rdap_cache(store, domain: str, result: dict, *, now: datetime | None = None) -> None:
+    """Main-thread helper: upsert a completed live RDAP result into `dokimasia.rdap_cache`."""
+    db = getattr(store, "db", None)
+    if db is None or not getattr(store, "dsn", None) or not isinstance(result, dict):
+        return
+    dom = (domain or "").strip().lower().rstrip(".")
+    if not dom:
+        return
+    now_dt = now or datetime.now(timezone.utc)
+    try:
+        with db, db.cursor() as cur:
+            cur.execute(
+                """INSERT INTO dokimasia.rdap_cache(domain, created_at, age_days, status, checked_at)
+                VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT (domain) DO UPDATE SET
+                    created_at = EXCLUDED.created_at,
+                    age_days = EXCLUDED.age_days,
+                    status = EXCLUDED.status,
+                    checked_at = EXCLUDED.checked_at""",
+                (dom, result.get("created_at"), result.get("age_days"), result.get("status", "unavailable"), now_dt),
+            )
+    except Exception as exc:
+        log.warning("rdap cache write skipped (%s)", type(exc).__name__)

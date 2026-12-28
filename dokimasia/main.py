@@ -733,8 +733,12 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
     shared = store.campaign_metadata(facts['from_domain'], coarse_shape(msg),
                                      message_id, now=arrival_time)
     from .decision_explanation import add_raise, risk_snapshot
+    r1_sender_posture = None
+
     def add_context(sig):
         sig["trusted_bill"] = investigation_evidence.configured_bill_sender(cfg, facts["from_addr"])
+        if isinstance(r1_sender_posture, dict) and r1_sender_posture.get("eligible"):
+            sig["sender_domain_posture"] = r1_sender_posture
         sig['hits'].extend(anomaly['hits'])
         prior_floor = sig['floor']
         if anomaly['floor'] == 'review' and sig['floor'] == 'safe':
@@ -842,7 +846,6 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                     'extractor_unavailable', 'invalid_request'}:
             inspection.add('inspection_attachment')
     telemetry.checkpoint()
-    r1_sender_posture = None
     if (
         is_cold_pre
         and domain

@@ -1219,36 +1219,54 @@ def lookup_sender_age_posture_r1(
     budget_s = max(0.05, min(2.0, float(live_budget_s)))
     if allow_live and (not rdap_resolved or not dns_resolved):
         deadline = time.monotonic() + budget_s
-        need_rdap = not rdap_resolved
+        need_rdap = False
+        if not rdap_resolved:
+            # Main thread ONLY: check cache/bootstrap and reserve RDAP quota BEFORE spawning
+            # any network worker thread, so `store.db` is never touched off-thread.
+            should_fetch_rdap, pre_rdap = rdap.reserve_live_rdap_slot(store, dom, now=now_dt)
+            if should_fetch_rdap:
+                need_rdap = True
+            elif isinstance(pre_rdap, dict) and pre_rdap:
+                rdap_res = pre_rdap
         need_dns = not dns_resolved
 
-        def _do_rdap() -> dict:
-            if rdap_transport is not None:
-                return _lookup_rdap_safe(store, dom, rdap_transport=rdap_transport, now_dt=now_dt, cache_only=False)
-            return _lookup_rdap_safe(store, dom, now_dt=now_dt, cache_only=False)
+        if need_rdap or need_dns:
+            def _do_rdap_net() -> dict:
+                rem = max(0.05, min(rdap.TIMEOUT_S, deadline - time.monotonic()))
+                if rdap_transport is not None:
+                    res = rdap.fetch_domain_age(dom, timeout=rem, transport=rdap_transport, now=now_dt)
+                else:
+                    res = rdap.fetch_domain_age(dom, timeout=rem, now=now_dt)
+                return {**res, "cached": False}
 
-        def _do_dns() -> dict:
-            rem = max(0.1, deadline - time.monotonic())
-            return _strip_dns_bundle(dns_mail_posture(dom, dns_query=dns_query, timeout=min(DNS_TIMEOUT_S, rem)))
+            def _do_dns_net() -> dict:
+                rem = max(0.05, min(DNS_TIMEOUT_S, deadline - time.monotonic()))
+                return _strip_dns_bundle(dns_mail_posture(dom, dns_query=dns_query, timeout=rem))
 
-        pool = ThreadPoolExecutor(max_workers=2)
-        try:
-            fut_rdap = pool.submit(_do_rdap) if need_rdap else None
-            fut_dns = pool.submit(_do_dns) if need_dns else None
-            if fut_rdap is not None:
-                rem = max(0.01, deadline - time.monotonic())
-                try:
-                    rdap_res = fut_rdap.result(timeout=rem)
-                except Exception:
-                    timed_out = True
-            if fut_dns is not None:
-                rem = max(0.01, deadline - time.monotonic())
-                try:
-                    dns_res = fut_dns.result(timeout=rem)
-                except Exception:
-                    timed_out = True
-        finally:
-            pool.shutdown(wait=False, cancel_futures=True)
+            rdap_completed = False
+            pool = ThreadPoolExecutor(max_workers=2)
+            try:
+                fut_rdap = pool.submit(_do_rdap_net) if need_rdap else None
+                fut_dns = pool.submit(_do_dns_net) if need_dns else None
+                if fut_rdap is not None:
+                    rem = max(0.01, deadline - time.monotonic())
+                    try:
+                        rdap_res = fut_rdap.result(timeout=rem)
+                        rdap_completed = True
+                    except Exception:
+                        timed_out = True
+                if fut_dns is not None:
+                    rem = max(0.01, deadline - time.monotonic())
+                    try:
+                        dns_res = fut_dns.result(timeout=rem)
+                    except Exception:
+                        timed_out = True
+            finally:
+                pool.shutdown(wait=False, cancel_futures=True)
+
+            # Main thread ONLY: persist RDAP cache only if fetch finished before deadline.
+            if rdap_completed:
+                rdap.write_rdap_cache(store, dom, rdap_res, now=now_dt)
 
     rdap_young = bool(
         rdap_res.get("status") == "ok"

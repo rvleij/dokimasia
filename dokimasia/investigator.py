@@ -124,7 +124,7 @@ DEFAULT_WALL_CLOCK_S = 300.0
 _DOMAIN_RE = re.compile(
     r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
 )
-_SEARCH_DISALLOWED_RE = re.compile(r"[^A-Za-z0-9 .@-]")
+_SEARCH_DISALLOWED_RE = re.compile(r"[^\w .@-]|_", re.UNICODE)
 
 
 def _normalize_domain(raw: object) -> str:
@@ -139,10 +139,11 @@ def _normalize_domain(raw: object) -> str:
 
 
 def sanitize_search_term(raw: object) -> str:
-    """Strictly sanitize an IMAP body search term (4..64 chars, ASCII alnum/space/dash/dot/at)."""
+    """Strictly sanitize an IMAP body search term (4..64 chars, Unicode letters/digits/space/dash/dot/at)."""
     if not isinstance(raw, str):
         return ""
     cleaned = re.sub(r"[\r\n\t]+", " ", raw)
+    cleaned = "".join(ch for ch in cleaned if ord(ch) >= 32 and ord(ch) != 127)
     cleaned = _SEARCH_DISALLOWED_RE.sub("", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     if len(cleaned) > 64:
@@ -1221,8 +1222,8 @@ class ToolBelt:
             "advisory_only": True,
             "by_domain": prev_by_dom,
             "domains": sorted(d for d, info in prev_by_dom.items() if int(info.get("count") or 0) > 0),
-            "count": int(sender_entry["count"]) if sender_entry is not None else len(items),
-            "peers": list(sender_entry["peers"]) if sender_entry is not None else peer_addrs[:10],
+            "count": int(sender_entry["count"]) if sender_entry is not None else (0 if sender_reg else len(items)),
+            "peers": list(sender_entry["peers"]) if sender_entry is not None else ([] if sender_reg else peer_addrs[:10]),
         }
 
         wrapped = self._wrap_messages(items)
@@ -1260,6 +1261,7 @@ class ToolBelt:
         folders = self._resolved_imap_folders()
 
         prev_folder = getattr(self.box, "selected", None) if self.box is not None else None
+        prev_inconclusive = bool(getattr(self.context_budget, "inconclusive_search", False))
         try:
             items = imap_context.search_full_body(
                 self.box,
@@ -1274,14 +1276,19 @@ class ToolBelt:
         finally:
             self._restore_imap_folder(prev_folder)
 
+        search_inconclusive = bool(
+            not items and not prev_inconclusive and getattr(self.context_budget, "inconclusive_search", False)
+        )
         wrapped = self._wrap_messages(items)
-        payload = {
+        payload: dict[str, Any] = {
             "ok": True,
             "term": term,
             "count": len(wrapped),
             "messages": wrapped,
         }
-        return payload, {"term": term, "limit": limit}, len(wrapped)
+        if search_inconclusive:
+            payload["inconclusive"] = True
+        return payload, {"term": term, "limit": limit, "inconclusive": search_inconclusive}, len(wrapped)
 
     @staticmethod
     def _opaque_iban_handle(raw_iban: Any) -> str:
@@ -1366,6 +1373,8 @@ class ToolBelt:
         refs = list(ctx.get("refs") or ())
         exclude_uid = ctx.get("exclude_uid")
         exclude_uid_int = int(exclude_uid) if isinstance(exclude_uid, int) and exclude_uid > 0 else -1
+        exclude_uv = ctx.get("uidvalidity")
+        exclude_uv_int = int(exclude_uv) if isinstance(exclude_uv, int) and exclude_uv > 0 else -1
         exclude_mid = str(ctx.get("exclude_mid") or "").strip().lower()
         cutoff_ts = self._resolve_trusted_delivery_cutoff()
         cutoff_verified = cutoff_ts is not None
@@ -1581,9 +1590,14 @@ class ToolBelt:
                                        WHERE mailbox = %s
                                          AND lower(coalesce(from_addr, '')) = %s
                                          AND first_seen < %s
-                                         AND (%s < 0 OR uid <> %s)
+                                         AND (%s < 0 OR (%s > 0 AND (uidvalidity <> %s OR uid <> %s)) OR (%s < 0 AND uid <> %s))
                                          AND (%s = '' OR lower(coalesce(message_id, '')) <> %s)""",
-                                    (self.mailbox, from_addr, cutoff_ts, exclude_uid_int, exclude_uid_int, exclude_mid, exclude_mid),
+                                    (
+                                        self.mailbox, from_addr, cutoff_ts,
+                                        exclude_uid_int, exclude_uv_int, exclude_uv_int, exclude_uid_int,
+                                        exclude_uv_int, exclude_uid_int,
+                                        exclude_mid, exclude_mid,
+                                    ),
                                 )
                                 agg = _row_values(cur.fetchone() or (0, None, None, 0))
                                 total_prior_n = int(agg[0] or 0)
@@ -1602,9 +1616,14 @@ class ToolBelt:
                                          AND (lower(coalesce(from_domain, '')) = %s
                                               OR lower(coalesce(from_domain, '')) LIKE %s)
                                          AND first_seen < %s
-                                         AND (%s < 0 OR uid <> %s)
+                                         AND (%s < 0 OR (%s > 0 AND (uidvalidity <> %s OR uid <> %s)) OR (%s < 0 AND uid <> %s))
                                          AND (%s = '' OR lower(coalesce(message_id, '')) <> %s)""",
-                                    (self.mailbox, reg_dom, f"%.{reg_dom}", cutoff_ts, exclude_uid_int, exclude_uid_int, exclude_mid, exclude_mid),
+                                    (
+                                        self.mailbox, reg_dom, f"%.{reg_dom}", cutoff_ts,
+                                        exclude_uid_int, exclude_uv_int, exclude_uv_int, exclude_uid_int,
+                                        exclude_uv_int, exclude_uid_int,
+                                        exclude_mid, exclude_mid,
+                                    ),
                                 )
                                 d_agg = cur.fetchone()
                                 domain_prior_n = int((_row_values(d_agg)[0] if d_agg else 0) or 0)
@@ -1617,11 +1636,16 @@ class ToolBelt:
                                        WHERE mailbox = %s
                                          AND lower(coalesce(from_addr, '')) = %s
                                          AND first_seen < %s
-                                         AND (%s < 0 OR uid <> %s)
+                                         AND (%s < 0 OR (%s > 0 AND (uidvalidity <> %s OR uid <> %s)) OR (%s < 0 AND uid <> %s))
                                          AND (%s = '' OR lower(coalesce(message_id, '')) <> %s)
                                        ORDER BY first_seen DESC
                                        LIMIT 5""",
-                                    (self.mailbox, from_addr, cutoff_ts, exclude_uid_int, exclude_uid_int, exclude_mid, exclude_mid),
+                                    (
+                                        self.mailbox, from_addr, cutoff_ts,
+                                        exclude_uid_int, exclude_uv_int, exclude_uv_int, exclude_uid_int,
+                                        exclude_uv_int, exclude_uid_int,
+                                        exclude_mid, exclude_mid,
+                                    ),
                                 )
                                 for mrow in cur.fetchall() or ():
                                     m_ts, m_subj, m_verdict, m_cat, m_status = _row_values(mrow)[:5]
@@ -2340,11 +2364,17 @@ class ToolBelt:
         if not isinstance(baselines, dict) or not baselines:
             return False
         anchors = baselines.get("payment_anchors")
-        if isinstance(anchors, (list, tuple)) and any(
-            isinstance(a, dict) and str(a.get("trust_state") or "").strip().lower() == "revoked"
-            for a in anchors
-        ):
-            return True
+        if isinstance(anchors, (list, tuple)) and anchors:
+            has_revoked = any(
+                isinstance(a, dict) and str(a.get("trust_state") or "").strip().lower() == "revoked"
+                for a in anchors
+            )
+            has_verified = any(
+                isinstance(a, dict) and str(a.get("trust_state") or "").strip().lower() == "verified"
+                for a in anchors
+            )
+            if has_revoked and not has_verified:
+                return True
         rep = baselines.get("reputation")
         if isinstance(rep, (list, tuple)) and any(
             isinstance(r, dict)
@@ -2820,6 +2850,17 @@ def _extract_tool_domain_young_flags(tool_evidence: dict | None) -> tuple[bool, 
     return rdap_young, ct_young
 
 
+def _extract_posture_young_flags(posture: Any) -> tuple[bool, bool]:
+    """Extract distinct (rdap_young, ct_young) flags from Round-1 sender_domain_posture."""
+    if not isinstance(posture, dict):
+        return False, False
+    rdap_part = posture.get("rdap") if isinstance(posture.get("rdap"), dict) else {}
+    ct_part = posture.get("ct") if isinstance(posture.get("ct"), dict) else {}
+    rdap_young = bool(posture.get("rdap_young") or rdap_part.get("young"))
+    ct_young = bool(posture.get("ct_young") or ct_part.get("ct_young") or ct_part.get("young"))
+    return rdap_young, ct_young
+
+
 def _exact_openphish_hit(pub_intel) -> bool:
     """Accept only a structured local feed match on a non-shared host."""
     entries = pub_intel.get("openphish_hosts") if isinstance(pub_intel, dict) else None
@@ -3102,10 +3143,11 @@ def verify_evidence_contract(
         trace.check("investigator_validation", "triggered", "opinion_received",
                     verdict=inv_verdict, confidence=inv_conf)
 
-    # Incorporate passive domain intel discovered by Python tools during investigation.
+    # Incorporate passive domain intel discovered by Python tools or carried from Round-1 posture.
     tool_rdap_young, tool_ct_young = _extract_tool_domain_young_flags(ev)
-    eff_rdap_young = bool(rdap_young or tool_rdap_young)
-    eff_ct_young = bool(ct_young or tool_ct_young)
+    posture_rdap_young, posture_ct_young = _extract_posture_young_flags(sig.get("sender_domain_posture"))
+    eff_rdap_young = bool(rdap_young or tool_rdap_young or posture_rdap_young)
+    eff_ct_young = bool(ct_young or tool_ct_young or posture_ct_young)
 
     # 1. UPGRADE PATH (fail-safe: AI can always escalate risk at >= 0.75 confidence).
     if inv_level > p1_level:
@@ -3185,17 +3227,47 @@ def verify_evidence_contract(
         if insufficient:
             yield "insufficient_confidence"
         # A changed or live-revoked anchor always wins, even with exact website proof or stale payload.
+        # Match incoming message IBAN handles (from payment.accounts AND verdict_obj.bill.iban) against
+        # live PG anchors so legitimate vendor IBAN rotation (old revoked + new verified) can still clear
+        # when all incoming handles are verified and none are revoked, while revoked or post-revocation
+        # unverified IBANs always fail closed.
         _live_pg_anchors = (
             (ev.get("baselines") or {}).get("payment_anchors")
             if isinstance(ev.get("baselines"), dict)
             else None
         )
+        _msg_iban_handles: set[str] = set()
+        for _a in (pay.get("accounts") or ()):
+            _raw_a = _a.get("iban") if isinstance(_a, dict) else _a
+            _h = ToolBelt._opaque_iban_handle(_raw_a)
+            if _h:
+                _msg_iban_handles.add(_h)
+        _bill_obj = getattr(verdict_obj, "bill", None)
+        if isinstance(_bill_obj, dict) and _bill_obj.get("iban"):
+            _h = ToolBelt._opaque_iban_handle(_bill_obj.get("iban"))
+            if _h:
+                _msg_iban_handles.add(_h)
+        _revoked_handles: set[str] = set()
+        _verified_handles: set[str] = set()
+        _has_any_revoked = False
+        if isinstance(_live_pg_anchors, (list, tuple)):
+            for _anchor in _live_pg_anchors:
+                if not isinstance(_anchor, dict):
+                    continue
+                _st = str(_anchor.get("trust_state") or "").strip().lower()
+                _ref = str(_anchor.get("iban_ref") or "").strip().lower()
+                if _st == "revoked":
+                    _has_any_revoked = True
+                    if _ref:
+                        _revoked_handles.add(_ref)
+                elif _st == "verified" and _ref:
+                    _verified_handles.add(_ref)
         _live_anchor_revoked = bool(
-            pay.get("accounts")
-            and isinstance(_live_pg_anchors, (list, tuple))
-            and any(
-                isinstance(a, dict) and str(a.get("trust_state") or "").strip().lower() == "revoked"
-                for a in _live_pg_anchors
+            _msg_iban_handles
+            and _has_any_revoked
+            and (
+                any(_h in _revoked_handles for _h in _msg_iban_handles)
+                or any(_h not in _verified_handles for _h in _msg_iban_handles)
             )
         )
         if review_trace.guard("payment_anchor_changed", bool(pay.get("changed") or _live_anchor_revoked)):
@@ -5235,6 +5307,29 @@ def run_investigation(
     for domain, record in belt.evidence.get("domain_intel_by_domain", {}).items():
         if isinstance(record, dict):
             known_refs.update(f"{key}:{domain}" for key in ("ct", "rdap") if record.get(key))
+    eff_p1_rdap_young = bool(rdap_young)
+    eff_p1_ct_young = bool(ct_young)
+    _posture_sources = [
+        eff_pre_model.get("sender_domain_posture") if isinstance(eff_pre_model, dict) else None,
+        (signals or {}).get("sender_domain_posture") if isinstance(signals, dict) else None,
+    ]
+    for _posture in _posture_sources:
+        if not isinstance(_posture, dict):
+            continue
+        _p_r, _p_c = _extract_posture_young_flags(_posture)
+        eff_p1_rdap_young = eff_p1_rdap_young or _p_r
+        eff_p1_ct_young = eff_p1_ct_young or _p_c
+        _p_dom = str(_posture.get("domain") or "").strip().lower()
+        if not _p_dom:
+            continue
+        _p_rdap = _posture.get("rdap") if isinstance(_posture.get("rdap"), dict) else {}
+        _p_ct = _posture.get("ct") if isinstance(_posture.get("ct"), dict) else {}
+        _r_status = str(_p_rdap.get("status") or "").strip().lower()
+        _c_status = str(_p_ct.get("ct_status") or "").strip().lower()
+        if _r_status not in ("", "unavailable", "skipped") or _p_rdap.get("age_days") is not None or _p_r:
+            known_refs.add(f"rdap:{_p_dom}")
+        if _c_status not in ("", "unavailable", "skipped") or _p_ct.get("ct_age_days") is not None or _p_c:
+            known_refs.add(f"ct:{_p_dom}")
     final_result["evidence_refs"] = [ref for ref in final_result.get("evidence_refs", ()) if ref in known_refs]
     phase1_level = int(getattr(decision, "level", 0) or 0)
     phase1_verdict = str(getattr(verdict_obj, "verdict", "safe") or "safe").strip().lower()
@@ -5266,8 +5361,8 @@ def run_investigation(
             payment=payment,
             inv_result=final_result,
             tool_evidence=belt.evidence,
-            rdap_young=rdap_young,
-            ct_young=ct_young,
+            rdap_young=eff_p1_rdap_young,
+            ct_young=eff_p1_ct_young,
             pub_intel=pub_intel,
             relation=relation,
             domain_relation=domain_relation,
