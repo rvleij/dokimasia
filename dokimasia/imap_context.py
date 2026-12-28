@@ -21,6 +21,7 @@ import logging
 import re
 import secrets
 import time
+from typing import Any
 import unicodedata
 
 from . import baseline, features
@@ -590,21 +591,25 @@ def _uid_search(box, *criteria) -> list[int]:
     return res if res is not None else []
 
 
-def _uid_search_text_or_subject(
+def _uid_search_text_or_subject_detailed(
     box,
     *,
     since_str: str,
     keyword: str,
     raw_term: str,
-) -> list[int]:
-    """Run SINCE + SUBJECT/TEXT search, handling non-ASCII fallback gracefully."""
+) -> tuple[list[int], dict[str, Any]]:
+    """Run SINCE + SUBJECT/TEXT search, preserving exact Unicode where supported and
+    marking NFKD-folded misses as inconclusive."""
     clean = _clean_imap_term(raw_term, max_len=120)
     if not clean:
-        return []
+        return [], {"mode": "empty", "inconclusive": False}
     if clean.isascii():
-        return _uid_search(box, "SINCE", since_str, keyword, f'"{clean}"')
+        res = _uid_search_checked(box, "SINCE", since_str, keyword, f'"{clean}"')
+        if res is None:
+            return [], {"mode": "ascii", "inconclusive": True}
+        return res, {"mode": "ascii", "inconclusive": False}
 
-    # Non-ASCII term: try UTF-8 charset first, then fall back to ASCII-folded term.
+    # Non-ASCII term: try UTF-8 charset first to preserve exact Unicode matching.
     if box is not None and getattr(box, "conn", None) is not None:
         try:
             typ, data = box.conn.uid(
@@ -612,15 +617,37 @@ def _uid_search_text_or_subject(
                 "SINCE", since_str, keyword, f'"{clean}"'.encode("utf-8"),
             )
             if typ == "OK":
-                return _parse_uid_list(data)
+                return _parse_uid_list(data), {"mode": "utf8", "inconclusive": False}
         except Exception as exc:
             log.debug("imap_context UTF-8 %s search failed: %s", keyword, exc)
 
+    # Fallback: NFKD ASCII folding. A folded miss (or unrepresentable non-Latin term)
+    # is strictly inconclusive — never proof of absence.
     folded = unicodedata.normalize("NFKD", clean).encode("ascii", "ignore").decode("ascii")
     folded = _clean_imap_term(folded, max_len=120)
     if len(folded) < 4:
-        return []
-    return _uid_search(box, "SINCE", since_str, keyword, f'"{folded}"')
+        return [], {"mode": "unsupported_unicode", "inconclusive": True}
+    res = _uid_search_checked(box, "SINCE", since_str, keyword, f'"{folded}"')
+    if res is None:
+        return [], {"mode": "nfkd_fallback", "inconclusive": True}
+    return res, {"mode": "nfkd_fallback", "inconclusive": len(res) == 0}
+
+
+def _uid_search_text_or_subject(
+    box,
+    *,
+    since_str: str,
+    keyword: str,
+    raw_term: str,
+    budget: ContextBudget | None = None,
+) -> list[int]:
+    """Run SINCE + SUBJECT/TEXT search, handling non-ASCII fallback gracefully."""
+    uids, meta = _uid_search_text_or_subject_detailed(
+        box, since_str=since_str, keyword=keyword, raw_term=raw_term,
+    )
+    if meta.get("inconclusive") and budget is not None:
+        budget.inconclusive_search = True
+    return uids
 
 
 @dataclass
@@ -629,6 +656,7 @@ class ContextBudget:
     remaining: int = features.MAX_MESSAGE_BYTES
     fetches: int = 64
     limited: bool = False
+    inconclusive_search: bool = False
 
 
 def _fetch_peek(box, uid: int, budget: ContextBudget | None = None) -> bytes | None:
@@ -840,7 +868,7 @@ def fetch_thread_context(
             sent = is_sent_folder(folder, box=box)
             is_inbox = folder.strip('"').upper() == "INBOX"
             uids = _uid_search_text_or_subject(
-                box, since_str=since_str, keyword="SUBJECT", raw_term=norm_subj_key
+                box, since_str=since_str, keyword="SUBJECT", raw_term=norm_subj_key, budget=budget
             )
             if exclude_uid is not None and is_inbox:
                 uids = [u for u in uids if u != exclude_uid]
@@ -898,7 +926,11 @@ def fetch_sender_history(
     deadline: float | None = None,
     budget: ContextBudget | None = None,
 ) -> list[dict]:
-    """Fetch up to `limit` most recent messages exchanged with `from_addr`."""
+    """Fetch up to `limit` most recent messages exchanged with `from_addr`.
+
+    In Sent folders, searches both TO and CC (with OR + fallback) and verifies
+    exact recipient membership to prevent substring false matches.
+    """
     budget = budget or ContextBudget()
     addr = (from_addr or "").strip().lower()
     if limit <= 0 or not addr or "@" not in addr:
@@ -922,13 +954,30 @@ def fetch_sender_history(
         if not _select_readonly(box, folder):
             continue
         sent = is_sent_folder(folder, box=box)
-        uids = _uid_search(box, "TO" if sent else "FROM", quoted)
+        if sent:
+            uids_or = _uid_search_checked(box, "OR", "TO", quoted, "CC", quoted)
+            if uids_or is None:
+                seen_u: list[int] = []
+                for hdr in ("TO", "CC"):
+                    if _deadline_exceeded(deadline):
+                        break
+                    for u in _uid_search(box, hdr, quoted):
+                        if u not in seen_u:
+                            seen_u.append(u)
+                uids = sorted(seen_u)
+            else:
+                uids = uids_or
+        else:
+            uids = _uid_search(box, "FROM", quoted)
         if exclude_uid is not None and folder.strip('"').upper() == "INBOX":
             uids = [u for u in uids if u != exclude_uid]
         picked_here = 0
+        probed_here = 0
+        max_probe = max(limit * 3, 6)
         for uid in reversed(uids):
-            if _deadline_exceeded(deadline) or picked_here >= limit:
+            if _deadline_exceeded(deadline) or picked_here >= limit or probed_here >= max_probe:
                 break
+            probed_here += 1
             raw = _fetch_peek(box, uid, budget)
             if not raw:
                 continue
@@ -939,8 +988,20 @@ def fetch_sender_history(
             item_mid = _normalize_mid(item.get("message_id") or "")
             if excl_mid and item_mid.lower() == excl_mid:
                 continue
-            if not sent and own_low and (item.get("from_addr") or "").strip().lower() == own_low:
-                continue
+            if sent:
+                recips = {
+                    str(a or "").strip().lower()
+                    for a in (list(item.get("to_addrs") or []) + list(item.get("cc_addrs") or []))
+                    if a
+                }
+                if addr not in recips:
+                    continue
+            else:
+                item_from = (item.get("from_addr") or "").strip().lower()
+                if own_low and item_from == own_low:
+                    continue
+                if item_from and item_from != addr:
+                    continue
             dedupe_key = item_mid.lower() if item_mid else f"{folder.lower()}:{uid}"
             if dedupe_key in entries_by_key:
                 continue
@@ -994,20 +1055,26 @@ def fetch_org_peer_history(
         if not _select_readonly(box, folder):
             continue
         sent = is_sent_folder(folder, box=box)
-        field = "TO" if sent else "FROM"
-        uids: list[int] | None = None
-        if quoted_sub:
-            uids = _uid_search_checked(box, "OR", field, quoted_apex, field, quoted_sub)
-        if uids is None:
-            # Fallback only when OR is unsupported or failed (not when OR returned 0 matches).
-            seen_u: list[int] = []
-            for q in (quoted_apex, quoted_sub):
-                if not q or _deadline_exceeded(deadline):
-                    continue
-                for u in _uid_search(box, field, q):
-                    if u not in seen_u:
-                        seen_u.append(u)
-            uids = sorted(seen_u)
+        fields = ("TO", "CC") if sent else ("FROM",)
+        seen_u: set[int] = set()
+        for field in fields:
+            if _deadline_exceeded(deadline):
+                break
+            field_uids: list[int] | None = None
+            if quoted_sub:
+                field_uids = _uid_search_checked(box, "OR", field, quoted_apex, field, quoted_sub)
+            if field_uids is None:
+                # Fallback only when OR is unsupported or failed (not when OR returned 0 matches).
+                fallback_u: list[int] = []
+                for q in (quoted_apex, quoted_sub):
+                    if not q or _deadline_exceeded(deadline):
+                        continue
+                    for u in _uid_search(box, field, q):
+                        if u not in fallback_u:
+                            fallback_u.append(u)
+                field_uids = fallback_u
+            seen_u.update(field_uids)
+        uids = sorted(seen_u)
         if exclude_uid is not None and folder.strip('"').upper() == "INBOX":
             uids = [u for u in uids if u != exclude_uid]
         picked_here = 0
@@ -1109,7 +1176,7 @@ def search_full_body(
             if _deadline_exceeded(deadline) or picked_here >= limit:
                 break
             uids = _uid_search_text_or_subject(
-                box, since_str=since_str, keyword="TEXT", raw_term=term
+                box, since_str=since_str, keyword="TEXT", raw_term=term, budget=budget
             )
             if exclude_uid is not None and is_inbox:
                 uids = [u for u in uids if u != exclude_uid]

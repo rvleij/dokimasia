@@ -874,10 +874,10 @@ class OrgPeerAndBodySearchTest(unittest.TestCase):
             ["<old-1@acme.example>", "<sent-to-alice@mailbox.example>"],
         )
         self.assertEqual([m["direction"] for m in hist], ["inbound", "sent"])
-        # Verify INBOX searched FROM and Sent searched TO
+        # Verify INBOX searched FROM and Sent searched TO or CC
         searches = [args for cmd, args in conn.uid_calls if cmd == "SEARCH"]
         self.assertEqual(searches[0][1], "FROM")
-        self.assertEqual(searches[1][1], "TO")
+        self.assertEqual(searches[1][1:6], ("OR", "TO", '"alice@acme.example"', "CC", '"alice@acme.example"'))
 
 
 class BudgetAndDeadlineTest(unittest.TestCase):

@@ -1764,6 +1764,68 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
     bulk_val = bulk_reason(msg)
     trusted_bulk = bool(bulk_val and bulk_suppression_authenticated(auth))
 
+    # Wave 3B: Cross-domain custom Reply-To contextual observation (never activates freemail veto).
+    _rt_raw_dom = (facts.get("reply_domain") or "").strip().lower().rstrip(".")
+    _rt_valid_host = bool(
+        _rt_raw_dom
+        and len(_rt_raw_dom) <= 253
+        and re.fullmatch(
+            r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+",
+            _rt_raw_dom,
+        )
+    )
+    _rt_reg = registrable_domain(_rt_raw_dom) if _rt_valid_host else ""
+    _from_reg_rt = (facts.get("registrable_domain") or "").strip().lower().rstrip(".")
+    if (
+        facts.get("reply_to")
+        and _rt_reg
+        and _from_reg_rt
+        and _rt_reg != _from_reg_rt
+        and _rt_raw_dom not in FREEMAIL_REPLY_DOMAINS
+        and _rt_reg not in FREEMAIL_REPLY_DOMAINS
+    ):
+        _same_owner_rt = any(
+            _from_reg_rt in doms and _rt_reg in doms
+            for doms in (sets or {}).values()
+        )
+        _sister_pairs_rt = {
+            (str(s).strip().lower(), str(d).strip().lower())
+            for s, d in (trusted_sister_domains or ())
+            if s and d
+        }
+        _trusted_sister_rt = (
+            (_from_reg_rt, _rt_reg) in _sister_pairs_rt
+            or (_rt_reg, _from_reg_rt) in _sister_pairs_rt
+        )
+        _prior_rt_doms = {
+            registrable_domain(str(d).strip().lower()) or str(d).strip().lower()
+            for d in (
+                (thread_pivot or {}).get("prior_reply_to_domains")
+                or (thread_pivot or {}).get("reply_to_domains")
+                or ()
+            )
+            if d
+        }
+        _known_route_rt = _rt_reg in _prior_rt_doms or _rt_raw_dom in _prior_rt_doms
+        if is_local_mail or is_own_auth:
+            trace.check("cross_domain_reply_to", "suppressed", "own_authenticated")
+        elif trusted_bulk:
+            trace.check("cross_domain_reply_to", "suppressed", "bulk_mail")
+        elif is_human_trusted:
+            trace.check("cross_domain_reply_to", "suppressed", "human_trusted")
+        elif _same_owner_rt:
+            trace.check("cross_domain_reply_to", "suppressed", "same_brand")
+        elif _trusted_sister_rt:
+            trace.check("cross_domain_reply_to", "suppressed", "trusted_sister_domain")
+        elif _known_route_rt:
+            trace.check("cross_domain_reply_to", "suppressed", "known_hosts")
+        else:
+            hits.append(f"Reply-To op ander domein ({_rt_reg}), anders dan From")
+            signal_codes.add("cross_domain_reply_to")
+            trace.check("cross_domain_reply_to", "triggered", "observation_only")
+    else:
+        trace.check("cross_domain_reply_to", "no_match", "criteria_not_met")
+
     # Phase 1: Hidden HTML / zero-width / prompt-injection signals (monotonic).
     if isinstance(hidden_content, Mapping):
         if hidden_content.get("prompt_injection"):

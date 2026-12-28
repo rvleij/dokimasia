@@ -48,7 +48,8 @@ MAX_TIMEOUT_S = 8.0
 MAX_SEARCH_BYTES = 131_072
 MAX_PAGE_BYTES = 262_144
 MAX_REDIRECT_HOPS = 2
-MAX_CANONICAL_FETCHES = 4
+MAX_CANONICAL_FETCHES = 7
+MAX_SEARCH_CANDIDATES = 3
 CACHE_TTL_DAYS = 7
 NEG_CACHE_HOURS = 24
 DEFAULT_DAILY_BUDGET = 25
@@ -65,12 +66,12 @@ CANONICAL_PATHS = (
 
 _IBAN_CANONICAL_PATH_ORDER = (
     "/contact",
-    "/",
-    "/over-ons",
-    "/about",
     "/betalen",
     "/factuur",
     "/impressum",
+    "/",
+    "/over-ons",
+    "/about",
 )
 
 _USER_AGENT = "dokimasia-verify/1.0"
@@ -1005,6 +1006,8 @@ def verify_iban_on_sender_domain(
     resolver=None,
     https_fetch=None,
     now: datetime | None = None,
+    max_fetches: int | None = None,
+    canonical_paths: tuple[str, ...] | list[str] | None = None,
 ) -> dict[str, Any]:
     """Deterministically verify whether `iban` appears on an authenticated sender's own HTTPS domain.
 
@@ -1080,12 +1083,27 @@ def verify_iban_on_sender_domain(
         else:
             return _miss(str(c_payload.get("reason") or "not_found"), cached=True)
 
-    # Build up to MAX_CANONICAL_FETCHES candidate URLs on reg_dom.
+    # Build up to `eff_max_fetches` candidate URLs on reg_dom.
+    # Cap search-provider candidates at MAX_SEARCH_CANDIDATES so noisy search results
+    # cannot displace the canonical payment/contact paths.
+    eff_max_fetches = (
+        max(1, min(10, int(max_fetches)))
+        if max_fetches is not None and not isinstance(max_fetches, bool)
+        else MAX_CANONICAL_FETCHES
+    )
+    allowed_canon = set(CANONICAL_PATHS)
+    eff_paths = (
+        tuple(p for p in canonical_paths if isinstance(p, str) and p in allowed_canon)
+        if canonical_paths is not None
+        else _IBAN_CANONICAL_PATH_ORDER
+    ) or _IBAN_CANONICAL_PATH_ORDER
+    search_cap = min(MAX_SEARCH_CANDIDATES, eff_max_fetches)
+
     candidates: list[str] = []
     seen_urls: set[str] = set()
 
-    def _add_candidate(cand_url: str) -> None:
-        if len(candidates) >= MAX_CANONICAL_FETCHES:
+    def _add_candidate(cand_url: str, *, limit: int = eff_max_fetches) -> None:
+        if len(candidates) >= limit:
             return
         ok_u, _r, _h, _p, canon_u = _validate_canonical_url(cand_url, reg_dom)
         if ok_u and canon_u not in seen_urls:
@@ -1105,11 +1123,11 @@ def verify_iban_on_sender_domain(
         if search_res.get("ok"):
             for item in search_res.get("results") or ():
                 if isinstance(item, dict):
-                    _add_candidate(str(item.get("url") or ""))
+                    _add_candidate(str(item.get("url") or ""), limit=search_cap)
 
-    for path in _IBAN_CANONICAL_PATH_ORDER:
-        _add_candidate(f"https://{reg_dom}{path}")
-        if len(candidates) >= MAX_CANONICAL_FETCHES:
+    for path in eff_paths:
+        _add_candidate(f"https://{reg_dom}{path}", limit=eff_max_fetches)
+        if len(candidates) >= eff_max_fetches:
             break
 
     # Fetch each candidate within the mailbox daily budget and check for exact IBAN match.

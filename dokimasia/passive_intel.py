@@ -1142,6 +1142,137 @@ def lookup_domain_bundle(store, domain: str, *, dns_query=None, ct_transport=Non
     }
 
 
+def lookup_sender_age_posture_r1(
+    store,
+    domain: str,
+    *,
+    live_budget_s: float = 2.0,
+    allow_live: bool = True,
+    dns_query=None,
+    rdap_transport=None,
+    now: datetime | None = None,
+) -> dict:
+    """Wave 3B: Cache-first + bounded selective live RDAP/DNS posture for cold custom sender domains.
+
+    Safety & quota invariants:
+    - Public, non-shared, non-multi-tenant registrable domains only.
+    - Step 1 checks existing PG caches first (zero network I/O, zero quota spend).
+    - Step 2 (only when `allow_live=True` and RDAP/DNS missed cache) runs selective live RDAP
+      (under existing `rdap_quota` and IANA bootstrap; unsupported TLDs skip immediately) and/or
+      UDP DNS mail posture within `live_budget_s` (<=2.0s default).
+    - NEVER calls live Certificate Transparency (`crt.sh`) — guarantees CT daily quota is never
+      spent unintentionally in Round 1.
+    - Retains distinct `rdap` and `ct` findings (`rdap_young` vs `ct_young`). Unknown, unsupported
+      TLD, timeout, cache miss, or stale results are NEVER treated as positive evidence.
+    """
+    from . import features as _features
+
+    dom = _norm_domain(domain)
+    empty_rdap = _empty_rdap(dom)
+    empty_dns = _strip_dns_bundle(_empty_dns_posture(dom))
+    empty_ct = _strip_ct_bundle(_empty_ct(dom))
+
+    if (
+        not dom
+        or not rdap.public_registration(dom)
+        or _features.is_shared_mailbox_domain(dom)
+        or _features.is_multi_tenant_host(dom)
+    ):
+        return {
+            "eligible": False,
+            "domain": dom,
+            "cached": False,
+            "rdap": empty_rdap,
+            "dns": empty_dns,
+            "ct": empty_ct,
+            "rdap_young": False,
+            "ct_young": False,
+            "timed_out": False,
+        }
+
+    now_dt = _parse_iso_utc(now) if now is not None else datetime.now(timezone.utc)
+    if now_dt is None:
+        now_dt = datetime.now(timezone.utc)
+
+    # Step 1: Strictly cache-only read first (zero network I/O, zero quota spend).
+    cached_bundle = lookup_domain_bundle(
+        store,
+        dom,
+        now=now_dt,
+        cache_only=True,
+    )
+    rdap_res = dict(cached_bundle.get("rdap") or empty_rdap)
+    dns_res = dict(cached_bundle.get("dns") or empty_dns)
+    ct_res = dict(cached_bundle.get("ct") or empty_ct)
+
+    rdap_resolved = bool(
+        rdap_res.get("cached")
+        or rdap_res.get("status") in ("ok", "registered_no_age", "not_found")
+        or rdap_res.get("reason") in ("unsupported_tld", "non_public_domain", "quota")
+    )
+    dns_resolved = bool(
+        cached_bundle.get("cached")
+        or any((dns_res.get("has_mx"), dns_res.get("has_spf"), dns_res.get("has_dmarc")))
+    )
+
+    timed_out = False
+    budget_s = max(0.05, min(2.0, float(live_budget_s)))
+    if allow_live and (not rdap_resolved or not dns_resolved):
+        deadline = time.monotonic() + budget_s
+        need_rdap = not rdap_resolved
+        need_dns = not dns_resolved
+
+        def _do_rdap() -> dict:
+            if rdap_transport is not None:
+                return _lookup_rdap_safe(store, dom, rdap_transport=rdap_transport, now_dt=now_dt, cache_only=False)
+            return _lookup_rdap_safe(store, dom, now_dt=now_dt, cache_only=False)
+
+        def _do_dns() -> dict:
+            rem = max(0.1, deadline - time.monotonic())
+            return _strip_dns_bundle(dns_mail_posture(dom, dns_query=dns_query, timeout=min(DNS_TIMEOUT_S, rem)))
+
+        pool = ThreadPoolExecutor(max_workers=2)
+        try:
+            fut_rdap = pool.submit(_do_rdap) if need_rdap else None
+            fut_dns = pool.submit(_do_dns) if need_dns else None
+            if fut_rdap is not None:
+                rem = max(0.01, deadline - time.monotonic())
+                try:
+                    rdap_res = fut_rdap.result(timeout=rem)
+                except Exception:
+                    timed_out = True
+            if fut_dns is not None:
+                rem = max(0.01, deadline - time.monotonic())
+                try:
+                    dns_res = fut_dns.result(timeout=rem)
+                except Exception:
+                    timed_out = True
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+
+    rdap_young = bool(
+        rdap_res.get("status") == "ok"
+        and rdap_res.get("age_days") is not None
+        and rdap_res.get("young") is True
+    )
+    ct_young = bool(
+        ct_res.get("ct_status") == "ok"
+        and ct_res.get("ct_age_days") is not None
+        and ct_res.get("ct_young") is True
+    )
+    return {
+        "eligible": True,
+        "domain": dom,
+        "cached": bool(cached_bundle.get("cached") and rdap_res.get("cached")),
+        "rdap": rdap_res,
+        "dns": dns_res,
+        "ct": ct_res,
+        "rdap_young": rdap_young,
+        "ct_young": ct_young,
+        "timed_out": timed_out,
+    }
+
+
 def _empty_cname(host: str, *, status: str = "unavailable") -> dict:
     return {
         "host": host,

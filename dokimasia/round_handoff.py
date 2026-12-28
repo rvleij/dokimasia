@@ -103,6 +103,7 @@ _DETERMINISTIC_FOCUS_MAP: dict[str, str] = {
     "link_text_mismatch": "link_text_mismatch",
     "shortened_link": "shortened_link",
     "freemail_reply_to": "freemail_reply_to",
+    "cross_domain_reply_to": "cross_domain_reply_to",
     "human_requested": "human_requested",
 }
 
@@ -363,12 +364,54 @@ def neutral_review_focus(gate_reasons: Any) -> list[str]:
     return ["general_context_review"]
 
 
+def compact_sender_domain_posture(posture: Any) -> dict[str, Any] | None:
+    """Compact deterministic Round-1 RDAP/DNS/CT posture retaining distinct RDAP vs CT findings."""
+    if not isinstance(posture, dict) or not posture.get("eligible"):
+        return None
+    dom = _clean_str(posture.get("domain") or "", 160).lower()
+    if not dom:
+        return None
+    rdap_in = posture.get("rdap") if isinstance(posture.get("rdap"), dict) else {}
+    ct_in = posture.get("ct") if isinstance(posture.get("ct"), dict) else {}
+    dns_in = posture.get("dns") if isinstance(posture.get("dns"), dict) else {}
+    out: dict[str, Any] = {
+        "domain": dom,
+        "cached": bool(posture.get("cached")),
+        "rdap": {
+            "status": _clean_str(rdap_in.get("status") or "unavailable", 32),
+            "age_days": rdap_in.get("age_days") if type(rdap_in.get("age_days")) is int else None,
+            "young": bool(posture.get("rdap_young") or rdap_in.get("young")),
+        },
+        "ct": {
+            "ct_status": _clean_str(ct_in.get("ct_status") or "unavailable", 32),
+            "ct_age_days": ct_in.get("ct_age_days") if type(ct_in.get("ct_age_days")) is int else None,
+            "ct_young": bool(posture.get("ct_young") or ct_in.get("ct_young")),
+        },
+        "dns": {
+            "has_mx": bool(dns_in.get("has_mx")),
+            "has_spf": bool(dns_in.get("has_spf")),
+            "spf_policy": _clean_str(dns_in.get("spf_policy") or "none", 24),
+            "has_dmarc": bool(dns_in.get("has_dmarc")),
+            "dmarc_policy": _clean_str(dns_in.get("dmarc_policy") or "missing", 24),
+            "has_bimi": bool(dns_in.get("has_bimi")),
+        },
+    }
+    if rdap_in.get("reason"):
+        out["rdap"]["reason"] = _clean_str(rdap_in.get("reason"), 40)
+    if ct_in.get("reason"):
+        out["ct"]["reason"] = _clean_str(ct_in.get("reason"), 40)
+    if posture.get("timed_out"):
+        out["timed_out"] = True
+    return out
+
+
 def capture_pre_model_snapshot(
     *,
     facts: dict[str, Any],
     signals: dict[str, Any],
     thread_pivot: dict[str, Any] | None = None,
     msg: Any = None,
+    sender_domain_posture: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Capture deterministic pre-model facts BEFORE Stage-1 `classify.call()` runs."""
     to_count, cc_addrs = extract_recipient_metadata(msg)
@@ -387,6 +430,11 @@ def capture_pre_model_snapshot(
         out["thread_pivot"] = pre_tp
     if rsp is not None:
         out["rspamd"] = rsp
+    posture = compact_sender_domain_posture(
+        sender_domain_posture if sender_domain_posture is not None else sig.get("sender_domain_posture")
+    )
+    if posture is not None:
+        out["sender_domain_posture"] = posture
     return out
 
 
@@ -657,6 +705,11 @@ def build_independent_model_view(
         }
     if rdap_young:
         dossier["rdap_young"] = True
+    posture_in = pre.get("sender_domain_posture") if isinstance(pre.get("sender_domain_posture"), dict) else sig.get("sender_domain_posture")
+    if isinstance(posture_in, dict) and posture_in.get("domain"):
+        posture_clean = compact_sender_domain_posture({"eligible": True, **posture_in}) if "eligible" not in posture_in else compact_sender_domain_posture(posture_in)
+        if posture_clean is not None:
+            dossier["sender_domain_posture"] = posture_clean
 
     if mailbox_profile_summary:
         dossier["mailbox_profile"] = mailbox_profile_summary

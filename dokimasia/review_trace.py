@@ -12,6 +12,7 @@ SOFT_GATES = (
     "gate_style_drift", "gate_infra_drift", "gate_composite_drift", "gate_mailbox_surprise",
     "gate_buried_alert", "gate_saas_novelty", "gate_changed_anchor", "gate_unanchored_iban",
     "gate_impersonation", "gate_body_truncated_phase1", "gate_inspection_incomplete",
+    "gate_cross_domain_reply_to", "gate_cold_attachment_open",
 )
 
 CHECKS = frozenset({

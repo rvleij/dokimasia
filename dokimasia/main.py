@@ -842,11 +842,37 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                     'extractor_unavailable', 'invalid_request'}:
             inspection.add('inspection_attachment')
     telemetry.checkpoint()
+    r1_sender_posture = None
+    if (
+        is_cold_pre
+        and domain
+        and not facts.get("freemail")
+        and not baseline_mod.is_shared_mailbox_domain(domain)
+        and not sig.get("own_auth")
+        and not auth.get("local_submission")
+        and not auth.get("local_mta_injected")
+        and not catchup
+        and isinstance(store, Store)
+        and getattr(store, "dsn", None)
+    ):
+        try:
+            from . import passive_intel as _pi_r1
+            r1_sender_posture = _pi_r1.lookup_sender_age_posture_r1(
+                store,
+                domain,
+                live_budget_s=2.0,
+                allow_live=not dry_run,
+            )
+            if isinstance(r1_sender_posture, dict) and r1_sender_posture.get("eligible"):
+                sig["sender_domain_posture"] = r1_sender_posture
+        except Exception as exc:
+            log.debug("round1 sender_domain_posture lookup skipped: %s", type(exc).__name__)
     pre_model = round_handoff.capture_pre_model_snapshot(
         facts=facts,
         signals=sig,
         thread_pivot=thread_pivot,
         msg=msg,
+        sender_domain_posture=r1_sender_posture,
     )
     with telemetry.span("llm") as step:
         try:
@@ -1773,7 +1799,11 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                     payment=payment, relation=relation, domain_relation=domain_relation,
                     identity_ctx=identity_ctx, thread_pivot=thread_pivot,
                     style_drift=style_drift, infra_drift=infra_drift,
-                    pub_intel=pub_intel, rdap_young=bool(report and report.get('rdap_young')),
+                    pub_intel=pub_intel,
+                    rdap_young=bool(
+                        (report and report.get('rdap_young'))
+                        or (isinstance(r1_sender_posture, dict) and r1_sender_posture.get('rdap_young'))
+                    ),
                     brand_verified=brand_verified,
                     bill_warning=evidence.get("bill_warning_code"),
                     evidence_snapshot=snapshot, delivery_sha256=delivery_digest,

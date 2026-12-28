@@ -16,6 +16,7 @@ Architecture & safety invariants:
 from __future__ import annotations
 
 from datetime import date, datetime, timezone
+import hashlib
 import inspect
 import json
 import logging
@@ -28,7 +29,7 @@ import urllib.request
 from typing import Any
 from urllib.parse import urlparse
 
-from . import attachment_channel, baseline, bills, classify, config, conversation, features, flag_investigation, fp_domains, imap_context, public_suffix, round_handoff, telemetry
+from . import attachment_channel, baseline, bills, classify, config, conversation, features, flag_investigation, fp_domains, imap_context, public_suffix, rdap, round_handoff, telemetry
 from . import decision_trace as trace
 from . import policy, public_intel, review_trace
 
@@ -271,7 +272,7 @@ def _derive_allowed_domains(
     f = facts or {}
     sig = signals or {}
 
-    def _add_host(raw_val: object) -> None:
+    def _add_host(raw_val: object, *, require_public: bool = False) -> None:
         if not isinstance(raw_val, str) or not raw_val.strip():
             return
         candidate = raw_val.strip().lower()
@@ -285,10 +286,18 @@ def _derive_allowed_domains(
         dom = _normalize_domain(candidate)
         if not dom:
             return
-        allowed.add(dom)
         reg = public_suffix.registrable_domain(dom, require_known_suffix=True)
-        if reg and _normalize_domain(reg):
-            allowed.add(_normalize_domain(reg))
+        norm_reg = _normalize_domain(reg) if reg else ""
+        if require_public:
+            if not norm_reg or not rdap.public_registration(norm_reg):
+                return
+            allowed.add(norm_reg)
+            if dom != norm_reg:
+                allowed.add(dom)
+            return
+        allowed.add(dom)
+        if norm_reg:
+            allowed.add(norm_reg)
 
     for key in ("from_domain", "registrable_domain", "reply_to", "reply_to_domain", "reply_domain", "return_path_domain"):
         _add_host(f.get(key))
@@ -305,6 +314,22 @@ def _derive_allowed_domains(
             _add_host(h)
     for h in ((sig.get("facts") or {}).get("abused_saas_hosts") or ()):
         _add_host(h)
+
+    # Wave 3B: Include verified public attachment-only domains (PDF, SVG, ICS, Office, OCR, QR)
+    # in bounded passive lookup eligibility (never fetches embedded URLs).
+    for att_key in (
+        "attachment_link_hosts_external",
+        "attachment_link_hosts_first_party",
+        "pdf_uri_hosts",
+        "svg_link_hosts",
+        "ics_link_hosts",
+        "office_link_hosts",
+        "qr_hosts",
+    ):
+        for h in (sig.get(att_key) or ()):
+            _add_host(h, require_public=True)
+        for h in (f.get(att_key) or ()):
+            _add_host(h, require_public=True)
 
     return allowed
 
@@ -694,6 +719,51 @@ def evaluate_doubt_gate(
     review_trace.match("gate_inspection_incomplete", incomplete_p1)
     if incomplete_p1:
         reasons.append("inspection_incomplete")
+
+    # Wave 3B: Contextual cross-domain custom Reply-To trigger (never activates freemail veto).
+    has_cross_rt = "cross_domain_reply_to" in sig_codes
+    if not has_cross_rt:
+        review_trace.match("gate_cross_domain_reply_to", False, missing=not sig_codes_present)
+    elif is_bulk:
+        trace.check("gate_cross_domain_reply_to", "suppressed", "bulk")
+    elif human_trusted:
+        trace.check("gate_cross_domain_reply_to", "suppressed", "human_trusted")
+    elif mature and not sensitive_asks:
+        trace.check("gate_cross_domain_reply_to", "suppressed", "mature_contact")
+    else:
+        trace.check("gate_cross_domain_reply_to", "triggered", "gate_matched")
+        reasons.append("cross_domain_reply_to")
+
+    # Wave 3B: Cold attachment-open gate when model identifies attachment_open and inspection is
+    # limited, encrypted, or unreadable (never narrows existing attachment protections).
+    att_cov_status = str(sig.get("attachment_coverage_status") or "").strip().lower()
+    pay_att_cov = pay.get("attachment_coverage") if isinstance(pay, dict) else None
+    att_limited = bool(
+        att_cov_status in ("limited", "encrypted", "unreadable", "partial", "failed", "limit", "timeout", "ocr_timeout")
+        or incomplete_p1
+        or (
+            isinstance(pay_att_cov, (list, tuple))
+            and any(
+                isinstance(row, dict)
+                and str(row.get("status") or "").strip().lower() in (
+                    "encrypted", "limit", "timeout", "ocr_timeout", "budget_exceeded",
+                    "invalid", "invalid_output", "sandbox_failed", "sandbox_unavailable",
+                    "extractor_unavailable", "attachment_count_limit",
+                )
+                for row in pay_att_cov
+            )
+        )
+    )
+    asks_attach = bool(asks.get("attachment_open"))
+    if not asks_attach or not att_limited:
+        review_trace.match("gate_cold_attachment_open", False)
+    elif human_trusted or trusted_fresh_two_way:
+        trace.check("gate_cold_attachment_open", "suppressed", "human_trusted")
+    elif mature:
+        trace.check("gate_cold_attachment_open", "suppressed", "mature_contact")
+    else:
+        trace.check("gate_cold_attachment_open", "triggered", "gate_matched")
+        reasons.append("cold_attachment_open_limited")
 
     if reasons:
         # Never hold back an immediate Phase-1 warning when an IBAN deviates
@@ -1128,18 +1198,37 @@ class ToolBelt:
             for it in items
             if isinstance(it, dict) and str(it.get("from_addr") or "").strip()
         })
-        prev_summary = self.evidence.get("org_peer_summary") or {"count": 0, "domains": [], "peers": []}
-        merged_domains = sorted(set(prev_summary.get("domains") or ()) | ({dom} if items else set()))
-        merged_peers = sorted(set(prev_summary.get("peers") or ()) | set(peer_addrs))
+        prev_summary = self.evidence.get("org_peer_summary") or {}
+        prev_by_dom = (
+            dict(prev_summary.get("by_domain"))
+            if isinstance(prev_summary.get("by_domain"), dict)
+            else {}
+        )
+        # Wave 3A (A4): keep org_peer_summary strictly advisory and separated per domain —
+        # never combine one queried domain's count with another domain's history.
+        prev_by_dom[dom] = {
+            "domain": dom,
+            "count": len(items),
+            "peers": peer_addrs[:10],
+            "advisory_only": True,
+        }
+        sender_facts = ctx.get("facts") if isinstance(ctx.get("facts"), dict) else {}
+        sender_reg = str(
+            sender_facts.get("registrable_domain") or ctx.get("registrable_domain") or ""
+        ).strip().lower()
+        sender_entry = prev_by_dom.get(sender_reg) if sender_reg else None
         self.evidence["org_peer_summary"] = {
-            "count": max(int(prev_summary.get("count") or 0), len(items)),
-            "domains": merged_domains,
-            "peers": merged_peers[:10],
+            "advisory_only": True,
+            "by_domain": prev_by_dom,
+            "domains": sorted(d for d, info in prev_by_dom.items() if int(info.get("count") or 0) > 0),
+            "count": int(sender_entry["count"]) if sender_entry is not None else len(items),
+            "peers": list(sender_entry["peers"]) if sender_entry is not None else peer_addrs[:10],
         }
 
         wrapped = self._wrap_messages(items)
         payload = {
             "ok": True,
+            "advisory_only": True,
             "domain": dom,
             "count": len(wrapped),
             "messages": wrapped,
@@ -1194,8 +1283,77 @@ class ToolBelt:
         }
         return payload, {"term": term, "limit": limit}, len(wrapped)
 
+    @staticmethod
+    def _opaque_iban_handle(raw_iban: Any) -> str:
+        norm = re.sub(r"\s+", "", str(raw_iban or "")).upper()
+        if not norm:
+            return ""
+        return "iban_" + hashlib.sha256(norm.encode("utf-8")).hexdigest()[:10]
+
+    def _resolve_trusted_delivery_cutoff(self) -> float | None:
+        """Return trusted local receipt epoch seconds for the current delivery, or None.
+
+        NEVER uses sender-supplied email Date headers as proof of historical age.
+        """
+        ctx = self.message_context
+        for key in ("first_seen", "delivery_ts", "received_at"):
+            val = ctx.get(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and float(val) > 0:
+                return float(val)
+        if self.store is None or not hasattr(self.store, "db") or not self.mailbox:
+            return None
+        exclude_uid = ctx.get("exclude_uid")
+        uidvalidity = ctx.get("uidvalidity")
+        exclude_mid = str(ctx.get("exclude_mid") or "").strip().lower()
+        try:
+            with self.store.db.cursor() as cur:
+                cur.execute("SELECT to_regclass('dokimasia.mail') IS NOT NULL")
+                exists_row = cur.fetchone()
+                if not exists_row or not _row_values(exists_row)[0]:
+                    return None
+                if (
+                    isinstance(exclude_uid, int) and exclude_uid > 0
+                    and isinstance(uidvalidity, int) and uidvalidity > 0
+                ):
+                    cur.execute(
+                        """SELECT first_seen FROM dokimasia.mail
+                           WHERE mailbox = %s AND uidvalidity = %s AND uid = %s
+                           LIMIT 1""",
+                        (self.mailbox, uidvalidity, exclude_uid),
+                    )
+                    row = cur.fetchone()
+                    if row:
+                        ts = _row_values(row)[0]
+                        if isinstance(ts, (int, float)) and float(ts) > 0:
+                            return float(ts)
+                if exclude_mid:
+                    cur.execute(
+                        """SELECT MIN(first_seen) FROM dokimasia.mail
+                           WHERE mailbox = %s AND lower(coalesce(message_id, '')) = %s""",
+                        (self.mailbox, exclude_mid),
+                    )
+                    row = cur.fetchone()
+                    if row:
+                        ts = _row_values(row)[0]
+                        if isinstance(ts, (int, float)) and float(ts) > 0:
+                            return float(ts)
+        except Exception:
+            _safe_rollback(getattr(self.store, "db", None))
+        return None
+
     def _read_pg_baselines(self) -> dict[str, Any]:
-        """Read compact non-body PG profile summaries for sender/domain/thread (fail-open)."""
+        """Read compact non-body PG profile and pre-delivery historical summaries (fail-open).
+
+        Wave 3A invariants:
+        - Strictly mailbox-scoped (PG17 RLS + explicit `mailbox = %s`).
+        - Excludes the current delivery, duplicate copies, future rows, and current bill
+          using trusted receipt ordering (`first_seen`/`created_at < delivery_cutoff_ts`).
+        - When the receipt cutoff cannot be verified, sets `cutoff_verified=False` and
+          never claims historical corroboration.
+        - Live revocations (`payment_anchors.trust_state='revoked'`), adverse reputation,
+          and human review feedback remain authoritative regardless of cutoff.
+        - Never exposes raw email bodies or raw IBAN strings in structured summaries.
+        """
         out: dict[str, Any] = {}
         if self.store is None or not hasattr(self.store, "db") or not self.mailbox:
             return out
@@ -1206,13 +1364,18 @@ class ToolBelt:
         display_name = str(facts.get("display_name") or ctx.get("display_name") or "")
         reg_dom = str(facts.get("registrable_domain") or ctx.get("registrable_domain") or "").strip().lower()
         refs = list(ctx.get("refs") or ())
+        exclude_uid = ctx.get("exclude_uid")
+        exclude_uid_int = int(exclude_uid) if isinstance(exclude_uid, int) and exclude_uid > 0 else -1
+        exclude_mid = str(ctx.get("exclude_mid") or "").strip().lower()
+        cutoff_ts = self._resolve_trusted_delivery_cutoff()
+        cutoff_verified = cutoff_ts is not None
         root_mid = conversation.thread_root_key(
             refs,
             message_id=str(ctx.get("exclude_mid") or ""),
             subject_key_text=str(ctx.get("subject_key_text") or ""),
         )
 
-        # 1. Contact identity graph
+        # 1. Contact identity graph (+ compact display-name collision details)
         if from_addr or display_name:
             try:
                 id_ctx = conversation.lookup_identity_context(
@@ -1222,14 +1385,28 @@ class ToolBelt:
                     display_name=display_name,
                     registrable_domain=reg_dom,
                 )
+                collisions_raw = list(id_ctx.get("display_name_collisions") or ())
                 out["contact_identity_graph"] = {
                     "maturity_tier": id_ctx.get("maturity_tier", "cold"),
                     "relationship_origin": id_ctx.get("relationship_origin", "unknown"),
                     "distinct_threads_n": int(id_ctx.get("distinct_threads_n") or 0),
                     "display_name_norm": id_ctx.get("display_name_norm", ""),
-                    "display_name_collisions_n": len(id_ctx.get("display_name_collisions") or ()),
+                    "display_name_collisions_n": len(collisions_raw),
                     "personal_vendor_domains_n": len(id_ctx.get("personal_vendor_domains") or ()),
                 }
+                if collisions_raw:
+                    clean_cols: list[dict[str, Any]] = []
+                    for col in collisions_raw[:5]:
+                        if isinstance(col, dict):
+                            clean_cols.append({
+                                "addr": str(col.get("addr") or "")[:160],
+                                "domain": str(col.get("registrable_domain") or col.get("domain") or "")[:120],
+                                "maturity_tier": str(col.get("maturity_tier") or "")[:32],
+                            })
+                        elif isinstance(col, str) and col.strip():
+                            clean_cols.append({"addr": col.strip()[:160]})
+                    if clean_cols:
+                        out["display_name_collisions"] = clean_cols
             except Exception:
                 _safe_rollback(getattr(self.store, "db", None))
 
@@ -1385,6 +1562,269 @@ class ToolBelt:
                         "ask_rate_by_type": dict(mb_prof.get("ask_rate_by_type") or {}),
                         "distinct_senders_15m_p95": mb_prof.get("distinct_senders_15m_p95"),
                     }
+            except Exception:
+                _safe_rollback(getattr(self.store, "db", None))
+
+        # 5. Pre-delivery PG correspondence summary (`dokimasia.mail`, strictly trusted receipt order)
+        if from_addr or (reg_dom and not baseline.is_shared_mailbox_domain(reg_dom)):
+            try:
+                with self.store.db.cursor() as cur:
+                    cur.execute("SELECT to_regclass('dokimasia.mail') IS NOT NULL")
+                    m_exists = cur.fetchone()
+                    if m_exists and _row_values(m_exists)[0]:
+                        if cutoff_verified:
+                            if from_addr:
+                                cur.execute(
+                                    """SELECT COUNT(*), MIN(first_seen), MAX(first_seen),
+                                              COUNT(*) FILTER (WHERE lower(coalesce(verdict, '')) IN ('suspicious', 'phishing'))
+                                       FROM dokimasia.mail
+                                       WHERE mailbox = %s
+                                         AND lower(coalesce(from_addr, '')) = %s
+                                         AND first_seen < %s
+                                         AND (%s < 0 OR uid <> %s)
+                                         AND (%s = '' OR lower(coalesce(message_id, '')) <> %s)""",
+                                    (self.mailbox, from_addr, cutoff_ts, exclude_uid_int, exclude_uid_int, exclude_mid, exclude_mid),
+                                )
+                                agg = _row_values(cur.fetchone() or (0, None, None, 0))
+                                total_prior_n = int(agg[0] or 0)
+                                earliest_ts = float(agg[1]) if agg[1] is not None else None
+                                latest_ts = float(agg[2]) if agg[2] is not None else None
+                                adverse_n = int(agg[3] or 0)
+                            else:
+                                total_prior_n, earliest_ts, latest_ts, adverse_n = 0, None, None, 0
+
+                            domain_prior_n = 0
+                            if reg_dom and not baseline.is_shared_mailbox_domain(reg_dom):
+                                cur.execute(
+                                    """SELECT COUNT(*)
+                                       FROM dokimasia.mail
+                                       WHERE mailbox = %s
+                                         AND (lower(coalesce(from_domain, '')) = %s
+                                              OR lower(coalesce(from_domain, '')) LIKE %s)
+                                         AND first_seen < %s
+                                         AND (%s < 0 OR uid <> %s)
+                                         AND (%s = '' OR lower(coalesce(message_id, '')) <> %s)""",
+                                    (self.mailbox, reg_dom, f"%.{reg_dom}", cutoff_ts, exclude_uid_int, exclude_uid_int, exclude_mid, exclude_mid),
+                                )
+                                d_agg = cur.fetchone()
+                                domain_prior_n = int((_row_values(d_agg)[0] if d_agg else 0) or 0)
+
+                            recent_mails: list[dict[str, Any]] = []
+                            if from_addr and total_prior_n > 0:
+                                cur.execute(
+                                    """SELECT first_seen, subject, verdict, category, status
+                                       FROM dokimasia.mail
+                                       WHERE mailbox = %s
+                                         AND lower(coalesce(from_addr, '')) = %s
+                                         AND first_seen < %s
+                                         AND (%s < 0 OR uid <> %s)
+                                         AND (%s = '' OR lower(coalesce(message_id, '')) <> %s)
+                                       ORDER BY first_seen DESC
+                                       LIMIT 5""",
+                                    (self.mailbox, from_addr, cutoff_ts, exclude_uid_int, exclude_uid_int, exclude_mid, exclude_mid),
+                                )
+                                for mrow in cur.fetchall() or ():
+                                    m_ts, m_subj, m_verdict, m_cat, m_status = _row_values(mrow)[:5]
+                                    recent_mails.append({
+                                        "first_seen": round(float(m_ts), 1) if m_ts is not None else None,
+                                        "subject": self.wrap_untrusted(str(m_subj or "")[:120]) if m_subj else "",
+                                        "verdict": str(m_verdict or "")[:24],
+                                        "category": str(m_cat or "")[:32],
+                                        "status": str(m_status or "")[:24],
+                                    })
+                            if total_prior_n > 0 or domain_prior_n > 0:
+                                out["prior_mail_summary"] = {
+                                    "cutoff_verified": True,
+                                    "total_prior_n": total_prior_n,
+                                    "domain_prior_n": domain_prior_n,
+                                    "adverse_count": adverse_n,
+                                    "earliest_first_seen": round(earliest_ts, 1) if earliest_ts is not None else None,
+                                    "latest_first_seen": round(latest_ts, 1) if latest_ts is not None else None,
+                                    "recent_mails": recent_mails,
+                                }
+                        else:
+                            # Cutoff unverifiable: report explicitly without claiming historical corroboration.
+                            out["prior_mail_summary"] = {
+                                "cutoff_verified": False,
+                                "total_prior_n": 0,
+                                "domain_prior_n": 0,
+                                "adverse_count": 0,
+                                "recent_mails": [],
+                            }
+            except Exception:
+                _safe_rollback(getattr(self.store, "db", None))
+
+        # 6. Pre-delivery prior bills (`dokimasia.ledger_bills`, excluding current bill & future rows)
+        if from_addr and cutoff_verified:
+            try:
+                with self.store.db.cursor() as cur:
+                    cur.execute("SELECT to_regclass('dokimasia.ledger_bills') IS NOT NULL")
+                    b_exists = cur.fetchone()
+                    if b_exists and _row_values(b_exists)[0]:
+                        cur.execute(
+                            """SELECT payee, amount_cents, currency, due_date, created_at, iban
+                               FROM dokimasia.ledger_bills
+                               WHERE mailbox = %s
+                                 AND lower(coalesce(from_addr, '')) = %s
+                                 AND created_at < %s
+                                 AND (%s = '' OR lower(coalesce(message_id, '')) <> %s)
+                               ORDER BY created_at DESC
+                               LIMIT 5""",
+                            (self.mailbox, from_addr, cutoff_ts, exclude_mid, exclude_mid),
+                        )
+                        bills_out: list[dict[str, Any]] = []
+                        for brow in cur.fetchall() or ():
+                            b_payee, b_amt, b_cur, b_due, b_ts, b_iban = _row_values(brow)[:6]
+                            bills_out.append({
+                                "payee": self.wrap_untrusted(str(b_payee or "")[:80]) if b_payee else "",
+                                "amount_cents": int(b_amt) if b_amt is not None else None,
+                                "currency": str(b_cur or "")[:8],
+                                "due_date": str(b_due or "")[:24],
+                                "created_at": round(float(b_ts), 1) if b_ts is not None else None,
+                                "iban_ref": self._opaque_iban_handle(b_iban),
+                            })
+                        if bills_out:
+                            out["ledger_bills"] = bills_out
+            except Exception:
+                _safe_rollback(getattr(self.store, "db", None))
+
+        # 7. Live payment anchors (`dokimasia.payment_anchors` — live revocations stay authoritative!)
+        if from_addr:
+            try:
+                with self.store.db.cursor() as cur:
+                    cur.execute("SELECT to_regclass('dokimasia.payment_anchors') IS NOT NULL")
+                    pa_exists = cur.fetchone()
+                    if pa_exists and _row_values(pa_exists)[0]:
+                        has_trust_state = conversation._table_has_column(
+                            cur, "dokimasia.payment_anchors", "trust_state"
+                        )
+                        if has_trust_state:
+                            cur.execute(
+                                """SELECT iban, verified_by, verified_at, trust_state, revoked_at
+                                   FROM dokimasia.payment_anchors
+                                   WHERE mailbox = %s AND lower(coalesce(from_addr, '')) = %s
+                                   ORDER BY verified_at DESC
+                                   LIMIT 5""",
+                                (self.mailbox, from_addr),
+                            )
+                        else:
+                            cur.execute(
+                                """SELECT iban, verified_by, verified_at
+                                   FROM dokimasia.payment_anchors
+                                   WHERE mailbox = %s AND lower(coalesce(from_addr, '')) = %s
+                                   ORDER BY verified_at DESC
+                                   LIMIT 5""",
+                                (self.mailbox, from_addr),
+                            )
+                        anchors_out: list[dict[str, Any]] = []
+                        for arow in cur.fetchall() or ():
+                            avals = _row_values(arow)
+                            a_iban, a_by, a_at = avals[:3]
+                            a_state = str(avals[3] or "verified") if has_trust_state and len(avals) >= 4 else "verified"
+                            a_rev = avals[4] if has_trust_state and len(avals) >= 5 else None
+                            anchors_out.append({
+                                "iban_ref": self._opaque_iban_handle(a_iban),
+                                "trust_state": a_state[:16],
+                                "verified_by": str(a_by or "")[:40],
+                                "verified_at": round(float(a_at), 1) if a_at is not None else None,
+                                "revoked_at": round(float(a_rev), 1) if a_rev is not None else None,
+                            })
+                        if anchors_out:
+                            out["payment_anchors"] = anchors_out
+            except Exception:
+                _safe_rollback(getattr(self.store, "db", None))
+
+        # 8. Live human review feedback (`dokimasia.decision_review_result`)
+        if from_addr:
+            try:
+                with self.store.db.cursor() as cur:
+                    cur.execute("SELECT to_regclass('dokimasia.decision_review_result') IS NOT NULL")
+                    rf_exists = cur.fetchone()
+                    if rf_exists and _row_values(rf_exists)[0]:
+                        cur.execute(
+                            """SELECT choice, outcome, answer_contract, decided_at
+                               FROM dokimasia.decision_review_result
+                               WHERE mailbox = %s AND lower(coalesce(sender, '')) = %s
+                               ORDER BY decided_at DESC, decision_id DESC
+                               LIMIT 5""",
+                            (self.mailbox, from_addr),
+                        )
+                        fb_out: list[dict[str, Any]] = []
+                        for frow in cur.fetchall() or ():
+                            f_choice, f_outcome, f_contract, f_at = _row_values(frow)[:4]
+                            fb_out.append({
+                                "choice": str(f_choice or "")[:32],
+                                "outcome": str(f_outcome or "")[:24],
+                                "answer_contract": str(f_contract or "")[:24],
+                                "decided_at": f_at.isoformat() if hasattr(f_at, "isoformat") else str(f_at or "")[:40],
+                            })
+                        if fb_out:
+                            out["review_feedback"] = fb_out
+            except Exception:
+                _safe_rollback(getattr(self.store, "db", None))
+
+        # 9. Live sender reputation (`dokimasia.ledger_reputation`)
+        if from_addr:
+            try:
+                with self.store.db.cursor() as cur:
+                    cur.execute("SELECT to_regclass('dokimasia.ledger_reputation') IS NOT NULL")
+                    rep_exists = cur.fetchone()
+                    if rep_exists and _row_values(rep_exists)[0]:
+                        cur.execute(
+                            """SELECT verdict, stage, action, updated_at
+                               FROM dokimasia.ledger_reputation
+                               WHERE mailbox = %s AND key_type = 'sender' AND lower(key) = %s
+                               ORDER BY updated_at DESC
+                               LIMIT 3""",
+                            (self.mailbox, from_addr),
+                        )
+                        rep_rows = cur.fetchall() or ()
+                        if rep_rows:
+                            rep_out = []
+                            for rrow in rep_rows:
+                                r_ver, r_stage, r_act, r_ts = _row_values(rrow)[:4]
+                                rep_out.append({
+                                    "verdict": str(r_ver or "")[:24],
+                                    "stage": str(r_stage or "")[:24],
+                                    "action": str(r_act or "")[:24],
+                                    "updated_at": round(float(r_ts), 1) if r_ts is not None else None,
+                                })
+                            out["reputation"] = rep_out
+            except Exception:
+                _safe_rollback(getattr(self.store, "db", None))
+
+        # 10. Active trusted link hosts & sister domains for sender registrable domain
+        if reg_dom and not baseline.is_shared_mailbox_domain(reg_dom):
+            try:
+                with self.store.db.cursor() as cur:
+                    cur.execute("SELECT to_regclass('dokimasia.trusted_link_hosts') IS NOT NULL")
+                    tl_exists = cur.fetchone()
+                    if tl_exists and _row_values(tl_exists)[0]:
+                        cur.execute(
+                            """SELECT href_host
+                               FROM dokimasia.trusted_link_hosts
+                               WHERE mailbox = %s AND lower(sender_domain) = %s AND revoked_at IS NULL
+                               ORDER BY href_host
+                               LIMIT 10""",
+                            (self.mailbox, reg_dom),
+                        )
+                        tl_hosts = [str(_row_values(r)[0]).strip().lower() for r in (cur.fetchall() or ()) if _row_values(r)[0]]
+                        if tl_hosts:
+                            out["trusted_link_hosts"] = tl_hosts
+                    cur.execute("SELECT to_regclass('dokimasia.trusted_sister_domains') IS NOT NULL")
+                    ts_exists = cur.fetchone()
+                    if ts_exists and _row_values(ts_exists)[0]:
+                        cur.execute(
+                            """SELECT related_domain
+                               FROM dokimasia.trusted_sister_domains
+                               WHERE mailbox = %s AND lower(sender_domain) = %s AND revoked_at IS NULL
+                               ORDER BY related_domain
+                               LIMIT 10""",
+                            (self.mailbox, reg_dom),
+                        )
+                        ts_doms = [str(_row_values(r)[0]).strip().lower() for r in (cur.fetchall() or ()) if _row_values(r)[0]]
+                        if ts_doms:
+                            out["trusted_sister_domains"] = ts_doms
             except Exception:
                 _safe_rollback(getattr(self.store, "db", None))
 
@@ -1895,6 +2335,34 @@ class ToolBelt:
         return payload, args_summary, (1 if actual_end > start else 0)
 
     @staticmethod
+    def _has_adverse_baseline_only(baselines: Any) -> bool:
+        """Return True when PG baselines contain explicit adverse/revoked/collision findings."""
+        if not isinstance(baselines, dict) or not baselines:
+            return False
+        anchors = baselines.get("payment_anchors")
+        if isinstance(anchors, (list, tuple)) and any(
+            isinstance(a, dict) and str(a.get("trust_state") or "").strip().lower() == "revoked"
+            for a in anchors
+        ):
+            return True
+        rep = baselines.get("reputation")
+        if isinstance(rep, (list, tuple)) and any(
+            isinstance(r, dict)
+            and str(r.get("verdict") or "").strip().lower() in ("suspicious", "phishing", "spam", "malicious")
+            for r in rep
+        ):
+            return True
+        fb = baselines.get("review_feedback")
+        if isinstance(fb, (list, tuple)) and fb:
+            latest = fb[0]
+            if isinstance(latest, dict) and str(latest.get("choice") or "").strip().lower() == "review_spam":
+                return True
+        cols = baselines.get("display_name_collisions")
+        if isinstance(cols, (list, tuple)) and len(cols) > 0:
+            return True
+        return False
+
+    @staticmethod
     def _has_meaningful_baseline_evidence(baselines: Any) -> bool:
         """Return True only when baselines contain real observed sender/thread/payment history."""
         if not isinstance(baselines, dict) or not baselines:
@@ -1945,13 +2413,32 @@ class ToolBelt:
         ts = baselines.get("thread_state")
         if isinstance(ts, dict) and int(ts.get("turn_count") or 0) > 0:
             return True
+        # Wave 3A: prior_mail_summary ONLY counts as positive baseline evidence when cutoff_verified=True
+        # and prior non-adverse mail exists (unverified cutoff never claims historical corroboration).
+        pms = baselines.get("prior_mail_summary")
+        if isinstance(pms, dict) and pms.get("cutoff_verified") is True:
+            if (
+                (int(pms.get("total_prior_n") or 0) > 0 or int(pms.get("domain_prior_n") or 0) > 0)
+                and int(pms.get("adverse_count") or 0) == 0
+            ):
+                return True
+        anchors = baselines.get("payment_anchors")
+        if isinstance(anchors, (list, tuple)) and any(
+            isinstance(a, dict) and str(a.get("trust_state") or "").strip().lower() == "verified"
+            for a in anchors
+        ):
+            return True
         for list_key in (
-            "prior_mails", "recent_mails", "ledger_bills", "payment_anchors",
-            "display_name_collisions", "review_feedback", "trusted_link_hosts",
-            "trusted_sister_domains",
+            "prior_mails", "recent_mails", "ledger_bills",
+            "trusted_link_hosts", "trusted_sister_domains",
         ):
             val = baselines.get(list_key)
             if isinstance(val, (list, tuple)) and len(val) > 0:
+                return True
+        fb = baselines.get("review_feedback")
+        if isinstance(fb, (list, tuple)) and fb:
+            latest = fb[0]
+            if isinstance(latest, dict) and str(latest.get("choice") or "").strip().lower().startswith("review_valid"):
                 return True
         if int(baselines.get("prior_mail_count") or 0) > 0:
             return True
@@ -1987,7 +2474,10 @@ class ToolBelt:
         if name in ("get_sender_history", "get_org_peer_history", "search_mailbox_body", "query_web_entity"):
             return "observed" if int(item_count) > 0 else "empty"
         if name == "get_baselines_and_payments":
-            return "observed" if ToolBelt._has_meaningful_baseline_evidence(payload.get("baselines")) else "empty"
+            b_data = payload.get("baselines")
+            if ToolBelt._has_adverse_baseline_only(b_data):
+                return "contradictory"
+            return "observed" if ToolBelt._has_meaningful_baseline_evidence(b_data) else "empty"
         if name == "get_passive_domain_intel":
             if payload.get("rdap_young") or payload.get("ct_young"):
                 return "contradictory"
@@ -2694,8 +3184,21 @@ def verify_evidence_contract(
             review_trace.comparison("investigator_lowering", not insufficient, inv_conf, 0.85, verdict=inv_verdict)
         if insufficient:
             yield "insufficient_confidence"
-        # A changed verified anchor always wins, even with exact website proof.
-        if review_trace.guard("payment_anchor_changed", pay.get("changed")):
+        # A changed or live-revoked anchor always wins, even with exact website proof or stale payload.
+        _live_pg_anchors = (
+            (ev.get("baselines") or {}).get("payment_anchors")
+            if isinstance(ev.get("baselines"), dict)
+            else None
+        )
+        _live_anchor_revoked = bool(
+            pay.get("accounts")
+            and isinstance(_live_pg_anchors, (list, tuple))
+            and any(
+                isinstance(a, dict) and str(a.get("trust_state") or "").strip().lower() == "revoked"
+                for a in _live_pg_anchors
+            )
+        )
+        if review_trace.guard("payment_anchor_changed", bool(pay.get("changed") or _live_anchor_revoked)):
             yield "payment_anchor_changed"
         # An unresolved conversation pivot contradicts a safe clearance across every route.
         if review_trace.guard("pivot_unresolved", bool(inv.get("pivot_detected"))):
