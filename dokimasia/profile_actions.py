@@ -1676,22 +1676,42 @@ def worker_pause_mailbox(cur, mailbox: str, reason: str = 'uncertain_action', *,
 
 
 def _reverse_archive_credit_sql(cur, mailbox: str, message_id: str) -> None:
-    """Centralized reversal of prior archive_kept credit (archive + owned other) after manual spam_to_junk."""
+    """Centralized pure-SQL reversal of prior archive_kept credit (archive + owned other; zero IMAP import)."""
     mb = (mailbox or '').strip().lower()
     mid = (message_id or '').strip()
     if not mb or not mid:
         return
-    try:
-        from . import profile_behavior as _pb
-        cur.execute("SAVEPOINT rev_arch_credit_sp")
-        _pb.reverse_adverse_archive_credit(cur, mb, mid, reason='spam_to_junk')
-        cur.execute("RELEASE SAVEPOINT rev_arch_credit_sp")
-    except Exception:
+    from . import profile_observation as _po
+    conn = getattr(cur, 'connection', None)
+    in_tx = (
+        conn is not None
+        and not getattr(conn, 'autocommit', False)
+        and getattr(getattr(conn, 'info', None), 'transaction_status', None) == psycopg2.extensions.TRANSACTION_STATUS_INTRANS
+    )
+    if in_tx:
         try:
-            cur.execute("ROLLBACK TO SAVEPOINT rev_arch_credit_sp")
+            cur.execute("SAVEPOINT rev_arch_credit_sp")
+            _po.reverse_adverse_archive_credit_sql(cur, mb, mid, reason='spam_to_junk')
             cur.execute("RELEASE SAVEPOINT rev_arch_credit_sp")
         except Exception:
-            pass
+            try:
+                cur.execute("ROLLBACK TO SAVEPOINT rev_arch_credit_sp")
+                cur.execute("RELEASE SAVEPOINT rev_arch_credit_sp")
+            except Exception:
+                pass
+    else:
+        started_tx = False
+        try:
+            cur.execute("BEGIN")
+            started_tx = True
+            _po.reverse_adverse_archive_credit_sql(cur, mb, mid, reason='spam_to_junk')
+            cur.execute("COMMIT")
+        except Exception:
+            if started_tx:
+                try:
+                    cur.execute("ROLLBACK")
+                except Exception:
+                    pass
 
 
 def _execute_action(db, cur, box, cfg, a, *, manual=False):

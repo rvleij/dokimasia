@@ -527,6 +527,88 @@ class ApprovedContextLearningPgTests(DecisionFixture, unittest.TestCase):
             cur.execute("SELECT in_n FROM dokimasia.contact WHERE mailbox=%s AND addr='billing@supplier.test'", (ALICE,))
             self.assertEqual(cur.fetchone()["in_n"], 2)
 
+    def test_autocommit_reverse_archive_credit_sql_and_cross_mailbox_mid_provenance_savepoint(self):
+        """Regression tests for PR 4B review blockers 2 & 3:
+        1. Calling profile_actions._reverse_archive_credit_sql on an autocommit=True connection
+           (matching live profile_actions.drain()) MUST revoke owned 'other' copy and drop in_n to 0.
+        2. When Bob already owns msg(mid_hash) with sent_at = T - 10min, Alice moving the same
+           message with first_seen = T triggers cross-mailbox timestamp provenance InsufficientPrivilege
+           inside _apply_baseline_learning; the SAVEPOINT MUST isolate it so Alice's apply_round
+           commits cleanly and another message in the same poll still receives credit!
+        """
+        t_app = datetime(2026, 12, 24, 14, 0, 0, tzinfo=timezone.utc)
+        t0 = t_app + timedelta(minutes=5)
+        t1 = t0 + timedelta(minutes=5)
+        t2 = t1 + timedelta(minutes=5)
+
+        mid_shared = "<cross-mb-shared@news.test>"
+        h_shared = baseline.mid_hash(mid_shared)
+        mid_ok = "<alice-normal@partner.test>"
+        h_ok = baseline.mid_hash(mid_ok)
+
+        with closing(db()) as conn, conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+            # Bob holds shared msg with sent_at = t0 - 10min (> 60s skew vs Alice's first_seen!).
+            cur.execute(
+                """INSERT INTO dokimasia.msg(mid, sent_at, from_addr, from_dom, direction)
+                   VALUES (%s, %s, 'news@news.test', 'news.test', 'i')""",
+                (h_shared, t0 - timedelta(minutes=10)),
+            )
+            cur.execute(
+                """INSERT INTO dokimasia.msg_copy(mailbox, folder, uid, uidvalidity, mid, folder_class, direction)
+                   VALUES (%s, 'INBOX', 1, 1, %s, 'inbox', 'i')""",
+                (BOB, h_shared),
+            )
+
+            self._approve_folder(cur, mailbox=ALICE, folder_name="Clients/Shared", uv=90, decided_at=t_app)
+            self._seed_mail(cur, mailbox=ALICE, uid=501, mid=mid_shared, from_addr="news@news.test", first_seen=t0 + timedelta(seconds=5))
+            self._seed_mail(cur, mailbox=ALICE, uid=502, mid=mid_ok, from_addr="p@partner.test", first_seen=t0 + timedelta(seconds=6))
+
+            t_pre = t0 - timedelta(minutes=5)
+            self._run_polls(cur, ALICE, [
+                (t_pre, _maps([], custom={"Clients/Shared": (90, [])}, at=t_pre), None, None),
+                (t0, _maps([], custom={"Clients/Shared": (90, [])}, at=t0), None, None),
+                (t1, _maps([], custom={"Clients/Shared": (90, [901, 902])}, at=t1), None, None),
+                (
+                    t2,
+                    _maps([], custom={"Clients/Shared": (90, [901, 902])}, at=t2),
+                    None,
+                    {
+                        ("Clients/Shared", 90, 901): (mid_shared, "news@news.test", ""),
+                        ("Clients/Shared", 90, 902): (mid_ok, "p@partner.test", ""),
+                    },
+                ),
+            ])
+
+            # Cross-mailbox provenance mismatch did NOT abort apply_round!
+            # mid_shared rolled back cleanly (trust_credited=False), while mid_ok succeeded (in_n=1)!
+            cur.execute(
+                "SELECT message_id, trust_credited, baseline_applied, owned_msg_copy "
+                "FROM dokimasia.profile_behavior_event WHERE mailbox=%s",
+                (ALICE,),
+            )
+            evs = {r["message_id"]: (r["trust_credited"], r["baseline_applied"], r["owned_msg_copy"]) for r in cur.fetchall()}
+            self.assertEqual(evs[mid_shared], (False, False, False))
+            self.assertEqual(evs[mid_ok], (True, True, True))
+            cur.execute("SELECT in_n FROM dokimasia.contact WHERE mailbox=%s AND addr='p@partner.test'", (ALICE,))
+            self.assertEqual(cur.fetchone()["in_n"], 1)
+
+        # Now invoke profile_actions._reverse_archive_credit_sql on an autocommit=True connection (real drain() mode)!
+        with closing(db()) as aconn:
+            aconn.autocommit = True
+            with aconn.cursor(cursor_factory=RealDictCursor) as cur:
+                profile_actions._reverse_archive_credit_sql(cur, ALICE, mid_ok)
+                cur.execute("SELECT count(*) AS n FROM dokimasia.msg_copy WHERE mailbox=%s AND mid=%s", (ALICE, h_ok))
+                self.assertEqual(cur.fetchone()["n"], 0)
+                cur.execute("SELECT in_n FROM dokimasia.contact WHERE mailbox=%s AND addr='p@partner.test'", (ALICE,))
+                self.assertEqual(cur.fetchone()["in_n"], 0)
+                cur.execute(
+                    "SELECT provenance, trust_credited, owned_msg_copy "
+                    "FROM dokimasia.profile_behavior_event WHERE mailbox=%s AND message_id=%s",
+                    (ALICE, mid_ok),
+                )
+                ev = cur.fetchone()
+                self.assertEqual((ev["provenance"], ev["trust_credited"], ev["owned_msg_copy"]), ("reversed_adverse", False, False))
+
 
 if __name__ == "__main__":
     unittest.main()

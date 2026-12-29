@@ -246,6 +246,7 @@ def peek_custom_learning_targets(
     targets,
     *,
     max_bytes: int = MAX_CUSTOM_PEEK_BYTES,
+    deadline: float | None = None,
 ) -> dict[tuple[str, int, int], tuple[str, str, str]]:
     """Read-only header + bounded raw SHA-256 peek for confirmed approved_learning targets.
 
@@ -265,6 +266,8 @@ def peek_custom_learning_targets(
     out: dict[tuple[str, int, int], tuple[str, str, str]] = {}
     parser = BytesHeaderParser()
     for (folder, uv), uids in by_folder.items():
+        if deadline is not None and time.monotonic() >= deadline:
+            break
         try:
             cur_uv = box.select(folder, readonly=True)
         except Exception:
@@ -304,6 +307,8 @@ def peek_custom_learning_targets(
                 continue
             parsed_headers[uid] = (mids[0], parsed_addr, msg_size)
         for uid, (mid, parsed_addr, msg_size) in parsed_headers.items():
+            if deadline is not None and time.monotonic() >= deadline:
+                break
             raw_sha = ''
             if msg_size is None or msg_size <= max_bytes:
                 try:
@@ -925,222 +930,16 @@ def _mail_portal_review_state(cur, mailbox: str, uidvalidity: int, uid: int, mid
 
 def _refresh_contact_scoped(cur, mailbox: str, addr: str, fallback_dom: str = '', *,
                             allow_zero: bool = False) -> None:
-    """Recompute derived in_n/in_junk/in_trash/first_seen/last_seen for one (mailbox, addr).
-
-    Mirrors ``scripts/rebuild_derived.py`` SCOPED_SQL while preserving human labels
-    (``kind``, ``kind_source``, ``approved_by``, ``approved_at``) and ``out_n``.
-    """
-    if not addr:
-        return
-    cur.execute(
-        """SELECT
-               count(DISTINCT c.mid) FILTER (WHERE c.folder_class IN ('inbox','archive','other'))::int AS in_n,
-               count(DISTINCT c.mid) FILTER (WHERE c.folder_class = 'junk')::int AS in_junk,
-               count(DISTINCT c.mid) FILTER (WHERE c.folder_class = 'trash')::int AS in_trash,
-               min(m.sent_at) AS first_seen,
-               max(m.sent_at) AS last_seen,
-               min(NULLIF(m.from_dom, '')) AS dom
-             FROM dokimasia.msg_copy c
-             JOIN dokimasia.msg m ON m.mid = c.mid
-            WHERE c.mailbox = %s AND m.from_addr = %s""",
-        (mailbox, addr),
-    )
-    ev = cur.fetchone()
-    if not ev:
-        return
-    if isinstance(ev, dict):
-        in_n, in_junk, in_trash = int(ev['in_n'] or 0), int(ev['in_junk'] or 0), int(ev['in_trash'] or 0)
-        first_seen, last_seen, ev_dom = ev['first_seen'], ev['last_seen'], ev['dom']
-    else:
-        in_n, in_junk, in_trash = int(ev[0] or 0), int(ev[1] or 0), int(ev[2] or 0)
-        first_seen, last_seen, ev_dom = ev[3], ev[4], ev[5]
-    if in_n == 0 and in_junk == 0 and in_trash == 0:
-        if allow_zero:
-            cur.execute(
-                """UPDATE dokimasia.contact
-                      SET in_n = 0, in_junk = 0, in_trash = 0
-                    WHERE mailbox = %s AND addr = %s""",
-                (mailbox, addr),
-            )
-        return
-    dom = ev_dom or fallback_dom or (addr.rsplit('@', 1)[-1] if '@' in addr else '')
-    cur.execute(
-        """UPDATE dokimasia.contact
-              SET in_n = %s,
-                  in_junk = %s,
-                  in_trash = %s,
-                  first_seen = COALESCE(LEAST(first_seen, %s), %s, first_seen),
-                  last_seen = COALESCE(GREATEST(last_seen, %s), %s, last_seen),
-                  dom = COALESCE(NULLIF(%s, ''), dom)
-            WHERE mailbox = %s AND addr = %s""",
-        (in_n, in_junk, in_trash,
-         first_seen, first_seen, last_seen, last_seen,
-         dom, mailbox, addr),
-    )
-    if cur.rowcount == 0:
-        cur.execute(
-            """INSERT INTO dokimasia.contact
-                   (mailbox, addr, dom, kind, kind_source, first_seen, last_seen,
-                    in_n, out_n, in_junk, in_trash)
-               VALUES (%s, %s, %s, 'onbekend', 'harvest', %s, %s, %s, 0, %s, %s)
-               ON CONFLICT (mailbox, addr) DO NOTHING""",
-            (mailbox, addr, dom or None, first_seen, last_seen,
-             in_n, in_junk, in_trash),
-        )
+    """Delegate to IMAP-free centralized pure-SQL contact refresh in profile_observation."""
+    from . import profile_observation as _po
+    _po.refresh_contact_scoped_sql(cur, mailbox, addr, fallback_dom, allow_zero=allow_zero)
 
 
 def reverse_adverse_archive_credit(cur, mailbox: str, message_id: str, *,
                                    reason: str = 'adverse_verdict') -> int:
-    """Revoke prior archive_kept trust credit for (mailbox, message_id) after a delayed adverse verdict.
-
-    Centralized reversal used across review_spam, junk_transition, manual spam_to_junk,
-    Stage-2 upgrades, and delayed VirusTotal hits. Marks prior archive_kept events as
-    provenance='reversed_adverse', trust_credited=false, baseline_applied=false, removes
-    ONLY owned synthetic msg_copy entries (both 'archive' and 'other') plus legacy pre-4B
-    raw-Message-ID 'archive' rows (never touching independently harvested msg_copy rows),
-    and refreshes scoped dokimasia.contact counters (preserving human labels & out_n).
-    Strictly mailbox-scoped and idempotent.
-    """
-    mb = (mailbox or '').strip().lower()
-    raw_mid = (message_id or '').strip()
-    if not mb or not raw_mid:
-        return 0
-    hashed_mid = _baseline.mid_hash(raw_mid)
-    cur.execute("SELECT to_regclass('dokimasia.profile_behavior_event') IS NOT NULL")
-    if not bool(_first_val(cur.fetchone())):
-        return 0
-    has_prov = _has_provenance_columns(cur)
-    has_owned = _has_owned_copy_columns(cur)
-    owned_targets: list[tuple[str, int, int, str, str]] = []
-    if has_prov and has_owned:
-        cur.execute(
-            """SELECT event_id, from_addr, owned_msg_copy,
-                      owned_copy_folder, owned_copy_uidvalidity, owned_copy_uid,
-                      owned_copy_mid, owned_copy_folder_class
-                 FROM dokimasia.profile_behavior_event
-                WHERE mailbox = %s
-                  AND message_id = %s
-                  AND kind = 'archive_kept'
-                  AND (trust_credited = true OR baseline_applied = true
-                       OR owned_msg_copy = true OR provenance <> 'reversed_adverse')
-                FOR UPDATE""",
-            (mb, raw_mid),
-        )
-        rows = cur.fetchall() or ()
-        ev_ids: list[int] = []
-        for r in rows:
-            if isinstance(r, dict):
-                ev_id = int(r['event_id'])
-                is_owned = bool(r.get('owned_msg_copy'))
-                ofolder, ouv, ouid, omid, ocls = (
-                    r.get('owned_copy_folder'),
-                    r.get('owned_copy_uidvalidity'),
-                    r.get('owned_copy_uid'),
-                    r.get('owned_copy_mid'),
-                    r.get('owned_copy_folder_class'),
-                )
-            else:
-                ev_id = int(r[0])
-                is_owned = bool(r[2])
-                ofolder, ouv, ouid, omid, ocls = r[3], r[4], r[5], r[6], r[7]
-            ev_ids.append(ev_id)
-            if is_owned and ofolder and ouv is not None and ouid is not None and omid and ocls:
-                owned_targets.append((str(ofolder), int(ouv), int(ouid), str(omid), str(ocls)))
-        if ev_ids:
-            cur.execute(
-                """UPDATE dokimasia.profile_behavior_event
-                      SET provenance = 'reversed_adverse',
-                          trust_credited = false,
-                          baseline_applied = false,
-                          owned_msg_copy = false
-                    WHERE mailbox = %s AND event_id = ANY(%s)""",
-                (mb, ev_ids),
-            )
-    elif has_prov:
-        cur.execute(
-            """UPDATE dokimasia.profile_behavior_event
-                  SET provenance = 'reversed_adverse',
-                      trust_credited = false,
-                      baseline_applied = false
-                WHERE mailbox = %s
-                  AND message_id = %s
-                  AND kind = 'archive_kept'
-                  AND (trust_credited = true OR baseline_applied = true OR provenance <> 'reversed_adverse')
-            RETURNING event_id, from_addr""",
-            (mb, raw_mid),
-        )
-        rows = cur.fetchall() or ()
-    else:
-        cur.execute(
-            """UPDATE dokimasia.profile_behavior_event
-                  SET baseline_applied = false
-                WHERE mailbox = %s
-                  AND message_id = %s
-                  AND kind = 'archive_kept'
-                  AND baseline_applied = true
-            RETURNING event_id, from_addr""",
-            (mb, raw_mid),
-        )
-        rows = cur.fetchall() or ()
-
-    addrs: set[str] = set()
-    for r in rows:
-        addr = str((r['from_addr'] if isinstance(r, dict) else r[1]) or '').strip().lower()
-        if addr:
-            addrs.add(addr)
-
-    deleted_copies = 0
-    cur.execute("SELECT to_regclass('dokimasia.msg_copy') IS NOT NULL")
-    if bool(_first_val(cur.fetchone())):
-        # 1. Delete exact owned synthetic copies (covers both 'archive' and 'other' without touching harvested rows).
-        for ofolder, ouv, ouid, omid, ocls in owned_targets:
-            cur.execute(
-                """DELETE FROM dokimasia.msg_copy
-                    WHERE mailbox = %s
-                      AND folder = %s
-                      AND uidvalidity = %s
-                      AND uid = %s
-                      AND mid = %s
-                      AND folder_class = %s""",
-                (mb, ofolder, ouv, ouid, omid, ocls),
-            )
-            deleted_copies += cur.rowcount or 0
-        # 2. Legacy pre-PR-4B synthetic 'archive' copies keyed by raw Message-ID (harvest always uses mid_hash).
-        if raw_mid != hashed_mid:
-            cur.execute(
-                """DELETE FROM dokimasia.msg_copy
-                    WHERE mailbox = %s AND mid = %s AND folder_class = 'archive'""",
-                (mb, raw_mid),
-            )
-            deleted_copies += cur.rowcount or 0
-        elif not has_owned:
-            cur.execute(
-                """DELETE FROM dokimasia.msg_copy
-                    WHERE mailbox = %s AND mid = %s AND folder_class = 'archive'""",
-                (mb, raw_mid),
-            )
-            deleted_copies += cur.rowcount or 0
-        if deleted_copies > 0 and not addrs:
-            cur.execute(
-                "SELECT from_addr FROM dokimasia.msg WHERE mid IN (%s, %s) AND from_addr <> '' LIMIT 1",
-                (hashed_mid, raw_mid),
-            )
-            mrow = cur.fetchone()
-            maddr = str(_first_val(mrow) or '').strip().lower()
-            if maddr:
-                addrs.add(maddr)
-
-    if addrs:
-        cur.execute("SELECT to_regclass('dokimasia.contact') IS NOT NULL")
-        if bool(_first_val(cur.fetchone())):
-            for addr in sorted(addrs):
-                _refresh_contact_scoped(cur, mb, addr, allow_zero=True)
-    if rows:
-        log.info(
-            "reversed %d archive_kept credit(s) mailbox=%s reason=%s",
-            len(rows), mb, reason,
-        )
-    return len(rows)
+    """Delegate to IMAP-free centralized pure-SQL reversal in profile_observation."""
+    from . import profile_observation as _po
+    return _po.reverse_adverse_archive_credit_sql(cur, mailbox, message_id, reason=reason)
 
 
 def _reconcile_adverse_reviews(cur, mailbox: str) -> int:
@@ -1185,6 +984,8 @@ def _apply_baseline_learning(cur, *, mailbox: str, event_id: int, kind: str,
     Uses ``baseline.mid_hash(message_id)`` consistently with baseline_harvest/rebuild_derived
     and Migration 034's ``insert_mailbox_msg_copy_if_absent`` RPC so synthetic copies record
     exact ownership on ``profile_behavior_event`` and never overwrite independently harvested rows.
+    Protected by a SAVEPOINT so a cross-mailbox ``msg`` timestamp provenance mismatch or unique
+    index conflict rolls back only this event without aborting the enclosing ``apply_round`` poll.
     """
     from_addr = (mail.get('from_addr') or '').strip().lower()
     from_dom = (mail.get('from_domain') or '').strip().lower()
@@ -1206,25 +1007,9 @@ def _apply_baseline_learning(cur, *, mailbox: str, event_id: int, kind: str,
         return False
     has_prov = _has_provenance_columns(cur)
     has_owned = _has_owned_copy_columns(cur)
-    if is_positive_credit and mark_trust_credited and has_prov:
-        cur.execute("SAVEPOINT archive_credit_sp")
-        try:
-            cur.execute(
-                """UPDATE profile_behavior_event
-                      SET baseline_applied = true,
-                          trust_credited = true
-                    WHERE mailbox = %s AND event_id = %s""",
-                (mailbox, event_id),
-            )
-            cur.execute("RELEASE SAVEPOINT archive_credit_sp")
-        except Exception:
-            cur.execute("ROLLBACK TO SAVEPOINT archive_credit_sp")
-            cur.execute("RELEASE SAVEPOINT archive_credit_sp")
-            return False
     sent_ts = mail.get('first_seen')
     sent_at = datetime.fromtimestamp(float(sent_ts), tz=timezone.utc) if sent_ts else now()
     folder, uv, uid = target
-    inserted_owned = False
     if is_positive_credit:
         cur.execute(
             "SELECT to_regprocedure('dokimasia.insert_mailbox_msg_copy_if_absent("
@@ -1233,36 +1018,50 @@ def _apply_baseline_learning(cur, *, mailbox: str, event_id: int, kind: str,
         has_if_absent = bool(_first_val(cur.fetchone()))
     else:
         has_if_absent = False
-
-    if has_if_absent:
-        # Reconcile legacy pre-PR-4B raw-Message-ID copy in the same mailbox to prevent double-counting.
-        if raw_mid != msg_mid:
-            cur.execute(
-                """SELECT EXISTS(
-                       SELECT 1 FROM dokimasia.msg_copy
-                        WHERE mailbox = %s AND mid = %s
-                          AND folder_class IN ('inbox', 'archive', 'other')
-                   )""",
-                (mailbox, raw_mid),
-            )
-            has_legacy_raw = bool(_first_val(cur.fetchone()))
-        else:
-            has_legacy_raw = False
-        if not has_legacy_raw:
-            cur.execute(
-                """SELECT dokimasia.insert_mailbox_msg_copy_if_absent(
-                       %s, %s, %s, %s, %s, %s, 'i', %s, %s, %s
-                   )""",
-                (mailbox, folder, int(uv), int(uid), msg_mid, folder_class, sent_at, from_addr, from_dom),
-            )
-            inserted_owned = bool(_first_val(cur.fetchone()))
-    else:
+    has_upsert = False
+    if not has_if_absent:
         cur.execute(
             "SELECT to_regprocedure('dokimasia.upsert_mailbox_msg("
             "text,text,bigint,bigint,text,text,text,timestamptz,text,text,"
             "text,text,text,boolean,boolean,integer,text,boolean)') IS NOT NULL"
         )
-        if bool(_first_val(cur.fetchone())):
+        has_upsert = bool(_first_val(cur.fetchone()))
+
+    cur.execute("SAVEPOINT baseline_learn_sp")
+    try:
+        if is_positive_credit and mark_trust_credited and has_prov:
+            cur.execute(
+                """UPDATE profile_behavior_event
+                      SET baseline_applied = true,
+                          trust_credited = true
+                    WHERE mailbox = %s AND event_id = %s""",
+                (mailbox, event_id),
+            )
+
+        inserted_owned = False
+        if has_if_absent:
+            # Reconcile legacy pre-PR-4B raw-Message-ID copy in the same mailbox to prevent double-counting.
+            if raw_mid != msg_mid:
+                cur.execute(
+                    """SELECT EXISTS(
+                           SELECT 1 FROM dokimasia.msg_copy
+                            WHERE mailbox = %s AND mid = %s
+                              AND folder_class IN ('inbox', 'archive', 'other')
+                       )""",
+                    (mailbox, raw_mid),
+                )
+                has_legacy_raw = bool(_first_val(cur.fetchone()))
+            else:
+                has_legacy_raw = False
+            if not has_legacy_raw:
+                cur.execute(
+                    """SELECT dokimasia.insert_mailbox_msg_copy_if_absent(
+                           %s, %s, %s, %s, %s, %s, 'i', %s, %s, %s
+                       )""",
+                    (mailbox, folder, int(uv), int(uid), msg_mid, folder_class, sent_at, from_addr, from_dom),
+                )
+                inserted_owned = bool(_first_val(cur.fetchone()))
+        elif has_upsert:
             cur.execute(
                 """SELECT dokimasia.upsert_mailbox_msg(
                        %s, %s, %s, %s, %s, %s, 'i',
@@ -1285,26 +1084,35 @@ def _apply_baseline_learning(cur, *, mailbox: str, event_id: int, kind: str,
             )
             inserted_owned = bool((cur.rowcount or 0) > 0 and is_positive_credit)
 
-    if inserted_owned and has_owned:
-        cur.execute(
-            """UPDATE profile_behavior_event
-                  SET owned_msg_copy = true,
-                      owned_copy_folder = %s,
-                      owned_copy_uidvalidity = %s,
-                      owned_copy_uid = %s,
-                      owned_copy_mid = %s,
-                      owned_copy_folder_class = %s
-                WHERE mailbox = %s AND event_id = %s""",
-            (folder, int(uv), int(uid), msg_mid, folder_class, mailbox, event_id),
-        )
+        if inserted_owned and has_owned:
+            cur.execute(
+                """UPDATE profile_behavior_event
+                      SET owned_msg_copy = true,
+                          owned_copy_folder = %s,
+                          owned_copy_uidvalidity = %s,
+                          owned_copy_uid = %s,
+                          owned_copy_mid = %s,
+                          owned_copy_folder_class = %s
+                    WHERE mailbox = %s AND event_id = %s""",
+                (folder, int(uv), int(uid), msg_mid, folder_class, mailbox, event_id),
+            )
 
-    _refresh_contact_scoped(cur, mailbox, from_addr, fallback_dom=from_dom)
-    if not (is_positive_credit and mark_trust_credited and has_prov):
-        cur.execute(
-            "UPDATE profile_behavior_event SET baseline_applied = true WHERE mailbox = %s AND event_id = %s",
-            (mailbox, event_id),
+        _refresh_contact_scoped(cur, mailbox, from_addr, fallback_dom=from_dom)
+        if not (is_positive_credit and mark_trust_credited and has_prov):
+            cur.execute(
+                "UPDATE profile_behavior_event SET baseline_applied = true WHERE mailbox = %s AND event_id = %s",
+                (mailbox, event_id),
+            )
+        cur.execute("RELEASE SAVEPOINT baseline_learn_sp")
+        return True
+    except Exception as exc:
+        cur.execute("ROLLBACK TO SAVEPOINT baseline_learn_sp")
+        cur.execute("RELEASE SAVEPOINT baseline_learn_sp")
+        log.warning(
+            "baseline learning skipped for event_id=%s folder_class=%s (%s)",
+            event_id, folder_class, type(exc).__name__,
         )
-    return True
+        return False
 
 
 def _unified_mail_events(cur, mailbox, poll, old, first, target_mids):
@@ -1419,7 +1227,8 @@ def _unified_mail_events(cur, mailbox, poll, old, first, target_mids):
                         """SELECT EXISTS(
                                SELECT 1 FROM profile_behavior_event
                                 WHERE mailbox = %s AND message_id = %s
-                                  AND (trust_credited = true OR provenance = 'reversed_adverse')
+                                  AND (trust_credited = true OR provenance = 'reversed_adverse'
+                                       OR kind IN ('junk_transition', 'junk_first_seen', 'review_spam'))
                            )""",
                         (mailbox, mid),
                     )
@@ -1839,7 +1648,8 @@ def _approved_learning_mail_events(
                     """SELECT EXISTS(
                            SELECT 1 FROM profile_behavior_event
                             WHERE mailbox = %s AND message_id = %s
-                              AND (trust_credited = true OR provenance = 'reversed_adverse')
+                              AND (trust_credited = true OR provenance = 'reversed_adverse'
+                                   OR kind IN ('junk_transition', 'junk_first_seen', 'review_spam'))
                        )""",
                     (mailbox, mid),
                 )
@@ -2425,6 +2235,7 @@ def run_round(dsn, imap, review, *, cfg=None):
                         if 0 < len(confirmed_custom) <= MAX_CHANGES:
                             custom_target_mids = peek_custom_learning_targets(
                                 box, [t for _role, t in confirmed_custom],
+                                deadline=scan_deadline - 1.5,
                             )
             except Exception as exc:
                 log.warning('approved_learning scan skipped (%s)', type(exc).__name__)
