@@ -15,7 +15,8 @@ docker compose exec -T ops python -c 'import dokimasia; from dokimasia.auto_upda
 
 | Running installation | Next step |
 |---|---|
-| **On `v2026.12.20`+** | Use normal tag checkout + `service_env` + `docker compose pull && docker compose up -d` (or opt-in `auto_update`). |
+| **On `v2026.12.24`+** | Use normal tag checkout + `service_env` + `docker compose pull && docker compose up -d` (or opt-in `auto_update`). |
+| **On `v2026.12.20`–`v2026.12.23`** | Standard manual upgrades work normally; hosts on `v2026.12.21.1`–`v2026.12.23` using `auto_update` (`mode = "apply"`) need [one manual cutover to `v2026.12.24.1`](#one-time-manual-cutover-from-v202612211-through-v20261223) across migrations `033`/`034`. |
 | **On `v2026.12.19.1` or `.19.2`** | Follow [Upgrading to `v2026.12.20`](#upgrading-to-v20261220-security-isolation-compose-schema-2-egress-proxy--mailbox-rls) once to move from Schema 1 to Schema 2. |
 | **On `v2026.12.18` or `.19`** | Install the `v2026.12.19.1` bridge first via [Standard Compose recovery](#standard-compose-recovery) (or [Attested bridge](release-playbook.md#install-the-bridge)), then upgrade to `v2026.12.20`+. |
 | **On `v2026.12.17` or older** | Upgrade to `v2026.12.19.1` first after backing up volumes and reviewing breaking layout changes in the matching release notes. |
@@ -147,7 +148,7 @@ settle_seconds = 120
 ```
 
 - **`mode = "notify_only"`:** Runs inside socketless `ops` via `egress-proxy` and notifies once per new release.
-- **`mode = "apply"`:** Layer `deploy/compose.auto-update.yaml` to activate the secret-free `admin` controller (only container with `/var/run/docker.sock`). Runs a detached executor from the prior trusted image, waits for matching extractor revisions, takes an isolated `dokimasia_backup` (`BYPASSRLS`) dump into `dokimasia_admin_backups` (`0700`) before new migrations (bounded by `backup_timeout_seconds`, or `DOKIMASIA_AUTO_UPDATE_BACKUP_TIMEOUT_SECONDS` when `[auto_update]` is omitted), runs `migrate --no-deps`, and records failed SHAs in `blocked_shas` to prevent retry loops.
+- **`mode = "apply"`:** Layer `deploy/compose.auto-update.yaml` to activate the secret-free `admin` controller (only container with `/var/run/docker.sock`). Runs a detached executor from the prior trusted image, waits for matching extractor revisions, takes an isolated `dokimasia_backup` (`BYPASSRLS`) dump into `dokimasia_admin_backups` (`0700`) before new migrations (bounded by `backup_timeout_seconds`, or `DOKIMASIA_AUTO_UPDATE_BACKUP_TIMEOUT_SECONDS` when `[auto_update]` is omitted), runs `migrate --no-deps`, backs off repeated transient backup (`15m` up to `6h`) or configuration (`30m` up to `6h`) failures on the same candidate SHA, and records permanent failures in `blocked_shas` to prevent retry loops.
 
 #### Least-privilege `secrets/` splits and pre-migration backups
 
@@ -155,12 +156,43 @@ Hosts that split secrets out of a monolithic `.env` **must** include `DOKIMASIA_
 
 Before pulling images for a migration update when `schema_migration >= 25`, `auto_update` verifies both that `DOKIMASIA_BACKUP_PGPASSWORD` is present on `migrate` and that PostgreSQL role `dokimasia_backup` exists with `rolcanlogin = true`. If `dokimasia_backup` is missing or `NOLOGIN`, add `DOKIMASIA_BACKUP_PGPASSWORD` to `migrate` and re-run `migrate` so the role is updated to `LOGIN` + `BYPASSRLS`.
 
+#### One-time manual cutover from `v2026.12.21.1` through `v2026.12.23`
+
+Hosts running **`v2026.12.21.1`** through **`v2026.12.23`** with `auto_update` (`mode = "apply"`) fail pre-migration preflight with `unexpected dokimasia_backup role probe output` when upgrading across migrations `033`/`034`, because the currently running image spawns the detached updater using the old `rolcanlogin::text` probe before pulling the candidate image. Perform **one manual cutover** to `v2026.12.24.1` (future migration upgrades will then auto-update normally):
+
+- **Standard Compose hosts:**
+  ```bash
+  git fetch origin tag v2026.12.24.1
+  git switch --detach refs/tags/v2026.12.24.1
+  # Set DOKIMASIA_IMAGE_TAG=2026.12.24.1 in .env
+  docker compose pull
+  docker compose run --rm --no-deps migrate
+  docker compose up -d
+  docker compose run --rm --no-deps migrate --verify
+  docker compose run --rm --no-deps migrate --verify-logins
+  ```
+- **Attested operator hosts:**
+  ```bash
+  git fetch origin tag v2026.12.24.1
+  target=$(git rev-parse --verify 'refs/tags/v2026.12.24.1^{commit}')
+  python3 scripts/dokimasia-release-train.py release --branch "$target" --pull-image
+  python3 scripts/dokimasia-deploy.py verify
+  python3 scripts/dokimasia-release-train.py proof
+  ```
+
+If auto-update previously entered backoff or recorded a prior failure, clear it once after upgrading:
+```bash
+docker compose exec admin python3 -m dokimasia.auto_update --clear-blocked
+```
+*(On managed attested containers, use `docker exec dokimasia-admin python3 -m dokimasia.auto_update --clear-blocked`.)*
+
 ### Recover a stalled update
 
 Check status locally:
 ```bash
 docker compose exec -T ops python -m dokimasia.auto_update --status
 ```
+*(When `admin` is active via `deploy/compose.auto-update.yaml` or `--profile operator`, you can also inspect via `docker compose exec -T admin python3 -m dokimasia.auto_update --status`.)*
 
 | Status | Action |
 |---|---|

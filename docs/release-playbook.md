@@ -30,9 +30,11 @@ python3 scripts/dokimasia-release-train.py proof
 1. **Feature branch only:** Build and test inside `.worktrees/<name>`. Never force-move `main`; merge `main` into your branch first if needed.
 2. **Clean `git archive` build:** Build from a committed Git archive (never a working directory) with all required `MANIFEST_*` args and commit revision labels, verifying non-root `10001:10001` readability (`tests/test_release_image_contract.py`). Confirm Schema 2 host variables (`DOKIMASIA_COMPOSE_SCHEMA=2`) are present before cutover.
 3. **Uninterrupted `main` swap + `deploy`:** Fast-forward `main` and deploy together under `watch.lock`. Never advance `main` ahead of running containers while editing docs or testing (triggers intentional drift alerts).
-4. **Apply SQL migrations explicitly:** Run `python3 scripts/dokimasia-deploy.py migrate --commit <full sha>` (`--no-deps`) and confirm `dokimasia.schema_migration` matches the latest file under `deploy/sql/` (e.g. `031` for `v2026.12.20`) and `migrate --verify-logins` passes.
-5. **Gate proofs:** `python3 scripts/dokimasia-deploy.py verify` must exit `0` (`{"failures": []}`) and `docker exec dokimasia-ops python3 -m dokimasia.integrity check` must report `ok` across all units.
+4. **Apply SQL migrations explicitly:** Run `python3 scripts/dokimasia-deploy.py migrate --commit <full sha>` (`--no-deps`) and confirm `dokimasia.schema_migration` matches the latest file under `deploy/sql/` (e.g. `034` for `v2026.12.24.1`) and `migrate --verify-logins` passes.
+5. **Gate proofs:** `python3 scripts/dokimasia-deploy.py verify` must exit `0` (`{"failures": []}`) and `docker exec dokimasia-admin python3 -m dokimasia.integrity check` (or `python3 scripts/dokimasia-release-train.py proof` / `/admin-pub/admin-integrity.json`) must report `ok` across all units.
 6. **Verify live operation:** Confirm preserved mailbox modes/pauses, `restarts=0`, `errors=0`, `egress-proxy` health, post-start IMAP polls, and live data rows.
+
+> **One-time manual cutover from `v2026.12.21.1`–`v2026.12.23` (`auto_update`):** Attested hosts running `v2026.12.21.1` through `v2026.12.23` cannot auto-update across migrations `033`/`034` because the running image's pre-pull `dokimasia_backup` probe fails before pulling the candidate image. Run `git fetch origin tag v2026.12.24.1 && python3 scripts/dokimasia-release-train.py release --branch "$(git rev-parse --verify 'refs/tags/v2026.12.24.1^{commit}')" --pull-image` once, verify with `dokimasia-deploy.py verify`, and clear any active backoff with `docker exec dokimasia-admin python3 -m dokimasia.auto_update --clear-blocked`.
 
 ## Install the Bridge
 

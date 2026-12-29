@@ -10,7 +10,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Sta
 
 [Release notes](docs/releases/v2026.12.24.1.md) · [Upgrade guide](docs/updating.md)
 
-Patch release fixing pre-migration auto-update role probing, schema phase ledger consistency checks, and retry-loop backoff on backup failures (Docker Compose >= 2.24.0; no new SQL migrations beyond `v2026.12.24`). Includes 3 pull requests (linked in the release notes).
+Patch release fixing pre-migration auto-update role probing, schema phase ledger consistency checks, and retry-loop backoff on backup failures (Docker Compose >= 2.24.0; no new SQL migrations beyond `v2026.12.24`). Includes 3 pull requests (linked in the release notes), featuring Dokimasia's first official external community contribution from [@wndi1130-dot](https://github.com/wndi1130-dot).
 
 ### Auto-Update & Deployment Reliability
 
