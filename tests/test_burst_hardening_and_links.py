@@ -274,6 +274,10 @@ class LinkScanDecouplingTests(unittest.TestCase):
             def execute(self, sql, params=None):
                 if "to_regclass" in sql:
                     self._res = [(True,)]
+                elif "public_feed_sync" in sql:
+                    from datetime import datetime, timezone
+                    now = datetime.now(timezone.utc)
+                    self._res = [("openphish_host", "ok", 100, now, "ok")]
                 else:
                     lookup = set(params[0]) if params else set()
                     self._res = [("openphish_host", "pay-external.example")] if "pay-external.example" in lookup else []

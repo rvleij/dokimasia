@@ -19,7 +19,9 @@ SIGNAL_LABELS = {
     'nieuwe_vorm': 'Nieuwe vorm',
     'brand_mismatch': 'Merkmismatch',
     'disposable_email': 'Wegwerpdomein',
-    'openphish_host': 'OpenPhish',
+    'public_intel_url_exact': 'OpenPhish (exacte URL)',
+    'public_intel_corroborated_host': 'Publieke feeds (bevestigde host)',
+    'openphish_host': 'OpenPhish (host)',
     'rdap_young': 'Jong domein (<90d)',
     'tactic_memory': 'Eigen geheugen',
     'public_tactic_memory': 'Publiek geheugen',
@@ -338,7 +340,9 @@ def _short_measured_line(measured: dict | None) -> str:
     if isinstance(pi, dict):
         if pi.get('disposable_domain'):
             bits.append(i18n.t('portal.measured.disposable', domain=pi['disposable_domain']))
-        if pi.get('openphish_hosts'):
+        if pi.get('exact_url_matches'):
+            bits.append(i18n.t('portal.measured.openphish_url_exact'))
+        elif pi.get('openphish_hosts'):
             bits.append(i18n.t('portal.measured.openphish'))
     if measured.get('tactic_matches'):
         bits.append(i18n.t('portal.measured.tactics', n=len(measured['tactic_matches'])))
@@ -1257,6 +1261,11 @@ def learning(
     def _fmt_dt(val) -> str:
         if isinstance(val, datetime):
             return dp.stamp(val)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+            try:
+                return dp.stamp(datetime.fromtimestamp(float(val), tz=timezone.utc))
+            except (OverflowError, OSError, ValueError):
+                pass
         if val:
             return escape(str(val))
         return '—'
@@ -1337,6 +1346,31 @@ def learning(
         content.append(
             f'<section class="panel"><h3>{escape(i18n.t("portal.learning.sister_domains_heading"))}</h3>'
             f'<p class="muted">{escape(i18n.t("portal.learning.sister_domains_empty"))}</p></section>'
+        )
+
+    brand_doms = data.get('approved_brand_domains') or []
+    if brand_doms:
+        bd_rows = []
+        for row in brand_doms:
+            bd_rows.append(
+                f'<tr><td><strong>{escape(str(row.get("brand") or "-"))}</strong><br>'
+                f'<small>{dp.label(row["mailbox"])}</small></td>'
+                f'<td><code>{escape(str(row.get("domain") or "-"))}</code></td>'
+                f'<td>{_fmt_dt(row.get("approved_at"))}</td></tr>'
+            )
+        content.append(
+            f'<section class="panel"><h3>{escape(i18n.t("portal.learning.brand_domains_heading"))}</h3>'
+            f'<p class="muted">{escape(i18n.t("portal.learning.brand_domains_note"))}</p>'
+            '<div class="table-wrap"><table><thead><tr>'
+            f'<th>{escape(i18n.t("portal.learning.col.brand"))}</th>'
+            f'<th>{escape(i18n.t("portal.learning.col.domain"))}</th>'
+            f'<th>{escape(i18n.t("portal.learning.col.verified_at"))}</th>'
+            '</tr></thead><tbody>' + ''.join(bd_rows) + '</tbody></table></div></section>'
+        )
+    else:
+        content.append(
+            f'<section class="panel"><h3>{escape(i18n.t("portal.learning.brand_domains_heading"))}</h3>'
+            f'<p class="muted">{escape(i18n.t("portal.learning.brand_domains_empty"))}</p></section>'
         )
 
     # Context folders (A2 Phase 2B — PR 4B: Context only / Context + Learning / Exclude / Reset)
@@ -1983,7 +2017,20 @@ def statistics(data: dict, labels, selected: str) -> str:
     feeds = data.get('feeds') or []
     f_rows = []
     for f in feeds:
-        ok = f.get('status') == 'ok'
+        state = str(f.get('state') or '').strip().lower()
+        if state == 'fresh':
+            badge = dp._badge(i18n.t("portal.stats.feed_ok"), "ok")
+        elif state == 'failing_usable':
+            badge = dp._badge(i18n.t("portal.stats.feed_degraded"), "warn")
+        elif state == 'expired':
+            badge = dp._badge(i18n.t("portal.stats.feed_expired"), "risk")
+        elif state == 'never_synced':
+            badge = dp._badge(i18n.t("portal.stats.feed_never_synced"), "warn")
+        elif state == 'disabled':
+            badge = dp._badge(i18n.t("portal.stats.feed_disabled"), "info")
+        else:
+            ok = f.get('status') == 'ok'
+            badge = dp._badge(i18n.t("portal.stats.feed_ok") if ok else i18n.t("portal.stats.feed_err"), "ok" if ok else "risk")
         synced = dp.stamp(f['synced_at']) if f.get('synced_at') else '—'
         feed_lbl = i18n.lookup('FEED_LABELS', f['feed'], FEED_LABELS.get(f['feed'], f['feed']))
         count_fmt = f'{int(f.get("item_count") or 0):,}'
@@ -1991,7 +2038,7 @@ def statistics(data: dict, labels, selected: str) -> str:
             count_fmt = count_fmt.replace(',', '.')
         f_rows.append(
             f'<tr><td><strong>{escape(feed_lbl)}</strong></td>'
-            f'<td>{dp._badge(i18n.t("portal.stats.feed_ok") if ok else i18n.t("portal.stats.feed_err"), "ok" if ok else "risk")}</td>'
+            f'<td>{badge}</td>'
             f'<td>{count_fmt}</td><td>{synced}</td></tr>'
         )
     if packs.get('saas_count'):

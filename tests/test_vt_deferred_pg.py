@@ -296,15 +296,48 @@ class VtDeferredPgTests(DecisionFixture, unittest.TestCase):
         self.assertTrue(res_b["escalated"])
         self.assertEqual(res_b["reason"], "credible_malicious")
 
-        # Same-brand host suppression: sender google.com linking to c.gle must NOT escalate.
+        # Wave 2 capability split: exclusive brand (americanexpress.com -> go.amex) suppresses as same_brand,
+        # while shared service google.com linking to shortener c.gle MUST escalate on credible VT hits.
         _seed_mail(
             self.store_b,
             mailbox=self.mailbox_b,
             uv=40,
             uid=402,
+            from_addr="alerts@welcome.americanexpress.com",
+            from_domain="welcome.americanexpress.com",
+            message_id="<amex-brand@welcome.americanexpress.com>",
+            evidence={"facts": {"from_addr": "alerts@welcome.americanexpress.com", "from_domain": "welcome.americanexpress.com"}},
+        )
+        self.store_b.vt_cache_put(
+            "go.amex",
+            {"host": "go.amex", "status": "ok", "malicious": 25, "suspicious": 0, "total": 90},
+            now=now_f,
+            ttl=virustotal.HOST_TTL,
+        )
+        virustotal.enqueue_deferred_lookups(
+            self.store_b,
+            mailbox=self.mailbox_b,
+            uidvalidity=40,
+            uid=402,
+            message_id="<amex-brand@welcome.americanexpress.com>",
+            delivery_sha256="c" * 64,
+            candidates=[{"host": "go.amex", "priority": 4, "order": 0}],
+        )
+        row_amex = virustotal.claim_next_deferred_lookup(self.store_b.db, self.mailbox_b, now=now_f)
+        res_amex = virustotal.process_one_deferred_lookup(
+            self.store_b, self.cfg_b, row_amex, api_key="TEST_KEY", now=now_f, fetch_fn=fail_if_called,
+        )
+        self.assertFalse(res_amex["escalated"])
+        self.assertEqual(res_amex["reason"], "same_brand")
+
+        _seed_mail(
+            self.store_b,
+            mailbox=self.mailbox_b,
+            uv=40,
+            uid=403,
             from_addr="noreply@google.com",
             from_domain="google.com",
-            message_id="<google-brand@google.com>",
+            message_id="<google-short@google.com>",
             evidence={"facts": {"from_addr": "noreply@google.com", "from_domain": "google.com"}},
         )
         self.store_b.vt_cache_put(
@@ -317,17 +350,17 @@ class VtDeferredPgTests(DecisionFixture, unittest.TestCase):
             self.store_b,
             mailbox=self.mailbox_b,
             uidvalidity=40,
-            uid=402,
-            message_id="<google-brand@google.com>",
-            delivery_sha256="c" * 64,
+            uid=403,
+            message_id="<google-short@google.com>",
+            delivery_sha256="d" * 64,
             candidates=[{"host": "c.gle", "priority": 4, "order": 0}],
         )
         row_g = virustotal.claim_next_deferred_lookup(self.store_b.db, self.mailbox_b, now=now_f)
         res_g = virustotal.process_one_deferred_lookup(
             self.store_b, self.cfg_b, row_g, api_key="TEST_KEY", now=now_f, fetch_fn=fail_if_called,
         )
-        self.assertFalse(res_g["escalated"])
-        self.assertEqual(res_g["reason"], "same_brand")
+        self.assertTrue(res_g["escalated"])
+        self.assertEqual(res_g["reason"], "credible_malicious")
 
     def test_crash_injection_lease_recovery_claim_token_fencing_and_exhaustion(self):
         t0 = float(int(time.time())) + 10.0

@@ -322,13 +322,20 @@ class Voorstel3FirstPartyQrTests(unittest.TestCase):
         self.assertTrue(sig_puny["hard"])
         self.assertEqual(sig_puny["floor"], "suspicious")
 
-        # OpenPhish hit on first-party host -> NOT exempted
+        # OpenPhish hit on first-party host -> NOT exempted (bare host stays review; exact URL is hard phishing)
         sig_oph = signals.rule_signals(
             msg, qr_hosts=["assets.x.ai"],
             public_intel={"openphish_hosts": [{"host": "assets.x.ai", "multi_tenant": False}]},
         )
-        self.assertEqual(sig_oph["floor"], "suspicious")
+        self.assertEqual(sig_oph["floor"], "review")
         self.assertEqual(sig_oph.get("qr_hosts_external"), ["assets.x.ai"])
+        sig_oph_exact = signals.rule_signals(
+            msg, qr_hosts=["assets.x.ai"],
+            public_intel={"exact_url_matches": [{"feed": "openphish_host", "host": "assets.x.ai"}]},
+        )
+        self.assertEqual(sig_oph_exact["floor"], "phishing")
+        self.assertTrue(sig_oph_exact["hard"])
+        self.assertEqual(sig_oph_exact.get("qr_hosts_external"), ["assets.x.ai"])
 
 
 class Voorstel4Fase2GuardrailsAndRetryTests(unittest.TestCase):

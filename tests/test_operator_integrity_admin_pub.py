@@ -407,6 +407,131 @@ class TestAdminControllerOperatorIntegritySnapshots(unittest.TestCase):
         self.assertEqual(integ_calls, 2)
         self.assertEqual(dw_calls, 2)
 
+    def test_controller_image_id_change_invalidates_integrity_and_deploy_watch_cache(self):
+        from dokimasia import admin_controller as ac
+        from dokimasia import admin_snapshots as snaps
+
+        now = 1_750_000_000.0
+        img_old = "sha256:" + "1" * 64
+        img_new = "sha256:" + "2" * 64
+        current_ctrl_img = [img_old]
+        integ_calls = 0
+        dw_calls = 0
+
+        def _fake_docker(args):
+            if args[:2] == ["docker", "inspect"] and len(args) == 3 and not args[2].startswith("dokimasia-primary"):
+                return json.dumps([{"Id": "a" * 64, "Image": current_ctrl_img[0], "State": {"Running": True, "StartedAt": "2026-12-29T10:00:00Z", "Health": {"Status": "healthy"}}}])
+            return self._fake_docker(args)
+
+        def _integ():
+            nonlocal integ_calls
+            integ_calls += 1
+            verdict = "unproven" if current_ctrl_img[0] == img_old else "ok"
+            return _sample_integrity_report(now, verdict=verdict)
+
+        def _dw():
+            nonlocal dw_calls
+            dw_calls += 1
+            return {
+                "record_error": None,
+                "record_meta": {"commit": "a" * 40, "tag": "dokimasia:test", "image_id": current_ctrl_img[0], "at": now},
+                "deployed_at": now,
+                "drift": [],
+                "rebooted_units": [],
+                "mailboxes": {"primary": {"present": True, "running": True, "config_safe": True, "review_folder": "AI Reviewed", "runtime_failures": [], "log_failures": [], "log_notes": [], "last_poll_at": now}},
+            }
+
+        inst = _fake_instance(operator_integrity=True)
+        # 1. Old controller publishes unproven integrity snapshot; meta records old controller_image_id.
+        res1 = ac.run_once(
+            pub_dir=self.pub,
+            private_dir=self.priv,
+            inst=inst,
+            run_docker=_fake_docker,
+            now=now,
+            environ={},
+            config_dir=self.cfg,
+            integrity_fn=_integ,
+            deploy_watch_fn=_dw,
+        )
+        self.assertEqual(res1["integrity_verdict"], "unproven")
+        self.assertEqual(integ_calls, 1)
+        self.assertEqual(dw_calls, 1)
+
+        # 2. Same controller 15s later stays throttled.
+        ac.run_once(
+            pub_dir=self.pub,
+            private_dir=self.priv,
+            inst=inst,
+            run_docker=_fake_docker,
+            now=now + 15.0,
+            environ={},
+            config_dir=self.cfg,
+            integrity_fn=_integ,
+            deploy_watch_fn=_dw,
+        )
+        self.assertEqual(integ_calls, 1)
+        self.assertEqual(dw_calls, 1)
+
+        # 3. Admin is recreated on new image; without deployed.json changing or TTL expiring,
+        # both snapshots MUST invalidate immediately and refresh to controller_image_id=img_new.
+        current_ctrl_img[0] = img_new
+        res3 = ac.run_once(
+            pub_dir=self.pub,
+            private_dir=self.priv,
+            inst=inst,
+            run_docker=_fake_docker,
+            now=now + 20.0,
+            environ={},
+            config_dir=self.cfg,
+            integrity_fn=_integ,
+            deploy_watch_fn=_dw,
+        )
+        self.assertEqual(res3["integrity_verdict"], "ok")
+        self.assertEqual(integ_calls, 2)
+        self.assertEqual(dw_calls, 2)
+        integ_doc, stale, _ = snaps.read_admin_snapshot("admin-integrity.json", pub_dir=self.pub, now=now + 20.0)
+        self.assertFalse(stale)
+        self.assertEqual(integ_doc["controller_image_id"], img_new)
+        self.assertEqual(integ_doc["report"]["verdict"], "ok")
+        dw_doc, stale, _ = snaps.read_admin_snapshot("admin-deploy-watch.json", pub_dir=self.pub, now=now + 20.0)
+        self.assertFalse(stale)
+        self.assertEqual(dw_doc["controller_image_id"], img_new)
+
+        # 4. Subsequent tick on the same new controller image is throttled again.
+        ac.run_once(
+            pub_dir=self.pub,
+            private_dir=self.priv,
+            inst=inst,
+            run_docker=_fake_docker,
+            now=now + 35.0,
+            environ={},
+            config_dir=self.cfg,
+            integrity_fn=_integ,
+            deploy_watch_fn=_dw,
+        )
+        self.assertEqual(integ_calls, 2)
+        self.assertEqual(dw_calls, 2)
+
+        # 5. Legacy meta file missing controller_image_id (upgrade from v2026.12.24.1) also invalidates immediately.
+        (self.priv / "admin-integrity-meta.json").write_text(
+            json.dumps({"at": now + 35.0, "deployed_mtime": None, "verdict": "unproven"}),
+            encoding="utf-8",
+        )
+        ac.run_once(
+            pub_dir=self.pub,
+            private_dir=self.priv,
+            inst=inst,
+            run_docker=_fake_docker,
+            now=now + 40.0,
+            environ={},
+            config_dir=self.cfg,
+            integrity_fn=_integ,
+            deploy_watch_fn=_dw,
+        )
+        self.assertEqual(integ_calls, 3)
+        self.assertEqual(dw_calls, 2)
+
     def test_collector_errors_publish_fail_closed_snapshots(self):
         from dokimasia import admin_controller as ac
         from dokimasia import admin_snapshots as snaps

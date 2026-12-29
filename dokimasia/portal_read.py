@@ -707,7 +707,8 @@ def learning_overview(conn, labels, *, query: str = '', kind: str = '', offset: 
         return {'contacts': [], 'has_more_contacts': False, 'infra': [], 'profiles': [],
                 'flood_status': [], 'flood_history': [], 'domain_style_profiles': [],
                 'personal_tactics': [], 'public_tactics': [], 'payment_anchors': [],
-                'trusted_link_hosts': [], 'trusted_sister_domains': [], 'context_folders': [],
+                'trusted_link_hosts': [], 'trusted_sister_domains': [], 'approved_brand_domains': [],
+                'context_folders': [],
                 'conversation_summary': {'available': False, 'maturity_counts': {}, 'threads': {}},
                 'backfill': [], 'inbox_catchup': [], 'detection_packs': _load_detection_packs_summary(), 'summary': {}}
     q_clean = (query or '').strip()[:80]
@@ -884,6 +885,42 @@ def learning_overview(conn, labels, *, query: str = '', kind: str = '', offset: 
             (scope,),
         ) or ())]
 
+        scope_set = {str(m).strip().lower() for m in scope if m}
+        approved_brand_domains: list[dict] = []
+        if scope_set:
+            for r in (_safe_query(
+                cur,
+                "SELECT k, v FROM meta "
+                "WHERE k LIKE %s AND lower(split_part(k, ':', 2)) = ANY(%s) "
+                "ORDER BY k LIMIT 500",
+                ('brand-approved:%', sorted(scope_set)),
+            ) or ()):
+                try:
+                    parts = str(r['k'] or '').split(':', 2)
+                    key_mb = parts[1].strip().lower() if len(parts) >= 2 else ''
+                    p = json.loads(r['v'])
+                    if not isinstance(p, dict) or p.get('source') != 'human_post':
+                        continue
+                    mb = str(p.get('mailbox') or '').strip().lower()
+                    brand = str(p.get('brand') or '').strip()
+                    dom = str(p.get('domain') or '').strip().lower()
+                    if not mb or mb != key_mb or mb not in scope_set or not brand or not dom:
+                        continue
+                    approved_brand_domains.append({
+                        'mailbox': mb,
+                        'brand': brand,
+                        'domain': dom,
+                        'approved_at': p.get('approved_at'),
+                        'source': 'human_post',
+                    })
+                except (ValueError, TypeError, KeyError):
+                    continue
+        approved_brand_domains.sort(
+            key=lambda row: (float(row.get('approved_at') or 0.0), row['brand'].casefold(), row['domain']),
+            reverse=True,
+        )
+        approved_brand_domains = approved_brand_domains[:100]
+
         context_folders = [dict(r) for r in (_safe_query(
             cur,
             '''SELECT folder_id, mailbox, folder_name, folder_uidvalidity, status, revision,
@@ -926,6 +963,7 @@ def learning_overview(conn, labels, *, query: str = '', kind: str = '', offset: 
             'payment_anchors': payment_anchors,
             'trusted_link_hosts': trusted_link_hosts,
             'trusted_sister_domains': trusted_sister_domains,
+            'approved_brand_domains': approved_brand_domains,
             'context_folders': context_folders,
             'conversation_summary': conv_summary,
             'backfill': backfill,
@@ -1095,9 +1133,56 @@ def statistics_overview(conn, labels) -> dict:
         out['signals_all_30d'] = sig_all_30d
 
         # 3. Public feeds & tactic memory counts
-        out['feeds'] = [dict(r) for r in (_safe_query(
-            cur, 'SELECT feed, status, item_count, synced_at FROM public_feed_sync ORDER BY feed',
-        ) or ())]
+        from . import instance as _instance, public_intel as _public_intel
+        feeds_enabled = (
+            bool(_instance.current_instance().features.public_intel_feeds)
+            if _instance.has_explicit_instance() else True
+        )
+        feed_rows: list[dict] = []
+        try:
+            cur.execute('SAVEPOINT portal_feeds')
+            health = _public_intel.inspect_feed_health(cur, enabled=feeds_enabled)
+            cur.execute('RELEASE SAVEPOINT portal_feeds')
+            for fname in _public_intel.THREAT_FEEDS:
+                info = health[fname]
+                feed_rows.append({
+                    'feed': fname,
+                    'status': info['status'],
+                    'state': info['state'],
+                    'usable': bool(info['usable']),
+                    'item_count': int(info['item_count']),
+                    'url_hash_count': int(info.get('url_hash_count') or 0),
+                    'url_hash_coverage': str(info.get('url_hash_coverage') or ''),
+                    'synced_at': info['synced_at'],
+                    'age_seconds': info['age_seconds'],
+                    'ttl_seconds': info['ttl_seconds'],
+                    'detail': info['detail'],
+                })
+        except Exception:
+            try:
+                cur.execute('ROLLBACK TO SAVEPOINT portal_feeds')
+                cur.execute('RELEASE SAVEPOINT portal_feeds')
+            except Exception:
+                pass
+            for r in (_safe_query(
+                cur,
+                "SELECT feed, status, item_count, synced_at FROM public_feed_sync WHERE feed <> 'public_tactics' ORDER BY feed",
+            ) or ()):
+                feed_rows.append(dict(r))
+        # Retain public_tactics row separately without applying threat-feed expiry.
+        for r in (_safe_query(
+            cur,
+            "SELECT feed, status, item_count, synced_at FROM public_feed_sync WHERE feed = 'public_tactics'",
+        ) or ()):
+            row_d = dict(r)
+            if row_d.get('status') == 'ok':
+                row_d['state'] = 'fresh'
+            elif int(row_d.get('item_count') or 0) <= 0:
+                row_d['state'] = 'never_synced'
+            else:
+                row_d['state'] = 'failing_usable'
+            feed_rows.append(row_d)
+        out['feeds'] = feed_rows
         pm = _safe_query(cur, 'SELECT count(*)::int AS n FROM portal_tactic_memory WHERE mailbox = ANY(%s)', (scope,))
         pubm = _safe_query(cur, 'SELECT count(*)::int AS n FROM public_tactic_memory WHERE active')
         out['memory'] = {

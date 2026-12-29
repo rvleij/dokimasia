@@ -126,13 +126,22 @@ class UpgradeActionTests(unittest.TestCase):
         def review(entry):
             return _contract(pub_intel={"openphish_hosts": [entry]})
 
+        # Wave 3 policy: single-feed bare hosts (dedicated or multi-tenant) do NOT independently
+        # authorize quarantine upgrade; only exact URL SHA-256 matches (`exact_url_matches`) do.
         for ambiguous in ("threat.example.org", {}, {"host": "threat.example.org"},
                           {"host": "threat.example.org", "multi_tenant": True},
+                          {"host": "threat.example.org", "multi_tenant": False},
                           {"host": "docs.google.com", "multi_tenant": False},
                           {"host": "tenant.pages.dev", "multi_tenant": False}):
             self.assert_upgrade(review(ambiguous), 3, "flag_only", "red", "uncorroborated")
-        self.assert_upgrade(review({"host": "threat.example.org", "multi_tenant": False}),
-                            3, "move_review", "red", "known_threat")
+        self.assert_upgrade(
+            _contract(pub_intel={
+                "exact_url_matches": [
+                    {"feed": "openphish_host", "host": "threat.example.org", "threat_kind": "phishing"},
+                ],
+            }),
+            3, "move_review", "red", "known_threat",
+        )
 
     def test_authenticated_correspondent_and_changed_payment_account(self):
         sender = "invoices@supplier.example"

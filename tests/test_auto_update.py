@@ -3188,6 +3188,75 @@ class AttestedReliabilityRegressionTests(AutoUpdateTestBase):
                     },
                 )
 
+    def test_transient_post_deploy_ops_unhealthy_detection_and_retry_classification(self):
+        import time
+        now = 1_798_546_474.0
+        ops_only = json.dumps({"failures": [{"reason": "not_healthy", "unit": "ops"}]})
+        mixed = json.dumps({
+            "failures": [
+                {"reason": "not_healthy", "unit": "ops"},
+                {"reason": "image_id_drift", "unit": "cards"},
+            ]
+        })
+        other_unit = json.dumps({"failures": [{"reason": "not_healthy", "unit": "cards"}]})
+        empty_fail = json.dumps({"failures": []})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp)
+            # Without deployed.json -> never treated as transient
+            self.assertFalse(au._is_transient_post_deploy_ops_unhealthy(ops_only, cfg, now=now))
+
+            dep = cfg / "deployed.json"
+            dep.write_text('{"at": 1798546350.0}', encoding="utf-8")
+            os.utime(dep, (now - 124.0, now - 124.0))
+
+            # Fresh deploy (<600s) + sole ops not_healthy -> transient retry
+            self.assertTrue(au._is_transient_post_deploy_ops_unhealthy(ops_only, cfg, now=now))
+            # Non-ops, mixed, empty, or invalid output -> never transient
+            for raw in (mixed, other_unit, empty_fail, "not json", ""):
+                self.assertFalse(au._is_transient_post_deploy_ops_unhealthy(raw, cfg, now=now))
+
+            # Older than 600s settle window -> genuine misconfigured/unhealthy, not transient
+            os.utime(dep, (now - 605.0, now - 605.0))
+            self.assertFalse(au._is_transient_post_deploy_ops_unhealthy(ops_only, cfg, now=now))
+
+            # End-to-end check inside apply_attested_update(): raises RegistryError (not MisconfiguredError)
+            repo = Path(tmp) / "repo"
+            (repo / ".git").mkdir(parents=True)
+            os.utime(dep, (time.time() - 30.0, time.time() - 30.0))
+
+            def fake_run(cmd, **kwargs):
+                if cmd[:1] == ["git"] and "rev-parse" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="main\n", stderr="")
+                if cmd[:1] == ["git"] and "status" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                if "verify" in cmd:
+                    return subprocess.CompletedProcess(cmd, 1, stdout=ops_only, stderr="")
+                raise AssertionError(f"unexpected command: {cmd}")
+
+            with mock.patch.object(au, "_watch_root", return_value=repo), \
+                 mock.patch.object(au, "_config_dir", return_value=cfg), \
+                 mock.patch.object(au, "_auto_update_lock", return_value=mock.MagicMock(__enter__=lambda s: s, __exit__=lambda *a: False)), \
+                 mock.patch.object(au, "_check_watch_lock_free"), \
+                 mock.patch.object(au, "_run_cmd", side_effect=fake_run), \
+                 mock.patch("shutil.which", return_value="/usr/bin/git"):
+                with self.assertRaises(au.RegistryError):
+                    au.apply_attested_update(
+                        target_sha=SHA_B,
+                        target_version="2026.12.24.2",
+                        channel="releases",
+                        app_ref=f"ghcr.io/rvleij/dokimasia-attested:sha-{SHA_B}",
+                    )
+                # Once deployed.json ages past 600s, the exact same verify output raises MisconfiguredError.
+                os.utime(dep, (time.time() - 700.0, time.time() - 700.0))
+                with self.assertRaises(au.MisconfiguredError):
+                    au.apply_attested_update(
+                        target_sha=SHA_B,
+                        target_version="2026.12.24.2",
+                        channel="releases",
+                        app_ref=f"ghcr.io/rvleij/dokimasia-attested:sha-{SHA_B}",
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

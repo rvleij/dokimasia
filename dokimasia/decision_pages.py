@@ -2398,11 +2398,20 @@ def _measured_summary(d, *, include_verdict=True, include_gate=True):
     pi = evidence.get('public_intel') or {}
     if isinstance(pi, dict) and pi:
         disp = pi.get('disposable_domain')
+        exact_urls = pi.get('exact_url_matches') or []
         oph = pi.get('openphish_hosts') or []
-        if disp or oph:
+        if disp or exact_urls or oph:
             alerts = []
             if disp:
                 alerts.append(i18n.t('portal.measured.disposable', domain=disp))
+            if exact_urls:
+                ex_names = list(dict.fromkeys(
+                    str(h.get('host') if isinstance(h, dict) else h)
+                    for h in exact_urls[:3]
+                    if (h.get('host') if isinstance(h, dict) else h)
+                ))
+                if ex_names:
+                    alerts.append('OpenPhish URL (' + ', '.join(ex_names) + ')')
             if oph:
                 names = [str(h.get('host') if isinstance(h, dict) else h) for h in oph[:3]]
                 alerts.append('OpenPhish (' + ', '.join(n for n in names if n) + ')')

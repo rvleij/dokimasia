@@ -321,6 +321,121 @@ topic_prefix = "mg"
                     with patch('time.time', return_value=1005.0):
                         self.assertEqual(ops.healthcheck(), 0)
 
+    def test_pre_cutover_deploy_watch_failure_masked_and_retriggered_after_attestation(self):
+        import os
+        from dokimasia import deployed
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_dir = root / 'cfg'
+            cfg_dir.mkdir()
+            dep = cfg_dir / 'deployed.json'
+            dep.write_text('{"at": 1030.0}', encoding='utf-8')
+            os.utime(dep, (1030.0, 1030.0))
+
+            state_dir = root / 'state'
+            state_dir.mkdir()
+            all_jobs = {n: {'returncode': 0, 'finished_at': 1000.0} for n in ops.jobs()}
+            # Pre-cutover deploy-watch failure (finished at 1000.0 < deployed_at 1030.0)
+            all_jobs['deploy-watch'] = {
+                'returncode': 1,
+                'finished_at': 1000.0,
+                'retry_at': 1300.0,
+                'success_at': 700.0,
+            }
+            (state_dir / 'scheduler.json').write_text(json.dumps({
+                'heartbeat': 1040.0,
+                'jobs': all_jobs,
+            }), encoding='utf-8')
+
+            with patch.object(ops, 'STATE', state_dir), \
+                 patch.object(deployed, 'CONFIG', cfg_dir), \
+                 patch.object(ops, 'deployment_locked', return_value=False), \
+                 patch('time.time', return_value=1045.0):
+                # 1. Stale pre-cutover failure must NOT flip ops unhealthy after watch.lock clears.
+                self.assertEqual(ops.healthcheck(), 0)
+                # 2. Scheduler immediately re-runs deploy-watch once watch.lock is free.
+                self.assertTrue(ops.due('deploy-watch', {'interval': 300}, all_jobs['deploy-watch'], 1045.0, locked=False))
+                # 3. While watch.lock is still held, do not bypass retry_at.
+                self.assertFalse(ops.due('deploy-watch', {'interval': 300}, all_jobs['deploy-watch'], 1045.0, locked=True))
+                # 4. Post-deploy rc=75 lock deferral (deferred_at >= dep_at) respects 5s retry_at backoff.
+                deferred_row = dict(all_jobs['deploy-watch'], deferred_at=1041.0, retry_at=1046.0)
+                self.assertFalse(ops.due('deploy-watch', {'interval': 300}, deferred_row, 1045.0, locked=False))
+                self.assertTrue(ops.due('deploy-watch', {'interval': 300}, deferred_row, 1046.0, locked=False))
+
+                # 5. A failure AT or AFTER deployed.json attestation MUST still fail healthcheck (fail-closed).
+                all_jobs['deploy-watch'] = {
+                    'returncode': 1,
+                    'finished_at': 1035.0,
+                    'retry_at': 1335.0,
+                }
+                (state_dir / 'scheduler.json').write_text(json.dumps({
+                    'heartbeat': 1040.0,
+                    'jobs': all_jobs,
+                }), encoding='utf-8')
+                self.assertEqual(ops.healthcheck(), 1)
+                self.assertFalse(ops.due('deploy-watch', {'interval': 300}, all_jobs['deploy-watch'], 1045.0, locked=False))
+
+                # 6. A failure missing finished_at stays fail-closed (never masked).
+                all_jobs['deploy-watch'] = {'returncode': 1}
+                (state_dir / 'scheduler.json').write_text(json.dumps({
+                    'heartbeat': 1040.0,
+                    'jobs': all_jobs,
+                }), encoding='utf-8')
+                self.assertEqual(ops.healthcheck(), 1)
+
+            # 7. Dual-mount (deployed.json + DOKIMASIA_ADMIN_PUB_DIR): healthcheck masks immediately
+            # on deployed.json update, while due() waits until admin-deploy-watch.json reflects the
+            # new deployed_at so deploy-watch never runs against a still-pre-cutover snapshot.
+            from dokimasia import admin_controller as ac
+            pub_dir = root / 'admin-pub'
+            pub_dir.mkdir()
+            pre_fail = {'returncode': 1, 'finished_at': 1000.0, 'retry_at': 1300.0, 'success_at': 700.0}
+            all_jobs['deploy-watch'] = pre_fail
+            (state_dir / 'scheduler.json').write_text(json.dumps({
+                'heartbeat': 1040.0,
+                'jobs': all_jobs,
+            }), encoding='utf-8')
+            ac.publish_snapshot(
+                'admin-deploy-watch.json',
+                {'deployed_at': 900.0, 'drift': [], 'mailboxes': {}},
+                pub_dir=pub_dir,
+                seq=1,
+                ttl_s=600.0,
+                now=1000.0,
+            )
+            with patch.object(ops, 'STATE', state_dir), \
+                 patch.object(deployed, 'CONFIG', cfg_dir), \
+                 patch.object(ops, 'deployment_locked', return_value=False), \
+                 patch.dict('os.environ', {'DOKIMASIA_ADMIN_PUB_DIR': str(pub_dir)}), \
+                 patch('time.time', return_value=1045.0):
+                # Healthcheck already sees deployed.json at 1030.0 -> healthy
+                self.assertEqual(ops.healthcheck(), 0)
+                # due() sees admin-deploy-watch.json still at 900.0 -> waits for admin refresh
+                self.assertFalse(ops.due('deploy-watch', {'interval': 300}, pre_fail, 1045.0, locked=False))
+                # Once admin refreshes admin-deploy-watch.json with deployed_at=1030.0 -> runs immediately
+                ac.publish_snapshot(
+                    'admin-deploy-watch.json',
+                    {'deployed_at': 1030.0, 'drift': [], 'mailboxes': {}},
+                    pub_dir=pub_dir,
+                    seq=2,
+                    ttl_s=600.0,
+                    now=1044.0,
+                )
+                self.assertTrue(ops.due('deploy-watch', {'interval': 300}, pre_fail, 1045.0, locked=False))
+
+                # Without local deployed.json and with a stale admin snapshot -> fail-closed
+                dep.unlink()
+                ac.publish_snapshot(
+                    'admin-deploy-watch.json',
+                    {'deployed_at': 1030.0, 'drift': [], 'mailboxes': {}},
+                    pub_dir=pub_dir,
+                    seq=3,
+                    ttl_s=10.0,
+                    now=1000.0,
+                )
+                self.assertEqual(ops.healthcheck(), 1)
+                self.assertFalse(ops.due('deploy-watch', {'interval': 300}, pre_fail, 1045.0, locked=False))
+
 
 if __name__ == '__main__': unittest.main()
 

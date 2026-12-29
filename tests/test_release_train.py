@@ -479,6 +479,116 @@ class ReleaseToolingTests(unittest.TestCase):
             pull_mock.assert_called_once()
             pull_ext_mock.assert_called_once()
 
+    def test_cmd_proof_uses_operator_postgres_readonly_and_ops_instance_only(self):
+        import io
+        import json as _json
+
+        sha = "a" * 40
+        msha = "b" * 64
+        calls: list[list[str]] = []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            cfg = Path(tmp) / "cfg"
+            arch_tmp = Path(tmp) / "arch"
+            root.mkdir()
+            cfg.mkdir()
+            arch_tmp.mkdir()
+            dep_json = cfg / "deployed.json"
+            dep_json.write_text(
+                _json.dumps({
+                    "tag": "dokimasia:deploy-20261229-aaaaaaa",
+                    "commit": sha,
+                    "previous_image_id": "sha256:" + "1" * 64,
+                    "instance_config": "c" * 64,
+                }),
+                encoding="utf-8",
+            )
+            (cfg / "primary-pg.toml").write_text('mode = "move"\n', encoding="utf-8")
+
+            def fake_run(cmd, *, cwd=train.ROOT, capture=False, check=True, env=None):
+                calls.append(list(cmd))
+                if cmd[:2] == ["git", "rev-parse"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=sha + "\n", stderr="")
+                if cmd[:3] == ["docker", "inspect", "-f"]:
+                    fmt = cmd[3]
+                    if fmt == "{{.Id}}":
+                        return subprocess.CompletedProcess(cmd, 0, stdout="sha256:" + "2" * 64 + "\n", stderr="")
+                    if "image.revision" in fmt:
+                        return subprocess.CompletedProcess(cmd, 0, stdout=sha + "\n", stderr="")
+                    if "manifest_sha" in fmt:
+                        return subprocess.CompletedProcess(cmd, 0, stdout=msha + "\n", stderr="")
+                    if "StartedAt" in fmt:
+                        return subprocess.CompletedProcess(cmd, 0, stdout="2026-12-29T12:00:00Z\n", stderr="")
+                    if "RestartCount" in fmt:
+                        return subprocess.CompletedProcess(cmd, 0, stdout="0\n", stderr="")
+                if cmd[:2] == ["docker", "logs"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="INFO dokimasia: ok new=0\n", stderr="")
+                if "verify" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout='{"failures": []}\n', stderr="")
+                if "dokimasia.integrity" in cmd:
+                    return subprocess.CompletedProcess(
+                        cmd, 0, stdout=_json.dumps({"verdict": "ok", "units": {"ops": {"state": "ok"}}}), stderr=""
+                    )
+                if cmd[:3] == ["git", "ls-tree", "--name-only"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="deploy/sql/034-context-folders.sql\n", stderr="")
+                if cmd[:3] == ["docker", "exec", "dokimasia-ops"]:
+                    # Must NEVER attempt DB access or query schema_migration inside least-privilege ops (#261)
+                    snippet = cmd[-1]
+                    self.assertNotIn("psycopg2", snippet)
+                    self.assertNotIn("schema_migration", snippet)
+                    self.assertNotIn("resolve_dsn", snippet)
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        stdout=_json.dumps({
+                            "explicit_instance": True,
+                            "instance_summary": {
+                                "language": "nl",
+                                "timezone": "Europe/Amsterdam",
+                                "auth_mode": "totp",
+                                "notify_backend": "matrix",
+                                "mailboxes": ["primary"],
+                            },
+                        }),
+                        stderr="",
+                    )
+                if cmd[:4] == ["docker", "exec", "dokimasia-postgres", "psql"]:
+                    sql = cmd[-1]
+                    self.assertIn("BEGIN READ ONLY;", sql)
+                    self.assertIn("SET LOCAL statement_timeout=", sql)
+                    self.assertIn("ROLLBACK;", sql)
+                    self.assertIn("dokimasia.schema_migration", sql)
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        stdout=_json.dumps({
+                            "migrations": [[1, "aaaaaaaaaa"], [34, "bbbbbbbbbb"]],
+                            "regclass": {"dokimasia.public_threat_host": "dokimasia.public_threat_host"},
+                            "counts": {"portal_mail_stream_verdicts": [["safe", 42]]},
+                        }) + "\n",
+                        stderr="",
+                    )
+                raise AssertionError(f"unexpected command: {cmd}")
+
+            buf = io.StringIO()
+            with mock.patch.object(train, "DEPLOYED_JSON", dep_json), \
+                 mock.patch.object(train, "CONFIG_DIR", cfg), \
+                 mock.patch.object(train, "_run", side_effect=fake_run), \
+                 mock.patch.object(train, "compute_archive_manifest", return_value=(msha, {}, arch_tmp)), \
+                 mock.patch.object(train, "_active_daemons", return_value=("primary",)), \
+                 mock.patch("sys.stdout", buf):
+                rc = train.cmd_proof(cwd=root)
+
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertIn("## Close-Out Proof", out)
+        self.assertIn("explicit=`True`", out)
+        self.assertIn("highest=`deploy/sql/034-context-folders.sql`", out)
+        self.assertIn("applied=`[[1, 'aaaaaaaaaa'], [34, 'bbbbbbbbbb']]`", out)
+        self.assertTrue(any(c[:4] == ["docker", "exec", "dokimasia-postgres", "psql"] for c in calls))
+        self.assertTrue(any(c[:3] == ["docker", "exec", "dokimasia-ops"] for c in calls))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1061,6 +1061,20 @@ def localize_signal_text(text: str, lang: str | None = None, *, _depth: int = 0)
     if dom := _unwrap(text, "wegwerp-e-maildomein (", ")"):
         return f"Wegwerf-E-Mail-Domain ({dom})" if active == "de" else f"disposable email domain ({dom})"
 
+    if host := _unwrap(text, "bekende phishing-URL (OpenPhish: ", ")"):
+        return (
+            f"bekannte Phishing-URL (OpenPhish: {host})"
+            if active == "de"
+            else f"known phishing URL (OpenPhish: {host})"
+        )
+
+    if host := _unwrap(text, "bekend phishing-domein in publieke lijst (OpenPhish: ", "; controle nodig)"):
+        return (
+            f"bekannte Phishing-Domain in öffentlicher Liste (OpenPhish: {host}; Prüfung erforderlich)"
+            if active == "de"
+            else f"known phishing domain on public list (OpenPhish: {host}; review required)"
+        )
+
     if host := _unwrap(text, "bekend phishing-adres op gedeeld platform (OpenPhish: ", ")"):
         return (
             f"bekannte Phishing-Adresse auf geteilter Plattform (OpenPhish: {host})"

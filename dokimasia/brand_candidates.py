@@ -10,7 +10,7 @@ import hmac
 import json
 import secrets
 import time
-from .brand_domains import claimed, flatten
+from .brand_domains import BrandRegistry, claimed, flatten, resolve_brand_registry
 from .features import is_apple_private_relay, verified_single_from_dmarc_pass, _words
 
 PREFIX = 'brand-candidate:'
@@ -21,7 +21,9 @@ TTL = 72 * 3600
 def eligible(msg, *, sets, authserv, vt, history_hits, relation, mailbox, require_vt=True):
     from .features import sender_facts
     from .signals import lookalike
-    facts = sender_facts(msg, tuple(sets))
+    reg = sets if isinstance(sets, BrandRegistry) else resolve_brand_registry(tuple(sets), sets)
+    id_sets = reg.identity_domain_sets()
+    facts = sender_facts(msg, reg.all_match_names, exact_case_acronyms=reg.exact_case_acronyms)
     dom = facts['registrable_domain']
     if is_apple_private_relay(facts['from_domain']) or dom == 'appleid.com':
         return []
@@ -42,13 +44,13 @@ def eligible(msg, *, sets, authserv, vt, history_hits, relation, mailbox, requir
                   and type(v.get('malicious')) is int and v['malicious'] == 0
                   and type(v.get('suspicious')) is int and v['suspicious'] == 0
                   and type(v.get('total')) is int and v['total'] > 0), None)
-    if (require_vt and not clean) or lookalike(dom, flatten(sets)):
+    if (require_vt and not clean) or lookalike(dom, flatten(reg), registry=reg):
         return []
     result = []
     # Tokens in the registrable label only: dhl.attacker.org never qualifies.
     tokens = set(dom.split('.')[0].split('-'))
-    for brand in claimed(facts['display_name'], sets):
-        if dom in sets[brand] or not set(_words(brand)).issubset(tokens):
+    for brand in claimed(facts['display_name'], reg):
+        if dom in id_sets.get(brand, ()) or not set(_words(brand)).issubset(tokens):
             continue
         result.append(dict(brand=brand, domain=dom, mailbox=mailbox,
                            sender=facts['from_addr'], dmarc='pass', vt=clean,
@@ -59,22 +61,49 @@ def eligible(msg, *, sets, authserv, vt, history_hits, relation, mailbox, requir
     return result
 
 
-def approved_sets(store, sets):
-    result = dict(sets)
-    # Applied choices are mailbox-scoped, never an unscoped family allowlist.
-    for row in store._rows('SELECT v FROM meta WHERE k LIKE ?', (APPROVED + store.mailbox + ':%',)):
+def _load_mailbox_approvals(store) -> dict[str, list[str]]:
+    approvals: dict[str, list[str]] = {}
+    mb_norm = str(getattr(store, 'mailbox', '') or '').strip().lower()
+    if not mb_norm:
+        return approvals
+    for row in store._rows('SELECT v FROM meta WHERE k LIKE ?', (APPROVED + mb_norm + ':%',)):
         try:
             p = json.loads(row['v'])
-            if p['mailbox'] == store.mailbox and p['brand'] in result and p.get('source') == 'human_post':
-                result[p['brand']] = tuple(sorted(set(result[p['brand']]) | {p['domain']}))
+            if str(p['mailbox']).strip().lower() == mb_norm and p.get('source') == 'human_post':
+                brand = str(p['brand']).strip()
+                dom = str(p['domain']).strip().lower()
+                if brand and dom:
+                    approvals.setdefault(brand, []).append(dom)
         except (ValueError, KeyError, TypeError):
             continue
+    return approvals
+
+
+def approved_registry(store, registry) -> BrandRegistry:
+    """Return an immutable BrandRegistry with mailbox-scoped human approvals applied."""
+    base = registry if isinstance(registry, BrandRegistry) else resolve_brand_registry(
+        tuple(registry) if isinstance(registry, dict) else (),
+        registry,
+    )
+    return base.with_approved(_load_mailbox_approvals(store))
+
+
+def approved_sets(store, sets):
+    if isinstance(sets, BrandRegistry):
+        return approved_registry(store, sets).identity_domain_sets()
+    result = dict(sets)
+    # Applied choices are mailbox-scoped, never an unscoped family allowlist.
+    for brand, doms in _load_mailbox_approvals(store).items():
+        if brand in result:
+            result[brand] = tuple(sorted(set(result[brand]) | set(doms)))
     return result
 
 
 def _key(p):
-    digest = hashlib.sha256((p['mailbox']+'|'+p['brand']+'|'+p['domain']).encode()).hexdigest()
-    return PREFIX + digest
+    # Mailbox-qualified key matches PG17 RESTRICTIVE RLS (`rls_meta_key_allowed()` checks split_part(k, ':', 2)).
+    mb = str(p['mailbox']).strip().lower()
+    digest = hashlib.sha256((mb + '|' + p['brand'] + '|' + p['domain']).encode()).hexdigest()
+    return f"{PREFIX}{mb}:{digest}"
 
 
 def _token(key, nonce, exp, secret):
@@ -92,10 +121,11 @@ def propose(store, p, *, now=None, secret=None):
     if not hasattr(store, 'dsn'):
         return None
     now = time.time() if now is None else now
+    mb = str(p['mailbox']).strip().lower()
     key = _key(p)
     nonce, exp = secrets.token_hex(16), int(now + TTL)
     token = _token(key, nonce, exp, secret)
-    record = dict(p, nonce=nonce, exp=exp, token=token, created_at=now)
+    record = dict(p, mailbox=mb, nonce=nonce, exp=exp, token=token, created_at=now)
     store._write('BEGIN')
     try:
         inserted = store._rows('INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO NOTHING RETURNING k',
@@ -109,7 +139,7 @@ def propose(store, p, *, now=None, secret=None):
                 'ops.brand_candidate',
                 brand=p['brand'],
                 domain=p['domain'],
-                mailbox=p['mailbox'],
+                mailbox=mb,
                 sender=p['sender'],
                 vt_total=p['vt']['total'],
                 history_hits=p['history_hits'],
@@ -117,8 +147,10 @@ def propose(store, p, *, now=None, secret=None):
                 as_of=as_of_part,
                 url=f"{base_url.rstrip('/')}/brand/{token}",
             )
-            # Family ownership changes belong to the configured operator, not a child's DM.
-            store.add_alert('ops', text, mailbox=_instance.operator_mailbox())
+            # Persist under the candidate's own mailbox so isolated non-operator workers pass
+            # PG17 RESTRICTIVE RLS on `alerts`; kind='ops' is in matrix_send.OPERATOR_KINDS,
+            # so delivery ALWAYS routes strictly to the configured operator (never a child's DM).
+            store.add_alert('ops', text, mailbox=mb)
         store._write('COMMIT')
         return record if inserted else None
     except BaseException:
@@ -136,6 +168,7 @@ def _verify(cur, token, now, secret):
         if raw is None:
             return None
         version, key, nonce, exp = raw.decode().split('|')
+        # Accepts both mailbox-qualified (`brand-candidate:<mailbox>:<sha256>`) and legacy pre-v2 keys.
         if version != 'brand-v1' or not key.startswith(PREFIX) or now >= int(exp):
             return None
         cur.execute('SELECT v FROM meta WHERE k=%s', (key,))
@@ -168,9 +201,18 @@ def apply(conn, token, action, *, now=None, secret=None):
             if not cur.fetchone():
                 return 'already_used'
             if action == 'approve':
-                value = {k: p[k] for k in ('mailbox', 'brand', 'domain')}
-                value.update(source='human_post', approved_at=now, candidate=p['key'])
-                key = APPROVED + p['mailbox'] + ':' + p['brand'] + ':' + p['domain']
+                mb = str(p['mailbox']).strip().lower()
+                brand = str(p['brand']).strip()
+                dom = str(p['domain']).strip().lower()
+                value = {
+                    'mailbox': mb,
+                    'brand': brand,
+                    'domain': dom,
+                    'source': 'human_post',
+                    'approved_at': now,
+                    'candidate': p['key'],
+                }
+                key = APPROVED + mb + ':' + brand + ':' + dom
                 cur.execute('INSERT INTO meta(k,v) VALUES(%s,%s) ON CONFLICT(k) DO NOTHING',
                             (key, json.dumps(value)))
             return 'approved' if action == 'approve' else 'rejected'

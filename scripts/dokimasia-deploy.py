@@ -915,12 +915,11 @@ def deploy(tag, *, network_compose=None, rename_daemons=False, extractor_tag=Non
                     up({'cards': images['cards']})
                 else:
                     up({u: i for u, i in images.items() if u in targets})
+            if admin_needs_up:
+                up({'admin': built['Id']})
+                wait_for_infra_unit('admin', built['Id'])
         new, polls = observed_record(tag, commit, images, wait=True,
                                      origin='deploy' if existing or baseline else 'migration: verified live deployment')
-        if not network_compose and admin_needs_up:
-            attempted = True
-            up({'admin': built['Id']})
-            wait_for_infra_unit('admin', built['Id'])
         if infra_runtime:
             final_infra = d.observe_infra()
             for u in infra_runtime:

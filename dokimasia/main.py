@@ -306,7 +306,15 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
     try:
         with telemetry.span("parse"):
             msg = features.parse_message(raw)
-            facts = features.sender_facts(msg, cfg.brands.names)
+            _brand_reg_cfg = getattr(cfg.brands, "registry", None)
+            if _brand_reg_cfg is not None:
+                facts = features.sender_facts(
+                    msg,
+                    _brand_reg_cfg.all_match_names,
+                    exact_case_acronyms=_brand_reg_cfg.exact_case_acronyms,
+                )
+            else:
+                facts = features.sender_facts(msg, cfg.brands.names)
             message_id = (msg.get("Message-ID") or "").strip()
             if unified_outbox and (len(msg.get_all('Message-ID', [])) != 1 or not mid_digest(message_id)):
                 message_id = ''  # ambiguous or missing identities cannot get an IMAP write
@@ -549,7 +557,8 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                    if od_status else ())
     recent = store.own_domain_floor_recent(thread_keys) if thread_keys else False
     from . import brand_candidates
-    brand_sets = brand_candidates.approved_sets(store, cfg.brands.domains)
+    brand_base = getattr(cfg.brands, 'registry', None) or cfg.brands.domains
+    brand_sets = brand_candidates.approved_registry(store, brand_base)
     gate_args = dict(sets=brand_sets, authserv=cfg.imap.authserv_id,
                      history_hits=known['heard_from'], relation=relation, mailbox=cfg.imap.mailbox)
     domain = facts['registrable_domain']
@@ -611,11 +620,44 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
     vt_mode = "dry_run" if dry_run else ("enabled" if (vt_api_key_set or vt) else "disabled")
     candidates = brand_candidates.eligible(msg, vt=vt, **gate_args)
     link_hosts_local = list(dict.fromkeys(h for h in (features.safe_url_hostname(l["href"]) for l in all_links) if h))
+    # HTML and plain-text `all_links` supply both exact URL-hash matching (`public_intel_url_exact`)
+    # and host-level matching; QR, OCR, and attachment links supply host-level evidence.
+    link_urls_local = [str(l["href"]) for l in all_links if isinstance(l, dict) and l.get("href")]
+    public_intel_enabled = True
+    try:
+        from . import instance as _instance
+        if _instance.has_explicit_instance():
+            public_intel_enabled = bool(_instance.current_instance().features.public_intel_feeds)
+    except Exception:
+        public_intel_enabled = True
     with telemetry.span("public_intel") as step:
-        pub_intel = public_intel.check_local(
-            store, domain, link_hosts_local + list(qr_hosts) + att_link_hosts_all + ocr_link_hosts,
-        )
-        step.finish("ok", matched=bool(pub_intel.get("disposable_sender") or pub_intel.get("openphish_hosts")))
+        if not public_intel_enabled:
+            pub_intel = {
+                "disposable_sender": False,
+                "disposable_domain": "",
+                "exact_url_matches": [],
+                "openphish_hosts": [],
+                "stale_feeds": [],
+                "url_hash_coverage": "disabled",
+                "unavailable": False,
+                "disabled": True,
+            }
+            step.finish("skipped", matched=False)
+        else:
+            pub_intel = public_intel.check_local(
+                store,
+                domain,
+                link_hosts_local + list(qr_hosts) + att_link_hosts_all + ocr_link_hosts,
+                link_urls=link_urls_local,
+            )
+            step.finish(
+                "ok",
+                matched=bool(
+                    pub_intel.get("disposable_sender")
+                    or pub_intel.get("exact_url_matches")
+                    or pub_intel.get("openphish_hosts")
+                ),
+            )
     from . import tone as tone_mod
     from . import conversation as conv_mod
     from . import campaign_metadata as campaign_mod
@@ -824,8 +866,15 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                              hard=bool(candidate["hard"]))
             return candidate
 
+    tactic_enabled = True
+    try:
+        from . import instance as _instance
+        if _instance.has_explicit_instance():
+            tactic_enabled = bool(_instance.current_instance().features.tactic_memory)
+    except Exception:
+        tactic_enabled = True
     tactic_matches: list[dict] = []
-    if isinstance(store, Store):
+    if tactic_enabled and isinstance(store, Store):
         from . import tactic_memory
         if tactic_memory.should_lookup(facts=facts, signals=sig, personal_score=personal_score,
                                        own_domain=own_domain(cfg), thread_pivot=thread_pivot,
@@ -841,12 +890,19 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
     domain_relation = None
     if (baseline is not None and hasattr(baseline, 'lookup_domain_relation')
             and auth.get('dmarc') == 'pass' and domain):
-        raw_dom_rel = baseline.lookup_domain_relation(cfg.imap.mailbox, domain)
-        domain_relation = baseline_mod.eligible_domain_relation(raw_dom_rel, auth=auth, from_dom=domain)
+        try:
+            raw_dom_rel = baseline.lookup_domain_relation(
+                cfg.imap.mailbox, domain, brand_registry=brand_sets,
+            )
+        except TypeError:
+            raw_dom_rel = baseline.lookup_domain_relation(cfg.imap.mailbox, domain)
+        domain_relation = baseline_mod.eligible_domain_relation(
+            raw_dom_rel, auth=auth, from_dom=domain, brand_registry=brand_sets,
+        )
     link_summary = features.summarize_link_roles(
         ordered_summary_links or all_links,
         from_domain=facts.get("from_domain") or "",
-        ownership_sets=brand_sets if isinstance(brand_sets, dict) else None,
+        ownership_sets=brand_sets,
     )
     with telemetry.span("prompt"):
         prompt = classify.build_prompt(facts, sig["auth"], sig, body, links, attachments,
@@ -1062,10 +1118,15 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         trace.check("shape_relaxation", "suppressed", "new_indicators")
     else:
         trace.check("shape_relaxation", "skipped", "not_applicable")
-    from .brand_domains import flatten as _flatten_brands
-    brand_verified = bool(
-        domain and domain in {d.strip().lower() for d in _flatten_brands(brand_sets) if d}
-    )
+    from .brand_domains import BrandRegistry as _BrandRegistry, flatten as _flatten_brands
+    if isinstance(brand_sets, _BrandRegistry):
+        brand_verified = bool(
+            brand_sets.owners(facts.get('from_domain') or domain, exclusive=True)
+        )
+    else:
+        brand_verified = bool(
+            domain and domain in {d.strip().lower() for d in _flatten_brands(brand_sets) if d}
+        )
     has_any_bill_link = bool(all_links) or ('http://' in (body or '').lower() or 'https://' in (body or '').lower())
     bill_link_history = (
         store.shape_link_history(facts['from_addr'], message_id)
@@ -1490,7 +1551,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         evidence['shape_mark'] = True
     if sig.get('vt_context'):
         evidence['vt_context'] = sig['vt_context']
-    if pub_intel.get('disposable_sender') or pub_intel.get('openphish_hosts'):
+    if pub_intel.get('disposable_sender') or pub_intel.get('exact_url_matches') or pub_intel.get('openphish_hosts'):
         evidence['public_intel'] = pub_intel
     if infra_drift.get('drifted'):
         evidence['infra_drift'] = {

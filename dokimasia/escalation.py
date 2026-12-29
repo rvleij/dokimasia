@@ -250,7 +250,8 @@ def _has_external_payment_link(links, sender_domain: str, link_history=None, *, 
         if not host:
             continue
         td = tenant_domain(host)
-        if td in SHORTENERS:
+        from .brand_domains import BUILTIN_REGISTRY as _BUILTIN_BRANDS
+        if td in SHORTENERS or _BUILTIN_BRANDS.is_shortener_domain(host):
             return True
         if own_td and td == own_td:
             continue
@@ -471,10 +472,11 @@ def routine_newsletter_paid_service(*, signals: dict, verdict,
 
     from urllib.parse import unquote as _url_unquote
     from . import fp_domains
+    from .brand_domains import BUILTIN_REGISTRY as _BUILTIN_BRANDS
     from .signals import unwrapped_destinations
 
     def _is_verified_esp_click_wrapper(norm_href: str, parsed_url, host_l: str, td_l: str) -> bool:
-        if td_l in SHORTENERS or parsed_url.params:
+        if td_l in SHORTENERS or _BUILTIN_BRANDS.is_shortener_domain(host_l) or parsed_url.params:
             return False
         if any(segment in {".", ".."} for segment in parsed_url.path.split("/")):
             return False
@@ -525,7 +527,7 @@ def routine_newsletter_paid_service(*, signals: dict, verdict,
         if parsed.scheme.lower() not in ("http", "https") or not host:
             return False
         td = tenant_domain(host)
-        if not td or td in SHORTENERS:
+        if not td or td in SHORTENERS or _BUILTIN_BRANDS.is_shortener_domain(host):
             return False
         if td != own_td and not _is_verified_esp_click_wrapper(norm_href, parsed, host, td):
             return False

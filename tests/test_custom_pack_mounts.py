@@ -153,9 +153,10 @@ class CustomPackMountsAndResolutionTests(unittest.TestCase):
                 [cp for _, cp in mounts["dokimasia-primary"]],
                 ["/config/brands-custom.toml", "/config/custom/primary-saas.toml"],
             )
+            # Additive default: inline [brands] in second.toml inherits instance custom brand packs.
             self.assertEqual(
                 [cp for _, cp in mounts["dokimasia-second"]],
-                ["/config/custom/second-saas.toml"],
+                ["/config/brands-custom.toml", "/config/custom/second-saas.toml"],
             )
 
             yaml_text, _ = compose_isolation.render_isolated_compose(cfg_dir)
@@ -167,11 +168,28 @@ class CustomPackMountsAndResolutionTests(unittest.TestCase):
             self.assertNotIn(":/config/custom:ro", p_block)
             self.assertIn("second-saas.toml:/config/custom/second-saas.toml:ro", s_block)
             self.assertNotIn("primary-saas.toml", s_block)
-            self.assertNotIn("brands-custom.toml", s_block)
+            self.assertIn("brands-custom.toml:/config/brands-custom.toml:ro", s_block)
 
             overlay = compose_isolation.render_custom_packs_overlay(cfg_dir)
             self.assertIn("brands-custom.toml:/config/brands-custom.toml:ro", overlay)
             self.assertNotIn("primary-saas.toml", overlay)
+
+            # Explicit replace_instance_packs = true excludes the instance custom brand mount.
+            sec_path = cfg_dir / "mailboxes" / "second.toml"
+            sec_path.write_text(
+                sec_path.read_text(encoding="utf-8").replace(
+                    '[brands]\n', '[brands]\nreplace_instance_packs = true\n', 1
+                ),
+                encoding="utf-8",
+            )
+            mounts_rep = service_env.custom_pack_mounts(cfg_dir)
+            self.assertEqual(
+                [cp for _, cp in mounts_rep["dokimasia-second"]],
+                ["/config/custom/second-saas.toml"],
+            )
+            yaml_rep, _ = compose_isolation.render_isolated_compose(cfg_dir)
+            s_block_rep = yaml_rep.split("  dokimasia-second:")[1].split("\nvolumes:\n")[0]
+            self.assertNotIn("brands-custom.toml", s_block_rep)
 
     def test_effective_detection_packs_resolves_relative_and_container_paths(self):
         with tempfile.TemporaryDirectory() as td:

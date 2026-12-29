@@ -782,5 +782,167 @@ class PairedNewsletterPivotSequenceTests(unittest.TestCase):
                 self.assertIn("pivot_unresolved", c_p["blocked_reasons"])
 
 
+class DirectSelfLinkDuplicateLabelTests(unittest.TestCase):
+    """Direct self-link formatting variants must not trigger hard duplicate_label_conflict,
+    while every adversarial spoofing/redirect/multi-tenant/sensitive-path variant stays hard."""
+
+    @staticmethod
+    def _digest_msg(
+        html: str,
+        *,
+        sender: str = "Creator Digest <digest_abc123@privaterelay.appleid.com>",
+        dkim_d: str = "privaterelay.appleid.com",
+    ):
+        from email.message import EmailMessage
+
+        msg = EmailMessage()
+        msg["From"] = sender
+        msg["To"] = "reader@example.test"
+        msg["Subject"] = "Weekly creator digest"
+        msg["Authentication-Results"] = (
+            f"{AUTH_SERV}; dkim=pass header.d={dkim_d} header.b=AbCdEfGh; dmarc=pass header.from={dkim_d}"
+        )
+        msg.set_content("Weekly creator notes.\n")
+        msg.add_alternative(html, subtype="html")
+        return msg
+
+    def test_benign_direct_self_link_formatting_variants_do_not_conflict(self):
+        cases = {
+            "trailing_period": (
+                '<a href="https://www.creator-news.test/pricing">https://www.creator-news.test/pricing</a> '
+                'or visit <a href="https://www.creator-news.test/pricing">https://www.creator-news.test/pricing.</a>'
+            ),
+            "trailing_comma": (
+                '<a href="https://www.creator-news.test/pricing">https://www.creator-news.test/pricing</a>, '
+                '<a href="https://www.creator-news.test/pricing">https://www.creator-news.test/pricing,</a>'
+            ),
+            "trailing_paren": (
+                '<a href="https://www.creator-news.test/pricing">https://www.creator-news.test/pricing</a> '
+                '(<a href="https://www.creator-news.test/pricing">https://www.creator-news.test/pricing)</a>'
+            ),
+            "optional_www": (
+                '<a href="https://www.creator-news.test/pricing">https://www.creator-news.test/pricing</a> '
+                '<a href="https://www.creator-news.test/pricing">https://creator-news.test/pricing</a>'
+            ),
+            "bare_root_non_sensitive_path": (
+                '<a href="https://www.creator-news.test/pricing">https://www.creator-news.test/pricing</a> '
+                '<a href="https://www.creator-news.test/pricing">www.creator-news.test</a>'
+            ),
+            "non_url_first_anchor_then_trailing_period": (
+                '<a href="https://www.creator-news.test/pricing">Subscribe</a> '
+                '<a href="https://www.creator-news.test/pricing">https://www.creator-news.test/pricing.</a> '
+                '<a href="https://www.creator-news.test/pricing">https://creator-news.test/pricing</a>'
+            ),
+            "benign_utm_query_vs_clean_label": (
+                '<a href="https://www.creator-news.test/pricing?utm_source=digest">https://www.creator-news.test/pricing?utm_source=digest</a> '
+                '<a href="https://www.creator-news.test/pricing?utm_source=digest">https://www.creator-news.test/pricing</a>'
+            ),
+        }
+        for name, body in cases.items():
+            with self.subTest(case=name):
+                msg = self._digest_msg(f"<html><body><p>{body}</p></body></html>")
+                occ = features.extract_link_occurrences(msg)
+                self.assertEqual(occ["duplicate_conflicts"], [])
+                sig = signals.rule_signals(msg, authserv=AUTH_SERV)
+                self.assertNotIn("link_text_mismatch", sig["signal_codes"])
+                self.assertFalse(sig["hard"])
+
+    def test_adversarial_direct_link_conflicts_stay_hard_suspicious(self):
+        cases = {
+            "sensitive_path_hidden_under_bare_host": (
+                '<a href="https://creator-news.test/login-reset">https://creator-news.test/login-reset</a> '
+                '<a href="https://creator-news.test/login-reset">https://creator-news.test</a>'
+            ),
+            "sensitive_query_hidden_under_bare_host": (
+                '<a href="https://creator-news.test/step?action=password">https://creator-news.test/step?action=password</a> '
+                '<a href="https://creator-news.test/step?action=password">https://creator-news.test</a>'
+            ),
+            "multi_tenant_host_conflict": (
+                '<a href="https://docs.google.com/forms/d/1">https://docs.google.com/forms/d/1</a> '
+                '<a href="https://docs.google.com/forms/d/1">https://docs.google.com</a>'
+            ),
+            "differing_non_root_paths": (
+                '<a href="https://creator-news.test/pricing">https://creator-news.test/pricing</a> '
+                '<a href="https://creator-news.test/pricing">https://creator-news.test/billing</a>'
+            ),
+            "foreign_domain_with_trailing_period": (
+                '<a href="https://creator-news.test/pricing">https://creator-news.test/pricing</a> '
+                '<a href="https://creator-news.test/pricing">https://evil-bank.test/pricing.</a>'
+            ),
+            "open_redirect_query_on_direct_host": (
+                '<a href="https://creator-news.test/go?next=//evil.test/login">https://creator-news.test/go?next=//evil.test/login</a> '
+                '<a href="https://creator-news.test/go?next=//evil.test/login">https://creator-news.test</a>'
+            ),
+            "bare_root_sensitive_query_stripped": (
+                '<a href="https://creator-news.test/?action=password">https://creator-news.test/?action=password</a> '
+                '<a href="https://creator-news.test/?action=password">https://creator-news.test</a>'
+            ),
+            "same_path_sensitive_query_stripped": (
+                '<a href="https://creator-news.test/step?action=password">https://creator-news.test/step?action=password</a> '
+                '<a href="https://creator-news.test/step?action=password">https://creator-news.test/step</a>'
+            ),
+            "contradictory_non_empty_queries": (
+                '<a href="https://creator-news.test/step?action=password">https://creator-news.test/step?action=password</a> '
+                '<a href="https://creator-news.test/step?action=password">https://creator-news.test/step?view=pricing</a>'
+            ),
+            "hyphenated_sensitive_path_hidden_under_bare_host": (
+                '<a href="https://creator-news.test/user-login">https://creator-news.test/user-login</a> '
+                '<a href="https://creator-news.test/user-login">https://creator-news.test</a>'
+            ),
+            "url_shortener_bare_host": (
+                '<a href="https://bit.ly/3xPhish">https://bit.ly/3xPhish</a> '
+                '<a href="https://bit.ly/3xPhish">https://bit.ly</a>'
+            ),
+            "click_tracker_bare_host": (
+                '<a href="https://url1234.sendgrid.net/ls/click?upn=opaque">https://url1234.sendgrid.net/ls/click?upn=opaque</a> '
+                '<a href="https://url1234.sendgrid.net/ls/click?upn=opaque">https://url1234.sendgrid.net</a>'
+            ),
+        }
+        for name, body in cases.items():
+            with self.subTest(case=name):
+                msg = self._digest_msg(f"<html><body><p>{body}</p></body></html>")
+                occ = features.extract_link_occurrences(msg)
+                self.assertTrue(occ["duplicate_conflicts"])
+                sig = signals.rule_signals(msg, authserv=AUTH_SERV)
+                self.assertEqual(sig["floor"], "suspicious")
+                self.assertTrue(sig["hard"])
+                self.assertIn("link_text_mismatch", sig["signal_codes"])
+                self.assertIn("duplicate_label_conflict", sig.get("link_mismatch_reasons") or ())
+
+    def test_paired_apple_relay_digest_sequence_benign_vs_spoofed_pivot(self):
+        benign_html = (
+            '<html><body><p>Read more at '
+            '<a href="https://www.creator-news.test/pricing">https://www.creator-news.test/pricing</a> '
+            'and join at <a href="https://www.creator-news.test/pricing">https://www.creator-news.test/pricing.</a>'
+            "</p></body></html>"
+        )
+        pivot_html = (
+            '<html><body><p>Read more at '
+            '<a href="https://www.creator-news.test/pricing">https://www.creator-news.test/pricing</a> '
+            'and verify at <a href="https://www.creator-news.test/pricing">https://spoofed-bank.test/login.</a>'
+            "</p></body></html>"
+        )
+        for history_hits in (0, 5):
+            with self.subTest(history_hits=history_hits):
+                sig_benign = signals.rule_signals(
+                    self._digest_msg(benign_html),
+                    history_hits=history_hits,
+                    authserv=AUTH_SERV,
+                )
+                self.assertEqual(sig_benign["floor"], "safe")
+                self.assertFalse(sig_benign["hard"])
+                self.assertNotIn("link_text_mismatch", sig_benign["signal_codes"])
+
+                sig_pivot = signals.rule_signals(
+                    self._digest_msg(pivot_html),
+                    history_hits=history_hits,
+                    authserv=AUTH_SERV,
+                )
+                self.assertEqual(sig_pivot["floor"], "suspicious")
+                self.assertTrue(sig_pivot["hard"])
+                self.assertIn("link_text_mismatch", sig_pivot["signal_codes"])
+                self.assertIn("duplicate_label_conflict", sig_pivot.get("link_mismatch_reasons") or ())
+
+
 if __name__ == "__main__":
     unittest.main()

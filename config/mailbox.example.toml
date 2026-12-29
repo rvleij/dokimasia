@@ -132,3 +132,13 @@ review_score = 8.0
 # via smtp.auth= by your own edge (never From: alone).
 # [skip_review]
 # addresses = []
+
+# Optional: per-mailbox inline brand additions (v2026.12.25+: merged ADDITIVELY on top of
+# instance.toml's [brands].packs and [brands].custom_file by default).
+# Configure `packs` and `custom_file` in instance.toml; use `names` and `[brands.domains]` here.
+# Set replace_instance_packs = true only if this mailbox should replace instance packs completely.
+# [brands]
+# replace_instance_packs = false
+# names = ["My Company"]
+# [brands.domains]
+# "My Company" = ["mycompany.example"]

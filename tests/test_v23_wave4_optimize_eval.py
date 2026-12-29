@@ -636,7 +636,13 @@ class Wave4A7OfflineHardQuarantineSkipEvaluationTests(unittest.TestCase):
 
         # 2. Structured fallbacks (without signal_codes) trigger helper, flagged separately from explicit codes
         structured_cases = [
-            {"public_intel": {"openphish_hosts": [{"host": "evil.example", "multi_tenant": False}]}},
+            {
+                "public_intel": {
+                    "exact_url_matches": [
+                        {"feed": "openphish_host", "host": "evil.example", "threat_kind": "phishing"},
+                    ],
+                },
+            },
             {"attachment_active_content": ["macro_vba"]},
             {"hidden_content": {"prompt_injection": True}},
         ]
@@ -654,16 +660,22 @@ class Wave4A7OfflineHardQuarantineSkipEvaluationTests(unittest.TestCase):
             )
             self.assertIn("fallback_only_without_explicit_code", res["blockers"])
 
-        # 3. Text fallbacks: multi-tenant OpenPhish MUST NOT qualify as high_confidence_hard
+        # 3. Bare single-feed OpenPhish hosts (dedicated or shared) MUST NOT qualify as high_confidence_hard
+        self.assertFalse(policy.is_high_confidence_hard({
+            "public_intel": {"openphish_hosts": [{"host": "evil.example", "multi_tenant": False}]},
+        }))
         self.assertFalse(policy.is_high_confidence_hard({
             "hard_hits": ["OpenPhish hit on shared platform host"],
+        }))
+        self.assertTrue(policy.is_high_confidence_hard({
+            "hard_hits": ["bekende phishing-URL (OpenPhish: evil.example)"],
         }))
         self.assertTrue(policy.is_high_confidence_hard({
             "hard_hits": ["VirusTotal: 6 engines flagged host"],
         }))
 
     def test_a7_safety_edge_cases_never_falsely_skip_investigation(self) -> None:
-        base_sig = {"signal_codes": ["openphish_host"], "hard": ["openphish_host"], "floor": "phishing"}
+        base_sig = {"signal_codes": ["public_intel_url_exact"], "hard": ["public_intel_url_exact"], "floor": "phishing"}
         q_dec = policy.Decision(level=3, action="flag_and_move", colour="red")
 
         edge_cases = [

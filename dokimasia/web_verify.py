@@ -1048,9 +1048,8 @@ def verify_iban_on_sender_domain(
     if (
         not reg_dom
         or not rdap.public_registration(reg_dom)
-        or features.is_shared_mailbox_domain(raw_dom)
-        or features.is_shared_mailbox_domain(reg_dom)
-        or features.is_multi_tenant_host(raw_dom)
+        or features.is_shared_or_multi_tenant_host(raw_dom)
+        or features.is_shared_or_multi_tenant_host(reg_dom)
     ):
         return _miss("non_public_domain")
 

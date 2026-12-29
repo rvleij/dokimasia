@@ -32,6 +32,13 @@ FINDINGS = {
     "qr_lookalike_domain": dict(qr_hosts=["postn1.nl"]),
     "ocr_lookalike_domain": dict(attachment_findings={"ocr_link_hosts": ["postn1.nl"]}),
     "weaponized_attachment_active_content": dict(attachment_findings={"active_content": [{"kind": "pdf"}]}),
+    "public_intel_url_exact": dict(
+        public_intel={
+            "exact_url_matches": [
+                {"feed": "openphish_host", "host": "threat.example.org", "threat_kind": "phishing"},
+            ],
+        },
+    ),
     "openphish_host": dict(public_intel={"openphish_hosts": [{"host": "threat.example.org"}]}),
 }
 
@@ -316,9 +323,12 @@ class ProviderReplayTest(unittest.TestCase):
     def test_independent_hard_evidence(self):
         for code in FINDINGS:
             self.assertIn(code, self.rows["control/" + code]["codes"])
-        for code in ("weaponized_attachment_active_content", "openphish_host", "high-model"):
+        for code in ("weaponized_attachment_active_content", "public_intel_url_exact", "high-model"):
             row = self.rows["control/" + code]
             self.assertEqual((row["phase1"], row["final"], row["action"]), (3, 3, "flag_and_move"))
+        # Single-feed bare openphish_host stays Level-1 human review (neither auto-quarantined nor cleared).
+        bare_row = self.rows["control/openphish_host"]
+        self.assertEqual((bare_row["phase1"], bare_row["final"], bare_row["action"]), (1, 1, "flag_only"))
 
     def test_pivot_reasons_and_identical_inputs_with_missing_history(self):
         cases = {c.id: c for c in scenarios()}

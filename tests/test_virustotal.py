@@ -76,9 +76,11 @@ class VTTest(unittest.TestCase):
         for sender, host, count, raises in [
             ('sc-noreply@google.com', 'c.gle', 2, False),
             ('notificaties@huispedia.nl', 'play.google.com', 1, False),
-            ('sc-noreply@google.com', 'c.gle', 80, False),
-            ('sc-noreply@google.com', 'play.google.com', 80, False),
-            ('sc-noreply@google.com', 'g.co', 80, False),
+            # Wave 2 capability split: shared_service_domains (google.com) and shortener_domains
+            # (c.gle, g.co) NEVER grant same_vt_brand suppression on credible VT detections.
+            ('sc-noreply@google.com', 'c.gle', 80, True),
+            ('sc-noreply@google.com', 'play.google.com', 80, True),
+            ('sc-noreply@google.com', 'g.co', 80, True),
             ('alerts@welcome.americanexpress.com', 'go.amex', 80, False),
             ('alerts@welcome.americanexpress.com', 'mail.amex.com', 80, False),
             ('user@gmail.com', 'c.gle', 80, True),

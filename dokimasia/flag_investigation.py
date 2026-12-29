@@ -255,8 +255,22 @@ def _lowering_blockers(*, report: dict, sig: dict, verdict, payment: dict,
                     baseline="established" if established_relation else "insufficient")
         if not established_relation:
             yield 'payment_request_unknown_sender', 'actief verzoek: payment (onbekende afzender)'
-    pi = pub_intel or {}
-    if review_trace.guard("public_intel_match", pi.get('disposable_sender') or pi.get('openphish_hosts')):
+    from . import public_intel as _public_intel
+    pi_cls = _public_intel.classify_public_intel(pub_intel, signal_codes=sig.get("signal_codes"))
+    pi_blocked = False
+    if pi_cls["hard_block"] or pi_cls["unclassified_legacy"]:
+        pi_blocked = True
+    elif pi_cls["has_soft_hit"]:
+        if pi_cls["soft_disposable"]:
+            rel_in_pi, rel_out_pi = _two_way_counts(relation)
+            rel_junk_pi = int((relation or {}).get('in_junk') or 0) if isinstance(relation, dict) else 0
+            if not (rel_in_pi >= 1 and rel_out_pi >= 1 and rel_junk_pi == 0):
+                pi_blocked = True
+        if pi_cls["soft_link_hosts"]:
+            hist_hosts = {str(h).strip().lower().rstrip('.') for h in (link_history or ()) if h}
+            if not all(h in hist_hosts for h in pi_cls["soft_link_hosts"]):
+                pi_blocked = True
+    if review_trace.guard("public_intel_match", pi_blocked):
         yield 'public_intel_match', 'publieke dreigingslijst-treffer'
     auth = sig.get('auth') or {}
     dmarc_failed = auth.get('dmarc') == 'fail'

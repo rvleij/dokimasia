@@ -326,10 +326,31 @@ def _family_mailbox(ctx: dict) -> bool:
     return False
 
 
-@functools.lru_cache(maxsize=1)
-def _carrier_domain_set() -> frozenset[str]:
-    from .brand_domains import CARRIER_DOMAINS
-    return frozenset(d for domains in CARRIER_DOMAINS.values() for d in domains)
+@functools.lru_cache(maxsize=16)
+def _carrier_domains_for_packs(packs: tuple[str, ...], custom_file: str) -> frozenset[str]:
+    from .brand_domains import load_brand_registry
+    return load_brand_registry(packs, custom_file=custom_file).carrier_domains
+
+
+def _carrier_domain_set(ctx: dict | None = None) -> frozenset[str]:
+    from .brand_domains import BUILTIN_REGISTRY, BrandRegistry, resolve_brand_registry
+
+    if isinstance(ctx, dict):
+        reg = ctx.get("brand_registry")
+        if isinstance(reg, BrandRegistry):
+            return reg.carrier_domains
+        bdoms = ctx.get("brand_domains")
+        if bdoms:
+            return resolve_brand_registry(brand_domains=bdoms).carrier_domains
+    try:
+        from . import instance as _instance
+        if _instance.has_explicit_instance():
+            inst = _instance.current_instance()
+            custom = str(inst.resolve_config_path(inst.brands.custom_file)) if inst.brands.custom_file else ""
+            return _carrier_domains_for_packs(tuple(inst.brands.packs), custom)
+    except Exception:
+        pass
+    return BUILTIN_REGISTRY.carrier_domains
 
 
 def rule_intent(ctx: dict) -> tuple[str, str] | None:
@@ -355,11 +376,11 @@ def rule_intent(ctx: dict) -> tuple[str, str] | None:
         if _rule_matches(rule, s, lp, dom, has_attach):
             return rule["intent"], rule["name"]
 
-    # -- 3. domain rules (active packs, then verified parcel carriers) ---------
+    # -- 3. domain rules (active packs, then active-registry parcel carriers) ---
     for rule in bundle["domain"]:
         if _rule_matches(rule, s, lp, dom, has_attach):
             return rule["intent"], rule["name"]
-    if dom and dom in _carrier_domain_set():
+    if dom and dom in _carrier_domain_set(ctx):
         return "order/delivery", "carrier-domain"
 
     # -- 4. the two generic transport hints ------------------------------------

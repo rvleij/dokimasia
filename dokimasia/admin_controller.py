@@ -612,6 +612,21 @@ def _read_private_meta(path: Path) -> dict:
         return {}
 
 
+def _snapshot_controller_image_id(path: Path) -> str:
+    """Read `controller_image_id` from an existing published snapshot envelope (empty on error)."""
+    if path.is_symlink() or not path.is_file():
+        return ""
+    try:
+        if path.stat().st_size > MAX_SNAPSHOT_BYTES:
+            return ""
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    return str(data.get("controller_image_id") or "")[:71]
+
+
 class _RunDockerTransport:
     """Adapter matching `integrity.Docker.json()` for custom/mocked `run_docker` callers."""
 
@@ -1096,15 +1111,22 @@ def run_once(
     # 3b & 3c. Attested operator_integrity snapshots (throttled; deferred while watch.lock is held).
     integrity_verdict: str | None = None
     deploy_watch_ok: bool | None = None
+    ctrl_img_norm = str(ctrl_img or "")[:71]
     if operator_integrity_enabled(inst=inst, environ=env) and not _deployment_locked(env):
         dep_mtime = _deployed_mtime(config_dir=config_dir, environ=env)
 
+        integ_pub_path = pub / "admin-integrity.json"
         integ_meta_path = priv / "admin-integrity-meta.json"
         integ_meta = _read_private_meta(integ_meta_path)
         integ_last = float(integ_meta.get("at") or 0.0)
-        integ_missing = not (pub / "admin-integrity.json").is_file()
+        integ_missing = integ_pub_path.is_symlink() or not integ_pub_path.is_file()
+        integ_ctrl_changed = bool(ctrl_img_norm) and (
+            str(integ_meta.get("controller_image_id") or "") != ctrl_img_norm
+            or (not integ_missing and _snapshot_controller_image_id(integ_pub_path) != ctrl_img_norm)
+        )
         integ_due = (
             integ_missing
+            or integ_ctrl_changed
             or integ_meta.get("deployed_mtime") != dep_mtime
             or ts < integ_last
             or (ts - integ_last) >= INTEGRITY_INTERVAL_S
@@ -1141,16 +1163,27 @@ def run_once(
             )
             _atomic_private_json(
                 integ_meta_path,
-                {"at": round(ts, 3), "deployed_mtime": dep_mtime, "verdict": integrity_verdict},
+                {
+                    "at": round(ts, 3),
+                    "deployed_mtime": dep_mtime,
+                    "controller_image_id": ctrl_img_norm,
+                    "verdict": integrity_verdict,
+                },
             )
 
+        dw_pub_path = pub / "admin-deploy-watch.json"
         dw_meta_path = priv / "admin-deploy-watch-meta.json"
         dw_meta = _read_private_meta(dw_meta_path)
         dw_last = float(dw_meta.get("at") or 0.0)
         dw_interval = _deploy_watch_interval(ts, config_dir=config_dir, environ=env)
-        dw_missing = not (pub / "admin-deploy-watch.json").is_file()
+        dw_missing = dw_pub_path.is_symlink() or not dw_pub_path.is_file()
+        dw_ctrl_changed = bool(ctrl_img_norm) and (
+            str(dw_meta.get("controller_image_id") or "") != ctrl_img_norm
+            or (not dw_missing and _snapshot_controller_image_id(dw_pub_path) != ctrl_img_norm)
+        )
         dw_due = (
             dw_missing
+            or dw_ctrl_changed
             or dw_meta.get("deployed_mtime") != dep_mtime
             or ts < dw_last
             or (ts - dw_last) >= dw_interval
@@ -1204,7 +1237,12 @@ def run_once(
             )
             _atomic_private_json(
                 dw_meta_path,
-                {"at": round(ts, 3), "deployed_mtime": dep_mtime, "ok": deploy_watch_ok},
+                {
+                    "at": round(ts, 3),
+                    "deployed_mtime": dep_mtime,
+                    "controller_image_id": ctrl_img_norm,
+                    "ok": deploy_watch_ok,
+                },
             )
 
     # 4. In authorized apply mode only, run update check / detached executor scheduling.

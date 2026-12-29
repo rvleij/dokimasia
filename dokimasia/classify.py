@@ -1064,16 +1064,44 @@ def build_prompt(facts: dict, auth: dict, signals: dict, body: str, links: list[
             contact += domain_relation_line(domain_relation, lang=lang)
     else:
         contact = relation_block(relation, domain_relation=domain_relation, lang=lang)
-    from .brand_domains import flatten, claimed
+    from .brand_domains import BrandRegistry, flatten, claimed
     from collections.abc import Mapping
     owned = flatten(brand_domains)
-    if isinstance(brand_domains, Mapping):
-        names = claimed(facts.get('display_name', ''), brand_domains)
-        if names:
-            owned = tuple(d for name in names for d in brand_domains[name])
     brand_own = (facts.get("registrable_domain") or "").strip().lower()
+    from_host_l = (facts.get("from_domain") or "").strip().lower()
+    if isinstance(brand_domains, BrandRegistry):
+        names = brand_domains.claimed(facts.get('display_name', ''))
+        if names:
+            claimed_cfs = {n.casefold() for n in names}
+            owned = tuple(
+                d for name in names
+                if (ent := brand_domains.get(name)) is not None
+                for d in ent.protected_domains
+            )
+            owned_set = {d.strip().lower() for d in owned if d}
+            is_verified_brand_dom = bool(
+                (brand_own and brand_own in owned_set)
+                or (
+                    from_host_l
+                    and bool(brand_domains.owners(from_host_l, exclusive=False) & claimed_cfs)
+                )
+            )
+        else:
+            # No display-name brand claimed: only assert exclusive brand domains (never shared
+            # consumer/SaaS domains like ziggo.nl, dropbox.com, or docusign.net).
+            is_verified_brand_dom = bool(
+                from_host_l and bool(brand_domains.owners(from_host_l, exclusive=True))
+            )
+    else:
+        if isinstance(brand_domains, Mapping):
+            names = claimed(facts.get('display_name', ''), brand_domains)
+            if names:
+                owned = tuple(d for name in names for d in brand_domains[name])
+        is_verified_brand_dom = bool(
+            brand_own and brand_own in {d.strip().lower() for d in owned if d}
+        )
     brand_line = ""
-    if brand_own and brand_own in {d.strip().lower() for d in owned if d}:
+    if brand_own and is_verified_brand_dom:
         if active == "en":
             brand_line = (f"Brand domain: {brand_own} is on the verified brand-domains list "
                           "(brand's own domain, not a lookalike)\n")
@@ -1127,7 +1155,7 @@ def build_prompt(facts: dict, auth: dict, signals: dict, body: str, links: list[
             ls = _feat.summarize_link_roles(
                 _summary_src,
                 from_domain=facts.get("from_domain") or "",
-                ownership_sets=brand_domains if isinstance(brand_domains, Mapping) else None,
+                ownership_sets=brand_domains if isinstance(brand_domains, (Mapping, BrandRegistry)) else None,
             )
             link_summary_line = _feat.format_link_summary_line(ls)
     cov_status = str(attachment_coverage_status or signals.get("attachment_coverage_status") or "").strip().lower()

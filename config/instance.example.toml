@@ -74,6 +74,7 @@ push_min_severity = "suspicious"
 rspamd_headers = "auto"
 attachment_extractor = false
 tactic_memory = true
+# Local public threat-intel feeds (OpenPhish exact URL SHA-256 + bare host, 72h TTL; disposable email, 14d TTL).
 public_intel_feeds = true
 rdap_domain_age = true
 virustotal = false
@@ -84,11 +85,11 @@ operator_integrity = false
 # extractor_apparmor = "docker-default"
 
 # ---------------------------------------------------------------------------
-# Brand Domain Packs
+# Brand Domain Packs (v2 schema: exclusive domains, shared services, shorteners, risk tiers)
 # ---------------------------------------------------------------------------
 [brands]
 packs = ["global"]            # Add "nl" or "de" for regional banks/government/telecom: ["global", "nl", "de"]
-# custom_file = "/config/custom/brands-custom.toml"
+# custom_file = "/config/custom/brands-custom.toml"  # Inherited additively by mailboxes unless replace_instance_packs = true
 
 # ---------------------------------------------------------------------------
 # Detection & Relation v2 Taxonomy Packs (optional overrides)

@@ -1,10 +1,318 @@
 {
-  "Amazon": ["amazon.com", "amazon.nl", "amazon.de", "amazon.co.uk", "amazon.fr", "amazon.eu"],
-  "Apple": ["apple.com"],
-  "American Express": ["americanexpress.com", "amex.com", ".amex"],
-  "DHL": ["dhl.com", "dhl.de", "dhl.nl", "dhlparcel.nl", "dhlecommerce.nl"],
-  "DPD": ["dpd.com", "dpd.nl"],
-  "Google": ["google.com", "c.gle", "g.co", "goo.gl"],
-  "Microsoft": ["microsoft.com"],
-  "PayPal": ["paypal.com"]
+  "pack_version": 2,
+  "pack_type": "brands",
+  "name": "global",
+  "description": "Verified global high-value brands protected against impersonation and lookalike domains.",
+  "brands": [
+    {
+      "name": "Adobe",
+      "aliases": [],
+      "tier": "high",
+      "category": "cloud_identity",
+      "match_mode": "case_insensitive",
+      "domains": ["adobe.com"],
+      "shared_service_domains": ["adobesign.com"],
+      "shortener_domains": [],
+      "brand_tlds": []
+    },
+    {
+      "name": "Amazon",
+      "aliases": ["Amazon Web Services"],
+      "tier": "high",
+      "category": "commerce",
+      "match_mode": "case_insensitive",
+      "domains": [
+        "amazon.com",
+        "amazon.nl",
+        "amazon.de",
+        "amazon.co.uk",
+        "amazon.fr",
+        "amazon.eu",
+        "amazon.es",
+        "amazon.it",
+        "amazon.be",
+        "amazon.ca"
+      ],
+      "shared_service_domains": ["amazonaws.com"],
+      "shortener_domains": ["amzn.to"],
+      "brand_tlds": [".amazon"]
+    },
+    {
+      "name": "American Express",
+      "aliases": ["Amex"],
+      "tier": "critical",
+      "category": "finance",
+      "match_mode": "case_insensitive",
+      "domains": ["americanexpress.com", "amex.com"],
+      "shared_service_domains": [],
+      "shortener_domains": [],
+      "brand_tlds": [".amex"]
+    },
+    {
+      "name": "Apple",
+      "aliases": [],
+      "tier": "high",
+      "category": "cloud_identity",
+      "match_mode": "case_insensitive",
+      "domains": ["apple.com"],
+      "shared_service_domains": [],
+      "shortener_domains": [],
+      "brand_tlds": [".apple"]
+    },
+    {
+      "name": "Booking.com",
+      "aliases": [],
+      "tier": "standard",
+      "category": "travel",
+      "match_mode": "case_insensitive",
+      "domains": ["booking.com"],
+      "shared_service_domains": [],
+      "shortener_domains": [],
+      "brand_tlds": []
+    },
+    {
+      "name": "Cloudflare",
+      "aliases": [],
+      "tier": "high",
+      "category": "cloud_identity",
+      "match_mode": "case_insensitive",
+      "domains": ["cloudflare.com"],
+      "shared_service_domains": [],
+      "shortener_domains": [],
+      "brand_tlds": []
+    },
+    {
+      "name": "DHL",
+      "aliases": [],
+      "tier": "high",
+      "category": "carrier",
+      "match_mode": "exact_case_acronym",
+      "domains": [
+        "dhl.com",
+        "dhl.de",
+        "dhl.nl",
+        "dhlparcel.nl",
+        "dhlecommerce.nl",
+        "dhlpaket.de"
+      ],
+      "shared_service_domains": [],
+      "shortener_domains": [],
+      "brand_tlds": []
+    },
+    {
+      "name": "DocuSign",
+      "aliases": [],
+      "tier": "high",
+      "category": "cloud_identity",
+      "match_mode": "case_insensitive",
+      "domains": [],
+      "shared_service_domains": ["docusign.com", "docusign.net"],
+      "shortener_domains": [],
+      "brand_tlds": []
+    },
+    {
+      "name": "DPD",
+      "aliases": [],
+      "tier": "high",
+      "category": "carrier",
+      "match_mode": "exact_case_acronym",
+      "domains": ["dpd.com", "dpd.nl", "dpd.de"],
+      "shared_service_domains": [],
+      "shortener_domains": [],
+      "brand_tlds": []
+    },
+    {
+      "name": "Dropbox",
+      "aliases": [],
+      "tier": "high",
+      "category": "cloud_identity",
+      "match_mode": "case_insensitive",
+      "domains": [],
+      "shared_service_domains": ["dropbox.com"],
+      "shortener_domains": [],
+      "brand_tlds": []
+    },
+    {
+      "name": "eBay",
+      "aliases": [],
+      "tier": "high",
+      "category": "commerce",
+      "match_mode": "case_insensitive",
+      "domains": [
+        "ebay.com",
+        "ebay.de",
+        "ebay.nl",
+        "ebay.at",
+        "ebay.ch",
+        "ebay.co.uk",
+        "ebay.fr",
+        "ebay.it",
+        "ebay.es"
+      ],
+      "shared_service_domains": [],
+      "shortener_domains": [],
+      "brand_tlds": []
+    },
+    {
+      "name": "FedEx",
+      "aliases": [],
+      "tier": "high",
+      "category": "carrier",
+      "match_mode": "case_insensitive",
+      "domains": ["fedex.com"],
+      "shared_service_domains": [],
+      "shortener_domains": [],
+      "brand_tlds": []
+    },
+    {
+      "name": "GitHub",
+      "aliases": [],
+      "tier": "high",
+      "category": "cloud_identity",
+      "match_mode": "case_insensitive",
+      "domains": ["github.com"],
+      "shared_service_domains": [],
+      "shortener_domains": [],
+      "brand_tlds": []
+    },
+    {
+      "name": "Google",
+      "aliases": [],
+      "tier": "high",
+      "category": "cloud_identity",
+      "match_mode": "case_insensitive",
+      "domains": [],
+      "shared_service_domains": [
+        "google.com",
+        "google.nl",
+        "google.de",
+        "google.co.uk"
+      ],
+      "shortener_domains": ["c.gle", "g.co", "goo.gl"],
+      "brand_tlds": [".google"]
+    },
+    {
+      "name": "LinkedIn",
+      "aliases": [],
+      "tier": "high",
+      "category": "social",
+      "match_mode": "case_insensitive",
+      "domains": ["linkedin.com"],
+      "shared_service_domains": [],
+      "shortener_domains": [],
+      "brand_tlds": []
+    },
+    {
+      "name": "Meta",
+      "aliases": ["Facebook", "Instagram", "WhatsApp"],
+      "tier": "high",
+      "category": "social",
+      "match_mode": "case_insensitive",
+      "domains": [
+        "meta.com",
+        "facebook.com",
+        "facebookmail.com",
+        "instagram.com",
+        "whatsapp.com"
+      ],
+      "shared_service_domains": [],
+      "shortener_domains": [],
+      "brand_tlds": []
+    },
+    {
+      "name": "Microsoft",
+      "aliases": [],
+      "tier": "high",
+      "category": "cloud_identity",
+      "match_mode": "case_insensitive",
+      "domains": [],
+      "shared_service_domains": ["microsoft.com"],
+      "shortener_domains": [],
+      "brand_tlds": [".microsoft"]
+    },
+    {
+      "name": "Netflix",
+      "aliases": [],
+      "tier": "standard",
+      "category": "commerce",
+      "match_mode": "case_insensitive",
+      "domains": ["netflix.com"],
+      "shared_service_domains": [],
+      "shortener_domains": [],
+      "brand_tlds": []
+    },
+    {
+      "name": "PayPal",
+      "aliases": [],
+      "tier": "critical",
+      "category": "finance",
+      "match_mode": "case_insensitive",
+      "domains": [
+        "paypal.com",
+        "paypal.nl",
+        "paypal.de",
+        "paypal.co.uk",
+        "paypal.fr",
+        "paypal.eu"
+      ],
+      "shared_service_domains": [],
+      "shortener_domains": [],
+      "brand_tlds": []
+    },
+    {
+      "name": "Revolut",
+      "aliases": [],
+      "tier": "critical",
+      "category": "finance",
+      "match_mode": "case_insensitive",
+      "domains": ["revolut.com"],
+      "shared_service_domains": [],
+      "shortener_domains": [],
+      "brand_tlds": []
+    },
+    {
+      "name": "Spotify",
+      "aliases": [],
+      "tier": "standard",
+      "category": "commerce",
+      "match_mode": "case_insensitive",
+      "domains": ["spotify.com"],
+      "shared_service_domains": [],
+      "shortener_domains": [],
+      "brand_tlds": []
+    },
+    {
+      "name": "Stripe",
+      "aliases": [],
+      "tier": "critical",
+      "category": "finance",
+      "match_mode": "case_insensitive",
+      "domains": [],
+      "shared_service_domains": ["stripe.com"],
+      "shortener_domains": [],
+      "brand_tlds": []
+    },
+    {
+      "name": "UPS",
+      "aliases": [],
+      "tier": "high",
+      "category": "carrier",
+      "match_mode": "exact_case_acronym",
+      "domains": ["ups.com"],
+      "shared_service_domains": [],
+      "shortener_domains": [],
+      "brand_tlds": []
+    },
+    {
+      "name": "Wise",
+      "aliases": ["TransferWise"],
+      "tier": "critical",
+      "category": "finance",
+      "match_mode": "case_insensitive",
+      "domains": ["wise.com", "transferwise.com"],
+      "shared_service_domains": [],
+      "shortener_domains": [],
+      "brand_tlds": []
+    }
+  ]
 }

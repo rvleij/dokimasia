@@ -449,6 +449,106 @@ def _clean_untracked_overlap(target_sha: str, *, cwd: Path = ROOT) -> None:
             raw.unlink()
 
 
+_PROOF_REGCLASS_OBJECTS = (
+    "dokimasia.public_threat_host",
+    "dokimasia.public_threat_url_hash",
+    "dokimasia.public_feed_sync",
+    "dokimasia.public_tactic_memory",
+    "dokimasia.sender_infra",
+    "dokimasia.mailbox_profile",
+    "dokimasia.decision_mail_explanation",
+    "dokimasia.portal_mail_stream",
+    "dokimasia.portal_tactic_memory",
+    "dokimasia.portal_behavior_readiness",
+    "dokimasia.portal_decision_mailclient_state",
+    "dokimasia.portal_payment_anchor_candidate",
+    "dokimasia.portal_payment_anchors",
+    "dokimasia.portal_link_host_candidate",
+    "dokimasia.portal_trusted_link_hosts",
+    "dokimasia.portal_sister_domain_candidate",
+    "dokimasia.portal_trusted_sister_domains",
+)
+
+_PROOF_PG_SQL = (
+    "BEGIN READ ONLY; "
+    "SET LOCAL statement_timeout=10000; "
+    "SELECT json_build_object("
+    "'migrations', COALESCE(("
+    "SELECT json_agg(json_build_array(version, left(commit, 10)) ORDER BY version) "
+    "FROM dokimasia.schema_migration"
+    "), '[]'::json), "
+    "'regclass', json_build_object("
+    + ", ".join(f"'{obj}', to_regclass('{obj}')::text" for obj in _PROOF_REGCLASS_OBJECTS)
+    + "), "
+    "'counts', json_build_object("
+    "'public_threat_host_active', COALESCE(("
+    "SELECT json_agg(json_build_array(feed, cnt) ORDER BY feed) "
+    "FROM (SELECT feed, count(*)::int AS cnt FROM dokimasia.public_threat_host WHERE active GROUP BY feed) s"
+    "), '[]'::json), "
+    "'public_threat_url_hash_active', COALESCE(("
+    "SELECT json_agg(json_build_array(feed, cnt) ORDER BY feed) "
+    "FROM (SELECT feed, count(*)::int AS cnt FROM dokimasia.public_threat_url_hash WHERE active GROUP BY feed) s"
+    "), '[]'::json), "
+    "'public_feed_sync', COALESCE(("
+    "SELECT json_agg(json_build_array(feed, item_count, status) ORDER BY feed) "
+    "FROM dokimasia.public_feed_sync"
+    "), '[]'::json), "
+    "'public_tactic_memory_active', COALESCE(("
+    "SELECT json_agg(json_build_array(cnt)) "
+    "FROM (SELECT count(*)::int AS cnt FROM dokimasia.public_tactic_memory WHERE active) s"
+    "), '[]'::json), "
+    "'sender_infra', COALESCE(("
+    "SELECT json_agg(json_build_array(cnt, total_n)) "
+    "FROM (SELECT count(*)::int AS cnt, coalesce(sum(n), 0)::bigint AS total_n FROM dokimasia.sender_infra) s"
+    "), '[]'::json), "
+    "'mailbox_profile', COALESCE(("
+    "SELECT json_agg(json_build_array(mailbox, total_mails, coalesce(cold_rate::float, -1)) ORDER BY mailbox) "
+    "FROM dokimasia.mailbox_profile"
+    "), '[]'::json), "
+    "'portal_mail_stream_verdicts', COALESCE(("
+    "SELECT json_agg(json_build_array(verdict, cnt) ORDER BY verdict) "
+    "FROM (SELECT verdict, count(*)::int AS cnt FROM dokimasia.portal_mail_stream GROUP BY verdict) s"
+    "), '[]'::json)"
+    ")"
+    ")::text; "
+    "ROLLBACK;"
+)
+
+
+def _proof_ops_instance() -> dict:
+    """Read redacted InstanceConfig summary inside dokimasia-ops (zero DB credentials)."""
+    ops_code = """
+import json
+from dokimasia import instance
+out = {'explicit_instance': instance.has_explicit_instance()}
+if out['explicit_instance']:
+    inst = instance.current_instance()
+    out['instance_summary'] = {
+        'language': inst.instance.language,
+        'timezone': inst.instance.timezone,
+        'auth_mode': inst.portal.auth_mode,
+        'notify_backend': inst.notifications.backend,
+        'mailboxes': list(inst.mailbox_labels),
+    }
+print(json.dumps(out))
+"""
+    raw = _run(["docker", "exec", "dokimasia-ops", "python3", "-c", ops_code], capture=True).stdout
+    return json.loads(raw)
+
+
+def _proof_pg_summary() -> dict:
+    """Read migration ledger, regclass presence, and aggregate counts via operator-side read-only psql."""
+    raw = _run(
+        [
+            "docker", "exec", "dokimasia-postgres", "psql",
+            "-X", "-U", "dokimasia", "-d", "dokimasia",
+            "-v", "ON_ERROR_STOP=1", "-Atqc", _PROOF_PG_SQL,
+        ],
+        capture=True,
+    ).stdout.strip()
+    return json.loads(raw)
+
+
 def cmd_proof(*, cwd: Path = ROOT) -> int:
     sha = _git_sha("main", cwd=cwd)
     deployed = json.loads(DEPLOYED_JSON.read_text())
@@ -496,50 +596,8 @@ def cmd_proof(*, cwd: Path = ROOT) -> int:
     )
     highest_sql = sql_files[-1] if sql_files else ""
 
-    pg_code = """
-import json, psycopg2
-from dokimasia import baseline, instance
-conn = psycopg2.connect(baseline.resolve_dsn())
-out = {'explicit_instance': instance.has_explicit_instance()}
-if out['explicit_instance']:
-    inst = instance.current_instance()
-    out['instance_summary'] = {
-        'language': inst.instance.language,
-        'timezone': inst.instance.timezone,
-        'auth_mode': inst.portal.auth_mode,
-        'notify_backend': inst.notifications.backend,
-        'mailboxes': list(inst.mailbox_labels),
-    }
-with conn.cursor() as cur:
-    cur.execute("SELECT version, left(commit,10) FROM dokimasia.schema_migration ORDER BY version")
-    out['migrations'] = cur.fetchall()
-    objs = ['dokimasia.public_threat_host','dokimasia.public_feed_sync','dokimasia.public_tactic_memory',
-            'dokimasia.sender_infra','dokimasia.mailbox_profile','dokimasia.decision_mail_explanation',
-            'dokimasia.portal_mail_stream','dokimasia.portal_tactic_memory',
-            'dokimasia.portal_behavior_readiness','dokimasia.portal_decision_mailclient_state',
-            'dokimasia.portal_payment_anchor_candidate','dokimasia.portal_payment_anchors',
-            'dokimasia.portal_link_host_candidate','dokimasia.portal_trusted_link_hosts',
-            'dokimasia.portal_sister_domain_candidate','dokimasia.portal_trusted_sister_domains']
-    out['regclass'] = {}
-    for o in objs:
-        cur.execute("SELECT to_regclass(%s)::text", (o,))
-        out['regclass'][o] = cur.fetchone()[0]
-    counts = {}
-    for label, q in [
-        ('public_threat_host_active', 'SELECT feed, count(*)::int FROM dokimasia.public_threat_host WHERE active GROUP BY feed ORDER BY feed'),
-        ('public_feed_sync', 'SELECT feed, item_count, status FROM dokimasia.public_feed_sync ORDER BY feed'),
-        ('public_tactic_memory_active', 'SELECT count(*)::int FROM dokimasia.public_tactic_memory WHERE active'),
-        ('sender_infra', 'SELECT count(*)::int, coalesce(sum(n),0)::int FROM dokimasia.sender_infra'),
-        ('mailbox_profile', 'SELECT mailbox, total_mails, coalesce(cold_rate::float, -1) FROM dokimasia.mailbox_profile ORDER BY mailbox'),
-        ('portal_mail_stream_verdicts', 'SELECT verdict, count(*)::int FROM dokimasia.portal_mail_stream GROUP BY verdict ORDER BY verdict'),
-    ]:
-        cur.execute(q)
-        counts[label] = cur.fetchall()
-    out['counts'] = counts
-conn.close()
-print(json.dumps(out))
-"""
-    pg = json.loads(_run(["docker", "exec", "dokimasia-ops", "python3", "-c", pg_code], capture=True).stdout)
+    ops_info = _proof_ops_instance()
+    pg = _proof_pg_summary()
 
     print("\n## Close-Out Proof")
     print(f"- **Commit (`main`)**: `{sha}`")
@@ -547,7 +605,7 @@ print(json.dumps(out))
     print(f"- **Revision label == full SHA**: `{rev_lbl}` (`{'MATCH' if rev_lbl == sha else 'MISMATCH'}`)")
     print(f"- **Manifest label == clean `git archive main`**: `{msha_lbl}` (`{'MATCH' if msha_lbl == arch_msha else 'MISMATCH'}`)")
     print(f"- **`deployed.json`**: commit=`{deployed.get('commit')}` tag=`{deployed.get('tag')}` prev=`{deployed.get('previous_image_id')}` instance_config=`{str(deployed.get('instance_config') or '')[:12]}`")
-    print(f"- **`InstanceConfig` in `ops`**: explicit=`{pg.get('explicit_instance')}` summary=`{pg.get('instance_summary')}`")
+    print(f"- **`InstanceConfig` in `ops`**: explicit=`{ops_info.get('explicit_instance')}` summary=`{ops_info.get('instance_summary')}`")
     print(f"- **`verify`**: exit=`{ver.returncode}` output=`{ver.stdout.strip()}`")
     print(f"- **`integrity check`**: verdict=`{integ.get('verdict')}` units=`{units}`")
     print("- **`*-pg.toml` modes**: " + "; ".join(f"{u}: `{m}`" for u, m in toml_modes.items()))

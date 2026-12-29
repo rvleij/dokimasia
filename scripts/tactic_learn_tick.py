@@ -378,7 +378,20 @@ def learn_once(conn, *, key: str | None = None, limit: int = MAX_PER_TICK,
             "skipped": skipped, "errors": errors}
 
 
+def _tactic_memory_enabled() -> bool:
+    try:
+        from dokimasia import instance as _instance
+        if _instance.has_explicit_instance():
+            return bool(_instance.current_instance().features.tactic_memory)
+    except Exception:
+        pass
+    return True
+
+
 def main() -> int:
+    if not _tactic_memory_enabled():
+        print(json.dumps({"status": "disabled", "learned": 0}, sort_keys=True), flush=True)
+        return 0
     dsn = baseline.resolve_dsn()
     if not dsn:
         print(json.dumps({"status": "no_dsn", "learned": 0}), flush=True)

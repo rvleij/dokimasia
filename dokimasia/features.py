@@ -33,10 +33,13 @@ SHARED_SENDER_DOMAINS = frozenset({
     "sendgrid.net", "amazonses.com", "mailchimp.com", "mandrillapp.com",
     "mailgun.org", "postmarkapp.com", "sparkpostmail.com",
     "exactonline.nl", "mollie.com", "stripe.com",
-    "google.com", "microsoft.com", "mail.microsoft", "outlook.com", "icloud.com",
+    "google.com", "google.nl", "google.de", "google.co.uk",
+    "microsoft.com", "mail.microsoft", "outlook.com", "icloud.com",
     "onmicrosoft.com", "onmicrosoft.de", "appspotmail.com",
     "shopifyemail.com", "hubspotemail.net", "zendesk.com", "freshdesk.com",
-    "intercom-mail.com", "typeform.com", "docusign.net",
+    "intercom-mail.com", "typeform.com",
+    "docusign.net", "docusign.com", "adobesign.com", "dropbox.com", "amazonaws.com",
+    "amzn.to", "c.gle", "g.co", "goo.gl",
 })
 
 # Multi-tenant consumer / paid consumer mailbox providers not already in FREEMAIL
@@ -79,6 +82,7 @@ MULTI_TENANT_SUFFIXES = (
     "workers.dev", "github.io", "canva.site", "blogspot.com", "wordpress.com",
     "weebly.com", "wixsite.com", "azurewebsites.net", "surge.sh", "r2.dev",
     "appspot.com", "herokuapp.com", "onrender.com", "fly.dev",
+    "blob.core.windows.net",
     "onmicrosoft.com", "onmicrosoft.de",
 )
 
@@ -88,7 +92,7 @@ def is_multi_tenant_host(host: str) -> bool:
     return any(h == s or h.endswith("." + s) for s in MULTI_TENANT_SUFFIXES)
 
 
-def is_shared_sender_domain(dom: str) -> bool:
+def is_shared_sender_domain(dom: str, *, brand_registry=None) -> bool:
     """True when `dom` (or its registrable domain) is a freemail or multi-tenant shared domain."""
     from .public_suffix import registrable_domain as psl_domain
     clean = (dom or "").strip().lower().rstrip(".")
@@ -98,16 +102,25 @@ def is_shared_sender_domain(dom: str) -> bool:
     td = psl_domain(clean)
     if td:
         candidates.add(td)
-    blocked = FREEMAIL | SHARED_SENDER_DOMAINS
-    return any(c in blocked for c in candidates if c)
+    blocked = FREEMAIL | SHARED_SENDER_DOMAINS | SHORTENERS
+    if any(c in blocked for c in candidates if c):
+        return True
+    if brand_registry is not None:
+        is_shared_fn = getattr(brand_registry, "is_shared_service_domain", None)
+        is_short_fn = getattr(brand_registry, "is_shortener_domain", None)
+        if callable(is_shared_fn) and any(is_shared_fn(c) for c in candidates if c):
+            return True
+        if callable(is_short_fn) and any(is_short_fn(c) for c in candidates if c):
+            return True
+    return False
 
 
-def is_shared_mailbox_domain(dom: str) -> bool:
+def is_shared_mailbox_domain(dom: str, *, brand_registry=None) -> bool:
     """True when `dom` is a shared/freemail/multi-tenant consumer mailbox provider domain.
 
     Custom organizational domains (e.g. Google Workspace on a private domain) return False.
     """
-    if is_shared_sender_domain(dom):
+    if is_shared_sender_domain(dom, brand_registry=brand_registry):
         return True
     from .public_suffix import registrable_domain as psl_domain
     clean = (dom or "").strip().lower().rstrip(".")
@@ -152,6 +165,141 @@ def dual_use_sender_context(from_addr: str) -> dict | None:
 
 SHORTENERS = {"bit.ly", "tinyurl.com", "t.co", "goo.gl", "ow.ly", "is.gd", "cutt.ly",
               "rb.gy", "shorturl.at"}
+
+# Built-in brand-owned redirectors (separate from open public SHORTENERS for plain-link
+# first-party exceptions, but always classified as shared/non-tenant platforms).
+BRAND_SHORTENERS = frozenset({"amzn.to", "c.gle", "g.co", "goo.gl"})
+
+# Shared root/platform hosts that host content for many unrelated tenants: platform domain age
+# can never prove tenant age or ownership, and bare-host threat feeds must never hard-ban them.
+SHARED_PLATFORM_EXACT_HOSTS = frozenset({
+    "google.com", "www.google.com", "docs.google.com", "sites.google.com", "drive.google.com",
+    "forms.gle", "storage.googleapis.com", "firebasestorage.googleapis.com",
+    "mail.google.com", "accounts.google.com",
+    "microsoft.com", "www.microsoft.com", "forms.office.com", "onedrive.live.com",
+    "login.microsoftonline.com", "sharepoint.com", "blob.core.windows.net",
+    "onmicrosoft.com", "onmicrosoft.de", "appspotmail.com",
+    "github.com", "gist.github.com", "raw.githubusercontent.com",
+    "icloud.com", "dropbox.com", "www.dropbox.com",
+    "canva.com", "www.canva.com", "linktr.ee",
+    "bit.ly", "t.co", "tinyurl.com", "goo.gl", "amzn.to", "c.gle", "g.co",
+    "amazonaws.com", "s3.amazonaws.com", "cloudflare.com",
+    "pages.dev", "vercel.app", "netlify.app", "web.app", "firebaseapp.com",
+    "workers.dev", "github.io", "canva.site", "blogspot.com", "wordpress.com",
+    "weebly.com", "wixsite.com", "azurewebsites.net", "surge.sh", "r2.dev",
+})
+
+# Additional major brand roots excluded from bare-host threat feeds (never banned as bare hosts,
+# while remaining eligible for exact URL-hash matching and exclusive brand ownership).
+BARE_HOST_FEED_EXTRA_EXCLUDED = frozenset({
+    "apple.com", "www.apple.com", "paypal.com", "www.paypal.com",
+})
+
+
+def _builtin_saas_abuse_hosts() -> frozenset[str]:
+    """Return built-in `saas_abuse_global.json` hosts (single source shared with `ABUSED_SAAS_DOMAINS`)."""
+    return ABUSED_SAAS_DOMAINS
+
+
+def classify_shared_host(host: str, *, brand_registry=None) -> dict:
+    """Unified shared/multi-tenant/abused-SaaS/shortener host classifier.
+
+    Consumed across public threat-intel feed ingestion, local lookup, RDAP, passive intel,
+    Investigator aged-domain proofs, and canonical website verification so platform age or
+    shared hosting can never masquerade as dedicated tenant ownership.
+    """
+    from .public_suffix import registrable_domain as psl_domain
+
+    h = (host or "").strip().lower().rstrip(".")
+    empty = {
+        "host": h,
+        "is_shared": False,
+        "is_multi_tenant_suffix": False,
+        "is_shared_root": False,
+        "is_abused_saas": False,
+        "is_shortener": False,
+        "is_shared_mail": False,
+        "reason": "",
+    }
+    if not h:
+        return empty
+    h_bare = h.removeprefix("www.") if h.startswith("www.") and h.count(".") >= 2 else h
+    reg = registrable_domain(h)
+    td = psl_domain(h)
+    candidates = {c for c in (h, h_bare, reg, td) if c}
+
+    is_mt_suffix = is_multi_tenant_host(h)
+    saas_hosts = _builtin_saas_abuse_hosts()
+    is_abused_saas = any(h == s or h.endswith("." + s) for s in saas_hosts)
+    all_shorteners = SHORTENERS | BRAND_SHORTENERS
+    is_shortener = any(c in all_shorteners for c in candidates)
+    if not is_shortener and brand_registry is not None:
+        is_sh_fn = getattr(brand_registry, "is_shortener_domain", None)
+        if callable(is_sh_fn) and any(is_sh_fn(c) for c in candidates):
+            is_shortener = True
+    is_shared_root = (h in SHARED_PLATFORM_EXACT_HOSTS) or (h_bare in SHARED_PLATFORM_EXACT_HOSTS)
+    mail_blocked = FREEMAIL | SHARED_MAILBOX_DOMAINS | SHARED_SENDER_DOMAINS
+    is_shared_mail = any(c in mail_blocked for c in candidates)
+    if not is_shared_mail and brand_registry is not None:
+        is_ss_fn = getattr(brand_registry, "is_shared_service_domain", None)
+        if callable(is_ss_fn) and any(is_ss_fn(c) for c in candidates):
+            is_shared_mail = True
+
+    reason = ""
+    if is_mt_suffix:
+        reason = "multi_tenant_suffix"
+    elif is_shortener:
+        reason = "shortener"
+    elif is_abused_saas:
+        reason = "abused_saas"
+    elif is_shared_root:
+        reason = "shared_root"
+    elif is_shared_mail:
+        reason = "shared_mail"
+
+    return {
+        "host": h,
+        "is_shared": bool(is_mt_suffix or is_abused_saas or is_shortener or is_shared_root or is_shared_mail),
+        "is_multi_tenant_suffix": is_mt_suffix,
+        "is_shared_root": is_shared_root,
+        "is_abused_saas": is_abused_saas,
+        "is_shortener": is_shortener,
+        "is_shared_mail": is_shared_mail,
+        "reason": reason,
+    }
+
+
+def is_shared_or_multi_tenant_host(host: str, *, brand_registry=None) -> bool:
+    """True when `host` is a shared platform, multi-tenant host, abused SaaS host, shortener, or freemail."""
+    return bool(classify_shared_host(host, brand_registry=brand_registry)["is_shared"])
+
+
+def is_bare_host_feed_excluded(host: str) -> bool:
+    """True when `host` must NEVER enter bare-host threat feeds (`public_threat_host`).
+
+    Excludes shared roots, shorteners, freemail/shared mail roots, exact abused-SaaS roots,
+    and major brand roots while STILL permitting exact tenant subdomains (e.g. `evil.pages.dev`,
+    `phish.notion.site`) to be tracked at host level as soft `multi_tenant=True` entries.
+    Exact URLs on ALL hosts (including excluded roots and IPs) are tracked in `public_threat_url_hash`.
+    """
+    h = (host or "").strip().lower().rstrip(".")
+    if not h:
+        return True
+    h_bare = h.removeprefix("www.") if h.startswith("www.") and h.count(".") >= 2 else h
+    saas_hosts = _builtin_saas_abuse_hosts()
+    exact_excluded = (
+        SHARED_PLATFORM_EXACT_HOSTS
+        | BARE_HOST_FEED_EXTRA_EXCLUDED
+        | SHORTENERS
+        | BRAND_SHORTENERS
+        | FREEMAIL
+        | SHARED_MAILBOX_DOMAINS
+        | SHARED_SENDER_DOMAINS
+        | set(MULTI_TENANT_SUFFIXES)
+        | saas_hosts
+    )
+    return h in exact_excluded or h_bare in exact_excluded
+
 
 _FALLBACK_ABUSED_SAAS_DOMAINS: frozenset[str] = frozenset({
     "sharepoint.com",
@@ -1384,31 +1532,140 @@ def detect_display_script_obfuscation(display_name: str) -> dict:
     }
 
 
-def mentions_brand(text: str, brand_names: tuple[str, ...]) -> bool:
+_SHORT_ACRONYM_CONTEXT_CUES: frozenset[str] = frozenset({
+    "bank", "banking", "card", "cards", "creditcard", "kreditkarte",
+    "klantenservice", "kundenservice", "service", "support", "helpdesk",
+    "security", "beveiliging", "sicherheit", "verify", "verificatie", "verifizierung",
+    "account", "konto", "login", "inloggen", "anmelden", "portal", "online",
+    "pakket", "paket", "parcel", "delivery", "bezorging", "lieferung", "shipment", "zending", "sendung",
+    "overheid", "studiefinanciering", "reizen", "reisen", "travel",
+    "pay", "payment", "betaling", "zahlung", "billing", "factuur", "rechnung", "invoice",
+    "alert", "melding", "warnung", "update", "confirm", "bevestiging", "bestatigung",
+    "ecommerce", "express", "group", "direct", "diba", "nl", "de",
+})
+
+_BRAND_RAW_SPAN_RE = re.compile(
+    r"(?:[^\W_]|[\u200b-\u200f\ufeff\u2060\u202a-\u202e\u2066-\u2069\u00ad])+",
+    re.UNICODE,
+)
+_HONORIFIC_DOT_SPACE_RE = re.compile(r"^\.\s+")
+
+
+def _raw_tokens_for_brand_match(text: str) -> list[tuple[str, str, bool, bool, str]]:
+    """Return `(folded_word, raw_token, had_zero_width, had_homoglyph, trailing_chars)` tuples."""
+    raw_in = str(text or "")
+    zw_stripped_segments: list[tuple[str, str, bool, bool, str]] = []
+    # Match word-like spans allowing internal zero-width/soft-hyphen chars so `I\u200bNG` stays one token.
+    for m in _BRAND_RAW_SPAN_RE.finditer(raw_in):
+        seg = m.group(0)
+        had_zw = bool(_ZERO_WIDTH_RE.search(seg) or "\u00ad" in seg)
+        clean = _ZERO_WIDTH_RE.sub("", seg).replace("\u00ad", "")
+        if not clean:
+            continue
+        nfkc = unicodedata.normalize("NFKC", clean)
+        translated = nfkc.translate(_HOMOGLYPH_FOLD_MAP)
+        had_homoglyph = translated != nfkc
+        folded_text = unicodedata.normalize("NFKD", translated.casefold())
+        trailing = raw_in[m.end():m.end() + 4]
+        for w in _WORD_RE.findall(folded_text):
+            zw_stripped_segments.append((w, nfkc, had_zw, had_homoglyph, trailing))
+    return zw_stripped_segments
+
+
+def _is_short_alpha_acronym_brand(brand: str, want_words: list[str]) -> bool:
+    raw = str(brand or "").strip()
+    return bool(
+        len(want_words) == 1
+        and 1 <= len(want_words[0]) <= 3
+        and raw.isalpha()
+        and raw.isupper()
+    )
+
+
+def _acronym_occurrence_matches(
+    tokens: list[tuple[str, str, bool, bool, str]],
+    idx: int,
+    *,
+    brand_raw: str,
+) -> bool:
+    """Validate one matched short all-caps acronym occurrence against raw casing & local context."""
+    _folded_w, raw_tok, had_zw, had_homoglyph, trailing = tokens[idx]
+    # 1. Script/zero-width obfuscation always counts as an adversarial brand match.
+    if had_zw or had_homoglyph:
+        return True
+    alpha_chars = [ch for ch in raw_tok if ch.isalpha()]
+    if not alpha_chars:
+        return False
+    # 2. Exact all-caps (e.g. "ING", "ING.", "ICS-card verify", "DUO", "TUI") always matches.
+    if all(ch.isupper() for ch in alpha_chars):
+        return True
+    # 3. Mixed/sponge-case obfuscation (uppercase letter after first char, e.g. "iNg", "iNg Bank").
+    if any(ch.isupper() for ch in alpha_chars[1:]):
+        return True
+    # 4. General title-case/lowercase honorific abbreviation `<tok>. <Name>` (dot followed by
+    #    whitespace and a non-cue token, e.g. "Ing. Jan de Vries — Factuur 2026-01"): never
+    #    matches as a brand, while domain labels ("ing.nl", "ing.de") and immediately cued
+    #    phrases ("Ing. Bank", "Ing. Klantenservice") still match via step 5.
+    if _HONORIFIC_DOT_SPACE_RE.match(trailing):
+        next_tok = tokens[idx + 1][0] if idx + 1 < len(tokens) else ""
+        if next_tok not in _SHORT_ACRONYM_CONTEXT_CUES:
+            return False
+    # 5. Title-case / lowercase acronym (e.g. "Ing Bank", "ing.nl", "ics-card verify", "dhl pakket")
+    #    matches only when paired with a nearby brand/service/security cue within +/-2 tokens.
+    lo = max(0, idx - 2)
+    hi = min(len(tokens), idx + 3)
+    for j in range(lo, hi):
+        if j == idx:
+            continue
+        if tokens[j][0] in _SHORT_ACRONYM_CONTEXT_CUES:
+            return True
+    return False
+
+
+def mentions_brand(
+    text: str,
+    brand_names: tuple[str, ...],
+    *,
+    exact_case_acronyms: frozenset[str] = frozenset(),
+) -> bool:
     """True when `text` names a brand as WHOLE words — never as a substring.
 
     A plain `brand in text` test made 'Ingrid', 'Booking.com' and 'Mailing list' all an ING
     impersonation (measured 2026-11-05: `Ingrid <i@example.nl>` produced "displaynaam noemt een
     merk"), which floors innocent mail to `review` — a coloured flag plus an alert per message.
     Brand names are matched as token *sequences*, so multi-word brands keep working:
-    'ABN AMRO' still hits 'ABN AMRO Bank' and 'ABN-AMRO'. Trade-off: a run-together spelling
-    ('PayPalInc') no longer matches; a phisher writes a recognisable brand name, not a concatenation.
+    'ABN AMRO' still hits 'ABN AMRO Bank' and 'ABN-AMRO'. For short (<=3 char) all-caps
+    alphabetic acronyms (e.g. ING, DUO, ICS, TUI) or brands explicitly flagged via
+    `exact_case_acronyms`, raw-case precision distinguishes title-case honorifics and
+    common words ('Ing. Jan de Vries', 'Duo Piano', 'Tui Bird') from uppercase, obfuscated,
+    or brand-cued mentions ('ING.', 'iNg Bank', 'ICS-card verify').
     """
-    hay = _words(text)
-    if not hay:
+    tokens = _raw_tokens_for_brand_match(text)
+    if not tokens:
         return False
+    hay = [t[0] for t in tokens]
     for brand in brand_names:
         want = _words(brand)
         n = len(want)
         if not n or n > len(hay):
             continue
+        short_acronym = (
+            _is_short_alpha_acronym_brand(brand, want)
+            or (n == 1 and str(brand).strip().casefold() in exact_case_acronyms)
+        )
         for i in range(len(hay) - n + 1):
             if hay[i:i + n] == want:
-                return True
+                if not short_acronym or _acronym_occurrence_matches(tokens, i, brand_raw=str(brand)):
+                    return True
     return False
 
 
-def sender_facts(msg: EmailMessage, brand_names: tuple[str, ...] = ()) -> dict:
+def sender_facts(
+    msg: EmailMessage,
+    brand_names: tuple[str, ...] = (),
+    *,
+    exact_case_acronyms: frozenset[str] = frozenset(),
+) -> dict:
     pairs = _addr_list(msg.get("From", "")) or [("", "")]
     display, addr = pairs[0]
     domain = addr.rsplit("@", 1)[-1] if "@" in addr else ""
@@ -1425,8 +1682,8 @@ def sender_facts(msg: EmailMessage, brand_names: tuple[str, ...] = ()) -> dict:
         "freemail": registrable_domain(domain) in FREEMAIL,
         # Both are whole-word matches: a substring test turned 'Ingrid' and 'Booking.com' into
         # ING impersonation (see mentions_brand).
-        "claims_brand": mentions_brand(hay, brand_names),          # display + subject: context
-        "brand_in_display": mentions_brand(display, brand_names),  # display only: the rule
+        "claims_brand": mentions_brand(hay, brand_names, exact_case_acronyms=exact_case_acronyms),
+        "brand_in_display": mentions_brand(display, brand_names, exact_case_acronyms=exact_case_acronyms),
         "return_path_domain": (_addr_list(msg.get("Return-Path", "")) or [("", "")])[0][1]
                               .rsplit("@", 1)[-1],
         "date": mail_date(msg),
@@ -2311,6 +2568,22 @@ def _is_ip_literal(host: str) -> bool:
         return False
 
 
+def _matches_brand_domain_entry(
+    host: str,
+    reg: str,
+    entry: str,
+    *,
+    allow_tld_suffix: bool = False,
+) -> bool:
+    """Match a host/registrable domain against a brand domain entry, handling leading-dot brand TLDs safely."""
+    e = str(entry or "").strip().lower()
+    if not e:
+        return False
+    if e.startswith("."):
+        return bool(allow_tld_suffix and host and not host.startswith(".") and len(host) > len(e) and host.endswith(e))
+    return bool(reg and tenant_registrable_domain(e.rstrip(".")) == reg)
+
+
 def is_neutral_dsn_help_link(
     href: str,
     bounce_from_domain: str = "",
@@ -2324,7 +2597,6 @@ def is_neutral_dsn_help_link(
     sensitive login/payment paths.
     """
     from urllib.parse import parse_qsl
-    from .brand_domains import VERIFIED
 
     raw = str(href or "").strip()
     if not raw:
@@ -2377,10 +2649,11 @@ def is_neutral_dsn_help_link(
     }
     if _bounce_alias.get(bounce_reg) == link_reg:
         return True
-    for doms in VERIFIED.values():
-        norm = {tenant_registrable_domain(str(d).lower()) for d in doms if d}
-        if bounce_reg in norm and link_reg in norm:
-            return True
+    bounce_host = (bounce_from_domain or "").strip().lower().rstrip(".")
+    from .brand_domains import BUILTIN_REGISTRY
+    bounce_owners = BUILTIN_REGISTRY.owners(bounce_host, exclusive=False)
+    if bounce_owners and (bounce_owners & BUILTIN_REGISTRY.owners(host, exclusive=False)):
+        return True
     return False
 
 
@@ -3219,51 +3492,37 @@ def summarize_link_roles(
     destinations in document order before footer filtering and deduplication, and computes
     the general `lead_link_content_split` structural sensor.
     """
-    from_reg = tenant_registrable_domain((from_domain or "").strip().lower().rstrip("."))
-    sender_owners: set[str] = set()
-    sets_map: dict[str, set[str]] = {}
-    from .brand_domains import VERIFIED
-    if isinstance(ownership_sets, dict):
-        for name, doms in ownership_sets.items():
-            norm = {tenant_registrable_domain(str(d).lower()) for d in (doms or ()) if d}
-            norm.discard("")
-            if norm:
-                sets_map[name] = norm
-                if from_reg and from_reg in norm:
-                    sender_owners.add(name)
-    if not sender_owners and from_reg:
-        for name, doms in VERIFIED.items():
-            norm = {tenant_registrable_domain(str(d).lower()) for d in (doms or ()) if d}
-            if from_reg in norm:
-                sender_owners.add(name)
-                sets_map.setdefault(name, norm)
+    from_host = (from_domain or "").strip().lower().rstrip(".")
+    from_reg = tenant_registrable_domain(from_host)
+    from .brand_domains import BUILTIN_REGISTRY, BrandRegistry, resolve_brand_registry
+    if isinstance(ownership_sets, BrandRegistry):
+        active_reg = ownership_sets
+    elif ownership_sets is None:
+        active_reg = BUILTIN_REGISTRY
+    elif isinstance(ownership_sets, dict):
+        active_reg = resolve_brand_registry(tuple(ownership_sets.keys()), ownership_sets)
+    else:
+        active_reg = BrandRegistry()
+
+    sender_owners = active_reg.owners(from_host, exclusive=True) if from_host else set()
 
     def _same_brand(h: str, h_reg: str) -> bool:
         if from_reg and h_reg == from_reg:
             return True
         if not sender_owners:
             return False
-        for name in sender_owners:
-            if h_reg in sets_map.get(name, ()):
-                return True
-            if isinstance(ownership_sets, dict):
-                doms = ownership_sets.get(name) or ()
-                if h in {str(d).lower().rstrip(".") for d in doms}:
-                    return True
-        return False
+        h_owners = active_reg.owners(h, exclusive=True)
+        return bool(h_owners and (sender_owners & h_owners))
 
     def _domains_share_brand(d1: str, d2: str) -> bool:
         if not d1 or not d2:
             return False
         if d1 == d2:
             return True
-        for doms in sets_map.values():
-            if d1 in doms and d2 in doms:
-                return True
-        for doms in VERIFIED.values():
-            if d1 in doms and d2 in doms:
-                return True
-        return False
+        o1 = active_reg.owners(d1, exclusive=True)
+        if not o1:
+            return False
+        return bool(o1 & active_reg.owners(d2, exclusive=True))
 
     total = 0
     unique_hrefs: set[str] = set()
@@ -3665,6 +3924,48 @@ _SELF_REDIRECT_TAIL_RE = re.compile(
     r"//|https?://|(?:^|[?&])(?:url|target|dest|redirect|next|return)=",
     re.I,
 )
+_URL_LABEL_TRAIL_PUNCT = ".,;:!?'\"\u2019\u201d"
+_URL_LABEL_BRACKET_PAIRS = ((")", "("), ("]", "["), ("}", "{"), (">", "<"))
+_SENSITIVE_SELF_PATH_TOKENS = _SENSITIVE_PATH_TOKENS + (
+    "/auth", "/bank", "/credential", "/credentials",
+)
+_SENSITIVE_SELF_QUERY_RE = re.compile(
+    r"(?:^|[?&=/_-])(?:login|signin|sign-in|verify|confirm|reset|password|passwd|"
+    r"auth|oauth|sso|account|billing|invoice|payment|payments|pay|bank|credential|credentials|update|secure)(?:$|[?&=/_.-])",
+    re.I,
+)
+
+
+def _clean_url_label_token(anchor: str) -> str:
+    """Extract leading URL token and strip trailing sentence punctuation/unmatched brackets."""
+    raw = str(anchor or "").strip()
+    if not raw:
+        return ""
+    tok = raw.split()[0]
+    while tok:
+        if tok[-1] in _URL_LABEL_TRAIL_PUNCT:
+            tok = tok[:-1]
+            continue
+        stripped = False
+        for close_ch, open_ch in _URL_LABEL_BRACKET_PAIRS:
+            if tok[-1] == close_ch and tok.count(open_ch) < tok.count(close_ch):
+                tok = tok[:-1]
+                stripped = True
+                break
+        if stripped:
+            continue
+        break
+    return tok
+
+
+def _decode_url_tail_twice(tail: str) -> str:
+    decoded = tail
+    for _ in range(2):
+        step = unquote(decoded)
+        if step == decoded:
+            break
+        decoded = step
+    return decoded
 
 
 def _normalized_url_label(anchor: str) -> str:
@@ -3672,7 +3973,9 @@ def _normalized_url_label(anchor: str) -> str:
     raw = str(anchor or "").strip()
     if not raw.lower().startswith(("http://", "https://", "www.")):
         return ""
-    tok = raw.split()[0]
+    tok = _clean_url_label_token(raw)
+    if not tok:
+        return ""
     parsed = safe_urlparse(tok if "//" in tok else "http://" + tok)
     if parsed is None:
         return tok.lower()
@@ -3684,41 +3987,80 @@ def _normalized_url_label(anchor: str) -> str:
     return f"{host}{path}{query}"
 
 
+def _is_shortener_or_tracker_host(host: str) -> bool:
+    """True when host is a known URL shortener or click-tracking redirector."""
+    h = (host or "").strip().lower().rstrip(".")
+    if not h:
+        return False
+    reg = registrable_domain(h)
+    if h in SHORTENERS or (reg and reg in SHORTENERS):
+        return True
+    from . import fp_domains as _fp_domains
+    if h in _fp_domains.EXACT_HOST_CLICK_PATHS:
+        return True
+    return any(h == d or h.endswith("." + d) for d in _fp_domains.KNOWN_TRACKER_DOMAINS)
+
+
 def _is_direct_self_url_label(href: str, label_anchor: str) -> bool:
-    """True only when a hidden URL-shaped anchor directly matches the href itself (no tracker/redirect)."""
+    """True only when a URL-shaped anchor directly matches the href itself (no tracker/redirect)."""
     parsed_href = safe_urlparse(href)
-    if parsed_href is None:
+    if parsed_href is None or (parsed_href.scheme or "").lower() not in ("http", "https"):
         return False
     if parsed_href.username is not None or "@" in (parsed_href.netloc or ""):
         return False
     href_host = (parsed_href.hostname or "").strip(".").lower()
-    tok = str(label_anchor or "").strip().split()[0]
+    tok = _clean_url_label_token(label_anchor)
+    if not tok or not tok.lower().startswith(("http://", "https://", "www.")):
+        return False
     parsed_lbl = safe_urlparse(tok if "//" in tok else "http://" + tok)
-    if parsed_lbl is None:
+    if parsed_lbl is None or (parsed_lbl.scheme or "").lower() not in ("http", "https"):
         return False
     if parsed_lbl.username is not None or "@" in (parsed_lbl.netloc or ""):
         return False
     lbl_host = (parsed_lbl.hostname or "").strip(".").lower()
     if not href_host or not lbl_host:
         return False
-    if is_multi_tenant_host(href_host) or is_multi_tenant_host(lbl_host):
+    if _is_user_hosted_or_saas(href_host) or _is_user_hosted_or_saas(lbl_host):
+        return False
+    if _is_shortener_or_tracker_host(href_host) or _is_shortener_or_tracker_host(lbl_host):
         return False
     # Require exact hostname equality modulo optional `www.` prefix (never differing subdomains).
     if href_host != lbl_host and href_host.removeprefix("www.") != lbl_host.removeprefix("www."):
         return False
-    # Reject any embedded redirect URL or open-redirect query token inside path/query.
+    # Reject any embedded redirect URL or open-redirect query token inside href or label path/query.
     raw_tail = (parsed_href.path or "") + (f"?{parsed_href.query}" if parsed_href.query else "")
-    decoded_tail = raw_tail
-    for _ in range(2):
-        step = unquote(decoded_tail)
-        if step == decoded_tail:
-            break
-        decoded_tail = step
+    decoded_tail = _decode_url_tail_twice(raw_tail)
     if _SELF_REDIRECT_TAIL_RE.search(raw_tail) or _SELF_REDIRECT_TAIL_RE.search(decoded_tail):
+        return False
+    lbl_tail = (parsed_lbl.path or "") + (f"?{parsed_lbl.query}" if parsed_lbl.query else "")
+    lbl_decoded_tail = _decode_url_tail_twice(lbl_tail)
+    if _SELF_REDIRECT_TAIL_RE.search(lbl_tail) or _SELF_REDIRECT_TAIL_RE.search(lbl_decoded_tail):
         return False
     href_path = (parsed_href.path or "/").rstrip("/") or "/"
     lbl_path = (parsed_lbl.path or "/").rstrip("/") or "/"
-    return href_path == lbl_path
+    href_query = parsed_href.query or ""
+    lbl_query = parsed_lbl.query or ""
+    decoded_href_query = _decode_url_tail_twice(href_query).lower()
+    if href_path == lbl_path:
+        if href_query == lbl_query:
+            return True
+        # Contradictory non-empty queries must never be treated as a benign variant.
+        if lbl_query:
+            return False
+        # Clean label omitting benign non-sensitive query params (e.g. utm_*).
+        return not _SENSITIVE_SELF_QUERY_RE.search(decoded_href_query)
+    # Allow a bare-root label (`https://example.test` / `www.example.test`) pointing to a deeper
+    # non-sensitive path on the exact same non-multi-tenant, non-redirect, non-tracker host.
+    if lbl_path == "/" and not lbl_query:
+        decoded_href_path = _decode_url_tail_twice(parsed_href.path or "/").lower()
+        if any(t in decoded_href_path for t in _SENSITIVE_SELF_PATH_TOKENS):
+            return False
+        if _SENSITIVE_SELF_QUERY_RE.search(decoded_href_path):
+            return False
+        if decoded_href_query and _SENSITIVE_SELF_QUERY_RE.search(decoded_href_query):
+            return False
+        return True
+    return False
 
 
 class _OccurrenceLinkParser(HTMLParser):
@@ -3904,6 +4246,7 @@ def extract_link_occurrences(
                 seen_first[canon] = {
                     "href": href,
                     "anchor": text[:240],
+                    "url_anchor": text[:240] if label_norm else "",
                     "url_label": label_norm,
                 }
             else:
@@ -3915,6 +4258,13 @@ def extract_link_occurrences(
                 if label_norm and label_norm != first_label:
                     if not first_label and _is_direct_self_url_label(href, text):
                         first["url_label"] = label_norm
+                        first["url_anchor"] = text[:240]
+                    elif (
+                        first_label
+                        and _is_direct_self_url_label(href, first.get("url_anchor") or first["anchor"])
+                        and _is_direct_self_url_label(href, text)
+                    ):
+                        pass
                     else:
                         duplicate_conflicts.append({
                             "href": href,
@@ -4083,7 +4433,7 @@ def abused_saas_hosts(links: list[dict], qr_hosts=(), *, extra_domains=()) -> li
 
 
 _BIDI_OVERRIDE_RE = re.compile(r"[\u202d\u202e\u2066-\u2069]")
-_ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\ufeff\u2060\u202a-\u202e\u2066-\u2069]")
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\ufeff\u2060\u202a-\u202e\u2066-\u2069]")
 _PREHEADER_ZWNJ_SPACER_RE = re.compile(r"\u200c[\u00a0\s]+|(?<![\u00a0\s])[\u00a0\s]+\u200c")
 
 _VOID_HTML_TAGS = frozenset({
@@ -4744,13 +5094,20 @@ def is_security_or_financial_alert(
     hay = f"{subject or ''}\n{(body or '')[:1500]}"
     if _FLOOD_SECURITY_RE.search(hay):
         return True
-    dom = registrable_domain(from_domain) if from_domain else ""
-    if dom and brand_domains:
-        if isinstance(brand_domains, dict):
-            all_doms = {registrable_domain(d) for vals in brand_domains.values() for d in vals if d}
+    host = (from_domain or "").strip().lower().rstrip(".")
+    dom = registrable_domain(host) if host else ""
+    if (dom or host) and brand_domains:
+        from .brand_domains import BrandRegistry, resolve_brand_registry
+        if isinstance(brand_domains, BrandRegistry):
+            reg = brand_domains
+        elif isinstance(brand_domains, dict):
+            reg = resolve_brand_registry(tuple(brand_domains.keys()), brand_domains)
         else:
-            all_doms = {registrable_domain(d) for d in brand_domains if d}
-        if dom in all_doms and re.search(
+            reg = resolve_brand_registry((), brand_domains)
+        is_brand_sender = bool(reg.owners(host, exclusive=False)) or (
+            dom in set(reg.protected_domains)
+        )
+        if is_brand_sender and re.search(
             r"\b(?:alert|security|login|password|code|iban|payment|transfer|rekening|betaling|sicherheit|zahlung)\b",
             hay,
             re.I,

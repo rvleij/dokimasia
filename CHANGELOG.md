@@ -6,6 +6,32 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Sta
 
 ---
 
+## [2026.12.25] — Brand Packs v2, Exact Phishing URL Matching & Field Detection Precision
+
+[Release notes](docs/releases/v2026.12.25.md) · [Upgrade guide](docs/updating.md)
+
+Standard in-place upgrade from `v2026.12.24` / `v2026.12.24.1` (Docker Compose >= 2.24.0; includes idempotent SQL migration `035-public-intel-v2-url-hashes.sql`). Includes 6 pull requests (linked in the release notes). **Behavioral note:** per-mailbox `[brands]` settings now inherit additively on top of `instance.toml` by default (`replace_instance_packs = true` restores legacy replacement behavior).
+
+### Exact URL Threat Intelligence & Feed Freshness
+
+- **Versioned exact phishing URL SHA-256 matching (`035-public-intel-v2-url-hashes.sql`):** Added `dokimasia.public_threat_url_hash` (`dokimasia_ops` RW, `dokimasia_worker` / `dokimasia_mailbox_worker_base` / `dokimasia_backup` `SELECT`, zero privileges for `dokimasia_cards` and `dokimasia_monitor`) and `public_intel.canonicalize_url_v1()` hashing OpenPhish URLs locally **before** shared-host and IP exclusions (preserving path case, query strings, non-default ports, and `#/` SPA routes while stripping userinfo and per-victim `#fragment` lures, rejecting IPv6 zone IDs and non-HTTP schemes). Exact URL hits (`public_intel_url_exact`) remain non-lowerable Level-3 phishing quarantine across HTML/plain links (including shared platforms like `docs.google.com`, `pages.dev`, `bit.ly`, and IP literals) with zero false matches on benign sibling URLs and zero raw URLs or SHA-256 digests stored in evidence, handoff, Portal, or logs. QR, OCR, and attachment links continue to supply host-level evidence.
+- **Bare-host demotion & grounded soft public-intel clearance:** Demoted single-feed bare OpenPhish host matches (`openphish_host`) to Level-1 `review` so a single compromised page on an SMB domain does not auto-quarantine unrelated legitimate mail. Unified threat-intel adjudication (`classify_public_intel()`) ensures exact URL hits, corroborated hosts, and legacy/unparseable/missing-evidence hits stay unconditionally blocked while soft hits (`disposable_email`, `openphish_host`, `openphish_multi_tenant_host`) clear in Stage 2 only with affirmative sender- or host-specific proof (`Sent`/two-way history for disposable senders; exact flagged host in `link_history` for link hits) and never auto-observe first-time IBANs.
+- **Successful-snapshot feed TTL, pruning & feature-flag gating:** Feed freshness is now anchored strictly to the last successful sync (72h TTL for OpenPhish, 14d for disposable email, distinguishing `fresh`, `failing_usable`, `expired`, `never_synced`, and `disabled`) with automatic >30d inactive row pruning inside `replace_feed()`, consistent `[features].public_intel_feeds = false` gating across sync/lookup/Portal, and non-fatal feed health visibility in `ops` and Portal Statistics.
+- **Unified shared/multi-tenant host classifier:** Consolidated `features.classify_shared_host()` / `is_shared_or_multi_tenant_host()` across multi-tenant suffixes (including `blob.core.windows.net`), abused-SaaS domains, open & brand shorteners, shared roots, and freemail/shared mailbox domains, wired into RDAP, passive intel, aged-domain proofs, and canonical website IBAN verification so shared platforms short-circuit with zero quota spend while dedicated SMB and exclusive brand domains remain unaffected.
+
+### Brand Packs v2, Capability Separation & Risk-Tiered Lookalikes
+
+- **Brand Packs v2 schema & `BrandRegistry` (`global`/`nl`/`de`, 97 brands):** Migrated built-in brand packs to `pack_version: 2`, `pack_type: "brands"`, consolidating `brand_domains.VERIFIED` as a thin compatibility projection over `BrandRegistry`. Separated exclusive sender `domains` from `shared_service_domains`, `shortener_domains`, built-in ICANN `.brand` TLDs (`.amazon`, `.amex`, `.google`, `.microsoft`, `.apple`), and risk `tier` (`critical`, `high`, `standard`), with parity validation ensuring custom packs can never weaken built-in exclusive protection or assert arbitrary `.tld` suffixes.
+- **Order-independent tier-aware lookalikes & acronym precision:** Overlapping lookalike matches now resolve by strongest applicable tier independently of pack order; strict same-SLD different-TLD matches on `standard`-tier brands soften to `lookalike_domain_soft` under verified `DMARC=pass` with zero lure/body-claim cues and re-harden in `escalation.py` if sensitive asks emerge. Short brand acronyms (e.g. `ING`, `NS`, `KPN`, `AOK`) use raw-case precision to distinguish genuine acronyms from honorifics (`Ing.`) and prose while catching obfuscation.
+- **Additive mailbox `[brands]` inheritance & PG17 RLS approvals:** Per-mailbox inline `[brands]` additions (`names`, `[brands.domains]`) now inherit additively on top of `instance.toml`'s `[brands]` (`packs` and `custom_file`) by default (with isolated worker mount parity in `service_env.py` and opt-out via `replace_instance_packs = true`). Fixed `brand_candidates.py` pending keys for PG17 `RESTRICTIVE` RLS mailbox isolation, scoped carrier taxonomy caching to the active registry, and added a read-only Approved Brand Domains section in **Portal → Senders & Learning** backed by mailbox-scoped `dokimasia.meta` approvals.
+
+### Field Detection Precision & Operations Reliability
+
+- **Field-driven false-positive fixes:** Normalized benign trailing punctuation, optional `www.`, tracking query, and non-sensitive bare-root direct self-link formatting variants in `extract_link_occurrences()` without weakening click-tracker, subdomain, multi-tenant, or open-redirect hard checks; stopped passive `autopay_or_prepaid` notifications (with no invoice data, IBANs, or payment asks) from poisoning `is_payment_context()` and Stage-2 vetoes; recognized verified ICANN `.brand` TLDs across `brand_mismatch` and link checks; and clarified Stage-2 prompt guidance so non-contradictory `verify_sender_website_iban` HTTP 404 responses do not trigger self-downgrades before Python's deterministic IBAN safety contract runs.
+- **Deployment & attested cutover fixes:** Resolved the `admin` cutover deadlock during self-recreation, eliminated post-deploy `ops` health flaps, and aligned least-privilege proof queries (`scripts/dokimasia-release-train.py`) including `dokimasia.public_threat_url_hash`.
+
+---
+
 ## [2026.12.24.1] — Auto-Update Backup Role Probe, Schema Phase Check & Failure Backoff
 
 [Release notes](docs/releases/v2026.12.24.1.md) · [Upgrade guide](docs/updating.md)

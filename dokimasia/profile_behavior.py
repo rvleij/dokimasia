@@ -723,6 +723,7 @@ _ARCHIVE_VETO_SIGNALS = frozenset({
     'dmarc_fail', 'spf_fail_dkim_not_pass', 'foreign_brand_dkim_fail',
     'own_address_spoof', 'payment_iban_changed', 'unanchored_iban',
     'unanchored_or_changed_iban', 'virustotal_malicious',
+    'public_intel_url_exact', 'public_intel_corroborated_host', 'public_intel_match',
     'openphish_host', 'human_blocked', 'weaponized_attachment_active_content',
 })
 
