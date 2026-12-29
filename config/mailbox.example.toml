@@ -25,6 +25,13 @@ spam = "Junk"
 # Optional Sent and Archive folder overrides (leave unset or "" / "auto" to discover via RFC 6154 SPECIAL-USE).
 # sent = ""
 # archive = ""
+# Optional custom IMAP folders searched read-only by Stage-2 investigations (up to 5 total merged with Portal approvals).
+# Trash, Junk/Spam, Drafts, and Quarantine folders are always excluded regardless of config.
+# context_extra = ["Clients/KeyVendors", "Receipts"]
+# Folders (and child paths) always excluded from Stage-2 history, refetch, and Context-folder discovery.
+# context_exclude = ["Personal/Private", "Newsletters"]
+# Automatically discover active non-system IMAP folders for optional opt-in approval in Portal -> Learning (default true).
+# auto_discover_context_folders = true
 
 [llm]
 # Any OpenAI-compatible Chat Completions endpoint (OpenAI, Ollama Cloud, DeepInfra, OpenRouter, LiteLLM, local Ollama).

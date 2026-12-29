@@ -6,6 +6,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Sta
 
 ---
 
+## [2026.12.24] — Paced VirusTotal Follow-Up, Consent-Gated Context Folders & Digest-Verified Refetch
+
+[Release notes](docs/releases/v2026.12.24.md) · [Upgrade guide](docs/updating.md)
+
+Standard in-place upgrade from `v2026.12.20` through `v2026.12.23` (Docker Compose >= 2.24.0; includes idempotent SQL migrations `033-vt-deferred-queue.sql` and `034-context-folders.sql`). Includes 8 pull requests (linked in the release notes).
+
+### VirusTotal Coverage & Durable Late-Hit Protection
+
+- **Cache-first priority host ranking (up to 12 candidates) & fail-closed click-tracker coverage:** Round 1 now sweeps the local VirusTotal cache across up to 12 canonicalized public hosts from body links, QR/OCR/attachments, and eligible brand candidates before spending live API quota, then ranks remaining cold hosts deterministically (`anchor mismatch → URL shortener → QR/OCR/attachment → unfamiliar host → familiar first-party/brand → click tracker`). Unchecked or deferred click-tracker hosts stay fail-closed while unrelated `live_budget` deferrals no longer cause false newsletter link-coverage failures.
+- **Async rate-paced 10-host follow-up & durable late-hit escalation (`033-vt-deferred-queue.sql`):** Cold hosts beyond Round 1's 3 immediate live slots queue atomically inside the intake transaction for paced background domain-only lookups (`<= 1 req / 16s`, reserving at least 1 of 4 rolling-minute slots for fresh intake, hard cap of 10 total live requests per delivery) across multi-mailbox deployments. Credible late malicious hits record a durable delivery-keyed escalation drained by the single-writer mailbox daemon independently of Stage 2, veto/reverse prior learning credit, block stale Stage-2 clears (`warning_superseded`), and defer positive learning and `Dokimasia-Checked` markers while VirusTotal checks remain pending.
+
+### Custom IMAP Context Folders, Discovery & Reversible Learning
+
+- **Configured custom history folders & Stage-2 hardening:** Added `[folders].context_extra`, `[folders].context_exclude`, and `[folders].auto_discover_context_folders` with non-overridable hard exclusions for `Junk`/`Spam`, `Trash`/`Deleted`, `Drafts`, `Quarantine`, and `\Noselect`/`\NonExistent`. Fixed empty-list fallback (`preferred=()` now runs zero searches), restricted `direction="sent"` and solicitation proofs strictly to the exact resolved `Sent` folder (blocking lookalikes like `Projects/Sent`), added Gmail `\All` label-exclusion filtering, enforced timezone-invariant `INTERNALDATE` pre-delivery guards, and masked custom folder names behind opaque roles (`custom_1..custom_5`) in Stage-2 prompts and diagnostics.
+- **Hybrid folder discovery & Portal `/leren` Context folders panel (`034-context-folders.sql`):** Read-only `LIST` + `STATUS` discovery across Dovecot (`.`/`/`), Fastmail, and Gmail (with `\All` deduplication) surfaces active folders in a localized (EN/NL/DE) **Context folders** panel on `/leren` backed by a least-privilege view (`portal_context_folders`) and `SECURITY DEFINER` RPC (`portal_set_context_folder_status`) with zero base-table DML for `dokimasia_cards` and PG17 `RESTRICTIVE` RLS for workers. Users can approve folders as **Context only**, **Context + Learning**, **Exclude** (vetoing duplicate TOML extras), or **Reset**, with automatic approval suspension on folder disappearance or `UIDVALIDITY` reset.
+- **Intake-bound fast-move verification & centralized reversal:** Folders explicitly approved for **Context + Learning** waive the 15-second archive dwell floor for confirmed post-delivery moves from `INBOX` (solving 5-minute poll intervals vs rapid manual/client filing) while verifying `dokimasia.mail` intake records, `delivery_sha256` digests, `INBOX` disappearance, burst limits, and `_mail_archive_eligible`, and excluding direct server-side Sieve bypasses and concurrent copies. Synthetic copies align on `baseline.mid_hash` via `insert_mailbox_msg_copy_if_absent` (`folder_class='other'`) with exact ownership tracking; centralized IMAP-free reversal in `profile_observation` revokes owned `'archive'` and `'other'` copies across `review_spam`, `junk_transition`, manual `spam_to_junk`, Stage-2 upgrades, and delayed VirusTotal hits without deleting independently harvested rows or human labels.
+
+### Stage-2 Missing-Mail Reliability, CI & Maintenance
+
+- **Digest-verified read-only refetch & strict fail-closed `message_unavailable` handling:** Stage 2 now refetches moved messages across `INBOX`, Quarantine, `Archive`, and up to 5 allowed custom context folders with mandatory SHA-256 verification against the intake delivery digest. When a mail vanishes before Stage 2 finishes, Dokimasia cleanly skips impossible `INBOX` IMAP flag mutations while preserving required Portal review cards, suppressing `fallback_alert` strictly for ordinary soft `level=1` (`phase1_review`-only) deliveries with verified terminal removal proof.
+- **Faster test/eval loops, lean `dev` CI & runtime dependency refresh:** Added P1–P3 test speedups, `--no-pg` mode, anonymized field-archetype synthetic evaluation & precision/recall gating, lean `dev` PR CI with tag digest promotion and path-aware CodeQL, and bumped the `/deploy` Python base image from `3.14.10-slim-trixie` to `3.14.11-slim-trixie`.
+
+---
+
 ## [2026.12.23] — Blinded Two-Round Investigation, Full-Body Coverage & Grounded Context
 
 [Release notes](docs/releases/v2026.12.23.md) · [Upgrade guide](docs/updating.md)
