@@ -862,6 +862,13 @@ CONTEXT_FOLDER_ACTIONS_4A = {
     'reset_suggested': 'suggested',
 }
 
+CONTEXT_FOLDER_ACTIONS = {
+    'approve_context': 'approved_context',
+    'approve_learning': 'approved_learning',
+    'exclude': 'excluded',
+    'reset_suggested': 'suggested',
+}
+
 
 def set_context_folder_status(
     conn,
@@ -875,12 +882,8 @@ def set_context_folder_status(
     expected_revision: int,
     action: str,
 ) -> dict | None:
-    """Apply a Portal context-folder consent decision strictly via Migration 034's SECURITY DEFINER RPC.
-
-    In PR 4A, ``approve_learning`` is strictly rejected at the application boundary so zero
-    custom-folder trust learning can be enabled until PR 4B lands.
-    """
-    target_status = CONTEXT_FOLDER_ACTIONS_4A.get(str(action or '').strip())
+    """Apply a Portal context-folder consent decision strictly via Migration 034's SECURITY DEFINER RPC."""
+    target_status = CONTEXT_FOLDER_ACTIONS.get(str(action or '').strip())
     if target_status is None:
         raise ValueError('unsupported context folder action')
     if type(folder_id) is not int or not 0 < folder_id <= MAX_ID:

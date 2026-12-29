@@ -1339,7 +1339,7 @@ def learning(
             f'<p class="muted">{escape(i18n.t("portal.learning.sister_domains_empty"))}</p></section>'
         )
 
-    # Context folders (A2 Phase 2B — PR 4A: Context-only / Exclude / Reset; zero learning toggle in 4A)
+    # Context folders (A2 Phase 2B — PR 4B: Context only / Context + Learning / Exclude / Reset)
     ctx_folders = [r for r in (data.get('context_folders') or ()) if isinstance(r, dict)]
     if ctx_folders:
         cf_rows = []
@@ -1348,10 +1348,7 @@ def learning(
             mb_l = str(cf.get('mailbox') or '').strip().lower()
             fname = str(cf.get('folder_name') or '')
             raw_status = str(cf.get('status') or 'suggested').strip().lower()
-            # In PR 4A, any legacy/prepared approved_learning row displays as context-only until PR 4B.
-            disp_status = 'approved_context' if raw_status == 'approved_learning' else raw_status
-            if disp_status not in ('suggested', 'approved_context', 'excluded'):
-                disp_status = 'suggested'
+            disp_status = raw_status if raw_status in ('suggested', 'approved_context', 'approved_learning', 'excluded') else 'suggested'
             rev = max(1, int(cf.get('revision') or 1))
             prov = str(cf.get('provider_kind') or 'standard').strip().lower()
             if prov not in ('standard', 'dovecot_dot', 'fastmail', 'gmail_label'):
@@ -1362,7 +1359,12 @@ def learning(
             susp_reason = str(cf.get('suspended_reason') or '').strip()
             noise_list = [str(f).strip() for f in (cf.get('noise_flags') or ()) if str(f or '').strip()]
 
-            st_tone = {'approved_context': 'ok', 'suggested': 'info', 'excluded': 'risk'}.get(disp_status, 'info')
+            st_tone = {
+                'approved_context': 'ok',
+                'approved_learning': 'ok',
+                'suggested': 'info',
+                'excluded': 'risk',
+            }.get(disp_status, 'info')
             badges = [dp._badge(i18n.t(f'portal.learning.context_folders.status.{disp_status}'), st_tone)]
             if susp_reason in ('uidvalidity_changed', 'folder_missing', 'excluded_by_config'):
                 susp_key = f'portal.learning.context_folders.suspended.{susp_reason}'
@@ -1400,11 +1402,17 @@ def learning(
                         f'{sel_input}'
                     )
                     btns = []
-                    if disp_status != 'approved_context':
+                    if disp_status != 'approved_context' and not cf.get('toml_excluded'):
                         btns.append(
                             f'<form method="post" action="/context-folders/{fid}/action">'
                             f'{base_hidden}<input type="hidden" name="action" value="approve_context">'
                             f'<button class="btn-sm btn-ok" type="submit">{escape(i18n.t("portal.learning.context_folders.btn_approve_context"))}</button></form>'
+                        )
+                    if disp_status != 'approved_learning' and not cf.get('toml_excluded'):
+                        btns.append(
+                            f'<form method="post" action="/context-folders/{fid}/action">'
+                            f'{base_hidden}<input type="hidden" name="action" value="approve_learning">'
+                            f'<button class="btn-sm btn-ok" type="submit">{escape(i18n.t("portal.learning.context_folders.btn_approve_learning"))}</button></form>'
                         )
                     if disp_status != 'excluded':
                         btns.append(
@@ -1435,6 +1443,7 @@ def learning(
             f'<section class="panel" id="context-folders" aria-labelledby="context-folders-heading">'
             f'<h3 id="context-folders-heading">{escape(i18n.t("portal.learning.context_folders.heading"))}</h3>'
             f'<p class="muted">{escape(i18n.t("portal.learning.context_folders.note"))}</p>'
+            f'<p class="muted">{escape(i18n.t("portal.learning.context_folders.learning_note"))}</p>'
             '<div class="table-wrap"><table><thead><tr>'
             f'<th>{escape(i18n.t("portal.learning.context_folders.col_folder"))}</th>'
             f'<th>{escape(i18n.t("portal.learning.col.status"))}</th>'

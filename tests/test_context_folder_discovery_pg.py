@@ -104,7 +104,7 @@ class ContextFolderDiscoveryPgTests(DecisionFixture, unittest.TestCase):
 
     def test_migration_034_integrity_idempotency_and_pr4b_insert_if_absent(self):
         self.assertIn("deploy/sql/034-context-folders.sql", integrity.PROFILE_ASSETS)
-        self.assertFalse(profile_behavior.LEARNING_ENABLED_FOR_CUSTOM_FOLDERS)
+        self.assertTrue(profile_behavior.LEARNING_ENABLED_FOR_CUSTOM_FOLDERS)
         # Re-running Migration 034 is cleanly idempotent.
         with closing(psycopg2.connect(_admin_dsn())) as conn, conn, conn.cursor() as cur:
             cur.execute((ROOT / "deploy/sql/034-context-folders.sql").read_text(encoding="utf-8"))

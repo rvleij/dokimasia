@@ -137,16 +137,18 @@ class PortalContextFoldersPgTests(DecisionFixture, unittest.TestCase):
                     writable_mailboxes=[ALICE_MB],
                     csrf_token="csrf-tok-test",
                 )
+                expected_learning_note = i18n.t("portal.learning.context_folders.learning_note")
             self.assertIn(expected_heading, rendered)
             # Wire folder name is strictly HTML-escaped (no raw <script> injection!).
             self.assertNotIn("<script>alert(1)</script>", rendered)
             self.assertIn("INBOX.&lt;script&gt;alert(1)&lt;/script&gt;", rendered)
-            # PR 4A MUST NOT render approve_learning action anywhere!
-            self.assertNotIn('value="approve_learning"', rendered)
+            # PR 4B renders fast-move consent explanation + both Approve (Context only) & Approve (Context + Learning)!
+            self.assertIn(expected_learning_note, rendered)
             self.assertIn('value="approve_context"', rendered)
+            self.assertIn('value="approve_learning"', rendered)
             self.assertIn('value="exclude"', rendered)
 
-    def test_http_context_folder_actions_csrf_conflict_cross_mailbox_and_block_learning_in_4a(self):
+    def test_http_context_folder_actions_csrf_conflict_cross_mailbox_and_learning_consent(self):
         alice_fid, alice_rev = self._seed_folder(mailbox=ALICE_MB, folder_name="Clients/Acme")
         bob_fid, bob_rev = self._seed_folder(mailbox=BOB_MB, folder_name="Clients/Secret")
 
@@ -156,7 +158,8 @@ class PortalContextFoldersPgTests(DecisionFixture, unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertIn("Clients/Acme", html_body)
         self.assertNotIn("Clients/Secret", html_body)
-        self.assertNotIn('value="approve_learning"', html_body)
+        self.assertIn('value="approve_learning"', html_body)
+        self.assertIn("Context + Learning consent", html_body)
         m_csrf = re.search(
             rf'action="/context-folders/{alice_fid}/action".*?name="csrf" value="([^"]+)"',
             html_body,
@@ -180,18 +183,18 @@ class PortalContextFoldersPgTests(DecisionFixture, unittest.TestCase):
                 uid=uid, method="POST", body=encoded, **extra,
             )
 
-        # 2. PR 4A MUST strictly reject approve_learning with HTTP 400!
-        st_learn, _, _ = post_action(
+        # 2. Unknown action is strictly rejected with HTTP 400!
+        st_bad, _, _ = post_action(
             alice_fid,
             {
                 "csrf": csrf_tok,
                 "mailbox": ALICE_MB,
                 "folder_name": "Clients/Acme",
                 "revision": str(alice_rev),
-                "action": "approve_learning",
+                "action": "delete_everything",
             },
         )
-        self.assertEqual(st_learn, 400)
+        self.assertEqual(st_bad, 400)
         with self.assertRaises(ValueError):
             with closing(db("dokimasia_cards")) as conn:
                 decisions.set_context_folder_status(
@@ -205,7 +208,7 @@ class PortalContextFoldersPgTests(DecisionFixture, unittest.TestCase):
                     mailbox=ALICE_MB,
                     folder_name="Clients/Acme",
                     expected_revision=alice_rev,
-                    action="approve_learning",
+                    action="delete_everything",
                 )
 
         # 3. Missing/bad CSRF rejected with HTTP 403!
@@ -229,7 +232,7 @@ class PortalContextFoldersPgTests(DecisionFixture, unittest.TestCase):
                 "mailbox": BOB_MB,
                 "folder_name": "Clients/Secret",
                 "revision": str(bob_rev),
-                "action": "approve_context",
+                "action": "approve_learning",
             },
         )
         self.assertEqual(st_cross, 404)
@@ -299,6 +302,27 @@ class PortalContextFoldersPgTests(DecisionFixture, unittest.TestCase):
             self.query("SELECT status, revision, decided_by FROM dokimasia.mailbox_context_folder WHERE folder_id=%s", (alice_fid,))[0],
             ("suggested", 4, ""),
         )
+
+        # 8. Valid Approve (Context + Learning) (rev=4 -> rev=5) renders approved_learning badge!
+        st_lrn, h_lrn, _ = post_action(
+            alice_fid,
+            {
+                "csrf": csrf_tok,
+                "mailbox": ALICE_MB,
+                "folder_name": "Clients/Acme",
+                "revision": "4",
+                "action": "approve_learning",
+            },
+        )
+        self.assertEqual(st_lrn, 303)
+        self.assertIn("/?weergave=leren#context-folders", h_lrn.get("Location", ""))
+        self.assertEqual(
+            self.query("SELECT status, revision FROM dokimasia.mailbox_context_folder WHERE folder_id=%s", (alice_fid,))[0],
+            ("approved_learning", 5),
+        )
+        st_get2, _, html_after = self._http(server, "/?weergave=leren", uid="sub-alice-1")
+        self.assertEqual(st_get2, 200)
+        self.assertIn("Approved (Context + Learning)", html_after)
 
 
 if __name__ == "__main__":

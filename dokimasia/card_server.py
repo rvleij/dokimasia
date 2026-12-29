@@ -2040,7 +2040,7 @@ class CardHandler(BaseHTTPRequestHandler):
                 or folder_id > decisions.MAX_ID):
             return self._respond(400, '')
         action = str(form.get('action') or '').strip()
-        if action not in decisions.CONTEXT_FOLDER_ACTIONS_4A:
+        if action not in decisions.CONTEXT_FOLDER_ACTIONS:
             return self._respond(400, '')
         try:
             expected_rev = int(str(form.get('revision') or '').strip())

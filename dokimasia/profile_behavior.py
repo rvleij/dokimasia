@@ -2,6 +2,7 @@
 from calendar import monthrange
 from collections import Counter
 from datetime import datetime, timedelta, timezone
+import hashlib
 import logging
 import os
 import re
@@ -11,6 +12,7 @@ import traceback
 
 from psycopg2.extras import Json
 
+from . import baseline as _baseline
 from .imap_client import Mailbox
 from .profile_learning import _comparison_valid
 from .profile_observation import PILOT, digest, mid_digest, scope, transaction
@@ -26,6 +28,9 @@ MAX_UIDS = 100000  # bounded full inventory, including the large physical Archiv
 MAX_ALIASES = 30000
 MAX_CHANGES = 24
 MAX_EVIDENCE = 5000
+_CUSTOM_LEARNING_KEY = '_custom_learning'
+MAX_APPROVED_LEARNING_FOLDERS = 5
+MAX_CUSTOM_PEEK_BYTES = 10 * 1024 * 1024
 WEIGHTS = {'junk_first_seen': -1, 'junk_transition': -3, 'review_spam': -5,
            'archive_kept': 3, 'sent_reply': 1, 'review_valid': 0}
 ROLE_FLAGS = {'archive': b'\\archive', 'junk': b'\\junk', 'trash': b'\\trash', 'sent': b'\\sent'}
@@ -233,13 +238,98 @@ def peek_message_ids(box, targets) -> dict[tuple[str, int, int], tuple[str, str]
     return out
 
 
+_RFC822_SIZE_RE = re.compile(rb'RFC822\.SIZE\s+(\d+)', re.IGNORECASE)
+
+
+def peek_custom_learning_targets(
+    box,
+    targets,
+    *,
+    max_bytes: int = MAX_CUSTOM_PEEK_BYTES,
+) -> dict[tuple[str, int, int], tuple[str, str, str]]:
+    """Read-only header + bounded raw SHA-256 peek for confirmed approved_learning targets.
+
+    Uses EXAMINE + BODY.PEEK[] (never sets \\Seen). Returns ``{(folder, uv, uid): (mid, from_addr, raw_sha256)}``.
+    """
+    from email.parser import BytesHeaderParser
+    from email.utils import parseaddr
+    if not targets:
+        return {}
+    by_folder: dict[tuple[str, int], list[int]] = {}
+    count = 0
+    for folder, uv, uid in targets:
+        if count >= MAX_CHANGES:
+            break
+        by_folder.setdefault((folder, int(uv)), []).append(int(uid))
+        count += 1
+    out: dict[tuple[str, int, int], tuple[str, str, str]] = {}
+    parser = BytesHeaderParser()
+    for (folder, uv), uids in by_folder.items():
+        try:
+            cur_uv = box.select(folder, readonly=True)
+        except Exception:
+            continue
+        if cur_uv != uv:
+            continue
+        uid_set = ','.join(str(u) for u in sorted(set(uids)))
+        try:
+            status, data = box.conn.uid(
+                'FETCH', uid_set, '(UID RFC822.SIZE BODY.PEEK[HEADER.FIELDS (MESSAGE-ID FROM)])'
+            )
+        except Exception:
+            continue
+        if status != 'OK' or not data:
+            continue
+        parsed_headers: dict[int, tuple[str, str, int | None]] = {}
+        for item in data:
+            if not isinstance(item, tuple) or len(item) < 2:
+                continue
+            meta, header_bytes = item[0], item[1]
+            if not isinstance(meta, (bytes, bytearray)) or not isinstance(header_bytes, (bytes, bytearray)):
+                continue
+            m = _UID_FETCH_RE.search(bytes(meta))
+            if not m:
+                continue
+            uid = int(m.group(1))
+            sz_m = _RFC822_SIZE_RE.search(bytes(meta))
+            msg_size = int(sz_m.group(1)) if sz_m else None
+            parsed = parser.parsebytes(bytes(header_bytes))
+            mids = [v.strip() for v in parsed.get_all('Message-ID', []) if v and v.strip()]
+            from_hdrs = [v.strip() for v in parsed.get_all('From', []) if v and v.strip()]
+            if len(mids) != 1 or len(from_hdrs) != 1:
+                continue
+            _, parsed_addr = parseaddr(from_hdrs[0])
+            parsed_addr = (parsed_addr or '').strip().lower()
+            if not parsed_addr or '@' not in parsed_addr:
+                continue
+            parsed_headers[uid] = (mids[0], parsed_addr, msg_size)
+        for uid, (mid, parsed_addr, msg_size) in parsed_headers.items():
+            raw_sha = ''
+            if msg_size is None or msg_size <= max_bytes:
+                try:
+                    r_st, r_data = box.conn.uid('FETCH', str(uid), '(BODY.PEEK[])')
+                    if r_st == 'OK' and r_data:
+                        for r_item in r_data:
+                            if isinstance(r_item, tuple) and len(r_item) >= 2 and isinstance(r_item[1], (bytes, bytearray)):
+                                raw_b = bytes(r_item[1])
+                                if len(raw_b) <= max_bytes:
+                                    raw_sha = hashlib.sha256(raw_b).hexdigest()
+                                break
+                except Exception:
+                    raw_sha = ''
+            out[(folder, uv, uid)] = (mid, parsed_addr, raw_sha)
+    return out
+
+
 def generations(maps):
-    return {role: tuple(row[:2]) for role, row in maps.items()}
+    return {role: tuple(row[:2]) for role, row in maps.items() if role != _CUSTOM_LEARNING_KEY}
 
 
 def inventory(maps):
     return {role: {(folder, validity, uid) for uid in expand_uids(members)}
-            for role, (folder, validity, members, *_times) in maps.items()}
+            for role, row in maps.items()
+            if role != _CUSTOM_LEARNING_KEY
+            for folder, validity, members, *_times in (row,)}
 
 
 def available_target(marker, uid):
@@ -735,6 +825,23 @@ def _has_provenance_columns(cur) -> bool:
     return int(_first_val(cur.fetchone()) or 0) == 2
 
 
+def _has_owned_copy_columns(cur) -> bool:
+    cur.execute(
+        """SELECT count(*)::int
+             FROM pg_attribute a
+             JOIN pg_class c ON c.oid = a.attrelid
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = 'dokimasia'
+              AND c.relname = 'profile_behavior_event'
+              AND a.attname IN (
+                  'owned_msg_copy', 'owned_copy_folder', 'owned_copy_uidvalidity',
+                  'owned_copy_uid', 'owned_copy_mid', 'owned_copy_folder_class'
+              )
+              AND NOT a.attisdropped"""
+    )
+    return int(_first_val(cur.fetchone()) or 0) == 6
+
+
 def _has_pending_investigation(cur, mailbox: str, mid: str) -> bool:
     if not mid:
         return False
@@ -886,20 +993,70 @@ def reverse_adverse_archive_credit(cur, mailbox: str, message_id: str, *,
                                    reason: str = 'adverse_verdict') -> int:
     """Revoke prior archive_kept trust credit for (mailbox, message_id) after a delayed adverse verdict.
 
-    Marks prior archive_kept events as provenance='reversed_adverse', trust_credited=false,
-    baseline_applied=false, removes synthetic archive msg_copy entries for this mailbox+mid,
-    and refreshes scoped dokimasia.contact counters (dropping in_n back to 0 when warranted).
+    Centralized reversal used across review_spam, junk_transition, manual spam_to_junk,
+    Stage-2 upgrades, and delayed VirusTotal hits. Marks prior archive_kept events as
+    provenance='reversed_adverse', trust_credited=false, baseline_applied=false, removes
+    ONLY owned synthetic msg_copy entries (both 'archive' and 'other') plus legacy pre-4B
+    raw-Message-ID 'archive' rows (never touching independently harvested msg_copy rows),
+    and refreshes scoped dokimasia.contact counters (preserving human labels & out_n).
     Strictly mailbox-scoped and idempotent.
     """
     mb = (mailbox or '').strip().lower()
-    mid = (message_id or '').strip()
-    if not mb or not mid:
+    raw_mid = (message_id or '').strip()
+    if not mb or not raw_mid:
         return 0
+    hashed_mid = _baseline.mid_hash(raw_mid)
     cur.execute("SELECT to_regclass('dokimasia.profile_behavior_event') IS NOT NULL")
     if not bool(_first_val(cur.fetchone())):
         return 0
     has_prov = _has_provenance_columns(cur)
-    if has_prov:
+    has_owned = _has_owned_copy_columns(cur)
+    owned_targets: list[tuple[str, int, int, str, str]] = []
+    if has_prov and has_owned:
+        cur.execute(
+            """SELECT event_id, from_addr, owned_msg_copy,
+                      owned_copy_folder, owned_copy_uidvalidity, owned_copy_uid,
+                      owned_copy_mid, owned_copy_folder_class
+                 FROM dokimasia.profile_behavior_event
+                WHERE mailbox = %s
+                  AND message_id = %s
+                  AND kind = 'archive_kept'
+                  AND (trust_credited = true OR baseline_applied = true
+                       OR owned_msg_copy = true OR provenance <> 'reversed_adverse')
+                FOR UPDATE""",
+            (mb, raw_mid),
+        )
+        rows = cur.fetchall() or ()
+        ev_ids: list[int] = []
+        for r in rows:
+            if isinstance(r, dict):
+                ev_id = int(r['event_id'])
+                is_owned = bool(r.get('owned_msg_copy'))
+                ofolder, ouv, ouid, omid, ocls = (
+                    r.get('owned_copy_folder'),
+                    r.get('owned_copy_uidvalidity'),
+                    r.get('owned_copy_uid'),
+                    r.get('owned_copy_mid'),
+                    r.get('owned_copy_folder_class'),
+                )
+            else:
+                ev_id = int(r[0])
+                is_owned = bool(r[2])
+                ofolder, ouv, ouid, omid, ocls = r[3], r[4], r[5], r[6], r[7]
+            ev_ids.append(ev_id)
+            if is_owned and ofolder and ouv is not None and ouid is not None and omid and ocls:
+                owned_targets.append((str(ofolder), int(ouv), int(ouid), str(omid), str(ocls)))
+        if ev_ids:
+            cur.execute(
+                """UPDATE dokimasia.profile_behavior_event
+                      SET provenance = 'reversed_adverse',
+                          trust_credited = false,
+                          baseline_applied = false,
+                          owned_msg_copy = false
+                    WHERE mailbox = %s AND event_id = ANY(%s)""",
+                (mb, ev_ids),
+            )
+    elif has_prov:
         cur.execute(
             """UPDATE dokimasia.profile_behavior_event
                   SET provenance = 'reversed_adverse',
@@ -910,8 +1067,9 @@ def reverse_adverse_archive_credit(cur, mailbox: str, message_id: str, *,
                   AND kind = 'archive_kept'
                   AND (trust_credited = true OR baseline_applied = true OR provenance <> 'reversed_adverse')
             RETURNING event_id, from_addr""",
-            (mb, mid),
+            (mb, raw_mid),
         )
+        rows = cur.fetchall() or ()
     else:
         cur.execute(
             """UPDATE dokimasia.profile_behavior_event
@@ -921,28 +1079,57 @@ def reverse_adverse_archive_credit(cur, mailbox: str, message_id: str, *,
                   AND kind = 'archive_kept'
                   AND baseline_applied = true
             RETURNING event_id, from_addr""",
-            (mb, mid),
+            (mb, raw_mid),
         )
-    rows = cur.fetchall() or ()
+        rows = cur.fetchall() or ()
+
     addrs: set[str] = set()
     for r in rows:
         addr = str((r['from_addr'] if isinstance(r, dict) else r[1]) or '').strip().lower()
         if addr:
             addrs.add(addr)
+
+    deleted_copies = 0
     cur.execute("SELECT to_regclass('dokimasia.msg_copy') IS NOT NULL")
     if bool(_first_val(cur.fetchone())):
-        cur.execute(
-            """DELETE FROM dokimasia.msg_copy
-                WHERE mailbox = %s AND mid = %s AND folder_class = 'archive'""",
-            (mb, mid),
-        )
-        deleted_copies = cur.rowcount or 0
+        # 1. Delete exact owned synthetic copies (covers both 'archive' and 'other' without touching harvested rows).
+        for ofolder, ouv, ouid, omid, ocls in owned_targets:
+            cur.execute(
+                """DELETE FROM dokimasia.msg_copy
+                    WHERE mailbox = %s
+                      AND folder = %s
+                      AND uidvalidity = %s
+                      AND uid = %s
+                      AND mid = %s
+                      AND folder_class = %s""",
+                (mb, ofolder, ouv, ouid, omid, ocls),
+            )
+            deleted_copies += cur.rowcount or 0
+        # 2. Legacy pre-PR-4B synthetic 'archive' copies keyed by raw Message-ID (harvest always uses mid_hash).
+        if raw_mid != hashed_mid:
+            cur.execute(
+                """DELETE FROM dokimasia.msg_copy
+                    WHERE mailbox = %s AND mid = %s AND folder_class = 'archive'""",
+                (mb, raw_mid),
+            )
+            deleted_copies += cur.rowcount or 0
+        elif not has_owned:
+            cur.execute(
+                """DELETE FROM dokimasia.msg_copy
+                    WHERE mailbox = %s AND mid = %s AND folder_class = 'archive'""",
+                (mb, raw_mid),
+            )
+            deleted_copies += cur.rowcount or 0
         if deleted_copies > 0 and not addrs:
-            cur.execute("SELECT from_addr FROM dokimasia.msg WHERE mid = %s", (mid,))
+            cur.execute(
+                "SELECT from_addr FROM dokimasia.msg WHERE mid IN (%s, %s) AND from_addr <> '' LIMIT 1",
+                (hashed_mid, raw_mid),
+            )
             mrow = cur.fetchone()
             maddr = str(_first_val(mrow) or '').strip().lower()
             if maddr:
                 addrs.add(maddr)
+
     if addrs:
         cur.execute("SELECT to_regclass('dokimasia.contact') IS NOT NULL")
         if bool(_first_val(cur.fetchone())):
@@ -991,23 +1178,35 @@ def _reconcile_adverse_reviews(cur, mailbox: str) -> int:
 
 def _apply_baseline_learning(cur, *, mailbox: str, event_id: int, kind: str,
                              target: tuple[str, int, int], mail: dict,
-                             mark_trust_credited: bool = False) -> bool:
-    """Apply a confirmed folder move to msg/msg_copy/contact baseline tables."""
+                             mark_trust_credited: bool = False,
+                             folder_class_override: str | None = None) -> bool:
+    """Apply a confirmed folder move to msg/msg_copy/contact baseline tables.
+
+    Uses ``baseline.mid_hash(message_id)`` consistently with baseline_harvest/rebuild_derived
+    and Migration 034's ``insert_mailbox_msg_copy_if_absent`` RPC so synthetic copies record
+    exact ownership on ``profile_behavior_event`` and never overwrite independently harvested rows.
+    """
     from_addr = (mail.get('from_addr') or '').strip().lower()
     from_dom = (mail.get('from_domain') or '').strip().lower()
-    mid = (mail.get('message_id') or '').strip()
-    if not mid or not from_addr:
+    raw_mid = (mail.get('message_id') or '').strip()
+    if not raw_mid or not from_addr:
         return False
-    folder_class = 'junk' if kind == 'junk_transition' else 'archive' if kind == 'archive_kept' else None
+    msg_mid = _baseline.mid_hash(raw_mid)
+    if folder_class_override in ('archive', 'other', 'junk'):
+        folder_class = folder_class_override
+    else:
+        folder_class = 'junk' if kind == 'junk_transition' else 'archive' if kind == 'archive_kept' else None
     if not folder_class:
         return False
-    if folder_class == 'archive' and not _mail_archive_eligible(mail.get('decision_evidence')):
+    is_positive_credit = folder_class in ('archive', 'other')
+    if is_positive_credit and not _mail_archive_eligible(mail.get('decision_evidence')):
         return False
     cur.execute("SELECT to_regclass('dokimasia.msg_copy') IS NOT NULL AND to_regclass('dokimasia.contact') IS NOT NULL AS ok")
     if not bool(_first_val(cur.fetchone())):
         return False
     has_prov = _has_provenance_columns(cur)
-    if folder_class == 'archive' and mark_trust_credited and has_prov:
+    has_owned = _has_owned_copy_columns(cur)
+    if is_positive_credit and mark_trust_credited and has_prov:
         cur.execute("SAVEPOINT archive_credit_sp")
         try:
             cur.execute(
@@ -1025,35 +1224,82 @@ def _apply_baseline_learning(cur, *, mailbox: str, event_id: int, kind: str,
     sent_ts = mail.get('first_seen')
     sent_at = datetime.fromtimestamp(float(sent_ts), tz=timezone.utc) if sent_ts else now()
     folder, uv, uid = target
-    cur.execute(
-        "SELECT to_regprocedure('dokimasia.upsert_mailbox_msg("
-        "text,text,bigint,bigint,text,text,text,timestamptz,text,text,"
-        "text,text,text,boolean,boolean,integer,text,boolean)') IS NOT NULL"
-    )
-    if bool(_first_val(cur.fetchone())):
+    inserted_owned = False
+    if is_positive_credit:
         cur.execute(
-            """SELECT dokimasia.upsert_mailbox_msg(
-                   %s, %s, %s, %s, %s, %s, 'i',
-                   %s, %s, %s, NULL, NULL, NULL, false, false, NULL, NULL, false
-               )""",
-            (mailbox, folder, int(uv), int(uid), mid, folder_class, sent_at, from_addr, from_dom),
+            "SELECT to_regprocedure('dokimasia.insert_mailbox_msg_copy_if_absent("
+            "text,text,bigint,bigint,text,text,text,timestamptz,text,text)') IS NOT NULL"
         )
+        has_if_absent = bool(_first_val(cur.fetchone()))
+    else:
+        has_if_absent = False
+
+    if has_if_absent:
+        # Reconcile legacy pre-PR-4B raw-Message-ID copy in the same mailbox to prevent double-counting.
+        if raw_mid != msg_mid:
+            cur.execute(
+                """SELECT EXISTS(
+                       SELECT 1 FROM dokimasia.msg_copy
+                        WHERE mailbox = %s AND mid = %s
+                          AND folder_class IN ('inbox', 'archive', 'other')
+                   )""",
+                (mailbox, raw_mid),
+            )
+            has_legacy_raw = bool(_first_val(cur.fetchone()))
+        else:
+            has_legacy_raw = False
+        if not has_legacy_raw:
+            cur.execute(
+                """SELECT dokimasia.insert_mailbox_msg_copy_if_absent(
+                       %s, %s, %s, %s, %s, %s, 'i', %s, %s, %s
+                   )""",
+                (mailbox, folder, int(uv), int(uid), msg_mid, folder_class, sent_at, from_addr, from_dom),
+            )
+            inserted_owned = bool(_first_val(cur.fetchone()))
     else:
         cur.execute(
-            """INSERT INTO dokimasia.msg(mid, sent_at, from_addr, from_dom, direction)
-               VALUES (%s, %s, %s, %s, 'i')
-               ON CONFLICT (mid) DO NOTHING""",
-            (mid, sent_at, from_addr, from_dom),
+            "SELECT to_regprocedure('dokimasia.upsert_mailbox_msg("
+            "text,text,bigint,bigint,text,text,text,timestamptz,text,text,"
+            "text,text,text,boolean,boolean,integer,text,boolean)') IS NOT NULL"
         )
+        if bool(_first_val(cur.fetchone())):
+            cur.execute(
+                """SELECT dokimasia.upsert_mailbox_msg(
+                       %s, %s, %s, %s, %s, %s, 'i',
+                       %s, %s, %s, NULL, NULL, NULL, false, false, NULL, NULL, false
+                   )""",
+                (mailbox, folder, int(uv), int(uid), msg_mid, folder_class, sent_at, from_addr, from_dom),
+            )
+        else:
+            cur.execute(
+                """INSERT INTO dokimasia.msg(mid, sent_at, from_addr, from_dom, direction)
+                   VALUES (%s, %s, %s, %s, 'i')
+                   ON CONFLICT (mid) DO NOTHING""",
+                (msg_mid, sent_at, from_addr, from_dom),
+            )
+            cur.execute(
+                """INSERT INTO dokimasia.msg_copy(mailbox, folder, uid, uidvalidity, mid, folder_class, direction)
+                   VALUES (%s, %s, %s, %s, %s, %s, 'i')
+                   ON CONFLICT (mailbox, folder, uidvalidity, uid) DO NOTHING""",
+                (mailbox, folder, int(uid), int(uv), msg_mid, folder_class),
+            )
+            inserted_owned = bool((cur.rowcount or 0) > 0 and is_positive_credit)
+
+    if inserted_owned and has_owned:
         cur.execute(
-            """INSERT INTO dokimasia.msg_copy(mailbox, folder, uid, uidvalidity, mid, folder_class, direction)
-               VALUES (%s, %s, %s, %s, %s, %s, 'i')
-               ON CONFLICT (mailbox, folder, uidvalidity, uid) DO UPDATE
-                   SET mid = EXCLUDED.mid, folder_class = EXCLUDED.folder_class""",
-            (mailbox, folder, int(uid), int(uv), mid, folder_class),
+            """UPDATE profile_behavior_event
+                  SET owned_msg_copy = true,
+                      owned_copy_folder = %s,
+                      owned_copy_uidvalidity = %s,
+                      owned_copy_uid = %s,
+                      owned_copy_mid = %s,
+                      owned_copy_folder_class = %s
+                WHERE mailbox = %s AND event_id = %s""",
+            (folder, int(uv), int(uid), msg_mid, folder_class, mailbox, event_id),
         )
+
     _refresh_contact_scoped(cur, mailbox, from_addr, fallback_dom=from_dom)
-    if not (folder_class == 'archive' and mark_trust_credited and has_prov):
+    if not (is_positive_credit and mark_trust_credited and has_prov):
         cur.execute(
             "UPDATE profile_behavior_event SET baseline_applied = true WHERE mailbox = %s AND event_id = %s",
             (mailbox, event_id),
@@ -1223,6 +1469,421 @@ def _unified_mail_events(cur, mailbox, poll, old, first, target_mids):
                 kind=kind, target=target, mail=mail,
                 mark_trust_credited=True,
             )
+    return archive_distinct_senders
+
+
+def _load_live_approved_learning_folders(cur, mailbox: str, *, cfg=None) -> dict[str, dict]:
+    """Load live approved_learning context folders for mailbox (filtered by TOML/hard exclusions)."""
+    from . import imap_context as _ic
+    mb = (mailbox or '').strip().lower()
+    if not mb or not LEARNING_ENABLED_FOR_CUSTOM_FOLDERS:
+        return {}
+    cur.execute("SELECT to_regclass('dokimasia.mailbox_context_folder') IS NOT NULL AS ok")
+    if not bool(_first_val(cur.fetchone())):
+        return {}
+    folders_cfg = getattr(cfg, 'folders', None)
+    review_folder = str(getattr(folders_cfg, 'review', '') or '').strip() if folders_cfg is not None else ''
+    spam_folder = str(getattr(folders_cfg, 'spam', '') or '').strip() if folders_cfg is not None else ''
+    context_exclude = tuple(getattr(folders_cfg, 'context_exclude', ()) or ()) if folders_cfg is not None else ()
+    cur.execute(
+        """SELECT folder_id, folder_name, folder_uidvalidity, decided_at,
+                  human_move_count, last_activity_at
+             FROM dokimasia.mailbox_context_folder
+            WHERE mailbox = %s AND status = 'approved_learning'
+            ORDER BY last_activity_at DESC, human_move_count DESC, folder_id ASC""",
+        (mb,),
+    )
+    out: dict[str, dict] = {}
+    for row in cur.fetchall() or ():
+        d = dict(row) if isinstance(row, dict) else {
+            'folder_id': row[0],
+            'folder_name': row[1],
+            'folder_uidvalidity': row[2],
+            'decided_at': row[3],
+            'human_move_count': row[4],
+            'last_activity_at': row[5],
+        }
+        fname = str(d.get('folder_name') or '')
+        if not fname or fname.lower() == 'inbox' or _is_provider_system_folder(fname):
+            continue
+        if _ic.is_context_excluded_folder(
+            fname,
+            review_folder=review_folder,
+            spam_folder=spam_folder,
+            context_exclude=context_exclude,
+        ):
+            continue
+        out[fname] = d
+        if len(out) >= MAX_APPROVED_LEARNING_FOLDERS:
+            break
+    return out
+
+
+def _confirmed_custom_targets(old_maps, first_maps, cur_maps, live_approved: dict[str, dict]):
+    """Confirmed new targets in approved_learning custom folders across old -> first -> current.
+
+    Because a folder MUST exist in old_maps['_custom_learning'] (post-approval anchor) with the
+    exact same (folder_name, uidvalidity) across all three polls, pre-approval messages can never
+    appear in (after - before) — zero retroactive credit by construction.
+    """
+    if not live_approved:
+        return []
+    old_c = (old_maps or {}).get(_CUSTOM_LEARNING_KEY)
+    first_c = (first_maps or {}).get(_CUSTOM_LEARNING_KEY)
+    cur_c = (cur_maps or {}).get(_CUSTOM_LEARNING_KEY)
+    if not (isinstance(old_c, dict) and isinstance(first_c, dict) and isinstance(cur_c, dict)):
+        return []
+    targets: list[tuple[str, tuple[str, int, int]]] = []
+    for fname in sorted(live_approved):
+        orow, frow, crow = old_c.get(fname), first_c.get(fname), cur_c.get(fname)
+        if not (isinstance(orow, (list, tuple)) and isinstance(frow, (list, tuple)) and isinstance(crow, (list, tuple))):
+            continue
+        if len(orow) < 6 or len(frow) < 6 or len(crow) < 6:
+            continue
+        if (orow[0], int(orow[1])) != (frow[0], int(frow[1])) or (frow[0], int(frow[1])) != (crow[0], int(crow[1])):
+            continue
+        rec_uv = live_approved[fname].get('folder_uidvalidity')
+        if rec_uv is not None and int(crow[1]) != int(rec_uv):
+            continue
+        before_uids = set(expand_uids(orow[2]))
+        after_uids = set(expand_uids(frow[2]))
+        final_uids = set(expand_uids(crow[2]))
+        markers = [frow[5], crow[5]]
+        uv = int(crow[1])
+        for uid in sorted(after_uids - before_uids):
+            if uid not in final_uids:
+                continue
+            if not all(available_target(marker, uid) for marker in markers):
+                continue
+            targets.append(('approved_learning', (fname, uv, int(uid))))
+            if len(targets) >= MAX_CHANGES:
+                return targets
+    return targets
+
+
+def _scan_approved_learning_folders(
+    box,
+    existing_rows: dict[str, dict],
+    *,
+    core_roles: dict[str, str],
+    cfg=None,
+    deadline: float | None = None,
+    clock=now,
+) -> dict[str, list]:
+    """Read-only EXAMINE + UID SEARCH scan of live approved_learning folders (isolated from core generations)."""
+    if not LEARNING_ENABLED_FOR_CUSTOM_FOLDERS or not existing_rows:
+        return {}
+    from . import imap_context as _ic
+    folders_cfg = getattr(cfg, 'folders', None)
+    review_folder = str(getattr(folders_cfg, 'review', '') or '').strip() if folders_cfg is not None else ''
+    spam_folder = str(getattr(folders_cfg, 'spam', '') or '').strip() if folders_cfg is not None else ''
+    context_exclude = tuple(getattr(folders_cfg, 'context_exclude', ()) or ()) if folders_cfg is not None else ()
+    core_names = {str(v) for v in (core_roles or {}).values() if v}
+
+    approved_items = [
+        (fname, erow)
+        for fname, erow in existing_rows.items()
+        if erow.get('status') == 'approved_learning'
+    ]
+    if not approved_items:
+        return {}
+    approved_items.sort(
+        key=lambda item: (
+            -(item[1].get('last_activity_at').timestamp() if isinstance(item[1].get('last_activity_at'), datetime) else 0.0),
+            -int(item[1].get('human_move_count') or 0),
+            int(item[1].get('folder_id') or 0),
+            item[0],
+        )
+    )
+
+    out: dict[str, list] = {}
+    for fname, erow in approved_items:
+        if len(out) >= MAX_APPROVED_LEARNING_FOLDERS:
+            break
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        if not fname or fname in core_names or _is_provider_system_folder(fname):
+            continue
+        if _ic.is_context_excluded_folder(
+            fname,
+            box=box,
+            review_folder=review_folder,
+            spam_folder=spam_folder,
+            context_exclude=context_exclude,
+        ):
+            continue
+        try:
+            left = clock()
+            validity = box.select(fname, readonly=True)
+            if type(validity) is not int or validity <= 0:
+                continue
+            rec_uv = erow.get('folder_uidvalidity')
+            if rec_uv is not None and int(rec_uv) != validity:
+                continue
+            uids = membership(box.conn, 'ALL')
+            if len(uids) > MAX_UIDS:
+                continue
+            deleted = membership(box.conn, 'DELETED')
+            if set(deleted) - set(uids):
+                continue
+            out[fname] = [
+                fname,
+                validity,
+                pack_uids(uids),
+                left.isoformat(),
+                clock().isoformat(),
+                {'deleted': pack_uids(deleted)},
+            ]
+        except Exception:
+            continue
+    return out
+
+
+def _evidence_delivery_sha256(evidence) -> str:
+    if isinstance(evidence, str):
+        import json
+        try:
+            evidence = json.loads(evidence)
+        except Exception:
+            return ''
+    if not isinstance(evidence, dict):
+        return ''
+    raw = str(evidence.get('delivery_sha256') or evidence.get('raw_sha256') or '').strip().lower()
+    return raw if len(raw) == 64 and all(c in '0123456789abcdef' for c in raw) else ''
+
+
+def _approved_learning_mail_events(
+    cur,
+    mailbox: str,
+    poll: dict,
+    old: dict,
+    first: dict,
+    custom_target_mids: dict | None,
+    *,
+    cfg=None,
+    archive_distinct_senders: set[str] | frozenset[str] = frozenset(),
+) -> None:
+    """Intake-bound fast-move verification & reversible credit for live approved_learning folders.
+
+    - Requires live ``approved_learning`` consent at credit time under the mailbox lock
+      (demotion/exclusion/reset/UIDVALIDITY change stops credit immediately; zero retroactive credit).
+    - Matches confirmed destination targets against Dokimasia's durable classified INBOX intake
+      record (``mailbox``, ``uidvalidity``/``uid``, ``Message-ID``, ``From``, ``delivery_sha256``
+      when present, trusted ``first_seen``), confirming INBOX disappearance & no concurrent copy.
+    - Rejects direct server-side Sieve bypasses (never seen in INBOX), concurrent copies,
+      ambiguous bindings, and digest mismatches.
+    - Waives ``MIN_HUMAN_ARCHIVE_DWELL_S`` ONLY for confirmed post-delivery moves into
+      ``approved_learning`` folders while preserving burst protection, ``_mail_archive_eligible``,
+      pending Stage-2/deferred-VT blocks, adverse review blocks, and once-per-delivery cap.
+    - Persists synthetic ``folder_class='other'`` copies via ``insert_mailbox_msg_copy_if_absent``
+      with ``baseline.mid_hash`` and exact ownership tracking.
+    """
+    if not LEARNING_ENABLED_FOR_CUSTOM_FOLDERS:
+        return
+    live_approved = _load_live_approved_learning_folders(cur, mailbox, cfg=cfg)
+    if not live_approved:
+        return
+    confirmed = _confirmed_custom_targets(old['maps'], first['maps'], poll['maps'], live_approved)
+    if not confirmed:
+        return
+    before, after, final = inventory(old['maps']), inventory(first['maps']), inventory(poll['maps'])
+    live_non_target = (after.get('inbox', set()) | after.get('review', set())
+                       | final.get('inbox', set()) | final.get('review', set()))
+    old_ts = old['started_at'].timestamp() if old.get('started_at') is not None else None
+    move_ts = first['ended_at'].timestamp() if first.get('ended_at') is not None else None
+    inbox_folder = old['maps']['inbox'][0] if 'inbox' in old['maps'] else 'INBOX'
+
+    candidates = []
+    for _role, target in confirmed:
+        fname = target[0]
+        live_row = live_approved.get(fname)
+        if not live_row:
+            continue
+        decided_at = live_row.get('decided_at')
+        if decided_at is not None and first.get('ended_at') is not None and first['ended_at'] < decided_at:
+            continue
+        peeked = (custom_target_mids or {}).get(target)
+        if not peeked:
+            continue
+        if isinstance(peeked, tuple) and len(peeked) >= 3:
+            mid, peeked_from, peeked_sha = str(peeked[0] or '').strip(), (peeked[1] or '').strip().lower(), str(peeked[2] or '').strip().lower()
+        elif isinstance(peeked, tuple) and len(peeked) == 2:
+            mid, peeked_from, peeked_sha = str(peeked[0] or '').strip(), (peeked[1] or '').strip().lower(), ''
+        else:
+            continue
+        if not mid or not peeked_from:
+            continue
+
+        cur.execute(
+            """SELECT uidvalidity, uid, message_id, from_addr, from_domain, verdict,
+                      category, decision_evidence, first_seen
+                 FROM dokimasia.mail
+                WHERE mailbox = %s AND message_id = %s AND status = 'classified'
+                ORDER BY first_seen DESC LIMIT 5""",
+            (mailbox, mid),
+        )
+        mail_rows = cur.fetchall() or ()
+        if not mail_rows:
+            # Delivery-time server Sieve bypass (never seen in INBOX) -> never earns credit.
+            continue
+        sender_matched = [
+            m for m in mail_rows
+            if (m.get('from_addr') or '').strip().lower() == peeked_from
+        ]
+        if not sender_matched:
+            continue
+        # Fail-closed digest verification whenever the intake record carries delivery_sha256.
+        has_any_digest = any(_evidence_delivery_sha256(m.get('decision_evidence')) for m in sender_matched)
+        if has_any_digest:
+            if not peeked_sha:
+                continue
+            digest_matched = [
+                m for m in sender_matched
+                if _evidence_delivery_sha256(m.get('decision_evidence')) == peeked_sha
+            ]
+            if len(digest_matched) != 1:
+                continue
+            mail = digest_matched[0]
+        else:
+            if len(sender_matched) != 1:
+                # Ambiguous duplicate Message-ID without digest proof -> reject.
+                continue
+            mail = sender_matched[0]
+
+        first_seen_raw = mail.get('first_seen')
+        if first_seen_raw is None:
+            continue
+        try:
+            first_seen_ts = float(first_seen_raw)
+        except (TypeError, ValueError):
+            continue
+        if first_seen_ts <= 0:
+            continue
+        if move_ts is not None and first_seen_ts > move_ts + 60.0:
+            continue
+
+        # Confirm INBOX/review disappearance and reject concurrent copies.
+        source_folder = None
+        source_alias = None
+        observed_departure = False
+        for srole in ('inbox', 'review'):
+            if srole not in old['maps']:
+                continue
+            sfolder = old['maps'][srole][0]
+            cand = (sfolder, int(mail['uidvalidity']), int(mail['uid']))
+            if cand in before.get(srole, set()):
+                if cand in live_non_target:
+                    source_folder = '__concurrent__'
+                else:
+                    source_folder = sfolder
+                    source_alias = cand
+                    observed_departure = True
+                break
+        if source_folder == '__concurrent__':
+            continue
+
+        fast_intake_bound = False
+        if not observed_departure:
+            inbox_cand = (inbox_folder, int(mail['uidvalidity']), int(mail['uid']))
+            if inbox_cand in live_non_target:
+                continue
+            # Fast post-delivery move between old poll and first poll (e.g. delivered t=10s, moved t=15s, polled t=300s).
+            if old_ts is None or first_seen_ts < old_ts - 60.0:
+                continue
+            source_folder = inbox_folder
+            source_alias = inbox_cand
+            fast_intake_bound = True
+
+        candidates.append((target, mid, mail, source_folder, source_alias, observed_departure, fast_intake_bound, first_seen_ts))
+
+    if not candidates:
+        return
+
+    distinct_senders = set(archive_distinct_senders or ())
+    for _t, _mid, m, _sf, _sa, _obs, _fast, _fs in candidates:
+        addr = (m.get('from_addr') or '').strip().lower()
+        if addr:
+            distinct_senders.add(addr)
+    burst = len(distinct_senders) >= AUTOMATED_ARCHIVE_BURST_SENDERS
+    has_prov = _has_provenance_columns(cur)
+
+    for target, mid, mail, source_folder, source_alias, observed_departure, fast_intake_bound, first_seen_ts in candidates:
+        kind = 'archive_kept'
+        weight = WEIGHTS[kind]
+        portal_state = _mail_portal_review_state(
+            cur, mailbox, int(mail['uidvalidity']), int(mail['uid']), mid,
+        )
+        pending_inv = _has_pending_investigation(cur, mailbox, mid)
+        may_credit = False
+
+        if portal_state == 'adverse':
+            provenance = 'reversed_adverse'
+        elif pending_inv:
+            provenance = 'pending_investigation'
+        elif burst:
+            provenance = 'automated_suspect'
+        else:
+            # Waive MIN_HUMAN_ARCHIVE_DWELL_S ONLY for confirmed moves into approved_learning folders.
+            if fast_intake_bound or (move_ts is not None and (move_ts - first_seen_ts) < MIN_HUMAN_ARCHIVE_DWELL_S):
+                provenance = 'approved_folder_rule'
+            elif observed_departure and move_ts is not None and (move_ts - first_seen_ts) >= MIN_HUMAN_ARCHIVE_DWELL_S:
+                provenance = 'approved_folder_human'
+            else:
+                provenance = 'approved_folder_unknown'
+
+            verdict_lc = str(mail.get('verdict') or '').strip().lower()
+            verdict_ok = (verdict_lc == 'safe') or (portal_state == 'approved')
+            may_credit = bool(verdict_ok and _mail_archive_eligible(mail.get('decision_evidence')))
+            if may_credit and has_prov:
+                cur.execute(
+                    """SELECT EXISTS(
+                           SELECT 1 FROM profile_behavior_event
+                            WHERE mailbox = %s AND message_id = %s
+                              AND (trust_credited = true OR provenance = 'reversed_adverse')
+                       )""",
+                    (mailbox, mid),
+                )
+                if bool(_first_val(cur.fetchone())):
+                    may_credit = False
+
+        if has_prov:
+            cur.execute(
+                """INSERT INTO profile_behavior_event
+                       (mailbox, poll_id, event_key, kind, reason, starts_at, ends_at, weight,
+                        source_alias, target_alias, message_id, from_addr, source_folder,
+                        target_folder, mail_verdict, baseline_applied, provenance, trust_credited)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, false, %s, false)
+                   ON CONFLICT DO NOTHING
+                   RETURNING event_id""",
+                (mailbox, poll['poll_id'], digest(['approved_learning', list(target)]), kind,
+                 'approved_context_folder_move', old['started_at'], first['ended_at'], weight,
+                 Json(list(source_alias)) if source_alias else None, Json(list(target)),
+                 mid, mail['from_addr'], source_folder, target[0], mail['verdict'], provenance),
+            )
+        else:
+            cur.execute(
+                """INSERT INTO profile_behavior_event
+                       (mailbox, poll_id, event_key, kind, reason, starts_at, ends_at, weight,
+                        source_alias, target_alias, message_id, from_addr, source_folder,
+                        target_folder, mail_verdict, baseline_applied)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, false)
+                   ON CONFLICT DO NOTHING
+                   RETURNING event_id""",
+                (mailbox, poll['poll_id'], digest(['approved_learning', list(target)]), kind,
+                 'approved_context_folder_move', old['started_at'], first['ended_at'], weight,
+                 Json(list(source_alias)) if source_alias else None, Json(list(target)),
+                 mid, mail['from_addr'], source_folder, target[0], mail['verdict']),
+            )
+        ins = cur.fetchone()
+        if not ins:
+            continue
+        if may_credit:
+            _apply_baseline_learning(
+                cur, mailbox=mailbox, event_id=ins['event_id'],
+                kind=kind, target=target, mail=mail,
+                mark_trust_credited=True,
+                folder_class_override='other',
+            )
 
 
 def _pilot_row(cur, mailbox):
@@ -1234,7 +1895,8 @@ def _pilot_row(cur, mailbox):
 
 
 def apply_round(cur, mailbox, expected, started, ended, maps, bindings_at_start, *,
-                target_mids=None, unified_default: bool = False):
+                target_mids=None, custom_target_mids=None, unified_default: bool = False,
+                cfg=None):
     pilot_row = _pilot_row(cur, mailbox)
     if pilot_row is not None and not pilot_row['active']:
         return None
@@ -1268,13 +1930,24 @@ def apply_round(cur, mailbox, expected, started, ended, maps, bindings_at_start,
             stable = {a: ident for a, ident in bindings.items() if bindings_at_start.get(a) == ident}
             if len(prior) >= 2 and previous['status'] == 'complete' and prior[1]['epoch_at'] == poll['epoch_at']:
                 _mail_events(cur, mailbox, pilot_row, poll, prior[1], previous, stable)
+                arch_senders = set()
                 if target_mids:
-                    _unified_mail_events(cur, mailbox, poll, prior[1], previous, target_mids)
+                    arch_senders = _unified_mail_events(cur, mailbox, poll, prior[1], previous, target_mids) or set()
+                if custom_target_mids:
+                    _approved_learning_mail_events(
+                        cur, mailbox, poll, prior[1], previous, custom_target_mids,
+                        cfg=cfg, archive_distinct_senders=arch_senders,
+                    )
             _human_events(cur, mailbox, poll, poll['epoch_at'])
             _score(cur, mailbox, poll, previous, stable)
         else:
             if len(prior) >= 2 and previous['status'] == 'complete' and prior[1]['epoch_at'] == poll['epoch_at']:
-                _unified_mail_events(cur, mailbox, poll, prior[1], previous, target_mids or {})
+                arch_senders = _unified_mail_events(cur, mailbox, poll, prior[1], previous, target_mids or {}) or set()
+                if custom_target_mids:
+                    _approved_learning_mail_events(
+                        cur, mailbox, poll, prior[1], previous, custom_target_mids,
+                        cfg=cfg, archive_distinct_senders=arch_senders,
+                    )
     return poll and poll['status']
 
 
@@ -1310,7 +1983,7 @@ def _unified_fallback(review, cfg=None):
 
 MAX_DISCOVERY_FOLDERS_PER_POLL = 20
 DISCOVERY_RULE_BURST_THRESHOLD = 5
-LEARNING_ENABLED_FOR_CUSTOM_FOLDERS = False  # Strictly disabled in PR 4A; enabled in PR 4B.
+LEARNING_ENABLED_FOR_CUSTOM_FOLDERS = True
 _CATCHALL_HINT_TOKENS = frozenset({
     'newsletter', 'newsletters', 'nieuwsbrief', 'nieuwsbrieven',
     'notification', 'notifications', 'notificaties', 'alerts', 'alert',
@@ -1404,7 +2077,7 @@ def _load_existing_context_folders(cur, mailbox: str) -> dict[str, dict]:
         """SELECT folder_id, folder_name, folder_uidvalidity, status, revision,
                   provider_kind, discovery_source, message_count, uidnext,
                   human_move_count, rule_move_count, noise_flags,
-                  last_seen_at, last_activity_at
+                  last_seen_at, last_activity_at, decided_at
              FROM dokimasia.mailbox_context_folder
             WHERE mailbox = %s""",
         (mb,),
@@ -1417,7 +2090,7 @@ def _load_existing_context_folders(cur, mailbox: str) -> dict[str, dict]:
             'discovery_source': row[6], 'message_count': row[7], 'uidnext': row[8],
             'human_move_count': row[9], 'rule_move_count': row[10],
             'noise_flags': list(row[11] or ()), 'last_seen_at': row[12],
-            'last_activity_at': row[13],
+            'last_activity_at': row[13], 'decided_at': row[14],
         }
         out[str(r['folder_name'])] = r
     return out
@@ -1712,15 +2385,49 @@ def run_round(dsn, imap, review, *, cfg=None):
     started = now()
     scan_deadline = time.monotonic() + MAX_SCAN.total_seconds()
     target_mids: dict[tuple[str, int, int], str] = {}
+    custom_target_mids: dict[tuple[str, int, int], tuple[str, str, str]] = {}
     ctx_discovery: dict | None = None
     try:
         box.connect()
         started, ended, maps = scan(box, fallback, known, strict=legacy_scope)
+        core_roles = {
+            role: str(row[0])
+            for role, row in (maps or {}).items()
+            if role != _CUSTOM_LEARNING_KEY and row
+        }
         if (maps and len(previous) >= 2 and previous[0]['status'] == 'complete'
                 and contiguous(previous[0], started, maps)):
             confirmed = _confirmed_targets(previous[1]['maps'], previous[0]['maps'], maps)
             if 0 < len(confirmed) <= MAX_CHANGES:
                 target_mids = peek_message_ids(box, [t for _role, t in confirmed])
+        # Isolated read-only scan of live approved_learning folders within remaining MAX_SCAN budget;
+        # stored under _CUSTOM_LEARNING_KEY so core generations() and Archive/Junk continuity stay untouched.
+        if maps and LEARNING_ENABLED_FOR_CUSTOM_FOLDERS and existing_ctx and time.monotonic() < scan_deadline - 2.0:
+            try:
+                custom_maps = _scan_approved_learning_folders(
+                    box,
+                    existing_ctx,
+                    core_roles=core_roles,
+                    cfg=cfg,
+                    deadline=scan_deadline - 1.5,
+                )
+                if custom_maps:
+                    maps[_CUSTOM_LEARNING_KEY] = custom_maps
+                    if (len(previous) >= 2 and previous[0]['status'] == 'complete'
+                            and contiguous(previous[0], started, maps)):
+                        live_approved_at_scan = {
+                            fn: row for fn, row in existing_ctx.items()
+                            if row.get('status') == 'approved_learning' and fn in custom_maps
+                        }
+                        confirmed_custom = _confirmed_custom_targets(
+                            previous[1]['maps'], previous[0]['maps'], maps, live_approved_at_scan,
+                        )
+                        if 0 < len(confirmed_custom) <= MAX_CHANGES:
+                            custom_target_mids = peek_custom_learning_targets(
+                                box, [t for _role, t in confirmed_custom],
+                            )
+            except Exception as exc:
+                log.warning('approved_learning scan skipped (%s)', type(exc).__name__)
         # Isolated hybrid context-folder discovery within remaining MAX_SCAN budget;
         # never alters core maps/generations or interrupts core poll continuity.
         if time.monotonic() < scan_deadline - 2.0:
@@ -1730,7 +2437,6 @@ def run_round(dsn, imap, review, *, cfg=None):
                     prev_in = inventory(previous[0]['maps']).get('inbox', set())
                     cur_in = inventory(maps).get('inbox', set())
                     inbox_vanished = len(prev_in - cur_in)
-                core_roles = {role: str(row[0]) for role, row in (maps or {}).items() if row}
                 ctx_discovery = discover_context_folders_in_session(
                     box,
                     mailbox,
@@ -1753,7 +2459,10 @@ def run_round(dsn, imap, review, *, cfg=None):
     with transaction(dsn, statement_timeout_ms=5000, lock_timeout_ms=1000) as cur:
         res = apply_round(
             cur, mailbox, expected, started, ended, maps, bindings,
-            target_mids=target_mids, unified_default=True,
+            target_mids=target_mids,
+            custom_target_mids=custom_target_mids,
+            unified_default=True,
+            cfg=cfg,
         )
     if ctx_discovery and ctx_discovery.get('listed_ok'):
         try:
