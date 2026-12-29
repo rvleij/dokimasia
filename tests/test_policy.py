@@ -23,9 +23,10 @@ class PolicyTest(unittest.TestCase):
         self.assertEqual((d.action, d.colour, d.route), ("flag_only", "red", ""))
 
     def test_high_confidence_hard_signals_quarantine_even_when_model_says_safe(self):
-        """OpenPhish, VT malicious, weaponized attachment, and prompt injection quarantine immediately."""
+        """Exact public-intel URLs, corroborated hosts, VT malicious, weaponized attachment, and prompt injection quarantine immediately."""
         for code in (
-            "openphish_host",
+            "public_intel_url_exact",
+            "public_intel_corroborated_host",
             "virustotal_malicious",
             "weaponized_attachment_active_content",
             "prompt_injection_suspected",
@@ -70,6 +71,8 @@ class PolicyTest(unittest.TestCase):
         # Calibration still attributes multi-tenant OpenPhish to the openphish_host family
         self.assertIn("openphish_host", signals_mod.extract_signal_tags(sig_mt))
 
+        # Wave 3: Single-feed bare OpenPhish host stays flagged at Level-1 review in INBOX;
+        # exact malicious URL matches quarantine immediately at Level 3.
         sig_ded = signals_mod.rule_signals(
             msg,
             brands=(),
@@ -82,10 +85,30 @@ class PolicyTest(unittest.TestCase):
             public_intel={"openphish_hosts": [{"host": "evil-login.store", "multi_tenant": False}]},
         )
         self.assertIn("openphish_host", sig_ded["signal_codes"])
-        self.assertTrue(is_high_confidence_hard(sig_ded))
+        self.assertFalse(is_high_confidence_hard(sig_ded))
         d_ded = decide(V("safe", conf=0.9), sig_ded)
-        self.assertEqual((d_ded.action, d_ded.colour, d_ded.level, d_ded.route), ("flag_and_move", "red", 3, "review"))
-        self.assertEqual(plan_action(d_ded, sig_ded, target_folder="AI Quarantine").kind, "quarantine_move")
+        self.assertEqual((d_ded.action, d_ded.colour, d_ded.level, d_ded.route), ("flag_only", "yellow", 1, ""))
+        self.assertEqual(plan_action(d_ded, sig_ded, target_folder="AI Quarantine").kind, "flag_inbox")
+
+        sig_exact = signals_mod.rule_signals(
+            msg,
+            brands=(),
+            brand_domains={},
+            authserv="mail.example.com",
+            history_hits=2,
+            sent_to=1,
+            thread_level=0,
+            trusted=(),
+            public_intel={
+                "exact_url_matches": [{"feed": "openphish_host", "host": "evil-login.store", "threat_kind": "phishing"}],
+                "openphish_hosts": [{"host": "evil-login.store", "multi_tenant": False}],
+            },
+        )
+        self.assertIn("public_intel_url_exact", sig_exact["signal_codes"])
+        self.assertTrue(is_high_confidence_hard(sig_exact))
+        d_exact = decide(V("safe", conf=0.9), sig_exact)
+        self.assertEqual((d_exact.action, d_exact.colour, d_exact.level, d_exact.route), ("flag_and_move", "red", 3, "review"))
+        self.assertEqual(plan_action(d_exact, sig_exact, target_folder="AI Quarantine").kind, "quarantine_move")
 
     def test_review_and_suspicious_stay_flagged_in_inbox(self):
         """Tiered quarantine: level 1 (review) and level 2 (suspicious) stay flagged in INBOX."""

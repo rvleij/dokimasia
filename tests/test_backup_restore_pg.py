@@ -445,6 +445,7 @@ class BackupAndThreeStepRestorePGTests(DecisionFixture, unittest.TestCase):
             set(parsed["counts"].keys()),
             {
                 "public_threat_host_active",
+                "public_threat_url_hash_active",
                 "public_feed_sync",
                 "public_tactic_memory_active",
                 "sender_infra",

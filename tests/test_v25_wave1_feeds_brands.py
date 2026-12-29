@@ -74,12 +74,31 @@ class Wave1OfflineTests(unittest.TestCase):
                     authserv="mx.mailbox.test",
                     public_intel={"openphish_hosts": entries},
                 )
-                self.assertEqual(sig["floor"], "suspicious")
+                # Dedicated bare host is NEVER masked by earlier multi-tenant entries; in Wave 3+
+                # bare single-feed hosts route to Level-1 review while exact URL matches hit Level 3.
+                self.assertEqual(sig["floor"], "review")
                 self.assertIn("openphish_host", sig["signal_codes"])
-                self.assertTrue(policy.is_high_confidence_hard(sig))
+                self.assertIn("openphish_multi_tenant_host", sig["signal_codes"])
+                self.assertFalse(policy.is_high_confidence_hard(sig))
+
+                sig_exact = signals.rule_signals(
+                    msg,
+                    brands=(),
+                    brand_domains={},
+                    authserv="mx.mailbox.test",
+                    public_intel={
+                        "openphish_hosts": entries,
+                        "exact_url_matches": [
+                            {"feed": "openphish_host", "host": "z-dedicated-phish.test", "threat_kind": "phishing"},
+                        ],
+                    },
+                )
+                self.assertEqual(sig_exact["floor"], "phishing")
+                self.assertIn("public_intel_url_exact", sig_exact["signal_codes"])
+                self.assertTrue(policy.is_high_confidence_hard(sig_exact))
                 plan = policy.plan_action(
-                    policy.decide(self._verdict(verdict="safe", confidence=0.95), sig),
-                    sig,
+                    policy.decide(self._verdict(verdict="safe", confidence=0.95), sig_exact),
+                    sig_exact,
                     target_folder=policy.DEFAULT_QUARANTINE_FOLDER,
                 )
                 self.assertEqual(plan.kind, "quarantine_move")
@@ -249,22 +268,42 @@ class Wave1OfflineTests(unittest.TestCase):
         self.assertEqual(r_cold.get("blocked_reason"), "public_intel_match")
         self.assertIn("public_intel_match", r_cold.get("blocked_reasons") or [])
 
-        # 7. Dedicated OpenPhish host & unclassified legacy matched=True -> ALWAYS BLOCKED even with Sent proof.
+        # 7. Exact malicious URL match & unclassified legacy matched=True -> ALWAYS BLOCKED
+        # even with Sent proof AND matching link_history.
         sent_ev = {
             "sent_solicitation_proof": True,
             "tool_outcomes": [{"tool": "get_thread_history", "status": "corroborated"}],
         }
         for hard_pi in (
-            {"openphish_hosts": [{"host": "evil-phish.test", "multi_tenant": False}]},
+            {"exact_url_matches": [{"feed": "openphish", "host": "evil-phish.test", "threat_kind": "phishing"}]},
             {"matched": True},
         ):
             r_hard = investigator.verify_evidence_contract(
                 phase1_level=1, phase1_verdict="review", signals=mt_sig,
                 verdict_obj=self._verdict(), payment={}, inv_result=inv_safe,
+                link_history={"evil-phish.test"},
                 pub_intel=hard_pi, tool_evidence=sent_ev,
             )
             self.assertEqual(r_hard["outcome"], "keep_human")
             self.assertEqual(r_hard["reason"], "public_intel_match")
+
+        # 7b. Wave 3: Single-feed bare OpenPhish host is Level-1 soft review — blocked without
+        # host-specific link_history even with Sent proof, clearable with link_history + grounding.
+        bare_op_pi = {"openphish_hosts": [{"host": "evil-phish.test", "multi_tenant": False}]}
+        r_bare_blocked = investigator.verify_evidence_contract(
+            phase1_level=1, phase1_verdict="review", signals=mt_sig,
+            verdict_obj=self._verdict(), payment={}, inv_result=inv_safe,
+            pub_intel=bare_op_pi, tool_evidence=sent_ev,
+        )
+        self.assertEqual(r_bare_blocked["outcome"], "keep_human")
+        self.assertEqual(r_bare_blocked.get("blocked_reason"), "public_intel_match")
+        r_bare_ok = investigator.verify_evidence_contract(
+            phase1_level=1, phase1_verdict="review", signals=mt_sig,
+            verdict_obj=self._verdict(), payment={}, inv_result=inv_safe,
+            link_history={"evil-phish.test"},
+            pub_intel=bare_op_pi, tool_evidence=sent_ev,
+        )
+        self.assertEqual(r_bare_ok["outcome"], "soft_clear")
 
         # 8. flag_investigation.evaluate_lowering keeps ungrounded disposable blocked, allows two-way.
         dec_ungrounded = flag_investigation.evaluate_lowering(

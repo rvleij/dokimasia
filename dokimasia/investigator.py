@@ -2026,12 +2026,8 @@ class ToolBelt:
 
         raw_dom_norm = str(raw_dom or "").strip().lower().rstrip(".")
         shared_platform = bool(
-            features.is_shared_mailbox_domain(dom)
-            or public_intel.is_multi_tenant_host(dom)
-            or (raw_dom_norm and (
-                features.is_shared_mailbox_domain(raw_dom_norm)
-                or public_intel.is_multi_tenant_host(raw_dom_norm)
-            ))
+            features.is_shared_or_multi_tenant_host(dom)
+            or (raw_dom_norm and features.is_shared_or_multi_tenant_host(raw_dom_norm))
         )
         recorded = {
             "domain": dom,
@@ -2780,10 +2776,8 @@ def _aged_domain_entry(tool_evidence: dict | None, sender_domain: str) -> tuple[
         return None
     sender_reg = public_suffix.registrable_domain(norm_sender, require_known_suffix=True) or norm_sender
     if (
-        features.is_shared_mailbox_domain(norm_sender)
-        or features.is_shared_mailbox_domain(sender_reg)
-        or public_intel.is_multi_tenant_host(norm_sender)
-        or public_intel.is_multi_tenant_host(sender_reg)
+        features.is_shared_or_multi_tenant_host(norm_sender)
+        or features.is_shared_or_multi_tenant_host(sender_reg)
     ):
         return None
     candidates = [sender_reg]
@@ -2815,8 +2809,7 @@ def _valid_aged_domain_proof(sender_reg: str, entry: dict) -> dict[str, Any] | N
     if (
         not norm_reg
         or entry.get("shared_platform") is True
-        or features.is_shared_mailbox_domain(norm_reg)
-        or public_intel.is_multi_tenant_host(norm_reg)
+        or features.is_shared_or_multi_tenant_host(norm_reg)
     ):
         return None
     rdap_part = entry.get("rdap") if isinstance(entry.get("rdap"), dict) else {}
@@ -2915,8 +2908,8 @@ def _extract_posture_young_flags(posture: Any) -> tuple[bool, bool]:
 
 
 def _exact_openphish_hit(pub_intel) -> bool:
-    """Accept only an explicit structured local feed match (`multi_tenant=False`) on a non-shared host."""
-    return bool(public_intel.classify_public_intel(pub_intel)["verified_dedicated_hosts"])
+    """True only for high-confidence public-intel matches (exact URL SHA-256 or future corroborated host)."""
+    return bool(public_intel.classify_public_intel(pub_intel)["high_confidence_hard"])
 
 
 def _dsn_payload_has_independent_threat(signals, payment, pub_intel=None, asks=None) -> bool:
@@ -3232,7 +3225,7 @@ def verify_evidence_contract(
 
     # 3. CLEARANCE / LOWERING PATH (inv_level < p1_level, or pending level-0 required investigation).
     pi = pub_intel if isinstance(pub_intel, dict) else {}
-    pi_cls = public_intel.classify_public_intel(pi)
+    pi_cls = public_intel.classify_public_intel(pi, signal_codes=sig.get("signal_codes"))
     pay = payment if isinstance(payment, dict) else {}
 
     # A Stage-1 model-only "suspicious" (level 2 with no hard rule and rule floor < suspicious)
@@ -3773,7 +3766,8 @@ def verify_evidence_contract(
             "ics_external_link", "office_external_link", "risky_attachment",
             "hidden_html_text", "mime_divergence", "flood_buried_alert_candidate",
             "mixed_script_display", "foreign_brand_dkim_fail",
-            "disposable_email", "openphish_multi_tenant_host",
+            "disposable_email", "openphish_host", "openphish_multi_tenant_host",
+            "public_intel_url_exact", "public_intel_corroborated_host",
             "rspamd_threshold", "tactic_memory", "public_tactic_memory",
             "community_tactic_match", "abused_saas_novelty",
         })

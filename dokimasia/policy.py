@@ -12,8 +12,11 @@ MAX_ROLE_DESCRIPTION_CHARS = 300
 
 # Provable, high-confidence hard signals that trigger immediate quarantine even if
 # the LLM disagreed (e.g. prompt injection attempting to coerce a "safe" verdict).
+# Single-feed bare `openphish_host` is intentionally NOT here (demoted to Level-1 review in v2026.12.25);
+# exact URL SHA-256 matches (`public_intel_url_exact`) and future corroborated hosts stay Level-3 hard.
 HIGH_CONFIDENCE_HARD_CODES = frozenset({
-    "openphish_host",
+    "public_intel_url_exact",
+    "public_intel_corroborated_host",
     "virustotal_malicious",
     "weaponized_attachment_active_content",
     "prompt_injection_suspected",
@@ -55,10 +58,10 @@ class Decision:
 def is_high_confidence_hard(signals: dict | None) -> bool:
     """True when provable high-confidence malware/phishing signals fired.
 
-    Covers OpenPhish active phishing hosts, VirusTotal malicious detections,
-    weaponized attachment active content, and suspected prompt injection.
-    Borderline/softer hard signals (brand DMARC fail, lookalike, link-text
-    mismatch, own-address spoof, IBAN change) stay flagged in INBOX until confirmed.
+    Covers exact public-intel phishing URL matches (`public_intel_url_exact`),
+    VirusTotal malicious detections, weaponized attachment active content, and
+    suspected prompt injection. Single-feed bare OpenPhish host matches and
+    borderline/softer hard signals stay in INBOX for grounded review.
     """
     if not isinstance(signals, dict):
         return False
@@ -80,12 +83,8 @@ def is_high_confidence_hard(signals: dict | None) -> bool:
         low = str(hit).lower()
         if (
             "virustotal:" in low
-            or (
-                "openphish" in low
-                and "gedeeld platform" not in low
-                and "shared platform" not in low
-                and "multi_tenant" not in low
-            )
+            or "phishing-url" in low
+            or "public_intel_url_exact" in low
             or "prompt-injectie" in low
             or "prompt injection" in low
             or "actieve inhoud" in low

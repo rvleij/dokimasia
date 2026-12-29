@@ -53,9 +53,32 @@ class Wave3PublicIntelOfflineTests(unittest.TestCase):
                 "openphish_hosts": [{"host": "djicameradrones.store", "multi_tenant": False}],
             },
         )
-        self.assertEqual(sig["floor"], "suspicious")
+        self.assertEqual(sig["floor"], "review")
+        self.assertFalse(sig["hard"])
         self.assertTrue(any("wegwerp-e-maildomein" in h for h in sig["hits"]))
         self.assertTrue(any("OpenPhish: djicameradrones.store" in h for h in sig["hits"]))
+
+        sig_exact = signals.rule_signals(
+            msg,
+            brands=tuple(brand_domains.VERIFIED),
+            brand_domains=brand_domains.VERIFIED,
+            authserv="mail.example.com",
+            history_hits=0,
+            sent_to=0,
+            thread_level=0,
+            trusted=(),
+            public_intel={
+                "disposable_sender": False,
+                "exact_url_matches": [
+                    {"feed": "openphish_host", "host": "djicameradrones.store", "threat_kind": "phishing"},
+                ],
+                "openphish_hosts": [{"host": "djicameradrones.store", "multi_tenant": False}],
+            },
+        )
+        self.assertEqual(sig_exact["floor"], "phishing")
+        self.assertTrue(sig_exact["hard"])
+        self.assertIn("public_intel_url_exact", sig_exact["signal_codes"])
+        self.assertTrue(any("OpenPhish: djicameradrones.store" in h for h in sig_exact["hits"]))
 
     def test_expanded_nl_brands_catch_lookalikes(self):
         pool = brand_domains.flatten(brand_domains.VERIFIED)

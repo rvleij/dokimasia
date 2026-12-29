@@ -1151,6 +1151,8 @@ def statistics_overview(conn, labels) -> dict:
                     'state': info['state'],
                     'usable': bool(info['usable']),
                     'item_count': int(info['item_count']),
+                    'url_hash_count': int(info.get('url_hash_count') or 0),
+                    'url_hash_coverage': str(info.get('url_hash_coverage') or ''),
                     'synced_at': info['synced_at'],
                     'age_seconds': info['age_seconds'],
                     'ttl_seconds': info['ttl_seconds'],

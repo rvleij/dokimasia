@@ -142,10 +142,17 @@ class ConsumerProviderComparisons(unittest.TestCase):
         self.assertIn("prompt_injection_suspected", sig_pi["signal_codes"])
         self.assertTrue(sig_pi["hard"])
 
-        # OpenPhish host raises non-lowerable suspicious floor.
+        # Bare OpenPhish host raises review; exact malicious URL raises hard phishing floor.
         sig_op = check(letter(), public_intel={"openphish_hosts": [{"host": "example.test"}]})
         self.assertIn("openphish_host", sig_op["signal_codes"])
-        self.assertEqual(sig_op["floor"], "suspicious")
+        self.assertEqual(sig_op["floor"], "review")
+        sig_op_exact = check(
+            letter(),
+            public_intel={"exact_url_matches": [{"feed": "openphish_host", "host": "example.test"}]},
+        )
+        self.assertIn("public_intel_url_exact", sig_op_exact["signal_codes"])
+        self.assertEqual(sig_op_exact["floor"], "phishing")
+        self.assertTrue(sig_op_exact["hard"])
 
         # Thread pivot stays active.
         sig_piv = check(letter(), thread_pivot={"participant_shift": True})
@@ -154,7 +161,7 @@ class ConsumerProviderComparisons(unittest.TestCase):
 
         # personal_display_impersonation on posteo.de is NEVER exempted from identity_domain_shared in Stage 2.
         rdap_de = rdap.fetch_domain_age("posteo.de")
-        self.assertEqual((rdap_de["status"], rdap_de["reason"]), ("unavailable", "unsupported_tld"))
+        self.assertEqual((rdap_de["status"], rdap_de["reason"]), ("unavailable", "shared_platform_host"))
         v_safe = classify.Verdict(verdict="safe", confidence=0.93, category="correspondence")
         inv_safe = {"verdict": "safe", "confidence": 0.94, "pivot_detected": False}
         tool_ev = {

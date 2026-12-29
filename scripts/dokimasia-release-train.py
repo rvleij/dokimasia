@@ -451,6 +451,7 @@ def _clean_untracked_overlap(target_sha: str, *, cwd: Path = ROOT) -> None:
 
 _PROOF_REGCLASS_OBJECTS = (
     "dokimasia.public_threat_host",
+    "dokimasia.public_threat_url_hash",
     "dokimasia.public_feed_sync",
     "dokimasia.public_tactic_memory",
     "dokimasia.sender_infra",
@@ -483,6 +484,10 @@ _PROOF_PG_SQL = (
     "'public_threat_host_active', COALESCE(("
     "SELECT json_agg(json_build_array(feed, cnt) ORDER BY feed) "
     "FROM (SELECT feed, count(*)::int AS cnt FROM dokimasia.public_threat_host WHERE active GROUP BY feed) s"
+    "), '[]'::json), "
+    "'public_threat_url_hash_active', COALESCE(("
+    "SELECT json_agg(json_build_array(feed, cnt) ORDER BY feed) "
+    "FROM (SELECT feed, count(*)::int AS cnt FROM dokimasia.public_threat_url_hash WHERE active GROUP BY feed) s"
     "), '[]'::json), "
     "'public_feed_sync', COALESCE(("
     "SELECT json_agg(json_build_array(feed, item_count, status) ORDER BY feed) "

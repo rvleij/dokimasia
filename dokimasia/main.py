@@ -620,6 +620,9 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
     vt_mode = "dry_run" if dry_run else ("enabled" if (vt_api_key_set or vt) else "disabled")
     candidates = brand_candidates.eligible(msg, vt=vt, **gate_args)
     link_hosts_local = list(dict.fromkeys(h for h in (features.safe_url_hostname(l["href"]) for l in all_links) if h))
+    # HTML and plain-text `all_links` supply both exact URL-hash matching (`public_intel_url_exact`)
+    # and host-level matching; QR, OCR, and attachment links supply host-level evidence.
+    link_urls_local = [str(l["href"]) for l in all_links if isinstance(l, dict) and l.get("href")]
     public_intel_enabled = True
     try:
         from . import instance as _instance
@@ -632,19 +635,28 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
             pub_intel = {
                 "disposable_sender": False,
                 "disposable_domain": "",
+                "exact_url_matches": [],
                 "openphish_hosts": [],
                 "stale_feeds": [],
+                "url_hash_coverage": "disabled",
                 "unavailable": False,
                 "disabled": True,
             }
             step.finish("skipped", matched=False)
         else:
             pub_intel = public_intel.check_local(
-                store, domain, link_hosts_local + list(qr_hosts) + att_link_hosts_all + ocr_link_hosts,
+                store,
+                domain,
+                link_hosts_local + list(qr_hosts) + att_link_hosts_all + ocr_link_hosts,
+                link_urls=link_urls_local,
             )
             step.finish(
                 "ok",
-                matched=bool(pub_intel.get("disposable_sender") or pub_intel.get("openphish_hosts")),
+                matched=bool(
+                    pub_intel.get("disposable_sender")
+                    or pub_intel.get("exact_url_matches")
+                    or pub_intel.get("openphish_hosts")
+                ),
             )
     from . import tone as tone_mod
     from . import conversation as conv_mod
@@ -1539,7 +1551,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         evidence['shape_mark'] = True
     if sig.get('vt_context'):
         evidence['vt_context'] = sig['vt_context']
-    if pub_intel.get('disposable_sender') or pub_intel.get('openphish_hosts'):
+    if pub_intel.get('disposable_sender') or pub_intel.get('exact_url_matches') or pub_intel.get('openphish_hosts'):
         evidence['public_intel'] = pub_intel
     if infra_drift.get('drifted'):
         evidence['infra_drift'] = {

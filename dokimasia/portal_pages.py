@@ -19,7 +19,9 @@ SIGNAL_LABELS = {
     'nieuwe_vorm': 'Nieuwe vorm',
     'brand_mismatch': 'Merkmismatch',
     'disposable_email': 'Wegwerpdomein',
-    'openphish_host': 'OpenPhish',
+    'public_intel_url_exact': 'OpenPhish (exacte URL)',
+    'public_intel_corroborated_host': 'Publieke feeds (bevestigde host)',
+    'openphish_host': 'OpenPhish (host)',
     'rdap_young': 'Jong domein (<90d)',
     'tactic_memory': 'Eigen geheugen',
     'public_tactic_memory': 'Publiek geheugen',
@@ -338,7 +340,9 @@ def _short_measured_line(measured: dict | None) -> str:
     if isinstance(pi, dict):
         if pi.get('disposable_domain'):
             bits.append(i18n.t('portal.measured.disposable', domain=pi['disposable_domain']))
-        if pi.get('openphish_hosts'):
+        if pi.get('exact_url_matches'):
+            bits.append(i18n.t('portal.measured.openphish_url_exact'))
+        elif pi.get('openphish_hosts'):
             bits.append(i18n.t('portal.measured.openphish'))
     if measured.get('tactic_matches'):
         bits.append(i18n.t('portal.measured.tactics', n=len(measured['tactic_matches'])))

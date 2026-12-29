@@ -1175,8 +1175,7 @@ def lookup_sender_age_posture_r1(
     if (
         not dom
         or not rdap.public_registration(dom)
-        or _features.is_shared_mailbox_domain(dom)
-        or _features.is_multi_tenant_host(dom)
+        or _features.is_shared_or_multi_tenant_host(dom)
     ):
         return {
             "eligible": False,

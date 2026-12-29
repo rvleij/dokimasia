@@ -282,7 +282,14 @@ def _default_transport(url: str, timeout: float) -> tuple[int, bytes]:
 def fetch_domain_age(domain: str, *, timeout: float = TIMEOUT_S,
                      transport=_default_transport, now: datetime | None = None,
                      bootstrap: Mapping[str, str] | None = None) -> dict:
+    from .features import is_shared_or_multi_tenant_host
+
     dom = (domain or "").strip().lower().rstrip(".")
+    if dom and is_shared_or_multi_tenant_host(dom):
+        return {
+            "domain": dom, "status": "unavailable", "reason": "shared_platform_host",
+            "created_at": None, "age_days": None, "young": False,
+        }
     if not public_registration(dom):
         return {
             "domain": dom, "status": "unavailable", "reason": "non_public_domain",
@@ -383,8 +390,12 @@ def _effective_daily_quota() -> int:
 def lookup_domain_age(store, domain: str, *, transport=_default_transport,
                       now: datetime | None = None, cache_only: bool = False) -> dict:
     """PG-cached, quota-bounded RDAP domain-age lookup. Always fails open."""
+    from .features import is_shared_or_multi_tenant_host
+
     dom = (domain or "").strip().lower().rstrip(".")
     empty = {"domain": dom, "status": "unavailable", "created_at": None, "age_days": None, "cached": False, "young": False}
+    if dom and is_shared_or_multi_tenant_host(dom):
+        return {**empty, "reason": "shared_platform_host"}
     if not public_registration(dom):
         return {**empty, "reason": "non_public_domain"}
     # Short-circuit TLDs absent from IANA's RDAP bootstrap before touching PG or consuming quota.
@@ -488,8 +499,12 @@ def reserve_live_rdap_slot(store, domain: str, *, now: datetime | None = None) -
     - `(True, {})` when caller should perform a network-only `fetch_domain_age()` call and then
       persist the result via `write_rdap_cache()` on the main thread.
     """
+    from .features import is_shared_or_multi_tenant_host
+
     dom = (domain or "").strip().lower().rstrip(".")
     empty = {"domain": dom, "status": "unavailable", "created_at": None, "age_days": None, "cached": False, "young": False}
+    if dom and is_shared_or_multi_tenant_host(dom):
+        return False, {**empty, "reason": "shared_platform_host"}
     if not public_registration(dom):
         return False, {**empty, "reason": "non_public_domain"}
     url, _ = resolve_rdap_url(dom)

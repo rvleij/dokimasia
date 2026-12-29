@@ -769,7 +769,8 @@ def _tracker_coverage(
     allows repeated identical/non-URL HTML hrefs only when `extract_link_occurrences()` completed
     cleanly with zero truncation, zero parser defects, and zero conflicting URL-shaped labels.
     """
-    if (caught or intel.get('openphish_hosts') or intel.get('disposable_sender')
+    if (caught or intel.get('exact_url_matches') or intel.get('openphish_hosts')
+            or intel.get('disposable_sender')
             or hidden.get('prompt_injection') or attachment.get('active_content')
             or payment.get('changed') or any(v.get('malicious') or v.get('suspicious') for v in vt)):
         return 'threat'
@@ -1171,7 +1172,11 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
         sender_reg_l = (facts["registrable_domain"] or "").strip().lower()
         pi_threat = bool(
             isinstance(public_intel, Mapping)
-            and (public_intel.get("openphish_hosts") or public_intel.get("disposable_sender"))
+            and (
+                public_intel.get("exact_url_matches")
+                or public_intel.get("openphish_hosts")
+                or public_intel.get("disposable_sender")
+            )
         )
         reviewed_sub_brand = fp_domains.COLLISION_CANDIDATES.get((sender_reg_l, sender_lk), "")
         reviewed_sub_pair = bool(
@@ -1582,7 +1587,11 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
             from email.utils import getaddresses as _getaddresses
             pi_link_threat = bool(
                 isinstance(public_intel, Mapping)
-                and (public_intel.get("openphish_hosts") or public_intel.get("disposable_sender"))
+                and (
+                    public_intel.get("exact_url_matches")
+                    or public_intel.get("openphish_hosts")
+                    or public_intel.get("disposable_sender")
+                )
             )
             has_bulk_esp_hdr = bool(
                 msg.get("List-Unsubscribe")
@@ -1938,6 +1947,22 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
         else:
             trace.check("disposable_email", "insufficient_evidence", "input_unavailable")
 
+        exact_matches = pi_cls["exact_url_matches"]
+        exact_hosts = pi_cls["exact_url_hosts"]
+        exact_host_set = set(exact_hosts)
+        if exact_matches:
+            for item in exact_matches[:3]:
+                host = item["host"]
+                signal_codes.add("public_intel_url_exact")
+                hit_msg = f"bekende phishing-URL (OpenPhish: {host})"
+                hits.insert(0, hit_msg)
+                mark_hard(hit_msg)
+                raise_to("public_intel_url_exact", "phishing", hit_msg, hard=True)
+        elif public_intel.get("exact_url_matches") is None:
+            trace.check("public_intel_url_exact", "insufficient_evidence", "input_unavailable")
+        else:
+            trace.check("public_intel_url_exact", "no_match", "no_detection_reported")
+
         phish_hosts = public_intel.get("openphish_hosts")
         if phish_hosts is None:
             trace.check("openphish_host", "insufficient_evidence", "input_unavailable")
@@ -1950,15 +1975,16 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                 for e in phish_hosts
             ):
                 trace.check("openphish_host", "insufficient_evidence", "host_missing")
-            # Score every match before applying the 3-entry display cap so dedicated
-            # hosts can never be masked by alphabetically earlier multi-tenant hits.
-            dedicated_hosts = pi_cls["dedicated_hosts"]
-            mt_hosts = pi_cls["multi_tenant_hosts"]
+            # Score every match before applying the 3-entry display cap. In v2026.12.25+,
+            # single-feed bare host hits route to Level-1 `review` (Stage-2 clearable only
+            # with host-specific destination-link grounding); exact URL matches above stay Level 3.
+            dedicated_hosts = [h for h in pi_cls["dedicated_hosts"] if h not in exact_host_set]
+            mt_hosts = [h for h in pi_cls["multi_tenant_hosts"] if h not in exact_host_set]
             displayed = 0
             for host in dedicated_hosts[:3]:
                 signal_codes.add("openphish_host")
-                hits.insert(0, f"bekend phishing-adres (OpenPhish: {host})")
-                raise_to("openphish_host", "suspicious", hits[0])
+                hits.append(f"bekend phishing-domein in publieke lijst (OpenPhish: {host}; controle nodig)")
+                raise_to("openphish_host", "review", hits[-1])
                 displayed += 1
             remaining_slots = max(0, 3 - displayed)
             for host in mt_hosts[:remaining_slots]:
@@ -1978,6 +2004,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
             raise_to("public_intel_match", "review", hits[-1])
     else:
         trace.check("disposable_email", "skipped", "input_unavailable")
+        trace.check("public_intel_url_exact", "skipped", "input_unavailable")
         trace.check("openphish_host", "skipped", "input_unavailable")
 
     # Wave 3B Rank 6: infrastructure or language drift on an established contact (observation feeding AI + Doubt Gate).
@@ -2002,8 +2029,11 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                 sender_owners = brand_owners(facts['from_domain'], ownership_sets, exclusive=True)
             openphish_set = {
                 str(e.get("host") or "").strip().lower()
-                for e in ((public_intel or {}).get("openphish_hosts") or ())
-                if isinstance(e, dict) and e.get("host")
+                for e in (
+                    list((public_intel or {}).get("openphish_hosts") or ())
+                    + list((public_intel or {}).get("exact_url_matches") or ())
+                )
+                if isinstance(e, Mapping) and e.get("host")
             }
             vt_bad_set = {
                 str(v.get("host") or "").strip().lower()
@@ -2912,7 +2942,10 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
     vt_flagged_doms = {registrable_domain(h) for h in vt_flagged_hosts if h}
     openphish_hosts_set: set[str] = set()
     if isinstance(public_intel, Mapping):
-        for entry in (public_intel.get('openphish_hosts') or ()):
+        for entry in (
+            list(public_intel.get('openphish_hosts') or ())
+            + list(public_intel.get('exact_url_matches') or ())
+        ):
             h_val = entry.get('host') if isinstance(entry, Mapping) else entry
             if isinstance(h_val, str) and h_val.strip():
                 openphish_hosts_set.add(h_val.strip().lower().rstrip('.'))
@@ -2960,6 +2993,7 @@ CALIBRATION_SIGNAL_CODES = frozenset({
     "url_ip_host",
     "mixed_script_display",
     "disposable_email",
+    "public_intel_url_exact",
     "openphish_host",
     "rdap_young",
     "tactic_memory",
@@ -3055,6 +3089,8 @@ def extract_signal_tags(evidence) -> set[str]:
     if isinstance(pi, dict):
         if pi.get("disposable_domain") or pi.get("disposable_sender"):
             tags.add("disposable_email")
+        if pi.get("exact_url_matches"):
+            tags.add("public_intel_url_exact")
         if pi.get("openphish_hosts"):
             tags.add("openphish_host")
     tm_hits = evidence.get("tactic_matches") or []

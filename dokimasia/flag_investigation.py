@@ -256,7 +256,7 @@ def _lowering_blockers(*, report: dict, sig: dict, verdict, payment: dict,
         if not established_relation:
             yield 'payment_request_unknown_sender', 'actief verzoek: payment (onbekende afzender)'
     from . import public_intel as _public_intel
-    pi_cls = _public_intel.classify_public_intel(pub_intel)
+    pi_cls = _public_intel.classify_public_intel(pub_intel, signal_codes=sig.get("signal_codes"))
     pi_blocked = False
     if pi_cls["hard_block"] or pi_cls["unclassified_legacy"]:
         pi_blocked = True

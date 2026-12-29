@@ -55,14 +55,22 @@ def sync_all(conn, *, fetcher=None, enabled: bool = True) -> dict:
     for feed, url in FEEDS.items():
         try:
             text, digest = fetch(url)
-            hosts = (
-                public_intel.parse_disposable_domains(text)
-                if feed == "disposable_email"
-                else public_intel.parse_openphish_hosts(text)
-            )
-            if not hosts:
-                raise ValueError("empty parsed feed")
-            report["feeds"][feed] = public_intel.replace_feed(conn, feed, hosts, sha256_hex=digest)
+            if feed == "disposable_email":
+                hosts = public_intel.parse_disposable_domains(text)
+                if not hosts:
+                    raise ValueError("empty parsed feed")
+                report["feeds"][feed] = public_intel.replace_feed(conn, feed, hosts, sha256_hex=digest)
+            else:
+                hosts, url_hashes = public_intel.parse_openphish_feed(text)
+                if not hosts and not url_hashes:
+                    raise ValueError("empty parsed feed")
+                report["feeds"][feed] = public_intel.replace_feed(
+                    conn,
+                    feed,
+                    hosts,
+                    sha256_hex=digest,
+                    url_hashes=url_hashes,
+                )
         except Exception as exc:
             report["feeds"][feed] = {"status": "failed", "error": type(exc).__name__}
             try:
@@ -78,6 +86,8 @@ def sync_all(conn, *, fetcher=None, enabled: bool = True) -> dict:
                 "usable": bool(info["usable"]),
                 "status": info["status"],
                 "item_count": int(info["item_count"]),
+                "url_hash_count": int(info.get("url_hash_count") or 0),
+                "url_hash_coverage": str(info.get("url_hash_coverage") or ""),
                 "age_seconds": info["age_seconds"],
                 "ttl_seconds": info["ttl_seconds"],
             }

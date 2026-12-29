@@ -165,6 +165,156 @@ def dual_use_sender_context(from_addr: str) -> dict | None:
 SHORTENERS = {"bit.ly", "tinyurl.com", "t.co", "goo.gl", "ow.ly", "is.gd", "cutt.ly",
               "rb.gy", "shorturl.at"}
 
+# Built-in brand-owned redirectors (separate from open public SHORTENERS for plain-link
+# first-party exceptions, but always classified as shared/non-tenant platforms).
+BRAND_SHORTENERS = frozenset({"amzn.to", "c.gle", "g.co", "goo.gl"})
+
+# Shared root/platform hosts that host content for many unrelated tenants: platform domain age
+# can never prove tenant age or ownership, and bare-host threat feeds must never hard-ban them.
+SHARED_PLATFORM_EXACT_HOSTS = frozenset({
+    "google.com", "www.google.com", "docs.google.com", "sites.google.com", "drive.google.com",
+    "forms.gle", "storage.googleapis.com", "firebasestorage.googleapis.com",
+    "mail.google.com", "accounts.google.com",
+    "microsoft.com", "www.microsoft.com", "forms.office.com", "onedrive.live.com",
+    "login.microsoftonline.com", "sharepoint.com", "blob.core.windows.net",
+    "onmicrosoft.com", "onmicrosoft.de", "appspotmail.com",
+    "github.com", "gist.github.com", "raw.githubusercontent.com",
+    "icloud.com", "dropbox.com", "www.dropbox.com",
+    "canva.com", "www.canva.com", "linktr.ee",
+    "bit.ly", "t.co", "tinyurl.com", "goo.gl", "amzn.to", "c.gle", "g.co",
+    "amazonaws.com", "s3.amazonaws.com", "cloudflare.com",
+    "pages.dev", "vercel.app", "netlify.app", "web.app", "firebaseapp.com",
+    "workers.dev", "github.io", "canva.site", "blogspot.com", "wordpress.com",
+    "weebly.com", "wixsite.com", "azurewebsites.net", "surge.sh", "r2.dev",
+})
+
+# Additional major brand roots excluded from bare-host threat feeds (never banned as bare hosts,
+# while remaining eligible for exact URL-hash matching and exclusive brand ownership).
+BARE_HOST_FEED_EXTRA_EXCLUDED = frozenset({
+    "apple.com", "www.apple.com", "paypal.com", "www.paypal.com",
+})
+
+_SAAS_ABUSE_HOST_CACHE: frozenset[str] | None = None
+
+
+def _builtin_saas_abuse_hosts() -> frozenset[str]:
+    """Return cached built-in `saas_abuse_global.json` hosts (pure-stdlib, zero PG)."""
+    global _SAAS_ABUSE_HOST_CACHE
+    if _SAAS_ABUSE_HOST_CACHE is not None:
+        return _SAAS_ABUSE_HOST_CACHE
+    hosts: set[str] = set(_FALLBACK_ABUSED_SAAS_DOMAINS)
+    try:
+        from . import detection_packs as _detection_packs
+        for entry in _detection_packs.load_saas_packs():
+            dom = str(entry.get("domain") or "").strip().lower().rstrip(".")
+            if dom:
+                hosts.add(dom)
+    except Exception:
+        pass
+    _SAAS_ABUSE_HOST_CACHE = frozenset(hosts)
+    return _SAAS_ABUSE_HOST_CACHE
+
+
+def classify_shared_host(host: str, *, brand_registry=None) -> dict:
+    """Unified shared/multi-tenant/abused-SaaS/shortener host classifier.
+
+    Consumed across public threat-intel feed ingestion, local lookup, RDAP, passive intel,
+    Investigator aged-domain proofs, and canonical website verification so platform age or
+    shared hosting can never masquerade as dedicated tenant ownership.
+    """
+    from .public_suffix import registrable_domain as psl_domain
+
+    h = (host or "").strip().lower().rstrip(".")
+    empty = {
+        "host": h,
+        "is_shared": False,
+        "is_multi_tenant_suffix": False,
+        "is_shared_root": False,
+        "is_abused_saas": False,
+        "is_shortener": False,
+        "is_shared_mail": False,
+        "reason": "",
+    }
+    if not h:
+        return empty
+    h_bare = h.removeprefix("www.") if h.startswith("www.") and h.count(".") >= 2 else h
+    reg = registrable_domain(h)
+    td = psl_domain(h)
+    candidates = {c for c in (h, h_bare, reg, td) if c}
+
+    is_mt_suffix = is_multi_tenant_host(h)
+    saas_hosts = _builtin_saas_abuse_hosts()
+    is_abused_saas = any(h == s or h.endswith("." + s) for s in saas_hosts)
+    all_shorteners = SHORTENERS | BRAND_SHORTENERS
+    is_shortener = any(c in all_shorteners for c in candidates)
+    if not is_shortener and brand_registry is not None:
+        is_sh_fn = getattr(brand_registry, "is_shortener_domain", None)
+        if callable(is_sh_fn) and any(is_sh_fn(c) for c in candidates):
+            is_shortener = True
+    is_shared_root = (h in SHARED_PLATFORM_EXACT_HOSTS) or (h_bare in SHARED_PLATFORM_EXACT_HOSTS)
+    mail_blocked = FREEMAIL | SHARED_MAILBOX_DOMAINS | SHARED_SENDER_DOMAINS
+    is_shared_mail = any(c in mail_blocked for c in candidates)
+    if not is_shared_mail and brand_registry is not None:
+        is_ss_fn = getattr(brand_registry, "is_shared_service_domain", None)
+        if callable(is_ss_fn) and any(is_ss_fn(c) for c in candidates):
+            is_shared_mail = True
+
+    reason = ""
+    if is_mt_suffix:
+        reason = "multi_tenant_suffix"
+    elif is_shortener:
+        reason = "shortener"
+    elif is_abused_saas:
+        reason = "abused_saas"
+    elif is_shared_root:
+        reason = "shared_root"
+    elif is_shared_mail:
+        reason = "shared_mail"
+
+    return {
+        "host": h,
+        "is_shared": bool(is_mt_suffix or is_abused_saas or is_shortener or is_shared_root or is_shared_mail),
+        "is_multi_tenant_suffix": is_mt_suffix,
+        "is_shared_root": is_shared_root,
+        "is_abused_saas": is_abused_saas,
+        "is_shortener": is_shortener,
+        "is_shared_mail": is_shared_mail,
+        "reason": reason,
+    }
+
+
+def is_shared_or_multi_tenant_host(host: str, *, brand_registry=None) -> bool:
+    """True when `host` is a shared platform, multi-tenant host, abused SaaS host, shortener, or freemail."""
+    return bool(classify_shared_host(host, brand_registry=brand_registry)["is_shared"])
+
+
+def is_bare_host_feed_excluded(host: str) -> bool:
+    """True when `host` must NEVER enter bare-host threat feeds (`public_threat_host`).
+
+    Excludes shared roots, shorteners, freemail/shared mail roots, exact abused-SaaS roots,
+    and major brand roots while STILL permitting exact tenant subdomains (e.g. `evil.pages.dev`,
+    `phish.notion.site`) to be tracked at host level as soft `multi_tenant=True` entries.
+    Exact URLs on ALL hosts (including excluded roots and IPs) are tracked in `public_threat_url_hash`.
+    """
+    h = (host or "").strip().lower().rstrip(".")
+    if not h:
+        return True
+    h_bare = h.removeprefix("www.") if h.startswith("www.") and h.count(".") >= 2 else h
+    saas_hosts = _builtin_saas_abuse_hosts()
+    exact_excluded = (
+        SHARED_PLATFORM_EXACT_HOSTS
+        | BARE_HOST_FEED_EXTRA_EXCLUDED
+        | SHORTENERS
+        | BRAND_SHORTENERS
+        | FREEMAIL
+        | SHARED_MAILBOX_DOMAINS
+        | SHARED_SENDER_DOMAINS
+        | set(MULTI_TENANT_SUFFIXES)
+        | saas_hosts
+    )
+    return h in exact_excluded or h_bare in exact_excluded
+
+
 _FALLBACK_ABUSED_SAAS_DOMAINS: frozenset[str] = frozenset({
     "sharepoint.com",
     "1drv.ms",

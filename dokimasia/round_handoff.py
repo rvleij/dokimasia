@@ -702,9 +702,13 @@ def build_independent_model_view(
             sanitized_hosts = _public_intel.sanitize_openphish_entries(
                 pub_intel.get("openphish_hosts"), limit=5,
             )
+            sanitized_exact = _public_intel.sanitize_exact_url_matches(
+                pub_intel.get("exact_url_matches"), limit=5,
+            )
             dossier_pi: dict[str, Any] = {
                 "matched": bool(pub_intel.get("matched") or pi_cls["has_any_hit"]),
                 "disposable_sender": bool(pi_cls["soft_disposable"]),
+                "exact_url_matches": sanitized_exact,
                 "openphish_hosts": sanitized_hosts,
                 "classification_version": pi_cls["version"],
                 "hard_block": bool(pi_cls["hard_block"]),
@@ -714,6 +718,8 @@ def build_independent_model_view(
                 dossier_pi["disposable_domain"] = pi_cls["disposable_domain"]
             if pi_cls["stale_feeds"]:
                 dossier_pi["stale_feeds"] = pi_cls["stale_feeds"]
+            if pi_cls["url_hash_coverage"]:
+                dossier_pi["url_hash_coverage"] = pi_cls["url_hash_coverage"]
             dossier["public_intel"] = dossier_pi
     if rdap_young:
         dossier["rdap_young"] = True
