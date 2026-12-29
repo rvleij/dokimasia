@@ -408,6 +408,64 @@ class BackupAndThreeStepRestorePGTests(DecisionFixture, unittest.TestCase):
                     for r in role_pws:
                         cur.execute(f"ALTER ROLE {r} NOLOGIN PASSWORD NULL")
 
+    def test_release_train_proof_pg_sql_executes_against_migrated_schema(self):
+        import importlib.util
+        import subprocess
+
+        root = Path(__file__).resolve().parents[1]
+        spec = importlib.util.spec_from_file_location(
+            "dokimasia_release_train_pg_check",
+            root / "scripts" / "dokimasia-release-train.py",
+        )
+        train = importlib.util.module_from_spec(spec)
+        assert spec and spec.loader
+        spec.loader.exec_module(train)
+
+        sock = str(Path(SOCKET).resolve())
+        src_db = test_db_name()
+        admin_dsn = f"host={sock} dbname={src_db} user=postgres"
+
+        # Verify SQL executes cleanly under read-only transaction on real migrated schema
+        inner_sql = train._PROOF_PG_SQL
+        self.assertTrue(inner_sql.startswith("BEGIN READ ONLY;"))
+        self.assertTrue(inner_sql.endswith("ROLLBACK;"))
+        select_stmt = inner_sql.split("SET LOCAL statement_timeout=10000; ", 1)[1].removesuffix("; ROLLBACK;")
+        with closing(psycopg2.connect(admin_dsn)) as conn:
+            conn.set_session(readonly=True)
+            with conn.cursor() as cur:
+                cur.execute(select_stmt)
+                raw = cur.fetchone()[0]
+        parsed = json.loads(raw)
+        self.assertIn("migrations", parsed)
+        self.assertIn("regclass", parsed)
+        self.assertIn("counts", parsed)
+        self.assertEqual(set(parsed["regclass"].keys()), set(train._PROOF_REGCLASS_OBJECTS))
+        self.assertTrue(all(v is not None for v in parsed["regclass"].values()))
+        self.assertEqual(
+            set(parsed["counts"].keys()),
+            {
+                "public_threat_host_active",
+                "public_feed_sync",
+                "public_tactic_memory_active",
+                "sender_infra",
+                "mailbox_profile",
+                "portal_mail_stream_verdicts",
+            },
+        )
+
+        # Also exercise the exact `psql -X -v ON_ERROR_STOP=1 -Atqc _PROOF_PG_SQL` contract on PG17
+        with tempfile.TemporaryDirectory() as td:
+            psql_bin = _native_pg17_tool("psql") or _make_docker_pg17_wrapper(
+                Path(td), "psql", sock=sock, mount_dir=Path(td),
+            )
+            proc = subprocess.run(
+                [psql_bin, "-X", "-h", sock, "-U", "postgres", "-d", src_db, "-v", "ON_ERROR_STOP=1", "-Atqc", train._PROOF_PG_SQL],
+                capture_output=True, text=True, check=True, timeout=20,
+            )
+            via_psql = json.loads(proc.stdout.strip())
+            self.assertEqual(via_psql["regclass"], parsed["regclass"])
+            self.assertEqual(via_psql["counts"], parsed["counts"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -144,29 +144,75 @@ def health_rampup_s() -> float:
     return max(0.0, min(300.0, val))
 
 
-def deploy_watch_interval(now, *, deployed_path=None):
-    """Run deploy-watch every 60s during the 10-minute post-deploy burn-in, else every 300s."""
+def _finite_pos_ts(val):
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        f = float(val)
+        if f > 0.0 and f == f and f != float('inf'):
+            return f
+    return None
+
+
+def _admin_deploy_watch_deployed_at(now=None):
+    """Return `deployed_at` from a fresh `admin-deploy-watch.json` snapshot, or None."""
+    if not os.environ.get('DOKIMASIA_ADMIN_PUB_DIR', '').strip():
+        return None
+    from . import admin_snapshots as _admin_snapshots
+    ts = time.time() if now is None else now
+    snap, stale, _reason = _admin_snapshots.read_admin_snapshot('admin-deploy-watch.json', now=ts)
+    if not stale and isinstance(snap, dict):
+        return _finite_pos_ts(snap.get('deployed_at'))
+    return None
+
+
+def _deployed_at(now=None, *, deployed_path=None):
+    """Return the current attested deployment timestamp (deployed.json mtime or admin snapshot)."""
     if deployed_path is None:
         from .deployed import CONFIG
         deployed_path = CONFIG / 'deployed.json'
     try:
-        age = now - Path(deployed_path).stat().st_mtime
-        if 0 <= age < POST_DEPLOY_FAST_WINDOW_S:
-            return POST_DEPLOY_WATCH_INTERVAL_S
+        return _finite_pos_ts(Path(deployed_path).stat().st_mtime)
     except OSError:
-        if os.environ.get('DOKIMASIA_ADMIN_PUB_DIR', '').strip():
-            from . import admin_snapshots as _admin_snapshots
-            snap, stale, _reason = _admin_snapshots.read_admin_snapshot('admin-deploy-watch.json', now=now)
-            if not stale and isinstance(snap, dict):
-                dep_at = snap.get('deployed_at')
-                if isinstance(dep_at, (int, float)) and not isinstance(dep_at, bool):
-                    age = now - float(dep_at)
-                    if 0 <= age < POST_DEPLOY_FAST_WINDOW_S:
-                        return POST_DEPLOY_WATCH_INTERVAL_S
+        return _admin_deploy_watch_deployed_at(now=now)
+
+
+def _deploy_watch_failure_predates_deploy(row, *, dep_at=None, now=None, deployed_path=None):
+    """True when a non-zero deploy-watch result finished before the current deployed.json attestation."""
+    if not isinstance(row, dict) or row.get('returncode', 0) == 0:
+        return False
+    fin = _finite_pos_ts(row.get('finished_at'))
+    if fin is None:
+        return False
+    if dep_at is None:
+        dep_at = _deployed_at(now=now, deployed_path=deployed_path)
+    else:
+        dep_at = _finite_pos_ts(dep_at)
+    return dep_at is not None and fin < dep_at
+
+
+def deploy_watch_interval(now, *, deployed_path=None):
+    """Run deploy-watch every 60s during the 10-minute post-deploy burn-in, else every 300s."""
+    dep_at = _deployed_at(now=now, deployed_path=deployed_path)
+    if dep_at is not None and 0 <= now - dep_at < POST_DEPLOY_FAST_WINDOW_S:
+        return POST_DEPLOY_WATCH_INTERVAL_S
     return STEADY_WATCH_INTERVAL_S
 
 
 def due(name, spec, state, now, *, boot_at=0.0, locked=None):
+    if name == 'deploy-watch':
+        # When reading snapshots from admin-pub, wait until admin refreshes admin-deploy-watch.json
+        # so an immediate rerun never evaluates a still-pre-cutover snapshot after deployed.json updates.
+        if os.environ.get('DOKIMASIA_ADMIN_PUB_DIR', '').strip():
+            rerun_dep_at = _admin_deploy_watch_deployed_at(now=now)
+        else:
+            rerun_dep_at = _deployed_at(now=now)
+        if rerun_dep_at is not None and _deploy_watch_failure_predates_deploy(state, dep_at=rerun_dep_at):
+            is_locked = deployment_locked() if locked is None else bool(locked)
+            if not is_locked:
+                deferred_at = _finite_pos_ts(state.get('deferred_at'))
+                if deferred_at is not None and deferred_at >= rerun_dep_at:
+                    if state.get('retry_at', 0) > now:
+                        return False
+                return True
     if state.get('retry_at', 0) > now:
         return False
     if name == 'health':
@@ -256,14 +302,19 @@ def finish_weekly_calibration(output, now):
 def healthcheck():
     try:
         state = json.loads((STATE/'scheduler.json').read_text())
-        if time.time()-state['heartbeat'] > 45:
+        now = time.time()
+        if now - state['heartbeat'] > 45:
             return 1
         required = set(jobs())
         if required - set(state['jobs']):
             return 1
-        return int(any(s.get('running_since', time.time()) + jobs()[n]['timeout'] + 30 < time.time()
+        locked = deployment_locked()
+        dep_at = _deployed_at(now=now)
+        return int(any(s.get('running_since', now) + jobs()[n]['timeout'] + 30 < now
                        or (s.get('returncode', 0) != 0 and not (
-                           n == 'deploy-watch' and deployment_locked()))
+                           n == 'deploy-watch' and (
+                               locked or _deploy_watch_failure_predates_deploy(s, dep_at=dep_at)
+                           )))
                        for n,s in state['jobs'].items() if n in required and n not in ('telemetry-cleanup', 'baseline-relation', 'tactic-learn', 'public-intel-sync', 'weekly-calibration', 'auto-update')))
     except (OSError, ValueError, KeyError):
         return 1
@@ -445,9 +496,11 @@ def main(argv=None):
                 print(output.rstrip(), flush=True)
             if name == 'deploy-watch' and rc == 75:
                 row['retry_at'] = now + 5
+                row['deferred_at'] = now
                 del running[name]
                 dirty = True
                 continue
+            row.pop('deferred_at', None)
             row.update(returncode=rc, finished_at=now)
             if rc == 0:
                 row.update(success_at=now, slot=int(now//3600), retry_at=0)

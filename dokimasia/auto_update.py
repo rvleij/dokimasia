@@ -2562,6 +2562,42 @@ def _verify_post_update_integrity(
     return False
 
 
+POST_DEPLOY_OPS_SETTLE_WINDOW_S = 600.0
+
+
+def _is_transient_post_deploy_ops_unhealthy(
+    verify_stdout: str,
+    cfg_dir: Path,
+    *,
+    now: float | None = None,
+) -> bool:
+    """True when `verify` failed solely because `ops` is `not_healthy` right after a fresh deploy."""
+    raw = str(verify_stdout or "").strip()
+    if not raw.startswith("{"):
+        return False
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        return False
+    failures = payload.get("failures") if isinstance(payload, dict) else None
+    if not isinstance(failures, list) or not failures:
+        return False
+    if not all(
+        isinstance(f, dict) and f.get("unit") == "ops" and f.get("reason") == "not_healthy"
+        for f in failures
+    ):
+        return False
+    dep_path = Path(cfg_dir) / "deployed.json"
+    if dep_path.is_symlink() or not dep_path.is_file():
+        return False
+    try:
+        dep_mtime = float(dep_path.stat().st_mtime)
+    except OSError:
+        return False
+    ts = time.time() if now is None else float(now)
+    return 0.0 <= (ts - dep_mtime) < POST_DEPLOY_OPS_SETTLE_WINDOW_S
+
+
 def apply_attested_update(
     *,
     target_sha: str,
@@ -2652,6 +2688,8 @@ def apply_attested_update(
         verify_cmd = [sys.executable, str(APP / "scripts/dokimasia-deploy.py"), "verify"]
         ver_pre = _run_cmd(verify_cmd, cwd=repo_root, timeout=60, check=False, env=deploy_env)
         if ver_pre.returncode != 0:
+            if _is_transient_post_deploy_ops_unhealthy(ver_pre.stdout, cfg_dir):
+                raise RegistryError("pre-update deployment verify transiently saw ops unhealthy after recent deploy; will retry")
             raise MisconfiguredError("pre-update deployment verify failed; skipping auto-update to preserve rollback/state")
 
         old_main = _run_cmd(

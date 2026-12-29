@@ -500,8 +500,9 @@ class InfraSidecarAttestedDeployTests(unittest.TestCase):
                 return out
 
             def fake_observed(tag, cmt, images, *, wait, origin):
-                # Admin must NOT have been recreated yet while waiting for app units!
-                self.assertEqual(infra_runtime["admin"]["Image"], old_app)
+                # Admin MUST already be recreated before waiting for ops/app health (#260),
+                # so the predecessor admin image cannot deadlock ops on cross-version integrity checks.
+                self.assertEqual(infra_runtime["admin"]["Image"], new_app)
                 self.assertEqual(infra_runtime["egress-proxy"]["Image"], new_app)
                 return (
                     dict(
