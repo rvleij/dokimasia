@@ -25,7 +25,16 @@ from .baseline import (RAISING_DEVS, blocked_notice, human_blocked,
                        is_shared_sender_domain, own_domain_status, raising_devs,
                        human_trusted, live_shape)
 from .decision_explanation import add_raise, deviation_delta, link_hosts
-from .brand_domains import VERIFIED, domain_sets, flatten, claimed
+from .brand_domains import (
+    BUILTIN_REGISTRY,
+    BrandRegistry,
+    VERIFIED,
+    claimed,
+    domain_sets,
+    flatten,
+    resolve_brand_registry,
+)
+from .detection_packs import BRAND_TIER_PRIORITY
 from .public_suffix import ascii_host, registrable_domain as tenant_domain
 
 ORDER = {"safe": 0, "review": 1, "suspicious": 2, "phishing": 3}
@@ -39,47 +48,42 @@ def credible_vt_count(malicious, total):
             and 100 * malicious >= VT_MIN_PERCENT * total)
 
 
-def brand_owners(host, sets, *, include_verified: bool = False):
+def brand_owners(host, sets, *, exclusive: bool = False, include_verified: bool = False):
     """Match ownership by DNS boundary, not by name or lookalike.
 
-    Only the verified registry can assert an entire TLD. When active brand `sets`
-    are provided, ownership is strictly scoped to those active brands (plus their
-    verified ICANN `.brand` TLDs) so unconfigured regional packs never leak across
-    mailboxes; empty `sets` falls back to `VERIFIED` for zero-config callers.
-    Pass `include_verified=True` for symmetric foreign-brand anchor vetoes and
-    Wave-1 `same_vt_brand` compatibility.
+    Only the built-in verified registry can assert an entire ICANN `.brand` TLD.
+    - `exclusive=False`: identity ownership (`domains`, `shared_service_domains`,
+      and built-in `brand_tlds`) — used for authenticated `brand_mismatch`,
+      `brand_dmarc_fail`, and `_contradictory_claim`. Shorteners NEVER match.
+    - `exclusive=True`: exclusive brand ownership (`domains` and built-in
+      `brand_tlds`, strictly rejecting shared/freemail/shortener/multi-tenant/SaaS
+      hosts) — used for `same_vt_brand`, `link_summary`, and same-brand link trust.
+    When active brand `sets` (a `BrandRegistry` or non-empty mapping) are provided,
+    ownership is strictly scoped to those active brands so unconfigured regional packs
+    never leak across mailboxes; empty `sets` falls back to `BUILTIN_REGISTRY` for
+    zero-config callers. Pass `include_verified=True` only for symmetric foreign-brand
+    anchor vetoes and verified exclusive VT comparisons.
     """
-    host = ascii_host(host)
-    if host is None:
-        return set()
-    tenant = tenant_domain(host)
-    if include_verified:
-        sources = (VERIFIED, sets) if sets else (VERIFIED,)
+    if isinstance(sets, BrandRegistry):
+        reg = sets if sets else BUILTIN_REGISTRY
+    elif sets:
+        reg = resolve_brand_registry(tuple(sets.keys()), sets)
     else:
-        sources = (sets,) if sets else (VERIFIED,)
-    verified_tlds_by_brand = {
-        brand.casefold(): tuple(d.lower() for d in doms if isinstance(d, str) and d.startswith("."))
-        for brand, doms in VERIFIED.items()
-    }
-    owners: set[str] = set()
-    for source in sources:
-        for brand, domains in source.items():
-            b_cf = brand.casefold()
-            v_tlds = verified_tlds_by_brand.get(b_cf, ())
-            if any(host.endswith(tld) for tld in v_tlds):
-                owners.add(b_cf)
-                continue
-            if tenant is not None and any(
-                isinstance(d, str) and not d.startswith(".") and tenant_domain(d) == tenant
-                for d in domains
-            ):
-                owners.add(b_cf)
-    return owners
+        reg = BUILTIN_REGISTRY
+    return reg.owners(host, exclusive=exclusive, include_builtin_veto=include_verified)
 
 
 def same_vt_brand(sender, host, sets):
-    sender_owners = brand_owners(sender, sets, include_verified=True)
-    return len(sender_owners) == 1 and sender_owners == brand_owners(host, sets, include_verified=True)
+    """True only when sender and host belong exclusively to the same verified brand.
+
+    Never suppresses VirusTotal hits on `shared_service_domains` (google.com,
+    microsoft.com, stripe.com, ziggo.nl, docusign.*, dropbox.com), `shortener_domains`
+    (c.gle, g.co, goo.gl, amzn.to), freemail, or multi-tenant SaaS infrastructure.
+    """
+    sender_owners = brand_owners(sender, sets, exclusive=True, include_verified=True)
+    return len(sender_owners) == 1 and sender_owners == brand_owners(
+        host, sets, exclusive=True, include_verified=True,
+    )
 
 # The deviation texts (Fase D1): each names the observable it rests on, so a dossier or
 # a card can be checked. None of these is a rule over the mail itself — the deviation was
@@ -151,57 +155,111 @@ def _same_sld_different_tld(domain_a: str, domain_b: str) -> bool:
     return bool(sld_a) and sld_a == sld_b and tld_a != tld_b
 
 
-def lookalike_detail(
+REVIEWED_ESTABLISHED_TLDS: frozenset[str] = frozenset({
+    "com", "net", "org", "eu", "nl", "de", "be", "at", "ch", "fr", "it", "es",
+    "uk", "co.uk", "dk", "se", "no", "fi", "pl", "cz", "ie", "pt", "lu",
+    "ca", "au", "nz", "jp", "us", "info", "biz", "io", "ai", "app", "dev",
+    "tech", "cloud", "co",
+})
+
+_LOOKALIKE_KIND_PRIORITY: dict[str, int] = {
+    "exact_sld": 4,
+    "dist1": 3,
+    "token": 2,
+    "dist2": 1,
+}
+
+
+def _has_reviewed_established_tld(domain: str) -> bool:
+    """True only when `domain` sits on an established public ccTLD/gTLD (never private/multi-tenant/high-abuse)."""
+    from .public_suffix import registrable_domain as _psl_reg
+
+    ah = ascii_host(domain)
+    if not ah or "xn--" in ah or is_multi_tenant_host(ah):
+        return False
+    icann_reg = _psl_reg(ah, include_private=False, require_known_suffix=True)
+    priv_reg = _psl_reg(ah, include_private=True, require_known_suffix=True)
+    if not icann_reg or not priv_reg or icann_reg != priv_reg or "." not in icann_reg:
+        return False
+    suffix = icann_reg.split(".", 1)[1]
+    return suffix in REVIEWED_ESTABLISHED_TLDS
+
+
+def lookalike_candidates(
     domain: str,
     brand_domains: tuple[str, ...],
     *,
     personal_vendor: bool = False,
     min_token_len: int = 3,
-) -> tuple[str, str] | None:
-    """Return `(matched_brand_domain, match_kind)` for a confusable domain, or None.
-
-    `match_kind` is one of `"exact_sld"`, `"token"`, `"dist1"`, or `"dist2"`.
-    Containment is whole-word only and requires `len(fblabel) >= min_token_len`
-    (default 3, or 4 for broad personal vendor pools) so 1-2 character shortener
-    labels (`g.co`, `t.co`, `x.com`) never collide with unrelated domains (`g6forum.de`).
-    Edit-distance bounds are length-aware so short 4-char labels cannot collide at
-    distance 2 (50% edit ratio); curated brand checks require `min_len >= 5 and
-    max_len >= 6` for distance 2 (preserving e.g. `appleid` vs `apple`), while broad
-    personal vendor pools require `min_len >= 6` and token >= 4.
-    """
+) -> list[tuple[str, str]]:
+    """Return all `(matched_brand_domain, match_kind)` candidates for `domain` (order-independent)."""
     host = registrable_domain(domain)
     if not host or host in brand_domains:
-        return None
+        return []
     label = host.split(".")[0]
     flabel = _fold(label)
     tokens = {_fold(t) for t in _label_tokens(label)}
     req_token_len = 4 if personal_vendor else max(1, int(min_token_len))
-    first_dist2: str | None = None
+    matches: list[tuple[str, str]] = []
     for brand in brand_domains:
         blabel = brand.split(".")[0]
         fblabel = _fold(blabel)
         if not fblabel:
             continue
         if flabel == fblabel:
-            return brand, "exact_sld"
+            matches.append((brand, "exact_sld"))
+            continue
         min_len = min(len(label), len(blabel))
         max_len = max(len(label), len(blabel))
         dist: int | None = None
         if min_len >= 4:
             dist = levenshtein(label, blabel)
             if dist == 1:
-                return brand, "dist1"
+                matches.append((brand, "dist1"))
+                continue
         if len(fblabel) >= req_token_len and fblabel in tokens:
-            return brand, "token"
+            matches.append((brand, "token"))
+            continue
         if (
-            first_dist2 is None
-            and dist == 2
+            dist == 2
             and (min_len >= 6 if personal_vendor else (min_len >= 5 and max_len >= 6))
         ):
-            first_dist2 = brand
-    if first_dist2 is not None:
-        return first_dist2, "dist2"
-    return None
+            matches.append((brand, "dist2"))
+    return matches
+
+
+def lookalike_detail(
+    domain: str,
+    brand_domains: tuple[str, ...],
+    *,
+    personal_vendor: bool = False,
+    min_token_len: int = 3,
+    registry: BrandRegistry | None = None,
+) -> tuple[str, str] | None:
+    """Return strongest `(matched_brand_domain, match_kind)` for a confusable domain, or None.
+
+    Evaluates ALL candidate brand domains so selection is completely independent of
+    pack/list ordering. When `registry` is provided, higher protection tiers
+    (`critical` > `high` > `standard`) always take precedence over weaker tiers.
+    """
+    candidates = lookalike_candidates(
+        domain,
+        brand_domains,
+        personal_vendor=personal_vendor,
+        min_token_len=min_token_len,
+    )
+    if not candidates:
+        return None
+    if isinstance(registry, BrandRegistry):
+        def _rank(item: tuple[str, str]) -> tuple[int, int, str]:
+            bdom, kind = item
+            tier_pri = BRAND_TIER_PRIORITY.get(registry.tier_for_domain(bdom), 1)
+            return (-tier_pri, -_LOOKALIKE_KIND_PRIORITY.get(kind, 0), bdom)
+    else:
+        def _rank(item: tuple[str, str]) -> tuple[int, int, str]:
+            bdom, kind = item
+            return (0, -_LOOKALIKE_KIND_PRIORITY.get(kind, 0), bdom)
+    return min(candidates, key=_rank)
 
 
 def lookalike(
@@ -210,10 +268,15 @@ def lookalike(
     *,
     personal_vendor: bool = False,
     min_token_len: int = 3,
+    registry: BrandRegistry | None = None,
 ) -> str | None:
     """A domain that is not the brand's own but is confusable with it."""
     match = lookalike_detail(
-        domain, brand_domains, personal_vendor=personal_vendor, min_token_len=min_token_len,
+        domain,
+        brand_domains,
+        personal_vendor=personal_vendor,
+        min_token_len=min_token_len,
+        registry=registry,
     )
     return match[0] if match is not None else None
 
@@ -338,6 +401,25 @@ def _has_lure_domain_token(sender_domain: str, target_brand: str) -> bool:
     if not other_tokens:
         return True
     return any(len(t) <= 2 for t in other_tokens) or bool(other_tokens & _LURE_DOMAIN_TOKENS)
+
+
+def _has_subdomain_lure_token(sender_domain: str) -> bool:
+    """True when any subdomain label before the registrable domain carries a lure token."""
+    raw = (sender_domain or "").strip().lower().rstrip(".")
+    s_reg = registrable_domain(raw)
+    if not raw or not s_reg or raw == s_reg:
+        return False
+    suffix = "." + s_reg
+    if not raw.endswith(suffix):
+        return True
+    sub_prefix = raw[:-len(suffix)]
+    sub_tokens = {
+        _fold(t)
+        for lbl in sub_prefix.split(".")
+        for t in _label_tokens(lbl)
+        if _fold(t)
+    }
+    return bool(sub_tokens & _LURE_DOMAIN_TOKENS)
 
 
 def _is_authenticated_shared_mailbox(msg, facts: Mapping, auth: Mapping, authserv: str) -> bool:
@@ -574,7 +656,7 @@ def _qr_host_first_party(qh: str, *, sender_domain: str, sender_owners: set[str]
         return False
     if qr_tenant == sender_tenant:
         return True
-    if len(sender_owners) == 1 and brand_owners(host, ownership_sets) == sender_owners:
+    if len(sender_owners) == 1 and brand_owners(host, ownership_sets, exclusive=True) == sender_owners:
         return True
     return False
 
@@ -614,14 +696,15 @@ def _verified_comparison(msg, authserv, *, require_header_from=True):
 
 def _contradictory_claim(facts, sets):
     text = f"{facts['display_name']} {facts['subject']}"
-    active = sets if sets else VERIFIED
+    active = sets if sets else BUILTIN_REGISTRY
     claims = {name.casefold() for name in claimed(text, active)}
-    return bool(claims and claims - brand_owners(facts['from_domain'], sets))
+    return bool(claims and claims - brand_owners(facts['from_domain'], active, exclusive=False))
 
 
-def _sender_comparison(lk, facts, sets, domains, msg, authserv, decisions):
+def _sender_comparison(lk, facts, sets, domains, msg, authserv, decisions, *, registry: BrandRegistry | None = None):
     """Filter only an exact reviewed comparison, then check every remaining brand."""
     sender = facts['from_domain']
+    active_sets = registry if isinstance(registry, BrandRegistry) else sets
     while lk:
         pair = (sender, lk)
         if pair not in fp_domains.COLLISION_CANDIDATES:
@@ -630,7 +713,7 @@ def _sender_comparison(lk, facts, sets, domains, msg, authserv, decisions):
             decisions.add('auth')
             break
         brand = fp_domains.COLLISION_CANDIDATES[pair]
-        if (_contradictory_claim(facts, sets)
+        if (_contradictory_claim(facts, active_sets)
                 or mentions_brand(f"{facts['display_name']} {facts['subject']}", (brand,))):
             decisions.add('brand_claim')
             break
@@ -639,7 +722,7 @@ def _sender_comparison(lk, facts, sets, domains, msg, authserv, decisions):
             break
         decisions.add('reviewed_pair')
         domains = tuple(d for d in domains if d != lk)
-        lk = lookalike(sender, domains)
+        lk = lookalike(sender, domains, registry=registry)
     return lk
 
 
@@ -796,10 +879,19 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
     vt_clean_hosts = _vt_clean_hosts(virustotal)
     vt_active = (vt_mode_norm == "enabled") or (vt_mode_norm == "unspecified" and bool(virustotal))
 
-    sets = domain_sets(brands, brand_domains)
-    ownership_sets = brand_domains if isinstance(brand_domains, Mapping) else sets
-    brand_domains = tuple(sorted(set(flatten(sets)) | set(flatten(brand_domains))))
-    facts = sender_facts(msg, tuple(sets))
+    raw_brand_domains = brand_domains
+    brand_registry = resolve_brand_registry(brands, raw_brand_domains)
+    sets = brand_registry.identity_domain_sets()
+    ownership_sets = brand_registry
+    if isinstance(raw_brand_domains, (Mapping, BrandRegistry)):
+        brand_domains = brand_registry.protected_domains
+    else:
+        brand_domains = tuple(sorted(set(brand_registry.protected_domains) | set(flatten(raw_brand_domains))))
+    facts = sender_facts(
+        msg,
+        brand_registry.all_match_names,
+        exact_case_acronyms=brand_registry.exact_case_acronyms,
+    )
     auth = auth_summary(msg, authserv, own_domain)
     trusted_lh_set = {
         (str(s).strip().lower(), str(h).strip().lower().rstrip("."))
@@ -890,7 +982,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
         configured_brand_names = {k.casefold() for k in sets}
         if (
             facts["registrable_domain"] in tuple(brand_domains)
-            or bool(brand_owners(facts["from_domain"], sets) & configured_brand_names)
+            or bool(brand_owners(facts["from_domain"], brand_registry, exclusive=False) & configured_brand_names)
         ):
             hits.append("merk-domein faalt eigen DMARC")
             signal_codes.add("brand_dmarc_fail")
@@ -1005,10 +1097,13 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
     # Domain-agnostic impersonation: the display name claims a brand, the domain is not that
     # brand's. Always evaluates independently of lookalike() so a shared mailbox provider or
     # lookalike domain claiming a brand is ALWAYS caught on brand_mismatch.
-    sender_brand_owners = brand_owners(facts['from_domain'], sets)
+    sender_brand_owners = (
+        brand_owners(facts['from_domain'], brand_registry, exclusive=False)
+        if brand_registry else set()
+    )
     mismatch = [
-        b for b in claimed(facts['display_name'], sets)
-        if facts['registrable_domain'] not in sets[b]
+        b for b in claimed(facts['display_name'], brand_registry)
+        if facts['registrable_domain'] not in sets.get(b, ())
         and b.casefold() not in sender_brand_owners
     ]
     if mismatch:
@@ -1043,14 +1138,18 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
     lk = (
         None
         if (verified_apple_relay or auth_shared_mailbox)
-        else lookalike(facts["from_domain"], tuple(brand_domains))
+        else lookalike(facts["from_domain"], tuple(brand_domains), registry=brand_registry)
     )
     collision_decisions: set[str] = set()
     lookalike_soft_detail: dict | None = None
-    sender_lk = _sender_comparison(lk, facts, sets, brand_domains, msg, authserv, collision_decisions)
+    sender_lk = _sender_comparison(
+        lk, facts, brand_registry, brand_domains, msg, authserv, collision_decisions,
+        registry=brand_registry,
+    )
     if sender_lk:
-        lk_detail = lookalike_detail(facts["from_domain"], (sender_lk,))
+        lk_detail = lookalike_detail(facts["from_domain"], (sender_lk,), registry=brand_registry)
         lk_kind = lk_detail[1] if lk_detail is not None else "dist1"
+        target_tier = brand_registry.tier_for_domain(sender_lk)
         sender_dom_l = (facts["from_domain"] or "").strip().lower()
         sender_reg_l = (facts["registrable_domain"] or "").strip().lower()
         pi_threat = bool(
@@ -1064,11 +1163,12 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
             and (sender_reg_l, sender_lk) in fp_domains.REVIEWED_COLLISIONS
         )
         body_claim = False
-        if (lk_kind in ("dist1", "dist2", "token") or reviewed_sub_pair) and sets:
+        if (lk_kind in ("exact_sld", "dist1", "dist2", "token") or reviewed_sub_pair) and sets:
             body_preview = body_analysis(msg, max_chars=2000)["text"]
             body_claim = any(
-                facts["registrable_domain"] not in sets[b]
-                for b in claimed(body_preview, sets)
+                facts["registrable_domain"] not in sets.get(b, ())
+                and b.casefold() not in sender_brand_owners
+                for b in claimed(body_preview, brand_registry)
             )
             if not body_claim and reviewed_sub_brand:
                 body_claim = mentions_brand(body_preview, (reviewed_sub_brand,))
@@ -1081,7 +1181,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
             and not is_shared_mailbox_domain(sender_dom_l)
             and not is_shared_sender_domain(facts["registrable_domain"])
             and _verified_comparison(msg, authserv, require_header_from=False)
-            and not _contradictory_claim(facts, sets)
+            and not _contradictory_claim(facts, brand_registry)
             and not reviewed_sub_claim
             and not body_claim
             and not mismatch
@@ -1089,6 +1189,16 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
             and not hard_hits
             and not pi_threat
             and "xn--" not in sender_dom_l
+        )
+        soft_exact_sld_eligible = bool(
+            soft_base_ok
+            and lk_kind == "exact_sld"
+            and target_tier == "standard"
+            and _same_sld_different_tld(sender_reg_l, sender_lk)
+            and _has_reviewed_established_tld(sender_dom_l)
+            and _verified_comparison(msg, authserv, require_header_from=True)
+            and not _is_visual_confusable_lookalike(sender_dom_l, sender_lk)
+            and not _has_subdomain_lure_token(sender_dom_l)
         )
         soft_dist1_eligible = bool(
             soft_base_ok
@@ -1105,21 +1215,28 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
             and lk_kind == "token"
             and not _is_visual_confusable_lookalike(sender_dom_l, sender_lk)
             and not _has_lure_domain_token(sender_dom_l, sender_lk)
+            and not _has_subdomain_lure_token(sender_dom_l)
         )
         reviewed_subdomain_eligible = bool(
             soft_base_ok
             and reviewed_sub_pair
         )
-        if soft_dist1_eligible or soft_dist2_eligible or soft_token_eligible or reviewed_subdomain_eligible:
+        if (
+            soft_exact_sld_eligible
+            or soft_dist1_eligible
+            or soft_dist2_eligible
+            or soft_token_eligible
+            or reviewed_subdomain_eligible
+        ):
             hits.append(f"mogelijk lijken-op-domein (controle nodig) {facts['registrable_domain']} ~ {sender_lk}")
             signal_codes.add("lookalike_domain_soft")
             raise_to("lookalike_domain_soft", "review", hits[-1])
-            if soft_dist1_eligible or soft_token_eligible:
-                lookalike_soft_detail = {
-                    "sender_domain": sender_reg_l,
-                    "target": sender_lk,
-                    "kind": lk_kind,
-                }
+            lookalike_soft_detail = {
+                "sender_domain": sender_reg_l,
+                "target": sender_lk,
+                "kind": lk_kind,
+                "tier": target_tier,
+            }
         else:
             hits.append(f"lijken-op-domein {facts['registrable_domain']} ~ {sender_lk}")
             signal_codes.add("lookalike_domain")
@@ -1271,12 +1388,14 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                             f"naar {anchor_dom} (zelfde domein, normaal)")
                 continue
             if sender_owners is None:
-                sender_owners = brand_owners(facts['from_domain'], ownership_sets)
-            sender_owners_veto = brand_owners(facts['from_domain'], ownership_sets, include_verified=True)
-            anchor_owners = brand_owners(ahost, ownership_sets, include_verified=True)
+                sender_owners = brand_owners(facts['from_domain'], ownership_sets, exclusive=True)
+            sender_owners_veto = brand_owners(
+                facts['from_domain'], ownership_sets, exclusive=False, include_verified=True,
+            )
+            anchor_owners = brand_owners(ahost, ownership_sets, exclusive=False, include_verified=True)
             foreign_brand = bool(anchor_owners - sender_owners_veto)
             if (not extra_conflicts and not foreign_brand and len(sender_owners) == 1 and auth['dmarc'] == 'pass'
-                    and all(brand_owners(target, ownership_sets) == sender_owners
+                    and all(brand_owners(target, ownership_sets, exclusive=True) == sender_owners
                             for target in real_hosts or [host])):
                 trace.check("link_text_mismatch", "suppressed", "same_brand")
                 dest = ', '.join(real_hosts or [host])
@@ -1367,9 +1486,32 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
             if anchor_dom == sender_dom and not candidate:
                 tracker_decisions.add('shortener' if href_dom in SHORTENERS else 'unverified')
             from .features import FREEMAIL
-            base_soft_elig = bool(
+            foreign_anchor_brands = anchor_owners - sender_owners_veto
+            foreign_anchor_blocks_bulk = bool(foreign_anchor_brands)
+            if foreign_anchor_brands:
+                _bulk_anchor_path = urlparse(
+                    link["anchor"] if "://" in link["anchor"] else f"https://{link['anchor']}"
+                ).path or ""
+                _non_root_profile = len(_bulk_anchor_path.strip("/")) >= 2
+                if _non_root_profile and not _contradictory_claim(facts, brand_registry):
+                    # Unclaimed non-sensitive social profile or standard-tier links in bulk ESP
+                    # newsletters (e.g. facebook.com/company, linkedin.com/company/...) route to
+                    # Level-1 `opaque_click_wrapper` review instead of hard suspicious; finance,
+                    # government, cloud_identity, carrier, telecom, insurance, sensitive paths,
+                    # bare roots, and claimed brands ALWAYS stay hard suspicious.
+                    _all_soft_social = True
+                    for fb in foreign_anchor_brands:
+                        ent = brand_registry.get(fb) or BUILTIN_REGISTRY.get(fb)
+                        if ent is None or ent.tier == "critical" or ent.category not in ("social", "commerce", "travel"):
+                            _all_soft_social = False
+                            break
+                        if ent.tier != "standard" and ent.category != "social":
+                            _all_soft_social = False
+                            break
+                    if _all_soft_social:
+                        foreign_anchor_blocks_bulk = False
+            base_soft_elig_no_fb = bool(
                 auth.get("dmarc") == "pass"
-                and not foreign_brand
                 and not lk
                 and not verified_apple_relay
                 and not facts["freemail"]
@@ -1384,6 +1526,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                 and _is_public_registrable_domain(href_dom)
                 and not lookalike(host_l, tuple(brand_domains))
             )
+            base_soft_elig = bool(base_soft_elig_no_fb and not foreign_brand)
             is_elig = bool(not candidate and base_soft_elig and anchor_dom == sender_dom)
             from email.utils import getaddresses as _getaddresses
             pi_link_threat = bool(
@@ -1445,7 +1588,8 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
             )
             bulk_third_party_cand = bool(
                 not candidate
-                and base_soft_elig
+                and base_soft_elig_no_fb
+                and not foreign_anchor_blocks_bulk
                 and has_bulk_esp_hdr
                 and anchor_dom != sender_dom
                 and _single_consistent_tracker
@@ -1803,7 +1947,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
         unique_qr = sorted({str(h).strip().lower() for h in qr_hosts if h and str(h).strip()})
         if unique_qr:
             if sender_owners is None:
-                sender_owners = brand_owners(facts['from_domain'], ownership_sets)
+                sender_owners = brand_owners(facts['from_domain'], ownership_sets, exclusive=True)
             openphish_set = {
                 str(e.get("host") or "").strip().lower()
                 for e in ((public_intel or {}).get("openphish_hosts") or ())
@@ -2006,7 +2150,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
         collisions = identity_ctx.get("display_name_collisions") or ()
         if collisions and not is_own_auth and not is_human_trusted and not is_mature_known_sender:
             if sender_owners is None:
-                sender_owners = brand_owners(facts["from_domain"], ownership_sets)
+                sender_owners = brand_owners(facts["from_domain"], ownership_sets, exclusive=True)
             matched_col_dom = ""
             for col in collisions:
                 if not isinstance(col, Mapping):
@@ -2016,7 +2160,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                     col_dom = registrable_domain(str(col["addr"]).rsplit("@", 1)[-1])
                 if not col_dom or col_dom == facts["registrable_domain"]:
                     continue
-                if len(sender_owners) == 1 and brand_owners(col_dom, ownership_sets) == sender_owners:
+                if len(sender_owners) == 1 and brand_owners(col_dom, ownership_sets, exclusive=True) == sender_owners:
                     continue
                 if auth.get("dmarc") == "pass" and (facts["registrable_domain"], col_dom) in trusted_sister_set:
                     continue
@@ -2228,7 +2372,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
         if str(d or "").strip(".")
     }
     if sender_owners is None and att_sender_auth_ok:
-        sender_owners = brand_owners(facts["from_domain"], ownership_sets)
+        sender_owners = brand_owners(facts["from_domain"], ownership_sets, exclusive=True)
 
     def _att_host_suppressed_reason(h_clean: str, h_reg: str) -> str:
         if not att_sender_auth_ok or not h_reg:
@@ -2245,7 +2389,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
             or lookalike(h_ascii, tuple(brand_domains))
         ):
             return ""
-        if sender_owners and len(sender_owners) == 1 and brand_owners(h_ascii, ownership_sets) == sender_owners:
+        if sender_owners and len(sender_owners) == 1 and brand_owners(h_ascii, ownership_sets, exclusive=True) == sender_owners:
             return "same_brand"
         if (sender_reg, h_ascii) in trusted_lh_set or (sender_reg, h_reg) in trusted_sister_set:
             return "trusted_sister_domain"

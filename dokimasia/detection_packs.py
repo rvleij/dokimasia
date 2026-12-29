@@ -178,6 +178,63 @@ _TACTIC_RULE_KEYS: frozenset[str] = frozenset({
     "requires_attachment_exts",
 })
 
+BRAND_PACK_VERSION = 2
+MAX_BRAND_ENTRIES = 500
+MAX_BRAND_ALIASES = 20
+MAX_BRAND_DOMAINS = 64
+BRAND_TIERS: tuple[str, ...] = ("critical", "high", "standard")
+BRAND_TIER_PRIORITY: dict[str, int] = {"critical": 3, "high": 2, "standard": 1}
+BRAND_CATEGORIES: frozenset[str] = frozenset({
+    "finance",
+    "government",
+    "carrier",
+    "cloud_identity",
+    "social",
+    "telecom",
+    "commerce",
+    "travel",
+    "utility",
+    "insurance",
+    "other",
+})
+BRAND_MATCH_MODES: frozenset[str] = frozenset({
+    "case_insensitive",
+    "exact_case_acronym",
+})
+VERIFIED_BRAND_TLDS: frozenset[str] = frozenset({
+    ".amazon",
+    ".amex",
+    ".apple",
+    ".google",
+    ".microsoft",
+})
+_BRAND_SHORTENER_DOMAINS: frozenset[str] = frozenset({
+    "amzn.to",
+    "c.gle",
+    "g.co",
+})
+_BRAND_TLD_RE = re.compile(r"^\.[a-z][a-z0-9-]{1,61}[a-z0-9]\Z")
+_BRAND_TOP_KEYS: frozenset[str] = frozenset({
+    "pack_version",
+    "pack_type",
+    "name",
+    "description",
+    "brands",
+})
+_BRAND_ENTRY_REQUIRED_KEYS: frozenset[str] = frozenset({
+    "name",
+    "tier",
+    "category",
+    "match_mode",
+    "domains",
+})
+_BRAND_ENTRY_ALLOWED_KEYS: frozenset[str] = _BRAND_ENTRY_REQUIRED_KEYS | frozenset({
+    "aliases",
+    "shared_service_domains",
+    "shortener_domains",
+    "brand_tlds",
+})
+
 
 def _is_int(val: object) -> bool:
     return isinstance(val, int) and not isinstance(val, bool)
@@ -976,5 +1033,295 @@ def load_taxonomy_packs(
             cat: {field: tuple(vals) for field, vals in fields.items()}
             for cat, fields in merged_hints.items()
         },
+    }
+
+
+def _brand_shared_and_shortener_sets() -> tuple[frozenset[str], frozenset[str]]:
+    """Return `(shared_or_saas_registrable_domains, shortener_registrable_domains)`."""
+    from .features import FREEMAIL, SHARED_MAILBOX_DOMAINS, SHARED_SENDER_DOMAINS, SHORTENERS
+
+    saas_regs: set[str] = set()
+    try:
+        for entry in load_saas_packs():
+            dom = str(entry.get("domain") or "").strip().lower()
+            if not dom:
+                continue
+            reg = psl_registrable_domain(dom, include_private=False)
+            # Only treat apex SaaS domains (like dropbox.com, docusign.com, docusign.net, adobesign.com)
+            # as shared registrable domains; subdomain-only abuse entries (e.g. docs.google.com,
+            # s3.amazonaws.com, acrobat.adobe.com) are checked via exact match too.
+            if reg and reg == dom:
+                saas_regs.add(reg)
+    except Exception:
+        pass
+    shared_all = frozenset(
+        d.lower()
+        for d in (*FREEMAIL, *SHARED_MAILBOX_DOMAINS, *SHARED_SENDER_DOMAINS, *saas_regs)
+        if d
+    )
+    shorteners_all = frozenset(
+        d.lower()
+        for d in (*SHORTENERS, *_BRAND_SHORTENER_DOMAINS)
+        if d
+    )
+    return shared_all, shorteners_all
+
+
+def _validate_brand_registrable_domain(raw_domain: object, *, source: str, owner: str) -> str:
+    if not isinstance(raw_domain, str):
+        raise ValueError(f"{source}: {owner} domain must be a string")
+    raw = raw_domain.strip().lower()
+    if not raw or len(raw) > 253:
+        raise ValueError(f"{source}: {owner} domain is empty or exceeds 253 chars")
+    if "*" in raw or "/" in raw or ":" in raw or "@" in raw or any(ch.isspace() for ch in raw):
+        raise ValueError(f"{source}: {owner} domain contains forbidden characters: {raw_domain!r}")
+    if raw.startswith(".") or raw.endswith("."):
+        raise ValueError(f"{source}: {owner} domain must not have leading/trailing dots: {raw_domain!r}")
+    try:
+        ipaddress.ip_address(raw.strip("[]"))
+    except ValueError:
+        pass
+    else:
+        raise ValueError(f"{source}: {owner} domain must not be an IP address: {raw_domain!r}")
+    host = ascii_host(raw)
+    if host is None or host != raw or not _DOMAIN_LABEL_RE.fullmatch(host):
+        raise ValueError(f"{source}: {owner} domain is not a valid ASCII hostname: {raw_domain!r}")
+    labels = host.split(".")
+    if len(labels) < 2:
+        raise ValueError(f"{source}: {owner} domain must not be a single-label host or TLD: {raw_domain!r}")
+    if labels[-1] in PRIVATE_RESERVED_TLDS or host == "localhost" or host.endswith(".localhost"):
+        raise ValueError(f"{source}: {owner} domain uses a private/reserved suffix: {raw_domain!r}")
+    reg = psl_registrable_domain(host, include_private=False)
+    if reg is None:
+        raise ValueError(f"{source}: {owner} domain is a raw public suffix / TLD: {raw_domain!r}")
+    if reg != host:
+        raise ValueError(
+            f"{source}: {owner} domain {raw_domain!r} must be a registrable domain (expected {reg!r}, not a subdomain)"
+        )
+    return host
+
+
+def _validate_brand_domain_list(raw_list: object, *, source: str, owner: str) -> tuple[str, ...]:
+    if raw_list is None:
+        return ()
+    if not isinstance(raw_list, list):
+        raise ValueError(f"{source}: {owner} must be a list of domain strings")
+    if len(raw_list) > MAX_BRAND_DOMAINS:
+        raise ValueError(f"{source}: {owner} exceeds maximum of {MAX_BRAND_DOMAINS} domains")
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw_list:
+        dom = _validate_brand_registrable_domain(item, source=source, owner=owner)
+        if dom in seen:
+            raise ValueError(f"{source}: {owner} contains duplicate domain {dom!r}")
+        seen.add(dom)
+        out.append(dom)
+    return tuple(out)
+
+
+def _check_no_forbidden_keys(mapping: Mapping, *, source: str, owner: str) -> None:
+    for key in mapping:
+        kl = str(key).strip().lower()
+        if kl in _FORBIDDEN_SECRET_KEYS or kl.endswith(_FORBIDDEN_SECRET_SUFFIXES):
+            raise ValueError(f"{source}: {owner} contains forbidden secret-like field {key!r}")
+
+
+def validate_brand_pack(
+    data: Mapping,
+    *,
+    source: str = "<memory>",
+    allow_brand_tlds: bool = False,
+) -> dict:
+    """Strictly validate a v2 Brand Pack (`pack_version: 2`, `pack_type: "brands"`).
+
+    Enforces capability separation (`domains` vs `shared_service_domains` vs
+    `shortener_domains` vs built-in `brand_tlds`), registrable-domain PSL checks,
+    category/tier/match_mode enumerations, and zero duplicate brand/domain ownership.
+    """
+    if not isinstance(data, Mapping):
+        raise ValueError(f"{source}: brand pack must be a mapping/object")
+    _check_no_forbidden_keys(data, source=source, owner="pack")
+    keys = set(data.keys())
+    missing = sorted(_BRAND_TOP_KEYS - keys)
+    extra = sorted(keys - _BRAND_TOP_KEYS)
+    if missing:
+        raise ValueError(f"{source}: missing required pack field(s): {', '.join(missing)}")
+    if extra:
+        raise ValueError(f"{source}: unexpected pack field(s): {', '.join(extra)}")
+
+    version = data["pack_version"]
+    if not _is_int(version) or version != BRAND_PACK_VERSION:
+        raise ValueError(f"{source}: unsupported pack_version {version!r} (expected {BRAND_PACK_VERSION})")
+    if data["pack_type"] != "brands":
+        raise ValueError(f"{source}: invalid pack_type {data['pack_type']!r} (expected 'brands')")
+    pack_name = data["name"]
+    if not isinstance(pack_name, str) or not _PACK_NAME_RE.fullmatch(pack_name.strip().lower()):
+        raise ValueError(f"{source}: invalid pack name {pack_name!r}")
+    desc = data["description"]
+    if not isinstance(desc, str) or not desc.strip() or len(desc.strip()) > MAX_DESCRIPTION_LEN:
+        raise ValueError(f"{source}: description must be a non-empty string (<= {MAX_DESCRIPTION_LEN} chars)")
+
+    raw_brands = data["brands"]
+    if not isinstance(raw_brands, list) or not raw_brands:
+        raise ValueError(f"{source}: brands must be a non-empty list")
+    if len(raw_brands) > MAX_BRAND_ENTRIES:
+        raise ValueError(f"{source}: brands exceeds maximum of {MAX_BRAND_ENTRIES}")
+
+    shared_known, shortener_known = _brand_shared_and_shortener_sets()
+    seen_brand_names: set[str] = set()
+    seen_identity_domains: dict[str, str] = {}
+    seen_tlds: dict[str, str] = {}
+    normalized: list[dict] = []
+
+    for idx, item in enumerate(raw_brands):
+        owner = f"brands[{idx}]"
+        if not isinstance(item, Mapping):
+            raise ValueError(f"{source}: {owner} must be a mapping/object")
+        _check_no_forbidden_keys(item, source=source, owner=owner)
+        ekeys = set(item.keys())
+        emissing = sorted(_BRAND_ENTRY_REQUIRED_KEYS - ekeys)
+        eextra = sorted(ekeys - _BRAND_ENTRY_ALLOWED_KEYS)
+        if emissing:
+            raise ValueError(f"{source}: {owner} missing field(s): {', '.join(emissing)}")
+        if eextra:
+            raise ValueError(f"{source}: {owner} has unexpected field(s): {', '.join(eextra)}")
+
+        raw_name = item["name"]
+        if not isinstance(raw_name, str) or not raw_name.strip() or len(raw_name.strip()) > 80:
+            raise ValueError(f"{source}: {owner}.name must be a non-empty string (<= 80 chars)")
+        bname = raw_name.strip()
+        bname_cf = bname.casefold()
+        if bname_cf in seen_brand_names:
+            raise ValueError(f"{source}: duplicate brand name {bname!r} (case-insensitive)")
+        seen_brand_names.add(bname_cf)
+
+        tier = item["tier"]
+        if not isinstance(tier, str) or tier.strip() not in BRAND_TIERS:
+            raise ValueError(
+                f"{source}: {owner}.tier {tier!r} not in allowed tiers ({', '.join(BRAND_TIERS)})"
+            )
+        tier_norm = tier.strip()
+
+        category = item["category"]
+        if not isinstance(category, str) or category.strip() not in BRAND_CATEGORIES:
+            raise ValueError(
+                f"{source}: {owner}.category {category!r} not in allowed categories "
+                f"({', '.join(sorted(BRAND_CATEGORIES))})"
+            )
+        cat_norm = category.strip()
+
+        match_mode = item["match_mode"]
+        if not isinstance(match_mode, str) or match_mode.strip() not in BRAND_MATCH_MODES:
+            raise ValueError(
+                f"{source}: {owner}.match_mode {match_mode!r} not in allowed modes "
+                f"({', '.join(sorted(BRAND_MATCH_MODES))})"
+            )
+        mode_norm = match_mode.strip()
+
+        raw_aliases = item.get("aliases", [])
+        if not isinstance(raw_aliases, list):
+            raise ValueError(f"{source}: {owner}.aliases must be a list of strings")
+        if len(raw_aliases) > MAX_BRAND_ALIASES:
+            raise ValueError(f"{source}: {owner}.aliases exceeds maximum of {MAX_BRAND_ALIASES}")
+        aliases: list[str] = []
+        seen_aliases: set[str] = set()
+        for a in raw_aliases:
+            if not isinstance(a, str) or not a.strip() or len(a.strip()) < 2 or len(a.strip()) > 80:
+                raise ValueError(f"{source}: {owner}.aliases entries must be 2..80 char strings")
+            aclean = a.strip()
+            acf = aclean.casefold()
+            if acf == bname_cf or acf in seen_aliases:
+                raise ValueError(f"{source}: {owner}.aliases contains duplicate/self alias {aclean!r}")
+            seen_aliases.add(acf)
+            aliases.append(aclean)
+
+        domains = _validate_brand_domain_list(item["domains"], source=source, owner=f"{owner}.domains")
+        shared_domains = _validate_brand_domain_list(
+            item.get("shared_service_domains", []), source=source, owner=f"{owner}.shared_service_domains",
+        )
+        shortener_domains = _validate_brand_domain_list(
+            item.get("shortener_domains", []), source=source, owner=f"{owner}.shortener_domains",
+        )
+
+        # Strict capability hygiene: never put shared/freemail/SaaS or shortener domains in exclusive `domains`.
+        for dom in domains:
+            if dom in shortener_known:
+                raise ValueError(
+                    f"{source}: {owner}.domains contains shortener domain {dom!r}; move to shortener_domains"
+                )
+            if dom in shared_known:
+                raise ValueError(
+                    f"{source}: {owner}.domains contains shared/freemail/multi-tenant domain {dom!r}; "
+                    "move to shared_service_domains"
+                )
+        for dom in shared_domains:
+            if dom in shortener_known:
+                raise ValueError(
+                    f"{source}: {owner}.shared_service_domains contains shortener domain {dom!r}; "
+                    "move to shortener_domains"
+                )
+
+        overlap_ds = set(domains) & set(shared_domains)
+        if overlap_ds:
+            raise ValueError(f"{source}: {owner} overlaps domains and shared_service_domains: {sorted(overlap_ds)}")
+        overlap_sh = (set(domains) | set(shared_domains)) & set(shortener_domains)
+        if overlap_sh:
+            raise ValueError(f"{source}: {owner} overlaps shortener_domains with identity domains: {sorted(overlap_sh)}")
+
+        raw_tlds = item.get("brand_tlds", [])
+        if not isinstance(raw_tlds, list):
+            raise ValueError(f"{source}: {owner}.brand_tlds must be a list of strings")
+        brand_tlds: list[str] = []
+        seen_entry_tlds: set[str] = set()
+        if raw_tlds and not allow_brand_tlds:
+            raise ValueError(f"{source}: {owner}.brand_tlds is only permitted in built-in verified brand packs")
+        for raw_tld in raw_tlds:
+            if not isinstance(raw_tld, str):
+                raise ValueError(f"{source}: {owner}.brand_tlds entries must be strings")
+            tld = raw_tld.strip().lower()
+            if not _BRAND_TLD_RE.fullmatch(tld) or tld not in VERIFIED_BRAND_TLDS:
+                raise ValueError(
+                    f"{source}: {owner}.brand_tlds entry {raw_tld!r} is not an approved ICANN brand TLD"
+                )
+            if tld in seen_entry_tlds:
+                raise ValueError(f"{source}: {owner}.brand_tlds contains duplicate {tld!r}")
+            if tld in seen_tlds:
+                raise ValueError(
+                    f"{source}: brand TLD {tld!r} claimed by both {seen_tlds[tld]!r} and {bname!r}"
+                )
+            seen_entry_tlds.add(tld)
+            seen_tlds[tld] = bname
+            brand_tlds.append(tld)
+
+        if not domains and not shared_domains and not brand_tlds:
+            raise ValueError(
+                f"{source}: {owner} ({bname!r}) must define at least one domain, shared_service_domain, or brand_tld"
+            )
+
+        for dom in (*domains, *shared_domains):
+            prev = seen_identity_domains.get(dom)
+            if prev is not None and prev.casefold() != bname_cf:
+                raise ValueError(
+                    f"{source}: domain {dom!r} claimed by both {prev!r} and {bname!r}"
+                )
+            seen_identity_domains[dom] = bname
+
+        normalized.append({
+            "name": bname,
+            "aliases": tuple(aliases),
+            "tier": tier_norm,
+            "category": cat_norm,
+            "match_mode": mode_norm,
+            "domains": domains,
+            "shared_service_domains": shared_domains,
+            "shortener_domains": shortener_domains,
+            "brand_tlds": tuple(brand_tlds),
+            "builtin": bool(allow_brand_tlds),
+        })
+
+    return {
+        "name": pack_name.strip().lower(),
+        "description": desc.strip(),
+        "brands": tuple(normalized),
     }
 

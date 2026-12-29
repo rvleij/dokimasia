@@ -1474,7 +1474,12 @@ def _acronym_occurrence_matches(
     return False
 
 
-def mentions_brand(text: str, brand_names: tuple[str, ...]) -> bool:
+def mentions_brand(
+    text: str,
+    brand_names: tuple[str, ...],
+    *,
+    exact_case_acronyms: frozenset[str] = frozenset(),
+) -> bool:
     """True when `text` names a brand as WHOLE words — never as a substring.
 
     A plain `brand in text` test made 'Ingrid', 'Booking.com' and 'Mailing list' all an ING
@@ -1482,9 +1487,10 @@ def mentions_brand(text: str, brand_names: tuple[str, ...]) -> bool:
     merk"), which floors innocent mail to `review` — a coloured flag plus an alert per message.
     Brand names are matched as token *sequences*, so multi-word brands keep working:
     'ABN AMRO' still hits 'ABN AMRO Bank' and 'ABN-AMRO'. For short (<=3 char) all-caps
-    alphabetic acronyms (e.g. ING, DUO, ICS, TUI), raw-case precision distinguishes title-case
-    honorifics and common words ('Ing. Jan de Vries', 'Duo Piano', 'Tui Bird') from uppercase,
-    obfuscated, or brand-cued mentions ('ING.', 'iNg Bank', 'ICS-card verify').
+    alphabetic acronyms (e.g. ING, DUO, ICS, TUI) or brands explicitly flagged via
+    `exact_case_acronyms`, raw-case precision distinguishes title-case honorifics and
+    common words ('Ing. Jan de Vries', 'Duo Piano', 'Tui Bird') from uppercase, obfuscated,
+    or brand-cued mentions ('ING.', 'iNg Bank', 'ICS-card verify').
     """
     tokens = _raw_tokens_for_brand_match(text)
     if not tokens:
@@ -1495,7 +1501,10 @@ def mentions_brand(text: str, brand_names: tuple[str, ...]) -> bool:
         n = len(want)
         if not n or n > len(hay):
             continue
-        short_acronym = _is_short_alpha_acronym_brand(brand, want)
+        short_acronym = (
+            _is_short_alpha_acronym_brand(brand, want)
+            or (n == 1 and str(brand).strip().casefold() in exact_case_acronyms)
+        )
         for i in range(len(hay) - n + 1):
             if hay[i:i + n] == want:
                 if not short_acronym or _acronym_occurrence_matches(tokens, i, brand_raw=str(brand)):
@@ -1503,7 +1512,12 @@ def mentions_brand(text: str, brand_names: tuple[str, ...]) -> bool:
     return False
 
 
-def sender_facts(msg: EmailMessage, brand_names: tuple[str, ...] = ()) -> dict:
+def sender_facts(
+    msg: EmailMessage,
+    brand_names: tuple[str, ...] = (),
+    *,
+    exact_case_acronyms: frozenset[str] = frozenset(),
+) -> dict:
     pairs = _addr_list(msg.get("From", "")) or [("", "")]
     display, addr = pairs[0]
     domain = addr.rsplit("@", 1)[-1] if "@" in addr else ""
@@ -1520,8 +1534,8 @@ def sender_facts(msg: EmailMessage, brand_names: tuple[str, ...] = ()) -> dict:
         "freemail": registrable_domain(domain) in FREEMAIL,
         # Both are whole-word matches: a substring test turned 'Ingrid' and 'Booking.com' into
         # ING impersonation (see mentions_brand).
-        "claims_brand": mentions_brand(hay, brand_names),          # display + subject: context
-        "brand_in_display": mentions_brand(display, brand_names),  # display only: the rule
+        "claims_brand": mentions_brand(hay, brand_names, exact_case_acronyms=exact_case_acronyms),
+        "brand_in_display": mentions_brand(display, brand_names, exact_case_acronyms=exact_case_acronyms),
         "return_path_domain": (_addr_list(msg.get("Return-Path", "")) or [("", "")])[0][1]
                               .rsplit("@", 1)[-1],
         "date": mail_date(msg),
@@ -2435,7 +2449,6 @@ def is_neutral_dsn_help_link(
     sensitive login/payment paths.
     """
     from urllib.parse import parse_qsl
-    from .brand_domains import VERIFIED
 
     raw = str(href or "").strip()
     if not raw:
@@ -2489,19 +2502,10 @@ def is_neutral_dsn_help_link(
     if _bounce_alias.get(bounce_reg) == link_reg:
         return True
     bounce_host = (bounce_from_domain or "").strip().lower().rstrip(".")
-    for doms in VERIFIED.values():
-        bounce_ok = any(
-            _matches_brand_domain_entry(bounce_host, bounce_reg, str(d), allow_tld_suffix=True)
-            for d in doms if d
-        )
-        if not bounce_ok:
-            continue
-        link_ok = any(
-            _matches_brand_domain_entry(host, link_reg, str(d), allow_tld_suffix=True)
-            for d in doms if d
-        )
-        if link_ok:
-            return True
+    from .brand_domains import BUILTIN_REGISTRY
+    bounce_owners = BUILTIN_REGISTRY.owners(bounce_host, exclusive=False)
+    if bounce_owners and (bounce_owners & BUILTIN_REGISTRY.owners(host, exclusive=False)):
+        return True
     return False
 
 
@@ -3342,75 +3346,35 @@ def summarize_link_roles(
     """
     from_host = (from_domain or "").strip().lower().rstrip(".")
     from_reg = tenant_registrable_domain(from_host)
-    sender_owners: set[str] = set()
-    sets_map: dict[str, set[str]] = {}
-    verified_tlds_map: dict[str, tuple[str, ...]] = {}
-    from .brand_domains import VERIFIED
-    for vname, vdoms in VERIFIED.items():
-        tlds = tuple(str(d).strip().lower() for d in vdoms if str(d).strip().startswith("."))
-        if tlds:
-            verified_tlds_map[vname.casefold()] = tlds
+    from .brand_domains import BUILTIN_REGISTRY, BrandRegistry, resolve_brand_registry
+    if isinstance(ownership_sets, BrandRegistry):
+        active_reg = ownership_sets
+    elif ownership_sets is None:
+        active_reg = BUILTIN_REGISTRY
+    elif isinstance(ownership_sets, dict):
+        active_reg = resolve_brand_registry(tuple(ownership_sets.keys()), ownership_sets)
+    else:
+        active_reg = BrandRegistry()
 
-    def _matches_verified_tld(brand_name: str, host_val: str) -> bool:
-        if not host_val or host_val.startswith("."):
-            return False
-        tlds = verified_tlds_map.get(brand_name.casefold(), ())
-        return any(len(host_val) > len(t) and host_val.endswith(t) for t in tlds)
-
-    if isinstance(ownership_sets, dict):
-        for name, doms in ownership_sets.items():
-            norm = {
-                tenant_registrable_domain(str(d).strip().lower().rstrip("."))
-                for d in (doms or ())
-                if d and not str(d).strip().startswith(".")
-            }
-            norm.discard("")
-            if norm or verified_tlds_map.get(name.casefold()):
-                sets_map[name] = norm
-                if (from_reg and from_reg in norm) or _matches_verified_tld(name, from_host):
-                    sender_owners.add(name)
-    if not sender_owners and (from_reg or from_host):
-        for name, doms in VERIFIED.items():
-            norm = {
-                tenant_registrable_domain(str(d).strip().lower().rstrip("."))
-                for d in (doms or ())
-                if d and not str(d).strip().startswith(".")
-            }
-            norm.discard("")
-            if (from_reg and from_reg in norm) or _matches_verified_tld(name, from_host):
-                sender_owners.add(name)
-                sets_map.setdefault(name, norm)
+    sender_owners = active_reg.owners(from_host, exclusive=True) if from_host else set()
 
     def _same_brand(h: str, h_reg: str) -> bool:
         if from_reg and h_reg == from_reg:
             return True
         if not sender_owners:
             return False
-        for name in sender_owners:
-            if h_reg in sets_map.get(name, ()) or _matches_verified_tld(name, h):
-                return True
-            if isinstance(ownership_sets, dict):
-                doms = ownership_sets.get(name) or ()
-                if h in {str(d).strip().lower().rstrip(".") for d in doms if not str(d).strip().startswith(".")}:
-                    return True
-        return False
+        h_owners = active_reg.owners(h, exclusive=True)
+        return bool(h_owners and (sender_owners & h_owners))
 
     def _domains_share_brand(d1: str, d2: str) -> bool:
         if not d1 or not d2:
             return False
         if d1 == d2:
             return True
-        for name, doms in sets_map.items():
-            m1 = d1 in doms or _matches_verified_tld(name, d1)
-            m2 = d2 in doms or _matches_verified_tld(name, d2)
-            if m1 and m2:
-                return True
-        for name, doms in VERIFIED.items():
-            m1 = any(_matches_brand_domain_entry(d1, d1, str(e), allow_tld_suffix=True) for e in doms if e)
-            m2 = any(_matches_brand_domain_entry(d2, d2, str(e), allow_tld_suffix=True) for e in doms if e)
-            if m1 and m2:
-                return True
-        return False
+        o1 = active_reg.owners(d1, exclusive=True)
+        if not o1:
+            return False
+        return bool(o1 & active_reg.owners(d2, exclusive=True))
 
     total = 0
     unique_hrefs: set[str] = set()
@@ -4985,28 +4949,15 @@ def is_security_or_financial_alert(
     host = (from_domain or "").strip().lower().rstrip(".")
     dom = registrable_domain(host) if host else ""
     if (dom or host) and brand_domains:
-        from .brand_domains import VERIFIED
-        if isinstance(brand_domains, dict):
-            entries = [str(d).strip().lower() for vals in brand_domains.values() for d in vals if d]
-            configured_brands = {str(k).casefold() for k in brand_domains}
-            verified_tlds = {
-                str(d).strip().lower()
-                for vname, doms in VERIFIED.items()
-                if vname.casefold() in configured_brands
-                for d in doms
-                if str(d).strip().startswith(".")
-            }
+        from .brand_domains import BrandRegistry, resolve_brand_registry
+        if isinstance(brand_domains, BrandRegistry):
+            reg = brand_domains
+        elif isinstance(brand_domains, dict):
+            reg = resolve_brand_registry(tuple(brand_domains.keys()), brand_domains)
         else:
-            entries = [str(d).strip().lower() for d in brand_domains if d]
-            verified_tlds = {
-                str(d).strip().lower()
-                for doms in VERIFIED.values()
-                for d in doms
-                if str(d).strip().startswith(".")
-            }
-        all_doms = {registrable_domain(e.rstrip(".")) for e in entries if e and not e.startswith(".")}
-        is_brand_sender = (dom in all_doms) or (
-            bool(host) and not host.startswith(".") and any(len(host) > len(t) and host.endswith(t) for t in verified_tlds)
+            reg = resolve_brand_registry((), brand_domains)
+        is_brand_sender = bool(reg.owners(host, exclusive=False)) or (
+            dom in set(reg.protected_domains)
         )
         if is_brand_sender and re.search(
             r"\b(?:alert|security|login|password|code|iban|payment|transfer|rekening|betaling|sicherheit|zahlung)\b",

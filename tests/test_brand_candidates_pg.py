@@ -43,12 +43,14 @@ class CandidatePG(unittest.TestCase):
         self.assertNotIn(CAND,C.approved_sets(self.s,SETS)['ABN AMRO'])
 
     def test_proposal_preview_reject_expiry_forgery_and_replay_never_add(self):
+        from dokimasia import matrix_send
         self.assert_not_owned(); p=self.pending();self.assert_not_owned()
         self.assertIsNone(self.pending())
-        self.s.mailbox='robin@example.com'
-        alerts=self.s.pending_alerts();self.assertEqual(len(alerts),1)
-        self.assertIn('DMARC: pass',alerts[0]['text']);self.assertIn('75',alerts[0]['text'])
         self.s.mailbox=MAILBOX
+        alerts=self.s.pending_alerts();self.assertEqual(len(alerts),1)
+        self.assertEqual(alerts[0]['kind'],'ops')
+        self.assertIn('DMARC: pass',alerts[0]['text']);self.assertIn('75',alerts[0]['text'])
+        self.assertEqual(matrix_send.delivery_target('child1',alerts[0]['text'],alerts[0]),'robin')
         with __import__('contextlib').closing(self.conn()) as conn:
             self.assertIsNotNone(C.view(conn,p['token'],secret=self.secret));conn.rollback()
             self.assert_not_owned()

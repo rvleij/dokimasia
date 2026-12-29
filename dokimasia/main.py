@@ -549,7 +549,8 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                    if od_status else ())
     recent = store.own_domain_floor_recent(thread_keys) if thread_keys else False
     from . import brand_candidates
-    brand_sets = brand_candidates.approved_sets(store, cfg.brands.domains)
+    brand_base = getattr(cfg.brands, 'registry', None) or cfg.brands.domains
+    brand_sets = brand_candidates.approved_registry(store, brand_base)
     gate_args = dict(sets=brand_sets, authserv=cfg.imap.authserv_id,
                      history_hits=known['heard_from'], relation=relation, mailbox=cfg.imap.mailbox)
     domain = facts['registrable_domain']
@@ -874,7 +875,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
     link_summary = features.summarize_link_roles(
         ordered_summary_links or all_links,
         from_domain=facts.get("from_domain") or "",
-        ownership_sets=brand_sets if isinstance(brand_sets, dict) else None,
+        ownership_sets=brand_sets if brand_sets else None,
     )
     with telemetry.span("prompt"):
         prompt = classify.build_prompt(facts, sig["auth"], sig, body, links, attachments,

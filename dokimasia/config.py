@@ -301,10 +301,17 @@ class DbCfg:
 class BrandsCfg:
     names: tuple[str, ...] = ()
     domains: dict[str, tuple[str, ...]] | tuple[str, ...] = ()
+    registry: object = None
 
     def __post_init__(self):
-        from .brand_domains import domain_sets
-        sets = domain_sets(self.names, self.domains)
+        from .brand_domains import BrandRegistry, domain_sets, resolve_brand_registry
+        if isinstance(self.registry, BrandRegistry):
+            reg = self.registry
+            sets = reg.identity_domain_sets()
+        else:
+            sets = domain_sets(self.names, self.domains)
+            reg = resolve_brand_registry(self.names, sets)
+        object.__setattr__(self, 'registry', reg)
         object.__setattr__(self, 'domains', sets)
         object.__setattr__(self, 'names', tuple(dict.fromkeys((*self.names, *sets))))
 
@@ -490,20 +497,22 @@ def load_config(path: str | pathlib.Path) -> Config:
         raise ValueError("[brands] must be a table")
     from .brand_domains import (
         domain_sets as _brand_domain_sets,
-        load_brand_packs,
+        load_brand_registry,
         mailbox_inherits_instance_brands,
-        merge_brand_sets,
+        merge_brand_registries,
+        resolve_brand_registry,
     )
     inherits_instance_brands = mailbox_inherits_instance_brands(brands_raw)
     brand_names = tuple(brands_raw.get("names", ()))
     brand_domains = brands_raw.get("domains", ())
+    brand_registry = None
     if inherits_instance_brands:
         from . import instance as _instance
         if _instance.has_explicit_instance():
             inst = _instance.current_instance()
             custom = str(inst.resolve_config_path(inst.brands.custom_file)) if inst.brands.custom_file else ""
             try:
-                pack_sets = load_brand_packs(inst.brands.packs, custom_file=custom)
+                pack_registry = load_brand_registry(inst.brands.packs, custom_file=custom)
             except FileNotFoundError as exc:
                 if custom and not pathlib.Path(custom).is_file():
                     raise FileNotFoundError(
@@ -514,9 +523,11 @@ def load_config(path: str | pathlib.Path) -> Config:
                 raise
             if brand_names or brand_domains:
                 inline_sets = _brand_domain_sets(brand_names, brand_domains)
-                merged_sets = merge_brand_sets(pack_sets, inline_sets)
+                inline_registry = resolve_brand_registry(brand_names, inline_sets)
+                brand_registry = merge_brand_registries(pack_registry, inline_registry)
             else:
-                merged_sets = pack_sets
+                brand_registry = pack_registry
+            merged_sets = brand_registry.identity_domain_sets()
             brand_names = tuple(merged_sets.keys())
             brand_domains = merged_sets
     folders_raw = data.get("folders")
@@ -530,7 +541,7 @@ def load_config(path: str | pathlib.Path) -> Config:
         bills=BillsCfg(**{k: tuple(v) if isinstance(v, list) else v
                           for k, v in (data.get("bills") or {}).items()
                           if k in BillsCfg.__dataclass_fields__}),
-        brands=BrandsCfg(names=brand_names, domains=brand_domains),
+        brands=BrandsCfg(names=brand_names, domains=brand_domains, registry=brand_registry),
         rspamd=RspamdCfg(review_score=float((data.get("rspamd") or {}).get("review_score", 8.0))),
         escalation=_escalation(data.get("escalation") or {}),
         trusted_senders=tuple((data.get("trusted_senders") or {}).get("addresses", ())),

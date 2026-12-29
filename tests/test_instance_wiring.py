@@ -346,7 +346,7 @@ class GenericInstanceWiringTests(unittest.TestCase):
             self.assertIsNone(_sig.lookalike(safe_dom, tuple(de_only_flat)), safe_dom)
         for safe_dom in (
             "ing.com", "ing.nl", "edeka.com", "klar.de", "check.de",
-            "state.de", "staat.de", "strafe.de",
+            "state.de", "staat.de",
             "t-online.de", "online.de", "bayer.com", "cinestar.de", "hermes.com",
             "bahn-bkk.de", "s-bahn-rhein-main.de", "hahn.de", "zahn.de",
             "ideal.nl", "ideal.de", "ideal.com", "alster.de", "meister.de",
@@ -356,6 +356,8 @@ class GenericInstanceWiringTests(unittest.TestCase):
             "web.de", "gmx.de", "example.de", "zahnarzt-muenchen.de",
         ):
             self.assertIsNone(_sig.lookalike(safe_dom, tuple(de_flat)), safe_dom)
+        # Global v2 adds Stripe (stripe.com); strafe.de stays clean in de-only and dist2-only in global+de.
+        self.assertEqual(_sig.lookalike_detail("strafe.de", tuple(de_flat)), ("stripe.com", "dist2"))
         self.assertEqual(brand_domains.claimed("Team 1-1", de_packs), ())
 
         with self.assertRaises(ValueError):
