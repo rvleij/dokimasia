@@ -222,7 +222,9 @@ docker compose exec ops python scripts/seed_tactic_memory.py --packs global-en,n
 
 ### Custom Brand & Detection Packs (Optional)
 
-Place custom `[brands].custom_file` or `[detection_packs].custom_{saas,tactic,taxonomy}_file` packs under `config/custom/` and reference them with portable container paths (for example `/config/custom/brands-custom.toml`) or config-relative paths (`custom/brands-custom.toml`) rather than host-absolute paths. `config/custom/` is mounted read-only on `dokimasia` and `admin` only (and scoped per mailbox in `compose.isolated.yaml`).
+Built-in brand packs (`global`, `nl`, `de`) use the **Brand Packs v2** schema (`pack_version: 2`, `pack_type: "brands"`) separating exclusive sender `domains`, `shared_service_domains`, `shortener_domains`, risk `tier` (`critical`, `high`, `standard`), and built-in ICANN `.brand` TLDs (custom packs can never weaken built-in exclusive domains or assert arbitrary TLDs).
+
+Place custom `[brands].custom_file` or `[detection_packs].custom_{saas,tactic,taxonomy}_file` packs under `config/custom/` and reference them with portable container paths (for example `/config/custom/brands-custom.toml`) or config-relative paths (`custom/brands-custom.toml`) rather than host-absolute paths. `config/custom/` is mounted read-only on `dokimasia` and `admin` only (and scoped per mailbox in `compose.isolated.yaml`). Starting in `v2026.12.25`, per-mailbox inline `[brands]` additions (`names`, `[brands.domains]`) inherit **additively** on top of `instance.toml`'s `[brands]` (`packs` and `custom_file`) by default (including isolated worker mounts); set `replace_instance_packs = true` in a mailbox TOML only if you explicitly want legacy replacement semantics.
 
 ### Push Notifications & A2A Agents
 
