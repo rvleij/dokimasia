@@ -41,8 +41,8 @@ See [`docs/decision-flow.md`](decision-flow.md) for the exact pipeline flowchart
 
 - **Identity & sender:** SPF/DKIM/DMARC (including `foreign_brand_dkim_fail`), missing auth, display-name collisions, mixed-script/zero-width obfuscation, lookalikes, and authenticated `smtp.auth=` skip checks.
 - **History & conversation:** Correspondence/baseline availability, thread pivots, maturity, style/infra drift, policy preset suppressions, and prior feedback.
-- **Reputation & extraction:** Rspamd (when enabled), public feeds, deceptive links (`url_userinfo`, `url_ip_host`), attachment/OCR coverage (benign unsupported buckets like `.p7s` or `.txt` are omitted from `Errors and coverage gaps` while counted in operations), passive footer IBANs, and anchor comparisons.
-- **Classification & delivery:** Validated model verdict/confidence, rule floors, hard invariants, compound vetoes, Investigator clearing basis (**Grounded AI clear**, **Logical first-time IBAN clear**, **Passive IBAN suppressed**, **Policy preset suppressed**), human choices, and receipts.
+- **Reputation & extraction:** Rspamd (when enabled), public feeds, cache-first and rate-paced deferred VirusTotal domain checks (including late-hit escalations), deceptive links (`url_userinfo`, `url_ip_host`), attachment/OCR coverage (benign unsupported buckets like `.p7s` or `.txt` are omitted from `Errors and coverage gaps` while counted in operations), passive footer IBANs, and anchor comparisons.
+- **Classification & delivery:** Validated model verdict/confidence, rule floors, hard invariants, compound vetoes, digest-verified Stage-2 refetch outcomes (`message_moved_to_folder` vs `message_unavailable`), Investigator clearing basis (**Grounded AI clear**, **Logical first-time IBAN clear**, **Passive IBAN suppressed**, **Policy preset suppressed**), human choices, and receipts.
 
 ### Sharing an Issue Report
 
