@@ -1625,5 +1625,142 @@ class BounceSignalsTest(unittest.TestCase):
         self.assertNotIn("mime_divergence", out["signal_codes"])
 
 
+class BrandTldOwnershipAndSequenceTests(unittest.TestCase):
+    """Verified ICANN brand TLDs (.amazon, .amex, .google, .microsoft, .apple) must satisfy
+    brand_mismatch & brand_dmarc_fail while custom packs can never assert an arbitrary TLD."""
+
+    @staticmethod
+    def _msg(display: str, addr: str, *, dmarc: str = "pass", body: str = "Your domain renewal succeeded via autopay."):
+        from email.message import EmailMessage
+
+        dom = addr.split("@", 1)[1]
+        msg = EmailMessage()
+        msg["From"] = f"{display} <{addr}>"
+        msg["To"] = "owner@example.test"
+        msg["Subject"] = "Domain renewal notification"
+        msg["Authentication-Results"] = (
+            f"mail.example.test; dkim=pass header.d={dom}; dmarc={dmarc} header.from={dom}"
+        )
+        msg.set_content(body + "\n")
+        return msg
+
+    def test_verified_brand_tlds_do_not_trigger_brand_mismatch_and_spoofs_still_fire(self):
+        from dokimasia import brand_domains as BD
+
+        packs = BD.load_brand_packs(("global",))
+        brands = tuple(packs.keys())
+
+        # Verified ICANN brand TLDs: no brand_mismatch on authentic domains
+        for display, addr in (
+            ("Amazon Route 53", "noreply@registrar.amazon"),
+            ("American Express", "alerts@welcome.amex"),
+            ("Google Security", "noreply@accounts.google"),
+            ("Microsoft 365", "noreply@mail.microsoft"),
+        ):
+            with self.subTest(authentic=addr):
+                out = rule_signals(
+                    self._msg(display, addr),
+                    brands=brands,
+                    brand_domains=packs,
+                    history_hits=3,
+                    authserv="mail.example.test",
+                )
+                self.assertNotIn("brand_mismatch", out["signal_codes"])
+                self.assertEqual(out["floor"], "safe")
+
+        # DMARC failure on a verified brand TLD MUST trigger hard brand_dmarc_fail
+        dmarc_fail = rule_signals(
+            self._msg("Amazon Route 53", "noreply@registrar.amazon", dmarc="fail"),
+            brands=brands,
+            brand_domains=packs,
+            history_hits=3,
+            authserv="mail.example.test",
+        )
+        self.assertIn("brand_dmarc_fail", dmarc_fail["signal_codes"])
+        self.assertTrue(dmarc_fail["hard"])
+        self.assertEqual(dmarc_fail["floor"], "suspicious")
+
+        # Spoofed/lookalike/suffix-abusing domains MUST still trigger brand_mismatch
+        for display, addr in (
+            ("Amazon Route 53", "noreply@registrar.amazon.evil.test"),
+            ("Amazon Route 53", "noreply@amazon-registrar.test"),
+            ("Amazon Support", "noreply@fakeamazon"),
+            ("American Express", "alerts@welcome.amex.evil.test"),
+        ):
+            with self.subTest(spoof=addr):
+                out = rule_signals(
+                    self._msg(display, addr),
+                    brands=brands,
+                    brand_domains=packs,
+                    history_hits=3,
+                    authserv="mail.example.test",
+                )
+                self.assertIn("brand_mismatch", out["signal_codes"])
+
+    def test_custom_pack_cannot_assert_arbitrary_tld_and_flatten_excludes_tlds(self):
+        from dokimasia import brand_domains as BD
+
+        custom = {"EvilBrand": [".com", ".test", "com", "nl", "evilbrand.example"], "Amazon": [".com", "amazon.com"]}
+        sets = BD.domain_sets(tuple(custom.keys()), custom)
+        self.assertEqual(sets["EvilBrand"], ("evilbrand.example",))
+        self.assertEqual(sets["Amazon"], ("amazon.com",))
+
+        out = rule_signals(
+            self._msg("EvilBrand Billing", "alerts@other.test"),
+            brands=tuple(custom.keys()),
+            brand_domains=custom,
+            history_hits=3,
+            authserv="mail.example.test",
+        )
+        self.assertIn("brand_mismatch", out["signal_codes"])
+
+        flat = BD.flatten(BD.load_brand_packs(("global",)))
+        for bad in (".amazon", "amazon", ".amex", "amex", ".google", "google", ".microsoft", "microsoft", ".apple", "apple"):
+            self.assertNotIn(bad, flat)
+        self.assertTrue(all(not d.startswith(".") and "." in d for d in flat))
+
+    def test_paired_registrar_renewal_sequence_benign_vs_compromised_pivot(self):
+        from dokimasia import brand_domains as BD, classify, investigator
+
+        packs = BD.load_brand_packs(("global",))
+        brands = tuple(packs.keys())
+        for history_hits in (0, 6):
+            with self.subTest(history_hits=history_hits):
+                # Benign routine registrar renewal from registrar.amazon
+                sig_ok = rule_signals(
+                    self._msg("Amazon Route 53", "noreply@registrar.amazon"),
+                    brands=brands,
+                    brand_domains=packs,
+                    history_hits=history_hits,
+                    authserv="mail.example.test",
+                )
+                self.assertNotIn("brand_mismatch", sig_ok["signal_codes"])
+                self.assertEqual(sig_ok["floor"], "safe")
+
+                # Compromised/pivoted turn adding a credential or manual payment ask is still blocked
+                pivot_verdict = classify.Verdict(
+                    verdict="review",
+                    confidence=0.85,
+                    category="notification",
+                    payment_kind="manual_payment_request",
+                    asks_for={"credentials": True, "payment": True},
+                )
+                res = investigator.verify_evidence_contract(
+                    phase1_level=1,
+                    phase1_verdict="review",
+                    signals=sig_ok,
+                    verdict_obj=pivot_verdict,
+                    payment={},
+                    links=[],
+                    tool_evidence={"sender_history": [{"uid": 1, "verdict": "safe"}]},
+                    inv_result={"verdict": "safe", "confidence": 0.92, "evidence_refs": ["auth:dmarc=pass"]},
+                )
+                self.assertEqual(res["outcome"], "keep_human")
+                self.assertTrue(
+                    "credentials_requested" in res["blocked_reasons"]
+                    or "payment_request" in res["blocked_reasons"]
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

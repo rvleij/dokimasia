@@ -51,10 +51,11 @@ def has_invoice_data(raw: dict | None) -> bool:
 def is_payment_context(verdict, payment: dict | None = None) -> bool:
     """Shared by the feedback profile, inline review and queued investigator."""
     pay = payment or {}
+    pkind = str(getattr(verdict, "payment_kind", None) or "none").strip().lower()
     return bool(
         getattr(verdict, "category", "") == "bill"
         or (getattr(verdict, "asks_for", None) or {}).get("payment")
-        or getattr(verdict, "payment_kind", None) not in (None, "", "none")
+        or pkind not in ("", "none", "autopay_or_prepaid")
         or has_invoice_data(getattr(verdict, "bill", None))
         or pay.get("has_invoice_data") is True
         or pay.get("accounts") or pay.get("unknown_accounts") or pay.get("changed")

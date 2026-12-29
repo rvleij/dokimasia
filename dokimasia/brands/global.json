@@ -1,10 +1,10 @@
 {
-  "Amazon": ["amazon.com", "amazon.nl", "amazon.de", "amazon.co.uk", "amazon.fr", "amazon.eu"],
-  "Apple": ["apple.com"],
+  "Amazon": ["amazon.com", "amazon.nl", "amazon.de", "amazon.co.uk", "amazon.fr", "amazon.eu", ".amazon"],
+  "Apple": ["apple.com", ".apple"],
   "American Express": ["americanexpress.com", "amex.com", ".amex"],
   "DHL": ["dhl.com", "dhl.de", "dhl.nl", "dhlparcel.nl", "dhlecommerce.nl"],
   "DPD": ["dpd.com", "dpd.nl"],
-  "Google": ["google.com", "c.gle", "g.co", "goo.gl"],
-  "Microsoft": ["microsoft.com"],
+  "Google": ["google.com", "c.gle", "g.co", "goo.gl", ".google"],
+  "Microsoft": ["microsoft.com", ".microsoft"],
   "PayPal": ["paypal.com"]
 }

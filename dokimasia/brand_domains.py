@@ -69,8 +69,8 @@ def load_brand_packs(
 VERIFIED = {
     'ABN AMRO': ('abnamro.nl',), 'ING': ('ing.nl', 'ing.com'),
     'Rabobank': ('rabobank.nl',), 'Kendrion': ('kendrion.com',),
-    'Microsoft': ('microsoft.com',), 'Apple': ('apple.com',),
-    'Amazon': ('amazon.com', 'amazon.nl', 'amazon.de', 'amazon.co.uk', 'amazon.fr', 'amazon.eu'),
+    'Microsoft': ('microsoft.com', '.microsoft'), 'Apple': ('apple.com', '.apple'),
+    'Amazon': ('amazon.com', 'amazon.nl', 'amazon.de', 'amazon.co.uk', 'amazon.fr', 'amazon.eu', '.amazon'),
     'DEGIRO': ('degiro.nl', 'degiro.com', 'degiro.de', 'degiro.eu'),
     'Belastingdienst': ('belastingdienst.nl',), 'DigiD': ('digid.nl',),
     'MijnOverheid': ('overheid.nl', 'mijnoverheid.nl'),
@@ -80,7 +80,7 @@ VERIFIED = {
     'DHL': ('dhl.com', 'dhl.de', 'dhl.nl', 'dhlparcel.nl', 'dhlecommerce.nl'),
     'PayPal': ('paypal.com',), 'ONVZ': ('onvz.nl', 'onvzzorg.nl'),
     'American Express': ('americanexpress.com', 'amex.com', '.amex'),
-    'Google': ('google.com', 'c.gle', 'g.co', 'goo.gl'),
+    'Google': ('google.com', 'c.gle', 'g.co', 'goo.gl', '.google'),
     'KPN': ('kpn.com', 'kpn.nl'), 'Ziggo': ('ziggo.nl',), 'Odido': ('odido.nl',),
     'ANWB': ('anwb.nl',), 'Marktplaats': ('marktplaats.nl',),
     'bunq': ('bunq.com',), 'Triodos': ('triodos.nl',),
@@ -100,7 +100,26 @@ def domain_sets(names, domains):
         for name, values in domains.items():
             if isinstance(values, str):
                 raise ValueError('brand domains must be lists, not strings')
-            result[str(name)] = tuple(sorted({registrable_domain(d.lower().strip('.')) for d in values if d}))
+            # Only built-in VERIFIED brand entries may assert an ICANN .brand TLD suffix.
+            verified_tlds = {
+                v.lower() for k, doms in VERIFIED.items() if k.casefold() == str(name).casefold()
+                for v in doms if v.startswith('.')
+            }
+            cleaned: set[str] = set()
+            for raw in values:
+                if not raw:
+                    continue
+                val = str(raw).strip().lower()
+                if not val:
+                    continue
+                if val.startswith('.'):
+                    if val in verified_tlds:
+                        cleaned.add(val)
+                    continue
+                reg = registrable_domain(val.strip('.'))
+                if reg and '.' in reg:
+                    cleaned.add(reg)
+            result[str(name)] = tuple(sorted(cleaned))
         return result
     # Compatibility for existing configs/callers. Never grant another brand's
     # domains just because its name and domain both occur in two unrelated lists.
@@ -130,7 +149,7 @@ def domain_sets(names, domains):
 
 def flatten(domains):
     values = (d for group in domains.values() for d in group) if isinstance(domains, Mapping) else domains
-    return tuple(sorted(set(values)))
+    return tuple(sorted({d for d in values if d and not str(d).startswith('.') and '.' in str(d)}))
 
 
 def claimed(display, sets):

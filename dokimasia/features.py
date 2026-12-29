@@ -2311,6 +2311,22 @@ def _is_ip_literal(host: str) -> bool:
         return False
 
 
+def _matches_brand_domain_entry(
+    host: str,
+    reg: str,
+    entry: str,
+    *,
+    allow_tld_suffix: bool = False,
+) -> bool:
+    """Match a host/registrable domain against a brand domain entry, handling leading-dot brand TLDs safely."""
+    e = str(entry or "").strip().lower()
+    if not e:
+        return False
+    if e.startswith("."):
+        return bool(allow_tld_suffix and host and not host.startswith(".") and len(host) > len(e) and host.endswith(e))
+    return bool(reg and tenant_registrable_domain(e.rstrip(".")) == reg)
+
+
 def is_neutral_dsn_help_link(
     href: str,
     bounce_from_domain: str = "",
@@ -2377,9 +2393,19 @@ def is_neutral_dsn_help_link(
     }
     if _bounce_alias.get(bounce_reg) == link_reg:
         return True
+    bounce_host = (bounce_from_domain or "").strip().lower().rstrip(".")
     for doms in VERIFIED.values():
-        norm = {tenant_registrable_domain(str(d).lower()) for d in doms if d}
-        if bounce_reg in norm and link_reg in norm:
+        bounce_ok = any(
+            _matches_brand_domain_entry(bounce_host, bounce_reg, str(d), allow_tld_suffix=True)
+            for d in doms if d
+        )
+        if not bounce_ok:
+            continue
+        link_ok = any(
+            _matches_brand_domain_entry(host, link_reg, str(d), allow_tld_suffix=True)
+            for d in doms if d
+        )
+        if link_ok:
             return True
     return False
 
@@ -3219,22 +3245,44 @@ def summarize_link_roles(
     destinations in document order before footer filtering and deduplication, and computes
     the general `lead_link_content_split` structural sensor.
     """
-    from_reg = tenant_registrable_domain((from_domain or "").strip().lower().rstrip("."))
+    from_host = (from_domain or "").strip().lower().rstrip(".")
+    from_reg = tenant_registrable_domain(from_host)
     sender_owners: set[str] = set()
     sets_map: dict[str, set[str]] = {}
+    verified_tlds_map: dict[str, tuple[str, ...]] = {}
     from .brand_domains import VERIFIED
+    for vname, vdoms in VERIFIED.items():
+        tlds = tuple(str(d).strip().lower() for d in vdoms if str(d).strip().startswith("."))
+        if tlds:
+            verified_tlds_map[vname.casefold()] = tlds
+
+    def _matches_verified_tld(brand_name: str, host_val: str) -> bool:
+        if not host_val or host_val.startswith("."):
+            return False
+        tlds = verified_tlds_map.get(brand_name.casefold(), ())
+        return any(len(host_val) > len(t) and host_val.endswith(t) for t in tlds)
+
     if isinstance(ownership_sets, dict):
         for name, doms in ownership_sets.items():
-            norm = {tenant_registrable_domain(str(d).lower()) for d in (doms or ()) if d}
+            norm = {
+                tenant_registrable_domain(str(d).strip().lower().rstrip("."))
+                for d in (doms or ())
+                if d and not str(d).strip().startswith(".")
+            }
             norm.discard("")
-            if norm:
+            if norm or verified_tlds_map.get(name.casefold()):
                 sets_map[name] = norm
-                if from_reg and from_reg in norm:
+                if (from_reg and from_reg in norm) or _matches_verified_tld(name, from_host):
                     sender_owners.add(name)
-    if not sender_owners and from_reg:
+    if not sender_owners and (from_reg or from_host):
         for name, doms in VERIFIED.items():
-            norm = {tenant_registrable_domain(str(d).lower()) for d in (doms or ()) if d}
-            if from_reg in norm:
+            norm = {
+                tenant_registrable_domain(str(d).strip().lower().rstrip("."))
+                for d in (doms or ())
+                if d and not str(d).strip().startswith(".")
+            }
+            norm.discard("")
+            if (from_reg and from_reg in norm) or _matches_verified_tld(name, from_host):
                 sender_owners.add(name)
                 sets_map.setdefault(name, norm)
 
@@ -3244,11 +3292,11 @@ def summarize_link_roles(
         if not sender_owners:
             return False
         for name in sender_owners:
-            if h_reg in sets_map.get(name, ()):
+            if h_reg in sets_map.get(name, ()) or _matches_verified_tld(name, h):
                 return True
             if isinstance(ownership_sets, dict):
                 doms = ownership_sets.get(name) or ()
-                if h in {str(d).lower().rstrip(".") for d in doms}:
+                if h in {str(d).strip().lower().rstrip(".") for d in doms if not str(d).strip().startswith(".")}:
                     return True
         return False
 
@@ -3257,11 +3305,15 @@ def summarize_link_roles(
             return False
         if d1 == d2:
             return True
-        for doms in sets_map.values():
-            if d1 in doms and d2 in doms:
+        for name, doms in sets_map.items():
+            m1 = d1 in doms or _matches_verified_tld(name, d1)
+            m2 = d2 in doms or _matches_verified_tld(name, d2)
+            if m1 and m2:
                 return True
-        for doms in VERIFIED.values():
-            if d1 in doms and d2 in doms:
+        for name, doms in VERIFIED.items():
+            m1 = any(_matches_brand_domain_entry(d1, d1, str(e), allow_tld_suffix=True) for e in doms if e)
+            m2 = any(_matches_brand_domain_entry(d2, d2, str(e), allow_tld_suffix=True) for e in doms if e)
+            if m1 and m2:
                 return True
         return False
 
@@ -3665,6 +3717,48 @@ _SELF_REDIRECT_TAIL_RE = re.compile(
     r"//|https?://|(?:^|[?&])(?:url|target|dest|redirect|next|return)=",
     re.I,
 )
+_URL_LABEL_TRAIL_PUNCT = ".,;:!?'\"\u2019\u201d"
+_URL_LABEL_BRACKET_PAIRS = ((")", "("), ("]", "["), ("}", "{"), (">", "<"))
+_SENSITIVE_SELF_PATH_TOKENS = _SENSITIVE_PATH_TOKENS + (
+    "/auth", "/bank", "/credential", "/credentials",
+)
+_SENSITIVE_SELF_QUERY_RE = re.compile(
+    r"(?:^|[?&=/_-])(?:login|signin|sign-in|verify|confirm|reset|password|passwd|"
+    r"auth|oauth|sso|account|billing|invoice|payment|payments|pay|bank|credential|credentials|update|secure)(?:$|[?&=/_.-])",
+    re.I,
+)
+
+
+def _clean_url_label_token(anchor: str) -> str:
+    """Extract leading URL token and strip trailing sentence punctuation/unmatched brackets."""
+    raw = str(anchor or "").strip()
+    if not raw:
+        return ""
+    tok = raw.split()[0]
+    while tok:
+        if tok[-1] in _URL_LABEL_TRAIL_PUNCT:
+            tok = tok[:-1]
+            continue
+        stripped = False
+        for close_ch, open_ch in _URL_LABEL_BRACKET_PAIRS:
+            if tok[-1] == close_ch and tok.count(open_ch) < tok.count(close_ch):
+                tok = tok[:-1]
+                stripped = True
+                break
+        if stripped:
+            continue
+        break
+    return tok
+
+
+def _decode_url_tail_twice(tail: str) -> str:
+    decoded = tail
+    for _ in range(2):
+        step = unquote(decoded)
+        if step == decoded:
+            break
+        decoded = step
+    return decoded
 
 
 def _normalized_url_label(anchor: str) -> str:
@@ -3672,7 +3766,9 @@ def _normalized_url_label(anchor: str) -> str:
     raw = str(anchor or "").strip()
     if not raw.lower().startswith(("http://", "https://", "www.")):
         return ""
-    tok = raw.split()[0]
+    tok = _clean_url_label_token(raw)
+    if not tok:
+        return ""
     parsed = safe_urlparse(tok if "//" in tok else "http://" + tok)
     if parsed is None:
         return tok.lower()
@@ -3684,41 +3780,80 @@ def _normalized_url_label(anchor: str) -> str:
     return f"{host}{path}{query}"
 
 
+def _is_shortener_or_tracker_host(host: str) -> bool:
+    """True when host is a known URL shortener or click-tracking redirector."""
+    h = (host or "").strip().lower().rstrip(".")
+    if not h:
+        return False
+    reg = registrable_domain(h)
+    if h in SHORTENERS or (reg and reg in SHORTENERS):
+        return True
+    from . import fp_domains as _fp_domains
+    if h in _fp_domains.EXACT_HOST_CLICK_PATHS:
+        return True
+    return any(h == d or h.endswith("." + d) for d in _fp_domains.KNOWN_TRACKER_DOMAINS)
+
+
 def _is_direct_self_url_label(href: str, label_anchor: str) -> bool:
-    """True only when a hidden URL-shaped anchor directly matches the href itself (no tracker/redirect)."""
+    """True only when a URL-shaped anchor directly matches the href itself (no tracker/redirect)."""
     parsed_href = safe_urlparse(href)
-    if parsed_href is None:
+    if parsed_href is None or (parsed_href.scheme or "").lower() not in ("http", "https"):
         return False
     if parsed_href.username is not None or "@" in (parsed_href.netloc or ""):
         return False
     href_host = (parsed_href.hostname or "").strip(".").lower()
-    tok = str(label_anchor or "").strip().split()[0]
+    tok = _clean_url_label_token(label_anchor)
+    if not tok or not tok.lower().startswith(("http://", "https://", "www.")):
+        return False
     parsed_lbl = safe_urlparse(tok if "//" in tok else "http://" + tok)
-    if parsed_lbl is None:
+    if parsed_lbl is None or (parsed_lbl.scheme or "").lower() not in ("http", "https"):
         return False
     if parsed_lbl.username is not None or "@" in (parsed_lbl.netloc or ""):
         return False
     lbl_host = (parsed_lbl.hostname or "").strip(".").lower()
     if not href_host or not lbl_host:
         return False
-    if is_multi_tenant_host(href_host) or is_multi_tenant_host(lbl_host):
+    if _is_user_hosted_or_saas(href_host) or _is_user_hosted_or_saas(lbl_host):
+        return False
+    if _is_shortener_or_tracker_host(href_host) or _is_shortener_or_tracker_host(lbl_host):
         return False
     # Require exact hostname equality modulo optional `www.` prefix (never differing subdomains).
     if href_host != lbl_host and href_host.removeprefix("www.") != lbl_host.removeprefix("www."):
         return False
-    # Reject any embedded redirect URL or open-redirect query token inside path/query.
+    # Reject any embedded redirect URL or open-redirect query token inside href or label path/query.
     raw_tail = (parsed_href.path or "") + (f"?{parsed_href.query}" if parsed_href.query else "")
-    decoded_tail = raw_tail
-    for _ in range(2):
-        step = unquote(decoded_tail)
-        if step == decoded_tail:
-            break
-        decoded_tail = step
+    decoded_tail = _decode_url_tail_twice(raw_tail)
     if _SELF_REDIRECT_TAIL_RE.search(raw_tail) or _SELF_REDIRECT_TAIL_RE.search(decoded_tail):
+        return False
+    lbl_tail = (parsed_lbl.path or "") + (f"?{parsed_lbl.query}" if parsed_lbl.query else "")
+    lbl_decoded_tail = _decode_url_tail_twice(lbl_tail)
+    if _SELF_REDIRECT_TAIL_RE.search(lbl_tail) or _SELF_REDIRECT_TAIL_RE.search(lbl_decoded_tail):
         return False
     href_path = (parsed_href.path or "/").rstrip("/") or "/"
     lbl_path = (parsed_lbl.path or "/").rstrip("/") or "/"
-    return href_path == lbl_path
+    href_query = parsed_href.query or ""
+    lbl_query = parsed_lbl.query or ""
+    decoded_href_query = _decode_url_tail_twice(href_query).lower()
+    if href_path == lbl_path:
+        if href_query == lbl_query:
+            return True
+        # Contradictory non-empty queries must never be treated as a benign variant.
+        if lbl_query:
+            return False
+        # Clean label omitting benign non-sensitive query params (e.g. utm_*).
+        return not _SENSITIVE_SELF_QUERY_RE.search(decoded_href_query)
+    # Allow a bare-root label (`https://example.test` / `www.example.test`) pointing to a deeper
+    # non-sensitive path on the exact same non-multi-tenant, non-redirect, non-tracker host.
+    if lbl_path == "/" and not lbl_query:
+        decoded_href_path = _decode_url_tail_twice(parsed_href.path or "/").lower()
+        if any(t in decoded_href_path for t in _SENSITIVE_SELF_PATH_TOKENS):
+            return False
+        if _SENSITIVE_SELF_QUERY_RE.search(decoded_href_path):
+            return False
+        if decoded_href_query and _SENSITIVE_SELF_QUERY_RE.search(decoded_href_query):
+            return False
+        return True
+    return False
 
 
 class _OccurrenceLinkParser(HTMLParser):
@@ -3904,6 +4039,7 @@ def extract_link_occurrences(
                 seen_first[canon] = {
                     "href": href,
                     "anchor": text[:240],
+                    "url_anchor": text[:240] if label_norm else "",
                     "url_label": label_norm,
                 }
             else:
@@ -3915,6 +4051,13 @@ def extract_link_occurrences(
                 if label_norm and label_norm != first_label:
                     if not first_label and _is_direct_self_url_label(href, text):
                         first["url_label"] = label_norm
+                        first["url_anchor"] = text[:240]
+                    elif (
+                        first_label
+                        and _is_direct_self_url_label(href, first.get("url_anchor") or first["anchor"])
+                        and _is_direct_self_url_label(href, text)
+                    ):
+                        pass
                     else:
                         duplicate_conflicts.append({
                             "href": href,
@@ -4744,13 +4887,33 @@ def is_security_or_financial_alert(
     hay = f"{subject or ''}\n{(body or '')[:1500]}"
     if _FLOOD_SECURITY_RE.search(hay):
         return True
-    dom = registrable_domain(from_domain) if from_domain else ""
-    if dom and brand_domains:
+    host = (from_domain or "").strip().lower().rstrip(".")
+    dom = registrable_domain(host) if host else ""
+    if (dom or host) and brand_domains:
+        from .brand_domains import VERIFIED
         if isinstance(brand_domains, dict):
-            all_doms = {registrable_domain(d) for vals in brand_domains.values() for d in vals if d}
+            entries = [str(d).strip().lower() for vals in brand_domains.values() for d in vals if d]
+            configured_brands = {str(k).casefold() for k in brand_domains}
+            verified_tlds = {
+                str(d).strip().lower()
+                for vname, doms in VERIFIED.items()
+                if vname.casefold() in configured_brands
+                for d in doms
+                if str(d).strip().startswith(".")
+            }
         else:
-            all_doms = {registrable_domain(d) for d in brand_domains if d}
-        if dom in all_doms and re.search(
+            entries = [str(d).strip().lower() for d in brand_domains if d]
+            verified_tlds = {
+                str(d).strip().lower()
+                for doms in VERIFIED.values()
+                for d in doms
+                if str(d).strip().startswith(".")
+            }
+        all_doms = {registrable_domain(e.rstrip(".")) for e in entries if e and not e.startswith(".")}
+        is_brand_sender = (dom in all_doms) or (
+            bool(host) and not host.startswith(".") and any(len(host) > len(t) and host.endswith(t) for t in verified_tlds)
+        )
+        if is_brand_sender and re.search(
             r"\b(?:alert|security|login|password|code|iban|payment|transfer|rekening|betaling|sicherheit|zahlung)\b",
             hay,
             re.I,

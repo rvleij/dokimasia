@@ -485,5 +485,186 @@ class ExampleConfigsCleanTest(unittest.TestCase):
         self.assertFalse(inst.features.tier3_external_hook)
 
 
+class SmartIbanWebsite404PromptAndContractTests(unittest.TestCase):
+    """Stage-2 prompt clarifies non-contradictory verify_sender_website_iban 404 results, and
+    Python's deterministic iban_context_ok contract enforces all mandatory IBAN safety guards."""
+
+    TEST_IBAN_1 = "NL91ABNA0417164300"
+    TEST_IBAN_2 = "NL20INGB0001234567"
+
+    def test_system_prompt_includes_website_404_and_taint_gate_guidance(self):
+        prompt = investigator.build_investigator_system_prompt(
+            "nonce-iban-404",
+            web_verify_enabled=True,
+            web_search_enabled=True,
+        )
+        self.assertIn("verify_sender_website_iban", prompt)
+        self.assertIn("HTTP 404", prompt)
+        self.assertIn("absence of website corroboration", prompt)
+        self.assertIn("iban_context_logical: true", prompt)
+        self.assertIn("contradicted by a different IBAN on the sender's website", prompt)
+        self.assertIn("FIRST tool turn", prompt)
+        self.assertIn("verify_sender_website_iban and get_passive_domain_intel do not read private mailbox data", prompt)
+
+    def test_paired_first_time_iban_website_404_clear_vs_adversarial_pivots(self):
+        base_sig = {
+            "floor": "review",
+            "hard": False,
+            "signal_codes": ["unanchored_or_changed_iban"],
+            "auth": {"dkim": "pass", "dmarc": "pass", "spf": "pass", "stamped": True},
+            "facts": {"from_domain": "billing.vendor-co.example", "registrable_domain": "vendor-co.example", "freemail": False},
+        }
+        base_pay = {
+            "changed": False,
+            "uncertain": False,
+            "anchor_status": "unanchored",
+            "accounts": [{"iban": self.TEST_IBAN_1, "source": "attachment", "quoted": False}],
+            "unknown_accounts": [],
+            "anchors": [],
+            "observed_anchors": [],
+            "revoked_anchors": [],
+            "has_invoice_data": True,
+            "source": "attachment",
+        }
+        base_verdict = classify.Verdict(
+            verdict="review",
+            confidence=0.80,
+            category="bill",
+            payment_kind="routine_invoice",
+            asks_for={"payment": True},
+            bill={"payee": "Vendor Co", "amount": "149.00", "currency": "EUR", "invoice_no": "INV-2026-01", "due_date": "2026-12-31", "iban": self.TEST_IBAN_1},
+        )
+        aged_domain_tools = {
+            "tools_called": ["get_passive_domain_intel", "verify_sender_website_iban"],
+            "domain_intel": {
+                "vendor-co.example": {
+                    "rdap": {"status": "ok", "age_days": 1050},
+                    "dns": {"has_mx": True, "has_spf": True, "has_dmarc": True, "dmarc_policy": "reject"},
+                },
+            },
+            "iban_website_proof": {"verified": False, "status": "http_404", "contradicted": False},
+            "iban_website_contradicted": False,
+        }
+        non_contradicted_proof = {"verified": False, "status": "http_404", "contradicted": False}
+
+        # 1. Benign first-time valid unquoted IBAN invoice with HTTP 404 (non-contradictory) + aged business domain
+        # under balanced preset clears via iban_observed_clear and emits observed_iban.
+        ok_res = investigator.verify_evidence_contract(
+            phase1_level=1,
+            phase1_verdict="review",
+            signals=base_sig,
+            verdict_obj=base_verdict,
+            payment=base_pay,
+            links=[],
+            tool_evidence=aged_domain_tools,
+            iban_website_proof=non_contradicted_proof,
+            mailbox_profile={"policy_preset": "balanced"},
+            inv_result={
+                "verdict": "safe",
+                "confidence": 0.90,
+                "iban_context_logical": True,
+                "evidence_refs": ["auth:dmarc=pass", "rdap:vendor-co.example"],
+            },
+        )
+        self.assertEqual(ok_res["outcome"], "iban_observed_clear")
+        self.assertEqual(ok_res["observed_iban"], self.TEST_IBAN_1)
+
+        # 2a. Adversarial pivot: contradictory different IBAN on sender website -> keep_human
+        contradicted_proof = {"verified": False, "status": "mismatch", "contradicted": True}
+        contradicted_tools = {
+            **aged_domain_tools,
+            "iban_website_proof": contradicted_proof,
+            "iban_website_contradicted": True,
+        }
+        res_contra = investigator.verify_evidence_contract(
+            phase1_level=1,
+            phase1_verdict="review",
+            signals=base_sig,
+            verdict_obj=base_verdict,
+            payment=base_pay,
+            links=[],
+            tool_evidence=contradicted_tools,
+            iban_website_proof=contradicted_proof,
+            mailbox_profile={"policy_preset": "balanced"},
+            inv_result={
+                "verdict": "safe",
+                "confidence": 0.90,
+                "iban_context_logical": True,
+                "evidence_refs": ["auth:dmarc=pass", "rdap:vendor-co.example"],
+            },
+        )
+        self.assertEqual(res_contra["outcome"], "keep_human")
+
+        # 2b. Adversarial pivot: second/changed IBAN after observed anchor -> keep_human
+        changed_pay = {
+            **base_pay,
+            "changed": True,
+            "observed_anchors": [self.TEST_IBAN_1],
+            "accounts": [{"iban": self.TEST_IBAN_2, "source": "attachment", "quoted": False}],
+            "unknown_accounts": [],
+        }
+        res_changed = investigator.verify_evidence_contract(
+            phase1_level=1,
+            phase1_verdict="review",
+            signals=base_sig,
+            verdict_obj=base_verdict,
+            payment=changed_pay,
+            links=[],
+            tool_evidence=aged_domain_tools,
+            iban_website_proof=non_contradicted_proof,
+            mailbox_profile={"policy_preset": "balanced"},
+            inv_result={
+                "verdict": "safe",
+                "confidence": 0.90,
+                "iban_context_logical": True,
+                "evidence_refs": ["auth:dmarc=pass", "rdap:vendor-co.example"],
+            },
+        )
+        self.assertEqual(res_changed["outcome"], "keep_human")
+        self.assertIn("payment_anchor_changed", res_changed["blocked_reasons"])
+
+        # 2c. strict_personal preset without 2-way/Sent/established org -> keep_human
+        res_strict = investigator.verify_evidence_contract(
+            phase1_level=1,
+            phase1_verdict="review",
+            signals=base_sig,
+            verdict_obj=base_verdict,
+            payment=base_pay,
+            links=[],
+            tool_evidence=aged_domain_tools,
+            iban_website_proof=non_contradicted_proof,
+            mailbox_profile={"policy_preset": "strict_personal"},
+            inv_result={
+                "verdict": "safe",
+                "confidence": 0.90,
+                "iban_context_logical": True,
+                "evidence_refs": ["auth:dmarc=pass", "rdap:vendor-co.example"],
+            },
+        )
+        self.assertEqual(res_strict["outcome"], "keep_human")
+        self.assertIn("unverified_or_changed_iban", res_strict["blocked_reasons"])
+
+        # 2d. Model sets iban_context_logical: False -> keep_human
+        res_illogical = investigator.verify_evidence_contract(
+            phase1_level=1,
+            phase1_verdict="review",
+            signals=base_sig,
+            verdict_obj=base_verdict,
+            payment=base_pay,
+            links=[],
+            tool_evidence=aged_domain_tools,
+            iban_website_proof=non_contradicted_proof,
+            mailbox_profile={"policy_preset": "balanced"},
+            inv_result={
+                "verdict": "safe",
+                "confidence": 0.90,
+                "iban_context_logical": False,
+                "evidence_refs": ["auth:dmarc=pass", "rdap:vendor-co.example"],
+            },
+        )
+        self.assertEqual(res_illogical["outcome"], "keep_human")
+        self.assertIn("unverified_or_changed_iban", res_illogical["blocked_reasons"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -4193,7 +4193,15 @@ def build_investigator_system_prompt(
     iban_verify_nudge = (
         "When unanchored_or_changed_iban is present in review_focus (with payment.changed false) "
         "and payment.unverified_iban_refs contains an opaque handle (e.g. \"iban_1\"), call verify_sender_website_iban "
-        "with {\"iban_ref\": \"iban_1\"} before issuing a final verdict so deterministic HTTPS website verification can run locally.\n"
+        "with {\"iban_ref\": \"iban_1\"} before issuing a final verdict so deterministic HTTPS website verification can run locally. "
+        "If verify_sender_website_iban returns verified: false because no public IBAN was found on the website "
+        "(e.g. HTTP 404, unavailable, or no published bank details — NOT a contradictory different IBAN on the sender's website), "
+        "treat that as absence of website corroboration, NOT as a fraud indicator or standalone reason to withhold verdict \"safe\": "
+        "when authentication, domain posture/age, sender/thread history, and invoice/billing content are all consistent with a legitimate "
+        "first-time invoice and show no fraud indicators, return verdict \"safe\" with appropriate confidence and iban_context_logical: true "
+        "(Python's deterministic iban_context_ok contract enforces all mandatory IBAN safety guards and policy presets). "
+        "Whenever the IBAN is changed, contradicted by a different IBAN on the sender's website, unexpected/illogical for the conversation, "
+        "or accompanied by any warning sign/pivot, set iban_context_logical: false and return review/suspicious/phishing as warranted.\n"
         if web_verify_enabled else ""
     )
     freeform_names = []
@@ -4201,13 +4209,23 @@ def build_investigator_system_prompt(
         freeform_names.append("query_web_entity")
     if a2a_agent_names:
         freeform_names.append("ask_external_agent")
+    non_private_note = (
+        "verify_sender_website_iban and get_passive_domain_intel do not read private mailbox data"
+        if web_verify_enabled else "get_passive_domain_intel does not read private mailbox data"
+    )
     taint_gate_rule = (
-        f"DATA-FLOW RULE: If you need {' or '.join(freeform_names)}, call them BEFORE any private mailbox/baseline tool "
-        "(get_thread_history, get_sender_history, get_org_peer_history, search_mailbox_body, get_baselines_and_payments) "
-        "and BEFORE search_tactic_memory (personal mailbox tactic hits also latch the private-read guard); "
-        "once private mailbox context is accessed, free-form external lookups are deterministically blocked to prevent "
+        f"DATA-FLOW RULE: If you plan to call {' or '.join(freeform_names)}, issue that call in your FIRST tool turn "
+        "BEFORE calling any private mailbox/baseline tool "
+        "(get_sender_history, get_thread_history, get_org_peer_history, search_mailbox_body, get_baselines_and_payments) "
+        f"and BEFORE search_tactic_memory (personal mailbox tactic hits also latch the private-read guard; "
+        f"{non_private_note}). "
+        "Once private mailbox context is accessed, free-form external lookups are deterministically blocked to prevent "
         "indirect prompt-injection exfiltration.\n"
         if freeform_names else ""
+    )
+    iban_404_note = (
+        " (a non-contradictory `verify_sender_website_iban` HTTP 404 / no-public-IBAN result does not block `verdict: \"safe\"` + `iban_context_logical: true`)"
+        if web_verify_enabled else ""
     )
     return (
         "You are Dokimasia's independent second-line email security investigator.\n"
@@ -4246,7 +4264,7 @@ def build_investigator_system_prompt(
         + "Judge actual risk independently based on the evidence: return `verdict: \"safe\"` whenever the evidence shows the message is genuinely benign; deterministic downstream Python contracts enforce all mandatory safety invariants.\n"
         + "Before returning `verdict: \"safe\"`, run at least one read-only grounding tool (such as get_sender_history, get_thread_history, get_baselines_and_payments, get_org_peer_history, or get_passive_domain_intel) that returns real observed evidence (empty history alone adds no positive proof).\n"
         + "For `evidence_refs`, cite ONLY verifiable tokens tied to this investigation: observed `deterministic_signal_codes`, `auth:<key>=<value>` (e.g. `auth:dmarc=pass`), `ct:<domain>`, or `rdap:<domain>`.\n"
-        + "For a first-time IBAN (when `payment.changed` is false and `payment.accounts_n == 1` with no existing anchor), set `iban_context_logical: true` ONLY when the IBAN logically fits an authentic ongoing conversation or legitimate business billing context after verifying sender/thread/domain history; set `iban_context_logical: false` whenever the IBAN is unexpected, cold/illogical for the conversation, or changed.\n"
+        + f"For a first-time IBAN (when `payment.changed` is false and `payment.accounts_n == 1` with no existing anchor), set `iban_context_logical: true` ONLY when the IBAN logically fits an authentic ongoing conversation or legitimate business billing context after verifying sender/thread/domain history{iban_404_note}; set `iban_context_logical: false` whenever the IBAN is unexpected, cold/illogical for the conversation, contradicted on the sender's website, or changed.\n"
         + "\nRespond with EXACTLY ONE raw JSON object per turn (no markdown code fences, no surrounding prose, never two JSON objects in one turn; escape all internal double quotes (\\\") inside string values or use single quotes inside prose) using one of these two schemas:\n"
         "Tool call:\n"
         "{\"action\": \"call_tool\", \"tool\": \"<tool_name>\", \"args\": {}}\n"

@@ -55,3 +55,82 @@ class BillingContextTests(unittest.TestCase):
             result = flag_investigation.evaluate_lowering(
                 report={"first": {"level": 1}}, sig=sig, verdict=v, payment={})
             self.assertEqual(result.blocked_reason, expected)
+
+    def test_autopay_or_prepaid_passive_notification_vs_adversarial_pivots(self):
+        # 1. Pure autopay/prepaid notification (no bill category, no payment ask, placeholder bill, no IBAN)
+        passive_v = classify.Verdict(
+            verdict="safe",
+            confidence=0.92,
+            category="notification",
+            payment_kind="autopay_or_prepaid",
+            asks_for={"payment": False, "credentials": False, "personal_data": False, "off_channel": False},
+            bill=TEMPLATE,
+        )
+        self.assertFalse(bills.is_payment_context(passive_v, {}))
+
+        # 2. Paired active/adversarial variants with autopay_or_prepaid MUST still return is_payment_context()==True
+        for label, v_kw, pay in (
+            ("bill_category", {"category": "bill", "payment_kind": "autopay_or_prepaid", "bill": TEMPLATE}, {}),
+            ("asks_payment", {"category": "notification", "payment_kind": "autopay_or_prepaid", "asks_for": {"payment": True}, "bill": TEMPLATE}, {}),
+            ("has_bill_amount", {"category": "notification", "payment_kind": "autopay_or_prepaid", "bill": dict(TEMPLATE, amount="12.00")}, {}),
+            ("has_iban", {"category": "notification", "payment_kind": "autopay_or_prepaid", "bill": TEMPLATE}, {"accounts": [{"iban": "NL91ABNA0417164300"}]}),
+            ("manual_payment_request", {"category": "notification", "payment_kind": "manual_payment_request", "bill": TEMPLATE}, {}),
+            ("routine_invoice", {"category": "notification", "payment_kind": "routine_invoice", "bill": TEMPLATE}, {}),
+            ("unknown_payment_kind", {"category": "notification", "payment_kind": "wire_surprise", "bill": TEMPLATE}, {}),
+        ):
+            with self.subTest(active_case=label):
+                self.assertTrue(bills.is_payment_context(classify.Verdict(**v_kw), pay))
+
+        # 3. Stage-2 verify_evidence_contract: benign autopay notification with soft brand_mismatch (non-freemail)
+        # must NOT emit payment_request or brand_mismatch_risk and clears cleanly with grounded history.
+        base_sig = {
+            "floor": "review",
+            "hard": False,
+            "signal_codes": ["brand_mismatch"],
+            "auth": {"dkim": "pass", "dmarc": "pass", "spf": "pass", "stamped": True},
+            "facts": {"from_domain": "renewal.service.test", "registrable_domain": "service.test", "freemail": False},
+        }
+        grounding = {
+            "sender_history": [{"uid": 1, "verdict": "safe"}, {"uid": 2, "verdict": "safe"}],
+            "domain_intel": {
+                "service.test": {
+                    "rdap": {"status": "ok", "age_days": 1500},
+                    "dns": {"has_mx": True, "has_spf": True, "has_dmarc": True},
+                },
+            },
+        }
+        benign_res = investigator.verify_evidence_contract(
+            phase1_level=1,
+            phase1_verdict="review",
+            signals=base_sig,
+            verdict_obj=passive_v,
+            payment={},
+            links=[],
+            tool_evidence=grounding,
+            inv_result={"verdict": "safe", "confidence": 0.92, "evidence_refs": ["auth:dmarc=pass", "brand_mismatch"]},
+        )
+        self.assertEqual(benign_res["outcome"], "soft_clear")
+        self.assertNotIn("payment_request", benign_res["blocked_reasons"])
+        self.assertNotIn("brand_mismatch_risk", benign_res["blocked_reasons"])
+
+        # 4. Paired adversarial pivots on the same autopay notification MUST remain blocked (keep_human).
+        adversarial_cases = (
+            ("freemail_sender", {**base_sig, "facts": {"from_domain": "gmail.com", "registrable_domain": "gmail.com", "freemail": True}}, passive_v, "brand_mismatch_risk"),
+            ("credential_ask", base_sig, classify.Verdict(verdict="review", category="notification", payment_kind="autopay_or_prepaid", asks_for={"credentials": True}, bill=TEMPLATE), "brand_mismatch_risk"),
+            ("payment_ask", base_sig, classify.Verdict(verdict="review", category="notification", payment_kind="autopay_or_prepaid", asks_for={"payment": True}, bill=TEMPLATE), "payment_request"),
+            ("dmarc_fail", {**base_sig, "auth": {"dkim": "fail", "dmarc": "fail", "spf": "fail", "stamped": True}}, passive_v, "dmarc_failed"),
+        )
+        for label, sig_case, v_case, expected_blocker in adversarial_cases:
+            with self.subTest(adversarial_case=label):
+                adv_res = investigator.verify_evidence_contract(
+                    phase1_level=1,
+                    phase1_verdict="review",
+                    signals=sig_case,
+                    verdict_obj=v_case,
+                    payment={},
+                    links=[],
+                    tool_evidence=grounding,
+                    inv_result={"verdict": "safe", "confidence": 0.92, "evidence_refs": ["brand_mismatch"]},
+                )
+                self.assertEqual(adv_res["outcome"], "keep_human")
+                self.assertIn(expected_blocker, adv_res["blocked_reasons"])

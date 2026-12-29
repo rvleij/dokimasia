@@ -866,7 +866,11 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
         hits.append("dmarc=fail (rspamd liet het door)")
         signal_codes.add("dmarc_fail")
         trace.check("dmarc_fail", "triggered", "observation_only")
-        if facts["registrable_domain"] in tuple(brand_domains):
+        configured_brand_names = {k.casefold() for k in sets}
+        if (
+            facts["registrable_domain"] in tuple(brand_domains)
+            or bool(brand_owners(facts["from_domain"], sets) & configured_brand_names)
+        ):
             hits.append("merk-domein faalt eigen DMARC")
             signal_codes.add("brand_dmarc_fail")
             # rspamd's dmarc module scores exactly this; only ours when the scanner stayed silent.
@@ -980,8 +984,12 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
     # Domain-agnostic impersonation: the display name claims a brand, the domain is not that
     # brand's. Always evaluates independently of lookalike() so a shared mailbox provider or
     # lookalike domain claiming a brand is ALWAYS caught on brand_mismatch.
-    mismatch = [b for b in claimed(facts['display_name'], sets)
-                if facts['registrable_domain'] not in sets[b]]
+    sender_brand_owners = brand_owners(facts['from_domain'], sets)
+    mismatch = [
+        b for b in claimed(facts['display_name'], sets)
+        if facts['registrable_domain'] not in sets[b]
+        and b.casefold() not in sender_brand_owners
+    ]
     if mismatch:
         if facts["freemail"]:
             hits.append(f"vrije mail ({facts['registrable_domain']}) in de displaynaam van een merk")
