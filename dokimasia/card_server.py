@@ -964,6 +964,9 @@ class CardHandler(BaseHTTPRequestHandler):
         sd_revoke_match = re.fullmatch(r'/trusted-sister-domains/([1-9][0-9]{0,18})/revoke', self.path)
         if sd_revoke_match:
             return self._portal_revoke_trust('sister_domain', int(sd_revoke_match[1]))
+        cf_match = re.fullmatch(r'/context-folders/([1-9][0-9]{0,18})/action', self.path)
+        if cf_match:
+            return self._portal_context_folder_action(int(cf_match[1]))
         catchup_match = re.fullmatch(r'/catchup/([A-Za-z0-9._-]{1,64})', self.path)
         if catchup_match:
             return self._portal_catchup_command(catchup_match[1])
@@ -2015,6 +2018,82 @@ class CardHandler(BaseHTTPRequestHandler):
         read_labels = acl.mailboxes(principal, Permission.READ_DECISIONS)
         sel = form.get('selected', '')
         loc = '/?weergave=leren' + (f'&mailbox={urllib.parse.quote(sel, safe="")}' if sel and sel in read_labels else '')
+        return self._respond(303, '', headers=(('Location', loc),))
+
+    def _portal_context_folder_action(self, folder_id: int):
+        self.close_connection = True
+        acl = self.server.decision_access if isinstance(self.server, CardHTTPServer) else None
+        if not self._portal_writable() or acl is None:
+            return self._respond(404, '')
+        provider, principal = self._authenticate(acl)
+        if principal is None:
+            return self._respond(401, '')
+        if not self._origin_ok(allow_missing=True):
+            return self._respond(403, decision_pages.page(
+                i18n.t('decisions.denied_title'), f'<p>{i18n.t("decisions.denied_origin")}</p>'))
+        pairs = self._bounded_form(6)
+        form = dict(pairs or [])
+        required = {'csrf', 'mailbox', 'folder_name', 'revision', 'action'}
+        if (not pairs or len(pairs) != len(form)
+                or not required.issubset(form.keys())
+                or set(form.keys()) - (required | {'selected'})
+                or folder_id > decisions.MAX_ID):
+            return self._respond(400, '')
+        action = str(form.get('action') or '').strip()
+        if action not in decisions.CONTEXT_FOLDER_ACTIONS_4A:
+            return self._respond(400, '')
+        try:
+            expected_rev = int(str(form.get('revision') or '').strip())
+        except (TypeError, ValueError):
+            return self._respond(400, '')
+        if expected_rev < 1:
+            return self._respond(400, '')
+        conn = None
+        try:
+            keys = cards.resolve_portal_session_keys()
+            key = keys[0]
+            if not decision_csrf.valid(keys, principal, self.headers, form['csrf'], secure=self._cookie_secure(provider)):
+                return self._respond(403, decision_pages.page(
+                    i18n.t('decisions.denied_title'), f'<p>{i18n.t("decisions.denied_csrf")}</p>'))
+            conn = self.server.store_factory()
+            result = decisions.set_context_folder_status(
+                conn,
+                acl=acl,
+                principal=principal,
+                key=key,
+                folder_id=folder_id,
+                mailbox=form['mailbox'],
+                folder_name=form['folder_name'],
+                expected_revision=expected_rev,
+                action=action,
+            )
+        except ValueError:
+            return self._respond(400, '')
+        except Exception:
+            return self._respond(500, decision_pages.page(
+                i18n.t('decisions.save_failed_title'),
+                f'<p><a href="/?weergave=leren">{i18n.t("nav.learning")}</a></p>'))
+        finally:
+            if conn is not None:
+                conn.close()
+        if result is None:
+            return self._respond(404, '')
+        if not result.get('ok'):
+            reason = str(result.get('reason') or '')
+            if reason == 'revision_conflict':
+                return self._respond(409, decision_pages.page(
+                    i18n.t('portal.learning.context_folders.conflict_title'),
+                    f'<p>{html.escape(i18n.t("portal.learning.context_folders.conflict_body"))}</p>'
+                    f'<p><a href="/?weergave=leren#context-folders">{html.escape(i18n.t("nav.learning"))}</a></p>',
+                ))
+            return self._respond(404, '')
+        read_labels = acl.mailboxes(principal, Permission.READ_DECISIONS)
+        sel = form.get('selected', '')
+        loc = (
+            '/?weergave=leren'
+            + (f'&mailbox={urllib.parse.quote(sel, safe="")}' if sel and sel in read_labels else '')
+            + '#context-folders'
+        )
         return self._respond(303, '', headers=(('Location', loc),))
 
     def _portal_deep_investigate(self, decision_id: int):

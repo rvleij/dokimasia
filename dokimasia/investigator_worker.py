@@ -1813,8 +1813,15 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
     cfg_sent = str(getattr(folders_cfg, "sent", "") or "").strip()
     cfg_archive = str(getattr(folders_cfg, "archive", "") or "").strip()
     cfg_spam = str(getattr(folders_cfg, "spam", "") or "").strip()
-    cfg_context_extra = tuple(getattr(folders_cfg, "context_extra", ()) or ())
-    cfg_context_exclude = tuple(getattr(folders_cfg, "context_exclude", ()) or ())
+    raw_context_extra = tuple(getattr(folders_cfg, "context_extra", ()) or ())
+    raw_context_exclude = tuple(getattr(folders_cfg, "context_exclude", ()) or ())
+    from . import profile_behavior as _pb
+    cfg_context_extra, cfg_context_exclude = _pb.load_stage2_context_folders(
+        db,
+        mailbox,
+        cfg_extra=raw_context_extra,
+        cfg_exclude=raw_context_exclude,
+    )
     fallback_folders = tuple(
         f for f in (
             cfg_review,

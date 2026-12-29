@@ -459,6 +459,30 @@ class Mailbox:
         self._listed_folders_cache = (conn, result)
         return result
 
+    def folder_status(self, folder: str) -> dict[str, int] | None:
+        """Read-only IMAP ``STATUS <folder> (MESSAGES UIDNEXT UIDVALIDITY)`` without changing selection or \\Seen."""
+        conn = getattr(self, "conn", None)
+        clean = str(folder or "")
+        if conn is None or not clean or any(ord(ch) < 32 or ord(ch) == 127 for ch in clean):
+            return None
+        try:
+            typ, data = conn.status(_quote_mailbox(clean), "(MESSAGES UIDNEXT UIDVALIDITY)")
+        except Exception:
+            return None
+        if typ != "OK" or not data:
+            return None
+        joined = b" ".join(
+            entry if isinstance(entry, bytes) else str(entry).encode("ascii", "ignore")
+            for entry in data
+            if entry is not None
+        ).decode("ascii", "ignore")
+        out: dict[str, int] = {}
+        for key in ("MESSAGES", "UIDNEXT", "UIDVALIDITY"):
+            m = re.search(rf"\b{key}\s+(\d+)\b", joined, re.IGNORECASE)
+            if m:
+                out[key.lower()] = int(m.group(1))
+        return out if out else None
+
     def discover_special_use(self, *, refresh: bool = False) -> dict[str, str]:
         """Map lowercase RFC 6154 flags (e.g. ``\\sent``, ``\\all``, ``\\junk``) to wire names."""
         conn = getattr(self, "conn", None)

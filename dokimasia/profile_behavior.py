@@ -1308,8 +1308,380 @@ def _unified_fallback(review, cfg=None):
     }
 
 
+MAX_DISCOVERY_FOLDERS_PER_POLL = 20
+DISCOVERY_RULE_BURST_THRESHOLD = 5
+LEARNING_ENABLED_FOR_CUSTOM_FOLDERS = False  # Strictly disabled in PR 4A; enabled in PR 4B.
+_CATCHALL_HINT_TOKENS = frozenset({
+    'newsletter', 'newsletters', 'nieuwsbrief', 'nieuwsbrieven',
+    'notification', 'notifications', 'notificaties', 'alerts', 'alert',
+    'automated', 'auto', 'bulk', 'promotions', 'promo', 'marketing',
+    'updates', 'feeds', 'lists', 'mailing', 'noreply', 'logs',
+    'social', 'forums', 'receipts-auto', 'reclame',
+})
+_DISCOVERY_EXCLUDED_FLAGS = frozenset({
+    r'\noselect', r'\nonexistent', r'\all', r'\allmail',
+    r'\sent', r'\trash', r'\junk', r'\drafts', r'\archive',
+})
+
+
+def _detect_provider_kind(listed: tuple[tuple[frozenset[str], str], ...], imap_host: str = '') -> str:
+    host_low = str(imap_host or '').strip().lower()
+    has_gmail = False
+    has_dovecot_dot = False
+    for flags, name in listed or ():
+        low = str(name or '').strip().lower()
+        if low.startswith('[gmail]/') or low.startswith('[google mail]/') or (flags & {r'\all', r'\allmail'}):
+            has_gmail = True
+        if low.startswith('inbox.'):
+            has_dovecot_dot = True
+    if has_gmail or 'gmail' in host_low or 'googlemail' in host_low:
+        return 'gmail_label'
+    if has_dovecot_dot:
+        return 'dovecot_dot'
+    if 'fastmail' in host_low:
+        return 'fastmail'
+    return 'standard'
+
+
+def _folder_catchall_hint(folder_name: str) -> bool:
+    segs = [s.strip().lower() for s in re.split(r'[/.]+', str(folder_name or '')) if s.strip()]
+    if not segs:
+        return False
+    for seg in segs:
+        if seg in _CATCHALL_HINT_TOKENS:
+            return True
+        words = [w for w in re.split(r'[\s_-]+', seg) if w]
+        if any(w in _CATCHALL_HINT_TOKENS for w in words):
+            return True
+    return False
+
+
+def _is_provider_system_folder(folder_name: str) -> bool:
+    low = str(folder_name or '').strip().lower()
+    return (
+        low == 'inbox'
+        or low.startswith('[gmail]/')
+        or low.startswith('[google mail]/')
+        or low == '[gmail]'
+        or low == '[google mail]'
+        or low == 'dokimasia'
+        or low.startswith('dokimasia/')
+        or low.startswith('dokimasia.')
+        or low.startswith('inbox.dokimasia.')
+        or low == 'inbox.dokimasia'
+    )
+
+
+def _gmail_all_mail_active(
+    listed: tuple[tuple[frozenset[str], str], ...],
+    *,
+    context_exclude: tuple[str, ...] = (),
+) -> bool:
+    from . import imap_context as _ic
+    for flags, name in listed or ():
+        low = str(name or '').strip().lower()
+        is_all = bool(flags & {r'\all', r'\allmail'}) or low in ('[gmail]/all mail', '[google mail]/all mail')
+        if is_all:
+            if context_exclude and _ic.folder_matches_exclude(name, context_exclude):
+                continue
+            return True
+    return False
+
+
+def _load_existing_context_folders(cur, mailbox: str) -> dict[str, dict]:
+    mb = (mailbox or '').strip().lower()
+    if not mb:
+        return {}
+    cur.execute("SELECT to_regclass('dokimasia.mailbox_context_folder') IS NOT NULL AS ok")
+    if not bool(_first_val(cur.fetchone())):
+        return {}
+    cur.execute(
+        """SELECT folder_id, folder_name, folder_uidvalidity, status, revision,
+                  provider_kind, discovery_source, message_count, uidnext,
+                  human_move_count, rule_move_count, noise_flags,
+                  last_seen_at, last_activity_at
+             FROM dokimasia.mailbox_context_folder
+            WHERE mailbox = %s""",
+        (mb,),
+    )
+    out: dict[str, dict] = {}
+    for row in cur.fetchall() or ():
+        r = dict(row) if isinstance(row, dict) else {
+            'folder_id': row[0], 'folder_name': row[1], 'folder_uidvalidity': row[2],
+            'status': row[3], 'revision': row[4], 'provider_kind': row[5],
+            'discovery_source': row[6], 'message_count': row[7], 'uidnext': row[8],
+            'human_move_count': row[9], 'rule_move_count': row[10],
+            'noise_flags': list(row[11] or ()), 'last_seen_at': row[12],
+            'last_activity_at': row[13],
+        }
+        out[str(r['folder_name'])] = r
+    return out
+
+
+def discover_context_folders_in_session(
+    box,
+    mailbox: str,
+    *,
+    cfg=None,
+    existing_rows: dict[str, dict] | None = None,
+    core_roles: dict[str, str] | None = None,
+    inbox_vanished_count: int = 0,
+    deadline: float | None = None,
+    max_folders: int = MAX_DISCOVERY_FOLDERS_PER_POLL,
+) -> dict:
+    """Isolated read-only hybrid context-folder discovery (never mutates INBOX or core generations)."""
+    from . import imap_context as _ic
+    folders_cfg = getattr(cfg, 'folders', None)
+    if folders_cfg is not None and getattr(folders_cfg, 'auto_discover_context_folders', True) is False:
+        return {'listed_ok': False, 'skipped': 'disabled', 'updates': [], 'suspend': []}
+
+    review_folder = str(getattr(folders_cfg, 'review', '') or '').strip() if folders_cfg is not None else ''
+    spam_folder = str(getattr(folders_cfg, 'spam', '') or '').strip() if folders_cfg is not None else ''
+    context_exclude = tuple(getattr(folders_cfg, 'context_exclude', ()) or ()) if folders_cfg is not None else ()
+    imap_host = str(getattr(getattr(cfg, 'imap', None), 'host', '') or '')
+
+    try:
+        listed = tuple(box.list_folders(refresh=True))
+    except Exception:
+        return {'listed_ok': False, 'skipped': 'list_failed', 'updates': [], 'suspend': []}
+    if not listed:
+        return {'listed_ok': False, 'skipped': 'empty_list', 'updates': [], 'suspend': []}
+
+    existing = dict(existing_rows or {})
+    provider_kind = _detect_provider_kind(listed, imap_host=imap_host)
+    gmail_all_active = (
+        provider_kind == 'gmail_label'
+        and _gmail_all_mail_active(listed, context_exclude=context_exclude)
+    )
+    core_names = {str(v) for v in (core_roles or {}).values() if v}
+    listed_wire_names = {name for _flags, name in listed}
+    suspend: list[tuple[str, str]] = []
+
+    # 1. Detect disappeared or newly-excluded approved folders so stale approvals are suspended.
+    for fname, erow in existing.items():
+        if erow.get('status') not in ('approved_context', 'approved_learning'):
+            continue
+        if fname not in listed_wire_names:
+            suspend.append((fname, 'folder_missing'))
+            continue
+        if _is_provider_system_folder(fname) or _ic.is_context_excluded_folder(
+            fname,
+            box=box,
+            review_folder=review_folder,
+            spam_folder=spam_folder,
+            context_exclude=context_exclude,
+        ):
+            suspend.append((fname, 'excluded_by_config'))
+
+    # 2. Build eligible candidate list (preserving exact case-sensitive IMAP wire identity).
+    candidates: list[tuple[frozenset[str], str]] = []
+    for flags, name in listed:
+        if not name or any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
+            continue
+        if flags & _DISCOVERY_EXCLUDED_FLAGS:
+            continue
+        if name in core_names or _is_provider_system_folder(name):
+            continue
+        if _ic.is_context_excluded_folder(
+            name,
+            box=box,
+            review_folder=review_folder,
+            spam_folder=spam_folder,
+            context_exclude=context_exclude,
+        ):
+            continue
+        # Gmail \All deduplication: when allowed [Gmail]/All Mail is active, skip suggesting new
+        # redundant user labels, while still refreshing STATUS for already-known/approved labels.
+        if gmail_all_active and name not in existing:
+            continue
+        candidates.append((flags, name))
+
+    # 3. Rotate bounded scan up to max_folders (oldest last_seen_at first, approved folders checked too).
+    def _sort_key(item: tuple[frozenset[str], str]):
+        _fl, nm = item
+        er = existing.get(nm)
+        if er is None:
+            return (0, 0.0, nm)
+        is_app = 0 if er.get('status') in ('approved_context', 'approved_learning') else 1
+        ls = er.get('last_seen_at')
+        ls_ts = ls.timestamp() if isinstance(ls, datetime) else 0.0
+        return (1 + is_app, ls_ts, nm)
+
+    candidates.sort(key=_sort_key)
+    cap = max(1, min(MAX_DISCOVERY_FOLDERS_PER_POLL, int(max_folders)))
+    updates: list[dict] = []
+    now_dt = now()
+
+    for _flags, fname in candidates[:cap]:
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        st = box.folder_status(fname) if hasattr(box, 'folder_status') else None
+        if st is None:
+            continue
+        msg_n = max(0, int(st.get('messages') or 0))
+        uidnext = max(0, int(st.get('uidnext') or 0))
+        uv = st.get('uidvalidity')
+        uv_val = int(uv) if uv is not None and int(uv) >= 0 else None
+
+        prev = existing.get(fname)
+        prev_uidnext = int(prev.get('uidnext') or 0) if prev else 0
+        prev_uv = prev.get('folder_uidvalidity') if prev else None
+        prev_flags = list(prev.get('noise_flags') or ()) if prev else []
+
+        delta = 0
+        if prev is not None and uidnext > prev_uidnext and (prev_uv is None or uv_val is None or int(prev_uv) == uv_val):
+            delta = uidnext - prev_uidnext
+
+        human_delta = 0
+        rule_delta = 0
+        src = 'list'
+        noise = set(prev_flags)
+        if _folder_catchall_hint(fname):
+            noise.add('catchall_name_hint')
+        if delta >= DISCOVERY_RULE_BURST_THRESHOLD:
+            rule_delta = delta
+            src = 'move_rule'
+            noise.add('high_rule_burst')
+        elif delta > 0 and inbox_vanished_count > 0 and delta <= inbox_vanished_count + 2:
+            human_delta = delta
+            src = 'move_human'
+        elif delta > 0:
+            rule_delta = delta
+            src = 'move_rule'
+
+        act_at = now_dt if (delta > 0 or prev is None) else (prev.get('last_activity_at') or now_dt)
+        updates.append({
+            'folder_name': fname,
+            'uidvalidity': uv_val,
+            'provider_kind': provider_kind,
+            'discovery_source': src,
+            'message_count': msg_n,
+            'uidnext': uidnext,
+            'human_move_delta': human_delta,
+            'rule_move_delta': rule_delta,
+            'noise_flags': sorted(noise)[:16],
+            'activity_at': act_at,
+        })
+
+    return {
+        'listed_ok': True,
+        'provider_kind': provider_kind,
+        'gmail_all_active': gmail_all_active,
+        'updates': updates,
+        'suspend': suspend,
+    }
+
+
+def apply_context_folder_discovery(cur, mailbox: str, discovery_result: dict) -> dict:
+    """Persist context-folder discovery strictly via Migration 034's scoped worker RPCs."""
+    mb = (mailbox or '').strip().lower()
+    if not mb or not isinstance(discovery_result, dict) or not discovery_result.get('listed_ok'):
+        return {'upserted': 0, 'suspended': 0}
+    cur.execute("SELECT to_regprocedure('dokimasia.upsert_discovered_context_folder("
+                "text,text,bigint,text,text,integer,bigint,integer,integer,text[],timestamptz)') IS NOT NULL AS ok")
+    if not bool(_first_val(cur.fetchone())):
+        return {'upserted': 0, 'suspended': 0}
+
+    upserted = 0
+    suspended = 0
+    for item in discovery_result.get('updates') or ():
+        cur.execute(
+            """SELECT dokimasia.upsert_discovered_context_folder(
+                   %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::text[], %s
+               )""",
+            (
+                mb,
+                str(item['folder_name']),
+                item.get('uidvalidity'),
+                str(item.get('provider_kind') or 'standard'),
+                str(item.get('discovery_source') or 'list'),
+                int(item.get('message_count') or 0),
+                int(item.get('uidnext') or 0),
+                int(item.get('human_move_delta') or 0),
+                int(item.get('rule_move_delta') or 0),
+                list(item.get('noise_flags') or ()),
+                item.get('activity_at'),
+            ),
+        )
+        res = _first_val(cur.fetchone())
+        if isinstance(res, dict):
+            if res.get('ok'):
+                upserted += 1
+            if res.get('suspended'):
+                suspended += 1
+
+    for fname, reason in discovery_result.get('suspend') or ():
+        cur.execute(
+            "SELECT dokimasia.suspend_context_folder_approval(%s, %s, %s)",
+            (mb, str(fname), str(reason)),
+        )
+        res = _first_val(cur.fetchone())
+        if isinstance(res, dict) and res.get('suspended'):
+            suspended += 1
+
+    return {'upserted': upserted, 'suspended': suspended}
+
+
+def load_stage2_context_folders(
+    db,
+    mailbox: str,
+    *,
+    cfg_extra: tuple[str, ...] = (),
+    cfg_exclude: tuple[str, ...] = (),
+    max_extra: int = 5,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Merge TOML context_extra + Portal approved folders (<=5), filtered by TOML + Portal exclusions."""
+    from . import imap_context as _ic
+
+    mb = (mailbox or '').strip().lower()
+    base_extra = tuple(str(x).strip() for x in (cfg_extra or ()) if str(x or '').strip())
+    base_exclude = tuple(str(x).strip() for x in (cfg_exclude or ()) if str(x or '').strip())
+    portal_approved: list[str] = []
+    portal_excluded: list[str] = []
+
+    if db is not None and mb:
+        try:
+            with db.cursor() as cur:
+                cur.execute("SELECT to_regclass('dokimasia.mailbox_context_folder') IS NOT NULL AS ok")
+                if _first_val(cur.fetchone()) is True:
+                    cur.execute(
+                        """SELECT folder_name, status
+                             FROM dokimasia.mailbox_context_folder
+                            WHERE mailbox = %s
+                              AND status IN ('approved_context', 'approved_learning', 'excluded')
+                            ORDER BY last_activity_at DESC, human_move_count DESC, folder_id ASC""",
+                        (mb,),
+                    )
+                    for row in cur.fetchall() or ():
+                        fname = str((row['folder_name'] if isinstance(row, dict) else row[0]) or '')
+                        st = str((row['status'] if isinstance(row, dict) else row[1]) or '')
+                        if not fname or fname.lower() == 'inbox':
+                            continue
+                        if st == 'excluded':
+                            portal_excluded.append(fname)
+                        elif st in ('approved_context', 'approved_learning'):
+                            portal_approved.append(fname)
+        except Exception:
+            pass
+
+    effective_exclude = tuple(dict.fromkeys([*base_exclude, *portal_excluded]))
+    merged: list[str] = []
+    seen_wire: set[str] = set()
+    for cand in (*base_extra, *portal_approved):
+        if not cand or cand.lower() == 'inbox' or cand in seen_wire:
+            continue
+        if effective_exclude and _ic.folder_matches_exclude(cand, effective_exclude):
+            continue
+        seen_wire.add(cand)
+        merged.append(cand)
+        if len(merged) >= max(0, int(max_extra)):
+            break
+    return tuple(merged), effective_exclude
+
+
 def run_round(dsn, imap, review, *, cfg=None):
     mailbox = imap.mailbox
+    existing_ctx: dict[str, dict] = {}
     with transaction(dsn, readonly=True, statement_timeout_ms=5000, lock_timeout_ms=1000) as cur:
         pilot_row = _pilot_row(cur, mailbox)
         if pilot_row is not None and not pilot_row['active']:
@@ -1320,11 +1692,14 @@ def run_round(dsn, imap, review, *, cfg=None):
         bindings = _aliases(cur, mailbox) if legacy_scope else {}
         for folder, uv, uid in bindings:
             known.setdefault((folder, uv), []).append(uid)
+        existing_ctx = _load_existing_context_folders(cur, mailbox)
     expected = previous[0]['poll_id'] if previous else None
     fallback = dict(pilot_row['folders'], review=review) if legacy_scope else _unified_fallback(review, cfg=cfg)
     box = Mailbox(imap.host, imap.port, mailbox, imap.password, timeout=5)
     started = now()
+    scan_deadline = time.monotonic() + MAX_SCAN.total_seconds()
     target_mids: dict[tuple[str, int, int], str] = {}
+    ctx_discovery: dict | None = None
     try:
         box.connect()
         started, ended, maps = scan(box, fallback, known, strict=legacy_scope)
@@ -1333,6 +1708,27 @@ def run_round(dsn, imap, review, *, cfg=None):
             confirmed = _confirmed_targets(previous[1]['maps'], previous[0]['maps'], maps)
             if 0 < len(confirmed) <= MAX_CHANGES:
                 target_mids = peek_message_ids(box, [t for _role, t in confirmed])
+        # Isolated hybrid context-folder discovery within remaining MAX_SCAN budget;
+        # never alters core maps/generations or interrupts core poll continuity.
+        if time.monotonic() < scan_deadline - 2.0:
+            try:
+                inbox_vanished = 0
+                if maps and previous and previous[0].get('maps') and 'inbox' in maps and 'inbox' in previous[0]['maps']:
+                    prev_in = inventory(previous[0]['maps']).get('inbox', set())
+                    cur_in = inventory(maps).get('inbox', set())
+                    inbox_vanished = len(prev_in - cur_in)
+                core_roles = {role: str(row[0]) for role, row in (maps or {}).items() if row}
+                ctx_discovery = discover_context_folders_in_session(
+                    box,
+                    mailbox,
+                    cfg=cfg,
+                    existing_rows=existing_ctx,
+                    core_roles=core_roles,
+                    inbox_vanished_count=inbox_vanished,
+                    deadline=scan_deadline,
+                )
+            except Exception as exc:
+                log.warning('context_folder discovery skipped (%s)', type(exc).__name__)
     except Incomplete as exc:
         log.warning('behavior_v1 IMAP gap (%s)', str(exc))  # fixed local reason codes only
         ended, maps = now(), {}
@@ -1342,10 +1738,16 @@ def run_round(dsn, imap, review, *, cfg=None):
     finally:
         box.close()
     with transaction(dsn, statement_timeout_ms=5000, lock_timeout_ms=1000) as cur:
-        return apply_round(
+        res = apply_round(
             cur, mailbox, expected, started, ended, maps, bindings,
             target_mids=target_mids, unified_default=True,
         )
+        if ctx_discovery and ctx_discovery.get('listed_ok'):
+            try:
+                apply_context_folder_discovery(cur, mailbox, ctx_discovery)
+            except Exception as exc:
+                log.warning('context_folder discovery persist skipped (%s)', type(exc).__name__)
+        return res
 
 
 def _enrolled(dsn, mailbox, *, monitor_folder_moves: bool = True):

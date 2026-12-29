@@ -707,7 +707,7 @@ def learning_overview(conn, labels, *, query: str = '', kind: str = '', offset: 
         return {'contacts': [], 'has_more_contacts': False, 'infra': [], 'profiles': [],
                 'flood_status': [], 'flood_history': [], 'domain_style_profiles': [],
                 'personal_tactics': [], 'public_tactics': [], 'payment_anchors': [],
-                'trusted_link_hosts': [], 'trusted_sister_domains': [],
+                'trusted_link_hosts': [], 'trusted_sister_domains': [], 'context_folders': [],
                 'conversation_summary': {'available': False, 'maturity_counts': {}, 'threads': {}},
                 'backfill': [], 'inbox_catchup': [], 'detection_packs': _load_detection_packs_summary(), 'summary': {}}
     q_clean = (query or '').strip()[:80]
@@ -884,6 +884,28 @@ def learning_overview(conn, labels, *, query: str = '', kind: str = '', offset: 
             (scope,),
         ) or ())]
 
+        context_folders = [dict(r) for r in (_safe_query(
+            cur,
+            '''SELECT folder_id, mailbox, folder_name, folder_uidvalidity, status, revision,
+                      provider_kind, discovery_source, message_count, uidnext,
+                      human_move_count, rule_move_count, noise_flags,
+                      first_seen_at, last_seen_at, last_activity_at,
+                      decided_at, decided_by, suspended_reason, updated_at
+               FROM portal_context_folders
+               WHERE mailbox = ANY(%s)
+               ORDER BY CASE status
+                            WHEN 'approved_context' THEN 0
+                            WHEN 'approved_learning' THEN 0
+                            WHEN 'suggested' THEN 1
+                            ELSE 2
+                        END,
+                        last_activity_at DESC,
+                        human_move_count DESC,
+                        folder_id ASC
+               LIMIT 100''',
+            (scope,),
+        ) or ())]
+
         # 7. Phase 1–2 Conversation Identity Graph, Thread Continuity & 180-Day Backfill
         conv_summary = _conversation_summary(cur, scope)
         backfill = _backfill_rows(cur, scope)
@@ -904,6 +926,7 @@ def learning_overview(conn, labels, *, query: str = '', kind: str = '', offset: 
             'payment_anchors': payment_anchors,
             'trusted_link_hosts': trusted_link_hosts,
             'trusted_sister_domains': trusted_sister_domains,
+            'context_folders': context_folders,
             'conversation_summary': conv_summary,
             'backfill': backfill,
             'inbox_catchup': inbox_catchup,

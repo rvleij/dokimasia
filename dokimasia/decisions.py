@@ -856,6 +856,71 @@ def revoke_trusted_domain(conn, *, acl, principal, key, kind: str, entry_id: int
         return {'state': 'revoked' if (row and row['ok']) else 'not_found', 'id': entry_id, 'kind': kind}
 
 
+CONTEXT_FOLDER_ACTIONS_4A = {
+    'approve_context': 'approved_context',
+    'exclude': 'excluded',
+    'reset_suggested': 'suggested',
+}
+
+
+def set_context_folder_status(
+    conn,
+    *,
+    acl,
+    principal,
+    key,
+    folder_id: int,
+    mailbox: str,
+    folder_name: str,
+    expected_revision: int,
+    action: str,
+) -> dict | None:
+    """Apply a Portal context-folder consent decision strictly via Migration 034's SECURITY DEFINER RPC.
+
+    In PR 4A, ``approve_learning`` is strictly rejected at the application boundary so zero
+    custom-folder trust learning can be enabled until PR 4B lands.
+    """
+    target_status = CONTEXT_FOLDER_ACTIONS_4A.get(str(action or '').strip())
+    if target_status is None:
+        raise ValueError('unsupported context folder action')
+    if type(folder_id) is not int or not 0 < folder_id <= MAX_ID:
+        raise ValueError('invalid context folder id')
+    if type(expected_revision) is not int or expected_revision < 1:
+        raise ValueError('invalid expected revision')
+    fname = str(folder_name or '')
+    if not fname or len(fname) > 512 or any(ord(ch) < 32 or ord(ch) == 127 for ch in fname):
+        raise ValueError('invalid context folder name')
+    mb = (mailbox or '').strip().lower()
+    if not mb:
+        return None
+    inst = _instance.current_instance()
+    scope = {a.lower() for a in _instance.scope_addresses(acl.mailboxes(principal, Permission.ANSWER_DECISIONS), inst=inst)}
+    if mb not in scope:
+        return None
+    try:
+        mailbox_label = inst.label_for(mb)
+    except KeyError:
+        return None
+    if not acl.allows(principal, Permission.ANSWER_DECISIONS, mailbox_label):
+        return None
+    actor = actor_for(principal, key)
+    with conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute(
+            "SELECT to_regprocedure('dokimasia.portal_set_context_folder_status("
+            "text,bigint,text,bigint,text,text)') IS NOT NULL AS has_fn"
+        )
+        chk = cur.fetchone()
+        if not (chk and chk['has_fn']):
+            return {'ok': False, 'reason': 'unavailable', 'folder_id': folder_id}
+        cur.execute(
+            'SELECT dokimasia.portal_set_context_folder_status(%s,%s,%s,%s,%s,%s) AS res',
+            (mb, folder_id, fname, expected_revision, target_status, actor),
+        )
+        row = cur.fetchone()
+        res = row['res'] if (row and isinstance(row.get('res'), dict)) else {'ok': False, 'reason': 'not_found'}
+        return dict(res)
+
+
 def request_deep_investigation(conn, *, acl, principal, key, decision_id) -> dict | None:
     """Queue an on-demand AI Investigator run for an open mail decision card (keeps card open)."""
     if type(decision_id) is not int or not 0 < decision_id <= MAX_ID:
