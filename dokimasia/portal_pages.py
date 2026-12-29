@@ -1364,7 +1364,7 @@ def learning(
 
             st_tone = {'approved_context': 'ok', 'suggested': 'info', 'excluded': 'risk'}.get(disp_status, 'info')
             badges = [dp._badge(i18n.t(f'portal.learning.context_folders.status.{disp_status}'), st_tone)]
-            if susp_reason:
+            if susp_reason in ('uidvalidity_changed', 'folder_missing', 'excluded_by_config'):
                 susp_key = f'portal.learning.context_folders.suspended.{susp_reason}'
                 badges.append(dp._badge(i18n.t(susp_key), 'warn'))
             if cf.get('toml_excluded'):

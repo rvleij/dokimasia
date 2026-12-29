@@ -1324,17 +1324,22 @@ _DISCOVERY_EXCLUDED_FLAGS = frozenset({
 })
 
 
-def _detect_provider_kind(listed: tuple[tuple[frozenset[str], str], ...], imap_host: str = '') -> str:
+def _detect_provider_kind(
+    listed: tuple[tuple[frozenset[str], str], ...],
+    imap_host: str = '',
+    *,
+    supports_gmail_labels: bool = False,
+) -> str:
     host_low = str(imap_host or '').strip().lower()
-    has_gmail = False
+    has_gmail_prefix = False
     has_dovecot_dot = False
-    for flags, name in listed or ():
+    for _flags, name in listed or ():
         low = str(name or '').strip().lower()
-        if low.startswith('[gmail]/') or low.startswith('[google mail]/') or (flags & {r'\all', r'\allmail'}):
-            has_gmail = True
+        if low.startswith('[gmail]/') or low.startswith('[google mail]/') or low in ('[gmail]', '[google mail]'):
+            has_gmail_prefix = True
         if low.startswith('inbox.'):
             has_dovecot_dot = True
-    if has_gmail or 'gmail' in host_low or 'googlemail' in host_low:
+    if supports_gmail_labels or has_gmail_prefix or 'gmail' in host_low or 'googlemail' in host_low:
         return 'gmail_label'
     if has_dovecot_dot:
         return 'dovecot_dot'
@@ -1448,7 +1453,11 @@ def discover_context_folders_in_session(
         return {'listed_ok': False, 'skipped': 'empty_list', 'updates': [], 'suspend': []}
 
     existing = dict(existing_rows or {})
-    provider_kind = _detect_provider_kind(listed, imap_host=imap_host)
+    provider_kind = _detect_provider_kind(
+        listed,
+        imap_host=imap_host,
+        supports_gmail_labels=bool(getattr(box, 'supports_gmail_labels', False)),
+    )
     gmail_all_active = (
         provider_kind == 'gmail_label'
         and _gmail_all_mail_active(listed, context_exclude=context_exclude)
@@ -1662,7 +1671,11 @@ def load_stage2_context_folders(
                         elif st in ('approved_context', 'approved_learning'):
                             portal_approved.append(fname)
         except Exception:
-            pass
+            if not getattr(db, 'autocommit', False):
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
 
     effective_exclude = tuple(dict.fromkeys([*base_exclude, *portal_excluded]))
     merged: list[str] = []
@@ -1670,7 +1683,7 @@ def load_stage2_context_folders(
     for cand in (*base_extra, *portal_approved):
         if not cand or cand.lower() == 'inbox' or cand in seen_wire:
             continue
-        if effective_exclude and _ic.folder_matches_exclude(cand, effective_exclude):
+        if _ic.is_context_excluded_folder(cand, context_exclude=effective_exclude):
             continue
         seen_wire.add(cand)
         merged.append(cand)
@@ -1742,12 +1755,13 @@ def run_round(dsn, imap, review, *, cfg=None):
             cur, mailbox, expected, started, ended, maps, bindings,
             target_mids=target_mids, unified_default=True,
         )
-        if ctx_discovery and ctx_discovery.get('listed_ok'):
-            try:
+    if ctx_discovery and ctx_discovery.get('listed_ok'):
+        try:
+            with transaction(dsn, statement_timeout_ms=5000, lock_timeout_ms=1000) as cur:
                 apply_context_folder_discovery(cur, mailbox, ctx_discovery)
-            except Exception as exc:
-                log.warning('context_folder discovery persist skipped (%s)', type(exc).__name__)
-        return res
+        except Exception as exc:
+            log.warning('context_folder discovery persist skipped (%s)', type(exc).__name__)
+    return res
 
 
 def _enrolled(dsn, mailbox, *, monitor_folder_moves: bool = True):

@@ -189,11 +189,12 @@ BEGIN
         v_new_src := 'hybrid';
     END IF;
 
-    IF v_existing.status IN ('approved_context', 'approved_learning')
-       AND v_existing.folder_uidvalidity IS NOT NULL
+    IF v_existing.folder_uidvalidity IS NOT NULL
        AND p_uidvalidity IS NOT NULL
        AND v_existing.folder_uidvalidity <> p_uidvalidity THEN
-        v_suspended := true;
+        IF v_existing.status IN ('approved_context', 'approved_learning') THEN
+            v_suspended := true;
+        END IF;
     END IF;
 
     UPDATE dokimasia.mailbox_context_folder
@@ -204,7 +205,13 @@ BEGIN
            provider_kind = v_prov,
            discovery_source = v_new_src,
            message_count = v_msg_n,
-           uidnext = GREATEST(uidnext, v_uidn),
+           uidnext = CASE
+               WHEN v_existing.folder_uidvalidity IS NOT NULL
+                    AND p_uidvalidity IS NOT NULL
+                    AND v_existing.folder_uidvalidity <> p_uidvalidity
+               THEN v_uidn
+               ELSE GREATEST(uidnext, v_uidn)
+           END,
            human_move_count = human_move_count + v_hdelta,
            rule_move_count = rule_move_count + v_rdelta,
            noise_flags = v_flags,

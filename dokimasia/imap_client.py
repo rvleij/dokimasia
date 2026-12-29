@@ -476,9 +476,13 @@ class Mailbox:
             for entry in data
             if entry is not None
         ).decode("ascii", "ignore")
+        m_attrs = re.search(r"\(([^()]*)\)\s*$", joined)
+        attrs = m_attrs.group(1) if m_attrs else ""
+        if not attrs:
+            return None
         out: dict[str, int] = {}
         for key in ("MESSAGES", "UIDNEXT", "UIDVALIDITY"):
-            m = re.search(rf"\b{key}\s+(\d+)\b", joined, re.IGNORECASE)
+            m = re.search(rf"\b{key}\s+(\d+)\b", attrs, re.IGNORECASE)
             if m:
                 out[key.lower()] = int(m.group(1))
         return out if out else None

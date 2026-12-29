@@ -384,6 +384,77 @@ class ContextFolderDiscoveryPgTests(DecisionFixture, unittest.TestCase):
                 self.assertEqual(res["status"], "suggested")
             wconn.commit()
 
+    def test_non_gmail_all_flag_uidnext_reset_status_parsing_and_hard_exclude_cap(self):
+        from dokimasia import imap_client
+
+        # 1. Fastmail / Dovecot server advertising RFC 6154 \All MUST NOT be misclassified as gmail_label!
+        fm_box = _FakeDiscoveryBox(
+            listed=[
+                (frozenset({r"\all"}), "All Mail"),
+                (frozenset(), "INBOX"),
+                (frozenset(), "Clients/Bravo"),
+                (frozenset(), "Finance"),
+            ],
+            statuses={
+                "Clients/Bravo": {"messages": 14, "uidnext": 20, "uidvalidity": 700},
+                "Finance": {"messages": 5, "uidnext": 8, "uidvalidity": 701},
+            },
+        )
+        base_cfg = config(mailbox=ALICE_MB)
+        fm_cfg = replace(base_cfg, imap=replace(base_cfg.imap, host="imap.fastmail.com"))
+        res_fm = profile_behavior.discover_context_folders_in_session(fm_box, ALICE_MB, cfg=fm_cfg)
+        self.assertTrue(res_fm["listed_ok"])
+        self.assertEqual(res_fm["provider_kind"], "fastmail")
+        self.assertEqual({u["folder_name"] for u in res_fm["updates"]}, {"Clients/Bravo", "Finance"})
+
+        # 2. Mailbox.folder_status parses ONLY the trailing parenthesized attribute list (not folder name!).
+        class _FakeConn:
+            def status(self, _quoted, _attrs):
+                return "OK", [b'"Messages 2026" (MESSAGES 7 UIDNEXT 19 UIDVALIDITY 555)']
+
+        mb = imap_client.Mailbox("imap.example", 993, ALICE_MB, "pw")
+        mb.conn = _FakeConn()
+        st = mb.folder_status("Messages 2026")
+        self.assertEqual(st, {"messages": 7, "uidnext": 19, "uidvalidity": 555})
+
+        # 3. UIDVALIDITY change resets uidnext to the recreated folder's lower uidnext!
+        with closing(db()) as conn, conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                "SELECT dokimasia.upsert_discovered_context_folder(%s, 'Recreated', 100, 'standard', 'list', 50, 250, 0, 0, ARRAY[]::text[], now())",
+                (ALICE_MB,),
+            )
+            cur.execute(
+                "SELECT dokimasia.upsert_discovered_context_folder(%s, 'Recreated', 101, 'standard', 'list', 1, 2, 0, 0, ARRAY[]::text[], now())",
+                (ALICE_MB,),
+            )
+            cur.execute(
+                "SELECT folder_uidvalidity, uidnext FROM dokimasia.mailbox_context_folder WHERE mailbox=%s AND folder_name='Recreated'",
+                (ALICE_MB,),
+            )
+            row = cur.fetchone()
+            self.assertEqual(row["folder_uidvalidity"], 101)
+            self.assertEqual(row["uidnext"], 2)
+
+        # 4. Hard-excluded TOML entries (Trash, Drafts) MUST NOT consume slots ahead of valid Portal-approved folders!
+        with closing(db()) as conn, conn, conn.cursor() as cur:
+            for i in range(5):
+                cur.execute(
+                    """INSERT INTO dokimasia.mailbox_context_folder(mailbox, folder_name, status, human_move_count)
+                       VALUES (%s, %s, 'approved_context', %s)""",
+                    (ALICE_MB, f"ValidPortal_{i}", 10 - i),
+                )
+        with closing(db()) as conn:
+            extras, _ = profile_behavior.load_stage2_context_folders(
+                conn,
+                ALICE_MB,
+                cfg_extra=("Trash", "Drafts"),
+                max_extra=5,
+            )
+        self.assertEqual(
+            extras,
+            ("ValidPortal_0", "ValidPortal_1", "ValidPortal_2", "ValidPortal_3", "ValidPortal_4"),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
