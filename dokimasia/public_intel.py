@@ -247,7 +247,7 @@ def inspect_feed_health(
     active_last_seen: dict[str, datetime | None] = {}
     if failed_with_items:
         cur.execute(
-            """SELECT feed, max(last_seen)
+            """SELECT feed, max(last_seen) AS max_last_seen
             FROM dokimasia.public_threat_host
             WHERE active AND feed = ANY(%s)
             GROUP BY feed""",
@@ -255,7 +255,7 @@ def inspect_feed_health(
         )
         for row in cur.fetchall() or ():
             if isinstance(row, Mapping):
-                active_last_seen[str(row.get("feed") or "")] = _coerce_utc(row.get("max"))
+                active_last_seen[str(row.get("feed") or "")] = _coerce_utc(row.get("max_last_seen"))
             elif isinstance(row, (tuple, list)) and len(row) >= 2:
                 active_last_seen[str(row[0] or "")] = _coerce_utc(row[1])
 
@@ -421,13 +421,14 @@ def classify_public_intel(pub_intel: object) -> dict:
 
     entries = sanitize_openphish_entries(raw_entries)
     dedicated = sorted(e["host"] for e in entries if not e["multi_tenant"])
+    verified_dedicated = sorted(verified_dedicated_set & set(dedicated))
     multi_tenant = sorted(e["host"] for e in entries if e["multi_tenant"])
 
     disposable = bool(pub_intel.get("disposable_sender"))
     disposable_domain = normalize_host(str(pub_intel.get("disposable_domain") or "")) or ""
     raw_matched = bool(pub_intel.get("matched"))
     unparseable_raw_entry = bool(
-        isinstance(raw_entries, (list, tuple)) and len(raw_entries) > 0 and not entries
+        isinstance(raw_entries, (list, tuple, set, frozenset)) and len(raw_entries) > 0 and not entries
     )
     unclassified_legacy = bool(
         (raw_matched or unparseable_raw_entry)
@@ -473,6 +474,14 @@ def classify_public_intel(pub_intel: object) -> dict:
     }
 
 
+def _row_bool(row: object) -> bool:
+    if not row:
+        return False
+    if isinstance(row, Mapping):
+        return bool(next(iter(row.values()), False))
+    return bool(row[0])
+
+
 def check_local(
     store,
     sender_domain: str,
@@ -509,13 +518,11 @@ def check_local(
     try:
         with db.cursor() as cur:
             cur.execute("SELECT to_regclass('dokimasia.public_threat_host') IS NOT NULL")
-            row_reg = cur.fetchone()
-            if not row_reg or not row_reg[0]:
+            if not _row_bool(cur.fetchone()):
                 return {**empty, "unavailable": True}
 
             cur.execute("SELECT to_regclass('dokimasia.public_feed_sync') IS NOT NULL")
-            sync_reg = cur.fetchone()
-            if sync_reg and sync_reg[0]:
+            if _row_bool(cur.fetchone()):
                 health = inspect_feed_health(cur, now=now, enabled=True)
                 usable_feeds = {f for f, info in health.items() if info["usable"]}
                 stale_feeds = sorted(f for f, info in health.items() if info["state"] == "expired")

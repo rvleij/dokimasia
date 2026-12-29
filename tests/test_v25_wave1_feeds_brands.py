@@ -131,12 +131,16 @@ class Wave1OfflineTests(unittest.TestCase):
         self.assertEqual(r_empty["outcome"], "keep_human")
         self.assertIn("public_intel_match", r_empty.get("blocked_reasons") or [r_empty["reason"]])
 
-        # 2. Failed or unrelated tool outcome (passive domain age) -> BLOCKED.
+        # 2. Failed, inbound-only, or unrelated tool outcomes without Sent/two-way proof -> BLOCKED.
         for bad_outcome in (
             [{"tool": "get_thread_history", "status": "empty"}],
             [{"tool": "get_thread_history", "status": "failed"}],
             [{"tool": "get_passive_domain_intel", "status": "corroborated"}],
             [{"tool": "get_org_peer_history", "status": "corroborated"}],
+            [{"tool": "get_sender_history", "status": "corroborated"}],
+            [{"tool": "get_sender_history", "status": "observed"}],
+            [{"tool": "query_web_entity", "status": "corroborated"}],
+            [{"tool": "get_thread_history", "status": "observed"}],
         ):
             r_bad = investigator.verify_evidence_contract(
                 phase1_level=1, phase1_verdict="review", signals=auth_sig,
@@ -145,40 +149,82 @@ class Wave1OfflineTests(unittest.TestCase):
                 tool_evidence={"tool_outcomes": bad_outcome},
             )
             self.assertEqual(r_bad["outcome"], "keep_human", msg=f"should block for {bad_outcome}")
+            self.assertEqual(r_bad.get("blocked_reason"), "public_intel_match")
 
-        # 3. Affirmative thread corroboration (relevant proof) -> CLEARS.
-        r_ok = investigator.verify_evidence_contract(
+        # 3a. User-initiated Sent solicitation proof + tool grounding -> CLEARS (Contract 4).
+        r_sent_ok = investigator.verify_evidence_contract(
             phase1_level=1, phase1_verdict="review", signals=auth_sig,
             verdict_obj=self._verdict(), payment={}, inv_result=inv_safe,
             pub_intel={"disposable_sender": True, "disposable_domain": "temp-mail.test"},
-            tool_evidence={"tool_outcomes": [{"tool": "get_thread_history", "status": "corroborated"}]},
+            tool_evidence={
+                "sent_solicitation_proof": True,
+                "tool_outcomes": [{"tool": "get_thread_history", "status": "corroborated"}],
+            },
         )
-        self.assertEqual(r_ok["outcome"], "soft_clear")
+        self.assertEqual(r_sent_ok["outcome"], "soft_clear")
 
-        # 4. Paired adversarial pivot: same corroborated thread + credential ask -> BLOCKED.
-        r_pivot = investigator.verify_evidence_contract(
+        # 3b. Exact-sender two-way history + tool grounding -> CLEARS (Contract 3).
+        r_twoway_ok = investigator.verify_evidence_contract(
             phase1_level=1, phase1_verdict="review", signals=auth_sig,
-            verdict_obj=self._verdict(asks_for={"credentials": True}), payment={}, inv_result=inv_safe,
+            verdict_obj=self._verdict(), payment={}, inv_result=inv_safe,
+            relation={"in_n": 2, "out_n": 1, "in_junk": 0},
             pub_intel={"disposable_sender": True, "disposable_domain": "temp-mail.test"},
-            tool_evidence={"tool_outcomes": [{"tool": "get_thread_history", "status": "corroborated"}]},
+            tool_evidence={"tool_outcomes": [{"tool": "get_sender_history", "status": "observed"}]},
         )
-        self.assertEqual(r_pivot["outcome"], "keep_human")
+        self.assertEqual(r_twoway_ok["outcome"], "soft_clear")
 
-        # 5. Compromised established vendor (org baseline) sending multi-tenant OpenPhish link -> BLOCKED!
+        # 4. Paired adversarial pivots: same Sent/two-way proof + credential or payment ask -> BLOCKED
+        # (Contract 1 must NOT bypass soft public_intel when payment ask is present).
+        for pivot_asks in ({"credentials": True}, {"payment": True}):
+            r_pivot = investigator.verify_evidence_contract(
+                phase1_level=1, phase1_verdict="review", signals=auth_sig,
+                verdict_obj=self._verdict(asks_for=pivot_asks), payment={}, inv_result=inv_safe,
+                relation={"in_n": 2, "out_n": 1, "in_junk": 0},
+                pub_intel={"disposable_sender": True, "disposable_domain": "temp-mail.test"},
+                tool_evidence={
+                    "sent_solicitation_proof": True,
+                    "tool_outcomes": [{"tool": "get_thread_history", "status": "corroborated"}],
+                },
+            )
+            self.assertEqual(r_pivot["outcome"], "keep_human", msg=f"pivot {pivot_asks} must stay blocked")
+
+        # 5. Compromised established vendor / hijacked Sent thread sending a NEW multi-tenant OpenPhish link
+        # (absent from link_history) -> BLOCKED across Contracts 1, 2, 3, and 4!
         mt_sig = {
             "floor": "review",
             "auth": {"dkim": "pass", "dmarc": "pass", "spf": "pass"},
             "signal_codes": ["openphish_multi_tenant_host"],
             "facts": {"registrable_domain": "vendor.test", "from_domain": "vendor.test"},
         }
-        r_comp = investigator.verify_evidence_contract(
-            phase1_level=1, phase1_verdict="review", signals=mt_sig,
-            verdict_obj=self._verdict(), payment={}, inv_result=inv_safe,
-            domain_relation={"dom": "vendor.test", "in_n": 15, "out_n": 4, "in_junk": 0},
-            pub_intel={"openphish_hosts": [{"host": "phish-tenant.pages.dev", "multi_tenant": True}]},
-            tool_evidence={"tool_outcomes": [{"tool": "get_org_peer_history", "status": "corroborated"}]},
-        )
-        self.assertEqual(r_comp["outcome"], "keep_human")
+        for hijacked_asks, hijacked_ev in (
+            ({}, {"tool_outcomes": [{"tool": "get_org_peer_history", "status": "corroborated"}]}),
+            ({}, {"tool_outcomes": [{"tool": "get_thread_history", "status": "observed"}]}),
+            (
+                {"payment": True},
+                {
+                    "sent_solicitation_proof": True,
+                    "tool_outcomes": [{"tool": "get_thread_history", "status": "corroborated"}],
+                },
+            ),
+            (
+                {},
+                {
+                    "sent_solicitation_proof": True,
+                    "tool_outcomes": [{"tool": "get_thread_history", "status": "corroborated"}],
+                },
+            ),
+        ):
+            r_comp = investigator.verify_evidence_contract(
+                phase1_level=1, phase1_verdict="review", signals=mt_sig,
+                verdict_obj=self._verdict(asks_for=hijacked_asks), payment={}, inv_result=inv_safe,
+                domain_relation={"dom": "vendor.test", "in_n": 15, "out_n": 4, "in_junk": 0},
+                pub_intel={"openphish_hosts": [{"host": "phish-tenant.pages.dev", "multi_tenant": True}]},
+                tool_evidence=hijacked_ev,
+            )
+            self.assertEqual(r_comp["outcome"], "keep_human")
+            self.assertIn("public_intel_match", r_comp.get("blocked_reasons") or [])
+            if not hijacked_asks:
+                self.assertEqual(r_comp.get("blocked_reason"), "public_intel_match")
 
         # 6. Benign multi-tenant OpenPhish link present in link_history + affirmative grounding -> CLEARS.
         r_mt_ok = investigator.verify_evidence_contract(
@@ -189,6 +235,19 @@ class Wave1OfflineTests(unittest.TestCase):
             tool_evidence={"tool_outcomes": [{"tool": "get_thread_history", "status": "observed"}]},
         )
         self.assertEqual(r_mt_ok["outcome"], "soft_clear")
+
+        # 6b. Single cold-inbound thread on disposable sender with fake out_n>=1 still blocked (Major 8: non-None blocked_reason).
+        r_cold = investigator.verify_evidence_contract(
+            phase1_level=1, phase1_verdict="review", signals=auth_sig,
+            verdict_obj=self._verdict(), payment={}, inv_result=inv_safe,
+            relation={"in_n": 1, "out_n": 1, "in_junk": 0},
+            identity_ctx={"relationship_origin": "cold_inbound", "distinct_threads_n": 1},
+            pub_intel={"disposable_sender": True, "disposable_domain": "temp-mail.test"},
+            tool_evidence={"tool_outcomes": [{"tool": "get_sender_history", "status": "observed"}]},
+        )
+        self.assertEqual(r_cold["outcome"], "keep_human")
+        self.assertEqual(r_cold.get("blocked_reason"), "public_intel_match")
+        self.assertIn("public_intel_match", r_cold.get("blocked_reasons") or [])
 
         # 7. Dedicated OpenPhish host & unclassified legacy matched=True -> ALWAYS BLOCKED even with Sent proof.
         sent_ev = {
@@ -244,6 +303,51 @@ class Wave1OfflineTests(unittest.TestCase):
         # Verified .brand TLDs still work for active brands in both workers.
         self.assertEqual(signals.brand_owners("registrar.amazon", de_sets), {"amazon"})
 
+        # Symmetric foreign_brand anchor veto on DE-only worker:
+        # Legitimate PostNL sender (in VERIFIED, absent from de_sets) linking via an approved
+        # sister domain with postnl.nl anchor does not falsely treat its own domain as a foreign brand,
+        # while a spoofed sender using a postnl.nl anchor stays hard suspicious.
+        msg_postnl = EmailMessage()
+        msg_postnl["From"] = "PostNL <noreply@postnl.nl>"
+        msg_postnl["To"] = "user@mailbox.test"
+        msg_postnl["Subject"] = "Pakketupdate"
+        msg_postnl["Authentication-Results"] = (
+            "mx.mailbox.test; dkim=pass header.d=postnl.nl; dmarc=pass header.from=postnl.nl"
+        )
+        msg_postnl.add_alternative(
+            '<html><body><a href="https://track.postnl-partner.example/r/1">https://postnl.nl/track</a></body></html>',
+            subtype="html",
+        )
+        sig_postnl = signals.rule_signals(
+            msg_postnl,
+            brands=tuple(de_sets.keys()),
+            brand_domains=de_sets,
+            authserv="mx.mailbox.test",
+            trusted_sister_domains={("postnl.nl", "postnl-partner.example")},
+        )
+        self.assertEqual(sig_postnl["floor"], "safe")
+        self.assertNotIn("link_text_mismatch", sig_postnl["signal_codes"])
+
+        msg_spoof = EmailMessage()
+        msg_spoof["From"] = "Delivery <notify@spoof-sender.example>"
+        msg_spoof["To"] = "user@mailbox.test"
+        msg_spoof["Subject"] = "Pakketupdate"
+        msg_spoof["Authentication-Results"] = (
+            "mx.mailbox.test; dkim=pass header.d=spoof-sender.example; dmarc=pass header.from=spoof-sender.example"
+        )
+        msg_spoof.add_alternative(
+            '<html><body><a href="https://evil-dest.example/login">https://postnl.nl/track</a></body></html>',
+            subtype="html",
+        )
+        sig_spoof = signals.rule_signals(
+            msg_spoof,
+            brands=tuple(de_sets.keys()),
+            brand_domains=de_sets,
+            authserv="mx.mailbox.test",
+        )
+        self.assertEqual(sig_spoof["floor"], "suspicious")
+        self.assertIn("link_text_mismatch", sig_spoof["signal_codes"])
+
     def test_1_4_additive_mailbox_brands_config_and_opt_out(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -297,16 +401,22 @@ class Wave1OfflineTests(unittest.TestCase):
             with self.subTest(benign=text, brand=brand):
                 self.assertFalse(features.mentions_brand(text, (brand,)))
 
-        # Uppercase, sentence-ending uppercase, mixed-case obfuscation, cued mentions, homoglyphs & zero-width MUST match.
+        # Uppercase, sentence-ending uppercase, domains, mixed-case/invisible obfuscation, and cued forms MUST match.
         for text, brand in (
             ("A message from ING.", "ING"),
             ("ING", "ING"),
+            ("ing.nl", "ING"),
+            ("Ing.nl", "ING"),
+            ("ing.de", "ING"),
+            ("Ing. Bank", "ING"),
+            ("Ing. Klantenservice", "ING"),
             ("iNg Bank", "ING"),
             ("Ing Bank", "ING"),
             ("ing klantenservice", "ING"),
             ("ICS-card verify", "ICS"),
             ("ics-card verify", "ICS"),
             ("I\u200bng", "ING"),
+            ("I\u200eNG", "ING"),
             ("\u0406ng", "ING"),  # Cyrillic capital I
             ("DUO Studiefinanciering", "DUO"),
             ("TUI", "TUI"),
@@ -316,11 +426,14 @@ class Wave1OfflineTests(unittest.TestCase):
             with self.subTest(match=text, brand=brand):
                 self.assertTrue(features.mentions_brand(text, (brand,)))
 
-    def test_1_2_ops_deduplicated_degradation_and_recovery_independent_of_integrity(self):
+    def test_1_2_ops_deduplicated_degradation_recovery_and_retry_on_notify_failure(self):
         sent: list[tuple[str, str, str]] = []
+        fail_next = [False]
 
         class _Notifier:
             def send(self, recipient, text, *, txn_key=""):
+                if fail_next[0]:
+                    raise RuntimeError("matrix temporarily down")
                 sent.append((recipient, text, txn_key))
                 return "ev-1"
 
@@ -334,7 +447,14 @@ class Wave1OfflineTests(unittest.TestCase):
                 "disposable_email": {"state": "fresh", "usable": True, "status": "ok"},
             },
         })
-        ev1 = ops.finish_public_intel_sync(row, degraded_out, 1, t0, notifier=_Notifier())
+        # If notification delivery fails, degraded state is NOT marked sent -> next tick retries!
+        fail_next[0] = True
+        ev0 = ops.finish_public_intel_sync(row, degraded_out, 1, t0, notifier=_Notifier())
+        self.assertEqual(ev0, [])
+        self.assertNotIn("degraded_feeds", row)
+
+        fail_next[0] = False
+        ev1 = ops.finish_public_intel_sync(row, degraded_out, 1, t0 + 60, notifier=_Notifier())
         self.assertEqual(len(ev1), 1)
         self.assertEqual(ev1[0]["kind"], "degraded")
         self.assertEqual(ev1[0]["feed"], "openphish_host")
@@ -358,6 +478,18 @@ class Wave1OfflineTests(unittest.TestCase):
         self.assertNotIn("degraded_feeds", row)
         self.assertEqual(len(sent), 2)
 
+        # Synthetic 'public_intel_sync' crash fallback clears and notifies recovery once rc==0 returns feed_health.
+        crash_row: dict = {}
+        ev_crash = ops.finish_public_intel_sync(crash_row, "traceback: fatal", 2, t0, notifier=_Notifier())
+        self.assertEqual(len(ev_crash), 1)
+        self.assertEqual(ev_crash[0]["feed"], "public_intel_sync")
+        self.assertIn("public_intel_sync", crash_row.get("degraded_feeds", {}))
+        ev_rec_crash = ops.finish_public_intel_sync(crash_row, fresh_out, 0, t0 + 3600, notifier=_Notifier())
+        self.assertEqual(len(ev_rec_crash), 1)
+        self.assertEqual(ev_rec_crash[0]["kind"], "recovered")
+        self.assertEqual(ev_rec_crash[0]["feed"], "public_intel_sync")
+        self.assertNotIn("degraded_feeds", crash_row)
+
         # Healthcheck stays 0 (non-fatal) when public-intel-sync has returncode=1.
         fake_jobs = {
             "public-intel-sync": {"interval": 21600, "timeout": 120},
@@ -370,6 +502,46 @@ class Wave1OfflineTests(unittest.TestCase):
             state["jobs"]["public-intel-sync"]["returncode"] = 1
             ops.atomic(Path(tmp) / "scheduler.json", state)
             self.assertEqual(ops.healthcheck(), 0)
+
+    def test_1_2_tactic_memory_feature_flag_gates_tool_prompt_and_learner(self):
+        prompt_off = investigator.build_investigator_system_prompt("nonce123", tactic_memory_enabled=False)
+        self.assertNotIn("search_tactic_memory", prompt_off)
+        self.assertIn("at most 6 bounded tools", prompt_off)
+
+        prompt_on = investigator.build_investigator_system_prompt("nonce123", tactic_memory_enabled=True)
+        self.assertIn("search_tactic_memory", prompt_on)
+        self.assertIn("at most 7 bounded tools", prompt_on)
+
+        spec = importlib.util.spec_from_file_location("tactic_learn_tick_w1", ROOT / "scripts/tactic_learn_tick.py")
+        tick_mod = importlib.util.module_from_spec(spec)
+        assert spec and spec.loader
+        spec.loader.exec_module(tick_mod)
+
+        with tempfile.TemporaryDirectory() as td:
+            inst_path = Path(td) / "instance.toml"
+            inst_path.write_text(
+                '[instance]\nname = "test"\ntimezone = "UTC"\n\n'
+                '[features]\ntactic_memory = false\n\n'
+                '[mailboxes.robin]\naddress = "robin@example.com"\nrole = "operator"\n'
+                'config = "mailboxes/robin.toml"\n',
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"DOKIMASIA_INSTANCE_CONFIG": str(inst_path)}, clear=False):
+                belt = investigator.ToolBelt(
+                    None,
+                    None,
+                    mailbox="robin@example.com",
+                    message_context={},
+                    allowed_domains=set(),
+                )
+                self.assertFalse(belt._tactic_memory_enabled())
+                res = belt.call("search_tactic_memory", {"query": "urgent gift card"})
+                self.assertFalse(res.get("ok"))
+                self.assertEqual(res.get("error"), "tactic_memory_disabled")
+                self.assertEqual(belt.evidence["tool_outcomes"][-1]["status"], "unavailable")
+
+                with mock.patch.object(tick_mod.baseline, "resolve_dsn", side_effect=AssertionError("must not connect")):
+                    self.assertEqual(tick_mod.main(), 0)
 
 
 @unittest.skipUnless(SOCKET, "requires disposable decision PostgreSQL socket")
@@ -513,6 +685,31 @@ class Wave1PublicIntelPgTests(DecisionFixture, unittest.TestCase):
                 html = portal_pages.statistics(stats, ["robin"], "")
                 self.assertIn("Expired", html)
                 self.assertIn("Not synced", html)
+
+                # Failed 0-item public_tactics must report 'never_synced', never 'failing_usable'.
+                with self.admin, self.admin.cursor() as cur:
+                    cur.execute(
+                        "UPDATE dokimasia.public_feed_sync SET status = 'failed', item_count = 0 WHERE feed = 'public_tactics'"
+                    )
+                stats_zero = portal_read.statistics_overview(cards_conn, ["robin"])
+                by_feed_zero = {f["feed"]: f for f in stats_zero["feeds"]}
+                self.assertEqual(by_feed_zero["public_tactics"]["state"], "never_synced")
+
+                # SAVEPOINT protects subsequent statistics queries if inspect_feed_health hits a SQL error,
+                # and fallback does not duplicate public_tactics.
+                def _sql_boom(cur, **_kw):
+                    cur.execute("SELECT 1 FROM dokimasia.nonexistent_table_for_savepoint_test")
+                    return {}
+
+                with mock.patch.object(public_intel, "inspect_feed_health", side_effect=_sql_boom):
+                    stats_fb = portal_read.statistics_overview(cards_conn, ["robin"])
+                feeds_fb = [f["feed"] for f in stats_fb["feeds"]]
+                self.assertEqual(feeds_fb.count("public_tactics"), 1)
+                self.assertIn("openphish_host", feeds_fb)
+                self.assertIsInstance(stats_fb["memory"]["personal"], int)
+                with cards_conn.cursor() as chk_cur:
+                    chk_cur.execute("SELECT 1")
+                    self.assertEqual(chk_cur.fetchone()[0], 1)
 
 
 if __name__ == "__main__":

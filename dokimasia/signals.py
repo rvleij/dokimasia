@@ -43,11 +43,11 @@ def brand_owners(host, sets, *, include_verified: bool = False):
     """Match ownership by DNS boundary, not by name or lookalike.
 
     Only the verified registry can assert an entire TLD. When active brand `sets`
-    are provided, positive ownership is strictly scoped to those active brands
-    (plus their verified ICANN `.brand` TLDs) so unconfigured regional packs never
-    leak across mailboxes; empty `sets` falls back to `VERIFIED` for zero-config
-    callers. Pass `include_verified=True` only for safety vetoes (e.g. refusing
-    to downgrade a spoofed foreign-brand link anchor).
+    are provided, ownership is strictly scoped to those active brands (plus their
+    verified ICANN `.brand` TLDs) so unconfigured regional packs never leak across
+    mailboxes; empty `sets` falls back to `VERIFIED` for zero-config callers.
+    Pass `include_verified=True` for symmetric foreign-brand anchor vetoes and
+    Wave-1 `same_vt_brand` compatibility.
     """
     host = ascii_host(host)
     if host is None:
@@ -1272,8 +1272,9 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                 continue
             if sender_owners is None:
                 sender_owners = brand_owners(facts['from_domain'], ownership_sets)
+            sender_owners_veto = brand_owners(facts['from_domain'], ownership_sets, include_verified=True)
             anchor_owners = brand_owners(ahost, ownership_sets, include_verified=True)
-            foreign_brand = bool(anchor_owners - sender_owners)
+            foreign_brand = bool(anchor_owners - sender_owners_veto)
             if (not extra_conflicts and not foreign_brand and len(sender_owners) == 1 and auth['dmarc'] == 'pass'
                     and all(brand_owners(target, ownership_sets) == sender_owners
                             for target in real_hosts or [host])):
@@ -1763,9 +1764,6 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                 hits.insert(0, f"bekend phishing-adres (OpenPhish: {host})")
                 raise_to("openphish_host", "suspicious", hits[0])
                 displayed += 1
-            if dedicated_hosts and displayed == 0:
-                signal_codes.add("openphish_host")
-                raise_to("openphish_host", "suspicious", f"bekend phishing-adres (OpenPhish: {dedicated_hosts[0]})")
             remaining_slots = max(0, 3 - displayed)
             for host in mt_hosts[:remaining_slots]:
                 signal_codes.add("openphish_multi_tenant_host")

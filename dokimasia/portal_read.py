@@ -1102,7 +1102,9 @@ def statistics_overview(conn, labels) -> dict:
         )
         feed_rows: list[dict] = []
         try:
+            cur.execute('SAVEPOINT portal_feeds')
             health = _public_intel.inspect_feed_health(cur, enabled=feeds_enabled)
+            cur.execute('RELEASE SAVEPOINT portal_feeds')
             for fname in _public_intel.THREAT_FEEDS:
                 info = health[fname]
                 feed_rows.append({
@@ -1117,8 +1119,14 @@ def statistics_overview(conn, labels) -> dict:
                     'detail': info['detail'],
                 })
         except Exception:
+            try:
+                cur.execute('ROLLBACK TO SAVEPOINT portal_feeds')
+                cur.execute('RELEASE SAVEPOINT portal_feeds')
+            except Exception:
+                pass
             for r in (_safe_query(
-                cur, 'SELECT feed, status, item_count, synced_at FROM public_feed_sync ORDER BY feed',
+                cur,
+                "SELECT feed, status, item_count, synced_at FROM public_feed_sync WHERE feed <> 'public_tactics' ORDER BY feed",
             ) or ()):
                 feed_rows.append(dict(r))
         # Retain public_tactics row separately without applying threat-feed expiry.
@@ -1127,7 +1135,12 @@ def statistics_overview(conn, labels) -> dict:
             "SELECT feed, status, item_count, synced_at FROM public_feed_sync WHERE feed = 'public_tactics'",
         ) or ()):
             row_d = dict(r)
-            row_d['state'] = 'fresh' if row_d.get('status') == 'ok' else 'failing_usable'
+            if row_d.get('status') == 'ok':
+                row_d['state'] = 'fresh'
+            elif int(row_d.get('item_count') or 0) <= 0:
+                row_d['state'] = 'never_synced'
+            else:
+                row_d['state'] = 'failing_usable'
             feed_rows.append(row_d)
         out['feeds'] = feed_rows
         pm = _safe_query(cur, 'SELECT count(*)::int AS n FROM portal_tactic_memory WHERE mailbox = ANY(%s)', (scope,))

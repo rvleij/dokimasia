@@ -1396,17 +1396,19 @@ _SHORT_ACRONYM_CONTEXT_CUES: frozenset[str] = frozenset({
     "ecommerce", "express", "group", "direct", "diba", "nl", "de",
 })
 
-_RAW_TOKEN_WITH_SPAN_RE = re.compile(r"[^\W_]+", re.UNICODE)
+_BRAND_RAW_SPAN_RE = re.compile(
+    r"(?:[^\W_]|[\u200b-\u200f\ufeff\u2060\u202a-\u202e\u2066-\u2069\u00ad])+",
+    re.UNICODE,
+)
+_HONORIFIC_DOT_SPACE_RE = re.compile(r"^\.\s+")
 
 
 def _raw_tokens_for_brand_match(text: str) -> list[tuple[str, str, bool, bool, str]]:
     """Return `(folded_word, raw_token, had_zero_width, had_homoglyph, trailing_chars)` tuples."""
     raw_in = str(text or "")
-    # Track zero-width characters inside raw spans by matching over the original string first.
     zw_stripped_segments: list[tuple[str, str, bool, bool, str]] = []
     # Match word-like spans allowing internal zero-width/soft-hyphen chars so `I\u200bNG` stays one token.
-    span_re = re.compile(r"(?:[^\W_]|[\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff\u00ad])+", re.UNICODE)
-    for m in span_re.finditer(raw_in):
+    for m in _BRAND_RAW_SPAN_RE.finditer(raw_in):
         seg = m.group(0)
         had_zw = bool(_ZERO_WIDTH_RE.search(seg) or "\u00ad" in seg)
         clean = _ZERO_WIDTH_RE.sub("", seg).replace("\u00ad", "")
@@ -1439,7 +1441,7 @@ def _acronym_occurrence_matches(
     brand_raw: str,
 ) -> bool:
     """Validate one matched short all-caps acronym occurrence against raw casing & local context."""
-    folded_w, raw_tok, had_zw, had_homoglyph, trailing = tokens[idx]
+    _folded_w, raw_tok, had_zw, had_homoglyph, trailing = tokens[idx]
     # 1. Script/zero-width obfuscation always counts as an adversarial brand match.
     if had_zw or had_homoglyph:
         return True
@@ -1452,11 +1454,15 @@ def _acronym_occurrence_matches(
     # 3. Mixed/sponge-case obfuscation (uppercase letter after first char, e.g. "iNg", "iNg Bank").
     if any(ch.isupper() for ch in alpha_chars[1:]):
         return True
-    # 4. Dutch/German title-case or lowercase engineering honorific "Ing." followed by a name
-    #    (e.g. "Ing. Jan de Vries", even when the subject contains "Factuur"): never ING Bank.
-    if folded_w == "ing" and trailing.startswith(".") and brand_raw.upper() == "ING":
-        return False
-    # 5. Title-case / lowercase acronym (e.g. "Ing Bank", "ics-card verify", "dhl pakket")
+    # 4. General title-case/lowercase honorific abbreviation `<tok>. <Name>` (dot followed by
+    #    whitespace and a non-cue token, e.g. "Ing. Jan de Vries — Factuur 2026-01"): never
+    #    matches as a brand, while domain labels ("ing.nl", "ing.de") and immediately cued
+    #    phrases ("Ing. Bank", "Ing. Klantenservice") still match via step 5.
+    if _HONORIFIC_DOT_SPACE_RE.match(trailing):
+        next_tok = tokens[idx + 1][0] if idx + 1 < len(tokens) else ""
+        if next_tok not in _SHORT_ACRONYM_CONTEXT_CUES:
+            return False
+    # 5. Title-case / lowercase acronym (e.g. "Ing Bank", "ing.nl", "ics-card verify", "dhl pakket")
     #    matches only when paired with a nearby brand/service/security cue within +/-2 tokens.
     lo = max(0, idx - 2)
     hi = min(len(tokens), idx + 3)
@@ -4315,7 +4321,7 @@ def abused_saas_hosts(links: list[dict], qr_hosts=(), *, extra_domains=()) -> li
 
 
 _BIDI_OVERRIDE_RE = re.compile(r"[\u202d\u202e\u2066-\u2069]")
-_ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\ufeff\u2060\u202a-\u202e\u2066-\u2069]")
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\ufeff\u2060\u202a-\u202e\u2066-\u2069]")
 _PREHEADER_ZWNJ_SPACER_RE = re.compile(r"\u200c[\u00a0\s]+|(?<![\u00a0\s])[\u00a0\s]+\u200c")
 
 _VOID_HTML_TAGS = frozenset({

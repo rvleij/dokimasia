@@ -452,6 +452,13 @@ def finish_public_intel_sync(row, output, rc, now, *, notifier=None) -> list[dic
     day = dt.datetime.fromtimestamp(now, tz).date().isoformat()
     degraded_states = frozenset({'expired', 'never_synced'})
 
+    # If a previous connect/job failure recorded the synthetic 'public_intel_sync' key and
+    # this run succeeded with real feed_health, emit recovery for it as well.
+    if rc == 0 and health and 'public_intel_sync' in prev_degraded and 'public_intel_sync' not in health:
+        health = dict(health)
+        health['public_intel_sync'] = {'state': 'fresh', 'usable': True, 'status': 'ok'}
+
+    pending_events: list[dict] = []
     for feed, info in sorted(health.items()):
         if not isinstance(info, dict):
             continue
@@ -465,33 +472,46 @@ def finish_public_intel_sync(row, output, rc, now, *, notifier=None) -> list[dic
                     "(local snapshot unusable; mail processing continues fail-open)."
                 )
                 txn = f'public-intel-degraded:{feed}:{day}'
-                events.append({'kind': 'degraded', 'feed': feed, 'state': state, 'txn_key': txn, 'text': text})
-                next_degraded[feed] = {'state': state, 'notified_at': now}
+                pending_events.append({
+                    'kind': 'degraded', 'feed': feed, 'state': state, 'txn_key': txn, 'text': text,
+                })
         elif state == 'fresh' and was:
             text = f"✅ Dokimasia threat feed `{feed}` recovered and is active again."
             txn = f'public-intel-recovered:{feed}:{day}'
-            events.append({'kind': 'recovered', 'feed': feed, 'state': state, 'txn_key': txn, 'text': text})
-            next_degraded.pop(feed, None)
+            pending_events.append({
+                'kind': 'recovered', 'feed': feed, 'state': state, 'txn_key': txn, 'text': text,
+            })
 
-    if next_degraded:
-        row['degraded_feeds'] = next_degraded
-    else:
-        row.pop('degraded_feeds', None)
-
-    if events:
+    if pending_events:
         from . import notify
         try:
             recipient = _digest_recipient()
         except RuntimeError:
             recipient = 'operator'
-        for ev in events:
+        for ev in pending_events:
+            delivered = False
             try:
                 if notifier is not None:
                     notifier.send(recipient, ev['text'], txn_key=ev['txn_key'])
+                    delivered = True
                 elif notify.backend_name(recipient=recipient) != 'none':
                     notify.get_notifier(recipient=recipient).send(recipient, ev['text'], txn_key=ev['txn_key'])
+                    delivered = True
+                else:
+                    delivered = True
             except Exception as exc:
                 print(json.dumps({'job': 'public-intel-sync', 'notify_error': type(exc).__name__}), flush=True)
+            if delivered:
+                events.append(ev)
+                if ev['kind'] == 'degraded':
+                    next_degraded[ev['feed']] = {'state': ev['state'], 'notified_at': now}
+                else:
+                    next_degraded.pop(ev['feed'], None)
+
+    if next_degraded:
+        row['degraded_feeds'] = next_degraded
+    else:
+        row.pop('degraded_feeds', None)
     return events
 
 
