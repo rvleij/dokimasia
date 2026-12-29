@@ -677,6 +677,46 @@ class InfraSidecarAttestedDeployTests(unittest.TestCase):
             payload = json.loads(out_buf.getvalue())
             self.assertTrue(any(f["unit"] == "admin" and f["reason"] == "image_id_drift" for f in payload["failures"]))
 
+    def test_review_v4_phase_probe_sql_contract_and_ledger_consistency_check(self):
+        self.assertNotIn("IS NOT NULL)::text", deploy_cli.REVIEW_V4_PHASE_PROBE_SQL)
+        self.assertIn("CASE WHEN to_regclass('dokimasia.schema_migration') IS NOT NULL THEN 't' ELSE 'f' END",
+                      deploy_cli.REVIEW_V4_PHASE_PROBE_SQL)
+
+        seen_sql: list[str] = []
+
+        def fake_cmd(*args, **kwargs):
+            seen_sql.append(args[-1])
+            if "MAX(version)" in args[-1]:
+                return "34\n"
+            return "t|post-017\n"
+
+        with patch.object(d, "command", side_effect=fake_cmd):
+            self.assertEqual(deploy_cli.review_v4_phase(), "post-017")
+        self.assertEqual(len(seen_sql), 2)
+        self.assertIn(deploy_cli.REVIEW_V4_PHASE_PROBE_SQL, seen_sql[0])
+        self.assertIn("MAX(version)", seen_sql[1])
+
+        # With ledger present (t|post-017) but MAX(version) == 0, consistency check must return 'unknown'
+        with patch.object(d, "command", side_effect=["t|post-017\n", "0\n"]):
+            self.assertEqual(deploy_cli.review_v4_phase(), "unknown")
+
+        # Without ledger (f|pre-017), returns structural phase directly without querying schema_migration
+        seen_no_ledger: list[str] = []
+
+        def fake_no_ledger(*args, **kwargs):
+            seen_no_ledger.append(args[-1])
+            return "f|pre-017\n"
+
+        with patch.object(d, "command", side_effect=fake_no_ledger):
+            self.assertEqual(deploy_cli.review_v4_phase(), "pre-017")
+        self.assertEqual(len(seen_no_ledger), 1)
+
+        # Fail closed on 'true'/'false' (::text regression) or malformed output
+        for bad_row in ("true|post-017\n", "false|pre-017\n", "t|bogus\n", "post-017\n", ""):
+            with self.subTest(row=bad_row), patch.object(d, "command", return_value=bad_row):
+                with self.assertRaisesRegex(ValueError, "unrecognised 017 schema phase"):
+                    deploy_cli.review_v4_phase()
+
 
 if __name__ == "__main__":
     unittest.main()

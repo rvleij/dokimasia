@@ -117,6 +117,8 @@ NON_SECRET_UPDATER_ENV = (
 
 MISCONFIGURED_BASE_BACKOFF_S = 1800.0
 MISCONFIGURED_MAX_BACKOFF_S = 21600.0
+FAILED_BASE_BACKOFF_S = 900.0
+FAILED_MAX_BACKOFF_S = 21600.0
 
 MANIFEST_ACCEPT = ", ".join([
     "application/vnd.oci.image.index.v1+json",
@@ -884,6 +886,22 @@ def _misconfigured_backoff_fields(prev_state: dict, target_sha: str, ts: float) 
     }
 
 
+def _failed_backoff_fields(prev_state: dict, target_sha: str, ts: float) -> dict:
+    if prev_state.get("failed_sha") == target_sha:
+        try:
+            attempts = max(1, int(prev_state.get("failed_attempts") or 0) + 1)
+        except (TypeError, ValueError):
+            attempts = 1
+    else:
+        attempts = 1
+    backoff_s = min(FAILED_MAX_BACKOFF_S, FAILED_BASE_BACKOFF_S * (2 ** min(attempts - 1, 5)))
+    return {
+        "failed_sha": target_sha,
+        "failed_attempts": attempts,
+        "next_retry_at": round(ts + backoff_s, 3),
+    }
+
+
 def _commit_check_state(
     candidate: dict,
     *,
@@ -938,14 +956,30 @@ def _commit_check_state(
                 merged["misconfigured_sha"] = latest["misconfigured_sha"]
                 merged["misconfigured_attempts"] = latest.get("misconfigured_attempts", 1)
                 merged["next_retry_at"] = latest.get("next_retry_at", 0.0)
+            if latest.get("failed_sha"):
+                merged["failed_sha"] = latest["failed_sha"]
+                merged["failed_attempts"] = latest.get("failed_attempts", 1)
+                merged["next_retry_at"] = latest.get("next_retry_at", 0.0)
         if (
-            merged.get("status") not in ("up_to_date", "updated")
+            merged.get("status") not in ("up_to_date", "updated", "blocked")
             and cand_sha
             and latest.get("misconfigured_sha") == cand_sha
             and "misconfigured_sha" not in merged
+            and "failed_sha" not in merged
         ):
             merged["misconfigured_sha"] = latest["misconfigured_sha"]
             merged["misconfigured_attempts"] = int(latest.get("misconfigured_attempts") or 1)
+            if latest.get("next_retry_at") is not None:
+                merged["next_retry_at"] = float(latest["next_retry_at"])
+        if (
+            merged.get("status") not in ("up_to_date", "updated", "blocked")
+            and cand_sha
+            and latest.get("failed_sha") == cand_sha
+            and "failed_sha" not in merged
+            and "misconfigured_sha" not in merged
+        ):
+            merged["failed_sha"] = latest["failed_sha"]
+            merged["failed_attempts"] = int(latest.get("failed_attempts") or 1)
             if latest.get("next_retry_at") is not None:
                 merged["next_retry_at"] = float(latest["next_retry_at"])
         _atomic_json(state_path(), merged)
@@ -1077,6 +1111,19 @@ def check_for_update(
         base_state["last_result"] = prev_result[:160]
         base_state["misconfigured_sha"] = cand_sha
         base_state["misconfigured_attempts"] = int(state.get("misconfigured_attempts") or 1)
+        base_state["next_retry_at"] = float(state.get("next_retry_at") or 0.0)
+        return _commit_check_state(base_state, prev_updated_at=prev_updated_at, prev_checked_at=prev_checked_at, cand_sha=cand_sha, check_blocked=True, check_updater=True)
+
+    # Backoff gate for repeated unblocked failures (e.g. BackupError) on this exact SHA.
+    if (
+        prev_status == "failed"
+        and state.get("failed_sha") == cand_sha
+        and float(state.get("next_retry_at") or 0.0) > ts
+    ):
+        base_state["status"] = "failed"
+        base_state["last_result"] = prev_result[:160]
+        base_state["failed_sha"] = cand_sha
+        base_state["failed_attempts"] = int(state.get("failed_attempts") or 1)
         base_state["next_retry_at"] = float(state.get("next_retry_at") or 0.0)
         return _commit_check_state(base_state, prev_updated_at=prev_updated_at, prev_checked_at=prev_checked_at, cand_sha=cand_sha, check_blocked=True, check_updater=True)
 
@@ -1595,15 +1642,19 @@ def project_migration_credentials(rendered: dict, *, attested: bool) -> tuple[st
     return owner, database, password
 
 
+_BACKUP_ROLE_LOGIN_PROBE_SQL = (
+    "SELECT COALESCE((SELECT CASE WHEN rolcanlogin THEN 't' ELSE 'f' END "
+    "FROM pg_catalog.pg_roles WHERE rolname = 'dokimasia_backup'), 'missing')"
+)
+
+
 def _check_backup_role_login(pg_container: str, *, pg_user: str, pg_db: str) -> None:
     """Verify `dokimasia_backup` exists and has `rolcanlogin = true` (read-only probe)."""
     proc = _run_cmd(
         [
             "docker", "exec", pg_container, "psql", "-X", "-U", pg_user, "-d", pg_db,
             "-v", "ON_ERROR_STOP=1", "-Atqc",
-            "BEGIN READ ONLY; SET LOCAL statement_timeout=5000; "
-            "SELECT COALESCE((SELECT rolcanlogin::text FROM pg_catalog.pg_roles "
-            "WHERE rolname = 'dokimasia_backup'), 'missing'); ROLLBACK;",
+            f"BEGIN READ ONLY; SET LOCAL statement_timeout=5000; {_BACKUP_ROLE_LOGIN_PROBE_SQL}; ROLLBACK;",
         ],
         timeout=15, check=False,
     )
@@ -2000,11 +2051,21 @@ def _save_spawn_state(
                 merged["misconfigured_attempts"] = int(latest.get("misconfigured_attempts") or 1)
                 if latest.get("next_retry_at") is not None:
                     merged["next_retry_at"] = float(latest["next_retry_at"])
+            if (
+                latest.get("failed_sha")
+                and latest.get("failed_sha") == str(merged.get("available_sha") or "").strip().lower()
+            ):
+                merged["failed_sha"] = latest["failed_sha"]
+                merged["failed_attempts"] = int(latest.get("failed_attempts") or 1)
+                if latest.get("next_retry_at") is not None:
+                    merged["next_retry_at"] = float(latest["next_retry_at"])
         merged["status"] = status
         if last_result is not None:
             merged["last_result"] = last_result[:160]
         target_sha = str(merged.get("available_sha") or "").strip().lower()
         if status == "misconfigured" and _SHA40_RE.fullmatch(target_sha):
+            merged.pop("failed_sha", None)
+            merged.pop("failed_attempts", None)
             merged.update(_misconfigured_backoff_fields(latest or check_state, target_sha, ts))
         _atomic_json(state_path(), merged)
         return merged
@@ -2028,6 +2089,12 @@ def spawn_updater(
         if (
             latest.get("status") == "misconfigured"
             and latest.get("misconfigured_sha") == target_sha
+            and float(latest.get("next_retry_at") or 0.0) > ts
+        ):
+            return latest
+        if (
+            latest.get("status") == "failed"
+            and latest.get("failed_sha") == target_sha
             and float(latest.get("next_retry_at") or 0.0) > ts
         ):
             return latest
@@ -2216,10 +2283,18 @@ def _record_outcome(
             "blocked_shas": blocked,
         })
         if status == "misconfigured" and _SHA40_RE.fullmatch(target_sha):
+            state.pop("failed_sha", None)
+            state.pop("failed_attempts", None)
             state.update(_misconfigured_backoff_fields(state, target_sha, ts))
-        elif status == "updated" or clear_blocked:
+        elif status == "failed" and not block_sha and _SHA40_RE.fullmatch(target_sha):
             state.pop("misconfigured_sha", None)
             state.pop("misconfigured_attempts", None)
+            state.update(_failed_backoff_fields(state, target_sha, ts))
+        elif status == "updated" or clear_blocked or block_sha:
+            state.pop("misconfigured_sha", None)
+            state.pop("misconfigured_attempts", None)
+            state.pop("failed_sha", None)
+            state.pop("failed_attempts", None)
             state.pop("next_retry_at", None)
         if backup_name:
             state["last_backup"] = Path(backup_name).name
@@ -3509,6 +3584,8 @@ def clear_blocked(*, now: float | None = None) -> dict:
         state.pop("blocked_reason", None)
         state.pop("misconfigured_sha", None)
         state.pop("misconfigured_attempts", None)
+        state.pop("failed_sha", None)
+        state.pop("failed_attempts", None)
         state.pop("next_retry_at", None)
         if state.get("status") in ("blocked", "failed", "misconfigured"):
             state["status"] = "idle"

@@ -167,7 +167,7 @@ docker compose exec -T ops python -m dokimasia.auto_update --status
 | `action_required` | Host Compose schema upgrade needed — run the target release's host upgrade helper rather than editing `DOKIMASIA_COMPOSE_SCHEMA`. |
 | `misconfigured` | Check channel, image pins, file permissions, `service_env --check`, and (for migrations on schema `>= 25`) `DOKIMASIA_BACKUP_PGPASSWORD` on `migrate` plus `dokimasia_backup` `LOGIN`. Repeated `misconfigured` outcomes back off automatically (30m up to 6h) instead of respawning updaters in a tight loop; after fixing the cause, run `--clear-blocked` to reset the backoff immediately. |
 | `waiting_settle` / `waiting_extractor` | Wait for multi-arch/extractor images to finish publishing. |
-| `blocked` / `failed` | Inspect logs, DB ledger, and backups. After fixing the cause, clear stored blocks with `docker compose exec admin python3 -m dokimasia.auto_update --clear-blocked`. |
+| `blocked` / `failed` | Inspect logs, DB ledger, and backups. Repeated unblocked backup failures (`failed`) back off automatically (15m up to 6h) instead of respawning updaters in a tight loop. After fixing the cause, clear stored blocks or active backoff immediately with `docker compose exec admin python3 -m dokimasia.auto_update --clear-blocked`. |
 
 ---
 

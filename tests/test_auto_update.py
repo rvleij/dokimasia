@@ -1066,6 +1066,36 @@ class BackupTests(AutoUpdateTestBase):
         )
         self.assertEqual(res_ok, {"ok": True, "migration_needed": True, "db_ver": 25, "role_ready": True})
 
+    def test_backup_role_login_probe_sql_contract_and_error_mapping(self):
+        seen_cmds: list[list[str]] = []
+
+        def capture(stdout: str, rc: int = 0):
+            def _runner(cmd, **kwargs):
+                seen_cmds.append(list(cmd))
+                return _completed(cmd, rc=rc, stdout=stdout)
+
+            return _runner
+
+        with mock.patch.object(au, "_run_cmd", side_effect=capture("t\n")):
+            au._check_backup_role_login("pg-cid-1", pg_user="owner", pg_db="mail_db")
+
+        sql = seen_cmds[-1][-1]
+        self.assertIn(au._BACKUP_ROLE_LOGIN_PROBE_SQL, sql)
+        self.assertNotIn("rolcanlogin::text", sql)
+        self.assertIn("CASE WHEN rolcanlogin THEN 't' ELSE 'f' END", sql)
+
+        for val, needle in (("f\n", "NOLOGIN"), ("missing\n", "missing")):
+            with self.subTest(stdout=val), mock.patch.object(au, "_run_cmd", side_effect=capture(val)):
+                with self.assertRaises(au.BackupMisconfiguredError) as ctx:
+                    au._check_backup_role_login("pg-cid-1", pg_user="owner", pg_db="mail_db")
+                self.assertIn(needle, str(ctx.exception))
+
+        for val, rc in (("true\n", 0), ("false\n", 0), ("", 0), ("t\n", 1)):
+            with self.subTest(stdout=val, rc=rc), mock.patch.object(au, "_run_cmd", side_effect=capture(val, rc=rc)):
+                with self.assertRaises(au.BackupError) as ctx:
+                    au._check_backup_role_login("pg-cid-1", pg_user="owner", pg_db="mail_db")
+                self.assertNotIsInstance(ctx.exception, au.BackupMisconfiguredError)
+
     def test_configurable_backup_timeout_and_telemetry(self):
         self.cfg = inst.AutoUpdateCfg(
             enabled=True, backup_before_migration=True, backup_retain=2, backup_timeout_seconds=1800,
@@ -2053,6 +2083,10 @@ class ComposeUpdateTests(AutoUpdateTestBase):
         st_bk = json.loads(au.state_path().read_text(encoding="utf-8"))
         self.assertEqual(st_bk["status"], "failed")
         self.assertEqual(st_bk["blocked_shas"], {})
+        self.assertEqual(st_bk["failed_sha"], SHA_A)
+        self.assertEqual(st_bk["failed_attempts"], 1)
+        self.assertGreater(st_bk["next_retry_at"], st_bk["checked_at"])
+        self.assertNotIn("misconfigured_sha", st_bk)
 
         err_buf2 = io.StringIO()
         with mock.patch("dokimasia.auto_update.apply_compose_update", side_effect=au.PermanentUpdateError("boom")), \
@@ -2062,6 +2096,8 @@ class ComposeUpdateTests(AutoUpdateTestBase):
         st_perm = json.loads(au.state_path().read_text(encoding="utf-8"))
         self.assertEqual(st_perm["status"], "blocked")
         self.assertIn(SHA_A, st_perm["blocked_shas"])
+        self.assertNotIn("failed_sha", st_perm)
+        self.assertNotIn("next_retry_at", st_perm)
 
     def test_compose_update_infers_live_container_env_and_restores_tags_on_pre_migrate_fail(self):
         cfg = inst.AutoUpdateCfg(enabled=True, channel="edge", mode="apply")
@@ -2734,6 +2770,124 @@ class AttestedReliabilityRegressionTests(AutoUpdateTestBase):
         )
         self.assertEqual(st2["misconfigured_attempts"], 2)
         self.assertEqual(st2["next_retry_at"], (now2 + 5.0) + 3600.0)
+
+    def test_failed_backup_backoff_persists_escalates_and_resets_cleanly(self):
+        cfg = inst.AutoUpdateCfg(enabled=True, channel="releases", mode="apply", settle_seconds=0)
+        cand = {
+            "repo_tag": "ghcr.io/rvleij/dokimasia-attested:latest",
+            "digest": DIGEST_IDX,
+            "arch_digest": DIGEST_AMD64,
+            "sha": SHA_B,
+            "version": "2026.12.24.1",
+            "manifest_sha": "m" * 64,
+            "extractor_source_sha": "",
+            "created_ts": 1_700_000_000.0,
+            "requires_compose_schema": 2,
+        }
+        now = 1_700_001_000.0
+        st1 = au._record_outcome(
+            status="failed", channel="releases", deployment_mode="attested",
+            target_sha=SHA_B, target_version="2026.12.24.1",
+            last_result="unexpected dokimasia_backup role probe output",
+            block_sha=False, now=now,
+        )
+        self.assertEqual(st1["status"], "failed")
+        self.assertEqual(st1["failed_sha"], SHA_B)
+        self.assertEqual(st1["failed_attempts"], 1)
+        self.assertEqual(st1["next_retry_at"], now + 900.0)
+        self.assertEqual(st1["blocked_shas"], {})
+
+        # Within backoff window, check_for_update stays 'failed' and spawn_updater refuses to respawn.
+        with mock.patch.dict(os.environ, {"DOKIMASIA_COMPOSE_SCHEMA": "2"}), \
+             mock.patch.object(au, "_current_identity", return_value=(SHA_A, "2026.12.23")), \
+             mock.patch.object(au, "detect_deployment_mode", return_value="attested"), \
+             mock.patch.object(au, "is_extractor_active", return_value=False), \
+             mock.patch.object(au, "inspect_remote_image", return_value=cand):
+            st_during = au.check_for_update(cfg=cfg, now=now + 60.0)
+        self.assertEqual(st_during["status"], "failed")
+        self.assertEqual(st_during["failed_sha"], SHA_B)
+        self.assertEqual(st_during["failed_attempts"], 1)
+
+        check_avail = {
+            "enabled": True, "channel": "releases", "mode": "apply",
+            "deployment_mode": "attested", "available_sha": SHA_B, "available_version": "2026.12.24.1",
+            "status": "update_available", "blocked_shas": {},
+        }
+        with mock.patch("dokimasia.auto_update._docker_available", return_value=True), \
+             mock.patch("dokimasia.auto_update._run_cmd") as mock_ps:
+            st_spawn_gated = au.spawn_updater(check_avail, cfg, now=now + 120.0)
+        self.assertEqual(st_spawn_gated["status"], "failed")
+        mock_ps.assert_not_called()
+
+        # After backoff expires, check -> spawn('updating') -> failed escalates attempts (1 -> 2) and doubles backoff.
+        now2 = now + 1000.0
+        with mock.patch.dict(os.environ, {"DOKIMASIA_COMPOSE_SCHEMA": "2"}), \
+             mock.patch.object(au, "_current_identity", return_value=(SHA_A, "2026.12.23")), \
+             mock.patch.object(au, "detect_deployment_mode", return_value="attested"), \
+             mock.patch.object(au, "is_extractor_active", return_value=False), \
+             mock.patch.object(au, "inspect_remote_image", return_value=cand):
+            st_avail = au.check_for_update(cfg=cfg, now=now2)
+        self.assertEqual(st_avail["status"], "update_available")
+        self.assertEqual(st_avail["failed_sha"], SHA_B)
+        self.assertEqual(st_avail["failed_attempts"], 1)
+
+        st_spawn = au._save_spawn_state(st_avail, status="updating", last_result="updating", now=now2 + 1.0)
+        self.assertEqual(st_spawn["status"], "updating")
+        self.assertEqual(st_spawn["failed_sha"], SHA_B)
+        self.assertEqual(st_spawn["failed_attempts"], 1)
+
+        st2 = au._record_outcome(
+            status="failed", channel="releases", deployment_mode="attested",
+            target_sha=SHA_B, target_version="2026.12.24.1",
+            last_result="pg_dump failed", block_sha=False, now=now2 + 5.0,
+        )
+        self.assertEqual(st2["failed_attempts"], 2)
+        self.assertEqual(st2["next_retry_at"], (now2 + 5.0) + 1800.0)
+
+        # A brand new candidate SHA is not delayed by SHA_B's failed backoff.
+        cand_new = dict(cand, sha=SHA_C, version="2026.12.25")
+        with mock.patch.dict(os.environ, {"DOKIMASIA_COMPOSE_SCHEMA": "2"}), \
+             mock.patch.object(au, "_current_identity", return_value=(SHA_A, "2026.12.23")), \
+             mock.patch.object(au, "detect_deployment_mode", return_value="attested"), \
+             mock.patch.object(au, "is_extractor_active", return_value=False), \
+             mock.patch.object(au, "inspect_remote_image", return_value=cand_new):
+            st_new = au.check_for_update(cfg=cfg, now=now2 + 60.0)
+        self.assertEqual(st_new["status"], "update_available")
+        self.assertEqual(st_new["available_sha"], SHA_C)
+
+        # Restore failed backoff on SHA_B, then verify clear_blocked() clears it immediately.
+        au._record_outcome(
+            status="failed", channel="releases", deployment_mode="attested",
+            target_sha=SHA_B, target_version="2026.12.24.1",
+            last_result="pg_dump failed", block_sha=False, now=now2 + 70.0,
+        )
+        st_cleared = au.clear_blocked(now=now2 + 80.0)
+        self.assertNotIn("failed_sha", st_cleared)
+        self.assertNotIn("failed_attempts", st_cleared)
+        self.assertNotIn("next_retry_at", st_cleared)
+        with mock.patch.dict(os.environ, {"DOKIMASIA_COMPOSE_SCHEMA": "2"}), \
+             mock.patch.object(au, "_current_identity", return_value=(SHA_A, "2026.12.23")), \
+             mock.patch.object(au, "detect_deployment_mode", return_value="attested"), \
+             mock.patch.object(au, "is_extractor_active", return_value=False), \
+             mock.patch.object(au, "inspect_remote_image", return_value=cand):
+            st_after_clear = au.check_for_update(cfg=cfg, now=now2 + 90.0)
+        self.assertEqual(st_after_clear["status"], "update_available")
+
+        # Permanent block_sha=True clears transient failed backoff fields.
+        au._record_outcome(
+            status="failed", channel="releases", deployment_mode="attested",
+            target_sha=SHA_B, target_version="2026.12.24.1",
+            last_result="pg_dump failed", block_sha=False, now=now2 + 100.0,
+        )
+        st_blocked = au._record_outcome(
+            status="failed", channel="releases", deployment_mode="attested",
+            target_sha=SHA_B, target_version="2026.12.24.1",
+            last_result="migrate failed", block_sha=True, block_reason="migrate failed", now=now2 + 110.0,
+        )
+        self.assertIn(SHA_B, st_blocked["blocked_shas"])
+        self.assertNotIn("failed_sha", st_blocked)
+        self.assertNotIn("failed_attempts", st_blocked)
+        self.assertNotIn("next_retry_at", st_blocked)
 
     def test_apply_attested_update_skips_pre_pull_backup_preflight_on_schema_1(self):
         old_sha, new_sha = self._init_git_repo()

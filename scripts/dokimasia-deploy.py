@@ -392,14 +392,19 @@ def bridge_postconditions(enable_ipv6):
                 raise ValueError('no non-loopback IPv6 default route: ' + name)
 
 
+REVIEW_V4_PHASE_PROBE_SQL = (
+    "SELECT CASE WHEN to_regclass('dokimasia.schema_migration') IS NOT NULL "
+    "THEN 't' ELSE 'f' END || '|' || (" + d.REVIEW_V4_PHASE_SQL + ")"
+)
+
+
 def review_v4_phase():
     row = d.command('docker', 'exec', 'dokimasia-postgres', 'psql', '-X', '-U', 'dokimasia',
                     '-d', 'dokimasia', '-v', 'ON_ERROR_STOP=1', '-Atqc',
                     "BEGIN READ ONLY; SET LOCAL statement_timeout=5000; "
-                    "SELECT (to_regclass('dokimasia.schema_migration') IS NOT NULL)::text || '|' || "
-                    "(" + d.REVIEW_V4_PHASE_SQL + "); ROLLBACK;", timeout=12).strip()
+                    + REVIEW_V4_PHASE_PROBE_SQL + "; ROLLBACK;", timeout=12).strip()
     parts = row.split('|')
-    if len(parts) != 2 or parts[1] not in {'pre-017', 'post-017', 'unknown'}:
+    if len(parts) != 2 or parts[0] not in {'t', 'f'} or parts[1] not in {'pre-017', 'post-017', 'unknown'}:
         raise ValueError('unrecognised 017 schema phase')
     has_ledger, structural = parts[0] == 't', parts[1]
     if not has_ledger:

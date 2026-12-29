@@ -6,6 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Sta
 
 ---
 
+## [2026.12.24.1] — Auto-Update Backup Role Probe, Schema Phase Check & Failure Backoff
+
+[Release notes](docs/releases/v2026.12.24.1.md) · [Upgrade guide](docs/updating.md)
+
+Patch release fixing pre-migration auto-update role probing, schema phase ledger consistency checks, and retry-loop backoff on backup failures (Docker Compose >= 2.24.0; no new SQL migrations beyond `v2026.12.24`). Includes 1 pull request (linked in the release notes).
+
+### Auto-Update & Deployment Reliability
+
+- **Fix `dokimasia_backup` pre-migration login probe (`::text` vs `'t'`):** Updated `_check_backup_role_login()` to emit explicit `'t'` / `'f'` / `'missing'` via `CASE WHEN rolcanlogin THEN 't' ELSE 'f' END` instead of `rolcanlogin::text` (which PostgreSQL formats as `'true'`/`'false'`), unblocking pre-migration auto-update preflight on healthy `dokimasia_backup` roles.
+- **Fix `review_v4_phase()` schema ledger consistency check:** Updated `scripts/dokimasia-deploy.py` to emit explicit `'t'`/`'f'` via `CASE WHEN to_regclass('dokimasia.schema_migration') IS NOT NULL THEN 't' ELSE 'f' END` and fail closed on unexpected values so the `MAX(version)` consistency check is no longer silently skipped.
+- **Exponential backoff for repeated unblocked backup failures:** Repeated unblocked `BackupError` (`status = "failed"`) outcomes on the same candidate SHA now persist exponential backoff (`15m` scaling up to `6h`, cleared via `--clear-blocked`, a new candidate SHA, a successful update, or a permanent SHA block) across check, spawn, and outcome cycles so pre-migration failures cannot tight-loop spawning `auto-updater-*` containers or collide with `watch.lock`.
+
+---
+
 ## [2026.12.24] — Paced VirusTotal Follow-Up, Consent-Gated Context Folders & Digest-Verified Refetch
 
 [Release notes](docs/releases/v2026.12.24.md) · [Upgrade guide](docs/updating.md)

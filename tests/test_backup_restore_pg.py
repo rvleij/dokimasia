@@ -18,7 +18,7 @@ import psycopg2
 import psycopg2.errors
 from psycopg2.extras import RealDictCursor
 
-from dokimasia import backup_job, migrate, profile_actions, service_env
+from dokimasia import auto_update, backup_job, migrate, profile_actions, service_env
 from dokimasia.store import verify_migrations
 from tests.test_decisions_pg import DecisionFixture, SOCKET, db, test_db_name
 
@@ -339,6 +339,20 @@ class BackupAndThreeStepRestorePGTests(DecisionFixture, unittest.TestCase):
                             self.assertEqual(dcur.fetchall(), expected, f"mismatch in {tbl}")
                         dcur.execute("SELECT count(*) FROM dokimasia.profile_action_receipt")
                         self.assertEqual(dcur.fetchone()[0], 2)
+                        dcur.execute(auto_update._BACKUP_ROLE_LOGIN_PROBE_SQL)
+                        self.assertEqual(dcur.fetchone()[0], "t")
+                        dcur.execute(
+                            auto_update._BACKUP_ROLE_LOGIN_PROBE_SQL.replace(
+                                "'dokimasia_backup'", "'pg_read_all_data'"
+                            )
+                        )
+                        self.assertEqual(dcur.fetchone()[0], "f")
+                        dcur.execute(
+                            auto_update._BACKUP_ROLE_LOGIN_PROBE_SQL.replace(
+                                "'dokimasia_backup'", "'dokimasia_nonexistent_role_probe'"
+                            )
+                        )
+                        self.assertEqual(dcur.fetchone()[0], "missing")
 
                 # 4. Verify post-restore least-privilege logins, Portal views/RPCs, and monitor denials!
                 v_logins = migrate.verify_role_logins(admin_dst_dsn, role_passwords=role_pws)

@@ -477,6 +477,7 @@ class Rank4Upgrade(ProfileFixture, unittest.TestCase):
         constraints = "SELECT oid,pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid='profile_action_receipt'::regclass ORDER BY oid"
         receipt_constraints = self.query(constraints)
         self.assertEqual(self.query(deployed.REVIEW_V4_PHASE_SQL), [('post-017',)])
+        self.assertEqual(self.query(deploy_cli.REVIEW_V4_PHASE_PROBE_SQL), [('t|post-017',)])
         with tempfile.TemporaryDirectory() as directory:
             run = Path(directory)
             lockfile = run / 'watch.lock'
