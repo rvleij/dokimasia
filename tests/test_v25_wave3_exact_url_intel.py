@@ -107,15 +107,36 @@ class Wave3ExactUrlOfflineTests(unittest.TestCase):
             public_intel.canonicalize_url_v1("https://münchen.example/login"),
             ("https://xn--mnchen-3ya.example/login", "xn--mnchen-3ya.example"),
         )
-        # Non-HTTP(S) / control-char inputs rejected cleanly.
-        for bad in ("mailto:a@b.test", "javascript:alert(1)", "ftp://files.test/a", "https://a.test/\r\nx", ""):
-            self.assertIsNone(public_intel.canonicalize_url_v1(bad))
+        # Non-HTTP(S) / control-char / IPv6 zone-ID inputs rejected cleanly (including allow_schemeless=True).
+        for bad in (
+            "mailto:a@b.test",
+            "javascript:a@example.com",
+            "data:text/html,foo",
+            "ftp://files.test/a",
+            "https://a.test/\r\nx",
+            "http://[fe80::1%ETH0]/a",
+            "http://[fe80::1%eth0 ]/a",
+            f"http://[fe80::1%{'a' * 300}]/a",
+            "",
+        ):
+            self.assertIsNone(public_intel.canonicalize_url_v1(bad), bad)
+            self.assertIsNone(public_intel.canonicalize_url_v1(bad, allow_schemeless=True), bad)
+        # Schemeless host:port and bracketed IPv6 still canonicalize cleanly when allow_schemeless=True.
+        self.assertEqual(
+            public_intel.canonicalize_url_v1("evil-phish.test:8080/login", allow_schemeless=True),
+            ("https://evil-phish.test:8080/login", "evil-phish.test"),
+        )
+        self.assertEqual(
+            public_intel.canonicalize_url_v1("[2001:db8::1]/login", allow_schemeless=True),
+            ("https://[2001:db8::1]/login", "2001:db8::1"),
+        )
 
     def test_3_2_unified_shared_host_classifier_and_rdap_web_verify_gates(self):
         # Unified classifier catches multi-tenant suffixes, abused SaaS, shorteners, shared roots, freemail.
         for host in (
             "evil.pages.dev",
             "tenant.vercel.app",
+            "attacker.blob.core.windows.net",
             "docs.google.com",
             "org.sharepoint.com",
             "phish.notion.site",
@@ -136,6 +157,9 @@ class Wave3ExactUrlOfflineTests(unittest.TestCase):
         ):
             with self.subTest(shared_host=host):
                 self.assertTrue(features.is_shared_or_multi_tenant_host(host))
+        self.assertTrue(features.is_multi_tenant_host("attacker.blob.core.windows.net"))
+        self.assertTrue(features.is_bare_host_feed_excluded("blob.core.windows.net"))
+        self.assertFalse(features.is_bare_host_feed_excluded("attacker.blob.core.windows.net"))
 
         # Dedicated SMB and exclusive brands are NOT classified as shared platforms,
         # while paypal.com/apple.com remain excluded from bare-host feeds.
@@ -323,6 +347,56 @@ class Wave3ExactUrlOfflineTests(unittest.TestCase):
         self.assertFalse(fl_missing.allowed)
         self.assertEqual(fl_missing.blocked_reason, "public_intel_match")
 
+        # Fail-closed invariant: unparseable exact_url_matches or openphish_hosts co-occurring
+        # with soft hits (openphish_hosts / disposable_sender) MUST still fail closed!
+        for bad_combo in (
+            {
+                "exact_url_matches": [{"feed": "unknown_future_feed", "host": "local-bakery.example"}],
+                "openphish_hosts": [{"host": "local-bakery.example", "multi_tenant": False}],
+            },
+            {
+                "exact_url_matches": [{"feed": "unknown_future_feed", "host": "local-bakery.example"}],
+                "disposable_sender": True,
+                "disposable_domain": "temp-mail.test",
+            },
+            {
+                "openphish_hosts": [{"bad_field": "missing_host"}],
+                "disposable_sender": True,
+                "disposable_domain": "temp-mail.test",
+            },
+        ):
+            cls_bad = public_intel.classify_public_intel(bad_combo)
+            self.assertTrue(cls_bad["unclassified_legacy"], bad_combo)
+            r_bad = investigator.verify_evidence_contract(
+                phase1_level=1, phase1_verdict="review", signals=sig_bare,
+                verdict_obj=v_safe, payment={}, inv_result=inv_safe,
+                pub_intel=bad_combo,
+                link_history=["local-bakery.example"],
+                relation={"in_n": 5, "out_n": 2, "in_junk": 0},
+                tool_evidence={
+                    "sent_solicitation_proof": True,
+                    "tool_outcomes": [{"tool": "get_sender_history", "status": "corroborated"}],
+                },
+            )
+            self.assertEqual(r_bad["outcome"], "keep_human", bad_combo)
+            self.assertEqual(r_bad["reason"], "public_intel_match", bad_combo)
+
+        # Calibration tag deduplication: exact URL hit on local-bakery.example does NOT double-tag openphish_host.
+        tags_exact_only = signals.extract_signal_tags({"public_intel": pi_exact})
+        self.assertIn("public_intel_url_exact", tags_exact_only)
+        self.assertNotIn("openphish_host", tags_exact_only)
+        tags_mixed = signals.extract_signal_tags({
+            "public_intel": {
+                **pi_exact,
+                "openphish_hosts": [
+                    {"host": "local-bakery.example", "multi_tenant": False},
+                    {"host": "other-bare-host.test", "multi_tenant": False},
+                ],
+            }
+        })
+        self.assertIn("public_intel_url_exact", tags_mixed)
+        self.assertIn("openphish_host", tags_mixed)
+
         # Round handoff preserves privacy-safe exact_url_matches (zero raw URLs, zero 64-hex hashes).
         view = round_handoff.build_independent_model_view(
             facts=features.sender_facts(m_smb),
@@ -420,6 +494,10 @@ class Wave3ExactUrlPgTests(DecisionFixture, unittest.TestCase):
             "http://203.0.113.10/login",
             "https://[2001:db8::1]/signin",
             "https://smb-victim.test/wp-content/phish.html",
+            "http://[fe80::1%ETH0]/bad-zone",
+            f"http://[fe80::1%{'z' * 300}]/oversized-zone",
+            "mailto:user@clean-domain.example",
+            "javascript:a@clean-domain.example",
         ])
         disp_text = "mailinator.test\n"
 

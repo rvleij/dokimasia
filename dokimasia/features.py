@@ -82,6 +82,7 @@ MULTI_TENANT_SUFFIXES = (
     "workers.dev", "github.io", "canva.site", "blogspot.com", "wordpress.com",
     "weebly.com", "wixsite.com", "azurewebsites.net", "surge.sh", "r2.dev",
     "appspot.com", "herokuapp.com", "onrender.com", "fly.dev",
+    "blob.core.windows.net",
     "onmicrosoft.com", "onmicrosoft.de",
 )
 
@@ -194,25 +195,10 @@ BARE_HOST_FEED_EXTRA_EXCLUDED = frozenset({
     "apple.com", "www.apple.com", "paypal.com", "www.paypal.com",
 })
 
-_SAAS_ABUSE_HOST_CACHE: frozenset[str] | None = None
-
 
 def _builtin_saas_abuse_hosts() -> frozenset[str]:
-    """Return cached built-in `saas_abuse_global.json` hosts (pure-stdlib, zero PG)."""
-    global _SAAS_ABUSE_HOST_CACHE
-    if _SAAS_ABUSE_HOST_CACHE is not None:
-        return _SAAS_ABUSE_HOST_CACHE
-    hosts: set[str] = set(_FALLBACK_ABUSED_SAAS_DOMAINS)
-    try:
-        from . import detection_packs as _detection_packs
-        for entry in _detection_packs.load_saas_packs():
-            dom = str(entry.get("domain") or "").strip().lower().rstrip(".")
-            if dom:
-                hosts.add(dom)
-    except Exception:
-        pass
-    _SAAS_ABUSE_HOST_CACHE = frozenset(hosts)
-    return _SAAS_ABUSE_HOST_CACHE
+    """Return built-in `saas_abuse_global.json` hosts (single source shared with `ABUSED_SAAS_DOMAINS`)."""
+    return ABUSED_SAAS_DOMAINS
 
 
 def classify_shared_host(host: str, *, brand_registry=None) -> dict:

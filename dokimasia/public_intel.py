@@ -64,14 +64,25 @@ def _is_ip(host: str) -> bool:
         return False
 
 
+_EXPLICIT_SCHEME_PREFIX_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*$")
+
+
 def _normalize_ip(host: str) -> str | None:
     raw = (host or "").strip()
     if raw.startswith("[") and raw.endswith("]"):
         raw = raw[1:-1]
+    if not raw or "%" in raw:
+        return None
     try:
-        return str(ipaddress.ip_address(raw))
+        addr = ipaddress.ip_address(raw)
     except ValueError:
         return None
+    if getattr(addr, "scope_id", None) is not None:
+        return None
+    res = str(addr).lower()
+    if not res or len(res) > 253:
+        return None
+    return res
 
 
 def normalize_host(raw: str) -> str | None:
@@ -117,6 +128,14 @@ def canonicalize_url_v1(raw_url: str, *, allow_schemeless: bool = False) -> tupl
     elif "://" not in s:
         if not allow_schemeless:
             return None
+        # Reject explicit non-HTTP schemes (e.g. `mailto:`, `javascript:`, `data:`, `ftp:`)
+        # while permitting schemeless `host.tld:8080/path` and bracketed IPv6 `[2001:db8::1]/path`.
+        if not s.startswith("["):
+            head = re.split(r"[/?#]", s, maxsplit=1)[0]
+            if ":" in head:
+                before_colon = head.split(":", 1)[0]
+                if "." not in before_colon and _EXPLICIT_SCHEME_PREFIX_RE.fullmatch(before_colon):
+                    return None
         s = "https://" + s
     try:
         parsed = urlsplit(s)
@@ -513,10 +532,10 @@ def inspect_feed_health(
             elif isinstance(row, (tuple, list)) and len(row) >= 2:
                 active_last_seen[str(row[0] or "")] = _coerce_utc(row[1])
         cur.execute(
-            """SELECT to_regclass('dokimasia.public_threat_url_hash') IS NOT NULL
-              AND has_table_privilege(current_user, 'dokimasia.public_threat_url_hash', 'SELECT')"""
+            "SELECT COALESCE(has_table_privilege(current_user, to_regclass('dokimasia.public_threat_url_hash'), 'SELECT'), false)"
         )
-        if _row_bool(cur.fetchone()):
+        can_read_url_hashes = _row_bool(cur.fetchone())
+        if can_read_url_hashes:
             cur.execute(
                 """SELECT feed, max(last_seen) AS max_last_seen
                 FROM dokimasia.public_threat_url_hash
@@ -536,6 +555,8 @@ def inspect_feed_health(
                 prev = active_last_seen.get(f)
                 if ts is not None and (prev is None or ts > prev):
                     active_last_seen[f] = ts
+    else:
+        can_read_url_hashes = False
 
     out: dict[str, dict] = {}
     for feed in feeds:
@@ -563,6 +584,14 @@ def inspect_feed_health(
         eff_ts = rec["synced_at"]
         if rec["status"] == "failed":
             active_ts = active_last_seen.get(feed)
+            if (
+                active_ts is None
+                and not can_read_url_hashes
+                and rec["item_count"] == 0
+                and rec["url_hash_count"] > 0
+                and eff_ts is not None
+            ):
+                active_ts = eff_ts
             if active_ts is None:
                 out[feed] = {
                     "feed": feed,
@@ -786,13 +815,15 @@ def classify_public_intel(pub_intel: object, *, signal_codes: object = None) -> 
     )
     unclassified_legacy = bool(
         (
-            (raw_matched or unparseable_raw_entry or unparseable_exact)
+            raw_matched
             and not exact_matches
             and not corroborated
             and not disposable
             and not dedicated
             and not multi_tenant
         )
+        or unparseable_raw_entry
+        or unparseable_exact
         or missing_link_evidence
         or missing_disposable_evidence
         or missing_generic_evidence
@@ -914,8 +945,7 @@ def check_local(
             cur.execute("SELECT to_regclass('dokimasia.public_threat_host') IS NOT NULL")
             has_host_tbl = _row_bool(cur.fetchone())
             cur.execute(
-                """SELECT to_regclass('dokimasia.public_threat_url_hash') IS NOT NULL
-                  AND has_table_privilege(current_user, 'dokimasia.public_threat_url_hash', 'SELECT')"""
+                "SELECT COALESCE(has_table_privilege(current_user, to_regclass('dokimasia.public_threat_url_hash'), 'SELECT'), false)"
             )
             has_url_tbl = _row_bool(cur.fetchone())
             if not has_host_tbl and not has_url_tbl:

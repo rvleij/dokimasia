@@ -3089,10 +3089,21 @@ def extract_signal_tags(evidence) -> set[str]:
     if isinstance(pi, dict):
         if pi.get("disposable_domain") or pi.get("disposable_sender"):
             tags.add("disposable_email")
+        exact_hosts_tag: set[str] = set()
         if pi.get("exact_url_matches"):
             tags.add("public_intel_url_exact")
+            for entry in pi.get("exact_url_matches") or ():
+                h_val = entry.get("host") if isinstance(entry, Mapping) else entry
+                if isinstance(h_val, str) and h_val.strip():
+                    exact_hosts_tag.add(h_val.strip().lower().rstrip("."))
         if pi.get("openphish_hosts"):
-            tags.add("openphish_host")
+            bare_hosts_tag = []
+            for entry in pi.get("openphish_hosts") or ():
+                h_val = entry.get("host") if isinstance(entry, Mapping) else entry
+                if isinstance(h_val, str) and h_val.strip():
+                    bare_hosts_tag.append(h_val.strip().lower().rstrip("."))
+            if not exact_hosts_tag or any(h not in exact_hosts_tag for h in bare_hosts_tag):
+                tags.add("openphish_host")
     tm_hits = evidence.get("tactic_matches") or []
     if isinstance(tm_hits, list):
         for m in tm_hits:

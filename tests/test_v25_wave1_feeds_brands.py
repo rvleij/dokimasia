@@ -274,10 +274,11 @@ class Wave1OfflineTests(unittest.TestCase):
             "sent_solicitation_proof": True,
             "tool_outcomes": [{"tool": "get_thread_history", "status": "corroborated"}],
         }
-        for hard_pi in (
-            {"exact_url_matches": [{"feed": "openphish", "host": "evil-phish.test", "threat_kind": "phishing"}]},
-            {"matched": True},
-        ):
+        exact_pi = {
+            "exact_url_matches": [{"feed": "openphish_host", "host": "evil-phish.test", "threat_kind": "phishing"}],
+        }
+        self.assertTrue(public_intel.classify_public_intel(exact_pi)["hard_block"])
+        for hard_pi in (exact_pi, {"matched": True}):
             r_hard = investigator.verify_evidence_contract(
                 phase1_level=1, phase1_verdict="review", signals=mt_sig,
                 verdict_obj=self._verdict(), payment={}, inv_result=inv_safe,
