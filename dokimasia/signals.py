@@ -733,6 +733,21 @@ def _query_separators(href):
     return path + sep + re.sub(r'&amp;(?=[a-zA-Z0-9_.-]+=)', '&', query)
 
 
+def _is_any_shortener(host: str, brand_registry=None) -> bool:
+    h = (host or '').strip().lower().rstrip('.')
+    if not h:
+        return False
+    reg = registrable_domain(h)
+    if h in SHORTENERS or reg in SHORTENERS:
+        return True
+    if BUILTIN_REGISTRY.is_shortener_domain(h):
+        return True
+    if brand_registry is not None and getattr(brand_registry, 'is_shortener_domain', None):
+        if brand_registry.is_shortener_domain(h):
+            return True
+    return False
+
+
 def _tracker_coverage(
     msg,
     links,
@@ -745,6 +760,7 @@ def _tracker_coverage(
     *,
     allow_benign_duplicates: bool = False,
     link_occ: dict | None = None,
+    brand_registry=None,
 ):
     """One bounded offline completeness check per message with a candidate.
 
@@ -799,17 +815,17 @@ def _tracker_coverage(
             or not {_query_separators(link['href']) for link in links if link['anchor']}.issubset(html)
             or any(part.defects for part in msg.walk())):
         return 'incomplete'
-    if any(registrable_domain(host) in SHORTENERS for host in coverage['hosts']):
+    if any(_is_any_shortener(host, brand_registry) for host in coverage['hosts']):
         return 'shortener'
     return ''
 
 
 def _tracker_decision(*, link, host, ahost, sender, approved, auth_ok, brand_claim,
-                      ambiguous_sender, coverage):
+                      ambiguous_sender, coverage, brand_registry=None):
     """An opaque, sender-owned label may travel through a narrowly scoped wrapper."""
     domain = registrable_domain(host)
     sender_domain = registrable_domain(sender)
-    if domain in SHORTENERS or sender_domain in SHORTENERS:
+    if _is_any_shortener(host, brand_registry) or _is_any_shortener(sender, brand_registry):
         return 'shortener'
     if tenant_domain(ahost) != tenant_domain(sender) or registrable_domain(ahost) != sender_domain:
         return 'foreign_anchor'
@@ -817,7 +833,8 @@ def _tracker_decision(*, link, host, ahost, sender, approved, auth_ok, brand_cla
         return 'brand_claim'
     if not auth_ok:
         return 'auth'
-    if (ambiguous_sender or not _is_valid_trust_host(sender) or is_shared_mailbox_domain(sender)
+    if (ambiguous_sender or not _is_valid_trust_host(sender)
+            or is_shared_mailbox_domain(sender, brand_registry=brand_registry)
             or tenant_domain(sender) != sender_domain
             or sender_domain in TRACKER_DOMAINS or sender_domain in fp_domains.CLICK_PATHS):
         return 'ambiguous_sender'
@@ -1178,8 +1195,8 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
         )
         soft_base_ok = bool(
             not facts["freemail"]
-            and not is_shared_mailbox_domain(sender_dom_l)
-            and not is_shared_sender_domain(facts["registrable_domain"])
+            and not is_shared_mailbox_domain(sender_dom_l, brand_registry=brand_registry)
+            and not is_shared_sender_domain(facts["registrable_domain"], brand_registry=brand_registry)
             and _verified_comparison(msg, authserv, require_header_from=False)
             and not _contradictory_claim(facts, brand_registry)
             and not reviewed_sub_claim
@@ -1361,8 +1378,25 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
         if "xn--" in host:
             # rspamd's IDN/homograph handling covers this; ours is the fallback when it stayed quiet.
             credible_link |= note_covered(f"punycode-host {host}", level="review", hard=True, code="punycode_link")
-        if registrable_domain(host) in SHORTENERS:
-            credible_link |= note_covered(f"verkorte link {registrable_domain(host)}", level="review", code="shortened_link")
+        if _is_any_shortener(host, brand_registry):
+            _sh_reg = registrable_domain(host)
+            _open_sh = (host.lower().rstrip(".") in SHORTENERS or _sh_reg in SHORTENERS)
+            _own_brand_sh = False
+            if not _open_sh and auth.get("dmarc") == "pass" and not facts["freemail"]:
+                _from_owners = (
+                    brand_owners(facts["from_domain"], brand_registry, exclusive=False)
+                    | brand_owners(facts["from_domain"], BUILTIN_REGISTRY, exclusive=False)
+                )
+                if _from_owners:
+                    for _bn in _from_owners:
+                        for _ent in (brand_registry.get(_bn), BUILTIN_REGISTRY.get(_bn)):
+                            if _ent is not None and (_sh_reg in _ent.shortener_domains or host.lower().rstrip(".") in _ent.shortener_domains):
+                                _own_brand_sh = True
+                                break
+                        if _own_brand_sh:
+                            break
+            if not _own_brand_sh:
+                credible_link |= note_covered(f"verkorte link {_sh_reg}", level="review", code="shortened_link")
 
         anchor = link["anchor"]
         if anchor.lower().startswith(("http://", "https://", "www.")):
@@ -1422,7 +1456,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                 continue
             host_l = host.lower().rstrip(".")
             sender_dom = facts["registrable_domain"]
-            sender_is_shared = is_shared_sender_domain(sender_dom)
+            sender_is_shared = is_shared_sender_domain(sender_dom, brand_registry=brand_registry)
             approved = (sender_dom, host_l) in trusted_lh_set
             reviewed_provider = (
                 href_dom in fp_domains.CLICK_PATHS
@@ -1440,8 +1474,9 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                 if tracker_coverage_strict is None:
                     tracker_coverage_strict = _tracker_coverage(
                         msg, links, virustotal or (), public_intel or {}, attachment_findings or {},
-                        payment or {}, hidden_content or {}, caught)
-                    tracker_claim = _contradictory_claim(facts, sets)
+                        payment or {}, hidden_content or {}, caught,
+                        brand_registry=brand_registry)
+                    tracker_claim = _contradictory_claim(facts, brand_registry)
                 strict_cov = tracker_coverage_strict
                 if not strict_cov and vt_active and ascii_host(host_l) not in vt_clean_hosts:
                     strict_cov = "incomplete"
@@ -1452,7 +1487,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                     link=link, host=host_l, ahost=ahost, sender=facts['from_domain'], approved=approved,
                     auth_ok=tracker_auth[explicit], brand_claim=foreign_brand or tracker_claim,
                     ambiguous_sender=lk or verified_apple_relay or lookalike(host_l, brand_domains),
-                    coverage=strict_cov)
+                    coverage=strict_cov, brand_registry=brand_registry)
                 tracker_decisions.add(decision)
                 if decision == 'approved_host':
                     trace.check("link_text_mismatch", "suppressed", "trusted_link_host")
@@ -1483,16 +1518,25 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                 trace.check("link_text_mismatch", "suppressed", "trusted_sister_domain")
                 hits.append(f"linktekst {ahost} loopt via zusterdomein {host_l} (normaal)")
                 continue
+            is_href_shortener = _is_any_shortener(host_l, brand_registry)
             if anchor_dom == sender_dom and not candidate:
-                tracker_decisions.add('shortener' if href_dom in SHORTENERS else 'unverified')
+                tracker_decisions.add('shortener' if is_href_shortener else 'unverified')
             from .features import FREEMAIL
             foreign_anchor_brands = anchor_owners - sender_owners_veto
             foreign_anchor_blocks_bulk = bool(foreign_anchor_brands)
             if foreign_anchor_brands:
-                _bulk_anchor_path = urlparse(
-                    link["anchor"] if "://" in link["anchor"] else f"https://{link['anchor']}"
-                ).path or ""
-                _non_root_profile = len(_bulk_anchor_path.strip("/")) >= 2
+                _parsed_bulk = (
+                    None
+                    if any(ch.isspace() for ch in link["anchor"])
+                    else safe_urlparse(anchor_tok if "://" in anchor_tok else f"https://{anchor_tok}")
+                )
+                _bulk_anchor_path = (_parsed_bulk.path or "") if _parsed_bulk is not None else ""
+                _bulk_segs = _bulk_anchor_path.split("/")
+                _non_root_profile = bool(
+                    _parsed_bulk is not None
+                    and len(_bulk_anchor_path.strip("/")) >= 2
+                    and not any(seg in {".", ".."} for seg in _bulk_segs)
+                )
                 if _non_root_profile and not _contradictory_claim(facts, brand_registry):
                     # Unclaimed non-sensitive social profile or standard-tier links in bulk ESP
                     # newsletters (e.g. facebook.com/company, linkedin.com/company/...) route to
@@ -1501,11 +1545,18 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                     # bare roots, and claimed brands ALWAYS stay hard suspicious.
                     _all_soft_social = True
                     for fb in foreign_anchor_brands:
-                        ent = brand_registry.get(fb) or BUILTIN_REGISTRY.get(fb)
-                        if ent is None or ent.tier == "critical" or ent.category not in ("social", "commerce", "travel"):
+                        _fb_entries = [
+                            e for e in (brand_registry.get(fb), BUILTIN_REGISTRY.get(fb)) if e is not None
+                        ]
+                        if not _fb_entries:
                             _all_soft_social = False
                             break
-                        if ent.tier != "standard" and ent.category != "social":
+                        if any(
+                            e.tier == "critical"
+                            or e.category not in ("social", "commerce", "travel")
+                            or (e.tier != "standard" and e.category != "social")
+                            for e in _fb_entries
+                        ):
                             _all_soft_social = False
                             break
                     if _all_soft_social:
@@ -1516,11 +1567,11 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                 and not verified_apple_relay
                 and not facts["freemail"]
                 and not sender_is_shared
-                and not is_shared_mailbox_domain(facts["from_domain"])
+                and not is_shared_mailbox_domain(facts["from_domain"], brand_registry=brand_registry)
                 and _is_public_registrable_domain(sender_dom)
                 and _is_valid_trust_host(host_l)
                 and sender_dom != host_l
-                and href_dom not in SHORTENERS
+                and not is_href_shortener
                 and href_dom not in FREEMAIL
                 and not is_multi_tenant_host(host_l)
                 and _is_public_registrable_domain(href_dom)
@@ -1607,7 +1658,8 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                     tracker_coverage_soft = _tracker_coverage(
                         msg, links, virustotal or (), public_intel or {}, attachment_findings or {},
                         payment or {}, hidden_content or {}, caught,
-                        allow_benign_duplicates=True, link_occ=link_occ)
+                        allow_benign_duplicates=True, link_occ=link_occ,
+                        brand_registry=brand_registry)
                 soft_cov = tracker_coverage_soft
                 if not soft_cov and vt_active and ascii_host(host_l) not in vt_clean_hosts:
                     soft_cov = "incomplete"
@@ -1627,7 +1679,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                 and not hard_hits
                 and not caught
                 and not pi_link_threat
-                and not _contradictory_claim(facts, sets)
+                and not _contradictory_claim(facts, brand_registry)
                 and not _is_spoofed_tracker_host(host_l, href_dom)
                 and "xn--" not in host_l
                 and "xn--" not in ahost.lower()
@@ -1666,7 +1718,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                     or tracker_coverage_strict == "incomplete"
                 ):
                     link_mismatch_reasons.add("coverage_incomplete")
-                if href_dom in SHORTENERS or is_multi_tenant_host(host_l):
+                if is_href_shortener or is_multi_tenant_host(host_l):
                     link_mismatch_reasons.add("shortener_or_multitenant")
                 if len(link_mismatch_reasons) == _lm_before:
                     link_mismatch_reasons.add("other_mismatch")
@@ -2360,8 +2412,8 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
     att_sender_auth_ok = bool(
         sender_reg
         and not facts["freemail"]
-        and not is_shared_sender_domain(sender_reg)
-        and not is_shared_mailbox_domain(facts["from_domain"])
+        and not is_shared_sender_domain(sender_reg, brand_registry=brand_registry)
+        and not is_shared_mailbox_domain(facts["from_domain"], brand_registry=brand_registry)
         and not lk
         and not verified_apple_relay
         and _verified_comparison(msg, authserv, require_header_from=False)
@@ -2383,8 +2435,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
             or h_ascii is None
             or "xn--" in h_clean
             or "xn--" in h_ascii
-            or h_reg in SHORTENERS
-            or h_clean in SHORTENERS
+            or _is_any_shortener(h_clean, brand_registry)
             or abused_saas_hosts([h_ascii], extra_domains=extra_saas_domains or ())
             or lookalike(h_ascii, tuple(brand_domains))
         ):
@@ -2479,7 +2530,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
         ocr_msg = "externe link in afbeelding/gescande bijlage (OCR): " + ", ".join(ocr_hosts_external[:3])
         hits.append(ocr_msg)
         signal_codes.add("ocr_link_host")
-        short_ocr = [h for h in ocr_hosts_external if registrable_domain(h) in SHORTENERS or h in SHORTENERS]
+        short_ocr = [h for h in ocr_hosts_external if _is_any_shortener(h, brand_registry)]
         if short_ocr:
             raise_to("ocr_link_host", "review", ocr_msg)
         else:
@@ -2499,7 +2550,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
         signal_codes.add("attachment_external_link")
         for ck in sorted(att_link_kinds_ext):
             signal_codes.add(ck)
-        short_att = [h for h in att_link_hosts_ext if registrable_domain(h) in SHORTENERS or h in SHORTENERS]
+        short_att = [h for h in att_link_hosts_ext if _is_any_shortener(h, brand_registry)]
         pdf_rel_junk = int((relation or {}).get("in_junk") or 0) if isinstance(relation, Mapping) else 0
         pdf_id_junk = int(identity_ctx.get("sender_in_junk") or 0) if isinstance(identity_ctx, Mapping) else 0
         pdf_sender_blocked = bool(
@@ -2719,7 +2770,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
         ls_ordered = summarize_link_roles(
             ordered_content_links,
             from_domain=facts["from_domain"],
-            ownership_sets=sets if isinstance(sets, Mapping) else None,
+            ownership_sets=brand_registry,
         )
         split_cand = ls_ordered.get("lead_link_content_split") or {}
         if split_cand.get("detected"):

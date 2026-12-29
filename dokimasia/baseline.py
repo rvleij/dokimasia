@@ -178,14 +178,15 @@ from .features import (
 
 
 def eligible_domain_relation(domain_relation: dict | None, *, auth: dict | None,
-                             from_dom: str) -> dict | None:
+                             from_dom: str, brand_registry=None) -> dict | None:
     """Gate domain-level relation context on strict DMARC=pass, non-shared domain, and 0x junk."""
     if not isinstance(domain_relation, dict):
         return None
     if (auth or {}).get("dmarc") != "pass":
         return None
     dom = (domain_relation.get("dom") or from_dom or "").strip().lower()
-    if not dom or is_shared_mailbox_domain(from_dom) or is_shared_mailbox_domain(dom):
+    if (not dom or is_shared_mailbox_domain(from_dom, brand_registry=brand_registry)
+            or is_shared_mailbox_domain(dom, brand_registry=brand_registry)):
         return None
     if int(domain_relation.get("in_junk") or 0) != 0:
         return None
@@ -773,7 +774,7 @@ class Baseline:
         )
         return bool(row and row.get('enabled'))
 
-    def lookup_domain_relation(self, mailbox: str, from_dom: str) -> dict | None:
+    def lookup_domain_relation(self, mailbox: str, from_dom: str, *, brand_registry=None) -> dict | None:
         """Read-only per-mailbox domain-level relation summary over contact + rel_effective.
 
         Strictly refuses freemail and multi-tenant shared sender domains. Callers must still
@@ -781,7 +782,7 @@ class Baseline:
         """
         box = (mailbox or '').strip().lower()
         dom = (from_dom or '').strip().lower().rstrip('.')
-        if not box or not dom or is_shared_mailbox_domain(dom):
+        if not box or not dom or is_shared_mailbox_domain(dom, brand_registry=brand_registry):
             return None
         row = self._read(_domain_relation_sql(self.schema), (box, dom))
         if not isinstance(row, dict):

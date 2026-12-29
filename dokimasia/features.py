@@ -33,10 +33,13 @@ SHARED_SENDER_DOMAINS = frozenset({
     "sendgrid.net", "amazonses.com", "mailchimp.com", "mandrillapp.com",
     "mailgun.org", "postmarkapp.com", "sparkpostmail.com",
     "exactonline.nl", "mollie.com", "stripe.com",
-    "google.com", "microsoft.com", "mail.microsoft", "outlook.com", "icloud.com",
+    "google.com", "google.nl", "google.de", "google.co.uk",
+    "microsoft.com", "mail.microsoft", "outlook.com", "icloud.com",
     "onmicrosoft.com", "onmicrosoft.de", "appspotmail.com",
     "shopifyemail.com", "hubspotemail.net", "zendesk.com", "freshdesk.com",
-    "intercom-mail.com", "typeform.com", "docusign.net",
+    "intercom-mail.com", "typeform.com",
+    "docusign.net", "docusign.com", "adobesign.com", "dropbox.com", "amazonaws.com",
+    "amzn.to", "c.gle", "g.co", "goo.gl",
 })
 
 # Multi-tenant consumer / paid consumer mailbox providers not already in FREEMAIL
@@ -88,7 +91,7 @@ def is_multi_tenant_host(host: str) -> bool:
     return any(h == s or h.endswith("." + s) for s in MULTI_TENANT_SUFFIXES)
 
 
-def is_shared_sender_domain(dom: str) -> bool:
+def is_shared_sender_domain(dom: str, *, brand_registry=None) -> bool:
     """True when `dom` (or its registrable domain) is a freemail or multi-tenant shared domain."""
     from .public_suffix import registrable_domain as psl_domain
     clean = (dom or "").strip().lower().rstrip(".")
@@ -98,16 +101,25 @@ def is_shared_sender_domain(dom: str) -> bool:
     td = psl_domain(clean)
     if td:
         candidates.add(td)
-    blocked = FREEMAIL | SHARED_SENDER_DOMAINS
-    return any(c in blocked for c in candidates if c)
+    blocked = FREEMAIL | SHARED_SENDER_DOMAINS | SHORTENERS
+    if any(c in blocked for c in candidates if c):
+        return True
+    if brand_registry is not None:
+        is_shared_fn = getattr(brand_registry, "is_shared_service_domain", None)
+        is_short_fn = getattr(brand_registry, "is_shortener_domain", None)
+        if callable(is_shared_fn) and any(is_shared_fn(c) for c in candidates if c):
+            return True
+        if callable(is_short_fn) and any(is_short_fn(c) for c in candidates if c):
+            return True
+    return False
 
 
-def is_shared_mailbox_domain(dom: str) -> bool:
+def is_shared_mailbox_domain(dom: str, *, brand_registry=None) -> bool:
     """True when `dom` is a shared/freemail/multi-tenant consumer mailbox provider domain.
 
     Custom organizational domains (e.g. Google Workspace on a private domain) return False.
     """
-    if is_shared_sender_domain(dom):
+    if is_shared_sender_domain(dom, brand_registry=brand_registry):
         return True
     from .public_suffix import registrable_domain as psl_domain
     clean = (dom or "").strip().lower().rstrip(".")

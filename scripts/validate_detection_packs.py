@@ -82,7 +82,7 @@ def validate_all(
     seen_taxonomy_rules: set[str] = set()
     seen_brand_domains: dict[str, str] = {}
     seen_brand_tlds: dict[str, str] = {}
-    seen_brand_meta: dict[str, tuple[str, str, str]] = {}
+    seen_brand_meta: dict[str, tuple[str, str, str, str]] = {}
     extra_patterns = _extra_repo_patterns()
 
     pdir = Path(packs_dir)
@@ -132,6 +132,9 @@ def validate_all(
             except Exception as exc:
                 errors.append(f"{path}: {exc}")
 
+    builtin_exclusive_domains: dict[str, str] = {}
+    seen_brand_shorteners: dict[str, str] = {}
+
     def _check_brand_pack(path: Path, *, allow_brand_tlds: bool, custom: bool = False) -> None:
         errors.extend(_scan_file_privacy(path, extra_patterns))
         try:
@@ -146,22 +149,64 @@ def validate_all(
                 b_cf = bname.casefold()
                 prev_meta = seen_brand_meta.get(b_cf)
                 if prev_meta is not None and not custom:
-                    prev_name, prev_cat, prev_mode = prev_meta
-                    if prev_cat != b["category"] or prev_mode != b["match_mode"]:
+                    prev_name, prev_tier, prev_cat, prev_mode = prev_meta
+                    if (
+                        prev_tier != b["tier"]
+                        or prev_cat != b["category"]
+                        or prev_mode != b["match_mode"]
+                    ):
                         raise ValueError(
                             f"{path}: brand {bname!r} disagrees with {prev_name!r} "
-                            f"(category={b['category']!r} vs {prev_cat!r}, "
+                            f"(tier={b['tier']!r} vs {prev_tier!r}, "
+                            f"category={b['category']!r} vs {prev_cat!r}, "
                             f"match_mode={b['match_mode']!r} vs {prev_mode!r})"
                         )
                 elif not custom:
-                    seen_brand_meta[b_cf] = (bname, b["category"], b["match_mode"])
-                for dom in (*b["domains"], *b["shared_service_domains"]):
+                    seen_brand_meta[b_cf] = (bname, b["tier"], b["category"], b["match_mode"])
+                for dom in b["domains"]:
                     prev_owner = seen_brand_domains.get(dom)
                     if prev_owner is not None and prev_owner.casefold() != b_cf:
                         raise ValueError(
                             f"{path}: domain {dom!r} claimed by both {prev_owner!r} and {bname!r}"
                         )
+                    prev_short = seen_brand_shorteners.get(dom)
+                    if prev_short is not None:
+                        raise ValueError(
+                            f"{path}: domain {dom!r} conflicts with shortener_domains of {prev_short!r}"
+                        )
                     seen_brand_domains[dom] = bname
+                    if not custom:
+                        builtin_exclusive_domains[dom] = bname
+                for dom in b["shared_service_domains"]:
+                    if custom and dom in builtin_exclusive_domains:
+                        raise ValueError(
+                            f"{path}: custom brand {bname!r} cannot demote built-in exclusive "
+                            f"domain {dom!r} (owned by {builtin_exclusive_domains[dom]!r}) into shared_service_domains"
+                        )
+                    prev_owner = seen_brand_domains.get(dom)
+                    if prev_owner is not None and prev_owner.casefold() != b_cf:
+                        raise ValueError(
+                            f"{path}: domain {dom!r} claimed by both {prev_owner!r} and {bname!r}"
+                        )
+                    prev_short = seen_brand_shorteners.get(dom)
+                    if prev_short is not None:
+                        raise ValueError(
+                            f"{path}: domain {dom!r} conflicts with shortener_domains of {prev_short!r}"
+                        )
+                    seen_brand_domains[dom] = bname
+                for dom in b["shortener_domains"]:
+                    prev_owner = seen_brand_domains.get(dom)
+                    if prev_owner is not None:
+                        raise ValueError(
+                            f"{path}: shortener_domains entry {dom!r} in {bname!r} collides with "
+                            f"identity domain owned by {prev_owner!r}"
+                        )
+                    prev_short = seen_brand_shorteners.get(dom)
+                    if prev_short is not None and prev_short.casefold() != b_cf:
+                        raise ValueError(
+                            f"{path}: shortener domain {dom!r} claimed by both {prev_short!r} and {bname!r}"
+                        )
+                    seen_brand_shorteners[dom] = bname
                 for tld in b["brand_tlds"]:
                     prev_owner = seen_brand_tlds.get(tld)
                     if prev_owner is not None and prev_owner.casefold() != b_cf:

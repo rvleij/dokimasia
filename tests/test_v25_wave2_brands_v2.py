@@ -453,6 +453,223 @@ class Wave2BrandPacksV2UnitTests(unittest.TestCase):
                 self.assertTrue(sig_bad["hard"])
                 self.assertIn("link_text_mismatch", sig_bad["signal_codes"])
 
+    def test_2_4c_review_regressions_all_blockers(self):
+        from types import SimpleNamespace
+        from dokimasia import baseline, virustotal
+
+        reg = brand_domains.load_brand_registry(("global", "nl"))
+
+        def _bulk_mail(href: str, anchor: str, *, from_hdr: str = "Shop Alpha <news@shop-alpha.org>") -> EmailMessage:
+            m = EmailMessage()
+            m["From"] = from_hdr
+            m["To"] = "reader@mailbox.test"
+            m["Subject"] = "Weekly update"
+            m["Date"] = "Tue, 29 Dec 2026 12:00:00 +0000"
+            m["Message-ID"] = f"<{hashlib.sha256((href + anchor + from_hdr).encode()).hexdigest()[:12]}@shop-alpha.org>"
+            m["List-Unsubscribe"] = "<mailto:unsub@shop-alpha.org>"
+            m["Authentication-Results"] = (
+                "mx.mailbox.test; spf=pass smtp.mailfrom=news@shop-alpha.org; "
+                "dkim=pass header.d=shop-alpha.org; dmarc=pass header.from=shop-alpha.org"
+            )
+            m.set_content("See update")
+            m.add_alternative(f'<html><body><a href="{href}">{anchor}</a></body></html>', subtype="html")
+            return m
+
+        # Blocker 1: malformed bracketed IPv6 anchor text must NOT raise ValueError; fails closed to hard suspicious.
+        m_malformed = _bulk_mail("https://click.esp-alpha.org/c/1", "https://www.facebook.com [bad")
+        sig_mal = signals.rule_signals(m_malformed, brand_domains=reg, authserv="mx.mailbox.test")
+        self.assertEqual(sig_mal["floor"], "suspicious")
+        self.assertTrue(sig_mal["hard"])
+        self.assertIn("link_text_mismatch", sig_mal["signal_codes"])
+
+        # Blocker 2: built-in & custom shortener_domains trigger shortened_link and NEVER soften to opaque_click_wrapper.
+        custom_short_reg = brand_domains.merge_brand_registries(
+            reg,
+            brand_domains.BrandRegistry((
+                brand_domains.BrandEntry(
+                    name="CustomShortBrand",
+                    tier="standard",
+                    category="commerce",
+                    domains=("custom-brand-home.org",),
+                    shortener_domains=("shr-cust.org",),
+                ),
+            )),
+        )
+        for sh_host in ("amzn.to", "c.gle", "g.co", "shr-cust.org"):
+            with self.subTest(shortener=sh_host):
+                m_sh = _bulk_mail(f"https://{sh_host}/evil123", "https://shop-alpha.org/deal")
+                sig_sh = signals.rule_signals(m_sh, brand_domains=custom_short_reg, authserv="mx.mailbox.test")
+                self.assertIn("shortened_link", sig_sh["signal_codes"])
+                self.assertIn("link_text_mismatch", sig_sh["signal_codes"])
+                self.assertNotIn("opaque_click_wrapper", sig_sh["signal_codes"])
+                self.assertIn("shortener_or_multitenant", sig_sh.get("link_mismatch_reasons", []))
+
+        # Blocker 3: cross-brand spoof & unclaimed shared service domain NEVER inject verified brand domain prompt line.
+        for label, from_hdr, expect_verified in (
+            ("cross_brand_spoof_ziggo", "PayPal Security <attacker@ziggo.nl>", False),
+            ("unclaimed_shared_dropbox", "Account Alerts <noreply@dropbox.com>", False),
+            ("exclusive_brand_tld_amex", "American Express <alerts@go.amex>", True),
+            ("exclusive_paypal_match", "PayPal <service@paypal.com>", True),
+        ):
+            with self.subTest(prompt_case=label):
+                m_pr = _msg(
+                    from_hdr,
+                    subject="Notice",
+                    body="General status update.",
+                    auth="mx.mailbox.test; dmarc=pass",
+                )
+                facts_pr = features.sender_facts(m_pr, reg.all_match_names, exact_case_acronyms=reg.exact_case_acronyms)
+                sig_pr = signals.rule_signals(m_pr, brand_domains=reg, authserv="mx.mailbox.test")
+                prompt_txt = classify.build_prompt(
+                    facts_pr, sig_pr["auth"], sig_pr, "General status update.", [], [],
+                    2000, 5.0, brand_domains=reg, lang="en",
+                )
+                has_line = "is on the verified brand-domains list" in prompt_txt
+                self.assertEqual(has_line, expect_verified, msg=f"{label}: verified line mismatch")
+
+        # Blocker 4: all built-in shared_service_domains, shorteners, and custom shared domains rejected by baseline.
+        custom_shared_reg = brand_domains.merge_brand_registries(
+            reg,
+            brand_domains.BrandRegistry((
+                brand_domains.BrandEntry(
+                    name="CustomCloud",
+                    tier="high",
+                    category="cloud_identity",
+                    domains=("customcloud-corp.org",),
+                    shared_service_domains=("customcloud-shared.org",),
+                ),
+            )),
+        )
+        for sh_dom in (
+            "adobesign.com", "amazonaws.com", "docusign.com", "dropbox.com",
+            "google.co.uk", "google.de", "google.nl",
+            "amzn.to", "c.gle", "g.co", "goo.gl",
+            "customcloud-shared.org",
+        ):
+            with self.subTest(baseline_blocked=sh_dom):
+                dom_rel = {"dom": sh_dom, "in_n": 15, "out_n": 2, "in_junk": 0}
+                self.assertIsNone(
+                    baseline.eligible_domain_relation(
+                        dom_rel, auth={"dmarc": "pass"}, from_dom=sh_dom, brand_registry=custom_shared_reg,
+                    )
+                )
+
+        # Blocker 5: custom v2 shared_service_domains NEVER suppress deferred VT or grant same_sender_or_brand.
+        fake_store = SimpleNamespace(db=None, mailbox="reader@mailbox.test", _rows=lambda *a, **k: [])
+        fake_cfg = SimpleNamespace(
+            brands=SimpleNamespace(registry=custom_shared_reg, domains=custom_shared_reg.identity_domain_sets()),
+            trusted_senders=(),
+        )
+        cred, reason = virustotal._evaluate_deferred_malicious(
+            fake_store,
+            fake_cfg,
+            "reader@mailbox.test",
+            "customcloud-shared.org",
+            {"status": "ok", "malicious": 10, "suspicious": 0, "total": 90},
+            from_addr="alerts@customcloud-corp.org",
+            from_domain="customcloud-corp.org",
+            relation=None,
+        )
+        self.assertTrue(cred)
+        self.assertNotEqual(reason, "same_brand")
+        ls_custom = features.summarize_link_roles(
+            [{"href": "https://customcloud-shared.org/doc", "anchor": "Doc"}],
+            from_domain="customcloud-corp.org",
+            ownership_sets=custom_shared_reg,
+        )
+        self.assertEqual(ls_custom["same_sender_or_brand"], 0)
+        # Empty BrandRegistry does NOT fall back to BUILTIN_REGISTRY.
+        ls_empty = features.summarize_link_roles(
+            [{"href": "https://www.paypal.nl/pay", "anchor": "Pay"}],
+            from_domain="paypal.com",
+            ownership_sets=brand_domains.BrandRegistry(()),
+        )
+        self.assertEqual(ls_empty["same_sender_or_brand"], 0)
+
+        # Blocker 6: custom pack cannot demote built-in domains via shortener_domains/shared_service_domains,
+        # nor claim built-in shared domains like google.nl / amazonaws.com as exclusive.
+        evil_custom = brand_domains.BrandRegistry((
+            brand_domains.BrandEntry(
+                name="PayPal",
+                tier="standard",
+                category="other",
+                domains=("paypal-alt.org",),
+                shared_service_domains=("paypal.nl",),
+                shortener_domains=("paypal.com",),
+                builtin=False,
+            ),
+            brand_domains.BrandEntry(
+                name="UnrelatedCustom",
+                tier="standard",
+                category="other",
+                domains=("unrelated-cust.org",),
+                shortener_domains=("paypal.com",),
+                builtin=False,
+            ),
+        ))
+        merged_locked = brand_domains.merge_brand_registries(reg, evil_custom)
+        pp_locked = merged_locked.get("PayPal")
+        assert pp_locked is not None
+        self.assertIn("paypal.com", pp_locked.domains)
+        self.assertIn("paypal.nl", pp_locked.domains)
+        self.assertNotIn("paypal.com", merged_locked.shortener_domains)
+        self.assertIn("paypal", merged_locked.owners("paypal.com", exclusive=True))
+        for forbidden_excl in ("google.nl", "amazonaws.com"):
+            with self.assertRaises(ValueError):
+                detection_packs.validate_brand_pack(
+                    {
+                        "pack_version": 2,
+                        "pack_type": "brands",
+                        "name": "bad_excl",
+                        "description": "test",
+                        "brands": [{
+                            "name": "BadExcl",
+                            "tier": "high",
+                            "category": "cloud_identity",
+                            "match_mode": "case_insensitive",
+                            "domains": [forbidden_excl],
+                        }],
+                    },
+                    source="bad_excl.json",
+                    allow_brand_tlds=False,
+                )
+
+        # Blocker 7: legacy flat tuple brand_domains fails closed to tier="high" (never softens cross-TLD).
+        m_flat = _msg(
+            "Regional <info@custombank.org>",
+            subject="Statement",
+            body="See attached details.",
+            auth="mx.mailbox.test; dkim=pass header.d=custombank.org; dmarc=pass header.from=custombank.org",
+        )
+        sig_flat = signals.rule_signals(m_flat, brand_domains=("custombank.nl",), authserv="mx.mailbox.test")
+        self.assertEqual(sig_flat["floor"], "suspicious")
+        self.assertTrue(sig_flat["hard"])
+        self.assertIn("lookalike_domain", sig_flat["signal_codes"])
+
+        # Blocker 8: custom v2 brand aliases trigger _contradictory_claim and block opaque_click_wrapper softening.
+        alias_reg = brand_domains.merge_brand_registries(
+            reg,
+            brand_domains.BrandRegistry((
+                brand_domains.BrandEntry(
+                    name="Acme Bank",
+                    aliases=("AcmeBankAlias",),
+                    tier="critical",
+                    category="finance",
+                    domains=("acmebank.org",),
+                ),
+            )),
+        )
+        m_alias = _bulk_mail(
+            "https://click.esp-alpha.org/c/9",
+            "https://shop-alpha.org/offer",
+            from_hdr="AcmeBankAlias Support <news@shop-alpha.org>",
+        )
+        sig_alias = signals.rule_signals(m_alias, brand_domains=alias_reg, authserv="mx.mailbox.test")
+        self.assertEqual(sig_alias["floor"], "suspicious")
+        self.assertTrue(sig_alias["hard"])
+        self.assertIn("link_text_mismatch", sig_alias["signal_codes"])
+        self.assertNotIn("opaque_click_wrapper", sig_alias["signal_codes"])
+
 
 @unittest.skipUnless(SOCKET, "requires disposable decision PostgreSQL socket")
 class Wave2BrandCandidatesRlsPgTests(DecisionFixture, unittest.TestCase):
@@ -588,6 +805,8 @@ class Wave2BrandCandidatesRlsPgTests(DecisionFixture, unittest.TestCase):
                     self.assertIn("Approved brand domains", html_c1)
                     self.assertIn("abn-amro-berichten.example", html_c1)
                     self.assertNotIn("/brand-domains/", html_c1)
+                    raw_ts = str(learn_c1["approved_brand_domains"][0]["approved_at"])
+                    self.assertNotIn(raw_ts, html_c1)
 
                     # 4. Backward compatibility: legacy pre-v2 pending key (`brand-candidate:<sha256>`) still verifies/applies.
                     legacy_p = dict(candidate_p, domain="abn-amro-legacy.example")

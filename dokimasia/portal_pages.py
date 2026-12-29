@@ -1257,6 +1257,11 @@ def learning(
     def _fmt_dt(val) -> str:
         if isinstance(val, datetime):
             return dp.stamp(val)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+            try:
+                return dp.stamp(datetime.fromtimestamp(float(val), tz=timezone.utc))
+            except (OverflowError, OSError, ValueError):
+                pass
         if val:
             return escape(str(val))
         return '—'

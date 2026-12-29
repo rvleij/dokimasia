@@ -887,29 +887,34 @@ def learning_overview(conn, labels, *, query: str = '', kind: str = '', offset: 
 
         scope_set = {str(m).strip().lower() for m in scope if m}
         approved_brand_domains: list[dict] = []
-        for r in (_safe_query(
-            cur,
-            'SELECT k, v FROM meta WHERE k LIKE %s ORDER BY k LIMIT 500',
-            ('brand-approved:%',),
-        ) or ()):
-            try:
-                p = json.loads(r['v'])
-                if not isinstance(p, dict) or p.get('source') != 'human_post':
+        if scope_set:
+            for r in (_safe_query(
+                cur,
+                "SELECT k, v FROM meta "
+                "WHERE k LIKE %s AND lower(split_part(k, ':', 2)) = ANY(%s) "
+                "ORDER BY k LIMIT 500",
+                ('brand-approved:%', sorted(scope_set)),
+            ) or ()):
+                try:
+                    parts = str(r['k'] or '').split(':', 2)
+                    key_mb = parts[1].strip().lower() if len(parts) >= 2 else ''
+                    p = json.loads(r['v'])
+                    if not isinstance(p, dict) or p.get('source') != 'human_post':
+                        continue
+                    mb = str(p.get('mailbox') or '').strip().lower()
+                    brand = str(p.get('brand') or '').strip()
+                    dom = str(p.get('domain') or '').strip().lower()
+                    if not mb or mb != key_mb or mb not in scope_set or not brand or not dom:
+                        continue
+                    approved_brand_domains.append({
+                        'mailbox': mb,
+                        'brand': brand,
+                        'domain': dom,
+                        'approved_at': p.get('approved_at'),
+                        'source': 'human_post',
+                    })
+                except (ValueError, TypeError, KeyError):
                     continue
-                mb = str(p.get('mailbox') or '').strip().lower()
-                brand = str(p.get('brand') or '').strip()
-                dom = str(p.get('domain') or '').strip().lower()
-                if not mb or mb not in scope_set or not brand or not dom:
-                    continue
-                approved_brand_domains.append({
-                    'mailbox': mb,
-                    'brand': brand,
-                    'domain': dom,
-                    'approved_at': p.get('approved_at'),
-                    'source': 'human_post',
-                })
-            except (ValueError, TypeError, KeyError):
-                continue
         approved_brand_domains.sort(
             key=lambda row: (float(row.get('approved_at') or 0.0), row['brand'].casefold(), row['domain']),
             reverse=True,

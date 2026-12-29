@@ -1026,29 +1026,49 @@ def _evaluate_deferred_malicious(
         return False, 'below_threshold'
 
     db = getattr(store, 'db', None)
-    # Brand ownership + trusted sister domains (mailbox-scoped; SAVEPOINT-guarded inside active tx)
-    ownership_sets: dict[str, tuple[str, ...]] = {}
+    # Brand ownership + trusted sister domains (mailbox-scoped; SAVEPOINT-guarded inside active tx).
+    # Preserve BrandRegistry so custom v2 shared_service_domains / shortener_domains NEVER grant
+    # same_vt_brand suppression on credible VT detections.
+    brand_reg = None
     try:
         with _savepoint(db, 'sp_vt_brand_sets'):
-            brand_domains = getattr(getattr(cfg, 'brands', None), 'domains', ()) if cfg is not None else ()
-            brand_sets = _brand_candidates.approved_sets(store, brand_domains)
-            if isinstance(brand_sets, dict):
-                ownership_sets.update(brand_sets)
+            base_brands = getattr(getattr(cfg, 'brands', None), 'registry', None)
+            if base_brands is None:
+                base_brands = getattr(getattr(cfg, 'brands', None), 'domains', ()) if cfg is not None else ()
+            brand_reg = _brand_candidates.approved_registry(store, base_brands)
     except Exception:
-        pass
-    try:
-        if hasattr(store, 'trusted_sister_domains'):
-            with _savepoint(db, 'sp_vt_sister_domains'):
-                for idx, pair in enumerate(store.trusted_sister_domains() or ()):
-                    if isinstance(pair, (list, tuple)) and len(pair) == 2 and pair[0] and pair[1]:
-                        ownership_sets[f'__sister_{idx}'] = (
-                            str(pair[0]).strip().lower(),
-                            str(pair[1]).strip().lower(),
-                        )
-    except Exception:
-        pass
-    if from_domain and _signals.same_vt_brand(from_domain, host, ownership_sets):
+        brand_reg = None
+    if from_domain and _signals.same_vt_brand(from_domain, host, brand_reg):
         return False, 'same_brand'
+
+    try:
+        if from_domain and hasattr(store, 'trusted_sister_domains'):
+            from . import features as _features
+            from .brand_domains import BUILTIN_REGISTRY as _BUILTIN_BRANDS
+            from_reg = _features.registrable_domain(from_domain)
+            host_reg = _features.registrable_domain(host)
+            shared_or_short = (
+                not from_reg
+                or not host_reg
+                or _features.is_multi_tenant_host(from_domain)
+                or _features.is_multi_tenant_host(host)
+                or _features.is_shared_mailbox_domain(from_domain, brand_registry=brand_reg)
+                or _features.is_shared_mailbox_domain(host, brand_registry=brand_reg)
+                or _BUILTIN_BRANDS.is_shared_service_domain(from_domain)
+                or _BUILTIN_BRANDS.is_shared_service_domain(host)
+                or _BUILTIN_BRANDS.is_shortener_domain(from_domain)
+                or _BUILTIN_BRANDS.is_shortener_domain(host)
+            )
+            if not shared_or_short:
+                with _savepoint(db, 'sp_vt_sister_domains'):
+                    for pair in store.trusted_sister_domains() or ():
+                        if isinstance(pair, (list, tuple)) and len(pair) == 2 and pair[0] and pair[1]:
+                            p0 = _features.registrable_domain(str(pair[0]).strip().lower())
+                            p1 = _features.registrable_domain(str(pair[1]).strip().lower())
+                            if {from_reg, host_reg} == {p0, p1}:
+                                return False, 'same_brand'
+    except Exception:
+        pass
 
     # Human-trusted correspondent check (scoped to this mailbox)
     rel = relation if isinstance(relation, dict) else {}

@@ -63,10 +63,13 @@ def eligible(msg, *, sets, authserv, vt, history_hits, relation, mailbox, requir
 
 def _load_mailbox_approvals(store) -> dict[str, list[str]]:
     approvals: dict[str, list[str]] = {}
-    for row in store._rows('SELECT v FROM meta WHERE k LIKE ?', (APPROVED + store.mailbox + ':%',)):
+    mb_norm = str(getattr(store, 'mailbox', '') or '').strip().lower()
+    if not mb_norm:
+        return approvals
+    for row in store._rows('SELECT v FROM meta WHERE k LIKE ?', (APPROVED + mb_norm + ':%',)):
         try:
             p = json.loads(row['v'])
-            if p['mailbox'] == store.mailbox and p.get('source') == 'human_post':
+            if str(p['mailbox']).strip().lower() == mb_norm and p.get('source') == 'human_post':
                 brand = str(p['brand']).strip()
                 dom = str(p['domain']).strip().lower()
                 if brand and dom:
@@ -198,9 +201,18 @@ def apply(conn, token, action, *, now=None, secret=None):
             if not cur.fetchone():
                 return 'already_used'
             if action == 'approve':
-                value = {k: p[k] for k in ('mailbox', 'brand', 'domain')}
-                value.update(source='human_post', approved_at=now, candidate=p['key'])
-                key = APPROVED + p['mailbox'] + ':' + p['brand'] + ':' + p['domain']
+                mb = str(p['mailbox']).strip().lower()
+                brand = str(p['brand']).strip()
+                dom = str(p['domain']).strip().lower()
+                value = {
+                    'mailbox': mb,
+                    'brand': brand,
+                    'domain': dom,
+                    'source': 'human_post',
+                    'approved_at': now,
+                    'candidate': p['key'],
+                }
+                key = APPROVED + mb + ':' + brand + ':' + dom
                 cur.execute('INSERT INTO meta(k,v) VALUES(%s,%s) ON CONFLICT(k) DO NOTHING',
                             (key, json.dumps(value)))
             return 'approved' if action == 'approve' else 'rejected'

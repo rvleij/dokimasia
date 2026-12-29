@@ -143,6 +143,12 @@ class BrandRegistry:
         def _entry_sort_key(e: BrandEntry) -> tuple[int, str]:
             return (-BRAND_TIER_PRIORITY.get(e.tier, 1), e.name_cf)
 
+        builtin_identity_doms: set[str] = set()
+        for entry in self.entries:
+            if entry.builtin:
+                builtin_identity_doms.update(entry.domains)
+                builtin_identity_doms.update(entry.shared_service_domains)
+
         for entry in self.entries:
             by_cf[entry.name_cf] = entry
             for dom in entry.domains:
@@ -155,7 +161,8 @@ class BrandRegistry:
                 id_map.setdefault(dom, []).append(entry)
                 prot.add(dom)
             for dom in entry.shortener_domains:
-                shorteners.add(dom)
+                if entry.builtin or dom not in builtin_identity_doms:
+                    shorteners.add(dom)
             if entry.builtin:
                 for tld in entry.brand_tlds:
                     if tld in VERIFIED_BRAND_TLDS:
@@ -241,7 +248,7 @@ class BrandRegistry:
     def tier_for_domain(self, domain: str) -> str:
         owners = self.entries_for_domain(domain)
         if not owners:
-            return "standard"
+            return "high"
         return owners[0].tier
 
     def is_shared_service_domain(self, host: str) -> bool:
@@ -404,11 +411,22 @@ def _merge_two_entries(base: BrandEntry, incoming: BrandEntry) -> BrandEntry:
             aliases.append(a)
 
     shared_known, shortener_known, _ = _exclusive_host_exclusions()
-    shorteners = set(base.shortener_domains) | set(incoming.shortener_domains)
-    shared = (set(base.shared_service_domains) | set(incoming.shared_service_domains)) - shorteners
-    doms = (set(base.domains) | set(incoming.domains)) - shorteners - shared
+    builtin_doms = (set(base.domains) if base.builtin else set()) | (
+        set(incoming.domains) if incoming.builtin else set()
+    )
+    builtin_shared = (set(base.shared_service_domains) if base.builtin else set()) | (
+        set(incoming.shared_service_domains) if incoming.builtin else set()
+    )
+    # Non-builtin entries must never strip or demote built-in exclusive or shared identity domains.
+    raw_shorteners = set(base.shortener_domains) | set(incoming.shortener_domains)
+    shorteners = raw_shorteners - builtin_doms - builtin_shared
+    raw_shared = (set(base.shared_service_domains) | set(incoming.shared_service_domains)) - shorteners
+    shared = (raw_shared - builtin_doms) | builtin_shared
+    doms = ((set(base.domains) | set(incoming.domains)) - shorteners - shared) | builtin_doms
     # Never let a custom or v1 entry promote a known shared/shortener domain into exclusive domains.
     for d in list(doms):
+        if d in builtin_doms:
+            continue
         if d in shortener_known:
             doms.discard(d)
             shorteners.add(d)
