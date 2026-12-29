@@ -611,11 +611,32 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
     vt_mode = "dry_run" if dry_run else ("enabled" if (vt_api_key_set or vt) else "disabled")
     candidates = brand_candidates.eligible(msg, vt=vt, **gate_args)
     link_hosts_local = list(dict.fromkeys(h for h in (features.safe_url_hostname(l["href"]) for l in all_links) if h))
+    public_intel_enabled = True
+    try:
+        from . import instance as _instance
+        if _instance.has_explicit_instance():
+            public_intel_enabled = bool(_instance.current_instance().features.public_intel_feeds)
+    except Exception:
+        public_intel_enabled = True
     with telemetry.span("public_intel") as step:
-        pub_intel = public_intel.check_local(
-            store, domain, link_hosts_local + list(qr_hosts) + att_link_hosts_all + ocr_link_hosts,
-        )
-        step.finish("ok", matched=bool(pub_intel.get("disposable_sender") or pub_intel.get("openphish_hosts")))
+        if not public_intel_enabled:
+            pub_intel = {
+                "disposable_sender": False,
+                "disposable_domain": "",
+                "openphish_hosts": [],
+                "stale_feeds": [],
+                "unavailable": False,
+                "disabled": True,
+            }
+            step.finish("skipped", matched=False)
+        else:
+            pub_intel = public_intel.check_local(
+                store, domain, link_hosts_local + list(qr_hosts) + att_link_hosts_all + ocr_link_hosts,
+            )
+            step.finish(
+                "ok",
+                matched=bool(pub_intel.get("disposable_sender") or pub_intel.get("openphish_hosts")),
+            )
     from . import tone as tone_mod
     from . import conversation as conv_mod
     from . import campaign_metadata as campaign_mod
@@ -824,8 +845,15 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                              hard=bool(candidate["hard"]))
             return candidate
 
+    tactic_enabled = True
+    try:
+        from . import instance as _instance
+        if _instance.has_explicit_instance():
+            tactic_enabled = bool(_instance.current_instance().features.tactic_memory)
+    except Exception:
+        tactic_enabled = True
     tactic_matches: list[dict] = []
-    if isinstance(store, Store):
+    if tactic_enabled and isinstance(store, Store):
         from . import tactic_memory
         if tactic_memory.should_lookup(facts=facts, signals=sig, personal_score=personal_score,
                                        own_domain=own_domain(cfg), thread_pivot=thread_pivot,

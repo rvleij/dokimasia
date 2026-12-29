@@ -1384,6 +1384,90 @@ def detect_display_script_obfuscation(display_name: str) -> dict:
     }
 
 
+_SHORT_ACRONYM_CONTEXT_CUES: frozenset[str] = frozenset({
+    "bank", "banking", "card", "cards", "creditcard", "kreditkarte",
+    "klantenservice", "kundenservice", "service", "support", "helpdesk",
+    "security", "beveiliging", "sicherheit", "verify", "verificatie", "verifizierung",
+    "account", "konto", "login", "inloggen", "anmelden", "portal", "online",
+    "pakket", "paket", "parcel", "delivery", "bezorging", "lieferung", "shipment", "zending", "sendung",
+    "overheid", "studiefinanciering", "reizen", "reisen", "travel",
+    "pay", "payment", "betaling", "zahlung", "billing", "factuur", "rechnung", "invoice",
+    "alert", "melding", "warnung", "update", "confirm", "bevestiging", "bestatigung",
+    "ecommerce", "express", "group", "direct", "diba", "nl", "de",
+})
+
+_RAW_TOKEN_WITH_SPAN_RE = re.compile(r"[^\W_]+", re.UNICODE)
+
+
+def _raw_tokens_for_brand_match(text: str) -> list[tuple[str, str, bool, bool, str]]:
+    """Return `(folded_word, raw_token, had_zero_width, had_homoglyph, trailing_chars)` tuples."""
+    raw_in = str(text or "")
+    # Track zero-width characters inside raw spans by matching over the original string first.
+    zw_stripped_segments: list[tuple[str, str, bool, bool, str]] = []
+    # Match word-like spans allowing internal zero-width/soft-hyphen chars so `I\u200bNG` stays one token.
+    span_re = re.compile(r"(?:[^\W_]|[\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff\u00ad])+", re.UNICODE)
+    for m in span_re.finditer(raw_in):
+        seg = m.group(0)
+        had_zw = bool(_ZERO_WIDTH_RE.search(seg) or "\u00ad" in seg)
+        clean = _ZERO_WIDTH_RE.sub("", seg).replace("\u00ad", "")
+        if not clean:
+            continue
+        nfkc = unicodedata.normalize("NFKC", clean)
+        translated = nfkc.translate(_HOMOGLYPH_FOLD_MAP)
+        had_homoglyph = translated != nfkc
+        folded_text = unicodedata.normalize("NFKD", translated.casefold())
+        trailing = raw_in[m.end():m.end() + 4]
+        for w in _WORD_RE.findall(folded_text):
+            zw_stripped_segments.append((w, nfkc, had_zw, had_homoglyph, trailing))
+    return zw_stripped_segments
+
+
+def _is_short_alpha_acronym_brand(brand: str, want_words: list[str]) -> bool:
+    raw = str(brand or "").strip()
+    return bool(
+        len(want_words) == 1
+        and 1 <= len(want_words[0]) <= 3
+        and raw.isalpha()
+        and raw.isupper()
+    )
+
+
+def _acronym_occurrence_matches(
+    tokens: list[tuple[str, str, bool, bool, str]],
+    idx: int,
+    *,
+    brand_raw: str,
+) -> bool:
+    """Validate one matched short all-caps acronym occurrence against raw casing & local context."""
+    folded_w, raw_tok, had_zw, had_homoglyph, trailing = tokens[idx]
+    # 1. Script/zero-width obfuscation always counts as an adversarial brand match.
+    if had_zw or had_homoglyph:
+        return True
+    alpha_chars = [ch for ch in raw_tok if ch.isalpha()]
+    if not alpha_chars:
+        return False
+    # 2. Exact all-caps (e.g. "ING", "ING.", "ICS-card verify", "DUO", "TUI") always matches.
+    if all(ch.isupper() for ch in alpha_chars):
+        return True
+    # 3. Mixed/sponge-case obfuscation (uppercase letter after first char, e.g. "iNg", "iNg Bank").
+    if any(ch.isupper() for ch in alpha_chars[1:]):
+        return True
+    # 4. Dutch/German title-case or lowercase engineering honorific "Ing." followed by a name
+    #    (e.g. "Ing. Jan de Vries", even when the subject contains "Factuur"): never ING Bank.
+    if folded_w == "ing" and trailing.startswith(".") and brand_raw.upper() == "ING":
+        return False
+    # 5. Title-case / lowercase acronym (e.g. "Ing Bank", "ics-card verify", "dhl pakket")
+    #    matches only when paired with a nearby brand/service/security cue within +/-2 tokens.
+    lo = max(0, idx - 2)
+    hi = min(len(tokens), idx + 3)
+    for j in range(lo, hi):
+        if j == idx:
+            continue
+        if tokens[j][0] in _SHORT_ACRONYM_CONTEXT_CUES:
+            return True
+    return False
+
+
 def mentions_brand(text: str, brand_names: tuple[str, ...]) -> bool:
     """True when `text` names a brand as WHOLE words — never as a substring.
 
@@ -1391,20 +1475,25 @@ def mentions_brand(text: str, brand_names: tuple[str, ...]) -> bool:
     impersonation (measured 2026-11-05: `Ingrid <i@example.nl>` produced "displaynaam noemt een
     merk"), which floors innocent mail to `review` — a coloured flag plus an alert per message.
     Brand names are matched as token *sequences*, so multi-word brands keep working:
-    'ABN AMRO' still hits 'ABN AMRO Bank' and 'ABN-AMRO'. Trade-off: a run-together spelling
-    ('PayPalInc') no longer matches; a phisher writes a recognisable brand name, not a concatenation.
+    'ABN AMRO' still hits 'ABN AMRO Bank' and 'ABN-AMRO'. For short (<=3 char) all-caps
+    alphabetic acronyms (e.g. ING, DUO, ICS, TUI), raw-case precision distinguishes title-case
+    honorifics and common words ('Ing. Jan de Vries', 'Duo Piano', 'Tui Bird') from uppercase,
+    obfuscated, or brand-cued mentions ('ING.', 'iNg Bank', 'ICS-card verify').
     """
-    hay = _words(text)
-    if not hay:
+    tokens = _raw_tokens_for_brand_match(text)
+    if not tokens:
         return False
+    hay = [t[0] for t in tokens]
     for brand in brand_names:
         want = _words(brand)
         n = len(want)
         if not n or n > len(hay):
             continue
+        short_acronym = _is_short_alpha_acronym_brand(brand, want)
         for i in range(len(hay) - n + 1):
             if hay[i:i + n] == want:
-                return True
+                if not short_acronym or _acronym_occurrence_matches(tokens, i, brand_raw=str(brand)):
+                    return True
     return False
 
 

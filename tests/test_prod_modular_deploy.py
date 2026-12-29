@@ -102,8 +102,26 @@ class ConfigBrandPackInheritanceTests(unittest.TestCase):
             clear=False,
         ):
             cfg = cfgmod.load_config(mb)
-        self.assertEqual(list(cfg.brands.domains.keys()), ["ING"])
-        self.assertNotIn("CustomCorp", cfg.brands.domains)
+        # Wave 1 additive default: inline mailbox brands extend instance packs + custom_file.
+        self.assertIn("ING", cfg.brands.domains)
+        self.assertIn("CustomCorp", cfg.brands.domains)
+        self.assertIn("Microsoft", cfg.brands.domains)
+
+        # Explicit opt-out replaces instance packs with mailbox-local brands only.
+        mb.write_text(
+            '[imap]\nhost = "imap.example.test"\nmailbox = "alpha@example.test"\n'
+            'password_env = "TEST_IMAP_PW"\n'
+            '[brands]\nreplace_instance_packs = true\nnames = ["ING"]\ndomains = ["ing.nl"]\n',
+            encoding="utf-8",
+        )
+        with patch.dict(
+            os.environ,
+            {instmod.INSTANCE_CONFIG_ENV: str(self.inst), "TEST_IMAP_PW": "pw"},
+            clear=False,
+        ):
+            cfg_rep = cfgmod.load_config(mb)
+        self.assertEqual(list(cfg_rep.brands.domains.keys()), ["ING"])
+        self.assertNotIn("CustomCorp", cfg_rep.brands.domains)
 
     def test_status_discovers_mailboxes_from_instance_config(self):
         with patch.dict(os.environ, {instmod.INSTANCE_CONFIG_ENV: str(self.inst)}, clear=False):

@@ -12,7 +12,7 @@ from dokimasia import brand_candidates as C, brand_domains as D, classify, featu
 from dokimasia.config import BrandsCfg, load_config
 from tests._fake_store import Store
 
-SETS = {'DHL': D.VERIFIED['DHL'], 'ABN AMRO': ('abnamro.nl',), 'PostNL': ('postnl.nl',), 'DPD': ('dpd.nl', 'dpd.com')}
+SETS = {'DHL': D.VERIFIED['DHL'], 'ABN AMRO': ('abnamro.nl',), 'PostNL': ('postnl.nl',), 'DPD': D.VERIFIED['DPD']}
 CAND = 'abn-amro-berichten.net'
 MAILBOX = 'test@example.org'
 

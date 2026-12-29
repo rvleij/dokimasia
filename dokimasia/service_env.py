@@ -489,8 +489,7 @@ def custom_pack_mounts(config: Path, *, validate_schemas: bool = True) -> dict[s
         mb_mounts: list[tuple[Path, str]] = []
         mb_seen: dict[str, Path] = {}
         brands_raw = mb_raw.get("brands") or {}
-        has_inline_brands = bool(brands_raw.get("names") or brands_raw.get("domains"))
-        if not has_inline_brands and inst.brands.custom_file:
+        if brand_domains.mailbox_inherits_instance_brands(brands_raw) and inst.brands.custom_file:
             _add(mb_mounts, mb_seen, inst.brands.custom_file, "brands", inst.brands.packs)
         # Share exact inheritance semantics with config.effective_detection_packs() without
         # importing dokimasia.config into health/status component import closures.

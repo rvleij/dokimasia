@@ -2,7 +2,7 @@
 
 Legacy flat configs are migrated by known ownership (not list index: ONVZ has
 2 domains). Unknown custom brands require the new name -> domain-list table.
-DNS/ownership evidence for DHL is recorded in docs/brand-domains.md.
+Custom brand pack setup is documented in docs/getting-started.md.
 """
 from __future__ import annotations
 from collections.abc import Mapping
@@ -16,6 +16,42 @@ BRAND_PACKS_DIR = pathlib.Path(__file__).with_name("brands")
 _PACK_NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 
 
+def mailbox_inherits_instance_brands(brands_raw: object) -> bool:
+    """True unless a mailbox `[brands]` table explicitly opts out via `replace_instance_packs = true`."""
+    if not isinstance(brands_raw, Mapping):
+        return True
+    replace_flag = brands_raw.get("replace_instance_packs", False)
+    if not isinstance(replace_flag, bool):
+        raise ValueError("[brands].replace_instance_packs must be true or false")
+    return not replace_flag
+
+
+def merge_brand_sets(
+    *mappings: Mapping[str, tuple[str, ...] | list[str]],
+) -> dict[str, tuple[str, ...]]:
+    """Merge brand->domains mappings case-insensitively, preserving the first canonical brand casing."""
+    canonical_name: dict[str, str] = {}
+    merged: dict[str, list[str]] = {}
+    for mapping in mappings:
+        if not isinstance(mapping, Mapping):
+            continue
+        for raw_brand, doms in mapping.items():
+            brand = str(raw_brand).strip()
+            if not brand:
+                continue
+            cf = brand.casefold()
+            canon = canonical_name.setdefault(cf, brand)
+            bucket = merged.setdefault(canon, [])
+            for d in doms:
+                clean = str(d).strip().lower()
+                if clean:
+                    bucket.append(clean)
+    return {
+        brand: tuple(dict.fromkeys(doms))
+        for brand, doms in merged.items()
+    }
+
+
 def load_brand_packs(
     packs: tuple[str, ...] = ("global",),
     *,
@@ -26,10 +62,11 @@ def load_brand_packs(
 
     Custom files may be JSON (`{"Brand": ["example.com"]}`) or TOML
     (`[brands]\n"Brand" = ["example.com"]` or top-level `"Brand" = [...]`).
+    Brand keys differing only in letter case merge under the first canonical name.
     """
     if isinstance(packs, (str, bytes)):
         raise ValueError("packs must be an iterable of pack names, not a string")
-    merged: dict[str, list[str]] = {}
+    tables: list[dict[str, list[str]]] = []
     root = pathlib.Path(packs_dir).resolve()
     for pack in packs:
         key = str(pack).strip().lower()
@@ -43,10 +80,12 @@ def load_brand_packs(
         data = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(data, Mapping):
             raise ValueError(f"brand pack {pack!r} must be a JSON object")
+        pack_table: dict[str, list[str]] = {}
         for brand, doms in data.items():
             if not isinstance(doms, list) or not all(isinstance(d, str) for d in doms):
                 raise ValueError(f"brand pack {pack!r} entry {brand!r} must be a list of strings")
-            merged.setdefault(str(brand), []).extend(doms)
+            pack_table.setdefault(str(brand), []).extend(doms)
+        tables.append(pack_table)
     if custom_file:
         cpath = pathlib.Path(custom_file).expanduser()
         if cpath.suffix.lower() == ".toml":
@@ -56,19 +95,18 @@ def load_brand_packs(
             table = json.loads(cpath.read_text(encoding="utf-8"))
         if not isinstance(table, Mapping):
             raise ValueError("custom brand file must contain a mapping of brand -> domains")
+        custom_table: dict[str, list[str]] = {}
         for brand, doms in table.items():
             if not isinstance(doms, list) or not all(isinstance(d, str) for d in doms):
                 raise ValueError(f"custom brand entry {brand!r} must be a list of strings")
-            merged.setdefault(str(brand), []).extend(doms)
-    return {
-        brand: tuple(dict.fromkeys(d.strip().lower() for d in doms if d.strip()))
-        for brand, doms in merged.items()
-    }
+            custom_table.setdefault(str(brand), []).extend(doms)
+        tables.append(custom_table)
+    return merge_brand_sets(*tables)
 
 
 VERIFIED = {
-    'ABN AMRO': ('abnamro.nl',), 'ING': ('ing.nl', 'ing.com'),
-    'Rabobank': ('rabobank.nl',), 'Kendrion': ('kendrion.com',),
+    'ABN AMRO': ('abnamro.nl',), 'ING': ('ing.nl', 'ing.com', 'ing.de', 'ing-diba.de'),
+    'Rabobank': ('rabobank.nl',),
     'Microsoft': ('microsoft.com', '.microsoft'), 'Apple': ('apple.com', '.apple'),
     'Amazon': ('amazon.com', 'amazon.nl', 'amazon.de', 'amazon.co.uk', 'amazon.fr', 'amazon.eu', '.amazon'),
     'DEGIRO': ('degiro.nl', 'degiro.com', 'degiro.de', 'degiro.eu'),
@@ -76,8 +114,8 @@ VERIFIED = {
     'MijnOverheid': ('overheid.nl', 'mijnoverheid.nl'),
     'CJIB': ('cjib.nl',),
     'ICS': ('icscards.nl',),
-    'PostNL': ('postnl.nl',), 'DPD': ('dpd.com', 'dpd.nl'),
-    'DHL': ('dhl.com', 'dhl.de', 'dhl.nl', 'dhlparcel.nl', 'dhlecommerce.nl'),
+    'PostNL': ('postnl.nl',), 'DPD': ('dpd.com', 'dpd.nl', 'dpd.de'),
+    'DHL': ('dhl.com', 'dhl.de', 'dhl.nl', 'dhlparcel.nl', 'dhlecommerce.nl', 'dhlpaket.de'),
     'PayPal': ('paypal.com',), 'ONVZ': ('onvz.nl', 'onvzzorg.nl'),
     'American Express': ('americanexpress.com', 'amex.com', '.amex'),
     'Google': ('google.com', 'c.gle', 'g.co', 'goo.gl', '.google'),

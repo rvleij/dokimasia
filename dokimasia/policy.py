@@ -68,12 +68,9 @@ def is_high_confidence_hard(signals: dict | None) -> bool:
     # Structured fallbacks for callers that omit `signal_codes`.
     pub = signals.get("public_intel")
     if isinstance(pub, dict):
-        for entry in pub.get("openphish_hosts") or ():
-            if isinstance(entry, dict):
-                if entry.get("host") and not entry.get("multi_tenant"):
-                    return True
-            elif isinstance(entry, str) and entry.strip():
-                return True
+        from . import public_intel as _public_intel
+        if _public_intel.classify_public_intel(pub)["high_confidence_hard"]:
+            return True
     if signals.get("attachment_active_content"):
         return True
     hc = signals.get("hidden_content")

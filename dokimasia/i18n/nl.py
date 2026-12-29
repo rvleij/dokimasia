@@ -1624,6 +1624,10 @@ STRINGS = {
     "portal.stats.col.updated": "Laatst bijgewerkt",
     "portal.stats.feed_ok": "Actief",
     "portal.stats.feed_err": "Fout",
+    "portal.stats.feed_degraded": "Verstoord (cache)",
+    "portal.stats.feed_expired": "Verlopen",
+    "portal.stats.feed_never_synced": "Nog niet gesynchroniseerd",
+    "portal.stats.feed_disabled": "Uitgeschakeld",
     "portal.stats.feeds_empty": "Geen feedstatus geregistreerd.",
 
     # Portal Phase 3 Onderzocht & Geverifieerde IBAN-bonnetjes

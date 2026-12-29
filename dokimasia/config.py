@@ -486,13 +486,21 @@ def load_config(path: str | pathlib.Path) -> Config:
     if mode not in MODES:
         raise ValueError(f"[actions].mode must be one of {MODES}, got {mode!r}")
     brands_raw = data.get("brands") or {}
+    if not isinstance(brands_raw, dict):
+        raise ValueError("[brands] must be a table")
+    from .brand_domains import (
+        domain_sets as _brand_domain_sets,
+        load_brand_packs,
+        mailbox_inherits_instance_brands,
+        merge_brand_sets,
+    )
+    inherits_instance_brands = mailbox_inherits_instance_brands(brands_raw)
     brand_names = tuple(brands_raw.get("names", ()))
     brand_domains = brands_raw.get("domains", ())
-    if not brand_names and not brand_domains:
+    if inherits_instance_brands:
         from . import instance as _instance
         if _instance.has_explicit_instance():
             inst = _instance.current_instance()
-            from .brand_domains import load_brand_packs
             custom = str(inst.resolve_config_path(inst.brands.custom_file)) if inst.brands.custom_file else ""
             try:
                 pack_sets = load_brand_packs(inst.brands.packs, custom_file=custom)
@@ -504,8 +512,13 @@ def load_config(path: str | pathlib.Path) -> Config:
                         'custom_file = "/config/custom/brands-custom.toml") or mount them read-only in Compose'
                     ) from exc
                 raise
-            brand_names = tuple(pack_sets.keys())
-            brand_domains = pack_sets
+            if brand_names or brand_domains:
+                inline_sets = _brand_domain_sets(brand_names, brand_domains)
+                merged_sets = merge_brand_sets(pack_sets, inline_sets)
+            else:
+                merged_sets = pack_sets
+            brand_names = tuple(merged_sets.keys())
+            brand_domains = merged_sets
     folders_raw = data.get("folders")
     return Config(
         imap=imap,

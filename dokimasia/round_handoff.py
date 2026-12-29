@@ -695,14 +695,26 @@ def build_independent_model_view(
     if clean_cd:
         dossier["composite_drift"] = clean_cd
 
-    if isinstance(pub_intel, dict) and (
-        pub_intel.get("matched") or pub_intel.get("disposable_sender") or pub_intel.get("openphish_hosts")
-    ):
-        dossier["public_intel"] = {
-            "matched": bool(pub_intel.get("matched")),
-            "disposable_sender": bool(pub_intel.get("disposable_sender")),
-            "openphish_hosts": _clean_domain_list(pub_intel.get("openphish_hosts"), limit=5),
-        }
+    if isinstance(pub_intel, dict):
+        from . import public_intel as _public_intel
+        pi_cls = _public_intel.classify_public_intel(pub_intel)
+        if pi_cls["has_any_hit"]:
+            sanitized_hosts = _public_intel.sanitize_openphish_entries(
+                pub_intel.get("openphish_hosts"), limit=5,
+            )
+            dossier_pi: dict[str, Any] = {
+                "matched": bool(pub_intel.get("matched") or pi_cls["has_any_hit"]),
+                "disposable_sender": bool(pi_cls["soft_disposable"]),
+                "openphish_hosts": sanitized_hosts,
+                "classification_version": pi_cls["version"],
+                "hard_block": bool(pi_cls["hard_block"]),
+                "unclassified_legacy": bool(pi_cls["unclassified_legacy"]),
+            }
+            if pi_cls["disposable_domain"]:
+                dossier_pi["disposable_domain"] = pi_cls["disposable_domain"]
+            if pi_cls["stale_feeds"]:
+                dossier_pi["stale_feeds"] = pi_cls["stale_feeds"]
+            dossier["public_intel"] = dossier_pi
     if rdap_young:
         dossier["rdap_young"] = True
     posture_in = pre.get("sender_domain_posture") if isinstance(pre.get("sender_domain_posture"), dict) else sig.get("sender_domain_posture")

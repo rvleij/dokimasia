@@ -419,6 +419,82 @@ def _quiet_relation(row, output, prev_rc, rc, now):
     return quiet
 
 
+def finish_public_intel_sync(row, output, rc, now, *, notifier=None) -> list[dict]:
+    """Emit deduplicated operator warnings/recovery for degraded threat feeds (non-fatal, independent of operator_integrity)."""
+    events: list[dict] = []
+    try:
+        payload = json.loads(output) if output and output.strip() else {}
+    except ValueError:
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    if payload.get('status') == 'disabled':
+        row.pop('degraded_feeds', None)
+        return events
+
+    health = payload.get('feed_health')
+    if not isinstance(health, dict) or not health:
+        # Fallback when script exited before building feed_health (e.g. connect failure).
+        feeds_part = payload.get('feeds') if isinstance(payload.get('feeds'), dict) else {}
+        if rc != 0 and not feeds_part:
+            health = {'public_intel_sync': {'state': 'expired', 'usable': False, 'status': 'failed'}}
+        else:
+            health = {}
+
+    prev_degraded = row.get('degraded_feeds')
+    if not isinstance(prev_degraded, dict):
+        prev_degraded = {}
+    next_degraded = dict(prev_degraded)
+    try:
+        tz = _ops_tz()
+    except RuntimeError:
+        tz = dt.timezone.utc
+    day = dt.datetime.fromtimestamp(now, tz).date().isoformat()
+    degraded_states = frozenset({'expired', 'never_synced'})
+
+    for feed, info in sorted(health.items()):
+        if not isinstance(info, dict):
+            continue
+        state = str(info.get('state') or '').strip().lower()
+        was = prev_degraded.get(feed)
+        if state in degraded_states:
+            last_sent = float((was or {}).get('notified_at') or 0.0)
+            if not was or (now - last_sent) >= 86400:
+                text = (
+                    f"⚠️ Dokimasia threat feed `{feed}` is {state} "
+                    "(local snapshot unusable; mail processing continues fail-open)."
+                )
+                txn = f'public-intel-degraded:{feed}:{day}'
+                events.append({'kind': 'degraded', 'feed': feed, 'state': state, 'txn_key': txn, 'text': text})
+                next_degraded[feed] = {'state': state, 'notified_at': now}
+        elif state == 'fresh' and was:
+            text = f"✅ Dokimasia threat feed `{feed}` recovered and is active again."
+            txn = f'public-intel-recovered:{feed}:{day}'
+            events.append({'kind': 'recovered', 'feed': feed, 'state': state, 'txn_key': txn, 'text': text})
+            next_degraded.pop(feed, None)
+
+    if next_degraded:
+        row['degraded_feeds'] = next_degraded
+    else:
+        row.pop('degraded_feeds', None)
+
+    if events:
+        from . import notify
+        try:
+            recipient = _digest_recipient()
+        except RuntimeError:
+            recipient = 'operator'
+        for ev in events:
+            try:
+                if notifier is not None:
+                    notifier.send(recipient, ev['text'], txn_key=ev['txn_key'])
+                elif notify.backend_name(recipient=recipient) != 'none':
+                    notify.get_notifier(recipient=recipient).send(recipient, ev['text'], txn_key=ev['txn_key'])
+            except Exception as exc:
+                print(json.dumps({'job': 'public-intel-sync', 'notify_error': type(exc).__name__}), flush=True)
+    return events
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument('--healthcheck', action='store_true')
@@ -489,6 +565,11 @@ def main(argv=None):
                 except Exception as exc:
                     rc = 1
                     print(json.dumps({'job':name,'failure':type(exc).__name__}), flush=True)
+            if name == 'public-intel-sync':
+                try:
+                    finish_public_intel_sync(row, output, rc, now)
+                except Exception as exc:
+                    print(json.dumps({'job': name, 'degrade_check_error': type(exc).__name__}), flush=True)
             quiet = _quiet_idle_output(name, output, prev_rc, rc)
             if name == 'baseline-relation':
                 quiet = _quiet_relation(row, output, prev_rc, rc, now)

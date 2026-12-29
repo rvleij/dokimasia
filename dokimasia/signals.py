@@ -39,27 +39,47 @@ def credible_vt_count(malicious, total):
             and 100 * malicious >= VT_MIN_PERCENT * total)
 
 
-def brand_owners(host, sets):
+def brand_owners(host, sets, *, include_verified: bool = False):
     """Match ownership by DNS boundary, not by name or lookalike.
 
-    Only the verified registry can assert an entire TLD. The full PSL rejects
-    entries collapsed to a shared suffix by the legacy loader.
+    Only the verified registry can assert an entire TLD. When active brand `sets`
+    are provided, positive ownership is strictly scoped to those active brands
+    (plus their verified ICANN `.brand` TLDs) so unconfigured regional packs never
+    leak across mailboxes; empty `sets` falls back to `VERIFIED` for zero-config
+    callers. Pass `include_verified=True` only for safety vetoes (e.g. refusing
+    to downgrade a spoofed foreign-brand link anchor).
     """
     host = ascii_host(host)
     if host is None:
         return set()
     tenant = tenant_domain(host)
-    return {brand.casefold()
-            for source in (VERIFIED, sets)
-            for brand, domains in source.items()
-            if any((source is VERIFIED and d.startswith('.') and host.endswith(d)) or
-                   (tenant is not None and not d.startswith('.') and tenant_domain(d) == tenant)
-                   for d in domains)}
+    if include_verified:
+        sources = (VERIFIED, sets) if sets else (VERIFIED,)
+    else:
+        sources = (sets,) if sets else (VERIFIED,)
+    verified_tlds_by_brand = {
+        brand.casefold(): tuple(d.lower() for d in doms if isinstance(d, str) and d.startswith("."))
+        for brand, doms in VERIFIED.items()
+    }
+    owners: set[str] = set()
+    for source in sources:
+        for brand, domains in source.items():
+            b_cf = brand.casefold()
+            v_tlds = verified_tlds_by_brand.get(b_cf, ())
+            if any(host.endswith(tld) for tld in v_tlds):
+                owners.add(b_cf)
+                continue
+            if tenant is not None and any(
+                isinstance(d, str) and not d.startswith(".") and tenant_domain(d) == tenant
+                for d in domains
+            ):
+                owners.add(b_cf)
+    return owners
 
 
 def same_vt_brand(sender, host, sets):
-    sender_owners = brand_owners(sender, sets)
-    return len(sender_owners) == 1 and sender_owners == brand_owners(host, sets)
+    sender_owners = brand_owners(sender, sets, include_verified=True)
+    return len(sender_owners) == 1 and sender_owners == brand_owners(host, sets, include_verified=True)
 
 # The deviation texts (Fase D1): each names the observable it rests on, so a dossier or
 # a card can be checked. None of these is a rule over the mail itself — the deviation was
@@ -594,7 +614,8 @@ def _verified_comparison(msg, authserv, *, require_header_from=True):
 
 def _contradictory_claim(facts, sets):
     text = f"{facts['display_name']} {facts['subject']}"
-    claims = {name.casefold() for name in claimed(text, VERIFIED | sets)}
+    active = sets if sets else VERIFIED
+    claims = {name.casefold() for name in claimed(text, active)}
     return bool(claims and claims - brand_owners(facts['from_domain'], sets))
 
 
@@ -1251,7 +1272,7 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
                 continue
             if sender_owners is None:
                 sender_owners = brand_owners(facts['from_domain'], ownership_sets)
-            anchor_owners = brand_owners(ahost, ownership_sets)
+            anchor_owners = brand_owners(ahost, ownership_sets, include_verified=True)
             foreign_brand = bool(anchor_owners - sender_owners)
             if (not extra_conflicts and not foreign_brand and len(sender_owners) == 1 and auth['dmarc'] == 'pass'
                     and all(brand_owners(target, ownership_sets) == sender_owners
@@ -1704,10 +1725,12 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
 
     # Wave 3A: pull-only local public threat intelligence (disposable sender & exact-host OpenPhish).
     if public_intel:
+        from . import public_intel as _public_intel
+        pi_cls = _public_intel.classify_public_intel(public_intel)
         is_trusted = facts["from_addr"] in tuple(trusted) or is_human_trusted
         disposable = public_intel.get("disposable_sender")
         if disposable and not is_trusted:
-            d_dom = public_intel.get("disposable_domain") or facts.get("registrable_domain") or "?"
+            d_dom = pi_cls["disposable_domain"] or facts.get("registrable_domain") or "?"
             hits.append(f"wegwerp-e-maildomein ({d_dom})")
             signal_codes.add("disposable_email")
             raise_to("disposable_email", "review", hits[-1])
@@ -1717,24 +1740,48 @@ def rule_signals(msg, *, brands=(), brand_domains=(), authserv="mail.example.com
             trace.check("disposable_email", "no_match", "no_detection_reported")
         else:
             trace.check("disposable_email", "insufficient_evidence", "input_unavailable")
+
         phish_hosts = public_intel.get("openphish_hosts")
         if phish_hosts is None:
             trace.check("openphish_host", "insufficient_evidence", "input_unavailable")
         elif not phish_hosts:
             trace.check("openphish_host", "no_match", "no_detection_reported")
-        for entry in (phish_hosts or ())[:3]:
-            host = entry.get("host") or ""
-            if not host:
+        else:
+            if any(
+                (isinstance(e, Mapping) and not str(e.get("host") or "").strip())
+                or (isinstance(e, str) and not e.strip())
+                for e in phish_hosts
+            ):
                 trace.check("openphish_host", "insufficient_evidence", "host_missing")
-                continue
-            if entry.get("multi_tenant"):
-                signal_codes.add("openphish_multi_tenant_host")
-                hits.append(f"bekend phishing-adres op gedeeld platform (OpenPhish: {host})")
-                raise_to("openphish_multi_tenant_host", "review", hits[-1])
-            else:
+            # Score every match before applying the 3-entry display cap so dedicated
+            # hosts can never be masked by alphabetically earlier multi-tenant hits.
+            dedicated_hosts = pi_cls["dedicated_hosts"]
+            mt_hosts = pi_cls["multi_tenant_hosts"]
+            displayed = 0
+            for host in dedicated_hosts[:3]:
                 signal_codes.add("openphish_host")
                 hits.insert(0, f"bekend phishing-adres (OpenPhish: {host})")
                 raise_to("openphish_host", "suspicious", hits[0])
+                displayed += 1
+            if dedicated_hosts and displayed == 0:
+                signal_codes.add("openphish_host")
+                raise_to("openphish_host", "suspicious", f"bekend phishing-adres (OpenPhish: {dedicated_hosts[0]})")
+            remaining_slots = max(0, 3 - displayed)
+            for host in mt_hosts[:remaining_slots]:
+                signal_codes.add("openphish_multi_tenant_host")
+                hits.append(f"bekend phishing-adres op gedeeld platform (OpenPhish: {host})")
+                raise_to("openphish_multi_tenant_host", "review", hits[-1])
+            if mt_hosts and remaining_slots == 0:
+                signal_codes.add("openphish_multi_tenant_host")
+                raise_to(
+                    "openphish_multi_tenant_host",
+                    "review",
+                    f"bekend phishing-adres op gedeeld platform (OpenPhish: {mt_hosts[0]})",
+                )
+        if pi_cls["unclassified_legacy"]:
+            hits.append("publieke dreigingslijst-treffer (controle nodig)")
+            signal_codes.add("public_intel_match")
+            raise_to("public_intel_match", "review", hits[-1])
     else:
         trace.check("disposable_email", "skipped", "input_unavailable")
         trace.check("openphish_host", "skipped", "input_unavailable")

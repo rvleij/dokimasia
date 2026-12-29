@@ -1624,6 +1624,10 @@ STRINGS = {
     "portal.stats.col.updated": "Last updated",
     "portal.stats.feed_ok": "Active",
     "portal.stats.feed_err": "Error",
+    "portal.stats.feed_degraded": "Degraded (cached)",
+    "portal.stats.feed_expired": "Expired",
+    "portal.stats.feed_never_synced": "Not synced",
+    "portal.stats.feed_disabled": "Disabled",
     "portal.stats.feeds_empty": "No feed status recorded.",
 
     # Portal Phase 3 Investigated & Verified IBAN receipts
