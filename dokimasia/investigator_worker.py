@@ -153,6 +153,7 @@ def build_job_payload(
     mailbox_profile: Any = None,
     required_investigation: bool = False,
     pre_model: dict | None = None,
+    has_attachments: bool | None = None,
 ) -> dict[str, Any]:
     """Build a sanitized, zero-raw-body JSON snapshot of Phase-1 facts for PG storage."""
     pay = payment or {}
@@ -162,7 +163,7 @@ def build_job_payload(
     snapshot = evidence_snapshot or evidence.snapshot(
         signals=dict(signals, auth=auth), verdict=verdict, payment=pay, links=links,
         history=link_history, ocr_has_text=ocr_has_text, brand_verified=brand_verified,
-        relation=relation, max_links=link_limit,
+        relation=relation, max_links=link_limit, has_attachments=has_attachments,
     )
     accounts: list[dict[str, Any]] = []
     accounts_by_iban: dict[str, dict[str, Any]] = {}
@@ -563,6 +564,10 @@ def build_job_payload(
             "trailing_dominant_share": float(link_summary.get("trailing_dominant_share") or 0.0),
             "trailing_link_count": int(link_summary.get("trailing_link_count") or 0),
         }
+    if has_attachments is not None:
+        out["has_attachments"] = bool(has_attachments)
+    elif type(snapshot.get("has_attachments")) is bool:
+        out["has_attachments"] = snapshot["has_attachments"]
     return out
 
 
@@ -2138,6 +2143,16 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
         eff_a2a_agents = _cfg_mod.effective_a2a_agents(cfg) if hasattr(cfg, "imap") else ()
 
         is_required = bool(handoff.adjudication.required_investigation)
+        raw_has_att = features.has_any_attachment(msg) if msg is not None else None
+        snap_has_att = handoff.adjudication.has_attachments
+        if raw_has_att is True or snap_has_att is True:
+            eff_has_attachments: bool | None = True
+        elif raw_has_att is False and not signals.get("inspection_incomplete"):
+            eff_has_attachments = False
+        elif raw_has_att is None and bool(handoff.adjudication.attachments):
+            eff_has_attachments = True
+        else:
+            eff_has_attachments = None
         trace = investigator.run_investigation(
             cfg=cfg,
             store=store,
@@ -2159,6 +2174,7 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
             links=effective_links,
             link_history=link_history,
             attachments=handoff.adjudication.attachments,
+            has_attachments=eff_has_attachments,
             payment=handoff.adjudication.payment,
             relation=handoff.adjudication.relation,
             domain_relation=handoff.adjudication.domain_relation,

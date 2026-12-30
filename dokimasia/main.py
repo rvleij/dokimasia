@@ -679,9 +679,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         or qr_hosts
         or any(h and features.registrable_domain(h) != domain for h in link_hosts_local)
     )
-    has_attachments_pre = bool(
-        attachments or any(part.get_content_disposition() == 'attachment' for part in msg.walk())
-    )
+    has_attachments_pre = bool(features.has_any_attachment(msg))
     identity_ctx = None
     style_drift = None
     domain_style = None
@@ -1521,7 +1519,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
         signals=sig, verdict=verdict, payment=payment, links=all_links, history=history,
         incomplete=bool(inspection - {"inspection_disabled"}), ocr_has_text=bool(ocr_excerpt),
         brand_verified=brand_verified, relation=relation,
-        max_links=cfg.limits.max_links,
+        max_links=cfg.limits.max_links, has_attachments=has_attachments_pre,
     )
     evidence["investigation_evidence"] = snapshot
     if catchup:
@@ -1879,6 +1877,7 @@ def _process_uid(cfg, store, box, uid, *, run, attempt, dry_run, baseline, card_
                     mailbox_profile=getattr(cfg, "mailbox_profile", None),
                     required_investigation=bool(inv_gate.get('required_investigation')),
                     pre_model=pre_model,
+                    has_attachments=has_attachments_pre,
                 )
                 inv_payload['raw_sha256'] = raw_sha256
                 if inspection - {'inspection_disabled'}:
@@ -2553,6 +2552,8 @@ def _enqueue_human_investigation(
     max_links: int | None = None,
     mailbox_profile=None,
     pre_model=None,
+    link_summary=None,
+    has_attachments: bool | None = None,
 ):
     payload = investigator_worker.build_job_payload(
         facts=facts, auth=auth, signals=signals_dict, verdict=verdict,
@@ -2567,6 +2568,8 @@ def _enqueue_human_investigation(
         max_links=max_links,
         mailbox_profile=mailbox_profile,
         pre_model=pre_model,
+        link_summary=link_summary,
+        has_attachments=has_attachments,
     )
     return investigator_worker.enqueue_job(
         store,

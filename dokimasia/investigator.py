@@ -3099,6 +3099,8 @@ def verify_evidence_contract(
     mailbox_profile: Any = None,
     identity_ctx: dict | None = None,
     thread_pivot: dict | None = None,
+    has_attachments: bool | None = None,
+    link_summary: dict | None = None,
     required_investigation: bool = False,
     require_tool_grounding: bool = False,
     phase1_action: str = "",
@@ -5116,6 +5118,7 @@ def run_investigation(
     body_deterministic_truncated: bool = False,
     pre_model: dict | None = None,
     inspection_incomplete_reasons: list[str] | tuple[str, ...] | None = None,
+    has_attachments: bool | None = None,
 ) -> dict[str, Any]:
     """Run the bounded multi-step investigator loop and apply `verify_evidence_contract`."""
     t0 = time.monotonic()
@@ -5776,6 +5779,8 @@ def run_investigation(
             mailbox_profile=eff_mailbox_profile,
             identity_ctx=identity_ctx,
             thread_pivot=thread_pivot,
+            has_attachments=has_attachments,
+            link_summary=link_summary,
             required_investigation=bool(required_investigation),
             require_tool_grounding=True,
             phase1_action=str(getattr(decision, "action", "") or ""),

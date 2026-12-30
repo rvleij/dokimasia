@@ -1061,7 +1061,9 @@ def _deep_investigate(
     }
     auth = {}
     links = []
+    link_summary = None
     attachments = []
+    has_attachments: bool | None = None
     refs = ()
     subj_key = features.subject_key(facts["subject"])
     digest = None
@@ -1084,8 +1086,17 @@ def _deep_investigate(
                     link_limit = evidence.effective_link_limit(
                         getattr(getattr(cfg, "limits", None), "max_links", None)
                     )
-                    links = features.extract_links(msg, link_limit, include_plain=True)
+                    scan_limit = max(link_limit, features.LINK_SCAN_LIMIT)
+                    links = features.extract_links(msg, scan_limit, include_plain=True)
+                    ordered_summary_links = features.extract_ordered_content_links(msg, max(scan_limit, 100))
+                    brand_reg = getattr(getattr(cfg, "brands", None), "registry", None)
+                    link_summary = features.summarize_link_roles(
+                        ordered_summary_links or links,
+                        from_domain=facts.get("from_domain") or "",
+                        ownership_sets=brand_reg,
+                    )
                     attachments = features.attachments_summary(msg)
+                    has_attachments = features.has_any_attachment(msg)
                     refs = features.thread_refs(msg)
                     subj_key = features.subject_key(facts["subject"])
                     if (len(found) == 1 and mid and str(msg.get("Message-ID") or "").strip() == mid
@@ -1232,6 +1243,8 @@ def _deep_investigate(
             ),
             "mailbox_profile": getattr(cfg, "mailbox_profile", None),
             "pre_model": pre_model,
+            "link_summary": link_summary if isinstance(link_summary, dict) and link_summary.get("total") else None,
+            "has_attachments": has_attachments,
         }
         extra_kw = {key: value for key, value in options.items() if has_varkw or key in params}
     except (TypeError, ValueError):

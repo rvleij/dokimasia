@@ -491,6 +491,7 @@ class PythonAdjudicationView:
     ocr_timed_out: bool = False
     pdf_has_text: bool = False
     mailbox_profile: Any = None
+    has_attachments: bool | None = None
     inspection_incomplete: bool = False
     inspection_incomplete_reasons: tuple[str, ...] = ()
 
@@ -878,6 +879,10 @@ def load_handoff(
         inspection_incomplete=eff_incomplete,
         inspection_incomplete_reasons=inc_reasons,
     )
+    raw_has_att = payload.get("has_attachments")
+    if type(raw_has_att) is not bool:
+        raw_has_att = snap.get("has_attachments")
+    eff_has_att: bool | None = raw_has_att if type(raw_has_att) is bool else (True if attachments else None)
     adjudication = PythonAdjudicationView(
         facts=facts,
         auth=auth,
@@ -910,6 +915,7 @@ def load_handoff(
         ocr_timed_out=bool(payload.get("ocr_timed_out")),
         pdf_has_text=bool(payload.get("pdf_has_text")),
         mailbox_profile=payload.get("mailbox_profile"),
+        has_attachments=eff_has_att,
         inspection_incomplete=eff_incomplete,
         inspection_incomplete_reasons=inc_reasons,
     )
