@@ -29,7 +29,7 @@ import urllib.request
 from typing import Any
 from urllib.parse import urlparse
 
-from . import attachment_channel, baseline, bills, classify, config, conversation, features, flag_investigation, fp_domains, imap_context, public_suffix, rdap, round_handoff, telemetry
+from . import attachment_channel, baseline, bills, classify, config, conversation, features, flag_investigation, fp_domains, imap_context, llm_transport, public_suffix, rdap, round_handoff, telemetry
 from . import decision_trace as trace
 from . import policy, public_intel, review_trace
 
@@ -5046,15 +5046,17 @@ class InvestigatorTruncatedError(classify.ClassifierError):
 
 def _default_transport(messages: list[dict[str, str]], llm_cfg: config.LlmCfg, *, timeout_s: float | None = None) -> dict:
     api_key = _resolve_api_key(llm_cfg.key_env)
+    api_format = llm_transport.resolve_api_format(
+        getattr(llm_cfg, "base_url", ""),
+        getattr(llm_cfg, "api_format", "auto"),
+    )
     payload = classify.build_chat_payload(llm_cfg, messages)
-    url = llm_cfg.base_url.rstrip("/") + "/chat/completions"
+    url = llm_transport.endpoint_url(llm_cfg.base_url, api_format)
+    headers = llm_transport.request_headers(api_key, api_format=api_format)
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        },
+        headers=headers,
     )
     eff_timeout = float(timeout_s) if timeout_s is not None else float(llm_cfg.timeout)
     with urllib.request.urlopen(req, timeout=max(1.0, eff_timeout)) as resp:
@@ -5062,13 +5064,13 @@ def _default_transport(messages: list[dict[str, str]], llm_cfg: config.LlmCfg, *
 
 
 def _extract_transport_reply(resp: Any, default_model: str) -> tuple[str, int, int, str]:
-    """Extract (content_text, tokens_in, tokens_out, model) from an OpenAI-style or simplified response."""
+    """Extract (content_text, tokens_in, tokens_out, model) from an OpenAI, Anthropic, or simplified response."""
     if not isinstance(resp, dict):
         raise classify.ClassifierError("transport returned non-dict response")
 
     tok_in, tok_out, model = classify.reply_usage(resp, default_model)
     trace.model("investigator", resp.get("model"))
-    if "choices" in resp:
+    if "choices" in resp or llm_transport.is_anthropic_reply(resp):
         content = classify.reply_content(resp)
         if content is None:
             raise InvestigatorTruncatedError(
@@ -5593,7 +5595,22 @@ def run_investigation(
     final_result: dict[str, Any] | None = None
     error_reason = ""
 
-    def _uncapped_cfg(base_cfg) -> config.LlmCfg:
+    def _uncapped_cfg(base_cfg, *, next_max_tokens: int | None = None) -> config.LlmCfg:
+        base_fmt = str(getattr(base_cfg, "api_format", "auto") or "auto")
+        resolved_fmt = llm_transport.resolve_api_format(
+            getattr(base_cfg, "base_url", ""),
+            base_fmt,
+        )
+        if next_max_tokens is not None:
+            eff_max = int(next_max_tokens)
+        elif resolved_fmt == "anthropic":
+            bumped = llm_transport.next_truncation_budget(
+                int(getattr(base_cfg, "max_tokens", 0) or 0),
+                api_format="anthropic",
+            )
+            eff_max = bumped if bumped is not None else llm_transport.ANTHROPIC_RETRY_STEPS[-1]
+        else:
+            eff_max = 0
         return config.LlmCfg(
             base_url=getattr(base_cfg, "base_url", ""),
             model=getattr(base_cfg, "model", ""),
@@ -5603,16 +5620,22 @@ def run_investigation(
                 getattr(base_cfg, "max_body_chars", config.DEFAULT_INVESTIGATOR_MAX_BODY_CHARS)
                 or config.DEFAULT_INVESTIGATOR_MAX_BODY_CHARS
             ),
-            max_tokens=0,
+            max_tokens=eff_max,
             reasoning_effort=str(getattr(base_cfg, "reasoning_effort", "") or ""),
             temperature=getattr(base_cfg, "temperature", 0.0),
+            api_format=base_fmt,
+            temperature_explicit=bool(getattr(base_cfg, "temperature_explicit", False)),
         )
 
     def _retry_temp_cfg(base_cfg) -> config.LlmCfg:
         """Nudge temperature from 0.0 -> 0.2 on format-retry turns to avoid identical syntax repeats.
 
-        Preserves `temperature=None` (explicit omit for reasoning models) and any non-zero temperature.
+        Preserves `temperature=None` (explicit omit for reasoning models), any non-zero temperature,
+        and Anthropic endpoints (where Claude 4.7+/5.x models reject temperature < 1).
         """
+        base_fmt = str(getattr(base_cfg, "api_format", "auto") or "auto")
+        if llm_transport.resolve_api_format(getattr(base_cfg, "base_url", ""), base_fmt) == "anthropic":
+            return base_cfg
         temp = getattr(base_cfg, "temperature", 0.0)
         if temp is None or not isinstance(temp, (int, float)) or isinstance(temp, bool) or temp != 0.0:
             return base_cfg
@@ -5628,6 +5651,8 @@ def run_investigation(
             max_tokens=int(getattr(base_cfg, "max_tokens", 0) or 0),
             reasoning_effort=str(getattr(base_cfg, "reasoning_effort", "") or ""),
             temperature=0.2,
+            api_format=base_fmt,
+            temperature_explicit=True,
         )
 
     model_attempt = 0
@@ -5692,13 +5717,18 @@ def run_investigation(
                         model_used = exc.model
                     steps_taken += 1
                     cur_max = int(getattr(call_cfg, "max_tokens", 0) or 0)
-                    if not retried_truncation and cur_max > 0 and time.monotonic() < deadline:
+                    call_fmt = llm_transport.resolve_api_format(
+                        getattr(call_cfg, "base_url", ""),
+                        getattr(call_cfg, "api_format", "auto"),
+                    )
+                    next_budget = llm_transport.next_truncation_budget(cur_max, api_format=call_fmt)
+                    if not retried_truncation and next_budget is not None and time.monotonic() < deadline:
                         log.warning(
-                            "investigator step truncated at max_tokens=%s (tokens_out=%s); retrying without token cap",
-                            cur_max, exc.tokens_out,
+                            "investigator step truncated at max_tokens=%s (tokens_out=%s); retrying with max_tokens=%s",
+                            cur_max, exc.tokens_out, next_budget if next_budget > 0 else "omitted",
                         )
                         retried_truncation = True
-                        call_cfg = _uncapped_cfg(call_cfg)
+                        call_cfg = _uncapped_cfg(call_cfg, next_max_tokens=next_budget)
                         continue
                     log.warning("investigator step truncated (tokens_out=%s)", exc.tokens_out)
                     return None, "truncated"

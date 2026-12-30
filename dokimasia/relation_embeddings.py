@@ -8,7 +8,7 @@ from secrets import token_hex
 from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from . import taxonomy
+from . import llm_transport, taxonomy
 from .relation_facts import ALLOW, form
 
 MODEL = 'BAAI/bge-m3'
@@ -84,6 +84,15 @@ def label_model() -> str:
     return raw or LABEL_MODEL
 
 
+def label_api_format() -> str:
+    raw = os.environ.get('DOKIMASIA_RELATION_LABEL_API_FORMAT', '').strip().lower()
+    if not raw:
+        return 'auto'
+    if raw not in llm_transport.VALID_API_FORMATS:
+        raise ValueError(f'invalid DOKIMASIA_RELATION_LABEL_API_FORMAT: {raw!r}')
+    return raw
+
+
 def label_reasoning_effort() -> str:
     raw = os.environ.get('DOKIMASIA_RELATION_LABEL_REASONING_EFFORT')
     val = (LABEL_REASONING_EFFORT if raw is None else raw).strip().lower()
@@ -140,9 +149,10 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def request(url, key, payload, timeout):
+def request(url, key, payload, timeout, *, headers=None):
+    hdrs = headers if headers is not None else {'Authorization': 'Bearer '+key, 'Content-Type':'application/json'}
     req = Request(url, json.dumps(payload,separators=(',',':')).encode('ascii'),
-                  {'Authorization': 'Bearer '+key, 'Content-Type':'application/json'}, method='POST')
+                  hdrs, method='POST')
     with build_opener(NoRedirect()).open(req, timeout=timeout) as reply:
         raw = reply.read(2_000_001)
     if len(raw)>2_000_000:
@@ -215,19 +225,74 @@ def label_payload(features):
     return codes, payload
 
 
-def labels(codes, payload, url, key, *, timeout=None, transport=request, metrics=None):
+def _anthropic_label_payload(payload: dict) -> dict:
+    temp_env_explicit = bool(os.environ.get('DOKIMASIA_RELATION_LABEL_TEMPERATURE', '').strip())
+    cfg_stub = type('_LabelCfg', (), {
+        'model': payload['model'],
+        'max_tokens': payload.get('max_tokens', 0),
+        'reasoning_effort': payload.get('reasoning_effort', ''),
+        'temperature': payload.get('temperature'),
+        'temperature_explicit': temp_env_explicit,
+    })()
+    return llm_transport.build_anthropic_payload(cfg_stub, list(payload.get('messages') or ()))
+
+
+def labels(codes, payload, url, key, *, timeout=None, transport=request, metrics=None, api_format=None):
     eff_timeout = label_timeout() if timeout is None else timeout
-    response = transport(url.rstrip('/')+'/chat/completions',key,payload,eff_timeout)
-    usage = response.get('usage', {})
-    if (type(usage.get('prompt_tokens')) is not int or not 0 <= usage['prompt_tokens']<=2048 or
-        type(usage.get('completion_tokens')) is not int or not 0 <= usage['completion_tokens']<=LABEL_COMPLETION_TOKEN_MAX):
-        raise ValueError('unverified token budget')
-    if metrics is not None:
-        metrics.update(input=usage['prompt_tokens'],output=usage['completion_tokens'])
-    choices = response['choices']
-    if len(choices)!=1 or choices[0]['finish_reason']!='stop':
-        raise ValueError('incomplete label response')
-    result = json.loads(choices[0]['message']['content'])['items']
+    fmt = llm_transport.resolve_api_format(url, api_format or label_api_format())
+    if fmt == 'anthropic':
+        target_url = llm_transport.endpoint_url(url, 'anthropic')
+        req_payload = _anthropic_label_payload(payload)
+        if transport is request:
+            response = transport(
+                target_url,
+                key,
+                req_payload,
+                eff_timeout,
+                headers=llm_transport.request_headers(key, api_format='anthropic'),
+            )
+        else:
+            response = transport(target_url, key, req_payload, eff_timeout)
+        usage = response.get('usage')
+        if (
+            not isinstance(usage, dict)
+            or type(usage.get('input_tokens')) is not int
+            or type(usage.get('output_tokens')) is not int
+            or 'prompt_tokens' in usage
+            or 'completion_tokens' in usage
+        ):
+            raise ValueError('unverified token budget')
+        try:
+            tok_in, tok_out, _ = llm_transport.extract_reply_usage(
+                response, str(payload.get('model') or ''), error_cls=ValueError,
+            )
+        except ValueError as exc:
+            raise ValueError('unverified token budget') from exc
+        if not (0 <= tok_in <= 2048 and 0 <= tok_out <= LABEL_COMPLETION_TOKEN_MAX):
+            raise ValueError('unverified token budget')
+        if metrics is not None:
+            metrics.update(input=tok_in, output=tok_out)
+        if response.get('stop_reason') != 'end_turn':
+            raise ValueError('incomplete label response')
+        try:
+            text = llm_transport.extract_reply_content(response, error_cls=ValueError)
+        except ValueError as exc:
+            raise ValueError('incomplete label response') from exc
+        if text is None:
+            raise ValueError('incomplete label response')
+        result = json.loads(text)['items']
+    else:
+        response = transport(url.rstrip('/')+'/chat/completions',key,payload,eff_timeout)
+        usage = response.get('usage', {})
+        if (type(usage.get('prompt_tokens')) is not int or not 0 <= usage['prompt_tokens']<=2048 or
+            type(usage.get('completion_tokens')) is not int or not 0 <= usage['completion_tokens']<=LABEL_COMPLETION_TOKEN_MAX):
+            raise ValueError('unverified token budget')
+        if metrics is not None:
+            metrics.update(input=usage['prompt_tokens'],output=usage['completion_tokens'])
+        choices = response['choices']
+        if len(choices)!=1 or choices[0]['finish_reason']!='stop':
+            raise ValueError('incomplete label response')
+        result = json.loads(choices[0]['message']['content'])['items']
     if len(result)!=len(codes):
         raise ValueError('incomplete label batch')
     out = {}
