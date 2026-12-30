@@ -87,6 +87,27 @@ IMPERSONATION_BLOCKED_ASKS: tuple[str, ...] = SENSITIVE_ASKS + ("attachment_open
 AGED_DOMAIN_MIN_DAYS = 365
 ESTABLISHED_DOMAIN_MIN_DAYS = 14.0
 
+_NON_BILL_PAYMENT_VETO_CODES: frozenset[str] = frozenset({
+    "brand_mismatch", "ai_brand_domain_mismatch",
+    "personal_display_impersonation", "personal_domain_lookalike",
+    "lookalike_domain", "lookalike_domain_soft",
+    "own_address_spoof", "brand_dmarc_fail",
+    "freemail_reply_to", "callback_phishing_candidate",
+    "thread_cc_drop", "thread_partial_cc_drop", "thread_previously_flagged",
+    "thread_participant_shift", "thread_channel_shift", "thread_dormant_revival",
+    "composite_behavioral_drift", "infra_tone_drift", "sender_style_drift",
+    "link_text_mismatch", "url_userinfo", "url_ip_host", "opaque_click_wrapper", "shortened_link",
+    "qr_link", "qr_lookalike_domain", "ocr_lookalike_domain", "ocr_link_host",
+    "attachment_external_link", "pdf_uri_external", "svg_external_link",
+    "ics_external_link", "office_external_link", "risky_attachment",
+    "hidden_html_text", "mime_divergence", "flood_buried_alert_candidate",
+    "mixed_script_display", "foreign_brand_dkim_fail",
+    "disposable_email", "openphish_host", "openphish_multi_tenant_host",
+    "public_intel_url_exact", "public_intel_corroborated_host",
+    "rspamd_threshold", "tactic_memory", "public_tactic_memory",
+    "community_tactic_match", "abused_saas_novelty",
+})
+
 VALID_TOOLS: frozenset[str] = frozenset({
     "get_thread_history",
     "get_sender_history",
@@ -364,6 +385,126 @@ def _resolve_mailbox_profile_sharing(mailbox_profile: Any) -> tuple[bool, bool]:
     share_role = getattr(mailbox_profile, "share_role_description", True) is not False
     share_norms = getattr(mailbox_profile, "share_measured_norms", True) is not False
     return share_role, share_norms
+
+
+def _resolve_newsletter_payment_reassessment(mailbox_profile: Any) -> str:
+    """Return normalized reassessment mode ('enabled' | 'shadow' | 'disabled'), failing closed on invalid values."""
+    if mailbox_profile is None:
+        return "enabled"
+    if isinstance(mailbox_profile, dict):
+        raw = mailbox_profile.get("newsletter_payment_reassessment")
+    else:
+        raw = getattr(mailbox_profile, "newsletter_payment_reassessment", None)
+    if raw is None:
+        return "enabled"
+    if not isinstance(raw, str):
+        return "disabled"
+    val = raw.strip().lower()
+    if not val:
+        return "enabled"
+    return val if val in config.VALID_NEWSLETTER_PAYMENT_REASSESSMENT else "disabled"
+
+
+def _non_bill_payment_links_clean(
+    links: list[dict] | None,
+    *,
+    sender_domain: str,
+    sender_reg: str,
+    link_history: set[str] | frozenset[str] | list[str] | tuple[str, ...] | None,
+    link_summary: dict | None = None,
+) -> bool:
+    """Fail-closed full-scan link cleanliness check across #1..#500 for non-bill payment reassessment.
+
+    Allows same-brand/same-sender links or exact hosts previously observed in intake `link_history`;
+    unconditionally rejects unparseable URLs, missing hostnames, IP literals, shorteners,
+    user-hosted/SaaS hosts, sensitive path tokens, lead-link content splits, and external
+    payment-action links.
+    """
+    from . import escalation
+    from .brand_domains import BUILTIN_REGISTRY as _BUILTIN_BRANDS
+
+    if isinstance(link_summary, dict):
+        if int(link_summary.get("user_hosted_saas_links") or 0) > 0:
+            return False
+        if int(link_summary.get("sensitive_path_links") or 0) > 0:
+            return False
+        split_info = link_summary.get("lead_link_content_split")
+        if isinstance(split_info, dict) and split_info.get("detected"):
+            return False
+
+    link_list = list(links or ())
+    if not link_list:
+        return True
+
+    from_dom = (sender_domain or sender_reg or "").strip().lower().rstrip(".")
+    from_reg_eff = (
+        sender_reg
+        or public_suffix.registrable_domain(from_dom, require_known_suffix=True)
+        or _normalize_domain(from_dom)
+    )
+    if not from_dom and not from_reg_eff:
+        return False
+
+    full_summary = features.summarize_link_roles(
+        link_list,
+        from_domain=from_dom or from_reg_eff,
+        max_links=len(link_list),
+    )
+    if (
+        int(full_summary.get("user_hosted_saas_links") or 0) > 0
+        or int(full_summary.get("sensitive_path_links") or 0) > 0
+    ):
+        return False
+    full_split = full_summary.get("lead_link_content_split")
+    if isinstance(full_split, dict) and full_split.get("detected"):
+        return False
+
+    if escalation._has_external_payment_link(
+        link_list,
+        from_dom or from_reg_eff,
+        link_history,
+        exact_history=True,
+    ):
+        return False
+
+    hist_hosts = (
+        {str(h).strip().lower().rstrip(".") for h in link_history if isinstance(h, str) and h.strip()}
+        if link_history is not None
+        else None
+    )
+    for item in link_list:
+        if not isinstance(item, dict):
+            return False
+        href = str(item.get("href") or "").strip()
+        if not href:
+            return False
+        parsed = features.safe_urlparse(href)
+        if parsed is None:
+            return False
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
+        if not host or features._is_ip_literal(host):
+            return False
+        host_reg = public_suffix.registrable_domain(host, require_known_suffix=True) or host
+        if (
+            host in features.SHORTENERS
+            or host_reg in features.SHORTENERS
+            or _BUILTIN_BRANDS.is_shortener_domain(host)
+        ):
+            return False
+        if features._is_user_hosted_or_saas(host):
+            return False
+        path_q = f"{parsed.path or ''} {parsed.query or ''}".lower()
+        if any(tok in path_q for tok in features._SENSITIVE_PATH_TOKENS):
+            return False
+        if features.host_matches_sender_or_brand(
+            host,
+            from_domain=from_dom or from_reg_eff,
+            from_reg=from_reg_eff,
+        ):
+            continue
+        if hist_hosts is None or host not in hist_hosts:
+            return False
+    return True
 
 
 def evaluate_doubt_gate(
@@ -3859,26 +4000,6 @@ def verify_evidence_contract(
         #   - No contradictory website IBAN proof and no shared compound vetoes
         #   - Strong auth (DKIM+DMARC pass or local submission), non-young domain, no risky signals/asks
         #   - Positive context corroboration (2-way/Sent thread for freemail; 2-way/Sent/established org/aged domain for business)
-        _iban_context_veto_codes = frozenset({
-            "brand_mismatch", "ai_brand_domain_mismatch",
-            "personal_display_impersonation", "personal_domain_lookalike",
-            "lookalike_domain", "lookalike_domain_soft",
-            "own_address_spoof", "brand_dmarc_fail",
-            "freemail_reply_to", "callback_phishing_candidate",
-            "thread_cc_drop", "thread_partial_cc_drop", "thread_previously_flagged",
-            "thread_participant_shift", "thread_channel_shift", "thread_dormant_revival",
-            "composite_behavioral_drift", "infra_tone_drift", "sender_style_drift",
-            "link_text_mismatch", "url_userinfo", "url_ip_host", "opaque_click_wrapper", "shortened_link",
-            "qr_link", "qr_lookalike_domain", "ocr_lookalike_domain", "ocr_link_host",
-            "attachment_external_link", "pdf_uri_external", "svg_external_link",
-            "ics_external_link", "office_external_link", "risky_attachment",
-            "hidden_html_text", "mime_divergence", "flood_buried_alert_candidate",
-            "mixed_script_display", "foreign_brand_dkim_fail",
-            "disposable_email", "openphish_host", "openphish_multi_tenant_host",
-            "public_intel_url_exact", "public_intel_corroborated_host",
-            "rspamd_threshold", "tactic_memory", "public_tactic_memory",
-            "community_tactic_match", "abused_saas_novelty",
-        })
         sole_iban = next(iter(unverified_ibans)) if len(unverified_ibans) == 1 else ""
         observed_anchors = {"".join(str(a).split()).upper() for a in (pay.get("observed_anchors") or ()) if a}
         revoked_anchors = {"".join(str(a).split()).upper() for a in (pay.get("revoked_anchors") or ()) if a}
@@ -3977,7 +4098,7 @@ def verify_evidence_contract(
             and not unreadable_payment_att
             and not bill_warning
             and not any(asks.get(k) for k in ("credentials", "personal_data", "off_channel"))
-            and not (sig_codes & _iban_context_veto_codes)
+            and not (sig_codes & _NON_BILL_PAYMENT_VETO_CODES)
             and not pi_cls["has_any_hit"]
             and not sig.get("rspamd_caught")
             and not sig.get("ocr_link_hosts")
@@ -4307,15 +4428,115 @@ def verify_evidence_contract(
         and not any(asks.values())
     )
 
+    reassess_mode = _resolve_newsletter_payment_reassessment(mailbox_profile)
+    c4_policy_preset, _ = _resolve_mailbox_profile(mailbox_profile)
+    if "asks_for_complete" in inv:
+        inv_asks_complete = (
+            inv.get("asks_for_complete") is True
+            and isinstance(inv_asks, dict)
+            and set(inv_asks.keys()) == set(INVESTIGATOR_ASK_KEYS)
+            and all(type(inv_asks.get(k)) is bool for k in INVESTIGATOR_ASK_KEYS)
+        )
+    else:
+        inv_asks_complete = (
+            isinstance(inv_asks, dict)
+            and set(inv_asks.keys()) == set(INVESTIGATOR_ASK_KEYS)
+            and all(type(inv_asks.get(k)) is bool for k in INVESTIGATOR_ASK_KEYS)
+        )
+    is_bulk_newsletter = bool(sig.get("bulk") or sig.get("bulk_esp_header") is True)
+    eff_ls_c4 = (
+        link_summary
+        if isinstance(link_summary, dict)
+        else (sig.get("link_summary") if isinstance(sig.get("link_summary"), dict) else None)
+    )
+    stage1_ai_only_payment_candidate = bool(
+        reassess_mode != "disabled"
+        and str(phase1_verdict).lower() == "safe"
+        and p1_level <= 1
+        and getattr(v_obj, "category", "") == "newsletter"
+        and getattr(v_obj, "shape_requests_complete", False) is True
+        and asks.get("payment") is True
+        and non_bill_payment
+        # Strict Option 2A Round-2 confirmation
+        and inv_verdict == "safe"
+        and inv_conf >= 0.85
+        and inv.get("pivot_detected") is False
+        and inv_asks_complete
+        and inv_asks.get("payment") is False
+        and all(
+            asks.get(k) is False and inv_asks.get(k) is False
+            for k in ("credentials", "personal_data", "off_channel", "attachment_open")
+        )
+        # Correspondence-level tool grounding
+        and correspondence_grounded
+        # Zero deterministic financial / attachment artifacts
+        and not pay.get("accounts")
+        and not pay.get("unknown_accounts")
+        and not pay.get("changed")
+        and not pay.get("uncertain")
+        and not pay.get("revoked_match")
+        and not pay.get("has_invoice_data")
+        and not bill_iban
+        and not bills.has_invoice_data(bill)
+        and not bill_warning
+        and not unreadable_payment_att
+        and has_attachments is False
+        # Strong aligned auth & bulk posture
+        and auth.get("dmarc") == "pass"
+        and auth.get("dkim") == "pass"
+        and auth.get("dkim_aligned") is not False
+        and bool(sender_reg)
+        and not is_freemail_or_shared
+        and not eff_rdap_young
+        and not eff_ct_young
+        and is_bulk_newsletter
+        # Recurring exact-sender + established org history (anti-"Boiling the Frog")
+        and c4_policy_preset != "strict_personal"
+        and _rel_junk_pi == 0
+        and int(dom_rel.get("in_junk") or 0) == 0
+        and _rel_in_pi >= 3
+        and dom_name == sender_reg
+        and int(dom_rel.get("in_n") or 0) >= 5
+        and dom_est_days is not None
+        and dom_est_days >= ESTABLISHED_DOMAIN_MIN_DAYS
+        and not _single_cold_pi
+        and not has_thread_pivot_signal
+        # Zero other risks + full-scan link cleanliness (#1..#500)
+        and not shared_compound_vetoes
+        and not has_reply_redirect
+        and not opaque_wrapper_present
+        and not (sig_codes & _NON_BILL_PAYMENT_VETO_CODES)
+        and not pi_cls["has_any_hit"]
+        and not sig.get("rspamd_caught")
+        and not sig.get("ocr_link_hosts")
+        and not sig.get("qr_hosts_external")
+        and _non_bill_payment_links_clean(
+            links,
+            sender_domain=str(sig_facts.get("from_domain") or raw_sender_dom or sender_reg),
+            sender_reg=sender_reg,
+            link_history=link_history,
+            link_summary=eff_ls_c4,
+        )
+    )
+    stage1_ai_only_payment_cleared = False
+    if stage1_ai_only_payment_candidate:
+        if reassess_mode == "enabled":
+            stage1_ai_only_payment_cleared = True
+            trace.check("stage2_payment_reassessment", "triggered", "stage2_payment_cleared")
+        else:
+            trace.check("stage2_payment_reassessment", "triggered", "stage2_payment_retained")
+
     def _compound_seatbelt_vetoes():
         for code in decision.blocked_reasons:
             if code == "public_intel_match" and soft_pi_c4_clearable:
+                continue
+            if code == "payment_request" and stage1_ai_only_payment_cleared:
                 continue
             if code in _tier1_blockers:
                 yield code
         if pi_cls["has_soft_hit"] and not soft_pi_c4_clearable:
             yield "public_intel_match"
-        if non_bill_payment:
+        if non_bill_payment and not stage1_ai_only_payment_cleared:
             yield "payment_request"
         if review_trace.guard("dmarc_failed", dmarc_failed):
             yield "dmarc_failed"
@@ -4353,12 +4574,17 @@ def verify_evidence_contract(
         c4_refs = ["contract:grounded_ai_clear"]
         if user_initiated_callback_clearable:
             c4_refs.append("contract:user_initiated_callback_clear")
-        return decision_result(
+        if stage1_ai_only_payment_cleared:
+            c4_refs.append("contract:stage2_payment_reassessed")
+        res = decision_result(
             "soft_clear",
             0,
             "grounded_ai_clear",
             evidence_refs + c4_refs,
         )
+        if stage1_ai_only_payment_cleared:
+            res["disputed_asks_cleared"] = ["payment"]
+        return res
 
     routes["grounded_ai"] = "evaluated" if seatbelt_vetoes else "unavailable"
     trace.check("lowering_proof", "no_match" if seatbelt_vetoes else "insufficient_evidence", "grounded_ai_clear")
@@ -4526,6 +4752,8 @@ def build_investigator_system_prompt(
         + "Before returning `verdict: \"safe\"`, run at least one read-only grounding tool (such as get_sender_history, get_thread_history, get_baselines_and_payments, get_org_peer_history, or get_passive_domain_intel) that returns real observed evidence (empty history alone adds no positive proof).\n"
         + "For `evidence_refs`, cite ONLY verifiable tokens tied to this investigation: observed `deterministic_signal_codes`, `auth:<key>=<value>` (e.g. `auth:dmarc=pass`), `ct:<domain>`, or `rdap:<domain>`.\n"
         + f"For a first-time IBAN (when `payment.changed` is false and `payment.accounts_n == 1` with no existing anchor), set `iban_context_logical: true` ONLY when the IBAN logically fits an authentic ongoing conversation or legitimate business billing context after verifying sender/thread/domain history{iban_404_note}; set `iban_context_logical: false` whenever the IBAN is unexpected, cold/illogical for the conversation, contradicted on the sender's website, or changed.\n"
+        + "For `asks_for`, always emit all 7 boolean keys explicitly: set `\"payment\": true` ONLY for concrete payment obligations, open invoices, IBAN/account transfer instructions, payment links/Tikkie/iDEAL checkouts, or ad-hoc payment demands.\n"
+        + "Set `\"payment\": false` for passive financial notices and voluntary promotional/fundraising/donation CTAs in marketing newsletters (use `\"paid_service\": true` for commercial paid-service offers).\n"
         + "\nRespond with EXACTLY ONE raw JSON object per turn (no markdown code fences, no surrounding prose, never two JSON objects in one turn; escape all internal double quotes (\\\") inside string values or use single quotes inside prose) using one of these two schemas:\n"
         "Tool call:\n"
         "{\"action\": \"call_tool\", \"tool\": \"<tool_name>\", \"args\": {}}\n"
@@ -5031,6 +5259,7 @@ def _parse_step_json(text: str) -> dict[str, Any]:
             if not isinstance(ak, str) or ak not in INVESTIGATOR_ASK_KEYS or type(av) is not bool:
                 raise classify.InvalidModelResponse("invalid investigation asks_for")
             parsed_asks[ak] = av
+    asks_for_complete = set(parsed_asks.keys()) == set(INVESTIGATOR_ASK_KEYS)
     return {
         "action": "final",
         "verdict": verdict,
@@ -5039,6 +5268,7 @@ def _parse_step_json(text: str) -> dict[str, Any]:
         "solicitation_verified": bool(obj.get("solicitation_verified", False)),
         "iban_context_logical": bool(obj.get("iban_context_logical", False)),
         "asks_for": parsed_asks,
+        "asks_for_complete": asks_for_complete,
         "summary": summary,
         "reasoning": reasoning,
         "evidence_refs": evidence_refs,
@@ -5053,6 +5283,7 @@ def _fail_closed_result(reason: str) -> dict[str, Any]:
         "solicitation_verified": False,
         "iban_context_logical": False,
         "asks_for": {},
+        "asks_for_complete": False,
         "summary": f"Investigation failed closed ({reason}).",
         "reasoning": [],
         "evidence_refs": [],

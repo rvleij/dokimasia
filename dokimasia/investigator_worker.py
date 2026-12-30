@@ -484,7 +484,8 @@ def build_job_payload(
     if mailbox_profile is not None:
         preset, role_desc = investigator._resolve_mailbox_profile(mailbox_profile)
         share_role, share_norms = investigator._resolve_mailbox_profile_sharing(mailbox_profile)
-        if preset != "balanced" or role_desc or not share_role or not share_norms:
+        reassess_mode = investigator._resolve_newsletter_payment_reassessment(mailbox_profile)
+        if preset != "balanced" or role_desc or not share_role or not share_norms or reassess_mode != "enabled":
             mp_out: dict[str, Any] = {"policy_preset": preset}
             if role_desc and share_role:
                 mp_out["role_description"] = role_desc
@@ -492,6 +493,8 @@ def build_job_payload(
                 mp_out["share_role_description"] = False
             if not share_norms:
                 mp_out["share_measured_norms"] = False
+            if reassess_mode != "enabled":
+                mp_out["newsletter_payment_reassessment"] = reassess_mode
             out["mailbox_profile"] = mp_out
     # The capped representation must never erase a blocker in the tail.
     # Link snapshot completeness only guards `_has_external_payment_link` on payment/bill
@@ -2513,6 +2516,11 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
                     )
                     inserted = cur.rowcount == 1
 
+                cleared_asks = [
+                    str(k)
+                    for k in (contract.get("disputed_asks_cleared") or ())
+                    if isinstance(k, str) and k in investigator.INVESTIGATOR_ASK_KEYS
+                ]
                 if outbox_outcome == "upgrade":
                     tool_rdap_y, tool_ct_y = investigator._extract_tool_domain_young_flags(
                         trace.get("tool_evidence") or {}
@@ -2531,6 +2539,14 @@ def _process_claim(db, cfg, box, job, run, store, transport, passive_intel_fn, f
                             payload = jsonb_set(COALESCE(payload, '{}'::jsonb), '{stage2_upgrade_meta}', %s::jsonb, true)
                         WHERE job_id = %s""",
                         (_pg_json(upgrade_meta), job_id),
+                    )
+                elif cleared_asks and outbox_outcome in ("soft_clear", "iban_verified_clear", "iban_observed_clear"):
+                    cur.execute(
+                        """UPDATE dokimasia.investigator_job
+                        SET status = 'completed', lease_until = NULL, finished_at = now(),
+                            payload = jsonb_set(COALESCE(payload, '{}'::jsonb), '{disputed_asks_cleared}', %s::jsonb, true)
+                        WHERE job_id = %s""",
+                        (_pg_json(cleared_asks), job_id),
                     )
                 else:
                     cur.execute(
@@ -3054,6 +3070,33 @@ def _has_adverse_human_decision(cur, mailbox: str, message_id: str, uidvalidity:
     return row is not None and _first_col(row) == 1
 
 
+def _cleared_disputed_asks(ev: dict[str, Any]) -> set[str]:
+    """Return finite allowlisted ask keys cleared by Stage-2 reassessment (never mutating Stage-1 audit)."""
+    out: set[str] = set()
+    sources = [ev.get("disputed_asks_cleared")]
+    inv_ev = ev.get("investigator")
+    if isinstance(inv_ev, dict):
+        sources.append(inv_ev.get("disputed_asks_cleared"))
+    for src in sources:
+        if isinstance(src, (list, tuple, set)):
+            for item in src:
+                if isinstance(item, str) and item in investigator.INVESTIGATOR_ASK_KEYS:
+                    out.add(item)
+    return out
+
+
+def _filter_deferred_asks(raw_asks: Any, cleared: set[str]) -> dict[str, Any] | None:
+    """Return a copy of asks_for with any Stage-2 cleared disputed asks set to False."""
+    if not isinstance(raw_asks, dict):
+        return None
+    if not cleared:
+        return dict(raw_asks)
+    filtered = dict(raw_asks)
+    for key in cleared:
+        filtered[key] = False
+    return filtered
+
+
 def _commit_deferred_thread_turn(store, mailbox: str, uidvalidity: int, uid: int) -> bool:
     """Idempotently commit a deferred thread_turn_snapshot from mail.decision_evidence after Investigator clear."""
     db = getattr(store, "db", None)
@@ -3061,6 +3104,7 @@ def _commit_deferred_thread_turn(store, mailbox: str, uidvalidity: int, uid: int
         return False
     try:
         tx_ctx = _pg_tx(db) if hasattr(db, "__enter__") else nullcontext()
+        cleared_asks: set[str] = set()
         with tx_ctx, db.cursor() as cur:
             cur.execute(
                 """SELECT decision_evidence, message_id FROM dokimasia.mail
@@ -3100,6 +3144,7 @@ def _commit_deferred_thread_turn(store, mailbox: str, uidvalidity: int, uid: int
             mid = str(snap.get("message_id") or row_mid or "")
             if _has_adverse_human_decision(cur, mailbox, mid, uidvalidity, uid):
                 return False
+            cleared_asks = _cleared_disputed_asks(ev)
             ev["deferred_thread_turn_committed"] = True
             cur.execute(
                 """UPDATE dokimasia.mail
@@ -3117,7 +3162,7 @@ def _commit_deferred_thread_turn(store, mailbox: str, uidvalidity: int, uid: int
             from_addr=str(snap.get("from_addr") or ""),
             reply_to_domain=str(snap.get("reply_to_domain") or ""),
             cc_addrs=list(snap.get("cc_addrs") or ()),
-            asks_for=snap.get("asks_for") if isinstance(snap.get("asks_for"), dict) else None,
+            asks_for=_filter_deferred_asks(snap.get("asks_for"), cleared_asks),
             initiated_by=str(snap.get("initiated_by") or "external"),
             has_external_links=bool(snap.get("has_external_links")),
             has_attachments=bool(snap.get("has_attachments")),
@@ -3147,6 +3192,7 @@ def _commit_deferred_learning(store, mailbox: str, uidvalidity: int, uid: int) -
         from . import virustotal as _vt
         tx_ctx = _pg_tx(db) if hasattr(db, "__enter__") else nullcontext()
         snap = None
+        cleared_asks: set[str] = set()
         with tx_ctx, db.cursor() as cur:
             cur.execute(
                 """SELECT decision_evidence, message_id FROM dokimasia.mail
@@ -3183,6 +3229,7 @@ def _commit_deferred_learning(store, mailbox: str, uidvalidity: int, uid: int) -
             mid = str(cand_snap.get("message_id") or row_mid or "")
             if _has_adverse_human_decision(cur, mailbox, mid, uidvalidity, uid):
                 return False
+            cleared_asks = _cleared_disputed_asks(ev)
             snap = dict(cand_snap)
 
         if snap is None:
@@ -3194,7 +3241,7 @@ def _commit_deferred_learning(store, mailbox: str, uidvalidity: int, uid: int) -
         auth_ok = bool(snap.get("auth_ok"))
         dmarc_pass = bool(snap.get("dmarc_pass"))
         established_contact = bool(snap.get("established_contact"))
-        asks_for = snap.get("asks_for") if isinstance(snap.get("asks_for"), dict) else {}
+        asks_for = _filter_deferred_asks(snap.get("asks_for"), cleared_asks) or {}
         intent = str(snap.get("intent") or "")
         infra_facts = {
             "from_domain": str(snap.get("from_domain") or ""),
@@ -4202,6 +4249,15 @@ def _apply_outbox_row(store, cfg, box, mailbox, row, target_folder, opts):
             patch["iban_trust_level"] = "verified"
         elif outcome == "iban_observed_clear":
             patch["iban_trust_level"] = "observed"
+        raw_cleared = payload.get("disputed_asks_cleared")
+        if isinstance(raw_cleared, (list, tuple)):
+            cleared_asks = [
+                str(k)
+                for k in raw_cleared
+                if isinstance(k, str) and k in investigator.INVESTIGATOR_ASK_KEYS
+            ]
+            if cleared_asks:
+                patch["disputed_asks_cleared"] = list(dict.fromkeys(cleared_asks))
         if checked_detail:
             patch["checked"] = checked_detail == "checked"
             patch["checked_detail"] = checked_detail

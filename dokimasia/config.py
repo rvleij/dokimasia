@@ -25,6 +25,7 @@ from .policy import (
 
 MODES = ("dark", "card_only", "flag_only", "move")
 VALID_REASONING_EFFORTS = ("", "none", "minimal", "low", "medium", "high", "xhigh", "max")
+VALID_NEWSLETTER_PAYMENT_REASSESSMENT = ("enabled", "shadow", "disabled")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -410,6 +411,7 @@ class MailboxProfileCfg:
     policy_preset: str = "balanced"
     share_role_description: bool = True
     share_measured_norms: bool = True
+    newsletter_payment_reassessment: str = "enabled"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -611,7 +613,13 @@ def _mailbox_profile(raw: object) -> MailboxProfileCfg:
     for forbidden in ("api_key", "token", "secret", "password"):
         if forbidden in raw:
             raise ValueError(f"[mailbox_profile].{forbidden} is forbidden")
-    allowed = {"role_description", "policy_preset", "share_role_description", "share_measured_norms"}
+    allowed = {
+        "role_description",
+        "policy_preset",
+        "share_role_description",
+        "share_measured_norms",
+        "newsletter_payment_reassessment",
+    }
     unknown = sorted(set(raw.keys()) - allowed)
     if unknown:
         raise ValueError(f"[mailbox_profile] contains unknown key(s): {', '.join(unknown)}")
@@ -632,11 +640,21 @@ def _mailbox_profile(raw: object) -> MailboxProfileCfg:
     share_norms = raw.get("share_measured_norms", True)
     if type(share_norms) is not bool:
         raise ValueError("[mailbox_profile].share_measured_norms must be a boolean")
+    reassess_raw = raw.get("newsletter_payment_reassessment", "enabled")
+    if not isinstance(reassess_raw, str):
+        raise ValueError("[mailbox_profile].newsletter_payment_reassessment must be a string")
+    reassess = reassess_raw.strip().lower() or "enabled"
+    if reassess not in VALID_NEWSLETTER_PAYMENT_REASSESSMENT:
+        raise ValueError(
+            "[mailbox_profile].newsletter_payment_reassessment must be one of "
+            f"{VALID_NEWSLETTER_PAYMENT_REASSESSMENT}, got {reassess!r}"
+        )
     return MailboxProfileCfg(
         role_description=_sanitize_role_description(desc_raw),
         policy_preset=preset,
         share_role_description=share_role,
         share_measured_norms=share_norms,
+        newsletter_payment_reassessment=reassess,
     )
 
 

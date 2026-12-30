@@ -66,8 +66,8 @@ ENUMS = {
         phase1_incomplete payload_incomplete legacy_snapshot snapshot_version_mismatch
         links_truncated link_occurrences_truncated soft_limit attachment_gap model_invalid
         payment_incomplete payment_body_truncated unknown_accounts_clipped signal_codes_clipped
-        payment_links_clipped payment_link_text_clipped link_history_invalid
-        payment_context_mismatch signal_mismatch delivery_digest_mismatch
+        payment_links_clipped payment_link_text_clipped links_clipped link_text_clipped
+        link_history_invalid payment_context_mismatch signal_mismatch delivery_digest_mismatch
         auth_mismatch ocr_recheck_failed ocr_text_missing pdf_text_missing
     '''),
     'link_mismatch_reasons': codes('''
